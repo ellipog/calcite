@@ -86,6 +86,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `message` | `text` | はい | 退出メッセージ。省略すると送信しません。 省略できます。 |
+| `kicked` | `bool` | いいえ | キックされて退出するかどうか。それ以外では省略されます。1.21 以降。 省略できます。 |
 
 ## player_kick
 
@@ -100,6 +101,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `reason` | `text` | はい | プレイヤーに表示する理由。 |
 | `by_plugin` | `bool` | いいえ | `/kick` ではなく、プラグインが `player_kick` で求めたかどうか。1.21 以降。 |
+| `leave_message` | `text` | はい | 退出時にほかの全員に知らせる内容。名前だけが入ります。`/kick` のあとは、ハンドラーが変更したときだけ使われます。省略すると誰にも知らせません。1.21 以降。 省略できます。 |
 
 ## player_move_block
 

@@ -86,6 +86,7 @@ En spiller forlot spillet.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `message` | `text` | ja | Meldingen når spilleren forlater spillet. Utelat feltet for å hoppe over meldingen. Valgfritt. |
+| `kicked` | `bool` | nei | Om spilleren forlater spillet fordi noen kastet ut spilleren. Utelates ellers. Siden 1.21. Valgfritt. |
 
 ## player_kick
 
@@ -100,6 +101,7 @@ En spiller er i ferd med å bli kicket. Avbryter du, får spilleren bli.
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `reason` | `text` | ja | Grunnen spilleren får se. |
 | `by_plugin` | `bool` | nei | Om en plugin ba om det med `player_kick`, og ikke `/kick`. Siden 1.21. |
+| `leave_message` | `text` | ja | Det alle andre får beskjed om når spilleren forlater spillet, med bare navnet. Etter `/kick` brukes det bare hvis en håndterer endrer det. Utelates det, får ingen beskjed. Siden 1.21. Valgfritt. |
 
 ## player_move_block
 

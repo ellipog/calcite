@@ -1019,6 +1019,9 @@ struct Connection {
     gone: bool = false
     // Whether the server has closed it, and waits for its `Closed` event.
     closing: bool
+    // What everyone's told as they leave, where a plugin kicked them or changed that: empty where nobody is.
+    kick_left: Component? = none
+    was_kicked: bool = false
     listed: bool
     // The state of what the server sends, which is play's once configuration is done.
     outbound: State
@@ -42127,7 +42130,9 @@ impl Network {
         }
         let closing = self.closing_slots(con)
         if closing == none and not self.plugins_listen(EVENT_PLAYER_QUIT) { return some(message) }
-        let (said, changed) = self.closing_message(mut con, EVENT_PLAYER_QUIT, some(message), closing, JavaHashMap<String, Tag>())
+        var more = JavaHashMap<String, Tag>()
+        if con.was_kicked { more.insert(String("kicked"), Tag.Byte(1)) }
+        let (said, changed) = self.closing_message(mut con, EVENT_PLAYER_QUIT, some(message), closing, more)
         // A previous disconnect's snapshot predates any transfer to a survivor.
         if changed { journal_fresh = false }
         return said
@@ -42138,7 +42143,10 @@ impl Network {
     fn closing_message(mut self, con: mut Connection, event: u32, message: own Component?, closing: own List<Tag?>?, closed: own JavaHashMap<String, Tag>) -> (Component?, bool) {
         let view = self.plugin_snapshot()
         // What the menu was, where it's still open as they leave (CAL-2835).
-        var told = if closing != none and closed.is_empty() { self.closed_fields(con) } else { closed }
+        var told = closed
+        if closing != none and (event == EVENT_PLAYER_QUIT or told.is_empty()) {
+            for (name, tag) in self.closed_fields(con) { told.insert(name.copy(), tag.copy()) }
+        }
         told.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
         let lent = self.lend_player(con)
         if not lent { return (message, false) }
@@ -144210,6 +144218,9 @@ impl Network {
     // they stay.
     fn kick_player(mut self, slot: usize, reason: Component, by_plugin: bool) -> Component? {
         var shown = reason.copy()
+        // Where a plugin kicks somebody the others are told by the bare name, as recorded on Paper 26.4.1.
+        let bare = Component.translatable("multiplayer.player.left", [Component.literal(self.plain_name(slot))]).colored("yellow")
+        var left: Component? = if by_plugin { some(bare.copy()) } else { none }
         // Only these can be cancelled. Never put this hook on disconnect, which
         // also handles bans and protocol errors. A prior kick can still be draining.
         if self.dry == none and self.plugins_listen(EVENT_PLAYER_KICK) {
@@ -144218,13 +144229,22 @@ impl Network {
             fields.insert(String("player"), Tag.Long(i64.wrap(raw)))
             fields.insert(String("reason"), shown.to_nbt())
             fields.insert(String("by_plugin"), Tag.Byte(if by_plugin { 1 } else { 0 }))
+            fields.insert(String("leave_message"), bare.to_nbt())
             let outcome = self.slot_event(slot, EVENT_PLAYER_KICK, fields, client: raw)
             if outcome.cancelled or self.plugin_slot(raw) != some(slot) { return none }
             if let tag = outcome.field("reason") {
                 if let ok(replacement) = Component.from_nbt(tag) { shown = replacement }
             }
+            if outcome.changed("leave_message") {
+                left = some(Component.literal(""))
+                if let tag = outcome.field("leave_message") {
+                    if let ok(replacement) = Component.from_nbt(tag) { left = some(replacement) }
+                }
+            }
         }
         var con = self.take_conn(slot) else return none
+        con.kick_left = left
+        con.was_kicked = true
         self.disconnect(mut con, shown.copy())
         self.close(mut con)
         self.put_conn(slot, con)
@@ -173992,6 +174012,14 @@ impl Network {
         }
     }
 
+    // The name of the player in `slot`, without anything a client can click.
+    fn plain_name(self, slot: usize) -> String {
+        if slot < self.connections.len() {
+            if let held = self.connections[slot] { if let c = held.value { return c.name.copy() ?? String() } }
+        }
+        return String()
+    }
+
     // What everyone's told as the player `p` leaves, `removePlayerFromWorld`.
     fn left_message(self, p: GameProfile) -> Component {
         return Component.translatable("multiplayer.player.left", [self.player_name(p)]).colored("yellow")
@@ -174061,8 +174089,10 @@ impl Network {
         // `PlayerList.remove` (CAL-1354).
         if goodbye {
             if not con.left_said {
-                let message = self.left_message(p)
-                if let said = self.quit_message(mut con, message, mut fresh) { self.broadcast_system(said, Look.Quiet) }
+                let message = con.kick_left.take() ?? self.left_message(p)
+                if let said = self.quit_message(mut con, message, mut fresh) {
+                    if not said.get_string(self.lang).is_empty() { self.broadcast_system(said, Look.Quiet) }
+                }
             }
         } else {
             // A management kick removes the menu here. The later quit has no screen left.

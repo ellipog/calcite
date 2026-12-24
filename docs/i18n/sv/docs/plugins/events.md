@@ -216,8 +216,8 @@ En tick utlöser högst 16 `"status_ping"`- och 16 `"pre_auth"`-händelser, så 
 | `"player_join_place"` | nej | `connection`, `player`, `world`*, `at`*, `yaw`*, `pitch`*, `first` |
 | `"player_join"` | nej | `player`, `message`*? |
 | `"hot_restart_adopt"` | nej | `player`, `how`, `connection`, `address`, `transferred` |
-| `"player_quit"` | nej | `player`, `message`*? |
-| `"player_kick"` | ja | `player`, `reason`*, `by_plugin` |
+| `"player_quit"` | nej | `player`, `message`*?, `kicked`? |
+| `"player_kick"` | ja | `player`, `reason`*, `by_plugin`, `leave_message`*? |
 | `"player_transfer"` | ja | `player`, `host`*, `port`* |
 | `"player_move"` | ja | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
 | `"player_move_block"` | ja | `player`, `from`, `to`, `cause` |

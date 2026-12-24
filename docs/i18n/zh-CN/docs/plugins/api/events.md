@@ -86,6 +86,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `message` | `text` | 是 | 离开消息；省略则不发送。 可选。 |
+| `kicked` | `bool` | 否 | 是否因被踢出而离开。其他情况下省略。自 1.21 起。 可选。 |
 
 ## player_kick
 
@@ -100,6 +101,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `reason` | `text` | 是 | 向玩家显示的原因。 |
 | `by_plugin` | `bool` | 否 | 是否由插件通过 `player_kick` 发起，而不是 `/kick`。自 1.21 起。 |
+| `leave_message` | `text` | 是 | 该玩家离开时告知其他人的内容，仅含名称。`/kick` 之后，只有处理函数更改了它才会使用。省略则不告知任何人。自 1.21 起。 可选。 |
 
 ## player_move_block
 

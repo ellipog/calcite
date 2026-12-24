@@ -86,6 +86,7 @@ Un jugador salió.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `message` | `text` | sí | El mensaje de salida. Si se omite, no se envía ninguno. Opcional. |
+| `kicked` | `bool` | no | Si se va porque fue expulsado. Se omite en los demás casos. Desde 1.21. Opcional. |
 
 ## player_kick
 
@@ -100,6 +101,7 @@ Se está expulsando a un jugador. Cancelar hace que se quede.
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `reason` | `text` | sí | El motivo que verá el jugador. |
 | `by_plugin` | `bool` | no | Si lo pidió un plugin con `player_kick`, y no `/kick`. Desde 1.21. |
+| `leave_message` | `text` | sí | Lo que se dice a los demás cuando se va, con solo el nombre. Tras `/kick` solo se usa si un manejador lo cambia. Si se omite, no se avisa a nadie. Desde 1.21. Opcional. |
 
 ## player_move_block
 

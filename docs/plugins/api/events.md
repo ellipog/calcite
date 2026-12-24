@@ -86,6 +86,7 @@ A player left.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `message` | `text` | yes | The quit message, left out to send none. Optional. |
+| `kicked` | `bool` | no | Whether they leave because they were kicked. Left out otherwise. Since 1.21. Optional. |
 
 ## player_kick
 
@@ -100,6 +101,7 @@ A player is being kicked. Cancelling keeps them.
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `reason` | `text` | yes | The reason they see. |
 | `by_plugin` | `bool` | no | Whether a plugin asked for it with `player_kick`, and not `/kick`. Since 1.21. |
+| `leave_message` | `text` | yes | What everyone else is told as they leave, with their bare name. After `/kick` it's only used if a handler changes it. Leaving it out tells nobody. Since 1.21. Optional. |
 
 ## player_move_block
 

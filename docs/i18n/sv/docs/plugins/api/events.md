@@ -86,6 +86,7 @@ En spelare lämnade.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `message` | `text` | ja | Meddelandet om att spelaren lämnat, utelämnat för att inte skicka något. Valfritt. |
+| `kicked` | `bool` | nej | Om spelaren lämnar för att någon sparkade ut spelaren. Utelämnas annars. Sedan 1.21. Valfritt. |
 
 ## player_kick
 
@@ -100,6 +101,7 @@ En spelare sparkas ut. Att avbryta behåller spelaren.
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `reason` | `text` | ja | Orsaken som spelaren ser. |
 | `by_plugin` | `bool` | nej | Om en plugin bad om det med `player_kick`, och inte `/kick`. Sedan 1.21. |
+| `leave_message` | `text` | ja | Det alla andra får veta när spelaren lämnar, med bara namnet. Efter `/kick` används det bara om en hanterare ändrar det. Utelämnas det får ingen veta något. Sedan 1.21. Valfritt. |
 
 ## player_move_block
 

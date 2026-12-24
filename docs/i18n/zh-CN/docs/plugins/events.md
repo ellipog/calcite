@@ -216,8 +216,8 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"player_join_place"` | 否 | `connection`, `player`, `world`*, `at`*, `yaw`*, `pitch`*, `first` |
 | `"player_join"` | 否 | `player`、`message`*? |
 | `"hot_restart_adopt"` | 否 | `player`、`how`、`connection`、`address`、`transferred` |
-| `"player_quit"` | 否 | `player`、`message`*? |
-| `"player_kick"` | 是 | `player`、`reason`*、`by_plugin` |
+| `"player_quit"` | 否 | `player`、`message`*?、`kicked`? |
+| `"player_kick"` | 是 | `player`、`reason`*、`by_plugin`、`leave_message`*? |
 | `"player_transfer"` | 是 | `player`、`host`*、`port`* |
 | `"player_move"` | 是 | `player`、`from`、`to`、`from_yaw`、`from_pitch`、`to_yaw`、`to_pitch` |
 | `"player_move_block"` | 是 | `player`、`from`、`to`、`cause` |
