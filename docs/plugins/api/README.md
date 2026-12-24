@@ -166,7 +166,7 @@ A plugin requests capabilities in `plugin.toml`. By default it gets all of them,
 | `files` | 7 | yes | Read and write files inside the plugin's own folder. |
 | `sqlite` | 8 | yes | Use the plugin's own SQLite database. |
 | `registries` | 9 | no | Register custom content, which changes saved worlds and what clients must know. |
-| `providers` | 10 | no | Wrap or replace a game system. |
+| `providers` | 10 | no | Wrap or replace a game system. With `require-trusted-plugins=true`, a permissions provider's yes to one of Minecraft's commands only counts if the plugin also has `session_op`, and its no always does. |
 | `dynamic_worlds` | 11 | no | Create and unload worlds. |
 | `console` | 12 | no | Run commands as the console. |
 | `net_http` | 13 | no | Make HTTP and HTTPS requests to other hosts. |
@@ -174,7 +174,7 @@ A plugin requests capabilities in `plugin.toml`. By default it gets all of them,
 | `raw_packets` | 15 | no | Read, change and cancel the raw packets clients send and are sent, send raw packets, and change handshakes. |
 | `auth` | 16 | no | Decide logins as the authentication provider. |
 | `modded_clients` | 17 | no | Register custom payload channels and configuration tasks, send custom payloads, remap registry IDs per connection, register items with no `base`, which only a modded client shows, register blocks a vanilla client would be shown otherwise than the server has them, and register entities whose dimensions differ from their vanilla `template`. |
-| `session_op` | 18 | no | Override online players' operator levels until disconnect. With `require-trusted-plugins=true`, needs an explicit grant, even for trusted plugins. |
+| `session_op` | 18 | no | Override online players' operator levels until disconnect. With `require-trusted-plugins=true`, needs an explicit grant, even for trusted plugins. There, a permissions provider also needs it for its yes to one of Minecraft's commands to count. |
 | `management_rpc` | 19 | no | Register methods on the management server's JSON-RPC API, which its clients call with the management secret. |
 | `moderation` | 20 | no | Read, create and conditionally remove player bans. |
 | `mine_as_player` | 21 | no | Request additional survival mining actions after a player mines a block. With `require-trusted-plugins=true`, needs an explicit grant, even for trusted plugins. |
