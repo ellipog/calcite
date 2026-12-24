@@ -1,0 +1,318 @@
+// What's given for something, where a player's to come back, and how vehicles and mobs get about, out of
+// the server's events for them, and what listeners change of it, against the stand-in host.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.beds
+import jrt.classes.{
+    COMPONENT, ENTITY, ENTITY_MOVE_EVENT, EVENT_PRIORITY, EVENT_RESULT, JAVA_PLUGIN, OBJECT, PIGLIN_BARTER_EVENT, PLAYER_BED_ENTER_EVENT, PLAYER_BED_FAIL_ENTER_EVENT, PLAYER_PURCHASE_EVENT,
+    PLAYER_SET_SPAWN_EVENT, PLAYER_SPAWN_CHANGE_EVENT,
+    VEHICLE_BLOCK_COLLISION_EVENT, VEHICLE_ENTITY_COLLISION_EVENT, VEHICLE_UPDATE_EVENT,
+}
+import jrt.component.{component_from_json, json_of}
+import jrt.dealings
+import jrt.entity_host.{body, spawn}
+import jrt.enums_bukkit.{known}
+import jrt.events
+import jrt.happenings.{Happening, Reply}
+import jrt.items.{stack_ref}
+import jrt.object.{text_of}
+import jrt.outside.{Place}
+import jrt.players.{player_ref}
+import jrt.plugins
+import jrt.respawns
+import jrt.spawn_points
+import jrt.vm.{Vm}
+import jrt.ways
+import jrt.worlds.{location_at}
+import std.nbt.{Tag, parse_snbt}
+
+const PLUGIN_YML: str = ##"
+    name: Dealings
+    version: '1.0'
+    main: a.Main
+    "##
+
+const BARTER: str = "world:1L,item:\{id:\"minecraft:gold_ingot\",count:1\},items:[\{id:\"minecraft:gravel\",count:9\}]"
+const TRADE: str = "player:1L,offer:\{buy:\{id:\"minecraft:emerald\",count:2\},sell:\{id:\"minecraft:bread\",count:6\},maxUses:16,uses:3,xp:1,rewardExp:1b\},gives_xp:1b,counts:1b"
+const SPAWN: str = "player:1L,why:\"bed\",world:1L,to:[4.0d,65.0d,-7.0d],yaw:90.0f,pitch:0.0f,forced:0b,tells:1b,message:\{translate:\"block.minecraft.set_spawn\"\}"
+const MOVE: str = "world:1L,from:[1.0d,64.0d,1.0d],to:[1.5d,64.0d,1.0d],from_yaw:0.0f,from_pitch:0.0f,yaw:45.0f,pitch:10.0f"
+
+fn main() {
+    told()
+    changed()
+    refused()
+    own_spawn()
+    in_bed()
+    println("dealings: all passed")
+}
+
+/// A machine with a plugin that's enabled, a world and Ann, who's player 1.
+fn server(does: fn(mut Vm, Ref, Ref, Ref) ! Thrown) -> Vm {
+    var vm = start()
+    vm.resources.insert("plugin.yml", String(PLUGIN_YML).to_bytes())
+    vm.host.add_world("minecraft:overworld", -64, 384)
+    _ = vm.host.add_player("Ann", 1.5, 64.0, -2.5)
+    let made = vm.new_object(JAVA_PLUGIN)
+    plugins.init(mut vm, made)!
+    plugins.load(mut vm, made)
+    assert(plugins.enable(mut vm, made), "the plugin is enabled")
+    // The purchase's list has the trade in it, and the collision's both of its kinds.
+    for class in [
+        ENTITY_MOVE_EVENT, PIGLIN_BARTER_EVENT, PLAYER_BED_ENTER_EVENT, PLAYER_BED_FAIL_ENTER_EVENT, PLAYER_PURCHASE_EVENT, PLAYER_SET_SPAWN_EVENT, PLAYER_SPAWN_CHANGE_EVENT,
+        VEHICLE_BLOCK_COLLISION_EVENT, VEHICLE_UPDATE_EVENT,
+    ] {
+        let kind = vm.class_object(class)
+        let listener = vm.new_object(OBJECT)
+        let executor = vm.new_object(OBJECT)
+        let priority = known(mut vm, EVENT_PRIORITY, "NORMAL")
+        let name = vm.new_text("Dealings")
+        let plugin = plugins.plugin_named(mut vm, NULL, name)!
+        events.register_event(mut vm, NULL, kind, listener, priority, executor, plugin)!
+    }
+    vm.hooks.execute_event = does
+    // So that nothing else has Ann's number.
+    _ = born(mut vm, "pig")
+    return vm
+}
+
+/// The handle of a new entity.
+fn born(vm: mut Vm, kind: str) -> i32 {
+    let at = Place { world: "minecraft:overworld", x: 4.5, y: 65.0, z: 4.5, yaw: 0.0, pitch: 0.0 }
+    let who = spawn(mut vm.host, "minecraft:{kind}", at, Tag.Compound(LinkedMap())) else panic("not there")
+    vm.host.done.clear()
+    let has = body(vm.host, who) else panic("no body")
+    return has.number
+}
+
+type Told = fn(mut Vm, Happening, mut Reply)
+
+/// What a handler answers to an event with these fields.
+fn ask(vm: mut Vm, run: Told, fields: String) -> String {
+    let Tag.Compound(all) = parse_snbt("\{{fields}\}")! else panic("no fields")
+    var reply = Reply()
+    run(mut vm, Happening { fields: all }, mut reply)
+    let changes = reply.changes.map(|c| "{c.0}={c.1}").join(" ")
+    return if reply.cancelled ?? false { "cancelled {changes}".trim() } else { changes }
+}
+
+fn saw(vm: mut Vm) -> String {
+    let all = vm.host.done.join("\n")
+    vm.host.done.clear()
+    return all
+}
+
+fn same(is: String, should: str) {
+    assert(is == should, "\nis:     {is}\nshould: {should}")
+}
+
+fn say(vm: mut Vm, o: Ref) -> String {
+    if o == NULL {
+        return "null"
+    }
+    if vm.is_a(o, ENTITY) {
+        let name = vm.class_name(vm.class_of(o)!)
+        return if let at = name.find_last(".") { name[at + 1..].copy() } else { name }
+    }
+    if vm.is_a(o, COMPONENT) {
+        return json_of(vm, o)!
+    }
+    return text_of(mut vm, o)!
+}
+
+// How many things and numbers each event has besides who does it.
+fn parts(vm: Vm, event: Ref) -> (usize, usize) {
+    for (class, refs, prims) in [
+        (PIGLIN_BARTER_EVENT, 2usize, 0usize), (PLAYER_PURCHASE_EVENT, 2, 2), (PLAYER_SPAWN_CHANGE_EVENT, 2, 1), (PLAYER_SET_SPAWN_EVENT, 3, 2), (VEHICLE_ENTITY_COLLISION_EVENT, 1, 0),
+        (VEHICLE_BLOCK_COLLISION_EVENT, 2, 0), (ENTITY_MOVE_EVENT, 2, 0),
+    ] {
+        if vm.is_a(event, class) {
+            return (refs, prims)
+        }
+    }
+    return (0, 0)
+}
+
+fn seen(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let class = vm.class_name(vm.class_of(event)!)
+    var line: List<String> = [if let at = class.find_last(".") { class[at + 1..].copy() } else { class }]
+    let (refs, prims) = parts(vm, event)
+    for at in 1..=refs + 1 {
+        let o = vm.peek_r(event, at)
+        line.push(say(mut vm, o))
+    }
+    for at in 2..prims + 2 {
+        line.push("{vm.peek_i(event, at)}")
+    }
+    if vm.is_a(event, ENTITY_MOVE_EVENT) {
+        line.push("{events.has_changed_position(vm, event)!} {events.has_changed_block(vm, event)!} {events.has_changed_orientation(vm, event)!}")
+    }
+    vm.host.done.push(line.join(" "))
+}
+
+fn told() {
+    var vm = server(seen)
+    let cow = born(mut vm, "cow")
+    let piglin = born(mut vm, "piglin")
+    let villager = born(mut vm, "villager")
+    let cart = born(mut vm, "minecart")
+    let there = "Location\{world=CraftWorld\{key=minecraft:overworld\},x=4.0,y=65.0,z=-7.0,pitch=0.0,yaw=90.0\}"
+    let rows: List<(Told, String, String)> = [
+        (dealings.bartered, "entity:{piglin}L,{BARTER}", "PiglinBarterEvent CraftPiglin ItemStack\{GOLD_INGOT x 1\} [ItemStack\{GRAVEL x 9\}]"),
+        (dealings.traded, "{TRADE},merchant:{villager}L", "PlayerTradeEvent CraftPlayer CraftVillager * 1 1"),
+        // Nobody has a plugin's merchant open here.
+        (dealings.traded, TRADE, ""),
+        (spawn_points.spawn_set, SPAWN, "PlayerSpawnChangeEvent CraftPlayer {there} BED 0\nPlayerSetSpawnEvent CraftPlayer BED {there} \{\"translate\":\"block.minecraft.set_spawn\"\} 0 1"),
+        (ways.collided, "entity:{cart}L,world:1L,other:{cow}L,boards:1b", "VehicleEntityCollisionEvent CraftMinecartRideable CraftCow"),
+        (ways.collided, "entity:{cart}L,world:1L,pos:[I;3,64,3],motion:[0.5d,0.0d,0.0d],boards:0b", "VehicleBlockCollisionEvent CraftMinecartRideable * 0.5,0.0,0.0"),
+        (ways.walked, "entity:{cow}L,{MOVE}", "EntityMoveEvent CraftCow Location\{world=CraftWorld\{key=minecraft:overworld\},x=1.0,y=64.0,z=1.0,pitch=0.0,yaw=0.0\} Location\{world=CraftWorld\{key=minecraft:overworld\},x=1.5,y=64.0,z=1.0,pitch=10.0,yaw=45.0\} true false true"),
+    ]
+    for (run, fields, line) in rows {
+        same(ask(mut vm, run, fields), "")
+        let is = saw(mut vm)
+        if let at = line.find("*") {
+            assert(is.starts_with(line[..at]) and is.ends_with(line[at + 1..]), "\nis:     {is}\nshould: {line}")
+        } else {
+            assert(is == line, "\nis:     {is}\nshould: {line}")
+        }
+    }
+    let Tag.Compound(all) = parse_snbt("\{entity:{cart}L,world:1L\}")! else panic("no fields")
+    ways.ticked(mut vm, Happening { fields: all })
+    same(saw(mut vm), "VehicleUpdateEvent CraftMinecartRideable")
+}
+
+// Each event changed as its listeners may, which the server is told of.
+fn alters(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let there = location_at(mut vm, Place { world: "minecraft:overworld", x: 8.5, y: 70.0, z: 9.5, yaw: 12.0, pitch: 3.0 })
+    if vm.is_a(event, PIGLIN_BARTER_EVENT) {
+        let milk = stack_ref(mut vm, parse_snbt("\{id:\"minecraft:milk_bucket\",count:1\}")!)
+        let list = vm.peek_r(event, 3)
+        _ = try (vm.hooks.add)(mut vm, list, milk)
+    } else if vm.is_a(event, PLAYER_PURCHASE_EVENT) {
+        vm.put_i(event, 2, 0)
+        vm.put_i(event, 3, 0)
+    } else if vm.is_a(event, PLAYER_SPAWN_CHANGE_EVENT) {
+        vm.put_i(event, 2, 1)
+    } else if vm.is_a(event, PLAYER_SET_SPAWN_EVENT) {
+        vm.put_r(event, 3, there)
+        let words = component_from_json(mut vm, "\"Home\"")!
+        vm.put_r(event, 4, words)
+    } else if vm.is_a(event, ENTITY_MOVE_EVENT) {
+        vm.put_r(event, 3, there)
+    } else {
+        // The flag for boarding, which says nothing of a push.
+        vm.put_i(event, 2, 1)
+    }
+}
+
+fn changed() {
+    var vm = server(alters)
+    let cow = born(mut vm, "cow")
+    let piglin = born(mut vm, "piglin")
+    let villager = born(mut vm, "villager")
+    let cart = born(mut vm, "minecart")
+    let bartered = ask(mut vm, dealings.bartered, "entity:{piglin}L,{BARTER}")
+    assert(bartered.starts_with("items=[") and bartered.contains("gravel") and bartered.contains("milk_bucket"), bartered)
+    same(ask(mut vm, dealings.traded, "{TRADE},merchant:{villager}L"), "gives_xp=0b counts=0b")
+    same(ask(mut vm, spawn_points.spawn_set, SPAWN), "to=[8.5d,70.0d,9.5d] yaw=12.0f pitch=3.0f forced=1b message=\"Home\"")
+    same(ask(mut vm, ways.collided, "entity:{cart}L,world:1L,other:{cow}L,boards:1b"), "cancelled")
+    same(ask(mut vm, ways.collided, "entity:{cart}L,world:1L,other:{cow}L,boards:0b"), "")
+    same(ask(mut vm, ways.walked, "entity:{cow}L,{MOVE}"), "to=[8.5d,70.0d,9.5d] yaw=12.0f pitch=3.0f")
+}
+
+fn cancels(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    try events.set_cancelled(mut vm, event, true)
+}
+
+fn refused() {
+    var vm = server(cancels)
+    let cow = born(mut vm, "cow")
+    let piglin = born(mut vm, "piglin")
+    let villager = born(mut vm, "villager")
+    let cart = born(mut vm, "minecart")
+    let rows: List<(Told, String)> = [
+        (dealings.bartered, "entity:{piglin}L,{BARTER}"),
+        (dealings.traded, "{TRADE},merchant:{villager}L"),
+        (spawn_points.spawn_set, SPAWN),
+        (ways.collided, "entity:{cart}L,world:1L,other:{cow}L,boards:0b"),
+        (ways.walked, "entity:{cow}L,{MOVE}"),
+    ]
+    for (run, fields) in rows {
+        same(ask(mut vm, run, fields), "cancelled")
+    }
+}
+
+// What listeners say of a bed: nothing, that they get in, that they don't, and other words for it.
+fn sees_bed(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let (kind, refs, off) = if vm.is_a(event, PLAYER_BED_ENTER_EVENT) { ("enter", [3usize, 4], try beds.is_kept_up(mut vm, event)) } else { ("fail", [2usize, 5], false) }
+
+    var words: List<String> = [String(kind)]
+    for at in refs {
+        let o = vm.peek_r(event, at)
+        words.push(say(mut vm, o))
+    }
+    words.push(if kind == "fail" { "{vm.peek_i(event, 2)}" } else { "{off}" })
+    vm.host.done.push(words.join(" "))
+}
+
+fn allows_bed(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    if vm.is_a(event, PLAYER_BED_ENTER_EVENT) {
+        let allow = known(mut vm, EVENT_RESULT, "ALLOW")
+        vm.put_r(event, 4, allow)
+    }
+}
+
+fn denies_bed(vm: mut Vm, executor: Ref, listener: Ref, event: Ref) ! Thrown {
+    if vm.is_a(event, PLAYER_BED_ENTER_EVENT) { try beds.keep_up(mut vm, event, true) }
+    try sees_bed(mut vm, executor, listener, event)
+}
+
+fn rewords_bed(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    if vm.is_a(event, PLAYER_BED_FAIL_ENTER_EVENT) {
+        let words = component_from_json(mut vm, "\"Not here\"")!
+        vm.put_r(event, 5, words)
+        vm.put_i(event, 2, 0)
+    }
+}
+
+fn in_bed() {
+    let bed = "player:1L,world:1L,pos:[I;4,64,4],what:\"enter\""
+    let good = "{bed},result:\"ok\",allows:1b"
+    let far = "{bed},result:\"too_far_away\",allows:0b,message:\{translate:\"block.minecraft.bed.too_far_away\"\}"
+    let bursts = "{bed},result:\"explosion\",allows:0b,explodes:1b,message:\"Bad idea\""
+    for (does, fields, answers, line) in [
+        (sees_bed, good.copy(), "", "enter OK DEFAULT false"),
+        (sees_bed, far.copy(), "", "enter TOO_FAR_AWAY DEFAULT true\nfail TOO_FAR_AWAY \{\"translate\":\"block.minecraft.bed.too_far_away\"\} 0"),
+        (sees_bed, bursts.copy(), "", "enter EXPLOSION DEFAULT true\nfail EXPLOSION \"Bad idea\" 1"),
+        (allows_bed, good.copy(), "", ""),
+        (allows_bed, far.copy(), "allows=1b", ""),
+        (denies_bed, good.copy(), "cancelled", "enter OK DENY true\nfail OTHER_PROBLEM null 0"),
+        (denies_bed, bursts.copy(), "cancelled", "enter EXPLOSION DENY true\nfail OTHER_PROBLEM null 0"),
+        (rewords_bed, far.copy(), "message=\"Not here\"", ""),
+        (rewords_bed, bursts.copy(), "explodes=0b message=\"Not here\"", ""),
+    ] {
+        var vm = server(does)
+        same(ask(mut vm, beds.wants_in, fields.copy()), answers)
+        same(saw(mut vm), line)
+    }
+}
+
+// What a plugin sets itself its own listeners hear of, and may have it otherwise.
+fn own_spawn() {
+    for (does, should) in [
+        (seen, "PlayerSpawnChangeEvent * PLUGIN 1\nPlayerSetSpawnEvent * null 1 0\n*4,65,-7*"),
+        (alters, "*8,70,9*"),
+        (cancels, ""),
+    ] {
+        var vm = server(does)
+        let ann = vm.host.players[0].id
+        let player = player_ref(mut vm, ann)
+        let at = location_at(mut vm, Place { world: "minecraft:overworld", x: 4.0, y: 65.0, z: -7.0, yaw: 90.0, pitch: 0.0 })
+        respawns.put_respawn_forced(mut vm, player, at, true)!
+        let is = saw(mut vm)
+        var rest = is.copy()
+        for part in should.split("*") {
+            let from = rest.find(part) else panic("\nis:     {is}\nshould: {should}")
+            rest = rest[from + part.len()..].copy()
+        }
+    }
+}

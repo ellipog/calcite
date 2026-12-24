@@ -195,6 +195,7 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 | `by` | 尋ねる人のコンパウンド：エンティティのハンドル `entity`、その場所でない場合の `world`、`pos`、`turn`（ヨーとピッチ）、`@a` などのセレクターを使えるなら 1 にする byte の `selectors`。サーバーはそのパーミッションを確認しないので、先に確認してください。`by` がなければ、セレクターを使えないコンソールになります。 |
 | `world`、`pos` | `block_predicate` で調べるブロック。 |
 | `item` | `item_predicate` で調べるスタック。 |
+| `about` | `component` のスコアの `*` が指すエンティティのハンドル。 |
 
 答えもコンパウンドです：
 
@@ -202,7 +203,7 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 | --- | --- |
 | `read` | `text` の中で引数が終わる位置 `end` と、その内容 `value`。後で探すものを指す引数には `value` がありません。 |
 | `suggest` | `options`。それぞれに `text` があり、説明があれば `tooltip`、数値なら `number` も付きます。`start` と `end` は、候補が置き換える `text` の範囲です。最初の 16,384 個を返し、それより多いときは `total` が総数を示します。 |
-| `find` | `found`：セレクターが選ぶエンティティのハンドル、`game_profile` の各プレイヤーの `uuid` と `name`、座標が指す場所、`rotation` のヨーとピッチ、`angle` の数値、またはセレクターが選ぶ名前を入れた `message` のテキスト。 |
+| `find` | `found`：セレクターが選ぶエンティティのハンドル、`game_profile` の各プレイヤーの `uuid` と `name`、座標が指す場所、`rotation` のヨーとピッチ、`angle` の数値、セレクターが選ぶ名前を入れた `message` のテキスト、またはセレクター、スコア、NBT をその内容に置き換えた `component`。 |
 | `test` | `passed`：1 か 0。ロードされていないチャンクのブロックでは -1。 |
 
 引数が読めない場合や、指すはずの 1 体のエンティティがいない場合、答えには `error`（バニラのメッセージのテキストコンポーネント）と `cursor`（`text` の中の位置、なければ -1）だけが入ります。位置は Brigadier と同じく UTF-16 単位で数えます。

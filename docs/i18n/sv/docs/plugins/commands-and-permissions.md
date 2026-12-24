@@ -195,6 +195,7 @@ Frågan är ett NBT-compound:
 | `by` | Ett compound med vem som frågar: `entity`, handtaget till en entitet; `world`, `pos` och `turn` (yaw och pitch) om det inte är där entiteten är; och byten `selectors`, 1 om de får använda väljare som `@a`. Servern kontrollerar ingen behörighet för det, så kontrollera den först. Utan `by` är det konsolen, utan väljare. |
 | `world`, `pos` | Blocket som ett `block_predicate` prövas på. |
 | `item` | Stapeln som ett `item_predicate` prövas på. |
+| `about` | Handtaget till entiteten som `*` i poängen i en `component` står för. |
 
 Svaret är också ett compound:
 
@@ -202,7 +203,7 @@ Svaret är också ett compound:
 | --- | --- |
 | `read` | `end`, var i `text` argumentet slutar, och `value`, det som står där. Ett argument som pekar ut något som måste hittas har inget `value`. |
 | `suggest` | `options`, var och en med sin `text`, ett `tooltip` om den har ett och ett `number` om den är ett tal, och `start` och `end`, den del av `text` som de ersätter. De första 16 384 är med. Finns det fler säger `total` hur många. |
-| `find` | `found`: handtagen till entiteterna som en väljare plockar ut, `uuid` och `name` för varje spelare i en `game_profile`, platsen som koordinater pekar på, yaw och pitch för en `rotation`, talet för en `angle`, eller texten i ett `message` med namnen som väljarna i det plockar ut. |
+| `find` | `found`: handtagen till entiteterna som en väljare plockar ut, `uuid` och `name` för varje spelare i en `game_profile`, platsen som koordinater pekar på, yaw och pitch för en `rotation`, talet för en `angle`, texten i ett `message` med namnen som väljarna i det plockar ut, eller en `component` där väljarna, poängen och NBT-datan är utbytta mot det de visar. |
 | `test` | `passed`: 1, 0, eller -1 för ett block i en chunk som inte är inläst. |
 
 Går argumentet inte att läsa, eller finns inte den enda entitet det ska peka ut, har svaret bara `error`, vanillas meddelande som en textkomponent, och `cursor`, platsen i `text` eller -1 för ingen. Platser räknas i UTF-16-enheter, som i Brigadier.
