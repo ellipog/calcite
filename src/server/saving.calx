@@ -111,6 +111,15 @@ impl SaverFlush {
         self.to.send(Ask.Barrier(reply.sender()))
         return reply
     }
+
+    /// Has the journal let go of what it holds in the folder of the closed world `world`,
+    /// `Journal.forget_world`, and waits for it: why not, where some may be left.
+    pub fn forget_world(mut self, world: own String) ! String {
+        var reply = Receiver<String?>()
+        self.to.send(Ask.Forget(world, reply.sender()))
+        let why = reply.wait() else fail "the saver has stopped"
+        if let text = why { fail text }
+    }
 }
 
 /// What a level's chunk IO thread hands the chunks it has to write to, where they're kept by a storage
@@ -178,6 +187,9 @@ enum Ask {
     Handed(String, List<HandedChunk>, bool)
     TellHanded(String, ChunkGate)
     Prune(u64, Sender<bool>)
+    // The folder of a closed world whose records the journal's to let go of, and why it couldn't.
+    // It isn't counted among the saves handed over.
+    Forget(String, Sender<String?>)
     // A level's chunk IO thread, told after each batch how far the journal is on the disk.
     Gate(ChunkGate, String?)
     // A level's entity IO thread, told after each atomic batch how far the journal is on the disk.
@@ -863,11 +875,7 @@ impl Saver {
                 },
                 Ask.Barrier(to) => {
                     var flushed_ok = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held, now: true)
-                    if self.aside != none {
-                        self.land()
-                        // What couldn't be written of a full save's files is tried again now too.
-                        if self.owed.any() { flushed_ok = self.flush(0, 0, 0, 0, [], Deque<(Ask, bool, usize?)>(), now: true) }
-                    }
+                    if self.aside != none { flushed_ok = self.land_all(flushed_ok) }
                     entries = []
                     held = Deque<(Ask, bool, usize?)>()
                     tick = 0
@@ -1102,6 +1110,32 @@ impl Saver {
                     var reply = to
                     reply.send(only_its_own)
                     self.reply(lines)
+                },
+                Ask.Forget(world, to) => {
+                    // What waits may be of the world, and of others, so it's written first, and what the
+                    // disk refused before with it: written later, it would be in the world's folder again.
+                    // So are a full save's files, till when no other file is started that names the
+                    // world's `level.dat`.
+                    var flushed_ok = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held, now: true)
+                    if self.aside != none { flushed_ok = self.land_all(flushed_ok) }
+                    entries = []
+                    held = Deque<(Ask, bool, usize?)>()
+                    tick = 0
+                    first_tick = 0
+                    entity_seq = 0
+                    first_entity_seq = 0
+                    var why: String? = some(String("no journal is open"))
+                    if let j = self.journal.take() {
+                        var journal = j
+                        why = if not flushed_ok or not self.has_all() {
+                            some(String("what was saved before isn't on the disk"))
+                        } else {
+                            match journal.forget_world(world) { ok => none, err(e) => some(e) }
+                        }
+                        self.journal = some(journal)
+                    }
+                    var reply = to
+                    reply.send(why)
                 },
                 Ask.Hold | Ask.Release => {},
                 Ask.Kept(to) => {
@@ -1695,6 +1729,13 @@ impl Saver {
         self.landed()
     }
 
+    // As `land`, with what couldn't be written of a full save's files tried again now too. Returns
+    // whether it's all on the disk, where what was flushed before is `flushed_ok`.
+    fn land_all(mut self, flushed_ok: bool) -> bool {
+        self.land()
+        return if self.owed.any() { self.flush(0, 0, 0, 0, [], Deque<(Ask, bool, usize?)>(), now: true) } else { flushed_ok }
+    }
+
     // Once a full save's files are all done with, the second step of its base, and all that waited for
     // them: the gates, and the answers in the order things were handed over. A file that couldn't be
     // written is tried again as any other is, and none of their records are let go of till a later full
@@ -2216,6 +2257,11 @@ fn grouped(group: mut Deque<Ask>, ask: own Ask, held: mut bool) -> bool {
         },
         Ask.SettleProviders(most) => {
             group.push_last(Ask.SettleProviders(most))
+            held = false
+            return true
+        },
+        Ask.Forget(world, to) => {
+            group.push_last(Ask.Forget(world, to))
             held = false
             return true
         },
