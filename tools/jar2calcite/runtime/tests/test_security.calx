@@ -3,9 +3,11 @@
 import code.{start}
 import jrt.aes.{Aes, Mode, open as open_sealed, run as run_aes, seal}
 import jrt.base.{NULL, Ref, Thrown}
+import jrt.big_integer.{held}
+import jrt.buffers
 import jrt.charsets.{byte_array, new_byte_array}
 import jrt.chars.{char_array}
-import jrt.classes.{DESKEY_SPEC, ECGEN_PARAMETER_SPEC, GCMPARAMETER_SPEC, IV_PARAMETER_SPEC, PBEKEY_SPEC, PKCS8_ENCODED_KEY_SPEC, SECRET_KEY_SPEC, SECURE_RANDOM, X509_ENCODED_KEY_SPEC}
+import jrt.classes.{DESKEY_SPEC, ECGEN_PARAMETER_SPEC, GCMPARAMETER_SPEC, IV_PARAMETER_SPEC, PBEKEY_SPEC, PKCS8_ENCODED_KEY_SPEC, RSAPRIVATE_KEY_SPEC, RSAPUBLIC_KEY_SPEC, SECRET_KEY_SPEC, SECURE_RANDOM, X509_ENCODED_KEY_SPEC}
 import jrt.curve_keys
 import jrt.curves
 import jrt.curves.{Curve}
@@ -14,6 +16,7 @@ import jrt.ids
 import jrt.ids.{next_bytes, next_int_below}
 import jrt.security
 import jrt.tls
+import jrt.security_more
 import jrt.vm.{MESSAGE, Vm}
 import std.bigint.{BigInt}
 import std.bytes.{from_hex, hex}
@@ -36,7 +39,100 @@ fn main() {
     encrypted_connections(mut vm)
     randoms(mut vm)
     seeds_followed(mut vm)
+    in_buffers(mut vm)!
+    inside_keys(mut vm)!
     println("security: all passed")
+}
+
+fn buffer(vm: mut Vm, bytes: List<u8>) -> Ref ! Thrown {
+    let array = new_byte_array(mut vm, bytes)
+    return try buffers.wrap(mut vm, array)
+}
+
+fn in_buffers(vm: mut Vm) ! Thrown {
+    let name = t(mut vm, "SHA-256")
+    let d = try security.digest_named(mut vm, name)
+    let abc = try buffer(mut vm, "xabc".to_bytes())
+    _ = try buffers.set_position(mut vm, abc, 1)
+    try security_more.digest_buffer(mut vm, d, abc)
+    let made = try security.digest_finish(mut vm, d)
+    is(hex(try byte_array(vm, made)), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "MessageDigest.update of a buffer")
+    assert((try buffers.remaining(vm, abc)) == 0, "which is read then")
+
+    let c = cipher(mut vm, "AES/CBC/PKCS5Padding", 1, NIST_KEY, "000102030405060708090a0b0c0d0e0f")
+    let plain = try buffer(mut vm, "a vote".to_bytes())
+    let small = try buffer(mut vm, [0u8; 8].to_list())
+    if let err(e) = security_more.cipher_finish_buffers(mut vm, c, plain, small) {
+        is(told(mut vm, e), "javax.crypto.ShortBufferException: Need at least 16 bytes of space in output buffer", "a buffer with too little room")
+    } else {
+        panic("16 bytes fit in 8")
+    }
+    let again = try buffer(mut vm, "a vote".to_bytes())
+    let out = try buffer(mut vm, [0u8; 20].to_list())
+    assert((try security_more.cipher_finish_buffers(mut vm, c, again, out)) == 16 and (try buffers.position(vm, out)) == 16, "Cipher.doFinal into a buffer")
+    let back = cipher(mut vm, "AES/CBC/PKCS5Padding", 2, NIST_KEY, "000102030405060708090a0b0c0d0e0f")
+    _ = try buffers.flip(mut vm, out)
+    let text = try buffer(mut vm, [0u8; 16].to_list())
+    assert((try security_more.cipher_finish_buffers(mut vm, back, out, text)) == 6, "and back")
+    _ = try buffers.flip(mut vm, text)
+    assert((try buffers.take_bytes(mut vm, text, 99)) == "a vote".to_bytes(), "the same")
+
+    let mac = t(mut vm, "HmacSHA256")
+    let m = try security.mac_named(mut vm, mac)
+    let key = secret(mut vm, hex([0x0Bu8; 20]))
+    try security_more.mac_init_spec(mut vm, m, key, NULL)
+    let hi = try buffer(mut vm, "Hi There".to_bytes())
+    try security_more.mac_buffer(mut vm, m, hi)
+    let ones = [1u8; 34]
+    let into = new_byte_array(mut vm, ones.to_list())
+    try security_more.mac_finish_at(mut vm, m, into, 1)
+    is(hex(try byte_array(vm, into)), "01b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff701", "Mac.doFinal into an array")
+    let its = try security_more.provider_crypto(mut vm, m)
+    let provider = try security.get_name(vm, its)
+    is(try vm.text(provider), "SunJCE", "Mac.getProvider")
+}
+
+fn inside_keys(vm: mut Vm) ! Thrown {
+    let rsa = t(mut vm, "RSA")
+    let g = try security.pairs_named(mut vm, rsa)
+    try security.pairs_init(mut vm, g, 512)
+    let pair = try security.pairs_make(mut vm, g)
+    let a = try security.pair_public(vm, pair)
+    let b = try security.pair_private(vm, pair)
+    let p = try held(vm, try security_more.prime_p(vm, b))
+    let q = try held(vm, try security_more.prime_q(vm, b))
+    let n = try held(vm, try security.rsa_modulus(vm, a))
+    let d = try held(vm, try security.rsa_private_exponent(vm, b))
+    let dp = try held(vm, try security_more.exponent_p(mut vm, b))
+    let back = try held(vm, try security_more.coefficient(mut vm, b))
+    let one = BigInt.from(1)
+    assert(p * q == n and d % (p - one) == dp and back * q % p == one, "what a private key has of its primes")
+
+    let f = try security.keys_named(mut vm, rsa)
+    for (key, class, name) in [(a, RSAPUBLIC_KEY_SPEC, "RSAPublicKeySpec"), (a, X509_ENCODED_KEY_SPEC, "X509EncodedKeySpec"), (b, RSAPRIVATE_KEY_SPEC, "RSAPrivateKeySpec"), (b, PKCS8_ENCODED_KEY_SPEC, "PKCS8EncodedKeySpec")] {
+        let kind = vm.class_object(class)
+        let spec = try security_more.key_spec(mut vm, f, key, kind)
+        assert(vm.class_at(spec) == class, "KeyFactory.getKeySpec gives a {name}")
+        if key == a {
+            let made = try security.keys_public(mut vm, f, spec)
+            assert(try security.key_equals(mut vm, a, made), "a key from its {name}")
+        }
+    }
+    let other = vm.class_object(RSAPUBLIC_KEY_SPEC)
+    if let err(e) = security_more.key_spec(mut vm, f, b, other) {
+        assert(told(mut vm, e).starts_with("java.security.spec.InvalidKeySpecException: "), "a private key's public numbers")
+    } else {
+        panic("a private key gave a public one's spec")
+    }
+
+    let spec = vm.new_object(PBEKEY_SPEC)
+    let password = char_array(mut vm, "pw".to_bytes().map(|c| u16(c)))
+    let salt = new_byte_array(mut vm, "salt".to_bytes())
+    try security.pbe_init_all(mut vm, spec, password, salt, 1000, 256)
+    assert((try security_more.pbe_rounds(vm, spec)) == 1000 and (try security_more.pbe_bits(vm, spec)) == 256, "PBEKeySpec's numbers")
+    assert((try byte_array(vm, try security_more.pbe_salt(mut vm, spec))) == "salt".to_bytes(), "and its salt")
+    try security.pbe_clear(mut vm, spec)
+    if let err(e) = security_more.pbe_password(mut vm, spec) { is(told(mut vm, e), "java.lang.IllegalStateException: password has been cleared", "a cleared password") } else { panic("a cleared password was given") }
 }
 
 fn is(got: String, want: String, why: String) {

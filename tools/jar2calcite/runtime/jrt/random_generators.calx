@@ -1,0 +1,509 @@
+module jrt.random_generators
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION, L128_X1024_MIX, L128_X128_MIX, L128_X256_MIX, L32_X64_MIX, L64_X1024_MIX, L64_X128_MIX, L64_X128_STAR_STAR, L64_X256_MIX, RANDOM, RANDOM_FROM, SECURE_RANDOM, SPLITTABLE_RANDOM, UNSUPPORTED_OPERATION_EXCEPTION, XOROSHIRO_128, XOSHIRO_256}
+import jrt.ids.{float_down, random_init}
+import jrt.lang.{next_down}
+import jrt.split_random as splitting
+import jrt.vm.{Vm}
+import std.java.math as jm
+
+// `RandomGenerator`, what it does for a class that only has a `nextLong` of its own, and the generators it gives by
+// name. How those work is published: the first eight in Steele and Vigna, "LXM: better splittable pseudorandom number
+// generators (and almost as fast)" (2021), and the last two in Blackman and Vigna, "Scrambled linear pseudorandom
+// number generators" (2021). Java starts them from numbers nobody can foretell, so theirs aren't Java's.
+
+// What the methods that aren't a class's own go by.
+
+//@ java/util/random/RandomGenerator.isDeprecated()Z
+pub fn is_deprecated(vm: Vm, this: Ref) -> bool ! Thrown {
+    _ = try vm.class_of(this)
+    return false
+}
+
+//@ java/util/random/RandomGenerator.nextInt()I
+pub fn next_int(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap((try (vm.hooks.random_long)(mut vm, this)) >> 32)
+}
+
+//@ java/util/random/RandomGenerator.nextBoolean()Z
+pub fn next_bool(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try (vm.hooks.random_int)(mut vm, this)) < 0
+}
+
+//@ java/util/random/RandomGenerator.nextFloat()F
+pub fn next_float(vm: mut Vm, this: Ref) -> f32 ! Thrown {
+    return f32.nearest((try (vm.hooks.random_int)(mut vm, this)) >>> 8) / 16777216.0f32
+}
+
+//@ java/util/random/RandomGenerator.nextDouble()D
+pub fn next_double(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    return f64.nearest((try (vm.hooks.random_long)(mut vm, this)) >>> 11) * f64.from_bits(0x3CA0000000000000)
+}
+
+fn check(vm: mut Vm, is_right: bool, message: str) ! Thrown {
+    if not is_right {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, message)
+    }
+}
+
+const POSITIVE: str = "bound must be positive"
+const GREATER: str = "bound must be greater than origin"
+const FINITE: str = "bound must be finite and positive"
+
+// Drawn again where some results would come up more often.
+fn between(vm: mut Vm, this: Ref, low: i64, high: i64, wide: bool) -> i64 ! Thrown {
+    let n = high.wrapping_sub(low)
+    loop {
+        let r = if wide { try (vm.hooks.random_long)(mut vm, this) } else { i64(try (vm.hooks.random_int)(mut vm, this)) }
+        if n <= 0 or (not wide and n > 0x7fffffff) {
+            // The range is wider than the numbers count.
+            if r >= low and r < high { return r }
+            continue
+        }
+        if n & (n - 1) == 0 {
+            return (r & (n - 1)) + low
+        }
+        let u = if wide { r >>> 1 } else { (r & 0xffffffff) >> 1 }
+        let most: i64 = if wide { i64.MAX } else { 0x7fffffff }
+        if u - u % n <= most - (n - 1) {
+            return u % n + low
+        }
+    }
+}
+
+//@ java/util/random/RandomGenerator.nextInt(I)I
+pub fn next_int_below(vm: mut Vm, this: Ref, bound: i32) -> i32 ! Thrown {
+    try check(mut vm, bound > 0, POSITIVE)
+    return i32.wrap(try between(mut vm, this, 0, i64(bound), false))
+}
+
+//@ java/util/random/RandomGenerator.nextInt(II)I
+pub fn next_int_between(vm: mut Vm, this: Ref, low: i32, high: i32) -> i32 ! Thrown {
+    try check(mut vm, low < high, GREATER)
+    return i32.wrap(try between(mut vm, this, i64(low), i64(high), false))
+}
+
+//@ java/util/random/RandomGenerator.nextLong(J)J
+pub fn next_long_below(vm: mut Vm, this: Ref, bound: i64) -> i64 ! Thrown {
+    try check(mut vm, bound > 0, POSITIVE)
+    return try between(mut vm, this, 0, bound, true)
+}
+
+//@ java/util/random/RandomGenerator.nextLong(JJ)J
+pub fn next_long_between(vm: mut Vm, this: Ref, low: i64, high: i64) -> i64 ! Thrown {
+    try check(mut vm, low < high, GREATER)
+    return try between(mut vm, this, low, high, true)
+}
+
+//@ java/util/random/RandomGenerator.nextFloat(F)F
+pub fn next_float_below(vm: mut Vm, this: Ref, bound: f32) -> f32 ! Thrown {
+    try check(mut vm, bound > 0.0f32 and bound.is_finite(), FINITE)
+    let r = (try (vm.hooks.next_float)(mut vm, this)) * bound
+    return if r >= bound { float_down(bound) } else { r }
+}
+
+//@ java/util/random/RandomGenerator.nextFloat(FF)F
+pub fn next_float_between(vm: mut Vm, this: Ref, low: f32, high: f32) -> f32 ! Thrown {
+    try check(mut vm, low < high and (high - low).is_finite(), GREATER)
+    let r = (try (vm.hooks.next_float)(mut vm, this)) * (high - low) + low
+    return if r >= high { float_down(high) } else { r }
+}
+
+//@ java/util/random/RandomGenerator.nextDouble(D)D
+pub fn next_double_below(vm: mut Vm, this: Ref, bound: f64) -> f64 ! Thrown {
+    try check(mut vm, bound > 0.0 and bound.is_finite(), FINITE)
+    let r = (try (vm.hooks.random_double)(mut vm, this)) * bound
+    return if r >= bound { next_down(bound) } else { r }
+}
+
+//@ java/util/random/RandomGenerator.nextDouble(DD)D
+pub fn next_double_between(vm: mut Vm, this: Ref, low: f64, high: f64) -> f64 ! Thrown {
+    try check(mut vm, low < high and (high - low).is_finite(), GREATER)
+    let r = (try (vm.hooks.random_double)(mut vm, this)) * (high - low) + low
+    return if r >= high { next_down(high) } else { r }
+}
+
+//@ java/util/random/RandomGenerator.nextBytes([B)V
+pub fn next_bytes(vm: mut Vm, this: Ref, out: Ref) ! Thrown {
+    let n = try vm.array_length(out)
+    var i = 0
+    while i < n {
+        var bits = try (vm.hooks.random_long)(mut vm, this)
+        for _ in 0..8 {
+            if i < n {
+                try vm.store_b(out, i, i32.wrap(bits))
+                bits = bits >> 8
+                i += 1
+            }
+        }
+    }
+}
+
+// Java takes these two from tables of McFarland's. They're spread the same here, and for a generator with a seed
+// they're other numbers.
+
+//@ java/util/random/RandomGenerator.nextGaussian()D
+pub fn next_gaussian(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    loop {
+        let a = (try (vm.hooks.random_double)(mut vm, this)) * 2.0 - 1.0
+        let b = (try (vm.hooks.random_double)(mut vm, this)) * 2.0 - 1.0
+        let s = a * a + b * b
+        if s < 1.0 and s != 0.0 {
+            return a * (jm.log(s) * -2.0 / s).sqrt()
+        }
+    }
+}
+
+//@ java/util/random/RandomGenerator.nextGaussian(DD)D
+pub fn next_gaussian_near(vm: mut Vm, this: Ref, middle: f64, spread: f64) -> f64 ! Thrown {
+    try check(mut vm, not (spread < 0.0), "standard deviation must be non-negative")
+    return middle + spread * try (vm.hooks.random_gaussian)(mut vm, this)
+}
+
+//@ java/util/random/RandomGenerator.nextExponential()D
+pub fn next_exponential(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    // One less it, so it's never the logarithm of 0.
+    return -jm.log(1.0 - try (vm.hooks.random_double)(mut vm, this))
+}
+
+// `Random.from`: a Random whose every method but `setSeed` is the generator's.
+
+//@ java/util/Random.from(Ljava/util/random/RandomGenerator;)Ljava/util/Random;
+pub fn random_from(vm: mut Vm, generator: Ref) -> Ref ! Thrown {
+    try vm.not_null(generator)
+    if vm.is_a(generator, RANDOM) {
+        return generator
+    }
+    let o = vm.new_object(RANDOM_FROM)
+    vm.put_r(o, 0, generator)
+    return o
+}
+
+//@ java/util/Random$RandomWrapper.setSeed(J)V
+pub fn from_set_seed(vm: mut Vm, this: Ref, _seed: i64) ! Thrown {
+    try vm.not_null(this)
+    fail Thrown.Ex(vm.new_object(UNSUPPORTED_OPERATION_EXCEPTION))
+}
+
+//@ java/util/Random$RandomWrapper.nextInt()I
+pub fn from_int(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let g = try vm.get_r(this, 0)
+    return try (vm.hooks.random_int)(mut vm, g)
+}
+
+//@ java/util/Random$RandomWrapper.nextInt(I)I
+pub fn from_int_below(vm: mut Vm, this: Ref, bound: i32) -> i32 ! Thrown {
+    let g = try vm.get_r(this, 0)
+    return try (vm.hooks.next_int)(mut vm, g, bound)
+}
+
+//@ java/util/Random$RandomWrapper.nextInt(II)I
+pub fn from_int_between(vm: mut Vm, this: Ref, low: i32, high: i32) -> i32 ! Thrown {
+    let g = try vm.get_r(this, 0)
+    return try (vm.hooks.random_int_in)(mut vm, g, low, high)
+}
+
+//@ java/util/Random$RandomWrapper.nextLong()J
+pub fn from_long(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    let g = try vm.get_r(this, 0)
+    return try (vm.hooks.random_long)(mut vm, g)
+}
+
+//@ java/util/Random$RandomWrapper.nextLong(J)J
+pub fn from_long_below(vm: mut Vm, this: Ref, bound: i64) -> i64 ! Thrown {
+    let g = try vm.get_r(this, 0)
+    return try (vm.hooks.random_long_below)(mut vm, g, bound)
+}
+
+//@ java/util/Random$RandomWrapper.nextLong(JJ)J
+pub fn from_long_between(vm: mut Vm, this: Ref, low: i64, high: i64) -> i64 ! Thrown {
+    let g = try vm.get_r(this, 0)
+    return try (vm.hooks.random_long_in)(mut vm, g, low, high)
+}
+
+//@ java/util/Random$RandomWrapper.nextFloat()F
+pub fn from_float(vm: mut Vm, this: Ref) -> f32 ! Thrown {
+    let g = try vm.get_r(this, 0)
+    return try (vm.hooks.next_float)(mut vm, g)
+}
+
+//@ java/util/Random$RandomWrapper.nextFloat(F)F
+pub fn from_float_below(vm: mut Vm, this: Ref, bound: f32) -> f32 ! Thrown {
+    let g = try vm.get_r(this, 0)
+    return try (vm.hooks.random_float_below)(mut vm, g, bound)
+}
+
+//@ java/util/Random$RandomWrapper.nextFloat(FF)F
+pub fn from_float_between(vm: mut Vm, this: Ref, low: f32, high: f32) -> f32 ! Thrown {
+    let g = try vm.get_r(this, 0)
+    return try (vm.hooks.random_float_in)(mut vm, g, low, high)
+}
+
+//@ java/util/Random$RandomWrapper.nextDouble()D
+pub fn from_double(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    let g = try vm.get_r(this, 0)
+    return try (vm.hooks.random_double)(mut vm, g)
+}
+
+//@ java/util/Random$RandomWrapper.nextDouble(D)D
+pub fn from_double_below(vm: mut Vm, this: Ref, bound: f64) -> f64 ! Thrown {
+    let g = try vm.get_r(this, 0)
+    return try (vm.hooks.random_double_below)(mut vm, g, bound)
+}
+
+//@ java/util/Random$RandomWrapper.nextDouble(DD)D
+pub fn from_double_between(vm: mut Vm, this: Ref, low: f64, high: f64) -> f64 ! Thrown {
+    let g = try vm.get_r(this, 0)
+    return try (vm.hooks.random_double_in)(mut vm, g, low, high)
+}
+
+//@ java/util/Random$RandomWrapper.nextBoolean()Z
+pub fn from_bool(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let g = try vm.get_r(this, 0)
+    return (try (vm.hooks.random_boolean)(mut vm, g)) != 0
+}
+
+//@ java/util/Random$RandomWrapper.nextBytes([B)V
+pub fn from_bytes(vm: mut Vm, this: Ref, out: Ref) ! Thrown {
+    let g = try vm.get_r(this, 0)
+    try (vm.hooks.random_bytes)(mut vm, g, out)
+}
+
+//@ java/util/Random$RandomWrapper.nextGaussian()D
+pub fn from_gaussian(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    let g = try vm.get_r(this, 0)
+    return try (vm.hooks.random_gaussian)(mut vm, g)
+}
+
+//@ java/util/Random$RandomWrapper.nextGaussian(DD)D
+pub fn from_gaussian_near(vm: mut Vm, this: Ref, middle: f64, spread: f64) -> f64 ! Thrown {
+    let g = try vm.get_r(this, 0)
+    return try (vm.hooks.random_gaussian_near)(mut vm, g, middle, spread)
+}
+
+//@ java/util/Random$RandomWrapper.nextExponential()D
+pub fn from_exponential(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    let g = try vm.get_r(this, 0)
+    return try (vm.hooks.random_exponential)(mut vm, g)
+}
+
+// The generators by name.
+
+const STATE: usize = 0
+const HIGH_STATE: usize = 1
+const ADDED: usize = 2
+const HIGH_ADDED: usize = 3
+const WORDS: usize = 4
+const AT: usize = 20
+
+const NAMED: [(str, i32); 12] = [
+    ("L32X64MixRandom", L32_X64_MIX), ("L64X128MixRandom", L64_X128_MIX), ("L64X128StarStarRandom", L64_X128_STAR_STAR),
+    ("L64X256MixRandom", L64_X256_MIX), ("L64X1024MixRandom", L64_X1024_MIX), ("L128X128MixRandom", L128_X128_MIX),
+    ("L128X256MixRandom", L128_X256_MIX), ("L128X1024MixRandom", L128_X1024_MIX), ("Xoroshiro128PlusPlus", XOROSHIRO_128),
+    ("Xoshiro256PlusPlus", XOSHIRO_256), ("SplittableRandom", SPLITTABLE_RANDOM), ("SecureRandom", SECURE_RANDOM),
+]
+
+//@ java/util/random/RandomGenerator.getDefault()Ljava/util/random/RandomGenerator;
+pub fn usual_generator(vm: mut Vm) -> Ref ! Thrown {
+    return try started(mut vm, L32_X64_MIX, NULL)
+}
+
+//@ java/util/random/RandomGenerator.of(Ljava/lang/String;)Ljava/util/random/RandomGenerator;
+pub fn named_generator(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    let text = try vm.text(name)
+    if text == "Random" {
+        let o = vm.new_object(RANDOM)
+        try random_init(mut vm, o)
+        return o
+    }
+    for (known, class) in NAMED {
+        if text == known {
+            if class == SPLITTABLE_RANDOM {
+                let o = vm.new_object(class)
+                splitting.init(mut vm, o)
+                return o
+            }
+            return if class == SECURE_RANDOM { vm.new_object(class) } else { try started(mut vm, class, NULL) }
+        }
+    }
+    fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "No implementation of the random number generator algorithm \"{text}\" is available")
+}
+
+// One that starts from the numbers of `source`, or of the host for null. What a first generator adds is odd, and the
+// second one's words aren't all 0.
+fn started(vm: mut Vm, class: i32, source: Ref) -> Ref ! Thrown {
+    let o = vm.new_object(class)
+    for at in 0..AT {
+        let bits = if source == NULL { i64.wrap(vm.host.random_bits()) } else { try (vm.hooks.random_long)(mut vm, source) }
+        vm.put_l(o, at, if at == ADDED or at == WORDS { bits | 1 } else { bits })
+    }
+    return o
+}
+
+//@ calcite/SplittingGenerator.split()Ljava/util/random/RandomGenerator$SplittableGenerator;
+pub fn split(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let class = try vm.class_of(this)
+    return try started(mut vm, class, this)
+}
+
+//@ calcite/SplittingGenerator.split(Ljava/util/random/RandomGenerator$SplittableGenerator;)Ljava/util/random/RandomGenerator$SplittableGenerator;
+pub fn split_by(vm: mut Vm, this: Ref, source: Ref) -> Ref ! Thrown {
+    let class = try vm.class_of(this)
+    try vm.not_null(source)
+    return try started(mut vm, class, source)
+}
+
+/// Puts one at a state of the second generator, with nothing in the first.
+pub fn set_words(vm: mut Vm, this: Ref, words: List<i64>) {
+    for at in 0..AT {
+        vm.put_l(this, at, 0)
+    }
+    for (k, one) in words.enumerate() {
+        vm.put_l(this, WORDS + k, one)
+    }
+}
+
+fn mix(given: u64) -> u64 {
+    var z = (given ^ (given >> 32)).wrapping_mul(0xdaba0b6eb09322e3)
+    z = (z ^ (z >> 32)).wrapping_mul(0xdaba0b6eb09322e3)
+    return z ^ (z >> 32)
+}
+
+fn mix_32(given: u32) -> u32 {
+    var z = (given ^ (given >> 16)).wrapping_mul(0xd36d884b)
+    z = (z ^ (z >> 16)).wrapping_mul(0xd36d884b)
+    return z ^ (z >> 16)
+}
+
+// The upper half of a product.
+fn high_of(a: u64, b: u64) -> u64 {
+    let (a_low, a_high) = (a & 0xffffffff, a >> 32)
+    let (b_low, b_high) = (b & 0xffffffff, b >> 32)
+    let low = a_low * b_low
+    let one = a_high * b_low + (low >> 32)
+    let other = a_low * b_high + (one & 0xffffffff)
+    return a_high * b_high + (one >> 32) + (other >> 32)
+}
+
+const TIMES: u64 = 0xd1342543de82ef95
+// Of the multiplier of 128 bits, whose upper half is 1.
+const TIMES_LOW: u64 = 0xd605bbb58c8abbfd
+
+// The first generator's state, of which the upper half is mixed when it has two, and on to its next.
+fn step_first(vm: mut Vm, this: Ref, is_wide: bool) -> u64 {
+    let low = u64.wrap(vm.peek_l(this, STATE))
+    let added = u64.wrap(vm.peek_l(this, ADDED))
+    if not is_wide {
+        vm.put_l(this, STATE, i64.wrap(low.wrapping_mul(TIMES).wrapping_add(added)))
+        return low
+    }
+    let high = u64.wrap(vm.peek_l(this, HIGH_STATE))
+    let product = low.wrapping_mul(TIMES_LOW)
+    let sum = product.wrapping_add(added)
+    let carry: u64 = if sum < product { 1 } else { 0 }
+    let up = high.wrapping_mul(TIMES_LOW).wrapping_add(high_of(low, TIMES_LOW)).wrapping_add(low).wrapping_add(u64.wrap(vm.peek_l(this, HIGH_ADDED))).wrapping_add(carry)
+    vm.put_l(this, STATE, i64.wrap(sum))
+    vm.put_l(this, HIGH_STATE, i64.wrap(up))
+    return high
+}
+
+fn word(vm: Vm, this: Ref, at: usize) -> u64 {
+    return u64.wrap(vm.peek_l(this, WORDS + at))
+}
+
+fn put_word(vm: mut Vm, this: Ref, at: usize, v: u64) {
+    vm.put_l(this, WORDS + at, i64.wrap(v))
+}
+
+// Two words, by the three distances of theirs.
+fn step_two(vm: mut Vm, this: Ref, a: i32, b: i32, c: i32) {
+    let first = word(vm, this, 0)
+    let second = word(vm, this, 1) ^ first
+    put_word(mut vm, this, 0, first.rotate_left(a) ^ second ^ (second << b))
+    put_word(mut vm, this, 1, second.rotate_left(c))
+}
+
+fn step_four(vm: mut Vm, this: Ref) {
+    let (x0, x1, x2, x3) = (word(vm, this, 0), word(vm, this, 1), word(vm, this, 2), word(vm, this, 3))
+    let (y2, y3) = (x2 ^ x0, x3 ^ x1)
+    put_word(mut vm, this, 0, x0 ^ y3)
+    put_word(mut vm, this, 1, x1 ^ y2)
+    put_word(mut vm, this, 2, y2 ^ (x1 << 17))
+    put_word(mut vm, this, 3, y3.rotate_left(45))
+}
+
+// Sixteen words, of which two change: the one it was at last and the next, whose value is given back.
+fn step_sixteen(vm: mut Vm, this: Ref) -> u64 {
+    let last = usize.wrap(vm.peek_l(this, AT) & 15)
+    let at = (last + 1) & 15
+    let first = word(vm, this, at)
+    let second = word(vm, this, last) ^ first
+    put_word(mut vm, this, last, first.rotate_left(25) ^ second ^ (second << 27))
+    put_word(mut vm, this, at, second.rotate_left(36))
+    vm.put_l(this, AT, i64.wrap(at))
+    return first
+}
+
+fn next_64(vm: mut Vm, this: Ref, class: i32) -> u64 {
+    let x = word(vm, this, 0)
+    if class == XOROSHIRO_128 {
+        let sum = x.wrapping_add(word(vm, this, 1)).rotate_left(17).wrapping_add(x)
+        step_two(mut vm, this, 49, 21, 28)
+        return sum
+    }
+    if class == XOSHIRO_256 {
+        let sum = x.wrapping_add(word(vm, this, 3)).rotate_left(23).wrapping_add(x)
+        step_four(mut vm, this)
+        return sum
+    }
+    let is_wide = class == L128_X128_MIX or class == L128_X256_MIX or class == L128_X1024_MIX
+    let s = step_first(mut vm, this, is_wide)
+    if class == L64_X1024_MIX or class == L128_X1024_MIX {
+        return mix(s.wrapping_add(step_sixteen(mut vm, this)))
+    }
+    if class == L64_X256_MIX or class == L128_X256_MIX {
+        step_four(mut vm, this)
+    } else {
+        step_two(mut vm, this, 24, 16, 37)
+    }
+    let both = s.wrapping_add(x)
+    return if class == L64_X128_STAR_STAR { both.wrapping_mul(5).rotate_left(7).wrapping_mul(9) } else { mix(both) }
+}
+
+// The one made of `int`s, each in a word of its own here.
+fn next_32(vm: mut Vm, this: Ref) -> u32 {
+    let s = u32.wrap(vm.peek_l(this, STATE))
+    let first = u32.wrap(word(vm, this, 0))
+    let second = u32.wrap(word(vm, this, 1)) ^ first
+    let added = u32.wrap(vm.peek_l(this, ADDED))
+    vm.put_l(this, STATE, i64(s.wrapping_mul(0xadb4a92d).wrapping_add(added)))
+    put_word(mut vm, this, 0, u64(first.rotate_left(26) ^ second ^ (second << 9)))
+    put_word(mut vm, this, 1, u64(second.rotate_left(13)))
+    return mix_32(s.wrapping_add(first))
+}
+
+//@ calcite/NamedGenerator.nextLong()J
+pub fn named_long(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    let class = try vm.class_of(this)
+    if class == L32_X64_MIX {
+        let high = i64(next_32(mut vm, this))
+        return (high << 32) ^ i64(next_32(mut vm, this))
+    }
+    return i64.wrap(next_64(mut vm, this, class))
+}
+
+//@ calcite/NamedGenerator.nextInt()I
+pub fn named_int(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let class = try vm.class_of(this)
+    return if class == L32_X64_MIX { i32.wrap(next_32(mut vm, this)) } else { i32.wrap(next_64(mut vm, this, class) >> 32) }
+}
+
+//@ java/util/SplittableRandom.split(Ljava/util/random/RandomGenerator$SplittableGenerator;)Ljava/util/SplittableRandom;
+//@ java/util/SplittableRandom.split(Ljava/util/random/RandomGenerator$SplittableGenerator;)Ljava/util/random/RandomGenerator$SplittableGenerator;
+pub fn split_from(vm: mut Vm, this: Ref, source: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let seed = try (vm.hooks.random_long)(mut vm, source)
+    let step = try (vm.hooks.random_long)(mut vm, source)
+    return splitting.made_from(mut vm, seed, step)
+}

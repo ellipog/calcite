@@ -2678,6 +2678,129 @@ Chunkar i världar som ett plugin öppnade med `made` väntar på det. Pluginet 
 | --- | --- | --- | --- |
 | `plugin` | `str` | nej | Id:t för pluginet de väntar på. |
 
+## map_ready
+
+En karta gjordes, eller lästes för första gången sedan servern startade. Den kommer i slutet av ticken.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 173 | 1.21 | global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `map` | `i32` | nej | Kartans nummer. |
+
+## map_wanted
+
+En spelare har en karta som en plugin ritar, i sitt inventarium eller i en ram i närheten. Den kommer i slutet av varje tick för var och en av dem, och var tionde för en i en ram.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 174 | 1.21 | global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `map` | `i32` | nej | Kartans nummer. |
+| `whole` | `bool` | nej | Om de aldrig har fått den. |
+| `due` | `bool` | nej | Om det är deras tur att få det som är på den, var femte gång. |
+
+## loot_generate
+
+Looten i en kista, en annan behållare eller ett kistfordon har dragits ur sin loot table, när någon öppnar det eller något tittar i det, och är på väg att läggas i. Avbryts den blir det tomt.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 175 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Behållaren, eller blocket ett fordon är i. |
+| `at` | `vec3` | nej | Platsen looten görs för: behållarens mitt, eller där fordonet är. |
+| `table` | `str` | nej | Loot tablen, till exempel `minecraft:chests/simple_dungeon`. |
+| `items` | `list:item` | ja | Det som kom ur den, innan det delas upp och sprids över platserna. |
+| `luck` | `f32` | nej | Turen den drogs med. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Fordonet, där det är ett. Valfritt. |
+| `source` | `str` | nej | Typen på entiteten bakom det, till exempel `minecraft:player`, eller tom utan någon. |
+| `actor` | `nbt` | nej | Den som ligger bakom, som en compound med `uuid` i fyra heltal. Valfritt. |
+
+## crafter_craft
+
+En crafter är på väg att tillverka något. Avbryts den blir det som är i den kvar.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 176 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Craftern. |
+| `recipe` | `str` | nej | Receptet. |
+| `result` | `item` | ja | Det den gör. |
+
+## block_cook
+
+Mat börjar tillagas på en lägereld eller är klar där, eller ett bryggställ börjar brygga. Avbryts den blir mat som är klar kvar på lägerelden, där den frågas om igen nästa tick, och för det som börjar händer inget. Ugnar har `furnace_start` och `furnace_smelt`.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 177 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Lägerelden eller bryggstället. |
+| `what` | `str` | nej | `campfire_start`, `campfire` för mat som är klar, eller `brewing_start`. |
+| `item` | `item` | nej | Maten, eller ingrediensen i det som bryggs. |
+| `result` | `item` | ja | Det som maten som är klar blir till. Valfritt. |
+| `recipe` | `str` | nej | Receptet, eller tom för ett bryggställ. |
+| `slot` | `i32` | nej | Platsen på lägerelden eller i bryggstället den är på. |
+| `ticks` | `i32` | ja | Hur många ticks det tar från nu, för det som börjar. |
+| `total` | `i32` | ja | Hur många ticks pilen i ett bryggställ räknar som det hela. |
+| `source` | `str` | nej | Typen på entiteten som lade mat på en lägereld, till exempel `minecraft:player`, eller tom utan någon. |
+| `actor` | `nbt` | nej | Den som lade den där, som en compound med `uuid` i fyra heltal. Valfritt. |
+
+## block_destroy
+
+Ett block är på väg att gå sönder utan att någon bryter det, till exempel en fackla vars vägg är borta, en växt vattnet når, eller ett som ett kommando förstör. Avbryts den står blocket kvar.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 178 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Blocket. |
+| `was` | `u32` | nej | Det körande blocktillståndets ID som den har nu. |
+| `state` | `u32` | nej | Det körande blocktillståndets ID som det lämnar efter sig: luft, eller vattnet det stod i. |
+| `effect` | `u32` | ja | Det körande blocktillståndets ID för blocket vars partiklar och ljud spelas. Luft har inga. |
+| `drops` | `bool` | ja | Om det släpper sina föremål. |
+| `source` | `str` | nej | Typen på entiteten bakom det, till exempel `minecraft:player`, eller tom utan någon. |
+| `actor` | `nbt` | nej | Den som ligger bakom, som en compound med `uuid` i fyra heltal. Valfritt. |
+
+## block_ring
+
+Ett notblock är på väg att spela eller en klocka att ringa, eller en klocka som har ringt visar plundrarna i närheten. Avbryts den är de två första tysta.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 179 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Blocket. |
+| `what` | `str` | nej | `note`, `bell`, eller `resonate` för plundrarna. |
+| `instrument` | `str` | ja | Notblockets instrument, så som blocktillståndet kallar det, till exempel `harp`. Valfritt. |
+| `note` | `i32` | ja | Dess not, från 0 till 24. Valfritt. |
+| `side` | [`enum:Face`](types.md#face) | nej | Sidan en klocka träffas på. Valfritt. |
+| `entities` | [`list:handle:entity`](README.md#handles) | nej | Plundrarna som ska lysa. Valfritt. |
+| `source` | `str` | nej | Typen på entiteten som ringer en klocka, till exempel `minecraft:player`, eller tom utan någon. |
+| `actor` | `nbt` | nej | Den som ringer den, som en compound med `uuid` i fyra heltal. Valfritt. |
+
 ## lectern_take
 
 En spelare är på väg att ta boken ur en läspulpet. Avbryts händelsen ligger den kvar.
@@ -2954,6 +3077,20 @@ Det som en plats i en spelares inventarium innehåller har ändrats, oavsett vad
 | `old` | `item` | nej | Det platsen innehöll. Utelämnas om den var tom. Valfritt. |
 | `item` | `item` | nej | Det platsen innehåller nu. Utelämnas om den är tom. Valfritt. |
 | `triggers` | `bool` | ja | Om framsteg som tittar på inventariet får veta det. |
+
+## container_closing
+
+Menyn en spelare har öppen är på väg att stängas, med allt kvar på platserna och på muspekaren. Det en hanterare tar ut ur den får spelaren inte tillbaka.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 200 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `info` | `nbt` | nej | Det `menu_info` säger om menyn. |
+| `reason` | `str` | nej | Varför den stängs, som i `container_close`. |
 
 ## player_join_place
 

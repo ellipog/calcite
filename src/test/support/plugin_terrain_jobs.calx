@@ -24,7 +24,7 @@ import rig.registries.{load_vanilla}
 import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, INIT_WANT, Loaded, journal_bytes, prepare, proto_of, saved_of}
 import server.chunks.{Next}
 import server.configuration.{Configuration}
-import server.i18n.{Locale, ParkEvent, ParkFailure, plugin_fault_fuel, plugin_fault_time}
+import server.i18n.{Locale, ParkEvent, ParkFailure, plugin_fault_fuel}
 import server.level.{Level}
 import server.link.{Link}
 import server.log.{Entry, Look}
@@ -2518,6 +2518,12 @@ fn wasm_panics(dir: String, builds: Builds, wasm: String, setup: GenSetup, ctx: 
     host.shutdown()
 }
 
+// Whether `message` says that the clock stopped a call on a budget of `ms`, for its CPU time or, on a
+// busy machine, for how long it was held up.
+fn stopped_for_time(message: String, ms: i64) -> bool {
+    return (message.ends_with(" ms on the wall clock") and message.contains("ran past its {ms} ms budget: ")) or message.contains(" ms on the wall clock / ")
+}
+
 // A WASM provider looping in a host import at three chunks at once, with fuel for hours: the
 // epoch deadline stops each call on its own chunk worker, near the 50 ms budget, and each stage
 // rolls back.
@@ -2536,14 +2542,13 @@ fn wasm_epoch(dir: String, builds: Builds, wasm: String, setup: GenSetup, ctx: C
     let made = finish(net, mut jobs, 3, false)
     let ms = unsafe { Instant.now() }.nanos_since(start) / 1000000
     host.collect_terrain()
-    let said = plugin_fault_time(Locale.En, 50)
     var stopped = 0
     host.flush_reports()
     for notice in host.take_notices() {
         if let Notice.Faulted(f) = notice {
             assert(f.kind == FaultKind.OverBudget and not f.disabled, "wrong stop: {f}")
             let text = read_text(f.report!)!!
-            assert(text.contains(said), "not the epoch deadline: {text}")
+            assert(stopped_for_time(f.message, 50) and text.contains(f.message), "not the epoch deadline: {f.message}, {text}")
             stopped += 1
         }
     }
@@ -2572,7 +2577,6 @@ fn wasm_forced(dir: String, builds: Builds, wasm: String, setup: GenSetup, ctx: 
     let forced = Clocked { ms: 1, fault: CLOCK_FUEL, fuel: 2000000 }
     for forcing in [false, true] {
         let verdict: Clocked? = if forcing { some(forced) } else { none }
-        let said = if forcing { plugin_fault_fuel(Locale.En, 1) } else { plugin_fault_time(Locale.En, 1) }
         var worker = host.terrain_slot(info, setup.seed)!.start()!
         worker.force_clock(verdict)
         var chunk = Chunk.new(ctx.table, -64, 24, ctx.format.plains)
@@ -2581,7 +2585,8 @@ fn wasm_forced(dir: String, builds: Builds, wasm: String, setup: GenSetup, ctx: 
         host.flush_reports()
         let text = read_text(f.report!)!!
         let kind = if forcing { FaultKind.OutOfFuel } else { FaultKind.OverBudget }
-        assert(f.kind == kind and text.contains(said), "forced {forcing}: {f.kind.name()}, not \"{said}\": {text}")
+        let said = if forcing { text.contains(plugin_fault_fuel(Locale.En, 1)) } else { stopped_for_time(f.message, 1) and text.contains(f.message) }
+        assert(f.kind == kind and said, "forced {forcing}: {f.kind.name()}, {f.message}: {text}")
         assert(chunk.highest_filled_section() == -1, "a stopped stage kept its writes, forced {forcing}")
     }
     host.shutdown()
