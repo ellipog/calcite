@@ -2675,16 +2675,39 @@ struct Past {
 /// holds, as the module's top says, or why that can't be said. A region file has its chunks' times in
 /// whole seconds, so it's back only once the second the mark names has begun. A file has its time only
 /// as finely as the file system keeps it, so it's back only once a new one's is later than the mark's.
-pub fn mark_past(world: String, id: String) ! String {
+///
+/// `after` is the latest second and millisecond that an earlier mark had, where there was one. With the
+/// clock set back since, what was written past that one has times that haven't come yet, and this journal
+/// is newer than it. So the mark is then made later than those, and what's written past it has to have a
+/// time from `marked_at` on, whatever the clock says: that isn't waited for.
+///
+/// Where it fails, the mark can still be there if `marked_at` finds it.
+pub fn mark_past(world: String, id: String, after: (i64, i64)? = none) ! String {
     let now = unsafe { Timestamp.now() }.unix_ms
-    let from = now / 1000 + 1
+    var from = now / 1000 + 1
+    var ahead: i64? = none
+    if let (second, made) = after {
+        // `keep_past` gives a file up to two seconds more, and a file system can keep two seconds as one.
+        if second >= from or made + 4000 >= now {
+            from = from.max(second + 1)
+            ahead = some(now.max(made + 4000))
+        }
+    }
     let file = join(world.copy(), "{PAST}{id}-{from}")
     let temp = "{file}{PART}"
     if let err(e) = write_parts(temp.copy(), [], true) { fail "{e}" }
+    if let ms = ahead {
+        if let err(e) = set_modified(temp.copy(), Timestamp { unix_ms: ms }) {
+            forget(temp)
+            fail "{e}"
+        }
+    }
     if let err(e) = rename_synced(temp.copy(), file.copy()) {
+        // The mark can be there by now, and removing it might not reach the disk either.
         forget(temp)
         fail "{e}"
     }
+    if ahead != none { return }
     unsafe { sleep(u64.wrap(from * 1000 - now) * 1000000) }
     let ok(made) = metadata(file) else return
     // The coarsest a file system in use keeps is two seconds.
@@ -2738,6 +2761,27 @@ pub fn mark_stores_past(world: String, rescue: String) -> bool {
     return said
 }
 
+/// The second and the millisecond since 1970 of the mark that `mark_past` made for the journal `id`: a chunk
+/// saved before the one, and a file with a time not after the other, count as older than what the journal
+/// has of them. None where there's no such mark.
+pub fn marked_at(world: String, id: String) -> (i64, i64)? {
+    let ok(marks) = marks_in(world) else return none
+    for m in marks { if m.id == id { return m.from } }
+    return none
+}
+
+/// Has `file`, written past a journal marked at `made`, count as newer than what that holds, where the clock
+/// was set back since.
+pub fn keep_past(file: String, made: i64) {
+    let ok(m) = metadata(file.copy()) else return
+    if m.modified.unix_ms > made { return }
+    // As coarse as a file system in use keeps it. Where it can't be set, the time stays as it is.
+    match set_modified(file, Timestamp { unix_ms: made + 2000 }) {
+        ok => {},
+        err(_) => {},
+    }
+}
+
 /// Says that nothing the journal `id` holds is newer than the world, once everything is written past
 /// it. Where that can't be said, what `mark_past` said still holds.
 pub fn mark_all_past(world: String, id: String) {
@@ -2748,6 +2792,68 @@ pub fn mark_all_past(world: String, id: String) {
             if let err(_) = rename_synced(join(world.copy(), name.copy()), join(world.copy(), all.copy())) { return }
         }
     }
+}
+
+// What's written to see whether a journal can be again, and how much: about what its first batches take.
+const TRIED: str = "try.bin.tmp"
+const TRIED_OUT: str = "tried.bin.tmp"
+const TRIED_BYTES: usize = 1048576
+
+/// Ends the journals `ids`, which the world was saved past and now has all of, and says why a new one can't
+/// begin yet where it can't (CAL-2984). Each is marked as holding nothing newer before the first file goes,
+/// so whatever a crash leaves of them, a start puts nothing of it back. Once none is left, the disk is
+/// tried, and the marks go only after that has the folder without them on the disk. The journals that the
+/// stores of a storage provider keep themselves aren't among them: those go on. They don't know the world's
+/// newest `level.dat`, so while there are any the marks stay till the next journal has a batch,
+/// `forget_ended`.
+pub fn end_past(world: String, rescue: String, ids: List<String>, loc: Locale, lines: mut List<Entry>) ! String {
+    for id in ids {
+        mark_all_past(world, id)
+        let mark = join(world.copy(), "{PAST}{id}-{PAST_ALL}")
+        if not exists(mark.copy()) { fail "{mark} can't be made" }
+    }
+    if not (try journals_left(rescue)).is_empty() {
+        remove_journals(rescue.copy(), loc, mut lines, true)
+        let left = try journals_left(rescue)
+        if not left.is_empty() { fail "{left[0]} can't be removed" }
+    }
+    let file = join(rescue.copy(), String(TRIED))
+    let written = join(rescue.copy(), String(TRIED_OUT))
+    if let err(e) = make_dir_all(rescue.copy()) { fail "{e}" }
+    var bytes = List<u8>()
+    for _ in 0..TRIED_BYTES { bytes.push(0) }
+    var refused: String? = none
+    if let err(e) = write_parts(file.copy(), [(0u64, bytes)], true) {
+        refused = some("{e}")
+    } else if let err(e) = rename_synced(file.copy(), written.copy()) {
+        refused = some("{e}")
+    }
+    forget(file)
+    forget(written)
+    if let why = refused { fail why }
+    // Where that can't be told, they stay too: a start with no journal of theirs goes by none of them.
+    let ok(left) = listed_journals(rescue) else return
+    if left.is_empty() { forget_marks(rescue, world) }
+}
+
+/// Removes the marks that `end_past` left, once a new journal has a batch: that one knows the world's
+/// `level.dat`.
+pub fn forget_ended(world: String) {
+    let ok(names) = listed(world.copy()) else return
+    for name in names {
+        if name.starts_with(PAST) and name.ends_with("-{PAST_ALL}") { forget(join(world.copy(), name.copy())) }
+    }
+}
+
+// The journals in `rescue` that the world can be saved past, or why they can't be listed.
+fn journals_left(rescue: String) -> List<String> ! String {
+    if not exists(rescue.copy()) { return List<String>() }
+    var out = List<String>()
+    match listed_journals(rescue) {
+        ok(all) => { for (prefix, _, file) in all { if not prefix.starts_with(DEFERRED) and not of_store(prefix) { out.push(file.copy()) } } },
+        err(e) => fail "{e}",
+    }
+    return out
 }
 
 // The marks in the world's folder, or why they can't be read.
@@ -2801,7 +2907,8 @@ fn clear_cut_removals(world: String) {
 // The marks removed from the world's folder, once no journal is there that they could be of.
 fn forget_marks(rescue: String, world: String) {
     let ok(left) = listed_journals(rescue) else return
-    if not left.is_empty() { return }
+    // No mark is of a store's own journal, whose ID is another.
+    if left.any(|j| not of_store(j.0)) { return }
     let ok(names) = listed(world.copy()) else return
     for name in names {
         if name.starts_with(PAST) { forget(join(world.copy(), name.copy())) }
@@ -3246,6 +3353,8 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
         err(e) => return cant_read(rescue, e, loc, mut stuck),
     }
     var marked = false
+    // Whether any is there but those that a storage provider's stores keep themselves.
+    var others = false
     for (prefix, number, file) in journals {
         let name = path.file_name(file.copy()) ?? file.copy()
         stores.moved_on()
@@ -3292,6 +3401,7 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
             if marks[i].id == h.id and (past == none or marks[i].from == none) { past = some(i) }
         }
         marked = marked or past != none
+        others = others or not of_store(prefix)
         let saver = prefix == SAVER or deferred
         for b in r.batches {
             stores.moved_on()
@@ -3428,6 +3538,9 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
         }
         return Recovery.Nothing
     }
+    // The saver's journal is ended, as the world was saved past it, and the next has nothing yet: the stores'
+    // own don't know the `level.dat` saved since (CAL-2984).
+    marked = marked or (not others and marks.any(|m| m.from == none))
     // The world must be the one the journal was written for: its level.dat one the journal saw, unless
     // it's written past it. Where that can't be read, the journal waits for a start that can.
     if problem == none and (ordinary_batches or not shared_provider_journal) {

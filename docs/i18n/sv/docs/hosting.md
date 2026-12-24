@@ -157,7 +157,7 @@ De här berättar ingenting för klienterna och gäller från den nya processens
 
 `level-seed`, `level-type`, `generator-settings`, `generate-structures`, `initial-enabled-packs` och `initial-disabled-packs` används bara när en värld skapas, så de ändrar ingenting för en värld som finns. `use-native-transport` och `enable-jmx-monitoring` gör ingenting i Calcite.
 
-Spelarna skickas bort bara när den nya processen inte alls kan föra över deras anslutningar: klienterna talar ett protokoll som den inte talar (en ny spelversion), den kan inte läsa överlämningens format, `restart transfer` bad om det, en värld som en lagringsplugin håller har fortfarande en återställning som väntar, något av det servern sparade finns kanske inte på disken, servern körs på Windows, eller den spelar in sina indata (`record-inputs`). Konsolen säger vilket på omstartens rader, och spelarna skickas tillbaka genom överföring, eller ombeds ansluta igen där `accepts-transfers` är av (nedan). Ett äldre bygge kan ofta inte läsa det ett nyare lämnar över, så en omstart tillbaka till ett äldre bygge skickar oftast bort spelarna.
+Spelarna skickas bort bara när den nya processen inte alls kan föra över deras anslutningar: klienterna talar ett protokoll som den inte talar (en ny spelversion), den kan inte läsa överlämningens format, `restart transfer` bad om det, en värld som en lagringsplugin håller har fortfarande en återställning som väntar, något av det servern sparade finns kanske inte på disken, världen sparas utan rescue-journalen, servern körs på Windows, eller den spelar in sina indata (`record-inputs`). Konsolen säger vilket på omstartens rader, och spelarna skickas tillbaka genom överföring, eller ombeds ansluta igen där `accepts-transfers` är av (nedan). Ett äldre bygge kan ofta inte läsa det ett nyare lämnar över, så en omstart tillbaka till ett äldre bygge skickar oftast bort spelarna.
 
 ### Omstarter som stoppar servern först {#restarts-that-stop-first}
 
@@ -168,6 +168,7 @@ Ibland kan ingen ny process ta över från en server som fortfarande körs. Då 
 - när en lagringsplugin har serverns egen värld
 - när återställningen av en värld som en plugin har skapat fortfarande väntar
 - med `sync-chunk-writes=false`, efter att disken inte kunde ta emot en regionfil
+- medan världen sparas utan rescue-journalen, eftersom den inte kunde skrivas
 
 Spelarna skickas tillbaka genom överföring eller ombeds ansluta igen, som i [Omstart genom överföring](#restarting-by-transfer).
 
@@ -376,6 +377,8 @@ Om den ursprungliga lagringen är borta för gott, återställ en matchande säk
 Om disken inte kan ta emot journalen ett tag, till exempel för att den är full, fortsätter servern och säger till i loggen, med orsaken. Det som saknas hålls i minnet och försöks igen, först efter en sekund och till slut var 30:e sekund, och loggen säger till när det är skrivet. Till dess skrivs inte heller chunkar och spelarfiler till världen, så en krasch förlorar det som hänt sedan dess och `save-all` säger att den inte kunde spara. En spelarfil som inte kan skrivas försöks igen på samma sätt och håller inte upp något annat.
 
 Om du stoppar servern under tiden sparar den världen utan journalen. Först lägger den en tom fil i världsmappen, `rescue-past-…`, som talar om för nästa start att journalen är äldre än världen. Låt den ligga: nästa start tar bort den.
+
+När journalen inte har kunnat skrivas på 5 minuter medan ändringar väntar på den, eller när 256 MiB väntar, slutar servern vänta och sparar världen utan den, som med `rescue-journal=false`. En krasch förlorar då det som inte har sparats än. Samma tomma fil läggs i världsmappen, och den gamla journalen ligger kvar tills hela världen är sparad. Sedan startar en ny journal av sig själv, och loggen säger till om vart och ett av stegen. Om världen inte heller kan sparas, till exempel för att disken är full, väntar chunkarna och entiteterna i minnet och försöks igen. Över 512 MiB totalt går de äldsta förlorade, och loggen nämner var och en, så gör plats innan dess. Om chunkar gick förlorade utan att sparas igen startar en ny journal först när du har stoppat och startat servern. Tills en ny journal startar kommer en omstart att [stoppa servern först](#restarts-that-stop-first).
 
 Vad det kostar, mätt med 20 bottar som går och några chunkar som ändras varje sekund: med standardvärdet en kvarts sekund ungefär 110 KiB/s skrivet och 3,5 synkningar per sekund; med en sekund (`rescue-interval-ticks=20`) ungefär 45 KiB/s och 1 synkning. Varje skrivning tar ungefär en millisekund av serverns tick med standardvärdet och 20 spelare, och ungefär 5 med en sekund, där den håller mer. Med 100 spelare på 8 platser blir det ungefär 2,8 MiB/s och 4 synkningar per sekund med standardvärdet, och varje skrivning tar ungefär 3 millisekunder av en tick. Chunkar sparas till världen när vanilla sparar dem, och var och en skrivs till disken när journalens nästa skrivning gör det, oftast inom en kvarts sekund, så världen ligger aldrig före journalen.
 

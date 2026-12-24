@@ -49,6 +49,7 @@ import protocol.play.{LightData, LightLayer}
 import server.contain.{Budget, ContainTest, Site, contained_report}
 import server.cpu_room.{CpuRoom, Rush}
 import server.crash.{Category, ContainedReport, ContainedTarget, CrashReport, ReportKind, chunk_file, sanitize_name}
+import server.holding.{HELD_ENTRY, Holding, PASSED, REFUSED, Retry}
 import server.i18n.{CardLine, Locale, ParkEvent, ParkFailure, ParkLine, SearchState, Searcher}
 import server.log.{Entry, Look}
 import server.search_wait.{SearchLog}
@@ -367,13 +368,63 @@ impl PendingWrites {
         }
     }
 
-    /// Gated by the rescue journal from its first batch, at `now` (CAL-1040, CAL-1054).
+    /// Gated by the rescue journal from its first batch, at `now` (CAL-1040, CAL-1054). What was handed
+    /// over before that has no record there to wait for.
     pub fn gate(mut self, now: u64) {
         self.is_gated = true
         self.closing = false
         self.durable = 0
         self.stop_durable = none
+        self.need.clear()
         self.recount(now)
+    }
+
+    /// Puts back `bytes`, which the disk refused at `pos`, to wait till `retry` (CAL-2984).
+    pub fn refuse(mut self, pos: ChunkPos, bytes: own List<u8>?, gen: u64, now: u64) {
+        self.need_at_least(chunk_key(pos.x, pos.z), REFUSED)
+        _ = self.put_gen(pos, bytes, gen, now)
+    }
+
+    /// How many the disk refused wait to be tried again.
+    pub fn refused(self) -> usize {
+        var n: usize = 0
+        for (_, t) in self.need { if t == REFUSED { n += 1 } }
+        return n
+    }
+
+    /// Has what the disk refused go again, at `now`.
+    pub fn retry(mut self, now: u64) {
+        for i in 0..self.list.len() {
+            let key = chunk_key(self.list[i].0.x, self.list[i].0.z)
+            if self.need.get(key) != some(REFUSED) { continue }
+            _ = self.need.remove(key)
+            let bytes = byte_count(self.list[i].1)
+            if self.may_go(key) { self.mark_ready(key, bytes, now) }
+        }
+    }
+
+    /// Takes the first held of those that may not go, till they have `bytes` with `HELD_ENTRY` for each,
+    /// and the save generation of each.
+    pub fn take_waiting(mut self, bytes: u64, now: u64) -> (List<(ChunkPos, List<u8>?)>, List<u64>) {
+        var out = List<(ChunkPos, List<u8>?)>()
+        var gens = List<u64>()
+        var kept = List<(ChunkPos, List<u8>?)>()
+        var taken: u64 = 0
+        self.list.reverse()
+        while let w = self.list.pop() {
+            let key = chunk_key(w.0.x, w.0.z)
+            if taken >= bytes or self.ready.contains(key) {
+                kept.push(w)
+                continue
+            }
+            taken += u64(byte_count(w.1)) + HELD_ENTRY
+            _ = self.need.remove(key)
+            gens.push(self.gens.remove(key) ?? 0)
+            out.push(w)
+        }
+        self.list = kept
+        self.recount(now)
+        return (out, gens)
     }
 
     /// Marks the pending writes as closing during a clean stop, promoting any held chunk whose
@@ -1185,6 +1236,8 @@ pub enum Done {
     /// The region, by region coordinates, which of its chunks its file has, a bit each by
     /// `x + z * 32` in 16 words, and what the IO thread logged finding them.
     Region(ChunkPos, List<Entry>, List<u64>)
+    /// The chunks whose saves the IO thread let go of unwritten, as it had no room for more (CAL-2984).
+    LetGo(List<ChunkPos>)
     /// The chunk, what the IO thread logged reading it and what it read, then what the workers
     /// logged making it, and what they made.
     Chunk(ChunkPos, List<Entry>, ChunkRead, List<Entry>, Loaded)
@@ -2239,6 +2292,12 @@ pub enum Ask {
     /// Every chunk already permitted by `ChunkGate` written once encoding finishes, leaving
     /// uncommitted gated chunks untouched, for crash-keeper flushes (CAL-1044, CAL-1761).
     FlushReady(Sender<bool>)
+    /// Asks how much it holds to write (CAL-2984).
+    Held(Sender<Holding>)
+    /// Has it let go of so many bytes of what waits, the longest held first: there's no room for more.
+    LetGo(u64)
+    /// The world is saved past the rescue journal: from which second on a chunk's time has to be.
+    PastFrom(i32)
     /// Waits until `ChunkGate` durability reaches at least the given tick (or fails if a gate
     /// failure covers it), then writes only ready chunks without bypassing `ChunkGate` (CAL-1761).
     FlushAt(u64, Sender<bool>)
@@ -2791,6 +2850,16 @@ pub struct IoState {
     syncing_for: List<Sender<bool>> = List<Sender<bool>>()
     past_sync: usize = 0
     gate_failed_from: u64 = 0
+    // Whether the world is saved past the rescue journal, so what the disk refuses is kept, and when it's
+    // tried again (CAL-2984).
+    past: bool = false
+    // Whether what the disk refuses is kept: past the journal, till the files are closed, as then each
+    // save is written or has failed.
+    keeps: bool = false
+    // The second that journal was marked: a chunk saved since has no earlier time, or it would count as
+    // older than what the journal has, should the clock be set back. A stop's saves among them.
+    past_from: i32 = 0
+    retry: Retry = Retry {}
     // Monotonic write generation across `Ask.Write` and encoded saves, the generation of each
     // currently held write, the generation and journal tick of each in-flight encode `n`, and the highest
     // unresolved failed generation per chunk key (cleared only when a write at >= failed_gen
@@ -2850,7 +2919,7 @@ fn is_read_ask(ask: Ask) -> bool {
 
 fn is_barrier_ask(ask: Ask) -> bool {
     return match ask {
-        Ask.SavePoint | Ask.Seal(_) | Ask.Unseal | Ask.Flush(_) | Ask.FlushReady(_) | Ask.FlushAt(_, _) | Ask.FlushUpTo(_, _) | Ask.Sync(_) | Ask.SyncReady(_) | Ask.Stopping | Ask.Close | Ask.Gate | Ask.Durable(_) | Ask.Failed(_) | Ask.StopDurable(_) | Ask.FenceWorkers(_, _, _, _) | Ask.Stall(_) | Ask.Bulk(_) | Ask.ProbeRegistry(_, _) | Ask.Trim | Ask.Retire(_, _) => true,
+        Ask.SavePoint | Ask.Seal(_) | Ask.Unseal | Ask.Flush(_) | Ask.FlushReady(_) | Ask.FlushAt(_, _) | Ask.FlushUpTo(_, _) | Ask.Sync(_) | Ask.SyncReady(_) | Ask.Stopping | Ask.Close | Ask.Gate | Ask.Durable(_) | Ask.LetGo(_) | Ask.Failed(_) | Ask.StopDurable(_) | Ask.FenceWorkers(_, _, _, _) | Ask.Stall(_) | Ask.Bulk(_) | Ask.ProbeRegistry(_, _) | Ask.Trim | Ask.Retire(_, _) => true,
         _ => false,
     }
 }
@@ -2916,6 +2985,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
     var got: Ask? = none
     if not s.sealed {
         s.drain_asks(mut asks)
+        if s.retry.take_due(s.now_ns()) { s.writes.retry(s.now_ns()) }
         if let until = s.save_point {
             let now = s.now_ns()
             if s.encoding.is_empty() or now >= until {
@@ -3016,7 +3086,16 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
         if not wait_for_ask {
             return false
         }
-        if got == none { got = asks.wait() }
+        if got == none {
+            let due: u64? = if s.sealed { none } else { s.retry.left(s.now_ns()) }
+            if let left = due {
+                got = unsafe { asks.wait_for(left) }
+                // None before then: nobody is left to ask.
+                if got == none { return (s.retry.left(s.now_ns()) ?? 0) == 0 }
+            } else {
+                got = asks.wait()
+            }
+        }
     }
     let ask = got else return false
     if s.asks_due > 0 and not is_saved_ask(ask) { s.asks_due -= 1 }
@@ -3438,6 +3517,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
         },
         Ask.Stopping => s.stopping = true,
         Ask.Close => {
+            s.keeps = false
             s.recent.clear()
             s.recent_order.clear()
             s.recent_proto.clear()
@@ -3497,12 +3577,24 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
         Ask.Gate => {
             s.writes.gate(s.now_ns())
             s.gate_failed_from = 0
+            s.past = false
+            s.keeps = false
         },
+        Ask.Held(to) => {
+            var reply = to
+            reply.send(Holding { bytes: u64(s.writes.bytes()) + u64(s.writes.len()) * HELD_ENTRY, refused: s.writes.refused(), why: s.retry.why.copy() })
+        },
+        Ask.LetGo(bytes) => s.let_go(bytes),
+        Ask.PastFrom(second) => s.past_from = s.past_from.max(second),
         // What waited for the journal may go, written with the rest that may by the
         // IO thread's loop (CAL-1750, CAL-1796). Batches that failed before are in it too
         // (CAL-2891).
         Ask.Durable(t) => {
             s.gate_failed_from = 0
+            if t == PASSED {
+                s.past = true
+                s.keeps = not s.close_asked
+            }
             s.writes.advance(t, s.now_ns())
             if not s.waiting_flushes.is_empty() and s.all_saved() {
                 s.drain_waiting_flushes()
@@ -3999,7 +4091,7 @@ impl IoState {
     // (CAL-1914). The rescue journal has it meanwhile. Without one it's written as it comes, as while the
     // server runs, and so is what's past `WRITE_HELD_BYTES`.
     fn waits_for_stop(self) -> bool {
-        return self.stopping and not self.close_asked and not self.deterministic_saves and self.storage.is_anvil() and self.writes.gated() and self.writes.ready_bytes() < WRITE_HELD_BYTES
+        return self.stopping and not self.close_asked and not self.past and not self.deterministic_saves and self.storage.is_anvil() and self.writes.gated() and self.writes.ready_bytes() < WRITE_HELD_BYTES
     }
 
     // Whether what may go is written before the next ask, by `writes_first_due` (CAL-1750,
@@ -4573,6 +4665,10 @@ impl IoState {
             self.hand_over(outgoing, ordered_gens)
             return
         }
+        if self.keeps {
+            self.write_past(outgoing, ordered_gens)
+            return
+        }
         var batch_io_gens = List<u64>()
         var times = List<(ChunkPos, Instant)>()
         for (pos, _) in outgoing {
@@ -4585,9 +4681,81 @@ impl IoState {
             }
         }
         var logged = List<Entry>()
-        let (ok_keys, failed_keys) = write_out_result(mut self.storage, outgoing, ordered_gens, batch_io_gens, mut self.gen, self.report, mut self.failed_writes, mut logged, self.deterministic_saves, times)
+        let (ok_keys, failed_keys) = write_out_result(mut self.storage, outgoing, ordered_gens, batch_io_gens, mut self.gen, self.report, mut self.failed_writes, mut logged, self.deterministic_saves, self.past_from, times)
         self.tell(logged)
         self.note_written(ok_keys, failed_keys)
+    }
+
+    // `flush_batch` once the world is saved past the rescue journal, which then has nothing of what's
+    // written: what the disk refuses goes on being held, and is tried again (CAL-2984).
+    fn write_past(mut self, batch: own List<(ChunkPos, List<u8>?)>, gens: List<u64>) {
+        let now = if self.deterministic_saves { 0 } else { i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000).max(self.past_from) }
+        var logged = List<Entry>()
+        // One that's refused keeps its time, till it's written or a newer one takes its place.
+        var times = List<(ChunkPos, Instant)>()
+        for (pos, _) in batch {
+            if let when = self.write_times.get(chunk_key(pos.x, pos.z)) { times.push((pos, when)) }
+        }
+        let result = self.storage.write(batch, now, mut logged, times)
+        var refused = Set<i64>()
+        for (pos, why) in result.failed {
+            refused.insert(chunk_key(pos.x, pos.z))
+            self.retry.refused(self.now_ns(), "{why}")
+        }
+        // Another chunk that's written says nothing of those that were refused.
+        if refused.is_empty() and batch.any(|w| self.failed_writes.contains(chunk_key(w.0.x, w.0.z))) { self.retry.worked() }
+        var places = List<ChunkPos>()
+        var ok_gens = List<u64>()
+        var io_gens = List<u64>()
+        var i: usize = 0
+        var left = batch
+        left.reverse()
+        while let (pos, bytes) = left.pop() {
+            let key = chunk_key(pos.x, pos.z)
+            let io_gen = self.write_gens.remove(key) ?? 0
+            let gen = gens[i]
+            i += 1
+            if refused.contains(key) {
+                self.record_failed(key, io_gen)
+                self.write_gens.insert(key, io_gen)
+                self.writes.refuse(pos, bytes, gen, self.now_ns())
+                continue
+            }
+            _ = self.write_times.remove(key)
+            if not self.encoding.contains(key) { self.parking.remove(key) }
+            places.push(pos)
+            ok_gens.push(gen)
+            io_gens.push(io_gen)
+        }
+        if not places.is_empty() {
+            let (ok_keys, failed) = tell_written(mut self.storage, places, ok_gens, io_gens, WriteFailures(), mut self.gen, self.report, mut self.failed_writes, mut logged, false)
+            self.note_written(ok_keys, failed)
+        }
+        self.tell(logged)
+    }
+
+    // Lets go of so many `bytes` of what waits, the longest held first, as there's no room for more: each
+    // is a save that failed, and the server hears which, as a chunk still loaded may be saved again.
+    fn let_go(mut self, bytes: u64) {
+        let (gone, gens) = self.writes.take_waiting(bytes, self.now_ns())
+        if gone.is_empty() { return }
+        let why = if self.retry.why.is_empty() { String("the rescue journal can't be written") } else { self.retry.why.copy() }
+        var result = WriteFailures()
+        var places = List<ChunkPos>()
+        var io_gens = List<u64>()
+        for (pos, _) in gone {
+            let key = chunk_key(pos.x, pos.z)
+            _ = self.write_times.remove(key)
+            if not self.encoding.contains(key) { self.parking.remove(key) }
+            places.push(pos)
+            io_gens.push(self.write_gens.remove(key) ?? 0)
+            result.failed.push((pos, why.copy()))
+        }
+        var logged = List<Entry>()
+        let (ok_keys, failed) = tell_written(mut self.storage, places, gens, io_gens, result, mut self.gen, self.report, mut self.failed_writes, mut logged, false)
+        self.note_written(ok_keys, failed)
+        self.done.send(Done.LetGo(places))
+        self.tell(logged)
     }
 
     // What came of saves noted: `failed`'s aren't as they were kept in memory, and the last part-way
@@ -5103,6 +5271,7 @@ impl IoState {
     // says so: a hot restart's new process has the files from here (CAL-1054). Saves being
     // encoded come back to wait with the rest, so their reads are still held for them.
     fn seal(mut self, to: own Sender<bool>) {
+        self.keeps = false
         if not self.writes.is_empty() {
             self.write_out()
         }
@@ -5131,7 +5300,10 @@ impl IoState {
         match ask {
             Ask.Diag(to) => self.reply_diag(to),
             Ask.ChunkWait(keys) => self.replace_urgent_reads(keys),
-            Ask.Unseal => self.sealed = false,
+            Ask.Unseal => {
+                self.sealed = false
+                self.keeps = self.past
+            },
             Ask.FenceWorkers(_, _, _, _) | Ask.WorkerFenced(_) | Ask.ProbeRegistry(_, _) => {},
             Ask.ReadDone => {
                 self.readers_out -= 1
@@ -5322,8 +5494,8 @@ fn byte_count(bytes: List<u8>?) -> usize {
 // Each entry carries its save generation so the generator never lets an older flush acknowledge a
 // newer parked save (CAL-1879), and its monotonic IO write generation so an older held write never
 // clears a newer unresolved write failure (CAL-1761).
-fn write_out_result(storage: mut RecordStore, writes: own List<(ChunkPos, List<u8>?)>, gens: List<u64>, io_gens: List<u64>, gen: mut Sender<GenIn>, report: IoReport?, failed_writes: mut Map<i64, u64>, logged: mut List<Entry>, deterministic_saves: bool = false, times: List<(ChunkPos, Instant)> = []) -> (List<(i64, u64)>, List<i64>) {
-    let now = if deterministic_saves { 0 } else { i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000) }
+fn write_out_result(storage: mut RecordStore, writes: own List<(ChunkPos, List<u8>?)>, gens: List<u64>, io_gens: List<u64>, gen: mut Sender<GenIn>, report: IoReport?, failed_writes: mut Map<i64, u64>, logged: mut List<Entry>, deterministic_saves: bool = false, from: i32 = 0, times: List<(ChunkPos, Instant)> = []) -> (List<(i64, u64)>, List<i64>) {
+    let now = if deterministic_saves { 0 } else { i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000).max(from) }
     var places = List<ChunkPos>()
     places.reserve(writes.len())
     for i in 0..writes.len() {
@@ -11621,20 +11793,46 @@ impl ChunkGate {
         self.to.send(Ask.StopDurable(tick))
     }
 
+    /// Asks the IO thread to write what the journal lets it, saying once it has: none where it hasn't
+    /// started, with nothing to write.
+    pub fn write_allowed(mut self) -> Receiver<bool>? {
+        if not self.has_started() { return none }
+        let reply = Receiver<bool>()
+        self.to.send(Ask.FlushReady(reply.sender()))
+        return some(reply)
+    }
+
+    /// Asks the IO thread how much it holds to write: none where it hasn't started.
+    pub fn holding(mut self) -> Receiver<Holding>? {
+        if not self.has_started() { return none }
+        let reply = Receiver<Holding>()
+        self.to.send(Ask.Held(reply.sender()))
+        return some(reply)
+    }
+
+    /// The world is saved past the journal, and no chunk saved from now on may have a time before `second`.
+    pub fn past_from(mut self, second: i32) {
+        self.to.send(Ask.PastFrom(second))
+    }
+
+    /// Has the IO thread let go of `bytes` of the saves that wait, the longest held first.
+    pub fn let_go(mut self, bytes: u64) {
+        self.to.send(Ask.LetGo(bytes))
+    }
+
+    fn has_started(mut self) -> bool {
+        if self.is_started { return true }
+        if let rx = self.started.take() {
+            var r = rx
+            if r.next() != none { self.is_started = true } else { self.started = some(r) }
+        }
+        return self.is_started
+    }
+
     /// Asks the IO thread to flush held chunks with `need <= limit` after a frozen-tick atomic
     /// snapshot has durably synced, without advancing `ChunkGate.durable` (CAL-1761, CAL-1945).
     pub fn flush_up_to(mut self, limit: u64, to: own Sender<bool>) {
-        if not self.is_started {
-            if let rx = self.started.take() {
-                var r = rx
-                if r.next() != none {
-                    self.is_started = true
-                } else {
-                    self.started = some(r)
-                }
-            }
-        }
-        if not self.is_started {
+        if not self.has_started() {
             var reply = to
             reply.send(true)
             return
@@ -12792,7 +12990,7 @@ impl ChunkJobs {
                 Done.RefsDropped(_) => {},
                 Done.Terrain(_, _) => {},
                 Done.Logged(_) => {},
-                Done.Wrote(_) | Done.DrainLogs(_) => {},
+                Done.Wrote(_) | Done.DrainLogs(_) | Done.LetGo(_) => {},
                 Done.NotSaved(_) => {},
                 Done.SavePressure(_) => {},
                 Done.Blended(_, _) => {},
@@ -12989,6 +13187,12 @@ impl ChunkJobs {
         g.send(GenIn.PeekLines(reply.sender()))
         self.to_gen = some(g)
         return unsafe { reply.wait_for(5000000000) } ?? List<Entry>()
+    }
+
+    /// The world was saved past the rescue journal before this was opened, and no chunk may have a time
+    /// before `second` (CAL-2984).
+    pub fn past_from(mut self, second: i32) {
+        self.to_asks.send(Ask.PastFrom(second))
     }
 
     /// Has the IO thread, once it starts, write no chunk ahead of the rescue journal, and

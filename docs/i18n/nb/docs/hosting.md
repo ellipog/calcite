@@ -157,7 +157,7 @@ Disse innstillingene sendes ikke til klientene og gjelder fra den nye prosessen 
 
 `level-seed`, `level-type`, `generator-settings`, `generate-structures`, `initial-enabled-packs` og `initial-disabled-packs` brukes bare når en verden lages, så de endrer ingenting for en verden som allerede finnes. `use-native-transport` og `enable-jmx-monitoring` gjør ingenting i Calcite.
 
-Spillere blir bare sendt bort når den nye prosessen ikke kan ta over tilkoblingene deres i det hele tatt: klientene bruker en protokoll den ikke kan (en ny spillversjon), den kan ikke lese formatet på overleveringen, `restart transfer` ba om det, en verden som lagres av en plugin, har fortsatt en gjenoppretting som venter, noe av det serveren lagret, er kanskje ikke på disken, serveren kjører på Windows, eller den tar opp inndataene sine (`record-inputs`). Konsollen sier hvilken av grunnene det er, i linjene om omstarten, og spillerne sendes tilbake med overføring, eller får beskjed om å koble til igjen der `accepts-transfers` er av (se under). Et eldre bygg kan ofte ikke lese det et nyere overleverer, så en omstart tilbake til et eldre bygg sender vanligvis spillerne bort.
+Spillere blir bare sendt bort når den nye prosessen ikke kan ta over tilkoblingene deres i det hele tatt: klientene bruker en protokoll den ikke kan (en ny spillversjon), den kan ikke lese formatet på overleveringen, `restart transfer` ba om det, en verden som lagres av en plugin, har fortsatt en gjenoppretting som venter, noe av det serveren lagret, er kanskje ikke på disken, verdenen lagres uten rescue-journalen, serveren kjører på Windows, eller den tar opp inndataene sine (`record-inputs`). Konsollen sier hvilken av grunnene det er, i linjene om omstarten, og spillerne sendes tilbake med overføring, eller får beskjed om å koble til igjen der `accepts-transfers` er av (se under). Et eldre bygg kan ofte ikke lese det et nyere overleverer, så en omstart tilbake til et eldre bygg sender vanligvis spillerne bort.
 
 ### Omstarter som stopper serveren først {#restarts-that-stop-first}
 
@@ -168,6 +168,7 @@ Noen ganger kan ingen ny prosess ta over for en server som fortsatt kjører. Da 
 - når en lagringsplugin har serverens egen verden
 - når gjenopprettingen av en verden som en plugin har laget, fortsatt venter
 - med `sync-chunk-writes=false`, etter at disken ikke kunne ta imot en regionfil
+- mens verdenen lagres uten rescue-journalen, fordi den ikke kunne skrives
 
 Spillerne sendes tilbake med overføring eller får beskjed om å koble til igjen, som beskrevet i [Omstart med overføring](#restarting-by-transfer).
 
@@ -376,6 +377,8 @@ Hvis det opprinnelige lageret er tapt, gjenoppretter du en tilhørende sikkerhet
 Hvis disken ikke kan ta imot journalen en stund, for eksempel fordi den er full, fortsetter serveren og sier fra i loggen, med årsaken. Det som mangler, holdes i minnet og prøves på nytt, først etter ett sekund og til slutt hvert 30. sekund, og loggen sier fra når det er skrevet. Inntil da skrives heller ikke chunker og spillerfiler til verdenen, så et krasj mister det som har skjedd siden, og `save-all` sier at den ikke kunne lagre. En spillerfil som ikke kan skrives, prøves på nytt på samme måte og holder ikke igjen noe annet.
 
 Hvis du stopper serveren imens, lagrer den verdenen uten journalen. Først legger den en tom fil i verdensmappen, `rescue-past-…`, som forteller neste oppstart at journalen er eldre enn verdenen. La den ligge: Neste oppstart fjerner den.
+
+Når journalen ikke har kunnet skrives på 5 minutter mens endringer venter på den, eller når 256 MiB venter, slutter serveren å vente og lagrer verdenen uten den, som med `rescue-journal=false`. Et krasj mister da det som ikke er lagret ennå. Den samme tomme filen legges i verdensmappen, og den gamle journalen blir liggende til hele verdenen er lagret. Deretter starter en ny journal av seg selv, og loggen sier fra om hvert av disse stegene. Kan heller ikke verdenen lagres, for eksempel fordi disken er full, venter chunkene og entitetene i minnet og prøves på nytt. Over 512 MiB til sammen går de eldste tapt, og loggen nevner hver av dem, så lag plass før det. Gikk chunker tapt uten å bli lagret igjen, starter en ny journal først etter at du har stoppet og startet serveren. Til en ny journal starter, vil en omstart [stoppe serveren først](#restarts-that-stop-first).
 
 Hva det koster, målt med 20 boter som går rundt og noen chunker som endres hvert sekund: Med standardverdien på et kvart sekund skrives omtrent 110 KiB/s, med 3,5 synkroniseringer i sekundet. Med ett sekund (`rescue-interval-ticks=20`) blir det omtrent 45 KiB/s og 1 synkronisering. Hver skriving tar omtrent ett millisekund av serverens tick med standardverdien og 20 spillere, og omtrent 5 med ett sekund, siden den da har mer å skrive. Med 100 spillere på 8 steder blir det omtrent 2,8 MiB/s og 4 synkroniseringer i sekundet med standardverdien, og hver skriving tar omtrent 3 millisekunder av en tick. Chunker lagres i verdenen når vanilla lagrer dem, og hver av dem skrives til disken først når journalens neste skriving er det, som oftest innen et kvart sekund, så verdenen er aldri foran journalen.
 

@@ -1,0 +1,896 @@
+/// Checks that the world is saved without the rescue journal once that couldn't be written for too long, or
+/// too much waits for it, and that a new one begins after (CAL-2984, D2671).
+///
+/// A server is killed by copying what's on the disk, which the next start then recovers. The chunk at x = 3
+/// has a block and an armor stand, the one at x = 2 an armor stand that's removed, and with them go a
+/// player and `level.dat`. Each has a number that goes up: 1 is in the world, 2 only in the journal, and 3
+/// is what waited as that couldn't be written. The armor stand at x = 1 is only ever in the journal, and is
+/// removed as that can't be written.
+///
+/// - `kills`: at each point, nothing is older than what was on the disk by then: before the journal is
+///   marked; with the mark and nothing written; with one kind of file written and no other; with all of it,
+///   the journal still there; with that marked as holding nothing newer; without it, its mark still there;
+///   and once the new journal has its first batches. Again with the clock set back an hour after the mark.
+/// - `no_mark`: where the mark can't be made nothing's written, which the log says once, and all of it is
+///   once the journal can be written again.
+/// - `no_last_mark`: the world has all of it, but the old journal can't be marked as holding nothing newer.
+///   It isn't removed, and no other begins till it can be.
+/// - `stops_with_the_clock_back`: a stop with the clock set back an hour after the mark, whose old journal is
+///   still there at the next start: what the stop wrote is newer.
+/// - `fails_again`: with the clock set back an hour after the first mark, the journal after it can't be
+///   written either. That one is newer than what was written past the first.
+/// - `opens_meanwhile`: the threads of a world opened as the world is saved past the journal hear of it too.
+/// - `own_log_fails`: an entity thread writes what the journal has though its own log can't be written, and
+///   goes on holding what the region file refuses too.
+/// - `region_fails`: a region file that can't be written once the mark's there. Its chunk waits in memory,
+///   the old journal stays, and no other begins beside it till the chunk is written.
+/// - `time_runs_out`: little waits, but for longer than the journal may take nothing, with no tick meanwhile.
+/// - `takes_in_time`: the journal takes a batch before then, and the time starts again.
+/// - `lets_go`: with no room for the chunks that wait, one that's loaded is saved again later, and the log
+///   has vanilla's line for it.
+/// - `first_batch_fails`: a new journal whose first batch can't be written. A kill then has all that the
+///   world has, the world is saved past that one too, and what comes later is in the one after it.
+/// - `stops`: a stop with the world saved past the journal writes all of it and leaves no journal.
+/// - `replays`: a recording of it plays back the same.
+module test.cal_2984
+
+import java.uuid.{Uuid}
+import nbt.tag.{Accounter, Tag}
+import server.chunk_jobs.{Ask, ChunkGate}
+import server.entity_io.{Ask as EntityAsk, EntityGate, EntityIoState, open_entity_io_state, step_entity_io}
+import server.holding.{PASSED}
+import server.i18n.{Locale, log_chunks_written_again, log_rescue_anew, log_rescue_passed, log_rescue_stays, log_rescue_written_again}
+import server.link.{Link}
+import server.log.{Entry}
+import server.saving.{Save, Saving}
+import std.fs.{Kind as FileKind, copy_dir_all, exists, is_dir, is_file, list, make_dir_all, metadata, read, remove_dir_all, remove_file, rename, set_mode, set_modified, walk, write}
+import std.net.{Net}
+import std.thread
+import std.time.{Instant, Timestamp}
+import storage.entities.{write_entities}
+import storage.level.{DataPacks, LevelData}
+import storage.players.{PlayerFiles}
+import storage.region.{Compression}
+import storage.regions.{RegionStorage}
+import storage.rescue.{JournalSetup, Recovery, journal_files, mark_all_past, recover}
+import storage.store.{RecordKind, RecordStore, StoreId}
+import storage.world.{read_compressed}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, open_server_on}
+import world.modes.{Difficulty, GameType}
+import world.pos.{ChunkPos}
+
+const REGION: str = "dimensions/minecraft/overworld/region"
+const ENTITIES: str = "dimensions/minecraft/overworld/entities"
+const LEVEL: str = "level.dat"
+
+// More batches than any test hands over, and more bytes than any has wait.
+const ALL: u32 = 1000000
+const PLENTY: u64 = 1099511627776
+const SECOND: u64 = 1000000000
+
+fn check(holds: bool, what: String) {
+    if not holds { panic("cal_2984: {what}") }
+}
+
+fn waited(since: Instant, what: String) {
+    check(unsafe { Instant.now() }.nanos_since(since) < 120000000000, what)
+    unsafe { thread.sleep(2000000) }
+}
+
+fn player() -> String { return "players/data/{Uuid.name_based("OfflinePlayer:Alice".to_bytes()).to_string()}.dat" }
+
+// The block of the number `n`.
+fn block(n: i32) -> str {
+    return match n {
+        1 => "iron_block",
+        2 => "gold_block",
+        3 => "diamond_block",
+        4 => "emerald_block",
+        _ => "lapis_block",
+    }
+}
+
+// What a world has: the number of its block, its armor stand, its player and its `level.dat`, and whether the
+// armor stand that was removed is still there, or the one that never was in the world's files.
+struct Found {
+    block: i32
+    stand: i32
+    player: i32
+    level: i32
+    removed: bool = false
+    fresh: bool = false
+}
+
+impl Found {
+    fn at_least(self, n: Found) -> bool {
+        return self.block >= n.block and self.stand >= n.stand and self.player >= n.player and self.level >= n.level and (n.removed or not self.removed) and (n.fresh or not self.fresh)
+    }
+
+    fn said(self) -> String {
+        return "block {self.block}, armor stand {self.stand}, player {self.player}, level.dat {self.level}, the removed one {self.removed}, the fresh one {self.fresh}"
+    }
+}
+
+fn all_at(n: i32) -> Found { return Found { block: n, stand: n, player: n, level: n } }
+
+fn stored(folder: String, x: i32) -> String {
+    if not is_dir(folder.copy()) { return String() }
+    var store = RegionStorage.new(folder.copy(), false)
+    var lines = List<Entry>()
+    let found = store.read(ChunkPos { x: x, z: 0 }, mut lines)!
+    store.close()!
+    return if let tag = found { "{tag}" } else { String() }
+}
+
+fn read_tag(file: String) -> JavaHashMap<String, Tag>? {
+    if not is_file(file.copy()) { return none }
+    var accounter = Accounter.unlimited()
+    return some(read_compressed(file, mut accounter)!)
+}
+
+// What's in the world at `world`, with its chunks in `chunks` and its entities in `entities`.
+fn found_in(world: String, chunks: String, entities: String) -> Found {
+    var out = Found { block: 0, stand: 0, player: 0, level: 0 }
+    let chunk = stored(chunks, 3)
+    let stands = stored(entities.copy(), 3)
+    for n in 1i32..6 {
+        if chunk.contains("minecraft:{block(n)}") { out.block = n }
+        if stands.contains("stand{n}") { out.stand = n }
+    }
+    out.removed = stored(entities.copy(), 2).contains("removed")
+    out.fresh = stored(entities, 1).contains("fresh")
+    if let data = read_tag("{world}/{player()}") {
+        if let level = data.find("XpLevel") { out.player = level.number_int() ?? 0 }
+    }
+    if let root = read_tag("{world}/{LEVEL}") {
+        if let Tag.Compound(data) = root.find("Data") {
+            if let Tag.Compound(spawn) = data.find("spawn") {
+                if let pos = spawn.find("pos") {
+                    if let at = pos.ints_or(0) { out.level = at[0] }
+                }
+            }
+        }
+    }
+    return out
+}
+
+// Copies the folder `from` to `to`, with the files' times, which tell what's newer than a journal.
+fn copy_all(from: String, to: String) {
+    if is_dir(to.copy()) { remove_dir_all(to.copy())! }
+    make_dir_all(to.copy())!
+    copy_dir_all(from.copy(), to.copy())!
+    for e in walk(from.copy())! {
+        if e.kind != FileKind.File { continue }
+        set_modified("{to}{e.path[from.len()..]}", metadata(e.path.copy())!.modified)!
+    }
+}
+
+fn marks(world: String) -> List<String> {
+    return list(world.copy())!.filter(|name| name.starts_with("rescue-past-"))
+}
+
+struct World {
+    folder: String
+    rig: Rig
+    said: List<String> = List<String>()
+    // How far the clock is set back after the mark, in milliseconds.
+    back: i64 = 0
+}
+
+fn open(v: Vanilla, name: str, link: own Link, net: Net) -> World {
+    let folder = "{WORLDS}/cal2984-{name}"
+    if is_dir(folder.copy()) { remove_dir_all(folder.copy())! }
+    var server = open_server_on(v, link, folder.copy(), true)
+    make_dir_all("{folder}/world/players/data")!
+    server.set_level(some(LevelData.new_world(String("world"), GameType.Survival, Difficulty.Normal, false, DataPacks { enabled: ["vanilla"], disabled: [] }, 0)), String("world"), String("calcite"))
+    server.open_saving(PlayerFiles { folder: "{folder}/world/players/data" }, "{folder}/world")
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join(String("Alice"))
+    var w = World { folder: folder, rig: rig }
+    w.rig.console(String("gamerule spawn_mobs false"))
+    w.rig.console(String("forceload add 0 0 48 0"))
+    w.until_loaded(3)
+    w.rig.console(String("summon minecraft:armor_stand 40 -55 0 \{NoGravity:1b,Tags:[\"removed\"]\}"))
+    w.rig.console(String("summon minecraft:armor_stand 56 -55 4 \{NoGravity:1b,Tags:[\"stand\"]\}"))
+    w.set(1)
+    // The `level.dat` a start has written by now.
+    _ = answer(mut w.rig, String("save-all"))
+    w.settled()
+    w.rig.server.open_journal(JournalSetup { folder: w.rescue(), level: String("world"), max_bytes: 1 << 30, id: String("2984"), started_ms: 1, prefix: String("journal") }, 5)
+    w.batches(2)
+    let said = answer(mut w.rig, String("save-all flush"))
+    check(said.contains("Saved the game"), "the world isn't saved: {said}")
+    w.batches(2)
+    let has = w.on_disk()
+    check(has.block == 1 and has.stand == 1 and has.player == 1 and has.level == 1 and has.removed and not has.fresh, "the world has {has.said()} once it's saved")
+    return w
+}
+
+impl World {
+    fn until_loaded(mut self, x: i32) {
+        let began = unsafe { Instant.now() }
+        while not self.rig.server.chunk_full_for_test(0, x, 0) {
+            self.rig.tick()
+            waited(began, "the chunk at {x} isn't loaded")
+        }
+        self.rig.tick_n(40)
+    }
+
+    // Everything at the number `n`, which `level.dat` has as where players spawn.
+    fn set(mut self, n: i32) {
+        for command in ["setblock 49 -55 0 minecraft:{block(n)}", "tag @e[tag=stand] add stand{n}", "tag @e[tag=stand] remove stand{n - 1}", "experience set Alice {n} levels", "setworldspawn {n} -60 0"] { self.rig.console(command.copy()) }
+    }
+
+    fn settled(mut self) {
+        let began = unsafe { Instant.now() }
+        while self.rig.server.saves_away() > 0 {
+            waited(began, "the saver didn't settle")
+            self.rig.wait_step()
+        }
+        self.hear()
+    }
+
+    fn hear(mut self) {
+        for e in self.rig.server.take_logs() { self.said.push(e.message.copy()) }
+    }
+
+    fn batches(mut self, n: i32) {
+        for _ in 0..n {
+            self.rig.tick_n(5)
+            self.settled()
+        }
+    }
+
+    // As many as it takes for all of the entities to be in the journal.
+    fn journaled(mut self) { self.batches(45) }
+
+    fn rescue(self) -> String { return "{self.folder}/rescue" }
+
+    fn on_disk(self) -> Found { return found_in("{self.folder}/world", "{self.folder}/dim0/region", "{self.folder}/dim0/entities") }
+
+    // What's on the disk now, copied, with the chunks where the world's folder has them.
+    fn disk_to(self, name: str) -> String {
+        let to = "{self.folder}-{name}"
+        copy_all("{self.folder}/world", "{to}/world")
+        copy_all("{self.folder}/dim0/region", "{to}/world/{REGION}")
+        copy_all("{self.folder}/dim0/entities", "{to}/world/{ENTITIES}")
+        copy_all(self.rescue(), "{to}/rescue")
+        if self.back != 0 {
+            // The mark as it was made, before the clock was set back.
+            for made_as in marks("{to}/world") {
+                let parts = made_as.split("-")
+                let second = i64.parse(parts[parts.len() - 1]) ?? panic("cal_2984: the mark {made_as} has no second")
+                let made = metadata("{to}/world/{made_as}")!.modified.unix_ms
+                let later = "{to}/world/rescue-past-{parts[2]}-{second + self.back / 1000}"
+                rename("{to}/world/{made_as}", later.copy())!
+                set_modified(later, Timestamp { unix_ms: made + self.back })!
+            }
+        }
+        return to
+    }
+
+    // Has the journal fail, everything be at 3, and the world be saved past it. No tick comes after the one
+    // that hands the full save over.
+    fn past(mut self) {
+        self.rig.server.fail_journal_syncs_for_test(ALL)
+        self.set(3)
+        self.batches(2)
+        self.go_past()
+    }
+
+    fn go_past(mut self) {
+        self.rig.server.limit_waiting_for_test(1, PLENTY, self.back)
+        let began = unsafe { Instant.now() }
+        while not self.rig.server.without_journal_for_test() {
+            waited(began, "the world isn't saved past the journal: {self.said}")
+            self.rig.tick_n(1)
+        }
+        self.settled()
+    }
+
+    // Till the world has all of it at `n`.
+    fn written(mut self, n: i32) {
+        let began = unsafe { Instant.now() }
+        loop {
+            let has = self.on_disk()
+            if has.at_least(all_at(n)) { break }
+            waited(began, "the world has {has.said()}, not {n}")
+            self.rig.wait_step()
+        }
+        self.settled()
+    }
+
+    // The journal can be written again, and a new one begins.
+    fn anew(mut self) {
+        self.rig.server.limit_waiting_for_test(PLENTY, PLENTY)
+        self.rig.server.fail_journal_syncs_for_test(0)
+        self.until_anew()
+    }
+
+    fn until_anew(mut self) {
+        let began = unsafe { Instant.now() }
+        while self.rig.server.without_journal_for_test() {
+            waited(began, "no new journal begins: {self.said}")
+            self.rig.tick_n(1)
+        }
+        self.settled()
+    }
+
+    fn journals(self) -> usize { return journal_files(self.rescue(), String("journal")).len() }
+
+    fn count(self, line: String) -> usize { return self.said.count(|said| said == line) }
+
+    // Waits till the log has a line with `part`, with ticks.
+    fn until_said(mut self, part: String) {
+        let began = unsafe { Instant.now() }
+        while not self.said.any(|said| said.contains(part)) {
+            waited(began, "the log never says {part}: {self.said}")
+            self.rig.tick_n(1)
+            self.hear()
+        }
+    }
+
+    // A stop, after which the world has all of it at `n`, with no journal, and no mark but one that says so.
+    fn halts(mut self) {
+        self.rig.server.halt()
+        let began = unsafe { Instant.now() }
+        while self.rig.server.saves_away() > 0 or self.rig.server.closing() > 0 {
+            waited(began, "the server didn't stop")
+            self.rig.server.settle_journal()
+            self.rig.wait_step()
+        }
+        self.rig.settle()
+    }
+
+    fn ends(mut self, n: i32) {
+        self.halts()
+        let has = self.on_disk()
+        check(has.at_least(all_at(n)), "{self.folder}: a stop left the world with {has.said()}, not {n}")
+        check(self.journals() == 0 and marks("{self.folder}/world").all(|name| name.ends_with("-all")), "{self.folder}: a stop left {self.journals()} journal files and the marks {marks("{self.folder}/world")}")
+        starts_with(self.disk_to("ended"), String("after a stop"), all_at(n))
+        remove_dir_all(self.folder.copy())!
+    }
+}
+
+// The next start of what's at `killed` has nothing older than `least`.
+fn starts_with(killed: String, what: String, least: Found) {
+    var lines = List<Entry>()
+    match recover("{killed}/rescue", "{killed}/world", String("world"), String("next"), none, mut lines) {
+        Recovery.Refused(why) => panic("cal_2984: {killed}: {what}: the start refused the journal: {why}"),
+        Recovery.Retry(why) => panic("cal_2984: {killed}: {what}: the start couldn't go on: {why}"),
+        _ => {},
+    }
+    check(marks("{killed}/world").is_empty(), "{killed}: {what}: the start left {marks("{killed}/world")}")
+    let has = found_in("{killed}/world", "{killed}/world/{REGION}", "{killed}/world/{ENTITIES}")
+    check(has.at_least(least), "{killed}: {what}, the next start has {has.said()}, not {least.said()}: {lines}")
+    println("  {what}: {has.said()}")
+    remove_dir_all(killed)!
+}
+
+// Puts `whole`'s own of `what` in `to`, as though that was written.
+fn put_in(whole: String, to: String, what: String) {
+    let from = "{whole}/world/{what}"
+    let there = "{to}/world/{what}"
+    if is_dir(from.copy()) {
+        copy_all(from, there)
+        return
+    }
+    let made = metadata(from.copy())!.modified
+    write(there.copy(), read(from)!)!
+    set_modified(there, made)!
+}
+
+fn kills(v: Vanilla, name: str, back: i64) {
+    let net = Net.new()!
+    var w = open(v, name, Link.live(net), net)
+    w.back = back
+    // Or a chunk that changed is saved within ten seconds.
+    w.rig.console(String("save-off"))
+    w.set(2)
+    w.rig.console(String("kill @e[tag=removed]"))
+    w.rig.console(String("summon minecraft:armor_stand 24 -55 0 \{NoGravity:1b,Tags:[\"fresh\"]\}"))
+    w.journaled()
+    let has = w.on_disk()
+    check(has.block == 1 and has.stand == 1 and has.removed and not has.fresh, "the world is ahead of the journal: {has.said()}")
+    let older = w.disk_to("older")
+    var journaled = all_at(2)
+    journaled.fresh = true
+    starts_with(w.disk_to("killed"), String("with all of it in the journal"), journaled)
+    w.rig.console(String("save-on"))
+    w.rig.console(String("kill @e[tag=fresh]"))
+    w.past()
+    w.written(3)
+    check(w.count(log_rescue_passed(Locale.En, w.rescue())) == 1, "the log doesn't say that the world is saved without the journal: {w.said}")
+    let left = marks("{w.folder}/world")
+    check(left.len() == 1 and not left[0].ends_with("-all") and w.journals() > 0, "with the world saved past it there are {w.journals()} journal files and the marks {left}")
+    // The batches that couldn't be synced are in its file, which a kill of the machine may lose.
+    starts_with(w.disk_to("killed"), String("with all of it written, and the failed batches"), all_at(3))
+    let whole = w.disk_to("whole")
+    copy_all("{older}/rescue", "{whole}/rescue")
+    let mark = marks("{whole}/world")[0].copy()
+    for what in [String(), String(REGION), String(ENTITIES), player(), String(LEVEL)] {
+        // The world as it was, with the mark and `what`.
+        let killed = "{w.folder}-killed"
+        copy_all(older.copy(), killed.copy())
+        put_in(whole, killed, mark.copy())
+        var least = journaled
+        if not what.is_empty() { put_in(whole, killed, what.copy()) }
+        if what == REGION { least.block = 3 }
+        if what == ENTITIES {
+            least.stand = 3
+            least.fresh = false
+        }
+        if what == player() { least.player = 3 }
+        if what == LEVEL { least.level = 3 }
+        starts_with(killed, "with the mark and {if what.is_empty() { String("nothing") } else { what.copy() }} written", least)
+    }
+    let killed = "{w.folder}-killed"
+    copy_all(whole.copy(), killed.copy())
+    starts_with(killed.copy(), String("with all of it written"), all_at(3))
+    copy_all(whole.copy(), killed.copy())
+    mark_all_past("{killed}/world", String("2984"))
+    starts_with(killed, String("with the journal marked as holding nothing newer"), all_at(3))
+    let removed = w.disk_to("killed")
+    for (_, file) in journal_files("{removed}/rescue", String("journal")) { remove_file(file)! }
+    starts_with(removed, String("with the journal removed and its mark there"), all_at(3))
+    w.anew()
+    check(w.count(log_rescue_anew(Locale.En, w.rescue())) == 1, "the log doesn't say that a new journal begins: {w.said}")
+    check(marks("{w.folder}/world").is_empty() and w.journals() > 0, "with a new journal there are {w.journals()} journal files and the marks {marks("{w.folder}/world")}")
+    starts_with(w.disk_to("killed"), String("with a new journal"), all_at(3))
+    w.rig.console(String("save-off"))
+    w.set(4)
+    w.journaled()
+    check(w.on_disk().block == 3, "a chunk is ahead of the new journal")
+    starts_with(w.disk_to("killed"), String("with the new journal's next batches"), all_at(4))
+    w.rig.console(String("save-on"))
+    w.ends(4)
+    remove_dir_all(whole)!
+    remove_dir_all(older)!
+}
+
+// Whether a folder can be kept from having files made in it, as it can't for root, or on Windows.
+fn denies() -> bool {
+    let probe = "{WORLDS}/cal2984-probe"
+    make_dir_all(probe.copy())!
+    set_mode(probe.copy(), 0o555)!
+    let denied = match write("{probe}/file", [1u8]) {
+        ok => false,
+        err(_) => true,
+    }
+    set_mode(probe.copy(), 0o755)!
+    remove_dir_all(probe)!
+    return denied
+}
+
+fn no_mark(v: Vanilla) {
+    let net = Net.new()!
+    var w = open(v, "no-mark", Link.live(net), net)
+    set_mode("{w.folder}/world", 0o555)!
+    w.rig.server.fail_journal_syncs_for_test(ALL)
+    w.set(3)
+    w.rig.server.limit_waiting_for_test(1, PLENTY)
+    w.until_said(String("can't be marked as older"))
+    _ = answer(mut w.rig, String("save-all"))
+    w.journaled()
+    check(w.said.count(|said| said.contains("can't be marked as older")) == 1, "the log says more than once that there's no mark: {w.said}")
+    let has = w.on_disk()
+    check(has.block == 1 and has.stand == 1 and has.player == 1 and has.level == 1, "with no mark the world is ahead of the journal: {has.said()}")
+    check(not w.rig.server.without_journal_for_test() and marks("{w.folder}/world").is_empty(), "the world is saved past a journal with no mark")
+    set_mode("{w.folder}/world", 0o755)!
+    w.rig.server.limit_waiting_for_test(PLENTY, PLENTY)
+    w.rig.server.fail_journal_syncs_for_test(0)
+    // It's tried again by itself, up to 30 seconds after the last time.
+    let again = log_rescue_written_again(Locale.En, w.rescue())
+    w.until_said(again)
+    w.journaled()
+    starts_with(w.disk_to("killed"), String("with the journal written after all"), Found { block: 3, stand: 3, player: 3, level: 3, removed: true })
+    w.rig.console(String("kill @e[tag=removed]"))
+    w.ends(3)
+}
+
+fn stops_with_the_clock_back(v: Vanilla) {
+    let net = Net.new()!
+    var w = open(v, "stop-clock", Link.live(net), net)
+    w.back = 3600000
+    w.rig.console(String("save-off"))
+    w.set(2)
+    w.rig.console(String("kill @e[tag=removed]"))
+    w.journaled()
+    let older = w.disk_to("older")
+    w.rig.console(String("save-on"))
+    w.past()
+    w.written(3)
+    let whole = w.disk_to("whole")
+    let mark = marks("{whole}/world")[0].copy()
+    w.rig.console(String("save-off"))
+    w.set(4)
+    w.halts()
+    w.back = 0
+    let ended = w.disk_to("ended")
+    copy_all("{older}/rescue", "{ended}/rescue")
+    for name in marks("{ended}/world") { remove_file("{ended}/world/{name}")! }
+    put_in(whole, ended, mark)
+    starts_with(ended, String("after a stop with the clock set back, its journal still there"), all_at(4))
+    for left in [older, whole, w.folder.copy()] { remove_dir_all(left)! }
+}
+
+fn fails_again(v: Vanilla) {
+    let net = Net.new()!
+    var w = open(v, "fails-again", Link.live(net), net)
+    w.rig.console(String("kill @e[tag=removed]"))
+    w.back = 3600000
+    w.past()
+    w.written(3)
+    w.anew()
+    w.back = 0
+    w.rig.console(String("save-off"))
+    w.set(4)
+    w.journaled()
+    let older = w.disk_to("older")
+    check(w.on_disk().block == 3, "a chunk is ahead of the new journal")
+    w.rig.server.fail_journal_syncs_for_test(ALL)
+    w.set(5)
+    w.rig.console(String("save-on"))
+    w.batches(2)
+    w.go_past()
+    w.written(5)
+    let whole = w.disk_to("whole")
+    put_in(whole, older, marks("{whole}/world")[0].copy())
+    starts_with(older, String("with the second mark and nothing written"), all_at(4))
+    starts_with(whole, String("with all of it written past the second journal"), all_at(5))
+    w.anew()
+    w.ends(5)
+}
+
+// What a level's thread was asked: `Durable(PASSED)`, and from which second on a chunk's time has to be.
+fn opens_meanwhile() {
+    let folder = "{WORLDS}/cal2984-opens"
+    if is_dir(folder.copy()) { remove_dir_all(folder.copy())! }
+    make_dir_all("{folder}/world/players/data")!
+    write("{folder}/world/{LEVEL}", [1u8])!
+    let net = Net.new()!
+    var saving = Saving.start(PlayerFiles { folder: "{folder}/world/players/data" }, "{folder}/world", net.waker()!)
+    saving.open_journal(JournalSetup { folder: "{folder}/rescue", level: String("world"), max_bytes: 1 << 30, id: String("2984"), started_ms: 1, prefix: String("journal") })
+    saving.limit_waiting(1, PLENTY)
+    saving.fail_journal_syncs(ALL)
+    let alice = Uuid.name_based("OfflinePlayer:Alice".to_bytes())
+    let began = unsafe { Instant.now() }
+    var tick: u64 = 0
+    while not saving.went_past() {
+        waited(began, "the world isn't saved past the journal")
+        tick += 1
+        saving.tick = tick
+        saving.snapshot(tick, [], live: [Save.Player(alice, String("Alice"), Shared(Tag.Compound(JavaHashMap<String, Tag>())))], batch_seq: tick, entity_tick: some(tick))
+        saving.wait()
+        _ = saving.take_done()
+    }
+    check(saving.past_from() > 0, "the server isn't told from when on chunks have to have their time")
+    var chunks = Receiver<Ask>()
+    var entities = Receiver<EntityAsk>()
+    saving.gate(ChunkGate.of(chunks.sender()))
+    saving.entity_gate(EntityGate.of(entities.sender()))
+    saving.wait()
+    var heard = List<String>()
+    while let ask = chunks.next() {
+        match ask {
+            Ask.PastFrom(second) => { if second > 0 { heard.push(String("chunks from")) } },
+            Ask.Durable(t) => { if t == PASSED { heard.push(String("chunks past")) } },
+            _ => {},
+        }
+    }
+    while let ask = entities.next() {
+        match ask {
+            EntityAsk.PastFrom(second) => { if second > 0 { heard.push(String("entities from")) } },
+            EntityAsk.Durable(t) => { if t == PASSED { heard.push(String("entities past")) } },
+            _ => {},
+        }
+    }
+    check(heard == [String("chunks from"), String("chunks past"), String("entities from"), String("entities past")], "threads whose world opens once the journal is passed hear {heard}")
+    remove_dir_all(folder)!
+}
+
+// The thread's steps for `ms` milliseconds.
+fn stepped(s: mut EntityIoState, asks: mut Receiver<EntityAsk>, ms: u64) {
+    for _ in 0..ms / 20 {
+        while step_entity_io(mut s, mut asks, false) {}
+        unsafe { thread.sleep(20000000) }
+    }
+}
+
+// Whether the thread says that it has written all up to the batch `seq`.
+fn says_written(s: mut EntityIoState, asks: mut Receiver<EntityAsk>, to: own Sender<EntityAsk>, seq: u64) -> bool {
+    var put = to
+    var reply = Receiver<bool>()
+    put.send(EntityAsk.FlushAt(seq, false, reply.sender()))
+    stepped(mut s, mut asks, 200)
+    return reply.next() == some(true)
+}
+
+fn own_log_fails() {
+    let folder = "{WORLDS}/cal2984-own-log"
+    if is_dir(folder.copy()) { remove_dir_all(folder.copy())! }
+    let there = "{folder}/world/{ENTITIES}"
+    make_dir_all(there.copy())!
+    let net = Net.new()!
+    let store = RecordStore.anvil(StoreId.of_folder(there.copy()), RecordKind.Entities, there.copy(), false)
+    var (s, asks, to, _) = open_entity_io_state(store, Compression.Deflate, net.waker()!, true, false)
+    var gate = EntityGate.of(to.copy())
+    to.send(EntityAsk.Gate)
+    to.send(EntityAsk.Journal(JournalSetup { folder: "{folder}/rescue", level: String("world"), max_bytes: 1 << 30, id: String("2984"), started_ms: 1, prefix: String("entities-minecraft_overworld") }, String(ENTITIES)))
+    while step_entity_io(mut s, mut asks, false) {}
+    s.fail_wal_syncs(ALL)
+    to.send(EntityAsk.Durable(1))
+    to.send(EntityAsk.Failed(2))
+    for (x, need) in [(0i32, 1u64), (1, 2)] {
+        to.send(EntityAsk.WriteGated(ChunkPos { x: x, z: 0 }, write_entities(ChunkPos { x: x, z: 0 }, some(List<Tag>())), need, need, none))
+    }
+    var wrote = gate.write_allowed()!
+    while step_entity_io(mut s, mut asks, false) {}
+    check(wrote.next() == some(true), "the thread doesn't say that it wrote what the journal has")
+    check(not stored(there.copy(), 0).is_empty(), "an entity chunk the journal has isn't written while the thread's own log fails")
+    check(stored(there.copy(), 1).is_empty(), "an entity chunk is ahead of the journal")
+    // The mark isn't made, and the thread's own log works again: that has the chunk too in the end.
+    s.fail_wal_syncs(0)
+    stepped(mut s, mut asks, 3000)
+    check(says_written(mut s, mut asks, to.copy(), 1), "a log that works again never has what was written without it")
+    check(stored(there.copy(), 1).is_empty(), "an entity chunk is ahead of the journal")
+    // Neither its own log nor the region file takes the next one, and the disk is back after the mark.
+    s.fail_wal_syncs(ALL)
+    let in_the_way = "{there}/r.1.0.mca"
+    make_dir_all("{in_the_way}/in the way")!
+    to.send(EntityAsk.Durable(3))
+    to.send(EntityAsk.WriteGated(ChunkPos { x: 40, z: 0 }, write_entities(ChunkPos { x: 40, z: 0 }, some(List<Tag>())), 3, 3, none))
+    var both = gate.write_allowed()!
+    while step_entity_io(mut s, mut asks, false) {}
+    check(both.next() == some(true), "the thread doesn't answer while nothing can be written")
+    remove_dir_all(in_the_way)!
+    check(stored(there.copy(), 40).is_empty(), "an entity chunk is written with a folder in its file's place")
+    gate.past_from(1)
+    gate.durable(PASSED)
+    stepped(mut s, mut asks, 3000)
+    check(not stored(there, 40).is_empty(), "an entity chunk that nothing could take is let go of as the journal is passed")
+    check(says_written(mut s, mut asks, to.copy(), PASSED), "the thread never says that it has written it all")
+    to.send(EntityAsk.Close)
+    while step_entity_io(mut s, mut asks, false) {}
+    remove_dir_all(folder)!
+}
+
+// The world has all of it, but the old journal can't be marked as holding nothing newer: it stays.
+fn no_last_mark(v: Vanilla) {
+    let net = Net.new()!
+    var w = open(v, "no-last-mark", Link.live(net), net)
+    w.rig.console(String("kill @e[tag=removed]"))
+    w.past()
+    w.written(3)
+    let had = w.journals()
+    set_mode("{w.folder}/world", 0o555)!
+    w.rig.server.limit_waiting_for_test(PLENTY, PLENTY)
+    w.rig.server.fail_journal_syncs_for_test(0)
+    let stays = log_rescue_stays(Locale.En, w.rescue())
+    w.until_said(stays)
+    let left = marks("{w.folder}/world")
+    check(w.journals() == had and left.len() == 1 and not left[0].ends_with("-all"), "with no last mark there are {w.journals()} journal files of {had} and the marks {left}")
+    check(w.rig.server.without_journal_for_test(), "a new journal begins beside the old one")
+    set_mode("{w.folder}/world", 0o755)!
+    starts_with(w.disk_to("killed"), String("with no last mark"), all_at(3))
+    w.until_anew()
+    w.ends(3)
+}
+
+// The chunk at x = 130, whose region file can't be made, with a block in it.
+fn blocked(w: mut World) -> String {
+    w.rig.console(String("kill @e[tag=removed]"))
+    w.rig.console(String("forceload add 2080 0"))
+    w.until_loaded(130)
+    let there = "{w.folder}/dim0/region/r.4.0.mca"
+    check(not exists(there.copy()), "a chunk that nothing changed is saved")
+    make_dir_all("{there}/in the way")!
+    w.rig.server.fail_journal_syncs_for_test(ALL)
+    w.rig.console(String("setblock 2081 -55 0 minecraft:emerald_block"))
+    return there
+}
+
+fn region_fails(v: Vanilla) {
+    let net = Net.new()!
+    var w = open(v, "region-fails", Link.live(net), net)
+    let there = blocked(mut w)
+    w.past()
+    w.written(3)
+    w.until_said(String("Couldn't write chunks to the world folder"))
+    w.rig.server.limit_waiting_for_test(PLENTY, PLENTY)
+    w.rig.server.fail_journal_syncs_for_test(0)
+    // More than twice as long as it takes to ask again.
+    w.rig.tick_n(1300)
+    w.settled()
+    check(w.rig.server.without_journal_for_test(), "a new journal begins with a chunk that isn't written")
+    let left = marks("{w.folder}/world")
+    check(w.journals() > 0 and left.len() == 1 and left[0].starts_with("rescue-past-2984-") and not left[0].ends_with("-all"), "the old journal is gone, or marked as holding nothing newer: {left}")
+    check(w.count(log_rescue_stays(Locale.En, w.rescue())) == 1, "the log doesn't say once that the old journal stays: {w.said}")
+    remove_dir_all("{w.folder}/dim0/region/r.4.0.mca")!
+    starts_with(w.disk_to("killed"), String("with a region file that can't be written"), all_at(3))
+    w.until_anew()
+    check(stored("{w.folder}/dim0/region", 130).contains("emerald_block"), "a new journal begins before the chunk is written")
+    w.until_said(log_chunks_written_again(Locale.En))
+    check(not exists("{there}/in the way"), "the folder in the way is still there")
+    w.ends(3)
+}
+
+fn lets_go(v: Vanilla) {
+    let net = Net.new()!
+    var w = open(v, "lets-go", Link.live(net), net)
+    let there = blocked(mut w)
+    w.past()
+    w.written(3)
+    w.until_said(String("Couldn't write chunks to the world folder"))
+    w.rig.server.limit_waiting_for_test(PLENTY, 1)
+    w.until_said(String("Failed to save chunk 130,0"))
+    w.rig.server.limit_waiting_for_test(PLENTY, PLENTY)
+    w.rig.server.fail_journal_syncs_for_test(0)
+    remove_dir_all(there)!
+    let began = unsafe { Instant.now() }
+    while not stored("{w.folder}/dim0/region", 130).contains("emerald_block") {
+        waited(began, "a chunk that was let go of is never saved again")
+        _ = answer(mut w.rig, String("save-all"))
+        w.rig.tick_n(1)
+    }
+    w.until_anew()
+    w.ends(3)
+}
+
+fn first_batch_fails(v: Vanilla) {
+    let net = Net.new()!
+    var w = open(v, "first-batch", Link.live(net), net)
+    w.rig.console(String("kill @e[tag=removed]"))
+    w.past()
+    w.written(3)
+    w.rig.server.limit_waiting_for_test(PLENTY, PLENTY)
+    w.until_anew()
+    w.rig.server.fail_journal_syncs_for_test(ALL)
+    w.set(4)
+    w.batches(3)
+    check(w.rig.server.saver_kept_for_test()!.records > 0, "the new journal's first batches were written")
+    _ = answer(mut w.rig, String("save-all"))
+    w.batches(1)
+    check(w.on_disk().block == 3, "a chunk is ahead of the new journal")
+    starts_with(w.disk_to("killed"), String("with the new journal's first batch not written"), all_at(3))
+    w.go_past()
+    w.written(4)
+    starts_with(w.disk_to("killed"), String("with the world saved past the second journal"), all_at(4))
+    w.anew()
+    w.set(5)
+    w.journaled()
+    starts_with(w.disk_to("killed"), String("with a third journal"), all_at(5))
+    w.ends(5)
+}
+
+// Little waits, and the journal takes nothing for as long as it may: the world is saved past it, also while
+// no tick comes, as on a server that's paused.
+fn time_runs_out(v: Vanilla) {
+    let net = Net.new()!
+    var w = open(v, "time-runs-out", Link.live(net), net)
+    w.rig.console(String("kill @e[tag=removed]"))
+    w.rig.server.limit_waiting_for_test(PLENTY, PLENTY, after: 3 * SECOND)
+    let failed = unsafe { Instant.now() }
+    w.rig.server.fail_journal_syncs_for_test(ALL)
+    w.set(3)
+    w.batches(2)
+    let early = marks("{w.folder}/world")
+    check(not early.is_empty() or w.rig.server.saver_kept_for_test()!.records > 0, "nothing waits for the journal")
+    while marks("{w.folder}/world").is_empty() {
+        waited(failed, "the world isn't saved past the journal, however long that takes nothing")
+        unsafe { thread.sleep(5000000) }
+    }
+    let took = unsafe { Instant.now() }.nanos_since(failed)
+    check(took >= 3 * SECOND, "the world is saved past the journal after {took} ns")
+    let began = unsafe { Instant.now() }
+    while not w.rig.server.without_journal_for_test() {
+        waited(began, "the server isn't told that the world is saved past the journal")
+        w.rig.tick_n(1)
+    }
+    w.settled()
+    check(w.count(log_rescue_passed(Locale.En, w.rescue())) == 1, "the log doesn't say that the world is saved without the journal: {w.said}")
+    w.written(3)
+    starts_with(w.disk_to("killed"), String("saved past the journal as the time ran out"), all_at(3))
+    w.anew()
+    w.set(4)
+    w.journaled()
+    starts_with(w.disk_to("anew"), String("with the journal after it"), all_at(4))
+    w.ends(4)
+}
+
+// The journal takes a batch before then, so the time starts again.
+fn takes_in_time(v: Vanilla) {
+    let net = Net.new()!
+    var w = open(v, "takes-in-time", Link.live(net), net)
+    w.rig.console(String("kill @e[tag=removed]"))
+    let after = 20 * SECOND
+    w.rig.server.limit_waiting_for_test(PLENTY, PLENTY, after: after)
+    let failed = unsafe { Instant.now() }
+    w.rig.server.fail_journal_syncs_for_test(ALL)
+    w.set(3)
+    w.batches(2)
+    w.rig.server.fail_journal_syncs_for_test(0)
+    let again_said = log_rescue_written_again(Locale.En, w.rescue())
+    w.until_said(again_said)
+    check(unsafe { Instant.now() }.nanos_since(failed) < after, "the journal took too long to be written again to tell anything")
+    while unsafe { Instant.now() }.nanos_since(failed) < after { unsafe { thread.sleep(5000000) } }
+    // Longer than the saver goes between two looks.
+    let again = unsafe { Instant.now() }
+    w.rig.server.fail_journal_syncs_for_test(ALL)
+    w.set(4)
+    while unsafe { Instant.now() }.nanos_since(again) < 4 * SECOND { w.batches(1) }
+    check(w.rig.server.saver_kept_for_test()!.records > 0, "nothing waits for the journal")
+    check(marks("{w.folder}/world").is_empty() and not w.rig.server.without_journal_for_test(), "the time counts from before the journal took a batch")
+    w.rig.server.fail_journal_syncs_for_test(0)
+    let began = unsafe { Instant.now() }
+    while w.rig.server.saver_kept_for_test()!.records > 0 {
+        waited(began, "the journal is never written again")
+        w.batches(1)
+    }
+    w.ends(4)
+}
+
+fn stops(v: Vanilla) {
+    let net = Net.new()!
+    var w = open(v, "stops", Link.live(net), net)
+    w.rig.console(String("kill @e[tag=removed]"))
+    w.past()
+    w.set(4)
+    w.ends(4)
+}
+
+fn replays(v: Vanilla) {
+    let net = Net.new()!
+    var w = open(v, "replays", Link.record(net), net)
+    w.past()
+    w.batches(2)
+    check(w.rig.server.without_journal_for_test(), "a recording saves the world whole by itself")
+    let said = answer(mut w.rig, String("save-all"))
+    check(said.contains("Saved the game"), "a save past the journal says {said}")
+    w.anew()
+    w.set(4)
+    w.batches(4)
+    let log = w.rig.server.take_log()
+    var again = open_server_on(v, Link.replay(log)!, "{w.folder}/again", true, false)
+    again.set_level(some(LevelData.new_world(String("world"), GameType.Survival, Difficulty.Normal, false, DataPacks { enabled: ["vanilla"], disabled: [] }, 0)), String("world"), String("calcite"))
+    let report = again.replay_all()
+    check(report.same() and report.compared > 0, "the replay: {report.to_string()}")
+    remove_dir_all(w.folder.copy())!
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    kills(v, "kills", 0)
+    println("ok kills")
+    kills(v, "clock", 3600000)
+    println("ok kills, with the clock set back")
+    stops_with_the_clock_back(v)
+    println("ok stops_with_the_clock_back")
+    fails_again(v)
+    println("ok fails_again")
+    opens_meanwhile()
+    println("ok opens_meanwhile")
+    own_log_fails()
+    println("ok own_log_fails")
+    if denies() {
+        no_mark(v)
+        println("ok no_mark")
+        no_last_mark(v)
+        println("ok no_last_mark")
+    }
+    region_fails(v)
+    println("ok region_fails")
+    lets_go(v)
+    println("ok lets_go")
+    first_batch_fails(v)
+    println("ok first_batch_fails")
+    time_runs_out(v)
+    println("ok time_runs_out")
+    takes_in_time(v)
+    println("ok takes_in_time")
+    stops(v)
+    println("ok stops")
+    replays(v)
+    println("ok")
+}

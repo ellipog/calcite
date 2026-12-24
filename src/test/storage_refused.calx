@@ -40,7 +40,7 @@ import storage.region.{Compression}
 import storage.regions.{ChunkRead, RegionStorage, encode_tag}
 import storage.chunk.{join_chunk_sections}
 import storage.held.{Contents, Known, PACKED_LIMIT, Room}
-import storage.rescue.{JournalSetup, LiveJournal, LiveProviderJournal, Recovery, RecoveryStores, StoreFor, dimension_of, journal_files, read_journal, recover_shared, recover_through}
+import storage.rescue.{JournalSetup, LiveJournal, LiveProviderJournal, Recovery, RecoveryStores, StoreFor, dimension_of, end_past, forget_ended, journal_files, mark_past, read_journal, recover_shared, recover_through}
 import storage.section_delta.{SectionEntry, SectionResult, SectionState, wire_section_revision}
 import storage.store.{CALL_BOUND_NS, Checkpointed, DimensionStores, InstanceFactory, InstanceRead, JournalReplay, RecordKind, RecordStore, StorageInstance, StoreId, StoreOwners, WorldId}
 import storage.store.{Given, JournalRevision, JournalWrite, NO_ROOM, Prepared, ProviderCheckpoint, ProviderRevision, RevisionRead, RevisionWrite, revision_step}
@@ -3625,6 +3625,42 @@ fn stop_without_a_mark(dir: String, ends: bool) {
     check(w.close() == none, "the store doesn't close")
 }
 
+// The saver's journal couldn't be written for long, so the world was saved past it and that's removed
+// (CAL-2984). The store's own goes on: it has the save the provider refused, before and after.
+fn keeps_its_journal_past_the_savers(dir: String) {
+    var w = open_world(dir, String("past-the-savers"))
+    w.save(1, String("taken"))
+    w.provider.refuse(["save"])
+    w.save(1, String("refused"))
+    let rescue = "{w.case}/rescue"
+    write("{rescue}/journal-0.bin", [1u8])!
+    mark_past("{w.case}/world", String("0022"))!
+    var lines = List<Entry>()
+    end_past("{w.case}/world", rescue.copy(), [String("0022")], Locale.En, mut lines)!
+    check(journal_files(rescue.copy(), String("journal")).is_empty() and lines.is_empty(), "the saver's journal is still there: {lines}")
+    check(journal_files(rescue, String("entities-provider-minecraft_overworld")).len() == 1, "the store's journal went with the saver's")
+    w.save(2, String("after"))
+    // Saved since by an autosave, before the next journal has a batch.
+    let level = "{w.case}/world/level.dat"
+    var data = JavaHashMap<String, Tag>()
+    data.insert(String("LevelName"), Tag.Str(String("saved since")))
+    data.insert(String("DataVersion"), Tag.Int(DATA_VERSION))
+    write(level.copy(), gzipped(compound([("Data", Tag.Compound(data))])))!
+    let marked = list("{w.case}/world")!.filter(|f| f.starts_with("rescue-past-"))
+    check(marked.len() == 1 and marked[0].ends_with("-all"), "the store's journal is left with the marks {marked}")
+    let crashed = "{w.case}-crashed"
+    copy_dir_all(w.case.copy(), crashed.copy())!
+    forget_ended("{w.case}/world")
+    check(not list("{w.case}/world")!.any(|f| f.starts_with("rescue-past-")), "the mark stays once a new journal has begun")
+    let after = w.provider.after_a_crash()
+    after.refuse([])
+    let next = next_start(crashed, w.id.world, after, false, "02-00-00", mut lines)
+    check(if let Recovery.Done(_) = next { true } else { false }, "the next start recovers nothing: {lines}")
+    check(after.has(RecordKind.Entities, 1) == some(nbt_of(at(1), String("refused"))) and after.has(RecordKind.Entities, 2) == some(nbt_of(at(2), String("after"))), "the saves the provider refused are lost")
+    w.provider.refuse([])
+    check(w.close() == none, "the store doesn't close")
+}
+
 // The world's `level.dat` with the time `time`, as the saver is handed it.
 fn level_at(time: i64) -> Tag {
     return compound([("LevelName", Tag.Str(String("world"))), ("DataVersion", Tag.Int(DATA_VERSION)), ("Time", Tag.Long(time))])
@@ -3633,6 +3669,7 @@ fn level_at(time: i64) -> Tag {
 pub fn main() {
     let dir = temp_dir()!
     for ends in [false, true] { stop_without_a_mark(dir, ends) }
+    keeps_its_journal_past_the_savers(dir)
     refused_then_taken(dir)
     refused_for_good(dir)
     refused_reads(dir)
