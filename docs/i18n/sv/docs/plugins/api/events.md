@@ -3709,7 +3709,7 @@ En tratt eller en gruvvagn med tratt är på väg att leta igenom en behållare 
 | `from` | `nbt` | nej | Behållaren den letar igenom, som i `item_move`. |
 | `to` | `nbt` | nej | Behållaren föremålet skulle gå in i, på samma sätt. |
 | `pushes` | `bool` | nej | Om det är den första behållaren som flyttar det, och inte den andra. |
-| `blocked` | `nbt` | ja | Platserna i den första behållaren som inget får lämna, som en lista med heltal. Till att börja med är den tom. |
+| `blocked` | `list:i32` | ja | Platserna i den första behållaren som inget får lämna. Till att börja med är den tom. |
 
 ## hopper_search
 

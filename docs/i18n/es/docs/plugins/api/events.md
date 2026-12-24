@@ -3709,7 +3709,7 @@ Una tolva o una vagoneta con tolva está a punto de buscar en un contenedor un o
 | `from` | `nbt` | no | El contenedor en el que busca, como en `item_move`. |
 | `to` | `nbt` | no | El contenedor al que iría el objeto, de la misma forma. |
 | `pushes` | `bool` | no | Si lo mueve el primer contenedor, y no el segundo. |
-| `blocked` | `nbt` | sí | Las casillas del primer contenedor de las que nada puede salir, como un array de enteros. Al principio está vacío. |
+| `blocked` | `list:i32` | sí | Las casillas del primer contenedor de las que nada puede salir. Al principio está vacío. |
 
 ## hopper_search
 

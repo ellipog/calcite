@@ -3709,7 +3709,7 @@ En trakt eller en gruvevogn med trakt er i ferd med å lete gjennom en beholder 
 | `from` | `nbt` | nei | Beholderen den leter gjennom, som i `item_move`. |
 | `to` | `nbt` | nei | Beholderen gjenstanden ville gått inn i, på samme måte. |
 | `pushes` | `bool` | nei | Om det er den første beholderen som flytter den, og ikke den andre. |
-| `blocked` | `nbt` | ja | Plassene i den første beholderen som ingenting får forlate, som en liste med heltall. Til å begynne med er den tom. |
+| `blocked` | `list:i32` | ja | Plassene i den første beholderen som ingenting får forlate. Til å begynne med er den tom. |
 
 ## hopper_search
 

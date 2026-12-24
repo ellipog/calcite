@@ -3709,7 +3709,7 @@ A hopper or a hopper minecart is about to look through a container for an item t
 | `from` | `nbt` | no | The container it looks through, as in `item_move`. |
 | `to` | `nbt` | no | The container the item would go into, likewise. |
 | `pushes` | `bool` | no | Whether the first container moves it, and not the second. |
-| `blocked` | `nbt` | yes | The slots of the first container that nothing may leave, as an int array. It's empty to begin with. |
+| `blocked` | `list:i32` | yes | The slots of the first container that nothing may leave. It's empty to begin with. |
 
 ## hopper_search
 

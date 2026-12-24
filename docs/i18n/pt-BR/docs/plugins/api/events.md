@@ -3709,7 +3709,7 @@ Um funil ou um carrinho com funil está prestes a procurar em um recipiente um i
 | `from` | `nbt` | não | O recipiente em que procura, como em `item_move`. |
 | `to` | `nbt` | não | O recipiente para onde o item iria, da mesma forma. |
 | `pushes` | `bool` | não | Se quem move é o primeiro recipiente, e não o segundo. |
-| `blocked` | `nbt` | sim | Os espaços do primeiro recipiente de onde nada pode sair, como um array de inteiros. No começo está vazio. |
+| `blocked` | `list:i32` | sim | Os espaços do primeiro recipiente de onde nada pode sair. No começo está vazio. |
 
 ## hopper_search
 
