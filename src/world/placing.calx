@@ -52,6 +52,37 @@ struct PlaceTables {
     state_sounds: List<u32>
 }
 
+impl PlaceTables {
+    // The plugins' items that place a block, each a `BlockItem`, or a `DoubleHighBlockItem` where
+    // its block's template's item is one, as a door's (CAL-2676).
+    fn place_custom(mut self, items: ItemCodecs, facts: Facts?) {
+        var plain = 0
+        var tall = 0
+        for i in 0..self.kinds.len() {
+            if self.kinds[i] == "BlockItem" { plain = i32.wrap(i) }
+            if self.kinds[i] == "DoubleHighBlockItem" { tall = i32.wrap(i) }
+        }
+        for (name, places) in items.custom_placed() {
+            let id = items.builtin_id("item", name) else continue
+            let found = if let f = facts { f.block_named(places) } else { if let b = items.builtin_id("block", places) { some(u32.wrap(b)) } else { none } }
+            let block = found else continue
+            let at = usize.wrap(id)
+            while self.item_blocks.len() <= at {
+                self.item_blocks.push(-1)
+                self.item_kinds.push(-1)
+                self.item_walls.push(-1)
+                self.item_attach.push(-1)
+            }
+            // The item of the block it takes after, whose kind says whether it's two blocks high.
+            var like = block
+            if let f = facts { like = f.template(block) }
+            let base = usize(self.block_items[usize(like)])
+            self.item_blocks[at] = i32.wrap(block)
+            self.item_kinds[at] = if base < self.item_kinds.len() and self.item_kinds[base] == tall { tall } else { plain }
+        }
+    }
+}
+
 impl PlaceFacts {
     /// The tables, read.
     pub fn new() -> PlaceFacts {
@@ -138,9 +169,15 @@ impl PlaceFacts {
                 tables.placed_by.push(tables.placed_by[at])
                 tables.use_item.push(tables.use_item[at])
                 tables.use_without.push(tables.use_without[at])
-                tables.block_items.push(tables.block_items[at])
+                // A plugin's block is the item its plugin has for it, not its template's (CAL-2676).
+                var item = 0
+                if let ic = items {
+                    if let name = ic.custom_block_item(f.codec.blocks.name(block)) { item = ic.builtin_id("item", name) ?? 0 }
+                }
+                tables.block_items.push(u32.wrap(item))
             }
         }
+        if let ic = items { tables.place_custom(ic, facts) }
         return PlaceFacts { t: Shared(tables) }
     }
 
@@ -453,16 +490,26 @@ fn full_water<L: BlockAccess>(f: Facts, level: L, x: i32, y: i32, z: i32) -> boo
 
 // The state with the property `name` set to `value`.
 fn set(f: Facts, state: u32, name: String, value: String) -> u32 ! Thrown {
+    if lacks(f, state, name.copy()) { return state }
     return try f.with_name(state, name, value)
+}
+
+// Whether `state` is of a plugin's block that leaves out its template's property `name`, which it's
+// placed without (CAL-2676).
+fn lacks(f: Facts, state: u32, name: String) -> bool {
+    let block = f.block(state)
+    return f.template(block) != block and not f.has(state, name)
 }
 
 // The state with the direction property `name` set to `d`.
 fn facing(f: Facts, state: u32, name: str, d: i32) -> u32 ! Thrown {
+    if lacks(f, state, String(name)) { return state }
     return try f.with_name(state, String(name), direction_name(d))
 }
 
 // The state waterlogged where the block it goes in holds a water source, as most of them are.
 fn logged<L: BlockAccess>(f: Facts, level: L, state: u32, c: Placement) -> u32 ! Thrown {
+    if lacks(f, state, String("waterlogged")) { return state }
     return try f.with_bool(state, "waterlogged", try water_source(f, level, c.x, c.y, c.z))
 }
 
@@ -583,7 +630,15 @@ pub fn placement_state<L: BlockAccess + RandomSource>(e: Env, p: PlaceFacts, lev
         }
         return none
     }
-    return try state_for(e, p, mut level, block, c, mut missing)
+    return match state_for(e, p, mut level, block, c, mut missing) {
+        ok(s) => s,
+        // A plugin's block without a property its template is placed by goes there as it is.
+        err(thrown) => {
+            let Env { facts: f, .. } = e
+            if f.template(block) == block { fail thrown }
+            some(f.default_state(block))
+        },
+    }
 }
 
 /// `getStateForPlacement` of the block `block`, as its class has it, placed as `c` says, or
@@ -619,7 +674,7 @@ pub fn state_for<L: BlockAccess + RandomSource>(e: Env, p: PlaceFacts, level: mu
     if kind == "SlabBlock" {
         let here = try level.state(f, c.x, c.y, c.z)
         if f.is(here, block) {
-            return some(try f.with_bool(try set(f, here, "type", String("double")), "waterlogged", false))
+            return some(f.try_name(try set(f, here, "type", String("double")), "waterlogged", "false"))
         }
         let bottom = try logged(f, level, try set(f, s, "type", String("bottom")), c)
         if c.face != DOWN and (c.face == UP or not (c.at_y - f64(c.y) > 0.5)) {
@@ -632,7 +687,7 @@ pub fn state_for<L: BlockAccess + RandomSource>(e: Env, p: PlaceFacts, level: mu
         let dry = try set(f, try facing(f, s, "facing", horizontal_dir), "half", String(half))
         // `getStairsShape`, as a side's shape update works it out, dry so it schedules nothing.
         let north = try level.state(f, c.x, c.y, c.z - 1)
-        let shaped = try update_shape(e, mut level, try f.with_bool(dry, "waterlogged", false), c.x, c.y, c.z, NORTH, north)
+        let shaped = try update_shape(e, mut level, f.try_name(dry, "waterlogged", "false"), c.x, c.y, c.z, NORTH, north)
         return some(try logged(f, level, shaped, c))
     }
     if kind == "FenceBlock" or kind == "IronBarsBlock" or kind == "WallBlock" or kind == "TripWireBlock" {
@@ -1381,8 +1436,8 @@ fn hinge<L: BlockAccess>(f: Facts, level: L, c: Placement, d: i32) -> String ! T
     if collision_full_at(f, level, right_above, rx, c.y + 1, rz) {
         balance += 1
     }
-    let door_left = f.is_a(f.block(left_state), "DoorBlock") and f.get_name(left_state, "half") == some(String("lower"))
-    let door_right = f.is_a(f.block(right_state), "DoorBlock") and f.get_name(right_state, "half") == some(String("lower"))
+    let door_left = f.is_door(f.block(left_state)) and f.get_name(left_state, "half") == some(String("lower"))
+    let door_right = f.is_door(f.block(right_state)) and f.get_name(right_state, "half") == some(String("lower"))
     if (not door_left or door_right) and balance <= 0 {
         if (not door_right or door_left) and balance >= 0 {
             let sx = step_x(d)
