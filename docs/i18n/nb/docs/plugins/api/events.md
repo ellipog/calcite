@@ -1719,6 +1719,104 @@ En hot restart er i ferd med å lagre verdenen og overlate spillerne til den nye
 | --- | --- | --- | --- | --- |
 | 112 | 1.21 | global | nei | `core` |
 
+## item_despawn
+
+En gjenstand har ligget der i fem minutter og skal til å forsvinne. Avbryter du, blir den liggende like lenge til.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 113 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Gjenstanden. |
+| `at` | `vec3` | nei | Der den ligger. |
+
+## potion_splash
+
+En kastet eliksir gikk i stykker, før den gjør noe med noen. Avbryter du, virker verken effektene eller vannet, og en dvelende eliksir etterlater ingen sky. Ild på stedet den traff, er slukket allerede.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 114 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Eliksiren. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen den er i. |
+| `at` | `vec3` | nei | Der den er. |
+| `hit` | [`handle:entity`](README.md#handles) | nei | Entiteten den traff. Valgfritt. |
+| `pos` | `block_pos` | nei | Blokken den traff. Valgfritt. |
+| `face` | [`enum:Face`](types.md#face) | nei | Siden av den blokken. Valgfritt. |
+| `lingering` | `bool` | nei | Om det er en dvelende eliksir. |
+| `targets` | [`list:handle:entity`](README.md#handles) | ja | De som får effektene, hvis den har noen: mober og spillere i nærheten. En håndterer kan legge til andre i samme verden. Tom for en dvelende eliksir. |
+| `strengths` | `nbt` | ja | En liste med desimaltall, ett for hver av `targets`: hvor sterkt den når dem, opptil 1. De med 0 får ingenting. |
+| `hurt` | [`list:handle:entity`](README.md#handles) | ja | De som vannet skader. En håndterer kan ta ut noen og legge til andre mober. Valgfritt. |
+| `put_out` | [`list:handle:entity`](README.md#handles) | ja | De som brenner og slukkes av vannet. Valgfritt. |
+| `refreshed` | [`list:handle:entity`](README.md#handles) | ja | Aksolotlene som får luft av vannet. Valgfritt. |
+| `cloud` | [`handle:entity`](README.md#handles) | nei | Skyen en dvelende eliksir etterlater. Den er ikke i verdenen ennå, og en håndterer kan endre den. Valgfritt. |
+
+## entity_breed
+
+To dyr eller landsbyboere skal til å få en unge. Avbryter du, blir den ikke født. `entity_spawn` kommer etterpå. Sendes ikke for dem som legger egg eller gyter: skilpadder, frosker og snusere.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 115 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Ungen. Den er ikke i verdenen ennå, og en håndterer kan endre den. |
+| `mother` | [`handle:entity`](README.md#handles) | nei | Den som får den. |
+| `father` | [`handle:entity`](README.md#handles) | nei | Den andre. |
+| `breeder` | [`handle:player`](README.md#handles) | nei | Spilleren som matet dem. Valgfritt. |
+| `xp` | `i32` | ja | Erfaringen det gir, 0 for ingen. |
+
+## player_totem
+
+En spiller er i ferd med å dø hvis ikke en udødelighetstotem redder dem. Sendes enten de holder en eller ikke, men ikke for det en totem aldri redder noen fra, som tomrommet og `/kill`.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 116 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som holder totemen, utelatt når ingen av dem gjør det. Valgfritt. |
+| `saves` | `bool` | ja | Om de overlever, noe som bruker opp totemen. En håndterer kan redde dem uten en også. |
+
+## slime_split
+
+En slim, en magmakube eller en svovelkube døde og skal til å dele seg i mindre. Avbryter du, blir det ingen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 117 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `body` | `nbt` | nei | Hva den var, slik `entity_body` har det, uten alt den hadde på seg eller gjorde. Den er borte allerede. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen den var i. |
+| `count` | `i32` | ja | Hvor mange den deler seg i, opptil 1024. |
+
+## stand_swap
+
+En spiller skal til å gi et rustningsstativ noe, ta noe fra det, eller begge deler. Avbryter du, blir begge som de er.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 118 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Rustningsstativet. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden de bruker. |
+| `slot` | `str` | nei | Hvor på stativet: `mainhand`, `offhand`, `feet`, `legs`, `chest` eller `head`. |
+| `held` | `item` | nei | Det de holder. Valgfritt. |
+| `has` | `item` | nei | Det stativet har der. Valgfritt. |
+
 ## menu_drag
 
 En spiller slapp etter å ha dratt en stabel over plassene i en meny, før den legges i dem. Én plass teller også.

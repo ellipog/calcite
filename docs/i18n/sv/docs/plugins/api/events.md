@@ -1719,6 +1719,104 @@ En hot restart är på väg att spara världen och lämna över spelarna till de
 | --- | --- | --- | --- | --- |
 | 112 | 1.21 | global | nej | `core` |
 
+## item_despawn
+
+Ett föremål har legat där i fem minuter och ska just försvinna. Att avbryta låter det ligga kvar lika länge till.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 113 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Föremålet. |
+| `at` | `vec3` | nej | Var det ligger. |
+
+## potion_splash
+
+En kastad brygd gick sönder, innan den gör något med någon. Att avbryta hindrar både effekterna och vattnet, och en dröjande brygd lämnar inget moln. Eld på platsen den träffade är redan släckt.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 114 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Brygden. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen den är i. |
+| `at` | `vec3` | nej | Var den är. |
+| `hit` | [`handle:entity`](README.md#handles) | nej | Entiteten den träffade. Valfritt. |
+| `pos` | `block_pos` | nej | Blocket den träffade. Valfritt. |
+| `face` | [`enum:Face`](types.md#face) | nej | Sidan av det blocket. Valfritt. |
+| `lingering` | `bool` | nej | Om det är en dröjande brygd. |
+| `targets` | [`list:handle:entity`](README.md#handles) | ja | De som får effekterna, om den har några: mobbar och spelare i närheten. En hanterare kan lägga till andra i samma värld. Tom för en dröjande brygd. |
+| `strengths` | `nbt` | ja | En lista med decimaltal, ett för var och en av `targets`: hur starkt den når dem, upp till 1. De med 0 får ingenting. |
+| `hurt` | [`list:handle:entity`](README.md#handles) | ja | De som vattnet skadar. En hanterare kan ta bort några och lägga till andra mobbar. Valfritt. |
+| `put_out` | [`list:handle:entity`](README.md#handles) | ja | De som brinner och släcks av vattnet. Valfritt. |
+| `refreshed` | [`list:handle:entity`](README.md#handles) | ja | Axolotlarna som får luft av vattnet. Valfritt. |
+| `cloud` | [`handle:entity`](README.md#handles) | nej | Molnet som en dröjande brygd lämnar. Det finns inte i världen än, och en hanterare kan ändra det. Valfritt. |
+
+## entity_breed
+
+Två djur eller bybor ska just få en unge. Att avbryta hindrar att den föds. `entity_spawn` kommer efteråt. Skickas inte för dem som lägger ägg eller rom: sköldpaddor, grodor och sniffare.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 115 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Ungen. Den finns inte i världen än, och en hanterare kan ändra den. |
+| `mother` | [`handle:entity`](README.md#handles) | nej | Den som får den. |
+| `father` | [`handle:entity`](README.md#handles) | nej | Den andra. |
+| `breeder` | [`handle:player`](README.md#handles) | nej | Spelaren som matade dem. Valfritt. |
+| `xp` | `i32` | ja | Erfarenheten det ger, 0 för ingen. |
+
+## player_totem
+
+En spelare är på väg att dö om inte en odödlighetstotem räddar dem. Skickas vare sig de håller en eller inte, men inte för det som en totem aldrig räddar någon från, som tomrummet och `/kill`.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 116 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som håller totemen, utelämnad när ingen av dem gör det. Valfritt. |
+| `saves` | `bool` | ja | Om de överlever, vilket förbrukar totemen. En hanterare kan rädda dem utan en också. |
+
+## slime_split
+
+Ett slem, en magmakub eller en svavelkub dog och ska just dela sig i mindre. Att avbryta gör att det inte blir några.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 117 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `body` | `nbt` | nej | Vad den var, så som `entity_body` har det, utan allt den bar eller gjorde. Den är redan borta. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen den var i. |
+| `count` | `i32` | ja | Hur många den delar sig i, upp till 1024. |
+
+## stand_swap
+
+En spelare ska just ge ett rustningsställ något, ta något från det, eller båda. Att avbryta låter båda vara som de är.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 118 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Rustningsstället. |
+| `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som används. |
+| `slot` | `str` | nej | Var på stället: `mainhand`, `offhand`, `feet`, `legs`, `chest` eller `head`. |
+| `held` | `item` | nej | Det de håller. Valfritt. |
+| `has` | `item` | nej | Det som stället har där. Valfritt. |
+
 ## menu_drag
 
 En spelare släppte efter att ha dragit en stapel över platserna i en meny, innan den läggs i dem. En enda plats räknas också.
