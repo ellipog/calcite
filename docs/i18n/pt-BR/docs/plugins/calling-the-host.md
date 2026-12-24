@@ -72,13 +72,16 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 
 ## IDs e texto {#ids-and-text}
 
-Os registros são nomeados por constantes `REGISTRY_*`. Um handle de `id_resolve` continua válido enquanto o servidor estiver rodando. Resolva os nomes no carregamento e guarde os handles.
+Os registros são nomeados por constantes `REGISTRY_*`, ou pelo próprio nome, como `minecraft:enchantment`, nas chamadas que alcançam qualquer registro do servidor. Um handle de `id_resolve` continua válido enquanto o servidor estiver rodando. Resolva os nomes no carregamento e guarde os handles.
 
 | Chamada | Retorna | Falha com |
 | --- | --- | --- |
 | `id_resolve` | Um handle para um ID com namespace, como `minecraft:stone`, em um registro. | `not_found` |
 | `id_name` | O ID com namespace de um handle. | `bad_handle` |
 | `id_in_tag` | Se uma entrada está em uma tag, conforme os data packs a definem no momento. | |
+| `registry_names` | Os IDs de qualquer registro, ou os das tags dele. | `not_found` |
+| `registry_read` | O que o arquivo de um data pack diz de uma entrada, como um encantamento, em NBT. Há as entradas dos próprios data packs e as do Minecraft. | `not_found`. `unsupported` para o que o jogo define em código, como os itens. |
+| `tag_entries` | Os IDs de uma tag de qualquer registro, conforme os data packs a definem no momento. | `not_found` |
 | `block_state_resolve` | O ID de runtime de um estado de bloco escrito como nos comandos, como `minecraft:oak_stairs[facing=east]`. As propriedades omitidas ficam com o valor padrão. | `not_found` para um bloco que não existe. `bad_argument` para um texto que não pode ser lido. `wrong_phase` durante o carregamento para um bloco personalizado cujos estados ainda não foram dados. |
 | `block_state_name` | Um estado de bloco escrito com todas as propriedades, como `minecraft:chest[facing=north,type=single,waterlogged=false]`. | `bad_argument` depois do último estado. |
 | `text_parse` | Um componente de texto, em NBT, a partir de marcação como `<green>Hi <bold>{name}`. `kit.Text.parse` a envolve. | `unsupported` nas threads de trabalho de worldgen. |

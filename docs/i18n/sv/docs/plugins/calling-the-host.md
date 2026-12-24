@@ -72,13 +72,16 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 
 ## Id:n och text {#ids-and-text}
 
-Register namnges med `REGISTRY_*`-konstanter. Ett handtag från `id_resolve` förblir giltigt under serverns körning; slå upp namn vid laddningen och behåll handtagen.
+Register namnges med `REGISTRY_*`-konstanter, eller med sitt eget namn, som `minecraft:enchantment`, i de anrop som når alla register servern har. Ett handtag från `id_resolve` förblir giltigt under serverns körning; slå upp namn vid laddningen och behåll handtagen.
 
 | Anrop | Returnerar | Misslyckas med |
 | --- | --- | --- |
 | `id_resolve` | Ett handtag för ett id med namnrymd, som `minecraft:stone`, i ett register. | `not_found` |
 | `id_name` | Ett handtags id med namnrymd. | `bad_handle` |
 | `id_in_tag` | Om en post finns i en tagg, som datapaket definierar den nu. | |
+| `registry_names` | Id:na i vilket register som helst, eller id:na för dess taggar. | `not_found` |
+| `registry_read` | Det filen i ett datapaket säger om en post, som en förtrollning, i NBT. Både datapakets egna poster och Minecrafts finns med. | `not_found`. `unsupported` för det spelet definierar i kod, som föremål. |
+| `tag_entries` | Id:na i en tagg i vilket register som helst, som datapaket definierar den nu. | `not_found` |
 | `block_state_resolve` | Körnings-id:t för ett blocktillstånd skrivet som kommandon skriver det, som `minecraft:oak_stairs[facing=east]`. Utelämnade egenskaper får sina standardvärden. | `not_found` för ett block som inte finns. `bad_argument` för text som inte går att läsa. `wrong_phase` vid laddningen för ett eget block vars tillstånd inte har angetts ännu. |
 | `block_state_name` | Ett blocktillstånd utskrivet med varje egenskap, som `minecraft:chest[facing=north,type=single,waterlogged=false]`. | `bad_argument` efter det sista tillståndet. |
 | `text_parse` | En textkomponent, som NBT, från markering som `<green>Hi <bold>{name}`. `kit.Text.parse` omsluter den. | `unsupported` på världsgenereringens arbetare. |

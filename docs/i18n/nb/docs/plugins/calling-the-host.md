@@ -72,13 +72,16 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 
 ## ID-er og tekst {#ids-and-text}
 
-Registrene har navn fra `REGISTRY_*`-konstantene. Et handle fra `id_resolve` er gyldig så lenge serveren kjører. Slå opp navn ved innlasting og behold handlene.
+Registrene har navn fra `REGISTRY_*`-konstantene. Kallene som når alle registrene serveren har, tar registerets eget navn, for eksempel `minecraft:enchantment`. Et handle fra `id_resolve` er gyldig så lenge serveren kjører. Slå opp navn ved innlasting og behold handlene.
 
 | Kall | Resultat | Mulige feil |
 | --- | --- | --- |
 | `id_resolve` | Et handle for en ID med navnerom, for eksempel `minecraft:stone`, i et register. | `not_found` |
 | `id_name` | ID-en med navnerom som handlet viser til. | `bad_handle` |
 | `id_in_tag` | Om en oppføring er med i en tagg slik gjeldende datapacks definerer den. | |
+| `registry_names` | ID-ene i et hvilket som helst register, eller ID-ene til taggene. | `not_found` |
+| `registry_read` | Det filen i en datapack sier om en oppføring, for eksempel en fortryllelse, som NBT. Både datapacks egne oppføringer og Minecrafts er med. | `not_found`. `unsupported` for det spillet definerer i kode, for eksempel gjenstander. |
+| `tag_entries` | ID-ene i en tagg i et hvilket som helst register, slik gjeldende datapacks definerer den. | `not_found` |
 | `block_state_resolve` | Kjøretids-ID-en til en blokktilstand skrevet som i kommandoer, for eksempel `minecraft:oak_stairs[facing=east]`. Utelatte egenskaper får standardverdien. | `not_found` for en blokk som ikke finnes. `bad_argument` for uleselig tekst. `wrong_phase` ved innlasting av en egendefinert blokk som ennå ikke har fått tilstander. |
 | `block_state_name` | En blokktilstand med alle egenskapene skrevet ut, for eksempel `minecraft:chest[facing=north,type=single,waterlogged=false]`. | `bad_argument` for en ID etter siste tilstand. |
 | `text_parse` | En tekstkomponent i NBT-format fra formatering som `<green>Hi <bold>{name}`. `kit.Text.parse` pakker inn kallet. | `unsupported` på arbeidstråder for verdensgenerering. |

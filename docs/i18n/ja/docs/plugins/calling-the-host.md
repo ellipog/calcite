@@ -72,13 +72,16 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 
 ## ID とテキスト {#ids-and-text}
 
-レジストリは `REGISTRY_*` 定数で指定します。`id_resolve` から得たハンドルはサーバーの実行中ずっと有効です。名前は読み込み時に解決し、ハンドルを保持してください。
+レジストリは `REGISTRY_*` 定数で指定します。サーバーのすべてのレジストリを扱える呼び出しでは、`minecraft:enchantment` のようなレジストリ自身の名前で指定します。`id_resolve` から得たハンドルはサーバーの実行中ずっと有効です。名前は読み込み時に解決し、ハンドルを保持してください。
 
 | 呼び出し | 戻り値 | 失敗するステータス |
 | --- | --- | --- |
 | `id_resolve` | レジストリ内の名前空間付き ID（`minecraft:stone` など）のハンドル。 | `not_found` |
 | `id_name` | ハンドルの名前空間付き ID。 | `bad_handle` |
 | `id_in_tag` | エントリがタグに含まれるかどうか（現在のデータパックの定義に基づく）。 | |
+| `registry_names` | 任意のレジストリ内の ID、またはそのタグの ID。 | `not_found` |
+| `registry_read` | エンチャントなどのエントリについてデータパックのファイルに書かれている内容（NBT）。データパック独自のエントリも Minecraft のエントリも読めます。 | `not_found`。アイテムなど、ゲームがコードで定義しているものは `unsupported`。 |
+| `tag_entries` | 任意のレジストリのタグに含まれる ID（現在のデータパックの定義に基づく）。 | `not_found` |
 | `block_state_resolve` | コマンドと同じ書式で書いたブロックステート（`minecraft:oak_stairs[facing=east]` など）のランタイム ID。省略したプロパティはデフォルト値になります。 | 存在しないブロックには `not_found`。読めないテキストには `bad_argument`。ロード中、ステートがまだ与えられていないカスタムブロックには `wrong_phase`。 |
 | `block_state_name` | すべてのプロパティを書き出したブロックステート（`minecraft:chest[facing=north,type=single,waterlogged=false]` など）。 | 最後のステートより後の ID には `bad_argument`。 |
 | `text_parse` | `<green>Hi <bold>{name}` などのマークアップから作った、NBT 形式のテキストコンポーネント。`kit.Text.parse` がこれをラップしています。 | ワールド生成ワーカーでは `unsupported`。 |
