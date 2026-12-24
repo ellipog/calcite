@@ -12,15 +12,37 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | The components a meta says an item hasn't any more are after the others, in an order that isn't the one they were taken away in. | They're after the others too, in the order they were taken away in. | A recording of more than one start, to find what decides it. It could be a number the JVM gives each object, which nothing can repeat. |
 | In an item's bytes, the keys of a `block_entity_data` with one more key than its `id` have the `id` last. | The `id` is first there. The NBT is the same. | The steps Minecraft takes between the compound it keeps and the one it writes. |
 
+## Menus and inventories
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| A player has places 41 and 42 for what's worn on the body and for a saddle, and keeps what a plugin puts there. | They're there and always empty. | The server having those two for players. |
+| `getItem` of an inventory a plugin made gives another object for the same place each time. | It gives the same one until something else is there. Both change what's in the inventory. | Another object for each call, of which a menu's listeners make a lot. |
+| An inventory made of the type `CRAFTER` is shown in a menu of 10 slots, whose last is what would come out. | It's shown with its 9, and what comes out is nowhere, as nothing does. | A second inventory around the plugin's for as long as it's shown. |
+| `MenuType.JUKEBOX` opens a chest's menu of 27 slots. | It has the one slot a jukebox has. | Somebody who wants it. |
+| Textures count as signed when Mojang's key says so. | They do when the signature is as long as Mojang's are. | Mojang's key and RSA with SHA-1. |
+
 ## The server itself
 
 | On Paper | In a converted plugin | What the same would take |
 | --- | --- | --- |
 | `Runtime.halt` ends the server at once, and nothing since the last save is kept. | The server saves and stops, as `System.exit` and `Bukkit.shutdown()` have it do. | Nothing: nobody is helped by a world that isn't saved. |
+| A player a plugin gives a profile without a name in `AsyncPlayerPreLoginEvent` comes in with an empty name. | They're turned away and told why, and the log names the plugin. | A name no player can have would have to pass everywhere a name is used. |
+| Before a player goes through a portal into the End, `PortalCreateEvent` comes with `END_PLATFORM` and no blocks, ahead of `PlayerPortalEvent`. | `PlayerPortalEvent` comes first. `PortalCreateEvent` comes after it, and only if the platform changes. | Asking about the platform before it is known whether the player goes. |
 | A help topic factory that throws keeps the server from starting: the exception ends it with a crash report. | It's logged with the plugin's name, and the command goes without a topic. | Nothing: nobody is helped by a server that doesn't start. |
+| `/help` shows the help map: its index in pages, and a topic by its name. | `/help` is the server's own, which lists the commands whoever asks may use. Plugins read and change the help map as on Paper, but nobody sees it there. | Nothing: the server keeps its own `/help`. |
 | A factory for `Command`, `BukkitCommand` or `CommandExecutor` is asked for the server's own commands too. | It's asked for plugins' commands only. The server's own have topics as Paper makes them. | A `Command` object for each of the server's own commands. |
 | With no command running, as in a handler of a click or a scheduled task, `dispatchCommand` and `performCommand` run a command before they return. | They do too, but not always. If a plugin listens to something the command sets off, such as `PlayerTeleportEvent` for `/tp`, or intercepts packets, or the command belongs to a plugin outside the bundle, it runs once the plugin's call is over. So it does in the handlers of damage, healing, effects and experience, and as a player leaves. The answer is the same, and the log says at debug level which command waited and why, once for each. | Letting the server call plugins while a call waits, the calling one too (D2905). |
+| `/say` by a sender from `Bukkit.createCommandSender` starts with `[FeedbackForwardingSender]`. | It starts with `[Server]`. | A name for such a sender in the server. None of the 170 plugins looked at makes one. |
+| An arrow stopped with a shield adds what it would have hurt to `DAMAGE_BLOCKED_BY_SHIELD` twice. | It's added once, as in the game. | Nothing: the statistic would be wrong. |
+| `PlayerTrackEntityEvent` comes before a client is shown an entity, in the middle of the tick. | It comes as the tick ends, and the entity is shown then, as it is by that time. One that's gone by then has no event and isn't shown. | An event in the middle of each level's look at who sees what. |
+| An entity whose `PlayerTrackEntityEvent` is refused still has its own updates sent to the client, which doesn't know it. | Nothing is sent of it. | Nothing: no client does anything with them. |
+| As a player leaves, `PlayerUntrackEntityEvent` comes for each entity they saw, and for them with each player who saw them. | It doesn't come then. `PlayerQuitEvent` does. | Telling of both once the player is gone. |
+| `PlayerKickEvent` comes inside `kick()`. | It comes once the plugin's call is over, as a kick can only be done then. | Letting the server call plugins while a call waits (D2905). |
+| `PlayerStatisticIncrementEvent` comes in the middle of what's counted: `MOB_KILLS` before the dead mob's drops are there. | It comes as the player's tick ends, in the same tick. What's cancelled is taken back all the same. `LEAVE_GAME` isn't told. | An event in the middle of everything the server counts, some of it while the player is out of their level. |
 | Events about an advancement or a recipe a plugin gives or takes come while the plugin's call runs. This is assumed, not recorded yet. | The change is made once the call is over, so `PlayerAdvancementDoneEvent`, `PlayerRecipeDiscoverEvent` and the like come after it. What the call answers is the same. | Letting the server ask plugins in the middle of a call of one of them. |
+| `PluginManager.loadPlugin(File)` and `loadPlugins(File)` load the plugins of jars while the server runs. | They load none. The first throws the `InvalidPluginException` Paper has for a jar without a plugin, the other gives an empty array, and the log says for each jar that it has to be converted first. | A converter in the server, or a file of the same plugin that's converted already beside the jar. |
+| `EntityCompostItemEvent` comes for each seed a farmer puts in a composter, and a handler can cancel it or say whether it adds a layer. This is assumed, not recorded yet. | It comes for what a player puts in, and `CompostItemEvent` for a hopper's. A farmer's seeds go in without either event. | A villager's turn putting off what it does to a composter until the server can ask, and going on with the answer. The seeds it has left, the layers and the numbers drawn have to come out as they do now where no plugin listens. |
 
 ## Worlds
 
@@ -28,6 +50,18 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | --- | --- | --- |
 | `createWorld` throws an `IllegalStateException`, "Cannot create additional worlds on STARTUP", as the server starts, and an `IllegalArgumentException`, "Cannot create a world with key … and name … one (or both) already match a world that exists", for a name that's taken. | Both are the same. The one while worlds are ticked, "Cannot create a world while worlds are being ticked", is assumed, not recorded yet. Where Calcite itself can't make or read the world, it throws an `IllegalStateException`, "Cannot create the world NAME: " and why. That's so with `record-inputs=true`, in a replay, for a world that a storage provider kept, and for files it can't read. | Opening worlds in a recording, and a recording of what Paper says of files it can't read. |
 | A world that's closed and opened again is another `World`, and one a plugin kept from before counts as closed. | It's the same `World`, which works again. | Nothing: it only keeps a plugin from an error. |
+
+## Entities
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| `damage` called in the handler of an event about a hit is dealt inside that hit, so both hurt in full. | It's dealt once the hit is over, so the first hit's ten ticks hold against it, and only what's past that hit counts. A zombie that's hit for 6, with 3 more inside that, loses 5.9 health and not 8.9. | A hit inside a hit, with the entity lent out twice. |
+| `damage`, `setHealth(0)` and `kill` that end an entity have its death told and its drops on the ground as they return. | It's dead with no health from then on, but its death is told and its drops fall once the plugin's call is over. All damage waits like that while another plugin, converted by itself, listens for it, since that one may refuse it. The health it leaves is there to read at once. | Calling other plugins while a call waits. |
+| Every plugin hears of an entity while `spawn` runs, and one it's refused by isn't there as `spawn` returns. | Plugins converted together do. Any other hears of it once the call is over, and takes it away again if it refuses it. | The same. |
+| `teleport` in the handler of an event about a hit moves a mob at once, so the hit pushes it from its new place. | It moves once the hit is over. It's pushed from its old place, and the move takes that speed away again. | Moving an entity in the middle of its own tick. |
+| Effects, equipment and passengers that a plugin changes in the handler of an event about a hit are there at once for every plugin. | They're there at once for the plugin itself, and for others once the hit is over. | The same. |
+| A plugin that listens for `EntityDamageEvent` hears of a shulker's bullet that's hit. | It doesn't. | The server asking before one is hit, as it does for items and end crystals. |
+| `EntityCombustEvent` comes for boats, armor stands and small fireballs too. | It comes for mobs, players, items and orbs. | The server asking before it sets the others alight. |
 
 ## Databases
 
@@ -37,10 +71,18 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | Every setting in the address of a MySQL database does what the driver's documentation says. | Those for accounts, timeouts, connecting again, several servers, time zones, session variables, batches, statements the server prepares and how values are read do that. The others do nothing. | Each of them written from the documentation, as the driver itself is under the GPL. |
 | A plugin that asks for MariaDB's driver in its `libraries` gets that driver. | It gets Calcite's own, by the same names. It's the one for MySQL with this one's settings, words and types. A copy in the plugin's own jar is converted with the rest of it instead. | Nothing: MariaDB's is under the LGPL, so it can't be in a converted plugin that somebody passes on. |
 
+## Threads
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| A thread that was started has begun by the time its starter has done some milliseconds of work, and waits where it waits. | It hasn't begun until its starter waits or is done. If the starter closes what the thread is to wait for in the same call, the thread finds it closed. WorldEdit does that as it starts, with the `WatchService` for its schematics, and a `ClosedWatchServiceException` is logged once. | Knowing how much time has passed in the middle of a call, which a plugin can't, since a recording has to replay the same (D2961). |
+
 ## Files
 
 | On Paper | In a converted plugin | What the same would take |
 | --- | --- | --- |
+| A plugin gets to every folder in `plugins/`, other plugins' too. | It gets to its own, and to those of the plugins in the same bundle. Any other it asks for is one it has for itself, kept in `.plugins` in its own folder and left out of that folder's list (D2925). The log says once when the real one has something in it that the plugin looked for. | The server's owner allowing a plugin another one's folder. |
+| A plugin reads and writes the server's own files: `server.properties`, `bukkit.yml`, `spigot.yml`, `paper-global.yml` and `logs/latest.log`. Multiverse-Core copies them into what `/mv dumps` makes. | It finds none of them. | Nothing: `server.properties` has the passwords of RCON and of the management server, and Calcite has no `bukkit.yml`, `spigot.yml` or `paper-global.yml`. What a plugin may know of the settings it asks the server for, as `Bukkit.getMaxPlayers()` does. |
 | `File.getUsableSpace` and the like tell of the disk of any path. | Of the plugin's own folders for a path in them, and of the disk those are on for any other, as the server's folder is nearly always on the same. | Letting a plugin look at a path outside its folders, which it can't. |
 | `Files.getOwner` and `setOwner` tell and change who owns a file, and `createSymbolicLink` and `createLink` make links. | Each throws an `UnsupportedOperationException` that says so. | Nothing: a link could lead out of the plugin's folder, and who owns the server's files isn't a plugin's to decide. |
 | A file has a time it was made and one it was last read. | Both are the time it was last changed. `setTimes` sets that one and leaves out the others, and `setAttribute` refuses them. | The server keeping the two, which not every disk does. |
@@ -52,7 +94,10 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | `Locale.getDisplayCountry(Locale)` and the like give names in about 200 languages. | In 23 of them, English among them. For another it's the English name, which is what Java gives where it has no translation. | The rest of CLDR's names, 8 KB a language in each plugin that asks for them. |
 | `getDisplayCountry()` and the like without a locale give names in the default one, which a plugin can set. | They're always in English. | Taking the 23 languages along in each plugin that asks for an English name. |
 | `Currency.getSymbol(Locale)` gives the sign a country writes for its own currency. | That's right for the 32 currencies most servers' countries have. For another it's the shortest sign English text has for it, such as `$` in Argentina and `£` in Egypt. | CLDR's currencies for every country, 2 KB in each plugin that writes an amount. |
-| `Locale.getAvailableLocales()` gives 1158 locales. | It isn't there, so the converter lists it. | CLDR's list of those it has much of, which its files for programs don't have. |
+| `Locale.getAvailableLocales()` gives 1158 locales. | It gives 1184: all but 18 of Java's, which are of languages few computers are set to, such as Moksha and Skolt Sami, and 44 it hasn't. | The rule Java leaves some of CLDR's locales out by. |
+| `Currency.getDisplayName(Locale)` gives names in about 200 languages. | In 23 of them, English among them. For another it's the English name. | The rest of CLDR's names. |
+| `Chronology` has five calendars: ISO's, the Hijrah one, the Japanese, the Minguo and the Thai Buddhist. | Only ISO's, which is the one all dates have unless a plugin asks for another. `Chronology.of("Japanese")` throws a `DateTimeException`, and the converter lists `getAvailableChronologies()` as missing. | The four calendars, with their dates and eras. |
+| A `KeyStore` can hold a `SecretKey` and write it to a file. | `store` writes RSA keys and certificates. With another kind of key in it, it throws a `NoSuchMethodError` that says which. | The form Java's files have those in. |
 
 ## Random numbers
 
@@ -69,7 +114,8 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | `MinecraftFont` writes on maps with Minecraft's own letters. | It has letters drawn for Calcite, as wide as Minecraft's, so a text takes the same room and looks a little different. | Nothing: Minecraft's are Mojang's, so they aren't here (D30). |
 | Bold and italic text of a font without a file for them is thickened and slanted. | It's drawn as the plain one. | Doing the same to the outlines, by a recording of how much. |
 | Small text is fitted to the pixels where the font says how. | Letters are drawn by their outlines, smooth if `RenderingHints` ask for it. | An interpreter for the programs in TrueType fonts. |
-| Which pixels an oval, a curve or a wide line covers, how dark a smooth edge is and how two see-through colors round are Java's own. | They're worked out from what Java's documentation says and haven't been held against its pixels, so one at an edge can be another, or a shade off. | A recording of Java's pixels for each. |
+| Which pixels an oval, a curve or a wide line covers, and how dark a smooth edge is, are Java's own. | Without smoothing an oval is up to a pixel off at its edge, and a round corner, a polygon or a wide line at a few places. With it, filled shapes and lines are within 3 of 255, and up to 16 off at a few round corners and ends, but an oval's outline differs at most of its pixels. Straight lines without smoothing and see-through colors are the same. | Java's way of choosing pixels, worked out from the recording there is now. |
+| `Graphics.fillArc` and the metadata of `ImageIO` are there. | They aren't, so the converter lists them. | Writing them. |
 | `ImageIO` reads and writes PNG, JPEG, GIF, BMP and WBMP. | It reads and writes PNG, and says so of any other. | Readers for them that run in WebAssembly, which Calx's `std.image` doesn't have yet. |
 
 ## Requests to the web
@@ -93,7 +139,9 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | A client that has closed its half of a connection still gets its answer. | It doesn't: the connection counts as closed. Browsers, game clients and `curl` don't do that. | A half-closed connection in Calx's `std.net`. |
 | `ServerSocket` throws as soon as a port is taken. | The same, but while a plugin is reloaded or after a hot restart the server only opens the port once the new version has taken over. Then the first `accept` throws, and an `HttpServer` says so in the log. | Knowing sooner whether the port will be free. |
 | `HttpsServer` serves HTTPS. | `HttpsServer.create` throws an `IOException` that says so. A plain `HttpServer` works, and a proxy in front of it can have the certificate. | A plugin's certificate handed to the server, whose TLS then has it. |
-| The attributes of an `HttpExchange`, the exact texts of an `HttpServer`'s refusals and the order of its headers are Java's own. | They're as its documentation says, or as clients see them. Where that says nothing they haven't been held against Java. | A recording of Java's answers. |
+| `HttpServer` closes the connection when a body in chunks has an extension behind a chunk's size or a header after the last chunk. Which of the two it is hasn't been recorded. | It takes both. For all else that was asked, about 60 requests, the answers were the same as Java's to the byte. | A recording with each by itself. |
+| `HttpServer` keeps the start of an answer until there's enough of it, and one that breaks off before that is never seen. | The same, with 8 KiB for enough. How much Java keeps hasn't been recorded. | A recording of answers of several sizes. |
+| `supportedOptions()` of a channel has 14 options on Linux, among them how often the system asks whether the other side is still there. | It has eight, and three for a `ServerSocketChannel`. | The rest, which the server would have to set. |
 
 ## Arguments of commands
 
@@ -101,6 +149,7 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | --- | --- | --- |
 | The message of `ArgumentTypes.signedMessage()` has the signature of the player's client, where it signs them. This is from Paper's documentation, not recorded. | It's always a message without one, as Paper gives for the console. The client is shown a text up to the end of the line. | The argument shown to the client as Minecraft's `message`, so it signs it, and the signature handed on to the plugin. |
 | The server stops when a plugin's `requires` throws as the commands are sent or as the console types one. A player's client gets no commands, and a line with that word is answered with nothing. | The exception is logged, once for each `requires` until the next reload, and it counts as false: the client gets the commands without that word, and typing it says so, as for any word that isn't known. | Nothing: no plugin can rely on a server that stops. |
+| The nodes of `AsyncPlayerSendCommandsEvent` are the whole of every command the player is shown. | Those of the plugin's own Brigadier commands are. Any other has its name and the one argument a plain command has, as the server only tells their names. What a listener puts there, changes or takes away is shown all the same, and what it adds to one of those comes beside what the command has. | The server telling a plugin the trees of vanilla's and other plugins' commands each time they're sent. |
 
 ## Data packs
 
@@ -113,6 +162,50 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | On Paper | In a converted plugin | What the same would take |
 | --- | --- | --- |
 | The numbers in the payload of a custom click keep their kinds, so `5b` is still a byte when the click comes back. | They do in a dialog that's shown with `showDialog`. In a text a byte becomes true or false, and any other whole number an int if it fits one. | The library keeping its texts as NBT and not as JSON. |
+
+## Minecraft's own classes
+
+What plugins call past Bukkit, in `net.minecraft` and `org.bukkit.craftbukkit`. What isn't there says so with the method's name when it's called, and the rest of the plugin goes on.
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| A block that a plugin sets in steps, as WorldEdit does, has its neighbors and their shapes changed in the middle of the plugin's call, by the step that asks for it. | They change once the call is over, all with the block's last state. A block that the plugin reads later in the same call is still as it was before its neighbors heard. | Letting the server do redstone and the like in the middle of a call of a plugin. |
+| `Block.updateFromNeighbourShapes` works out which shape a block would take before it's set. WorldEdit calls it if somebody switches its side effect `validation` on, which is off at first. | It throws. | A function of the server that shapes a block without setting it. |
+| A `LevelChunkSection` of a loaded chunk can be written to, past light, clients and neighbors. | It can be read, and writing throws. Setting through the chunk or the level works. | Nothing planned: the players wouldn't see it on Paper either until they come back. |
+| An item can be used on a block with no player there, as by WorldEdit's `//brush apply` with an item. | It throws. | A function of the server that uses an item for a plugin. |
+| A chunk can be made again beside the world, step by step, as for WorldEdit's `//regen`. | It throws. | A world the plugin opens beside the others and reads chunk by chunk. |
+| A feature or a structure that a plugin places into a level of its own reads that level as it goes, so what the plugin put there before counts, as with WorldEdit's `//feature` and `//structure` after other edits in the same command. | It reads the world as it is. All that it comes to goes into the plugin's level after that. | A generator that asks a plugin for each block. |
+| The plugin gives the random numbers for a feature, a structure takes any seed, and it asks the plugin about the biome where it starts. | The numbers are the server's own. Another seed than the world's throws. The plugin is asked about one biome, the one at Y 64 in the middle of the first chunk. | The numbers and the seed as part of the server's function. |
+| `DedicatedServer.options` has what the server was started with. | It's null. | Nothing planned: Calcite's own options have other names. |
+| `MinecraftServer.getCommands()` has the tree of every command: the game's, Bukkit's and each plugin's. | It has only this plugin's own that are made with Brigadier. Taking one of those out of the tree, or putting one in, does the same as on Paper. A command of the game's or of another plugin's isn't in it, so taking that out does nothing, and one put in under such a name takes its place. | The server telling plugins its tree of commands and taking changes to it. |
+| CommandAPI's `NATIVE` executors get a sender that gives a command for somebody else, a `ProxiedNativeCommandSender`. | Making one throws, so such a command doesn't run. Its other executors do. | A sender in the library that hands what it's told on to another. |
+| A menu that a plugin runs itself with packets, as the library InvUI does, holds back what the server sends of the player's own inventory. | Those packets go out all the same. In a window with a lower half of its own, an item that comes to the player shows there until the plugin sends that slot again. | Letting plugins hold back `container_set_slot` and `container_set_content`, which the server counts on having arrived (CAL-2072). |
+| In such a menu, scrolling over a bundle picks the item that comes out of it next. | The first one always does. | An item in the library that keeps which one is picked. |
+
+## Connections and their packets
+
+A plugin's handlers in the pipeline of a connection, as PacketEvents and ProtocolLib put them there.
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| A handler gets the packets of the login as they come and go, and what it changes in one or holds back takes effect. | It gets them together once the login is over, just before the first packet of the configuration, made from what came of the login: the client's name and UUID, the encryption, the compression, the profile and the client's answer to it. The same goes for the packets that take a client on to the configuration, to the game and back. What a handler changes in one of those or holds back isn't done, and the log says so once for each plugin and kind of packet. | Letting plugins hold up a login. |
+| The packets of the encryption have the server's key, its verify token and the client's shared secret. | The server's ID, its key, the token and the salt are empty or 0, and the client's secret and its proof are zeros. The plugin sees that the connection is encrypted and whether the account is checked. The session's ID in the profile's packet is one of the plugin's own, the same for everybody. | Nothing: no plugin should have those. |
+| The login's first packet has the name and the UUID the client sent. | It has those the login ended with. | The server telling plugins what the client sent. |
+| A plugin on a server in offline mode can check a paid account itself, by sending the client a request for encryption in the login. | It can't, so a plugin that signs players in goes by passwords only. | A way for a plugin to have the server check an account as the login starts, by the client's name. The event `login_profile` comes after that would be decided. |
+| A plugin can send a packet to a client at any time from the handshake on, and answers the request of a login plugin of its own. | Before somebody is in the game a packet only goes out while one of the plugin's handlers has a packet of theirs, after the login. Any other is left out, and the log says so. | Taking packets for connections in the configuration from anywhere, and requests of plugins in the login. |
+| The channel of a player who leaves is closed by the time of `PlayerQuitEvent`. | It's closed at the end of that tick. | Telling the plugin of the closed connection before the event. |
+| `Channel.localAddress()` is the server's address the client came in at. | It's the address in `server-ip`, or `127.0.0.1` where that's empty. | The server telling plugins the address of its end of each connection. |
+| Reflection finds the fields of every packet's class, which is how ProtocolLib reads and changes a packet. | It finds those of the packets that plugins with ProtocolLib take apart (`runtime/jrt/packet_fields.calx`), and asking for another's throws. Of those, one can be read and changed if all it has are numbers, texts and UUIDs. One with an item, a message, an entity's data or another of Minecraft's objects in it throws. | The order of the fields of more packets, and objects of the library's for what's in them. |
+
+## Classes made as a plugin runs
+
+Byte Buddy's calls are in the library (D2935), so ProtocolLib can make the few classes it needs that way. What isn't there says so with its name.
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| Byte Buddy can extend any class there is. | It can extend and implement those that the converter finds in the plugin's code, as it follows what's given to `subclass` and `implement`. For another, `load` throws and names the class. | Every call in a plugin asking whether its object is of a made class, which costs all of them. |
+| Of several methods that a call could go to, `MethodDelegation` picks one by their parameters. | The object or class has to have one that takes part, or it throws when the method is called. | Byte Buddy's rules for which one is closer, held against recordings of it. |
+| `getBytes` and `saveIn` give the class file, `redefine` and `rebase` change a class, and ASM writes one by hand. | They aren't there. | An interpreter for Java's bytecode in the plugin, which isn't planned. |
 
 ## Numbers
 

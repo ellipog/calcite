@@ -82,7 +82,7 @@ Envia a uma conexão um pacote montado pelo plugin. No escopo do servidor, ele s
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 126 | 1.0 | region, global, net, server | `raw_packets` | `raw_packets` | vinculada à versão do protocolo |
+| 126 | 1.0 | region, global, net, server, live | `raw_packets` | `raw_packets` | vinculada à versão do protocolo |
 
 ```c
 int32_t calcite_v1_packet_send(uint64_t ctx, uint64_t connection, uint32_t state, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
@@ -154,7 +154,7 @@ Envia um payload personalizado por um canal registrado. Em chamadas regionais e 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 130 | 1.0 | region, global, net, server | `modded_clients` | `modded_clients` | independente da versão do protocolo |
+| 130 | 1.0 | region, global, net, server, live | `modded_clients` | `modded_clients` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_custom_payload_send(uint64_t ctx, uint64_t connection, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -233,7 +233,7 @@ Decide um login tratado por um provedor de autenticação. Na chamada ao provedo
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 134 | 1.0 | net, global, server | `auth` | `providers` | independente da versão do protocolo |
+| 134 | 1.0 | net, global, server, live | `auth` | `providers` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t accept, const uint8_t* profile_ptr, size_t profile_len);
@@ -253,7 +253,7 @@ Ativa ou desativa uma interceptação do plugin de pacotes para o cliente em uma
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 160 | 1.0 | global, region, net, server | `raw_packets` | `raw_packets` | vinculada à versão do protocolo |
+| 160 | 1.0 | global, region, net, server, live | `raw_packets` | `raw_packets` | vinculada à versão do protocolo |
 
 ```c
 int32_t calcite_v1_packet_intercept_for(uint64_t ctx, uint64_t subscription, uint64_t connection, uint32_t on);
@@ -312,7 +312,7 @@ Emite um quadro bruto de protocolo em uma conexão reivindicada por este plugin 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 208 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | vinculada à versão do protocolo |
+| 208 | 1.3 | net, global, server, live | `raw_packets` | `raw_packets` | vinculada à versão do protocolo |
 
 ```c
 int32_t calcite_v1_frame_emit(uint64_t ctx, uint64_t connection, uint32_t direction, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
@@ -333,7 +333,7 @@ Lê o buffer privado de bytes por conexão deste plugin salvo em `connection`, o
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 209 | 1.3 | net, region, global, server | nenhuma | `core` | independente da versão do protocolo |
+| 209 | 1.3 | net, region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_connection_state_read(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -351,7 +351,7 @@ Salva o buffer privado de bytes por conexão deste plugin em `connection` (até 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 210 | 1.3 | net, region, global, server | nenhuma | `core` | independente da versão do protocolo |
+| 210 | 1.3 | net, region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_connection_state_write(uint64_t ctx, uint64_t connection, const uint8_t* data_ptr, size_t data_len);
@@ -385,11 +385,11 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## connection_info
 
-Retorna metadados de `connection` como um composto NBT binário sem nome com `handle` (Long), `protocol` (Int), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, limite configurado no servidor, -1 se desativada), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, onde o cliente se conectou), `typed_host` (String, o que o jogador digitou, diferente de `host` quando um registro SRV o enviou a outro lugar; só clientes a partir da 26.4 informam isso e, nos demais casos, é `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int) e, desde a 1.21, `channels` (List de String), os canais de dados personalizados que o cliente anunciou, e `options` (Compound), as opções do próprio cliente: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`).
+Retorna metadados de `connection` como um composto NBT binário sem nome com `handle` (Long), `protocol` (Int), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, limite configurado no servidor, -1 se desativada), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, onde o cliente se conectou), `typed_host` (String, o que o jogador digitou, diferente de `host` quando um registro SRV o enviou a outro lugar; só clientes a partir da 26.4 informam isso e, nos demais casos, é `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int) e, desde a 1.23, `transferred` (Byte), se outro servidor enviou o cliente para cá, `brand` (String), como o cliente se chama, ausente até ele dizer, `channels` (List de String), os canais de dados personalizados que o cliente anunciou, e `options` (Compound), as opções do próprio cliente: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`).
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 212 | 1.3 | net, region, global, server | nenhuma | `core` | independente da versão do protocolo |
+| 212 | 1.3 | net, region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_connection_info(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -407,7 +407,7 @@ Desconecta `connection` de forma limpa com `reason`, enviando o pacote de descon
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 213 | 1.3 | net, global, server | `raw_packets` | `core` | independente da versão do protocolo |
+| 213 | 1.3 | net, global, server, live | `raw_packets` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_connection_disconnect(uint64_t ctx, uint64_t connection, const uint8_t* reason_ptr, size_t reason_len);
@@ -426,7 +426,7 @@ Ativa criptografia de transporte AES-128-CFB8 em uma conexão reivindicada com `
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 214 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | vinculada à versão do protocolo |
+| 214 | 1.3 | net, global, server, live | `raw_packets` | `raw_packets` | vinculada à versão do protocolo |
 
 ```c
 int32_t calcite_v1_connection_set_encryption(uint64_t ctx, uint64_t connection, const uint8_t* keys_ptr, size_t keys_len);
@@ -445,7 +445,7 @@ Configura compressão zlib em uma conexão reivindicada com `connection_translat
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 215 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | vinculada à versão do protocolo |
+| 215 | 1.3 | net, global, server, live | `raw_packets` | `raw_packets` | vinculada à versão do protocolo |
 
 ```c
 int32_t calcite_v1_connection_set_compression(uint64_t ctx, uint64_t connection, int32_t threshold);
@@ -464,7 +464,7 @@ Conclui o login de uma conexão reivindicada com `connection_translate` e `TRANS
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 216 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | vinculada à versão do protocolo |
+| 216 | 1.3 | net, global, server, live | `raw_packets` | `raw_packets` | vinculada à versão do protocolo |
 
 ```c
 int32_t calcite_v1_connection_login_complete(uint64_t ctx, uint64_t connection, const uint8_t* profile_ptr, size_t profile_len);
@@ -586,13 +586,33 @@ int32_t calcite_v1_connection_resend(uint64_t ctx, uint64_t connection);
 
 Retorna 0 se a operação for bem-sucedida.
 
+## pack_registry_send
+
+Envia a um cliente em configuração um registro de pacotes de dados do mod dele, que o cliente espera de qualquer servidor: um que um mod adiciona a `RegistryDataLoader.SYNCHRONIZED_REGISTRIES`. As entradas são os arquivos `.json` em `data/<namespace>/<folder>/` dos pacotes de dados ativados, e nas pastas abaixo dela. O ID de um arquivo é `<namespace>:<path>` sem `.json`. Vale o arquivo do último pacote com cada ID, e o cliente os recebe ordenados por ID, com o JSON como NBT. Os campos nulos ficam de fora. Um arquivo que não pode ser enviado é anotado no log e fica de fora: o que não é JSON, tem um nulo em uma lista ou passa de 1 MiB. Sem arquivos, o cliente recebe um registro vazio. É enviado quando a chamada termina, na ordem com os payloads personalizados dela, e uma vez por configuração, mesmo que seja chamada mais vezes. `bad_argument` para um nome ou uma pasta que não pode ser um, `wrong_phase` fora da configuração e `denied` para um registro que o próprio servidor envia.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 420 | 1.22 | net | `modded_clients` | `modded_clients` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* folder_ptr, size_t folder_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | A conexão. |
+| `registry` | `str` | O nome do registro, como `mymod:gem_type`. |
+| `folder` | `str` | A pasta em cada namespace, como `mymod/gem_type`. |
+
+Retorna 0 se a operação for bem-sucedida.
+
 ## channel_open
 
 Abre um canal de dados personalizados em jogo, a qualquer momento, quando a chamada termina. Ao contrário de um de `channel_register`, qualquer número de plugins pode tê-lo aberto. Os clientes são avisados em `minecraft:register`, tanto os que estão no jogo quanto os que entrarem, e o que enviam por ele dispara `client_payload`. Um plugin desativado ou recarregado solta seus canais. `conflict` para um canal que um plugin registrou no carregamento, `minecraft:register`, `minecraft:unregister` e o do Velocity.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 304 | 1.21 | global, server | `modded_clients` | `core` | independente da versão do protocolo |
+| 504 | 1.23 | global, server, live | `modded_clients` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -610,7 +630,7 @@ Solta um canal que o plugin abriu com `channel_open`. Os clientes são avisados 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 305 | 1.21 | global, server | `modded_clients` | `core` | independente da versão do protocolo |
+| 505 | 1.23 | global, server, live | `modded_clients` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -628,7 +648,7 @@ Envia a um jogador dados personalizados por um canal que o plugin abriu com `cha
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 306 | 1.21 | region, global, server | `modded_clients` | `core` | independente da versão do protocolo |
+| 506 | 1.23 | region, global, server, live | `modded_clients` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -641,3 +661,59 @@ int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint
 | `payload` | `bytes` | Os dados, até 1 MiB. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## connection_go_on
+
+Solta uma conexão que este plugin segura desde `connection_configured`, quando o próximo tick começa. O cliente segue quando nenhum outro plugin o segura. Não faz nada com uma conexão que este plugin não segura.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 642 | 1.23 | region, global, net, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | A conexão. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## connection_act
+
+Faz algo com uma conexão em configuração ou no jogo quando o próximo tick começa, na ordem das chamadas. `show_dialog` recebe `dialog`, o ID de um que o servidor tem ou um inteiro, e sem ele fecha o que estiver aberto. `store_cookie` recebe `key` e `value`, uma matriz de até 5120 bytes. `ask_cookie` recebe `key`, e a resposta chega como `cookie_answer`. `show_links` recebe `links`, cada um com um `type` de 0 a 9 ou um `name`, e uma `url`. `report_details` recebe `details`, até 32 textos pelos títulos, para os relatórios de falha do cliente. `transfer` recebe `host` e `port`, e não dispara `player_transfer`. `disconnect` recebe `reason`, um componente de texto, e não dispara `player_kick`. `payload` recebe `channel`, que o plugin abriu com `channel_open`, e `payload`, uma matriz de bytes, e é descartado se o cliente não anunciou o canal. `reset_chat` faz um cliente em configuração esquecer o chat assinado. `add_pack` recebe o `id` de um pacote de recursos, um UUID como quatro inteiros, a `url` e, se quiser, `hash`, `required` e `prompt`, e o que o cliente fizer com ele chega como `resource_pack_status`. `remove_pack` recebe um `id`, e sem ele remove todos os pacotes. `transfer` e `disconnect` precisam também de `player_admin`, e `payload` precisa de `modded_clients`. O que no fim não puder ser feito, como um diálogo que o servidor não tem, fica no log.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 643 | 1.23 | region, global, net, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | A conexão. |
+| `act` | `str` | O que fazer. Outra palavra é `bad_argument`. |
+| `with` | `bytes` | O que a ação recebe, um compound NBT. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## connection_mods
+
+Retorna os mods que o cliente de `connection` diz ter, como uma lista NBT binária sem nome de compounds com `id` (String) e `properties` (Compound), cada uma uma String pelo ID. Clientes desde a 26.4 os enviam quando a configuração começa. A lista fica vazia para um cliente que não enviou nenhum, o que não significa que ele não tenha.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 644 | 1.23 | net, region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | A conexão. |
+
+Resultado: `bytes`. Uma lista NBT binária sem nome de compounds.

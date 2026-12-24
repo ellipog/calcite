@@ -22,6 +22,8 @@ import world.event_source.{EventSource}
 import world.item.{is_item_enabled}
 import world.game_events.{post}
 import world.golem_building.{can_spawn_golem, can_spawn_wither, check_wither_spawn}
+import world.block_level.{ask_holder}
+import world.callbacks.{HolderUse}
 import world.hopper_reach.{shearables_in, wearers_in}
 import world.level_writer.{UPDATE_LIMIT}
 import world.loot.{item_filtered_value}
@@ -32,7 +34,7 @@ import world.placing.{component_of, direction_segment, sound_id_of, stack_item}
 import world.pos.{BlockPos}
 import world.rails.{is_rail, rail_shape}
 import worldgen.access.{BlockAccess}
-import worldgen.facts.{DOWN, EAST, Facts, NORTH, SOUTH, UP, WEST, direction_name, opposite, step_x, step_y, step_z}
+import worldgen.facts.{DOWN, EAST, Facts, LAVA_FLUID, NORTH, SOUTH, UP, WATER_FLUID, WEST, direction_name, opposite, step_x, step_y, step_z}
 import worldgen.interval.{Thrown}
 import worldgen.portal_shape.{find_any_shape}
 import worldgen.survive.{Env, can_survive}
@@ -118,6 +120,8 @@ pub fn dispense_from<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: 
     }
     let stack = level.adventure_marked(slots[at].copy()) ?? Tag.End
     let front = facing(f, state)
+    // What comes of a custom item its plugin says once the tick ends (CAL-2676).
+    if not dropper and asks_plugin(level, stack) and level.ask_dispense(state, x, y, z, at) { return }
     var asker = Asker { on: level.asks_work(WorkAsk.BlockDispense), dropper: dropper }
     var going = stack.copy()
     var behaviors = resolve_behaviors(level, stack, dropper)
@@ -203,6 +207,47 @@ fn has_reason<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: L, x: i3
         "minecraft:insert_into_container" => return false,
         _ => return true,
     }
+}
+
+// Whether `stack` is a custom item whose plugin dispensers ask.
+fn asks_plugin<L: DropLevel>(level: L, stack: Tag) -> bool {
+    let shared = level.world_loot() else return false
+    return shared.value.items.custom_dispensed(stack)
+}
+
+/// `dispense_from`, gone on with once the plugin of the custom item in the slot `at` answered:
+/// where it `used` one, that one's gone, as `DispenseResult.success` has it; else what the item's
+/// own behaviors do (CAL-2676).
+pub fn dispense_answered<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: Env, level: mut L, state: u32, x: i32, y: i32, z: i32, at: usize, used: bool) ! Thrown {
+    let Env { facts: f, .. } = e
+    var slots = items_at(level, x, y, z, 9)
+    let stack = level.adventure_marked(slots[at].copy()) else return
+    let front = facing(f, state)
+    if used {
+        slots[at] = with_count(stack, count_of(some(stack.copy())) - 1)
+        play_animation(mut level, x, y, z, front, String())
+        play_success_sound(mut level, x, y, z, front, String(), JavaHashMap<String, Tag>())
+        try store_slots(f, mut level, state, x, y, z, slots)
+        return
+    }
+    let behaviors = resolve_behaviors(level, stack, false)
+    var asker = Asker {}
+    if let Ran.Done = try run_behaviors(e, mut level, x, y, z, front, stack, behaviors, mut slots, at, mut asker) {
+        try store_slots(f, mut level, state, x, y, z, slots)
+    }
+}
+
+/// `DispenseBehavior.dispense` of `stack` for a dispenser that isn't in the level, of the state
+/// `state` at x, y, z (CAL-2676): what's left of it, which doesn't go anywhere; and false where a
+/// mob or an armadillo is to be sheared or brushed with it first, as the level's asked then,
+/// `finish_loose`.
+pub fn dispense_loose<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: Env, level: mut L, state: u32, x: i32, y: i32, z: i32, stack: Tag) -> (bool, Tag?) ! Thrown {
+    let Env { facts: f, .. } = e
+    var slots: List<Tag?> = [some(stack.copy())]
+    let behaviors = resolve_behaviors(level, stack, false)
+    var asker = Asker {}
+    let done = if let Ran.Done = try run_behaviors(e, mut level, x, y, z, facing(f, state), stack, behaviors, mut slots, 0, mut asker) { true } else { false }
+    return (done, slots[0].copy())
 }
 
 fn store_slots<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, slots: List<Tag?>) ! Thrown {
@@ -545,6 +590,10 @@ fn execute_one<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: Env, l
         return DispenseResult.Success(throw_one(mut level, x, y, z, front, stack, motion))
     }
     if kind == "minecraft:insert_into_container" {
+        // Into a plugin's container once the turn ends: what's in the slot is as it was till then.
+        if try ask_holder(f, mut level, HolderUse.Drop(at), x + step_x(front), y + step_y(front), z + step_z(front), opposite(front), BlockPos { x: x, y: y, z: z }) {
+            return DispenseResult.StoppingFailure
+        }
         let one = with_count(stack, 1) ?? stack.copy()
         let (there, rest) = try level.put_crafted(f, x + step_x(front), y + step_y(front), z + step_z(front), opposite(front), x, y, z, one)
         if not there {
@@ -777,16 +826,23 @@ fn is_projectile_item(id: String) -> bool {
     return shot or id == "minecraft:fire_charge" or id == "minecraft:wind_charge" or id == "minecraft:firework_rocket" or id == "minecraft:trident"
 }
 
-// `EmptyBucketDispenseBehavior.execute`: handles water, lava, powder snow, sulfur cube, and mob buckets.
+// `EmptyBucketDispenseBehavior.execute`: handles water, lava, plugins' fluids, powder snow, sulfur cube, and mob buckets.
 fn exec_empty_bucket<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: Env, level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag, id: String, slots: mut List<Tag?>, at: usize) -> DispenseResult ! Thrown {
     let Env { facts: f, .. } = e
     let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
-    if id == "minecraft:water_bucket" or id == "minecraft:lava_bucket" {
-        let lava = id == "minecraft:lava_bucket"
-        return match try empty_contents(e, mut level, lava, -1, false, false, tx, ty, tz, none) {
+    var poured_fluid: u32? = none
+    if id == "minecraft:water_bucket" {
+        poured_fluid = some(WATER_FLUID)
+    } else if id == "minecraft:lava_bucket" {
+        poured_fluid = some(LAVA_FLUID)
+    } else if not id.starts_with("minecraft:") {
+        poured_fluid = f.own_bucket_fluid(id)
+    }
+    if let fluid = poured_fluid {
+        return match try empty_contents(e, mut level, fluid, -1, false, false, tx, ty, tz, none) {
             Poured.No => DispenseResult.Failure,
             Poured.At((sx, sy, sz)) => {
-                let sound = if lava { "item.bucket.empty_lava" } else { "item.bucket.empty" }
+                let sound = if fluid == LAVA_FLUID { "item.bucket.empty_lava" } else { "item.bucket.empty" }
                 level.play_sound_at(f64(sx) + 0.5, f64(sy) + 0.5, f64(sz) + 0.5, String(sound), 1.0f32, 1.0f32)
                 try dispensed_event(f, mut level, "minecraft:fluid_place", sx, sy, sz)
                 DispenseResult.Success(consume_with_remainder(mut level, x, y, z, front, stack, item_stack(String("minecraft:bucket")), mut slots, at))
@@ -801,7 +857,7 @@ fn exec_empty_bucket<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: 
         return DispenseResult.Success(consume_with_remainder(mut level, x, y, z, front, stack, item_stack(String("minecraft:bucket")), mut slots, at))
     }
     if let fish = bucket_fish(id.copy()) {
-        return match try empty_contents(e, mut level, false, -1, false, false, tx, ty, tz, none) {
+        return match try empty_contents(e, mut level, WATER_FLUID, -1, false, false, tx, ty, tz, none) {
             Poured.No => DispenseResult.Failure,
             Poured.At((sx, sy, sz)) => {
                 level.play_sound_in(f64(sx) + 0.5, f64(sy) + 0.5, f64(sz) + 0.5, String(if fish == "tadpole" { "item.bucket.empty_tadpole" } else if fish == "axolotl" { "item.bucket.empty_axolotl" } else { "item.bucket.empty_fish" }), NEUTRAL_SOURCE, 1.0f32, 1.0f32)
@@ -1005,25 +1061,35 @@ fn exec_shear<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, 
 
 /// Resume the dispenser before another block tick can change its slot.
 pub fn finish_tool<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, pending: PendingTool, success: bool) ! Thrown {
+    if not success {
+        _ = try finish_loose(f, mut level, pending, false)
+        return
+    }
+    let (x, y, z) = (pending.pos.x, pending.pos.y, pending.pos.z)
+    let state = try level.state(f, x, y, z)
+    var slots = items_at(level, x, y, z, 9)
+    let left = try finish_loose(f, mut level, pending, true)
+    // What a plugin had in the place of the item that's there doesn't come from the slot.
+    if stack_item(slots[pending.slot].copy()) == stack_item(some(pending.tool.copy())) { slots[pending.slot] = left }
+    try store_slots(f, mut level, state, x, y, z, slots)
+}
+
+/// What's left of the tool once the mob was sheared or brushed with it, or wasn't, `success`.
+pub fn finish_loose<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, pending: PendingTool, success: bool) -> Tag? ! Thrown {
     let (x, y, z) = (pending.pos.x, pending.pos.y, pending.pos.z)
     let front = pending.front
     if not success {
         level.level_event(DISPENSER_SMOKE, x, y, z, front)
         level.level_event(DISPENSER_FAIL, x, y, z, 0)
-        return
+        return some(pending.tool.copy())
     }
-    let state = try level.state(f, x, y, z)
-    var slots = items_at(level, x, y, z, 9)
     if not pending.brush {
         try dispensed_event(f, mut level, "minecraft:shear", x + step_x(front), y + step_y(front), z + step_z(front))
     }
-    // What a plugin had in the place of the item that's there doesn't come from the slot.
-    if stack_item(slots[pending.slot].copy()) == stack_item(some(pending.tool.copy())) {
-        slots[pending.slot] = worn_by(f, mut level, pending.tool, if pending.brush { 16 } else { 1 })
-    }
+    let left = worn_by(f, mut level, pending.tool, if pending.brush { 16 } else { 1 })
     level.level_event(DISPENSER_SMOKE, x, y, z, front)
     level.level_event(DISPENSER_DISPENSE, x, y, z, 0)
-    try store_slots(f, mut level, state, x, y, z, slots)
+    return left
 }
 
 fn is_portal<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L, x: i32, y: i32, z: i32, front: i32) -> bool ! Thrown {
@@ -1212,6 +1278,15 @@ fn thrown_motion<L: RandomSource>(level: mut L, front: i32) -> (f64, f64, f64) {
     let vy = level.triangle(0.2, spread)
     let vz = level.triangle(f64(step_z(front)) * power, spread)
     return (vx, vy, vz)
+}
+
+/// `minecraft:drop_item` of the dropper at x, y, z facing `front` for `stack`, with its sound and
+/// smoke: what's left of it.
+pub fn drop_out<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag) -> Tag? {
+    let left = throw_one(mut level, x, y, z, front, stack, none)
+    play_animation(mut level, x, y, z, front, String("minecraft:drop_item"))
+    play_success_sound(mut level, x, y, z, front, String("minecraft:drop_item"), JavaHashMap<String, Tag>())
+    return left
 }
 
 /// Whether the item `id` is a standard thrown/shot projectile (`arrow`, `snowball`, `ice_ball`,

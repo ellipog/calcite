@@ -5,7 +5,7 @@ description: Läsa entiteters position, rörelse och tillstånd, samt spawna, fl
 
 # Entiteter
 
-En plugin namnger en entitet med ett `Entity`-handtag och läser den som en `EntitySnapshot`. Entitetsanrop körs i en region och arbetar med entiteter i den regionen.
+En plugin namnger en entitet med ett `Entity`-handtag och läser den som en `EntitySnapshot`. Entitetsanrop körs i en region och arbetar med entiteter i den regionen. En [liveinstans](live-instance.md#entities) har egna anrop, för varje entitet på servern.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -124,7 +124,7 @@ import calcite.attrs.{command, plugin}
 import calcite.kit.{Source, Text, from_bytes, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.21")
+@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.23")
 pub struct StrikePlugin {
     strike: Strike
 }
@@ -185,7 +185,7 @@ De här är för alla entiteter:
 | `kill` | Dödar den. | `type`. |
 | `effect`, `remove_effect` | Ger en mobbeffekt eller tar bort en. Svarar med `changed`. | `id`, `duration` i tickar, `amplifier` och `flags`, som i `entity_add_effect`. `remove_effect` utan `id` tar bort alla. |
 | `ride` | Sätter den på något eller får av den. Returnerar `conflict` där det inte går. | `on`, eller inget för att kliva av. |
-| `state` | Ändrar vad den håller på med. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing`, `invisible` och en blixts `visual_only`, 0 eller 1, `no_physics` för att gå genom block, en spelare till sin nästa tick, `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` och `stingers`, och orden under [Tillstånd](#states). |
+| `state` | Ändrar vad den håller på med. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing`, `invisible` och en blixts `visual_only`, 0 eller 1, `no_physics` för att gå genom block, en spelare till sin nästa tick, `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` och `stingers`, `velocity`, dess rörelse som en lista med tre tal, som ett slag lägger sin knuff till när den sätts i slagets händelse, och orden under [Tillstånd](#states). |
 | `swing` | Svingar en hand. | `hand`. |
 | `event`, `animate`, `hurt_look` | Visar dem som ser den en entitetshändelse, en animation eller det röda rycket vid skada. | `event`, `action` eller `yaw`. |
 | `by_default` | Om spelare ser den som ingen plugin har visat eller dolt den för. | `on`, 0 eller 1. |
@@ -197,11 +197,13 @@ De här är för alla entiteter:
 | `pickup` | Visar att den plockar upp ett föremål, som ligger kvar. | `entity`, föremålet, och `amount`. |
 | `shear` | Klipper en mobb, som släpper det den skulle släppa. | |
 | `zombify` | Gör en bybo till en zombiebybo. Svarar med dess `uuid`. | |
-| `trades` | Ändrar vad en bybo säljer. Svarar med `added`, hur många byten den fick. | `do`, som är `restock`, `demand` för att bara räkna om priserna, `add` eller `levels`, och `amount`, hur många byten av nivån eller hur många nivåer upp. |
+| `trades` | Ändrar vad en bybo säljer. Svarar med `added`, hur många byten den fick. | `do`, som är `restock`, `demand` för att bara räkna om priserna, `add` eller `levels`, och `amount`, hur många byten av nivån eller hur många nivåer upp. `make` får en bybo eller en vandrande handlare som ingen har frågat än att skapa det den säljer nu, och `added` är hur många byten det blev. |
 | `memory` | Får hjärnan hos en mobb som har en att minnas något för gott, eller glömma det. | `name`, som `minecraft:home`, och `value` som sparade data har det, eller inget för att glömma. |
+| `trades` | Ändrar vad en bybo säljer. Svarar med `added`, hur många byten den fick. | `do`, som är `restock`, `demand` för att bara räkna om priserna, `add` eller `levels`, och `amount`, hur många byten av nivån eller hur många nivåer upp. |
+| `memory` | Får hjärnan hos en mobb som har en att minnas något, eller glömma det. | `name`, som `minecraft:home`, `value` som sparade data har det, eller inget för att glömma, och `ticks`, hur länge den minns det, för gott när det utelämnas. |
+| `combat` | Ändrar skadorna en spelare eller en mobb minns från striden den är i, som dödsmeddelandet görs av. | `reset`, 1 för att glömma alla, `entries`, de den ska ha i stället, och `add`, en till, var och en som `get_combat` har dem. |
 | `goals_out` | Tar bort mål från en mobb så länge den är inläst: de med ett `name`, de som tar en av `controls`, eller alla. | `name`, som `get_goals` har det, och `controls`: 1 röra sig, 2 titta, 4 hoppa och 8 vem den är ute efter, summerade. |
 | `goal` | Håller en plats bland en mobbs mål åt ett som pluginen kör själv. Så länge det vill köra (`wants`) och har sina kontroller får inget mål med ett högre `priority`-tal dem. | `id`, ett tal som pluginen väljer, `priority`, `controls` och `wants`. `gone` ger upp platsen. |
-| `combat` | Ändrar vad som nyligen skadat en levande entitet, vilket dess dödsmeddelande görs av. | `entries`, en lista med skador i stället för dess egna, `add`, en skada till, som kan börja en strid, eller `reset` för att glömma alla. En skada är så som `get_combat` har den. |
 
 De här är för spelare:
 
@@ -221,6 +223,7 @@ De här är för spelare:
 | `active` | Räknas som något spelaren gjorde, för `player-idle-timeout`. | |
 | `break_block` | Har sönder ett block med det spelaren håller i, som om de hade brutit det. Svarar `broke`. | `pos`. |
 | `view_distance` | Anger hur många chunkar bort spelaren får skickade, upp till vad servern skickar. | `chunks`, eller 0 för lika många som servern har. |
+| `simulation_distance` | Anger hur många chunkar bort från spelaren världen tickar, oavsett serverns eget avstånd. | `chunks`, från 2 till 32, eller 0 för lika många som servern har. |
 | `save` | Sparar spelaren nu. | |
 | `commands` | Skickar spelaren kommandona igen. | |
 | `hide` | Döljer en spelare eller en entitet för spelaren, eller visar den. | `uuid` och `on`. |
@@ -266,11 +269,11 @@ En handling vars namn börjar med `get_` bara tittar och svarar med det den fann
 | `get_path` | Vägen en mobb går, eller den den skulle hitta: `nodes`, en heltals-array med `x`, `y` och `z` för varje punkt, `next`, punkten den går mot, och `reached`, om den kommer ända fram. Tom när det inte finns någon. | `to` och `reach`, hur många block bort som är nära nog. |
 | `get_goals` | `goals`, en compound för varje mål en mobb har: `name`, eller `id` för ett av pluginens egna, `priority`, `controls` och `running`. | |
 | `get_memory` | `value`, det en mobbs hjärna minns under ett namn, utelämnat när det är inget. | `name`. |
+| `get_combat` | Striden en spelare eller en mobb är i. `entries` är skadorna, äldst först: `type`, en skadetyp, `cause` och `direct`, UUID:n för den som gjorde det och det som träffade, `amount`, `distance`, hur långt den hade fallit, och `fall`, vad den föll från: `generic`, `ladder`, `vines`, `weeping_vines`, `twisting_vines`, `scaffolding`, `other_climbable` eller `water`. `significant` är platsen för det värsta fallet bland dem, `hurting` och `fighting` om striden fortfarande pågår, och om den är mot någon, `duration`, hur många tickar den har varat, `last`, hur gammal den var vid senaste skadan, och `falling`, vad den skulle falla från nu. | `message`, för att även få det `message` döden skulle ha nu. |
 | `get_reward` | `experience`, det en mobb skulle släppa nu. En del av det dras varje gång. | |
 | `get_hangs` | 1, eller 0 om en tavla eller en ram skulle falla ner med detta ändrat. | `Facing` för en ram, `facing` eller `variant` för en tavla, så som de sparar dem. |
 | `get_viewers` | `viewers`, UUID:n för spelarna vars klienter har den, och `by_default`. | |
 | `get_guards` | `guards`, vad varje sorts skydd skulle dra av från en skada. | `type` och `amount`. |
-| `get_combat` | Vad som nyligen skadat en levande entitet: `entries`, var och en med `type`, `amount`, `distance`, hur långt entiteten hade fallit, och kanske `by` och `direct`, UUID:n för den som gjorde det, och `from`, där fallet började. `fall` är platsen i listan för den som får skulden för ett fall. Sedan `fighting`, `hurt`, `duration` i ticks, `last`, entitetens tick när den senast skadades, `message`, dödsmeddelandet den skulle få, och `from`, där ett fall skulle börja nu. | |
 | `get_sees` | 1, eller 0 där en plugin döljer något för spelaren. | `uuid`. |
 | `get_client` | Vad servern vet om spelarens klient, som `brand`, `address`, `input` och `idle_ms`. | |
 | `get_respawn` | Var spelarens säng eller ankare skulle låta spelaren återuppstå: `dimension`, `at`, `yaw` och `pitch`. | |
@@ -286,6 +289,7 @@ Och för en värld, med `world_act`:
 | `get_biome` | ID:t för det närmaste biomet, `found`, och var det är, `at`, eller inget. | `pos`, `of`, en lista med biom-ID:n, `radius` i block, och stegen det letas i, `across` och `up`, 32 och 64 om de utelämnas. |
 | `get_biome` med `natural` | Vad världens egen generator säger, vad dess chunkar än har: `found`, ID:t för biomet på en plats för `biome` eller en lista över alla den kan göra för `all`, eller `climate`, temperaturen, fuktigheten, kontinentaliteten, erosionen, djupet och märkligheten på en plats i tiotusendelar. | `natural`, en av `biome`, `all` och `climate`, och `pos` för en plats. |
 | `get_poi` | Typerna för intressepunkterna runt omkring, `found`, och var var och en är, `at`. | `pos`, `of`, en lista med typ-ID:n, `radius` i block, högst 4096, och `taken`, 0 för dem med plats kvar och 1 för dem någon håller. |
+| `get_attributes` | `attributes`, attributen som entiteter av en typ börjar med, vart och ett med sitt grundvärde. | `of`, typens ID. |
 | `get_burn` | Hur många `ticks` ett föremål brinner som bränsle, 0 för ett som inte brinner. En masugn eller en rökugn förbrukar det snabbare. | `item`, föremålet. |
 | `get_saved` | En spelares sparade `data`, en statistiks `count`, eller när spelaren först kom, senast loggade in och senast sågs. Spelaren behöver inte vara ansluten. | `uuid`, och `kind` och `value`, eller `times`. |
 
@@ -297,9 +301,11 @@ Ja eller nej är 1 eller 0. En annan entitet är sitt handtag i handlingen, elle
 
 | För | Ord |
 | --- | --- |
-| Spelare | `ticks`, hur länge de har varit här. `exp_ticks`, hur länge tills de kan plocka upp erfarenhet igen. `affects_spawning`, 0 för att inget ska dyka upp för deras skull. `flying_fall_damage`, 1 för att fall ska skada dem även om de får flyga, -1 tills en plugin ställer in det. `floating_ticks`, hur länge de har hängt i luften, vilket de kopplas från för. Bara för läsning: `view_chunks`, det `view_distance` satte. |
-| Spelare, mobbar, rustningsställ | `collides`, 0 för att andra inte ska knuffa den. `most_no_damage_ticks`, det som `no_damage_ticks` börjar på efter ett slag, vanligen 20. `pose_locked` och `freeze_locked`, 1 för att hålla ställningen, eller hur frusen den är, som den är. Bara för ändring: `stance`, ställningens nummer. Bara för läsning: `slots`, vilka utrustningsplatser den kan använda just nu, hopräknade: huvudhand 1, andra handen 2, fötter 4, ben 8, bröst 16, huvud 32, kropp 64, sadel 128. |
+| Spelare | `ticks`, hur länge de har varit här. `exp_ticks`, hur länge tills de kan plocka upp erfarenhet igen. `affects_spawning`, 0 för att inget ska dyka upp för deras skull. `flying_fall_damage`, 1 för att fall ska skada dem även om de får flyga, -1 tills en plugin ställer in det. `floating_ticks`, hur länge de har hängt i luften, vilket de kopplas från för. Bara för läsning: `view_chunks`, det `view_distance` satte, och `simulation_chunks`, det `simulation_distance` satte. |
+| Spelare, mobbar, rustningsställ | `collides`, 0 för att andra inte ska knuffa den. `most_no_damage_ticks`, det som `no_damage_ticks` börjar på efter ett slag, vanligen 20. `pose_locked` och `freeze_locked`, 1 för att hålla ställningen, eller hur frusen den är, som den är. Bara för ändring: `stance`, ställningens nummer. `exempt`, en lista med UUID:n som `collides` gäller tvärtom för. Bara för läsning: `slots`, vilka utrustningsplatser den kan använda just nu, hopräknade: huvudhand 1, andra handen 2, fötter 4, ben 8, bröst 16, huvud 32, kropp 64, sadel 128. |
 | Alla utom spelare | `ticks`, hur länge den har levt. `saved`, 0 för att hålla den utanför världens sparning. `no_physics`, 1 för att släppa den genom block. `incendiary`, om explosionen lämnar eld, utelämnat tills en plugin sätter det. `shot_from`, dispensern den kom ut ur, en int array på tre. |
+| Spelare, mobbar, rustningsställ | `collides`, 0 för att andra inte ska knuffa den och projektiler ska flyga genom den. `most_no_damage_ticks`, det som `no_damage_ticks` börjar på efter ett slag, vanligen 20. `pose_locked` och `freeze_locked`, 1 för att hålla ställningen, eller hur frusen den är, som den är. Bara för ändring: `stance`, ställningens nummer. Bara för läsning: `slots`, vilka utrustningsplatser den kan använda just nu, hopräknade: huvudhand 1, andra handen 2, fötter 4, ben 8, bröst 16, huvud 32, kropp 64, sadel 128. |
+| Alla utom spelare | `ticks`, hur länge den har levt. `saved`, 0 för att hålla den utanför världens sparning. `no_physics`, 1 för att släppa den genom block. `incendiary`, om explosionen lämnar eld, utelämnat tills en plugin sätter det. `blast_power`, hur stark ett eldklots eller en witherskalles explosion är, utelämnat tills en plugin sätter det. `shot_from`, dispensern den kom ut ur, en int array på tre. |
 | Mobbar, rustningsställ | `most_air`, hur många tickar den kan hålla andan. `arrow_ticks` och `stinger_ticks`, hur länge tills nästa faller ut. `body_yaw`, vart kroppen är vänd. `uses_portals`, 0 för att hålla den borta från portaler. `riptiding`, om den snurrar som med vattenström, även en spelares. Bara för läsning: `forwards`, `sideways` och `upwards`, hur den styr. |
 | Mobbar | `aware`, 0 för att den inte ska göra något av sig själv, även om den fortfarande faller och kan knuffas. `aggressive`, om den ser redo ut att anfalla. `idle_ticks`, hur länge den inte har haft någon spelare i närheten, vilket till slut låter den försvinna. `burns_in_day`, om dagsljus bränner den. `raid_ticks_outside`, hur länge den har varit borta från sin räd. Bara för läsning: `stays_in_peaceful`. `floats`, `opens_doors` och `passes_doors`, om dess vägar går genom vatten, stängda dörrar och öppna dörrar. |
 | Hästar och liknande | `rearing`. `most_temper`, hur högt temperamentet går, 100 eller 30 för en lama. |
@@ -331,12 +337,13 @@ Ja eller nej är 1 eller 0. En annan entitet är sitt handtag i handlingen, elle
 | Endermän | `screaming` och `stared_at`. |
 | Ghaster, vexer | `charging`. |
 | Guardians | `moving`, och `beam_target`, vem strålen är riktad mot. |
-| Pigliner | `charging_crossbow` och `dancing`. |
+| Pigliner | `charging_crossbow` och `dancing`. `barter_items` och `loved_items`, listor med ID:n på föremål den byter för och är ute efter utöver spelets egna, som sparas med den. Bara för ändring: `dance_ticks`, hur länge den dansar från och med nu. |
 | Zombier | `drowning`, om den skakar medan den blir en drowned. |
 | Rädare | `celebrating`. |
 | Evokers, illusionister | `spell`: 0 ingen, 1 vexer, 2 käftar, 3 wololo, 4 försvinner, 5 blindhet. En evoker har `wololo` också, fåret den vill göra rött. |
 | Häxor | `drinking`, och `using_ticks`, hur länge tills drycken är tom. |
-| Withers | `head_0`, `head_1` och `head_2`, vem varje huvud är ute efter, det mittersta först. |
+| Withers | `head_0`, `head_1` och `head_2`, vem varje huvud är ute efter, det mittersta först. `boss_bar`, ett compound med dess bossmätare, som `raids` i en värld har den, med `add` och `remove` också. |
+| Enderdrakar | `podium`, blocket den cirklar kring och landar på, en int array på tre, 0, 0, 0 när ingen plugin har ändrat det. Bara för läsning: `parts`, en lista med `id`, `uuid`, `pos`, `width` och `height` för varje del av kroppen, och `gone`. |
 | Rustningsställ | `moves`, 0 för att hålla det där det är. `ticks_itself`, 0 för att inget ska hända med det. |
 | Föremål | `mob_pickup`, 0 för att hindra mobbar från att plocka upp det. |
 | Fallande block | `expires`, 0 för att låta det falla så länge det tar. |

@@ -62,6 +62,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | --- | --- | --- |
 | `server_tick` | Los ticks desde que se creó el mundo, el tiempo de juego de vanilla. | `unsupported` en los hilos de trabajo de worldgen. |
 | `server_now_millis` | Los milisegundos desde la época Unix, leídos una vez al inicio del tick y grabados, así que todos los que llaman durante el tick ven la misma hora. No disponible en worldgen. | |
+| `server_time_zone` | El nombre de la zona horaria de la máquina del servidor en la base de datos tz, como `Europe/Oslo`. `UTC` si la máquina no lo indica. | |
 | `server_players` | Un `PlayerInfo` por cada jugador conectado al inicio del tick, en un orden fijo. No disponible en worldgen. | `wrong_phase` donde el host no tiene directorio de jugadores, como durante la carga. |
 | `server_broadcast` | Envía un mensaje del sistema a la consola y a todos los jugadores conectados, o solo a los que tengan un permiso. Solo en los ámbitos region y global. | `bad_argument` si los bytes no son un componente de texto o el permiso no es un nodo válido. |
 | `server_protocol` | La versión del protocolo que habla el servidor. | |

@@ -111,9 +111,10 @@ En spesifikasjon kan mer enn `@command`, for eksempel en sti på flere ord eller
 | `args` | En liste med argumentene, opptil 16. |
 | `optional_from` | Indeksen til det første argumentet som kan utelates, eller antallet argumenter hvis ingen kan utelates. |
 | `permission` | Noden kommandoen krever, eller en tom streng. |
-| `scope` | `"region"` hvis bare spillere skal kunne kjøre kommandoen, i regionen de er i. `"global"` hvis den skal kjøre i den globale instansen, også fra konsollen og RCON. |
-| `replace` | En bool for en plugin med `whole_world`: ta `/<name>` selv om vanilla har navnet, slik kommandoen til en Bukkit-plugin gjør. Vanillas heter da `/minecraft:<name>`, og funksjoner beholder den som før. Calcites egne navn kan ikke tas. |
-| `blocks` | En bool: kommandoblokker og gruvevogner med en kommandoblokk kjører også kommandoen, med scope `"global"`. `CommandInput.block` sier hvilken det var, og `sender` er `Source.Console`. Spillets egne kommandoer beholder navnene sine der. |
+| `scope` | `"region"` hvis bare spillere skal kunne kjøre kommandoen, i regionen de er i. `"global"` hvis den skal kjøre i den globale instansen, også fra konsollen og RCON. `"live"` for det samme i pluginens [live-instans](live-instance.md#the-calls-it-gets). |
+| `replace` | En bool for en plugin med `whole_world`: ta `/<name>` selv om vanilla har navnet, slik kommandoen til en Bukkit-plugin gjør. Vanillas heter da `/minecraft:<name>`, og funksjoner beholder den som før. |
+| `replace_calcite` | Det samme for et av Calcites egne navn, som `/health`. Calcites heter da `/calcite:<name>`, og loggen sier fra én gang. |
+| `blocks` | En bool: kommandoblokker og gruvevogner med en kommandoblokk kjører også kommandoen, med scope `"global"`. `CommandInput.block` sier hvilken det var, og `sender` er `Source.Console`. Tar kommandoen navnet til en av spillets, kjører kommandoblokker også pluginens under det navnet, og spillets etter `minecraft:`. Uten `blocks` er navnet fortsatt spillets der. `block.name` er navnet den går under: navnet den har fått, `@` hvis den ikke har noe, eller navnet til entiteten som `execute as` kjører kommandoen som. |
 | `namespace` | En av pluginens [datamapper](data-and-config.md) med små bokstaver, for eksempel `shop`: Kommandoen er da `/shop:<name>` i stedet for `/<plugin>:<name>`. Kommandoer med samme `path` og ulike `namespace` er ulike kommandoer, og den første får det korte navnet. Krever rettigheten `data_folder`. |
 
 Et kommandokall som returnerer `COMMAND_ANSWER_UNKNOWN`, sier at kommandoen ikke finnes for avsenderen, som får serverens eget svar på en ukjent kommando.
@@ -214,7 +215,7 @@ En klient fullfører og sjekker en kommando ut fra kommandotreet serveren sender
 
 | Nøkkel | Inneholder |
 | --- | --- |
-| `commands` | En liste over håndtakene `command_register` returnerte for kommandoene. |
+| `commands` | En liste over håndtakene `command_register` returnerte for kommandoene. Et tre der noder har `names`, trenger ingen. |
 | `nodes` | En liste over nodene i treet, med selve kommandoen først. Er den tom, får ikke spilleren se kommandoen. |
 
 En node er en compound:
@@ -228,6 +229,8 @@ En node er en compound:
 | `restricted` | Byten 1 hvis noen spillere ikke kan bruke den. Klienten spør da før et klikk i chatten kjører den. |
 | `children` | Indeksene i `nodes` til nodene som kan følge etter. |
 | `redirect` | Indeksen til noden med de barna som følger etter denne, eller -1 for alle kommandoene som finnes, som etter `execute run`. |
+| `names` | Navnene på kommandoene et ord vises som, slik de står i `commands` i hendelsen. De kan være hvem som helst sine. Et navn ingen har, vises også, men kan ikke kjøres. |
+| `adds` | Byten 1 for å legge nodens `children` ved siden av det kommandoene har fra før, i stedet for å erstatte det. |
 
 Serveren leser fortsatt kommandoen slik den ble registrert, så dette avgjør ikke hvem som kan kjøre den. Et tre ingen klient kan bruke, for eksempel et som går i ring eller har en parser som ikke finnes, utelates med en advarsel i loggen. Spilleren ser da argumentene kommandoen ble registrert med. Alle trærne til én spiller kan ha 8192 noder til sammen.
 

@@ -5,7 +5,7 @@ description: Finn og opprett verdener, endre grensene og reglene deres, les og e
 
 # Verdener og blokker
 
-En plugin viser til en verden med et `World`-handle, ett per innlastet dimensjon. Blokkkall tar en verden og en `BlockPos` i regionen som gjør kallet. Blokker angis med ID-en blokktilstanden har under kjøring, som i [Verdensgenerering](worldgen.md).
+En plugin viser til en verden med et `World`-handle, ett per innlastet dimensjon. Blokkkall tar en verden og en `BlockPos` i regionen som gjør kallet. Blokker angis med ID-en blokktilstanden har under kjøring, som i [Verdensgenerering](worldgen.md). For maskiner der endringene avhenger av hverandre innenfor en tick, kan en native plugin ha en [live-instans](live-instance.md), som endrer blokker i alle verdener med en gang.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -48,7 +48,7 @@ Hvert kall setter bare arbeidet i kø, og selve arbeidet skjer utenfor ticken. B
 
 | Kall | Virkning | Mulige feil |
 | --- | --- | --- |
-| `world_create(name, settings)` | Oppretter en verden i pluginens navnerom, eller åpner den som allerede er lagret under det navnet. Returnerer et handle til en verden som først er under klargjøring. | `denied` for navnerommet til en annen plugin. `bad_argument` for et navn på over 255 byte eller et navn som ikke kan brukes på en mappe, og for innstillinger der en nøkkel mangler eller har feil type. `conflict` for en verden som er lastet inn eller på vei inn. `unsupported` for en `source` når `storage` er noe annet enn `anvil`. `wrong_phase` under innlasting eller i et tjenestekall. |
+| `world_create(name, settings)` | Oppretter en verden i pluginens navnerom, eller åpner den som allerede er lagret under det navnet. Returnerer et handle til en verden som først er under klargjøring. | `denied` for navnerommet til en annen plugin. `bad_argument` for et navn på over 255 byte eller et navn som ikke kan brukes på en mappe, og for innstillinger der en nøkkel mangler eller har feil type. `conflict` for en verden som er lastet inn eller på vei inn. `unsupported` for en `source` når `storage` er noe annet enn `anvil`. `wrong_phase` under innlasting, i et tjenestekall eller i en hendelsesbehandler som kjører under et [live-kall](live-instance.md). |
 | `world_open_state(world)` | `WORLD_OPEN_STATE_PENDING`, `WORLD_OPEN_STATE_READY` eller `WORLD_OPEN_STATE_FAILED`, slik det var ved forrige tick-grense. Hvis verdenen ikke kunne åpnes, står årsaken i serverloggen. Du kan ikke finne en verden etter navn før den er klar. | `stale_handle` for et handle som ikke kommer fra disse kallene, eller for en verden som er borte. |
 | `world_unload(world, save)` | Lagrer og laster ut en verden pluginen har opprettet. `save` må være true. Kallet gir `pending` til det er ferdig, så gjenta det i senere tick. | `conflict` mens en spiller er i verdenen, eller mens den fortsatt laster inn eller lagrer chunker. Ingen flyttes, så teleporter spillerne ut og kall på nytt. `bad_argument` når `save` er false. `denied` for verdenen til en annen plugin. `io_error` når verdenen ikke kunne lagres. |
 | `world_snapshot(world)` | Lagrer og laster ut verdenen og tar så en kopi som erstatter den forrige. | Som `world_unload`, og se nedenfor. |
@@ -134,9 +134,17 @@ Hvis du vil klone en mal, setter du `world-templates` i `calcite.properties` til
 
 ### Øyeblikksbilder, rollback og sletting {#snapshots-rollback-and-deletion}
 
-`world_snapshot`, `world_rollback` og `world_delete` virker bare med `rescue-journal=false` i `calcite.properties`. Standardverdien er `true`, og da gir de `unsupported`. Det samme gjelder for en verden i lagringen til en plugin. Serveren må ha laget verdenen selv, fra bunnen av eller fra en mal. En mappe som fantes fra før, gir `conflict`. Det gjør også en verden som er opptatt eller har spillere i seg, og en verden der en annen av disse operasjonene eller en utlasting venter.
+`world_snapshot`, `world_rollback` og `world_delete` gir `unsupported` for en verden i lagringen til en plugin. Serveren må ha laget verdenen selv, fra bunnen av eller fra en mal. En mappe som fantes fra før, gir `conflict`. Det gjør også en verden som er opptatt eller har spillere i seg, og en verden der en annen av disse operasjonene eller en utlasting venter.
 
 Hvert kall gir `pending` til det er ferdig, så gjenta det samme kallet i senere tick. Etterpå er handlet ugyldig. Åpne verdenen igjen etter navn med `world_create` for å få et nytt.
+
+Ved `io_error` går ingenting tapt. En verden som ikke kunne lagres, er fortsatt åpen. En verden der filene ikke kunne endres, er som før, men lukket, så åpne den etter navn for å bruke den videre. Årsaken står i serverloggen. Så lenge serveren ikke får skrevet noe den har lagret før, for eksempel når disken er full, gir disse kallene `io_error`, til den får det til. Det gjør de også så lenge en [lagringsplugin](../../../../../docs/plugins/STORAGE.md) avviser en lagring, til den godtar den.
+
+Kallene er trygge med `rescue-journal=true`, som er standard. Før en verden slettes eller rulles tilbake, fjernes alt journalen har om den. Dermed kan ikke et senere krasj hente verdenen tilbake eller legge nyere chunker inn i den. Hvis serveren krasjer før filene til verdenen er endret, er verdenen slik den var da den ble lukket. Hvis serveren ikke har klart å fjerne en eldre journalfil, gir `world_delete` og `world_rollback` `conflict`, og verdenen forblir åpen. Ved neste fullstendige lagring prøver serveren å fjerne filen igjen.
+
+For å få til dette skriver serveren journalen på nytt uten verdenen, utenfor ticken. På maskinen det ble målt på, tok det opptil et kvart sekund for en journal på 32 MiB, omtrent ett sekund for 256 MiB, som er størrelsen filene slås sammen ved som standard, og to til tre sekunder for 500 MiB, som er omtrent det meste den inneholder. Når CPU-en og disken er opptatt, kan det ta flere ganger så lang tid. Til det er ferdig, må ticken vente hvis en annen verden lastes ut eller et av disse kallene gjøres for den. Skal du rydde flere verdener, bør du vente til én er ferdig før du begynner på den neste.
+
+Pluginens egne [varige poster](data-and-config.md) blir verken slettet eller rullet tilbake sammen med verdenen. Postene for verdenen og chunkene i den beholdes under navnet på verdenen, så en ny verden med samme navn får dem. Fjern dem du ikke vil ha, før du sletter verdenen eller når den nye er åpen.
 
 ### Lagring {#storage}
 
@@ -187,7 +195,7 @@ Ved skriving angir du [`BlockUpdate`](../../../../../docs/plugins/api/types.md#b
 | Kall | Virkning | Mulige feil |
 | --- | --- | --- |
 | `block_get(world, pos)` | Blokktilstanden på en posisjon slik verdenen er når kallet kjører. For `mob_ai` i `sense` er det før noen entitet har flyttet seg i denne ticken. I `act` er det ved starten av mobens tur, inkludert endringer fra tidligere turer. I et `combat`-kall er det ved treffet. Over og under verdenen er tilstanden `minecraft:void_air`. | `out_of_region` for en annen verden eller en posisjon utenfor regionen som gjør kallet. `not_found` hvis chunken ikke er helt innlastet. `stale_handle` hvis verdenen ikke er lastet inn. `wrong_phase` i kall fra en tillatelsesleverandør. |
-| `block_set(world, pos, state, flags)` | Setter blokktilstanden på en posisjon når kallet har lyktes, som `setBlock` i vanilla med `flags`. Se [Når blokker endres](#when-blocks-are-set). | `bad_argument` for en posisjon over eller under verdenen, en ugyldig tilstand eller et ukjent flagg. `out_of_region` for en annen verden eller en posisjon utenfor regionen som gjør kallet. `not_found` hvis chunken ikke er helt innlastet. `budget_exceeded` ved mer enn 32 768 blokker i ett kall, medregnet tjenestekallene. `stale_handle` hvis verdenen ikke er lastet inn. `wrong_phase` i kall til `mob_ai`, `combat` eller `block_rules` eller fra en tillatelsesleverandør. |
+| `block_set(world, pos, state, flags)` | Setter blokktilstanden på en posisjon når kallet har lyktes, som `setBlock` i vanilla med `flags`. Se [Når blokker endres](#when-blocks-are-set). | `bad_argument` for en posisjon over eller under verdenen, en ugyldig tilstand eller et ukjent flagg. `out_of_region` for en annen verden eller en posisjon utenfor regionen som gjør kallet. `not_found` hvis chunken ikke er helt innlastet. `budget_exceeded` ved mer enn 32 768 blokker i ett kall, medregnet tjenestekallene, eller 262 144 i omfanget `server`. `stale_handle` hvis verdenen ikke er lastet inn. `wrong_phase` i kall til `mob_ai`, `combat` eller `block_rules` eller fra en tillatelsesleverandør. |
 | `block_decay_leaves(world, pos, state)` | Ber om et naturlig tikk for løv med persistent=false og avstand 7. Samme sjekker, budsjett og rekkefølge som `block_set`. En vellykket forespørsel legges i kø. Endret tilstand, andre blokker, støttet eller permanent løv og beskyttede posisjoner hoppes over ved utføring. Vanlige tikkregler og gjenstandsslipp gjelder. Blir det bedt om mens chunkene får de tilfeldige tikkene sine, kjøres det etter dem. | Det samme som `block_set`. |
 | `blocks_read(world, box)` | Alle tilstandene i en `BlockBox`, inkludert begge hjørnene, som `u32`-verdier i little-endian-format. Rekkefølgen er Y, Z og så X, slik at X endres raskest. Høyst 4 096 blokker, for eksempel en kube på 16 × 16 × 16. Hver blokk leses som med `block_get`. | `bad_argument` ved mer enn 4 096 blokker eller en omvendt side. `out_of_region` for en annen verden eller en boks som når en chunk utenfor regionen som gjør kallet. `not_found` hvis en chunk i boksen ikke er helt innlastet. Da leses ingenting. `stale_handle` hvis verdenen ikke er lastet inn. `wrong_phase` i kall fra en tillatelsesleverandør. |
 | `blocks_write(world, box, states, flags)` | Setter alle tilstandene i en boks i samme rekkefølge, hver som ved `block_set`. Høyst 4 096 blokker. | `bad_argument` ved mer enn 4 096 blokker, en omvendt side eller tilstander med annen størrelse enn 4 byte per blokk. Hvis `block_set` ville avvist én blokk, avvises hele boksen uten at noe endres. |
@@ -373,10 +381,13 @@ Siden API 1.21. Referansen til hvert kall sier hva det tar, hva det gir og hva d
 | [`block_outline(state, x, z)`](api/block.md#block_outline) | Omrisset av en blokktilstand, slik en spiller som ser på den, ser det. |
 | [`block_drops(world, pos, state, how)`](api/block.md#block_drops) | Hva en blokk ville sluppet hvis den ble knust, uten å knuse den. |
 | [`block_act(world, pos, act)`](api/block.md#block_act) | Gjør noe med en blokk slik spillet gjør det, når steget som gjorde kallet er ferdig, i tur og orden med blokkene kallet setter. |
-| [`feature_look(world, pos, feature)`](api/world.md#feature_look) | Hva en feature, som et tre, ville satt på et sted, uten å sette det. |
+| [`block_update(world, pos, flags)`](api/block.md#block_update) | Gjør det som å sette en blokk som alt står der ville gjort, uten å sette den: sier fra til naboene, klientene eller begge. |
+| [`feature_look(world, pos, feature, is_placed)`](api/world.md#feature_look) | Hva en feature, som et tre, ville satt på et sted, uten å sette det. |
+| [`structure_look(world, pos, structure, chunk_x, chunk_z)`](api/world.md#structure_look) | Hva en struktur laget på et sted ville satt i én chunk, uten å sette det. |
 | [`loot_look(world, roll)`](api/world.md#loot_look) | Hva en loot table gir, trukket fra pluginens egen tilfeldighet, uten å legge det noe sted. |
 | [`template_read(name)`](api/world.md#template_read) | Leser en strukturmal slik filen har den: en fra datapakkene eller fra verdenens `generated`-mappe. |
 | [`template_look(world, template)`](api/world.md#template_look) | Hva en strukturmal ville satt på et sted, uten å sette det. |
+| [`data_upgrade(kind, data, version)`](api/world.md#data_upgrade) | Et stykke av en eldre verden, som en blokktilstand eller en entitet, slik denne versjonen lagrer det. |
 | [`map_look(map, part)`](api/world.md#map_look) | Leser én del av et kart. |
 | [`map_change(act)`](api/world.md#map_change) | Lager et kart eller endrer et, med en gang. |
 | [`chunk_look(world, chunk_x, chunk_z, part)`](api/world.md#chunk_look) | Leser én del av hvordan en chunk er akkurat nå, uten å laste den inn. |

@@ -15,7 +15,7 @@ Obtiene un mundo cargado por el ID de su dimensión.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 51 | 1.0 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
+| 51 | 1.0 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
@@ -33,7 +33,7 @@ El ID de dimensión de un mundo.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 52 | 1.0 | region, global, worldgen, server | ninguna | `core` | independiente de la versión del protocolo |
+| 52 | 1.0 | region, global, worldgen, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_name(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -51,7 +51,7 @@ Crea o carga un mundo durante la ejecución. El identificador se devuelve en est
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 53 | 1.0 | global, server | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+| 53 | 1.0 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
@@ -70,7 +70,7 @@ Encola la descarga de un mundo creado por el plugin en la barrera de tick y devu
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 54 | 1.0 | global, server | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+| 54 | 1.0 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_unload(uint64_t ctx, uint64_t world, uint32_t save);
@@ -89,7 +89,7 @@ Obtiene la parte superior de una columna según uno de los mapas de altura de va
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 55 | 1.0 | region, server | ninguna | `core` | independiente de la versión del protocolo |
+| 55 | 1.0 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
@@ -110,7 +110,7 @@ Reproduce un sonido en el mundo de la región que hace la llamada, para los juga
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 56 | 1.0 | region, server | ninguna | `core` | independiente de la versión del protocolo |
+| 56 | 1.0 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_play_sound(uint64_t ctx, uint64_t world, uint64_t sound, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
@@ -132,7 +132,7 @@ Muestra partículas en el alcance habitual de 32 bloques de vanilla. La posició
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 57 | 1.0 | region, server | ninguna | `core` | independiente de la versión del protocolo |
+| 57 | 1.0 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_particles(uint64_t ctx, uint64_t world, uint64_t particle, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed);
@@ -155,7 +155,7 @@ Indica si el mundo solicitado está pendiente, publicado o si su apertura falló
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 170 | 1.0 | global, server | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+| 170 | 1.0 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_open_state(uint64_t ctx, uint64_t world, uint32_t* out);
@@ -173,7 +173,7 @@ Lee el borde real de un mundo cargado, incluidos los cambios encolados en esta l
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 190 | 1.1 | global, server | ninguna | `core` | independiente de la versión del protocolo |
+| 190 | 1.1 | global, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_border(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -191,7 +191,7 @@ Encola un cambio del diámetro del borde real para aplicarlo en la barrera del t
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 191 | 1.1 | global, server | `world_write` | `core` | independiente de la versión del protocolo |
+| 191 | 1.1 | global, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_set_border_size(uint64_t ctx, uint64_t world, double diameter, int32_t ticks);
@@ -211,7 +211,7 @@ Encola un cambio del centro del borde real para aplicarlo en la barrera del tick
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 192 | 1.1 | global, server | `world_write` | `core` | independiente de la versión del protocolo |
+| 192 | 1.1 | global, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_set_border_center(uint64_t ctx, uint64_t world, double x, double z);
@@ -231,7 +231,7 @@ Encola el ajuste de combate entre jugadores del mundo seleccionado.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 193 | 1.1 | global, server | `world_write` | `core` | independiente de la versión del protocolo |
+| 193 | 1.1 | global, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_set_pvp(uint64_t ctx, uint64_t world, uint32_t enabled);
@@ -250,7 +250,7 @@ Encola el ajuste de aparición de criaturas del mundo seleccionado.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 194 | 1.1 | global, server | `world_write` | `core` | independiente de la versión del protocolo |
+| 194 | 1.1 | global, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_set_spawning(uint64_t ctx, uint64_t world, uint32_t enabled);
@@ -269,7 +269,7 @@ Establece la dificultad del mundo seleccionado. Se aplica en la barrera del tick
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 195 | 1.1 | global, server | `world_write` | `core` | independiente de la versión del protocolo |
+| 195 | 1.1 | global, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_set_difficulty(uint64_t ctx, uint64_t world, int32_t difficulty);
@@ -288,7 +288,7 @@ Establece el reloj predeterminado del mundo seleccionado. Se aplica en la barrer
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 196 | 1.1 | global, server | `world_write` | `core` | independiente de la versión del protocolo |
+| 196 | 1.1 | global, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_set_time(uint64_t ctx, uint64_t world, int32_t ticks);
@@ -307,7 +307,7 @@ Establece el clima del mundo seleccionado. Se aplica en la barrera del tick.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 197 | 1.1 | global, server | `world_write` | `core` | independiente de la versión del protocolo |
+| 197 | 1.1 | global, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_set_weather(uint64_t ctx, uint64_t world, int32_t weather, int32_t ticks);
@@ -323,11 +323,11 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## world_snapshot
 
-Descarga y guarda de forma duradera un mundo Anvil dinámico vacío, y reemplaza su única instantánea fuera del tick. Repite la llamada tras `pending`. Vuelve a abrir el mundo por nombre al terminar. Devuelve `unsupported` mientras `rescue-journal` está activado, que es el valor predeterminado.
+Descarga y guarda de forma duradera un mundo Anvil dinámico vacío, y reemplaza su única instantánea fuera del tick. Repite la llamada tras `pending`. Vuelve a abrir el mundo por nombre al terminar.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 199 | 1.1 | global, server | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+| 199 | 1.1 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_snapshot(uint64_t ctx, uint64_t world);
@@ -341,11 +341,11 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## world_rollback
 
-Descarga un mundo Anvil dinámico vacío y restaura su instantánea fuera del tick. Repite la llamada tras `pending`. Vuelve a abrir el mundo por nombre al terminar. Devuelve `unsupported` mientras `rescue-journal` está activado, que es el valor predeterminado.
+Descarga un mundo Anvil dinámico vacío y restaura su instantánea fuera del tick. Repite la llamada tras `pending`. Vuelve a abrir el mundo por nombre al terminar. Tras `io_error`, los archivos del mundo siguen como estaban.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 200 | 1.1 | global, server | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+| 200 | 1.1 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_rollback(uint64_t ctx, uint64_t world);
@@ -359,11 +359,11 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## world_delete
 
-Descarga y elimina un mundo Anvil dinámico vacío y su instantánea fuera del tick. Repite la llamada tras `pending`. La plantilla no cambia. Devuelve `unsupported` mientras `rescue-journal` está activado, que es el valor predeterminado.
+Descarga y elimina un mundo Anvil dinámico vacío y su instantánea fuera del tick. Repite la llamada tras `pending`. La plantilla no cambia. Tras `io_error`, los archivos del mundo siguen como estaban.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 201 | 1.1 | global, server | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+| 201 | 1.1 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_delete(uint64_t ctx, uint64_t world);
@@ -381,7 +381,7 @@ Lee una columna de un mapa de alturas de un chunk completo de un mundo publicado
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 225 | 1.5 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
+| 225 | 1.5 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_terrain_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
@@ -402,7 +402,7 @@ Encola un ticket temporal de carga para un chunk de destino tras una llamada cor
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 226 | 1.5 | region, global, server | `world_write` | `core` | independiente de la versión del protocolo |
+| 226 | 1.5 | region, global, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_terrain_request(uint64_t ctx, uint64_t world, int32_t x, int32_t z);
@@ -422,7 +422,7 @@ Encola una restauración condicional de bloques, objetos del suelo y ranuras de 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 230 | 1.5 | region, server | `world_write` | `core` | independiente de la versión del protocolo |
+| 230 | 1.5 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_restore(uint64_t ctx, uint64_t world, const uint8_t* plan_ptr, size_t plan_len, int64_t* out);
@@ -441,7 +441,7 @@ Define qué cambios de un mundo observa este plugin. Mientras algún plugin obse
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 258 | 1.11 | region, global, server | `action_audit` | `core` | independiente de la versión del protocolo |
+| 258 | 1.11 | region, global, server, live | `action_audit` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_changes_watch(uint64_t ctx, uint64_t world, uint32_t kinds);
@@ -460,7 +460,7 @@ Lee una página de los cambios guardados de un mundo observado, del más antiguo
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 259 | 1.11 | region, global, server | `action_audit` | `core` | independiente de la versión del protocolo |
+| 259 | 1.11 | region, global, server, live | `action_audit` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_changes_read(uint64_t ctx, uint64_t world, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
@@ -480,7 +480,7 @@ Sustituye las cajas de un mundo que protege este plugin. El servidor rechaza por
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 260 | 1.11 | region, global, server | `world_write` | `core` | independiente de la versión del protocolo |
+| 260 | 1.11 | region, global, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_guards_set(uint64_t ctx, uint64_t world, const uint8_t* boxes_ptr, size_t boxes_len);
@@ -499,7 +499,7 @@ Pone en cola una edición de cualquier número de bloques, biomas y entidades en
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 261 | 1.11 | region, global, server | `world_write` | `core` | independiente de la versión del protocolo |
+| 261 | 1.11 | region, global, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int32_t rate, int64_t actor_most, int64_t actor_least, const uint8_t* rows_ptr, size_t rows_len, int64_t* out);
@@ -522,7 +522,7 @@ Indica cuánto ha avanzado una edición de este plugin y, cuando termina, da las
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 262 | 1.11 | region, global, server | `world_write` | `core` | independiente de la versión del protocolo |
+| 262 | 1.11 | region, global, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
@@ -543,7 +543,7 @@ Detiene una edición de este plugin donde esté al empezar el tick siguiente, co
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 263 | 1.11 | region, global, server | `world_write` | `core` | independiente de la versión del protocolo |
+| 263 | 1.11 | region, global, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_edit_end(uint64_t ctx, uint64_t world, int64_t edit);
@@ -562,7 +562,7 @@ Pone en cola la copia de una caja de cualquier parte de un mundo en filas que ac
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 264 | 1.11 | region, global, server | `world_write` | `core` | independiente de la versión del protocolo |
+| 264 | 1.11 | region, global, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t kinds, int32_t rate, int64_t* out);
@@ -583,7 +583,7 @@ Muestra partículas de cualquier tipo de vanilla, con las opciones que acepta `/
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 276 | 1.18 | region, server | ninguna | `core` | independiente de la versión del protocolo |
+| 276 | 1.18 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed, uint32_t flags, uint64_t player);
@@ -592,7 +592,7 @@ int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* pa
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | El mundo. |
-| `particle` | `bytes` | Un compuesto NBT binario sin nombre: `type` y las opciones del tipo, como en `/particle`. Desde 1.21 también `speeds`, tres números de coma flotante para los ejes en lugar de `speed`, y `randomization`, que es `default`, `alternative` o `alternative_with_speed`. |
+| `particle` | `bytes` | Un compuesto NBT binario sin nombre: `type` y las opciones del tipo, como en `/particle`. Desde 1.23 también `speeds`, tres números de coma flotante para los ejes en lugar de `speed`, y `randomization`, que es `default`, `alternative` o `alternative_with_speed`. |
 | `at` | [`layout:Vec3`](types.md#vec3) | El centro. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | La dispersión a lo largo de cada eje. |
 | `count` | `i32` | La cantidad de partículas. Con 0, una sola partícula que se mueve en la dirección de `spread` a la velocidad `speed`. |
@@ -608,7 +608,7 @@ Indica si un chunk de cualquier mundo cargado está cargado, de modo que se pued
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 279 | 1.20 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
+| 279 | 1.20 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_chunk_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
@@ -648,7 +648,7 @@ El UUID propio de un mundo, el mismo tras un reinicio: el que Bukkit dejó en `u
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 295 | 1.20 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
+| 295 | 1.20 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_uuid(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -666,7 +666,7 @@ Reproduce un sonido para todos los jugadores que estén lo bastante cerca para o
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 298 | 1.20 | region, server | ninguna | `core` | independiente de la versión del protocolo |
+| 298 | 1.20 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
@@ -685,11 +685,11 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## world_look
 
-Lee una parte de un mundo cargado, contando lo que esta llamada y las anteriores le hicieron. `time` tiene `clock`, el reloj por el que se rige, si lo hay, `time`, los ticks de ese reloj, o 0 si no lo hay, `paused` si está parado, `rate`, lo rápido que va, `game_time`, `fixed` donde el día no avanza, y `bright` donde el cielo tiene tanta luz que nadie puede dormir. `weather` tiene `raining`, `thundering` y cuántos ticks duran aún el buen tiempo, `clear`, la lluvia, `rain`, y la tormenta, `thunder`. `rules` tiene las reglas de juego del servidor, con las de sí o no como byte. `settings` tiene `dimension_type`, `seed`, `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`, `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`, `flat`, `autosave`, `view_distance`, `simulation_distance`, `structures`, que es 1 donde se generan estructuras, y `weather`, que es 1 donde puede llover. `spawning` tiene `monsters` y `animals`, 1 si aparecen solos, y `limits` y `every`, cuántos puede haber por jugador y cada cuántos ticks salen más, para `monster`, `creature`, `ambient`, `axolotls`, `underground_water_creature`, `water_creature` y `water_ambient`, en ese orden. `ticks` tiene el `rate` de ticks del servidor, si está `frozen` o `sprinting`, cuántos `steps` y cuánto `sprint` le quedan, cuánto tardaron los últimos ticks, `times`, y su media, `average`, en nanosegundos. `raids` tiene `raids`, cada una con su número `raid`, `started`, su `status`, que es `ongoing`, `victory`, `loss` o `stopped`, `ticks`, `omen`, cuántas de sus oleadas, `waves`, han salido, `spawned`, `pos`, los UUID de sus `heroes`, los handles de sus `raiders` y la vida de todos juntos, `health`. `battle` tiene, en un mundo con una pelea contra el dragón, `killed`, `previously_killed`, el UUID del `dragon`, dónde está su portal de salida, `portal`, la fase de su regreso, `stage`, de 0 a 4, cuántos `gateways` quedan por salir y los UUID de los `crystals` que lo traen de vuelta. `border` tiene `damage` por cada bloque más allá de `buffer`, `warning_distance` y `warning_time` en ticks. `spawn` tiene `pos`, `yaw` y `pitch`, o solo `height`, la Y donde lo pondría su generador, si no se le dio ninguno al mundo. `spawn` dice además con `first` si los jugadores llegan primero a este mundo. `chunks` tiene los chunks cargados, `loaded`, y los que se mantienen cargados, `forced`, empaquetados como `x & 0xFFFFFFFF | z << 32`. Devuelve `bad_argument` para otra parte.
+Lee una parte de un mundo cargado, contando lo que esta llamada y las anteriores le hicieron. `time` tiene `clock`, el reloj por el que se rige, si lo hay, `time`, los ticks de ese reloj, o 0 si no lo hay, `paused` si está parado, `rate`, lo rápido que va, `game_time`, `fixed` donde el día no avanza, y `bright` donde el cielo tiene tanta luz que nadie puede dormir. `weather` tiene `raining`, `thundering` y cuántos ticks duran aún el buen tiempo, `clear`, la lluvia, `rain`, y la tormenta, `thunder`. `rules` tiene las reglas de juego del servidor, con las de sí o no como byte. `settings` tiene `dimension_type`, `seed`, `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`, `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`, `flat`, `autosave`, `view_distance`, `simulation_distance`, `structures`, que es 1 donde se generan estructuras, y `weather`, que es 1 donde puede llover. `spawning` tiene `monsters` y `animals`, 1 si aparecen solos, y `limits` y `every`, cuántos puede haber por jugador y cada cuántos ticks salen más, para `monster`, `creature`, `ambient`, `axolotls`, `underground_water_creature`, `water_creature` y `water_ambient`, en ese orden. `ticks` tiene el `rate` de ticks del servidor, si está `frozen` o `sprinting`, cuántos `steps` y cuánto `sprint` le quedan, cuánto tardaron los últimos ticks, `times`, y su media, `average`, en nanosegundos. `raids` tiene `raids`, cada una con su número `raid`, `started`, su `status`, que es `ongoing`, `victory`, `loss` o `stopped`, `ticks`, `omen`, cuántas de sus oleadas, `waves`, han salido, `spawned`, `pos`, los UUID de sus `heroes`, los handles de sus `raiders` y la vida de todos juntos, `health`. `battle` tiene, en un mundo con una pelea contra el dragón, `killed`, `previously_killed`, el UUID del `dragon`, dónde está su portal de salida, `portal`, la fase de su regreso, `stage`, de 0 a 4, cuántos `gateways` quedan por salir y los UUID de los `crystals` que lo traen de vuelta. Los dos tienen `bar`, la barra de jefe en las pantallas de los jugadores: su `title`, su `color` y su `style`, un número cada uno, `flags`, 1 para oscurecer el cielo, 2 para la música y 4 para la niebla, sumados, `visible`, `progress` y los UUID de los `players` que la ven. `border` tiene `damage` por cada bloque más allá de `buffer`, `warning_distance` y `warning_time` en ticks. `spawn` tiene `pos`, `yaw` y `pitch`, o solo `height`, la Y donde lo pondría su generador, si no se le dio ninguno al mundo. `spawn` dice además con `first` si los jugadores llegan primero a este mundo. `chunks` tiene los chunks cargados, `loaded`, y los que se mantienen cargados, `forced`, empaquetados como `x & 0xFFFFFFFF | z << 32`. Devuelve `bad_argument` para otra parte.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 385 | 1.21 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 585 | 1.23 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -708,7 +708,7 @@ Cambia algo de un mundo cargado en la barrera del tick, tras una llamada correct
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 386 | 1.21 | server | `world_write` | `core` | independiente de la versión del protocolo |
+| 586 | 1.23 | server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
@@ -717,7 +717,7 @@ int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
-| `act` | `bytes` | Un compound NBT cuyo `act` dice qué. `rule` da a la regla de juego `rule` del servidor el valor `value`, 1 o 0 para las de sí o no. `time` pone el reloj del mundo en `time` ticks. `weather` cambia `raining`, `thundering` y cuántos ticks duran aún el buen tiempo, `clear`, la lluvia, `rain`, y la tormenta, `thunder`. `spawn` cambia el punto de aparición: `pos`, `yaw` y `pitch`. Los jugadores solo aparecen ahí en el mundo superior. Con `first` a 1, los jugadores llegan primero a ese mundo desde ahora. `border` cambia `damage`, `buffer`, `warning_distance` y `warning_time`. `clock` para el reloj del mundo, `paused`, o le da otro `rate`. `autosave` dice si el mundo se guarda solo. `distances` pone hasta dónde ven en él los jugadores, `view`, y hasta qué distancia de ellos avanza, `simulation`, de 2 a 32 chunks, o -1 para lo del servidor. `spawning` dice si aparecen solos `monsters` y `animals`, y da el `limit` y el `every` de una `category`, como `minecraft:monster`, o -1 para los del juego. `ticks` pone el `rate` de ticks del servidor, lo congela con `frozen`, y le hace dar `steps` mientras está congelado o un `sprint` de tantos ticks, 0 para parar cualquiera de los dos. `raid` pone el `omen` y las `waves` de la invasión con el número `raid`. `battle` pone `previously_killed`, hace volver al dragón con `respawn`, con los `crystals` de esos UUID o los que rodean su portal, lo lleva a una fase `stage`, de 0 a 4, o lo termina con -1, repone los cristales de las torres con `reset`, crea un `gateway`, en `pos` si está, y crea el `portal` de salida, abierto si es 1. `game_event` produce el evento de juego `event`, como `minecraft:step`, en los tres doubles de `at`, hecho por la entidad con el identificador `by` si lo lleva, para que lo oiga el sculk. `force` mantiene cargado el chunk `x`, `z` si `forced` es 1, y lo suelta si es 0. `ticket` lo hace para el plugin, con `held`, hasta que se suelte o el plugin se detenga. `load` carga el chunk `x`, `z` en ticks posteriores y lo suelta poco después: `chunk_loaded` dice cuándo está. `inhabited` cambia cuántos ticks, `ticks`, han estado cerca los jugadores. `resend` lo envía otra vez a los jugadores que lo tienen. `save` guarda los mundos. Lo que se omite en `weather` y `border` queda como está. |
+| `act` | `bytes` | Un compound NBT cuyo `act` dice qué. `rule` da a la regla de juego `rule` del servidor el valor `value`, 1 o 0 para las de sí o no. `time` pone el reloj del mundo en `time` ticks. `weather` cambia `raining`, `thundering` y cuántos ticks duran aún el buen tiempo, `clear`, la lluvia, `rain`, y la tormenta, `thunder`. `spawn` cambia el punto de aparición: `pos`, `yaw` y `pitch`. Los jugadores solo aparecen ahí en el mundo superior. Con `first` a 1, los jugadores llegan primero a ese mundo desde ahora. `border` cambia `damage`, `buffer`, `warning_distance` y `warning_time`. `clock` para el reloj del mundo, `paused`, o le da otro `rate`. `autosave` dice si el mundo se guarda solo. `distances` pone hasta dónde ven en él los jugadores, `view`, y hasta qué distancia de ellos avanza, `simulation`, de 2 a 32 chunks, o -1 para lo del servidor. `spawning` dice si aparecen solos `monsters` y `animals`, y da el `limit` y el `every` de una `category`, como `minecraft:monster`, o -1 para los del juego. `ticks` pone el `rate` de ticks del servidor, lo congela con `frozen`, y le hace dar `steps` mientras está congelado o un `sprint` de tantos ticks, 0 para parar cualquiera de los dos. `raid` pone el `omen` y las `waves` de la invasión con el número `raid`. `battle` pone `previously_killed`, hace volver al dragón con `respawn`, con los `crystals` de esos UUID o los que rodean su portal, lo lleva a una fase `stage`, de 0 a 4, o lo termina con -1, repone los cristales de las torres con `reset`, crea un `gateway`, en `pos` si está, y crea el `portal` de salida, abierto si es 1. `bar` cambia la barra de jefe de la invasión con el número `raid` o, sin él, la de la pelea contra el dragón: cualquiera de las cosas que tiene la barra, y a quién se muestra con `add` y `remove`, listas de UUID de jugadores. `game_event` produce el evento de juego `event`, como `minecraft:step`, en los tres doubles de `at`, hecho por la entidad con el identificador `by` si lo lleva, para que lo oiga el sculk. `force` mantiene cargado el chunk `x`, `z` si `forced` es 1, y lo suelta si es 0. `ticket` lo hace para el plugin, con `held`, hasta que se suelte o el plugin se detenga. `load` carga el chunk `x`, `z` en ticks posteriores y lo suelta poco después: `chunk_loaded` dice cuándo está. `inhabited` cambia cuántos ticks, `ticks`, han estado cerca los jugadores. `resend` lo envía otra vez a los jugadores que lo tienen. `save` guarda los mundos. Lo que se omite en `weather` y `border` queda como está. |
 
 Devuelve 0 si la operación se completa correctamente.
 
@@ -727,10 +727,10 @@ Lo que una feature, como un árbol, colocaría en un lugar, sin colocarlo. Sale 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 387 | 1.21 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 587 | 1.23 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
-int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint32_t is_placed, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parámetro | Tipo | Descripción |
@@ -738,8 +738,9 @@ int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos
 | `world` | [`handle:world`](README.md#handles) | El mundo. |
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | La posición. |
 | `feature` | `str` | El ID de la feature. |
+| `is_placed` | `bool` | Si es el ID de una feature colocada, que elige ella misma sus lugares alrededor de la posición. |
 
-Resultado: `bytes`. Un compound NBT: `placed`, 1 si se colocaría ahí, y `blocks`, la X, la Y, la Z y el estado de cada bloque, uno tras otro.
+Resultado: `bytes`. Un compound NBT: `placed`, 1 si se colocaría ahí, `blocks`, la X, la Y, la Z y el estado de cada bloque, uno tras otro, `data`, una lista de las entidades de bloque, cada una con `pos` y `data`, y `entities`, los datos de las entidades.
 
 ## chunk_look
 
@@ -747,7 +748,7 @@ Lee una parte de cómo está un chunk ahora mismo, sin cargarlo. `state` tiene `
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 388 | 1.21 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 588 | 1.23 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -768,7 +769,7 @@ Los bloques, los biomas o la luz de todo un chunk cargado en una sola llamada. D
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 389 | 1.21 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 589 | 1.23 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t layer, uint8_t* out_ptr, size_t out_cap);
@@ -789,7 +790,7 @@ Abre un mundo mientras la llamada espera, y lo crea si no hay ninguno con ese no
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 391 | 1.21 | server | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+| 591 | 1.23 | server | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
@@ -808,7 +809,7 @@ Cierra un mundo que abrió un plugin mientras la llamada espera. Después, su id
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 392 | 1.21 | server | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+| 592 | 1.23 | server | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
@@ -827,7 +828,7 @@ El siguiente chunk que espera a este plugin, de un mundo que abrió con `made`. 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 393 | 1.21 | region, global, server | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+| 593 | 1.23 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_terrain_next(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -841,7 +842,7 @@ Da a un chunk de `terrain_next` sus bloques y biomas, y deja que siga su generac
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 394 | 1.21 | region, global, server | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+| 594 | 1.23 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks_ptr, size_t blocks_len, const uint8_t* biomes_ptr, size_t biomes_len, uint32_t again);
@@ -862,7 +863,7 @@ Lo que da una tabla de botín, sacado de un azar del plugin, sin ponerlo en ning
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 395 | 1.21 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 595 | 1.23 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_loot_look(uint64_t ctx, uint64_t world, const uint8_t* roll_ptr, size_t roll_len, uint8_t* out_ptr, size_t out_cap);
@@ -881,7 +882,7 @@ Lee una plantilla de estructura como la tiene su archivo: una de los paquetes de
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 396 | 1.21 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 596 | 1.23 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_template_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -899,7 +900,7 @@ Lo que una plantilla de estructura colocaría en un lugar, sin colocarlo. Los ch
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 397 | 1.21 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 597 | 1.23 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_template_look(uint64_t ctx, uint64_t world, const uint8_t* template_ptr, size_t template_len, uint8_t* out_ptr, size_t out_cap);
@@ -918,7 +919,7 @@ Lee una parte de un mapa. `view` tiene el centro, `x` y `z`, `scale`, de 0 a 4, 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 398 | 1.21 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 598 | 1.23 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -937,7 +938,7 @@ Hace un mapa o cambia uno, al momento. Devuelve `not_found` para un mapa que no 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 399 | 1.21 | server | `world_write` | `core` | independiente de la versión del protocolo |
+| 599 | 1.23 | server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_len, uint8_t* out_ptr, size_t out_cap);
@@ -948,3 +949,45 @@ int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_l
 | `act` | `bytes` | Un compound NBT cuyo `act` dice qué. `make` hace un mapa de `world`, un identificador, alrededor de `x`, `z`, con su `scale`, `tracking` y `unlimited`, como los tiene `map_look`. `explore` crea uno que muestra los contornos del terreno, como un mapa de explorador, de `world` alrededor de `x`, `z` con `scale`. `set` da al `map` los de `x`, `z`, `scale`, `world`, `tracking`, `unlimited` y `locked` que estén. `draw` dice si el plugin dibuja el `map` él mismo, `drawn`. El servidor no envía a nadie un mapa así: `map_wanted` se lo pide al plugin, que lo muestra con `show_map` de `entity_act`. |
 
 Resultado: `bytes`. Un compound NBT con el número del `map`.
+
+## structure_look
+
+Lo que una estructura hecha en un lugar colocaría en un chunk, sin colocarlo. Es la estructura que la semilla del mundo da a ese lugar, en cualquier bioma. Si se pregunta por sus chunks uno tras otro dentro de un tick, es siempre la misma, y sus partes conservan la altura que les dio el primer chunk. Los chunks que no están cargados cuentan como aire. Devuelve `not_found` para una estructura que no existe, `bad_argument` para un lugar fuera del mundo, y `budget_exceeded` para un chunk con más bloques de los que caben. Solo pueden preguntarlo los plugins WebAssembly: uno nativo recibe `unsupported`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 624 | 1.23 | server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_structure_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* structure_ptr, size_t structure_len, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | La posición. La estructura empieza en el chunk de la posición. |
+| `structure` | `str` | El ID de la estructura. |
+| `chunk_x` | `i32` | La X del chunk. La respuesta tiene `box` para cualquier chunk, también para uno en el que no está la estructura. |
+| `chunk_z` | `i32` | La Z del chunk. |
+
+Resultado: `bytes`. Un compound NBT: `placed`, 1 si la estructura puede estar ahí, `box`, la esquina más baja y la más alta de toda ella, y lo que colocaría en el chunk: `blocks`, `data` y `entities` como los tiene `feature_look`.
+
+## data_upgrade
+
+Una pieza de un mundo que guardó una versión anterior de Minecraft, tal como la guarda esta. `kind` es `block_state`, `block_entity`, `entity`, `chunk`, `player` o `structure`, o bien `item_name` o `biome`, que tienen su ID en `id`. Un chunk puede llevar su dimensión como `dimension` en `__context`, donde la pone Minecraft. Una pieza igual de nueva vuelve como está. Devuelve `bad_argument` para una clase que no existe y para una pieza que Minecraft no puede actualizar. `item_upgrade` lo hace para una pila de objetos.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 625 | 1.23 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `kind` | `str` | Qué es. |
+| `data` | `bytes` | La pieza, un compound NBT con la forma que tenía en esa versión. |
+| `version` | `i32` | La versión de datos de esa versión, como 3700 para 1.20.4. |
+
+Resultado: `bytes`. La pieza, como compound NBT.

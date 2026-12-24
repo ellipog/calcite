@@ -15,7 +15,7 @@ Blocktillståndet på en position, från världen som den är medan anropet kör
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 58 | 1.0 | region, server | ingen | `core` | versionstålig |
+| 58 | 1.0 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -30,11 +30,11 @@ Resultat: `u32`. Blocktillståndets id vid körning.
 
 ## block_set
 
-Sätter blocktillståndet på en position, som vanillas `setBlock` gör med `flags`, när steget som gjorde anropet slutar, och bara om anropet lyckas: ett som returnerar ett fel, felar eller får slut på tid sätter ingenting. Ett stegs anrop sätter sina block i den ordning de gjordes, så varken anropet eller hanterarna efter det i steget läser tillbaka dem. Returnerar `out_of_region` för en annan värld eller en position utanför den anropande regionen, `bad_argument` för en position ovanför eller under världen, ett tillstånd som inte finns eller en okänd flagga, `not_found` där dess chunk inte är helt inläst, `budget_exceeded` över 32 768 block i ett anrop, inklusive dess tjänsters, och `wrong_phase` i ett anrop från `mob_ai`, `combat` eller `block_rules` eller en behörighetsleverantörs anrop. Där en annan plugins box nekar ändringen (`world_guards_set`) blir blocket som det är.
+Sätter blocktillståndet på en position, som vanillas `setBlock` gör med `flags`, när steget som gjorde anropet slutar, och bara om anropet lyckas: ett som returnerar ett fel, felar eller får slut på tid sätter ingenting. Ett stegs anrop sätter sina block i den ordning de gjordes, så varken anropet eller hanterarna efter det i steget läser tillbaka dem. Returnerar `out_of_region` för en annan värld eller en position utanför den anropande regionen, `bad_argument` för en position ovanför eller under världen, ett tillstånd som inte finns eller en okänd flagga, `not_found` där dess chunk inte är helt inläst, `budget_exceeded` över 32 768 block i ett anrop, inklusive dess tjänsters, eller 262 144 i omfånget `server`, och `wrong_phase` i ett anrop från `mob_ai`, `combat` eller `block_rules` eller en behörighetsleverantörs anrop. Där en annan plugins box nekar ändringen (`world_guards_set`) blir blocket som det är.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 59 | 1.0 | region, server | `world_write` | `core` | versionstålig |
+| 59 | 1.0 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_set(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
@@ -55,7 +55,7 @@ Varje blocktillstånd i en låda, i ett anrop, varje block som `block_get` läse
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 60 | 1.0 | region, server | ingen | `core` | versionstålig |
+| 60 | 1.0 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_blocks_read(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
@@ -74,7 +74,7 @@ Sätter varje blocktillstånd i en låda, i ett anrop, vart och ett som `block_s
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 61 | 1.0 | region, server | `world_write` | `core` | versionstålig |
+| 61 | 1.0 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_blocks_write(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t flags);
@@ -95,7 +95,7 @@ En blockentitets NBT, som `/data get block` visar den.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 62 | 1.0 | region, server | ingen | `core` | versionstålig |
+| 62 | 1.0 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_entity_nbt_read(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
@@ -114,7 +114,7 @@ Slår ihop NBT med en blockentitet, som `/data merge block` gör, och synkar den
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 63 | 1.0 | region, server | `world_write` | `core` | versionstålig |
+| 63 | 1.0 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_entity_nbt_merge(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* nbt_ptr, size_t nbt_len);
@@ -134,7 +134,7 @@ En hel chunksektions blocktillstånd och biomer.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 64 | 1.0 | region, server | ingen | `core` | versionstålig |
+| 64 | 1.0 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_chunk_section_read(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t section_y, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -155,7 +155,7 @@ Ersätter en hel chunksektions blocktillstånd och biomer, belyser den på nytt 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 65 | 1.0 | region, server | `world_write` | `core` | versionstålig |
+| 65 | 1.0 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_chunk_section_write(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t section_y, int32_t chunk_z, const uint8_t* section_ptr, size_t section_len, uint32_t flags);
@@ -178,7 +178,7 @@ Chunken på chunkkoordinater, för chunkdata och chunkuppgifter.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 66 | 1.0 | region, server | ingen | `core` | versionstålig |
+| 66 | 1.0 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_chunk_at(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint64_t* out);
@@ -198,7 +198,7 @@ En chunks okomprimerade Anvil-NBT i filformat, i en tillfällig buffert.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 67 | 1.0 | region, server | ingen | `core` | versionstålig |
+| 67 | 1.0 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_chunk_nbt_read(uint64_t ctx, uint64_t chunk, uint64_t* out);
@@ -216,7 +216,7 @@ Sätter den ej slumpade loot-tabellen och seeden för en inläst blockbehållare
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 165 | 1.0 | region, server | `world_write` | `core` | versionstålig |
+| 165 | 1.0 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* table_ptr, size_t table_len, int64_t seed);
@@ -237,7 +237,7 @@ Ställ ett block i kö för en senare tick. Prenumerera först på `player_mined
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 205 | 1.2 | region, server | `mine_as_player` | `core` | versionstålig |
+| 205 | 1.2 | region, server, live | `mine_as_player` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_try_break_as_player(uint64_t ctx, uint64_t player, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t expected, int64_t origin, int64_t* out);
@@ -259,7 +259,7 @@ Läser ett block i en publicerad världs färdiga chunk, även utanför den anro
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 224 | 1.5 | region, global, server | ingen | `core` | versionstålig |
+| 224 | 1.5 | region, global, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -274,11 +274,11 @@ Resultat: `u32`. Blocktillståndets id vid körning.
 
 ## blocks_transform
 
-Speglar en låda med blocktillstånd och vrider den sedan. Positioner och tillstånd följer vanillas strukturplacering. Egna tillstånd behåller sina id:n. Inga block läses eller skrivs. Bufferten bär ingen blockentitetsdata eller entiteter. Returnerar `wrong_phase` utan regionens aktiva register och `bad_argument` för en ogiltig låda, buffertlängd, tillstånds-id, spegling eller vridning.
+Spegla en låda med blocktillstånd och vrid den sedan. Positioner och tillstånd följer strukturplaceringen i vanilla. En plugins block vrids som deras definitioner säger, eller förblir som de är. Inga block läses eller skrivs. Bufferten innehåller varken blockentitetsdata eller entiteter. Returnerar `wrong_phase` utan regionens aktiva register och `bad_argument` för en ogiltig låda, buffertlängd, spegling eller rotation eller ett ogiltigt tillstånds-id.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 239 | 1.6 | region, server | ingen | `core` | versionstålig |
+| 239 | 1.6 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t mirror, uint32_t rotation, uint8_t* out_ptr, size_t out_cap);
@@ -299,7 +299,7 @@ Ställ 1 till 1024 distinkta block i kö i ordning efter en direkt brytning i ö
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 244 | 1.6 | region, server | `mine_as_player` | `core` | versionstålig |
+| 244 | 1.6 | region, server, live | `mine_as_player` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_break_blocks_as_player(uint64_t ctx, uint64_t player, uint64_t world, int64_t origin, const uint8_t* targets_ptr, size_t targets_len, int32_t reserve, int64_t* out);
@@ -321,7 +321,7 @@ Med start nästa tick, läs upp till 64 avgjorda resultat i ordning. Gå framåt
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 245 | 1.6 | region, global, server | `mine_as_player` | `core` | versionstålig |
+| 245 | 1.6 | region, global, server, live | `mine_as_player` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offset, uint8_t* out_ptr, size_t out_cap);
@@ -340,7 +340,7 @@ Köar ett naturligt tick för löv med persistent=false och avstånd 7. Samma ko
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 277 | 1.19 | region, server | `world_write` | `core` | versionstålig |
+| 277 | 1.19 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state);
@@ -360,7 +360,7 @@ Ett blocks biom, ljus, redstonesignaler och klimat, och om ett tillstånd skulle
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 382 | 1.21 | region, server | ingen | `core` | versionstålig |
+| 582 | 1.23 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -380,7 +380,7 @@ Gör något med ett block så som spelet gör det, när steget som gjorde anrope
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 383 | 1.21 | region, server | `world_write` | `core` | versionstålig |
+| 583 | 1.23 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
@@ -390,7 +390,7 @@ int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_pt
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Världen. |
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | Positionen, i den här regionen. |
-| `act` | `bytes` | En NBT-compound vars `act` säger vad. `break` slår sönder blocket med föremålet `tool`, som kan utelämnas, och lämnar kvar vätskan det höll: med det blocket släpper för verktyget om `drop` är 1, dess partiklar och ljud om `effect` är det, och dess erfarenhet om `experience` är det. `meal` använder benmjöl på sidan `face`: 0 ner, 1 upp, 2 norr, 3 söder, 4 väster, 5 öster. `tick`, `random_tick` och `fluid_tick` tickar det. `data` ger blockentiteten all data i `data` i stället för den den har. `event` visar nivåhändelsen `event` där, med `data` till den, eller med låten på skivan `record`. `biome` ger det biomet vars registerpost är `biome`. `work` får det att göra det som det är till för, efter `what`: `ring` ringer i en klocka på sidan `face`, `play` och `stop` startar och stoppar skivan i en jukebox, `eject` matar ut den, `bloom` får en sculkkatalysator att sprida `charge` sculk, högst 32000, från platsen `at`, en int-array med x, y och z, `shriek` får en sculkskrikare att varna spelaren `by`, och `wobble` får en dekorerad kruka att vicka som när något läggs i, eller med `face` 1 som när inget gör det. `by` är handtaget för en entitet och kan utelämnas för en klocka. `lid` håller locket på en kista, tunna eller shulkerlåda öppet om `open` är 1, som om en spelare till hade den öppen, och släpper det om det är 0. |
+| `act` | `bytes` | En NBT-compound vars `act` säger vad. `break` slår sönder blocket med föremålet `tool`, som kan utelämnas, och lämnar kvar vätskan det höll: med det blocket släpper för verktyget om `drop` är 1, dess partiklar och ljud om `effect` är det, och dess erfarenhet om `experience` är det. `meal` använder benmjöl på sidan `face`: 0 ner, 1 upp, 2 norr, 3 söder, 4 väster, 5 öster. `tick`, `random_tick` och `fluid_tick` tickar det. `data` ger blockentiteten all data i `data` i stället för den den har. `event` visar nivåhändelsen `event` där, med `data` till den, eller med låten på skivan `record`. `biome` ger det biomet vars registerpost är `biome`. `work` får det att göra det som det är till för, efter `what`: `ring` ringer i en klocka på sidan `face`, `play` och `stop` startar och stoppar skivan i en jukebox, `eject` matar ut den, `bloom` får en sculkkatalysator att sprida `charge` sculk, högst 32000, från platsen `at`, en int-array med x, y och z, `shriek` får en sculkskrikare att varna spelaren `by`, och `wobble` får en dekorerad kruka att vicka som när något läggs i, eller med `face` 1 som när inget gör det. `by` är handtaget för en entitet och kan utelämnas för en klocka. `lid` håller locket på en kista, tunna eller shulkerlåda öppet om `open` är 1, som om en spelare till hade den öppen, och släpper det om det är 0. `neighbor` låter det veta att blocket intill, som var i tillståndet `state`, har ändrats. `place` låter det göra det som det gör när det sätts i stället för tillståndet `state`. |
 
 Returnerar 0 vid framgång.
 
@@ -400,7 +400,7 @@ Vad ett block skulle släppa om det slogs sönder, utan att slå sönder det. De
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 384 | 1.21 | region, server | ingen | `core` | versionstålig |
+| 584 | 1.23 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
@@ -421,7 +421,7 @@ Konturen av ett blocktillstånd, så som en spelare som tittar på det ser den. 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 390 | 1.21 | server | ingen | `core` | versionstålig |
+| 590 | 1.23 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -434,3 +434,23 @@ int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_
 | `z` | `i32` | Blockets Z. |
 
 Resultat: `bytes`. Det lägsta och det högsta hörnet av var och en av dess lådor i blocket, sex little-endian `f64` vardera.
+
+## block_update
+
+Gör det som att sätta blocket som står där med `flags` skulle göra, utan att sätta det, när steget som gjorde anropet slutar: grannarna får veta om ändringen, spelare som har chunken får blocket, och utan `known_shape` tar blocken runt om sin form på nytt. Direkt efter att `block_set` satte blocket är det detta som får flaggorna, så det sätts en gång med alla, men blocket det ersätter gör inte det som det annars gör när det försvinner. Returnerar det som `block_set` gör.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 623 | 1.23 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Positionen, i den här regionen. |
+| `flags` | [`enum:BlockUpdate`](types.md#blockupdate) | Vad som görs. |
+
+Returnerar 0 vid framgång.

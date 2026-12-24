@@ -5,7 +5,7 @@ description: Como ler e alterar os inventários dos jogadores, criar itens perso
 
 # Inventários
 
-Um plugin obtém o inventário de um jogador com `player_inventory` e o lê e escreve um slot por vez. As pilhas de itens atravessam a ABI como NBT, do jeito que o vanilla as salva: um compound com `id`, `count` e `components` opcional. Um slot vazio corresponde a bytes vazios.
+Um plugin obtém o inventário de um jogador com `player_inventory` e o lê e escreve um slot por vez. As pilhas de itens atravessam a ABI como NBT, do jeito que o vanilla as salva: um compound com `id`, `count` e `components` opcional. Um slot vazio corresponde a bytes vazios. Uma [instância live](live-instance.md#menus) pode abrir menus cujos slots ela mesma mantém, também para clientes com um mod.
 
 ```calx
 import calcite.{AbiError, RegionCtx}

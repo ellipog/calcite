@@ -73,7 +73,7 @@ int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 318 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
+| 518 | 1.23 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_advancement_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -87,7 +87,7 @@ int32_t calcite_v1_advancement_list(uint64_t ctx, uint8_t* out_ptr, size_t out_c
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 319 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
+| 519 | 1.23 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_advancement_read(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -105,7 +105,7 @@ int32_t calcite_v1_advancement_read(uint64_t ctx, const uint8_t* id_ptr, size_t 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 340 | 1.21 | server | `world_write` | `core` | 不绑定协议版本 |
+| 540 | 1.23 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* recipe_ptr, size_t recipe_len);
@@ -124,7 +124,7 @@ int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 341 | 1.21 | server | `world_write` | `core` | 不绑定协议版本 |
+| 541 | 1.23 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_recipe_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -142,7 +142,7 @@ int32_t calcite_v1_recipe_remove(uint64_t ctx, const uint8_t* name_ptr, size_t n
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 342 | 1.21 | server | `world_write` | `core` | 不绑定协议版本 |
+| 542 | 1.23 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_recipe_reset(uint64_t ctx, uint32_t empty);
@@ -160,7 +160,7 @@ int32_t calcite_v1_recipe_reset(uint64_t ctx, uint32_t empty);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 343 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
+| 543 | 1.23 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_recipe_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -174,7 +174,7 @@ int32_t calcite_v1_recipe_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 344 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
+| 544 | 1.23 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_recipe_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -192,7 +192,7 @@ int32_t calcite_v1_recipe_read(uint64_t ctx, const uint8_t* name_ptr, size_t nam
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 345 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
+| 545 | 1.23 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, const uint8_t* items_ptr, size_t items_len, uint8_t* out_ptr, size_t out_cap);
@@ -212,7 +212,7 @@ int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, con
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 500 | 1.21 | server | `world_write` | `core` | 不绑定协议版本 |
+| 700 | 1.23 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
@@ -221,7 +221,7 @@ int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `name` | `str` | 混合方式的 ID，可使用任意命名空间。 |
-| `mix` | `bytes` | 一个 NBT 复合标签，包含放入瓶子槽位的 `input`、`ingredient`，以及可带任意组件的完整物品堆叠 `result`。前两项是 `recipe_add` 所接受的原料，或者是 `calcite:asks`，此时会通过 `brew_mix` 事件逐个询问物品堆叠。 |
+| `mix` | `bytes` | 一个 NBT 复合标签，包含放入瓶子槽位的 `input`、`ingredient`，以及可带任意组件的完整物品堆叠 `result`。前两项是 `recipe_add` 所接受的原料，或者是 `calcite:asks`，此时会通过 `brew_mix` 事件逐个询问物品堆叠。槽位按物品而不是按堆叠决定能否放入，因此使用 `calcite:asks` 时，请在 `input_items` 和 `ingredient_items` 中写明是哪些物品，两者也都是原料。缺少第二项时，除非有其他配方接受该原料的物品，否则这种混合方式永远不会酿造。 |
 
 成功时返回 0。
 
@@ -231,7 +231,7 @@ int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t na
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 501 | 1.21 | server | `world_write` | `core` | 不绑定协议版本 |
+| 701 | 1.23 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_brew_mix_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -249,7 +249,7 @@ int32_t calcite_v1_brew_mix_remove(uint64_t ctx, const uint8_t* name_ptr, size_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 502 | 1.21 | server | `world_write` | `core` | 不绑定协议版本 |
+| 702 | 1.23 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_brew_mix_reset(uint64_t ctx);

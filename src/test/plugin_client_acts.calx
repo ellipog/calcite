@@ -1,8 +1,7 @@
 /// Checks the acts of `entity_act` that only show in the player's client (CAL-2839), on a live server,
 /// natively and on Wasmtime: a message said as somebody's own, a message taken away again, a dialog
 /// opened and closed, and the links of the pause menu. It reads what the client got, and what's refused.
-/// And that a plugin hears `custom_click` with what the client sent, whatever that is. And what hurt the
-/// player lately: a hurt that starts a fight, their hurts forgotten, and others put in their place.
+/// And that a plugin hears `custom_click` with what the client sent, whatever that is.
 module test.plugin_client_acts
 
 import nbt.snbt.{parse as parse_snbt}
@@ -11,7 +10,7 @@ import plugin.loader.{Notice}
 import protocol.chat.{ClientboundDeleteChat, ClientboundDisguisedChat, ServerboundChatCommand}
 import protocol.common.{ClickPayload, ClientboundServerLinks, ClientboundShowDialog, LinkKind, ServerboundCustomClickAction}
 import protocol.ids.{packet_names}
-import protocol.play.{ClientboundSystemChat}
+import protocol.play.{ClientboundSetSimulationDistance, ClientboundSystemChat}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader}
 import resources.identifier.{Identifier}
@@ -26,9 +25,9 @@ const ACTS: str = #"
 import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx, ServerCtx}
 import calcite.attrs.{command, on, plugin}
 import calcite.kit.{Event, Greedy, Source, Text, to_bytes}
-import std.nbt.{Tag, decode_any, parse_snbt}
+import std.nbt.{Tag, parse_snbt}
 
-@plugin(id: "acts", api: "1.21")
+@plugin(id: "acts", api: "1.23")
 pub struct Acts {
     act: Act
     clicked: Clicked
@@ -65,21 +64,17 @@ pub fn act(ctx: ServerCtx, src: Source, what: String, with: Greedy) -> Text ! Te
     let ok(tag) = parse_snbt(with.text) else fail Text.plain("that isn't SNBT.")
     let Tag.Compound(given) = tag else fail Text.plain("that isn't a compound.")
     return match ctx.entity_act(try ctx.player_entity(me), what, to_bytes(filled(given))) {
-        ok(said) => {
-            var at: usize = 0
-            // A look's answer. An act's, which may still have to wait, isn't told.
-            Text.plain(if what.starts_with("get_") { "done. {decode_any(said, mut at)!.to_snbt()}" } else { "done." })
-        },
+        ok(_) => Text.plain("done."),
         err(e) => Text.plain("refused {e.name()}."),
     }
 }
 "#
 
-const SEEN: [str; 8] = ["disguised_chat", "delete_chat", "show_dialog", "clear_dialog", "server_links", "system_chat", "player_combat_enter", "player_combat_end"]
+const SEEN: [str; 7] = ["disguised_chat", "delete_chat", "show_dialog", "clear_dialog", "server_links", "set_simulation_distance", "system_chat"]
 
 /// What the client of the player at `at` gets from the act `what`: the packets of `SEEN` in order, the
 /// answer to the command among them. A native plugin's act is done as its call ends.
-fn acted(rig: mut Rig, at: usize, what: String) -> List<(String, List<u8>)> {
+fn acted(rig: mut Rig, at: usize, what: str) -> List<(String, List<u8>)> {
     let names = packet_names(State.Play, Bound.Clientbound)
     rig.clients[at].play_bytes = some([])
     rig.send(at, packet(ServerboundChatCommand { command: "acts:act {what}" }, State.Play))
@@ -112,7 +107,7 @@ fn answer(got: List<(String, List<u8>)>) -> String {
 }
 
 /// The one packet the act sent beside its answer.
-fn shown(rig: mut Rig, at: usize, what: String, name: str) -> Reader {
+fn shown(rig: mut Rig, at: usize, what: str, name: str) -> Reader {
     let got = acted(mut rig, at, what)
     assert(answer(got).contains("done."), "{what}: {answer(got)}")
     let others = got.filter(|p| p.0 != "system_chat")
@@ -121,17 +116,10 @@ fn shown(rig: mut Rig, at: usize, what: String, name: str) -> Reader {
 }
 
 /// Nothing's sent, and a plugin on Wasmtime is told why. A native one's act waits for its call to end.
-fn refused(rig: mut Rig, at: usize, what: String, runtime: String) {
+fn refused(rig: mut Rig, at: usize, what: str, runtime: String) {
     let got = acted(mut rig, at, what)
     let told = if runtime == "wasm" { "refused bad_argument." } else { "done." }
     assert(got.len() == 1 and answer(got).contains(told), "{what}: {got.map(|p| p.0.copy())} {answer(got)}")
-}
-
-/// What `get_combat` says of the player, which only a plugin on Wasmtime can ask in a call.
-fn has_hurts(rig: mut Rig, at: usize, runtime: String, wanted: List<str>) {
-    if runtime != "wasm" { return }
-    let told = answer(acted(mut rig, at, "get_combat \{\}")).replace("\\", "")
-    for part in wanted { assert(told.contains(part), "no {part} in {told}") }
 }
 
 /// What the plugin logs of a click the client sends.
@@ -200,9 +188,18 @@ fn exercise(dir: String, runtime: String) {
     refused(mut rig, steve, "show_links \{links:[\{name:'Wiki'\}]\}", runtime)
     refused(mut rig, steve, "show_links \{\}", runtime)
 
+    // How far from them the world ticks: told once, kept within what the game takes, and the server's again.
+    var told_far: List<i32> = []
+    for what in ["simulation_distance \{chunks:4\}", "simulation_distance \{chunks:99\}", "simulation_distance \{\}"] {
+        r = shown(mut rig, steve, what, "set_simulation_distance")
+        told_far.push(ClientboundSetSimulationDistance.read(mut r)!.simulation_distance)
+    }
+    assert(told_far[0] == 4 and told_far[1] == 32 and told_far[2] != 32, "how far: {told_far}")
+
     // A click with an ID of a plugin's, with whatever the client says it carries.
     for (id, payload, heard) in [
-        ("acts:buy", "\{item:\"axe\",count:3\}", "acts:buy \{item:\"axe\",count:3\}"),
+        // The server keeps a compound in the order of Java's hash map.
+        ("acts:buy", "\{item:\"axe\",count:3\}", "acts:buy \{count:3,item:\"axe\"\}"),
         ("made:up", "\"only words\"", "made:up \"only words\""),
         ("acts:list", "[1,2,3]", "acts:list [1,2,3]"),
     ] {
@@ -213,20 +210,6 @@ fn exercise(dir: String, runtime: String) {
     assert(bare.len() == 1 and bare[0] == "click of Steve: acts:bare nothing", "without anything: {bare}")
     // Those of virtual dialogs are the server's.
     assert(clicked(mut rig, steve, "calcite:dialog/1/2/3", some(parse_snbt("\{\}")!)).is_empty(), "the server's own")
-
-    // A cow hurt them, by a plugin's word.
-    has_hurts(mut rig, steve, runtime, ["entries:[]", "fighting:0b", "hurt:0b", "death.attack.generic"])
-    rig.console("execute at Steve run summon cow ~2 ~ ~ \{UUID:[I;1,2,3,4],NoAI:1b,Invulnerable:1b\}")
-    let hurt = "\{type:'minecraft:mob_attack',by:[I;1,2,3,4],direct:[I;1,2,3,4],amount:3f,from:'vines',distance:2f\}"
-    _ = shown(mut rig, steve, "combat \{add:{hurt}\}", "player_combat_enter")
-    has_hurts(mut rig, steve, runtime, ["by:[I;1,2,3,4]", "direct:[I;1,2,3,4]", "amount:3f", "distance:2f", "from:\"vines\"", "type:\"minecraft:mob_attack\"", "fighting:1b", "hurt:1b", "death.attack.mob", "entity.minecraft.cow"])
-    _ = shown(mut rig, steve, "combat \{reset:1b\}", "player_combat_end")
-    has_hurts(mut rig, steve, runtime, ["entries:[]", "fighting:0b", "hurt:0b", "death.attack.generic"])
-    // Others in their place don't start one.
-    let quiet = acted(mut rig, steve, "combat \{entries:[{hurt},\{type:'minecraft:fall',amount:9f,distance:9f\}]\}")
-    assert(quiet.len() == 1 and answer(quiet).contains("done."), "others in their place: {quiet.map(|p| p.0.copy())}")
-    has_hurts(mut rig, steve, runtime, ["type:\"minecraft:fall\"", "fall:0", "fighting:0b", "death.fell"])
-    refused(mut rig, steve, "combat \{add:3\}", runtime)
     stopped(mut rig)
     println(runtime)
 }
@@ -244,7 +227,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), plugins.copy())!
         } else {
-            assert(build_plugin(dir.copy(), "acts", String(ACTS), "\"commands\", \"whole_world\", \"world_write\"", runtime == "wasm", "1.21"), "building acts needs calx")
+            assert(build_plugin(dir.copy(), "acts", String(ACTS), "\"commands\", \"events\", \"whole_world\", \"world_write\"", runtime == "wasm", "1.23"), "building acts needs calx")
         }
         if let root = variable(publish) {
             make_dir_all(root.copy())!

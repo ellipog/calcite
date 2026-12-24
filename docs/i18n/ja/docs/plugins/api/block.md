@@ -15,7 +15,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 58 | 1.0 | region, server | なし | `core` | プロトコルバージョンに非依存 |
+| 58 | 1.0 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -30,11 +30,11 @@ int32_t calcite_v1_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_pt
 
 ## block_set
 
-バニラの `setBlock` と同様に `flags` を使って位置のブロック状態を設定します。呼び出したステップの終わりに、呼び出しが成功した場合だけ反映されます。エラー、障害、時間切れでは何も設定しません。同じステップでは呼び出し順に書き込むため、呼び出し元も後続のハンドラーも変更を読み出せません。他ワールドやリージョン外は `out_of_region`、ワールドの上下範囲外や不正な状態、未知のフラグは `bad_argument`、完全にロードされていないチャンクは `not_found`。サービスを含む一度の呼び出しで 32,768 ブロックを超えると `budget_exceeded`、`mob_ai`、`combat`、`block_rules`、権限プロバイダーの呼び出し中は `wrong_phase` です。ほかのプラグインの範囲（`world_guards_set`）が変更を拒否する場所では、ブロックはそのままです。
+バニラの `setBlock` と同様に `flags` を使って位置のブロック状態を設定します。呼び出したステップの終わりに、呼び出しが成功した場合だけ反映されます。エラー、障害、時間切れでは何も設定しません。同じステップでは呼び出し順に書き込むため、呼び出し元も後続のハンドラーも変更を読み出せません。他ワールドやリージョン外は `out_of_region`、ワールドの上下範囲外や不正な状態、未知のフラグは `bad_argument`、完全にロードされていないチャンクは `not_found`。サービスを含む一度の呼び出しで 32,768 ブロックを超えると `budget_exceeded`（`server` スコープでは 262,144 ブロック）、`mob_ai`、`combat`、`block_rules`、権限プロバイダーの呼び出し中は `wrong_phase` です。ほかのプラグインの範囲（`world_guards_set`）が変更を拒否する場所では、ブロックはそのままです。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 59 | 1.0 | region, server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 59 | 1.0 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_block_set(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
@@ -55,7 +55,7 @@ int32_t calcite_v1_block_set(uint64_t ctx, uint64_t world, const uint8_t* pos_pt
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 60 | 1.0 | region, server | なし | `core` | プロトコルバージョンに非依存 |
+| 60 | 1.0 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_blocks_read(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
@@ -74,7 +74,7 @@ int32_t calcite_v1_blocks_read(uint64_t ctx, uint64_t world, const uint8_t* box_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 61 | 1.0 | region, server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 61 | 1.0 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_blocks_write(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t flags);
@@ -95,7 +95,7 @@ int32_t calcite_v1_blocks_write(uint64_t ctx, uint64_t world, const uint8_t* box
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 62 | 1.0 | region, server | なし | `core` | プロトコルバージョンに非依存 |
+| 62 | 1.0 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_block_entity_nbt_read(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
@@ -114,7 +114,7 @@ int32_t calcite_v1_block_entity_nbt_read(uint64_t ctx, uint64_t world, const uin
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 63 | 1.0 | region, server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 63 | 1.0 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_block_entity_nbt_merge(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* nbt_ptr, size_t nbt_len);
@@ -134,7 +134,7 @@ int32_t calcite_v1_block_entity_nbt_merge(uint64_t ctx, uint64_t world, const ui
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 64 | 1.0 | region, server | なし | `core` | プロトコルバージョンに非依存 |
+| 64 | 1.0 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_chunk_section_read(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t section_y, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -155,7 +155,7 @@ int32_t calcite_v1_chunk_section_read(uint64_t ctx, uint64_t world, int32_t chun
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 65 | 1.0 | region, server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 65 | 1.0 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_chunk_section_write(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t section_y, int32_t chunk_z, const uint8_t* section_ptr, size_t section_len, uint32_t flags);
@@ -178,7 +178,7 @@ int32_t calcite_v1_chunk_section_write(uint64_t ctx, uint64_t world, int32_t chu
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 66 | 1.0 | region, server | なし | `core` | プロトコルバージョンに非依存 |
+| 66 | 1.0 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_chunk_at(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint64_t* out);
@@ -198,7 +198,7 @@ int32_t calcite_v1_chunk_at(uint64_t ctx, uint64_t world, int32_t chunk_x, int32
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 67 | 1.0 | region, server | なし | `core` | プロトコルバージョンに非依存 |
+| 67 | 1.0 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_chunk_nbt_read(uint64_t ctx, uint64_t chunk, uint64_t* out);
@@ -216,7 +216,7 @@ int32_t calcite_v1_chunk_nbt_read(uint64_t ctx, uint64_t chunk, uint64_t* out);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 165 | 1.0 | region, server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 165 | 1.0 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* table_ptr, size_t table_len, int64_t seed);
@@ -237,7 +237,7 @@ int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const 
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 205 | 1.2 | region, server | `mine_as_player` | `core` | プロトコルバージョンに非依存 |
+| 205 | 1.2 | region, server, live | `mine_as_player` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_try_break_as_player(uint64_t ctx, uint64_t player, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t expected, int64_t origin, int64_t* out);
@@ -259,7 +259,7 @@ int32_t calcite_v1_try_break_as_player(uint64_t ctx, uint64_t player, uint64_t w
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 224 | 1.5 | region, global, server | なし | `core` | プロトコルバージョンに非依存 |
+| 224 | 1.5 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -274,11 +274,11 @@ int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t
 
 ## blocks_transform
 
-直方体の範囲のブロック状態を反転してから回転します。位置と状態にはバニラの構造物配置と同じ規則を使います。カスタム状態の ID は変わりません。ワールドのブロックの読み書きは行いません。バッファにはブロックエンティティのデータもエンティティも含まれません。リージョンの有効なレジストリを利用できない場合は `wrong_phase`、範囲、バッファ長、状態 ID、反転または回転が不正な場合は `bad_argument` を返します。
+ブロック状態の直方体を反転し、次に回転します。位置と状態はバニラの構造物の配置に従います。プラグインのブロックは定義のとおりに回転するか、そのままです。ブロックの読み書きは行いません。バッファーにはブロックエンティティのデータもエンティティも含みません。リージョンの有効なレジストリがなければ `wrong_phase` を、直方体、バッファーの長さ、状態 ID、反転、回転が無効なら `bad_argument` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 239 | 1.6 | region, server | なし | `core` | プロトコルバージョンに非依存 |
+| 239 | 1.6 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t mirror, uint32_t rotation, uint8_t* out_ptr, size_t out_cap);
@@ -299,7 +299,7 @@ int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 244 | 1.6 | region, server | `mine_as_player` | `core` | プロトコルバージョンに非依存 |
+| 244 | 1.6 | region, server, live | `mine_as_player` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_break_blocks_as_player(uint64_t ctx, uint64_t player, uint64_t world, int64_t origin, const uint8_t* targets_ptr, size_t targets_len, int32_t reserve, int64_t* out);
@@ -321,7 +321,7 @@ int32_t calcite_v1_break_blocks_as_player(uint64_t ctx, uint64_t player, uint64_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 245 | 1.6 | region, global, server | `mine_as_player` | `core` | プロトコルバージョンに非依存 |
+| 245 | 1.6 | region, global, server, live | `mine_as_player` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offset, uint8_t* out_ptr, size_t out_cap);
@@ -340,7 +340,7 @@ int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offs
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 277 | 1.19 | region, server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 277 | 1.19 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state);
@@ -360,7 +360,7 @@ int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 382 | 1.21 | region, server | なし | `core` | プロトコルバージョンに非依存 |
+| 582 | 1.23 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -380,7 +380,7 @@ int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_p
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 383 | 1.21 | region, server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 583 | 1.23 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
@@ -390,7 +390,7 @@ int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_pt
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | ワールド。 |
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | このリージョン内の位置。 |
-| `act` | `bytes` | `act` で内容を示す NBT compound。`break` はアイテム `tool`（省略可）でブロックを壊し、含んでいた液体を残します。`drop` が 1 ならその道具でのドロップ、`effect` が 1 ならパーティクルと音、`experience` が 1 なら経験値が出ます。`meal` は面 `face` に骨粉を使います。0 は下、1 は上、2 は北、3 は南、4 は西、5 は東です。`tick`、`random_tick`、`fluid_tick` はティックを行います。`data` はブロックエンティティのデータをすべて `data` に置き換えます。`event` はその場所でレベルイベント `event` を `data`、または音楽ディスク `record` の曲とともに表示します。`biome` はそのブロックを、レジストリのエントリが `biome` のバイオームにします。`work` は `what` に応じて、そのブロックの本来の動作をさせます。`ring` は鐘を側面 `face` から鳴らし、`play` と `stop` はジュークボックスのレコードを再生、停止し、`eject` はそれを取り出します。`bloom` はスカルクカタリストに、x、y、z の int 配列 `at` の場所から `charge`（最大 32000）のスカルクを広げさせます。`shriek` はスカルクシュリーカーにプレイヤー `by` へ警告させ、`wobble` は飾り壺を物が入ったときのように、`face` が 1 なら入らなかったときのように揺らします。`by` はエンティティのハンドルで、鐘では省略できます。`lid` は `open` が 1 なら、もう 1 人のプレイヤーが開いているかのようにチェスト、樽、シュルカーボックスのふたを開けたままにし、0 なら離します。 |
+| `act` | `bytes` | `act` で内容を示す NBT compound。`break` はアイテム `tool`（省略可）でブロックを壊し、含んでいた液体を残します。`drop` が 1 ならその道具でのドロップ、`effect` が 1 ならパーティクルと音、`experience` が 1 なら経験値が出ます。`meal` は面 `face` に骨粉を使います。0 は下、1 は上、2 は北、3 は南、4 は西、5 は東です。`tick`、`random_tick`、`fluid_tick` はティックを行います。`data` はブロックエンティティのデータをすべて `data` に置き換えます。`event` はその場所でレベルイベント `event` を `data`、または音楽ディスク `record` の曲とともに表示します。`biome` はそのブロックを、レジストリのエントリが `biome` のバイオームにします。`work` は `what` に応じて、そのブロックの本来の動作をさせます。`ring` は鐘を側面 `face` から鳴らし、`play` と `stop` はジュークボックスのレコードを再生、停止し、`eject` はそれを取り出します。`bloom` はスカルクカタリストに、x、y、z の int 配列 `at` の場所から `charge`（最大 32000）のスカルクを広げさせます。`shriek` はスカルクシュリーカーにプレイヤー `by` へ警告させ、`wobble` は飾り壺を物が入ったときのように、`face` が 1 なら入らなかったときのように揺らします。`by` はエンティティのハンドルで、鐘では省略できます。`lid` は `open` が 1 なら、もう 1 人のプレイヤーが開いているかのようにチェスト、樽、シュルカーボックスのふたを開けたままにし、0 なら離します。`neighbor` は、状態 `state` だった隣のブロックが変わったことをそのブロックに知らせます。`place` は、状態 `state` の代わりに置かれたときの動作をさせます。 |
 
 成功時は 0 を返します。
 
@@ -400,7 +400,7 @@ int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_pt
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 384 | 1.21 | region, server | なし | `core` | プロトコルバージョンに非依存 |
+| 584 | 1.23 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
@@ -421,7 +421,7 @@ int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 390 | 1.21 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 590 | 1.23 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -434,3 +434,23 @@ int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_
 | `z` | `i32` | ブロックの Z。 |
 
 結果: `bytes`. ブロック内のそれぞれの箱の、最も低い角と最も高い角。箱ごとにリトルエンディアンの `f64` が 6 つです。
+
+## block_update
+
+そこにあるブロックを `flags` で設定したときに起こることを、設定せずに行います。呼び出したステップが終わるときに行われ、隣のブロックは変更を知らされ、チャンクを持つプレイヤーにはブロックが送られ、`known_shape` がなければ周りのブロックは形を合わせ直します。`block_set` がそのブロックを設定した直後なら、代わりにその設定がフラグを引き継ぎ、すべてのフラグで一度だけ設定されます。ただし、置き換えられたブロックがなくなるときの動作は行われません。`block_set` と同じ値を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 623 | 1.23 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | このリージョン内の位置。 |
+| `flags` | [`enum:BlockUpdate`](types.md#blockupdate) | 何を行うか。 |
+
+成功時は 0 を返します。

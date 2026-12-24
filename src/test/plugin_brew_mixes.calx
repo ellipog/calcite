@@ -1,9 +1,10 @@
 /// Plugins' mixes for brewing stands (CAL-2835) on a live server, natively and on Wasmtime: one by its
 /// items, one by whole stacks, one that comes before a recipe of the game's, one that comes before an
-/// older mix, and two the plugin is asked about stack by stack, which let nothing more into the stand. A
-/// mix taken away brews nothing, and it can be read and taken away as a recipe.
+/// older mix, and three the plugin is asked about stack by stack, which let only the items they say into
+/// the stand. A mix taken away brews nothing, and it can be read and taken away as a recipe.
 module test.plugin_brew_mixes
 
+import pack.repository.{Setup}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
@@ -14,8 +15,11 @@ import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
 import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server, stopped}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+import world.modes.{Difficulty, GameType}
 
 const MIXER: str = #"
 import calcite.{AbiError, LOG_LEVEL_INFO, ServerCtx}
@@ -23,7 +27,7 @@ import calcite.attrs.{command, on, plugin}
 import calcite.kit.{Event, Greedy, Text, from_bytes, to_bytes}
 import std.nbt.{Tag, parse_snbt}
 
-@plugin(id: "mixer", api: "1.21")
+@plugin(id: "mixer", api: "1.23")
 pub struct Mixer {
     mix: Mix
     unmix: Unmix
@@ -79,9 +83,9 @@ pub fn asked(ctx: ServerCtx, e: Event) ! AbiError {
         id = there.copy()
     }
     let Tag.Byte(ingredient) = e.fields["ingredient"] else fail AbiError { code: -1 }
-    assert((name == "mixer:asked" or name == "mixer:all") and e.fields["takes"] == Tag.Byte(0))
+    assert((name == "mixer:asked" or name == "mixer:all" or name == "mixer:shut") and e.fields["takes"] == Tag.Byte(0))
     try ctx.log(LOG_LEVEL_INFO, "asked {ingredient} {id}")
-    if name == "mixer:all" or id == (if ingredient != 0 { "minecraft:sugar" } else { "minecraft:honey_bottle" }) {
+    if name != "mixer:asked" or id == (if ingredient != 0 { "minecraft:sugar" } else { "minecraft:honey_bottle" }) {
         try ctx.event_set_field("takes", to_bytes(Tag.Byte(1)))
     }
 }
@@ -103,8 +107,14 @@ fn started(dir: String, wasm: bool) -> Rig {
         if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
     }
     let net = Net.new()!
-    let (v, ready) = load_vanilla_data_for(host)
+    let (loaded, ready) = load_vanilla_data_for(host)
+    var v = loaded
+    // The packs that `/reload` finds again.
+    let config = DataPacks { enabled: ["vanilla"], disabled: [] }
+    v.world.packs_setup = some(Setup { datapacks: join(dir.copy(), "datapacks"), make: true, safe: false, init: true, features: VANILLA_FEATURES, config: config.copy(), plugins: [] })
+    v.world.allow = some(AllowList.nothing())
     var server = open_server(v, net, RsaKey.generate(1024), join(dir, "world"), true)
+    server.set_level(some(LevelData.new_world(String("world"), GameType.Survival, Difficulty.Normal, false, config, VANILLA_FEATURES)), String("world"), String("calcite"))
     server.install_plugins(ready)
     let port = server.listen("127.0.0.1", 0)!
     return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
@@ -156,7 +166,9 @@ fn exercise(dir: String, runtime: String) {
     replies(mut rig, "mix mixer:plain \{input:'minecraft:glass_bottle',ingredient:['minecraft:stick','minecraft:bone'],result:\{id:'minecraft:diamond',count:2,components:\{'minecraft:custom_data':\{made:1b\}\}\}\}", "added mixer:plain")
     replies(mut rig, "mix mixer:exact \{input:\{'calcite:exact':[\{id:'minecraft:potion',count:1,components:\{'minecraft:custom_name':'Mine'\}\}]\},ingredient:'minecraft:stick',result:\{id:'minecraft:emerald',count:1\}\}", "added mixer:exact")
     replies(mut rig, "mix mixer:first \{input:'minecraft:potion',ingredient:'minecraft:nether_wart',result:\{id:'minecraft:apple',count:1\}\}", "added mixer:first")
-    replies(mut rig, "mix mixer:asked \{input:'calcite:asks',ingredient:'calcite:asks',result:\{id:'minecraft:cookie',count:3\}\}", "added mixer:asked")
+    replies(mut rig, "mix mixer:asked \{input:'calcite:asks',ingredient:'calcite:asks',ingredient_items:['minecraft:sugar','minecraft:feather'],result:\{id:'minecraft:cookie',count:3\}\}", "added mixer:asked")
+    replies(mut rig, "mix mixer:shut \{input:'minecraft:bowl',ingredient:'calcite:asks',result:\{id:'minecraft:cake',count:1\}\}", "added mixer:shut")
+    replies(mut rig, "mix mixer:named \{input:\{'calcite:exact':[\{id:'minecraft:paper',count:1,components:\{'minecraft:custom_name':'Mine'\}\}]\},ingredient:'minecraft:flint',result:\{id:'minecraft:cake',count:1\}\}", "added mixer:named")
     replies(mut rig, "mix mixer:plain \{input:'minecraft:stone',ingredient:'minecraft:stone',result:\{id:'minecraft:stone',count:1\}\}", "refused")
     replies(mut rig, "mix mixer:older \{input:'minecraft:honey_bottle',ingredient:'minecraft:flint',result:\{id:'minecraft:stone',count:1\}\}", "added mixer:older")
     replies(mut rig, "mix mixer:newer \{input:'minecraft:honey_bottle',ingredient:'minecraft:flint',result:\{id:'minecraft:dirt',count:1\}\}", "added mixer:newer")
@@ -167,6 +179,7 @@ fn exercise(dir: String, runtime: String) {
     // Its ID is among the recipes'.
     replies(mut rig, "showrecipe mixer:plain", "minecraft:brewing")
     replies(mut rig, "showrecipe mixer:asked", "calcite:asks")
+    replies(mut rig, "showrecipe mixer:asked", "minecraft:feather")
     replies(mut rig, "addrecipe mixer:plain \{type:'minecraft:stonecutting',ingredient:'minecraft:stone',result:\{id:'minecraft:dirt',count:1\}\}", "refused")
     replies(mut rig, "mix minecraft:stick \{input:'minecraft:glass_bottle',ingredient:'minecraft:stick',result:\{id:'minecraft:dirt',count:1\}\}", "refused")
     stand(mut rig, 2, "\{Slot:0b,id:'minecraft:glass_bottle',count:1\},\{Slot:1b,{WATER}\},\{Slot:2b,id:'minecraft:potion',count:1,components:\{'minecraft:custom_name':'Mine'\}\}", "id:'minecraft:stick',count:3")
@@ -178,6 +191,12 @@ fn exercise(dir: String, runtime: String) {
     // It lets nothing in that no other takes.
     rig.console("setblock 15 -60 0 minecraft:brewing_stand")
     rig.console("setblock 14 -60 0 minecraft:hopper[facing=east]\{Items:[\{Slot:0b,id:'minecraft:dirt',count:1\},\{Slot:1b,id:'minecraft:honey_bottle',count:1\}]\}")
+    // Slots go by the item, whether a mix takes that stack or its plugin says it doesn't.
+    rig.console("setblock 11 -60 4 minecraft:brewing_stand")
+    rig.console("setblock 10 -60 4 minecraft:hopper[facing=east]\{Items:[\{Slot:0b,id:'minecraft:paper',count:1\}]\}")
+    rig.console("setblock 11 -59 4 minecraft:hopper[facing=down]\{Items:[\{Slot:0b,id:'minecraft:cookie',count:1\},\{Slot:1b,id:'minecraft:feather',count:1\}]\}")
+    // No slot lets the ingredient of this one in, so it doesn't brew even where that's there already.
+    stand(mut rig, 0, "\{Slot:0b,id:'minecraft:bowl',count:1\}", "id:'minecraft:cookie',count:1")
     // Nothing takes these.
     stand(mut rig, 8, "\{Slot:0b,{WATER}\}", "id:'minecraft:stick',count:1")
     rig.tick_n(395)
@@ -195,8 +214,12 @@ fn exercise(dir: String, runtime: String) {
     for slot in 0..3 { expect(mut rig, 12, slot, "minecraft:coal") }
     expect(mut rig, 14, 0, "minecraft:dirt")
     expect(mut rig, 15, 0, "minecraft:honey_bottle")
+    expect(mut rig, 0, 0, "minecraft:bowl")
+    replies(mut rig, "execute if items block 11 -60 4 container.0 minecraft:paper", "Test passed")
+    replies(mut rig, "execute if items block 11 -60 4 container.3 minecraft:feather", "Test passed")
+    replies(mut rig, "execute if items block 11 -59 4 container.0 minecraft:cookie", "Test passed")
     let times = asked(mut rig)
-    check(times > 0 and times < 200, "the plugin was asked {times} times")
+    check(times > 0 and times < 400, "the plugin was asked {times} times")
 
     replies(mut rig, "unrecipe mixer:first", "took mixer:first")
     replies(mut rig, "showrecipe mixer:first", "none")
@@ -234,7 +257,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), plugins.copy())!
         } else {
-            assert(build_plugin(dir.copy(), "mixer", String(MIXER), "\"events\", \"commands\", \"world_write\", \"whole_world\"", runtime == "wasm", "1.21"), "building mixer needs calx")
+            assert(build_plugin(dir.copy(), "mixer", String(MIXER), "\"events\", \"commands\", \"world_write\", \"whole_world\"", runtime == "wasm", "1.23"), "building mixer needs calx")
         }
         if let root = variable(publish) {
             make_dir_all(root.copy())!

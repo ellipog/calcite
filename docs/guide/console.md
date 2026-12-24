@@ -69,6 +69,8 @@ Calcite's own commands come after vanilla's. `gmc` and its like, `flyspeed`, `di
 | `dimension <dimension> [<player>]` | Takes a player to another dimension, for testing |
 | `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | Shows or switches the language for Calcite commands, in-game messages, and (from the console) the Calcite console UI and server logs |
 
+A plugin made for Paper can take the name of one of these, such as `/health`, as it would there. The log says so once as it starts. Calcite's own is `/calcite:health` then. That name always works, so use it in scripts.
+
 ## Logs
 
 Each line goes to the console and to `logs/latest.log`, in Mojang's pattern, `[12:04:31] [Server thread/INFO]: ...`, and the file rolls as vanilla's does: at the start and at the first line of each day, into `logs/<day>-<N>.log.gz`, seven a day at most. The file is written, rolled and compressed off the server thread, so a slow disk never holds a tick up.

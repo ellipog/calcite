@@ -31,6 +31,13 @@ const SIGNATURE: usize = 2
 const SKIN: usize = 0
 const CAPE: usize = 1
 const MODEL: usize = 2
+/// The JSON they were given as, until something in them changes.
+const GIVEN: usize = 3
+
+/// The place of the profile textures are of.
+const WHOSE: usize = 4
+/// The place of whether they were changed since their profile got them.
+const CHANGED: usize = 2
 
 const TEXTURES: str = "textures"
 
@@ -509,15 +516,19 @@ pub fn get_textures(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let o = vm.new_object(PLAYER_TEXTURES)
     let classic = known(mut vm, SKIN_MODEL, "CLASSIC")
     vm.put_r(o, MODEL, classic)
+    vm.put_r(o, WHOSE, this)
     let p = find_property(vm, this, TEXTURES)
     if p == NULL {
         return o
     }
     let value = try vm.text(vm.peek_r(p, VALUE))
-    let signed = vm.peek_r(p, SIGNATURE) != NULL
-    vm.put_i(o, 1, int(signed))
+    let mark = vm.peek_r(p, SIGNATURE)
+    let is_signed_well = mark != NULL and is_mojangs(try vm.text(mark))
+    vm.put_i(o, 1, int(is_signed_well))
     let bytes = from_base64(value) else return o
     let ok(j) = parse(String.from_utf8(bytes) ?? "") else return o
+    let whole = vm.new_text("{j}")
+    vm.put_r(o, GIVEN, whole)
     vm.put_l(o, 0, j.get("timestamp")?.as_i64() ?? 0)
     let all = j.get("textures") ?? Json.Null
     for (name, at) in [("SKIN", SKIN), ("CAPE", CAPE)] {
@@ -533,14 +544,50 @@ pub fn get_textures(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     return o
 }
 
+/// Whether a signature is as long as Mojang's are. Whether it's really theirs takes their key.
+fn is_mojangs(mark: String) -> bool {
+    return if let bytes = from_base64(mark) { bytes.len() == 512 } else { false }
+}
+
+/// What the profile had goes first, and then it gets what the textures' own profile has. So its own ones come to
+/// nothing unless they were changed since it got them.
 //@ com/destroystokyo/paper/profile/PlayerProfile.setTextures(Lorg/bukkit/profile/PlayerTextures;)V
 //@ org/bukkit/profile/PlayerProfile.setTextures(Lorg/bukkit/profile/PlayerTextures;)V
 pub fn set_textures(vm: mut Vm, this: Ref, textures: Ref) ! Thrown {
     try vm.not_null(this)
-    if textures == NULL or try textures_empty(vm, textures) {
-        _ = remove_named(mut vm, this, TEXTURES)
+    _ = remove_named(mut vm, this, TEXTURES)
+    if textures == NULL {
         return
     }
+    try hand_over(mut vm, textures)
+    let whose = vm.peek_r(textures, WHOSE)
+    if whose != NULL and find_property(vm, whose, TEXTURES) != NULL and not try textures_empty(vm, textures) {
+        try put_textures(mut vm, this, textures)
+    }
+}
+
+// Has a profile say what textures are.
+fn put_textures(vm: mut Vm, whose: Ref, textures: Ref) ! Thrown {
+    let value = base64((try textures_json(vm, textures)).to_bytes())
+    let p = new_property(mut vm, TEXTURES, value, none)
+    try set_property(mut vm, whose, p)
+}
+
+// Tells the profile that textures are of what was changed of them. Showing them as a text does that too.
+fn hand_over(vm: mut Vm, textures: Ref) ! Thrown {
+    let whose = try vm.get_r(textures, WHOSE)
+    if vm.peek_i(textures, CHANGED) == 0 or whose == NULL {
+        return
+    }
+    vm.put_i(textures, CHANGED, 0)
+    if try textures_empty(vm, textures) {
+        _ = remove_named(mut vm, whose, TEXTURES)
+    } else {
+        try put_textures(mut vm, whose, textures)
+    }
+}
+
+fn textures_json(vm: Vm, textures: Ref) -> String ! Thrown {
     var all = LinkedMap<String, Json>()
     for (name, at) in [("SKIN", SKIN), ("CAPE", CAPE)] {
         let url = vm.peek_r(textures, at)
@@ -558,26 +605,44 @@ pub fn set_textures(vm: mut Vm, this: Ref, textures: Ref) ! Thrown {
     }
     var whole = LinkedMap<String, Json>()
     whole.insert("textures", Json.Object(all))
-    let value = base64("{Json.Object(whole)}".to_bytes())
-    let p = new_property(mut vm, TEXTURES, value, none)
-    try set_property(mut vm, this, p)
+    return "{Json.Object(whole)}"
 }
-
-/// Those of nobody. What Paper says of others has their whole JSON in it.
 //@ org/bukkit/craftbukkit/profile/CraftPlayerTextures.toString()Ljava/lang/String;
 pub fn textures_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    if try textures_empty(vm, this) {
-        return vm.new_text("CraftPlayerTextures [data=null]")
+    try hand_over(mut vm, this)
+    let said = try data_text(vm, this)
+    return vm.new_text("CraftPlayerTextures [data={said}]")
+}
+
+fn data_text(vm: Vm, textures: Ref) -> String ! Thrown {
+    if try textures_empty(vm, textures) {
+        return String("null")
     }
-    var said: List<String> = []
-    for (name, at) in [("SKIN", SKIN), ("CAPE", CAPE)] {
-        let url = vm.peek_r(this, at)
-        if url != NULL {
-            let shown = try vm.text(url)
-            said.push("\"{name}\":\{\"url\":\"{shown}\"\}")
-        }
+    let given = vm.peek_r(textures, GIVEN)
+    return if given == NULL { try textures_json(vm, textures) } else { try vm.text(given) }
+}
+
+// What the profile that textures are of has of them, once it has what was changed.
+fn held_by_profile(vm: mut Vm, textures: Ref) -> String ! Thrown {
+    try hand_over(mut vm, textures)
+    let whose = vm.peek_r(textures, WHOSE)
+    let p = if whose == NULL { NULL } else { find_property(vm, whose, TEXTURES) }
+    return if p == NULL { String() } else { try vm.text(vm.peek_r(p, VALUE)) }
+}
+
+/// By what their profiles have of them, so two of one profile are always equal.
+//@ org/bukkit/craftbukkit/profile/CraftPlayerTextures.equals(Ljava/lang/Object;)Z
+pub fn textures_equal(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if other == NULL or vm.class_at(other) != PLAYER_TEXTURES {
+        return false
     }
-    return vm.new_text("CraftPlayerTextures [data=\{\"textures\":\{{said.join(",")}\}\}]")
+    return (try held_by_profile(mut vm, this)) == try held_by_profile(mut vm, other)
+}
+
+//@ org/bukkit/craftbukkit/profile/CraftPlayerTextures.hashCode()I
+pub fn textures_hash(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return (try held_by_profile(mut vm, this)).java_hash()
 }
 
 //@ org/bukkit/profile/PlayerTextures.isEmpty()Z
@@ -589,10 +654,17 @@ pub fn textures_empty(vm: Vm, this: Ref) -> bool ! Thrown {
 pub fn clear_textures(vm: mut Vm, this: Ref) ! Thrown {
     try vm.set_r(this, SKIN, NULL)
     vm.put_r(this, CAPE, NULL)
+    vm.put_r(this, GIVEN, NULL)
     let classic = known(mut vm, SKIN_MODEL, "CLASSIC")
     vm.put_r(this, MODEL, classic)
     vm.put_l(this, 0, 0)
     vm.put_i(this, 1, 0)
+    // Their profile has none either from now on.
+    vm.put_i(this, CHANGED, 0)
+    let whose = vm.peek_r(this, WHOSE)
+    if whose != NULL {
+        _ = remove_named(mut vm, whose, TEXTURES)
+    }
 }
 
 fn url_at(vm: mut Vm, this: Ref, at: usize) -> Ref ! Thrown {
@@ -606,9 +678,10 @@ fn url_at(vm: mut Vm, this: Ref, at: usize) -> Ref ! Thrown {
 }
 
 fn set_url(vm: mut Vm, this: Ref, at: usize, url: Ref) ! Thrown {
-    try vm.not_null(this)
     if url == NULL {
-        vm.put_r(this, at, NULL)
+        try vm.set_r(this, at, NULL)
+        vm.put_r(this, GIVEN, NULL)
+        vm.put_i(this, CHANGED, 1)
         return
     }
     let text = try text_of(mut vm, url)
@@ -621,7 +694,9 @@ fn set_url(vm: mut Vm, this: Ref, at: usize, url: Ref) ! Thrown {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Expected path starting with '/texture/' but got '{after[host.len()..]}'")
     }
     let held = vm.new_text(text)
-    vm.put_r(this, at, held)
+    try vm.set_r(this, at, held)
+    vm.put_r(this, GIVEN, NULL)
+    vm.put_i(this, CHANGED, 1)
     // What Mojang signed isn't this any more.
     vm.put_l(this, 0, 0)
     vm.put_i(this, 1, 0)

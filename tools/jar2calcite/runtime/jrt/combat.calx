@@ -1,235 +1,286 @@
 module jrt.combat
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.bodies.{tag_uuid, uuid_tag}
-import jrt.classes.{FALL_LOCATION_TYPE_IMPL, ILLEGAL_ARGUMENT_EXCEPTION, PAPER_COMBAT_ENTRY_WRAPPER, PAPER_COMBAT_TRACKER_WRAPPER}
-import jrt.damage.{new_source, type_ref}
-import jrt.entities.{here, uuid_of, value}
+import jrt.bodies.{tag_uuid}
+import jrt.classes.{FALL_LOCATIONS, FALL_LOCATION_TYPE_IMPL, NO_SUCH_FIELD_ERROR, PAPER_COMBAT_ENTRY_WRAPPER, PAPER_COMBAT_TRACKER_WRAPPER}
+import jrt.damage.{CAUSING, DIRECT, TYPE, new_source, type_ref}
+import jrt.entities.{here, uuid_of}
 import jrt.entity_enums.{item_key}
-import jrt.entity_host.{act, look}
-import jrt.entries.{entry_constant, entry_key, find_entry}
-import jrt.game.{component, elements, need}
+import jrt.entity_host.{act, look, raw_of}
+import jrt.entity_values.{saved_float}
+import jrt.game.{elements}
+import jrt.items.{tag_component}
 import jrt.players.{entity_ref}
-import jrt.text_tags.{tag_json}
 import jrt.vm.{Vm}
 import std.nbt.{Tag}
 
-// What hurt a living entity lately, which its death message is made of. The server keeps it: a look tells
-// all of it and an act changes it.
+// What has hurt a mob or a player since it last had peace, `CombatTracker`, which its death message is
+// made of. The server keeps it: here is only whose it is, and the hurts are read anew each time.
 
-/// Where a fall can begin, by the ends of its messages.
-const PLACES: str = "generic ladder vines weeping_vines twisting_vines scaffolding other_climbable water"
-
+/// The place of whose a tracker is.
+const WHOSE: usize = 0
+/// The places of a hurt: its `DamageSource`, and where the fall it ended began or null; how much it took,
+/// and how far the fall was.
 const SOURCE: usize = 0
-const FROM: usize = 1
+const BEGAN: usize = 1
 const AMOUNT: usize = 0
-const DISTANCE: usize = 1
+const FAR: usize = 1
 
-//@ io/papermc/paper/world/damagesource/FallLocationType.*:Lio/papermc/paper/world/damagesource/FallLocationType;
-pub fn place_constant(vm: mut Vm, name: String) -> Ref ! Thrown {
-    return try entry_constant(mut vm, FALL_LOCATION_TYPE_IMPL, PLACES, name)
+// Where falls begin.
+
+/// Minecraft's names for the places, each a constant in capitals.
+const PLACES: [str; 8] = ["generic", "ladder", "vines", "weeping_vines", "twisting_vines", "scaffolding", "other_climbable", "water"]
+
+// The constant for the place Minecraft calls `name`, or null.
+fn fall_type(vm: mut Vm, name: String) -> Ref {
+    let at = PLACES.position(|p| p == name) else return NULL
+    let store = vm.single(FALL_LOCATIONS)
+    if vm.peek_r(store, 0) == NULL {
+        var made: List<Ref> = []
+        for place in PLACES {
+            let o = vm.new_object(FALL_LOCATION_TYPE_IMPL)
+            let id = vm.new_text(String(place))
+            vm.put_r(o, 0, id)
+            made.push(o)
+        }
+        let list = vm.new_list(made)
+        vm.put_r(store, 0, list)
+    }
+    let all = vm.peek_r(store, 0)
+    return if let ok(xs) = elements(mut vm, all) { xs[at] } else { NULL }
 }
 
-fn place_id(vm: Vm, this: Ref) -> String ! Thrown {
-    return (try entry_key(vm, this)).trim_prefix("minecraft:").copy()
+//@ io/papermc/paper/world/damagesource/FallLocationType.*:Lio/papermc/paper/world/damagesource/FallLocationType;
+pub fn fall_constant(vm: mut Vm, name: String) -> Ref ! Thrown {
+    let o = fall_type(mut vm, name.to_lower_root())
+    if o == NULL {
+        fail vm.raise(NO_SUCH_FIELD_ERROR, "io.papermc.paper.world.damagesource.FallLocationType.{name}")
+    }
+    return o
 }
 
 //@ io/papermc/paper/world/damagesource/FallLocationType.id()Ljava/lang/String;
-pub fn place_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let id = try place_id(vm, this)
-    return vm.new_text(id)
+pub fn fall_id(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ io/papermc/paper/world/damagesource/FallLocationTypeImpl.toString()Ljava/lang/String;
+pub fn describe_fall(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let id = try vm.text(try vm.get_r(this, 0))
+    return vm.new_text("FallLocationTypeImpl[id={id}]")
 }
 
 //@ io/papermc/paper/world/damagesource/FallLocationType.translationKey()Ljava/lang/String;
-pub fn place_message(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let id = try place_id(vm, this)
+pub fn fall_message(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let id = try vm.text(try vm.get_r(this, 0))
     return vm.new_text("death.fell.accident.{id}")
 }
 
-// The place the server names under `key`, or null.
-fn place_in(vm: mut Vm, all: Tag, key: str) -> Ref {
-    let Tag.String(id) = all.get(key) ?? Tag.End else return NULL
-    return find_entry(mut vm, FALL_LOCATION_TYPE_IMPL, PLACES, id)
-}
+// The hurts.
 
-// Hurts.
-
-fn new_hurt(vm: mut Vm, source: Ref, amount: f64, from: Ref, distance: f64) -> Ref {
+//@ io/papermc/paper/world/damagesource/CombatEntry.combatEntry(Lorg/bukkit/damage/DamageSource;FLio/papermc/paper/world/damagesource/FallLocationType;F)Lio/papermc/paper/world/damagesource/CombatEntry;
+pub fn new_entry(vm: mut Vm, source: Ref, amount: f32, began: Ref, far: f32) -> Ref ! Thrown {
+    try vm.not_null(source)
     let o = vm.new_object(PAPER_COMBAT_ENTRY_WRAPPER)
     vm.put_r(o, SOURCE, source)
-    vm.put_r(o, FROM, from)
-    vm.put_d(o, AMOUNT, amount)
-    vm.put_d(o, DISTANCE, distance)
+    vm.put_r(o, BEGAN, began)
+    vm.put_f(o, AMOUNT, amount)
+    vm.put_f(o, FAR, far)
     return o
 }
 
-//@ io/papermc/paper/world/damagesource/CombatEntry.combatEntry(Lorg/bukkit/damage/DamageSource;FLio/papermc/paper/world/damagesource/FallLocationType;F)Lio/papermc/paper/world/damagesource/CombatEntry;
-pub fn hurt_from(vm: mut Vm, source: Ref, amount: f32, from: Ref, distance: f32) -> Ref ! Thrown {
-    try need(mut vm, source, "damageSource cannot be null")
-    return new_hurt(mut vm, source, f64(amount), from, f64(distance))
+/// One as it would be if this hurt `who` now, in whatever fall they're in.
+//@ io/papermc/paper/world/damagesource/CombatEntry.combatEntry(Lorg/bukkit/entity/LivingEntity;Lorg/bukkit/damage/DamageSource;F)Lio/papermc/paper/world/damagesource/CombatEntry;
+pub fn entry_for(vm: mut Vm, who: Ref, source: Ref, amount: f32) -> Ref ! Thrown {
+    let began = try falling(mut vm, who)
+    let far = try saved_float(mut vm, "fall_distance d", who)
+    return try new_entry(mut vm, source, amount, began, far)
 }
 
-/// One as if it hurt the entity right now, falling as it is.
-//@ io/papermc/paper/world/damagesource/CombatEntry.combatEntry(Lorg/bukkit/entity/LivingEntity;Lorg/bukkit/damage/DamageSource;F)Lio/papermc/paper/world/damagesource/CombatEntry;
-pub fn hurt_of(vm: mut Vm, who: Ref, source: Ref, amount: f32) -> Ref ! Thrown {
-    try need(mut vm, who, "livingEntity cannot be null")
-    try need(mut vm, source, "damageSource cannot be null")
-    let from = try falls_from(mut vm, who)
-    let fallen = ((try value(mut vm, who, "fall_distance")) ?? Tag.End).as_float() ?? 0.0
-    return new_hurt(mut vm, source, f64(amount), from, f64(f32.nearest(fallen)))
+//@ io/papermc/paper/world/damagesource/CombatEntry.getDamageSource()Lorg/bukkit/damage/DamageSource;
+pub fn entry_source(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, SOURCE)
+}
+
+//@ io/papermc/paper/world/damagesource/CombatEntry.getFallLocationType()Lio/papermc/paper/world/damagesource/FallLocationType;
+pub fn entry_began(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, BEGAN)
 }
 
 //@ io/papermc/paper/world/damagesource/CombatEntry.getDamage()F
-pub fn hurt_amount(vm: Vm, this: Ref) -> f32 ! Thrown {
-    try vm.not_null(this)
-    return f32.nearest(vm.peek_d(this, AMOUNT))
+pub fn entry_amount(vm: Vm, this: Ref) -> f32 ! Thrown {
+    return try vm.get_f(this, AMOUNT)
 }
 
 //@ io/papermc/paper/world/damagesource/CombatEntry.getFallDistance()F
-pub fn hurt_distance(vm: Vm, this: Ref) -> f32 ! Thrown {
-    try vm.not_null(this)
-    return f32.nearest(vm.peek_d(this, DISTANCE))
+pub fn entry_far(vm: Vm, this: Ref) -> f32 ! Thrown {
+    return try vm.get_f(this, FAR)
 }
 
-fn someone(vm: mut Vm, one: Tag, key: str) -> Ref {
-    let who = tag_uuid(one.get(key) ?? Tag.End) else return NULL
+//@ io/papermc/paper/world/damagesource/PaperCombatEntryWrapper.equals(Ljava/lang/Object;)Z
+pub fn entry_equals(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if other == NULL or vm.class_at(other) != PAPER_COMBAT_ENTRY_WRAPPER {
+        return false
+    }
+    if vm.peek_f(this, AMOUNT) != vm.peek_f(other, AMOUNT) or vm.peek_f(this, FAR) != vm.peek_f(other, FAR) or vm.peek_r(this, BEGAN) != vm.peek_r(other, BEGAN) {
+        return false
+    }
+    let (a, b) = (vm.peek_r(this, SOURCE), vm.peek_r(other, SOURCE))
+    return (try (vm.hooks.equals)(mut vm, a, b)) != 0
+}
+
+//@ io/papermc/paper/world/damagesource/PaperCombatEntryWrapper.hashCode()I
+pub fn entry_hash(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let source = try vm.get_r(this, SOURCE)
+    return try (vm.hooks.hash_code)(mut vm, source)
+}
+
+// The entity whose UUID is under `key` in one of the server's hurts, or null.
+fn named(vm: mut Vm, e: Tag, key: str) -> Ref {
+    let who = tag_uuid(e.get(key)?.copy() ?? Tag.End) else return NULL
     return entity_ref(mut vm, who)
 }
 
-fn hurt_in(vm: mut Vm, one: Tag) -> Ref {
-    let kind = type_ref(mut vm, if let Tag.String(id) = one.get("type") ?? Tag.End { id } else { "minecraft:generic" })
-    let (by, direct) = (someone(mut vm, one, "by"), someone(mut vm, one, "direct"))
-    let source = new_source(mut vm, kind, by, direct, NULL)
-    let from = place_in(mut vm, one, "from")
-    return new_hurt(mut vm, source, (one.get("amount") ?? Tag.End).as_float() ?? 0.0, from, (one.get("distance") ?? Tag.End).as_float() ?? 0.0)
+// A hurt as the server tells it.
+fn told(vm: mut Vm, e: Tag) -> Ref ! Thrown {
+    let kind = type_ref(mut vm, (e.get("type") ?? Tag.End).as_str() ?? "minecraft:generic")
+    let (causing, direct) = (named(mut vm, e, "cause"), named(mut vm, e, "direct"))
+    let source = new_source(mut vm, kind, causing, direct, NULL)
+    let began = if let name = (e.get("fall") ?? Tag.End).as_str() { fall_type(mut vm, name) } else { NULL }
+    return try new_entry(mut vm, source, f32.nearest((e.get("amount") ?? Tag.End).as_float() ?? 0.0), began, f32.nearest((e.get("distance") ?? Tag.End).as_float() ?? 0.0))
 }
 
-fn hurt_tag(vm: mut Vm, hurt: Ref) -> Tag ! Thrown {
-    if not vm.is_a(hurt, PAPER_COMBAT_ENTRY_WRAPPER) {
-        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "not a combat entry of the server's")
-    }
-    let source = vm.peek_r(hurt, SOURCE)
-    var out: LinkedMap<String, Tag> = LinkedMap()
-    out.insert("type", Tag.String(try item_key(vm, try vm.get_r(source, 0))))
-    for (key, at) in [("by", 1usize), ("direct", 2usize)] {
-        let who = vm.peek_r(source, at)
-        if who != NULL {
-            out.insert(String(key), uuid_tag(try uuid_of(vm, who)))
+// A hurt as the server takes it.
+fn hurt_tag(vm: Vm, entry: Ref) -> Tag ! Thrown {
+    let source = try vm.get_r(entry, SOURCE)
+    var all: LinkedMap<String, Tag> = LinkedMap()
+    all.insert("type", Tag.String(try item_key(vm, try vm.get_r(source, TYPE))))
+    for (key, at) in [("cause", CAUSING), ("direct", DIRECT)] {
+        let entity = vm.peek_r(source, at)
+        if entity != NULL {
+            if let raw = raw_of(vm.host, try uuid_of(vm, entity)) { all.insert(String(key), Tag.Long(i64.wrap(raw))) }
         }
     }
-    out.insert("amount", Tag.Float(f32.nearest(vm.peek_d(hurt, AMOUNT))))
-    out.insert("distance", Tag.Float(f32.nearest(vm.peek_d(hurt, DISTANCE))))
-    let from = vm.peek_r(hurt, FROM)
-    if from != NULL {
-        out.insert("from", Tag.String(try place_id(vm, from)))
-    }
-    return Tag.Compound(out)
+    let began = vm.peek_r(entry, BEGAN)
+    if began != NULL { all.insert("fall", Tag.String(try vm.text(try fall_id(vm, began)))) }
+    all.insert("amount", Tag.Float(vm.peek_f(entry, AMOUNT)))
+    all.insert("distance", Tag.Float(vm.peek_f(entry, FAR)))
+    return Tag.Compound(all)
 }
 
-// Trackers.
+// The tracker.
+
+/// Each of an entity's is equal to the others.
+//@ io/papermc/paper/world/damagesource/PaperCombatTrackerWrapper.equals(Ljava/lang/Object;)Z
+pub fn tracker_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    let whose = try vm.get_r(this, WHOSE)
+    return other != NULL and vm.class_at(other) == PAPER_COMBAT_TRACKER_WRAPPER and vm.peek_r(other, WHOSE) == whose
+}
+
+//@ io/papermc/paper/world/damagesource/PaperCombatTrackerWrapper.hashCode()I
+pub fn tracker_hash(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let whose = try vm.get_r(this, WHOSE)
+    return try (vm.hooks.hash_code)(mut vm, whose)
+}
 
 //@ org/bukkit/entity/LivingEntity.getCombatTracker()Lio/papermc/paper/world/damagesource/CombatTracker;
-pub fn tracker_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+pub fn tracker(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
     let o = vm.new_object(PAPER_COMBAT_TRACKER_WRAPPER)
-    vm.put_r(o, 0, this)
+    vm.put_r(o, WHOSE, this)
     return o
 }
 
-// What the server says of someone's hurts. Nothing once they're gone.
-fn told_of(vm: mut Vm, who: Ref) -> Tag ! Thrown {
-    let there = (try here(mut vm, who)) else return Tag.End
-    return look(vm.host, there, "get_combat", []) ?? Tag.End
+// What the server says of an entity's hurts.
+fn of(vm: mut Vm, entity: Ref) -> Tag ! Thrown {
+    let who = (try here(mut vm, entity)) else return Tag.End
+    return look(vm.host, who, "get_combat", []) ?? Tag.End
 }
 
-fn told(vm: mut Vm, this: Ref) -> Tag ! Thrown {
-    let who = try vm.get_r(this, 0)
-    return try told_of(mut vm, who)
+fn fact(vm: mut Vm, this: Ref, name: str) -> i32 ! Thrown {
+    let whose = try vm.get_r(this, WHOSE)
+    let said = try of(mut vm, whose)
+    return i32.wrap((said.get(name) ?? Tag.End).as_int() ?? 0)
 }
 
-fn number(vm: mut Vm, this: Ref, key: str) -> i32 ! Thrown {
-    return i32.wrap(((try told(mut vm, this)).get(key) ?? Tag.End).as_int() ?? 0)
+fn change(vm: mut Vm, this: Ref, what: str, to: own Tag) ! Thrown {
+    let whose = try vm.get_r(this, WHOSE)
+    let who = (try here(mut vm, whose)) else return
+    _ = act(mut vm.host, who, "combat", [(what, to)])
 }
 
-fn falls_from(vm: mut Vm, who: Ref) -> Ref ! Thrown {
-    let all = try told_of(mut vm, who)
-    return place_in(mut vm, all, "from")
-}
-
-fn hurts(vm: mut Vm, this: Ref) -> List<Ref> ! Thrown {
-    let Tag.List(all) = (try told(mut vm, this)).get("entries") ?? Tag.End else return []
-    var out: List<Ref> = []
-    for one in all {
-        out.push(hurt_in(mut vm, one))
-    }
-    return out
+//@ io/papermc/paper/world/damagesource/CombatTracker.getEntity()Lorg/bukkit/entity/LivingEntity;
+pub fn whose_it_is(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, WHOSE)
 }
 
 //@ io/papermc/paper/world/damagesource/CombatTracker.getCombatEntries()Ljava/util/List;
-pub fn get_hurts(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let all = try hurts(mut vm, this)
-    return vm.new_list(all)
-}
-
-fn tell(vm: mut Vm, this: Ref, key: str, to: own Tag) ! Thrown {
-    let whose = try vm.get_r(this, 0)
-    let who = (try here(mut vm, whose)) else return
-    _ = act(mut vm.host, who, "combat", [(key, to)])
+pub fn get_entries(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let whose = try vm.get_r(this, WHOSE)
+    let said = try of(mut vm, whose)
+    var out: List<Ref> = []
+    if let Tag.List(all) = said.get("entries") ?? Tag.End { for e in all { out.push(try told(mut vm, e)) } }
+    return vm.new_list(out)
 }
 
 //@ io/papermc/paper/world/damagesource/CombatTracker.setCombatEntries(Ljava/util/List;)V
-pub fn set_hurts(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
-    var out: List<Tag> = []
-    for one in try elements(mut vm, to) {
-        out.push(try hurt_tag(mut vm, one))
-    }
-    try tell(mut vm, this, "entries", Tag.List(out))
+pub fn set_entries(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    var all: List<Tag> = []
+    for e in try elements(mut vm, to) { all.push(try hurt_tag(vm, e)) }
+    try change(mut vm, this, "entries", Tag.List(all))
 }
 
 //@ io/papermc/paper/world/damagesource/CombatTracker.addCombatEntry(Lio/papermc/paper/world/damagesource/CombatEntry;)V
-pub fn add_hurt(vm: mut Vm, this: Ref, hurt: Ref) ! Thrown {
-    try need(mut vm, hurt, "combatEntry cannot be null")
-    let made = try hurt_tag(mut vm, hurt)
-    try tell(mut vm, this, "add", made)
+pub fn add_entry(vm: mut Vm, this: Ref, entry: Ref) ! Thrown {
+    let hurt = try hurt_tag(vm, entry)
+    try change(mut vm, this, "add", hurt)
 }
 
 //@ io/papermc/paper/world/damagesource/CombatTracker.resetCombatState()V
-pub fn forget_hurts(vm: mut Vm, this: Ref) ! Thrown {
-    try tell(mut vm, this, "reset", Tag.Byte(1))
+pub fn reset(vm: mut Vm, this: Ref) ! Thrown {
+    try change(mut vm, this, "reset", Tag.Byte(1))
 }
 
+/// The hurt that says most of a fall, which a death message is about.
 //@ io/papermc/paper/world/damagesource/CombatTracker.computeMostSignificantFall()Lio/papermc/paper/world/damagesource/CombatEntry;
 pub fn worst_fall(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let all = try told(mut vm, this)
-    let at = (all.get("fall") ?? Tag.End).as_int() else return NULL
-    let Tag.List(entries) = all.get("entries") ?? Tag.End else return NULL
-    return if at >= 0 and at < i64.wrap(entries.len()) { hurt_in(mut vm, entries[usize.wrap(at)]) } else { NULL }
+    let whose = try vm.get_r(this, WHOSE)
+    let said = try of(mut vm, whose)
+    let at = (said.get("significant") ?? Tag.End).as_int() else return NULL
+    let Tag.List(all) = said.get("entries") ?? Tag.End else return NULL
+    return if at >= 0 and usize.wrap(at) < all.len() { try told(mut vm, all[usize.wrap(at)]) } else { NULL }
 }
 
-//@ io/papermc/paper/world/damagesource/CombatTracker.isInCombat()Z
-pub fn is_fighting(vm: mut Vm, this: Ref) -> bool ! Thrown {
-    return (try number(mut vm, this, "fighting")) != 0
-}
-
-//@ io/papermc/paper/world/damagesource/CombatTracker.isTakingDamage()Z
-pub fn is_hurt(vm: mut Vm, this: Ref) -> bool ! Thrown {
-    return (try number(mut vm, this, "hurt")) != 0
+//@ io/papermc/paper/world/damagesource/CombatTracker.isInCombat()Z = fighting
+//@ io/papermc/paper/world/damagesource/CombatTracker.isTakingDamage()Z = hurting
+pub fn is_so(vm: mut Vm, what: str, this: Ref) -> bool ! Thrown {
+    return (try fact(mut vm, this, what)) != 0
 }
 
 //@ io/papermc/paper/world/damagesource/CombatTracker.getCombatDuration()I = duration
 //@ io/papermc/paper/world/damagesource/CombatTracker.getLastDamageTime()I = last
-pub fn told_number(vm: mut Vm, what: str, this: Ref) -> i32 ! Thrown {
-    return try number(mut vm, this, what)
+pub fn ticks(vm: mut Vm, what: str, this: Ref) -> i32 ! Thrown {
+    return try fact(mut vm, this, what)
 }
 
-//@ io/papermc/paper/world/damagesource/CombatTracker.getDeathMessage()Lnet/kyori/adventure/text/Component;
-pub fn message(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let said = (try told(mut vm, this)).get("message") ?? Tag.End
-    return component(mut vm, tag_json(said))
+// Where a fall would begin for an entity as it is now, or null on the ground.
+fn falling(vm: mut Vm, entity: Ref) -> Ref ! Thrown {
+    let said = try of(mut vm, entity)
+    let name = (said.get("falling") ?? Tag.End).as_str() else return NULL
+    return fall_type(mut vm, name)
 }
 
 //@ io/papermc/paper/world/damagesource/CombatTracker.calculateFallLocationType()Lio/papermc/paper/world/damagesource/FallLocationType;
-pub fn falls_now(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let who = try vm.get_r(this, 0)
-    return try falls_from(mut vm, who)
+pub fn falls_from(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let whose = try vm.get_r(this, WHOSE)
+    return try falling(mut vm, whose)
+}
+
+//@ io/papermc/paper/world/damagesource/CombatTracker.getDeathMessage()Lnet/kyori/adventure/text/Component;
+pub fn would_say(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let whose = try vm.get_r(this, WHOSE)
+    let who = (try here(mut vm, whose)) else return NULL
+    let said = look(vm.host, who, "get_combat", [("message", Tag.Byte(1))]) ?? Tag.End
+    return tag_component(mut vm, said.get("message")?.copy())
 }

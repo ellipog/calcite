@@ -111,9 +111,10 @@ A spec gives commands more than `@command` can, such as a path of several words 
 | `args` | A list of its arguments, up to 16. |
 | `optional_from` | The index of the first argument that may be left out, or the number of arguments for none. |
 | `permission` | The node it needs, or an empty string. |
-| `scope` | `"region"` for players only, in their region, or `"global"` for the global instance, the console and RCON too. |
-| `replace` | A bool, for a plugin granted `whole_world`: take `/<name>` though vanilla has it, as a Bukkit plugin's command does. Vanilla's is `/minecraft:<name>` then, and functions keep it as it was. Calcite's own names can't be taken. |
-| `blocks` | A bool: command blocks and minecarts with one run the command too, with the scope `"global"`. `CommandInput.block` says which one it was, and `sender` is `Source.Console`. The game's own commands keep their names there. |
+| `scope` | `"region"` for players only, in their region, `"global"` for the global instance, the console and RCON too, or `"live"` for the same in the plugin's [live instance](live-instance.md#the-calls-it-gets). |
+| `replace` | A bool, for a plugin granted `whole_world`: take `/<name>` though vanilla has it, as a Bukkit plugin's command does. Vanilla's is `/minecraft:<name>` then, and functions keep it as it was. |
+| `replace_calcite` | The same for a name of Calcite's own, such as `/health`. Calcite's is `/calcite:<name>` then, and the log says so once. |
+| `blocks` | A bool: command blocks and minecarts with one run the command too, with the scope `"global"`. `CommandInput.block` says which one it was, and `sender` is `Source.Console`. If the command takes the name of one of the game's, command blocks run the plugin's by that name too, and the game's after `minecraft:`. Without `blocks` the name stays the game's there. `block.name` is what it goes by: its custom name, `@` if it has none, or the name of the entity `execute as` runs the command as. |
 | `namespace` | One of the plugin's [data folders](data-and-config.md) in small letters, such as `shop`: the command is then `/shop:<name>` in place of `/<plugin>:<name>`. Commands with the same path and different namespaces are different commands, and the first has the bare name. Needs the `data_folder` capability. |
 
 A command call that returns `COMMAND_ANSWER_UNKNOWN` says there's no such command for the sender, who gets the server's own answer for an unknown one.
@@ -214,7 +215,7 @@ A client completes and checks a command by the tree of commands the server sends
 
 | Key | Holds |
 | --- | --- |
-| `commands` | A list of the handles `command_register` returned for the commands. |
+| `commands` | A list of the handles `command_register` returned for the commands. A tree whose nodes have `names` needs none. |
 | `nodes` | A list of the tree's nodes, the command itself first. If it's empty, the player isn't shown the command. |
 
 A node is a compound:
@@ -228,6 +229,8 @@ A node is a compound:
 | `restricted` | The byte 1 if some players may not use it. The client then asks before a click in chat runs it. |
 | `children` | The indexes in `nodes` of the nodes that can follow. |
 | `redirect` | The index of the node whose children follow this one, or -1 for all the commands there are, as after `execute run`. |
+| `names` | The names of the commands that a word is shown as, as they are in the event's `commands`. They can be anyone's. A name that nobody has is shown too, but can't be run. |
+| `adds` | The byte 1 to put the node's `children` beside what those commands already have, not in place of it. |
 
 The server still reads the command as it was registered, so this doesn't decide who can run it. A tree that no client could use, such as one that goes in a circle or has a parser there isn't, is left out with a warning in the log. The player then sees the arguments the command was registered with. All the trees for one player can have 8,192 nodes together.
 

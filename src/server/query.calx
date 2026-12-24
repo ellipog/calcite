@@ -15,7 +15,7 @@ module server.query
 import server.i18n.{console_query_running}
 import server.log.{Level, Log, Look}
 import std.env.{os}
-import std.net.{Interface, Ip, Net, Udp, host_name, interfaces, resolve}
+import std.net.{Datagram, Interface, Ip, Net, Udp, host_name, interfaces, resolve}
 import std.random.{Random}
 import std.text.utf8.{decode_lossy}
 
@@ -44,6 +44,21 @@ pub struct QueryInfo {
     pub host_ip: String
     pub version: String
     pub plugins: bool = true
+}
+
+/// What an answer says of the server as it's asked, which plugins can change first (CAL-2839). The basic one
+/// leaves out the game's version, the plugins and the players' names.
+pub struct QueryState {
+    pub motd: String
+    pub game_version: String
+    pub map: String
+    pub host: String
+    pub port: i32
+    pub online: i32
+    pub max_players: i32
+    /// The server's name and version, `: ` and its plugins, each a name and a version, with `; ` between.
+    pub plugins: String
+    pub players: List<String>
 }
 
 // A client's challenge, `RequestChallenge`: the number it's to send back, the session ID its
@@ -79,10 +94,35 @@ impl Answers {
         self.plugins = text
     }
 
+    /// What an answer says now, with the players on in the player list's order.
+    pub fn state(self, players: List<String>) -> QueryState {
+        return QueryState {
+            motd: self.info.server_name.copy(), game_version: self.info.version.copy(), map: self.info.world_name.copy(),
+            host: self.info.host_ip.copy(), port: self.info.server_port, online: i32.wrap(players.len()), max_players: self.info.max_players,
+            plugins: if self.info.plugins { self.plugins.copy() } else { String() }, players: players.copy(),
+        }
+    }
+
+    /// Whether the datagram `data` from the address `from` has a status put together for it at `now`, and
+    /// whether that's the full one. None for a handshake, for what has no answer and for a full status that
+    /// was put together in the last 5 seconds, which is sent as it was.
+    pub fn asks(self, data: List<u8>, from: String, now: u64) -> bool? {
+        if data.len() < 7 or data[0] != 0xFE or data[1] != 0xFD or data[2] != 0 { return none }
+        let c = self.challenges.find(from) else return none
+        if (now >= c.made and now - c.made >= CHALLENGE_MS) or c.challenge != int_be(data, 7, data.len().min(MAX_PACKET_SIZE)) { return none }
+        let is_full = data.len() == 15
+        return if is_full and not self.rules_due(now) { none } else { some(is_full) }
+    }
+
     /// The answer to the datagram `data` from the address `from`, at `now` milliseconds on a
     /// clock that only goes forward, with the players on in the player list's order, as
     /// `processPacket` answers it: none where it isn't a query, or its challenge is wrong.
     pub fn answer(mut self, data: List<u8>, from: String, now: u64, players: List<String>) -> List<u8>? {
+        return self.answer_as(data, from, now, players, none)
+    }
+
+    /// `answer`, which says `told` where that's given (CAL-2839).
+    pub fn answer_as(mut self, data: List<u8>, from: String, now: u64, players: List<String>, told: own QueryState?) -> List<u8>? {
         let len = if data.len() > MAX_PACKET_SIZE { MAX_PACKET_SIZE } else { data.len() }
         for i in 0..len {
             self.buffer[i] = data[i]
@@ -113,20 +153,21 @@ impl Answers {
         if challenge != int_be(self.buffer, 7, len) {
             return none
         }
+        let says = told ?? self.state(players)
         if len == 15 {
-            return some(self.full(ident, now, players))
+            return some(self.full(ident, now, says))
         }
         var out: List<u8> = [0]
         out.extend(ident)
-        string(mut out, self.info.server_name)
+        string(mut out, says.motd)
         string(mut out, "SMP")
-        string(mut out, self.info.world_name)
-        string(mut out, "{players.len()}")
-        string(mut out, "{self.info.max_players}")
-        let port = u16.wrap(self.info.server_port)
+        string(mut out, says.map)
+        string(mut out, "{says.online}")
+        string(mut out, "{says.max_players}")
+        let port = u16.wrap(says.port)
         out.push(u8.wrap(port))
         out.push(u8.wrap(u32(port) >> 8))
-        string(mut out, self.info.host_ip)
+        string(mut out, says.host)
         return some(out)
     }
 
@@ -179,7 +220,7 @@ impl Answers {
 
     // `buildRuleResponse`: the full status, built again where the last is 5 seconds old, else the
     // last with this client's session ID.
-    fn full(mut self, ident: List<u8>, now: u64, players: List<String>) -> List<u8> {
+    fn full(mut self, ident: List<u8>, now: u64, says: QueryState) -> List<u8> {
         if not self.rules_due(now) {
             var data = self.rules.copy()
             for i in 0usize..4 {
@@ -193,12 +234,11 @@ impl Answers {
         string(mut out, "splitnum")
         out.push(128)
         out.push(0)
-        let plugins = if self.info.plugins { self.plugins.copy() } else { String() }
         let pairs = [
-            ("hostname", self.info.server_name.copy()), ("gametype", String("SMP")), ("game_id", String("MINECRAFT")),
-            ("version", self.info.version.copy()), ("plugins", plugins), ("map", self.info.world_name.copy()),
-            ("numplayers", "{players.len()}"), ("maxplayers", "{self.info.max_players}"),
-            ("hostport", "{self.info.server_port}"), ("hostip", self.info.host_ip.copy()),
+            ("hostname", says.motd.copy()), ("gametype", String("SMP")), ("game_id", String("MINECRAFT")),
+            ("version", says.game_version.copy()), ("plugins", says.plugins.copy()), ("map", says.map.copy()),
+            ("numplayers", "{says.online}"), ("maxplayers", "{says.max_players}"),
+            ("hostport", "{says.port}"), ("hostip", says.host.copy()),
         ]
         for (key, value) in pairs {
             string(mut out, String(key))
@@ -208,7 +248,7 @@ impl Answers {
         out.push(1)
         string(mut out, "player_")
         out.push(0)
-        for name in players {
+        for name in says.players {
             string(mut out, name)
         }
         out.push(0)
@@ -445,14 +485,27 @@ impl Query {
         self.answers.set_plugins(text)
     }
 
-    /// Answers each datagram that came, at `now` milliseconds, with the players on.
-    pub fn serve(mut self, now: u64, players: List<String>) {
-        while let d = self.udp.receive_from() {
-            if let answer = self.answers.answer(d.bytes, d.from.to_string(), now, players) {
-                match self.udp.send_to(answer, d.from) {
-                    ok => {},
-                    err(_) => {},
-                }
+    /// The next datagram that came, or none where they've all been taken.
+    pub fn next(self) -> Datagram? {
+        return self.udp.receive_from()
+    }
+
+    /// Whether `d` has a status put together for it at `now` milliseconds, and whether that's the full one.
+    pub fn asks(self, d: Datagram, now: u64) -> bool? {
+        return self.answers.asks(d.bytes, d.from.to_string(), now)
+    }
+
+    /// What a status says now, with the players on.
+    pub fn state(self, players: List<String>) -> QueryState {
+        return self.answers.state(players)
+    }
+
+    /// Answers the datagram `d`, at `now` milliseconds, with the players on, or with what `told` says.
+    pub fn reply(mut self, d: Datagram, now: u64, players: List<String>, told: own QueryState?) {
+        if let answer = self.answers.answer_as(d.bytes, d.from.to_string(), now, players, told) {
+            match self.udp.send_to(answer, d.from) {
+                ok => {},
+                err(_) => {},
             }
         }
     }

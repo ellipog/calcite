@@ -3,18 +3,23 @@
 import code.{start}
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.boxes.{box_text}
-import jrt.classes.{BOOLEAN_PROMPT, CONVERSATION_FACTORY, EXACT_MATCH_CONVERSATION_CANCELLER, FIXED_SET_PROMPT, MESSAGE_PROMPT, NOT_PLAYER_PROMPT, NUMERIC_PROMPT, OBJECT, PLUGIN_NAME_CONVERSATION_PREFIX, REGEX_PROMPT, STRING_ARRAY, STRING_PROMPT, VALIDATING_PROMPT}
+import jrt.classes.{BOOLEAN_PROMPT, CONVERSATION_FACTORY, EXACT_MATCH_CONVERSATION_CANCELLER, FIXED_SET_PROMPT, INACTIVITY_CONVERSATION_CANCELLER, JAVA_PLUGIN, MANUALLY_ABANDONED_CONVERSATION_CANCELLER, MESSAGE_PROMPT, NOT_PLAYER_PROMPT, NUMERIC_PROMPT, OBJECT, PLUGIN_NAME_CONVERSATION_PREFIX, REGEX_PROMPT, STRING_ARRAY, STRING_PROMPT, UNSUPPORTED_OPERATION_EXCEPTION, VALIDATING_PROMPT}
 import jrt.conversations
 import jrt.object.{text_of}
-import jrt.players.{console, player_ref, send_message}
+import jrt.own_fields
+import jrt.number_words.{typed_number}
+import jrt.players.{console, player_ref, send_message, send_raw}
 import jrt.plugins
 import jrt.vm.{Vm}
 
 fn main() {
     answers()
     ends()
+    fields()
     waits_in_line()
     kinds()
+    numbers()
+    cancellers()
     println("conversations: all passed")
 }
 
@@ -50,7 +55,7 @@ fn on_answer(vm: mut Vm, prompt: Ref, context: Ref, input: Ref) -> Ref ! Thrown 
 }
 
 fn on_valid(vm: mut Vm, prompt: Ref, context: Ref, input: Ref) -> i32 ! Thrown {
-    let fits = if vm.is_a(prompt, NUMERIC_PROMPT) { try conversations.is_numeric(mut vm, prompt, context, input) } else if vm.is_a(prompt, BOOLEAN_PROMPT) { try conversations.is_yes_or_no(vm, prompt, context, input) } else if vm.is_a(prompt, REGEX_PROMPT) { try conversations.does_match(mut vm, prompt, context, input) } else { try conversations.is_one_of(vm, prompt, context, input) }
+    let fits = if vm.is_a(prompt, NUMERIC_PROMPT) { try conversations.is_numeric(mut vm, prompt, context, input) } else if vm.is_a(prompt, BOOLEAN_PROMPT) { try conversations.is_yes_or_no(vm, prompt, context, input) } else if vm.is_a(prompt, REGEX_PROMPT) { try conversations.does_match(mut vm, prompt, context, input) } else { try conversations.is_one_of(mut vm, prompt, context, input) }
     return if fits { 1 } else { 0 }
 }
 
@@ -103,12 +108,25 @@ fn on_cancels(vm: mut Vm, canceller: Ref, context: Ref, input: Ref) -> i32 ! Thr
 
 fn on_copy(vm: mut Vm, canceller: Ref) -> Ref ! Thrown {
     vm.host.clock += 1
-    return conversations.same_canceller(canceller)
+    return if vm.is_a(canceller, INACTIVITY_CONVERSATION_CANCELLER) { try conversations.copy_inactivity(mut vm, canceller) } else { try conversations.copy_exact(mut vm, canceller) }
+}
+
+fn on_begin(vm: mut Vm, who: Ref, conversation: Ref) -> i32 ! Thrown {
+    return if try conversations.begin_with(mut vm, who, conversation) { 1 } else { 0 }
 }
 
 fn on_owner(vm: mut Vm, canceller: Ref, conversation: Ref) ! Thrown {
     vm.host.clock += 1
-    conversations.needs_no_conversation(canceller, conversation)
+    if vm.is_a(canceller, INACTIVITY_CONVERSATION_CANCELLER) {
+        try conversations.set_conversation(mut vm, canceller, conversation)
+    } else {
+        conversations.needs_no_conversation(canceller, conversation)
+    }
+}
+
+fn on_cancelling(vm: mut Vm, canceller: Ref, conversation: Ref) ! Thrown {
+    let is_its = (try own_fields.field(vm, "1", canceller)) == conversation
+    vm.host.done.push("{try own_fields.seconds(vm, canceller)} s are over, {is_its}")
 }
 
 fn on_ended(vm: mut Vm, _listener: Ref, event: Ref) ! Thrown {
@@ -120,6 +138,9 @@ fn server() -> Vm {
     vm.host.add_world("minecraft:overworld", -64, 384)
     _ = vm.host.add_player("Ann", 1.5, 64.0, -2.5)
     _ = vm.host.add_player("Bob", 10.0, 70.0, 10.0)
+    vm.hooks.begins_with = on_begin
+    vm.hooks.ends_with = conversations.abandon_for
+    vm.hooks.hear_raw = send_raw
     vm.hooks.prompt_text = on_text
     vm.hooks.prompt_waits = on_waits
     vm.hooks.prompt_answer = on_answer
@@ -136,6 +157,7 @@ fn server() -> Vm {
     vm.hooks.cancels = on_cancels
     vm.hooks.copy_canceller = on_copy
     vm.hooks.canceller_for = on_owner
+    vm.hooks.cancelling = on_cancelling
     vm.hooks.conversation_ended = on_ended
     return vm
 }
@@ -228,7 +250,7 @@ fn ends() {
     same(mut vm, ["send Ann |What?"], "there's time")
     vm.host.clock += 1500
     plugins.tick(mut vm)
-    same(mut vm, ["ended early"], "too late")
+    same(mut vm, ["5 s are over, true", "ended early"], "too late")
 
     let third = conversations.build(mut vm, f, ann)!
     conversations.begin(mut vm, third)!
@@ -242,7 +264,36 @@ fn ends() {
     let terminal = console(mut vm)
     let last = conversations.build(mut vm, f, terminal)!
     conversations.begin(mut vm, last)!
-    same(mut vm, ["|Players only", "ended well"], "not for the console")
+    same(mut vm, ["|Players only"], "not for the console, and the listeners don't hear of it")
+}
+
+// What a class of the plugin's that extends one of these reads and sets.
+fn fields() {
+    var vm = server()
+    let asks = vm.new_object(STRING_PROMPT)
+    let f = factory(mut vm, asks)
+    assert(own_fields.field(vm, "1", f)! == asks and own_fields.flag(vm, "0", f)!, "the factory's")
+    own_fields.set_flag(mut vm, "0", f, false)!
+    let terminal = console(mut vm)
+    let quiet = conversations.build(mut vm, f, terminal)!
+    assert(not conversations.is_modal(vm, quiet)!, "it isn't modal")
+    let end_text = vm.new_text("Players only")
+    own_fields.set_field(mut vm, "6", f, end_text)!
+    let c = conversations.build(mut vm, f, terminal)!
+    let context = conversations.get_context(vm, c)!
+    assert(own_fields.field(vm, "2", c)! == context, "its context")
+    let first = conversations.end_of_conversation()
+    own_fields.set_field(mut vm, "1", c, first)!
+    conversations.begin(mut vm, c)!
+    same(mut vm, ["|Players only"], "not for the console")
+    let name = vm.new_object(PLUGIN_NAME_CONVERSATION_PREFIX)
+    let plugin = vm.new_object(JAVA_PLUGIN)
+    let called = vm.new_text("Talks")
+    vm.put_r(plugin, 0, called)
+    conversations.init_name_prefix(mut vm, name, plugin)!
+    let shown = conversations.name_prefix(vm, name, NULL)!
+    let between = own_fields.field(vm, "2", name)!
+    assert(vm.text(shown)! == "§dTalks > §f" and vm.text(between)! == " > ", "a plugin's name before it")
 }
 
 fn waits_in_line() {
@@ -258,9 +309,68 @@ fn waits_in_line() {
     conversations.begin(mut vm, second)!
     same(mut vm, ["send Ann |What?"], "only the first asks")
     assert(says(mut vm, 0, "one"), "the first's answer")
-    same(mut vm, ["answer one", "ended well", "send Ann |What?"], "then the second asks")
+    same(mut vm, ["answer one", "send Ann |What?", "ended well"], "then the second asks")
     assert(says(mut vm, 0, "two"), "the second's answer")
     same(mut vm, ["answer two", "ended well"], "and that's all")
+}
+
+// What somebody types and which of Java's types it's read as, as numeric prompts on Paper 26.4.1 gave them.
+fn numbers() {
+    for (typed, wanted) in [
+        ("1", "Int(1)"),
+        ("1.5", "Float(1.5)"),
+        ("0x1F", "Int(31)"),
+        ("1e5", "Float(100000.0)"),
+        ("1f", "Float(1.0)"),
+        ("1L", "Long(1)"),
+        ("1d", "Double(1.0)"),
+        (" 1", "NoNumber"),
+        ("+1", "Int(1)"),
+        ("-1", "Int(-1)"),
+        ("01", "Int(1)"),
+        ("1.", "Float(1.0)"),
+        (".5", "Float(0.5)"),
+        ("NaN", "NoNumber"),
+        ("Infinity", "NoNumber"),
+        ("", "NoNumber"),
+        ("a", "NoNumber"),
+        ("99999999999", "Long(99999999999)"),
+        ("99999999999999999999", "Whole(99999999999999999999, 10)"),
+        ("1.123456789012", "Double(1.123456789012)"),
+        ("1_000", "NoNumber"),
+        ("1,5", "NoNumber"),
+        ("-0", "Int(0)"),
+        ("010", "Int(8)"),
+        ("1e400", "Decimal(1e400)"),
+        // Not asked of Paper: the ends of the types.
+        ("-2147483648", "Int(-2147483648)"),
+        ("2147483648", "Long(2147483648)"),
+        ("9223372036854775808", "Whole(9223372036854775808, 10)"),
+        ("09", "NoNumber"),
+        ("1e", "NoNumber"),
+        ("-", "NoNumber"),
+        (".", "NoNumber"),
+    ] {
+        let got = "{typed_number(typed)}"
+        assert(got == wanted, "{typed}: {got}")
+    }
+}
+
+fn cancellers() {
+    var vm = server()
+    let slow = vm.new_object(INACTIVITY_CONVERSATION_CANCELLER)
+    conversations.init_inactivity(mut vm, slow, NULL, 7)!
+    let its_own = conversations.copy_inactivity(mut vm, slow)!
+    assert(its_own != slow and own_fields.seconds(vm, its_own)! == 7, "each conversation has its own")
+    let word = vm.new_text("stop")
+    let exact = vm.new_object(EXACT_MATCH_CONVERSATION_CANCELLER)
+    conversations.init_exact(mut vm, exact, word)!
+    let another = conversations.copy_exact(mut vm, exact)!
+    assert(another != exact and conversations.is_exact(vm, another, NULL, word)!, "of a word too")
+    let by_hand = vm.new_object(MANUALLY_ABANDONED_CONVERSATION_CANCELLER)
+    let err(why) = conversations.copy_manual(mut vm, by_hand) else panic("one that says somebody ended it isn't copied")
+    let caught = vm.caught(why)
+    assert(vm.is_a(caught, UNSUPPORTED_OPERATION_EXCEPTION), "with this exception")
 }
 
 fn kinds() {

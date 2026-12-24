@@ -69,6 +69,8 @@ Calcite 额外提供的专用命令如下，列在原版命令之后。`gmc` 及
 | `dimension <dimension> [<player>]` | 将玩家传送至指定维度，用于测试 |
 | `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | 查看或切换 Calcite 命令与游戏内提示的语言（在控制台执行时同时切换控制台界面与 Calcite 服务端日志语言） |
 
+为 Paper 制作的插件可以像在 Paper 上那样占用其中某个命令的名称，例如 `/health`。插件启动时日志会提示一次。此时 Calcite 自己的命令为 `/calcite:health`。该名称始终可用，因此请在脚本中使用它。
+
 ## 日志 {#logs}
 
 每条日志会同时输出到控制台和 `logs/latest.log`，格式遵循 Mojang 规范 `[12:04:31] [Server thread/INFO]: ...`。日志轮转策略与原版一致：每次启动以及每日首条日志产生时轮转为 `logs/<day>-<N>.log.gz`，每天最多保留七份。日志的写入、轮转与压缩均在服务端主线程之外执行，磁盘缓慢不会拖慢游戏刻。

@@ -73,7 +73,7 @@ Alle advancements som finnes, også de som bare gir oppskrifter.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 318 | 1.21 | server | ingen | `core` | versjonsuavhengig |
+| 518 | 1.23 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_advancement_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -87,7 +87,7 @@ Hva en advancement er: hvordan den vises, hvor den er i treet sitt og hva som sk
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 319 | 1.21 | server | ingen | `core` | versjonsuavhengig |
+| 519 | 1.23 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_advancement_read(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -105,7 +105,7 @@ Legger til en oppskrift mens serveren kjører. Den er der til `/reload`, en omst
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 340 | 1.21 | server | `world_write` | `core` | versjonsuavhengig |
+| 540 | 1.23 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* recipe_ptr, size_t recipe_len);
@@ -124,7 +124,7 @@ Tar bort en oppskrift til `/reload` eller en omstart, også en fra en datapakke.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 341 | 1.21 | server | `world_write` | `core` | versjonsuavhengig |
+| 541 | 1.23 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_recipe_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -142,7 +142,7 @@ Setter oppskriftene tilbake slik datapakkene har dem, eller tar bort alle.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 342 | 1.21 | server | `world_write` | `core` | versjonsuavhengig |
+| 542 | 1.23 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_recipe_reset(uint64_t ctx, uint32_t empty);
@@ -160,7 +160,7 @@ ID-en til hver oppskrift, i rekkefølgen serveren prøver dem.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 343 | 1.21 | server | ingen | `core` | versjonsuavhengig |
+| 543 | 1.23 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_recipe_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -174,7 +174,7 @@ En oppskrift, slik `recipe_add` tar imot den. `not_found` hvis oppskriften ikke 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 344 | 1.21 | server | ingen | `core` | versjonsuavhengig |
+| 544 | 1.23 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_recipe_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -192,7 +192,7 @@ Det et håndverksrutenett ville laget, uten å lage det. Den bruker oppskriftene
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 345 | 1.21 | server | ingen | `core` | versjonsuavhengig |
+| 545 | 1.23 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, const uint8_t* items_ptr, size_t items_len, uint8_t* out_ptr, size_t out_cap);
@@ -212,7 +212,7 @@ Legger til en blanding for bryggestativer mens serveren kjører. Den bruker én 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 500 | 1.21 | server | `world_write` | `core` | versjonsuavhengig |
+| 700 | 1.23 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
@@ -221,7 +221,7 @@ int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `name` | `str` | ID-en til blandingen, i et hvilket som helst navnerom. |
-| `mix` | `bytes` | En NBT-sammensetning med `input`, det som går i plassene til flaskene, `ingredient` og `result`, en hel gjenstandsstabel med hvilke som helst komponenter. De to første er en ingrediens slik `recipe_add` tar den, eller `calcite:asks` for å bli spurt om hver stabel av hendelsen `brew_mix`. |
+| `mix` | `bytes` | En NBT-sammensetning med `input`, det som går i plassene til flaskene, `ingredient` og `result`, en hel gjenstandsstabel med hvilke som helst komponenter. De to første er en ingrediens slik `recipe_add` tar den, eller `calcite:asks` for å bli spurt om hver stabel av hendelsen `brew_mix`. Plassene slipper inn gjenstander og ikke stabler, så med `calcite:asks` sier du hvilke i `input_items` og `ingredient_items`, som også er ingredienser. Uten den andre blir blandingen aldri brygget, med mindre en annen oppskrift tar gjenstanden til ingrediensen. |
 
 Returnerer 0 når kallet lykkes.
 
@@ -231,7 +231,7 @@ Tar bort en blanding igjen. `not_found` hvis blandingen ikke finnes.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 501 | 1.21 | server | `world_write` | `core` | versjonsuavhengig |
+| 701 | 1.23 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_brew_mix_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -249,7 +249,7 @@ Tar bort alle blandinger plugins har lagt til.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 502 | 1.21 | server | `world_write` | `core` | versjonsuavhengig |
+| 702 | 1.23 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_brew_mix_reset(uint64_t ctx);

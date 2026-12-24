@@ -1,0 +1,164 @@
+module jrt.command_kinds
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bukkit_text.{quoted}
+import jrt.classes.{ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, NULL_POINTER_EXCEPTION}
+import jrt.command_map.{NAME, get_known}
+import jrt.commands.{dispatch, init_named}
+import jrt.lists.{unmodifiable_collection}
+import jrt.maps.{values}
+import jrt.players.{send_json, send_text}
+import jrt.plugins.{parsed_commands}
+import jrt.vm.{Vm}
+
+// Commands that run others, as the `aliases` of Bukkit's `commands.yml` are made of, and what a map and a plugin's
+// description say of their commands. All as recorded on Paper 26.4.1 (asks `Cmds`).
+
+/// The place of the lines a `FormattedCommandAlias` runs, or a `MultipleCommandAlias`'s commands.
+const RUNS: usize = 9
+
+const FAILED: str = "An internal error occurred while attempting to perform this command"
+
+//@ org/bukkit/command/FormattedCommandAlias.<init>(Ljava/lang/String;[Ljava/lang/String;)V
+//@ org/bukkit/command/MultipleCommandAlias.<init>(Ljava/lang/String;[Lorg/bukkit/command/Command;)V
+pub fn init_alias(vm: mut Vm, this: Ref, name: Ref, runs: Ref) ! Thrown {
+    try init_named(mut vm, this, name)
+    vm.put_r(this, RUNS, runs)
+}
+
+fn texts_of(vm: Vm, array: Ref) -> List<String> ! Thrown {
+    var out: List<String> = []
+    for i in 0..try vm.array_length(array) { out.push(try vm.text(try vm.load_r(array, i))) }
+    return out
+}
+
+// A line with the words somebody gave put in for `$1`, `$2-` for the second and all after it, and `$$1` for one
+// that has to be there, or what's wrong. A `\` before a `$` leaves it as it is.
+fn filled(line: String, given: List<String>) -> String ! String {
+    var out = String()
+    var at: usize = 0
+    while let found = line[at..].find("$") {
+        let mark = at + found
+        if mark > at and line.byte_at(mark - 1) == b'\\' {
+            out.push_str(line[at..mark - 1])
+            out.push_str("$")
+            at = mark + 1
+            continue
+        }
+        out.push_str(line[at..mark])
+        var next = mark + 1
+        let needed = line[next..].starts_with("$")
+        if needed { next += 1 }
+        let digits = next
+        while next < line.len() and line.byte_at(next) >= b'0' and line.byte_at(next) <= b'9' { next += 1 }
+        let number = if next == digits { 0usize } else { usize.parse(line[digits..next]) ?? (given.len() + 1) }
+        if number == 0 {
+            fail "Invalid replacement token"
+        }
+        let with_rest = line[next..].starts_with("-")
+        if with_rest { next += 1 }
+        if number <= given.len() {
+            out.push_str(if with_rest { given[number - 1..].join(" ") } else { given[number - 1].copy() })
+        } else if needed {
+            fail "Missing required argument {number}"
+        }
+        at = next
+    }
+    out.push_str(line[at..])
+    return out
+}
+
+/// Runs each of the lines, once all of them can be filled in. Whether one was a command.
+//@ org/bukkit/command/FormattedCommandAlias.execute(Lorg/bukkit/command/CommandSender;Ljava/lang/String;[Ljava/lang/String;)Z
+pub fn execute_formatted(vm: mut Vm, this: Ref, who: Ref, _label: Ref, args: Ref) -> bool ! Thrown {
+    let runs = try vm.get_r(this, RUNS)
+    if runs == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot read the array length because \"<local6>\" is null")
+    }
+    let given = try texts_of(vm, args)
+    var lines: List<String> = []
+    for line in try texts_of(vm, runs) {
+        match filled(line, given) {
+            ok(one) => lines.push(one),
+            err(why) => {
+                try send_text(mut vm, who, why)
+                return false
+            },
+        }
+    }
+    var ran = false
+    for line in lines {
+        // Paper looks at the first word of one that has none, and that ends the command.
+        if line.is_empty() {
+            try send_json(mut vm, who, "\{\"text\":{quoted(FAILED)},\"color\":\"red\"\}")
+            fail vm.raise(ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, "Index 0 out of bounds for length 0")
+        }
+        if try dispatch(mut vm, who, line) { ran = true }
+    }
+    return ran
+}
+
+/// Runs every one of its commands by the name it was typed with. Whether one says it worked.
+//@ org/bukkit/command/MultipleCommandAlias.execute(Lorg/bukkit/command/CommandSender;Ljava/lang/String;[Ljava/lang/String;)Z
+pub fn execute_several(vm: mut Vm, this: Ref, who: Ref, label: Ref, args: Ref) -> bool ! Thrown {
+    let runs = try vm.get_r(this, RUNS)
+    var ran = false
+    for i in 0..try vm.array_length(runs) {
+        let command = try vm.load_r(runs, i)
+        try vm.not_null(command)
+        if (try (vm.hooks.run_command)(mut vm, command, who, label, args)) != 0 { ran = true }
+    }
+    return ran
+}
+
+//@ org/bukkit/command/MultipleCommandAlias.getCommands()[Lorg/bukkit/command/Command;
+pub fn several(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, RUNS)
+}
+
+/// No command says it can be, not even Bukkit's own.
+//@ org/bukkit/command/Command.canBeOverriden()Z
+pub fn can_be_overridden(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return false
+}
+
+//@ org/bukkit/command/Command.getTimingName()Ljava/lang/String;
+pub fn timing_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, NAME)
+}
+
+//@ org/bukkit/command/FormattedCommandAlias.getTimingName()Ljava/lang/String;
+pub fn formatted_timing_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = try vm.get_r(this, NAME)
+    let shown = if name == NULL { String("null") } else { try vm.text(name) }
+    return vm.new_text("Command Forwarder - {shown}")
+}
+
+//@ org/bukkit/command/PluginCommandYamlParser.<init>()V
+pub fn init_parser(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+/// The commands in a plugin's `plugin.yml`, made anew and not registered.
+//@ org/bukkit/command/PluginCommandYamlParser.parse(Lorg/bukkit/plugin/Plugin;)Ljava/util/List;
+pub fn parse_commands(vm: mut Vm, plugin: Ref) -> Ref ! Thrown {
+    if plugin == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"org.bukkit.plugin.Plugin.getDescription()\" because \"plugin\" is null")
+    }
+    let all = try parsed_commands(mut vm, plugin)
+    return vm.new_list(all)
+}
+
+//@ org/bukkit/command/SimpleCommandMap.getCommands()Ljava/util/Collection;
+pub fn map_commands(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let known = try get_known(vm, this)
+    let all = try values(mut vm, known)
+    return try unmodifiable_collection(mut vm, all)
+}
+
+/// The aliases of `commands.yml`. This server has no such file, so there are none to register.
+//@ org/bukkit/command/SimpleCommandMap.registerServerAliases()V
+pub fn register_aliases(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
