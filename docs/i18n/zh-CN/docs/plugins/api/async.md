@@ -227,3 +227,22 @@ int32_t calcite_v1_between_left(uint64_t ctx);
 ```
 
 返回数量。 剩余时间，单位为微秒。
+
+## async_hash
+
+在 tick 之外计算密码的哈希，因为存储和检查密码本来就应当耗时：使用 Argon2、BCrypt 或 PBKDF2。同时只运行少数几个哈希，总共使用 256 MiB 内存，其余的排队等待。无法读取的请求，或超出单个哈希允许开销的请求，返回 `bad_argument`。在 net 作用域中，只有认证提供程序的登录回调以及协议转换插件的登录 `frame` 调用（不含 `closed` 和 `accepted`）可以发起操作。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 654 | 1.26 | region, global, net, server, live | 无 | `async_io` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_async_hash(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `request` | `bytes` | NBT 复合标签：`algorithm` 为 `argon2d`, `argon2i`, `argon2id`, `bcrypt`, `pbkdf2_sha1`, `pbkdf2_sha256`, `pbkdf2_sha384`、`pbkdf2_sha512` 之一，`password` 和 `salt` 为字节数组，`rounds` 为次数，`length` 为要返回的字节数，省略时为 32。Argon2 还有以 KiB 为单位的 `memory`（省略时为 65536）、`lanes`（省略时为 1），以及字节数组 `secret` 和 `data`。 |
+| `callback` | `u32` | 完成时插件的 `on_call` 收到的回调编号。此时 `async_result` 的 `data` 中是哈希的字节。 |
+
+结果： [`handle:async_op`](README.md#handles). 操作。
