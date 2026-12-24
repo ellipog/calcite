@@ -444,11 +444,11 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## entity_death
 
-一个生物死亡。
+一个生物即将死亡。取消后它会以 `revive` 的生命值存活，且不掉落任何东西（在 Calcite 1.21 中添加）。此时击杀者已获得击杀归属，袭击者也已离开袭击。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 26 | 1.0 | region | 否 | `core` |
+| 26 | 1.0 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -460,6 +460,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `source` | [`handle:registry_entry`](README.md#handles) | 否 | 导致受害者死亡的伤害类型（如已知）。 可选。 |
 | `attacker` | [`handle:player`](README.md#handles) | 否 | 造成致命伤害的在线玩家（如已知）。获得击杀归属的玩家可能不同。 可选。 |
 | `direct` | `bool` | 否 | 已知两个实体时，表示伤害是否由致因实体直接造成。 可选。 |
+| `revive` | `f32` | 是 | 取消死亡后剩余的生命值，大于 0 且不超过其最大生命值。省略时为最大生命值。在 Calcite 1.21 中添加。 可选。 |
 
 ## entity_heal
 
@@ -849,11 +850,11 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## player_death
 
-玩家死亡，此时带有消失诅咒的物品已经消失，尚未掉落任何东西。开启 `keepInventory`（或处于旁观模式）时，`drops` 为空且 `xp` 为 0。其他战利品表不在 `drops` 中。
+玩家即将死亡，此时尚未通知任何人，也尚未掉落任何东西。取消后玩家会以 `revive` 的生命值存活，死亡的其他后果都不会发生（在 Calcite 1.21 中添加）。开启 `keepInventory`（或处于旁观模式）时，`drops` 为空且 `xp` 为 0。带有消失诅咒的物品和其他战利品表不在 `drops` 中。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 53 | 1.0 | region | 否 | `core` |
+| 53 | 1.0 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -866,6 +867,16 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `direct` | `bool` | 否 | 已知两个实体时，表示伤害是否由致因实体直接造成。 可选。 |
 | `killer` | [`handle:player`](README.md#handles) | 否 | 获得击杀归属的在线玩家（如有）。 可选。 |
 | `weapon` | `item` | 否 | 受害者死亡时获得击杀归属的玩家的武器快照。 可选。 |
+| `message` | `text` | 是 | 告知所有人并显示在死亡界面上的内容。省略时不通知任何人，界面也不显示原因。在 Calcite 1.21 中添加。 可选。 |
+| `screen_message` | `text` | 是 | 死亡界面显示的内容，代替 `message`。在 Calcite 1.21 中添加。 可选。 |
+| `show_messages` | `bool` | 是 | 是否显示 `message`。除非处理程序更改，否则以 `showDeathMessages` 为准。在 Calcite 1.21 中添加。 可选。 |
+| `keep_inventory` | `bool` | 是 | 是否保留携带的物品。除非处理程序更改，否则以 `keepInventory` 为准。`drops` 无论如何都会掉落。在 Calcite 1.21 中添加。 可选。 |
+| `keep_level` | `bool` | 是 | 是否保留经验。除非处理程序更改，否则以 `keepInventory` 为准。`xp` 无论如何都会掉落。在 Calcite 1.21 中添加。 可选。 |
+| `keep_items` | `list:item` | 是 | 失去其他物品时仍保留的物品。请将它们从 `drops` 中移除，否则每件会变成两件。在 Calcite 1.21 中添加。 可选。 |
+| `respawn_xp` | `i32` | 是 | 重生时获得的经验点数，除非 `keep_level` 已开启。在 Calcite 1.21 中添加。 可选。 |
+| `respawn_level` | `i32` | 是 | 重生时的等级（加上 `respawn_xp` 之前），除非 `keep_level` 已开启。在 Calcite 1.21 中添加。 可选。 |
+| `respawn_total_xp` | `i32` | 是 | 重生时的总经验（加上 `respawn_xp` 之前），除非 `keep_level` 已开启。在 Calcite 1.21 中添加。 可选。 |
+| `revive` | `f32` | 是 | 取消死亡后剩余的生命值，大于 0 且不超过其最大生命值。省略时为最大生命值。在 Calcite 1.21 中添加。 可选。 |
 
 ## player_swing
 
@@ -3321,6 +3332,20 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `attack` | `bool` | 否 | 玩家是否攻击了它，而不是使用它。 |
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 使用时的手。攻击时缺少此字段。 可选。 |
 | `at` | `vec3` | 否 | 点击的位置，相对于实体。攻击时缺少此字段。 可选。 |
+
+## mob_totem
+
+一个生物即将死亡，除非不死图腾救下它。无论它是否持有图腾都会触发，但图腾本来就救不了的情况除外，例如虚空和 `/kill`。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 233 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 该生物。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 持有图腾的手。两只手都没有时省略。 可选。 |
+| `saves` | `bool` | 是 | 它是否存活，存活会消耗图腾。即使没有图腾，处理程序也可以救下它。 |
 
 ## player_join_place
 

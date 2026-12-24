@@ -444,11 +444,11 @@ A player or a mob is about to be hurt. Cancelling it undoes the hit as if it nev
 
 ## entity_death
 
-A mob died.
+A mob is dying. Cancelling keeps it alive with `revive` health, and nothing drops (added in Calcite 1.21). By then its killer has the credit, and a raider has left its raid.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 26 | 1.0 | region | no | `core` |
+| 26 | 1.0 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -460,6 +460,7 @@ A mob died.
 | `source` | [`handle:registry_entry`](README.md#handles) | no | Damage type that killed the victim, when known. Optional. |
 | `attacker` | [`handle:player`](README.md#handles) | no | Connected player who caused the lethal damage, if known. Kill credit can differ. Optional. |
 | `direct` | `bool` | no | Whether the causing entity dealt the damage itself, when both entities are known. Optional. |
+| `revive` | `f32` | yes | The health it's left with where the death is cancelled, more than 0 and up to its most. Left out, it's its most. Added in Calcite 1.21. Optional. |
 
 ## entity_heal
 
@@ -849,11 +850,11 @@ A player attacked or used a spawned fake entity. Only its owning plugin receives
 
 ## player_death
 
-A player died, after Curse of Vanishing items are gone and before anything drops. With `keepInventory` on (or for a spectator), `drops` is empty and `xp` is 0. Separate loot tables aren't in `drops`.
+A player is dying, before anybody's told and before anything drops. Cancelling keeps them alive with `revive` health, and nothing else of it happens (added in Calcite 1.21). With `keepInventory` on (or for a spectator), `drops` is empty and `xp` is 0. Items with Curse of Vanishing and separate loot tables aren't in `drops`.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 53 | 1.0 | region | no | `core` |
+| 53 | 1.0 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -866,6 +867,16 @@ A player died, after Curse of Vanishing items are gone and before anything drops
 | `direct` | `bool` | no | Whether the causing entity dealt the damage itself, when both entities are known. Optional. |
 | `killer` | [`handle:player`](README.md#handles) | no | Connected player credited for the kill, if any. Optional. |
 | `weapon` | `item` | no | The credited player's weapon at death, as a snapshot. Optional. |
+| `message` | `text` | yes | What everyone is told and the death screen shows. Left out, nobody's told and the screen gives no reason. Added in Calcite 1.21. Optional. |
+| `screen_message` | `text` | yes | What the death screen shows instead of `message`. Added in Calcite 1.21. Optional. |
+| `show_messages` | `bool` | yes | Whether `message` is shown at all, as `showDeathMessages` says unless a handler changes it. Added in Calcite 1.21. Optional. |
+| `keep_inventory` | `bool` | yes | Whether they keep what they carry, as `keepInventory` says unless a handler changes it. `drops` drops either way. Added in Calcite 1.21. Optional. |
+| `keep_level` | `bool` | yes | Whether they keep their experience, as `keepInventory` says unless a handler changes it. `xp` drops either way. Added in Calcite 1.21. Optional. |
+| `keep_items` | `list:item` | yes | Items they're left with when they lose the rest. Take them out of `drops`, or there are two of each. Added in Calcite 1.21. Optional. |
+| `respawn_xp` | `i32` | yes | Experience points they get when they respawn, unless `keep_level` is set. Added in Calcite 1.21. Optional. |
+| `respawn_level` | `i32` | yes | The level they respawn with, before `respawn_xp`, unless `keep_level` is set. Added in Calcite 1.21. Optional. |
+| `respawn_total_xp` | `i32` | yes | The total experience they respawn with, before `respawn_xp`, unless `keep_level` is set. Added in Calcite 1.21. Optional. |
+| `revive` | `f32` | yes | The health they're left with where the death is cancelled, more than 0 and up to their most. Left out, it's their most. Added in Calcite 1.21. Optional. |
 
 ## player_swing
 
@@ -3321,6 +3332,20 @@ A player clicked an entity the server doesn't have, such as one a plugin only se
 | `attack` | `bool` | no | Whether they hit it instead of using it. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand they used it with. Missing for a hit. Optional. |
 | `at` | `vec3` | no | Where they clicked, relative to the entity. Missing for a hit. Optional. |
+
+## mob_totem
+
+A mob is about to die, unless a totem of undying saves it. Fired whether or not it holds one, but not for what a totem never saves from, such as the void and `/kill`.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 233 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The mob. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand that holds the totem, left out where neither does. Optional. |
+| `saves` | `bool` | yes | Whether it lives, which uses the totem up. A handler can save it without one too. |
 
 ## player_join_place
 

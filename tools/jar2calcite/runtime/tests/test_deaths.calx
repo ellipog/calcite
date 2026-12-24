@@ -1,0 +1,293 @@
+// Deaths of players and mobs, a totem that saves them or doesn't, and what listeners change of them:
+// what drops, what's kept, what's said and the experience, against the stand-in host.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{
+    CRAFT_PLAYER, ENTITY_DEATH_EVENT, ENTITY_RESURRECT_EVENT, EVENT_PRIORITY, ILLEGAL_ARGUMENT_EXCEPTION, JAVA_PLUGIN, OBJECT, PLAYER_DEATH_EVENT,
+}
+import jrt.component.{component_from_json, json_of}
+import jrt.deaths
+import jrt.entity_host.{body, spawn}
+import jrt.enums_bukkit.{known}
+import jrt.events
+import jrt.game.{listed}
+import jrt.happenings.{Happening, Reply}
+import jrt.items.{stack_ref}
+import jrt.life_events
+import jrt.lists.{clear_list}
+import jrt.object.{text_of}
+import jrt.outside.{Place}
+import jrt.plugins
+import jrt.vm.{Vm}
+import std.nbt.{Tag, parse_snbt}
+
+const PLUGIN_YML: str = ##"
+    name: Deaths
+    version: '1.0'
+    main: a.Main
+    "##
+
+const STONES: str = "\{count:3,id:\"minecraft:stone\"\}"
+const SWORD: str = "\{count:1,id:\"minecraft:iron_sword\"\}"
+
+fn main() {
+    unchanged()
+    changed()
+    kept()
+    revived()
+    wrong_health()
+    mobs()
+    totems()
+    println("deaths: all passed")
+}
+
+/// A machine with a plugin that's enabled, a world and Ann, who's player 1.
+fn server(does: fn(mut Vm, Ref, Ref, Ref) ! Thrown) -> Vm {
+    var vm = start()
+    vm.resources.insert("plugin.yml", String(PLUGIN_YML).to_bytes())
+    vm.host.add_world("minecraft:overworld", -64, 384)
+    _ = vm.host.add_player("Ann", 1.5, 64.0, -2.5)
+    let made = vm.new_object(JAVA_PLUGIN)
+    plugins.init(mut vm, made)!
+    plugins.load(mut vm, made)
+    assert(plugins.enable(mut vm, made), "the plugin is enabled")
+    // A player's death comes to those who listen for any.
+    for class in [ENTITY_DEATH_EVENT, ENTITY_RESURRECT_EVENT] {
+        let kind = vm.class_object(class)
+        let listener = vm.new_object(OBJECT)
+        let executor = vm.new_object(OBJECT)
+        let priority = known(mut vm, EVENT_PRIORITY, "NORMAL")
+        let name = vm.new_text("Deaths")
+        let plugin = plugins.plugin_named(mut vm, NULL, name)!
+        events.register_event(mut vm, NULL, kind, listener, priority, executor, plugin)!
+    }
+    vm.hooks.execute_event = does
+    // So that nothing else has Ann's number.
+    _ = born(mut vm, "pig")
+    return vm
+}
+
+/// The handle of a new entity.
+fn born(vm: mut Vm, kind: str) -> i32 {
+    let at = Place { world: "minecraft:overworld", x: 4.5, y: 65.0, z: 4.5, yaw: 0.0, pitch: 0.0 }
+    let who = spawn(mut vm.host, "minecraft:{kind}", at, Tag.Compound(LinkedMap())) else panic("not there")
+    vm.host.done.clear()
+    let has = body(vm.host, who) else panic("no body")
+    return has.number
+}
+
+type Told = fn(mut Vm, Happening, mut Reply)
+
+/// What a handler answers to an event with these fields.
+fn ask(vm: mut Vm, run: Told, fields: String) -> String {
+    let Tag.Compound(all) = parse_snbt("\{{fields}\}")! else panic("no fields")
+    var reply = Reply()
+    run(mut vm, Happening { fields: all }, mut reply)
+    let says = reply.changes.map(|c| "{c.0}={c.1}").join(" ")
+    return if reply.cancelled ?? false { "cancelled {says}".trim() } else { says }
+}
+
+/// Ann's death, with three stones and a sword to drop.
+fn anns(keeps: bool) -> String {
+    let flag = if keeps { "1b" } else { "0b" }
+    let left: String = if keeps { "" } else { "{STONES},{SWORD}" }
+    let xp = if keeps { 0 } else { 21 }
+    return "player:1L,drops:[{left}],xp:{xp},message:\"Ann died\",show_messages:1b,keep_inventory:{flag},keep_level:{flag}"
+}
+
+fn saw(vm: mut Vm) -> String {
+    let all = vm.host.done.join("\n")
+    vm.host.done.clear()
+    return all
+}
+
+fn same(is: String, should: String) {
+    assert(is == should, "\nis:     {is}\nshould: {should}")
+}
+
+fn texts(vm: mut Vm, list: Ref) -> String {
+    var all: List<String> = []
+    for o in listed(vm, list) {
+        all.push(text_of(mut vm, o)!)
+    }
+    return all.join(", ")
+}
+
+fn said(vm: Vm, o: Ref) -> String {
+    return if o == NULL { "null" } else { json_of(vm, o)! }
+}
+
+fn seen(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let drops = vm.peek_r(event, 3)
+    let what = texts(mut vm, drops)
+    var line = "[{what}] xp {vm.peek_i(event, 2)} revive {vm.peek_d(event, 3)}"
+    if vm.is_a(event, PLAYER_DEATH_EVENT) {
+        let message = said(vm, vm.peek_r(event, 6))
+        let screen = said(vm, vm.peek_r(event, 7))
+        let flags = [7usize, 11, 12, 13].map(|at| "{vm.peek_i(event, at)}").join(" ")
+        line = "{line} {message} {screen} shows, drops xp, keeps level, items: {flags}"
+    }
+    vm.host.done.push(line)
+}
+
+fn unchanged() {
+    var vm = server(seen)
+    same(ask(mut vm, deaths.player_died, anns(false)), "")
+    same(saw(mut vm), "[ItemStack\{STONE x 3\}, ItemStack\{IRON_SWORD x 1\}] xp 21 revive 20.0 \"Ann died\" null shows, drops xp, keeps level, items: 1 1 0 0")
+    same(ask(mut vm, deaths.player_died, anns(true)), "")
+    same(saw(mut vm), "[] xp 0 revive 20.0 \"Ann died\" null shows, drops xp, keeps level, items: 1 1 1 1")
+    // Nobody's told anything, by a command that said so.
+    same(ask(mut vm, deaths.player_died, "player:1L,drops:[],xp:0,show_messages:0b"), "")
+    same(saw(mut vm), "[] xp 0 revive 20.0 null null shows, drops xp, keeps level, items: 0 1 0 0")
+}
+
+fn changes(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let message = try component_from_json(mut vm, "\"Ann fell\"")
+    vm.put_r(event, 6, message)
+    let screen = try component_from_json(mut vm, "\"You fell\"")
+    vm.put_r(event, 7, screen)
+    vm.put_i(event, 7, 0)
+    vm.put_i(event, 8, 5)
+    vm.put_i(event, 9, 3)
+    vm.put_i(event, 10, 40)
+    vm.put_i(event, 11, 0)
+    let apples = stack_ref(mut vm, parse_snbt("\{id:\"minecraft:apple\",count:2\}")!)
+    let drops = vm.peek_r(event, 3)
+    _ = try (vm.hooks.add)(mut vm, drops, apples)
+}
+
+fn silent(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    vm.put_r(event, 6, NULL)
+    vm.put_i(event, 2, -4)
+}
+
+fn changed() {
+    var vm = server(changes)
+    let apples = "\{count:2,id:\"minecraft:apple\"\}"
+    same(
+        ask(mut vm, deaths.player_died, anns(false)),
+        "drops=[{STONES},{SWORD},{apples}] xp=0 message=\"Ann fell\" screen_message=\"You fell\" show_messages=0b respawn_xp=5 respawn_level=3 respawn_total_xp=40",
+    )
+    vm.hooks.execute_event = silent
+    same(ask(mut vm, deaths.player_died, anns(false)), "xp=0 message=END")
+}
+
+fn keeps_one(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let drops = vm.peek_r(event, 3)
+    let sword = listed(vm, drops)[1]
+    let stays = deaths.items_to_keep(mut vm, event)
+    assert(deaths.items_to_keep(mut vm, event) == stays, "the same list each time")
+    _ = try (vm.hooks.add)(mut vm, stays, sword)
+}
+
+/// What `/gamerule keepInventory true` does, for one death.
+fn keeps_all(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    vm.put_i(event, 12, 1)
+    vm.put_i(event, 13, 1)
+    let drops = vm.peek_r(event, 3)
+    try clear_list(mut vm, drops)
+    vm.put_i(event, 2, 0)
+    // A list nothing is put in says nothing.
+    _ = deaths.items_to_keep(mut vm, event)
+}
+
+/// And the other way round.
+fn loses_all(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    vm.put_i(event, 12, 0)
+    vm.put_i(event, 13, 0)
+}
+
+fn kept() {
+    var vm = server(keeps_one)
+    same(ask(mut vm, deaths.player_died, anns(false)), "keep_items=[{SWORD}]")
+    vm.hooks.execute_event = keeps_all
+    same(ask(mut vm, deaths.player_died, anns(false)), "drops=[] xp=0 keep_level=1b keep_inventory=1b")
+    vm.hooks.execute_event = loses_all
+    same(ask(mut vm, deaths.player_died, anns(true)), "keep_level=0b keep_inventory=0b")
+}
+
+fn cancels(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    // What else is changed doesn't count then.
+    vm.put_i(event, 2, 99)
+    try events.set_cancelled(mut vm, event, true)
+}
+
+fn cancels_hurt(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    try deaths.set_revive_health(mut vm, event, 6.5)
+    try events.set_cancelled(mut vm, event, true)
+}
+
+fn revived() {
+    var vm = server(cancels)
+    same(ask(mut vm, deaths.player_died, anns(false)), "cancelled")
+    vm.hooks.execute_event = cancels_hurt
+    same(ask(mut vm, deaths.player_died, anns(false)), "cancelled revive=6.5f")
+}
+
+fn too_much(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    for health in [0.0, -1.0, 20.5, f64.NAN] {
+        let is_wrong = if let err(e) = deaths.set_revive_health(mut vm, event, health) {
+            if let Thrown.Ex(o) = e { vm.is_a(o, ILLEGAL_ARGUMENT_EXCEPTION) } else { false }
+        } else {
+            false
+        }
+        assert(is_wrong, "{health} is refused")
+    }
+    try deaths.set_revive_health(mut vm, event, 20.0)
+}
+
+fn wrong_health() {
+    var vm = server(too_much)
+    same(ask(mut vm, deaths.player_died, anns(false)), "")
+}
+
+fn mobs_drop(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    assert(not vm.is_a(vm.peek_r(event, 1), CRAFT_PLAYER), "a mob")
+    vm.put_i(event, 2, 7)
+    let drops = vm.peek_r(event, 3)
+    try clear_list(mut vm, drops)
+}
+
+fn mobs() {
+    var vm = server(seen)
+    let cow = born(mut vm, "cow")
+    let cows = "entity:{cow}L,drops:[{STONES}],xp:2"
+    same(ask(mut vm, deaths.died, cows.copy()), "")
+    same(saw(mut vm), "[ItemStack\{STONE x 3\}] xp 2 revive 20.0")
+    vm.hooks.execute_event = mobs_drop
+    same(ask(mut vm, deaths.died, cows.copy()), "drops=[] xp=7")
+    vm.hooks.execute_event = cancels
+    same(ask(mut vm, deaths.died, cows.copy()), "cancelled")
+    vm.hooks.execute_event = cancels_hurt
+    same(ask(mut vm, deaths.died, cows), "cancelled revive=6.5f")
+}
+
+fn sees_totem(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let hand = vm.peek_r(event, 2)
+    let which = if hand == NULL { String("no hand") } else { text_of(mut vm, hand)! }
+    let is_off = try events.is_cancelled(vm, event)
+    vm.host.done.push("{which} {is_off}")
+}
+
+fn turns_totem(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let is_off = try events.is_cancelled(vm, event)
+    try events.set_cancelled(mut vm, event, not is_off)
+}
+
+/// A mob's and a player's are told alike.
+fn totems() {
+    var vm = server(sees_totem)
+    let cow = born(mut vm, "cow")
+    let rows: List<(Told, String)> = [(life_events.may_live, "player:1L"), (life_events.mob_may_live, "entity:{cow}L")]
+    for (run, who) in rows {
+        vm.hooks.execute_event = sees_totem
+        same(ask(mut vm, run, "{who},hand:1,saves:1b"), "")
+        same(saw(mut vm), "OFF_HAND false")
+        same(ask(mut vm, run, "{who},saves:0b"), "")
+        same(saw(mut vm), "no hand true")
+        vm.hooks.execute_event = turns_totem
+        same(ask(mut vm, run, "{who},hand:0,saves:1b"), "saves=0b")
+        same(ask(mut vm, run, "{who},saves:0b"), "saves=1b")
+    }
+    same(ask(mut vm, life_events.mob_may_live, "entity:4040L,saves:0b"), "")
+}

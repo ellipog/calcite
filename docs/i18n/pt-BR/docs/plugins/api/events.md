@@ -444,11 +444,11 @@ Um jogador ou uma criatura está prestes a sofrer dano. Se você cancelar, é co
 
 ## entity_death
 
-Uma criatura morreu.
+Uma criatura está prestes a morrer. Se for cancelado, ela continua viva com `revive` de vida e nada cai (adicionado no Calcite 1.21). A essa altura, quem a matou já recebeu o crédito e um saqueador já deixou a invasão.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 26 | 1.0 | region | não | `core` |
+| 26 | 1.0 | region | sim | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -460,6 +460,7 @@ Uma criatura morreu.
 | `source` | [`handle:registry_entry`](README.md#handles) | não | Tipo de dano que matou a vítima, se conhecido. Opcional. |
 | `attacker` | [`handle:player`](README.md#handles) | não | Jogador conectado que causou o dano fatal, se conhecido. O crédito pela morte pode ser de outro jogador. Opcional. |
 | `direct` | `bool` | não | Indica se a própria entidade causadora infligiu o dano, quando ambas as entidades são conhecidas. Opcional. |
+| `revive` | `f32` | sim | A vida com que ela fica se a morte for cancelada, maior que 0 e no máximo a vida máxima. Se faltar, é a vida máxima. Adicionado no Calcite 1.21. Opcional. |
 
 ## entity_heal
 
@@ -849,11 +850,11 @@ Um jogador atacou ou usou uma entidade falsa visível. Apenas o plugin propriet�
 
 ## player_death
 
-Um jogador morreu, depois que os itens com Maldição do Desaparecimento sumiram e antes que algo caísse. Com `keepInventory` ligado (ou para um espectador), `drops` fica vazio e `xp` é 0. Outras tabelas de saque não estão em `drops`.
+Um jogador está prestes a morrer, antes que alguém seja avisado e antes que algo caia. Se for cancelado, ele continua vivo com `revive` de vida e nada mais da morte acontece (adicionado no Calcite 1.21). Com `keepInventory` ligado (ou para um espectador), `drops` fica vazio e `xp` é 0. Itens com Maldição do Desaparecimento e outras tabelas de saque não estão em `drops`.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 53 | 1.0 | region | não | `core` |
+| 53 | 1.0 | region | sim | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -866,6 +867,16 @@ Um jogador morreu, depois que os itens com Maldição do Desaparecimento sumiram
 | `direct` | `bool` | não | Indica se a própria entidade causadora infligiu o dano, quando ambas as entidades são conhecidas. Opcional. |
 | `killer` | [`handle:player`](README.md#handles) | não | Jogador conectado que recebeu o crédito pela morte, se houver. Opcional. |
 | `weapon` | `item` | não | Instantâneo da arma do jogador que recebeu o crédito no momento da morte. Opcional. |
+| `message` | `text` | sim | O que é dito a todos e o que a tela de morte mostra. Se faltar, ninguém é avisado e a tela não dá nenhum motivo. Adicionado no Calcite 1.21. Opcional. |
+| `screen_message` | `text` | sim | O que a tela de morte mostra no lugar de `message`. Adicionado no Calcite 1.21. Opcional. |
+| `show_messages` | `bool` | sim | Se `message` é mostrado, como diz `showDeathMessages`, a menos que um manipulador mude isso. Adicionado no Calcite 1.21. Opcional. |
+| `keep_inventory` | `bool` | sim | Se ele mantém o que carrega, como diz `keepInventory`, a menos que um manipulador mude isso. `drops` cai de qualquer forma. Adicionado no Calcite 1.21. Opcional. |
+| `keep_level` | `bool` | sim | Se ele mantém a experiência, como diz `keepInventory`, a menos que um manipulador mude isso. `xp` cai de qualquer forma. Adicionado no Calcite 1.21. Opcional. |
+| `keep_items` | `list:item` | sim | Itens com que ele fica quando perde o resto. Tire-os de `drops`, ou haverá dois de cada. Adicionado no Calcite 1.21. Opcional. |
+| `respawn_xp` | `i32` | sim | Pontos de experiência que ele recebe ao renascer, a menos que `keep_level` esteja ligado. Adicionado no Calcite 1.21. Opcional. |
+| `respawn_level` | `i32` | sim | O nível com que ele renasce, antes de somar `respawn_xp`, a menos que `keep_level` esteja ligado. Adicionado no Calcite 1.21. Opcional. |
+| `respawn_total_xp` | `i32` | sim | A experiência total com que ele renasce, antes de somar `respawn_xp`, a menos que `keep_level` esteja ligado. Adicionado no Calcite 1.21. Opcional. |
+| `revive` | `f32` | sim | A vida com que ele fica se a morte for cancelada, maior que 0 e no máximo a vida máxima. Se faltar, é a vida máxima. Adicionado no Calcite 1.21. Opcional. |
 
 ## player_swing
 
@@ -3321,6 +3332,20 @@ Um jogador clicou em uma entidade que o servidor não tem, como uma que um plugi
 | `attack` | `bool` | não | Se ele a golpeou em vez de usá-la. |
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão que ele usou. Ausente para um golpe. Opcional. |
 | `at` | `vec3` | não | Onde ele clicou, em relação à entidade. Ausente para um golpe. Opcional. |
+
+## mob_totem
+
+Uma criatura está prestes a morrer, a menos que um totem da imortalidade a salve. É disparado quer ela segure um ou não, mas não para aquilo de que um totem nunca salva, como o vazio e o `/kill`.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 233 | 1.21 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A criatura. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão que segura o totem. Falta se nenhuma o segura. Opcional. |
+| `saves` | `bool` | sim | Se ela sobrevive, o que gasta o totem. Um manipulador também pode salvá-la sem um. |
 
 ## player_join_place
 
