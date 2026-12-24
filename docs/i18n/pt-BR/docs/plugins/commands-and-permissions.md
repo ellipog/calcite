@@ -214,7 +214,7 @@ Um cliente completa e confere um comando pela árvore de comandos que o servidor
 
 | Chave | Contém |
 | --- | --- |
-| `commands` | Uma lista dos handles que `command_register` retornou para os comandos. |
+| `commands` | Uma lista dos handles que `command_register` retornou para os comandos. Se estiver vazia, o primeiro nó é uma palavra que só o cliente conhece, mostrada no lugar do comando com esse nome, se houver. |
 | `nodes` | Uma lista dos nós da árvore, o próprio comando primeiro. Se estiver vazia, o comando não é mostrado ao jogador. |
 
 Um nó é um compound:

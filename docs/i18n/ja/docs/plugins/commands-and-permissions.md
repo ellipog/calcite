@@ -214,7 +214,7 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 
 | キー | 内容 |
 | --- | --- |
-| `commands` | `command_register` が返したコマンドのハンドルのリスト。 |
+| `commands` | `command_register` が返したコマンドのハンドルのリスト。空にすると、最初のノードはクライアントだけが知る単語になり、同じ名前のコマンドがあればその代わりに表示されます。 |
 | `nodes` | ツリーのノードのリスト。最初はコマンド自身です。空にすると、そのコマンドはプレイヤーに表示されません。 |
 
 ノードはコンパウンドです：

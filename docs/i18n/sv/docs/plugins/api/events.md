@@ -1678,7 +1678,7 @@ En spelares klient är på väg att få kommandona som den visar och komplettera
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `commands` | `list:str` | ja | Kommandonas namn, utan `/`. |
-| `trees` | `list:nbt` | ja | Argumenten som klienten visar för dina kommandon i stället för dem de registrerades med: en lista, tom från början, där du lägger till compounds med `commands`, deras handtag, och `nodes`. Utan noder visar klienten inget av dem. Servern läser fortfarande ett kommando så som det registrerades. |
+| `trees` | `list:nbt` | ja | Argumenten som klienten visar för dina kommandon i stället för dem de registrerades med: en lista, tom från början, där du lägger till compounds med `commands`, deras handtag, och `nodes`. Utan noder visar klienten inget av dem. Utan `commands` är den första noden ett ord som bara klienten känner till, i stället för kommandot med det namnet om det finns ett. Servern läser fortfarande ett kommando så som det registrerades. |
 
 ## client_options
 

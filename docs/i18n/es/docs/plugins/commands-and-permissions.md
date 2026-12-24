@@ -214,7 +214,7 @@ Un cliente completa y comprueba un comando con el árbol de comandos que le env�
 
 | Clave | Contiene |
 | --- | --- |
-| `commands` | Una lista con los handles que devolvió `command_register` para los comandos. |
+| `commands` | Una lista con los handles que devolvió `command_register` para los comandos. Si está vacía, el primer nodo es una palabra que solo conoce el cliente, y se muestra en lugar del comando de ese nombre si lo hay. |
 | `nodes` | Una lista con los nodos del árbol, el propio comando primero. Si está vacía, el comando no se muestra al jugador. |
 
 Un nodo es un compuesto:

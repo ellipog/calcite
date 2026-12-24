@@ -1678,7 +1678,7 @@ Klienten til en spiller er i ferd med å få sendt kommandoene den viser og full
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `commands` | `list:str` | ja | Navnene på kommandoene, uten `/`. |
-| `trees` | `list:nbt` | ja | Argumentene klienten viser for kommandoene dine i stedet for dem de ble registrert med: en liste, tom til å begynne med, der du legger til compounds med `commands`, handlene deres, og `nodes`. Uten noder viser klienten ingen av dem. Serveren leser fortsatt en kommando slik den ble registrert. |
+| `trees` | `list:nbt` | ja | Argumentene klienten viser for kommandoene dine i stedet for dem de ble registrert med: en liste, tom til å begynne med, der du legger til compounds med `commands`, handlene deres, og `nodes`. Uten noder viser klienten ingen av dem. Uten `commands` er den første noden et ord som bare klienten kjenner, i stedet for kommandoen med det navnet hvis det finnes en. Serveren leser fortsatt en kommando slik den ble registrert. |
 
 ## client_options
 

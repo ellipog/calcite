@@ -1678,7 +1678,7 @@ O cliente de um jogador está prestes a receber os comandos que mostra e complet
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `commands` | `list:str` | sim | Os nomes dos comandos, sem a `/`. |
-| `trees` | `list:nbt` | sim | Os argumentos que o cliente mostra dos seus comandos no lugar daqueles com que foram registrados: uma lista, vazia no início, à qual se adicionam compostos de `commands`, os handles deles, e `nodes`. Sem nós, o cliente não mostra nenhum deles. O servidor continua lendo cada comando como foi registrado. |
+| `trees` | `list:nbt` | sim | Os argumentos que o cliente mostra dos seus comandos no lugar daqueles com que foram registrados: uma lista, vazia no início, à qual se adicionam compostos de `commands`, os handles deles, e `nodes`. Sem nós, o cliente não mostra nenhum deles. Sem `commands`, o primeiro nó é uma palavra que só o cliente conhece, no lugar do comando com esse nome, se houver. O servidor continua lendo cada comando como foi registrado. |
 
 ## client_options
 

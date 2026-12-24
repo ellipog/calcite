@@ -214,7 +214,7 @@ En klient fullfører og sjekker en kommando ut fra kommandotreet serveren sender
 
 | Nøkkel | Inneholder |
 | --- | --- |
-| `commands` | En liste over håndtakene `command_register` returnerte for kommandoene. |
+| `commands` | En liste over håndtakene `command_register` returnerte for kommandoene. Er den tom, er den første noden et ord som bare klienten kjenner. Det vises i stedet for kommandoen med det navnet, hvis det finnes en. |
 | `nodes` | En liste over nodene i treet, med selve kommandoen først. Er den tom, får ikke spilleren se kommandoen. |
 
 En node er en compound:

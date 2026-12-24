@@ -214,7 +214,7 @@ A client completes and checks a command by the tree of commands the server sends
 
 | Key | Holds |
 | --- | --- |
-| `commands` | A list of the handles `command_register` returned for the commands. |
+| `commands` | A list of the handles `command_register` returned for the commands. If it's empty, the first node is a word that only the client knows, shown in place of the command of that name if there is one. |
 | `nodes` | A list of the tree's nodes, the command itself first. If it's empty, the player isn't shown the command. |
 
 A node is a compound:

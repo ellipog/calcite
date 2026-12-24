@@ -1,0 +1,126 @@
+module jrt.suggestion_events
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.brigadier.{message_json}
+import jrt.classes.{ASYNC_PLAYER_SEND_SUGGESTIONS_EVENT, COMPONENT_MESSAGE}
+import jrt.events.{new_event}
+import jrt.game.{add_to, elements, log_thrown}
+import jrt.happenings.{Happening, Reply}
+import jrt.items.{tag_component}
+import jrt.player_events.{tell}
+import jrt.players.{player_ref}
+import jrt.text_tags.{json_tag}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// Paper's event of what a player's client is about to be told completes the line it asked about. The others come
+// before it, whose `jrt.server_events` is before this in the order the events of one kind are made.
+
+/// The places of what's suggested and of the line, with its slash.
+const SUGGESTIONS: usize = 2
+const BUFFER: usize = 3
+
+// What a client is told: where in the line the suggestions go, how much of it they replace, and each with what's
+// shown beside it.
+struct Answer {
+    from: i32
+    length: i32
+    texts: List<String>
+    beside: List<(String, Tag)>
+}
+
+//@on tab_complete com/destroystokyo/paper/event/brigadier/AsyncPlayerSendSuggestionsEvent
+pub fn answered(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let player = player_ref(mut vm, who)
+    let line = vm.new_text("/{e.text("command") ?? ""}")
+    var texts: List<String> = []
+    if let List(all) = reply.now(e, "suggestions") {
+        for t in all {
+            if let one = t.as_str() { texts.push(one.copy()) }
+        }
+    }
+    var beside: List<(String, Tag)> = []
+    if let List(all) = reply.now(e, "tooltips") {
+        for t in all {
+            if let of = (t.get("text") ?? Tag.End).as_str() {
+                beside.push((of.copy(), t.get("tooltip") ?? Tag.End))
+            }
+        }
+    }
+    let had = Answer {
+        from: i32.wrap(reply.now(e, "from").as_int() ?? 0),
+        length: i32.wrap(reply.now(e, "length").as_int() ?? 0),
+        texts: texts,
+        beside: beside,
+    }
+    match changed(mut vm, player, line, had) {
+        ok(some(now)) => {
+            reply.set("suggestions", Tag.List(now.texts.map(|t| Tag.String(t.copy()))))
+            reply.set("from", Tag.Int(now.from))
+            reply.set("length", Tag.Int(now.length))
+            var all: List<Tag> = []
+            for (text, shown) in now.beside {
+                var one = LinkedMap<String, Tag>()
+                one.insert("text", Tag.String(text.copy()))
+                one.insert("tooltip", shown.copy())
+                all.push(Tag.Compound(one))
+            }
+            reply.set("tooltips", Tag.List(all))
+        },
+        ok(none) => {},
+        err(why) => log_thrown(mut vm, "ERROR", "Could not tell plugins what a player's line is completed with", why),
+    }
+}
+
+// Tells the event, and gives what's to be sent if that's something else now.
+fn changed(vm: mut Vm, player: Ref, line: Ref, had: Answer) -> Answer? ! Thrown {
+    let given = try suggestions_of(mut vm, had)
+    let before = try read(mut vm, given)
+    let event = new_event(mut vm, ASYNC_PLAYER_SEND_SUGGESTIONS_EVENT, player)
+    vm.put_r(event, SUGGESTIONS, given)
+    vm.put_r(event, BUFFER, line)
+    if tell(mut vm, event) {
+        return some(Answer { from: had.from, length: had.length, texts: [], beside: [] })
+    }
+    let held = vm.peek_r(event, SUGGESTIONS)
+    let now = try read(mut vm, held)
+    return if now == before { none } else { some(now) }
+}
+
+// Brigadier counts from the slash, and the server from after it.
+fn suggestions_of(vm: mut Vm, had: Answer) -> Ref ! Thrown {
+    let range = try (vm.hooks.new_range)(mut vm, had.from + 1, had.from + 1 + had.length)
+    let list = vm.new_list([])
+    for t in had.texts {
+        var message = NULL
+        if let at = had.beside.position(|b| b.0 == t) {
+            let shown = tag_component(mut vm, some(had.beside[at].1.copy()))
+            message = vm.new_object(COMPONENT_MESSAGE)
+            vm.put_r(message, 0, shown)
+        }
+        let text = vm.new_text(t.copy())
+        let one = try (vm.hooks.new_suggestion)(mut vm, range, text, message)
+        add_to(mut vm, list, one)
+    }
+    return try (vm.hooks.new_suggestions)(mut vm, range, list)
+}
+
+// The range of them all counts, and not one's own.
+fn read(vm: mut Vm, given: Ref) -> Answer ! Thrown {
+    let range = try (vm.hooks.suggestions_range)(mut vm, given)
+    let start = try (vm.hooks.range_start)(mut vm, range)
+    let end = try (vm.hooks.range_end)(mut vm, range)
+    var out = Answer { from: (start - 1).max(0), length: (end - start).max(0), texts: [], beside: [] }
+    let list = try (vm.hooks.suggestion_list)(mut vm, given)
+    for one in try elements(mut vm, list) {
+        let held = try (vm.hooks.suggestion_text)(mut vm, one)
+        let text = try vm.text(held)
+        let about = try (vm.hooks.suggestion_tooltip)(mut vm, one)
+        if let json = try message_json(mut vm, about) {
+            out.beside.push((text.copy(), json_tag(json)))
+        }
+        out.texts.push(text)
+    }
+    return out
+}

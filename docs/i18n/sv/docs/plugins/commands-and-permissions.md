@@ -214,7 +214,7 @@ En klient kompletterar och kontrollerar ett kommando utifrån det kommandoträd 
 
 | Nyckel | Innehåller |
 | --- | --- |
-| `commands` | En lista med handtagen som `command_register` returnerade för kommandona. |
+| `commands` | En lista med handtagen som `command_register` returnerade för kommandona. Är den tom är den första noden ett ord som bara klienten känner till. Det visas i stället för kommandot med det namnet, om det finns ett. |
 | `nodes` | En lista med trädets noder, med själva kommandot först. Är den tom får spelaren inte se kommandot. |
 
 En nod är ett compound:

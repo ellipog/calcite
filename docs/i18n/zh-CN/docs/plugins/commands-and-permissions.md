@@ -214,7 +214,7 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 
 | 键 | 内容 |
 | --- | --- |
-| `commands` | `command_register` 为这些命令返回的句柄列表。 |
+| `commands` | `command_register` 为这些命令返回的句柄列表。列表为空时，第一个节点是只有客户端知道的单词；如果已有同名命令，就代替它显示。 |
 | `nodes` | 命令树的节点列表，第一个是命令本身。列表为空时，不向玩家显示该命令。 |
 
 节点是一个复合标签：
