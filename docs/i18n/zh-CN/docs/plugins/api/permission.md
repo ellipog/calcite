@@ -104,3 +104,39 @@ int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const u
 | `nodes` | `bytes` | 一个 NBT 复合标签，每个权限一个字节，最多 4096 个：玩家拥有则为 1，否则为 0。 |
 
 成功时返回 0。
+
+## permission_answers
+
+让服务器就插件未用 `player_set_permissions` 说明的权限节点询问该插件玩家是否拥有，或停止询问。询问以目标为空的 `provider` 类调用进行：输入依次为操作（`u32`，值为 0）、玩家的句柄（`u64`）和节点，输出为一个字节，拥有为 1，没有为 0，不表态为 2。只有其他插件在 global 或 server 作用域中的检查会等待答复，区域中的检查从不等待。答复会一直保留，直到插件为该玩家调用 `player_set_permissions` 或再次调用本函数。多个插件都作答时，询问最后调用本函数的那个。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 650 | 1.23 | region, global, server, live | `player_admin` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_permission_answers(uint64_t ctx, uint32_t on);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `on` | `bool` | 是否询问该插件。 |
+
+成功时返回 0。
+
+## permission_nodes
+
+插件注册的权限节点及其命令所需的节点，供决定谁拥有它们的插件使用。结果是一个 NBT 复合标签：`version` 是一个 long，在增加或移除节点时改变；除非它等于 `seen`，否则还有 `nodes`，即每个节点一个字节的复合标签，值为其 `PermissionDefault`。没有插件注册过的节点为 `op_level_4`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 652 | 1.23 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `seen` | `u64` | 插件已有的版本，没有则为 0。 |
+
+结果： `bytes`. 这些节点，为 NBT 复合标签。

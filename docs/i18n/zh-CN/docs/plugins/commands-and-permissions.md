@@ -283,7 +283,9 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 | `permission_register_namespace(prefix, granted_to)` | 为 `prefix` 下的每个节点设置默认值，包括之后才首次使用的节点，例如 `homes.warp` 下的 `homes.warp.spawn`。不包括前缀本身。在插件卸载之前一直有效。仅限全局实例的加载阶段。 | 前缀不是插件的 ID 且不在其下、超过 126 字节，或默认值大于 5 时返回 `bad_argument`。加载之后调用返回 `wrong_phase`。 |
 | `permission_check(player, node)` | 玩家是否拥有该节点：1 表示是，0 表示否。如果有插件声明了权限提供者，则询问该提供者，否则按默认值和玩家的管理员等级判断。区域、全局实例和 net。 | 句柄不是玩家的句柄时返回 `bad_handle`。服务器不认识该玩家时返回 `stale_handle`。在权限提供者自己的检查中调用时返回 `denied`。 |
 | `player_set_permissions(player, nodes)` | 给予或收回玩家的节点，不论其他设置怎么说。`nodes` 是 NBT compound，每个节点一个 byte，值为 1 或 0。它会替换该插件此前对该玩家的全部设置，因此传空 compound 即可撤回。多个插件不一致时，以最后一次调用为准。有效期到玩家离开或插件重载为止。区域或全局实例。需要 `player_admin`。 | 节点无效时返回 `bad_argument`。超过 4096 个节点返回 `budget_exceeded`。玩家已离开时返回 `stale_handle`。 |
+| `permission_answers(on)` | 让服务器就插件未用 `player_set_permissions` 说明的节点询问该插件，或停止询问。此后，其他插件在 global 或 server 作用域中的 `permission_check` 会等待答复。插件在目标为 0 的 `provider` 类调用中作答，方式与权限提供者相同。区域中的检查从不等待。答复会一直保留，直到插件再次说明该玩家的权限。多个插件都调用时，询问最后调用的那个。区域或全局实例。需要 `player_admin`。 | |
+| `permission_nodes(seen)` | 插件注册的节点及其命令所需的节点，各带其 `PermissionDefault`，以及一个 `version`。下次把它作为 `seen` 传入，若没有变化就不再返回节点。区域、全局实例和 net。 | |
 
-同时适用多个时，`player_set_permissions` 对该玩家的设置优先，其次是权限提供者的答复，再次是节点自己的注册，最后是最长的前缀。
+同时适用多个时，`player_set_permissions` 对该玩家的设置优先，其次是调用了 `permission_answers` 的插件的答复，再次是权限提供者的答复，然后是节点自己的注册，最后是最长的前缀。
 
 参考文档（英文）：[command](../../../../../docs/plugins/api/command.md)、[permission](../../../../../docs/plugins/api/permission.md)。

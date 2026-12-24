@@ -10,7 +10,8 @@
 /// `plugin-permission-fallback` the defaults decide instead (CAL-2799).
 ///
 /// What a plugin says of one player with `player_set_permissions` comes before all of that, and counts for
-/// Minecraft's own commands too, whose nodes are `minecraft.command.` and their names (D2927).
+/// Minecraft's own commands too, whose nodes are `minecraft.command.` and their names (D2927). Such a plugin
+/// can also have itself asked about the nodes it didn't say, with `permission_answers`. Its answers come next.
 ///
 /// `version` goes up whenever what a player may use could change, so the command tree each
 /// player was sent can be sent again (`plugin.commands`).
@@ -155,13 +156,19 @@ pub struct Permissions {
     // What that comes to for the nodes the server goes by, by the player's handle. It has only players
     // something was said of one for (D2927).
     commands: Map<u64, Map<String, bool>> = Map<u64, Map<String, bool>>()
+    // The plugins that are asked about nodes they said nothing of, the last of them first, and what was
+    // answered, by the player's handle (D2927).
+    answering: List<String> = List<String>()
+    answered: Map<u64, Map<String, Answer>> = Map<u64, Map<String, Answer>>()
+    // Goes up when a node is registered or dropped, or its default is another.
+    node_changes: u64 = 0
     // On a server that keeps to its trusted plugins, the nodes of the commands that ask for an operator level, with
     // that level. There only a plugin in `with_op`, those with `session_op`, can give a command. It's empty elsewhere.
     kept: Map<String, i32> = Map<String, i32>()
     with_op: Set<String> = Set<String>()
 }
 
-/// The most nodes a plugin can give or take from one player.
+/// The most nodes a plugin can give or take from one player, and the most answers kept for one.
 pub const MAX_GIVEN: usize = 4096
 
 impl Permissions {
@@ -249,9 +256,64 @@ impl Permissions {
         }
         if not nodes.is_empty() { all.push((plugin.copy(), nodes)) }
         if all.is_empty() { _ = self.given.remove(player) } else { self.given.insert(player, all) }
+        if self.answerer() == some(plugin.copy()) { _ = self.answered.remove(player) }
         self.merge(player)
         self.changes += 1
         return before
+    }
+
+    /// `permission_answers` for `plugin`: whether it's asked about nodes it said nothing of. Gives whether it
+    /// was before, for a call that fails to put back.
+    pub fn answers(mut self, plugin: String, on: bool) -> bool {
+        let before = self.answering.contains(plugin)
+        self.answering.retain(|p| p != plugin)
+        if on { self.answering.push(plugin.copy()) }
+        if on or before {
+            self.answered.clear()
+            self.changes += 1
+        }
+        return before
+    }
+
+    /// The plugin that's asked about nodes nothing was said of, or none.
+    pub fn answerer(self) -> String? {
+        return if self.answering.is_empty() { none } else { some(self.answering[self.answering.len() - 1].copy()) }
+    }
+
+    /// The plugin to ask whether this player has `node` before a check by `by` goes on, or none: where nobody
+    /// answers, it's the one that checks, something was said of the node already or it was asked before.
+    pub fn to_ask(self, by: String, player: u64, node: String) -> String? {
+        let who = self.answerer() else return none
+        if who == by or not valid_node(node) or self.said(player, node) != none { return none }
+        if let known = self.answered.find(player) { if known.contains(node.copy()) { return none } }
+        return some(who)
+    }
+
+    /// Keeps what `plugin` answered, unless it's no longer the one to ask.
+    pub fn keep_answer(mut self, plugin: String, player: u64, node: String, answer: Answer) {
+        if self.answerer() != some(plugin.copy()) { return }
+        if not self.answered.contains(player) { self.answered.insert(player, Map<String, Answer>()) }
+        if let known = mut self.answered.find(player) {
+            if known.len() >= MAX_GIVEN { known.clear() }
+            known.insert(node.copy(), answer)
+        }
+    }
+
+    /// What was said of `node` for this player, or answered since: what comes before the provider and the
+    /// node's default.
+    pub fn settled(self, player: u64, node: String) -> bool? {
+        if let has = self.said(player, node) { return some(has) }
+        let known = self.answered.find(player) else return none
+        return match known.get(node) ?? Answer.Default {
+            Answer.Granted => some(true),
+            Answer.Denied => some(false),
+            Answer.Default => none,
+        }
+    }
+
+    /// How many times nodes were registered or dropped.
+    pub fn node_version(self) -> u64 {
+        return self.node_changes
     }
 
     /// What `plugin` says of the player whose handle is `player`.
@@ -266,6 +328,7 @@ impl Permissions {
     pub fn given_players(self) -> List<u64> {
         var out = List<u64>()
         for (player, _) in self.given { out.push(player) }
+        for (player, _) in self.answered { if not self.given.contains(player) { out.push(player) } }
         return out
     }
 
@@ -273,6 +336,7 @@ impl Permissions {
     pub fn forget_player(mut self, player: u64) {
         _ = self.given.remove(player)
         _ = self.commands.remove(player)
+        _ = self.answered.remove(player)
     }
 
     /// What plugins say of the nodes the server goes by for this player, `none` where nothing was said of one
@@ -308,6 +372,7 @@ impl Permissions {
         }
         self.nodes.insert(node.copy(), Node { plugin: plugin.copy(), granted_to: granted_to })
         self.changes += 1
+        self.node_changes += 1
         return STATUS_OK
     }
 
@@ -339,6 +404,10 @@ impl Permissions {
         for (k, n) in saved.namespaces {
             if n.plugin == plugin { self.namespaces.insert(k.copy(), n.copy()) }
         }
+        if let at = saved.answering.position(|p| p == plugin) {
+            self.answering.insert(if at < self.answering.len() { at } else { self.answering.len() }, plugin.copy())
+        }
+        self.node_changes += 1
         self.may_give_op(plugin, saved.with_op.contains(plugin))
     }
 
@@ -347,7 +416,9 @@ impl Permissions {
         drop_owned(mut self.nodes, plugin)
         drop_owned(mut self.namespaces, plugin)
         for player in self.given_players() { _ = self.give(plugin, player, Map<String, bool>()) }
+        _ = self.answers(plugin, false)
         self.changes += 1
+        self.node_changes += 1
     }
 
     /// Who has `node` while no provider says, a `PermissionDefault`: the plugin's choice, or for a
@@ -405,7 +476,7 @@ impl Permissions {
     }
 
     pub fn cached(self, cache: mut RegionCache, player: u64, node: String) -> bool? {
-        if let has = self.said(player, node) { return some(has) }
+        if let has = self.settled(player, node) { return some(has) }
         let version = self.version()
         if cache.version != version {
             cache.clear()

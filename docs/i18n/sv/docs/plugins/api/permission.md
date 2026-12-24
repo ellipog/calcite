@@ -104,3 +104,39 @@ int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const u
 | `nodes` | `bytes` | En NBT-samling med en byte för varje behörighet, upp till 4096: 1 om spelaren har den, 0 om inte. |
 
 Returnerar 0 vid framgång.
+
+## permission_answers
+
+Får servern att fråga pluginen om en spelare har en behörighetsnod som den inte har sagt något om med `player_set_permissions`, eller att sluta fråga. Frågan kommer i ett anrop av typen `provider` med tomt mål: indata är operationen, 0, som `u32`, spelarens handtag som `u64` och noden, och utdata en byte, 1 om spelaren har den, 0 om inte och 2 för ingen åsikt. Bara en annan plugins kontroll i global- eller server-omfånget väntar på svaret, aldrig en i en region. Svaret gäller tills pluginen anropar `player_set_permissions` för spelaren eller den här funktionen. Om flera pluginer svarar tillfrågas den som anropade den här sist.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 650 | 1.23 | region, global, server, live | `player_admin` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_permission_answers(uint64_t ctx, uint32_t on);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `on` | `bool` | Om den ska tillfrågas. |
+
+Returnerar 0 vid framgång.
+
+## permission_nodes
+
+Behörighetsnoderna som pluginer har registrerat och de som deras kommandon kräver, för en plugin som säger vem som har dem. En NBT-samling: `version`, en long som ändras när en nod tillkommer eller försvinner, och om den inte är `seen`, `nodes`, en samling med en byte för varje nod, dess `PermissionDefault`. En nod som ingen plugin har registrerat har `op_level_4`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 652 | 1.23 | region, global, net, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `seen` | `u64` | Versionen som pluginen redan har, eller 0. |
+
+Resultat: `bytes`. Noderna, en NBT-samling.

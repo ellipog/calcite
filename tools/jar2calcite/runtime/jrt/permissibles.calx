@@ -9,7 +9,8 @@ import jrt.game.{PERMISSIONS, list_in, listed, log_thrown, set_listed}
 import jrt.game_permissions.{assume, below, for_server, of_command}
 import jrt.happenings.{Happening}
 import jrt.maps.{pairs_of}
-import jrt.object.{box_bool, new_table, table_put}
+import jrt.object.{box_bool, new_table, table_entries, table_put}
+import jrt.outside.{Uuid}
 import jrt.paper_permissions.{all_there, papers}
 import jrt.permissible_base.{clear as forget, init}
 import jrt.permissions.{OPERATOR, attach_for_itself, attach_itself, attach_one_for_itself, attach_one_itself, attachments_on, detach_itself, effective_itself, has_itself, has_object_itself, is_object_set_itself, is_set_itself, put_attachment, recalculate_itself, remove_it}
@@ -25,7 +26,8 @@ import jrt.vm.{PermissionAsk, Vm}
 // the plugin's permissible says of each permission it could ask about, as soon as that's there and whenever the
 // plugin has the player's commands updated, which one does once something changed. What it says can also change
 // with the time or with where somebody is, so what a typed command needs is looked at right before it runs, and one
-// player is looked at again each second (D2927).
+// player is looked at again each second. Other plugins are told the same, and what they ask besides comes to
+// `answer_for` (D2927).
 
 /// The list a plugin that asked for the field `attachments` has, and what was in it then.
 const LIST: usize = 2
@@ -38,8 +40,9 @@ const IS_PLAYERS: usize = 1
 /// How many ticks go between looking at one player and the next.
 const TICKS: i64 = 20
 
-/// The most permissions the server takes of one player.
+/// The most permissions the server takes of one player, and how many others ask about are remembered.
 const MOST_TOLD: usize = 4096
+const MOST_ASKED: usize = 1024
 
 // Whom the library asks about: the player whose own it is, or itself.
 fn whose(vm: Vm, this: Ref) -> Ref ! Thrown {
@@ -239,6 +242,8 @@ pub fn set_children(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
 // server was told of them. A player who comes back is another object.
 const PLACE_OF: usize = 0
 const TOLD_OF: usize = 1
+/// A table of the permissions other plugins asked about.
+const ASKED: usize = 6
 
 fn table_of(vm: mut Vm, which: usize) -> Ref {
     let o = vm.single(PERMISSIBLES)
@@ -304,10 +309,12 @@ pub fn set_perm(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
     put(mut vm, PLACE_OF, this, to)
     if vm.stand_in == none {
         vm.stand_in = some(answer)
+        vm.answers = some(answer_for)
         vm.papers = some(papers)
         vm.known_below = some(below)
         vm.tickers.push(look_again)
         assume(mut vm)
+        vm.host.answer_permissions()
     }
     try tell(mut vm, this)
 }
@@ -387,6 +394,15 @@ fn tell(vm: mut Vm, player: Ref) ! Thrown {
             nodes.push((name.copy(), has_it != 0))
         }
     }
+    // Who has one of another plugin's by default is that plugin's business, so only what's set of those counts.
+    for name in try others(mut vm) {
+        if nodes.len() < MOST_TOLD and not names.contains(name.copy()) {
+            if let has_it = try opinion(mut vm, it, name) {
+                names.insert(name.copy())
+                nodes.push((name.copy(), has_it))
+            }
+        }
+    }
     let said_now = nodes.map(|n| "{if n.1 { "+" } else { "-" }}{n.0}").join(" ")
     let said_before = found(mut vm, TOLD_OF, player)
     if said_before != NULL and (try vm.text(said_before)) == said_now {
@@ -395,6 +411,61 @@ fn tell(vm: mut Vm, player: Ref) ! Thrown {
     let text = vm.new_text(said_now)
     put(mut vm, TOLD_OF, player, text)
     vm.host.set_permissions(id, nodes)
+}
+
+// What a plugin's own object says of a permission that's set there, or `none`.
+fn opinion(vm: mut Vm, it: Ref, name: String) -> bool? ! Thrown {
+    let node = vm.new_text(name.copy())
+    if (try (vm.hooks.perm_is_set)(mut vm, it, node)) == 0 {
+        return none
+    }
+    return some((try (vm.hooks.perm_has)(mut vm, it, node)) != 0)
+}
+
+// The permissions of other plugins: those the server has of them, and what they asked about.
+fn others(vm: mut Vm) -> List<String> ! Thrown {
+    var out = vm.host.other_permissions()
+    let kept = vm.peek_r(vm.single(PERMISSIBLES), ASKED)
+    if kept != NULL {
+        for (name, _) in try table_entries(vm, kept) {
+            out.push(try vm.text(name))
+        }
+    }
+    return out
+}
+
+// Another plugin asks whether a player has a permission the server wasn't told of. The server keeps the answer
+// until it's told of the player again, so from now on this one is looked at as the others are.
+fn answer_for(vm: mut Vm, who: Uuid, name: String) -> bool? {
+    let player = player_ref(mut vm, who)
+    let it = stands_in(mut vm, player)
+    if it == NULL {
+        return none
+    }
+    match remembered(mut vm, it, name) {
+        ok(has) => return has,
+        err(e) => {
+            log_thrown(mut vm, "ERROR", "Could not say whether a player has the permission {name}", e)
+            return none
+        },
+    }
+}
+
+fn remembered(vm: mut Vm, it: Ref, name: String) -> bool? ! Thrown {
+    let holder = vm.single(PERMISSIBLES)
+    var kept = vm.peek_r(holder, ASKED)
+    if kept == NULL or (try table_entries(vm, kept)).len() >= MOST_ASKED {
+        // It starts anew, and so does what the server kept.
+        if kept != NULL {
+            vm.host.answer_permissions()
+        }
+        kept = new_table(mut vm, HASH_MAP, false)
+        let keeper = vm.single(PERMISSIBLES)
+        vm.put_r(keeper, ASKED, kept)
+    }
+    let key = vm.new_text(name.copy())
+    _ = try table_put(mut vm, kept, key, NULL)
+    return try opinion(mut vm, it, name)
 }
 
 /// A player's command is checked by what the server was told. Where a plugin's own object says something else by

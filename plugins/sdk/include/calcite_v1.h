@@ -2588,9 +2588,11 @@ typedef struct CalciteHostV1 {
     int32_t (*connection_go_on)(void* host, uint64_t ctx, uint64_t connection);
     int32_t (*connection_act)(void* host, uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
     int32_t (*connection_mods)(void* host, uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_645[6];
+    void* reserved_645[5];
+    int32_t (*permission_answers)(void* host, uint64_t ctx, uint32_t on);
     int32_t (*console_send)(void* host, uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
-    void* reserved_652[8];
+    int32_t (*permission_nodes)(void* host, uint64_t ctx, uint64_t seen, uint8_t* out_ptr, size_t out_cap);
+    void* reserved_653[7];
     int32_t (*command_turn)(void* host, uint64_t ctx, int64_t number, uint32_t* out);
     int32_t (*command_check)(void* host, uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
     void* reserved_662[8];
@@ -5056,6 +5058,15 @@ CALCITE_V1_IMPORT("connection_act") int32_t calcite_v1_connection_act(uint64_t c
  * doesn't mean it has none. (ID 644)
  */
 CALCITE_V1_IMPORT("connection_mods") int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
+/* Has the server ask the plugin whether a player has a permission node that it said nothing of
+ * with `player_set_permissions`, or stop asking. It's asked in a call of the kind `provider` with
+ * an empty target: the input is the operation, 0, as a `u32`, the player's handle as a `u64` and
+ * the node, and the output one byte, 1 if they have it, 0 if they don't and 2 for no opinion. Only
+ * another plugin's check in the global or server scope waits for an answer, never one in a region.
+ * An answer is kept until the plugin calls `player_set_permissions` for that player or this
+ * function. Where several plugins answer, the last to call this is asked. (ID 650)
+ */
+CALCITE_V1_IMPORT("permission_answers") int32_t calcite_v1_permission_answers(uint64_t ctx, uint32_t on);
 /* Sends the console a message: a line in the server's log without the plugin's name in front, as
  * the server writes its own. A console that shows colors has the message's, and the log file its
  * text alone, with translatable parts in the server's words. One call makes one line, with the
@@ -5063,6 +5074,12 @@ CALCITE_V1_IMPORT("connection_mods") int32_t calcite_v1_connection_mods(uint64_t
  * answers a command goes with `command_reply`, which RCON is told of too. (ID 651)
  */
 CALCITE_V1_IMPORT("console_send") int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
+/* The permission nodes plugins registered and those their commands need, for a plugin that says
+ * who has them. An NBT compound: `version`, a long that changes when one is added or dropped, and
+ * unless that's `seen`, `nodes`, a compound with a byte for each node, its `PermissionDefault`.
+ * One that no plugin registered has `op_level_4`. (ID 652)
+ */
+CALCITE_V1_IMPORT("permission_nodes") int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_ptr, size_t out_cap);
 /* While a command runs, has its queue call the plugin back once it comes to that, after what was
  * given before: a call for a command whose input has `turn`, the number, and an empty `command`.
  * So a plugin that runs a command of its own keeps to the game's order. False if no command runs,

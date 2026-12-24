@@ -104,3 +104,39 @@ int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const u
 | `nodes` | `bytes` | Um composto NBT com um byte por permissão, até 4096: 1 se o jogador a tem, 0 se não. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## permission_answers
+
+Faz o servidor perguntar ao plugin se um jogador tem um nó de permissão de que ele não disse nada com `player_set_permissions`, ou parar de perguntar. A pergunta vem em uma chamada do tipo `provider` com o alvo vazio: a entrada é a operação, 0, como `u32`, o handle do jogador como `u64` e o nó, e a saída um byte, 1 se ele tem, 0 se não tem e 2 para sem opinião. Só a verificação de outro plugin no escopo global ou server espera a resposta, nunca uma em uma região. A resposta é guardada até o plugin chamar `player_set_permissions` para esse jogador ou esta função. Se vários plugins respondem, o último a chamar isto é consultado.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 650 | 1.23 | region, global, server, live | `player_admin` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_permission_answers(uint64_t ctx, uint32_t on);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `on` | `bool` | Se é para perguntar a ele. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## permission_nodes
+
+Os nós de permissão que os plugins registraram e os que os comandos deles exigem, para um plugin que diz quem os tem. Um composto NBT: `version`, um long que muda quando um é adicionado ou retirado, e, a menos que seja `seen`, `nodes`, um composto com um byte por nó, seu `PermissionDefault`. Um que nenhum plugin registrou tem `op_level_4`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 652 | 1.23 | region, global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `seen` | `u64` | A versão que o plugin já tem, ou 0. |
+
+Resultado: `bytes`. Os nós, um composto NBT.

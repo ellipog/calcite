@@ -104,3 +104,39 @@ int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const u
 | `nodes` | `bytes` | Un compuesto NBT con un byte por permiso, hasta 4096: 1 si el jugador lo tiene, 0 si no. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## permission_answers
+
+Hace que el servidor pregunte al plugin si un jugador tiene un nodo de permiso del que no dijo nada con `player_set_permissions`, o que deje de preguntar. Se le pregunta en una llamada de tipo `provider` con el destino vacío: la entrada es la operación, 0, como `u32`, el identificador del jugador como `u64` y el nodo, y la salida un byte, 1 si lo tiene, 0 si no y 2 si no opina. Solo espera la respuesta la comprobación de otro plugin en el ámbito global o server, nunca una en una región. La respuesta se guarda hasta que el plugin llama a `player_set_permissions` para ese jugador o a esta función. Si responden varios plugins, se pregunta al último que la llamó.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 650 | 1.23 | region, global, server, live | `player_admin` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_permission_answers(uint64_t ctx, uint32_t on);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `on` | `bool` | Si hay que preguntarle. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## permission_nodes
+
+Los nodos de permiso que registraron los plugins y los que necesitan sus comandos, para un plugin que dice quién los tiene. Un compuesto NBT: `version`, un long que cambia cuando se añade o se retira uno, y, salvo que sea `seen`, `nodes`, un compuesto con un byte por nodo, su `PermissionDefault`. Uno que ningún plugin registró tiene `op_level_4`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 652 | 1.23 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `seen` | `u64` | La versión que el plugin ya tiene, o 0. |
+
+Resultado: `bytes`. Los nodos, un compuesto NBT.
