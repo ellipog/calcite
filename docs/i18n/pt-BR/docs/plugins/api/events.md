@@ -102,7 +102,7 @@ Um jogador está sendo expulso. Cancelar faz com que ele permaneça no servidor.
 | `reason` | `text` | sim | O motivo exibido ao jogador. |
 | `by_plugin` | `bool` | não | Se um plugin pediu isso com `player_kick`, e não `/kick`. Desde a 1.21. |
 | `leave_message` | `text` | sim | O que é dito aos outros quando ele sai. Enquanto um plugin com `whole_world` está carregado, o nome não tem nada em que clicar, como no Paper. Se omitido, ninguém é avisado. Desde a 1.21. Opcional. |
-| `cause` | `str` | não | Por quê: `command` para `/kick`, `plugin`, `ban` para `/ban` ou `flying`, quando o servidor expulsa quem flutua por tempo demais. Os dois últimos só vêm enquanto um plugin com `whole_world` está carregado. Desde a 1.21. Opcional. |
+| `cause` | `str` | não | Por quê: `command` para `/kick`, `plugin`, `ban` para `/ban`, `ip_ban` para `/ban-ip`, `whitelist` quando o jogador não está em uma whitelist aplicada, `idle` quando ficou tempo demais sem fazer nada, ou `flying`, quando o servidor expulsa quem flutua por tempo demais. Todos, exceto os dois primeiros, só vêm enquanto um plugin com `whole_world` está carregado. Desde a 1.21. Opcional. |
 
 ## player_move_block
 
