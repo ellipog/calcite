@@ -3447,6 +3447,21 @@ Ett rustningsställ ska just gå sönder eller dödas. Det har fortfarande på s
 | `xp` | `i32` | ja | Erfarenheten det lämnar efter sig, 0 om ingen hanterare sätter den. |
 | `gone` | `nbt` | nej | Det händelsen nämner som redan är borta, till exempel en snöboll som träffade eller TNT som small. En lista med compounds: handtagen `entity` och `world`, och `body`, dess sparade data med `id` och `UUID`. Valfritt. |
 
+## block_fall
+
+Ett block ska just falla: sand, grus, ett städ, en byggnadsställning, en stalaktit och liknande. Det fallande blocket som det blir finns inte än, och `entity_spawn` berättar om det. Avbryts det blir blocket som det är, tills något bredvid det ändras. `entity_change_block` berättar när det landar.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 238 | 1.23 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Blocket. |
+| `state` | `u32` | nej | Körtids-ID:t för blocktillståndet som faller. |
+| `left` | `u32` | nej | Körtids-ID:t för blocktillståndet det lämnar efter sig, luft eller vatten. |
+
 ## player_join_place
 
 Var en spelare som är på väg in kommer in i spelet, innan chunkarna där har laddats. De är inte inloggade än, men handtaget ger deras namn och UUID så länge. Den utlöses inte för en spelare som en varm omstart tog med sig.

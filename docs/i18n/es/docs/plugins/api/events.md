@@ -3447,6 +3447,21 @@ Un soporte para armaduras está a punto de romperse o de que lo maten. Aún llev
 | `xp` | `i32` | sí | La experiencia que deja, 0 salvo que un manejador la cambie. |
 | `gone` | `nbt` | no | Lo que nombra el evento y ya no está, como una bola de nieve que dio en algo o una TNT que estalló. Una lista de compounds: los handles `entity` y `world`, y `body`, sus datos guardados con `id` y `UUID`. Opcional. |
 
+## block_fall
+
+Un bloque está a punto de caer: arena, grava, un yunque, un andamio, una estalactita y similares. El bloque que cae y que sale de él aún no existe, y `entity_spawn` avisa de él. Cancelarlo deja el bloque como está, hasta que cambie algo junto a él. `entity_change_block` avisa de cuando aterriza.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 238 | 1.23 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El bloque. |
+| `state` | `u32` | no | El ID de estado de bloque en ejecución que cae. |
+| `left` | `u32` | no | El ID de estado de bloque en ejecución que deja, aire o agua. |
+
 ## player_join_place
 
 Dónde entra en el juego un jugador que se está conectando, antes de que se carguen los chunks de ese lugar. Todavía no está en línea, pero su identificador ya da su nombre y su UUID. No se dispara para un jugador que se conservó en un reinicio en caliente.
