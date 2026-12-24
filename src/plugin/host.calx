@@ -2302,6 +2302,65 @@ pub struct BanFrame {
     pub pending: Set<String> = Set<String>()
 }
 
+/// The parts of a plugin that ran in a call, as it said itself with `part_running`: a converted bundle has
+/// several plugins in it, and whoever reads the log wants to know which (D2991).
+pub struct Parts {
+    names: List<String> = []
+    took: List<u64> = []
+    now: usize? = none
+    since: u64 = 0
+}
+
+/// The most parts a call can name, and how long a name can be, in bytes.
+const MOST_PARTS: usize = 256
+const PART_BYTES: usize = 256
+
+impl Parts {
+    // Ends the time of the part that ran.
+    fn close(mut self) {
+        let at = unsafe { cx_clock_ns() }
+        if let i = self.now { self.took[i] += at.saturating_sub(self.since) }
+        self.since = at
+    }
+
+    // Whether there's room for the part called `name`.
+    fn turn(mut self, name: String) -> bool {
+        self.close()
+        self.now = none
+        if name.is_empty() { return true }
+        if let i = self.names.position(|n| n == name) {
+            self.now = some(i)
+            return true
+        }
+        if self.names.len() >= MOST_PARTS { return false }
+        self.names.push(name.copy())
+        self.took.push(0)
+        self.now = some(self.names.len() - 1)
+        return true
+    }
+
+    /// Which part ran as the call ended, and which took the most of it, for the log and the report.
+    pub fn text(self) -> String {
+        var most: usize = 0
+        for i in 1..self.took.len() {
+            if self.took[i] > self.took[most] { most = i }
+        }
+        let long = "{f64.nearest(self.took[most]) / 1000000.0:.1} ms"
+        let i = self.now else { return "after {long} in {self.names[most]}" }
+        return if i == most { "in {self.names[i]}, which took {long}" } else { "in {self.names[i]}, after {long} in {self.names[most]}" }
+    }
+}
+
+/// Takes what the call said of the plugin's parts, or none if it named none.
+pub fn take_parts(addr: u64) -> Parts? {
+    if addr == 0 { return none }
+    var s = unsafe { state_at(addr) }
+    var out = s.value.parts.take()
+    if let p = mut out { p.close() }
+    unsafe { _ = s.into_ptr() }
+    return out
+}
+
 pub struct Effects {
     pub world_changes: List<(u64, WorldChange)> = []
     pub ban_changes: List<BanChange> = []
@@ -3474,6 +3533,8 @@ pub struct CoreState {
     failed: (u32, i32)? = none
     // Whether the call under way said why it failed itself.
     said: bool = false
+    // The plugin's parts that ran in this call, once it names one.
+    parts: Parts? = none
     storage_failure: String? = none
     // Each line logged: its level, its length as 4 bytes little-endian, then its UTF-8.
     logs: List<u8> = List<u8>()
@@ -3616,6 +3677,7 @@ impl CoreState {
         }
         if not self.error.is_empty() { self.error.clear() }
         self.failed = none
+        if self.parts != none { self.parts = none }
         self.storage_failure = none
         self.log_bytes = 0
         self.log_lines = 0
@@ -13682,6 +13744,19 @@ impl HostV1 for CoreHost {
         let runs = component.runs(h.value.language)
         unsafe { _ = h.into_ptr() }
         return self.keep_line(u8.wrap(LOG_LEVEL_INFO) | SAID, pack_runs(runs), log_lines(runs.map(|r| r.text.copy()).join("")))
+    }
+
+    fn part_running(mut self, ctx: CtxToken, name: String) -> i32 {
+        _ = ctx
+        if name.len() > PART_BYTES or name.contains("\n") { return STATUS_BAD_ARGUMENT }
+        var s = unsafe { state_at(self.state) }
+        var parts = s.value.parts.take() ?? Parts()
+        let fits = parts.turn(name)
+        if not parts.names.is_empty() { s.value.parts = some(parts) }
+        unsafe {
+            _ = s.into_ptr()
+        }
+        return if fits { STATUS_OK } else { STATUS_BUDGET_EXCEEDED }
     }
 
     fn plugin_id(mut self, ctx: CtxToken, out: mut String) -> i32 {
