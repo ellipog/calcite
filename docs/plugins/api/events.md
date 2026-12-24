@@ -1405,7 +1405,7 @@ A player's food is about to change as they eat, get hungry or have a saturation 
 
 ## entity_combust
 
-A mob or a player has been set on fire, before it burns. Cancelling gives it back the fire it had before, which is mostly none.
+A mob, a player, a dropped item or an experience orb has been set on fire, before it burns. Cancelling gives it back the fire it had before, which is mostly none.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |

@@ -1405,7 +1405,7 @@ A comida de um jogador está prestes a mudar porque ele come, fica com fome ou t
 
 ## entity_combust
 
-Uma criatura ou um jogador pegou fogo, antes de o fogo fazer efeito. Cancelar devolve o fogo que tinha antes, que quase sempre é nenhum.
+Uma criatura, um jogador, um item no chão ou um orbe de experiência pegou fogo, antes de o fogo fazer efeito. Cancelar devolve o fogo que tinha antes, que quase sempre é nenhum.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |

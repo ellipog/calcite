@@ -1405,7 +1405,7 @@ La comida de un jugador está a punto de cambiar porque come, le entra hambre o 
 
 ## entity_combust
 
-Una criatura o un jugador ha empezado a arder, antes de que el fuego haga nada. Cancelar le devuelve el fuego que tenía antes, que casi siempre es ninguno.
+Una criatura, un jugador, un objeto en el suelo o un orbe de experiencia ha empezado a arder, antes de que el fuego haga nada. Cancelar le devuelve el fuego que tenía antes, que casi siempre es ninguno.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |

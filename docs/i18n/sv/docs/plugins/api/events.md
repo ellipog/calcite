@@ -1405,7 +1405,7 @@ En spelares mat ska just ändras för att spelaren äter, blir hungrig eller har
 
 ## entity_combust
 
-En mobb eller en spelare har fattat eld, innan det börjar brinna. Att avbryta ger tillbaka elden som fanns innan, oftast ingen.
+En mobb, en spelare, ett tappat föremål eller en erfarenhetskula har fattat eld, innan det börjar brinna. Att avbryta ger tillbaka elden som fanns innan, oftast ingen.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |

@@ -1405,7 +1405,7 @@ Maten til en spiller skal til å endre seg fordi de spiser, blir sultne eller ha
 
 ## entity_combust
 
-En mob eller en spiller har tatt fyr, før det begynner å brenne. Avbryter du, får de tilbake ilden de hadde før, som oftest ingen.
+En mob, en spiller, en gjenstand på bakken eller en erfaringskule har tatt fyr, før det begynner å brenne. Avbryter du, får de tilbake ilden de hadde før, som oftest ingen.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
