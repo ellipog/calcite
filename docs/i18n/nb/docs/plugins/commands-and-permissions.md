@@ -195,6 +195,7 @@ Spørsmålet er en sammensatt NBT-tagg:
 | `by` | En sammensatt tagg med hvem som spør: `entity`, handlet til en entitet; `world`, `pos` og `turn` (yaw og pitch) hvis det ikke er der entiteten er; og byten `selectors`, 1 hvis de får bruke velgere som `@a`. Serveren sjekker ingen tillatelse for det, så sjekk den først. Uten `by` er det konsollen, uten velgere. |
 | `world`, `pos` | Blokken et `block_predicate` prøves på. |
 | `item` | Stabelen et `item_predicate` prøves på. |
+| `about` | Handlet til entiteten som `*` i poengene til en `component` står for. |
 
 Svaret er også en sammensatt tagg:
 
@@ -202,7 +203,7 @@ Svaret er også en sammensatt tagg:
 | --- | --- |
 | `read` | `end`, hvor i `text` argumentet slutter, og `value`, det som står der. Et argument som peker ut noe som må finnes, har ingen `value`. |
 | `suggest` | `options`, hver med sin `text`, et `tooltip` hvis den har et og et `number` hvis den er et tall, og `start` og `end`, den delen av `text` de erstatter. De første 16 384 er med. Er det flere, sier `total` hvor mange. |
-| `find` | `found`: handlene til entitetene en velger plukker ut, `uuid` og `name` til hver spiller i en `game_profile`, stedet koordinater peker på, yaw og pitch til en `rotation`, tallet til en `angle`, eller teksten til en `message` med navnene velgerne i den plukker ut. |
+| `find` | `found`: handlene til entitetene en velger plukker ut, `uuid` og `name` til hver spiller i en `game_profile`, stedet koordinater peker på, yaw og pitch til en `rotation`, tallet til en `angle`, teksten til en `message` med navnene velgerne i den plukker ut, eller en `component` der velgerne, poengene og NBT-en er byttet ut med det de viser. |
 | `test` | `passed`: 1, 0, eller -1 for en blokk i en chunk som ikke er lastet inn. |
 
 Kan ikke argumentet leses, eller finnes ikke den ene entiteten det skal peke ut, har svaret bare `error`, meldingen fra vanilla som en tekstkomponent, og `cursor`, stedet i `text`, eller -1 for ingen. Steder telles i UTF-16-enheter, som i Brigadier.
