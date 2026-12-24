@@ -38,7 +38,7 @@ import plugin.abi_v1.{EVENT_BLOCK_PHYSICS, EVENT_BLOCK_PLACE, EVENT_BREW, EVENT_
 import plugin.abi_v1.{EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD}
 import plugin.abi_v1.{EVENT_PLUGIN_DISABLED, EVENT_PLUGIN_ENABLED}
 import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_COMMAND_PREPROCESS, EVENT_CONFIGURATION_START, EVENT_CRAFT_ITEM, EVENT_DATAPACK_RELOAD, EVENT_INVENTORY_CLICK, EVENT_PLAYER_CHAT, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_LOGIN, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING}
-import plugin.abi_v1.{EVENT_PRE_AUTH, EVENT_RESOURCE_PACK_STATUS, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_STATUS_PING, EVENT_TICK_END, EVENT_TICK_START, EVENT_VIRTUAL_INTERACT, EVENT_WEATHER_CHANGE}
+import plugin.abi_v1.{EVENT_PRE_AUTH, EVENT_RESOURCE_PACK_STATUS, EVENT_RESTART_HANDOFF, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_STATUS_PING, EVENT_TICK_END, EVENT_TICK_START, EVENT_VIRTUAL_INTERACT, EVENT_WEATHER_CHANGE}
 import plugin.async_io.{Completion, IoTape, MemoryTape}
 import plugin.carry.{Carried, rebase}
 import plugin.virtual.{Spec, VirtualOp}
@@ -4068,7 +4068,7 @@ fn seal_safe_event(event: u32) -> bool {
         EVENT_INVENTORY_CLICK | EVENT_CRAFT_ITEM => true,
         EVENT_CHUNK_LOAD | EVENT_CHUNK_UNLOAD => true,
         EVENT_TICK_START | EVENT_TICK_END => true,
-        EVENT_WEATHER_CHANGE | EVENT_DATAPACK_RELOAD | EVENT_SERVER_STARTED | EVENT_SERVER_STOPPING | EVENT_AUTOSAVE | EVENT_PLUGIN_ENABLED | EVENT_PLUGIN_DISABLED | EVENT_WORLD_RESTORE_RESULT => true,
+        EVENT_WEATHER_CHANGE | EVENT_DATAPACK_RELOAD | EVENT_SERVER_STARTED | EVENT_SERVER_STOPPING | EVENT_RESTART_HANDOFF | EVENT_AUTOSAVE | EVENT_PLUGIN_ENABLED | EVENT_PLUGIN_DISABLED | EVENT_WORLD_RESTORE_RESULT => true,
         _ => false,
     }
 }
@@ -6732,7 +6732,8 @@ impl PluginHost {
         let lifecycle = event == EVENT_PLAYER_JOIN or event == EVENT_PLAYER_KICK or event == EVENT_PLAYER_QUIT or event == EVENT_PLAYER_TRANSFER or event == EVENT_HOT_RESTART_ADOPT
         // A plugin sets itself up in `server_started`, before any player can join, and puts itself
         // away in `server_stopping`, each once in a run, so they have the time a load has (CAL-2839).
-        let once = event == EVENT_SERVER_STARTED or event == EVENT_SERVER_STOPPING
+        let leaves = event == EVENT_SERVER_STOPPING or event == EVENT_RESTART_HANDOFF
+        let once = event == EVENT_SERVER_STARTED or leaves
         let load_call = once or (if let n = notice { n.loading } else { false })
         let budget = if load_call { Budget.Load } else if self.client == 0 { Budget.Tick } else if lifecycle { Budget.Packet } else { Budget.Client }
         let tick_limited = not load_call and event != EVENT_PLAYER_JOIN and event != EVENT_HOT_RESTART_ADOPT
@@ -6740,7 +6741,11 @@ impl PluginHost {
         for priority in 0..=PRIORITY_OBSERVE {
             let bit = 1u32 << priority
             if let r = retry { if r & bit == 0 { continue } }
-            for i in 0..self.events[at].len() {
+            let hearing = self.events[at].len()
+            for heard in 0..hearing {
+                // They put themselves away from the last to the first, as one may need what an earlier
+                // one gives it (CAL-2835).
+                let i = if leaves { hearing - 1 - heard } else { heard }
                 let (plugin, mask) = self.events[at][i]
                 if let wanted = only { if wanted != plugin { continue } }
                 if mask & bit == 0 { continue }
@@ -10150,6 +10155,17 @@ impl PluginHost {
     /// Whether a plugin granted `whole_world` was put in place and hasn't had its `on_reload`.
     pub fn has_entering(self) -> bool {
         return not self.entering.is_empty()
+    }
+
+    /// Has every plugin granted `whole_world` called by `enter_reloaded` with its own version, as the
+    /// restart it was put away for failed and it goes on (CAL-2835).
+    pub fn enter_again(mut self) {
+        for id in self.load_order {
+            let i = self.find(id.copy()) else continue
+            if self.plugins[i].enabled and self.plugins[i].whole() {
+                self.entering.push((id.copy(), "{self.plugins[i].manifest.version}"))
+            }
+        }
     }
 
     /// Calls `on_reload` of the plugins granted `whole_world` that a reload put in place, with the

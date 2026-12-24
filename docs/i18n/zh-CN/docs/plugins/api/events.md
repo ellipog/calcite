@@ -758,6 +758,9 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `how` | [`enum:Adoption`](types.md#adoption) | 否 | 交接方式。 |
+| `connection` | [`handle:connection`](README.md#handles) | 否 | 连接。 |
+| `address` | `str` | 否 | 客户端地址；使用代理时为转发的地址。 |
+| `transferred` | `bool` | 否 | 连接是否来自服务器转移。 |
 
 ## player_move
 
@@ -1553,6 +1556,14 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `pos` | `block_pos` | 否 | 方块。 |
 
+## restart_handoff
+
+热重启即将保存世界，并把玩家交给新进程。最后一个插件的处理函数结束后才会调用 `on_unload`。处理函数所做的更改会被保存并带到新进程。处理函数从最后加载的插件开始依次运行。如果重启失败，本进程会继续运行，获准使用 `whole_world` 的插件会以自己的版本收到 `on_reload`。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 112 | 1.21 | global | 否 | `core` |
+
 ## menu_drag
 
 玩家在菜单的栏位上拖动一堆物品后松开，物品尚未放入。只有一个栏位也算。
@@ -1965,3 +1976,33 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `source` | `str` | 否 | 造成变化的实体的类型，例如 `minecraft:player`；没有实体时为空。 |
 | `actor` | `nbt` | 否 | 造成变化者，为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
 | `from` | `block_pos` | 否 | 变化来自的方块（如果有）。 可选。 |
+
+## lectern_take
+
+玩家正要从讲台上取走书。取消后书会留在原处。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 180 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 讲台。 |
+| `item` | `item` | 否 | 书。 |
+
+## book_edit
+
+玩家在书中写了内容或署了名，服务器即将保存。取消后书会保持原样。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 181 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `slot` | `i32` | 否 | 书所在的快捷栏槽位，从 0 开始，副手为 40。 |
+| `before` | `item` | 否 | 书现在的样子。 |
+| `after` | `item` | 是 | 书将变成的样子。 |
+| `signing` | `bool` | 否 | 是否署名。署名后会变成成书。 |
