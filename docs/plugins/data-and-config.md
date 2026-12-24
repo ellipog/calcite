@@ -160,7 +160,7 @@ They work in a region, the global instance and `NetCtx`. A path is relative to t
 | `io_error` | Anything else: a full disk, a folder where a file is wanted, a folder that isn't empty, or a file over 16 MiB. |
 | `budget_exceeded` | The plugin has made 4,096 calls or moved 64 MiB in this tick, or this tick has waited 15 seconds for plugins' files and [chunks](calling-the-host.md), all plugins together. That's less where `crash-hang-seconds` or `max-tick-time` comes to under 25 seconds. In `on_load` and `on_unload` it's 65,536 calls and 1 GiB, with no time limit as the server starts and stops. |
 
-Since 1.23, `world_folder_stat(path)` and `world_folder_list(path)` say the same of the server's world folder, for a plugin that looks there for worlds: `dimensions/minecraft/the_nether` is the Nether's folder. An open world has its `region`, `entities`, `poi` and `data` folders before anything is saved in them. They give names, sizes and times, never what's in a file, and outside `dimensions` only what's right in the world folder.
+Since 1.24, `world_folder_stat(path)` and `world_folder_list(path)` say the same of the server's world folder, for a plugin that looks there for worlds: `dimensions/minecraft/the_nether` is the Nether's folder. An open world has its `region`, `entities`, `poi` and `data` folders before anything is saved in them. They give names, sizes and times, never what's in a file, and outside `dimensions` only what's right in the world folder.
 
 The server waits for the disk, as Paper does, so a slow disk makes a slow tick. That time isn't charged to the plugin: it doesn't count toward its [budgets](capabilities-and-budgets.md#what-a-budget-measures), and can't make a call fault.
 

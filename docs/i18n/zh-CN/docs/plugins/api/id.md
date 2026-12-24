@@ -107,7 +107,7 @@ int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_p
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 524 | 1.23 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+| 524 | 1.24 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
@@ -126,7 +126,7 @@ int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, siz
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 539 | 1.23 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+| 539 | 1.24 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
@@ -145,7 +145,7 @@ int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 549 | 1.23 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+| 549 | 1.24 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -164,7 +164,7 @@ int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 580 | 1.23 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+| 580 | 1.24 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -178,7 +178,7 @@ int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 581 | 1.23 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+| 581 | 1.24 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

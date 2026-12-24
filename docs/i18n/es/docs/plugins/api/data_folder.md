@@ -162,7 +162,7 @@ Indica el tamaño del disco en el que está un archivo o una carpeta y cuánto e
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 611 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+| 611 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_data_folder_space(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -180,7 +180,7 @@ Establece cuándo cambió por última vez un archivo o una carpeta, sin cambiar 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 612 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+| 612 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, int64_t modified);
@@ -199,7 +199,7 @@ Indica si una ruta de la carpeta del mundo del servidor es un archivo o una carp
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 680 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+| 680 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -217,7 +217,7 @@ Enumera los nombres de una carpeta dentro de la carpeta del mundo del servidor, 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 681 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+| 681 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_folder_list(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);

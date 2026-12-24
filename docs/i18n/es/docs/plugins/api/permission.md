@@ -92,7 +92,7 @@ Da permisos a un jugador o se los quita, digan lo que digan su nivel, los valore
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 507 | 1.23 | region, global, server, live | `player_admin` | `core` | independiente de la versión del protocolo |
+| 507 | 1.24 | region, global, server, live | `player_admin` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);
@@ -111,7 +111,7 @@ Hace que el servidor pregunte al plugin si un jugador tiene un nodo de permiso d
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 650 | 1.23 | region, global, server, live | `player_admin` | `core` | independiente de la versión del protocolo |
+| 650 | 1.24 | region, global, server, live | `player_admin` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_permission_answers(uint64_t ctx, uint32_t on);
@@ -129,7 +129,7 @@ Los nodos de permiso que registraron los plugins y los que necesitan sus comando
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 652 | 1.23 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 652 | 1.24 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_ptr, size_t out_cap);

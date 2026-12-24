@@ -160,7 +160,7 @@ Calcite 用に書くプラグインには、上のレコードと設定か、テ
 | `io_error` | それ以外：ディスクの空き不足、ファイルが必要な場所にフォルダーがある、フォルダーが空でない、ファイルが 16 MiB を超えるなど。 |
 | `budget_exceeded` | このティックで 4,096 回呼び出したか 64 MiB を読み書きした、またはこのティックがプラグインのファイルと[チャンク](calling-the-host.md)を全プラグイン合計で 15 秒待った。`crash-hang-seconds` か `max-tick-time` が 25 秒に満たなければ、これより短くなる。`on_load` と `on_unload` では 65,536 回と 1 GiB で、サーバーの起動中と停止中は時間の制限がない。 |
 
-1.23 以降、`world_folder_stat(path)` と `world_folder_list(path)` は、サーバーのワールドフォルダーについて同じことを返します。そこでワールドを探すプラグインのためのものです。`dimensions/minecraft/the_nether` はネザーのフォルダーです。開いているワールドには、何も保存されていなくても `region`、`entities`、`poi`、`data` フォルダーがあります。返すのは名前、サイズ、日時で、ファイルの中身は返しません。`dimensions` の外では、ワールドフォルダー直下にあるものだけです。
+1.24 以降、`world_folder_stat(path)` と `world_folder_list(path)` は、サーバーのワールドフォルダーについて同じことを返します。そこでワールドを探すプラグインのためのものです。`dimensions/minecraft/the_nether` はネザーのフォルダーです。開いているワールドには、何も保存されていなくても `region`、`entities`、`poi`、`data` フォルダーがあります。返すのは名前、サイズ、日時で、ファイルの中身は返しません。`dimensions` の外では、ワールドフォルダー直下にあるものだけです。
 
 サーバーは Paper と同じようにディスクを待つため、ディスクが遅ければティックも遅くなります。この時間はプラグインの負担になりません。[予算](capabilities-and-budgets.md#what-a-budget-measures)に含まれず、呼び出しが失敗扱いになることもありません。
 

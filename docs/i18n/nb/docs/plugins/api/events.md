@@ -15,7 +15,7 @@ Felttypene tilsvarer NBT-tagger. Heltall, flyttall og boolske verdier bruker sin
 
 ## status_ping
 
-En klient pinget serveren fra serverlisten. Endrer du feltene, endres svaret, og siden 1.23 lukker avbryting tilkoblingen uten svar.
+En klient pinget serveren fra serverlisten. Endrer du feltene, endres svaret, og siden 1.24 lukker avbryting tilkoblingen uten svar.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -32,7 +32,7 @@ En klient pinget serveren fra serverlisten. Endrer du feltene, endres svaret, og
 | `sample` | `list:str` | ja | Navnene en klient viser under pekeren på spillertallet. De første 100 sendes, på opptil 256 byte hver. |
 | `hide_players` | `bool` | ja | Om tallene og navnene skal utelates, slik at klientene viser `???`. |
 | `icon` | `str` | ja | Et ikon som vises i stedet for serverens eget: en PNG på 64 × 64 i base64. Det utelates til en behandler gir et. Et tomt viser ingen, og et som ikke er base64 eller er over 64 KiB, endrer ingenting. Valgfritt. |
-| `contact` | `str` | ja | Hvordan man når dem som driver serveren, `status-contact-details` i `server.properties`. Tom for ingen, og en på over 1 KiB endrer ingenting. Lagt til i Calcite 1.23. |
+| `contact` | `str` | ja | Hvordan man når dem som driver serveren, `status-contact-details` i `server.properties`. Tom for ingen, og en på over 1 KiB endrer ingenting. Lagt til i Calcite 1.24. |
 
 ## pre_auth
 
@@ -74,7 +74,7 @@ En spiller kom inn i verdenen. Spillere som følger med ved hot restart, får `h
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `message` | `text` | ja | Meldingen når spilleren kommer inn. Utelat feltet for å hoppe over meldingen. Valgfritt. |
-| `to_player` | `bool` | ja | Sendes aldri. Sett den til true for at meldingen også skal gå til spilleren som kom inn, som ellers ikke får den, som i vanilla. Siden 1.23. Valgfritt. |
+| `to_player` | `bool` | ja | Sendes aldri. Sett den til true for at meldingen også skal gå til spilleren som kom inn, som ellers ikke får den, som i vanilla. Siden 1.24. Valgfritt. |
 
 ## player_quit
 
@@ -88,7 +88,7 @@ En spiller forlot spillet.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `message` | `text` | ja | Meldingen når spilleren forlater spillet. Utelat feltet for å hoppe over meldingen. Valgfritt. |
-| `kicked` | `bool` | nei | Om spilleren forlater spillet fordi noen kastet ut spilleren. Utelates ellers. Siden 1.23. Valgfritt. |
+| `kicked` | `bool` | nei | Om spilleren forlater spillet fordi noen kastet ut spilleren. Utelates ellers. Siden 1.24. Valgfritt. |
 
 ## player_kick
 
@@ -102,9 +102,9 @@ En spiller er i ferd med å bli kicket. Avbryter du, får spilleren bli.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `reason` | `text` | ja | Grunnen spilleren får se. |
-| `by_plugin` | `bool` | nei | Om en plugin ba om det med `player_kick`, og ikke `/kick`. Siden 1.23. |
-| `leave_message` | `text` | ja | Det alle andre får beskjed om når spilleren forlater spillet. Mens en plugin med `whole_world` er lastet, er navnet i den uten noe å klikke på, som på Paper. Utelates det, får ingen beskjed. Siden 1.23. Valgfritt. |
-| `cause` | `str` | nei | Hvorfor: `command` for `/kick`, `plugin`, `ban` for `/ban`, `ip_ban` for `/ban-ip`, `whitelist` når de ikke står på en hviteliste som håndheves, `idle` når de ikke har gjort noe på for lenge, eller `flying`, når serveren kaster ut noen som svever for lenge. Alle unntatt de to første kommer bare mens en plugin med `whole_world` er lastet. Siden 1.23. Valgfritt. |
+| `by_plugin` | `bool` | nei | Om en plugin ba om det med `player_kick`, og ikke `/kick`. Siden 1.24. |
+| `leave_message` | `text` | ja | Det alle andre får beskjed om når spilleren forlater spillet. Mens en plugin med `whole_world` er lastet, er navnet i den uten noe å klikke på, som på Paper. Utelates det, får ingen beskjed. Siden 1.24. Valgfritt. |
+| `cause` | `str` | nei | Hvorfor: `command` for `/kick`, `plugin`, `ban` for `/ban`, `ip_ban` for `/ban-ip`, `whitelist` når de ikke står på en hviteliste som håndheves, `idle` når de ikke har gjort noe på for lenge, eller `flying`, når serveren kaster ut noen som svever for lenge. Alle unntatt de to første kommer bare mens en plugin med `whole_world` er lastet. Siden 1.24. Valgfritt. |
 
 ## player_move_block
 
@@ -136,9 +136,9 @@ En spiller skal teleporteres.
 | `to` | `vec3` | ja | Hvor spilleren skal. |
 | `to_world` | [`handle:world`](README.md#handles) | ja | Verdenen spilleren skal til. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | nei | Hvorfor spilleren teleporteres. |
-| `gateway` | `block_pos` | nei | Ende-porten som sender dem, i verdenen de er i. Sendes av verter fra 1.23. Valgfritt. |
-| `yaw` | `f32` | ja | Hvilken vei de kommer til å se, i grader. Med `facing` i `/tp` snur de seg først når de er framme, så da er det veien de ser før det. Sendes av verter fra 1.23. Valgfritt. |
-| `pitch` | `f32` | ja | Hvor langt opp eller ned de kommer til å se, i grader. Sendes av verter fra 1.23. Valgfritt. |
+| `gateway` | `block_pos` | nei | Ende-porten som sender dem, i verdenen de er i. Sendes av verter fra 1.24. Valgfritt. |
+| `yaw` | `f32` | ja | Hvilken vei de kommer til å se, i grader. Med `facing` i `/tp` snur de seg først når de er framme, så da er det veien de ser før det. Sendes av verter fra 1.24. Valgfritt. |
+| `pitch` | `f32` | ja | Hvor langt opp eller ned de kommer til å se, i grader. Sendes av verter fra 1.24. Valgfritt. |
 
 ## player_change_world
 
@@ -167,11 +167,11 @@ En spiller respawner.
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `world` | [`handle:world`](README.md#handles) | ja | Verdenen spilleren respawner i. |
 | `at` | `vec3` | ja | Hvor spilleren respawner. |
-| `yaw` | `f32` | ja | Hvilken vei de kommer til å se. Siden 1.23. |
-| `pitch` | `f32` | ja | Hvor langt opp eller ned. Siden 1.23. |
-| `kind` | `str` | nei | Hva de kommer tilbake ved: `bed`, `anchor`, `forced` for et sted en kommando eller en plugin ga dem, eller `world`. Siden 1.23. |
-| `missing` | `bool` | nei | Om sengen eller ankeret deres er borte. Siden 1.23. |
-| `ends` | `bool` | nei | Om de kommer fra rulleteksten i Enden og ikke fra døden. Siden 1.23. |
+| `yaw` | `f32` | ja | Hvilken vei de kommer til å se. Siden 1.24. |
+| `pitch` | `f32` | ja | Hvor langt opp eller ned. Siden 1.24. |
+| `kind` | `str` | nei | Hva de kommer tilbake ved: `bed`, `anchor`, `forced` for et sted en kommando eller en plugin ga dem, eller `world`. Siden 1.24. |
+| `missing` | `bool` | nei | Om sengen eller ankeret deres er borte. Siden 1.24. |
+| `ends` | `bool` | nei | Om de kommer fra rulleteksten i Enden og ikke fra døden. Siden 1.24. |
 
 ## player_chat
 
@@ -217,7 +217,7 @@ En spiller brukte et item på en blokk eller klikket på den med tom hånd.
 | `face` | [`enum:Face`](types.md#face) | nei | Siden spilleren klikket på. |
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden spilleren brukte. |
 | `item` | `item` | nei | Itemet i den hånden. Utelates hvis hånden er tom. Valgfritt. |
-| `at` | `vec3` | nei | Hvor på blokken vedkommende klikket, som et sted i verdenen. Siden 1.23. |
+| `at` | `vec3` | nei | Hvor på blokken vedkommende klikket, som et sted i verdenen. Siden 1.24. |
 
 ## player_interact_entity
 
@@ -232,7 +232,7 @@ En spiller brukte et item på en entitet eller klikket på den med tom hånd.
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden spilleren brukte. |
-| `at` | `vec3` | nei | Hvor på entiteten vedkommende klikket, målt fra føttene dens. Siden 1.23. |
+| `at` | `vec3` | nei | Hvor på entiteten vedkommende klikket, målt fra føttene dens. Siden 1.24. |
 
 ## block_break
 
@@ -265,8 +265,8 @@ En spiller er i ferd med å plassere en blokk. Hendelsen utløses før serveren 
 | `pos` | `block_pos` | nei | Hvor blokken ble plassert. |
 | `state` | `u32` | ja | Blokktilstandens kjøretids-ID. |
 | `against` | `block_pos` | nei | Blokken den ble plassert mot. |
-| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som holder blokken. Siden 1.23. |
-| `data` | `nbt` | ja | Det blokkentiteten kommer til å ha, slik gjenstanden gir den det og slik `block_entity_nbt_read` ville vist det. Mangler for en blokk uten en. Det en behandler setter, får den når blokken er plassert. `id`, `x`, `y` og `z` kan ikke endres. Siden 1.23. Valgfritt. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som holder blokken. Siden 1.24. |
+| `data` | `nbt` | ja | Det blokkentiteten kommer til å ha, slik gjenstanden gir den det og slik `block_entity_nbt_read` ville vist det. Mangler for en blokk uten en. Det en behandler setter, får den når blokken er plassert. `id`, `x`, `y` og `z` kan ikke endres. Siden 1.24. Valgfritt. |
 
 ## item_drop
 
@@ -397,22 +397,22 @@ En entitet er i ferd med å komme inn i verdenen sin. Avbryter du, slipper den i
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nei | Hvorfor entiteten spawner. |
-| `why` | `str` | nei | Hvorfor den spawner, mer nøyaktig enn `reason`: et ord som `natural`, `spawner`, `trial_spawner`, `spawner_egg`, `breeding`, `raid`, `slime_split`, `reinforcements`, `build_wither`, `lightning`, `command`, `custom` for en plugins, eller `default` når ingen av dem passer. Det kan komme flere. Sendes av verter fra 1.23. Valgfritt. |
-| `kind` | `str` | nei | Typen, for eksempel `minecraft:zombie`. Sendes av verter fra 1.23. Valgfritt. |
-| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. Sendes av verter fra 1.23. Valgfritt. |
-| `at` | `vec3` | nei | Hvor den kommer. Sendes av verter fra 1.23. Valgfritt. |
-| `placer` | [`handle:player`](README.md#handles) | nei | Spilleren som setter den ned, for det som settes ned fra en gjenstand: et maleri, en ramme, en båt, en gruvevogn, et rustningsstativ, en enderkrystall eller en pute. Sendes av verter fra 1.23. Valgfritt. |
-| `on` | `block_pos` | nei | Blokken `placer` setter den ned på. Sendes av verter fra 1.23. Valgfritt. |
-| `face` | [`enum:Face`](types.md#face) | nei | Siden av den blokken. Sendes av verter fra 1.23. Valgfritt. |
-| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden `placer` bruker. Sendes av verter fra 1.23. Valgfritt. |
-| `stack` | `item` | nei | Gjenstanden `placer` holder. Sendes av verter fra 1.23. Valgfritt. |
-| `made_of` | [`handle:entity`](README.md#handles) | nei | Entiteten som blir til denne. `why` sier hvordan: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` eller `sheared`. Den er der fortsatt, og blir hvis dette avbrytes. Sendes av verter fra 1.23. Valgfritt. |
-| `dropper` | [`handle:entity`](README.md#handles) | nei | Entiteten som slipper den, for en gjenstand. Sendes av verter fra 1.23. Valgfritt. |
-| `bolt` | [`handle:entity`](README.md#handles) | nei | Lynet som gjør `made_of` til denne. Sendes av verter fra 1.23. Valgfritt. |
-| `spawner` | `block_pos` | nei | Spawneren eller prøvespawneren den kommer fra, når det er en blokk. Sendes av verter fra 1.23. Valgfritt. |
-| `thrower` | [`handle:player`](README.md#handles) | nei | Spilleren som kaster den, for det som kastes fra en gjenstand: en snøball, et egg, en enderperle, en eliksir, en erfaringsflaske, en vindladning, en trefork eller en fyrverkerirakett. `hand` og `stack` er da deres. Sendes av verter fra 1.23. Valgfritt. |
-| `spends` | `bool` | ja | Om kastet bruker opp én av `stack`. Sendes av verter fra 1.23. Valgfritt. |
-| `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Sendes av verter fra 1.23. Valgfritt. |
+| `why` | `str` | nei | Hvorfor den spawner, mer nøyaktig enn `reason`: et ord som `natural`, `spawner`, `trial_spawner`, `spawner_egg`, `breeding`, `raid`, `slime_split`, `reinforcements`, `build_wither`, `lightning`, `command`, `custom` for en plugins, eller `default` når ingen av dem passer. Det kan komme flere. Sendes av verter fra 1.24. Valgfritt. |
+| `kind` | `str` | nei | Typen, for eksempel `minecraft:zombie`. Sendes av verter fra 1.24. Valgfritt. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. Sendes av verter fra 1.24. Valgfritt. |
+| `at` | `vec3` | nei | Hvor den kommer. Sendes av verter fra 1.24. Valgfritt. |
+| `placer` | [`handle:player`](README.md#handles) | nei | Spilleren som setter den ned, for det som settes ned fra en gjenstand: et maleri, en ramme, en båt, en gruvevogn, et rustningsstativ, en enderkrystall eller en pute. Sendes av verter fra 1.24. Valgfritt. |
+| `on` | `block_pos` | nei | Blokken `placer` setter den ned på. Sendes av verter fra 1.24. Valgfritt. |
+| `face` | [`enum:Face`](types.md#face) | nei | Siden av den blokken. Sendes av verter fra 1.24. Valgfritt. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden `placer` bruker. Sendes av verter fra 1.24. Valgfritt. |
+| `stack` | `item` | nei | Gjenstanden `placer` holder. Sendes av verter fra 1.24. Valgfritt. |
+| `made_of` | [`handle:entity`](README.md#handles) | nei | Entiteten som blir til denne. `why` sier hvordan: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` eller `sheared`. Den er der fortsatt, og blir hvis dette avbrytes. Sendes av verter fra 1.24. Valgfritt. |
+| `dropper` | [`handle:entity`](README.md#handles) | nei | Entiteten som slipper den, for en gjenstand. Sendes av verter fra 1.24. Valgfritt. |
+| `bolt` | [`handle:entity`](README.md#handles) | nei | Lynet som gjør `made_of` til denne. Sendes av verter fra 1.24. Valgfritt. |
+| `spawner` | `block_pos` | nei | Spawneren eller prøvespawneren den kommer fra, når det er en blokk. Sendes av verter fra 1.24. Valgfritt. |
+| `thrower` | [`handle:player`](README.md#handles) | nei | Spilleren som kaster den, for det som kastes fra en gjenstand: en snøball, et egg, en enderperle, en eliksir, en erfaringsflaske, en vindladning, en trefork eller en fyrverkerirakett. `hand` og `stack` er da deres. Sendes av verter fra 1.24. Valgfritt. |
+| `spends` | `bool` | ja | Om kastet bruker opp én av `stack`. Sendes av verter fra 1.24. Valgfritt. |
+| `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Sendes av verter fra 1.24. Valgfritt. |
 
 ## entity_remove
 
@@ -426,10 +426,10 @@ En entitet gikk ut av verdenen: drept, forkastet, despawnet, lastet ut eller på
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. Den er borte, så bare `body` sier hva den var. |
 | `reason` | `str` | nei | Vanillas grunn til fjerning: `killed`, `discarded`, `unloaded_to_chunk` eller `changed_dimension`. |
-| `why` | `str` | nei | Hvorfor den ble borte, mer nøyaktig enn `reason`: `death`, `despawn`, `drop`, `explode`, `hit`, `merge`, `out_of_world`, `pickup`, `plugin`, `transformation`, `unload`, `world` eller `discard`. Sendes av verter fra 1.23. Valgfritt. |
-| `body` | `nbt` | nei | Hva den var: de lagrede dataene med `id` og `UUID`. Sendes av verter fra 1.23. Valgfritt. |
-| `world` | [`handle:world`](README.md#handles) | nei | Verdenen den var i. Sendes av verter fra 1.23. Valgfritt. |
-| `at` | `vec3` | nei | Hvor den var. Sendes av verter fra 1.23. Valgfritt. |
+| `why` | `str` | nei | Hvorfor den ble borte, mer nøyaktig enn `reason`: `death`, `despawn`, `drop`, `explode`, `hit`, `merge`, `out_of_world`, `pickup`, `plugin`, `transformation`, `unload`, `world` eller `discard`. Sendes av verter fra 1.24. Valgfritt. |
+| `body` | `nbt` | nei | Hva den var: de lagrede dataene med `id` og `UUID`. Sendes av verter fra 1.24. Valgfritt. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen den var i. Sendes av verter fra 1.24. Valgfritt. |
+| `at` | `vec3` | nei | Hvor den var. Sendes av verter fra 1.24. Valgfritt. |
 
 ## entity_damage
 
@@ -444,17 +444,17 @@ En spiller eller en mob er i ferd med å bli skadet. Avbryter du, er det som om 
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `source` | [`handle:registry_entry`](README.md#handles) | nei | Skadetype. |
 | `attacker` | [`handle:entity`](README.md#handles) | nei | Entiteten som angriper, hvis det er en. Valgfritt. |
-| `direct` | [`handle:entity`](README.md#handles) | nei | Det som traff, når det ikke er `attacker`, for eksempel pilen. Sendes av verter fra 1.23. Valgfritt. |
+| `direct` | [`handle:entity`](README.md#handles) | nei | Det som traff, når det ikke er `attacker`, for eksempel pilen. Sendes av verter fra 1.24. Valgfritt. |
 | `amount` | `f32` | ja | Skaden før skjold og rustning. I ventetiden mellom skader er det bare det som overstiger forrige treff. Et endelig tall på minst 0. |
 | `knockback` | `f64` | ja | Styrken på skyvet som følger med skaden. Et endelig tall på minst 0. |
-| `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Sendes av verter fra 1.23. Valgfritt. |
-| `guards` | `nbt` | nei | Det som beskytter den, hver del en double som mangler når den ikke gjør noe. Det som fortsatt skal trekkes fra `amount`, i denne rekkefølgen: `shield`, delen et hevet skjold tar, `armor` og `toughness`, poengene, `resistance` og `enchantments`, delen hver av dem tar, og `absorption`, poengene. Det som allerede er med i `amount`: `last`, det forrige treff dekker, `cold`, hvor mye mer kulde skader den, og `hat`, delen hjelmen tar. Lagt til i Calcite 1.23. Valgfritt. |
-| `final` | `f32` | ja | Sendes aldri. Sett det for å få trukket fra akkurat så mye, uansett beskyttelse, men absorpsjon tar fortsatt sin del først. Et endelig tall på minst 0. Lagt til i Calcite 1.23. Valgfritt. |
-| `critical` | `bool` | nei | Om det er et kritisk treff fra en spiller. Lagt til i Calcite 1.23. Valgfritt. |
+| `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Sendes av verter fra 1.24. Valgfritt. |
+| `guards` | `nbt` | nei | Det som beskytter den, hver del en double som mangler når den ikke gjør noe. Det som fortsatt skal trekkes fra `amount`, i denne rekkefølgen: `shield`, delen et hevet skjold tar, `armor` og `toughness`, poengene, `resistance` og `enchantments`, delen hver av dem tar, og `absorption`, poengene. Det som allerede er med i `amount`: `last`, det forrige treff dekker, `cold`, hvor mye mer kulde skader den, og `hat`, delen hjelmen tar. Lagt til i Calcite 1.24. Valgfritt. |
+| `final` | `f32` | ja | Sendes aldri. Sett det for å få trukket fra akkurat så mye, uansett beskyttelse, men absorpsjon tar fortsatt sin del først. Et endelig tall på minst 0. Lagt til i Calcite 1.24. Valgfritt. |
+| `critical` | `bool` | nei | Om det er et kritisk treff fra en spiller. Lagt til i Calcite 1.24. Valgfritt. |
 
 ## entity_death
 
-En mob er i ferd med å dø. Hvis hendelsen avbrytes, lever den videre med `revive` i helse, og ingenting slippes (lagt til i Calcite 1.23). Da har den som drepte moben alt fått æren, og en raider har forlatt raidet sitt.
+En mob er i ferd med å dø. Hvis hendelsen avbrytes, lever den videre med `revive` i helse, og ingenting slippes (lagt til i Calcite 1.24). Da har den som drepte moben alt fått æren, og en raider har forlatt raidet sitt.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -470,11 +470,11 @@ En mob er i ferd med å dø. Hvis hendelsen avbrytes, lever den videre med `revi
 | `source` | [`handle:registry_entry`](README.md#handles) | nei | Skadetypen som tok livet av offeret, hvis den er kjent. Valgfritt. |
 | `attacker` | [`handle:player`](README.md#handles) | nei | Tilkoblet spiller som forårsaket den dødelige skaden, hvis kjent. En annen kan få æren for drapet. Valgfritt. |
 | `direct` | `bool` | nei | Om entiteten som forårsaket skaden selv påførte den, når begge entitetene er kjent. Valgfritt. |
-| `revive` | `f32` | ja | Helsen den sitter igjen med hvis døden avbrytes, mer enn 0 og høyst det meste den kan ha. Mangler feltet, får den full helse. Lagt til i Calcite 1.23. Valgfritt. |
-| `sound` | `str` | ja | ID-en til lyden den dør med, for eksempel `minecraft:entity.zombie.death`. Mangler feltet, høres ingenting. Lagt til i Calcite 1.23. Valgfritt. |
-| `sound_category` | `str` | ja | Hva lyden spilles som, med navnet `/playsound` har for det, for eksempel `hostile`. Lagt til i Calcite 1.23. Valgfritt. |
-| `sound_volume` | `f32` | ja | Lydstyrken, 1 er vanlig. Lagt til i Calcite 1.23. Valgfritt. |
-| `sound_pitch` | `f32` | ja | Tonehøyden, 1 er vanlig. Lagt til i Calcite 1.23. Valgfritt. |
+| `revive` | `f32` | ja | Helsen den sitter igjen med hvis døden avbrytes, mer enn 0 og høyst det meste den kan ha. Mangler feltet, får den full helse. Lagt til i Calcite 1.24. Valgfritt. |
+| `sound` | `str` | ja | ID-en til lyden den dør med, for eksempel `minecraft:entity.zombie.death`. Mangler feltet, høres ingenting. Lagt til i Calcite 1.24. Valgfritt. |
+| `sound_category` | `str` | ja | Hva lyden spilles som, med navnet `/playsound` har for det, for eksempel `hostile`. Lagt til i Calcite 1.24. Valgfritt. |
+| `sound_volume` | `f32` | ja | Lydstyrken, 1 er vanlig. Lagt til i Calcite 1.24. Valgfritt. |
+| `sound_pitch` | `f32` | ja | Tonehøyden, 1 er vanlig. Lagt til i Calcite 1.24. Valgfritt. |
 
 ## entity_heal
 
@@ -528,7 +528,7 @@ Et prosjektil er i ferd med å treffe en entitet eller en blokk. Avbryter du et 
 | `projectile` | [`handle:entity`](README.md#handles) | nei | Prosjektilet. |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten som eventuelt ble truffet. Valgfritt. |
 | `pos` | `block_pos` | nei | Blokken som eventuelt ble truffet. Valgfritt. |
-| `face` | [`enum:Face`](types.md#face) | nei | Siden av den blokken. Lagt til i Calcite 1.23. Valgfritt. |
+| `face` | [`enum:Face`](types.md#face) | nei | Siden av den blokken. Lagt til i Calcite 1.24. Valgfritt. |
 
 ## explosion
 
@@ -548,10 +548,10 @@ En eksplosjon skal ødelegge blokker og skade entiteter. Avbrytes den, stoppes a
 | `cause` | `i32` | nei | Hva slags eksplosjon det er, med årsaksnumrene til `world_guards_set`: 4 for TNT, 5 for creeper, 6 for ildkule, 7 for wither og 8 for alle andre. Sendes av verter fra 1.11. Valgfritt. |
 | `source` | `str` | nei | Typen til entiteten som eksploderte, for eksempel `minecraft:tnt`, eller tom uten noen, som med en seng. Sendes av verter fra 1.11. Valgfritt. |
 | `actor` | `nbt` | nei | Den som utløste den, som et compound med `uuid` i fire heltall, når serveren vet det. Sendes av verter fra 1.11. Valgfritt. |
-| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten som eksploderte, hvis den fortsatt er i verdenen. Tent TNT og enderkrystaller er borte da. Sendes av verter fra 1.23. Valgfritt. |
-| `uuid` | `str` | nei | UUID-en til entiteten som eksploderte, borte eller ikke, når serveren vet den. Sendes av verter fra 1.23. Valgfritt. |
-| `fire` | `bool` | ja | Om den etterlater ild der den ødelegger blokker. Sendes av verter fra 1.23. Valgfritt. |
-| `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Sendes av verter fra 1.23. Valgfritt. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten som eksploderte, hvis den fortsatt er i verdenen. Tent TNT og enderkrystaller er borte da. Sendes av verter fra 1.24. Valgfritt. |
+| `uuid` | `str` | nei | UUID-en til entiteten som eksploderte, borte eller ikke, når serveren vet den. Sendes av verter fra 1.24. Valgfritt. |
+| `fire` | `bool` | ja | Om den etterlater ild der den ødelegger blokker. Sendes av verter fra 1.24. Valgfritt. |
+| `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Sendes av verter fra 1.24. Valgfritt. |
 
 ## entity_target
 
@@ -565,8 +565,8 @@ En mob skal til å velge et mål, eller gir opp det den har. Avbryter du, blir d
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Moben. |
 | `target` | [`handle:entity`](README.md#handles) | ja | Det nye målet. Utelates hvis moben ikke har noe mål. Valgfritt. |
-| `was` | [`handle:entity`](README.md#handles) | nei | Målet den har. Utelates hvis den ikke har noe. Sendes av verter fra 1.23. Valgfritt. |
-| `why` | `str` | nei | Hvorfor: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` eller `reinforcement_target`, eller `forgot_target` eller `target_died` når den gir opp målet. Sendes av verter fra 1.23. Valgfritt. |
+| `was` | [`handle:entity`](README.md#handles) | nei | Målet den har. Utelates hvis den ikke har noe. Sendes av verter fra 1.24. Valgfritt. |
+| `why` | `str` | nei | Hvorfor: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` eller `reinforcement_target`, eller `forgot_target` eller `target_died` når den gir opp målet. Sendes av verter fra 1.24. Valgfritt. |
 
 ## portal_use
 
@@ -581,11 +581,11 @@ En spiller eller en annen entitet er på vei gjennom en portal, før utgangen by
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `from` | [`handle:world`](README.md#handles) | nei | Verdenen den forlater. |
 | `to` | [`handle:world`](README.md#handles) | ja | Verdenen den skal til. Den kan endres for en Nether-portal, og når en spiller går gjennom en Ende-portal. Ellers svarer endringen `denied`. Bare en spiller kan ledes innenfor verdenen de er i: en annen entitet blir der den er. |
-| `kind` | `str` | nei | Hva slags: `nether`, `end` eller `gateway`. Sendes av verter fra 1.23. Valgfritt. |
-| `at` | `vec3` | ja | Hvor den sender dem, før en utgang er funnet der. Kan endres for en Nether-portal, og når en spiller går gjennom en Ende-portal, som da sender dem til akkurat det stedet. Sendes av verter fra 1.23. Valgfritt. |
-| `search_radius` | `i32` | ja | Hvor langt unna den leter etter en portal der, i blokker, høyst 256. Bare for en Nether-portal, siden 1.23. Valgfritt. |
-| `creates` | `bool` | ja | Om det bygges en portal når ingen finnes. Uten en går de ingen steder. Bare for en Nether-portal, siden 1.23. Valgfritt. |
-| `creation_radius` | `i32` | ja | Hvor langt unna den leter etter plass til å bygge en, høyst 64. Bare for en Nether-portal, siden 1.23. Valgfritt. |
+| `kind` | `str` | nei | Hva slags: `nether`, `end` eller `gateway`. Sendes av verter fra 1.24. Valgfritt. |
+| `at` | `vec3` | ja | Hvor den sender dem, før en utgang er funnet der. Kan endres for en Nether-portal, og når en spiller går gjennom en Ende-portal, som da sender dem til akkurat det stedet. Sendes av verter fra 1.24. Valgfritt. |
+| `search_radius` | `i32` | ja | Hvor langt unna den leter etter en portal der, i blokker, høyst 256. Bare for en Nether-portal, siden 1.24. Valgfritt. |
+| `creates` | `bool` | ja | Om det bygges en portal når ingen finnes. Uten en går de ingen steder. Bare for en Nether-portal, siden 1.24. Valgfritt. |
+| `creation_radius` | `i32` | ja | Hvor langt unna den leter etter plass til å bygge en, høyst 64. Bare for en Nether-portal, siden 1.24. Valgfritt. |
 
 ## chunk_load
 
@@ -600,8 +600,8 @@ En chunk ble lastet inn i regionen.
 | `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
 | `chunk` | [`handle:chunk`](README.md#handles) | nei | Chunken. |
 | `generated` | `bool` | nei | Om chunken nettopp ble generert. |
-| `x` | `i32` | nei | X-en dens, i chunker. Sendes av verter fra 1.23. Valgfritt. |
-| `z` | `i32` | nei | Z-en dens, i chunker. Sendes av verter fra 1.23. Valgfritt. |
+| `x` | `i32` | nei | X-en dens, i chunker. Sendes av verter fra 1.24. Valgfritt. |
+| `z` | `i32` | nei | Z-en dens, i chunker. Sendes av verter fra 1.24. Valgfritt. |
 
 ## chunk_unload
 
@@ -615,8 +615,8 @@ En chunk skal lastes ut.
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
 | `chunk` | [`handle:chunk`](README.md#handles) | nei | Chunken. |
-| `x` | `i32` | nei | X-en dens, i chunker. Sendes av verter fra 1.23. Valgfritt. |
-| `z` | `i32` | nei | Z-en dens, i chunker. Sendes av verter fra 1.23. Valgfritt. |
+| `x` | `i32` | nei | X-en dens, i chunker. Sendes av verter fra 1.24. Valgfritt. |
+| `z` | `i32` | nei | Z-en dens, i chunker. Sendes av verter fra 1.24. Valgfritt. |
 
 ## block_physics
 
@@ -678,9 +678,9 @@ Været i en verden endres.
 | `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
 | `raining` | `bool` | ja | Om det regner. |
 | `thundering` | `bool` | ja | Om det tordner. |
-| `was_raining` | `bool` | nei | Om det regnet før. Sendes av verter fra 1.23. Valgfritt. |
-| `was_thundering` | `bool` | nei | Om det tordnet før. Sendes av verter fra 1.23. Valgfritt. |
-| `cause` | `i32` | nei | Hva som endrer det: 0 for været selv, 1 for en natt noen sov gjennom, 2 for en plugin og 3 for en kommando. Sendes av verter fra 1.23. Valgfritt. |
+| `was_raining` | `bool` | nei | Om det regnet før. Sendes av verter fra 1.24. Valgfritt. |
+| `was_thundering` | `bool` | nei | Om det tordnet før. Sendes av verter fra 1.24. Valgfritt. |
+| `cause` | `i32` | nei | Hva som endrer det: 0 for været selv, 1 for en natt noen sov gjennom, 2 for en plugin og 3 for en kommando. Sendes av verter fra 1.24. Valgfritt. |
 
 ## tick_start
 
@@ -705,8 +705,8 @@ Verdensfasen i en tick er ferdig i hver region og i den globale fasen.
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
 | `tick` | `i64` | nei | Spilltiden. |
-| `took` | `i64` | nei | Hvor lenge ticken har vart til nå, i nanosekunder. Lagt til i Calcite 1.23. |
-| `left` | `i64` | nei | Hvor lenge det er til neste tick skal starte, i nanosekunder. Under 0 hvis den er forsinket. Lagt til i Calcite 1.23. |
+| `took` | `i64` | nei | Hvor lenge ticken har vart til nå, i nanosekunder. Lagt til i Calcite 1.24. |
+| `left` | `i64` | nei | Hvor lenge det er til neste tick skal starte, i nanosekunder. Under 0 hvis den er forsinket. Lagt til i Calcite 1.24. |
 
 ## datapack_reload
 
@@ -846,9 +846,9 @@ En spiller ba om forslag til en kommando. Hosten sender de første 1 000 som gj
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `command` | `str` | nei | Teksten spilleren skrev, uten skråstreken. |
 | `suggestions` | `list:str` | ja | Forslagene, som alle erstatter samme del av kommandoen. |
-| `from` | `i32` | ja | Hvor den delen begynner i `command`, talt i UTF-16-enheter. Den holdes innenfor kommandoen. Lagt til i Calcite 1.23. |
-| `length` | `i32` | ja | Hvor lang den delen er, i UTF-16-enheter. Lagt til i Calcite 1.23. |
-| `tooltips` | `list:nbt` | ja | Det klienten viser om et forslag under pekeren: en liste med compounds, hver med forslaget som `text` og en tekstkomponent som `tooltip`. Forslag uten slik tekst er ikke med. Lagt til i Calcite 1.23. |
+| `from` | `i32` | ja | Hvor den delen begynner i `command`, talt i UTF-16-enheter. Den holdes innenfor kommandoen. Lagt til i Calcite 1.24. |
+| `length` | `i32` | ja | Hvor lang den delen er, i UTF-16-enheter. Lagt til i Calcite 1.24. |
+| `tooltips` | `list:nbt` | ja | Det klienten viser om et forslag under pekeren: en liste med compounds, hver med forslaget som `text` og en tekstkomponent som `tooltip`. Forslag uten slik tekst er ikke med. Lagt til i Calcite 1.24. |
 
 ## virtual_interact
 
@@ -869,7 +869,7 @@ En spiller angrep eller brukte en falsk entitet som hadde spawnet. Bare pluginen
 
 ## player_death
 
-En spiller er i ferd med å dø. Hendelsen kommer før noen får vite det og før noe slippes. Hvis den avbrytes, lever spilleren videre med `revive` i helse, og resten av døden skjer ikke (lagt til i Calcite 1.23). Når `keepInventory` er på eller spilleren er i spectator, er `drops` tom og `xp` lik 0. Items med Curse of Vanishing og egne loot tables er ikke med i `drops`.
+En spiller er i ferd med å dø. Hendelsen kommer før noen får vite det og før noe slippes. Hvis den avbrytes, lever spilleren videre med `revive` i helse, og resten av døden skjer ikke (lagt til i Calcite 1.24). Når `keepInventory` er på eller spilleren er i spectator, er `drops` tom og `xp` lik 0. Items med Curse of Vanishing og egne loot tables er ikke med i `drops`.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -886,20 +886,20 @@ En spiller er i ferd med å dø. Hendelsen kommer før noen får vite det og fø
 | `direct` | `bool` | nei | Om entiteten som forårsaket skaden selv påførte den, når begge entitetene er kjent. Valgfritt. |
 | `killer` | [`handle:player`](README.md#handles) | nei | Tilkoblet spiller som får æren for drapet, hvis det finnes en. Valgfritt. |
 | `weapon` | `item` | nei | Øyeblikksbilde av våpenet til spilleren som får æren for drapet, da offeret døde. Valgfritt. |
-| `message` | `text` | ja | Det alle får vite, og som dødsskjermen viser. Mangler feltet, får ingen vite noe, og skjermen gir ingen grunn. Lagt til i Calcite 1.23. Valgfritt. |
-| `screen_message` | `text` | ja | Det dødsskjermen viser i stedet for `message`. Lagt til i Calcite 1.23. Valgfritt. |
-| `show_messages` | `bool` | ja | Om `message` vises i det hele tatt, slik `showDeathMessages` sier hvis ingen håndterer endrer det. Lagt til i Calcite 1.23. Valgfritt. |
-| `keep_inventory` | `bool` | ja | Om spilleren beholder det de bærer, slik `keepInventory` sier hvis ingen håndterer endrer det. `drops` slippes uansett. Lagt til i Calcite 1.23. Valgfritt. |
-| `keep_level` | `bool` | ja | Om spilleren beholder erfaringen sin, slik `keepInventory` sier hvis ingen håndterer endrer det. `xp` slippes uansett. Lagt til i Calcite 1.23. Valgfritt. |
-| `keep_items` | `list:item` | ja | Items spilleren sitter igjen med når de mister resten. Ta dem ut av `drops`, ellers blir det to av hver. Lagt til i Calcite 1.23. Valgfritt. |
-| `respawn_xp` | `i32` | ja | Erfaringspoeng spilleren får når de respawner, med mindre `keep_level` er på. Lagt til i Calcite 1.23. Valgfritt. |
-| `respawn_level` | `i32` | ja | Nivået spilleren respawner med, før `respawn_xp` legges til, med mindre `keep_level` er på. Lagt til i Calcite 1.23. Valgfritt. |
-| `respawn_total_xp` | `i32` | ja | Den samlede erfaringen spilleren respawner med, før `respawn_xp` legges til, med mindre `keep_level` er på. Lagt til i Calcite 1.23. Valgfritt. |
-| `revive` | `f32` | ja | Helsen spilleren sitter igjen med hvis døden avbrytes, mer enn 0 og høyst det meste de kan ha. Mangler feltet, får de full helse. Lagt til i Calcite 1.23. Valgfritt. |
-| `sound` | `str` | ja | ID-en til lyden andre hører når spilleren dør, for eksempel `minecraft:entity.player.death`. Mangler feltet, høres ingenting. Lagt til i Calcite 1.23. Valgfritt. |
-| `sound_category` | `str` | ja | Hva lyden spilles som, med navnet `/playsound` har for det, for eksempel `player`. Lagt til i Calcite 1.23. Valgfritt. |
-| `sound_volume` | `f32` | ja | Lydstyrken, 1 er vanlig. Lagt til i Calcite 1.23. Valgfritt. |
-| `sound_pitch` | `f32` | ja | Tonehøyden, 1 er vanlig. Lagt til i Calcite 1.23. Valgfritt. |
+| `message` | `text` | ja | Det alle får vite, og som dødsskjermen viser. Mangler feltet, får ingen vite noe, og skjermen gir ingen grunn. Lagt til i Calcite 1.24. Valgfritt. |
+| `screen_message` | `text` | ja | Det dødsskjermen viser i stedet for `message`. Lagt til i Calcite 1.24. Valgfritt. |
+| `show_messages` | `bool` | ja | Om `message` vises i det hele tatt, slik `showDeathMessages` sier hvis ingen håndterer endrer det. Lagt til i Calcite 1.24. Valgfritt. |
+| `keep_inventory` | `bool` | ja | Om spilleren beholder det de bærer, slik `keepInventory` sier hvis ingen håndterer endrer det. `drops` slippes uansett. Lagt til i Calcite 1.24. Valgfritt. |
+| `keep_level` | `bool` | ja | Om spilleren beholder erfaringen sin, slik `keepInventory` sier hvis ingen håndterer endrer det. `xp` slippes uansett. Lagt til i Calcite 1.24. Valgfritt. |
+| `keep_items` | `list:item` | ja | Items spilleren sitter igjen med når de mister resten. Ta dem ut av `drops`, ellers blir det to av hver. Lagt til i Calcite 1.24. Valgfritt. |
+| `respawn_xp` | `i32` | ja | Erfaringspoeng spilleren får når de respawner, med mindre `keep_level` er på. Lagt til i Calcite 1.24. Valgfritt. |
+| `respawn_level` | `i32` | ja | Nivået spilleren respawner med, før `respawn_xp` legges til, med mindre `keep_level` er på. Lagt til i Calcite 1.24. Valgfritt. |
+| `respawn_total_xp` | `i32` | ja | Den samlede erfaringen spilleren respawner med, før `respawn_xp` legges til, med mindre `keep_level` er på. Lagt til i Calcite 1.24. Valgfritt. |
+| `revive` | `f32` | ja | Helsen spilleren sitter igjen med hvis døden avbrytes, mer enn 0 og høyst det meste de kan ha. Mangler feltet, får de full helse. Lagt til i Calcite 1.24. Valgfritt. |
+| `sound` | `str` | ja | ID-en til lyden andre hører når spilleren dør, for eksempel `minecraft:entity.player.death`. Mangler feltet, høres ingenting. Lagt til i Calcite 1.24. Valgfritt. |
+| `sound_category` | `str` | ja | Hva lyden spilles som, med navnet `/playsound` har for det, for eksempel `player`. Lagt til i Calcite 1.24. Valgfritt. |
+| `sound_volume` | `f32` | ja | Lydstyrken, 1 er vanlig. Lagt til i Calcite 1.24. Valgfritt. |
+| `sound_pitch` | `f32` | ja | Tonehøyden, 1 er vanlig. Lagt til i Calcite 1.24. Valgfritt. |
 
 ## player_swing
 
@@ -915,9 +915,9 @@ En klient ba om et slag. Hendelsen skjer før serveren behandler det. Pakken ang
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hovedhånden. |
 | `item` | `item` | nei | Stabelen i hovedhånden. Utelates hvis hånden er tom. Valgfritt. |
 | `sneaking` | `bool` | nei | Om serveren oppfatter at spilleren sniker. |
-| `block` | `block_pos` | nei | Blokken spilleren ser på, hvis en er innen rekkevidde og ingen entitet er foran den. Siden 1.23. Valgfritt. |
-| `face` | [`enum:Face`](types.md#face) | nei | Siden av den spilleren ser på. Siden 1.23. Valgfritt. |
-| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten vedkommende ser på, hvis en er innen rekkevidde og ingen blokk er foran den. Siden 1.23. Valgfritt. |
+| `block` | `block_pos` | nei | Blokken spilleren ser på, hvis en er innen rekkevidde og ingen entitet er foran den. Siden 1.24. Valgfritt. |
+| `face` | [`enum:Face`](types.md#face) | nei | Siden av den spilleren ser på. Siden 1.24. Valgfritt. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten vedkommende ser på, hvis en er innen rekkevidde og ingen blokk er foran den. Siden 1.24. Valgfritt. |
 
 ## player_slot_change
 
@@ -1148,9 +1148,9 @@ Før en spiller bruker et item uten å sikte handlingen mot en blokk eller en en
 | `sneaking` | `bool` | nei | Om serveren oppfatter at spilleren sniker. |
 | `handled` | `bool` | ja | Sett true for å erstatte vanlig bruk. Serveren beholder itemet og bruker bare den angitte ventetiden. |
 | `cooldown_ticks` | `i32` | ja | 1 til 72000 starter en ventetid på så mange tick for itemets vanlige gruppe, enten bruken erstattes eller ikke. Den starter når bruken starter, og erstatter itemets egen ventetid. 0 starter ingen, og vanlig bruk beholder itemets egen. |
-| `block` | `block_pos` | nei | Blokken innen rekkevidde som vedkommende ser på, bak en eventuell entitet. Siden 1.23. Valgfritt. |
-| `face` | [`enum:Face`](types.md#face) | nei | Siden av den som vedkommende ser på. Siden 1.23. Valgfritt. |
-| `at` | `vec3` | nei | Hvor på den vedkommende ser, som et sted i verdenen. Siden 1.23. Valgfritt. |
+| `block` | `block_pos` | nei | Blokken innen rekkevidde som vedkommende ser på, bak en eventuell entitet. Siden 1.24. Valgfritt. |
+| `face` | [`enum:Face`](types.md#face) | nei | Siden av den som vedkommende ser på. Siden 1.24. Valgfritt. |
+| `at` | `vec3` | nei | Hvor på den vedkommende ser, som et sted i verdenen. Siden 1.24. Valgfritt. |
 
 ## player_crafted
 
@@ -1289,7 +1289,7 @@ En spiller er i ferd med å slå en entitet innen rekkevidde med egen hånd: en 
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten, som også kan være en spiller. |
-| `aimed` | `bool` | nei | Om det er selve slaget, og ikke et sveip som også når entiteten. Et støt med spyd er det for hver entitet det treffer, rett før den skades. Lagt til i Calcite 1.23. Valgfritt. |
+| `aimed` | `bool` | nei | Om det er selve slaget, og ikke et sveip som også når entiteten. Et støt med spyd er det for hver entitet det treffer, rett før den skades. Lagt til i Calcite 1.24. Valgfritt. |
 
 ## player_boxes_changed
 
@@ -1339,7 +1339,7 @@ En eksplosjon har skadet og skjøvet det den nådde, og skal til å ødelegge bl
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 80 | 1.23 | region | ja | `core` |
+| 82 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1361,7 +1361,7 @@ En entitet som ikke er en spiller, skal til å endre en blokk: en enderman tar e
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 81 | 1.23 | region | ja | `core` |
+| 83 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1377,7 +1377,7 @@ En spiller eller en mob skal til å skyte med bue eller armbrøst. Utløses før
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 82 | 1.23 | region | ja | `core` |
+| 84 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1395,7 +1395,7 @@ En spiller skal til å begynne eller slutte å snike, sprinte, fly, glidefly ell
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 83 | 1.23 | region | ja | `core` |
+| 85 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1409,7 +1409,7 @@ Maten til en spiller skal til å endre seg fordi de spiser, blir sultne eller ha
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 84 | 1.23 | region | ja | `core` |
+| 86 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1424,7 +1424,7 @@ En mob, en spiller, en gjenstand på bakken eller en erfaringskule har tatt fyr,
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 85 | 1.23 | region | ja | `core` |
+| 87 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1440,7 +1440,7 @@ En spiller kaster ut en fiskestang eller drar den inn. Avbryter du et kast, komm
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 86 | 1.23 | region | ja | `core` |
+| 88 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1457,7 +1457,7 @@ En spiller skal til å klippe en mob. Avbryter du, blir moben og saksen som de e
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 87 | 1.23 | region | ja | `core` |
+| 89 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1473,7 +1473,7 @@ En spiller skal til å legge seg i en seng, prøvde å legge seg i en som ikke k
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 88 | 1.23 | region | ja | `core` |
+| 90 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1492,7 +1492,7 @@ En plugin skjulte en spiller eller entitet for en spiller, eller viser den for d
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 89 | 1.23 | region | nei | `core` |
+| 91 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1506,7 +1506,7 @@ En entitet som ikke er en spiller, skal til å utløse en blokk ved å være på
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 90 | 1.23 | region | ja | `core` |
+| 92 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1521,7 +1521,7 @@ En entitet eller en spiller setter seg på en annen entitet, eller går av den. 
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 91 | 1.23 | region | ja | `core` |
+| 93 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1536,7 +1536,7 @@ En båt eller en gruvevogn skal til å bli skadet av et angrep, et prosjektil el
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 92 | 1.23 | region | ja | `core` |
+| 94 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1554,7 +1554,7 @@ Et maleri, en ramme, en knute på et bånd eller en pute skal til å gå i stykk
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 94 | 1.23 | region | ja | `core` |
+| 95 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1572,7 +1572,7 @@ Luften til en spiller eller en mob skal til å endre seg: mindre under vann, mer
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 95 | 1.23 | region | ja | `core` |
+| 96 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1586,7 +1586,7 @@ Båndet til en entitet skal til å festes til noe, eller løsner. Gjør en spill
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 96 | 1.23 | region | ja | `core` |
+| 97 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1602,7 +1602,7 @@ En spiller har temmet en mob. Avbryter du, er den fortsatt vill, som om det ikke
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 97 | 1.23 | region | ja | `core` |
+| 98 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1615,7 +1615,7 @@ Et lyn skal til å lade en creeper. Avbryter du, blir den som den er, men den bl
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 98 | 1.23 | region | ja | `core` |
+| 99 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1628,7 +1628,7 @@ Et treff eller en eksplosjon skal til å dytte en mob eller en spiller. Avbryter
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 99 | 1.23 | region | ja | `core` |
+| 100 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1647,7 +1647,7 @@ En klient i spill sendte en egen datapakke på en kanal plugins har åpnet med `
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 100 | 1.23 | region | nei | `core` |
+| 101 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1661,7 +1661,7 @@ En klient i spill meldte fra om kanaler for egne datapakker den ikke hadde, elle
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 101 | 1.23 | region | nei | `core` |
+| 102 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1675,7 +1675,7 @@ En spiller, konsollen, RCON, en kommandoblokk eller en gruvevogn med en ga en ko
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 102 | 1.23 | region, global | nei | `core` |
+| 103 | 1.24 | region, global | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1694,7 +1694,7 @@ Klienten til en spiller er i ferd med å få sendt kommandoene den viser og full
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 103 | 1.23 | region | nei | `core` |
+| 104 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1708,7 +1708,7 @@ En spiller i spillet endret innstillingene i klienten sin.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 104 | 1.23 | region | nei | `core` |
+| 105 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1722,7 +1722,7 @@ En spiller er i ferd med å fylle en bøtte fra en blokk, eller tømme en.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 105 | 1.23 | region | ja | `core` |
+| 106 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1742,7 +1742,7 @@ En spiller klikket på en blokk for å grave den. Skjer én gang per klikk, før
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 106 | 1.23 | region | ja | `core` |
+| 107 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1758,7 +1758,7 @@ En spiller slapp en blokk innen rekkevidde før den ble ødelagt, også en som s
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 107 | 1.23 | region | nei | `core` |
+| 108 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1772,7 +1772,7 @@ En spiller slapp en gjenstand vedkommende brukte, som en bue eller et skjold, f�
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 108 | 1.23 | region | nei | `core` |
+| 109 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1787,7 +1787,7 @@ En spillers skritt er i ferd med å trykke ned en trykkplate, tråkke ned dyrket
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 109 | 1.23 | region | ja | `core` |
+| 110 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1800,7 +1800,7 @@ En hot restart er i ferd med å lagre verdenen og overlate spillerne til den nye
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 112 | 1.23 | global | nei | `core` |
+| 112 | 1.24 | global | nei | `core` |
 
 ## item_despawn
 
@@ -1808,7 +1808,7 @@ En gjenstand har ligget der i fem minutter og skal til å forsvinne. Avbryter du
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 113 | 1.23 | region | ja | `core` |
+| 113 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1821,7 +1821,7 @@ En kastet eliksir gikk i stykker, før den gjør noe med noen. Avbryter du, virk
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 114 | 1.23 | region | ja | `core` |
+| 114 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1846,7 +1846,7 @@ To dyr eller landsbyboere skal til å få en unge. Avbryter du, blir den ikke f�
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 115 | 1.23 | region | ja | `core` |
+| 115 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1862,7 +1862,7 @@ En spiller er i ferd med å dø hvis ikke en udødelighetstotem redder dem. Send
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 116 | 1.23 | region | nei | `core` |
+| 116 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1876,7 +1876,7 @@ En slim, en magmakube eller en svovelkube døde og skal til å dele seg i mindre
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 117 | 1.23 | region | ja | `core` |
+| 117 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1890,7 +1890,7 @@ En spiller skal til å gi et rustningsstativ noe, ta noe fra det, eller begge de
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 118 | 1.23 | region | ja | `core` |
+| 118 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1907,7 +1907,7 @@ En båt eller en gruvevogn flyttet eller snudde seg. Utløses én gang når tick
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 119 | 1.23 | region | nei | `core` |
+| 119 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1926,7 +1926,7 @@ En spiller slapp etter å ha dratt en stabel over plassene i en meny, før den l
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 120 | 1.23 | region | ja | `core` |
+| 120 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1943,7 +1943,7 @@ En spiller i kreativ modus legger en stabel i inventaret sitt, eller slipper en,
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 121 | 1.23 | region | ja | `core` |
+| 121 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1957,7 +1957,7 @@ En spiller lukket sitt eget inventar, før det som ligger i håndverksrutenettet
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 122 | 1.23 | region | nei | `core` |
+| 122 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1969,7 +1969,7 @@ En spiller bytter det de holder, med det i den andre hånden.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 123 | 1.23 | region | ja | `core` |
+| 123 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1983,7 +1983,7 @@ En gjenstand en spiller bruker eller har på seg, er i ferd med å slites.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 124 | 1.23 | region | ja | `core` |
+| 124 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1999,7 +1999,7 @@ En gjenstand en spiller bruker eller har på seg, er utslitt og i ferd med å g�
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 125 | 1.23 | region | nei | `core` |
+| 125 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2013,7 +2013,7 @@ Erfaring er i ferd med å reparere en gjenstand en spiller holder eller har på 
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 126 | 1.23 | region | ja | `core` |
+| 126 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2030,7 +2030,7 @@ Det som ligger i et håndverksrutenett, en ambolt, et smibord, en slipestein, et
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 127 | 1.23 | region | nei | `core` |
+| 127 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2046,7 +2046,7 @@ En trakt, en gruvevogn med trakt, en utmater eller en håndverksmaskin er i ferd
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 128 | 1.23 | region | ja | `core` |
+| 128 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2062,7 +2062,7 @@ En trakt eller en gruvevogn med en er i ferd med å ta inn en gjenstand som ligg
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 129 | 1.23 | region | ja | `core` |
+| 129 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2078,7 +2078,7 @@ En smelteovn, en masovn eller en røykovn er i ferd med å brenne brensel. Avbry
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 130 | 1.23 | region | ja | `core` |
+| 130 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2094,7 +2094,7 @@ En smelteovn, en masovn eller en røykovn begynner på en gjenstand.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 131 | 1.23 | region | nei | `core` |
+| 131 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2110,7 +2110,7 @@ En smelteovn, en masovn eller en røykovn er ferdig med en gjenstand. Avbryting 
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 132 | 1.23 | region | ja | `core` |
+| 132 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2126,7 +2126,7 @@ En spiller tok det en ovn har laget, og får erfaringen for det. Den kommer én 
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 133 | 1.23 | region | nei | `core` |
+| 133 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2144,7 +2144,7 @@ Et bryggestativ er i ferd med å ta brensel. Avbryting lar brenselet ligge, og s
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 134 | 1.23 | region | ja | `core` |
+| 134 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2160,7 +2160,7 @@ Et fortryllelsesbord er i ferd med å vise en spiller hva det kan gjøre med en 
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 135 | 1.23 | region | ja | `core` |
+| 135 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2176,7 +2176,7 @@ En spiller fortryller en gjenstand ved et fortryllelsesbord. Avbryting lar gjens
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 136 | 1.23 | region | ja | `core` |
+| 136 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2195,7 +2195,7 @@ En spiller velger et tilbud i menyen til en handelsmann, som flytter betalingen 
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 137 | 1.23 | region | ja | `core` |
+| 137 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2209,7 +2209,7 @@ En entitet kom inn i verdenen: den spawnet, ble lastet inn med chunken sin eller
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 140 | 1.23 | region | nei | `core` |
+| 140 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2222,7 +2222,7 @@ En landsbyboer eller en omreisende handelsmann skal til å få en ting til å ha
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 141 | 1.23 | region | ja | `core` |
+| 141 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2235,7 +2235,7 @@ En erfaringsflaske gikk i stykker og skal til å gi erfaringen sin.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 142 | 1.23 | region | nei | `core` |
+| 142 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2253,7 +2253,7 @@ En gjenstand som ligger der, skal til å slå seg sammen med en annen av samme s
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 143 | 1.23 | region | ja | `core` |
+| 143 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2266,7 +2266,7 @@ En sky av effekter, for eksempel fra en dvelende eliksir, skal til å gi dem til
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 144 | 1.23 | region | ja | `core` |
+| 144 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2279,7 +2279,7 @@ En entitet som ikke er en spiller, skal til å være et annet sted med én gang:
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 145 | 1.23 | region | ja | `core` |
+| 145 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2295,7 +2295,7 @@ En spiller eller en annen entitet er i en portal. Utløses når hver tick slutte
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 146 | 1.23 | region | ja | `core` |
+| 146 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2310,7 +2310,7 @@ En spiller skal til å plukke opp en pil eller en trefork. Avbryter du, blir den
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 147 | 1.23 | region | ja | `core` |
+| 147 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2324,7 +2324,7 @@ Noe en spiller gjorde, eller som skjedde med dem, skal til å gjøre dem mer sul
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 148 | 1.23 | region | ja | `core` |
+| 148 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2338,7 +2338,7 @@ En spiller skal til å ta en erfaringskule. Avbryter du, blir den der den er.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 149 | 1.23 | region | ja | `core` |
+| 149 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2351,7 +2351,7 @@ Ild er i ferd med å tennes der det ikke var noen. Det en plugin eller en komman
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 150 | 1.23 | region | ja | `core` |
+| 150 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2370,7 +2370,7 @@ Ild er i ferd med å brenne opp en blokk.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 151 | 1.23 | region | ja | `core` |
+| 151 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2388,7 +2388,7 @@ En blokk er i ferd med å spre seg til et annet sted, slik ild, gress og sopp gj
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 152 | 1.23 | region | ja | `core` |
+| 152 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2407,7 +2407,7 @@ En blokk er i ferd med å dannes: snø og is i kulden, stein der lava og vann m�
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 153 | 1.23 | region | ja | `core` |
+| 153 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2426,7 +2426,7 @@ En blokk er i ferd med å smelte, dø, tørke ut eller slukne: is og snø, gress
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 154 | 1.23 | region | ja | `core` |
+| 154 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2445,7 +2445,7 @@ En plante er i ferd med å vokse et trinn eller en blokk. Trær og annet som vok
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 155 | 1.23 | region | ja | `core` |
+| 155 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2464,7 +2464,7 @@ Vann eller lava er i ferd med å flyte fra én blokk til den neste.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 156 | 1.23 | region | ja | `core` |
+| 156 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2482,7 +2482,7 @@ Noe er i ferd med å vokse mange blokker på én gang: et tre, en kjempesopp, el
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 157 | 1.23 | region | ja | `core` |
+| 157 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2500,7 +2500,7 @@ En dispenser eller dropper er i ferd med å gjøre noe med en gjenstand. Avbryte
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 158 | 1.23 | region | ja | `core` |
+| 158 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2521,7 +2521,7 @@ En spiller er i ferd med å skrive på et skilt. Avbrytes den, blir teksten som 
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 159 | 1.23 | region | ja | `core` |
+| 159 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2537,7 +2537,7 @@ En portal er i ferd med å dannes: tent i rammen sin, bygd der en annen leder, e
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 160 | 1.23 | region | ja | `core` |
+| 160 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2554,7 +2554,7 @@ En svamp er i ferd med å suge opp vannet rundt seg. Avbrytes den, blir vannet d
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 161 | 1.23 | region | ja | `core` |
+| 161 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2570,7 +2570,7 @@ En gryte er i ferd med å fylles eller tømmes. Avbrytes den, blir den som den e
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 162 | 1.23 | region | ja | `core` |
+| 162 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2588,7 +2588,7 @@ En TNT-blokk er i ferd med å tennes. Avbrytes den, blir blokken stående, eller
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 163 | 1.23 | region | ja | `core` |
+| 163 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2605,7 +2605,7 @@ En spiller fikk sendt chunker, eller gikk fra noen som klienten glemmer. Den kom
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 164 | 1.23 | region | nei | `core` |
+| 164 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2620,7 +2620,7 @@ Noe skjedde som sculk-sensorer, wardener og allayer kan høre, for eksempel et s
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 165 | 1.23 | region | ja | `core` |
+| 165 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2637,7 +2637,7 @@ En kommando, en spiller eller en plugin er i ferd med å endre en spillregel. Av
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 166 | 1.23 | global | ja | `core` |
+| 166 | 1.24 | global | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2654,7 +2654,7 @@ Klokken til en verden er i ferd med å hoppe, på grunn av en kommando, en plugi
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 167 | 1.23 | global | ja | `core` |
+| 167 | 1.24 | global | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2670,7 +2670,7 @@ Entitetene i en chunk kom inn i verdenen, eller er i ferd med å lagres og forla
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 168 | 1.23 | global | nei | `core` |
+| 168 | 1.24 | global | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2686,7 +2686,7 @@ Vann eller lava som ikke får mer tilsig, er i ferd med å synke eller tørke op
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 169 | 1.23 | region | ja | `core` |
+| 169 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2704,7 +2704,7 @@ En verden ble åpnet mens serveren kjører. Hendelsen utløses når kallet som �
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 170 | 1.23 | global | nei | `core` |
+| 170 | 1.24 | global | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2718,7 +2718,7 @@ En verden ble lukket mens serveren kjører, og er borte. Hendelsen utløses når
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 171 | 1.23 | global | nei | `core` |
+| 171 | 1.24 | global | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2732,7 +2732,7 @@ Chunker i verdener som en plugin åpnet med `made`, venter på den. Pluginen hen
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 172 | 1.23 | global | nei | `core` |
+| 172 | 1.24 | global | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2744,7 +2744,7 @@ Et kart ble laget, eller lest for første gang siden serveren startet. Den komme
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 173 | 1.23 | global | nei | `core` |
+| 173 | 1.24 | global | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2756,7 +2756,7 @@ En spiller har et kart som en plugin tegner, i inventaret eller i en ramme i næ
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 174 | 1.23 | global | nei | `core` |
+| 174 | 1.24 | global | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2771,7 +2771,7 @@ Looten til en kiste, en annen beholder eller et kistekjøretøy er trukket fra l
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 175 | 1.23 | region | ja | `core` |
+| 175 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2791,7 +2791,7 @@ En crafter er i ferd med å lage noe. Avbrytes den, blir det som er i den, der.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 176 | 1.23 | region | ja | `core` |
+| 176 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2806,7 +2806,7 @@ Mat begynner å steke på et bål eller er ferdig der, eller et bryggestativ beg
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 177 | 1.23 | region | ja | `core` |
+| 177 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2828,7 +2828,7 @@ En blokk er i ferd med å ryke uten at noen hakker den ut, for eksempel en fakke
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 178 | 1.23 | region | ja | `core` |
+| 178 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2847,7 +2847,7 @@ En noteblokk skal til å spille eller en klokke til å ringe, eller en klokke so
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 179 | 1.23 | region | ja | `core` |
+| 179 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2867,7 +2867,7 @@ En spiller er i ferd med å ta boken ut av en lesepult. Avbrytes hendelsen, blir
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 180 | 1.23 | region | ja | `core` |
+| 180 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2881,7 +2881,7 @@ En spiller har skrevet i en bok eller signert den, og serveren er i ferd med å 
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 181 | 1.23 | region | ja | `core` |
+| 181 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2897,7 +2897,7 @@ Spillmodusen til en spiller er i ferd med å endre seg. Avbrytes hendelsen, blir
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 182 | 1.23 | region | ja | `core` |
+| 182 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2913,7 +2913,7 @@ En spiller hoppet, før `player_move` for den samme bevegelsen. Avbrytes hendels
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 183 | 1.23 | region | ja | `core` |
+| 183 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2931,7 +2931,7 @@ En spiller som svever, er i ferd med å bruke en fyrverkerirakett for å få mer
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 184 | 1.23 | region | ja | `core` |
+| 184 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2949,7 +2949,7 @@ Et egg en spiller kastet, traff noe, enten det klekkes eller ikke.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 185 | 1.23 | region | nei | `core` |
+| 185 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2966,7 +2966,7 @@ En spiller er i ferd med å redigere et skilt, og klienten med å åpne redigeri
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 186 | 1.23 | region | ja | `core` |
+| 186 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2981,7 +2981,7 @@ En spiller har sovet lenge nok til å hjelpe natten med å gå. Avbrytes hendels
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 187 | 1.23 | region | ja | `core` |
+| 187 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2993,7 +2993,7 @@ En spiller er i ferd med å sette en plante i en blomsterpotte eller ta en ut. A
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 188 | 1.23 | region | ja | `core` |
+| 188 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3008,7 +3008,7 @@ Serveren er i ferd med å avvise en spillers bevegelse og sende spilleren tilbak
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 189 | 1.23 | region | nei | `core` |
+| 189 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3029,7 +3029,7 @@ Serveren er i ferd med å fortelle spillerens klient hvordan spilleren beveger s
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 190 | 1.23 | region | ja | `core` |
+| 190 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3043,7 +3043,7 @@ En spiller slipper en trefork med Strømdrag og er i ferd med å bli kastet av g
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 191 | 1.23 | region | ja | `core` |
+| 191 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3057,7 +3057,7 @@ En spiller har fullført en advancement. Så får spilleren belønningene, og de
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 192 | 1.23 | region | nei | `core` |
+| 192 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3071,7 +3071,7 @@ En spiller fikk et av kriteriene i en advancement, eller mistet det igjen. Avbry
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 193 | 1.23 | region | ja | `core` |
+| 193 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3086,7 +3086,7 @@ En spiller er i ferd med å plukke bærene av en søtbærbusk eller huleranker, 
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 194 | 1.23 | region | ja | `core` |
+| 194 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3101,7 +3101,7 @@ En spiller er i ferd med å ta en fisk, en aksolotl, et rumpetroll eller en svov
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 195 | 1.23 | region | ja | `core` |
+| 195 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3117,7 +3117,7 @@ En spiller er i ferd med å få en oppskrift i oppskriftsboka som de ikke hadde.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 196 | 1.23 | region | ja | `core` |
+| 196 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3131,7 +3131,7 @@ Det en plass i inventaret til en spiller holder, har endret seg, uansett hva som
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 197 | 1.23 | region | nei | `core` |
+| 197 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3148,7 +3148,7 @@ Menyen en spiller har åpen, er i ferd med å lukkes, med alt fortsatt i plassen
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 200 | 1.23 | region | nei | `core` |
+| 200 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3162,7 +3162,7 @@ En mob, en spiller eller en annen entitet skal til å gjøre noe eller har netto
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 220 | 1.23 | region | ja | `core` |
+| 220 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3182,7 +3182,7 @@ En mob skal til å bevege seg. `act` sier hvordan: `find_path`, `jump`, eller `w
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 221 | 1.23 | region | ja | `core` |
+| 221 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3199,7 +3199,7 @@ En av statistikkene til en spiller gikk opp i den siste ticken. Tider og avstand
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 222 | 1.23 | region | ja | `core` |
+| 222 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3215,7 +3215,7 @@ En piglin skal til å kaste det den gir i en byttehandel. Avbryter du, gir den i
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 223 | 1.23 | region | ja | `core` |
+| 223 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3230,7 +3230,7 @@ En spiller skal til å ta det en byttehandel gir, i menyen til en handler. Et sk
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 224 | 1.23 | region | ja | `core` |
+| 224 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3246,7 +3246,7 @@ Gjenoppstandelsespunktet til en spiller skal til å settes, av en seng, et livsa
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 225 | 1.23 | region | ja | `core` |
+| 225 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3266,7 +3266,7 @@ En båt eller en gruvevogn kjørte på en entitet eller en blokk i den siste tic
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 226 | 1.23 | region | ja | `core` |
+| 226 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3283,7 +3283,7 @@ En mob eller et rustningsstativ flyttet eller snudde seg i den siste ticken. Avb
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 227 | 1.23 | region | ja | `core` |
+| 227 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3302,7 +3302,7 @@ En båt eller en gruvevogn hadde ticken sin, enten den beveget seg eller ikke. D
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 228 | 1.23 | region | nei | `core` |
+| 228 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3315,7 +3315,7 @@ En entitet kom så nær at en spiller kan se den, eller forsvant ut av syne for 
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 229 | 1.23 | region | ja | `core` |
+| 229 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3330,7 +3330,7 @@ Det en mob, et rustningsstativ eller en spiller holder eller har på seg, endret
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 230 | 1.23 | region | nei | `core` |
+| 230 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3344,7 +3344,7 @@ En spiller trykket på eller slapp en bevegelsestast. `player_state` gir fortsat
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 231 | 1.23 | region | nei | `core` |
+| 231 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3357,7 +3357,7 @@ En spiller klikket på en entitet serveren ikke har, for eksempel en som en plug
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 232 | 1.23 | region | nei | `core` |
+| 232 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3373,7 +3373,7 @@ En mob er i ferd med å dø, med mindre en Totem of Undying redder den. Hendelse
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 233 | 1.23 | region | nei | `core` |
+| 233 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3387,7 +3387,7 @@ En entitet som ikke lever, som en gjenstand på bakken, en erfaringskule, en end
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 234 | 1.23 | region | ja | `core` |
+| 234 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3404,7 +3404,7 @@ De mindre som en slim, en magmakube eller en svovelkube deler seg i, er laget og
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 235 | 1.23 | region | ja | `core` |
+| 235 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3418,7 +3418,7 @@ En gjenstand er i ferd med å falle fra en spiller som døde, uten at spilleren 
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 236 | 1.23 | region | ja | `core` |
+| 236 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3435,7 +3435,7 @@ Et rustningsstativ er i ferd med å gå i stykker eller bli drept. Det har forts
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 237 | 1.23 | region | ja | `core` |
+| 237 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3453,7 +3453,7 @@ En blokk skal til å falle: sand, grus, en ambolt, stillas, en stalaktitt og lig
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 238 | 1.23 | region | ja | `core` |
+| 238 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3468,7 +3468,7 @@ Hvor en spiller som er på vei inn, kommer inn i spillet, før chunkene der er l
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 240 | 1.23 | global | nei | `core` |
+| 240 | 1.24 | global | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3486,7 +3486,7 @@ Det er avgjort hvem en klient er, av øktserveren, autentiseringsleverandøren, 
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 241 | 1.23 | net | ja | `core` |
+| 241 | 1.24 | net | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3505,7 +3505,7 @@ En klient sendte det spilleren skrev i redigeringen av et skilt. Den utløses f�
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 242 | 1.23 | region | ja | `core` |
+| 242 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3521,7 +3521,7 @@ Konfigurasjonen til en spiller er ferdig, og de er i ferd med å bli med. Hendel
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 243 | 1.23 | net | ja | `core` |
+| 243 | 1.24 | net | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3538,7 +3538,7 @@ En kommandoblokk, eller en gruvevogn med en, er i ferd med å kjøre kommandoen 
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 244 | 1.23 | global | ja | `core` |
+| 244 | 1.24 | global | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3554,7 +3554,7 @@ En spiller er i ferd med å gjøre et utfall med spydet sitt, etter det selve st
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 247 | 1.23 | region | ja | `core` |
+| 247 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3567,7 +3567,7 @@ En spiller er i ferd med å bruke saks på en blokk: for å skjære ut et gressk
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 280 | 1.23 | region | ja | `core` |
+| 280 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3583,7 +3583,7 @@ Serveren er i ferd med å lete etter den nærmeste strukturen, for en kommando, 
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 281 | 1.23 | global | ja | `core` |
+| 281 | 1.24 | global | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3599,7 +3599,7 @@ Vanskelighetsgraden ble endret. Den kommer for hver verden.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 282 | 1.23 | global | nei | `core` |
+| 282 | 1.24 | global | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3614,7 +3614,7 @@ En spiller er i ferd med å betale et fyrlys for effektene det gir. Avbryting la
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 283 | 1.23 | region | ja | `core` |
+| 283 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3630,7 +3630,7 @@ Et raid er i ferd med å starte eller bli verre, sendte en bølge eller tok slut
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 284 | 1.23 | global | ja | `core` |
+| 284 | 1.24 | global | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3649,7 +3649,7 @@ En kommando eller en plugin er i ferd med å endre en verdens grense, eller gren
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 285 | 1.23 | global | ja | `core` |
+| 285 | 1.24 | global | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3667,7 +3667,7 @@ Et fyrlys er i ferd med å gi en spiller en effekt, slik det gjør hvert fjerde 
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 286 | 1.23 | region | ja | `core` |
+| 286 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3683,7 +3683,7 @@ En ambolt er i ferd med å bli slitt av det en spiller gjorde på den. Avbryting
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 287 | 1.23 | region | ja | `core` |
+| 287 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3699,7 +3699,7 @@ Noe som ble kastet eller skutt traff en blink, som er i ferd med å gi signalet 
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 288 | 1.23 | region | ja | `core` |
+| 288 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3715,7 +3715,7 @@ Et hvelv er i ferd med å skifte tilstand eller vise en annen gjenstand. Avbryti
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 289 | 1.23 | region | ja | `core` |
+| 289 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3733,7 +3733,7 @@ Byttet som et hvelv eller en prøvelsesspawner gir, er trukket og er i ferd med 
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 290 | 1.23 | region | ja | `core` |
+| 290 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3749,7 +3749,7 @@ En spillhendelse når en skulksensor, en skulkskriker, en warden eller en allay 
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 291 | 1.23 | region | nei | `core` |
+| 291 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3765,7 +3765,7 @@ En spiller er i ferd med å åpne en blokk som kan ha lås, for eksempel en kist
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 292 | 1.23 | region | nei | `core` |
+| 292 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3783,7 +3783,7 @@ Drageegget er i ferd med å dukke opp, idet den første dragen dør.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 293 | 1.23 | region | ja | `core` |
+| 293 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3798,7 +3798,7 @@ Vann som renner inn eller et stempel ødelegger en blokk, og det blokken slipper
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 294 | 1.23 | region | nei | `core` |
+| 294 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3814,7 +3814,7 @@ En blokk gjør noe av seg selv som ingen annen hendelse forteller om. Bare `bloo
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 296 | 1.23 | region | ja | `core` |
+| 296 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3831,7 +3831,7 @@ En spiller prøver å plassere en blokk, og serveren har funnet ut om den får p
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 297 | 1.23 | region | nei | `core` |
+| 297 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3847,7 +3847,7 @@ Sprekkene i en blokk noen hogger på, eller i en dør en zombie ødelegger, endr
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 298 | 1.23 | region | nei | `core` |
+| 298 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3863,7 +3863,7 @@ Startpunktet til en verden ble flyttet, eller en plugin satte det der det alt va
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 299 | 1.23 | global | nei | `core` |
+| 299 | 1.24 | global | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3879,7 +3879,7 @@ Spør om en stabel i et bryggestativ, for en blanding `brew_mix_add` fikk med `c
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 300 | 1.23 | region | nei | `core` |
+| 300 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3896,7 +3896,7 @@ En klient i spill klikket på en tekst eller en knapp i en dialog med et klikk a
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 310 | 1.23 | region | nei | `core` |
+| 310 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3910,7 +3910,7 @@ Hvitelisten er i ferd med å bli slått på eller av, med `/whitelist`, fra admi
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 311 | 1.23 | global | nei | `core` |
+| 311 | 1.24 | global | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3922,7 +3922,7 @@ En spiller er i ferd med å bli satt på hvitelisten eller tatt av den, med `/wh
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 312 | 1.23 | global | ja | `core` |
+| 312 | 1.24 | global | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3936,7 +3936,7 @@ Et program ba om statusen til serveren over GameSpy4-query, som slås på med `e
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 313 | 1.23 | global | nei | `core` |
+| 313 | 1.24 | global | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3959,7 +3959,7 @@ En klient er ferdig med konfigurasjonen, bortsett fra plassen spilleren får i v
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 314 | 1.23 | net | nei | `core` |
+| 314 | 1.24 | net | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3973,7 +3973,7 @@ En klient under konfigurasjon klikket på en knapp i en dialog med et klikk av t
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 315 | 1.23 | net | nei | `core` |
+| 315 | 1.24 | net | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3988,7 +3988,7 @@ En klient svarte på en informasjonskapsel denne pluginen spurte etter med `conn
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 316 | 1.23 | net | nei | `core` |
+| 316 | 1.24 | net | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -4003,7 +4003,7 @@ En klient under konfigurasjon er i ferd med å få reglene for oppførsel, som s
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 317 | 1.23 | net | nei | `core` |
+| 317 | 1.24 | net | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -4017,7 +4017,7 @@ Klienten til en spiller sier at den har lastet inn verdenen rundt spilleren, ell
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 318 | 1.23 | region | nei | `core` |
+| 318 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -4030,7 +4030,7 @@ En spiller gikk til en annen gjenstand i en bunt i menyen som er åpen, eller i 
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 320 | 1.23 | region | nei | `core` |
+| 320 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -4047,7 +4047,7 @@ Det en handelsmann gir for betalingen i menyen ble funnet på nytt, fordi en bet
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 321 | 1.23 | region | nei | `core` |
+| 321 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -4062,7 +4062,7 @@ En trakt eller en gruvevogn med trakt er i ferd med å lete gjennom en beholder 
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 322 | 1.23 | region | nei | `core` |
+| 322 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -4079,7 +4079,7 @@ En trakt eller en gruvevogn med trakt ser etter en beholder å ta fra eller legg
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 323 | 1.23 | region | nei | `core` |
+| 323 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -4095,7 +4095,7 @@ Gjenstander hos en spiller er i ferd med å kjøles ned. Avbryting lar dem være
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 324 | 1.23 | region | ja | `core` |
+| 324 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -4110,7 +4110,7 @@ En spiller velger et mønster i en vevstol. Avbryting lar det som var valgt før
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 325 | 1.23 | region | ja | `core` |
+| 325 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -4124,7 +4124,7 @@ En spiller velger en oppskrift i en steinsag. Avbryting lar den som var valgt f�
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 326 | 1.23 | region | ja | `core` |
+| 326 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -4138,7 +4138,7 @@ En spiller blar i en bok på en lesepult. Avbryting lar siden stå.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 327 | 1.23 | region | ja | `core` |
+| 327 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -4155,7 +4155,7 @@ En spiller legger en bok på en lesepult. Avbryting lar den bli i hånden.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 328 | 1.23 | region | ja | `core` |
+| 328 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -4169,7 +4169,7 @@ En spiller brukte et tomt kart, og et nytt kart ble laget.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 329 | 1.23 | region | nei | `core` |
+| 329 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -4183,7 +4183,7 @@ En spiller plukker en blokk eller en enhet med den midterste museknappen, for å
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 330 | 1.23 | region | ja | `core` |
+| 330 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -4201,7 +4201,7 @@ En spiller tar på seg det som er i hånden, ved å bruke det. Avbryting lar det
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 331 | 1.23 | region | ja | `core` |
+| 331 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -4216,7 +4216,7 @@ En spiller klikket på en oppskrift i oppskriftsboken, som legger ingrediensene 
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 332 | 1.23 | region | ja | `core` |
+| 332 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -4231,7 +4231,7 @@ En spiller åpnet eller lukket en oppskriftsbok, eller endret om den bare viser 
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 333 | 1.23 | region | nei | `core` |
+| 333 | 1.24 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -4246,7 +4246,7 @@ En gjenstand er i ferd med å havne i en kompostbinge, fra en spiller eller en t
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 334 | 1.23 | region | ja | `core` |
+| 334 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -4262,7 +4262,7 @@ En dispenser skal til å klippe en mob foran seg. Avbryter du, blir moben og sak
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 335 | 1.23 | region | ja | `core` |
+| 335 | 1.24 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |

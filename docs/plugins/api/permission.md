@@ -92,7 +92,7 @@ Gives a player permission nodes or takes them from them, whatever their level, t
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 507 | 1.23 | region, global, server, live | `player_admin` | `core` | version-resilient |
+| 507 | 1.24 | region, global, server, live | `player_admin` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);
@@ -111,7 +111,7 @@ Has the server ask the plugin whether a player has a permission node that it sai
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 650 | 1.23 | region, global, server, live | `player_admin` | `core` | version-resilient |
+| 650 | 1.24 | region, global, server, live | `player_admin` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_permission_answers(uint64_t ctx, uint32_t on);
@@ -129,7 +129,7 @@ The permission nodes plugins registered and those their commands need, for a plu
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 652 | 1.23 | region, global, net, server, live | none | `core` | version-resilient |
+| 652 | 1.24 | region, global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_ptr, size_t out_cap);

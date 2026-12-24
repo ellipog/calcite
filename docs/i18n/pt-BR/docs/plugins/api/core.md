@@ -210,7 +210,7 @@ Envia uma mensagem ao console: uma linha no log do servidor sem o nome do plugin
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 651 | 1.23 | region, global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 651 | 1.24 | region, global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
@@ -228,7 +228,7 @@ Diz qual parte do plugin roda daqui em diante nesta chamada, para um plugin feit
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 653 | 1.23 | region, global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 653 | 1.24 | region, global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
