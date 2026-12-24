@@ -12342,6 +12342,9 @@ pub struct Network {
     journaled_dynamic_anvil: Map<usize, bool> = Map<usize, bool>()
     // The worlds that are deleted when they close (CAL-2839).
     temporary_worlds: Set<usize> = Set<usize>()
+    // What plugins make of the worlds they opened, and what those go without, where that's anything
+    // (CAL-2839).
+    worlds_made: Map<usize, (u32, u32)> = Map<usize, (u32, u32)>()
     // Which dimensions' kinds' stores a thread has taken, by `store_taken`, so none is taken twice.
     stores_taken: Set<String> = Set<String>()
     saving: Saving? = none
@@ -39827,6 +39830,7 @@ impl Network {
         let sequence = current.value.next_at_once() else fail STATUS_BUDGET_EXCEEDED
         let plan = plan_of(try generation_nbt(settings), by)
         if plan != none and self.terrain_desk == none { self.terrain_desk = some(TerrainDesk.new()) }
+        let asked = if let given = plan { some((given.made, given.without)) } else { none }
         let (dim, stores, id) = match self.world_made_now(sequence, name, settings) {
             ok(made) => made,
             err(why) => {
@@ -39837,14 +39841,16 @@ impl Network {
         let rules = self.rule_window
         self.close_rules()
         let d = self.publish_world(sequence, dim, some(stores), true, plan)
-        if Network.asks_temporary(settings) { self.temporary_worlds.insert(d) }
+        let temporary = Network.asks_temporary(settings)
+        if temporary { self.temporary_worlds.insert(d) }
+        if let parts = asked { self.worlds_made.insert(d, parts) }
         var state = current.value.copy()
         state.opened(name, d, id)
         if let driver = mut self.driver.value { driver.host.bindings.world_opens = some(Shared(state)) }
         self.frame_block_rules(false)
         if rules { self.open_rules() }
         let handle = WorldOpens.handle(sequence)
-        self.worlds_told.push(WorldTold { opened: true, world: handle.raw, name: name.to_string(), by: by.copy() })
+        if not temporary { self.worlds_told.push(WorldTold { opened: true, world: handle.raw, name: name.to_string(), by: by.copy() }) }
         self.lend_worlds_again(mut b)
         return handle
     }
@@ -39932,7 +39938,9 @@ impl Network {
             var state = current.value.copy()
             assert(state.retire(world))
             if let driver = mut self.driver.value { driver.host.bindings.world_opens = some(Shared(state)) }
-            self.worlds_told.push(WorldTold { opened: false, world: world.raw, name: self.world.dims[d].id.to_string(), by: by.copy() })
+            if not self.temporary_worlds.contains(d) {
+                self.worlds_told.push(WorldTold { opened: false, world: world.raw, name: self.world.dims[d].id.to_string(), by: by.copy() })
+            }
         }
         if previous != some(d) { self.restore_sequences(previous) }
         self.loading_for_plugin = false
@@ -47165,7 +47173,13 @@ impl Network {
             out.insert(String("raids"), Tag.List(all))
             return some(out)
         }
-        return world_part(self.world, self.respawn, d, self.levels[d], part)
+        var found = world_part(self.world, self.respawn, d, self.levels[d], part) else return none
+        if part == "settings" {
+            let (made, without) = self.worlds_made.get(d) ?? (0u32, 0u32)
+            found.insert(String("made"), Tag.Int(i32.wrap(made)))
+            found.insert(String("without"), Tag.Int(i32.wrap(without)))
+        }
+        return some(found)
     }
 
     // The raid at `k` among those of the world `d`, as a plugin reads it (CAL-2839).
@@ -47805,8 +47819,10 @@ impl Network {
         if rules { self.open_rules() }
     }
 
-    // Notes that the world `d`, whose handle was `raw`, closed as the plugin it's named after asked.
+    // Notes that the world `d`, whose handle was `raw`, closed as the plugin it's named after asked. Of
+    // a temporary one nobody was told.
     fn told_closed(mut self, raw: u64, d: usize) {
+        if self.temporary_worlds.contains(d) { return }
         let id = self.world.dims[d].id.copy()
         self.worlds_told.push(WorldTold { opened: false, world: raw, name: id.to_string(), by: id.namespace.copy() })
     }
@@ -47954,7 +47970,6 @@ impl Network {
         self.release_spawn_terrain(d)
         self.entities[d] = some(Box(some(LevelEntities())))
         if self.temporary_worlds.contains(d) {
-            self.temporary_worlds.remove(d)
             // The saver may still have some of what it was given for the world to write.
             if self.saving != none { _ = self.saver_durable() }
             if let root = self.dynamic_root.copy() {
