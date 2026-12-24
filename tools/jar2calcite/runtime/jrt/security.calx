@@ -1090,7 +1090,8 @@ pub fn signature_verify(vm: mut Vm, this: Ref, signature: Ref) -> bool ! Thrown 
 }
 
 // `Cipher`. refs: what was asked for, its key, the IV it began with, the block it's at, and the text that's
-// only signed, byte[]s. prims: `ENCRYPT_MODE` or the like, or 0 before `init`, the mode, whether it pads,
+// only signed, byte[]s. prims: `ENCRYPT_MODE` or the like, or 0 before `init`, the mode, whether it pads (with
+// OAEP, for RSA),
 // how many bits a tag has, and whether an IV has been used up. Its payload is what's left for the next piece.
 
 const ASKED: usize = 0
@@ -1142,6 +1143,9 @@ const CTR: i32 = 2
 const GCM: i32 = 6
 const RSA: i32 = 7
 
+// The names of OAEP's padding on SHA-1, the only hash it's written for.
+const OAEP: [str; 3] = ["OAEPPADDING", "OAEPWITHSHA-1ANDMGF1PADDING", "OAEPWITHSHA1ANDMGF1PADDING"]
+
 fn mode_at(at: i32) -> Mode {
     return match at {
         0 => Mode.Ecb,
@@ -1168,10 +1172,12 @@ pub fn cipher_named(vm: mut Vm, name: Ref) -> Ref ! Thrown {
     let o = vm.new_with(CIPHER, Data.Bytes([]))
     vm.put_r(o, ASKED, name)
     if parts[0] == "RSA" {
-        if (mode != "ECB" and mode != "NONE") or (padding != "PKCS1PADDING" and padding != "PKCS5PADDING") or (parts.len() > 1 and padding == "PKCS5PADDING") {
+        let is_oaep = parts.len() > 1 and OAEP.any(|n| padding == n)
+        if (mode != "ECB" and mode != "NONE") or (not is_oaep and padding != "PKCS1PADDING" and padding != "PKCS5PADDING") or (parts.len() > 1 and padding == "PKCS5PADDING") {
             fail not_here(mut vm, "javax.crypto.Cipher of {text}")
         }
         vm.put_i(o, MODE, RSA)
+        vm.put_i(o, PADS, if is_oaep { 1 } else { 0 })
         return o
     }
     let family = family_of(parts[0]) ?? -1
@@ -1239,8 +1245,17 @@ fn start_cipher(vm: mut Vm, this: Ref, purpose: i32, key: Ref, spec: Ref) ! Thro
     }
     let encrypting = purpose == ENCRYPT or purpose == WRAP
     if mode == RSA {
-        if not vm.is_a(key, RSAPUBLIC_KEY_IMPL) {
+        let is_public = vm.is_a(key, RSAPUBLIC_KEY_IMPL)
+        if not is_public {
             _ = try private_of(mut vm, key)
+        }
+        if vm.peek_i(this, PADS) != 0 {
+            if spec != NULL {
+                fail not_here(mut vm, "parameters of OAEP for javax.crypto.Cipher")
+            }
+            if is_public != encrypting {
+                fail vm.raise(BAD_KEY_EXCEPTION, "OAEP cannot be used to sign or verify signatures")
+            }
         }
     } else {
         if key == NULL or not vm.is_a(key, KEY) {
@@ -1523,9 +1538,15 @@ fn run_rsa(vm: mut Vm, this: Ref, data: List<u8>, encrypting: bool) -> List<u8> 
     let is_public = vm.is_a(key, RSAPUBLIC_KEY_IMPL)
     let modulus = try held(vm, vm.peek_r(key, 0))
     let len = rsa.size_of(modulus)
+    let is_oaep = vm.peek_i(this, PADS) != 0
     if encrypting {
-        if data.len() + 11 > len {
-            fail vm.raise(ILLEGAL_BLOCK_SIZE_EXCEPTION, "Data must not be longer than {len - 11} bytes")
+        let taken = if is_oaep { 42usize } else { 11 }
+        if data.len() + taken > len {
+            fail vm.raise(ILLEGAL_BLOCK_SIZE_EXCEPTION, "Data must not be longer than {len.saturating_sub(taken)} bytes")
+        }
+        if is_oaep {
+            let seed = random_bytes(mut vm, 20)
+            return rsa.encrypt_oaep(try public_of(mut vm, key), data, seed) ?? []
         }
         if not is_public {
             return rsa.encrypt_private(try private_of(mut vm, key), data) ?? []
@@ -1540,7 +1561,7 @@ fn run_rsa(vm: mut Vm, this: Ref, data: List<u8>, encrypting: bool) -> List<u8> 
     if data.len() > len {
         fail vm.raise(ILLEGAL_BLOCK_SIZE_EXCEPTION, "Data must not be longer than {len} bytes")
     }
-    let made = if is_public { rsa.decrypt_public(try public_of(mut vm, key), data) } else { rsa.decrypt(try private_of(mut vm, key), data) }
+    let made = if is_oaep { rsa.decrypt_oaep(try private_of(mut vm, key), data) } else if is_public { rsa.decrypt_public(try public_of(mut vm, key), data) } else { rsa.decrypt(try private_of(mut vm, key), data) }
     let out = made else fail vm.raise(BAD_PADDING_EXCEPTION, "Padding error in decryption")
     return out
 }
