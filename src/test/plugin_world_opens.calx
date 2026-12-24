@@ -11,11 +11,12 @@ import plugin.wasm.{WasmConfig}
 import server.i18n.{Locale}
 import std.crypto.{RsaKey}
 import std.env.{variable}
-import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.fs.{copy_dir_all, exists, list, make_dir_all, remove_dir_all, temp_dir}
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe}
 import storage.players.{PlayerFiles}
+import storage.world_templates.{clear_temporary}
 import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server, stopped}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
 
@@ -23,6 +24,7 @@ const FOUNDER: str = #"
 import calcite.{AbiError, BlockPos, GlobalCtx, LOG_LEVEL_INFO, Location, Player, RegionCtx, ServerCtx, World}
 import calcite.attrs.{command, on, plugin}
 import calcite.kit.{Event, Greedy, Text}
+import std.bytes.{put_u32_le}
 import std.nbt.{Tag, decode_any, encode_any, parse_snbt}
 
 @plugin(id: "founder", api: "1.23")
@@ -130,6 +132,12 @@ fn done(ctx: ServerCtx, what: Tag) -> String ! AbiError {
         let below = try ctx.block_state_name(try ctx.block_get(world, BlockPos { x: pos[0], y: pos[1] - 1, z: pos[2] }))
         return "spawns at {pos[0]} {pos[1]} {pos[2]} on {below}."
     }
+    if deed == "load" {
+        let Tag.Int(far) = m.find("far") else fail bad
+        var area: List<u8> = []
+        for z in 0..far { for x in 0..far { put_u32_le(mut area, u32.wrap(x)); put_u32_le(mut area, u32.wrap(z)) } }
+        return "loaded {try ctx.chunks_load(world, area)}, then {try ctx.chunk_loaded(world, far - 1, far - 1)} and {try ctx.chunk_loaded(world, far, far)}."
+    }
     if deed == "set" {
         _ = try ctx.chunk_load(world, 0, 0)
         try ctx.block_set(world, BlockPos { x: 5, y: 100, z: 5 }, try ctx.block_state_resolve("minecraft:diamond_block"), 3)
@@ -236,7 +244,11 @@ fn refused(status: i32) -> String {
 fn exercise(dir: String, runtime: String) {
     let wasm = runtime == "wasm"
     var rig = started(dir, wasm)
-    if wasm { worlds(mut rig) } else {
+    let brief = join(dir.copy(), "world/dimensions/founder/brief")
+    if wasm {
+        worlds(mut rig)
+        passing(mut rig, brief)
+    } else {
         rig.tick_n(2)
         let said = listen(mut rig)
         check(said == ["started {refused(STATUS_UNSUPPORTED)}"], "a native plugin was told {said}")
@@ -244,6 +256,16 @@ fn exercise(dir: String, runtime: String) {
     }
     stopped(mut rig)
     if let d = mut rig.server.driver.value { d.host.shutdown() }
+    if wasm {
+        // What a crash leaves of one, which the next start deletes.
+        let world = join(dir, "world")
+        check(exists(join(brief.copy(), "calcite-world.dat")), String("a temporary world that stayed open has no folder"))
+        let wrong = clear_temporary(world.copy())
+        check(wrong.is_empty() and not exists(brief), "a start left a temporary world: {wrong}")
+        check(exists(join(world.copy(), "dimensions/founder/flat/calcite-world.dat")), String("a start deleted a world that stays"))
+        let notes = list(join(world, ".calcite-world-ops"))!.filter(|name| name.contains("temporary"))
+        check(notes.is_empty(), "a start left {notes}")
+    }
     println("{runtime}: worlds opened, looked at, changed, closed and opened again")
 }
 
@@ -341,6 +363,26 @@ fn worlds(rig: mut Rig) {
     act(mut rig, "founder:flat", "act:open,settings:{FLAT}", String("was minecraft:gold_block now minecraft:gold_block."))
     answers(mut rig, String("execute in founder:flat if block 7 100 7 minecraft:emerald_block"), String("Test passed"))
     answers(mut rig, String("execute in founder:flat run worldborder get"), String("77 block"))
+}
+
+// A world that's gone when it closes, whose folder is at `folder`, and which is open as the server stops.
+fn passing(rig: mut Rig, folder: String) {
+    _ = listen(mut rig)
+    let settings = String("act:open,settings:\{like:'founder:first',without:16,temporary:1b\}")
+    act(mut rig, "founder:first", settings.copy(), refused(STATUS_CONFLICT))
+    act(mut rig, "founder:flat", String("act:close,save:1b"), String("closed, then -9."))
+    act(mut rig, "founder:flat", settings.copy(), refused(STATUS_IO_ERROR))
+    for save in ["0b", "1b"] {
+        act(mut rig, "founder:brief", settings.copy(), String("opened same true came true on minecraft:stone was minecraft:air now minecraft:gold_block."))
+        check(exists(folder.copy()), String("a temporary world has no folder"))
+        act(mut rig, "founder:brief", String("act:load,far:9"), String("loaded 81, then true and false."))
+        rig.tick_n(3)
+        act(mut rig, "founder:brief", "act:close,save:{save}", String("closed, then -9."))
+        check(not exists(folder.copy()), String("a temporary world left its folder"))
+    }
+    act(mut rig, "founder:brief", settings, String("was minecraft:air now minecraft:gold_block."))
+    rig.tick_n(3)
+    for line in listen(mut rig) { check(not line.contains("load founder:brief"), "a temporary world was told of: {line}") }
 }
 
 pub fn main() {

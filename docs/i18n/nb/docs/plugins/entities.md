@@ -188,7 +188,7 @@ Disse er for alle entiteter:
 | `state` | Endrer hva den holder på med. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing`, `invisible` og `visual_only` for lyn, 0 eller 1, `no_physics` for å gå gjennom blokker, en spiller til sin neste tick, `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` og `stingers`, `velocity`, bevegelsen som en liste med tre tall, som et slag legger dyttet sitt til når den settes i slagets hendelse, og ordene under [Tilstander](#states). |
 | `swing` | Svinger en hånd. | `hand`. |
 | `event`, `animate`, `hurt_look` | Viser dem som ser den, en entitetshendelse, en animasjon eller den røde rykningen ved skade. | `event`, `action` eller `yaw`. |
-| `by_default` | Om spillere ser den når ingen plugin har vist eller skjult den for dem. | `on`, 0 eller 1. |
+| `by_default` | Om spillere ser den når ingen plugin har vist eller skjult den for dem, noe som lagres med den. Gir `changed`, UUID-ene til spillerne som begynte eller sluttet å se den, i rekkefølgen de ble med. | `on`, 0 eller 1. |
 | `target`, `attack` | Får en mob til å gå etter noe eller slå det én gang. | `to`. Uten den slipper moben målet ved `target`. |
 | `walk` | Får en mob til å gå et sted. | `to` og `speed`. Uten `to` stopper den. |
 | `look` | Får en mob til å se et sted. | `at`, og `turn` og `tilt`, hvor mange grader den snur seg per tick og hvor langt den bøyer hodet på det meste. |
@@ -211,7 +211,7 @@ Disse er for spillere:
 | --- | --- | --- |
 | `kick` | Kobler spilleren fra. | `reason`. |
 | `say` | Sier noe i chatten som om spilleren skrev det, så pluginer får vite om det. | `text`, opptil 256 tegn. |
-| `respawn` | Får en død spiller til å respawne. | |
+| `respawn` | Får en død spiller til å respawne når kallet er ferdig. For å få det til under kallet bruker du først `ask`: Det finner stedet og svarer med `world`, `at`, `yaw`, `pitch`, `kind` og `missing` slik `player_respawn` har dem, eller `later` hvis det må vente til kallet er ferdig. Deretter får `go` spilleren dit. Da spørres ikke din egen `player_respawn`-behandler, bare andre plugins sine. | `ask` eller `go`. Med `go` også `world`, `at`, `yaw` og `pitch`, for å få spilleren et annet sted. |
 | `respawn_point` | Setter hvor spilleren respawner, eller glemmer det. | `pos`, `dimension`, `yaw`, `pitch` og `forced`. |
 | `sleep`, `wake` | Legger spilleren til sengs eller vekker spilleren. `sleep` svarer med `slept`. | `pos`, og `forced` for å sove uansett når på døgnet det er. |
 | `sleep_ignored` | Lar natten gå uten spilleren. | `on`. |
@@ -226,7 +226,7 @@ Disse er for spillere:
 | `simulation_distance` | Setter hvor mange chunks unna spilleren verden ticker, uansett hva serverens egen avstand er. | `chunks`, fra 2 til 32, eller 0 for like mange som serveren har. |
 | `save` | Lagrer spilleren nå. | |
 | `commands` | Sender spilleren kommandoene på nytt. | |
-| `hide` | Skjuler en spiller eller en entitet for spilleren, eller viser den. | `uuid` og `on`. |
+| `hide` | Skjuler en spiller eller en entitet for spilleren, eller viser den. Det varer til pluginen forsvinner, eller til den som er skjult, går ut eller lastes ut. Med et navn i `by` teller det for en plugin med det navnet, og blir stående når din plugin forsvinner. Gir `changed`, om det endret hva spilleren ser. | `uuid`, `on` og eventuelt `by`. |
 | `list` | Holder en spiller utenfor spillerens spillerliste, eller tar med spilleren der. | `uuid` og `on`. |
 | `tab_name`, `tab_order` | Setter spillerens navn eller plass i spillerlisten. | `name` eller `order`. |
 | `tab_text` | Setter teksten over og under spillerlisten. | `header` og `footer`. |
@@ -291,7 +291,7 @@ Og for en verden, med `world_act`:
 | `get_poi` | Typene til interessepunktene rundt, `found`, og hvor hvert av dem er, `at`. | `pos`, `of`, en liste med type-ID-er, `radius` i blokker, høyst 4096, og `taken`, 0 for dem med ledig plass og 1 for dem noen holder. |
 | `get_attributes` | `attributes`, attributtene entiteter av en type starter med, hver med grunnverdien sin. | `of`, typens ID. |
 | `get_burn` | Hvor mange `ticks` en gjenstand brenner som brensel, 0 for en som ikke brenner. En masovn eller en røykovn bruker den opp raskere. | `item`, gjenstanden. |
-| `get_saved` | De lagrede dataene til en spiller, `data`, tallet i en statistikk, `count`, eller når spilleren først kom, sist logget inn og sist ble sett. Spilleren trenger ikke å være logget inn. | `uuid`, og `kind` og `value`, eller `times`. |
+| `get_saved` | De lagrede dataene til en spiller, `data`, tallet i en statistikk, `count`, eller når spilleren først kom, gikk forrige gang, sist logget inn og sist ble sett. Spilleren trenger ikke å være logget inn. | `uuid`, og `kind` og `value`, eller `times`. |
 
 ### Tilstander {#states}
 
@@ -302,11 +302,10 @@ Ja eller nei er 1 eller 0. En annen entitet er sitt handle i handlingen, eller 0
 | For | Ord |
 | --- | --- |
 | Spillere | `ticks`, hvor lenge de har vært her. `exp_ticks`, hvor lenge til de kan plukke opp erfaring igjen. `affects_spawning`, 0 for at ingenting skal dukke opp på grunn av dem. `flying_fall_damage`, 1 for at fall skal skade dem selv om de kan fly, -1 til en plugin setter det. `floating_ticks`, hvor lenge de har hengt i luften, som de blir koblet fra for. Bare til å lese: `view_chunks`, det `view_distance` satte, og `simulation_chunks`, det `simulation_distance` satte. |
-| Spillere, mobs, rustningsstativer | `collides`, 0 for at andre ikke skal dytte den. `most_no_damage_ticks`, det `no_damage_ticks` starter på etter et slag, vanligvis 20. `pose_locked` og `freeze_locked`, 1 for å holde posituren, eller hvor frossen den er, som den er. Bare til å endre: `stance`, nummeret på posituren. `exempt`, en liste med UUID-er som `collides` gjelder motsatt for. Bare til å lese: `slots`, hvilke utstyrsplasser den kan bruke akkurat nå, lagt sammen: hovedhånd 1, venstre hånd 2, føtter 4, bein 8, bryst 16, hode 32, kropp 64, sal 128. |
-| Alle unntatt spillere | `ticks`, hvor lenge den har levd. `saved`, 0 for å holde den utenfor lagringen av verdenen. `no_physics`, 1 for å slippe den gjennom blokker. `incendiary`, om eksplosjonen etterlater ild, utelatt til en plugin setter det. `shot_from`, dispenseren den kom ut av, en int array på tre. |
-| Spillere, mobs, rustningsstativer | `collides`, 0 for at andre ikke skal dytte den og prosjektiler skal fly gjennom den. `most_no_damage_ticks`, det `no_damage_ticks` starter på etter et slag, vanligvis 20. `pose_locked` og `freeze_locked`, 1 for å holde posituren, eller hvor frossen den er, som den er. Bare til å endre: `stance`, nummeret på posituren. Bare til å lese: `slots`, hvilke utstyrsplasser den kan bruke akkurat nå, lagt sammen: hovedhånd 1, venstre hånd 2, føtter 4, bein 8, bryst 16, hode 32, kropp 64, sal 128. |
-| Alle unntatt spillere | `ticks`, hvor lenge den har levd. `saved`, 0 for å holde den utenfor lagringen av verdenen. `no_physics`, 1 for å slippe den gjennom blokker. `incendiary`, om eksplosjonen etterlater ild, utelatt til en plugin setter det. `blast_power`, hvor sterk eksplosjonen til en ildkule eller en witherskalle er, utelatt til en plugin setter det. `shot_from`, dispenseren den kom ut av, en int array på tre. |
-| Mobs, rustningsstativer | `most_air`, hvor mange tick den kan holde pusten. `arrow_ticks` og `stinger_ticks`, hvor lenge til den neste faller ut. `body_yaw`, hvor kroppen vender. `uses_portals`, 0 for å holde den unna portaler. `riptiding`, om den spinner slik strømvirvel får noen til, også en spillers. Bare til å lese: `forwards`, `sideways` og `upwards`, hvordan den styrer. |
+| Spillere, mobs, rustningsstativer | `collides`, 0 for at andre ikke skal dytte den og prosjektiler skal fly gjennom den. `most_no_damage_ticks`, det `no_damage_ticks` starter på etter et slag, vanligvis 20. `pose_locked` og `freeze_locked`, 1 for å holde posituren, eller hvor frossen den er, som den er. Bare til å endre: `stance`, nummeret på posituren. `exempt`, en liste med UUID-er som `collides` gjelder motsatt for. Bare til å lese: `slots`, hvilke utstyrsplasser den kan bruke akkurat nå, lagt sammen: hovedhånd 1, venstre hånd 2, føtter 4, bein 8, bryst 16, hode 32, kropp 64, sal 128. |
+| Alle unntatt spillere | `ticks`, hvor lenge den har levd. `saved`, 0 for å holde den utenfor lagringen av verdenen. `no_physics`, 1 for å slippe den gjennom blokker. `incendiary`, om eksplosjonen etterlater ild, utelatt til en plugin setter det. `blast_power`, hvor sterk eksplosjonen til en ildkule eller en witherskalle er, utelatt til en plugin setter det. `shot_from`, dispenseren den kom ut av, en int array på tre. `size`, hvor bred og hvor høy den er, to flyttall, som gjelder til noe ved den som bestemmer størrelsen endrer seg; en tom liste gir den vanlige størrelsen tilbake. Bare til å lese: `controller`, hvem som styrer den. |
+| Skapninger | Bare til å lese: `seats`, hvor de som rir på den holdes før den snur seg, en liste med tre desimaltall for hver. |
+| Mobs, rustningsstativer | `most_air`, hvor mange tick den kan holde pusten. `arrow_ticks` og `stinger_ticks`, hvor lenge til den neste faller ut. `body_yaw` og `head_yaw`, hvor kroppen og hodet vender. `uses_portals`, 0 for å holde den unna portaler. `riptiding`, om den spinner slik strømvirvel får noen til, også en spillers. Bare til å lese: `forwards`, `sideways` og `upwards`, hvordan den styrer. |
 | Mobs | `aware`, 0 for at den ikke skal gjøre noe av seg selv, selv om den fortsatt faller og kan dyttes. `aggressive`, om den ser klar ut til å angripe. `idle_ticks`, hvor lenge den ikke har hatt noen spiller i nærheten, som til slutt lar den forsvinne. `burns_in_day`, om dagslys brenner den. `raid_ticks_outside`, hvor lenge den har vært borte fra raidet sitt. Bare til å lese: `stays_in_peaceful`. `floats`, `opens_doors` og `passes_doors`, om veiene dens går gjennom vann, lukkede dører og åpne dører. |
 | Hester og lignende | `rearing`. `most_temper`, hvor høyt temperamentet går, 100 eller 30 for en lama. |
 | Lamaer | `caravan_head` og `caravan_tail`, hvem den følger og hvem som følger den. |
@@ -342,7 +341,7 @@ Ja eller nei er 1 eller 0. En annen entitet er sitt handle i handlingen, eller 0
 | Raidere | `celebrating`. |
 | Evokere, illusjonister | `spell`: 0 ingen, 1 vexer, 2 kjever, 3 wololo, 4 forsvinner, 5 blindhet. En evoker har `wololo` også, sauen den vil gjøre rød. |
 | Hekser | `drinking`, og `using_ticks`, hvor lenge til drikken er tom. |
-| Withere | `head_0`, `head_1` og `head_2`, hvem hvert hode er ute etter, det midterste først. `boss_bar`, en sammensatt tagg med bosslinjen, slik `raids` i en verden har den, med `add` og `remove` også. |
+| Withere | `head_0`, `head_1` og `head_2`, hvem hvert hode er ute etter, det midterste først. `boss_bar`, en sammensatt tagg med bosslinjen, slik `raids` i en verden har den, med `add` og `remove` også. Bare til å lese: `head_turns`, hvilken vei de to hodene på siden ser og så hvor langt ned, fire flyttall. |
 | Enderdrager | `podium`, blokken den sirkler rundt og lander på, en int array på tre, 0, 0, 0 når ingen plugin har endret det. Bare til å lese: `parts`, en liste med `id`, `uuid`, `pos`, `width` og `height` for hver del av kroppen, og `gone`. |
 | Rustningsstativer | `moves`, 0 for å holde det der det er. `ticks_itself`, 0 for at ingenting skal skje med det. |
 | Gjenstander | `mob_pickup`, 0 for å hindre mobs i å plukke den opp. |

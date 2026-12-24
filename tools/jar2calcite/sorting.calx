@@ -1,0 +1,204 @@
+module tools.jar2calcite.sorting
+
+import tools.jar2calcite.classfile.{ClassFile}
+import tools.jar2calcite.group.{Called, PluginJar, called, load_order}
+import tools.jar2calcite.jar.{PluginInfo}
+import tools.jar2calcite.loaders.{LibraryJar}
+
+// Sorts a folder's plugins into bundles, for `--each`. Plugins that need each other have to be in one, since
+// apart they can't reach each other's Java objects. Everybody else gets one alone: in a bundle they'd share
+// their time and memory, and what stops one stops all.
+//
+// Two belong together if one depends on the other, or if its code names a class that only the other has. That
+// one only likes the other (`softdepend`) isn't enough, as many like a dozen plugins for the order they load
+// in. Who belongs with somebody belongs with all of theirs: a shop that asks Vault for the money has to be
+// with the plugin that Vault gets it from, though neither names the other.
+
+/// What there's to know of a plugin to sort it, without its code.
+pub struct Card {
+    /// Its jar, as it was given.
+    pub path: String
+    pub file: String
+    pub info: PluginInfo
+    /// The classes in its jar, with those in the jars it opens itself.
+    has: Set<String>
+    /// Those it names that aren't, and that Paper hasn't got either, in order.
+    names: List<String>
+}
+
+/// Two plugins that belong together: `from` can't do without what `to` has.
+pub struct Tie {
+    pub from: usize
+    pub to: usize
+    /// The class of `to`'s that `from` names, as Java shows it, or nothing if it says that it depends on it.
+    pub class: String
+}
+
+/// Plugins that go into one bundle, by their numbers among the cards.
+pub struct Bunch {
+    /// The one that the most others need, which the bundle is called after.
+    pub after: usize
+    pub members: List<usize>
+    pub ties: List<Tie>
+}
+
+/// `held` is the jars that the plugin opens itself, and `is_papers` says whether Paper has a class.
+pub fn card(path: String, p: PluginJar, held: List<LibraryJar>, is_papers: Fn(String) -> bool) -> Card {
+    var has = Set<String>()
+    for c in p.jar.classes {
+        has.insert(c.name.copy())
+    }
+    for l in held {
+        for name in l.names() {
+            has.insert(name.copy())
+        }
+    }
+    var named = Set<String>()
+    for c in p.jar.classes {
+        note(mut named, has, c)
+    }
+    for l in held {
+        for c in l.classes() {
+            note(mut named, has, c)
+        }
+    }
+    var names: List<String> = []
+    for name in named {
+        if not is_papers(name) {
+            names.push(name.copy())
+        }
+    }
+    names.sort()
+    return Card { path: path.copy(), file: p.file.copy(), info: p.info.copy(), has: has, names: names }
+}
+
+fn note(named: mut Set<String>, has: Set<String>, c: ClassFile) {
+    for all in [c.classes_named(), c.classes_in_texts()] {
+        for name in all {
+            if not has.contains(name) and not named.contains(name) {
+                named.insert(name.copy())
+            }
+        }
+    }
+}
+
+/// What holds plugins together, one tie for each two that there's one between in that direction.
+pub fn ties(all: List<Card>) -> List<Tie> {
+    let who = called(all.map(|c| c.info.copy()))
+    var homes = Map<String, List<usize>>()
+    for (i, c) in all.enumerate() {
+        for name in c.has {
+            if let there = mut homes.find(name) {
+                there.push(i)
+            } else {
+                homes.insert(name.copy(), [i])
+            }
+        }
+    }
+    var out: List<Tie> = []
+    for (i, c) in all.enumerate() {
+        var tied: List<usize> = [i]
+        for n in c.info.needs {
+            if let k = who.who(n) {
+                if not tied.contains(k) {
+                    tied.push(k)
+                    out.push(Tie { from: i, to: k, class: "" })
+                }
+            }
+        }
+        let first = near(c.info, who)
+        for name in c.names {
+            let there = homes.find(name) else continue
+            // Several can have a class, and then it's found in one it knows of before anybody else's.
+            var k: usize? = first.find(|f| there.contains(f))
+            // One with Paper's own file only finds the classes of those it says it joins.
+            if k == none and c.info.file != "paper-plugin.yml" {
+                k = some(there[0])
+            }
+            if let one = k {
+                if not tied.contains(one) {
+                    tied.push(one)
+                    out.push(Tie { from: i, to: one, class: name.replace("/", ".") })
+                }
+            }
+        }
+    }
+    return out
+}
+
+// The plugins a plugin's code looks in first.
+fn near(info: PluginInfo, who: Called) -> List<usize> {
+    var named = info.joins.copy()
+    if info.file != "paper-plugin.yml" {
+        named = info.needs.copy()
+        named.extend(info.likes)
+    }
+    var out: List<usize> = []
+    for n in named {
+        if let k = who.who(n) {
+            if not out.contains(k) {
+                out.push(k)
+            }
+        }
+    }
+    return out
+}
+
+/// The plugins numbered `those` in as many bundles as can be: each is in one. `all` is in the order of their
+/// files' names.
+pub fn sorted(all: List<Card>, those: List<usize>) -> List<Bunch> {
+    let holds = ties(all).filter(|t| those.contains(t.from) and those.contains(t.to))
+    var out: List<Bunch> = []
+    var done = Set<usize>()
+    for i in those {
+        if done.contains(i) {
+            continue
+        }
+        var members: List<usize> = [i]
+        done.insert(i)
+        var at: usize = 0
+        while at < members.len() {
+            for t in holds {
+                for (one, other) in [(t.from, t.to), (t.to, t.from)] {
+                    if one == members[at] and not done.contains(other) {
+                        done.insert(other)
+                        members.push(other)
+                    }
+                }
+            }
+            at += 1
+        }
+        members.sort()
+        let theirs = holds.filter(|t| members.contains(t.from))
+        out.push(Bunch { after: most_needed(all, members, theirs), members: members, ties: theirs })
+    }
+    return out
+}
+
+// The plugin that the most of `members` can't do without, by way of others too, and the one that loads first of
+// several. That way the bundle keeps its name when somebody else comes to use the same plugin.
+fn most_needed(all: List<Card>, members: List<usize>, holds: List<Tie>) -> usize {
+    var order = members.copy()
+    if let ok(o) = load_order(members.map(|m| all[m].info.copy())) {
+        order = o.map(|k| members[k])
+    }
+    var best = order[0]
+    var most: usize = 0
+    for m in order {
+        var needs_it: List<usize> = [m]
+        var at: usize = 0
+        while at < needs_it.len() {
+            for t in holds {
+                if t.to == needs_it[at] and not needs_it.contains(t.from) {
+                    needs_it.push(t.from)
+                }
+            }
+            at += 1
+        }
+        if needs_it.len() > most {
+            most = needs_it.len()
+            best = m
+        }
+    }
+    return best
+}

@@ -1,6 +1,6 @@
 module jrt.entity_host
 
-import jrt.bodies.{AttributeChange, AttributeState, Blow, Body, Hurt, RayHit, Seen, changed, merged, place_tags, respawn_in, saved_attribute, tag_at, tag_of, tag_uuid, uuid_tag, with_attribute}
+import jrt.bodies.{AttributeChange, AttributeState, Blow, Body, Found, Hurt, RayHit, Seen, Times, changed, merged, place_tags, respawn_in, saved_attribute, tag_at, tag_of, tag_uuid, times_in, uuid_tag, with_attribute}
 import jrt.fake_entities.{FakeEntity, number}
 import jrt.host.{AS_ENTITY, Host}
 import jrt.outside.{Place, Uuid}
@@ -395,7 +395,7 @@ pub fn hurt(h: mut Host, who: Uuid, blow: Blow) -> Hurt {
     let amount = blow.fixed ?? blow.amount
     h.done.push("hurt {h.named(who)} {amount} {blow.kind} {if let b = blow.by { h.named(b) } else { String("nobody") }} {blow.direct != none}{if blow.waits { " after" } else { "" }}")
     if let at = h.bodies.at(who) {
-        let left = (f32.nearest(number(h.bodies.all[at].tag, "Health")) - amount).max(0.0)
+        let left = if blow.waits { blow.leaves } else { (f32.nearest(number(h.bodies.all[at].tag, "Health")) - amount).max(0.0) }
         h.bodies.all[at].tag = merged(h.bodies.all[at].tag, tag_of("Health", Tag.Float(left)))
         return if left == 0.0 { Hurt.Died } else { Hurt.Hurt }
     }
@@ -419,9 +419,10 @@ pub fn late_for(h: Host) -> str {
     return h.bodies.late_for
 }
 
-/// Kills an entity whatever protects it, as it dies with no health.
-pub fn kill(h: mut Host, who: Uuid) -> bool {
-    h.done.push("kill {h.named(who)}")
+/// Kills an entity whatever protects it, as it dies with no health: as damage of the type `kind`, or of
+/// what's usual for it where that's empty.
+pub fn kill(h: mut Host, who: Uuid, kind: str) -> bool {
+    h.done.push("kill {h.named(who)} {kind}".trim().copy())
     if let at = h.bodies.at(who) {
         h.bodies.all[at].tag = merged(h.bodies.all[at].tag, tag_of("Health", Tag.Float(0.0)))
         return true
@@ -586,16 +587,31 @@ pub fn respawn_place(h: Host, who: Uuid) -> Place? {
     return respawn_in(saved(h, who, "respawn") ?? Tag.End)
 }
 
+/// Where a dead player comes back. A test puts it in `answers`, and without it it's after this call.
+pub fn find_comeback(h: mut Host, who: Uuid) -> Found {
+    _ = act(mut h, who, "respawn", [("ask", Tag.Byte(1))])
+    let said = h.bodies.answers.find("{who.text()} comeback")?.copy() else return Found { said: Tag.End, is_later: true }
+    return Found { at: respawn_in(said), said: said }
+}
+
+/// Has them come back there, and says whether they did.
+pub fn come_back(h: mut Host, who: Uuid, to: Place) -> bool {
+    _ = act(mut h, who, "respawn", [("go", Tag.Byte(1)), ("world", Tag.String(to.world.copy())), ("at", Tag.List([Tag.Double(to.x), Tag.Double(to.y), Tag.Double(to.z)]))])
+    let at = h.player_at(who) else return false
+    h.players[at].place = to.copy()
+    h.players[at].health = 20.0
+    return true
+}
+
 /// What a player who isn't on the server has saved, or `none` for nothing.
 pub fn saved_player(h: Host, who: Uuid) -> Tag? {
     return h.bodies.answers.find("{who.text()} saved")?.copy()
 }
 
-/// When a player first came, last logged in and was last seen, in milliseconds since 1970, each `none`
-/// where nobody kept it.
-pub fn times(h: Host, who: Uuid) -> (i64?, i64?, i64?) {
+/// When a player came and left.
+pub fn times(h: Host, who: Uuid) -> Times {
     let said = h.bodies.answers.find("{who.text()} times")?.copy() ?? Tag.Compound(LinkedMap())
-    return (said.get("first_played")?.as_int(), said.get("last_login")?.as_int(), said.get("last_seen")?.as_int())
+    return times_in(said)
 }
 
 /// How much of a statistic a player who isn't on the server has.
@@ -616,13 +632,16 @@ pub fn sees(h: Host, who: Uuid, other: Uuid) -> bool {
     return h.bodies.turned.contains((who, other)) == h.bodies.unseen.contains(other)
 }
 
-/// Shows `other` to the player `who`, or hides it from them, as far as this plugin goes.
-pub fn set_sees(h: mut Host, who: Uuid, other: Uuid, to: bool) {
-    h.done.push("{if to { "show" } else { "hide" }} {h.named(who)} {h.named(other)}")
+/// Shows `other` to the player `who`, or hides it from them, as far as the plugin of the name `by` goes. Says whether
+/// that changed what they see, none where that comes later. Here all plugins are one.
+pub fn set_sees(h: mut Host, who: Uuid, other: Uuid, to: bool, by: String) -> bool? {
+    h.done.push("{if to { "show" } else { "hide" }} {h.named(who)} {h.named(other)} by '{by}'")
+    let had = sees(h, who, other)
     h.bodies.turned.retain(|t| t != (who, other))
     if to == h.bodies.unseen.contains(other) {
         h.bodies.turned.push((who, other))
     }
+    return some(had != to)
 }
 
 /// Whether everyone sees it whom no plugin keeps from it.
@@ -630,13 +649,20 @@ pub fn seen_by_default(h: Host, who: Uuid) -> bool {
     return not h.bodies.unseen.contains(who)
 }
 
-pub fn set_seen_by_default(h: mut Host, who: Uuid, to: bool) {
+/// Has everyone see it whom no plugin keeps from it, or nobody who isn't shown it. Gives those whose sight of it that
+/// changed, none of them where that comes later.
+pub fn set_seen_by_default(h: mut Host, who: Uuid, to: bool) -> List<Uuid> {
     h.done.push("by default {h.named(who)} {to}")
+    if to == seen_by_default(h, who) {
+        return []
+    }
+    let turned = h.online_players().filter(|p| p != who and sees(h, p, who) != to)
     h.bodies.turned.retain(|t| t.1 != who)
     h.bodies.unseen.retain(|u| u != who)
     if not to {
         h.bodies.unseen.push(who)
     }
+    return turned
 }
 
 /// The players whose clients have it: here, all who may see it.

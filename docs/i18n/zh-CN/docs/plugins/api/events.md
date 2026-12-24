@@ -74,6 +74,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `message` | `text` | 是 | 加入消息；省略则不发送。 可选。 |
+| `to_player` | `bool` | 是 | 从不发送。设为 true 时，消息也会发给加入的玩家本人；否则与原版一样，不发给该玩家。自 1.23 起。 可选。 |
 
 ## player_quit
 
@@ -263,6 +264,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `state` | `u32` | 是 | 其运行时方块状态 ID。 |
 | `against` | `block_pos` | 否 | 放置时所依附的方块。 |
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 拿着方块的那只手。自 1.23 起。 |
+| `data` | `nbt` | 是 | 其方块实体将拥有的数据，由物品给出，形式与 `block_entity_nbt_read` 所示相同。没有方块实体的方块没有这一项。处理函数设置的内容会在方块放置后交给它。其中的 `id`、`x`、`y` 和 `z` 不能更改。自 1.23 起。 可选。 |
 
 ## item_drop
 
@@ -3375,7 +3377,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## object_damage
 
-没有生命的实体即将受到伤害，例如掉落的物品、经验球、末地水晶或潜影弹。船和矿车触发 `vehicle_damage`，悬挂的东西触发 `hanging_break`，生物和玩家触发 `entity_damage`。盔甲架受到的伤害不触发其中任何一个。取消则它不受伤害。
+没有生命的实体即将受到伤害，例如掉落的物品、经验球、末地水晶、潜影弹或盔甲架。船和矿车触发 `vehicle_damage`，悬挂的东西触发 `hanging_break`，生物和玩家触发 `entity_damage`。对盔甲架不起作用的伤害也会触发它，但 `/kill` 和虚空不会。取消则它不受伤害。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -3387,7 +3389,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `source` | [`handle:registry_entry`](README.md#handles) | 否 | 伤害类型。 |
 | `attacker` | [`handle:entity`](README.md#handles) | 否 | 造成伤害者。 可选。 |
 | `direct` | [`handle:entity`](README.md#handles) | 否 | 命中的实体，仅在与 `attacker` 不同时提供，例如箭。 可选。 |
-| `amount` | `f32` | 是 | 伤害。末地水晶和潜影弹无论伤害多少都会消失。 |
+| `amount` | `f32` | 是 | 伤害。末地水晶和潜影弹无论伤害多少都会消失。对盔甲架来说只看是否为 0，为 0 时它不会发生任何变化。 |
 | `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。 可选。 |
 
 ## slime_pieces
@@ -3419,6 +3421,24 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `uuid` | `str` | 否 | 物品实体将拥有的 UUID。它尚未进入世界。 可选。 |
 | `nbt` | `nbt` | 是 | 该实体将保存的内容，与 `item_drop` 中的相同。 可选。 |
 | `spawns` | `bool` | 是 | 设为 false 可让物品堆消失。取消优先于它。 可选。 |
+
+## armor_stand_death
+
+盔甲架即将损坏或被杀死。它仍穿戴着身上的东西。取消则它保持原样。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 237 | 1.23 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 该盔甲架。 |
+| `source` | [`handle:registry_entry`](README.md#handles) | 否 | 伤害类型。 |
+| `attacker` | [`handle:entity`](README.md#handles) | 否 | 造成伤害者。 可选。 |
+| `direct` | [`handle:entity`](README.md#handles) | 否 | 命中的实体，仅在与 `attacker` 不同时提供，例如箭。 可选。 |
+| `drops` | `list:item` | 是 | 掉落的东西：被玩家或箭打坏时先是盔甲架本身，然后是它穿戴的东西。被杀死或被创造模式的玩家打坏时为空。其战利品表的内容另外掉落。 |
+| `xp` | `i32` | 是 | 它留下的经验值，处理函数不设置时为 0。 |
+| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。 可选。 |
 
 ## player_join_place
 

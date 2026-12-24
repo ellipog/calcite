@@ -323,7 +323,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## world_snapshot
 
-Descarga y guarda de forma duradera un mundo Anvil dinámico vacío, y reemplaza su única instantánea fuera del tick. Repite la llamada tras `pending`. Vuelve a abrir el mundo por nombre al terminar. Devuelve `unsupported` mientras `rescue-journal` está activado, que es el valor predeterminado.
+Descarga y guarda de forma duradera un mundo Anvil dinámico vacío, y reemplaza su única instantánea fuera del tick. Repite la llamada tras `pending`. Vuelve a abrir el mundo por nombre al terminar.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -341,7 +341,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## world_rollback
 
-Descarga un mundo Anvil dinámico vacío y restaura su instantánea fuera del tick. Repite la llamada tras `pending`. Vuelve a abrir el mundo por nombre al terminar. Devuelve `unsupported` mientras `rescue-journal` está activado, que es el valor predeterminado.
+Descarga un mundo Anvil dinámico vacío y restaura su instantánea fuera del tick. Repite la llamada tras `pending`. Vuelve a abrir el mundo por nombre al terminar. Tras `io_error`, los archivos del mundo siguen como estaban.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -359,7 +359,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## world_delete
 
-Descarga y elimina un mundo Anvil dinámico vacío y su instantánea fuera del tick. Repite la llamada tras `pending`. La plantilla no cambia. Devuelve `unsupported` mientras `rescue-journal` está activado, que es el valor predeterminado.
+Descarga y elimina un mundo Anvil dinámico vacío y su instantánea fuera del tick. Repite la llamada tras `pending`. La plantilla no cambia. Tras `io_error`, los archivos del mundo siguen como estaban.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -685,7 +685,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## world_look
 
-Lee una parte de un mundo cargado, contando lo que esta llamada y las anteriores le hicieron. `time` tiene `clock`, el reloj por el que se rige, si lo hay, `time`, los ticks de ese reloj, o 0 si no lo hay, `paused` si está parado, `rate`, lo rápido que va, `game_time`, `fixed` donde el día no avanza, y `bright` donde el cielo tiene tanta luz que nadie puede dormir. `weather` tiene `raining`, `thundering` y cuántos ticks duran aún el buen tiempo, `clear`, la lluvia, `rain`, y la tormenta, `thunder`. `rules` tiene las reglas de juego del servidor, con las de sí o no como byte. `settings` tiene `dimension_type`, `seed`, `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`, `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`, `flat`, `autosave`, `view_distance`, `simulation_distance`, `structures`, que es 1 donde se generan estructuras, y `weather`, que es 1 donde puede llover. `spawning` tiene `monsters` y `animals`, 1 si aparecen solos, y `limits` y `every`, cuántos puede haber por jugador y cada cuántos ticks salen más, para `monster`, `creature`, `ambient`, `axolotls`, `underground_water_creature`, `water_creature` y `water_ambient`, en ese orden. `ticks` tiene el `rate` de ticks del servidor, si está `frozen` o `sprinting`, cuántos `steps` y cuánto `sprint` le quedan, cuánto tardaron los últimos ticks, `times`, y su media, `average`, en nanosegundos. `raids` tiene `raids`, cada una con su número `raid`, `started`, su `status`, que es `ongoing`, `victory`, `loss` o `stopped`, `ticks`, `omen`, cuántas de sus oleadas, `waves`, han salido, `spawned`, `pos`, los UUID de sus `heroes`, los handles de sus `raiders` y la vida de todos juntos, `health`. `battle` tiene, en un mundo con una pelea contra el dragón, `killed`, `previously_killed`, el UUID del `dragon`, dónde está su portal de salida, `portal`, la fase de su regreso, `stage`, de 0 a 4, cuántos `gateways` quedan por salir y los UUID de los `crystals` que lo traen de vuelta. Los dos tienen `bar`, la barra de jefe en las pantallas de los jugadores: su `title`, su `color` y su `style`, un número cada uno, `flags`, 1 para oscurecer el cielo, 2 para la música y 4 para la niebla, sumados, `visible`, `progress` y los UUID de los `players` que la ven. `border` tiene `damage` por cada bloque más allá de `buffer`, `warning_distance` y `warning_time` en ticks. `spawn` tiene `pos`, `yaw` y `pitch`, o solo `height`, la Y donde lo pondría su generador, si no se le dio ninguno al mundo. `spawn` dice además con `first` si los jugadores llegan primero a este mundo. `chunks` tiene los chunks cargados, `loaded`, y los que se mantienen cargados, `forced`, empaquetados como `x & 0xFFFFFFFF | z << 32`. Devuelve `bad_argument` para otra parte.
+Lee una parte de un mundo cargado, contando lo que esta llamada y las anteriores le hicieron. `time` tiene `clock`, el reloj por el que se rige, si lo hay, `time`, los ticks de ese reloj, o 0 si no lo hay, `paused` si está parado, `rate`, lo rápido que va, `game_time`, `fixed` donde el día no avanza, y `bright` donde el cielo tiene tanta luz que nadie puede dormir. `weather` tiene `raining`, `thundering` y cuántos ticks duran aún el buen tiempo, `clear`, la lluvia, `rain`, y la tormenta, `thunder`. `rules` tiene las reglas de juego del servidor, con las de sí o no como byte. `settings` tiene `dimension_type`, `seed`, `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`, `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`, `flat`, `autosave`, `view_distance`, `simulation_distance`, `structures`, que es 1 donde se generan estructuras, `weather`, que es 1 donde puede llover, y `made` y `without` tal como los recibió `world_open`, o 0. `spawning` tiene `monsters` y `animals`, 1 si aparecen solos, y `limits` y `every`, cuántos puede haber por jugador y cada cuántos ticks salen más, para `monster`, `creature`, `ambient`, `axolotls`, `underground_water_creature`, `water_creature` y `water_ambient`, en ese orden. `ticks` tiene el `rate` de ticks del servidor, si está `frozen` o `sprinting`, cuántos `steps` y cuánto `sprint` le quedan, cuánto tardaron los últimos ticks, `times`, y su media, `average`, en nanosegundos. `raids` tiene `raids`, cada una con su número `raid`, `started`, su `status`, que es `ongoing`, `victory`, `loss` o `stopped`, `ticks`, `omen`, cuántas de sus oleadas, `waves`, han salido, `spawned`, `pos`, los UUID de sus `heroes`, los handles de sus `raiders` y la vida de todos juntos, `health`. `battle` tiene, en un mundo con una pelea contra el dragón, `killed`, `previously_killed`, el UUID del `dragon`, dónde está su portal de salida, `portal`, la fase de su regreso, `stage`, de 0 a 4, cuántos `gateways` quedan por salir y los UUID de los `crystals` que lo traen de vuelta. Los dos tienen `bar`, la barra de jefe en las pantallas de los jugadores: su `title`, su `color` y su `style`, un número cada uno, `flags`, 1 para oscurecer el cielo, 2 para la música y 4 para la niebla, sumados, `visible`, `progress` y los UUID de los `players` que la ven. `border` tiene `damage` por cada bloque más allá de `buffer`, `warning_distance` y `warning_time` en ticks. `spawn` tiene `pos`, `yaw` y `pitch`, o solo `height`, la Y donde lo pondría su generador, si no se le dio ninguno al mundo. `spawn` dice además con `first` si los jugadores llegan primero a este mundo. `chunks` tiene los chunks cargados, `loaded`, y los que se mantienen cargados, `forced`, empaquetados como `x & 0xFFFFFFFF | z << 32`. Devuelve `bad_argument` para otra parte.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -799,7 +799,7 @@ int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
 | `name` | `str` | El ID del mundo, en cualquier espacio de nombres. |
-| `settings` | `bytes` | Un compuesto NBT: la cadena `dimension_type`, la cadena `generator` (un ID de ajustes de ruido, `minecraft:flat` o `minecraft:debug`, el mundo con todos los estados de bloque), el entero largo `seed`, el compuesto `flat` con los ajustes de un mundo plano, tal como los tiene `generator_settings` en `server.properties`, la cadena opcional `biome`, el único bioma de un mundo con ajustes de ruido, y el byte opcional `structures`, que es 0 para un mundo sin estructuras. La cadena `like` puede nombrar un mundo cargado en lugar de `dimension_type`, `generator`, `seed` y `flat`. El entero `made` es lo que el propio plugin genera del mundo, `1 << stage` para las etapas `biomes`, `terrain` y `surface_and_carvers` de `WorldgenStage`: `terrain_wanted` avisa de los chunks que lo esperan. El entero `without` es lo que vanilla no genera: 1 para el ruido, 2 para la superficie, 4 para las cuevas, 8 para las features y aquello de lo que se construyen las estructuras, y 16 para los mobs con los que viene un chunk. Ninguno se guarda con el mundo, que es el de vanilla cuando se abre sin ellos. |
+| `settings` | `bytes` | Un compuesto NBT: la cadena `dimension_type`, la cadena `generator` (un ID de ajustes de ruido, `minecraft:flat` o `minecraft:debug`, el mundo con todos los estados de bloque), el entero largo `seed`, el compuesto `flat` con los ajustes de un mundo plano, tal como los tiene `generator_settings` en `server.properties`, la cadena opcional `biome`, el único bioma de un mundo con ajustes de ruido, y el byte opcional `structures`, que es 0 para un mundo sin estructuras. La cadena `like` puede nombrar un mundo cargado en lugar de `dimension_type`, `generator`, `seed` y `flat`. El byte `temporary` es 1 para un mundo que se borra al cerrarse, o en el siguiente arranque tras un fallo del servidor: con él, un mundo ya guardado con ese nombre da `io_error`, y ni `world_load` ni `world_unload` avisan de él. El entero `made` es lo que el propio plugin genera del mundo, `1 << stage` para las etapas `biomes`, `terrain` y `surface_and_carvers` de `WorldgenStage`: `terrain_wanted` avisa de los chunks que lo esperan. El entero `without` es lo que vanilla no genera: 1 para el ruido, 2 para la superficie, 4 para las cuevas, 8 para las features y aquello de lo que se construyen las estructuras, y 16 para los mobs con los que viene un chunk. Ninguno se guarda con el mundo, que es el de vanilla cuando se abre sin ellos. |
 
 Resultado: [`handle:world`](README.md#handles). El mundo.
 
@@ -991,3 +991,22 @@ int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t ki
 | `version` | `i32` | La versión de datos de esa versión, como 3700 para 1.20.4. |
 
 Resultado: `bytes`. La pieza, como compound NBT.
+
+## chunks_load
+
+Carga varios chunks antes de volver, igual que `chunk_load` carga uno, y genera los nuevos en paralelo. Devuelve `budget_exceeded` para más de 4096.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 626 | 1.23 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `chunks` | `bytes` | La X y la Z de cada chunk como `i32` little-endian. |
+
+Resultado: `u32`. Cuántos de ellos están cargados ahora. Menos de los pedidos cuando el servidor no puede esperar, o ya ha esperado todo lo que puede en este tick.

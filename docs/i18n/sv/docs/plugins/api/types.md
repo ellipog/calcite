@@ -273,6 +273,7 @@ Typerna av asynkrona socketar.
 | `tcp` | 0 | En TCP-anslutning. |
 | `udp` | 1 | En UDP-socket. |
 | `websocket` | 2 | En WebSocket-anslutning. |
+| `tls` | 3 | En TCP-anslutning krypterad med TLS, till en server vars certifikat alltid kontrolleras. Certifikat i PEM efter en radbrytning i adressen används i stället för systemets. |
 
 ### ProtocolState
 

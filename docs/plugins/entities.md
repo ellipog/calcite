@@ -188,7 +188,7 @@ These are for any entity:
 | `state` | Changes what it's doing. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing`, `invisible` and lightning's `visual_only`, 0 or 1, `no_physics` to go through blocks, a player until their next tick, `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` and `stingers`, `velocity`, its motion as a list of three numbers, which a hit adds its push to where it's set in the hit's event, and the words under [States](#states). |
 | `swing` | Swings a hand. | `hand`. |
 | `event`, `animate`, `hurt_look` | Shows those who see it an entity event, an animation or the red tilt of being hurt. | `event`, `action` or `yaw`. |
-| `by_default` | Whether players see it whom no plugin showed or hid it from. | `on`, 0 or 1. |
+| `by_default` | Whether players see it whom no plugin showed or hid it from, which is saved with it. Gives `changed`, the UUIDs of the players whose sight of it that changed, in the order they joined. | `on`, 0 or 1. |
 | `target`, `attack` | Has a mob go after something, or hit it once. | `to`. Without it, `target` has the mob let go. |
 | `walk` | Has a mob walk somewhere. | `to` and `speed`. Without `to` it stops. |
 | `look` | Has a mob look somewhere. | `at`, and `turn` and `tilt`, how many degrees a tick it turns and how far it tilts its head at most. |
@@ -211,7 +211,7 @@ These are for players:
 | --- | --- | --- |
 | `kick` | Disconnects them. | `reason`. |
 | `say` | Says something in chat as if they typed it, so plugins hear of it. | `text`, up to 256 characters. |
-| `respawn` | Has them respawn if they're dead. | |
+| `respawn` | Has them respawn if they're dead, once the call is done. To have it during the call, `ask` first: that finds where and answers `world`, `at`, `yaw`, `pitch`, `kind` and `missing` as `player_respawn` has them, or `later` if it has to wait until the call is done. Then `go` has them there. Your own `player_respawn` handler isn't asked that way, only other plugins'. | `ask` or `go`. With `go` also `world`, `at`, `yaw` and `pitch`, to have them somewhere else. |
 | `respawn_point` | Sets where they respawn, or forgets it. | `pos`, `dimension`, `yaw`, `pitch` and `forced`. |
 | `sleep`, `wake` | Puts them to bed, or gets them up. `sleep` answers `slept`. | `pos`, and `forced` to sleep whatever the time. |
 | `sleep_ignored` | Lets the night pass without them. | `on`. |
@@ -226,7 +226,7 @@ These are for players:
 | `simulation_distance` | Sets how many chunks away from them the world ticks, whatever the server's own distance is. | `chunks`, from 2 to 32, or 0 for as many as the server has it. |
 | `save` | Saves them now. | |
 | `commands` | Sends them their commands again. | |
-| `hide` | Hides a player or an entity from them, or shows it. | `uuid` and `on`. |
+| `hide` | Hides a player or an entity from them, or shows it. That lasts until the plugin goes, or until who's hidden leaves or is unloaded. With a name under `by` it counts for a plugin of that name, and stays when your plugin goes. Gives `changed`, whether that changed what they see. | `uuid`, `on` and maybe `by`. |
 | `list` | Keeps a player off their tab list, or puts them on it. | `uuid` and `on`. |
 | `tab_name`, `tab_order` | Sets their name in the tab list, or their place. | `name` or `order`. |
 | `tab_text` | Sets the text above and below their tab list. | `header` and `footer`. |
@@ -291,7 +291,7 @@ And of a world, with `world_act`:
 | `get_poi` | The types of the points of interest around, `found`, and where each is, `at`. | `pos`, `of`, a list of type IDs, `radius` in blocks, at most 4096, and `taken`, 0 for those with room left and 1 for those somebody holds. |
 | `get_attributes` | `attributes`, the attributes that entities of a type start with, each with its base. | `of`, the type's ID. |
 | `get_burn` | How many `ticks` an item burns as a fuel, 0 for one that doesn't. A blast furnace or a smoker uses it up faster. | `item`, the item stack. |
-| `get_saved` | A player's saved `data`, a statistic's `count`, or when they first came, last logged in and were last seen. They needn't be online. | `uuid`, and `kind` and `value`, or `times`. |
+| `get_saved` | A player's saved `data`, a statistic's `count`, or when they first came, left the time before, last logged in and were last seen. They needn't be online. | `uuid`, and `kind` and `value`, or `times`. |
 
 ### States
 
@@ -302,11 +302,10 @@ Yes or no is 1 or 0. Another entity is its handle in the act, or 0 for none, and
 | For | Words |
 | --- | --- |
 | Players | `ticks`, how long they've been here. `exp_ticks`, how long until they can pick up experience again. `affects_spawning`, 0 to have nothing spawn for them. `flying_fall_damage`, 1 to have falls hurt them even if they may fly, -1 until a plugin sets it. `floating_ticks`, how long they've hung in the air, for which they're disconnected. Only to look at: `view_chunks`, what `view_distance` set, and `simulation_chunks`, what `simulation_distance` set. |
-| Players, mobs, armor stands | `collides`, 0 so that others don't push it. `most_no_damage_ticks`, what `no_damage_ticks` starts at after a blow, usually 20. `pose_locked` and `freeze_locked`, 1 to keep its pose, or how frozen it is, as it is. Only to change: `stance`, the number of its pose. `exempt`, a list of UUIDs for whom `collides` is the other way around. Only to look at: `slots`, which slots of equipment it can use right now, added up: main hand 1, off hand 2, feet 4, legs 8, chest 16, head 32, body 64, saddle 128. |
-| All but players | `ticks`, how long it has lived. `saved`, 0 to keep it out of the world's save. `no_physics`, 1 to let it through blocks. `incendiary`, whether its explosion leaves fire, left out until a plugin sets it. `shot_from`, the dispenser it came out of, an int array of three. |
-| Players, mobs, armor stands | `collides`, 0 so that others don't push it and projectiles fly through it. `most_no_damage_ticks`, what `no_damage_ticks` starts at after a blow, usually 20. `pose_locked` and `freeze_locked`, 1 to keep its pose, or how frozen it is, as it is. Only to change: `stance`, the number of its pose. Only to look at: `slots`, which slots of equipment it can use right now, added up: main hand 1, off hand 2, feet 4, legs 8, chest 16, head 32, body 64, saddle 128. |
-| All but players | `ticks`, how long it has lived. `saved`, 0 to keep it out of the world's save. `no_physics`, 1 to let it through blocks. `incendiary`, whether its explosion leaves fire, left out until a plugin sets it. `blast_power`, how strong the explosion of a fireball or a wither skull is, left out until a plugin sets it. `shot_from`, the dispenser it came out of, an int array of three. |
-| Mobs, armor stands | `most_air`, how many ticks it can hold its breath. `arrow_ticks` and `stinger_ticks`, how long until the next one falls out. `body_yaw`, where its body faces. `uses_portals`, 0 to keep it out of portals. `riptiding`, whether it spins as riptide has somebody do, a player's too. Only to look at: `forwards`, `sideways` and `upwards`, how it steers. |
+| Players, mobs, armor stands | `collides`, 0 so that others don't push it and projectiles fly through it. `most_no_damage_ticks`, what `no_damage_ticks` starts at after a blow, usually 20. `pose_locked` and `freeze_locked`, 1 to keep its pose, or how frozen it is, as it is. Only to change: `stance`, the number of its pose. `exempt`, a list of UUIDs for whom `collides` is the other way around. Only to look at: `slots`, which slots of equipment it can use right now, added up: main hand 1, off hand 2, feet 4, legs 8, chest 16, head 32, body 64, saddle 128. |
+| All but players | `ticks`, how long it has lived. `saved`, 0 to keep it out of the world's save. `no_physics`, 1 to let it through blocks. `incendiary`, whether its explosion leaves fire, left out until a plugin sets it. `blast_power`, how strong the explosion of a fireball or a wither skull is, left out until a plugin sets it. `shot_from`, the dispenser it came out of, an int array of three. `size`, how wide and how high it is, two floats, which holds until something of it that decides its size changes; an empty list goes back to its usual size. Only to look at: `controller`, who steers it. |
+| Mobs | Only to look at: `seats`, where those riding it are held before it turns, a list of three doubles for each. |
+| Mobs, armor stands | `most_air`, how many ticks it can hold its breath. `arrow_ticks` and `stinger_ticks`, how long until the next one falls out. `body_yaw` and `head_yaw`, where its body and its head face. `uses_portals`, 0 to keep it out of portals. `riptiding`, whether it spins as riptide has somebody do, a player's too. Only to look at: `forwards`, `sideways` and `upwards`, how it steers. |
 | Mobs | `aware`, 0 so that it does nothing by itself, though it still falls and is pushed. `aggressive`, whether it looks ready to attack. `idle_ticks`, how long it has had no player near, after which it can despawn. `burns_in_day`, whether daylight burns it. `raid_ticks_outside`, how long it has been away from its raid. Only to look at: `stays_in_peaceful`. `floats`, `opens_doors` and `passes_doors`, whether its paths go through water, shut doors and open ones. |
 | Horses and the like | `rearing`. `most_temper`, how high its temper goes, 100 or 30 for a llama. |
 | Llamas | `caravan_head` and `caravan_tail`, whom it follows and who follows it. |
@@ -342,7 +341,7 @@ Yes or no is 1 or 0. Another entity is its handle in the act, or 0 for none, and
 | Raiders | `celebrating`. |
 | Evokers, illusioners | `spell`: 0 none, 1 vexes, 2 fangs, 3 wololo, 4 vanishing, 5 blindness. An evoker has `wololo` too, the sheep it means to turn red. |
 | Witches | `drinking`, and `using_ticks`, how long until its potion is empty. |
-| Withers | `head_0`, `head_1` and `head_2`, whom each head is after, the middle one first. `boss_bar`, a compound with its boss bar, as a world's `raids` have one, `add` and `remove` too. |
+| Withers | `head_0`, `head_1` and `head_2`, whom each head is after, the middle one first. `boss_bar`, a compound with its boss bar, as a world's `raids` have one, `add` and `remove` too. Only to look at: `head_turns`, which way the two side heads face and then how far down, four floats. |
 | Ender dragons | `podium`, the block it circles and lands on, an int array of three, 0, 0, 0 unless a plugin changed it. Only to look at: `parts`, a list with the `id`, `uuid`, `pos`, `width` and `height` of each part of its body, and `gone`. |
 | Armor stands | `moves`, 0 to keep it where it is. `ticks_itself`, 0 so that nothing happens to it. |
 | Items | `mob_pickup`, 0 to keep mobs from picking it up. |

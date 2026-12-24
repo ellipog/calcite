@@ -1,21 +1,23 @@
 /// A player that a converted plugin hides from one other, on a live server (CAL-2835, D2585). Ann is
 /// hidden from Bob while Cid sees them, and nothing Bob's client is sent has their UUID or their entity
 /// ID in it, whatever Ann and Bob do: they're off the tab list, they come near again after a teleport,
-/// another world, a death or a new connection, and what they ride, throw, hit and pick up doesn't tell
-/// on them. What Cid is sent shows that each of those does say who it was.
+/// another world or a death, and what they ride, throw, hit and pick up doesn't tell on them. What Cid is
+/// sent shows that each of those does say who it was. A plugin's listeners hear of what it hides in the
+/// call, a new connection forgets it, and what nobody sees by default stays so.
 module test.plugin_java_hiding
 
 import protocol.chat.{ServerboundChatCommand}
-import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand, ServerboundPlayerInput}
+import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand, ServerboundCommandSuggestion, ServerboundPlayerInput}
 import protocol.state.{State}
 import protocol.wire.{Writer}
 import std.bytes.{from_hex}
 import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
 import std.path.{join}
-import test.support.hostile.{answer, chunks_received, load_nether, named, packet, use_item}
+import test.support.hostile.{answer, chunks_received, load_nether, named, packet, use_item, use_on}
 import test.support.java_lines.{plugin_jar}
 import test.support.java_server.{Server, convert}
 import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.pos.{BlockPos}
 
 const PLUGIN: str = #"
 command who
@@ -36,10 +38,18 @@ on PlayerJoinEvent
   if who.getName().equals("Dan")
     getServer().getPlayer("Bob").hidePlayer(this, who)
   end
+command nobody
+  getServer().getPlayer("Ann").setVisibleByDefault(false)
+  log getServer().getPlayer("Ann").isVisibleByDefault(), getServer().getPlayer("Cid").canSee(getServer().getPlayer("Ann"))
+command everybody
+  getServer().getPlayer("Ann").setVisibleByDefault(true)
+  log getServer().getPlayer("Ann").isVisibleByDefault(), getServer().getPlayer("Cid").canSee(getServer().getPlayer("Ann"))
+on ProjectileHitEvent
+  log "hit", e.getHitEntity()
 on PlayerHideEntityEvent
-  log "hidden", e.getPlayer().getName(), e.getEntity().getName()
+  log "hidden", e.getPlayer().getName(), e.getEntity().getName(), e.getPlayer().canSee(e.getEntity())
 on PlayerShowEntityEvent
-  log "shown", e.getPlayer().getName(), e.getEntity().getName()
+  log "shown", e.getPlayer().getName(), e.getEntity().getName(), e.getPlayer().canSee(e.getEntity())
 "#
 
 // The entity IDs go on from here, so one is five bytes that nothing else in a packet is by chance.
@@ -141,6 +151,32 @@ impl Scene {
         }
     }
 
+    /// What a snowball the player `at` throws at Ann hits.
+    fn thrown_by(mut self, at: usize) -> List<String> {
+        self.s.listen()
+        self.s.log.clear()
+        self.s.rig.send(at, use_item(1, 90.0f32, 20.0f32))
+        self.s.rig.tick_n(12)
+        self.s.listen()
+        return self.s.log.map(|l| l.trim_prefix("[vanish] ").copy())
+    }
+
+    /// What the player `at` is offered after `typed`.
+    fn offered(mut self, at: usize, typed: str) -> List<String> {
+        _ = self.s.sent(at)
+        self.s.rig.send(at, packet(ServerboundCommandSuggestion { request: 7, command: String(typed) }, State.Play))
+        self.s.rig.tick_n(2)
+        return self.s.completions(at)
+    }
+
+    /// What `/list` tells the player `at`.
+    fn listed(mut self, at: usize) -> String {
+        _ = self.s.sent(at)
+        self.s.rig.send(at, packet(ServerboundChatCommand { command: String("list") }, State.Play))
+        self.s.rig.tick_n(2)
+        return self.s.told(at).join(" ")
+    }
+
     fn respawn(mut self, at: usize) {
         self.s.rig.send(at, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
         self.settle(at)
@@ -186,10 +222,12 @@ pub fn main() {
     let first = naming(h.s.sent(bob), look)
     h.s.want(not first.is_empty(), "Bob sees Ann")
 
-    // Hidden: off the screen, then off the tab list, and one event of it.
+    // Hidden: off the screen, then off the tab list, and one event of it, in the call.
     h.clear()
     let hidden = said(mut h.s, bob, "hide")
-    h.s.want(hidden == ["false true", "hidden Bob Ann"], "hidden: {hidden}")
+    h.s.want(hidden == ["hidden Bob Ann false", "false true"], "hidden: {hidden}")
+    let more = said(mut h.s, bob, "hide")
+    h.s.want(more == ["false true"], "hidden already: {more}")
     h.s.rig.tick_n(3)
     let gone = naming(h.s.sent(bob), look)
     h.s.want(gone == ["remove_entities", "player_info_remove", "waypoint"], "Bob's client drops Ann: {gone}")
@@ -203,6 +241,39 @@ pub fn main() {
     h.settle(ann)
     h.s.rig.send(ann, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
     h.unnoticed(look, "moves", ["set_entity_data", "set_equipment", "player_info_update"])
+
+    // They're neither offered nor listed, but to an operator, who's offered everyone.
+    let offers = h.offered(bob, "/msg ")
+    h.s.want(offers == ["Bob", "Cid"], "offered to Bob: {offers}")
+    let cids = h.offered(cid, "/msg ")
+    h.s.want(cids == ["Ann", "Bob", "Cid"], "offered to Cid: {cids}")
+    let list = h.listed(bob)
+    h.s.want(list.contains("Cid") and not list.contains("Ann"), "listed for Bob: {list}")
+    let whole = h.listed(cid)
+    h.s.want(whole.contains("Ann") and whole.contains("Bob"), "listed for Cid: {whole}")
+    h.console(["op Bob"])
+    let ops = h.offered(bob, "/msg ")
+    h.s.want(ops.contains("Ann") and ops.contains("Cid"), "offered to an operator: {ops}")
+    let ops_list = h.listed(bob)
+    h.s.want(not ops_list.contains("Ann"), "listed for an operator: {ops_list}")
+    h.console(["deop Bob"])
+
+    // What Ann puts down is heard by Cid alone.
+    h.console(["gamemode survival Ann", "item replace entity Ann weapon.mainhand with stone 4"])
+    h.s.rig.tick_n(3)
+    h.clear()
+    h.s.rig.send(ann, use_on(BlockPos { x: 2, y: 99, z: 2 }, 1))
+    h.s.rig.tick_n(3)
+    let heard = h.s.sent(bob).map(|p| p.0.copy())
+    h.s.want(heard.contains("block_update") and not heard.contains("sound"), "Bob hears Ann put a block down: {heard}")
+    let cid_heard = h.s.sent(cid).map(|p| p.0.copy())
+    h.s.want(cid_heard.contains("sound"), "Cid doesn't: {cid_heard}")
+    h.console(["setblock 2 100 2 air", "gamemode adventure Ann"])
+
+    // Bob's snowball flies through them.
+    h.console(["item replace entity Bob weapon.mainhand with snowball 4"])
+    let through = h.thrown_by(bob)
+    h.s.want(through == ["hit null"], "Bob's snowball: {through}")
 
     h.console(["summon minecart 1.5 100 -1.5 \{Tags:[\"cart\"]\}", "summon pig 8.5 100 0.5 \{NoAI:1b,Tags:[\"pig\"]\}"])
     h.s.rig.tick_n(3)
@@ -259,7 +330,7 @@ pub fn main() {
     let after = said(mut h.s, bob, "sees")
     h.s.want(after == ["false"], "still hidden: {after}")
 
-    // Ann connects again: the hiding goes by their UUID, and there's a moment before they join.
+    // Ann connects again, and is as anybody: what was hidden is forgotten.
     h.clear()
     h.leave(ann)
     h.unnoticed(look, "leaves", ["player_info_remove"])
@@ -267,19 +338,50 @@ pub fn main() {
     h.console(["tp Ann 1.5 100 0.5 -90 0"])
     h.settle(ann)
     look = look_of(mut h.s, h.cid)
-    h.unnoticed(look, "joins again", ["add_entity"])
-    let as_before = said(mut h.s, bob, "sees")
-    h.s.want(as_before == ["false"], "hidden from Bob as before: {as_before}")
+    let anew = said(mut h.s, bob, "sees")
+    h.s.want(anew == ["true"], "Ann is new to Bob: {anew}")
+    let meets = naming(h.s.sent(bob), look)
+    h.s.want(meets.contains("player_info_update") and meets.contains("add_entity"), "Bob meets Ann: {meets}")
 
-    // Shown: on the tab list, then on the screen.
+    // Hidden and shown: on the tab list, then on the screen.
+    _ = said(mut h.s, bob, "hide")
+    h.s.rig.tick_n(3)
     h.clear()
     let shown = said(mut h.s, bob, "show")
-    h.s.want(shown == ["true", "shown Bob Ann"], "shown: {shown}")
+    h.s.want(shown == ["shown Bob Ann true", "true"], "shown: {shown}")
     h.s.rig.tick_n(3)
     let back = naming(h.s.sent(bob), look)
     var stand = List<String>()
     for n in ["Bob", "Ann", "Cid"] { stand.push("{answer(mut h.s.rig, "data get entity {n} Pos")} {answer(mut h.s.rig, "data get entity {n} Dimension")}") }
     h.s.want(back.len() >= 2 and back[0] == "player_info_update" and back[1] == "add_entity", "Bob's client has Ann again: {back}, where {stand}")
+    // Bob came back where the world begins, which is past Ann.
+    h.console(["tp Bob 4.5 100 0.5 90 0"])
+    h.settle(bob)
+    h.console(["item replace entity Bob weapon.mainhand with snowball 4"])
+    let struck = h.thrown_by(bob)
+    h.s.want(struck == ["hit CraftPlayer\{name=Ann\}"], "Bob's snowball at who they see: {struck}")
+
+    // Nobody sees Ann by default: each loses them, hears of it with the answer from before, and it's saved. They're
+    // in the order they came, where Bob is after Cid since they died.
+    h.clear()
+    let nobody = said(mut h.s, bob, "nobody")
+    h.s.want(nobody == ["hidden Cid Ann true", "hidden Bob Ann true", "false false"], "nobody sees Ann: {nobody}")
+    h.s.rig.tick_n(3)
+    let cid_lost = naming(h.s.sent(cid), look)
+    h.s.want(cid_lost.contains("remove_entities") and cid_lost.contains("player_info_remove"), "Cid loses Ann: {cid_lost}")
+    _ = h.s.sent(bob)
+    let saved = answer(mut h.s.rig, "data get entity Ann \"Bukkit.visibleByDefault\"")
+    h.s.want(saved.ends_with("0b"), "saved: {saved}")
+    h.leave(ann)
+    ann = h.s.join("Ann")
+    h.console(["tp Ann 1.5 100 0.5 -90 0"])
+    h.settle(ann)
+    look = look_of(mut h.s, h.cid)
+    h.s.rig.tick_n(3)
+    let still = naming(h.s.sent(cid), look)
+    h.s.want(still.is_empty(), "after a new connection too: {still}")
+    let everybody = said(mut h.s, bob, "everybody")
+    h.s.want(everybody == ["shown Cid Ann false", "shown Bob Ann false", "true true"], "everybody sees Ann: {everybody}")
 
     // One whom the plugin hides as they join was never there for Bob.
     h.clear()

@@ -1,0 +1,126 @@
+/// When a player first came, left the time before, last logged in and was last seen, as a converted plugin is told on
+/// a live server (CAL-2835, D2586), over two visits. It's as Paper 26.4.1 has it.
+module test.plugin_java_times
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.time.{Timestamp}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+on PlayerLoginEvent
+  Player p = e.getPlayer()
+  log "login", p.getFirstPlayed(), p.getLastPlayed(), p.getLastLogin(), p.getLastSeen(), System.currentTimeMillis(), p.hasPlayedBefore()
+on PlayerJoinEvent
+  Player p = e.getPlayer()
+  log "join", p.getFirstPlayed(), p.getLastPlayed(), p.getLastLogin(), p.getLastSeen(), System.currentTimeMillis(), p.hasPlayedBefore()
+on PlayerQuitEvent
+  Player p = e.getPlayer()
+  log "quit", p.getFirstPlayed(), p.getLastPlayed(), p.getLastLogin(), p.getLastSeen(), System.currentTimeMillis(), p.hasPlayedBefore()
+command look
+  OfflinePlayer p = Bukkit.getOfflinePlayer("Ann")
+  log "look", p.getFirstPlayed(), p.getLastPlayed(), p.getLastLogin(), p.getLastSeen(), System.currentTimeMillis(), p.hasPlayedBefore()
+"#
+
+struct Told {
+    first: i64
+    played: i64
+    login: i64
+    seen: i64
+    now: i64
+    before: bool
+}
+
+/// Sets the server's clock to the time it is, as its ticks do outside of tests.
+fn wind(s: mut Server) {
+    s.rig.server.set_clock(unsafe { Timestamp.now() })
+}
+
+/// What the plugin logged of `what` last.
+fn told(s: mut Server, what: str) -> Told {
+    s.rig.tick_n(2)
+    s.listen()
+    assert(s.faults.is_empty(), "{what}: faults: {s.faults}")
+    var found: String? = none
+    for line in s.log { if line.starts_with("[times] {what} ") { found = some(line.trim_prefix("[times] {what} ").copy()) } }
+    let words = (found ?? panic("the plugin logs no {what}: {s.log}")).split_whitespace()
+    s.log.clear()
+    let n = words[0..5].map(|w| i64.parse(w)!)
+    return Told { first: n[0], played: n[1], login: n[2], seen: n[3], now: n[4], before: words[5] == "true" }
+}
+
+fn text(t: Told) -> String {
+    return "first {t.first}, played {t.played}, login {t.login}, seen {t.seen}, at {t.now}, before {t.before}"
+}
+
+fn look(s: mut Server) -> Told {
+    wind(mut s)
+    s.rig.console("look")
+    return told(mut s, "look")
+}
+
+fn leave(s: mut Server, at: usize) -> Told {
+    wind(mut s)
+    s.rig.net.close(s.rig.clients[at].conn)
+    s.rig.clients[at].closed = true
+    s.rig.settle()
+    s.rig.tick()
+    return told(mut s, "quit")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Times.jar")
+    write(jar, plugin_jar("Times", PLUGIN))!
+    let said = convert(calx, [jar], join(plugins, "times.calcite"))
+    assert(not said.contains("aren't there") and not said.contains("never tells it"), said)
+    var s = Server.start(dir.copy())
+    s.keep_players(dir.copy())
+    s.rig.tick_n(2)
+
+    let never = look(mut s)
+    s.want(never.first == 0 and never.played == 0 and never.login == 0 and never.seen == 0 and not never.before, "nobody yet: {text(never)}")
+
+    // The first visit, for as long as it lasts.
+    wind(mut s)
+    let ann = s.join("Ann")
+    s.listen()
+    let logins = s.log.filter(|l| l.contains(" login "))
+    s.want(logins.len() == 1 and logins[0].contains(" 0 0 0 ") and logins[0].ends_with(" false"), "the first login: {logins}")
+    let first = told(mut s, "join")
+    s.want(first.first > 0 and first.first <= first.now and first.played == 0 and first.login <= first.now and first.login > 0 and first.seen == first.now and not first.before, "the first time: {text(first)}")
+    s.rig.tick_n(20)
+    let here = look(mut s)
+    s.want(here.first == first.first and here.played == 0 and here.login == first.login and here.seen == here.now and not here.before, "while there: {text(here)}")
+    let quits = leave(mut s, ann)
+    s.want(quits.first == first.first and quits.played == 0 and quits.login == first.login and not quits.before, "as they leave: {text(quits)}")
+    let gone = look(mut s)
+    s.want(gone.first == first.first and gone.played >= quits.now and gone.played <= gone.now and gone.login == first.login and gone.seen == gone.played and gone.before, "gone: {text(gone)}")
+
+    // The second. The player who logs in looks new till their file is read.
+    s.rig.tick_n(20)
+    wind(mut s)
+    let again = s.join("Ann")
+    s.listen()
+    let more = s.log.filter(|l| l.contains(" login "))
+    s.want(more.len() == 1 and more[0].contains(" 0 0 0 ") and more[0].ends_with(" false"), "the second login: {more}")
+    let back = told(mut s, "join")
+    s.want(back.first == first.first and back.played == gone.played and back.login > gone.played and back.seen == back.now and back.before, "the second time: {text(back)}")
+    _ = leave(mut s, again)
+    let last = look(mut s)
+    s.want(last.first == first.first and last.played > gone.played and last.login == back.login and last.seen == last.played and last.before, "gone again: {text(last)}")
+
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

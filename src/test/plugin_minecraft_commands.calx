@@ -1,0 +1,459 @@
+/// Checks what a plugin says of Minecraft's own commands for one player (CAL-2835, D2927), on a live server,
+/// natively and on Wasmtime: `player_set_permissions` with the nodes Paper has for them, in what the player may
+/// type and in the tree their client is sent, the few other nodes the server goes by, `permission_answers` for
+/// another plugin's check, and that a player no plugin says anything of is sent the same bytes as without plugins.
+module test.plugin_minecraft_commands
+
+import protocol.chat.{ServerboundChatCommand}
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundCommands, ClientboundSystemChat, CommandNode, NodeKind, RuleEntry, ServerboundPickItemFromBlock, ServerboundPlayerAction, ServerboundSetCommandBlock, ServerboundSetGameRule}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import resources.identifier.{Identifier}
+import server.commands.{tree as vanilla_tree}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, answer, leave_heard, load_vanilla_data, packet, stopped, use_on}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes, recorded_server}
+import world.pos.{BlockPos}
+
+/// It's told what to do by commands nobody has, so it registers none and the players' commands are Minecraft's.
+const RIGHTS: str = ##"
+import calcite.{AbiError, CALL_KIND_PROVIDER, GlobalCtx, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, Part, output, recall, remember, to_bytes, u64_le}
+import std.nbt.{Tag}
+
+@plugin(id: "rights", api: "1.23")
+pub struct Rights {
+    asked: Asked
+    told: Told
+}
+
+/// The server asks about a node it wasn't told of.
+pub struct Asked {}
+
+impl Part for Asked {
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_PROVIDER or target != 0 { return none }
+        let node = String.from_utf8(data[12..]) ?? String()
+        let ctx = GlobalCtx { token: token }
+        ctx.log(LOG_LEVEL_INFO, "asked for {node} of {u64_le(data[4..12]) != 0}")!
+        output(ctx, [u8.wrap(recall(token, "answer {node}") ?? 2)])!
+        return some(0)
+    }
+}
+
+@on("unknown_command")
+pub fn told(token: u64, event: Event) ! AbiError {
+    let line: String? = event.get("command")
+    let words = (line ?? "").split(" ").map(|w| String(w))
+    let ctx = GlobalCtx { token: token }
+    if words[0] == "rights" {
+        var nodes = LinkedMap<String, Tag>()
+        for word in words[2..] {
+            if let (node, has) = word.split_once("=") { nodes.insert(String(node), Tag.Byte(if has == "1" { 1 } else { 0 })) }
+        }
+        try ctx.player_set_permissions(try ctx.player_by_name(words[1]), to_bytes(Tag.Compound(nodes)))
+    } else if words[0] == "rights-ask" {
+        try ctx.permission_answers(words[1] == "on")
+    } else if words[0] == "rights-answer" {
+        try remember(token, "answer {words[1]}", if words[2] == "1" { 1 } else { 0 })
+    }
+}
+"##
+
+/// Another plugin, which checks nodes and gets a command that needs one while the server runs.
+const ASKS: str = ##"
+import calcite.{AbiError, CALL_KIND_COMMAND, GlobalCtx, LOG_LEVEL_INFO}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, Part, Text, command_spec, reply}
+
+@plugin(id: "asks", api: "1.23")
+pub struct Asks {
+    shop: Shop
+    told: Told
+}
+
+pub struct Shop {}
+
+impl Part for Shop {
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        _ = (target, data)
+        if kind != CALL_KIND_COMMAND { return none }
+        reply(GlobalCtx { token: token }, Text.plain("the shop is open"), false)!
+        return some(0)
+    }
+}
+
+@on("unknown_command")
+pub fn told(token: u64, event: Event) ! AbiError {
+    let line: String? = event.get("command")
+    let words = (line ?? "").split(" ").map(|w| String(w))
+    let ctx = GlobalCtx { token: token }
+    if words[0] == "asks" {
+        let may = try ctx.permission_check(try ctx.player_by_name(words[1]), words[2])
+        try ctx.log(LOG_LEVEL_INFO, "{words[2]} is {may}")
+    } else if words[0] == "asks-shop" {
+        _ = try ctx.command_add(command_spec([String("shop")], [], 0, String("asks.shop"), "global"))
+    }
+}
+"##
+
+struct Game {
+    rig: Rig
+    steve: usize
+    logged: List<String> = []
+}
+
+impl Game {
+    /// What Steve is sent, by name, since this was last asked.
+    fn sent(mut self) -> List<(String, List<u8>)> {
+        let names = packet_names(State.Play, Bound.Clientbound)
+        let all: List<(i32, List<u8>)> = self.rig.clients[self.steve].play_bytes.take() ?? []
+        self.rig.clients[self.steve].play_bytes = some([])
+        return all.map(|p| (names[usize.wrap(p.0)].copy(), p.1.copy()))
+    }
+
+    fn listen(mut self) {
+        for e in self.rig.server.take_logs() { self.logged.push(e.message.copy()) }
+    }
+
+    fn console(mut self, line: String) {
+        self.rig.console(line)
+        self.rig.tick_n(2)
+        self.listen()
+    }
+
+    /// The commands Steve is sent when they're sent again, as they are on the wire, and read.
+    fn commands(mut self) -> (List<u8>, ClientboundCommands) {
+        self.console("op Steve")
+        _ = self.sent()
+        self.console("deop Steve")
+        self.rig.tick_n(3)
+        var last: List<u8>? = none
+        for (name, body) in self.sent() { if name == "commands" { last = some(body.copy()) } }
+        let bytes = last ?? panic("Steve wasn't sent their commands")
+        var r = Reader.new(bytes.copy())
+        return (bytes, ClientboundCommands.read(mut r)!)
+    }
+
+    /// What Steve is told once they've typed `line`.
+    fn types(mut self, line: String) -> String {
+        _ = self.sent()
+        self.rig.send(self.steve, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
+        self.rig.tick_n(20)
+        return self.chat()
+    }
+
+    /// The chat Steve was sent since this was last asked.
+    fn chat(mut self) -> String {
+        var told = List<String>()
+        for (name, body) in self.sent() {
+            if name != "system_chat" { continue }
+            var r = Reader.new(body.copy())
+            told.push(ClientboundSystemChat.read(mut r)!.content.to_json())
+        }
+        self.listen()
+        return told.join("\n")
+    }
+
+    /// Whether Steve is told of a command of the console's, as operators are.
+    fn hears(mut self) -> bool {
+        _ = self.sent()
+        self.console("time set 100")
+        return self.chat().contains("chat.type.admin")
+    }
+
+    /// Steve sets a rule in the screen of the game rules.
+    fn sets_rule(mut self, value: str) {
+        let rule = RuleEntry { rule: Identifier.parse("minecraft:fire_damage")!, value: String(value) }
+        self.rig.send(self.steve, packet(ServerboundSetGameRule { entries: [rule] }, State.Play))
+        self.rig.tick_n(2)
+    }
+
+    /// Steve may type `line`, or is told `refusal` where there's one.
+    fn may(mut self, line: str, refusal: str = "") {
+        let told = self.types(String(line))
+        if refusal.is_empty() {
+            assert(not told.is_empty() and not told.contains("command.unknown") and not told.contains("not_allowed"), "/{line}: {told}")
+        } else {
+            assert(told.contains(refusal), "/{line} isn't refused: {told}")
+        }
+    }
+}
+
+// What else the server goes by, each as recorded of Paper: somebody who isn't an operator has it by the node.
+fn others(g: mut Game) {
+    g.console("rights Steve")
+    g.console("gamemode creative Steve")
+    g.console("tp Steve 0.5 -60 0.5 0 0")
+    g.rig.accept_pending(g.steve)
+    g.rig.tick_n(2)
+
+    // Who hears of the console's commands. It's taken from operators too.
+    assert(not g.hears(), "somebody who's no operator hears of commands")
+    g.console("rights Steve minecraft.admin.command_feedback=1")
+    assert(g.hears(), "with the node they don't hear of commands")
+    g.console("op Steve")
+    assert(g.hears(), "an operator doesn't hear of commands")
+    g.console("rights Steve minecraft.admin.command_feedback=0")
+    assert(not g.hears(), "an operator without the node hears of commands")
+    g.console("deop Steve")
+
+    // The game rules' screen goes by the command's node.
+    g.sets_rule("false")
+    assert(answer(mut g.rig, "gamerule minecraft:fire_damage").contains("true"), "anybody sets game rules")
+    g.console("rights Steve minecraft.command.gamerule=1")
+    g.sets_rule("false")
+    assert(answer(mut g.rig, "gamerule minecraft:fire_damage").contains("false"), "with the node they can't set game rules")
+
+    // What's in a chest that's picked, which everybody has until it's taken.
+    _ = answer(mut g.rig, #"setblock 2 -60 1 minecraft:chest{Items:[{Slot:0b,id:"minecraft:diamond",count:3}]}"#)
+    for (said, comes) in [("", true), (" minecraft.nbt.copy=0", false), (" minecraft.nbt.copy=1", true)] {
+        g.console("rights Steve{said}")
+        g.console("clear Steve")
+        g.rig.send(g.steve, packet(ServerboundPickItemFromBlock { pos: BlockPos { x: 2, y: -60, z: 1 }, include_data: true }, State.Play))
+        g.rig.tick_n(2)
+        let has = answer(mut g.rig, "data get entity Steve Inventory")
+        assert(has.contains("minecraft:chest") and has.contains("minecraft:diamond") == comes, "picked with{said}: {has}")
+    }
+
+    // What a spawner that's placed has of its item's data.
+    for (said, keeps) in [("", false), (" minecraft.nbt.place=1", true)] {
+        g.console("rights Steve{said}")
+        g.console("setblock 0 -60 2 minecraft:air")
+        g.console(String(#"item replace entity Steve weapon.mainhand with minecraft:spawner[minecraft:block_entity_data={id:"minecraft:mob_spawner",SpawnData:{entity:{id:"minecraft:pig"}}}]"#))
+        g.rig.send(g.steve, use_on(BlockPos { x: 0, y: -61, z: 2 }, 1))
+        g.rig.tick_n(2)
+        let has = answer(mut g.rig, "data get block 0 -60 2")
+        assert(has.contains("minecraft:mob_spawner") and has.contains("minecraft:pig") == keeps, "placed with{said}: {has}")
+    }
+
+    // A command block is changed and broken with its node. Its screen is the client's own.
+    let block = BlockPos { x: 3, y: -60, z: 1 }
+    g.console("setblock 3 -60 1 minecraft:command_block")
+    for (said, wanted, still) in [("", "advMode.notAllowed", true), (" minecraft.commandblock=1", "advMode.setCommand.success", false)] {
+        g.console("rights Steve{said}")
+        _ = g.sent()
+        g.rig.send(g.steve, packet(ServerboundSetCommandBlock { pos: block, command: "say hi", mode: 2, flags: 0u8 }, State.Play))
+        g.rig.tick_n(2)
+        let told = g.chat()
+        assert(told.contains(wanted), "a command block's command with{said}: {told}")
+        g.rig.send(g.steve, packet(ServerboundPlayerAction { action: 0, pos: block, direction: 1u8, sequence: 2 }, State.Play))
+        g.rig.tick_n(2)
+        let there = answer(mut g.rig, "execute if block 3 -60 1 minecraft:command_block").contains("passed")
+        assert(there == still, "a command block that's broken with{said}")
+    }
+
+    // The debug stick, in creative with one node and in any mode with the other.
+    for (mode, said, works) in [("creative", "", false), ("creative", " minecraft.debugstick=1", true), ("survival", " minecraft.debugstick=1", false), ("survival", " minecraft.debugstick.always=1", true)] {
+        g.console("rights Steve{said}")
+        g.console("gamemode {mode} Steve")
+        g.console("setblock 1 -60 2 minecraft:oak_log[axis=y]")
+        g.console("item replace entity Steve weapon.mainhand with minecraft:debug_stick")
+        g.rig.send(g.steve, use_on(BlockPos { x: 1, y: -60, z: 2 }, 3))
+        g.rig.tick_n(2)
+        let turned = not answer(mut g.rig, "execute if block 1 -60 2 minecraft:oak_log[axis=y]").contains("passed")
+        assert(turned == works, "a debug stick in {mode} with{said}")
+    }
+    g.console("rights Steve")
+}
+
+const UNKNOWN: str = "command.unknown.command"
+
+fn named(all: ClientboundCommands, name: str) -> CommandNode? {
+    for at in all.nodes[usize.wrap(all.root)].children {
+        let node = all.nodes[usize.wrap(at)].copy()
+        let is_it = if let NodeKind.Literal(called) = node.kind { called == name } else { false }
+        if is_it { return some(node) }
+    }
+    return none
+}
+
+fn exercise(dir: String, runtime: String) {
+    var rig = recorded_server(dir.copy(), IDS.map(|id| String(id)).to_list(), load_vanilla_data(), join(dir, "world"), runtime == "wasm")
+    let who = rig.join(String("Steve"))
+    rig.tick_n(5)
+    var g = Game { rig: rig, steve: who }
+
+    // Nobody said anything: Minecraft's own bytes.
+    let (before, _) = g.commands()
+    let whole = packet(vanilla_tree(0, 0), State.Play)
+    assert(whole[whole.len() - before.len()..] == before, "a player nothing was said of isn't sent Minecraft's own commands")
+    g.may("time query gametime", UNKNOWN)
+    g.may("list")
+
+    // Saying something sends them nothing by itself, and counts for the next command.
+    _ = g.sent()
+    g.console("rights Steve minecraft.command.time=1 minecraft.command.me=0 minecraft.command.list=0")
+    g.rig.tick_n(5)
+    assert(not g.sent().any(|p| p.0 == "commands"), "it's sent by itself")
+    g.may("time query gametime")
+    g.may("me waves", UNKNOWN)
+    g.may("list", UNKNOWN)
+    g.may("gamemode creative", UNKNOWN)
+    g.may("execute run time query gametime", UNKNOWN)
+    let (_, some_said) = g.commands()
+    let time = named(some_said, "time") ?? panic("/time isn't shown")
+    assert(time.restricted and not time.children.is_empty(), "/time is shown as it is to an operator")
+    assert(named(some_said, "me") == none and named(some_said, "list") == none and named(some_said, "gamemode") == none, "what they may not use is shown")
+
+    // What `execute` runs needs a node of its own, and so do selectors.
+    g.console("rights Steve minecraft.command.execute=1 minecraft.command.gamemode=1")
+    g.may("execute run time query gametime", "command.unknown.argument")
+    g.may("execute run gamemode creative")
+    g.may("gamemode survival @s", "argument.entity.selector.not_allowed")
+    g.console("rights Steve minecraft.command.execute=1 minecraft.command.gamemode=1 minecraft.command.selector=1")
+    g.may("gamemode survival @s")
+
+    // A part of a command that asks for a level goes by the level.
+    g.console("rights Steve minecraft.command.random=1")
+    g.may("random value 1..5")
+    g.may("random reset *", "command.unknown.argument")
+
+    // An operator loses what everybody has, and none of what their level gives.
+    g.console("op Steve")
+    g.console("rights Steve minecraft.command.random=0")
+    g.may("random value 1..5", UNKNOWN)
+    g.console("rights Steve minecraft.command.time=0 minecraft.command.list=0 bukkit.command.help=0 minecraft.command.msg=0")
+    g.may("time query gametime")
+    for line in ["list", "help", "msg Steve hi", "tell Steve hi", "w Steve hi"] { g.may(line, UNKNOWN) }
+    g.console("deop Steve")
+
+    // `/op` can be given as any other can, which the guide warns of.
+    g.console("rights Steve minecraft.command.op=1")
+    g.may("time query gametime", UNKNOWN)
+    g.may("op Steve")
+    g.may("time query gametime")
+    g.console("deop Steve")
+
+    // Taken back, all of it is as it was.
+    g.console("rights Steve")
+    g.may("op Steve", UNKNOWN)
+    assert(g.commands().0 == before, "taken back, the commands aren't the same bytes")
+
+    // It's said of who is here, and forgotten as they leave.
+    g.console("rights Steve minecraft.command.time=1")
+    _ = leave_heard(mut g.rig, who, who)
+    g.rig.tick_n(5)
+    g.steve = g.rig.join(String("Steve"))
+    g.rig.tick_n(5)
+    g.may("time query gametime", UNKNOWN)
+    assert(g.commands().0 == before, "after they left, the commands aren't the same bytes")
+
+    // Another plugin's check asks the one that answers, once, and only if it said nothing.
+    g.console("asks Steve asks.early")
+    g.console("rights-answer asks.shop 1")
+    g.console("rights-ask on")
+    g.console("asks Steve asks.shop")
+    g.console("asks Steve asks.shop")
+    g.console("asks Steve asks.other")
+    g.console("rights Steve asks.other=1")
+    g.console("asks Steve asks.other")
+    g.console("rights-ask off")
+    g.console("asks Steve asks.shop")
+    let all = g.logged.filter(|l| l.contains("asked for ") or l.contains("asks.")).join("\n")
+    let wanted = ["asks.early is 0", "asked for asks.shop of true", "asks.shop is 1", "asks.shop is 1", "asked for asks.other of true", "asks.other is 0", "asks.other is 1", "asks.shop is 0"]
+    var from: usize = 0
+    let lines = g.logged.filter(|l| l.contains("asks.") and not l.contains("issued"))
+    for want in wanted {
+        while from < lines.len() and not lines[from].contains(want) { from += 1 }
+        assert(from < lines.len(), "the log hasn't {want} in its place:\n{all}")
+        from += 1
+    }
+    assert(lines.filter(|l| l.contains("asked for")).len() == 2, "it's asked again:\n{all}")
+
+    // With commands of plugins' own there it's the same.
+    g.console("rights Steve")
+    g.console("asks-shop")
+    let (theirs, _) = g.commands()
+    assert(theirs == before, "a command they may not use changes the bytes")
+    g.may("shop", UNKNOWN)
+    g.console("rights Steve asks.shop=1 minecraft.command.time=1")
+    let told = g.types(String("shop"))
+    assert(told.contains("the shop is open"), "/shop: {told}")
+    g.may("time query gametime")
+    let (_, both) = g.commands()
+    assert(named(both, "shop") != none and named(both, "time") != none, "/shop and /time aren't both shown")
+    g.console("rights Steve")
+    assert(g.commands().0 == before, "taken back with a plugin's command there, the commands aren't the same bytes")
+    others(mut g)
+    stopped(mut g.rig)
+    println(runtime)
+}
+
+// Where the server keeps to its trusted plugins, only one with `session_op` hands out what operators of level 3 and 4
+// have.
+fn exercise_strict(dir: String, runtime: String) {
+    var rig = recorded_server(dir.copy(), IDS.map(|id| String(id)).to_list(), load_vanilla_data(), join(dir, "strict-world"), runtime == "wasm", strict: true)
+    let who = rig.join(String("Steve"))
+    rig.tick_n(5)
+    var g = Game { rig: rig, steve: who }
+    g.console("rights Steve minecraft.command.time=1 minecraft.command.op=1 minecraft.command.stop=1 minecraft.command.me=0")
+    g.may("time query gametime", UNKNOWN)
+    g.may("me waves", UNKNOWN)
+    g.may("op Steve", UNKNOWN)
+    let (_, shown) = g.commands()
+    assert(named(shown, "op") == none and named(shown, "time") == none, "what doesn't count is shown")
+
+    // A plugin that asks has it all the same, and the log says it once.
+    g.console("asks Steve minecraft.command.op")
+    assert(g.logged.any(|l| l.contains("minecraft.command.op is 1")), "another plugin's check: {g.logged}")
+    g.console("rights Steve minecraft.command.op=1 minecraft.command.weather=1")
+    let told = g.logged.filter(|l| l.contains("session_op"))
+    assert(told.len() == 1 and told[0].contains("Plugin rights gave a player Minecraft commands (minecraft.command.op, minecraft.command.stop, minecraft.command.time)") and told[0].contains("plugins/capabilities.toml"), "the log: {told}")
+
+    // One that has `session_op`, and what the other takes away again.
+    g.console("grants Steve minecraft.command.op=1 minecraft.command.time=1")
+    g.may("time query gametime")
+    g.may("op Steve")
+    g.may("weather clear")
+    g.console("deop Steve")
+    g.console("rights Steve minecraft.command.op=0")
+    g.may("op Steve", UNKNOWN)
+    stopped(mut g.rig)
+    println("{runtime}, strict")
+}
+
+const IDS: [str; 3] = ["rights", "asks", "grants"]
+
+pub fn main() {
+    if let dir = variable("CALCITE_MINECRAFT_COMMANDS_DIR") {
+        let runtime = variable("CALCITE_MINECRAFT_COMMANDS_RUNTIME") ?? String("native")
+        if variable("CALCITE_MINECRAFT_COMMANDS_STRICT") != none { exercise_strict(dir, runtime) } else { exercise(dir, runtime) }
+        return
+    }
+    let prebuilt = variable("CALCITE_MINECRAFT_COMMANDS_FIXTURES")
+    let publish = "CALCITE_BUILD_MINECRAFT_COMMANDS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, IDS.to_list()) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            for (id, code) in [("rights", String(RIGHTS)), ("asks", String(ASKS)), ("grants", RIGHTS.replace("rights", "grants"))] {
+                let asks = if id == "grants" { "\"events\", \"player_admin\", \"session_op\"" } else { "\"commands\", \"events\", \"persistence\", \"player_admin\"" }
+                assert(build_plugin(dir.copy(), id, code.copy(), asks, runtime == "wasm", "1.23"), "building {id} needs calx")
+            }
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            // Native libraries stay mapped till the process that loaded them exits.
+            write_text(join(plugins, "capabilities.toml"), "[plugins.grants]\ngrant = [\"session_op\"]\n")!
+            for strict in [false, true] {
+                var command = Command.new(current_exe()).arg("plugin_minecraft_commands").env("CALCITE_MINECRAFT_COMMANDS_DIR", dir.copy()).env("CALCITE_MINECRAFT_COMMANDS_RUNTIME", String(runtime))
+                if strict { command = command.env("CALCITE_MINECRAFT_COMMANDS_STRICT", "1") }
+                let child = command.output()!
+                assert(child.status.success(), "{runtime}, strict {strict}: {child.text()}{child.error_text()}")
+                print(child.text())
+            }
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

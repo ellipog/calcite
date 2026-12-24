@@ -306,7 +306,7 @@ Ele solicita `commands`, `world_write` e `whole_world`. O que está nele some qu
 | `menu_set_title`, `menu_refresh` | Muda o título, e envia de novo ao jogador tudo o que há nele. |
 | `menu_property`, `menu_set_property` | Um número que ele mostra, como o custo de uma bigorna. |
 | `menu_set_offers` | O que vende o menu de um comerciante que o plugin abriu. |
-| `inventory_find`, `inventory_read` | O inventário de qualquer coisa que tenha um, e todos os slots dele em uma chamada. |
+| `inventory_find`, `inventory_read` | O inventário de qualquer coisa que tenha um, e todos os slots dele em uma chamada. Um contêiner que a mesma chamada colocou pode ser preenchido. |
 | `container_revision` | Se um contêiner do plugin mudou desde a última vez que ele olhou. |
 | `player_select_slot` | Faz um jogador segurar outro slot da barra rápida. |
 | `player_cooldown`, `player_set_cooldown` | Quanto falta para um jogador poder usar um item de novo. |

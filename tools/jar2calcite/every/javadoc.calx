@@ -1,0 +1,238 @@
+// What the Javadoc says of each class and method, as `facts.calx` wrote it down.
+module tools.jar2calcite.every.javadoc
+
+import std.fs.{read_text}
+import tools.jar2calcite.library.{Lib}
+
+/// `class` and all it is, in the order `Lib.find` looks.
+pub fn above(lib: Lib, class: String) -> List<String> {
+    var queue: List<String> = [class.copy()]
+    var at: usize = 0
+    while at < queue.len() {
+        let i = lib.by_name.get(queue[at])
+        at += 1
+        let k = i else continue
+        let c = lib.classes[k].copy()
+        if not c.super_name.is_empty() {
+            queue.insert(at, c.super_name)
+        }
+        for up in c.interfaces {
+            if not queue.contains(up) {
+                queue.push(up.copy())
+            }
+        }
+    }
+    return queue
+}
+
+const PRIMITIVES: [str; 8] = ["boolean", "byte", "short", "char", "int", "long", "float", "double"]
+
+/// What the Javadoc says, by `CLASS.NAME`, and each class's modifiers and type parameters.
+pub struct Facts {
+    pub methods: Map<String, List<Fact>> = Map()
+    pub fields: Map<String, List<(String, String, bool)>> = Map()
+    pub classes: Map<String, ClassFact> = Map()
+}
+
+pub struct ClassFact {
+    pub modifiers: String
+    /// `<K extends java/lang/Comparable<K>,V>`.
+    pub params: String
+    /// What it extends and implements, with what's in them.
+    pub ups: List<String>
+}
+
+pub struct Fact {
+    pub params: List<String>
+    pub modifiers: String
+    pub null: String
+    pub result: String
+    pub types: String
+}
+
+pub fn read_facts(file: String) -> Facts ! Error {
+    var out = Facts()
+    let text = (try read_text(file)) else fail "{file} isn't UTF-8"
+    for line in text.lines() {
+        let parts = line.split("\t")
+        if parts[0] == "C" and parts.len() >= 5 {
+            out.classes.insert(parts[1].copy(), ClassFact { modifiers: parts[2].copy(), params: parts[3].copy(), ups: if parts[4].is_empty() { [] } else { parts[4].split(" ; ") } })
+        } else if parts[0] == "M" and parts.len() >= 8 {
+            let key = "{parts[1]}.{parts[2]}"
+            let one = Fact { params: if parts[3].is_empty() { [] } else { parts[3].split(",") }, modifiers: parts[4].copy(), null: parts[5].copy(), result: parts[6].copy(), types: parts[7].copy() }
+            if not out.methods.contains(key) {
+                out.methods.insert(key.copy(), [])
+            }
+            out.methods[key].push(one)
+        } else if parts[0] == "F" and parts.len() >= 7 {
+            if not out.fields.contains(parts[1]) {
+                out.fields.insert(parts[1].copy(), [])
+            }
+            out.fields[parts[1]].push((parts[2].copy(), parts[6].copy(), parts[4].contains("static") or parts[4].is_empty()))
+        }
+    }
+    return out
+}
+
+// A type as a Javadoc's link has it, `java.util.Map.Entry[]`.
+pub fn as_linked(desc: String) -> String {
+    var dims = 0
+    var rest = desc.copy()
+    while rest.starts_with("[") {
+        dims += 1
+        rest = rest[1..].copy()
+    }
+    let name = match rest.byte_at(0) {
+        b'Z' => String("boolean"),
+        b'B' => String("byte"),
+        b'S' => String("short"),
+        b'C' => String("char"),
+        b'I' => String("int"),
+        b'J' => String("long"),
+        b'F' => String("float"),
+        b'D' => String("double"),
+        _ => rest[1..rest.len() - 1].replace("/", ".").replace("$", "."),
+    }
+    return "{name}{"[]".repeat(usize.wrap(dims))}"
+}
+
+impl Facts {
+    /// What's said of a method where it's first written, in the type parameters of `owner`.
+    pub fn of(self, lib: Lib, owner: String, name: String, params: List<String>) -> Fact? {
+        let want = params.map(|p| as_linked(p))
+        for class in above(lib, owner) {
+            let all = self.methods.find("{class}.{name}") else continue
+            for f in all {
+                if f.params.len() != want.len() or not is_like(f.params, want) {
+                    continue
+                }
+                var out = f.copy()
+                if class != owner {
+                    let theirs = if let c = self.classes.find(class) { names_in(c.params) } else { [] }
+                    let own_ones = names_in(f.modifiers[f.modifiers.find("<") ?? f.modifiers.len()..].copy())
+                    var known: Map<String, String> = Map()
+                    if let view = self.views(lib, owner).find(|v| inside_of(v).0 == class) {
+                        let (_, inside) = inside_of(view)
+                        for (i, t) in theirs.enumerate() {
+                            if i < inside.len() and not own_ones.contains(t) {
+                                known.insert(t.copy(), inside[i].copy())
+                            }
+                        }
+                    }
+                    for t in theirs {
+                        // What the class doesn't say can be anything.
+                        if not known.contains(t) and not own_ones.contains(t) {
+                            known.insert(t.copy(), "?")
+                        }
+                    }
+                    out.result = with_known(out.result, known)
+                    out.types = with_known(out.types, known)
+                }
+                return some(out)
+            }
+        }
+        return none
+    }
+
+    pub fn is_interface(self, class: String) -> bool {
+        return if let c = self.classes.find(class) { c.modifiers.contains("interface") } else { false }
+    }
+
+    /// All a class is, itself first, each with what's in it as far as that's known.
+    pub fn views(self, lib: Lib, class: String) -> List<String> {
+        let own_ones = if let c = self.classes.find(class) { names_in(c.params) } else { [] }
+        var out: List<String> = [if own_ones.is_empty() { class.copy() } else { "{class}<{own_ones.join(",")}>" }]
+        var seen = Set<String>()
+        seen.insert(class.copy())
+        var at: usize = 0
+        while at < out.len() {
+            let (name, inside) = inside_of(out[at])
+            at += 1
+            var ups: List<String> = []
+            if let c = self.classes.find(name) {
+                let params = names_in(c.params)
+                var known: Map<String, String> = Map()
+                for (i, p) in params.enumerate() {
+                    known.insert(p.copy(), if i < inside.len() { inside[i].copy() } else { "?" })
+                }
+                for up in c.ups {
+                    ups.push(with_known(up, known))
+                }
+            } else if let i = lib.by_name.get(name) {
+                if not lib.classes[i].super_name.is_empty() {
+                    ups.push(lib.classes[i].super_name.copy())
+                }
+                ups.extend(lib.classes[i].interfaces)
+            }
+            for up in ups {
+                let called = inside_of(up).0
+                if not seen.contains(called) {
+                    seen.insert(called)
+                    out.push(up.copy())
+                }
+            }
+        }
+        return out
+    }
+}
+
+// The names in `<K extends java/lang/Comparable<K>,V>`.
+pub fn names_in(params: String) -> List<String> {
+    return top_level(params.trim().trim_prefix("<").trim_suffix(">").copy()).map(|p| p.trim().split(" ")[0].copy())
+}
+
+// `java/util/Map<K,V>` as its name and what's inside.
+pub fn inside_of(t: String) -> (String, List<String>) {
+    let open = t.find("<") else return (t.copy(), [])
+    return (t[..open].copy(), top_level(t[open + 1..].trim_suffix(">").copy()).map(|x| x.trim().copy()))
+}
+
+pub fn top_level(text: String) -> List<String> {
+    var out: List<String> = []
+    var depth = 0
+    var one = String()
+    for r in text.runes() {
+        if r == '<' { depth += 1 }
+        if r == '>' { depth -= 1 }
+        if r == ',' and depth == 0 {
+            out.push(one.copy())
+            one.clear()
+        } else {
+            one.push(r)
+        }
+    }
+    if not one.trim().is_empty() {
+        out.push(one)
+    }
+    return out
+}
+
+// The text with each type parameter that's known in place of its name.
+fn with_known(text: String, known: Map<String, String>) -> String {
+    var out = String()
+    var word = String()
+    for r in "{text}\n".runes() {
+        if (r >= 'a' and r <= 'z') or (r >= 'A' and r <= 'Z') or (r >= '0' and r <= '9') or r == '_' or r == '$' or r == '/' {
+            word.push(r)
+            continue
+        }
+        out.push_str(if let is = known.find(word) { is.copy() } else { word.copy() })
+        word.clear()
+        if r != '\n' {
+            out.push(r)
+        }
+    }
+    return out
+}
+
+// A type variable has no dot in it, and stands for any class.
+fn is_like(given: List<String>, want: List<String>) -> bool {
+    for (i, g) in given.enumerate() {
+        let one = g.replace("...", "[]")
+        let is_variable = not one.contains(".") and not PRIMITIVES.any(|p| one.split("[")[0] == p) and one.split("[").len() == want[i].split("[").len()
+        if one != want[i] and not (is_variable and want[i].contains(".")) {
+            return false
+        }
+    }
+    return true
+}

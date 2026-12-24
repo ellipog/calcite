@@ -273,6 +273,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `tcp` | 0 | TCP 接続。 |
 | `udp` | 1 | UDP ソケット。 |
 | `websocket` | 2 | WebSocket 接続。 |
+| `tls` | 3 | TLS で暗号化された TCP 接続。サーバーの証明書は必ず検証されます。アドレスの改行の後に置いた PEM 形式の証明書は、システムの証明書の代わりに信頼されます。 |
 
 ### ProtocolState
 

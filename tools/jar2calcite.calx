@@ -7,8 +7,8 @@ import std.process.{exit}
 import std.time.{Instant}
 import tools.jar2calcite.downloads.{Refused, Wishes, jars_downloaded}
 import tools.jar2calcite.emit.{Written, write as write_program}
-import tools.jar2calcite.flow.{Names, read_names}
-import tools.jar2calcite.group.{Group, PluginJar, grouped}
+import tools.jar2calcite.flow.{Names, read_names, read_whole}
+import tools.jar2calcite.group.{Group, PluginJar, called, grouped, twins}
 import tools.jar2calcite.event_classes.{make_event_classes}
 import tools.jar2calcite.held.{jars_within}
 import tools.jar2calcite.jar.{Jar, MOST_JAR, Platform, PluginInfo, is_for_mods, names as listed, platform_name, read_jar}
@@ -17,10 +17,11 @@ import tools.jar2calcite.licences.{data_notices, judge, licensed_elsewhere}
 import tools.jar2calcite.loaders.{Boot, LibraryJar, Member, World, new_world, open_library}
 import tools.jar2calcite.maven.{Artifact, CENTRAL, GAME, Store, artifact, is_not_there, open_store}
 import tools.jar2calcite.moved.{put_back}
-import tools.jar2calcite.pack.{Ask, PACKETS, Plan, asks_for, pack, plan, server_files, unheard, write_all}
+import tools.jar2calcite.pack.{Ask, PACKETS, Plan, asks_for, pack, plan, plugin_id, plugins_in, server_files, unheard, write_all}
 import tools.jar2calcite.old_names.{names_for}
 import tools.jar2calcite.program.{Program, shown}
 import tools.jar2calcite.reflect.{build}
+import tools.jar2calcite.sorting.{Bunch, Card, card, sorted}
 import tools.jar2calcite.versions.{is_games}
 import tools.repo.{root}
 
@@ -37,6 +38,10 @@ Turns a Java plugin for Bukkit or Paper into a Calcite plugin. No Java is needed
       Makes one bundle of several plugins, or of all in a folder. Plugins that use each other, as many
       do Vault or PlaceholderAPI, have to be in one: apart, they can't reach each other's Java objects.
       Each keeps its name, its settings and its commands.
+  calx tools/jar2calcite.calx FOLDER --each OUT
+      Makes as many bundles as it can of the plugins in a folder, and puts them in the folder OUT. Those
+      that need each other go into one, called after the plugin the others need, and each of the rest gets
+      its own. It says first which go together and why. A jar that can't be converted doesn't stop the rest.
   calx tools/jar2calcite.calx --inspect PLUGIN.jar...
       Says what's in the jar, what works differently on Calcite and what's missing. Makes nothing.
   calx tools/jar2calcite.calx --traces ...
@@ -66,9 +71,9 @@ For work on the converter itself:
   calx tools/jar2calcite.calx --runtime FOLDER
       Writes the Java library with its tests, which run with `calx FOLDER/test_NAME.calx`.
 
-It ends with 0 if the plugin was converted, or can be; with 1 if it can't be; and with 2 if the
-command is wrong. A plugin that calls something that's missing is still converted: it works until it
-gets there.
+It ends with 0 if the plugin was converted, or can be; with 1 if it can't be, or with --each if one
+of them can't; and with 2 if the command is wrong. A plugin that calls something that's missing is
+still converted: it works until it gets there.
 "#
 
 /// The option for a plugin that says where its errors are.
@@ -76,9 +81,12 @@ const TRACES: str = "--traces"
 /// The options for the libraries a plugin downloads itself: where they are, and not to download them.
 const FOLDER: str = "--libraries"
 const OFFLINE: str = "--no-downloads"
+/// The option for as many bundles as can be, with the folder for them.
+const EACH: str = "--each"
 const RUNTIME: str = "tools/jar2calcite/runtime"
 /// The classes Paper has, for a plugin that looks for one by its name.
 const PAPER: str = "tools/jar2calcite/paper.txt"
+const WHOLE: str = "tools/jar2calcite/whole.txt"
 /// Where `oracle/fetch.calx` puts the vanilla server's jar, which isn't on every machine.
 const VANILLA: str = "oracle/jars/server-26.4.1.jar"
 /// How much code a plugin may have that can run, in the statements it's translated to. The most among
@@ -94,6 +102,9 @@ fn paper_names() -> Names ! Error {
     let file = path.join(root(), PAPER)
     let text = (try read_text(file).context("reading {file}")) else fail "{file} isn't UTF-8"
     var names = read_names(text)
+    let whole_file = path.join(root(), WHOLE)
+    let whole = (try read_text(whole_file).context("reading {whole_file}")) else fail "{whole_file} isn't UTF-8"
+    names.whole = read_whole(whole)
     let vanilla = path.join(root(), VANILLA)
     if is_file(vanilla) {
         names.game = vanilla.copy()
@@ -112,6 +123,11 @@ fn main() {
 // Prints a line, which can have names from the jar in it.
 fn say(line: String) {
     println(clean(line, 1000).replace("\n", "\\n"))
+}
+
+// The same for one that has to be whole: a command, or a list of all plugins.
+fn say_whole(line: String) {
+    println(clean(line, 1000000).replace("\n", "\\n"))
 }
 
 // `text` without what a terminal would act on, and at most `most` bytes of it. A jar is somebody
@@ -142,12 +158,27 @@ fn plain_args(all: List<String>) -> List<String> {
                 wrong("{FOLDER} takes the folder with the libraries, such as the plugin's own on a server where it has run")
             }
             i += 1
+        } else if all[i] == EACH {
+            if i + 1 >= all.len() {
+                wrong("{EACH} takes the folder to put the bundles in")
+            }
+            i += 1
         } else if all[i] != TRACES and all[i] != OFFLINE {
             out.push(all[i].copy())
         }
         i += 1
     }
     return out
+}
+
+// The folder for the bundles of `--each`, or nothing without it.
+fn folder_for_each(all: List<String>) -> String {
+    for (i, a) in all.enumerate() {
+        if a == EACH and i + 1 < all.len() {
+            return all[i + 1].copy()
+        }
+    }
+    return ""
 }
 
 fn wishes_of(all: List<String>) -> Wishes {
@@ -174,6 +205,17 @@ fn run() ! Error {
     }
     let how = given[0].copy()
     let rest = given[1..]
+    let bundles = folder_for_each(args())
+    if not bundles.is_empty() {
+        if let odd = given.find(|a| a.starts_with("-") or a.ends_with(".calcite")) {
+            wrong("{EACH} goes with a folder of plugins, and {odd} isn't one")
+        }
+        if bundles.ends_with(".calcite") or is_file(bundles) {
+            wrong("{EACH} takes the folder to put the bundles in, and {bundles} isn't one")
+        }
+        try convert_each(given, bundles)
+        return
+    }
     match how {
         "--runtime" => {
             if rest.len() != 1 {
@@ -271,25 +313,35 @@ fn plugin_of(jar: Jar) -> PluginInfo ! Error {
 // converted.
 fn open_jars(files: List<String>, see: Fn(String, Jar)) -> List<PluginJar> ! Error {
     var out: List<PluginJar> = []
-    for f in files {
-        var each: List<String> = [f.copy()]
-        if is_dir(f) {
-            each = (try list(f)).filter(|n| n.ends_with(".jar")).map(|n| path.join(f, n))
-            if each.is_empty() {
-                fail "{f} is a folder with no .jar in it"
-            }
-        }
-        for file in each {
-            let jar = try open_jar(file)
-            see(file, jar)
-            let info = match plugin_of(jar) {
-                ok(i) => i,
-                err(e) => fail "{file} can't be converted: {e}",
-            }
-            out.push(PluginJar { file: path.file_name(file) ?? file.copy(), jar: jar, info: info })
-        }
+    for file in try jars_in(files) {
+        out.push(try open_plugin(file, see))
     }
     return out
+}
+
+fn jars_in(files: List<String>) -> List<String> ! Error {
+    var out: List<String> = []
+    for f in files {
+        if not is_dir(f) {
+            out.push(f.copy())
+            continue
+        }
+        let all = (try list(f)).filter(|n| n.ends_with(".jar")).map(|n| path.join(f, n))
+        if all.is_empty() {
+            fail "{f} is a folder with no .jar in it"
+        }
+        out.extend(all)
+    }
+    return out
+}
+
+fn open_plugin(file: String, see: Fn(String, Jar)) -> PluginJar ! Error {
+    let jar = try open_jar(file)
+    see(file, jar)
+    match plugin_of(jar) {
+        ok(info) => return PluginJar { file: path.file_name(file) ?? file.copy(), jar: jar, info: info },
+        err(e) => fail "{file} can't be converted: {e}",
+    }
 }
 
 /// The plugins as one program can have them, and what there's to say about each one's libraries.
@@ -300,11 +352,15 @@ struct Ready {
 }
 
 fn ready(jars: own List<PluginJar>) -> Ready ! Error {
-    let wishes = wishes_of(args())
     let group = try grouped(jars)
-    if let why = group.trouble() {
+    if let (_, why) = group.trouble() {
         fail "{if group.all.len() == 1 { String("it") } else { group.title() }} can't be converted: {why}"
     }
+    return try ready_group(group)
+}
+
+fn ready_group(group: own Group) -> Ready ! Error {
+    let wishes = wishes_of(args())
     var store = open_store()
     var members: List<Member> = []
     let table = (try read_text(path.join(runtime_folder(), "jrt/old_names.calx"))) ?? ""
@@ -456,17 +512,27 @@ fn tell_libraries(p: Program) {
     }
 }
 
+/// The bundles that are made with this one.
+struct Beside {
+    /// The plugins that some in this one like and that are in another, each with the plugin that one is called
+    /// after.
+    there: List<(String, String)> = []
+    /// What there's to say about them.
+    lines: List<String> = []
+}
+
 // What the bundle is called on the server.
-fn plan_of(r: Ready, called: String) -> Plan ! String {
+fn plan_of(r: Ready, name: String, beside: Beside) -> Plan ! String {
     var likes: List<String> = []
     for p in r.group.all {
         for n in r.group.absent(p.info) {
-            if not likes.contains(n) {
-                likes.push(n.copy())
+            let at = if let t = beside.there.find(|t| t.0 == n) { t.1.copy() } else { n.copy() }
+            if not likes.contains(at) {
+                likes.push(at)
             }
         }
     }
-    return try plan(r.group.all.map(|p| p.info.copy()), called, likes)
+    return try plan(r.group.all.map(|p| p.info.copy()), name, likes)
 }
 
 // Makes the bundle, and says what it is and what it can't do.
@@ -479,12 +545,16 @@ fn convert_jars(jars: List<String>, wanted: String) ! Error {
     if let why = r.group.short_of() {
         fail why
     }
-    let alone = r.group.all.len() == 1
     // Several are called what the bundle is, or the folder they're in.
-    let called = path.file_stem(if wanted.is_empty() { path.normalize(jars[0]) } else { wanted.copy() }) ?? "plugins"
-    let as_plugin = try plan_of(r, called)
-    let p = try convert(r)
+    let name = path.file_stem(if wanted.is_empty() { path.normalize(jars[0]) } else { wanted.copy() }) ?? "plugins"
+    let as_plugin = try plan_of(r, name, Beside {})
     let out = if wanted.is_empty() { "{as_plugin.id}.calcite" } else { wanted.copy() }
+    try make_bundle(r, as_plugin, out, started, Beside {})
+}
+
+fn make_bundle(r: Ready, as_plugin: Plan, out: String, started: Instant, beside: Beside) ! Error {
+    let alone = r.group.all.len() == 1
+    let p = try convert(r)
     let missing = left_of(p)
     let in_libraries = p.only_libraries.copy()
     let nowhere = p.nowhere.copy()
@@ -517,8 +587,11 @@ fn convert_jars(jars: List<String>, wanted: String) ! Error {
         say("  {name} is off in it: its report is about the Java server a plugin runs on")
     }
     for (n, one) in r.group.all.enumerate() {
-        tell_absent(r.group, one)
+        tell_absent(r.group, one, beside)
         tell_differences(one, r.notes[n], alone)
+    }
+    for l in beside.lines {
+        say_whole("  {l}")
     }
     for name in deaf {
         say("  Calcite never tells it of {name.replace("/", ".")}, so what it does then never happens")
@@ -527,6 +600,201 @@ fn convert_jars(jars: List<String>, wanted: String) ! Error {
     tell_others(others, false)
     tell_nowhere(nowhere)
     tell_notes(notes)
+}
+
+// Makes a bundle of the plugins that need each other, and one of each of the rest, in the folder `out`.
+fn convert_each(files: List<String>, out: String) ! Error {
+    let there = try paper_names()
+    let papers = try new_world(open_store())
+    var cards: List<Card> = []
+    // What to say again at the end, where it's seen: the jars that aren't converted first.
+    var left_out: List<String> = []
+    var notes: List<String> = []
+    for file in try jars_in(files) {
+        match open_plugin(file, tell_nothing) {
+            ok(p) => {
+                // What's wrong with one in it is said as it's converted.
+                var said: List<String> = []
+                let held = jars_within(p.jar, mut said)
+                cards.push(card(file, p, held, |name| there.has(name) or papers.may_be_papers(name)))
+            },
+            err(e) => left_out.push("{e}"),
+        }
+    }
+    cards.sort_by(|a, b| a.file.to_lower_root().cmp(b.file.to_lower_root()))
+    if let why = twins(cards.map(|c| (c.file.copy(), c.info.copy()))) {
+        fail why
+    }
+    if cards.is_empty() {
+        fail left_out.join("\n")
+    }
+    var every: List<usize> = []
+    for i in 0..cards.len() {
+        every.push(i)
+    }
+    var bunches = sorted(cards, every)
+    say("{how_many(cards.len(), "plugin")} in {how_many(bunches.len(), "bundle")}:")
+    tell_bunches(cards, bunches)
+    try make_dir_all(out)
+    var made: List<String> = []
+    var plugins: List<String> = []
+    var at: usize = 0
+    while at < bunches.len() {
+        let b = bunches[at].copy()
+        at += 1
+        println("")
+        let file = "{bundle_id(cards[b.after])}.calcite"
+        if made.contains(file) {
+            left_out.push("{names_of(cards, b.members)} can't be converted: its bundle would be {file}, as another's is")
+            continue
+        }
+        match bundle_of(cards, bunches, b, path.join(out, file), mut notes) {
+            ok(none) => {
+                made.push(file)
+                plugins.extend(b.members.map(|m| cards[m].info.name.copy()))
+            },
+            ok(some((n, why))) => {
+                left_out.push("{cards[n].path} can't be converted: {why}")
+                let rest = sorted(cards, b.members.filter(|m| m != n))
+                if not rest.is_empty() {
+                    say("{cards[n].info.name} can't be converted: {why}. The others go on without it:")
+                    tell_bunches(cards, rest)
+                }
+                bunches[at - 1].members = []
+                bunches.extend(rest)
+            },
+            err(e) => left_out.push("{names_of(cards, b.members)} can't be converted: {e}"),
+        }
+    }
+    println("")
+    say("{how_many(made.len(), "bundle")} in {out}, with {how_many(plugins.len(), "plugin")}")
+    for n in notes {
+        say("  {n}")
+    }
+    for l in try left_there(out, made, plugins) {
+        say("  {l}")
+    }
+    if not left_out.is_empty() {
+        for l in left_out {
+            eprintln("jar2calcite: {clean(l, 8000)}")
+        }
+        exit(1)
+    }
+}
+
+fn how_many(n: usize, what: str) -> String {
+    return if n == 1 { "1 {what}" } else { "{n} {what}s" }
+}
+
+fn names_of(cards: List<Card>, some_of: List<usize>) -> String {
+    return listed(some_of.map(|m| cards[m].info.name.copy()))
+}
+
+// What the server knows a bundle by that's called after this plugin.
+fn bundle_id(c: Card) -> String {
+    return plugin_id(c.info.name.replace(" ", "_"))
+}
+
+fn tell_bunches(cards: List<Card>, bunches: List<Bunch>) {
+    for b in bunches {
+        say_whole("  {bundle_id(cards[b.after])}.calcite: {names_of(cards, b.members)}")
+        for t in b.ties {
+            let whose = cards[t.to].info.name.copy()
+            say("    {cards[t.from].info.name} {if t.class.is_empty() { "depends on {whose}" } else { "uses {t.class}, which {whose} has" }}")
+        }
+    }
+}
+
+// Makes one of the bundles of `--each`, or says which of its plugins can't be converted and why.
+fn bundle_of(cards: List<Card>, bunches: List<Bunch>, b: Bunch, out: String, notes: mut List<String>) -> (usize, String)? ! Error {
+    let started = unsafe { Instant.now() }
+    let group = try grouped(try open_jars(b.members.map(|m| cards[m].path.copy()), tell_nothing))
+    if let (n, why) = group.trouble() {
+        let name = group.all[n].info.name.copy()
+        return b.members.find(|m| cards[m].info.name == name).map(|m| (m, why.copy()))
+    }
+    var r = try ready_group(group)
+    let lacking = r.group.lacks()
+    for (n, lacks) in lacking.enumerate() {
+        r.world.lacks.push((r.group.all[n].info.name.replace(" ", "_"), lacks.copy()))
+    }
+    let beside = beside_of(cards, bunches, b, path.parent_dir(out) ?? "")
+    let as_plugin = try plan_of(r, cards[b.after].info.name.replace(" ", "_"), beside)
+    try make_bundle(r, as_plugin, out, started, beside)
+    for (n, lacks) in lacking.enumerate() {
+        if lacks.is_empty() {
+            continue
+        }
+        let name = r.group.all[n].info.name.copy()
+        let absent = lacks.filter(|l| not r.group.has(l))
+        if absent.is_empty() {
+            notes.push("{name} needs {listed(lacks)}, which can't be loaded, so the server doesn't load it either")
+        } else {
+            let them = if absent.len() == 1 { "it" } else { "them" }
+            notes.push("{name} needs {listed(absent)}, and there's no jar of {them} here. Like Paper, the server doesn't load {name} without {them}. Add {them} and run this again")
+        }
+    }
+    return none
+}
+
+// What there's to know of the plugins that some in `b` like and that another bundle has.
+fn beside_of(cards: List<Card>, bunches: List<Bunch>, b: Bunch, folder: String) -> Beside {
+    let who = called(cards.map(|c| c.info.copy()))
+    var out = Beside {}
+    for m in b.members {
+        let name = cards[m].info.name.copy()
+        var with: List<Bunch> = [b.copy()]
+        var likes: List<String> = []
+        for n in cards[m].info.likes {
+            let k = who.who(n) else continue
+            let there = bunches.find(|o| o.members.contains(k)) else continue
+            if there.after == b.after {
+                continue
+            }
+            out.there.push((n.copy(), cards[there.after].info.name.copy()))
+            likes.push("{cards[k].info.name} (in {bundle_id(cards[there.after])}.calcite)")
+            if not with.any(|o| o.after == there.after) {
+                with.push(there.copy())
+            }
+        }
+        if likes.is_empty() {
+            continue
+        }
+        var jars: List<String> = []
+        var files: List<String> = []
+        for o in with {
+            jars.extend(o.members.map(|k| in_shell(cards[k].path)))
+            files.push(in_shell(path.join(folder, "{bundle_id(cards[o.after])}.calcite")))
+        }
+        let (whose, them) = if likes.len() == 1 { ("its", "it weren't") } else { ("their", "they weren't") }
+        out.lines.push("{name} can use {listed(likes)}, but none of {whose} classes is named in it. It runs as if {them} there. To have them in one bundle, delete {listed(files[..files.len() - 1])} and run: calx tools/jar2calcite.calx {jars.join(" ")} {files[files.len() - 1]}")
+    }
+    return out
+}
+
+// A path as a shell takes it.
+fn in_shell(file: String) -> String {
+    let plain = file.to_bytes().all(|b| (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'/' or b == b'.' or b == b'_' or b == b'-' or b == b'+' or b == b':' or b == b'\\')
+    return if plain and not file.is_empty() { file.copy() } else { "\"{file}\"" }
+}
+
+// Bundles from before in the folder that have one of `plugins` too. The server loads no plugin that's in two.
+fn left_there(folder: String, made: List<String>, plugins: List<String>) -> List<String> ! Error {
+    var names = try list(folder)
+    names.sort()
+    var out: List<String> = []
+    for name in names {
+        if not name.ends_with(".calcite") or made.contains(name) {
+            continue
+        }
+        let file = path.join(folder, name)
+        let ok(there) = plugins_in(file) else continue
+        let twice = plugins.filter(|p| there.any(|t| plugin_id(t) == plugin_id(p.replace(" ", "_"))))
+        if not twice.is_empty() {
+            out.push("{file} is from before and has {listed(twice)} too. Delete it: the server loads no plugin that's in two bundles")
+        }
+    }
+    return out
 }
 
 // What depends on something that's only worked out as the plugin runs: first in its own code, and then in
@@ -645,9 +913,9 @@ fn tell_nowhere(nowhere: SortedMap<String, String>) {
     }
 }
 
-// The plugins it can use that aren't in the bundle.
-fn tell_absent(g: Group, p: PluginJar) {
-    let names = g.absent(p.info)
+// The plugins it can use that aren't in the bundle, and in none that's made with it.
+fn tell_absent(g: Group, p: PluginJar, beside: Beside) {
+    let names = g.absent(p.info).filter(|n| not beside.there.any(|t| t.0 == n))
     if not names.is_empty() {
         say("  {if g.all.len() == 1 { String("it") } else { p.info.name.copy() }} can use {names.join(", ")}, if {if names.len() == 1 { "that's" } else { "they're" }} converted with it into one bundle")
     }
@@ -656,7 +924,7 @@ fn tell_absent(g: Group, p: PluginJar) {
 // What the bundle is built from, for a look at it or a build by hand.
 fn write_sdk(jars: List<String>, out: String) ! Error {
     let r = try ready(try open_jars(jars, tell_nothing))
-    let as_plugin = try plan_of(r, path.file_stem(out) ?? "plugins")
+    let as_plugin = try plan_of(r, path.file_stem(out) ?? "plugins", Beside {})
     let p = try convert(r)
     let notices = try notices_of(p)
     let (files, methods) = try for_a_server(r, p, as_plugin.folders)
@@ -784,14 +1052,14 @@ fn inspect(files: List<String>) ! Error {
         say("as one bundle, they load in this order: {r.group.title()}")
     }
     for (n, one) in r.group.all.enumerate() {
-        tell_absent(r.group, one)
+        tell_absent(r.group, one, Beside {})
         tell_differences(one, r.notes[n], alone)
     }
     if let why = r.group.short_of() {
         say("  {why}")
     }
     // Both can stop it later on.
-    _ = try plan_of(r, "plugins")
+    _ = try plan_of(r, "plugins", Beside {})
     for one in r.group.all {
         _ = try one.jar.kept_files()
     }

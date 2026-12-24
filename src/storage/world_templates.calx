@@ -1,12 +1,12 @@
 module storage.world_templates
 
-import nbt.tag.{Tag}
+import nbt.tag.{Accounter, Tag}
 import std.bytes.{hex}
-import std.fs.{Kind, copy, kind, list, make_dir, open, remove_dir_all, rename_synced, walk, write}
+import std.fs.{Kind, copy, kind, list, make_dir, open, read_text, remove_dir_all, remove_file, rename_synced, walk, write, write_text}
 import std.hash.{sha256}
 import std.path.{join, parent_dir}
 import storage.pin.{pin_read}
-import storage.world.{write_compressed}
+import storage.world.{read_compressed, write_compressed}
 
 pub fn template_name(name: String) -> bool {
     if name.is_empty() or name.len() > 64 { return false }
@@ -136,9 +136,19 @@ fn recover(target: String, backup: String) ! String {
     }
     match kind(target.copy()) {
         ok(none) => try publish(backup, target),
-        ok(some(Kind.Dir)) => try clear_stage(backup),
+        ok(some(Kind.Dir)) => {
+            // One made since, as the folder a world inside it needs, isn't what the backup is of.
+            if not is_managed(target.copy()) { fail "{target} isn't the world whose older files are in {backup}" }
+            try clear_stage(backup)
+        },
         _ => fail "{target} is not a directory",
     }
+}
+
+// What's left of a deleted world. The folder set aside goes last, as it's how `recover_world`
+// knows that the snapshot is to go too.
+fn clear_deleted(root: String, name: String) ! String {
+    for slot in ["snapshot-previous", "snapshot", "deleted"] { try clear_stage(backup_for(root.copy(), name.copy(), slot)) }
 }
 
 pub fn recover_world(root: String, name: String, target: String) ! String {
@@ -149,12 +159,7 @@ pub fn recover_world(root: String, name: String, target: String) ! String {
         _ => fail "{work} is not a directory",
     }
     try clear_stage(join(work, "copy"))
-    let deleted = backup_for(root.copy(), name.copy(), "deleted")
-    if let ok(some(Kind.Dir)) = kind(deleted.copy()) {
-        try clear_stage(backup_for(root.copy(), name.copy(), "snapshot-previous"))
-        try clear_stage(backup_for(root.copy(), name.copy(), "snapshot"))
-        try clear_stage(deleted)
-    }
+    if let ok(some(Kind.Dir)) = kind(backup_for(root.copy(), name.copy(), "deleted")) { try clear_deleted(root.copy(), name.copy()) }
     try recover(target, backup_for(root, name, "previous"))
 }
 
@@ -194,6 +199,104 @@ pub fn is_managed(folder: String) -> bool {
     }
 }
 
+// Where `dimensions/` keeps the world `name`, or none for a name that isn't a folder of its own there.
+fn world_folder(root: String, name: String) -> String? {
+    let parts = name.replace(":", "/").split("/")
+    if parts.len() < 2 { return none }
+    var folder = join(root, "dimensions")
+    for part in parts {
+        if part.is_empty() or part == "." or part == ".." or part.contains("\\") { return none }
+        // Nothing's reached through a link, or within another world.
+        let ok(some(Kind.Dir)) = kind(folder.copy()) else return none
+        let ok(none) = kind(join(folder.copy(), "calcite-world.dat")) else return none
+        folder = join(folder, part.copy())
+    }
+    return some(folder)
+}
+
+/// Whether the settings `calcite-world.dat` has are of a world that's deleted when it closes.
+pub fn is_temporary(settings: Tag) -> bool {
+    let Tag.Compound(fields) = settings else return false
+    let Tag.Byte(given) = fields.find(String("temporary")) else return false
+    return given != 0
+}
+
+/// Notes that the world `name`, which is about to be made, is deleted when it closes, for the next
+/// start to delete it where a crash comes first (CAL-2839). The note stays till then, as the rescue
+/// journal can bring back some of a world that's deleted already.
+pub fn mark_temporary(root: String, name: String) ! String {
+    let work = join(root.copy(), ".calcite-world-ops")
+    try directory(work)
+    let mark = backup_for(root, name.copy(), "temporary")
+    match kind(mark.copy()) {
+        ok(some(Kind.File)) => return,
+        ok(none) => {},
+        _ => fail "{mark} is not a regular file",
+    }
+    let new = "{mark}{NEW}"
+    if let err(e) = write_text(new.copy(), name) { fail "{new}: {e}" }
+    let file = match open(new.copy()) { ok(f) => f, err(e) => fail "{new}: {e}" }
+    if let err(e) = file.sync() { fail "{new}: {e}" }
+    if let err(e) = file.close() { fail "{new}: {e}" }
+    try publish(new, mark)
+}
+
+/// Deletes the world `name`, which is closed, or what's left of it. One that isn't a temporary world
+/// stays, and is an error.
+pub fn delete_temporary(root: String, name: String) ! String {
+    let folder = world_folder(root.copy(), name.copy()) else return
+    try recover_world(root.copy(), name.copy(), folder.copy())
+    match kind(folder.copy()) {
+        ok(none) => return,
+        ok(some(Kind.Dir)) => {},
+        _ => fail "{folder} is not a directory",
+    }
+    let meta = join(folder.copy(), "calcite-world.dat")
+    match kind(meta.copy()) {
+        ok(some(Kind.File)) => {
+            var limit = Accounter.new(65536, 16)
+            let settings = try read_compressed(meta, mut limit)
+            if not is_temporary(Tag.Compound(settings)) { fail "{folder} has a world that stays" }
+        },
+        // What the journal brought back of one that was deleted already.
+        ok(none) => {},
+        _ => fail "{meta} is not a regular file",
+    }
+    let names = match list(folder.copy()) { ok(v) => v, err(e) => fail "{folder}: {e}" }
+    for part in names {
+        if part == "calcite-world.dat" or part == MANAGED_MARKER { continue }
+        if part != "region" and part != "entities" and part != "poi" and part != "data" { fail "unexpected file or a nested world in {folder}: {part}" }
+    }
+    try directory(join(root.copy(), ".calcite-world-ops"))
+    let deleted = backup_for(root, name, "deleted")
+    try publish(folder, deleted.copy())
+    try clear_stage(deleted)
+}
+
+/// Deletes what's left of the worlds that `mark_temporary` noted, as a start does before any world
+/// opens and after the rescue journal gave back what it had. Returns what went wrong.
+pub fn clear_temporary(root: String) -> List<String> {
+    var wrong = List<String>()
+    let work = join(root.copy(), ".calcite-world-ops")
+    let ok(some(Kind.Dir)) = kind(work.copy()) else return wrong
+    let ok(names) = list(work.copy()) else return wrong
+    for file in names {
+        if not file.ends_with("-temporary") { continue }
+        let mark = join(work.copy(), file)
+        let ok(some(Kind.File)) = kind(mark.copy()) else continue
+        let name = match read_text(mark.copy()) {
+            ok(text) => text ?? String(),
+            err(e) => {
+                wrong.push("{mark}: {e}")
+                continue
+            },
+        }
+        if let err(why) = delete_temporary(root.copy(), name) { wrong.push(why) }
+        if let err(e) = remove_file(mark.copy()) { wrong.push("{mark}: {e}") }
+    }
+    return wrong
+}
+
 fn copy_world(from: String, to: String, pause: own Receiver<bool>?) ! String {
     var gate = pause
     try directory(to.copy())
@@ -218,10 +321,13 @@ fn replace_world(stage: String, target: String, backup: String) ! String {
         try recover(target, backup)
         fail why
     }
-    try clear_stage(backup)
+    // It's done, so what's left of the one before is only in the way: it goes as the name's used next.
+    if let err(_) = clear_stage(backup) {}
 }
 
-pub fn lifecycle(root: String, namespace: String, path: String, op: u8, gate: own Receiver<bool>?) ! String {
+/// The folder of the world `namespace:path`, ready for the operation `op`, with one a crash cut short
+/// put right first; or why it can't be done, with nothing of the world changed.
+pub fn ready(root: String, namespace: String, path: String, op: u8) -> String ! String {
     var target = root.copy()
     let parts = "dimensions/{namespace}/{path}".split("/")
     for i in 0..parts.len() {
@@ -234,25 +340,29 @@ pub fn lifecycle(root: String, namespace: String, path: String, op: u8, gate: ow
     let name = "{namespace}:{path}"
     try recover_world(root.copy(), name.copy(), target.copy())
     try check_managed(target.copy())
-    let work = join(root.copy(), ".calcite-world-ops")
-    try directory(work.copy())
+    try directory(join(root.copy(), ".calcite-world-ops"))
     let snapshot = backup_for(root.copy(), name.copy(), "snapshot")
-    let snapshot_backup = backup_for(root.copy(), name.copy(), "snapshot-previous")
-    try recover(snapshot.copy(), snapshot_backup.copy())
-    let stage = join(work.copy(), "copy")
+    try recover(snapshot.copy(), backup_for(root, name, "snapshot-previous"))
+    if op == ROLLBACK { try check_managed(snapshot) }
+    return target
+}
+
+pub fn lifecycle(root: String, namespace: String, path: String, op: u8, gate: own Receiver<bool>?) ! String {
+    let target = try ready(root.copy(), namespace.copy(), path.copy(), op)
+    let name = "{namespace}:{path}"
+    let snapshot = backup_for(root.copy(), name.copy(), "snapshot")
+    let stage = join(root.copy(), ".calcite-world-ops/copy")
     if op == DELETE {
-        let deleted = backup_for(root, name, "deleted")
-        try publish(target, deleted.copy())
-        try clear_stage(snapshot)
-        try clear_stage(deleted)
+        try publish(target, backup_for(root.copy(), name.copy(), "deleted"))
+        // It's gone from here on. What can't be removed yet goes as the name's used next.
+        if let err(_) = clear_deleted(root, name) {}
         return
     }
     if op == SNAPSHOT {
         try copy_world(target, stage.copy(), gate)
-        try replace_world(stage, snapshot, snapshot_backup)
+        try replace_world(stage, snapshot, backup_for(root, name, "snapshot-previous"))
     } else {
         assert(op == ROLLBACK)
-        try check_managed(snapshot.copy())
         try copy_world(snapshot, stage.copy(), gate)
         try replace_world(stage, target, backup_for(root, name, "previous"))
     }

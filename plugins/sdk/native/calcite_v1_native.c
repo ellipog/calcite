@@ -4168,6 +4168,14 @@ int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t ki
     return t->data_upgrade(t->host, ctx, kind_ptr, kind_len, data_ptr, data_len, version, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 626u || (size_t)t->struct_size < offsetof(CalciteHostV1, chunks_load) + sizeof(t->chunks_load) || t->chunks_load == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->chunks_load(t->host, ctx, world, chunks_ptr, chunks_len, out);
+}
+
 int32_t calcite_v1_argument_look(uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap) {
     const CalciteHostV1* t = calcite_v1_table;
     if (t == NULL || t->fn_count <= 640u || (size_t)t->struct_size < offsetof(CalciteHostV1, argument_look) + sizeof(t->argument_look) || t->argument_look == NULL) {
@@ -4206,6 +4214,30 @@ int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* o
         return CALCITE_V1_STATUS_UNSUPPORTED;
     }
     return t->connection_mods(t->host, ctx, connection, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_permission_answers(uint64_t ctx, uint32_t on) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 650u || (size_t)t->struct_size < offsetof(CalciteHostV1, permission_answers) + sizeof(t->permission_answers) || t->permission_answers == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->permission_answers(t->host, ctx, on);
+}
+
+int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 651u || (size_t)t->struct_size < offsetof(CalciteHostV1, console_send) + sizeof(t->console_send) || t->console_send == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->console_send(t->host, ctx, message_ptr, message_len);
+}
+
+int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 652u || (size_t)t->struct_size < offsetof(CalciteHostV1, permission_nodes) + sizeof(t->permission_nodes) || t->permission_nodes == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->permission_nodes(t->host, ctx, seen, out_ptr, out_cap);
 }
 
 int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out) {
