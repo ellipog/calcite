@@ -1,0 +1,250 @@
+module jrt.raids
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bodies.{tag_uuid}
+import jrt.boss_bars.{game_bar}
+import jrt.classes.{CRAFT_RAID, ILLEGAL_ARGUMENT_EXCEPTION, RAID_STATUS}
+import jrt.data.{Data}
+import jrt.enums_bukkit.{known}
+import jrt.game.{need}
+import jrt.stack.{Stack}
+import jrt.locations.{block_spot, new_location}
+import jrt.persistence.{new_container}
+import jrt.players.{entity_ref}
+import jrt.sets.{fixed_set}
+import jrt.vm.{Vm}
+import jrt.world_state.{change, says}
+import jrt.worlds.{new_uuid}
+import std.nbt.{Tag}
+
+// Raids on villages. A plugin's object for one has its number and what the server last said of it, which is
+// all there is once the raid is over and gone.
+
+const AT: usize = 0
+const CONTAINER: usize = 1
+const BAR: usize = 2
+const NUMBER: usize = 0
+
+/// The highest level of bad omen a raid can have.
+const MOST_OMEN: i32 = 5
+
+// What the server says of the raids in a world.
+fn told(vm: mut Vm, world: Ref) -> List<LinkedMap<String, Tag>> ! Thrown {
+    let List(all) = try says(mut vm, world, "raids", "raids") else return []
+    var out: List<LinkedMap<String, Tag>> = []
+    for one in all {
+        if let Compound(fields) = one {
+            out.push(fields.copy())
+        }
+    }
+    return out
+}
+
+fn part(fields: LinkedMap<String, Tag>, name: str) -> Tag {
+    return if let v = fields.find(name) { v.copy() } else { Tag.End }
+}
+
+fn whole(fields: LinkedMap<String, Tag>, name: str) -> i64 {
+    return if let v = fields.find(name) { v.as_int() ?? 0 } else { 0 }
+}
+
+/// A raid as the server has just told of it.
+pub fn raid_ref(vm: mut Vm, world: Ref, fields: own LinkedMap<String, Tag>) -> Ref {
+    let number = i32.wrap(whole(fields, "raid"))
+    let o = vm.new_with(CRAFT_RAID, Data.Item(Box(Stack { parts: fields })))
+    vm.put_r(o, AT, world)
+    vm.put_i(o, NUMBER, number)
+    return o
+}
+
+//@ org/bukkit/World.getRaids()Ljava/util/List;
+pub fn raids_in(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    for fields in try told(mut vm, this) {
+        out.push(raid_ref(mut vm, this, fields.copy()))
+    }
+    return vm.new_list(out)
+}
+
+/// Null for a number no raid there has.
+//@ org/bukkit/World.getRaid(I)Lorg/bukkit/Raid;
+pub fn raid_with(vm: mut Vm, this: Ref, number: i32) -> Ref ! Thrown {
+    for fields in try told(mut vm, this) {
+        if whole(fields, "raid") == i64(number) {
+            return raid_ref(mut vm, this, fields.copy())
+        }
+    }
+    return NULL
+}
+
+//@ org/bukkit/World.locateNearestRaid(Lorg/bukkit/Location;I)Lorg/bukkit/Raid;
+pub fn nearest_raid(vm: mut Vm, this: Ref, from: Ref, radius: i32) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, from, "Location cannot be null")
+    if radius < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Radius value ({radius}) cannot be negative")
+    }
+    let (x, y, z) = try block_spot(vm, from)
+    var nearest = i64(radius) * i64(radius)
+    var best = NULL
+    for fields in try told(mut vm, this) {
+        let IntArray(at) = part(fields, "pos") else continue
+        if at.len() != 3 {
+            continue
+        }
+        let (dx, dy, dz) = (i64(at[0] - x), i64(at[1] - y), i64(at[2] - z))
+        let far = dx * dx + dy * dy + dz * dz
+        if far < nearest {
+            nearest = far
+            best = raid_ref(mut vm, this, fields.copy())
+        }
+    }
+    return best
+}
+
+// One of a raid's facts, as it is now or as it last was.
+fn fact(vm: mut Vm, this: Ref, name: str) -> Tag ! Thrown {
+    let world = try vm.get_r(this, AT)
+    let number = i64(vm.peek_i(this, NUMBER))
+    for fields in try told(mut vm, world) {
+        if whole(fields, "raid") == number {
+            return part(fields, name)
+        }
+    }
+    if let Item(held) = vm.objects[this.page()].value[this.slot()].data {
+        return part(held.value.parts, name)
+    }
+    return Tag.End
+}
+
+fn number_of(vm: mut Vm, this: Ref, name: str) -> i64 ! Thrown {
+    return (try fact(mut vm, this, name)).as_int() ?? 0
+}
+
+//@ org/bukkit/Raid.getId()I
+pub fn get_id(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, NUMBER)
+}
+
+//@ org/bukkit/Raid.isStarted()Z
+pub fn is_started(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return try number_of(mut vm, this, "started") != 0
+}
+
+//@ org/bukkit/Raid.getActiveTicks()J
+pub fn active_ticks(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    return try number_of(mut vm, this, "ticks")
+}
+
+//@ org/bukkit/Raid.getBadOmenLevel()I = omen
+//@ org/bukkit/Raid.getSpawnedGroups()I = spawned
+//@ org/bukkit/Raid.getTotalWaves()I = waves
+pub fn count(vm: mut Vm, what: str, this: Ref) -> i32 ! Thrown {
+    return i32.wrap(try number_of(mut vm, this, what))
+}
+
+/// The waves, with the one more that comes from a worse omen.
+//@ org/bukkit/Raid.getTotalGroups()I
+pub fn total_groups(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let more = try count(mut vm, "omen", this) > 1
+    return try count(mut vm, "waves", this) + (if more { 1 } else { 0 })
+}
+
+fn set(vm: mut Vm, this: Ref, what: str, to: i32) ! Thrown {
+    let world = try vm.get_r(this, AT)
+    let number = vm.peek_i(this, NUMBER)
+    _ = try change(mut vm, world, "raid", [("raid", Tag.Int(number)), (what, Tag.Int(to))])
+}
+
+//@ org/bukkit/Raid.setBadOmenLevel(I)V
+pub fn set_omen(vm: mut Vm, this: Ref, level: i32) ! Thrown {
+    try vm.not_null(this)
+    if level < 0 or level > MOST_OMEN {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Bad Omen level must be between 0 and {MOST_OMEN}")
+    }
+    try set(mut vm, this, "omen", level)
+}
+
+//@ org/bukkit/Raid.setTotalWaves(I)V
+pub fn set_waves(vm: mut Vm, this: Ref, waves: i32) ! Thrown {
+    try set(mut vm, this, "waves", waves)
+}
+
+//@ org/bukkit/Raid.getLocation()Lorg/bukkit/Location;
+pub fn get_location(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let world = try vm.get_r(this, AT)
+    var at = (0.0, 0.0, 0.0)
+    if let IntArray(n) = try fact(mut vm, this, "pos") {
+        if n.len() == 3 {
+            at = (f64(n[0]), f64(n[1]), f64(n[2]))
+        }
+    }
+    return new_location(mut vm, world, at, 0.0, 0.0)
+}
+
+//@ org/bukkit/Raid.getStatus()Lorg/bukkit/Raid$RaidStatus;
+pub fn get_status(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = match (try fact(mut vm, this, "status")).as_str() ?? "" {
+        "ongoing" => "ONGOING",
+        "victory" => "VICTORY",
+        "loss" => "LOSS",
+        _ => "STOPPED",
+    }
+    return known(mut vm, RAID_STATUS, name)
+}
+
+/// The health of all raiders that are still there.
+//@ org/bukkit/Raid.getTotalHealth()F
+pub fn total_health(vm: mut Vm, this: Ref) -> f32 ! Thrown {
+    return f32.nearest((try fact(mut vm, this, "health")).as_float() ?? 0.0)
+}
+
+/// The UUIDs of those who fought off the raid.
+//@ org/bukkit/Raid.getHeroes()Ljava/util/Set;
+pub fn get_heroes(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    if let List(all) = try fact(mut vm, this, "heroes") {
+        for one in all {
+            if let who = tag_uuid(one) {
+                out.push(new_uuid(mut vm, who))
+            }
+        }
+    }
+    return try fixed_set(mut vm, out, true)
+}
+
+//@ org/bukkit/Raid.getRaiders()Ljava/util/List;
+pub fn get_raiders(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    if let LongArray(all) = try fact(mut vm, this, "raiders") {
+        for raw in all {
+            if let who = vm.host.uuid_of_entity(u64.wrap(raw)) {
+                out.push(entity_ref(mut vm, who))
+            }
+        }
+    }
+    return vm.new_list(out)
+}
+
+/// The plugin's own values, which are gone with the object.
+//@ org/bukkit/Raid.getPersistentDataContainer()Lorg/bukkit/persistence/PersistentDataContainer;
+pub fn get_container(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var held = try vm.get_r(this, CONTAINER)
+    if held == NULL {
+        held = new_container(mut vm, LinkedMap())
+        vm.put_r(this, CONTAINER, held)
+    }
+    return held
+}
+
+/// One like the raid's. The raid's own bar is the server's, so what's changed here only shows to those the
+/// plugin adds.
+//@ org/bukkit/Raid.getBossBar()Lorg/bukkit/boss/BossBar;
+pub fn get_bar(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var held = try vm.get_r(this, BAR)
+    if held == NULL {
+        held = game_bar(mut vm, "event.minecraft.raid", "RED", "SEGMENTED_10", 0)
+        vm.put_r(this, BAR, held)
+    }
+    return held
+}

@@ -3,9 +3,14 @@
 /// the statements. SQLite puts what's written meanwhile in the copy too, so a copy is whole, and has
 /// all that was written before it was asked for. Read as a file, a database could be caught half
 /// written, and closing the file would drop the locks SQLite holds on it on Linux and macOS.
+///
+/// A plugin may also have databases of its own making open in its data folder, by any name, through
+/// `plugin.sql_engine` (CAL-2839). Those are copied through the connections that have them open too,
+/// on their own threads (`EngineCopier`).
 module plugin.db_copy
 
 import plugin.local_sql.{Database}
+import plugin.sql_engine.{CopyPace, CopyTurn, Engine, SQLITE_DONE}
 import std.fs.{FsError, Kind, copy as copy_file, kind, remove_file, rename, set_mode}
 import std.net.waker.{Waker}
 import std.sqlite.{Backup, SqliteError}
@@ -33,6 +38,11 @@ const MOST_HOLDS: u64 = 5
 // A try at a database that another program has locked can take long, 30 ms each on Windows. The next one
 // waits for this many times as long, so the plugins' statements have most of the time.
 const REST_TIMES: u64 = 4
+// How long a connection's own thread copies at a time, while the server's thread does something else. A tick
+// that needs the connection sooner gets it after `PAGES`. A copy starts over where the plugin writes through
+// another connection, and as that's in ticks, more often than above before the rest goes in one go.
+const ENGINE_TURN_NS: u64 = 40000000
+const ENGINE_RESTARTS: usize = 20
 
 /// How a copy ended.
 pub enum CopyEnd {
@@ -44,15 +54,25 @@ pub enum CopyEnd {
     /// The server stops, so the copy was given up.
     Stopping
     Failed(String)
+    /// The files that `Wanted.Opened` asks for.
+    Opened(List<String>)
 }
 
-/// Asks for a copy of a plugin's database.
+/// What a backup asks of the server that may have the plugins' databases open. A database is named by its
+/// path in the folder the plugins' folders are in, with `/` between the names.
+pub enum Wanted {
+    /// A copy of this database, in this new file.
+    Copy(String, String)
+    /// Which databases plugins have open in their data folders. That's asked before and, with `true`,
+    /// after the backup reads what nobody has open. The second time they're those that were opened in between.
+    Opened(bool)
+}
+
+/// Asks for a copy of a plugin's database, or which ones there are.
 pub struct CopyAsk {
-    /// The folder the plugins' folders are in, and the plugin's in it.
+    /// The folder the plugins' folders are in.
     pub plugins: String
-    pub plugin: String
-    /// The new file the copy goes in.
-    pub to: String
+    pub what: Wanted
     pub back: Sender<CopyEnd>
 }
 
@@ -70,6 +90,25 @@ impl CopyAsks {
     }
 }
 
+// When the last try at a database found it locked, and how long after that it isn't tried again.
+struct Rest {
+    tried: Instant? = none
+    ns: u64 = 0
+}
+
+impl Rest {
+    fn goes_on(self) -> bool {
+        let at = self.tried else return false
+        return unsafe { Instant.now() }.nanos_since(at) < self.ns
+    }
+
+    // Notes that a try that took `ns` found it locked.
+    fn begin(mut self, ns: u64) {
+        self.tried = some(unsafe { Instant.now() })
+        self.ns = ns * REST_TIMES
+    }
+}
+
 struct Copying {
     file: String
     to: String
@@ -81,16 +120,7 @@ struct Copying {
     restarts: usize = 0
     held: Instant? = none
     holds: u64 = 0
-    // When the last try found it locked, and how long after that it isn't tried again.
-    tried: Instant? = none
-    rest: u64 = 0
-}
-
-impl Copying {
-    fn rests(self) -> bool {
-        let at = self.tried else return false
-        return unsafe { Instant.now() }.nanos_since(at) < self.rest
-    }
+    rest: Rest = Rest {}
 }
 
 enum Turn {
@@ -118,7 +148,7 @@ impl Copier {
     /// where it can't until something else is done with the database.
     pub fn turn(mut self, dbs: mut Map<String, Database>) -> bool {
         if self.work.is_empty() { return true }
-        if self.work[0].rests() { return false }
+        if self.work[0].rest.goes_on() { return false }
         var c = self.work.remove(0)
         match go_on(mut c, mut dbs) {
             Turn.More => self.work.insert(0, c),
@@ -162,6 +192,96 @@ impl Copier {
             left.back.send(CopyEnd.Stopping)
         }
     }
+}
+
+// It has no `Copying`, as the services it's among are copied, which a `Backup` can't be.
+struct ByEngine {
+    ask: CopyAsk
+    file: String
+    to: String
+    held: Instant? = none
+    rest: Rest = Rest {}
+    // The engine it goes through, and whether that's to let go of it.
+    through: Engine? = none
+    leaves: bool = false
+}
+
+/// The copies of databases that plugins have open in engines of their own, the first of them under way.
+pub struct EngineCopier {
+    work: List<ByEngine> = List<ByEngine>()
+}
+
+impl EngineCopier {
+    pub fn idle(self) -> bool { return self.work.is_empty() }
+
+    /// Has the database at `file`, which is open in an engine, copied to `to` as `ask` says.
+    pub fn add(mut self, file: String, to: String, ask: own CopyAsk) {
+        self.work.push(ByEngine { ask: ask, file: file.copy(), to: to.copy() })
+    }
+
+    /// Looks after the first copy. It gives what none of `engines` can do any more: their databases aren't
+    /// open there now, or a transaction or the plugin's calls were in the way for too long. A connection
+    /// of its own can read what was there before a transaction.
+    pub fn turn(mut self, engines: List<Engine>) -> CopyAsk? {
+        if self.work.is_empty() or self.work[0].rest.goes_on() { return none }
+        var w = self.work.remove(0)
+        match by_engine(mut w, engines) {
+            some(Turn.More) | some(Turn.Held) => self.work.insert(0, w),
+            some(Turn.End(end)) => w.ask.back.send(end),
+            none => return some(w.ask),
+        }
+        return none
+    }
+
+    /// Gives up the copies that aren't done, as the server stops.
+    pub fn stop(mut self) {
+        while let w = self.work.pop() {
+            var back = w.ask.back
+            back.send(CopyEnd.Stopping)
+        }
+    }
+}
+
+// Looks after a copy for a turn. None where it takes a connection of its own.
+fn by_engine(w: mut ByEngine, engines: List<Engine>) -> Turn? {
+    if let e = w.through {
+        if w.leaves { return if e.copy_off() { none } else { some(Turn.More) } }
+    }
+    let pace = CopyPace { turn_ns: ENGINE_TURN_NS, pages: PAGES, most_restarts: ENGINE_RESTARTS }
+    // An old version of a plugin and the new one may both have it open.
+    for e in if let one = w.through { [one.copy()].to_list() } else { engines.copy() } {
+        match e.copy_on(w.file, w.to, pace) {
+            CopyTurn.NotOpen => continue,
+            CopyTurn.UnderWay(went) => {
+                w.through = some(e.copy())
+                if went { w.held = none }
+                return some(Turn.More)
+            },
+            CopyTurn.Waits => {
+                w.through = some(e.copy())
+                return some(waits(mut w))
+            },
+            CopyTurn.Stopped(c) => match c.code & 0xff {
+                5 | 6 => {
+                    w.rest.begin(c.took)
+                    return some(waits(mut w))
+                },
+                8 | 11 | 14 | 26 => return none,
+                _ => return some(Turn.End(if c.code == SQLITE_DONE { CopyEnd.Made } else { CopyEnd.Failed(c.words.copy()) })),
+            },
+        }
+    }
+    return none
+}
+
+fn waits(w: mut ByEngine) -> Turn {
+    let now = unsafe { Instant.now() }
+    if let since = w.held {
+        w.leaves = now.nanos_since(since) >= HELD_NS
+    } else {
+        w.held = some(now)
+    }
+    return Turn.Held
 }
 
 // Lets go of the copy under way, and closes the file it's in.
@@ -219,9 +339,7 @@ fn steps(c: mut Copying) -> Turn? {
             ok(false) => return some(Turn.End(CopyEnd.Made)),
             err(e) => match e.code & 0xff {
                 5 | 6 => {
-                    let now = unsafe { Instant.now() }
-                    c.tried = some(now)
-                    c.rest = now.nanos_since(last) * REST_TIMES
+                    c.rest.begin(unsafe { Instant.now() }.nanos_since(last))
                     return some(held(mut c))
                 },
                 8 | 11 | 14 | 26 => return none,

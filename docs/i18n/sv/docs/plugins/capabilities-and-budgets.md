@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 Som standard (`require-trusted-plugins=false`) beviljas varje känd behörighet som listas i `plugin.toml` om den inte står under `deny` i `plugins/capabilities.toml`. När en plugin automatiskt får utökade behörigheter (utöver de 9 grundläggande och inte redan beviljade av operatören) loggar Calcite dem vid start.
 
-Sätt `require-trusted-plugins=true` i `calcite.properties` för strikt läge. I strikt läge beviljas 9 av de 31 behörigheterna på begäran, och de övriga 22 kräver att operatören beviljar dem i `plugins/capabilities.toml`, där `deny` återkallar en behörighet:
+Sätt `require-trusted-plugins=true` i `calcite.properties` för strikt läge. I strikt läge beviljas 9 av de 32 behörigheterna på begäran, och de övriga 23 kräver att operatören beviljar dem i `plugins/capabilities.toml`, där `deny` återkallar en behörighet:
 
 ```toml
 [plugins.notes]
@@ -28,9 +28,23 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-I strikt läge får en plugin vars id står i `trusted-plugins` varje behörighet den ber om utom `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` och `protect_mining`, som fortfarande kräver uttryckliga tilldelningar. Behörighetstilldelningar är ingen sandlåda för native kod. [Referensen](api/README.md#capabilities) listar vilka behörigheter som beviljas på begäran.
+I strikt läge får en plugin vars id står i `trusted-plugins` varje behörighet den ber om utom `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` och `protect_mining`, som fortfarande kräver uttryckliga tilldelningar. Behörighetstilldelningar är ingen sandlåda för native kod. [Referensen](api/README.md#capabilities) listar vilka behörigheter som beviljas på begäran.
 
 En plugin som ber om en behörighet den inte får laddas ändå. Konsolen namnger vad den inte fick, `has_capability` returnerar false för den, och varje funktion som behöver den returnerar `missing_capability`. En [omladdning](reloading.md) vars nya version skulle få andra behörigheter nekas, så ändringen kräver en omstart.
+
+### Vilka portar en plugin får öppna {#which-ports-a-plugin-may-open}
+
+En plugin med `tcp_listen` kan öppna TCP-portar från 1024 och uppåt, för en egen webbsida eller ett eget API. Konsolen namnger varje port den öppnar, på vilken adress, och om andra maskiner kan nå den. Med `listen` i `plugins/capabilities.toml` får pluginen bara öppna de portar du anger:
+
+```toml
+[plugins.map]
+grant = ["tcp_listen"]
+listen = ["127.0.0.1:8100"]
+```
+
+Varje post är en adress och en port. `127.0.0.1:8100` låter bara program på samma maskin ansluta. `*:8100` öppnar porten på alla adresser, och då kan andra maskiner nå den om inte en brandvägg stoppar dem. `listen = []` tillåter ingen port alls. En port under 1024 måste alltid stå i listan.
+
+`listen` ger inte själva behörigheten: med `require-trusted-plugins=true` behöver pluginen också `tcp_listen` under `grant`. När en plugin ber om en port den inte får öppna misslyckas anropet med `denied`, och konsolen säger vad du lägger till för att tillåta den.
 
 ## Budgetar {#budgets}
 

@@ -3455,6 +3455,237 @@ En klient skickade det spelaren skrev i redigeraren för en skylt. Den utlöses 
 | `front` | `bool` | nej | Om det är skyltens framsida. |
 | `lines` | `nbt` | nej | `lines`, de fyra raderna uppifrån, var och en en textkomponent som NBT. |
 
+## block_shear
+
+En spelare är på väg att använda sax på ett block: för att snida en pumpa, ta vaxkakor ur en bikupa eller hindra en växt från att växa.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 280 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `pos` | `block_pos` | nej | Blocket. |
+| `item` | `item` | nej | Saxen. |
+| `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som håller den. |
+| `items` | `list:item` | ja | Det som faller. |
+
+## structure_locate
+
+Servern är på väg att leta efter den närmaste strukturen, åt ett kommando, en delfin eller ett enderöga. Att avbryta hittar inget.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 281 | 1.21 | global | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `from` | `block_pos` | nej | Varifrån den letar. |
+| `structures` | `list:str` | ja | Strukturerna den letar efter, som en lista av ID:n. |
+| `radius` | `i32` | ja | Hur långt ut den letar, i celler av strukturernas placering, var och en så bred som deras `spacing`. Ett kommando går vidare förbi den om den inte ändras. |
+| `found` | `nbt` | ja | Ett svar som tas utan att leta: `structure`, och `pos` som tre heltal. Valfritt. |
+
+## difficulty_change
+
+Svårighetsgraden ändrades. Den kommer för varje värld.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 282 | 1.21 | global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `difficulty` | `i32` | nej | Svårighetsgraden: 0 fredlig, 1 lätt, 2 normal, 3 svår. |
+| `reason` | `str` | nej | `command`, `player` för en operatörs egen meny, eller `plugin`. |
+| `actor` | `nbt` | nej | Den som ändrade den, som en compound med `uuid` i fyra heltal. Valfritt. |
+
+## beacon_change
+
+En spelare är på väg att betala en fyr för effekterna den ger. Att avbryta lämnar fyren och betalningen som de är.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 283 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `pos` | `block_pos` | nej | Fyren. |
+| `primary` | `str` | ja | Den första effekten, till exempel `minecraft:speed`, eller tom för ingen. |
+| `secondary` | `str` | ja | Den andra effekten, eller tom för ingen. |
+| `consume` | `bool` | ja | Om betalningen förbrukas. |
+
+## raid_change
+
+En räd är på väg att börja eller bli värre, skickade en våg eller tog slut. Att avbryta gör bara något för det första, och spelaren blir av med rädomenet.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 284 | 1.21 | global | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `what` | `str` | nej | `trigger` för en spelares rädomen, `wave`, `finish` för en som är vunnen eller förlorad, eller `stop` för en som är över och försvinner. |
+| `raid` | `nbt` | nej | Räden, så som `raids` i `world_look` har den. |
+| `reason` | `str` | nej | Varför den slutar: `peace`, `timeout`, `finished`, `unspawnable`, `not_in_village` eller `rule` för spelregeln. Tom för de andra. |
+| `actor` | `nbt` | nej | Spelaren med omenet, som en compound med `uuid` i fyra heltal. Valfritt. |
+| `raiders` | [`list:handle:entity`](README.md#handles) | nej | Rädens angripare i vågen. Valfritt. |
+| `leader` | [`handle:entity`](README.md#handles) | nej | Vilken av dem som bär fanan. Valfritt. |
+| `winners` | `nbt` | nej | Spelarna som vann den, som en lista av UUID:n, vart och ett i fyra heltal. Tom för en förlorad räd. Valfritt. |
+
+## border_change
+
+Ett kommando eller en plugin är på väg att ändra en världs gräns, eller så har gränsen vuxit eller krympt klart. Att avbryta de två första lämnar den som den är.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 285 | 1.21 | global | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `what` | `str` | nej | `size`, `center`, eller `finish` när den är klar. |
+| `was` | `f64` | nej | Hur bred den är nu, eller var innan den flyttade sig. |
+| `size` | `f64` | ja | Hur bred den blir. Hålls mellan 1 och 59999968. |
+| `ticks` | `i64` | ja | Över hur många tick, eller 0 på en gång. |
+| `from` | `vec3` | nej | Dess mitt nu, med `y` satt till 0. |
+| `to` | `vec3` | ja | Mitten den får. |
+
+## beacon_effect
+
+En fyr är på väg att ge en spelare en effekt, som den gör var fjärde sekund.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 286 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Fyren. |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `effect` | `nbt` | ja | Effekten, så som en entitets sparade data har den: `id`, `amplifier`, `duration`, `ambient`, `show_particles` och `show_icon`. |
+| `primary` | `bool` | nej | Om det är fyrens första effekt och inte den andra. |
+
+## anvil_damage
+
+Ett städ är på väg att slitas av det en spelare gjorde på det. Att avbryta lämnar det som det är.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 287 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Städet. |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `was` | `u32` | nej | Blocktillstånds-ID:t vid körning som det har nu. |
+| `state` | `u32` | ja | Blocktillstånds-ID:t vid körning som det får. Luft där det går sönder. |
+
+## target_hit
+
+Något kastat eller skjutet träffade en måltavla, som är på väg att ge sin signal. Att avbryta håller den tyst.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 288 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Måltavlan. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Det som träffade den. |
+| `side` | [`enum:Face`](types.md#face) | nej | Sidan det träffade. |
+| `signal` | `i32` | ja | Hur stark signalen är, från 0 till 15. |
+
+## vault_change
+
+Ett valv är på väg att byta tillstånd eller visa ett annat föremål. Att avbryta lämnar det som det är.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 289 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Valvet. |
+| `what` | `str` | nej | `state` eller `display`. |
+| `was` | `str` | nej | Dess tillstånd nu, till exempel `inactive`. |
+| `state` | `str` | nej | Tillståndet det får. |
+| `item` | `item` | ja | Föremålet det är på väg att visa. Valfritt. |
+| `actor` | `nbt` | nej | Spelaren som satte in sin nyckel, som en compound med `uuid` i fyra heltal. Valfritt. |
+
+## block_loot
+
+Bytet som ett valv eller en prövningsspawner ger är draget och på väg att komma ut. Att avbryta lämnar inget av det.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 290 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Blocket. |
+| `table` | `str` | nej | Bytestabellen, till exempel `minecraft:chests/trial_chambers/reward`. |
+| `items` | `list:item` | ja | Det som kom av den. |
+| `actor` | `nbt` | nej | Spelaren som öppnade ett valv, som en compound med `uuid` i fyra heltal. Valfritt. |
+
+## block_hears
+
+En spelhändelse når en sculksensor, en sculkskrikare, en warden eller en allay som inte är upptagen med en annan. Den kommer innan det kollas om det finns en vägg emellan.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 291 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Sensorn eller skrikaren, eller blocket som ögonen på en warden eller en allay är i. |
+| `event` | `str` | nej | Spelhändelsen, till exempel `minecraft:step`. |
+| `hears` | `bool` | ja | Om den hör det. |
+| `actor` | `nbt` | nej | Den som orsakade det, som en compound med `uuid` i fyra heltal. Valfritt. |
+
+## lock_check
+
+En spelare är på väg att öppna ett block som kan ha lås, till exempel en kista, en ugn eller en fyr. Den kommer innan låset och föremålet de håller kollas, en gång för varje halva av en stor kista.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 292 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Behållaren. |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `item` | `item` | ja | Det som prövas som nyckel, där den har lås. Valfritt. |
+| `result` | `i32` | ja | Om den öppnas: 0 efter låset och nyckeln, 1 i vilket fall som helst, 2 inte alls. |
+| `message` | `text` | ja | Texten de får där den förblir stängd, eller ingen. Valfritt. |
+| `sound` | `str` | ja | Ljudet de hör då, eller tomt för inget. |
+
+## egg_form
+
+Drakägget är på väg att dyka upp, när den första draken dör.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 293 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Platsen. |
+| `was` | `u32` | nej | Blocktillstånds-ID:t vid körning som det har nu. |
+| `state` | `u32` | ja | Blocktillstånds-ID:t vid körning som det får. |
+
 ## brew_mix
 
 Frågar om en stapel i ett bryggställ, för en blandning som `brew_mix_add` fick med `calcite:asks`. Ett svar gäller den sortens stapel i det stället i en sekund.

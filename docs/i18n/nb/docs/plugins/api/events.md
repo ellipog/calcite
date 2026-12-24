@@ -3455,6 +3455,237 @@ En klient sendte det spilleren skrev i redigeringen av et skilt. Den utløses f�
 | `front` | `bool` | nei | Om det er forsiden av skiltet. |
 | `lines` | `nbt` | nei | `lines`, de fire linjene ovenfra, hver som en tekstkomponent i NBT. |
 
+## block_shear
+
+En spiller er i ferd med å bruke saks på en blokk: for å skjære ut et gresskar, ta voksplater fra en bikube eller hindre en plante i å vokse.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 280 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `pos` | `block_pos` | nei | Blokken. |
+| `item` | `item` | nei | Saksen. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som holder den. |
+| `items` | `list:item` | ja | Det som faller. |
+
+## structure_locate
+
+Serveren er i ferd med å lete etter den nærmeste strukturen, for en kommando, en delfin eller et enderøye. Avbryting finner ingenting.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 281 | 1.21 | global | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `from` | `block_pos` | nei | Hvor den leter fra. |
+| `structures` | `list:str` | ja | Strukturene den leter etter, som en liste av ID-er. |
+| `radius` | `i32` | ja | Hvor langt ut den leter, i celler av strukturenes plassering, hver så bred som `spacing`. En kommando går videre forbi den hvis den ikke endres. |
+| `found` | `nbt` | ja | Et svar som tas uten å lete: `structure`, og `pos` som tre heltall. Valgfritt. |
+
+## difficulty_change
+
+Vanskelighetsgraden ble endret. Den kommer for hver verden.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 282 | 1.21 | global | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `difficulty` | `i32` | nei | Vanskelighetsgraden: 0 fredelig, 1 lett, 2 normal, 3 vanskelig. |
+| `reason` | `str` | nei | `command`, `player` for en operatørs egen meny, eller `plugin`. |
+| `actor` | `nbt` | nei | Den som endret den, som et compound med `uuid` i fire heltall. Valgfritt. |
+
+## beacon_change
+
+En spiller er i ferd med å betale et fyrlys for effektene det gir. Avbryting lar fyrlyset og betalingen være som de er.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 283 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `pos` | `block_pos` | nei | Fyrlyset. |
+| `primary` | `str` | ja | Den første effekten, for eksempel `minecraft:speed`, eller tom for ingen. |
+| `secondary` | `str` | ja | Den andre effekten, eller tom for ingen. |
+| `consume` | `bool` | ja | Om betalingen brukes opp. |
+
+## raid_change
+
+Et raid er i ferd med å starte eller bli verre, sendte en bølge eller tok slutt. Avbryting gjør bare noe for det første, og spilleren mister raidvarselet.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 284 | 1.21 | global | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `what` | `str` | nei | `trigger` for en spillers raidvarsel, `wave`, `finish` for et som er vunnet eller tapt, eller `stop` for et som er over og forsvinner. |
+| `raid` | `nbt` | nei | Raidet, slik `raids` i `world_look` har det. |
+| `reason` | `str` | nei | Hvorfor det stopper: `peace`, `timeout`, `finished`, `unspawnable`, `not_in_village` eller `rule` for spillregelen. Tom for de andre. |
+| `actor` | `nbt` | nei | Spilleren med varselet, som et compound med `uuid` i fire heltall. Valgfritt. |
+| `raiders` | [`list:handle:entity`](README.md#handles) | nei | Raiderne i bølgen. Valgfritt. |
+| `leader` | [`handle:entity`](README.md#handles) | nei | Hvem av dem som bærer banneret. Valgfritt. |
+| `winners` | `nbt` | nei | Spillerne som vant det, som en liste av UUID-er, hver i fire heltall. Tom for et tapt raid. Valgfritt. |
+
+## border_change
+
+En kommando eller en plugin er i ferd med å endre en verdens grense, eller grensen er ferdig med å vokse eller krympe. Avbryting av de to første lar den være som den er.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 285 | 1.21 | global | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `what` | `str` | nei | `size`, `center`, eller `finish` når det er ferdig. |
+| `was` | `f64` | nei | Hvor bred den er nå, eller var før den flyttet seg. |
+| `size` | `f64` | ja | Hvor bred den blir. Holdes mellom 1 og 59999968. |
+| `ticks` | `i64` | ja | Over hvor mange tick, eller 0 med en gang. |
+| `from` | `vec3` | nei | Midten nå, med `y` lik 0. |
+| `to` | `vec3` | ja | Midten den får. |
+
+## beacon_effect
+
+Et fyrlys er i ferd med å gi en spiller en effekt, slik det gjør hvert fjerde sekund.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 286 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Fyrlyset. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `effect` | `nbt` | ja | Effekten, slik en entitets lagrede data har den: `id`, `amplifier`, `duration`, `ambient`, `show_particles` og `show_icon`. |
+| `primary` | `bool` | nei | Om det er fyrlysets første effekt og ikke den andre. |
+
+## anvil_damage
+
+En ambolt er i ferd med å bli slitt av det en spiller gjorde på den. Avbryting lar den være som den er.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 287 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Ambolten. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `was` | `u32` | nei | Blokktilstands-ID-en under kjøring den har nå. |
+| `state` | `u32` | ja | Blokktilstands-ID-en under kjøring den får. Luft der den går i stykker. |
+
+## target_hit
+
+Noe som ble kastet eller skutt traff en blink, som er i ferd med å gi signalet sitt. Avbryting holder den stille.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 288 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blinken. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Det som traff den. |
+| `side` | [`enum:Face`](types.md#face) | nei | Siden det traff. |
+| `signal` | `i32` | ja | Hvor sterkt signalet er, fra 0 til 15. |
+
+## vault_change
+
+Et hvelv er i ferd med å skifte tilstand eller vise en annen gjenstand. Avbryting lar det være som det er.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 289 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Hvelvet. |
+| `what` | `str` | nei | `state` eller `display`. |
+| `was` | `str` | nei | Tilstanden nå, for eksempel `inactive`. |
+| `state` | `str` | nei | Tilstanden det får. |
+| `item` | `item` | ja | Gjenstanden det er i ferd med å vise. Valgfritt. |
+| `actor` | `nbt` | nei | Spilleren som satte inn nøkkelen sin, som et compound med `uuid` i fire heltall. Valgfritt. |
+
+## block_loot
+
+Byttet som et hvelv eller en prøvelsesspawner gir, er trukket og er i ferd med å komme ut. Avbryting lar ingenting være igjen av det.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 290 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken. |
+| `table` | `str` | nei | Byttetabellen, for eksempel `minecraft:chests/trial_chambers/reward`. |
+| `items` | `list:item` | ja | Det som kom av den. |
+| `actor` | `nbt` | nei | Spilleren som åpnet et hvelv, som et compound med `uuid` i fire heltall. Valgfritt. |
+
+## block_hears
+
+En spillhendelse når en skulksensor, en skulkskriker, en warden eller en allay som ikke er opptatt med en annen. Den kommer før det sjekkes om det er en vegg mellom dem.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 291 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Sensoren eller skrikeren, eller blokken øynene til en warden eller en allay er i. |
+| `event` | `str` | nei | Spillhendelsen, for eksempel `minecraft:step`. |
+| `hears` | `bool` | ja | Om den hører det. |
+| `actor` | `nbt` | nei | Den som lagde det, som et compound med `uuid` i fire heltall. Valgfritt. |
+
+## lock_check
+
+En spiller er i ferd med å åpne en blokk som kan ha lås, for eksempel en kiste, en ovn eller et fyrlys. Den kommer før låsen og gjenstanden de holder blir sett på, én gang for hver halvdel av en stor kiste.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 292 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Beholderen. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `item` | `item` | ja | Det som prøves som nøkkel, der den har lås. Valgfritt. |
+| `result` | `i32` | ja | Om den åpnes: 0 etter låsen og nøkkelen, 1 uansett, 2 ikke i det hele tatt. |
+| `message` | `text` | ja | Teksten de får der den forblir lukket, eller ingen. Valgfritt. |
+| `sound` | `str` | ja | Lyden de hører da, eller tom for ingen. |
+
+## egg_form
+
+Drageegget er i ferd med å dukke opp, idet den første dragen dør.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 293 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Stedet. |
+| `was` | `u32` | nei | Blokktilstands-ID-en under kjøring den har nå. |
+| `state` | `u32` | ja | Blokktilstands-ID-en under kjøring den får. |
+
 ## brew_mix
 
 Spør om en stabel i et bryggestativ, for en blanding `brew_mix_add` fikk med `calcite:asks`. Et svar gjelder den slags stabel i det stativet i ett sekund.

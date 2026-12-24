@@ -789,7 +789,7 @@ What a block is like where it is, besides its state. 48 bytes, aligned to 8.
 | `temperature` | `f32` | 32 | How warm it is there, which falls with height. |
 | `downfall` | `f32` | 36 | How wet the biome is. |
 | `stands` | `u32` | 40 | 1 if the state asked about can stay there, or else 0. |
-| `working` | `u32` | 44 | For a container with a lid, how many players have it open, and 65536 more while a plugin holds it open. For a conduit, 1 while it's active. 0 for any other block. |
+| `working` | `u32` | 44 | For a container with a lid, how many players have it open, and 65536 more while a plugin holds it open. For a conduit, 1 while it's active. For a bell, two numbers of 16 bits: in the lower half the ticks it has been shaking plus 1, in the upper half the ticks it has been resonating plus 1, each 0 while it isn't. 0 for any other block. |
 
 ### StageInfo
 

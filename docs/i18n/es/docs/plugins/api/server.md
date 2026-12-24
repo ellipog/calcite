@@ -258,7 +258,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## server_settings
 
-Los ajustes con los que funciona el servidor ahora, por sus nombres en `server.properties`. Un comando o la API de administración puede haber cambiado alguno desde que arrancó.
+Los ajustes con los que funciona el servidor ahora, por sus nombres en `server.properties`. Un comando o la API de administración puede haber cambiado alguno desde que arrancó. Están todos los que conoce vanilla menos contraseñas, claves y similares.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

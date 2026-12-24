@@ -114,7 +114,7 @@ int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `name` | `str` | 配方的 ID，可以在任意命名空间中。 |
-| `recipe` | `bytes` | 一个 NBT 复合标签，字段与数据包中的配方相同。结果是一个完整的物品堆，可以带任意组件。原料可以是带有 `calcite:exact`（物品堆列表）的复合标签，表示只接受这些物品堆。 |
+| `recipe` | `bytes` | 一个 NBT 复合标签，字段与数据包中的配方相同。结果是一个完整的物品堆，可以带任意组件。原料可以是带有 `calcite:exact`（物品堆列表）的复合标签，表示只接受这些物品堆。锻造配方的结果也会带有基底物品的组件，除非 `calcite:copies` 为 false。 |
 
 成功时返回 0。
 
@@ -208,7 +208,7 @@ int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, con
 
 ## brew_mix_add
 
-在服务器运行时为酿造台添加一种混合方式。它会消耗一个原料，并把它接受的每个瓶子变成结果。混合方式先于配方检查，按添加顺序进行，并且不在配方列表中。它会一直保留到重启、`brew_mix_remove` 或插件重新加载。已有相同 ID 时返回 `conflict`，不是混合方式时返回 `bad_argument`。
+在服务器运行时为酿造台添加一种混合方式。它会消耗一个原料，并把它接受的每个瓶子变成结果。混合方式先于配方检查，最后添加的最先检查。它们不在配方列表中，但 `recipe_read` 和 `recipe_remove` 接受它们的 ID。它会一直保留到重启、`brew_mix_remove` 或插件重新加载。已有相同 ID 的混合方式或配方时返回 `conflict`，不是混合方式时返回 `bad_argument`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

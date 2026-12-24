@@ -48,6 +48,7 @@ import plugin.service_host.{Broadcast, Departures, GivenLine, LiveInputs, Server
 import plugin.services.{Delivery, Finder, Firing, Follows, MAX_RETAINED, MAX_RETAINED_BYTES, Message, Place, PostSnapshot, Scheduled, Scheduler, SchedulerSnapshot, Target, loading_chunk}
 import plugin.callbacks.{answer_ok}
 import plugin.stats.{FAULT_BUDGET, FAULT_NONE, FAULT_OTHER, PluginRow, PluginStats, PluginTick, SLOT_BY_KIND, SLOT_CALLBACK, SLOT_COMMAND, SLOT_LOAD, SLOT_MOB_ACT, SLOT_MOB_SENSE, SLOT_PERMISSIONS, SLOT_POST_LISTEN, SLOT_SERVICE, SLOT_UNLOAD, SLOT_WORLDGEN, slot_of}
+import plugin.tcp_listen.{ListenOn, PortNote}
 import plugin.text.{component_bytes}
 import plugin.storage.{DiskFiles, Owner, SessionRecord, Store}
 import plugin.storage_instance.{StorageFactory, StorageRunner}
@@ -426,6 +427,8 @@ pub enum Notice {
     /// ticks since the last such line, the milliseconds they took in all, and the handler that took
     /// longest with its milliseconds. At most once in ten seconds per plugin.
     HeldTick(String, u64, u64, String, u64)
+    /// A plugin's TCP port is open, or it may not listen there (D2950).
+    Port(PortNote)
     /// A plugin asked for `hold_tick` and wasn't granted it: its ID and its budget in a tick, which
     /// stops it.
     MayStop(String, i32)
@@ -4593,6 +4596,7 @@ impl PluginHost {
                 }
                 if not c.manifest.data_folders.is_empty() { s.value.folders.open(id, c.manifest.data_folders, c.manifest.names_folders) }
                 if p.guard.budgets.holds { s.value.may_hold(id, p.guard.budgets.tick_ms) }
+                s.value.io.set_listen(id, policy.listen(id.copy()))
             }
         }
         let token = self.begin_service_call(id, SCOPE_GLOBAL, true, [])
@@ -7521,15 +7525,25 @@ impl PluginHost {
     }
 
     /// Has a plugin's database copied for a backup, by whoever may have it open. `ask.back` hears
-    /// how that went.
+    /// how that went, or which are open where that's what's asked.
     pub fn copy_database(mut self, ask: own CopyAsk) {
         if let s = mut self.services {
-            s.value.io.copy_database(ask)
+            if let other = s.value.folders.copy_database(ask) { s.value.io.copy_database(other) }
         } else {
             var to = ask.back
             to.send(CopyEnd.NotOpen)
         }
     }
+
+    /// Goes on with the copies of databases that plugins have open in their data folders. The server's loop
+    /// calls it each time round.
+    pub fn copy_databases(mut self) {
+        let s = mut self.services else return
+        if let other = s.value.folders.copy_on() { s.value.io.copy_database(other) }
+    }
+
+    /// Whether one of those goes on.
+    pub fn copies_databases(self) -> bool { return if let s = self.services { s.value.folders.is_copying() } else { false } }
 
     pub fn shutdown(mut self) {
         self.run_unloads(true)
@@ -7976,16 +7990,20 @@ impl PluginHost {
     fn drain_service_logs(mut self) {
         var lines = List<(String, u32, String)>()
         var over = List<String>()
+        var ports = List<PortNote>()
         if let s = mut self.services {
             lines = s.value.logs.copy()
             s.value.logs.clear()
             over = s.value.over_total.copy()
             s.value.over_total.clear()
+            ports = s.value.io.port_notes.copy()
+            s.value.io.port_notes.clear()
         }
         for (id, level, text) in lines {
             self.notices.push(Notice.Log(id.copy(), level, text.copy()))
         }
         for id in over { self.notices.push(Notice.OverTotal(id.copy())) }
+        for note in ports { self.notices.push(Notice.Port(note.copy())) }
     }
 
     // Drops what the services keep of plugin `id` as it's disabled or unloads: its commands, nodes,
@@ -9543,6 +9561,7 @@ struct Readied {
     faults: i32 = 0
     mining_radius: i32 = 0
     bad_mining_radius: bool = false
+    listen: List<ListenOn>? = none
     // The copy of its native library to map, or none for one a runtime loads.
     input: NativeInput? = none
     // A loose library without a manifest, which says its version itself once it's mapped, at the
@@ -9711,6 +9730,7 @@ fn ready_one(s: Settings, id: String, found: List<Artifact>, policy: Policy, run
     r.granted = d.granted
     r.mining_radius = policy.mining_radius(id.copy())
     r.bad_mining_radius = policy.bad_mining_radius(id.copy())
+    r.listen = policy.listen(id.copy())
     r.trusted = c.trusted
     r.budgets = policy.budgets_with(id.copy(), d.granted, s.hold_ms)
     r.budgets.keeps_state = c.manifest.capabilities.contains("hold_tick")
@@ -10029,6 +10049,8 @@ impl PluginHost {
             cache_entry: r.cache_entry.copy(),
         })
         self.bindings.plugin = u32.wrap(i)
+        // What the operator's file says now counts for the old version too, should that run on.
+        if let s = mut self.services { s.value.io.set_listen(id, r.listen) }
         let token = self.begin_service_call(id.copy(), SCOPE_GLOBAL, true, [])
         var checking = self.bindings.copy()
         checking.check_reload = true

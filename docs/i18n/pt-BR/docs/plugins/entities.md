@@ -280,6 +280,9 @@ E de um mundo, com `world_act`:
 | --- | --- | --- |
 | `get_ray` | O primeiro bloco que uma linha encontra: `at`, `block` e `face`. | `from`, `to`, `solid`, 1 para só o que impede a passagem, e `fluids`, 1 para fontes e 2 para qualquer um. |
 | `get_near` | `entities`, os handles do que está em uma caixa, e `boxes`, seis double para cada um. | `box`, seis double. |
+| `get_structure` | O ID da estrutura mais próxima, `found`, e onde ela está, `at`, ou nada. | `pos`, `of`, uma lista de IDs de estruturas, `radius`, até quantas das casas em que ela é colocada procurar, 100 se faltar, e `unexplored`, 1 para uma a que nenhum mapa de explorador levou ainda. |
+| `get_biome` | O ID do bioma mais próximo, `found`, e onde ele está, `at`, ou nada. | `pos`, `of`, uma lista de IDs de biomas, `radius` em blocos, e os passos da busca, `across` e `up`, 32 e 64 se faltarem. |
+| `get_poi` | Os tipos dos pontos de interesse em volta, `found`, e onde está cada um, `at`. | `pos`, `of`, uma lista de IDs de tipos, `radius` em blocos, no máximo 4096, e `taken`, 0 para os que têm lugar e 1 para os que alguém ocupa. |
 | `get_burn` | Quantos `ticks` um item queima como combustível, 0 se não queima. Um alto-forno ou um defumador o gasta mais rápido. | `item`, o item. |
 | `get_saved` | Os `data` salvos de um jogador, o `count` de uma estatística, ou quando ele chegou pela primeira vez, entrou pela última vez e foi visto pela última vez. Ele não precisa estar conectado. | `uuid`, e `kind` e `value`, ou `times`. |
 

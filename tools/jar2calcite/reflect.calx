@@ -1,7 +1,7 @@
 module tools.jar2calcite.reflect
 
 import tools.jar2calcite.classfile.{ACC_ABSTRACT, ACC_ENUM, ACC_INTERFACE, ACC_PUBLIC, ACC_STATIC, Annotation, Element, names_in, signature}
-import tools.jar2calcite.flow.{Flow, GSON, Names, Site, Value, follow, has_variable, is_token}
+import tools.jar2calcite.flow.{Asks, Flow, GSON, Names, Site, Value, follow, has_variable, is_token}
 import tools.jar2calcite.library.{Lib}
 import tools.jar2calcite.loaders.{World, shown_class, shown_text}
 import tools.jar2calcite.program.{Program, Reflected, begin}
@@ -62,11 +62,14 @@ const MOST_MISSING: usize = 24
 /// How many times it looks again, as what's kept leads to more.
 const MOST_ROUNDS: usize = 40
 
+/// What a library that puts a plugin's parts together looks for, of a package whose other annotations say nothing.
+const INJECTED: [str; 3] = ["Ljavax/annotation/PostConstruct;", "Ljavax/annotation/PreDestroy;", "Ljavax/annotation/Resource;"]
+
 /// The calls that can run a method, and those that can make an object.
 const RUNS: [str; 8] = ["Method.invoke", "EventExecutor.create", "MethodHandles$Lookup.unreflect", "MethodHandles$Lookup.unreflectSpecial", "MethodHandles$Lookup.findVirtual", "MethodHandles$Lookup.findStatic", "MethodHandles$Lookup.findSpecial", "MethodHandles$Lookup.bind"]
 const MAKES: [str; 4] = ["Constructor.newInstance", "Class.newInstance", "MethodHandles$Lookup.unreflectConstructor", "MethodHandles$Lookup.findConstructor"]
 /// Those that can set a field, but for the ones of each type of number, which start with the first.
-const SETS: [str; 7] = ["Field.set", "MethodHandles$Lookup.unreflectSetter", "MethodHandles$Lookup.findSetter", "MethodHandles$Lookup.findVarHandle", "MethodHandles$Lookup.unreflectVarHandle", "ConstantBootstraps.fieldVarHandle", "ConstantBootstraps.staticFieldVarHandle"]
+const SETS: [str; 8] = ["Field.set", "MethodHandles$Lookup.unreflectSetter", "MethodHandles$Lookup.findSetter", "MethodHandles$Lookup.findStaticSetter", "MethodHandles$Lookup.findVarHandle", "MethodHandles$Lookup.unreflectVarHandle", "ConstantBootstraps.fieldVarHandle", "ConstantBootstraps.staticFieldVarHandle"]
 
 /// The calls that ask for what `jrt.meta` has on a class's own line.
 const ASKS_OF_CLASS: [str; 33] = ["Class.getModifiers", "Class.isSealed", "Class.getPermittedSubclasses", "Class.getInterfaces", "Class.getGenericInterfaces", "Class.getGenericSuperclass", "Class.getAnnotatedSuperclass", "Class.getAnnotatedInterfaces", "Class.getEnclosingClass", "Class.getEnclosingMethod", "Class.getDeclaringClass", "Class.getDeclaredClasses", "Class.getClasses", "Class.getNestHost", "Class.isAnonymousClass", "Class.isMemberClass", "Class.isLocalClass", "Class.isAnnotation", "Class.isSynthetic", "Class.getTypeParameters", "Class.getCanonicalName", "Class.getAnnotation", "Class.getAnnotations", "Class.getDeclaredAnnotation", "Class.getDeclaredAnnotations", "Class.getAnnotationsByType", "Class.getDeclaredAnnotationsByType", "Class.isAnnotationPresent", "Class.toGenericString", "Class.getRecordComponents", "AnnotatedElement.getAnnotation", "AnnotatedElement.isAnnotationPresent", "AnnotatedElement.getAnnotations"]
@@ -142,7 +145,13 @@ fn with_reflection(start: own Program, server: Names) -> Program ! String {
         k.decide(mut p)
         try p.follow_all()
         if size_of(p.reflected, p) == before {
-            break
+            // Only now, as what's reached in one round can be where an event's class comes from.
+            if not p.registers_by_class or p.registers_any or k.knows_events(p) {
+                break
+            }
+            p.registers_any = true
+            try p.follow_all()
+            continue
         }
         if round + 1 == MOST_ROUNDS {
             p.reflected.notes.insert("what it reflects on leads to more each time it's looked at, so some of it may be left out", false)
@@ -164,7 +173,7 @@ fn size_of(r: Reflected, p: Program) -> List<usize> {
     for (_, b) in r.kept {
         bits += usize.wrap(b)
     }
-    return [p.functions.len(), p.enums.len(), p.classes.filter(|c| c.made).len(), bits, r.heads.len(), r.saved.len(), r.callables.len(), r.proxied.len(), r.set_up.len(), r.elsewhere.len(), r.in_configs.len()]
+    return [p.functions.len(), p.enums.len(), p.classes.filter(|c| c.made).len(), bits, r.heads.len(), r.saved.len(), r.callables.len(), r.proxied.len(), r.set_up.len(), r.elsewhere.len(), r.written.len(), r.in_configs.len(), p.registered.len()]
 }
 
 /// The methods the library only calls, such as `DoubleBinaryOperator.applyAsDouble`, by their name: the plugin's own
@@ -183,7 +192,7 @@ fn hooked_members(lib: Lib) -> Map<String, List<(String, String)>> {
     return out
 }
 
-/// The library's methods and static fields by their name, each with its class and its type.
+/// The library's methods and fields by their name, each with its class and its type.
 fn library_members(lib: Lib) -> Map<String, List<(String, String)>> {
     var out = Map<String, List<(String, String)>>()
     for (key, _) in lib.functions {
@@ -191,8 +200,8 @@ fn library_members(lib: Lib) -> Map<String, List<(String, String)>> {
         let dot = key[..end].find_last(".") else continue
         let name = key[dot + 1..end].copy()
         // `OWNER.*` answers for constants by their names and is none itself, and a plugin can have the
-        // text `*` for something else.
-        if name == "*" {
+        // text `*` for something else. `NAME=` sets the field `NAME`.
+        if name == "*" or name.ends_with("=") {
             continue
         }
         if not out.contains(name) {
@@ -255,6 +264,8 @@ struct Keeper {
     /// The classes Gson gets, and what for, and those of the library's that it can't do.
     bound: Map<i32, i32> = Map()
     not_bound: SortedMap<String, bool> = SortedMap()
+    /// The classes that Jackson gets.
+    mapped: Set<i32> = Set()
     /// The classes an object stream gets, and -1 once what's in its lists is looked at.
     saved: Set<i32> = Set()
     /// Whether what it writes can be of any class. Then only those count that the program makes objects of.
@@ -557,10 +568,63 @@ impl Keeper {
             Beans => self.keep_properties(mut p, who, s.where_at),
             Reads => self.keep_bound(mut p, who, READ, s.where_at),
             Writes => self.keep_bound(mut p, who, WRITTEN, s.where_at),
+            Mapped => self.keep_mapped(mut p, who, s.where_at),
             Saves => self.keep_saved(mut p, who, s.where_at),
             Constants => keep_constants(mut p, who, "values", s.where_at),
             Constant => keep_constants(mut p, who, "valueOf", s.where_at),
+            Hears => {
+                if let events = self.events_at(p, s.class) {
+                    for c in events {
+                        if not p.registered.contains(c) {
+                            p.registered.push(c)
+                        }
+                    }
+                }
+            },
         }
+    }
+
+    // The events whose classes get to a place, or nothing if one there can be the class of any object, or none are
+    // known at all.
+    fn events_at(self, p: Program, node: usize) -> List<i32>? {
+        let event = p.class_ids.get("org/bukkit/event/Event") ?? -1
+        var out: List<i32> = []
+        for v in self.flow.expanded(node) {
+            match v {
+                Class(c) => {
+                    if p.is_a(c, event) {
+                        out.push(c)
+                    }
+                },
+                Over(c) => out.extend(p.classes[usize.wrap(c)].above.filter(|up| p.is_a(up, event))),
+                Below(t) => {
+                    if p.is_a(t, event) or p.is_a(event, t) {
+                        return none
+                    }
+                },
+                Near(t) => {
+                    if p.is_a(t, event) or p.is_a(event, t) {
+                        return none
+                    }
+                },
+                _ => {},
+            }
+        }
+        return if out.is_empty() { none } else { some(out) }
+    }
+
+    // Whether it's known which events the plugin registers a listener for by their classes, everywhere it does.
+    fn knows_events(self, p: Program) -> bool {
+        var is_there = false
+        for s in self.flow.sites {
+            if s.asks == Asks.Hears {
+                is_there = true
+                if self.events_at(p, s.class) == none {
+                    return false
+                }
+            }
+        }
+        return is_there
     }
 
     // Object streams.
@@ -779,8 +843,12 @@ impl Keeper {
             }
             return
         }
-        if by_jar and p.files[k].components != none {
-            self.keep_components(mut p, Who { plugins: [class] })
+        if by_jar {
+            // The jar's looks for how one is made as it learns what it is, also where it only writes it.
+            keep_bits(mut p, class, CONSTRUCTORS)
+            if p.files[k].components != none {
+                self.keep_components(mut p, Who { plugins: [class] })
+            }
         }
         // One of the plugin's own lists or maps is gone over as any other.
         if ["java/util/Collection", "java/util/Map"].any(|n| p.is_a(class, p.class_ids.get(n) ?? -1)) {
@@ -877,6 +945,75 @@ impl Keeper {
         if not self.is_guess and class != p.object_class() and not GSON_KNOWS.any(|n| p.is_a(class, p.class_ids.get(n) ?? -1)) {
             self.not_bound.insert(name, true)
         }
+    }
+
+    // Jackson.
+
+    // What it reads into or writes, with everything the properties of it say they hold.
+    fn keep_mapped(mut self, p: mut Program, who: Who, where_at: String) {
+        p.reflected.wants_signatures = true
+        var next: List<i32> = []
+        for c in who.plugins {
+            if not who.is_many or p.named.contains(c) {
+                next.push(c)
+            }
+        }
+        if next.len() < who.plugins.len() {
+            note(mut p, "{dotted(where_at)} gives Jackson an object that can be of any of {who.plugins.len()} classes. Those of the {who.plugins.len() - next.len()} that the code never names can only be seen, unless they have an annotation")
+        }
+        while let c = next.pop() {
+            if not self.mapped.contains(c) and plugin_file(p, c) != none {
+                self.mapped.insert(c)
+                next.extend(self.map_one(mut p, c))
+            }
+        }
+    }
+
+    // One such class, and the classes its properties are of.
+    fn map_one(mut self, p: mut Program, class: i32) -> List<i32> {
+        let k = plugin_file(p, class) else return []
+        var out = self.kin_of(p, class)
+        if p.files[k].flags & ACC_ENUM != 0 {
+            need_enum(mut p, class)
+            self.keep_own_fields(mut p, class, none)
+            self.keep_own_methods(mut p, class, MARKED)
+            return out
+        }
+        let is_record = p.files[k].components != none
+        if is_record {
+            self.keep_components(mut p, Who { plugins: [class] })
+        }
+        self.keep_own_constructors(mut p, class, none, is_record)
+        for up in above(p, class) {
+            let file = plugin_file(p, up) else continue
+            self.keep_own_fields(mut p, up, none)
+            keep_bits(mut p, up, METHODS)
+            var said: List<String> = [p.files[file].signature.copy()]
+            for x in p.files[file].fields {
+                if x.flags & (ACC_STATIC | ACC_TRANSIENT | ACC_SYNTHETIC) == 0 {
+                    said.push(if x.signature.is_empty() { x.desc.copy() } else { x.signature.copy() })
+                }
+            }
+            for m in 0..p.files[file].methods.len() {
+                let method = head_of(p, file, m)
+                let is_own = method.flags & ACC_PUBLIC != 0 and method.flags & (ACC_STATIC | ACC_SYNTHETIC) == 0
+                let is_one = is_accessor(method.name, method.desc) or (method.name.starts_with("set") and takes_one_of(method.desc, some([1])))
+                if not (is_own and is_one) and not is_marked(p, file, m) {
+                    continue
+                }
+                let signature_text = p.files[file].methods[m].signature.copy()
+                said.push(if signature_text.is_empty() { method.desc.copy() } else { signature_text })
+                if self.can_run and not method.name.starts_with("<") {
+                    _ = p.need_callable(up, method.name, method.desc, method.flags & ACC_STATIC != 0)
+                }
+            }
+            for one in said {
+                for name in names_in(one) {
+                    out.push(p.class_id(name))
+                }
+            }
+        }
+        return out
     }
 
     // Fields.
@@ -1109,7 +1246,7 @@ impl Keeper {
         let takes = p.lib.functions["{owner}.{name}{desc}"].takes
         _ = p.need_callable(class, name, desc[1..].copy(), takes == 0)
         if self.can_set and p.lib.functions.contains("{owner}.{name}={desc}") {
-            _ = p.need_callable(class, "{name}=", desc[1..].copy(), false)
+            _ = p.need_callable(class, "{name}=", desc[1..].copy(), takes == 0)
         }
     }
 
@@ -1347,11 +1484,11 @@ impl Keeper {
 }
 
 // Whether a class can be meant where any can get: a plugin's own, or one of a library's that the code
-// names as a class, that the library in Calx makes for the plugin, or that has something annotated for
-// whoever goes over it.
+// names as a class, that a name the plugin wrote down is of, that the library in Calx makes for the plugin, or that
+// has something annotated for whoever goes over it.
 fn is_meant(p: Program, class: i32) -> bool {
     let k = plugin_file(p, class) else return true
-    return not p.is_librarys(k) or p.named.contains(class) or is_made_here(p, class) or has_marks(p, k)
+    return not p.is_librarys(k) or p.named.contains(class) or p.reflected.written.contains(class) or is_made_here(p, class) or has_marks(p, k)
 }
 
 // Whether the library in Calx makes objects of the class with a static method of a jar's.
@@ -1591,9 +1728,9 @@ fn need_enum(p: mut Program, class: i32) {
 }
 
 // Whether a method has an annotation that means something to a library. `@EventHandler` is Bukkit's,
-// which the server looks for itself.
+// which the server looks for itself, and `@Nonnull` and its kind are for whoever reads the code.
 fn is_marked(p: Program, file: usize, m: usize) -> bool {
-    return p.files[file].methods[m].annotations.any(|a| not ["Ljava/lang/", "Lorg/bukkit/event/EventHandler;", "Lorg/jetbrains/annotations/", "Ljavax/annotation/", "Lkotlin/"].any(|s| a.desc.starts_with(s)))
+    return p.files[file].methods[m].annotations.any(|a| INJECTED.any(|s| a.desc == s) or not ["Ljava/lang/", "Lorg/bukkit/event/EventHandler;", "Lorg/jetbrains/annotations/", "Ljavax/annotation/", "Lkotlin/"].any(|s| a.desc.starts_with(s)))
 }
 
 // The names of classes, without `Object` and arrays, which have nothing of their own to look for.
@@ -1619,7 +1756,7 @@ fn keep_annotations(p: mut Program) {
         let class = i32.wrap(c)
         let k = plugin_file(p, class) else {
             // Java's own, such as `Retention`.
-            if annotation >= 0 and class != annotation and p.classes[c].is_interface and p.is_a(class, annotation) and (p.reflected.wants_all_annotations or p.has_calls_to(class)) {
+            if annotation >= 0 and class != annotation and p.classes[c].is_interface and p.is_a(class, annotation) and (p.reflected.wants_all_annotations or p.named.contains(class) or p.has_calls_to(class)) {
                 p.reflected.proxied.insert(class, true)
                 let holds = match p.classes[c].name { "java/lang/annotation/Retention" => "java/lang/annotation/RetentionPolicy", "java/lang/annotation/Target" => "java/lang/annotation/ElementType", _ => "" }
                 if let id = p.class_ids.get(holds) {
