@@ -70,6 +70,9 @@ pub const LOAD_SQL_NS: u64 = 600000000000
 pub const STOP_SQL_NS: u64 = 60000000000
 /// How long databases may hold a tick up with calls that could go on off it, all plugins' together.
 pub const TICK_LATER_NS: u64 = 5000000
+/// How long a call to a database that holds nobody up may take once the tick has waited all it may. A plugin
+/// can still close what it has open then, and look for what goes on off the tick.
+const MOMENT_NS: u64 = 100000000
 /// How long a plugin may hold the server up for what it asked outside, `async_wait`, while the server
 /// starts: nobody can have joined, and Paper's watchdog doesn't look then either.
 pub const START_WAIT_NS: u64 = 60000000000
@@ -1346,7 +1349,11 @@ impl DataFolders {
         let calls = if used.loading { LOAD_CALLS } else { TICK_CALLS }
         let bytes = if used.loading { LOAD_BYTES } else { TICK_BYTES }
         let room = bytes.saturating_sub(used.bytes)
-        if (used.calls >= calls and ask.counted()) or u64(ask.written()) > room or (not used.untimed and self.wait_left_ns() == 0) {
+        // Before the first tick and after the last nobody waits, and as a version loads it's all in its way.
+        // In a native plugin's call Calx starts no thread and takes no queue made outside it, so there it's all done here.
+        let here = used.untimed or used.loading or self.holding or unsafe { cx_in_plugin() } != 0
+        let is_late = not used.untimed and self.wait_left_ns() == 0
+        if (used.calls >= calls and ask.counted()) or u64(ask.written()) > room or (is_late and not self.is_moment(plugin, ask, not here)) {
             return Answer { status: STATUS_BUDGET_EXCEEDED, why: of.said(spent(String())) }
         }
         let began = unsafe { Instant.now() }
@@ -1354,10 +1361,7 @@ impl DataFolders {
         if self.holding { view.held = some(self.held.remove(plugin.copy()) ?? Held {}) }
         if self.slow_ns != 0 { unsafe { sleep(self.slow_ns) } }
         let most = if self.untimed_ns != 0 { self.untimed_ns } else if used.stops { STOP_SQL_NS } else { LOAD_SQL_NS }
-        let time = if used.untimed { most } else { self.wait_left_ns() }
-        // Before the first tick and after the last nobody waits, and as a version loads it's all in its way.
-        // In a native plugin's call Calx starts no thread and takes no queue made outside it, so there it's all done here.
-        let here = used.untimed or used.loading or self.holding or unsafe { cx_in_plugin() } != 0
+        let time = if used.untimed { most } else if is_late { MOMENT_NS } else { self.wait_left_ns() }
         let holds: u64? = if here { none } else { some(TICK_LATER_NS.saturating_sub(self.waited_ns)) }
         let answer = match self.act(plugin, mut view, ask, room, time, holds) {
             ok(a) => a,
@@ -1370,6 +1374,13 @@ impl DataFolders {
         if not used.untimed { self.waited(took) }
         self.used.insert(plugin.copy(), used)
         return answer
+    }
+
+    fn is_moment(self, plugin: String, ask: Ask, may: bool) -> bool {
+        if let Ask.Sql(sql) = ask {
+            if let engine = self.databases.find(plugin) { return engine.is_moment(sql, may) }
+        }
+        return false
     }
 
     fn act(mut self, plugin: String, view: mut View, ask: Ask, room: u64, time_ns: u64, holds_ns: u64?) -> Answer ! Failure {
