@@ -3363,10 +3363,10 @@ CALCITE_V1_IMPORT("player_advancement_change") int32_t calcite_v1_player_advance
  * they have. With `hears` it doesn't wait for that. If it can't run yet for another reason, it's
  * queued as `command_run_console` queues it, and `later` says why: `heard`, a plugin listens to
  * something the command can set off, and the server calls no plugin while another's call is under
- * way; `packets`, a plugin intercepts what clients are sent; `busy`, the server is in the middle
- * of something; `plugin`, it's another plugin's command; or `native`, the caller is a native
- * plugin. A line that can't be read isn't run, nobody is told, and `fault` says what's wrong with
- * it. (ID 322)
+ * way; `before`, a command given before it still waits; `packets`, a plugin intercepts what
+ * clients are sent; `busy`, the server is in the middle of something; `plugin`, it's another
+ * plugin's command; or `native`, the caller is a native plugin. A line that can't be read isn't
+ * run, nobody is told, and `fault` says what's wrong with it. (ID 322)
  */
 CALCITE_V1_IMPORT("command_run_now") int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
 /* Runs a command as a player, with what they may do, before it returns, as `command_run_now` does
