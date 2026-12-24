@@ -1247,6 +1247,7 @@ En spiller er i ferd med å slå en entitet innen rekkevidde med egen hånd: en 
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten, som også kan være en spiller. |
+| `sweep` | `bool` | nei | Om et sveipeangrep treffer den, etter slaget mot en annen entitet. Sendes av verter fra 1.21. Valgfritt. |
 
 ## player_boxes_changed
 
@@ -3128,3 +3129,32 @@ Det er avgjort hvem en klient er, av øktserveren, autentiseringsleverandøren, 
 | `uuid` | `str` | ja | UUID-en som tekst. Bare en plugin med `auth` kan endre den. |
 | `properties` | `list:nbt` | ja | Det øktserveren sier om dem, en liste over compounder med `name`, `value` og, hvis den er signert, `signature`. Skinnet er i den som heter `textures`. |
 | `reason` | `text` | ja | Hvorfor den avvises, hvis hendelsen avbrytes. |
+
+## player_input
+
+Klienten til en spiller sier hvilke bevegelsestaster de holder nede, og det gjør den hver gang det endrer seg. Hendelsen kommer før det tastene gjør, som å snike.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 245 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `input` | `i32` | nei | Tastene de holder nede nå, lagt sammen: 1 for forover, 2 for bakover, 4 for venstre, 8 for høyre, 16 for hopp, 32 for sniking og 64 for sprint. |
+
+## player_statistic
+
+En av statistikkene til en spiller gikk opp. Hendelsen kommer når deres del av ticken er over, én gang for hver gang. Avbryter du, tas det tilbake. De som teller tid og avstand, går opp hver tick og meldes ikke.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 246 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `kind` | `str` | nei | Hva slags statistikk det er, for eksempel `minecraft:custom`, `minecraft:mined` eller `minecraft:killed`. |
+| `value` | `str` | nei | Det den teller: en blokk, en gjenstand, en entitetstype eller, for `minecraft:custom`, dens eget navn, for eksempel `minecraft:jump`. |
+| `from` | `i32` | nei | Det den var. |
+| `to` | `i32` | nei | Det den er nå. |

@@ -1247,6 +1247,7 @@ Un jugador está a punto de golpear con su propia mano a una entidad a su alcanc
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad, que puede ser un jugador. |
+| `sweep` | `bool` | no | Si la alcanza un ataque de barrido, tras el golpe a otra entidad. Lo envían los servidores desde la 1.21. Opcional. |
 
 ## player_boxes_changed
 
@@ -3128,3 +3129,32 @@ Ya se sabe quién es un cliente, por el servidor de sesiones, el proveedor de au
 | `uuid` | `str` | sí | El UUID como texto. Solo un plugin con `auth` puede cambiarlo. |
 | `properties` | `list:nbt` | sí | Lo que dice de él el servidor de sesiones, una lista de compuestos con `name`, `value` y, si está firmada, `signature`. La skin está en la llamada `textures`. |
 | `reason` | `text` | sí | Por qué se rechaza, si se cancela. |
+
+## player_input
+
+El cliente de un jugador dice qué teclas de movimiento mantiene pulsadas, cosa que hace cada vez que cambian. Llega antes de lo que hacen las teclas, como agacharse.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 245 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `input` | `i32` | no | Las teclas que mantiene pulsadas ahora, sumadas: 1 para adelante, 2 para atrás, 4 para la izquierda, 8 para la derecha, 16 para saltar, 32 para agacharse y 64 para correr. |
+
+## player_statistic
+
+Una estadística de un jugador subió. Llega cuando termina su parte del tick, una vez por cada subida. Cancelar la deshace. Las que cuentan tiempo y distancia suben en cada tick y no se comunican.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 246 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `kind` | `str` | no | El tipo de estadística, como `minecraft:custom`, `minecraft:mined` o `minecraft:killed`. |
+| `value` | `str` | no | Lo que cuenta: un bloque, un objeto, un tipo de entidad o, para `minecraft:custom`, su propio nombre, como `minecraft:jump`. |
+| `from` | `i32` | no | Lo que era. |
+| `to` | `i32` | no | Lo que es ahora. |

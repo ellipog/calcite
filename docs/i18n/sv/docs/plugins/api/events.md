@@ -1247,6 +1247,7 @@ En spelare är på väg att slå en entitet inom räckhåll med egen hand: en mo
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten, som också kan vara en spelare. |
+| `sweep` | `bool` | nej | Om ett svepande anfall träffar den, efter slaget mot en annan entitet. Skickas av värdar från 1.21. Valfritt. |
 
 ## player_boxes_changed
 
@@ -3128,3 +3129,32 @@ Det är avgjort vem en klient är, av sessionsservern, autentiseringsleverantör
 | `uuid` | `str` | ja | UUID som text. Bara ett plugin med `auth` kan ändra det. |
 | `properties` | `list:nbt` | ja | Det sessionsservern säger om dem, en lista med compounds med `name`, `value` och, om den är signerad, `signature`. Skinnet finns i den som heter `textures`. |
 | `reason` | `text` | ja | Varför den avvisas, om händelsen avbryts. |
+
+## player_input
+
+En spelares klient säger vilka rörelsetangenter hen håller nere, vilket den gör varje gång det ändras. Händelsen kommer före det som tangenterna gör, som att smyga.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 245 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `input` | `i32` | nej | Tangenterna hen håller nere nu, hopräknade: 1 för framåt, 2 för bakåt, 4 för vänster, 8 för höger, 16 för hopp, 32 för att smyga och 64 för sprint. |
+
+## player_statistic
+
+En spelares statistik gick upp. Händelsen kommer när hens del av ticken är över, en gång för varje gång. Att avbryta tar tillbaka det. Det som räknar tid och sträcka går upp varje tick och meddelas inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 246 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `kind` | `str` | nej | Vilken sorts statistik det är, till exempel `minecraft:custom`, `minecraft:mined` eller `minecraft:killed`. |
+| `value` | `str` | nej | Det den räknar: ett block, ett föremål, en entitetstyp eller, för `minecraft:custom`, dess eget namn, till exempel `minecraft:jump`. |
+| `from` | `i32` | nej | Vad den var. |
+| `to` | `i32` | nej | Vad den är nu. |

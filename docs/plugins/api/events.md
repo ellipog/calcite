@@ -1247,6 +1247,7 @@ A player is about to hit an entity in reach with their own hand: a mob, another 
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity, a player among them. |
+| `sweep` | `bool` | no | Whether a sweep meets it, after the hit on another entity. Hosts from 1.21 on send it. Optional. |
 
 ## player_boxes_changed
 
@@ -3128,3 +3129,32 @@ It's settled who a client is, by the session server, the authentication provider
 | `uuid` | `str` | yes | The UUID as text. Only a plugin with `auth` can change it. |
 | `properties` | `list:nbt` | yes | What the session server says of them, a list of compounds with `name`, `value` and, if it's signed, `signature`. The skin is in the one named `textures`. |
 | `reason` | `text` | yes | Why it's turned away, if cancelled. |
+
+## player_input
+
+A player's client says which movement keys they hold, which it does each time that changes. It comes before what the keys do, such as sneaking.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 245 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `input` | `i32` | no | The keys they hold now, added up: 1 for forward, 2 for backward, 4 for left, 8 for right, 16 for jump, 32 for sneak and 64 for sprint. |
+
+## player_statistic
+
+A player's statistic went up. It comes as their part of the tick ends, once for each time. Cancelling takes it back. What counts time and distance goes up every tick and isn't told.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 246 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `kind` | `str` | no | The kind of statistic, such as `minecraft:custom`, `minecraft:mined` or `minecraft:killed`. |
+| `value` | `str` | no | What it counts: a block, an item, an entity's type or, for `minecraft:custom`, its own name, such as `minecraft:jump`. |
+| `from` | `i32` | no | What it was. |
+| `to` | `i32` | no | What it is now. |

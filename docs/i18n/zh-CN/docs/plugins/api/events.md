@@ -1247,6 +1247,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体，也可能是玩家。 |
+| `sweep` | `bool` | 否 | 是否由横扫攻击命中，即在击中另一实体之后。1.21 起的宿主会发送。 可选。 |
 
 ## player_boxes_changed
 
@@ -3128,3 +3129,32 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `uuid` | `str` | 是 | 文本形式的 UUID。只有拥有 `auth` 的插件才能更改。 |
 | `properties` | `list:nbt` | 是 | 会话服务器提供的玩家信息，是由含 `name`、`value` 以及（已签名时）`signature` 的复合标签组成的列表。皮肤位于名为 `textures` 的一项中。 |
 | `reason` | `text` | 是 | 取消时的拒绝原因。 |
+
+## player_input
+
+玩家的客户端报告其按住的移动键，每次变化时发送。此事件先于按键的效果（如潜行）触发。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 245 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `input` | `i32` | 否 | 当前按住的按键之和：前进 1、后退 2、左 4、右 8、跳跃 16、潜行 32、疾跑 64。 |
+
+## player_statistic
+
+玩家的一项统计增加了。在该玩家的 tick 处理结束时触发，每增加一次触发一次。取消会撤回增加。统计时间和距离的项目每个 tick 都会增加，不会通知。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 246 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `kind` | `str` | 否 | 统计的种类，例如 `minecraft:custom`、`minecraft:mined` 或 `minecraft:killed`。 |
+| `value` | `str` | 否 | 统计的对象：方块、物品、实体类型，或者对于 `minecraft:custom`，统计自身的名称，例如 `minecraft:jump`。 |
+| `from` | `i32` | 否 | 原来的值。 |
+| `to` | `i32` | 否 | 现在的值。 |

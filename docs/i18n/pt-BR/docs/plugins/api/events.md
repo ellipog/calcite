@@ -1247,6 +1247,7 @@ Um jogador está prestes a golpear com a própria mão uma entidade ao seu alcan
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade, que pode ser um jogador. |
+| `sweep` | `bool` | não | Se um ataque em área a atinge, depois do golpe em outra entidade. Enviado por hosts a partir da 1.21. Opcional. |
 
 ## player_boxes_changed
 
@@ -3128,3 +3129,32 @@ Já se sabe quem é um cliente, pelo servidor de sessões, pelo provedor de aute
 | `uuid` | `str` | sim | O UUID como texto. Só um plugin com `auth` pode alterá-lo. |
 | `properties` | `list:nbt` | sim | O que o servidor de sessões diz dele, uma lista de compostos com `name`, `value` e, se assinada, `signature`. A skin está na chamada `textures`. |
 | `reason` | `text` | sim | Por que é recusado, se cancelado. |
+
+## player_input
+
+O cliente de um jogador diz quais teclas de movimento ele está segurando, o que faz a cada vez que isso muda. Vem antes do que as teclas fazem, como agachar.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 245 | 1.21 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `input` | `i32` | não | As teclas que ele segura agora, somadas: 1 para frente, 2 para trás, 4 para a esquerda, 8 para a direita, 16 para pular, 32 para agachar e 64 para correr. |
+
+## player_statistic
+
+Uma estatística de um jogador subiu. Vem quando a parte dele no tick termina, uma vez para cada subida. Cancelar desfaz a subida. As que contam tempo e distância sobem a cada tick e não são avisadas.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 246 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `kind` | `str` | não | O tipo de estatística, como `minecraft:custom`, `minecraft:mined` ou `minecraft:killed`. |
+| `value` | `str` | não | O que ela conta: um bloco, um item, um tipo de entidade ou, para `minecraft:custom`, o próprio nome, como `minecraft:jump`. |
+| `from` | `i32` | não | O que era. |
+| `to` | `i32` | não | O que é agora. |

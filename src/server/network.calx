@@ -85,7 +85,7 @@ import plugin.abi_v1.{EVENT_PLAYER_BOXES_CHANGED}
 import plugin.abi_v1.{EVENT_BLOCK_PLACED, EVENT_BLOCK_PLACE, EVENT_CRAFT_ITEM, EVENT_INVENTORY_CLICK, EVENT_ITEM_DROP, EVENT_PLAYER_ATTACK_ENTITY, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_USE_ITEM}
 import plugin.abi_v1.{EVENT_PLAYER_ACTION, EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_EQUIPMENT_CHANGED, EVENT_PLAYER_RESPAWN}
 import plugin.abi_v1.{EVENT_WEATHER_CHANGE}
-import plugin.abi_v1.{EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
+import plugin.abi_v1.{EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_INPUT, EVENT_PLAYER_STATISTIC, EVENT_PLAYER_TELEPORT, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
 import plugin.abi_v1.{EVENT_VIRTUAL_INTERACT, VIRTUAL_INTERACT_ACTION_ATTACK, VIRTUAL_INTERACT_ACTION_INTERACT}
 import plugin.abi_v1.{EVENT_ADVANCEMENT_CRITERION, EVENT_ADVANCEMENT_DONE, EVENT_BLOCK_HARVEST, EVENT_BOOK_EDIT, EVENT_BUCKET_ENTITY, EVENT_DEEP_SLEEP, EVENT_EGG_THROW, EVENT_ELYTRA_BOOST, EVENT_FALLING_BLOCK_LAND, EVENT_FLOWER_POT, EVENT_INVENTORY_SLOT_CHANGE, EVENT_LECTERN_TAKE, EVENT_MOVE_FAILED, EVENT_PLAYER_GAME_MODE, EVENT_PLAYER_DIG_ABORT, EVENT_PLAYER_JOIN_PLACE, EVENT_PLAYER_JUMP, EVENT_PLAYER_RIPTIDE, EVENT_PLAYER_VELOCITY, EVENT_RECIPE_DISCOVER, EVENT_SIGN_OPEN, EVENT_PLAYER_HIT_BLOCK, EVENT_PLAYER_RELEASE_ITEM, EVENT_PLAYER_STEP, EVENT_PLAYER_ITEM_WEAR, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING, EVENT_RESOURCE_PACK_STATUS, HAND_MAIN, RESOURCE_PACK_ACTION_ACCEPTED, RESOURCE_PACK_ACTION_DECLINED, RESOURCE_PACK_ACTION_DISCARDED, RESOURCE_PACK_ACTION_DOWNLOADED, RESOURCE_PACK_ACTION_FAILED_DOWNLOAD, RESOURCE_PACK_ACTION_FAILED_RELOAD, RESOURCE_PACK_ACTION_INVALID_URL, RESOURCE_PACK_ACTION_SUCCESSFULLY_LOADED}
 import plugin.loader.{AheadAsk, EventOutcome}
@@ -98726,6 +98726,27 @@ impl Network {
         return not self.client_player_event(mut con, EVENT_PLAYER_TOGGLE, fields).cancelled
     }
 
+    // Plugins' `player_input` for `con`, whose client says they hold the keys `flags` (CAL-2835).
+    fn input_told(mut self, con: mut Connection, flags: u8) {
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("input"), Tag.Int(i32(flags & 127)))
+        _ = self.client_player_event(mut con, EVENT_PLAYER_INPUT, fields)
+    }
+
+    // Plugins' `player_statistic` for each of `con`'s statistics that went up since they last heard, taken
+    // back where one says so (CAL-2835).
+    fn statistics_told(mut self, con: mut Connection) {
+        for raised in con.player.stats.take_told() {
+            if con.gone or con.closing { return }
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("kind"), Tag.Str(raised.kind.copy()))
+            fields.insert(String("value"), Tag.Str(raised.value.copy()))
+            fields.insert(String("from"), Tag.Int(raised.from))
+            fields.insert(String("to"), Tag.Int(raised.to))
+            if self.client_player_event(mut con, EVENT_PLAYER_STATISTIC, fields).cancelled { con.player.stats.take_back(raised) }
+        }
+    }
+
     // Plugins' `player_food` for `con`, whose food is about to be `to` for `why`, by eating `item`
     // where it's that: what it's to be, or none where one leaves it as it is (CAL-2835).
     fn food_let(mut self, con: mut Connection, to: i32, item: Tag?, why: str) -> i32? {
@@ -108943,11 +108964,13 @@ impl Network {
         // more, the time since they died where they're alive, `isAlive`, their time crouching where
         // they hold the key down, `isDiscrete`, and the time since they rested where they're awake
         // (D574).
+        con.player.stats.telling = self.plugins_listen(EVENT_PLAYER_STATISTIC)
         con.player.stats.award_tick_stats(
             con.player.entity_data.float(HEALTH) > 0.0f32 and not con.player.removed,
             (i32(con.player.entity_data.byte(SHARED_FLAGS)) & CROUCHING_FLAG) != 0,
             con.player.sleeping == none,
         )
+        if con.player.stats.has_told() { self.statistics_told(mut con) }
         if con.player.stats.has_scored() {
             self.stat_scores(mut con)
         }
@@ -123646,6 +123669,7 @@ impl Network {
             PlayIn.PlayerInput(i) => {
                 // The input's kept whether the client's loaded or not, `setLastClientInput`; only
                 // the action and the crouch wait for it, as `handlePlayerInput` has them (CAL-705).
+                if self.plugins_listen(EVENT_PLAYER_INPUT) { self.input_told(mut con, i.flags) }
                 con.player.input_flags = i.flags
                 if client_loaded(con) {
                     self.acted(mut con)
@@ -128777,7 +128801,7 @@ impl Network {
                 Swept.Living(at, _) => at,
                 Swept.Player(at, _) => if let held = self.connections[at] { if let c = held.value { c.player.entity_id } else { -1 } } else { -1 },
             }
-            if self.attack_let(mut con, d, id) { let_through.push(s) }
+            if self.attack_let(mut con, d, id, true) { let_through.push(s) }
         }
         return let_through
     }
@@ -130000,16 +130024,18 @@ impl Network {
         if not self.plugins_listen(EVENT_PLAYER_ATTACK_ENTITY) or id == con.player.entity_id { return true }
         let d = con.player.dim
         if not self.living_ready(d) or not self.entity_interact_in_reach(con, d, id) or not self.charged(con) { return true }
-        return self.attack_let(mut con, d, id)
+        return self.attack_let(mut con, d, id, false)
     }
 
-    fn attack_let(mut self, con: mut Connection, d: usize, id: i32) -> bool {
+    // `may_attack` of one that's hit, `swept` where a sweep meets it.
+    fn attack_let(mut self, con: mut Connection, d: usize, id: i32, swept: bool) -> bool {
         let target = self.entity_interact_handle(id) else return true
         let lent = self.lend_player(con)
         if not lent { return true }
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
         fields.insert(String("entity"), Tag.Long(i64.wrap(target)))
+        fields.insert(String("sweep"), Tag.Byte(if swept { 1i8 } else { 0i8 }))
         let non_player = if target == mob_handle(id) { some((d, id)) } else { none }
         let outcome = self.slot_event_with_inventory(con.conn.slot(), EVENT_PLAYER_ATTACK_ENTITY, fields, true, none, target: non_player)
         self.take_lent(mut con, lent)
@@ -166544,7 +166570,7 @@ impl Network {
         self.movement = some(m)
         if stabs.is_empty() or not self.plugins_listen(EVENT_PLAYER_ATTACK_ENTITY) { return stabs }
         var let_through = List<Stab>()
-        for s in stabs { if self.attack_let(mut con, d, s.target) { let_through.push(s) } }
+        for s in stabs { if self.attack_let(mut con, d, s.target, false) { let_through.push(s) } }
         return let_through
     }
 
