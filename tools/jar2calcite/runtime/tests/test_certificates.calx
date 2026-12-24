@@ -41,6 +41,7 @@ fn main() {
     passes(mut vm, files)
     passes(mut vm, old_files)
     passes(mut vm, nonsense)
+    passes(mut vm, claims)
     println("certificates: all passed")
 }
 
@@ -453,6 +454,92 @@ fn old_files(vm: mut Vm) ! Thrown {
         if let ok = certificates.load(mut vm, s, part, NULL) {
             assert(n >= 12, "{n} bytes are no file")
         }
+    }
+}
+
+// Lengths that say there's far more than there is, wherever one can be. Sizes have 32 bits in WebAssembly, so
+// they're the largest that fit as well as some that don't.
+const CLAIMS: [[u8; 5]; 5] = [[0x84, 0xFF, 0xFF, 0xFF, 0xFF], [0x84, 0x7F, 0xFF, 0xFF, 0xFF], [0x83, 0xFF, 0xFF, 0xFF, 0x00], [0x88, 0xFF, 0xFF, 0xFF, 0xFF], [0xFF, 0xFF, 0xFF, 0xFF, 0xFF]]
+
+fn with_claim(good: List<u8>, at: usize, claim: [u8; 5], instead: bool) -> List<u8> {
+    var out = good[..at].copy()
+    out.extend(claim[..])
+    let after = if instead { (at + 5).min(good.len()) } else { (at + 1).min(good.len()) }
+    out.extend(good[after..])
+    return out
+}
+
+fn claims(vm: mut Vm) ! Thrown {
+    let kind = text(mut vm, "X.509")
+    let factory = try certificates.factory(mut vm, kind)
+    let good = try der(mut vm, SERVER)
+    let s = try new_store(mut vm, "PKCS12")
+    let kept = [try der(mut vm, STORE), try der(mut vm, OLD_STORE), try der(mut vm, TRUST_STORE)]
+    for claim in CLAIMS {
+        for instead in [true, false] {
+            for at in 0..good.len() {
+                let b = with_claim(good, at, claim, instead)
+                if let ok(c) = certificates.new_certificate(mut vm, b) {
+                    _ = try certificates.other_names(mut vm, c)
+                    _ = try certificates.usage(mut vm, c)
+                    _ = try certificates.purposes(mut vm, c)
+                    _ = try certificates.path_length(mut vm, c)
+                    _ = try certificates.public_key(mut vm, c)
+                }
+            }
+            // From a stream, which only has what it has.
+            for at in 1usize..12 {
+                let from = try stream(mut vm, with_claim(good, at, claim, instead))
+                if let ok(c) = certificates.generate(mut vm, factory, from) {
+                    _ = try certificates.serial(mut vm, c)
+                }
+            }
+            // Without a password nothing's hashed, so this gets to what's inside.
+            for file in kept {
+                var at: usize = 0
+                while at < file.len() {
+                    let from = try stream(mut vm, with_claim(file, at, claim, instead))
+                    if let ok = certificates.load(mut vm, s, from, NULL) {
+                        _ = try certificates.store_size(mut vm, s)
+                    }
+                    at += if at < 400 { 1 } else { 13 }
+                }
+            }
+        }
+        // And Java's older kind, by its numbers of entries, bytes and certificates.
+        for at in [8usize, 12, 16, 18, 22, 26, 30, 34] {
+            var file: List<u8> = [0xFE, 0xED, 0xFE, 0xED, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1, b'a', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 7, 0, 0, 0, 1]
+            for i in 0..4 {
+                if at + usize.wrap(i) < file.len() {
+                    file[at + usize.wrap(i)] = claim[usize.wrap(i) + 1]
+                }
+            }
+            for _ in 0..20 {
+                file.push(0)
+            }
+            let from = try stream(mut vm, file)
+            if let ok = certificates.load(mut vm, s, from, NULL) {
+                panic("there's no such entry at {at}")
+            }
+        }
+    }
+    // A stream that goes on without an end, and one that says so.
+    var endless: List<u8> = [0x30, 0x84, 0x7F, 0xFF, 0xFF, 0xFF]
+    let long = try stream(mut vm, endless)
+    if let err(e) = certificates.generate(mut vm, factory, long) {
+        is(told(mut vm, e), "java.security.cert.CertificateException: Could not parse certificate: java.io.IOException: Too long: 2147483647 bytes", "two gigabytes")
+    } else {
+        panic("that's no certificate")
+    }
+    endless = "-----BEGIN CERTIFICATE-----\n".to_bytes()
+    for _ in 0..1100000 {
+        endless.push(b'A')
+    }
+    let on = try stream(mut vm, endless)
+    if let err(e) = certificates.generate(mut vm, factory, on) {
+        is(told(mut vm, e), "java.security.cert.CertificateException: Could not parse certificate: java.io.IOException: Incomplete data", "one line of a megabyte")
+    } else {
+        panic("that's no certificate")
     }
 }
 

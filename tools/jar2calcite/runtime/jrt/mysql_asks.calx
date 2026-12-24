@@ -2,15 +2,16 @@ module jrt.mysql_asks
 
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.big_decimal
-import jrt.charsets.{byte_array}
-import jrt.classes.{BATCH_UPDATE_EXCEPTION, BIG_DECIMAL, BIG_INTEGER, MYSQL_BLOB, BOOLEAN, BYTE, BYTE_ARRAY, CHARACTER, DATE as UTIL_DATE, DOUBLE, FLOAT, INSTANT, INTEGER, INT_ARRAY, LOCAL_DATE, LOCAL_DATE_TIME, LOCAL_TIME, LONG, MYSQL_COLUMNS, MYSQL_PARAMETERS, MYSQL_ROWS, SERIAL_BLOB, SHORT, SQLEXCEPTION, SQL_DATE, STRING, TIME, TIMESTAMP}
+import jrt.charsets.{byte_array, text_of_units}
+import jrt.classes.{BATCH_UPDATE_EXCEPTION, BIG_DECIMAL, BIG_INTEGER, MYSQL_BLOB, BOOLEAN, BYTE, BYTE_ARRAY, CHARACTER, DATE as UTIL_DATE, DOUBLE, FLOAT, INSTANT, INTEGER, INT_ARRAY, LOCAL_DATE, LOCAL_DATE_TIME, LOCAL_TIME, LONG, MYSQL_CLOB, MYSQL_COLUMNS, MYSQL_NCLOB, MYSQL_PARAMETERS, MYSQL_ROWS, SERIAL_BLOB, SERIAL_CLOB, SHORT, SQLEXCEPTION, SQL_DATE, STRING, TIME, TIMESTAMP}
 import jrt.data.{Data}
-import jrt.mysql.{KIND, WANTS_KEYS, ask, ask_all, has_plain_backslashes}
+import jrt.mysql.{CHANGES_ROWS, KIND, WANTS_KEYS, ask, ask_all, has_plain_backslashes}
 import jrt.mysql_parts.{Found, Part, changes_too, first_word, gives_no_rows, gives_rows, keys_given, made, quoted, quoted_bytes}
-import jrt.mysql_rows.{close as close_rows, new_rows}
+import jrt.mysql_rows.{CAN_CHANGE, close as close_rows, new_rows}
 import jrt.mysql_talk.{Answer, LONG_LONG}
 import jrt.object.{text_of}
 import jrt.old_dates.{sql_date_text, sql_time_text, stamp_from, stamp_init, stamp_text}
+import jrt.serial_lobs.{bytes_of, units_of_clob}
 import jrt.sql.{batch_init_code_cause, get_code, get_state, sql_error}
 import jrt.streams_io.{drain, read_text}
 import jrt.throwable.{get_message}
@@ -30,6 +31,8 @@ const QUERY_LIMIT: usize = 2
 const FETCH_SIZE: usize = 3
 const CLOSES: usize = 4
 const IS_POOLED: usize = 7
+/// The most bytes of a value it was told.
+pub const MOST_BYTES: usize = 9
 
 const WRONG_USE: str = "S1009"
 const EXECUTE_FAILED: i32 = -3
@@ -102,6 +105,8 @@ fn open_result(vm: mut Vm, s: Ref) -> bool {
     let rows = found else return false
     let goes_back = vm.peek_i(s, KIND) > 0
     let r = new_rows(mut vm, MYSQL_ROWS, rows, s, goes_back)
+    let changes = vm.peek_i(s, CHANGES_ROWS)
+    vm.put_i(r, CAN_CHANGE, changes)
     vm.put_r(s, RESULT, r)
     return true
 }
@@ -278,7 +283,8 @@ pub fn get_connection(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     return try is_usable(mut vm, this)
 }
 
-fn set_number(vm: mut Vm, s: Ref, at: usize, v: i32, name: str) ! Thrown {
+/// Keeps one of its numbers that can't be below 0.
+pub fn set_number(vm: mut Vm, s: Ref, at: usize, v: i32, name: str) ! Thrown {
     _ = try is_usable(mut vm, s)
     if v < 0 {
         fail sql_error(mut vm, SQLEXCEPTION, "Illegal value for {name}().", WRONG_USE)
@@ -338,8 +344,8 @@ pub fn get_result_type(vm: Vm, this: Ref) -> i32 ! Thrown {
 }
 
 //@ com/mysql/cj/jdbc/StatementImpl.getResultSetConcurrency()I
-pub fn get_changes(_this: Ref) -> i32 {
-    return 1007
+pub fn get_changes(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return 1007 + try vm.get_i(this, CHANGES_ROWS)
 }
 
 //@ com/mysql/cj/jdbc/StatementImpl.getResultSetHoldability()I
@@ -589,7 +595,8 @@ pub fn count_parameters(vm: Vm, this: Ref) -> i32 ! Thrown {
 
 // Setting parameters.
 
-fn put(vm: mut Vm, s: Ref, at: i32, sql: own String) ! Thrown {
+/// Sets a parameter to what stands for it in the text.
+pub fn put(vm: mut Vm, s: Ref, at: i32, sql: own String) ! Thrown {
     _ = try is_usable(mut vm, s)
     let most = parameters(vm, s)
     if at < 1 {
@@ -605,7 +612,8 @@ fn put(vm: mut Vm, s: Ref, at: i32, sql: own String) ! Thrown {
     }
 }
 
-fn put_text(vm: mut Vm, s: Ref, at: i32, text: String) ! Thrown {
+/// Sets it to a text.
+pub fn put_text(vm: mut Vm, s: Ref, at: i32, text: String) ! Thrown {
     let c = try is_usable(mut vm, s)
     let plain = has_plain_backslashes(vm, c)
     try put(mut vm, s, at, quoted(text, plain))
@@ -696,8 +704,8 @@ pub fn set_bytes(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
     try put(mut vm, this, at, quoted_bytes(bytes))
 }
 
-// The text of a time without a fraction of nothing, and no finer than MySQL has it.
-fn trimmed(text: String) -> String {
+/// The text of a time without a fraction of nothing, and no finer than MySQL has it.
+pub fn trimmed(text: String) -> String {
     let (whole, fraction) = text.split_once(".") else return text.copy()
     var kept = fraction[..fraction.len().min(6)].copy()
     while kept.ends_with("0") {
@@ -770,11 +778,8 @@ pub fn set_blob(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
         try put(mut vm, this, at, "NULL")
         return
     }
-    if not vm.is_a(v, MYSQL_BLOB) and not vm.is_a(v, SERIAL_BLOB) {
-        fail sql_error(mut vm, SQLEXCEPTION, "Calcite only takes a SerialBlob here, or a Blob that a MySQL connection made", WRONG_USE)
-    }
-    let bytes = vm.peek_r(v, 0)
-    try set_bytes(mut vm, this, at, bytes)
+    let bytes = try bytes_of(mut vm, v)
+    try put(mut vm, this, at, quoted_bytes(bytes))
 }
 
 //@ com/mysql/cj/jdbc/ClientPreparedStatement.setCharacterStream(ILjava/io/Reader;)V
@@ -847,7 +852,11 @@ pub fn set_object(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
             // Java leaves the seconds out where there are none.
             try put(mut vm, this, at, "'{text}'")
         },
-        MYSQL_BLOB => try set_blob(mut vm, this, at, v),
+        MYSQL_BLOB | SERIAL_BLOB => try set_blob(mut vm, this, at, v),
+        MYSQL_CLOB | MYSQL_NCLOB | SERIAL_CLOB => {
+            let units = try units_of_clob(mut vm, v)
+            try put_text(mut vm, this, at, text_of_units(units))
+        },
         _ => {
             let class = vm.class_name(vm.class_at(v))
             fail sql_error(mut vm, SQLEXCEPTION, "Calcite can't write an object of {class} into a statement. As a text or its bytes it can", WRONG_USE)
