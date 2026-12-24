@@ -1,0 +1,193 @@
+/// Checks a plugin's feature types on a running server (CAL-2676): `/place feature` places a feature
+/// of its pack's by calling the plugin, new chunks have the features its pack gives a biome, made on
+/// the chunk workers, a call that fails places nothing, and what isn't its own type is refused.
+module test.plugin_live_features
+
+import std.env.{variable}
+import std.fs.{make_dir_all, write_text}
+import std.path.{join}
+import test.support.hostile.{Rig, answer, stopped}
+import test.support.live_probe.{joined, lines, probe, probe_server, step, went}
+import test.support.plugin_fixture.{live_fixture, run_child}
+
+const ID: str = "probe"
+
+const IMPORTS: str = "AbiError, HEIGHTMAP_WORLD_SURFACE_WG, LOG_LEVEL_ERROR, PROVIDER_FEATURE, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, PROVIDER_WORLDGEN, WorldgenCtx"
+
+// `probe`'s, with a feature's calls, which come on any thread, kept from the live instance.
+const LIVE_CALL: str = "    return abi.live_call("
+const FEATURE_CALL: str = "    if kind == CALL_KIND_PROVIDER \{ return feature(WorldgenCtx \{ token: token \}, input_len) \}\n    return abi.live_call("
+
+const CODE: str = #"
+import std.json.{parse}
+
+struct Probe {
+    asked: i32 = 0
+}
+
+fn refused(ctx: GlobalCtx, provider: u32, target: str, mode: u32, want: str) ! AbiError {
+    match ctx.provider_claim(provider, target, mode, 0) {
+        ok(_) => {
+            ctx.log(LOG_LEVEL_ERROR, "{target}: taken, not {want}")!
+            fail AbiError { code: -1 }
+        },
+        err(e) => {
+            if e.name() != want {
+                ctx.log(LOG_LEVEL_ERROR, "{target}: {e.name()}, not {want}")!
+                fail e
+            }
+        },
+    }
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.provider_claim(PROVIDER_FEATURE, "probe:pillar", PROVIDER_MODE_REPLACE, 0)
+    _ = try ctx.provider_claim(PROVIDER_FEATURE, "probe:broken", PROVIDER_MODE_REPLACE, 0)
+    try refused(ctx, PROVIDER_FEATURE, "probe:pillar", PROVIDER_MODE_REPLACE, "conflict")
+    try refused(ctx, PROVIDER_FEATURE, "minecraft:ore", PROVIDER_MODE_REPLACE, "unsupported")
+    try refused(ctx, PROVIDER_FEATURE, "probe:other", PROVIDER_MODE_WRAP, "bad_argument")
+    try refused(ctx, PROVIDER_FEATURE, "*", PROVIDER_MODE_REPLACE, "bad_argument")
+    // A trusted library places features, but makes no terrain.
+    try refused(ctx, PROVIDER_WORLDGEN, "minecraft:overworld", PROVIDER_MODE_REPLACE, "unsupported")
+}
+
+fn feature(ctx: WorldgenCtx, input_len: u32) -> i32 {
+    var input = List<u8>()
+    input.reserve(usize(input_len))
+    let n = abi.invocation_input(ctx.token, mut input)
+    if n < 0 { return n }
+    return match placed(ctx, input) {
+        ok(any) => abi.invocation_output(ctx.token, [if any { 1 } else { 0 }]),
+        err(e) => e.code,
+    }
+}
+
+fn number(input: List<u8>, i: usize) -> i32 { return i32.wrap(u32_le(input, i * 4)) }
+
+fn row(x: i32, y: i32, z: i32, state: u32) -> List<u8> {
+    var out = List<u8>()
+    for n in [x, y, z] { put_u32_le(mut out, u32.wrap(n)) }
+    put_u32_le(mut out, state)
+    return out
+}
+
+// A column of `height` blocks where it's asked to, or on the ground `drop` below, its top another
+// block one time in two.
+fn placed(ctx: WorldgenCtx, input: List<u8>) -> bool ! AbiError {
+    let (x, y, z) = (number(input, 1), number(input, 2), number(input, 3))
+    let given = parse(String.from_utf8(input[24..].copy())!)!
+    let kind = given.get("type")!.as_str()!
+    let gold = try ctx.block_state_resolve("minecraft:gold_block")
+    if kind == "probe:broken" {
+        try ctx.worldgen_blocks_write(row(x, y, z, gold))
+        // Past what a feature may write.
+        try ctx.worldgen_blocks_write(row(x + 100, y, z, gold))
+        return true
+    }
+    let height = i32.wrap(given.get("height")!.as_i64()!)
+    let top = if try ctx.worldgen_random_next(1) == 0 { gold } else { try ctx.block_state_resolve("minecraft:diamond_block") }
+    let ground = try ctx.worldgen_height(HEIGHTMAP_WORLD_SURFACE_WG, x, z)
+    if given.get("tell") != none {
+        let under = try ctx.worldgen_blocks_read(x, y - 1, z, x + 1, y, z)
+        ctx.log(LOG_LEVEL_INFO, "{kind} at {x} {y} {z} of {number(input, 4)} and {number(input, 5)}, ground {ground}, over {try ctx.block_state_name(u32_le(under, 0))}, {under.len()} bytes")!
+    }
+    var blocks = List<u8>()
+    for i in 0..height { blocks.extend(row(x, y + i, z, if i == height - 1 { top } else { gold })) }
+    try ctx.worldgen_blocks_write(blocks)
+    return height > 0
+}
+
+impl Probe {
+    fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        _ = (ctx, what, input.len())
+        self.asked += 1
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        _ = (world, player)
+        self.asked += 1
+        // A live call places no feature.
+        var drew = 0
+        say(ctx, "step {n}: {AbiError { code: abi.worldgen_random_next(ctx.token, 5, mut drew) }.name()}")
+    }
+}
+"#
+
+fn write(dir: String, file: str, text: String) {
+    let at = join(dir.copy(), String(file))
+    make_dir_all(at[..at.find_last("/")!].copy())!
+    write_text(at, text)!
+}
+
+fn asks(rig: mut Rig, got: mut List<String>, command: String) {
+    got.push("{command}: {answer(mut rig, command.copy()).trim()}")
+    rig.tick_n(2)
+    got.extend(lines(mut rig))
+}
+
+pub fn main() {
+    if variable("CALCITE_LIVE_FEATURES") == none {
+        let code = probe(IMPORTS, CODE).replace(LIVE_CALL, FEATURE_CALL)
+        let built = live_fixture("features", ID, code, "\"live\", \"providers\"") else return
+        run_child("plugin_live_features", "CALCITE_LIVE_FEATURES", built)
+        println("ok")
+        return
+    }
+    let dir = variable("CALCITE_LIVE_FEATURES")!
+    let data = join(dir.copy(), "plugins/probe/data")
+    write(data, "probe/worldgen/feature/pillar.json", String(#"{"type":"probe:pillar","height":3,"tell":true}"#))
+    write(data, "probe/worldgen/feature/quiet.json", String(#"{"type":"probe:pillar","height":3}"#))
+    write(data, "probe/worldgen/feature/none.json", String(#"{"type":"probe:pillar","height":0}"#))
+    write(data, "probe/worldgen/feature/broken.json", String(#"{"type":"probe:broken"}"#))
+    // One of vanilla's that holds the plugin's, picked by a draw and placed where another says.
+    write(data, "probe/worldgen/placed_feature/quiet.json", String(#"{"feature":"probe:quiet","placement":[{"type":"minecraft:count","count":4},{"type":"minecraft:in_square"},{"type":"minecraft:heightmap","heightmap":"WORLD_SURFACE_WG"}]}"#))
+    write(data, "minecraft/worldgen/biome/the_end.json", String(##"{"carvers":[],"downfall":0.5,"effects":{"water_color":"#3f76e4"},"features":[[],[],[],[],["minecraft:end_spike"],[],[],[],[],[],["minecraft:end_platform","probe:quiet"]],"has_precipitation":false,"temperature":0.5}"##))
+    var rig = probe_server(dir, ID, worldgen: true)
+    var got = List<String>()
+    let steve = joined(mut rig, "Steve")
+    got.extend(step(mut rig, steve, 0))
+    asks(mut rig, mut got, String("place feature probe:pillar 5 -60 5"))
+    asks(mut rig, mut got, String("execute if block 5 -59 5 gold_block"))
+    asks(mut rig, mut got, String("place feature probe:none 7 -60 5"))
+    asks(mut rig, mut got, String("place feature probe:broken 9 -60 5"))
+    asks(mut rig, mut got, String("execute if block 9 -60 5 gold_block"))
+    asks(mut rig, mut got, String("place feature minecraft:pile_hay 11 -60 5"))
+
+    // The End's middle, whose chunks nobody has been to.
+    rig.console(String("execute in minecraft:the_end run forceload add 0 0 31 31"))
+    var ready = false
+    for _ in 0..200 {
+        rig.tick_n(5)
+        if answer(mut rig, String("execute in minecraft:the_end if loaded 31 60 31 if loaded 0 60 0 if loaded 0 60 31 if loaded 31 60 0")).contains("passed") {
+            ready = true
+            break
+        }
+    }
+    assert(ready, "the End's chunks never loaded")
+    for (x, z) in [(0, 0), (16, 0), (0, 16), (16, 16)] {
+        for block in ["gold_block", "diamond_block"] {
+            asks(mut rig, mut got, "execute in minecraft:the_end run fill {x} 30 {z} {x + 15} 90 {z + 15} air replace {block}")
+        }
+    }
+    went(got, [
+        "step 0: wrong_scope",
+        "place feature probe:pillar 5 -60 5: Placed \"probe:pillar\" at 5, -60, 5",
+        "probe:pillar at 5 -60 5 of -64 and 384, ground -60, over minecraft:grass_block[snowy=false], 16 bytes",
+        "execute if block 5 -59 5 gold_block: Test passed",
+        "place feature probe:none 7 -60 5: Failed to place feature",
+        "place feature probe:broken 9 -60 5: Failed to place feature",
+        "fault in feature.place: returned -11 (out_of_region)",
+        "execute if block 9 -60 5 gold_block: Test passed",
+        "place feature minecraft:pile_hay 11 -60 5: Failed to place feature",
+        "execute in minecraft:the_end run fill 0 30 0 15 90 15 air replace gold_block: Successfully filled 10 block(s)",
+        "execute in minecraft:the_end run fill 0 30 0 15 90 15 air replace diamond_block: Successfully filled 2 block(s)",
+        "execute in minecraft:the_end run fill 16 30 0 31 90 15 air replace gold_block: Successfully filled 10 block(s)",
+        "execute in minecraft:the_end run fill 16 30 0 31 90 15 air replace diamond_block: Successfully filled 2 block(s)",
+        "execute in minecraft:the_end run fill 0 30 16 15 90 31 air replace gold_block: Successfully filled 12 block(s)",
+        "execute in minecraft:the_end run fill 0 30 16 15 90 31 air replace diamond_block: No blocks were filled",
+        "execute in minecraft:the_end run fill 16 30 16 31 90 31 air replace gold_block: Successfully filled 10 block(s)",
+        "execute in minecraft:the_end run fill 16 30 16 31 90 31 air replace diamond_block: Successfully filled 2 block(s)",
+    ])
+    stopped(mut rig)
+}

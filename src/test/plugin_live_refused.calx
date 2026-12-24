@@ -1,0 +1,117 @@
+/// Checks plugins' event handlers are asked before a live instance is told (CAL-2676): what a
+/// projectile hits and an entity's trip through a portal, each told once where they let it be and
+/// not at all where one refuses it.
+module test.plugin_live_refused
+
+import std.env.{variable}
+import test.support.hostile.{Rig, answer, stopped}
+import test.support.live_probe.{joined, lines, probe, probe_server, step, went}
+import test.support.plugin_fixture.{live_fixture, run_child}
+
+const ID: str = "probe"
+
+const IMPORTS: str = "AbiError, EVENT_PORTAL_USE, EVENT_PROJECTILE_HIT, Entity, LIVE_CALL_ENTITY_LOAD, LIVE_CALL_ENTITY_SAVE, LIVE_CALL_ENTITY_UNLOAD, LIVE_CALL_PROJECTILE_HIT, Location, PRIORITY_NORMAL, REGISTRY_BLOCK, REGISTRY_ENTITY_TYPE, RegionCtx"
+
+const CODE: str = #"
+import std.nbt.{Tag}
+
+struct Probe {
+    traveller: u64 = 0
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "wheel", nbt("\{template:'minecraft:stone',callbacks:['projectile']\}"))
+    _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "crate", nbt("\{template:'minecraft:interaction',width:0.8f,height:0.8f\}"))
+    _ = try ctx.event_subscribe(EVENT_PROJECTILE_HIT, PRIORITY_NORMAL)
+    _ = try ctx.event_subscribe(EVENT_PORTAL_USE, PRIORITY_NORMAL)
+}
+
+// An event, which comes outside the live instance: it's refused south of z = 0.
+fn asked(ctx: RegionCtx, id: u32) ! AbiError {
+    var input = List<u8>()
+    let n = abi.invocation_input(ctx.token, mut input)
+    if n < 0 { fail AbiError { code: n } }
+    var at: usize = 0
+    let Tag.Compound(m) = decode_any(input, mut at)! else fail AbiError { code: -1 }
+    let key = if id == EVENT_PORTAL_USE { "entity" } else { "projectile" }
+    let Tag.Long(raw) = m[key] else fail AbiError { code: -1 }
+    let refused = (try ctx.entity_snapshot(Entity { raw: u64.wrap(raw) })).z < 0.0
+    if refused { try ctx.event_cancel(true) }
+    try ctx.log(LOG_LEVEL_INFO, "{if id == EVENT_PORTAL_USE { "trip" } else { "hit" }} {if refused { "refused" } else { "let" }}")
+}
+
+fn event(token: u64, id: u32) -> i32 {
+    return match asked(RegionCtx { token: token }, id) {
+        ok => 0,
+        err(e) => e.code,
+    }
+}
+
+impl Probe {
+    fn other(self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        if what == 1000 {
+            say(ctx, "told of a callback")
+        } else if what == LIVE_CALL_PROJECTILE_HIT {
+            say(ctx, "told of a hit at {i32.wrap(u32_le(input, 32))}")
+        } else if self.traveller != 0 and (what == LIVE_CALL_ENTITY_SAVE or what == LIVE_CALL_ENTITY_UNLOAD or what == LIVE_CALL_ENTITY_LOAD) {
+            say(ctx, if what == LIVE_CALL_ENTITY_SAVE { "save" } else if what == LIVE_CALL_ENTITY_LOAD { "load" } else { "unload" })
+        }
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        _ = player
+        let z = if n == 0 { -9.5 } else { 10.5 }
+        let e = try ctx.live_entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "probe:crate"), Location { x: 6.5, y: -60.0, z: z, yaw: 0.0f32, pitch: 0.0f32 }, [])
+        _ = try ctx.live_entity_block_effects(e, true)
+        self.traveller = e.raw
+    }
+}
+"#
+
+// What was said over `n` ticks.
+fn after(rig: mut Rig, n: i32) -> List<String> {
+    rig.tick_n(n)
+    return lines(mut rig)
+}
+
+pub fn main() {
+    if variable("CALCITE_LIVE_REFUSED") == none {
+        let code = probe(IMPORTS, CODE).replace("    return abi.live_call(token,", "    if kind == 0 \{ return event(token, u32.wrap(target)) \}\n    return abi.live_call(token,")
+        let built = live_fixture("refused", ID, code, "\"live\", \"registries\", \"modded_clients\", \"events\"") else return
+        run_child("plugin_live_refused", "CALCITE_LIVE_REFUSED", built)
+        println("ok")
+        return
+    }
+    var rig = probe_server(variable("CALCITE_LIVE_REFUSED")!, ID)
+    let steve = joined(mut rig, "Steve")
+    var got = List<String>()
+    for z in [3, -3] { rig.console("setblock 12 -50 {z} probe:wheel") }
+    _ = after(mut rig, 3)
+    for (kind, z) in [("arrow", 3), ("arrow", -3), ("snowball", 3), ("snowball", -3)] {
+        rig.console("summon {kind} 2.5 -49.5 {f64(z) + 0.5} \{NoGravity:1b,Motion:[1.5d,0d,0d]\}")
+        got.push("{kind} {z}: {after(mut rig, 12)}")
+        rig.console("kill @e[type={kind}]")
+        _ = after(mut rig, 6)
+    }
+
+    // The one that's refused stays, and isn't asked about again while it's in the portal.
+    for z in [-10, 10] {
+        rig.console("fill 5 -61 {z} 8 -57 {z} obsidian")
+        rig.console("fill 6 -60 {z} 7 -58 {z} nether_portal[axis=x] strict")
+    }
+    for n in 0..2 {
+        var said = step(mut rig, steve, n)
+        said.extend(after(mut rig, 12))
+        got.push("trip {n}: {said} {answer(mut rig, "execute if entity @e[type=probe:crate,x=6.5,y=-60,z={if n == 0 { "-9.5" } else { "10.5" }},distance=..2]")}")
+    }
+    stopped(mut rig)
+    went(got, [
+        "arrow 3: [hit let, told of a callback, told of a hit at 3]",
+        "arrow -3: [hit refused]",
+        "snowball 3: [hit let, told of a callback, told of a hit at 3]",
+        "snowball -3: [hit refused]",
+        "trip 0: [load, trip refused] Test passed. Count: 1",
+        "trip 1: [load, trip let, save, unload, load] Test failed",
+    ])
+}
