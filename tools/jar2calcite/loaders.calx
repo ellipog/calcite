@@ -9,6 +9,7 @@ import tools.jar2calcite.jar.{check_sizes, is_javas_own, service_in}
 import tools.jar2calcite.licences.{notices}
 import tools.jar2calcite.marks.{marks}
 import tools.jar2calcite.maven.{Artifact, CENTRAL, Store, artifact}
+import tools.jar2calcite.moved.{put_back}
 import tools.jar2calcite.rewrites.{rewritten}
 import tools.jar2calcite.renames.{Rule, moved, moved_class, moved_text}
 import tools.repo.{root}
@@ -86,6 +87,8 @@ pub struct LibraryJar {
     pub old_names: Shared<Map<String, String>>? = none
     /// The packages the plugin renames in it before it opens it.
     rules: List<Rule> = []
+    /// What its code calls the packages of a library that Calx has classes for, each with its first name.
+    pub first_names: List<(String, String)> = []
     /// Where it was got from and its SHA-256, if the plugin downloads it, for the bundle's notes.
     pub got_from: String = ""
 }
@@ -156,6 +159,11 @@ impl LibraryJar {
         self.services = self.services.map(|s| (moved(rules, s.0), s.1.map(|p| moved_text(rules, p))))
     }
 
+    /// What the names of its classes come to, once they're renamed by `rules`: see `marks.calx`.
+    pub fn names_mark(self, rules: List<Rule>) -> i64 {
+        return marks(self.archive, rules).1
+    }
+
     /// Whether it and `other` have the same classes, by their names once they're renamed.
     pub fn has_same_names(self, other: LibraryJar) -> bool {
         return self.marks.1 == other.marks.1
@@ -206,9 +214,10 @@ impl LibraryJar {
         match read_class(bytes) {
             ok(c) => {
                 let its_own = rewritten(c)
-                var made = if self.rules.is_empty() { its_own } else { moved_class(self.rules, its_own) }
-                made.old_names = self.old_names.copy()
-                return some(made)
+                var made: List<ClassFile> = [if self.rules.is_empty() { its_own } else { moved_class(self.rules, its_own) }]
+                put_back(mut made, self.first_names, with_files: false)
+                made[0].old_names = self.old_names.copy()
+                return some(made[0].copy())
             },
             err(e) => fail "{class} in {self.name}: {e}",
         }
@@ -237,6 +246,13 @@ impl LibraryJar {
 
     pub fn notices(self) -> List<(String, String)> ! Error {
         return try notices(self.name, self.licence, self.about, self.source, self.archive)
+    }
+}
+
+impl Stand {
+    // `NAME` of `GROUP:NAME`.
+    fn name(self) -> String {
+        return self.library[(self.library.find(":") ?? 0) + 1..].copy()
     }
 }
 
@@ -294,12 +310,13 @@ struct Offer {
     word: String
 }
 
-// A library that a plugin has to bring itself and that can't be in a converted one, with classes in Calx in its
-// place.
+// A library that can't be in a converted plugin, with classes in Calx in its place.
 struct Stand {
     /// As `GROUP:NAME`.
     library: String
     packages: List<String>
+    /// Whether Paper has it, so that every plugin finds those. Otherwise a plugin has to bring it.
+    is_papers: bool
     /// Whether the program has those classes. The library's own tests, which have no plugins, do.
     is_in: bool = true
 }
@@ -311,6 +328,8 @@ pub struct World {
     /// Packages that are Paper's and can't be in a plugin, and why.
     without: List<(String, String)> = []
     offers: List<Offer> = []
+    /// Those of the words in `offers` and the names in `stands` that a plugin has in a text.
+    words: Set<String> = Set()
     /// The services that a class in Calx provides and that a program asked for, by their Java names.
     pub offered: List<(String, String)> = []
     pub libraries: List<LibraryJar> = []
@@ -334,6 +353,9 @@ pub struct World {
     pub notes: List<String> = []
     /// Each plugin's bootstrapper, by the name the program has for it, or nothing.
     pub boots: List<Boot> = []
+    /// The jars that plugins open themselves and whose licences don't let them be in one: whose it is, what it's
+    /// known by, and whether classes in Calx are in its place.
+    pub left_out: List<(usize, i64, bool)> = []
 }
 
 /// A plugin's bootstrapper, and whether that makes the plugin (`createPlugin`).
@@ -377,11 +399,11 @@ pub fn new_world(store: own Store) -> World ! Error {
                 }
                 w.offers.push(Offer { service: words[1].replace(".", "/"), class: words[2].copy(), word: if words.len() > 3 { words[3].copy() } else { String() } })
             },
-            "stands" => {
+            "stands" | "ours" => {
                 if words.len() < 3 or words[1].split(":").len() != 2 {
-                    fail "{LIST}:{i + 1}: expected `stands GROUP:NAME PACKAGES...`"
+                    fail "{LIST}:{i + 1}: expected `{words[0]} GROUP:NAME PACKAGES...`"
                 }
-                w.stands.push(Stand { library: words[1].copy(), packages: words[2..] })
+                w.stands.push(Stand { library: words[1].copy(), packages: words[2..], is_papers: words[0] == "ours" })
             },
             "without" => {
                 if words.len() < 3 {
@@ -462,11 +484,14 @@ impl World {
                 }
             }
         }
+        self.find_words()
         // A plugin that gets the library as it runs has its name in a text. One with a copy of its own has that.
         for i in 0..self.stands.len() {
             let s = self.stands[i].copy()
-            let its_name = s.library[(s.library.find(":") ?? 0) + 1..].copy()
-            let is_asked_for = refused.contains(s.library) or self.loaders.any(|l| l.classes.any(|c| c.mentions(its_name)))
+            if s.is_papers {
+                continue
+            }
+            let is_asked_for = refused.contains(s.library) or self.words.contains(s.name())
             var is_brought = false
             for (name, _) in self.homes {
                 is_brought = is_brought or s.packages.any(|p| name.starts_with(p))
@@ -475,9 +500,50 @@ impl World {
         }
     }
 
+    // Looks for the words in the plugins' own code, and in that of the jars in theirs.
+    fn find_words(mut self) {
+        var wanted = self.offers.map(|o| o.word.copy())
+        wanted.extend(self.stands.map(|s| s.name()))
+        for l in self.loaders {
+            for c in l.classes {
+                for w in wanted {
+                    if not self.words.contains(w) and c.mentions(w) {
+                        self.words.insert(w.copy())
+                    }
+                }
+            }
+        }
+        for l in self.libraries {
+            if not l.is_plugins {
+                continue
+            }
+            for c in l.classes() {
+                for w in wanted {
+                    if not self.words.contains(w) and c.mentions(w) {
+                        self.words.insert(w.copy())
+                    }
+                }
+            }
+        }
+    }
+
     /// Whether classes in Calx are in the place of a library, by `GROUP:NAME`, that can't be in a converted plugin.
     pub fn stands_in_for(self, library: String) -> bool {
         return self.stands.any(|s| s.is_in and s.library == library)
+    }
+
+    /// The new names a plugin gives the packages of such a library by `rules`, each with its first one, which the
+    /// classes in Calx have.
+    pub fn first_names(self, library: String, rules: List<Rule>) -> List<(String, String)> {
+        let s = self.stands.find(|s| s.library == library) else return []
+        var out: List<(String, String)> = []
+        for r in rules {
+            let from = "{r.from}/"
+            if s.packages.any(|p| p.starts_with(from) or from.starts_with(p)) {
+                out.push(("{r.to}/", from))
+            }
+        }
+        return out
     }
 
     fn add_home(mut self, name: String, loader: usize) {
@@ -668,7 +734,7 @@ impl World {
     }
 
     fn is_wanted(self, o: Offer) -> bool {
-        return o.word.is_empty() or self.loaders.any(|l| l.classes.any(|c| c.mentions(o.word)))
+        return o.word.is_empty() or self.words.contains(o.word)
     }
 
     /// The classes that provide `service`, by the jars there are, each with the loader that finds it, and

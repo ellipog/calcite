@@ -5,7 +5,7 @@ import std.fs.{is_dir, is_file, list, make_dir_all, metadata, read, read_text, w
 import std.path
 import std.process.{exit}
 import std.time.{Instant}
-import tools.jar2calcite.downloads.{Wishes, jars_downloaded}
+import tools.jar2calcite.downloads.{Refused, Wishes, jars_downloaded}
 import tools.jar2calcite.emit.{Written, write as write_program}
 import tools.jar2calcite.flow.{Names, read_names}
 import tools.jar2calcite.group.{Group, PluginJar, grouped}
@@ -16,6 +16,7 @@ import tools.jar2calcite.library.{Lib, read_library}
 import tools.jar2calcite.licences.{data_notices, judge}
 import tools.jar2calcite.loaders.{Boot, LibraryJar, Member, World, new_world, open_library}
 import tools.jar2calcite.maven.{Artifact, CENTRAL, Store, artifact, is_not_there, open_store}
+import tools.jar2calcite.moved.{put_back}
 import tools.jar2calcite.pack.{Ask, PACKETS, Plan, asks_for, pack, plan, server_files, unheard, write_all}
 import tools.jar2calcite.old_names.{names_for}
 import tools.jar2calcite.program.{Program, shown}
@@ -310,10 +311,10 @@ fn ready(jars: own List<PluginJar>) -> Ready ! Error {
     var members: List<Member> = []
     let table = (try read_text(path.join(runtime_folder(), "jrt/old_names.calx"))) ?? ""
     var notes: List<List<String>> = []
-    var left_out: List<(usize, Artifact, String)> = []
+    var left_out: List<(usize, Refused)> = []
     for (n, p) in group.all.enumerate() {
         var said: List<String> = []
-        var refused: List<(Artifact, String)> = []
+        var refused: List<Refused> = []
         let libraries = try own_libraries(mut store, p.info, wishes, mut said, mut refused)
         var classes = p.jar.classes.copy()
         let old_names = Shared(names_for(table, p.info))
@@ -323,23 +324,34 @@ fn ready(jars: own List<PluginJar>) -> Ready ! Error {
         let named = p.jar.named_in_files(classes)
         var held = jars_within(p.jar, mut said)
         make_event_classes(p.jar, mut held)
-        let downloaded = try jars_downloaded(mut store, p.jar, held, p.info, wishes, say, mut said)
+        let downloaded = try jars_downloaded(mut store, p.jar, held, p.info, wishes, say, mut said, mut refused)
         held.extend(downloaded)
         for i in 0..held.len() {
             held[i].old_names = some(old_names.copy())
         }
-        members.push(Member { classes: classes, libraries: libraries, held: held, services: p.jar.services(), named: named, sees: group.sees(n), refused: refused.map(|r| library_of(r.0)) })
+        members.push(Member { classes: classes, libraries: libraries, held: held, services: p.jar.services(), named: named, sees: group.sees(n), refused: refused.map(|r| library_of(r.artifact)) })
         notes.push(said)
-        for (a, why) in refused {
-            left_out.push((n, a.copy(), why.copy()))
+        for r in refused {
+            left_out.push((n, r.copy()))
         }
     }
     var world = try new_world(store)
+    for (n, r) in left_out {
+        let first = world.first_names(library_of(r.artifact), r.rules)
+        put_back(mut members[n].classes, first, with_files: false)
+        for i in 0..members[n].held.len() {
+            members[n].held[i].first_names.extend(first.copy())
+        }
+    }
     world.add_plugins(members)
-    for (n, a, why) in left_out {
-        let has_ours = world.stands_in_for(library_of(a))
-        let instead: String = if has_ours { "so it has Calcite's own in its place" } else { "so it isn't, and what the plugin calls in it is listed as missing" }
-        notes[n].push("it uses {a.shown()}, which has {why}. That doesn't let it be in a plugin somebody passes on, {instead}")
+    for (n, r) in left_out {
+        let is_there = world.stands_in_for(library_of(r.artifact))
+        if r.mark != 0 {
+            world.left_out.push((n, r.mark, is_there))
+        }
+        let instead = if is_there { "it has Calcite's own in its place" } else if r.is_downloaded { "it isn't, and the plugin doesn't find its classes" } else { "it isn't, and what the plugin calls in it is listed as missing" }
+        let how = if r.is_downloaded { "it downloads {r.artifact.shown()} as it runs" } else { "it uses {r.artifact.shown()}" }
+        notes[n].push("{how}, which has {r.why}. That doesn't let it be in a plugin somebody passes on, so {instead}")
     }
     return Ready { group: group, world: world, notes: notes }
 }
@@ -350,7 +362,7 @@ fn library_of(a: Artifact) -> String {
 
 // The libraries a plugin has Paper download, with what they need. `refused` gets those that can't be in a plugin,
 // with their licences.
-fn own_libraries(store: mut Store, info: PluginInfo, wishes: Wishes, said: mut List<String>, refused: mut List<(Artifact, String)>) -> List<LibraryJar> ! Error {
+fn own_libraries(store: mut Store, info: PluginInfo, wishes: Wishes, said: mut List<String>, refused: mut List<Refused>) -> List<LibraryJar> ! Error {
     var wanted: List<Artifact> = []
     for text in info.libraries {
         match artifact(text) {
@@ -375,7 +387,7 @@ fn own_libraries(store: mut Store, info: PluginInfo, wishes: Wishes, said: mut L
             Fine(id) => (id, false),
             WithSource(id) => (id, true),
             No(why) => {
-                refused.push((r.artifact.copy(), why))
+                refused.push(Refused { artifact: r.artifact.copy(), why: why })
                 continue
             },
         }
