@@ -8,7 +8,7 @@ import jrt.bags.{Bag}
 import jrt.block_host.{BlockHost}
 import jrt.block_table.{FULL_COLLISION}
 import jrt.tile_items.{items_of, with_items}
-import jrt.outside.{Abilities, Border, CommandRun, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Held, Look, Place, RunsAs, Shown, SocketNews, SqlAsk, TerrainWanted, TitleTimes, Uuid, WorldDone, WorldInfo, turned_spot}
+import jrt.outside.{Abilities, Border, CommandRun, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Held, Look, Place, PortCaller, PortState, RunsAs, Shown, SocketNews, SqlAsk, TerrainWanted, TitleTimes, Uuid, WorldDone, WorldInfo, turned_spot}
 import jrt.waits.{HttpAsk, HttpFailure, HttpResult}
 import jrt.packet_host.{PacketHost}
 import std.nbt.{Tag, parse_snbt}
@@ -25,6 +25,15 @@ pub struct FakeSocket {
     pub address: String
     pub news: List<SocketNews> = []
     pub sent: List<u8> = []
+    pub closed: bool = false
+    at: i64
+}
+
+/// A port the plugin listens on: the address it asked for, how it is, and who came to it that the plugin hasn't taken.
+pub struct FakePort {
+    pub address: String
+    pub state: PortState
+    pub callers: List<PortCaller> = []
     pub closed: bool = false
     at: i64
 }
@@ -85,6 +94,14 @@ pub struct Host {
     pub other_end: (fn(mut FakeSocket))? = none
     /// Every connection the plugin has made. A test can add to its news.
     pub sockets: List<FakeSocket> = []
+    /// The addresses, `host:port` or `*:port`, that can't be listened on, each with why.
+    pub no_ports: Map<String, String> = Map()
+    /// Every port the plugin has opened, or asked for.
+    pub ports: List<FakePort> = []
+    /// The numbers of connections that have as much to send as they may.
+    pub slow: Set<i64> = Set()
+    /// Who comes to a port later, and at which time of the clock.
+    pub comes_later: List<(i64, i64, List<SocketNews>)> = []
     pub players: List<FakePlayer> = []
     pub worlds: List<FakeWorld> = []
     /// Entities that aren't players, by their UUID as text.
@@ -341,11 +358,20 @@ impl Host {
             is_asked = is_asked or not s.closed
             is_coming = is_coming or (not s.closed and not s.news.is_empty())
         }
+        for p in self.ports {
+            is_asked = is_asked or not p.closed
+            is_coming = is_coming or (not p.closed and p.at >= self.clock)
+        }
+        // Whoever comes to a port later comes then, and not before.
+        var next = i64.MAX
+        for (when, _, _) in self.comes_later {
+            next = next.min((when - self.clock).max(self.answers_after))
+        }
         if not is_asked {
             return (0, Held.Nothing)
         }
         let most = millis.min(self.held_most)
-        let takes = if is_coming { self.answers_after } else { i64.MAX }
+        let takes = if is_coming { self.answers_after } else { next }
         let took = takes.min(most)
         self.held_most -= took
         self.clock += took
@@ -417,6 +443,63 @@ impl Host {
 
     pub fn socket_close(mut self, number: i64) {
         self.sockets[usize.wrap(number - 1)].closed = true
+    }
+
+    /// Whether a connection that came to a port takes more now. What's sent on one that doesn't is kept until it does.
+    pub fn socket_room(self, number: i64) -> bool {
+        return not self.slow.contains(number)
+    }
+
+    /// Opens a TCP port at a `host:port`, or a `*:port` for every address, for whoever connects to it, and gives its
+    /// number. Port 0 is one the server picks. While a new version of the plugin loads, it isn't open yet.
+    pub fn port_open(mut self, address: String) -> i64 {
+        let asked = i32.parse(address[(address.find_last(":") ?? 0) + 1..].copy()) ?? 0
+        let state = if let why = self.no_ports.find(address) { PortState { why: why.copy() } } else { PortState { port: if asked == 0 { 40000 + i32.wrap(self.ports.len()) } else { asked } } }
+        self.ports.push(FakePort { address: address.copy(), state: state, at: self.clock })
+        return i64.wrap(self.ports.len())
+    }
+
+    /// What there is to know of it now.
+    pub fn port_state(mut self, number: i64) -> PortState {
+        self.let_come()
+        let p = self.ports[usize.wrap(number - 1)].copy()
+        if p.at >= self.clock {
+            return PortState {}
+        }
+        return PortState { port: p.state.port, waiting: p.callers.len(), why: p.state.why }
+    }
+
+    /// The first connection to it that nobody has taken.
+    pub fn port_take(mut self, number: i64) -> PortCaller? {
+        let i = usize.wrap(number - 1)
+        return if self.ports[i].callers.is_empty() { none } else { some(self.ports[i].callers.remove(0)) }
+    }
+
+    /// Closes it, with the connections nobody has taken. The others stay.
+    pub fn port_close(mut self, number: i64) {
+        let i = usize.wrap(number - 1)
+        self.ports[i].closed = true
+        for c in self.ports[i].callers.copy() {
+            self.socket_close(c.number)
+        }
+        self.ports[i].callers.clear()
+    }
+
+    /// Somebody connects to the plugin's port `number`, from a port of their own, and `news` is what comes of it: the
+    /// connection's number.
+    pub fn come_to(mut self, number: i64, news: List<SocketNews>) -> i64 {
+        let here = i64.wrap(self.sockets.len() + 1)
+        let from = PortCaller { number: here, address: String("127.0.0.1"), port: 50000 + i32.wrap(here) }
+        self.sockets.push(FakeSocket { address: "{from.address}:{from.port}", news: news.copy(), at: self.clock - 1 })
+        self.ports[usize.wrap(number - 1)].callers.push(from)
+        return here
+    }
+
+    fn let_come(mut self) {
+        while let i = self.comes_later.position(|c| c.0 <= self.clock) {
+            let (_, number, news) = self.comes_later.remove(i)
+            _ = self.come_to(number, news)
+        }
     }
 
     /// What came of a request. Once it isn't `Waiting`, nothing asks for it again.
