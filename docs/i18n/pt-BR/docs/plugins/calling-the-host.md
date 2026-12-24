@@ -49,6 +49,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `plugin_limits` | Quanta memória o plugin pode ter e quanto da pilha uma chamada pode usar, ambos em bytes. A pilha é 0 para um plugin nativo. | |
 | `last_error` | Por que a última chamada que falhou neste handler falhou, por extenso, ou uma string vazia. | |
 | `log` | Escreve uma linha no log do servidor com o ID do plugin, em um nível `LOG_LEVEL_*`. | `budget_exceeded` acima de 128 linhas ou 64 KiB em um handler. |
+| `console_send` | Escreve uma mensagem no console como ela é, com as cores e sem o ID do plugin. O arquivo de log tem o texto. Para responder a um comando, use `command_reply`. | Como `log`, e `bad_argument` se não for um componente de texto. |
 | `plugin_id` | O ID do plugin em `plugin.toml`. | |
 | `invocation_input` | Os bytes que o host passou para esta chamada. Os atributos fazem a leitura por você. | |
 | `invocation_output` | Define o resultado desta chamada, como a resposta de uma operação de provedor. Os atributos o definem por você. | |
@@ -132,6 +133,7 @@ Uma chamada vê as próprias mudanças na hora: jogadores e entidades onde ela o
 | `player_has_played` | Se um jogador já esteve no servidor. Também no escopo net. | |
 | `players_known` | Todos que têm dados salvos no servidor, com quando foram salvos pela última vez. Ela lê os nomes dos arquivos, então não a cada tick. Só no escopo do servidor. | |
 | `chunk_load` | Carrega um chunk antes de retornar, e o gera se ele não existir. O servidor espera por ele, sem contar nos orçamentos do plugin. 0 quando não pode esperar, como no meio do tick de uma entidade, ou depois que este tick esperou 15 segundos pelos [arquivos](data-and-config.md) e chunks dos plugins. O chunk pode estar lá em um tick posterior. Exige `world_write`. Só no escopo do servidor. | `stale_handle` para um mundo que não está carregado. `bad_argument` além da borda do mundo. `unsupported` em um plugin nativo, para um chunk que não está carregado. |
+| `chunks_load` | Carrega até 4096 chunks como `chunk_load` carrega um, e gera os novos em paralelo. Retorna quantos deles estão carregados então. | Como `chunk_load`, mas sempre `unsupported` em um plugin nativo. `budget_exceeded` para mais. |
 | `world_uuid` | O UUID próprio de um mundo, o mesmo depois de reiniciar. Vem do `uid.dat` do Bukkit na pasta do mundo, quando existe. Também nos escopos de região e global. | `wrong_phase` durante o carregamento. `stale_handle` |
 | `player_op_level` | O nível de um operador pelo UUID, online ou não, e 0 para qualquer outro. Também nos escopos de região, global e net. | `wrong_phase` durante o carregamento. |
 | `player_sound`, `world_sound` | Tocam um som com o nome usado em `/playsound`, em um controle `SOUND_CATEGORY_*`. Também no escopo de região. | `bad_argument` para um nome que não é um ID ou um controle desconhecido. |

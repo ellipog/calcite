@@ -273,6 +273,7 @@ The kinds of async sockets.
 | `tcp` | 0 | A TCP connection. |
 | `udp` | 1 | A UDP socket. |
 | `websocket` | 2 | A WebSocket connection. |
+| `tls` | 3 | A TCP connection encrypted with TLS, to a server whose certificate is always checked. Certificates in PEM after a line break in the address are trusted in place of the system's. |
 
 ### ProtocolState
 

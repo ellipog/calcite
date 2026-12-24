@@ -294,6 +294,7 @@ extern "C" {
 #define CALCITE_V1_SOCKET_KIND_TCP 0u
 #define CALCITE_V1_SOCKET_KIND_UDP 1u
 #define CALCITE_V1_SOCKET_KIND_WEBSOCKET 2u
+#define CALCITE_V1_SOCKET_KIND_TLS 3u
 #define CALCITE_V1_PROTOCOL_STATE_HANDSHAKE 0u
 #define CALCITE_V1_PROTOCOL_STATE_STATUS 1u
 #define CALCITE_V1_PROTOCOL_STATE_LOGIN 2u
@@ -861,6 +862,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_OBJECT_DAMAGE 234u
 #define CALCITE_V1_EVENT_SLIME_PIECES 235u
 #define CALCITE_V1_EVENT_ITEM_SPILL 236u
+#define CALCITE_V1_EVENT_ARMOR_STAND_DEATH 237u
 #define CALCITE_V1_EVENT_PLAYER_JOIN_PLACE 240u
 #define CALCITE_V1_EVENT_LOGIN_PROFILE 241u
 #define CALCITE_V1_EVENT_SIGN_WRITTEN 242u
@@ -2579,13 +2581,20 @@ typedef struct CalciteHostV1 {
     int32_t (*block_update)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);
     int32_t (*structure_look)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* structure_ptr, size_t structure_len, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
     int32_t (*data_upgrade)(void* host, uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_626[14];
+    int32_t (*chunks_load)(void* host, uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t* out);
+    void* reserved_627[13];
     int32_t (*argument_look)(void* host, uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*server_data_packs)(void* host, uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
     int32_t (*connection_go_on)(void* host, uint64_t ctx, uint64_t connection);
     int32_t (*connection_act)(void* host, uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
     int32_t (*connection_mods)(void* host, uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_645[15];
+    int32_t (*advancement_load)(void* host, uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* json_ptr, size_t json_len, uint32_t keep);
+    int32_t (*advancement_remove)(void* host, uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
+    void* reserved_647[3];
+    int32_t (*permission_answers)(void* host, uint64_t ctx, uint32_t on);
+    int32_t (*console_send)(void* host, uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
+    int32_t (*permission_nodes)(void* host, uint64_t ctx, uint64_t seen, uint8_t* out_ptr, size_t out_cap);
+    void* reserved_653[7];
     int32_t (*command_turn)(void* host, uint64_t ctx, int64_t number, uint32_t* out);
     int32_t (*command_check)(void* host, uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
     void* reserved_662[8];
@@ -4553,7 +4562,10 @@ CALCITE_V1_IMPORT("player_send_payload") int32_t calcite_v1_player_send_payload(
  * defaults and the permission provider say, as Bukkit's attachments do. The nodes given are all
  * the plugin says of that player from now on: an empty compound takes back what it said before.
  * Where several plugins say something of one node, the last one to call decides. It holds until
- * the player leaves or the plugin is disabled or reloaded. (ID 507)
+ * the player leaves or the plugin is disabled or reloaded. It counts for Minecraft's commands too,
+ * by the names Paper has: `minecraft.command.op` lets someone who isn't an operator run `/op`, and
+ * so make themselves one. With `require-trusted-plugins=true`, giving Minecraft's commands also
+ * takes `session_op`, and taking them away doesn't. (ID 507)
  */
 CALCITE_V1_IMPORT("player_set_permissions") int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);
 /* The world's scoreboard as it is now, without what this call has asked to change: the NBT
@@ -4788,27 +4800,27 @@ CALCITE_V1_IMPORT("block_drops") int32_t calcite_v1_block_drops(uint64_t ctx, ui
  * `thunder` still last. `rules` has the server's game rules, a flag as a byte. `settings` has
  * `dimension_type`, `seed`, `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`,
  * `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`, `flat`, `autosave`,
- * `view_distance`, `simulation_distance`, `structures`, which is 1 where structures are made, and
- * `weather`, which is 1 where it can rain. `spawning` has `monsters` and `animals`, 1 where they
- * spawn by themselves, and `limits` and `every`, how many there can be for each player and every
- * how many ticks more come, for `monster`, `creature`, `ambient`, `axolotls`,
- * `underground_water_creature`, `water_creature` and `water_ambient` in turn. `ticks` has the
- * server's tick `rate`, whether it's `frozen` or `sprinting`, how many `steps` and how much of a
- * `sprint` it still has to go, how long the last ticks took, `times`, and their `average`, in
- * nanoseconds. `raids` has `raids`, each with its number `raid`, `started`, its `status`, which is
- * `ongoing`, `victory`, `loss` or `stopped`, `ticks`, `omen`, how many of its `waves` have
- * `spawned`, `pos`, the UUIDs of its `heroes`, the handles of its `raiders` and their `health`
- * together. `battle` has, in a world with a dragon fight, `killed`, `previously_killed`, the UUID
- * of the `dragon`, where its exit `portal` is, the `stage` of its return, 0 to 4, how many
- * `gateways` are still to come, and the UUIDs of the `crystals` that bring it back. Both have a
- * `bar`, the boss bar on players' screens: its `title`, its `color` and `style`, each a number,
- * `flags`, 1 to darken the sky, 2 for music and 4 for fog, added up, `visible`, `progress` and the
- * UUIDs of the `players` who see it. `border` has `damage` for each block past `buffer`,
- * `warning_distance` and `warning_time` in ticks. `spawn` has `pos`, `yaw` and `pitch`, or only
- * `height`, the Y its generator would have it at, where the world was given none. `spawn` also
- * says with `first` whether players come to this world first. `chunks` has the chunks that are
- * `loaded` and those that are `forced`, packed as `x & 0xFFFFFFFF | z << 32`. Returns
- * `bad_argument` for another part. (ID 585)
+ * `view_distance`, `simulation_distance`, `structures`, which is 1 where structures are made,
+ * `weather`, which is 1 where it can rain, and `made` and `without` as `world_open` was given
+ * them, or 0. `spawning` has `monsters` and `animals`, 1 where they spawn by themselves, and
+ * `limits` and `every`, how many there can be for each player and every how many ticks more come,
+ * for `monster`, `creature`, `ambient`, `axolotls`, `underground_water_creature`, `water_creature`
+ * and `water_ambient` in turn. `ticks` has the server's tick `rate`, whether it's `frozen` or
+ * `sprinting`, how many `steps` and how much of a `sprint` it still has to go, how long the last
+ * ticks took, `times`, and their `average`, in nanoseconds. `raids` has `raids`, each with its
+ * number `raid`, `started`, its `status`, which is `ongoing`, `victory`, `loss` or `stopped`,
+ * `ticks`, `omen`, how many of its `waves` have `spawned`, `pos`, the UUIDs of its `heroes`, the
+ * handles of its `raiders` and their `health` together. `battle` has, in a world with a dragon
+ * fight, `killed`, `previously_killed`, the UUID of the `dragon`, where its exit `portal` is, the
+ * `stage` of its return, 0 to 4, how many `gateways` are still to come, and the UUIDs of the
+ * `crystals` that bring it back. Both have a `bar`, the boss bar on players' screens: its `title`,
+ * its `color` and `style`, each a number, `flags`, 1 to darken the sky, 2 for music and 4 for fog,
+ * added up, `visible`, `progress` and the UUIDs of the `players` who see it. `border` has `damage`
+ * for each block past `buffer`, `warning_distance` and `warning_time` in ticks. `spawn` has `pos`,
+ * `yaw` and `pitch`, or only `height`, the Y its generator would have it at, where the world was
+ * given none. `spawn` also says with `first` whether players come to this world first. `chunks`
+ * has the chunks that are `loaded` and those that are `forced`, packed as `x & 0xFFFFFFFF | z <<
+ * 32`. Returns `bad_argument` for another part. (ID 585)
  */
 CALCITE_V1_IMPORT("world_look") int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
 /* Changes something about a loaded world at the tick barrier after a successful call. `world_look`
@@ -4994,6 +5006,10 @@ CALCITE_V1_IMPORT("structure_look") int32_t calcite_v1_structure_look(uint64_t c
  * stack. (ID 625)
  */
 CALCITE_V1_IMPORT("data_upgrade") int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
+/* Loads several chunks before it returns, as `chunk_load` loads one, and makes those that are new
+ * side by side. Returns `budget_exceeded` for more than 4096. (ID 626)
+ */
+CALCITE_V1_IMPORT("chunks_load") int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t* out);
 /* Looks at one argument of a command, for a plugin that reads its commands itself. `read` says how
  * far Minecraft's reader gets at a place in a text and what it makes of it, or what's wrong and
  * where. `suggest` says what Minecraft completes there, `find` which entities, profiles or place
@@ -5044,6 +5060,39 @@ CALCITE_V1_IMPORT("connection_act") int32_t calcite_v1_connection_act(uint64_t c
  * doesn't mean it has none. (ID 644)
  */
 CALCITE_V1_IMPORT("connection_mods") int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
+/* Adds an advancement while the server runs. The rest of the call can read it and grant it, and
+ * clients are told as the tick ends, with the toast if it's granted by then. `keep` says whether
+ * the world keeps it, in its data pack `bukkit`, as Paper does. One that isn't kept is there until
+ * `/reload` or a restart. `conflict` if there's one with its ID, and `bad_argument` if it isn't an
+ * advancement or, with `keep`, if its ID can't be a file's name. (ID 645)
+ */
+CALCITE_V1_IMPORT("advancement_load") int32_t calcite_v1_advancement_load(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* json_ptr, size_t json_len, uint32_t keep);
+/* Takes an advancement out of what the world keeps for `advancement_load`. As in Paper, it stays
+ * until `/reload` or a restart, so a player can still be granted it. (ID 646)
+ */
+CALCITE_V1_IMPORT("advancement_remove") int32_t calcite_v1_advancement_remove(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
+/* Has the server ask the plugin whether a player has a permission node that it said nothing of
+ * with `player_set_permissions`, or stop asking. It's asked in a call of the kind `provider` with
+ * an empty target: the input is the operation, 0, as a `u32`, the player's handle as a `u64` and
+ * the node, and the output one byte, 1 if they have it, 0 if they don't and 2 for no opinion. Only
+ * another plugin's check in the global or server scope waits for an answer, never one in a region.
+ * An answer is kept until the plugin calls `player_set_permissions` for that player or this
+ * function. Where several plugins answer, the last to call this is asked. (ID 650)
+ */
+CALCITE_V1_IMPORT("permission_answers") int32_t calcite_v1_permission_answers(uint64_t ctx, uint32_t on);
+/* Sends the console a message: a line in the server's log without the plugin's name in front, as
+ * the server writes its own. A console that shows colors has the message's, and the log file its
+ * text alone, with translatable parts in the server's words. One call makes one line, with the
+ * line breaks the message has. It counts toward what a call may log just as `log` does. What
+ * answers a command goes with `command_reply`, which RCON is told of too. (ID 651)
+ */
+CALCITE_V1_IMPORT("console_send") int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
+/* The permission nodes plugins registered and those their commands need, for a plugin that says
+ * who has them. An NBT compound: `version`, a long that changes when one is added or dropped, and
+ * unless that's `seen`, `nodes`, a compound with a byte for each node, its `PermissionDefault`.
+ * One that no plugin registered has `op_level_4`. (ID 652)
+ */
+CALCITE_V1_IMPORT("permission_nodes") int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_ptr, size_t out_cap);
 /* While a command runs, has its queue call the plugin back once it comes to that, after what was
  * given before: a call for a command whose input has `turn`, the number, and an empty `command`.
  * So a plugin that runs a command of its own keeps to the game's order. False if no command runs,

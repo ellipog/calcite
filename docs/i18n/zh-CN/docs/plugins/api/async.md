@@ -83,7 +83,7 @@ int32_t calcite_v1_async_socket(uint64_t ctx, uint32_t kind, const uint8_t* addr
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `kind` | [`enum:SocketKind`](types.md#socketkind) | 协议：TCP、UDP 或 WebSocket。 |
+| `kind` | [`enum:SocketKind`](types.md#socketkind) | 协议：TCP、UDP、WebSocket 或 TLS。 |
 | `address` | `str` | `host:port`、`ws://` 或 `wss://` URL。 |
 | `callback` | `u32` | 回调编号。 |
 

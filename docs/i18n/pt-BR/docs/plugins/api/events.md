@@ -74,6 +74,7 @@ Um jogador entrou e já está no mundo. Para jogadores transferidos em uma reini
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `message` | `text` | sim | A mensagem de entrada. Se omitida, nenhuma é enviada. Opcional. |
+| `to_player` | `bool` | sim | Nunca é enviado. Defina como true para que a mensagem chegue também ao jogador que entrou, a quem, do contrário, como no jogo base, ela não é enviada. Desde a 1.23. Opcional. |
 
 ## player_quit
 
@@ -263,6 +264,7 @@ Um jogador está colocando um bloco. Dispara antes de o servidor gravar o bloco 
 | `state` | `u32` | sim | Seu ID de estado de bloco em tempo de execução. |
 | `against` | `block_pos` | não | O bloco contra o qual foi colocado. |
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão que segura o bloco. Desde a 1.23. |
+| `data` | `nbt` | sim | O que a entidade de bloco dele vai ter, como o item dá e como `block_entity_nbt_read` mostraria. Falta em um bloco sem uma. O que um manipulador define é dado a ela quando o bloco está colocado. O `id`, `x`, `y` e `z` dela não podem ser mudados. Desde a 1.23. Opcional. |
 
 ## item_drop
 
@@ -3375,7 +3377,7 @@ Uma criatura está prestes a morrer, a menos que um totem da imortalidade a salv
 
 ## object_damage
 
-Uma entidade que não está viva, como um item no chão, um orbe de experiência, um cristal do End ou um projétil de shulker, está prestes a sofrer dano. Barcos e carrinhos de mina disparam `vehicle_damage`, o que fica pendurado dispara `hanging_break`, e mobs e jogadores disparam `entity_damage`. O dano a um suporte de armadura não dispara nenhum deles. Cancelar a deixa sem dano.
+Uma entidade que não está viva, como um item no chão, um orbe de experiência, um cristal do End, um projétil de shulker ou um suporte de armadura, está prestes a sofrer dano. Barcos e carrinhos de mina disparam `vehicle_damage`, o que fica pendurado dispara `hanging_break`, e mobs e jogadores disparam `entity_damage`. Um suporte de armadura também o dispara com dano que não faz nada a ele, mas não com `/kill` nem com o vazio. Cancelar a deixa sem dano.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3387,7 +3389,7 @@ Uma entidade que não está viva, como um item no chão, um orbe de experiência
 | `source` | [`handle:registry_entry`](README.md#handles) | não | O tipo de dano. |
 | `attacker` | [`handle:entity`](README.md#handles) | não | Quem causou o dano. Opcional. |
 | `direct` | [`handle:entity`](README.md#handles) | não | O que acertou, quando não é `attacker`, como a flecha. Opcional. |
-| `amount` | `f32` | sim | O dano. Um cristal do End ou um projétil de shulker some seja qual for. |
+| `amount` | `f32` | sim | O dano. Um cristal do End ou um projétil de shulker some seja qual for. Para um suporte de armadura só importa se é 0, que não faz nada a ele. |
 | `gone` | `nbt` | não | O que o evento cita e já não está lá, como uma bola de neve que acertou ou uma TNT que explodiu. Uma lista de compounds: os handles `entity` e `world`, e `body`, os dados salvos com `id` e `UUID`. Opcional. |
 
 ## slime_pieces
@@ -3419,6 +3421,24 @@ Um item está prestes a cair de um jogador que morreu, sem que ele o largue: o q
 | `uuid` | `str` | não | O UUID que a entidade do item terá. Ela ainda não está no mundo. Opcional. |
 | `nbt` | `nbt` | sim | O que essa entidade salvará, como em `item_drop`. Opcional. |
 | `spawns` | `bool` | sim | Defina como falso para a pilha sumir. Cancelar vem antes disso. Opcional. |
+
+## armor_stand_death
+
+Um suporte de armadura está prestes a quebrar ou a ser morto. Ele ainda está com o que veste. Cancelar o deixa como estava.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 237 | 1.23 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | O suporte de armadura. |
+| `source` | [`handle:registry_entry`](README.md#handles) | não | O tipo de dano. |
+| `attacker` | [`handle:entity`](README.md#handles) | não | Quem causou o dano. Opcional. |
+| `direct` | [`handle:entity`](README.md#handles) | não | O que acertou, quando não é `attacker`, como a flecha. Opcional. |
+| `drops` | `list:item` | sim | O que cai: o próprio suporte quando um jogador ou uma flecha o quebra, depois o que ele veste. Vazio quando ele é morto ou quando um jogador no modo Criativo o quebra. O que a tabela de saque dele tiver cai à parte. |
+| `xp` | `i32` | sim | A experiência que ele deixa, 0 a menos que um handler a defina. |
+| `gone` | `nbt` | não | O que o evento cita e já não está lá, como uma bola de neve que acertou ou uma TNT que explodiu. Uma lista de compounds: os handles `entity` e `world`, e `body`, os dados salvos com `id` e `UUID`. Opcional. |
 
 ## player_join_place
 

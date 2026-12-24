@@ -83,7 +83,7 @@ int32_t calcite_v1_async_socket(uint64_t ctx, uint32_t kind, const uint8_t* addr
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `kind` | [`enum:SocketKind`](types.md#socketkind) | El protocolo: TCP, UDP o WebSocket. |
+| `kind` | [`enum:SocketKind`](types.md#socketkind) | El protocolo: TCP, UDP, WebSocket o TLS. |
 | `address` | `str` | `host:port`, o una URL `ws://` o `wss://`. |
 | `callback` | `u32` | El número de callback. |
 

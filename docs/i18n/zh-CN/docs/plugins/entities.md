@@ -180,7 +180,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 操作 | 作用 | 接受 |
 | --- | --- | --- |
 | `set` | 更改保存的数据。 | `patch`，要合并进去的复合标签；`remove`，先移除的键的列表，因此同时出现在两者中的键会被整个替换。对玩家只能更改物品、位置和能力以外游戏所保存的内容，例如 `Health`、`Fire`、`Air`、`Tags` 和 `data`。 |
-| `attribute` | 更改属性。 | `attribute`，以及以下之一：`base`，一个 double；`reset`；`add`，修饰符的 ID，附带 `amount` 和 `operation`；`remove`，修饰符的 ID。以 `keep` 0 添加的修饰符不会保存。 |
+| `attribute` | 更改属性。 | `attribute`，以及以下之一：`base`，一个 double；`reset`；`add`，修饰符的 ID，附带 `amount` 和 `operation`；`remove`，修饰符的 ID。以 `keep` 0 添加的修饰符不会保存。`register` 为实体添加其类型所没有的属性，取该属性自身的默认值。 |
 | `hurt` | 造成伤害。返回 `hurt` 和 `dead`。 | `amount`；`type`，伤害类型；`by`，攻击者；`direct`，击中它的东西，例如箭；`at`，伤害来自哪里。`final` 是无论有何防护最终扣除的数值。带有 `told` 时，不会运行该插件自己的 `"entity_damage"` 处理程序。 |
 | `kill` | 杀死它。 | `type`。 |
 | `effect`、`remove_effect` | 施加或移除状态效果。返回 `changed`。 | `id`、以游戏刻为单位的 `duration`、`amplifier` 和 `flags`，与 `entity_add_effect` 相同。`remove_effect` 不带 `id` 时移除全部。 |
@@ -188,7 +188,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `state` | 更改它正在做的事。 | `sneaking`、`sprinting`、`gliding`、`swimming`、`jumping`、`glowing`、`invisible` 和闪电的 `visual_only`，取 0 或 1；`no_physics` 让它穿过方块，对玩家只持续到其下一刻；`no_damage_ticks`、`last_damage`、`attack_ticks`、`arrows` 和 `stingers`；`velocity`，以三个数的列表表示的运动，在受击事件中设置时，这次受击的推力会加在它上面；以及[状态词](#states)中的词。 |
 | `swing` | 挥动一只手。 | `hand`。 |
 | `event`、`animate`、`hurt_look` | 向看得到它的人显示实体事件、动画或受伤时的红色晃动。 | `event`、`action` 或 `yaw`。 |
-| `by_default` | 在没有插件对玩家显示或隐藏它时，玩家能否看到它。 | `on`，0 或 1。 |
+| `by_default` | 在没有插件对玩家显示或隐藏它时，玩家能否看到它，这会随它一起保存。给出 `changed`，即因此开始或不再看到它的玩家的 UUID，按加入顺序排列。 | `on`，0 或 1。 |
 | `target`、`attack` | 让生物追击某个对象，或攻击它一次。 | `to`。`target` 不带它时，生物放弃目标。 |
 | `walk` | 让生物走到某处。 | `to` 和 `speed`。不带 `to` 时停下。 |
 | `look` | 让生物看向某处。 | `at`，以及 `turn` 和 `tilt`，每刻最多转多少度、头最多倾斜多少度。 |
@@ -211,7 +211,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | --- | --- | --- |
 | `kick` | 断开玩家的连接。 | `reason`。 |
 | `say` | 像玩家自己输入一样在聊天中发言，插件会得知。 | `text`，最多 256 个字符。 |
-| `respawn` | 让死亡的玩家重生。 | |
+| `respawn` | 在调用结束后让死亡的玩家重生。要在调用期间完成，先使用 `ask`：它会找出位置，并像 `player_respawn` 那样返回 `world`、`at`、`yaw`、`pitch`、`kind` 和 `missing`；如果必须等到调用结束，则返回 `later`。然后用 `go` 让玩家出现在那里。这样不会询问你自己的 `player_respawn` 处理程序，只会询问其他插件的。 | `ask` 或 `go`。使用 `go` 时还可以有 `world`、`at`、`yaw` 和 `pitch`，让玩家出现在别处。 |
 | `respawn_point` | 设置重生位置，或清除它。 | `pos`、`dimension`、`yaw`、`pitch` 和 `forced`。 |
 | `sleep`、`wake` | 让玩家上床或起床。`sleep` 返回 `slept`。 | `pos`；带 `forced` 时任何时间都能睡。 |
 | `sleep_ignored` | 不等该玩家入睡也能度过夜晚。 | `on`。 |
@@ -226,7 +226,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `simulation_distance` | 设置世界在玩家周围多少区块内进行刻更新，与服务器自身的距离无关。 | `chunks`，2 到 32，为 0 时与服务器相同。 |
 | `save` | 立即保存玩家。 | |
 | `commands` | 重新向玩家发送命令。 | |
-| `hide` | 对玩家隐藏或显示另一名玩家或实体。 | `uuid` 和 `on`。 |
+| `hide` | 对玩家隐藏或显示另一名玩家或实体。这会持续到插件离开，或被隐藏者离开或被卸载。在 `by` 中给出名称时，算作该名称的插件所为，你的插件离开后仍然有效。给出 `changed`，即玩家看到的内容是否因此改变。 | `uuid`、`on`，以及可选的 `by`。 |
 | `list` | 让某名玩家不出现或出现在该玩家的玩家列表中。 | `uuid` 和 `on`。 |
 | `tab_name`、`tab_order` | 设置玩家在玩家列表中的名字或位置。 | `name` 或 `order`。 |
 | `tab_text` | 设置玩家列表上方和下方的文本。 | `header` 和 `footer`。 |
@@ -291,7 +291,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_poi` | 周围兴趣点的类型 `found` 及各自的位置 `at`。 | `pos`；`of`，类型 ID 列表；`radius`，以方块计，最多 4096；`taken`，0 表示还有空位的，1 表示已被占用的。 |
 | `get_attributes` | `attributes`，某类实体初始拥有的属性，各带其基础值。 | `of`，类型的 ID。 |
 | `get_burn` | 物品作为燃料燃烧的 `ticks`，不能燃烧时为 0。高炉和烟熏炉会更快耗尽它。 | 物品 `item`。 |
-| `get_saved` | 玩家保存的 `data`、一项统计的 `count`，或其首次到来、上次登录和上次出现的时间。玩家不必在线。 | `uuid`，以及 `kind` 和 `value`，或 `times`。 |
+| `get_saved` | 玩家保存的 `data`、一项统计的 `count`，或其首次到来、上一次离开、上次登录和上次出现的时间。玩家不必在线。 | `uuid`，以及 `kind` 和 `value`，或 `times`。 |
 
 ### 状态词 {#states}
 
@@ -302,11 +302,10 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 适用于 | 词 |
 | --- | --- |
 | 玩家 | `ticks`，玩家在此的时间。`exp_ticks`，多久之后才能再次捡起经验。`affects_spawning`，设为 0 时不会因他们而生成任何东西。`flying_fall_damage`，设为 1 时即使能飞行也会受到摔落伤害，插件设置之前为 -1。`floating_ticks`，在空中悬停的时间，过久会被断开。只读：`view_chunks`，由 `view_distance` 设置的值；以及 `simulation_chunks`，由 `simulation_distance` 设置的值。 |
-| 玩家、生物、盔甲架 | `collides`，为 0 时其他实体不会推动它。`most_no_damage_ticks`，受击后 `no_damage_ticks` 的起始值，通常为 20。`pose_locked` 和 `freeze_locked`，为 1 时保持它的姿势或冰冻程度不变。只写：`stance`，姿势的编号。`exempt`，对其 `collides` 相反的实体的 UUID 列表。只读：`slots`，它现在能使用的装备槽位之和：主手 1、副手 2、脚 4、腿 8、胸 16、头 32、身体 64、鞍 128。 |
-| 除玩家外的所有实体 | `ticks`，它存在的时间。`saved`，为 0 时不随世界保存。`no_physics`，为 1 时可穿过方块。`incendiary`，它的爆炸是否留下火，在插件设置之前不出现。`shot_from`，射出它的发射器的位置，三个数的 int array。 |
-| 玩家、生物、盔甲架 | `collides`，为 0 时其他实体不会推动它，弹射物也会穿过它。`most_no_damage_ticks`，受击后 `no_damage_ticks` 的起始值，通常为 20。`pose_locked` 和 `freeze_locked`，为 1 时保持它的姿势或冰冻程度不变。只写：`stance`，姿势的编号。只读：`slots`，它现在能使用的装备槽位之和：主手 1、副手 2、脚 4、腿 8、胸 16、头 32、身体 64、鞍 128。 |
-| 除玩家外的所有实体 | `ticks`，它存在的时间。`saved`，为 0 时不随世界保存。`no_physics`，为 1 时可穿过方块。`incendiary`，它的爆炸是否留下火，在插件设置之前不出现。`blast_power`，火球或凋灵之首的爆炸有多强，在插件设置之前不出现。`shot_from`，射出它的发射器的位置，三个数的 int array。 |
-| 生物、盔甲架 | `most_air`，它能屏息多少游戏刻。`arrow_ticks` 和 `stinger_ticks`，下一支脱落前的时间。`body_yaw`，身体的朝向。`uses_portals`，为 0 时不进入传送门。`riptiding`，是否像激流那样旋转，玩家也有。只读：`forwards`、`sideways` 和 `upwards`，它的行进方向。 |
+| 玩家、生物、盔甲架 | `collides`，为 0 时其他实体不会推动它，弹射物也会穿过它。`most_no_damage_ticks`，受击后 `no_damage_ticks` 的起始值，通常为 20。`pose_locked` 和 `freeze_locked`，为 1 时保持它的姿势或冰冻程度不变。只写：`stance`，姿势的编号。`exempt`，对其 `collides` 相反的实体的 UUID 列表。只读：`slots`，它现在能使用的装备槽位之和：主手 1、副手 2、脚 4、腿 8、胸 16、头 32、身体 64、鞍 128。 |
+| 除玩家外的所有实体 | `ticks`，它存在的时间。`saved`，为 0 时不随世界保存。`no_physics`，为 1 时可穿过方块。`incendiary`，它的爆炸是否留下火，在插件设置之前不出现。`blast_power`，火球或凋灵之首的爆炸有多强，在插件设置之前不出现。`shot_from`，射出它的发射器的位置，三个数的 int array。 `size`，它的宽和高，两个 float，在决定其大小的东西改变之前有效；空列表恢复平常的大小。只能查看：`controller`，谁在驾驭它。 |
+| 生物 | 只能查看：`seats`，骑乘者在它转身之前所在的位置，每个是三个 double 的列表。 |
+| 生物、盔甲架 | `most_air`，它能屏息多少游戏刻。`arrow_ticks` 和 `stinger_ticks`，下一支脱落前的时间。`body_yaw` 和 `head_yaw`，身体和头部的朝向。`uses_portals`，为 0 时不进入传送门。`riptiding`，是否像激流那样旋转，玩家也有。只读：`forwards`、`sideways` 和 `upwards`，它的行进方向。 |
 | 生物 | `aware`，为 0 时它不会自行做任何事，但仍会下落，也能被推动。`aggressive`，它是否摆出攻击姿态。`idle_ticks`，附近没有玩家的时间，足够长后可以消失。`burns_in_day`，日光是否会点燃它。`raid_ticks_outside`，它离开袭击的时间。只读：`stays_in_peaceful`。`floats`、`opens_doors` 和 `passes_doors`，它的路径是否经过水、关着的门和开着的门。 |
 | 马及同类 | `rearing`。`most_temper`，脾气的上限，100，羊驼为 30。 |
 | 羊驼 | `caravan_head` 和 `caravan_tail`，它跟随谁，谁跟随它。 |
@@ -342,7 +341,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 袭击者 | `celebrating`。 |
 | 唤魔者、幻术师 | `spell`：0 无，1 恼鬼，2 尖牙，3 wololo，4 消失，5 失明。唤魔者还有 `wololo`，它想染红的绵羊。 |
 | 女巫 | `drinking`；以及 `using_ticks`，喝完药水前的时间。 |
-| 凋灵 | `head_0`、`head_1` 和 `head_2`，每个头的目标，中间的在先。`boss_bar`，它的 Boss 栏的复合标签，形式与世界的 `raids` 中的相同，也可用 `add` 和 `remove`。 |
+| 凋灵 | `head_0`、`head_1` 和 `head_2`，每个头的目标，中间的在先。`boss_bar`，它的 Boss 栏的复合标签，形式与世界的 `raids` 中的相同，也可用 `add` 和 `remove`。 只能查看：`head_turns`，两侧的头朝向哪里，然后是向下多少，四个 float。 |
 | 末影龙 | `podium`，它盘旋并降落的方块，三个数的 int array，没有插件更改时为 0, 0, 0。只读：`parts`，身体各部分的列表，每个有 `id`、`uuid`、`pos`、`width`、`height` 和 `gone`。 |
 | 盔甲架 | `moves`，为 0 时停在原处。`ticks_itself`，为 0 时它不会发生任何变化。 |
 | 物品 | `mob_pickup`，为 0 时生物不能捡起它。 |

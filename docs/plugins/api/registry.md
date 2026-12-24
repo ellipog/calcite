@@ -206,6 +206,44 @@ int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, con
 
 Result: `bytes`. An NBT compound with `recipe`, its ID, `result`, the item stack it makes, and `remaining`, the stacks left in the grid by slot, such as empty buckets.
 
+## advancement_load
+
+Adds an advancement while the server runs. The rest of the call can read it and grant it, and clients are told as the tick ends, with the toast if it's granted by then. `keep` says whether the world keeps it, in its data pack `bukkit`, as Paper does. One that isn't kept is there until `/reload` or a restart. `conflict` if there's one with its ID, and `bad_argument` if it isn't an advancement or, with `keep`, if its ID can't be a file's name.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 645 | 1.23 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_advancement_load(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* json_ptr, size_t json_len, uint32_t keep);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `id` | `str` | Its ID. The namespace defaults to `minecraft`. |
+| `json` | `str` | The advancement, as a data pack's file has it. |
+| `keep` | `bool` | Whether the world keeps it. |
+
+Returns 0 on success.
+
+## advancement_remove
+
+Takes an advancement out of what the world keeps for `advancement_load`. As in Paper, it stays until `/reload` or a restart, so a player can still be granted it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 646 | 1.23 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_advancement_remove(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `id` | `str` | Its ID. The namespace defaults to `minecraft`. |
+
+Result: `bool`. Whether the world kept it.
+
 ## brew_mix_add
 
 Adds a mix for brewing stands while the server runs. It uses one of the ingredient and turns each bottle it takes into the result. Mixes come before recipes, the last one added first. They aren't in the list of recipes, but `recipe_read` and `recipe_remove` take their IDs. It's there until a restart, `brew_mix_remove` or a reload of plugins. `conflict` if there's a mix or a recipe with its ID, and `bad_argument` if it isn't a mix.

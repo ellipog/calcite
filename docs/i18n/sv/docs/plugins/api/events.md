@@ -74,6 +74,7 @@ En spelare anslöt och är i världen. Spelare som förts över av en hot restar
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `message` | `text` | ja | Anslutningsmeddelandet, utelämnat för att inte skicka något. Valfritt. |
+| `to_player` | `bool` | ja | Skickas aldrig. Sätt den till true för att meddelandet också ska gå till spelaren som anslöt, som annars inte får det, som i vanilla. Sedan 1.23. Valfritt. |
 
 ## player_quit
 
@@ -263,6 +264,7 @@ En spelare håller på att placera ett block. Händelsen utlöses innan servern 
 | `state` | `u32` | ja | Dess blocktillstånds-id vid körning. |
 | `against` | `block_pos` | nej | Blocket det placerades mot. |
 | `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som håller blocket. Sedan 1.23. |
+| `data` | `nbt` | ja | Vad dess blockentitet kommer att ha, som föremålet ger den och som `block_entity_nbt_read` skulle visa den. Saknas för ett block utan en. Det en hanterare sätter får den när blocket är placerat. Dess `id`, `x`, `y` och `z` går inte att ändra. Sedan 1.23. Valfritt. |
 
 ## item_drop
 
@@ -3375,7 +3377,7 @@ En mobb håller på att dö, om inte en Totem of Undying räddar den. Händelsen
 
 ## object_damage
 
-En entitet som inte lever, till exempel ett tappat föremål, en erfarenhetskula, en ändkristall eller en shulkerprojektil, ska just skadas. Båtar och gruvvagnar utlöser `vehicle_damage`, det som hänger utlöser `hanging_break`, och mobbar och spelare utlöser `entity_damage`. Skada på ett rustningsställ utlöser inget av dem. Avbryts den skadas den inte.
+En entitet som inte lever, till exempel ett tappat föremål, en erfarenhetskula, en ändkristall, en shulkerprojektil eller ett rustningsställ, ska just skadas. Båtar och gruvvagnar utlöser `vehicle_damage`, det som hänger utlöser `hanging_break`, och mobbar och spelare utlöser `entity_damage`. Ett rustningsställ utlöser den även för skada som inte gör det något, men inte för `/kill` eller tomrummet. Avbryts den skadas den inte.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -3387,7 +3389,7 @@ En entitet som inte lever, till exempel ett tappat föremål, en erfarenhetskula
 | `source` | [`handle:registry_entry`](README.md#handles) | nej | Skadetypen. |
 | `attacker` | [`handle:entity`](README.md#handles) | nej | Den som gjorde det. Valfritt. |
 | `direct` | [`handle:entity`](README.md#handles) | nej | Det som träffade, när det inte är `attacker`, till exempel pilen. Valfritt. |
-| `amount` | `f32` | ja | Skadan. En ändkristall eller en shulkerprojektil försvinner hur stor den än är. |
+| `amount` | `f32` | ja | Skadan. En ändkristall eller en shulkerprojektil försvinner hur stor den än är. För ett rustningsställ spelar det bara roll om den är 0, och då händer det ingenting med det. |
 | `gone` | `nbt` | nej | Det händelsen nämner som redan är borta, till exempel en snöboll som träffade eller TNT som small. En lista med compounds: handtagen `entity` och `world`, och `body`, dess sparade data med `id` och `UUID`. Valfritt. |
 
 ## slime_pieces
@@ -3419,6 +3421,24 @@ Ett föremål är på väg att falla från en spelare som dog, utan att spelaren
 | `uuid` | `str` | nej | UUID:t som föremålsentiteten kommer att ha. Den är inte i världen än. Valfritt. |
 | `nbt` | `nbt` | ja | Det som entiteten kommer att spara, så som `item_drop` har det. Valfritt. |
 | `spawns` | `bool` | ja | Sätt till falskt för att låta stapeln försvinna. Avbrytande går före. Valfritt. |
+
+## armor_stand_death
+
+Ett rustningsställ ska just gå sönder eller dödas. Det har fortfarande på sig det det bär. Avbryts händelsen står det kvar som det var.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 237 | 1.23 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Rustningsstället. |
+| `source` | [`handle:registry_entry`](README.md#handles) | nej | Skadetypen. |
+| `attacker` | [`handle:entity`](README.md#handles) | nej | Den som gjorde det. Valfritt. |
+| `direct` | [`handle:entity`](README.md#handles) | nej | Det som träffade, när det inte är `attacker`, till exempel pilen. Valfritt. |
+| `drops` | `list:item` | ja | Det som faller: själva stället när en spelare eller en pil slår sönder det, sedan det det bär. Tom när det dödas eller när en spelare i kreativt läge slår sönder det. Det som loot-tabellen har faller därutöver. |
+| `xp` | `i32` | ja | Erfarenheten det lämnar efter sig, 0 om ingen hanterare sätter den. |
+| `gone` | `nbt` | nej | Det händelsen nämner som redan är borta, till exempel en snöboll som träffade eller TNT som small. En lista med compounds: handtagen `entity` och `world`, och `body`, dess sparade data med `id` och `UUID`. Valfritt. |
 
 ## player_join_place
 

@@ -17,7 +17,7 @@ import java.uuid.{Uuid}
 import nbt.tag.{CompoundScan, DEFAULT_QUOTA, Tag}
 import plugin.carry.{MAX_CHUNK_HANDLES}
 import plugin.abi_v1.{
-    ABI_VERSION, ASYNC_WAIT_END_LIMIT, ASYNC_WAIT_END_NOTHING, ASYNC_WAIT_END_RESULT, ASYNC_WAIT_END_TIME_UP, AbiHandle, AsyncWait, CAP_DATA_FOLDER, CAP_WHOLE_WORLD, CtxToken, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER,
+    ABI_VERSION, ASYNC_WAIT_END_LIMIT, ASYNC_WAIT_END_NOTHING, ASYNC_WAIT_END_RESULT, ASYNC_WAIT_END_TIME_UP, AbiHandle, AsyncWait, CAP_DATA_FOLDER, CAP_SESSION_OP, CAP_WHOLE_WORLD, CtxToken, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER,
     DATA_OWNER_WORLD, FEATURES_ALL, HANDLE_CHUNK, HANDLE_COMMAND, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_RPC_METHOD, HANDLE_SERVICE, HANDLE_TASK,
     HANDLE_WORLD, HostV1, Invocation, LIFETIME_SAVED, LIFETIME_SESSION, MESSAGE_TARGET_CHUNK, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_GLOBAL,
     MESSAGE_TARGET_PLAYER, PLUGIN_EVENT_BASE, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT,
@@ -449,8 +449,10 @@ pub struct Call {
     sent: List<u64> = []
     config: PluginConfig? = none
     commands: List<GivenLine> = []
-    // What it said of single players' permissions before, by their handles, put back if it fails.
+    // What it said of single players' permissions before, by their handles, put back if it fails, and
+    // whether it was asked about others then.
     given: List<(u64, Map<String, bool>)> = []
+    answered: bool? = none
     // The commands it registered and took back once its plugin had loaded, undone if it fails.
     added: List<u64> = []
     removed: List<(usize, Registered)> = []
@@ -688,6 +690,10 @@ pub struct ServiceHost {
     pub io: AsyncIo
     /// Lines plugins logged: the plugin, the level and the line.
     pub logs: List<(String, u32, String)>
+    /// The nodes of commands that plugins without `session_op` gave players in vain, and the plugins the log was
+    /// told of (D2927).
+    pub in_vain: List<(String, List<String>)> = []
+    told_in_vain: Set<String> = Set<String>()
     /// Commands plugins asked to run, run at the barrier.
     pub given_lines: List<GivenLine> = []
     pub broadcasts: List<Broadcast> = []
@@ -1012,10 +1018,24 @@ impl ServiceHost {
         let (config, problem) = PluginConfig.from_input(file, text ?? String(), why)
         self.invalidate_calls(id)
         self.plugins.insert(id.copy(), Plugin { folder: folder.copy(), config: config, granted: granted })
+        self.permissions.may_give_op(id, granted & (1u64 << u64(CAP_SESSION_OP)) != 0)
         let data = file_input(self.files, Owner.Global.file(id), mut tape)
         let loaded = self.store.load(data, id, Owner.Global)
         if not self.files.replay { self.store.find_entities(self.files) }
         return problem ?? loaded
+    }
+
+    /// What `plugin` says of a player's permissions from now on. Gives what it said before, for a call that fails
+    /// to put back.
+    pub fn give_permissions(mut self, plugin: String, player: u64, nodes: own Map<String, bool>) -> Map<String, bool> {
+        if not self.told_in_vain.contains(plugin) {
+            let vain = self.permissions.in_vain(plugin, nodes, self.world.op_level(player))
+            if not vain.is_empty() {
+                self.told_in_vain.insert(plugin.copy())
+                self.in_vain.push((plugin.copy(), vain))
+            }
+        }
+        return self.permissions.give(plugin, player, nodes)
     }
 
     /// Says that plugin `id` may take `ms` over a tick, with `hold_tick`.
@@ -1530,7 +1550,7 @@ impl ServiceHost {
     /// can differ.
     pub fn permission_vote_default(self, player: AbiHandle, node: String, granted_to: u32, answer: Answer, newcomer: Uuid? = none) -> i32 {
         // What plugins said of the player comes before the provider's answer (D2592).
-        if let has = self.permissions.said(player.raw, node) { return if has { 1 } else { 0 } }
+        if let has = self.permissions.settled(player.raw, node) { return if has { 1 } else { 0 } }
         // One who's logging in isn't among the players yet, and is an operator already.
         let level = if let id = newcomer { self.op_level_of(id, none) ?? 0 } else { self.world.op_level(player.raw) }
         let has = match answer {
@@ -1824,6 +1844,7 @@ impl ServiceHost {
             for handle in call.added { _ = self.commands.take(call.plugin, handle) }
             while let (at, command) = call.removed.pop() { self.commands.put_back(at, command) }
             while let (player, before) = call.given.pop() { _ = self.permissions.give(call.plugin, player, before) }
+            if let before = call.answered { _ = self.permissions.answers(call.plugin, before) }
         }
         if token.in_load() {
             if let p = mut self.plugins.find(call.plugin) {
@@ -2216,6 +2237,47 @@ impl ServiceHost {
             if let c = held { if not c.commands.is_empty() { return true } }
         }
         return false
+    }
+
+    /// The plugin to ask about `node` before the check in the call `ctx` goes on, or none (D2927).
+    pub fn permission_answerer(self, ctx: CtxToken, player: AbiHandle, node: String) -> String? {
+        if self.world.player_uuid(player.raw) == none { return none }
+        return self.permissions.to_ask(self.plugin_of(ctx), player.raw, node)
+    }
+
+    /// Keeps what `plugin` answered about it.
+    pub fn permission_answered(mut self, plugin: String, player: AbiHandle, node: String, answer: Answer) {
+        self.permissions.keep_answer(plugin, player.raw, node, answer)
+    }
+
+    /// `permission_answers`. The log says it where another plugin was asked until now.
+    pub fn answer_permissions(mut self, ctx: CtxToken, on: bool) {
+        let plugin = self.plugin_of(ctx)
+        let other = self.permissions.answerer()
+        let before = self.permissions.answers(plugin, on)
+        if let c = mut self.calls[usize(ctx.slot())] {
+            if c.answered == none { c.answered = some(before) }
+            c.dirty = true
+        }
+        if let had = other {
+            if on and had != plugin { self.logs.push((plugin.copy(), 3, "It answers for players' permissions now, in place of {had}")) }
+        }
+    }
+
+    /// `permission_nodes`: the nodes plugins registered and those their commands need, each with its
+    /// default, and a version to know them by, only the version where it's `seen`.
+    pub fn registered_nodes(self, seen: u64) -> (u64, List<(String, u32)>?) {
+        // Both only go up, so no two states have one version. It's never 0, which stands for none.
+        let version = self.commands.version() + self.permissions.node_version() + 1
+        if version == seen { return (version, none) }
+        var all = SortedMap<String, u32>()
+        for (node, _, granted_to) in self.permissions.registered() { all.insert(node.copy(), granted_to) }
+        for node in self.commands.needs() {
+            if not all.contains(node.copy()) { all.insert(node.copy(), self.permissions.default_of(node)) }
+        }
+        var out = List<(String, u32)>()
+        for (node, granted_to) in all { out.push((node.copy(), granted_to)) }
+        return (version, some(out))
     }
 
     /// What the plugin that makes the call says of a player's permissions, as `TypedLine.given` has it.
@@ -2640,7 +2702,8 @@ impl HostV1 for ServiceHost {
         for p in self.permissions.given_players() {
             if self.world.player_uuid(p) == none { self.permissions.forget_player(p) }
         }
-        let before = self.permissions.give(self.plugin_of(ctx), player.raw, said)
+        let plugin = self.plugin_of(ctx)
+        let before = self.give_permissions(plugin, player.raw, said)
         if let c = mut self.calls[usize(ctx.slot())] {
             c.given.push((player.raw, before))
             c.dirty = true
@@ -3184,6 +3247,7 @@ impl ServiceHost {
     pub fn revoke(mut self, plugin: String, capability: u32) {
         if capability < 64 and self.plugins.contains(plugin) {
             self.plugins[plugin].granted = self.plugins[plugin].granted & ~(1u64 << u64(capability))
+            if capability == CAP_SESSION_OP { self.permissions.may_give_op(plugin, false) }
         }
     }
 }

@@ -252,6 +252,17 @@ A command with `requires` is left out of the tree sent to each player who lacks 
 
 Answers are cached in each region for the rest of the tick, so checking the same node for the same player again is cheap.
 
+### Minecraft's commands
+
+With `player_set_permissions`, a plugin that has `player_admin` can also give players Minecraft's own commands, and take away the ones everybody has. Their nodes have the names Paper gives them: `minecraft.command.` and the command, such as `minecraft.command.time`. That includes `minecraft.command.op`: whoever is given it can run `/op`, and so make themselves an operator. Only give `player_admin` to plugins you'd trust with that. By default `player_admin` is enough for every command, as on Paper. With `require-trusted-plugins=true`, a node of one of Minecraft's commands set to true only counts from a plugin that also has `session_op`. Taking a command away only needs `player_admin` there too, and the log says once which plugin needs the grant.
+
+- A command that asks for an operator level is for players with the level or the node. Taking the node away takes nothing from an operator.
+- `/me`, `/msg`, `/teammsg`, `/random`, `/trigger`, `/help` and `/list` ask for no level. Once a plugin says something of their node, it decides alone, for operators too. `/tell` and `/w` go by `minecraft.command.msg`, and `/help` by `bukkit.command.help`.
+- After `execute run`, a command needs its own node. Selectors such as `@a` need `minecraft.command.selector`.
+- A few other nodes count too, for players without the level: `minecraft.commandblock` for changing and breaking command blocks in creative mode, `minecraft.debugstick` for the debug stick there, `minecraft.debugstick.always` for it in any mode, and `minecraft.nbt.place` for placing a spawner with its data. `minecraft.nbt.copy` is for picking a block with its data, which everybody can until it's taken away. `minecraft.admin.command_feedback` decides alone who is told of the commands others run.
+
+A player no plugin says anything of has the commands their operator level gives them. What a plugin says counts from the next command they type. Their client isn't sent its commands again for it: the [act](entities.md#acts) `commands` does that.
+
 ## Calls
 
 | Call | Does | Fails with |
@@ -272,7 +283,9 @@ Answers are cached in each region for the rest of the tick, so checking the same
 | `permission_register_namespace(prefix, granted_to)` | Sets the default for every node under `prefix`, including ones first used later, such as `homes.warp.spawn` under `homes.warp`. The prefix itself isn't covered. It lasts until the plugin unloads. Global instance, load phase only. | `bad_argument` for a prefix that isn't the plugin's ID or under it, one over 126 bytes or a default above 5. `wrong_phase` after load. |
 | `permission_check(player, node)` | Whether the player has the node: 1 for yes, 0 for no. It asks the permissions provider, if one is claimed, and otherwise goes by the default and the player's operator level. Region, global instance and net. | `bad_handle` for a handle that isn't a player's. `stale_handle` for a player the server doesn't know. `denied` inside a permissions provider's own check. |
 | `player_set_permissions(player, nodes)` | Gives a player nodes or takes them from them, whatever anything else says. `nodes` is an NBT compound with a byte for each, 1 or 0. It replaces all the plugin said of the player before, so an empty compound takes it back. Where plugins disagree, the last to call decides. It holds until the player leaves or the plugin is reloaded. Region or global instance. Needs `player_admin`. | `bad_argument` for a node that isn't valid. `budget_exceeded` past 4096 nodes. `stale_handle` for a player who's gone. |
+| `permission_answers(on)` | Has the server ask the plugin about nodes it said nothing of with `player_set_permissions`, or stop asking. Another plugin's `permission_check` in the global or server scope then waits for the answer, which the plugin gives in a call of the kind `provider` with target 0, the way a permissions provider gives its own. A check in a region never waits. The answer is kept until the plugin says something of that player again. Where several plugins call this, the last one is asked. Region or global instance. Needs `player_admin`. | |
+| `permission_nodes(seen)` | The nodes plugins registered and those their commands need, each with its `PermissionDefault`, and a `version`. Passed as `seen` next time, that leaves the nodes out if nothing changed. Region, global instance and net. | |
 
-Where several apply, what `player_set_permissions` says of the player wins, then the permissions provider's answer, then the node's own registration, then the longest prefix.
+Where several apply, what `player_set_permissions` says of the player wins, then the answer of the plugin that called `permission_answers`, then the permissions provider's, then the node's own registration, then the longest prefix.
 
 Reference: [command](api/command.md), [permission](api/permission.md).

@@ -5,6 +5,7 @@ import calcite.abi
 import calcite.kit.{from_bytes, to_bytes}
 import jrt.bags.{Bag, Keeper, Made, MenuInfo, Station, menu_from}
 import jrt.outside.{Uuid}
+import jrt.awaited_blocks.{Shown}
 import jrt.stack.{Stack}
 import jrt.text_tags.{tag_json}
 import jrt.wire.{component_bytes}
@@ -24,6 +25,10 @@ pub struct BagHost {
     worlds: List<(u64, String)> = []
     /// The inventories found in this call, by `key_of`.
     found: Map<String, Inventory> = Map()
+    /// The same of blocks', until the call changes a block.
+    in_blocks: Map<String, Inventory> = Map()
+    /// The blocks the plugin sees another way than the server has them, while an event goes on.
+    pub shown: List<Shown> = []
     /// The hotbar slot each player holds, once the plugin changed it in this call.
     hands: Map<String, i32> = Map()
     /// The revision each of the plugin's containers had when it was last read.
@@ -125,7 +130,15 @@ impl BagHost {
         self.token = token
         self.worlds = worlds.copy()
         self.found.clear()
+        self.in_blocks.clear()
         self.hands.clear()
+    }
+
+    /// Asks for a block's inventory again next time, as a block isn't what it was.
+    pub fn block_changed(mut self) {
+        if not self.in_blocks.is_empty() {
+            self.in_blocks.clear()
+        }
     }
 
     fn ctx(self) -> ServerCtx {
@@ -198,16 +211,35 @@ impl BagHost {
 
     fn find(mut self, bag: Bag) -> Inventory? {
         let key = key_of(bag)
-        if let had = self.found.find(key) {
+        let of_block = if let Block(_, _, _, _) = bag { true } else { false }
+        if of_block {
+            if let had = self.in_blocks.find(key) {
+                return some(Inventory { raw: had.raw })
+            }
+        } else if let had = self.found.find(key) {
             return some(Inventory { raw: had.raw })
         }
         let name = self.name_of(bag) else return none
         let ok(made) = self.ctx().inventory_find(to_bytes(name)) else return none
-        self.found.insert(key, Inventory { raw: made.raw })
+        let kept = Inventory { raw: made.raw }
+        if of_block {
+            self.in_blocks.insert(key, kept)
+        } else {
+            self.found.insert(key, kept)
+        }
         return some(made)
     }
 
+    // Which of the blocks shown a bag is, or `none`.
+    fn shown_at(self, bag: Bag) -> usize? {
+        let Block(world, x, y, z) = bag else return none
+        return self.shown.position(|s| s.at == (x, y, z) and s.world == world)
+    }
+
     pub fn block_name(self, world: String, x: i32, y: i32, z: i32) -> String? {
+        if let i = self.shown_at(Bag.Block(world.copy(), x, y, z)) {
+            return tag_json(field(self.shown[i].data.copy() ?? Tag.End, "CustomName"))
+        }
         let there = self.world(world) else return none
         let ok(bytes) = self.ctx().block_entity_nbt_read(World { raw: there }, BlockPos { x, y, z }) else return none
         let ok(tag) = from_bytes(bytes) else return none
@@ -215,11 +247,13 @@ impl BagHost {
     }
 
     pub fn size(mut self, bag: Bag) -> i32? {
+        if let i = self.shown_at(bag) { return self.shown[i].size() }
         let there = self.find(bag) else return none
         return if let ok(n) = self.ctx().inventory_size(there) { some(n) } else { none }
     }
 
     pub fn slot(mut self, bag: Bag, at: i32) -> Stack? {
+        if let i = self.shown_at(bag) { return self.shown[i].slot(at) }
         let there = self.find(bag) else return none
         let ok(bytes) = self.ctx().inventory_get(there, u32.wrap(at)) else return none
         let ok(tag) = from_bytes(bytes) else return none
@@ -227,6 +261,7 @@ impl BagHost {
     }
 
     pub fn slots(mut self, bag: Bag) -> List<Stack?> {
+        if let i = self.shown_at(bag) { return self.shown[i].slots() }
         let there = self.find(bag) else return []
         let ok(bytes) = self.ctx().inventory_read(there) else return []
         let ok(List(all)) = from_bytes(bytes) else return []
@@ -258,6 +293,10 @@ impl BagHost {
     }
 
     pub fn put(mut self, bag: Bag, at: i32, stack: Stack?) {
+        if let i = self.shown_at(bag) {
+            self.shown[i].put(at, stack)
+            return
+        }
         let there = self.find(bag) else return
         let code = if let err(e) = self.ctx().inventory_set(there, u32.wrap(at), stack_bytes(stack)) { e.code } else { 0 }
         self.did("inventory_set", code)
@@ -693,6 +732,33 @@ impl BagHost {
         let ok(bytes) = self.ctx().advancement_read(id) else return none
         let ok(tag) = from_bytes(bytes) else return none
         return some(tag)
+    }
+
+    pub fn load_advancement(mut self, id: String, json: String, keep: bool) -> String? {
+        let err(e) = self.ctx().advancement_load(id, json, keep) else return none
+        if e.code == STATUS_CONFLICT { return some("there") }
+        if e.code == STATUS_BAD_ARGUMENT {
+            // One whose ID can't be a file's name is there until the server stops.
+            if keep {
+                if let ok = self.ctx().advancement_load(id, json, false) {
+                    _ = abi.log(self.token, LOG_LEVEL_WARN, "The advancement {id} can't be kept, as no file can have its name")
+                    return none
+                }
+            }
+            return some("it isn't an advancement")
+        }
+        self.did("advancement_load", e.code)
+        return some("the server refused it ({e.code})")
+    }
+
+    pub fn unkeep_advancement(mut self, id: String) -> bool {
+        match self.ctx().advancement_remove(id) {
+            ok(was) => return was,
+            err(e) => {
+                self.did("advancement_remove", e.code)
+                return false
+            },
+        }
     }
 
     pub fn progress(self, who: Uuid, id: String) -> Tag? {

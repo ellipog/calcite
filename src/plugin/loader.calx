@@ -26,7 +26,7 @@
 /// their budgets, faults, reports and auto-disable go through the same `Guard`.
 module plugin.loader
 
-import chat.component.{Component}
+import chat.component.{Component, Run}
 import chat.language.{Language}
 import plugin.abi_v1.{CALL_KIND_DIALOG, CAP_WHOLE_WORLD, EVENT_ENTITY_DEATH, EVENT_PLAYER_DEATH, SCOPE_SERVER, SCOPE_LIVE}
 import plugin.abi_v1.{CAP_DATA_FOLDER, EVENT_PLAYER_LEVEL_CHANGE, FEATURE_DATA_FOLDER}
@@ -297,6 +297,9 @@ pub enum Problem {
     DuplicateLibrary(String)
     /// The data folder it names is another plugin's, given with that plugin's ID (CAL-2839).
     FolderTaken(String, String)
+    /// It's several Java plugins in one, and one of them, given by its folder, is in another plugin too, given by
+    /// its ID (CAL-2835).
+    InTwoBundles(String, String)
     /// The data folder it names is one in `plugins/` that a source plugin is built from.
     FolderBuilt(String)
     /// It was built for this `calcite_v1` major and minor version.
@@ -376,6 +379,8 @@ pub enum Problem {
 
 /// What the loader has to say: what the server logs, and tells the operators.
 pub enum Notice {
+    /// What a plugin, by ID, sent the console, in pieces with how each looks (D2928).
+    Said(String, List<Run>)
     /// A plugin loaded: its ID, version, runtime and the microseconds it took.
     Loaded(String, String, String, u64)
     /// It took longer than `SLOW_LOAD_MS`: its ID and microseconds.
@@ -443,6 +448,9 @@ pub enum Notice {
     MoreFaults(String, u64)
     /// A protection handler was disabled. Its checks now refuse every break.
     MiningBlocked(String)
+    /// A plugin without `session_op` gave a player these nodes of commands for operators of level 3 and 4, where
+    /// that takes it: they don't count (D2927).
+    GivenInVain(String, List<String>)
     /// The plugin that decided permissions was disabled: its ID, and whether nodes go by their
     /// defaults, not to operators of level 4 alone (CAL-2799).
     PermissionsLost(String, bool)
@@ -2693,6 +2701,18 @@ impl ServiceRouter for Router {
         }
         let lending = Lending { handler: String("event"), budget: Budget.Service, kind: CALL_KIND_EVENT, subject: target, stat: SLOT_SERVICE, event: some(call.copy()) }
         return self.run_lent(frame, found!, scope, lending, input, parent, owner)
+    }
+
+    fn ask_permission(mut self, scope: u32, owner: String, player: u64, node: String, parent: CtxToken) -> Routed {
+        let cell: [u64; 1] = [self.at]
+        let frame = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
+        let found = frame.value.find(owner)
+        if let status = may_lend(frame.value, found) {
+            unsafe { _ = frame.into_ptr() }
+            return Routed { status: status }
+        }
+        let lending = Lending { handler: String("permissions.check"), budget: Budget.Service, kind: CALL_KIND_PROVIDER, subject: 0, stat: SLOT_PERMISSIONS }
+        return self.run_lent(frame, found!, scope, lending, permission_input(player, node), parent, owner)
     }
 
     fn subscribers(self, event: u32) -> List<(String, u32)> {
@@ -5927,7 +5947,7 @@ impl PluginHost {
         }
         for report in reports {
             for line in report.logs {
-                self.notices.push(logged(self.plugins[i].manifest, line.level, line.text))
+                self.notices.push(logged(self.plugins[i].manifest, line))
             }
             if let fault = report.fault {
                 self.plugins[i].guard.count_told(fault)
@@ -7343,7 +7363,14 @@ impl PluginHost {
     /// What a plugin said of `node` for the player whose handle is `player`, with `player_set_permissions`.
     pub fn permission_said(self, player: u64, node: String) -> bool? {
         let s = self.services else return none
-        return s.value.permissions.said(player, node)
+        return s.value.permissions.settled(player, node)
+    }
+
+    /// What plugins said of the nodes of Minecraft's own commands for that player, `none` for one nothing was
+    /// said of, whose commands go as if there were no such function (D2927).
+    pub fn commands_said(self, player: u64) -> Map<String, bool>? {
+        let s = self.services else return none
+        return s.value.permissions.said_of_commands(player)
     }
 
     pub fn command_default(self, node: String, level: i32) -> bool {
@@ -7976,6 +8003,7 @@ impl PluginHost {
         let live = tape.allows_live_services() and not self.settings.terrain_inputs
         var services = ServiceHost.new(self.settings.universe.copy(), self.settings.dir.copy(), 0, replay, Snapshot {}, live_services: live)
         services.use_recovered_data(self.settings.recovered_data.copy())
+        if self.settings.require_trusted { services.permissions.keep_from_untrusted() }
         if let kept = self.idle.take() { services.store = kept }
         if not replay and not self.settings.cache.is_empty() { services.io.packs.folder = join(self.settings.cache.copy(), PACKS_FOLDER) }
         // The server warns of one that can't be read as it starts.
@@ -8254,8 +8282,12 @@ impl PluginHost {
     // where it may call one and some plugin exports one. Worldgen never does.
     fn routes_services(self, i: usize, scope: u32) -> bool {
         if scope == SCOPE_WORLDGEN or self.bindings.services == 0 or self.bindings.serving { return false }
-        if self.plugins[i].granted & (1u64 << CAP_MESSAGING) == 0 { return false }
         let s = self.services else return false
+        // Any plugin's check of a permission can have to ask the one that answers for them (D2927).
+        if scope == SCOPE_GLOBAL or scope == SCOPE_SERVER {
+            if let who = s.value.permissions.answerer() { if who != self.plugins[i].manifest.id { return true } }
+        }
+        if self.plugins[i].granted & (1u64 << CAP_MESSAGING) == 0 { return false }
         // A plugin event's subscribers are lent as services are (CAL-2085).
         return s.value.exports_services() or not self.plugin_subs.value.is_empty()
     }
@@ -8342,7 +8374,10 @@ impl PluginHost {
         var lines = List<(String, u32, String)>()
         var over = List<String>()
         var ports = List<PortNote>()
+        var in_vain = List<(String, List<String>)>()
         if let s = mut self.services {
+            in_vain = s.value.in_vain.copy()
+            s.value.in_vain.clear()
             lines = s.value.logs.copy()
             s.value.logs.clear()
             over = s.value.over_total.copy()
@@ -8353,6 +8388,7 @@ impl PluginHost {
         for (id, level, text) in lines {
             self.notices.push(Notice.Log(id.copy(), level, text.copy()))
         }
+        for (id, nodes) in in_vain { self.notices.push(Notice.GivenInVain(id.copy(), nodes.copy())) }
         for id in over { self.notices.push(Notice.OverTotal(id.copy())) }
         for note in ports { self.notices.push(Notice.Port(note.copy())) }
     }
@@ -8447,7 +8483,7 @@ impl PluginHost {
     /// What `plugin` says of a player's permissions from now on, and gives what it said before.
     pub fn give_permissions(mut self, plugin: String, player: u64, nodes: own Map<String, bool>) -> Map<String, bool> {
         let s = mut self.services else return Map<String, bool>()
-        return s.value.permissions.give(plugin, player, nodes)
+        return s.value.give_permissions(plugin, player, nodes)
     }
 
     /// Takes the first `n` of what calls did to menus out, for the server to do.
@@ -8455,6 +8491,23 @@ impl PluginHost {
         let now = self.menu_ops[..n].copy()
         self.menu_ops = self.menu_ops[n..].copy()
         self.menus_taken += u64(n)
+        return now
+    }
+
+    /// What calls put in blocks' slots that the server hasn't yet, for it to do now: only in those that are, or
+    /// are beside, one of the blocks `near` where that's given. The places of those taken stay, as they count for
+    /// the ones after them.
+    pub fn take_block_puts(mut self, near: Set<(u64, i32, i32, i32)>?) -> List<MenuOp> {
+        var now = List<MenuOp>()
+        for n in 0..self.menu_ops.len() {
+            let MenuOp.Put(BagKey.Block(world, x, y, z), _, _) = self.menu_ops[n] else continue
+            if let all = near {
+                let beside = [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)].any(|by| all.contains((world, x + by.0, y, z + by.1)))
+                if not beside { continue }
+            }
+            now.push(self.menu_ops[n].copy())
+            self.menu_ops[n] = MenuOp.Put(BagKey.Player(0), 0, none)
+        }
         return now
     }
 
@@ -9245,19 +9298,20 @@ fn drain_logs_into(notices: mut List<Notice>, p: mut Plugin) {
         _ => [],
     }
     for l in lines {
-        notices.push(logged(p.manifest, l.level, l.text))
+        notices.push(logged(p.manifest, l))
     }
 }
 
 // A line plugin `m` logged. One made of several of Paper's plugins starts it with the name of the one
 // that says it, `[Vault] `, and the log shows that name, not the plugin's ID (D2590).
-fn logged(m: Manifest, level: u32, text: String) -> Notice {
-    if m.names_folders and text.starts_with("[") {
-        if let (name, rest) = text[1..].split_once("] ") {
-            if m.data_folders.contains(name) { return Notice.Log(name, level, rest) }
+fn logged(m: Manifest, line: LogLine) -> Notice {
+    if let runs = line.said { return Notice.Said(m.id.copy(), runs.copy()) }
+    if m.names_folders and line.text.starts_with("[") {
+        if let (name, rest) = line.text[1..].split_once("] ") {
+            if m.data_folders.contains(name) { return Notice.Log(name, line.level, rest) }
         }
     }
-    return Notice.Log(m.id.copy(), level, text.copy())
+    return Notice.Log(m.id.copy(), line.level, line.text.copy())
 }
 
 fn cache_hash(name: String) -> bool {
@@ -9898,13 +9952,19 @@ fn folder_problem(i: usize, all: List<Candidate>, ids: Map<String, String>, foun
     if all[i].granted & mask == 0 { return none }
     for mine in all[i].manifest.data_folders {
         let folded = mine.to_lower_root()
-        if folded != all[i].manifest.id and ids.contains(folded) { return some(Problem.FolderTaken(mine.copy(), folded)) }
+        if folded != all[i].manifest.id and ids.contains(folded) {
+            return some(if all[i].manifest.names_folders { Problem.InTwoBundles(mine.copy(), folded) } else { Problem.FolderTaken(mine.copy(), folded) })
+        }
         for a in found {
             if a.kind == Kind.Source and (file_name(a.path) ?? String()).to_lower_root() == folded { return some(Problem.FolderBuilt(mine.copy())) }
         }
         for (j, other) in all.enumerate() {
             if j == i or other.granted & mask == 0 { continue }
-            if other.manifest.data_folders.any(|theirs| theirs.to_lower_root() == folded) { return some(Problem.FolderTaken(mine.copy(), other.manifest.id.copy())) }
+            if other.manifest.data_folders.any(|theirs| theirs.to_lower_root() == folded) {
+                // Only a plugin that was several Java plugins names a list of folders, one for each.
+                let is_several = all[i].manifest.names_folders or other.manifest.names_folders
+                return some(if is_several { Problem.InTwoBundles(mine.copy(), other.manifest.id.copy()) } else { Problem.FolderTaken(mine.copy(), other.manifest.id.copy()) })
+            }
         }
     }
     return none
