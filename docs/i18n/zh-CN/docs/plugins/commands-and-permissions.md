@@ -112,7 +112,8 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 | `optional_from` | 第一个可以省略的参数的索引；没有可省略的参数时，为参数的数量。 |
 | `permission` | 所需的节点，或空字符串。 |
 | `scope` | `"region"` 表示只有玩家能运行，在其所在区域中运行；`"global"` 表示在全局实例中运行，控制台和 RCON 也能运行；`"live"` 与之相同，但在插件的 [live 实例](live-instance.md#the-calls-it-gets)中运行。 |
-| `replace` | 布尔值，用于拥有 `whole_world` 的插件：即使原版已有 `/<name>` 也占用它，与 Bukkit 插件的命令一样。此时原版命令为 `/minecraft:<name>`，函数仍照旧使用它。Calcite 自己的名称不能占用。 |
+| `replace` | 布尔值，用于拥有 `whole_world` 的插件：即使原版已有 `/<name>` 也占用它，与 Bukkit 插件的命令一样。此时原版命令为 `/minecraft:<name>`，函数仍照旧使用它。|
+| `replace_calcite` | 对 Calcite 自己的名称（例如 `/health`）作用相同。此时 Calcite 的命令为 `/calcite:<name>`，日志会提示一次。 |
 | `blocks` | 布尔值：命令方块和命令方块矿车也可以运行该命令，作用域须为 `"global"`。`CommandInput.block` 说明是哪一个运行的，`sender` 为 `Source.Console`。如果该命令占用了游戏命令的名称，命令方块也会以该名称运行插件的命令，游戏的命令则加上 `minecraft:`。没有 `blocks` 时，该名称在其中仍属于游戏。`block.name` 是它显示的名称：自定义名称，没有时为 `@`，通过 `execute as` 运行时则为该实体的名称。 |
 | `namespace` | 插件某个[数据文件夹](data-and-config.md)的小写名称，例如 `shop`：此时命令为 `/shop:<name>`，而不是 `/<plugin>:<name>`。`path` 相同而 `namespace` 不同的是不同的命令，第一个使用短名称。需要 `data_folder` 能力。 |
 
