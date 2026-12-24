@@ -16,7 +16,7 @@ import jrt.mysql_rows as rows
 import jrt.mysql_updates as updates
 import jrt.mysql_talk.{BLOB, DATE, DATE_TIME, DECIMAL, DOUBLE, LONG, LONG_LONG, Outcome, TIME, TIMESTAMP as STAMP, TINY, VAR_STRING, YEAR}
 import jrt.object.{box_int, text_of}
-import jrt.old_dates.{stamp_of_text}
+import jrt.old_dates.{new_date, stamp_of_text}
 import jrt.outside.{SocketNews}
 import jrt.properties
 import jrt.sql.{get_code, get_counts, get_state}
@@ -70,6 +70,8 @@ fn on_the_servers_thread(vm: mut Vm) {
     assert(took > 0 and took < 1000, "it took {took} ms")
     changing_rows(mut vm, c)
     unencrypted(mut vm, w)
+    coming_back(mut vm, w)
+    setting_up(mut vm, w)
 
     // The settings say how long it waits, or the server does.
     vm.host.held_most = 60000
@@ -85,6 +87,145 @@ fn on_the_servers_thread(vm: mut Vm) {
     let words = "java.io.IOException: Calcite can't wait any longer for the database here, since the whole server stands still meanwhile. A scheduled task or another thread can"
     fails_to_connect(mut vm, w, "jdbc:mysql://silent/homes", 4000, words)
     _ = unsafe { Global<Told>.take() }
+}
+
+// Connections that are tried again, and those that are lost and come back.
+fn coming_back(vm: mut Vm, w: Ref) {
+    vm.host.held_most = 60000
+    let gives_up = "SQLNonTransientConnectionException: Could not create connection to database server. Attempted reconnect"
+    let link = "CommunicationsException: Communications link failure//The last packet sent successfully to the server was 0 milliseconds ago. The driver has not received any packets from the server. 08S01 0"
+    let cases: List<(str, i64, String, str)> = [
+        // The third time goes well, and otherwise the third is the last. A rest is two seconds.
+        ("third/homes?autoReconnect=true", 4000, "", "third third third"),
+        ("nobody/homes?autoReconnect=true", 4000, "{gives_up} 3 times. Giving up. 08001 0", "nobody nobody nobody"),
+        ("nobody/homes?autoReconnectForPools=true&maxReconnects=2&initialTimeout=1", 1000, "{gives_up} 2 times. Giving up. 08001 0", "nobody nobody"),
+        ("nobody/homes?autoReconnect=false&maxReconnects=2", 0, String(link), "nobody"),
+        // What the driver can't do it doesn't try again.
+        ("tls.far/homes?autoReconnect=true", 0, "SQLNonTransientConnectionException: {bare("203.0.113.9")} 08001 0", "tls.far"),
+        // Other servers.
+        ("nobody,native:3307/homes", 0, "", "nobody native"),
+        ("nobody:3306,nowhere/homes?retriesAllDown=3", 500, String(link), "nobody nowhere nobody nowhere nobody nowhere"),
+        ("nobody,strict,native/homes", 0, "SQLException: Access denied for user 'me'@'localhost' (using password: YES) 28000 1045", "nobody strict"),
+    ]
+    for (address, takes, want, dialled) in cases {
+        let from = vm.host.clock
+        forget_dials()
+        let came = match connect(mut vm, w, "jdbc:mysql://{address}", "me", "secret") {
+            ok(_) => String(),
+            err(e) => shown_error(vm, vm.caught(e)),
+        }
+        assert(came == want, "{address}: {came}\nnot {want}")
+        is(dials().join(" "), dialled, address)
+        let took = vm.host.clock - from
+        assert(took >= takes and took < takes + 200, "{address} took {took} ms, not {takes}")
+    }
+
+    // One that's lost says so once, and is as it was after that.
+    let c = connect(mut vm, w, "jdbc:mysql://loud/homes?autoReconnect=true&jdbcCompliantTruncation=false", "me", "secret")!
+    let s = mysql.statement(mut vm, c)!
+    let other = t(mut vm, "other")
+    mysql.set_catalog(mut vm, c, other)!
+    mysql.set_isolation(mut vm, c, 2)!
+    let from = heard()
+    let ends = t(mut vm, "hang up")
+    let sql = t(mut vm, "update homes set x = 1")
+    for _ in 0..2 {
+        match asks.execute(mut vm, s, ends) {
+            ok(_) => panic("an answer"),
+            err(e) => assert(shown_error(vm, vm.caught(e)).starts_with("CommunicationsException: "), "the server hung up"),
+        }
+        assert(not mysql.is_closed(vm, c)!, "it comes back")
+    }
+    is("{asks.update(mut vm, s, sql)!}", "3", "a question once it's back")
+    is(heard_since(from), "  hears hang up\n  logs in to other\n  hears SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED\n  hears hang up\n  logs in to other\n  hears SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED\n  hears update homes set x = 1", "what it heard")
+
+    // With a transaction open there's nothing to go on with.
+    mysql.set_commits_itself(mut vm, c, false)!
+    if let ok(_) = asks.execute(mut vm, s, ends) {
+        panic("an answer")
+    }
+    assert(mysql.is_closed(vm, c)!, "it stays lost")
+
+    // One that isn't valid any more is over, and another one takes its place.
+    let last = connect(mut vm, w, "jdbc:mysql://loud.dead/homes?autoReconnect=true", "me", "secret")!
+    assert(not mysql.is_valid(mut vm, last, 1)! and mysql.is_closed(vm, last)!, "it isn't valid")
+}
+
+// What the settings have the server told before the plugin's first question.
+fn setting_up(vm: mut Vm, w: Ref) {
+    let mode = "SET sql_mode=IF(FIND_IN_SET('STRICT_TRANS_TABLES', @@sql_mode), @@sql_mode, CONCAT_WS(',', NULLIF(@@sql_mode, ''), 'STRICT_TRANS_TABLES'))"
+    let asks_zone = "SELECT @@system_time_zone, @@time_zone"
+    let bad_zone = "SQLNonTransientConnectionException: The server time zone value 'CEST' is unrecognized or represents more than one time zone. You must configure either the server or JDBC driver (via the 'connectionTimeZone' configuration property) to use a more specific time zone value if you want to utilize time zone support. 01S00 0"
+    let cases: List<(str, str, List<str>, str)> = [
+        ("loud/homes", "homes", [mode], ""),
+        ("loud/homes?jdbcCompliantTruncation=false", "homes", [], ""),
+        ("loud/homes?sessionVariables=sql_mode%3D'ANSI,TRADITIONAL',@a%3Dconcat('x',%20'y');wait_timeout%3D9", "homes", ["SET SESSION sql_mode='ANSI,TRADITIONAL', @a=concat('x', 'y'), SESSION wait_timeout=9"], ""),
+        ("loud/ho`mes?createDatabaseIfNotExist=true&connectionCollation=utf8mb4_bin&jdbcCompliantTruncation=false", "", ["CREATE DATABASE IF NOT EXISTS `ho``mes`", "USE `ho``mes`", "SET collation_connection=utf8mb4_bin"], ""),
+        ("loud.off/homes", "homes", [mode, "SET autocommit=1"], ""),
+        ("loud/homes?serverTimezone=UTC&forceConnectionTimeZoneToSession=true", "homes", [mode, "SET SESSION time_zone='+00:00'"], ""),
+        ("loud/homes?connectionTimeZone=Asia/Tokyo&forceConnectionTimeZoneToSession=true", "homes", [mode, "SET SESSION time_zone='Asia/Tokyo'"], ""),
+        ("loud.tokyo/homes?connectionTimeZone=SERVER", "homes", [mode, asks_zone], ""),
+        ("loud/homes?connectionTimeZone=SERVER", "homes", [mode, asks_zone], bad_zone),
+        ("loud/homes?sessionVariables=nonsense%3D1", "homes", [mode, "SET SESSION nonsense=1"], "SQLSyntaxErrorException: You have an error in your SQL syntax near 'SET SESSION nonsense=1' at line 1 42000 1064"),
+    ]
+    for (address, database, wants, fails) in cases {
+        let from = heard()
+        let c = match connect(mut vm, w, "jdbc:mysql://{address}", "me", "secret") {
+            ok(c) => c,
+            err(e) => {
+                is(shown_error(vm, vm.caught(e)), fails, address)
+                continue
+            },
+        }
+        assert(fails.is_empty(), address)
+        let s = mysql.statement(mut vm, c)!
+        let sql = t(mut vm, "update homes set x = 1")
+        is("{asks.update(mut vm, s, sql)!}", "3", address)
+        var lines: List<String> = ["  logs in to {database}"]
+        lines.extend(wants.map(|x| "  hears {x}"))
+        lines.push("  hears update homes set x = 1")
+        assert(heard_since(from) == lines.join("\n"), "{address}: {heard_since(from)}")
+        if address.contains("tokyo") {
+            let mark = t(mut vm, "?")
+            let p = mysql.prepare(mut vm, c, mark)!
+            let stamp = new_date(mut vm, TIMESTAMP, 0)
+            asks.set_stamp(mut vm, p, 1, stamp)!
+            is(text_of(mut vm, p)!, "com.mysql.cj.jdbc.ClientPreparedStatement: '1970-01-01 09:00:00'", "in the server's zone")
+        }
+    }
+}
+
+fn heard() -> usize {
+    let told = unsafe { Global<Told>.take() }!
+    let count = told.lines.len()
+    unsafe { Global.put(told) }
+    return count
+}
+
+fn heard_since(from: usize) -> String {
+    let told = unsafe { Global<Told>.take() }!
+    let text = told.lines[from..].join("\n")
+    unsafe { Global.put(told) }
+    return text
+}
+
+fn dials() -> List<String> {
+    let told = unsafe { Global<Told>.take() }!
+    let all = told.dials.copy()
+    unsafe { Global.put(told) }
+    return all
+}
+
+fn forget_dials() {
+    var told = unsafe { Global<Told>.take() }!
+    told.dials.clear()
+    unsafe { Global.put(told) }
+}
+
+fn called(host: String) {
+    var told = unsafe { Global<Told>.take() }!
+    told.dials.push(host.copy())
+    unsafe { Global.put(told) }
 }
 
 const REFUSED: str = "SQLNonTransientConnectionException: Calcite can't encrypt a connection to a database yet, and the settings ask for it with"
@@ -244,6 +385,8 @@ struct Told {
     lines: List<String>
     /// After how many more ticks the server gives its late answer.
     owes: i32
+    /// The servers that were called, in their order.
+    dials: List<String> = []
 }
 
 fn owed() -> bool {
@@ -395,9 +538,9 @@ fn info(vm: mut Vm, user: str, password: str) -> Ref {
     return all
 }
 
-fn connect(vm: mut Vm, w: Ref, address: str, user: str, password: str) -> Ref ! Thrown {
+fn connect(vm: mut Vm, w: Ref, address: String, user: str, password: str) -> Ref ! Thrown {
     let driver = vm.peek_r(w, DRIVER)
-    let url = t(mut vm, address)
+    let url = vm.new_text(address.copy())
     let all = info(mut vm, user, password)
     return try mysql.connect(mut vm, driver, url, all)
 }
@@ -666,6 +809,24 @@ fn step(vm: mut Vm, w: Ref, at: i64) ! Thrown {
         47 => _ = try connect(mut vm, w, "jdbc:mysql://offers/homes", "me", "secret"),
         48 => _ = try connect(mut vm, w, "jdbc:mysql://offers/homes?sslMode=DISABLED", "me", "secret"),
         49 => _ = try connect(mut vm, w, "jdbc:mysql://plain/homes?allowPublicKeyRetrieval=true", "me", "secret"),
+        51 => {
+            _ = try connect(mut vm, w, "jdbc:mysql://third/homes?autoReconnect=true", "me", "secret")
+            tell("the third time goes well: {dials().filter(|d| d == "third").len()}")
+        },
+        52 => {
+            let made = try connect(mut vm, w, "jdbc:mysql://loud/homes?autoReconnect=true&sessionVariables=sql_mode%3D''", "me", "secret")
+            vm.put_r(w, MAIN, made)
+            let st = try mysql.statement(mut vm, made)
+            vm.put_r(w, STATEMENT, st)
+        },
+        53 => {
+            let sql = t(mut vm, "hang up")
+            _ = try asks.execute(mut vm, s, sql)
+        },
+        54 => {
+            let sql = t(mut vm, "update homes set x = 1")
+            tell("changed {try asks.update(mut vm, s, sql)}")
+        },
         42 | 44 => {
             let made = try connect(mut vm, w, "jdbc:mysql://native/homes?useSSL=false", "me", "secret")
             vm.put_r(w, MAIN, made)
@@ -692,7 +853,7 @@ fn step(vm: mut Vm, w: Ref, at: i64) ! Thrown {
     }
 }
 
-const STEPS: i64 = 51
+const STEPS: i64 = 55
 
 const WANTED: str = #"
 another's address: true
@@ -750,7 +911,7 @@ SQLNonTransientConnectionException: Calcite can't encrypt a connection to a data
 SQLNonTransientConnectionException: Public Key Retrieval is not allowed 08001 0
   another thread aborts it
   and it's done
-CommunicationsException: Communications link failure//The last packet successfully received from the server was 50 milliseconds ago. The last packet sent successfully to the server was 50 milliseconds ago. 08S01 0
+CommunicationsException: Communications link failure//The last packet successfully received from the server was 0 milliseconds ago. The last packet sent successfully to the server was 50 milliseconds ago. 08S01 0
   another thread closes it
 changed 3, closed: false
   and it's done
@@ -760,6 +921,15 @@ SQLNonTransientConnectionException: the server's public key can't be read 08001 
 SQLNonTransientConnectionException: Public Key Retrieval is not allowed 08001 0
 SQLNonTransientConnectionException: Unable to load authentication plugin 'mysql_clear_password'. 08001 0
 SQLNonTransientConnectionException: No operations allowed after connection closed. 08003 0
+the third time goes well: 3
+  logs in to homes
+  hears SET SESSION sql_mode=''
+  hears hang up
+CommunicationsException: Communications link failure//The last packet successfully received from the server was 50 milliseconds ago. The last packet sent successfully to the server was 50 milliseconds ago. 08S01 0
+  logs in to homes
+  hears SET SESSION sql_mode=''
+  hears update homes set x = 1
+changed 3
 "#
 
 fn numbers(vm: Vm, a: Ref) -> String {
@@ -877,7 +1047,10 @@ fn proves(plugin: str, said: List<u8>, password: str) -> bool {
 
 fn server(l: mut FakeSocket) {
     let host = l.address[..l.address.find(":") ?? 0].copy()
-    if host == "nobody" {
+    if l.sent.is_empty() {
+        called(host)
+    }
+    if host == "nobody" or (host == "third" and dials().filter(|d| d == "third").len() < 3) {
         l.news.push(SocketNews.Ended("closed"))
         return
     }
@@ -900,7 +1073,7 @@ fn server(l: mut FakeSocket) {
     }
     if l.sent.is_empty() {
         l.news.push(SocketNews.Opened("127.0.0.1"))
-        let plugin = if host == "native" { "mysql_native_password" } else if host == "plain" { "mysql_clear_password" } else { "caching_sha2_password" }
+        let plugin = if ["native", "third", "strict"].any(|n| host == n) or host.starts_with("loud") { "mysql_native_password" } else if host == "plain" { "mysql_clear_password" } else { "caching_sha2_password" }
         l.news.push(SocketNews.Came(greeting(plugin, "8.0.36", host == "offers")))
         return
     }
@@ -910,6 +1083,9 @@ fn server(l: mut FakeSocket) {
         let body = l.sent[4..4 + len].copy()
         l.sent = l.sent[4 + len..].copy()
         if count == 0 {
+            if host.starts_with("loud") and body[0] == 3 {
+                tell("  hears {String.from_utf8(body[1..].copy())!}")
+            }
             asked(mut l, body)
             continue
         }
@@ -933,6 +1109,11 @@ fn server(l: mut FakeSocket) {
             let user_ends = 32 + (body[32..].position(|b| b == 0) ?? 0)
             let size = usize(body[user_ends + 1])
             proof = body[user_ends + 2..user_ends + 2 + size].copy()
+            if host.starts_with("loud") {
+                let rest = body[user_ends + 2 + size..].copy()
+                let has_database = u32_le(body, 0) & 8 != 0
+                tell("  logs in to {if has_database { String.from_utf8(rest[..rest.position(|b| b == 0) ?? 0].copy())! } else { String() }}")
+            }
         }
         if host == "switching" and count == 1 {
             var other: List<u8> = [0xFE]
@@ -942,7 +1123,9 @@ fn server(l: mut FakeSocket) {
             continue
         }
         let plugin = if host == "caching" or host == "stranger" or host == "offers" or tls.contains("caching") { "caching_sha2_password" } else { "mysql_native_password" }
-        if not proves(plugin, proof, "secret") {
+        if host == "strict" {
+            l.news.push(SocketNews.Came(failed(count + 1, 1045, "28000", "Access denied for user 'me'@'localhost' (using password: YES)")))
+        } else if not proves(plugin, proof, "secret") {
             assert(tls == host, "{host} is told a wrong password")
             l.news.push(SocketNews.Came(failed(count + 1, 1045, "28000", "Access denied for user 'me'@'localhost' (using password: YES)")))
         } else if host == "stranger" or host == "offers" or (tls != host and tls.contains("caching")) {
@@ -951,7 +1134,7 @@ fn server(l: mut FakeSocket) {
             l.news.push(SocketNews.Came(packet(2, [1, 3])))
             l.news.push(SocketNews.Came(done(3, 0, 0, 2)))
         } else {
-            l.news.push(SocketNews.Came(done(count + 1, 0, 0, 2)))
+            l.news.push(SocketNews.Came(done(count + 1, 0, 0, if host == "loud.off" { 0 } else { 2 })))
         }
     }
 }
@@ -961,6 +1144,10 @@ fn asked(l: mut FakeSocket, body: List<u8>) {
     var out: List<u8> = []
     match body[0] {
         1 => return,
+        14 if l.address.starts_with("loud.dead") => {
+            l.news.push(SocketNews.Ended("the other end closed it"))
+            return
+        },
         2 | 14 => out = done(1, 0, 0, 2),
         _ => match text {
             "select * from kinds" => out = result(kinds(), [
@@ -972,6 +1159,7 @@ fn asked(l: mut FakeSocket, body: List<u8>) {
             "insert into homes values ('far too long')" => out = failed(1, 1406, "22001", "Data too long for column 'name' at row 1"),
             "deadlock" => out = failed(1, 1213, "40001", "Deadlock found when trying to get lock; try restarting transaction"),
             "insert into batch values (13)" => out = failed(1, 1062, "23000", "Duplicate entry '13' for key 'PRIMARY'"),
+            "SELECT @@system_time_zone, @@time_zone" => out = result([("s", VAR_STRING, 60, 0, 45), ("z", VAR_STRING, 60, 0, 45)], [[some("CEST"), some(if l.address.contains("tokyo") { "+09:00" } else { "SYSTEM" })]], 2),
             "SELECT @@session.transaction_isolation" => out = result([("i", VAR_STRING, 60, 0, 45)], [[some("REPEATABLE-READ")]], 2),
             "select 1; select 2" => {
                 // The first says that another follows.
@@ -995,7 +1183,11 @@ fn asked(l: mut FakeSocket, body: List<u8>) {
             },
             "select id, name, data from pets" => out = pets("7", "old"),
             _ => {
-                if text.contains("`homes`.`kinds`") {
+                let is_setting = ["SET sql_mode=", "SET SESSION t", "SET SESSION T", "SET SESSION s", "SET autocommit=1", "SET collation_connection=", "CREATE DATABASE IF NOT EXISTS ", "USE "].any(|s| text.starts_with(s))
+                if is_setting {
+                    // The first of these isn't waited for, whatever comes of it.
+                    out = if text.starts_with("SET sql_mode=") { failed(1, 1231, "42000", "nobody hears of this") } else { done(1, 0, 0, 2) }
+                } else if text.contains("`homes`.`kinds`") {
                     tell("  the server hears {text.replace(ALL_OF_IT, "ALL_OF_IT")}")
                     out = if not text.starts_with("SELECT") {
                         done(1, 1, 9, 2)

@@ -5,7 +5,7 @@ import jrt.base.{NULL, Ref, Thrown}
 import jrt.classes.{PROPERTIES, SQLNON_TRANSIENT_CONNECTION_EXCEPTION}
 import jrt.moments.{zone_called}
 import jrt.mysql_talk.{Kinds, Reach, Secrecy, Ways, ZEROS_ARE_NULL, ZEROS_FAIL, ZEROS_ROUND}
-import jrt.old_dates.{time_zone_of, zone_get_id}
+import jrt.old_dates.{default_zone, time_zone_of, zone_get_id}
 import jrt.properties
 import jrt.sql.{sql_error}
 import jrt.vm.{Vm}
@@ -19,17 +19,16 @@ const NOT_VALID: str = "01S00"
 
 // Addresses.
 
-/// What an address says: where the server is, the database, and the settings, which come before those in
-/// the `Properties`.
+/// What an address says: where the server is, or several in the order they're tried in, the database, and the
+/// settings, which come before those in the `Properties`.
 pub struct Address {
-    pub host: String
-    pub port: i32
+    pub servers: List<(String, i32)>
     pub database: String
     pub settings: List<(String, String)>
 }
 
-// `jdbc:mysql://host:port/database?key=value&key=value`, or none for an address that isn't MySQL's. Of
-// several servers it's the first.
+/// `jdbc:mysql://host:port/database?key=value&key=value`, or none for an address that isn't MySQL's. Several
+/// servers have commas between them.
 pub fn address_of(url: String) -> Address? {
     if not url.starts_with(START) {
         return none
@@ -52,14 +51,24 @@ pub fn address_of(url: String) -> Address? {
         }
         rest = before.copy()
     }
-    let (servers, database) = rest.split_once("/") ?? (rest.copy(), String())
-    var place = servers[..servers.find(",") ?? servers.len()].copy()
-    if let at = place.find_last("@") {
-        let (user, password) = place[..at].split_once(":") ?? (place[..at].copy(), String())
-        settings.push(("user", decode(user)))
-        settings.push(("password", decode(password)))
-        place = place[at + 1..].copy()
+    let (places, database) = rest.split_once("/") ?? (rest.copy(), String())
+    var servers: List<(String, i32)> = []
+    for part in places.split(",") {
+        var place = part.copy()
+        if let at = place.find_last("@") {
+            let (user, password) = place[..at].split_once(":") ?? (place[..at].copy(), String())
+            settings.push(("user", decode(user)))
+            settings.push(("password", decode(password)))
+            place = place[at + 1..].copy()
+        }
+        let server = server_at(place) else return none
+        servers.push(server)
     }
+    return some(Address { servers: servers, database: decode(database), settings: settings })
+}
+
+fn server_at(text: String) -> (String, i32)? {
+    var place = text.copy()
     var host = place.copy()
     var port = 3306
     if place.starts_with("[") {
@@ -73,7 +82,7 @@ pub fn address_of(url: String) -> Address? {
         port = given
         host = if name.is_empty() { host } else { name.copy() }
     }
-    return some(Address { host: if host.is_empty() { "localhost" } else { host }, port: port, database: decode(database), settings: settings })
+    return some((if host.is_empty() { "localhost" } else { host }, port))
 }
 
 /// The address with its settings in a `Properties` that's the connection's own.
@@ -144,6 +153,127 @@ pub fn reach_of(address: String) -> Reach {
         return Reach.Here
     }
     return if b[0] & 0xFE == 0xFC or (b[0] == 0xFE and b[1] & 0xC0 == 0x80) { Reach.Near } else { Reach.Far }
+}
+
+// Opening a connection.
+
+/// How often all servers are tried until one takes the connection, and how long it rests after each time.
+pub struct Tries {
+    pub servers: usize
+    pub rounds: i64 = 1
+    /// In nanoseconds.
+    pub rest: i64 = 0
+}
+
+/// Whether a connection that's lost comes back with the next question: never, where no transaction is open, or
+/// always.
+pub const STAYS_LOST: i32 = 0
+pub const COMES_BACK: i32 = 1
+pub const ALWAYS_COMES_BACK: i32 = 2
+
+pub fn comes_back(vm: mut Vm, info: Ref, servers: usize) -> i32 ! Thrown {
+    if is_on(try setting(mut vm, info, "autoReconnectForPools"), false) {
+        return ALWAYS_COMES_BACK
+    }
+    return if servers > 1 or is_on(try setting(mut vm, info, "autoReconnect"), false) { COMES_BACK } else { STAYS_LOST }
+}
+
+pub fn tries_of(vm: mut Vm, info: Ref, servers: usize) -> Tries ! Thrown {
+    if servers > 1 {
+        let rounds = i64.parse(try setting(mut vm, info, "retriesAllDown")) ?? 120
+        return Tries { servers: servers, rounds: rounds.max(1), rest: 250000000 }
+    }
+    if (try comes_back(mut vm, info, servers)) == STAYS_LOST {
+        return Tries { servers: servers }
+    }
+    let rounds = i64.parse(try setting(mut vm, info, "maxReconnects")) ?? 3
+    let rest = i64.parse(try setting(mut vm, info, "initialTimeout")) ?? 2
+    return Tries { servers: servers, rounds: rounds.max(1), rest: rest.max(0).min(86400) * 1000000000 }
+}
+
+/// Whether the database it's to use may not be there yet, so it can't log in to that.
+pub fn makes_database(vm: mut Vm, info: Ref) -> bool ! Thrown {
+    return is_on(try setting(mut vm, info, "createDatabaseIfNotExist"), false)
+}
+
+/// What the server is asked before the plugin's own first question, where the settings want something. With
+/// `connectionTimeZone=SERVER` the last one asks for its zone.
+pub fn set_up_with(vm: mut Vm, info: Ref, database: String) -> List<String> ! Thrown {
+    var out: List<String> = []
+    if not database.is_empty() and try makes_database(mut vm, info) {
+        let name = "`{database.replace("`", "``")}`"
+        out.push("CREATE DATABASE IF NOT EXISTS {name}")
+        out.push("USE {name}")
+    }
+    let order = try setting(mut vm, info, "connectionCollation")
+    if not order.is_empty() {
+        out.push("SET collation_connection={order}")
+    }
+    let variables = try setting(mut vm, info, "sessionVariables")
+    let all = variables_in(variables)
+    if not all.is_empty() {
+        out.push("SET {all.map(|v| if v.starts_with("@") { v.copy() } else { "SESSION {v}" }).join(", ")}")
+    }
+    if is_on(try setting(mut vm, info, "forceConnectionTimeZoneToSession"), false) {
+        let name = try zone_in(mut vm, info)
+        let zone: String = if name.is_empty() { try vm.text(try zone_get_id(vm, default_zone(mut vm))) } else { name }
+        out.push("SET SESSION time_zone='{zone_for_server(zone)}'")
+    }
+    if (try zone_setting(mut vm, info)) == "SERVER" {
+        out.push(ASKS_ZONE)
+    }
+    return out
+}
+
+const ASKS_ZONE: str = "SELECT @@system_time_zone, @@time_zone"
+
+// A server without its tables of zones knows only how far ahead one is.
+fn zone_for_server(name: String) -> String {
+    if name == "UTC" or name == "GMT" or name == "Z" {
+        return "+00:00"
+    }
+    return if name.starts_with("GMT+") or name.starts_with("GMT-") { name[3..].copy() } else { name.copy() }
+}
+
+// The settings of `sessionVariables`: `a=1,b='x,y';c=concat(a,b)` has three.
+fn variables_in(text: String) -> List<String> {
+    var out: List<String> = []
+    var from: usize = 0
+    var quote: u8 = 0
+    var depth = 0
+    let bytes = text.to_bytes()
+    for i in 0..bytes.len() + 1 {
+        let b: u8 = if i < bytes.len() { bytes[i] } else { b',' }
+        if quote != 0 and i < bytes.len() {
+            if b == quote {
+                quote = 0
+            }
+            continue
+        }
+        match b {
+            // ' " ( )
+            0x27 | 0x22 => quote = b,
+            0x28 => depth += 1,
+            0x29 => depth -= 1,
+            _ => if i == bytes.len() or (depth <= 0 and (b == b',' or b == b';')) {
+                let part = text[from..i].trim().copy()
+                if not part.is_empty() {
+                    out.push(part)
+                }
+                from = i + 1
+            },
+        }
+    }
+    return out
+}
+
+/// What goes to the server with the plugin's first question. The driver has values that don't fit refused, which
+/// is what this setting of the server's does.
+pub fn sent_ahead(vm: mut Vm, info: Ref) -> List<String> ! Thrown {
+    if try is_off(mut vm, info, "jdbcCompliantTruncation") or (try setting(mut vm, info, "sessionVariables")).to_lower_root().contains("sql_mode") {
+        return []
+    }
+    return ["SET sql_mode=IF(FIND_IN_SET('STRICT_TRANS_TABLES', @@sql_mode), @@sql_mode, CONCAT_WS(',', NULLIF(@@sql_mode, ''), 'STRICT_TRANS_TABLES'))"]
 }
 
 // How values are read and written.
