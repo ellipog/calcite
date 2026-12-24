@@ -336,6 +336,7 @@ pub fn open_bin(ctx: ServerCtx, src: Source) ! Text {
 | --- | --- |
 | `recipe_add`、`recipe_remove` | 添加一个以数据包格式编写的配方，或移除任意配方。 |
 | `recipe_reset` | 恢复为数据包自带的配方。 |
+| `brew_mix_add`、`brew_mix_remove`、`brew_mix_reset` | 为酿造台添加一种混合方式、移除一种，或全部移除。混合方式可以通过 `brew_mix` 事件就每个物品堆叠询问插件。 |
 | `recipe_names`、`recipe_read` | 所有配方的 ID，以及其中一个配方。 |
 | `recipe_match` | 一组物品能合成什么。 |
 | `recipe_book_read`、`recipe_book_change` | 玩家已知的配方。 |

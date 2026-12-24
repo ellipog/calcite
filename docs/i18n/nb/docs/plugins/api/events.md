@@ -3156,3 +3156,20 @@ En klient sendte det spilleren skrev i redigeringen av et skilt. Den utløses f�
 | `pos` | `block_pos` | nei | Hvor skiltet er, slik klienten sier det. |
 | `front` | `bool` | nei | Om det er forsiden av skiltet. |
 | `lines` | `nbt` | nei | `lines`, de fire linjene ovenfra, hver som en tekstkomponent i NBT. |
+
+## brew_mix
+
+Spør om en stabel i et bryggestativ, for en blanding `brew_mix_add` fikk med `calcite:asks`. Et svar gjelder den slags stabel i det stativet i ett sekund.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 300 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Bryggestativet. |
+| `mix` | `str` | nei | ID-en til blandingen. La blandingene til andre plugins være. |
+| `ingredient` | `bool` | nei | Om den er i plassen til ingrediensen, og ikke i en til flasker. |
+| `item` | `item` | nei | Stabelen. |
+| `takes` | `bool` | ja | Om blandingen tar den. Til å begynne med er det usant. |
