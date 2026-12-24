@@ -259,6 +259,7 @@ E de um mundo, com `world_act`:
 | --- | --- | --- |
 | `get_ray` | O primeiro bloco que uma linha encontra: `at`, `block` e `face`. | `from`, `to`, `solid`, 1 para só o que impede a passagem, e `fluids`, 1 para fontes e 2 para qualquer um. |
 | `get_near` | `entities`, os handles do que está em uma caixa, e `boxes`, seis double para cada um. | `box`, seis double. |
+| `get_loot` | O `type` de uma tabela de saque e, com `roll` 1, os `items` que ela dá. Nada é colocado em lugar nenhum. Com `filled`, um byte para cada espaço de um recipiente e 1 para um cheio, também os espaços `slots` em que os itens ficam. | `table`. Para uma rolagem também `at`, três double, e o que a tabela precisar de `luck`, `tool`, `damage`, um tipo de dano, `block`, um estado de bloco, `block_data`, `explosion_radius` e os handles `this`, `attacker`, `direct`, `player`, `interacting` e `target`. `random` é o estado de um `java.util.Random` de onde tirar os números, e volta como a rolagem o deixou. |
 | `get_saved` | Os `data` salvos de um jogador, o `count` de uma estatística, ou quando ele chegou pela primeira vez, entrou pela última vez e foi visto pela última vez. Ele não precisa estar conectado. | `uuid`, e `kind` e `value`, ou `times`. |
 
 ## Tipos de entidade personalizados {#custom-entity-types}

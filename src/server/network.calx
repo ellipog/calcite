@@ -441,7 +441,7 @@ import worldgen.pieces.{Start}
 import worldgen.template.{Bounds, CLOCKWISE_180, CLOCKWISE_90, COUNTERCLOCKWISE_90, FRONT_BACK, LEFT_RIGHT, MIRROR_NONE, ROTATION_NONE, EntityInfo, Template, TemplateAsk, template_path_valid, template_tag}
 import worldgen.block_entities.{light_limit, randomizable as loot_container_kind, trial_config as trial_config_read}
 import world.containers.{OpenBag, Opening, Part, items_at, items_of, keep_items, opening, put_items, start_open, stop_open}
-import world.container_loot.{vehicle_loot, loot_table_of, trade_exploring, unpack_loot}
+import world.container_loot.{fill_slots, vehicle_loot, loot_table_of, trade_exploring, unpack_loot}
 import world.inventory.{EnderChest, Inventory, MENU_SLOTS, equipment_names, kept_pick}
 import world.slots.{Pick, Provider, SlotRef, SlotSet, range_slots}
 import world.crafting.{Input as CraftInput, RecipeCache, made_by, result as crafted}
@@ -47273,6 +47273,11 @@ impl Network {
             if usize.wrap(entity) >= self.levels.len() { return LiveAnswer.Refused(STATUS_STALE_HANDLE, "no such world") }
             return if what == "get_ray" { self.plugin_ray(usize.wrap(entity), m) } else { self.plugin_near(usize.wrap(entity), m) }
         }
+        if what == "get_loot" {
+            let Tag.Compound(m) = with else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a compound")
+            if usize.wrap(entity) >= self.levels.len() { return LiveAnswer.Refused(STATUS_STALE_HANDLE, "no such world") }
+            return self.plugin_loot_look(usize.wrap(entity), m)
+        }
         if what == "get_data" {
             if let saved = self.data_lent(entity) { return data_asked(saved, with) }
         }
@@ -47551,6 +47556,103 @@ impl Network {
         out.insert(String("block"), Tag.IntArray([hit.bx, hit.by, hit.bz]))
         out.insert(String("face"), Tag.Int(hit.face))
         return LiveAnswer.Done(Tag.Compound(out))
+    }
+
+    // `get_loot`: what the loot table `table` is for, its `type`, and where `roll` is 1 also what it gives,
+    // rolled as a chest or a death rolls it and changing nothing but the randoms. `random` is the state of
+    // the `java.util.Random` it draws from, which comes back as it is after it, else the table's own
+    // sequence has it. With `filled`, a byte for each slot of a container, 1 where something's in it, the
+    // stacks are split and spread over the rest as in a chest, each with its slot in `slots`.
+    fn plugin_loot_look(mut self, d: usize, m: JavaHashMap<String, Tag>) -> LiveAnswer {
+        let table = text_field(m, "table") else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no table")
+        let shared = self.levels[d].world_loot() else return LiveAnswer.Later
+        let given = shared.value.table(table.copy()) else return LiveAnswer.Refused(STATUS_NOT_FOUND, "no such loot table")
+        var out = JavaHashMap<String, Tag>()
+        if let Tag.Compound(t) = given { if t.contains("type") { out.insert(String("type"), t["type"].copy()) } }
+        if int_or(m, "roll", 0) == 0 { return LiveAnswer.Done(Tag.Compound(out)) }
+        var params = LootParams { origin: point_field(m, "at"), luck: float_field(m, "luck", 0.0f32) }
+        let asks = self.asks_in_level(d, Tag.Str(table.copy()))
+        var parties = List<LootEntity?>()
+        for name in ["this", "attacker", "direct", "player", "interacting", "target"] {
+            var party: LootEntity? = none
+            if m.contains(name) {
+                let Tag.Long(raw) = m[name] else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not an entity")
+                let who = self.handled(u64.wrap(raw)) else return LiveAnswer.Refused(STATUS_STALE_HANDLE, "no such entity")
+                if let Picked.Entity(at, _) = who { if not self.entities_in(at) { return LiveAnswer.Later } }
+                party = self.loot_entity_asked(who, asks.copy())
+            }
+            parties.push(party)
+        }
+        params.this_entity = m.contains("this")
+        params.this = parties[0].copy()
+        params.attacker = parties[1].copy()
+        params.direct_attacker = parties[2].copy()
+        params.killed_by_player = m.contains("player")
+        params.attacking_player = parties[3].copy()
+        params.interacting = parties[4].copy()
+        params.target = parties[5].copy()
+        if let name = text_field(m, "damage") {
+            params.damage_source = true
+            if let lf = self.living_facts {
+                let wanted = name.trim_prefix("minecraft:")
+                params.damage_kind = if let kind = lf.damage.names.position(|n| n == wanted) { i32.wrap(kind) } else { -1 }
+                params.damage_tags = some(lf.damage.tags_of(params.damage_kind))
+            }
+        }
+        if m.contains("tool") {
+            params.has_tool = true
+            if let Tag.Compound(_) = m["tool"] { params.tool = some(m["tool"].copy()) }
+        }
+        if m.contains("block") { params.state = some(u32.wrap(int_or(m, "block", 0))) }
+        if m.contains("block_data") { params.block_entity_data = some(m["block_data"].copy()) }
+        if m.contains("explosion_radius") { params.explosion_radius = some(float_field(m, "explosion_radius", 0.0f32)) }
+        if m.contains("enchantment_active") { params.enchantment_active = some(int_or(m, "enchantment_active", 0) != 0) }
+        params.additional_cost = int_or(m, "additional_cost", 0) != 0
+        let held = self.suspend_map_loans()
+        var random: LegacyRandom? = none
+        var rolled: List<Tag?>? = none
+        if m.contains("random") {
+            var theirs = LegacyRandom.from_raw(if let Tag.Long(raw) = m["random"] { raw } else { 0 })
+            rolled = self.roll_with(d, table, params, given, mut theirs)
+            random = some(theirs)
+        } else {
+            rolled = self.entity_loot_batch(d, table, params, 0, ENTITY_ITEM_DEPTH)
+        }
+        self.resume_map_loans(held)
+        let batch = rolled else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "it can't be rolled")
+        var items = List<Tag>()
+        if m.contains("filled") {
+            let Tag.ByteArray(taken) = m["filled"] else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no slots")
+            var from = random ?? LegacyRandom.new(self.world.game_time)
+            let (placed, over) = fill_slots(batch, taken.map(|b| b != 0), mut from)
+            if random != none { random = some(from) }
+            var slots = List<i32>()
+            for (slot, stack) in placed {
+                slots.push(i32.wrap(slot))
+                items.push(stack.copy())
+            }
+            out.insert(String("slots"), Tag.IntArray(slots))
+            out.insert(String("over"), Tag.Byte(if over { 1 } else { 0 }))
+        } else {
+            for one in batch { if let stack = one { items.push(stack.copy()) } }
+        }
+        out.insert(String("items"), Tag.List(items))
+        if let after = random { out.insert(String("random"), Tag.Long(after.raw_seed())) }
+        return LiveAnswer.Done(Tag.Compound(out))
+    }
+
+    // What the table `given`, called `table`, gives in the level `d` drawn from `random`.
+    fn roll_with(mut self, d: usize, table: String, params: own LootParams, given: Tag, random: mut LegacyRandom) -> List<Tag?>? {
+        let shared = self.levels[d].world_loot() else return none
+        let env = self.levels[d].shared_env() else return none
+        let Env { facts: f, .. } = env.value
+        self.give_context(d, shared.value, Tag.Str(table.copy()), mut params)
+        var missing = List<String>()
+        let lent_maps = self.maps_acquire(d)
+        let out = checked_roll(shared.value, f, mut self.levels[d], mut random, params, given, some(table.copy()), mut missing, ENTITY_ITEM_DEPTH)
+        self.maps_release(d, lent_maps)
+        for what in missing { self.levels[d].unimplemented(what) }
+        return out
     }
 
     // Sets the block `s` a plugin's call set in the level `d`, as the level's queue reaches it at

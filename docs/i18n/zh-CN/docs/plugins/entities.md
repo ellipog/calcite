@@ -259,6 +259,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | --- | --- | --- |
 | `get_ray` | 一条线最先碰到的方块：`at`、`block` 和 `face`。 | `from`；`to`；`solid`，1 表示只看阻挡移动的方块；`fluids`，1 表示液体源，2 表示任何液体。 |
 | `get_near` | `entities`，一个区域内所有对象的句柄；`boxes`，每个对象六个 double。 | `box`，六个 double。 |
+| `get_loot` | 战利品表的 `type`；`roll` 为 1 时还有它给出的 `items`。物品不会放到任何地方。带有 `filled`（容器每个格子一个字节，已占用为 1）时，还有物品放入的 `slots`。 | `table`。抽取时还需要 `at`，三个 double，以及该表需要的 `luck`、`tool`、伤害类型 `damage`、方块状态 `block`、`block_data`、`explosion_radius`，和句柄 `this`、`attacker`、`direct`、`player`、`interacting`、`target`。`random` 是用来取数的 `java.util.Random` 的状态，返回时为抽取之后的状态。 |
 | `get_saved` | 玩家保存的 `data`、一项统计的 `count`，或其首次到来、上次登录和上次出现的时间。玩家不必在线。 | `uuid`，以及 `kind` 和 `value`，或 `times`。 |
 
 ## 自定义实体类型 {#custom-entity-types}

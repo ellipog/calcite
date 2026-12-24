@@ -259,6 +259,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | --- | --- | --- |
 | `get_ray` | 線が最初に当たるブロック。`at`、`block`、`face`。 | `from`、`to`、1 なら移動を妨げるものだけの `solid`、1 なら水源など源だけ、2 ならすべての液体の `fluids`。 |
 | `get_near` | 箱の中にあるもののハンドル `entities` と、それぞれ 6 つの double の `boxes`。 | 6 つの double の `box`。 |
+| `get_loot` | ルートテーブルの `type` と、`roll` が 1 ならそこから出る `items`。どこにも置かれません。コンテナの各スロットに 1 バイトずつ、埋まっていれば 1 の `filled` を渡すと、アイテムが入る `slots` も返ります。 | `table`。引くときは 3 つの double の `at` と、テーブルが必要とする `luck`、`tool`、ダメージタイプの `damage`、ブロックの状態の `block`、`block_data`、`explosion_radius`、ハンドルの `this`、`attacker`、`direct`、`player`、`interacting`、`target`。`random` は使う `java.util.Random` の状態で、引いたあとの状態で返ります。 |
 | `get_saved` | プレイヤーの保存された `data`、統計の `count`、または最初に来た時刻、最後にログインした時刻、最後に見られた時刻。オンラインでなくてもかまいません。 | `uuid` と、`kind` と `value`、または `times`。 |
 
 ## カスタムのエンティティタイプ {#custom-entity-types}
