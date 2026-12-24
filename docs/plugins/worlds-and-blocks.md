@@ -376,6 +376,7 @@ Since API 1.21. Each call's reference has what it takes, what it gives and what 
 | [`loot_look(world, roll)`](api/world.md#loot_look) | What a loot table gives, rolled from a random of the plugin's, without putting it anywhere. |
 | [`template_read(name)`](api/world.md#template_read) | Reads a structure template as its file has it: one of the data packs or of the world's `generated` folder. |
 | [`template_look(world, template)`](api/world.md#template_look) | What a structure template would set at a place, without setting it. |
+| [`data_upgrade(kind, data, version)`](api/world.md#data_upgrade) | A piece of an older world, such as a block state or an entity, as this version saves it. |
 | [`map_look(map, part)`](api/world.md#map_look) | Reads one part of a map. |
 | [`map_change(act)`](api/world.md#map_change) | Makes a map or changes one, at once. |
 | [`chunk_look(world, chunk_x, chunk_z, part)`](api/world.md#chunk_look) | Reads one part of what a chunk is like as it stands, without loading it. |

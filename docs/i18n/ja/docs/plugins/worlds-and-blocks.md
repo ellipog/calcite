@@ -376,6 +376,7 @@ API 1.21 以降で使えます。引数、返すもの、失敗のしかたは�
 | [`loot_look(world, roll)`](api/world.md#loot_look) | ルートテーブルから出るものを、どこにも入れずに、プラグイン自身の乱数で引きます。 |
 | [`template_read(name)`](api/world.md#template_read) | 構造物テンプレートをファイルにあるとおりに読みます。 |
 | [`template_look(world, template)`](api/world.md#template_look) | 構造物テンプレートがある場所に置くはずのものを、置かずに調べます。 |
+| [`data_upgrade(kind, data, version)`](api/world.md#data_upgrade) | 古いワールドの一部（ブロックの状態やエンティティなど）を、このバージョンが保存する形にします。 |
 | [`map_look(map, part)`](api/world.md#map_look) | 地図の一部を読みます。 |
 | [`map_change(act)`](api/world.md#map_change) | 地図を作るか、変更します。 |
 | [`chunk_look(world, chunk_x, chunk_z, part)`](api/world.md#chunk_look) | チャンクをロードせずに、今の様子の一部を読み取ります。 |

@@ -376,6 +376,7 @@ Sedan API 1.21. Varje anrops referens säger vad det tar, vad det ger och vad de
 | [`loot_look(world, roll)`](api/world.md#loot_look) | Vad en loot table ger, draget ur pluginens egen slump, utan att lägga det någonstans. |
 | [`template_read(name)`](api/world.md#template_read) | Läser en strukturmall så som filen har den: en från datapaketen eller från världens `generated`-mapp. |
 | [`template_look(world, template)`](api/world.md#template_look) | Vad en strukturmall skulle sätta på en plats, utan att sätta det. |
+| [`data_upgrade(kind, data, version)`](api/world.md#data_upgrade) | En bit av en äldre värld, som ett blocktillstånd eller en entitet, så som den här versionen sparar den. |
 | [`map_look(map, part)`](api/world.md#map_look) | Läser en del av en karta. |
 | [`map_change(act)`](api/world.md#map_change) | Gör en karta eller ändrar en, på en gång. |
 | [`chunk_look(world, chunk_x, chunk_z, part)`](api/world.md#chunk_look) | Läser en del av hur en chunk är just nu, utan att läsa in den. |

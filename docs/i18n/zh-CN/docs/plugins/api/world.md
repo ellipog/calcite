@@ -948,3 +948,23 @@ int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_l
 | `act` | `bytes` | 一个 NBT 复合标签，其 `act` 说明要做什么。`make` 创建一张 `world`（句柄）中以 `x`、`z` 为中心的地图，其 `scale`、`tracking` 和 `unlimited` 与 `map_look` 中的相同。`set` 把给出的 `x`、`z`、`scale`、`world`、`tracking`、`unlimited` 和 `locked` 设给 `map`。`draw` 用 `drawn` 说明是否由插件自己绘制 `map`。服务器不会向任何人发送这样的地图：`map_wanted` 会向插件索取，插件用 `entity_act` 的 `show_map` 来显示它。 |
 
 结果： `bytes`. 一个 NBT 复合标签，含 `map` 的编号。
+
+## data_upgrade
+
+把旧版 Minecraft 保存的世界中的一部分转换为当前版本保存的形式。`kind` 为 `block_state`、`block_entity`、`entity`、`chunk`、`player` 或 `structure`，也可以是 `item_name` 或 `biome`，它们的 ID 放在 `id` 中。区块可以在 `__context` 中用 `dimension` 给出所在维度，与 Minecraft 的做法相同。已经是当前版本的数据原样返回。种类不存在，或 Minecraft 无法升级该数据时，返回 `bad_argument`。物品堆请使用 `item_upgrade`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 425 | 1.21 | region, global, worldgen, net, storage, server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `kind` | `str` | 数据的种类。 |
+| `data` | `bytes` | 该部分的数据，采用该版本结构的 NBT 复合标签。 |
+| `version` | `i32` | 该版本的数据版本，例如 1.20.4 为 3700。 |
+
+结果： `bytes`. 该部分的数据，为 NBT 复合标签。

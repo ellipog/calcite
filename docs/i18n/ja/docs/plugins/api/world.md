@@ -948,3 +948,23 @@ int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_l
 | `act` | `bytes` | `act` で何をするかを示す NBT compound。`make` はハンドル `world` のワールドの、`x`、`z` を中心とする地図を、`map_look` と同じ `scale`、`tracking`、`unlimited` で作ります。`set` は `x`、`z`、`scale`、`world`、`tracking`、`unlimited`、`locked` のうちあるものを `map` に設定します。`draw` はプラグイン自身が `map` を描くかどうかを `drawn` で示します。そのような地図をサーバーは誰にも送りません。`map_wanted` がプラグインに求め、プラグインは `entity_act` の `show_map` で見せます。 |
 
 結果: `bytes`. `map` の番号を持つ NBT compound。
+
+## data_upgrade
+
+古いバージョンのMinecraftが保存したワールドの一部を、このバージョンが保存する形にします。`kind`は`block_state`、`block_entity`、`entity`、`chunk`、`player`、`structure`のどれか、またはIDを`id`に持つ`item_name`か`biome`です。チャンクは、Minecraftと同じように、`__context`の`dimension`でディメンションを示せます。同じ新しさのデータはそのまま返ります。ない種類や、Minecraftが更新できないデータには`bad_argument`を返します。アイテムスタックには`item_upgrade`を使います。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 425 | 1.21 | region, global, worldgen, net, storage, server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `kind` | `str` | データの種類。 |
+| `data` | `bytes` | そのデータ。そのバージョンの形のNBTコンパウンド。 |
+| `version` | `i32` | そのバージョンのデータバージョン。1.20.4なら3700。 |
+
+結果: `bytes`. そのデータ。NBTコンパウンド。

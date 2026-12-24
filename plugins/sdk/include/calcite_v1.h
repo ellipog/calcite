@@ -1810,7 +1810,9 @@ typedef struct CalciteHostV1 {
     int32_t (*item_from_packet)(void* host, uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*menu_leave)(void* host, uint64_t ctx, uint64_t player);
     int32_t (*block_update)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);
-    void* reserved_424[16];
+    void* reserved_424[1];
+    int32_t (*data_upgrade)(void* host, uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
+    void* reserved_426[14];
     int32_t (*argument_look)(void* host, uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
@@ -3661,6 +3663,14 @@ CALCITE_V1_IMPORT("menu_leave") int32_t calcite_v1_menu_leave(uint64_t ctx, uint
  * `block_set` does. (ID 423)
  */
 CALCITE_V1_IMPORT("block_update") int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);
+/* A piece of a world that an older version of Minecraft saved, as this one saves it. `kind` is
+ * `block_state`, `block_entity`, `entity`, `chunk`, `player` or `structure`, or `item_name` or
+ * `biome`, which have their ID in `id`. A chunk can have its `dimension` in `__context`, as
+ * Minecraft puts it there. A piece that's as new comes back as it is. Returns `bad_argument` for a
+ * kind there isn't, and for a piece Minecraft can't upgrade. `item_upgrade` does it for an item
+ * stack. (ID 425)
+ */
+CALCITE_V1_IMPORT("data_upgrade") int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
 /* Looks at one argument of a command, for a plugin that reads its commands itself. `read` says how
  * far Minecraft's reader gets at a place in a text and what it makes of it, or what's wrong and
  * where. `suggest` says what Minecraft completes there, `find` which entities, profiles or place

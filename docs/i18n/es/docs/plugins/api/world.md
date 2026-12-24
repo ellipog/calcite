@@ -948,3 +948,23 @@ int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_l
 | `act` | `bytes` | Un compound NBT cuyo `act` dice qué. `make` hace un mapa de `world`, un identificador, alrededor de `x`, `z`, con su `scale`, `tracking` y `unlimited`, como los tiene `map_look`. `set` da al `map` los de `x`, `z`, `scale`, `world`, `tracking`, `unlimited` y `locked` que estén. `draw` dice si el plugin dibuja el `map` él mismo, `drawn`. El servidor no envía a nadie un mapa así: `map_wanted` se lo pide al plugin, que lo muestra con `show_map` de `entity_act`. |
 
 Resultado: `bytes`. Un compound NBT con el número del `map`.
+
+## data_upgrade
+
+Una pieza de un mundo que guardó una versión anterior de Minecraft, tal como la guarda esta. `kind` es `block_state`, `block_entity`, `entity`, `chunk`, `player` o `structure`, o bien `item_name` o `biome`, que tienen su ID en `id`. Un chunk puede llevar su dimensión como `dimension` en `__context`, donde la pone Minecraft. Una pieza igual de nueva vuelve como está. Devuelve `bad_argument` para una clase que no existe y para una pieza que Minecraft no puede actualizar. `item_upgrade` lo hace para una pila de objetos.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 425 | 1.21 | region, global, worldgen, net, storage, server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `kind` | `str` | Qué es. |
+| `data` | `bytes` | La pieza, un compound NBT con la forma que tenía en esa versión. |
+| `version` | `i32` | La versión de datos de esa versión, como 3700 para 1.20.4. |
+
+Resultado: `bytes`. La pieza, como compound NBT.

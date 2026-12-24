@@ -376,6 +376,7 @@ Desde a API 1.21. A referência de cada chamada diz o que ela recebe, o que devo
 | [`loot_look(world, roll)`](api/world.md#loot_look) | O que uma loot table dá, sorteado com um sorteio do próprio plugin, sem colocar em lugar nenhum. |
 | [`template_read(name)`](api/world.md#template_read) | Lê um modelo de estrutura como o arquivo dele o tem: um dos pacotes de dados ou da pasta `generated` do mundo. |
 | [`template_look(world, template)`](api/world.md#template_look) | O que um modelo de estrutura colocaria em um lugar, sem colocar. |
+| [`data_upgrade(kind, data, version)`](api/world.md#data_upgrade) | Uma parte de um mundo antigo, como um estado de bloco ou uma entidade, como esta versão a salva. |
 | [`map_look(map, part)`](api/world.md#map_look) | Lê uma parte de um mapa. |
 | [`map_change(act)`](api/world.md#map_change) | Faz um mapa ou muda um, na hora. |
 | [`chunk_look(world, chunk_x, chunk_z, part)`](api/world.md#chunk_look) | Lê uma parte de como um chunk está agora, sem carregá-lo. |

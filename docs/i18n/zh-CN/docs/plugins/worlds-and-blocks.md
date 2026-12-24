@@ -376,6 +376,7 @@ fn list(ctx: RegionCtx) ! AbiError {
 | [`loot_look(world, roll)`](api/world.md#loot_look) | 用插件自己的随机数从某个战利品表抽取出的内容，但不放到任何地方。 |
 | [`template_read(name)`](api/world.md#template_read) | 按文件中的样子读取一个结构模板：来自数据包，或来自世界的 `generated` 文件夹。 |
 | [`template_look(world, template)`](api/world.md#template_look) | 某个结构模板在某处会放置什么，但不实际放置。 |
+| [`data_upgrade(kind, data, version)`](api/world.md#data_upgrade) | 把旧世界中的一部分（如方块状态或实体）转换为当前版本保存的形式。 |
 | [`map_look(map, part)`](api/world.md#map_look) | 读取一张地图的一部分。 |
 | [`map_change(act)`](api/world.md#map_change) | 立即创建或更改一张地图。 |
 | [`chunk_look(world, chunk_x, chunk_z, part)`](api/world.md#chunk_look) | 在不加载区块的情况下读取它当前状况的一部分。 |
