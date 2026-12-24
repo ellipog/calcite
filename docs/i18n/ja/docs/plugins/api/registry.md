@@ -221,7 +221,7 @@ int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `name` | `str` | 調合のID。名前空間は問いません。 |
-| `mix` | `bytes` | NBTコンパウンド。瓶のスロットに入るものの`input`、`ingredient`、任意のコンポーネントを持つ完全なアイテムスタックの`result`を持ちます。最初の2つは`recipe_add`と同じ材料か、スタックごとに`brew_mix`イベントで尋ねさせる`calcite:asks`です。 |
+| `mix` | `bytes` | NBTコンパウンド。瓶のスロットに入るものの`input`、`ingredient`、任意のコンポーネントを持つ完全なアイテムスタックの`result`を持ちます。最初の2つは`recipe_add`と同じ材料か、スタックごとに`brew_mix`イベントで尋ねさせる`calcite:asks`です。スロットに入れられるかはスタックではなくアイテムで決まるため、`calcite:asks`を使うときは`input_items`と`ingredient_items`でどのアイテムかを指定します。どちらも材料です。2つ目がないと、ほかのレシピがその材料のアイテムを受け付けないかぎり、調合は醸造されません。 |
 
 成功時は 0 を返します。
 

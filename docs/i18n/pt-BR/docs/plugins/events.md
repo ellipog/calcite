@@ -675,7 +675,7 @@ Defina `duration` após o ajuste do jogo como um número positivo de ticks ou `-
 | `"furnace_smelt"` | sim | `world`, `pos`, `item`, `result`*, `recipe` |
 | `"furnace_extract"` | não | `player`, `world`, `pos`, `recipe`, `item`, `amount`, `xp`* |
 | `"brew_fuel"` | sim | `world`, `pos`, `item`, `power`*, `consume`* |
-| `"brew_mix"` | não | `world`, `pos`, `mix`, `ingredient`, `item`, `takes`* |
+| `"brew_mix"` | não | `world`, `pos`, `mix`, `ingredient`, `item`?, `takes`* |
 | `"compost"` | sim | `world`, `pos`, `item`, `player`?, `levels`* |
 | `"block_physics"` | sim | `world`, `pos`, `state`, `source` |
 | `"block_ignite"` | sim | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |

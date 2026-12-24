@@ -3646,7 +3646,7 @@ Spør om en stabel i et bryggestativ, for en blanding `brew_mix_add` fikk med `c
 | `pos` | `block_pos` | nei | Bryggestativet. |
 | `mix` | `str` | nei | ID-en til blandingen. La blandingene til andre plugins være. |
 | `ingredient` | `bool` | nei | Om den er i plassen til ingrediensen, og ikke i en til flasker. |
-| `item` | `item` | nei | Stabelen. |
+| `item` | `item` | nei | Stabelen. Den mangler for en plass uten flaske, som en brygging som er ferdig, også fyller hvis blandingen tar den. Valgfritt. |
 | `takes` | `bool` | ja | Om blandingen tar den. Til å begynne med er det usant. |
 
 ## custom_click

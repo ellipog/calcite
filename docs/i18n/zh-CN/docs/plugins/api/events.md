@@ -3646,7 +3646,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `pos` | `block_pos` | 否 | 该酿造台。 |
 | `mix` | `str` | 否 | 混合方式的 ID。不要处理其他插件的混合方式。 |
 | `ingredient` | `bool` | 否 | 是否位于原料槽位，而不是瓶子槽位。 |
-| `item` | `item` | 否 | 该物品堆叠。 |
+| `item` | `item` | 否 | 该物品堆叠。对于没有瓶子的位置则省略；若混合方式接受，酿造完成时也会填满该位置。 可选。 |
 | `takes` | `bool` | 是 | 该混合方式是否接受它。初始为 false。 |
 
 ## custom_click

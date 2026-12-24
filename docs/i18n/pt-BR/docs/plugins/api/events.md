@@ -3646,7 +3646,7 @@ Pergunta sobre uma pilha em um suporte de poções, para uma mistura que `brew_m
 | `pos` | `block_pos` | não | O suporte de poções. |
 | `mix` | `str` | não | O ID da mistura. Não responda pelas de outros plugins. |
 | `ingredient` | `bool` | não | Se está no espaço do ingrediente, e não em um das garrafas. |
-| `item` | `item` | não | A pilha. |
+| `item` | `item` | não | A pilha. Falta para um lugar sem garrafa, que um preparo que termina também enche se a mistura aceitar. Opcional. |
 | `takes` | `bool` | sim | Se a mistura a aceita. Começa como falso. |
 
 ## custom_click

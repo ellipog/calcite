@@ -221,7 +221,7 @@ int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
 | `name` | `str` | El ID de la mezcla, en cualquier espacio de nombres. |
-| `mix` | `bytes` | Un compuesto NBT con `input`, lo que va en las casillas de las botellas, `ingredient` y `result`, una pila de objetos completa con cualquier componente. Los dos primeros son un ingrediente como los que acepta `recipe_add`, o `calcite:asks` para que el evento `brew_mix` pregunte por cada pila. |
+| `mix` | `bytes` | Un compuesto NBT con `input`, lo que va en las casillas de las botellas, `ingredient` y `result`, una pila de objetos completa con cualquier componente. Los dos primeros son un ingrediente como los que acepta `recipe_add`, o `calcite:asks` para que el evento `brew_mix` pregunte por cada pila. Las casillas dejan entrar objetos y no pilas, así que con `calcite:asks` di cuáles en `input_items` e `ingredient_items`, cada uno también un ingrediente. Sin el segundo una mezcla nunca se prepara, a no ser que otra receta acepte el objeto del ingrediente. |
 
 Devuelve 0 si la operación se completa correctamente.
 

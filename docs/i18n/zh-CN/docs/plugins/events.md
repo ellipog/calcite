@@ -675,7 +675,7 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 | `"furnace_smelt"` | 是 | `world`、`pos`、`item`、`result`*、`recipe` |
 | `"furnace_extract"` | 否 | `player`、`world`、`pos`、`recipe`、`item`、`amount`、`xp`* |
 | `"brew_fuel"` | 是 | `world`、`pos`、`item`、`power`*、`consume`* |
-| `"brew_mix"` | 否 | `world`, `pos`, `mix`, `ingredient`, `item`, `takes`* |
+| `"brew_mix"` | 否 | `world`, `pos`, `mix`, `ingredient`, `item`?, `takes`* |
 | `"compost"` | 是 | `world`、`pos`、`item`、`player`?、`levels`* |
 | `"block_physics"` | 是 | `world`、`pos`、`state`、`source` |
 | `"block_ignite"` | 是 | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |

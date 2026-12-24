@@ -3646,7 +3646,7 @@ Frågar om en stapel i ett bryggställ, för en blandning som `brew_mix_add` fic
 | `pos` | `block_pos` | nej | Bryggstället. |
 | `mix` | `str` | nej | Blandningens ID. Låt andra plugins blandningar vara. |
 | `ingredient` | `bool` | nej | Om den ligger i ingrediensens plats, och inte i en för flaskor. |
-| `item` | `item` | nej | Stapeln. |
+| `item` | `item` | nej | Stapeln. Den saknas för en plats utan flaska, som en bryggning som blir klar också fyller om blandningen tar den. Valfritt. |
 | `takes` | `bool` | ja | Om blandningen tar den. Till en början är det falskt. |
 
 ## custom_click

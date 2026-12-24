@@ -675,7 +675,7 @@ Set `duration` after vanilla scaling, in positive ticks or `-1` for infinite. Fo
 | `"furnace_smelt"` | yes | `world`, `pos`, `item`, `result`*, `recipe` |
 | `"furnace_extract"` | no | `player`, `world`, `pos`, `recipe`, `item`, `amount`, `xp`* |
 | `"brew_fuel"` | yes | `world`, `pos`, `item`, `power`*, `consume`* |
-| `"brew_mix"` | no | `world`, `pos`, `mix`, `ingredient`, `item`, `takes`* |
+| `"brew_mix"` | no | `world`, `pos`, `mix`, `ingredient`, `item`?, `takes`* |
 | `"compost"` | yes | `world`, `pos`, `item`, `player`?, `levels`* |
 | `"block_physics"` | yes | `world`, `pos`, `state`, `source` |
 | `"block_ignite"` | yes | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |

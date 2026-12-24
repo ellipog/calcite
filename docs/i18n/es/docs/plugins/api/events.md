@@ -3646,7 +3646,7 @@ Pregunta por una pila en un soporte para pociones, para una mezcla que `brew_mix
 | `pos` | `block_pos` | no | El soporte para pociones. |
 | `mix` | `str` | no | El ID de la mezcla. Deja sin tocar las de otros plugins. |
 | `ingredient` | `bool` | no | Si está en la casilla del ingrediente y no en una de las botellas. |
-| `item` | `item` | no | La pila. |
+| `item` | `item` | no | La pila. Falta para un sitio sin botella, que una preparación que termina también llena si la mezcla lo acepta. Opcional. |
 | `takes` | `bool` | sí | Si la mezcla la acepta. Al principio es falso. |
 
 ## custom_click

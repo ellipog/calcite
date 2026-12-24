@@ -3646,7 +3646,7 @@ Asks about a stack in a brewing stand, for a mix `brew_mix_add` got with `calcit
 | `pos` | `block_pos` | no | The brewing stand. |
 | `mix` | `str` | no | The mix's ID. Leave out those of other plugins. |
 | `ingredient` | `bool` | no | Whether it's in the ingredient's slot, and not in one for bottles. |
-| `item` | `item` | no | The stack. |
+| `item` | `item` | no | The stack. It's left out for a place without a bottle, which a brew that ends fills too where the mix takes it. Optional. |
 | `takes` | `bool` | yes | Whether the mix takes it, which is false to begin with. |
 
 ## custom_click
