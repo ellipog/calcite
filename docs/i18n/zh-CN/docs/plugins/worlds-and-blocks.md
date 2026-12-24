@@ -55,7 +55,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `world_rollback(world)` | 卸载世界并恢复快照。 | 同上。 |
 | `world_delete(world)` | 卸载世界，并删除它及其快照。模板会保留。 | 同上。 |
 | `world_open(name, settings)` | 在调用等待期间打开任意命名空间中的世界，不存在时会创建它。句柄立即可用。 | 世界已经打开或正在打开时为 `conflict`。`bad_argument` 与 `world_create` 相同。无法创建或读取时为 `io_error`。在加载期间、服务调用中，以及正在对世界做其他工作时（例如方块自行变化的事件中）为 `wrong_phase`。在原生插件中，以及录制或回放输入时为 `unsupported`。 |
-| `world_close(world, save)` | 在调用等待期间关闭一个由插件打开的世界。没有 `save` 时，上次保存之后的更改会被丢弃。 | 世界里有玩家时为 `conflict`。服务器自己的世界为 `denied`。无法保存时为 `io_error`。其他情况与 `world_open` 相同。 |
+| `world_close(world, save)` | 在调用等待期间关闭一个由插件打开的世界。没有 `save` 时，上次保存之后的更改会被丢弃。同一调用送往其他世界的玩家会先离开它。 | 世界里有玩家时为 `conflict`。服务器自己的世界为 `denied`。无法保存时为 `io_error`。其他情况与 `world_open` 相同。 |
 
 `settings` 是一个 NBT 复合标签：
 
@@ -68,7 +68,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `storage` | 可选。默认的 `anvil`，或某个插件的[存储声明](../../../../../docs/plugins/STORAGE.md)的名称。 |
 | `source` | 可选，仅适用于 `anvil`。世界尚不存在时要复制的模板名称。 |
 
-`world_open` 适合需要在同一次调用中使用世界的代码，例如由 Java 转换来的插件，期间会占住当前刻。它不接受 `storage` 和 `source`；已保存的世界保留原来的设置，不受给出的设置影响。它还支持另外四个键。当 `generator` 为 `minecraft:flat` 时，复合标签 `flat` 的内容与 `server.properties` 中的 `generator_settings` 相同。`structures` 是一个字节，为 0 时世界中没有结构。`made` 和 `without` 用于由插件[自己生成地形](worldgen.md#in-the-running-plugin)的世界。
+`world_open` 适合需要在同一次调用中使用世界的代码，例如由 Java 转换来的插件，期间会占住当前刻。它不接受 `storage` 和 `source`；已保存的世界保留原来的设置，不受给出的设置影响。它还支持另外五个键。当 `generator` 为 `minecraft:flat` 时，复合标签 `flat` 的内容与 `server.properties` 中的 `generator_settings` 相同；`minecraft:debug` 会生成包含所有方块状态的世界。`biome` 是使用噪声设置的世界中唯一生物群系的 ID。`structures` 是一个字节，为 0 时世界中没有结构。`made` 和 `without` 用于由插件[自己生成地形](worldgen.md#in-the-running-plugin)的世界。新世界的出生点与原版为新世界选择的位置相同，除非插件自己生成其中的部分地形；`world_look` 用 `spawn` 给出它。
 
 已经保存过的世界只能用创建时的 `dimension_type`、`generator`、`seed` 和 `storage` 打开。所创建世界中的玩家和地形与其他世界中的一样。重启后它会从列表中消失，直到插件再次创建它，届时已保存的区块仍在。
 
@@ -134,9 +134,17 @@ pub fn watch(ctx: GlobalCtx) ! AbiError {
 
 ### 快照、回滚和删除 {#snapshots-rollback-and-deletion}
 
-`world_snapshot`、`world_rollback` 和 `world_delete` 仅在 `calcite.properties` 中设置了 `rescue-journal=false` 时可用。该设置默认为 `true`，此时它们返回 `unsupported`；对于保存在插件存储中的世界，也返回 `unsupported`。世界必须由服务器创建，无论是全新创建还是来自模板：之前就已存在的文件夹会返回 `conflict`。世界中有玩家或正忙，或者已有另一个此类操作或卸载在等待时，也返回 `conflict`。
+对于保存在插件存储中的世界，`world_snapshot`、`world_rollback` 和 `world_delete` 返回 `unsupported`。世界必须由服务器创建，无论是全新创建还是来自模板：之前就已存在的文件夹会返回 `conflict`。世界中有玩家或正忙，或者已有另一个此类操作或卸载在等待时，也返回 `conflict`。
 
 每个操作在完成之前都返回 `pending`，因此请在之后的游戏刻再次调用同一个函数。完成后句柄即失效。请用 `world_create` 按名称重新打开世界，以获取新句柄。
+
+返回 `io_error` 时不会丢失任何数据。未能保存的世界仍然处于打开状态。文件未能更改的世界保持原样，但已经关闭，请按名称重新打开后继续使用。原因记录在服务器日志中。如果服务器无法写入之前保存的内容（例如磁盘已满），这些调用都返回 `io_error`，直到能够写入为止。当[存储插件](../../../../../docs/plugins/STORAGE.md)拒绝保存时也是如此，直到它接受为止。
+
+在默认的 `rescue-journal=true` 下，它们可以安全使用。删除或回滚世界之前，救援日志会先清除其中该世界的数据，因此之后即使崩溃，也不会让该世界重新出现，或将较新的区块写入其中。如果在世界的文件更改之前崩溃，世界会保持关闭时的状态。如果服务器未能移除救援日志的某个旧文件，`world_delete` 和 `world_rollback` 会返回 `conflict`，世界保持打开。下次完整保存时会再次尝试移除该文件。
+
+为此，服务器会在 tick 线程之外重写救援日志，去掉该世界的数据。在测量所用的机器上，32 MiB 的救援日志最多需要 0.25 秒，256 MiB（默认情况下超过该大小就会合并其文件）约需 1 秒，500 MiB（大致是它的上限）需要 2 到 3 秒。CPU 和磁盘繁忙时，耗时可能是平时的数倍。完成之前，卸载另一个世界，或对它进行上述任一调用，都会让游戏刻等待。要清理多个世界时，请等一个完成后再开始下一个。
+
+插件自己的[已保存记录](data-and-config.md)不会随世界一起删除或回滚。世界及其区块的记录按世界名称保留，因此同名的新世界会带有这些记录。请在删除世界之前，或在新世界打开之后，移除不需要的记录。
 
 ### 存储 {#storage}
 
@@ -187,7 +195,7 @@ pub fn watch(ctx: GlobalCtx) ! AbiError {
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
 | `block_get(world, pos)` | 某个位置的方块状态，取自调用运行时的世界。在 `mob_ai` 的 `sense` 中是本游戏刻任何实体移动之前的状态，在 `act` 中是该生物回合开始时的状态，包含之前的回合所做的更改；在 `combat` 调用中是攻击时的状态。世界上方和下方是 `minecraft:void_air`。 | 其他世界或调用区域之外的位置返回 `out_of_region`。所在区块未完全加载时返回 `not_found`。未加载的世界返回 `stale_handle`。在权限提供者的调用中返回 `wrong_phase`。 |
-| `block_set(world, pos, state, flags)` | 在调用成功之后设置某个位置的方块状态，与原版的 `setBlock` 使用 `flags` 时相同。参见[方块何时被设置](#when-blocks-are-set)。 | 位置在世界上方或下方、状态不存在或标志未知时返回 `bad_argument`。其他世界或调用区域之外的位置返回 `out_of_region`。所在区块未完全加载时返回 `not_found`。一次调用（包括其服务）超过 32,768 个方块时返回 `budget_exceeded`。未加载的世界返回 `stale_handle`。在 `mob_ai`、`combat` 或 `block_rules` 调用或权限提供者的调用中返回 `wrong_phase`。 |
+| `block_set(world, pos, state, flags)` | 在调用成功之后设置某个位置的方块状态，与原版的 `setBlock` 使用 `flags` 时相同。参见[方块何时被设置](#when-blocks-are-set)。 | 位置在世界上方或下方、状态不存在或标志未知时返回 `bad_argument`。其他世界或调用区域之外的位置返回 `out_of_region`。所在区块未完全加载时返回 `not_found`。一次调用（包括其服务）超过 32,768 个方块时（在 `server` 作用域中为 262,144 个）返回 `budget_exceeded`。未加载的世界返回 `stale_handle`。在 `mob_ai`、`combat` 或 `block_rules` 调用或权限提供者的调用中返回 `wrong_phase`。 |
 | `block_decay_leaves(world, pos, state)` | 为距离为 7 的非持久树叶安排一次自然刻。检查、预算和顺序与 `block_set` 相同。成功仅表示请求入队。执行时跳过状态已变的位置、其他方块、有支撑或持久的树叶以及受保护的位置。遵循正常的刻和掉落规则。如果在区块进行随机刻期间请求，则在其结束后执行。 | 与 `block_set` 相同。 |
 | `blocks_read(world, box)` | 某个 `BlockBox` 内的所有方块状态（包括两个角），以小端序 `u32` 按先 Y、再 Z、再 X 的顺序排列，X 变化最快。最多 4,096 个方块，例如 16×16×16 的立方体。每个方块与 `block_get` 读取的相同。 | 超过 4,096 个方块或某条边方向颠倒时返回 `bad_argument`。其他世界或框延伸到调用区域之外的区块时返回 `out_of_region`。框内某个区块未完全加载时返回 `not_found`，不读取任何内容。未加载的世界返回 `stale_handle`。在权限提供者的调用中返回 `wrong_phase`。 |
 | `blocks_write(world, box, states, flags)` | 按相同顺序设置框内的所有方块状态，每个方块的设置方式与 `block_set` 相同。最多 4,096 个方块。 | 超过 4,096 个方块、某条边方向颠倒或状态不是每个方块 4 字节时返回 `bad_argument`。`block_set` 对其中任一方块会给出的拒绝都会拒绝整个框，什么都不会设置。 |
@@ -371,10 +379,13 @@ fn list(ctx: RegionCtx) ! AbiError {
 | [`block_outline(state, x, z)`](api/block.md#block_outline) | 方块状态的轮廓，即注视它的玩家所看到的样子。 |
 | [`block_drops(world, pos, state, how)`](api/block.md#block_drops) | 方块被破坏时会掉落什么，但不破坏它。 |
 | [`block_act(world, pos, act)`](api/block.md#block_act) | 像游戏那样对方块做某件事，在发起调用的步骤结束时执行，与该调用设置的方块按顺序进行。 |
-| [`feature_look(world, pos, feature)`](api/world.md#feature_look) | 某个 feature（例如一棵树）在某处会放置什么，但不实际放置。 |
+| [`block_update(world, pos, flags)`](api/block.md#block_update) | 执行设置原处方块所引起的一切，但不设置它：告知相邻方块、客户端或两者。 |
+| [`feature_look(world, pos, feature, is_placed)`](api/world.md#feature_look) | 某个 feature（例如一棵树）在某处会放置什么，但不实际放置。 |
+| [`structure_look(world, pos, structure, chunk_x, chunk_z)`](api/world.md#structure_look) | 在某处生成的结构会在一个区块中放置什么，但不实际放置。 |
 | [`loot_look(world, roll)`](api/world.md#loot_look) | 用插件自己的随机数从某个战利品表抽取出的内容，但不放到任何地方。 |
 | [`template_read(name)`](api/world.md#template_read) | 按文件中的样子读取一个结构模板：来自数据包，或来自世界的 `generated` 文件夹。 |
 | [`template_look(world, template)`](api/world.md#template_look) | 某个结构模板在某处会放置什么，但不实际放置。 |
+| [`data_upgrade(kind, data, version)`](api/world.md#data_upgrade) | 把旧世界中的一部分（如方块状态或实体）转换为当前版本保存的形式。 |
 | [`map_look(map, part)`](api/world.md#map_look) | 读取一张地图的一部分。 |
 | [`map_change(act)`](api/world.md#map_change) | 立即创建或更改一张地图。 |
 | [`chunk_look(world, chunk_x, chunk_z, part)`](api/world.md#chunk_look) | 在不加载区块的情况下读取它当前状况的一部分。 |

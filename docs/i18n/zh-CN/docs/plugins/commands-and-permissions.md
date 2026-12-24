@@ -112,8 +112,9 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 | `optional_from` | 第一个可以省略的参数的索引；没有可省略的参数时，为参数的数量。 |
 | `permission` | 所需的节点，或空字符串。 |
 | `scope` | `"region"` 表示只有玩家能运行，在其所在区域中运行；`"global"` 表示在全局实例中运行，控制台和 RCON 也能运行；`"live"` 与之相同，但在插件的 [live 实例](live-instance.md#the-calls-it-gets)中运行。 |
-| `replace` | 布尔值，用于拥有 `whole_world` 的插件：即使原版已有 `/<name>` 也占用它，与 Bukkit 插件的命令一样。此时原版命令为 `/minecraft:<name>`，函数仍照旧使用它。Calcite 自己的名称不能占用。 |
-| `blocks` | 布尔值：命令方块和命令方块矿车也可以运行该命令，作用域须为 `"global"`。`CommandInput.block` 说明是哪一个运行的，`sender` 为 `Source.Console`。在其中，游戏自带的命令保留原名。 |
+| `replace` | 布尔值，用于拥有 `whole_world` 的插件：即使原版已有 `/<name>` 也占用它，与 Bukkit 插件的命令一样。此时原版命令为 `/minecraft:<name>`，函数仍照旧使用它。|
+| `replace_calcite` | 对 Calcite 自己的名称（例如 `/health`）作用相同。此时 Calcite 的命令为 `/calcite:<name>`，日志会提示一次。 |
+| `blocks` | 布尔值：命令方块和命令方块矿车也可以运行该命令，作用域须为 `"global"`。`CommandInput.block` 说明是哪一个运行的，`sender` 为 `Source.Console`。如果该命令占用了游戏命令的名称，命令方块也会以该名称运行插件的命令，游戏的命令则加上 `minecraft:`。没有 `blocks` 时，该名称在其中仍属于游戏。`block.name` 是它显示的名称：自定义名称，没有时为 `@`，通过 `execute as` 运行时则为该实体的名称。 |
 | `namespace` | 插件某个[数据文件夹](data-and-config.md)的小写名称，例如 `shop`：此时命令为 `/shop:<name>`，而不是 `/<plugin>:<name>`。`path` 相同而 `namespace` 不同的是不同的命令，第一个使用短名称。需要 `data_folder` 能力。 |
 
 命令调用返回 `COMMAND_ANSWER_UNKNOWN` 时，表示对发送者来说没有这个命令，服务器会像对待未知命令那样回答。
@@ -214,7 +215,7 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 
 | 键 | 内容 |
 | --- | --- |
-| `commands` | `command_register` 为这些命令返回的句柄列表。 |
+| `commands` | `command_register` 为这些命令返回的句柄列表。节点带有 `names` 的树不需要它。 |
 | `nodes` | 命令树的节点列表，第一个是命令本身。列表为空时，不向玩家显示该命令。 |
 
 节点是一个复合标签：
@@ -228,6 +229,8 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 | `restricted` | 有些玩家不能使用时为 byte 1。此时在聊天中点击运行之前，客户端会先询问。 |
 | `children` | 可以跟在后面的节点在 `nodes` 中的索引。 |
 | `redirect` | 某个节点的索引，由它的子节点跟在本节点之后；-1 表示所有命令，如 `execute run` 之后。 |
+| `names` | 单词要显示为哪些命令，用事件的 `commands` 中的名称表示。可以是任何人的命令。没有人注册的名称也会显示，但无法运行。 |
+| `adds` | 为 byte 1 时，把节点的 `children` 加在这些命令已有的内容旁边，而不是取代它们。 |
 
 服务器仍按注册时的方式读取命令，因此这并不决定谁能运行它。客户端无法使用的树，例如成环的树或含有不存在的解析器的树，会被略去，并在日志中给出警告。这时玩家看到的是命令注册时的参数。同一玩家的所有树合计最多 8,192 个节点。
 

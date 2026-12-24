@@ -4,8 +4,11 @@
 ///    saves so joining players with no in-flight save skip waiting on unrelated held saves.
 /// 2. `Ask.Gate` and `Ask.Context` replies stay FIFO behind held player saves so they never
 ///    prematurely advance `Saving.completed`.
-/// 3. `Network.player_data()` skips draining unrelated held saves for another joining player while
-///    waiting before reading disk for a reconnecting player with their own save in flight.
+/// 3. `Network.player_data()` skips draining unrelated held saves for another joining player, and
+///    gives a reconnecting player what they left with while their own save is in flight, so the tick
+///    waits for no save (CAL-2894), also with the saver in the middle of writing it. What they leave
+///    with last is what ends up on the disk, through a stop too. A save they didn't leave with, and
+///    statistics still under a name, are waited for.
 /// 4. `Network.prepare_step` (used by `prepare_world`) wakes immediately on `Event.Woken` instead
 ///    of waiting for the next 50 ms tick boundary once spawn preparation finishes.
 module test.cal_1959
@@ -22,6 +25,7 @@ import protocol.codec.{Codec}
 import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus, ServerboundClientInformation}
 import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
 import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{DATA_VERSION}
 import protocol.login.{ServerboundHello, ServerboundLoginAcknowledged}
 import protocol.state.{State}
 import protocol.wire.{Packet, Wire, Writer, write_packet}
@@ -37,9 +41,10 @@ import server.network.{LoginSettings, Network, StatusInfo}
 import server.play.{World, WorldState}
 import server.saving.{Save, Saving}
 import server.status.{ServerStatus}
-import std.fs.{exists, is_dir, make_dir_all, remove_dir_all, temp_dir, write}
+import std.fs.{exists, is_dir, make_dir_all, remove_dir_all, remove_file, temp_dir, write}
 import std.net.{Conn, Event, Net}
 import std.path.{join}
+import std.thread.{sleep}
 import std.time.{Instant, Timestamp}
 import storage.chunk.{ChunkFormat}
 import storage.level.{Spawn}
@@ -264,11 +269,11 @@ fn test_saving_selective_player_wait() {
 
     // Hold saves so nothing drains until `release()` (deterministic, zero sleep).
     saving.hold()
-    saving.save(Save.Player(bob, String("Bob"), player_nbt(77)))
+    saving.save(Save.Player(bob, String("Bob"), Shared(player_nbt(77))))
     // Explicit owner UUID tracks progress saves even with legacy `<name>.json` filenames.
     let carol_progress = join(sdir.copy(), "Carol.json")
     let pfiles = ProgressFiles { kind: Kind.Stats, folder: sdir.copy() }
-    saving.save(Save.Progress(carol, pfiles.copy(), carol_progress.copy(), [Member { key: String("DataVersion"), value: Json.Number(String("4790")) }]))
+    saving.save(Save.Progress(carol, pfiles.copy(), carol_progress.copy(), Shared([Member { key: String("DataVersion"), value: Json.Number(String("4790")) }])))
 
     assert(not saving.has_pending_player_save(alice), "Alice must not have a pending save")
     assert(saving.has_pending_player_save(bob), "Bob must have a pending save")
@@ -300,7 +305,7 @@ fn test_saving_selective_player_wait() {
     _ = saving.take_done()
 
     saving.hold()
-    saving.snapshot(5, [], [Save.Player(bob, String("Bob"), player_nbt(99))])
+    saving.snapshot(5, [], [Save.Player(bob, String("Bob"), Shared(player_nbt(99)))])
     assert(not saving.has_pending_player_save(alice), "Alice must not be pending after Bob snapshot")
     assert(saving.has_pending_player_save(bob), "Bob must be pending after snapshot with live save")
     saving.wait_player(alice)
@@ -311,9 +316,88 @@ fn test_saving_selective_player_wait() {
     let Tag.Int(score2) = loaded2["Score"] else panic("missing Score after snapshot")
     assert(score2 == 99, "expected Score=99 after snapshot, got {score2}")
 
+    // What Bob left with is there to read without a wait, while it's held (CAL-2894).
+    let bob_stats = pfiles.file(bob.to_string())
+    saving.hold()
+    saving.save(Save.Player(bob, String("Bob"), Shared(player_nbt(101))), leaves: true)
+    saving.save(Save.Progress(bob, pfiles.copy(), bob_stats.copy(), Shared([Member { key: String("DataVersion"), value: Json.Number(String("4791")) }])), leaves: true)
+    saving.wait_player(bob, some(pfiles.file(String("Bob"))))
+    assert(saving.has_pending_player_save(bob), "wait_player(Bob) waited for what Bob left with")
+    let left = PlayerFiles { folder: pdir.copy() }.load(bob, String("Bob"), dt, mut lines, saving.waiting_player(bob))! ?? panic("Bob has no data while the save is held")
+    let Tag.Int(score3) = left["Score"] else panic("missing Score in what Bob left with")
+    assert(score3 == 101, "expected Score=101 from what Bob left with, got {score3}")
+    let left_stats = pfiles.load(bob_stats.copy(), mut lines, saving.waiting_progress(bob_stats.copy())) ?? panic("Bob has no statistics while their save is held")
+    assert("{left_stats}".contains("4791"), "Bob isn't given the statistics they left with: {left_stats}")
+    // Statistics still under a name are moved as their player joins, so they're written by then.
+    saving.save(Save.Progress(carol, pfiles.copy(), carol_progress.copy(), Shared([Member { key: String("DataVersion"), value: Json.Number(String("4792")) }])), leaves: true)
+    saving.wait_player(carol, some(carol_progress.copy()))
+    assert(not saving.has_pending_player_save(carol), "wait_player(Carol) didn't wait for statistics under Carol's name")
+    assert("{pfiles.load(carol_progress, mut lines) ?? Json.Null}".contains("4792"), "Carol's statistics aren't written after wait_player(Carol)")
+    // Those before Carol's are written too, and are read from their files from then on.
+    assert(not saving.has_pending_player_save(bob) and saving.waiting_player(bob).is_empty() and saving.waiting_progress(bob_stats).is_empty(), "what Bob left with is still kept once it's written")
+    // A newer save that isn't what they left with is waited for, and the older one isn't given.
+    saving.hold()
+    saving.save(Save.Player(bob, String("Bob"), Shared(player_nbt(102))), leaves: true)
+    saving.save(Save.Player(bob, String("Bob"), Shared(player_nbt(103))))
+    saving.wait_player(bob)
+    assert(not saving.has_pending_player_save(bob) and saving.waiting_player(bob).is_empty(), "an older save is given in the place of a newer one")
+    let newest = PlayerFiles { folder: pdir.copy() }.load(bob, String("Bob"), dt, mut lines)! ?? panic("Bob's file missing after a newer save")
+    let Tag.Int(score4) = newest["Score"] else panic("missing Score after a newer save")
+    assert(score4 == 103, "expected Score=103 after a newer save, got {score4}")
+
     saving.clean()
     saving.wait()
     _ = saving.take_done()
+    cleanup_dir(dir)
+}
+
+// A player who's back while the saver writes what they left with, somewhere else in it each time, is
+// given that, and neither side gets in the other's way: a file that one has open and the other wants is
+// refused on Windows, which would be logged (CAL-2894).
+fn test_back_while_it_is_written() {
+    let dir = fresh_dir("saving_race")
+    let pdir = join(join(dir.copy(), "players"), "data")
+    let sdir = join(join(dir.copy(), "players"), "stats")
+    make_dir_all(pdir.copy())!
+    make_dir_all(sdir.copy())!
+    let net = Net.new()!
+    var saving = Saving.start(PlayerFiles { folder: pdir.copy() }, dir.copy(), net.waker()!)
+    let files = PlayerFiles { folder: pdir }
+    let stats = ProgressFiles { kind: Kind.Stats, folder: sdir }
+    let bob = offline_uuid("bob")
+    let path = stats.file(bob.to_string())
+    let dt = unsafe { Timestamp.now() }.date_time(0)
+    let rounds = 200i32
+    var in_memory = 0
+    for n in 1..=rounds {
+        var left = JavaHashMap<String, Tag>()
+        left.insert(String("DataVersion"), Tag.Int(DATA_VERSION))
+        left.insert(String("Score"), Tag.Int(n))
+        saving.save(Save.Player(bob, String("bob"), Shared(Tag.Compound(left))), leaves: true)
+        saving.save(Save.Progress(bob, stats.copy(), path.copy(), Shared(stats_json(i64(n)))), leaves: true)
+        unsafe { sleep(u64.wrap(n % 25) * 400000) }
+        saving.wait_player(bob, some(stats.file(String("bob"))))
+        let waiting = saving.waiting_player(bob)
+        if not waiting.is_empty() { in_memory += 1 }
+        var lines = List<Entry>()
+        let data = files.load(bob, String("bob"), dt, mut lines, waiting)! ?? panic("round {n}: Bob has no data: {lines}")
+        let Tag.Int(score) = data["Score"] else panic("round {n}: missing Score")
+        let waiting_stats = saving.waiting_progress(path)
+        let json = stats.load(path.copy(), mut lines, waiting_stats) ?? panic("round {n}: Bob has no statistics: {lines}")
+        assert(score == n and json_leave_game(json.copy()) == some("{n}"), "round {n}: Bob is given Score={score} and {json}")
+        assert(lines.is_empty(), "round {n}: reading what Bob left with logs {lines}")
+        // Not too far behind, so that some rounds find the files just written.
+        if n % 4 == 0 { saving.wait() }
+        for logged in saving.take_done() { assert(logged.is_empty(), "round {n}: writing what Bob left with logs {logged}") }
+    }
+    saving.wait()
+    for logged in saving.take_done() { assert(logged.is_empty(), "writing what Bob left with logs {logged}") }
+    assert(in_memory > 0, "no round came before its save was written")
+    var lines = List<Entry>()
+    let data = files.load(bob, String("bob"), dt, mut lines)! ?? panic("Bob has no data at the end")
+    let Tag.Int(score) = data["Score"] else panic("missing Score at the end")
+    assert(score == rounds and json_leave_game(stats.load(path, mut lines) ?? Json.Null) == some("{rounds}"), "the files don't have what Bob left with last: Score={score}")
+    println("back while it's written: {in_memory} of {rounds} rounds read from memory")
     cleanup_dir(dir)
 }
 
@@ -334,7 +418,7 @@ fn test_saving_gate_context_fifo_wait_player() {
     var lines = List<Entry>()
 
     saving.open_journal(JournalSetup { folder: rdir.copy(), level: String("world"), max_bytes: 1 << 30, id: String("s1"), started_ms: 1, prefix: String("journal") })
-    saving.save(Save.Player(bob, String("Bob"), player_nbt(99)))
+    saving.save(Save.Player(bob, String("Bob"), Shared(player_nbt(99))))
     saving.wait()
     _ = saving.take_done()
 
@@ -354,7 +438,7 @@ fn test_saving_gate_context_fifo_wait_player() {
     let ctx = test_chunk_context()
     var cjobs = ChunkJobs.new(rdir2.copy(), ctx.copy(), none, net.waker()!, 1, false)
     err_saving.hold()
-    err_saving.save(Save.Player(err_bob, String("ErrBob"), player_nbt(77)))
+    err_saving.save(Save.Player(err_bob, String("ErrBob"), Shared(player_nbt(77))))
     err_saving.gate(cjobs.gate())
     err_saving.context(String("region"), ctx.copy())
     err_saving.wait()
@@ -372,7 +456,7 @@ fn test_saving_gate_context_fifo_wait_player() {
 
     // Also verify wait_player(bob) behind held Ask.Gate and Ask.Context writes Bob's healthy save.
     saving.hold()
-    saving.save(Save.Player(bob, String("Bob"), player_nbt(88)))
+    saving.save(Save.Player(bob, String("Bob"), Shared(player_nbt(88))))
     saving.gate(cjobs.gate())
     saving.context(String("region"), ctx)
     var events = List<Event>()
@@ -399,8 +483,10 @@ fn test_saving_gate_context_fifo_wait_player() {
     cleanup_dir(dir)
 }
 
-fn test_player_data_network_read_after_write() {
-    let base = fresh_dir("player_raw")
+// With `journal` the server has a rescue journal, whose batches take a leaving player's files along;
+// without, they're handed over by themselves.
+fn test_player_data_network_read_after_write(journal: bool) {
+    let base = fresh_dir(if journal { "player_raw" } else { "player_raw_unjournaled" })
     let folder = join(base.copy(), "world")
     let rescue = join(base.copy(), "rescue")
     let pdata = join(join(folder.copy(), "players"), "data")
@@ -417,7 +503,7 @@ fn test_player_data_network_read_after_write() {
     server.set_progress(some(ProgressFiles { kind: Kind.Advancements, folder: padv }))
     server.set_stats(some(ProgressFiles { kind: Kind.Stats, folder: pstats.copy() }))
     server.open_saving(PlayerFiles { folder: pdata.copy() }, folder.copy())
-    server.open_journal(JournalSetup { folder: rescue, level: String("world"), max_bytes: 1 << 30, id: String("p1"), started_ms: 1, prefix: String("journal") }, 10000)
+    if journal { server.open_journal(JournalSetup { folder: rescue, level: String("world"), max_bytes: 1 << 30, id: String("p1"), started_ms: 1, prefix: String("journal") }, 10000) }
     let port = server.listen("127.0.0.1", 0)!
 
     var now: u64 = 0
@@ -454,37 +540,49 @@ fn test_player_data_network_read_after_write() {
     assert(server.has_pending_player_save(bob_id), "Carol joining must not flush Bob's held unrelated save")
     assert(server.saves_away() > 0, "unrelated held saves must still be away after Carol joins")
 
-    // Bob reconnects while his own playerdata + stats saves are still held: player_data() must
-    // wait BEFORE reading so Bob's live server state loads Creative (1) and x>=7 (not stale Survival/x=0.5),
-    // and Bob's stats progress file contains leave_game.
+    // Bob reconnects while their own playerdata + stats saves are still held: they're read from what
+    // they left with, Creative (1) and x>=7, not from the stale Survival/x=0.5 on disk, and no tick waits
+    // for the saver (CAL-2894).
     let bob_conn2 = join_client(net, mut server, port, String("Bob"), mut now)
-    assert(not server.has_pending_player_save(bob_id), "Bob's pending save must be flushed before Bob loads")
+    assert(server.has_pending_player_save(bob_id), "Bob's join waited for the saver")
     assert(server.player_game_mode_id(String("Bob")) == some(1), "reconnected Bob loaded stale survival instead of creative into live server state")
     let bob_x = server.player_x(String("Bob")) ?? 0.0
-    assert(bob_x >= 7.0, "reconnected Bob loaded stale spawn position instead of awaited x>=7: got {bob_x}")
+    assert(bob_x >= 7.0, "reconnected Bob loaded stale spawn position instead of x>=7: got {bob_x}")
     var lines = List<Entry>()
     let stats_reader = ProgressFiles { kind: Kind.Stats, folder: pstats.copy() }
-    let bob_stats = stats_reader.load(stats_reader.file(bob_id.to_string()), mut lines) ?? panic("Bob's stats progress file missing after reconnect")
-    assert("{bob_stats}".contains("minecraft:leave_game"), "Bob's stats progress JSON missing leave_game content: {bob_stats}")
-    let dt = unsafe { Timestamp.now() }.date_time(0)
-    let saved_bob = PlayerFiles { folder: pdata }.load(bob_id, String("Bob"), dt, mut lines)! ?? panic("Bob's player file missing on disk after reconnect")
-    let Tag.Int(gm) = saved_bob["playerGameType"] else panic("missing playerGameType in Bob's saved data")
-    assert(gm == 1, "expected Bob's saved playerGameType=1 (creative), got {gm}")
-
     // Disconnect Bob a second time and verify leave_game increments from 1 to 2, proving the
-    // reconnected live session loaded the awaited stats counter rather than starting from 0.
+    // reconnected live session loaded the stats they left with rather than starting from 0.
     net.close(bob_conn2)
     for _ in 0..10 {
         pump_net(net, mut server, now, 2)
     }
     tick_server(net, mut server, mut now)
+    server.release_saves()
     wait_saved(net, mut server, now, "second disconnect save")
+    let dt = unsafe { Timestamp.now() }.date_time(0)
+    let saved_bob = PlayerFiles { folder: pdata }.load(bob_id, String("Bob"), dt, mut lines)! ?? panic("Bob's player file missing on disk after the second disconnect")
+    let Tag.Int(gm) = saved_bob["playerGameType"] else panic("missing playerGameType in Bob's saved data")
+    assert(gm == 1, "expected Bob's saved playerGameType=1 (creative), got {gm}")
     let bob_stats2 = stats_reader.load(stats_reader.file(bob_id.to_string()), mut lines) ?? panic("Bob's stats missing after second disconnect")
     assert(json_leave_game(bob_stats2.copy()) == some(String("2")), "reconnected Bob did not load leave_game=1 into live stats (expected leave_game=2 after second disconnect): {bob_stats2}")
 
+    // Bob leaves and is back once more before anything is written, and then the server stops: the stop
+    // writes what they left with, then what they have as it stops, with one more `leave_game` each.
+    let bob_conn3 = join_client(net, mut server, port, String("Bob"), mut now)
+    server.hold_saves()
+    net.close(bob_conn3)
+    for _ in 0..10 {
+        pump_net(net, mut server, now, 2)
+    }
+    tick_server(net, mut server, mut now)
+    _ = join_client(net, mut server, port, String("Bob"), mut now)
+    assert(server.has_pending_player_save(bob_id), "Bob's last join waited for the saver")
+    server.release_saves()
     net.close(carol_conn)
     server.halt()
     wait_closed(net, mut server, now)
+    let bob_stats3 = stats_reader.load(stats_reader.file(bob_id.to_string()), mut lines) ?? panic("Bob's stats missing after the stop")
+    assert(json_leave_game(bob_stats3.copy()) == some(String("4")), "the stop didn't write Bob's last statistics (expected leave_game=4): {bob_stats3}")
     cleanup_dir(base)
 }
 
@@ -579,7 +677,7 @@ fn test_legacy_stats_migration_waits_for_other_uuid_save() {
     let uuid_b = offline_uuid("alex")
     assert(uuid_a != uuid_b, "two UUIDs must differ")
     server.hold_saves()
-    server.queue_save_for_test(Save.Progress(uuid_a, stats_files.copy(), legacy_path.copy(), stats_json(9)))
+    server.queue_save_for_test(Save.Progress(uuid_a, stats_files.copy(), legacy_path.copy(), Shared(stats_json(9))))
     assert(server.has_pending_player_save(uuid_b, some(legacy_path.copy())), "UUID B sharing legacy alex.json must see pending legacy save")
     let carol_id = offline_uuid("carol")
     assert(not server.has_pending_player_save(carol_id, some(stats_files.file(String("carol")))), "unrelated Carol must not see pending legacy save")
@@ -606,6 +704,30 @@ fn test_legacy_stats_migration_waits_for_other_uuid_save() {
     let migrated = stats_files.load(stats_files.file(uuid_b.to_string()), mut lines) ?? panic("UUID B migrated stats missing")
     assert(json_leave_game(migrated.copy()) == some(String("10")), "UUID B migrated stale alex.json instead of awaiting UUID A's leave_game=9: {migrated}")
 
+    // While what UUID B left with is still to be written, their file isn't looked for on the disk, where
+    // the saver may be replacing it: another file under their name isn't moved in its place (CAL-2894).
+    let alex_b_again = join_client(net, mut server, port, String("alex"), mut now)
+    server.hold_saves()
+    net.close(alex_b_again)
+    for _ in 0..10 {
+        pump_net(net, mut server, now, 2)
+    }
+    tick_server(net, mut server, mut now)
+    remove_file(stats_files.file(uuid_b.to_string()))!
+    stats_files.save(stats_files.file(String("alex")), stats_json(1), mut lines)
+    let alex_b_last = join_client(net, mut server, port, String("alex"), mut now)
+    assert(server.has_pending_player_save(uuid_b), "UUID B's join waited for the saver")
+    assert(exists(stats_files.file(String("alex"))) and not exists(stats_files.file(uuid_b.to_string())), "a file under UUID B's name was moved while theirs was being written")
+    net.close(alex_b_last)
+    for _ in 0..10 {
+        pump_net(net, mut server, now, 2)
+    }
+    tick_server(net, mut server, mut now)
+    server.release_saves()
+    wait_saved(net, mut server, now, "UUID B's last saves")
+    let last = stats_files.load(stats_files.file(uuid_b.to_string()), mut lines) ?? panic("UUID B's last stats missing")
+    assert(json_leave_game(last.copy()) == some(String("12")), "UUID B's last save isn't the one on the disk (expected leave_game=12): {last}")
+
     net.close(carol_conn)
     server.halt()
     wait_closed(net, mut server, now)
@@ -614,8 +736,10 @@ fn test_legacy_stats_migration_waits_for_other_uuid_save() {
 
 pub fn main() {
     test_saving_selective_player_wait()
+    test_back_while_it_is_written()
     test_saving_gate_context_fifo_wait_player()
-    test_player_data_network_read_after_write()
+    test_player_data_network_read_after_write(true)
+    test_player_data_network_read_after_write(false)
     test_legacy_stats_migration_waits_for_other_uuid_save()
     test_prepare_world_immediate_wake()
     test_prepare_world_deadline()

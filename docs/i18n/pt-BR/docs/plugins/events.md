@@ -80,7 +80,7 @@ Cancelar `"player_move"` ou `"player_move_block"` rejeita o movimento do mesmo j
 
 ## Enxurradas {#floods}
 
-Um cliente pode disparar alguns eventos com a frequência que quiser: `"status_ping"`, `"pre_auth"`, `"player_login"` e `"configuration_start"` ao conectar, e `"player_move"`, `"player_move_block"`, `"tab_complete"` e `"block_break"` em jogo. Os handlers deles, os comandos de plugin de um jogador e suas sugestões, e os hooks de rede brutos aos quais os pacotes de um cliente chegam rodam no orçamento para clientes do plugin, separado do orçamento do tick, então um cliente que envia o mais rápido que pode nunca desabilita um plugin cujos handlers são rápidos.
+Um cliente pode disparar alguns eventos com a frequência que quiser: `"status_ping"`, `"pre_auth"`, `"player_login"`, `"configuration_start"`, `"code_of_conduct"` e `"connection_configured"` ao conectar, e `"player_move"`, `"player_move_block"`, `"tab_complete"` e `"block_break"` em jogo. Os handlers deles, os comandos de plugin de um jogador e suas sugestões, e os hooks de rede brutos aos quais os pacotes de um cliente chegam rodam no orçamento para clientes do plugin, separado do orçamento do tick, então um cliente que envia o mais rápido que pode nunca desabilita um plugin cujos handlers são rápidos. Também usam esse orçamento `"configuration_click"`, `"cookie_answer"` e `"query"`, este último pelo endereço de onde veio.
 
 - Cada chamada recebe o orçamento do tick inteiro só para ela, e só é uma falha se ela sozinha passar dele. Um handler lento em toda chamada ainda é desabilitado depois de `plugin-fault-limit` falhas.
 - Em um tick, as chamadas que não são de hooks de rede brutos dividem mais um orçamento do tick, e as de um cliente usam no máximo um quarto dele. Um cliente é um jogador assim que a conexão dele está na configuração e, antes disso, o endereço de onde vêm as conexões dele, como para os logins que esperam.
@@ -187,18 +187,27 @@ Estes rodam no escopo net, com um `NetCtx`, exceto `"resource_pack_status"` em j
 
 | Evento | Cancelável | Campos |
 | --- | --- | --- |
-| `"status_ping"` | sim | `connection`, `protocol`*, `motd`*, `online`*, `max_players`*, `version_name`*, `sample`*, `hide_players`*, `icon`*? |
+| `"status_ping"` | sim | `connection`, `protocol`*, `motd`*, `online`*, `max_players`*, `version_name`*, `sample`*, `hide_players`*, `icon`*?, `contact`* |
 | `"pre_auth"` | sim | `connection`, `name`, `address`, `reason`* |
 | `"configuration_start"` | não | `connection`, `player` |
 | `"login_profile"` | sim | `connection`, `player`, `address`, `transferred`, `name`*, `uuid`*, `properties`*, `reason`* |
 | `"player_login"` | sim | `connection`, `player`, `address`, `transferred`, `reason`* |
+| `"player_entering"` | sim | `connection`, `player`, `address`, `transferred`, `reason`*, `waived`? |
 | `"resource_pack_status"` | não | `connection`?, `player`?, `pack`, `action` |
+| `"code_of_conduct"` | não | `connection`, `player`, `text`*? |
+| `"connection_configured"` | não | `connection`, `player`, `hold`* |
+| `"configuration_click"` | não | `connection`, `player`, `id`, `payload`? |
+| `"cookie_answer"` | não | `connection`, `player`, `key`, `value`? |
 
 Em `"status_ping"`, `protocol` começa com a versão que o cliente disse usar. Alterá-lo muda o número na resposta, que decide se o cliente mostra o servidor como compatível.
 
 `"resource_pack_status"` informa o que um cliente diz ter feito com um pacote de recursos: `pack` é o UUID do pacote e `action`, o status. Enquanto o jogador está na configuração, o evento traz `connection` e roda no escopo net. Em jogo, traz `player` e roda na região do jogador. Um handler com `NetCtx` recebe só o primeiro caso, e um com `RegionCtx`, só o segundo. Um com `u64` recebe os dois e verifica qual campo está presente. O evento não muda o que o servidor faz com um pacote obrigatório.
 
+`"connection_configured"` dispara quando o servidor não tem mais nada a perguntar a um cliente em configuração e só falta preparar o lugar do jogador no mundo. Um handler que ativa `hold` segura o cliente ali, por exemplo para mostrar a ele um diálogo com `connection_act` e esperar o `"configuration_click"`, até o plugin chamar `connection_go_on`. Um plugin só pode soltar o que ele mesmo segura, e o cliente segue quando nenhum plugin o segura. Um plugin que é desativado ou recarregado solta tudo o que segurava. Um cliente segurado ainda precisa responder aos keep-alives, não está online e não conta para `max-players`, que é verificado no login e de novo quando o jogador entra. Depois de 5 minutos, o log diz uma vez quem está seguro e por quais plugins. Um reinício a quente pede a um cliente segurado que entre de novo, como faz com qualquer cliente em configuração, e enquanto houver um é recusada uma recarga que mude registros sincronizados. Se um handler não rodou porque o orçamento para clientes acabou, todos são perguntados de novo um tick depois.
+
 `"player_login"` dispara depois que o servidor verificou o banimento do jogador, a whitelist e se ainda há vaga. Quando o servidor recusa o login, o evento já começa cancelado com o motivo do servidor, e desfazer o cancelamento deixa o jogador passar pela verificação que o recusou, mas as outras verificações do servidor continuam valendo. Cancelar um login que o servidor aceitou o recusa com `reason`. O jogador ainda não está online, mas um handler pode perguntar por ele com `player_op_level` e `permission_check_default`.
+
+`"player_entering"` é a última chance de recusar um jogador. Dispara quando a configuração dele termina, logo antes de ele entrar, e funciona como `"player_login"`: começa cancelado se o servidor o recusar agora, por um banimento feito ou uma vaga ocupada desde o login. Se um plugin o deixou passar por uma das verificações do servidor em `"player_login"`, essa verificação não o recusa de novo, e `waived` tem o motivo que ela teria dado. O evento vem depois dos pacotes de recursos e das outras tarefas de configuração, então um plugin que espera por uma delas pode decidir aqui.
 
 `"login_profile"` é disparado antes disso, quando já se sabe quem é um cliente e nada mais foi verificado. Um manipulador pode alterar `name`, `uuid` e `properties`, e tudo depois segue o que o último deixou: `"player_login"`, os banimentos, a lista de permissões, a lista de operadores, quem já está online e o arquivo do jogador. Qualquer plugin pode alterar `properties`, onde fica a skin. Alterar `name` ou `uuid` exige `auth`, e o log diz qual plugin deixou quem entrar como quem. Um cliente é recusado se ficar com um nome ou UUID que nenhum jogador pode ter, ou se um manipulador falhar. Se o servidor tem um provedor de autenticação, ele responde primeiro. Um cliente que um provedor de identidade local atestou mantém o nome e o UUID. Um jogador com um UUID diferente do do próprio cliente não tem chat assinado, pois a chave do cliente vale para o dele.
 
@@ -213,19 +222,20 @@ Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então 
 | `"player_join_place"` | não | `connection`, `player`, `world`*, `at`*, `yaw`*, `pitch`*, `first` |
 | `"player_join"` | não | `player`, `message`*? |
 | `"hot_restart_adopt"` | não | `player`, `how`, `connection`, `address`, `transferred` |
-| `"player_quit"` | não | `player`, `message`*? |
-| `"player_kick"` | sim | `player`, `reason`*, `by_plugin` |
+| `"player_quit"` | não | `player`, `message`*?, `kicked`? |
+| `"player_kick"` | sim | `player`, `reason`*, `by_plugin`, `leave_message`*?, `cause`? |
 | `"player_transfer"` | sim | `player`, `host`*, `port`* |
 | `"player_move"` | sim | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
 | `"player_move_block"` | sim | `player`, `from`, `to`, `cause` |
-| `"tab_complete"` | não | `player`, `command`, `suggestions`* |
-| `"player_teleport"` | sim | `player`, `from`, `to`*, `to_world`*, `cause` |
+| `"tab_complete"` | não | `player`, `command`, `suggestions`*, `from`*, `length`*, `tooltips`* |
+| `"player_teleport"` | sim | `player`, `from`, `to`*, `to_world`*, `cause`, `gateway`? |
 | `"player_change_world"` | não | `player`, `from`, `to` |
 | `"player_respawn"` | não | `player`, `world`*, `at`*, `yaw`*, `pitch`*, `kind`, `missing`, `ends` |
 | `"player_death"` | sim | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`?, `message`*?, `screen_message`*?, `show_messages`*?, `keep_inventory`*?, `keep_level`*?, `keep_items`*?, `respawn_xp`*?, `respawn_level`*?, `respawn_total_xp`*?, `revive`*?, `sound`*?, `sound_category`*?, `sound_volume`*?, `sound_pitch`*? |
 | `"player_chat"` | sim | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
 | `"command_preprocess"` | sim | `player`?, `command`*, `rcon`? |
-| `"unknown_command"` | não | `player`?, `command`, `message`*?, `rcon`? |
+| `"block_command"` | sim | `world`, `pos`?, `minecart`?, `name`, `command`* |
+| `"unknown_command"` | não | `player`?, `command`, `message`*?, `rcon`?, `world`?, `pos`?, `minecart`?, `name`? |
 | `"commands_sent"` | não | `player`, `commands`*, `trees`* |
 | `"player_interact_block"` | sim | `player`, `pos`, `face`, `hand`, `at`, `item`? |
 | `"player_interact_entity"` | sim | `player`, `entity`, `hand`, `at` |
@@ -248,7 +258,7 @@ Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então 
 | `"lectern_page"` | sim | `player`, `pos`, `item`, `from`, `to`*, `jump` |
 | `"lectern_insert"` | sim | `player`, `pos`, `item`* |
 | `"book_edit"` | sim | `player`, `slot`, `before`, `after`*, `signing` |
-| `"player_game_mode"` | sim | `player`, `from`, `to`, `cause` |
+| `"player_game_mode"` | sim | `player`, `from`, `to`, `cause`, `message`*? |
 | `"player_jump"` | sim | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
 | `"elytra_boost"` | sim | `player`, `item`, `hand`, `uuid`, `nbt`, `spends`* |
 | `"egg_throw"` | não | `player`, `uuid`, `nbt`, `hatches`*, `count`* |
@@ -257,7 +267,7 @@ Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então 
 | `"deep_sleep"` | sim | `player` |
 | `"flower_pot"` | sim | `player`, `pos`, `item`, `places` |
 | `"move_failed"` | não | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch`, `reason`, `allowed`*, `logged`* |
-| `"player_velocity"` | sim | `player`, `velocity`* |
+| `"player_velocity"` | sim | `player`, `velocity`*, `before`? |
 | `"player_riptide"` | sim | `player`, `item`, `velocity` |
 | `"advancement_criterion"` | sim | `player`, `advancement`, `criterion`, `granted` |
 | `"advancement_done"` | não | `player`, `advancement`, `message`*? |
@@ -293,7 +303,7 @@ Cada handler de `"player_join"`, `"player_kick"`, `"player_quit"`, `"player_tran
 
 `"player_move"` dispara a cada pacote de movimento que muda onde o jogador está ou para onde ele olha, depois que o servidor aceitou o movimento, e antes de `"player_move_block"`, que não dispara se ele for cancelado. `to_yaw` e `to_pitch` são como o servidor os guarda, o yaw de -180 a 180 e o pitch de -90 a 90. Movimentos montado ou dormindo, ou enquanto o servidor espera a resposta de um teleporte, não o disparam.
 
-`"tab_complete"` dispara quando um jogador pede as sugestões de um comando. Um handler pode adicionar, remover ou reordenar `suggestions`. Uma que já estava mantém sua dica; uma nova não tem. Depois o servidor envia as primeiras 1000, cada uma substituindo a mesma parte do comando.
+`"tab_complete"` dispara quando um jogador pede as sugestões de um comando. Um handler pode adicionar, remover ou reordenar `suggestions`. Uma que já estava mantém sua dica; uma nova não tem. Depois o servidor envia as primeiras 1000, cada uma substituindo a mesma parte do comando. Um handler que define `tooltips` decide todas, e `from` e `length` mudam qual parte do comando as sugestões substituem.
 
 `"player_chat"` é executado no orçamento do cliente, depois do filtro de texto do servidor e antes de distribuir o chat normal do jogador. Se for cancelada, ninguém recebe a mensagem. Uma máscara do plugin se aplica a todos os destinatários, exceto o remetente, independentemente da configuração do filtro. Se o plugin não definir uma máscara válida, a máscara do vanilla continua respeitando essa configuração. O texto assinado nunca muda.
 
@@ -302,6 +312,8 @@ O campo opcional `filter_mask` é um composto com um `type` que pode ser `pass_t
 Para esconder uma mensagem de alguns jogadores, defina `excluded_recipients` como uma lista de handles de jogador, por exemplo todos que ignoram o remetente. O remetente também pode estar nela. Um handler que define a lista substitui a anterior, então leia-a primeiro e acrescente a ela. Handles vencidos, repetidos ou que não são de um jogador não fazem nada.
 
 `"command_preprocess"` roda antes do comando de um jogador, na região dele. Também roda na instância global para comandos do console, em que `player` falta. O handler recebe `u64` e os dois casos. Crie o contexto para as chamadas a partir desse token: `RegionCtx { token: token }` quando `player` está presente e `GlobalCtx { token: token }` quando falta. Cancelar pula o comando. Alterar `command` para o console exige a capacidade `console`. Escreva-o sem a `/` que um jogador digita. Um `command` alterado para começar com `/` só roda se o comando de um plugin tiver esse nome, como `//set`. Se não tiver, ele é pulado.
+
+`"block_command"` roda na instância global antes que um bloco de comando, ou um carrinho com um, execute o comando dele. `pos` ou `minecart` diz qual é. Vem uma vez para a linha inteira, não de novo para o que `execute` executa. Cancelar impede que o comando rode, e o bloco fica com 0 sucessos. Alterar `command` exige `console`, como nos do próprio console. Dispara toda vez que um bloco roda, o que pode ser a cada tick, então mantenha o handler curto.
 
 As interações com blocos, itens e entidades rodam no orçamento do cliente. Cancelar uma interação com um bloco ou uma entidade pula a ação normal dela. Em um handler de `"player_interact_entity"`, `entity_snapshot` lê a entidade que foi clicada.
 
@@ -487,7 +499,7 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 | --- | --- | --- |
 | `"entity_spawn"` | sim | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*?, `gone`? |
 | `"entity_add"` | não | `entity`, `world` |
-| `"entity_shear"` | sim | `player`, `entity`, `item`, `hand` |
+| `"entity_shear"` | sim | `player`, `entity`, `item`, `hand`, `items`* |
 | `"entity_shoot"` | sim | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |
 | `"entity_change_block"` | sim | `entity`, `world`, `pos`, `from`, `state` |
 | `"entity_remove"` | não | `entity`, `reason`, `why`?, `body`?, `world`?, `at`? |
@@ -538,7 +550,7 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 | `"vehicle_meet"` | sim | `entity`, `world`, `other`?, `pos`?, `motion`?, `boards` |
 | `"mob_move"` | sim | `entity`, `world`, `from`, `to`*, `from_yaw`, `from_pitch`, `yaw`*, `pitch`* |
 | `"vehicle_tick"` | não | `entity`, `world` |
-| `"entity_track"` | sim | `player`, `entity`, `on` |
+| `"entity_track"` | sim | `player`, `entity`, `on`, `gone`? |
 | `"equipment_change"` | não | `entity`, `world`, `changes` |
 
 `"entity_add"`, `"entity_remove"`, `"vehicle_move"` e `"portal_touch"` disparam quando o tick termina, pelo que aconteceu nele. A entidade de `"entity_remove"` já não está lá, então leia `body`. Ao contrário de `"entity_spawn"`, `"entity_add"` também dispara para o que é carregado com o chunk ou vem de outra dimensão.
@@ -678,8 +690,8 @@ Defina `duration` após o ajuste do jogo como um número positivo de ticks ou `-
 | `"furnace_smelt"` | sim | `world`, `pos`, `item`, `result`*, `recipe` |
 | `"furnace_extract"` | não | `player`, `world`, `pos`, `recipe`, `item`, `amount`, `xp`* |
 | `"brew_fuel"` | sim | `world`, `pos`, `item`, `power`*, `consume`* |
-| `"brew_mix"` | não | `world`, `pos`, `mix`, `ingredient`, `item`, `takes`* |
-| `"compost"` | sim | `world`, `pos`, `item`, `player`?, `entity`?, `levels`* |
+| `"brew_mix"` | não | `world`, `pos`, `mix`, `ingredient`, `item`?, `takes`* |
+| `"compost"` | sim | `world`, `pos`, `item`, `player`?, `levels`* |
 | `"block_physics"` | sim | `world`, `pos`, `state`, `source` |
 | `"block_ignite"` | sim | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |
 | `"block_burn"` | sim | `world`, `pos`, `was`, `cause`, `source`, `actor`?, `from`? |
@@ -726,7 +738,9 @@ Defina `duration` após o ajuste do jogo como um número positivo de ticks ou `-
 | `"block_hears"` | não | `world`, `pos`, `event`, `hears`*, `actor`? |
 | `"lock_check"` | não | `world`, `pos`, `player`, `item`*?, `result`*, `message`*?, `sound`* |
 | `"egg_form"` | sim | `world`, `pos`, `was`, `state`* |
+| `"block_break_block"` | não | `world`, `pos`, `state`, `from`, `items`* |
 | `"block_shear"` | sim | `player`, `pos`, `item`, `hand`, `items`* |
+| `"dispenser_shear"` | sim | `entity`, `world`, `pos`, `item`, `items`* |
 | `"beacon_change"` | sim | `player`, `pos`, `primary`*, `secondary`*, `consume`* |
 
 `"brew_start"` é chamado uma vez quando o suporte usa combustível para começar um novo preparo. O valor inicial de `ticks` reflete a velocidade do combustível. Use um inteiro de 1 a 32767 para atualizar ao mesmo tempo o preparo e a barra de progresso. Um preparo salvo continua sem reiniciar. O suporte verifica as receitas novamente antes de `"brew"`.
@@ -769,7 +783,7 @@ Um plugin com `whole_world` alcança nos dois os blocos e entidades de todos os 
 
 `"loot_generate"`, `"crafter_craft"`, `"block_cook"`, `"block_destroy"` e `"block_ring"` são executados no orçamento do tick na região do bloco, antes que algo aconteça. `"block_destroy"` é para blocos que quebram sozinhos ou por um comando; um jogador que minera um dispara `"block_break"`. `"map_ready"` e `"map_wanted"` rodam na instância global no fim de um tick. `"map_wanted"` só dispara para mapas que um plugin disse que desenha, com `map_change`.
 
-`"beacon_effect"`, `"beacon_change"`, `"anvil_damage"`, `"target_hit"`, `"vault_change"`, `"block_loot"`, `"block_hears"`, `"lock_check"`, `"egg_form"` e `"block_shear"` rodam com o orçamento de tick na região do bloco, antes que algo aconteça. `"block_hears"` pode vir muitas vezes por tick perto de um sensor, então faça pouco nele. Ele começa com se o bloco ouviria o evento, e `hears` muda isso nos dois sentidos, mas uma parede de lã ainda o barra. `"beacon_effect"` dispara para cada jogador ao alcance e cada efeito. `"lock_check"` não dispara para o que um plugin abre.
+`"anvil_damage"`, `"beacon_change"`, `"beacon_effect"`, `"block_break_block"`, `"block_hears"`, `"block_loot"`, `"block_shear"`, `"dispenser_shear"`, `"egg_form"`, `"lock_check"`, `"target_hit"`, `"vault_change"` não dispara para o que um plugin abre.
 
 `"world_load"` e `"world_unload"` rodam na instância global com o orçamento de tick do servidor, quando a chamada que abriu ou fechou o mundo termina, também para o plugin que fez isso. Eles disparam para os mundos que os plugins abrem e fecham enquanto o servidor funciona, não para os do próprio servidor quando ele inicia e para. Em `"world_unload"` o mundo não existe mais, então use `name`: `world` só diz qual identificador ele tinha.
 
@@ -782,19 +796,22 @@ O evento `"piston_move"` roda na região do pistão antes de ele estender ou ret
 | Evento | Cancelável | Campos |
 | --- | --- | --- |
 | `"tick_start"` | não | `tick` |
-| `"tick_end"` | não | `tick` |
+| `"tick_end"` | não | `tick`, `took`, `left` |
 | `"player_break_result"` | não | `request`, `origin`, `op`, `pos`, `reason`, `check_failed`? |
 | `"datapack_reload"` | não | |
 | `"server_started"` | não | `game_port`? |
 | `"server_stopping"` | não | |
 | `"restart_handoff"` | não | |
 | `"autosave"` | não | |
+| `"whitelist_toggled"` | não | `on` |
+| `"whitelist_change"` | sim | `name`, `uuid`, `add` |
+| `"query"` | não | `address`, `full`, `motd`*, `game_version`*, `map`*, `online`*, `max_players`*, `port`*, `host`*, `server_version`*, `players`*, `plugins`* |
 | `"plugin_enabled"` | não | `plugin` |
 | `"plugin_disabled"` | não | `plugin`, `reason` |
 
 Estes rodam na instância global. `"tick_end"` também roda em cada região: um handler com `GlobalCtx` recebe uma chamada por tick, um com `RegionCtx`, uma por região ativa, e um com `u64`, todas.
 
-Depois da fase dos mundos e antes da barreira, `"tick_end"` roda uma vez por região ativa, na ordem das dimensões e depois por ID de região. Por último, roda uma vez na instância global. Tickets de simulação podem manter uma região ativa sem jogadores. Sem regiões, só ocorre a chamada global. Com a simulação congelada, o mesmo horário do jogo pode se repetir. O evento não dispara durante a preparação dos mundos nem quando o servidor vazio está em pausa. As chamadas compartilham o orçamento restante do tick. Um handler não pode alterar `tick`, cancelar esse evento ou dispará-lo de forma recursiva.
+Depois da fase dos mundos e antes da barreira, `"tick_end"` roda uma vez por região ativa, na ordem das dimensões e depois por ID de região. Por último, roda uma vez na instância global. Tickets de simulação podem manter uma região ativa sem jogadores. Sem regiões, só ocorre a chamada global. Com a simulação congelada, o mesmo horário do jogo pode se repetir. O evento não dispara durante a preparação dos mundos nem quando o servidor vazio está em pausa. As chamadas compartilham o orçamento restante do tick. Um handler não pode alterar `tick`, cancelar esse evento ou dispará-lo de forma recursiva. `took` e `left` são lidos uma vez, antes da primeira chamada do tick.
 
 `"server_started"` dispara uma vez ao concluir a inicialização. `"server_stopping"` dispara antes de descarregar os plugins e antes do salvamento final, tanto na parada normal quanto no encerramento com transferência de jogadores. Uma reinicialização a quente dispara `"restart_handoff"` no lugar dele, quando o servidor já não executa ticks e antes de salvar, então o que um manipulador muda em mundos e inventários é salvo e passa para o processo novo. Se a reinicialização falhar depois disso, o servidor continua rodando, e um plugin com `whole_world` tem a função `@on_reload` chamada com a própria versão. Os manipuladores desses dois eventos rodam do último plugin carregado para o primeiro. `"player_quit"` não dispara para os jogadores conectados quando o servidor para, com ou sem transferência, então salve também em `"server_stopping"` ou em `on_unload` o que você guarda deles. Os três eventos usam a instância global, e cada manipulador tem os mesmos 5 segundos que `on_load`. `game_port` é a porta em que os clientes Java se conectam, e só está presente quando o servidor usa o provedor de identidade local dele e conhece a porta.
 
@@ -804,8 +821,10 @@ Chunks carregados antes da primeira atribuição de regiões, incluindo carregam
 
 `"autosave"` é disparado antes de um salvamento programado e quando o servidor pausa por estar vazio. Não ocorre no salvamento manual nem no desligamento. Registros persistentes gravados com a capacidade `persistence` entram nesse salvamento. `"datapack_reload"` ocorre após um `/reload` ou uma mudança de seleção de pacotes bem-sucedida. São notificações globais sem campos. Permitem consultar mundos e jogadores, compartilham o orçamento do tick atual e não podem ser canceladas.
 
+`"whitelist_toggled"` e `"whitelist_change"` só disparam quando algo muda: não por um jogador que já está na lista de permissões, nem quando ela é ativada duas vezes.
+
 Um plugin recebe `"plugin_enabled"` quando outro termina de carregar depois dele. O manipulador global recebe o ID em `plugin`. Avisos anteriores não são repetidos. Declare as dependências obrigatórias no manifesto. Se uma dependência exportar um serviço, use [`service_lookup`](services.md) com `messaging` durante o carregamento para conferir a versão necessária.
 
 Uma recarga confirmada envia `"plugin_disabled"` com `reload` em `reason` e depois `"plugin_enabled"`. Se o carregamento ou a substituição for recusado, não haverá aviso de ativação nem de recarga. Quando uma falha desativa um plugin, `budget` indica que o tempo ou o combustível acabou e `faults` indica um pânico ou um retorno de erro. O aviso chega fora da chamada que falhou, no próximo tick ou antes de recarregar ou encerrar. Falhas nos ouvintes aguardam o fim do aviso atual. O encerramento definitivo segue a ordem inversa e só envia `unload` a ouvintes ainda ativos. Uma transferência reversível não envia avisos de descarregamento.
 
-Disparados hoje: `"advancement_criterion"`, `"advancement_done"`, `"anvil_damage"`, `"arrow_pickup"`, `"autosave"`, `"beacon_change"`, `"beacon_effect"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_burn"`, `"block_cook"`, `"block_destroy"`, `"block_dispense"`, `"block_fade"`, `"block_form"`, `"block_grow"`, `"block_harvest"`, `"block_hears"`, `"block_ignite"`, `"block_loot"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"block_ring"`, `"block_shear"`, `"block_spread"`, `"book_edit"`, `"border_change"`, `"brew"`, `"brew_fuel"`, `"brew_mix"`, `"brew_start"`, `"bucket_entity"`, `"bucket_use"`, `"bundle_select"`, `"cauldron_change"`, `"chunk_entities"`, `"chunk_load"`, `"chunk_unload"`, `"chunk_view"`, `"client_channels"`, `"client_options"`, `"client_payload"`, `"cloud_apply"`, `"command_preprocess"`, `"commands_sent"`, `"compost"`, `"configuration_start"`, `"container_close"`, `"container_closing"`, `"container_open"`, `"craft_item"`, `"crafter_craft"`, `"creative_slot"`, `"creeper_charge"`, `"custom_click"`, `"datapack_reload"`, `"deep_sleep"`, `"difficulty_change"`, `"effect_apply"`, `"egg_form"`, `"egg_throw"`, `"elytra_boost"`, `"enchant_item"`, `"enchant_offers"`, `"entity_act"`, `"entity_add"`, `"entity_air"`, `"entity_breed"`, `"entity_change_block"`, `"entity_combust"`, `"entity_damage"`, `"entity_death"`, `"entity_go"`, `"entity_heal"`, `"entity_interact"`, `"entity_knockback"`, `"entity_leash"`, `"entity_mount"`, `"entity_moved"`, `"entity_remove"`, `"entity_shear"`, `"entity_shoot"`, `"entity_spawn"`, `"entity_tame"`, `"entity_target"`, `"entity_track"`, `"equipment_change"`, `"equipment_swap"`, `"explosion"`, `"explosion_blocks"`, `"falling_block_land"`, `"flower_pot"`, `"fluid_change"`, `"fluid_flow"`, `"furnace_burn"`, `"furnace_extract"`, `"furnace_smelt"`, `"furnace_start"`, `"game_event"`, `"hanging_break"`, `"hopper_pickup"`, `"hopper_search"`, `"hopper_transfer"`, `"hot_restart_adopt"`, `"inventory_click"`, `"inventory_close"`, `"inventory_slot_change"`, `"item_break"`, `"item_consumed"`, `"item_cooldown"`, `"item_damage"`, `"item_despawn"`, `"item_drop"`, `"item_mend"`, `"item_merge"`, `"item_move"`, `"item_pick"`, `"item_pickup"`, `"item_pickup_committed"`, `"item_spill"`, `"lectern_insert"`, `"lectern_page"`, `"lectern_take"`, `"lock_check"`, `"login_profile"`, `"loom_select"`, `"loot_generate"`, `"map_fill"`, `"map_ready"`, `"map_wanted"`, `"menu_drag"`, `"menu_result"`, `"merchant_offer"`, `"mob_move"`, `"mob_totem"`, `"move_failed"`, `"object_damage"`, `"orb_pickup"`, `"piglin_barter"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_attack_entity"`, `"player_bed"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_dig_abort"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_exhaustion"`, `"player_experience_gain"`, `"player_fish"`, `"player_food"`, `"player_game_mode"`, `"player_hide"`, `"player_hit_block"`, `"player_input"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_join_place"`, `"player_jump"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_release_item"`, `"player_respawn"`, `"player_riptide"`, `"player_slot_change"`, `"player_spawn_set"`, `"player_statistic"`, `"player_step"`, `"player_swing"`, `"player_teleport"`, `"player_toggle"`, `"player_totem"`, `"player_trade"`, `"player_transfer"`, `"player_use_item"`, `"player_use_unknown"`, `"player_velocity"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_create"`, `"portal_touch"`, `"portal_use"`, `"potion_splash"`, `"pre_auth"`, `"projectile_hit"`, `"raid_change"`, `"recipe_book_settings"`, `"recipe_discover"`, `"recipe_place"`, `"redstone_change"`, `"resource_pack_status"`, `"restart_handoff"`, `"rule_change"`, `"server_started"`, `"server_stopping"`, `"sign_change"`, `"sign_open"`, `"sign_written"`, `"slime_pieces"`, `"slime_split"`, `"sponge_absorb"`, `"stand_swap"`, `"status_ping"`, `"stonecutter_select"`, `"structure_grow"`, `"structure_locate"`, `"swap_hands"`, `"tab_complete"`, `"target_hit"`, `"terrain_wanted"`, `"tick_end"`, `"tick_start"`, `"time_skip"`, `"tnt_prime"`, `"trade_result"`, `"trade_select"`, `"unknown_command"`, `"vault_change"`, `"vehicle_damage"`, `"vehicle_meet"`, `"vehicle_move"`, `"vehicle_tick"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_load"`, `"world_restore_result"`, `"world_unload"`, `"xp_bottle"`. O servidor ainda não dispara os outros eventos.
+Disparados hoje: `"advancement_criterion"`, `"advancement_done"`, `"anvil_damage"`, `"arrow_pickup"`, `"autosave"`, `"beacon_change"`, `"beacon_effect"`, `"block_break"`, `"block_break_block"`, `"block_break_check"`, `"block_break_committed"`, `"block_burn"`, `"block_command"`, `"block_cook"`, `"block_destroy"`, `"block_dispense"`, `"block_fade"`, `"block_form"`, `"block_grow"`, `"block_harvest"`, `"block_hears"`, `"block_ignite"`, `"block_loot"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"block_ring"`, `"block_shear"`, `"block_spread"`, `"book_edit"`, `"border_change"`, `"brew"`, `"brew_fuel"`, `"brew_mix"`, `"brew_start"`, `"bucket_entity"`, `"bucket_use"`, `"bundle_select"`, `"cauldron_change"`, `"chunk_entities"`, `"chunk_load"`, `"chunk_unload"`, `"chunk_view"`, `"client_channels"`, `"client_options"`, `"client_payload"`, `"cloud_apply"`, `"code_of_conduct"`, `"command_preprocess"`, `"commands_sent"`, `"compost"`, `"configuration_click"`, `"configuration_start"`, `"connection_configured"`, `"container_close"`, `"container_closing"`, `"container_open"`, `"cookie_answer"`, `"craft_item"`, `"crafter_craft"`, `"creative_slot"`, `"creeper_charge"`, `"custom_click"`, `"datapack_reload"`, `"deep_sleep"`, `"difficulty_change"`, `"dispenser_shear"`, `"effect_apply"`, `"egg_form"`, `"egg_throw"`, `"elytra_boost"`, `"enchant_item"`, `"enchant_offers"`, `"entity_act"`, `"entity_add"`, `"entity_air"`, `"entity_breed"`, `"entity_change_block"`, `"entity_combust"`, `"entity_damage"`, `"entity_death"`, `"entity_go"`, `"entity_heal"`, `"entity_interact"`, `"entity_knockback"`, `"entity_leash"`, `"entity_mount"`, `"entity_moved"`, `"entity_remove"`, `"entity_shear"`, `"entity_shoot"`, `"entity_spawn"`, `"entity_tame"`, `"entity_target"`, `"entity_track"`, `"equipment_change"`, `"equipment_swap"`, `"explosion"`, `"explosion_blocks"`, `"falling_block_land"`, `"flower_pot"`, `"fluid_change"`, `"fluid_flow"`, `"furnace_burn"`, `"furnace_extract"`, `"furnace_smelt"`, `"furnace_start"`, `"game_event"`, `"hanging_break"`, `"hopper_pickup"`, `"hopper_search"`, `"hopper_transfer"`, `"hot_restart_adopt"`, `"inventory_click"`, `"inventory_close"`, `"inventory_slot_change"`, `"item_break"`, `"item_consumed"`, `"item_cooldown"`, `"item_damage"`, `"item_despawn"`, `"item_drop"`, `"item_mend"`, `"item_merge"`, `"item_move"`, `"item_pick"`, `"item_pickup"`, `"item_pickup_committed"`, `"item_spill"`, `"lectern_insert"`, `"lectern_page"`, `"lectern_take"`, `"lock_check"`, `"login_profile"`, `"loom_select"`, `"loot_generate"`, `"map_fill"`, `"map_ready"`, `"map_wanted"`, `"menu_drag"`, `"menu_result"`, `"merchant_offer"`, `"mob_move"`, `"mob_totem"`, `"move_failed"`, `"object_damage"`, `"orb_pickup"`, `"piglin_barter"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_attack_entity"`, `"player_bed"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_dig_abort"`, `"player_effect_removed"`, `"player_entering"`, `"player_equipment_changed"`, `"player_exhaustion"`, `"player_experience_gain"`, `"player_fish"`, `"player_food"`, `"player_game_mode"`, `"player_hide"`, `"player_hit_block"`, `"player_input"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_join_place"`, `"player_jump"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_release_item"`, `"player_respawn"`, `"player_riptide"`, `"player_slot_change"`, `"player_spawn_set"`, `"player_statistic"`, `"player_step"`, `"player_swing"`, `"player_teleport"`, `"player_toggle"`, `"player_totem"`, `"player_trade"`, `"player_transfer"`, `"player_use_item"`, `"player_use_unknown"`, `"player_velocity"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_create"`, `"portal_touch"`, `"portal_use"`, `"potion_splash"`, `"pre_auth"`, `"projectile_hit"`, `"query"`, `"raid_change"`, `"recipe_book_settings"`, `"recipe_discover"`, `"recipe_place"`, `"redstone_change"`, `"resource_pack_status"`, `"restart_handoff"`, `"rule_change"`, `"server_started"`, `"server_stopping"`, `"sign_change"`, `"sign_open"`, `"sign_written"`, `"slime_pieces"`, `"slime_split"`, `"sponge_absorb"`, `"stand_swap"`, `"status_ping"`, `"stonecutter_select"`, `"structure_grow"`, `"structure_locate"`, `"swap_hands"`, `"tab_complete"`, `"target_hit"`, `"terrain_wanted"`, `"tick_end"`, `"tick_start"`, `"time_skip"`, `"tnt_prime"`, `"trade_result"`, `"trade_select"`, `"unknown_command"`, `"vault_change"`, `"vehicle_damage"`, `"vehicle_meet"`, `"vehicle_move"`, `"vehicle_tick"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"whitelist_change"`, `"whitelist_toggled"`, `"world_load"`, `"world_restore_result"`, `"world_unload"`, `"xp_bottle"`. O servidor ainda não dispara os outros eventos.

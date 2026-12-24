@@ -1,0 +1,331 @@
+module jrt.minecraft_tiles
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_data.{block_table, state_facts}
+import jrt.block_table.{HAS_BLOCK_ENTITY}
+import jrt.classes.{CLEARABLE_BLOCK_ENTITY, CLIENTBOUND_BLOCK_ENTITY_DATA_PACKET, ILLEGAL_STATE_EXCEPTION, MINECRAFT_BLOCK_ENTITY, PROBLEM_COLLECTOR, SILENT_REPORTER, STRUCTURE_BLOCK_ENTITY, TAG_VALUE_INPUT, TAG_VALUE_OUTPUT}
+import jrt.data.{Data}
+import jrt.entities.{get_entity_id}
+import jrt.game.{add_to, listed}
+import jrt.minecraft_blocks.{NUMBER, state_ref}
+import jrt.minecraft_codecs.{registry_access}
+import jrt.minecraft_handles.{OF as OF_ENTITY}
+import jrt.minecraft_levels.{OF, level_of}
+import jrt.minecraft_nbt.{compound_with, tag_in, values_in}
+import jrt.minecraft_packets.{Body, fill}
+import jrt.minecraft_places.{long_of, new_block_pos, pos_of}
+import jrt.object.{text_of}
+import jrt.packet_ids as packets
+import jrt.slots.{stack_of}
+import jrt.stack.{Stack, compound, text_in}
+import jrt.vm.{Vm}
+import jrt.worlds.{AT, CHUNK_X, CHUNK_Z, id_of}
+import std.nbt.{Tag}
+
+// What a block has beside its state, such as what's in a chest, as Minecraft has it: a block entity. One
+// that's in a world reads the server's and writes there. One a plugin made for itself has its own.
+
+// The places of one: its level, its place and its state, and whether it's the one in the world.
+const LEVEL: usize = 0
+const PLACE: usize = 1
+const STATE: usize = 2
+const IS_THERE: usize = 0
+
+/// The blocks whose block entity can be emptied, by the end of their name, and what each keeps in it.
+const EMPTIED: str = "chest:Items barrel:Items shulker_box:Items furnace:Items smoker:Items hopper:Items dispenser:Items dropper:Items brewing_stand:Items crafter:Items chiseled_bookshelf:Items campfire:Items shelf:Items jukebox:RecordItem decorated_pot:item lectern:Book,Page"
+
+// The fields that a block of a kind loses as it's emptied, or `none` for one that can't be. An ender
+// chest has nothing in it.
+fn emptied(name: String) -> List<String>? {
+    if name == "minecraft:ender_chest" {
+        return none
+    }
+    for one in EMPTIED.split(" ") {
+        let (end, its) = one.split_once(":") else continue
+        let whole = "minecraft:{end}"
+        if name == whole or name.ends_with("_{end}") {
+            return some(its.split(",").map(|f| f.copy()))
+        }
+    }
+    return none
+}
+
+fn block_name(vm: mut Vm, state: i32) -> String {
+    return block_table(mut vm).value.name_of(state)
+}
+
+fn new_block_entity(vm: mut Vm, level: Ref, at: Ref, state: Ref) -> Ref ! Thrown {
+    let number = try vm.get_i(state, NUMBER)
+    let name = block_name(mut vm, number)
+    let class = if name == "minecraft:structure_block" {
+        STRUCTURE_BLOCK_ENTITY
+    } else if emptied(name) != none {
+        CLEARABLE_BLOCK_ENTITY
+    } else {
+        MINECRAFT_BLOCK_ENTITY
+    }
+    let made = vm.new_object(class)
+    vm.put_r(made, LEVEL, level)
+    vm.put_r(made, PLACE, at)
+    vm.put_r(made, STATE, state)
+    return made
+}
+
+// The one at a place of a level, or null.
+fn there(vm: mut Vm, level: Ref, world: String, at: (i32, i32, i32)) -> Ref ! Thrown {
+    let number = vm.host.state_at(world, at.0, at.1, at.2) else return NULL
+    if not state_facts(mut vm).value.is(number, HAS_BLOCK_ENTITY) {
+        return NULL
+    }
+    let pos = new_block_pos(mut vm, at.0, at.1, at.2)
+    let state = state_ref(mut vm, number)
+    let made = try new_block_entity(mut vm, level, pos, state)
+    vm.put_i(made, IS_THERE, 1)
+    return made
+}
+
+//@ net/minecraft/server/level/ServerLevel.getBlockEntity(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/entity/BlockEntity;
+pub fn in_level(vm: mut Vm, this: Ref, at: Ref) -> Ref ! Thrown {
+    let id = try id_of(vm, try vm.get_r(this, OF))
+    try vm.not_null(at)
+    let spot = pos_of(vm, at)
+    return try there(mut vm, this, id, spot)
+}
+
+//@ net/minecraft/world/level/chunk/LevelChunk.getBlockEntity(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/entity/BlockEntity;
+pub fn in_chunk(vm: mut Vm, this: Ref, at: Ref) -> Ref ! Thrown {
+    let craft = try vm.get_r(this, OF)
+    let world = vm.peek_r(craft, AT)
+    let id = try id_of(vm, world)
+    try vm.not_null(at)
+    let (x, y, z) = pos_of(vm, at)
+    let level = try level_of(mut vm, world)
+    let whole = (vm.peek_i(craft, CHUNK_X) * 16 + (x & 15), y, vm.peek_i(craft, CHUNK_Z) * 16 + (z & 15))
+    return try there(mut vm, level, id, whole)
+}
+
+/// A new one that isn't in any world.
+//@ calcite/BlockWithEntity.newBlockEntity(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)Lnet/minecraft/world/level/block/entity/BlockEntity;
+pub fn new_for_block(vm: mut Vm, _this: Ref, at: Ref, state: Ref) -> Ref ! Thrown {
+    return try new_block_entity(mut vm, NULL, at, state)
+}
+
+//@ net/minecraft/world/level/block/entity/StructureBlockEntity.<init>(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)V
+pub fn init_structure(vm: mut Vm, this: Ref, at: Ref, state: Ref) ! Thrown {
+    try vm.not_null(state)
+    vm.put_r(this, PLACE, at)
+    vm.put_r(this, STATE, state)
+}
+
+//@ net/minecraft/world/level/block/entity/BlockEntity.setLevel(Lnet/minecraft/world/level/Level;)V
+pub fn set_level(vm: mut Vm, this: Ref, level: Ref) ! Thrown {
+    try vm.not_null(this)
+    vm.put_r(this, LEVEL, level)
+}
+
+//@ net/minecraft/world/level/block/entity/BlockEntity.getBlockPos()Lnet/minecraft/core/BlockPos;
+pub fn place_of(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, PLACE)
+}
+
+//@ net/minecraft/world/level/block/entity/BlockEntity.getBlockState()Lnet/minecraft/world/level/block/state/BlockState;
+pub fn state_of(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, STATE)
+}
+
+/// Tells it which state its block has. It doesn't set the block.
+//@ net/minecraft/world/level/block/entity/BlockEntity.setBlockState(Lnet/minecraft/world/level/block/state/BlockState;)V
+pub fn set_state(vm: mut Vm, this: Ref, state: Ref) ! Thrown {
+    try vm.not_null(this)
+    vm.put_r(this, STATE, state)
+}
+
+/// Says that it was changed. What a plugin writes to one is with the server already.
+//@ net/minecraft/world/level/block/entity/BlockEntity.setChanged()V
+pub fn set_changed(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+// What it's saved with, but for what it is and where.
+fn fields(vm: Vm, this: Ref) -> LinkedMap<String, Tag> ! Thrown {
+    if (try vm.get_i(this, IS_THERE)) == 0 {
+        return (try stack_of(vm, this)).parts
+    }
+    let id = try id_of(vm, vm.peek_r(vm.peek_r(this, LEVEL), OF))
+    let (x, y, z) = pos_of(vm, vm.peek_r(this, PLACE))
+    let had = vm.host.tile(id, x, y, z) else return LinkedMap()
+    return compound(some(had))
+}
+
+fn put_fields(vm: mut Vm, this: Ref, all: own LinkedMap<String, Tag>) ! Thrown {
+    if vm.peek_i(this, IS_THERE) == 0 {
+        vm.set_data(this, Data.Item(Box(Stack { id: String(), parts: all })))
+        return
+    }
+    let id = try id_of(vm, vm.peek_r(vm.peek_r(this, LEVEL), OF))
+    let (x, y, z) = pos_of(vm, vm.peek_r(this, PLACE))
+    var act: LinkedMap<String, Tag> = LinkedMap()
+    act.insert("act", Tag.String("data"))
+    act.insert("data", Tag.Compound(all))
+    _ = vm.host.act(id, x, y, z, Tag.Compound(act))
+}
+
+// Which kind it is, by its ID, or nothing for one the library has no name for.
+fn kind_name(vm: mut Vm, this: Ref, all: LinkedMap<String, Tag>) -> String ! Thrown {
+    if let said = text_in(all, "id") {
+        return said
+    }
+    let state = vm.peek_i(try vm.get_r(this, STATE), NUMBER)
+    let name = block_name(mut vm, state)
+    // Many a kind is called what its block is.
+    return if vm.host.bags.has_name("block_entity_type", name) { name } else { String() }
+}
+
+/// Gives it all that `input` has in place of what it had.
+//@ net/minecraft/world/level/block/entity/BlockEntity.loadWithComponents(Lnet/minecraft/world/level/storage/ValueInput;)V
+pub fn load(vm: mut Vm, this: Ref, input: Ref) ! Thrown {
+    try vm.not_null(this)
+    let all = try values_in(vm, try vm.get_r(input, 0))
+    try put_fields(mut vm, this, all)
+}
+
+/// Writes what it has to `output`, with its kind.
+//@ net/minecraft/world/level/block/entity/BlockEntity.saveWithId(Lnet/minecraft/world/level/storage/ValueOutput;)V
+pub fn save(vm: mut Vm, this: Ref, output: Ref) ! Thrown {
+    var all = try fields(vm, this)
+    let kind = try kind_name(mut vm, this, all)
+    if not kind.is_empty() {
+        all.insert("id", Tag.String(kind))
+    }
+    let had = try vm.get_r(output, 0)
+    var out = try values_in(vm, had)
+    for (name, value) in all {
+        // Where it is isn't part of it.
+        if name != "x" and name != "y" and name != "z" {
+            out.insert(name.copy(), value.copy())
+        }
+    }
+    let made = try compound_with(mut vm, out)
+    vm.put_r(output, 0, made)
+}
+
+/// Takes what's in it away.
+//@ calcite/ClearableBlockEntity.clearContent()V
+pub fn clear(vm: mut Vm, this: Ref) ! Thrown {
+    var all = try fields(vm, this)
+    let state = vm.peek_i(try vm.get_r(this, STATE), NUMBER)
+    let name = block_name(mut vm, state)
+    for field in emptied(name) ?? List<String>() {
+        _ = all.remove(field)
+    }
+    try put_fields(mut vm, this, all)
+}
+
+// What a plugin reads from and writes to. refs: a CompoundTag.
+
+//@ net/minecraft/world/level/storage/TagValueInput.create(Lnet/minecraft/util/ProblemReporter;Lnet/minecraft/core/HolderLookup$Provider;Lnet/minecraft/nbt/CompoundTag;)Lnet/minecraft/world/level/storage/ValueInput;
+pub fn new_input(vm: mut Vm, _reporter: Ref, _registries: Ref, tag: Ref) -> Ref ! Thrown {
+    _ = try values_in(vm, tag)
+    let made = vm.new_object(TAG_VALUE_INPUT)
+    vm.put_r(made, 0, tag)
+    return made
+}
+
+//@ net/minecraft/world/level/storage/TagValueOutput.createWithContext(Lnet/minecraft/util/ProblemReporter;Lnet/minecraft/core/HolderLookup$Provider;)Lnet/minecraft/world/level/storage/TagValueOutput;
+pub fn new_output(vm: mut Vm, _reporter: Ref, _registries: Ref) -> Ref ! Thrown {
+    let empty = try compound_with(mut vm, LinkedMap())
+    let made = vm.new_object(TAG_VALUE_OUTPUT)
+    vm.put_r(made, 0, empty)
+    return made
+}
+
+//@ net/minecraft/world/level/storage/TagValueOutput.createWithoutContext(Lnet/minecraft/util/ProblemReporter;)Lnet/minecraft/world/level/storage/TagValueOutput;
+pub fn new_plain_output(vm: mut Vm, reporter: Ref) -> Ref ! Thrown {
+    return try new_output(mut vm, reporter, NULL)
+}
+
+//@ net/minecraft/world/level/storage/TagValueOutput.buildResult()Lnet/minecraft/nbt/CompoundTag;
+pub fn result(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+// Who hears what goes wrong with that. Here nothing does that the library would say, so there's only what
+// the plugin reports. refs: a list of its problems.
+
+//@ net/minecraft/util/ProblemReporter$Collector.<init>()V
+pub fn init_collector(vm: mut Vm, this: Ref) {
+    let list = vm.new_list([])
+    vm.put_r(this, 0, list)
+}
+
+//@ net/minecraft/util/ProblemReporter$Collector.report(Lnet/minecraft/util/ProblemReporter$Problem;)V
+pub fn report(vm: mut Vm, this: Ref, problem: Ref) ! Thrown {
+    let all = try vm.get_r(this, 0)
+    add_to(mut vm, all, problem)
+}
+
+/// One for a part of what's read, which reports to the same.
+//@ net/minecraft/util/ProblemReporter$Collector.forChild(Lnet/minecraft/util/ProblemReporter$PathElement;)Lnet/minecraft/util/ProblemReporter;
+pub fn for_child(vm: mut Vm, this: Ref, _part: Ref) -> Ref ! Thrown {
+    let all = try vm.get_r(this, 0)
+    let made = vm.new_object(PROBLEM_COLLECTOR)
+    vm.put_r(made, 0, all)
+    return made
+}
+
+//@ net/minecraft/util/ProblemReporter$Collector.isEmpty()Z
+pub fn no_problems(vm: Vm, this: Ref) -> bool ! Thrown {
+    return listed(vm, try vm.get_r(this, 0)).is_empty()
+}
+
+//@ net/minecraft/util/ProblemReporter$Collector.getTreeReport()Ljava/lang/String;
+pub fn problems_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var lines: List<String> = []
+    for problem in listed(vm, try vm.get_r(this, 0)) {
+        lines.push(try text_of(mut vm, problem))
+    }
+    return vm.new_text(lines.join("\n"))
+}
+
+//@ net/minecraft/util/ProblemReporter.DISCARDING:Lnet/minecraft/util/ProblemReporter;
+pub fn silent_reporter(vm: mut Vm) -> Ref {
+    return vm.single(SILENT_REPORTER)
+}
+
+// Packets with them.
+
+/// Shows a client what's in a block, which is what `tag_of` makes of it.
+//@ net/minecraft/network/protocol/game/ClientboundBlockEntityDataPacket.create(Lnet/minecraft/world/level/block/entity/BlockEntity;Ljava/util/function/BiFunction;)Lnet/minecraft/network/protocol/game/ClientboundBlockEntityDataPacket;
+pub fn data_packet(vm: mut Vm, tile: Ref, tag_of: Ref) -> Ref ! Thrown {
+    try vm.not_null(tile)
+    try vm.not_null(tag_of)
+    let registries = registry_access(mut vm)
+    let tag = try tag_in(vm, try (vm.hooks.apply_two)(mut vm, tag_of, tile, registries))
+    let all = try fields(vm, tile)
+    let kind = try kind_name(mut vm, tile, all)
+    let number = vm.host.bags.registry_names("block_entity_type", false).position(|k| k == kind) else {
+        let state = vm.peek_i(vm.peek_r(tile, STATE), NUMBER)
+        let name = block_name(mut vm, state)
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Calcite can't say which kind of block entity {name} has")
+    }
+    let (x, y, z) = pos_of(vm, try vm.get_r(tile, PLACE))
+    var body = Body {}
+    body.long(u64.wrap(long_of(x, y, z)))
+    body.varint(i32.wrap(number))
+    body.tag(tag)
+    let made = vm.new_object(CLIENTBOUND_BLOCK_ENTITY_DATA_PACKET)
+    fill(mut vm, made, packets.CLIENTBOUND_BLOCK_ENTITY_DATA, body)
+    return made
+}
+
+/// Something that happens to an entity, by the number clients know it by.
+//@ net/minecraft/network/protocol/game/ClientboundEntityEventPacket.<init>(Lnet/minecraft/world/entity/Entity;B)V
+pub fn init_entity_event(vm: mut Vm, this: Ref, entity: Ref, event: i8) ! Thrown {
+    let craft = try vm.get_r(entity, OF_ENTITY)
+    let number = try get_entity_id(mut vm, craft)
+    var body = Body {}
+    // Not a VarInt, as in other packets.
+    body.int(number)
+    body.byte(i32(event))
+    fill(mut vm, this, packets.CLIENTBOUND_ENTITY_EVENT, body)
+}

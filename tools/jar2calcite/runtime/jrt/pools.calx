@@ -18,7 +18,8 @@ import jrt.waits.{INVOKE_ALL_FRAME}
 // worker as it runs any thread, and one that finds no work stops there until there's some.
 //
 // A worker does one thing in a turn, then the others get theirs. What's added while the queue runs
-// waits for the next tick, so work that adds itself again can't hold the server up.
+// waits for the next tick, so work that adds itself again can't hold the server up, or for the thread that
+// added it to wait for something.
 
 // A pool's references: its ThreadFactory or null for Java's own, an ArrayList of its workers, its
 // queue, and its RejectedExecutionHandler or null for the one that throws. A ForkJoinPool has none, and its handler for
@@ -58,8 +59,8 @@ const PER_TASK: i32 = 3
 const OF: usize = 0
 const THREAD_OF: usize = 1
 const TASK: usize = 2
-// Its numbers: whether what it runs has begun, how much more it may take in this tick, whether it
-// waits for work, and whether it has done anything yet.
+// Its numbers: whether what it runs has begun, how much more it may take in this round of the queue, whether
+// it waits for work, and whether it has done anything yet.
 const HAS_BEGUN: usize = 0
 const LEFT: usize = 1
 const IS_IDLE: usize = 2
@@ -232,7 +233,7 @@ fn has_queued(vm: mut Vm, pool: Ref) -> bool {
 }
 
 // Whether the first of a scheduled pool's tasks is due. One added while the queue runs is only due in
-// the next tick, unless it's one that comes again.
+// its next round, unless it's one that comes again.
 fn is_first_due(vm: Vm, pool: Ref) -> bool {
     let q = vm.peek_r(pool, QUEUE)
     if let Items(xs) = vm.objects[q.page()].value[q.slot()].data {
@@ -269,7 +270,8 @@ fn find_task(vm: mut Vm, worker: Ref, pool: Ref) -> bool ! Thrown {
     let ends = until(mut vm, keep)
     loop {
         let state = vm.peek_i(pool, STATE)
-        if state == 2 or (state == 1 and not has_queued(mut vm, pool) and vm.peek_r(worker, TASK) == NULL) {
+        // What it was given it does, even if `shutdownNow` came before it looked.
+        if vm.peek_r(worker, TASK) == NULL and (state == 2 or (state == 1 and not has_queued(mut vm, pool))) {
             return false
         }
         let there = i64(size_now(mut vm, q))
@@ -277,7 +279,7 @@ fn find_task(vm: mut Vm, worker: Ref, pool: Ref) -> bool ! Thrown {
         vm.put_l(worker, LEFT, if allowed < 0 { there } else { allowed.min(there) })
         let is_late = vm.peek_l(worker, LEFT) <= 0 and not is_scheduled(vm, pool)
         vm.put_i(worker, IS_IDLE, 1)
-        let found = try pause(mut vm, Want { what: "a pool's thread", check: has_task, on: worker, until: ends, breaks: false, lazy: is_late, rests: rests })
+        let found = try pause(mut vm, Want { what: "a pool's thread", check: has_task, on: worker, until: ends, breaks: false, lazy: is_late, rests: rests, idle: true })
         vm.put_i(worker, IS_IDLE, 0)
         if vm.peek_r(worker, TASK) != NULL {
             return true
@@ -308,6 +310,12 @@ fn run_task(vm: mut Vm, worker: Ref, pool: Ref) ! Thrown {
     let task = vm.peek_r(worker, TASK)
     if vm.peek_i(worker, HAS_BEGUN) == 0 {
         vm.put_i(worker, HAS_BEGUN, 1)
+        if vm.peek_l(worker, LEFT) < 0 {
+            // Its first task, and what that one adds waits as any other does.
+            let q = vm.peek_r(pool, QUEUE)
+            let there = i64(size_now(mut vm, q))
+            vm.put_l(worker, LEFT, there)
+        }
         if vm.peek_i(pool, STATE) < 2 {
             // `shutdownNow` before this one began isn't its concern.
             let t = vm.peek_r(worker, THREAD_OF)
@@ -461,10 +469,12 @@ pub fn execute(vm: mut Vm, this: Ref, work: Ref) ! Thrown {
         for w in workers {
             if vm.peek_i(w, IS_IDLE) != 0 and vm.peek_r(w, TASK) == NULL {
                 vm.put_r(w, TASK, work)
+                vm.waits.gave = true
                 return
             }
         }
     } else if try offer_now(mut vm, q, work) {
+        vm.waits.gave = true
         if workers_of(vm, this).is_empty() {
             _ = try add_worker(mut vm, this, NULL)
         }
@@ -1188,11 +1198,7 @@ pub fn shutdown_now(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     vm.put_i(this, STATE, 2)
     var never_ran: List<Ref> = []
     for w in workers_of(vm, this) {
-        // One it was given and hasn't looked at was as good as in the queue.
-        if vm.peek_i(w, HAS_BEGUN) == 0 and vm.peek_r(w, TASK) != NULL {
-            never_ran.push(vm.peek_r(w, TASK))
-            vm.put_r(w, TASK, NULL)
-        }
+        // What a thread was given it runs, interrupted, even if it hadn't begun. Only the queue is given back.
         let t = vm.peek_r(w, THREAD_OF)
         vm.put_i(t, IS_INTERRUPTED, 1)
     }
@@ -1203,6 +1209,15 @@ pub fn shutdown_now(vm: mut Vm, this: Ref) -> Ref ! Thrown {
             break
         }
         never_ran.push(next)
+    }
+    if vm.peek_i(this, KIND) == FORKS {
+        // This kind cancels them, and gives nothing back.
+        for w in never_ran {
+            if vm.is_a(w, FUTURE_STATE) {
+                _ = try task_cancel(mut vm, w, false)
+            }
+        }
+        never_ran.clear()
     }
     return vm.new_list(never_ran)
 }
@@ -1312,6 +1327,7 @@ fn schedule_task(vm: mut Vm, pool: Ref, work: Ref, is_callable: bool, result: Re
     }
     let q = vm.peek_r(pool, QUEUE)
     try queue_task(mut vm, q, task)
+    vm.waits.gave = true
     let count = i32.wrap(workers_of(vm, pool).len())
     if count < vm.peek_i(pool, CORE) or count == 0 {
         _ = try add_worker(mut vm, pool, NULL)

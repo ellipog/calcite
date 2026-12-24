@@ -80,7 +80,7 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## 洪泛 {#floods}
 
-客户端可以随意频繁地触发一些事件：连接时的 `"status_ping"`、`"pre_auth"`、`"player_login"` 和 `"configuration_start"`，以及游戏中的 `"player_move"`、`"player_move_block"`、`"tab_complete"` 和 `"block_break"`。这些事件的处理函数、玩家执行的插件命令和命令建议，以及客户端数据包触发的原始网络钩子，使用插件的客户端预算运行，与它的 tick 预算分开，因此即使客户端以最快速度发送，处理函数都很快的插件也不会被禁用。
+客户端可以随意频繁地触发一些事件：连接时的 `"status_ping"`、`"pre_auth"`、`"player_login"`、`"configuration_start"`、`"code_of_conduct"` 和 `"connection_configured"`，以及游戏中的 `"player_move"`、`"player_move_block"`、`"tab_complete"` 和 `"block_break"`。这些事件的处理函数、玩家执行的插件命令和命令建议，以及客户端数据包触发的原始网络钩子，使用插件的客户端预算运行，与它的 tick 预算分开，因此即使客户端以最快速度发送，处理函数都很快的插件也不会被禁用。`"configuration_click"`、`"cookie_answer"` 和 `"query"` 也使用该预算，其中 `"query"` 计入其来源地址。
 
 - 每次调用都单独获得完整的 tick 预算，只有它自己超出预算时才算故障。每次调用都很慢的处理函数在 `plugin-fault-limit` 次故障后仍会被禁用。
 - 在一个 tick 内，原始网络钩子以外的调用共享另一份 tick 预算，每个客户端的调用最多占用其中的四分之一。玩家的连接进入配置阶段后，客户端就是指该玩家，在此之前是指其连接来自的地址，与等待的登录相同。
@@ -187,18 +187,27 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 | 事件 | 可取消 | 字段 |
 | --- | --- | --- |
-| `"status_ping"` | 是 | `connection`、`protocol`*、`motd`*、`online`*、`max_players`*、`version_name`*、`sample`*、`hide_players`*、`icon`*? |
+| `"status_ping"` | 是 | `connection`、`protocol`*、`motd`*、`online`*、`max_players`*、`version_name`*、`sample`*、`hide_players`*、`icon`*?、`contact`* |
 | `"pre_auth"` | 是 | `connection`、`name`、`address`、`reason`* |
 | `"configuration_start"` | 否 | `connection`、`player` |
 | `"login_profile"` | 是 | `connection`, `player`, `address`, `transferred`, `name`*, `uuid`*, `properties`*, `reason`* |
 | `"player_login"` | 是 | `connection`、`player`、`address`、`transferred`、`reason`* |
+| `"player_entering"` | 是 | `connection`、`player`、`address`、`transferred`、`reason`*、`waived`? |
 | `"resource_pack_status"` | 否 | `connection`?、`player`?、`pack`、`action` |
+| `"code_of_conduct"` | 否 | `connection`、`player`、`text`*? |
+| `"connection_configured"` | 否 | `connection`、`player`、`hold`* |
+| `"configuration_click"` | 否 | `connection`、`player`、`id`、`payload`? |
+| `"cookie_answer"` | 否 | `connection`、`player`、`key`、`value`? |
 
 在 `"status_ping"` 中，`protocol` 的初始值是客户端声明自己使用的版本。修改它会改变应答中的版本号，客户端根据这个号码决定是否把服务器显示为兼容。
 
 `"resource_pack_status"` 报告客户端声称对资源包做了什么：`pack` 是资源包的 UUID，`action` 是状态。玩家处于配置阶段时，它带有 `connection`，在 net 作用域中运行。在游戏中，它带有 `player`，在玩家所在的区域运行。使用 `NetCtx` 的处理函数只会收到前一种情况，使用 `RegionCtx` 的只会收到后一种。使用 `u64` 的两种都会收到，再看存在的是哪个字段。它不会改变服务器对必需资源包的处理。
 
+`"connection_configured"` 在服务器不再需要向处于配置阶段的客户端询问任何内容、只剩准备玩家在世界中的位置时触发。设置了 `hold` 的处理函数会让客户端停在那里，例如用 `connection_act` 向其显示对话框并等待 `"configuration_click"`，直到插件调用 `connection_go_on`。插件只能放行自己保持的连接，没有插件保持时客户端才继续。被禁用或重新加载的插件会放行它保持的所有连接。被保持的客户端仍须应答保活包，不算在线，也不计入 `max-players`；该限制在登录时检查，并在玩家加入时再次检查。5 分钟后，日志会提示一次谁被哪些插件保持。热重启会让被保持的客户端重新加入，与对待其他处于配置阶段的客户端一样；有客户端被保持时，更改同步注册表的重新加载会被拒绝。如果因客户端预算用尽而有处理函数未运行，一刻之后会再次询问所有处理函数。
+
 `"player_login"` 在服务器检查完玩家的封禁、白名单以及是否还有空位之后触发。服务器拒绝登录时，事件一开始就是已取消状态，并带有服务器给出的原因；撤销取消会让玩家通过拒绝他们的那一项检查，但服务器的其他检查仍然有效。取消一个服务器已允许的登录，会以 `reason` 拒绝它。此时玩家尚未在线，但处理函数可以用 `player_op_level` 和 `permission_check_default` 查询该玩家。
+
+`"player_entering"` 是拒绝玩家的最后机会。它在玩家的配置阶段完成之后、加入之前触发，作用与 `"player_login"` 相同：如果服务器此时拒绝该玩家（登录之后被封禁，或名额已被占用），事件一开始就是已取消状态。如果插件在 `"player_login"` 中让玩家通过了服务器的某项检查，该检查不会再次拒绝他们，`waived` 中是它本来会给出的原因。此事件在资源包和其他配置任务之后触发，因此等待这些任务的插件可以在这里作出决定。
 
 `"login_profile"` 在此之前触发，此时客户端的身份已经确定，但其他内容尚未检查。处理器可以更改 `name`、`uuid` 和 `properties`，之后的一切都以最后一个处理器留下的内容为准：`"player_login"`、封禁、白名单、管理员列表、已在线的玩家以及玩家文件。任何插件都可以更改包含皮肤的 `properties`。更改 `name` 或 `uuid` 需要 `auth`，日志会记录哪个插件让谁以谁的身份加入。如果最终留下任何玩家都不能使用的名称或 UUID，或者处理器失败，客户端会被拒绝。如果服务器有身份验证提供器，则由它先作出答复。由本地身份提供器担保的客户端会保留其名称和 UUID。玩家的 UUID 与其客户端自身的不同时，聊天没有签名，因为客户端的密钥对应的是它自己的 UUID。
 
@@ -213,19 +222,20 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"player_join_place"` | 否 | `connection`, `player`, `world`*, `at`*, `yaw`*, `pitch`*, `first` |
 | `"player_join"` | 否 | `player`、`message`*? |
 | `"hot_restart_adopt"` | 否 | `player`、`how`、`connection`、`address`、`transferred` |
-| `"player_quit"` | 否 | `player`、`message`*? |
-| `"player_kick"` | 是 | `player`、`reason`*、`by_plugin` |
+| `"player_quit"` | 否 | `player`、`message`*?、`kicked`? |
+| `"player_kick"` | 是 | `player`、`reason`*、`by_plugin`、`leave_message`*?、`cause`? |
 | `"player_transfer"` | 是 | `player`、`host`*、`port`* |
 | `"player_move"` | 是 | `player`、`from`、`to`、`from_yaw`、`from_pitch`、`to_yaw`、`to_pitch` |
 | `"player_move_block"` | 是 | `player`、`from`、`to`、`cause` |
-| `"tab_complete"` | 否 | `player`、`command`、`suggestions`* |
-| `"player_teleport"` | 是 | `player`、`from`、`to`*、`to_world`*、`cause` |
+| `"tab_complete"` | 否 | `player`、`command`、`suggestions`*、`from`*、`length`*、`tooltips`* |
+| `"player_teleport"` | 是 | `player`、`from`、`to`*、`to_world`*、`cause`、`gateway`? |
 | `"player_change_world"` | 否 | `player`、`from`、`to` |
 | `"player_respawn"` | 否 | `player`、`world`*、`at`*、`yaw`*、`pitch`*、`kind`、`missing`、`ends` |
 | `"player_death"` | 是 | `player`、`pos`、`drops`*、`xp`*、`source`?、`attacker`?、`direct`?、`killer`?、`weapon`?、`message`*?、`screen_message`*?、`show_messages`*?、`keep_inventory`*?、`keep_level`*?、`keep_items`*?、`respawn_xp`*?、`respawn_level`*?、`respawn_total_xp`*?、`revive`*?、`sound`*?、`sound_category`*?、`sound_volume`*?、`sound_pitch`*? |
 | `"player_chat"` | 是 | `player`、`message`、`filter_mask`*?、`excluded_recipients`*? |
 | `"command_preprocess"` | 是 | `player`?、`command`*、`rcon`? |
-| `"unknown_command"` | 否 | `player`?, `command`, `message`*?, `rcon`? |
+| `"block_command"` | 是 | `world`、`pos`?、`minecart`?、`name`、`command`* |
+| `"unknown_command"` | 否 | `player`?、`command`、`message`*?、`rcon`?、`world`?、`pos`?、`minecart`?、`name`? |
 | `"commands_sent"` | 否 | `player`, `commands`*, `trees`* |
 | `"player_interact_block"` | 是 | `player`、`pos`、`face`、`hand`、`at`、`item`? |
 | `"player_interact_entity"` | 是 | `player`、`entity`、`hand`、`at` |
@@ -248,7 +258,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"lectern_page"` | 是 | `player`、`pos`、`item`、`from`、`to`*、`jump` |
 | `"lectern_insert"` | 是 | `player`、`pos`、`item`* |
 | `"book_edit"` | 是 | `player`、`slot`、`before`、`after`*、`signing` |
-| `"player_game_mode"` | 是 | `player`、`from`、`to`、`cause` |
+| `"player_game_mode"` | 是 | `player`、`from`、`to`、`cause`、`message`*? |
 | `"player_jump"` | 是 | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
 | `"elytra_boost"` | 是 | `player`, `item`, `hand`, `uuid`, `nbt`, `spends`* |
 | `"egg_throw"` | 否 | `player`, `uuid`, `nbt`, `hatches`*, `count`* |
@@ -257,7 +267,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"deep_sleep"` | 是 | `player` |
 | `"flower_pot"` | 是 | `player`, `pos`, `item`, `places` |
 | `"move_failed"` | 否 | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch`, `reason`, `allowed`*, `logged`* |
-| `"player_velocity"` | 是 | `player`, `velocity`* |
+| `"player_velocity"` | 是 | `player`, `velocity`*, `before`? |
 | `"player_riptide"` | 是 | `player`, `item`, `velocity` |
 | `"advancement_criterion"` | 是 | `player`, `advancement`, `criterion`, `granted` |
 | `"advancement_done"` | 否 | `player`, `advancement`, `message`*? |
@@ -293,7 +303,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 `"player_move"` 在每个改变玩家位置或朝向的移动数据包被服务器接受后触发，先于 `"player_move_block"`；若它被取消，`"player_move_block"` 就不会触发。`to_yaw` 和 `to_pitch` 是服务器保存的值，偏航角在 -180 到 180 之间，俯仰角在 -90 到 90 之间。骑乘或睡觉时的移动，以及服务器等待传送回应期间的移动，不会触发它。
 
-`"tab_complete"` 在玩家请求命令补全建议时触发。处理函数可以添加、删除或重新排序 `suggestions`。原有的建议保留其提示文字，新加的没有。服务器随后发送前 1000 条，每条都替换命令中的同一部分。
+`"tab_complete"` 在玩家请求命令补全建议时触发。处理函数可以添加、删除或重新排序 `suggestions`。原有的建议保留其提示文字，新加的没有。服务器随后发送前 1000 条，每条都替换命令中的同一部分。设置了 `tooltips` 的处理函数决定全部提示文字，`from` 和 `length` 可以改变建议替换命令中的哪一部分。
 
 `"player_chat"` 在服务器完成文本过滤后、广播普通玩家聊天前触发，使用该客户端的预算。取消后不会向任何人发送。插件设置的遮蔽会应用于发送者以外的所有接收者，不受文本过滤设置影响。若插件未设置有效的遮蔽，原版遮蔽仍按原有设置生效。签名文本不会改变。
 
@@ -302,6 +312,8 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 要对部分玩家隐藏一条消息，将 `excluded_recipients` 设为玩家句柄的列表，例如所有屏蔽了发送者的玩家。发送者也可以在其中。处理函数设置的列表会取代之前的列表，因此请先读取，再往里添加。已失效、重复或不属于玩家的句柄不起作用。
 
 `"command_preprocess"` 在玩家的命令执行之前，在玩家所在的区域运行。它也会在全局实例中针对控制台命令运行，此时没有 `player`。它的处理函数接收 `u64`，两种情况都会收到。用这个令牌创建调用所需的上下文：有 `player` 时用 `RegionCtx { token: token }`，没有时用 `GlobalCtx { token: token }`。取消会跳过该命令。修改控制台的 `command` 需要 `console` 能力。填写时不要带玩家输入的那个 `/`。如果把 `command` 改成以 `/` 开头，只有某个插件的命令正好叫这个名称（例如 `//set`）时才会运行，否则会被跳过。
+
+`"block_command"` 在命令方块或命令方块矿车运行命令之前，于全局实例中触发。`pos` 或 `minecart` 说明是哪一个。整行命令只触发一次，`execute` 所运行的部分不会再次触发。取消后命令不会运行，方块的成功次数为 0。更改 `command` 需要 `console`，与控制台自己的命令相同。方块每次运行都会触发，可能每个 tick 一次，因此处理函数应当简短。
 
 方块、物品和实体交互使用客户端预算。取消方块或实体交互会跳过原本的操作。在 `"player_interact_entity"` 处理函数中，`entity_snapshot` 可以读取被点击的实体。
 
@@ -487,7 +499,7 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 | --- | --- | --- |
 | `"entity_spawn"` | 是 | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*?, `gone`? |
 | `"entity_add"` | 否 | `entity`, `world` |
-| `"entity_shear"` | 是 | `player`, `entity`, `item`, `hand` |
+| `"entity_shear"` | 是 | `player`, `entity`, `item`, `hand`, `items`* |
 | `"entity_shoot"` | 是 | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |
 | `"entity_change_block"` | 是 | `entity`, `world`, `pos`, `from`, `state` |
 | `"entity_remove"` | 否 | `entity`、`reason`、`why`?、`body`?、`world`?、`at`? |
@@ -538,7 +550,7 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 | `"vehicle_meet"` | 是 | `entity`, `world`, `other`?, `pos`?, `motion`?, `boards` |
 | `"mob_move"` | 是 | `entity`, `world`, `from`, `to`*, `from_yaw`, `from_pitch`, `yaw`*, `pitch`* |
 | `"vehicle_tick"` | 否 | `entity`, `world` |
-| `"entity_track"` | 是 | `player`, `entity`, `on` |
+| `"entity_track"` | 是 | `player`, `entity`, `on`, `gone`? |
 | `"equipment_change"` | 否 | `entity`, `world`, `changes` |
 
 `"entity_add"`、`"entity_remove"`、`"vehicle_move"` 和 `"portal_touch"` 在刻结束时触发，针对这一刻里发生的事。`"entity_remove"` 的实体此时已经不在，请读取 `body`。与 `"entity_spawn"` 不同，随区块加载或来自其他维度的实体也会触发 `"entity_add"`。
@@ -678,8 +690,8 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 | `"furnace_smelt"` | 是 | `world`、`pos`、`item`、`result`*、`recipe` |
 | `"furnace_extract"` | 否 | `player`、`world`、`pos`、`recipe`、`item`、`amount`、`xp`* |
 | `"brew_fuel"` | 是 | `world`、`pos`、`item`、`power`*、`consume`* |
-| `"brew_mix"` | 否 | `world`, `pos`, `mix`, `ingredient`, `item`, `takes`* |
-| `"compost"` | 是 | `world`、`pos`、`item`、`player`?、`entity`?、`levels`* |
+| `"brew_mix"` | 否 | `world`, `pos`, `mix`, `ingredient`, `item`?, `takes`* |
+| `"compost"` | 是 | `world`、`pos`、`item`、`player`?、`levels`* |
 | `"block_physics"` | 是 | `world`、`pos`、`state`、`source` |
 | `"block_ignite"` | 是 | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |
 | `"block_burn"` | 是 | `world`, `pos`, `was`, `cause`, `source`, `actor`?, `from`? |
@@ -726,7 +738,9 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 | `"block_hears"` | 否 | `world`, `pos`, `event`, `hears`*, `actor`? |
 | `"lock_check"` | 否 | `world`, `pos`, `player`, `item`*?, `result`*, `message`*?, `sound`* |
 | `"egg_form"` | 是 | `world`, `pos`, `was`, `state`* |
+| `"block_break_block"` | 否 | `world`, `pos`, `state`, `from`, `items`* |
 | `"block_shear"` | 是 | `player`, `pos`, `item`, `hand`, `items`* |
+| `"dispenser_shear"` | 是 | `entity`, `world`, `pos`, `item`, `items`* |
 | `"beacon_change"` | 是 | `player`, `pos`, `primary`*, `secondary`*, `consume`* |
 
 `"brew_start"` 在酿造台消耗燃料开始新一批酿造时触发一次。`ticks` 的初始值考虑了燃料速度。设置 1 到 32767 的整数可同时更新酿造时间和进度条。载入已保存的进度后会继续酿造，无需重新开始。在 `"brew"` 触发前，酿造台会再次检查配方。
@@ -769,7 +783,7 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 
 `"loot_generate"`、`"crafter_craft"`、`"block_cook"`、`"block_destroy"` 和 `"block_ring"` 在事情发生之前触发，在方块所在区域内使用刻预算运行。`"block_destroy"` 用于自行损坏或被命令破坏的方块；玩家挖掘方块时触发 `"block_break"`。`"map_ready"` 和 `"map_wanted"` 在刻末于全局实例中运行。只有插件用 `map_change` 声明由自己绘制的地图才会触发 `"map_wanted"`。
 
-`"beacon_effect"`、`"beacon_change"`、`"anvil_damage"`、`"target_hit"`、`"vault_change"`、`"block_loot"`、`"block_hears"`、`"lock_check"`、`"egg_form"` 和 `"block_shear"` 在方块所在的区域使用刻预算运行，在任何结果发生之前触发。`"block_hears"` 在感测体附近每刻可能触发很多次，因此请尽量少做处理。它一开始就带有该方块是否会听到事件，`hears` 可以双向更改，但羊毛墙仍会阻挡。`"beacon_effect"` 对范围内的每个玩家和每个效果各触发一次。插件打开的方块不会触发 `"lock_check"`。
+`"anvil_damage"`、`"beacon_change"`、`"beacon_effect"`、`"block_break_block"`、`"block_hears"`、`"block_loot"`、`"block_shear"`、`"dispenser_shear"`、`"egg_form"`、`"lock_check"`、`"target_hit"`、`"vault_change"`。
 
 `"world_load"` 和 `"world_unload"` 在打开或关闭世界的调用结束后，使用全局实例和服务器的刻预算运行，执行操作的插件自己也会收到。它们针对插件在服务器运行期间打开和关闭的世界触发，服务器启动和停止时处理自己的世界不会触发。触发 `"world_unload"` 时世界已不存在，因此请以 `name` 为准：`world` 只说明它原来的句柄是哪一个。
 
@@ -782,19 +796,22 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 | 事件 | 可取消 | 字段 |
 | --- | --- | --- |
 | `"tick_start"` | 否 | `tick` |
-| `"tick_end"` | 否 | `tick` |
+| `"tick_end"` | 否 | `tick`、`took`、`left` |
 | `"player_break_result"` | 否 | `request`、`origin`、`op`、`pos`、`reason`、`check_failed`? |
 | `"datapack_reload"` | 否 | |
 | `"server_started"` | 否 | `game_port`? |
 | `"server_stopping"` | 否 | |
 | `"restart_handoff"` | 否 | |
 | `"autosave"` | 否 | |
+| `"whitelist_toggled"` | 否 | `on` |
+| `"whitelist_change"` | 是 | `name`、`uuid`、`add` |
+| `"query"` | 否 | `address`、`full`、`motd`*、`game_version`*、`map`*、`online`*、`max_players`*、`port`*、`host`*、`server_version`*、`players`*、`plugins`* |
 | `"plugin_enabled"` | 否 | `plugin` |
 | `"plugin_disabled"` | 否 | `plugin`、`reason` |
 
 这些事件在全局实例中运行。`"tick_end"` 也会在每个区域中运行：使用 `GlobalCtx` 的处理函数每刻收到一次调用，使用 `RegionCtx` 的在每个活跃区域各收到一次，使用 `u64` 的则全部收到。
 
-世界阶段结束后、进入屏障前，`"tick_end"` 先按维度顺序，再按区域 ID 顺序，在每个活跃区域执行一次，最后在全局实例执行一次。即使没有玩家，模拟区块票也能让区域保持活跃。没有活跃区域时只执行全局调用。冻结模拟时，游戏时间可能连续多刻保持不变。准备世界期间以及服务器因无人在线而暂停时不会触发此事件。所有调用共享本刻剩余的预算。处理函数不能修改 `tick`、取消此事件或递归触发它。
+世界阶段结束后、进入屏障前，`"tick_end"` 先按维度顺序，再按区域 ID 顺序，在每个活跃区域执行一次，最后在全局实例执行一次。即使没有玩家，模拟区块票也能让区域保持活跃。没有活跃区域时只执行全局调用。冻结模拟时，游戏时间可能连续多刻保持不变。准备世界期间以及服务器因无人在线而暂停时不会触发此事件。所有调用共享本刻剩余的预算。处理函数不能修改 `tick`、取消此事件或递归触发它。`took` 和 `left` 在本刻的第一次调用之前读取一次。
 
 `"server_started"` 在启动完成时触发一次。正常停服或通过转移玩家停服时，`"server_stopping"` 会在卸载插件和最终保存之前触发。热重启改为触发 `"restart_handoff"`，时机是服务器停止运行刻之后、保存之前，因此处理函数对世界和物品栏的更改会被保存并带到新进程。如果重启随后失败，服务器会继续运行，获得 `whole_world` 的插件会以自己的版本号被调用 `@on_reload` 函数。这两个事件的处理函数按从最后加载的插件到最先加载的插件的顺序运行。服务器停止时仍在线的玩家不会触发 `"player_quit"`，无论是否转移玩家，因此也要在 `"server_stopping"` 或 `on_unload` 中保存你为他们保留的数据。三个事件均在全局实例中运行，每个处理函数与 `on_load` 一样有 5 秒时间。`game_port` 是 Java 版客户端连接的端口，只有服务器使用本地身份提供者并且知道该端口时才存在。
 
@@ -804,8 +821,10 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 
 `"autosave"` 在定时保存前以及服务器因无人在线而暂停时触发。手动保存和关服不会触发此事件。使用 `persistence` 权限写入的持久记录会纳入本次保存。`"datapack_reload"` 在 `/reload` 或更改数据包选择成功后触发。两者都是不含字段的全局通知，允许查询世界和玩家，共享当前刻的预算，且不能取消。
 
+`"whitelist_toggled"` 和 `"whitelist_change"` 只在确有变化时触发：对已在白名单中的玩家不触发，重复开启时也不触发。
+
 插件会在其他插件比它晚加载完成时收到 `"plugin_enabled"`。全局处理函数通过 `plugin` 获取对方的 ID。之前的通知不会重发。请在清单中声明必需的依赖项。如果依赖插件导出了服务，可在加载时使用 `messaging` 权限调用 [`service_lookup`](services.md) 检查所需版本。
 
 重新加载成功后，先发送 `reason` 为 `reload` 的 `"plugin_disabled"`，再发送 `"plugin_enabled"`。加载或替换被拒绝时，不会发送启用或重新加载通知。插件因故障停用时，超时或燃料耗尽对应 `budget`，发生 panic 或返回错误状态对应 `faults`。通知会在失败的调用返回后，于下一刻或重新加载、关服之前送达。监听器引发的故障通知会等到当前通知结束。最终关服时按加载的逆序卸载插件，只向仍在运行的监听器发送 `unload`。可撤销的交接不会发送卸载通知。
 
-当前已触发：`"advancement_criterion"`、`"advancement_done"`、`"anvil_damage"`、`"arrow_pickup"`、`"autosave"`、`"beacon_change"`、`"beacon_effect"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_burn"`、`"block_cook"`、`"block_destroy"`、`"block_dispense"`、`"block_fade"`、`"block_form"`、`"block_grow"`、`"block_harvest"`、`"block_hears"`、`"block_ignite"`、`"block_loot"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"block_ring"`、`"block_shear"`、`"block_spread"`、`"book_edit"`、`"border_change"`、`"brew"`、`"brew_fuel"`、`"brew_mix"`、`"brew_start"`、`"bucket_entity"`、`"bucket_use"`、`"bundle_select"`、`"cauldron_change"`、`"chunk_entities"`、`"chunk_load"`、`"chunk_unload"`、`"chunk_view"`、`"client_channels"`、`"client_options"`、`"client_payload"`、`"cloud_apply"`、`"command_preprocess"`、`"commands_sent"`、`"compost"`、`"configuration_start"`、`"container_close"`、`"container_closing"`、`"container_open"`、`"craft_item"`、`"crafter_craft"`、`"creative_slot"`、`"creeper_charge"`、`"custom_click"`、`"datapack_reload"`、`"deep_sleep"`、`"difficulty_change"`、`"effect_apply"`、`"egg_form"`、`"egg_throw"`、`"elytra_boost"`、`"enchant_item"`、`"enchant_offers"`、`"entity_act"`、`"entity_add"`、`"entity_air"`、`"entity_breed"`、`"entity_change_block"`、`"entity_combust"`、`"entity_damage"`、`"entity_death"`、`"entity_go"`、`"entity_heal"`、`"entity_interact"`、`"entity_knockback"`、`"entity_leash"`、`"entity_mount"`、`"entity_moved"`、`"entity_remove"`、`"entity_shear"`、`"entity_shoot"`、`"entity_spawn"`、`"entity_tame"`、`"entity_target"`、`"entity_track"`、`"equipment_change"`、`"equipment_swap"`、`"explosion"`、`"explosion_blocks"`、`"falling_block_land"`、`"flower_pot"`、`"fluid_change"`、`"fluid_flow"`、`"furnace_burn"`、`"furnace_extract"`、`"furnace_smelt"`、`"furnace_start"`、`"game_event"`、`"hanging_break"`、`"hopper_pickup"`、`"hopper_search"`、`"hopper_transfer"`、`"hot_restart_adopt"`、`"inventory_click"`、`"inventory_close"`、`"inventory_slot_change"`、`"item_break"`、`"item_consumed"`、`"item_cooldown"`、`"item_damage"`、`"item_despawn"`、`"item_drop"`、`"item_mend"`、`"item_merge"`、`"item_move"`、`"item_pick"`、`"item_pickup"`、`"item_pickup_committed"`、`"item_spill"`、`"lectern_insert"`、`"lectern_page"`、`"lectern_take"`、`"lock_check"`、`"login_profile"`、`"loom_select"`、`"loot_generate"`、`"map_fill"`、`"map_ready"`、`"map_wanted"`、`"menu_drag"`、`"menu_result"`、`"merchant_offer"`、`"mob_move"`、`"mob_totem"`、`"move_failed"`、`"object_damage"`、`"orb_pickup"`、`"piglin_barter"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_attack_entity"`、`"player_bed"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_dig_abort"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_exhaustion"`、`"player_experience_gain"`、`"player_fish"`、`"player_food"`、`"player_game_mode"`、`"player_hide"`、`"player_hit_block"`、`"player_input"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_join_place"`、`"player_jump"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_release_item"`、`"player_respawn"`、`"player_riptide"`、`"player_slot_change"`、`"player_spawn_set"`、`"player_statistic"`、`"player_step"`、`"player_swing"`、`"player_teleport"`、`"player_toggle"`、`"player_totem"`、`"player_trade"`、`"player_transfer"`、`"player_use_item"`、`"player_use_unknown"`、`"player_velocity"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_create"`、`"portal_touch"`、`"portal_use"`、`"potion_splash"`、`"pre_auth"`、`"projectile_hit"`、`"raid_change"`、`"recipe_book_settings"`、`"recipe_discover"`、`"recipe_place"`、`"redstone_change"`、`"resource_pack_status"`、`"restart_handoff"`、`"rule_change"`、`"server_started"`、`"server_stopping"`、`"sign_change"`、`"sign_open"`、`"sign_written"`、`"slime_pieces"`、`"slime_split"`、`"sponge_absorb"`、`"stand_swap"`、`"status_ping"`、`"stonecutter_select"`、`"structure_grow"`、`"structure_locate"`、`"swap_hands"`、`"tab_complete"`、`"target_hit"`、`"terrain_wanted"`、`"tick_end"`、`"tick_start"`、`"time_skip"`、`"tnt_prime"`、`"trade_result"`、`"trade_select"`、`"unknown_command"`、`"vault_change"`、`"vehicle_damage"`、`"vehicle_meet"`、`"vehicle_move"`、`"vehicle_tick"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_load"`、`"world_restore_result"`、`"world_unload"`、`"xp_bottle"`。服务器尚未触发其他事件。
+当前已触发：`"advancement_criterion"`、`"advancement_done"`、`"anvil_damage"`、`"arrow_pickup"`、`"autosave"`、`"beacon_change"`、`"beacon_effect"`、`"block_break"`、`"block_break_block"`、`"block_break_check"`、`"block_break_committed"`、`"block_burn"`、`"block_command"`、`"block_cook"`、`"block_destroy"`、`"block_dispense"`、`"block_fade"`、`"block_form"`、`"block_grow"`、`"block_harvest"`、`"block_hears"`、`"block_ignite"`、`"block_loot"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"block_ring"`、`"block_shear"`、`"block_spread"`、`"book_edit"`、`"border_change"`、`"brew"`、`"brew_fuel"`、`"brew_mix"`、`"brew_start"`、`"bucket_entity"`、`"bucket_use"`、`"bundle_select"`、`"cauldron_change"`、`"chunk_entities"`、`"chunk_load"`、`"chunk_unload"`、`"chunk_view"`、`"client_channels"`、`"client_options"`、`"client_payload"`、`"cloud_apply"`、`"code_of_conduct"`、`"command_preprocess"`、`"commands_sent"`、`"compost"`、`"configuration_click"`、`"configuration_start"`、`"connection_configured"`、`"container_close"`、`"container_closing"`、`"container_open"`、`"cookie_answer"`、`"craft_item"`、`"crafter_craft"`、`"creative_slot"`、`"creeper_charge"`、`"custom_click"`、`"datapack_reload"`、`"deep_sleep"`、`"difficulty_change"`、`"dispenser_shear"`、`"effect_apply"`、`"egg_form"`、`"egg_throw"`、`"elytra_boost"`、`"enchant_item"`、`"enchant_offers"`、`"entity_act"`、`"entity_add"`、`"entity_air"`、`"entity_breed"`、`"entity_change_block"`、`"entity_combust"`、`"entity_damage"`、`"entity_death"`、`"entity_go"`、`"entity_heal"`、`"entity_interact"`、`"entity_knockback"`、`"entity_leash"`、`"entity_mount"`、`"entity_moved"`、`"entity_remove"`、`"entity_shear"`、`"entity_shoot"`、`"entity_spawn"`、`"entity_tame"`、`"entity_target"`、`"entity_track"`、`"equipment_change"`、`"equipment_swap"`、`"explosion"`、`"explosion_blocks"`、`"falling_block_land"`、`"flower_pot"`、`"fluid_change"`、`"fluid_flow"`、`"furnace_burn"`、`"furnace_extract"`、`"furnace_smelt"`、`"furnace_start"`、`"game_event"`、`"hanging_break"`、`"hopper_pickup"`、`"hopper_search"`、`"hopper_transfer"`、`"hot_restart_adopt"`、`"inventory_click"`、`"inventory_close"`、`"inventory_slot_change"`、`"item_break"`、`"item_consumed"`、`"item_cooldown"`、`"item_damage"`、`"item_despawn"`、`"item_drop"`、`"item_mend"`、`"item_merge"`、`"item_move"`、`"item_pick"`、`"item_pickup"`、`"item_pickup_committed"`、`"item_spill"`、`"lectern_insert"`、`"lectern_page"`、`"lectern_take"`、`"lock_check"`、`"login_profile"`、`"loom_select"`、`"loot_generate"`、`"map_fill"`、`"map_ready"`、`"map_wanted"`、`"menu_drag"`、`"menu_result"`、`"merchant_offer"`、`"mob_move"`、`"mob_totem"`、`"move_failed"`、`"object_damage"`、`"orb_pickup"`、`"piglin_barter"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_attack_entity"`、`"player_bed"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_dig_abort"`、`"player_effect_removed"`、`"player_entering"`、`"player_equipment_changed"`、`"player_exhaustion"`、`"player_experience_gain"`、`"player_fish"`、`"player_food"`、`"player_game_mode"`、`"player_hide"`、`"player_hit_block"`、`"player_input"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_join_place"`、`"player_jump"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_release_item"`、`"player_respawn"`、`"player_riptide"`、`"player_slot_change"`、`"player_spawn_set"`、`"player_statistic"`、`"player_step"`、`"player_swing"`、`"player_teleport"`、`"player_toggle"`、`"player_totem"`、`"player_trade"`、`"player_transfer"`、`"player_use_item"`、`"player_use_unknown"`、`"player_velocity"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_create"`、`"portal_touch"`、`"portal_use"`、`"potion_splash"`、`"pre_auth"`、`"projectile_hit"`、`"query"`、`"raid_change"`、`"recipe_book_settings"`、`"recipe_discover"`、`"recipe_place"`、`"redstone_change"`、`"resource_pack_status"`、`"restart_handoff"`、`"rule_change"`、`"server_started"`、`"server_stopping"`、`"sign_change"`、`"sign_open"`、`"sign_written"`、`"slime_pieces"`、`"slime_split"`、`"sponge_absorb"`、`"stand_swap"`、`"status_ping"`、`"stonecutter_select"`、`"structure_grow"`、`"structure_locate"`、`"swap_hands"`、`"tab_complete"`、`"target_hit"`、`"terrain_wanted"`、`"tick_end"`、`"tick_start"`、`"time_skip"`、`"tnt_prime"`、`"trade_result"`、`"trade_select"`、`"unknown_command"`、`"vault_change"`、`"vehicle_damage"`、`"vehicle_meet"`、`"vehicle_move"`、`"vehicle_tick"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"whitelist_change"`、`"whitelist_toggled"`、`"world_load"`、`"world_restore_result"`、`"world_unload"`、`"xp_bottle"`。服务器尚未触发其他事件。

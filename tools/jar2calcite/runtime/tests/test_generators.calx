@@ -4,24 +4,27 @@ import code.{start}
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.biomes.{biome_of}
 import jrt.block_data.{material_state}
+import jrt.block_states
 import jrt.chunk_data
 import jrt.classes.{BIOME_PROVIDER, BLOCK_POPULATOR, CHUNK_GENERATOR, HEIGHT_MAP, JAVA_PLUGIN, MATERIAL, PREDICATE, TREE_TYPE}
 import jrt.enums_bukkit.{known}
-import jrt.game.{add_to, listed}
+import jrt.game.{add_to, elements, listed}
 import jrt.generators
 import jrt.happenings.{Happening}
 import jrt.ids.{next_long}
 import jrt.limited_regions
 import jrt.locations.{new_location}
+import jrt.natural_biomes
 import jrt.object.{text_of}
 import jrt.outside.{TerrainWanted}
 import jrt.plugins
 import jrt.populators
+import jrt.tile_data
 import jrt.vm.{Vm}
 import jrt.world_making
 import jrt.world_state
 import jrt.worlds
-import std.nbt.{Tag}
+import std.nbt.{Tag, parse_snbt}
 
 const PLUGIN_YML: str = ##"
     name: Founder
@@ -38,9 +41,11 @@ fn main() {
     broken()
     spawns()
     provided()
+    natural()
     given()
     populated()
     kept()
+    after_a_restart()
     states()
     trees()
     main_world()
@@ -351,6 +356,32 @@ fn provided() {
     assert(row(biomes, 0) == "1 1 2 2" and row(biomes, 4 * 257) == "1 1 0 0", "{row(biomes, 0)} and {row(biomes, 4 * 257)}")
 }
 
+// What Minecraft's own generator says of a world.
+fn natural() {
+    var vm = server()
+    let world = worlds.world_ref(mut vm, "minecraft:overworld")
+    let provider = natural_biomes.natural_provider(mut vm, world)!
+    let plains = biome_of(mut vm, "minecraft:plains")
+    assert(natural_biomes.natural_biome(mut vm, provider, world, 1, 2, 3)! == plains, "plains where nothing's known")
+    vm.host.done.clear()
+    vm.host.found.insert("get_biome", parse_snbt("\{found:\"minecraft:desert\"\}")!)
+    let desert = biome_of(mut vm, "minecraft:desert")
+    assert(natural_biomes.natural_biome(mut vm, provider, world, 1, 2, 3)! == desert, "a desert")
+    same(done(mut vm), ["seek minecraft:overworld get_biome \{natural:\"biome\",pos:[I;1,2,3]\}"])
+    vm.host.found.insert("get_biome", parse_snbt("\{found:[\"minecraft:desert\",\"minecraft:plains\"]\}")!)
+    let all = natural_biomes.natural_biomes(mut vm, provider, world)!
+    let both = elements(mut vm, all)!
+    assert(both.len() == 2 and both[1] == plains, "two biomes")
+    // The climate is asked for once, for all six numbers.
+    vm.host.done.clear()
+    vm.host.found.insert("get_biome", parse_snbt("\{climate:[I;5000,-2500,1,0,10000,-3]\}")!)
+    let point = natural_biomes.new_point(mut vm, world, 4, 64, 8)
+    assert(natural_biomes.temperature(mut vm, point)! == 0.5 and natural_biomes.humidity(mut vm, point)! == -0.25, "warm and dry")
+    assert(natural_biomes.continentalness(mut vm, point)! == f64(1.0f32 / 10000.0f32) and natural_biomes.erosion(mut vm, point)! == 0.0, "no erosion")
+    assert(natural_biomes.depth(mut vm, point)! == 1.0 and natural_biomes.weirdness(mut vm, point)! < 0.0, "deep")
+    same(done(mut vm), ["seek minecraft:overworld get_biome \{natural:\"climate\",pos:[I;4,64,8]\}"])
+}
+
 /// The first four biomes of a section that begins at `at`.
 fn row(biomes: List<u8>, at: usize) -> String {
     return "{biomes[at + 1]} {biomes[at + 5]} {biomes[at + 9]} {biomes[at + 13]}"
@@ -445,6 +476,53 @@ fn populated() {
     fresh(mut vm, 1, 0, true)
     assert(done(mut vm).len() == 1, "only once for each")
     assert(worlds.id_of(vm, world)! == "minecraft:plain", "the same world")
+}
+
+/// What's set in a chunk that isn't made yet is there after a restart, and only in the same world.
+fn after_a_restart() {
+    let (made_one, world) = with_populator()
+    var vm = made_one
+    fresh(mut vm, 0, 0, false)
+    let region = limited_regions.region_around(mut vm, world, 0, 0)
+    let chest = material(mut vm, "CHEST")
+    limited_regions.set_type_at(mut vm, region, 5, 70, 5, chest)!
+    let state = limited_regions.state_at(mut vm, region, 5, 70, 5)!
+    tile_data.put_field(mut vm, state, "LootTable", some(Tag.String("minecraft:chests/simple_dungeon")))!
+    limited_regions.set_state(mut vm, region, 20, -50, 5, state)!
+    // Another block in the place of one that's kept, and of one with a block entity.
+    limited_regions.set_state(mut vm, region, 21, 70, 9, state)!
+    let stone = material(mut vm, "STONE")
+    limited_regions.set_type_at(mut vm, region, 21, 70, 9, stone)!
+    assert(vm.coming.is_empty(), "it's all written")
+    let left = vm.host.bags.data.copy()
+    assert(left.contains("chunk to come minecraft:plain 1 0"), "in a record")
+
+    // The server starts again.
+    let (second, again) = with_populator()
+    var later = second
+    later.host.bags.data = left.copy()
+    let seen = limited_regions.region_around(mut later, again, 0, 0)
+    assert(limited_regions.type_at(mut later, seen, 21, 70, 9)! == material(mut later, "STONE"), "seen before it's made")
+    later.host.terrain.push(wanted(7, 1, 0, 2))
+    assert(worlds.bring_chunk(mut later, "minecraft:plain", 1, 0), "it's loaded")
+    assert(block(later, 18, 66, 3) == "minecraft:emerald_block" and block(later, 21, 70, 9) == "minecraft:stone", "what was set")
+    assert(block(later, 20, -50, 5).starts_with("minecraft:chest"), "the chest")
+    let there = worlds.new_block(mut later, again, 20, -50, 5)
+    let chest_there = block_states.get_state(mut later, there)!
+    assert(tile_data.field(later, chest_there, "LootTable")! == some(Tag.String("minecraft:chests/simple_dungeon")), "and what it has")
+    if let old = later.host.bags.data.find("chunk to come minecraft:plain 1 0") { assert(old.is_empty(), "it goes once it's put") }
+
+    // Another world of the same name.
+    let (third, _) = with_populator()
+    var other = third
+    for (whose, all) in left {
+        var now = all.copy()
+        now.insert("world", Tag.String("00000000-0000-4000-8000-000000000000"))
+        other.host.bags.data.insert(whose.copy(), now)
+    }
+    other.host.terrain.push(wanted(7, 1, 0, 2))
+    assert(worlds.bring_chunk(mut other, "minecraft:plain", 1, 0), "it's loaded")
+    assert(block(other, 18, 66, 3) == "minecraft:air" and block(other, 20, -50, 5) == "minecraft:air", "nothing of the other world's")
 }
 
 fn fresh(vm: mut Vm, x: i32, z: i32, last: bool) {

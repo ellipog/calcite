@@ -323,7 +323,7 @@ Returnerar 0 vid framgång.
 
 ## world_snapshot
 
-Laddar ur en tom dynamisk Anvil-värld med en varaktig sparning och ersätter dess enda ögonblicksbild utanför ticken. Fråga med samma anrop efter `pending`. Öppna världen igen efter namn när det är klart. Returnerar `unsupported` medan `rescue-journal` är på, vilket är standard.
+Laddar ur en tom dynamisk Anvil-värld med en varaktig sparning och ersätter dess enda ögonblicksbild utanför ticken. Fråga med samma anrop efter `pending`. Öppna världen igen efter namn när det är klart.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -341,7 +341,7 @@ Returnerar 0 vid framgång.
 
 ## world_rollback
 
-Laddar ur en tom dynamisk Anvil-värld och återställer dess ögonblicksbild utanför ticken. Fråga med samma anrop efter `pending`. Öppna världen igen efter namn när det är klart. Returnerar `unsupported` medan `rescue-journal` är på, vilket är standard.
+Laddar ur en tom dynamisk Anvil-värld och återställer dess ögonblicksbild utanför ticken. Fråga med samma anrop efter `pending`. Öppna världen igen efter namn när det är klart. Efter `io_error` är världens filer som de var.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -359,7 +359,7 @@ Returnerar 0 vid framgång.
 
 ## world_delete
 
-Laddar ur och raderar en tom dynamisk Anvil-värld och dess ögonblicksbild utanför ticken. Fråga med samma anrop efter `pending`. Mallen är oförändrad. Returnerar `unsupported` medan `rescue-journal` är på, vilket är standard.
+Laddar ur och raderar en tom dynamisk Anvil-värld och dess ögonblicksbild utanför ticken. Fråga med samma anrop efter `pending`. Mallen är oförändrad. Efter `io_error` är världens filer som de var.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -685,7 +685,7 @@ Returnerar 0 vid framgång.
 
 ## world_look
 
-Läser en del av en inläst värld, med det som det här anropet och de före det gjort med den medräknat. `time` har `clock`, klockan den går efter, där den har en, `time`, den klockans tick, eller 0 utan klocka, `paused` där den står still, `rate`, hur fort den går, `game_time`, `fixed` där dagen står still, och `bright` där himlen är så ljus att ingen kan sova. `weather` har `raining`, `thundering` och hur många tick det klara vädret, `clear`, regnet, `rain`, och åskan, `thunder`, varar till. `rules` har serverns spelregler, där av/på-regler är en byte. `settings` har `dimension_type`, `seed`, `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`, `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`, `flat`, `autosave`, `view_distance`, `simulation_distance`, `structures`, som är 1 där strukturer skapas, och `weather`, som är 1 där det kan regna. `spawning` har `monsters` och `animals`, 1 där de dyker upp av sig själva, och `limits` och `every`, hur många det kan finnas per spelare och hur många tick det går mellan varje gång det kommer fler, för `monster`, `creature`, `ambient`, `axolotls`, `underground_water_creature`, `water_creature` och `water_ambient` i tur och ordning. `ticks` har serverns tickhastighet, `rate`, om den är frusen, `frozen`, eller spurtar, `sprinting`, hur många `steps` och hur mycket av en `sprint` som återstår, hur lång tid de senaste ticken tog, `times`, och snittet, `average`, i nanosekunder. `raids` har `raids`, var och en med sitt nummer, `raid`, `started`, `status`, som är `ongoing`, `victory`, `loss` eller `stopped`, `ticks`, `omen`, hur många av vågorna, `waves`, som har kommit, `spawned`, `pos`, hjältarnas UUID:n, `heroes`, angriparnas handtag, `raiders`, och deras hälsa tillsammans, `health`. `battle` har, i en värld med en drakstrid, `killed`, `previously_killed`, drakens UUID, `dragon`, var utgångsportalen är, `portal`, hur långt den har kommit med att återvända, `stage`, 0 till 4, hur många `gateways` som återstår, och UUID:n för kristallerna som hämtar tillbaka den, `crystals`. `border` har `damage` för varje block förbi `buffer`, `warning_distance` och `warning_time` i tick. `spawn` har `pos`, `yaw` och `pitch`, eller bara `height`, det Y som generatorn skulle ha den på, där världen inte fått någon. `spawn` säger också med `first` om spelare kommer till den här världen först. `chunks` har de chunkar som är inlästa, `loaded`, och de som hålls inlästa, `forced`, packade som `x & 0xFFFFFFFF | z << 32`. Returnerar `bad_argument` för en annan del.
+Läser en del av en inläst värld, med det som det här anropet och de före det gjort med den medräknat. `time` har `clock`, klockan den går efter, där den har en, `time`, den klockans tick, eller 0 utan klocka, `paused` där den står still, `rate`, hur fort den går, `game_time`, `fixed` där dagen står still, och `bright` där himlen är så ljus att ingen kan sova. `weather` har `raining`, `thundering` och hur många tick det klara vädret, `clear`, regnet, `rain`, och åskan, `thunder`, varar till. `rules` har serverns spelregler, där av/på-regler är en byte. `settings` har `dimension_type`, `seed`, `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`, `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`, `flat`, `autosave`, `view_distance`, `simulation_distance`, `structures`, som är 1 där strukturer skapas, och `weather`, som är 1 där det kan regna. `spawning` har `monsters` och `animals`, 1 där de dyker upp av sig själva, och `limits` och `every`, hur många det kan finnas per spelare och hur många tick det går mellan varje gång det kommer fler, för `monster`, `creature`, `ambient`, `axolotls`, `underground_water_creature`, `water_creature` och `water_ambient` i tur och ordning. `ticks` har serverns tickhastighet, `rate`, om den är frusen, `frozen`, eller spurtar, `sprinting`, hur många `steps` och hur mycket av en `sprint` som återstår, hur lång tid de senaste ticken tog, `times`, och snittet, `average`, i nanosekunder. `raids` har `raids`, var och en med sitt nummer, `raid`, `started`, `status`, som är `ongoing`, `victory`, `loss` eller `stopped`, `ticks`, `omen`, hur många av vågorna, `waves`, som har kommit, `spawned`, `pos`, hjältarnas UUID:n, `heroes`, angriparnas handtag, `raiders`, och deras hälsa tillsammans, `health`. `battle` har, i en värld med en drakstrid, `killed`, `previously_killed`, drakens UUID, `dragon`, var utgångsportalen är, `portal`, hur långt den har kommit med att återvända, `stage`, 0 till 4, hur många `gateways` som återstår, och UUID:n för kristallerna som hämtar tillbaka den, `crystals`. Båda har en `bar`, bossmätaren på spelarnas skärmar: `title`, `color` och `style`, var och en ett tal, `flags`, 1 för mörk himmel, 2 för musik och 4 för dimma, sammanlagt, `visible`, `progress` och UUID:n för spelarna som ser den, `players`. `border` har `damage` för varje block förbi `buffer`, `warning_distance` och `warning_time` i tick. `spawn` har `pos`, `yaw` och `pitch`, eller bara `height`, det Y som generatorn skulle ha den på, där världen inte fått någon. `spawn` säger också med `first` om spelare kommer till den här världen först. `chunks` har de chunkar som är inlästa, `loaded`, och de som hålls inlästa, `forced`, packade som `x & 0xFFFFFFFF | z << 32`. Returnerar `bad_argument` för en annan del.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -717,7 +717,7 @@ int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Den inlästa världen. |
-| `act` | `bytes` | En NBT-compound vars `act` säger vad. `rule` sätter serverns spelregel `rule` till `value`, 1 eller 0 för av/på. `time` ställer världens klocka på `time` tick. `weather` sätter `raining`, `thundering` och hur många tick det klara vädret, `clear`, regnet, `rain`, och åskan, `thunder`, varar till. `spawn` sätter startplatsen: `pos`, `yaw` och `pitch`. Spelare startar bara där i övervärlden. Med `first` satt till 1 kommer spelare till den världen först från och med nu. `border` sätter `damage`, `buffer`, `warning_distance` och `warning_time`. `clock` stannar världens klocka med `paused` eller ger den en annan `rate`. `autosave` säger om världen sparas av sig själv. `distances` sätter hur långt spelarna ser i den, `view`, och hur långt från dem den går, `simulation`, 2 till 32 chunkar, eller -1 för serverns egen. `spawning` säger om `monsters` och `animals` dyker upp av sig själva, och sätter `limit` och `every` för en `category`, till exempel `minecraft:monster`, eller -1 för spelets egna. `ticks` sätter serverns tickhastighet, `rate`, fryser den med `frozen`, och låter den gå `steps` tick medan den är frusen eller en `sprint` på så många tick, där 0 stoppar båda. `raid` sätter `omen` och `waves` för räden med numret `raid`. `battle` sätter `previously_killed`, hämtar tillbaka draken med `respawn`, med kristallerna som har de här UUID:na, `crystals`, eller dem runt portalen, tar det till ett steg, `stage`, 0 till 4, eller avslutar det med -1, ställer tillbaka tornens kristaller med `reset`, gör en `gateway`, vid `pos` om den finns, och gör utgångsportalen, `portal`, öppen om den är 1. `game_event` gör spelhändelsen `event`, till exempel `minecraft:step`, vid de tre double-talen `at`, av entiteten med handtaget `by` om det finns med, så att sculk hör den. `force` håller chunken `x`, `z` inläst om `forced` är 1, och släpper den om det är 0. `ticket` gör det för pluginet, med `held`, tills den släpps eller pluginet stannar. `load` läser in chunken `x`, `z` under senare tick och släpper den strax efter: `chunk_loaded` säger när den är där. `inhabited` sätter hur många tick, `ticks`, spelare har varit i närheten av den. `resend` skickar den en gång till till spelarna som har den. `save` sparar världarna. Det som utelämnas i `weather` och `border` förblir som det är. |
+| `act` | `bytes` | En NBT-compound vars `act` säger vad. `rule` sätter serverns spelregel `rule` till `value`, 1 eller 0 för av/på. `time` ställer världens klocka på `time` tick. `weather` sätter `raining`, `thundering` och hur många tick det klara vädret, `clear`, regnet, `rain`, och åskan, `thunder`, varar till. `spawn` sätter startplatsen: `pos`, `yaw` och `pitch`. Spelare startar bara där i övervärlden. Med `first` satt till 1 kommer spelare till den världen först från och med nu. `border` sätter `damage`, `buffer`, `warning_distance` och `warning_time`. `clock` stannar världens klocka med `paused` eller ger den en annan `rate`. `autosave` säger om världen sparas av sig själv. `distances` sätter hur långt spelarna ser i den, `view`, och hur långt från dem den går, `simulation`, 2 till 32 chunkar, eller -1 för serverns egen. `spawning` säger om `monsters` och `animals` dyker upp av sig själva, och sätter `limit` och `every` för en `category`, till exempel `minecraft:monster`, eller -1 för spelets egna. `ticks` sätter serverns tickhastighet, `rate`, fryser den med `frozen`, och låter den gå `steps` tick medan den är frusen eller en `sprint` på så många tick, där 0 stoppar båda. `raid` sätter `omen` och `waves` för räden med numret `raid`. `battle` sätter `previously_killed`, hämtar tillbaka draken med `respawn`, med kristallerna som har de här UUID:na, `crystals`, eller dem runt portalen, tar det till ett steg, `stage`, 0 till 4, eller avslutar det med -1, ställer tillbaka tornens kristaller med `reset`, gör en `gateway`, vid `pos` om den finns, och gör utgångsportalen, `portal`, öppen om den är 1. `bar` ändrar bossmätaren för räden med numret `raid`, eller utan nummer den för drakstriden: allt det mätaren har, och vilka den visas för med `add` och `remove`, listor med spelares UUID:n. `game_event` gör spelhändelsen `event`, till exempel `minecraft:step`, vid de tre double-talen `at`, av entiteten med handtaget `by` om det finns med, så att sculk hör den. `force` håller chunken `x`, `z` inläst om `forced` är 1, och släpper den om det är 0. `ticket` gör det för pluginet, med `held`, tills den släpps eller pluginet stannar. `load` läser in chunken `x`, `z` under senare tick och släpper den strax efter: `chunk_loaded` säger när den är där. `inhabited` sätter hur många tick, `ticks`, spelare har varit i närheten av den. `resend` skickar den en gång till till spelarna som har den. `save` sparar världarna. Det som utelämnas i `weather` och `border` förblir som det är. |
 
 Returnerar 0 vid framgång.
 
@@ -730,7 +730,7 @@ Vad en feature, som ett träd, skulle sätta på en plats, utan att sätta det. 
 | 587 | 1.23 | server | ingen | `core` | versionstålig |
 
 ```c
-int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint32_t is_placed, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parameter | Typ | Beskrivning |
@@ -738,8 +738,9 @@ int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos
 | `world` | [`handle:world`](README.md#handles) | Världen. |
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | Positionen. |
 | `feature` | `str` | Featurens ID. |
+| `is_placed` | `bool` | Om det är ID:t för en placerad feature, som själv väljer platser runt positionen. |
 
-Resultat: `bytes`. En NBT-compound: `placed`, 1 om den skulle placeras där, och `blocks`, X, Y, Z och tillståndet för varje block i tur och ordning.
+Resultat: `bytes`. En NBT-compound: `placed`, 1 om den skulle placeras där, `blocks`, X, Y, Z och tillståndet för varje block i tur och ordning, `data`, en lista med blockentiteterna, var och en med `pos` och `data`, och `entities`, entiteternas data.
 
 ## chunk_look
 
@@ -785,7 +786,7 @@ Resultat: `bytes`. Chunkens sektioner från den lägsta. Varje börjar med en by
 
 ## world_open
 
-Öppnar en värld medan anropet väntar, och skapar den om det inte finns någon med det namnet. Den finns där under resten av anropet. En värld som har öppnats förut behåller inställningarna den skapades med, vad som än anges nu. Returnerar `conflict` när en värld med det namnet är öppen, `io_error` när den inte kan skapas eller läsas, med orsaken i loggen, och `wrong_phase` mitt i annat arbete med världarna, som i en händelse om ett block som ändras av sig självt. Native plugins, inspelningar och uppspelningar får `unsupported`: för dem öppnar `world_create` en värld.
+Öppnar en värld medan anropet väntar, och skapar den om det inte finns någon med det namnet. Den finns där under resten av anropet. En värld som har öppnats förut behåller inställningarna den skapades med, vad som än anges nu. En ny får sin spawn där vanilla skulle lägga en ny världs, om inte pluginet gör en del av terrängen. Returnerar `conflict` när en värld med det namnet är öppen, `io_error` när den inte kan skapas eller läsas, med orsaken i loggen, och `wrong_phase` mitt i annat arbete med världarna, som i en händelse om ett block som ändras av sig självt. Native plugins, inspelningar och uppspelningar får `unsupported`: för dem öppnar `world_create` en värld.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -798,13 +799,13 @@ int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `name` | `str` | Världens id, i vilken namnrymd som helst. |
-| `settings` | `bytes` | En NBT-compound: strängen `dimension_type`, strängen `generator` (ett id för brusinställningar eller `minecraft:flat`), long `seed`, compounden `flat` med inställningarna för en platt värld, som `generator_settings` har dem i `server.properties`, och valfri byte `structures`, som är 0 för en värld utan strukturer. Strängen `like` kan namnge en laddad värld i stället för `dimension_type`, `generator`, `seed` och `flat`. Int `made` är det pluginet gör av världen självt, `1 << stage` för stegen `biomes`, `terrain` och `surface_and_carvers` i `WorldgenStage`: `terrain_wanted` säger till om chunkar som väntar på det. Int `without` är det vanilla inte gör: 1 för bruset, 2 för ytan, 4 för grottor, 8 för features och det strukturer byggs av, och 16 för mobbarna en chunk kommer med. Inget av dem sparas med världen, som är vanillas när den öppnas utan dem. |
+| `settings` | `bytes` | En NBT-compound: strängen `dimension_type`, strängen `generator` (ett id för brusinställningar, `minecraft:flat` eller `minecraft:debug`, världen med alla blocktillstånd), long `seed`, compounden `flat` med inställningarna för en platt värld, som `generator_settings` har dem i `server.properties`, valfri sträng `biome`, den enda biomen i en värld med brusinställningar, och valfri byte `structures`, som är 0 för en värld utan strukturer. Strängen `like` kan namnge en laddad värld i stället för `dimension_type`, `generator`, `seed` och `flat`. Int `made` är det pluginet gör av världen självt, `1 << stage` för stegen `biomes`, `terrain` och `surface_and_carvers` i `WorldgenStage`: `terrain_wanted` säger till om chunkar som väntar på det. Int `without` är det vanilla inte gör: 1 för bruset, 2 för ytan, 4 för grottor, 8 för features och det strukturer byggs av, och 16 för mobbarna en chunk kommer med. Inget av dem sparas med världen, som är vanillas när den öppnas utan dem. |
 
 Resultat: [`handle:world`](README.md#handles). Världen.
 
 ## world_close
 
-Stänger en värld som en plugin har öppnat, medan anropet väntar. Efter det finns dess handtag inte längre. Returnerar `conflict` när en spelare är i den, `denied` för en av serverns egna världar, `io_error` när den inte kan sparas, och annars samma som `world_open`.
+Stänger en värld som en plugin har öppnat, medan anropet väntar. Efter det finns dess handtag inte längre. Det anropet gjorde innan görs först: spelare som det skickade till en annan värld är ute ur den, och med `save` sparas också det som det ändrade i den. Plugins hör om de spelarnas `player_change_world` när anropet är klart. Returnerar `conflict` när en spelare är i den, `denied` för en av serverns egna världar, `io_error` när den inte kan sparas, och annars samma som `world_open`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -948,3 +949,45 @@ int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_l
 | `act` | `bytes` | En NBT-compound vars `act` säger vad. `make` gör en karta över `world`, ett handtag, kring `x`, `z`, med sin `scale`, `tracking` och `unlimited`, så som `map_look` har dem. `explore` gör en som visar landskapets konturer, som en utforskarkarta gör, av `world` runt `x`, `z` med `scale`. `set` ger `map` de av `x`, `z`, `scale`, `world`, `tracking`, `unlimited` och `locked` som är med. `draw` säger om pluginen ritar `map` själv, `drawn`. Servern skickar ingen en sådan karta: `map_wanted` frågar pluginen efter den, och den visar den med `show_map` i `entity_act`. |
 
 Resultat: `bytes`. En NBT-compound med numret på `map`.
+
+## structure_look
+
+Vad en struktur gjord på en plats skulle sätta i en chunk, utan att sätta det. Det är den struktur som världens seed ger platsen, oavsett biom. Frågar man om chunkarna efter varandra inom ett tick är det samma struktur hela tiden, och delarna behåller höjden som den första chunken gav dem. Chunkar som inte är inlästa räknas som luft. Returnerar `not_found` för en struktur som inte finns, `bad_argument` för en plats utanför världen, och `budget_exceeded` för en chunk med fler block än vad som får plats. Bara WebAssembly-plugins kan fråga: en native plugin får `unsupported`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 624 | 1.23 | server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_structure_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* structure_ptr, size_t structure_len, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Positionen. Strukturen börjar i positionens chunk. |
+| `structure` | `str` | Strukturens ID. |
+| `chunk_x` | `i32` | Chunkens X. Svaret har `box` för alla chunkar, också dem strukturen inte är i. |
+| `chunk_z` | `i32` | Chunkens Z. |
+
+Resultat: `bytes`. En NBT-compound: `placed`, 1 om strukturen kan vara där, `box`, det lägsta och det högsta hörnet av hela strukturen, och det den skulle sätta i chunken: `blocks`, `data` och `entities` så som `feature_look` har dem.
+
+## data_upgrade
+
+En bit av en värld som en äldre version av Minecraft sparade, så som den här sparar den. `kind` är `block_state`, `block_entity`, `entity`, `chunk`, `player` eller `structure`, eller `item_name` eller `biome`, som har sitt ID i `id`. En chunk kan ha sin dimension som `dimension` i `__context`, där Minecraft lägger den. En bit som är lika ny kommer tillbaka som den är. Ger `bad_argument` för ett slag som inte finns och för en bit som Minecraft inte kan uppgradera. `item_upgrade` gör det för en föremålsstapel.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 625 | 1.23 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `kind` | `str` | Vad det är. |
+| `data` | `bytes` | Biten, ett NBT-compound i den form den versionen hade. |
+| `version` | `i32` | Den versionens dataversion, till exempel 3700 för 1.20.4. |
+
+Resultat: `bytes`. Biten, som ett NBT-compound.

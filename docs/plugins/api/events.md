@@ -32,6 +32,7 @@ A client pinged the server list. Changing the fields changes the reply, and sinc
 | `sample` | `list:str` | yes | The names a client lists under the pointer on the player count. The first 100 are sent, of up to 256 bytes each. |
 | `hide_players` | `bool` | yes | Whether to leave out the counts and the names, so clients show `???`. |
 | `icon` | `str` | yes | An icon to show in place of the server's own, a 64 by 64 PNG in base64. It's left out until a handler gives one, an empty one shows none, and one that isn't base64 or is over 64 KiB changes nothing. Optional. |
+| `contact` | `str` | yes | How to reach whoever runs the server, `status-contact-details` in `server.properties`. Empty for none, and one over 1 KiB changes nothing. Added in Calcite 1.23. |
 
 ## pre_auth
 
@@ -86,6 +87,7 @@ A player left.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `message` | `text` | yes | The quit message, left out to send none. Optional. |
+| `kicked` | `bool` | no | Whether they leave because they were kicked. Left out otherwise. Since 1.23. Optional. |
 
 ## player_kick
 
@@ -100,6 +102,8 @@ A player is being kicked. Cancelling keeps them.
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `reason` | `text` | yes | The reason they see. |
 | `by_plugin` | `bool` | no | Whether a plugin asked for it with `player_kick`, and not `/kick`. Since 1.21. |
+| `leave_message` | `text` | yes | What everyone else is told as they leave. While a plugin with `whole_world` is loaded the name in it has nothing to click, as on Paper. Leaving it out tells nobody. Since 1.23. Optional. |
+| `cause` | `str` | no | Why: `command` for `/kick`, `plugin`, `ban` for `/ban`, `ip_ban` for `/ban-ip`, `whitelist` where they aren't on an enforced whitelist, `idle` where they've done nothing for too long, or `flying`, where the server kicks somebody who floats for too long. All but the first two only come while a plugin with `whole_world` is loaded. Since 1.23. Optional. |
 
 ## player_move_block
 
@@ -131,6 +135,7 @@ A player is about to teleport.
 | `to` | `vec3` | yes | Where they're going. |
 | `to_world` | [`handle:world`](README.md#handles) | yes | The world they're going to. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | no | Why they're being teleported. |
+| `gateway` | `block_pos` | no | The end gateway that takes them, in the world they're in. Hosts from 1.23 on send it. Optional. |
 
 ## player_change_world
 
@@ -695,6 +700,8 @@ A tick's world phase has finished, in each region and the global phase.
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
 | `tick` | `i64` | no | The game time. |
+| `took` | `i64` | no | How long the tick has taken so far, in nanoseconds. Added in Calcite 1.23. |
+| `left` | `i64` | no | How long until the next tick is due, in nanoseconds, below 0 if it's late. Added in Calcite 1.23. |
 
 ## datapack_reload
 
@@ -834,6 +841,9 @@ A player asked for a command's suggestions. The host sends the first 1000 left a
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `command` | `str` | no | What they typed, without the slash. |
 | `suggestions` | `list:str` | yes | The suggestions, each replacing the same range of the command. |
+| `from` | `i32` | yes | Where that range begins in `command`, in UTF-16 units. It's kept within the command. Added in Calcite 1.23. |
+| `length` | `i32` | yes | How long that range is, in UTF-16 units. Added in Calcite 1.23. |
+| `tooltips` | `list:nbt` | yes | What the client shows about a suggestion under the pointer: a list of compounds, each with a suggestion as `text` and a text component as `tooltip`. Suggestions without one aren't in it. Added in Calcite 1.23. |
 
 ## virtual_interact
 
@@ -1274,7 +1284,7 @@ A player is about to hit an entity in reach with their own hand: a mob, another 
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity, a player among them. |
-| `aimed` | `bool` | no | Whether it's the hit itself, not a sweep or a stab that also reaches the entity. Added in Calcite 1.23. Optional. |
+| `aimed` | `bool` | no | Whether it's the hit itself, not a sweep that also reaches the entity. A spear's jab is one for each entity it meets, just before that one is hurt. Added in Calcite 1.23. Optional. |
 
 ## player_boxes_changed
 
@@ -1405,7 +1415,7 @@ A player's food is about to change as they eat, get hungry or have a saturation 
 
 ## entity_combust
 
-A mob or a player has been set on fire, before it burns. Cancelling gives it back the fire it had before, which is mostly none.
+A mob, a player, a dropped item or an experience orb has been set on fire, before it burns. Cancelling gives it back the fire it had before, which is mostly none.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -1450,6 +1460,7 @@ A player is about to shear a mob. Cancelling leaves the mob and the shears as th
 | `entity` | [`handle:entity`](README.md#handles) | no | The mob. |
 | `item` | `item` | no | The shears. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand that holds them. |
+| `items` | `list:item` | yes | What comes off it. |
 
 ## player_bed
 
@@ -1655,7 +1666,7 @@ A client in play announced custom payload channels it didn't have, or took some 
 
 ## unknown_command
 
-A player, the console or RCON gave a command nobody knows, or only the start of one, and is about to be told. Changing the message tells them that in place of the server's own, and leaving it out tells them nothing.
+A player, the console, RCON, a command block or a minecart with one gave a command nobody knows, or only the start of one, and is about to be told. Changing the message tells them that in place of the server's own, and leaving it out tells them nothing.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -1663,10 +1674,14 @@ A player, the console or RCON gave a command nobody knows, or only the start of 
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | no | The player, left out for the console and RCON. Optional. |
+| `player` | [`handle:player`](README.md#handles) | no | The player, left out for everybody else. Optional. |
 | `command` | `str` | no | The command, without the `/`. |
 | `message` | `text` | yes | What they're told. Optional. |
 | `rcon` | `bool` | no | Whether it came over RCON. Left out otherwise. Optional. |
+| `world` | [`handle:world`](README.md#handles) | no | The world of the command block or the minecart. Left out for everybody else. Optional. |
+| `pos` | `block_pos` | no | The command block. Optional. |
+| `minecart` | [`handle:entity`](README.md#handles) | no | The minecart with a command block. Optional. |
+| `name` | `str` | no | The name it goes by: its custom name, or `@`. Optional. |
 
 ## commands_sent
 
@@ -1680,7 +1695,7 @@ A player's client is about to be sent the commands it shows and completes. A nam
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `commands` | `list:str` | yes | The commands' names, without the `/`. |
-| `trees` | `list:nbt` | yes | The arguments the client shows of your commands in place of those they were registered with: a list, empty at first, to add compounds of `commands`, their handles, and `nodes` to. With no nodes, the client is shown none of them. The server still reads a command as it was registered. |
+| `trees` | `list:nbt` | yes | The arguments the client shows of your commands in place of those they were registered with: a list, empty at first, to add compounds of `commands`, their handles, and `nodes` to. With no nodes, the client is shown none of them. A node with `names` is shown as the commands of those names, whoever's they are and whether they're there or not. The server still reads a command as it was registered. |
 
 ## client_options
 
@@ -2884,6 +2899,7 @@ A player's game mode is about to change. Cancelling leaves them in the one they'
 | `from` | [`enum:GameMode`](types.md#gamemode) | no | The game mode they're in. |
 | `to` | [`enum:GameMode`](types.md#gamemode) | no | The one they're about to be in. |
 | `cause` | `str` | no | Why: `command`, `switcher` for the client's own menu for it, `default` for a game mode the server puts everyone in, `hardcore` for a death in hardcore, or `plugin`. |
+| `message` | `text` | yes | What whoever gave the command is told if it's cancelled. They're told nothing without it. Optional. |
 
 ## player_jump
 
@@ -3001,7 +3017,7 @@ The server is about to refuse a player's move and send them back.
 
 ## player_velocity
 
-The server is about to tell a player's client how they're moving, as after a hit, a blast or a plugin's push. Cancelling keeps it from their client, which goes on as it was.
+The server is about to tell a player's client how they're moving, as after a hit, a blast or a plugin's push. Cancelling keeps it from their client, which goes on as it was. The server keeps the motion, and asks again each tick with what's left of it until it isn't cancelled.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -3011,6 +3027,7 @@ The server is about to tell a player's client how they're moving, as after a hit
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `velocity` | `vec3` | yes | Their motion, in blocks a tick. |
+| `before` | `vec3` | no | What it was before the hit this is about. Left out for anything else. Optional. |
 
 ## player_riptide
 
@@ -3028,7 +3045,7 @@ A player lets go of a trident with Riptide and is about to be thrown along. Thei
 
 ## advancement_done
 
-A player completed an advancement and has its rewards. Next, everyone is told. Advancements that only give recipes come here too.
+A player completed an advancement. Next they get its rewards, and then everyone is told. Advancements that only give recipes come here too.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -3038,7 +3055,7 @@ A player completed an advancement and has its rewards. Next, everyone is told. A
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `advancement` | `str` | no | The advancement's ID. |
-| `message` | `text` | yes | What everyone is told. Left out if nobody is. Optional. |
+| `message` | `text` | yes | What everyone is told. Left out if the advancement isn't announced. It's here also when the game rule `show_advancement_messages` is off, and nobody is told then. Optional. |
 
 ## advancement_criterion
 
@@ -3286,7 +3303,7 @@ A boat or a minecart had its tick, whether it moved or not. It fires in every ti
 
 ## entity_track
 
-An entity came near enough for a player to see it, or went out of their sight. Cancelling the first hides it from them, and it fires again in every tick it's hidden. The second can't be cancelled, and doesn't fire for an entity that's gone from the world.
+An entity came near enough for a player to see it, or went out of their sight. Fired as the tick ends, and what they come to see is shown then. Cancelling the first hides it from them until they've been out of its sight. The second can't be cancelled. It comes for one that was hidden so and for one that's gone from the world too, but not as the player themselves leaves.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -3297,6 +3314,7 @@ An entity came near enough for a player to see it, or went out of their sight. C
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity, a player too. |
 | `on` | `bool` | no | True where they're about to see it, false where they no longer do. |
+| `gone` | `nbt` | no | What the entity was, if it's gone from the world: a list of one compound, with `entity`, `world` and `body`, its saved data. Optional. |
 
 ## equipment_change
 
@@ -3357,7 +3375,7 @@ A mob is about to die, unless a totem of undying saves it. Fired whether or not 
 
 ## object_damage
 
-An entity that isn't alive, such as a dropped item, an experience orb or an end crystal, is about to be hurt. Boats and minecarts fire `vehicle_damage`, what hangs fires `hanging_break`, and mobs, armor stands and players fire `entity_damage`. Cancelling leaves it unhurt.
+An entity that isn't alive, such as a dropped item, an experience orb, an end crystal or a shulker's bullet, is about to be hurt. Boats and minecarts fire `vehicle_damage`, what hangs fires `hanging_break`, and mobs and players fire `entity_damage`. An armor stand's damage fires none of them. Cancelling leaves it unhurt.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -3369,7 +3387,7 @@ An entity that isn't alive, such as a dropped item, an experience orb or an end 
 | `source` | [`handle:registry_entry`](README.md#handles) | no | The damage type. |
 | `attacker` | [`handle:entity`](README.md#handles) | no | Who did it. Optional. |
 | `direct` | [`handle:entity`](README.md#handles) | no | What hit it, where that isn't `attacker`, such as the arrow. Optional. |
-| `amount` | `f32` | yes | The damage. An end crystal goes whatever it is. |
+| `amount` | `f32` | yes | The damage. An end crystal or a shulker's bullet goes whatever it is. |
 | `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Optional. |
 
 ## slime_pieces
@@ -3454,6 +3472,39 @@ A client sent what its player wrote in a sign's editor. This is fired before any
 | `pos` | `block_pos` | no | Where the sign is, as their client says. |
 | `front` | `bool` | no | Whether it's the sign's front. |
 | `lines` | `nbt` | no | `lines`, the four lines from the top, each a text component as NBT. |
+
+## player_entering
+
+A player's configuration is done, and they're about to join. It starts cancelled, with the server's reason, where the server refuses them now: for a ban made or a place taken since they logged in. Cancelling turns them away with the reason; uncancelling lets them past the check that refused them, and the server's other checks still apply. They're also turned away if a handler didn't get to run. It isn't fired for a player a hot restart carried over.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 243 | 1.23 | net | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | no | The connection. |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `address` | `str` | no | The client's address, or the forwarded one behind a proxy. |
+| `transferred` | `bool` | no | Whether it came by a transfer. |
+| `reason` | `text` | yes | Why they're turned away, if cancelled. |
+| `waived` | `text` | no | Why the server would have refused them, if a plugin hadn't let them past that check at `player_login`. Optional. |
+
+## block_command
+
+A command block, or a minecart with one, is about to run its command. Cancelling keeps it from running, with 0 successes. Changing `command` needs `console`, and returns `missing_capability` without it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 244 | 1.23 | global | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world it's in. |
+| `pos` | `block_pos` | no | The command block. Optional. |
+| `minecart` | [`handle:entity`](README.md#handles) | no | The minecart with a command block. Optional. |
+| `name` | `str` | no | The name it goes by: its custom name, or `@`. |
+| `command` | `str` | yes | The command as it's written, with a `/` first or without. |
 
 ## block_shear
 
@@ -3686,6 +3737,22 @@ The dragon egg is about to appear, as the first dragon dies.
 | `was` | `u32` | no | The runtime block-state ID it has now. |
 | `state` | `u32` | yes | The runtime block-state ID it becomes. |
 
+## block_break_block
+
+Water that flows in or a piston breaks a block, and what it drops is about to come out.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 294 | 1.23 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block that breaks. |
+| `state` | `u32` | no | Its runtime block-state ID. |
+| `from` | `block_pos` | no | The water or the piston that breaks it. |
+| `items` | `list:item` | yes | What it drops. |
+
 ## brew_mix
 
 Asks about a stack in a brewing stand, for a mix `brew_mix_add` got with `calcite:asks`. An answer is good for that kind of stack in that stand for a second.
@@ -3700,7 +3767,7 @@ Asks about a stack in a brewing stand, for a mix `brew_mix_add` got with `calcit
 | `pos` | `block_pos` | no | The brewing stand. |
 | `mix` | `str` | no | The mix's ID. Leave out those of other plugins. |
 | `ingredient` | `bool` | no | Whether it's in the ingredient's slot, and not in one for bottles. |
-| `item` | `item` | no | The stack. |
+| `item` | `item` | no | The stack. It's left out for a place without a bottle, which a brew that ends fills too where the mix takes it. Optional. |
 | `takes` | `bool` | yes | Whether the mix takes it, which is false to begin with. |
 
 ## custom_click
@@ -3716,6 +3783,113 @@ A client in play clicked a text or a dialog's button whose click is of the type 
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `id` | `str` | no | The click's ID. |
 | `payload` | `nbt` | no | What the click carries, a tag of any type. A dialog's inputs come as a compound. Optional. |
+
+## whitelist_toggled
+
+The whitelist is about to be turned on or off, with `/whitelist`, by the management server or by a plugin.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 311 | 1.23 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `on` | `bool` | no | Whether it's on afterwards. |
+
+## whitelist_change
+
+A player is about to be put on the whitelist or taken off it, with `/whitelist`, by the management server or by a plugin. Cancelling leaves the whitelist as it is. Reading the file again and clearing the whole list don't fire it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 312 | 1.23 | global | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `name` | `str` | no | Their name, empty if it isn't known. |
+| `uuid` | `str` | no | Their UUID, in lowercase with hyphens. |
+| `add` | `bool` | no | True if they're put on it, false if they're taken off. |
+
+## query
+
+A program asked for the server's status over the GameSpy4 query, which `enable-query` turns on. Changing the fields changes the answer. A tick fires at most 16, and a request past that gets the server's own answer. The full status is kept for 5 seconds, as Minecraft keeps it, and is sent again without asking.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 313 | 1.23 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `address` | `str` | no | The address it came from. |
+| `full` | `bool` | no | Whether it asked for the full status. The basic one leaves out `game_version`, `server_version`, `players` and `plugins`. |
+| `motd` | `str` | yes | The message of the day. |
+| `game_version` | `str` | yes | The version of Minecraft. |
+| `map` | `str` | yes | The world's name. |
+| `online` | `i32` | yes | The player count. |
+| `max_players` | `i32` | yes | The most players there's room for. |
+| `port` | `i32` | yes | The server's port. |
+| `host` | `str` | yes | The server's address. |
+| `server_version` | `str` | yes | The server software and its version. Empty if `query-plugins` is off or there are no plugins. |
+| `players` | `list:str` | yes | The players' names. |
+| `plugins` | `list:str` | yes | The plugins, each as its name, a space and its version. |
+
+## connection_configured
+
+A client is done with configuration, but for its player's place in the world, which is prepared next. A plugin that sets `hold` keeps the client here until it calls `connection_go_on`. If several plugins hold it, it goes on when all of them have let go. A plugin that's disabled or reloaded lets go of every connection it held. The server still sends keep-alives and drops a client that doesn't answer. A held client isn't online and doesn't count against `max-players`, which is checked at login and again as the player joins. The log says so once if a client is held for 5 minutes.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 314 | 1.23 | net | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | no | The connection, in configuration. |
+| `player` | [`handle:player`](README.md#handles) | no | The player logging in. They aren't online yet. |
+| `hold` | `bool` | yes | Whether this plugin holds the connection. Each plugin gets false to begin with. |
+
+## configuration_click
+
+A client in configuration clicked a dialog's button whose click is of the type `custom`. In play that's `custom_click`. The client sends the ID and the data itself, so neither proves what the player was shown.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 315 | 1.23 | net | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | no | The connection, in configuration. |
+| `player` | [`handle:player`](README.md#handles) | no | The player logging in. They aren't online yet. |
+| `id` | `str` | no | The click's ID. |
+| `payload` | `nbt` | no | What the click carries, a tag of any type. A dialog's inputs come as a compound. Optional. |
+
+## cookie_answer
+
+A client answered for a cookie this plugin asked for with `connection_act`. No other plugin hears it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 316 | 1.23 | net | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | no | The connection, in configuration or play. |
+| `player` | [`handle:player`](README.md#handles) | no | The connection's player. In configuration they aren't online yet. |
+| `key` | `str` | no | The cookie's key. |
+| `value` | `nbt` | no | What the cookie holds, a byte array. Missing if the client has no such cookie. Optional. |
+
+## code_of_conduct
+
+A client in configuration is about to get the code of conduct, which its player has to accept to join. It also fires if the server has none, so that a handler can give one.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 317 | 1.23 | net | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | no | The connection, in configuration. |
+| `player` | [`handle:player`](README.md#handles) | no | The player logging in. They aren't online yet. |
+| `text` | `str` | yes | The text, in the client's language if the server has it. Missing if the server has none. An empty one asks for nothing, and one over 32767 characters changes nothing. Optional. |
 
 ## bundle_select
 
@@ -3935,7 +4109,7 @@ A player opened or closed a recipe book, or changed whether it shows only what t
 
 ## compost
 
-An item is about to go into a composter, from a player, a villager or a hopper. Cancelling leaves the item and the composter as they are. A hopper's can't be cancelled, as the item is gone from it by then.
+An item is about to go into a composter, from a player or a hopper. Cancelling leaves the item and the composter as they are. A hopper's can't be cancelled, as the item is gone from it by then. What a farmer puts in doesn't come.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -3947,5 +4121,20 @@ An item is about to go into a composter, from a player, a villager or a hopper. 
 | `pos` | `block_pos` | no | The composter. |
 | `item` | `item` | no | The item. |
 | `player` | [`handle:player`](README.md#handles) | no | The player it's from. Optional. |
-| `entity` | [`handle:entity`](README.md#handles) | no | The villager it's from. Optional. |
 | `levels` | `i32` | yes | How many layers it adds. With 0 the item is gone, and the composter stays as it is. |
+
+## dispenser_shear
+
+A dispenser is about to shear a mob in front of it. Cancelling leaves the mob and the shears as they are.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 335 | 1.23 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The mob. |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The dispenser. |
+| `item` | `item` | no | The shears. |
+| `items` | `list:item` | yes | What comes off it. |

@@ -6,8 +6,9 @@ import jrt.base.{NULL, Ref, Thrown}
 import jrt.arrays.{to_text as numbers_shown}
 import jrt.boxes
 import jrt.buffers
-import jrt.classes.{BYTE_ARRAY, CLASS_ARRAY, CRAFT_PLAYER, ILLEGAL_ARGUMENT_EXCEPTION, INTEGER, INVOCATION_HANDLER, INVOCATION_TARGET_EXCEPTION, ITERATOR, LIST, OBJECT, OBJECT_ARRAY, RUNNABLE, STRING, SUPPLIER}
+import jrt.classes.{BYTE_ARRAY, CLASS_ARRAY, CRAFT_PLAYER, EVENT_EXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INTEGER, INVOCATION_HANDLER, INVOCATION_TARGET_EXCEPTION, ITERATOR, LIST, OBJECT, OBJECT_ARRAY, PLAYER_EVENT, PLAYER_JOIN_EVENT, PLAYER_QUIT_EVENT, RUNNABLE, STRING, SUPPLIER}
 import jrt.dynamic
+import jrt.executors
 import jrt.generics
 import jrt.gson_objects.{guavas_token}
 import jrt.guava_types
@@ -38,7 +39,81 @@ fn main() {
     functions(mut vm)
     arrays(mut vm)
     left_out(mut vm)
+    listeners(mut vm)
     println("reflection: all passed")
+}
+
+// `EventExecutor.create`, as recorded on Paper 26.4.1: what it takes, what it says of what it doesn't, and what
+// comes of an event.
+fn listeners(vm: mut Vm) {
+    let home = vm.class_named("demo/Listens")
+    vm.classes[usize.wrap(home)].is_known = true
+    vm.meta.add(home, "c\t1\t7\tt\t-1\t\t\t\nm\t1\t0\tworks\t(Lorg/bukkit/event/player/PlayerJoinEvent;)V\nm\t1\t1\tgives\t(Lorg/bukkit/event/player/PlayerJoinEvent;)Ljava/lang/String;\nm\t1\t2\tbreaks\t(Lorg/bukkit/event/player/PlayerJoinEvent;)V\nm\t1\t0\tnone\t()V\nm\t1\t0\ttwo\t(Lorg/bukkit/event/player/PlayerJoinEvent;Lorg/bukkit/event/player/PlayerJoinEvent;)V\nm\t1\t0\tabove\t(Lorg/bukkit/event/player/PlayerEvent;)V\nm\t1\t0\tother\t(Lorg/bukkit/event/player/PlayerQuitEvent;)V")
+    vm.call_member = hears
+    vm.pausable_member = hears
+    let (joins, quits, any) = (vm.class_object(PLAYER_JOIN_EVENT), vm.class_object(PLAYER_QUIT_EVENT), vm.class_object(PLAYER_EVENT))
+    let works = method(mut vm, home, "works", [joins])!
+    let by = executors.create(mut vm, works, joins)!
+    says(mut vm, by, "MethodHandleEventExecutorTemplate['public void demo.Listens.works(org.bukkit.event.player.PlayerJoinEvent)']", "an executor")
+    let again = executors.create(mut vm, works, joins)!
+    assert(again != by, "one of its own each time")
+
+    let listener = vm.new_object(home)
+    let (event, another) = (vm.new_object(PLAYER_JOIN_EVENT), vm.new_object(PLAYER_QUIT_EVENT))
+    vm.host.done.clear()
+    executors.execute(mut vm, by, listener, event)!
+    executors.execute(mut vm, by, listener, another)!
+    assert(vm.host.done == ["works"], "its own event and no other: {vm.host.done}")
+    if let err(e) = executors.execute(mut vm, by, NULL, event) {
+        let o = vm.caught(e)
+        says(mut vm, o, "java.lang.IllegalArgumentException: java.lang.NullPointerException", "no listener")
+        let cause = throwable.get_cause(vm, o)!
+        says(mut vm, cause, "java.lang.NullPointerException", "and why")
+    } else {
+        panic("nobody listened")
+    }
+
+    // The method's own exception comes out as it is.
+    let breaks = method(mut vm, home, "breaks", [joins])!
+    let broken_one = executors.create(mut vm, breaks, joins)!
+    if let err(e) = executors.execute(mut vm, broken_one, listener, event) { threw(mut vm, e, "java.lang.IllegalStateException: thrown on purpose") } else { panic("nothing's thrown") }
+
+    // One that gives something runs all the same, with a warning.
+    vm.host.done.clear()
+    let gives = method(mut vm, home, "gives", [joins])!
+    let given = executors.create(mut vm, gives, joins)!
+    executors.execute(mut vm, given, listener, event)!
+    assert(vm.host.done.len() == 2 and vm.host.done[0].contains("@EventHandler method demo.Listens#gives returns non-void type java.lang.String.") and vm.host.done[1] == "gives", "warned: {vm.host.done}")
+
+    let cases: List<(str, List<Ref>, Ref, str)> = [
+        ("other", [quits], joins, "java.lang.IllegalArgumentException: First parameter class org.bukkit.event.player.PlayerQuitEvent doesn't match event class class org.bukkit.event.player.PlayerJoinEvent"),
+        ("above", [any], joins, "java.lang.IllegalArgumentException: First parameter class org.bukkit.event.player.PlayerEvent doesn't match event class class org.bukkit.event.player.PlayerJoinEvent"),
+        ("works", [joins], NULL, "java.lang.IllegalArgumentException: First parameter class org.bukkit.event.player.PlayerJoinEvent doesn't match event class null"),
+        ("none", [], joins, "java.lang.IllegalArgumentException: Incorrect number of arguments 0"),
+        ("two", [joins, joins], joins, "java.lang.ExceptionInInitializerError"),
+    ]
+    for (name, takes, wanted, why) in cases {
+        let of = method(mut vm, home, name, takes)!
+        if let err(e) = executors.create(mut vm, of, wanted) { threw(mut vm, e, why) } else { panic("{name} is taken") }
+    }
+    if let err(e) = executors.create(mut vm, NULL, joins) { threw(mut vm, e, "java.lang.NullPointerException: Null method") } else { panic("no method is taken") }
+
+    let e = vm.new_object(EVENT_EXCEPTION)
+    let cause = vm.new_throwable(ILLEGAL_STATE_EXCEPTION, "why")
+    throwable.init_wrapping(mut vm, e, cause)
+    says(mut vm, e, "org.bukkit.event.EventException", "it doesn't name its cause")
+}
+
+fn hears(vm: mut Vm, code: i32, _on: Ref, _refs: List<Ref>, _numbers: List<i64>) -> Ref ! Thrown {
+    match code {
+        0 => vm.host.done.push("works"),
+        1 => {
+            vm.host.done.push("gives")
+            return vm.new_text("something")
+        },
+        _ => fail vm.raise(ILLEGAL_STATE_EXCEPTION, "thrown on purpose"),
+    }
+    return NULL
 }
 
 fn t(vm: mut Vm, s: str) -> Ref {
@@ -83,6 +158,11 @@ fn classes_of_its_own(vm: mut Vm) -> i32 {
 }
 
 fn run(vm: mut Vm, code: i32, on: Ref, refs: List<Ref>, numbers: List<i64>) -> Ref ! Thrown {
+    if code == handles.OWN_CODE {
+        // `add` of the class itself, which is another here so as to tell the two apart.
+        let its = i64(vm.peek_i(on, 0))
+        return box_long(mut vm, -its - numbers[0] - numbers[1])
+    }
     match code {
         0 => {
             let count = i64(vm.peek_i(on, 0))
@@ -456,7 +536,7 @@ fn handle_kinds(vm: mut Vm, home: i32) {
     let own_class = vm.class_object(home)
     let special = handles.unreflect_special(mut vm, lookup, add, own_class)!
     let twice = handles.call_handle(mut vm, special, true, "(Ldemo/Home;IJ)J", [on, one, big])!
-    says(mut vm, twice, "27", "unreflectSpecial")
+    says(mut vm, twice, "-27", "unreflectSpecial")
     if let err(e) = handles.unreflect_special(mut vm, lookup, add, anything) { assert(vm.class_name(vm.class_at(vm.caught(e))) == "java.lang.IllegalAccessException", "another class") } else { panic("another class's") }
     vm.caller = -1
 }

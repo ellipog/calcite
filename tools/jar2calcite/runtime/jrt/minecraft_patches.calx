@@ -1,0 +1,172 @@
+module jrt.minecraft_patches
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{DATA_COMPONENT_PATCH, PATCH_BUILDER, PATCH_CODEC}
+import jrt.data.{Data}
+import jrt.minecraft_codecs.{fault, is_for_nbt}
+import jrt.minecraft_items.{OF, item_in, part_from}
+import jrt.minecraft_stacks.{init_held}
+import jrt.object.{text_of}
+import jrt.slots.{set_stack}
+import jrt.stack.{Stack}
+import jrt.text_tags.{json_tag, tag_json}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// What a stack has that its item hasn't, by itself, and the codec that saves it.
+
+/// None of anything.
+//@ net/minecraft/core/component/DataComponentPatch.EMPTY:Lnet/minecraft/core/component/DataComponentPatch;
+pub fn no_patch(vm: mut Vm) -> Ref {
+    return vm.single(DATA_COMPONENT_PATCH)
+}
+
+//@ net/minecraft/core/component/DataComponentPatch.CODEC:Lcom/mojang/serialization/Codec;
+pub fn patch_codec(vm: mut Vm) -> Ref {
+    return vm.single(PATCH_CODEC)
+}
+
+// What's in one. The empty one, which there's one of, was never given any.
+fn parts_of(vm: Vm, patch: Ref) -> LinkedMap<String, Tag> {
+    if patch != NULL {
+        if let Item(s) = vm.objects[patch.page()].value[patch.slot()].data {
+            return s.value.parts.copy()
+        }
+    }
+    return LinkedMap()
+}
+
+//@ net/minecraft/core/component/DataComponentPatch.builder()Lnet/minecraft/core/component/DataComponentPatch$Builder;
+pub fn new_builder(vm: mut Vm) -> Ref {
+    return vm.new_with(PATCH_BUILDER, Data.Item(Box(Stack())))
+}
+
+//@ net/minecraft/core/component/DataComponentPatch$Builder.set(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)Lnet/minecraft/core/component/DataComponentPatch$Builder;
+pub fn build_with(vm: mut Vm, this: Ref, which: Ref, value: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let (id, tag) = try part_from(mut vm, which, value)
+    var parts = parts_of(vm, this)
+    _ = parts.remove("!{id}")
+    parts.insert(id, tag)
+    vm.set_data(this, Data.Item(Box(Stack { id: String(), parts })))
+    return this
+}
+
+//@ net/minecraft/core/component/DataComponentPatch$Builder.build()Lnet/minecraft/core/component/DataComponentPatch;
+pub fn built(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let parts = parts_of(vm, this)
+    return if parts.is_empty() { no_patch(mut vm) } else { new_patch(mut vm, parts) }
+}
+
+/// One with components as saved items have them, those taken away with a `!` before their names.
+pub fn new_patch(vm: mut Vm, parts: LinkedMap<String, Tag>) -> Ref {
+    return vm.new_with(DATA_COMPONENT_PATCH, Data.Item(Box(Stack { id: String(), parts: parts.copy() })))
+}
+
+//@ net/minecraft/world/item/ItemStack.getComponentsPatch()Lnet/minecraft/core/component/DataComponentPatch;
+pub fn patch_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let stack = try item_in(vm, this)
+    return if stack.parts.is_empty() { no_patch(mut vm) } else { new_patch(mut vm, stack.parts) }
+}
+
+/// Gives a stack the components of a patch over its own, and takes away those the patch says it hasn't.
+//@ net/minecraft/world/item/ItemStack.applyComponents(Lnet/minecraft/core/component/DataComponentPatch;)V
+pub fn apply_patch(vm: mut Vm, this: Ref, patch: Ref) ! Thrown {
+    var stack = try item_in(vm, this)
+    for (name, value) in parts_of(vm, patch) {
+        let other = if name.starts_with("!") { name.trim_prefix("!").copy() } else { "!{name}" }
+        _ = stack.parts.remove(other)
+        stack.parts.insert(name.copy(), value.copy())
+    }
+    let craft = vm.peek_r(this, OF)
+    try set_stack(mut vm, craft, stack)
+}
+
+/// A stack with these components beside its item's.
+//@ net/minecraft/world/item/ItemStack.<init>(Lnet/minecraft/core/Holder;ILnet/minecraft/core/component/DataComponentPatch;)V
+pub fn init_with(vm: mut Vm, this: Ref, holder: Ref, count: i32, patch: Ref) ! Thrown {
+    try init_held(mut vm, this, holder, count)
+    try apply_patch(mut vm, this, patch)
+}
+
+//@ net/minecraft/core/component/DataComponentPatch.isEmpty()Z
+pub fn is_no_patch(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return parts_of(vm, this).is_empty()
+}
+
+//@ net/minecraft/core/component/DataComponentPatch.equals(Ljava/lang/Object;)Z
+pub fn patch_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    if other == NULL or vm.class_at(other) != DATA_COMPONENT_PATCH {
+        return false
+    }
+    return parts_of(vm, this) == parts_of(vm, other)
+}
+
+//@ net/minecraft/core/component/DataComponentPatch.hashCode()I
+pub fn patch_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    // The same whichever order they're in.
+    var sum = 0
+    for (name, value) in parts_of(vm, this) {
+        sum = sum.wrapping_add(name.java_hash() ^ value.to_snbt().java_hash())
+    }
+    return sum
+}
+
+//@ calcite/PatchCodec.decode(Lcom/mojang/serialization/DynamicOps;Ljava/lang/Object;)Lcom/mojang/serialization/DataResult;
+pub fn decode_patch(vm: mut Vm, _this: Ref, ops: Ref, input: Ref) -> Ref ! Thrown {
+    let nbt = try is_for_nbt(mut vm, ops)
+    var tag = Tag.End
+    if let (read, _) = vm.nbt_and_back {
+        if nbt {
+            tag = try read(vm, input)
+        }
+    }
+    if not nbt {
+        tag = json_tag(try text_of(mut vm, input))
+    }
+    let Compound(all) = tag else return try fault(mut vm, "Not a map: {tag.to_snbt()}")
+    let known = vm.host.bags.registry_names("data_component_type", false)
+    var parts: LinkedMap<String, Tag> = LinkedMap()
+    for (key, value) in all {
+        let is_gone = key.starts_with("!")
+        let name = key.trim_prefix("!")
+        let whole = if name.contains(":") { name.copy() } else { "minecraft:{name}" }
+        if not known.contains(whole) {
+            // ASSUMED: the words for a component that isn't there.
+            return try fault(mut vm, "No component with type: '{key}'")
+        }
+        parts.insert(if is_gone { "!{whole}" } else { whole }, value.copy())
+    }
+    let made = new_patch(mut vm, parts)
+    let rest = try tree_with(mut vm, nbt, Tag.End)
+    let pair = try (vm.hooks.new_pair)(mut vm, made, rest)
+    return try (vm.hooks.data_success)(mut vm, pair)
+}
+
+// A tag as Gson's or Minecraft's trees have it.
+fn tree_with(vm: mut Vm, nbt: bool, tag: Tag) -> Ref ! Thrown {
+    if let (_, make) = vm.nbt_and_back {
+        if nbt {
+            return try make(mut vm, tag)
+        }
+    }
+    let json = vm.new_text(tag_json(tag) ?? "null")
+    return try (vm.hooks.parse_json)(mut vm, json)
+}
+
+//@ calcite/PatchCodec.encode(Ljava/lang/Object;Lcom/mojang/serialization/DynamicOps;Ljava/lang/Object;)Lcom/mojang/serialization/DataResult;
+pub fn encode_patch(vm: mut Vm, _this: Ref, patch: Ref, ops: Ref, _before: Ref) -> Ref ! Thrown {
+    let nbt = try is_for_nbt(mut vm, ops)
+    try vm.not_null(patch)
+    let parts = parts_of(vm, patch)
+    let tree = try tree_with(mut vm, nbt, Tag.Compound(parts))
+    return try (vm.hooks.data_success)(mut vm, tree)
+}
+
+/// The clock that only goes forward, in thousandths of a second.
+//@ net/minecraft/util/Util.getMillis()J
+pub fn millis(vm: Vm) -> i64 {
+    return vm.now_nanos() / 1000000
+}

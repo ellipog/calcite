@@ -320,3 +320,17 @@ int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* ou
 | `refresh` | `bool` | 是否先像 `/datapack list` 那样重新查找数据包。只有服务器作用域可以这样做，其他作用域返回 `wrong_scope`。已不存在的包随之变为禁用，其余在下次重新加载之前不变。 |
 
 结果： `bytes`. 数据包，一个 NBT compound。
+
+## server_time_zone
+
+服务器所在机器的时区在 tz 数据库中的名称，例如 `Europe/Oslo`。供显示时刻或等待某一时刻的插件使用。时区与 UTC 的差值在一年中会变化，因此请按所需的时间点查询。机器未提供时为 `UTC`。它在服务器启动时读取并记入输入日志，因此 `--replay` 得到相同的名称。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 670 | 1.23 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_server_time_zone(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `str`. 名称，例如 `Europe/Oslo`。

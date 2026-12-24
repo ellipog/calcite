@@ -1,12 +1,12 @@
 module jrt.handles
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, CLASS_CAST_EXCEPTION, CONSTANT_CALL_SITE, ILLEGAL_ACCESS_EXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, LOOKUP, METHOD_HANDLE, METHOD_TYPE, NO_SUCH_FIELD_EXCEPTION, NO_SUCH_METHOD_EXCEPTION, NULL_POINTER_EXCEPTION, OBJECT, OBJECT_ARRAY, UNSUPPORTED_OPERATION_EXCEPTION, VAR_HANDLE, WRONG_METHOD_TYPE_EXCEPTION}
+import jrt.classes.{ABSTRACT_METHOD_ERROR, ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, CLASS_CAST_EXCEPTION, CONSTANT_CALL_SITE, ILLEGAL_ACCESS_EXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, LOOKUP, METHOD_HANDLE, METHOD_TYPE, NO_SUCH_FIELD_EXCEPTION, NO_SUCH_METHOD_EXCEPTION, NULL_POINTER_EXCEPTION, OBJECT, OBJECT_ARRAY, UNSUPPORTED_OPERATION_EXCEPTION, VAR_HANDLE, WRONG_METHOD_TYPE_EXCEPTION}
 import jrt.buffers
 import jrt.dynamic.{ABOUT, A_FUNCTION, HANDLER, new_dynamic}
 import jrt.members.{construct, field_info, fields_called, member_text, method_info, methods_called, own_constructors, read_field, run_member, write_field}
 import jrt.meta.{types_of}
-import jrt.mirrors.{FINAL, IS_ACCESSIBLE, STATIC, box_value, class_object_of, elements, interfaces_of, is_primitive_name, is_reference, kind_in_box, may_use, member_class, member_name, member_type, number_of, slashed, type_name, type_of, unbox}
+import jrt.mirrors.{ABSTRACT, FINAL, IS_ACCESSIBLE, STATIC, box_value, class_object_of, elements, interfaces_of, is_primitive_name, is_reference, kind_in_box, may_use, member_class, member_name, member_type, number_of, slashed, type_name, type_of, unbox}
 import jrt.object.{hash_of, same}
 import jrt.reflect_arrays.{element, new_of_class, put_element}
 import jrt.vm.{Vm}
@@ -54,6 +54,8 @@ const FOLDS: i32 = 21
 const THROWS: i32 = 22
 /// `CALLS`, but the class's own method whatever the object's has.
 pub const CALLS_OWN: i32 = 23
+/// Added to a method's number, that's the call of its class's own code. `emit.calx` has the same.
+pub const OWN_CODE: i32 = 1 << 28
 /// Hands some of the arguments to a handle, and what that gives on in their place.
 const GATHERS: i32 = 24
 /// How long an array is, and a new array.
@@ -449,6 +451,15 @@ fn run_steps(vm: mut Vm, this: Ref, args: List<Ref>, s: mut Steps) -> Ref ! Thro
                 _ = try set_up(mut vm, that_class)
             }
             let given = try fitted(mut vm, rest, takes[takes.len() - rest.len()..].copy())
+            if does == CALLS_OWN and info.code >= 0 {
+                if info.flags & ABSTRACT != 0 {
+                    let message = try member_text(mut vm, target)
+                    fail vm.raise(ABSTRACT_METHOD_ERROR, message)
+                }
+                var its_own = info
+                its_own.code += OWN_CODE
+                return try run_member(mut vm, target, its_own, on, given)
+            }
             return try run_member(mut vm, target, info, on, given)
         },
         MAKES => {
@@ -517,14 +528,15 @@ fn run_steps(vm: mut Vm, this: Ref, args: List<Ref>, s: mut Steps) -> Ref ! Thro
             return try step(mut vm, mut s, extra[0], if count == 0 { [] } else { [result] })
         },
         SPREADS => {
-            var all = args[..args.len() - 1].copy()
-            let array = args[args.len() - 1]
             let count = usize.wrap(vm.peek_i(extra[0], 0))
-            let items = try array_items(mut vm, array)
+            let at = usize.wrap(vm.peek_i(extra[1], 0))
+            let items = try array_items(mut vm, args[at])
             if items.len() != count {
                 fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "array is not of length {count}")
             }
+            var all = args[..at].copy()
             all.extend(items)
+            all.extend(args[at + 1..])
             return try step(mut vm, mut s, target, all)
         },
         COLLECTS | COLLECTS_ANY => {
@@ -856,19 +868,30 @@ pub fn drop_arguments_list(vm: mut Vm, handle: Ref, at: i32, types: Ref) -> Ref 
 
 //@ java/lang/invoke/MethodHandle.asSpreader(Ljava/lang/Class;I)Ljava/lang/invoke/MethodHandle;
 pub fn as_spreader(vm: mut Vm, this: Ref, array: Ref, count: i32) -> Ref ! Thrown {
+    let takes = try takes_of(vm, try vm.get_r(this, HANDLE_TYPE))
+    return try as_spreader_at(mut vm, this, (i32.wrap(takes.len()) - count).max(0), array, count)
+}
+
+//@ java/lang/invoke/MethodHandle.asSpreader(ILjava/lang/Class;I)Ljava/lang/invoke/MethodHandle;
+pub fn as_spreader_at(vm: mut Vm, this: Ref, at: i32, array: Ref, count: i32) -> Ref ! Thrown {
     let of = try vm.get_r(this, HANDLE_TYPE)
     let takes = try takes_of(vm, of)
     if count < 0 or usize.wrap(count) > takes.len() {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "bad spread array length")
     }
-    var left = takes[..takes.len() - usize.wrap(count)].copy()
+    if at < 0 or usize.wrap(at) + usize.wrap(count) > takes.len() {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "bad spread position")
+    }
+    var left = takes[..usize.wrap(at)].copy()
     left.push(array)
+    left.extend(takes[usize.wrap(at) + usize.wrap(count)..])
     let its_inner = vm.peek_r(of, 0)
     let made = try new_type(mut vm, its_inner, left)
     let many = box_value(mut vm, b'I', i64(count))
+    let place = box_value(mut vm, b'I', i64(at))
     // What's in the array only has to fit once it's called.
     let inner = try as_type(mut vm, this, of)
-    return new_handle(mut vm, SPREADS, inner, made, [many])
+    return new_handle(mut vm, SPREADS, inner, made, [many, place])
 }
 
 //@ java/lang/invoke/MethodHandle.asCollector(Ljava/lang/Class;I)Ljava/lang/invoke/MethodHandle;
@@ -1050,6 +1073,9 @@ const PACKAGE_MODE: i32 = 8
 const MODULE_MODE: i32 = 16
 const UNCONDITIONAL_MODE: i32 = 32
 const ORIGINAL_MODE: i32 = 64
+/// The modes of the one that isn't checked at all, and those a plugin sees of it.
+const TRUSTED: i32 = -1
+const ALL_MODES: i32 = 0x7F
 
 fn new_lookup(vm: mut Vm, class: Ref, modes: i32) -> Ref {
     let made = vm.new_object(LOOKUP)
@@ -1065,6 +1091,13 @@ pub fn lookup(vm: mut Vm) -> Ref {
     return new_lookup(mut vm, class, FULL)
 }
 
+/// The one that may use everything, which plugins take past Java's checks with `Unsafe`.
+//@ java/lang/invoke/MethodHandles$Lookup.IMPL_LOOKUP:Ljava/lang/invoke/MethodHandles$Lookup;
+pub fn trusted_lookup(vm: mut Vm) -> Ref {
+    let class = vm.class_object(OBJECT)
+    return new_lookup(mut vm, class, TRUSTED)
+}
+
 //@ java/lang/invoke/MethodHandles.publicLookup()Ljava/lang/invoke/MethodHandles$Lookup;
 pub fn public_lookup(vm: mut Vm) -> Ref {
     let class = vm.class_object(OBJECT)
@@ -1075,7 +1108,7 @@ pub fn public_lookup(vm: mut Vm) -> Ref {
 pub fn private_lookup(vm: mut Vm, class: Ref, from: Ref) -> Ref ! Thrown {
     try vm.not_null(from)
     let name = vm.class_name(try number_of(vm, class))
-    if ["java.", "javax.", "jdk.", "sun."].any(|p| name.starts_with(p)) {
+    if vm.peek_i(from, 0) != TRUSTED and ["java.", "javax.", "jdk.", "sun."].any(|p| name.starts_with(p)) {
         fail vm.raise(ILLEGAL_ACCESS_EXCEPTION, "module java.base does not open {name[..name.find_last(".") ?? 0]} to unnamed module @1b")
     }
     if not try has_all_access(vm, from) {
@@ -1098,6 +1131,9 @@ pub fn lookup_in(vm: mut Vm, this: Ref, class: Ref) -> Ref ! Thrown {
         return this
     }
     var modes = vm.peek_i(this, 0)
+    if modes == TRUSTED {
+        return new_lookup(mut vm, class, FULL)
+    }
     let was = slashed(vm, try number_of(vm, old))
     if modes & UNCONDITIONAL_MODE == 0 {
         modes = modes & ~ORIGINAL_MODE
@@ -1116,7 +1152,7 @@ fn package_of(name: String) -> String {
 
 //@ java/lang/invoke/MethodHandles$Lookup.lookupModes()I
 pub fn lookup_modes(vm: Vm, this: Ref) -> i32 ! Thrown {
-    return try vm.get_i(this, 0)
+    return (try vm.get_i(this, 0)) & ALL_MODES
 }
 
 //@ java/lang/invoke/MethodHandles$Lookup.dropLookupMode(I)Ljava/lang/invoke/MethodHandles$Lookup;
@@ -1158,6 +1194,8 @@ pub fn describe_lookup(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let modes = vm.peek_i(this, 0)
     let how = if modes == 0 {
         "/noaccess"
+    } else if modes == TRUSTED {
+        "/trusted"
     } else if modes == UNCONDITIONAL_MODE {
         "/publicLookup"
     } else if modes & PROTECTED_MODE != 0 {
@@ -1184,7 +1222,7 @@ fn allows(modes: i32, flags: i32) -> bool {
 
 // Whether the class a lookup is from may use a member.
 fn check_lookup(vm: mut Vm, this: Ref, member: Ref, flags: i32) ! Thrown {
-    if vm.peek_i(member, IS_ACCESSIBLE) != 0 {
+    if vm.peek_i(member, IS_ACCESSIBLE) != 0 or (try vm.get_i(this, 0)) == TRUSTED {
         return
     }
     let before = vm.caller
@@ -1241,14 +1279,15 @@ fn constructor_handle(vm: mut Vm, member: Ref) -> Ref ! Thrown {
     return try with_varargs(mut vm, made, member)
 }
 
-fn field_handle(vm: mut Vm, member: Ref, does: i32) -> Ref ! Thrown {
+fn field_handle(vm: mut Vm, this: Ref, member: Ref, does: i32) -> Ref ! Thrown {
     let info = try field_info(mut vm, member)
     let value = class_object_of(mut vm, info.desc)
     let class = try member_class(vm, member)
     let on = vm.class_object(class)
     var takes: List<Ref> = if info.flags & STATIC != 0 { [] } else { [on] }
     if does == WRITES {
-        if info.flags & FINAL != 0 and (info.flags & STATIC != 0 or vm.peek_i(member, IS_ACCESSIBLE) == 0) {
+        let is_open = info.flags & STATIC == 0 and vm.peek_i(member, IS_ACCESSIBLE) != 0
+        if info.flags & FINAL != 0 and not is_open and vm.peek_i(this, 0) != TRUSTED {
             let message = "final field has no write access: {try member_text(mut vm, member)}"
             fail vm.raise(ILLEGAL_ACCESS_EXCEPTION, message)
         }
@@ -1273,7 +1312,7 @@ pub fn unreflect(vm: mut Vm, this: Ref, m: Ref) -> Ref ! Thrown {
 fn check_special(vm: mut Vm, this: Ref, caller: Ref, flags: i32) ! Thrown {
     let from = try vm.get_r(this, 0)
     let class = try number_of(vm, caller)
-    if class != try number_of(vm, from) {
+    if vm.peek_i(this, 0) != TRUSTED and class != try number_of(vm, from) {
         let message = "no private access for invokespecial: {vm.class_name(class)}, from class {vm.class_name(try number_of(vm, from))} (unnamed module @1b)"
         fail vm.raise(ILLEGAL_ACCESS_EXCEPTION, message)
     }
@@ -1289,7 +1328,19 @@ pub fn unreflect_special(vm: mut Vm, this: Ref, m: Ref, caller: Ref) -> Ref ! Th
     let flags = (try method_info(mut vm, m)).flags
     try check_special(mut vm, this, caller, flags)
     try check_lookup(mut vm, this, m, flags)
-    return try method_handle(mut vm, m, caller, CALLS_OWN)
+    // Of a class above it's what `super.name()` runs there: the nearest one's above the caller.
+    var found = m
+    let of = try member_class(vm, m)
+    let from = try number_of(vm, caller)
+    if of != from and not vm.classes[usize.wrap(of)].is_interface and vm.extends(from, of) {
+        let name = try member_name(vm, m)
+        let desc = try member_type(vm, m)
+        let above = vm.classes[usize.wrap(from)].parent
+        if let nearest = try find_method(mut vm, above, name, desc) {
+            found = nearest
+        }
+    }
+    return try method_handle(mut vm, found, caller, CALLS_OWN)
 }
 
 //@ java/lang/invoke/MethodHandles$Lookup.findSpecial(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;
@@ -1316,7 +1367,7 @@ pub fn unreflect_getter(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
     try vm.not_null(f)
     let info = try field_info(mut vm, f)
     try check_lookup(mut vm, this, f, (info).flags)
-    return try field_handle(mut vm, f, READS)
+    return try field_handle(mut vm, this, f, READS)
 }
 
 //@ java/lang/invoke/MethodHandles$Lookup.unreflectSetter(Ljava/lang/reflect/Field;)Ljava/lang/invoke/MethodHandle;
@@ -1324,7 +1375,7 @@ pub fn unreflect_setter(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
     try vm.not_null(f)
     let info = try field_info(mut vm, f)
     try check_lookup(mut vm, this, f, (info).flags)
-    return try field_handle(mut vm, f, WRITES)
+    return try field_handle(mut vm, this, f, WRITES)
 }
 
 // A class with all it extends and its interfaces, itself first.
@@ -1436,7 +1487,7 @@ fn field_access(vm: mut Vm, this: Ref, class: Ref, name: Ref, of: Ref, is_static
         fail vm.raise(ILLEGAL_ACCESS_EXCEPTION, message)
     }
     try check_lookup(mut vm, this, f, flags)
-    return try field_handle(mut vm, f, does)
+    return try field_handle(mut vm, this, f, does)
 }
 
 //@ java/lang/invoke/MethodHandles$Lookup.findGetter(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;

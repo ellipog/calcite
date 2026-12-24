@@ -2,9 +2,12 @@
 /// Wasmtime: what a block's light, signals, biome and climate are, what it would drop for a tool,
 /// and what's done to it as the game does it, a break with its drops, bone meal, a tick and a
 /// block entity's whole data. A call of the server scope reads the data it gave a block entity, also
-/// one it placed in the same call. Then what `world_look`, `world_change`, `feature_look` and `chunk_look`
+/// one it placed in the same call. `block_update` does what setting a block would, for one that was put
+/// there without it, in the same call or later, and such a call sets more than 32,768 blocks. Then what
+/// `world_look`, `world_change`, `feature_look`, `structure_look` and `chunk_look`
 /// say and do of the world: its rules, clock, weather, spawn, border and forced chunks, read back in
-/// the call that changed them and as the game has them after, and a tree that's only looked at. Of a
+/// the call that changed them and as the game has them after, a tree that's only looked at, and a
+/// swamp hut, which stands as it was looked at once a command places it there. Of a
 /// chunk: who sees it, what's in it, its layers, a plugin's ticket for it, one loaded without waiting,
 /// and the outline of a block.
 module test.plugin_block_deeds
@@ -30,7 +33,7 @@ import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server, pa
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
 
 const MASON: str = #"
-import calcite.{AbiError, BlockPos, REGISTRY_BIOME, RegistryEntry, ServerCtx, World}
+import calcite.{AbiError, BlockBox, BlockPos, REGISTRY_BIOME, RegistryEntry, ServerCtx, World}
 import calcite.attrs.{command, plugin}
 import calcite.kit.{Greedy, Phrase, Text}
 import std.bytes.{u32_le, u64_le}
@@ -40,12 +43,16 @@ import std.nbt.{Tag, decode_any, encode_any, parse_snbt}
 pub struct Mason {
     look: Look
     act: Act
+    lay: Lay
+    update: Update
+    many: Many
     chest: Chest
     biome: Biome
     drops: Drops
     piece: Piece
     change: Change
     feature: Feature
+    structure: Structure
     chunk: Chunk
     layer: Layer
     laid: Laid
@@ -106,6 +113,37 @@ fn held(ctx: ServerCtx, w: World, at: BlockPos) -> String ! Text {
     }
 }
 
+// Sets a block that nothing around it hears of, and then has `update_flags` done for it unless they're 0.
+@command("lay")
+pub fn lay(ctx: ServerCtx, x: i32, y: i32, z: i32, flags: i32, update_flags: i32, state: Greedy) -> Text ! Text {
+    let w = try overworld(ctx)
+    let at = BlockPos { x: x, y: y, z: z }
+    let of = match ctx.block_state_resolve(state.text) { ok(n) => n, err(e) => fail code(e) }
+    if let err(e) = ctx.block_set(w, at, of, u32.wrap(flags)) { fail code(e) }
+    if update_flags != 0 { if let err(e) = ctx.block_update(w, at, u32.wrap(update_flags)) { fail code(e) } }
+    return Text.plain("laid.")
+}
+
+@command("update")
+pub fn update(ctx: ServerCtx, x: i32, y: i32, z: i32, flags: i32) -> Text ! Text {
+    if let err(e) = ctx.block_update(try overworld(ctx), BlockPos { x: x, y: y, z: z }, u32.wrap(flags)) { fail code(e) }
+    return Text.plain("updated.")
+}
+
+// Sets that many cubes of 4,096 blocks above each other to glass, all in one call.
+@command("many")
+pub fn many(ctx: ServerCtx, cubes: i32) -> Text ! Text {
+    let w = try overworld(ctx)
+    let of = match ctx.block_state_resolve("minecraft:glass") { ok(n) => n, err(e) => fail code(e) }
+    var states: List<u8> = []
+    for _ in 0..4096 { for k in 0u32..4 { states.push(u8.wrap(of >> (k * 8))) } }
+    for i in 0..cubes {
+        let low = i * 16
+        if let err(e) = ctx.blocks_write(w, BlockBox { min_x: 0, min_y: low, min_z: 0, max_x: 15, max_y: low + 15, max_z: 15 }, states, 18) { fail code(e) }
+    }
+    return Text.plain("set {cubes}.")
+}
+
 // A chest placed and filled in one call.
 @command("chest")
 pub fn chest(ctx: ServerCtx, x: i32, y: i32, z: i32) -> Text ! Text {
@@ -162,14 +200,52 @@ pub fn change(ctx: ServerCtx, how: Phrase, what: Greedy) -> Text ! Text {
 }
 
 @command("feature")
-pub fn feature(ctx: ServerCtx, x: i32, y: i32, z: i32, name: Greedy) -> Text ! Text {
+pub fn feature(ctx: ServerCtx, x: i32, y: i32, z: i32, is_placed: bool, name: Greedy) -> Text ! Text {
     let w = try overworld(ctx)
-    let bytes = match ctx.feature_look(w, BlockPos { x: x, y: y, z: z }, name.text) { ok(b) => b, err(e) => fail code(e) }
+    let bytes = match ctx.feature_look(w, BlockPos { x: x, y: y, z: z }, name.text, is_placed) { ok(b) => b, err(e) => fail code(e) }
+    return Text.plain("{try looked_at(ctx, bytes)}.")
+}
+
+@command("structure")
+pub fn structure(ctx: ServerCtx, x: i32, y: i32, z: i32, cx: i32, cz: i32, name: Greedy) -> Text ! Text {
+    let w = try overworld(ctx)
+    let bytes = match ctx.structure_look(w, BlockPos { x: x, y: y, z: z }, name.text, cx, cz) { ok(b) => b, err(e) => fail code(e) }
+    return Text.plain("{try looked_at(ctx, bytes)}.")
+}
+
+// Whether something would be placed, its box, which entities it has, how many block entities, and every
+// eighth of the blocks that would be there in the end.
+fn looked_at(ctx: ServerCtx, bytes: List<u8>) -> String ! Text {
     var at: usize = 0
     let Tag.Compound(fields) = decode_any(bytes, mut at)! else fail Text.plain("no compound.")
     let Tag.Byte(placed) = fields.find("placed") else fail Text.plain("no placed.")
     let Tag.IntArray(blocks) = fields.find("blocks") else fail Text.plain("no blocks.")
-    return Text.plain("placed {placed} with {if blocks.len() >= 16 and blocks.len() % 4 == 0 { "blocks" } else { "nothing" }}.")
+    let Tag.List(data) = fields.find("data") else fail Text.plain("no data.")
+    let Tag.List(entities) = fields.find("entities") else fail Text.plain("no entities.")
+    var kinds: List<String> = []
+    for one in entities {
+        if let Tag.Compound(all) = one {
+            if let Tag.String(id) = all.find("id") { kinds.push(id.copy()) }
+            for (name, _) in all { if name.starts_with("calcite:") { kinds.push(name.copy()) } }
+        }
+    }
+    var last: LinkedMap<(i32, i32, i32), i32> = LinkedMap()
+    var i: usize = 0
+    while i + 3 < blocks.len() {
+        last.insert((blocks[i], blocks[i + 1], blocks[i + 2]), blocks[i + 3])
+        i += 4
+    }
+    var some_of: List<String> = []
+    var n = 0
+    for ((x, y, z), state) in last {
+        if n % 8 == 0 {
+            let name = match ctx.block_state_name(u32.wrap(state)) { ok(t) => t, err(e) => fail code(e) }
+            some_of.push("{x} {y} {z} {name}")
+        }
+        n += 1
+    }
+    let box = if let t = fields.find("box") { t.to_snbt() } else { "none" }
+    return "placed {placed} with {if last.len() >= 4 { "blocks" } else { "nothing" }} box {box} entities {kinds.join(" ")} data {data.len()} blocks {some_of.join(";")}"
 }
 
 @command("chunk")
@@ -377,6 +453,8 @@ fn exercise(dir: String, runtime: String) {
     _ = said(mut rig, steve, String("mason:act 16 -61 4 \"\{act:'random_tick'\}\""))
     check(holds(mut rig, String("block 16 -61 4 minecraft:farmland[moisture=2]")), String("a random tick didn't dry the farmland"))
 
+    updates(mut rig, steve)
+
     // A block entity's whole data, read back in the call that gave it.
     expect(mut rig, steve, String("mason:chest 2 -60 2"), String("CustomName:\"Box\""))
     let kept = answer(mut rig, "data get block 2 -60 2")
@@ -409,6 +487,71 @@ fn exercise(dir: String, runtime: String) {
     stopped(mut rig)
     if let d = mut rig.server.driver.value { d.host.shutdown() }
     println("{runtime}: blocks looked at, asked for their drops, broken, grown, ticked and given their data, and the world read and changed")
+}
+
+fn block_is(rig: mut Rig, x: i32, y: i32, z: i32, state: str, otherwise: str) {
+    check(holds(mut rig, "block {x} {y} {z} minecraft:{state}"), String(otherwise))
+}
+
+// What setting a block does around it, done after it's set or in the call that sets it. 18 is a block
+// that clients are sent and nothing around hears of.
+fn updates(rig: mut Rig, steve: usize) {
+    // A torch on a stone that goes stays until the shapes around are told, in a call after it or in the same.
+    for (x, update) in [(20, 0), (24, 2)] {
+        rig.console("setblock {x} -60 10 minecraft:stone")
+        rig.console("setblock {x + 1} -60 10 minecraft:wall_torch[facing=east]")
+        _ = said(mut rig, steve, "mason:lay {x} -60 10 18 {update} minecraft:air")
+        block_is(mut rig, x, -60, 10, "air", "a block laid isn't there")
+        if update == 0 {
+            block_is(mut rig, x + 1, -60, 10, "wall_torch", "a torch heard of a block that nothing was told of")
+            _ = said(mut rig, steve, "mason:update {x} -60 10 2")
+        }
+        block_is(mut rig, x + 1, -60, 10, "air", "a torch hangs on nothing")
+    }
+    // A lamp next to a block of redstone, told of it later, in the same call, and by itself.
+    for (x, update) in [(20, 0), (24, 17), (28, -1)] {
+        rig.console("setblock {x + 1} -60 14 minecraft:redstone_lamp")
+        _ = said(mut rig, steve, "mason:lay {x} -60 14 18 {update.max(0)} minecraft:redstone_block")
+        if update < 1 { block_is(mut rig, x + 1, -60, 14, "redstone_lamp[lit=false]", "a lamp heard of a block that nothing was told of") }
+        if update == 0 { _ = said(mut rig, steve, "mason:update {x} -60 14 17") }
+        if update < 0 { _ = said(mut rig, steve, "mason:act {x + 1} -60 14 \"\{act:'neighbor',state:0\}\"") }
+        block_is(mut rig, x + 1, -60, 14, "redstone_lamp[lit=true]", "a lamp next to a block of redstone is dark")
+    }
+    // A lever that goes tells what's around the stone it was on, unless it was put away first and only what's
+    // around itself is told.
+    for (x, update) in [(20, 0), (24, 17)] {
+        rig.console("setblock {x} -60 18 minecraft:stone")
+        rig.console("setblock {x + 1} -60 18 minecraft:redstone_lamp")
+        rig.console("setblock {x} -59 18 minecraft:lever[face=floor,powered=true]")
+        // `setblock` tells only what's around the lever, and the lamp isn't.
+        _ = said(mut rig, steve, "mason:act {x + 1} -60 18 \"\{act:'neighbor',state:0\}\"")
+        rig.tick_n(2)
+        block_is(mut rig, x + 1, -60, 18, "redstone_lamp[lit=true]", "a lamp next to a powered stone is dark")
+        _ = said(mut rig, steve, "mason:lay {x} -59 18 {if update == 0 { 19 } else { 18 }} {update} minecraft:air")
+        rig.tick_n(10)
+        block_is(mut rig, x + 1, -60, 18, if update == 0 { "redstone_lamp[lit=false]" } else { "redstone_lamp[lit=true]" }, "a lamp isn't as a lever that goes leaves it")
+    }
+    // Their light is gone for what's asked of the chunk later.
+    for (x, z) in [(20, 14), (24, 14), (28, 14), (20, 18), (24, 18)] {
+        rig.console("setblock {x} -60 {z} minecraft:air")
+        rig.console("setblock {x + 1} -60 {z} minecraft:air")
+    }
+    rig.console("setblock 24 -59 18 minecraft:air")
+    // Sand that wasn't put there hangs until it is.
+    _ = said(mut rig, steve, String("mason:lay 20 -50 22 530 0 minecraft:sand"))
+    rig.tick_n(10)
+    block_is(mut rig, 20, -50, 22, "sand", "sand that was only laid fell")
+    _ = said(mut rig, steve, String("mason:act 20 -50 22 \"\{act:'place',state:0\}\""))
+    rig.tick_n(10)
+    block_is(mut rig, 20, -50, 22, "air", "sand that was put there hangs")
+    expect(mut rig, steve, String("mason:act 20 -50 22 \"\{act:'place'\}\""), String("did "))
+    expect(mut rig, steve, String("mason:act 20 -50 22 \"\{act:'neighbor',state:-1\}\""), String("refused "))
+    expect(mut rig, steve, String("mason:update 20 400 22 3"), String("refused "))
+
+    // More than a `/fill` can.
+    expect(mut rig, steve, String("mason:many 10"), String("set 10."))
+    block_is(mut rig, 0, 0, 0, "glass", "the first of many blocks isn't there")
+    block_is(mut rig, 15, 159, 15, "glass", "the last of many blocks isn't there")
 }
 
 // What a bell, a pot, a jukebox and a catalyst are for, done with no player and no redstone there.
@@ -521,7 +664,12 @@ fn tuning(rig: mut Rig, steve: usize, waits: bool) {
     expect(mut rig, steve, "mason:seek \{act:'get_poi',{librarian},radius:16,taken:0\}", String("at:[[I;9,-60,9]]"))
     expect(mut rig, steve, "mason:seek \{act:'get_poi',{librarian},radius:4\}", String("found:[]"))
     expect(mut rig, steve, "mason:seek \{act:'get_poi',{librarian},radius:16,taken:1\}", String("found:[]"))
-    // This world has no generator to ask for its biomes: `plugin_world_opens` looks for some.
+    // This world has no generator to look for biomes with, as `plugin_world_opens` does, but it's known what's
+    // everywhere.
+    expect(mut rig, steve, String("mason:seek \{act:'get_biome',natural:'biome',pos:[I;5000,-60,7]\}"), String("found:\"minecraft:plains\""))
+    expect(mut rig, steve, String("mason:seek \{act:'get_biome',natural:'all'\}"), String("found:[\"minecraft:plains\"]"))
+    expect(mut rig, steve, String("mason:seek \{act:'get_biome',natural:'climate',pos:[I;5,-60,7]\}"), String("climate:[I;0,0,0,0,0,0]"))
+    expect(mut rig, steve, String("mason:seek \{act:'get_biome',natural:'biome'\}"), String("refused "))
     expect(mut rig, steve, String("mason:seek \{act:'get_biome',of:['minecraft:plains'],pos:[I;5,-60,7],across:0\}"), String("refused "))
     expect(mut rig, steve, String("mason:seek \{act:'get_structure',of:['minecraft:end_city'],pos:[I;5,-60,7],radius:4\}"), String("sees nothing."))
 }
@@ -534,6 +682,37 @@ fn told(rig: Rig, at: usize, name: str) -> i32 {
         for (id, _) in packets { if names[usize.wrap(id)] == name { n += 1 } }
     }
     return n
+}
+
+// A swamp hut looked at, which then stands as it was told once `place structure` makes it there.
+fn hut(rig: mut Rig, steve: usize, waits: bool) {
+    let line = String("mason:structure 40 -60 40 2 2 minecraft:swamp_hut")
+    if not waits {
+        expect(mut rig, steve, line, "refused {STATUS_UNSUPPORTED}.")
+        return
+    }
+    rig.console(String("difficulty easy"))
+    let seen = said(mut rig, steve, line)
+    for part in ["placed 1 with blocks box [I;", "entities minecraft:witch minecraft:cat data 0 "] { check(seen.contains(part), "the hut: {seen}, not {part}") }
+    let outside = said(mut rig, steve, String("mason:structure 40 -60 40 9 9 minecraft:swamp_hut"))
+    for part in ["placed 1 with nothing box [I;", "entities  data 0 "] { check(outside.contains(part), "a chunk without the hut: {outside}, not {part}") }
+    expect(mut rig, steve, String("mason:structure 40 -60 40 2 2 minecraft:no_such_hut"), String("refused "))
+    expect(mut rig, steve, String("mason:structure 40 -60 40 2000000 2 minecraft:swamp_hut"), String("refused "))
+    check(not holds(mut rig, String("entity @e[type=minecraft:witch]")), String("the witch of a hut that was only looked at is there"))
+    let (_, listed) = seen.split_once(" blocks ") ?? (String(), String())
+    let (_, blocks) = listed.split_once(" blocks ") ?? (String(), String())
+    let (whole, _) = blocks.split_once(".\"") ?? (blocks.copy(), String())
+    let all: List<String> = whole.split(";").map(|t| t.copy())
+    check(all.len() >= 10, "too few blocks of the hut: {seen}")
+    var standing: usize = 0
+    for one in all { if holds(mut rig, "block {one}") { standing += 1 } }
+    check(standing < all.len() / 2, "{standing} of {all.len()} blocks of the hut stand before it's there")
+    rig.console(String("place structure minecraft:swamp_hut 40 -60 40"))
+    rig.tick_n(5)
+    for one in all { check(holds(mut rig, "block {one}"), "the hut hasn't {one}") }
+    check(holds(mut rig, String("entity @e[type=minecraft:witch]")), String("the placed hut has no witch"))
+    rig.console(String("kill @e[type=!minecraft:player]"))
+    rig.tick_n(25)
 }
 
 // The world's own state, as a plugin reads and changes it. One that `waits` can ask the threads
@@ -563,9 +742,12 @@ fn world(rig: mut Rig, steve: usize, waits: bool) {
     check(answer(mut rig, "forceload query").contains("[3, -3]"), String("the chunk isn't forced"))
     expect(mut rig, steve, String("mason:change \"\{act:'force',x:3,z:-3,forced:0b\}\" chunks"), String("forced:[L;]"))
 
-    expect(mut rig, steve, String("mason:feature 30 -60 30 minecraft:oak"), if waits { String("placed 1 with blocks.") } else { "refused {STATUS_UNSUPPORTED}." })
+    expect(mut rig, steve, String("mason:feature 30 -60 30 false minecraft:oak"), if waits { String("placed 1 with blocks ") } else { "refused {STATUS_UNSUPPORTED}." })
+    expect(mut rig, steve, String("mason:feature 30 -60 30 true minecraft:oak_checked"), if waits { String("placed 1 with blocks ") } else { "refused {STATUS_UNSUPPORTED}." })
     check(holds(mut rig, String("block 30 -60 30 minecraft:air")), String("a tree that was only looked at stands"))
-    expect(mut rig, steve, String("mason:feature 30 -60 30 minecraft:no_such_tree"), String("refused "))
+    expect(mut rig, steve, String("mason:feature 30 -60 30 false minecraft:no_such_tree"), String("refused "))
+    expect(mut rig, steve, String("mason:feature 30 -60 30 true minecraft:no_such_tree"), String("refused "))
+    hut(mut rig, steve, waits)
     expect(mut rig, steve, String("mason:chunk 0 0 state"), String("loaded:1b"))
     expect(mut rig, steve, String("mason:chunk 0 0 state"), String("generated:1b"))
     expect(mut rig, steve, String("mason:chunk 0 0 state"), String("ticking:2b"))
@@ -588,6 +770,8 @@ fn world(rig: mut Rig, steve: usize, waits: bool) {
     expect(mut rig, steve, String("mason:chunk 60 60 state"), String("loaded:1b"))
     expect(mut rig, steve, String("mason:chunk 60 60 state"), String("tickets:[\"mason\"]"))
     expect(mut rig, steve, String("mason:change \"\{act:'ticket',x:60,z:60,held:0b\}\" weather"), String("raining:0b"))
+    // Asked from the tick after on, so also while it's packed and written: it's never one to make.
+    if waits { for _ in 0..40 { unloaded(mut rig, steve, waits, 60, 60, "generated:1b") } }
     rig.tick_n(100)
     unloaded(mut rig, steve, waits, 60, 60, "loaded:0b")
     unloaded(mut rig, steve, waits, 60, 60, "generated:1b")

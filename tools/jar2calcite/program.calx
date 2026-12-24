@@ -4,6 +4,7 @@ import tools.jar2calcite.classfile.{ACC_ABSTRACT, ACC_NATIVE, ACC_PRIVATE, ACC_P
 import tools.jar2calcite.ir.{Body, CallKind, Kind, Lambda, kind_of, translate, unsupported}
 import tools.jar2calcite.library.{Bringer, Lib, LibFn, word_parts}
 import tools.jar2calcite.loaders.{Found, Source, World, shown_text}
+import tools.jar2calcite.waiting.{WAITING_EVENTS}
 
 // Finds the part of a plugin that can run, from its main class and the methods the server calls.
 // A method counts once something calls it on a class the plugin makes, so a library packed into
@@ -136,9 +137,14 @@ pub struct Reflected {
     /// What can be called or read by its number, and each one's number.
     pub callables: List<Callable> = []
     pub callable_ids: Map<String, usize> = Map()
+    /// Whether a method can be called as `super.name()` calls one, by `unreflectSpecial` or `findSpecial`. Then each has
+    /// a second number, for its class's own code whatever the object's class has.
+    pub calls_own: bool = false
     /// The interfaces an object made as the plugin runs can have: annotations, and what a `Proxy` or
     /// `LambdaMetafactory` is given.
     pub proxied: SortedMap<i32, bool> = SortedMap()
+    /// Those that Byte Buddy extends as the plugin runs, which are among `proxied` too (D2935).
+    pub extended: SortedMap<i32, bool> = SortedMap()
     /// The classes something may set up without naming them in code.
     pub set_up: SortedMap<i32, bool> = SortedMap()
     /// Classes that aren't here and that Paper has, so looking for one finds it.
@@ -267,6 +273,8 @@ pub struct Program {
     /// Whether each of `virtuals` can wait, and whether anything can that reflection runs by its number.
     pub virtual_waits: List<bool> = []
     pub members_wait: bool = false
+    /// Whether a listener's method can, for an event of `WAITING_EVENTS`.
+    pub handlers_wait: bool = false
     /// Whether the plugin's monitors have to be kept note of, as a thread can wait while it has one.
     pub has_monitors: bool = false
     /// The places that take a monitor and can wait for it: `FUNCTION/BLOCK.STATEMENT`, or `FUNCTION`
@@ -415,9 +423,13 @@ impl Program {
     }
 
     /// Whether the plugin hears of what `b` brings: it listens to one of its classes, or to one above
-    /// them, or calls a method that needs to know of it, or makes objects of a class that does.
+    /// them, or calls a method that needs to know of it, or makes objects of a class that does, or has a function of
+    /// the library's that does, or a command with several permissions where that's what it's for. One that can listen to any class hears of all that any class is for.
     pub fn hears(self, b: Bringer) -> bool {
-        if self.registers_any or b.calls.any(|name| self.calls.contains(name)) {
+        if b.calls.any(|name| self.calls.contains(name)) or b.functions.any(|name| self.uses(name)) or (b.for_choices and self.world.has_choices) {
+            return true
+        }
+        if self.registers_any and (b.functions.is_empty() or not b.classes.is_empty()) {
             return true
         }
         if not b.kinds.is_empty() and self.classes.any(|c| c.made and is_plugins(c.origin) and c.above.any(|a| b.kinds.contains(self.classes[usize.wrap(a)].name))) {
@@ -495,6 +507,11 @@ impl Program {
         if not self.reflected.proxied.is_empty() {
             self.use_by_name("dynamic.answers")
             self.use_by_name("proxies.called")
+        }
+        if not self.reflected.extended.is_empty() {
+            for name in ["class_behind", "answers", "called"] {
+                self.use_by_name("written.{name}")
+            }
         }
         loop {
             // One lambda can lead to the next for as long as a library likes, so they wait here too.
@@ -1741,6 +1758,26 @@ impl Program {
         return none
     }
 
+    /// The value of a constant of Java's that no function answers for. `javac` writes one into the code that uses it, and
+    /// code made in another way asks for the field.
+    pub fn java_value(self, m: Member) -> String? {
+        if self.is_plugin(m.owner) or self.library_static(m) != none {
+            return none
+        }
+        if let v = self.lib.value_of(m.owner, m.name, m.desc) {
+            return some(v)
+        }
+        let id = self.class_ids.get(m.owner) else return none
+        for up in self.classes[usize.wrap(id)].above {
+            if let Library(k) = self.classes[usize.wrap(up)].origin {
+                if let v = self.lib.value_of(self.lib.classes[k].name, m.name, m.desc) {
+                    return some(v)
+                }
+            }
+        }
+        return none
+    }
+
     /// The library's function that reads an object's own field `m`, or the one that sets it.
     pub fn library_field(self, m: Member, sets: bool) -> LibFn? {
         let named = Member { owner: m.owner.copy(), name: if sets { "{m.name}=" } else { m.name.copy() }, desc: m.desc.copy(), on_interface: false }
@@ -1866,6 +1903,8 @@ impl Program {
                         self.need_setup(id)
                         self.make(id)
                     },
+                    // The value is in the code, so the class isn't needed.
+                    GetStatic(m) if self.java_value(m) != none => {},
                     GetStatic(m) => {
                         _ = self.found_class(m.owner)
                         if let class = self.field_class(m) {
@@ -2154,6 +2193,12 @@ impl Program {
         return out
     }
 
+    /// Whether a listener's method for `event` may wait, as it's called on a thread of its own.
+    pub fn can_wait_in(self, event: i32) -> bool {
+        let name = self.classes[usize.wrap(event)].name.copy()
+        return WAITING_EVENTS.any(|w| w == name)
+    }
+
     /// Whether something made as the plugin runs can be a `class`.
     pub fn is_proxied(self, class: i32) -> bool {
         for (i, _) in self.reflected.proxied {
@@ -2192,13 +2237,52 @@ impl Program {
             }
         } else {
             _ = self.need_virtual(owner, name, desc)
+            if self.reflected.calls_own {
+                self.need_own(class, owner, name, desc)
+            }
         }
         return n
+    }
+
+    // Has a method's own code there, for a call that goes to no other.
+    fn need_own(mut self, class: i32, owner: String, name: String, desc: String) {
+        let exact = self.exact(class, owner, name, desc)
+        if is_nothing(exact) {
+            return
+        }
+        let t = self.need_target(exact)
+        if let of = self.method_class(t) {
+            self.need_setup(of)
+        }
+    }
+
+    /// Has every method reflection can call there for `unreflectSpecial` too.
+    pub fn need_own_calls(mut self) {
+        if self.reflected.calls_own {
+            return
+        }
+        self.reflected.calls_own = true
+        for c in self.reflected.callables.copy() {
+            if self.has_own_call(c) {
+                let owner = self.classes[usize.wrap(c.class)].name.copy()
+                self.need_own(c.class, owner, c.name, c.desc)
+            }
+        }
+    }
+
+    /// Whether a call of `c` depends on the object, so its class's own code needs a call of its own.
+    pub fn has_own_call(self, c: Callable) -> bool {
+        return self.reflected.calls_own and c.desc.starts_with("(") and not c.is_static and c.name != "<init>" and not self.is_private(c.class, c.name, c.desc)
     }
 
     /// The number of the call to `owner.name` on any class, if something makes it.
     pub fn virtual_number(self, owner: String, name: String, desc: String) -> usize? {
         return self.virtual_ids.get("{owner}.{name}{desc}")
+    }
+
+    /// The names and types of the methods that something calls as those of `owner`, whatever class the object has.
+    pub fn calls_as(self, owner: String) -> List<(String, String)> {
+        return self.virtuals.filter(|v| v.owner == owner and not (v.is_exact or v.is_field or v.asks)).map(|v| (v.name.copy(), v.desc.copy()))
     }
 
     /// The number of `java.lang.Object`.
@@ -2255,6 +2339,24 @@ impl Program {
                         out.push(id)
                     }
                 }
+            }
+        }
+        return out
+    }
+
+    /// The class a class is in, with none around it, and all that are inside it. The library's say it by name.
+    pub fn nest_classes(self, class: i32) -> List<i32> {
+        var name = self.classes[usize.wrap(class)].name.copy()
+        while let outer = name.find_last("$") {
+            if self.class_ids.get(name[..outer].copy()) == none {
+                break
+            }
+            name = name[..outer].copy()
+        }
+        var out: List<i32> = []
+        for (i, c) in self.classes.enumerate() {
+            if c.name == name or c.name.starts_with("{name}$") {
+                out.push(i32.wrap(i))
             }
         }
         return out

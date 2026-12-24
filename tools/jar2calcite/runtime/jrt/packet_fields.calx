@@ -1,0 +1,268 @@
+module jrt.packet_fields
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{FIRST_PLUGIN_CLASS, OBJECT_ARRAY, RECORD, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.data.{Data}
+import jrt.meta.{ClassInfoNotes, FieldInfo, HAS_FIELDS}
+import jrt.minecraft_packets.{Body, Reader, body_in}
+import jrt.mirrors.{box_value, slashed, unbox}
+import jrt.outside.{Uuid}
+import jrt.players.{uuid_of}
+import jrt.vm.{Vm}
+import jrt.worlds.{new_uuid}
+
+// What's in a packet as its class has it: ProtocolLib reads and sets a packet's fields by reflection, by
+// their order among those of one type. A packet here is its bytes until one of its fields is asked for,
+// and it's written again from its fields once one was set.
+//
+// Below are the packets that plugins using ProtocolLib take apart. `src/test/plugin_java_packet_fields.calx`
+// holds each against the server's own codecs, so one whose fields move with a new version is found there. The
+// fields of any other packet are left out, and asking for them says so.
+
+/// Where the packets' classes are.
+const PACKAGE: str = "net/minecraft/network/protocol/"
+
+// Each one's class, whether that's a record, the fields it has itself in their order, and what goes over the
+// network, each field with how it's written. A field with `true` or `false` isn't sent: it's that in every
+// one of the class. Several with a `+` between are bits, the lowest first, and `_` is one that's nobody's.
+const PACKETS: [(str, bool, str, str); 25] = [
+    ("game/ClientboundContainerSetContentPacket", true, "containerId:I stateId:I items:Ljava/util/List<Lnet/minecraft/world/item/ItemStack;>; carriedItem:Lnet/minecraft/world/item/ItemStack;", "containerId:varint stateId:varint items:items carriedItem:item"),
+    ("game/ClientboundContainerSetSlotPacket", false, "containerId:I stateId:I slot:I itemStack:Lnet/minecraft/world/item/ItemStack;", "containerId:varint stateId:varint slot:short itemStack:item"),
+    ("game/ClientboundMerchantOffersPacket", false, "containerId:I offers:Lnet/minecraft/world/item/trading/MerchantOffers; villagerLevel:I villagerXp:I showProgress:Z canRestock:Z", "containerId:varint offers:offers villagerLevel:varint villagerXp:varint showProgress:bool canRestock:bool"),
+    ("game/ClientboundAddEntityPacket", false, "id:I uuid:Ljava/util/UUID; type:Lnet/minecraft/world/entity/EntityType<*>; x:D y:D z:D movement:Lnet/minecraft/world/phys/Vec3; xRot:B yRot:B yHeadRot:B data:I", "id:varint uuid:uuid type:entity_type x:double y:double z:double movement:motion xRot:byte yRot:byte yHeadRot:byte data:varint"),
+    ("game/ClientboundMoveEntityPacket", false, "entityId:I delta:Lnet/minecraft/network/protocol/game/VecDelta; yRot:B xRot:B onGround:Z hasRot:Z hasPos:Z", ""),
+    ("game/ClientboundMoveEntityPacket$Pos", false, "", "entityId:varint onGround+delta:steps yRot:0 xRot:0 hasRot:false hasPos:true"),
+    ("game/ClientboundMoveEntityPacket$PosRot", false, "", "entityId:varint onGround+delta:steps yRot:byte xRot:byte hasRot:true hasPos:true"),
+    ("game/ClientboundMoveEntityPacket$Rot", false, "", "entityId:varint onGround:bool yRot:byte xRot:byte delta:no_steps hasRot:true hasPos:false"),
+    ("game/ClientboundTeleportEntityPacket", true, "id:I change:Lnet/minecraft/world/entity/PositionMoveRotation; relatives:Ljava/util/Set<Lnet/minecraft/world/entity/Relative;>; onGround:Z", "id:varint change:change relatives:relatives onGround:bool"),
+    ("game/ClientboundSetEntityDataPacket", true, "id:I packedItems:Ljava/util/List<Lnet/minecraft/network/syncher/SynchedEntityData$DataValue<*>;>;", "id:varint packedItems:data"),
+    ("game/ClientboundPlayerAbilitiesPacket", false, "invulnerable:Z isFlying:Z canFly:Z instabuild:Z flyingSpeed:F walkingSpeed:F", "invulnerable+isFlying+canFly+instabuild:bits flyingSpeed:float walkingSpeed:float"),
+    ("game/ClientboundSystemChatPacket", true, "content:Lnet/minecraft/network/chat/Component; overlay:Z", "content:component overlay:bool"),
+    ("common/ServerboundClientInformationPacket", true, "information:Lnet/minecraft/server/level/ClientInformation;", "information:information"),
+    ("common/ServerboundKeepAlivePacket", false, "id:J", "id:long"),
+    ("game/ServerboundCommandSuggestionPacket", true, "id:I command:Ljava/lang/String;", "id:varint command:text"),
+    ("game/ServerboundTeleportToEntityPacket", false, "uuid:Ljava/util/UUID;", "uuid:uuid"),
+    ("game/ServerboundSetCreativeModeSlotPacket", true, "slotNum:S itemStack:Lnet/minecraft/world/item/ItemStack;", "slotNum:short itemStack:sized_item"),
+    ("game/ServerboundMovePlayerPacket", false, "x:D y:D z:D yRot:F xRot:F onGround:Z horizontalCollision:Z hasPos:Z hasRot:Z", ""),
+    ("game/ServerboundMovePlayerPacket$Pos", false, "", "x:double y:double z:double onGround+horizontalCollision:bits yRot:0 xRot:0 hasPos:true hasRot:false"),
+    ("game/ServerboundMovePlayerPacket$PosRot", false, "", "x:double y:double z:double yRot:float xRot:float onGround+horizontalCollision:bits hasPos:true hasRot:true"),
+    ("game/ServerboundMovePlayerPacket$Rot", false, "", "yRot:float xRot:float onGround+horizontalCollision:bits x:0 y:0 z:0 hasPos:false hasRot:true"),
+    ("game/ServerboundMovePlayerPacket$StatusOnly", false, "", "onGround+horizontalCollision:bits x:0 y:0 z:0 yRot:0 xRot:0 hasPos:false hasRot:false"),
+    ("game/ServerboundPlayerAbilitiesPacket", false, "isFlying:Z", "_+isFlying:bits"),
+    ("game/ServerboundPlayerActionPacket", false, "pos:Lnet/minecraft/core/BlockPos; direction:Lnet/minecraft/core/Direction; action:Lnet/minecraft/network/protocol/game/ServerboundPlayerActionPacket$Action; sequence:I", "action:action pos:pos direction:direction sequence:varint"),
+    ("game/ServerboundSetCarriedItemPacket", false, "slot:I", "slot:short"),
+]
+
+/// The numbers a field's reader and what sets it go by, past any the converter gives: `EACH` for each packet
+/// above, two for each of its fields.
+const CALLS: i32 = 0xF00000
+const EACH: i32 = 64
+
+/// Where a packet's object has the values of its fields, all in their boxes, once one was asked for.
+const VALUES: usize = 0
+
+const PRIVATE_FINAL: i32 = 0x12
+
+fn row_of(name: String) -> usize? {
+    return PACKETS.position(|p| p.0 == name)
+}
+
+// The fields a packet has, which for one of several of its kind are those of the class it extends.
+fn fields_of(row: usize) -> List<(String, String)> {
+    let (name, _, own_ones, _) = PACKETS[row]
+    var all = own_ones
+    if let dollar = name.find("$") {
+        all = PACKETS[row_of(name[..dollar])!].2
+    }
+    return all.split_whitespace().map(|word| {
+        let (field, desc) = word.split_once(":")!
+        (field.copy(), desc.copy())
+    })
+}
+
+// A type without what's between `<` and `>`.
+fn erased(desc: String) -> String {
+    var out = String()
+    var depth = 0
+    for c in desc.runes() {
+        if c == '<' {
+            depth += 1
+        } else if c == '>' {
+            depth -= 1
+        } else if depth == 0 {
+            out.push(c)
+        }
+    }
+    return out
+}
+
+/// Gives a packet's class, called `name` without the package, its fields for reflection, if they're known here.
+/// Says whether `write_fields` is what writes one of the class from now on.
+pub fn dress(vm: mut Vm, class: i32, name: String) -> bool {
+    let row = row_of(name) else return false
+    let at = usize.wrap(class)
+    // Those the library has classes of its own for keep theirs. One that has a place for its values was here before.
+    if class < FIRST_PLUGIN_CLASS or vm.classes[at].refs != 0 {
+        return false
+    }
+    let (_, is_record, own_ones, wire) = PACKETS[row]
+    vm.classes[at].refs = 1
+    if is_record {
+        vm.classes[at].parent = RECORD
+        vm.put_above(at, usize.wrap(RECORD))
+    }
+    var notes = ClassInfoNotes { kept: HAS_FIELDS }
+    if let dollar = name.find("$") {
+        notes.outer = vm.class_named("{PACKAGE}{name[..dollar]}")
+        notes.kind = "m"
+        notes.flags = 9
+    }
+    if own_ones != "" {
+        for (n, (field, desc)) in fields_of(row).enumerate() {
+            let call = CALLS + i32.wrap(row) * EACH + i32.wrap(n) * 2
+            notes.fields.push(FieldInfo { flags: PRIVATE_FINAL, at: -1 - call, name: field.copy(), desc: erased(desc), signature: if desc.contains("<") { desc.copy() } else { String() }, annotations: "", setter: "{call + 1}" })
+        }
+    }
+    vm.meta.write(class, notes)
+    if vm.plain_member == none {
+        vm.plain_member = some(vm.call_member)
+        vm.call_member = call_field
+    }
+    return wire != ""
+}
+
+// `Vm.call_member` once packets have fields: reads or sets one of theirs, and leaves the rest to the plugin's own.
+fn call_field(vm: mut Vm, n: i32, on: Ref, refs: List<Ref>, numbers: List<i64>) -> Ref ! Thrown {
+    if n < CALLS {
+        let call = vm.plain_member!
+        return try call(mut vm, n, on, refs, numbers)
+    }
+    let values = try values_of(mut vm, on)
+    let at = (n - CALLS) % EACH / 2
+    if n % 2 == 0 {
+        return try vm.load_r(values, at)
+    }
+    let desc = fields_of(usize.wrap((n - CALLS) / EACH))[usize.wrap(at)].1.copy()
+    let value = if refs.is_empty() { box_value(mut vm, desc.byte_at(0), numbers[0]) } else { refs[0] }
+    try vm.store_r(values, at, value)
+    // What it was as bytes is over.
+    vm.set_data(on, Data.Nothing)
+    return NULL
+}
+
+// What fails where a field holds what nothing here makes an object of.
+fn unknown(vm: mut Vm, packet: Ref, field: String) -> Thrown {
+    let name = vm.class_name(vm.class_at(packet))
+    return vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "the fields of a {name} can't be read or set, since the converter has no object for its {field}")
+}
+
+fn values_of(vm: mut Vm, packet: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(packet, VALUES)
+    if had != NULL {
+        return had
+    }
+    let class = vm.class_at(packet)
+    let row = row_of(slashed(vm, class)[PACKAGE.len()..])!
+    let fields = fields_of(row)
+    let body = try body_in(vm, packet)
+    var out: List<Ref> = []
+    for (_, desc) in fields {
+        out.push(if desc.len() == 1 { box_value(mut vm, desc.byte_at(0), 0) } else { NULL })
+    }
+    // One made without its constructor has nothing in it yet.
+    if not body.is_empty() {
+        var r = Reader { bytes: body }
+        for word in PACKETS[row].3.split_whitespace() {
+            let (names, how) = word.split_once(":")!
+            if how == "bits" {
+                let bits = i64(r.byte())
+                for (n, name) in names.split("+").enumerate() {
+                    if let at = fields.position(|f| f.0 == name) {
+                        out[at] = box_value(mut vm, b'Z', (bits >> u32.wrap(n)) & 1)
+                    }
+                }
+                continue
+            }
+            let at = fields.position(|f| f.0 == names) else fail unknown(mut vm, packet, names.copy())
+            let value = read_value(mut vm, mut r, how.copy(), fields[at].1.byte_at(0)) else fail unknown(mut vm, packet, names.copy())
+            out[at] = value
+        }
+        if r.is_over or r.at != r.bytes.len() {
+            let name = vm.class_name(class)
+            fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "a {name} here has something else in it than the converter knows")
+        }
+    }
+    let made = vm.new_array_of(OBJECT_ARRAY, out)
+    vm.put_r(packet, VALUES, made)
+    return made
+}
+
+// A field's value as `how` writes it, in its box if it's a number, or none for what has no object here.
+fn read_value(vm: mut Vm, r: mut Reader, how: String, kind: u8) -> Ref? {
+    let number = match how {
+        "varint" => i64(r.varint()),
+        "byte" => i64(i8.wrap(r.byte())),
+        "short" => {
+            let high = i32(i8.wrap(r.byte()))
+            i64(high << 8 | i32(r.byte()))
+        },
+        "long" | "double" => i64.wrap(r.long()),
+        "float" => i64(r.float().to_bits()),
+        "bool" => if r.byte() != 0 { 1 } else { 0 },
+        "0" | "false" => 0,
+        "true" => 1,
+        "text" => return some(vm.new_text(r.text())),
+        "uuid" => {
+            let high = i64.wrap(r.long())
+            return some(new_uuid(mut vm, Uuid { most: high, least: i64.wrap(r.long()) }))
+        },
+        _ => return none,
+    }
+    return some(box_value(mut vm, kind, number))
+}
+
+/// Writes a packet whose fields were set.
+pub fn write_fields(vm: mut Vm, packet: Ref) ! Thrown {
+    if let Bytes(_) = vm.objects[packet.page()].value[packet.slot()].data {
+        return
+    }
+    let values = try values_of(mut vm, packet)
+    let row = row_of(slashed(vm, vm.class_at(packet))[PACKAGE.len()..])!
+    let fields = fields_of(row)
+    var out = Body {}
+    for word in PACKETS[row].3.split_whitespace() {
+        let (names, how) = word.split_once(":")!
+        if how == "bits" {
+            var bits: i32 = 0
+            for (n, name) in names.split("+").enumerate() {
+                if let at = fields.position(|f| f.0 == name) {
+                    if (unbox(vm, try vm.load_r(values, i32.wrap(at)), b'Z') ?? 0) != 0 {
+                        bits |= 1 << u32.wrap(n)
+                    }
+                }
+            }
+            out.byte(bits)
+            continue
+        }
+        let at = fields.position(|f| f.0 == names) else fail unknown(mut vm, packet, names.copy())
+        let value = try vm.load_r(values, i32.wrap(at))
+        let number = unbox(vm, value, fields[at].1.byte_at(0)) ?? 0
+        match how {
+            "varint" => out.varint(i32.wrap(number)),
+            "byte" => out.byte(i32.wrap(number)),
+            "short" => out.short(i32.wrap(number)),
+            "long" | "double" => out.long(u64.wrap(number)),
+            "float" => out.int(i32.wrap(number)),
+            "bool" => out.boolean(number != 0),
+            "0" | "false" | "true" => {},
+            "text" => out.text(try vm.text(value)),
+            "uuid" => {
+                let id = try uuid_of(vm, value)
+                out.long(u64.wrap(id.most))
+                out.long(u64.wrap(id.least))
+            },
+            _ => fail unknown(mut vm, packet, names.copy()),
+        }
+    }
+    vm.set_data(packet, Data.Bytes(out.whole()))
+}

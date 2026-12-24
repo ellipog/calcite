@@ -4,7 +4,7 @@ import tools.jar2calcite.classfile.{Member}
 import tools.jar2calcite.ir.{CallKind, Kind, Op, Stmt, Val}
 import tools.jar2calcite.library.{LibFn}
 import tools.jar2calcite.program.{Program, Target, is_polymorphic, runs_polymorphic}
-import tools.jar2calcite.waiting.{MEMBERS}
+import tools.jar2calcite.waiting.{HANDLERS, MEMBERS}
 
 // Finds which of the plugin's methods can wait, once the whole program is known, and whether the
 // plugin needs its monitors. `THREADS.md` says what for.
@@ -33,7 +33,8 @@ struct Entry {
 }
 
 struct Finder {
-    /// What calls each thing. Functions come first, then lambdas, then virtual calls, then reflection's.
+    /// What calls each thing. Functions come first, then lambdas, then virtual calls, then reflection's, and
+    /// then the listeners' methods that can wait.
     callers: List<List<i32>>
     can: List<bool>
     /// What each thing waits for once it's told: those that have been, to go on from.
@@ -43,6 +44,7 @@ struct Finder {
     lambdas_at: i32
     virtuals_at: i32
     members_at: i32
+    handlers_at: i32
     /// Whether every method the library calls back counts, and not only those it can wait in.
     any_hook: bool = false
     /// The hooks each of the library's functions leads to, once it has been looked up.
@@ -100,6 +102,9 @@ impl Finder {
         if field == MEMBERS {
             return some(self.members_at)
         }
+        if field == HANDLERS {
+            return some(self.handlers_at)
+        }
         let at = p.lib.hooks.position(|k| k.field == field) else return none
         return some(self.virtuals_at + i32.wrap(at))
     }
@@ -148,8 +153,8 @@ fn new_finder(p: Program, bounds: Set<i32>, any_hook: bool) -> Finder {
     let functions = p.functions.len()
     let lambdas = p.lambdas.len()
     let virtuals = p.virtuals.len()
-    var f = Finder { callers: [], can: [], bounds: bounds.copy(), lambdas_at: i32.wrap(functions), virtuals_at: i32.wrap(functions + lambdas), members_at: i32.wrap(functions + lambdas + virtuals), any_hook: any_hook }
-    for _ in 0..functions + lambdas + virtuals + 1 {
+    var f = Finder { callers: [], can: [], bounds: bounds.copy(), lambdas_at: i32.wrap(functions), virtuals_at: i32.wrap(functions + lambdas), members_at: i32.wrap(functions + lambdas + virtuals), handlers_at: i32.wrap(functions + lambdas + virtuals + 1), any_hook: any_hook }
+    for _ in 0..functions + lambdas + virtuals + 2 {
         f.callers.push([])
         f.can.push(false)
     }
@@ -192,6 +197,7 @@ pub fn find_pausable(p: mut Program) {
     }
     p.virtual_waits = f.can[functions + lambdas..usize.wrap(f.members_at)]
     p.members_wait = f.can[usize.wrap(f.members_at)]
+    p.handlers_wait = f.can[usize.wrap(f.handlers_at)]
 }
 
 /// How many calls that can wait a method may have and still be able to stop at each. Each begins a block of
@@ -247,6 +253,15 @@ fn add_calls(p: Program, f: mut Finder) {
         f.calls_target(p, caller, other)
         if can_be_dynamic(p, v) {
             f.calls_by_name(p, caller, ANSWERS_DYNAMIC)
+            if not p.reflected.extended.is_empty() {
+                f.calls_by_name(p, caller, ANSWERS_WRITTEN)
+            }
+        }
+    }
+    let handlers = f.handlers_at
+    for h in p.handlers {
+        if p.can_wait_in(h.event) {
+            f.calls(handlers, i32.wrap(h.function))
         }
     }
     let members = f.members_at
@@ -261,11 +276,16 @@ fn add_calls(p: Program, f: mut Finder) {
             let first = f.virtuals_at
             f.calls(members, first + i32.wrap(v))
         }
+        if p.has_own_call(c) {
+            f.calls_target(p, members, p.exact_target(owner, c.name, c.desc))
+        }
     }
 }
 
 /// The library's function that a call on an object goes to whose class is made as the plugin runs.
 pub const ANSWERS_DYNAMIC: str = "proxies.called"
+/// The same where it can be of a class that Byte Buddy made as well.
+pub const ANSWERS_WRITTEN: str = "written.called"
 
 /// Whether what's behind the call `v` can be a proxy, an annotation or the like.
 pub fn can_be_dynamic(p: Program, v: usize) -> bool {
@@ -386,7 +406,7 @@ pub fn target_waits(p: Program, t: Target) -> bool {
 pub fn name_waits(p: Program, name: String) -> bool {
     let k = p.lib.waits_by_name.get(name) else return false
     let waits = p.lib.waits[usize.wrap(k)].copy()
-    if waits.itself or (p.members_wait and waits.hooks.contains(MEMBERS)) {
+    if waits.itself or (p.members_wait and waits.hooks.contains(MEMBERS)) or (p.handlers_wait and waits.hooks.contains(HANDLERS)) {
         return true
     }
     return waits.hooks.any(|h| if let at = p.lib.hooks.position(|x| x.field == h) { at < p.virtual_waits.len() and p.virtual_waits[at] } else { false })

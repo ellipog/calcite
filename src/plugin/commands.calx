@@ -78,6 +78,8 @@ pub struct CommandSpec {
     pub live: bool = false
     /// Whether it takes its name from a command of vanilla's.
     pub replace: bool = false
+    /// Whether it takes its name from a command of Calcite's own.
+    pub replace_calcite: bool = false
     /// Whether command blocks and minecarts with one run it too (D2902).
     pub blocks: bool = false
     /// What goes before its name, `shop` in `/shop:balance`, or empty for the plugin's ID.
@@ -438,6 +440,7 @@ impl CommandSpec {
             _ => fail String("its permission isn't a string"),
         }
         let replace = if let given = tag_at(m, "replace") { try flag_of(given, "replace") } else { false }
+        let replace_calcite = if let given = tag_at(m, "replace_calcite") { try flag_of(given, "replace_calcite") } else { false }
         let blocks = if let given = tag_at(m, "blocks") { try flag_of(given, "blocks") } else { false }
         if blocks and scope != "global" {
             fail String("command blocks can only run one whose scope is `global`")
@@ -447,7 +450,7 @@ impl CommandSpec {
             none => String(),
             _ => fail String("its namespace isn't a string"),
         }
-        return CommandSpec { path: path, args: args, optional_from: optional_from, permission: permission, global: scope != "region", live: scope == "live", replace: replace, blocks: blocks, namespace: namespace }
+        return CommandSpec { path: path, args: args, optional_from: optional_from, permission: permission, global: scope != "region", live: scope == "live", replace: replace, replace_calcite: replace_calcite, blocks: blocks, namespace: namespace }
     }
 
     // Brigadier keys children by name, regardless of kind. Only the first argument can
@@ -501,8 +504,8 @@ impl CommandRegistry {
             ok(v) => v,
             err(e) => return (STATUS_BAD_LAYOUT, some(e)),
         }
-        if s.replace and not may_replace {
-            return (STATUS_MISSING_CAPABILITY, some("/{s.path.join(" ")} takes whole_world to replace vanilla's"))
+        if (s.replace or s.replace_calcite) and not may_replace {
+            return (STATUS_MISSING_CAPABILITY, some("/{s.path.join(" ")} takes whole_world to replace {if s.replace { "vanilla's" } else { "Calcite's" }}"))
         }
         if s.namespace.is_empty() {
             s.namespace = plugin.copy()
@@ -614,6 +617,7 @@ impl CommandRegistry {
         // Whose each bare name is: the plugin and the namespace.
         var bare_owners = Map<String, (String, String)>()
         var replaced = Map<usize, usize>()
+        var calcites = List<(String, String)>()
         var requirements = Map<String, List<String>>()
         let ask = ask_server()
         for at in order {
@@ -627,10 +631,12 @@ impl CommandRegistry {
                     names.push(bare.copy())
                 }
             } else if let theirs = taken {
-                // Vanilla's alone, never one of Calcite's own.
-                if c.spec.replace and theirs < NODES {
+                // Calcite's own come after vanilla's.
+                let is_calcites = theirs >= NODES
+                if if is_calcites { c.spec.replace_calcite } else { c.spec.replace } {
                     var moved = t.nodes[theirs].copy()
-                    moved.name = "minecraft:{bare}"
+                    moved.name = "{if is_calcites { "calcite" } else { "minecraft" }}:{bare}"
+                    if is_calcites { calcites.push((bare.copy(), c.spec.namespace.copy())) }
                     // Only a projected tree has it, in the other's place.
                     replaced.insert(theirs, t.add(0, moved))
                     _ = t.nodes[0].children.pop()
@@ -693,7 +699,7 @@ impl CommandRegistry {
                 }
             }
         }
-        return Merged { tree: t, runs: runs, labels: labels, first_plugin: first_plugin, commands: self.commands.copy(), requirements: requirements, replaced: replaced, shortcuts: shortcuts }
+        return Merged { tree: t, runs: runs, labels: labels, first_plugin: first_plugin, commands: self.commands.copy(), requirements: requirements, replaced: replaced, shortcuts: shortcuts, calcites: calcites }
     }
 }
 
@@ -725,8 +731,8 @@ pub enum Source {
     Console
     /// An RCON client.
     Rcon
-    /// A command block, by its world's handle and its place.
-    Block(u64, (i32, i32, i32))
+    /// A command block, by its world's handle, its place and the name it goes by.
+    Block(u64, (i32, i32, i32), String)
     /// A minecart with a command block, by its world's handle and its own.
     Cart(u64, u64)
 }
@@ -734,7 +740,7 @@ pub enum Source {
 fn permitted(sender: Source, spec: CommandSpec, suggestion: bool) -> bool {
     return match sender {
         Source.Player(_, allowed) => spec.permission.is_empty() or allowed.contains(spec.permission),
-        Source.Block(_, _) | Source.Cart(_, _) => spec.global and spec.blocks,
+        Source.Block(_, _, _) | Source.Cart(_, _) => spec.global and spec.blocks,
         _ => suggestion or spec.global,
     }
 }
@@ -783,14 +789,34 @@ pub struct Merged {
     labels: Map<usize, String>
     first_plugin: usize
     commands: List<Registered>
-    // Vanilla's commands whose names plugins' took, and what takes the place of each for a sender who
-    // has plugins' commands: its copy as `minecraft:<name>`.
+    // Vanilla's and Calcite's commands whose names plugins' took, and what takes the place of each for a
+    // sender who has plugins' commands: its copy as `minecraft:<name>` or `calcite:<name>`.
     replaced: Map<usize, usize>
+    /// Those of Calcite's by name, each with what goes before the name of the one that took it.
+    pub calcites: List<(String, String)>
     // Vanilla's shortcuts to those, such as `/w` to `/msg`, and the copy each leads to then.
     shortcuts: List<(usize, usize)>
 }
 
+// What goes before the name of one of Calcite's own commands.
+const OWN: str = "calcite:"
+
+/// `line` as it's read against `tree`, whose plugins' commands start at the node `first_plugin`, if it has any: `/calcite:health` is
+/// Calcite's own `/health` whether or not a plugin took that name.
+pub fn own_line(tree: Tree, line: String, first_plugin: usize?) -> String {
+    if not line.starts_with(OWN) { return line.copy() }
+    let word = line[..line.find(" ") ?? line.len()].copy()
+    if literal_child(tree, 0, word) != none { return line.copy() }
+    let named = literal_child(tree, 0, word[OWN.len()..].copy()) else return line.copy()
+    return if named >= NODES and named < (first_plugin ?? tree.nodes.len()) { line[OWN.len()..].copy() } else { line.copy() }
+}
+
 impl Merged {
+    /// The first node that's a plugin's.
+    pub fn first(self) -> usize {
+        return self.first_plugin
+    }
+
     // Only the execution tree needs these names. Keep vanilla's filtered lists
     // (notably recipes), and share one binding across aliases and commands.
     pub fn bind_resources(self, r: Registries, t: mut Tree) {
@@ -841,9 +867,17 @@ impl Merged {
     /// a function (D2902).
     pub fn project(self, t: mut Tree, allowed: Set<String>, console: bool = false, blocks: bool = false) {
         if blocks {
-            var taken = List<String>()
-            for (at, _) in self.replaced { taken.push(self.tree.nodes[at].name.copy()) }
-            t.nodes[0].children.retain(|child| child < self.first_plugin or not taken.contains(self.tree.nodes[child].name))
+            // A name a plugin took is the plugin's for a command block too, where it lets those run it, and
+            // the game's otherwise (D2906).
+            var kept = List<String>()
+            for (at, moved) in self.replaced {
+                let name = self.tree.nodes[at].name.copy()
+                if t.nodes[0].children.any(|child| child >= self.first_plugin and self.tree.nodes[child].name == name and self.lets_blocks(child)) {
+                    for i in 0..t.nodes[0].children.len() { if t.nodes[0].children[i] == at { t.nodes[0].children[i] = moved } }
+                    for (i, to) in self.shortcuts { if to == moved { t.nodes[i].redirect = some(to) } }
+                } else { kept.push(name) }
+            }
+            t.nodes[0].children.retain(|child| child < self.first_plugin or not kept.contains(self.tree.nodes[child].name))
         } else if not self.replaced.is_empty() {
             for i in 0..t.nodes[0].children.len() {
                 if let moved = self.replaced.get(t.nodes[0].children[i]) { t.nodes[0].children[i] = moved }
@@ -873,6 +907,12 @@ impl Merged {
                 denied.insert(i)
             }
         }
+    }
+
+    // Whether command blocks may run something at the node `at` or below it.
+    fn lets_blocks(self, at: usize) -> bool {
+        if let run = self.runs.find(at) { if self.commands[run].spec.blocks { return true } }
+        return self.tree.nodes[at].children.any(|child| child > at and self.lets_blocks(child))
     }
 
     /// The permission nodes plugins' commands need, so the host can find which a player has.
@@ -1054,7 +1094,8 @@ fn put_sender(m: mut LinkedMap<String, Tag>, sender: Source) -> u64? {
         },
         Source.Console => m.insert(String("sender"), Tag.String(String("console"))),
         Source.Rcon => m.insert(String("sender"), Tag.String(String("rcon"))),
-        Source.Block(world, (x, y, z)) => {
+        Source.Block(world, (x, y, z), name) => {
+            m.insert(String("name"), Tag.String(name.copy()))
             m.insert(String("sender"), Tag.String(String("block")))
             m.insert(String("world"), Tag.Long(i64.wrap(world)))
             m.insert(String("pos"), Tag.IntArray([x, y, z]))

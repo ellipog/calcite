@@ -67,6 +67,9 @@ fn main() {
     own_synchronizers(mut vm)
     handing_over(mut vm)
     waiting_in_pools(mut vm)
+    beginning(mut vm)
+    asking_a_pool(mut vm)
+    shutting_down(mut vm)
     stamps(mut vm)
     timing(mut vm)
     more_atomics(mut vm)
@@ -251,7 +254,24 @@ fn callable(vm: mut Vm, o: Ref) -> Ref ! Thrown {
         note(mut vm, "still has {has}")
         return NULL
     }
+    if name.starts_with("asks") {
+        try asks(mut vm, o, about, if name == "asks 3 times" { 3 } else { i64.MAX })
+        note(mut vm, name)
+        return NULL
+    }
+    if name == "how" {
+        let flag = try threads.thread_is_interrupted(vm, threads.current_thread(mut vm))
+        note(mut vm, "interrupted: {flag}")
+        return NULL
+    }
     note(mut vm, name)
+    if name == "starts" {
+        _ = begin(mut vm, "new", about)
+        note(mut vm, "goes on")
+    }
+    if name == "comes again" {
+        try pools.execute(mut vm, about, o)
+    }
     if name.starts_with("throw") {
         fail vm.raise(RUNTIME_EXCEPTION, name)
     }
@@ -262,6 +282,27 @@ fn callable(vm: mut Vm, o: Ref) -> Ref ! Thrown {
         _ = jobs.after_nanos(mut vm, o, NULL, 0, 0, false)
     }
     return box_int(mut vm, 21)
+}
+
+// Gives a pool work so many times, and waits for each before the next.
+fn asks(vm: mut Vm, o: Ref, pool: Ref, most: i64) ! Thrown {
+    var n: i64 = 0
+    var task = NULL
+    if let f = vm.back_to(2) {
+        n = f.prims[0]
+        task = f.refs[1]
+    }
+    while n < most {
+        if task == NULL {
+            let a = work(mut vm, "a")
+            task = try pools.submit(mut vm, pool, a)
+        }
+        if let err(e) = pools.task_get(mut vm, task) {
+            fail vm.leave(e, 2, [o, task], [n])
+        }
+        task = NULL
+        n += 1
+    }
 }
 
 // What a `wait` waits for is the second reference of its object.
@@ -466,6 +507,82 @@ fn uncaught_exceptions(vm: mut Vm) {
     assert(not jobs.is_waiting(vm, last), "an exception doesn't stop the rest")
 }
 
+// When a thread that was just started begins.
+fn beginning(vm: mut Vm) {
+    // What a task on the server's thread starts begins in the same tick, once the task is over.
+    let a = work(mut vm, "a")
+    let starter = waiter(mut vm, "starts", a)
+    _ = jobs.after_ticks(mut vm, starter, NULL, 0, 0)
+    is(tick(mut vm), "Server thread: starts|Server thread: goes on|new: a")
+    is(tick(mut vm), "")
+    // What another thread starts begins once that one waits, and with the next tick if it ends.
+    _ = begin(mut vm, "A", starter)
+    is(tick(mut vm), "A: starts|A: goes on")
+    is(tick(mut vm), "new: a")
+    let pool = pools.pool_single(mut vm)
+    let number = vm.peek_l(pool, 4)
+    let asker = waiter(mut vm, "asks 3 times", pool)
+    _ = begin(mut vm, "B", asker)
+    let on = "pool-{number}-thread-1"
+    is(tick(mut vm), "{on}: a|{on}: a|{on}: a|B: asks 3 times")
+    pools.shutdown(mut vm, pool)!
+    is(tick(mut vm), "")
+    // Interrupted before it began, it has that at its first line.
+    let how = work(mut vm, "how")
+    let t = begin(mut vm, "C", how)
+    threads.thread_interrupt(mut vm, t)!
+    is(tick(mut vm), "C: interrupted: true")
+}
+
+// Work that gives itself again comes once a tick, whatever else waits for the same pool, and a thread that asks
+// and waits without an end leaves the server its tick.
+fn asking_a_pool(vm: mut Vm) {
+    for pool in [pools.pool_single(mut vm), pools.pool_cached(mut vm), pools.pool_scheduled_single(mut vm)] {
+        let again = waiter(mut vm, "comes again", pool)
+        pools.execute(mut vm, pool, again)!
+        for _ in 0..3 {
+            let ran = tick(mut vm)
+            assert(ran.starts_with("pool-") and ran.ends_with(": comes again") and not ran.contains("|"), ran)
+        }
+        _ = pools.shutdown_now(mut vm, pool)!
+        _ = tick(mut vm)
+        is(tick(mut vm), "")
+    }
+    let pool = pools.pool_cached(mut vm)
+    let asker = waiter(mut vm, "asks for ever", pool)
+    _ = begin(mut vm, "A", asker)
+    let ran = tick(mut vm).split("|").len()
+    assert(ran >= 900 and ran <= 1100, "{ran} times in a tick")
+    pools.shutdown(mut vm, pool)!
+    assert(tick(mut vm).contains("Exception in thread \"A\" java.util.concurrent.RejectedExecutionException"), "until the pool is shut")
+    is(tick(mut vm), "")
+}
+
+// `shutdownNow` gives back what's in the queue. What a thread was given it does, interrupted, even if it hadn't
+// begun.
+fn shutting_down(vm: mut Vm) {
+    let (how, b) = (work(mut vm, "how"), work(mut vm, "b"))
+    for (pool, back) in [(pools.pool_single(mut vm), 1usize), (pools.pool_cached(mut vm), 0), (pools.pool_stealing_sized(mut vm, 1)!, 0)] {
+        pools.execute(mut vm, pool, how)!
+        _ = pools.submit(mut vm, pool, how)!
+        let left = pools.shutdown_now(mut vm, pool)!
+        assert(vm.items(left)!.len() == back, "{vm.items(left)!.len()} came back")
+        let ran = tick(mut vm)
+        let begun: usize = if vm.is_a(vm.peek_r(pool, 2), SYNCHRONOUS_QUEUE) { 2 } else { 1 }
+        assert(ran.split("|").len() == begun and ran.split("|").all(|s| s.ends_with(": interrupted: true")), "what ran: {ran}")
+        assert(pools.is_terminated(mut vm, pool)!, "and then it's over")
+    }
+    // A thread that waits for more work was given this one.
+    let cached = pools.pool_cached(mut vm)
+    pools.execute(mut vm, cached, b)!
+    _ = tick(mut vm)
+    pools.execute(mut vm, cached, how)!
+    let none_left = pools.shutdown_now(mut vm, cached)!
+    let ran = tick(mut vm)
+    assert(vm.items(none_left)!.is_empty() and ran.ends_with("-thread-1: interrupted: true"), ran)
+    is(tick(mut vm), "")
+}
+
 fn the_pools(vm: mut Vm) {
     let (a, b, c, bad) = (work(mut vm, "a"), work(mut vm, "b"), work(mut vm, "c"), work(mut vm, "throw x"))
     let fixed = pools.pool_fixed(mut vm, 2)!
@@ -496,9 +613,8 @@ fn the_pools(vm: mut Vm) {
     is(tick(mut vm), "pool-2-thread-1: a|pool-2-thread-2: b")
     pools.execute(mut vm, cached, c)!
     is(tick(mut vm), "pool-2-thread-1: c")
-    pools.execute(mut vm, cached, c)!
-    let left = pools.shutdown_now(mut vm, cached)!
-    assert(vm.items(left)! == [c] and tick(mut vm) == "", "shutdownNow gives back what never ran")
+    pools.shutdown(mut vm, cached)!
+    is(tick(mut vm), "")
 }
 
 // What bStats does: it sends once within minutes, then every half hour, and stops with the plugin.

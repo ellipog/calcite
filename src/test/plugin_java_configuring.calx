@@ -1,0 +1,179 @@
+/// A converted plugin and clients whose player hasn't joined yet, on a live server (CAL-2839). A listener shows a
+/// dialog and waits for its answer, as Paper's documentation has it, while the server goes on and others join. Then
+/// the player comes in or is turned away. It asks for a cookie the same way, and a client may leave while the
+/// listener waits for it.
+module test.plugin_java_configuring
+
+import nbt.snbt.{parse as parse_snbt}
+import protocol.common.{ClickPayload, ClientboundKeepAlive, ServerboundClientInformation, ServerboundCustomClickAction, ServerboundKeepAlive}
+import protocol.configuration.{ServerboundSelectKnownPacks}
+import protocol.login.{ClientboundCookieRequest, ServerboundCookieResponse}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import resources.identifier.{Identifier}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{core, information, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+field CompletableFuture answer
+on PlayerConnectionInitialConfigureEvent
+  log "first", e.getConnection().getProfile().getName(), e.isAsynchronous(), Bukkit.isPrimaryThread()
+on AsyncPlayerConnectionConfigureEvent
+  PlayerConfigurationConnection c = e.getConnection()
+  String name = c.getProfile().getName()
+  log "configures", name, e.isAsynchronous(), Bukkit.isPrimaryThread()
+  if name.startsWith("Free")
+    return
+  end
+  answer = new CompletableFuture()
+  c.getAudience().showDialog(Dialog.SERVER_LINKS)
+  Boolean yes = answer.join() as Boolean
+  log "answered", name, yes, c.isConnected()
+  if yes.booleanValue()
+    log "cookie", c.retrieveCookie(NamespacedKey.fromString("gate:seen")).join().getClass().getName()
+  else
+    c.disconnect(Component.text("Read the rules"))
+  end
+on AsyncPlayerConnectionConfigureEvent HIGHEST
+  log "last", e.getConnection().getProfile().getName()
+on PlayerCustomClickEvent
+  log "clicked", e.getIdentifier()
+  answer.complete(Boolean.valueOf(e.getIdentifier().asString().endsWith("yes")))
+on PlayerJoinEvent
+  log "joined", e.getPlayer().getName()
+"#
+
+/// The plugin logged exactly these lines since.
+fn logged(s: mut Server, want: List<str>, what: str) {
+    s.listen()
+    let fine = s.faults.is_empty()
+    let faults: String = "{what}: faults: {s.faults}"
+    s.want(fine, faults)
+    let got = s.log.map(|l| l.trim_prefix("[configuring] ").copy())
+    s.want(got == want.map(|w| String(w)), "{what}: {got}")
+    s.log.clear()
+}
+
+/// A client that has answered all the server itself asks in configuration.
+fn arrive(s: mut Server, name: str) -> usize {
+    let at = s.rig.begin_configuration(String(name))
+    s.rig.clients[at].early_bytes = some([])
+    s.rig.send(at, packet(ServerboundClientInformation { information: information() }, State.Configuration))
+    s.rig.send(at, packet(ServerboundSelectKnownPacks { packs: [core()] }, State.Configuration))
+    return at
+}
+
+/// What the client at `at` was sent in `ticks` ticks, its keep-alives answered.
+fn early(s: mut Server, at: usize, ticks: i32) -> List<(String, List<u8>)> {
+    var out: List<(String, List<u8>)> = []
+    for _ in 0..ticks {
+        s.rig.tick()
+        let sent: List<(String, List<u8>)> = s.rig.clients[at].early_bytes.take() ?? []
+        s.rig.clients[at].early_bytes = some([])
+        for (name, bytes) in sent {
+            if name == "keep_alive" {
+                var r = Reader.new(bytes.copy())
+                let challenge = ClientboundKeepAlive.read(mut r)!.challenge
+                s.rig.send(at, packet(ServerboundKeepAlive { challenge: challenge }, State.Configuration))
+            } else { out.push((name.copy(), bytes.copy())) }
+        }
+    }
+    return out
+}
+
+fn click(s: mut Server, at: usize, id: str) {
+    s.rig.send(at, packet(ServerboundCustomClickAction { action: Identifier.parse(id)!, payload: ClickPayload { tag: some(parse_snbt("\{a:1\}")!) } }, State.Configuration))
+}
+
+fn has(got: List<(String, List<u8>)>, name: str) -> bool {
+    return got.any(|p| p.0 == name)
+}
+
+// The dialog is there, and the client waits for as long as the listener does.
+fn waits(s: mut Server, name: str) -> usize {
+    let at = arrive(mut s, name)
+    let got = early(mut s, at, 100)
+    s.want(has(got, "show_dialog"), "{name} is shown the dialog: {got.map(|p| p.0.copy())}")
+    let is_held = not s.rig.clients[at].finished and not s.rig.clients[at].closed
+    s.want(is_held, "{name} waits")
+    let wanted: String = "first {name} false true"
+    let then: String = "configures {name} true false"
+    s.listen()
+    let log: String = "{name} is told of, and the next listener isn't yet: {s.log}"
+    let is_told = s.log == ["[configuring] {wanted}", "[configuring] {then}"]
+    s.want(is_told, log)
+    s.log.clear()
+    return at
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Configuring.jar")
+    write(jar, plugin_jar("Configuring", PLUGIN))!
+    let told = convert(calx, [jar], join(plugins, "configuring.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    assert(told.contains("it asks for player_admin, since it can disconnect or transfer somebody who hasn't joined yet"), told)
+    var s = Server.start(dir.copy())
+    s.rig.tick_n(2)
+    s.listen()
+    s.log.clear()
+
+    // Nothing holds this one up.
+    let free = s.join("Free")
+    logged(mut s, ["first Free false true", "configures Free true false", "last Free", "joined Free"], "somebody no listener waits for")
+
+    // The listener goes on with the answer, asks the client something else, and the next one comes after it.
+    let ann = waits(mut s, "Ann")
+    click(mut s, ann, "rules:yes")
+    let asked = early(mut s, ann, 10)
+    s.want(has(asked, "cookie_request"), "a cookie is asked for: {asked.map(|p| p.0.copy())}")
+    for (name, bytes) in asked {
+        if name != "cookie_request" { continue }
+        var r = Reader.new(bytes.copy())
+        let key = ClientboundCookieRequest.read(mut r)!.key.to_string()
+        s.want(key == "gate:seen", "which one: {key}")
+    }
+    let is_still_held = not s.rig.clients[ann].finished
+    s.want(is_still_held, "Ann waits for the second answer")
+    logged(mut s, ["clicked rules:yes", "answered Ann true true"], "her answer")
+    s.rig.send(ann, packet(ServerboundCookieResponse { key: Identifier.parse("gate:seen")!, payload: some([1, 2, 3]) }, State.Configuration))
+    s.rig.until_finished(ann)
+    s.rig.finish_join(ann)
+    logged(mut s, ["cookie [B", "last Ann", "joined Ann"], "she comes in")
+
+    // Somebody else joins while one waits, and that one is turned away.
+    let bob = waits(mut s, "Bob")
+    click(mut s, bob, "rules:no")
+    let is_out = s.rig.closes(bob)
+    s.want(is_out, "Bob is turned away")
+    let last = s.rig.clients[bob].early_bytes.take() ?? List<(String, List<u8>)>()
+    s.want(has(last, "disconnect"), "and told why: {last.map(|p| p.0.copy())}")
+    s.rig.tick_n(2)
+    logged(mut s, ["clicked rules:no", "answered Bob false true", "last Bob"], "his answer")
+
+    // One that leaves keeps nobody else out.
+    let cid = waits(mut s, "Cid")
+    s.rig.net.close(s.rig.clients[cid].conn)
+    s.rig.clients[cid].closed = true
+    s.rig.settle()
+    s.rig.tick_n(5)
+    logged(mut s, [], "a client that left")
+    let freed = s.join("Freed")
+    let are_here = not s.rig.clients[freed].closed and not s.rig.clients[free].closed
+    s.want(are_here, "both are in the game")
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}
