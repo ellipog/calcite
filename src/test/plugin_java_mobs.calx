@@ -1,0 +1,238 @@
+/// What a converted plugin hears as mobs hurt, push, aim, ride, turn into others and break on a live
+/// server, next to what Paper 26.4.1 told the same plugin (CAL-2835). Much of it is about something
+/// that has gone by the time it's told: a snowball that hit, a potion that broke, a frame that was
+/// killed. The plugin is `test.support.mob_events`', which does a step of the list each tick.
+module test.plugin_java_mobs
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.mob_events.{steps, talker_with}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const STEPS: str = #"
+gamerule spawn_mobs false&gamerule advance_time false&gamerule advance_weather false&gamerule max_entity_cramming 0
+difficulty hard&time set midnight&weather clear&forceload add 0 0 31 31
+wait 60
+fill 0 199 0 31 199 31 stone&fill 0 200 0 31 206 31 air&kill @e[type=!player]
+wait 3
+mode knock,damage,death
+summon cow 8 200 8 {NoAI:1b}&summon zombie 8 200 11 {NoAI:1b,UUID:[I;1,2,3,4]}
+wait 3
+hit summon snowball 8 200.7 9.5 {Motion:[0d,0d,-1.5d],Owner:[I;1,2,3,4]}
+hit summon tnt 8 200 10.5 {fuse:1,owner:[I;1,2,3,4],explosion_power:1f}
+hit push
+hit strike
+clear
+
+mode target
+summon zombie 4 200 4&summon villager 10 200 4 {NoAI:1b}
+wait 40
+aims
+clear
+
+mode ride
+summon cow 8 200 8 {NoAI:1b}&summon minecart 12 200 8
+wait 2
+ride @e[type=cow,limit=1] mount @e[type=minecart,limit=1]
+ride @e[type=cow,limit=1] dismount
+clear
+
+mode hanging,drops
+setblock 5 201 4 stone&setblock 7 201 4 stone
+summon item_frame 5 201 5 {Facing:3b,Item:{id:'minecraft:dirt',count:1}}&summon painting 7 201 5 {facing:0b,variant:'minecraft:kebab'}
+wait 2
+summon zombie 8 200 11 {NoAI:1b,UUID:[I;1,2,3,4]}
+damage @e[type=item_frame,limit=1] 1 mob_attack by @e[type=zombie,limit=1]
+wait 1
+kill @e[type=item]&damage @e[type=item_frame,limit=1] 1 mob_attack by @e[type=zombie,limit=1]
+wait 1
+damage @e[type=painting,limit=1] 1 generic
+wait 1
+clear
+fill 0 200 0 31 206 31 air
+
+mode turn,death
+summon villager 8 200 8 {NoAI:1b}&summon zombie 8 200 11 {NoAI:1b}
+wait 1
+damage @e[type=villager,limit=1] 100 mob_attack by @e[type=zombie,limit=1]
+wait 2
+clear
+mode turn
+summon piglin 20 200 8 {TimeInOverworld:299}&summon hoglin 24 200 8 {TimeInOverworld:299}
+wait 5
+mode drops
+summon chicken 12 200 12 {EggLayTime:2}
+wait 5
+clear
+
+mode splash
+summon cow 8 200 8 {NoAI:1b,Health:4f}&summon zombie 10 200 8 {NoAI:1b,Health:10f,UUID:[I;1,2,3,4]}
+summon splash_potion 8 203 8 {Motion:[0d,-0.5d,0d],Item:{id:'minecraft:splash_potion',count:1,components:{'minecraft:potion_contents':{potion:'minecraft:healing'}}}}
+wait 12
+health
+mode splash,splash-cancel
+summon splash_potion 8 203 8 {Motion:[0d,-0.5d,0d],Item:{id:'minecraft:splash_potion',count:1,components:{'minecraft:potion_contents':{potion:'minecraft:swiftness'}}},Owner:[I;1,2,3,4]}
+wait 12
+effect give @e[type=cow] minecraft:speed 1 0
+mode splash
+summon experience_bottle 20 203 20 {Motion:[0d,-0.5d,0d]}
+wait 12
+clear
+
+mode hurt
+summon cow 8.5 200 8.5 {NoAI:1b,Health:10f}&setblock 8 200 8 fire
+wait 3
+clear
+fill 0 200 0 31 206 31 air
+mode none
+"#
+
+/// What Paper said for steps of the list, without how the cow and the zombie moved, UUIDs but the
+/// zombie's own, and the rest of a block or a potion's effect.
+const PAPER: str = #"
+== summon snowball 8 200.7 9.5 {Motion:[0d,0d,-1.5d],Owner:[I;1,2,3,4]}&motion
+damage COW PROJECTILE 0.0 CraftZombie{ZED} CraftSnowball 0.0,0.0,0.0
+spigot EntityKnockbackByEntityEvent COW ENTITY_ATTACK 0.4000000059604645 0.0,0.4,-0.4000000059604645 0.0,0.4,-0.4000000059604645
+source CraftSnowball
+paper EntityKnockbackByEntityEvent COW ENTITY_ATTACK 0.0,0.4,-0.4000000059604645 0.0,0.0,0.0
+pushed by CraftSnowball 0.0,0.4,-0.4000000059604645
+hit by CraftSnowball 0.4
+== summon tnt 8 200 10.5 {fuse:1,owner:[I;1,2,3,4],explosion_power:1f}&motion
+damage ZOMBIE BLOCK_EXPLOSION 6.2368879318237305 CraftZombie{ZED} CraftTNTPrimed 0.0,0.0,0.0
+spigot EntityKnockbackByEntityEvent ZOMBIE EXPLOSION 0.49906298733123355 0.0,0.42875772969385795,0.25540296504101834 0.0,0.42875772969385795,0.25540296504101834
+source CraftTNTPrimed
+paper EntityKnockbackByEntityEvent ZOMBIE EXPLOSION 0.0,0.42875772969385795,0.25540296504101834 0.0,0.0,0.0
+pushed by CraftZombie{ZED} 0.0,0.42875772969385795,0.25540296504101834
+hit by CraftZombie{ZED} 0.499063
+== push&motion
+spigot EntityKnockbackEvent COW UNKNOWN 0.5 -0.5,0.4,0.0 -0.5,0.4,0.0
+paper EntityKnockbackEvent COW UNKNOWN -0.5,0.4,0.0 0.0,0.0,0.0
+pushed -0.5,0.4,0.0
+== aims
+aims ZOMBIE CraftVillager
+aims VILLAGER null
+== ride @e[type=cow,limit=1] mount @e[type=minecart,limit=1]
+vehicle enter CraftMinecartRideable CraftCow
+mount CraftCow CraftMinecartRideable
+== ride @e[type=cow,limit=1] dismount
+vehicle exit CraftMinecartRideable CraftCow true
+dismount CraftCow CraftMinecartRideable true
+== damage @e[type=item_frame,limit=1] 1 mob_attack by @e[type=zombie,limit=1]
+drop CraftItemFrame ItemStack{DIRT x 1}
+== kill @e[type=item]&damage @e[type=item_frame,limit=1] 1 mob_attack by @e[type=zombie,limit=1]
+hanging break HangingBreakByEntityEvent CraftItemFrame ENTITY
+remover CraftZombie{ZED}
+entity break EntityBreakByEntityEvent CraftItemFrame ENTITY
+remover CraftZombie{ZED}
+drop CraftItemFrame ItemStack{ITEM_FRAME x 1}
+== damage @e[type=painting,limit=1] 1 generic
+hanging break HangingBreakEvent CraftPainting DEFAULT
+entity break EntityBreakEvent CraftPainting DEFAULT
+drop CraftPainting ItemStack{PAINTING x 1}
+== damage @e[type=villager,limit=1] 100 mob_attack by @e[type=zombie,limit=1]
+death CraftVillager 0.0 true false
+transform EntityTransformEvent CraftVillager INFECTION [CraftVillagerZombie] CraftVillagerZombie
+== summon piglin 20 200 8 {TimeInOverworld:299}&summon hoglin 24 200 8 {TimeInOverworld:299}
+transform EntityTransformEvent CraftPiglin PIGLIN_ZOMBIFIED [CraftPigZombie] CraftPigZombie
+transform EntityTransformEvent CraftHoglin PIGLIN_ZOMBIFIED [CraftZoglin] CraftZoglin
+== summon chicken 12 200 12 {EggLayTime:2}
+drop CraftChicken ItemStack{EGG x 1}
+== summon splash_potion 8 203 8 {Motion:[0d,-0.5d,0d],Item:{id:'minecraft:splash_potion',count:1,components:{'minecraft:potion_contents':{potion:'minecraft:healing'}}}}
+hit ProjectileHitEvent CraftThrownSplashPotion CraftCow null null
+splash WaterBottleSplashEvent 0 false
+water [] [] []
+splash PotionSplashEvent 2 false
+on CraftZombie{ZED} 0.6187500031664968
+on CraftCow 1.0
+== health
+health CraftCow 8.0
+health CraftZombie{ZED} 6.0
+== summon splash_potion 8 203 8 {Motion:[0d,-0.5d,0d],Item:{id:'minecraft:splash_potion',count:1,components:{'minecraft:potion_contents':{potion:'minecraft:swiftness'}}},Owner:[I;1,2,3,4]}
+hit ProjectileHitEvent CraftThrownSplashPotion CraftCow null null
+splash WaterBottleSplashEvent 0 false
+water [] [] []
+splash PotionSplashEvent 2 false
+on CraftZombie{ZED} 0.6187500031664968
+on CraftCow 1.0
+== summon experience_bottle 20 203 20 {Motion:[0d,-0.5d,0d]}
+hit ProjectileHitEvent CraftThrownExpBottle null CraftBlock{pos=BlockPos{x=20, y=199, z=20}, type=STONE
+bottle # true
+== summon cow 8.5 200 8.5 {NoAI:1b,Health:10f}&setblock 8 200 8 fire
+hurt EntityDamageByBlockEvent COW FIRE 1.0
+by block CraftBlock{pos=BlockPos{x=8, y=200, z=8}, type=FIRE
+"#
+
+/// A line of the log as `PAPER` has it.
+fn plain(line: String) -> String {
+    var out = line.trim().replace("\{uuid=00000001-0000-0002-0000-000300000004\}", "\{ZED\}")
+    while let at = out.find("\{uuid=") {
+        let rest = out[at..].find("\}") ?? 0
+        out = "{out[..at]}{out[at + rest + 1..]}"
+    }
+    for from in [", data=", " PotionEffect\{", " [PotionEffect", " [] ItemStack"] {
+        if let at = out.find(from) {
+            out = out[..at].copy()
+        }
+    }
+    let words = out.split(" ")
+    return if words[0] == "bottle" and words.len() == 3 { "bottle # {words[2]}" } else { out }
+}
+
+/// What was said after each step, a step's title and its lines.
+fn by_step(all: List<String>) -> List<(String, List<String>)> {
+    var out: List<(String, List<String>)> = []
+    for line in all {
+        if line.starts_with("== ") {
+            out.push((line.copy(), []))
+        } else if not out.is_empty() and not line.starts_with("motion ") and not line.is_empty() {
+            let last = out.len() - 1
+            out[last].1.push(plain(line))
+        }
+    }
+    return out
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Mobs.jar")
+    write(jar, plugin_jar("Mobs", talker_with(STEPS)))!
+    _ = convert(calx, [jar], join(plugins, "mobs.calcite"))
+
+    var s = Server.start(dir.copy())
+    for _ in 0..steps(STEPS).split("|").len() + 40 {
+        s.rig.tick_n(1)
+    }
+    s.listen()
+    var said: List<String> = []
+    for line in s.log {
+        if let at = line.find("[mobs] ") {
+            said.push(line[at + 7..].copy())
+        }
+    }
+    let ours = by_step(said)
+    var wrong: List<String> = []
+    for (title, lines) in by_step(PAPER.lines().map(|l| l.copy())) {
+        let at = ours.position(|o| o.0 == title) else {
+            wrong.push("{title}\nnever came")
+            continue
+        }
+        if ours[at].1 != lines {
+            wrong.push("{title}\nPaper:\n  {lines.join("\n  ")}\nCalcite:\n  {ours[at].1.join("\n  ")}")
+        }
+    }
+    let faults = s.faults.copy()
+    s.stop()
+    remove_dir_all(dir)!
+    assert(faults.is_empty(), "{faults}")
+    assert(wrong.is_empty(), "\n{wrong.join("\n")}")
+    println("ok")
+}
