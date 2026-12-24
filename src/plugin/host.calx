@@ -912,6 +912,15 @@ pub interface LentChunks {
     fn feature(self, dim: usize, pos: BlockPos, feature: String) -> (bool, List<(BlockPos, u32)>)? {
         return none
     }
+    /// Opens the world `name` as `world_open` says, for the plugin `by`, and lends it to the call whose
+    /// bindings are `b`.
+    fn open_world(self, name: Identifier, settings: List<u8>, by: String, b: mut Bindings) -> AbiHandle ! i32 {
+        fail STATUS_UNSUPPORTED
+    }
+    /// Closes `world` as `world_close` says, for the plugin `by`, and takes it from the bindings `b`.
+    fn close_world(self, world: AbiHandle, save: bool, by: String, b: mut Bindings) -> i32 {
+        return STATUS_UNSUPPORTED
+    }
 }
 
 /// What came of something a call in the server scope asked of the world as it is (CAL-2835).
@@ -3483,6 +3492,39 @@ impl CoreHost {
         return enabled
     }
 
+    // What the server lends to open or close a world while the call waits, and the call's bindings
+    // (CAL-2839). Where it can't: as for `chunk_load`, and for a call within another plugin's.
+    fn world_lent(self) -> (dyn LentChunks, Bindings, String) ! i32 {
+        let s = unsafe { state_at(self.state) }
+        let b = s.value.bindings.copy()
+        let native = s.value.native
+        let by = s.value.id.copy()
+        unsafe { _ = s.into_ptr() }
+        let frame = b else fail STATUS_UNSUPPORTED
+        if native or not frame.anvil_worlds { fail STATUS_UNSUPPORTED }
+        let lent = frame.chunks.copy() else fail STATUS_WRONG_PHASE
+        if frame.in_level or frame.serving or frame.subject != none or frame.worlds == none { fail STATUS_WRONG_PHASE }
+        return (lent, frame, by)
+    }
+
+    // Gives the call the bindings `b`, which the server changed while it waited, and takes the wait,
+    // from `wall` and `cpu` on, off its budgets.
+    fn world_changed(self, b: Bindings, wall: u64, cpu: u64) {
+        var s = unsafe { state_at(self.state) }
+        s.value.bindings = some(b.copy())
+        if s.value.effects != 0 {
+            var e = s.value.changes()
+            if e.value.draws != none { e.value.draws = b.draws }
+            unsafe { _ = e.into_ptr() }
+        }
+        unsafe { _ = s.into_ptr() }
+        if b.folder_clock != 0 {
+            var clocks: List<u64> = [b.folder_clock]
+            if b.service_clock != 0 { clocks.push(b.service_clock) }
+            off_budget(clocks, call_time_since(wall), unsafe { cx_clock_thread_cpu_ns() }.saturating_sub(cpu))
+        }
+    }
+
     fn world_lifecycle_call(self, ctx: CtxToken, world: AbiHandle, op: u8) -> i32 {
         if not self.anvil_worlds() { return STATUS_UNSUPPORTED }
         if ctx.in_load() { return STATUS_WRONG_PHASE }
@@ -5436,6 +5478,15 @@ const GOAL_HANDLES: u32 = 0x600000
 // How far up or down `mob_navigate` may send a mob: past every world's top and bottom, so the
 // search for the surface there stays a few thousand blocks at most.
 const MAX_NAVIGATE_Y: f64 = 4096.0
+
+// Whether `name`, read as `id`, can be a world's: written out in full, and one its folder can have.
+fn world_name_fits(name: String, id: Identifier) -> bool {
+    if name.len() > 255 or id.to_string() != name { return false }
+    for part in id.path.split("/") {
+        if part.is_empty() or part == "." or part == ".." or part.ends_with(".") { return false }
+    }
+    return true
+}
 
 fn generation_nbt(nbt: List<u8>) -> JavaHashMap<String, Tag> ! i32 {
     var at: usize = 0
@@ -9092,10 +9143,7 @@ impl HostV1 for CoreHost {
         unsafe { _ = s0.into_ptr() }
         if self.anvil_worlds() {
             if not same_ns { return STATUS_DENIED }
-            if name.len() > 255 or id.to_string() != name { return STATUS_BAD_ARGUMENT }
-            for part in id.path.split("/") {
-                if part.is_empty() or part == "." or part == ".." or part.ends_with(".") { return STATUS_BAD_ARGUMENT }
-            }
+            if not world_name_fits(name, id) { return STATUS_BAD_ARGUMENT }
             let fields = match generation_nbt(settings) { ok(v) => v, err(e) => return e }
             if let given = fields.find(String("like")) {
                 let Tag.Str(like) = given else return STATUS_BAD_ARGUMENT
@@ -9149,6 +9197,55 @@ impl HostV1 for CoreHost {
         out = WorldOpens.handle(seq)
         e.value.world_opens.push(OpenRequest { sequence: seq, handle: out, name: id, settings: settings.copy() })
         return leave(s, e, STATUS_OK)
+    }
+
+    fn world_open(mut self, ctx: CtxToken, name: String, settings: List<u8>, out: mut AbiHandle) -> i32 {
+        if ctx.in_load() { return STATUS_WRONG_PHASE }
+        let ok(id) = Identifier.parse(name) else return STATUS_BAD_ARGUMENT
+        if not world_name_fits(name, id) { return STATUS_BAD_ARGUMENT }
+        let fields = match generation_nbt(settings) { ok(v) => v, err(e) => return e }
+        if let given = fields.find(String("like")) {
+            let Tag.Str(like) = given else return STATUS_BAD_ARGUMENT
+            if fields.contains("dimension_type") or fields.contains("generator") or fields.contains("seed") or fields.contains("flat") { return STATUS_BAD_ARGUMENT }
+            let worlds = self.worlds() else return STATUS_WRONG_PHASE
+            if not worlds.value.any(|entry| entry.0 != 0 and entry.1 == like) { return STATUS_NOT_FOUND }
+        } else {
+            let Tag.Str(_) = fields.find(String("dimension_type")) else return STATUS_BAD_ARGUMENT
+            let Tag.Str(generator) = fields.find(String("generator")) else return STATUS_BAD_ARGUMENT
+            let Tag.Long(_) = fields.find(String("seed")) else return STATUS_BAD_ARGUMENT
+            if fields.contains("flat") != (generator == "minecraft:flat") { return STATUS_BAD_ARGUMENT }
+        }
+        if let given = fields.find(String("flat")) { let Tag.Compound(_) = given else return STATUS_BAD_ARGUMENT }
+        if let given = fields.find(String("structures")) { let Tag.Byte(_) = given else return STATUS_BAD_ARGUMENT }
+        if fields.contains("storage") or fields.contains("source") { return STATUS_BAD_ARGUMENT }
+        let (lent, frame, by) = match self.world_lent() { ok(l) => l, err(e) => return e }
+        var held = frame
+        let wall = call_begins_ns()
+        let cpu = unsafe { cx_clock_thread_cpu_ns() }
+        var status = STATUS_OK
+        match lent.open_world(id, settings, by, mut held) {
+            ok(world) => out = world,
+            err(why) => status = why,
+        }
+        self.world_changed(held, wall, cpu)
+        return status
+    }
+
+    fn world_close(mut self, ctx: CtxToken, world: AbiHandle, save: bool) -> i32 {
+        if ctx.in_load() { return STATUS_WRONG_PHASE }
+        let status = self.world_open_status(world)
+        if status != STATUS_OK {
+            // The server's own worlds stay open as long as it runs.
+            let worlds = self.worlds() else return STATUS_WRONG_PHASE
+            return if world_slot(worlds.value, world) != none { STATUS_DENIED } else { status }
+        }
+        let (lent, frame, by) = match self.world_lent() { ok(l) => l, err(e) => return e }
+        var held = frame
+        let wall = call_begins_ns()
+        let cpu = unsafe { cx_clock_thread_cpu_ns() }
+        let closed = lent.close_world(world, save, by, mut held)
+        self.world_changed(held, wall, cpu)
+        return closed
     }
 
     fn world_open_state(mut self, ctx: CtxToken, world: AbiHandle, out: mut u32) -> i32 {

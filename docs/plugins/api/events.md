@@ -2199,6 +2199,34 @@ Water or lava that isn't fed any more is about to sink or dry up. Cancelling kee
 | `source` | `str` | no | The type of the entity behind it, or empty for none. |
 | `actor` | `nbt` | no | Whoever is behind it, as a compound with the `uuid` as four ints. Optional. |
 
+## world_load
+
+A world was opened while the server runs. It fires once the call that opened it is over, also for the plugin that did.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 170 | 1.21 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `name` | `str` | no | Its ID. |
+| `plugin` | `str` | no | The ID of the plugin that opened it. |
+
+## world_unload
+
+A world was closed while the server runs, and is gone. It fires once the call that closed it is over, also for the plugin that did.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 171 | 1.21 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The handle it had. |
+| `name` | `str` | no | Its ID. |
+| `plugin` | `str` | no | The ID of the plugin that closed it. |
+
 ## lectern_take
 
 A player is taking the book out of a lectern. Cancelling leaves it there.

@@ -782,3 +782,41 @@ int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, in
 | `layer` | [`enum:ChunkLayer`](types.md#chunklayer) | Hvilket av dem. |
 
 Resultat: `bytes`. Seksjonene i chunken fra den laveste. Hver begynner med en byte: 1 der én verdi for hele seksjonen følger, 0 der det er én for hver blokk, med indeksen `(y * 16 + z) * 16 + x`. En blokk er en little-endian `u32`, tilstanden, et biom også, nummeret i registeret, og et lysnivå en byte.
+
+## world_open
+
+Åpner en verden mens kallet venter, og lager den hvis det ikke finnes noen med det navnet. Den er der resten av kallet. En verden som har vært åpnet før, beholder innstillingene den ble laget med, uansett hva som gis nå. Returnerer `conflict` når en verden med det navnet er åpen, `io_error` når den ikke kan lages eller leses, med årsaken i loggen, og `wrong_phase` midt i annet arbeid med verdenene, som i en hendelse om en blokk som endrer seg av seg selv. Native plugins, opptak og avspillinger får `unsupported`: for dem åpner `world_create` en verden.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 391 | 1.21 | server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `name` | `str` | Verdenens ID, i et hvilket som helst navnerom. |
+| `settings` | `bytes` | En NBT-compound med strengen `dimension_type`, strengen `generator` (en ID for støyinnstillinger eller `minecraft:flat`), `seed` som long, compounden `flat` med innstillingene til en flat verden, slik `generator_settings` har dem i `server.properties`, og eventuelt byten `structures`, som er 0 for en verden uten strukturer. Strengen `like` kan navngi en lastet verden i stedet for `dimension_type`, `generator`, `seed` og `flat`. |
+
+Resultat: [`handle:world`](README.md#handles). Verdenen.
+
+## world_close
+
+Lukker en verden som en plugin har åpnet, mens kallet venter. Etterpå er handlet borte. Returnerer `conflict` når en spiller er i den, `denied` for en av serverens egne verdener, `io_error` når den ikke kan lagres, og ellers det samme som `world_open`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 392 | 1.21 | server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `save` | `bool` | Om det som er endret i den, skal lagres. Uten det er den slik den sist ble lagret når den åpnes igjen, og serveren lagrer verdener av seg selv med noen minutters mellomrom. |
+
+Returnerer 0 når kallet lykkes.

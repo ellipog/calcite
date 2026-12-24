@@ -782,3 +782,41 @@ int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, in
 | `layer` | [`enum:ChunkLayer`](types.md#chunklayer) | Qual deles. |
 
 Resultado: `bytes`. As seções do chunk a partir da mais baixa. Cada uma começa com um byte: 1 onde segue um só valor para a seção inteira, 0 onde há um para cada bloco, no índice `(y * 16 + z) * 16 + x`. Um bloco é um `u32` little-endian, o estado dele, um bioma também, o número dele no registro, e um nível de luz é um byte.
+
+## world_open
+
+Abre um mundo enquanto a chamada espera e o cria se não houver nenhum com esse nome. Ele fica disponível pelo resto da chamada. Um mundo que já foi aberto antes mantém as configurações com que foi criado, sejam quais forem as passadas agora. Retorna `conflict` se um mundo com esse nome estiver aberto, `io_error` se não for possível criá-lo ou lê-lo, com o motivo no log, e `wrong_phase` no meio de outro trabalho com os mundos, como em um evento de um bloco que muda sozinho. Plugins nativos, gravações e reproduções recebem `unsupported`: para eles, `world_create` abre um mundo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 391 | 1.21 | server | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `name` | `str` | O ID do mundo, em qualquer namespace. |
+| `settings` | `bytes` | Um composto NBT: string `dimension_type`, string `generator` (um ID de configurações de ruído ou `minecraft:flat`), inteiro longo `seed`, composto `flat` com as configurações de um mundo plano, como `generator_settings` as tem em `server.properties`, e byte opcional `structures`, que é 0 para um mundo sem estruturas. A string `like` pode nomear um mundo carregado no lugar de `dimension_type`, `generator`, `seed` e `flat`. |
+
+Resultado: [`handle:world`](README.md#handles). O mundo.
+
+## world_close
+
+Fecha um mundo que um plugin abriu enquanto a chamada espera. Depois disso, o identificador dele deixa de existir. Retorna `conflict` se houver um jogador nele, `denied` para um mundo do próprio servidor, `io_error` se não for possível salvá-lo e, nos outros casos, o mesmo que `world_open`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 392 | 1.21 | server | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `save` | `bool` | Indica se o que mudou nele deve ser salvo. Sem isso, ao ser aberto de novo ele estará como foi salvo pela última vez, e o servidor salva os mundos sozinho a cada poucos minutos. |
+
+Retorna 0 se a operação for bem-sucedida.

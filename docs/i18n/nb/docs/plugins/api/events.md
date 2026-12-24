@@ -2199,6 +2199,34 @@ Vann eller lava som ikke får mer tilsig, er i ferd med å synke eller tørke op
 | `source` | `str` | nei | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
 | `actor` | `nbt` | nei | Den som står bak, som et compound med `uuid` i fire heltall. Valgfritt. |
 
+## world_load
+
+En verden ble åpnet mens serveren kjører. Hendelsen utløses når kallet som åpnet den, er over, også for pluginen som gjorde det.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 170 | 1.21 | global | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `name` | `str` | nei | ID-en dens. |
+| `plugin` | `str` | nei | ID-en til pluginen som åpnet den. |
+
+## world_unload
+
+En verden ble lukket mens serveren kjører, og er borte. Hendelsen utløses når kallet som lukket den, er over, også for pluginen som gjorde det.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 171 | 1.21 | global | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Handlet den hadde. |
+| `name` | `str` | nei | ID-en dens. |
+| `plugin` | `str` | nei | ID-en til pluginen som lukket den. |
+
 ## lectern_take
 
 En spiller er i ferd med å ta boken ut av en lesepult. Avbrytes hendelsen, blir den liggende.

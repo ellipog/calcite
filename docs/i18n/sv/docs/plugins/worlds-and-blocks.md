@@ -54,6 +54,8 @@ Varje anrop ställer bara arbetet i kö, och det görs utanför ticken. Behåll 
 | `world_snapshot(world)` | Sparar och laddar ur världen, och behåller sedan en kopia av den i stället för den förra. | Som `world_unload`, och se nedan. |
 | `world_rollback(world)` | Laddar ur världen och lägger tillbaka ögonblicksbilden. | Samma. |
 | `world_delete(world)` | Laddar ur världen och tar bort den och dess ögonblicksbild. Mallen finns kvar. | Samma. |
+| `world_open(name, settings)` | Öppnar en värld i vilken namnrymd som helst medan anropet väntar, och skapar den om den inte finns. Handtaget fungerar direkt. | `conflict` för en värld som är öppen eller på väg. `bad_argument` som för `world_create`. `io_error` när den inte kunde skapas eller läsas. `wrong_phase` under inläsning, i ett tjänsteanrop och mitt i annat arbete med världarna, som i en händelse om ett block som ändras av sig självt. `unsupported` i ett native plugin, och medan indata spelas in eller spelas upp. |
+| `world_close(world, save)` | Stänger en värld som ett plugin har öppnat, medan anropet väntar. Utan `save` kastas det som har ändrats i den sedan den senast sparades. | `conflict` medan en spelare är i världen. `denied` för en av serverns egna. `io_error` när den inte kunde sparas. Annars som `world_open`. |
 
 `settings` är ett NBT-compound:
 
@@ -65,6 +67,8 @@ Varje anrop ställer bara arbetet i kö, och det görs utanför ticken. Behåll 
 | `like` | Från API 1.11, i stället för de tre ovan. Namnet på en laddad värld. Den nya genereras som den, utan att pluginen får veta fröet. |
 | `storage` | Valfri. `anvil`, som är standard, eller namnet på en plugins [lagringsanspråk](../../../../../docs/plugins/STORAGE.md) (på engelska). |
 | `source` | Valfri, bara med `anvil`. Namnet på en mall att kopiera när världen inte finns ännu. |
+
+`world_open` är för kod som behöver världen i samma anrop, som ett plugin konverterat från Java, och håller upp ticken under tiden. Den tar varken `storage` eller `source`, en värld som redan är sparad behåller sina inställningar vad som än anges, och den känner till två nycklar till. Med `minecraft:flat` som `generator` har compounden `flat` samma innehåll som `generator_settings` i `server.properties`. `structures` är en byte, 0 för en värld utan strukturer.
 
 En värld som redan är sparad öppnas bara med den `dimension_type`, `generator`, `seed` och `storage` som den skapades med. Spelare och terräng i en skapad värld fungerar som i vilken annan som helst, och efter en omstart är den borta från listan tills pluginen skapar den igen, med sina sparade chunkar.
 

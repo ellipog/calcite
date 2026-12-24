@@ -782,3 +782,41 @@ int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, in
 | `layer` | [`enum:ChunkLayer`](types.md#chunklayer) | Which of them. |
 
 Result: `bytes`. The chunk's sections from the lowest. Each starts with a byte: 1 where one value for the whole section follows, 0 where one for each block does, at index `(y * 16 + z) * 16 + x`. A block is a little-endian `u32`, its state, a biome one too, its registry number, and a light level a byte.
+
+## world_open
+
+Opens a world while the call waits, and makes it where there's none of that name. It's there for the rest of the call. One that was opened before keeps the settings it was made with, whatever is given now. Returns `conflict` where a world of that name is open, `io_error` where it can't be made or read, with the reason in the log, and `wrong_phase` in the middle of other work with the worlds, as in an event about a block that changes by itself. Native plugins, recordings and replays get `unsupported`: `world_create` opens a world for those.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 391 | 1.21 | server | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+
+```c
+int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `name` | `str` | The world's ID, in any namespace. |
+| `settings` | `bytes` | An NBT compound: string `dimension_type`, string `generator`, a noise settings ID or `minecraft:flat`, long `seed`, compound `flat` with a flat world's settings, as `generator_settings` has them in `server.properties`, and byte `structures`, 0 for a world without any, which can be left out. String `like` may name a loaded world in place of `dimension_type`, `generator`, `seed` and `flat`. |
+
+Result: [`handle:world`](README.md#handles). The world.
+
+## world_close
+
+Closes a world that a plugin opened, while the call waits. Its handle is gone after that. Returns `conflict` where a player is in it, `denied` for a world of the server's own, `io_error` where it can't be saved, and otherwise what `world_open` does.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 392 | 1.21 | server | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+
+```c
+int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `save` | `bool` | Whether to save what changed in it. Without that it's as it was last saved when it's opened again, and the server saves a world by itself every few minutes. |
+
+Returns 0 on success.

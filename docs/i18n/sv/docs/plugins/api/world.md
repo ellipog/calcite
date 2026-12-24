@@ -782,3 +782,41 @@ int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, in
 | `layer` | [`enum:ChunkLayer`](types.md#chunklayer) | Vilket av dem. |
 
 Resultat: `bytes`. Chunkens sektioner från den lägsta. Varje börjar med en byte: 1 där ett värde för hela sektionen följer, 0 där det finns ett för varje block, på index `(y * 16 + z) * 16 + x`. Ett block är en little-endian `u32`, dess tillstånd, ett biom också, dess nummer i registret, och en ljusnivå en byte.
+
+## world_open
+
+Öppnar en värld medan anropet väntar, och skapar den om det inte finns någon med det namnet. Den finns där under resten av anropet. En värld som har öppnats förut behåller inställningarna den skapades med, vad som än anges nu. Returnerar `conflict` när en värld med det namnet är öppen, `io_error` när den inte kan skapas eller läsas, med orsaken i loggen, och `wrong_phase` mitt i annat arbete med världarna, som i en händelse om ett block som ändras av sig självt. Native plugins, inspelningar och uppspelningar får `unsupported`: för dem öppnar `world_create` en värld.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 391 | 1.21 | server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
+
+```c
+int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `name` | `str` | Världens id, i vilken namnrymd som helst. |
+| `settings` | `bytes` | En NBT-compound: strängen `dimension_type`, strängen `generator` (ett id för brusinställningar eller `minecraft:flat`), long `seed`, compounden `flat` med inställningarna för en platt värld, som `generator_settings` har dem i `server.properties`, och valfri byte `structures`, som är 0 för en värld utan strukturer. Strängen `like` kan namnge en laddad värld i stället för `dimension_type`, `generator`, `seed` och `flat`. |
+
+Resultat: [`handle:world`](README.md#handles). Världen.
+
+## world_close
+
+Stänger en värld som en plugin har öppnat, medan anropet väntar. Efter det finns dess handtag inte längre. Returnerar `conflict` när en spelare är i den, `denied` för en av serverns egna världar, `io_error` när den inte kan sparas, och annars samma som `world_open`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 392 | 1.21 | server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
+
+```c
+int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `save` | `bool` | Om det som har ändrats i den ska sparas. Utan det är den som den senast sparades när den öppnas igen, och servern sparar världar av sig själv med några minuters mellanrum. |
+
+Returnerar 0 vid framgång.
