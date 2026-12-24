@@ -2,7 +2,7 @@ module tools.jar2calcite.flow
 
 import std.fs.{read}
 import std.zip.{Zip}
-import tools.jar2calcite.classfile.{ACC_ENUM, Annotation, Element, Member, names_in, signature}
+import tools.jar2calcite.classfile.{ACC_ENUM, Annotation, ClassFile, Element, Member, names_in, signature}
 import tools.jar2calcite.ir.{CallKind, Kind, Op, Stmt, Val, kind_of, val_kind}
 import tools.jar2calcite.loaders.{shown_class}
 import tools.jar2calcite.made_names.{made_names}
@@ -310,8 +310,12 @@ pub struct Flow {
     /// The classes whose names are texts in the code, once something looks for one by a name that isn't
     /// known, by the loader that looks.
     named: Map<i32, List<i32>> = Map()
-    /// Whether something goes over what's in a jar, as a plugin does that finds its own classes that way.
-    goes_over_jars: bool = false
+    /// The class files with code that goes over what's in a jar, as a plugin does that finds its own classes that
+    /// way. Then the classes in the packages that such code knows of, by who looks for them, and which classes each
+    /// file names.
+    walkers: Set<usize> = Set()
+    walked: Map<String, List<i32>> = Map()
+    names_of: List<Set<String>> = []
     /// Where that is, and whether that's in a library. Then the names that can't be told to be there or
     /// not, with where they're looked for.
     pub by_unknown_name: SortedMap<String, bool> = SortedMap()
@@ -1708,7 +1712,7 @@ impl Flow {
             self.calls.insert("{m.owner[(m.owner.find_last("/") ?? 0) + 1..]}.{m.name}")
         }
         if (m.owner.starts_with("java/util/zip/") or m.owner.starts_with("java/util/jar/")) and (m.name == "entries" or m.name == "stream" or m.name == "getNextEntry" or m.name == "getNextJarEntry") {
-            self.goes_over_jars = true
+            self.walkers.insert(self.file)
         }
         if (m.name == "loadClass" or m.name == "findClass") and m.desc.starts_with("(Ljava/lang/String;") and m.desc.ends_with(")Ljava/lang/Class;") {
             if not p.is_plugin(m.owner) {
@@ -2619,7 +2623,7 @@ impl Flow {
                     return
                 }
                 // Too many to have them all, so it's those that are in the code by name.
-                for id in self.classes_in_texts(mut p, loader) {
+                for id in self.classes_in_texts(mut p, loader, asker.file) {
                     let name = shown_class(p.classes[usize.wrap(id)].name)
                     if name.len() >= a.len() + b.len() and name.starts_with(a) and name.ends_with(b) {
                         self.found(mut p, id, to, asker)
@@ -2628,7 +2632,7 @@ impl Flow {
             },
             AnyText => {
                 self.by_unknown_name.insert(asker.where_at.copy(), in_library)
-                for id in self.classes_in_texts(mut p, loader) {
+                for id in self.classes_in_texts(mut p, loader, asker.file) {
                     self.found(mut p, id, to, asker)
                 }
                 for id in made_as(p, asker) {
@@ -2641,8 +2645,26 @@ impl Flow {
     }
 
     // A name that isn't known can be any text in the code that's a class of the plugins' or of the
-    // libraries they came with.
-    fn classes_in_texts(mut self, p: mut Program, loader: i32) -> List<i32> {
+    // libraries they came with, or one that the code in `file` found in a jar.
+    fn classes_in_texts(mut self, p: mut Program, loader: i32, file: usize) -> List<i32> {
+        var out = self.classes_by_texts(mut p, loader)
+        if self.walkers.is_empty() {
+            return out
+        }
+        let who = "{loader} {outermost(p.files[file].name)}"
+        if not self.walked.contains(who) {
+            let found = self.classes_in_packages(mut p, loader, file)
+            self.walked.insert(who.copy(), found)
+        }
+        for id in self.walked[who] {
+            if not out.contains(id) {
+                out.push(id)
+            }
+        }
+        return out
+    }
+
+    fn classes_by_texts(mut self, p: mut Program, loader: i32) -> List<i32> {
         if let had = self.named.find(loader) {
             return had.copy()
         }
@@ -2662,40 +2684,78 @@ impl Flow {
                 out.push(id)
             }
         }
-        if self.goes_over_jars {
-            for id in self.classes_in_packages(mut p, loader) {
-                if not out.contains(id) {
-                    out.push(id)
-                }
-            }
-        }
         self.named.insert(loader, out.copy())
         return out
     }
 
     // The plugins' own classes in the packages that are in the code by name, and in those below them: what a
-    // plugin finds that goes over its jar for the commands or the listeners in one, and then looks for each.
-    fn classes_in_packages(self, p: mut Program, loader: i32) -> List<i32> {
+    // plugin finds that goes over its jar for the commands or the listeners in one, and then looks for each. That
+    // code is what has to know of the package, or what calls it: many plugins have a library in them that goes over
+    // some jar, and another that looks for a class by a name of its own.
+    fn classes_in_packages(mut self, p: mut Program, loader: i32, file: usize) -> List<i32> {
         var packages = Set<String>()
-        for text in self.texts {
-            if let name = as_package(text) {
-                packages.insert(name)
+        let who = self.goes_over_with(p, file)
+        for (i, f) in p.functions.enumerate() {
+            if not who.contains(f.class) {
+                continue
+            }
+            // Such as that of `getClass().getPackage()`.
+            for n in self.base[i]..self.results[i] + 1 {
+                for v in self.at(n) {
+                    if let Text(text) = v {
+                        if let name = as_package(text) {
+                            packages.insert(name)
+                        }
+                    }
+                }
             }
         }
-        // Such as that of `getClass().getPackage()`.
-        for v in self.values {
-            if let Text(text) = v {
+        for k in who {
+            for c in p.files[k].consts.value {
+                let Text(at) = c else continue
+                let Utf8(text) = p.files[k].consts.value[at] else continue
                 if let name = as_package(text) {
                     packages.insert(name)
                 }
             }
         }
         var out: List<i32> = []
+        if packages.is_empty() {
+            return out
+        }
         for name in p.world.names_in(packages) {
             let id = p.class_for(loader, name) else continue
             let Plugin(k) = p.classes[usize.wrap(id)].origin else continue
             if not p.is_librarys(k) {
                 out.push(id)
+            }
+        }
+        return out
+    }
+
+    // The class files that have to do with it if the code in `file` looks for the classes something found in a jar:
+    // that and what goes over the jar, and those that call either. The two are one class, or in one package, or one
+    // calls the other, or something calls both. Nothing if it's none of these.
+    fn goes_over_with(mut self, p: Program, file: usize) -> Set<usize> {
+        if self.names_of.is_empty() {
+            self.names_of = p.files.map(|f| classes_named(f))
+        }
+        let asks = outermost(p.files[file].name)
+        var both: List<String> = []
+        for w in self.walkers {
+            let walks = outermost(p.files[w].name)
+            let is_one = walks == asks or package_of(walks) == package_of(asks) or self.names_of[w].contains(asks) or self.names_of[file].contains(walks)
+            if is_one or self.names_of.any(|n| n.contains(asks) and n.contains(walks)) {
+                both.extend([asks.copy(), walks])
+            }
+        }
+        var out = Set<usize>()
+        if both.is_empty() {
+            return out
+        }
+        for (k, named) in self.names_of.enumerate() {
+            if both.contains(outermost(p.files[k].name)) or both.any(|n| named.contains(n)) {
+                out.insert(k)
             }
         }
         return out
@@ -2932,6 +2992,27 @@ fn only_value(p: Program, i: usize, v: Val) -> Val? {
         }
     }
     return found
+}
+
+// The class at the top of a file, which others are in.
+fn outermost(name: String) -> String {
+    let at = (name.find_last("/") ?? 0) + 1
+    return if let end = name[at..].find("$") { name[..at + end].copy() } else { name.copy() }
+}
+
+fn package_of(name: String) -> String {
+    return name[..name.find_last("/") ?? 0].copy()
+}
+
+// The classes whose names are in a class's file, by those at the top of their own.
+fn classes_named(f: ClassFile) -> Set<String> {
+    var out = Set<String>()
+    for c in f.consts.value {
+        let Class(at) = c else continue
+        let Utf8(name) = f.consts.value[at] else continue
+        out.insert(outermost(name))
+    }
+    return out
 }
 
 // The package a text can be, `my.plugin.commands` or `my/plugin/commands/`, as Java has it. One without
