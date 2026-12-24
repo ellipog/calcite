@@ -3494,7 +3494,8 @@ CALCITE_V1_IMPORT("menu_set_offers") int32_t calcite_v1_menu_set_offers(uint64_t
 /* An entry of a registry that data packs define, such as an enchantment, a song or a painting. It
  * stays the same until the server restarts. `not_found` if there's no such registry or entry, and
  * `unsupported` for one the server only has the ID of: those the game defines in code, such as
- * items, and most of what worldgen uses. (ID 349)
+ * items, and most of what worldgen uses. A mob effect is there: its `category`, `color` and
+ * `instant`, and its `attribute_modifiers` at the first level, as an item has them. (ID 349)
  */
 CALCITE_V1_IMPORT("registry_read") int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
 /* What an entity is right now that its saved data doesn't say, a player too, as an NBT compound:
@@ -3761,9 +3762,10 @@ CALCITE_V1_IMPORT("command_turn") int32_t calcite_v1_command_turn(uint64_t ctx, 
  */
 CALCITE_V1_IMPORT("command_check") int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
 /* Adds a mix for brewing stands while the server runs. It uses one of the ingredient and turns
- * each bottle it takes into the result. Mixes come before recipes, in the order they were added,
- * and aren't in the list of recipes. It's there until a restart, `brew_mix_remove` or a reload of
- * plugins. `conflict` if there's a mix with its ID, and `bad_argument` if it isn't a mix. (ID 500)
+ * each bottle it takes into the result. Mixes come before recipes, the last one added first. They
+ * aren't in the list of recipes, but `recipe_read` and `recipe_remove` take their IDs. It's there
+ * until a restart, `brew_mix_remove` or a reload of plugins. `conflict` if there's a mix or a
+ * recipe with its ID, and `bad_argument` if it isn't a mix. (ID 500)
  */
 CALCITE_V1_IMPORT("brew_mix_add") int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
 /* Takes a mix away again. `not_found` if there's no such mix. (ID 501) */
