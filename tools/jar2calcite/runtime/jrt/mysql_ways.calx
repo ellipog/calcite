@@ -2,12 +2,13 @@ module jrt.mysql_ways
 
 import jrt.addresses.{bytes_of}
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{PROPERTIES, SQLNON_TRANSIENT_CONNECTION_EXCEPTION}
+import jrt.classes.{CJ_WRONG_ARGUMENT_EXCEPTION, PROPERTIES, SQLEXCEPTION, SQLNON_TRANSIENT_CONNECTION_EXCEPTION}
 import jrt.moments.{zone_called}
 import jrt.mysql_talk.{Kinds, Reach, Secrecy, Ways, ZEROS_ARE_NULL, ZEROS_FAIL, ZEROS_ROUND}
 import jrt.old_dates.{default_zone, time_zone_of, zone_get_id}
 import jrt.properties
-import jrt.sql.{sql_error}
+import jrt.sql.{init_code_cause}
+import jrt.throwable.{init_both}
 import jrt.vm.{Vm}
 import std.url.{decode}
 
@@ -15,7 +16,6 @@ import std.url.{decode}
 // and with the values that the driver's documentation gives them.
 
 const START: str = "jdbc:mysql:"
-const NOT_VALID: str = "01S00"
 
 // Addresses.
 
@@ -215,24 +215,24 @@ pub struct Tries {
 }
 
 /// Whether a connection that's lost comes back with the next question: never, where no transaction is open, or
-/// always.
+/// always, which only MariaDB's driver knows. MySQL's takes `autoReconnectForPools` and does nothing with it.
 pub const STAYS_LOST: i32 = 0
 pub const COMES_BACK: i32 = 1
 pub const ALWAYS_COMES_BACK: i32 = 2
 
-pub fn comes_back(vm: mut Vm, info: Ref, servers: usize) -> i32 ! Thrown {
-    if is_on(try setting(mut vm, info, "autoReconnectForPools"), false) {
+pub fn comes_back(vm: mut Vm, info: Ref, servers: usize, of_maria: bool) -> i32 ! Thrown {
+    if of_maria and is_on(try setting(mut vm, info, "autoReconnectForPools"), false) {
         return ALWAYS_COMES_BACK
     }
     return if servers > 1 or is_on(try setting(mut vm, info, "autoReconnect"), false) { COMES_BACK } else { STAYS_LOST }
 }
 
-pub fn tries_of(vm: mut Vm, info: Ref, servers: usize) -> Tries ! Thrown {
+pub fn tries_of(vm: mut Vm, info: Ref, servers: usize, of_maria: bool) -> Tries ! Thrown {
     if servers > 1 {
         let rounds = i64.parse(try setting(mut vm, info, "retriesAllDown")) ?? 120
         return Tries { servers: servers, rounds: rounds.max(1), rest: 250000000 }
     }
-    if (try comes_back(mut vm, info, servers)) == STAYS_LOST {
+    if (try comes_back(mut vm, info, servers, of_maria)) == STAYS_LOST {
         return Tries { servers: servers }
     }
     let rounds = i64.parse(try setting(mut vm, info, "maxReconnects")) ?? 3
@@ -263,6 +263,7 @@ pub fn set_up_with(vm: mut Vm, info: Ref, database: String) -> List<String> ! Th
     if not all.is_empty() {
         out.push("SET {all.map(|v| if v.starts_with("@") { v.copy() } else { "SESSION {v}" }).join(", ")}")
     }
+
     if is_on(try setting(mut vm, info, "forceConnectionTimeZoneToSession"), false) {
         let name = try zone_in(mut vm, info)
         let zone: String = if name.is_empty() { try vm.text(try zone_get_id(vm, default_zone(mut vm))) } else { name }
@@ -316,13 +317,20 @@ fn variables_in(text: String) -> List<String> {
     return out
 }
 
-/// What goes to the server with the plugin's first question. The driver has values that don't fit refused, which
-/// is what this setting of the server's does.
-pub fn sent_ahead(vm: mut Vm, info: Ref) -> List<String> ! Thrown {
-    if try is_off(mut vm, info, "jdbcCompliantTruncation") or (try setting(mut vm, info, "sessionVariables")).to_lower_root().contains("sql_mode") {
+// The driver has values that don't fit refused, which is what this setting of the server's does.
+const IS_STRICT: str = "SET sql_mode=IF(FIND_IN_SET('STRICT_TRANS_TABLES', @@sql_mode), @@sql_mode, CONCAT_WS(',', NULLIF(@@sql_mode, ''), 'STRICT_TRANS_TABLES'))"
+
+fn sets_mode(variables: String) -> bool {
+    return variables.to_lower_root().contains("sql_mode")
+}
+
+/// What goes to the server with the next question, as the connection opens or once it `is_set_up`: a mode that
+/// `sessionVariables` has the server told has to be there before.
+pub fn sent_ahead(vm: mut Vm, info: Ref, is_set_up: bool) -> List<String> ! Thrown {
+    if try is_off(mut vm, info, "jdbcCompliantTruncation") or sets_mode(try setting(mut vm, info, "sessionVariables")) != is_set_up {
         return []
     }
-    return ["SET sql_mode=IF(FIND_IN_SET('STRICT_TRANS_TABLES', @@sql_mode), @@sql_mode, CONCAT_WS(',', NULLIF(@@sql_mode, ''), 'STRICT_TRANS_TABLES'))"]
+    return [IS_STRICT]
 }
 
 // How values are read and written.
@@ -366,8 +374,31 @@ fn zone_in(vm: mut Vm, info: Ref) -> String ! Thrown {
     if name.is_empty() or name == "LOCAL" or name == "SERVER" {
         return String()
     }
-    let id = try zone_named(mut vm, name) else fail sql_error(mut vm, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, "No timezone mapping entry for '{name}'", NOT_VALID)
-    return id
+    match zone_called(mut vm, name) {
+        ok(id) => {
+            let zone = try time_zone_of(mut vm, id)
+            return try vm.text(try zone_get_id(vm, zone))
+        },
+        err(thrown) => {
+            let why = vm.caught(thrown)
+            let e = vm.new_object(SQLNON_TRANSIENT_CONNECTION_EXCEPTION)
+            let message = vm.new_text("Could not create connection to database server.")
+            let state = vm.new_text("08001")
+            init_code_cause(mut vm, e, message, state, 0, why)
+            fail Thrown.Ex(e)
+        },
+    }
+}
+
+/// A wrong use that the driver on Paper has an exception of its own for, which is then the cause.
+pub fn wrong_with(vm: mut Vm, class: i32, words: String) -> Thrown {
+    let message = vm.new_text(words.copy())
+    let inner = vm.new_object(class)
+    init_both(mut vm, inner, message, NULL)
+    let e = vm.new_object(SQLEXCEPTION)
+    let state = vm.new_text("S1009")
+    init_code_cause(mut vm, e, message, state, 0, inner)
+    return Thrown.Ex(e)
 }
 
 /// The name `TimeZone` has for a zone that a setting or the server names, or none if there's no such.
@@ -390,6 +421,6 @@ fn zeros_in(vm: mut Vm, info: Ref) -> u8 ! Thrown {
         "" | "EXCEPTION" => ZEROS_FAIL,
         "CONVERT_TO_NULL" | "CONVERTTONULL" => ZEROS_ARE_NULL,
         "ROUND" => ZEROS_ROUND,
-        _ => fail sql_error(mut vm, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, "The connection property 'zeroDateTimeBehavior' acceptable values are: 'CONVERT_TO_NULL', 'EXCEPTION' or 'ROUND'. The value '{word}' is not acceptable.", NOT_VALID),
+        _ => fail wrong_with(mut vm, CJ_WRONG_ARGUMENT_EXCEPTION, "The connection property 'zeroDateTimeBehavior' acceptable values are: 'CONVERT_TO_NULL', 'EXCEPTION' or 'ROUND'. The value '{word}' is not acceptable."),
     }
 }
