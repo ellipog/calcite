@@ -761,7 +761,7 @@ impl LightService {
         self.diff_states_out = List<(i32, u32, u32)>()
         self.note_seen = OpenHashSet<i64>()
         self.ys_scratch = List<i32>()
-        if self.columns.slots.is_empty() and self.arrived.is_empty() and self.initialized.is_empty() and self.lighted.is_empty() and self.lit.is_empty() and self.ghosts.is_empty() and self.ghost_full.is_empty() and self.ghosts_to_light.is_empty() and self.full.is_empty() and self.to_light.is_empty() and self.watched.is_empty() and self.sending.is_empty() {
+        if self.columns.slots.is_empty() and self.arrived.is_empty() and self.initialized.is_empty() and self.lighted.is_empty() and self.lit.is_empty() and self.ghosts.is_empty() and self.ghost_full.is_empty() and self.ghost_ready.is_empty() and self.ghosts_to_light.is_empty() and self.full.is_empty() and self.to_light.is_empty() and self.watched.is_empty() and self.sending.is_empty() {
             self.columns.slots = Map<i64, LightBody>()
             self.moved = List<i64>()
             self.arrived = LinkedSet<i64>()
@@ -771,6 +771,7 @@ impl LightService {
             self.filled = OpenHashSet<i64>()
             self.ghosts = OpenHashSet<i64>()
             self.ghost_full = OpenHashSet<i64>()
+            self.ghost_ready = OpenHashSet<i64>()
             self.ghosts_to_light = OpenHashSet<i64>()
             self.full = Set<i64>()
             self.init_neighbors = OpenHashMap<i64, u8>()
@@ -2455,13 +2456,49 @@ impl LightRouter {
         return true
     }
 
+    // Whether the chunk at `k`'s own shard said it lit it: its lit is held here or went to the level.
+    fn owner_lit(self, k: i64) -> bool {
+        return self.held_lit.contains(k) or not self.owner_active_unlit.contains(k)
+    }
+
     // What a shard with a copy of the full chunk at `k` is told: to light it, if its own shard
     // does or has, or to wait while a chunk about it is gone (CAL-2656).
     fn full_ghost(self, k: i64) -> LightAsk {
-        if self.around_came(k) or not self.owner_active_unlit.contains(k) {
+        if self.owner_lit(k) or self.around_came(k) {
             return LightAsk.GhostFull { k: k, full: true }
         }
         return LightAsk.GhostWaits(k)
+    }
+
+    // Shard `s` is told to light its copy of the chunk at `k`, which its own shard lit, and waited
+    // on till it's taken that and no longer, as a chunk about the copy may be gone: then it lights
+    // the copy once that's back. Not if it's been told already and is waited on.
+    fn tell_lit(mut self, k: i64, s: usize) {
+        let bit = 1u64 << u64(s)
+        let mask = self.pending_ghost_lit.get(k) ?? 0u64
+        if (mask & bit) != 0u64 and not self.ghost_waits[s].contains(k) {
+            return
+        }
+        self.push_ask(s, LightAsk.GhostFull { k: k, full: true })
+        self.arm_ghost(k, bit)
+        self.await_taken(k, s)
+    }
+
+    // Each chunk of `lits` its own shard lit, having taken `covered` asks, that since stopped being
+    // full or has a chunk about it gone, as its copies may have been told not to light: they light
+    // it too, or the chunks its light reaches there would never have it (CAL-2656).
+    fn tell_copies_lit(mut self, lits: List<i64>, covered: u64) {
+        for k in lits {
+            let copies = self.ghost_shards.get(k) ?? 0u64
+            if copies == 0u64 or (self.came_at.get(k) ?? u64.MAX) > covered or (self.full_chunks.contains(k) and self.around_came(k)) {
+                continue
+            }
+            for s in 0..self.shards {
+                if (copies & (1u64 << u64(s))) != 0u64 {
+                    self.tell_lit(k, s)
+                }
+            }
+        }
     }
 
     fn release_pending_ghost_for_unloaded(mut self, k: i64) {
@@ -2573,7 +2610,10 @@ impl LightRouter {
                 let owner = self.owner_of(k)
                 self.push_ask(owner, LightAsk.Full { k: k, full: full })
                 if let mask = self.ghost_shards.get(k) {
-                    if mask != 0u64 and (full or self.owner_active_unlit.contains(k)) {
+                    // Its copies are told it isn't full only while it's not known to be lit: one its
+                    // own thread lit stays so, so they light it still, and its lit, held for them,
+                    // goes to the level (CAL-2657).
+                    if mask != 0u64 and (full or not self.owner_lit(k)) {
                         let ready = full and self.around_came(k)
                         let waited = self.pending_ghost_lit.get(k) ?? 0u64
                         for s in 0..self.shards {
@@ -2583,10 +2623,8 @@ impl LightRouter {
                             }
                             let told = if full { self.full_ghost(k) } else { LightAsk.GhostFull { k: k, full: false } }
                             self.push_ask(s, told)
-                            // Its own thread has lit it, or lights it first if it's due, and
-                            // doesn't say so again, so a lit held for it goes to the level all the
-                            // same, once each shard waited on has taken this, and so lit its copy
-                            // (CAL-2657).
+                            // Told to light it no more, it's waited on till it's taken this, and
+                            // told again if its own thread turns out to have lit it.
                             if not ready and (waited & bit) != 0u64 {
                                 self.await_taken(k, s)
                             }
@@ -2701,7 +2739,9 @@ impl LightRouter {
 
     pub fn reseed_ghost(mut self, shard: usize, k: i64, body: own LightBody, sky: own List<List<u8>?>, block: own List<List<u8>?>, lighted: bool) {
         self.push_ask(shard, LightAsk.GhostCame { k: k, body: body, sky: sky, block: block, lighted: lighted })
-        if self.full_chunks.contains(k) {
+        if self.held_lit.contains(k) {
+            self.tell_lit(k, shard)
+        } else if self.full_chunks.contains(k) {
             let told = self.full_ghost(k)
             self.push_ask(shard, told)
         }
@@ -2970,6 +3010,7 @@ impl LightRouter {
                 self.clear_pending(g, shard)
             }
         }
+        self.tell_copies_lit(done.lit, covered)
         if self.pending_ghost_lit.is_empty() {
             for k in done.lit {
                 if (self.came_at.get(k) ?? u64.MAX) <= covered {
