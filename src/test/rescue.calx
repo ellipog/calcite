@@ -15,13 +15,14 @@ import protocol.ids.{DATA_VERSION}
 import server.i18n.{Locale}
 import server.log.{Entry}
 import std.env.{os}
-import std.fs.{exists, is_dir, list, make_dir_all, read, remove_dir_all, rename, set_mode, temp_dir, write}
+import std.fs.{exists, is_dir, list, make_dir_all, read, remove_dir_all, remove_file, rename, set_mode, temp_dir, write}
 import std.thread.{Task, sleep}
 import storage.region.{Compression}
 import storage.regions.{RegionStorage, encode_tag}
-import storage.rescue.{AnvilRecovery, FORMAT, Header, Journal, JournalSetup, KIND_FILE, LiveJournal, MAGIC, PROVIDER_PREFIX, ProviderMutation, Record, Recovery, file_hash, file_start, frame, journal_files, prepare_rescue_folder, provider_file_start, put_all_back, read_journal, record_problem, recover, recover_level, remove_journals, remove_logs, rescue_folder, shared_provider_record, spatial_key, target_of}
-import storage.store.{JournalRevision}
+import storage.rescue.{AnvilRecovery, FORMAT, Header, Journal, JournalSetup, KIND_FILE, LiveJournal, MAGIC, Made, PROVIDER_PREFIX, ProviderMutation, Record, Recovery, RecoveryStores, StoreFor, file_hash, file_start, frame, journal_files, prepare_rescue_folder, provider_file_start, put_all_back, read_journal, record_problem, recover, recover_level, recover_through, remove_journals, remove_logs, rescue_folder, shared_provider_record, spatial_key, target_of}
+import storage.store.{JournalRevision, RecordKind}
 import storage.world.{gzipped}
+import test.support.kept_file.{can_be_kept}
 import world.pos.{ChunkPos}
 
 const UUID: str = "0b4f7c5e-2c51-4d6e-9a43-3d2a5f1e6b70"
@@ -452,7 +453,9 @@ pub fn main() {
     restarted_log(dir.copy())
     forgotten(dir.copy())
     left_over(dir.copy())
+    left_while_it_waits("{dir}/left-waiting")
     kept_going(dir.copy())
+    forgotten_unreached("{dir}/unreached")
     forgotten_beside_a_store(dir.copy())
     forgotten_everywhere(dir.copy())
     var midway = false
@@ -660,12 +663,13 @@ fn large_records(dir: String) {
     // A folder where the last entity chunk's region file goes fails the first recovery, after the others.
     let blocked = "{w}/{ents}/r.1.0.mca"
     make_dir_all(blocked.copy())!
-    // Then the server started, which writes level.dat anew, so the journal isn't this world's any more. Then
-    // that level.dat is put back as it was.
+    // It puts everything back and leaves the journal (CAL-3141). Then the server started without it, which
+    // writes level.dat anew, so the journal isn't this world's any more. Then that level.dat is put back as it
+    // was.
     let reasons = ["can't be written", "isn't one the journal saw"]
     for i in 0usize..3 {
         let stamp = "2026-12-22_23-00-0{i}"
-        if i > 0 { rename("{rescue}/refused-2026-12-22_23-00-0{i - 1}/journal-1.bin", "{rescue}/journal-1.bin")! }
+        if i > 1 { rename("{rescue}/refused-2026-12-22_23-00-0{i - 1}/journal-1.bin", "{rescue}/journal-1.bin")! }
         write("{w}/level.dat", level("world", if i == 1 { 500 } else { 0 }))!
         if i == 2 { remove_dir_all(blocked.copy())! }
         let r = recover(rescue.copy(), w.copy(), String("world"), stamp, none, mut lines)
@@ -675,8 +679,12 @@ fn large_records(dir: String) {
             check_bool(got.chunks == 5 and got.entities == 5 and got.players == 2 and got.saved == 1, true, "chunks {got.chunks}, entities {got.entities}, players {got.players}, saved data {got.saved}")
             check_bool(name_of("{w}/{ents}", e5) == "journal", true, String("the last entity chunk"))
         } else {
-            let Recovery.Refused(why) = r else panic("not refused: {lines[lines.len() - 1].message}")
-            check_bool(why.contains(reasons[i]), true, "refused: {why}")
+            let why = match r {
+                Recovery.Refused(said) if i == 1 => said,
+                Recovery.Retry(said) if i == 0 => said,
+                _ => panic("{i}: {lines[lines.len() - 1].message}"),
+            }
+            check_bool(why.contains(reasons[i]), true, "{i}: {why}")
         }
         let (n, none_or_n) = if back { (2i64, 2i64) } else { (1i64, -1i64) }
         let (named, none_or_named) = if back { ("journal", "journal") } else { ("saved", "none") }
@@ -722,7 +730,9 @@ fn puts_back(dir: String) {
             make_dir_all("{w}/{blocked}/in the way")!
         }
         var stores = AnvilRecovery {}
-        let left = put_all_back(w.copy(), before, mut stores)
+        var owned = Made()
+        owned.wrote(made, "made".to_bytes())
+        let left = put_all_back(w.copy(), before, mut stores, owned)
         set_mode("{w}/{stuck}", 0o644)!
         if blocked.is_empty() {
             check_bool(left == none, true, String("all put back"))
@@ -738,6 +748,18 @@ fn puts_back(dir: String) {
             check_bool(bytes_of("{w}/{own_file}") == "own".to_bytes(), true, String("the chunk's own file before its region file"))
         }
     }
+    // What was there all along, and only couldn't be found for a moment, isn't removed: a file that holds something
+    // else than the recovery wrote, and one it never wrote (CAL-3141).
+    for wrote in [true, false] {
+        let w = "{dir}/found-{wrote}"
+        make_dir_all("{w}/region")!
+        write("{w}/{made}", "was there".to_bytes())!
+        var stores = AnvilRecovery {}
+        var owned = Made()
+        if wrote { owned.wrote(made, "made".to_bytes()) }
+        let left = put_all_back(w.copy(), [(made.copy(), none)], mut stores, owned)
+        check_bool(left == some((made.copy(), String("it was there before"))) and bytes_of("{w}/{made}") == "was there".to_bytes(), true, "a file the recovery couldn't find: {left}")
+    }
     if os() != "linux" { return }
     // Of a region file the recovery made and a chunk's own file in it, the region file goes first.
     let w = "{dir}/both_made"
@@ -746,7 +768,9 @@ fn puts_back(dir: String) {
     write("{w}/{region}", "made".to_bytes())!
     set_mode("{w}/region", 0o555)!
     var stores = AnvilRecovery {}
-    let left = put_all_back(w.copy(), [(made.copy(), none), (region.copy(), none)], mut stores)
+    var owned = Made()
+    for key in [made.copy(), region.copy()] { owned.wrote(key, "made".to_bytes()) }
+    let left = put_all_back(w.copy(), [(made.copy(), none), (region.copy(), none)], mut stores, owned)
     set_mode("{w}/region", 0o755)!
     // Someone who may remove files anywhere, as root may, does.
     if exists("{w}/{made}") {
@@ -790,7 +814,8 @@ fn left_part_way(dir: String) {
             set_mode("{w}/{region}", 0o755)!
             remove_dir_all(blocked.copy())!
         }
-        let r = recover(rescue.copy(), w.copy(), String("world"), "2026-12-22_23-30-0{i}", none, mut lines)
+        var stores = Once {}
+        let r = recover_through(rescue.copy(), w.copy(), String("world"), String("world"), "2026-12-22_23-30-0{i}", none, Locale.En, mut stores, mut lines)
         let last = lines[lines.len() - 1].message.copy()
         if i == 2 {
             let Recovery.Done(_) = r else panic("not applied: {last}")
@@ -806,6 +831,21 @@ fn left_part_way(dir: String) {
         check_bool(bytes_of("{w}/players/data/{UUID}.dat") == player(UUID, if i == 0 { 20.0 } else { 5.0 }), true, "{i}: the player, put back once, then the journal's")
     }
     check(i64.wrap(journal_files(rescue.copy(), String("journal")).len()), 0, String("the journal let go"))
+}
+
+// The world's own region files, for a start that tries once: another try would go on with what's begun.
+struct Once {}
+
+impl RecoveryStores for Once {
+    fn store(mut self, folder: String, kind: RecordKind) -> StoreFor ! String { return StoreFor.Anvil }
+
+    fn before_change(mut self) {}
+
+    fn patience(self, held: bool) -> u64 { return 0 }
+
+    fn tell(mut self, line: Entry) {}
+
+    fn finish(mut self, lines: mut List<Entry>) -> String? { return none }
 }
 
 // An entity thread's log in `rescue`, of the server started at `started_ms`.
@@ -978,6 +1018,88 @@ fn left_over(dir: String) {
         match done { Recovery.Refused(why) => panic("refused beside a leftover {name}: {why}"), _ => {} }
         check_bool(exists("{w}/dimensions/ridge/moon") or bytes_of("{w}/players/data/{UUID}.dat") != before, false, "a leftover {name} recovered")
         check_bool(list(rescue)!.any(|n| n.ends_with(".tmp") or n.ends_with(".gone")), false, "a leftover {name} still there after a start")
+    }
+}
+
+// A start that waits for a journal it can't read leaves all of the folder as it is, and the next one that goes on
+// removes what was left (CAL-3141). Before it writes, as that may need the room.
+fn left_while_it_waits(dir: String) {
+    let w = "{dir}/world"
+    let rescue = "{dir}/rescue/world"
+    world(w.copy())
+    var lines = List<Entry>()
+    var j = Journal.open(setup(rescue.copy()), w.copy(), mut lines)
+    add(mut j, 1, [("players/data/{UUID}.dat", player(UUID, 1.0))], mut lines)
+    j.close()
+    let left = ["{rescue}/journal-7.bin.tmp", "{rescue}/journal-6.bin.gone"]
+    for name in left { write(name.copy(), [1u8, 2u8, 3u8])! }
+    let unread = "{rescue}/journal-9.bin"
+    let blocked = "{w}/players/data/{UUID}.dat"
+    for i in 0..3 {
+        // A folder in place of the journal's last file, then in place of the player's.
+        if i == 0 { make_dir_all(unread.copy())! }
+        if i == 1 {
+            remove_dir_all(unread.copy())!
+            remove_file(blocked.copy())!
+            make_dir_all("{blocked}/in the way")!
+        }
+        if i == 2 { remove_dir_all(blocked.copy())! }
+        var stores = Once {}
+        let r = recover_through(rescue.copy(), w.copy(), String("world"), String("world"), "x{i}", none, Locale.En, mut stores, mut lines)
+        match r {
+            Recovery.Retry(_) if i < 2 => {},
+            Recovery.Done(_) if i == 2 => {},
+            _ => panic("start {i} beside what was left: {lines}"),
+        }
+        for name in left { check_bool(exists(name.copy()), i == 0, "{name} there after start {i}") }
+    }
+    check_bool(bytes_of(blocked) == player(UUID, 1.0), true, String("the player put back after two starts that waited"))
+}
+
+// While the world's folder can't be reached no new file can say which `level.dat` it has. So the files that may
+// be all that does stay, and the world isn't let go of till one can (CAL-3141).
+fn forgotten_unreached(dir: String) {
+    if os() == "windows" or not can_be_kept("{dir}/kept") { return }
+    let at = ChunkPos { x: 3, z: -2 }
+    let moon = spatial_key("{MOON}/region", at)
+    let stored = spatial_key("dimensions/ridge/stored/region", at)
+    for (late, shared) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = "with its folder away{if late { " as the journal was opened" } else { "" }}{if shared { ", beside a store's records" } else { "" }}"
+        let w = "{dir}/{late}-{shared}/world"
+        let rescue = "{dir}/{late}-{shared}/rescue/world"
+        world(w.copy())
+        var lines = List<Entry>()
+        var j = Journal.open(setup(rescue.copy()), w.copy(), mut lines)
+        if late {
+            // The one from before is all that says it, and the journal has nothing of the world.
+            add(mut j, 1, [("players/data/{UUID}.dat", player(UUID, 1.0))], mut lines)
+            j.close()
+            set_mode(w.copy(), 0o000)!
+            j = Journal.open(setup(rescue.copy()), w.copy(), mut lines)
+        } else {
+            add(mut j, 1, [(moon.copy(), chunk(at, 5, 1))], mut lines)
+        }
+        if shared {
+            let record = shared_provider_record(stored, 2, String("00112233445566778899aabbccddeeff"), ProviderMutation { base: none, next: [1u8; 16], payload: chunk(at, 5, 1) })!
+            var orders = List<JournalRevision>()
+            j.add_shared(2, [("players/data/{UUID}.dat", 2u64, player(UUID, 2.0))], [record], mut lines, mut orders)
+        } else {
+            add(mut j, 2, [("players/data/{UUID}.dat", player(UUID, 2.0))], mut lines)
+        }
+        set_mode(w.copy(), 0o000)!
+        let files = journal_files(rescue.copy(), String("journal"))
+        check_kept(mut j, String("level.dat"), what.copy())
+        for (_, one) in files { check_bool(exists(one.copy()), true, "{what}: {one} still there") }
+        set_mode(w.copy(), 0o755)!
+        check_let_go(mut j, "{what}, once it's back")
+        check_none_left(rescue, what.copy())
+        let now = journal_files(rescue.copy(), String("journal"))
+        check(i64.wrap(now.len()), 1, "{what}: one journal once it's back")
+        let first = read_journal(bytes_of(now[0].1.copy())).header ?? panic("{what}: a file without its start")
+        check_bool(first.level_hash.is_empty(), false, "{what}: the new file doesn't say which level.dat there is")
+        check_bool(keys_in(now[0].1.copy()).contains("players/data/{UUID}.dat"), true, "{what}: the player is gone from the journal")
+        check_bool(lines.is_empty(), true, "{what}: nothing to log: {lines}")
+        j.close()
     }
 }
 
