@@ -429,7 +429,7 @@ Resultado: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Um retrato por e
 
 ## entity_act
 
-Faz algo com uma entidade, inclusive um jogador, na hora, para que a próxima chamada leia o que resultou disso. O que a chamada tinha deixado na fila para entidades é feito antes. Continua feito mesmo que a chamada falhe depois e não dispara eventos nos plugins: quem chama sabe o que fez. Durante o tratamento de um evento, o servidor está no meio de um passo, então ali a ação é feita quando o passo termina e a resposta é `{later: 1b}`. Uma ação cujo nome começa com `get_` só olha, então também responde ali. O guia de entidades lista o que pode ser feito.
+Faz algo com uma entidade, inclusive um jogador, na hora, para que a próxima chamada leia o que resultou disso. O que a chamada tinha deixado na fila para entidades é feito antes. Continua feito mesmo que a chamada falhe depois e não dispara eventos nos plugins: quem chama sabe o que fez. Durante o tratamento de um evento, o servidor está no meio de um passo, então ali a ação é feita quando o passo termina e a resposta é `{later: 1b}`. O que um plugin nativo pede sempre espera assim. Uma ação cujo nome começa com `get_` só olha, então também responde ali. O guia de entidades lista o que pode ser feito.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
