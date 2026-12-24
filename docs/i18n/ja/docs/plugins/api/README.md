@@ -57,6 +57,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | [プロトコルと接続](net.md) | 生パケット、ハンドシェイク、カスタムペイロードチャンネル、構成タスク、レジストリの再マッピング、ログイン判定。生パケットの関数はプロトコルバージョンに固定されます。 |
 | [管理 RPC](rpc.md) | プラグインが管理サーバーの JSON-RPC API に追加し、管理クライアントが呼び出すメソッド。 |
 | [リソースパック](resource_pack.md) | サーバーの稼働中にプラグインが公開するパックと、プレイヤーがそれぞれをダウンロードするアドレス。 |
+| [live インスタンス](live.md) | プラグインの live インスタンスが呼び出すもの。各関数は即座に作用し、前の関数がしたことが見えます。位置は、どのワールドのロード済みチャンクでもかまいません。スタックを受け取る、または返す場合、その形式は、アイテムの実行時 ID をリトルエンディアンの `u32` で、個数をリトルエンディアンの `i32` で、続いて、あればコンポーネントの変更を名前なしバイナリ NBT コンパウンドで表したものです。取り除いたものは `!` と ID で書きます。0 バイトは空のスタックです。エンコードできないコンポーネントは返すスタックから省かれ、登録されていないアイテムのスタックは空になります。x か z が 30,000,000 ブロック、y が 20,000,000 ブロックを超える位置と、496 段を超えて入れ子になった NBT は `bad_argument` です。別のプラグインが `world_guards_set` でプラグインから保護しているものは `conflict` を返し、何かが変わったかどうかを返す関数では false を返します。そこにあるこのプラグイン自身のエンティティとブロックは変更できますが、新しく置くことはできません。 |
 | [データフォルダー](data_folder.md) | その場で読み書きする `plugins/` 内の 1 つのフォルダー。パスはこのフォルダーからの相対パスで、名前を `/` で区切ります。`plugin.toml` の `data_folder` がリストの場合、パスはフォルダー名で始まります。失敗した呼び出しは、ファイルや途中のフォルダーがなければ `not_found`、フォルダーの外のパスやシステムに拒否されたパスなら `denied`、呼び出し回数かバイト数の上限を超えると `budget_exceeded`、それ以外は `io_error` を返します。その後 `last_error` で理由を文章で取得できます。これらの呼び出しにかかった時間は、プラグインの予算に含まれません。 |
 | [データフォルダー内のデータベース](database.md) | プラグインのデータフォルダーにある SQLite データベース。SQLite 自身のインターフェースと同じく、1 回の呼び出しで 1 つの操作をします。Java から変換したプラグインのように、独自のデータベースドライバーを持つコードのためのものです。`async_sql` のほうが簡単で、ティックを待たせません。SQL はフォルダーの外のファイルに届きません。`database_run` に単独で渡した `ATTACH` はフォルダー内のパスを受け付け、それ以外の `ATTACH` と `VACUUM INTO` が受け付けるのはメモリー内のデータベースだけです。どの呼び出しも応答を返し、応答はリトルエンディアンの 33 バイトで始まります。SQLite の結果コード (`i32`)、フラグ (`u8`。1 はトランザクションが開いていること、2 は、SQLite ならロックを待つところで呼び出しが失敗したこと。そのロックはプラグインの別の接続が持っている場合があります。4 は呼び出しがティックの外で続いていること)、`changes()`、`total_changes()`、最後に挿入した行の ID (各 `i64`)、エラーについての SQLite の文の長さ (`u32`) です。その文は応答の末尾にあります。SQLite のエラーもこの応答で返ります。失敗した呼び出しは、存在しないデータベースや文なら `bad_handle`、フォルダーの外のパスなら `denied`、データフォルダーの上限を超えると `budget_exceeded` を返します。これらの呼び出しにかかった時間は、プラグインの予算に含まれません。 |
 | [イベント](events.md) | 全イベントとそのスコープ、フィールド。 |
@@ -99,10 +100,11 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `net` | 4 | `NetCtx` | 接続のネットワーク処理です。リージョンのティック前または外で、ステータスの ping、ログイン、設定、生パケット、カスタムペイロードを処理します。 |
 | `storage` | 5 | `StorageCtx` | 固定されたプロバイダーインスタンスのストレージワーカーです。ストアハンドルは他の呼び出しでは無効です。 |
 | `server` | 6 | `ServerCtx` | サーバー全体です。どのリージョンもティックしていない間に 1 つのスレッドで動きます。`whole_world` を付与されたプラグインのイベント、コマンド、タスク、メッセージ、非同期結果は、リージョンやグローバルの代わりにすべてこのスコープで実行されます。どのリージョンやワールドにいるオンラインプレイヤー、ブロック、エンティティも、このリージョン内のものとして扱われます。呼び出しが行った変更は、その後の読み取りに反映され、呼び出しが成功して戻った時点で適用されます。ロード、アンロード、プロバイダー、サービスは通常のスコープのままです。1.20 で追加されました。 |
+| `live` | 7 | `LiveCtx` | プラグインの live インスタンス。サーバースレッド上で、サーバー自身のステップの間に実行します。`LiveCall`、またはプラグインのコールバックです。ワールドへの変更は即座に反映されます。`live` 権限が必要です。 |
 
 ## コンテキストトークン {#context-tokens}
 
-コンテキストトークンはホストが呼び出しごとに発行する `u64` です。ビット 0～31 は呼び出しスロット、32～55 は通し番号、56～59 はスコープ（1 リージョン、2 グローバル、3 ワールド生成、4 ネットワーク、5 ストレージ、6 サーバー）、60～63 はフラグで、ビット 60 はロードフェーズを示します。すべての関数の第 1 引数です。実行中の呼び出し用にホストが発行したトークンと完全に一致しなければ `stale_context` になります。
+コンテキストトークンはホストが呼び出しごとに発行する `u64` です。ビット 0～31 は呼び出しスロット、32～55 は通し番号、56～59 はスコープ（1 リージョン、2 グローバル、3 ワールド生成、4 ネットワーク、5 ストレージ、6 サーバー、7 live）、60～63 はフラグで、ビット 60 はロードフェーズを示します。すべての関数の第 1 引数です。実行中の呼び出し用にホストが発行したトークンと完全に一致しなければ `stale_context` になります。
 
 ## ハンドル {#handles}
 
@@ -145,6 +147,8 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `plugin_events` | 10 | 1.0 | あるプラグインが定義、発火し、他のプラグインが購読するイベントです。ネイティブと WebAssembly のプラグインが対応し、他のランタイムのプラグインは対応しません。 |
 | `management_rpc` | 11 | 1.0 | プラグインが管理サーバーの JSON-RPC API に追加するメソッドです。 |
 | `resource_packs` | 12 | 1.8 | サーバーの稼働中にプラグインが公開し、プレイヤーがサーバー自身のポートまたは運営者が設定したアドレスからダウンロードするリソースパック。 |
+| `live` | 14 | 1.22 | live インスタンス。ワールド生成と生パケットの呼び出しを除く、プラグインの呼び出しの間で残るメモリと、ワールドを即座に読み取り変更する関数です。ネイティブプラグインだけが使えます。 |
+| `feature_types` | 15 | 1.22 | データパックがワールド生成で使える、プラグインの地物タイプ。`trusted-plugins` のネイティブライブラリでも使えますが、`worldgen` は使えません。 |
 | `data_folder` | 13 | 1.20 | プラグインがその場で読み書きする `plugins/` 内の 1 つのフォルダー。Java プラグインだったときに使っていたフォルダーなど。 |
 
 ## 権限 {#capabilities}
@@ -182,6 +186,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `mining_observer` | 26 | いいえ | 採掘と周囲に表示されたブロックの履歴を件数を制限して読み取ります。厳格モードでは、信頼済みのプラグインにも明示的な許可が必要です。 |
 | `visibility_control` | 27 | いいえ | リージョン内のプレイヤー 1 人の視界制限を一時的に強化します。厳格モードでは、信頼済みのプラグインにも明示的な許可が必要です。 |
 | `whole_world` | 28 | いいえ | どの呼び出しからでも、サーバー上のすべてのプレイヤー、ブロック、エンティティに届きます。プラグインのイベント、コマンド、タスク、メッセージ、非同期結果は、どのリージョンもティックしていない間に 1 つのスレッドで `server` スコープとして実行されます。 |
+| `live` | 31 | いいえ | 呼び出しの間もメモリを保持し、サーバースレッド上で、ティック予算の制限なしに、すべてのワールド、エンティティ、プレイヤーを即座に変更します。この権限を与えられていてもネイティブでないプラグインや、1.22 より前の SDK でビルドしたプラグインはロードされません。 |
 | `hold_tick` | 30 | いいえ | Paper 用に書かれたコードのように、1 ティックに最大 5 秒かけられます。ほかのプラグインならティックの予算で止められるところです。サーバーは待ち、待ったことをログに書きます。`require-trusted-plugins=true` では、管理者の許可か信頼済みのプラグインであることが必要です。 |
 | `data_folder` | 29 | いいえ | `plugin.toml` の `data_folder` で指定したフォルダー `plugins/<data_folder>/` を、その場で結果が返る呼び出しで読み書きします。`require-trusted-plugins=true` では、運営者の許可か、信頼済みのプラグインであることが必要です。 |
 | `tcp_listen` | 32 | いいえ | TCP ポートを開き、届いた接続を受け付けます。対象は `plugins/capabilities.toml` の `listen` が許可するものです。`require-trusted-plugins=true` の場合は、信頼済みプラグインにも明示的な許可が必要です。 |
@@ -209,7 +214,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `sockets` | `async_socket` |
 | `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers`, `connection_clicks_by_item`, `connection_use_once`, `connection_resend` |
 | `auth` | `auth_complete` |
-| `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `custom_payload_channel`, `channel_open`, `channel_close`, `player_send_payload` |
+| `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `custom_payload_channel`, `pack_registry_send`, `channel_open`, `channel_close`, `player_send_payload` |
 | `session_op` | `player_set_op_level`, `player_clear_op_level` |
 | `management_rpc` | `rpc_register` |
 | `moderation` | `player_ban_create`, `player_ban_read`, `player_ban_pardon`, `access_read`, `access_change` |
@@ -219,6 +224,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `mining_observer` | `player_mining_views`, `mining_visibility_settings`, `mining_visibility_stats` |
 | `visibility_control` | `player_visibility_profile`, `player_set_visibility_profile` |
 | `whole_world` | `argument_look` |
+| `live` | `live_event`, `live_block_get`, `live_blocks_read`, `live_block_set`, `live_block_break`, `live_block_update`, `live_signal`, `live_signal_set`, `live_tick_schedule`, `live_block_entity_read`, `live_block_entity_write`, `live_chunk_state`, `live_worlds`, `live_world`, `live_clip`, `live_collide`, `live_level_event`, `live_destroy_progress`, `live_sound`, `live_particles`, `live_game_event`, `live_explode`, `live_drops`, `live_loot`, `live_light`, `live_biome`, `live_survives`, `live_entities`, `live_entity`, `live_entity_by_uuid`, `live_entity_spawn`, `live_item_spawn`, `live_entity_remove`, `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_set`, `live_entity_read`, `live_entity_write`, `live_entity_kept`, `live_entity_keep`, `live_entity_client`, `live_entity_slot`, `live_entity_hurt`, `live_entity_ride`, `live_entity_riders`, `live_entity_stack`, `live_entity_stack_set`, `live_watchers`, `live_chunk_watchers`, `live_player`, `live_player_stack`, `live_player_stack_set`, `live_player_give`, `live_player_cooldown`, `live_player_grant`, `live_player_stat_add`, `live_player_using`, `live_menu_open`, `live_menu_slots`, `live_menu_slot`, `live_menu_number`, `live_menu_close`, `live_container`, `live_container_read`, `live_container_set`, `live_container_side`, `live_container_may`, `live_tag`, `live_resources`, `live_resource`, `live_item`, `live_burn_time`, `live_act`, `live_stack_encode`, `live_stack_decode`, `live_stack_json`, `live_may_build`, `live_craft`, `live_player_stacks`, `live_block_shape`, `live_block_entity_client`, `live_portal_exit`, `live_entity_effect`, `live_fluid_tick`, `live_scores`, `live_objective_add`, `live_score_set`, `live_player_stat_value`, `live_text_resolve`, `live_entity_level`, `live_entity_box`, `live_entity_seat`, `live_entity_held`, `live_entity_spawn_data`, `live_entity_numbered`, `live_entity_extra`, `live_entity_watch`, `live_block_projectile`, `live_entity_attacked`, `live_entity_event`, `live_tree`, `live_entity_through`, `live_dispense`, `live_entity_block_effects`, `live_may_build_as`, `live_block_boxes`, `live_may_use`, `live_entity_swing`, `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data`, `live_data_fix`, `live_block_placed`, `live_guarded` |
 | `hold_tick` | `async_wait` |
 | `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename`, `database_open`, `database_close`, `database_run`, `database_prepare`, `database_step`, `database_reset`, `database_set`, `database_columns`, `database_copy`, `database_result`, `data_folder_space`, `data_folder_set_modified` |
 | `tcp_listen` | `async_tcp_listen` |

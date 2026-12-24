@@ -15,7 +15,7 @@ Obtém o número de slots de um inventário.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 68 | 1.0 | region, server | nenhuma | `core` | independente da versão do protocolo |
+| 68 | 1.0 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_inventory_size(uint64_t ctx, uint64_t inventory);
@@ -33,7 +33,7 @@ A pilha de itens em um slot.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 69 | 1.0 | region, server | nenhuma | `core` | independente da versão do protocolo |
+| 69 | 1.0 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
@@ -52,7 +52,7 @@ Coloca uma pilha de itens em um slot. Retorna `denied` para um instantâneo some
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 70 | 1.0 | region, server | `world_write` | `core` | independente da versão do protocolo |
+| 70 | 1.0 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot, const uint8_t* item_ptr, size_t item_len);
@@ -72,7 +72,7 @@ Enfileira a abertura de uma tela de baú, bigorna ou funil sem bloco associado. 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 71 | 1.0 | region, server | `virtual` | `virtual` | independente da versão do protocolo |
+| 71 | 1.0 | region, server, live | `virtual` | `virtual` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_t menu, const uint8_t* title_ptr, size_t title_len, uint64_t* out);
@@ -92,7 +92,7 @@ Monta uma pilha de itens e valida seus componentes de dados com os codecs corres
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 72 | 1.0 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
+| 72 | 1.0 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_item_make(uint64_t ctx, uint64_t item, int32_t count, const uint8_t* components_ptr, size_t components_len, uint8_t* out_ptr, size_t out_cap);
@@ -112,7 +112,7 @@ Obtém um componente de dados de uma pilha. Se a pilha não o alterar, usa o val
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 73 | 1.0 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
+| 73 | 1.0 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint64_t component, uint8_t* out_ptr, size_t out_cap);
@@ -131,7 +131,7 @@ Começa a monitorar um menu virtual pendente uma única vez durante a chamada qu
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 221 | 1.4 | region, server | `virtual` | `virtual` | independente da versão do protocolo |
+| 221 | 1.4 | region, server, live | `virtual` | `virtual` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_inventory_track_virtual(uint64_t ctx, uint64_t inventory, int64_t key, int64_t* out);
@@ -150,7 +150,7 @@ Edita uma cópia dos espaços exibidos no seu menu aberto. As alterações são 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 222 | 1.4 | region, server | `virtual` | `virtual` | independente da versão do protocolo |
+| 222 | 1.4 | region, server, live | `virtual` | `virtual` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_inventory_edit_virtual(uint64_t ctx, uint64_t player, int64_t view, uint64_t* out);
@@ -169,7 +169,7 @@ Enfileira o fechamento do seu menu aberto. O menu só será fechado se a chamada
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 223 | 1.4 | region, server | `virtual` | `virtual` | independente da versão do protocolo |
+| 223 | 1.4 | region, server, live | `virtual` | `virtual` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_t view);
@@ -188,7 +188,7 @@ Define um novo título ao editar um baú virtual rastreado. O título e os espa�
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 231 | 1.6 | region, server | `virtual` | `virtual` | independente da versão do protocolo |
+| 231 | 1.6 | region, server, live | `virtual` | `virtual` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_inventory_set_virtual_title(uint64_t ctx, uint64_t inventory, const uint8_t* title_ptr, size_t title_len);
@@ -207,7 +207,7 @@ Lê o último número de entrega confirmado para este plugin e o remetente de um
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 237 | 1.6 | region, server | `world_write` | `core` | independente da versão do protocolo |
+| 237 | 1.6 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_grant_sequence(uint64_t ctx, uint64_t player, int64_t* out);
@@ -225,7 +225,7 @@ Prepara uma entrega integral nos 36 espaços da barra rápida e do inventário d
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 238 | 1.6 | region, server | `world_write` | `core` | independente da versão do protocolo |
+| 238 | 1.6 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* items_ptr, size_t items_len);
@@ -245,7 +245,7 @@ Substitui a descrição deste plugin no inventário e no recipiente aberto de um
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 246 | 1.7 | region, server | nenhuma | `core` | independente da versão do protocolo |
+| 246 | 1.7 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);
@@ -264,7 +264,7 @@ Lê um item escrito como em um comando, por exemplo `minecraft:stick[max_stack_s
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 516 | 1.23 | region, global, server | nenhuma | `core` | independente da versão do protocolo |
+| 516 | 1.23 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_item_parse(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);
@@ -470,7 +470,7 @@ Uma pilha de itens que uma versão mais antiga do Minecraft salvou, como esta a 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 538 | 1.23 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
+| 538 | 1.23 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_item_upgrade(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
@@ -509,7 +509,7 @@ Uma pilha de itens como um pacote para um cliente a tem, para um pacote que um p
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 620 | 1.23 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
+| 620 | 1.23 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_item_to_packet(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, uint8_t* out_ptr, size_t out_cap);
@@ -527,7 +527,7 @@ A pilha de itens que um pacote para um cliente tem em um ponto. `bad_argument` o
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 621 | 1.23 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
+| 621 | 1.23 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_item_from_packet(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);

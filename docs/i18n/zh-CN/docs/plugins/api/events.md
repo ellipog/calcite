@@ -15,7 +15,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## status_ping
 
-客户端向服务器列表发出了探测请求。更改字段会更改应答；自 1.21 起，取消会不作应答并关闭连接。
+客户端向服务器列表发出了探测请求。更改字段会更改应答；自 1.23 起，取消会不作应答并关闭连接。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -99,7 +99,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `reason` | `text` | 是 | 向玩家显示的原因。 |
-| `by_plugin` | `bool` | 否 | 是否由插件通过 `player_kick` 发起，而不是 `/kick`。自 1.21 起。 |
+| `by_plugin` | `bool` | 否 | 是否由插件通过 `player_kick` 发起，而不是 `/kick`。自 1.23 起。 |
 
 ## player_move_block
 
@@ -159,11 +159,11 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `world` | [`handle:world`](README.md#handles) | 是 | 玩家重生的世界。 |
 | `at` | `vec3` | 是 | 玩家的重生位置。 |
-| `yaw` | `f32` | 是 | 玩家将面朝的方向。自 1.21 起。 |
-| `pitch` | `f32` | 是 | 抬头或低头的角度。自 1.21 起。 |
-| `kind` | `str` | 否 | 在何处重生：`bed`、`anchor`、由命令或插件指定位置的 `forced`，或 `world`。自 1.21 起。 |
-| `missing` | `bool` | 否 | 玩家的床或重生锚是否已不存在。自 1.21 起。 |
-| `ends` | `bool` | 否 | 是否来自末地的片尾字幕，而不是死亡。自 1.21 起。 |
+| `yaw` | `f32` | 是 | 玩家将面朝的方向。自 1.23 起。 |
+| `pitch` | `f32` | 是 | 抬头或低头的角度。自 1.23 起。 |
+| `kind` | `str` | 否 | 在何处重生：`bed`、`anchor`、由命令或插件指定位置的 `forced`，或 `world`。自 1.23 起。 |
+| `missing` | `bool` | 否 | 玩家的床或重生锚是否已不存在。自 1.23 起。 |
+| `ends` | `bool` | 否 | 是否来自末地的片尾字幕，而不是死亡。自 1.23 起。 |
 
 ## player_chat
 
@@ -209,7 +209,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `face` | [`enum:Face`](types.md#face) | 否 | 被点击的方块面。 |
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 使用的手。 |
 | `item` | `item` | 否 | 该手持有的物品；空手时省略。 可选。 |
-| `at` | `vec3` | 否 | 点击方块的位置，以世界坐标表示。自 1.21 起。 |
+| `at` | `vec3` | 否 | 点击方块的位置，以世界坐标表示。自 1.23 起。 |
 
 ## player_interact_entity
 
@@ -224,7 +224,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 使用的手。 |
-| `at` | `vec3` | 否 | 点击实体的位置，以其脚部为原点。自 1.21 起。 |
+| `at` | `vec3` | 否 | 点击实体的位置，以其脚部为原点。自 1.23 起。 |
 
 ## block_break
 
@@ -257,7 +257,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `pos` | `block_pos` | 否 | 放置位置。 |
 | `state` | `u32` | 是 | 其运行时方块状态 ID。 |
 | `against` | `block_pos` | 否 | 放置时所依附的方块。 |
-| `hand` | [`enum:Hand`](types.md#hand) | 否 | 拿着方块的那只手。自 1.21 起。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 拿着方块的那只手。自 1.23 起。 |
 
 ## item_drop
 
@@ -387,22 +387,22 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | 否 | 实体生成的原因。 |
-| `why` | `str` | 否 | 生成的原因，比 `reason` 更详细：例如 `natural`、`spawner`、`trial_spawner`、`spawner_egg`、`breeding`、`raid`、`slime_split`、`reinforcements`、`build_wither`、`lightning`、`command`，插件生成的为 `custom`，都不是时为 `default`。以后可能增加。1.21 起的宿主会发送。 可选。 |
-| `kind` | `str` | 否 | 它的类型，例如 `minecraft:zombie`。1.21 起的宿主会发送。 可选。 |
-| `world` | [`handle:world`](README.md#handles) | 否 | 它所在的世界。1.21 起的宿主会发送。 可选。 |
-| `at` | `vec3` | 否 | 它出现的位置。1.21 起的宿主会发送。 可选。 |
-| `placer` | [`handle:player`](README.md#handles) | 否 | 放置它的玩家，适用于由物品放置的实体：画、物品展示框、船、矿车、盔甲架、末地水晶或坐垫。1.21 起的宿主会发送。 可选。 |
-| `on` | `block_pos` | 否 | `placer` 放置时所对的方块。1.21 起的宿主会发送。 可选。 |
-| `face` | [`enum:Face`](types.md#face) | 否 | 该方块的面。1.21 起的宿主会发送。 可选。 |
-| `hand` | [`enum:Hand`](types.md#hand) | 否 | `placer` 使用的手。1.21 起的宿主会发送。 可选。 |
-| `stack` | `item` | 否 | `placer` 手持的物品。1.21 起的宿主会发送。 可选。 |
-| `made_of` | [`handle:entity`](README.md#handles) | 否 | 转变为它的原实体。`why` 说明转变方式：`infection`、`cured`、`drowned`、`frozen`、`piglin_zombified`、`lightning`、`metamorphosis` 或 `sheared`。原实体此时仍在，取消后会留下来。1.21 起的宿主会发送。 可选。 |
-| `dropper` | [`handle:entity`](README.md#handles) | 否 | 如果是物品，则为掉落它的实体。1.21 起的宿主会发送。 可选。 |
-| `bolt` | [`handle:entity`](README.md#handles) | 否 | 使 `made_of` 转变为它的闪电。1.21 起的宿主会发送。 可选。 |
-| `spawner` | `block_pos` | 否 | 如果来自方块，则为生成它的刷怪笼或试炼刷怪笼。1.21 起的宿主会发送。 可选。 |
-| `thrower` | [`handle:player`](README.md#handles) | 否 | 投掷它的玩家，适用于由物品投出的实体：雪球、鸡蛋、末影珍珠、药水、附魔之瓶、风弹、三叉戟或烟花火箭。此时 `hand` 和 `stack` 是该玩家的。1.21 起的宿主会发送。 可选。 |
-| `spends` | `bool` | 是 | 投掷是否消耗一个 `stack`。1.21 起的宿主会发送。 可选。 |
-| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。1.21 起的宿主会发送。 可选。 |
+| `why` | `str` | 否 | 生成的原因，比 `reason` 更详细：例如 `natural`、`spawner`、`trial_spawner`、`spawner_egg`、`breeding`、`raid`、`slime_split`、`reinforcements`、`build_wither`、`lightning`、`command`，插件生成的为 `custom`，都不是时为 `default`。以后可能增加。1.23 起的宿主会发送。 可选。 |
+| `kind` | `str` | 否 | 它的类型，例如 `minecraft:zombie`。1.23 起的宿主会发送。 可选。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 它所在的世界。1.23 起的宿主会发送。 可选。 |
+| `at` | `vec3` | 否 | 它出现的位置。1.23 起的宿主会发送。 可选。 |
+| `placer` | [`handle:player`](README.md#handles) | 否 | 放置它的玩家，适用于由物品放置的实体：画、物品展示框、船、矿车、盔甲架、末地水晶或坐垫。1.23 起的宿主会发送。 可选。 |
+| `on` | `block_pos` | 否 | `placer` 放置时所对的方块。1.23 起的宿主会发送。 可选。 |
+| `face` | [`enum:Face`](types.md#face) | 否 | 该方块的面。1.23 起的宿主会发送。 可选。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | `placer` 使用的手。1.23 起的宿主会发送。 可选。 |
+| `stack` | `item` | 否 | `placer` 手持的物品。1.23 起的宿主会发送。 可选。 |
+| `made_of` | [`handle:entity`](README.md#handles) | 否 | 转变为它的原实体。`why` 说明转变方式：`infection`、`cured`、`drowned`、`frozen`、`piglin_zombified`、`lightning`、`metamorphosis` 或 `sheared`。原实体此时仍在，取消后会留下来。1.23 起的宿主会发送。 可选。 |
+| `dropper` | [`handle:entity`](README.md#handles) | 否 | 如果是物品，则为掉落它的实体。1.23 起的宿主会发送。 可选。 |
+| `bolt` | [`handle:entity`](README.md#handles) | 否 | 使 `made_of` 转变为它的闪电。1.23 起的宿主会发送。 可选。 |
+| `spawner` | `block_pos` | 否 | 如果来自方块，则为生成它的刷怪笼或试炼刷怪笼。1.23 起的宿主会发送。 可选。 |
+| `thrower` | [`handle:player`](README.md#handles) | 否 | 投掷它的玩家，适用于由物品投出的实体：雪球、鸡蛋、末影珍珠、药水、附魔之瓶、风弹、三叉戟或烟花火箭。此时 `hand` 和 `stack` 是该玩家的。1.23 起的宿主会发送。 可选。 |
+| `spends` | `bool` | 是 | 投掷是否消耗一个 `stack`。1.23 起的宿主会发送。 可选。 |
+| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。1.23 起的宿主会发送。 可选。 |
 
 ## entity_remove
 
@@ -416,10 +416,10 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。它已经不在了，只有 `body` 说明它原来是什么。 |
 | `reason` | `str` | 否 | 原版的移除原因：`killed`、`discarded`、`unloaded_to_chunk` 或 `changed_dimension`。 |
-| `why` | `str` | 否 | 离开的原因，比 `reason` 更详细：`death`、`despawn`、`drop`、`explode`、`hit`、`merge`、`out_of_world`、`pickup`、`plugin`、`transformation`、`unload`、`world` 或 `discard`。1.21 起的宿主会发送。 可选。 |
-| `body` | `nbt` | 否 | 它原来是什么：带有 `id` 和 `UUID` 的保存数据。1.21 起的宿主会发送。 可选。 |
-| `world` | [`handle:world`](README.md#handles) | 否 | 它原来所在的世界。1.21 起的宿主会发送。 可选。 |
-| `at` | `vec3` | 否 | 它原来的位置。1.21 起的宿主会发送。 可选。 |
+| `why` | `str` | 否 | 离开的原因，比 `reason` 更详细：`death`、`despawn`、`drop`、`explode`、`hit`、`merge`、`out_of_world`、`pickup`、`plugin`、`transformation`、`unload`、`world` 或 `discard`。1.23 起的宿主会发送。 可选。 |
+| `body` | `nbt` | 否 | 它原来是什么：带有 `id` 和 `UUID` 的保存数据。1.23 起的宿主会发送。 可选。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 它原来所在的世界。1.23 起的宿主会发送。 可选。 |
+| `at` | `vec3` | 否 | 它原来的位置。1.23 起的宿主会发送。 可选。 |
 
 ## entity_damage
 
@@ -434,17 +434,17 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `source` | [`handle:registry_entry`](README.md#handles) | 否 | 伤害类型。 |
 | `attacker` | [`handle:entity`](README.md#handles) | 否 | 攻击实体（如有）。 可选。 |
-| `direct` | [`handle:entity`](README.md#handles) | 否 | 命中的实体，仅在与 `attacker` 不同时提供，例如箭。1.21 起的宿主会发送。 可选。 |
+| `direct` | [`handle:entity`](README.md#handles) | 否 | 命中的实体，仅在与 `attacker` 不同时提供，例如箭。1.23 起的宿主会发送。 可选。 |
 | `amount` | `f32` | 是 | 盾牌和护甲减免前的伤害。在伤害冷却期间，只是超出上次攻击的部分。须为不小于 0 的有限值。 |
 | `knockback` | `f64` | 是 | 伤害自带的推开力度。须为不小于 0 的有限值。 |
-| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。1.21 起的宿主会发送。 可选。 |
-| `guards` | `nbt` | 否 | 保护它的东西，每项都是 double，不起作用时省略。还要从 `amount` 中扣除的，依次为：`shield`，举起的盾牌挡下的比例；`armor` 和 `toughness`，护甲值与韧性；`resistance` 和 `enchantments`，各自减去的比例；`absorption`，伤害吸收的点数。`amount` 中已经算入的：`last`，上次攻击覆盖的部分；`cold`，寒冷对它多造成的倍数；`hat`，头盔减去的比例。在 Calcite 1.21 中添加。 可选。 |
-| `final` | `f32` | 是 | 从不发送。设置后，无论有何防护，都正好扣除这么多，但伤害吸收仍会先抵掉它的部分。须为不小于 0 的有限值。在 Calcite 1.21 中添加。 可选。 |
-| `critical` | `bool` | 否 | 是否为玩家的暴击。在 Calcite 1.21 中添加。 可选。 |
+| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。1.23 起的宿主会发送。 可选。 |
+| `guards` | `nbt` | 否 | 保护它的东西，每项都是 double，不起作用时省略。还要从 `amount` 中扣除的，依次为：`shield`，举起的盾牌挡下的比例；`armor` 和 `toughness`，护甲值与韧性；`resistance` 和 `enchantments`，各自减去的比例；`absorption`，伤害吸收的点数。`amount` 中已经算入的：`last`，上次攻击覆盖的部分；`cold`，寒冷对它多造成的倍数；`hat`，头盔减去的比例。在 Calcite 1.23 中添加。 可选。 |
+| `final` | `f32` | 是 | 从不发送。设置后，无论有何防护，都正好扣除这么多，但伤害吸收仍会先抵掉它的部分。须为不小于 0 的有限值。在 Calcite 1.23 中添加。 可选。 |
+| `critical` | `bool` | 否 | 是否为玩家的暴击。在 Calcite 1.23 中添加。 可选。 |
 
 ## entity_death
 
-一个生物即将死亡。取消后它会以 `revive` 的生命值存活，且不掉落任何东西（在 Calcite 1.21 中添加）。此时击杀者已获得击杀归属，袭击者也已离开袭击。
+一个生物即将死亡。取消后它会以 `revive` 的生命值存活，且不掉落任何东西（在 Calcite 1.23 中添加）。此时击杀者已获得击杀归属，袭击者也已离开袭击。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -460,11 +460,11 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `source` | [`handle:registry_entry`](README.md#handles) | 否 | 导致受害者死亡的伤害类型（如已知）。 可选。 |
 | `attacker` | [`handle:player`](README.md#handles) | 否 | 造成致命伤害的在线玩家（如已知）。获得击杀归属的玩家可能不同。 可选。 |
 | `direct` | `bool` | 否 | 已知两个实体时，表示伤害是否由致因实体直接造成。 可选。 |
-| `revive` | `f32` | 是 | 取消死亡后剩余的生命值，大于 0 且不超过其最大生命值。省略时为最大生命值。在 Calcite 1.21 中添加。 可选。 |
-| `sound` | `str` | 是 | 它死亡时播放的声音 ID，例如 `minecraft:entity.zombie.death`。省略时听不到声音。在 Calcite 1.21 中添加。 可选。 |
-| `sound_category` | `str` | 是 | 该声音的类别，使用 `/playsound` 中的名称，例如 `hostile`。在 Calcite 1.21 中添加。 可选。 |
-| `sound_volume` | `f32` | 是 | 音量，1 为正常。在 Calcite 1.21 中添加。 可选。 |
-| `sound_pitch` | `f32` | 是 | 音高，1 为正常。在 Calcite 1.21 中添加。 可选。 |
+| `revive` | `f32` | 是 | 取消死亡后剩余的生命值，大于 0 且不超过其最大生命值。省略时为最大生命值。在 Calcite 1.23 中添加。 可选。 |
+| `sound` | `str` | 是 | 它死亡时播放的声音 ID，例如 `minecraft:entity.zombie.death`。省略时听不到声音。在 Calcite 1.23 中添加。 可选。 |
+| `sound_category` | `str` | 是 | 该声音的类别，使用 `/playsound` 中的名称，例如 `hostile`。在 Calcite 1.23 中添加。 可选。 |
+| `sound_volume` | `f32` | 是 | 音量，1 为正常。在 Calcite 1.23 中添加。 可选。 |
+| `sound_pitch` | `f32` | 是 | 音高，1 为正常。在 Calcite 1.23 中添加。 可选。 |
 
 ## entity_heal
 
@@ -518,7 +518,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `projectile` | [`handle:entity`](README.md#handles) | 否 | 弹射物。 |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 被击中的实体（如有）。 可选。 |
 | `pos` | `block_pos` | 否 | 被击中的方块（如有）。 可选。 |
-| `face` | [`enum:Face`](types.md#face) | 否 | 该方块的面。在 Calcite 1.21 中添加。 可选。 |
+| `face` | [`enum:Face`](types.md#face) | 否 | 该方块的面。在 Calcite 1.23 中添加。 可选。 |
 
 ## explosion
 
@@ -538,10 +538,10 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `cause` | `i32` | 否 | 爆炸的种类，使用 `world_guards_set` 的原因编号：4 为 TNT，5 为苦力怕，6 为火球，7 为凋灵，8 为其他。1.11 起的宿主会发送。 可选。 |
 | `source` | `str` | 否 | 爆炸实体的类型，例如 `minecraft:tnt`；没有实体时为空，例如床。1.11 起的宿主会发送。 可选。 |
 | `actor` | `nbt` | 否 | 引发爆炸者。服务器知道时，为一个复合标签，其中 `uuid` 为四个整数。1.11 起的宿主会发送。 可选。 |
-| `entity` | [`handle:entity`](README.md#handles) | 否 | 爆炸的实体，前提是它还在世界中。点燃的 TNT 和末地水晶此时已经消失。1.21 起的宿主会发送。 可选。 |
-| `uuid` | `str` | 否 | 爆炸实体的 UUID，无论它是否还在，只要服务器知道。1.21 起的宿主会发送。 可选。 |
-| `fire` | `bool` | 是 | 是否在破坏方块的地方留下火。1.21 起的宿主会发送。 可选。 |
-| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。1.21 起的宿主会发送。 可选。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 爆炸的实体，前提是它还在世界中。点燃的 TNT 和末地水晶此时已经消失。1.23 起的宿主会发送。 可选。 |
+| `uuid` | `str` | 否 | 爆炸实体的 UUID，无论它是否还在，只要服务器知道。1.23 起的宿主会发送。 可选。 |
+| `fire` | `bool` | 是 | 是否在破坏方块的地方留下火。1.23 起的宿主会发送。 可选。 |
+| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。1.23 起的宿主会发送。 可选。 |
 
 ## entity_target
 
@@ -555,8 +555,8 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 生物。 |
 | `target` | [`handle:entity`](README.md#handles) | 是 | 新目标；没有目标时省略。 可选。 |
-| `was` | [`handle:entity`](README.md#handles) | 否 | 现有目标；没有时省略。1.21 起的宿主会发送。 可选。 |
-| `why` | `str` | 否 | 原因：`closest_player`、`closest_entity`、`target_attacked_entity`、`target_attacked_nearby_entity`、`target_attacked_owner`、`owner_attacked_target`、`defend_village`、`collision` 或 `reinforcement_target`；放弃目标时为 `forgot_target` 或 `target_died`。1.21 起的宿主会发送。 可选。 |
+| `was` | [`handle:entity`](README.md#handles) | 否 | 现有目标；没有时省略。1.23 起的宿主会发送。 可选。 |
+| `why` | `str` | 否 | 原因：`closest_player`、`closest_entity`、`target_attacked_entity`、`target_attacked_nearby_entity`、`target_attacked_owner`、`owner_attacked_target`、`defend_village`、`collision` 或 `reinforcement_target`；放弃目标时为 `forgot_target` 或 `target_died`。1.23 起的宿主会发送。 可选。 |
 
 ## portal_use
 
@@ -571,11 +571,11 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `from` | [`handle:world`](README.md#handles) | 否 | 实体离开的世界。 |
 | `to` | [`handle:world`](README.md#handles) | 是 | 实体前往的世界。下界传送门可以修改，玩家通过末地传送门时也可以；其他情况会返回 `denied`。只有玩家能在所在的世界内被带往别处：其他实体会留在原地。 |
-| `kind` | `str` | 否 | 类型：`nether`、`end` 或 `gateway`。1.21 起的宿主会发送。 可选。 |
-| `at` | `vec3` | 是 | 在那里寻找出口之前的目的地。下界传送门可以修改；玩家通过末地传送门时也可以，此时玩家会被送到该确切位置。1.21 起的宿主会发送。 可选。 |
-| `search_radius` | `i32` | 是 | 在那里寻找传送门的范围，以方块计，最大 256。仅用于下界传送门，自 1.21 起。 可选。 |
-| `creates` | `bool` | 是 | 找不到传送门时是否建造一个。不建造则玩家哪里也不去。仅用于下界传送门，自 1.21 起。 可选。 |
-| `creation_radius` | `i32` | 是 | 寻找建造位置的范围，最大 64。仅用于下界传送门，自 1.21 起。 可选。 |
+| `kind` | `str` | 否 | 类型：`nether`、`end` 或 `gateway`。1.23 起的宿主会发送。 可选。 |
+| `at` | `vec3` | 是 | 在那里寻找出口之前的目的地。下界传送门可以修改；玩家通过末地传送门时也可以，此时玩家会被送到该确切位置。1.23 起的宿主会发送。 可选。 |
+| `search_radius` | `i32` | 是 | 在那里寻找传送门的范围，以方块计，最大 256。仅用于下界传送门，自 1.23 起。 可选。 |
+| `creates` | `bool` | 是 | 找不到传送门时是否建造一个。不建造则玩家哪里也不去。仅用于下界传送门，自 1.23 起。 可选。 |
+| `creation_radius` | `i32` | 是 | 寻找建造位置的范围，最大 64。仅用于下界传送门，自 1.23 起。 可选。 |
 
 ## chunk_load
 
@@ -590,8 +590,8 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
 | `chunk` | [`handle:chunk`](README.md#handles) | 否 | 区块。 |
 | `generated` | `bool` | 否 | 是否刚刚生成。 |
-| `x` | `i32` | 否 | 区块的 X 坐标，以区块为单位。1.21 起的宿主会发送。 可选。 |
-| `z` | `i32` | 否 | 区块的 Z 坐标，以区块为单位。1.21 起的宿主会发送。 可选。 |
+| `x` | `i32` | 否 | 区块的 X 坐标，以区块为单位。1.23 起的宿主会发送。 可选。 |
+| `z` | `i32` | 否 | 区块的 Z 坐标，以区块为单位。1.23 起的宿主会发送。 可选。 |
 
 ## chunk_unload
 
@@ -605,8 +605,8 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
 | `chunk` | [`handle:chunk`](README.md#handles) | 否 | 区块。 |
-| `x` | `i32` | 否 | 区块的 X 坐标，以区块为单位。1.21 起的宿主会发送。 可选。 |
-| `z` | `i32` | 否 | 区块的 Z 坐标，以区块为单位。1.21 起的宿主会发送。 可选。 |
+| `x` | `i32` | 否 | 区块的 X 坐标，以区块为单位。1.23 起的宿主会发送。 可选。 |
+| `z` | `i32` | 否 | 区块的 Z 坐标，以区块为单位。1.23 起的宿主会发送。 可选。 |
 
 ## block_physics
 
@@ -668,9 +668,9 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
 | `raining` | `bool` | 是 | 是否下雨。 |
 | `thundering` | `bool` | 是 | 是否打雷。 |
-| `was_raining` | `bool` | 否 | 之前是否下雨。1.21 起的宿主会发送。 可选。 |
-| `was_thundering` | `bool` | 否 | 之前是否打雷。1.21 起的宿主会发送。 可选。 |
-| `cause` | `i32` | 否 | 改变天气的原因：0 为天气自身，1 为睡过一夜，2 为插件，3 为命令。1.21 起的宿主会发送。 可选。 |
+| `was_raining` | `bool` | 否 | 之前是否下雨。1.23 起的宿主会发送。 可选。 |
+| `was_thundering` | `bool` | 否 | 之前是否打雷。1.23 起的宿主会发送。 可选。 |
+| `cause` | `i32` | 否 | 改变天气的原因：0 为天气自身，1 为睡过一夜，2 为插件，3 为命令。1.23 起的宿主会发送。 可选。 |
 
 ## tick_start
 
@@ -854,7 +854,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## player_death
 
-玩家即将死亡，此时尚未通知任何人，也尚未掉落任何东西。取消后玩家会以 `revive` 的生命值存活，死亡的其他后果都不会发生（在 Calcite 1.21 中添加）。开启 `keepInventory`（或处于旁观模式）时，`drops` 为空且 `xp` 为 0。带有消失诅咒的物品和其他战利品表不在 `drops` 中。
+玩家即将死亡，此时尚未通知任何人，也尚未掉落任何东西。取消后玩家会以 `revive` 的生命值存活，死亡的其他后果都不会发生（在 Calcite 1.23 中添加）。开启 `keepInventory`（或处于旁观模式）时，`drops` 为空且 `xp` 为 0。带有消失诅咒的物品和其他战利品表不在 `drops` 中。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -871,20 +871,20 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `direct` | `bool` | 否 | 已知两个实体时，表示伤害是否由致因实体直接造成。 可选。 |
 | `killer` | [`handle:player`](README.md#handles) | 否 | 获得击杀归属的在线玩家（如有）。 可选。 |
 | `weapon` | `item` | 否 | 受害者死亡时获得击杀归属的玩家的武器快照。 可选。 |
-| `message` | `text` | 是 | 告知所有人并显示在死亡界面上的内容。省略时不通知任何人，界面也不显示原因。在 Calcite 1.21 中添加。 可选。 |
-| `screen_message` | `text` | 是 | 死亡界面显示的内容，代替 `message`。在 Calcite 1.21 中添加。 可选。 |
-| `show_messages` | `bool` | 是 | 是否显示 `message`。除非处理程序更改，否则以 `showDeathMessages` 为准。在 Calcite 1.21 中添加。 可选。 |
-| `keep_inventory` | `bool` | 是 | 是否保留携带的物品。除非处理程序更改，否则以 `keepInventory` 为准。`drops` 无论如何都会掉落。在 Calcite 1.21 中添加。 可选。 |
-| `keep_level` | `bool` | 是 | 是否保留经验。除非处理程序更改，否则以 `keepInventory` 为准。`xp` 无论如何都会掉落。在 Calcite 1.21 中添加。 可选。 |
-| `keep_items` | `list:item` | 是 | 失去其他物品时仍保留的物品。请将它们从 `drops` 中移除，否则每件会变成两件。在 Calcite 1.21 中添加。 可选。 |
-| `respawn_xp` | `i32` | 是 | 重生时获得的经验点数，除非 `keep_level` 已开启。在 Calcite 1.21 中添加。 可选。 |
-| `respawn_level` | `i32` | 是 | 重生时的等级（加上 `respawn_xp` 之前），除非 `keep_level` 已开启。在 Calcite 1.21 中添加。 可选。 |
-| `respawn_total_xp` | `i32` | 是 | 重生时的总经验（加上 `respawn_xp` 之前），除非 `keep_level` 已开启。在 Calcite 1.21 中添加。 可选。 |
-| `revive` | `f32` | 是 | 取消死亡后剩余的生命值，大于 0 且不超过其最大生命值。省略时为最大生命值。在 Calcite 1.21 中添加。 可选。 |
-| `sound` | `str` | 是 | 玩家死亡时其他人听到的声音 ID，例如 `minecraft:entity.player.death`。省略时听不到声音。在 Calcite 1.21 中添加。 可选。 |
-| `sound_category` | `str` | 是 | 该声音的类别，使用 `/playsound` 中的名称，例如 `player`。在 Calcite 1.21 中添加。 可选。 |
-| `sound_volume` | `f32` | 是 | 音量，1 为正常。在 Calcite 1.21 中添加。 可选。 |
-| `sound_pitch` | `f32` | 是 | 音高，1 为正常。在 Calcite 1.21 中添加。 可选。 |
+| `message` | `text` | 是 | 告知所有人并显示在死亡界面上的内容。省略时不通知任何人，界面也不显示原因。在 Calcite 1.23 中添加。 可选。 |
+| `screen_message` | `text` | 是 | 死亡界面显示的内容，代替 `message`。在 Calcite 1.23 中添加。 可选。 |
+| `show_messages` | `bool` | 是 | 是否显示 `message`。除非处理程序更改，否则以 `showDeathMessages` 为准。在 Calcite 1.23 中添加。 可选。 |
+| `keep_inventory` | `bool` | 是 | 是否保留携带的物品。除非处理程序更改，否则以 `keepInventory` 为准。`drops` 无论如何都会掉落。在 Calcite 1.23 中添加。 可选。 |
+| `keep_level` | `bool` | 是 | 是否保留经验。除非处理程序更改，否则以 `keepInventory` 为准。`xp` 无论如何都会掉落。在 Calcite 1.23 中添加。 可选。 |
+| `keep_items` | `list:item` | 是 | 失去其他物品时仍保留的物品。请将它们从 `drops` 中移除，否则每件会变成两件。在 Calcite 1.23 中添加。 可选。 |
+| `respawn_xp` | `i32` | 是 | 重生时获得的经验点数，除非 `keep_level` 已开启。在 Calcite 1.23 中添加。 可选。 |
+| `respawn_level` | `i32` | 是 | 重生时的等级（加上 `respawn_xp` 之前），除非 `keep_level` 已开启。在 Calcite 1.23 中添加。 可选。 |
+| `respawn_total_xp` | `i32` | 是 | 重生时的总经验（加上 `respawn_xp` 之前），除非 `keep_level` 已开启。在 Calcite 1.23 中添加。 可选。 |
+| `revive` | `f32` | 是 | 取消死亡后剩余的生命值，大于 0 且不超过其最大生命值。省略时为最大生命值。在 Calcite 1.23 中添加。 可选。 |
+| `sound` | `str` | 是 | 玩家死亡时其他人听到的声音 ID，例如 `minecraft:entity.player.death`。省略时听不到声音。在 Calcite 1.23 中添加。 可选。 |
+| `sound_category` | `str` | 是 | 该声音的类别，使用 `/playsound` 中的名称，例如 `player`。在 Calcite 1.23 中添加。 可选。 |
+| `sound_volume` | `f32` | 是 | 音量，1 为正常。在 Calcite 1.23 中添加。 可选。 |
+| `sound_pitch` | `f32` | 是 | 音高，1 为正常。在 Calcite 1.23 中添加。 可选。 |
 
 ## player_swing
 
@@ -900,9 +900,9 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 主手。 |
 | `item` | `item` | 否 | 主手中的物品堆，空手时省略。 可选。 |
 | `sneaking` | `bool` | 否 | 服务器是否认为玩家正在潜行。 |
-| `block` | `block_pos` | 否 | 玩家看着的方块（在触及范围内且前面没有实体时）。自 1.21 起。 可选。 |
-| `face` | [`enum:Face`](types.md#face) | 否 | 玩家看着的那个方块的面。自 1.21 起。 可选。 |
-| `entity` | [`handle:entity`](README.md#handles) | 否 | 玩家看着的实体，前提是在其触及范围内且前面没有方块。自 1.21 起。 可选。 |
+| `block` | `block_pos` | 否 | 玩家看着的方块（在触及范围内且前面没有实体时）。自 1.23 起。 可选。 |
+| `face` | [`enum:Face`](types.md#face) | 否 | 玩家看着的那个方块的面。自 1.23 起。 可选。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 玩家看着的实体，前提是在其触及范围内且前面没有方块。自 1.23 起。 可选。 |
 
 ## player_slot_change
 
@@ -1133,9 +1133,9 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `sneaking` | `bool` | 否 | 服务器是否认为玩家正在潜行。 |
 | `handled` | `bool` | 是 | 设为 true 可替代正常使用。服务器保留物品，只应用指定的冷却时间。 |
 | `cooldown_ticks` | `i32` | 是 | 替代使用时，0 表示无冷却，1 到 72000 表示物品原冷却组的游戏刻数。 |
-| `block` | `block_pos` | 否 | 玩家触及范围内所看的方块，忽略其前面的实体。自 1.21 起。 可选。 |
-| `face` | [`enum:Face`](types.md#face) | 否 | 所看的那一面。自 1.21 起。 可选。 |
-| `at` | `vec3` | 否 | 所看的位置，以世界坐标表示。自 1.21 起。 可选。 |
+| `block` | `block_pos` | 否 | 玩家触及范围内所看的方块，忽略其前面的实体。自 1.23 起。 可选。 |
+| `face` | [`enum:Face`](types.md#face) | 否 | 所看的那一面。自 1.23 起。 可选。 |
+| `at` | `vec3` | 否 | 所看的位置，以世界坐标表示。自 1.23 起。 可选。 |
 
 ## player_crafted
 
@@ -1274,7 +1274,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体，也可能是玩家。 |
-| `aimed` | `bool` | 否 | 是否是攻击本身，而不是也波及该实体的横扫或突刺。在 Calcite 1.21 中添加。 可选。 |
+| `aimed` | `bool` | 否 | 是否是攻击本身，而不是也波及该实体的横扫或突刺。在 Calcite 1.23 中添加。 可选。 |
 
 ## player_boxes_changed
 

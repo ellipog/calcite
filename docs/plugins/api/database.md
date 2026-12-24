@@ -15,7 +15,7 @@ Opens a database, or makes it. The folder it's in must be there. A plugin can ha
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 600 | 1.23 | region, global, net, server | `data_folder` | `data_folder` | version-resilient |
+| 600 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | version-resilient |
 
 ```c
 int32_t calcite_v1_database_open(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t flags, uint8_t* out_ptr, size_t out_cap);
@@ -34,7 +34,7 @@ Closes a database and drops its statements. A transaction left open is rolled ba
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 601 | 1.23 | region, global, net, server | `data_folder` | `data_folder` | version-resilient |
+| 601 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | version-resilient |
 
 ```c
 int32_t calcite_v1_database_close(uint64_t ctx, uint32_t database, uint8_t* out_ptr, size_t out_cap);
@@ -52,7 +52,7 @@ Runs every statement in a text, without giving their rows.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 602 | 1.23 | region, global, net, server | `data_folder` | `data_folder` | version-resilient |
+| 602 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | version-resilient |
 
 ```c
 int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint32_t later, uint8_t* out_ptr, size_t out_cap);
@@ -72,7 +72,7 @@ Compiles the first statement in a text.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 603 | 1.23 | region, global, net, server | `data_folder` | `data_folder` | version-resilient |
+| 603 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | version-resilient |
 
 ```c
 int32_t calcite_v1_database_prepare(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint8_t* out_ptr, size_t out_cap);
@@ -91,7 +91,7 @@ Runs a statement until it ends or has given enough rows. The reply's code is SQL
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 604 | 1.23 | region, global, net, server | `data_folder` | `data_folder` | version-resilient |
+| 604 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | version-resilient |
 
 ```c
 int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t start, const uint8_t* values_ptr, size_t values_len, uint32_t most, uint32_t later, uint8_t* out_ptr, size_t out_cap);
@@ -113,7 +113,7 @@ Has a statement go back to its start and give up its locks, or drops it. The rep
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 605 | 1.23 | region, global, net, server | `data_folder` | `data_folder` | version-resilient |
+| 605 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | version-resilient |
 
 ```c
 int32_t calcite_v1_database_reset(uint64_t ctx, uint32_t statement, uint32_t drop, uint8_t* out_ptr, size_t out_cap);
@@ -132,7 +132,7 @@ Changes a setting of a database's connection.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 606 | 1.23 | region, global, net, server | `data_folder` | `data_folder` | version-resilient |
+| 606 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | version-resilient |
 
 ```c
 int32_t calcite_v1_database_set(uint64_t ctx, uint32_t database, uint32_t setting, int64_t value, uint8_t* out_ptr, size_t out_cap);
@@ -152,7 +152,7 @@ Says where the columns of a statement's rows come from.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 607 | 1.23 | region, global, net, server | `data_folder` | `data_folder` | version-resilient |
+| 607 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | version-resilient |
 
 ```c
 int32_t calcite_v1_database_columns(uint64_t ctx, uint32_t statement, uint8_t* out_ptr, size_t out_cap);
@@ -170,7 +170,7 @@ Copies a database into a file in the data folder, or such a file over the databa
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 608 | 1.23 | region, global, net, server | `data_folder` | `data_folder` | version-resilient |
+| 608 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | version-resilient |
 
 ```c
 int32_t calcite_v1_database_copy(uint64_t ctx, uint32_t database, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len, uint32_t restore, uint8_t* out_ptr, size_t out_cap);
@@ -191,7 +191,7 @@ Gives the reply of a call that went on off the tick, once.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 609 | 1.23 | region, global, net, server | `data_folder` | `data_folder` | version-resilient |
+| 609 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | version-resilient |
 
 ```c
 int32_t calcite_v1_database_result(uint64_t ctx, uint32_t call, uint32_t wait, uint8_t* out_ptr, size_t out_cap);

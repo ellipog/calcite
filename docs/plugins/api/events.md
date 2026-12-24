@@ -438,13 +438,13 @@ A player or a mob is about to be hurt. Cancelling it undoes the hit as if it nev
 | `amount` | `f32` | yes | The damage before a shield and armor, and during the damage cooldown only what's past the last hit. Finite and at least 0. |
 | `knockback` | `f64` | yes | The strength of the push that comes with the damage. Finite and at least 0. |
 | `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Hosts from 1.21 on send it. Optional. |
-| `guards` | `nbt` | no | What protects it, each a double and left out where it does nothing. Still to be taken off `amount`, in this order: `shield`, the part a raised shield takes, `armor` and `toughness`, its points, `resistance` and `enchantments`, the part each takes, and `absorption`, its points. In `amount` already: `last`, what the last hit covers, `cold`, how much more cold hurts it, and `hat`, the part its helmet takes. Added in Calcite 1.21. Optional. |
-| `final` | `f32` | yes | Never sent. Set it to have exactly that much taken, whatever protects it, though absorption still takes its part first. Finite and at least 0. Added in Calcite 1.21. Optional. |
-| `critical` | `bool` | no | Whether it's a player's critical hit. Added in Calcite 1.21. Optional. |
+| `guards` | `nbt` | no | What protects it, each a double and left out where it does nothing. Still to be taken off `amount`, in this order: `shield`, the part a raised shield takes, `armor` and `toughness`, its points, `resistance` and `enchantments`, the part each takes, and `absorption`, its points. In `amount` already: `last`, what the last hit covers, `cold`, how much more cold hurts it, and `hat`, the part its helmet takes. Added in Calcite 1.23. Optional. |
+| `final` | `f32` | yes | Never sent. Set it to have exactly that much taken, whatever protects it, though absorption still takes its part first. Finite and at least 0. Added in Calcite 1.23. Optional. |
+| `critical` | `bool` | no | Whether it's a player's critical hit. Added in Calcite 1.23. Optional. |
 
 ## entity_death
 
-A mob is dying. Cancelling keeps it alive with `revive` health, and nothing drops (added in Calcite 1.21). By then its killer has the credit, and a raider has left its raid.
+A mob is dying. Cancelling keeps it alive with `revive` health, and nothing drops (added in Calcite 1.23). By then its killer has the credit, and a raider has left its raid.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -460,11 +460,11 @@ A mob is dying. Cancelling keeps it alive with `revive` health, and nothing drop
 | `source` | [`handle:registry_entry`](README.md#handles) | no | Damage type that killed the victim, when known. Optional. |
 | `attacker` | [`handle:player`](README.md#handles) | no | Connected player who caused the lethal damage, if known. Kill credit can differ. Optional. |
 | `direct` | `bool` | no | Whether the causing entity dealt the damage itself, when both entities are known. Optional. |
-| `revive` | `f32` | yes | The health it's left with where the death is cancelled, more than 0 and up to its most. Left out, it's its most. Added in Calcite 1.21. Optional. |
-| `sound` | `str` | yes | The ID of the sound it dies with, such as `minecraft:entity.zombie.death`. Left out, nothing is heard. Added in Calcite 1.21. Optional. |
-| `sound_category` | `str` | yes | What that sound plays as, by the name `/playsound` has for it, such as `hostile`. Added in Calcite 1.21. Optional. |
-| `sound_volume` | `f32` | yes | Its volume, 1 for normal. Added in Calcite 1.21. Optional. |
-| `sound_pitch` | `f32` | yes | Its pitch, 1 for normal. Added in Calcite 1.21. Optional. |
+| `revive` | `f32` | yes | The health it's left with where the death is cancelled, more than 0 and up to its most. Left out, it's its most. Added in Calcite 1.23. Optional. |
+| `sound` | `str` | yes | The ID of the sound it dies with, such as `minecraft:entity.zombie.death`. Left out, nothing is heard. Added in Calcite 1.23. Optional. |
+| `sound_category` | `str` | yes | What that sound plays as, by the name `/playsound` has for it, such as `hostile`. Added in Calcite 1.23. Optional. |
+| `sound_volume` | `f32` | yes | Its volume, 1 for normal. Added in Calcite 1.23. Optional. |
+| `sound_pitch` | `f32` | yes | Its pitch, 1 for normal. Added in Calcite 1.23. Optional. |
 
 ## entity_heal
 
@@ -518,7 +518,7 @@ A projectile is about to hit an entity or a block. Cancelling an entity hit lets
 | `projectile` | [`handle:entity`](README.md#handles) | no | The projectile. |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity hit, if any. Optional. |
 | `pos` | `block_pos` | no | The block hit, if any. Optional. |
-| `face` | [`enum:Face`](types.md#face) | no | The side of that block. Added in Calcite 1.21. Optional. |
+| `face` | [`enum:Face`](types.md#face) | no | The side of that block. Added in Calcite 1.23. Optional. |
 
 ## explosion
 
@@ -854,7 +854,7 @@ A player attacked or used a spawned fake entity. Only its owning plugin receives
 
 ## player_death
 
-A player is dying, before anybody's told and before anything drops. Cancelling keeps them alive with `revive` health, and nothing else of it happens (added in Calcite 1.21). With `keepInventory` on (or for a spectator), `drops` is empty and `xp` is 0. Items with Curse of Vanishing and separate loot tables aren't in `drops`.
+A player is dying, before anybody's told and before anything drops. Cancelling keeps them alive with `revive` health, and nothing else of it happens (added in Calcite 1.23). With `keepInventory` on (or for a spectator), `drops` is empty and `xp` is 0. Items with Curse of Vanishing and separate loot tables aren't in `drops`.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -871,20 +871,20 @@ A player is dying, before anybody's told and before anything drops. Cancelling k
 | `direct` | `bool` | no | Whether the causing entity dealt the damage itself, when both entities are known. Optional. |
 | `killer` | [`handle:player`](README.md#handles) | no | Connected player credited for the kill, if any. Optional. |
 | `weapon` | `item` | no | The credited player's weapon at death, as a snapshot. Optional. |
-| `message` | `text` | yes | What everyone is told and the death screen shows. Left out, nobody's told and the screen gives no reason. Added in Calcite 1.21. Optional. |
-| `screen_message` | `text` | yes | What the death screen shows instead of `message`. Added in Calcite 1.21. Optional. |
-| `show_messages` | `bool` | yes | Whether `message` is shown at all, as `showDeathMessages` says unless a handler changes it. Added in Calcite 1.21. Optional. |
-| `keep_inventory` | `bool` | yes | Whether they keep what they carry, as `keepInventory` says unless a handler changes it. `drops` drops either way. Added in Calcite 1.21. Optional. |
-| `keep_level` | `bool` | yes | Whether they keep their experience, as `keepInventory` says unless a handler changes it. `xp` drops either way. Added in Calcite 1.21. Optional. |
-| `keep_items` | `list:item` | yes | Items they're left with when they lose the rest. Take them out of `drops`, or there are two of each. Added in Calcite 1.21. Optional. |
-| `respawn_xp` | `i32` | yes | Experience points they get when they respawn, unless `keep_level` is set. Added in Calcite 1.21. Optional. |
-| `respawn_level` | `i32` | yes | The level they respawn with, before `respawn_xp`, unless `keep_level` is set. Added in Calcite 1.21. Optional. |
-| `respawn_total_xp` | `i32` | yes | The total experience they respawn with, before `respawn_xp`, unless `keep_level` is set. Added in Calcite 1.21. Optional. |
-| `revive` | `f32` | yes | The health they're left with where the death is cancelled, more than 0 and up to their most. Left out, it's their most. Added in Calcite 1.21. Optional. |
-| `sound` | `str` | yes | The ID of the sound others hear as they die, such as `minecraft:entity.player.death`. Left out, nothing is heard. Added in Calcite 1.21. Optional. |
-| `sound_category` | `str` | yes | What that sound plays as, by the name `/playsound` has for it, such as `player`. Added in Calcite 1.21. Optional. |
-| `sound_volume` | `f32` | yes | Its volume, 1 for normal. Added in Calcite 1.21. Optional. |
-| `sound_pitch` | `f32` | yes | Its pitch, 1 for normal. Added in Calcite 1.21. Optional. |
+| `message` | `text` | yes | What everyone is told and the death screen shows. Left out, nobody's told and the screen gives no reason. Added in Calcite 1.23. Optional. |
+| `screen_message` | `text` | yes | What the death screen shows instead of `message`. Added in Calcite 1.23. Optional. |
+| `show_messages` | `bool` | yes | Whether `message` is shown at all, as `showDeathMessages` says unless a handler changes it. Added in Calcite 1.23. Optional. |
+| `keep_inventory` | `bool` | yes | Whether they keep what they carry, as `keepInventory` says unless a handler changes it. `drops` drops either way. Added in Calcite 1.23. Optional. |
+| `keep_level` | `bool` | yes | Whether they keep their experience, as `keepInventory` says unless a handler changes it. `xp` drops either way. Added in Calcite 1.23. Optional. |
+| `keep_items` | `list:item` | yes | Items they're left with when they lose the rest. Take them out of `drops`, or there are two of each. Added in Calcite 1.23. Optional. |
+| `respawn_xp` | `i32` | yes | Experience points they get when they respawn, unless `keep_level` is set. Added in Calcite 1.23. Optional. |
+| `respawn_level` | `i32` | yes | The level they respawn with, before `respawn_xp`, unless `keep_level` is set. Added in Calcite 1.23. Optional. |
+| `respawn_total_xp` | `i32` | yes | The total experience they respawn with, before `respawn_xp`, unless `keep_level` is set. Added in Calcite 1.23. Optional. |
+| `revive` | `f32` | yes | The health they're left with where the death is cancelled, more than 0 and up to their most. Left out, it's their most. Added in Calcite 1.23. Optional. |
+| `sound` | `str` | yes | The ID of the sound others hear as they die, such as `minecraft:entity.player.death`. Left out, nothing is heard. Added in Calcite 1.23. Optional. |
+| `sound_category` | `str` | yes | What that sound plays as, by the name `/playsound` has for it, such as `player`. Added in Calcite 1.23. Optional. |
+| `sound_volume` | `f32` | yes | Its volume, 1 for normal. Added in Calcite 1.23. Optional. |
+| `sound_pitch` | `f32` | yes | Its pitch, 1 for normal. Added in Calcite 1.23. Optional. |
 
 ## player_swing
 
@@ -1274,7 +1274,7 @@ A player is about to hit an entity in reach with their own hand: a mob, another 
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity, a player among them. |
-| `aimed` | `bool` | no | Whether it's the hit itself, not a sweep or a stab that also reaches the entity. Added in Calcite 1.21. Optional. |
+| `aimed` | `bool` | no | Whether it's the hit itself, not a sweep or a stab that also reaches the entity. Added in Calcite 1.23. Optional. |
 
 ## player_boxes_changed
 

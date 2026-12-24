@@ -15,7 +15,7 @@ Felttypene tilsvarer NBT-tagger. Heltall, flyttall og boolske verdier bruker sin
 
 ## status_ping
 
-En klient pinget serveren fra serverlisten. Endrer du feltene, endres svaret, og siden 1.21 lukker avbryting tilkoblingen uten svar.
+En klient pinget serveren fra serverlisten. Endrer du feltene, endres svaret, og siden 1.23 lukker avbryting tilkoblingen uten svar.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -99,7 +99,7 @@ En spiller er i ferd med å bli kicket. Avbryter du, får spilleren bli.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `reason` | `text` | ja | Grunnen spilleren får se. |
-| `by_plugin` | `bool` | nei | Om en plugin ba om det med `player_kick`, og ikke `/kick`. Siden 1.21. |
+| `by_plugin` | `bool` | nei | Om en plugin ba om det med `player_kick`, og ikke `/kick`. Siden 1.23. |
 
 ## player_move_block
 
@@ -159,11 +159,11 @@ En spiller respawner.
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `world` | [`handle:world`](README.md#handles) | ja | Verdenen spilleren respawner i. |
 | `at` | `vec3` | ja | Hvor spilleren respawner. |
-| `yaw` | `f32` | ja | Hvilken vei de kommer til å se. Siden 1.21. |
-| `pitch` | `f32` | ja | Hvor langt opp eller ned. Siden 1.21. |
-| `kind` | `str` | nei | Hva de kommer tilbake ved: `bed`, `anchor`, `forced` for et sted en kommando eller en plugin ga dem, eller `world`. Siden 1.21. |
-| `missing` | `bool` | nei | Om sengen eller ankeret deres er borte. Siden 1.21. |
-| `ends` | `bool` | nei | Om de kommer fra rulleteksten i Enden og ikke fra døden. Siden 1.21. |
+| `yaw` | `f32` | ja | Hvilken vei de kommer til å se. Siden 1.23. |
+| `pitch` | `f32` | ja | Hvor langt opp eller ned. Siden 1.23. |
+| `kind` | `str` | nei | Hva de kommer tilbake ved: `bed`, `anchor`, `forced` for et sted en kommando eller en plugin ga dem, eller `world`. Siden 1.23. |
+| `missing` | `bool` | nei | Om sengen eller ankeret deres er borte. Siden 1.23. |
+| `ends` | `bool` | nei | Om de kommer fra rulleteksten i Enden og ikke fra døden. Siden 1.23. |
 
 ## player_chat
 
@@ -209,7 +209,7 @@ En spiller brukte et item på en blokk eller klikket på den med tom hånd.
 | `face` | [`enum:Face`](types.md#face) | nei | Siden spilleren klikket på. |
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden spilleren brukte. |
 | `item` | `item` | nei | Itemet i den hånden. Utelates hvis hånden er tom. Valgfritt. |
-| `at` | `vec3` | nei | Hvor på blokken vedkommende klikket, som et sted i verdenen. Siden 1.21. |
+| `at` | `vec3` | nei | Hvor på blokken vedkommende klikket, som et sted i verdenen. Siden 1.23. |
 
 ## player_interact_entity
 
@@ -224,7 +224,7 @@ En spiller brukte et item på en entitet eller klikket på den med tom hånd.
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden spilleren brukte. |
-| `at` | `vec3` | nei | Hvor på entiteten vedkommende klikket, målt fra føttene dens. Siden 1.21. |
+| `at` | `vec3` | nei | Hvor på entiteten vedkommende klikket, målt fra føttene dens. Siden 1.23. |
 
 ## block_break
 
@@ -257,7 +257,7 @@ En spiller er i ferd med å plassere en blokk. Hendelsen utløses før serveren 
 | `pos` | `block_pos` | nei | Hvor blokken ble plassert. |
 | `state` | `u32` | ja | Blokktilstandens kjøretids-ID. |
 | `against` | `block_pos` | nei | Blokken den ble plassert mot. |
-| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som holder blokken. Siden 1.21. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som holder blokken. Siden 1.23. |
 
 ## item_drop
 
@@ -387,22 +387,22 @@ En entitet er i ferd med å komme inn i verdenen sin. Avbryter du, slipper den i
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nei | Hvorfor entiteten spawner. |
-| `why` | `str` | nei | Hvorfor den spawner, mer nøyaktig enn `reason`: et ord som `natural`, `spawner`, `trial_spawner`, `spawner_egg`, `breeding`, `raid`, `slime_split`, `reinforcements`, `build_wither`, `lightning`, `command`, `custom` for en plugins, eller `default` når ingen av dem passer. Det kan komme flere. Sendes av verter fra 1.21. Valgfritt. |
-| `kind` | `str` | nei | Typen, for eksempel `minecraft:zombie`. Sendes av verter fra 1.21. Valgfritt. |
-| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. Sendes av verter fra 1.21. Valgfritt. |
-| `at` | `vec3` | nei | Hvor den kommer. Sendes av verter fra 1.21. Valgfritt. |
-| `placer` | [`handle:player`](README.md#handles) | nei | Spilleren som setter den ned, for det som settes ned fra en gjenstand: et maleri, en ramme, en båt, en gruvevogn, et rustningsstativ, en enderkrystall eller en pute. Sendes av verter fra 1.21. Valgfritt. |
-| `on` | `block_pos` | nei | Blokken `placer` setter den ned på. Sendes av verter fra 1.21. Valgfritt. |
-| `face` | [`enum:Face`](types.md#face) | nei | Siden av den blokken. Sendes av verter fra 1.21. Valgfritt. |
-| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden `placer` bruker. Sendes av verter fra 1.21. Valgfritt. |
-| `stack` | `item` | nei | Gjenstanden `placer` holder. Sendes av verter fra 1.21. Valgfritt. |
-| `made_of` | [`handle:entity`](README.md#handles) | nei | Entiteten som blir til denne. `why` sier hvordan: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` eller `sheared`. Den er der fortsatt, og blir hvis dette avbrytes. Sendes av verter fra 1.21. Valgfritt. |
-| `dropper` | [`handle:entity`](README.md#handles) | nei | Entiteten som slipper den, for en gjenstand. Sendes av verter fra 1.21. Valgfritt. |
-| `bolt` | [`handle:entity`](README.md#handles) | nei | Lynet som gjør `made_of` til denne. Sendes av verter fra 1.21. Valgfritt. |
-| `spawner` | `block_pos` | nei | Spawneren eller prøvespawneren den kommer fra, når det er en blokk. Sendes av verter fra 1.21. Valgfritt. |
-| `thrower` | [`handle:player`](README.md#handles) | nei | Spilleren som kaster den, for det som kastes fra en gjenstand: en snøball, et egg, en enderperle, en eliksir, en erfaringsflaske, en vindladning, en trefork eller en fyrverkerirakett. `hand` og `stack` er da deres. Sendes av verter fra 1.21. Valgfritt. |
-| `spends` | `bool` | ja | Om kastet bruker opp én av `stack`. Sendes av verter fra 1.21. Valgfritt. |
-| `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Sendes av verter fra 1.21. Valgfritt. |
+| `why` | `str` | nei | Hvorfor den spawner, mer nøyaktig enn `reason`: et ord som `natural`, `spawner`, `trial_spawner`, `spawner_egg`, `breeding`, `raid`, `slime_split`, `reinforcements`, `build_wither`, `lightning`, `command`, `custom` for en plugins, eller `default` når ingen av dem passer. Det kan komme flere. Sendes av verter fra 1.23. Valgfritt. |
+| `kind` | `str` | nei | Typen, for eksempel `minecraft:zombie`. Sendes av verter fra 1.23. Valgfritt. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. Sendes av verter fra 1.23. Valgfritt. |
+| `at` | `vec3` | nei | Hvor den kommer. Sendes av verter fra 1.23. Valgfritt. |
+| `placer` | [`handle:player`](README.md#handles) | nei | Spilleren som setter den ned, for det som settes ned fra en gjenstand: et maleri, en ramme, en båt, en gruvevogn, et rustningsstativ, en enderkrystall eller en pute. Sendes av verter fra 1.23. Valgfritt. |
+| `on` | `block_pos` | nei | Blokken `placer` setter den ned på. Sendes av verter fra 1.23. Valgfritt. |
+| `face` | [`enum:Face`](types.md#face) | nei | Siden av den blokken. Sendes av verter fra 1.23. Valgfritt. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden `placer` bruker. Sendes av verter fra 1.23. Valgfritt. |
+| `stack` | `item` | nei | Gjenstanden `placer` holder. Sendes av verter fra 1.23. Valgfritt. |
+| `made_of` | [`handle:entity`](README.md#handles) | nei | Entiteten som blir til denne. `why` sier hvordan: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` eller `sheared`. Den er der fortsatt, og blir hvis dette avbrytes. Sendes av verter fra 1.23. Valgfritt. |
+| `dropper` | [`handle:entity`](README.md#handles) | nei | Entiteten som slipper den, for en gjenstand. Sendes av verter fra 1.23. Valgfritt. |
+| `bolt` | [`handle:entity`](README.md#handles) | nei | Lynet som gjør `made_of` til denne. Sendes av verter fra 1.23. Valgfritt. |
+| `spawner` | `block_pos` | nei | Spawneren eller prøvespawneren den kommer fra, når det er en blokk. Sendes av verter fra 1.23. Valgfritt. |
+| `thrower` | [`handle:player`](README.md#handles) | nei | Spilleren som kaster den, for det som kastes fra en gjenstand: en snøball, et egg, en enderperle, en eliksir, en erfaringsflaske, en vindladning, en trefork eller en fyrverkerirakett. `hand` og `stack` er da deres. Sendes av verter fra 1.23. Valgfritt. |
+| `spends` | `bool` | ja | Om kastet bruker opp én av `stack`. Sendes av verter fra 1.23. Valgfritt. |
+| `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Sendes av verter fra 1.23. Valgfritt. |
 
 ## entity_remove
 
@@ -416,10 +416,10 @@ En entitet gikk ut av verdenen: drept, forkastet, despawnet, lastet ut eller på
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. Den er borte, så bare `body` sier hva den var. |
 | `reason` | `str` | nei | Vanillas grunn til fjerning: `killed`, `discarded`, `unloaded_to_chunk` eller `changed_dimension`. |
-| `why` | `str` | nei | Hvorfor den ble borte, mer nøyaktig enn `reason`: `death`, `despawn`, `drop`, `explode`, `hit`, `merge`, `out_of_world`, `pickup`, `plugin`, `transformation`, `unload`, `world` eller `discard`. Sendes av verter fra 1.21. Valgfritt. |
-| `body` | `nbt` | nei | Hva den var: de lagrede dataene med `id` og `UUID`. Sendes av verter fra 1.21. Valgfritt. |
-| `world` | [`handle:world`](README.md#handles) | nei | Verdenen den var i. Sendes av verter fra 1.21. Valgfritt. |
-| `at` | `vec3` | nei | Hvor den var. Sendes av verter fra 1.21. Valgfritt. |
+| `why` | `str` | nei | Hvorfor den ble borte, mer nøyaktig enn `reason`: `death`, `despawn`, `drop`, `explode`, `hit`, `merge`, `out_of_world`, `pickup`, `plugin`, `transformation`, `unload`, `world` eller `discard`. Sendes av verter fra 1.23. Valgfritt. |
+| `body` | `nbt` | nei | Hva den var: de lagrede dataene med `id` og `UUID`. Sendes av verter fra 1.23. Valgfritt. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen den var i. Sendes av verter fra 1.23. Valgfritt. |
+| `at` | `vec3` | nei | Hvor den var. Sendes av verter fra 1.23. Valgfritt. |
 
 ## entity_damage
 
@@ -434,17 +434,17 @@ En spiller eller en mob er i ferd med å bli skadet. Avbryter du, er det som om 
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `source` | [`handle:registry_entry`](README.md#handles) | nei | Skadetype. |
 | `attacker` | [`handle:entity`](README.md#handles) | nei | Entiteten som angriper, hvis det er en. Valgfritt. |
-| `direct` | [`handle:entity`](README.md#handles) | nei | Det som traff, når det ikke er `attacker`, for eksempel pilen. Sendes av verter fra 1.21. Valgfritt. |
+| `direct` | [`handle:entity`](README.md#handles) | nei | Det som traff, når det ikke er `attacker`, for eksempel pilen. Sendes av verter fra 1.23. Valgfritt. |
 | `amount` | `f32` | ja | Skaden før skjold og rustning. I ventetiden mellom skader er det bare det som overstiger forrige treff. Et endelig tall på minst 0. |
 | `knockback` | `f64` | ja | Styrken på skyvet som følger med skaden. Et endelig tall på minst 0. |
-| `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Sendes av verter fra 1.21. Valgfritt. |
-| `guards` | `nbt` | nei | Det som beskytter den, hver del en double som mangler når den ikke gjør noe. Det som fortsatt skal trekkes fra `amount`, i denne rekkefølgen: `shield`, delen et hevet skjold tar, `armor` og `toughness`, poengene, `resistance` og `enchantments`, delen hver av dem tar, og `absorption`, poengene. Det som allerede er med i `amount`: `last`, det forrige treff dekker, `cold`, hvor mye mer kulde skader den, og `hat`, delen hjelmen tar. Lagt til i Calcite 1.21. Valgfritt. |
-| `final` | `f32` | ja | Sendes aldri. Sett det for å få trukket fra akkurat så mye, uansett beskyttelse, men absorpsjon tar fortsatt sin del først. Et endelig tall på minst 0. Lagt til i Calcite 1.21. Valgfritt. |
-| `critical` | `bool` | nei | Om det er et kritisk treff fra en spiller. Lagt til i Calcite 1.21. Valgfritt. |
+| `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Sendes av verter fra 1.23. Valgfritt. |
+| `guards` | `nbt` | nei | Det som beskytter den, hver del en double som mangler når den ikke gjør noe. Det som fortsatt skal trekkes fra `amount`, i denne rekkefølgen: `shield`, delen et hevet skjold tar, `armor` og `toughness`, poengene, `resistance` og `enchantments`, delen hver av dem tar, og `absorption`, poengene. Det som allerede er med i `amount`: `last`, det forrige treff dekker, `cold`, hvor mye mer kulde skader den, og `hat`, delen hjelmen tar. Lagt til i Calcite 1.23. Valgfritt. |
+| `final` | `f32` | ja | Sendes aldri. Sett det for å få trukket fra akkurat så mye, uansett beskyttelse, men absorpsjon tar fortsatt sin del først. Et endelig tall på minst 0. Lagt til i Calcite 1.23. Valgfritt. |
+| `critical` | `bool` | nei | Om det er et kritisk treff fra en spiller. Lagt til i Calcite 1.23. Valgfritt. |
 
 ## entity_death
 
-En mob er i ferd med å dø. Hvis hendelsen avbrytes, lever den videre med `revive` i helse, og ingenting slippes (lagt til i Calcite 1.21). Da har den som drepte moben alt fått æren, og en raider har forlatt raidet sitt.
+En mob er i ferd med å dø. Hvis hendelsen avbrytes, lever den videre med `revive` i helse, og ingenting slippes (lagt til i Calcite 1.23). Da har den som drepte moben alt fått æren, og en raider har forlatt raidet sitt.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -460,11 +460,11 @@ En mob er i ferd med å dø. Hvis hendelsen avbrytes, lever den videre med `revi
 | `source` | [`handle:registry_entry`](README.md#handles) | nei | Skadetypen som tok livet av offeret, hvis den er kjent. Valgfritt. |
 | `attacker` | [`handle:player`](README.md#handles) | nei | Tilkoblet spiller som forårsaket den dødelige skaden, hvis kjent. En annen kan få æren for drapet. Valgfritt. |
 | `direct` | `bool` | nei | Om entiteten som forårsaket skaden selv påførte den, når begge entitetene er kjent. Valgfritt. |
-| `revive` | `f32` | ja | Helsen den sitter igjen med hvis døden avbrytes, mer enn 0 og høyst det meste den kan ha. Mangler feltet, får den full helse. Lagt til i Calcite 1.21. Valgfritt. |
-| `sound` | `str` | ja | ID-en til lyden den dør med, for eksempel `minecraft:entity.zombie.death`. Mangler feltet, høres ingenting. Lagt til i Calcite 1.21. Valgfritt. |
-| `sound_category` | `str` | ja | Hva lyden spilles som, med navnet `/playsound` har for det, for eksempel `hostile`. Lagt til i Calcite 1.21. Valgfritt. |
-| `sound_volume` | `f32` | ja | Lydstyrken, 1 er vanlig. Lagt til i Calcite 1.21. Valgfritt. |
-| `sound_pitch` | `f32` | ja | Tonehøyden, 1 er vanlig. Lagt til i Calcite 1.21. Valgfritt. |
+| `revive` | `f32` | ja | Helsen den sitter igjen med hvis døden avbrytes, mer enn 0 og høyst det meste den kan ha. Mangler feltet, får den full helse. Lagt til i Calcite 1.23. Valgfritt. |
+| `sound` | `str` | ja | ID-en til lyden den dør med, for eksempel `minecraft:entity.zombie.death`. Mangler feltet, høres ingenting. Lagt til i Calcite 1.23. Valgfritt. |
+| `sound_category` | `str` | ja | Hva lyden spilles som, med navnet `/playsound` har for det, for eksempel `hostile`. Lagt til i Calcite 1.23. Valgfritt. |
+| `sound_volume` | `f32` | ja | Lydstyrken, 1 er vanlig. Lagt til i Calcite 1.23. Valgfritt. |
+| `sound_pitch` | `f32` | ja | Tonehøyden, 1 er vanlig. Lagt til i Calcite 1.23. Valgfritt. |
 
 ## entity_heal
 
@@ -518,7 +518,7 @@ Et prosjektil er i ferd med å treffe en entitet eller en blokk. Avbryter du et 
 | `projectile` | [`handle:entity`](README.md#handles) | nei | Prosjektilet. |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten som eventuelt ble truffet. Valgfritt. |
 | `pos` | `block_pos` | nei | Blokken som eventuelt ble truffet. Valgfritt. |
-| `face` | [`enum:Face`](types.md#face) | nei | Siden av den blokken. Lagt til i Calcite 1.21. Valgfritt. |
+| `face` | [`enum:Face`](types.md#face) | nei | Siden av den blokken. Lagt til i Calcite 1.23. Valgfritt. |
 
 ## explosion
 
@@ -538,10 +538,10 @@ En eksplosjon skal ødelegge blokker og skade entiteter. Avbrytes den, stoppes a
 | `cause` | `i32` | nei | Hva slags eksplosjon det er, med årsaksnumrene til `world_guards_set`: 4 for TNT, 5 for creeper, 6 for ildkule, 7 for wither og 8 for alle andre. Sendes av verter fra 1.11. Valgfritt. |
 | `source` | `str` | nei | Typen til entiteten som eksploderte, for eksempel `minecraft:tnt`, eller tom uten noen, som med en seng. Sendes av verter fra 1.11. Valgfritt. |
 | `actor` | `nbt` | nei | Den som utløste den, som et compound med `uuid` i fire heltall, når serveren vet det. Sendes av verter fra 1.11. Valgfritt. |
-| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten som eksploderte, hvis den fortsatt er i verdenen. Tent TNT og enderkrystaller er borte da. Sendes av verter fra 1.21. Valgfritt. |
-| `uuid` | `str` | nei | UUID-en til entiteten som eksploderte, borte eller ikke, når serveren vet den. Sendes av verter fra 1.21. Valgfritt. |
-| `fire` | `bool` | ja | Om den etterlater ild der den ødelegger blokker. Sendes av verter fra 1.21. Valgfritt. |
-| `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Sendes av verter fra 1.21. Valgfritt. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten som eksploderte, hvis den fortsatt er i verdenen. Tent TNT og enderkrystaller er borte da. Sendes av verter fra 1.23. Valgfritt. |
+| `uuid` | `str` | nei | UUID-en til entiteten som eksploderte, borte eller ikke, når serveren vet den. Sendes av verter fra 1.23. Valgfritt. |
+| `fire` | `bool` | ja | Om den etterlater ild der den ødelegger blokker. Sendes av verter fra 1.23. Valgfritt. |
+| `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Sendes av verter fra 1.23. Valgfritt. |
 
 ## entity_target
 
@@ -555,8 +555,8 @@ En mob skal til å velge et mål, eller gir opp det den har. Avbryter du, blir d
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Moben. |
 | `target` | [`handle:entity`](README.md#handles) | ja | Det nye målet. Utelates hvis moben ikke har noe mål. Valgfritt. |
-| `was` | [`handle:entity`](README.md#handles) | nei | Målet den har. Utelates hvis den ikke har noe. Sendes av verter fra 1.21. Valgfritt. |
-| `why` | `str` | nei | Hvorfor: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` eller `reinforcement_target`, eller `forgot_target` eller `target_died` når den gir opp målet. Sendes av verter fra 1.21. Valgfritt. |
+| `was` | [`handle:entity`](README.md#handles) | nei | Målet den har. Utelates hvis den ikke har noe. Sendes av verter fra 1.23. Valgfritt. |
+| `why` | `str` | nei | Hvorfor: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` eller `reinforcement_target`, eller `forgot_target` eller `target_died` når den gir opp målet. Sendes av verter fra 1.23. Valgfritt. |
 
 ## portal_use
 
@@ -571,11 +571,11 @@ En spiller eller en annen entitet er på vei gjennom en portal, før utgangen by
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `from` | [`handle:world`](README.md#handles) | nei | Verdenen den forlater. |
 | `to` | [`handle:world`](README.md#handles) | ja | Verdenen den skal til. Den kan endres for en Nether-portal, og når en spiller går gjennom en Ende-portal. Ellers svarer endringen `denied`. Bare en spiller kan ledes innenfor verdenen de er i: en annen entitet blir der den er. |
-| `kind` | `str` | nei | Hva slags: `nether`, `end` eller `gateway`. Sendes av verter fra 1.21. Valgfritt. |
-| `at` | `vec3` | ja | Hvor den sender dem, før en utgang er funnet der. Kan endres for en Nether-portal, og når en spiller går gjennom en Ende-portal, som da sender dem til akkurat det stedet. Sendes av verter fra 1.21. Valgfritt. |
-| `search_radius` | `i32` | ja | Hvor langt unna den leter etter en portal der, i blokker, høyst 256. Bare for en Nether-portal, siden 1.21. Valgfritt. |
-| `creates` | `bool` | ja | Om det bygges en portal når ingen finnes. Uten en går de ingen steder. Bare for en Nether-portal, siden 1.21. Valgfritt. |
-| `creation_radius` | `i32` | ja | Hvor langt unna den leter etter plass til å bygge en, høyst 64. Bare for en Nether-portal, siden 1.21. Valgfritt. |
+| `kind` | `str` | nei | Hva slags: `nether`, `end` eller `gateway`. Sendes av verter fra 1.23. Valgfritt. |
+| `at` | `vec3` | ja | Hvor den sender dem, før en utgang er funnet der. Kan endres for en Nether-portal, og når en spiller går gjennom en Ende-portal, som da sender dem til akkurat det stedet. Sendes av verter fra 1.23. Valgfritt. |
+| `search_radius` | `i32` | ja | Hvor langt unna den leter etter en portal der, i blokker, høyst 256. Bare for en Nether-portal, siden 1.23. Valgfritt. |
+| `creates` | `bool` | ja | Om det bygges en portal når ingen finnes. Uten en går de ingen steder. Bare for en Nether-portal, siden 1.23. Valgfritt. |
+| `creation_radius` | `i32` | ja | Hvor langt unna den leter etter plass til å bygge en, høyst 64. Bare for en Nether-portal, siden 1.23. Valgfritt. |
 
 ## chunk_load
 
@@ -590,8 +590,8 @@ En chunk ble lastet inn i regionen.
 | `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
 | `chunk` | [`handle:chunk`](README.md#handles) | nei | Chunken. |
 | `generated` | `bool` | nei | Om chunken nettopp ble generert. |
-| `x` | `i32` | nei | X-en dens, i chunker. Sendes av verter fra 1.21. Valgfritt. |
-| `z` | `i32` | nei | Z-en dens, i chunker. Sendes av verter fra 1.21. Valgfritt. |
+| `x` | `i32` | nei | X-en dens, i chunker. Sendes av verter fra 1.23. Valgfritt. |
+| `z` | `i32` | nei | Z-en dens, i chunker. Sendes av verter fra 1.23. Valgfritt. |
 
 ## chunk_unload
 
@@ -605,8 +605,8 @@ En chunk skal lastes ut.
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
 | `chunk` | [`handle:chunk`](README.md#handles) | nei | Chunken. |
-| `x` | `i32` | nei | X-en dens, i chunker. Sendes av verter fra 1.21. Valgfritt. |
-| `z` | `i32` | nei | Z-en dens, i chunker. Sendes av verter fra 1.21. Valgfritt. |
+| `x` | `i32` | nei | X-en dens, i chunker. Sendes av verter fra 1.23. Valgfritt. |
+| `z` | `i32` | nei | Z-en dens, i chunker. Sendes av verter fra 1.23. Valgfritt. |
 
 ## block_physics
 
@@ -668,9 +668,9 @@ Været i en verden endres.
 | `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
 | `raining` | `bool` | ja | Om det regner. |
 | `thundering` | `bool` | ja | Om det tordner. |
-| `was_raining` | `bool` | nei | Om det regnet før. Sendes av verter fra 1.21. Valgfritt. |
-| `was_thundering` | `bool` | nei | Om det tordnet før. Sendes av verter fra 1.21. Valgfritt. |
-| `cause` | `i32` | nei | Hva som endrer det: 0 for været selv, 1 for en natt noen sov gjennom, 2 for en plugin og 3 for en kommando. Sendes av verter fra 1.21. Valgfritt. |
+| `was_raining` | `bool` | nei | Om det regnet før. Sendes av verter fra 1.23. Valgfritt. |
+| `was_thundering` | `bool` | nei | Om det tordnet før. Sendes av verter fra 1.23. Valgfritt. |
+| `cause` | `i32` | nei | Hva som endrer det: 0 for været selv, 1 for en natt noen sov gjennom, 2 for en plugin og 3 for en kommando. Sendes av verter fra 1.23. Valgfritt. |
 
 ## tick_start
 
@@ -854,7 +854,7 @@ En spiller angrep eller brukte en falsk entitet som hadde spawnet. Bare pluginen
 
 ## player_death
 
-En spiller er i ferd med å dø. Hendelsen kommer før noen får vite det og før noe slippes. Hvis den avbrytes, lever spilleren videre med `revive` i helse, og resten av døden skjer ikke (lagt til i Calcite 1.21). Når `keepInventory` er på eller spilleren er i spectator, er `drops` tom og `xp` lik 0. Items med Curse of Vanishing og egne loot tables er ikke med i `drops`.
+En spiller er i ferd med å dø. Hendelsen kommer før noen får vite det og før noe slippes. Hvis den avbrytes, lever spilleren videre med `revive` i helse, og resten av døden skjer ikke (lagt til i Calcite 1.23). Når `keepInventory` er på eller spilleren er i spectator, er `drops` tom og `xp` lik 0. Items med Curse of Vanishing og egne loot tables er ikke med i `drops`.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -871,20 +871,20 @@ En spiller er i ferd med å dø. Hendelsen kommer før noen får vite det og fø
 | `direct` | `bool` | nei | Om entiteten som forårsaket skaden selv påførte den, når begge entitetene er kjent. Valgfritt. |
 | `killer` | [`handle:player`](README.md#handles) | nei | Tilkoblet spiller som får æren for drapet, hvis det finnes en. Valgfritt. |
 | `weapon` | `item` | nei | Øyeblikksbilde av våpenet til spilleren som får æren for drapet, da offeret døde. Valgfritt. |
-| `message` | `text` | ja | Det alle får vite, og som dødsskjermen viser. Mangler feltet, får ingen vite noe, og skjermen gir ingen grunn. Lagt til i Calcite 1.21. Valgfritt. |
-| `screen_message` | `text` | ja | Det dødsskjermen viser i stedet for `message`. Lagt til i Calcite 1.21. Valgfritt. |
-| `show_messages` | `bool` | ja | Om `message` vises i det hele tatt, slik `showDeathMessages` sier hvis ingen håndterer endrer det. Lagt til i Calcite 1.21. Valgfritt. |
-| `keep_inventory` | `bool` | ja | Om spilleren beholder det de bærer, slik `keepInventory` sier hvis ingen håndterer endrer det. `drops` slippes uansett. Lagt til i Calcite 1.21. Valgfritt. |
-| `keep_level` | `bool` | ja | Om spilleren beholder erfaringen sin, slik `keepInventory` sier hvis ingen håndterer endrer det. `xp` slippes uansett. Lagt til i Calcite 1.21. Valgfritt. |
-| `keep_items` | `list:item` | ja | Items spilleren sitter igjen med når de mister resten. Ta dem ut av `drops`, ellers blir det to av hver. Lagt til i Calcite 1.21. Valgfritt. |
-| `respawn_xp` | `i32` | ja | Erfaringspoeng spilleren får når de respawner, med mindre `keep_level` er på. Lagt til i Calcite 1.21. Valgfritt. |
-| `respawn_level` | `i32` | ja | Nivået spilleren respawner med, før `respawn_xp` legges til, med mindre `keep_level` er på. Lagt til i Calcite 1.21. Valgfritt. |
-| `respawn_total_xp` | `i32` | ja | Den samlede erfaringen spilleren respawner med, før `respawn_xp` legges til, med mindre `keep_level` er på. Lagt til i Calcite 1.21. Valgfritt. |
-| `revive` | `f32` | ja | Helsen spilleren sitter igjen med hvis døden avbrytes, mer enn 0 og høyst det meste de kan ha. Mangler feltet, får de full helse. Lagt til i Calcite 1.21. Valgfritt. |
-| `sound` | `str` | ja | ID-en til lyden andre hører når spilleren dør, for eksempel `minecraft:entity.player.death`. Mangler feltet, høres ingenting. Lagt til i Calcite 1.21. Valgfritt. |
-| `sound_category` | `str` | ja | Hva lyden spilles som, med navnet `/playsound` har for det, for eksempel `player`. Lagt til i Calcite 1.21. Valgfritt. |
-| `sound_volume` | `f32` | ja | Lydstyrken, 1 er vanlig. Lagt til i Calcite 1.21. Valgfritt. |
-| `sound_pitch` | `f32` | ja | Tonehøyden, 1 er vanlig. Lagt til i Calcite 1.21. Valgfritt. |
+| `message` | `text` | ja | Det alle får vite, og som dødsskjermen viser. Mangler feltet, får ingen vite noe, og skjermen gir ingen grunn. Lagt til i Calcite 1.23. Valgfritt. |
+| `screen_message` | `text` | ja | Det dødsskjermen viser i stedet for `message`. Lagt til i Calcite 1.23. Valgfritt. |
+| `show_messages` | `bool` | ja | Om `message` vises i det hele tatt, slik `showDeathMessages` sier hvis ingen håndterer endrer det. Lagt til i Calcite 1.23. Valgfritt. |
+| `keep_inventory` | `bool` | ja | Om spilleren beholder det de bærer, slik `keepInventory` sier hvis ingen håndterer endrer det. `drops` slippes uansett. Lagt til i Calcite 1.23. Valgfritt. |
+| `keep_level` | `bool` | ja | Om spilleren beholder erfaringen sin, slik `keepInventory` sier hvis ingen håndterer endrer det. `xp` slippes uansett. Lagt til i Calcite 1.23. Valgfritt. |
+| `keep_items` | `list:item` | ja | Items spilleren sitter igjen med når de mister resten. Ta dem ut av `drops`, ellers blir det to av hver. Lagt til i Calcite 1.23. Valgfritt. |
+| `respawn_xp` | `i32` | ja | Erfaringspoeng spilleren får når de respawner, med mindre `keep_level` er på. Lagt til i Calcite 1.23. Valgfritt. |
+| `respawn_level` | `i32` | ja | Nivået spilleren respawner med, før `respawn_xp` legges til, med mindre `keep_level` er på. Lagt til i Calcite 1.23. Valgfritt. |
+| `respawn_total_xp` | `i32` | ja | Den samlede erfaringen spilleren respawner med, før `respawn_xp` legges til, med mindre `keep_level` er på. Lagt til i Calcite 1.23. Valgfritt. |
+| `revive` | `f32` | ja | Helsen spilleren sitter igjen med hvis døden avbrytes, mer enn 0 og høyst det meste de kan ha. Mangler feltet, får de full helse. Lagt til i Calcite 1.23. Valgfritt. |
+| `sound` | `str` | ja | ID-en til lyden andre hører når spilleren dør, for eksempel `minecraft:entity.player.death`. Mangler feltet, høres ingenting. Lagt til i Calcite 1.23. Valgfritt. |
+| `sound_category` | `str` | ja | Hva lyden spilles som, med navnet `/playsound` har for det, for eksempel `player`. Lagt til i Calcite 1.23. Valgfritt. |
+| `sound_volume` | `f32` | ja | Lydstyrken, 1 er vanlig. Lagt til i Calcite 1.23. Valgfritt. |
+| `sound_pitch` | `f32` | ja | Tonehøyden, 1 er vanlig. Lagt til i Calcite 1.23. Valgfritt. |
 
 ## player_swing
 
@@ -900,9 +900,9 @@ En klient ba om et slag. Hendelsen skjer før serveren behandler det. Pakken ang
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hovedhånden. |
 | `item` | `item` | nei | Stabelen i hovedhånden. Utelates hvis hånden er tom. Valgfritt. |
 | `sneaking` | `bool` | nei | Om serveren oppfatter at spilleren sniker. |
-| `block` | `block_pos` | nei | Blokken spilleren ser på, hvis en er innen rekkevidde og ingen entitet er foran den. Siden 1.21. Valgfritt. |
-| `face` | [`enum:Face`](types.md#face) | nei | Siden av den spilleren ser på. Siden 1.21. Valgfritt. |
-| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten vedkommende ser på, hvis en er innen rekkevidde og ingen blokk er foran den. Siden 1.21. Valgfritt. |
+| `block` | `block_pos` | nei | Blokken spilleren ser på, hvis en er innen rekkevidde og ingen entitet er foran den. Siden 1.23. Valgfritt. |
+| `face` | [`enum:Face`](types.md#face) | nei | Siden av den spilleren ser på. Siden 1.23. Valgfritt. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten vedkommende ser på, hvis en er innen rekkevidde og ingen blokk er foran den. Siden 1.23. Valgfritt. |
 
 ## player_slot_change
 
@@ -1133,9 +1133,9 @@ Før en spiller bruker et item uten å sikte handlingen mot en blokk eller en en
 | `sneaking` | `bool` | nei | Om serveren oppfatter at spilleren sniker. |
 | `handled` | `bool` | ja | Sett true for å erstatte vanlig bruk. Serveren beholder itemet og bruker bare den angitte ventetiden. |
 | `cooldown_ticks` | `i32` | ja | Ved erstattet bruk betyr 0 ingen ventetid og 1 til 72000 antall tick for itemets vanlige gruppe. |
-| `block` | `block_pos` | nei | Blokken innen rekkevidde som vedkommende ser på, bak en eventuell entitet. Siden 1.21. Valgfritt. |
-| `face` | [`enum:Face`](types.md#face) | nei | Siden av den som vedkommende ser på. Siden 1.21. Valgfritt. |
-| `at` | `vec3` | nei | Hvor på den vedkommende ser, som et sted i verdenen. Siden 1.21. Valgfritt. |
+| `block` | `block_pos` | nei | Blokken innen rekkevidde som vedkommende ser på, bak en eventuell entitet. Siden 1.23. Valgfritt. |
+| `face` | [`enum:Face`](types.md#face) | nei | Siden av den som vedkommende ser på. Siden 1.23. Valgfritt. |
+| `at` | `vec3` | nei | Hvor på den vedkommende ser, som et sted i verdenen. Siden 1.23. Valgfritt. |
 
 ## player_crafted
 
@@ -1274,7 +1274,7 @@ En spiller er i ferd med å slå en entitet innen rekkevidde med egen hånd: en 
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten, som også kan være en spiller. |
-| `aimed` | `bool` | nei | Om det er selve slaget, og ikke et sveip eller et stikk som også når entiteten. Lagt til i Calcite 1.21. Valgfritt. |
+| `aimed` | `bool` | nei | Om det er selve slaget, og ikke et sveip eller et stikk som også når entiteten. Lagt til i Calcite 1.23. Valgfritt. |
 
 ## player_boxes_changed
 

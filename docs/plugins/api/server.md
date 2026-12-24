@@ -15,7 +15,7 @@ Ticks since the world was created, vanilla's game time.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 10 | 1.0 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
+| 10 | 1.0 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_server_tick(uint64_t ctx, int64_t* out);
@@ -29,7 +29,7 @@ The wall clock read once at the start of this tick and recorded in the input log
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 11 | 1.0 | region, global, net, server | none | `core` | version-resilient |
+| 11 | 1.0 | region, global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_server_now_millis(uint64_t ctx, int64_t* out);
@@ -43,7 +43,7 @@ The player directory as of the start of this tick, in a fixed order.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 12 | 1.0 | region, global, net, server | none | `core` | version-resilient |
+| 12 | 1.0 | region, global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_server_players(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -57,7 +57,7 @@ Sends a system message to every online player, or every one with a permission. I
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 13 | 1.0 | region, global, server | none | `core` | version-resilient |
+| 13 | 1.0 | region, global, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_server_broadcast(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, const uint8_t* permission_ptr, size_t permission_len);
@@ -76,7 +76,7 @@ The protocol version this server speaks.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 14 | 1.0 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
+| 14 | 1.0 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_server_protocol(uint64_t ctx, uint32_t* out);
@@ -90,7 +90,7 @@ The Minecraft version this server runs, such as `26.4`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 15 | 1.0 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
+| 15 | 1.0 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_server_game_version(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -104,7 +104,7 @@ The next value from the plugin's own random stream in this region, the global in
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 16 | 1.0 | region, global, worldgen, server | none | `core` | version-resilient |
+| 16 | 1.0 | region, global, worldgen, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_random_u64(uint64_t ctx, uint64_t* out);
@@ -118,7 +118,7 @@ Bytes from the same stream as `random_u64`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 17 | 1.0 | region, global, worldgen, server | none | `core` | version-resilient |
+| 17 | 1.0 | region, global, worldgen, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_random_bytes(uint64_t ctx, uint32_t len, uint8_t* out_ptr, size_t out_cap);
@@ -136,7 +136,7 @@ Every loaded world with its build height, the Overworld first. `world_name` give
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 278 | 1.20 | region, global, server | none | `core` | version-resilient |
+| 278 | 1.20 | region, global, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_server_worlds(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -150,7 +150,7 @@ Whether the server checks players' accounts with Mojang, `online-mode`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 292 | 1.20 | region, global, net, server | none | `core` | version-resilient |
+| 292 | 1.20 | region, global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_server_online_mode(uint64_t ctx);
@@ -164,7 +164,7 @@ How many players the server takes, `max-players`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 293 | 1.20 | region, global, net, server | none | `core` | version-resilient |
+| 293 | 1.20 | region, global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_server_max_players(uint64_t ctx);
@@ -178,7 +178,7 @@ The name of the world's folder, `level-name`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 294 | 1.20 | region, global, net, server | none | `core` | version-resilient |
+| 294 | 1.20 | region, global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -206,7 +206,7 @@ Changes the world's scoreboard once the call is over, in the order given, as `/s
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 509 | 1.23 | global, server | `world_write` | `core` | version-resilient |
+| 509 | 1.23 | global, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_scoreboard_change(uint64_t ctx, const uint8_t* changes_ptr, size_t changes_len);
@@ -224,7 +224,7 @@ One of the lists that say who may join and what they may do, without what this c
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 510 | 1.23 | region, global, net, server | `moderation` | `core` | version-resilient |
+| 510 | 1.23 | region, global, net, server, live | `moderation` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_access_read(uint64_t ctx, uint32_t list, uint8_t* out_ptr, size_t out_cap);
@@ -242,7 +242,7 @@ Changes one of those lists once the call is over, and saves it. Nobody's told, a
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 511 | 1.23 | global, server | `moderation` | `core` | version-resilient |
+| 511 | 1.23 | global, server, live | `moderation` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_access_change(uint64_t ctx, uint32_t list, const uint8_t* entry_ptr, size_t entry_len, uint32_t add);
@@ -262,7 +262,7 @@ The settings the server runs with now, by their names in `server.properties`. A 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 512 | 1.23 | region, global, net, server | none | `core` | version-resilient |
+| 512 | 1.23 | region, global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_server_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -276,7 +276,7 @@ Changes a setting and what it does once the call is over, and writes it to `serv
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 513 | 1.23 | global, server | `console` | `core` | version-resilient |
+| 513 | 1.23 | global, server, live | `console` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_server_set_setting(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* value_ptr, size_t value_len);
@@ -295,7 +295,7 @@ The number the game gives the format of its saved data, which goes up with each 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 515 | 1.23 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
+| 515 | 1.23 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_server_data_version(uint64_t ctx, int32_t* out);
@@ -309,7 +309,7 @@ The data packs the server has found and which of them are on, as `/datapack list
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 641 | 1.23 | region, global, net, server | none | `core` | version-resilient |
+| 641 | 1.23 | region, global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);

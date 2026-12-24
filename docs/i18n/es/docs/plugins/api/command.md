@@ -23,7 +23,7 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `spec` | `bytes` | Un compuesto NBT: `path`, las palabras literales, la primera de las cuales puede empezar con una `/` propia; `args`, los argumentos con sus analizadores de Brigadier; `optional_from`, el índice del primero opcional; `permission`, el nodo; y `scope`, `region` para jugadores o `global` también para la consola. Además, `replace` (un bool, para tomar un nombre que tiene vanilla, lo que requiere `whole_world`) y `namespace` (una de las carpetas de datos del plugin en minúsculas, que va delante del nombre en lugar del ID del plugin). |
+| `spec` | `bytes` | Un compuesto NBT: `path`, las palabras literales, la primera de las cuales puede empezar con una `/` propia; `args`, los argumentos con sus analizadores de Brigadier; `optional_from`, el índice del primero opcional; `permission`, el nodo; y `scope`, `region` para jugadores, `global` también para la consola, o `live` para ambos, ejecutado por la instancia live del plugin. Además, `replace` (un bool, para tomar un nombre que tiene vanilla, lo que requiere `whole_world`) y `namespace` (una de las carpetas de datos del plugin en minúsculas, que va delante del nombre en lugar del ID del plugin). |
 
 Resultado: [`handle:command`](README.md#handles). El comando.
 
@@ -33,7 +33,7 @@ Responde al emisor del comando actual.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 81 | 1.0 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
+| 81 | 1.0 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_command_reply(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint32_t failure);
@@ -52,7 +52,7 @@ Ejecuta un comando como la consola en la barrera.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 82 | 1.0 | global, server | `console` | `core` | independiente de la versión del protocolo |
+| 82 | 1.0 | global, server, live | `console` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_command_run_console(uint64_t ctx, const uint8_t* line_ptr, size_t line_len);
@@ -70,7 +70,7 @@ Registra un comando, como `command_register`, cuando el plugin ya se ha cargado.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 501 | 1.23 | global, server | `commands` | `core` | independiente de la versión del protocolo |
+| 501 | 1.23 | global, server, live | `commands` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
@@ -88,7 +88,7 @@ Retira un comando que registró el plugin. Devuelve `stale_handle` si no lo tien
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 502 | 1.23 | global, server | `commands` | `core` | independiente de la versión del protocolo |
+| 502 | 1.23 | global, server, live | `commands` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_command_remove(uint64_t ctx, uint64_t command);
@@ -106,7 +106,7 @@ Ejecuta un comando como un jugador, con sus permisos, en la barrera. Es como si 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 503 | 1.23 | region, global, server | `player_admin` | `core` | independiente de la versión del protocolo |
+| 503 | 1.23 | region, global, server, live | `player_admin` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_run_command(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
@@ -125,7 +125,7 @@ Los nombres de todos los comandos que hay, los del servidor y los de los plugins
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 517 | 1.23 | region, global, net, server | ninguna | `core` | independiente de la versión del protocolo |
+| 517 | 1.23 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

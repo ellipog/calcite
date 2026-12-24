@@ -23,7 +23,7 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
-| `spec` | `bytes` | En NBT-compound: `path`, de literala orden, där det första får börja med ett eget `/`; `args`, argumenten med deras Brigadier-tolkar; `optional_from`, index för det första valfria; `permission`, noden; och `scope`, `region` för spelare eller `global` även för konsolen. Dessutom `replace` (en bool, för att ta ett namn som vanilla har, vilket kräver `whole_world`) och `namespace` (en av pluginens datamappar med små bokstäver, som står före namnet i stället för pluginens id). |
+| `spec` | `bytes` | En NBT-compound: `path`, de literala orden, där det första får börja med ett eget `/`; `args`, argumenten med deras Brigadier-tolkar; `optional_from`, index för det första valfria; `permission`, noden; och `scope`, `region` för spelare, `global` även för konsolen, eller `live` för båda, körd av pluginens liveinstans. Dessutom `replace` (en bool, för att ta ett namn som vanilla har, vilket kräver `whole_world`) och `namespace` (en av pluginens datamappar med små bokstäver, som står före namnet i stället för pluginens id). |
 
 Resultat: [`handle:command`](README.md#handles). Kommandot.
 
@@ -33,7 +33,7 @@ Svarar avsändaren av det aktuella kommandot.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 81 | 1.0 | region, global, server | ingen | `core` | versionstålig |
+| 81 | 1.0 | region, global, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_command_reply(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint32_t failure);
@@ -52,7 +52,7 @@ Kör ett kommando som konsolen, vid barriären.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 82 | 1.0 | global, server | `console` | `core` | versionstålig |
+| 82 | 1.0 | global, server, live | `console` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_command_run_console(uint64_t ctx, const uint8_t* line_ptr, size_t line_len);
@@ -70,7 +70,7 @@ Registrerar ett kommando, som `command_register` gör, efter att pluginen har l�
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 501 | 1.23 | global, server | `commands` | `core` | versionstålig |
+| 501 | 1.23 | global, server, live | `commands` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
@@ -88,7 +88,7 @@ Tar tillbaka ett kommando som pluginen har registrerat. Ger `stale_handle` för 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 502 | 1.23 | global, server | `commands` | `core` | versionstålig |
+| 502 | 1.23 | global, server, live | `commands` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_command_remove(uint64_t ctx, uint64_t command);
@@ -106,7 +106,7 @@ Kör ett kommando som en spelare, med det spelaren får göra, vid barriären. D
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 503 | 1.23 | region, global, server | `player_admin` | `core` | versionstålig |
+| 503 | 1.23 | region, global, server, live | `player_admin` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_run_command(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
@@ -125,7 +125,7 @@ Namnen på alla kommandon som finns, serverns egna och pluginens. Ett plugins ko
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 517 | 1.23 | region, global, net, server | ingen | `core` | versionstålig |
+| 517 | 1.23 | region, global, net, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

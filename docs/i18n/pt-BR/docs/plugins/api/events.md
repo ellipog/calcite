@@ -15,7 +15,7 @@ Os tipos de campo correspondem a tags NBT: inteiros, valores de ponto flutuante 
 
 ## status_ping
 
-Um cliente consultou o estado do servidor na lista. Alterar os campos muda a resposta e, desde a 1.21, cancelar fecha a conexão sem resposta.
+Um cliente consultou o estado do servidor na lista. Alterar os campos muda a resposta e, desde a 1.23, cancelar fecha a conexão sem resposta.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -99,7 +99,7 @@ Um jogador está sendo expulso. Cancelar faz com que ele permaneça no servidor.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `reason` | `text` | sim | O motivo exibido ao jogador. |
-| `by_plugin` | `bool` | não | Se um plugin pediu isso com `player_kick`, e não `/kick`. Desde a 1.21. |
+| `by_plugin` | `bool` | não | Se um plugin pediu isso com `player_kick`, e não `/kick`. Desde a 1.23. |
 
 ## player_move_block
 
@@ -159,11 +159,11 @@ Um jogador está renascendo.
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `world` | [`handle:world`](README.md#handles) | sim | O mundo em que o jogador renasce. |
 | `at` | `vec3` | sim | A posição em que o jogador renasce. |
-| `yaw` | `f32` | sim | Para onde ele vai olhar. Desde a 1.21. |
-| `pitch` | `f32` | sim | Quanto para cima ou para baixo. Desde a 1.21. |
-| `kind` | `str` | não | Onde ele renasce: `bed`, `anchor`, `forced` para um lugar dado por um comando ou plugin, ou `world`. Desde a 1.21. |
-| `missing` | `bool` | não | Se a cama ou a âncora dele sumiu. Desde a 1.21. |
-| `ends` | `bool` | não | Se ele vem dos créditos do End e não da morte. Desde a 1.21. |
+| `yaw` | `f32` | sim | Para onde ele vai olhar. Desde a 1.23. |
+| `pitch` | `f32` | sim | Quanto para cima ou para baixo. Desde a 1.23. |
+| `kind` | `str` | não | Onde ele renasce: `bed`, `anchor`, `forced` para um lugar dado por um comando ou plugin, ou `world`. Desde a 1.23. |
+| `missing` | `bool` | não | Se a cama ou a âncora dele sumiu. Desde a 1.23. |
+| `ends` | `bool` | não | Se ele vem dos créditos do End e não da morte. Desde a 1.23. |
 
 ## player_chat
 
@@ -209,7 +209,7 @@ Um jogador usou um item em um bloco ou clicou nele com a mão vazia.
 | `face` | [`enum:Face`](types.md#face) | não | A face do bloco em que se clicou. |
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão usada. |
 | `item` | `item` | não | O item nessa mão. É omitido se a mão estiver vazia. Opcional. |
-| `at` | `vec3` | não | Em que parte do bloco clicou, como um lugar no mundo. Desde a 1.21. |
+| `at` | `vec3` | não | Em que parte do bloco clicou, como um lugar no mundo. Desde a 1.23. |
 
 ## player_interact_entity
 
@@ -224,7 +224,7 @@ Um jogador usou um item em uma entidade ou clicou nela com a mão vazia.
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão usada. |
-| `at` | `vec3` | não | Em que parte da entidade clicou, a partir dos pés dela. Desde a 1.21. |
+| `at` | `vec3` | não | Em que parte da entidade clicou, a partir dos pés dela. Desde a 1.23. |
 
 ## block_break
 
@@ -257,7 +257,7 @@ Um jogador está colocando um bloco. Dispara antes de o servidor gravar o bloco 
 | `pos` | `block_pos` | não | A posição onde foi colocado. |
 | `state` | `u32` | sim | Seu ID de estado de bloco em tempo de execução. |
 | `against` | `block_pos` | não | O bloco contra o qual foi colocado. |
-| `hand` | [`enum:Hand`](types.md#hand) | não | A mão que segura o bloco. Desde a 1.21. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão que segura o bloco. Desde a 1.23. |
 
 ## item_drop
 
@@ -387,22 +387,22 @@ Uma entidade está prestes a entrar no seu mundo. Cancelar impede isso, e remov�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | não | O motivo pelo qual a entidade aparece. |
-| `why` | `str` | não | Por que ela surge, com mais detalhes que `reason`: uma palavra como `natural`, `spawner`, `trial_spawner`, `spawner_egg`, `breeding`, `raid`, `slime_split`, `reinforcements`, `build_wither`, `lightning`, `command`, `custom` para a de um plugin, ou `default` quando não é nenhuma delas. Podem surgir outras. Enviado por hosts a partir da 1.21. Opcional. |
-| `kind` | `str` | não | O tipo dela, como `minecraft:zombie`. Enviado por hosts a partir da 1.21. Opcional. |
-| `world` | [`handle:world`](README.md#handles) | não | O mundo dela. Enviado por hosts a partir da 1.21. Opcional. |
-| `at` | `vec3` | não | Onde ela surge. Enviado por hosts a partir da 1.21. Opcional. |
-| `placer` | [`handle:player`](README.md#handles) | não | O jogador que a coloca, para o que é colocado a partir de um item: uma pintura, uma moldura, um barco, um carrinho de mina, um suporte de armaduras, um cristal do End ou uma almofada. Enviado por hosts a partir da 1.21. Opcional. |
-| `on` | `block_pos` | não | O bloco em que `placer` a coloca. Enviado por hosts a partir da 1.21. Opcional. |
-| `face` | [`enum:Face`](types.md#face) | não | A face desse bloco. Enviado por hosts a partir da 1.21. Opcional. |
-| `hand` | [`enum:Hand`](types.md#hand) | não | A mão que `placer` usa. Enviado por hosts a partir da 1.21. Opcional. |
-| `stack` | `item` | não | O item que `placer` segura. Enviado por hosts a partir da 1.21. Opcional. |
-| `made_of` | [`handle:entity`](README.md#handles) | não | A entidade que se transforma nesta. `why` diz como: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` ou `sheared`. Ela ainda está lá, e fica se isto for cancelado. Enviado por hosts a partir da 1.21. Opcional. |
-| `dropper` | [`handle:entity`](README.md#handles) | não | A entidade que o solta, para um item. Enviado por hosts a partir da 1.21. Opcional. |
-| `bolt` | [`handle:entity`](README.md#handles) | não | O raio que faz `made_of` se transformar nesta. Enviado por hosts a partir da 1.21. Opcional. |
-| `spawner` | `block_pos` | não | O gerador ou o gerador de desafio de onde ela vem, quando é um bloco. Enviado por hosts a partir da 1.21. Opcional. |
-| `thrower` | [`handle:player`](README.md#handles) | não | O jogador que o arremessa, para o que é arremessado a partir de um item: uma bola de neve, um ovo, uma pérola do End, uma poção, um frasco de experiência, uma carga de vento, um tridente ou um foguete de fogos de artifício. Nesse caso, `hand` e `stack` são os dele. Enviado por hosts a partir da 1.21. Opcional. |
-| `spends` | `bool` | sim | Se arremessá-lo gasta um de `stack`. Enviado por hosts a partir da 1.21. Opcional. |
-| `gone` | `nbt` | não | O que o evento cita e já não está lá, como uma bola de neve que acertou ou uma TNT que explodiu. Uma lista de compounds: os handles `entity` e `world`, e `body`, os dados salvos com `id` e `UUID`. Enviado por hosts a partir da 1.21. Opcional. |
+| `why` | `str` | não | Por que ela surge, com mais detalhes que `reason`: uma palavra como `natural`, `spawner`, `trial_spawner`, `spawner_egg`, `breeding`, `raid`, `slime_split`, `reinforcements`, `build_wither`, `lightning`, `command`, `custom` para a de um plugin, ou `default` quando não é nenhuma delas. Podem surgir outras. Enviado por hosts a partir da 1.23. Opcional. |
+| `kind` | `str` | não | O tipo dela, como `minecraft:zombie`. Enviado por hosts a partir da 1.23. Opcional. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo dela. Enviado por hosts a partir da 1.23. Opcional. |
+| `at` | `vec3` | não | Onde ela surge. Enviado por hosts a partir da 1.23. Opcional. |
+| `placer` | [`handle:player`](README.md#handles) | não | O jogador que a coloca, para o que é colocado a partir de um item: uma pintura, uma moldura, um barco, um carrinho de mina, um suporte de armaduras, um cristal do End ou uma almofada. Enviado por hosts a partir da 1.23. Opcional. |
+| `on` | `block_pos` | não | O bloco em que `placer` a coloca. Enviado por hosts a partir da 1.23. Opcional. |
+| `face` | [`enum:Face`](types.md#face) | não | A face desse bloco. Enviado por hosts a partir da 1.23. Opcional. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão que `placer` usa. Enviado por hosts a partir da 1.23. Opcional. |
+| `stack` | `item` | não | O item que `placer` segura. Enviado por hosts a partir da 1.23. Opcional. |
+| `made_of` | [`handle:entity`](README.md#handles) | não | A entidade que se transforma nesta. `why` diz como: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` ou `sheared`. Ela ainda está lá, e fica se isto for cancelado. Enviado por hosts a partir da 1.23. Opcional. |
+| `dropper` | [`handle:entity`](README.md#handles) | não | A entidade que o solta, para um item. Enviado por hosts a partir da 1.23. Opcional. |
+| `bolt` | [`handle:entity`](README.md#handles) | não | O raio que faz `made_of` se transformar nesta. Enviado por hosts a partir da 1.23. Opcional. |
+| `spawner` | `block_pos` | não | O gerador ou o gerador de desafio de onde ela vem, quando é um bloco. Enviado por hosts a partir da 1.23. Opcional. |
+| `thrower` | [`handle:player`](README.md#handles) | não | O jogador que o arremessa, para o que é arremessado a partir de um item: uma bola de neve, um ovo, uma pérola do End, uma poção, um frasco de experiência, uma carga de vento, um tridente ou um foguete de fogos de artifício. Nesse caso, `hand` e `stack` são os dele. Enviado por hosts a partir da 1.23. Opcional. |
+| `spends` | `bool` | sim | Se arremessá-lo gasta um de `stack`. Enviado por hosts a partir da 1.23. Opcional. |
+| `gone` | `nbt` | não | O que o evento cita e já não está lá, como uma bola de neve que acertou ou uma TNT que explodiu. Uma lista de compounds: os handles `entity` e `world`, e `body`, os dados salvos com `id` e `UUID`. Enviado por hosts a partir da 1.23. Opcional. |
 
 ## entity_remove
 
@@ -416,10 +416,10 @@ Uma entidade saiu do mundo dela: morta, descartada, sumida, descarregada ou a ca
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. Ela não está mais lá, então só `body` diz o que era. |
 | `reason` | `str` | não | O motivo de remoção do vanilla: `killed`, `discarded`, `unloaded_to_chunk` ou `changed_dimension`. |
-| `why` | `str` | não | Por que ela se foi, com mais detalhes que `reason`: `death`, `despawn`, `drop`, `explode`, `hit`, `merge`, `out_of_world`, `pickup`, `plugin`, `transformation`, `unload`, `world` ou `discard`. Enviado por hosts a partir da 1.21. Opcional. |
-| `body` | `nbt` | não | O que ela era: os dados salvos com `id` e `UUID`. Enviado por hosts a partir da 1.21. Opcional. |
-| `world` | [`handle:world`](README.md#handles) | não | O mundo em que ela estava. Enviado por hosts a partir da 1.21. Opcional. |
-| `at` | `vec3` | não | Onde ela estava. Enviado por hosts a partir da 1.21. Opcional. |
+| `why` | `str` | não | Por que ela se foi, com mais detalhes que `reason`: `death`, `despawn`, `drop`, `explode`, `hit`, `merge`, `out_of_world`, `pickup`, `plugin`, `transformation`, `unload`, `world` ou `discard`. Enviado por hosts a partir da 1.23. Opcional. |
+| `body` | `nbt` | não | O que ela era: os dados salvos com `id` e `UUID`. Enviado por hosts a partir da 1.23. Opcional. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo em que ela estava. Enviado por hosts a partir da 1.23. Opcional. |
+| `at` | `vec3` | não | Onde ela estava. Enviado por hosts a partir da 1.23. Opcional. |
 
 ## entity_damage
 
@@ -434,17 +434,17 @@ Um jogador ou uma criatura está prestes a sofrer dano. Se você cancelar, é co
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
 | `source` | [`handle:registry_entry`](README.md#handles) | não | O tipo de dano. |
 | `attacker` | [`handle:entity`](README.md#handles) | não | A entidade atacante, se houver. Opcional. |
-| `direct` | [`handle:entity`](README.md#handles) | não | O que acertou, quando não é `attacker`, como a flecha. Enviado por hosts a partir da 1.21. Opcional. |
+| `direct` | [`handle:entity`](README.md#handles) | não | O que acertou, quando não é `attacker`, como a flecha. Enviado por hosts a partir da 1.23. Opcional. |
 | `amount` | `f32` | sim | O dano antes do escudo e da armadura. Durante o cooldown de dano, é só o que passa do golpe anterior. Finito e no mínimo 0. |
 | `knockback` | `f64` | sim | A intensidade do empurrão que acompanha o dano. Finita e no mínimo 0. |
-| `gone` | `nbt` | não | O que o evento cita e já não está lá, como uma bola de neve que acertou ou uma TNT que explodiu. Uma lista de compounds: os handles `entity` e `world`, e `body`, os dados salvos com `id` e `UUID`. Enviado por hosts a partir da 1.21. Opcional. |
-| `guards` | `nbt` | não | O que o protege, cada parte um double, que falta quando não faz nada. O que ainda será tirado de `amount`, nesta ordem: `shield`, a parte que um escudo erguido segura; `armor` e `toughness`, os pontos; `resistance` e `enchantments`, a parte que cada um tira; e `absorption`, os pontos. O que `amount` já inclui: `last`, o que o golpe anterior cobre; `cold`, quanto a mais o frio o fere; e `hat`, a parte que o capacete tira. Adicionado no Calcite 1.21. Opcional. |
-| `final` | `f32` | sim | Nunca é enviado. Defina para tirar exatamente essa quantidade, seja qual for a proteção, embora a absorção ainda tire a parte dela antes. Finito e no mínimo 0. Adicionado no Calcite 1.21. Opcional. |
-| `critical` | `bool` | não | Se é o golpe crítico de um jogador. Adicionado no Calcite 1.21. Opcional. |
+| `gone` | `nbt` | não | O que o evento cita e já não está lá, como uma bola de neve que acertou ou uma TNT que explodiu. Uma lista de compounds: os handles `entity` e `world`, e `body`, os dados salvos com `id` e `UUID`. Enviado por hosts a partir da 1.23. Opcional. |
+| `guards` | `nbt` | não | O que o protege, cada parte um double, que falta quando não faz nada. O que ainda será tirado de `amount`, nesta ordem: `shield`, a parte que um escudo erguido segura; `armor` e `toughness`, os pontos; `resistance` e `enchantments`, a parte que cada um tira; e `absorption`, os pontos. O que `amount` já inclui: `last`, o que o golpe anterior cobre; `cold`, quanto a mais o frio o fere; e `hat`, a parte que o capacete tira. Adicionado no Calcite 1.23. Opcional. |
+| `final` | `f32` | sim | Nunca é enviado. Defina para tirar exatamente essa quantidade, seja qual for a proteção, embora a absorção ainda tire a parte dela antes. Finito e no mínimo 0. Adicionado no Calcite 1.23. Opcional. |
+| `critical` | `bool` | não | Se é o golpe crítico de um jogador. Adicionado no Calcite 1.23. Opcional. |
 
 ## entity_death
 
-Uma criatura está prestes a morrer. Se for cancelado, ela continua viva com `revive` de vida e nada cai (adicionado no Calcite 1.21). A essa altura, quem a matou já recebeu o crédito e um saqueador já deixou a invasão.
+Uma criatura está prestes a morrer. Se for cancelado, ela continua viva com `revive` de vida e nada cai (adicionado no Calcite 1.23). A essa altura, quem a matou já recebeu o crédito e um saqueador já deixou a invasão.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -460,11 +460,11 @@ Uma criatura está prestes a morrer. Se for cancelado, ela continua viva com `re
 | `source` | [`handle:registry_entry`](README.md#handles) | não | Tipo de dano que matou a vítima, se conhecido. Opcional. |
 | `attacker` | [`handle:player`](README.md#handles) | não | Jogador conectado que causou o dano fatal, se conhecido. O crédito pela morte pode ser de outro jogador. Opcional. |
 | `direct` | `bool` | não | Indica se a própria entidade causadora infligiu o dano, quando ambas as entidades são conhecidas. Opcional. |
-| `revive` | `f32` | sim | A vida com que ela fica se a morte for cancelada, maior que 0 e no máximo a vida máxima. Se faltar, é a vida máxima. Adicionado no Calcite 1.21. Opcional. |
-| `sound` | `str` | sim | O ID do som com que ela morre, como `minecraft:entity.zombie.death`. Se faltar, nada é ouvido. Adicionado no Calcite 1.21. Opcional. |
-| `sound_category` | `str` | sim | Como o que esse som toca, com o nome que o `/playsound` usa, como `hostile`. Adicionado no Calcite 1.21. Opcional. |
-| `sound_volume` | `f32` | sim | O volume, 1 é o normal. Adicionado no Calcite 1.21. Opcional. |
-| `sound_pitch` | `f32` | sim | O tom, 1 é o normal. Adicionado no Calcite 1.21. Opcional. |
+| `revive` | `f32` | sim | A vida com que ela fica se a morte for cancelada, maior que 0 e no máximo a vida máxima. Se faltar, é a vida máxima. Adicionado no Calcite 1.23. Opcional. |
+| `sound` | `str` | sim | O ID do som com que ela morre, como `minecraft:entity.zombie.death`. Se faltar, nada é ouvido. Adicionado no Calcite 1.23. Opcional. |
+| `sound_category` | `str` | sim | Como o que esse som toca, com o nome que o `/playsound` usa, como `hostile`. Adicionado no Calcite 1.23. Opcional. |
+| `sound_volume` | `f32` | sim | O volume, 1 é o normal. Adicionado no Calcite 1.23. Opcional. |
+| `sound_pitch` | `f32` | sim | O tom, 1 é o normal. Adicionado no Calcite 1.23. Opcional. |
 
 ## entity_heal
 
@@ -518,7 +518,7 @@ Um projétil vai atingir uma entidade ou um bloco. Cancelar o impacto em uma ent
 | `projectile` | [`handle:entity`](README.md#handles) | não | O projétil. |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade atingida, se houver. Opcional. |
 | `pos` | `block_pos` | não | O bloco atingido, se houver. Opcional. |
-| `face` | [`enum:Face`](types.md#face) | não | A face desse bloco. Adicionado no Calcite 1.21. Opcional. |
+| `face` | [`enum:Face`](types.md#face) | não | A face desse bloco. Adicionado no Calcite 1.23. Opcional. |
 
 ## explosion
 
@@ -538,10 +538,10 @@ Uma explosão está prestes a quebrar blocos e ferir entidades. Cancelar impede 
 | `cause` | `i32` | não | O tipo de explosão, com os números de causa de `world_guards_set`: 4 para TNT, 5 para creeper, 6 para bola de fogo, 7 para o wither e 8 para qualquer outra. Enviado por hosts a partir da 1.11. Opcional. |
 | `source` | `str` | não | O tipo da entidade que explodiu, como `minecraft:tnt`, ou vazio se não houver, como numa cama. Enviado por hosts a partir da 1.11. Opcional. |
 | `actor` | `nbt` | não | Quem a provocou, como um composto com o `uuid` em quatro inteiros, quando o servidor sabe. Enviado por hosts a partir da 1.11. Opcional. |
-| `entity` | [`handle:entity`](README.md#handles) | não | A entidade que explodiu, se ainda estiver no mundo. TNT acesa e cristais do End já não estão nesse momento. Enviado por hosts a partir da 1.21. Opcional. |
-| `uuid` | `str` | não | O UUID da entidade que explodiu, presente ou não, quando o servidor sabe. Enviado por hosts a partir da 1.21. Opcional. |
-| `fire` | `bool` | sim | Se deixa fogo onde quebra blocos. Enviado por hosts a partir da 1.21. Opcional. |
-| `gone` | `nbt` | não | O que o evento cita e já não está lá, como uma bola de neve que acertou ou uma TNT que explodiu. Uma lista de compounds: os handles `entity` e `world`, e `body`, os dados salvos com `id` e `UUID`. Enviado por hosts a partir da 1.21. Opcional. |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade que explodiu, se ainda estiver no mundo. TNT acesa e cristais do End já não estão nesse momento. Enviado por hosts a partir da 1.23. Opcional. |
+| `uuid` | `str` | não | O UUID da entidade que explodiu, presente ou não, quando o servidor sabe. Enviado por hosts a partir da 1.23. Opcional. |
+| `fire` | `bool` | sim | Se deixa fogo onde quebra blocos. Enviado por hosts a partir da 1.23. Opcional. |
+| `gone` | `nbt` | não | O que o evento cita e já não está lá, como uma bola de neve que acertou ou uma TNT que explodiu. Uma lista de compounds: os handles `entity` e `world`, e `body`, os dados salvos com `id` e `UUID`. Enviado por hosts a partir da 1.23. Opcional. |
 
 ## entity_target
 
@@ -555,8 +555,8 @@ Uma criatura está prestes a escolher um alvo ou desiste do que tem. Cancelar a 
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | não | A criatura. |
 | `target` | [`handle:entity`](README.md#handles) | sim | O novo alvo. É omitido se não houver nenhum. Opcional. |
-| `was` | [`handle:entity`](README.md#handles) | não | O alvo que ela tem. É omitido se não houver nenhum. Enviado por hosts a partir da 1.21. Opcional. |
-| `why` | `str` | não | Por quê: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` ou `reinforcement_target`, ou então `forgot_target` ou `target_died` quando ela desiste de um. Enviado por hosts a partir da 1.21. Opcional. |
+| `was` | [`handle:entity`](README.md#handles) | não | O alvo que ela tem. É omitido se não houver nenhum. Enviado por hosts a partir da 1.23. Opcional. |
+| `why` | `str` | não | Por quê: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` ou `reinforcement_target`, ou então `forgot_target` ou `target_died` quando ela desiste de um. Enviado por hosts a partir da 1.23. Opcional. |
 
 ## portal_use
 
@@ -571,11 +571,11 @@ Um jogador ou outra entidade vai atravessar um portal, antes de a saída ser con
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
 | `from` | [`handle:world`](README.md#handles) | não | O mundo de onde a entidade sai. |
 | `to` | [`handle:world`](README.md#handles) | sim | O mundo para o qual ele vai. Pode ser mudado em um portal do Nether, e quando um jogador atravessa um do End. Nos outros casos a mudança retorna `denied`. Só um jogador pode ser levado dentro do mundo em que está: outra entidade fica onde está. |
-| `kind` | `str` | não | De que tipo: `nether`, `end` ou `gateway`. Enviado por hosts a partir da 1.21. Opcional. |
-| `at` | `vec3` | sim | Para onde o leva, antes de procurar uma saída lá. Pode ser mudado em um portal do Nether, e quando um jogador atravessa um do End, que então o leva a esse lugar exato. Enviado por hosts a partir da 1.21. Opcional. |
-| `search_radius` | `i32` | sim | A que distância procura um portal lá, em blocos, no máximo 256. Só para um portal do Nether, desde a 1.21. Opcional. |
-| `creates` | `bool` | sim | Se um portal é construído quando não há nenhum. Sem ele, não vai a lugar nenhum. Só para um portal do Nether, desde a 1.21. Opcional. |
-| `creation_radius` | `i32` | sim | A que distância procura espaço para construir um, no máximo 64. Só para um portal do Nether, desde a 1.21. Opcional. |
+| `kind` | `str` | não | De que tipo: `nether`, `end` ou `gateway`. Enviado por hosts a partir da 1.23. Opcional. |
+| `at` | `vec3` | sim | Para onde o leva, antes de procurar uma saída lá. Pode ser mudado em um portal do Nether, e quando um jogador atravessa um do End, que então o leva a esse lugar exato. Enviado por hosts a partir da 1.23. Opcional. |
+| `search_radius` | `i32` | sim | A que distância procura um portal lá, em blocos, no máximo 256. Só para um portal do Nether, desde a 1.23. Opcional. |
+| `creates` | `bool` | sim | Se um portal é construído quando não há nenhum. Sem ele, não vai a lugar nenhum. Só para um portal do Nether, desde a 1.23. Opcional. |
+| `creation_radius` | `i32` | sim | A que distância procura espaço para construir um, no máximo 64. Só para um portal do Nether, desde a 1.23. Opcional. |
 
 ## chunk_load
 
@@ -590,8 +590,8 @@ Um chunk foi carregado na região.
 | `world` | [`handle:world`](README.md#handles) | não | O mundo. |
 | `chunk` | [`handle:chunk`](README.md#handles) | não | O chunk. |
 | `generated` | `bool` | não | Se acabou de ser gerado. |
-| `x` | `i32` | não | O X dele, em chunks. Enviado por hosts a partir da 1.21. Opcional. |
-| `z` | `i32` | não | O Z dele, em chunks. Enviado por hosts a partir da 1.21. Opcional. |
+| `x` | `i32` | não | O X dele, em chunks. Enviado por hosts a partir da 1.23. Opcional. |
+| `z` | `i32` | não | O Z dele, em chunks. Enviado por hosts a partir da 1.23. Opcional. |
 
 ## chunk_unload
 
@@ -605,8 +605,8 @@ Um chunk está prestes a ser descarregado.
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | não | O mundo. |
 | `chunk` | [`handle:chunk`](README.md#handles) | não | O chunk. |
-| `x` | `i32` | não | O X dele, em chunks. Enviado por hosts a partir da 1.21. Opcional. |
-| `z` | `i32` | não | O Z dele, em chunks. Enviado por hosts a partir da 1.21. Opcional. |
+| `x` | `i32` | não | O X dele, em chunks. Enviado por hosts a partir da 1.23. Opcional. |
+| `z` | `i32` | não | O Z dele, em chunks. Enviado por hosts a partir da 1.23. Opcional. |
 
 ## block_physics
 
@@ -668,9 +668,9 @@ O clima de um mundo está mudando.
 | `world` | [`handle:world`](README.md#handles) | não | O mundo. |
 | `raining` | `bool` | sim | Se está chovendo. |
 | `thundering` | `bool` | sim | Se há trovões. |
-| `was_raining` | `bool` | não | Se chovia antes. Enviado por hosts a partir da 1.21. Opcional. |
-| `was_thundering` | `bool` | não | Se havia trovões antes. Enviado por hosts a partir da 1.21. Opcional. |
-| `cause` | `i32` | não | O que o muda: 0 para o próprio tempo, 1 para uma noite passada dormindo, 2 para um plugin e 3 para um comando. Enviado por hosts a partir da 1.21. Opcional. |
+| `was_raining` | `bool` | não | Se chovia antes. Enviado por hosts a partir da 1.23. Opcional. |
+| `was_thundering` | `bool` | não | Se havia trovões antes. Enviado por hosts a partir da 1.23. Opcional. |
+| `cause` | `i32` | não | O que o muda: 0 para o próprio tempo, 1 para uma noite passada dormindo, 2 para um plugin e 3 para um comando. Enviado por hosts a partir da 1.23. Opcional. |
 
 ## tick_start
 
@@ -854,7 +854,7 @@ Um jogador atacou ou usou uma entidade falsa visível. Apenas o plugin propriet�
 
 ## player_death
 
-Um jogador está prestes a morrer, antes que alguém seja avisado e antes que algo caia. Se for cancelado, ele continua vivo com `revive` de vida e nada mais da morte acontece (adicionado no Calcite 1.21). Com `keepInventory` ligado (ou para um espectador), `drops` fica vazio e `xp` é 0. Itens com Maldição do Desaparecimento e outras tabelas de saque não estão em `drops`.
+Um jogador está prestes a morrer, antes que alguém seja avisado e antes que algo caia. Se for cancelado, ele continua vivo com `revive` de vida e nada mais da morte acontece (adicionado no Calcite 1.23). Com `keepInventory` ligado (ou para um espectador), `drops` fica vazio e `xp` é 0. Itens com Maldição do Desaparecimento e outras tabelas de saque não estão em `drops`.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -871,20 +871,20 @@ Um jogador está prestes a morrer, antes que alguém seja avisado e antes que al
 | `direct` | `bool` | não | Indica se a própria entidade causadora infligiu o dano, quando ambas as entidades são conhecidas. Opcional. |
 | `killer` | [`handle:player`](README.md#handles) | não | Jogador conectado que recebeu o crédito pela morte, se houver. Opcional. |
 | `weapon` | `item` | não | Instantâneo da arma do jogador que recebeu o crédito no momento da morte. Opcional. |
-| `message` | `text` | sim | O que é dito a todos e o que a tela de morte mostra. Se faltar, ninguém é avisado e a tela não dá nenhum motivo. Adicionado no Calcite 1.21. Opcional. |
-| `screen_message` | `text` | sim | O que a tela de morte mostra no lugar de `message`. Adicionado no Calcite 1.21. Opcional. |
-| `show_messages` | `bool` | sim | Se `message` é mostrado, como diz `showDeathMessages`, a menos que um manipulador mude isso. Adicionado no Calcite 1.21. Opcional. |
-| `keep_inventory` | `bool` | sim | Se ele mantém o que carrega, como diz `keepInventory`, a menos que um manipulador mude isso. `drops` cai de qualquer forma. Adicionado no Calcite 1.21. Opcional. |
-| `keep_level` | `bool` | sim | Se ele mantém a experiência, como diz `keepInventory`, a menos que um manipulador mude isso. `xp` cai de qualquer forma. Adicionado no Calcite 1.21. Opcional. |
-| `keep_items` | `list:item` | sim | Itens com que ele fica quando perde o resto. Tire-os de `drops`, ou haverá dois de cada. Adicionado no Calcite 1.21. Opcional. |
-| `respawn_xp` | `i32` | sim | Pontos de experiência que ele recebe ao renascer, a menos que `keep_level` esteja ligado. Adicionado no Calcite 1.21. Opcional. |
-| `respawn_level` | `i32` | sim | O nível com que ele renasce, antes de somar `respawn_xp`, a menos que `keep_level` esteja ligado. Adicionado no Calcite 1.21. Opcional. |
-| `respawn_total_xp` | `i32` | sim | A experiência total com que ele renasce, antes de somar `respawn_xp`, a menos que `keep_level` esteja ligado. Adicionado no Calcite 1.21. Opcional. |
-| `revive` | `f32` | sim | A vida com que ele fica se a morte for cancelada, maior que 0 e no máximo a vida máxima. Se faltar, é a vida máxima. Adicionado no Calcite 1.21. Opcional. |
-| `sound` | `str` | sim | O ID do som que os outros ouvem quando ele morre, como `minecraft:entity.player.death`. Se faltar, nada é ouvido. Adicionado no Calcite 1.21. Opcional. |
-| `sound_category` | `str` | sim | Como o que esse som toca, com o nome que o `/playsound` usa, como `player`. Adicionado no Calcite 1.21. Opcional. |
-| `sound_volume` | `f32` | sim | O volume, 1 é o normal. Adicionado no Calcite 1.21. Opcional. |
-| `sound_pitch` | `f32` | sim | O tom, 1 é o normal. Adicionado no Calcite 1.21. Opcional. |
+| `message` | `text` | sim | O que é dito a todos e o que a tela de morte mostra. Se faltar, ninguém é avisado e a tela não dá nenhum motivo. Adicionado no Calcite 1.23. Opcional. |
+| `screen_message` | `text` | sim | O que a tela de morte mostra no lugar de `message`. Adicionado no Calcite 1.23. Opcional. |
+| `show_messages` | `bool` | sim | Se `message` é mostrado, como diz `showDeathMessages`, a menos que um manipulador mude isso. Adicionado no Calcite 1.23. Opcional. |
+| `keep_inventory` | `bool` | sim | Se ele mantém o que carrega, como diz `keepInventory`, a menos que um manipulador mude isso. `drops` cai de qualquer forma. Adicionado no Calcite 1.23. Opcional. |
+| `keep_level` | `bool` | sim | Se ele mantém a experiência, como diz `keepInventory`, a menos que um manipulador mude isso. `xp` cai de qualquer forma. Adicionado no Calcite 1.23. Opcional. |
+| `keep_items` | `list:item` | sim | Itens com que ele fica quando perde o resto. Tire-os de `drops`, ou haverá dois de cada. Adicionado no Calcite 1.23. Opcional. |
+| `respawn_xp` | `i32` | sim | Pontos de experiência que ele recebe ao renascer, a menos que `keep_level` esteja ligado. Adicionado no Calcite 1.23. Opcional. |
+| `respawn_level` | `i32` | sim | O nível com que ele renasce, antes de somar `respawn_xp`, a menos que `keep_level` esteja ligado. Adicionado no Calcite 1.23. Opcional. |
+| `respawn_total_xp` | `i32` | sim | A experiência total com que ele renasce, antes de somar `respawn_xp`, a menos que `keep_level` esteja ligado. Adicionado no Calcite 1.23. Opcional. |
+| `revive` | `f32` | sim | A vida com que ele fica se a morte for cancelada, maior que 0 e no máximo a vida máxima. Se faltar, é a vida máxima. Adicionado no Calcite 1.23. Opcional. |
+| `sound` | `str` | sim | O ID do som que os outros ouvem quando ele morre, como `minecraft:entity.player.death`. Se faltar, nada é ouvido. Adicionado no Calcite 1.23. Opcional. |
+| `sound_category` | `str` | sim | Como o que esse som toca, com o nome que o `/playsound` usa, como `player`. Adicionado no Calcite 1.23. Opcional. |
+| `sound_volume` | `f32` | sim | O volume, 1 é o normal. Adicionado no Calcite 1.23. Opcional. |
+| `sound_pitch` | `f32` | sim | O tom, 1 é o normal. Adicionado no Calcite 1.23. Opcional. |
 
 ## player_swing
 
@@ -900,9 +900,9 @@ O cliente pediu para balançar o braço, antes de o servidor processar o pedido.
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão principal. |
 | `item` | `item` | não | A pilha da mão principal, omitida se estiver vazia. Opcional. |
 | `sneaking` | `bool` | não | Se o jogador está agachado segundo o servidor. |
-| `block` | `block_pos` | não | O bloco para o qual o jogador olha, se houver um ao alcance e nenhuma entidade na frente. Desde a 1.21. Opcional. |
-| `face` | [`enum:Face`](types.md#face) | não | A face desse bloco para a qual o jogador olha. Desde a 1.21. Opcional. |
-| `entity` | [`handle:entity`](README.md#handles) | não | A entidade para a qual olha, se houver uma ao seu alcance e nenhum bloco na frente. Desde a 1.21. Opcional. |
+| `block` | `block_pos` | não | O bloco para o qual o jogador olha, se houver um ao alcance e nenhuma entidade na frente. Desde a 1.23. Opcional. |
+| `face` | [`enum:Face`](types.md#face) | não | A face desse bloco para a qual o jogador olha. Desde a 1.23. Opcional. |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade para a qual olha, se houver uma ao seu alcance e nenhum bloco na frente. Desde a 1.23. Opcional. |
 
 ## player_slot_change
 
@@ -1133,9 +1133,9 @@ Antes de usar o item na mão sem direcionar a ação a um bloco ou entidade. O c
 | `sneaking` | `bool` | não | Se o jogador está agachado segundo o servidor. |
 | `handled` | `bool` | sim | Defina como true para substituir o uso normal. O servidor mantém o item e aplica apenas a recarga solicitada. |
 | `cooldown_ticks` | `i32` | sim | Para um uso substituído, 0 significa sem recarga e 1 a 72000 é a duração em ticks para o grupo de recarga do item. |
-| `block` | `block_pos` | não | O bloco ao seu alcance para o qual olha, atrás de qualquer entidade. Desde a 1.21. Opcional. |
-| `face` | [`enum:Face`](types.md#face) | não | A face dele para a qual olha. Desde a 1.21. Opcional. |
-| `at` | `vec3` | não | Para que parte dele olha, como um lugar no mundo. Desde a 1.21. Opcional. |
+| `block` | `block_pos` | não | O bloco ao seu alcance para o qual olha, atrás de qualquer entidade. Desde a 1.23. Opcional. |
+| `face` | [`enum:Face`](types.md#face) | não | A face dele para a qual olha. Desde a 1.23. Opcional. |
+| `at` | `vec3` | não | Para que parte dele olha, como um lugar no mundo. Desde a 1.23. Opcional. |
 
 ## player_crafted
 
@@ -1274,7 +1274,7 @@ Um jogador está prestes a golpear com a própria mão uma entidade ao seu alcan
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade, que pode ser um jogador. |
-| `aimed` | `bool` | não | Se é o golpe em si, e não um golpe em arco ou uma estocada que também atinge a entidade. Adicionado no Calcite 1.21. Opcional. |
+| `aimed` | `bool` | não | Se é o golpe em si, e não um golpe em arco ou uma estocada que também atinge a entidade. Adicionado no Calcite 1.23. Opcional. |
 
 ## player_boxes_changed
 

@@ -1,0 +1,159 @@
+/// Checks a plugin's fluids on a running server (CAL-2676): what's in one that's like water moves,
+/// floats and drowns as it does in water, one like lava slows it, and a fall into one is as much
+/// less as its definition says; a player pours its bucket out and takes it up again; and a dispenser
+/// does both.
+module test.plugin_live_fluids
+
+import protocol.play.{ServerboundUseItem}
+import protocol.state.{State}
+import std.env.{variable}
+import std.fs.{make_dir_all, write_text}
+import std.path.{join}
+import test.support.hostile.{Rig, packet, stopped}
+import test.support.live_probe.{joined, lines, probe, probe_server, step, went}
+import test.support.plugin_fixture.{live_fixture, run_child}
+
+const ID: str = "probe"
+
+const IMPORTS: str = "Aabb, AbiError, BlockBox, Entity, REGISTRY_BLOCK, REGISTRY_FLUID, REGISTRY_ITEM"
+
+const CODE: str = #"
+struct Probe {
+    asked: i32 = 0
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    for (name, more) in [("syrup", "tick_rate:25,spread:3,slope_distance:3,source_conversion:0b,bucket:'probe:syrup_bucket',physics:'water',fall_distance:0.5f"), ("tar", "tick_rate:10,spread:1,physics:'lava'")] {
+        _ = try ctx.registry_register(REGISTRY_FLUID, name, nbt("\{block:'probe:{name}',{more}\}"))
+        var levels = List<String>()
+        var states = List<String>()
+        for i in 0..16 {
+            levels.push("'{i}'")
+            states.push("\{when:\{level:'{i}'\},fluid:'probe:{name}',fluid_level:{i}\}")
+        }
+        _ = try ctx.registry_register(REGISTRY_BLOCK, name, nbt("\{template:'minecraft:water',properties:\{level:[{levels.join(",")}]\},default:\{level:'0'\},states:[{states.join(",")}]\}"))
+    }
+    _ = try ctx.registry_register(REGISTRY_ITEM, "syrup_bucket", nbt("\{base:'minecraft:milk_bucket',max_stack:1,crafting_remainder:'minecraft:bucket',components:\{'minecraft:dispense_behavior':'minecraft:filled_bucket'\}\}"))
+}
+
+fn block(ctx: LiveCtx, world: World, x: i32, y: i32, z: i32) -> String ! AbiError {
+    let bytes = try ctx.live_blocks_read(world, BlockBox { min_x: x, min_y: y, min_z: z, max_x: x, max_y: y, max_z: z })
+    return try ctx.block_state_name(u32_le(bytes, 0))
+}
+
+impl Probe {
+    fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        _ = (ctx, what, input.len())
+        self.asked += 1
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        self.asked += 1
+        if n < 4 {
+            // What's in the pool `n` of those beside each other: water, syrup, tar and none.
+            let x = f64(20 + n * 6)
+            var found = List<String>()
+            for e in try ctx.live_entities(world, Aabb { min_x: x - 1.0, min_y: -70.0, min_z: 19.0, max_x: x + 4.0, max_y: 0.0, max_z: 24.0 }, 31) {
+                let read = text(try ctx.live_entity_read(Entity { raw: e.entity }))
+                let now = try ctx.live_entity(Entity { raw: e.entity })
+                let air = if let at = read.find("Air:") { read[at..].split(",")[0].copy() } else { String() }
+                let motion = if let at = read.find("Motion:") { read[at..].split("]")[0].copy() } else { String() }
+                found.push("{now.y} {motion} {air}")
+            }
+            found.sort()
+            say(ctx, found.join("; "))
+        } else if n == 4 {
+            let me = Entity { raw: (try ctx.live_player(player)).entity }
+            let read = text(try ctx.live_entity_read(me))
+            let held = if let at = read.find("SelectedItem:") { read[at + 13..].split("\}")[0].copy() } else { String("nothing") }
+            say(ctx, "holds {held}, over {try block(ctx, world, 2, -60, 3)}")
+        } else if n == 5 {
+            say(ctx, "dispensed {try block(ctx, world, 11, -60, 9)}")
+        } else if n == 6 {
+            let me = Entity { raw: (try ctx.live_player(player)).entity }
+            let read = text(try ctx.live_entity_read(me))
+            let at = read.find("Air:") else return
+            say(ctx, "air {read[at..].split(",")[0]}")
+        }
+    }
+}
+"#
+
+fn run(rig: mut Rig, commands: List<str>, ticks: i32) {
+    for c in commands { rig.console(String(c)) }
+    rig.tick_n(ticks)
+}
+
+// Uses what's in the player's main hand, looking at the ground.
+fn use_down(rig: mut Rig, client: usize) {
+    rig.send(client, packet(ServerboundUseItem { hand: 0, sequence: 100, y_rot: 0.0f32, x_rot: 90.0f32 }, State.Play))
+    rig.tick_n(2)
+}
+
+pub fn main() {
+    if variable("CALCITE_LIVE_FLUIDS") == none {
+        let built = live_fixture("fluids", ID, probe(IMPORTS, CODE), "\"live\", \"registries\"") else return
+        run_child("plugin_live_fluids", "CALCITE_LIVE_FLUIDS", built)
+        println("ok")
+        return
+    }
+    let dir = variable("CALCITE_LIVE_FLUIDS")!
+    let tags = join(dir.copy(), "plugins/probe/data/minecraft/tags/fluid")
+    make_dir_all(tags.copy())!
+    for tag in ["entity_floatable", "swimmable"] { write_text(join(tags.copy(), "{tag}.json"), "\{\"values\":[\"probe:syrup\"]\}")! }
+    var rig = probe_server(dir, ID)
+    var got = List<String>()
+    let steve = joined(mut rig, "Steve")
+    for (i, name) in [(0, "water"), (1, "probe:syrup"), (2, "probe:tar"), (3, "air")] {
+        let x = 20 + i * 6
+        rig.console("fill {x - 1} -60 19 {x + 3} -55 23 stone")
+        rig.console("fill {x} -60 20 {x + 2} -55 22 {name}")
+        for e in ["armor_stand {x}.5 -55.5 20.5", "pig {x + 1}.5 -57.5 21.5 \{NoAI:1b\}", "item {x + 2}.5 -57.5 22.5 \{Item:\{id:'minecraft:stick',count:1\},Motion:[0.0,0.0,0.0]\}"] { rig.console("summon {e}") }
+    }
+    rig.tick_n(20)
+    var pools = List<String>()
+    for n in 0..4 { pools.push(step(mut rig, steve, n).join("; ")) }
+    // Water's from the tick it's asked in, a tick before syrup's, so both are asked of again.
+    for n in [1, 0] { pools.push(step(mut rig, steve, n).join("; ")) }
+    got.extend(pools)
+
+    // A player's air under it.
+    run(mut rig, ["gamemode survival Steve", "tp Steve 27.5 -60 21.5"], 1)
+    rig.accept_pending(steve)
+    rig.tick_n(20)
+    run(mut rig, ["tp Steve 2 -60 3"], 1)
+    rig.accept_pending(steve)
+    got.push("{step(mut rig, steve, 6)}")
+
+    // A bucket of it.
+    run(mut rig, ["item replace entity Steve weapon.mainhand with probe:syrup_bucket"], 1)
+    got.push("{step(mut rig, steve, 4)}")
+    use_down(mut rig, steve)
+    got.push("{step(mut rig, steve, 4)}")
+    use_down(mut rig, steve)
+    got.push("{step(mut rig, steve, 4)}")
+
+    // A dispenser with one, set off twice.
+    run(mut rig, ["setblock 10 -60 9 dispenser[facing=east]\{Items:[\{Slot:0b,id:'probe:syrup_bucket',count:1\}]\}", "setblock 10 -60 10 redstone_block"], 8)
+    got.push("{step(mut rig, steve, 5)}")
+    run(mut rig, ["setblock 10 -60 10 air"], 8)
+    run(mut rig, ["setblock 10 -60 10 redstone_block"], 8)
+    got.push("{step(mut rig, steve, 5)}")
+    got.extend(lines(mut rig))
+    stopped(mut rig)
+    went(got, [
+        "-55.876441167383234 Motion:[0.0d,-0.024711771010885265d,0.0d Air:300s; -57.40718021957336 Motion:[0.0d,0.008143606636838658d,0.0d Air:300s; -57.5 Motion:[0.0d,0.0d,0.0d Air:280s",
+        "-55.90115293839412 Motion:[0.0d,-0.024769417103295478d,0.0d Air:300s; -57.39853661291278 Motion:[0.0d,0.00847073469223935d,0.0d Air:300s; -57.5 Motion:[0.0d,0.0d,0.0d Air:279s",
+        "-57.5 Motion:[0.0d,0.0d,0.0d Air:300s; -57.629611777487 Motion:[0.0d,-0.12407766988955425d,0.0d Air:300s; -60.0 Motion:[0.0d,0.0d,0.0d Air:300s",
+        "-57.5 Motion:[0.0d,0.0d,0.0d Air:300s; -60.0 Motion:[0.0d,-0.0784000015258789d,0.0d Air:300s; -60.0 Motion:[0.0d,0.0d,0.0d Air:300s",
+        "-55.97559031695347 Motion:[0.0d,-0.02488194227878634d,0.0d Air:300s; -57.370669063967114 Motion:[0.0d,0.009413384316103546d,0.0d Air:300s; -57.5 Motion:[0.0d,0.0d,0.0d Air:276s",
+        "-56.00047225923226 Motion:[0.0d,-0.024905554119644936d,0.0d Air:300s; -57.36075567962726 Motion:[0.0d,0.009715116842138027d,0.0d Air:300s; -57.5 Motion:[0.0d,0.0d,0.0d Air:275s",
+        "[air Air:283s]",
+        "[holds \{count:1,id:\"probe:syrup_bucket\", over minecraft:air]",
+        "[holds \{count:1,id:\"minecraft:bucket\", over probe:syrup[level=0]]",
+        "[holds \{count:1,id:\"probe:syrup_bucket\", over minecraft:air]",
+        "[dispensed probe:syrup[level=0]]",
+        "[dispensed minecraft:air]",
+    ])
+}

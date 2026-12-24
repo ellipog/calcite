@@ -82,7 +82,7 @@ Sends a packet the plugin built to a connection. In the server scope it goes out
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 126 | 1.0 | region, global, net, server | `raw_packets` | `raw_packets` | protocol-pinned |
+| 126 | 1.0 | region, global, net, server, live | `raw_packets` | `raw_packets` | protocol-pinned |
 
 ```c
 int32_t calcite_v1_packet_send(uint64_t ctx, uint64_t connection, uint32_t state, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
@@ -154,7 +154,7 @@ Sends a custom payload on a registered channel. In region and global calls, succ
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 130 | 1.0 | region, global, net, server | `modded_clients` | `modded_clients` | version-resilient |
+| 130 | 1.0 | region, global, net, server, live | `modded_clients` | `modded_clients` | version-resilient |
 
 ```c
 int32_t calcite_v1_custom_payload_send(uint64_t ctx, uint64_t connection, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -233,7 +233,7 @@ Decides a login handled by an auth provider. In the provider call, use the conne
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 134 | 1.0 | net, global, server | `auth` | `providers` | version-resilient |
+| 134 | 1.0 | net, global, server, live | `auth` | `providers` | version-resilient |
 
 ```c
 int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t accept, const uint8_t* profile_ptr, size_t profile_len);
@@ -253,7 +253,7 @@ Turns one of the plugin's clientbound interceptions on or off for one connection
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 160 | 1.0 | global, region, net, server | `raw_packets` | `raw_packets` | protocol-pinned |
+| 160 | 1.0 | global, region, net, server, live | `raw_packets` | `raw_packets` | protocol-pinned |
 
 ```c
 int32_t calcite_v1_packet_intercept_for(uint64_t ctx, uint64_t subscription, uint64_t connection, uint32_t on);
@@ -312,7 +312,7 @@ Emits a raw protocol frame on a connection this plugin claimed with `connection_
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 208 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | protocol-pinned |
+| 208 | 1.3 | net, global, server, live | `raw_packets` | `raw_packets` | protocol-pinned |
 
 ```c
 int32_t calcite_v1_frame_emit(uint64_t ctx, uint64_t connection, uint32_t direction, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
@@ -333,7 +333,7 @@ Reads this plugin's private per-connection byte buffer stored on `connection`, o
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 209 | 1.3 | net, region, global, server | none | `core` | version-resilient |
+| 209 | 1.3 | net, region, global, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_connection_state_read(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -351,7 +351,7 @@ Stores this plugin's private per-connection byte buffer on `connection` (up to 2
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 210 | 1.3 | net, region, global, server | none | `core` | version-resilient |
+| 210 | 1.3 | net, region, global, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_connection_state_write(uint64_t ctx, uint64_t connection, const uint8_t* data_ptr, size_t data_len);
@@ -389,7 +389,7 @@ Returns metadata for `connection` as an unnamed binary NBT compound with `handle
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 212 | 1.3 | net, region, global, server | none | `core` | version-resilient |
+| 212 | 1.3 | net, region, global, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_connection_info(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -407,7 +407,7 @@ Cleanly disconnects `connection` with `reason`, sending the appropriate state di
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 213 | 1.3 | net, global, server | `raw_packets` | `core` | version-resilient |
+| 213 | 1.3 | net, global, server, live | `raw_packets` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_connection_disconnect(uint64_t ctx, uint64_t connection, const uint8_t* reason_ptr, size_t reason_len);
@@ -426,7 +426,7 @@ Activates AES-128-CFB8 transport encryption on a connection this plugin claimed 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 214 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | protocol-pinned |
+| 214 | 1.3 | net, global, server, live | `raw_packets` | `raw_packets` | protocol-pinned |
 
 ```c
 int32_t calcite_v1_connection_set_encryption(uint64_t ctx, uint64_t connection, const uint8_t* keys_ptr, size_t keys_len);
@@ -445,7 +445,7 @@ Sets zlib wire compression on a connection this plugin claimed with `connection_
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 215 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | protocol-pinned |
+| 215 | 1.3 | net, global, server, live | `raw_packets` | `raw_packets` | protocol-pinned |
 
 ```c
 int32_t calcite_v1_connection_set_compression(uint64_t ctx, uint64_t connection, int32_t threshold);
@@ -464,7 +464,7 @@ Completes login for a connection this plugin claimed with `connection_translate`
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 216 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | protocol-pinned |
+| 216 | 1.3 | net, global, server, live | `raw_packets` | `raw_packets` | protocol-pinned |
 
 ```c
 int32_t calcite_v1_connection_login_complete(uint64_t ctx, uint64_t connection, const uint8_t* profile_ptr, size_t profile_len);
@@ -586,13 +586,33 @@ int32_t calcite_v1_connection_resend(uint64_t ctx, uint64_t connection);
 
 Returns 0 on success.
 
+## pack_registry_send
+
+Sends a client in configuration a data pack registry of its mod's, which the client expects of any server: one a mod adds to `RegistryDataLoader.SYNCHRONIZED_REGISTRIES`. Its entries are the `.json` files in `data/<namespace>/<folder>/` of the enabled data packs, and in folders below it. A file's ID is `<namespace>:<path>` without `.json`. The last pack's file of each ID counts, and the client gets them sorted by ID, with their JSON as NBT. A field that's null is left out. A file that can't be sent is logged and left out: one that isn't JSON, has a null in a list, or is over 1 MiB. With no files, the client gets an empty registry. It's sent when the call has ended, in order with the call's custom payloads, and once per configuration, however often it's called. `bad_argument` for a name or folder that can't be one, `wrong_phase` outside configuration, and `denied` for a registry the server sends itself.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 420 | 1.22 | net | `modded_clients` | `modded_clients` | version-resilient |
+
+```c
+int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* folder_ptr, size_t folder_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | The connection. |
+| `registry` | `str` | The registry's name, such as `mymod:gem_type`. |
+| `folder` | `str` | The folder in each namespace, such as `mymod/gem_type`. |
+
+Returns 0 on success.
+
 ## channel_open
 
 Opens a custom payload channel in play, at any time, once the call is over. Unlike one from `channel_register`, any number of plugins can have it open. Clients are told of it in `minecraft:register`, those in the game now and those who join, and what they send on it fires `client_payload`. A plugin that's disabled or reloaded lets go of its channels. `conflict` for a channel some plugin registered at load, `minecraft:register`, `minecraft:unregister` and Velocity's.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 504 | 1.23 | global, server | `modded_clients` | `core` | version-resilient |
+| 504 | 1.23 | global, server, live | `modded_clients` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -610,7 +630,7 @@ Lets go of a channel the plugin opened with `channel_open`. Clients are told onc
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 505 | 1.23 | global, server | `modded_clients` | `core` | version-resilient |
+| 505 | 1.23 | global, server, live | `modded_clients` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -628,7 +648,7 @@ Sends a player a custom payload on a channel the plugin opened with `channel_ope
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 506 | 1.23 | region, global, server | `modded_clients` | `core` | version-resilient |
+| 506 | 1.23 | region, global, server, live | `modded_clients` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);

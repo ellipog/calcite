@@ -34,7 +34,7 @@ int32_t calcite_v1_permission_register(uint64_t ctx, const uint8_t* node_ptr, si
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 84 | 1.0 | region, global, net, server | 无 | `core` | 不绑定协议版本 |
+| 84 | 1.0 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_permission_check(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len);
@@ -72,7 +72,7 @@ int32_t calcite_v1_permission_register_namespace(uint64_t ctx, const uint8_t* pr
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 299 | 1.20 | region, global, net, server | 无 | `core` | 不绑定协议版本 |
+| 299 | 1.20 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
@@ -92,7 +92,7 @@ int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 507 | 1.23 | region, global, server | `player_admin` | `core` | 不绑定协议版本 |
+| 507 | 1.23 | region, global, server, live | `player_admin` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);
