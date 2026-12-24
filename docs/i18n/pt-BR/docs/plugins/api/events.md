@@ -137,6 +137,8 @@ Um jogador está prestes a se teletransportar.
 | `to_world` | [`handle:world`](README.md#handles) | sim | O mundo para o qual o jogador vai. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | não | Por que está sendo teletransportado. |
 | `gateway` | `block_pos` | não | O portal de passagem do End que o leva, no mundo em que ele está. Enviado por hosts a partir da 1.23. Opcional. |
+| `yaw` | `f32` | sim | Para onde ele vai olhar, em graus. Com `facing` no `/tp`, ele só se vira depois de chegar, então é para onde ele olha antes disso. Enviado por hosts a partir da 1.23. Opcional. |
+| `pitch` | `f32` | sim | Quanto para cima ou para baixo ele vai olhar, em graus. Enviado por hosts a partir da 1.23. Opcional. |
 
 ## player_change_world
 
@@ -3530,6 +3532,19 @@ Um bloco de comando, ou um carrinho com um, está prestes a executar o comando d
 | `minecart` | [`handle:entity`](README.md#handles) | não | O carrinho com bloco de comando. Opcional. |
 | `name` | `str` | não | O nome pelo qual ele atende: o que recebeu, ou `@`. |
 | `command` | `str` | sim | O comando como está escrito, com ou sem uma `/` na frente. |
+
+## player_lunge
+
+Um jogador está prestes a dar uma investida com a lança, depois do que a estocada em si fez. Cancelar o deixa onde está, sem o desgaste, a exaustão e o som da investida.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 247 | 1.23 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `power` | `i32` | sim | A força dela: o nível do encantamento da lança. O empurrão e a exaustão crescem com ele. Qualquer número serve: 0 não o empurra, e um menor o empurra para trás. |
 
 ## block_shear
 

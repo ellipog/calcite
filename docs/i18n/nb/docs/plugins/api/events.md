@@ -137,6 +137,8 @@ En spiller skal teleporteres.
 | `to_world` | [`handle:world`](README.md#handles) | ja | Verdenen spilleren skal til. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | nei | Hvorfor spilleren teleporteres. |
 | `gateway` | `block_pos` | nei | Ende-porten som sender dem, i verdenen de er i. Sendes av verter fra 1.23. Valgfritt. |
+| `yaw` | `f32` | ja | Hvilken vei de kommer til å se, i grader. Med `facing` i `/tp` snur de seg først når de er framme, så da er det veien de ser før det. Sendes av verter fra 1.23. Valgfritt. |
+| `pitch` | `f32` | ja | Hvor langt opp eller ned de kommer til å se, i grader. Sendes av verter fra 1.23. Valgfritt. |
 
 ## player_change_world
 
@@ -3530,6 +3532,19 @@ En kommandoblokk, eller en gruvevogn med en, er i ferd med å kjøre kommandoen 
 | `minecart` | [`handle:entity`](README.md#handles) | nei | Gruvevognen med en kommandoblokk. Valgfritt. |
 | `name` | `str` | nei | Navnet den går under: navnet den har fått, eller `@`. |
 | `command` | `str` | ja | Kommandoen slik den er skrevet, med eller uten en `/` først. |
+
+## player_lunge
+
+En spiller er i ferd med å gjøre et utfall med spydet sitt, etter det selve støtet gjorde. Avbryter du, blir de stående der de er, uten slitasjen, utmattelsen og lyden fra utfallet.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 247 | 1.23 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `power` | `i32` | ja | Hvor kraftig det er: nivået på fortryllelsen på spydet. Dyttet og utmattelsen øker med det. Alle tall går an: 0 dytter dem ikke, og et tall under det dytter dem bakover. |
 
 ## block_shear
 

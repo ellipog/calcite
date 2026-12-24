@@ -137,6 +137,8 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `to_world` | [`handle:world`](README.md#handles) | 是 | 玩家即将前往的世界。 |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | 否 | 被传送的原因。 |
 | `gateway` | `block_pos` | 否 | 传送玩家的末地折跃门，位于玩家所在的世界。1.23 起的宿主会发送。 可选。 |
+| `yaw` | `f32` | 是 | 玩家将面朝的方向，以度为单位。`/tp` 使用 `facing` 时，玩家到达后才转向，因此这是转向之前的方向。1.23 起的宿主会发送。 可选。 |
+| `pitch` | `f32` | 是 | 玩家将抬头或低头的角度，以度为单位。1.23 起的宿主会发送。 可选。 |
 
 ## player_change_world
 
@@ -3530,6 +3532,19 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `minecart` | [`handle:entity`](README.md#handles) | 否 | 命令方块矿车。 可选。 |
 | `name` | `str` | 否 | 它显示的名称：自定义名称，或 `@`。 |
 | `command` | `str` | 是 | 写入的原始命令，开头可能有 `/`，也可能没有。 |
+
+## player_lunge
+
+玩家即将用长矛突进，在突刺本身的效果之后触发。取消会让其留在原地，也不会有突进带来的损耗、消耗和声音。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 247 | 1.23 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `power` | `i32` | 是 | 突进的强度：长矛上魔咒的等级。推力和消耗随之增大。任何数字都可以：0 不会推动玩家，小于 0 则把玩家向后推。 |
 
 ## block_shear
 

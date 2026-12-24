@@ -294,3 +294,40 @@ int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
 ```
 
 Returns 0 on success.
+
+## data_pack_file
+
+Puts a file in a data pack of the plugin's own, which loads after the world's packs and the plugin's `data` folder. It can add to any registry and tag in any namespace, and change what the game has. The pack is made anew each time the plugin loads, so give every file each time. While the server runs, the plugin can only be reloaded if it gives the same files. `bad_argument` if the path or the JSON is wrong, with the reason in `last_error`. `denied` without the `console` capability for what can run commands: `function`, `structure`, `worldgen`, `trial_spawner` and the tags of functions. If the pack doesn't read as the server starts, the server turns the plugin off and starts without it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 703 | 1.23 | global, load phase only | `registries` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `path` | `str` | The file's path in the pack, such as `data/my_plugin/enchantment/zap.json`. An overlay's folder can come before `data`, and `pack.mcmeta` is a file too. |
+| `contents` | `bytes` | What's in the file, 16 MiB at most. |
+
+Returns 0 on success.
+
+## data_pack_read
+
+Reads the JSON files in a folder of the data packs that load, before the world does: Minecraft's own pack, the world's, and those of the plugins loaded before this one. What this plugin gives isn't there yet. `bad_argument` if it isn't a folder a pack can have.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 704 | 1.23 | global, load phase only | `registries` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_data_pack_read(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `folder` | `str` | The folder in each namespace, such as `tags/item` or `enchantment`. The folders in it count too. |
+
+Result: `bytes`. An NBT compound with a list for each file's ID: the file as each pack has it, as a byte array, the lowest pack's first.

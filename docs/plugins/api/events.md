@@ -137,6 +137,8 @@ A player is about to teleport.
 | `to_world` | [`handle:world`](README.md#handles) | yes | The world they're going to. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | no | Why they're being teleported. |
 | `gateway` | `block_pos` | no | The end gateway that takes them, in the world they're in. Hosts from 1.23 on send it. Optional. |
+| `yaw` | `f32` | yes | Which way they'll face, in degrees. With `facing` in `/tp` they turn once they're there, so it's the way they face before that. Hosts from 1.23 on send it. Optional. |
+| `pitch` | `f32` | yes | How far up or down they'll look, in degrees. Hosts from 1.23 on send it. Optional. |
 
 ## player_change_world
 
@@ -3530,6 +3532,19 @@ A command block, or a minecart with one, is about to run its command. Cancelling
 | `minecart` | [`handle:entity`](README.md#handles) | no | The minecart with a command block. Optional. |
 | `name` | `str` | no | The name it goes by: its custom name, or `@`. |
 | `command` | `str` | yes | The command as it's written, with a `/` first or without. |
+
+## player_lunge
+
+A player is about to lunge with their spear, after what the stab itself did. Cancelling keeps them where they are, without the lunge's wear, exhaustion and sound.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 247 | 1.23 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `power` | `i32` | yes | How strong it is: the level of the spear's enchantment. The push and the exhaustion grow with it. Any number will do: 0 doesn't push them, and one below that pushes them backwards. |
 
 ## block_shear
 

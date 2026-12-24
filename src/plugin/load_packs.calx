@@ -1,0 +1,230 @@
+/// Data packs in a plugin's `on_load` (D2980, CAL-2835): the files a plugin puts in a pack of its own for
+/// this start, `data_pack_file`, and what it can read of the packs that load, `data_pack_read`.
+///
+/// Such a pack is made anew each time the plugin loads, in the server's cache, and it's loaded after the
+/// world's packs and the plugin's own `data/`. It's only written once the plugin has loaded, and only where
+/// something changed, so the boot cache keeps while a plugin gives the same.
+module plugin.load_packs
+
+import json.tree.{parse as parse_json}
+import nbt.tag.{Tag}
+import pack.meta.{valid_overlay}
+import pack.repository.{PluginPack, Setup, discover}
+import pack.resources.{Resources}
+import plugin.cache.{cache_directory}
+import resources.identifier.{valid_path}
+import server.log.{Entry}
+import std.fs.{Kind, kind, list, read, remove_dir, remove_file, write}
+import std.hash.{Algorithm, Digest}
+import std.path.{join}
+import std.zip.{Zip}
+import storage.symlinks.{AllowList, resolve}
+
+/// The folders of these packs in the plugins' cache, with one for each plugin. A replay has its own: a
+/// server may be running beside it.
+pub const MADE_FOLDER: str = "made-packs"
+const REPLAY_FOLDER: str = "made-packs-replay"
+
+/// The most one file, and one plugin's pack, can hold.
+pub const MAX_FILE: usize = 16777216
+pub const MAX_BYTES: usize = 268435456
+pub const MAX_FILES: usize = 16384
+const MAX_PATH: usize = 256
+
+/// Where the pack is that the plugin `id` made as it loaded, in the plugins' cache.
+pub fn made_root(cache: String, replays: bool, id: String) -> String {
+    return join(join(cache.copy(), if replays { REPLAY_FOLDER } else { MADE_FOLDER }), id.copy())
+}
+
+/// What's wrong with `path` as a file's in a pack, or `none`: it's `pack.mcmeta`, or a file in
+/// `data/<namespace>/<folder>/`, or the same in an overlay's folder.
+pub fn path_problem(path: String) -> String? {
+    if path == "pack.mcmeta" { return none }
+    if path.len() > MAX_PATH { return some("the path is longer than {MAX_PATH} characters") }
+    let parts = path.split("/")
+    let at = data_at(parts)
+    if parts.len() < at + 4 or parts[at] != "data" or (at == 1 and not valid_overlay(parts[0])) {
+        return some("{path} isn't a file in data/<namespace>/<folder>/")
+    }
+    if not parts[at..].all(can_be_named) { return some("{path} has a name that can't be in a pack") }
+    if not [".json", ".mcfunction", ".nbt"].any(|s| path.ends_with(s)) {
+        return some("{path} is no file a pack has: they end in .json, .mcfunction or .nbt")
+    }
+    return none
+}
+
+// Whether a folder or a file in a pack can have this name, which `.` and `..` can't. Windows leaves out a name's last
+// dot, so there it would be another file.
+fn can_be_named(name: String) -> bool {
+    return not name.is_empty() and not name.ends_with(".") and valid_path(name)
+}
+
+/// Whether `folder` is one a namespace of a pack can have, such as `tags/item`. It never leads out of it.
+pub fn is_folder(folder: String) -> bool {
+    return folder.split("/").all(can_be_named)
+}
+
+// Where `data` is among a path's parts: an overlay's folder is before it.
+fn data_at(parts: List<String>) -> usize {
+    return if parts[0] == "data" { 0 } else { 1 }
+}
+
+/// Whether the file at `path` can run commands, or put a block or an entity in the world that does, which
+/// takes `console`.
+pub fn runs_commands(path: String) -> bool {
+    let parts = path.split("/")
+    let at = data_at(parts)
+    if parts.len() < at + 4 { return false }
+    if parts[at + 2] == "tags" { return parts[at + 3] == "function" }
+    return ["function", "structure", "worldgen", "trial_spawner"].any(|f| parts[at + 2] == f)
+}
+
+/// The files a plugin's `on_load` gave, by their paths in the pack.
+pub struct MadePack {
+    files: SortedMap<String, List<u8>> = SortedMap<String, List<u8>>()
+    bytes: usize = 0
+}
+
+impl MadePack {
+    /// Puts the file at `path`, or puts another in its place. It fails with what's wrong with it.
+    pub fn put(mut self, path: String, contents: List<u8>) ! String {
+        if let why = path_problem(path) { fail why }
+        if contents.len() > MAX_FILE { fail "{path} is larger than {MAX_FILE / 1048576} MiB" }
+        if path.ends_with(".json") or path == "pack.mcmeta" {
+            let text = String.from_utf8(contents.copy()) else fail "{path} isn't UTF-8"
+            if parse_json(text) == none { fail "{path} isn't JSON" }
+        }
+        let before = if let had = self.files.find(path) { had.len() } else { 0 }
+        if before == 0 and not self.files.contains(path) and self.files.len() >= MAX_FILES { fail "a plugin's pack can hold {MAX_FILES} files" }
+        if self.bytes - before + contents.len() > MAX_BYTES { fail "a plugin's pack can hold {MAX_BYTES / 1048576} MiB" }
+        self.bytes = self.bytes - before + contents.len()
+        self.files.insert(path.copy(), contents.copy())
+    }
+
+    pub fn is_empty(self) -> bool { return self.files.is_empty() }
+
+    /// What tells it from another, or an empty text if there's nothing in it.
+    pub fn hash(self) -> String {
+        if self.files.is_empty() { return String() }
+        var d = Digest.new(Algorithm.Sha256)
+        for (path, contents) in self.files {
+            d.add("{path.len()}:{path}{contents.len()}:".to_bytes())
+            d.add(contents)
+        }
+        return hex(d.finish())
+    }
+
+    /// Has the folder `root`, one of the server's cache, hold these files and nothing else. What's there
+    /// already as it should be isn't written again.
+    pub fn write_in(self, root: String) ! String {
+        try cache_directory(root, create: true)
+        var there = Set<String>()
+        try clear(root, String(), self.files, mut there)
+        for (path, contents) in self.files {
+            let at = in_folder(root, path)
+            if there.contains(path) {
+                if let ok(now) = read(at) { if now == contents { continue } }
+            }
+            let parts = path.split("/")
+            try cache_directory(in_folder(root, parts[..parts.len() - 1].join("/")), create: true)
+            if let err(e) = write(at, contents) { fail "{at}: {e}" }
+        }
+    }
+}
+
+fn in_folder(root: String, path: String) -> String {
+    var at = root.copy()
+    for part in path.split("/") {
+        if not part.is_empty() { at = resolve(at, part) }
+    }
+    return at
+}
+
+// Takes what isn't one of `files` out of the folder `under` in `root`, with the folders that leaves empty,
+// and notes the files that stay. A link in it isn't followed, only taken out.
+fn clear(root: String, under: String, files: SortedMap<String, List<u8>>, there: mut Set<String>) ! String {
+    let dir = in_folder(root, under)
+    let names = match list(dir) { ok(n) => n, err(e) => fail "{dir}: {e}" }
+    for name in names {
+        let path = if under.is_empty() { name.copy() } else { "{under}/{name}" }
+        let at = in_folder(root, path)
+        let what = match kind(at) { ok(k) => k, err(e) => fail "{at}: {e}" }
+        if what == some(Kind.Dir) {
+            try clear(root, path, files, mut there)
+            if let ok(left) = list(at) { if left.is_empty() { if let err(e) = remove_dir(at) { fail "{at}: {e}" } } }
+        } else if what == some(Kind.File) and files.contains(path) {
+            there.insert(path)
+        } else if what != none {
+            if let err(e) = remove_file(at) { fail "{at}: {e}" }
+        }
+    }
+}
+
+/// What a start knows of the packs before the plugins load: the setup without the plugins' own, and what
+/// opens vanilla's.
+pub struct PackSource {
+    pub setup: Setup
+    pub allow: AllowList
+    pub vanilla: fn(mut List<Entry>) -> Zip ! String
+}
+
+/// The packs that load, opened when a plugin first reads them: vanilla's, the world's, and those of the
+/// plugins loaded before it.
+pub struct LoadPacks {
+    source: Shared<PackSource>
+    plugins: List<PluginPack> = []
+    opened: Resources? = none
+}
+
+impl LoadPacks {
+    pub fn new(source: Shared<PackSource>) -> LoadPacks {
+        return LoadPacks { source: source.copy() }
+    }
+
+    /// The packs of the plugins loaded so far.
+    pub fn after(mut self, plugins: List<PluginPack>) {
+        if plugins.map(|p| p.root.copy()) == self.plugins.map(|p| p.root.copy()) { return }
+        self.plugins = plugins.copy()
+        self.opened = none
+    }
+
+    /// Lets go of the packs. The next to read them opens them again.
+    pub fn close(mut self) { self.opened = none }
+
+    /// The JSON files in `folder` of every namespace, such as `tags/item`: for each ID, what each pack that
+    /// has one holds, the lowest pack's first. `keep` says whether the packs stay open for the next.
+    pub fn read_all(mut self, folder: String, keep: bool) -> Tag ! String {
+        if not is_folder(folder) { fail "{folder} isn't a folder a pack has" }
+        let packs = self.opened.take() ?? try self.open()
+        var unlogged = List<Entry>()
+        var out = JavaHashMap<String, Tag>()
+        for s in try packs.stacks(folder, String(".json"), mut unlogged) {
+            var texts = List<Tag>()
+            for r in s.resources {
+                let bytes = try packs.read(r)
+                texts.push(Tag.ByteArray(bytes.map(|b| i8.wrap(b))))
+            }
+            out.insert("{s.id.namespace}:{s.id.path[folder.len() + 1..s.id.path.len() - 5]}", Tag.List(texts))
+        }
+        if keep { self.opened = some(packs) }
+        return Tag.Compound(out)
+    }
+
+    fn open(self) -> Resources ! String {
+        var unlogged = List<Entry>()
+        let vanilla = try (self.source.value.vanilla)(mut unlogged)
+        var setup = self.source.value.setup.copy()
+        setup.make = false
+        setup.plugins = self.plugins.copy()
+        var allow = self.source.value.allow.copy()
+        let found = discover(vanilla, setup, mut allow, mut unlogged)
+        let selection = found.select(setup, mut unlogged)
+        return found.open(selection, mut unlogged)
+    }
+}
+
+fn hex(bytes: List<u8>) -> String {
+    var out = String()
+    for b in bytes { out.push_str("{if b < 16 { "0" } else { "" }}{b:x}") }
+    return out
+}

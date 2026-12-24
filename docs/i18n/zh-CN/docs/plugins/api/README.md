@@ -166,10 +166,10 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `virtual` | 6 | 是 | 向玩家显示仅通过数据包呈现的对象和虚拟容器。 |
 | `files` | 7 | 是 | 读写插件自身目录内的文件。 |
 | `sqlite` | 8 | 是 | 使用插件自身的 SQLite 数据库。 |
-| `registries` | 9 | 否 | 注册自定义内容，这会更改保存的世界及客户端需要掌握的信息。 |
+| `registries` | 9 | 否 | 注册自定义内容，这会更改保存的世界及客户端需要掌握的信息；并添加一个数据包，在插件加载期间更改游戏的数据。 |
 | `providers` | 10 | 否 | 包装或替换游戏系统。设为 `require-trusted-plugins=true` 时，权限提供者对 Minecraft 命令的授予只有在插件同时拥有 `session_op` 时才有效，拒绝则始终有效。 |
 | `dynamic_worlds` | 11 | 否 | 创建和卸载世界。 |
-| `console` | 12 | 否 | 以控制台身份执行命令。 |
+| `console` | 12 | 否 | 以控制台身份执行命令，并将可以执行命令的函数、结构和世界生成内容放入插件创建的数据包。 |
 | `net_http` | 13 | 否 | 向其他主机发出 HTTP 和 HTTPS 请求。 |
 | `sockets` | 14 | 否 | 打开 TCP、UDP 和 WebSocket 连接。 |
 | `raw_packets` | 15 | 否 | 读取、修改和取消客户端收发的原始数据包，发送原始数据包并更改握手。 |
@@ -206,7 +206,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix`, `player_set_prefix_layer`, `player_open_book`, `inventory_track_virtual`, `inventory_edit_virtual`, `inventory_close_virtual`, `inventory_set_virtual_title`, `player_set_skin`, `player_reset_skin` |
 | `files` | `async_file` |
 | `sqlite` | `async_sql` |
-| `registries` | `registry_register`, `block_states_register`, `recipe_register` |
+| `registries` | `registry_register`, `block_states_register`, `recipe_register`, `data_pack_file`, `data_pack_read` |
 | `providers` | `provider_claim`, `permission_invalidate`, `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target`, `mob_attack`, `goal_remove`, `goal_move`, `goal_add`, `path_malus_set`, `path_block_type_set`, `provider_claim_ops`, `worldgen_claim`, `brain_sensor_edit`, `brain_behavior_edit` |
 | `dynamic_worlds` | `world_create`, `world_unload`, `storage_claim`, `world_open_state`, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove`, `storage_file_sync`, `world_snapshot`, `world_rollback`, `world_delete`, `storage_file_read_at`, `storage_file_write_at`, `storage_file_size`, `storage_current_handle`, `world_open`, `world_close`, `terrain_next`, `terrain_make` |
 | `console` | `command_run_console`, `server_set_setting`, `command_run_now` |

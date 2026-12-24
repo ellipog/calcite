@@ -137,6 +137,8 @@ Un jugador está a punto de teletransportarse.
 | `to_world` | [`handle:world`](README.md#handles) | sí | El mundo al que va el jugador. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | no | Por qué se teletransporta. |
 | `gateway` | `block_pos` | no | La puerta de enlace del End que lo lleva, en el mundo en el que está. Lo envían los servidores desde la 1.23. Opcional. |
+| `yaw` | `f32` | sí | Hacia dónde mirará, en grados. Con `facing` en `/tp` gira cuando ya ha llegado, así que es hacia donde mira antes de eso. Lo envían los servidores desde la 1.23. Opcional. |
+| `pitch` | `f32` | sí | Cuánto hacia arriba o hacia abajo mirará, en grados. Lo envían los servidores desde la 1.23. Opcional. |
 
 ## player_change_world
 
@@ -3530,6 +3532,19 @@ Un bloque de comandos, o una vagoneta con uno, está a punto de ejecutar su coma
 | `minecart` | [`handle:entity`](README.md#handles) | no | La vagoneta con bloque de comandos. Opcional. |
 | `name` | `str` | no | El nombre con el que se le conoce: el que se le ha puesto, o `@`. |
 | `command` | `str` | sí | El comando tal como está escrito, con o sin una `/` delante. |
+
+## player_lunge
+
+Un jugador está a punto de hacer una embestida con su lanza, después de lo que hizo la estocada en sí. Al cancelar se queda donde está, sin el desgaste, el agotamiento ni el sonido de la embestida.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 247 | 1.23 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `power` | `i32` | sí | Lo fuerte que es: el nivel del encantamiento de la lanza. El empuje y el agotamiento crecen con él. Vale cualquier número: 0 no lo empuja, y uno menor lo empuja hacia atrás. |
 
 ## block_shear
 

@@ -294,3 +294,40 @@ int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
 ```
 
 Devuelve 0 si la operación se completa correctamente.
+
+## data_pack_file
+
+Pone un archivo en un paquete de datos propio del plugin, que se carga después de los paquetes del mundo y de la carpeta `data` del plugin. Puede añadir entradas a cualquier registro y etiqueta de cualquier espacio de nombres, y cambiar lo que tiene el juego. El paquete se crea de nuevo cada vez que se carga el plugin, así que da todos los archivos cada vez. Con el servidor en marcha, el plugin solo se puede recargar si da los mismos archivos. Devuelve `bad_argument` si la ruta o el JSON no son válidos, con el motivo en `last_error`. Devuelve `denied` sin la capacidad `console` para lo que puede ejecutar comandos: `function`, `structure`, `worldgen`, `trial_spawner` y las etiquetas de funciones. Si el paquete no se puede leer al iniciar el servidor, este desactiva el plugin y se inicia sin él.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 703 | 1.23 | global, solo durante la carga | `registries` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `path` | `str` | La ruta del archivo en el paquete, como `data/my_plugin/enchantment/zap.json`. La carpeta de un overlay puede ir antes de `data`, y `pack.mcmeta` también es un archivo. |
+| `contents` | `bytes` | El contenido del archivo, de 16 MiB como máximo. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## data_pack_read
+
+Lee los archivos JSON de una carpeta de los paquetes de datos que se cargan, antes que el mundo: el paquete propio de Minecraft, los del mundo y los de los plugins cargados antes que este. Lo que da este plugin aún no está. Devuelve `bad_argument` si no es una carpeta que pueda tener un paquete.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 704 | 1.23 | global, solo durante la carga | `registries` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_data_pack_read(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `folder` | `str` | La carpeta en cada espacio de nombres, como `tags/item` o `enchantment`. También cuentan las carpetas que contiene. |
+
+Resultado: `bytes`. Un compuesto NBT con una lista para el ID de cada archivo: el archivo tal como lo tiene cada paquete, como array de bytes, primero el del paquete más bajo.

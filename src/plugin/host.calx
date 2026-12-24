@@ -38,6 +38,7 @@ import plugin.abi_v1.{WorldBorderState, WorldInfo}
 import plugin.abi_v1.{PROVIDER_LOOT, PROVIDER_TRADES}
 import plugin.block_tables.{OwnFacts, block_table, state_table}
 import plugin.item_stacks.{checked_stack}
+import plugin.load_packs.{MadePack, runs_commands}
 import plugin.particles.{read_particle}
 import datafix.fixes.{fix_item}
 import datafix.pieces.{upgrade_piece}
@@ -374,6 +375,8 @@ pub struct Registration {
     pub local_identity_claimed: bool = false
     pub events: Map<u32, u32> = Map<u32, u32>()
     recipe_reader: Box<RecipeReader>? = none
+    /// The files of the data pack it makes as it loads (D2980).
+    pub pack: MadePack = MadePack {}
     pub custom: PluginRegistries
     pub hooks: Declarations
     next_subscription: u32 = 0
@@ -11577,6 +11580,52 @@ impl HostV1 for CoreHost {
             out = s.value.bindings!.handle(registry, h.index())
         }
         return leave_registration(s, e, status)
+    }
+
+    fn data_pack_file(mut self, ctx: CtxToken, path: String, contents: List<u8>) -> i32 {
+        if runs_commands(path) and (self.granted & (1u64 << u64(CAP_CONSOLE))) == 0 {
+            self.say_why("{path} can run commands, which takes the capability `console`")
+            return STATUS_DENIED
+        }
+        var s = unsafe { state_at(self.state) }
+        var e = s.value.registration()
+        var why = String()
+        if let reg = mut e.value.load {
+            if let err(problem) = reg.pack.put(path, contents) { why = problem }
+        } else { panic("no load") }
+        let status = leave_registration(s, e, if why.is_empty() { STATUS_OK } else { STATUS_BAD_ARGUMENT })
+        self.say_why(why)
+        return status
+    }
+
+    // The packs are opened by the first call that reads them, whose budget that time isn't on.
+    fn data_pack_read(mut self, ctx: CtxToken, folder: String, out: mut List<u8>) -> i32 {
+        let (at, _) = self.services() else return STATUS_UNSUPPORTED
+        let wall = call_begins_ns()
+        let cpu = unsafe { cx_clock_thread_cpu_ns() }
+        let s = unsafe { state_at(self.state) }
+        let native = s.value.native
+        unsafe { _ = s.into_ptr() }
+        var status = STATUS_UNSUPPORTED
+        var why = String("this server has no data packs to read as plugins load")
+        var h = unsafe { services_at(at) }
+        if let packs = mut h.value.load_packs {
+            // What a native plugin's call makes is on that plugin's heap, so it can't stay.
+            match packs.read_all(folder, not native) {
+                ok(files) => {
+                    status = if let err(_) = files.write_any(mut out) { STATUS_INTERNAL } else { STATUS_OK }
+                    why = String()
+                },
+                err(problem) => {
+                    status = STATUS_BAD_ARGUMENT
+                    why = problem
+                },
+            }
+        }
+        unsafe { _ = h.into_ptr() }
+        self.kept_off(wall, cpu)
+        self.say_why(why)
+        return status
     }
 
     fn block_states_register(mut self, ctx: CtxToken, block: AbiHandle, properties: List<u8>, out: mut u32) -> i32 {

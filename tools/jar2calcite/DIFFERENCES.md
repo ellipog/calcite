@@ -50,6 +50,7 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | `EntityCompostItemEvent` comes for each seed a farmer puts in a composter, and a handler can cancel it or say whether it adds a layer. This is assumed, not recorded yet. | It comes for what a player puts in, and `CompostItemEvent` for a hopper's. A farmer's seeds go in without either event. | A villager's turn putting off what it does to a composter until the server can ask, and going on with the answer. The seeds it has left, the layers and the numbers drawn have to come out as they do now where no plugin listens. |
 | `getPermission("minecraft.command.time")` and the like find the permissions Paper has itself, in every plugin. | They do in a plugin that also goes through all permissions, or has an object of its own for what a player may. In any other it's null. The server goes by these permissions either way (D2927). | Paper's 120 permissions in every plugin that asks for one, where almost all of them ask for their own. |
 | Only operators have `/list` and `/random`, whose permissions a plugin can give. | Everybody has them, as in Minecraft, until a plugin says something of their permissions for a player. | Taking them from everybody on a server with a converted plugin. |
+| As a player joins, comes back to life or changes worlds, the server works out twice which commands they have, so a check in a command's `requires` is asked twice. | It's asked once. | Nothing: no player sees it. |
 
 ## Worlds
 
@@ -78,6 +79,7 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | `spigot().respawn()` brings a player back before it returns, also in `PlayerDeathEvent`. | It does in a command, a task and the like. In the handler of an event it's once the event is over. | A respawn in the middle of a hit. |
 | `sleep` and `wakeup` have `PlayerBedEnterEvent` and `PlayerBedLeaveEvent` told while they run, and one that refuses the first keeps the player up. | The player lies down or gets up all the same, and nobody hears of it. | The server asking the other plugins in the middle of a call, as it does for a respawn. |
 | `getLastPlayed`, `getFirstPlayed`, `getLastLogin` and `getLastSeen` of a player who isn't on the server are 0 where the file has no `bukkit` or `Paper` tag. | They're the time the file was last written. | Nothing: a plugin that removes who's been away for long would remove everybody a server had before it changed to Calcite. |
+| `PrePlayerAttackEntityEvent` for an item frame, a painting or a leash knot comes once that's broken, so it isn't in the world any more. | It comes just before, and it's still there. It's cancelled from the start on both, and nothing a listener does to it changes anything. | The server telling plugins of the hit after what it did. |
 
 ## Libraries that plugins load
 
@@ -190,6 +192,10 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | On Paper | In a converted plugin | What the same would take |
 | --- | --- | --- |
 | There's a pack called `paper` that's always on, and `getPacks()` has it. | The server has no such pack, so `getPack("paper")` is null. | Nothing: what's in it is Paper's own. |
+| `RegistryEvents` has an event for each registry a plugin can add to. | Enchantments and damage types are there. For another registry the report names the event, and a handler for it is never called, which the log says. | A builder in the library for each registry (`runtime/jrt/registry_entries.calx`), once a plugin needs one. |
+| What a bootstrapper adds is only in the server's memory. | It's a data pack that the server makes anew at each start, `plugin/<name>/made`, so `/datapack list` shows it, and `/datapack disable` switches it off for the next start, the plugin's enchantments with it. | Nothing planned: this way clients, tags and `/reload` treat it as any other pack. |
+| `LifecycleEvents.TAGS` comes again at each `/reload`, with the cause `RELOAD`. | It comes once, as the server starts. What was added stays through a `/reload`. A pack that changes a tag after the start isn't seen by the handler until the next one. | Making the pack again as the server reads its packs again. |
+| `LifecycleEvents.DATAPACK_DISCOVERY` lets a bootstrapper add a pack from its jar or from a folder. | The report names it, and its handler is never called, which the log says. | Putting the files of such a pack in the one the plugin makes. |
 
 ## Texts
 

@@ -137,6 +137,8 @@ En spelare ska just teleporteras.
 | `to_world` | [`handle:world`](README.md#handles) | ja | Världen spelaren är på väg till. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | nej | Varför spelaren teleporteras. |
 | `gateway` | `block_pos` | nej | Endporten som skickar dem, i världen de är i. Skickas av värdar från 1.23. Valfritt. |
+| `yaw` | `f32` | ja | Åt vilket håll de kommer att titta, i grader. Med `facing` i `/tp` vänder de sig först när de är framme, så då är det hållet de tittar åt innan dess. Skickas av värdar från 1.23. Valfritt. |
+| `pitch` | `f32` | ja | Hur långt upp eller ner de kommer att titta, i grader. Skickas av värdar från 1.23. Valfritt. |
 
 ## player_change_world
 
@@ -3530,6 +3532,19 @@ Ett kommandoblock, eller en gruvvagn med ett, är på väg att köra sitt komman
 | `minecart` | [`handle:entity`](README.md#handles) | nej | Gruvvagnen med ett kommandoblock. Valfritt. |
 | `name` | `str` | nej | Namnet det går under: namnet det har fått, eller `@`. |
 | `command` | `str` | ja | Kommandot som det är skrivet, med eller utan ett `/` först. |
+
+## player_lunge
+
+En spelare är på väg att göra ett utfall med sitt spjut, efter det själva stöten gjorde. Avbryter du stannar de där de är, utan utfallets slitage, utmattning och ljud.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 247 | 1.23 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `power` | `i32` | ja | Hur kraftigt det är: nivån på spjutets förtrollning. Knuffen och utmattningen ökar med den. Vilket tal som helst går bra: 0 knuffar dem inte, och ett tal under det knuffar dem bakåt. |
 
 ## block_shear
 
