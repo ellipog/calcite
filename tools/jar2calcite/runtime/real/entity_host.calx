@@ -3,7 +3,7 @@ module jrt.entity_host
 import calcite.{Entity, EntitySnapshot, Location, REGISTRY_ENTITY_TYPE, RegistryEntry, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, Vec3}
 import calcite.abi
 import calcite.kit.{from_bytes, to_bytes}
-import jrt.bodies.{AttributeChange, AttributeState, Blow, Body, Hurt, Modifier, RayHit, Seen, changed, merged, respawn_in, tag_at, tag_of, tag_uuid, uuid_tag}
+import jrt.bodies.{AttributeChange, AttributeState, Blow, Body, Hurt, Modifier, RayHit, Seen, changed, merged, respawn_in, saved_attribute, tag_at, tag_of, tag_uuid, uuid_tag, with_attribute}
 import jrt.host.{Host, theirs}
 import jrt.outside.{Place, Uuid}
 import jrt.potions.{effect_tag, tag_effect}
@@ -247,6 +247,11 @@ pub fn body(h: Host, who: Uuid) -> Body? {
             out.camera = through
         }
     }
+    for (of, amount) in h.waiting.last_damages {
+        if of == who {
+            out.last_damage = amount
+        }
+    }
     return some(out)
 }
 
@@ -261,6 +266,17 @@ pub fn set_flag(h: mut Host, who: Uuid, what: str, to: bool) -> bool {
     return true
 }
 
+/// The damage of the last hit, which one soon after is held against.
+pub fn write_last_damage(h: mut Host, who: Uuid, to: f32) -> bool {
+    if act(mut h, who, "state", [("last_damage", Tag.Float(to))]) == none {
+        return false
+    }
+    if h.waiting.is_later {
+        h.waiting.last_damages.push((who, to))
+    }
+    return true
+}
+
 pub fn set_number(h: mut Host, who: Uuid, what: str, to: i32) -> bool {
     if act(mut h, who, "state", [(what, Tag.Int(to))]) == none {
         return false
@@ -271,8 +287,25 @@ pub fn set_number(h: mut Host, who: Uuid, what: str, to: i32) -> bool {
     return true
 }
 
+pub fn kind_attributes(h: Host, kind: String) -> LinkedMap<String, f64> {
+    var out = LinkedMap<String, f64>()
+    let world = h.world("minecraft:overworld") else return out
+    let ok(bytes) = h.ctx().world_act(world, "get_attributes", to_bytes(tag_of("of", Tag.String(kind.copy())))) else return out
+    let ok(said) = from_bytes(bytes) else return out
+    if let Compound(m) = said.get("attributes") ?? Tag.End {
+        for (key, base) in m {
+            out.insert(key.copy(), base.as_float() ?? 0.0)
+        }
+    }
+    return out
+}
+
 pub fn attribute(h: Host, who: Uuid, key: String) -> AttributeState? {
-    let e = handle(h, who) else return none
+    let e = handle(h, who) else {
+        let u = h.unborn.find(|o| o.id == who) else return none
+        let usual = kind_attributes(h, u.kind)
+        return saved_attribute(u.tag, key, if let base = usual.find(key) { some(base) } else { none })
+    }
     let ok(bytes) = h.ctx().entity_attribute(e, key) else return none
     let ok(t) = from_bytes(bytes) else return none
     var out = AttributeState { base: decimal(t, "base", 0.0), value: decimal(t, "value", 0.0), modifiers: [] }
@@ -296,6 +329,15 @@ pub fn attribute(h: Host, who: Uuid, key: String) -> AttributeState? {
 }
 
 pub fn change_attribute(h: mut Host, who: Uuid, key: String, change: AttributeChange) -> bool {
+    if handle(h, who) == none {
+        let at = h.unborn.position(|u| u.id == who) else return false
+        let usual = kind_attributes(h, h.unborn[at].kind)
+        let base = usual.find(key) else return false
+        let had = saved_attribute(h.unborn[at].tag, key, some(base)) else return false
+        let to = if let Reset = change { AttributeChange.Base(base) } else { change.copy() }
+        h.unborn[at].tag = with_attribute(h.unborn[at].tag, key, changed(had, to))
+        return true
+    }
     var fields: List<(str, Tag)> = [("attribute", Tag.String(key.copy()))]
     match change {
         Base(v) => fields.push(("base", Tag.Double(v))),
@@ -407,6 +449,21 @@ pub fn set_velocity(h: mut Host, who: Uuid, to: (f64, f64, f64)) -> bool {
     if h.unborn.any(|u| u.id == who) {
         return change_saved(mut h, who, tag_of("Motion", list_of(to)))
     }
+    if h.knocked == some(who) {
+        h.waiting.motions.push((who, to))
+        return true
+    }
+    // In the middle of a hit it's done at once, as the hit pushes them on from there. What moves them
+    // waits till after it, and what comes after that waits with it.
+    if h.in_event and not h.waiting.moved.contains(who) {
+        if act(mut h, who, "state", [("velocity", list_of(to))]) == none {
+            return false
+        }
+        if h.waiting.is_later {
+            h.waiting.motions.push((who, to))
+        }
+        return true
+    }
     let e = handle(h, who) else return false
     let code = abi.entity_set_velocity(h.token, e.raw, Vec3 { x: to.0, y: to.1, z: to.2 }.encode())
     let is_done = h.did("a velocity", code)
@@ -419,6 +476,7 @@ pub fn move_to(h: mut Host, who: Uuid, to: Place) -> bool {
     let w = h.world(to.world) else return false
     let code = abi.entity_teleport(h.token, e.raw, Location { world: w.raw, x: to.x, y: to.y, z: to.z, yaw: to.yaw, pitch: to.pitch }.encode())
     let is_done = h.did("a teleport", code)
+    h.waiting.moved.push(who)
     h.settle()
     return is_done
 }
@@ -491,6 +549,10 @@ pub fn hurt(h: mut Host, who: Uuid, blow: Blow) -> Hurt {
         return Hurt.Died
     }
     return if whole(said, "hurt", 0) == 1 { Hurt.Hurt } else { Hurt.Nothing }
+}
+
+pub fn late_for(h: Host) -> str {
+    return if not h.waiting.is_later { "" } else if h.in_event { "in an event" } else { "others listen" }
 }
 
 pub fn kill(h: mut Host, who: Uuid) -> bool {

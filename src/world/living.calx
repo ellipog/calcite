@@ -328,6 +328,8 @@ pub enum Shown {
     /// The sun or a block set it alight in its tick: the fire it had before, the ticks of it that gives
     /// before its burning time, and which, `BURNS_SUN`, for its level to ask plugins of (CAL-2835).
     Burns((i32, i32, u8))
+    /// What's to hurt an item in its tick, `Acted.Hurts` (CAL-2835).
+    Hurts((i32, f32, bool))
     /// A parrot sat on the shoulder of its owner, the player of the UUID, as it's saved with its
     /// type, `setEntityOnShoulder`, its variant shown there, which its level puts on them; it's
     /// gone (CAL-201).
@@ -3299,7 +3301,7 @@ impl Living {
         let damage = self.hit_damage(lf, types, d, amount)
         let (rule, cooldown) = self.hit_cooldown(types, d, damage, blocks)
         if rule == HIT_IGNORE {
-            return some(AskedHit { damage: damage, rule: rule, cooldown: cooldown, deals: 0.0f32, push: 0.0 })
+            return some(AskedHit { damage: damage, rule: rule, cooldown: cooldown, deals: 0.0f32, push: 0.0, last: self.last_hurt })
         }
         let full = rule == HIT_FULL
         let deals = if full { damage } else { damage - self.last_hurt }
@@ -3310,7 +3312,7 @@ impl Living {
         var guards = damage_parts(types, d.kind, deals, worn) ?? JavaHashMap<String, Tag>()
         if not full { guards.insert(String("last"), Tag.Double(f64(self.last_hurt))) }
         let left = blocks.ask_hurt(mob, self.victim(), d, deals, push, Tag.Compound(guards)) else return none
-        return some(AskedHit { damage: damage, rule: rule, cooldown: cooldown, deals: left.deals, push: left.push, taken: left.taken })
+        return some(AskedHit { damage: damage, rule: rule, cooldown: cooldown, deals: left.deals, push: left.push, taken: left.taken, last: self.last_hurt })
     }
 
     pub fn hurt_server<B: Warding, R: RandomSource>(mut self, lf: LivingFacts, types: DamageTypes, d: Damage, amount: f32, now: i64, fire_resistant: bool, fire_immune: bool, ward: Ward, blocks: B, random: mut R, sounds: mut List<EntitySound>, missing: mut List<String>, asked: AskedHit? = none, mob: u64 = 0) -> Hurt {
@@ -3332,7 +3334,7 @@ impl Living {
             return Hurt()
         }
         out.full = hit.0 == HIT_FULL
-        let comes = if out.full { damage } else { damage - self.last_hurt }
+        let comes = if out.full { damage } else { damage - (if let a = asked { a.last } else { self.last_hurt }) }
         // What they left of it is dealt, but the hits after are held against it as it came.
         let deals = if let a = asked { a.deals } else { comes }
         out.taken = if deals == comes { damage } else { damage - comes + deals }
@@ -6812,6 +6814,32 @@ impl Living {
         return true
     }
 
+    /// Reads what `tag` has as `key`, one of `loads_alone`'s, into it as `load_from` does, and what that has
+    /// where it hasn't it, but nothing else (CAL-2835).
+    pub fn load_one(mut self, lf: LivingFacts, key: String, tag: JavaHashMap<String, Tag>) {
+        self.body.load_one(key, tag)
+        match key {
+            "Health" => {
+                let most = self.max_health(lf)
+                self.set_health(lf, float_or(tag, "Health", most))
+            },
+            "AbsorptionAmount" => self.absorption = float_or(tag, "AbsorptionAmount", 0.0f32),
+            "Air" => {
+                let fullest = self.max_air
+                self.set_air(int_or(tag, "Air", fullest))
+            },
+            "TicksFrozen" => self.data.set(TICKS_FROZEN, Value.Number(int_or(tag, "TicksFrozen", 0))),
+            "invulnerable_time" => self.invulnerable_time = int_or(tag, "invulnerable_time", 0),
+            "HurtTime" => self.hurt_time = i32(short_or(tag, "HurtTime", 0i16)),
+            "CustomName" => self.data.set(CUSTOM_NAME, if self.body.extras.contains(key) { Value.Name(self.body.extras[key].copy()) } else { Value.Empty }),
+            "CustomNameVisible" => self.data.set(CUSTOM_NAME_VISIBLE, Value.Bool(bool_or(tag, "CustomNameVisible"))),
+            "Silent" => self.data.set(SILENT, Value.Bool(bool_or(tag, "Silent"))),
+            "NoGravity" => self.data.set(NO_GRAVITY, Value.Bool(self.body.no_gravity)),
+            "Glowing" => self.data.set_flag(SHARED_FLAGS, GLOWING_FLAG, bool_or(tag, "Glowing")),
+            _ => {},
+        }
+    }
+
     /// Applies the exact state transitions of `load_from(lf, empty_tag, ...)` to a freshly
     /// constructed `Living` without allocating or probing an NBT map.
     pub fn load_empty(mut self, lf: LivingFacts) {
@@ -8396,6 +8424,8 @@ pub struct AskedHit {
     pub push: f64
     /// What's taken in the end, before absorption, where one of them set that (CAL-2835).
     pub taken: f32? = none
+    /// The hit before it as they were asked, which one of them may have changed since (CAL-2835).
+    pub last: f32 = 0.0f32
 }
 
 /// What plugins' `entity_damage` leaves of a hit, as `AskedHit` has it (CAL-2822).
@@ -8566,6 +8596,14 @@ pub fn reduced_damage(r: Reductions) -> (f32, f32) {
     return (witch_step(r, protection_step(r, resisted)), took)
 }
 
+// What a living entity saves that can be read into it by itself (CAL-2835).
+const ALONE: [str; 18] = ["Health", "AbsorptionAmount", "Air", "TicksFrozen", "Fire", "fall_distance", "invulnerable_time", "HurtTime", "Invulnerable", "PortalCooldown", "NoGravity", "Silent", "Glowing", "HasVisualFire", "CustomName", "CustomNameVisible", "Tags", "data"]
+
+/// Whether `Living.load_one` reads `key`.
+pub fn loads_alone(key: String) -> bool {
+    return ALONE.any(|k| key == k)
+}
+
 /// A living entity hurt, as plugins' `combat` ops see it (CAL-2186): its entity ID and type, its
 /// UUID, place and motion, its turn, its health, and its shared flags.
 pub type Victim = LivingView
@@ -8580,6 +8618,7 @@ pub interface CombatCalls {
     fn hurt(self, here: u64, mob: u64, victim: Victim, d: Damage, amount: f32, push: f64, guards: Tag) -> HitLeft?
     fn heal(self, here: u64, mob: u64, victim: Victim, amount: f32, reason: str) -> f32?
     fn totem(self, here: u64, mob: u64, victim: Victim, totem: (usize, Tag)?) -> (usize?, Tag)?
+    fn settle(self, here: u64, mob: u64, id: i32, lf: LivingFacts) -> bool
 }
 
 /// The ops plugins' `combat` claims ask of hurts in a level this tick, by the victim's entity type
@@ -8726,6 +8765,11 @@ pub interface Warding {
     fn ask_totem(self, mob: u64, victim: Victim, totem: (usize, Tag)?) -> (usize?, Tag)? {
         return held_totem(totem)
     }
+    /// What the plugins just asked about the mob at the address `mob`, whose entity ID is `id`, wrote on it
+    /// themselves done to it now, as they read it back in the next event of the same hit, where that can be
+    /// done in the middle of one (CAL-2835); and whether one of them took it away, which is done once the
+    /// hit is over. It changes the mob, so nothing may hold a view into it.
+    fn settle(self, mob: u64, id: i32, lf: LivingFacts) -> bool { return false }
 }
 
 /// The `totem` a living entity holds, by its hand, as what saves it.
