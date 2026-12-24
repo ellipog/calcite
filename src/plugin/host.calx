@@ -968,6 +968,8 @@ pub struct LiveAct {
     pub plugin: String
     /// What the call did to players before it and hasn't been done, `PlayerChange.goes_early` of each.
     pub earlier: List<PlayerChange> = []
+    /// What it put on the entity or into what it carries.
+    pub puts: List<MenuOp> = []
 }
 
 // Whether a line begins with a command whoever runs it has.
@@ -1613,6 +1615,8 @@ pub enum EntityAction {
     MergeNbt(Tag)
     // Something `LentLive` couldn't do as it was asked, by its name (CAL-2835).
     Act(String, Tag)
+    // Its target is there since a call that's over, for the other plugins to hear of (CAL-2835).
+    Spawned
 }
 
 pub struct EntityOrder {
@@ -1995,6 +1999,41 @@ pub struct Effects {
 }
 
 impl Effects {
+    // Whether something the call asked of the entity `raw` waits for the call to be over, so that what's
+    // asked of it next does too (CAL-2835).
+    fn waits_for(self, raw: u64) -> bool {
+        return self.entity_orders.any(|o| o.after and o.target == raw)
+    }
+
+    // Takes out what the call put on the entity `raw`, or into what it carries, for that to be done before
+    // what's asked of it now (CAL-2835).
+    fn take_puts(mut self, raw: u64) -> List<MenuOp> {
+        var puts = List<MenuOp>()
+        var kept = List<MenuOp>()
+        // How many of the first ones were taken out, for each number of them.
+        var gone: List<u64> = [0]
+        for op in self.menus {
+            let is_of = if let MenuOp.Put(bag, _, _) = op { bag == BagKey.Gear(raw) or bag == BagKey.QuietGear(raw) or bag == BagKey.Entity(raw) } else { false }
+            if is_of { puts.push(op.copy()) } else { kept.push(op.copy()) }
+            gone.push(u64(puts.len()))
+        }
+        if puts.is_empty() { return puts }
+        self.menus = kept
+        var changes = List<PlayerChange>()
+        for change in self.players {
+            let PlayerChange.Sent(upto) = change else {
+                changes.push(change.copy())
+                continue
+            }
+            let at = usize.wrap(upto).min(gone.len() - 1)
+            // The one that says when a put is to be done goes with it.
+            if at > 0 and gone[at] > gone[at - 1] { continue }
+            changes.push(PlayerChange.Sent(upto - gone[at]))
+        }
+        self.players = changes
+        return puts
+    }
+
     // What of it goes before a command the call runs now, none where something else waits that can't.
     fn before_command(self, slot: usize) -> Staged? {
         let held = not self.world_changes.is_empty() or not self.ban_changes.is_empty() or not self.world_opens.is_empty() or
@@ -4884,10 +4923,26 @@ impl CoreHost {
         if act == "explode" {
             if let LiveAnswer.Done(said) = live.read(u64(dim), "get_heard", Tag.End) { waits = waits or said == Tag.Byte(1) }
         }
+        // Nor can a blow another plugin may have a say in.
+        if act == "hurt" {
+            if let LiveAnswer.Done(said) = live.read(u64(dim), "get_heard", Tag.Str(plugin.copy())) { waits = waits or said == Tag.Byte(1) }
+        }
+        // What's asked of an entity after something that waits comes after it.
+        if entity.raw != 0 and s.value.effects != 0 {
+            let e = s.value.changes()
+            if e.value.waits_for(entity.raw) { waits = true }
+            unsafe { _ = e.into_ptr() }
+        }
         if waits { is_free = false }
         var earlier = List<PlayerChange>()
+        var puts = List<MenuOp>()
+        var held: (List<MenuOp>, List<PlayerChange>)? = none
         if is_free and s.value.effects != 0 {
             var e = s.value.changes()
+            if entity.raw != 0 and e.value.menus.any(|op| if let MenuOp.Put(_, _, _) = op { true } else { false }) {
+                held = some((e.value.menus.copy(), e.value.players.copy()))
+                puts = e.value.take_puts(entity.raw)
+            }
             for o in e.value.entity_orders { if not o.after { orders.push(o.copy()) } }
             e.value.entity_orders.retain(|o| o.after)
             // A teleport and then a push, or a game mode and then a blow: what it did to players goes
@@ -4905,7 +4960,7 @@ impl CoreHost {
         }
         unsafe { _ = s.into_ptr() }
         if is_free {
-            let answer = live.act(LiveAct { entity: entity.raw, dim: dim, what: act.copy(), with: with.copy(), plugin: plugin, earlier: earlier.copy() }, orders, mut draws)
+            let answer = live.act(LiveAct { entity: entity.raw, dim: dim, what: act.copy(), with: with.copy(), plugin: plugin, earlier: earlier.copy(), puts: puts }, orders, mut draws)
             let is_done = if let LiveAnswer.Later = answer { false } else { true }
             // What it may have done to players.
             let touches = not earlier.is_empty() or (entity.generation() != MOB_HANDLE_GENERATION and entity.raw != 0) or act == "explode" or act == "ride" or act == "hurt" or orders.any(|o| o.player != 0)
@@ -4922,6 +4977,10 @@ impl CoreHost {
                     e.value.entity_orders = orders
                     earlier.extend(e.value.players)
                     e.value.players = earlier
+                    if let (menus, players) = held {
+                        e.value.menus = menus
+                        e.value.players = players
+                    }
                 } else if touches {
                     if let current = mut after.value.bindings {
                         // What they carry is read as it is whenever the call asks. The changes that wait
@@ -5246,7 +5305,8 @@ impl CoreHost {
                 return leave(s, e, STATUS_OK)
             }
         }
-        e.value.entity_orders.push(EntityOrder { world: world, region: region, owners: owners, target: entity.raw, player: player, plugin: plugin, whole: whole, after: after, action: action })
+        let is_after = after or e.value.waits_for(entity.raw)
+        e.value.entity_orders.push(EntityOrder { world: world, region: region, owners: owners, target: entity.raw, player: player, plugin: plugin, whole: whole, after: is_after, action: action })
         return leave(s, e, STATUS_OK)
     }
 
