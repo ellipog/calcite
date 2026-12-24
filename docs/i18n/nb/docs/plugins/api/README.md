@@ -160,14 +160,14 @@ En plugin ber om rettigheter i `plugin.toml`. Som standard får den alle, unntat
 | `events` | 0 | ja | Abonnere på hendelser og endre utfallet. |
 | `commands` | 1 | ja | Registrere kommandoer og svare avsenderne. |
 | `world_write` | 2 | ja | Endre blokker, blokkentiteter, entiteter og inventarer. |
-| `player_admin` | 3 | ja | Kicke og overføre spillere, endre spillmodus eller evner og gi dem tillatelser, også til alle Minecrafts kommandoer, for eksempel `/op`. Med `require-trusted-plugins=true` gjelder en node for en av Minecrafts kommandoer som er satt til true, bare når den kommer fra en plugin som også har `session_op`. |
+| `player_admin` | 3 | ja | Kicke og overføre spillere, endre spillmodus eller evner og gi dem tillatelser, også til alle Minecrafts kommandoer, for eksempel `/op`. Med `require-trusted-plugins=true` gjelder en node for en av Minecrafts kommandoer, eller `minecraft.commandblock`, som er satt til true, bare når den kommer fra en plugin som også har `session_op`. |
 | `persistence` | 4 | ja | Lagre varige data og øktdata ved siden av verdenen (D36). |
 | `messaging` | 5 | ja | Sende meldinger til andre plugins, definere pluginhendelser og eksportere og kalle tjenester. |
 | `virtual` | 6 | ja | Vise spillere virtuelle beholdere og objekter som bare finnes som pakker. |
 | `files` | 7 | ja | Lese og skrive filer i pluginens egen mappe. |
 | `sqlite` | 8 | ja | Bruke pluginens egen SQLite-database. |
 | `registries` | 9 | nei | Registrere eget innhold som endrer lagrede verdener og hva klientene må kjenne til. |
-| `providers` | 10 | nei | Pakke inn eller erstatte et spillsystem. |
+| `providers` | 10 | nei | Pakke inn eller erstatte et spillsystem. Med `require-trusted-plugins=true` gjelder et ja fra en tillatelsesleverandør til en av Minecrafts kommandoer bare hvis pluginen også har `session_op`, mens et nei alltid gjelder. |
 | `dynamic_worlds` | 11 | nei | Opprette og laste ut verdener. |
 | `console` | 12 | nei | Kjøre kommandoer som konsollen. |
 | `net_http` | 13 | nei | Sende HTTP- og HTTPS-forespørsler til andre hoster. |

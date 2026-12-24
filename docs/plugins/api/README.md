@@ -160,14 +160,14 @@ A plugin requests capabilities in `plugin.toml`. By default it gets all of them,
 | `events` | 0 | yes | Subscribe to events and change their outcome. |
 | `commands` | 1 | yes | Register commands and reply to their senders. |
 | `world_write` | 2 | yes | Change blocks, block entities, entities and inventories. |
-| `player_admin` | 3 | yes | Kick and transfer players, change their game mode or abilities, and give them permissions, those of all of Minecraft's commands among them, such as `/op`. With `require-trusted-plugins=true`, a node of one of Minecraft's commands set to true only counts from a plugin that also has `session_op`. |
+| `player_admin` | 3 | yes | Kick and transfer players, change their game mode or abilities, and give them permissions, those of all of Minecraft's commands among them, such as `/op`. With `require-trusted-plugins=true`, a node of one of Minecraft's commands, or `minecraft.commandblock`, set to true only counts from a plugin that also has `session_op`. |
 | `persistence` | 4 | yes | Store saved and session data beside the world (D36). |
 | `messaging` | 5 | yes | Send messages to other plugins, define plugin events, and export and call services. |
 | `virtual` | 6 | yes | Show packet-only objects and virtual containers to players. |
 | `files` | 7 | yes | Read and write files inside the plugin's own folder. |
 | `sqlite` | 8 | yes | Use the plugin's own SQLite database. |
 | `registries` | 9 | no | Register custom content, which changes saved worlds and what clients must know. |
-| `providers` | 10 | no | Wrap or replace a game system. |
+| `providers` | 10 | no | Wrap or replace a game system. With `require-trusted-plugins=true`, a permissions provider's yes to one of Minecraft's commands only counts if the plugin also has `session_op`, and its no always does. |
 | `dynamic_worlds` | 11 | no | Create and unload worlds. |
 | `console` | 12 | no | Run commands as the console. |
 | `net_http` | 13 | no | Make HTTP and HTTPS requests to other hosts. |

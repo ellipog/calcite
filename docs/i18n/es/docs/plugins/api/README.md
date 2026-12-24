@@ -160,14 +160,14 @@ El plugin solicita capacidades en `plugin.toml`. Por defecto las recibe todas, s
 | `events` | 0 | sí | Se suscribe a eventos y cambia su resultado. |
 | `commands` | 1 | sí | Registra comandos y responde a quien los envía. |
 | `world_write` | 2 | sí | Modifica bloques, entidades de bloque, entidades e inventarios. |
-| `player_admin` | 3 | sí | Expulsa y transfiere jugadores, cambia su modo de juego o sus habilidades y les da permisos, también los de todos los comandos de Minecraft, como `/op`. Con `require-trusted-plugins=true`, un nodo de un comando de Minecraft puesto en true solo cuenta si viene de un plugin que también tiene `session_op`. |
+| `player_admin` | 3 | sí | Expulsa y transfiere jugadores, cambia su modo de juego o sus habilidades y les da permisos, también los de todos los comandos de Minecraft, como `/op`. Con `require-trusted-plugins=true`, un nodo de un comando de Minecraft, o `minecraft.commandblock`, puesto en true solo cuenta si viene de un plugin que también tiene `session_op`. |
 | `persistence` | 4 | sí | Guarda datos persistentes y de sesión junto al mundo (D36). |
 | `messaging` | 5 | sí | Envía mensajes a otros plugins, define eventos de plugin y exporta y llama a servicios. |
 | `virtual` | 6 | sí | Muestra a los jugadores objetos que solo existen en paquetes y contenedores virtuales. |
 | `files` | 7 | sí | Lee y escribe archivos en la carpeta del plugin. |
 | `sqlite` | 8 | sí | Usa la base de datos SQLite del propio plugin. |
 | `registries` | 9 | no | Registra contenido personalizado, lo que modifica los mundos guardados y lo que deben conocer los clientes. |
-| `providers` | 10 | no | Envuelve o reemplaza un sistema de juego. |
+| `providers` | 10 | no | Envuelve o reemplaza un sistema de juego. Con `require-trusted-plugins=true`, el sí de un proveedor de permisos a un comando de Minecraft solo cuenta si el plugin también tiene `session_op`, y su no cuenta siempre. |
 | `dynamic_worlds` | 11 | no | Crea y descarga mundos. |
 | `console` | 12 | no | Ejecuta comandos como la consola. |
 | `net_http` | 13 | no | Envía solicitudes HTTP y HTTPS a otros hosts. |

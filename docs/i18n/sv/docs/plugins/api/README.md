@@ -160,14 +160,14 @@ En plugin begär behörigheter i `plugin.toml`. Som standard får den alla, utom
 | `events` | 0 | ja | Prenumerera på händelser och ändra deras utfall. |
 | `commands` | 1 | ja | Registrera kommandon och svara deras avsändare. |
 | `world_write` | 2 | ja | Ändra block, blockentiteter, entiteter och inventarier. |
-| `player_admin` | 3 | ja | Sparka ut och överföra spelare, ändra deras spelläge eller förmågor och ge dem behörigheter, även till alla Minecrafts kommandon, till exempel `/op`. Med `require-trusted-plugins=true` räknas en nod för ett av Minecrafts kommandon som satts till true bara om den kommer från en plugin som också har `session_op`. |
+| `player_admin` | 3 | ja | Sparka ut och överföra spelare, ändra deras spelläge eller förmågor och ge dem behörigheter, även till alla Minecrafts kommandon, till exempel `/op`. Med `require-trusted-plugins=true` räknas en nod för ett av Minecrafts kommandon, eller `minecraft.commandblock`, som satts till true bara om den kommer från en plugin som också har `session_op`. |
 | `persistence` | 4 | ja | Spara sparad data och sessionsdata bredvid världen (D36). |
 | `messaging` | 5 | ja | Skicka meddelanden till andra pluginer, definiera pluginhändelser, och exportera och anropa tjänster. |
 | `virtual` | 6 | ja | Visa objekt som bara finns i paket och virtuella behållare för spelare. |
 | `files` | 7 | ja | Läsa och skriva filer i pluginens egen mapp. |
 | `sqlite` | 8 | ja | Använda pluginens egen SQLite-databas. |
 | `registries` | 9 | nej | Registrera eget innehåll, vilket ändrar sparade världar och vad klienterna måste känna till. |
-| `providers` | 10 | nej | Omsluta eller ersätta ett spelsystem. |
+| `providers` | 10 | nej | Omsluta eller ersätta ett spelsystem. Med `require-trusted-plugins=true` räknas en behörighetsleverantörs ja till ett av Minecrafts kommandon bara om pluginen också har `session_op`, medan ett nej alltid räknas. |
 | `dynamic_worlds` | 11 | nej | Skapa och ladda ur världar. |
 | `console` | 12 | nej | Köra kommandon som konsolen. |
 | `net_http` | 13 | nej | Göra HTTP- och HTTPS-förfrågningar till andra värdar. |
