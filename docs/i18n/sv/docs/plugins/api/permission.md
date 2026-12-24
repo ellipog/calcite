@@ -88,7 +88,7 @@ Returnerar 1 för ja och 0 för nej.
 
 ## player_set_permissions
 
-Ger en spelare behörigheter eller tar dem från spelaren, vad nivån, standardvärdena och behörighetsleverantören än säger, som Bukkits tillägg gör. De angivna behörigheterna är allt pluginen säger om spelaren från och med nu: en tom samling tar tillbaka det den sa förut. När flera plugins säger något om samma behörighet bestämmer den som anropade sist. Det gäller tills spelaren lämnar eller pluginen inaktiveras eller laddas om.
+Ger en spelare behörigheter eller tar dem från spelaren, vad nivån, standardvärdena och behörighetsleverantören än säger, som Bukkits tillägg gör. De angivna behörigheterna är allt pluginen säger om spelaren från och med nu: en tom samling tar tillbaka det den sa förut. När flera plugins säger något om samma behörighet bestämmer den som anropade sist. Det gäller tills spelaren lämnar eller pluginen inaktiveras eller laddas om. Det gäller även Minecrafts egna kommandon, med namnen de har i Paper: med `minecraft.command.op` kan någon som inte är operatör köra `/op` och göra sig själv till operatör. Med `require-trusted-plugins=true` krävs även `session_op` för att ge Minecrafts kommandon, men inte för att ta bort dem.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

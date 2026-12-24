@@ -4,7 +4,7 @@ import command.dispatcher.{Kind, Node, Tree, parse, suggestion_context}
 import command.tree.{NODES}
 import plugin.host.{PermissionSubject}
 import plugin.loader.{PluginHost}
-import plugin.permissions.{Answer, valid_node}
+import plugin.permissions.{Answer, COMMAND_NODES, HELP_NODE, node_decides, valid_node}
 import registry.registry.{Registry}
 import std.panic.{isolate}
 
@@ -95,6 +95,82 @@ pub fn command_roots(t: Tree, types: Registry, input: String, suggesting: bool =
         }
     }
     return roots
+}
+
+/// What plugins said of Minecraft's commands for one player with `player_set_permissions`, by their nodes, and
+/// of the few others the server goes by. It comes before what a provider answers, and where it says nothing, a
+/// command goes the way it goes without it (D2927). Calcite's own commands and those below a command's name
+/// have no node here.
+pub struct ToldCommands {
+    pub said: Map<String, bool> = Map<String, bool>()
+}
+
+impl ToldCommands {
+    pub fn is_empty(self) -> bool {
+        return self.said.is_empty()
+    }
+
+    /// Whether they may use selectors whatever their level.
+    pub fn selects(self) -> bool {
+        return self.said.get("{COMMAND_NODES}selector") == some(true)
+    }
+
+    /// Whether they may change their game mode as `/gamemode` does, whatever their level.
+    pub fn game_mode(self) -> bool {
+        return self.said.get("{COMMAND_NODES}gamemode") == some(true)
+    }
+
+    /// Whether they may see and change the game rules as `/gamerule` does, whatever their level.
+    pub fn game_rules(self) -> bool {
+        return self.said.get("{COMMAND_NODES}gamerule") == some(true)
+    }
+
+    /// What was said of one of the nodes that are no command's.
+    pub fn says(self, node: str) -> bool? {
+        return self.said.get(String(node))
+    }
+
+    // Whether what was said decides on one of the tree's commands, and how.
+    fn of(self, t: Tree, at: usize) -> bool? {
+        let name = t.nodes[at].name.copy()
+        let node = if name == "help" { String(HELP_NODE) } else { "{COMMAND_NODES}{name.trim_prefix("minecraft:")}" }
+        return node_decides(self.said.get(node), t.nodes[at].level)
+    }
+
+    /// Lets the player have or takes from them what was said of, in a tree of theirs. Gives the commands it
+    /// decided on, whose nodes nobody has to be asked for.
+    pub fn apply(self, t: mut Tree) -> Set<usize> {
+        var decided = Set<usize>()
+        if self.said.is_empty() { return decided }
+        t.selects = self.selects()
+        let roots = t.nodes[0].children.copy()
+        for c in roots {
+            if not is_minecrafts(t, c) or t.nodes[c].redirect != none { continue }
+            let has = self.of(t, c) else continue
+            if has { let_off(mut t, c) } else { t.nodes[c].level = HIDDEN }
+            decided.insert(c)
+        }
+        for c in roots {
+            let to = t.nodes[c].redirect else continue
+            if not is_minecrafts(t, c) or not decided.contains(to) { continue }
+            if t.nodes[to].level == HIDDEN { t.nodes[c].level = HIDDEN } else { let_off(mut t, c) }
+            decided.insert(c)
+        }
+        return decided
+    }
+}
+
+// Whether a command is Minecraft's own, under its name or, where a plugin's took that, `minecraft:` and it.
+fn is_minecrafts(t: Tree, at: usize) -> bool {
+    return at < NODES or t.nodes[at].name.starts_with("minecraft:")
+}
+
+// Lets somebody off the level a command asks for. What only a part of it asks for stays, as recorded of
+// Paper: `/random reset` needs its level whatever the node says.
+fn let_off(t: mut Tree, at: usize) {
+    if t.nodes[at].level <= 0 { return }
+    t.nodes[at].level = 0
+    t.nodes[at].let_off = true
 }
 
 // Only current is used to authorize commands. A client tree can take several
@@ -283,7 +359,8 @@ impl Decisions {
         return visible
     }
 
-    pub fn apply(self, t: mut Tree) {
+    /// `told` are the commands somebody already decided on (`ToldCommands.apply`).
+    pub fn apply(self, t: mut Tree, told: Set<usize>) {
         let roots = t.nodes[0].children.copy()
         if not self.ready {
             t.nodes[0].children.clear()
@@ -291,7 +368,7 @@ impl Decisions {
         }
         if self.roots == none and self.votes.is_empty() { return }
         for c in roots {
-            if (c < NODES or t.nodes[c].name.starts_with("minecraft:")) and t.nodes[c].redirect == none {
+            if is_minecrafts(t, c) and t.nodes[c].redirect == none and not told.contains(c) {
                 let path = "minecraft.command.{t.nodes[c].name.trim_prefix("minecraft:")}"
                 if let allowed = self.roots {
                     if not allowed.contains(path) {
@@ -303,7 +380,7 @@ impl Decisions {
             }
         }
         for c in roots {
-            if c < NODES {
+            if c < NODES and not told.contains(c) {
                 if let to = t.nodes[c].redirect { t.nodes[c].level = t.nodes[to].level }
             }
         }

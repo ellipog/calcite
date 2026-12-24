@@ -160,7 +160,7 @@ A plugin requests capabilities in `plugin.toml`. By default it gets all of them,
 | `events` | 0 | yes | Subscribe to events and change their outcome. |
 | `commands` | 1 | yes | Register commands and reply to their senders. |
 | `world_write` | 2 | yes | Change blocks, block entities, entities and inventories. |
-| `player_admin` | 3 | yes | Kick and transfer players and change their game mode or abilities. |
+| `player_admin` | 3 | yes | Kick and transfer players, change their game mode or abilities, and give them permissions, those of all of Minecraft's commands among them, such as `/op`. With `require-trusted-plugins=true`, a node of one of Minecraft's commands set to true only counts from a plugin that also has `session_op`. |
 | `persistence` | 4 | yes | Store saved and session data beside the world (D36). |
 | `messaging` | 5 | yes | Send messages to other plugins, define plugin events, and export and call services. |
 | `virtual` | 6 | yes | Show packet-only objects and virtual containers to players. |
@@ -175,7 +175,7 @@ A plugin requests capabilities in `plugin.toml`. By default it gets all of them,
 | `raw_packets` | 15 | no | Read, change and cancel the raw packets clients send and are sent, send raw packets, and change handshakes. |
 | `auth` | 16 | no | Decide logins as the authentication provider, or let a player in under another name or UUID. |
 | `modded_clients` | 17 | no | Register custom payload channels and configuration tasks, send custom payloads, remap registry IDs per connection, register items with no `base`, which only a modded client shows, register blocks a vanilla client would be shown otherwise than the server has them, and register entities whose dimensions differ from their vanilla `template`. |
-| `session_op` | 18 | no | Override online players' operator levels until disconnect. With `require-trusted-plugins=true`, needs an explicit grant, even for trusted plugins. |
+| `session_op` | 18 | no | Override online players' operator levels until disconnect. Also what a plugin needs to give players Minecraft's commands with `player_set_permissions` where `require-trusted-plugins=true`. With `require-trusted-plugins=true`, needs an explicit grant, even for trusted plugins. |
 | `management_rpc` | 19 | no | Register methods on the management server's JSON-RPC API, which its clients call with the management secret. |
 | `moderation` | 20 | no | Read, create and conditionally remove player bans. |
 | `mine_as_player` | 21 | no | Request additional survival mining actions after a player mines a block. With `require-trusted-plugins=true`, needs an explicit grant, even for trusted plugins. |

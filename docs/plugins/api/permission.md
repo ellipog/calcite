@@ -88,7 +88,7 @@ Returns 1 for yes and 0 for no.
 
 ## player_set_permissions
 
-Gives a player permission nodes or takes them from them, whatever their level, the nodes' defaults and the permission provider say, as Bukkit's attachments do. The nodes given are all the plugin says of that player from now on: an empty compound takes back what it said before. Where several plugins say something of one node, the last one to call decides. It holds until the player leaves or the plugin is disabled or reloaded.
+Gives a player permission nodes or takes them from them, whatever their level, the nodes' defaults and the permission provider say, as Bukkit's attachments do. The nodes given are all the plugin says of that player from now on: an empty compound takes back what it said before. Where several plugins say something of one node, the last one to call decides. It holds until the player leaves or the plugin is disabled or reloaded. It counts for Minecraft's commands too, by the names Paper has: `minecraft.command.op` lets someone who isn't an operator run `/op`, and so make themselves one. With `require-trusted-plugins=true`, giving Minecraft's commands also takes `session_op`, and taking them away doesn't.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
