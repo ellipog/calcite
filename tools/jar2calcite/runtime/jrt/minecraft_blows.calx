@@ -2,12 +2,18 @@ module jrt.minecraft_blows
 
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.classes.{MINECRAFT_BLOWS, MINECRAFT_DAMAGE_SOURCE}
-import jrt.damage.{new_source, type_ref}
+import jrt.damage.{new_source, type_message, type_ref}
 import jrt.damage_numbers.{set_damage}
+import jrt.entity_enums.{item_key}
 import jrt.entity_proof.{is_invulnerable_to}
-import jrt.living.{damage_from}
+import jrt.living.{damage_from, set_unhurt_for, unhurt_for}
+import jrt.locations.{new_location}
 import jrt.minecraft_handles.{craft_of, handle_of}
+import jrt.minecraft_ids.{id_in}
 import jrt.minecraft_levels.{level_of}
+import jrt.minecraft_places.{new_vec, vec_of}
+import jrt.minecraft_registries.{DAMAGE_TYPES, held, holder_of, id_of, thing_in}
+import jrt.minecraft_tags.{is_in, tag_key}
 import jrt.players.{get_world}
 import jrt.vm.{Vm}
 
@@ -24,6 +30,9 @@ const FORCE: usize = 1
 
 /// The place of how much damage an event has.
 const DAMAGE: usize = 3
+
+/// What damage is of that counts even just after other damage.
+const NO_WAIT: str = "minecraft:bypasses_cooldown"
 
 /// Minecraft's source for one of Bukkit's.
 fn source_of(vm: mut Vm, of: Ref) -> Ref {
@@ -129,11 +138,23 @@ pub fn usual_blow(vm: mut Vm, this: Ref, _level: Ref, source: Ref, force: f32) -
     let now = vm.single(MINECRAFT_BLOWS)
     let had = vm.peek_r(now, PASSES)
     vm.put_r(now, PASSES, this)
+    // The server knows a source by its type. One of a plugin's own class can say that it needn't wait where its type
+    // doesn't, and then what's left to wait is over.
+    var waited = 0
+    if (try (vm.hooks.has_own_tags)(mut vm, source)) != 0 {
+        let no_wait = tag_key(mut vm, "damage_type", NO_WAIT)
+        if (try (vm.hooks.own_tags)(mut vm, source, no_wait)) != 0 {
+            waited = try unhurt_for(mut vm, craft)
+            if waited > 0 { try set_unhurt_for(mut vm, craft, 0) }
+        }
+    }
     if let err(e) = damage_from(mut vm, craft, f64(force), of) {
         vm.put_r(now, PASSES, had)
         fail e
     }
     vm.put_r(now, PASSES, had)
+    // It goes on for one that wasn't hurt after all.
+    if waited > 0 and (try unhurt_for(mut vm, craft)) == 0 { try set_unhurt_for(mut vm, craft, waited) }
     return true
 }
 
@@ -151,6 +172,86 @@ pub fn usual_proof(vm: mut Vm, this: Ref, _level: Ref, source: Ref) -> bool ! Th
 }
 
 // A source of damage. refs: Bukkit's one of it.
+
+/// One made by a plugin, by what did it, who's behind it and where it came from, each or null.
+//@ net/minecraft/world/damagesource/DamageSource.<init>(Lnet/minecraft/core/Holder;Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/phys/Vec3;)V
+pub fn init_source(vm: mut Vm, this: Ref, kind: Ref, direct: Ref, causing: Ref, at: Ref) ! Thrown {
+    let entry = try held(vm, kind)
+    let id = try id_of(mut vm, entry)
+    let by = if direct == NULL { NULL } else { try craft_of(mut vm, direct) }
+    let behind = if causing == NULL { NULL } else { try craft_of(mut vm, causing) }
+    var place = NULL
+    if at != NULL {
+        let from = try vec_of(vm, at)
+        place = new_location(mut vm, NULL, from, 0.0f32, 0.0f32)
+    }
+    let its = type_ref(mut vm, id)
+    let of = new_source(mut vm, its, behind, by, place)
+    vm.put_r(this, 0, of)
+}
+
+fn made_by(vm: mut Vm, id: String, direct: Ref, causing: Ref) -> Ref ! Thrown {
+    let made = vm.new_object(MINECRAFT_DAMAGE_SOURCE)
+    let kind = thing_in(mut vm, DAMAGE_TYPES, id)
+    let holder = holder_of(mut vm, kind)
+    try init_source(mut vm, made, holder, direct, causing, NULL)
+    return made
+}
+
+//@ net/minecraft/world/damagesource/DamageSources.arrow(Lnet/minecraft/world/entity/projectile/arrow/AbstractArrow;Lnet/minecraft/world/entity/Entity;)Lnet/minecraft/world/damagesource/DamageSource;
+pub fn by_arrow(vm: mut Vm, this: Ref, arrow: Ref, shooter: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return try made_by(mut vm, "minecraft:arrow", arrow, shooter)
+}
+
+//@ net/minecraft/world/damagesource/DamageSources.source(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/world/damagesource/DamageSource;
+pub fn of_kind(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    return try of_kind_by(mut vm, this, key, NULL)
+}
+
+//@ net/minecraft/world/damagesource/DamageSources.source(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/world/entity/Entity;)Lnet/minecraft/world/damagesource/DamageSource;
+pub fn of_kind_by(vm: mut Vm, this: Ref, key: Ref, by: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let id = try id_in(vm, try vm.get_r(key, 1))
+    return try made_by(mut vm, id, by, by)
+}
+
+fn type_id(vm: Vm, this: Ref) -> String ! Thrown {
+    return try item_key(vm, try vm.get_r(try vm.get_r(this, 0), 0))
+}
+
+//@ net/minecraft/world/damagesource/DamageSource.typeHolder()Lnet/minecraft/core/Holder;
+pub fn type_holder(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let id = try type_id(vm, this)
+    let kind = thing_in(mut vm, DAMAGE_TYPES, id)
+    return holder_of(mut vm, kind)
+}
+
+//@ net/minecraft/world/damagesource/DamageSource.is(Lnet/minecraft/tags/TagKey;)Z
+pub fn is_of(vm: mut Vm, this: Ref, tag: Ref) -> bool ! Thrown {
+    let id = try type_id(vm, this)
+    return try is_in(mut vm, tag, id)
+}
+
+//@ net/minecraft/world/damagesource/DamageSource.is(Lnet/minecraft/resources/ResourceKey;)Z
+pub fn is_kind(vm: Vm, this: Ref, key: Ref) -> bool ! Thrown {
+    return (try type_id(vm, this)) == (try id_in(vm, try vm.get_r(key, 1)))
+}
+
+//@ net/minecraft/world/damagesource/DamageSource.getMsgId()Ljava/lang/String;
+pub fn message_id(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let kind = try vm.get_r(try vm.get_r(this, 0), 0)
+    return try type_message(mut vm, kind)
+}
+
+/// Null where nobody said it, though whatever did it is somewhere.
+//@ net/minecraft/world/damagesource/DamageSource.sourcePositionRaw()Lnet/minecraft/world/phys/Vec3;
+pub fn came_from(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = vm.peek_r(try vm.get_r(this, 0), 3)
+    if at == NULL { return NULL }
+    let (x, y, z) = (vm.peek_d(at, 0), vm.peek_d(at, 1), vm.peek_d(at, 2))
+    return new_vec(mut vm, x, y, z)
+}
 
 //@ net/minecraft/world/damagesource/DamageSource.getEntity()Lnet/minecraft/world/entity/Entity; = 1
 //@ net/minecraft/world/damagesource/DamageSource.getDirectEntity()Lnet/minecraft/world/entity/Entity; = 2

@@ -1,0 +1,121 @@
+/// Checks how far off a plugin has an entity seen (CAL-2839), on a live server, natively and on Wasmtime: the
+/// entity goes and comes at once though nobody moves, and as far as its type says once nothing's said of it.
+module test.plugin_sight_range
+
+import protocol.chat.{ServerboundChatCommand}
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundSystemChat}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, load_vanilla_data, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes, recorded_server}
+
+const FAR: str = #"
+import calcite.{ServerCtx, Uuid}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Greedy, Text, from_bytes, to_bytes}
+import std.nbt.{parse_snbt}
+
+@plugin(id: "far", api: "1.25")
+pub struct Far {
+    act: Act
+}
+
+@command("act")
+pub fn act(ctx: ServerCtx, what: String, with: Greedy) -> Text ! Text {
+    let ok(tag) = parse_snbt(with.text) else fail Text.plain("that isn't SNBT.")
+    let ok(stand) = ctx.entity_by_uuid(Uuid { most: 4294967298, least: 12884901892 }) else fail Text.plain("nobody.")
+    return match ctx.entity_act(stand, what, to_bytes(tag)) {
+        ok(said) => Text.plain(if let ok(t) = from_bytes(said) { "said {t.to_snbt()}" } else { "done." }),
+        err(e) => Text.plain("refused {e.name()}."),
+    }
+}
+"#
+
+/// What an act brings the player at `at`: whether entities came or went, and the answer.
+fn acted(rig: mut Rig, at: usize, what: str) -> (List<String>, String) {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    rig.clients[at].play_bytes = some([])
+    rig.send(at, packet(ServerboundChatCommand { command: "far:act {what}" }, State.Play))
+    var got: List<String> = []
+    var told = String("nothing")
+    for _ in 0..25 {
+        rig.tick()
+        let sent: List<(i32, List<u8>)> = rig.clients[at].play_bytes.take() ?? []
+        for (id, body) in sent {
+            let name = names[usize.wrap(id)].copy()
+            if name == "add_entity" or name == "remove_entities" { got.push(name.copy()) }
+            if name == "system_chat" {
+                var r = Reader.new(body.copy())
+                told = ClientboundSystemChat.read(mut r)!.content.to_json()
+            }
+        }
+        rig.clients[at].play_bytes = some([])
+    }
+    rig.clients[at].play_bytes = none
+    return (got, told)
+}
+
+fn exercise(dir: String, runtime: String) {
+    var rig = recorded_server(dir.copy(), [String("far")], load_vanilla_data(), join(dir, "world"), runtime == "wasm")
+    let steve = rig.join(String("Steve"))
+    rig.console("op Steve")
+    rig.tick_n(5)
+    rig.console("execute at Steve run summon armor_stand ~14 ~ ~ \{NoGravity:1b,UUID:[I;1,2,3,4]\}")
+    rig.tick_n(5)
+
+    // Each with what Steve's client is told, 14 blocks away.
+    for (what, comes) in [
+        ("sight_range \{blocks:20\}", ""),
+        ("sight_range \{blocks:10\}", "remove_entities"),
+        ("sight_range \{blocks:12\}", ""),
+        ("sight_range \{blocks:15\}", "add_entity"),
+        ("sight_range \{blocks:0\}", "remove_entities"),
+        ("sight_range \{\}", "add_entity"),
+        ("sight_range \{blocks:-5\}", "remove_entities"),
+        ("sight_range \{blocks:500\}", "add_entity"),
+    ] {
+        let (got, told) = acted(mut rig, steve, what)
+        assert(got.join(" ") == comes, "{what}: {got} {told}")
+        if runtime != "wasm" { continue }
+        let said = acted(mut rig, steve, "get_sight_range \{\}").1
+        // An armor stand's own is 10 chunks.
+        let number = if let at = what.find("blocks:") { i32.parse(what[at + 7..what.len() - 1])!.max(0) } else { 160 }
+        assert(said.contains("blocks:{number}") and said.contains("reach:{number}"), "{what}: {said}")
+    }
+    stopped(mut rig)
+    println(runtime)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_SIGHT_RANGE_DIR") {
+        exercise(dir, variable("CALCITE_SIGHT_RANGE_RUNTIME") ?? String("native"))
+        return
+    }
+    let prebuilt = variable("CALCITE_SIGHT_RANGE_FIXTURES")
+    let publish = "CALCITE_BUILD_SIGHT_RANGE_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["far"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            assert(build_plugin(dir.copy(), "far", String(FAR), "\"commands\", \"whole_world\", \"world_write\"", runtime == "wasm", "1.25"), "building it for {runtime}")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            // Native libraries stay mapped till the process that loaded them exits.
+            let child = Command.new(current_exe()).arg("plugin_sight_range").env("CALCITE_SIGHT_RANGE_DIR", dir.copy()).env("CALCITE_SIGHT_RANGE_RUNTIME", String(runtime)).output()!
+            assert(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+            print(child.text())
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

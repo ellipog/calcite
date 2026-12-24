@@ -187,6 +187,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `ride` | 何かに乗せるか、降ろします。できないときは `conflict` を返します。 | `on`。降ろすときは何も入れません。 |
 | `state` | していることを変更します。 | 0 か 1 の `sneaking`、`sprinting`、`gliding`、`swimming`、`jumping`、`glowing`、`invisible`、雷の `visual_only`。ブロックを通り抜けさせる `no_physics` (プレイヤーでは次のティックまで)。`no_damage_ticks`、`last_damage`、`attack_ticks`、`arrows`、`stingers`。3 つの数のリストで表した動きの `velocity` (攻撃のイベントの中で設定すると、攻撃による押し出しがそれに加わります)。そして[状態の語](#states)にある語。 |
 | `swing` | 手を振ります。 | `hand`。 |
+| `sight_range` | その距離から見えるようにします。プレイヤーの視界を超えることはなく、チャンクがアンロードされるまで続きます。`blocks` がなければ種類ごとの距離に戻ります。 | `blocks`。 |
 | `event`、`animate`、`hurt_look` | 見ている人に、エンティティイベント、アニメーション、またはダメージを受けたときの赤い揺れを見せます。 | `event`、`action`、または `yaw`。 |
 | `by_default` | どのプラグインも表示や非表示を決めていないプレイヤーに見えるかどうか。エンティティと一緒に保存されます。見え方が変わったプレイヤーの UUID を、参加した順に `changed` で返します。 | 0 か 1 の `on`。 |
 | `target`、`attack` | モブに何かを狙わせるか、1 回攻撃させます。 | `to`。`target` で省略すると、狙うのをやめます。 |
@@ -275,6 +276,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_data` | エンティティの保存データ。 | 一部だけ必要なら、リスト `keys`。 |
 | `get_state` | [状態の語](#states)のうち、それが持つもの。 | 語のリスト `of`。 |
 | `get_synced` | クライアントが持つ値ごとのバイト配列 `values`。順に、値の ID、既定値と違えば 1、同じなら 0、続いて `set_entity_data` と同じ形のシリアライザーの ID と値。 | |
+| `get_sight_range` | どれだけ離れて見えるか（ブロック単位）。`blocks` はそれ自体の距離、`reach` は乗っているものも含めた距離です。まだ追跡されていなければ空です。 | |
 | `get_path` | モブがたどっている経路、または見つけるはずの経路。各点の `x`、`y`、`z` を並べた整数配列 `nodes`、次に向かう点 `next`、そこまで届くかの `reached`。なければ空です。 | `to` と、何ブロック手前でよいかの `reach`。 |
 | `get_goals` | `goals`。モブのゴールごとの compound で、`name`、またはプラグイン自身のものなら `id`、そして `priority`、`controls`、`running`。`targets` は、モブが狙う相手を選ぶゴールかどうかです。これらと並ぶ `chooses` は、次の tick でゴールが始まったり止まったりするかどうかで、1 tick おきにそうなります。 | |
 | `get_dig` | スニッファーについて。`can` は今いる場所で掘れるかどうか、`at` は掘れそうなブロックで、毎回変わり、見つからなければ省かれます。 | `at` には `finds` を 1。 |

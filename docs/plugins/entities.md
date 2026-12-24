@@ -187,6 +187,7 @@ These are for any entity:
 | `ride` | Has it get on something, or off. Returns `conflict` where it can't. | `on`, or nothing to get off. |
 | `state` | Changes what it's doing. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing`, `invisible` and lightning's `visual_only`, 0 or 1, `no_physics` to go through blocks, a player until their next tick, `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` and `stingers`, `velocity`, its motion as a list of three numbers, which a hit adds its push to where it's set in the hit's event, and the words under [States](#states). |
 | `swing` | Swings a hand. | `hand`. |
+| `sight_range` | Has it seen from that far off, as far as a player's view goes, till its chunk unloads. Without `blocks` it's as far as its type says again. | `blocks`. |
 | `event`, `animate`, `hurt_look` | Shows those who see it an entity event, an animation or the red tilt of being hurt. | `event`, `action` or `yaw`. |
 | `by_default` | Whether players see it whom no plugin showed or hid it from, which is saved with it. Gives `changed`, the UUIDs of the players whose sight of it that changed, in the order they joined. | `on`, 0 or 1. |
 | `target`, `attack` | Has a mob go after something, or hit it once. | `to`. Without it, `target` has the mob let go. |
@@ -275,6 +276,7 @@ An act whose name starts with `get_` only looks and answers with what it found, 
 | `get_data` | The entity's saved data. | `keys`, a list, for only those. |
 | `get_state` | Those of the words under [States](#states) that it has. | `of`, a list of words. |
 | `get_synced` | `values`, a byte array for each value clients have of it: its ID, 1 if it isn't the default or 0, then its serializer's ID and the value as `set_entity_data` has them. | |
+| `get_sight_range` | How far off it's seen, in blocks: `blocks` by itself, and `reach` with what rides it. Empty where it isn't tracked yet. | |
 | `get_path` | The path a mob is on, or the one it would find: `nodes`, an int array of `x`, `y` and `z` for each, `next`, the one it walks to, and `reached`, whether it ends there. Empty for none. | `to` and `reach`, how many blocks off is near enough. |
 | `get_goals` | `goals`, a compound for each of a mob's goals: `name`, or `id` for a plugin's own, `priority`, `controls` and `running`. `targets` says whether it chooses whom the mob is after. Beside them `chooses`, whether goals start and stop in its next tick, which they do in every other one. | |
 | `get_dig` | For a sniffer: `can`, whether it may dig where it is, or `at`, a block it could dig at, another each time and left out where it finds none. | `finds`, 1 for `at`. |

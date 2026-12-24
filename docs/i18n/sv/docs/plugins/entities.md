@@ -187,6 +187,7 @@ De här är för alla entiteter:
 | `ride` | Sätter den på något eller får av den. Returnerar `conflict` där det inte går. | `on`, eller inget för att kliva av. |
 | `state` | Ändrar vad den håller på med. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing`, `invisible` och en blixts `visual_only`, 0 eller 1, `no_physics` för att gå genom block, en spelare till sin nästa tick, `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` och `stingers`, `velocity`, dess rörelse som en lista med tre tal, som ett slag lägger sin knuff till när den sätts i slagets händelse, och orden under [Tillstånd](#states). |
 | `swing` | Svingar en hand. | `hand`. |
+| `sight_range` | Gör att den syns från så långt håll, så långt spelarens synfält räcker, tills dess chunk laddas ur. Utan `blocks` gäller typens avstånd igen. | `blocks`. |
 | `event`, `animate`, `hurt_look` | Visar dem som ser den en entitetshändelse, en animation eller det röda rycket vid skada. | `event`, `action` eller `yaw`. |
 | `by_default` | Om spelare ser den som ingen plugin har visat eller dolt den för, vilket sparas med den. Ger `changed`, UUID:n för spelarna som började eller slutade se den, i den ordning de gick med. | `on`, 0 eller 1. |
 | `target`, `attack` | Får en mobb att ge sig på något eller slå det en gång. | `to`. Utan den släpper mobben sitt mål vid `target`. |
@@ -275,6 +276,7 @@ En handling vars namn börjar med `get_` bara tittar och svarar med det den fann
 | `get_data` | Entitetens sparade data. | `keys`, en lista, för bara dem. |
 | `get_state` | De av orden under [Tillstånd](#states) som den har. | `of`, en lista med ord. |
 | `get_synced` | `values`, en byte-array för varje värde klienterna har av den: dess ID, 1 om det inte är standardvärdet eller 0, och sedan serialiserarens ID och värdet så som `set_entity_data` har dem. | |
+| `get_sight_range` | Hur långt ifrån den syns, i block: `blocks` för sig själv, och `reach` med det som rider på den. Tomt när den inte spåras än. | |
 | `get_path` | Vägen en mobb går, eller den den skulle hitta: `nodes`, en heltals-array med `x`, `y` och `z` för varje punkt, `next`, punkten den går mot, och `reached`, om den kommer ända fram. Tom när det inte finns någon. | `to` och `reach`, hur många block bort som är nära nog. |
 | `get_goals` | `goals`, en compound för varje mål en mobb har: `name`, eller `id` för ett av pluginens egna, `priority`, `controls` och `running`. `targets` säger om det väljer vem mobben är ute efter. Bredvid dem `chooses`, om mål startar och slutar i nästa tick, vilket de gör i vartannat. | |
 | `get_dig` | För en sniffer: `can`, om den får gräva där den är, eller `at`, ett block den skulle kunna gräva i, ett nytt varje gång och utelämnat när den inte hittar något. | `finds`, 1 för `at`. |

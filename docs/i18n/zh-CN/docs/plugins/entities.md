@@ -187,6 +187,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `ride` | 让它骑乘某物或下来。做不到时返回 `conflict`。 | `on`，不带则下来。 |
 | `state` | 更改它正在做的事。 | `sneaking`、`sprinting`、`gliding`、`swimming`、`jumping`、`glowing`、`invisible` 和闪电的 `visual_only`，取 0 或 1；`no_physics` 让它穿过方块，对玩家只持续到其下一刻；`no_damage_ticks`、`last_damage`、`attack_ticks`、`arrows` 和 `stingers`；`velocity`，以三个数的列表表示的运动，在受击事件中设置时，这次受击的推力会加在它上面；以及[状态词](#states)中的词。 |
 | `swing` | 挥动一只手。 | `hand`。 |
+| `sight_range` | 让它在这么远的地方也能被看到，但不超出玩家的视野，直到所在区块卸载。没有 `blocks` 时恢复为该类型的距离。 | `blocks`。 |
 | `event`、`animate`、`hurt_look` | 向看得到它的人显示实体事件、动画或受伤时的红色晃动。 | `event`、`action` 或 `yaw`。 |
 | `by_default` | 在没有插件对玩家显示或隐藏它时，玩家能否看到它，这会随它一起保存。给出 `changed`，即因此开始或不再看到它的玩家的 UUID，按加入顺序排列。 | `on`，0 或 1。 |
 | `target`、`attack` | 让生物追击某个对象，或攻击它一次。 | `to`。`target` 不带它时，生物放弃目标。 |
@@ -275,6 +276,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_data` | 实体保存的数据。 | `keys`，一个列表，只要其中的键。 |
 | `get_state` | [状态词](#states)中它拥有的词。 | `of`，一个词列表。 |
 | `get_synced` | `values`，客户端拥有的每个值各一个字节数组：值的 ID，不是默认值时为 1，否则为 0，然后是序列化器的 ID 和值，与 `set_entity_data` 中的写法相同。 | |
+| `get_sight_range` | 能从多远看到它，以方块计：`blocks` 是它自身的距离，`reach` 还算上骑在它上面的实体。尚未被追踪时为空。 | |
 | `get_path` | 生物正在走的路径，或它会找到的路径：`nodes`，每个点的 `x`、`y`、`z` 组成的整数数组；`next`，它正走向的点；`reached`，能否到达终点。没有时为空。 | `to`，以及距离多少方块即算到达的 `reach`。 |
 | `get_goals` | `goals`，生物的每个目标各一个 compound：`name`，插件自己的则为 `id`，以及 `priority`、`controls` 和 `running`。`targets` 表示它是否选择生物的攻击对象。与它们并列的 `chooses` 表示目标是否在下一个 tick 开始和停止，每隔一个 tick 如此。 | |
 | `get_dig` | 对嗅探兽：`can`，它能否在所在处挖掘；或 `at`，它可以挖掘的一个方块，每次不同，找不到时不出现。 | `finds`，为 1 时给出 `at`。 |

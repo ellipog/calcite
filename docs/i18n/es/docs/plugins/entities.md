@@ -187,6 +187,7 @@ Estas son para cualquier entidad:
 | `ride` | La monta en algo o la baja. Devuelve `conflict` donde no puede. | `on`, o nada para bajar. |
 | `state` | Cambia lo que está haciendo. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing`, `invisible` y `visual_only` de un rayo, 0 o 1, `no_physics` para atravesar bloques, un jugador hasta su siguiente tick, `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` y `stingers`, `velocity`, su movimiento como lista de tres números, al que un golpe suma su empujón si se cambia en el evento del golpe, y las palabras de [Estados](#states). |
 | `swing` | Mueve una mano. | `hand`. |
+| `sight_range` | Hace que se vea desde esa distancia, hasta donde llega la vista del jugador, hasta que se descargue su chunk. Sin `blocks`, vuelve a la distancia de su tipo. | `blocks`. |
 | `event`, `animate`, `hurt_look` | Muestra a quienes la ven un evento de entidad, una animación o la sacudida roja del daño. | `event`, `action` o `yaw`. |
 | `by_default` | Si la ven los jugadores a los que ningún plugin se la ha mostrado ni ocultado, lo que se guarda con ella. Da `changed`, los UUID de los jugadores que han pasado a verla o a no verla, en el orden en que entraron. | `on`, 0 o 1. |
 | `target`, `attack` | Hace que un mob vaya a por algo o lo golpee una vez. | `to`. Sin él, con `target` el mob suelta su objetivo. |
@@ -275,6 +276,7 @@ Una acción cuyo nombre empieza por `get_` solo mira y responde con lo que encon
 | `get_data` | Los datos guardados de la entidad. | `keys`, una lista, para recibir solo esas. |
 | `get_state` | Las palabras de [Estados](#states) que tiene. | `of`, una lista de palabras. |
 | `get_synced` | `values`, un array de bytes por cada valor que los clientes tienen de ella: su ID, 1 si no es el valor por defecto o 0, y luego el ID de su serializador y el valor tal como van en `set_entity_data`. | |
+| `get_sight_range` | Desde qué distancia se ve, en bloques: `blocks` por sí misma, y `reach` contando lo que la monta. Vacío si aún no la sigue nadie. | |
 | `get_path` | El camino que sigue un mob, o el que encontraría: `nodes`, un array de enteros con `x`, `y` y `z` de cada punto, `next`, el punto al que va, y `reached`, si termina allí. Vacío si no hay ninguno. | `to` y `reach`, a cuántos bloques ya es suficiente. |
 | `get_goals` | `goals`, un compound por cada objetivo de un mob: `name`, o `id` si es de un plugin, `priority`, `controls` y `running`. `targets` dice si elige a quién persigue el mob. Junto a ellos, `chooses`, si los objetivos empiezan y terminan en su próximo tick, lo que hacen en uno de cada dos. | |
 | `get_dig` | De un sniffer: `can`, si puede cavar donde está, o `at`, un bloque en el que podría cavar, cada vez otro y ausente si no encuentra ninguno. | `finds`, 1 para `at`. |

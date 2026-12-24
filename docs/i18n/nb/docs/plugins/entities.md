@@ -187,6 +187,7 @@ Disse er for alle entiteter:
 | `ride` | Setter den på noe eller får den av. Gir `conflict` der det ikke går. | `on`, eller ingenting for å gå av. |
 | `state` | Endrer hva den holder på med. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing`, `invisible` og `visual_only` for lyn, 0 eller 1, `no_physics` for å gå gjennom blokker, en spiller til sin neste tick, `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` og `stingers`, `velocity`, bevegelsen som en liste med tre tall, som et slag legger dyttet sitt til når den settes i slagets hendelse, og ordene under [Tilstander](#states). |
 | `swing` | Svinger en hånd. | `hand`. |
+| `sight_range` | Gjør at den ses fra så langt unna, så langt spillerens synsfelt rekker, til chunken dens lastes ut. Uten `blocks` gjelder avstanden for typen igjen. | `blocks`. |
 | `event`, `animate`, `hurt_look` | Viser dem som ser den, en entitetshendelse, en animasjon eller den røde rykningen ved skade. | `event`, `action` eller `yaw`. |
 | `by_default` | Om spillere ser den når ingen plugin har vist eller skjult den for dem, noe som lagres med den. Gir `changed`, UUID-ene til spillerne som begynte eller sluttet å se den, i rekkefølgen de ble med. | `on`, 0 eller 1. |
 | `target`, `attack` | Får en mob til å gå etter noe eller slå det én gang. | `to`. Uten den slipper moben målet ved `target`. |
@@ -275,6 +276,7 @@ En handling som begynner med `get_`, ser bare etter og svarer med det den fant, 
 | `get_data` | De lagrede dataene til entiteten. | `keys`, en liste, for å få bare dem. |
 | `get_state` | De av ordene under [Tilstander](#states) som den har. | `of`, en liste med ord. |
 | `get_synced` | `values`, en byte-array for hver verdi klientene har av den: ID-en, 1 hvis den ikke er standardverdien eller 0, og så ID-en til serialisereren og verdien slik `set_entity_data` har dem. | |
+| `get_sight_range` | Hvor langt unna den ses, i blokker: `blocks` for seg selv, og `reach` med det som rir på den. Tomt når den ikke spores ennå. | |
 | `get_path` | Veien en mob går, eller den den ville funnet: `nodes`, en heltalls-array med `x`, `y` og `z` for hvert punkt, `next`, punktet den går mot, og `reached`, om den kommer helt fram. Tom når det ikke er noen. | `to` og `reach`, hvor mange blokker unna som er nært nok. |
 | `get_goals` | `goals`, en compound for hvert mål en mob har: `name`, eller `id` for et av pluginens egne, `priority`, `controls` og `running`. `targets` sier om det velger hvem moben er ute etter. Ved siden av dem `chooses`, om mål starter og stopper i neste tick, noe de gjør i annethvert. | |
 | `get_dig` | For en sniffer: `can`, om den kan grave der den er, eller `at`, en blokk den kunne gravd i, en ny hver gang og utelatt når den ikke finner noen. | `finds`, 1 for `at`. |

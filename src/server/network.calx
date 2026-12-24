@@ -7535,6 +7535,8 @@ const SEE_ANCHOR_R: f64 = 10.0
 const SEE_COLD_GUARD: f64 = 20.0
 const SEE_URG_BAND: f64 = 8.0
 const SEE_STEP_CAP: f64 = 0.5
+/// The farthest a plugin can have an entity seen, in blocks, which a percentage of it still fits a number.
+const MAX_SIGHT_RANGE: i32 = 1_000_000
 const SEE_EPS: f64 = 1.0e-5
 const SEE_DIRTY_RING: usize = 2048
 const SEE_DIRTY_MASK: u64 = 2047
@@ -28059,8 +28061,8 @@ impl Network {
                     var hint = tr_ref.see_hot_idx
                     place = es_moved.list.track_place_hint(id, mut hint)
                     if let (ex, ez, _) = place {
-                        let base_reach = if no_group_ranges { tr_ref.reach() } else { tr_ref.reach().max(self.group_range(tr_ref.id)) }
-                        let scaled_reach = bcast_pct * (base_reach * 16) / 100
+                        let base_reach = if no_group_ranges { tr_ref.reach() } else { tr_ref.reach().max(self.group_range(tr_ref.id) * 16) }
+                        let scaled_reach = bcast_pct * base_reach / 100
                         let use_slots = tr_ref.seen_slots.len() == tr_ref.seen_by.len()
                         fast_checked = true
                         if all_moved_fast and use_slots and (tr_ref.seen_bits0 & moved_bits0) == 0u64 and (tr_ref.seen_bits1 & moved_bits1) == 0u64 {
@@ -51359,6 +51361,14 @@ impl Network {
                 }
                 return LiveAnswer.Done(Tag.Compound(out))
             },
+            "sight_range" => {
+                let id = match picked {
+                    Picked.Entity(_, one) => one,
+                    Picked.Player(slot) => self.connections[slot]!.value!.player.entity_id,
+                }
+                let blocks = if m.contains("blocks") { some(int_or(m, "blocks", 0).max(0).min(MAX_SIGHT_RANGE)) } else { none }
+                return if self.plugin_sight_range(d, id, blocks) { done } else { refused }
+            },
             "swing" => {
                 let hand = int_or(m, "hand", 0)
                 match picked {
@@ -51375,6 +51385,29 @@ impl Network {
         }
         let Picked.Player(slot) = picked else return refused
         return self.plugin_player_act(slot, what, m, plugin)
+    }
+
+    // Has the entity `id` of the level `d` seen from `blocks` off, or as far as its type says for none, and
+    // looks at once who sees it then (CAL-2839). Whether it has a tracker.
+    fn plugin_sight_range(mut self, d: usize, id: i32, blocks: i32?) -> bool {
+        var es = self.take_entities(d)
+        var is_there = false
+        if let tr = mut es.trackers.find(id) {
+            tr.own_range = blocks
+            // The next look goes over it whoever has moved.
+            tr.see_snap_riders = -1
+            is_there = true
+        }
+        self.put_entities(d, es)
+        if not is_there { return false }
+        let target = self.slot_of_entity(id)
+        for slot in 0..self.connections.len() {
+            if target == some(slot) { continue }
+            var con = self.take_conn(slot) else continue
+            if in_world(con) and con.player.dim == d { self.look_again(mut con, id, target) }
+            self.put_conn(slot, con)
+        }
+        return true
     }
 
     // The player or mob `id` of the level `d` as those who follow it see it.
@@ -53748,6 +53781,23 @@ impl Network {
                 let values = self.plugin_synced(who) else return LiveAnswer.Later
                 var out = JavaHashMap<String, Tag>()
                 out.insert(String("values"), Tag.List(values))
+                return LiveAnswer.Done(Tag.Compound(out))
+            },
+            // How far it's seen, in blocks, by itself and with what rides it (CAL-2839).
+            "get_sight_range" => {
+                let (d, id) = match who {
+                    Picked.Entity(there, one) => (there, one),
+                    Picked.Player(slot) => (self.connections[slot]!.value!.player.dim, self.connections[slot]!.value!.player.entity_id),
+                }
+                let at = self.entities_from(d)
+                if at == 0 { return LiveAnswer.Later }
+                let es = unsafe { level_entities_at(at) }
+                var out = JavaHashMap<String, Tag>()
+                if let tr = es.value.trackers.find(id) {
+                    out.insert(String("blocks"), Tag.Int(tr.seen_for()))
+                    out.insert(String("reach"), Tag.Int(tr.seen_for().max(riders_range(es.value, id) * 16)))
+                }
+                unsafe { _ = es.into_ptr() }
                 return LiveAnswer.Done(Tag.Compound(out))
             },
             "get_hangs" => {
@@ -97589,7 +97639,7 @@ impl Network {
                                 }
                                 state_box.value.ents.push(SeeEntHot {
                                     id: id,
-                                    reach_blocks: tr.reach() * 16,
+                                    reach_blocks: tr.reach(),
                                     x: ex,
                                     z: ez,
                                     ck: ec,
@@ -97599,7 +97649,7 @@ impl Network {
                                     has_riders: r_now != 0,
                                 })
                             } else {
-                                p_snaps.push((id, tr.reach() * 16, tr.seen_bits0, tr.seen_bits1, tr.seen_slots.len() == tr.seen_by.len()))
+                                p_snaps.push((id, tr.reach(), tr.seen_bits0, tr.seen_bits1, tr.seen_slots.len() == tr.seen_by.len()))
                                 if dirty_id {
                                     force_dirty = true
                                 }
@@ -98163,7 +98213,7 @@ impl Network {
                                                     }
                                                     if not entry.is_player {
                                                         if not entry.force {
-                                                            let range = f64(min(pct * (entry.reach * 16) / 100, me_view_blocks))
+                                                            let range = f64(min(pct * entry.reach / 100, me_view_blocks))
                                                             let hi = range + pad
                                                             let ndx = (me_x - entry.new_x).abs()
                                                             let ndz = (me_z - entry.new_z).abs()
@@ -98263,7 +98313,7 @@ impl Network {
                                                         var want_p = true
                                                         var want_v = not me_chunk_changed
                                                         if not entry.force {
-                                                            let v_range = f64(min(pct * 512 / 100, entry.reach * 16))
+                                                            let v_range = f64(min(pct * 512 / 100, entry.reach))
                                                             let hi = me_p_range.max(v_range) + pad
                                                             let ndx = (me_x - entry.new_x).abs()
                                                             let ndz = (me_z - entry.new_z).abs()
@@ -98504,7 +98554,7 @@ impl Network {
                                                             ex = tx
                                                             ez = tz
                                                         }
-                                                        range = f64(min(pct * (tr_ref.reach() * 16) / 100, me_view_blocks))
+                                                        range = f64(min(pct * tr_ref.reach() / 100, me_view_blocks))
                                                         seen_now = if tr_ref.seen_slots.len() == tr_ref.seen_by.len() { tr_ref.sees_slot(me_slot) } else { tr_ref.seen_set.contains(me_id) }
                                                     }
                                                     let dx = me_x - ex
@@ -98816,7 +98866,7 @@ impl Network {
                                                             ex = tx
                                                             ez = tz
                                                         }
-                                                        range = f64(min(pct * (tr_ref.reach() * 16) / 100, me_view_blocks))
+                                                        range = f64(min(pct * tr_ref.reach() / 100, me_view_blocks))
                                                         seen_now = if tr_ref.seen_slots.len() == tr_ref.seen_by.len() { tr_ref.sees_slot(me_slot) } else { tr_ref.seen_set.contains(me_id) }
                                                     }
                                                     let dx = me_x - ex
@@ -99213,7 +99263,7 @@ impl Network {
                                                             ok_cache = false
                                                             break
                                                         }
-                                                        p_reach_blocks = tr_ref.reach() * 16
+                                                        p_reach_blocks = tr_ref.reach()
                                                         seen_now = if tr_ref.seen_slots.len() == tr_ref.seen_by.len() { tr_ref.sees_slot(me_slot) } else { tr_ref.seen_set.contains(me_id) }
                                                     }
                                                     var tx = 0.0
@@ -99469,7 +99519,7 @@ impl Network {
                                                     let shown = if me_spec { t_cam_none } else { not t_spec }
                                                     var vis = false
                                                     if shown {
-                                                        let range = f64(min(pct * (tr_ref.reach() * 16) / 100, me_view_blocks))
+                                                        let range = f64(min(pct * tr_ref.reach() / 100, me_view_blocks))
                                                         let dx = me_x - tx
                                                         let dz = me_z - tz
                                                         let d2 = dx * dx + dz * dz
@@ -99578,7 +99628,7 @@ impl Network {
                                             if ok_cache and me_tracked and (need_watch_v or not cache_box.value.scratch_extra_v.is_empty()) {
                                                 if let me_tr = es_ref.trackers.find(me_id) {
                                                     let me_acc = self.levels[d].accessible(me_chunk_pos)
-                                                    let base_r = pct * (me_tr.reach() * 16) / 100
+                                                    let base_r = pct * me_tr.reach() / 100
                                                     let use_me_slots = me_tr.seen_slots.len() == me_tr.seen_by.len()
                                                     var any_self = false
                                                     if need_watch_v {
@@ -100220,7 +100270,7 @@ impl Network {
                             }
                         }
                         if let me_tr = es_ref.trackers.find(me_id) {
-                            let base_r = pct * (me_tr.reach() * 16) / 100
+                            let base_r = pct * me_tr.reach() / 100
                             let use_me_slots = me_tr.seen_slots.len() == me_tr.seen_by.len()
                             var any_self = false
                             for slot in 0..self.connections.len() {
@@ -100353,7 +100403,7 @@ impl Network {
                             }
                             if not hit_p_hot {
                                 let tr_ref = es_ref.trackers.find(tid) else continue
-                                p_reach_blocks = tr_ref.reach() * 16
+                                p_reach_blocks = tr_ref.reach()
                                 seen_now = if tr_ref.seen_slots.len() == tr_ref.seen_by.len() { tr_ref.sees_slot(me_slot) } else { tr_ref.seen_set.contains(me_id) }
                             }
                             let shown = if me_spec { t_cam_none } else { not t_spec }
@@ -100468,7 +100518,7 @@ impl Network {
                                 if not me_in_world {
                                     continue
                                 }
-                                let range = f64(min(pct * (tr_ref.reach() * 16) / 100, me_view_blocks))
+                                let range = f64(min(pct * tr_ref.reach() / 100, me_view_blocks))
                                 let dx = me_x - ex
                                 let dz = me_z - ez
                                 let d2 = dx * dx + dz * dz
@@ -100506,7 +100556,7 @@ impl Network {
                                 if not mine {
                                     continue
                                 }
-                                let base_r = pct * (tr_ref.reach() * 16) / 100
+                                let base_r = pct * tr_ref.reach() / 100
                                 var any_self = false
                                 for slot in 0..self.connections.len() {
                                     let cx_cb_66127 = self.connections[slot] else continue
@@ -100559,7 +100609,7 @@ impl Network {
                                 let shown = if me_spec { target_ref.player.camera == none } else { target_ref.player.mode != GameType.Spectator }
                                 var vis = false
                                 if shown {
-                                    let range = f64(min(pct * (tr_ref.reach() * 16) / 100, me_view_blocks))
+                                    let range = f64(min(pct * tr_ref.reach() / 100, me_view_blocks))
                                     let dx = me_x - target_ref.player.x
                                     let dz = me_z - target_ref.player.z
                                     let d2 = dx * dx + dz * dz
@@ -101038,8 +101088,8 @@ impl Network {
     fn in_sight(self, tr: Tracker, x: f64, z: f64, con: Connection) -> bool {
         let dx = con.player.x - x
         let dz = con.player.z - z
-        let base_reach = if self.group_ranges.is_empty() { tr.reach() } else { tr.reach().max(self.group_range(tr.id)) }
-        let range = f64(min(self.world.settings.entity_broadcast_range_percentage * (base_reach * 16) / 100, con.player.view * 16))
+        let base_reach = if self.group_ranges.is_empty() { tr.reach() } else { tr.reach().max(self.group_range(tr.id) * 16) }
+        let range = f64(min(self.world.settings.entity_broadcast_range_percentage * base_reach / 100, con.player.view * 16))
         if not (dx * dx + dz * dz <= range * range) {
             return false
         }
@@ -101087,8 +101137,8 @@ impl Network {
         if shown {
             let ec = ChunkPos.containing(th.x, th.z)
             if self.levels[d].accessible(ec) and (self.opening.is_empty() or self.coming_full == some((d, ec.pack())) or not self.chunk_opening(d, ec.pack())) {
-                let base_reach = if self.group_ranges.is_empty() { tr.reach() } else { tr.reach().max(self.group_range(tr.id)) }
-                let scaled_reach = self.world.settings.entity_broadcast_range_percentage * (base_reach * 16) / 100
+                let base_reach = if self.group_ranges.is_empty() { tr.reach() } else { tr.reach().max(self.group_range(tr.id) * 16) }
+                let scaled_reach = self.world.settings.entity_broadcast_range_percentage * base_reach / 100
                 let dx = vh.x - th.x
                 let dz = vh.z - th.z
                 let range = f64(min(scaled_reach, vh.view * 16))
@@ -107107,6 +107157,7 @@ impl Network {
                 var tr = made
                 if let was = es.trackers.remove(id) {
                     tr.riders = was.riders
+                    tr.own_range = was.own_range
                     tr.section = was.section
                     tr.bar_else = was.bar_else
                 }
@@ -115454,8 +115505,8 @@ impl Network {
             let ec = ChunkPos.containing(ex, ez)
             let ec_open = self.levels[d].accessible(ec) and (self.opening.is_empty() or self.coming_full == some((d, ec.pack())) or not self.chunk_opening(d, ec.pack()))
             if ec_open {
-                let base_reach = if self.group_ranges.is_empty() { tr.reach() } else { tr.reach().max(self.group_range(tr.id)) }
-                let scaled_reach = self.world.settings.entity_broadcast_range_percentage * (base_reach * 16) / 100
+                let base_reach = if self.group_ranges.is_empty() { tr.reach() } else { tr.reach().max(self.group_range(tr.id) * 16) }
+                let scaled_reach = self.world.settings.entity_broadcast_range_percentage * base_reach / 100
                 for slot in self.level_slots(d) {
                     var will_see = false
                     if let cx_cb_add = self.connections[slot] {
