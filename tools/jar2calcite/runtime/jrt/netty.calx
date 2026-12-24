@@ -146,6 +146,20 @@ pub fn allocate_of(vm: mut Vm, this: Ref, size: i32) -> Ref ! Thrown {
     return try buffer_of(mut vm, size)
 }
 
+/// How large one is made that has to hold `least` bytes: twice what it was, over and over, from 64 to 4 MiB, and
+/// from there by that much at a time.
+//@ io/netty/buffer/ByteBufAllocator.calculateNewCapacity(II)I
+pub fn new_capacity(vm: mut Vm, this: Ref, least: i32, most: i32) -> i32 ! Thrown {
+    try vm.not_null(this)
+    if least < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "minNewCapacity : {least} (expected: >= 0)")
+    }
+    if least > most {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "minNewCapacity: {least} (expected: not greater than maxCapacity({most})")
+    }
+    return larger(least, most)
+}
+
 //@ io/netty/buffer/ByteBuf.alloc()Lio/netty/buffer/ByteBufAllocator;
 pub fn alloc(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
@@ -292,18 +306,20 @@ fn make_room(vm: mut Vm, this: Ref, n: i32) ! Thrown {
         let shown = try described(vm, this)
         fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "writerIndex({at}) + minWritableBytes({n}) exceeds maxCapacity({most}): {shown}")
     }
-    let least = at + n
-    var to = 64
+    try grow(mut vm, this, larger(at + n, most))
+}
+
+// How large an array Netty makes that has to hold `least` bytes.
+fn larger(least: i32, most: i32) -> i32 {
     if least > STEP {
         let whole = least / STEP * STEP
-        to = if whole > most - STEP { most } else { whole + STEP }
-    } else {
-        while to < least {
-            to *= 2
-        }
-        to = to.min(most)
+        return if whole > most - STEP { most } else { whole + STEP }
     }
-    try grow(mut vm, this, to)
+    var to = 64
+    while to < least {
+        to *= 2
+    }
+    return to.min(most)
 }
 
 // Gives it and whoever shares its bytes a larger array.
@@ -430,6 +446,20 @@ pub fn retain_more(vm: mut Vm, this: Ref, n: i32) -> Ref ! Thrown {
     return this
 }
 
+// Netty only notes these for finding leaks.
+//@ io/netty/buffer/ByteBuf.touch()Lio/netty/buffer/ByteBuf;
+//@ io/netty/util/ReferenceCounted.touch()Lio/netty/util/ReferenceCounted;
+pub fn touch(vm: Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.touch(Ljava/lang/Object;)Lio/netty/buffer/ByteBuf;
+//@ io/netty/util/ReferenceCounted.touch(Ljava/lang/Object;)Lio/netty/util/ReferenceCounted;
+pub fn touch_with(vm: Vm, this: Ref, _hint: Ref) -> Ref ! Thrown {
+    return try touch(vm, this)
+}
+
 //@ io/netty/util/ReferenceCounted.release()Z
 pub fn release(vm: mut Vm, this: Ref) -> bool ! Thrown {
     return (try count(mut vm, this, -1)) == 0
@@ -448,6 +478,34 @@ pub fn release_more(vm: mut Vm, this: Ref, n: i32) -> bool ! Thrown {
 //@ io/netty/buffer/ByteBuf.capacity()I
 pub fn capacity(vm: Vm, this: Ref) -> i32 ! Thrown {
     return try size_of(vm, this)
+}
+
+// More room, or less, which cuts off what was written past it.
+//@ io/netty/buffer/ByteBuf.capacity(I)Lio/netty/buffer/ByteBuf;
+pub fn set_capacity(vm: mut Vm, this: Ref, to: i32) -> Ref ! Thrown {
+    try check_there(mut vm, this)
+    let most = try get_place(vm, this, MOST)
+    if to < 0 or to > most {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "newCapacity: {to} (expected: 0-{most})")
+    }
+    if place_of(vm, this, SIZE) >= 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "a part of a buffer keeps the room it has")
+    }
+    let had = try size_of(vm, this)
+    if to > had {
+        try grow(mut vm, this, to)
+    } else if to < had {
+        let old = try array_of(vm, this)
+        let bytes = try bytes_in(vm, old, 0, to)
+        let array = vm.new_with(BYTE_ARRAY, Data.Bytes(bytes))
+        let memory = memory_of(vm, this)
+        vm.put_r(memory, 0, array)
+        let r = place_of(vm, this, READER).min(to)
+        let w = place_of(vm, this, WRITER).min(to)
+        put_place(mut vm, this, READER, r)
+        put_place(mut vm, this, WRITER, w)
+    }
+    return this
 }
 
 //@ io/netty/buffer/ByteBuf.maxCapacity()I
@@ -502,9 +560,16 @@ pub fn readable(vm: Vm, this: Ref) -> i32 ! Thrown {
     return (try get_place(vm, this, WRITER)) - place_of(vm, this, READER)
 }
 
+//@ io/netty/buffer/ByteBuf.maxFastWritableBytes()I
 //@ io/netty/buffer/ByteBuf.writableBytes()I
 pub fn writable(vm: Vm, this: Ref) -> i32 ! Thrown {
     return (try size_of(vm, this)) - place_of(vm, this, WRITER)
+}
+
+/// How much more goes in if it grows as far as it can.
+//@ io/netty/buffer/ByteBuf.maxWritableBytes()I
+pub fn max_writable(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try get_place(vm, this, MOST)) - (try writer(vm, this))
 }
 
 //@ io/netty/buffer/ByteBuf.isReadable()Z
@@ -564,6 +629,7 @@ pub fn ensure_writable(vm: mut Vm, this: Ref, n: i32) -> Ref ! Thrown {
 }
 
 //@ io/netty/buffer/ByteBuf.hasArray()Z
+//@ io/netty/buffer/ByteBuf.isContiguous()Z
 pub fn has_array(vm: Vm, this: Ref) -> bool ! Thrown {
     try vm.not_null(this)
     return true
@@ -581,6 +647,7 @@ pub fn array_offset(vm: Vm, this: Ref) -> i32 ! Thrown {
 }
 
 //@ io/netty/buffer/ByteBuf.isDirect()Z
+//@ io/netty/buffer/ByteBuf.isReadOnly()Z
 pub fn is_direct(vm: Vm, this: Ref) -> bool ! Thrown {
     try vm.not_null(this)
     return false
@@ -621,6 +688,13 @@ pub fn get_array(vm: mut Vm, this: Ref, at: i32, into: Ref) -> Ref ! Thrown {
 pub fn set_array(vm: mut Vm, this: Ref, at: i32, from: Ref) -> Ref ! Thrown {
     let n = try vm.array_length(from)
     let bytes = try bytes_in(vm, from, 0, n)
+    try given(mut vm, this, at, bytes)
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.setBytes(ILio/netty/buffer/ByteBuf;II)Lio/netty/buffer/ByteBuf;
+pub fn set_buffer(vm: mut Vm, this: Ref, at: i32, from: Ref, from_at: i32, n: i32) -> Ref ! Thrown {
+    let bytes = try taken(mut vm, from, from_at, n)
     try given(mut vm, this, at, bytes)
     return this
 }

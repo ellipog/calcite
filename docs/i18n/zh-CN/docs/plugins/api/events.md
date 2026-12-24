@@ -1454,6 +1454,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 生物。 |
 | `item` | `item` | 否 | 剪刀。 |
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 持剪刀的手。 |
+| `items` | `list:item` | 是 | 剪下来的物品。 |
 
 ## player_bed
 
@@ -3744,7 +3745,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `pos` | `block_pos` | 否 | 该酿造台。 |
 | `mix` | `str` | 否 | 混合方式的 ID。不要处理其他插件的混合方式。 |
 | `ingredient` | `bool` | 否 | 是否位于原料槽位，而不是瓶子槽位。 |
-| `item` | `item` | 否 | 该物品堆叠。 |
+| `item` | `item` | 否 | 该物品堆叠。对于没有瓶子的位置则省略；若混合方式接受，酿造完成时也会填满该位置。 可选。 |
 | `takes` | `bool` | 是 | 该混合方式是否接受它。初始为 false。 |
 
 ## custom_click
@@ -3979,7 +3980,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## compost
 
-一个来自玩家、村民或漏斗的物品即将进入堆肥桶。取消后物品和堆肥桶都保持不变。来自漏斗的物品无法取消，因为它那时已经离开漏斗。
+一个来自玩家或漏斗的物品即将进入堆肥桶。取消后物品和堆肥桶都保持不变。来自漏斗的物品无法取消，因为它那时已经离开漏斗。农民放入的物品不会通知。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -3991,5 +3992,20 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `pos` | `block_pos` | 否 | 堆肥桶。 |
 | `item` | `item` | 否 | 物品。 |
 | `player` | [`handle:player`](README.md#handles) | 否 | 放入物品的玩家。 可选。 |
-| `entity` | [`handle:entity`](README.md#handles) | 否 | 放入物品的村民。 可选。 |
 | `levels` | `i32` | 是 | 会增加多少层。为 0 时物品消失，堆肥桶保持不变。 |
+
+## dispenser_shear
+
+发射器即将对面前的生物使用剪刀。取消会让生物和剪刀保持原样。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 335 | 1.23 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 生物。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 发射器。 |
+| `item` | `item` | 否 | 剪刀。 |
+| `items` | `list:item` | 是 | 剪下来的物品。 |

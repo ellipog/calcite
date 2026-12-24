@@ -1,0 +1,108 @@
+/// Vanilla's data fixes on one piece of a world by itself, as a plugin has it in a file of its own: a
+/// schematic's block states, block entities and entities, an item's or a biome's ID, and what the
+/// server upgrades whole as it loads it, a chunk, a player and a structure template. Each is what
+/// `DataFixer.update` makes of its type (`data_upgrade`, CAL-2839).
+module datafix.pieces
+
+import datafix.blocks.{fix_block_state}
+import datafix.chunk.{ChunkContext, fix_chunk_to, rename_biome}
+import datafix.fixes.{Run, be_states, block_entity, entity_states, entity_tree, fix_keys, fix_player, fix_structure, last_key, rename_item, schema_version, strip_unread}
+import datafix.util.{namespaced, string_at}
+import nbt.tag.{Tag}
+import protocol.ids.{DATA_VERSION}
+
+/// The keys of the renames of biomes, in order.
+fn biome_keys() -> List<i32> {
+    return [25520, 25530, 28380, 28430]
+}
+
+/// Why a piece isn't upgraded.
+pub enum Refused {
+    /// There's no such kind of piece.
+    Kind
+    /// Vanilla's fixer throws there, or the piece isn't one of its kind.
+    Data
+}
+
+/// `given`, a piece of the kind `kind` saved at data version `version`, as 26.4 saves it, or as it was
+/// where it's as new.
+pub fn upgrade_piece(kind: String, given: own JavaHashMap<String, Tag>, version: i32) -> JavaHashMap<String, Tag> ! Refused {
+    let from = schema_version(version)
+    var warned = List<String>()
+    let is_new = version >= DATA_VERSION
+    let made = match kind {
+        "block_state" => {
+            var state = given
+            if not is_new {
+                fix_block_state(mut state, from)
+            }
+            some(state)
+        },
+        "block_entity" => if is_new { some(given) } else { walked(given, from, block_entity, be_states) },
+        "entity" => if is_new { some(given) } else { walked(given, from, entity_tree, entity_states) },
+        "item_name" => renamed(given, fix_keys(), from, rename_item),
+        "biome" => renamed(given, biome_keys(), from, rename_biome),
+        "chunk" => chunk(given, version, mut warned),
+        "player" => fix_player(given, version),
+        "structure" => if is_new { some(given) } else { fix_structure(given, version, mut warned) },
+        _ => fail Refused.Kind,
+    }
+    if let done = made {
+        return done
+    }
+    fail Refused.Data
+}
+
+// Each fix past `from` on `given`, then those of the block states in it, as `fix_structure` runs them on
+// what a template holds. `none` where vanilla's fixer throws, and as it was given where a fix's result
+// is an error.
+fn walked(given: own JavaHashMap<String, Tag>, from: i32, fix: fn(mut Run, own Tag) -> Tag, states: fn(own Tag, i32) -> Tag) -> JavaHashMap<String, Tag>? {
+    let original = given.copy()
+    let last = last_key(fix_keys(), DATA_VERSION)
+    var now = Tag.Compound(given)
+    var first = true
+    var marked = false
+    for key in fix_keys() {
+        if key <= from * 10 {
+            continue
+        }
+        var r = Run { key: key, from: from, first: first, writes: key == last }
+        first = false
+        now = fix(mut r, now)
+        marked = marked or r.marked
+        if r.fails {
+            return some(original)
+        }
+        if r.throws {
+            return none
+        }
+    }
+    let stated = states(now, from)
+    let clean = if marked { strip_unread(stated) } else { stated }
+    let Tag.Compound(done) = clean else return none
+    return some(done)
+}
+
+// The ID in `id` through each rename past `from`, with its namespace, as the fixer reads it.
+fn renamed(given: own JavaHashMap<String, Tag>, keys: List<i32>, from: i32, rename: fn(i32, String) -> String) -> JavaHashMap<String, Tag>? {
+    let named = string_at(given, "id") else return none
+    var id = namespaced(named)
+    for key in keys {
+        if key > from * 10 {
+            id = namespaced(rename(key, id))
+        }
+    }
+    var out = given
+    out.insert(String("id"), Tag.Str(id))
+    return some(out)
+}
+
+// A chunk with what vanilla has beside it, `__context`, or with nothing known of its dimension.
+fn chunk(given: own JavaHashMap<String, Tag>, version: i32, warned: mut List<String>) -> JavaHashMap<String, Tag>? {
+    var whole = given
+    var beside = ChunkContext { dimension: String(), generator: none }
+    if let Tag.Compound(told) = whole.remove("__context") ?? Tag.End {
+        beside = ChunkContext { dimension: string_at(told, "dimension") ?? String(), generator: string_at(told, "generator") }
+    }
+    return fix_chunk_to(whole, version, beside, DATA_VERSION, mut warned)
+}
