@@ -260,8 +260,8 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"book_edit"` | 是 | `player`、`slot`、`before`、`after`*、`signing` |
 | `"player_game_mode"` | 是 | `player`、`from`、`to`、`cause`、`message`*? |
 | `"player_jump"` | 是 | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
-| `"elytra_boost"` | 是 | `player`, `item`, `hand`, `uuid`, `nbt`, `spends`* |
-| `"egg_throw"` | 否 | `player`, `uuid`, `nbt`, `hatches`*, `count`* |
+| `"elytra_boost"` | 是 | `player`, `item`, `hand`, `uuid`, `entity_id`, `nbt`, `spends`* |
+| `"egg_throw"` | 否 | `player`, `uuid`, `entity_id`, `nbt`, `hatches`*, `count`* |
 | `"sign_open"` | 是 | `player`, `pos`, `front`, `cause` |
 | `"sign_written"` | 是 | `player`, `world`, `pos`, `front`, `lines` |
 | `"deep_sleep"` | 是 | `player` |
@@ -317,7 +317,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 方块、物品和实体交互使用客户端预算。取消方块或实体交互会跳过原本的操作。在 `"player_interact_entity"` 处理函数中，`entity_snapshot` 可以读取被点击的实体。
 
-客户端可以用任一只手发送 `"player_use_item"`，即使刚才与方块或实体的交互没有生效，因此不一定是对空气使用。检查 `hand`、`item` 和 `sneaking`。要替换原行为，将 `handled` 设为 true，可选设 `cooldown_ticks`（0 到 72000）。物品会保留，沿用原冷却组。取消优先，且不开始冷却。空手、旁观模式或冷却中不会触发此事件。SDK 的[物品技能](inventories.md#item-abilities)会做这些检查。
+客户端可以用任一只手发送 `"player_use_item"`，即使刚才与方块或实体的交互没有生效，因此不一定是对空气使用。检查 `hand`、`item` 和 `sneaking`。要替换原行为，将 `handled` 设为 true，物品会保留。无论是否设置 `handled`，都可以设 `cooldown_ticks`（0 到 72000），为物品的原冷却组开始冷却。冷却从使用开始时计算，并取代物品自身的冷却。取消优先，且不开始冷却。空手、旁观模式或冷却中不会触发此事件。SDK 的[物品技能](inventories.md#item-abilities)会做这些检查。
 
 `"player_swing"` 在服务器处理前报告客户端的挥手请求，给出主手、手中物品（如果有）和服务器记录的潜行状态。它不能取消。`"player_slot_change"` 可以拒绝切换快捷栏槽位，服务器会重发原槽位，且不会中断正在使用的物品。槽位为 0 到 8。
 
@@ -341,7 +341,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"block_break"` | 是 | `player`、`pos`、`state`、`drops`*、`xp`*、`input_flags`? |
 | `"player_mined"` | 否 | `player`、`world`、`pos`、`state`、`op`、`origin`、`secondary`、`xp`、`instant_xp`*、`input_flags`? |
 | `"block_place"` | 是 | `player`、`pos`、`state`*、`against`、`hand`、`data`*? |
-| `"item_drop"` | 是 | `player`、`item`*、`uuid`?、`nbt`*?、`spawns`*? |
+| `"item_drop"` | 是 | `player`、`item`*、`uuid`?、`entity_id`?、`nbt`*?、`spawns`*? |
 | `"item_pickup"` | 是 | `player`、`entity`、`item` |
 | `"arrow_pickup"` | 是 | `player`, `entity`, `item` |
 | `"orb_pickup"` | 是 | `player`, `entity` |
@@ -375,7 +375,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"stonecutter_select"` | 是 | `player`、`info`、`recipe`* |
 | `"recipe_place"` | 是 | `player`、`info`、`recipe`*、`all`* |
 | `"recipe_book_settings"` | 否 | `player`、`book`、`open`、`filtering` |
-| `"item_spill"` | 是 | `player`, `item`*, `uuid`?, `nbt`*?, `spawns`*? |
+| `"item_spill"` | 是 | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
 
 客户端报告过移动输入时，`"player_break_check"`、`"block_break"` 和 `"player_mined"` 会带有 `input_flags`。它是客户端最后一次报告的输入，在方块破坏的那一刻读取（包括次级破坏）：前进 1，后退 2，左移 4，右移 8，跳跃 16，潜行 32，疾跑 64。未定义的高位会清零。
 
@@ -685,7 +685,7 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 | `"item_move"` | 是 | `world`、`from`、`to`、`item`*、`pushes` |
 | `"hopper_transfer"` | 否 | `world`、`pos`、`from`、`to`、`pushes`、`blocked`* |
 | `"hopper_search"` | 否 | `world`、`pos`、`pushes`、`search`、`found`* |
-| `"hopper_pickup"` | 是 | `world`、`pos`、`entity`、`item` |
+| `"hopper_pickup"` | 是 | `world`、`pos`、`minecart`?、`entity`、`item` |
 | `"furnace_burn"` | 是 | `world`、`pos`、`item`、`burn_time`*、`consume`* |
 | `"furnace_start"` | 否 | `world`、`pos`、`item`、`recipe`、`ticks`* |
 | `"furnace_smelt"` | 是 | `world`、`pos`、`item`、`result`*、`recipe` |

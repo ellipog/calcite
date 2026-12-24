@@ -102,7 +102,7 @@ A player is being kicked. Cancelling keeps them.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `reason` | `text` | yes | The reason they see. |
-| `by_plugin` | `bool` | no | Whether a plugin asked for it with `player_kick`, and not `/kick`. Since 1.21. |
+| `by_plugin` | `bool` | no | Whether a plugin asked for it with `player_kick`, and not `/kick`. Since 1.23. |
 | `leave_message` | `text` | yes | What everyone else is told as they leave. While a plugin with `whole_world` is loaded the name in it has nothing to click, as on Paper. Leaving it out tells nobody. Since 1.23. Optional. |
 | `cause` | `str` | no | Why: `command` for `/kick`, `plugin`, `ban` for `/ban`, `ip_ban` for `/ban-ip`, `whitelist` where they aren't on an enforced whitelist, `idle` where they've done nothing for too long, or `flying`, where the server kicks somebody who floats for too long. All but the first two only come while a plugin with `whole_world` is loaded. Since 1.23. Optional. |
 
@@ -165,11 +165,11 @@ A player is respawning.
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `world` | [`handle:world`](README.md#handles) | yes | The world they respawn in. |
 | `at` | `vec3` | yes | Where they respawn. |
-| `yaw` | `f32` | yes | Which way they'll face. Since 1.21. |
-| `pitch` | `f32` | yes | How far up or down. Since 1.21. |
-| `kind` | `str` | no | What they respawn at: `bed`, `anchor`, `forced` for a place a command or a plugin gave them, or `world`. Since 1.21. |
-| `missing` | `bool` | no | Whether their bed or anchor is gone. Since 1.21. |
-| `ends` | `bool` | no | Whether they come from the End's credits, and not from their death. Since 1.21. |
+| `yaw` | `f32` | yes | Which way they'll face. Since 1.23. |
+| `pitch` | `f32` | yes | How far up or down. Since 1.23. |
+| `kind` | `str` | no | What they respawn at: `bed`, `anchor`, `forced` for a place a command or a plugin gave them, or `world`. Since 1.23. |
+| `missing` | `bool` | no | Whether their bed or anchor is gone. Since 1.23. |
+| `ends` | `bool` | no | Whether they come from the End's credits, and not from their death. Since 1.23. |
 
 ## player_chat
 
@@ -215,7 +215,7 @@ A player used an item on a block, or clicked it with an empty hand.
 | `face` | [`enum:Face`](types.md#face) | no | The face clicked. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand used. |
 | `item` | `item` | no | The item in that hand, left out if empty. Optional. |
-| `at` | `vec3` | no | Where on the block they clicked, as a place in the world. Since 1.21. |
+| `at` | `vec3` | no | Where on the block they clicked, as a place in the world. Since 1.23. |
 
 ## player_interact_entity
 
@@ -230,7 +230,7 @@ A player used an item on an entity, or clicked it with an empty hand.
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand used. |
-| `at` | `vec3` | no | Where on the entity they clicked, from its feet. Since 1.21. |
+| `at` | `vec3` | no | Where on the entity they clicked, from its feet. Since 1.23. |
 
 ## block_break
 
@@ -263,7 +263,7 @@ A player is placing a block. It fires before the server writes the block or uses
 | `pos` | `block_pos` | no | Where it was placed. |
 | `state` | `u32` | yes | Its runtime block-state ID. |
 | `against` | `block_pos` | no | The block it was placed against. |
-| `hand` | [`enum:Hand`](types.md#hand) | no | The hand that holds the block. Since 1.21. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand that holds the block. Since 1.23. |
 | `data` | `nbt` | yes | What its block entity will have, as the item gives it and as `block_entity_nbt_read` would show it. Missing for a block without one. What a handler sets is given to it once the block is placed. Its `id`, `x`, `y` and `z` can't be changed. Since 1.23. Optional. |
 
 ## item_drop
@@ -279,6 +279,7 @@ A player is dropping an item. Cancelling keeps it where it was. A creative playe
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `item` | `item` | yes | The stack dropped. |
 | `uuid` | `str` | no | The UUID the item entity will have. It isn't in the world yet. Optional. |
+| `entity_id` | `i32` | no | The number clients will know it by. Optional. |
 | `nbt` | `nbt` | yes | What that entity will save, as `entity_nbt_read` would give it but for the stack. Changes are merged into it as it spawns. Its `id`, `UUID` and `Pos` can't be changed. Optional. |
 | `spawns` | `bool` | yes | Set false to make the stack vanish: it leaves the inventory and nothing spawns. Cancelling goes before it. Optional. |
 
@@ -912,9 +913,9 @@ A client requested a swing, before the server handles it. The packet supplies no
 | `hand` | [`enum:Hand`](types.md#hand) | no | The main hand. |
 | `item` | `item` | no | The main-hand stack, omitted when empty. Optional. |
 | `sneaking` | `bool` | no | Whether the server sees the player sneaking. |
-| `block` | `block_pos` | no | The block they look at, if one is in their reach and no entity is before it. Since 1.21. Optional. |
-| `face` | [`enum:Face`](types.md#face) | no | The face of it they look at. Since 1.21. Optional. |
-| `entity` | [`handle:entity`](README.md#handles) | no | The entity they look at, if one is in their reach and no block is before it. Since 1.21. Optional. |
+| `block` | `block_pos` | no | The block they look at, if one is in their reach and no entity is before it. Since 1.23. Optional. |
+| `face` | [`enum:Face`](types.md#face) | no | The face of it they look at. Since 1.23. Optional. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The entity they look at, if one is in their reach and no block is before it. Since 1.23. Optional. |
 
 ## player_slot_change
 
@@ -1144,10 +1145,10 @@ Before a player uses a held stack outside a targeted block or entity interaction
 | `item` | `item` | no | The held stack. |
 | `sneaking` | `bool` | no | Whether the server sees the player sneaking. |
 | `handled` | `bool` | yes | Set true to replace normal use. The server keeps the item and applies only the requested cooldown. |
-| `cooldown_ticks` | `i32` | yes | For a handled use, 0 for no cooldown or 1 to 72000 ticks for the stack's normal cooldown group. |
-| `block` | `block_pos` | no | The block in their reach that they look at, behind any entity. Since 1.21. Optional. |
-| `face` | [`enum:Face`](types.md#face) | no | The face of it they look at. Since 1.21. Optional. |
-| `at` | `vec3` | no | Where on it they look, as a place in the world. Since 1.21. Optional. |
+| `cooldown_ticks` | `i32` | yes | 1 to 72000 to start a cooldown of that many ticks for the stack's normal group, handled or not. It starts with the use and replaces the item's own cooldown. 0 starts none, and a normal use keeps the item's own. |
+| `block` | `block_pos` | no | The block in their reach that they look at, behind any entity. Since 1.23. Optional. |
+| `face` | [`enum:Face`](types.md#face) | no | The face of it they look at. Since 1.23. Optional. |
+| `at` | `vec3` | no | Where on it they look, as a place in the world. Since 1.23. Optional. |
 
 ## player_crafted
 
@@ -2055,7 +2056,7 @@ A hopper, a hopper minecart, a dropper or a crafter is about to move an item fro
 
 ## hopper_pickup
 
-A hopper is about to take in an item lying on it or above it. Cancelling leaves the item, and the hopper asks again the next time it tries.
+A hopper or a minecart with one is about to take in an item lying on it or above it. Cancelling leaves the item, and the hopper asks again the next time it tries.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -2064,7 +2065,8 @@ A hopper is about to take in an item lying on it or above it. Cancelling leaves 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | no | The world. |
-| `pos` | `block_pos` | no | The hopper. |
+| `pos` | `block_pos` | no | The hopper, or the block the minecart is in. |
+| `minecart` | [`handle:entity`](README.md#handles) | no | The minecart with a hopper, where it isn't a block. Optional. |
 | `entity` | [`handle:entity`](README.md#handles) | no | The item entity. |
 | `item` | `item` | no | Its stack. |
 
@@ -2935,6 +2937,7 @@ A gliding player is about to use a firework rocket to go faster. Cancelling leav
 | `item` | `item` | no | The stack the rocket is from. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand that holds it. |
 | `uuid` | `str` | no | The UUID the rocket will have as an entity. It isn't in the world yet. |
+| `entity_id` | `i32` | no | The number clients will know it by. |
 | `nbt` | `nbt` | no | What the rocket will save. |
 | `spends` | `bool` | yes | Whether the rocket is taken from the stack. |
 
@@ -2950,6 +2953,7 @@ An egg a player threw hit something, whether it hatches or not.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | Whoever threw it. |
 | `uuid` | `str` | no | The egg's UUID as an entity. |
+| `entity_id` | `i32` | no | The number clients knew it by. |
 | `nbt` | `nbt` | no | What the egg saves. |
 | `hatches` | `bool` | yes | Whether something hatches. |
 | `count` | `i32` | yes | How many hatch, 127 at most. |
@@ -3419,6 +3423,7 @@ An item is about to fall from a player who died, without them throwing it: what 
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `item` | `item` | yes | The stack. |
 | `uuid` | `str` | no | The UUID the item entity will have. It isn't in the world yet. Optional. |
+| `entity_id` | `i32` | no | The number clients will know it by. Optional. |
 | `nbt` | `nbt` | yes | What that entity will save, as `item_drop` has it. Optional. |
 | `spawns` | `bool` | yes | Set false to make the stack vanish. Cancelling goes before it. Optional. |
 

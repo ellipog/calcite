@@ -260,8 +260,8 @@ En tick utlöser högst 16 `"status_ping"`- och 16 `"pre_auth"`-händelser, så 
 | `"book_edit"` | ja | `player`, `slot`, `before`, `after`*, `signing` |
 | `"player_game_mode"` | ja | `player`, `from`, `to`, `cause`, `message`*? |
 | `"player_jump"` | ja | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
-| `"elytra_boost"` | ja | `player`, `item`, `hand`, `uuid`, `nbt`, `spends`* |
-| `"egg_throw"` | nej | `player`, `uuid`, `nbt`, `hatches`*, `count`* |
+| `"elytra_boost"` | ja | `player`, `item`, `hand`, `uuid`, `entity_id`, `nbt`, `spends`* |
+| `"egg_throw"` | nej | `player`, `uuid`, `entity_id`, `nbt`, `hatches`*, `count`* |
 | `"sign_open"` | ja | `player`, `pos`, `front`, `cause` |
 | `"sign_written"` | ja | `player`, `world`, `pos`, `front`, `lines` |
 | `"deep_sleep"` | ja | `player` |
@@ -317,7 +317,7 @@ För att dölja ett meddelande för vissa spelare sätter du `excluded_recipient
 
 Block-, föremåls- och entitetsinteraktioner körs på klientens budget. Att avbryta en block- eller entitetsinteraktion hoppar över dess vanliga åtgärd. I en hanterare för `"player_interact_entity"` läser `entity_snapshot` entiteten som spelaren klickade på.
 
-En klient kan skicka `"player_use_item"` för endera handen, även efter att en block- eller entitetsinteraktion passerar. Den garanterar inte att spelaren siktade på luft. Kontrollera `hand`, `item` och `sneaking`. För en egen åtgärd sätter du `handled` till true och kan valfritt sätta `cooldown_ticks` (0 till 72000). Det behåller stacken och använder dess vanliga nedkylningsgrupp. Avbrott har företräde och startar ingen nedkylning. En tom hand, en åskådare eller en stack som redan har nedkylning skickar ingen händelse. SDK:ns [föremålsförmågor](inventories.md#item-abilities) gör de här kontrollerna.
+En klient kan skicka `"player_use_item"` för endera handen, även efter att en block- eller entitetsinteraktion passerar. Den garanterar inte att spelaren siktade på luft. Kontrollera `hand`, `item` och `sneaking`. För en egen åtgärd sätter du `handled` till true, vilket behåller stacken. Sätt `cooldown_ticks` (0 till 72000), med eller utan `handled`, för att starta en nedkylning för stackens vanliga grupp. Den startar när användningen startar och ersätter föremålets egen nedkylning. Avbrott har företräde och startar ingen nedkylning. En tom hand, en åskådare eller en stack som redan har nedkylning skickar ingen händelse. SDK:ns [föremålsförmågor](inventories.md#item-abilities) gör de här kontrollerna.
 
 `"player_swing"` ser en klients begäran om svingning innan servern hanterar den. Den rapporterar huvudhanden, dess föremål om ett hålls, och serverns smygtillstånd. Den kan inte avbrytas. `"player_slot_change"` kan avvisa en annan plats i snabbfältet; servern skickar om den gamla platsen och låter en pågående föremålsanvändning fortsätta. Platserna är 0 till 8.
 
@@ -341,7 +341,7 @@ Den utlöses efter att föremål med Curse of Vanishing är borta och innan någ
 | `"block_break"` | ja | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`? |
 | `"player_mined"` | nej | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags`? |
 | `"block_place"` | ja | `player`, `pos`, `state`*, `against`, `hand`, `data`*? |
-| `"item_drop"` | ja | `player`, `item`*, `uuid`?, `nbt`*?, `spawns`*? |
+| `"item_drop"` | ja | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
 | `"item_pickup"` | ja | `player`, `entity`, `item` |
 | `"arrow_pickup"` | ja | `player`, `entity`, `item` |
 | `"orb_pickup"` | ja | `player`, `entity` |
@@ -375,7 +375,7 @@ Den utlöses efter att föremål med Curse of Vanishing är borta och innan någ
 | `"stonecutter_select"` | ja | `player`, `info`, `recipe`* |
 | `"recipe_place"` | ja | `player`, `info`, `recipe`*, `all`* |
 | `"recipe_book_settings"` | nej | `player`, `book`, `open`, `filtering` |
-| `"item_spill"` | ja | `player`, `item`*, `uuid`?, `nbt`*?, `spawns`*? |
+| `"item_spill"` | ja | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
 
 `"player_break_check"`, `"block_break"` och `"player_mined"` innehåller `input_flags` när klienten har rapporterat sin rörelsestyrning. Värdet är det senaste som den rapporterade, läst i den tick då blocket går sönder (inklusive sekundära brytningar): framåt 1, bakåt 2, vänster 4, höger 8, hoppa 16, smyga 32, springa 64. Odefinierade högre bitar nollställs.
 
@@ -685,7 +685,7 @@ Sätt `duration` efter vanillas skalning, i positiva tickar eller `-1` för oän
 | `"item_move"` | ja | `world`, `from`, `to`, `item`*, `pushes` |
 | `"hopper_transfer"` | nej | `world`, `pos`, `from`, `to`, `pushes`, `blocked`* |
 | `"hopper_search"` | nej | `world`, `pos`, `pushes`, `search`, `found`* |
-| `"hopper_pickup"` | ja | `world`, `pos`, `entity`, `item` |
+| `"hopper_pickup"` | ja | `world`, `pos`, `minecart`?, `entity`, `item` |
 | `"furnace_burn"` | ja | `world`, `pos`, `item`, `burn_time`*, `consume`* |
 | `"furnace_start"` | nej | `world`, `pos`, `item`, `recipe`, `ticks`* |
 | `"furnace_smelt"` | ja | `world`, `pos`, `item`, `result`*, `recipe` |

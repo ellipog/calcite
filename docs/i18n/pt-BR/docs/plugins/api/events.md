@@ -279,6 +279,7 @@ Um jogador está largando um item. Cancelar mantém o item onde estava. O que um
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `item` | `item` | sim | A pilha de itens largada. |
 | `uuid` | `str` | não | O UUID que a entidade do item terá. Ela ainda não está no mundo. Opcional. |
+| `entity_id` | `i32` | não | O número pelo qual os clientes vão conhecê-la. Opcional. |
 | `nbt` | `nbt` | sim | O que essa entidade salvará, como `entity_nbt_read` daria, mas sem a pilha. As mudanças são mescladas nela quando ela surge. O `id`, o `UUID` e o `Pos` não podem ser mudados. Opcional. |
 | `spawns` | `bool` | sim | Defina como falso para a pilha sumir: ela sai do inventário e nada surge. Cancelar vem antes disso. Opcional. |
 
@@ -1144,7 +1145,7 @@ Antes de usar o item na mão sem direcionar a ação a um bloco ou entidade. O c
 | `item` | `item` | não | A pilha de itens. |
 | `sneaking` | `bool` | não | Se o jogador está agachado segundo o servidor. |
 | `handled` | `bool` | sim | Defina como true para substituir o uso normal. O servidor mantém o item e aplica apenas a recarga solicitada. |
-| `cooldown_ticks` | `i32` | sim | Para um uso substituído, 0 significa sem recarga e 1 a 72000 é a duração em ticks para o grupo de recarga do item. |
+| `cooldown_ticks` | `i32` | sim | De 1 a 72000 para iniciar uma recarga com essa duração em ticks no grupo normal do item, com o uso substituído ou não. Ela começa com o uso e substitui a recarga do próprio item. Com 0 nenhuma é iniciada, e um uso normal mantém a do item. |
 | `block` | `block_pos` | não | O bloco ao seu alcance para o qual olha, atrás de qualquer entidade. Desde a 1.23. Opcional. |
 | `face` | [`enum:Face`](types.md#face) | não | A face dele para a qual olha. Desde a 1.23. Opcional. |
 | `at` | `vec3` | não | Para que parte dele olha, como um lugar no mundo. Desde a 1.23. Opcional. |
@@ -2055,7 +2056,7 @@ Um funil, um carrinho com funil, um liberador ou um fabricador está prestes a m
 
 ## hopper_pickup
 
-Um funil está prestes a recolher um item que está sobre ele ou acima dele. Cancelar deixa o item, e o funil pergunta de novo na próxima tentativa.
+Um funil, ou um carrinho com um, está prestes a recolher um item que está sobre ele ou acima dele. Cancelar deixa o item, e o funil pergunta de novo na próxima tentativa.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -2064,7 +2065,8 @@ Um funil está prestes a recolher um item que está sobre ele ou acima dele. Can
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | não | O mundo. |
-| `pos` | `block_pos` | não | O funil. |
+| `pos` | `block_pos` | não | O funil, ou o bloco em que o carrinho está. |
+| `minecart` | [`handle:entity`](README.md#handles) | não | O carrinho com funil, quando não é um bloco. Opcional. |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade do item. |
 | `item` | `item` | não | A pilha dela. |
 
@@ -2935,6 +2937,7 @@ Um jogador que está planando está prestes a usar um foguete para ir mais rápi
 | `item` | `item` | não | A pilha de onde vem o foguete. |
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão que a segura. |
 | `uuid` | `str` | não | O UUID que o foguete terá como entidade. Ele ainda não está no mundo. |
+| `entity_id` | `i32` | não | O número pelo qual os clientes vão conhecê-la. |
 | `nbt` | `nbt` | não | O que o foguete vai salvar. |
 | `spends` | `bool` | sim | Se o foguete é tirado da pilha. |
 
@@ -2950,6 +2953,7 @@ Um ovo que um jogador jogou acertou alguma coisa, choque ou não.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | Quem o jogou. |
 | `uuid` | `str` | não | O UUID do ovo como entidade. |
+| `entity_id` | `i32` | não | O número pelo qual os clientes o conheciam. |
 | `nbt` | `nbt` | não | O que o ovo salva. |
 | `hatches` | `bool` | sim | Se alguma coisa choca. |
 | `count` | `i32` | sim | Quantos chocam, no máximo 127. |
@@ -3419,6 +3423,7 @@ Um item está prestes a cair de um jogador que morreu, sem que ele o largue: o q
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `item` | `item` | sim | A pilha. |
 | `uuid` | `str` | não | O UUID que a entidade do item terá. Ela ainda não está no mundo. Opcional. |
+| `entity_id` | `i32` | não | O número pelo qual os clientes vão conhecê-la. Opcional. |
 | `nbt` | `nbt` | sim | O que essa entidade salvará, como em `item_drop`. Opcional. |
 | `spawns` | `bool` | sim | Defina como falso para a pilha sumir. Cancelar vem antes disso. Opcional. |
 

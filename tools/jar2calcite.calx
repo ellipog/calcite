@@ -13,8 +13,8 @@ import tools.jar2calcite.event_classes.{make_event_classes}
 import tools.jar2calcite.held.{jars_within}
 import tools.jar2calcite.jar.{Jar, MOST_JAR, Platform, PluginInfo, is_for_mods, names as listed, platform_name, read_jar}
 import tools.jar2calcite.library.{Lib, read_library}
-import tools.jar2calcite.licences.{data_notices, judge, licensed_elsewhere}
-import tools.jar2calcite.loaders.{Boot, LibraryJar, Member, World, new_world, open_library}
+import tools.jar2calcite.licences.{data_notices, licensed_elsewhere, packed_in, terms}
+import tools.jar2calcite.loaders.{Boot, LibraryJar, Member, World, new_world, open_library, ours}
 import tools.jar2calcite.maven.{Artifact, CENTRAL, GAME, Store, artifact, is_not_there, open_store}
 import tools.jar2calcite.moved.{put_back}
 import tools.jar2calcite.pack.{Ask, PACKETS, Plan, asks_for, pack, plan, plugin_id, plugins_in, server_files, unheard, write_all}
@@ -52,6 +52,9 @@ Turns a Java plugin for Bukkit or Paper into a Calcite plugin. No Java is needed
       Paper server where it has run once. What isn't there is downloaded.
   calx tools/jar2calcite.calx --no-downloads ...
       Doesn't download those libraries. The plugin works without what isn't there already.
+  calx tools/jar2calcite.calx --to-share ...
+      For a bundle you want to pass on. It leaves out the libraries whose licence, such as the GPL, says how
+      whatever they're in can be passed on. Without it they're in the plugin, and this names each with its licence.
   calx tools/jar2calcite.calx --help
       Shows this.
 
@@ -83,6 +86,8 @@ const FOLDER: str = "--libraries"
 const OFFLINE: str = "--no-downloads"
 /// The option for as many bundles as can be, with the folder for them.
 const EACH: str = "--each"
+/// The option for a bundle that's passed on.
+const TO_SHARE: str = "--to-share"
 const RUNTIME: str = "tools/jar2calcite/runtime"
 /// The classes Paper has, for a plugin that looks for one by its name.
 const PAPER: str = "tools/jar2calcite/paper.txt"
@@ -163,7 +168,7 @@ fn plain_args(all: List<String>) -> List<String> {
                 wrong("{EACH} takes the folder to put the bundles in")
             }
             i += 1
-        } else if all[i] != TRACES and all[i] != OFFLINE {
+        } else if all[i] != TRACES and all[i] != OFFLINE and all[i] != TO_SHARE {
             out.push(all[i].copy())
         }
         i += 1
@@ -186,6 +191,9 @@ fn wishes_of(all: List<String>) -> Wishes {
     for (i, a) in all.enumerate() {
         if a == OFFLINE {
             w.is_offline = true
+        }
+        if a == TO_SHARE {
+            w.is_to_share = true
         }
         if a == FOLDER and i + 1 < all.len() {
             w.folder = all[i + 1].copy()
@@ -360,12 +368,14 @@ fn ready(jars: own List<PluginJar>) -> Ready ! Error {
 }
 
 fn ready_group(group: own Group) -> Ready ! Error {
-    let wishes = wishes_of(args())
+    var wishes = wishes_of(args())
+    wishes.ours = try ours()
     var store = open_store()
     var members: List<Member> = []
     let table = (try read_text(path.join(runtime_folder(), "jrt/old_names.calx"))) ?? ""
     var notes: List<List<String>> = []
     var left_out: List<(usize, Refused)> = []
+    var packed: List<(String, String)> = []
     for (n, p) in group.all.enumerate() {
         var said: List<String> = []
         var refused: List<Refused> = []
@@ -377,6 +387,15 @@ fn ready_group(group: own Group) -> Ready ! Error {
         }
         let named = p.jar.named_in_files(classes)
         var held = jars_within(p.jar, mut said)
+        var poms = p.jar.poms()
+        for l in held {
+            poms.extend(l.poms())
+        }
+        for one in packed_in(poms) {
+            if not packed.contains(one) {
+                packed.push(one.copy())
+            }
+        }
         make_event_classes(p.jar, mut held)
         let downloaded = try jars_downloaded(mut store, p.jar, held, p.info, wishes, say, mut said, mut refused)
         held.extend(downloaded)
@@ -390,6 +409,7 @@ fn ready_group(group: own Group) -> Ready ! Error {
         }
     }
     var world = try new_world(store)
+    world.packed_in = packed
     for (n, r) in left_out {
         let first = world.first_names(library_of(r.artifact), r.rules)
         put_back(mut members[n].classes, first, with_files: false)
@@ -438,10 +458,9 @@ fn own_libraries(store: mut Store, info: PluginInfo, wishes: Wishes, said: mut L
     var out: List<LibraryJar> = []
     for named in try shop.resolve(wanted, mut lost) {
         let r = if named.licences.is_empty() { try licensed_elsewhere(named.artifact) ?? named.copy() } else { named.copy() }
-        let (id, needs_source) = match judge(r.licences) {
-            Fine(id) => (id, false),
-            WithSource(id) => (id, true),
-            No(why) => {
+        let (id, needs_source) = match wishes.takes(r.artifact, r.licences) {
+            ok(taken) => taken,
+            err(why) => {
                 refused.push(Refused { artifact: r.artifact.copy(), why: why })
                 continue
             },
@@ -503,6 +522,16 @@ fn tell_libraries(p: Program) {
     let used = p.world.libraries.filter(|l| l.is_used and not l.is_plugins).map(|l| l.name.copy())
     if not used.is_empty() {
         say("  it has code of {listed(used)} in it. Their licences are in the bundle, under licenses/")
+    }
+    for l in p.world.libraries {
+        if l.is_used and not l.is_plugins {
+            if let how = terms(l.licence) {
+                say("  {l.name} in it is under {l.licence}. {how}. {TO_SHARE} leaves such libraries out")
+            }
+        }
+    }
+    for (name, id) in p.world.packed_in {
+        say("  its own jar has {name} in it, which is under {id}. {terms(id) ?? ""}")
     }
     for (why, _) in p.world.refused {
         say("  what it calls in a library of Paper's is listed as missing: {why}")
@@ -997,6 +1026,9 @@ fn notices_of(p: Program) -> List<(String, String)> ! Error {
     }
     if not downloads.is_empty() {
         out.push(("licenses/DOWNLOADS.txt", "On Paper these are downloaded as the plugin starts or runs. It has their code in it already:\n\n{downloads.join("")}"))
+    }
+    if not p.world.packed_in.is_empty() {
+        out.push(("licenses/IN-ITS-JAR.txt", "These are in the plugin's own jar:\n\n{p.world.packed_in.map(|l| "{l.0}, under {l.1}. {terms(l.1) ?? ""}.\n").join("\n")}"))
     }
     out.extend(try data_notices(|name| p.uses(name)))
     return out

@@ -260,8 +260,8 @@ A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer th
 | `"book_edit"` | yes | `player`, `slot`, `before`, `after`*, `signing` |
 | `"player_game_mode"` | yes | `player`, `from`, `to`, `cause`, `message`*? |
 | `"player_jump"` | yes | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
-| `"elytra_boost"` | yes | `player`, `item`, `hand`, `uuid`, `nbt`, `spends`* |
-| `"egg_throw"` | no | `player`, `uuid`, `nbt`, `hatches`*, `count`* |
+| `"elytra_boost"` | yes | `player`, `item`, `hand`, `uuid`, `entity_id`, `nbt`, `spends`* |
+| `"egg_throw"` | no | `player`, `uuid`, `entity_id`, `nbt`, `hatches`*, `count`* |
 | `"sign_open"` | yes | `player`, `pos`, `front`, `cause` |
 | `"sign_written"` | yes | `player`, `world`, `pos`, `front`, `lines` |
 | `"deep_sleep"` | yes | `player` |
@@ -317,7 +317,7 @@ To hide a message from some players, set `excluded_recipients` to a list of play
 
 Block, item and entity interactions run on the client's budget. Cancelling a block or entity interaction skips its normal action. In a `"player_interact_entity"` handler, `entity_snapshot` reads the entity that was clicked.
 
-A client can send `"player_use_item"` for either hand, including after a block or entity interaction passes. It does not guarantee the player aimed at air. Check `hand`, `item` and `sneaking`. For a custom action set `handled` to true and optionally set `cooldown_ticks` (0 to 72000). This keeps the stack and uses its normal cooldown group. Cancellation takes priority and starts no cooldown. An empty hand, a spectator or a stack already on cooldown sends no event. The SDK's [item abilities](inventories.md#item-abilities) do these checks.
+A client can send `"player_use_item"` for either hand, including after a block or entity interaction passes. It does not guarantee the player aimed at air. Check `hand`, `item` and `sneaking`. For a custom action set `handled` to true, which keeps the stack. Set `cooldown_ticks` (0 to 72000), with or without `handled`, to start a cooldown for the stack's normal group. It starts with the use and replaces the item's own cooldown. Cancellation takes priority and starts no cooldown. An empty hand, a spectator or a stack already on cooldown sends no event. The SDK's [item abilities](inventories.md#item-abilities) do these checks.
 
 `"player_swing"` sees a client swing request before the server handles it. It reports the main hand, its item if held, and the server's sneak state. It can't be cancelled. `"player_slot_change"` can reject a different hotbar slot; the server resends the old slot and keeps any item use running. Slots are 0 to 8.
 
@@ -341,7 +341,7 @@ It fires after Curse of Vanishing items are gone and before anything drops. `dro
 | `"block_break"` | yes | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`? |
 | `"player_mined"` | no | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags`? |
 | `"block_place"` | yes | `player`, `pos`, `state`*, `against`, `hand`, `data`*? |
-| `"item_drop"` | yes | `player`, `item`*, `uuid`?, `nbt`*?, `spawns`*? |
+| `"item_drop"` | yes | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
 | `"item_pickup"` | yes | `player`, `entity`, `item` |
 | `"arrow_pickup"` | yes | `player`, `entity`, `item` |
 | `"orb_pickup"` | yes | `player`, `entity` |
@@ -375,7 +375,7 @@ It fires after Curse of Vanishing items are gone and before anything drops. `dro
 | `"stonecutter_select"` | yes | `player`, `info`, `recipe`* |
 | `"recipe_place"` | yes | `player`, `info`, `recipe`*, `all`* |
 | `"recipe_book_settings"` | no | `player`, `book`, `open`, `filtering` |
-| `"item_spill"` | yes | `player`, `item`*, `uuid`?, `nbt`*?, `spawns`*? |
+| `"item_spill"` | yes | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
 
 `"player_break_check"`, `"block_break"` and `"player_mined"` include `input_flags` when the client has reported its movement controls. They are the last ones it reported, read on the tick the block breaks (including secondary breaks): forward 1, backward 2, left 4, right 8, jump 16, sneak 32, sprint 64. Undefined higher bits are cleared.
 
@@ -685,7 +685,7 @@ Set `duration` after vanilla scaling, in positive ticks or `-1` for infinite. Fo
 | `"item_move"` | yes | `world`, `from`, `to`, `item`*, `pushes` |
 | `"hopper_transfer"` | no | `world`, `pos`, `from`, `to`, `pushes`, `blocked`* |
 | `"hopper_search"` | no | `world`, `pos`, `pushes`, `search`, `found`* |
-| `"hopper_pickup"` | yes | `world`, `pos`, `entity`, `item` |
+| `"hopper_pickup"` | yes | `world`, `pos`, `minecart`?, `entity`, `item` |
 | `"furnace_burn"` | yes | `world`, `pos`, `item`, `burn_time`*, `consume`* |
 | `"furnace_start"` | no | `world`, `pos`, `item`, `recipe`, `ticks`* |
 | `"furnace_smelt"` | yes | `world`, `pos`, `item`, `result`*, `recipe` |

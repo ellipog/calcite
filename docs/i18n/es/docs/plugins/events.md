@@ -260,8 +260,8 @@ Un tick dispara como mucho 16 eventos `"status_ping"` y 16 `"pre_auth"`, así qu
 | `"book_edit"` | sí | `player`, `slot`, `before`, `after`*, `signing` |
 | `"player_game_mode"` | sí | `player`, `from`, `to`, `cause`, `message`*? |
 | `"player_jump"` | sí | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
-| `"elytra_boost"` | sí | `player`, `item`, `hand`, `uuid`, `nbt`, `spends`* |
-| `"egg_throw"` | no | `player`, `uuid`, `nbt`, `hatches`*, `count`* |
+| `"elytra_boost"` | sí | `player`, `item`, `hand`, `uuid`, `entity_id`, `nbt`, `spends`* |
+| `"egg_throw"` | no | `player`, `uuid`, `entity_id`, `nbt`, `hatches`*, `count`* |
 | `"sign_open"` | sí | `player`, `pos`, `front`, `cause` |
 | `"sign_written"` | sí | `player`, `world`, `pos`, `front`, `lines` |
 | `"deep_sleep"` | sí | `player` |
@@ -317,7 +317,7 @@ Para ocultar un mensaje a algunos jugadores, pon en `excluded_recipients` una li
 
 Las interacciones con bloques, objetos y entidades usan el presupuesto del cliente. Al cancelar una interacción con un bloque o una entidad, se omite la acción habitual. En un manejador de `"player_interact_entity"`, `entity_snapshot` lee la entidad en la que se hizo clic.
 
-El cliente puede enviar `"player_use_item"` con cualquiera de las manos, incluso después de una interacción sin efecto con un bloque o una entidad. No significa que se apuntara al aire. Comprueba `hand`, `item` y `sneaking`. Para una acción propia, marca `handled` como true y, si quieres, ajusta `cooldown_ticks` (0 a 72000). Se conserva la pila y se usa su grupo de recarga normal. La cancelación tiene prioridad y no inicia la recarga. Con la mano vacía, en modo espectador o con una pila que ya está en recarga no hay evento. Las [habilidades de objetos](inventories.md#item-abilities) del SDK hacen estas comprobaciones.
+El cliente puede enviar `"player_use_item"` con cualquiera de las manos, incluso después de una interacción sin efecto con un bloque o una entidad. No significa que se apuntara al aire. Comprueba `hand`, `item` y `sneaking`. Para una acción propia, marca `handled` como true, con lo que se conserva la pila. Ajusta `cooldown_ticks` (0 a 72000), con o sin `handled`, para iniciar una recarga en el grupo normal de la pila. Empieza con el uso y reemplaza la recarga propia del objeto. La cancelación tiene prioridad y no inicia la recarga. Con la mano vacía, en modo espectador o con una pila que ya está en recarga no hay evento. Las [habilidades de objetos](inventories.md#item-abilities) del SDK hacen estas comprobaciones.
 
 `"player_swing"` observa la petición de un cliente de mover el brazo antes de que la procese el servidor. Informa de la mano principal, su objeto si lo hay y el estado de agacharse del servidor. No se puede cancelar. `"player_slot_change"` puede rechazar el cambio a otra ranura de la barra rápida: el servidor reenvía la anterior sin interrumpir el uso del objeto. Las ranuras van de 0 a 8.
 
@@ -341,7 +341,7 @@ Se dispara después de que desaparezcan los objetos con maldición de desaparici
 | `"block_break"` | sí | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`? |
 | `"player_mined"` | no | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags`? |
 | `"block_place"` | sí | `player`, `pos`, `state`*, `against`, `hand`, `data`*? |
-| `"item_drop"` | sí | `player`, `item`*, `uuid`?, `nbt`*?, `spawns`*? |
+| `"item_drop"` | sí | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
 | `"item_pickup"` | sí | `player`, `entity`, `item` |
 | `"arrow_pickup"` | sí | `player`, `entity`, `item` |
 | `"orb_pickup"` | sí | `player`, `entity` |
@@ -375,7 +375,7 @@ Se dispara después de que desaparezcan los objetos con maldición de desaparici
 | `"stonecutter_select"` | sí | `player`, `info`, `recipe`* |
 | `"recipe_place"` | sí | `player`, `info`, `recipe`*, `all`* |
 | `"recipe_book_settings"` | no | `player`, `book`, `open`, `filtering` |
-| `"item_spill"` | sí | `player`, `item`*, `uuid`?, `nbt`*?, `spawns`*? |
+| `"item_spill"` | sí | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
 
 `"player_break_check"`, `"block_break"` y `"player_mined"` incluyen `input_flags` cuando el cliente ha comunicado sus controles de movimiento. Son los últimos que comunicó, leídos en el tick en que se rompe el bloque (incluidas las roturas secundarias): adelante 1, atrás 2, izquierda 4, derecha 8, saltar 16, agacharse 32, esprintar 64. Los bits superiores no definidos se ponen a cero.
 
@@ -685,7 +685,7 @@ Establece `duration` tras el ajuste del juego en ticks positivos o `-1` para que
 | `"item_move"` | sí | `world`, `from`, `to`, `item`*, `pushes` |
 | `"hopper_transfer"` | no | `world`, `pos`, `from`, `to`, `pushes`, `blocked`* |
 | `"hopper_search"` | no | `world`, `pos`, `pushes`, `search`, `found`* |
-| `"hopper_pickup"` | sí | `world`, `pos`, `entity`, `item` |
+| `"hopper_pickup"` | sí | `world`, `pos`, `minecart`?, `entity`, `item` |
 | `"furnace_burn"` | sí | `world`, `pos`, `item`, `burn_time`*, `consume`* |
 | `"furnace_start"` | no | `world`, `pos`, `item`, `recipe`, `ticks`* |
 | `"furnace_smelt"` | sí | `world`, `pos`, `item`, `result`*, `recipe` |

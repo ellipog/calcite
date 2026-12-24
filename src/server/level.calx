@@ -16709,6 +16709,38 @@ impl Level {
         if self.columns.chunk_hoppers_pending.is_empty() {
             self.columns.chunk_hoppers_pending = Map<i64, Set<i64>>()
         }
+        self.block_ticks.shrink_idle()
+        self.fluid_ticks.shrink_idle()
+        if self.running.is_empty() {
+            self.running = List<ScheduledTick>()
+        }
+        if self.fluid_running.is_empty() {
+            self.fluid_running = List<ScheduledTick>()
+        }
+        if self.to_run.is_empty() {
+            self.to_run = Set<(i64, u32)>()
+        }
+        if self.update_stack.is_empty() {
+            self.update_stack = List<Update>()
+        }
+        if self.update_added.is_empty() {
+            self.update_added = List<Update>()
+        }
+        if self.asks.is_empty() {
+            self.asks = List<Ask>()
+        }
+        if self.light_held.is_empty() {
+            self.light_held = Deque<LightDone>()
+        }
+        if self.saving.is_empty() {
+            self.saving = Deque<(i64, Whole)>()
+        }
+        // Keep each shard at its index even when its save queue has drained.
+        for i in 0..self.saving_per_shard.len() {
+            if self.saving_per_shard[i].is_empty() {
+                self.saving_per_shard[i] = Deque<(i64, Whole)>()
+            }
+        }
         self.dm.shrink_idle()
         if let j = mut self.jobs {
             j.trim_idle()
@@ -31907,6 +31939,42 @@ impl Level {
 }
 
 @test
+fn idle_trim_keeps_pending_work_and_save_shards() {
+    var level = Level.new(0, 0)
+    let tick = ScheduledTick { kind: 7, x: 0, y: 64, z: 0, trigger: 1, priority: 0, sub: 0 }
+    level.running.push(tick)
+    level.fluid_running.push(tick)
+    level.to_run.insert((0, 7))
+    level.update_stack.reserve(32)
+    level.update_added.reserve(32)
+    level.asks.push(Ask.Spawn)
+    let chunk = Chunk.new(BlockStates.new([1], [1], 1), 0, 1, 0).into_shared()
+    let whole = Whole { chunk: chunk, rest: PackedRest.of(ChunkRest.empty(1)) }
+    level.saving_per_shard.push(Deque<(i64, Whole)>())
+    level.saving_per_shard.push(Deque<(i64, Whole)>())
+    for k in [3i64, 1i64] {
+        level.light_held.push_last(LightDone { covered: u64.wrap(k) })
+        level.saving.push_last((k, whole.copy()))
+        level.saving_per_shard[1].push_last((k, whole.copy()))
+    }
+    level.shrink_idle()
+    assert(level.running == [tick] and level.fluid_running == [tick] and level.to_run.contains((0, 7)))
+    assert(level.update_stack.capacity() == 0 and level.update_added.capacity() == 0)
+    assert(level.asks.pop()! == Ask.Spawn)
+    assert(level.saving_per_shard.len() == 2 and level.saving_per_shard[0].is_empty())
+    for k in [3i64, 1i64] {
+        assert(level.light_held.pop_first()!.covered == u64.wrap(k))
+        assert(level.saving.pop_first()!.0 == k and level.saving_per_shard[1].pop_first()!.0 == k)
+    }
+    level.running.clear()
+    level.fluid_running.clear()
+    level.shrink_idle()
+    assert(level.running.capacity() == 0 and level.fluid_running.capacity() == 0 and level.asks.capacity() == 0)
+    level.saving_per_shard[0].push_last((4, whole))
+    assert(level.saving_per_shard[0].pop_first()!.0 == 4 and level.saving_empty())
+}
+
+@test
 fn mining_xp_only_uses_the_committed_split() {
     var level = Level.new(0, 0)
     level.add_orb(1.5, 2.5, 3.5, 19, 1)
@@ -34131,41 +34199,28 @@ impl Level {
             }
         }
         self.read_references(x, z)
-        if not self.columns.rests.index.contains(k) {
-            return none
-        }
-        var any_override = false
-        for (id, _) in self.columns.rests.index[k].references {
-            if mobs.structures.contains(id) {
-                if cat < mobs.structures[id].overrides.len() and mobs.structures[id].overrides[cat] != none {
-                    any_override = true
-                    break
+        // Keep the matching references in order before start_in can change the level.
+        // Each structure needs one lookup here, even when it has no override for this category.
+        var refs = List<(String, List<i64>, bool, i32)>()
+        if let index = self.columns.rests.index.find(k) {
+            for (id, keys) in index.references {
+                let spawns = mobs.structures.find(id) else continue
+                if cat >= spawns.overrides.len() { continue }
+                let piece = match spawns.overrides[cat] {
+                    some((p, _)) => p,
+                    none => continue,
                 }
+                let by = if spawns.adapted { 12 } else { 0 }
+                refs.push((id.copy(), keys.copy(), piece, by))
             }
         }
-        if not any_override {
-            return none
-        }
-        var refs = List<(String, List<i64>)>()
-        for (id, keys) in self.columns.rests.index[k].references {
-            if mobs.structures.contains(id) {
-                if cat < mobs.structures[id].overrides.len() and mobs.structures[id].overrides[cat] != none {
-                    refs.push((id.copy(), keys.copy()))
-                }
-            }
-        }
-        for (id, keys) in refs {
-            let piece = match mobs.structures[id].overrides[cat] {
-                some((p, _)) => p,
-                none => continue,
-            }
-            let by = if mobs.structures[id].adapted { 12 } else { 0 }
+        for (id, keys, piece, by) in refs {
             var matched = false
             for key in keys {
                 if self.region == none and not self.read_cache_hit(key, READ_STARTS, true) {
                     self.read_cache_miss(key, READ_STARTS, true, true)
                 }
-                let (_, held) = self.start_in(key, id.copy())
+                let (_, held) = self.start_in(key, id)
                 if not matched {
                     if let s = held {
                         if let b = s.whole {
