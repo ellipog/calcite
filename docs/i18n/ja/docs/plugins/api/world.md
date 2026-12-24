@@ -685,7 +685,7 @@ int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* soun
 
 ## world_look
 
-ロード済みワールドの一部分を読み取ります。この呼び出しとそれ以前の呼び出しがしたことも含みます。`time` には、従っている時計があればその名前の `clock`、その時計のティック数 `time`（時計がなければ 0）、`game_time`、昼夜が動かない場合の `fixed`、空が明るくて眠れない場合の `bright` があります。`weather` には `raining`、`thundering` と、晴れ `clear`、雨 `rain`、雷 `thunder` が続く残りのティック数があります。`rules` にはサーバーのゲームルールがあり、オンとオフのものは byte です。`settings` には `seed`、`difficulty`、`hardcore`、`pvp`、`spawning`、`sea_level`、`logical_height`、`scale`、`ambient_light`、`sky_light`、`ceiling`、`flat` と、雨が降りうる場合に 1 になる `weather` があります。`border` には `buffer` を超えた 1 ブロックごとの `damage`、`warning_distance`、ティック単位の `warning_time` があります。`spawn` には `pos`、`yaw`、`pitch` があり、ワールドに設定されていなければ、生成器が置く Y である `height` だけがあります。`chunks` にはロード済みのチャンク `loaded` と、ロードしたままにするチャンク `forced` が `x & 0xFFFFFFFF | z << 32` の形で入ります。ほかの部分には `bad_argument` を返します。
+ロード済みワールドの一部分を読み取ります。この呼び出しとそれ以前の呼び出しがしたことも含みます。`time` には、従っている時計があればその名前の `clock`、その時計のティック数 `time`（時計がなければ 0）、`game_time`、昼夜が動かない場合の `fixed`、空が明るくて眠れない場合の `bright` があります。`weather` には `raining`、`thundering` と、晴れ `clear`、雨 `rain`、雷 `thunder` が続く残りのティック数があります。`rules` にはサーバーのゲームルールがあり、オンとオフのものは byte です。`settings` には `dimension_type`、`seed`、`difficulty`、`hardcore`、`pvp`、`spawning`、`sea_level`、`logical_height`、`scale`、`ambient_light`、`sky_light`、`ceiling`、`flat`、構造物が生成される場合に 1 になる `structures` と、雨が降りうる場合に 1 になる `weather` があります。`border` には `buffer` を超えた 1 ブロックごとの `damage`、`warning_distance`、ティック単位の `warning_time` があります。`spawn` には `pos`、`yaw`、`pitch` があり、ワールドに設定されていなければ、生成器が置く Y である `height` だけがあります。`chunks` にはロード済みのチャンク `loaded` と、ロードしたままにするチャンク `forced` が `x & 0xFFFFFFFF | z << 32` の形で入ります。ほかの部分には `bad_argument` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -782,3 +782,41 @@ int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, in
 | `layer` | [`enum:ChunkLayer`](types.md#chunklayer) | どれを読むか。 |
 
 結果: `bytes`. 最も低いものから順に、チャンクのセクション。それぞれ 1 バイトで始まり、1 ならセクション全体に 1 つの値が、0 なら各ブロックの値がインデックス `(y * 16 + z) * 16 + x` の順に続きます。ブロックはその状態、バイオームはレジストリ番号で、どちらもリトルエンディアンの `u32`、光のレベルは 1 バイトです。
+
+## world_open
+
+呼び出しの間にワールドを開きます。その名前のワールドがなければ作成します。開いたワールドは、その呼び出しの残りの間も使えます。以前に開いたことのあるワールドは、今回渡した設定に関係なく、作成時の設定のままです。その名前のワールドがすでに開いていれば `conflict`、作成も読み込みもできなければ `io_error` を返し、理由はログに残ります。ひとりでに変化するブロックのイベントのように、ワールドに関する別の処理の途中では `wrong_phase` を返します。ネイティブプラグイン、記録、再生では `unsupported` になります。その場合は `world_create` でワールドを開きます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 391 | 1.21 | server | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `name` | `str` | ワールドの ID。名前空間は問いません。 |
+| `settings` | `bytes` | NBT コンパウンド: 文字列 `dimension_type`、文字列 `generator`（ノイズ設定 ID または `minecraft:flat`）、long 型の `seed`、`server.properties` の `generator_settings` と同じ形でフラットワールドの設定を持つコンパウンド `flat`、省略できる byte 型の `structures`（0 なら構造物のないワールド）。`dimension_type`、`generator`、`seed`、`flat` の代わりに、文字列 `like` で読み込み済みのワールドを指定できます。 |
+
+結果: [`handle:world`](README.md#handles). ワールド。
+
+## world_close
+
+プラグインが開いたワールドを、呼び出しの間に閉じます。その後、ハンドルは無効になります。プレイヤーがいれば `conflict`、サーバー自身のワールドなら `denied`、保存できなければ `io_error` を返し、それ以外は `world_open` と同じです。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 392 | 1.21 | server | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `save` | `bool` | 変更された内容を保存するかどうか。保存しない場合、次に開いたときには最後に保存された状態になります。サーバーは数分ごとに自動でワールドを保存します。 |
+
+成功時は 0 を返します。

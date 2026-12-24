@@ -1,0 +1,404 @@
+/// Checks what a rescue journal with a storage provider's changes keeps, and that a crash as it's
+/// written again leaves one the next start reads (CAL-2829, D2650).
+///
+/// - `in_both_files`: a journal of the provider's own whose changes are all in two files, as a crash
+///   between a new file's start and the end of the one before leaves them, one of them a chunk's change
+///   that was saved whole at the same revision after.
+/// - `saver_in_both_files`: the same for the saver's journal, with the provider there and with it away,
+///   when its changes are kept for a later start.
+/// - `lets_go`: a flush the provider confirms lets go of what it covers, and a crash at each step of that
+///   loses nothing.
+/// - `keeps_what_is_held`: what the provider refuses stays, with all it builds on, and the rest goes once
+///   the journal is too big. It isn't written again before that.
+/// - `keeps_a_held_chunk`: so does a chunk held by its sections, one of whose changes was saved whole after.
+/// - `no_new_file`: a flush whose new file can't be made leaves everything, saves go on in the file there
+///   is, and a later flush lets go. The log says it once.
+/// - `file_stays`: the same for a file before it that can't be removed.
+/// - `after_a_failed_batch`: while a batch that failed may be on the disk, a flush leaves the file it's in.
+/// - `replaced_after_a_flush`: an instance that ends once the journal is empty is replaced, and saves go on.
+/// - `several_frames`: a journal written again is in frames of a bounded size.
+module test.provider_journal
+
+import server.i18n.{Locale}
+import server.log.{Entry}
+import std.bytes.{u32_le}
+import std.fs.{copy_dir_all, list, make_dir_all, read, remove_dir, remove_dir_all, temp_dir, write}
+import storage.rescue.{Journal, MAGIC, ProviderMutation, Recovery, journal_files, provider_record, read_provider_journal, recover_shared, shared_section_record, spatial_key}
+import storage.section_delta.{SectionEntry, SectionState}
+import storage.store.{JournalRevision, RecordKind, RecordStore}
+import test.storage_refused.{MemoryStores, Provider, World, at, holds_chunk, nbt_of, new_world, next_start, open_world, sections_with, setup_of}
+
+const WORLD_ID: str = "00112233445566778899aabbccddeeff"
+const MADE: str = "test:made"
+const PREFIX: str = "entities-provider-minecraft_overworld"
+// The most a frame of a journal written again holds, but for one record that's bigger.
+const FRAME_MOST: usize = 8388608
+
+fn check(holds: bool, what: String) {
+    if not holds { panic("provider_journal: {what}") }
+}
+
+// The files of the rescue folder of `case` with their bytes.
+fn rescue_files(case: String) -> Map<String, List<u8>> {
+    var out = Map<String, List<u8>>()
+    for name in list("{case}/rescue")! { out.insert(name.copy(), read("{case}/rescue/{name}")!) }
+    return out
+}
+
+// A copy of `case` with these files in its rescue folder.
+fn copied(case: String, name: String, files: Map<String, List<u8>>) -> String {
+    let to = "{case}-{name}"
+    make_dir_all("{to}/rescue")!
+    copy_dir_all("{case}/world", "{to}/world")!
+    for (file, bytes) in files { write("{to}/rescue/{file}", bytes.copy())! }
+    return to
+}
+
+fn save_chunk(chunks: mut RecordStore, x: i32, state: SectionState) {
+    var lines = List<Entry>()
+    check(chunks.write([(at(x), some(state.encode_snapshot()!))], 1, mut lines).all_written(), "the save of the chunk at {x} failed: {lines}")
+}
+
+fn in_both_files(dir: String) {
+    var w = open_world(dir, "both", by_section: true)
+    var chunks = w.stores.take(RecordKind.Chunk)!
+    save_chunk(mut chunks, 3, sections_with([(0, 1u8), (1, 1u8)]))
+    // The provider wants the chunk whole, so the journal has the change and then all of it.
+    w.provider.refuse(["changes 3"])
+    save_chunk(mut chunks, 3, sections_with([(0, 2u8), (1, 1u8)]))
+    w.provider.refuse([])
+    let last = sections_with([(0, 2u8), (1, 3u8)])
+    save_chunk(mut chunks, 3, last)
+    w.save(1, "first")
+    w.save(1, "second")
+    let once = rescue_files(w.case)
+    check(once.len() == 2, "the journal is in {once.len()} files, not one for each kind")
+    var twice = once.copy()
+    for (name, bytes) in once {
+        check(name.ends_with("-1.bin"), "the journal has a file {name}")
+        twice.insert("{name[..name.len() - 6]}-2.bin", bytes.copy())
+    }
+    check(chunks.close() == none and w.close() == none, "the store didn't close")
+    for (name, files) in [("one", once), ("two", twice)] {
+        for fresh in [true, false] {
+            let provider = if fresh { Provider.new() } else { w.provider.copy() }
+            start(w, "{name}-{fresh}", files, provider, [(1, "second")], by_section: true)
+            holds_chunk(provider, 3, last, "a start with the changes in {name} (fresh: {fresh})")
+        }
+    }
+}
+
+// The next start of the world with `files` for its rescue folder, after which `provider` must have the
+// entity chunk at each x of `want` with that name.
+fn start(w: World, name: String, files: Map<String, List<u8>>, provider: Provider, want: List<(i32, str)>, by_section: bool = false) {
+    var lines = List<Entry>()
+    match next_start(copied(w.case, name, files), w.id.world, provider, by_section, "05-00-00", mut lines) {
+        Recovery.Retry(why) => panic("provider_journal: the start {name}: {why} {lines}"),
+        Recovery.Refused(why) => panic("provider_journal: the start {name} was refused: {why} {lines}"),
+        _ => {},
+    }
+    for (x, held) in want { check(provider.has(RecordKind.Entities, x) == some(nbt_of(at(x), String(held))), "the start {name} doesn't have {held} at {x}") }
+}
+
+// The next start of a server whose saver has the changes, where the worlds `away` can't be opened.
+fn start_shared(case: String, provider: Provider, away: Set<String>, stamp: str, what: String) {
+    var lines = List<Entry>()
+    var stores = MemoryStores.new(provider, true, String(WORLD_ID))
+    match recover_shared("{case}/rescue", "{case}/world", String("world"), "2026-12-23_{stamp}", none, Locale.En, mut stores, mut lines, away) {
+        Recovery.Retry(why) => panic("provider_journal: {what}: {why} {lines}"),
+        Recovery.Refused(why) => panic("provider_journal: {what} was refused: {why} {lines}"),
+        _ => {},
+    }
+}
+
+fn saver_in_both_files(dir: String) {
+    let case = "{dir}/saver"
+    new_world(case)
+    var lines = List<Entry>()
+    var journal = Journal.open(setup_of(case, "journal", false), "{case}/world", mut lines)
+    let first = sections_with([(0, 1u8), (1, 1u8)])
+    let second = sections_with([(0, 2u8), (1, 1u8)])
+    let last = sections_with([(0, 2u8), (1, 3u8)])
+    var at_one = first.copy()
+    at_one.revision = 1
+    var at_two = second.copy()
+    at_two.revision = 2
+    let changes: List<SectionEntry> = [
+        SectionState().change(first, 1, true)!,
+        at_one.change(second, 2, false)!,
+        SectionState { revision: 1 }.change(second, 2, true)!,
+        at_two.change(last, 3, false)!,
+    ]
+    var tick = 0u64
+    for change in changes {
+        tick += 1
+        var orders = List<JournalRevision>()
+        journal.add_shared(tick, [], [shared_section_record(spatial_key("dimensions/test/made/region", at(3)), tick, String(WORLD_ID), change)!], mut lines, mut orders)
+    }
+    let before = rescue_files(case)
+    journal.base(mut lines, 1)
+    let after = rescue_files(case)
+    check(journal.active() and lines.is_empty() and before.len() == 1 and after.len() == 1, "the journal's base: {lines}")
+    journal.close()
+    var both = before.copy()
+    for (name, bytes) in after { both.insert(name.copy(), bytes.copy()) }
+    check(both.len() == 2, "the base wrote no new file")
+    for (name, files) in [("before", before), ("both", both), ("after", after)] {
+        let there = Provider.new()
+        start_shared(copied(case, "{name}-there", files), there, Set<String>(), "06-00-00", "a start with the saver's files {name}")
+        holds_chunk(there, 3, last, "a start with the saver's files {name}")
+        // The provider's plugin is gone at the first start and back at the next.
+        let late = Provider.new()
+        let twice = copied(case, "{name}-late", files)
+        var away = Set<String>()
+        away.insert(String(MADE))
+        start_shared(twice, late, away, "06-00-00", "a start with the saver's files {name} and no provider")
+        check(late.sections_of(3) == none, "a world that can't be opened was written to")
+        start_shared(twice, late, Set<String>(), "07-00-00", "the start after it, with the saver's files {name}")
+        holds_chunk(late, 3, last, "the start after one without the provider, with the saver's files {name}")
+    }
+}
+
+// `after`, and the files of `before` that went, as a crash before that leaves them.
+fn both_of(before: Map<String, List<u8>>, after: Map<String, List<u8>>) -> Map<String, List<u8>> {
+    var both = before.copy()
+    for (name, bytes) in after { both.insert(name.copy(), bytes.copy()) }
+    return both
+}
+
+fn lets_go(dir: String) {
+    var w = open_world(dir, "flush")
+    w.save(1, "first")
+    w.save(2, "beside")
+    let before = rescue_files(w.case)
+    check(w.source.snapshot(w.id)!.len() == 2, "the journal doesn't have both saves")
+    check(w.entities.sync() == none, "the flush failed")
+    let after = rescue_files(w.case)
+    check(w.source.snapshot(w.id)!.is_empty() and after.len() == 1, "the journal keeps what a flush made durable")
+    let flushed = w.provider.after_a_crash()
+    start(w, String("flush-both"), both_of(before, after), flushed, [(1, "first"), (2, "beside")])
+    start(w, String("flush-after"), after, flushed, [(1, "first"), (2, "beside")])
+    // Another with nothing saved since writes no file.
+    check(w.entities.sync() == none and rescue_files(w.case) == after, "a flush with nothing to let go of wrote a file")
+    // What's saved after it builds on what the journal let go of.
+    w.save(1, "second")
+    w.save(1, "third")
+    check(w.source.snapshot(w.id)!.len() == 2, "the journal doesn't have the saves after a flush")
+    let crashed = w.provider.after_a_crash()
+    check(crashed.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "first")), "the provider has what it never flushed")
+    start(w, String("flush-then-saves"), rescue_files(w.case), crashed, [(1, "third"), (2, "beside")])
+    // One refused leaves everything.
+    w.provider.refuse(["flush"])
+    check(w.entities.sync() != none and w.source.snapshot(w.id)!.len() == 2, "the journal let go of saves whose flush was refused")
+    w.provider.refuse([])
+    w.told(["refused", "taken"], "a flush after it")
+    check(w.source.snapshot(w.id)!.is_empty(), "the journal keeps what the store's own flush made durable")
+    check(w.close() == none, "the store didn't close")
+}
+
+fn keeps_what_is_held(dir: String) {
+    // Nothing is asked again by itself, as that flushes too.
+    var w = open_world(dir, "held", most: 6000, retry: 60000000000)
+    w.save(1, "first")
+    w.provider.refuse(["save 1"])
+    w.save(1, "second")
+    for i in 0i32..10 { w.save(2, "save {i}") }
+    check(w.entities.sync() == none, "the flush failed")
+    check(w.source.snapshot(w.id)!.len() == 12, "a journal that isn't too big was written again for a flush")
+    for i in 10i32..60 { w.save(2, "save {i}") }
+    let before = rescue_files(w.case)
+    check(numbers(w) == [1u64], "a provider's journal was written again though it would be as big")
+    check(w.source.snapshot(w.id)!.len() == 62, "the journal doesn't have every save")
+    check(w.entities.sync() == none, "the flush failed")
+    let after = rescue_files(w.case)
+    let kept = w.source.snapshot(w.id)!
+    check(after.len() == 1 and kept.len() == 2 and kept[0].pos == at(1) and kept[1].nbt == some(nbt_of(at(1), "second")), "the journal has {kept.len()} saves after a flush, not the two of the record that's held")
+    let crashed = w.provider.after_a_crash()
+    check(crashed.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "first")), "the provider has what it refused")
+    start(w, String("held-both"), both_of(before, after), w.provider.after_a_crash(), [(1, "second"), (2, "save 59")])
+    start(w, String("held-after"), after, crashed, [(1, "second"), (2, "save 59")])
+    w.save(2, "more")
+    check(w.entities.sync() == none and w.source.snapshot(w.id)!.len() == 3, "a small journal was written again for a flush")
+    w.provider.refuse([])
+    check(w.close() == none, "the store didn't close")
+    check(w.provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "second")) and w.source.snapshot(w.id)!.is_empty(), "the journal keeps what the provider took as the store closed")
+}
+
+// The numbers of the files of the world's journal.
+fn numbers(w: World) -> List<u64> { return journal_files("{w.case}/rescue", String(PREFIX)).map(|f| f.0) }
+
+fn keeps_a_held_chunk(dir: String) {
+    var w = open_world(dir, "chunk", by_section: true, most: 1500, retry: 60000000000)
+    var chunks = w.stores.take(RecordKind.Chunk)!
+    save_chunk(mut chunks, 3, sections_with([(0, 1u8), (1, 1u8)]))
+    w.provider.refuse(["changes 3"])
+    save_chunk(mut chunks, 3, sections_with([(0, 2u8), (1, 1u8)]))
+    w.provider.refuse(["save 3"])
+    let last = sections_with([(0, 2u8), (1, 3u8)])
+    save_chunk(mut chunks, 3, last)
+    for v in 1u8..10 { save_chunk(mut chunks, 4, sections_with([(0, v), (1, v)])) }
+    let before = rescue_files(w.case)
+    let all = w.source.snapshot(w.id)!.len()
+    check(chunks.sync() == none, "the flush failed")
+    let after = rescue_files(w.case)
+    let kept = w.source.snapshot(w.id)!
+    check(kept.len() < all and kept.len() >= 3 and not kept.any(|one| one.pos != at(3)), "the journal has {kept.len()} saves of {all} after a flush, not those of the chunk that's held")
+    for (name, files) in [("both", both_of(before, after)), ("after", after)] {
+        for fresh in [true, false] {
+            let provider = if fresh { Provider.new() } else { w.provider.after_a_crash() }
+            start(w, "chunk-{name}-{fresh}", files, provider, [], by_section: true)
+            holds_chunk(provider, 3, last, "a start with a held chunk in {name} (fresh: {fresh})")
+        }
+    }
+    w.provider.refuse([])
+    check(chunks.close() == none and w.close() == none, "the store didn't close")
+    holds_chunk(w.provider, 3, last, "a held chunk as the store closed")
+}
+
+fn no_new_file(dir: String, held: bool) {
+    var w = open_world(dir, "full-{held}", most: 6000, retry: 60000000000)
+    w.save(1, "first")
+    if held {
+        w.provider.refuse(["save 1"])
+        w.save(1, "second")
+    }
+    for i in 0i32..60 { w.save(2, "save {i}") }
+    let all = w.source.snapshot(w.id)!.len()
+    // A folder in its place, till the last flush.
+    let place = "{w.case}/rescue/{PREFIX}-2.bin.tmp"
+    make_dir_all(place)!
+    let want: List<str> = if held { ["refused", "stays"] } else { ["stays"] }
+    for i in 1usize..4 {
+        check(w.entities.sync() == none, "the flush failed as the journal couldn't start a new file")
+        w.told(want, "a flush with no new file")
+        w.save(2, "more {i}")
+        check(w.source.snapshot(w.id)!.len() == all + i and numbers(w) == [1u64], "a journal without a new file has {w.source.snapshot(w.id)!.len()} saves, not {all + i}")
+    }
+    start(w, "full-{held}-crash", rescue_files_but(w.case, "{PREFIX}-2.bin.tmp"), w.provider.after_a_crash(), [(1, if held { "second" } else { "first" }), (2, "more 3")])
+    remove_dir(place)!
+    check(w.entities.sync() == none, "the flush failed")
+    let left: usize = if held { 2 } else { 0 }
+    check(w.source.snapshot(w.id)!.len() == left and numbers(w) == [2u64], "once there's room the journal has {w.source.snapshot(w.id)!.len()} saves after a flush, not {left}")
+    w.provider.refuse([])
+    check(w.close() == none, "the store didn't close")
+}
+
+fn file_stays(dir: String) {
+    var w = open_world(dir, "stays", retry: 60000000000)
+    w.save(1, "first")
+    // A folder with the name of a file before the first, which can't be removed as one.
+    let old = "{w.case}/rescue/{PREFIX}-0.bin"
+    make_dir_all(old)!
+    for i in 0usize..3 {
+        check(w.entities.sync() == none, "the flush failed as an old file stayed")
+        w.told(["stays"], "a flush with an old file that stays")
+        check(w.source.snapshot(w.id)!.len() == i and numbers(w) == [0u64, 1, 2], "a journal beside an old file that stays has {w.source.snapshot(w.id)!.len()} saves, in the files {numbers(w)}")
+        w.save(1, "save {i}")
+    }
+    start(w, String("stays-crash"), rescue_files_but(w.case, "{PREFIX}-0.bin"), w.provider.after_a_crash(), [(1, "save 2")])
+    remove_dir(old)!
+    check(w.entities.sync() == none and w.source.snapshot(w.id)!.is_empty() and numbers(w) == [3u64], "the journal keeps {numbers(w)} once the old file can be removed")
+    check(w.close() == none, "the store didn't close")
+}
+
+// The files of the rescue folder of `case` with their bytes, without the folder `but`.
+fn rescue_files_but(case: String, but: String) -> Map<String, List<u8>> {
+    var out = Map<String, List<u8>>()
+    for name in list("{case}/rescue")! {
+        if name != but { out.insert(name.copy(), read("{case}/rescue/{name}")!) }
+    }
+    return out
+}
+
+fn after_a_failed_batch(dir: String) {
+    var w = open_world(dir, "failed", retry: 60000000000)
+    w.save(1, "first")
+    w.journal!.fail_next_sync()
+    w.save(1, "second")
+    check(w.entities.sync() == none, "the flush failed")
+    check(numbers(w) == [1u64] and w.source.snapshot(w.id)!.len() == 1, "a flush let go of a file with a batch that failed at its end: the journal is in {numbers(w)}")
+    start(w, String("failed-crash"), rescue_files(w.case), w.provider.after_a_crash(), [(1, "second")])
+    w.save(2, "beside")
+    check(w.entities.sync() == none and w.source.snapshot(w.id)!.is_empty() and numbers(w) == [2u64], "the journal keeps {numbers(w)} once the batch is written over")
+    w.save(1, "third")
+    check(w.close() == none, "the store didn't close")
+    check(w.provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "third")), "the provider doesn't have the save after the one whose batch failed")
+}
+
+fn replaced_after_a_flush(dir: String) {
+    var w = open_world(dir, "replaced", retry: 60000000000)
+    w.save(1, "first")
+    w.save(2, "beside")
+    check(w.entities.sync() == none and w.source.snapshot(w.id)!.is_empty(), "the journal keeps what a flush made durable")
+    w.save(1, "second")
+    w.provider.fault("save 2")
+    _ = w.save_failed(2, "third")
+    w.save(2, "fourth")
+    for (x, name) in [(1, "second"), (2, "fourth")] {
+        check(w.provider.has(RecordKind.Entities, x) == some(nbt_of(at(x), String(name))), "the instance after one that ended doesn't have {name} at {x}")
+    }
+    check(w.entities.sync() == none and w.source.snapshot(w.id)!.is_empty(), "the journal keeps what a new instance's flush made durable")
+    check(w.close() == none, "the store didn't close")
+}
+
+fn several_frames(dir: String) {
+    let case = "{dir}/frames"
+    new_world(case)
+    var setup = setup_of(case, "entities-provider-big", true)
+    setup.max_bytes = 1
+    var lines = List<Entry>()
+    var journal = Journal.open(setup, "{case}/world", mut lines)
+    let sizes: List<usize> = [3000000, 3000000, 3000000, 3000000, 3000000, 9000000, 1000, 1000, 50000]
+    var held = List<String>()
+    var wrote = Map<String, List<u8>>()
+    for i in 0..sizes.len() {
+        let key = spatial_key("dimensions/minecraft/overworld/entities", at(i32.wrap(i)))
+        let payload: List<u8> = [u8.wrap(i) + 1; sizes[i]]
+        let record = provider_record(key, 1, ProviderMutation { base: none, next: [u8.wrap(i) + 1; 16], payload: payload })!
+        journal.add(1, [(key.copy(), 1u64, record.payload.copy())], mut lines, [true])
+        if i + 1 < sizes.len() {
+            held.push(key.copy())
+            wrote.insert(key.copy(), record.payload)
+        }
+    }
+    journal.since_base(1)
+    journal.prune(1, mut lines, held)
+    check(journal.active() and lines.is_empty(), "the journal wasn't written again: {lines}")
+    let files = journal_files("{case}/rescue", "entities-provider-big")
+    check(files.len() == 1, "the journal is in {files.len()} files")
+    let bytes = read(files[0].1.copy())!
+    let parsed = read_provider_journal(bytes)
+    check(parsed.problem == none and parsed.torn == 0, "the journal doesn't read: {parsed.problem}, {parsed.torn} bytes too many")
+    // Past the start and the header's frame, each frame's length and how many records it has.
+    var place = MAGIC.len()
+    place += 8 + usize(u32_le(bytes, place))
+    var frames = List<usize>()
+    for batch in parsed.batches {
+        let size = usize(u32_le(bytes, place))
+        check(batch.records.len() == 1 or size <= FRAME_MOST + 1000, "a frame of {batch.records.len()} records has {size} bytes")
+        place += 8 + size
+        frames.push(batch.records.len())
+        for r in batch.records {
+            check(wrote.remove(r.key) == some(r.payload.copy()), "{r.key} isn't what was written")
+        }
+    }
+    check(place == bytes.len() and wrote.is_empty() and frames == [2, 2, 1, 1, 2], "the records are in frames of {frames}, without {wrote.len()} of them")
+    journal.close()
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    in_both_files(dir)
+    saver_in_both_files(dir)
+    lets_go(dir)
+    keeps_what_is_held(dir)
+    keeps_a_held_chunk(dir)
+    no_new_file(dir, false)
+    no_new_file(dir, true)
+    file_stays(dir)
+    after_a_failed_batch(dir)
+    replaced_after_a_flush(dir)
+    several_frames(dir)
+    remove_dir_all(dir)!
+    println("ok")
+}

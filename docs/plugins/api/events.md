@@ -159,6 +159,11 @@ A player is respawning.
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `world` | [`handle:world`](README.md#handles) | yes | The world they respawn in. |
 | `at` | `vec3` | yes | Where they respawn. |
+| `yaw` | `f32` | yes | Which way they'll face. Since 1.21. |
+| `pitch` | `f32` | yes | How far up or down. Since 1.21. |
+| `kind` | `str` | no | What they respawn at: `bed`, `anchor`, `forced` for a place a command or a plugin gave them, or `world`. Since 1.21. |
+| `missing` | `bool` | no | Whether their bed or anchor is gone. Since 1.21. |
+| `ends` | `bool` | no | Whether they come from the End's credits, and not from their death. Since 1.21. |
 
 ## player_chat
 
@@ -2344,6 +2349,34 @@ Water or lava that isn't fed any more is about to sink or dry up. Cancelling kee
 | `cause` | `i32` | no | What changes it, a `CAUSE_` value. |
 | `source` | `str` | no | The type of the entity behind it, or empty for none. |
 | `actor` | `nbt` | no | Whoever is behind it, as a compound with the `uuid` as four ints. Optional. |
+
+## world_load
+
+A world was opened while the server runs. It fires once the call that opened it is over, also for the plugin that did.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 170 | 1.21 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `name` | `str` | no | Its ID. |
+| `plugin` | `str` | no | The ID of the plugin that opened it. |
+
+## world_unload
+
+A world was closed while the server runs, and is gone. It fires once the call that closed it is over, also for the plugin that did.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 171 | 1.21 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The handle it had. |
+| `name` | `str` | no | Its ID. |
+| `plugin` | `str` | no | The ID of the plugin that closed it. |
 
 ## lectern_take
 
