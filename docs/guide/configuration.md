@@ -240,6 +240,8 @@ For development, add only IDs whose source you trust to `trusted-source-plugins`
 
 Neither `--dev` nor `compile-source-plugins` grants trust. Calcite checks trust for folders, bundled source and cached builds, and verifies cached libraries against the build record. Keep `plugins/` and `cache/plugins/` under server control. A plugin that crashes the server stays quarantined until `quarantine release <id>`.
 
+The first time Calcite runs a plugin on WebAssembly it compiles it, which can take seconds for a big one. It keeps the result in `cache/plugins/modules/`, so later starts and hot restarts don't wait for that again. These files are machine code that the server runs, so only the server's own user can open them. Calcite throws away one that's damaged, that another user could have changed, or that another version of Wasmtime made, and compiles the plugin again. A plugin's files go at the first start without it. You can delete the folder at any time.
+
 [Cameras and borders](../plugins/virtual-objects.md#camera-and-border) are per player. [Sounds and particles](../plugins/worlds-and-blocks.md) can target one player or nearby players.
 
 ### Plugin resource packs

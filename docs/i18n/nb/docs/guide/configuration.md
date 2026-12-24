@@ -240,6 +240,8 @@ Under utvikling legger du bare til ID-er med kildekode du stoler på, i `trusted
 
 Verken `--dev` eller `compile-source-plugins` gjør en plugin klarert. Calcite sjekker klareringen for mapper, kildekode i pakker og mellomlagrede bygg, og kontrollerer mellomlagrede biblioteker mot byggeregisteret. Sørg for at `plugins/` og `cache/plugins/` er under serverens kontroll. En plugin som krasjer serveren, blir værende i karantene til du kjører `quarantine release <id>`.
 
+Første gang Calcite kjører en plugin på WebAssembly, kompileres den, og det kan ta flere sekunder for en stor plugin. Resultatet beholdes i `cache/plugins/modules/`, så senere oppstarter og hot restarts slipper å vente på det igjen. Filene er maskinkode som serveren kjører, så bare serverens egen bruker kan åpne dem. Calcite kaster en fil som er skadet, som en annen bruker kan ha endret, eller som en annen versjon av Wasmtime har laget, og kompilerer pluginen på nytt. Filene til en plugin forsvinner ved første oppstart uten den. Du kan slette mappen når som helst.
+
 [Kameraer og grenser](../plugins/virtual-objects.md#camera-and-border) gjelder per spiller. [Lyder og partikler](../plugins/worlds-and-blocks.md) kan sendes til én spiller eller til spillere i nærheten.
 
 ### Resource packs for plugins {#plugin-resource-packs}
