@@ -856,55 +856,95 @@ int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks
 
 成功時は 0 を返します。
 
+## loot_look
+
+ルートテーブルから出るものを、どこにも入れずに、プラグイン自身の乱数で引きます。ないテーブルには `not_found` を返します。調べられるのは WebAssembly プラグインだけで、ネイティブプラグインは `unsupported` を受け取ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 395 | 1.21 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_loot_look(uint64_t ctx, uint64_t world, const uint8_t* roll_ptr, size_t roll_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 引くワールド。 |
+| `roll` | `bytes` | `table` の ID と、引く場所の double 3つ `pos` を持つ NBT compound。`pos` がなければテーブルの `type` だけを返します。`random` は使う乱数の状態で long、`luck` は float、`this` はルートの持ち主のエンティティのハンドル、`killer` はそれを倒したプレイヤーのハンドル。`filled` を渡すとコンテナのスロットに振り分けます。スロットごとに1バイトで、何か入っていれば 1 です。 |
+
+結果: `bytes`. NBT compound。テーブルの `type`、スタックの `items`、`filled` を渡した場合にそれぞれが入るスロットの `slots`、入りきらなければ 1 の `over`、乱数のその後の状態 `random`。
+
+## template_read
+
+構造物テンプレートをファイルにあるとおりに読みます。データパックのもの、またはワールドの `generated` フォルダーのものです。ないものには `not_found` を返します。調べられるのは WebAssembly プラグインだけで、ネイティブプラグインは `unsupported` を受け取ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 396 | 1.21 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_template_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `name` | `str` | テンプレートの ID。`minecraft:igloo/top` など。 |
+
+結果: `bytes`. テンプレート。NBT compound です。
+
+## template_look
+
+構造物テンプレートがある場所に置くはずのものを、置かずに調べます。ロードされていないチャンクは空気とみなします。意味をなさないテンプレートには `bad_argument` を返します。調べられるのは WebAssembly プラグインだけで、ネイティブプラグインは `unsupported` を受け取ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 397 | 1.21 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_template_look(uint64_t ctx, uint64_t world, const uint8_t* template_ptr, size_t template_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `template` | `bytes` | テンプレートとその置き方の NBT compound。`size` は X、Y、Z 方向のブロック数で、それぞれ最大 96。`states` は X、次に Z、次に Y の順に並べた各ブロックの状態で、ブロックをそのままにする場所は -1。`data` はブロックエンティティの一覧で、それぞれ `states` の中での位置 `at` と `data` を持ちます。`entities` はエンティティの一覧で、それぞれ double 3つの `pos`、整数3つの `block`、`data` を持ちます。`pos` は最初の角の位置、`rotation` は `none`、`clockwise_90`、`180`、`counterclockwise_90`、`mirror` は `none`、`left_right`、`front_back` のどれか。`integrity` は残すブロックの割合で 0 から 1、long の `seed` で選びます。`with_entities` を 0 にするとエンティティを除きます。 |
+
+結果: `bytes`. NBT compound。置かれるなら 1 の `placed`、占める範囲の `from` と `size`、範囲の各ブロックがどうなるかを同じ順に並べ、変わらない場所を -1 とした `states`、一緒に変わる周りのブロックの X、Y、Z、状態を並べた `beside`、`pos` と `data` を持つブロックエンティティの一覧 `data`、`Pos` を含むエンティティのデータ `entities`、選ぶのに使った乱数のその後の状態 `random`。
+
 ## map_look
 
-サーバーが持っている地図。サーバーの起動後にまだ誰も開いていない地図も含みます。その地図がなければ `not_found`。
+地図の一部を読みます。`view` には中心の `x` と `z`、0 から 4 の `scale`、どのワールドのものかを示す ID `dimension`、プレイヤーを、また遠くのプレイヤーも示すかどうかの `tracking` と `unlimited`、`locked`、描いているプラグインがあればその ID `drawn` があります。`picture` には 128×128 ピクセルを1行ずつ1バイトで並べた `colors` と、載っているものの `icons` があり、それぞれ `minecraft:map_decoration_type` の ID `type`、-128 から 127 の `x` と `y`、0 から 15 の `rotation`、あれば `name` を持ちます。ない地図には `not_found` を返します。調べられるのは WebAssembly プラグインだけで、ネイティブプラグインは `unsupported` を受け取ります。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 450 | 1.21 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 398 | 1.21 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
-int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, uint32_t drawn, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `map` | `i32` | 地図の番号。アイテムが持っているもの。 |
-| `drawn` | `bool` | 描かれている内容も返すかどうか。 |
+| `map` | `i32` | 地図の番号。アイテムが `minecraft:map_id` に持つものです。 |
+| `part` | `str` | どの部分か。 |
 
-結果: `bytes`. `dimension`、`center_x`、`center_z`、`scale`、`tracking`、`unlimited`、`locked` を持つ NBT コンパウンド。このプラグインが今作成または読み込ませたばかりなら `fresh` もあります。`drawn` のときは `colors`（1 ピクセル 1 バイト、行ごと）と `marks`（地図上の印）も含みます。
+結果: `bytes`. その部分。NBT compound です。
 
-## map_act
+## map_change
 
-地図にすぐに何かをします: `make`、`set`、`paint`、`leave`、`show`。それぞれに必要なものはワールドとブロックのガイドにあります。その地図がなければ `not_found`。
+地図を作るか、変更します。すぐに反映されます。ない地図には `not_found` を返します。使えるのは WebAssembly プラグインだけで、ネイティブプラグインは `unsupported` を受け取ります。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 451 | 1.21 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 399 | 1.21 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
-int32_t calcite_v1_map_act(uint64_t ctx, int32_t map, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_len, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `map` | `i32` | 地図の番号。`make` で作るときは 0。 |
-| `act` | `str` | 何をするか。 |
-| `with` | `bytes` | その操作に必要なもの。NBT コンパウンド。 |
+| `act` | `bytes` | `act` で何をするかを示す NBT compound。`make` はハンドル `world` のワールドの、`x`、`z` を中心とする地図を、`map_look` と同じ `scale`、`tracking`、`unlimited` で作ります。`set` は `x`、`z`、`scale`、`world`、`tracking`、`unlimited`、`locked` のうちあるものを `map` に設定します。`draw` はプラグイン自身が `map` を描くかどうかを `drawn` で示します。そのような地図をサーバーは誰にも送りません。`map_wanted` がプラグインに求め、プラグインは `entity_act` の `show_map` で見せます。 |
 
-結果: `bytes`. 結果の NBT コンパウンド、または空。
-
-## map_asked
-
-前回の呼び出し以降、このプラグインが描く地図を持っていたか、地図の入った額縁の近くにいたプレイヤー。地図を持っているプレイヤーは 1 ティックに 1 回、地図の入った額縁の近くにいるプレイヤーは 10 ティックごとに入ります。
-
-| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
-| --- | --- | --- | --- | --- | --- |
-| 452 | 1.21 | server | なし | `core` | プロトコルバージョンに非依存 |
-
-```c
-int32_t calcite_v1_map_asked(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
-```
-
-結果: `bytes`. 地図ごとのコンパウンドの NBT リスト: 番号の `map`、プレイヤーのハンドルの `players`、プレイヤーごとに 1 バイトの `due`。プラグインが上に重ねて描く地図では、変わったときに `colors` と `marks` も入ります。バイトは、地図を手にしたばかりのプレイヤーでは 2、サーバーが送るものを探すはずだったとき (5 回に 1 回と、ワールドが地図に描いたとき) は 1、それ以外は 0 です。
+結果: `bytes`. `map` の番号を持つ NBT compound。

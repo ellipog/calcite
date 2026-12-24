@@ -372,32 +372,15 @@ fn list(ctx: RegionCtx) ! AbiError {
 | [`block_drops(world, pos, state, how)`](api/block.md#block_drops) | 方块被破坏时会掉落什么，但不破坏它。 |
 | [`block_act(world, pos, act)`](api/block.md#block_act) | 像游戏那样对方块做某件事，在发起调用的步骤结束时执行，与该调用设置的方块按顺序进行。 |
 | [`feature_look(world, pos, feature)`](api/world.md#feature_look) | 某个 feature（例如一棵树）在某处会放置什么，但不实际放置。 |
+| [`loot_look(world, roll)`](api/world.md#loot_look) | 用插件自己的随机数从某个战利品表抽取出的内容，但不放到任何地方。 |
+| [`template_read(name)`](api/world.md#template_read) | 按文件中的样子读取一个结构模板：来自数据包，或来自世界的 `generated` 文件夹。 |
+| [`template_look(world, template)`](api/world.md#template_look) | 某个结构模板在某处会放置什么，但不实际放置。 |
+| [`map_look(map, part)`](api/world.md#map_look) | 读取一张地图的一部分。 |
+| [`map_change(act)`](api/world.md#map_change) | 立即创建或更改一张地图。 |
 | [`chunk_look(world, chunk_x, chunk_z, part)`](api/world.md#chunk_look) | 在不加载区块的情况下读取它当前状况的一部分。 |
 | [`chunk_layer(world, chunk_x, chunk_z, layer)`](api/world.md#chunk_layer) | 一次调用返回整个已加载区块的方块、生物群系或光照。 |
 | [`world_look(world, part)`](api/world.md#world_look) | 读取已加载世界的一个部分，并计入本次调用和之前的调用对它所做的更改。 |
 | [`world_change(world, act)`](api/world.md#world_change) | 在调用成功后的刻屏障更改已加载世界的某个方面。 |
-
-## 地图 {#maps}
-
-从 API 1.21 起，服务器作用域的插件可以创建地图、修改服务器保存的地图信息，并自行绘制地图。
-
-| 调用 | 作用 |
-| --- | --- |
-| [`map_look(map, drawn)`](api/world.md#map_look) | 服务器保存的地图信息；使用 `drawn` 时还包括像素和标记。尚未有人打开过的地图也会被读取。 |
-| [`map_act(map, act, with)`](api/world.md#map_act) | 立即执行下面的一种操作。 |
-| [`map_asked()`](api/world.md#map_asked) | 自插件上次询问以来，哪些玩家持有插件绘制的地图，以及轮到谁查看新内容。 |
-
-`map_act` 可以执行的操作，以及各自接受的 NBT 复合标签：
-
-| 操作 | 接受 |
-| --- | --- |
-| `make` | `set` 接受的任意字段。返回 `map`，即新地图的编号。 |
-| `set` | `dimension`、`center_x`、`center_z`、0 到 4 的 `scale`、`tracking`、`unlimited`、`locked`，以及 16384 字节的 `colors`。未给出的保持不变。 |
-| `paint` | `over`，为 1 时在服务器绘制的内容之上绘制。此后服务器自己不再向任何人发送这张地图。 |
-| `leave` | 无。服务器重新按原样显示地图；插件不在时也会如此。 |
-| `show` | `player`，即玩家句柄，以及包含 `x`、`y`、`width`、`height` 和 `colors` 的 `patch`，或包含 `type`、`x`、`y`、`rotation` 和可选 `name` 的列表 `marks`，或两者都有。 |
-
-绘制地图的插件每刻调用一次 `map_asked`，为轮到的玩家和此后地图有变化的玩家绘制，并向每位玩家显示对其而言新的内容。地图属于最后请求 `paint` 的插件。`"map_ready"` 会在任何人收到新地图之前发出通知。
 
 ## 镜像和旋转选区 {#mirror-and-rotate-a-selection}
 

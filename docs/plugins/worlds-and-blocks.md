@@ -372,32 +372,15 @@ Since API 1.21. Each call's reference has what it takes, what it gives and what 
 | [`block_drops(world, pos, state, how)`](api/block.md#block_drops) | What a block would drop if it were broken, without breaking it. |
 | [`block_act(world, pos, act)`](api/block.md#block_act) | Does something to a block as the game does it, when the step that made the call ends, in turn with the blocks the call sets. |
 | [`feature_look(world, pos, feature)`](api/world.md#feature_look) | What a feature, as a tree, would set at a place, without setting it. |
+| [`loot_look(world, roll)`](api/world.md#loot_look) | What a loot table gives, rolled from a random of the plugin's, without putting it anywhere. |
+| [`template_read(name)`](api/world.md#template_read) | Reads a structure template as its file has it: one of the data packs or of the world's `generated` folder. |
+| [`template_look(world, template)`](api/world.md#template_look) | What a structure template would set at a place, without setting it. |
+| [`map_look(map, part)`](api/world.md#map_look) | Reads one part of a map. |
+| [`map_change(act)`](api/world.md#map_change) | Makes a map or changes one, at once. |
 | [`chunk_look(world, chunk_x, chunk_z, part)`](api/world.md#chunk_look) | Reads one part of what a chunk is like as it stands, without loading it. |
 | [`chunk_layer(world, chunk_x, chunk_z, layer)`](api/world.md#chunk_layer) | The blocks, the biomes or the light of a whole loaded chunk in one call. |
 | [`world_look(world, part)`](api/world.md#world_look) | Reads one part of a loaded world, with what this call and those before it did to it counted in. |
 | [`world_change(world, act)`](api/world.md#world_change) | Changes something about a loaded world at the tick barrier after a successful call. |
-
-## Maps
-
-Since API 1.21, a plugin in the server scope can make maps, change what the server knows of them and paint them itself.
-
-| Call | Does |
-| --- | --- |
-| [`map_look(map, drawn)`](api/world.md#map_look) | What the server has of a map, and with `drawn` its pixels and marks. It reads a map nobody has opened yet. |
-| [`map_act(map, act, with)`](api/world.md#map_act) | Does one of the acts below at once. |
-| [`map_asked()`](api/world.md#map_asked) | Which players have had the maps the plugin paints since it last asked, and who's due to see something. |
-
-What `map_act` can do, and the NBT compound each takes:
-
-| Act | Takes |
-| --- | --- |
-| `make` | Any of what `set` takes. It gives `map`, the new map's number. |
-| `set` | `dimension`, `center_x`, `center_z`, `scale` from 0 to 4, `tracking`, `unlimited`, `locked`, and `colors`, 16384 bytes. What's left out stays. |
-| `paint` | `over`, 1 to paint over what the server draws. The server then sends the map to nobody itself. |
-| `leave` | Nothing. The server shows the map as it is again, as it also does once the plugin is gone. |
-| `show` | `player`, the player's handle, and `patch` with `x`, `y`, `width`, `height` and `colors`, or `marks`, a list with `type`, `x`, `y`, `rotation` and maybe `name`, or both. |
-
-A plugin that paints a map calls `map_asked` once a tick, draws for the players who are due or whose map has changed since, and shows each what's new to them. A map belongs to the plugin that asked to `paint` it last. `"map_ready"` tells of each new map before anybody is sent it.
 
 ## Mirror and rotate a selection
 

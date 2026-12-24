@@ -1,0 +1,190 @@
+module jrt.block_acts
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_data.{new_data, state_of}
+import jrt.block_events.{SIDES, actor, block_in}
+import jrt.classes.{BELL_RESONATE_EVENT, BLOCK_COOK_EVENT, BLOCK_DESTROY_EVENT, BLOCK_FACE, BREWING_START_EVENT, CAMPFIRE_START_EVENT, CRAFTER_CRAFT_EVENT, INSTRUMENT, NOTE_PLAY_EVENT, PAPER_BELL_RING_EVENT}
+import jrt.block_looks.{new_note}
+import jrt.enums_bukkit.{constant_name, find_constant, known}
+import jrt.entity_host.{spawn}
+import jrt.events.{new_event}
+import jrt.happenings.{Happening, Reply}
+import jrt.outside.{Place}
+import jrt.player_events.{tell}
+import jrt.players.{entity_ref}
+import jrt.recipes.{get_cooking_time}
+import jrt.vm.{Vm}
+import jrt.work_events.{item_in, recipe_in, say_flag, say_int, say_item}
+import std.nbt.{Tag}
+
+// What crafters, campfires, brewing stands, note blocks and bells do, and blocks that break without anybody
+// mining them.
+
+// Crafters and what cooks.
+
+//@on crafter_craft org/bukkit/event/block/CrafterCraftEvent
+pub fn crafts(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let block = block_in(mut vm, e, "pos") else return
+    let event = new_event(mut vm, CRAFTER_CRAFT_EVENT, block)
+    let result = item_in(mut vm, e, "result")
+    vm.put_r(event, 2, result)
+    let recipe = recipe_in(mut vm, e)
+    vm.put_r(event, 3, recipe)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    let now = vm.peek_r(event, 2)
+    say_item(mut vm, e, mut reply, "result", now)
+}
+
+//@on block_cook org/bukkit/event/block/BlockCookEvent org/bukkit/event/block/CampfireStartEvent org/bukkit/event/block/BrewingStartEvent
+pub fn cooks(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let what = e.text("what") ?? ""
+    let block = block_in(mut vm, e, "pos") else return
+    let item = item_in(mut vm, e, "item")
+    if what == "campfire" {
+        let event = new_event(mut vm, BLOCK_COOK_EVENT, block)
+        vm.put_r(event, 2, item)
+        let result = item_in(mut vm, e, "result")
+        vm.put_r(event, 3, result)
+        let recipe = recipe_in(mut vm, e)
+        vm.put_r(event, 4, recipe)
+        if tell(mut vm, event) {
+            reply.cancel()
+            return
+        }
+        let now = vm.peek_r(event, 3)
+        say_item(mut vm, e, mut reply, "result", now)
+        return
+    }
+    let brews = what == "brewing_start"
+    let event = new_event(mut vm, if brews { BREWING_START_EVENT } else { CAMPFIRE_START_EVENT }, block)
+    vm.put_r(event, 2, item)
+    vm.put_i(event, 2, e.int("ticks") ?? 0)
+    if brews {
+        vm.put_i(event, 3, e.int("total") ?? 0)
+    } else {
+        let recipe = recipe_in(mut vm, e)
+        vm.put_r(event, 3, recipe)
+    }
+    _ = tell(mut vm, event)
+    say_int(vm, e, mut reply, "ticks", event, 2)
+    if brews { say_int(vm, e, mut reply, "total", event, 3) }
+}
+
+//@ org/bukkit/event/block/CampfireStartEvent.<init>(Lorg/bukkit/block/Block;Lorg/bukkit/inventory/ItemStack;Lorg/bukkit/inventory/CampfireRecipe;)V
+pub fn init_campfire_start(vm: mut Vm, this: Ref, block: Ref, item: Ref, recipe: Ref) ! Thrown {
+    try vm.set_r(this, 1, block)
+    vm.put_r(this, 2, item)
+    vm.put_r(this, 3, recipe)
+    let ticks = try get_cooking_time(vm, recipe)
+    vm.put_i(this, 2, ticks)
+}
+
+/// How long the whole takes stays what it is in the game, whatever this one does.
+//@ org/bukkit/event/block/BrewingStartEvent.<init>(Lorg/bukkit/block/Block;Lorg/bukkit/inventory/ItemStack;I)V
+pub fn init_brewing_start(vm: mut Vm, this: Ref, block: Ref, item: Ref, ticks: i32) ! Thrown {
+    try vm.set_r(this, 1, block)
+    vm.put_r(this, 2, item)
+    vm.put_i(this, 2, ticks)
+    vm.put_i(this, 3, BREWING)
+}
+
+const BREWING: i32 = 400
+
+// Blocks that break by themselves.
+
+//@on block_destroy com/destroystokyo/paper/event/block/BlockDestroyEvent
+pub fn breaks(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let block = block_in(mut vm, e, "pos") else return
+    let event = new_event(mut vm, BLOCK_DESTROY_EVENT, block)
+    let effect = new_data(mut vm, e.int("effect") ?? 0)
+    vm.put_r(event, 2, effect)
+    let becomes = new_data(mut vm, e.int("state") ?? 0)
+    vm.put_r(event, 3, becomes)
+    vm.put_i(event, 3, if e.flag("drops") { 1 } else { 0 })
+    vm.put_i(event, 4, 1)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    let shown = vm.peek_r(event, 2)
+    var now = 0
+    if vm.peek_i(event, 4) != 0 and shown != NULL {
+        if let ok(state) = state_of(vm, shown) { now = state }
+    }
+    if e.int("effect") != some(now) { reply.set("effect", Tag.Int(now)) }
+    say_flag(vm, e, mut reply, "drops", event, 3)
+    let xp = vm.peek_i(event, 2)
+    drop_xp(mut vm, e, xp)
+}
+
+// The experience a plugin gave a block that had none.
+fn drop_xp(vm: mut Vm, e: Happening, xp: i32) {
+    if xp <= 0 { return }
+    let world = e.world(vm, "world") else return
+    let (x, y, z) = e.block("pos") else return
+    let at = Place { world: world, x: f64(x) + 0.5, y: f64(y) + 0.5, z: f64(z) + 0.5, yaw: 0.0, pitch: 0.0 }
+    var orb: LinkedMap<String, Tag> = LinkedMap()
+    orb.insert("Value", Tag.Short(i16.wrap(xp.min(32767))))
+    _ = spawn(mut vm.host, "minecraft:experience_orb", at, Tag.Compound(orb))
+}
+
+// Note blocks and bells.
+
+// Those that Bukkit calls something else than the block's state does.
+const INSTRUMENTS: [(str, str); 5] = [("harp", "PIANO"), ("basedrum", "BASS_DRUM"), ("snare", "SNARE_DRUM"), ("hat", "STICKS"), ("bass", "BASS_GUITAR")]
+
+fn instrument_named(vm: mut Vm, name: String) -> Ref {
+    let other = INSTRUMENTS.find(|i| name == i.0)
+    let wanted = if let there = other { String(there.1) } else { name.to_upper_root() }
+    return find_constant(mut vm, INSTRUMENT, wanted)
+}
+
+fn name_of_instrument(vm: Vm, o: Ref) -> String {
+    let ok(name) = constant_name(vm, o) else return ""
+    if let there = INSTRUMENTS.find(|i| name == i.1) { return String(there.0) }
+    return name.to_lower_root()
+}
+
+//@on block_ring org/bukkit/event/block/NotePlayEvent io/papermc/paper/event/block/BellRingEvent org/bukkit/event/block/BellResonateEvent
+pub fn rings(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let block = block_in(mut vm, e, "pos") else return
+    match e.text("what") ?? "" {
+        "note" => plays(mut vm, e, mut reply, block),
+        "bell" => {
+            let event = new_event(mut vm, PAPER_BELL_RING_EVENT, block)
+            let side = SIDES[usize.wrap((e.int("side") ?? 0).max(0).min(5))].3
+            let face = known(mut vm, BLOCK_FACE, side)
+            vm.put_r(event, 2, face)
+            let who = actor(mut vm, e)
+            vm.put_r(event, 3, who)
+            if tell(mut vm, event) { reply.cancel() }
+        },
+        _ => {
+            let event = new_event(mut vm, BELL_RESONATE_EVENT, block)
+            var all: List<Ref> = []
+            for who in e.entities(vm, "entities") { all.push(entity_ref(mut vm, who)) }
+            let list = vm.new_list(all.filter(|o| o != NULL))
+            vm.put_r(event, 2, list)
+            _ = tell(mut vm, event)
+        },
+    }
+}
+
+fn plays(vm: mut Vm, e: Happening, reply: mut Reply, block: Ref) {
+    let event = new_event(mut vm, NOTE_PLAY_EVENT, block)
+    let was = e.text("instrument") ?? ""
+    let instrument = instrument_named(mut vm, was)
+    vm.put_r(event, 2, instrument)
+    let note = new_note(mut vm, e.int("note") ?? 0)
+    vm.put_r(event, 3, note)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    let (now, tone) = (vm.peek_r(event, 2), vm.peek_r(event, 3))
+    if now != NULL and now != instrument { reply.set("instrument", Tag.String(name_of_instrument(vm, now))) }
+    if tone != NULL and e.int("note") != some(vm.peek_i(tone, 0)) { reply.set("note", Tag.Int(vm.peek_i(tone, 0))) }
+}

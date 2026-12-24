@@ -856,55 +856,95 @@ int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks
 
 Returns 0 on success.
 
+## loot_look
+
+What a loot table gives, rolled from a random of the plugin's, without putting it anywhere. Returns `not_found` for a table there isn't. Only WebAssembly plugins can ask: a native plugin gets `unsupported`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 395 | 1.21 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_loot_look(uint64_t ctx, uint64_t world, const uint8_t* roll_ptr, size_t roll_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world it's rolled in. |
+| `roll` | `bytes` | An NBT compound with the ID of the `table`, and with `pos`, three doubles, where it's rolled. Without `pos` only the table's `type` comes back. `random` is the state of the random it draws from, a long, `luck` a float, `this` the handle of the entity whose loot it is and `killer` that of the player who killed it. `filled` spreads it over a container's slots: a byte for each, 1 where the slot holds something. |
+
+Result: `bytes`. An NBT compound: `type`, the table's, `items`, the stacks, `slots`, which slot each goes to where `filled` was given, and `over`, 1 where they were more than fit, and `random`, the state of the random afterwards.
+
+## template_read
+
+Reads a structure template as its file has it: one of the data packs or of the world's `generated` folder. Returns `not_found` for one there isn't. Only WebAssembly plugins can ask: a native plugin gets `unsupported`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 396 | 1.21 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_template_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `name` | `str` | The template's ID, as `minecraft:igloo/top`. |
+
+Result: `bytes`. The template, as an NBT compound.
+
+## template_look
+
+What a structure template would set at a place, without setting it. Chunks that aren't loaded count as air. Returns `bad_argument` for a template that doesn't make sense. Only WebAssembly plugins can ask: a native plugin gets `unsupported`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 397 | 1.21 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_template_look(uint64_t ctx, uint64_t world, const uint8_t* template_ptr, size_t template_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `template` | `bytes` | An NBT compound with the template and how to place it. `size` has how many blocks it is along X, Y and Z, at most 96 each, and `states` their states along X, then Z, then Y, -1 where it leaves the block as it is. `data` lists its block entities, each with `at`, its place among `states`, and `data`, and `entities` its entities, each with `pos`, three doubles, `block`, three ints, and `data`. `pos` says where its first corner goes, `rotation` is `none`, `clockwise_90`, `180` or `counterclockwise_90`, `mirror` is `none`, `left_right` or `front_back`, `integrity` is the part of its blocks that's kept, 0 to 1, chosen by the long `seed`, and `with_entities` is 0 to leave its entities out. |
+
+Result: `bytes`. An NBT compound: `placed`, 1 if it would be placed, `from` and `size`, the box it covers, `states`, what each block of the box would be, in the same order, -1 where nothing changes, `beside`, X, Y, Z and the state of each block around it that changes with it, `data`, a list of block entities, each with `pos` and `data`, `entities`, the entities' data with their `Pos`, and `random`, the state of the random it was chosen by afterwards.
+
 ## map_look
 
-A map as the server has it, also one nobody has opened since the server started. `not_found` if there's no such map.
+Reads one part of a map. `view` has the middle `x` and `z`, `scale`, 0 to 4, `dimension`, the ID of the world it's of, `tracking` and `unlimited`, whether it shows players and also those far off, `locked`, and `drawn`, the ID of the plugin that draws it, where one does. `picture` has `colors`, a byte for each of its 128 times 128 pixels, row by row, and `icons`, what's on it, each with its `type`, an ID in `minecraft:map_decoration_type`, `x` and `y` from -128 to 127, `rotation`, 0 to 15, and `name`, where it has one. Returns `not_found` for a map there isn't. Only WebAssembly plugins can ask: a native plugin gets `unsupported`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 450 | 1.21 | server | none | `core` | version-resilient |
+| 398 | 1.21 | server | none | `core` | version-resilient |
 
 ```c
-int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, uint32_t drawn, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `map` | `i32` | The map's number, as its item has it. |
-| `drawn` | `bool` | Whether to give what's drawn on it too. |
+| `map` | `i32` | The map's number, as an item has it in `minecraft:map_id`. |
+| `part` | `str` | Which part. |
 
-Result: `bytes`. An NBT compound with `dimension`, `center_x`, `center_z`, `scale`, `tracking`, `unlimited` and `locked`, with `fresh` where this plugin had it made or read just now, and with `drawn` also `colors`, a byte for each pixel row by row, and `marks`, the markers on it.
+Result: `bytes`. The part, as an NBT compound.
 
-## map_act
+## map_change
 
-Does something with a map at once: `make`, `set`, `paint`, `leave` or `show`. The guide to worlds and blocks lists what each needs. `not_found` if there's no such map.
+Makes a map or changes one, at once. Returns `not_found` for a map there isn't. Only WebAssembly plugins can: a native plugin gets `unsupported`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 451 | 1.21 | server | `world_write` | `core` | version-resilient |
+| 399 | 1.21 | server | `world_write` | `core` | version-resilient |
 
 ```c
-int32_t calcite_v1_map_act(uint64_t ctx, int32_t map, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_len, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `map` | `i32` | The map's number, or 0 to `make` one. |
-| `act` | `str` | What to do. |
-| `with` | `bytes` | What the act needs, an NBT compound. |
+| `act` | `bytes` | An NBT compound whose `act` says what. `make` makes a map of `world`, a handle, about `x`, `z`, with its `scale`, `tracking` and `unlimited`, as `map_look` has them. `set` gives the `map` those of `x`, `z`, `scale`, `world`, `tracking`, `unlimited` and `locked` that are there. `draw` says whether the plugin draws the `map` itself, `drawn`. The server sends nobody such a map: `map_wanted` asks the plugin for it, which shows it with `entity_act`'s `show_map`. |
 
-Result: `bytes`. What came of it as an NBT compound, or nothing.
-
-## map_asked
-
-Which players have carried the maps this plugin paints, or been near an item frame with one, since it last called this. A player who carries a map is there once a tick, and one near an item frame with it every 10 ticks.
-
-| ID | Since | Scopes | Capability | Feature | API |
-| --- | --- | --- | --- | --- | --- |
-| 452 | 1.21 | server | none | `core` | version-resilient |
-
-```c
-int32_t calcite_v1_map_asked(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
-```
-
-Result: `bytes`. An NBT list with a compound for each map: `map`, its number, `players`, their handles, `due`, a byte for each of them, and for a map the plugin paints over also `colors` and `marks` where they've changed. The byte is 2 for a player who has only now got the map, 1 where the server would have looked for something to send, as it does every fifth time and when the world has drawn on the map, and otherwise 0.
+Result: `bytes`. An NBT compound with the number of the `map`.

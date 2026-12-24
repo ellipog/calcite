@@ -227,6 +227,7 @@ Og disse endrer bare hva spillerens klient viser, til serveren neste gang sender
 | `show_tile` | Andre data i en blokkentitet. | `pos`, `type` og `data`. |
 | `show_crack` | En blokk som brytes. | `pos`, `id`, et tall for hver blokk som vises, og `stage`, 0 til 9. |
 | `show_level_event` | En nivåhendelse. | `pos`, `event` og `data`, eller `record`, platen som gjenstand der en hendelse tar sangen dens. |
+| `show_map` | Det som er på et kart. | `map`, `scale`, `locked`, `icons`, hver med `type`, `x`, `y`, `rotation` og kanskje `name`, og `x`, `y`, `width`, `height` og `colors`, den delen av bildet som endres. |
 | `show_experience` | En annen erfaringslinje. | `progress`, `level` og `total`. |
 | `show_health` | Andre hjerter og annen mat, eller spillerens egne igjen. | `health`, `food` og `saturation`. |
 | `health_scale` | Full helse som så mange poeng, to per hjerte, til spilleren logger ut. | `scale` og `on`. |
@@ -261,7 +262,6 @@ Og for en verden, med `world_act`:
 | --- | --- | --- |
 | `get_ray` | Den første blokken en linje treffer: `at`, `block` og `face`. | `from`, `to`, `solid`, 1 for bare det som hindrer bevegelse, og `fluids`, 1 for kilder og 2 for alle. |
 | `get_near` | `entities`, handlene til det som er i en boks, og `boxes`, seks doubler for hver. | `box`, seks doubler. |
-| `get_loot` | Typen til en loot table, `type`, og med `roll` 1 gjenstandene den gir, `items`. Ingenting legges noe sted. Med `filled`, en byte for hver plass i en beholder og 1 for en full, også plassene gjenstandene skal i, `slots`. | `table`. For et kast også `at`, tre doubler, og det tabellen trenger av `luck`, `tool`, `damage`, en skadetype, `block`, en blokktilstand, `block_data`, `explosion_radius` og handlene `this`, `attacker`, `direct`, `player`, `interacting` og `target`. `random` er tilstanden til en `java.util.Random` å trekke fra, og kommer tilbake slik kastet etterlot den. |
 | `get_burn` | Hvor mange `ticks` en gjenstand brenner som brensel, 0 for en som ikke brenner. En masovn eller en røykovn bruker den opp raskere. | `item`, gjenstanden. |
 | `get_saved` | De lagrede dataene til en spiller, `data`, tallet i en statistikk, `count`, eller når spilleren først kom, sist logget inn og sist ble sett. Spilleren trenger ikke å være logget inn. | `uuid`, og `kind` og `value`, eller `times`. |
 

@@ -372,32 +372,15 @@ API 1.21 以降で使えます。引数、返すもの、失敗のしかたは�
 | [`block_drops(world, pos, state, how)`](api/block.md#block_drops) | ブロックを壊さずに、壊したら何を落とすかを調べます。 |
 | [`block_act(world, pos, act)`](api/block.md#block_act) | ゲームと同じやり方でブロックに何かをします。 |
 | [`feature_look(world, pos, feature)`](api/world.md#feature_look) | 木などの feature がある場所に置くはずのブロックを、置かずに調べます。 |
+| [`loot_look(world, roll)`](api/world.md#loot_look) | ルートテーブルから出るものを、どこにも入れずに、プラグイン自身の乱数で引きます。 |
+| [`template_read(name)`](api/world.md#template_read) | 構造物テンプレートをファイルにあるとおりに読みます。 |
+| [`template_look(world, template)`](api/world.md#template_look) | 構造物テンプレートがある場所に置くはずのものを、置かずに調べます。 |
+| [`map_look(map, part)`](api/world.md#map_look) | 地図の一部を読みます。 |
+| [`map_change(act)`](api/world.md#map_change) | 地図を作るか、変更します。 |
 | [`chunk_look(world, chunk_x, chunk_z, part)`](api/world.md#chunk_look) | チャンクをロードせずに、今の様子の一部を読み取ります。 |
 | [`chunk_layer(world, chunk_x, chunk_z, layer)`](api/world.md#chunk_layer) | ロード済みチャンク全体のブロック、バイオーム、または光を、1 回の呼び出しで返します。 |
 | [`world_look(world, part)`](api/world.md#world_look) | ロード済みワールドの一部分を読み取ります。 |
 | [`world_change(world, act)`](api/world.md#world_change) | 呼び出しが成功したあと、ティックバリアでロード済みワールドの何かを変更します。 |
-
-## 地図 {#maps}
-
-API 1.21 以降、サーバースコープのプラグインは地図を作り、サーバーが持つ情報を変更し、自分で描くことができます。
-
-| 呼び出し | 内容 |
-| --- | --- |
-| [`map_look(map, drawn)`](api/world.md#map_look) | サーバーが持つ地図の情報。`drawn` のときはピクセルと印も含みます。まだ誰も開いていない地図も読み込みます。 |
-| [`map_act(map, act, with)`](api/world.md#map_act) | 下の操作のどれかをその場で行います。 |
-| [`map_asked()`](api/world.md#map_asked) | 前回の呼び出し以降、プラグインが描く地図を持っていたプレイヤーと、誰に見せる番か。 |
-
-`map_act` でできることと、それぞれが受け取る NBT コンパウンド：
-
-| 操作 | 受け取るもの |
-| --- | --- |
-| `make` | `set` と同じもの。新しい地図の番号を `map` で返します。 |
-| `set` | `dimension`、`center_x`、`center_z`、0 から 4 の `scale`、`tracking`、`unlimited`、`locked`、16384 バイトの `colors`。省いたものはそのままです。 |
-| `paint` | `over`。1 ならサーバーが描いたものの上に描きます。以後、サーバーはその地図を誰にも送りません。 |
-| `leave` | なし。サーバーは元の地図を再び表示します。プラグインがなくなったときも同じです。 |
-| `show` | プレイヤーのハンドル `player` と、`x`、`y`、`width`、`height`、`colors` を持つ `patch`、または `type`、`x`、`y`、`rotation` と任意の `name` を持つ一覧 `marks`、あるいはその両方。 |
-
-地図を描くプラグインはティックごとに 1 回 `map_asked` を呼び、見せる番のプレイヤーと、その後に地図が変わったプレイヤーのために描き、それぞれに新しい部分を見せます。地図は最後に `paint` を求めたプラグインのものです。`"map_ready"` は新しい地図を、誰かに送られる前に知らせます。
 
 ## 選択範囲の反転と回転 {#mirror-and-rotate-a-selection}
 

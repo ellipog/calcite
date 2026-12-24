@@ -449,7 +449,7 @@ Resultado: `bytes`. Lo que ha resultado, como un compound NBT, o nada.
 
 ## world_act
 
-Hace algo en un mundo en el acto, como `entity_act` con una entidad: `explode`, y `get_ray`, `get_near`, `get_loot`, `get_burn` y `get_saved`, que solo miran. La guía de entidades dice qué necesita cada una.
+Hace algo en un mundo en el acto, como `entity_act` con una entidad: `explode`, y `get_ray`, `get_near`, `get_burn` y `get_saved`, que solo miran. La guía de entidades dice qué necesita cada una.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

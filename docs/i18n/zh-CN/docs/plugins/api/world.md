@@ -856,55 +856,95 @@ int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks
 
 成功时返回 0。
 
+## loot_look
+
+用插件自己的随机数从某个战利品表抽取出的内容，但不放到任何地方。对不存在的表返回 `not_found`。只有 WebAssembly 插件可以查询：原生插件会得到 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 395 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_loot_look(uint64_t ctx, uint64_t world, const uint8_t* roll_ptr, size_t roll_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 抽取所在的世界。 |
+| `roll` | `bytes` | 一个 NBT 复合标签，含 `table` 的 ID，以及抽取位置 `pos`，为三个双精度数。没有 `pos` 时只返回该表的 `type`。`random` 是所用随机数的状态，为长整数；`luck` 为浮点数；`this` 是战利品所属实体的句柄，`killer` 是杀死它的玩家的句柄。`filled` 会把内容分散到容器的槽位中：每个槽位一个字节，已有物品处为 1。 |
+
+结果： `bytes`. 一个 NBT 复合标签：该表的 `type`，物品堆 `items`，给出 `filled` 时每个物品堆所在的槽位 `slots`，放不下时为 1 的 `over`，以及随机数之后的状态 `random`。
+
+## template_read
+
+按文件中的样子读取一个结构模板：来自数据包，或来自世界的 `generated` 文件夹。对不存在的模板返回 `not_found`。只有 WebAssembly 插件可以查询：原生插件会得到 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 396 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_template_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `str` | 模板的 ID，例如 `minecraft:igloo/top`。 |
+
+结果： `bytes`. 该模板，为一个 NBT 复合标签。
+
+## template_look
+
+某个结构模板在某处会放置什么，但不实际放置。未加载的区块视为空气。对不合理的模板返回 `bad_argument`。只有 WebAssembly 插件可以查询：原生插件会得到 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 397 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_template_look(uint64_t ctx, uint64_t world, const uint8_t* template_ptr, size_t template_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `template` | `bytes` | 一个 NBT 复合标签，含模板及其放置方式。`size` 是它沿 X、Y、Z 的方块数，每个方向最多 96；`states` 是各方块的状态，先沿 X，再沿 Z，再沿 Y，保持方块不变处为 -1。`data` 列出方块实体，每个含它在 `states` 中的位置 `at` 和 `data`；`entities` 列出实体，每个含三个双精度数的 `pos`、三个整数的 `block` 和 `data`。`pos` 是第一个角的位置，`rotation` 为 `none`、`clockwise_90`、`180` 或 `counterclockwise_90`，`mirror` 为 `none`、`left_right` 或 `front_back`，`integrity` 是保留的方块比例，0 到 1，由长整数 `seed` 选定，`with_entities` 为 0 时不含实体。 |
+
+结果： `bytes`. 一个 NBT 复合标签：`placed`，会放置时为 1；`from` 和 `size`，它占据的范围；`states`，范围内每个方块会变成什么，顺序相同，不变处为 -1；`beside`，周围随之变化的每个方块的 X、Y、Z 和状态；`data`，方块实体列表，每个含 `pos` 和 `data`；`entities`，带有 `Pos` 的实体数据；以及 `random`，用于选定的随机数之后的状态。
+
 ## map_look
 
-服务器所拥有的一张地图，包括服务器启动后还没有人打开过的地图。没有这张地图时返回 `not_found`。
+读取一张地图的一部分。`view` 有中心 `x` 和 `z`，0 到 4 的 `scale`，所属世界的 ID `dimension`，是否显示玩家以及远处玩家的 `tracking` 和 `unlimited`，`locked`，以及由插件绘制时该插件的 ID `drawn`。`picture` 有 `colors`，即 128 乘 128 个像素逐行各一个字节，以及上面的标记 `icons`，每个含 `minecraft:map_decoration_type` 中的 ID `type`，-128 到 127 的 `x` 和 `y`，0 到 15 的 `rotation`，以及可能有的 `name`。对不存在的地图返回 `not_found`。只有 WebAssembly 插件可以查询：原生插件会得到 `unsupported`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 450 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
+| 398 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
-int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, uint32_t drawn, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `map` | `i32` | 地图的编号，与其物品上的一致。 |
-| `drawn` | `bool` | 是否同时给出上面绘制的内容。 |
+| `map` | `i32` | 地图的编号，即物品在 `minecraft:map_id` 中的值。 |
+| `part` | `str` | 哪一部分。 |
 
-结果： `bytes`. 一个 NBT 复合标签，包含 `dimension`、`center_x`、`center_z`、`scale`、`tracking`、`unlimited` 和 `locked`；若本插件刚刚让服务器创建或读取了它，则有 `fresh`；使用 `drawn` 时还包含 `colors`（逐行，每像素一个字节）和 `marks`（地图上的标记）。
+结果： `bytes`. 该部分，为一个 NBT 复合标签。
 
-## map_act
+## map_change
 
-立即对一张地图做某事：`make`、`set`、`paint`、`leave` 或 `show`。世界与方块指南列出了每项所需的内容。没有这张地图时返回 `not_found`。
+立即创建或更改一张地图。对不存在的地图返回 `not_found`。只有 WebAssembly 插件可以这样做：原生插件会得到 `unsupported`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 451 | 1.21 | server | `world_write` | `core` | 不绑定协议版本 |
+| 399 | 1.21 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
-int32_t calcite_v1_map_act(uint64_t ctx, int32_t map, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_len, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `map` | `i32` | 地图的编号，用 `make` 创建时为 0。 |
-| `act` | `str` | 要做什么。 |
-| `with` | `bytes` | 该操作所需的内容，一个 NBT 复合标签。 |
+| `act` | `bytes` | 一个 NBT 复合标签，其 `act` 说明要做什么。`make` 创建一张 `world`（句柄）中以 `x`、`z` 为中心的地图，其 `scale`、`tracking` 和 `unlimited` 与 `map_look` 中的相同。`set` 把给出的 `x`、`z`、`scale`、`world`、`tracking`、`unlimited` 和 `locked` 设给 `map`。`draw` 用 `drawn` 说明是否由插件自己绘制 `map`。服务器不会向任何人发送这样的地图：`map_wanted` 会向插件索取，插件用 `entity_act` 的 `show_map` 来显示它。 |
 
-结果： `bytes`. 结果的 NBT 复合标签，或为空。
-
-## map_asked
-
-自上次调用以来，携带此插件所绘制地图或位于装有该地图的物品展示框附近的玩家。携带地图的玩家每刻出现一次，靠近装有该地图的物品展示框的玩家每 10 刻出现一次。
-
-| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
-| --- | --- | --- | --- | --- | --- |
-| 452 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
-
-```c
-int32_t calcite_v1_map_asked(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
-```
-
-结果： `bytes`. 一个 NBT 列表，每张地图一个复合标签：编号 `map`、玩家句柄 `players`、每位玩家一个字节的 `due`；对于插件在其上叠加绘制的地图，`colors` 和 `marks` 变化时也会给出。刚拿到地图的玩家该字节为 2；服务器本应查找要发送的内容时（每第五次，以及世界在地图上绘制后）为 1；其他情况为 0。
+结果： `bytes`. 一个 NBT 复合标签，含 `map` 的编号。

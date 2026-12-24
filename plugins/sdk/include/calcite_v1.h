@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 21u
 #define CALCITE_V1_ABI_VERSION 0x10015u
-#define CALCITE_V1_FN_COUNT 453u
+#define CALCITE_V1_FN_COUNT 423u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -596,7 +596,6 @@ extern "C" {
 #define CALCITE_V1_EVENT_ENCHANT_OFFERS 135u
 #define CALCITE_V1_EVENT_ENCHANT_ITEM 136u
 #define CALCITE_V1_EVENT_TRADE_SELECT 137u
-#define CALCITE_V1_EVENT_MAP_READY 138u
 #define CALCITE_V1_EVENT_ENTITY_ADD 140u
 #define CALCITE_V1_EVENT_MERCHANT_OFFER 141u
 #define CALCITE_V1_EVENT_XP_BOTTLE 142u
@@ -630,6 +629,13 @@ extern "C" {
 #define CALCITE_V1_EVENT_WORLD_LOAD 170u
 #define CALCITE_V1_EVENT_WORLD_UNLOAD 171u
 #define CALCITE_V1_EVENT_TERRAIN_WANTED 172u
+#define CALCITE_V1_EVENT_MAP_READY 173u
+#define CALCITE_V1_EVENT_MAP_WANTED 174u
+#define CALCITE_V1_EVENT_LOOT_GENERATE 175u
+#define CALCITE_V1_EVENT_CRAFTER_CRAFT 176u
+#define CALCITE_V1_EVENT_BLOCK_COOK 177u
+#define CALCITE_V1_EVENT_BLOCK_DESTROY 178u
+#define CALCITE_V1_EVENT_BLOCK_RING 179u
 #define CALCITE_V1_EVENT_LECTERN_TAKE 180u
 #define CALCITE_V1_EVENT_BOOK_EDIT 181u
 #define CALCITE_V1_EVENT_PLAYER_GAME_MODE 182u
@@ -1780,7 +1786,11 @@ typedef struct CalciteHostV1 {
     int32_t (*world_close)(void* host, uint64_t ctx, uint64_t world, uint32_t save);
     int32_t (*terrain_next)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*terrain_make)(void* host, uint64_t ctx, uint64_t id, const uint8_t* blocks_ptr, size_t blocks_len, const uint8_t* biomes_ptr, size_t biomes_len, uint32_t again);
-    void* reserved_395[5];
+    int32_t (*loot_look)(void* host, uint64_t ctx, uint64_t world, const uint8_t* roll_ptr, size_t roll_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*template_read)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*template_look)(void* host, uint64_t ctx, uint64_t world, const uint8_t* template_ptr, size_t template_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*map_look)(void* host, uint64_t ctx, int32_t map, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*map_change)(void* host, uint64_t ctx, const uint8_t* act_ptr, size_t act_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*database_open)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t flags, uint8_t* out_ptr, size_t out_cap);
     int32_t (*database_close)(void* host, uint64_t ctx, uint32_t database, uint8_t* out_ptr, size_t out_cap);
     int32_t (*database_run)(void* host, uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint32_t later, uint8_t* out_ptr, size_t out_cap);
@@ -1798,10 +1808,6 @@ typedef struct CalciteHostV1 {
     int32_t (*item_to_packet)(void* host, uint64_t ctx, const uint8_t* item_ptr, size_t item_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*item_from_packet)(void* host, uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*menu_leave)(void* host, uint64_t ctx, uint64_t player);
-    void* reserved_423[27];
-    int32_t (*map_look)(void* host, uint64_t ctx, int32_t map, uint32_t drawn, uint8_t* out_ptr, size_t out_cap);
-    int32_t (*map_act)(void* host, uint64_t ctx, int32_t map, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
-    int32_t (*map_asked)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3455,8 +3461,8 @@ CALCITE_V1_IMPORT("world_entities") int32_t calcite_v1_world_entities(uint64_t c
  */
 CALCITE_V1_IMPORT("entity_act") int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
 /* Does something in a world at once, as `entity_act` does to an entity: `explode`, and `get_ray`,
- * `get_near`, `get_loot`, `get_burn` and `get_saved`, which only look. The entities guide lists
- * what each needs. (ID 354)
+ * `get_near`, `get_burn` and `get_saved`, which only look. The entities guide lists what each
+ * needs. (ID 354)
  */
 CALCITE_V1_IMPORT("world_act") int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
 /* Every block with its states and their properties, to read once: with it a plugin can work with
@@ -3553,6 +3559,34 @@ CALCITE_V1_IMPORT("terrain_next") int32_t calcite_v1_terrain_next(uint64_t ctx, 
  * biomes that aren't a chunk's of this world, which leaves it waiting. (ID 394)
  */
 CALCITE_V1_IMPORT("terrain_make") int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks_ptr, size_t blocks_len, const uint8_t* biomes_ptr, size_t biomes_len, uint32_t again);
+/* What a loot table gives, rolled from a random of the plugin's, without putting it anywhere.
+ * Returns `not_found` for a table there isn't. Only WebAssembly plugins can ask: a native plugin
+ * gets `unsupported`. (ID 395)
+ */
+CALCITE_V1_IMPORT("loot_look") int32_t calcite_v1_loot_look(uint64_t ctx, uint64_t world, const uint8_t* roll_ptr, size_t roll_len, uint8_t* out_ptr, size_t out_cap);
+/* Reads a structure template as its file has it: one of the data packs or of the world's
+ * `generated` folder. Returns `not_found` for one there isn't. Only WebAssembly plugins can ask: a
+ * native plugin gets `unsupported`. (ID 396)
+ */
+CALCITE_V1_IMPORT("template_read") int32_t calcite_v1_template_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+/* What a structure template would set at a place, without setting it. Chunks that aren't loaded
+ * count as air. Returns `bad_argument` for a template that doesn't make sense. Only WebAssembly
+ * plugins can ask: a native plugin gets `unsupported`. (ID 397)
+ */
+CALCITE_V1_IMPORT("template_look") int32_t calcite_v1_template_look(uint64_t ctx, uint64_t world, const uint8_t* template_ptr, size_t template_len, uint8_t* out_ptr, size_t out_cap);
+/* Reads one part of a map. `view` has the middle `x` and `z`, `scale`, 0 to 4, `dimension`, the ID
+ * of the world it's of, `tracking` and `unlimited`, whether it shows players and also those far
+ * off, `locked`, and `drawn`, the ID of the plugin that draws it, where one does. `picture` has
+ * `colors`, a byte for each of its 128 times 128 pixels, row by row, and `icons`, what's on it,
+ * each with its `type`, an ID in `minecraft:map_decoration_type`, `x` and `y` from -128 to 127,
+ * `rotation`, 0 to 15, and `name`, where it has one. Returns `not_found` for a map there isn't.
+ * Only WebAssembly plugins can ask: a native plugin gets `unsupported`. (ID 398)
+ */
+CALCITE_V1_IMPORT("map_look") int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
+/* Makes a map or changes one, at once. Returns `not_found` for a map there isn't. Only WebAssembly
+ * plugins can: a native plugin gets `unsupported`. (ID 399)
+ */
+CALCITE_V1_IMPORT("map_change") int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_len, uint8_t* out_ptr, size_t out_cap);
 /* Opens a database, or makes it. The folder it's in must be there. A plugin can have 64 open, and
  * they close with it. (ID 400)
  */
@@ -3615,19 +3649,6 @@ CALCITE_V1_IMPORT("item_from_packet") int32_t calcite_v1_item_from_packet(uint64
  * is, or until `menu_close`. (ID 422)
  */
 CALCITE_V1_IMPORT("menu_leave") int32_t calcite_v1_menu_leave(uint64_t ctx, uint64_t player);
-/* A map as the server has it, also one nobody has opened since the server started. `not_found` if
- * there's no such map. (ID 450)
- */
-CALCITE_V1_IMPORT("map_look") int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, uint32_t drawn, uint8_t* out_ptr, size_t out_cap);
-/* Does something with a map at once: `make`, `set`, `paint`, `leave` or `show`. The guide to
- * worlds and blocks lists what each needs. `not_found` if there's no such map. (ID 451)
- */
-CALCITE_V1_IMPORT("map_act") int32_t calcite_v1_map_act(uint64_t ctx, int32_t map, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
-/* Which players have carried the maps this plugin paints, or been near an item frame with one,
- * since it last called this. A player who carries a map is there once a tick, and one near an item
- * frame with it every 10 ticks. (ID 452)
- */
-CALCITE_V1_IMPORT("map_asked") int32_t calcite_v1_map_asked(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

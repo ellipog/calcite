@@ -372,32 +372,15 @@ Desde a API 1.21. A referência de cada chamada diz o que ela recebe, o que devo
 | [`block_drops(world, pos, state, how)`](api/block.md#block_drops) | O que um bloco soltaria se fosse quebrado, sem quebrá-lo. |
 | [`block_act(world, pos, act)`](api/block.md#block_act) | Faz algo com um bloco como o jogo faz, quando termina o passo que fez a chamada, em ordem com os blocos que a chamada coloca. |
 | [`feature_look(world, pos, feature)`](api/world.md#feature_look) | O que uma feature, como uma árvore, colocaria em um lugar, sem colocar. |
+| [`loot_look(world, roll)`](api/world.md#loot_look) | O que uma loot table dá, sorteado com um sorteio do próprio plugin, sem colocar em lugar nenhum. |
+| [`template_read(name)`](api/world.md#template_read) | Lê um modelo de estrutura como o arquivo dele o tem: um dos pacotes de dados ou da pasta `generated` do mundo. |
+| [`template_look(world, template)`](api/world.md#template_look) | O que um modelo de estrutura colocaria em um lugar, sem colocar. |
+| [`map_look(map, part)`](api/world.md#map_look) | Lê uma parte de um mapa. |
+| [`map_change(act)`](api/world.md#map_change) | Faz um mapa ou muda um, na hora. |
 | [`chunk_look(world, chunk_x, chunk_z, part)`](api/world.md#chunk_look) | Lê uma parte de como um chunk está agora, sem carregá-lo. |
 | [`chunk_layer(world, chunk_x, chunk_z, layer)`](api/world.md#chunk_layer) | Os blocos, os biomas ou a luz de um chunk carregado inteiro em uma só chamada. |
 | [`world_look(world, part)`](api/world.md#world_look) | Lê uma parte de um mundo carregado, contando o que esta chamada e as anteriores fizeram com ele. |
 | [`world_change(world, act)`](api/world.md#world_change) | Muda algo em um mundo carregado na barreira do tick, depois de uma chamada bem-sucedida. |
-
-## Mapas {#maps}
-
-Desde a API 1.21, um plugin no escopo do servidor pode criar mapas, mudar o que o servidor sabe deles e pintá-los ele mesmo.
-
-| Chamada | O que faz |
-| --- | --- |
-| [`map_look(map, drawn)`](api/world.md#map_look) | O que o servidor tem de um mapa e, com `drawn`, seus pixels e marcadores. Lê um mapa que ninguém abriu ainda. |
-| [`map_act(map, act, with)`](api/world.md#map_act) | Faz na hora uma das ações abaixo. |
-| [`map_asked()`](api/world.md#map_asked) | Quais jogadores tiveram os mapas que o plugin pinta desde a última vez que ele perguntou, e quem está na vez de ver algo. |
-
-O que `map_act` pode fazer e o composto NBT que cada ação recebe:
-
-| Ação | Recebe |
-| --- | --- |
-| `make` | Qualquer campo de `set`. Devolve `map`, o número do mapa novo. |
-| `set` | `dimension`, `center_x`, `center_z`, `scale` de 0 a 4, `tracking`, `unlimited`, `locked` e `colors`, 16384 bytes. O que falta fica como está. |
-| `paint` | `over`, 1 para pintar por cima do que o servidor desenha. A partir daí o servidor não envia o mapa a ninguém. |
-| `leave` | Nada. O servidor volta a mostrar o mapa como é, como também faz quando o plugin não existe mais. |
-| `show` | `player`, o handle do jogador, e `patch` com `x`, `y`, `width`, `height` e `colors`, ou `marks`, uma lista com `type`, `x`, `y`, `rotation` e talvez `name`, ou ambos. |
-
-Um plugin que pinta um mapa chama `map_asked` uma vez por tick, desenha para os jogadores que estão na vez ou cujo mapa mudou desde então, e mostra a cada um o que é novo para ele. Um mapa é do último plugin que pediu para pintá-lo com `paint`. `"map_ready"` avisa de cada mapa novo antes que alguém o receba.
 
 ## Espelhar e girar uma seleção {#mirror-and-rotate-a-selection}
 

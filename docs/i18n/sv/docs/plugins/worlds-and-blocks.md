@@ -372,32 +372,15 @@ Sedan API 1.21. Varje anrops referens säger vad det tar, vad det ger och vad de
 | [`block_drops(world, pos, state, how)`](api/block.md#block_drops) | Vad ett block skulle släppa om det slogs sönder, utan att slå sönder det. |
 | [`block_act(world, pos, act)`](api/block.md#block_act) | Gör något med ett block så som spelet gör det, när steget som gjorde anropet är klart, i tur och ordning med blocken anropet sätter. |
 | [`feature_look(world, pos, feature)`](api/world.md#feature_look) | Vad en feature, som ett träd, skulle sätta på en plats, utan att sätta det. |
+| [`loot_look(world, roll)`](api/world.md#loot_look) | Vad en loot table ger, draget ur pluginens egen slump, utan att lägga det någonstans. |
+| [`template_read(name)`](api/world.md#template_read) | Läser en strukturmall så som filen har den: en från datapaketen eller från världens `generated`-mapp. |
+| [`template_look(world, template)`](api/world.md#template_look) | Vad en strukturmall skulle sätta på en plats, utan att sätta det. |
+| [`map_look(map, part)`](api/world.md#map_look) | Läser en del av en karta. |
+| [`map_change(act)`](api/world.md#map_change) | Gör en karta eller ändrar en, på en gång. |
 | [`chunk_look(world, chunk_x, chunk_z, part)`](api/world.md#chunk_look) | Läser en del av hur en chunk är just nu, utan att läsa in den. |
 | [`chunk_layer(world, chunk_x, chunk_z, layer)`](api/world.md#chunk_layer) | Blocken, biomen eller ljuset i en hel inläst chunk i ett anrop. |
 | [`world_look(world, part)`](api/world.md#world_look) | Läser en del av en inläst värld, med det som det här anropet och de före det gjort med den medräknat. |
 | [`world_change(world, act)`](api/world.md#world_change) | Ändrar något hos en inläst värld vid tickbarriären efter ett lyckat anrop. |
-
-## Kartor {#maps}
-
-Från API 1.21 kan en plugin med serveromfång skapa kartor, ändra det servern vet om dem och måla dem själv.
-
-| Anrop | Vad det gör |
-| --- | --- |
-| [`map_look(map, drawn)`](api/world.md#map_look) | Det servern har om en karta, och med `drawn` även pixlarna och märkena. Det läser en karta som ingen har öppnat än. |
-| [`map_act(map, act, with)`](api/world.md#map_act) | Gör en av åtgärderna nedan direkt. |
-| [`map_asked()`](api/world.md#map_asked) | Vilka spelare som har haft kartorna pluginen målar sedan den senast frågade, och vem som står på tur att se något. |
-
-Det `map_act` kan göra, och NBT-sammansättningen varje åtgärd tar:
-
-| Åtgärd | Tar |
-| --- | --- |
-| `make` | Allt som `set` tar. Det ger `map`, den nya kartans nummer. |
-| `set` | `dimension`, `center_x`, `center_z`, `scale` från 0 till 4, `tracking`, `unlimited`, `locked` och `colors`, 16384 byte. Det som utelämnas förblir som det är. |
-| `paint` | `over`, 1 för att måla över det servern ritar. Servern skickar då inte kartan till någon själv. |
-| `leave` | Ingenting. Servern visar kartan som den är igen, vilket den också gör när pluginen är borta. |
-| `show` | `player`, spelarens handtag, och `patch` med `x`, `y`, `width`, `height` och `colors`, eller `marks`, en lista med `type`, `x`, `y`, `rotation` och kanske `name`, eller båda. |
-
-En plugin som målar en karta anropar `map_asked` en gång per tick, ritar för spelarna som står på tur eller vars karta har ändrats sedan dess, och visar var och en det som är nytt för dem. En karta tillhör den plugin som senast bad om att måla den med `paint`. `"map_ready"` berättar om varje ny karta innan någon får den.
 
 ## Spegla och vrida ett urval {#mirror-and-rotate-a-selection}
 
