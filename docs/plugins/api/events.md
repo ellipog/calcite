@@ -2829,7 +2829,7 @@ A note block is about to play or a bell to ring, or a bell that has rung shows t
 | `instrument` | `str` | yes | The instrument of a note block, as its block state names it, such as `harp`. Optional. |
 | `note` | `i32` | yes | Its note, from 0 to 24. Optional. |
 | `side` | [`enum:Face`](types.md#face) | no | The side a bell is hit on. Optional. |
-| `entities` | [`list:handle:entity`](README.md#handles) | no | The raiders that will glow. Optional. |
+| `entities` | [`list:handle:entity`](README.md#handles) | yes | The raiders that will glow. Only those among them stay. Optional. |
 | `source` | `str` | no | The type of the entity that rings a bell, such as `minecraft:player`, or empty for none. |
 | `actor` | `nbt` | no | Whoever rings it, as a compound with the `uuid` as four ints. Optional. |
 
@@ -3647,6 +3647,91 @@ Water that flows in or a piston breaks a block, and what it drops is about to co
 | `state` | `u32` | no | Its runtime block-state ID. |
 | `from` | `block_pos` | no | The water or the piston that breaks it. |
 | `items` | `list:item` | yes | What it drops. |
+
+## block_compost
+
+A player, a hopper or a dropper puts an item into a composter. Cancelling leaves the composter as it is, and a player keeps the item. A hopper's is lost, as it has left the hopper already. A villager's doesn't fire it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 295 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The composter. |
+| `item` | `item` | no | The item, one of it. |
+| `levels` | `i32` | yes | How many levels it adds, 0 for none. The composter is full at 7. |
+| `source` | `str` | no | The type of the entity that puts it in, such as `minecraft:player`, or empty for none. |
+| `actor` | `nbt` | no | Whoever puts it in, as a compound with the `uuid` as four ints. Optional. |
+
+## block_act
+
+A block does something by itself that no other event tells. Only `bloom` and `shear` can be cancelled.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 296 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block, or for `bloom` the place the charge starts from. |
+| `what` | `str` | no | `beacon_on` and `beacon_off` as a beacon starts and stops working, `dispense_fail` for a dispenser or dropper with nothing in it, `bloom` for a sculk catalyst that takes in a charge, or `shear` for a dispenser about to shear a mob. |
+| `effect` | `bool` | yes | Whether the click of `dispense_fail` is heard. Optional. |
+| `from` | `block_pos` | no | The catalyst of `bloom`. Optional. |
+| `charge` | `i32` | yes | The charge of `bloom`, 1000 at most. Optional. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The mob of `shear`. Optional. |
+| `item` | `item` | no | The shears. Optional. |
+| `items` | `list:item` | yes | What the mob's loot table gives for `shear`. Optional. |
+
+## block_can_build
+
+A player is trying to place a block, and the server has worked out whether it fits. It fires before `block_place`, and also where the block doesn't fit.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 297 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `pos` | `block_pos` | no | Where it goes. |
+| `state` | `u32` | no | Its runtime block-state ID. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand that holds the block. |
+| `allowed` | `bool` | yes | Whether it can go there. |
+
+## block_crack
+
+The cracks on a block that's being mined, or on a door a zombie breaks, change.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 298 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block. |
+| `stage` | `i32` | no | How far it is, from 0 to 10, or -1 where the cracks go. |
+| `player` | [`handle:player`](README.md#handles) | no | The player mining it. Optional. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The mob breaking it. Optional. |
+
+## spawn_change
+
+A world's spawn point moved.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 299 | 1.21 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world it's in now. |
+| `was_world` | [`handle:world`](README.md#handles) | no | The world it was in. |
+| `was` | `block_pos` | no | Where it was. |
+| `was_yaw` | `f32` | no | The way it faced. |
+| `was_pitch` | `f32` | no | How far up or down it faced. |
 
 ## brew_mix
 

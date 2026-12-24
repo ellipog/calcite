@@ -2829,7 +2829,7 @@ En noteblokk skal til å spille eller en klokke til å ringe, eller en klokke so
 | `instrument` | `str` | ja | Instrumentet til en noteblokk, slik blokktilstanden kaller det, som `harp`. Valgfritt. |
 | `note` | `i32` | ja | Noten, fra 0 til 24. Valgfritt. |
 | `side` | [`enum:Face`](types.md#face) | nei | Siden en klokke blir truffet på. Valgfritt. |
-| `entities` | [`list:handle:entity`](README.md#handles) | nei | Raiderne som skal lyse. Valgfritt. |
+| `entities` | [`list:handle:entity`](README.md#handles) | ja | Raiderne som skal lyse. Bare de som alt er blant dem, kan bli igjen. Valgfritt. |
 | `source` | `str` | nei | Typen til entiteten som ringer en klokke, for eksempel `minecraft:player`, eller tom uten noen. |
 | `actor` | `nbt` | nei | Den som ringer den, som et compound med `uuid` i fire heltall. Valgfritt. |
 
@@ -3647,6 +3647,91 @@ Vann som renner inn eller et stempel ødelegger en blokk, og det blokken slipper
 | `state` | `u32` | nei | Blokktilstands-ID-en dens under kjøring. |
 | `from` | `block_pos` | nei | Vannet eller stempelet som ødelegger den. |
 | `items` | `list:item` | ja | Det den slipper. |
+
+## block_compost
+
+En spiller, en trakt eller en dropper legger en gjenstand i en kompostbinge. Avbrytes det, blir kompostbingen som den er, og en spiller beholder gjenstanden. Den fra en trakt går tapt, for den har alt forlatt trakten. En landsbyboer utløser det ikke.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 295 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Kompostbingen. |
+| `item` | `item` | nei | Gjenstanden, én av den. |
+| `levels` | `i32` | ja | Hvor mange nivåer den legger til, 0 for ingen. Kompostbingen er full på 7. |
+| `source` | `str` | nei | Typen til entiteten som legger den i, for eksempel `minecraft:player`, eller tom uten noen. |
+| `actor` | `nbt` | nei | Den som legger den i, som et compound med `uuid` i fire heltall. Valgfritt. |
+
+## block_act
+
+En blokk gjør noe av seg selv som ingen annen hendelse forteller om. Bare `bloom` og `shear` kan avbrytes.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 296 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken, eller for `bloom` stedet ladningen starter fra. |
+| `what` | `str` | nei | `beacon_on` og `beacon_off` når et fyrlys begynner og slutter å virke, `dispense_fail` for en tom utskyter eller dropper, `bloom` for en sculk-katalysator som tar opp en ladning, eller `shear` for en utskyter som skal til å klippe et vesen. |
+| `effect` | `bool` | ja | Om klikket til `dispense_fail` høres. Valgfritt. |
+| `from` | `block_pos` | nei | Katalysatoren til `bloom`. Valgfritt. |
+| `charge` | `i32` | ja | Ladningen til `bloom`, høyst 1000. Valgfritt. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Vesenet til `shear`. Valgfritt. |
+| `item` | `item` | nei | Saksen. Valgfritt. |
+| `items` | `list:item` | ja | Det byttetabellen til vesenet gir ved `shear`. Valgfritt. |
+
+## block_can_build
+
+En spiller prøver å plassere en blokk, og serveren har funnet ut om den får plass. Den utløses før `block_place`, og også når blokken ikke får plass.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 297 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `pos` | `block_pos` | nei | Hvor den skal stå. |
+| `state` | `u32` | nei | Blokktilstands-ID-en dens under kjøring. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som holder blokken. |
+| `allowed` | `bool` | ja | Om den kan stå der. |
+
+## block_crack
+
+Sprekkene i en blokk noen hogger på, eller i en dør en zombie ødelegger, endrer seg.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 298 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken. |
+| `stage` | `i32` | nei | Hvor langt det er kommet, fra 0 til 10, eller -1 når sprekkene forsvinner. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som hogger. Valgfritt. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Vesenet som ødelegger den. Valgfritt. |
+
+## spawn_change
+
+Startpunktet til en verden er flyttet.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 299 | 1.21 | global | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen det er i nå. |
+| `was_world` | [`handle:world`](README.md#handles) | nei | Verdenen det var i. |
+| `was` | `block_pos` | nei | Hvor det var. |
+| `was_yaw` | `f32` | nei | Hvilken vei det vendte. |
+| `was_pitch` | `f32` | nei | Hvor langt opp eller ned det vendte. |
 
 ## brew_mix
 
