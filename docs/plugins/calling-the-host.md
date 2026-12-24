@@ -72,13 +72,16 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 
 ## IDs and text
 
-Registries are named by `REGISTRY_*` constants. A handle from `id_resolve` stays valid for the server run; resolve names at load and keep the handles.
+Registries are named by `REGISTRY_*` constants, or by their own names, such as `minecraft:enchantment`, for the calls that reach every registry the server has. A handle from `id_resolve` stays valid for the server run; resolve names at load and keep the handles.
 
 | Call | Returns | Fails with |
 | --- | --- | --- |
 | `id_resolve` | A handle for a namespaced ID, such as `minecraft:stone`, in a registry. | `not_found` |
 | `id_name` | The namespaced ID of a handle. | `bad_handle` |
 | `id_in_tag` | Whether an entry is in a tag, as data packs define it now. | |
+| `registry_names` | The IDs in any registry, or those of its tags. | `not_found` |
+| `registry_read` | What a data pack's file says of an entry, such as an enchantment, as NBT. It has data packs' own entries and Minecraft's. | `not_found`. `unsupported` for what the game defines in code, such as items. |
+| `tag_entries` | The IDs in a tag of any registry, as data packs define it now. | `not_found` |
 | `block_state_resolve` | The runtime ID of a block state written as commands write one, such as `minecraft:oak_stairs[facing=east]`. Properties left out take their defaults. | `not_found` for a block there isn't. `bad_argument` for text that doesn't read. `wrong_phase` at load for a custom block whose states aren't given yet. |
 | `block_state_name` | A block state written out with every property, such as `minecraft:chest[facing=north,type=single,waterlogged=false]`. | `bad_argument` past the last state. |
 | `text_parse` | A text component, as NBT, from markup such as `<green>Hi <bold>{name}`. `kit.Text.parse` wraps it. | `unsupported` on worldgen workers. |
@@ -124,13 +127,13 @@ A call sees its own changes at once: players and entities where it moved them, b
 | `chunk_loaded` | Whether a chunk is loaded, in any world. Also in the region and global scopes. [`terrain_request`](worlds-and-blocks.md) asks for one that isn't, which comes a few ticks later. | `stale_handle` for a world that isn't loaded. |
 | `entity_world` | The world an entity is in. Also in the region scope. | `stale_handle` |
 | `entity_by_uuid` | A loaded entity, or an online player's, by its UUID. Only in the server scope. | `not_found` |
-| `player_has_played` | Whether a player has been on the server before. Only in the server scope. | |
+| `player_has_played` | Whether a player has been on the server before. Also in the net scope. | |
 | `players_known` | Everybody with saved data on the server, with when they were last saved. It reads the names of the files, so not every tick. Only in the server scope. | |
 | `chunk_load` | Loads a chunk before it returns, making it if nothing has. The server waits for it, off the plugin's budgets. 0 where it can't wait, as in the middle of an entity's tick, or once this tick has waited 15 seconds for plugins' [files](data-and-config.md) and chunks. The chunk may be there in a later tick. Needs `world_write`. Only in the server scope. | `stale_handle` for a world that isn't loaded. `bad_argument` past the world's edge. `unsupported` in a native plugin, for a chunk that isn't loaded. |
 | `world_uuid` | A world's own UUID, the same after a restart. Bukkit's `uid.dat` in the world's folder gives it where there is one. Also in the region and global scopes. | `wrong_phase` during the load. `stale_handle` |
-| `player_op_level` | An operator's level by UUID, online or not, and 0 for anyone else. Also in the region and global scopes. | `wrong_phase` during the load. |
+| `player_op_level` | An operator's level by UUID, online or not, and 0 for anyone else. Also in the region, global and net scopes. | `wrong_phase` during the load. |
 | `player_sound`, `world_sound` | Play a sound named as `/playsound` names it, under a `SOUND_CATEGORY_*` slider. Also in the region scope. | `bad_argument` for a name that isn't an ID or an unknown slider. |
-| `permission_check_default` | `permission_check`, with the caller's default for a node no plugin registered. Also in the region and global scopes. | `stale_handle` |
-| `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` and `level-name`. Also in the region and global scopes. | `wrong_phase` during the load. |
+| `permission_check_default` | `permission_check`, with the caller's default for a node no plugin registered. Also in the region, global and net scopes. | `stale_handle` |
+| `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` and `level-name`. Also in the region, global and net scopes. | `wrong_phase` during the load. |
 
 Signatures, scopes and layouts are in the reference: [Core](api/core.md), [Server, time and randomness](api/server.md), [Namespaced IDs](api/id.md) and [Text](api/text.md).

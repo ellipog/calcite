@@ -113,6 +113,7 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 | `permission` | 所需的节点，或空字符串。 |
 | `scope` | `"region"` 表示只有玩家能运行，在其所在区域中运行；`"global"` 表示在全局实例中运行，控制台和 RCON 也能运行。 |
 | `replace` | 布尔值，用于拥有 `whole_world` 的插件：即使原版已有 `/<name>` 也占用它，与 Bukkit 插件的命令一样。此时原版命令为 `/minecraft:<name>`，函数仍照旧使用它。Calcite 自己的名称不能占用。 |
+| `blocks` | 布尔值：命令方块和命令方块矿车也可以运行该命令，作用域须为 `"global"`。`CommandInput.block` 说明是哪一个运行的，`sender` 为 `Source.Console`。在其中，游戏自带的命令保留原名。 |
 | `namespace` | 插件某个[数据文件夹](data-and-config.md)的小写名称，例如 `shop`：此时命令为 `/shop:<name>`，而不是 `/<plugin>:<name>`。`path` 相同而 `namespace` 不同的是不同的命令，第一个使用短名称。需要 `data_folder` 能力。 |
 
 命令调用返回 `COMMAND_ANSWER_UNKNOWN` 时，表示对发送者来说没有这个命令，服务器会像对待未知命令那样回答。
@@ -176,9 +177,10 @@ impl Part for KitCommand {
 | --- | --- | --- |
 | `command_register(spec)` | 根据 NBT 规格注册一条命令：其字面路径、参数及其解析器、第一个可选参数、权限节点和作用域。返回命令的句柄。`@command` 会调用它。仅限全局实例的加载阶段。需要 `commands`。 | 规格无法读取时返回 `bad_layout`，原因写入服务器日志：路径超过 8 个词、某个词不是 1 到 64 个小写字母、数字、`_`、`-` 或 `.`（第一个词前面可以有一个 `/`）、参数超过 16 个、两个参数同名、`message` 参数的名称超过 16 个字符、限制与解析器不符，或使用了插件命令不能使用的解析器。插件已注册过该路径，或同一位置上有同名的字面量和参数时返回 `conflict`。插件 ID 含有 `.`（不能用作命令前缀）时返回 `bad_argument`。加载之后调用返回 `wrong_phase`。 |
 | `command_reply(text, failure)` | 回复当前命令的运行者，`failure` 为 true 时显示为红色。`text` 是 NBT 文本组件。回复在调用返回时按顺序发送，调用失败时丢弃。区域或全局实例。 | `text` 不是文本组件或超过 1 MiB 时返回 `bad_argument`。调用排队的更改超过 8 MiB 后返回 `budget_exceeded`。 |
-| `command_run_console(line)` | 将不带 `/` 的命令加入队列，在同步屏障处以控制台身份执行。失败的回调所排入的命令会被丢弃。全局实例。需要 `console`，它可以运行任何现有的命令，因此设为 `require-trusted-plugins=true` 时，管理员必须[授予它](capabilities-and-budgets.md#capabilities)或信任该插件。 | 空行或包含换行符时返回 `bad_argument`；调用耗尽效果预算时返回 `budget_exceeded`。 |
+| `command_run_console(line)` | 将不带 `/` 的命令加入队列，在同步屏障处以控制台身份执行。失败的回调所排入的命令会被丢弃。在 `"player_quit"` 中请求的命令会在玩家仍在场时执行，它对玩家的改动会被保存。全局实例。需要 `console`，它可以运行任何现有的命令，因此设为 `require-trusted-plugins=true` 时，管理员必须[授予它](capabilities-and-budgets.md#capabilities)或信任该插件。 | 空行或包含换行符时返回 `bad_argument`；调用耗尽效果预算时返回 `budget_exceeded`。 |
 | `command_add(spec)` | 在插件加载完成后注册命令，规格与 `command_register` 接受的相同。玩家最迟在下一个 tick 即可使用。失败的回调不会注册任何命令。全局实例。 | 与 `command_register` 相同；超过 4096 条命令时返回 `budget_exceeded`。 |
 | `command_remove(command)` | 撤回插件注册的命令。全局实例。 | 插件没有该命令时返回 `stale_handle`。 |
+| `command_names()` | 全部命令的名称，包括服务器自带的和插件的，为由字符串组成的 NBT 列表。插件的命令还会以 `<命名空间>:<名称>` 的形式出现。区域、全局实例和 net。 | 加载期间返回 `wrong_phase`。 |
 | `player_run_command(player, line)` | 将不带 `/` 的命令加入队列，在同步屏障处以玩家身份执行，如同玩家亲自输入，但不会触发 `"command_preprocess"`。玩家拥有请求时的权限，即使同一次调用随后将其收回。区域或全局实例。需要 `player_admin`。 | 空行或包含换行符时返回 `bad_argument`；玩家已离开时返回 `stale_handle`。 |
 | `permission_register(node, granted_to)` | 注册一个节点及其 `PermissionDefault`。再次注册会更改其默认值。`@permission` 会调用它。仅限全局实例的加载阶段。 | 节点无效或默认值大于 5 时返回 `bad_argument`。节点已由其他插件注册时返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 | `permission_register_namespace(prefix, granted_to)` | 为 `prefix` 下的每个节点设置默认值，包括之后才首次使用的节点，例如 `homes.warp` 下的 `homes.warp.spawn`。不包括前缀本身。在插件卸载之前一直有效。仅限全局实例的加载阶段。 | 前缀不是插件的 ID 且不在其下、超过 126 字节，或默认值大于 5 时返回 `bad_argument`。加载之后调用返回 `wrong_phase`。 |

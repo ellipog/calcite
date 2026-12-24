@@ -226,7 +226,7 @@ And these only change what a player's client shows, until the server next sends 
 | `show_block`, `show_blocks` | Other blocks. | `pos` and `state`, or `blocks`, an int array of `x`, `y`, `z` and state for each. |
 | `show_tile` | Other data in a block entity. | `pos`, `type` and `data`. |
 | `show_crack` | A block being broken. | `pos`, `id`, a number for each block shown, and `stage`, 0 to 9. |
-| `show_level_event` | A level event. | `pos`, `event` and `data`. |
+| `show_level_event` | A level event. | `pos`, `event` and `data`, or `record`, the item of the disc whose song an event takes. |
 | `show_experience` | Another experience bar. | `progress`, `level` and `total`. |
 | `show_health` | Other hearts and food, or their own again. | `health`, `food` and `saturation`. |
 | `health_scale` | Full health as this many points, two for a heart, until they leave. | `scale` and `on`. |

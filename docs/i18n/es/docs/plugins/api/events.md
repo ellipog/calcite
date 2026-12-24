@@ -159,6 +159,11 @@ Un jugador está reapareciendo.
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `world` | [`handle:world`](README.md#handles) | sí | El mundo en el que reaparece el jugador. |
 | `at` | `vec3` | sí | La posición de reaparición del jugador. |
+| `yaw` | `f32` | sí | Hacia dónde mirará. Desde la 1.21. |
+| `pitch` | `f32` | sí | Cuánto hacia arriba o hacia abajo. Desde la 1.21. |
+| `kind` | `str` | no | Dónde reaparece: `bed`, `anchor`, `forced` para un lugar que le dio un comando o un plugin, o `world`. Desde la 1.21. |
+| `missing` | `bool` | no | Si su cama o su nexo ya no está. Desde la 1.21. |
+| `ends` | `bool` | no | Si viene de los créditos del End y no de morir. Desde la 1.21. |
 
 ## player_chat
 
@@ -393,6 +398,7 @@ Una entidad está a punto de entrar en su mundo. Cancelar lo impide, y quitarla 
 | `stack` | `item` | no | El objeto que sostiene `placer`. Lo envían los servidores desde la 1.21. Opcional. |
 | `made_of` | [`handle:entity`](README.md#handles) | no | La entidad que se convierte en esta. `why` dice cómo: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` o `sheared`. Sigue ahí, y se queda si se cancela. Lo envían los servidores desde la 1.21. Opcional. |
 | `dropper` | [`handle:entity`](README.md#handles) | no | La entidad que lo suelta, si es un objeto. Lo envían los servidores desde la 1.21. Opcional. |
+| `bolt` | [`handle:entity`](README.md#handles) | no | El rayo que hace que `made_of` se convierta en esta. Lo envían los servidores desde la 1.21. Opcional. |
 
 ## entity_remove
 
@@ -420,6 +426,7 @@ Un jugador o una criatura está a punto de recibir daño. Si lo cancelas, es com
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad. |
 | `source` | [`handle:registry_entry`](README.md#handles) | no | El tipo de daño. |
 | `attacker` | [`handle:entity`](README.md#handles) | no | La entidad atacante, si la hay. Opcional. |
+| `direct` | [`handle:entity`](README.md#handles) | no | Lo que le dio, si no es `attacker`, como la flecha. Lo envían los servidores desde la 1.21. Opcional. |
 | `amount` | `f32` | sí | El daño antes del escudo y la armadura. Durante el enfriamiento de daño es solo lo que supera al golpe anterior. Finito y como mínimo 0. |
 | `knockback` | `f64` | sí | La intensidad del empujón que acompaña al daño. Finita y como mínimo 0. |
 
@@ -543,7 +550,12 @@ Un jugador u otra entidad va a atravesar un portal, antes de que se construya la
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad. |
 | `from` | [`handle:world`](README.md#handles) | no | El mundo del que sale la entidad. |
-| `to` | [`handle:world`](README.md#handles) | no | El mundo al que va. |
+| `to` | [`handle:world`](README.md#handles) | sí | El mundo al que va. |
+| `kind` | `str` | no | De qué tipo: `nether`, `end` o `gateway`. Solo para un jugador, desde la 1.21. Opcional. |
+| `at` | `vec3` | sí | Adónde lo lleva, antes de buscar allí una salida. Se puede cambiar para un portal del Nether. Solo para un jugador, desde la 1.21. Opcional. |
+| `search_radius` | `i32` | sí | A qué distancia busca allí un portal, en bloques, 256 como mucho. Solo para un portal del Nether, desde la 1.21. Opcional. |
+| `creates` | `bool` | sí | Si se construye un portal cuando no hay ninguno. Sin él no va a ninguna parte. Solo para un portal del Nether, desde la 1.21. Opcional. |
+| `creation_radius` | `i32` | sí | A qué distancia busca sitio para construir uno, 64 como mucho. Solo para un portal del Nether, desde la 1.21. Opcional. |
 
 ## chunk_load
 
@@ -1475,6 +1487,7 @@ Una barca o una vagoneta está a punto de recibir daño de un ataque, un proyect
 | `entity` | [`handle:entity`](README.md#handles) | no | La barca o la vagoneta. |
 | `source` | [`handle:registry_entry`](README.md#handles) | no | El tipo de daño. |
 | `attacker` | [`handle:entity`](README.md#handles) | no | Quien lo causó. Opcional. |
+| `direct` | [`handle:entity`](README.md#handles) | no | Lo que le dio, si no es `attacker`, como la flecha. Opcional. |
 | `amount` | `f32` | sí | El daño. Un cambio no cuenta si `breaks` es verdadero. |
 | `breaks` | `bool` | no | Si está a punto de romperse. |
 
@@ -1491,6 +1504,7 @@ Un cuadro, un marco, el nudo de una correa o un cojín está a punto de romperse
 | `entity` | [`handle:entity`](README.md#handles) | no | Lo que cuelga ahí. |
 | `cause` | `str` | no | `physics` si ya nada lo sostiene, `obstruction` si hay algo en su sitio, `entity`, `explosion` o `default`. |
 | `by` | [`handle:entity`](README.md#handles) | no | Quién o qué lo rompe. Opcional. |
+| `direct` | [`handle:entity`](README.md#handles) | no | Lo que le dio, si no es `by`, como la flecha. Opcional. |
 | `source` | [`handle:registry_entry`](README.md#handles) | no | El tipo de daño, si recibe daño. Opcional. |
 | `item` | `bool` | no | Si solo cae el objeto del marco y el marco se queda. |
 
@@ -1709,6 +1723,104 @@ Un reinicio en caliente está a punto de guardar el mundo y entregar sus jugador
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
 | 112 | 1.21 | global | no | `core` |
+
+## item_despawn
+
+Un objeto lleva cinco minutos ahí y está a punto de desaparecer. Cancelar lo deja el mismo tiempo otra vez.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 113 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | El objeto. |
+| `at` | `vec3` | no | Dónde está. |
+
+## potion_splash
+
+Una poción arrojada se rompió, antes de que le haga nada a nadie. Cancelar evita sus efectos y su agua, y que una persistente deje una nube. El fuego del lugar donde cayó ya está apagado.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 114 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | La poción. |
+| `world` | [`handle:world`](README.md#handles) | no | Su mundo. |
+| `at` | `vec3` | no | Dónde está. |
+| `hit` | [`handle:entity`](README.md#handles) | no | La entidad a la que dio. Opcional. |
+| `pos` | `block_pos` | no | El bloque en el que dio. Opcional. |
+| `face` | [`enum:Face`](types.md#face) | no | La cara de ese bloque. Opcional. |
+| `lingering` | `bool` | no | Si es una poción persistente. |
+| `targets` | [`list:handle:entity`](README.md#handles) | sí | Quienes reciben sus efectos, si los tiene: criaturas y jugadores cercanos. Un manejador puede añadir otros del mismo mundo. Vacía para una poción persistente. |
+| `strengths` | `nbt` | sí | Una lista de números decimales, uno por cada uno de `targets`: con qué fuerza les llega, hasta 1. Los que tienen 0 no reciben nada. |
+| `hurt` | [`list:handle:entity`](README.md#handles) | sí | A quienes daña su agua. Un manejador puede quitar algunos y añadir otras criaturas. Opcional. |
+| `put_out` | [`list:handle:entity`](README.md#handles) | sí | Quienes arden y su agua apaga. Opcional. |
+| `refreshed` | [`list:handle:entity`](README.md#handles) | sí | Los ajolotes a los que su agua da aire. Opcional. |
+| `cloud` | [`handle:entity`](README.md#handles) | no | La nube que deja una poción persistente. Aún no está en el mundo, y un manejador puede cambiarla. Opcional. |
+
+## entity_breed
+
+Dos animales o aldeanos están a punto de tener una cría. Cancelar impide que nazca. `entity_spawn` llega después. No se envía para los que ponen huevos o desovan: tortugas, ranas y olfateadores.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 115 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | La cría. Aún no está en el mundo, y un manejador puede cambiarla. |
+| `mother` | [`handle:entity`](README.md#handles) | no | Quien la tiene. |
+| `father` | [`handle:entity`](README.md#handles) | no | El otro. |
+| `breeder` | [`handle:player`](README.md#handles) | no | El jugador que les dio de comer. Opcional. |
+| `xp` | `i32` | sí | La experiencia que da, 0 si no da ninguna. |
+
+## player_totem
+
+Un jugador está a punto de morir si no lo salva un tótem de la inmortalidad. Se envía tanto si tiene uno en la mano como si no, pero no para aquello de lo que un tótem nunca salva, como el vacío y `/kill`.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 116 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | La mano que tiene el tótem. Se omite si no lo tiene ninguna. Opcional. |
+| `saves` | `bool` | sí | Si sobrevive, lo que gasta el tótem. Un manejador también puede salvarlo sin tenerlo. |
+
+## slime_split
+
+Un slime, un cubo de magma o un cubo de azufre murió y está a punto de dividirse en otros más pequeños. Cancelar hace que no quede ninguno.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 117 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `body` | `nbt` | no | Lo que era, tal como lo da `entity_body`, sin todo lo que llevaba o hacía. Ya no está. |
+| `world` | [`handle:world`](README.md#handles) | no | Su mundo. |
+| `count` | `i32` | sí | En cuántos se divide, hasta 1024. |
+
+## stand_swap
+
+Un jugador está a punto de darle algo a un soporte para armaduras, quitarle algo, o ambas cosas. Cancelar deja a los dos como están.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 118 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `entity` | [`handle:entity`](README.md#handles) | no | El soporte para armaduras. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | La mano que usa. |
+| `slot` | `str` | no | En qué parte del soporte: `mainhand`, `offhand`, `feet`, `legs`, `chest` o `head`. |
+| `held` | `item` | no | Lo que sostiene el jugador. Opcional. |
+| `has` | `item` | no | Lo que el soporte tiene ahí. Opcional. |
 
 ## menu_drag
 
@@ -2414,3 +2526,250 @@ Un jugador ha escrito en un libro o lo ha firmado, y el servidor está a punto d
 | `before` | `item` | no | El libro tal como está. |
 | `after` | `item` | sí | El libro tal como quedará. |
 | `signing` | `bool` | no | Si lo firmó, lo que lo convierte en un libro escrito. |
+
+## player_game_mode
+
+El modo de juego de un jugador está a punto de cambiar. Si se cancela, se queda en el que está.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 182 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `from` | [`enum:GameMode`](types.md#gamemode) | no | El modo de juego en el que está. |
+| `to` | [`enum:GameMode`](types.md#gamemode) | no | El modo de juego en el que va a estar. |
+| `cause` | `str` | no | Por qué: `command`, `switcher` para el menú del propio cliente, `default` para un modo de juego en el que el servidor pone a todos, `hardcore` para una muerte en modo extremo, o `plugin`. |
+
+## player_jump
+
+Un jugador ha saltado, antes del `player_move` del mismo movimiento. Si se cancela, vuelve a donde estaba, mirando hacia donde miraba.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 183 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `from` | `vec3` | no | La posición anterior del jugador. |
+| `to` | `vec3` | no | La posición a la que va el jugador. |
+| `from_yaw` | `f32` | no | El ángulo horizontal antes del cambio. |
+| `from_pitch` | `f32` | no | El ángulo vertical antes del cambio. |
+| `to_yaw` | `f32` | no | El ángulo horizontal después del cambio. |
+| `to_pitch` | `f32` | no | El ángulo vertical después del cambio. |
+
+## elytra_boost
+
+Un jugador que planea está a punto de usar un cohete para ir más rápido. Si se cancela, sigue como estaba, con el cohete en la mano.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 184 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `item` | `item` | no | La pila de la que sale el cohete. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | La mano que la sostiene. |
+| `uuid` | `str` | no | El UUID que tendrá el cohete como entidad. Todavía no está en el mundo. |
+| `nbt` | `nbt` | no | Lo que guardará el cohete. |
+| `spends` | `bool` | sí | Si el cohete se quita de la pila. |
+
+## egg_throw
+
+Un huevo que lanzó un jugador ha dado en algo, salga algo de él o no.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 185 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | Quien lo lanzó. |
+| `uuid` | `str` | no | El UUID del huevo como entidad. |
+| `nbt` | `nbt` | no | Lo que guarda el huevo. |
+| `hatches` | `bool` | sí | Si sale algo de él. |
+| `count` | `i32` | sí | Cuántos salen, 127 como mucho. |
+
+## sign_open
+
+Un jugador está a punto de editar un cartel, y su cliente de abrir el editor. Si se cancela, no se abre.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 186 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `pos` | `block_pos` | no | El cartel. |
+| `front` | `bool` | no | Si se escribe en la parte delantera. |
+| `cause` | `str` | no | Por qué: `place` para un cartel que acaba de colocar, o `use` para uno en el que hizo clic. |
+
+## deep_sleep
+
+Un jugador ha dormido lo suficiente para ayudar a que pase la noche. Si se cancela, no cuenta hasta que se levante y vuelva a acostarse.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 187 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+
+## flower_pot
+
+Un jugador está a punto de poner una planta en una maceta o de sacarla. Si se cancela, la maceta y lo que lleva en la mano quedan como están.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 188 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `pos` | `block_pos` | no | La maceta. |
+| `item` | `item` | no | La planta. |
+| `places` | `bool` | no | Si se pone, y no se saca. |
+
+## move_failed
+
+El servidor está a punto de rechazar un movimiento de un jugador y devolverlo a donde estaba.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 189 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `from` | `vec3` | no | La posición anterior del jugador. |
+| `to` | `vec3` | no | La posición a la que va el jugador. |
+| `from_yaw` | `f32` | no | El ángulo horizontal antes del cambio. |
+| `from_pitch` | `f32` | no | El ángulo vertical antes del cambio. |
+| `to_yaw` | `f32` | no | El ángulo horizontal después del cambio. |
+| `to_pitch` | `f32` | no | El ángulo vertical después del cambio. |
+| `reason` | `str` | no | Por qué: `too_quickly`, `wrongly` si el servidor acaba en otro sitio que el cliente, o `into_block`. |
+| `allowed` | `bool` | sí | Ponlo en true para aceptar el movimiento de todos modos. |
+| `logged` | `bool` | sí | Si el servidor registra su aviso. No tiene ninguno para `into_block`. |
+
+## player_velocity
+
+El servidor está a punto de decirle al cliente de un jugador cómo se mueve, como tras un golpe, una explosión o un empujón de un plugin. Si se cancela, su cliente no se entera y sigue como estaba.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 190 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `velocity` | `vec3` | sí | Su movimiento, en bloques por tick. |
+
+## player_riptide
+
+Un jugador suelta un tridente con Propulsión acuática y está a punto de salir impulsado. Su cliente ya ha empezado por su cuenta, así que cancelarlo solo lo evita en el servidor.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 191 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `item` | `item` | no | El tridente. |
+| `velocity` | `vec3` | no | Lo que se suma a su movimiento, en bloques por tick. |
+
+## advancement_done
+
+Un jugador ha completado un progreso y ya tiene sus recompensas. A continuación se avisa a todos. Los progresos que solo dan recetas también llegan aquí.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 192 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `advancement` | `str` | no | El ID del progreso. |
+| `message` | `text` | sí | Lo que se dice a todos. Se omite si no se avisa a nadie. Opcional. |
+
+## advancement_criterion
+
+Un jugador ha obtenido uno de los criterios de un progreso, o lo ha perdido. Si se cancela, se deshace antes de que se complete el progreso que ese criterio completaría.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 193 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `advancement` | `str` | no | El ID del progreso. |
+| `criterion` | `str` | no | El nombre del criterio. |
+| `granted` | `bool` | no | Si lo ha obtenido. Falso cuando se le quita. |
+
+## block_harvest
+
+Un jugador está a punto de recoger las bayas de un arbusto de bayas dulces o de unas enredaderas de cueva, que siguen ahí. Si se cancela, las bayas se quedan.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 194 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `pos` | `block_pos` | no | El arbusto o la enredadera. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | La mano que usa. |
+| `items` | `list:item` | sí | Lo que se recoge. |
+
+## bucket_entity
+
+Un jugador está a punto de meter un pez, un ajolote, un renacuajo o un cubo de azufre en un cubo. Si se cancela, se queda donde está y el cubo no cambia.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 195 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `entity` | [`handle:entity`](README.md#handles) | no | El mob. |
+| `item` | `item` | no | El cubo que lleva en la mano. |
+| `result` | `item` | no | El cubo con el mob dentro. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | La mano que sostiene el cubo. |
+
+## recipe_discover
+
+Un jugador está a punto de recibir en su libro de recetas una receta que no tenía. Si se cancela, no se añade.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 196 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `recipe` | `str` | no | El ID de la receta. |
+| `notify` | `bool` | sí | Si el cliente se lo muestra al jugador. |
+
+## inventory_slot_change
+
+Ha cambiado lo que contiene una casilla del inventario de un jugador, sea cual sea la causa. El servidor se da cuenta al poner al día el cliente del jugador, así que una casilla que cambia dos veces antes de eso llega una sola vez.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 197 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `slot` | `i32` | no | La casilla, tal como las cuentan las llamadas de inventario. |
+| `raw_slot` | `i32` | no | La casilla en el menú que tiene abierto, o en el de su propio inventario. |
+| `old` | `item` | no | Lo que contenía. Se omite si estaba vacía. Opcional. |
+| `item` | `item` | no | Lo que contiene ahora. Se omite si está vacía. Opcional. |
+| `triggers` | `bool` | sí | Si los progresos que miran el inventario se enteran. |

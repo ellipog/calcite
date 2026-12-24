@@ -197,7 +197,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 `"resource_pack_status"` は、クライアントがリソースパックをどうしたと報告しているかを通知します。`pack` はパックの UUID、`action` はその状態です。プレイヤーのコンフィグレーション中は `connection` があり、ネットワークスコープで実行されます。プレイ中は `player` があり、プレイヤーのリージョンで実行されます。`NetCtx` のハンドラーは前者だけ、`RegionCtx` のハンドラーは後者だけを受けます。`u64` のハンドラーは両方を受け、どちらのフィールドがあるかを確認します。必須のパックについてのサーバーの動作は変わりません。
 
-`"player_login"` は、サーバーがプレイヤーの BAN、ホワイトリスト、空きがあるかを確認したあとに発火します。サーバーがログインを拒否する場合、イベントは最初からキャンセルされた状態で、サーバーの理由を持っています。キャンセルを取り消すと、プレイヤーは拒否の原因になったチェックを通れますが、サーバーのほかのチェックはそのまま適用されます。サーバーが通したログインをキャンセルすると、`reason` で拒否されます。
+`"player_login"` は、サーバーがプレイヤーの BAN、ホワイトリスト、空きがあるかを確認したあとに発火します。サーバーがログインを拒否する場合、イベントは最初からキャンセルされた状態で、サーバーの理由を持っています。キャンセルを取り消すと、プレイヤーは拒否の原因になったチェックを通れますが、サーバーのほかのチェックはそのまま適用されます。サーバーが通したログインをキャンセルすると、`reason` で拒否されます。プレイヤーはまだオンラインではありませんが、ハンドラーは `player_op_level` と `permission_check_default` でそのプレイヤーについて問い合わせられます。
 
 1 tick に発火する `"player_login"` は最大 16 件です。それを超えたログインや、ハンドラーが実行されなかったログインは、下の `"pre_auth"` と同じように後の tick まで待ちます。1 つのアドレスから待てるログインは一度に 1 件です。
 
@@ -217,7 +217,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"tab_complete"` | いいえ | `player`, `command`, `suggestions`* |
 | `"player_teleport"` | はい | `player`, `from`, `to`*, `to_world`*, `cause` |
 | `"player_change_world"` | いいえ | `player`, `from`, `to` |
-| `"player_respawn"` | いいえ | `player`, `world`*, `at`* |
+| `"player_respawn"` | いいえ | `player`, `world`*, `at`*, `yaw`*, `pitch`*, `kind`, `missing`, `ends` |
 | `"player_death"` | いいえ | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`? |
 | `"player_chat"` | はい | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
 | `"command_preprocess"` | はい | `player`?, `command`*, `rcon`? |
@@ -238,6 +238,22 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"player_step"` | はい | `player`, `pos` |
 | `"lectern_take"` | はい | `player`, `pos`, `item` |
 | `"book_edit"` | はい | `player`, `slot`, `before`, `after`*, `signing` |
+| `"player_game_mode"` | はい | `player`, `from`, `to`, `cause` |
+| `"player_jump"` | はい | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
+| `"elytra_boost"` | はい | `player`, `item`, `hand`, `uuid`, `nbt`, `spends`* |
+| `"egg_throw"` | いいえ | `player`, `uuid`, `nbt`, `hatches`*, `count`* |
+| `"sign_open"` | はい | `player`, `pos`, `front`, `cause` |
+| `"deep_sleep"` | はい | `player` |
+| `"flower_pot"` | はい | `player`, `pos`, `item`, `places` |
+| `"move_failed"` | いいえ | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch`, `reason`, `allowed`*, `logged`* |
+| `"player_velocity"` | はい | `player`, `velocity`* |
+| `"player_riptide"` | はい | `player`, `item`, `velocity` |
+| `"advancement_criterion"` | はい | `player`, `advancement`, `criterion`, `granted` |
+| `"advancement_done"` | いいえ | `player`, `advancement`, `message`*? |
+| `"block_harvest"` | はい | `player`, `pos`, `hand`, `items`* |
+| `"bucket_entity"` | はい | `player`, `entity`, `item`, `result`, `hand` |
+| `"recipe_discover"` | はい | `player`, `recipe`, `notify`* |
+| `"inventory_slot_change"` | いいえ | `player`, `slot`, `raw_slot`, `old`?, `item`?, `triggers`* |
 | `"player_hide"` | いいえ | `player`, `uuid`, `hidden` |
 | `"player_bed"` | はい | `player`, `world`, `pos`, `what`, `result` |
 | `"player_fish"` | はい | `player`, `hook`, `state`, `caught`?, `xp`*, `hand` |
@@ -435,12 +451,12 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 
 | イベント | キャンセル可能 | フィールド |
 | --- | --- | --- |
-| `"entity_spawn"` | はい | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`? |
+| `"entity_spawn"` | はい | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`? |
 | `"entity_shear"` | はい | `player`, `entity`, `item`, `hand` |
 | `"entity_shoot"` | はい | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |
 | `"entity_change_block"` | はい | `entity`, `world`, `pos`, `from`, `state` |
 | `"entity_remove"` | いいえ | `entity`, `reason` |
-| `"entity_damage"` | はい | `entity`, `source`, `attacker`?, `amount`*, `knockback`* |
+| `"entity_damage"` | はい | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `knockback`* |
 | `"entity_death"` | いいえ | `entity`, `killer`?, `weapon`?, `drops`*, `xp`*, `source`?, `attacker`?, `direct`? |
 | `"entity_heal"` | はい | `entity`, `amount`*, `reason` |
 | `"effect_apply"` | はい | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`?, `potion`?, `source_uuid`?, `flags`*, `current_duration`?, `current_amplifier`?, `current_flags`?, `cloud_uuid`? |
@@ -457,13 +473,19 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 | `"entity_combust"` | はい | `entity`, `seconds`*, `by`?, `why` |
 | `"entity_interact"` | はい | `entity`, `world`, `pos`, `how` |
 | `"entity_mount"` | はい | `entity`, `vehicle`, `on`, `asked` |
-| `"vehicle_damage"` | はい | `entity`, `source`, `attacker`?, `amount`*, `breaks` |
-| `"hanging_break"` | はい | `entity`, `cause`, `by`?, `source`?, `item` |
+| `"vehicle_damage"` | はい | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `breaks` |
+| `"hanging_break"` | はい | `entity`, `cause`, `by`?, `direct`?, `source`?, `item` |
 | `"entity_leash"` | はい | `entity`, `holder`?, `player`?, `hand`?, `why` |
 | `"entity_tame"` | はい | `entity`, `owner` |
 | `"creeper_charge"` | はい | `entity`, `bolt`? |
 | `"entity_knockback"` | はい | `entity`, `by`?, `direct`?, `source`?, `why`, `strength`, `push`* |
-| `"portal_use"` | はい | `entity`, `from`, `to` |
+| `"item_despawn"` | はい | `entity`, `at` |
+| `"potion_splash"` | はい | `entity`, `world`, `at`, `hit`?, `pos`?, `face`?, `lingering`, `targets`*, `strengths`*, `hurt`*?, `put_out`*?, `refreshed`*?, `cloud`? |
+| `"entity_breed"` | はい | `entity`, `mother`, `father`, `breeder`?, `xp`* |
+| `"player_totem"` | いいえ | `player`, `hand`?, `saves`* |
+| `"slime_split"` | はい | `body`, `world`, `count`* |
+| `"stand_swap"` | はい | `player`, `entity`, `hand`, `slot`, `held`?, `has`? |
+| `"portal_use"` | はい | `entity`, `from`, `to`*, `kind`?, `at`*?, `search_radius`*?, `creates`*?, `creation_radius`*? |
 
 `"entity_remove"` は、ハンドラーを読み込めますが、まだ発火しません。
 
@@ -640,4 +662,4 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 
 再読み込みが確定すると、`reason` が `reload` の`"plugin_disabled"`、続いて`"plugin_enabled"`が届きます。読み込みや置き換えが拒否された場合、有効化や再読み込みの通知は届きません。障害で無効になった場合、時間または燃料の上限超過は `budget`、パニックやエラーの戻り値は `faults` です。通知は失敗した呼び出しを抜けた後、次のティック、または再読み込みや停止の前に届きます。リスナーの障害による通知は現在の通知が終わるまで待ちます。最終停止は逆順で行い、まだ動作しているリスナーだけに `unload` を通知します。取り消し可能な引き継ぎではアンロードを通知しません。
 
-現在発火するもの：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_burn"`、`"block_dispense"`、`"block_fade"`、`"block_form"`、`"block_grow"`、`"block_ignite"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"block_spread"`、`"book_edit"`、`"brew"`、`"brew_fuel"`、`"brew_start"`、`"bucket_use"`、`"cauldron_change"`、`"chunk_entities"`、`"chunk_load"`、`"chunk_unload"`、`"chunk_view"`、`"client_channels"`、`"client_options"`、`"client_payload"`、`"command_preprocess"`、`"commands_sent"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"creative_slot"`、`"creeper_charge"`、`"datapack_reload"`、`"effect_apply"`、`"enchant_item"`、`"enchant_offers"`、`"entity_change_block"`、`"entity_combust"`、`"entity_damage"`、`"entity_death"`、`"entity_heal"`、`"entity_interact"`、`"entity_knockback"`、`"entity_leash"`、`"entity_mount"`、`"entity_shear"`、`"entity_shoot"`、`"entity_spawn"`、`"entity_tame"`、`"entity_target"`、`"explosion"`、`"explosion_blocks"`、`"falling_block_land"`、`"fluid_change"`、`"fluid_flow"`、`"furnace_burn"`、`"furnace_extract"`、`"furnace_smelt"`、`"furnace_start"`、`"game_event"`、`"hanging_break"`、`"hopper_pickup"`、`"hot_restart_adopt"`、`"inventory_click"`、`"inventory_close"`、`"item_break"`、`"item_consumed"`、`"item_damage"`、`"item_drop"`、`"item_mend"`、`"item_move"`、`"item_pickup"`、`"item_pickup_committed"`、`"lectern_take"`、`"menu_drag"`、`"menu_result"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_attack_entity"`、`"player_bed"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_dig_abort"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_fish"`、`"player_food"`、`"player_hide"`、`"player_hit_block"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_release_item"`、`"player_respawn"`、`"player_slot_change"`、`"player_step"`、`"player_swing"`、`"player_teleport"`、`"player_toggle"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_create"`、`"portal_use"`、`"pre_auth"`、`"projectile_hit"`、`"redstone_change"`、`"resource_pack_status"`、`"restart_handoff"`、`"rule_change"`、`"server_started"`、`"server_stopping"`、`"sign_change"`、`"sponge_absorb"`、`"status_ping"`、`"structure_grow"`、`"swap_hands"`、`"tab_complete"`、`"terrain_wanted"`、`"tick_end"`、`"tick_start"`、`"time_skip"`、`"tnt_prime"`、`"trade_select"`、`"unknown_command"`、`"vehicle_damage"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_load"`、`"world_restore_result"`、`"world_unload"`。サーバーはほかのイベントをまだ発火しません。
+現在発火するもの：`"advancement_criterion"`、`"advancement_done"`、`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_burn"`、`"block_dispense"`、`"block_fade"`、`"block_form"`、`"block_grow"`、`"block_harvest"`、`"block_ignite"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"block_spread"`、`"book_edit"`、`"brew"`、`"brew_fuel"`、`"brew_start"`、`"bucket_entity"`、`"bucket_use"`、`"cauldron_change"`、`"chunk_entities"`、`"chunk_load"`、`"chunk_unload"`、`"chunk_view"`、`"client_channels"`、`"client_options"`、`"client_payload"`、`"command_preprocess"`、`"commands_sent"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"creative_slot"`、`"creeper_charge"`、`"datapack_reload"`、`"deep_sleep"`、`"effect_apply"`、`"egg_throw"`、`"elytra_boost"`、`"enchant_item"`、`"enchant_offers"`、`"entity_breed"`、`"entity_change_block"`、`"entity_combust"`、`"entity_damage"`、`"entity_death"`、`"entity_heal"`、`"entity_interact"`、`"entity_knockback"`、`"entity_leash"`、`"entity_mount"`、`"entity_shear"`、`"entity_shoot"`、`"entity_spawn"`、`"entity_tame"`、`"entity_target"`、`"explosion"`、`"explosion_blocks"`、`"falling_block_land"`、`"flower_pot"`、`"fluid_change"`、`"fluid_flow"`、`"furnace_burn"`、`"furnace_extract"`、`"furnace_smelt"`、`"furnace_start"`、`"game_event"`、`"hanging_break"`、`"hopper_pickup"`、`"hot_restart_adopt"`、`"inventory_click"`、`"inventory_close"`、`"inventory_slot_change"`、`"item_break"`、`"item_consumed"`、`"item_damage"`、`"item_despawn"`、`"item_drop"`、`"item_mend"`、`"item_move"`、`"item_pickup"`、`"item_pickup_committed"`、`"lectern_take"`、`"menu_drag"`、`"menu_result"`、`"move_failed"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_attack_entity"`、`"player_bed"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_dig_abort"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_fish"`、`"player_food"`、`"player_game_mode"`、`"player_hide"`、`"player_hit_block"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_jump"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_release_item"`、`"player_respawn"`、`"player_riptide"`、`"player_slot_change"`、`"player_step"`、`"player_swing"`、`"player_teleport"`、`"player_toggle"`、`"player_totem"`、`"player_transfer"`、`"player_use_item"`、`"player_velocity"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_create"`、`"portal_use"`、`"potion_splash"`、`"pre_auth"`、`"projectile_hit"`、`"recipe_discover"`、`"redstone_change"`、`"resource_pack_status"`、`"restart_handoff"`、`"rule_change"`、`"server_started"`、`"server_stopping"`、`"sign_change"`、`"sign_open"`、`"slime_split"`、`"sponge_absorb"`、`"stand_swap"`、`"status_ping"`、`"structure_grow"`、`"swap_hands"`、`"tab_complete"`、`"terrain_wanted"`、`"tick_end"`、`"tick_start"`、`"time_skip"`、`"tnt_prime"`、`"trade_select"`、`"unknown_command"`、`"vehicle_damage"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_load"`、`"world_restore_result"`、`"world_unload"`。サーバーはほかのイベントをまだ発火しません。

@@ -9,16 +9,16 @@ module test.plugin_registries
 
 import chat.component.{Component}
 import nbt.snbt.{parse, parse_compound}
-import nbt.tag.{Tag}
-import plugin.abi_v1.{CAP_REGISTRIES, FEATURES_ALL, STATUS_BUDGET_EXCEEDED}
+import nbt.tag.{Accounter, Tag, read_any}
+import plugin.abi_v1.{CAP_REGISTRIES, FEATURES_ALL, SCOPE_GLOBAL, STATUS_BUDGET_EXCEEDED}
 import plugin.host.{Bindings, HostBox, collect_effects}
-import plugin.abi_v1.{AbiHandle, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_FLUID, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_RECIPE_SERIALIZER, REGISTRY_RECIPE_TYPE, REGISTRY_SOUND_EVENT, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_OK, STATUS_WRONG_PHASE}
+import plugin.abi_v1.{AbiHandle, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_FLUID, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_RECIPE_SERIALIZER, REGISTRY_RECIPE_TYPE, REGISTRY_SOUND_EVENT, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_NOT_FOUND, STATUS_OK, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE}
 import plugin.registries.{Def, PluginRegistries, REGISTRY_COUNT, RemapTable, entry_handle, entry_of}
 import plugin.value_codec.{Codec}
 import protocol.wire.{Reader, Writer}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
-import registry.registry.{Registry}
+import registry.registry.{Registry, Tag as RegistryTag}
 import resources.identifier.{Identifier}
 import server.log.{Entry}
 import storage.chunk.{ChunkData, ChunkFormat}
@@ -347,6 +347,64 @@ fn vanilla_names(regs: Registries) {
     yes(effects.load!.custom.custom_count(REGISTRY_ENCHANTMENT) == 1, "only the new name is registered")
 }
 
+// What a plugin reads of the registries by their names (CAL-2835): the IDs in one and its tags, a
+// data pack's entry as its file has it, with what clients aren't sent, and a plugin's own.
+fn by_name() {
+    var regs = registries()
+    var kinds = Registry.new(Identifier { namespace: "minecraft", path: "enchantment" }, true)
+    kinds.add(Identifier { namespace: "pack", path: "keen" }, some(1))
+    kinds.contents.push(def("\{weight: 7, max_level: 3\}"))
+    kinds.add(Identifier { namespace: "pack", path: "dull" }, some(1))
+    kinds.contents.push(def("\{weight: 1\}"))
+    kinds.full.push(List<u8>())
+    kinds.full.push(def("\{weight: 1, hidden: 1b\}"))
+    kinds.tags.push(RegistryTag { name: Identifier { namespace: "pack", path: "sharp" }, values: [1, 0] })
+    regs.synced.push(kinds)
+    var custom = PluginRegistries.of(regs, STATE_COUNT)
+    let (its_status, _) = custom.register(7, "testmod", REGISTRY_ENCHANTMENT, "spin", def("\{weight: 2\}"))
+    yes(its_status == STATUS_OK, "a plugin's own: {custom.last_error}")
+    custom.freeze()
+    var bound = Bindings.empty(some(Shared(regs)))
+    bound.custom = Shared(custom)
+
+    var h = HostBox.new(String("demo"), 0u64, FEATURES_ALL)
+    let state = h.attach(bound)
+    let ctx = h.begin(SCOPE_GLOBAL, false, [])
+    var host = h.wasm_host()
+    var out = List<u8>()
+    yes(host.registry_names(ctx, "minecraft:enchantment", false, mut out) == STATUS_OK, "the enchantments")
+    check(told(out), "[\"pack:keen\",\"pack:dull\",\"testmod:spin\"]", "the enchantments")
+    yes(host.registry_names(ctx, "enchantment", true, mut out) == STATUS_OK, "their tags")
+    check(told(out), "[\"pack:sharp\"]", "their tags")
+    yes(host.registry_names(ctx, "fluid", false, mut out) == STATUS_OK and told(out).contains("\"minecraft:lava\""), "a registry of the game's own")
+    yes(host.registry_names(ctx, "minecraft:nothing", false, mut out) == STATUS_NOT_FOUND, "a registry there isn't")
+    yes(host.tag_entries(ctx, "minecraft:enchantment", "pack:sharp", mut out) == STATUS_OK, "a tag")
+    check(told(out), "[\"pack:dull\",\"pack:keen\"]", "a tag's entries")
+    yes(host.tag_entries(ctx, "minecraft:enchantment", "pack:blunt", mut out) == STATUS_NOT_FOUND, "a tag there isn't")
+    for (name, wanted) in [("pack:keen", "\{max_level: 3, weight: 7\}"), ("pack:dull", "\{hidden: 1b, weight: 1\}"), ("testmod:spin", "\{weight: 2\}")] {
+        yes(host.registry_read(ctx, "minecraft:enchantment", String(name), mut out) == STATUS_OK, "reading {name}")
+        check(told(out), wanted, name)
+    }
+    yes(host.registry_read(ctx, "minecraft:enchantment", "pack:gone", mut out) == STATUS_NOT_FOUND, "an entry there isn't")
+    yes(host.registry_read(ctx, "minecraft:item", "minecraft:stick", mut out) == STATUS_UNSUPPORTED, "an item, which no data pack defines")
+    _ = collect_effects(state, true)
+    h.end()
+}
+
+// The NBT `bytes` hold, its keys in order.
+fn told(bytes: List<u8>) -> String {
+    var at = 0usize
+    var limit = Accounter.unlimited()
+    let tag = read_any(bytes, mut at, mut limit)!
+    if let Tag.Compound(m) = tag {
+        var keys = List<String>()
+        for (k, v) in m { keys.push("{k}: {v.to_snbt()}") }
+        keys.sort()
+        return "\{{keys.join(", ")}\}"
+    }
+    return tag.to_snbt()
+}
+
 fn append_reload(regs: Registries) {
     let block: str = "\{template: \"minecraft:stone\"\}"
     let properties = def(String("\{properties: \{lit: [\"false\", \"true\"]\}\}"))
@@ -528,6 +586,7 @@ pub fn main() {
     vanilla_names(regs)
     vanilla_paths(regs)
     append_reload(regs)
+    by_name()
     append_item_registries(regs)
     item_default_components(regs)
     vanilla_item_components(regs)

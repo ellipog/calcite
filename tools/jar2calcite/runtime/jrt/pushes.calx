@@ -2,9 +2,9 @@ module jrt.pushes
 
 import jrt.base.{NULL, Ref}
 import jrt.classes.{
-    ENTITY_KNOCKBACK_BY_ENTITY_EVENT, ENTITY_KNOCKBACK_EVENT, ENTITY_KNOCKBACK_EVENT_KNOCKBACK_CAUSE, PAPER_KNOCKBACK_BY_ENTITY_EVENT, PAPER_KNOCKBACK_CAUSE, PAPER_KNOCKBACK_EVENT,
+    ENTITY_KNOCKBACK_BY_ENTITY_EVENT, ENTITY_KNOCKBACK_EVENT, ENTITY_KNOCKBACK_EVENT_KNOCKBACK_CAUSE, PAPER_KNOCKBACK_BY_ENTITY_EVENT, PAPER_KNOCKBACK_CAUSE, PAPER_KNOCKBACK_EVENT, ENTITY_PUSHED_BY_ENTITY_ATTACK_EVENT,
 }
-import jrt.entities.{uuid_of}
+import jrt.entities.{get_velocity, uuid_of}
 import jrt.entity_events.{entity_in, is_living}
 import jrt.entity_host.{attribute}
 import jrt.enums_bukkit.{known}
@@ -20,14 +20,15 @@ import std.nbt.{Tag}
 
 const RESISTANCE: str = "minecraft:knockback_resistance"
 
-// What both call it. Neither has a word for the push of an arrow.
+// What both call it. Only Paper has a word for the push of an arrow.
 fn cause_word(why: String, has_striker: bool) -> str {
     return match why {
         "sweep" => "SWEEP_ATTACK",
         "shield" => "SHIELD_BLOCK",
         "explosion" => "EXPLOSION",
         "attack" => "ENTITY_ATTACK",
-        "hurt" | "projectile" => if has_striker { "ENTITY_ATTACK" } else { "DAMAGE" },
+        "projectile" => "PUSH",
+        "hurt" => if has_striker { "ENTITY_ATTACK" } else { "DAMAGE" },
         _ => "UNKNOWN",
     }
 }
@@ -41,37 +42,53 @@ pub fn knocked(vm: mut Vm, e: Happening, reply: mut Reply) {
         return
     }
     let by = entity_in(mut vm, e, "by")
-    let word = cause_word(e.text("why") ?? "", by != NULL)
+    let why = e.text("why") ?? ""
+    // What hit them is an arrow or the TNT itself, and only for Paper's of an explosion who's behind it.
+    let direct = entity_in(mut vm, e, "direct")
+    let touching = if direct == NULL { by } else { direct }
+    let behind = if by == NULL or why != "explosion" { touching } else { by }
+    let word = cause_word(why, touching != NULL)
     let strength = e.decimal("strength") ?? 0.0
     var push = came
-    if is_living(vm, entity) and is_heard(mut vm, ENTITY_KNOCKBACK_EVENT) {
-        let event = new_event(mut vm, if by == NULL { ENTITY_KNOCKBACK_EVENT } else { ENTITY_KNOCKBACK_BY_ENTITY_EVENT }, entity)
+    // An arrow's own push is none of Spigot's.
+    if why != "projectile" and is_living(vm, entity) and is_heard(mut vm, ENTITY_KNOCKBACK_EVENT) {
+        let event = new_event(mut vm, if touching == NULL { ENTITY_KNOCKBACK_EVENT } else { ENTITY_KNOCKBACK_BY_ENTITY_EVENT }, entity)
         let cause = known(mut vm, ENTITY_KNOCKBACK_EVENT_KNOCKBACK_CAUSE, word)
         vm.put_r(event, 2, cause)
         let left = strength * (1.0 - resistance(vm, entity))
         vm.put_d(event, 2, left)
         let raw = new_vector(mut vm, push)
         vm.put_r(event, 3, raw)
-        let final = new_vector(mut vm, push)
+        // The motion they'd have after it.
+        let (vx, vy, vz) = moving(mut vm, entity)
+        let final = new_vector(mut vm, (vx + push.0, vy + push.1, vz + push.2))
         vm.put_r(event, 4, final)
-        if by != NULL {
-            vm.put_r(event, 5, by)
+        if touching != NULL {
+            vm.put_r(event, 5, touching)
         }
         if tell(mut vm, event) {
             reply.cancel()
             return
         }
-        push = vector_in(vm, event, 4) ?? push
+        if let (x, y, z) = vector_in(vm, event, 4) {
+            if (x, y, z) != (vx + push.0, vy + push.1, vz + push.2) {
+                push = (x - vx, y - vy, z - vz)
+            }
+        }
     }
     if is_heard(mut vm, PAPER_KNOCKBACK_EVENT) {
-        let event = new_event(mut vm, if by == NULL { PAPER_KNOCKBACK_EVENT } else { PAPER_KNOCKBACK_BY_ENTITY_EVENT }, entity)
+        let is_struck = touching != NULL and word != "PUSH"
+        let event = new_event(mut vm, if touching == NULL { PAPER_KNOCKBACK_EVENT } else if is_struck { PAPER_KNOCKBACK_BY_ENTITY_EVENT } else { ENTITY_PUSHED_BY_ENTITY_ATTACK_EVENT }, entity)
         let cause = known(mut vm, PAPER_KNOCKBACK_CAUSE, word)
         vm.put_r(event, 2, cause)
         let vector = new_vector(mut vm, push)
         vm.put_r(event, 3, vector)
-        if by != NULL {
-            vm.put_r(event, 4, by)
-            vm.put_f(event, 2, f32.nearest(strength))
+        if touching != NULL {
+            vm.put_r(event, 4, behind)
+        }
+        if is_struck {
+            let left = strength * (1.0 - resistance(vm, entity))
+            vm.put_f(event, 2, f32.nearest(left))
         }
         if tell(mut vm, event) {
             reply.cancel()
@@ -82,6 +99,13 @@ pub fn knocked(vm: mut Vm, e: Happening, reply: mut Reply) {
     if push != came {
         reply.set("push", Tag.List([Tag.Double(push.0), Tag.Double(push.1), Tag.Double(push.2)]))
     }
+}
+
+// How an entity moves now.
+fn moving(vm: mut Vm, entity: Ref) -> (f64, f64, f64) {
+    let ok(motion) = get_velocity(mut vm, entity) else return (0.0, 0.0, 0.0)
+    let ok(v) = spot(vm, motion) else return (0.0, 0.0, 0.0)
+    return v
 }
 
 // The vector a listener left at `n`, or `none` if that's null or no motion at all.

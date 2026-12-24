@@ -1163,7 +1163,7 @@ int32_t calcite_v1_player_show_experience(uint64_t ctx, uint64_t player, int32_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 282 | 1.20 | server | 无 | `core` | 不绑定协议版本 |
+| 282 | 1.20 | net, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1181,7 +1181,7 @@ int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 296 | 1.20 | region, global, server | 无 | `core` | 不绑定协议版本 |
+| 296 | 1.20 | region, global, net, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_op_level(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1229,6 +1229,46 @@ int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 ```
 
 结果： `bytes`. NBT 列表，每项为带有 `uuid` 和 `seen` 的 compound；`seen` 是最后一次保存的时间，以 1970 年起的毫秒计。
+
+## player_advancement_read
+
+玩家在某项进度上的完成情况，包含本次调用已给予和撤销的部分。没有此 ID 的进度时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 320 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `id` | `str` | 进度 ID。默认命名空间为 `minecraft`。 |
+
+结果： `bytes`. 一个 NBT 复合标签，包含 `done` 和 `criteria`。`criteria` 是按名称列出已达成条件的复合标签，值为达成时间，以自 1970 年起的毫秒数表示。
+
+## player_advancement_change
+
+给予玩家某项进度的一个条件，或将其撤销。给予所需的最后一个条件会完成该进度，并附带奖励和消息。没有此 ID 的进度时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 321 | 1.21 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `id` | `str` | 进度 ID。默认命名空间为 `minecraft`。 |
+| `criterion` | `str` | 条件的名称。 |
+| `grant` | `bool` | 是否给予。 |
+
+结果： `bool`. 是否有所改变：进度没有该条件、玩家已达成该条件，或撤销时玩家并未达成该条件，均为假。
 
 ## player_select_slot
 

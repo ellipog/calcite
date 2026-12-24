@@ -2,6 +2,8 @@
 /// client sends and are told what a client is told (CAL-2839).
 module test.support.java_server
 
+import pack.repository.{Setup, discover}
+import pack.vanilla.{vanilla_jar}
 import plugin.carry.{Carried}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
@@ -15,9 +17,12 @@ import protocol.play.{ClientboundCommandSuggestions, ClientboundSystemChat}
 import protocol.state.{Bound, State}
 import protocol.status.{ServerboundPingRequest, ServerboundStatusRequest}
 import protocol.wire.{Packet, Reader, Wire}
+import registry.load.{load_registries}
 import resources.identifier.{Identifier}
+import server.configuration.{Configuration}
 import server.handoff.{HandedServer}
 import server.i18n.{Locale}
+import server.log.{Entry}
 import server.network.{Network}
 import server.restart.{plugins_carried}
 import std.crypto.{RsaKey}
@@ -25,10 +30,12 @@ import std.fs.{make_dir_all}
 import std.net.{Event, Net}
 import std.path.{join}
 import std.process.{Command}
-import storage.level.{Spawn}
+import storage.level.{DataPacks, LevelData, Spawn, VANILLA_FEATURES, feature_ids}
 import storage.players.{PlayerFiles}
 import storage.progress.{Kind, ProgressFiles}
-import test.support.hostile.{Client, Rig, load_vanilla_data, open_server, packet, stopped}
+import storage.symlinks.{AllowList}
+import test.support.hostile.{Client, Rig, Vanilla, load_vanilla_data, open_server, packet, stopped, with_registries}
+import world.modes.{Difficulty, GameType}
 import world.pos.{BlockPos}
 
 /// Converts `jars` into `bundle` as anybody would, and gives what the converter says. The libraries
@@ -59,9 +66,10 @@ pub struct Server {
 }
 
 impl Server {
-    /// Starts one in `dir`, whose `plugins/` has `plugins` of them.
-    pub fn start(dir: String, plugins: usize = 1) -> Server {
-        var rig = opened(dir, none)
+    /// Starts one in `dir`, whose `plugins/` has `plugins` of them. With `packs`, its world has the data
+    /// packs in `datapacks/` there as well as Minecraft's own, and reads them again for `/reload`.
+    pub fn start(dir: String, plugins: usize = 1, packs: bool = false) -> Server {
+        var rig = opened(dir, none, packs)
         rig.server.server_started()
         var s = Server { rig: rig }
         s.listen()
@@ -95,7 +103,7 @@ impl Server {
     pub fn restarted(own self, dir: String) -> Server {
         var was = self
         var handed = was.hand_over()
-        var rig = opened(dir, plugins_carried(handed)!)
+        var rig = opened(dir, plugins_carried(handed)!, false)
         keep(mut rig.server, dir)
         for p in mut handed.players {
             // It stands in for the socket a new process gets from the old one.
@@ -258,8 +266,12 @@ impl Server {
 }
 
 // A server on the world of `dir` with the plugins there, which hasn't told them yet that it's started.
-fn opened(dir: String, carried: own Carried?) -> Rig {
+fn opened(dir: String, carried: own Carried?, packs: bool) -> Rig {
     var vanilla = load_vanilla_data()
+    let config = DataPacks { enabled: ["vanilla"], disabled: [] }
+    if packs {
+        vanilla = with_packs(vanilla, join(dir.copy(), "datapacks"), config)
+    }
     vanilla.world.settings.command_spam_threshold_seconds = 0
     // A flat world has slimes. A test that waits for a plugin to compile ticks for minutes of the
     // game on a busy machine, which is long enough for one to come and kill a player.
@@ -272,9 +284,29 @@ fn opened(dir: String, carried: own Carried?) -> Rig {
     host.bind_registries(vanilla.registries.copy())
     let net = Net.new()!
     var srv = open_server(vanilla, net, RsaKey.generate(1024), join(dir, "world"), false)
+    if packs {
+        let level = LevelData.new_world(String("world"), GameType.Survival, Difficulty.Normal, false, config, VANILLA_FEATURES)
+        srv.set_level(some(level), String("world"), String("calcite"))
+    }
     srv.install_plugins(host)
     let port = srv.listen("127.0.0.1", 0)!
     return Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
+}
+
+// `v` with the data packs in the folder `datapacks`, read as a server that starts reads them.
+fn with_packs(v: own Vanilla, datapacks: own String, config: DataPacks) -> Vanilla {
+    let setup = Setup { datapacks: datapacks, make: true, safe: false, init: true, features: VANILLA_FEATURES, config: config.copy(), plugins: [] }
+    var logs = List<Entry>()
+    var allow = AllowList.nothing()
+    let repository = discover(vanilla_jar("oracle/jars/server-26.4.1.jar")!, setup, mut allow, mut logs)
+    let selection = repository.select(setup, mut logs)
+    let resources = repository.open(selection, mut logs)
+    let registries = load_registries(resources, some(v.lang.value.copy()), mut logs) ?? panic("the packs didn't load: {logs.map(|l| l.message.copy())}")
+    var out = with_registries(v, registries)
+    out.configuration = Configuration.new("calcite", [], feature_ids(VANILLA_FEATURES), out.registries.value, resources.pack_info())
+    out.world.packs_setup = some(setup)
+    out.world.allow = some(allow)
+    return out
 }
 
 // Has `server` read and save its players' files in the world of `dir`.

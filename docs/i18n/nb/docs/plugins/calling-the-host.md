@@ -72,13 +72,16 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 
 ## ID-er og tekst {#ids-and-text}
 
-Registrene har navn fra `REGISTRY_*`-konstantene. Et handle fra `id_resolve` er gyldig så lenge serveren kjører. Slå opp navn ved innlasting og behold handlene.
+Registrene har navn fra `REGISTRY_*`-konstantene. Kallene som når alle registrene serveren har, tar registerets eget navn, for eksempel `minecraft:enchantment`. Et handle fra `id_resolve` er gyldig så lenge serveren kjører. Slå opp navn ved innlasting og behold handlene.
 
 | Kall | Resultat | Mulige feil |
 | --- | --- | --- |
 | `id_resolve` | Et handle for en ID med navnerom, for eksempel `minecraft:stone`, i et register. | `not_found` |
 | `id_name` | ID-en med navnerom som handlet viser til. | `bad_handle` |
 | `id_in_tag` | Om en oppføring er med i en tagg slik gjeldende datapacks definerer den. | |
+| `registry_names` | ID-ene i et hvilket som helst register, eller ID-ene til taggene. | `not_found` |
+| `registry_read` | Det filen i en datapack sier om en oppføring, for eksempel en fortryllelse, som NBT. Både datapacks egne oppføringer og Minecrafts er med. | `not_found`. `unsupported` for det spillet definerer i kode, for eksempel gjenstander. |
+| `tag_entries` | ID-ene i en tagg i et hvilket som helst register, slik gjeldende datapacks definerer den. | `not_found` |
 | `block_state_resolve` | Kjøretids-ID-en til en blokktilstand skrevet som i kommandoer, for eksempel `minecraft:oak_stairs[facing=east]`. Utelatte egenskaper får standardverdien. | `not_found` for en blokk som ikke finnes. `bad_argument` for uleselig tekst. `wrong_phase` ved innlasting av en egendefinert blokk som ennå ikke har fått tilstander. |
 | `block_state_name` | En blokktilstand med alle egenskapene skrevet ut, for eksempel `minecraft:chest[facing=north,type=single,waterlogged=false]`. | `bad_argument` for en ID etter siste tilstand. |
 | `text_parse` | En tekstkomponent i NBT-format fra formatering som `<green>Hi <bold>{name}`. `kit.Text.parse` pakker inn kallet. | `unsupported` på arbeidstråder for verdensgenerering. |
@@ -124,13 +127,13 @@ Et kall ser sine egne endringer med en gang: spillere og entiteter der det flytt
 | `chunk_loaded` | Om en chunk er lastet inn, i en hvilken som helst verden. Finnes også i region- og global-konteksten. [`terrain_request`](worlds-and-blocks.md) ber om en som ikke er det. Den kommer noen ticker senere. | `stale_handle` for en verden som ikke er lastet inn. |
 | `entity_world` | Verdenen en entitet er i. Finnes også i regionkonteksten. | `stale_handle` |
 | `entity_by_uuid` | En innlastet entitet, eller entiteten til en pålogget spiller, slått opp etter UUID. Bare i serverkonteksten. | `not_found` |
-| `player_has_played` | Om en spiller har vært på serveren før. Bare i serverkonteksten. | |
+| `player_has_played` | Om en spiller har vært på serveren før. Finnes også i nettverkskonteksten. | |
 | `players_known` | Alle med lagrede data på serveren, og når de sist ble lagret. Kallet leser navnene på filene, så ikke i hvert tick. Bare i serverkonteksten. | |
 | `chunk_load` | Laster inn en chunk før kallet returnerer, og lager den hvis den ikke finnes. Serveren venter på den, uten at det teller mot pluginens budsjetter. 0 når den ikke kan vente, for eksempel midt i ticken til en entitet, eller når ticken har ventet 15 sekunder på [filene](data-and-config.md) og chunkene til pluginene. Chunken kan være der i en senere tick. Krever `world_write`. Bare i serverkonteksten. | `stale_handle` for en verden som ikke er lastet inn. `bad_argument` utenfor verdens kant. `unsupported` i en native plugin, for en chunk som ikke er lastet inn. |
 | `world_uuid` | UUID-en til en verden, den samme etter en omstart. Den kommer fra Bukkits `uid.dat` i verdensmappen når filen finnes. Finnes også i region- og global-konteksten. | `wrong_phase` under innlasting. `stale_handle` |
-| `player_op_level` | Nivået til en operatør etter UUID, pålogget eller ikke, og 0 for alle andre. Finnes også i region- og global-konteksten. | `wrong_phase` under innlasting. |
+| `player_op_level` | Nivået til en operatør etter UUID, pålogget eller ikke, og 0 for alle andre. Finnes også i region-, global- og nettverkskonteksten. | `wrong_phase` under innlasting. |
 | `player_sound`, `world_sound` | Spiller en lyd med samme navn som i `/playsound`, under en `SOUND_CATEGORY_*`-glidebryter. Finnes også i regionkonteksten. | `bad_argument` for et navn som ikke er en ID, eller en ukjent glidebryter. |
-| `permission_check_default` | `permission_check`, med kallerens standard for en node ingen plugin har registrert. Finnes også i region- og global-konteksten. | `stale_handle` |
-| `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` og `level-name`. Finnes også i region- og global-konteksten. | `wrong_phase` under innlasting. |
+| `permission_check_default` | `permission_check`, med kallerens standard for en node ingen plugin har registrert. Finnes også i region-, global- og nettverkskonteksten. | `stale_handle` |
+| `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` og `level-name`. Finnes også i region-, global- og nettverkskonteksten. | `wrong_phase` under innlasting. |
 
 Du finner signaturer, virkeområder og dataoppsett i referansen for [kjernen](../../../../../docs/plugins/api/core.md), [serveren, tid og tilfeldige tall](../../../../../docs/plugins/api/server.md), [ID-er med navnerom](../../../../../docs/plugins/api/id.md) og [tekst](../../../../../docs/plugins/api/text.md).

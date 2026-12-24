@@ -72,13 +72,16 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 
 ## IDs e texto {#ids-and-text}
 
-Os registros são nomeados por constantes `REGISTRY_*`. Um handle de `id_resolve` continua válido enquanto o servidor estiver rodando. Resolva os nomes no carregamento e guarde os handles.
+Os registros são nomeados por constantes `REGISTRY_*`, ou pelo próprio nome, como `minecraft:enchantment`, nas chamadas que alcançam qualquer registro do servidor. Um handle de `id_resolve` continua válido enquanto o servidor estiver rodando. Resolva os nomes no carregamento e guarde os handles.
 
 | Chamada | Retorna | Falha com |
 | --- | --- | --- |
 | `id_resolve` | Um handle para um ID com namespace, como `minecraft:stone`, em um registro. | `not_found` |
 | `id_name` | O ID com namespace de um handle. | `bad_handle` |
 | `id_in_tag` | Se uma entrada está em uma tag, conforme os data packs a definem no momento. | |
+| `registry_names` | Os IDs de qualquer registro, ou os das tags dele. | `not_found` |
+| `registry_read` | O que o arquivo de um data pack diz de uma entrada, como um encantamento, em NBT. Há as entradas dos próprios data packs e as do Minecraft. | `not_found`. `unsupported` para o que o jogo define em código, como os itens. |
+| `tag_entries` | Os IDs de uma tag de qualquer registro, conforme os data packs a definem no momento. | `not_found` |
 | `block_state_resolve` | O ID de runtime de um estado de bloco escrito como nos comandos, como `minecraft:oak_stairs[facing=east]`. As propriedades omitidas ficam com o valor padrão. | `not_found` para um bloco que não existe. `bad_argument` para um texto que não pode ser lido. `wrong_phase` durante o carregamento para um bloco personalizado cujos estados ainda não foram dados. |
 | `block_state_name` | Um estado de bloco escrito com todas as propriedades, como `minecraft:chest[facing=north,type=single,waterlogged=false]`. | `bad_argument` depois do último estado. |
 | `text_parse` | Um componente de texto, em NBT, a partir de marcação como `<green>Hi <bold>{name}`. `kit.Text.parse` a envolve. | `unsupported` nas threads de trabalho de worldgen. |
@@ -124,13 +127,13 @@ Uma chamada vê as próprias mudanças na hora: jogadores e entidades onde ela o
 | `chunk_loaded` | Se um chunk está carregado, em qualquer mundo. Também nos escopos de região e global. [`terrain_request`](worlds-and-blocks.md) pede um que não está, que chega alguns ticks depois. | `stale_handle` para um mundo que não está carregado. |
 | `entity_world` | O mundo em que uma entidade está. Também no escopo de região. | `stale_handle` |
 | `entity_by_uuid` | Uma entidade carregada, ou a de um jogador online, pelo UUID. Só no escopo do servidor. | `not_found` |
-| `player_has_played` | Se um jogador já esteve no servidor. Só no escopo do servidor. | |
+| `player_has_played` | Se um jogador já esteve no servidor. Também no escopo net. | |
 | `players_known` | Todos que têm dados salvos no servidor, com quando foram salvos pela última vez. Ela lê os nomes dos arquivos, então não a cada tick. Só no escopo do servidor. | |
 | `chunk_load` | Carrega um chunk antes de retornar, e o gera se ele não existir. O servidor espera por ele, sem contar nos orçamentos do plugin. 0 quando não pode esperar, como no meio do tick de uma entidade, ou depois que este tick esperou 15 segundos pelos [arquivos](data-and-config.md) e chunks dos plugins. O chunk pode estar lá em um tick posterior. Exige `world_write`. Só no escopo do servidor. | `stale_handle` para um mundo que não está carregado. `bad_argument` além da borda do mundo. `unsupported` em um plugin nativo, para um chunk que não está carregado. |
 | `world_uuid` | O UUID próprio de um mundo, o mesmo depois de reiniciar. Vem do `uid.dat` do Bukkit na pasta do mundo, quando existe. Também nos escopos de região e global. | `wrong_phase` durante o carregamento. `stale_handle` |
-| `player_op_level` | O nível de um operador pelo UUID, online ou não, e 0 para qualquer outro. Também nos escopos de região e global. | `wrong_phase` durante o carregamento. |
+| `player_op_level` | O nível de um operador pelo UUID, online ou não, e 0 para qualquer outro. Também nos escopos de região, global e net. | `wrong_phase` durante o carregamento. |
 | `player_sound`, `world_sound` | Tocam um som com o nome usado em `/playsound`, em um controle `SOUND_CATEGORY_*`. Também no escopo de região. | `bad_argument` para um nome que não é um ID ou um controle desconhecido. |
-| `permission_check_default` | `permission_check`, com o padrão de quem chama para um nó que nenhum plugin registrou. Também nos escopos de região e global. | `stale_handle` |
-| `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` e `level-name`. Também nos escopos de região e global. | `wrong_phase` durante o carregamento. |
+| `permission_check_default` | `permission_check`, com o padrão de quem chama para um nó que nenhum plugin registrou. Também nos escopos de região, global e net. | `stale_handle` |
+| `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` e `level-name`. Também nos escopos de região, global e net. | `wrong_phase` durante o carregamento. |
 
 Assinaturas, escopos e layouts estão na referência (em inglês): [Núcleo](../../../../../docs/plugins/api/core.md), [Servidor, tempo e aleatoriedade](../../../../../docs/plugins/api/server.md), [IDs com namespace](../../../../../docs/plugins/api/id.md) e [Texto](../../../../../docs/plugins/api/text.md).

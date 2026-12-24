@@ -62,7 +62,7 @@ int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* 
 | --- | --- | --- |
 | `database` | `u32` | The database. |
 | `sql` | `bytes` | The statements, in UTF-8. |
-| `later` | `bool` | Whether it may go on off the tick where it takes long, as a commit that waits for the disk does. The reply then has flag 4 and a number (`u32`) for `database_result`, and other calls on the database wait for it. |
+| `later` | `bool` | Whether it may go on off the tick where it takes long, as a commit that waits for the disk does. The reply then has flag 4 and a number (`u32`) for `database_result`, and other calls on the database wait for it. A native plugin's call never does. |
 
 Result: `bytes`. A reply with how many bytes of the text are done with (`u32`), up to the statement that failed if one did.
 
@@ -103,7 +103,7 @@ int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t star
 | `start` | `bool` | Whether it starts again, with the values in `values`. Otherwise it goes on from where it stopped. |
 | `values` | `bytes` | A value for each parameter: a byte for what it is, then the value. 0 is null, 1 an integer (`i64`), 2 a number with a point (`f64`), and 3 a text and 4 a blob, each with its length (`u32`) first. |
 | `most` | `u32` | It stops after the row that takes them past this many bytes, so 0 is one row. |
-| `later` | `bool` | Whether it may go on off the tick where it takes long, as a commit that waits for the disk does. The reply then has flag 4 and a number (`u32`) for `database_result`, and other calls on the database wait for it. |
+| `later` | `bool` | Whether it may go on off the tick where it takes long, as a commit that waits for the disk does. The reply then has flag 4 and a number (`u32`) for `database_result`, and other calls on the database wait for it. A native plugin's call never does. |
 
 Result: `bytes`. A reply with how many columns the rows have and how many rows there are (`u32` each), then each row's values, as in `values`. A number with a point has SQLite's text for it after it, its length (`u32`) first.
 

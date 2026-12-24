@@ -101,24 +101,62 @@ int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_p
 
 Result: `str`. The state, such as `minecraft:chest[facing=north,type=single,waterlogged=false]`.
 
+## registry_names
+
+The IDs in a registry, a data pack's and a plugin's too, or those of its tags as data packs define them now. `not_found` if the server has no such registry. Recipes have `recipe_names`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 324 | 1.21 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `registry` | `str` | The registry, such as `minecraft:enchantment` or `minecraft:worldgen/biome`. |
+| `tags` | `bool` | Whether to give its tags instead, without the `#`. |
+
+Result: `bytes`. An NBT list of strings, in the registry's order.
+
 ## tag_entries
 
-The entries of a tag, as data packs define it now. `not_found` if there's no such tag.
+The entries of a tag, as data packs define it now. `not_found` if there's no such registry or tag.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
 | 339 | 1.21 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
 
 ```c
-int32_t calcite_v1_tag_entries(uint64_t ctx, uint32_t registry, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `registry` | [`enum:Registry`](types.md#registry) | The registry it's a tag of. |
+| `registry` | `str` | The registry it's a tag of, such as `minecraft:item`. |
 | `tag` | `str` | The tag, such as `minecraft:logs`, without the `#`. |
 
 Result: `bytes`. An NBT list with the ID of each, in the tag's order.
+
+## registry_read
+
+An entry of a registry that data packs define, such as an enchantment, a song or a painting. It stays the same until the server restarts. `not_found` if there's no such registry or entry, and `unsupported` for one the server only has the ID of: those the game defines in code, such as items, and most of what worldgen uses.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 349 | 1.21 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `registry` | `str` | The registry, such as `minecraft:enchantment`. |
+| `name` | `str` | The entry's ID, such as `minecraft:sharpness`. |
+
+Result: `bytes`. An NBT compound with the fields its file in a data pack has.
 
 ## block_table
 

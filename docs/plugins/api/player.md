@@ -1163,7 +1163,7 @@ Whether a player has been on this server before, online or not: they have saved 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 282 | 1.20 | server | none | `core` | version-resilient |
+| 282 | 1.20 | net, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1181,7 +1181,7 @@ A player's operator level, online or not.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 296 | 1.20 | region, global, server | none | `core` | version-resilient |
+| 296 | 1.20 | region, global, net, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_op_level(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1229,6 +1229,46 @@ int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 ```
 
 Result: `bytes`. An NBT list of compounds with `uuid` and `seen`, when they were last saved in milliseconds since 1970.
+
+## player_advancement_read
+
+How far a player is with an advancement, after what this call has granted and revoked. `not_found` if there's none with this ID.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 320 | 1.21 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `id` | `str` | The advancement's ID. The namespace defaults to `minecraft`. |
+
+Result: `bytes`. An NBT compound with `done` and `criteria`, a compound of those obtained by name, each with when, in milliseconds since 1970.
+
+## player_advancement_change
+
+Grants a player one criterion of an advancement, or takes it back. The last one an advancement needs completes it, with its rewards and message. `not_found` if there's no advancement with this ID.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 321 | 1.21 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `id` | `str` | The advancement's ID. The namespace defaults to `minecraft`. |
+| `criterion` | `str` | The criterion's name. |
+| `grant` | `bool` | Whether to grant it. |
+
+Result: `bool`. Whether that changes anything: false for a criterion the advancement doesn't have, one they already have, or one they don't have when it's taken back.
 
 ## player_select_slot
 

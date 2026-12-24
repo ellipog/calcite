@@ -3,7 +3,7 @@ module jrt.threads
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_THREAD_STATE_EXCEPTION, INTERRUPTED_EXCEPTION, MONITOR_WAITER, NULL_POINTER_EXCEPTION, STACK_TRACE_ARRAY, THREAD, THREAD_BUILDER, THREAD_FACTORY_MADE, THREAD_GROUP, THREAD_LOCAL, THREAD_STATE}
 import jrt.data.{Data}
-import jrt.jobs.{HANDLER, IS_DAEMON, IS_DONE, IS_INTERRUPTED, IS_STARTED, IS_VIRTUAL, NEVER, PERMIT, PRIORITY, THREAD_GROUP as GROUP, THREAD_HANDLER, THREAD_LOADER, THREAD_NAME, THREAD_NUMBER, THREAD_WORK, UNNAMED_COUNT, after_nanos, current, give_way, has_work, holds_monitor, let_go, next_of, not_the_owner, pause, queue, room, set_up_thread, sleep, take_again, take_interrupt, uncaught, until, wanted_by}
+import jrt.jobs.{HANDLER, IS_DAEMON, IS_DONE, IS_INTERRUPTED, IS_STARTED, IS_VIRTUAL, NEVER, PERMIT, PRIORITY, THREAD_GROUP as GROUP, THREAD_HANDLER, THREAD_LOADER, THREAD_NAME, THREAD_NUMBER, THREAD_WORK, UNNAMED_COUNT, after_nanos, busy_threads, current, give_way, has_work, holds_monitor, let_go, next_of, not_the_owner, pause, queue, room, set_up_thread, sleep, take_again, take_interrupt, uncaught, until, wanted_by}
 import jrt.lang.{library_enum}
 import jrt.object.{identity_hash}
 import jrt.table.{Table}
@@ -455,6 +455,97 @@ pub fn group_parent(vm: Vm, this: Ref) -> Ref ! Thrown {
     return try vm.get_r(this, 1)
 }
 
+//@ java/lang/ThreadGroup.parentOf(Ljava/lang/ThreadGroup;)Z
+pub fn group_is_above(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    var at = other
+    while at != NULL {
+        if at == this {
+            return true
+        }
+        at = vm.peek_r(at, 1)
+    }
+    return false
+}
+
+// The threads with something to do that are in a group, or in one below it.
+fn members(vm: mut Vm, group: Ref, below: bool) -> List<Ref> ! Thrown {
+    var out: List<Ref> = []
+    for thread in busy_threads(mut vm) {
+        let its = try thread_group(mut vm, thread)
+        if its == group or (below and try group_is_above(vm, group, its)) {
+            out.push(thread)
+        }
+    }
+    return out
+}
+
+fn enumerated(vm: mut Vm, group: Ref, to: Ref, below: bool) -> i32 ! Thrown {
+    let most = try vm.array_length(to)
+    var n: i32 = 0
+    for thread in try members(mut vm, group, below) {
+        if n < most {
+            try vm.store_r(to, n, thread)
+            n += 1
+        }
+    }
+    return n
+}
+
+//@ java/lang/ThreadGroup.activeCount()I
+pub fn group_count(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return i32.wrap((try members(mut vm, this, true)).len())
+}
+
+//@ java/lang/ThreadGroup.enumerate([Ljava/lang/Thread;)I
+pub fn group_threads(vm: mut Vm, this: Ref, to: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return try enumerated(mut vm, this, to, true)
+}
+
+//@ java/lang/ThreadGroup.enumerate([Ljava/lang/Thread;Z)I
+pub fn group_threads_below(vm: mut Vm, this: Ref, to: Ref, below: bool) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return try enumerated(mut vm, this, to, below)
+}
+
+//@ java/lang/ThreadGroup.interrupt()V
+pub fn group_interrupt(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    for thread in try members(mut vm, this, true) {
+        try thread_interrupt(mut vm, thread)
+    }
+}
+
+// Java hasn't done anything with either since version 19.
+//@ java/lang/ThreadGroup.isDestroyed()Z
+pub fn group_is_gone(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return false
+}
+
+//@ java/lang/ThreadGroup.destroy()V
+//@ java/lang/ThreadGroup.checkAccess()V
+//@ java/lang/Thread.checkAccess()V
+pub fn group_destroy(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ java/lang/Thread.activeCount()I
+pub fn active_count(vm: mut Vm) -> i32 ! Thrown {
+    let thread = current(mut vm)
+    let group = try thread_group(mut vm, thread)
+    return i32.wrap((try members(mut vm, group, true)).len())
+}
+
+//@ java/lang/Thread.enumerate([Ljava/lang/Thread;)I
+pub fn enumerate_threads(vm: mut Vm, to: Ref) -> i32 ! Thrown {
+    let thread = current(mut vm)
+    let group = try thread_group(mut vm, thread)
+    return try enumerated(mut vm, group, to, true)
+}
+
 //@ java/lang/ThreadGroup.getMaxPriority()I
 pub fn group_priority(vm: Vm, this: Ref) -> i32 ! Thrown {
     return try vm.get_i(this, 0)
@@ -676,7 +767,7 @@ fn wait_on(vm: mut Vm, o: Ref, nanos: i64) ! Thrown {
     if not takes_again {
         let ends = until(mut vm, nanos)
         if let err(e) = pause(mut vm, Want { what: "Object.wait", check: was_told, on: waiter, until: ends }) {
-            if e == Thrown.Waiting {
+            if e.passes() {
                 fail vm.leave(e, OBJECT_WAIT_FRAME, [waiter], [times, 0, 0])
             }
             if not vm.is_a(vm.caught(e), INTERRUPTED_EXCEPTION) {

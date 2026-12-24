@@ -72,13 +72,16 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 
 ## ID 与文本 {#ids-and-text}
 
-注册表由 `REGISTRY_*` 常量指定。`id_resolve` 返回的句柄在服务器运行期间一直有效。请在加载时解析名称并保留句柄。
+注册表由 `REGISTRY_*` 常量指定；能访问服务器所有注册表的调用则使用注册表自己的名称，如 `minecraft:enchantment`。`id_resolve` 返回的句柄在服务器运行期间一直有效。请在加载时解析名称并保留句柄。
 
 | 调用 | 返回 | 失败情况 |
 | --- | --- | --- |
 | `id_resolve` | 注册表中某个命名空间 ID（如 `minecraft:stone`）的句柄。 | `not_found` |
 | `id_name` | 句柄对应的命名空间 ID。 | `bad_handle` |
 | `id_in_tag` | 某个条目是否属于某个标签（以数据包当前的定义为准）。 | |
+| `registry_names` | 任意注册表中的 ID，或其标签的 ID。 | `not_found` |
+| `registry_read` | 数据包文件对某个条目（如附魔）的定义，以 NBT 表示。既有数据包自己的条目，也有 Minecraft 的条目。 | `not_found`。对游戏在代码中定义的内容（如物品）为 `unsupported`。 |
+| `tag_entries` | 任意注册表的某个标签中的 ID（以数据包当前的定义为准）。 | `not_found` |
 | `block_state_resolve` | 以命令写法表示的方块状态（如 `minecraft:oak_stairs[facing=east]`）的运行时 ID。省略的属性取默认值。 | 方块不存在时返回 `not_found`。文本无法读取时返回 `bad_argument`。加载期间，状态尚未给出的自定义方块返回 `wrong_phase`。 |
 | `block_state_name` | 写出所有属性的方块状态（如 `minecraft:chest[facing=north,type=single,waterlogged=false]`）。 | 超出最后一个状态时返回 `bad_argument`。 |
 | `text_parse` | 由标记（如 `<green>Hi <bold>{name}`）生成的文本组件，格式为 NBT。`kit.Text.parse` 对其进行了封装。 | 在世界生成工作线程上返回 `unsupported`。 |
@@ -124,13 +127,13 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `chunk_loaded` | 任意世界中的某个区块是否已加载。在区域和全局作用域中也可用。未加载的区块可用 [`terrain_request`](worlds-and-blocks.md) 请求，几刻之后到达。 | 世界未加载时返回 `stale_handle`。 |
 | `entity_world` | 实体所在的世界。在区域作用域中也可用。 | `stale_handle` |
 | `entity_by_uuid` | 按 UUID 查找已加载的实体或在线玩家的实体。仅限服务器作用域。 | `not_found` |
-| `player_has_played` | 玩家以前是否来过此服务器。仅限服务器作用域。 | |
+| `player_has_played` | 玩家以前是否来过此服务器。在 net 作用域中也可用。 | |
 | `players_known` | 在服务器上有存档数据的所有人，以及最后一次保存的时间。它会读取文件名，因此不要每个 tick 都调用。仅限服务器作用域。 | |
 | `chunk_load` | 在返回之前加载一个区块，没有就生成。服务器会等待它，且不计入插件的预算。无法等待时返回 0，例如在实体刻的中途，或本 tick 已为插件的[文件](data-and-config.md)和区块等待了 15 秒。该区块可能在之后的 tick 中加载好。需要 `world_write`。仅限服务器作用域。 | 世界未加载时返回 `stale_handle`。超出世界边缘时返回 `bad_argument`。 在原生插件中，区块未加载时返回 `unsupported`。 |
 | `world_uuid` | 世界自己的 UUID，重启后不变。世界文件夹中有 Bukkit 的 `uid.dat` 时取自该文件。在区域和全局作用域中也可用。 | 加载期间返回 `wrong_phase`。`stale_handle` |
-| `player_op_level` | 按 UUID 查询管理员等级，无论是否在线，其他人为 0。在区域和全局作用域中也可用。 | 加载期间返回 `wrong_phase`。 |
+| `player_op_level` | 按 UUID 查询管理员等级，无论是否在线，其他人为 0。在区域、全局和 net 作用域中也可用。 | 加载期间返回 `wrong_phase`。 |
 | `player_sound`、`world_sound` | 播放声音，名称写法与 `/playsound` 相同，使用某个 `SOUND_CATEGORY_*` 滑块。在区域作用域中也可用。 | 名称不是 ID 或滑块未知时返回 `bad_argument`。 |
-| `permission_check_default` | 与 `permission_check` 相同，但对没有插件注册的节点使用调用者的默认值。在区域和全局作用域中也可用。 | `stale_handle` |
-| `server_online_mode`、`server_max_players`、`server_level_name` | `online-mode`、`max-players` 和 `level-name`。在区域和全局作用域中也可用。 | 加载期间返回 `wrong_phase`。 |
+| `permission_check_default` | 与 `permission_check` 相同，但对没有插件注册的节点使用调用者的默认值。在区域、全局和 net 作用域中也可用。 | `stale_handle` |
+| `server_online_mode`、`server_max_players`、`server_level_name` | `online-mode`、`max-players` 和 `level-name`。在区域、全局和 net 作用域中也可用。 | 加载期间返回 `wrong_phase`。 |
 
 签名、作用域和数据布局见参考文档（英文）：[核心](../../../../../docs/plugins/api/core.md)、[服务器、时间与随机数](../../../../../docs/plugins/api/server.md)、[命名空间 ID](../../../../../docs/plugins/api/id.md) 和[文本](../../../../../docs/plugins/api/text.md)。

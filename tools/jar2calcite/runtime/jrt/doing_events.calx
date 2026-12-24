@@ -1,0 +1,502 @@
+module jrt.doing_events
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_states.{get_state}
+import jrt.bodies.{Unborn}
+import jrt.classes.{ENTITY_TYPE, EQUIPMENT_SLOT, FACE_OF_SIGN, FISH, PLAYER_ARMOR_CHANGE_EVENT, PLAYER_ARMOR_CHANGE_EVENT_SLOT_TYPE, PLAYER_BUCKET_ENTITY_EVENT, PLAYER_BUCKET_FISH_EVENT, PLAYER_DEEP_SLEEP_EVENT, PLAYER_EGG_THROW_EVENT, PLAYER_ELYTRA_BOOST_EVENT, PLAYER_FAIL_MOVE_EVENT, PLAYER_FAIL_MOVE_EVENT_FAIL_REASON, PLAYER_FLOWER_POT_MANIPULATE_EVENT, PLAYER_GAME_MODE_CHANGE_EVENT, PLAYER_GAME_MODE_CHANGE_EVENT_CAUSE, PLAYER_HARVEST_BLOCK_EVENT, PLAYER_INVENTORY_SLOT_CHANGE_EVENT, PLAYER_JUMP_EVENT, PLAYER_OPEN_SIGN_EVENT, PLAYER_OPEN_SIGN_EVENT_CAUSE, PLAYER_PORTAL_EVENT, PLAYER_RECIPE_DISCOVER_EVENT, PLAYER_RIPTIDE_EVENT, PLAYER_SIGN_OPEN_EVENT, PLAYER_SIGN_OPEN_EVENT_CAUSE, PLAYER_VELOCITY_EVENT, TELEPORT_CAUSE}
+import jrt.entities.{never_came, uuid_of}
+import jrt.enums_bukkit.{game_mode, known, new_key}
+import jrt.events.{is_heard, new_event}
+import jrt.game.{listed, log_thrown}
+import jrt.happenings.{Happening, Reply}
+import jrt.ids.{uuid_from_text}
+import jrt.items.{stack_nbt, stack_ref}
+import jrt.locations.{new_vector}
+import jrt.materials.{equipment_slot}
+import jrt.outside.{Place, Uuid}
+import jrt.player_events.{tell}
+import jrt.players.{entity_ref, player_ref}
+import jrt.slots.{new_item}
+import jrt.stack.{Stack, compound}
+import jrt.vm.{Vm, int}
+import jrt.world_entities.{kind_in, spawn_one}
+import jrt.worlds.{location_at, new_block, place_at, world_ref}
+import std.nbt.{Tag}
+
+// What a player is about to do or have done to them, an event of the server's for each.
+
+//@on player_game_mode org/bukkit/event/player/PlayerGameModeChangeEvent
+pub fn mode_changes(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let player = player_ref(mut vm, who)
+    let event = new_event(mut vm, PLAYER_GAME_MODE_CHANGE_EVENT, player)
+    let mode = game_mode(mut vm, e.int("to") ?? 0)
+    vm.put_r(event, 2, mode)
+    let why = match e.text("cause") ?? "" {
+        "command" => "COMMAND",
+        "switcher" => "GAMEMODE_SWITCHER",
+        "default" => "DEFAULT_GAMEMODE",
+        "hardcore" => "HARDCORE_DEATH",
+        "plugin" => "PLUGIN",
+        _ => "UNKNOWN",
+    }
+    let cause = known(mut vm, PLAYER_GAME_MODE_CHANGE_EVENT_CAUSE, why)
+    vm.put_r(event, 3, cause)
+    if tell(mut vm, event) {
+        reply.cancel()
+    }
+}
+
+// Where a move starts and ends, in the world its player is in.
+fn ends(vm: Vm, e: Happening, who: Uuid) -> (Place, Place)? {
+    let here = vm.host.place_of(who) else return none
+    var out: List<Place> = []
+    for (name, yaw, pitch) in [("from", "from_yaw", "from_pitch"), ("to", "to_yaw", "to_pitch")] {
+        let (x, y, z) = e.point(name) else return none
+        out.push(Place { world: here.world.copy(), x: x, y: y, z: z, yaw: f32.nearest(e.decimal(yaw) ?? 0.0), pitch: f32.nearest(e.decimal(pitch) ?? 0.0) })
+    }
+    return some((out[0].copy(), out[1].copy()))
+}
+
+/// Where the plugin says they jumped from is where one who may not is put.
+//@on player_jump com/destroystokyo/paper/event/player/PlayerJumpEvent
+pub fn jumps(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let (from, to) = ends(vm, e, who) else return
+    let player = player_ref(mut vm, who)
+    let event = new_event(mut vm, PLAYER_JUMP_EVENT, player)
+    let start = location_at(mut vm, from)
+    vm.put_r(event, 2, start)
+    let end = location_at(mut vm, to)
+    vm.put_r(event, 3, end)
+    if not tell(mut vm, event) {
+        return
+    }
+    reply.cancel()
+    let set = vm.peek_r(event, 2)
+    if set == NULL {
+        return
+    }
+    if let ok(now) = place_at(mut vm, set) {
+        if now != from {
+            _ = vm.host.teleport(who, now)
+        }
+    }
+}
+
+//@on move_failed io/papermc/paper/event/player/PlayerFailMoveEvent
+pub fn move_fails(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let (from, to) = ends(vm, e, who) else return
+    let player = player_ref(mut vm, who)
+    let event = new_event(mut vm, PLAYER_FAIL_MOVE_EVENT, player)
+    let word = match e.text("reason") ?? "" {
+        "wrongly" => "MOVED_WRONGLY",
+        "into_block" => "CLIPPED_INTO_BLOCK",
+        _ => "MOVED_TOO_QUICKLY",
+    }
+    let why = known(mut vm, PLAYER_FAIL_MOVE_EVENT_FAIL_REASON, word)
+    vm.put_r(event, 2, why)
+    let start = location_at(mut vm, from)
+    vm.put_r(event, 3, start)
+    let end = location_at(mut vm, to)
+    vm.put_r(event, 4, end)
+    let logs = e.flag("logged")
+    vm.put_i(event, 3, int(logs))
+    _ = tell(mut vm, event)
+    if vm.peek_i(event, 2) != 0 {
+        reply.set("allowed", Tag.Byte(1))
+    }
+    if (vm.peek_i(event, 3) != 0) != logs {
+        reply.set("logged", Tag.Byte(if logs { 0 } else { 1 }))
+    }
+}
+
+// The entity an event is about that the world doesn't have, as the server says it'll be.
+fn show_unborn(vm: mut Vm, e: Happening, who: Uuid, kind: str) -> (Ref, Uuid)? {
+    let text = vm.new_text(e.text("uuid") ?? "")
+    let ok(id_ref) = uuid_from_text(mut vm, text) else return none
+    let ok(id) = uuid_of(vm, id_ref) else return none
+    let near = vm.host.place_of(who) else return none
+    vm.host.unborn.push(Unborn { id: id, kind: String(kind), world: near.world.copy(), tag: e.tag("nbt") ?? Tag.Compound(LinkedMap()) })
+    return some((entity_ref(mut vm, id), id))
+}
+
+fn forget_unborn(vm: mut Vm, id: Uuid) -> Unborn? {
+    let at = vm.host.unborn.position(|u| u.id == id) else return none
+    return some(vm.host.unborn.swap_remove(at))
+}
+
+//@on elytra_boost com/destroystokyo/paper/event/player/PlayerElytraBoostEvent
+pub fn boosts(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let (rocket, id) = show_unborn(mut vm, e, who, "minecraft:firework_rocket") else return
+    let player = player_ref(mut vm, who)
+    let event = new_event(mut vm, PLAYER_ELYTRA_BOOST_EVENT, player)
+    let item = new_item(mut vm, Stack.from_nbt(e.tag("item") ?? Tag.End))
+    vm.put_r(event, 2, item)
+    vm.put_r(event, 3, rocket)
+    let hand = known(mut vm, EQUIPMENT_SLOT, if (e.int("hand") ?? 0) == 1 { "OFF_HAND" } else { "HAND" })
+    vm.put_r(event, 4, hand)
+    vm.put_i(event, 2, 1)
+    let is_off = tell(mut vm, event)
+    _ = forget_unborn(mut vm, id)
+    if is_off {
+        reply.cancel()
+        never_came(mut vm, rocket, id)
+    } else if vm.peek_i(event, 2) == 0 {
+        reply.set("spends", Tag.Byte(0))
+    }
+}
+
+/// The server hatches chickens. Anything else a plugin wants comes from here.
+//@on egg_throw org/bukkit/event/player/PlayerEggThrowEvent
+pub fn egg_lands(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let (egg, id) = show_unborn(mut vm, e, who, "minecraft:egg") else return
+    let player = player_ref(mut vm, who)
+    let event = new_event(mut vm, PLAYER_EGG_THROW_EVENT, player)
+    vm.put_r(event, 2, egg)
+    let chicken = known(mut vm, ENTITY_TYPE, "CHICKEN")
+    vm.put_r(event, 3, chicken)
+    let (hatches, count) = (e.flag("hatches"), e.int("count") ?? 0)
+    vm.put_i(event, 2, int(hatches))
+    vm.put_i(event, 3, count)
+    _ = tell(mut vm, event)
+    let gone = forget_unborn(mut vm, id)
+    let kind = vm.peek_r(event, 3)
+    let does = vm.peek_i(event, 2) != 0
+    let many = vm.peek_i(event, 3).max(0)
+    if kind == chicken or kind == NULL {
+        if does != hatches {
+            reply.set("hatches", Tag.Byte(if does { 1 } else { 0 }))
+        }
+        if many != count {
+            reply.set("count", Tag.Int(many))
+        }
+        return
+    }
+    if hatches {
+        reply.set("hatches", Tag.Byte(0))
+    }
+    let was = gone else return
+    if does {
+        if let err(why) = hatch(mut vm, kind, many, was) {
+            log_thrown(mut vm, "ERROR", "Could not hatch an egg", why)
+        }
+    }
+}
+
+// Young ones of any kind, where the egg landed. Those that don't grow up are as they always are.
+fn hatch(vm: mut Vm, kind: Ref, count: i32, egg: Unborn) ! Thrown {
+    let name = try kind_in(mut vm, kind)
+    let at = egg.info().place
+    var young = LinkedMap<String, Tag>()
+    young.insert("Age", Tag.Int(-24000))
+    young.insert("IsBaby", Tag.Byte(1))
+    for _ in 0..count {
+        _ = try spawn_one(mut vm, name, at, Tag.Compound(young.copy()), NULL, NULL)
+    }
+}
+
+//@on sign_open io/papermc/paper/event/player/PlayerOpenSignEvent org/bukkit/event/player/PlayerSignOpenEvent
+pub fn sign_opens(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let (x, y, z) = e.block("pos") else return
+    let here = vm.host.place_of(who) else return
+    let player = player_ref(mut vm, who)
+    let word = match e.text("cause") ?? "" {
+        "place" => "PLACE",
+        "use" => "INTERACT",
+        _ => "UNKNOWN",
+    }
+    for (class, causes) in [(PLAYER_OPEN_SIGN_EVENT, PLAYER_OPEN_SIGN_EVENT_CAUSE), (PLAYER_SIGN_OPEN_EVENT, PLAYER_SIGN_OPEN_EVENT_CAUSE)] {
+        if not is_heard(mut vm, class) {
+            continue
+        }
+        let world = world_ref(mut vm, here.world)
+        let block = new_block(mut vm, world, x, y, z)
+        let state = match get_state(mut vm, block) {
+            ok(s) => s,
+            err(why) => {
+                log_thrown(mut vm, "ERROR", "Could not read a sign", why)
+                return
+            },
+        }
+        let event = new_event(mut vm, class, player)
+        vm.put_r(event, 2, state)
+        let side = known(mut vm, FACE_OF_SIGN, if e.flag("front") { "FRONT" } else { "BACK" })
+        vm.put_r(event, 3, side)
+        let cause = known(mut vm, causes, word)
+        vm.put_r(event, 4, cause)
+        if tell(mut vm, event) {
+            reply.cancel()
+            return
+        }
+    }
+}
+
+/// A player's portal. One a plugin has lead elsewhere looks for a portal there if it's a nether portal, and
+/// takes them to the very place if it isn't. Other entities have an event of their own.
+//@on portal_use org/bukkit/event/player/PlayerPortalEvent
+pub fn portals(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let kind = e.text("kind") ?? ""
+    let who = e.entity(vm, "entity") else return
+    let from = vm.host.place_of(who) else return
+    if kind.is_empty() or not vm.host.is_online(who) {
+        return
+    }
+    let player = player_ref(mut vm, who)
+    let event = new_event(mut vm, PLAYER_PORTAL_EVENT, player)
+    let start = location_at(mut vm, from)
+    vm.put_r(event, 2, start)
+    let world = e.world(vm, "to") ?? from.world.copy()
+    let (x, y, z) = e.point("at") ?? (from.x, from.y, from.z)
+    let to = Place { world: world, x: x, y: y, z: z, yaw: from.yaw, pitch: from.pitch }
+    let end = location_at(mut vm, to)
+    vm.put_r(event, 3, end)
+    let cause = known(mut vm, TELEPORT_CAUSE, match kind {
+        "nether" => "NETHER_PORTAL",
+        "end" => "END_PORTAL",
+        _ => "END_GATEWAY",
+    })
+    vm.put_r(event, 4, cause)
+    let had = (e.int("search_radius") ?? 0, e.flag("creates"), e.int("creation_radius") ?? 0)
+    vm.put_i(event, 2, had.0)
+    vm.put_i(event, 3, int(had.1 or kind != "nether"))
+    vm.put_i(event, 4, had.2)
+    let left = if tell(mut vm, event) { NULL } else { vm.peek_r(event, 3) }
+    if left == NULL {
+        reply.cancel()
+        return
+    }
+    let ok(now) = place_at(mut vm, left) else return
+    if kind != "nether" {
+        if now != to {
+            reply.cancel()
+            _ = vm.host.teleport(who, now)
+        }
+        return
+    }
+    if now.world != to.world {
+        if let raw = vm.host.handle_of(now.world) {
+            reply.set("to", Tag.Long(i64.wrap(raw)))
+        }
+    }
+    if (now.x, now.y, now.z) != (to.x, to.y, to.z) {
+        reply.set("at", Tag.List([Tag.Double(now.x), Tag.Double(now.y), Tag.Double(now.z)]))
+    }
+    if vm.peek_i(event, 2) != had.0 {
+        reply.set("search_radius", Tag.Int(vm.peek_i(event, 2)))
+    }
+    if (vm.peek_i(event, 3) != 0) != had.1 {
+        reply.set("creates", Tag.Byte(if had.1 { 0 } else { 1 }))
+    }
+    if vm.peek_i(event, 4) != had.2 {
+        reply.set("creation_radius", Tag.Int(vm.peek_i(event, 4)))
+    }
+}
+
+/// The server looks once a tick at what they wear, and says so of all of it at once.
+//@on player_equipment_changed com/destroystokyo/paper/event/player/PlayerArmorChangeEvent
+pub fn armor_changes(vm: mut Vm, e: Happening) {
+    // The first look has nothing before it to have changed from.
+    if e.flag("initial") or e.flag("unavailable") {
+        return
+    }
+    let who = e.player(vm, "player") else return
+    let before = compound(e.tag("before"))
+    let after = compound(e.tag("after"))
+    for (key, word) in [("head", "HEAD"), ("chest", "CHEST"), ("legs", "LEGS"), ("feet", "FEET")] {
+        let was = Stack.from_nbt(before.find(key)?.copy() ?? Tag.End)
+        let now = Stack.from_nbt(after.find(key)?.copy() ?? Tag.End)
+        if was == now {
+            continue
+        }
+        let player = player_ref(mut vm, who)
+        let event = new_event(mut vm, PLAYER_ARMOR_CHANGE_EVENT, player)
+        let kind = known(mut vm, PLAYER_ARMOR_CHANGE_EVENT_SLOT_TYPE, word)
+        vm.put_r(event, 2, kind)
+        for (at, stack) in [(3usize, was), (4, now)] {
+            let item = new_item(mut vm, stack.copy())
+            vm.put_r(event, at, item)
+        }
+        let slot = known(mut vm, EQUIPMENT_SLOT, word)
+        vm.put_r(event, 5, slot)
+        _ = tell(mut vm, event)
+    }
+}
+
+/// Null for what isn't worn as armour.
+//@ com/destroystokyo/paper/event/player/PlayerArmorChangeEvent$SlotType.getByMaterial(Lorg/bukkit/Material;)Lcom/destroystokyo/paper/event/player/PlayerArmorChangeEvent$SlotType;
+pub fn slot_type_of(vm: mut Vm, material: Ref) -> Ref ! Thrown {
+    let slot = try equipment_slot(mut vm, material)
+    for word in ["HEAD", "CHEST", "LEGS", "FEET"] {
+        if slot == known(mut vm, EQUIPMENT_SLOT, word) {
+            return known(mut vm, PLAYER_ARMOR_CHANGE_EVENT_SLOT_TYPE, word)
+        }
+    }
+    return NULL
+}
+
+//@ com/destroystokyo/paper/event/player/PlayerArmorChangeEvent$SlotType.isEquipable(Lorg/bukkit/Material;)Z
+pub fn is_armor(vm: mut Vm, material: Ref) -> bool ! Thrown {
+    return (try slot_type_of(mut vm, material)) != NULL
+}
+
+//@on player_velocity org/bukkit/event/player/PlayerVelocityEvent
+pub fn told_motion(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let (x, y, z) = e.point("velocity") else return
+    let player = player_ref(mut vm, who)
+    let event = new_event(mut vm, PLAYER_VELOCITY_EVENT, player)
+    let had = new_vector(mut vm, (x, y, z))
+    vm.put_r(event, 2, had)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    let now = vm.peek_r(event, 2)
+    if now == NULL {
+        return
+    }
+    let to = (vm.peek_d(now, 0), vm.peek_d(now, 1), vm.peek_d(now, 2))
+    if to != (x, y, z) {
+        reply.set("velocity", Tag.List([Tag.Double(to.0), Tag.Double(to.1), Tag.Double(to.2)]))
+    }
+}
+
+//@on player_riptide org/bukkit/event/player/PlayerRiptideEvent
+pub fn riptides(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let player = player_ref(mut vm, who)
+    let event = new_event(mut vm, PLAYER_RIPTIDE_EVENT, player)
+    let item = new_item(mut vm, Stack.from_nbt(e.tag("item") ?? Tag.End))
+    vm.put_r(event, 2, item)
+    let push = new_vector(mut vm, e.point("velocity") ?? (0.0, 0.0, 0.0))
+    vm.put_r(event, 3, push)
+    if tell(mut vm, event) {
+        reply.cancel()
+    }
+}
+
+//@on deep_sleep io/papermc/paper/event/player/PlayerDeepSleepEvent
+pub fn sleeps(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let player = player_ref(mut vm, who)
+    let event = new_event(mut vm, PLAYER_DEEP_SLEEP_EVENT, player)
+    if tell(mut vm, event) {
+        reply.cancel()
+    }
+}
+
+//@on flower_pot io/papermc/paper/event/player/PlayerFlowerPotManipulateEvent
+pub fn pots(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let (x, y, z) = e.block("pos") else return
+    let here = vm.host.place_of(who) else return
+    let player = player_ref(mut vm, who)
+    let event = new_event(mut vm, PLAYER_FLOWER_POT_MANIPULATE_EVENT, player)
+    let world = world_ref(mut vm, here.world)
+    let block = new_block(mut vm, world, x, y, z)
+    vm.put_r(event, 2, block)
+    let plant = new_item(mut vm, Stack.from_nbt(e.tag("item") ?? Tag.End))
+    vm.put_r(event, 3, plant)
+    vm.put_i(event, 2, int(e.flag("places")))
+    if tell(mut vm, event) {
+        reply.cancel()
+    }
+}
+
+//@on block_harvest org/bukkit/event/player/PlayerHarvestBlockEvent
+pub fn harvests(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let (x, y, z) = e.block("pos") else return
+    let here = vm.host.place_of(who) else return
+    let player = player_ref(mut vm, who)
+    let event = new_event(mut vm, PLAYER_HARVEST_BLOCK_EVENT, player)
+    let world = world_ref(mut vm, here.world)
+    let block = new_block(mut vm, world, x, y, z)
+    vm.put_r(event, 2, block)
+    let hand = known(mut vm, EQUIPMENT_SLOT, if (e.int("hand") ?? 0) == 1 { "OFF_HAND" } else { "HAND" })
+    vm.put_r(event, 3, hand)
+    let List(comes) = e.tag("items") ?? Tag.End else return
+    var items: List<Ref> = []
+    for t in comes {
+        items.push(stack_ref(mut vm, t))
+    }
+    let list = vm.new_list(items)
+    vm.put_r(event, 4, list)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    var now: List<Tag> = []
+    for item in listed(vm, list) {
+        if let ok(some(t)) = stack_nbt(vm, item) {
+            now.push(t)
+        }
+    }
+    if now != comes {
+        reply.set("items", Tag.List(now))
+    }
+}
+
+/// Bukkit has an event of its own for a fish, a tadpole too.
+//@on bucket_entity org/bukkit/event/player/PlayerBucketEntityEvent org/bukkit/event/player/PlayerBucketFishEvent
+pub fn takes_in(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let what = e.entity(vm, "entity") else return
+    let player = player_ref(mut vm, who)
+    let mob = entity_ref(mut vm, what)
+    let class = if vm.is_a(mob, FISH) { PLAYER_BUCKET_FISH_EVENT } else { PLAYER_BUCKET_ENTITY_EVENT }
+    let event = new_event(mut vm, class, player)
+    vm.put_r(event, 2, mob)
+    let bucket = stack_ref(mut vm, e.tag("item") ?? Tag.End)
+    vm.put_r(event, 3, bucket)
+    let filled = stack_ref(mut vm, e.tag("result") ?? Tag.End)
+    vm.put_r(event, 4, filled)
+    let hand = known(mut vm, EQUIPMENT_SLOT, if (e.int("hand") ?? 0) == 1 { "OFF_HAND" } else { "HAND" })
+    vm.put_r(event, 5, hand)
+    if tell(mut vm, event) {
+        reply.cancel()
+    }
+}
+
+//@on recipe_discover org/bukkit/event/player/PlayerRecipeDiscoverEvent
+pub fn discovers(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let player = player_ref(mut vm, who)
+    let event = new_event(mut vm, PLAYER_RECIPE_DISCOVER_EVENT, player)
+    let (namespace, path) = (e.text("recipe") ?? "").split_once(":") ?? (String("minecraft"), String())
+    let key = new_key(mut vm, namespace, path)
+    vm.put_r(event, 2, key)
+    let shows = e.flag("notify")
+    vm.put_i(event, 2, int(shows))
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    if (vm.peek_i(event, 2) != 0) != shows {
+        reply.set("notify", Tag.Byte(if shows { 0 } else { 1 }))
+    }
+}
+
+//@on inventory_slot_change io/papermc/paper/event/player/PlayerInventorySlotChangeEvent
+pub fn slot_changes(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let player = player_ref(mut vm, who)
+    let event = new_event(mut vm, PLAYER_INVENTORY_SLOT_CHANGE_EVENT, player)
+    for (at, name) in [(2usize, "old"), (3usize, "item")] {
+        // An empty one is air.
+        let item = new_item(mut vm, Stack.from_nbt(e.tag(name) ?? Tag.End))
+        vm.put_r(event, at, item)
+    }
+    vm.put_i(event, 2, e.int("slot") ?? 0)
+    vm.put_i(event, 3, e.int("raw_slot") ?? 0)
+    vm.put_i(event, 4, 1)
+    _ = tell(mut vm, event)
+    if vm.peek_i(event, 4) == 0 {
+        reply.set("triggers", Tag.Byte(0))
+    }
+}

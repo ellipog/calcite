@@ -1163,7 +1163,7 @@ Indica si un jugador ya ha estado en este servidor, conectado o no: tiene datos 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 282 | 1.20 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 282 | 1.20 | net, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1181,7 +1181,7 @@ El nivel de operador de un jugador, esté conectado o no.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 296 | 1.20 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
+| 296 | 1.20 | region, global, net, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_op_level(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1229,6 +1229,46 @@ int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 ```
 
 Resultado: `bytes`. Una lista NBT de compuestos con `uuid` y `seen`, cuándo se guardaron por última vez, en milisegundos desde 1970.
+
+## player_advancement_read
+
+Cuánto ha avanzado un jugador en un progreso, contando lo que esta llamada ha dado y quitado. `not_found` si ninguno tiene este ID.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 320 | 1.21 | server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
+| `id` | `str` | El ID del progreso. El espacio de nombres predeterminado es `minecraft`. |
+
+Resultado: `bytes`. Un compuesto NBT con `done` y `criteria`, un compuesto con los criterios obtenidos, por nombre, cada uno con el momento en que se obtuvo, en milisegundos desde 1970.
+
+## player_advancement_change
+
+Da a un jugador un criterio de un progreso, o se lo quita. El último que necesita un progreso lo completa, con sus recompensas y su mensaje. `not_found` si ningún progreso tiene este ID.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 321 | 1.21 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
+| `id` | `str` | El ID del progreso. El espacio de nombres predeterminado es `minecraft`. |
+| `criterion` | `str` | El nombre del criterio. |
+| `grant` | `bool` | Si se da. |
+
+Resultado: `bool`. Si eso cambia algo: falso para un criterio que el progreso no tiene, uno que el jugador ya tiene, o uno que no tiene cuando se le quita.
 
 ## player_select_slot
 
