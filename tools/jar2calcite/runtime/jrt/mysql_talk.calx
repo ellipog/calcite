@@ -57,6 +57,35 @@ const SHA256: str = "sha256_password"
 const NEW_UTF8: u8 = 255
 const OLD_UTF8: u8 = 45
 
+/// What the settings make of three of its types: a `TINYINT(1)` is a bit, and that bit a boolean, a year is a
+/// date, and a `DATETIME` a moment as a `TIMESTAMP` is.
+pub struct Kinds {
+    pub tiny_is_bit: bool = true
+    pub bit_is_boolean: bool = false
+    pub year_is_date: bool = true
+    pub is_stamp: bool = false
+}
+
+pub const ZEROS_FAIL: u8 = 0
+pub const ZEROS_ARE_NULL: u8 = 1
+pub const ZEROS_ROUND: u8 = 2
+
+/// How a connection's settings want values read and written.
+pub struct Ways {
+    /// The zone of the server's clock, by `TimeZone`'s name for it, or "" for the default one. With
+    /// `keeps_moments` a moment is written and read in that.
+    pub zone: String = ""
+    pub keeps_moments: bool = true
+    /// What a date of only zeros is read as.
+    pub zeros: u8 = ZEROS_FAIL
+    /// Whether the parts of a second go to the server, and those of a `java.sql.Time`.
+    pub sends_fractions: bool = true
+    pub sends_time_fractions: bool = true
+    /// Whether a batch of new rows goes to the server as one statement with all of them.
+    pub joins_rows: bool = false
+    pub kinds: Kinds = Kinds {}
+}
+
 pub struct Column {
     pub database: String
     /// The table's name in the statement, and its own.
@@ -69,6 +98,7 @@ pub struct Column {
     pub kind: u8
     pub flags: u16
     pub decimals: u8
+    pub kinds: Kinds = Kinds {}
 }
 
 // Column types, by the protocol's numbers.
@@ -119,13 +149,20 @@ impl Column {
 
     /// Whether the driver takes it for a boolean: a `TINYINT(1)`, or a single bit.
     pub fn is_bool(self) -> bool {
-        return self.length == 1 and ((self.kind == TINY and not self.is_unsigned()) or self.kind == BIT)
+        return self.length == 1 and (self.is_tiny_bit() or self.kind == BIT)
+    }
+
+    fn is_tiny_bit(self) -> bool {
+        return self.kind == TINY and not self.is_unsigned() and self.kinds.tiny_is_bit
     }
 
     /// Its type in `java.sql.Types`, as MySQL's manual has them side by side.
     pub fn sql_type(self) -> i32 {
         if self.is_bool() {
-            return -7
+            return if self.kind == TINY and self.kinds.bit_is_boolean { 16 } else { -7 }
+        }
+        if self.kind == YEAR and not self.kinds.year_is_date {
+            return 5
         }
         return match self.kind {
             OLD_DECIMAL | DECIMAL => 3,
@@ -154,7 +191,7 @@ impl Column {
     pub fn type_name(self) -> String {
         let name = match self.kind {
             OLD_DECIMAL | DECIMAL => "DECIMAL",
-            TINY => if self.is_bool() { return "BIT" } else { "TINYINT" },
+            TINY => if self.is_bool() { return if self.kinds.bit_is_boolean { "BOOLEAN" } else { "BIT" } } else { "TINYINT" },
             SHORT => "SMALLINT",
             LONG => "INT",
             MEDIUM => "MEDIUMINT",
@@ -211,8 +248,9 @@ impl Column {
             DOUBLE => "java.lang.Double",
             NULL_KIND => "java.lang.Object",
             TIMESTAMP => "java.sql.Timestamp",
-            DATE_TIME => "java.time.LocalDateTime",
-            DATE | YEAR => "java.sql.Date",
+            DATE_TIME => if self.kinds.is_stamp { "java.sql.Timestamp" } else { "java.time.LocalDateTime" },
+            DATE => "java.sql.Date",
+            YEAR => if self.kinds.year_is_date { "java.sql.Date" } else { "java.lang.Short" },
             TIME => "java.sql.Time",
             JSON | ENUM | SET => "java.lang.String",
             BIT | GEOMETRY => "[B",
@@ -225,6 +263,7 @@ impl Column {
 pub struct Rows {
     pub columns: List<Column>
     pub rows: List<List<u8>> = []
+    pub ways: Ways = Ways {}
 }
 
 pub struct Outcome {
@@ -268,6 +307,21 @@ enum Stage {
     Rows
 }
 
+/// What the settings say of encryption, which this can't do yet.
+pub enum Secrecy {
+    /// Nothing, so the driver on Paper encrypts where the server can.
+    Unsaid
+    /// Not to.
+    Off
+    /// To do it where the server can, by this setting.
+    Wanted(String)
+    /// To do it or have no connection at all, by this one.
+    Needed(String)
+}
+
+/// How far away the server is: on this machine, in a private network such as Docker's, or anywhere else.
+pub enum Reach { Here, Near, Far }
+
 /// Who connects, and to what.
 pub struct Login {
     pub user: String
@@ -279,9 +333,7 @@ pub struct Login {
     /// Whether the password may go under a key that the server sends in the clear, which somebody
     /// between the two could swap for their own.
     pub takes_key: bool = false
-    /// Whether the driver on Paper would talk TLS with a server that can. It sends the password through
-    /// that without looking at whose certificate it is, so there the key is no worse.
-    pub would_encrypt: bool = false
+    pub secrecy: Secrecy
     /// 20 random bytes, for a password that goes under the server's key.
     pub seed: List<u8>
 }
@@ -295,6 +347,15 @@ pub struct Talk {
     out: List<u8> = []
     count: u8 = 0
     login: Login
+    /// What the settings call the server's machine, its address once the plugin's own server says it, and how
+    /// far away that is.
+    pub host: String = ""
+    pub place: String = ""
+    pub reach: Reach = Reach.Far
+    /// Whether the driver on Paper would have encrypted this. On Paper the password goes through TLS without a
+    /// look at whose certificate it is, so the server's own key is no worse.
+    pub is_bare: bool = false
+    pub ways: Ways = Ways {}
     challenge: List<u8> = []
     plugin: String = ""
     can: u32 = 0
@@ -308,6 +369,10 @@ pub struct Talk {
     /// questions' answers end.
     pub answers: List<Answer> = []
     ends: List<usize> = []
+    /// What goes to the server ahead of the next question, and how many answers to that are still to come.
+    /// Nobody waits for those or hears of them.
+    pub ahead: List<String> = []
+    unheard: usize = 0
     /// Why there's no going on, if the server said something nobody understands.
     pub broken: String = ""
 }
@@ -441,6 +506,14 @@ impl Talk {
         return Talk { login: login, stage: Stage.Greeting }
     }
 
+    /// One with another server or the same again, as the same user with the same settings.
+    pub fn again(self, host: String, database: String, seed: List<u8>) -> Talk {
+        var login = self.login.copy()
+        login.database = database.copy()
+        login.seed = seed.copy()
+        return Talk { login: login, stage: Stage.Greeting, host: host.copy(), ways: self.ways.copy() }
+    }
+
     /// Takes what came from the server.
     pub fn take(mut self, bytes: List<u8>) {
         if self.at == self.got.len() {
@@ -479,16 +552,29 @@ impl Talk {
     /// Asks several things at once, so they take one way there and back. Each is answered, also after one
     /// that failed.
     pub fn ask_all(mut self, all: List<String>) {
+        if all.is_empty() {
+            self.answers.clear()
+            self.ends.clear()
+            return
+        }
+        self.send_ahead()
         for sql in all {
             self.count = 0
             self.put(joined([QUERY], sql.to_bytes()))
         }
         self.answers.clear()
         self.ends.clear()
-        if not all.is_empty() {
-            self.stage = Stage.Asked
-            self.waiting = all.len() - 1
+        self.stage = Stage.Asked
+        self.waiting = all.len() - 1
+    }
+
+    fn send_ahead(mut self) {
+        for sql in self.ahead.copy() {
+            self.count = 0
+            self.put(joined([QUERY], sql.to_bytes()))
         }
+        self.unheard = self.ahead.len()
+        self.ahead.clear()
     }
 
     /// How many rows each question changed, or none for one that failed, and why the first of those did.
@@ -536,6 +622,7 @@ impl Talk {
     fn command(mut self, what: u8, bytes: List<u8>) {
         self.answers.clear()
         self.ends.clear()
+        self.send_ahead()
         self.count = 0
         self.stage = Stage.Asked
         self.put(joined([what], bytes))
@@ -597,7 +684,7 @@ impl Talk {
                 if first == END_START and packet.len() < 9 {
                     self.stage = Stage.Rows
                 } else if let Rows(r) = mut self.answers[self.answers.len() - 1] {
-                    r.columns.push(column_in(packet))
+                    r.columns.push(column_in(packet, r.ways.kinds))
                 }
             },
             Rows => {
@@ -623,6 +710,12 @@ impl Talk {
 
     // One question is answered.
     fn over(mut self) {
+        if self.unheard > 0 {
+            self.unheard -= 1
+            self.answers.clear()
+            self.stage = Stage.Asked
+            return
+        }
         self.ends.push(self.answers.len())
         self.stage = if self.waiting > 0 { Stage.Asked } else { Stage.Idle }
         self.waiting = self.waiting.saturating_sub(1)
@@ -645,7 +738,7 @@ impl Talk {
             // says how that went.
             FILE_START => self.put([]),
             _ => {
-                self.answers.push(Answer.Rows(Rows { columns: [] }))
+                self.answers.push(Answer.Rows(Rows { columns: [], ways: self.ways.copy() }))
                 self.stage = Stage.Columns
             },
         }
@@ -678,8 +771,23 @@ impl Talk {
             self.broken = "the server is older than MySQL 4.1"
             return
         }
-        if self.login.would_encrypt and can & HAS_TLS != 0 {
-            self.login.takes_key = true
+        if can & HAS_TLS != 0 {
+            match self.login.secrecy.copy() {
+                Off => {},
+                // One that's needed is refused before there's a connection.
+                Needed(_) => {},
+                Wanted(setting) => {
+                    self.broken = "Calcite can't encrypt a connection to a database yet, and the settings ask for it with {setting}"
+                    return
+                },
+                Unsaid => {
+                    if self.reach == Reach.Far {
+                        self.broken = self.bare_words()
+                        return
+                    }
+                    self.is_bare = true
+                },
+            }
         }
 
         var wants = LONG_FLAGS | VERSION_41 | TRANSACTIONS | SAFE_PASSWORD | MANY_RESULTS | PASSWORD_PLUGINS
@@ -720,6 +828,16 @@ impl Talk {
         }
         self.put(out)
         self.stage = Stage.Login
+    }
+
+    /// What's wrong with a connection that isn't encrypted.
+    pub fn bare_words(self) -> String {
+        let where_to = if self.place.is_empty() { self.host.copy() } else { self.place.copy() }
+        let start = "The database at {where_to} can encrypt the connection, but Calcite can't do that yet."
+        if self.place.is_empty() {
+            return "{start} Without that it only connects on the same machine and in a private network, and this server is too old to say where the connection went. Update Calcite, or set useSSL=false in the plugin's database settings."
+        }
+        return "{start} Anyone on the way there could get at the password and the data. If that's fine, set useSSL=false in the plugin's database settings."
     }
 
     // MariaDB's versions begin with 5.5.5- or a number over 9, and it has no such order.
@@ -767,7 +885,7 @@ impl Talk {
     }
 
     fn ask_key(mut self, how: u8) {
-        if self.login.takes_key {
+        if self.login.takes_key or self.is_bare {
             self.put([how])
             self.stage = Stage.Key
         } else {
@@ -815,7 +933,7 @@ fn failure_in(packet: List<u8>) -> Failure {
     return Failure { code: code, state: state, words: text_of(s.rest()) }
 }
 
-fn column_in(packet: List<u8>) -> Column {
+fn column_in(packet: List<u8>, kinds: Kinds) -> Column {
     var s = Scan { bytes: packet.copy() }
     _ = s.text()
     let database = s.text()
@@ -828,5 +946,5 @@ fn column_in(packet: List<u8>) -> Column {
     let length = s.word()
     let kind = s.byte()
     let flags = s.short()
-    return Column { database: database, table: table, real_table: real_table, name: name, real_name: real_name, charset: charset, length: length, kind: kind, flags: flags, decimals: s.byte() }
+    return Column { database: database, table: table, real_table: real_table, name: name, real_name: real_name, charset: charset, length: length, kind: kind, flags: flags, decimals: s.byte(), kinds: kinds }
 }

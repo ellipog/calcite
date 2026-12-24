@@ -118,6 +118,7 @@ En inställning som ändrats före omstarten, eller ett nytt bygge, kan betyda a
 | `motd`, `server-icon.png` | Serverns data |
 | `bug-report-link` | Serverns länkar |
 | `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `resource-pack-prompt`, `require-resource-pack` | Det gamla paketet tas bort och det nya erbjuds. Att tacka nej till ett obligatoriskt paket kopplar bort spelaren, som vid inloggning |
+| Paketet som görs av pluginernas `assets/`-mappar, `plugin-resource-pack-assets` | Har innehållet ändrats tas det gamla paketet bort och det nya erbjuds. Annars behåller spelarna det de har |
 | `max-world-size`, världsgränsen | Världsgränsen |
 | `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | Sina chunkar igen, de närmaste först, lika mycket data som när de ansluter. Med `hide-ores-decoys` på händer det vid varje hot restart, eftersom varje process lägger ut sina egna falska malmer |
 | Taggar, recept och framsteg, från datapaket eller ett nytt bygge | Taggarna, recepten, receptboken och framstegen |
