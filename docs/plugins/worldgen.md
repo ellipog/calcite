@@ -65,7 +65,7 @@ A provider runs in copies of the plugin, which know nothing of what the plugin h
 
 `"terrain_wanted"` says that chunks wait. It runs on the server's thread and holds the tick up, so make a few and return: the server asks again at once while more wait. `without` names what vanilla leaves out: 1 for the noise, 2 for the surface, 4 for caves, 8 for features and what structures are built of, and 16 for the mobs a chunk comes with.
 
-`chunk_load` can't wait for a chunk that waits for the same plugin, and returns 0. Make what waits, then load it again.
+`chunk_load` can't wait for a chunk that waits for the same plugin, and returns 0. Make what waits, then load it again. Making it counts as waiting too, off the plugin's budgets, though one chunk can take no longer than a call may. A tick waits 15 seconds in all. Before the server's first tick that limit doesn't apply.
 
 Only WASM plugins can do this, and native ones get `unsupported`. Neither `made` nor `without` is saved, so give them each time the world is opened.
 
