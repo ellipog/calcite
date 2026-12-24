@@ -1,16 +1,25 @@
 module jrt.minecraft_alive
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.bodies.{Unborn}
+import jrt.bodies.{AttributeChange, Unborn}
 import jrt.chunks.{ticks_entities}
-import jrt.classes.{ALIVE_ENTITIES, ALIVE_ENTITY, MINECRAFT_ABSTRACT_GOLEM, MINECRAFT_ABSTRACTHORSE, MINECRAFT_AGEABLE_WATER_CREATURE, MINECRAFT_ANIMAL, MINECRAFT_DAMAGE_SOURCE, MINECRAFT_GUARDIAN, MINECRAFT_LIVING_ENTITY, MINECRAFT_MOB, MINECRAFT_OCELOT, MINECRAFT_TURTLE, MINECRAFT_WATER_ANIMAL, UNSUPPORTED_OPERATION_EXCEPTION}
-import jrt.entities.{here, info, is_dead, remove, uuid_of}
-import jrt.entity_host.{act, look}
+import jrt.classes.{ALIVE_ENTITIES, ALIVE_ENTITY, CRAFT_LIVING_ENTITY, MINECRAFT_ABSTRACT_GOLEM, MINECRAFT_ABSTRACTHORSE, MINECRAFT_AGEABLE_WATER_CREATURE, MINECRAFT_ANIMAL, MINECRAFT_GUARDIAN, MINECRAFT_INTERACTION_HAND, MINECRAFT_LIVING_ENTITY, MINECRAFT_MOB, MINECRAFT_OCELOT, MINECRAFT_TURTLE, MINECRAFT_WATER_ANIMAL, MOVER_TYPE, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.entities.{add_passenger, get_velocity, here, info, is_dead, remove, uuid_of}
+import jrt.entity_host.{act, attribute, change_attribute, look}
+import jrt.entity_links.{get_vehicle}
+import jrt.entity_values.{set_saved_flag}
+import jrt.enums_bukkit.{constant_at, known}
+import jrt.falling.{with_health}
 import jrt.game.{elements, log_thrown}
 import jrt.ids.{random_uuid}
+import jrt.minecraft_answers.{is_kept, stays, takes_portals}
 import jrt.minecraft_blocks.{state_ref}
-import jrt.minecraft_handles.{OF, craft_of, enter}
+import jrt.minecraft_blows.{plain_source, takes_blow, takes_harm}
+import jrt.minecraft_handles.{OF, craft_of, enter, handle_of}
 import jrt.minecraft_places.{new_block_pos, new_vec, vec_of}
+import jrt.minecraft_levels.{level_of}
+import jrt.minecraft_moving.{move, set_motion_to}
+import jrt.minecraft_results.{result}
 import jrt.minecraft_sounds.{cry_at, event_key}
 import jrt.mob_goals.{clear_later, keep_usual}
 import jrt.outside.{Uuid}
@@ -30,7 +39,9 @@ import std.nbt.{Tag}
 /// for being hurt, for dying and for a step. prims: what its class has of its own, whether its tick called
 /// the game's, whether the server keeps it from ticking, how many ticks it's had, how long it's been quiet
 /// and how many steps it has taken. Then whether it's known how it was as its tick began, and that:
-/// where, its yaw and pitch, and the yaws of its body and its head.
+/// where, its yaw and pitch, and the yaws of its body and its head. Last, what it has said of itself: a bit for
+/// each of what's asked, set once it's been asked, and 8 places higher one for a yes. And how high it stepped up
+/// before its class was asked, or less than nothing.
 const HANDLE: usize = 0
 const CRAFT: usize = 1
 const SOUND: usize = 2
@@ -47,13 +58,25 @@ pub const WAS_YAW: usize = 9
 pub const WAS_PITCH: usize = 10
 pub const WAS_BODY: usize = 11
 pub const WAS_HEAD: usize = 12
+const SAID: usize = 13
+const STEPPED: usize = 14
+const STEP_HEIGHT: str = "minecraft:step_height"
 
-/// The places of all of them: them, the one whose tick runs, what's kept of the one whose turn it is, and
-/// whether the tick called the game's.
+/// The places of all of them. refs: them, the one whose tick runs, what's kept of the one whose turn it is, the
+/// one that's asked how it moves, and where to it goes, the one that's asked of what a player or another does to it,
+/// and the one that has been asked already whether it rides. prims: whether what's asked called the game's,
+/// whether the plugin has ever read how the head and body of one were turned, and whether the one asked of what's
+/// done to it called the game's.
 const LIST: usize = 0
 const NOW: usize = 1
 const TURN: usize = 2
+const MOVES: usize = 3
+const WHERE_TO: usize = 4
+const ASKED: usize = 5
+const RIDES: usize = 6
 const CALLED: usize = 0
+const WANTED: usize = 1
+const NOTED: usize = 2
 
 /// What a class can have of its own.
 const TICK: i32 = 1
@@ -64,9 +87,38 @@ const DEATH: i32 = 16
 const STEP: i32 = 32
 const PLAY_STEP: i32 = 64
 const STEP_UP: i32 = 128
+const BLOW: i32 = 256
+const PROOF: i32 = 512
+const HARM: i32 = 1024
+const SAVE: i32 = 2048
+const PORTAL: i32 = 4096
+const PORTALS: i32 = 8192
+const MOVE: i32 = 16384
+const PUSHED: i32 = 32768
+const STEP_ON: i32 = 65536
+const THOUGHTS: i32 = 131072
+const CRY: i32 = 262144
+const STAYS: i32 = 524288
+const CLICK: i32 = 1048576
+const MOB_CLICK: i32 = 2097152
+const MOUNT: i32 = 4194304
 
-/// How many ticks pass between two looks at what only seldom changes.
+/// What of that there's something to do for in each tick, and what the server tells of itself.
+const EACH_TICK: i32 = TICK | TRAVEL | AMBIENT | PLAY_STEP | MOVE | STEP_ON | THOUGHTS | CRY
+const HURTS: i32 = BLOW | PROOF | HARM
+
+/// The bits of `SAID`: whether it's kept in the world's files, takes portals, can be pushed and stays when everybody
+/// is far away, and whether its `handlePortal` has been tried.
+const KEPT: i32 = 1
+const PASSES: i32 = 2
+const IS_PUSHED: i32 = 4
+const IS_STAYING: i32 = 8
+const TRIED: i32 = 16
+const YES: u32 = 8
+
+/// How many ticks pass between two looks at what only seldom changes, and at what hardly ever does.
 const SELDOM: i32 = 20
+const HARDLY: i32 = 200
 
 /// Has the server have it, as it has one that `EntityType.create` makes, and see to what its class does in a way
 /// of its own.
@@ -74,7 +126,8 @@ pub fn start(vm: mut Vm, this: Ref, kind: String, level: Ref) ! Thrown {
     let world = try id_of(vm, try vm.get_r(level, OF))
     let id = random_uuid(mut vm)
     let who = Uuid { most: vm.peek_l(id, 0), least: vm.peek_l(id, 1) }
-    vm.host.unborn.push(Unborn { id: who, kind: kind.copy(), world: world, tag: Tag.Compound(LinkedMap()) })
+    let tag = with_health(vm, kind, Tag.Compound(LinkedMap()))
+    vm.host.unborn.push(Unborn { id: who, kind: kind.copy(), world: world, tag: tag })
     let craft = entity_ref(mut vm, who)
     vm.put_r(this, OF, craft)
     try enter(mut vm, craft, this)
@@ -85,14 +138,20 @@ pub fn start(vm: mut Vm, this: Ref, kind: String, level: Ref) ! Thrown {
 pub fn look_after(vm: mut Vm, this: Ref, craft: Ref) ! Thrown {
     let has = try own_ways(mut vm, this)
     if has & TICK != 0 { try set_state(mut vm, craft, "ticks_itself", Tag.Byte(0)) }
-    if has & TRAVEL != 0 { try set_state(mut vm, craft, "travels", Tag.Byte(0)) }
-    if has & AMBIENT != 0 { try set_state(mut vm, craft, "ambient_sound", Tag.String("")) }
+    if has & (TRAVEL | MOVE) != 0 { try set_state(mut vm, craft, "travels", Tag.Byte(0)) }
+    if has & (AMBIENT | CRY) != 0 { try set_state(mut vm, craft, "ambient_sound", Tag.String("")) }
+    // Its class isn't done making it, so it's asked in its first tick. No world is to save it before that.
+    if has & SAVE != 0 { try set_state(mut vm, craft, "saved", Tag.Byte(0)) }
+    if has & HURTS != 0 { vm.asks_of_blow = some(asked_of_blow) }
+    if has & (CLICK | MOB_CLICK) != 0 { vm.asks_of_click = some(asked_of_click) }
+    if has & MOUNT != 0 { vm.asks_of_mount = some(asked_of_mount) }
     if has & PLAY_STEP != 0 { try set_state(mut vm, craft, "steps_heard", Tag.Byte(0)) }
     if has != 0 {
         let o = vm.new_object(ALIVE_ENTITY)
         vm.put_r(o, HANDLE, this)
         vm.put_r(o, CRAFT, craft)
         vm.put_i(o, HAS, has)
+        vm.put_f(o, STEPPED, -1.0f32)
         vm.put_i(o, STILL, if has & TICK != 0 { 1 } else { 0 })
         let store = vm.single(ALIVE_ENTITIES)
         if vm.peek_r(store, LIST) == NULL { vm.tickers.push(tick_all) }
@@ -112,10 +171,23 @@ fn own_ways(vm: mut Vm, this: Ref) -> i32 ! Thrown {
     var has = 0
     if (try (vm.hooks.has_own_tick)(mut vm, this)) != 0 { has |= TICK }
     if (try (vm.hooks.has_own_step)(mut vm, this)) != 0 { has |= PLAY_STEP }
-    if not vm.is_a(this, MINECRAFT_LIVING_ENTITY) {
-        if (try (vm.hooks.has_own_step_up)(mut vm, this)) != 0 { has |= STEP_UP }
-        return has
-    }
+    if (try (vm.hooks.has_own_blow)(mut vm, this)) != 0 { has |= BLOW }
+    if (try (vm.hooks.has_own_click)(mut vm, this)) != 0 { has |= CLICK }
+    if (try (vm.hooks.has_own_mount)(mut vm, this)) != 0 { has |= MOUNT }
+    if (try (vm.hooks.has_own_step_up)(mut vm, this)) != 0 { has |= STEP_UP }
+    if (try (vm.hooks.has_own_saved)(mut vm, this)) != 0 or (try (vm.hooks.has_own_save)(mut vm, this)) != 0 or (try (vm.hooks.has_own_save_riding)(mut vm, this)) != 0 { has |= SAVE }
+    if not vm.is_a(this, MINECRAFT_LIVING_ENTITY) { return has }
+    if (try (vm.hooks.has_own_proof)(mut vm, this)) != 0 { has |= PROOF }
+    if (try (vm.hooks.has_own_harm)(mut vm, this)) != 0 { has |= HARM }
+    if (try (vm.hooks.has_own_portal)(mut vm, this)) != 0 { has |= PORTAL }
+    if (try (vm.hooks.has_own_portal_wait)(mut vm, this)) != 0 or (try (vm.hooks.has_own_portal_use)(mut vm, this)) != 0 { has |= PORTALS }
+    if (try (vm.hooks.has_own_pushed)(mut vm, this)) != 0 { has |= PUSHED }
+    if (try (vm.hooks.has_own_move)(mut vm, this)) != 0 { has |= MOVE }
+    if (try (vm.hooks.has_own_step_on)(mut vm, this)) != 0 { has |= STEP_ON }
+    if (try (vm.hooks.has_own_thoughts)(mut vm, this)) != 0 { has |= THOUGHTS }
+    if (try (vm.hooks.has_own_cry)(mut vm, this)) != 0 { has |= CRY }
+    if (try (vm.hooks.has_own_mob_click)(mut vm, this)) != 0 { has |= MOB_CLICK }
+    if (try (vm.hooks.has_own_far)(mut vm, this)) != 0 or (try (vm.hooks.has_own_stay)(mut vm, this)) != 0 { has |= STAYS }
     if (try (vm.hooks.has_own_travel)(mut vm, this)) != 0 { has |= TRAVEL }
     if (try (vm.hooks.has_own_hurt)(mut vm, this)) != 0 { has |= HURT }
     if (try (vm.hooks.has_own_death)(mut vm, this)) != 0 { has |= DEATH }
@@ -143,13 +215,19 @@ fn tick_all(vm: mut Vm) {
     if all.is_empty() { return }
     var gone: List<Ref> = []
     for o in all {
+        // One that's only asked seldom costs nothing in between.
+        let age = vm.peek_i(o, AGE)
+        if age % SELDOM != 0 and vm.peek_i(o, HAS) & EACH_TICK == 0 {
+            vm.put_i(o, AGE, i32.wrap(i64(age) + 1))
+            continue
+        }
         let craft = vm.peek_r(o, CRAFT)
         let there = if let ok(e) = info(mut vm, craft) { e } else { none }
-        var known: Uuid? = none
+        var found: Uuid? = none
         if there != none {
-            if let ok(w) = uuid_of(vm, craft) { known = some(w) }
+            if let ok(w) = uuid_of(vm, craft) { found = some(w) }
         }
-        let who = known else {
+        let who = found else {
             gone.push(o)
             continue
         }
@@ -180,13 +258,27 @@ fn look_back(vm: mut Vm, o: Ref, craft: Ref) ! Thrown {
     vm.put_d(o, WAS_Z, at.z)
     vm.put_f(o, WAS_YAW, at.yaw)
     vm.put_f(o, WAS_PITCH, at.pitch)
-    if vm.is_a(vm.peek_r(o, HANDLE), MINECRAFT_LIVING_ENTITY) {
+    let store = vm.single(ALIVE_ENTITIES)
+    if vm.peek_i(store, WANTED) != 0 and vm.is_a(vm.peek_r(o, HANDLE), MINECRAFT_LIVING_ENTITY) {
         let body = try state_decimal(mut vm, "body_yaw", craft)
         let head = try state_decimal(mut vm, "head_yaw", craft)
         vm.put_f(o, WAS_BODY, body)
         vm.put_f(o, WAS_HEAD, head)
     }
     vm.put_i(o, KNOWN, 1)
+}
+
+/// Has the yaws of heads and bodies looked at from here on as a tick begins, which costs two questions for each. The
+/// first one who wants to know has them as they are by then.
+pub fn want_turns(vm: mut Vm, o: Ref) ! Thrown {
+    let store = vm.single(ALIVE_ENTITIES)
+    if vm.peek_i(store, WANTED) != 0 { return }
+    vm.put_i(store, WANTED, 1)
+    let craft = vm.peek_r(o, CRAFT)
+    let body = try state_decimal(mut vm, "body_yaw", craft)
+    let head = try state_decimal(mut vm, "head_yaw", craft)
+    vm.put_f(o, WAS_BODY, body)
+    vm.put_f(o, WAS_HEAD, head)
 }
 
 /// What's kept of an entity of a plugin's own class, with how it was as its tick began: null for one that
@@ -210,24 +302,34 @@ pub fn kept_of(vm: mut Vm, this: Ref, make: bool) -> Ref ! Thrown {
 fn turn(vm: mut Vm, o: Ref, craft: Ref, who: Uuid) ! Thrown {
     let this = vm.peek_r(o, HANDLE)
     let has = vm.peek_i(o, HAS)
+    let first = vm.peek_i(o, SAID) == 0
+    if first { try ask_all(mut vm, o, this, craft, has) }
     let world = try get_world(mut vm, craft)
     let there = (try info(mut vm, craft)) else return
     let at = there.place.copy()
     if not try ticks_entities(vm, world, i32.saturate(at.x.floor()) >> 4, i32.saturate(at.z.floor()) >> 4) { return }
     let age = vm.peek_i(o, AGE)
     vm.put_i(o, AGE, i32.wrap(i64(age) + 1))
-    try look_back(mut vm, o, craft)
-    let all = vm.single(ALIVE_ENTITIES)
-    vm.put_r(all, TURN, o)
+    if not first and age % HARDLY == 0 { try ask_all(mut vm, o, this, craft, has) }
+    let store = vm.single(ALIVE_ENTITIES)
+    if has & EACH_TICK != 0 {
+        try look_back(mut vm, o, craft)
+        vm.put_r(store, TURN, o)
+    }
 
-    if has & TICK != 0 {
-        let store = vm.single(ALIVE_ENTITIES)
-        vm.put_r(store, NOW, this)
-        vm.put_i(store, CALLED, 0)
-        try (vm.hooks.tick_entity)(mut vm, this)
-        vm.put_r(store, NOW, NULL)
-        let still = 1 - vm.peek_i(store, CALLED)
-        if (try info(mut vm, craft)) == none { return }
+    if has & (TICK | STEP_ON) != 0 {
+        var goes_on = true
+        if has & TICK != 0 {
+            let does = vm.hooks.tick_entity
+            goes_on = try calls_on(mut vm, this, does)
+            if (try info(mut vm, craft)) == none { return }
+        }
+        if goes_on and has & STEP_ON != 0 {
+            let does = vm.hooks.own_step_on
+            goes_on = try calls_on(mut vm, this, does)
+            if (try info(mut vm, craft)) == none { return }
+        }
+        let still = if goes_on { 0 } else { 1 }
         if still != vm.peek_i(o, STILL) {
             vm.put_i(o, STILL, still)
             try set_state(mut vm, craft, "ticks_itself", Tag.Byte(i8.wrap(1 - still)))
@@ -235,31 +337,41 @@ fn turn(vm: mut Vm, o: Ref, craft: Ref, who: Uuid) ! Thrown {
         if still != 0 { return }
     }
 
+    if has & THOUGHTS != 0 {
+        let level = try level_of(mut vm, world)
+        try (vm.hooks.own_thoughts)(mut vm, this, level)
+        if (try info(mut vm, craft)) == none { return }
+    }
+
     let seldom = age % SELDOM == 0
     if has & (HURT | DEATH | STEP) != 0 and seldom { try give_sounds(mut vm, o, this, craft, has) }
     if has & STEP_UP != 0 and seldom {
+        if vm.peek_f(o, STEPPED) < 0.0 {
+            let had = try step_of(mut vm, craft)
+            vm.put_f(o, STEPPED, had)
+        }
         let up = try (vm.hooks.step_up)(mut vm, this)
-        try set_state(mut vm, craft, "step_height", Tag.Float(up))
+        // A living one has it as an attribute, which the server goes by.
+        if vm.is_a(this, MINECRAFT_LIVING_ENTITY) {
+            if (try step_of(mut vm, craft)) != up { _ = change_attribute(mut vm.host, who, String(STEP_HEIGHT), AttributeChange.Base(f64(up))) }
+        } else {
+            try set_state(mut vm, craft, "step_height", Tag.Float(up))
+        }
     }
-    if has & AMBIENT != 0 and not try is_dead(mut vm, craft) {
+    if has & (AMBIENT | CRY) != 0 and not try is_dead(mut vm, craft) {
         // `Mob.baseTick`: the longer it's been quiet, the likelier.
         let quiet = vm.peek_i(o, QUIET)
         vm.put_i(o, QUIET, i32.wrap(i64(quiet) + 1))
         if i32.wrap(vm.host.random_bits() % 1000) < quiet {
             let pause = usual_pause(vm, this)
             vm.put_i(o, QUIET, -pause)
-            let sound = try (vm.hooks.ambient_sound)(mut vm, this)
-            if sound != NULL {
-                let key = try event_key(vm, sound)
-                let pitch = (unit(mut vm) - unit(mut vm)) * 0.2f32 + 1.0f32
-                try cry_at(mut vm, craft, key, 1.0f32, pitch)
-            }
+            if has & CRY != 0 { try (vm.hooks.own_cry)(mut vm, this) } else { try usual_cry(mut vm, this) }
         }
     }
-    if has & TRAVEL != 0 {
+    if has & (TRAVEL | MOVE) != 0 {
         let said = look(vm.host, who, "get_state", [("of", Tag.List([Tag.String("sideways"), Tag.String("upwards"), Tag.String("forwards")]))]) ?? Tag.End
         let by = new_vec(mut vm, number(said, "sideways"), number(said, "upwards"), number(said, "forwards"))
-        try (vm.hooks.travel)(mut vm, this, by)
+        if has & TRAVEL != 0 { try (vm.hooks.travel)(mut vm, this, by) } else { try usual_travel(mut vm, this, by) }
     }
     if has & PLAY_STEP != 0 {
         let steps = i32.wrap(((try state_of(mut vm, craft, "steps")) ?? Tag.End).as_int() ?? 0)
@@ -272,6 +384,148 @@ fn turn(vm: mut Vm, o: Ref, craft: Ref, who: Uuid) ! Thrown {
             try (vm.hooks.play_step)(mut vm, this, pos, state)
         }
     }
+}
+
+/// How high one steps up without a jump.
+//@ net/minecraft/world/entity/Entity.maxUpStep()F
+pub fn most_up_step(vm: mut Vm, this: Ref) -> f32 ! Thrown {
+    let o = try kept_of(mut vm, this, true)
+    // What its class says is the server's by now, and what it calls is what was there before.
+    if o != NULL and vm.peek_i(o, HAS) & STEP_UP != 0 and vm.peek_f(o, STEPPED) >= 0.0 { return vm.peek_f(o, STEPPED) }
+    let craft = try craft_of(mut vm, this)
+    return try step_of(mut vm, craft)
+}
+
+fn step_of(vm: mut Vm, craft: Ref) -> f32 ! Thrown {
+    if let up = try state_of(mut vm, craft, "step_height") { return f32.nearest(up.as_float() ?? 0.0) }
+    if not vm.is_a(craft, CRAFT_LIVING_ENTITY) { return 0.0 }
+    let who = (try here(mut vm, craft)) else return 0.0
+    return if let a = attribute(vm.host, who, STEP_HEIGHT) { f32.nearest(a.value) } else { 0.6 }
+}
+
+// Whether what it's called with calls the game's own. `NOW` is empty again after one that throws, since `tick_all`
+// sees to that.
+fn calls_on(vm: mut Vm, this: Ref, does: fn(mut Vm, Ref) ! Thrown) -> bool ! Thrown {
+    let store = vm.single(ALIVE_ENTITIES)
+    vm.put_r(store, NOW, this)
+    vm.put_i(store, CALLED, 0)
+    try does(mut vm, this)
+    vm.put_r(store, NOW, NULL)
+    return vm.peek_i(store, CALLED) != 0
+}
+
+// Asks it what it says of itself, and tells the server what's others than the last time.
+fn ask_all(vm: mut Vm, o: Ref, this: Ref, craft: Ref, has: i32) ! Thrown {
+    if has & SAVE != 0 {
+        let rides = (try get_vehicle(mut vm, craft)) != NULL
+        if let yes = try is_kept(mut vm, this, rides) {
+            if says(mut vm, o, KEPT, yes) { try set_state(mut vm, craft, "saved", flag(yes)) }
+        }
+    }
+    if has & (PORTAL | PORTALS) != 0 {
+        var goes = try takes_portals(mut vm, this)
+        if has & PORTAL != 0 {
+            // It's only tried once, since it can do more than say something.
+            if vm.peek_i(o, SAID) & TRIED == 0 {
+                let does = vm.hooks.own_portal
+                let goes_on = try calls_on(mut vm, this, does)
+                _ = says(mut vm, o, TRIED, goes_on)
+            }
+            goes = goes and vm.peek_i(o, SAID) & (TRIED << YES) != 0
+        }
+        if says(mut vm, o, PASSES, goes) { try set_state(mut vm, craft, "uses_portals", flag(goes)) }
+    }
+    if has & PUSHED != 0 {
+        let can = (try (vm.hooks.own_pushed)(mut vm, this)) != 0
+        if says(mut vm, o, IS_PUSHED, can) { try set_state(mut vm, craft, "collides", flag(can)) }
+    }
+    if has & STAYS != 0 {
+        let does = try stays(mut vm, this)
+        if says(mut vm, o, IS_STAYING, does) { try set_saved_flag(mut vm, "PersistenceRequired", craft, does) }
+    }
+}
+
+// Keeps the answer to one question, and gives whether it's another one than before.
+fn says(vm: mut Vm, o: Ref, bit: i32, yes: bool) -> bool {
+    let had = vm.peek_i(o, SAID)
+    let without = had & ~(bit << YES)
+    let now = without | bit | if yes { bit << YES } else { 0 }
+    vm.put_i(o, SAID, now)
+    return now != had
+}
+
+fn flag(yes: bool) -> Tag {
+    return Tag.Byte(if yes { 1 } else { 0 })
+}
+
+// Asks one whether it takes the damage of an event, before anybody hears of it or once everybody has.
+fn asked_of_blow(vm: mut Vm, event: Ref, before: bool) -> bool ! Thrown {
+    let craft = vm.peek_r(event, 1)
+    let (this, has) = kept_for(mut vm, craft)
+    if this == NULL { return true }
+    if before { return try takes_blow(mut vm, this, event, has & PROOF != 0, has & BLOW != 0) }
+    return has & HARM == 0 or (try takes_harm(mut vm, this, event))
+}
+
+// The one that Bukkit's object is of, and what its class has of its own: null for any other.
+fn kept_for(vm: mut Vm, craft: Ref) -> (Ref, i32) {
+    for o in kept(mut vm) {
+        if vm.peek_r(o, CRAFT) == craft { return (vm.peek_r(o, HANDLE), vm.peek_i(o, HAS)) }
+    }
+    return (NULL, 0)
+}
+
+// Has `does` ask `this`, and gives whether that calls the game's. It can happen while another one is asked.
+fn notes(vm: mut Vm, this: Ref, does: fn(mut Vm, Ref, Ref, Ref, Ref) ! Thrown, a: Ref, b: Ref, c: Ref) -> bool ! Thrown {
+    let store = vm.single(ALIVE_ENTITIES)
+    let (had, noted) = (vm.peek_r(store, ASKED), vm.peek_i(store, NOTED))
+    vm.put_r(store, ASKED, this)
+    vm.put_i(store, NOTED, 0)
+    var thrown: Thrown? = none
+    if let err(e) = does(mut vm, this, a, b, c) { thrown = some(e) }
+    let called = vm.peek_i(store, NOTED) != 0
+    vm.put_r(store, ASKED, had)
+    vm.put_i(store, NOTED, noted)
+    if let e = thrown { fail e }
+    return called
+}
+
+// Whether `this` is asked now, which has called the game's by that.
+fn noted_for(vm: mut Vm, this: Ref) -> bool {
+    let store = vm.single(ALIVE_ENTITIES)
+    if vm.peek_r(store, ASKED) != this { return false }
+    vm.put_i(store, NOTED, 1)
+    return true
+}
+
+fn asked_of_click(vm: mut Vm, craft: Ref, player: Ref, off_hand: bool, at: (f64, f64, f64)) -> bool ! Thrown {
+    let (this, has) = kept_for(mut vm, craft)
+    if this == NULL or has & (CLICK | MOB_CLICK) == 0 { return true }
+    let who = try handle_of(mut vm, player)
+    let hand = constant_at(mut vm, MINECRAFT_INTERACTION_HAND, if off_hand { 1 } else { 0 })
+    let (x, y, z) = at
+    let place = new_vec(mut vm, x, y, z)
+    return try notes(mut vm, this, if has & CLICK != 0 { ask_click } else { ask_mob_click }, who, hand, place)
+}
+
+fn ask_click(vm: mut Vm, this: Ref, who: Ref, hand: Ref, place: Ref) ! Thrown {
+    _ = try (vm.hooks.own_click)(mut vm, this, who, hand, place)
+}
+
+fn ask_mob_click(vm: mut Vm, this: Ref, who: Ref, hand: Ref, _place: Ref) ! Thrown {
+    _ = try (vm.hooks.own_mob_click)(mut vm, this, who, hand)
+}
+
+fn asked_of_mount(vm: mut Vm, craft: Ref, vehicle: Ref) -> bool ! Thrown {
+    let (this, has) = kept_for(mut vm, craft)
+    let store = vm.single(ALIVE_ENTITIES)
+    if this == NULL or has & MOUNT == 0 or vm.peek_r(store, RIDES) == this { return true }
+    let on = try handle_of(mut vm, vehicle)
+    return try notes(mut vm, this, ask_mount, on, NULL, NULL)
+}
+
+fn ask_mount(vm: mut Vm, this: Ref, on: Ref, _b: Ref, _c: Ref) ! Thrown {
+    _ = try (vm.hooks.own_mount)(mut vm, this, on, 0, 1)
 }
 
 fn number(said: Tag, word: str) -> f64 {
@@ -305,7 +559,7 @@ fn unit(vm: mut Vm) -> f32 {
 // The sounds that the server plays for it, where they're others than the last time.
 fn give_sounds(vm: mut Vm, o: Ref, this: Ref, craft: Ref, has: i32) ! Thrown {
     if has & HURT != 0 {
-        let by = vm.new_object(MINECRAFT_DAMAGE_SOURCE)
+        let by = plain_source(mut vm)
         let sound = try (vm.hooks.hurt_sound)(mut vm, this, by)
         try give(mut vm, o, craft, 0, "hurt_sound", sound)
     }
@@ -341,6 +595,102 @@ pub fn usual_tick(vm: mut Vm, this: Ref) ! Thrown {
     vm.put_i(store, CALLED, 1)
 }
 
+//@ net/minecraft/world/entity/LivingEntity.aiStep()V
+//@ net/minecraft/world/entity/Entity.handlePortal()V
+pub fn usual_step_on(vm: mut Vm, this: Ref) ! Thrown {
+    try usual_tick(mut vm, this)
+}
+
+/// What the game does here is the server's, and it has done it by then.
+//@ net/minecraft/world/entity/Mob.customServerAiStep(Lnet/minecraft/server/level/ServerLevel;)V
+pub fn usual_thoughts(vm: Vm, this: Ref, _level: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ net/minecraft/world/entity/Mob.playAmbientSound()V
+pub fn usual_cry(vm: mut Vm, this: Ref) ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    let sound = try (vm.hooks.ambient_sound)(mut vm, this)
+    if sound == NULL { return }
+    let key = try event_key(vm, sound)
+    let pitch = (unit(mut vm) - unit(mut vm)) * 0.2f32 + 1.0f32
+    try cry_at(mut vm, craft, key, 1.0f32, pitch)
+}
+
+/// What the game itself says of one that nobody has said anything else of.
+//@ net/minecraft/world/entity/Entity.shouldBeSaved()Z
+pub fn usual_saved(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return true
+}
+
+//@ net/minecraft/world/entity/LivingEntity.isPushable()Z
+pub fn usual_pushed(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    return not try is_dead(mut vm, craft)
+}
+
+//@ net/minecraft/world/entity/Entity.canUsePortal(Z)Z
+pub fn usual_portal_use(vm: mut Vm, this: Ref, rides_too: bool) -> bool ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    return (rides_too or (try get_vehicle(mut vm, craft)) == NULL) and not try is_dead(mut vm, craft)
+}
+
+/// Animals stay.
+//@ net/minecraft/world/entity/Mob.removeWhenFarAway(D)Z
+pub fn usual_far(vm: Vm, this: Ref, _square: f64) -> bool ! Thrown {
+    try vm.not_null(this)
+    return not vm.is_a(this, MINECRAFT_ANIMAL)
+}
+
+//@ net/minecraft/world/entity/Mob.requiresCustomPersistence()Z
+pub fn usual_stay(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    return (try get_vehicle(mut vm, craft)) != NULL
+}
+
+/// What comes of a click is the server's, unless the class of the one clicked sees to it.
+//@ net/minecraft/world/entity/Entity.interact(Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/phys/Vec3;)Lnet/minecraft/world/InteractionResult;
+pub fn usual_click(vm: mut Vm, this: Ref, who: Ref, hand: Ref, _at: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let store = vm.single(ALIVE_ENTITIES)
+    if vm.peek_r(store, ASKED) == this and vm.is_a(this, MINECRAFT_MOB) and (try (vm.hooks.has_own_mob_click)(mut vm, this)) != 0 {
+        return try (vm.hooks.own_mob_click)(mut vm, this, who, hand)
+    }
+    _ = noted_for(mut vm, this)
+    return result(mut vm, "PASS")
+}
+
+//@ net/minecraft/world/entity/Mob.mobInteract(Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/InteractionResult;
+pub fn usual_mob_click(vm: mut Vm, this: Ref, _who: Ref, _hand: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    _ = noted_for(mut vm, this)
+    return result(mut vm, "PASS")
+}
+
+/// Whether it's there whatever it rides, and whether anybody hears of it, which here they always do.
+//@ net/minecraft/world/entity/Entity.startRiding(Lnet/minecraft/world/entity/Entity;ZZ)Z
+pub fn usual_mount(vm: mut Vm, this: Ref, on: Ref, _force: bool, _tell: bool) -> bool ! Thrown {
+    try vm.not_null(on)
+    if noted_for(mut vm, this) { return true }
+    if on == this { return false }
+    let craft = try craft_of(mut vm, this)
+    let vehicle = try craft_of(mut vm, on)
+    // Its class has been asked by whoever called this.
+    let store = vm.single(ALIVE_ENTITIES)
+    let had = vm.peek_r(store, RIDES)
+    vm.put_r(store, RIDES, this)
+    var rides = false
+    var thrown: Thrown? = none
+    match add_passenger(mut vm, vehicle, craft) {
+        ok(does) => rides = does
+        err(e) => thrown = some(e)
+    }
+    vm.put_r(store, RIDES, had)
+    if let e = thrown { fail e }
+    return rides
+}
+
 //@ net/minecraft/world/entity/Mob.registerGoals()V
 pub fn usual_goals(vm: mut Vm, this: Ref) ! Thrown {
     let craft = try craft_of(mut vm, this)
@@ -354,7 +704,48 @@ pub fn usual_travel(vm: mut Vm, this: Ref, by: Ref) ! Thrown {
     let (x, y, z) = try vec_of(vm, by)
     let who = (try here(mut vm, craft)) else return
     if vm.host.unborn.any(|u| u.id == who) { return }
+    let o = try kept_of(mut vm, this, false)
+    if o != NULL and vm.peek_i(o, HAS) & MOVE != 0 {
+        // A class with a `move` of its own can stop it there, or send it elsewhere.
+        if not try lets_move(mut vm, this, craft) { return }
+    }
     _ = act(mut vm.host, who, "travel", [("by", Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))])
+}
+
+// Whether its own `move` calls the game's. Where it's sent another way, that's how it goes.
+fn lets_move(vm: mut Vm, this: Ref, craft: Ref) -> bool ! Thrown {
+    let store = vm.single(ALIVE_ENTITIES)
+    let had = try get_velocity(mut vm, craft)
+    let (hx, hy, hz) = (vm.peek_d(had, 0), vm.peek_d(had, 1), vm.peek_d(had, 2))
+    let to = new_vec(mut vm, hx, hy, hz)
+    let by = known(mut vm, MOVER_TYPE, "SELF")
+    vm.put_r(store, MOVES, this)
+    vm.put_r(store, WHERE_TO, NULL)
+    if let err(e) = (vm.hooks.own_move)(mut vm, this, by, to) {
+        vm.put_r(store, MOVES, NULL)
+        fail e
+    }
+    let went = vm.peek_r(store, WHERE_TO)
+    vm.put_r(store, MOVES, NULL)
+    if went == NULL { return false }
+    if went != to {
+        let (x, y, z) = try vec_of(vm, went)
+        let (a, b, c) = try vec_of(vm, to)
+        if x != a or y != b or z != c { try set_motion_to(mut vm, this, x, y, z) }
+    }
+    return true
+}
+
+/// Moved at once by so much, as far as the blocks in its way let it.
+//@ net/minecraft/world/entity/Entity.move(Lnet/minecraft/world/entity/MoverType;Lnet/minecraft/world/phys/Vec3;)V
+pub fn usual_move(vm: mut Vm, this: Ref, _by: Ref, to: Ref) ! Thrown {
+    try vm.not_null(to)
+    let store = vm.single(ALIVE_ENTITIES)
+    if vm.peek_r(store, MOVES) == this {
+        vm.put_r(store, WHERE_TO, to)
+        return
+    }
+    try move(mut vm, this, to)
 }
 
 /// Turns its body some of the way to `to`, and never far from where it looks.
@@ -375,3 +766,21 @@ fn within(angle: f32) -> f32 {
     if a < -180.0f32 { a += 360.0f32 }
     return a
 }
+
+// What the game asks its entities on Paper, plugins have an answer of their own to, and nobody asks here. The converter
+// names these for the class they're in.
+
+//@unasked net/minecraft/world/entity/Entity.dismountsUnderwater()Z
+//@unasked net/minecraft/world/entity/Entity.getAddEntityPacket(Lnet/minecraft/server/level/ServerEntity;)Lnet/minecraft/network/protocol/Packet;
+//@unasked net/minecraft/world/entity/Entity.getName()Lnet/minecraft/network/chat/Component;
+//@unasked net/minecraft/world/entity/Entity.getType()Lnet/minecraft/world/entity/EntityType;
+//@unasked net/minecraft/world/entity/Entity.isEyeInFluid(Lnet/minecraft/tags/TagKey;)Z
+//@unasked net/minecraft/world/entity/Entity.load(Lnet/minecraft/world/level/storage/ValueInput;)V
+//@unasked net/minecraft/world/entity/Entity.remove(Lnet/minecraft/world/entity/Entity$RemovalReason;)V
+//@unasked net/minecraft/world/entity/LivingEntity.die(Lnet/minecraft/world/damagesource/DamageSource;)V
+//@unasked net/minecraft/world/entity/LivingEntity.hurtArmor(Lnet/minecraft/world/damagesource/DamageSource;F)V
+//@unasked net/minecraft/world/entity/LivingEntity.jumpFromGround()V
+//@unasked net/minecraft/world/entity/LivingEntity.onClimbable()Z
+//@unasked net/minecraft/world/entity/monster/zombie/Zombie.convertsInWater()Z
+//@unasked net/minecraft/world/entity/Mob.createNavigation(Lnet/minecraft/world/level/Level;)Lnet/minecraft/world/entity/ai/navigation/PathNavigation;
+//@unasked net/minecraft/world/entity/Mob.isEffectiveAi()Z

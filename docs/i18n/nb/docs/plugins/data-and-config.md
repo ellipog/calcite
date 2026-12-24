@@ -160,7 +160,7 @@ De virker i en region, i den globale instansen og i `NetCtx`. En sti er relativ 
 | `io_error` | Alt annet: full disk, en mappe der det skal være en fil, en mappe som ikke er tom, eller en fil over 16 MiB. |
 | `budget_exceeded` | Pluginen har gjort 4096 kall eller flyttet 64 MiB i denne ticken, eller ticken har ventet 15 sekunder på filene og [chunkene](calling-the-host.md) til pluginene, alle til sammen. Det er mindre når `crash-hang-seconds` eller `max-tick-time` er under 25 sekunder. I `on_load` og `on_unload` er grensen 65 536 kall og 1 GiB, uten tidsgrense mens serveren starter og stopper. |
 
-Siden 1.24 sier `world_folder_stat(path)` og `world_folder_list(path)` det samme om serverens verdensmappe, for en plugin som leter etter verdener der: `dimensions/minecraft/the_nether` er mappen til Nether. En åpen verden har mappene `region`, `entities`, `poi` og `data` før noe er lagret i dem. De gir navn, størrelser og tidspunkter, aldri det som står i en fil, og utenfor `dimensions` bare det som ligger rett i verdensmappen.
+Siden 1.26 sier `world_folder_stat(path)` og `world_folder_list(path)` det samme om serverens verdensmappe, for en plugin som leter etter verdener der: `dimensions/minecraft/the_nether` er mappen til Nether. En åpen verden har mappene `region`, `entities`, `poi` og `data` før noe er lagret i dem. De gir navn, størrelser og tidspunkter, aldri det som står i en fil, og utenfor `dimensions` bare det som ligger rett i verdensmappen.
 
 Serveren venter på disken, slik Paper gjør, så en treg disk gir en treg tick. Pluginen belastes ikke for den tiden: Den teller ikke mot [budsjettene](capabilities-and-budgets.md#what-a-budget-measures) og kan ikke få et kall til å feile.
 

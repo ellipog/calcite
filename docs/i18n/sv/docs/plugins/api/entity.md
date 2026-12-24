@@ -378,7 +378,7 @@ Vad en entitet är just nu som inte står i dess sparade data, även en spelare,
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 550 | 1.24 | server | ingen | `core` | versionstålig |
+| 550 | 1.26 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -396,7 +396,7 @@ Ett av en entitets attribut, även en spelares, som en NBT-compound: `base`, `va
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 551 | 1.24 | server | ingen | `core` | versionstålig |
+| 551 | 1.26 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
@@ -415,7 +415,7 @@ Resultat: `bytes`. NBT-compounden.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 552 | 1.24 | server | ingen | `core` | versionstålig |
+| 552 | 1.26 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -433,7 +433,7 @@ Gör något med en entitet, även en spelare, direkt, så att nästa anrop läse
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 553 | 1.24 | server | `world_write` | `core` | versionstålig |
+| 553 | 1.26 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
@@ -453,7 +453,7 @@ Gör något i en värld direkt, som `entity_act` gör med en entitet: `explode` 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 554 | 1.24 | server | `world_write` | `core` | versionstålig |
+| 554 | 1.26 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);

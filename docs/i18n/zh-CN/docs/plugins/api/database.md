@@ -15,7 +15,7 @@ description: calcite_v1 数据库组中的函数。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 600 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
+| 600 | 1.26 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_database_open(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t flags, uint8_t* out_ptr, size_t out_cap);
@@ -34,7 +34,7 @@ int32_t calcite_v1_database_open(uint64_t ctx, const uint8_t* path_ptr, size_t p
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 601 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
+| 601 | 1.26 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_database_close(uint64_t ctx, uint32_t database, uint8_t* out_ptr, size_t out_cap);
@@ -52,7 +52,7 @@ int32_t calcite_v1_database_close(uint64_t ctx, uint32_t database, uint8_t* out_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 602 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
+| 602 | 1.26 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint32_t later, uint8_t* out_ptr, size_t out_cap);
@@ -72,7 +72,7 @@ int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 603 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
+| 603 | 1.26 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_database_prepare(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint8_t* out_ptr, size_t out_cap);
@@ -91,7 +91,7 @@ int32_t calcite_v1_database_prepare(uint64_t ctx, uint32_t database, const uint8
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 604 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
+| 604 | 1.26 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t start, const uint8_t* values_ptr, size_t values_len, uint32_t most, uint32_t later, uint8_t* out_ptr, size_t out_cap);
@@ -113,7 +113,7 @@ int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t star
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 605 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
+| 605 | 1.26 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_database_reset(uint64_t ctx, uint32_t statement, uint32_t drop, uint8_t* out_ptr, size_t out_cap);
@@ -132,7 +132,7 @@ int32_t calcite_v1_database_reset(uint64_t ctx, uint32_t statement, uint32_t dro
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 606 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
+| 606 | 1.26 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_database_set(uint64_t ctx, uint32_t database, uint32_t setting, int64_t value, uint8_t* out_ptr, size_t out_cap);
@@ -152,7 +152,7 @@ int32_t calcite_v1_database_set(uint64_t ctx, uint32_t database, uint32_t settin
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 607 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
+| 607 | 1.26 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_database_columns(uint64_t ctx, uint32_t statement, uint8_t* out_ptr, size_t out_cap);
@@ -170,7 +170,7 @@ int32_t calcite_v1_database_columns(uint64_t ctx, uint32_t statement, uint8_t* o
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 608 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
+| 608 | 1.26 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_database_copy(uint64_t ctx, uint32_t database, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len, uint32_t restore, uint8_t* out_ptr, size_t out_cap);
@@ -191,7 +191,7 @@ int32_t calcite_v1_database_copy(uint64_t ctx, uint32_t database, const uint8_t*
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 609 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
+| 609 | 1.26 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_database_result(uint64_t ctx, uint32_t call, uint32_t wait, uint8_t* out_ptr, size_t out_cap);

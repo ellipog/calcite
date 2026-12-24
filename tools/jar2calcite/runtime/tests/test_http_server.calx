@@ -8,7 +8,7 @@ import jrt.classes.{BASIC_AUTHENTICATOR, BEFORE_FILTER, BYTE_ARRAY_INPUT_STREAM,
 import jrt.connections.{header_date}
 import jrt.http_exchange as exchanges
 import jrt.http_filters as filters
-import jrt.http_head.{Reading, read_chunk_size, read_head, read_trailers}
+import jrt.http_head.{Reading, read_chunk_size, read_head}
 import jrt.http_headers as headers
 import jrt.http_server as web
 import jrt.https_server as secure
@@ -26,6 +26,7 @@ fn main() {
     names_of_headers()
     exchanges_and_connections()
     bodies()
+    pieces()
     word_for_word()
     slow_ones()
     guards_and_filters()
@@ -73,7 +74,7 @@ fn heads() {
     if let Reading.TooMuch = read_head("{many}\r\n".to_bytes()) {} else { panic("201 headers") }
     if let Reading.TooMuch = read_head("GET /{"x".repeat(400000)}".to_bytes()) {} else { panic("a very long line") }
 
-    for (said, wants) in [("5\r\n", "5 3"), ("1aF;x=y\r\n", "431 9"), ("0\r\n", "0 3"), ("5", "more"), ("\r\n", "wrong"), ("x\r\n", "wrong"), ("-1\r\n", "wrong"), ("fffffffffffffffff\r\n", "wrong")] {
+    for (said, wants) in [("5\r\n", "5 3"), ("1aF;x=y\r\n", "431 9"), ("0\r\n", "0 3"), ("5", "more"), ("\r\n", "wrong"), ("x\r\n", "wrong"), ("3 \r\n", "wrong"), ("3 ;x\r\n", "wrong"), ("0003;x\r\n", "3 8"), ("-1\r\n", "wrong"), ("fffffffffffffffff\r\n", "wrong")] {
         let got = match read_chunk_size(String(said).to_bytes()) {
             More => String("more"),
             Wrong => String("wrong"),
@@ -81,7 +82,6 @@ fn heads() {
         }
         is(got, wants, said)
     }
-    assert(read_trailers("\r\nx".to_bytes()) == some(2) and read_trailers("a: b\r\n\r\n".to_bytes()) == some(8) and read_trailers("a: b\r\n".to_bytes()) == none)
 }
 
 fn text(vm: mut Vm, o: Ref) -> String {
@@ -232,6 +232,29 @@ fn answers(vm: mut Vm, this: Ref, ex: Ref) ! Thrown {
             let output = try exchanges.get_output(vm, ex)
             try exchanges.write_part(mut vm, output, got, 0, n)
             try exchanges.close(mut vm, ex)
+        },
+        // So many writes of so many bytes, with the length it says and whether it flushes each.
+        "writes" => {
+            let a1 = try exchanges.get_address(vm, ex)
+            let how = text(mut vm, a1)[2..].split(",")
+            let i = vm.host.sockets.len() - 1
+            var seen = vm.host.sockets[i].sent.len()
+            var parts: List<String> = []
+            try exchanges.send_headers(mut vm, ex, 200, i64.parse(how[2])!)
+            let output = try exchanges.get_output(vm, ex)
+            let some_bytes: List<u8> = [b'z'; usize.parse(how[1])!]
+            let from = new_byte_array(mut vm, some_bytes)
+            for n in 1..=i32.parse(how[0])! {
+                try exchanges.write_all(mut vm, output, from)
+                if how.len() > 3 { try exchanges.flush(mut vm, output) }
+                let now = vm.host.sockets[i].sent.len()
+                if now != seen { parts.push("{now - seen} ({n})") }
+                seen = now
+            }
+            if let err(e) = exchanges.shut_output(mut vm, output) { parts.push(trouble(mut vm, e)) }
+            let now = vm.host.sockets[i].sent.len()
+            if now != seen { parts.push("{now - seen} (closed)") }
+            tell(parts.join(", "))
         },
         "sleeps" => {
             try thread_sleep(mut vm, 200)
@@ -475,7 +498,7 @@ fn bodies() {
     is(hears(mut vm, a), "HTTP/1.1 200 OK|Content-length: 11|hello world", "a body in two parts")
     says_more(mut vm, a, "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n4;x")
     is(hears(mut vm, a), "", "chunks that aren't all there")
-    says_more(mut vm, a, "=1\r\ndefg\r\n0\r\nTrailer: x\r\n\r\nPOST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\n!")
+    says_more(mut vm, a, "=1\r\ndefg\r\n0;y\r\n\r\nPOST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\n!")
     is(hears(mut vm, a), "HTTP/1.1 200 OK|Content-length: 7|abcdefgHTTP/1.1 200 OK/{date_line(vm)}Content-length: 1//!", "chunks, and the next request after them")
     says_more(mut vm, a, "POST / HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n")
     is(hears(mut vm, a), "HTTP/1.1 100 Continue|Content-Length: 0|", "go on")
@@ -498,6 +521,46 @@ fn bodies() {
     is(hears(mut vm, b), " (closed)", "nobody to answer")
     let a1 = asks(mut vm, "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n")
     is(hears(mut vm, a1), " (closed)", "no chunk")
+
+    // As Java 25 does it: it takes no headers behind the last chunk and no space behind a size, and then nobody gets an
+    // answer, also not from a handler that never read the body.
+    for (said, is_right) in [
+        ("3;x=y\r\nabc\r\n0\r\n\r\n", true), ("3;x\r\nabc\r\n0;x=y\r\n\r\n", true), ("0003\r\nabc\r\n000\r\n\r\n", true),
+        ("3\r\nabc\r\n0\r\nTrailer: x\r\n\r\n", false), ("3;x=y\r\nabc\r\n0\r\nFoo: bar\r\n\r\n", false), ("3 \r\nabc\r\n0\r\n\r\n", false),
+        ("3 ;x=y\r\nabc\r\n0\r\n\r\n", false), ("3\r\nabcd\r\n0\r\n\r\n", false),
+    ] {
+        for (path, wants) in [("/", "HTTP/1.1 200 OK|Content-length: 3|abc"), ("/ignores", "HTTP/1.1 200 OK|Content-length: 2|ok")] {
+            let one = asks(mut vm, "POST {path} HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n{said}")
+            let got = hears(mut vm, one)
+            assert(got == (if is_right { String(wants) } else { String(" (closed)") }), "{said} to {path}: {got}")
+        }
+    }
+    web.stop(mut vm, s, 0)!
+}
+
+// When an answer's bytes go, by how many writes were done: a client of Java 25's saw the same.
+fn pieces() {
+    var vm = machine()
+    let s = server(mut vm, [("/", "writes")])
+    for (asked, wants) in [
+        ("64,1024,0", "4188 (8), 4104 (12), 4104 (16), 4104 (20), 4104 (24), 4104 (28), 4104 (32), 4104 (36), 4104 (40), 4104 (44), 4104 (48), 4104 (52), 4104 (56), 4104 (60), 4104 (64), 4109 (closed)"),
+        ("64,1024,65536", "7247 (8), 8192 (16), 8192 (24), 8192 (32), 8192 (40), 8192 (48), 8192 (56), 8192 (64), 1024 (closed)"),
+        ("8,1024,0,flush", "1115 (1), 1031 (2), 1031 (3), 1031 (4), 1031 (5), 1031 (6), 1031 (7), 1031 (8), 5 (closed)"),
+        ("3,1024,3072,flush", "1102 (1), 1024 (2), 1024 (3)"),
+        ("2,100,0", "295 (closed)"),
+        ("2,100,200", "277 (closed)"),
+        ("2,100,300", "java.io.IOException: insufficient bytes written"),
+        // The headers and the first write go at once.
+        ("3,20000,60000", "20079 (1), 20000 (2), 20000 (3)"),
+        ("3,4096,0", "4188 (2), 4104 (3), 4109 (closed)"),
+        ("3,4097,0", "4188 (2), 4104 (3), 4117 (closed)"),
+        ("3,20000,0", "12396 (1), 20520 (2), 20520 (3), 6772 (closed)"),
+    ] {
+        _ = asks(mut vm, "GET /?{asked} HTTP/1.1\r\nHost: x\r\n\r\n")
+        let lines = told()
+        let got = lines[(lines.find_last("\n") ?? 0)..].trim().copy()
+        assert(got == wants, "the pieces of {asked}: {got}")
+    }
     web.stop(mut vm, s, 0)!
 }
 
@@ -553,7 +616,7 @@ fn slow_ones() {
     ticks(mut vm, 1)
     let copied = String.from_utf8(vm.host.sockets[0].sent.copy())!
     let (head, chunks) = copied.split_once("\r\n\r\n")!
-    assert(head.contains("Transfer-encoding: chunked") and chunks.starts_with("9c40\r\nabab") and chunks.ends_with("abab\r\n0\r\n\r\n") and chunks.len() == 40013, "{chunks.len()} bytes")
+    assert(head.contains("Transfer-encoding: chunked") and chunks.starts_with("1000\r\nabab") and chunks.ends_with("abab\r\n0\r\n\r\n") and chunks.len() == 40084, "{chunks.len()} bytes")
     vm.host.sockets[0].sent.clear()
 
     // `stop` waits for the answer that's under way, as long as it may.

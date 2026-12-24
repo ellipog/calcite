@@ -92,7 +92,7 @@ Ger en spelare behörigheter eller tar dem från spelaren, vad nivån, standardv
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 507 | 1.24 | region, global, server, live | `player_admin` | `core` | versionstålig |
+| 507 | 1.26 | region, global, server, live | `player_admin` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);
@@ -111,7 +111,7 @@ Får servern att fråga pluginen om en spelare har en behörighetsnod som den in
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 650 | 1.24 | region, global, server, live | `player_admin` | `core` | versionstålig |
+| 650 | 1.26 | region, global, server, live | `player_admin` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_permission_answers(uint64_t ctx, uint32_t on);
@@ -129,7 +129,7 @@ Behörighetsnoderna som pluginer har registrerat och de som deras kommandon krä
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 652 | 1.24 | region, global, net, server, live | ingen | `core` | versionstålig |
+| 652 | 1.26 | region, global, net, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_ptr, size_t out_cap);

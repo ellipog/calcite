@@ -70,14 +70,15 @@ import registry.load.{load_with_plugins}
 import registry.registries.{Registries}
 import registry.streams.{Streams}
 import resources.identifier.{Identifier}
-import server.access.{Access, Converted, Named, OfflineLookup, convert_old_users, old_lists_removed}
+import server.access.{Access, Converted, Named, OfflineLookup, convert_old_users, has_old_players, old_lists_removed}
 import server.users.{UserCache}
 import server.boot.{Boot, baked_stems, cache_key, cache_key_prefix, cache_path, cleanup_stale_boot_parts, load_boot, load_warm, peek_boot_key, publish_boot_for, vanilla_cache_key, world_data as generation_data}
 import server.lifecycle.{has_foreign_entries, world_lifecycle_with}
 import plugin.bundle.{may_have_plugins}
 import plugin.capabilities.{Budgets, parse_trusted}
 import plugin.clocks.{CPU_MARK, FRESH_MARK}
-import plugin.isolation.{hang_limit, hold_start_ns, hold_tick_ms, tick_wait_ns}
+import plugin.isolation.{hang_limit, hold_reload_ms, hold_start_ns, hold_tick_ms, quiet_reload_ms, tick_wait_ns}
+import plugin.load_watch.{LoadWatch}
 import plugin.loader.{PluginHost, ReloadAsked, Settings, WarmPlugins}
 import plugin.storage_instance.{PinnedRecovery, StorageFactory}
 import plugin.wasm.{PinnedSidecar, WasmConfig}
@@ -89,7 +90,7 @@ import server.heartbeat.{DEFAULT_URL as HEARTBEAT_URL, Heartbeat, ID_FILE as HEA
 import server.i18n.{Locale, console_after_crash, console_bad_port, console_cant_listen, console_eula_hint, console_heartbeat, console_mgmt_cant_start, console_services_env, console_stopping, log_launch_updated_failed, log_anti_xray_fake_ores_bad, log_launch_upgraded, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_ip_unknown, log_restart_mgmt_failed, log_restart_port_change_failed, log_restart_port_changed, updater_empty_restarting, updater_handoff_received, updater_restart_resuming, updater_start_rollback_failed, updater_start_rolled_back, updater_waiting_empty, updater_waiting_restart}
 import render.command.{Outcome, read_job, run as run_render}
 import render.generate.{read_check, read_drawing, run_check, run_drawing}
-import server.i18n.{log_local_identity_inactive, log_parallel_regions_option, log_plugins_restore_aside, log_plugins_restore_aside_stuck, log_plugins_restore_kept, log_plugins_restore_not_done, log_plugins_restore_sessions_dropped, log_plugins_restore_stuck, log_plugins_restore_waiting, log_plugins_restore_waiting_held, log_plugins_restored, log_restart_plugin_state, log_threads, pack_done, pack_failed}
+import server.i18n.{log_local_identity_inactive, log_parallel_regions, log_parallel_regions_option, log_plugins_restore_aside, log_plugins_restore_aside_stuck, log_plugins_restore_kept, log_plugins_restore_not_done, log_plugins_restore_sessions_dropped, log_plugins_restore_stuck, log_plugins_restore_waiting, log_plugins_restore_waiting_held, log_plugins_restored, log_restart_plugin_state, log_threads, pack_done, pack_failed}
 import server.profiler_ui.{overload_entries}
 import server.threads.{here as thread_plan}
 import server.time_zone.{system_time_zone}
@@ -97,6 +98,8 @@ import server.build_info.{BUILD_COMMIT}
 import server.profile_facts.{BuildFacts, start_settings}
 import std.build_info.{build_info}
 import server.updater.{RestartWay, StagedUpdate, UpdateEvent, UpdateMsg, Updater, http_get_bytes as updater_http_get_bytes, is_hot, matches_running_build, restart_after_wait, restart_way, rollback_binary, run_wasm_upgrade_probe, settle_update}
+import server.i18n.{log_sleep_ports, log_sleep_unsupported}
+import server.sleep.{EmptyClock}
 import server.i18n.{log_restart_start_failed, log_restart_starts_again, updater_restart_busy}
 import server.i18n.{log_anti_seed_cracker, log_open_files_few, log_seed_key_made, log_seed_key_no_random, log_seed_key_not_saved, log_seed_key_unreadable, log_seed_key_unusable}
 import server.plugin_log.{plugin_notices}
@@ -131,6 +134,7 @@ import server.commands.{RestartAsk, UpdateAsk, UpgradeAsk}
 import server.status.{ServerStatus, check_icon, icon_file}
 import server.contain.{ContainTest}
 import server.crash.{CrashReport, ReportKind, crash_file, culprit_of, frames_in}
+import server.doze.{doze_stage, woken}
 import server.quarantine.{QUARANTINE_FILE, Quarantine}
 import server.supervisor.{supervise, supervises}
 import server.windows_holder.{hold_server, holds, name_next}
@@ -154,7 +158,7 @@ import std.thread.{Task, set_name as thread_name, sleep as thread_sleep}
 import server.crash_keeper.{start_keeper}
 import std.time.{Instant, Timestamp}
 import storage.check.{check_world}
-import storage.filefix.{UpgradeNote, fix_world, needs_file_fixing}
+import storage.filefix.{UpgradeNote, fix_world, is_current, needs_file_fixing}
 import storage.level.{DataPacks, LevelData, MINECART_IMPROVEMENTS, Openable, Spawn, VANILLA_FEATURES, feature_ids, openable}
 import storage.pin.{Pin, journal_refusal, pin_read}
 import storage.players.{PlayerFiles}
@@ -163,7 +167,7 @@ import storage.rescue.{JournalSetup, LiveJournal, LiveProviderJournal, PROVIDER_
 import storage.saved.{SavedFiles, dimension_folder, parse_failed}
 import storage.store.{DimensionStores, StoreId, StoreOwners, WorldId}
 import storage.symlinks.{AllowList, read_allow_list}
-import storage.world.{LEVEL_QUOTA, WorldFolder, exception as fs_exception, exists, file_date, join, level_path, read_compressed, read_gzipped}
+import storage.world.{FirstLevel, LEVEL_QUOTA, WorldFolder, exception as fs_exception, exists, file_date, join, level_path, read_compressed, read_gzipped}
 import storage.worldgen_secret.{secret_id, secret_of, secret_tag}
 import worldgen.secret.{SECRET_BYTES, WorldSecret}
 import storage.upgrade.{UpgradeDimension, force_upgrade_told}
@@ -296,6 +300,15 @@ pub fn reload_updated(out: mut Log, network: mut Network, ids: List<String>, cli
     tell_lines(mut out, mut network, lines, client, true)
 }
 
+// Whether the updater has something under way, which the server stopping to sleep would cut short, over
+// and over where it empties again before that's done.
+fn updater_busy(updater: mut Updater?) -> bool {
+    if let up = mut updater {
+        return up.busy()
+    }
+    return false
+}
+
 // `msg` sent to the updater, which tells the player `by` is, where one asked from chat, what comes
 // of it.
 fn ask_updater(up: mut Updater, by: u64, msg: own UpdateMsg) {
@@ -328,6 +341,9 @@ fn tell_restart_asker(out: mut Log, network: mut Network, by: u64) {
 // Anvil's region files are let go as they are (CAL-1867).
 fn failed_to_start(out: mut Log, network: mut Network, exception: String) {
     start_failed(mut out, exception.copy(), String("The server couldn't start"))
+    for e in network.first_level_lines() {
+        out.entry(String("Server thread"), e)
+    }
     for e in network.drain_instances() {
         out.entry(String("Server thread"), e)
     }
@@ -901,7 +917,7 @@ fn load_data(setup: Setup, plugins: PluginHost, allow: mut AllowList, out: mut L
                     if k == cached_key {
                         if let kept = load_boot(cache_path(), k) {
                             var boot = kept
-                            boot.files = vanilla_files
+                            boot.files = some(vanilla_files)
                             for e in lines {
                                 main_log(mut out, e)
                             }
@@ -965,7 +981,7 @@ fn load_data(setup: Setup, plugins: PluginHost, allow: mut AllowList, out: mut L
     let foreign = has_foreign_entries(registries, packs_info)
     var checks: List<BuildCheck> = [BuildCheck { recipes: false }, BuildCheck { recipes: true }]
     parallel for c in mut checks { c.run(registries) }
-    let boot = Boot { language: language, registries: registries, chat_types: chat_types, packs: packs_info, selected: selected, features: features, logs: made, available: available, found_packs: found_packs, advancement_logs: checks[0].logs.copy(), recipe_logs: checks[1].logs.copy(), has_foreign: foreign, files: vanilla_files }
+    let boot = Boot { language: language, registries: registries, chat_types: chat_types, packs: packs_info, selected: selected, features: features, logs: made, available: available, found_packs: found_packs, advancement_logs: checks[0].logs.copy(), recipe_logs: checks[1].logs.copy(), has_foreign: foreign, files: some(vanilla_files) }
     if cacheable {
         match publish_boot_for(cache_path(), before_key, discovered_fp, resources, boot) {
             ok(_) => {},
@@ -1625,7 +1641,7 @@ fn worldgen_secret(folder: WorldFolder?, link: mut Link, out: mut Log, loc: Loca
 // fight of each dimension whose type has one, `data/minecraft/ender_dragon_fight.dat`, as its
 // level's made (D586). The weather and the clocks are new and to be saved where there's no file
 // or it can't be read, as `computeIfAbsent` makes them (D689).
-fn world_state_of(folder: WorldFolder?, world: World, rules: Rules, props: ServerProperties, level_seed: i64?, link: mut Link, out: mut Log) -> WorldState {
+fn world_state_of(folder: WorldFolder?, world: World, rules: Rules, props: ServerProperties, level_seed: i64?, first_level: mut FirstLevel?, link: mut Link, out: mut Log) -> WorldState {
     var sequences = RandomSequences.fresh()
     if let root = saved_root(folder, none, sequences_id(), mut link, mut out) {
         var lines = List<Entry>()
@@ -1724,7 +1740,7 @@ fn world_state_of(folder: WorldFolder?, world: World, rules: Rules, props: Serve
     for d in world.dims {
         var lines = List<Entry>()
         let files = if let f = folder { some(SavedFiles.dimension(f, d.id.copy(), mut lines)) } else { none }
-        guards.push(read_saved_guards(files, d.id.to_string(), out.locale(), mut link, mut lines))
+        guards.push(read_saved_guards(files, d.id.to_string(), out.locale(), mut link, mut lines, mut first_level))
         for e in lines { main_log(mut out, e) }
     }
     var scoreboard = Scoreboard.fresh()
@@ -1809,6 +1825,8 @@ pub fn main() ! String {
 }
 
 pub fn serve_with_packet_encoders(packet_encoders: usize?) ! String {
+    // Before anything's in memory: a server that sleeps waits here, in the supervisor's place.
+    doze_stage()
     tune_system_malloc()
     let raw_args = args()
     if raw_args.len() == 3 and raw_args[0] == "--internal-upgrade-wasm" {
@@ -1901,11 +1919,12 @@ pub fn serve_with_packet_encoders(packet_encoders: usize?) ! String {
         exit(0)
     }
     // With `crash-guard`, the process started supervises the server, which it starts as a
-    // process of its own and starts again after a crash (CAL-1038).
-    if supervises(arguments) {
+    // process of its own and starts again after a crash (CAL-1038). One whose server slept goes on.
+    let back = woken()
+    if back != none or supervises(arguments) {
         // The supervisor has every player's connection too.
         _ = raise_open_files()
-        supervise(program_path(none), args())
+        supervise(program_path(none), args(), back)
     }
     // On Windows it holds the server's place instead, and starts nothing after a crash (D2655).
     if holds(arguments, parts.vanilla) {
@@ -2506,6 +2525,8 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     // saved before it, its level data upgraded and given 26.3's version.
     var level_lines = List<Entry>()
     var found = FileRead.Absent
+    // Whether the world was saved by this version, so that nothing of it is upgraded.
+    var current = false
     // Why the server stops before it reads the world: the line vanilla logs, and its level.
     var stop: (Level, String)? = none
     // A hot restart's program refuses a world it would upgrade on disk, which the old server, as
@@ -2526,6 +2547,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
             } else {
                 f.load_level(now.date_time(unsafe { now.local_offset() }), mut level_lines)
             }
+            if let data = loaded { current = is_current(data) }
             found = match loaded {
                 some(data) => match openable(data) {
                     ok(Openable.Yes) => if pinned != none and needs_file_fixing(data) {
@@ -2749,11 +2771,18 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
                 err(e) => out.write("ServerMain", Level.Warn, log_restart_plugin_state(Locale.En, e), Look.Words(log_restart_plugin_state(server_locale, e))),
             }
         }
-        if let warm = warmed_plugins.take() {
+        // A hot restart's program keeps what it logs till it has the server, so it says nothing of this.
+        if replaying == none and handoff_flag == none and may_have_plugins(plugin_config.dir) {
+            plugin_config.load_watch = some(Shared(LoadWatch.start(out.share(), server_locale)))
+        }
+        pulse.busy(PLUGINS_BUSY_S)
+        let loaded = if let warm = warmed_plugins.take() {
             PluginHost.after_prewarm(plugin_config, mut link, warm)
         } else {
             PluginHost.before_packs_with_inputs(plugin_config, mut link)
         }
+        pulse.busy(0)
+        loaded
     }
     var pinned_factory: StorageFactory? = none
     var deferred_worlds = Map<String, String>()
@@ -3124,13 +3153,21 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     // writes it before `MinecraftServer.spin`, so a new world has one even if its start goes no
     // further, and `level.dat_old` is the copy before it (CAL-1211). A hot restart's program
     // leaves it, as the old server, which just saved it, may yet run on.
+    // A world this version saved has nothing to upgrade, so there the saver writes it, and the start goes on
+    // meanwhile. No other file of the world is written before it (CAL-3152, D2670).
+    var first_level: FirstLevel? = none
     if adoption == none {
         if let f = folder {
             if let d = loaded_data {
-                var save_lines = List<Entry>()
-                f.save_level(d.write(unsafe { Timestamp.now() }.unix_ms), mut save_lines)
-                for e in save_lines {
-                    main_log(mut out, e)
+                let level = FirstLevel.new(f.path.copy(), d.write(unsafe { Timestamp.now() }.unix_ms))
+                if current and pinned == none {
+                    first_level = some(level)
+                } else {
+                    var save_lines = List<Entry>()
+                    level.write(mut save_lines)
+                    for e in save_lines {
+                        main_log(mut out, e)
+                    }
                 }
             }
         }
@@ -3142,7 +3179,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     // The pregen tasks the world kept, `data/calcite/pregen.dat`, which carry on (CAL-71).
     let pregen_tasks = pregen_of(folder, mut link, mut out)
     // The weather, the clocks and the borders it saved, and its levels' randoms' seeds (CAL-105).
-    let world_state = world_state_of(folder, world, rules, props, parse_seed(config.level_random_seed), mut link, mut out)
+    let world_state = world_state_of(folder, world, rules, props, parse_seed(config.level_random_seed), mut first_level, mut link, mut out)
     pulse.beat()
 
     // `--port` and `--serverId`, read as the server's made, `MinecraftServer.spin`: a port of 0
@@ -3221,7 +3258,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
                 if let issue = why { fail "StorageProviderException: {issue}" }
                 stores.push(opened)
             } else {
-                stores.push(try store_owners.open_anvil(id, f.dimension(d.id), world.settings.sync_chunk_writes))
+                var opened = try store_owners.open_anvil(id, f.dimension(d.id), world.settings.sync_chunk_writes)
+                if let level = first_level { opened.write_after(level) }
+                stores.push(opened)
             }
         }
     }
@@ -3237,7 +3276,8 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         network.watch_lockstep_topology()
     }
     if arguments.contains("--live-region-actors") and replaying == none { info(mut out, log_parallel_regions_option(server_locale)) }
-    let by_region = network.use_parallel_regions(parallel_regions(config.parallel_regions, arguments))
+    let by_region = network.use_parallel_regions(parallel_regions(config.parallel_regions, arguments, pools.cpus))
+    out.write("ServerMain", Level.Info, log_parallel_regions(Locale.En, by_region), Look.Words(log_parallel_regions(server_locale, by_region)))
     network.set_locale(server_locale, locale_auto)
     network.allow_registry_reload(config.reconfigure_plugin_registries())
     // Before the plugins, which are handed the item codecs as they're installed.
@@ -3372,6 +3412,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
             for why in clear_temporary(f.path.copy()) { out.log("ServerMain", Level.Warn, "A temporary world is left: {why}") }
         }
         network.open_saving(PlayerFiles.open(f), f.path.copy())
+        if let level = first_level.take() { network.save_first(level) }
         if not config.world_templates.is_empty() {
             let path = config.world_templates.copy()
             network.set_world_templates(if is_absolute(path.copy()) { path.copy() } else { join(universe.copy(), path.copy()) })
@@ -3454,6 +3495,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     let converting = replaying == none
     if converting {
         users.writes_back()
+        if has_old_players(world_path) { network.wait_first_level() }
         let now = unsafe { Timestamp.now() }.unix_ms
         var converted = Converted { converted: false, found: List<Named>() }
         if props.online_mode {
@@ -3691,7 +3733,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     // Then everything's saved, as `initServer` ends, so what was made afresh is written from
     // the start (CAL-170).
     network.save_everything()
+    pulse.busy(PLUGINS_BUSY_S)
     network.server_started()
+    pulse.busy(0)
     // And a hot restart's players, each joined this process as a login joins them (CAL-909).
     if carried {
         network.rejoined_notes()
@@ -3794,6 +3838,31 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     let wakes_loop: Waker? = if let ok(w) = net!.waker() { some(w) } else { none }
     var updater: Updater? = some(Updater.start_in(update_exe.copy(), world_path.copy(), auto_update_mode, server_locale, config.plugin_directory(), upgrade_settings, restarting: handoff_flag != none, test_port: updater_test_port, waker: wakes_loop))
     var cold_exec = false
+    // With `deep-sleep`, the server stops once it's been empty for a while and the supervisor stands
+    // in for it (`server.sleep`). Nothing would answer on the ports the supervisor doesn't hold, so
+    // with those in use it stays awake.
+    var sleeps = 0
+    if config.deep_sleep and not config.rig_gate {
+        let loc = out.locale()
+        var ports = List<String>()
+        if props.enable_rcon {
+            ports.push(String("enable-rcon"))
+        }
+        if props.enable_query {
+            ports.push(String("enable-query"))
+        }
+        if managed {
+            ports.push(String("management-server-enabled"))
+        }
+        if not restarter.can_sleep() {
+            say(mut out, Level.Warn, log_sleep_unsupported(loc), Look.Plain)
+        } else if not ports.is_empty() {
+            say(mut out, Level.Warn, log_sleep_ports(loc, ports.join(", ")), Look.Plain)
+        } else {
+            sleeps = config.deep_sleep_after_seconds
+        }
+    }
+    restarter.sleep_after = sleeps
     run(net!, mut network, start, mut typed, jobs, mut recorder, mut rcon, mut query, bar, flag(arguments, "--tick-times"), rng_tape, entity_trace, watching, hang_diag, hang_diag_waker_rx, responder, mut restarter, mut updater, update_exe.copy(), config.auto_update_when.copy(), mut cold_exec, mut out)
     if packet_dump != none {
         try network.finish_lockstep_dump()
@@ -3857,9 +3926,12 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     }
     let again = restarter.take_start_again()
     let starts = again.copy() ?? if cold_exec { some(update_exe.copy()) } else { none }
-    let supervised = if let program = starts { restarter.ask_supervised_cold_upgrade(net!, program.copy()) } else { false }
+    var supervised = if let program = starts { restarter.ask_supervised_cold_upgrade(net!, program.copy()) } else { false }
     if let program = starts {
         if not supervised { next = restarter.in_place(program) }
+    } else if let slept = network.take_slept() {
+        // Told to stop on its way to sleep, it ends as any that stops.
+        if not stays { supervised = restarter.say_asleep(net!, slept) }
     }
     if not supervised and next == none {
         restarter.say_exit(net!, 0)
@@ -4099,6 +4171,10 @@ fn spawn_percent(ready: i32, total: i32) -> i32 {
 // How long a stopping server waits for the players it told to go.
 const DRAIN_NS: u64 = 3000000000
 
+// How long the supervisor lets the start wait for plugins once a stop is typed: as long as two bundles with the
+// most time there is (D2993).
+const PLUGINS_BUSY_S: i64 = 600
+
 // Takes what was typed since the server began to stop, which it runs no more, and says whether a
 // stop is in it.
 fn asked_to_stop(console: mut Receiver<ConsoleInput>) -> bool {
@@ -4170,6 +4246,8 @@ fn run(net: Net, network: mut Network, start: Instant, console: mut Receiver<Con
     var diag_probes_sent = List<usize>()
     var next_details: u64 = 0
     var deep_idle = false
+    // How long nobody's been on, for `deep-sleep`.
+    var emptied = EmptyClock.new(restarter.sleep_after)
     // With `rig-unpaced`, whether the last tick's next was due as soon as the gate opened, so the
     // tick it starts is on time, its next a tick's time after it (CAL-1229).
     var unpaced = false
@@ -4211,7 +4289,7 @@ fn run(net: Net, network: mut Network, start: Instant, console: mut Receiver<Con
         }
         let until = if network.stopping() { deadline } else { next }
         var wait: i64 = if deep_idle {
-            30000i64
+            emptied.wait_ms(before, 30000)
         } else if until > before {
             i64.wrap((until - before + 999999) / 1000000)
         } else {
@@ -4613,7 +4691,7 @@ fn run(net: Net, network: mut Network, start: Instant, console: mut Receiver<Con
             // When deep-idle (paused-when-empty with no active work) and no events woke us,
             // skip the 50ms tick and return to `net.poll`.
             if deep_idle {
-                let still_idle = events.is_empty() and not signalled and handed_input.is_empty() and not network.stopping() and rcon == none and bar == none and not restarter.prewarming() and waiting_empty_update == none and waiting_restart_update == none and network.can_deep_idle()
+                let still_idle = events.is_empty() and not signalled and handed_input.is_empty() and not network.stopping() and rcon == none and bar == none and not restarter.prewarming() and waiting_empty_update == none and waiting_restart_update == none and network.can_deep_idle() and not emptied.due(now)
                 if still_idle {
                     continue
                 }
@@ -4746,6 +4824,15 @@ fn run(net: Net, network: mut Network, start: Instant, console: mut Receiver<Con
                 if entity_trace != none {
                     traced.push_str(network.take_trace())
                 }
+            }
+        }
+        // Empty for `deep-sleep-after-seconds`, the server stops, and the supervisor stands in for it. A
+        // command counts as somebody being there.
+        if restarter.sleep_after > 0 and not network.stopping() {
+            emptied.turn(now, network.empty() and not ran_console and handed_input.is_empty())
+            if emptied.due(now) and restarter.can_restart() and waiting_empty_update == none and waiting_restart_update == none and network.may_sleep() and not updater_busy(mut updater) and not network.plugin_ports_need_it() {
+                network.sleep(restarter.sleep_after)
+                deadline = now + DRAIN_NS
             }
         }
         // In the language a `language` the tick ran set, stopping too, so a stop that
@@ -4990,6 +5077,8 @@ fn pinned_plugin_settings(config: CalciteConfig, dev: bool, held: List<String>, 
     let limit = hang_limit(config.crash_hang_seconds, max_tick_ms)
     s.hold_ms = hold_tick_ms(limit)
     s.hold_start_ns = hold_start_ns(limit)
+    s.reload_ms = hold_reload_ms(limit)
+    s.quiet_reload_ms = quiet_reload_ms(max_tick_ms)
     s.tick_wait_ns = tick_wait_ns(limit)
     s.fault_limit = config.plugin_fault_limit
     s.permission_fallback = config.plugin_permission_fallback

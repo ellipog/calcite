@@ -162,7 +162,7 @@ Sier hvor stor disken en fil eller mappe ligger på, er, og hvor mye av den som 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 611 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
+| 611 | 1.26 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_data_folder_space(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -180,7 +180,7 @@ Setter når en fil eller mappe sist ble endret, uten å endre innholdet. Stiene 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 612 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
+| 612 | 1.26 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, int64_t modified);
@@ -199,7 +199,7 @@ Sier om en sti i serverens verdensmappe er en fil eller en mappe, hvor stor den 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 680 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
+| 680 | 1.26 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -217,7 +217,7 @@ Lister navnene i en mappe i serverens verdensmappe, sortert etter bytene, etter 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 681 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
+| 681 | 1.26 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_folder_list(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);

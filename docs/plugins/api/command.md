@@ -70,7 +70,7 @@ Registers a command, as `command_register` does, once the plugin has loaded. Pla
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 501 | 1.24 | global, server, live | `commands` | `core` | version-resilient |
+| 501 | 1.26 | global, server, live | `commands` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
@@ -88,7 +88,7 @@ Takes back a command the plugin registered. Returns `stale_handle` for one it ha
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 502 | 1.24 | global, server, live | `commands` | `core` | version-resilient |
+| 502 | 1.26 | global, server, live | `commands` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_command_remove(uint64_t ctx, uint64_t command);
@@ -106,7 +106,7 @@ Runs a command as a player, with what they may do, at the barrier. It's as if th
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 503 | 1.24 | region, global, server, live | `player_admin` | `core` | version-resilient |
+| 503 | 1.26 | region, global, server, live | `player_admin` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_run_command(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
@@ -125,7 +125,7 @@ The names of every command there is, the server's own and the plugins', each of 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 517 | 1.24 | region, global, net, server, live | none | `core` | version-resilient |
+| 517 | 1.26 | region, global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -139,7 +139,7 @@ Runs a command as the console, an entity or a command block before it returns, a
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 522 | 1.24 | server | `console` | `core` | version-resilient |
+| 522 | 1.26 | server | `console` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
@@ -158,7 +158,7 @@ Runs a command as a player, with what they may do, before it returns, as `comman
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 523 | 1.24 | server | `player_admin` | `core` | version-resilient |
+| 523 | 1.26 | server | `player_admin` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_run_command_now(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
@@ -177,7 +177,7 @@ Looks at one argument of a command, for a plugin that reads its commands itself.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 640 | 1.24 | server | `whole_world` | `core` | version-resilient |
+| 640 | 1.26 | server | `whole_world` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_argument_look(uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
@@ -195,7 +195,7 @@ While a command runs, has its queue call the plugin back once it comes to that, 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 660 | 1.24 | server | none | `core` | version-resilient |
+| 660 | 1.26 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out);
@@ -213,7 +213,7 @@ Whether a line could be run: whether whoever would run it has the command its fi
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 661 | 1.24 | server | none | `core` | version-resilient |
+| 661 | 1.26 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);

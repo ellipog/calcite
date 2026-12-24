@@ -67,22 +67,25 @@ Därefter godtar pluginen det här certifikatet från den värden och porten, oc
 | Samma anrop för ett plugin med [`hold_tick`](#plugins-that-may-be-slow), och anrop för det en klient har skickat | 5 s, eller en femtedel av `crash-hang-seconds` eller `max-tick-time` om det är mindre |
 | Ett anrop för något som en klient skickade, som en `"player_move"`-hanterare, eller en hanteringsklients anrop av en plugins [RPC-metod](services.md#management-rpc-methods) | Tickbudgeten för varje anrop, där varje klients anrop hålls till en andel av ytterligare en tickbudget ([flöden](events.md#floods)) |
 | Ett steg i världsgenereringen | Världsgenereringsbudgeten, 500 ms som standard, för varje chunksteg |
+| Ett anrop till en lagringsplugin om världen den har | Världsgenereringsbudgeten för varje anrop, och minst 10 s i verklig tid ([vad en budget mäter](#what-a-budget-measures)) |
 | En rå nätverkskroks anrop för ett paket som servern skickar | Tickbudgeten, delad av pluginens anrop för paket som servern skickar i ticken, skild från dess andra anrop ([råa paket](raw-packets.md#budget)) |
 | En annan plugins anrop av en av dess [tjänster](services.md#time), eller dess hanterare av en [annan plugins händelse](events.md#a-plugins-own-events) | Tickbudgeten för varje anrop, skild från dess egna anrop i ticken, och inte mer än vad dess anropare har kvar minus 1 ms |
 | Ett `"mob_ai"`-[lager](providers.md#wraps) som lagret före det skickar ett anrop vidare till | Det som återstår av pluginens tickbudget, som för dess andra anrop i ticken, och inte mer än vad dess anropare har kvar minus 1 ms. Dess tid debiteras inte anroparen. |
 | Varje anrop av en plugin med en [liveinstans](live-instance.md#limits), utom för anropen i de två raderna ovan, världsgenerering, råa paketramar, `on_load` och `on_unload` | 60 s för varje anrop, vid sidan av tickbudgeten |
-| `on_load`, `on_unload`, `on_reload` och hanterarna för `"server_started"`, `"server_stopping"` och `"restart_handoff"` | 5 s |
+| `on_load`, `on_unload`, `on_reload` och hanterarna för `"server_started"`, `"server_stopping"` och `"restart_handoff"` | 5 s, eller pluginets `load-budget-ms` |
+| Samma anrop för ett plugin med [`hold_tick`](#plugins-that-may-be-slow) | 60 s när servern startar och stoppar, för varje Java-plugin i filen, och högst 5 minuter. Vid en omladdning delar de på 15 s, eller mindre, medan spelare är inne. |
 
 När en plugins anrop i en tick har förbrukat dess tickbudget hoppas dess senare anrop i den ticken över, utan krasch. Meddelanden och uppgifter som körs en gång går inte förlorade: de [väntar till nästa tick](tasks-and-messages.md#messages).
 
 Serverns tickdeadline är skild från en plugins budget. Den gäller inte ett kommando som ges i konsolen eller över RCON, som körs även i en sen tick. Om den stoppar ett anrop innan pluginen får slut på budget kastar värden anropets väntande effekter. Stoppet räknas inte som en krasch och inaktiverar inte pluginen, och uppspelning stoppar anropet vid den inspelade punkten.
 
-Operatören sätter standardvärdena med `plugin-tick-budget-ms` (1 till 1000) och `plugin-worldgen-budget-ms` (1 till 60000) i `calcite.properties`, och en plugins egna i `plugins/capabilities.toml`, där `tick-budget-ms` går upp till 60000 och `worldgen-budget-ms` upp till 600000:
+Operatören sätter standardvärdena med `plugin-tick-budget-ms` (1 till 1000) och `plugin-worldgen-budget-ms` (1 till 60000) i `calcite.properties`, och en plugins egna i `plugins/capabilities.toml`, där `tick-budget-ms` går upp till 60000, och `worldgen-budget-ms` och `load-budget-ms` upp till 600000:
 
 ```toml
 [plugins.notes]
 tick-budget-ms = 20
 worldgen-budget-ms = 1000
+load-budget-ms = 20000
 heap-mb = 512
 ```
 
@@ -94,18 +97,24 @@ Kod skriven för Paper håller upp servern medan den arbetar, och inget stoppar 
 
 När ett sådant plugin håller upp servern i 50 ms eller mer under en tick säger loggen hur länge och i vilken hanterare, högst en gång per 10 sekunder. Ett anrop som aldrig blir klart stoppas efter de 5 sekunderna, långt innan `crash-hang-seconds` startar om servern. När dessa plugins har hållit upp en tick i sammanlagt en sekund hoppas deras senare anrop i den ticken över, som när en budget är slut.
 
+Ett sådant plugin har en minut på sig att läsas in när servern startar, och en minut på sig att spara när den stoppar. En fil med flera Java-plugins har en minut för vart och ett av dem, men högst 5 minuter. Efter 5 sekunder säger loggen vilket plugin servern väntar på, och sedan var 15:e sekund. Laddar du om ett medan spelare är inne står alla stilla. Därför delar `on_unload`, `on_load` och `on_reload` på 15 sekunder, eller tre femtedelar av `crash-hang-seconds` eller `max-tick-time` om det är mindre. Är ingen inne delar de på en minut, eller tre femtedelar av `max-tick-time`. En `load-budget-ms` som du ger pluginet gäller i stället för minuten, men ger inte en omladdning mer än tiden den delar.
+
+Plugins stoppas innan världarna sparas. Om din container eller panel dödar servern en stund efter att den ombetts stoppa, som Docker gör efter `--stop-timeout`, måste du sätta den tiden högre än vad ditt långsammaste plugin behöver. Vid en [hot restart](../hosting.md) måste den nya processens plugins läsas in inom `restart-timeout`, annars kör den gamla servern vidare.
+
 Ett sådant plugin kan också vänta på webben, en databas eller en annan server mitt i ett anrop, med [`async_wait`](async-io.md#the-calls), som Papers huvudtråd gör. Hela servern står stilla under tiden. Den tiden dras inte från pluginets budget. Under en tick kan varje plugin vänta så länge som dess anrop får ta, 5 sekunder, och alla plugins tillsammans 15 sekunder med filerna och chunkarna de väntar på, mindre när `crash-hang-seconds` eller `max-tick-time` är under 25 sekunder. Medan servern startar, före den första ticken, har varje plugin en minut.
 
 Med `require-trusted-plugins=true` krävs att du beviljar `hold_tick`, eller att pluginet är betrott. Utan den läses pluginet ändå in, med de vanliga 10 ms, och konsolen varnar för att det kan sluta fungera.
 
 ### Vad en budget mäter {#what-a-budget-measures}
 
-En budget räknar processortiden som pluginens tråd lägger på anropet, värdfunktionerna den anropar inräknade. Tid som tråden väntar på att få köra, som när maskinen är överbelastad eller swappar, räknas inte. Ett anrop som tar mer än fyra gånger sin budget i verklig tid, och minst 50 ms, är över budget oavsett processortid, så ett anrop som sover eller väntar på ett lås eller I/O kan ändå inte hålla upp ticken. På Linux räknas inte den tid som maskinen höll tillbaka tråden in i den verkliga tiden, som när alla processorer är upptagna eller en containers CPU-gräns är förbrukad. Windows och macOS säger inte hur länge det var, så där räknas den in. En översättarram har minst 1 sekund i verklig tid, eftersom varje ram över budget kopplar från en spelare. Tid i [datamappens](data-and-config.md#the-data-folder) anrop räknas inte mot någon av gränserna.
+En budget räknar processortiden som pluginens tråd lägger på anropet, värdfunktionerna den anropar inräknade. Tid som tråden väntar på att få köra, som när maskinen är överbelastad eller swappar, räknas inte. Ett anrop som tar mer än fyra gånger sin budget i verklig tid, och minst 50 ms, är över budget oavsett processortid, så ett anrop som sover eller väntar på ett lås eller I/O kan ändå inte hålla upp ticken. På Linux och Windows räknas inte den tid som maskinen höll tillbaka tråden in i den verkliga tiden, som när alla processorer är upptagna eller en containers CPU-gräns är förbrukad. På Windows räknas den in om tråden också sov eller väntade på något ungefär samtidigt, och på macOS räknas den alltid in, eftersom de inte säger hur länge det var. En översättarram har minst 1 sekund i verklig tid, eftersom varje ram över budget kopplar från en spelare. Tid i [datamappens](data-and-config.md#the-data-folder) anrop räknas inte mot någon av gränserna.
+
+Ett anrop till en lagringsplugin om världen den har får minst 10 sekunder i verklig tid, eftersom det väntar på disken. De första `plugin-fault-window-seconds` sekunderna efter en krasch i pluginen är gränsen fyra gånger budgeten igen, så en plugin som hänger varje gång håller inte upp `save-all flush` länge.
 
 ### Hur ett anrop stoppas {#how-a-call-is-stopped}
 
 - **Native.** Kod som byggts med `--plugin` räknar bränsle vid loopars bakåthopp och funktioners ingångar, 1 000 000 för varje millisekund budget, och ett anrop som får slut stoppas där det är. Ett anrop som överskrider sin budget utan att få slut, som ett som lägger sin tid i värden eller sover, stoppas vid nästa värdfunktion det anropar, eller körs till sitt slut om det inte anropar någon, och räknas som ett fel i båda fallen.
-- **WebAssembly.** Bränslet räknar instruktioner, 2 000 000 för varje millisekund budget, så en skenande loop stoppas vid samma instruktion på varje maskin. Motorn kontrollerar också tiden varje millisekund och stoppar ett anrop ungefär 1 ms efter att det passerat hela sin budget eller sin gräns i verklig tid (16 ms på Windows). Ett anrop som slutar över det som dess tick hade kvar kraschar när det returnerar.
+- **WebAssembly.** Bränslet räknar instruktioner, 2 000 000 för varje millisekund budget, så en skenande loop stoppas vid samma instruktion på varje maskin. Motorn kontrollerar också tiden varje millisekund och stoppar ett anrop ungefär 1 ms efter att det passerat hela sin budget eller sin gräns i verklig tid (16 ms på Windows). Ett anrop som slutar över det som dess tick hade kvar kraschar när det returnerar. Ett plugin med [`hold_tick`](#plugins-that-may-be-slow) räknar inget bränsle, eftersom räkningen tar mellan en tredjedel och hälften av dess tid. Då är det bara tiden som stoppar det, och dess `sense`-anrop i `mob_ai` körs när det är deras tur, inte i förväg på en arbetare. Det räknar ändå bränsle när servern spelar in sina indata (`record-inputs`) eller spelar upp en logg.
 
 En plugin som består av flera, till exempel ett paket med konverterade plugins, kan med `part_running(name)` säga vilken av dem som körs från den punkten i anropet. Om anropet stoppas eller misslyckas anger loggen och rapporten den delen, och den som tog mest av anropets tid om det är en annan.
 

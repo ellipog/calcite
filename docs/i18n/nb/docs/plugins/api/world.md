@@ -592,7 +592,7 @@ int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* pa
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Verdenen. |
-| `particle` | `bytes` | En navnløs binær NBT-compound: `type` og typens tilleggsvalg, som i `/particle`. Fra 1.24 også `speeds`, tre flyttall for aksene i stedet for `speed`, og `randomization`, som er `default`, `alternative` eller `alternative_with_speed`. |
+| `particle` | `bytes` | En navnløs binær NBT-compound: `type` og typens tilleggsvalg, som i `/particle`. Fra 1.26 også `speeds`, tre flyttall for aksene i stedet for `speed`, og `randomization`, som er `default`, `alternative` eller `alternative_with_speed`. |
 | `at` | [`layout:Vec3`](types.md#vec3) | Midtpunktet. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | Spredningen langs hver akse. |
 | `count` | `i32` | Antall. Med 0 vises én partikkel som beveger seg langs `spread` med farten `speed`. |
@@ -726,7 +726,7 @@ Leser én del av en innlastet verden, der det dette kallet og kallene før det h
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 585 | 1.24 | server | ingen | `core` | versjonsuavhengig |
+| 585 | 1.26 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -745,7 +745,7 @@ Endrer noe ved en innlastet verden ved tick-barrieren etter et vellykket kall. `
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 586 | 1.24 | server | `world_write` | `core` | versjonsuavhengig |
+| 586 | 1.26 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
@@ -764,7 +764,7 @@ Hva en feature, som et tre, ville satt på et sted, uten å sette det. Det blir 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 587 | 1.24 | server | ingen | `core` | versjonsuavhengig |
+| 587 | 1.26 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint32_t is_placed, uint8_t* out_ptr, size_t out_cap);
@@ -785,7 +785,7 @@ Leser én del av hvordan en chunk er akkurat nå, uten å laste den inn. `state`
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 588 | 1.24 | server | ingen | `core` | versjonsuavhengig |
+| 588 | 1.26 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -806,7 +806,7 @@ Blokkene, biomene eller lyset i en hel innlastet chunk i ett kall. Gir `not_foun
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 589 | 1.24 | server | ingen | `core` | versjonsuavhengig |
+| 589 | 1.26 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t layer, uint8_t* out_ptr, size_t out_cap);
@@ -827,7 +827,7 @@ Resultat: `bytes`. Seksjonene i chunken fra den laveste. Hver begynner med en by
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 591 | 1.24 | server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+| 591 | 1.26 | server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
@@ -846,7 +846,7 @@ Lukker en verden som en plugin har åpnet, mens kallet venter. Med `whole_world`
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 592 | 1.24 | server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+| 592 | 1.26 | server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
@@ -865,7 +865,7 @@ Den neste chunken som venter på denne pluginen, i en verden den åpnet med `mad
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 593 | 1.24 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+| 593 | 1.26 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_terrain_next(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -879,7 +879,7 @@ Gir en chunk fra `terrain_next` blokkene og biomene sine, og lar genereringen av
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 594 | 1.24 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+| 594 | 1.26 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks_ptr, size_t blocks_len, const uint8_t* biomes_ptr, size_t biomes_len, uint32_t again);
@@ -900,7 +900,7 @@ Hva en loot table gir, trukket fra pluginens egen tilfeldighet, uten å legge de
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 595 | 1.24 | server | ingen | `core` | versjonsuavhengig |
+| 595 | 1.26 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_loot_look(uint64_t ctx, uint64_t world, const uint8_t* roll_ptr, size_t roll_len, uint8_t* out_ptr, size_t out_cap);
@@ -919,7 +919,7 @@ Leser en strukturmal slik filen har den: en fra datapakkene eller fra verdenens 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 596 | 1.24 | server | ingen | `core` | versjonsuavhengig |
+| 596 | 1.26 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_template_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -937,7 +937,7 @@ Hva en strukturmal ville satt på et sted, uten å sette det. Chunker som ikke e
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 597 | 1.24 | server | ingen | `core` | versjonsuavhengig |
+| 597 | 1.26 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_template_look(uint64_t ctx, uint64_t world, const uint8_t* template_ptr, size_t template_len, uint8_t* out_ptr, size_t out_cap);
@@ -956,7 +956,7 @@ Leser én del av et kart. `view` har midten, `x` og `z`, `scale`, 0 til 4, `dime
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 598 | 1.24 | server | ingen | `core` | versjonsuavhengig |
+| 598 | 1.26 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -975,7 +975,7 @@ Lager et kart eller endrer et, med en gang. Returnerer `not_found` for et kart s
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 599 | 1.24 | server | `world_write` | `core` | versjonsuavhengig |
+| 599 | 1.26 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_len, uint8_t* out_ptr, size_t out_cap);
@@ -993,7 +993,7 @@ Hva en struktur laget på et sted ville satt i én chunk, uten å sette det. Det
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 624 | 1.24 | server | ingen | `core` | versjonsuavhengig |
+| 624 | 1.26 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_structure_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* structure_ptr, size_t structure_len, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -1015,7 +1015,7 @@ Et stykke av en verden som en eldre versjon av Minecraft lagret, slik denne lagr
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 625 | 1.24 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+| 625 | 1.26 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
@@ -1035,7 +1035,7 @@ Laster inn flere chunker før kallet returnerer, slik `chunk_load` laster inn é
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 626 | 1.24 | server | `world_write` | `core` | versjonsuavhengig |
+| 626 | 1.26 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t* out);
@@ -1054,7 +1054,7 @@ Sletter mappen til en verden som ikke er åpen, mens kallet venter. Navnet kan b
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 682 | 1.24 | server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+| 682 | 1.26 | server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -1072,7 +1072,7 @@ Kopierer mappen til en verden til et nytt navn, mens kallet venter. Chunkene, sk
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 683 | 1.24 | server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+| 683 | 1.26 | server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_clone(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);

@@ -376,10 +376,11 @@ fn ready_group(group: own Group) -> Ready ! Error {
     var notes: List<List<String>> = []
     var left_out: List<(usize, Refused)> = []
     var packed: List<(String, String)> = []
+    var not_got: List<String> = []
     for (n, p) in group.all.enumerate() {
         var said: List<String> = []
         var refused: List<Refused> = []
-        let libraries = try own_libraries(mut store, p.info, wishes, mut said, mut refused)
+        let libraries = try own_libraries(mut store, p.info, wishes, mut said, mut refused, mut not_got)
         var classes = p.jar.classes.copy()
         let old_names = Shared(names_for(table, p.info))
         for i in 0..classes.len() {
@@ -410,6 +411,12 @@ fn ready_group(group: own Group) -> Ready ! Error {
     }
     var world = try new_world(store)
     world.packed_in = packed
+    world.not_got = not_got
+    for (_, r) in left_out {
+        for c in r.classes {
+            world.licensed_away.insert(c.copy(), r.artifact.shown())
+        }
+    }
     for (n, r) in left_out {
         let first = world.first_names(library_of(r.artifact), r.rules)
         put_back(mut members[n].classes, first, with_files: false)
@@ -435,8 +442,8 @@ fn library_of(a: Artifact) -> String {
 }
 
 // The libraries a plugin has Paper download, with what they need. `refused` gets those that can't be in a plugin,
-// with their licences.
-fn own_libraries(store: mut Store, info: PluginInfo, wishes: Wishes, said: mut List<String>, refused: mut List<Refused>) -> List<LibraryJar> ! Error {
+// with their licences, and `not_got` those whose jars aren't to be had.
+fn own_libraries(store: mut Store, info: PluginInfo, wishes: Wishes, said: mut List<String>, refused: mut List<Refused>, not_got: mut List<String>) -> List<LibraryJar> ! Error {
     var wanted: List<Artifact> = []
     for text in info.libraries {
         match artifact(text) {
@@ -461,7 +468,17 @@ fn own_libraries(store: mut Store, info: PluginInfo, wishes: Wishes, said: mut L
         let (id, needs_source) = match wishes.takes(r.artifact, r.licences) {
             ok(taken) => taken,
             err(why) => {
-                refused.push(Refused { artifact: r.artifact.copy(), why: why })
+                // What the plugin calls in it can only be told by the names in its jar.
+                var classes: List<String> = []
+                if let ok(got) = shop.own_jar(r.artifact, []) {
+                    if let ok(l) = open_library(r.artifact, got.bytes, "", "", "") {
+                        classes = l.names()
+                    }
+                }
+                if classes.is_empty() {
+                    not_got.push(r.artifact.shown())
+                }
+                refused.push(Refused { artifact: r.artifact.copy(), why: why, classes: classes })
                 continue
             },
         }
@@ -493,7 +510,8 @@ fn own_libraries(store: mut Store, info: PluginInfo, wishes: Wishes, said: mut L
         } else {
             String("isn't on Maven Central, and nothing comes from elsewhere with --no-downloads")
         }
-        said.push("it uses a library that can't be got: {l.shown()} {where}. What it calls there is listed as missing")
+        said.push("it uses a library that can't be got: {l.shown()} {where}. Its classes are among those that are listed as not there")
+        not_got.push(l.shown())
     }
     return out
 }
@@ -586,7 +604,8 @@ fn make_bundle(r: Ready, as_plugin: Plan, out: String, started: Instant, beside:
     let p = try convert(r)
     let missing = left_of(p)
     let in_libraries = p.only_libraries.copy()
-    let nowhere = p.nowhere.copy()
+    let nowhere = nowhere_of(p)
+    let unasked = p.unasked()
     let others = others_of(p)
     let deaf = unheard(p)
     let asks = asks_for(p)
@@ -628,6 +647,7 @@ fn make_bundle(r: Ready, as_plugin: Plan, out: String, started: Instant, beside:
     tell_missing(missing, in_libraries, " in the log")
     tell_others(others, false)
     tell_nowhere(nowhere)
+    tell_unasked(unasked)
     tell_notes(notes)
 }
 
@@ -932,19 +952,55 @@ fn tell_each(lines: List<String>) {
     }
 }
 
-// The classes it names that nobody has, but for Minecraft's: those of plugins that aren't in the bundle.
-fn tell_nowhere(nowhere: SortedMap<String, String>) {
-    var lines: List<String> = []
-    for (name, needed_by) in nowhere {
-        if not needed_by.is_empty() and not is_games(name) {
-            lines.push("    {shown(name.replace("/", "."))}, which {needed_by} needs")
+// The methods of its own entities that the game would ask, and nobody does here.
+fn tell_unasked(names: List<String>) {
+    if names.is_empty() { return }
+    say("  {names.len()} methods of its own entities, which Minecraft asks on Paper, aren't asked:")
+    for name in names {
+        say("    {name}")
+    }
+}
+
+// The classes it names that nobody has, a line for each.
+struct Nowhere {
+    // Those of plugins that aren't in the bundle, and the libraries that some of them may be of.
+    classes: List<String> = []
+    maybe_of: List<String> = []
+    // What it calls in each library that's left out for its licence.
+    licensed_away: SortedMap<String, List<String>> = SortedMap()
+}
+
+fn nowhere_of(p: Program) -> Nowhere {
+    var out = Nowhere { maybe_of: p.world.not_got.copy() }
+    for (name, needed_by) in p.nowhere {
+        if not needed_by.is_empty() and not is_games(name) and not p.world.licensed_away.contains(name) {
+            out.classes.push("    {shown(name.replace("/", "."))}, which {needed_by} needs")
         }
     }
-    if lines.is_empty() {
+    for (what, (library, needed_by)) in p.licensed_away {
+        let line = "    {what}, in {needed_by}"
+        if let had = mut out.licensed_away.find(library) {
+            had.push(line)
+        } else {
+            out.licensed_away.insert(library.copy(), [line])
+        }
+    }
+    return out
+}
+
+fn tell_nowhere(n: Nowhere) {
+    for (library, lines) in n.licensed_away {
+        say("  {lines.len()} things it calls are in {library}, which is left out for its licence. It works until it gets to one, and that fails with a NoClassDefFoundError:")
+        for l in lines {
+            say(l)
+        }
+    }
+    if n.classes.is_empty() {
         return
     }
-    say("  {lines.len()} classes it can use aren't in it or in Paper, such as those of other plugins. It fails with a NoClassDefFoundError if it gets to one, as on Paper without them:")
-    for l in lines {
+    let maybe = if n.maybe_of.is_empty() { String() } else { ". Some of them may be of {listed(n.maybe_of)} instead, which couldn't be got" }
+    say("  {n.classes.len()} classes it can use aren't in it or in Paper, such as those of other plugins. It fails with a NoClassDefFoundError if it gets to one, as on Paper without them{maybe}:")
+    for l in n.classes {
         say(l)
     }
 }
@@ -1111,7 +1167,9 @@ fn inspect(files: List<String>) ! Error {
     }
     tell_asks(asks_for(p))
     tell_notes(p.reflected.notes)
-    tell_nowhere(p.nowhere)
+    let nowhere = nowhere_of(p)
+    tell_nowhere(nowhere)
+    tell_unasked(p.unasked())
     if not p.partly.is_empty() {
         say("  {p.partly.len()} things it calls aren't there for every object the library can give it:")
         for (what, those) in p.partly {
@@ -1121,7 +1179,8 @@ fn inspect(files: List<String>) ! Error {
     let left = left_of(p)
     let others = others_of(p)
     if left.is_empty() {
-        say("  everything {if p.missing.is_empty() { "" } else { "else " }}it calls is there")
+        let is_all = p.missing.is_empty() and p.licensed_away.is_empty() and (nowhere.classes.is_empty() or nowhere.maybe_of.is_empty())
+        say("  everything {if is_all { "" } else { "else " }}it calls is there")
     }
     tell_missing(left, p.only_libraries, "")
     tell_others(others, true)
@@ -1132,16 +1191,19 @@ fn write_calx(jars: List<String>, out: String) ! Error {
     let p = try convert(r)
     let lib = p.lib.copy()
     let missing = left_of(p)
-    let nowhere = p.nowhere.copy()
+    let nowhere = nowhere_of(p)
+    let away = p.licensed_away.len()
+    let unasked = p.unasked()
     let others = others_of(p)
     let resources = try jars_files(r.group, p)
     let written = try write_program(p, mains_of(r), resources)
     try write_files(out, lib, written)
-    say("{out}: {written.functions} methods, {missing.len()} missing calls")
+    say("{out}: {written.functions} methods, {missing.len() + away} missing calls")
     for (what, needed_by) in missing {
         say("  {what}, in {needed_by}")
     }
     tell_nowhere(nowhere)
+    tell_unasked(unasked)
     tell_others(others, false)
     for (n, one) in r.group.all.enumerate() {
         tell_differences(one, r.notes[n], r.group.all.len() == 1)

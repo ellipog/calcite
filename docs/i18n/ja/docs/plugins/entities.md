@@ -124,7 +124,7 @@ import calcite.attrs.{command, plugin}
 import calcite.kit.{Source, Text, from_bytes, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.24")
+@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.26")
 pub struct StrikePlugin {
     strike: Strike
 }
@@ -179,7 +179,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 
 | アクション | 内容 | 受け取るもの |
 | --- | --- | --- |
-| `set` | 保存データを変更します。 | マージするコンパウンド `patch` と、先に取り除くキーのリスト `remove`。両方にあるキーは置き換えられます。プレイヤーの場合は、`Health`、`Fire`、`Air`、`Tags`、`data` など、アイテム、場所、能力以外にゲームが保存するものだけです。 |
+| `set` | 保存データを変更します。 | マージするコンパウンド `patch` と、先に取り除くキーのリスト `remove`。両方にあるキーは置き換えられます。プレイヤーの場合は、`Health`、`Fire`、`Air`、`Tags`、`data` など、アイテム、場所、能力以外にゲームが保存するものだけです。`lasts` を 1 にすると、`set` で変えたプレイヤーの値と、歩行速度、飛行速度、ポータルのクールダウンがリスポーン後も残ります。 |
 | `attribute` | 属性を変更します。 | `attribute` と、double の `base`、`reset`、修飾子の ID である `add`（`amount` と `operation` を添えます）、修飾子の ID である `remove` のどれか。`keep` を 0 にして追加した修飾子は保存されません。`register` は、その種類のエンティティが持たない属性を、属性自体の既定値で与えます。すでに持っている属性は初期状態に戻ります。 |
 | `hurt` | ダメージを与えます。答えは `hurt` と `dead`。 | `amount`、ダメージタイプの `type`、攻撃者の `by`、矢のように当たったものを示す `direct`、どこから来たかを示す `at`。`final` は、どんな防御があっても最終的に減る量です。`told` を付けると、そのプラグイン自身の `"entity_damage"` ハンドラーは実行されません。 |
 | `kill` | 倒します。 | `type`。 |
@@ -305,7 +305,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 
 ### 状態の語 {#states}
 
-アクション `state` はこれらの語を変更し、参照 `get_state` は読み取ります。次の語を除いて、保存はされません: `aware`, `burns_in_day`, `goes_in_peaceful`, `most_air`, `freeze_locked`, `friction`, `ticks_itself`。これらは一度変更されると、エンティティとともに、`Bukkit.Aware` のような Paper での名前で保存されます。エンティティが持たない語は無視され、参照では省かれます。
+アクション `state` はこれらの語を変更し、参照 `get_state` は読み取ります。次の語を除いて、保存はされません: `aware`, `burns_in_day`, `goes_in_peaceful`, `most_air`, `freeze_locked`, `friction`, `ticks_itself`。これらは一度変更されると、エンティティとともに、`Bukkit.Aware` のような Paper での名前で保存されます。エンティティが持たない語は無視され、参照では省かれます。リスポーンしたプレイヤーは次の語を保ちます: `most_air`, `freeze_locked`, `collides`, `most_no_damage_ticks`, `affects_spawning`, `flying_fall_damage`。
 
 はいといいえは 1 と 0 です。別のエンティティは、アクションではハンドル、なしなら 0、参照では UUID で、いなければその語は省かれます。
 

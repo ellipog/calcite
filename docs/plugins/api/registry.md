@@ -73,7 +73,7 @@ Every advancement there is, those that only give recipes too.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 518 | 1.24 | server | none | `core` | version-resilient |
+| 518 | 1.26 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_advancement_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -87,7 +87,7 @@ What an advancement is: how it's shown, where it's in its tree and what it takes
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 519 | 1.24 | server | none | `core` | version-resilient |
+| 519 | 1.26 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_advancement_read(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -105,7 +105,7 @@ Adds a recipe while the server runs. It's there until `/reload`, a restart or `r
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 540 | 1.24 | server | `world_write` | `core` | version-resilient |
+| 540 | 1.26 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* recipe_ptr, size_t recipe_len);
@@ -124,7 +124,7 @@ Takes a recipe away until `/reload` or a restart, a data pack's too. `not_found`
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 541 | 1.24 | server | `world_write` | `core` | version-resilient |
+| 541 | 1.26 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_recipe_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -142,7 +142,7 @@ Puts the recipes back as the data packs have them, or takes every recipe away.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 542 | 1.24 | server | `world_write` | `core` | version-resilient |
+| 542 | 1.26 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_recipe_reset(uint64_t ctx, uint32_t empty);
@@ -160,7 +160,7 @@ The ID of every recipe, in the order the server matches them.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 543 | 1.24 | server | none | `core` | version-resilient |
+| 543 | 1.26 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_recipe_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -174,7 +174,7 @@ A recipe, as `recipe_add` takes one. `not_found` if there's no such recipe.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 544 | 1.24 | server | none | `core` | version-resilient |
+| 544 | 1.26 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_recipe_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -192,7 +192,7 @@ What a crafting grid would make, without crafting it. It uses the recipes as the
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 545 | 1.24 | server | none | `core` | version-resilient |
+| 545 | 1.26 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, const uint8_t* items_ptr, size_t items_len, uint8_t* out_ptr, size_t out_cap);
@@ -212,7 +212,7 @@ Adds an advancement while the server runs. The rest of the call can read it and 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 645 | 1.24 | server | `world_write` | `core` | version-resilient |
+| 645 | 1.26 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_advancement_load(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* json_ptr, size_t json_len, uint32_t keep);
@@ -232,7 +232,7 @@ Takes an advancement out of what the world keeps for `advancement_load`. As in P
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 646 | 1.24 | server | `world_write` | `core` | version-resilient |
+| 646 | 1.26 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_advancement_remove(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
@@ -250,7 +250,7 @@ Adds a mix for brewing stands while the server runs. It uses one of the ingredie
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 700 | 1.24 | server | `world_write` | `core` | version-resilient |
+| 700 | 1.26 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
@@ -269,7 +269,7 @@ Takes a mix away again. `not_found` if there's no such mix.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 701 | 1.24 | server | `world_write` | `core` | version-resilient |
+| 701 | 1.26 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_brew_mix_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -287,7 +287,7 @@ Takes away every mix plugins added.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 702 | 1.24 | server | `world_write` | `core` | version-resilient |
+| 702 | 1.26 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
@@ -301,7 +301,7 @@ Puts a file in a data pack of the plugin's own, which loads after the world's pa
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 703 | 1.24 | global, load phase only | `registries` | `core` | version-resilient |
+| 703 | 1.26 | global, load phase only | `registries` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
@@ -320,7 +320,7 @@ Reads the JSON files in a folder of the data packs that load, before the world d
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 704 | 1.24 | global, load phase only | `registries` | `core` | version-resilient |
+| 704 | 1.26 | global, load phase only | `registries` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_data_pack_read(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);

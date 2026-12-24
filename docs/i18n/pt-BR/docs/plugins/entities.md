@@ -124,7 +124,7 @@ import calcite.attrs.{command, plugin}
 import calcite.kit.{Source, Text, from_bytes, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.24")
+@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.26")
 pub struct StrikePlugin {
     strike: Strike
 }
@@ -179,7 +179,7 @@ Estas são para qualquer entidade:
 
 | Ação | O que faz | O que aceita |
 | --- | --- | --- |
-| `set` | Muda os dados salvos. | `patch`, um composto que é mesclado neles, e `remove`, uma lista de chaves que saem primeiro, então uma chave que está nos dois é substituída. Para um jogador, só o que o jogo salva além de itens, lugares e habilidades, como `Health`, `Fire`, `Air`, `Tags` e `data`. |
+| `set` | Muda os dados salvos. | `patch`, um composto que é mesclado neles, e `remove`, uma lista de chaves que saem primeiro, então uma chave que está nos dois é substituída. Para um jogador, só o que o jogo salva além de itens, lugares e habilidades, como `Health`, `Fire`, `Air`, `Tags` e `data`. Com `lasts` 1, o que `set` mudou de um jogador permanece quando ele renasce, assim como as velocidades de andar e voar e a espera do portal. |
 | `attribute` | Muda um atributo. | `attribute` e um de `base`, um double, `reset`, `add`, o ID de um modificador com `amount` e `operation`, ou `remove`, o ID de um modificador. Um modificador adicionado com `keep` 0 não é salvo. `register` dá à entidade um que o tipo dela não tem, com o valor padrão do próprio atributo. Um que ela já tem recomeça do zero. |
 | `hurt` | Causa dano. Responde `hurt` e `dead`. | `amount`, `type`, um tipo de dano, `by`, o atacante, `direct`, o que acertou, como uma flecha, e `at`, de onde veio. `final` é o que é tirado no fim, seja qual for a proteção. Com `told`, os manipuladores de `"entity_damage"` do próprio plugin não são executados. |
 | `kill` | Mata a entidade. | `type`. |
@@ -305,7 +305,7 @@ E de um mundo, com `world_act`:
 
 ### Estados {#states}
 
-A ação `state` muda estas palavras e a consulta `get_state` as lê. Elas não são salvas, exceto `aware`, `burns_in_day`, `goes_in_peaceful`, `most_air`, `freeze_locked`, `friction`, `ticks_itself`: depois que uma delas é mudada, a entidade é salva com ela, com o nome que o Paper lhe dá, como `Bukkit.Aware`. Uma palavra que a entidade não tem é ignorada, e a consulta a deixa de fora.
+A ação `state` muda estas palavras e a consulta `get_state` as lê. Elas não são salvas, exceto `aware`, `burns_in_day`, `goes_in_peaceful`, `most_air`, `freeze_locked`, `friction`, `ticks_itself`: depois que uma delas é mudada, a entidade é salva com ela, com o nome que o Paper lhe dá, como `Bukkit.Aware`. Uma palavra que a entidade não tem é ignorada, e a consulta a deixa de fora. Um jogador que renasce mantém `most_air`, `freeze_locked`, `collides`, `most_no_damage_ticks`, `affects_spawning`, `flying_fall_damage`.
 
 Sim ou não é 1 ou 0. Outra entidade é o seu handle na ação, ou 0 para nenhuma, e o seu UUID na consulta, que deixa a palavra de fora quando não há nenhuma.
 

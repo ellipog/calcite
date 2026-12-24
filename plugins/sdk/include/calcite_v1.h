@@ -32,8 +32,8 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 24u
-#define CALCITE_V1_ABI_VERSION 0x10018u
+#define CALCITE_V1_ABI_MINOR 26u
+#define CALCITE_V1_ABI_VERSION 0x1001au
 #define CALCITE_V1_FN_COUNT 706u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
@@ -890,6 +890,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_ITEM_SPILL 236u
 #define CALCITE_V1_EVENT_ARMOR_STAND_DEATH 237u
 #define CALCITE_V1_EVENT_BLOCK_FALL 238u
+#define CALCITE_V1_EVENT_PLAYER_RESPAWNED 239u
 #define CALCITE_V1_EVENT_PLAYER_JOIN_PLACE 240u
 #define CALCITE_V1_EVENT_LOGIN_PROFILE 241u
 #define CALCITE_V1_EVENT_SIGN_WRITTEN 242u
@@ -2539,7 +2540,9 @@ typedef struct CalciteHostV1 {
     int32_t (*live_guarded)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
     int32_t (*world_state)(void* host, uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
     int32_t (*world_game_rule)(void* host, uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_424[77];
+    int32_t (*player_move_by)(void* host, uint64_t ctx, uint64_t player, const uint8_t* by_ptr, size_t by_len);
+    int32_t (*inventory_set_virtual_interactive)(void* host, uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
+    void* reserved_426[75];
     int32_t (*command_add)(void* host, uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
     int32_t (*command_remove)(void* host, uint64_t ctx, uint64_t command);
     int32_t (*player_run_command)(void* host, uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
@@ -3590,7 +3593,7 @@ CALCITE_V1_IMPORT("connection_protocol_set") int32_t calcite_v1_connection_proto
  * disabled), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, where
  * the client connected), `typed_host` (String, what the player typed, which differs from `host`
  * when an SRV record sent them on; only clients since 26.4 say so, and otherwise it's `host`),
- * `port` (Int), `peer_ip` (String), `peer_port` (Int) and, since 1.24, `transferred` (Byte),
+ * `port` (Int), `peer_ip` (String), `peer_port` (Int) and, since 1.26, `transferred` (Byte),
  * whether another server sent the client here, `brand` (String), what the client calls itself,
  * missing until it says so, `channels` (List of String), the custom payload channels the client
  * announced, and `options` (Compound), the client's own: `locale` (String), `view_distance` (Int),
@@ -4612,6 +4615,22 @@ CALCITE_V1_IMPORT("world_state") int32_t calcite_v1_world_state(uint64_t ctx, ui
  * 423)
  */
 CALCITE_V1_IMPORT("world_game_rule") int32_t calcite_v1_world_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, uint8_t* out_ptr, size_t out_cap);
+/* Moves a player by a distance in the world they're in, as `/tp @s ~100 ~ ~` does. Their client
+ * adds it to wherever it is by then, and keeps walking and looking around as it was, which
+ * `player_teleport` stops. Otherwise it works like `player_teleport`. (ID 424)
+ */
+CALCITE_V1_IMPORT("player_move_by") int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* by_ptr, size_t by_len);
+/* Lets players move items in a tracked virtual menu, during the call that opens it. `put` and
+ * `take` each have a bit for every slot, the lowest for slot 0: a slot can take items in, give
+ * them out, do both, or stay locked as a button, by whatever click a chest takes. With no bit set,
+ * it's a menu of buttons, as without this call. `inventory_click` still comes before a click and
+ * can cancel it. `virtual_menu` then sends `click` once the items have moved, also for a click
+ * that moved nothing, and `closed` with what the slots held. Those items are the plugin's, so it
+ * saves them at each click: closing the menu gives back only what the cursor carries. `conflict`
+ * for a menu that isn't tracked, `unsupported` for an anvil, `bad_argument` for a bit past the
+ * last slot, and `denied` for another plugin's menu or one that's already open. (ID 425)
+ */
+CALCITE_V1_IMPORT("inventory_set_virtual_interactive") int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
 /* Registers a command, as `command_register` does, once the plugin has loaded. Players have it in
  * the commands they're sent next, by the next tick. If the call faults, it isn't registered. A
  * plugin can have 4096 commands. (ID 501)
@@ -4819,8 +4838,9 @@ CALCITE_V1_IMPORT("menu_set_offers") int32_t calcite_v1_menu_set_offers(uint64_t
 /* An entry of a registry that data packs define, such as an enchantment, a song or a painting. It
  * stays the same until the server restarts. `not_found` if there's no such registry or entry, and
  * `unsupported` for one the server only has the ID of: those the game defines in code, such as
- * items, and most of what worldgen uses. A mob effect is there: its `category`, `color` and
- * `instant`, and its `attribute_modifiers` at the first level, as an item has them. (ID 549)
+ * items, and the few whose file isn't an object, such as a density function that's a number. A mob
+ * effect is there: its `category`, `color` and `instant`, and its `attribute_modifiers` at the
+ * first level, as an item has them. (ID 549)
  */
 CALCITE_V1_IMPORT("registry_read") int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
 /* What an entity is right now that its saved data doesn't say, a player too, as an NBT compound:

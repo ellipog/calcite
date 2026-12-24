@@ -835,6 +835,21 @@ fn text_or_none(vm: Vm, o: Ref) -> String {
     return if let ok(text) = vm.text(o) { text } else { String() }
 }
 
+// What the server said before it closed a connection that nobody had used for long. It's said while nothing is asked,
+// so the next question finds it.
+fn last_words(vm: mut Vm, c: Ref) -> Failure? {
+    let heard = vm.peek_l(c, HEARD)
+    _ = has_news(mut vm, c, 0)
+    vm.put_l(c, HEARD, heard)
+    if let MySql(b) = mut vm.objects[c.page()].value[c.slot()].data {
+        if let Line(t) = mut b.value {
+            let f = t.last_words() else return none
+            return if f.code == NOBODY_USED_IT { some(f) } else { none }
+        }
+    }
+    return none
+}
+
 // The connection has ended, by the server's side or another thread's.
 fn over(vm: mut Vm, c: Ref) -> Thrown {
     let why = text_or_none(vm, vm.peek_r(c, WHY))
@@ -843,6 +858,11 @@ fn over(vm: mut Vm, c: Ref) -> Thrown {
         return lost(mut vm, c, SOCKET_EXCEPTION, why)
     }
     if vm.peek_i(c, IS_THERE) != 0 {
+        if not maria {
+            if let f = last_words(mut vm, c) {
+                return refused(mut vm, c, f)
+            }
+        }
         let words = if maria { "unexpected end of stream, read 0 bytes from 4 (socket was closed by server)" } else { "Can not read response from server. Expected to read 4 bytes, read 0 bytes before connection was unexpectedly lost." }
         return lost(mut vm, c, EOFEXCEPTION, words)
     }
@@ -946,6 +966,7 @@ fn refused(vm: mut Vm, c: Ref, f: Failure) -> Thrown {
         return said_of(mut vm, maria_class(f.code, f.state), words, f.state, f.code, NULL)
     }
     if f.code == NOBODY_USED_IT {
+        gone(mut vm, c)
         let inner = vm.new_object(CJ_COMMUNICATIONS_EXCEPTION)
         let message = vm.new_text(f.words.copy())
         init_both(mut vm, inner, message, NULL)
@@ -1127,7 +1148,7 @@ pub fn set_commits_itself(vm: mut Vm, this: Ref, v: bool) ! Thrown {
 pub fn commit(vm: mut Vm, this: Ref) ! Thrown {
     try is_open(mut vm, this)
     if vm.peek_i(this, COMMITS) != 0 {
-        fail sql_error(mut vm, SQLEXCEPTION, "Can't call commit when autocommit=true", NOT_OPEN)
+        fail sql_error(mut vm, SQLEXCEPTION, "Can't call commit when autocommit=true", "")
     }
     _ = try ask(mut vm, this, "COMMIT")
 }
@@ -1137,7 +1158,7 @@ pub fn commit(vm: mut Vm, this: Ref) ! Thrown {
 pub fn rollback(vm: mut Vm, this: Ref) ! Thrown {
     try is_open(mut vm, this)
     if vm.peek_i(this, COMMITS) != 0 {
-        fail sql_error(mut vm, SQLEXCEPTION, "Can't call rollback when autocommit=true", NOT_OPEN)
+        fail sql_error(mut vm, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, "Can't call rollback when autocommit=true", NOT_OPEN)
     }
     let e = match ask(mut vm, this, "ROLLBACK") {
         ok(_) => return,
@@ -1416,13 +1437,30 @@ pub fn save(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 pub fn save_as(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
     try is_open(mut vm, this)
     let number = vm.peek_i(this, SAVES) + 1
-    let text = if name == NULL { "SP_{number}" } else { try vm.text(name) }
+    // One without a name gets one from MySQL's driver, and only a number from MariaDB's.
+    let its_name = if name == NULL and not is_maria(vm, this) { given_name(mut vm, this, number) } else { name }
+    let text = if its_name == NULL { "SP_{number}" } else { try vm.text(its_name) }
     _ = try ask(mut vm, this, "SAVEPOINT `{text.replace("`", "``")}`")
     vm.put_i(this, SAVES, number)
     let s = new_kin(mut vm, this, MYSQL_SAVEPOINT)
-    vm.put_r(s, 0, name)
+    vm.put_r(s, 0, its_name)
     vm.put_i(s, 0, number)
     return s
+}
+
+// It looks like a UUID with `_` in it. This runs again after a wait and has to give the same then, so it's of the
+// connection and the savepoint's number.
+fn given_name(vm: mut Vm, c: Ref, number: i32) -> Ref {
+    var parts: List<u64> = []
+    for i in 1..3 {
+        var x = u64.wrap(vm.peek_l(c, SOCKET)).wrapping_mul(0x9E3779B97F4A7C15) ^ u64.wrap(number).wrapping_mul(0xBF58476D1CE4E5B9).wrapping_add(u64.wrap(i))
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D049BB133111EB)
+        parts.push(x ^ (x >> 31))
+    }
+    let high = "{(parts[0] & ~0xF000u64) | 0x4000:016x}"
+    let low = "{(parts[1] & 0x3FFFFFFFFFFFFFFF) | 0x8000000000000000:016x}"
+    return vm.new_text("{high[..8]}_{high[8..12]}_{high[12..]}_{low[..4]}_{low[4..]}")
 }
 
 fn save_name(vm: Vm, s: Ref) -> String ! Thrown {

@@ -67,22 +67,25 @@ From then on the plugin takes this certificate from that host and port and no ot
 | The same calls of a plugin with [`hold_tick`](#plugins-that-may-be-slow), and those for what a client sent | 5 s, or a fifth of `crash-hang-seconds` or `max-tick-time` where that's less |
 | A call for what a client sent, such as a `"player_move"` handler, or a management client's call of a plugin's [RPC method](services.md#management-rpc-methods) | The tick budget for each call, with each client's calls held to a share of one more tick budget ([floods](events.md#floods)) |
 | A world generation stage | The worldgen budget, 500 ms by default, for each chunk stage |
+| A storage plugin's call for the world it keeps | The worldgen budget for each call, and at least 10 s in real time ([what a budget measures](#what-a-budget-measures)) |
 | A raw network hook's call for a packet the server sends | The tick budget, shared by the plugin's calls for packets the server sends in the tick, apart from its other calls ([raw packets](raw-packets.md#budget)) |
 | Another plugin's call of one of its [services](services.md#time), or its handler of [another plugin's event](events.md#a-plugins-own-events) | The tick budget for each call, apart from its own calls in the tick, and no more than its caller has left less 1 ms |
 | A `"mob_ai"` [layer](providers.md#wraps) that the layer before it hands a call on to | What the plugin's tick budget has left, as for its other calls in the tick, and no more than its caller has left less 1 ms. Its time isn't charged to its caller. |
 | Every call of a plugin with a [live instance](live-instance.md#limits), but for the calls in the two rows above, worldgen, raw packet frames, `on_load` and `on_unload` | 5 s for each call, or a fifth of `crash-hang-seconds` or `max-tick-time` where that's less, apart from the tick budget. Twice that for the instance's `start`. |
-| `on_load`, `on_unload`, `on_reload`, and the `"server_started"`, `"server_stopping"` and `"restart_handoff"` handlers | 5 s |
+| `on_load`, `on_unload`, `on_reload`, and the `"server_started"`, `"server_stopping"` and `"restart_handoff"` handlers | 5 s, or the plugin's `load-budget-ms` |
+| The same calls of a plugin with [`hold_tick`](#plugins-that-may-be-slow) | 60 s as the server starts and stops, for each Java plugin in the file, and 5 minutes at most. In a reload they share 15 s, or less, while players are on. |
 
 Once a plugin's calls in a tick have spent its tick budget, its later calls in that tick are skipped, with no fault. Messages and tasks that run once aren't lost: they [wait for the next tick](tasks-and-messages.md#messages).
 
 The server's tick deadline is separate from a plugin's budget. A command given to the console or over RCON isn't held to it, and runs even in a late tick. If it stops a call before the plugin runs out of budget, the host discards the call's pending effects. The stop does not count as a fault or disable the plugin, and replay stops the call at the recorded point.
 
-The operator sets the defaults with `plugin-tick-budget-ms` (1 to 1000) and `plugin-worldgen-budget-ms` (1 to 60000) in `calcite.properties`, and a plugin's own in `plugins/capabilities.toml`, where `tick-budget-ms` goes up to 60000 and `worldgen-budget-ms` up to 600000:
+The operator sets the defaults with `plugin-tick-budget-ms` (1 to 1000) and `plugin-worldgen-budget-ms` (1 to 60000) in `calcite.properties`, and a plugin's own in `plugins/capabilities.toml`, where `tick-budget-ms` goes up to 60000, and `worldgen-budget-ms` and `load-budget-ms` up to 600000:
 
 ```toml
 [plugins.notes]
 tick-budget-ms = 20
 worldgen-budget-ms = 1000
+load-budget-ms = 20000
 heap-mb = 512
 ```
 
@@ -94,18 +97,24 @@ Code written for Paper holds the server up while it works, and nothing stops it.
 
 When such a plugin holds the server up for 50 ms or more in a tick, the log says for how long and in which handler, at most once in 10 seconds. A call that never ends is stopped after the 5 seconds, which is well before `crash-hang-seconds` restarts the server. Once these plugins have held a tick up for a second in all, their later calls in it are skipped, as after a spent budget.
 
+Such a plugin has a minute to load when the server starts, and a minute to save when it stops. A file with several Java plugins in it has a minute for each of them, and 5 minutes at most. After 5 seconds the log says which plugin the server is waiting for, and again every 15 seconds. When you reload one while players are on, everybody stands still, so its `on_unload`, `on_load` and `on_reload` share 15 seconds, or three fifths of `crash-hang-seconds` or `max-tick-time` where that's less. With nobody on they share a minute, or three fifths of `max-tick-time`. A `load-budget-ms` you give the plugin counts in place of the minute, but doesn't give a reload more than what it shares.
+
+Plugins stop before the worlds are saved. If your container or panel kills the server a while after telling it to stop, as Docker does after `--stop-timeout`, set that higher than your slowest plugin needs. In a [hot restart](../hosting.md) the new process's plugins have to load within `restart-timeout`, or the old server runs on.
+
 Such a plugin can also wait for the web, a database or another server in the middle of a call, with [`async_wait`](async-io.md#the-calls), as Paper's main thread does. The whole server stands still meanwhile. That time isn't on the plugin's budget. In a tick each plugin can wait as long as its calls may take, 5 seconds, and all plugins together 15 seconds with the files and chunks they wait for, less where `crash-hang-seconds` or `max-tick-time` comes to under 25 seconds. While the server starts, before the first tick, each has a minute.
 
 With `require-trusted-plugins=true`, `hold_tick` needs your grant or a trusted plugin. Without it the plugin still loads, on the usual 10 ms, and the console warns that it may stop working.
 
 ### What a budget measures
 
-A budget counts the CPU time the plugin's thread spends on the call, the host functions it calls included. Time the thread spends waiting to run, as when the machine is overloaded or swapping, doesn't count. A call that takes more than four times its budget in real time, and at least 50 ms, is over budget whatever its CPU time, so one that sleeps or waits on a lock or I/O still can't hold the tick up. On Linux, that real time leaves out how long the machine held the thread back, as when every processor is busy or a container's CPU limit is used up. Windows and macOS don't say how long that was, so there it counts. A translator frame has at least 1 second of real time, since each one over budget disconnects a player. Time spent in the [data folder](data-and-config.md#the-data-folder)'s calls counts toward neither.
+A budget counts the CPU time the plugin's thread spends on the call, the host functions it calls included. Time the thread spends waiting to run, as when the machine is overloaded or swapping, doesn't count. A call that takes more than four times its budget in real time, and at least 50 ms, is over budget whatever its CPU time, so one that sleeps or waits on a lock or I/O still can't hold the tick up. On Linux and Windows, that real time leaves out how long the machine held the thread back, as when every processor is busy or a container's CPU limit is used up. On Windows it counts if the thread also slept or waited on something at about that time, and on macOS it always counts, as they don't say how long it was. A translator frame has at least 1 second of real time, since each one over budget disconnects a player. Time spent in the [data folder](data-and-config.md#the-data-folder)'s calls counts toward neither.
+
+A storage plugin's call for the world it keeps has at least 10 seconds of real time, since it waits for the disk. For `plugin-fault-window-seconds` after a fault of the plugin that's four times the budget again, so one that hangs each time doesn't hold up `save-all flush` for long.
 
 ### How a call is stopped
 
 - **Native.** Code built with `--plugin` counts fuel at loop back-edges and function entries, 1,000,000 for each millisecond of budget, and a call that runs out stops where it is. A call that runs past its budget without running out, such as one that spends its time in the host or sleeping, stops at the next host function it calls, or runs to its end if it calls none, and is a fault either way.
-- **WebAssembly.** Fuel counts instructions, 2,000,000 for each millisecond of budget, so a runaway loop stops at the same instruction on every machine. The engine also checks the time each millisecond and stops a call about 1 ms after it passes its whole budget or its real-time limit (16 ms on Windows). A call that ends over what its tick had left faults as it returns.
+- **WebAssembly.** Fuel counts instructions, 2,000,000 for each millisecond of budget, so a runaway loop stops at the same instruction on every machine. The engine also checks the time each millisecond and stops a call about 1 ms after it passes its whole budget or its real-time limit (16 ms on Windows). A call that ends over what its tick had left faults as it returns. A plugin with [`hold_tick`](#plugins-that-may-be-slow) counts no fuel, since counting takes from a third to half of its time. Only its time stops it, and its `mob_ai` `sense` calls all run in their turns, not ahead on a worker. It does count fuel while the server records its inputs (`record-inputs`) or replays a log.
 
 A plugin made of several, such as a bundle of converted ones, can say with `part_running(name)` which of them runs from there on in the call. If the call is stopped or fails, the log and the report name that part, and the one that took the most of the call's time if that's another.
 

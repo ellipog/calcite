@@ -169,7 +169,7 @@ int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, si
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 610 | 1.24 | global, server, live | `hold_tick` | `async_io` | 不绑定协议版本 |
+| 610 | 1.26 | global, server, live | `hold_tick` | `async_io` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
@@ -187,7 +187,7 @@ int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_pt
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 614 | 1.24 | global, server, live | `tcp_listen` | `async_io` | 不绑定协议版本 |
+| 614 | 1.26 | global, server, live | `tcp_listen` | `async_io` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
@@ -206,7 +206,7 @@ int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, si
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 630 | 1.24 | global, server, live | 无 | `async_io` | 不绑定协议版本 |
+| 630 | 1.26 | global, server, live | 无 | `async_io` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_between_ask(uint64_t ctx);
@@ -220,7 +220,7 @@ int32_t calcite_v1_between_ask(uint64_t ctx);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 631 | 1.24 | global, server, live | 无 | `async_io` | 不绑定协议版本 |
+| 631 | 1.26 | global, server, live | 无 | `async_io` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_between_left(uint64_t ctx);
@@ -234,7 +234,7 @@ int32_t calcite_v1_between_left(uint64_t ctx);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 705 | 1.24 | region, global, server, live | `sockets` | `async_io` | 不绑定协议版本 |
+| 705 | 1.26 | region, global, server, live | `sockets` | `async_io` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len, uint32_t own_check);

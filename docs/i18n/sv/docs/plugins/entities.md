@@ -124,7 +124,7 @@ import calcite.attrs.{command, plugin}
 import calcite.kit.{Source, Text, from_bytes, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.24")
+@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.26")
 pub struct StrikePlugin {
     strike: Strike
 }
@@ -179,7 +179,7 @@ De här är för alla entiteter:
 
 | Handling | Gör | Tar |
 | --- | --- | --- |
-| `set` | Ändrar dess sparade data. | `patch`, ett compound som slås ihop med dem, och `remove`, en lista över nycklar som tas bort först, så en nyckel i båda byts ut. För en spelare bara det spelet sparar utöver föremål, platser och förmågor, som `Health`, `Fire`, `Air`, `Tags` och `data`. |
+| `set` | Ändrar dess sparade data. | `patch`, ett compound som slås ihop med dem, och `remove`, en lista över nycklar som tas bort först, så en nyckel i båda byts ut. För en spelare bara det spelet sparar utöver föremål, platser och förmågor, som `Health`, `Fire`, `Air`, `Tags` och `data`. Med `lasts` 1 finns det `set` ändrade hos en spelare kvar när spelaren återuppstår, liksom gång- och flyghastigheten och portalväntetiden. |
 | `attribute` | Ändrar ett attribut. | `attribute` och en av `base`, ett double-värde, `reset`, `add`, en modifierares id med `amount` och `operation`, eller `remove`, en modifierares id. En modifierare som läggs till med `keep` 0 sparas inte. `register` ger entiteten ett attribut som dess typ inte har, med attributets eget standardvärde. Ett den har börjar om från början. |
 | `hurt` | Tilldelar skada. Svarar med `hurt` och `dead`. | `amount`, `type`, en skadetyp, `by`, angriparen, `direct`, det som träffade, som en pil, och `at`, var det kom ifrån. `final` är det som dras av till slut, vad som än skyddar. Med `told` körs inte pluginens egna hanterare av `"entity_damage"`. |
 | `kill` | Dödar den. | `type`. |
@@ -305,7 +305,7 @@ Och för en värld, med `world_act`:
 
 ### Tillstånd {#states}
 
-Handlingen `state` ändrar de här orden och uppslaget `get_state` läser dem. De sparas inte, utom `aware`, `burns_in_day`, `goes_in_peaceful`, `most_air`, `freeze_locked`, `friction`, `ticks_itself`: när ett av dem har ändrats sparas entiteten med det, under namnet Paper har för det, som `Bukkit.Aware`. Ett ord som entiteten inte har förbises, och uppslaget utelämnar det.
+Handlingen `state` ändrar de här orden och uppslaget `get_state` läser dem. De sparas inte, utom `aware`, `burns_in_day`, `goes_in_peaceful`, `most_air`, `freeze_locked`, `friction`, `ticks_itself`: när ett av dem har ändrats sparas entiteten med det, under namnet Paper har för det, som `Bukkit.Aware`. Ett ord som entiteten inte har förbises, och uppslaget utelämnar det. En spelare som återuppstår behåller `most_air`, `freeze_locked`, `collides`, `most_no_damage_ticks`, `affects_spawning`, `flying_fall_damage`.
 
 Ja eller nej är 1 eller 0. En annan entitet är sitt handtag i handlingen, eller 0 för ingen, och sitt UUID i uppslaget, som utelämnar ordet när det inte finns någon.
 

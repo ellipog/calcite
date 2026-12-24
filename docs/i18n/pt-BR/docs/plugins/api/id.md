@@ -107,7 +107,7 @@ Os IDs de um registro, inclusive os de um pacote de dados ou plugin, ou os das t
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 524 | 1.24 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 524 | 1.26 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
@@ -126,7 +126,7 @@ As entradas de uma tag, como os pacotes de dados a definem agora. `not_found` se
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 539 | 1.24 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 539 | 1.26 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
@@ -145,7 +145,7 @@ Uma entrada de um registro que os pacotes de dados definem, como um encantamento
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 549 | 1.24 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 549 | 1.26 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -164,7 +164,7 @@ Todos os blocos com seus estados e as propriedades deles, para ler uma vez: com 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 580 | 1.24 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 580 | 1.26 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -178,10 +178,10 @@ Como é cada estado de bloco, onde quer que esteja, para ler uma vez.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 581 | 1.24 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 581 | 1.26 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-Resultado: `bytes`. Um composto NBT. Por estado: as listas de bytes `light`, `map_color` e `sound`, uma posição em `sounds`, a lista de inteiros `shape`, uma posição em `shapes`, e a lista de inteiros `flags`. Por bloco: `hardness`, `resistance`, `push_reaction` (0 normal, 1 é destruído, 2 bloqueia, 3 é ignorado, 4 só pode ser empurrado), `redstone` (1 dá sinal, 2 é lido por comparadores, 3 os dois) e `item`. Uma forma é uma lista com o canto mais baixo e o mais alto de cada caixa, seis números por caixa. As marcas são 1 sólido, 2 substituível, 4 nada com que colidir, 8 um cubo inteiro com que colidir, 16 líquido, 32 a lava põe fogo nele, 64 conduz redstone, 128 atualizações aleatórias, 256 pode esconder as faces ao lado, 512 tem um fluido, 1024 tem uma entidade de bloco, 2048 não solta nada sem a ferramenta certa, 4096 diz ele mesmo se sufoca, e 8192 que sufoca. A partir do bit 14, seis bits cada: as faces, baixo, cima, norte, sul, oeste e leste, que seguram algo inteiro, algo no meio e algo rígido.
+Resultado: `bytes`. Um composto NBT. Por estado: as listas de bytes `light`, `map_color` e `sound`, uma posição em `sounds`, a lista de inteiros `shape`, uma posição em `shapes`, e a lista de inteiros `flags`. Por bloco: `hardness`, `resistance`, `push_reaction` (0 normal, 1 é destruído, 2 bloqueia, 3 é ignorado, 4 só pode ser empurrado), `redstone` (1 dá sinal, 2 é lido por comparadores, 3 os dois), `reacts` (1 faz algo quando um bloco ao lado muda, 2 ao ser colocado, 3 os dois) e `item`. Uma forma é uma lista com o canto mais baixo e o mais alto de cada caixa, seis números por caixa. As marcas são 1 sólido, 2 substituível, 4 nada com que colidir, 8 um cubo inteiro com que colidir, 16 líquido, 32 a lava põe fogo nele, 64 conduz redstone, 128 atualizações aleatórias, 256 pode esconder as faces ao lado, 512 tem um fluido, 1024 tem uma entidade de bloco, 2048 não solta nada sem a ferramenta certa, 4096 diz ele mesmo se sufoca, e 8192 que sufoca. A partir do bit 14, seis bits cada: as faces, baixo, cima, norte, sul, oeste e leste, que seguram algo inteiro, algo no meio e algo rígido.

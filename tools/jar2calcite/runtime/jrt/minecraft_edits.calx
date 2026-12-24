@@ -1,7 +1,8 @@
 module jrt.minecraft_edits
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.block_data.{block_table, new_data}
+import jrt.block_data.{block_table, new_data, state_facts}
+import jrt.block_table.{ACTS_AS_PLACED, HEARS_NEIGHBORS}
 import jrt.bukkit.{get_server}
 import jrt.chunks.{load_level}
 import jrt.classes.{CHUNK_SECTION, LEVEL_CHUNK_SECTION_ARRAY, MINECRAFT_FULL_CHUNK_STATUS, SERVER_CHUNK_CACHE, THREADED_LEVEL_LIGHT_ENGINE}
@@ -134,9 +135,10 @@ pub fn tell_neighbors(vm: mut Vm, this: Ref, at: Ref, _block: Ref) ! Thrown {
 /// with this, and the first one it comes to has all of them told, as the block is set.
 //@ net/minecraft/world/level/block/state/BlockState.handleNeighborChanged(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/level/redstone/Orientation;Z)V
 pub fn hear_of_neighbor(vm: mut Vm, this: Ref, level: Ref, at: Ref, block: Ref, _way: Ref, _moved: bool) ! Thrown {
-    try vm.not_null(this)
+    let heard = try reacts(mut vm, this, HEARS_NEIGHBORS)
     try vm.not_null(level)
     try vm.not_null(at)
+    if not heard { return }
     let spot = pos_of(vm, at)
     if let last = last_set(vm, level) {
         if (last.0 - spot.0).abs() + (last.1 - spot.1).abs() + (last.2 - spot.2).abs() == 1 {
@@ -147,6 +149,13 @@ pub fn hear_of_neighbor(vm: mut Vm, this: Ref, level: Ref, at: Ref, block: Ref, 
     let of = usize.wrap(try vm.get_i(block, NUMBER))
     let from = block_table(mut vm).value.default[of]
     try act_there(mut vm, level, spot, "neighbor", from)
+}
+
+// Whether a state's block does something then. Most do nothing, and the server isn't asked for those.
+fn reacts(vm: mut Vm, state: Ref, bit: i8) -> bool ! Thrown {
+    let number = try vm.get_i(state, NUMBER)
+    let block = usize.wrap(block_table(mut vm).value.block_of(number))
+    return state_facts(mut vm).value.reacts[block] & bit != 0
 }
 
 fn act_there(vm: mut Vm, level: Ref, spot: Spot, act: str, state: i32) ! Thrown {
@@ -168,12 +177,12 @@ pub fn shape_neighbors(vm: mut Vm, this: Ref, level: Ref, at: Ref, _flags: i32, 
 /// Has a block do what it does as it's put in place of `old`.
 //@ net/minecraft/world/level/block/state/BlockState.onPlace(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Z)V
 pub fn on_place(vm: mut Vm, this: Ref, level: Ref, at: Ref, old: Ref, _moved: bool) ! Thrown {
-    try vm.not_null(this)
+    let acts = try reacts(mut vm, this, ACTS_AS_PLACED)
     try vm.not_null(level)
     try vm.not_null(at)
     let spot = pos_of(vm, at)
     let from = try vm.get_i(old, NUMBER)
-    try act_there(mut vm, level, spot, "place", from)
+    if acts { try act_there(mut vm, level, spot, "place", from) }
 }
 
 /// Whether a block could stay there, as a torch on a wall.
@@ -201,6 +210,7 @@ pub fn as_block_data(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 // The light and the places that villagers and others know of are the server's to keep, and it brings both up
 // to date for each block that's set. There's nothing left to do for what a plugin asks for after it.
 
+//@ net/minecraft/server/level/ServerLevel.getLightEngine()Lnet/minecraft/world/level/lighting/LevelLightEngine;
 //@ net/minecraft/server/level/ServerChunkCache.getLightEngine()Lnet/minecraft/server/level/ThreadedLevelLightEngine;
 pub fn light_engine(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
@@ -292,8 +302,12 @@ pub fn sections(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 pub const IN_CHUNK: usize = 1
 pub const HEIGHT: usize = 3
 
+/// The place of a block in it that isn't air, from 1, and how often blocks had been set when there was none.
+const FILLED: usize = 4
+const WAS_AIR: usize = 5
+
 // The number of the state at a place in a section.
-fn state_inside(vm: mut Vm, section: Ref, x: i32, y: i32, z: i32) -> i32 ! Thrown {
+pub fn state_inside(vm: mut Vm, section: Ref, x: i32, y: i32, z: i32) -> i32 ! Thrown {
     let craft = vm.peek_r(try vm.get_r(section, IN_CHUNK), OF)
     let id = try id_of(vm, vm.peek_r(craft, AT))
     let height = vm.peek_i(section, HEIGHT) * 16
@@ -306,23 +320,50 @@ pub fn state_in_section(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32) -> Ref ! 
     return state_ref(mut vm, state)
 }
 
+/// Libraries ask before each block they set, so it knows a place with a block from the last time, or that nothing was
+/// set since there was none.
 //@ calcite/ChunkSection.hasOnlyAir()Z
 pub fn section_is_air(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let known = try vm.get_i(this, FILLED)
+    let edits = vm.host.edits()
+    if known == 0 and vm.peek_l(this, WAS_AIR) == edits {
+        return true
+    }
+    if known != 0 and not try is_air_inside(mut vm, this, known - 1) {
+        return false
+    }
     for at in 0..4096 {
-        let state = try state_inside(mut vm, this, at & 15, at >> 8, (at >> 4) & 15)
-        if not block_table(mut vm).value.name_of(state).ends_with("air") {
+        if not try is_air_inside(mut vm, this, at) {
+            vm.put_i(this, FILLED, at + 1)
             return false
         }
     }
+    vm.put_i(this, FILLED, 0)
+    vm.put_l(this, WAS_AIR, edits)
     return true
 }
 
-// What there isn't of a section that's in a chunk: it can't be written past the chunk, since the server
-// would neither light nor show it.
-//@ calcite/ChunkSection.setBlockState(IIILnet/minecraft/world/level/block/state/BlockState;Z)Lnet/minecraft/world/level/block/state/BlockState;
-pub fn set_in_section(vm: mut Vm, _this: Ref, _x: i32, _y: i32, _z: i32, _state: Ref, _locks: bool) -> Ref ! Thrown {
-    return try absent(mut vm, "net.minecraft.world.level.chunk.LevelChunkSection.setBlockState on a section of a loaded chunk")
+fn is_air_inside(vm: mut Vm, this: Ref, at: i32) -> bool ! Thrown {
+    let state = try state_inside(mut vm, this, at & 15, at >> 8, (at >> 4) & 15)
+    return state == 0 or block_table(mut vm).value.name_of(state).ends_with("air")
 }
+
+/// Puts a block there and tells nobody, neither its neighbors nor the clients, which see it once the chunk is sent
+/// again. Gives the state that was there.
+//@ calcite/ChunkSection.setBlockState(IIILnet/minecraft/world/level/block/state/BlockState;Z)Lnet/minecraft/world/level/block/state/BlockState;
+pub fn set_in_section(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32, state: Ref, _locks: bool) -> Ref ! Thrown {
+    let old = try state_inside(mut vm, this, x, y, z)
+    let number = try vm.get_i(state, NUMBER)
+    if old != number {
+        let craft = vm.peek_r(vm.peek_r(this, IN_CHUNK), OF)
+        let id = try id_of(vm, vm.peek_r(craft, AT))
+        let height = vm.peek_i(this, HEIGHT) * 16 + (y & 15)
+        _ = vm.host.lay(id, vm.peek_i(craft, CHUNK_X) * 16 + (x & 15), height, vm.peek_i(craft, CHUNK_Z) * 16 + (z & 15), number, KEEP_SHAPES)
+    }
+    return state_ref(mut vm, old)
+}
+
+// What there isn't of a section that's in a chunk.
 
 //@ calcite/ChunkSection.maybeHas(Ljava/util/function/Predicate;)Z
 pub fn section_may_have(vm: mut Vm, _this: Ref, _test: Ref) -> bool ! Thrown {

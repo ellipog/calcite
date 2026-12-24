@@ -15,7 +15,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 ## status_ping
 
-クライアントがサーバー一覧から ping を送りました。フィールドを変更すると応答が変わり、1.24 以降はキャンセルすると応答せずに接続を閉じます。
+クライアントがサーバー一覧から ping を送りました。フィールドを変更すると応答が変わり、1.26 以降はキャンセルすると応答せずに接続を閉じます。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
@@ -32,7 +32,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `sample` | `list:str` | はい | プレイヤー数にカーソルを合わせたときにクライアントが表示する名前。先頭の 100 個が送られ、それぞれ最大 256 バイトです。 |
 | `hide_players` | `bool` | はい | 人数と名前を省いて、クライアントに `???` と表示させるかどうか。 |
 | `icon` | `str` | はい | サーバー自身のものの代わりに表示するアイコン。64×64 の PNG を base64 にしたものです。ハンドラーが指定するまでは省略されます。空ならアイコンを表示せず、base64 でないものや 64 KiB を超えるものでは何も変わりません。 省略できます。 |
-| `contact` | `str` | はい | サーバーの管理者への連絡先。`server.properties` の `status-contact-details` です。ない場合は空で、1 KiB を超えるものは何も変えません。Calcite 1.24 で追加。 |
+| `contact` | `str` | はい | サーバーの管理者への連絡先。`server.properties` の `status-contact-details` です。ない場合は空で、1 KiB を超えるものは何も変えません。Calcite 1.26 で追加。 |
 
 ## pre_auth
 
@@ -74,7 +74,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `message` | `text` | はい | 参加メッセージ。省略すると送信しません。 省略できます。 |
-| `to_player` | `bool` | はい | 送られてくることはありません。true にすると、メッセージは参加したプレイヤー本人にも送られます。それ以外はバニラと同じく、本人には送られません。1.24 から。 省略できます。 |
+| `to_player` | `bool` | はい | 送られてくることはありません。true にすると、メッセージは参加したプレイヤー本人にも送られます。それ以外はバニラと同じく、本人には送られません。1.26 から。 省略できます。 |
 
 ## player_quit
 
@@ -88,7 +88,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `message` | `text` | はい | 退出メッセージ。省略すると送信しません。 省略できます。 |
-| `kicked` | `bool` | いいえ | キックされて退出するかどうか。それ以外では省略されます。1.24 以降。 省略できます。 |
+| `kicked` | `bool` | いいえ | キックされて退出するかどうか。それ以外では省略されます。1.26 以降。 省略できます。 |
 
 ## player_kick
 
@@ -102,9 +102,9 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `reason` | `text` | はい | プレイヤーに表示する理由。 |
-| `by_plugin` | `bool` | いいえ | `/kick` ではなく、プラグインが `player_kick` で求めたかどうか。1.24 以降。 |
-| `leave_message` | `text` | はい | 退出時にほかの全員に知らせる内容。`whole_world` を持つプラグインが読み込まれている間は、Paper と同じく、名前にクリックできるものが付きません。省略すると誰にも知らせません。1.24 以降。 省略できます。 |
-| `cause` | `str` | いいえ | 理由。`/kick` なら `command`、プラグインなら `plugin`、`/ban` なら `ban`、`/ban-ip` なら `ip_ban`、強制されたホワイトリストに載っていなければ `whitelist`、長く何もしなければ `idle`、長く浮きすぎた人をサーバーがキックする場合は `flying`。最初の 2 つ以外は、`whole_world` を持つプラグインが読み込まれている間だけ届きます。1.24 以降。 省略できます。 |
+| `by_plugin` | `bool` | いいえ | `/kick` ではなく、プラグインが `player_kick` で求めたかどうか。1.26 以降。 |
+| `leave_message` | `text` | はい | 退出時にほかの全員に知らせる内容。`whole_world` を持つプラグインが読み込まれている間は、Paper と同じく、名前にクリックできるものが付きません。省略すると誰にも知らせません。1.26 以降。 省略できます。 |
+| `cause` | `str` | いいえ | 理由。`/kick` なら `command`、プラグインなら `plugin`、`/ban` なら `ban`、`/ban-ip` なら `ip_ban`、強制されたホワイトリストに載っていなければ `whitelist`、長く何もしなければ `idle`、長く浮きすぎた人をサーバーがキックする場合は `flying`。最初の 2 つ以外は、`whole_world` を持つプラグインが読み込まれている間だけ届きます。1.26 以降。 省略できます。 |
 
 ## player_move_block
 
@@ -136,9 +136,9 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `to` | `vec3` | はい | プレイヤーの移動先の位置。 |
 | `to_world` | [`handle:world`](README.md#handles) | はい | プレイヤーの移動先のワールド。 |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | いいえ | テレポートする理由。 |
-| `gateway` | `block_pos` | いいえ | プレイヤーを移動させるエンドゲートウェイ。今いるワールドの中の位置です。1.24 以降のホストが送ります。 省略できます。 |
-| `yaw` | `f32` | はい | 向くことになる方向（度）。`/tp` の `facing` では到着してから向きを変えるので、その前の方向です。1.24 以降のホストが送ります。 省略できます。 |
-| `pitch` | `f32` | はい | 上下にどれだけ向くか（度）。1.24 以降のホストが送ります。 省略できます。 |
+| `gateway` | `block_pos` | いいえ | プレイヤーを移動させるエンドゲートウェイ。今いるワールドの中の位置です。1.26 以降のホストが送ります。 省略できます。 |
+| `yaw` | `f32` | はい | 向くことになる方向（度）。`/tp` の `facing` では到着してから向きを変えるので、その前の方向です。1.26 以降のホストが送ります。 省略できます。 |
+| `pitch` | `f32` | はい | 上下にどれだけ向くか（度）。1.26 以降のホストが送ります。 省略できます。 |
 
 ## player_change_world
 
@@ -167,11 +167,12 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `world` | [`handle:world`](README.md#handles) | はい | プレイヤーがリスポーンするワールド。 |
 | `at` | `vec3` | はい | プレイヤーのリスポーン位置。 |
-| `yaw` | `f32` | はい | 向く方向。1.24 から。 |
-| `pitch` | `f32` | はい | 上下の向き。1.24 から。 |
-| `kind` | `str` | いいえ | どこにリスポーンするか。`bed`、`anchor`、コマンドやプラグインが決めた場所の `forced`、または `world`。1.24 から。 |
-| `missing` | `bool` | いいえ | ベッドやリスポーンアンカーがなくなっているかどうか。1.24 から。 |
-| `ends` | `bool` | いいえ | 死んだのではなく、エンドのエンドロールから来たかどうか。1.24 から。 |
+| `yaw` | `f32` | はい | 向く方向。1.26 から。 |
+| `pitch` | `f32` | はい | 上下の向き。1.26 から。 |
+| `kind` | `str` | いいえ | どこにリスポーンするか。`bed`、`anchor`、コマンドやプラグインが決めた場所の `forced`、または `world`。1.26 から。 |
+| `missing` | `bool` | いいえ | ベッドやリスポーンアンカーがなくなっているかどうか。1.26 から。 |
+| `ends` | `bool` | いいえ | 死んだのではなく、エンドのエンドロールから来たかどうか。1.26 から。 |
+| `asked` | `bool` | いいえ | クライアントではなくプラグインがリスポーンさせるかどうか。1.26 から。 |
 
 ## player_chat
 
@@ -217,7 +218,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `face` | [`enum:Face`](types.md#face) | いいえ | クリックしたブロックの面。 |
 | `hand` | [`enum:Hand`](types.md#hand) | いいえ | 使った手。 |
 | `item` | `item` | いいえ | その手に持っているアイテム。素手の場合は省略されます。 省略できます。 |
-| `at` | `vec3` | いいえ | クリックしたブロック上の位置。ワールドの座標です。1.24 から。 |
+| `at` | `vec3` | いいえ | クリックしたブロック上の位置。ワールドの座標です。1.26 から。 |
 
 ## player_interact_entity
 
@@ -232,7 +233,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
 | `hand` | [`enum:Hand`](types.md#hand) | いいえ | 使った手。 |
-| `at` | `vec3` | いいえ | クリックしたエンティティ上の位置。足元からの相対位置です。1.24 から。 |
+| `at` | `vec3` | いいえ | クリックしたエンティティ上の位置。足元からの相対位置です。1.26 から。 |
 
 ## block_break
 
@@ -265,8 +266,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `pos` | `block_pos` | いいえ | 設置した位置。 |
 | `state` | `u32` | はい | そのブロック状態の実行時 ID。 |
 | `against` | `block_pos` | いいえ | 設置面になったブロック。 |
-| `hand` | [`enum:Hand`](types.md#hand) | いいえ | ブロックを持っている手。1.24 から。 |
-| `data` | `nbt` | はい | ブロックエンティティが持つことになるデータ。アイテムが与えるとおりで、`block_entity_nbt_read` が示す形と同じです。ブロックエンティティのないブロックにはありません。ハンドラーが設定した内容は、ブロックが設置されたあとに渡されます。その `id`、`x`、`y`、`z` は変更できません。1.24 から。 省略できます。 |
+| `hand` | [`enum:Hand`](types.md#hand) | いいえ | ブロックを持っている手。1.26 から。 |
+| `data` | `nbt` | はい | ブロックエンティティが持つことになるデータ。アイテムが与えるとおりで、`block_entity_nbt_read` が示す形と同じです。ブロックエンティティのないブロックにはありません。ハンドラーが設定した内容は、ブロックが設置されたあとに渡されます。その `id`、`x`、`y`、`z` は変更できません。1.26 から。 省略できます。 |
 
 ## item_drop
 
@@ -397,22 +398,22 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | いいえ | エンティティが出現する理由。 |
-| `why` | `str` | いいえ | 出現する理由。`reason` より詳しく、`natural`、`spawner`、`trial_spawner`、`spawner_egg`、`breeding`、`raid`、`slime_split`、`reinforcements`、`build_wither`、`lightning`、`command`、プラグインによる `custom`、どれでもない `default` などの語です。今後増えることがあります。1.24 以降のホストが送ります。 省略できます。 |
-| `kind` | `str` | いいえ | その種類（`minecraft:zombie` など）。1.24 以降のホストが送ります。 省略できます。 |
-| `world` | [`handle:world`](README.md#handles) | いいえ | そのワールド。1.24 以降のホストが送ります。 省略できます。 |
-| `at` | `vec3` | いいえ | 出現する位置。1.24 以降のホストが送ります。 省略できます。 |
-| `placer` | [`handle:player`](README.md#handles) | いいえ | アイテムから置かれるもの（絵画、額縁、ボート、トロッコ、防具立て、エンドクリスタル、クッション）の場合、それを置くプレイヤー。1.24 以降のホストが送ります。 省略できます。 |
-| `on` | `block_pos` | いいえ | `placer` が置く先のブロック。1.24 以降のホストが送ります。 省略できます。 |
-| `face` | [`enum:Face`](types.md#face) | いいえ | そのブロックの面。1.24 以降のホストが送ります。 省略できます。 |
-| `hand` | [`enum:Hand`](types.md#hand) | いいえ | `placer` が使う手。1.24 以降のホストが送ります。 省略できます。 |
-| `stack` | `item` | いいえ | `placer` が持つアイテム。1.24 以降のホストが送ります。 省略できます。 |
-| `made_of` | [`handle:entity`](README.md#handles) | いいえ | これに変わる元のエンティティ。どう変わるかは `why` が示します：`infection`、`cured`、`drowned`、`frozen`、`piglin_zombified`、`lightning`、`metamorphosis`、`sheared`。まだそこにいて、キャンセルするとそのまま残ります。1.24 以降のホストが送ります。 省略できます。 |
-| `dropper` | [`handle:entity`](README.md#handles) | いいえ | アイテムの場合、それを落とすエンティティ。1.24 以降のホストが送ります。 省略できます。 |
-| `bolt` | [`handle:entity`](README.md#handles) | いいえ | `made_of` をこれに変える雷。1.24 以降のホストが送ります。 省略できます。 |
-| `spawner` | `block_pos` | いいえ | ブロックから出てくる場合、そのスポナーまたはトライアルスポナー。1.24 以降のホストが送ります。 省略できます。 |
-| `thrower` | [`handle:player`](README.md#handles) | いいえ | アイテムから投げられるもの（雪玉、卵、エンダーパール、ポーション、エンチャントの瓶、ウィンドチャージ、トライデント、ロケット花火）の場合、それを投げるプレイヤー。このとき `hand` と `stack` はそのプレイヤーのものです。1.24 以降のホストが送ります。 省略できます。 |
-| `spends` | `bool` | はい | 投げると `stack` が 1 つ減るかどうか。1.24 以降のホストが送ります。 省略できます。 |
-| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。1.24 以降のホストが送ります。 省略できます。 |
+| `why` | `str` | いいえ | 出現する理由。`reason` より詳しく、`natural`、`spawner`、`trial_spawner`、`spawner_egg`、`breeding`、`raid`、`slime_split`、`reinforcements`、`build_wither`、`lightning`、`command`、プラグインによる `custom`、どれでもない `default` などの語です。今後増えることがあります。1.26 以降のホストが送ります。 省略できます。 |
+| `kind` | `str` | いいえ | その種類（`minecraft:zombie` など）。1.26 以降のホストが送ります。 省略できます。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | そのワールド。1.26 以降のホストが送ります。 省略できます。 |
+| `at` | `vec3` | いいえ | 出現する位置。1.26 以降のホストが送ります。 省略できます。 |
+| `placer` | [`handle:player`](README.md#handles) | いいえ | アイテムから置かれるもの（絵画、額縁、ボート、トロッコ、防具立て、エンドクリスタル、クッション）の場合、それを置くプレイヤー。1.26 以降のホストが送ります。 省略できます。 |
+| `on` | `block_pos` | いいえ | `placer` が置く先のブロック。1.26 以降のホストが送ります。 省略できます。 |
+| `face` | [`enum:Face`](types.md#face) | いいえ | そのブロックの面。1.26 以降のホストが送ります。 省略できます。 |
+| `hand` | [`enum:Hand`](types.md#hand) | いいえ | `placer` が使う手。1.26 以降のホストが送ります。 省略できます。 |
+| `stack` | `item` | いいえ | `placer` が持つアイテム。1.26 以降のホストが送ります。 省略できます。 |
+| `made_of` | [`handle:entity`](README.md#handles) | いいえ | これに変わる元のエンティティ。どう変わるかは `why` が示します：`infection`、`cured`、`drowned`、`frozen`、`piglin_zombified`、`lightning`、`metamorphosis`、`sheared`。まだそこにいて、キャンセルするとそのまま残ります。1.26 以降のホストが送ります。 省略できます。 |
+| `dropper` | [`handle:entity`](README.md#handles) | いいえ | アイテムの場合、それを落とすエンティティ。1.26 以降のホストが送ります。 省略できます。 |
+| `bolt` | [`handle:entity`](README.md#handles) | いいえ | `made_of` をこれに変える雷。1.26 以降のホストが送ります。 省略できます。 |
+| `spawner` | `block_pos` | いいえ | ブロックから出てくる場合、そのスポナーまたはトライアルスポナー。1.26 以降のホストが送ります。 省略できます。 |
+| `thrower` | [`handle:player`](README.md#handles) | いいえ | アイテムから投げられるもの（雪玉、卵、エンダーパール、ポーション、エンチャントの瓶、ウィンドチャージ、トライデント、ロケット花火）の場合、それを投げるプレイヤー。このとき `hand` と `stack` はそのプレイヤーのものです。1.26 以降のホストが送ります。 省略できます。 |
+| `spends` | `bool` | はい | 投げると `stack` が 1 つ減るかどうか。1.26 以降のホストが送ります。 省略できます。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。1.26 以降のホストが送ります。 省略できます。 |
 
 ## entity_remove
 
@@ -426,10 +427,10 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。もういないため、何だったかは `body` でしかわかりません。 |
 | `reason` | `str` | いいえ | バニラの削除理由。`killed`、`discarded`、`unloaded_to_chunk`、`changed_dimension` のいずれかです。 |
-| `why` | `str` | いいえ | いなくなった理由。`reason` より詳しく、`death`、`despawn`、`drop`、`explode`、`hit`、`merge`、`out_of_world`、`pickup`、`plugin`、`transformation`、`unload`、`world`、`discard` のいずれかです。1.24 以降のホストが送ります。 省略できます。 |
-| `body` | `nbt` | いいえ | 何だったか。`id` と `UUID` を含む保存データです。1.24 以降のホストが送ります。 省略できます。 |
-| `world` | [`handle:world`](README.md#handles) | いいえ | いたワールド。1.24 以降のホストが送ります。 省略できます。 |
-| `at` | `vec3` | いいえ | いた位置。1.24 以降のホストが送ります。 省略できます。 |
+| `why` | `str` | いいえ | いなくなった理由。`reason` より詳しく、`death`、`despawn`、`drop`、`explode`、`hit`、`merge`、`out_of_world`、`pickup`、`plugin`、`transformation`、`unload`、`world`、`discard` のいずれかです。1.26 以降のホストが送ります。 省略できます。 |
+| `body` | `nbt` | いいえ | 何だったか。`id` と `UUID` を含む保存データです。1.26 以降のホストが送ります。 省略できます。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | いたワールド。1.26 以降のホストが送ります。 省略できます。 |
+| `at` | `vec3` | いいえ | いた位置。1.26 以降のホストが送ります。 省略できます。 |
 
 ## entity_damage
 
@@ -444,17 +445,17 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
 | `source` | [`handle:registry_entry`](README.md#handles) | いいえ | ダメージタイプ。 |
 | `attacker` | [`handle:entity`](README.md#handles) | いいえ | 攻撃元のエンティティ（存在する場合）。 省略できます。 |
-| `direct` | [`handle:entity`](README.md#handles) | いいえ | `attacker` でない場合の、当たったもの。矢など。1.24 以降のホストが送ります。 省略できます。 |
+| `direct` | [`handle:entity`](README.md#handles) | いいえ | `attacker` でない場合の、当たったもの。矢など。1.26 以降のホストが送ります。 省略できます。 |
 | `amount` | `f32` | はい | 盾と防具で軽減される前のダメージ。ダメージクールダウン中は、前回の攻撃を超えた分だけです。0 以上の有限の値。 |
 | `knockback` | `f64` | はい | ダメージに伴う押し出しの強さ。0 以上の有限の値。 |
-| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。1.24 以降のホストが送ります。 省略できます。 |
-| `guards` | `nbt` | いいえ | それを守るもの。それぞれ double で、何もしないものは含まれません。これから `amount` から引かれるもの（この順）：構えた盾が防ぐ割合の `shield`、防具の値の `armor` と `toughness`、それぞれが引く割合の `resistance` と `enchantments`、衝撃吸収の値の `absorption`。`amount` にすでに含まれるもの：前回の攻撃が覆う分の `last`、寒さで増える倍率の `cold`、ヘルメットが引く割合の `hat`。Calcite 1.24 で追加。 省略できます。 |
-| `final` | `f32` | はい | 送られることはありません。設定すると、何に守られていてもちょうどその量が減ります。ただし、衝撃吸収は先にその分を引きます。0 以上の有限の値。Calcite 1.24 で追加。 省略できます。 |
-| `critical` | `bool` | いいえ | プレイヤーのクリティカルヒットかどうか。Calcite 1.24 で追加。 省略できます。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。1.26 以降のホストが送ります。 省略できます。 |
+| `guards` | `nbt` | いいえ | それを守るもの。それぞれ double で、何もしないものは含まれません。これから `amount` から引かれるもの（この順）：構えた盾が防ぐ割合の `shield`、防具の値の `armor` と `toughness`、それぞれが引く割合の `resistance` と `enchantments`、衝撃吸収の値の `absorption`。`amount` にすでに含まれるもの：前回の攻撃が覆う分の `last`、寒さで増える倍率の `cold`、ヘルメットが引く割合の `hat`。Calcite 1.26 で追加。 省略できます。 |
+| `final` | `f32` | はい | 送られることはありません。設定すると、何に守られていてもちょうどその量が減ります。ただし、衝撃吸収は先にその分を引きます。0 以上の有限の値。Calcite 1.26 で追加。 省略できます。 |
+| `critical` | `bool` | いいえ | プレイヤーのクリティカルヒットかどうか。Calcite 1.26 で追加。 省略できます。 |
 
 ## entity_death
 
-モブが死亡しようとしています。キャンセルすると `revive` の体力で生き残り、何もドロップしません（Calcite 1.24 で追加）。この時点で、倒した者の討伐記録はすでに付き、襲撃者は襲撃から外れています。
+モブが死亡しようとしています。キャンセルすると `revive` の体力で生き残り、何もドロップしません（Calcite 1.26 で追加）。この時点で、倒した者の討伐記録はすでに付き、襲撃者は襲撃から外れています。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
@@ -470,11 +471,11 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `source` | [`handle:registry_entry`](README.md#handles) | いいえ | 判明している場合、死亡の原因となったダメージの種類。 省略できます。 |
 | `attacker` | [`handle:player`](README.md#handles) | いいえ | 判明している場合、致命傷の原因となった接続中のプレイヤー。討伐者と異なることがあります。 省略できます。 |
 | `direct` | `bool` | いいえ | 原因となったエンティティと直接ダメージを与えたエンティティが両方とも判明している場合、両者が同じかどうか。 省略できます。 |
-| `revive` | `f32` | はい | 死亡がキャンセルされたときに残る体力。0 より大きく、最大体力以下です。省略すると最大体力になります。Calcite 1.24 で追加。 省略できます。 |
-| `sound` | `str` | はい | 死亡時に鳴る音の ID。`minecraft:entity.zombie.death` など。省略すると何も聞こえません。Calcite 1.24 で追加。 省略できます。 |
-| `sound_category` | `str` | はい | その音の種類。`/playsound` で使う名前で、`hostile` など。Calcite 1.24 で追加。 省略できます。 |
-| `sound_volume` | `f32` | はい | 音量。通常は 1。Calcite 1.24 で追加。 省略できます。 |
-| `sound_pitch` | `f32` | はい | 音の高さ。通常は 1。Calcite 1.24 で追加。 省略できます。 |
+| `revive` | `f32` | はい | 死亡がキャンセルされたときに残る体力。0 より大きく、最大体力以下です。省略すると最大体力になります。Calcite 1.26 で追加。 省略できます。 |
+| `sound` | `str` | はい | 死亡時に鳴る音の ID。`minecraft:entity.zombie.death` など。省略すると何も聞こえません。Calcite 1.26 で追加。 省略できます。 |
+| `sound_category` | `str` | はい | その音の種類。`/playsound` で使う名前で、`hostile` など。Calcite 1.26 で追加。 省略できます。 |
+| `sound_volume` | `f32` | はい | 音量。通常は 1。Calcite 1.26 で追加。 省略できます。 |
+| `sound_pitch` | `f32` | はい | 音の高さ。通常は 1。Calcite 1.26 で追加。 省略できます。 |
 
 ## entity_heal
 
@@ -528,7 +529,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `projectile` | [`handle:entity`](README.md#handles) | いいえ | 飛翔体。 |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | 命中したエンティティ（存在する場合）。 省略できます。 |
 | `pos` | `block_pos` | いいえ | 命中したブロック（存在する場合）。 省略できます。 |
-| `face` | [`enum:Face`](types.md#face) | いいえ | そのブロックの面。Calcite 1.24 で追加。 省略できます。 |
+| `face` | [`enum:Face`](types.md#face) | いいえ | そのブロックの面。Calcite 1.26 で追加。 省略できます。 |
 
 ## explosion
 
@@ -548,10 +549,10 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `cause` | `i32` | いいえ | 爆発の種類。`world_guards_set` の原因番号で、4 は TNT、5 はクリーパー、6 は火の玉、7 はウィザー、8 はその他です。1.11 以降のホストが送ります。 省略できます。 |
 | `source` | `str` | いいえ | 爆発したエンティティの種類（`minecraft:tnt` など）。ベッドのようにエンティティがなければ空です。1.11 以降のホストが送ります。 省略できます。 |
 | `actor` | `nbt` | いいえ | 爆発を起こした者。サーバーが把握している場合に、`uuid` を4つの整数で持つコンパウンドです。1.11 以降のホストが送ります。 省略できます。 |
-| `entity` | [`handle:entity`](README.md#handles) | いいえ | 爆発したエンティティ（まだワールドにいる場合）。着火した TNT とエンドクリスタルは、この時点ではもうありません。1.24 以降のホストが送ります。 省略できます。 |
-| `uuid` | `str` | いいえ | 爆発したエンティティの UUID。もういなくても、サーバーが把握していれば入ります。1.24 以降のホストが送ります。 省略できます。 |
-| `fire` | `bool` | はい | ブロックを壊した場所に火を残すかどうか。1.24 以降のホストが送ります。 省略できます。 |
-| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。1.24 以降のホストが送ります。 省略できます。 |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | 爆発したエンティティ（まだワールドにいる場合）。着火した TNT とエンドクリスタルは、この時点ではもうありません。1.26 以降のホストが送ります。 省略できます。 |
+| `uuid` | `str` | いいえ | 爆発したエンティティの UUID。もういなくても、サーバーが把握していれば入ります。1.26 以降のホストが送ります。 省略できます。 |
+| `fire` | `bool` | はい | ブロックを壊した場所に火を残すかどうか。1.26 以降のホストが送ります。 省略できます。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。1.26 以降のホストが送ります。 省略できます。 |
 
 ## entity_target
 
@@ -565,8 +566,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | モブ。 |
 | `target` | [`handle:entity`](README.md#handles) | はい | 新しいターゲット。ない場合は省略されます。 省略できます。 |
-| `was` | [`handle:entity`](README.md#handles) | いいえ | 今のターゲット。ない場合は省略されます。1.24 以降のホストが送ります。 省略できます。 |
-| `why` | `str` | いいえ | 理由：`closest_player`、`closest_entity`、`target_attacked_entity`、`target_attacked_nearby_entity`、`target_attacked_owner`、`owner_attacked_target`、`defend_village`、`collision`、`reinforcement_target`。あきらめるときは `forgot_target` か `target_died`。1.24 以降のホストが送ります。 省略できます。 |
+| `was` | [`handle:entity`](README.md#handles) | いいえ | 今のターゲット。ない場合は省略されます。1.26 以降のホストが送ります。 省略できます。 |
+| `why` | `str` | いいえ | 理由：`closest_player`、`closest_entity`、`target_attacked_entity`、`target_attacked_nearby_entity`、`target_attacked_owner`、`owner_attacked_target`、`defend_village`、`collision`、`reinforcement_target`。あきらめるときは `forgot_target` か `target_died`。1.26 以降のホストが送ります。 省略できます。 |
 
 ## portal_use
 
@@ -581,11 +582,11 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
 | `from` | [`handle:world`](README.md#handles) | いいえ | エンティティの移動元のワールド。 |
 | `to` | [`handle:world`](README.md#handles) | はい | 移動先のワールド。ネザーポータルの場合と、プレイヤーがエンドポータルを通る場合に変更できます。それ以外では `denied` が返ります。今いるワールドの中で移動させられるのはプレイヤーだけで、ほかのエンティティはその場に残ります。 |
-| `kind` | `str` | いいえ | 種類。`nether`、`end`、`gateway`。1.24 以降のホストが送ります。 省略できます。 |
-| `at` | `vec3` | はい | 出口を探す前の行き先。ネザーポータルの場合と、プレイヤーがエンドポータルを通る場合に変更できます。エンドポータルはちょうどその位置に移動させます。1.24 以降のホストが送ります。 省略できます。 |
-| `search_radius` | `i32` | はい | 行き先でポータルを探す範囲。ブロック単位で最大 256。ネザーポータルの場合のみ、1.24 から。 省略できます。 |
-| `creates` | `bool` | はい | ポータルが見つからないときに作るかどうか。作らなければどこにも行きません。ネザーポータルの場合のみ、1.24 から。 省略できます。 |
-| `creation_radius` | `i32` | はい | ポータルを作る場所を探す範囲。最大 64。ネザーポータルの場合のみ、1.24 から。 省略できます。 |
+| `kind` | `str` | いいえ | 種類。`nether`、`end`、`gateway`。1.26 以降のホストが送ります。 省略できます。 |
+| `at` | `vec3` | はい | 出口を探す前の行き先。ネザーポータルの場合と、プレイヤーがエンドポータルを通る場合に変更できます。エンドポータルはちょうどその位置に移動させます。1.26 以降のホストが送ります。 省略できます。 |
+| `search_radius` | `i32` | はい | 行き先でポータルを探す範囲。ブロック単位で最大 256。ネザーポータルの場合のみ、1.26 から。 省略できます。 |
+| `creates` | `bool` | はい | ポータルが見つからないときに作るかどうか。作らなければどこにも行きません。ネザーポータルの場合のみ、1.26 から。 省略できます。 |
+| `creation_radius` | `i32` | はい | ポータルを作る場所を探す範囲。最大 64。ネザーポータルの場合のみ、1.26 から。 省略できます。 |
 
 ## chunk_load
 
@@ -600,8 +601,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
 | `chunk` | [`handle:chunk`](README.md#handles) | いいえ | チャンク。 |
 | `generated` | `bool` | いいえ | 生成されたばかりかどうか。 |
-| `x` | `i32` | いいえ | チャンク単位の X。1.24 以降のホストが送ります。 省略できます。 |
-| `z` | `i32` | いいえ | チャンク単位の Z。1.24 以降のホストが送ります。 省略できます。 |
+| `x` | `i32` | いいえ | チャンク単位の X。1.26 以降のホストが送ります。 省略できます。 |
+| `z` | `i32` | いいえ | チャンク単位の Z。1.26 以降のホストが送ります。 省略できます。 |
 
 ## chunk_unload
 
@@ -615,8 +616,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
 | `chunk` | [`handle:chunk`](README.md#handles) | いいえ | チャンク。 |
-| `x` | `i32` | いいえ | チャンク単位の X。1.24 以降のホストが送ります。 省略できます。 |
-| `z` | `i32` | いいえ | チャンク単位の Z。1.24 以降のホストが送ります。 省略できます。 |
+| `x` | `i32` | いいえ | チャンク単位の X。1.26 以降のホストが送ります。 省略できます。 |
+| `z` | `i32` | いいえ | チャンク単位の Z。1.26 以降のホストが送ります。 省略できます。 |
 
 ## block_physics
 
@@ -678,9 +679,9 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
 | `raining` | `bool` | はい | 雨が降るかどうか。 |
 | `thundering` | `bool` | はい | 雷が鳴るかどうか。 |
-| `was_raining` | `bool` | いいえ | それまで雨が降っていたかどうか。1.24 以降のホストが送ります。 省略できます。 |
-| `was_thundering` | `bool` | いいえ | それまで雷が鳴っていたかどうか。1.24 以降のホストが送ります。 省略できます。 |
-| `cause` | `i32` | いいえ | 何が変えるか。0 は天候そのもの、1 は眠って過ごした夜、2 はプラグイン、3 はコマンドです。1.24 以降のホストが送ります。 省略できます。 |
+| `was_raining` | `bool` | いいえ | それまで雨が降っていたかどうか。1.26 以降のホストが送ります。 省略できます。 |
+| `was_thundering` | `bool` | いいえ | それまで雷が鳴っていたかどうか。1.26 以降のホストが送ります。 省略できます。 |
+| `cause` | `i32` | いいえ | 何が変えるか。0 は天候そのもの、1 は眠って過ごした夜、2 はプラグイン、3 はコマンドです。1.26 以降のホストが送ります。 省略できます。 |
 
 ## tick_start
 
@@ -705,8 +706,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
 | `tick` | `i64` | いいえ | ゲーム内時間。 |
-| `took` | `i64` | いいえ | このティックに今までかかった時間（ナノ秒）。Calcite 1.24 で追加。 |
-| `left` | `i64` | いいえ | 次のティックが始まる予定までの時間（ナノ秒）。遅れている場合は 0 未満。Calcite 1.24 で追加。 |
+| `took` | `i64` | いいえ | このティックに今までかかった時間（ナノ秒）。Calcite 1.26 で追加。 |
+| `left` | `i64` | いいえ | 次のティックが始まる予定までの時間（ナノ秒）。遅れている場合は 0 未満。Calcite 1.26 で追加。 |
 
 ## datapack_reload
 
@@ -846,9 +847,9 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `command` | `str` | いいえ | プレイヤーが入力した内容。先頭のスラッシュは含みません。 |
 | `suggestions` | `list:str` | はい | 補完候補。どの候補もコマンドの同じ範囲を置き換えます。 |
-| `from` | `i32` | はい | その部分が `command` のどこから始まるか。UTF-16 の単位で数えます。コマンドの範囲内に収められます。Calcite 1.24 で追加。 |
-| `length` | `i32` | はい | その部分の長さ。UTF-16 の単位。Calcite 1.24 で追加。 |
-| `tooltips` | `list:nbt` | はい | ポインターを合わせた候補についてクライアントが表示するもの。候補の `text` とテキストコンポーネントの `tooltip` を持つ compound のリストです。ツールチップのない候補は入りません。Calcite 1.24 で追加。 |
+| `from` | `i32` | はい | その部分が `command` のどこから始まるか。UTF-16 の単位で数えます。コマンドの範囲内に収められます。Calcite 1.26 で追加。 |
+| `length` | `i32` | はい | その部分の長さ。UTF-16 の単位。Calcite 1.26 で追加。 |
+| `tooltips` | `list:nbt` | はい | ポインターを合わせた候補についてクライアントが表示するもの。候補の `text` とテキストコンポーネントの `tooltip` を持つ compound のリストです。ツールチップのない候補は入りません。Calcite 1.26 で追加。 |
 
 ## virtual_interact
 
@@ -869,7 +870,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 ## player_death
 
-プレイヤーが死亡しようとしています。誰かに知らされる前、何かがドロップする前です。キャンセルすると `revive` の体力で生き残り、死亡に伴うことは何も起こりません（Calcite 1.24 で追加）。`keepInventory` が有効（またはスペクテイター）のときは `drops` は空、`xp` は 0 です。消滅の呪いのアイテムと別のルートテーブルは `drops` に含まれません。
+プレイヤーが死亡しようとしています。誰かに知らされる前、何かがドロップする前です。キャンセルすると `revive` の体力で生き残り、死亡に伴うことは何も起こりません（Calcite 1.26 で追加）。`keepInventory` が有効（またはスペクテイター）のときは `drops` は空、`xp` は 0 です。消滅の呪いのアイテムと別のルートテーブルは `drops` に含まれません。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
@@ -886,20 +887,20 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `direct` | `bool` | いいえ | 原因となったエンティティと直接ダメージを与えたエンティティが両方とも判明している場合、両者が同じかどうか。 省略できます。 |
 | `killer` | [`handle:player`](README.md#handles) | いいえ | 討伐者として記録された接続中のプレイヤー（存在する場合）。 省略できます。 |
 | `weapon` | `item` | いいえ | 死亡時に討伐者が持っていた武器のスナップショット。 省略できます。 |
-| `message` | `text` | はい | 全員に知らされ、死亡画面に表示される内容。省略すると誰にも知らされず、画面に理由が出ません。Calcite 1.24 で追加。 省略できます。 |
-| `screen_message` | `text` | はい | `message` の代わりに死亡画面に表示される内容。Calcite 1.24 で追加。 省略できます。 |
-| `show_messages` | `bool` | はい | `message` を表示するかどうか。ハンドラーが変えなければ `showDeathMessages` に従います。Calcite 1.24 で追加。 省略できます。 |
-| `keep_inventory` | `bool` | はい | 持ち物を保持するかどうか。ハンドラーが変えなければ `keepInventory` に従います。`drops` はどちらの場合もドロップします。Calcite 1.24 で追加。 省略できます。 |
-| `keep_level` | `bool` | はい | 経験値を保持するかどうか。ハンドラーが変えなければ `keepInventory` に従います。`xp` はどちらの場合もドロップします。Calcite 1.24 で追加。 省略できます。 |
-| `keep_items` | `list:item` | はい | ほかを失うときに手元に残るアイテム。`drops` から取り除かないと二重になります。Calcite 1.24 で追加。 省略できます。 |
-| `respawn_xp` | `i32` | はい | リスポーン時に得る経験値ポイント。`keep_level` が有効なら使われません。Calcite 1.24 で追加。 省略できます。 |
-| `respawn_level` | `i32` | はい | `respawn_xp` を加える前の、リスポーン時のレベル。`keep_level` が有効なら使われません。Calcite 1.24 で追加。 省略できます。 |
-| `respawn_total_xp` | `i32` | はい | `respawn_xp` を加える前の、リスポーン時の合計経験値。`keep_level` が有効なら使われません。Calcite 1.24 で追加。 省略できます。 |
-| `revive` | `f32` | はい | 死亡がキャンセルされたときに残る体力。0 より大きく、最大体力以下です。省略すると最大体力になります。Calcite 1.24 で追加。 省略できます。 |
-| `sound` | `str` | はい | 死亡時にほかのプレイヤーに聞こえる音の ID。`minecraft:entity.player.death` など。省略すると何も聞こえません。Calcite 1.24 で追加。 省略できます。 |
-| `sound_category` | `str` | はい | その音の種類。`/playsound` で使う名前で、`player` など。Calcite 1.24 で追加。 省略できます。 |
-| `sound_volume` | `f32` | はい | 音量。通常は 1。Calcite 1.24 で追加。 省略できます。 |
-| `sound_pitch` | `f32` | はい | 音の高さ。通常は 1。Calcite 1.24 で追加。 省略できます。 |
+| `message` | `text` | はい | 全員に知らされ、死亡画面に表示される内容。省略すると誰にも知らされず、画面に理由が出ません。Calcite 1.26 で追加。 省略できます。 |
+| `screen_message` | `text` | はい | `message` の代わりに死亡画面に表示される内容。Calcite 1.26 で追加。 省略できます。 |
+| `show_messages` | `bool` | はい | `message` を表示するかどうか。ハンドラーが変えなければ `showDeathMessages` に従います。Calcite 1.26 で追加。 省略できます。 |
+| `keep_inventory` | `bool` | はい | 持ち物を保持するかどうか。ハンドラーが変えなければ `keepInventory` に従います。`drops` はどちらの場合もドロップします。Calcite 1.26 で追加。 省略できます。 |
+| `keep_level` | `bool` | はい | 経験値を保持するかどうか。ハンドラーが変えなければ `keepInventory` に従います。`xp` はどちらの場合もドロップします。Calcite 1.26 で追加。 省略できます。 |
+| `keep_items` | `list:item` | はい | ほかを失うときに手元に残るアイテム。`drops` から取り除かないと二重になります。Calcite 1.26 で追加。 省略できます。 |
+| `respawn_xp` | `i32` | はい | リスポーン時に得る経験値ポイント。`keep_level` が有効なら使われません。Calcite 1.26 で追加。 省略できます。 |
+| `respawn_level` | `i32` | はい | `respawn_xp` を加える前の、リスポーン時のレベル。`keep_level` が有効なら使われません。Calcite 1.26 で追加。 省略できます。 |
+| `respawn_total_xp` | `i32` | はい | `respawn_xp` を加える前の、リスポーン時の合計経験値。`keep_level` が有効なら使われません。Calcite 1.26 で追加。 省略できます。 |
+| `revive` | `f32` | はい | 死亡がキャンセルされたときに残る体力。0 より大きく、最大体力以下です。省略すると最大体力になります。Calcite 1.26 で追加。 省略できます。 |
+| `sound` | `str` | はい | 死亡時にほかのプレイヤーに聞こえる音の ID。`minecraft:entity.player.death` など。省略すると何も聞こえません。Calcite 1.26 で追加。 省略できます。 |
+| `sound_category` | `str` | はい | その音の種類。`/playsound` で使う名前で、`player` など。Calcite 1.26 で追加。 省略できます。 |
+| `sound_volume` | `f32` | はい | 音量。通常は 1。Calcite 1.26 で追加。 省略できます。 |
+| `sound_pitch` | `f32` | はい | 音の高さ。通常は 1。Calcite 1.26 で追加。 省略できます。 |
 
 ## player_swing
 
@@ -915,9 +916,9 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `hand` | [`enum:Hand`](types.md#hand) | いいえ | メインハンド。 |
 | `item` | `item` | いいえ | メインハンドのスタック。空なら省略する。 省略できます。 |
 | `sneaking` | `bool` | いいえ | サーバーから見てスニーク中かどうか。 |
-| `block` | `block_pos` | いいえ | 届く範囲にあり、手前にエンティティがない場合の、見ているブロック。1.24 から。 省略できます。 |
-| `face` | [`enum:Face`](types.md#face) | いいえ | 見ているブロックの面。1.24 から。 省略できます。 |
-| `entity` | [`handle:entity`](README.md#handles) | いいえ | 手の届く範囲にあり、手前にブロックがない場合の、見ているエンティティ。1.24 から。 省略できます。 |
+| `block` | `block_pos` | いいえ | 届く範囲にあり、手前にエンティティがない場合の、見ているブロック。1.26 から。 省略できます。 |
+| `face` | [`enum:Face`](types.md#face) | いいえ | 見ているブロックの面。1.26 から。 省略できます。 |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | 手の届く範囲にあり、手前にブロックがない場合の、見ているエンティティ。1.26 から。 省略できます。 |
 
 ## player_slot_change
 
@@ -1041,7 +1042,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `button` | `i32` | いいえ | マウスボタンまたはホットバーのキー。 省略できます。 |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | いいえ | クリックによる操作。 省略できます。 |
 | `carried` | `item` | いいえ | カーソル上のスタック。空なら省略される。 省略できます。 |
-| `inventory` | [`handle:inventory`](README.md#handles) | いいえ | メニューのスロット順に並んだ読み取り専用のスナップショットです。このコールバックの間だけ有効です。 省略できます。 |
+| `inventory` | [`handle:inventory`](README.md#handles) | いいえ | メニューのスロット順に並んだ読み取り専用のスナップショットです。このコールバックの間だけ有効です。`click` ではメニューのスロットに続けてプレイヤーのスロットが入ります。`closed` ではメニュー自身のスロットだけで、プレイヤーがアイテムを動かせるメニューだった場合に限ります。 省略できます。 |
 
 ## block_break_check
 
@@ -1148,9 +1149,9 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `sneaking` | `bool` | いいえ | サーバーから見てスニーク中かどうか。 |
 | `handled` | `bool` | はい | 通常の使用を置き換えるには true にします。サーバーはアイテムを消費せず、指定されたクールダウンだけを適用します。 |
 | `cooldown_ticks` | `i32` | はい | 1～72000 なら、使用を置き換えるかどうかにかかわらず、アイテムの通常のグループでそのティック数のクールダウンが始まります。使用と同時に始まり、アイテム自身のクールダウンの代わりになります。0 なら何も始まらず、通常の使用ではアイテム自身のクールダウンのままです。 |
-| `block` | `block_pos` | いいえ | 手の届く範囲で見ているブロック。手前のエンティティは無視します。1.24 から。 省略できます。 |
-| `face` | [`enum:Face`](types.md#face) | いいえ | 見ているブロックの面。1.24 から。 省略できます。 |
-| `at` | `vec3` | いいえ | 見ているブロック上の位置。ワールドの座標です。1.24 から。 省略できます。 |
+| `block` | `block_pos` | いいえ | 手の届く範囲で見ているブロック。手前のエンティティは無視します。1.26 から。 省略できます。 |
+| `face` | [`enum:Face`](types.md#face) | いいえ | 見ているブロックの面。1.26 から。 省略できます。 |
+| `at` | `vec3` | いいえ | 見ているブロック上の位置。ワールドの座標です。1.26 から。 省略できます。 |
 
 ## player_crafted
 
@@ -1289,7 +1290,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。プレイヤーの場合もあります。 |
-| `aimed` | `bool` | いいえ | 攻撃そのものかどうか。範囲攻撃がほかのエンティティにも届いた場合は false です。槍の突きは、当たったエンティティごとに、傷つける直前に true で届きます。Calcite 1.24 で追加。 省略できます。 |
+| `aimed` | `bool` | いいえ | 攻撃そのものかどうか。範囲攻撃がほかのエンティティにも届いた場合は false です。槍の突きは、当たったエンティティごとに、傷つける直前に true で届きます。Calcite 1.26 で追加。 省略できます。 |
 
 ## player_boxes_changed
 
@@ -1370,7 +1371,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 82 | 1.24 | region | はい | `core` |
+| 82 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1392,7 +1393,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 83 | 1.24 | region | はい | `core` |
+| 83 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1408,7 +1409,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 84 | 1.24 | region | はい | `core` |
+| 84 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1426,7 +1427,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 85 | 1.24 | region | はい | `core` |
+| 85 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1440,7 +1441,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 86 | 1.24 | region | はい | `core` |
+| 86 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1455,7 +1456,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 87 | 1.24 | region | はい | `core` |
+| 87 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1471,7 +1472,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 88 | 1.24 | region | はい | `core` |
+| 88 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1488,7 +1489,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 89 | 1.24 | region | はい | `core` |
+| 89 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1504,7 +1505,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 90 | 1.24 | region | はい | `core` |
+| 90 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1523,7 +1524,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 91 | 1.24 | region | いいえ | `core` |
+| 91 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1537,7 +1538,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 92 | 1.24 | region | はい | `core` |
+| 92 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1552,7 +1553,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 93 | 1.24 | region | はい | `core` |
+| 93 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1567,7 +1568,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 94 | 1.24 | region | はい | `core` |
+| 94 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1585,7 +1586,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 95 | 1.24 | region | はい | `core` |
+| 95 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1603,7 +1604,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 96 | 1.24 | region | はい | `core` |
+| 96 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1617,7 +1618,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 97 | 1.24 | region | はい | `core` |
+| 97 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1633,7 +1634,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 98 | 1.24 | region | はい | `core` |
+| 98 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1646,7 +1647,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 99 | 1.24 | region | はい | `core` |
+| 99 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1659,7 +1660,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 100 | 1.24 | region | はい | `core` |
+| 100 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1678,7 +1679,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 101 | 1.24 | region | いいえ | `core` |
+| 101 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1692,7 +1693,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 102 | 1.24 | region | いいえ | `core` |
+| 102 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1706,7 +1707,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 103 | 1.24 | region, global | いいえ | `core` |
+| 103 | 1.26 | region, global | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1725,7 +1726,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 104 | 1.24 | region | いいえ | `core` |
+| 104 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1739,7 +1740,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 105 | 1.24 | region | いいえ | `core` |
+| 105 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1753,7 +1754,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 106 | 1.24 | region | はい | `core` |
+| 106 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1773,7 +1774,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 107 | 1.24 | region | はい | `core` |
+| 107 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1789,7 +1790,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 108 | 1.24 | region | いいえ | `core` |
+| 108 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1803,7 +1804,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 109 | 1.24 | region | いいえ | `core` |
+| 109 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1818,7 +1819,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 110 | 1.24 | region | はい | `core` |
+| 110 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1831,7 +1832,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 112 | 1.24 | global | いいえ | `core` |
+| 112 | 1.26 | global | いいえ | `core` |
 
 ## item_despawn
 
@@ -1839,7 +1840,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 113 | 1.24 | region | はい | `core` |
+| 113 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1852,7 +1853,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 114 | 1.24 | region | はい | `core` |
+| 114 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1877,7 +1878,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 115 | 1.24 | region | はい | `core` |
+| 115 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1893,7 +1894,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 116 | 1.24 | region | いいえ | `core` |
+| 116 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1907,7 +1908,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 117 | 1.24 | region | はい | `core` |
+| 117 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1921,7 +1922,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 118 | 1.24 | region | はい | `core` |
+| 118 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1938,7 +1939,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 119 | 1.24 | region | いいえ | `core` |
+| 119 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1957,7 +1958,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 120 | 1.24 | region | はい | `core` |
+| 120 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1974,7 +1975,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 121 | 1.24 | region | はい | `core` |
+| 121 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -1988,7 +1989,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 122 | 1.24 | region | いいえ | `core` |
+| 122 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2000,7 +2001,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 123 | 1.24 | region | はい | `core` |
+| 123 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2014,7 +2015,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 124 | 1.24 | region | はい | `core` |
+| 124 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2030,7 +2031,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 125 | 1.24 | region | いいえ | `core` |
+| 125 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2044,7 +2045,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 126 | 1.24 | region | はい | `core` |
+| 126 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2061,7 +2062,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 127 | 1.24 | region | いいえ | `core` |
+| 127 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2077,7 +2078,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 128 | 1.24 | region | はい | `core` |
+| 128 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2093,7 +2094,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 129 | 1.24 | region | はい | `core` |
+| 129 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2109,7 +2110,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 130 | 1.24 | region | はい | `core` |
+| 130 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2125,7 +2126,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 131 | 1.24 | region | いいえ | `core` |
+| 131 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2141,7 +2142,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 132 | 1.24 | region | はい | `core` |
+| 132 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2157,7 +2158,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 133 | 1.24 | region | いいえ | `core` |
+| 133 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2175,7 +2176,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 134 | 1.24 | region | はい | `core` |
+| 134 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2191,7 +2192,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 135 | 1.24 | region | はい | `core` |
+| 135 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2207,7 +2208,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 136 | 1.24 | region | はい | `core` |
+| 136 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2226,7 +2227,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 137 | 1.24 | region | はい | `core` |
+| 137 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2240,7 +2241,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 140 | 1.24 | region | いいえ | `core` |
+| 140 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2253,7 +2254,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 141 | 1.24 | region | はい | `core` |
+| 141 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2266,7 +2267,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 142 | 1.24 | region | いいえ | `core` |
+| 142 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2284,7 +2285,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 143 | 1.24 | region | はい | `core` |
+| 143 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2297,7 +2298,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 144 | 1.24 | region | はい | `core` |
+| 144 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2310,7 +2311,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 145 | 1.24 | region | はい | `core` |
+| 145 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2326,7 +2327,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 146 | 1.24 | region | はい | `core` |
+| 146 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2341,7 +2342,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 147 | 1.24 | region | はい | `core` |
+| 147 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2355,7 +2356,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 148 | 1.24 | region | はい | `core` |
+| 148 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2369,7 +2370,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 149 | 1.24 | region | はい | `core` |
+| 149 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2382,7 +2383,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 150 | 1.24 | region | はい | `core` |
+| 150 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2401,7 +2402,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 151 | 1.24 | region | はい | `core` |
+| 151 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2419,7 +2420,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 152 | 1.24 | region | はい | `core` |
+| 152 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2438,7 +2439,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 153 | 1.24 | region | はい | `core` |
+| 153 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2457,7 +2458,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 154 | 1.24 | region | はい | `core` |
+| 154 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2476,7 +2477,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 155 | 1.24 | region | はい | `core` |
+| 155 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2495,7 +2496,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 156 | 1.24 | region | はい | `core` |
+| 156 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2513,7 +2514,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 157 | 1.24 | region | はい | `core` |
+| 157 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2531,7 +2532,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 158 | 1.24 | region | はい | `core` |
+| 158 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2552,7 +2553,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 159 | 1.24 | region | はい | `core` |
+| 159 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2568,7 +2569,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 160 | 1.24 | region | はい | `core` |
+| 160 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2585,7 +2586,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 161 | 1.24 | region | はい | `core` |
+| 161 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2601,7 +2602,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 162 | 1.24 | region | はい | `core` |
+| 162 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2619,7 +2620,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 163 | 1.24 | region | はい | `core` |
+| 163 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2636,7 +2637,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 164 | 1.24 | region | いいえ | `core` |
+| 164 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2651,7 +2652,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 165 | 1.24 | region | はい | `core` |
+| 165 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2668,7 +2669,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 166 | 1.24 | global | はい | `core` |
+| 166 | 1.26 | global | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2685,7 +2686,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 167 | 1.24 | global | はい | `core` |
+| 167 | 1.26 | global | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2701,7 +2702,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 168 | 1.24 | global | いいえ | `core` |
+| 168 | 1.26 | global | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2717,7 +2718,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 169 | 1.24 | region | はい | `core` |
+| 169 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2735,7 +2736,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 170 | 1.24 | global | いいえ | `core` |
+| 170 | 1.26 | global | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2749,7 +2750,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 171 | 1.24 | global | いいえ | `core` |
+| 171 | 1.26 | global | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2763,7 +2764,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 172 | 1.24 | global | いいえ | `core` |
+| 172 | 1.26 | global | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2775,7 +2776,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 173 | 1.24 | global | いいえ | `core` |
+| 173 | 1.26 | global | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2787,7 +2788,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 174 | 1.24 | global | いいえ | `core` |
+| 174 | 1.26 | global | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2802,7 +2803,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 175 | 1.24 | region | はい | `core` |
+| 175 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2822,7 +2823,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 176 | 1.24 | region | はい | `core` |
+| 176 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2837,7 +2838,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 177 | 1.24 | region | はい | `core` |
+| 177 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2859,7 +2860,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 178 | 1.24 | region | はい | `core` |
+| 178 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2878,7 +2879,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 179 | 1.24 | region | はい | `core` |
+| 179 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2898,7 +2899,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 180 | 1.24 | region | はい | `core` |
+| 180 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2912,7 +2913,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 181 | 1.24 | region | はい | `core` |
+| 181 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2928,7 +2929,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 182 | 1.24 | region | はい | `core` |
+| 182 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2944,7 +2945,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 183 | 1.24 | region | はい | `core` |
+| 183 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2962,7 +2963,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 184 | 1.24 | region | はい | `core` |
+| 184 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2980,7 +2981,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 185 | 1.24 | region | いいえ | `core` |
+| 185 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -2997,7 +2998,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 186 | 1.24 | region | はい | `core` |
+| 186 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3012,7 +3013,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 187 | 1.24 | region | はい | `core` |
+| 187 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3024,7 +3025,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 188 | 1.24 | region | はい | `core` |
+| 188 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3039,7 +3040,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 189 | 1.24 | region | いいえ | `core` |
+| 189 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3060,7 +3061,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 190 | 1.24 | region | はい | `core` |
+| 190 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3074,7 +3075,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 191 | 1.24 | region | はい | `core` |
+| 191 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3088,7 +3089,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 192 | 1.24 | region | いいえ | `core` |
+| 192 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3102,7 +3103,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 193 | 1.24 | region | はい | `core` |
+| 193 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3117,7 +3118,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 194 | 1.24 | region | はい | `core` |
+| 194 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3132,7 +3133,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 195 | 1.24 | region | はい | `core` |
+| 195 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3148,7 +3149,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 196 | 1.24 | region | はい | `core` |
+| 196 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3162,7 +3163,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 197 | 1.24 | region | いいえ | `core` |
+| 197 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3179,7 +3180,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 200 | 1.24 | region | いいえ | `core` |
+| 200 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3193,7 +3194,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 215 | 1.24 | region | いいえ | `core` |
+| 215 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3207,7 +3208,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 220 | 1.24 | region | はい | `core` |
+| 220 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3227,7 +3228,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 221 | 1.24 | region | はい | `core` |
+| 221 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3244,7 +3245,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 222 | 1.24 | region | はい | `core` |
+| 222 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3260,7 +3261,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 223 | 1.24 | region | はい | `core` |
+| 223 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3275,7 +3276,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 224 | 1.24 | region | はい | `core` |
+| 224 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3291,7 +3292,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 225 | 1.24 | region | はい | `core` |
+| 225 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3311,7 +3312,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 226 | 1.24 | region | はい | `core` |
+| 226 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3328,7 +3329,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 227 | 1.24 | region | はい | `core` |
+| 227 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3347,7 +3348,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 228 | 1.24 | region | いいえ | `core` |
+| 228 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3360,7 +3361,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 229 | 1.24 | region | はい | `core` |
+| 229 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3375,7 +3376,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 230 | 1.24 | region | いいえ | `core` |
+| 230 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3389,7 +3390,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 231 | 1.24 | region | いいえ | `core` |
+| 231 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3402,7 +3403,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 232 | 1.24 | region | いいえ | `core` |
+| 232 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3418,7 +3419,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 233 | 1.24 | region | いいえ | `core` |
+| 233 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3432,7 +3433,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 234 | 1.24 | region | はい | `core` |
+| 234 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3449,7 +3450,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 235 | 1.24 | region | はい | `core` |
+| 235 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3463,7 +3464,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 236 | 1.24 | region | はい | `core` |
+| 236 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3480,7 +3481,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 237 | 1.24 | region | はい | `core` |
+| 237 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3498,7 +3499,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 238 | 1.24 | region | はい | `core` |
+| 238 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3507,13 +3508,25 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 | `state` | `u32` | いいえ | 落ちる実行時ブロック状態ID。 |
 | `left` | `u32` | いいえ | 後に残る実行時ブロック状態ID。空気か水です。 |
 
+## player_respawned
+
+プレイヤーがリスポーンし、行き先にいます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 239 | 1.26 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+
 ## player_join_place
 
 参加中のプレイヤーがゲームに入る場所です。そこのチャンクが読み込まれる前に発生します。まだオンラインではありませんが、ハンドルから名前と UUID を取得できます。ホットリスタートで引き継がれたプレイヤーでは発生しません。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 240 | 1.24 | global | いいえ | `core` |
+| 240 | 1.26 | global | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3531,7 +3544,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 241 | 1.24 | net | はい | `core` |
+| 241 | 1.26 | net | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3550,7 +3563,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 242 | 1.24 | region | はい | `core` |
+| 242 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3566,7 +3579,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 243 | 1.24 | net | はい | `core` |
+| 243 | 1.26 | net | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3583,7 +3596,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 244 | 1.24 | global | はい | `core` |
+| 244 | 1.26 | global | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3599,7 +3612,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 247 | 1.24 | region | はい | `core` |
+| 247 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3612,7 +3625,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 280 | 1.24 | region | はい | `core` |
+| 280 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3628,7 +3641,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 281 | 1.24 | global | はい | `core` |
+| 281 | 1.26 | global | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3644,7 +3657,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 282 | 1.24 | global | いいえ | `core` |
+| 282 | 1.26 | global | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3659,7 +3672,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 283 | 1.24 | region | はい | `core` |
+| 283 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3675,7 +3688,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 284 | 1.24 | global | はい | `core` |
+| 284 | 1.26 | global | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3694,7 +3707,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 285 | 1.24 | global | はい | `core` |
+| 285 | 1.26 | global | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3712,7 +3725,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 286 | 1.24 | region | はい | `core` |
+| 286 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3728,7 +3741,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 287 | 1.24 | region | はい | `core` |
+| 287 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3744,7 +3757,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 288 | 1.24 | region | はい | `core` |
+| 288 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3760,7 +3773,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 289 | 1.24 | region | はい | `core` |
+| 289 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3778,7 +3791,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 290 | 1.24 | region | はい | `core` |
+| 290 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3794,7 +3807,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 291 | 1.24 | region | いいえ | `core` |
+| 291 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3810,7 +3823,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 292 | 1.24 | region | いいえ | `core` |
+| 292 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3828,7 +3841,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 293 | 1.24 | region | はい | `core` |
+| 293 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3843,7 +3856,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 294 | 1.24 | region | いいえ | `core` |
+| 294 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3859,7 +3872,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 296 | 1.24 | region | はい | `core` |
+| 296 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3876,7 +3889,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 297 | 1.24 | region | いいえ | `core` |
+| 297 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3892,7 +3905,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 298 | 1.24 | region | いいえ | `core` |
+| 298 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3908,7 +3921,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 299 | 1.24 | global | いいえ | `core` |
+| 299 | 1.26 | global | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3924,7 +3937,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 300 | 1.24 | region | いいえ | `core` |
+| 300 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3941,7 +3954,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 310 | 1.24 | region | いいえ | `core` |
+| 310 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3955,7 +3968,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 311 | 1.24 | global | いいえ | `core` |
+| 311 | 1.26 | global | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3967,7 +3980,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 312 | 1.24 | global | はい | `core` |
+| 312 | 1.26 | global | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -3981,7 +3994,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 313 | 1.24 | global | いいえ | `core` |
+| 313 | 1.26 | global | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -4004,7 +4017,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 314 | 1.24 | net | いいえ | `core` |
+| 314 | 1.26 | net | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -4018,7 +4031,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 315 | 1.24 | net | いいえ | `core` |
+| 315 | 1.26 | net | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -4033,7 +4046,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 316 | 1.24 | net | いいえ | `core` |
+| 316 | 1.26 | net | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -4048,7 +4061,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 317 | 1.24 | net | いいえ | `core` |
+| 317 | 1.26 | net | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -4062,7 +4075,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 318 | 1.24 | region | いいえ | `core` |
+| 318 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -4075,7 +4088,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 320 | 1.24 | region | いいえ | `core` |
+| 320 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -4092,7 +4105,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 321 | 1.24 | region | いいえ | `core` |
+| 321 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -4107,7 +4120,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 322 | 1.24 | region | いいえ | `core` |
+| 322 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -4124,7 +4137,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 323 | 1.24 | region | いいえ | `core` |
+| 323 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -4140,7 +4153,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 324 | 1.24 | region | はい | `core` |
+| 324 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -4155,7 +4168,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 325 | 1.24 | region | はい | `core` |
+| 325 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -4169,7 +4182,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 326 | 1.24 | region | はい | `core` |
+| 326 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -4183,7 +4196,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 327 | 1.24 | region | はい | `core` |
+| 327 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -4200,7 +4213,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 328 | 1.24 | region | はい | `core` |
+| 328 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -4214,7 +4227,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 329 | 1.24 | region | いいえ | `core` |
+| 329 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -4228,7 +4241,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 330 | 1.24 | region | はい | `core` |
+| 330 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -4246,7 +4259,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 331 | 1.24 | region | はい | `core` |
+| 331 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -4261,7 +4274,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 332 | 1.24 | region | はい | `core` |
+| 332 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -4276,7 +4289,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 333 | 1.24 | region | いいえ | `core` |
+| 333 | 1.26 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -4291,7 +4304,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 334 | 1.24 | region | はい | `core` |
+| 334 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
@@ -4307,7 +4320,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 335 | 1.24 | region | はい | `core` |
+| 335 | 1.26 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |

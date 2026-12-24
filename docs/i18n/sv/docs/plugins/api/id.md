@@ -107,7 +107,7 @@ ID:na i ett register, även de från datapaket och plugins, eller ID:na för des
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 524 | 1.24 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+| 524 | 1.26 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
@@ -126,7 +126,7 @@ Posterna i en tagg, så som datapaketen definierar den nu. `not_found` om regist
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 539 | 1.24 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+| 539 | 1.26 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
@@ -145,7 +145,7 @@ En post i ett register som datapaket definierar, till exempel en förtrollning, 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 549 | 1.24 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+| 549 | 1.26 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -164,7 +164,7 @@ Alla block med sina tillstånd och egenskaper, att läsa en gång: med dem kan e
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 580 | 1.24 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+| 580 | 1.26 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -178,10 +178,10 @@ Hur varje blocktillstånd är, var det än står, att läsa en gång.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 581 | 1.24 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+| 581 | 1.26 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-Resultat: `bytes`. En NBT-samling. Per tillstånd: bytelistorna `light`, `map_color` och `sound`, en plats i `sounds`, heltalslistan `shape`, en plats i `shapes`, och heltalslistan `flags`. Per block: `hardness`, `resistance`, `push_reaction` (0 vanligt, 1 förstörs, 2 blockerar, 3 ignoreras, 4 kan bara knuffas), `redstone` (1 ger signal, 2 läses av komparatorer, 3 båda) och `item`. En form är en lista med det lägsta och högsta hörnet för varje låda, sex tal per låda. Flaggorna är 1 fast, 2 kan ersättas, 4 inget att kollidera med, 8 en hel kub att kollidera med, 16 vätska, 32 lava sätter eld på det, 64 leder redstone, 128 slumpmässiga uppdateringar, 256 kan dölja sidor intill sig, 512 har en vätska, 1024 har en blockentitet, 2048 släpper inget utan rätt verktyg, 4096 säger självt om det kväver, och 8192 att det gör det. Från bit 14, sex bitar var: sidorna, ner, upp, norr, söder, väster och öster, som håller uppe något helt, något på mitten, och något styvt.
+Resultat: `bytes`. En NBT-samling. Per tillstånd: bytelistorna `light`, `map_color` och `sound`, en plats i `sounds`, heltalslistan `shape`, en plats i `shapes`, och heltalslistan `flags`. Per block: `hardness`, `resistance`, `push_reaction` (0 vanligt, 1 förstörs, 2 blockerar, 3 ignoreras, 4 kan bara knuffas), `redstone` (1 ger signal, 2 läses av komparatorer, 3 båda), `reacts` (1 gör något när ett block intill ändras, 2 när det placeras, 3 båda) och `item`. En form är en lista med det lägsta och högsta hörnet för varje låda, sex tal per låda. Flaggorna är 1 fast, 2 kan ersättas, 4 inget att kollidera med, 8 en hel kub att kollidera med, 16 vätska, 32 lava sätter eld på det, 64 leder redstone, 128 slumpmässiga uppdateringar, 256 kan dölja sidor intill sig, 512 har en vätska, 1024 har en blockentitet, 2048 släpper inget utan rätt verktyg, 4096 säger självt om det kväver, och 8192 att det gör det. Från bit 14, sex bitar var: sidorna, ner, upp, norr, söder, väster och öster, som håller uppe något helt, något på mitten, och något styvt.

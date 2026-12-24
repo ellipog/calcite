@@ -44,6 +44,9 @@ pub struct StorageFactory {
     pub account: StageAccount
     /// `Settings.time_zone`.
     pub time_zone: String
+    /// How many nanoseconds a call may take on the clock, unless four times its budget is more, while
+    /// the plugin has had no fault within its fault window.
+    pub clock_ns: u64 = CALL_CLOCK_NS
     /// Whether its stores are opened to recover from a crash, `StorageFiles.recovering`.
     pub recovering: bool = false
     /// For tests, the faults of its stores' disk, `StorageFiles.faults`.
@@ -65,6 +68,12 @@ impl StorageFactory {
         return factory
     }
 }
+
+// How long a storage call may take on the clock in play. A sync waits for the disk, which is no fault of
+// the plugin, but the tick thread waits for it at `save-all flush`. After a fault the plugin's calls have
+// only four times their budget, till its fault window is over. So a provider that hangs each time doesn't
+// hold that up until the hang restart comes: one call this long, then a few short ones (CAL-3188).
+const CALL_CLOCK_NS: u64 = 10000000000
 
 // How many milliseconds of CPU time a storage call may take in a crash recovery, unless its budget
 // is more, and so four times that on the clock: nobody is playing, and one that runs out stops the
@@ -215,10 +224,12 @@ impl ProviderInstance {
 
     fn call(mut self, request: StorageRequest) -> StorageReply ! String {
         var live = self.take() else fail "the storage instance is not live"
-        if self.factory.account.disabled() {
+        let (disabled, faulted) = self.factory.account.standing()
+        if disabled {
             self.end(mut live.host)
             fail "the storage plugin is disabled"
         }
+        live.guard.least_wall_ns = if faulted { 0 } else { self.factory.clock_ns }
         // What a failed sync or close may have lost is written again before anything reads it, and
         // outside the call that failed, whose time it isn't.
         if let why = live.host.mend_storage() {

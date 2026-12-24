@@ -5,7 +5,10 @@
 /// that returns `STATUS_UNSUPPORTED` (D35). A Calx plugin's optional `calx_panic`, `calx_write` and
 /// `calx_random` hooks are linked too, so a panic's message reaches the fault alert.
 ///
-/// - `WasmRuntime` holds the engine and a thread that advances its epoch each millisecond.
+/// - `WasmRuntime` holds two engines, one that counts fuel and one that doesn't, and a thread that
+///   advances their epochs each millisecond. Counting takes from a third to half of a plugin's
+///   time, so one that may hold the tick, which its time stops long before its fuel would, runs
+///   without it, unless a log is to replay its calls (D2992).
 /// - `WasmPlugin` is one compiled plugin, from a standalone `.wasm` file or a `.calcite` bundle's
 ///   `plugin.wasm` bytes, with one dedicated `Store` for its global instance and per-worker pools of
 ///   `Store` + `Instance` for region and worldgen dispatches, one per worker so no two threads share
@@ -13,8 +16,9 @@
 /// - `WasmStores` is the pool a plugin's terrain stages on the chunk workers take a store from and
 ///   give it back to (CAL-1736). It holds the module and linker as long as the plugin does, so the
 ///   last of the two dropped, on whichever thread, deletes them.
-/// - `WasmInstance` is one `Store` + `Instance`. Each call gets fuel and an epoch deadline for its
-///   budget (10 ms for a tick handler and 500 ms for a worldgen stage by default), the store's linear
+/// - `WasmInstance` is one `Store` + `Instance`. Each call gets an epoch deadline for its budget
+///   (10 ms for a tick handler and 500 ms for a worldgen stage by default), and fuel for it where
+///   its engine counts it, the store's linear
 ///   memory is capped (64 MiB by default), and the plugin's granted capabilities are checked again
 ///   here before `dispatch`, whatever the host's invocation says. A trap, a panic, running out of
 ///   fuel or time, or a panic in the host's own code ends the call with a `PluginFault`, leaves the
@@ -82,9 +86,8 @@ pub struct WasmLimits {
     pub tick_ms: u32 = 10
     /// A worldgen chunk stage's budget, in milliseconds.
     pub worldgen_ms: u32 = 500
-    /// `calcite_v1_on_load`'s budget, in milliseconds: `LOAD_BUDGET_MS`, as a native plugin's. The
-    /// loader gives `on_unload`, `on_reload` and `post_listen` the same through `tick_ms`, which it
-    /// sets for each call (CAL-2153).
+    /// `calcite_v1_on_load`'s budget, in milliseconds, which the loader sets for the call, as a native
+    /// plugin's. It gives `on_unload`, `on_reload` and `post_listen` theirs through `tick_ms` (CAL-2153).
     pub load_ms: u32 = 5000
     /// The budget for making an instance and reading the module's ABI version, in milliseconds.
     /// Worker instances are made during a tick, so this keeps the 500 ms it always had rather than
@@ -94,6 +97,9 @@ pub struct WasmLimits {
     /// instructions, so a runaway loop stops at the same instruction on every machine; the epoch
     /// deadline stops a call that's slow for any other reason.
     pub fuel_per_ms: u64 = 2000000
+    /// Whether its calls count fuel. Without it the epoch deadline alone stops them, `untimed` and
+    /// `fuel` say nothing, and nothing knows how far a call it stopped had come (D2992).
+    pub counts_fuel: bool = true
     /// The most linear memory each store (the global store and each worker store) may have, in
     /// bytes: `plugin-heap-mb`'s default, as a server gives.
     pub memory_bytes: u64 = 268435456
@@ -120,6 +126,10 @@ pub struct WasmLimits {
     /// the epoch clock is counted from, 0 to read the clock as it starts, and `u64.MAX` to count
     /// its wall time alone, as every call does on the wall clock, a store's start too (CAL-1967).
     pub cpu_floor: u64 = 0
+    /// The next call: when it began on `plugin.thread_clock`, as its guard read it, 0 to read the clock as it
+    /// starts. With a reading of its own the store would give the call the time the machine held its thread
+    /// back for between the two (CAL-3233).
+    pub began_ns: u64 = 0
     /// A service's call: the wall time past which the epoch stops it whatever its CPU time, 0 for
     /// its cap's or its budget's backstop (CAL-1967).
     pub backstop_ns: u64 = 0
@@ -635,7 +645,8 @@ unsafe fn run_import_callback(env: *u8, caller: *u8, raw: *u8) -> *u8 {
     // what its caller has left, which for this caller is the store's fuel, not the runtime's
     // (CAL-1760, CAL-2085, CAL-1800).
     let routes = e.id == FN_SERVICE_CALL or e.id == FN_EVENT_FIRE or e.id == FN_PROVIDER_CALL_NEXT
-    if routes and state.value.fuel_cell != 0 and state.value.fuel_per_ms > 0 {
+    let counts_fuel = state.value.fuel_per_ms > 0
+    if routes and state.value.fuel_cell != 0 and counts_fuel {
         let fuel = unsafe { api.fuel_left(ctx) }
         let per = state.value.fuel_per_ms
         let whole = fuel / per
@@ -650,7 +661,7 @@ unsafe fn run_import_callback(env: *u8, caller: *u8, raw: *u8) -> *u8 {
     match isolate_owned(call, run_import) {
         ok(done) => {
             set_clock(written, 0)
-            if e.id == FN_TERRAIN_NEXT and done.status >= STATUS_OK { state.value.fuel_at_chunk = unsafe { api.fuel_left(ctx) } }
+            if e.id == FN_TERRAIN_NEXT and done.status >= STATUS_OK and counts_fuel { state.value.fuel_at_chunk = unsafe { api.fuel_left(ctx) } }
             if e.id == FN_TERRAIN_MAKE and done.status == STATUS_OK {
                 // Where the host kept the time a chunk took off the call's budget, `CoreHost.made_own`, its fuel is too.
                 if state.value.fuel_at_chunk != 0 and clock_ns(state.value.folder_clock) != off { unsafe { api.set_fuel(ctx, state.value.fuel_at_chunk) } }
@@ -756,11 +767,11 @@ fn no_finalizer(_p: *u8) {}
 
 // --- the runtime ----------------------------------------------------------------------------
 
-// Advances the engine's epoch once for each millisecond that passes, so an epoch deadline of N
+// Advances the engines' epochs once for each millisecond that passes, so an epoch deadline of N
 // ticks is N milliseconds, however coarse the system's sleep is.
 struct Ticker {
     api: Api
-    engine: Raw
+    engines: Engines
 }
 
 impl Task for Ticker {
@@ -772,10 +783,26 @@ impl Task for Ticker {
             unsafe { sleep(1000000) }
             let ms = unsafe { Instant.now() }.nanos_since(start) / 1000000
             while ticks < ms {
-                unsafe { self.api.increment_epoch(self.engine) }
+                unsafe {
+                    self.api.increment_epoch(self.engines.fuelled)
+                    self.api.increment_epoch(self.engines.unfuelled)
+                }
                 ticks += 1
             }
         }
+    }
+}
+
+// The engine whose code counts fuel, and the one whose code doesn't. A module compiled with one
+// runs only in that one's stores.
+struct Engines {
+    fuelled: Raw
+    unfuelled: Raw
+}
+
+impl Engines {
+    fn of(self, counts_fuel: bool) -> Raw {
+        return if counts_fuel { self.fuelled } else { self.unfuelled }
     }
 }
 
@@ -784,22 +811,23 @@ pub fn wasmtime_version() -> str {
     return WASMTIME_VERSION
 }
 
-/// What compiles modules for a `WasmRuntime`'s engine: Wasmtime lets any thread compile with an
-/// engine, and the engine lives for the rest of the process, so a compiler can be used off the
+/// What compiles modules for a `WasmRuntime`'s engines: Wasmtime lets any thread compile with an
+/// engine, and the engines live for the rest of the process, so a compiler can be used off the
 /// tick while plugins run (CAL-1734).
 pub struct WasmCompiler {
     api: Api
-    engine: Raw
+    engines: Engines
 }
 
 impl WasmCompiler {
-    /// Compiles `bytes` into a module, or gives Wasmtime's words.
-    pub fn compile(self, bytes: List<u8>) -> WasmModule ! String {
-        let compiled = match unsafe { self.api.compile(self.engine, bytes) } {
+    /// Compiles `bytes` into a module whose calls count fuel where `counts_fuel`, or gives
+    /// Wasmtime's words.
+    pub fn compile(self, bytes: List<u8>, counts_fuel: bool) -> WasmModule ! String {
+        let compiled = match unsafe { self.api.compile(self.engines.of(counts_fuel), bytes) } {
             ok(m) => m,
             err(why) => fail why,
         }
-        return WasmModule { api: self.api, compiled: compiled }
+        return WasmModule { api: self.api, compiled: compiled, counts_fuel: counts_fuel }
     }
 }
 
@@ -809,6 +837,8 @@ impl WasmCompiler {
 pub struct WasmModule {
     api: Api
     compiled: Raw
+    /// Whether its calls count fuel, as `WasmLimits.counts_fuel` has to say too.
+    pub counts_fuel: bool
 }
 
 impl WasmModule {
@@ -827,12 +857,12 @@ impl WasmModule {
 }
 
 /// Wasmtime, opened and ready to load plugins. Make one when the first WASM plugin loads. Its
-/// engine and epoch ticker live for the rest of the process, so plugins loaded from it may
+/// engines and epoch ticker live for the rest of the process, so plugins loaded from it may
 /// outlive the `WasmRuntime` value safely.
 @handle
 pub struct WasmRuntime {
     wasmtime: Shared<Wasmtime>
-    engine: Raw
+    engines: Engines
     ticker: Thread?
     /// How it was set up.
     pub config: WasmConfig
@@ -843,9 +873,9 @@ pub struct WasmRuntime {
 }
 
 impl WasmRuntime {
-    /// Finds and opens the sidecar library, makes an engine with fuel and epoch interruption, and
-    /// starts its epoch ticker. Opening a library runs its code, and the ticker is a thread, so
-    /// it's `unsafe`, as `CLibrary.open` and `Thread.spawn` are.
+    /// Finds and opens the sidecar library, makes its engines, with fuel and without, both with
+    /// epoch interruption, and starts their epoch ticker. Opening a library runs its code, and the
+    /// ticker is a thread, so it's `unsafe`, as `CLibrary.open` and `Thread.spawn` are.
     pub unsafe fn open(config: own WasmConfig) -> WasmRuntime ! WasmError {
         var downloads = List<String>()
         let wasmtime = if let pinned = config.pinned {
@@ -865,21 +895,21 @@ impl WasmRuntime {
         }
         let path = wasmtime.value.path.copy()
         let api = wasmtime.value.api
-        let engine = unsafe { api.engine_new() }
-        let ticker = unsafe { Thread.spawn(Ticker { api: api, engine: engine }) }
-        return WasmRuntime { wasmtime: wasmtime, engine: engine, ticker: some(ticker), config: config, library: path, downloads: downloads }
+        let engines = Engines { fuelled: unsafe { api.engine_new() }, unfuelled: unsafe { api.engine_new(counts_fuel: false) } }
+        let ticker = unsafe { Thread.spawn(Ticker { api: api, engines: engines }) }
+        return WasmRuntime { wasmtime: wasmtime, engines: engines, ticker: some(ticker), config: config, library: path, downloads: downloads }
     }
 
     /// What compiles modules for this runtime on another thread.
     pub fn compiler(self) -> WasmCompiler {
-        return WasmCompiler { api: self.wasmtime.value.api, engine: self.engine }
+        return WasmCompiler { api: self.wasmtime.value.api, engines: self.engines }
     }
 
     /// Compiles and links plugin `id` from its module's bytes, a standalone `.wasm` file's or a
     /// `.calcite` bundle's `plugin.wasm`, with the capabilities it was granted (`CAP_` bits) and
     /// its limits, and makes its global instance, checking the ABI version it was built for.
     pub fn load(self, id: String, bytes: List<u8>, granted: u64, limits: WasmLimits) -> WasmPlugin ! WasmError {
-        let precompiled = match self.compiler().compile(bytes) {
+        let precompiled = match self.compiler().compile(bytes, limits.counts_fuel) {
             ok(m) => m,
             err(why) => fail WasmError.Invalid(id.copy(), why),
         }
@@ -887,19 +917,23 @@ impl WasmRuntime {
     }
 
     /// `load` from a module this runtime's `compiler` compiled, so only the linking and the
-    /// global instance are left to do.
+    /// global instance are left to do. Whether its calls count fuel is as it was compiled,
+    /// whatever `limits` says.
     pub fn load_compiled(self, id: String, precompiled: own WasmModule, granted: u64, limits: WasmLimits) -> WasmPlugin ! WasmError {
         let api = self.wasmtime.value.api
         var held = precompiled
         let compiled = held.take()
+        let engine = self.engines.of(held.counts_fuel)
+        var own_limits = limits
+        own_limits.counts_fuel = held.counts_fuel
         var plugin = WasmPlugin {
             generation: Uuid.random(),
             api: api,
-            engine: self.engine,
-            code: Shared(LinkedModule { api: api, compiled: compiled, linker: unsafe { api.new_linker(self.engine) } }),
+            engine: engine,
+            code: Shared(LinkedModule { api: api, compiled: compiled, linker: unsafe { api.new_linker(engine) } }),
             id: id.copy(),
             granted: granted,
-            limits: limits,
+            limits: own_limits,
             abi_version: 0,
             stubbed: List<String>(),
             global: none,
@@ -1236,6 +1270,7 @@ impl WasmPlugin {
         // (CAL-1967).
         var limits = self.limits
         if limits.cpu_floor != u64.MAX { limits.cpu_floor = 0 }
+        limits.began_ns = 0
         return StoreSource {
             code: self.code.copy(),
             engine: self.engine,
@@ -1341,6 +1376,7 @@ impl WasmPlugin {
         // Its own floor is the store's, for its calls outside this: 0, or the wall clock's.
         let floor = g.limits.cpu_floor
         g.limits.cpu_floor = self.limits.cpu_floor
+        g.limits.began_ns = self.limits.began_ns
         g.limits.backstop_ns = self.limits.backstop_ns
         g.limits.real_end_ns = self.limits.real_end_ns
         g.limits.tick_cutoff_ns = self.limits.tick_cutoff_ns
@@ -1353,6 +1389,7 @@ impl WasmPlugin {
             err(f) => Outcome.Faulted(f),
         }
         g.limits.cpu_floor = floor
+        g.limits.began_ns = 0
         g.limits.backstop_ns = 0
         g.limits.real_end_ns = 0
         g.limits.tick_cutoff_ns = 0
@@ -1443,7 +1480,7 @@ impl WasmPlugin {
         return self.memory_bytes().max(self.past_memory)
     }
 
-    /// The fuel the global instance's last call burned.
+    /// The fuel the global instance's last call burned, 0 where it counts none.
     pub fn global_fuel(self) -> u64 {
         return match self.global {
             some(g) => g.last_fuel,
@@ -1544,7 +1581,7 @@ pub struct WasmInstance {
     pub poisoned: bool
     /// The calls it has run.
     pub calls: u64
-    /// The fuel its last call used.
+    /// The fuel its last call used, 0 where it counts none.
     pub last_fuel: u64
     last_import_stop: i64 = -1
     last_tick_timed_out: bool = false
@@ -1597,7 +1634,7 @@ impl WasmInstance {
             cap_before: 0,
             timed_out: false,
             fuel_cell: 0,
-            fuel_per_ms: source.limits.fuel_per_ms,
+            fuel_per_ms: if source.limits.counts_fuel { source.limits.fuel_per_ms } else { 0 },
             output: String(),
             rng: seed,
             host_calls: 0,
@@ -1661,8 +1698,8 @@ impl WasmInstance {
         return unsafe { self.api.memory_size(self.ctx, self.memory) }
     }
 
-    // Gives the store fuel and an epoch deadline for a call of `budget_ms`, or a service's cap
-    // where that's less.
+    // Gives the store an epoch deadline for a call of `budget_ms`, or a service's cap where that's
+    // less, and fuel for it where it counts that.
     fn arm(self, budget_ms: u32) {
         let ms = if budget_ms == 0 { 1u64 } else { u64(budget_ms) }
         var fuel = if self.limits.fuel_per_ms > u64.MAX / ms { u64.MAX } else { ms * self.limits.fuel_per_ms }
@@ -1671,13 +1708,13 @@ impl WasmInstance {
         if self.limits.fuel >= 0 and u64.wrap(self.limits.fuel) < fuel { fuel = u64.wrap(self.limits.fuel) }
         let cap = if not self.limits.untimed and self.limits.cap_ns > 0 and self.limits.cap_ns < ms * 1000000 { self.limits.cap_ns } else { 0u64 }
         var s = self.take_state()
-        s.value.call_start = call_clock_ns()
+        s.value.call_start = if self.limits.began_ns != 0 { self.limits.began_ns } else { call_clock_ns() }
         s.value.cpu_start = if self.limits.cpu_floor != 0 { self.limits.cpu_floor } else { unsafe { cx_clock_thread_cpu_ns() } }
         // Untimed, the deadline only ever moves on: fuel stops the call.
         s.value.call_budget_ns = if self.limits.untimed { u64.MAX } else { ms * 1000000 }
         s.value.backstop_ns = if self.limits.untimed { u64.MAX } else if self.limits.backstop_ns > 0 { self.limits.backstop_ns } else { backstop_ns(if cap > 0 { cap } else { ms * 1000000 }) }
         s.value.fuel_cell = self.limits.fuel_cell
-        s.value.fuel_per_ms = self.limits.fuel_per_ms
+        s.value.fuel_per_ms = if self.limits.counts_fuel { self.limits.fuel_per_ms } else { 0 }
         s.value.clock = self.limits.clock
         s.value.clock_before = clock_ns(self.limits.clock)
         s.value.fault_cpu_clock = self.limits.fault_cpu_clock
@@ -1705,7 +1742,15 @@ impl WasmInstance {
             let left = if cutoff > now { (cutoff - now) / 1000000 } else { 0u64 }
             if left < ticks { ticks = if left == 0 { 1u64 } else { left } }
         }
-        unsafe { self.api.arm(self.ctx, fuel, ticks) }
+        unsafe {
+            if self.limits.counts_fuel { self.api.set_fuel(self.ctx, fuel) }
+            self.api.set_deadline(self.ctx, ticks)
+        }
+    }
+
+    // The fuel its store has left, 0 where it counts none.
+    fn fuel_left(self) -> u64 {
+        return if self.limits.counts_fuel { unsafe { self.api.fuel_left(self.ctx) } } else { 0 }
     }
 
     // Takes the store's state out of Wasmtime for a moment; `put_state` gives it back. No plugin
@@ -1801,9 +1846,10 @@ impl WasmInstance {
 
     /// Has its next calls run with no epoch deadline, `untimed`, their fuel alone stopping them,
     /// with `fuel` in place of their budget's where it's 0 or more and less, as a forced verdict
-    /// runs a call; `false, -1` puts its clock back (CAL-1696).
+    /// runs a call; `false, -1` puts its clock back (CAL-1696). One that counts no fuel keeps its
+    /// deadline, as nothing else would stop it.
     pub fn time_by_fuel(mut self, untimed: bool, fuel: i64) {
-        self.limits.untimed = untimed
+        self.limits.untimed = untimed and self.limits.counts_fuel
         self.limits.fuel = fuel
     }
 
@@ -1812,6 +1858,12 @@ impl WasmInstance {
     /// alone would let keep calling the host (CAL-1801).
     pub fn cut_off_at(mut self, ns: u64) {
         self.limits.tick_cutoff_ns = ns
+    }
+
+    /// Has the epoch stop its next calls after `ns` of wall time whatever their CPU time, 0 for their
+    /// budget's backstop.
+    pub fn over_after(mut self, ns: u64) {
+        self.limits.backstop_ns = ns
     }
 
     pub fn excluded_time(mut self, wall: u64, cpu: u64) {
@@ -1854,7 +1906,7 @@ impl WasmInstance {
         s.value.timed_out = false
         self.put_state(s)
         self.arm(budget_ms)
-        let start_fuel = unsafe { self.api.fuel_left(self.ctx) }
+        let start_fuel = self.fuel_left()
         var raw = words(2 * (if kinds.len() > 1 { kinds.len() } else { 1 }))
         for (k, kind) in kinds.enumerate() {
             raw[2 * k] = if kind == WASM_I64 or kind == WASM_F64 { args[k] } else { u64(u32.wrap(args[k])) }
@@ -1865,7 +1917,7 @@ impl WasmInstance {
             err(t) => trapped = some(t),
         }
         self.calls += 1
-        self.last_fuel = start_fuel - unsafe { self.api.fuel_left(self.ctx) }
+        self.last_fuel = start_fuel - self.fuel_left()
         var back = self.take_state()
         if let t = trapped {
             if t.code == some(TRAP_OUT_OF_FUEL) and not self.limits.untimed {

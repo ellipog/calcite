@@ -1,0 +1,93 @@
+/// Sleeping while nobody's on (D2663): with `deep-sleep` in calcite.properties, a server a supervisor
+/// started, behind its gate, stops once it's been empty for `deep-sleep-after-seconds`, saving as
+/// `stop` does, and its process ends, so its memory and processor time are the machine's again.
+/// Vanilla only pauses, and keeps all it had.
+///
+/// - **Going to sleep.** The server says `sleeping` on the supervisor's channel before it stops,
+///   so a crash on the way is a crash like any other and it's started again, then `asleep STATUS`
+///   in place of `exit CODE` as it ends, STATUS the server list's status in hex, or `-` where
+///   `enable-status` is off.
+/// - **Asleep.** The supervisor stays, with its process ID, the port and standard input
+///   (`server.supervisor`). Its gate answers the server list with that status (`server.proxy`), and on
+///   Linux it soon leaves that to a loop that needs next to no memory (`server.doze`).
+/// - **Waking.** A client that connects to play waits at the gate, as one does while a crashed
+///   server starts, and the supervisor starts the server, which takes it. So does something typed
+///   into the console, which the new server reads itself, and SIGUSR2.
+module server.sleep
+
+import std.bytes.{from_hex, hex}
+
+/// What a server that stopped to sleep leaves the gate to answer the server list with: its status,
+/// or none where it answers none.
+pub struct Slept {
+    pub status: String?
+}
+
+/// What a server says in place of `exit CODE` as it ends to sleep.
+pub fn asleep_line(slept: Slept) -> String {
+    return match slept.status {
+        some(json) => "asleep {hex(json.to_bytes())}",
+        none => String("asleep -"),
+    }
+}
+
+/// What `asleep` said, `word` what came after it: none for what no server says.
+pub fn slept_of(word: String) -> Slept? {
+    if word == "-" {
+        return some(Slept { status: none })
+    }
+    let bytes = from_hex(word) else return none
+    let json = String.from_utf8(bytes) else return none
+    return some(Slept { status: some(json) })
+}
+
+/// How long the server's been empty, on the clock of its loop, in nanoseconds. It goes by the
+/// clock and not by ticks, as an empty server that's paused stops ticking.
+pub struct EmptyClock {
+    // How long it's to be empty for, 0 for a server that never sleeps, and since when it has been.
+    after: u64 = 0
+    from: u64? = none
+}
+
+/// The longest an empty server that's due to sleep, and has something left to finish first, waits
+/// before it looks again, in ms.
+const LOOK_AGAIN_MS: i64 = 1000
+
+impl EmptyClock {
+    /// For a server that sleeps once it's been empty for `seconds`, or never, for 0 or less.
+    pub fn new(seconds: i32) -> EmptyClock {
+        return EmptyClock { after: if seconds > 0 { u64.wrap(seconds) * 1000000000 } else { 0 } }
+    }
+
+    /// The loop's turn at `now`, with the server empty or not.
+    pub fn turn(mut self, now: u64, empty: bool) {
+        if not empty {
+            self.from = none
+        } else if self.from == none {
+            self.from = some(now)
+        }
+    }
+
+    /// Whether it's been empty for long enough at `now`.
+    pub fn due(self, now: u64) -> bool {
+        if self.after == 0 {
+            return false
+        }
+        let from = self.from else return false
+        return now >= from and now - from >= self.after
+    }
+
+    /// How long a loop with nothing to do may wait from `now`, in ms, `most` at most, so it's awake
+    /// when it's due.
+    pub fn wait_ms(self, now: u64, most: i64) -> i64 {
+        if self.after == 0 {
+            return most
+        }
+        if self.due(now) {
+            return LOOK_AGAIN_MS.min(most)
+        }
+        let from = self.from else return most
+        let left = from + self.after - now.max(from)
+        return i64.wrap((left + 999999) / 1000000).min(most)
+    }
+}

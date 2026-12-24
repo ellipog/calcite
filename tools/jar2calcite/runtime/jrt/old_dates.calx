@@ -6,7 +6,7 @@ import jrt.classes.{CALENDAR, DATE, DEFAULT_ZONE, GREGORIAN_CALENDAR, HASH_MAP, 
 import jrt.data.{Data}
 import jrt.locales.{country_of, default_locale, language_of}
 import jrt.moments.{default_zone_name, epoch_milli, instant_millis, new_offset, zone_called, zone_id, zoned_at}
-import jrt.object.{box_int, new_table, table_put}
+import jrt.object.{box_int, identity_hash, new_table, table_put}
 import jrt.times.{pair}
 import jrt.vm.{Vm, compare_longs}
 import jrt.words.{LETTERS_OF_ZONES, Width, Words, words_in, zone_words}
@@ -27,6 +27,8 @@ const NAME: usize = 0
 /// Its offset in milliseconds, or `REGION`.
 const OFFSET: usize = 0
 const REGION: i32 = 1000000000
+// The same for a zone of a plugin's own class, which has its own way to say how far ahead it is.
+const ITS_OWN: i32 = 1000000001
 
 /// Java's own short names, which the tz database hasn't got.
 const SHORT_NAMES: [(str, str); 25] = [
@@ -55,6 +57,26 @@ fn new_zone(vm: mut Vm, name: String, offset: i32) -> Ref {
     vm.put_r(o, NAME, t)
     vm.put_i(o, OFFSET, offset)
     return o
+}
+
+/// One of a plugin's own class, as Commons Lang has for GMT.
+//@ java/util/TimeZone.<init>()V
+pub fn zone_init(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.set_i(this, OFFSET, ITS_OWN)
+}
+
+/// A zone to reckon with: itself, but for one of a plugin's own class, which is asked how far ahead of UTC it is. If it
+/// has summers it has to be one there is, by its name.
+pub fn usable(vm: mut Vm, zone: Ref) -> Ref ! Thrown {
+    if (try vm.get_i(zone, OFFSET)) != ITS_OWN { return zone }
+    let id = try (vm.hooks.zone_id)(mut vm, zone)
+    let name = if id == NULL { String() } else { try vm.text(id) }
+    if (try (vm.hooks.zone_has_summers)(mut vm, zone)) != 0 {
+        if zones.is_zone(known_name(name)) { return time_zone_called(mut vm, name) }
+        fail vm.raise(NO_SUCH_METHOD_ERROR, "java.util.TimeZone of a class of its own with summers, called `{name}`")
+    }
+    let ahead = try (vm.hooks.zone_ahead)(mut vm, zone)
+    return new_zone(mut vm, name, ahead)
 }
 
 /// The `TimeZone` called `name`, or GMT if there's none.
@@ -109,10 +131,11 @@ pub fn default_zone(vm: mut Vm) -> Ref {
 }
 
 //@ java/util/TimeZone.setDefault(Ljava/util/TimeZone;)V
-pub fn set_default_zone(vm: mut Vm, zone: Ref) {
+pub fn set_default_zone(vm: mut Vm, zone: Ref) ! Thrown {
     // `java.time` asks for it too. Null is the server's own again.
     let holder = vm.single(DEFAULT_ZONE)
-    let name = if zone == NULL { NULL } else { vm.peek_r(zone, NAME) }
+    let known = if zone == NULL { NULL } else { try usable(mut vm, zone) }
+    let name = if known == NULL { NULL } else { vm.peek_r(known, NAME) }
     vm.put_r(holder, 0, name)
 }
 
@@ -184,8 +207,9 @@ pub fn moment_of_clock(vm: Vm, zone: Ref, clock: i64) -> i64 ! Thrown {
 }
 
 //@ java/util/TimeZone.getOffset(J)I
-pub fn zone_offset(vm: Vm, this: Ref, millis: i64) -> i32 ! Thrown {
-    return (try offsets_at(vm, this, millis)).0
+pub fn zone_offset(vm: mut Vm, this: Ref, millis: i64) -> i32 ! Thrown {
+    let zone = try usable(mut vm, this)
+    return (try offsets_at(vm, zone, millis)).0
 }
 
 /// The offset on a day, `millis` into it by the zone's clocks without a summer's.
@@ -208,12 +232,18 @@ pub fn zone_raw(vm: Vm, this: Ref) -> i32 ! Thrown {
 }
 
 //@ java/util/TimeZone.getDSTSavings()I
-pub fn zone_savings(vm: Vm, this: Ref) -> i32 ! Thrown {
-    return if try zone_uses_summer(vm, this) { 3600000 } else { 0 }
+pub fn zone_savings(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return if (try (vm.hooks.zone_has_summers)(mut vm, this)) != 0 { 3600000 } else { 0 }
+}
+
+//@ java/util/TimeZone.observesDaylightTime()Z
+pub fn zone_has_summers(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return (try (vm.hooks.zone_has_summers)(mut vm, this)) != 0
 }
 
 //@ java/util/TimeZone.useDaylightTime()Z
-//@ java/util/TimeZone.observesDaylightTime()Z
 pub fn zone_uses_summer(vm: Vm, this: Ref) -> bool ! Thrown {
     let r = (try rules(vm, this)) else return false
     return r.uses_summer()
@@ -226,8 +256,9 @@ pub fn zone_in_summer(vm: Vm, this: Ref, date: Ref) -> bool ! Thrown {
 
 //@ java/util/TimeZone.toZoneId()Ljava/time/ZoneId;
 pub fn zone_to_id(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let name = known_name(try zone_text(vm, this))
-    let offset = vm.peek_i(this, OFFSET)
+    let zone = try usable(mut vm, this)
+    let name = known_name(try zone_text(vm, zone))
+    let offset = vm.peek_i(zone, OFFSET)
     if offset == REGION or name == "UTC" or name == "GMT" or name.starts_with("GMT") {
         return try zone_called(mut vm, name)
     }
@@ -235,22 +266,26 @@ pub fn zone_to_id(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 }
 
 //@ java/util/TimeZone.hasSameRules(Ljava/util/TimeZone;)Z
-pub fn zone_same_rules(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
-    try vm.not_null(this)
-    if other == NULL or vm.peek_i(this, OFFSET) != vm.peek_i(other, OFFSET) {
+pub fn zone_same_rules(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    let zone = try usable(mut vm, this)
+    if other == NULL { return false }
+    let its = try usable(mut vm, other)
+    if vm.peek_i(zone, OFFSET) != vm.peek_i(its, OFFSET) {
         return false
     }
-    return vm.peek_i(this, OFFSET) != REGION or known_name(try zone_text(vm, this)) == known_name(try zone_text(vm, other))
+    return vm.peek_i(zone, OFFSET) != REGION or known_name(try zone_text(vm, zone)) == known_name(try zone_text(vm, its))
 }
 
 //@ java/util/TimeZone.equals(Ljava/lang/Object;)Z
 pub fn zone_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
     try vm.not_null(this)
+    if this == other or vm.peek_i(this, OFFSET) == ITS_OWN or (vm.is_a(other, TIME_ZONE) and vm.peek_i(other, OFFSET) == ITS_OWN) { return this == other }
     return vm.is_a(other, TIME_ZONE) and (try zone_text(vm, this)) == (try zone_text(vm, other)) and vm.peek_i(this, OFFSET) == vm.peek_i(other, OFFSET)
 }
 
 //@ java/util/TimeZone.hashCode()I
 pub fn zone_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    if (try vm.get_i(this, OFFSET)) == ITS_OWN { return identity_hash(this) }
     return (try zone_text(vm, this)).java_hash() ^ vm.peek_i(this, OFFSET)
 }
 
@@ -288,8 +323,9 @@ pub fn zone_display_style(vm: mut Vm, this: Ref, summer: bool, style: i32) -> Re
     if style != 0 and style != 1 {
         fail illegal(mut vm, "Illegal style: {style}")
     }
-    let at = try moment_in(vm, this, summer)
-    let t = try zone_shown(vm, this, at, style == 1)
+    let zone = try usable(mut vm, this)
+    let at = try moment_in(vm, zone, summer)
+    let t = try zone_shown(vm, zone, at, style == 1)
     return vm.new_text(t)
 }
 
@@ -338,8 +374,8 @@ pub fn zone_table(vm: mut Vm, locale: Ref) -> Ref ! Thrown {
     return vm.new_array_of(class, rows)
 }
 
-// A copy of an object with its numbers, its references and its payload.
-pub fn copied(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+// A copy of an object with its numbers and its references, but not its payload.
+fn copied(vm: mut Vm, o: Ref) -> Ref ! Thrown {
     let class = try vm.class_of(o)
     return vm.new_like(class, o)
 }
@@ -989,8 +1025,8 @@ pub fn calendar_init_locale(vm: mut Vm, this: Ref, locale: Ref) ! Thrown {
 
 //@ java/util/GregorianCalendar.<init>(Ljava/util/TimeZone;Ljava/util/Locale;)V
 pub fn calendar_init_both(vm: mut Vm, this: Ref, zone: Ref, locale: Ref) ! Thrown {
-    try vm.not_null(zone)
-    let own_zone = try copied(mut vm, zone)
+    let known = try usable(mut vm, zone)
+    let own_zone = try copied(mut vm, known)
     try init_at(mut vm, this, own_zone, locale)
 }
 
@@ -1480,8 +1516,8 @@ pub fn calendar_zone(vm: Vm, this: Ref) -> Ref ! Thrown {
 
 //@ java/util/Calendar.setTimeZone(Ljava/util/TimeZone;)V
 pub fn calendar_set_zone(vm: mut Vm, this: Ref, zone: Ref) ! Thrown {
-    try vm.not_null(zone)
-    try vm.set_r(this, ZONE, zone)
+    let known = try usable(mut vm, zone)
+    try vm.set_r(this, ZONE, known)
     // The time stays, and the fields are other ones there.
     vm.put_i(this, HAS_FIELDS, 0)
 }

@@ -1,0 +1,352 @@
+module jrt.minecraft_containers
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CHUNK_SECTION, CONTAINER_CONFIGURATION, CONTAINER_DATA, CONTAINER_STRATEGY, DECODER_EXCEPTION, MINECRAFT_BLOCK_STATE, SECTION_STATES}
+import jrt.data.{Data}
+import jrt.minecraft_blocks.{NUMBER, state_ref}
+import jrt.minecraft_edits.{set_in_section, state_inside}
+import jrt.minecraft_id_maps.{by_number, number_of, size_of, state_numbers}
+import jrt.minecraft_packets.{Body}
+import jrt.minecraft_sections.{BLOCKS, bits_for, number_at, place, put_container, set_state}
+import jrt.netty.{add_bytes, next_bytes}
+import jrt.vm.{Vm}
+
+// The states of a section by themselves, `PalettedContainer`, which plugins make to keep boxes of blocks in and to
+// send them. One here has the number of each block's state, or only that of the one they all are.
+// refs: its strategy. prims: the one state. Its payload is a Data.Ints with all of them.
+
+const STRATEGY: usize = 0
+const ONE: usize = 0
+
+/// Palettes have from four to eight bits, and more states than fit go without one.
+pub const LEAST: usize = 4
+const MOST: usize = 8
+
+/// How a container is written: with which numbers. refs: the `IdMap`.
+//@ net/minecraft/world/level/chunk/Strategy.createForBlockStates(Lnet/minecraft/core/IdMap;)Lnet/minecraft/world/level/chunk/Strategy;
+pub fn for_block_states(vm: mut Vm, numbers: Ref) -> Ref ! Thrown {
+    try vm.not_null(numbers)
+    let made = vm.new_object(CONTAINER_STRATEGY)
+    vm.put_r(made, 0, numbers)
+    return made
+}
+
+/// A state's number, whatever says it's one.
+pub fn state_of(vm: Vm, value: Ref) -> i32 ! Thrown {
+    try vm.not_null(value)
+    return vm.peek_i(try vm.cast(value, MINECRAFT_BLOCK_STATE), NUMBER)
+}
+
+//@ net/minecraft/world/level/chunk/PalettedContainer.<init>(Ljava/lang/Object;Lnet/minecraft/world/level/chunk/Strategy;)V
+pub fn init(vm: mut Vm, this: Ref, first: Ref, strategy: Ref) ! Thrown {
+    try vm.not_null(strategy)
+    let one = try state_of(vm, first)
+    vm.put_i(this, ONE, one)
+    vm.put_r(this, STRATEGY, strategy)
+}
+
+fn state_at(vm: Vm, this: Ref, at: usize) -> i32 {
+    return if let Ints(states) = vm.objects[this.page()].value[this.slot()].data { states[at] } else { vm.peek_i(this, ONE) }
+}
+
+//@ net/minecraft/world/level/chunk/PalettedContainer.get(III)Ljava/lang/Object;
+pub fn get(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let state = state_at(vm, this, try place(mut vm, x, y, z))
+    return state_ref(mut vm, state)
+}
+
+/// Gives the one that was there. One thread has the container here, so there's nothing to lock.
+//@ net/minecraft/world/level/chunk/PalettedContainer.getAndSet(IIILjava/lang/Object;)Ljava/lang/Object;
+//@ net/minecraft/world/level/chunk/PalettedContainer.getAndSetUnchecked(IIILjava/lang/Object;)Ljava/lang/Object;
+pub fn get_and_set(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32, value: Ref) -> Ref ! Thrown {
+    let one = try vm.get_i(this, ONE)
+    let to = try state_of(vm, value)
+    let at = try place(mut vm, x, y, z)
+    let had = state_at(vm, this, at)
+    if had != to {
+        if let Ints(states) = mut vm.objects[this.page()].value[this.slot()].data {
+            states[at] = to
+        } else {
+            var states: List<i32> = [one; BLOCKS]
+            states[at] = to
+            vm.set_data(this, Data.Ints(states))
+        }
+    }
+    return state_ref(mut vm, had)
+}
+
+//@ net/minecraft/world/level/chunk/PalettedContainer.set(IIILjava/lang/Object;)V
+pub fn set(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32, value: Ref) ! Thrown {
+    _ = try get_and_set(mut vm, this, x, y, z, value)
+}
+
+/// Each state there is in `states` once, in the order they come.
+pub fn kinds_in(states: List<i32>) -> List<i32> {
+    var kinds: List<i32> = []
+    var seen: Set<i32> = Set()
+    var last = -1
+    for v in states {
+        if v != last and not seen.contains(v) {
+            seen.insert(v)
+            kinds.push(v)
+        }
+        last = v
+    }
+    return kinds
+}
+
+/// All of a container's states, or the only one.
+pub fn states_of(vm: Vm, this: Ref) -> List<i32> {
+    return if let Ints(states) = vm.objects[this.page()].value[this.slot()].data { states.copy() } else { [vm.peek_i(this, ONE)] }
+}
+
+fn has_any(vm: mut Vm, states: List<i32>, test: Ref) -> bool ! Thrown {
+    try vm.not_null(test)
+    for kind in kinds_in(states) {
+        let state = state_ref(mut vm, kind)
+        if (try (vm.hooks.test_one)(mut vm, test, state)) != 0 {
+            return true
+        }
+    }
+    return false
+}
+
+//@ net/minecraft/world/level/chunk/PalettedContainer.maybeHas(Ljava/util/function/Predicate;)Z
+pub fn maybe_has(vm: mut Vm, this: Ref, test: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    let states = states_of(vm, this)
+    return try has_any(mut vm, states, test)
+}
+
+// In packets.
+
+fn varint_from(vm: mut Vm, from: Ref) -> i32 ! Thrown {
+    var n: u32 = 0
+    for by in [0u32, 7, 14, 21, 28] {
+        let b = (try next_bytes(mut vm, from, 1))[0]
+        n |= u32(u8.wrap(b) & 127) << by
+        if b >= 0 {
+            return i32.wrap(n)
+        }
+    }
+    fail vm.raise(DECODER_EXCEPTION, "VarInt too big")
+}
+
+/// The numbers packed into longs, none of them across two.
+pub fn unpacked(longs: List<i64>, bits: usize, count: usize) -> List<i32> {
+    let each = 64 / bits
+    let mask = (1u64 << u32.wrap(bits)) - 1
+    var out: List<i32> = []
+    out.reserve(count)
+    for one in longs {
+        var long = u64.wrap(one)
+        for _ in 0..each {
+            if out.len() == count {
+                break
+            }
+            out.push(i32.wrap(long & mask))
+            long >>= u32.wrap(bits)
+        }
+    }
+    return out
+}
+
+fn longs_in(bytes: List<i8>) -> List<i64> {
+    var out: List<i64> = []
+    for at in 0..bytes.len() / 8 {
+        var long: u64 = 0
+        for b in 0usize..8 {
+            long = long << 8 | u64(u8.wrap(bytes[at * 8 + b]))
+        }
+        out.push(i64.wrap(long))
+    }
+    return out
+}
+
+// The state with a number in a container's own `IdMap`.
+fn state_with_number(vm: mut Vm, numbers: Ref, number: i32) -> i32 ! Thrown {
+    let state = try by_number(mut vm, numbers, number)
+    if state == NULL {
+        fail vm.raise(DECODER_EXCEPTION, "No value with id {number}")
+    }
+    return try state_of(vm, state)
+}
+
+fn numbers_in(vm: Vm, this: Ref) -> Ref ! Thrown {
+    let strategy = try vm.cast(try vm.get_r(this, STRATEGY), CONTAINER_STRATEGY)
+    return vm.peek_r(strategy, 0)
+}
+
+//@ net/minecraft/world/level/chunk/PalettedContainer.read(Lnet/minecraft/network/FriendlyByteBuf;)V
+pub fn read(vm: mut Vm, this: Ref, from: Ref) ! Thrown {
+    let numbers = try numbers_in(vm, this)
+    try vm.not_null(from)
+    let told = usize(u8.wrap((try next_bytes(mut vm, from, 1))[0]))
+    if told == 0 {
+        let number = try varint_from(mut vm, from)
+        let one = try state_with_number(mut vm, numbers, number)
+        vm.put_i(this, ONE, one)
+        vm.set_data(this, Data.Nothing)
+        return
+    }
+    let has_palette = told <= MOST
+    let bits = if has_palette { told.max(LEAST) } else { bits_for(usize.wrap(try size_of(mut vm, numbers))) }
+    var palette: List<i32> = []
+    if has_palette {
+        for _ in 0..try varint_from(mut vm, from) {
+            let number = try varint_from(mut vm, from)
+            palette.push(try state_with_number(mut vm, numbers, number))
+        }
+    }
+    let each = 64 / bits
+    let packed = try next_bytes(mut vm, from, i32.wrap((BLOCKS + each - 1) / each * 8))
+    var states = unpacked(longs_in(packed), bits, BLOCKS)
+    if has_palette {
+        for i in 0..states.len() {
+            if usize.wrap(states[i]) >= palette.len() {
+                fail vm.raise(DECODER_EXCEPTION, "Missing Palette entry for index {states[i]}.")
+            }
+            states[i] = palette[usize.wrap(states[i])]
+        }
+    } else {
+        var known: Map<i32, i32> = Map()
+        for i in 0..states.len() {
+            let number = states[i]
+            if let had = known.get(number) {
+                states[i] = had
+            } else {
+                let state = try state_with_number(mut vm, numbers, number)
+                known.insert(number, state)
+                states[i] = state
+            }
+        }
+    }
+    vm.set_data(this, Data.Ints(states))
+}
+
+// Writes `states` with the numbers `numbers` has for them.
+fn write_states(vm: mut Vm, states: List<i32>, numbers: Ref, to: Ref) ! Thrown {
+    try vm.not_null(to)
+    var known: Map<i32, i32> = Map()
+    for kind in kinds_in(states) {
+        let state = state_ref(mut vm, kind)
+        let number = try number_of(mut vm, numbers, state)
+        // One without a number is written as the first, like Minecraft's own.
+        known.insert(kind, number.max(0))
+    }
+    var values: List<i32> = []
+    values.reserve(states.len())
+    var last = -1
+    var number: i32 = 0
+    for state in states {
+        if state != last {
+            number = known.get(state) ?? 0
+            last = state
+        }
+        values.push(number)
+    }
+    var body = Body {}
+    put_container(mut body, values, try size_of(mut vm, numbers), LEAST, MOST)
+    try add_bytes(mut vm, to, body.whole())
+}
+
+//@ net/minecraft/world/level/chunk/PalettedContainer.write(Lnet/minecraft/network/FriendlyByteBuf;)V
+pub fn write(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    let numbers = try numbers_in(vm, this)
+    let states = states_of(vm, this)
+    try write_states(mut vm, states, numbers, to)
+}
+
+// What a container is made of, which plugins look at for how many bits a block takes. refs: the container.
+
+//@ net/minecraft/world/level/chunk/PalettedContainer.data:Lnet/minecraft/world/level/chunk/PalettedContainer$Data;
+pub fn data(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    _ = try vm.get_i(this, ONE)
+    let made = vm.new_object(CONTAINER_DATA)
+    vm.put_r(made, 0, this)
+    return made
+}
+
+//@ net/minecraft/world/level/chunk/PalettedContainer$Data.configuration()Lnet/minecraft/world/level/chunk/Configuration;
+pub fn configuration(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let of = try vm.get_r(this, 0)
+    let kinds = kinds_in(states_of(vm, of)).len()
+    var bits = if kinds < 2 { 0usize } else { bits_for(kinds).max(LEAST) }
+    if bits > MOST {
+        let numbers = try numbers_in(vm, of)
+        bits = bits_for(usize.wrap(try size_of(mut vm, numbers)))
+    }
+    let made = vm.new_object(CONTAINER_CONFIGURATION)
+    vm.put_i(made, 0, i32.wrap(bits))
+    return made
+}
+
+//@ calcite/ContainerConfiguration.bitsInMemory()I
+pub fn bits_in_memory(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 0)
+}
+
+// The states of a section, which are the section's own: what's set here is set there. refs: the section.
+
+//@ net/minecraft/world/level/chunk/LevelChunkSection.getStates()Lnet/minecraft/world/level/chunk/PalettedContainer;
+pub fn section_states(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let made = vm.new_object(SECTION_STATES)
+    vm.put_r(made, 0, this)
+    return made
+}
+
+// The number of a state in any section.
+fn state_in(vm: mut Vm, section: Ref, x: i32, y: i32, z: i32) -> i32 ! Thrown {
+    let at = try place(mut vm, x, y, z)
+    return if vm.class_at(section) == CHUNK_SECTION { try state_inside(mut vm, section, x, y, z) } else { number_at(vm, section, at) }
+}
+
+fn all_in(vm: mut Vm, section: Ref) -> List<i32> ! Thrown {
+    var all: List<i32> = []
+    all.reserve(BLOCKS)
+    for at in 0i32..4096 {
+        all.push(try state_in(mut vm, section, at & 15, at >> 8, at >> 4 & 15))
+    }
+    return all
+}
+
+//@ calcite/SectionStates.get(III)Ljava/lang/Object;
+pub fn get_in_section(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32) -> Ref ! Thrown {
+    let section = try vm.get_r(this, 0)
+    let state = try state_in(mut vm, section, x, y, z)
+    return state_ref(mut vm, state)
+}
+
+//@ calcite/SectionStates.getAndSet(IIILjava/lang/Object;)Ljava/lang/Object;
+//@ calcite/SectionStates.getAndSetUnchecked(IIILjava/lang/Object;)Ljava/lang/Object;
+pub fn change_in_section(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32, value: Ref) -> Ref ! Thrown {
+    let section = try vm.get_r(this, 0)
+    _ = try state_of(vm, value)
+    _ = try place(mut vm, x, y, z)
+    if vm.class_at(section) == CHUNK_SECTION {
+        return try set_in_section(mut vm, section, x, y, z, value, false)
+    }
+    return try set_state(mut vm, section, x, y, z, value, false)
+}
+
+//@ calcite/SectionStates.set(IIILjava/lang/Object;)V
+pub fn put_in_section(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32, value: Ref) ! Thrown {
+    _ = try change_in_section(mut vm, this, x, y, z, value)
+}
+
+//@ calcite/SectionStates.maybeHas(Ljava/util/function/Predicate;)Z
+pub fn section_has(vm: mut Vm, this: Ref, test: Ref) -> bool ! Thrown {
+    let section = try vm.get_r(this, 0)
+    let states = try all_in(mut vm, section)
+    return try has_any(mut vm, states, test)
+}
+
+//@ calcite/SectionStates.write(Lnet/minecraft/network/FriendlyByteBuf;)V
+pub fn write_section(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    let section = try vm.get_r(this, 0)
+    let states = try all_in(mut vm, section)
+    let numbers = state_numbers(mut vm)
+    try write_states(mut vm, states, numbers, to)
+}
