@@ -2851,6 +2851,7 @@ Spillmodusen til en spiller er i ferd med å endre seg. Avbrytes hendelsen, blir
 | `from` | [`enum:GameMode`](types.md#gamemode) | nei | Spillmodusen spilleren er i. |
 | `to` | [`enum:GameMode`](types.md#gamemode) | nei | Spillmodusen spilleren er i ferd med å få. |
 | `cause` | `str` | nei | Hvorfor: `command`, `switcher` for klientens egen meny, `default` for en spillmodus serveren setter alle i, `hardcore` for en død i hardcore, eller `plugin`. |
+| `message` | `text` | ja | Det den som ga kommandoen får vite hvis hendelsen avbrytes. Uten den får de ikke vite noe. Valgfritt. |
 
 ## player_jump
 
@@ -2968,7 +2969,7 @@ Serveren er i ferd med å avvise en spillers bevegelse og sende spilleren tilbak
 
 ## player_velocity
 
-Serveren er i ferd med å fortelle spillerens klient hvordan spilleren beveger seg, for eksempel etter et slag, en eksplosjon eller et dytt fra en plugin. Avbrytes hendelsen, får klienten ikke vite det og fortsetter som før.
+Serveren er i ferd med å fortelle spillerens klient hvordan spilleren beveger seg, for eksempel etter et slag, en eksplosjon eller et dytt fra en plugin. Avbrytes hendelsen, får klienten ikke vite det og fortsetter som før. Serveren beholder bevegelsen og spør igjen hver tick med det som er igjen av den, til den ikke avbrytes.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -2978,6 +2979,7 @@ Serveren er i ferd med å fortelle spillerens klient hvordan spilleren beveger s
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `velocity` | `vec3` | ja | Bevegelsen, i blokker per tick. |
+| `before` | `vec3` | nei | Hva den var før slaget dette gjelder. Utelates for alt annet. Valgfritt. |
 
 ## player_riptide
 

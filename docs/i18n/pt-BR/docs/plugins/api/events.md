@@ -2851,6 +2851,7 @@ O modo de jogo de um jogador está prestes a mudar. Cancelar o deixa no modo em 
 | `from` | [`enum:GameMode`](types.md#gamemode) | não | O modo de jogo em que está. |
 | `to` | [`enum:GameMode`](types.md#gamemode) | não | O modo de jogo em que vai ficar. |
 | `cause` | `str` | não | O motivo: `command`, `switcher` para o menu do próprio cliente, `default` para um modo de jogo em que o servidor coloca todos, `hardcore` para uma morte no modo hardcore, ou `plugin`. |
+| `message` | `text` | sim | O que é dito a quem deu o comando se for cancelado. Sem ele, nada é dito. Opcional. |
 
 ## player_jump
 
@@ -2968,7 +2969,7 @@ O servidor está prestes a recusar o movimento de um jogador e mandá-lo de volt
 
 ## player_velocity
 
-O servidor está prestes a dizer ao cliente de um jogador como ele se move, como depois de um golpe, uma explosão ou um empurrão de um plugin. Cancelar não avisa o cliente, que continua como estava.
+O servidor está prestes a dizer ao cliente de um jogador como ele se move, como depois de um golpe, uma explosão ou um empurrão de um plugin. Cancelar não avisa o cliente, que continua como estava. O servidor mantém o movimento e pergunta de novo a cada tick com o que resta dele, até que não seja cancelado.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -2978,6 +2979,7 @@ O servidor está prestes a dizer ao cliente de um jogador como ele se move, como
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `velocity` | `vec3` | sim | O movimento dele, em blocos por tick. |
+| `before` | `vec3` | não | O que era antes do golpe em questão. Omitido para todo o resto. Opcional. |
 
 ## player_riptide
 

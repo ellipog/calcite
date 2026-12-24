@@ -246,7 +246,7 @@ Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então 
 | `"player_step"` | sim | `player`, `pos` |
 | `"lectern_take"` | sim | `player`, `pos`, `item` |
 | `"book_edit"` | sim | `player`, `slot`, `before`, `after`*, `signing` |
-| `"player_game_mode"` | sim | `player`, `from`, `to`, `cause` |
+| `"player_game_mode"` | sim | `player`, `from`, `to`, `cause`, `message`*? |
 | `"player_jump"` | sim | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
 | `"elytra_boost"` | sim | `player`, `item`, `hand`, `uuid`, `nbt`, `spends`* |
 | `"egg_throw"` | não | `player`, `uuid`, `nbt`, `hatches`*, `count`* |
@@ -254,7 +254,7 @@ Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então 
 | `"deep_sleep"` | sim | `player` |
 | `"flower_pot"` | sim | `player`, `pos`, `item`, `places` |
 | `"move_failed"` | não | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch`, `reason`, `allowed`*, `logged`* |
-| `"player_velocity"` | sim | `player`, `velocity`* |
+| `"player_velocity"` | sim | `player`, `velocity`*, `before`? |
 | `"player_riptide"` | sim | `player`, `item`, `velocity` |
 | `"advancement_criterion"` | sim | `player`, `advancement`, `criterion`, `granted` |
 | `"advancement_done"` | não | `player`, `advancement`, `message`*? |

@@ -2851,6 +2851,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `from` | [`enum:GameMode`](types.md#gamemode) | 否 | 玩家当前的游戏模式。 |
 | `to` | [`enum:GameMode`](types.md#gamemode) | 否 | 玩家即将进入的游戏模式。 |
 | `cause` | `str` | 否 | 原因：`command`、客户端自带菜单为 `switcher`、服务器为所有人设置的模式为 `default`、极限模式中死亡为 `hardcore`，或 `plugin`。 |
+| `message` | `text` | 是 | 取消时告知命令执行者的内容。没有则不告知。 可选。 |
 
 ## player_jump
 
@@ -2968,7 +2969,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## player_velocity
 
-服务器即将告知玩家的客户端其运动状态，例如在受击、爆炸或被插件推动之后。取消后客户端不会收到通知，会保持原来的运动。
+服务器即将告知玩家的客户端其运动状态，例如在受击、爆炸或被插件推动之后。取消后客户端不会收到通知，会保持原来的运动。服务器会保留该运动，并在每个 tick 以剩余的运动再次触发，直到不再取消。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -2978,6 +2979,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `velocity` | `vec3` | 是 | 玩家的运动，单位为每 tick 方块数。 |
+| `before` | `vec3` | 否 | 此次受击之前的运动。其他情况省略。 可选。 |
 
 ## player_riptide
 

@@ -246,7 +246,7 @@ A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer th
 | `"player_step"` | yes | `player`, `pos` |
 | `"lectern_take"` | yes | `player`, `pos`, `item` |
 | `"book_edit"` | yes | `player`, `slot`, `before`, `after`*, `signing` |
-| `"player_game_mode"` | yes | `player`, `from`, `to`, `cause` |
+| `"player_game_mode"` | yes | `player`, `from`, `to`, `cause`, `message`*? |
 | `"player_jump"` | yes | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
 | `"elytra_boost"` | yes | `player`, `item`, `hand`, `uuid`, `nbt`, `spends`* |
 | `"egg_throw"` | no | `player`, `uuid`, `nbt`, `hatches`*, `count`* |
@@ -254,7 +254,7 @@ A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer th
 | `"deep_sleep"` | yes | `player` |
 | `"flower_pot"` | yes | `player`, `pos`, `item`, `places` |
 | `"move_failed"` | no | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch`, `reason`, `allowed`*, `logged`* |
-| `"player_velocity"` | yes | `player`, `velocity`* |
+| `"player_velocity"` | yes | `player`, `velocity`*, `before`? |
 | `"player_riptide"` | yes | `player`, `item`, `velocity` |
 | `"advancement_criterion"` | yes | `player`, `advancement`, `criterion`, `granted` |
 | `"advancement_done"` | no | `player`, `advancement`, `message`*? |

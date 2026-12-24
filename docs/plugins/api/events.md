@@ -2851,6 +2851,7 @@ A player's game mode is about to change. Cancelling leaves them in the one they'
 | `from` | [`enum:GameMode`](types.md#gamemode) | no | The game mode they're in. |
 | `to` | [`enum:GameMode`](types.md#gamemode) | no | The one they're about to be in. |
 | `cause` | `str` | no | Why: `command`, `switcher` for the client's own menu for it, `default` for a game mode the server puts everyone in, `hardcore` for a death in hardcore, or `plugin`. |
+| `message` | `text` | yes | What whoever gave the command is told if it's cancelled. They're told nothing without it. Optional. |
 
 ## player_jump
 
@@ -2968,7 +2969,7 @@ The server is about to refuse a player's move and send them back.
 
 ## player_velocity
 
-The server is about to tell a player's client how they're moving, as after a hit, a blast or a plugin's push. Cancelling keeps it from their client, which goes on as it was.
+The server is about to tell a player's client how they're moving, as after a hit, a blast or a plugin's push. Cancelling keeps it from their client, which goes on as it was. The server keeps the motion, and asks again each tick with what's left of it until it isn't cancelled.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -2978,6 +2979,7 @@ The server is about to tell a player's client how they're moving, as after a hit
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `velocity` | `vec3` | yes | Their motion, in blocks a tick. |
+| `before` | `vec3` | no | What it was before the hit this is about. Left out for anything else. Optional. |
 
 ## player_riptide
 

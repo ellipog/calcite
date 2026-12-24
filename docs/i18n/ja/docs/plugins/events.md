@@ -246,7 +246,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"player_step"` | はい | `player`, `pos` |
 | `"lectern_take"` | はい | `player`, `pos`, `item` |
 | `"book_edit"` | はい | `player`, `slot`, `before`, `after`*, `signing` |
-| `"player_game_mode"` | はい | `player`, `from`, `to`, `cause` |
+| `"player_game_mode"` | はい | `player`, `from`, `to`, `cause`, `message`*? |
 | `"player_jump"` | はい | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
 | `"elytra_boost"` | はい | `player`, `item`, `hand`, `uuid`, `nbt`, `spends`* |
 | `"egg_throw"` | いいえ | `player`, `uuid`, `nbt`, `hatches`*, `count`* |
@@ -254,7 +254,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"deep_sleep"` | はい | `player` |
 | `"flower_pot"` | はい | `player`, `pos`, `item`, `places` |
 | `"move_failed"` | いいえ | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch`, `reason`, `allowed`*, `logged`* |
-| `"player_velocity"` | はい | `player`, `velocity`* |
+| `"player_velocity"` | はい | `player`, `velocity`*, `before`? |
 | `"player_riptide"` | はい | `player`, `item`, `velocity` |
 | `"advancement_criterion"` | はい | `player`, `advancement`, `criterion`, `granted` |
 | `"advancement_done"` | いいえ | `player`, `advancement`, `message`*? |

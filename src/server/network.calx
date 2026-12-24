@@ -11681,6 +11681,8 @@ pub struct Network {
     // have told somebody of are noted, a bit each, the address of that, 0 for none, and the commands that
     // set off one `caused_by` doesn't have.
     queue_asked: bool = false
+    // What a plugin that keeps a player's game mode as it is has to say to whoever gave the command.
+    mode_refusal: Component? = none
     missed_bits: List<u64> = List<u64>()
     missed: u64 = 0
     unlisted: List<String> = List<String>()
@@ -27488,7 +27490,11 @@ impl Network {
                     if con.health_scale != none { self.sync_health(mut con, true) }
                 },
                 Sent.Velocity(_, _, _) => {
-                    let (x, y, z) = self.told_motion(mut con) else continue
+                    let (x, y, z) = self.told_motion(mut con) else {
+                        // They're asked again next tick, with what's left of it.
+                        con.player.sync_velocity = true
+                        continue
+                    }
                     let packet = encode_play(ClientboundSetEntityMotion { entity_id: id, motion: lp_vec3_bytes(x, y, z) })
                     self.send_to_viewers(tr, packet)
                     self.send_bytes(mut con, packet)
@@ -46541,6 +46547,8 @@ impl Network {
                 }
                 if let (tx, ty, tz) = self.told_motion(mut c) {
                     self.send(mut c, ClientboundSetEntityMotion { entity_id: id, motion: lp_vec3_bytes(tx, ty, tz) }, State.Play)
+                } else {
+                    c.player.sync_velocity = true
                 }
             },
             MobOrder.Heal(amount) => {
@@ -124797,15 +124805,17 @@ impl Network {
         if target.player.sync_velocity {
             let me = target.player.entity_id
             let lent = self.plugins_listen(EVENT_PLAYER_VELOCITY) and self.lend_player(con)
-            if let (vx, vy, vz) = self.told_motion(mut target) {
-                self.send(mut target, ClientboundSetEntityMotion { entity_id: me, motion: lp_vec3_bytes(vx, vy, vz) }, State.Play)
-            }
+            let told = self.told_motion(mut target, some(old))
             self.take_lent(mut con, lent)
-            target.player.sync_velocity = false
-            let (ox, oy, oz) = old
-            target.player.vx = ox
-            target.player.vy = oy
-            target.player.vz = oz
+            // Kept from their client it's theirs still, and they're asked again in the tracker's turn.
+            if let (vx, vy, vz) = told {
+                self.send(mut target, ClientboundSetEntityMotion { entity_id: me, motion: lp_vec3_bytes(vx, vy, vz) }, State.Play)
+                target.player.sync_velocity = false
+                let (ox, oy, oz) = old
+                target.player.vx = ox
+                target.player.vy = oy
+                target.player.vz = oz
+            }
         }
         self.put_conn(t, target)
     }
@@ -142274,9 +142284,13 @@ impl Network {
         }
         var count = 0
         for slot in who {
+            self.mode_refusal = none
             if self.change_mode(slot, mode, "command") {
                 self.log_mode_change(source, slot, mode)
                 count += 1
+            } else if let said = self.mode_refusal.take() {
+                // As recorded on Paper: whoever gave it is told what the plugin says, as any answer.
+                self.success(source, said, true)
             }
         }
         return count
@@ -147405,6 +147419,11 @@ impl Network {
         fields.insert(String("to"), Tag.Int(mode.id()))
         fields.insert(String("cause"), Tag.Str(String(cause)))
         let outcome = self.client_player_event(mut con, EVENT_PLAYER_GAME_MODE, fields)
+        if outcome.cancelled {
+            if let tag = outcome.field("message") {
+                if let ok(said) = Component.from_nbt(tag) { self.mode_refusal = some(said) }
+            }
+        }
         return not outcome.cancelled and not con.closing and not con.gone and con.player.mode == was
     }
 
@@ -168800,15 +168819,17 @@ impl Network {
                 if target.player.sync_velocity {
                     let tid = target.player.entity_id
                     let lent = self.plugins_listen(EVENT_PLAYER_VELOCITY) and self.lend_player(con)
-                    if let (vx, vy, vz) = self.told_motion(mut target) {
-                        self.send(mut target, ClientboundSetEntityMotion { entity_id: tid, motion: lp_vec3_bytes(vx, vy, vz) }, State.Play)
-                    }
+                    let told = self.told_motion(mut target, some(old))
                     self.take_lent(mut con, lent)
-                    target.player.sync_velocity = false
-                    let (ox, oy, oz) = old
-                    target.player.vx = ox
-                    target.player.vy = oy
-                    target.player.vz = oz
+                    // As in `player_knockback`.
+                    if let (vx, vy, vz) = told {
+                        self.send(mut target, ClientboundSetEntityMotion { entity_id: tid, motion: lp_vec3_bytes(vx, vy, vz) }, State.Play)
+                        target.player.sync_velocity = false
+                        let (ox, oy, oz) = old
+                        target.player.vx = ox
+                        target.player.vy = oy
+                        target.player.vz = oz
+                    }
                 }
             }
         }
@@ -170078,12 +170099,13 @@ impl Network {
     }
 
     // The player's motion as their client is about to be told of it, `player_velocity` (CAL-2835): how a
-    // plugin left it, or none where one keeps it from them.
-    fn told_motion(mut self, con: mut Connection) -> (f64, f64, f64)? {
+    // plugin left it, or none where one keeps it from them. `before` is what it was before a hit.
+    fn told_motion(mut self, con: mut Connection, before: (f64, f64, f64)? = none) -> (f64, f64, f64)? {
         let had = (con.player.vx, con.player.vy, con.player.vz)
         if self.dry != none or not self.plugins_listen(EVENT_PLAYER_VELOCITY) { return some(had) }
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("velocity"), Tag.List([Tag.Double(had.0), Tag.Double(had.1), Tag.Double(had.2)]))
+        if let (bx, by, bz) = before { fields.insert(String("before"), Tag.List([Tag.Double(bx), Tag.Double(by), Tag.Double(bz)])) }
         let outcome = self.client_player_event(mut con, EVENT_PLAYER_VELOCITY, fields)
         if outcome.cancelled or con.closing or con.gone { return none }
         if outcome.changed("velocity") {

@@ -246,7 +246,7 @@ Hver tick utløser opptil 16 `"status_ping"`- og 16 `"pre_auth"`-hendelser. En k
 | `"player_step"` | ja | `player`, `pos` |
 | `"lectern_take"` | ja | `player`, `pos`, `item` |
 | `"book_edit"` | ja | `player`, `slot`, `before`, `after`*, `signing` |
-| `"player_game_mode"` | ja | `player`, `from`, `to`, `cause` |
+| `"player_game_mode"` | ja | `player`, `from`, `to`, `cause`, `message`*? |
 | `"player_jump"` | ja | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
 | `"elytra_boost"` | ja | `player`, `item`, `hand`, `uuid`, `nbt`, `spends`* |
 | `"egg_throw"` | nei | `player`, `uuid`, `nbt`, `hatches`*, `count`* |
@@ -254,7 +254,7 @@ Hver tick utløser opptil 16 `"status_ping"`- og 16 `"pre_auth"`-hendelser. En k
 | `"deep_sleep"` | ja | `player` |
 | `"flower_pot"` | ja | `player`, `pos`, `item`, `places` |
 | `"move_failed"` | nei | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch`, `reason`, `allowed`*, `logged`* |
-| `"player_velocity"` | ja | `player`, `velocity`* |
+| `"player_velocity"` | ja | `player`, `velocity`*, `before`? |
 | `"player_riptide"` | ja | `player`, `item`, `velocity` |
 | `"advancement_criterion"` | ja | `player`, `advancement`, `criterion`, `granted` |
 | `"advancement_done"` | nei | `player`, `advancement`, `message`*? |
