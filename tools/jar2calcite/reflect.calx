@@ -66,6 +66,9 @@ const FEW: usize = 12
 const MOST_MISSING: usize = 24
 /// How many times it looks again, as what's kept leads to more.
 const MOST_ROUNDS: usize = 40
+/// What marks a listener's methods, as a class and as an annotation.
+const EVENT_HANDLER: str = "org/bukkit/event/EventHandler"
+const HANDLER_NOTE: str = "Lorg/bukkit/event/EventHandler;"
 
 /// What a library that puts a plugin's parts together looks for, of a package whose other annotations say nothing.
 const INJECTED: [str; 3] = ["Ljavax/annotation/PostConstruct;", "Ljavax/annotation/PreDestroy;", "Ljavax/annotation/Resource;"]
@@ -265,6 +268,15 @@ struct Keeper {
     kin: Map<i32, List<i32>> = Map()
     near: Map<i32, List<i32>> = Map()
     listed: Who? = none
+    /// `who`'s answers by the values at the place, many of which have the same, and what they were found with: more
+    /// classes, names or calls can change them.
+    whos: Map<List<i32>, Who> = Map()
+    found_with: List<usize> = []
+    /// Whether a library's class is one that's meant, for as long.
+    meant: Map<i32, bool> = Map()
+    /// Whether a class has a method something looks for by its annotation, by its file. That never changes, but for
+    /// `EventHandler`, which counts once the plugin names it.
+    marks: Map<usize, (bool, bool)> = Map()
     /// The classes whose own fields Gson has been followed through, and what for, with whether that was
     /// only a guess.
     gone_through: Map<(i32, i32), bool> = Map()
@@ -433,12 +445,53 @@ impl Keeper {
         return who
     }
 
+    // Forgets what was found before there were more classes, names or calls.
+    fn look_anew(mut self, p: Program) {
+        let now = [p.classes.len(), p.named.len(), p.reflected.written.len(), p.lives].to_list()
+        if now != self.found_with {
+            self.found_with = now
+            self.whos.clear()
+            self.meant.clear()
+        }
+    }
+
     fn who(mut self, p: Program, node: usize) -> Who {
+        self.look_anew(p)
+        let ids = self.flow.ids_at(node)
+        if let had = self.whos.find(ids) {
+            return had.copy()
+        }
         let all = self.flow.expanded(node)
-        return self.who_of(p, all)
+        let out = self.who_of(p, all)
+        self.whos.insert(ids, out.copy())
+        return out
+    }
+
+    // Whether a class can be meant where any can get: a plugin's own, or one of a library's that the code
+    // names as a class, that a name the plugin wrote down is of, that the library in Calx makes for the plugin, or
+    // that has something annotated for whoever goes over it.
+    fn is_meant(mut self, p: Program, class: i32, made: List<i32>) -> bool {
+        let k = plugin_file(p, class) else return true
+        if not p.is_librarys(k) or p.named.contains(class) or p.reflected.written.contains(class) {
+            return true
+        }
+        if let had = self.meant.get(class) {
+            return had
+        }
+        let out = made.any(|of| p.is_a(class, of)) or self.has_marks(p, k)
+        self.meant.insert(class, out)
+        return out
+    }
+
+    fn has_marks(mut self, p: Program, file: usize) -> bool {
+        let is_named = if let id = p.class_ids.get(EVENT_HANDLER) { p.named.contains(id) } else { false }
+        let (by_others, by_that) = if let had = self.marks.get(file) { had } else { marks_of(p, file) }
+        self.marks.insert(file, (by_others, by_that))
+        return by_others or (is_named and by_that)
     }
 
     fn who_of(mut self, p: Program, values: List<Value>) -> Who {
+        self.look_anew(p)
         var seen = Set<i32>()
         // The types whose classes are in already, as one can come from several places.
         var below = Set<i32>()
@@ -494,12 +547,14 @@ impl Keeper {
             // get there. The others would bring the whole library along.
             let all = out.plugins.copy()
             let made = made_by_calx(p)
-            out.plugins = out.plugins.filter(|c| is_meant(p, c, made))
-            var meant = Set<i32>()
-            for c in out.plugins {
-                meant.insert(c)
+            out.plugins = []
+            for c in all {
+                if self.is_meant(p, c, made) {
+                    out.plugins.push(c)
+                } else {
+                    out.left.push(c)
+                }
             }
-            out.left = all.filter(|c| not meant.contains(c))
             out.is_many = out.plugins.len() > MANY
         }
         return out
@@ -1672,13 +1727,6 @@ impl Keeper {
     }
 }
 
-// Whether a class can be meant where any can get: a plugin's own, or one of a library's that the code
-// names as a class, that a name the plugin wrote down is of, that the library in Calx makes for the plugin, or that
-// has something annotated for whoever goes over it.
-fn is_meant(p: Program, class: i32, made: List<i32>) -> bool {
-    let k = plugin_file(p, class) else return true
-    return not p.is_librarys(k) or p.named.contains(class) or p.reflected.written.contains(class) or made.any(|of| p.is_a(class, of)) or has_marks(p, k)
-}
 
 // The classes that the library in Calx makes objects of with a static method of a jar's.
 fn made_by_calx(p: Program) -> List<i32> {
@@ -1712,13 +1760,10 @@ fn shows_all(p: Program, class: i32) -> bool {
     return if let Library(k) = p.classes[usize.wrap(class)].origin { p.lib.classes[k].is_open } else { false }
 }
 
-fn has_marks(p: Program, file: usize) -> bool {
-    for m in 0..p.files[file].methods.len() {
-        if is_marked(p, file, m) {
-            return true
-        }
-    }
-    return false
+// Whether one of a file's methods has an annotation that counts always, and whether one has `EventHandler`.
+fn marks_of(p: Program, file: usize) -> (bool, bool) {
+    let always = p.files[file].methods.any(|m| m.annotations.any(|a| counts_always(a.desc)))
+    return (always, p.files[file].methods.any(|m| m.annotations.any(|a| a.desc == HANDLER_NOTE)))
 }
 
 // Whether a class file is of Paper's Gson, which the program has from its jar then.
@@ -2004,12 +2049,16 @@ fn need_enum(p: mut Program, class: i32) {
 // which the server looks for itself, and `@Nonnull` and its kind are for whoever reads the code.
 fn is_marked(p: Program, file: usize, m: usize) -> bool {
     // A plugin that names it itself registers its listeners with code of its own.
-    if let id = p.class_ids.get("org/bukkit/event/EventHandler") {
-        if p.named.contains(id) and p.files[file].methods[m].annotations.any(|a| a.desc == "Lorg/bukkit/event/EventHandler;") {
+    if let id = p.class_ids.get(EVENT_HANDLER) {
+        if p.named.contains(id) and p.files[file].methods[m].annotations.any(|a| a.desc == HANDLER_NOTE) {
             return true
         }
     }
-    return p.files[file].methods[m].annotations.any(|a| INJECTED.any(|s| a.desc == s) or not ["Ljava/lang/", "Lorg/bukkit/event/EventHandler;", "Lorg/jetbrains/annotations/", "Ljavax/annotation/", "Lkotlin/"].any(|s| a.desc.starts_with(s)))
+    return p.files[file].methods[m].annotations.any(|a| counts_always(a.desc))
+}
+
+fn counts_always(desc: String) -> bool {
+    return INJECTED.any(|s| desc == s) or not ["Ljava/lang/", HANDLER_NOTE, "Lorg/jetbrains/annotations/", "Ljavax/annotation/", "Lkotlin/"].any(|s| desc.starts_with(s))
 }
 
 // The names of classes, without `Object` and arrays, which have nothing of their own to look for.
