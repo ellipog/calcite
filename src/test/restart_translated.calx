@@ -8,7 +8,8 @@
 /// asked back to configuration, or, for a client from before there was one, answers for it. They
 /// join again where they were, without a word. Where no plugin claims it there, or the one that does
 /// fails, they're closed, and join again with what they had. And where the restart fails, they never
-/// left.
+/// left. What plugins kept for such a connection comes back before its translator is asked, which has
+/// the last word.
 module test.restart_translated
 
 import chat.language.{Language}
@@ -16,7 +17,7 @@ import plugin.abi_v1.{AbiHandle, CALL_KIND_FRAME, CALL_KIND_PACKET, DIRECTION_CL
 import plugin.net_hooks.{FrameOp, NetActions, NetHooks, NetPlugins}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.codec.{Codec}
-import protocol.common.{ClientboundDisconnect}
+import protocol.common.{ClientboundDisconnect, ServerboundCustomPayload}
 import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
 import protocol.handshake.{ClientIntention}
 import protocol.ids.{packet_names}
@@ -24,7 +25,7 @@ import protocol.play.{ServerboundConfigurationAcknowledged}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader, Writer}
 import resources.identifier.{Identifier}
-import server.handoff.{HandedPlayer, Received, from_blob}
+import server.handoff.{HandedHooks, HandedPlayer, Received, from_blob}
 import server.network.{Network}
 import std.crypto.{RsaKey}
 import std.env.{os}
@@ -63,7 +64,9 @@ impl NetPlugins for AllButSecond {
 // Claims a connection by the host its client said it connected to, `older` for 1.20.1's protocol and
 // `newer`, `orphan` and `faulty` for 1.21.4's, each to be taken up again in play, but for a host in
 // `not_here`. Where it `answers`, it plays the part of an `older` client in configuration, which that
-// game doesn't have, and fails on the first frame for a `faulty` one.
+// game doesn't have, and fails on the first frame for a `faulty` one. Where it doesn't, it has the
+// server move what `newer`'s player steers and compare their clicks by item, and where it does, it
+// only takes the first back.
 struct ByHost {
     not_here: List<String> = []
     answers: bool = false
@@ -93,6 +96,10 @@ impl NetPlugins for ByHost {
                 out.translate_claim = some((763, TRANSLATE_FLAG_RESUME))
             } else if host == "newer" or host == "orphan" or host == "faulty" {
                 if host == "faulty" { self.faulty.insert(connection) }
+                if host == "newer" {
+                    out.server_steers = some(not self.answers)
+                    if not self.answers { out.clicks_by_item = some(true) }
+                }
                 out.translate_claim = some((769, TRANSLATE_FLAG_RESUME))
             }
             return out
@@ -192,10 +199,20 @@ fn speaking_spanish(players: List<HandedPlayer>) -> List<String> {
     return out
 }
 
+// What plugins know of Newer's connection: their client's channels, whether the server moves what
+// they steer and compares their clicks by item, and what's kept for it beside its translator's own.
+fn kept_for(players: List<HandedPlayer>) -> String {
+    for p in players {
+        if p.profile.name == "Newer" { return "{p.hooks.channels} {p.hooks.server_steers} {p.hooks.clicks_by_item} {p.hooks.states.map(|s| s.0.copy())}" }
+    }
+    return String("they aren't there")
+}
+
 // Those with a plugin that can begin in play, through a restart: handed over, and joined again in
-// the new process where they were. An `older` build hands over in format 12, without where anyone
-// connected but for the handshake that those plugins are shown again.
-fn resumed(v: Vanilla, older: bool) {
+// the new process where they were. The old one is a build that hands over in format `from`: 12 is
+// without where anyone connected but for the handshake that those plugins are shown again, and both
+// 12 and 14 without what plugins know of anyone.
+fn resumed(v: Vanilla, from: u8) {
     var old = served(v, "restart-resumed", 0, true, ByHost {})
     let names = ["Native", "Older", "Newer", "Orphan", "Faulty"]
     var at = List<usize>()
@@ -209,6 +226,7 @@ fn resumed(v: Vanilla, older: bool) {
     old.tick_n(5)
     _ = answer(mut old, "op Newer")
     old.send(at[2], packet(ServerboundChatCommand { command: "language es" }, State.Play))
+    old.send(at[2], packet(ServerboundCustomPayload { channel: Identifier.parse("minecraft:register")!, payload: "keeper:turns".to_bytes() }, State.Play))
     old.tick()
     var stood = List<String>()
     for name in names { stood.push(place(mut old, name)) }
@@ -235,14 +253,20 @@ fn resumed(v: Vanilla, older: bool) {
     var handed = old.server.handed(old.net, -1, old.port, none, 0, old.now)
     check(handed.players.len() == names.len(), "{handed.players.len()} players are handed over")
     check(speaking_spanish(handed.players) == ["Newer"], String("Newer's language isn't handed over"))
-    if older {
+    check(kept_for(handed.players) == "[keeper:turns] true true []", "handed over with what plugins know of Newer's connection: {kept_for(handed.players)}")
+    // On a server without plugins nothing knows the channels their client told of.
+    old.server.set_net_hooks(NetHooks())
+    let unknown = old.server.handed(old.net, -1, old.port, none, 0, old.now)
+    check(kept_for(unknown.players).starts_with("[] "), "handed over with channels no plugin knows: {kept_for(unknown.players)}")
+    if from < 15 {
         for p in mut handed.players {
-            p.handshake = none
-            p.pack_known = false
+            p.hooks = HandedHooks()
+            if from < 13 { p.handshake = none }
+            if from < 14 { p.pack_known = false }
         }
     }
     let blob = handed.to_blob()
-    check(blob[1 + 15 + 3] == if older { 12 } else { 14 }, "the handoff is in format {blob[1 + 15 + 3]}")
+    check(blob[1 + 15 + 3] == from, "the handoff is in format {blob[1 + 15 + 3]}")
     match from_blob(blob) {
         Received.Handed(read) => handed = read,
         Received.Refused(why) => panic("the handoff doesn't read: {why.reason}"),
@@ -308,21 +332,23 @@ fn resumed(v: Vanilla, older: bool) {
     frozen(mut rig)
     let again = rig.server.handed(rig.net, -1, rig.port, none, 0, rig.now)
     check(speaking_spanish(again.players) == ["Newer"], String("Newer's language was lost in the restart"))
+    check(kept_for(again.players) == if from < 15 { "[] false false []" } else { "[keeper:turns] false true []" }, "after the restart, what plugins know of Newer's connection: {kept_for(again.players)}")
     // So is where each connected, which for Native only a build that hands it over knows.
     var connected = List<String>()
     for p in again.players { connected.push("{p.profile.name} {if let h = p.handshake { h.host.copy() } else { String("unknown") }}") }
-    for one in [if older { "Native unknown" } else { "Native localhost" }, "Older older", "Newer newer"] {
+    for one in [if from < 13 { "Native unknown" } else { "Native localhost" }, "Older older", "Newer newer"] {
         check(connected.contains(one), "{one} isn't handed on: {connected}")
     }
     stopped(mut rig)
-    println("ok resumed{if older { " from format 12" } else { "" }}")
+    println("ok resumed{if from == 15 { String() } else { " from format {from}" }}")
 }
 
 pub fn main() {
     let v = load_vanilla_data()
     left_behind(v)
-    resumed(v, false)
-    resumed(v, true)
+    resumed(v, 15)
+    resumed(v, 14)
+    resumed(v, 12)
     println("ok")
 }
 

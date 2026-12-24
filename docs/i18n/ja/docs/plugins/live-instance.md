@@ -1,0 +1,569 @@
+---
+title: live インスタンス
+description: ネイティブプラグインのメモリを開始からアンロードまで保持し、サーバースレッドでワールド、エンティティ、プレイヤーをその場で変更する方法と、注意すること。
+---
+
+# live インスタンス
+
+`live` 権限を持つプラグインには、live インスタンスが 1 つあります。これは、呼び出しと呼び出しの間もメモリに残る、プラグイン自身の値です。サーバーはこれをサーバースレッドで呼び出し、`live_*` 関数で変えたものはその場で変わるので、次の行ではもう新しいブロック、エンティティ、スタックを読み取れます。1 つの変更が同じティックの中で次の変更につながるような、独自の機械、ネットワーク、乗り物を持つ MOD のためのものです。
+
+持てるのは、SDK 1.22 以降でビルドしたネイティブプラグインだけです。`abi.live_call` には SDK のネイティブ部分が必要です。それ以外のプラグインに `live` が許可されていると、サーバーはそのプラグインを読み込みません。
+
+## 使いどころ {#when-to-use-one}
+
+| live インスタンスを使うもの | 通常の API を使うもの |
+| --- | --- |
+| 状態を構造体として保持し、毎ティック計算するブロックとエンティティ。 | コマンド、チャット、権限、経済、保護など、イベントに反応して終わるプラグイン。 |
+| 1 ティックの中でスタックを 5 つのコンテナに通すような、前の変更の結果で決まる変更。 | 呼び出しの終わりまで待てる変更。`block_set` や `blocks_write` を使います。 |
+| ブロックが何かをする前の、あらゆるブロックのあらゆる使用のように、イベントにはないきっかけ。 | プレイヤーの行動の取り消しや変更。[イベント](events.md)とその優先度を使います。 |
+| 独自のスロットを持つメニューと、独自の MOD を入れたクライアント。 | バニラのクライアントでのチェストメニューとダイアログ。[インベントリ](inventories.md)を使います。 |
+
+次の点でも、通常の API のほうが優れています。
+
+- 失敗したハンドラーは何も変えません。失敗した live 呼び出しがすでに変えたものは、変わったままです。
+- ハンドラーにはティックの予算があるので、遅いプラグインは止められます。live 呼び出しは、サーバーを 1 分間待たせることがあります。
+- [`@save`](data-and-config.md) で持つレコードは自動で保存されます。live インスタンスがメモリに持つものは、書き出さなければ失われます。
+- ハンドラーの実行中は、できるところではティックのほかの処理が進みます。live 呼び出しの間は、ティックの残りが待ちます。
+- プラグインを [WebAssembly](wasm.md) としてもビルドできます。
+
+live インスタンスを持つプラグインでも、通常の API の大部分を使えます。[通常の API](#the-ordinary-api) を参照してください。
+
+## 例 {#example}
+
+クリスタルを使うと、1 回の呼び出しで、その上に最大 8 ブロックの高さのガラスの柱が伸びます。インスタンスは、開始してから伸ばしたブロックの数を覚えています。
+
+```calx
+import calcite.{AbiError, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_NEIGHBORS, BlockUseCall, CALL_KIND_CALLBACK, CALL_KIND_LIVE, GlobalCtx, LIVE_CALL_START, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LiveCtx, REGISTRY_BLOCK, REGISTRY_ITEM, STATUS_BAD_ARGUMENT, World}
+import calcite.abi
+import calcite.attrs.{plugin}
+import calcite.kit.{Part, to_bytes}
+import std.nbt.{parse_snbt}
+
+@plugin(id: "crystals", name: "Crystals", version: "0.1.0", api: "1.22")
+pub struct Crystals {
+    crystal: Crystal
+}
+
+pub struct Crystal {}
+
+impl Part for Crystal {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try ctx.registry_register(REGISTRY_BLOCK, String("crystal"), try nbt(#"{shown: "minecraft:amethyst_block", hardness: 1.5f, item: "crystals:crystal", callbacks: ["use"]}"#))
+        _ = try ctx.registry_register(REGISTRY_ITEM, String("crystal"), try nbt(#"{block: "crystals:crystal", base: "minecraft:amethyst_block"}"#))
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_LIVE and kind != CALL_KIND_CALLBACK { return none }
+        return some(abi.live_call(token, kind, target, u32.wrap(data.len()), create))
+    }
+}
+
+fn create() -> dyn abi.LiveInstance { return Grower {} }
+
+/// Stays in memory between calls.
+struct Grower {
+    air: u32 = 0
+    glass: u32 = 0
+    grown: i32 = 0
+}
+
+impl abi.LiveInstance for Grower {
+    fn call(mut self, ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+        let c = LiveCtx { token: ctx }
+        var input = List<u8>()
+        if input_len > 0 {
+            let n = abi.invocation_input(ctx, mut input)
+            if n < 0 { return n }
+        }
+        match self.run(c, kind, target, input) {
+            ok(handled) => if handled { return abi.invocation_output(ctx, [1]) },
+            // A negative status is a fault, so a failed call is only logged.
+            err(e) => if let err(_) = c.log(LOG_LEVEL_ERROR, "call {kind} {target}: {e.name()}") {},
+        }
+        return 0
+    }
+}
+
+impl Grower {
+    fn run(mut self, c: LiveCtx, kind: u32, target: u64, input: List<u8>) -> bool ! AbiError {
+        if kind == CALL_KIND_LIVE {
+            if u32.wrap(target) == LIVE_CALL_START {
+                self.air = try c.block_state_resolve("minecraft:air")
+                self.glass = try c.block_state_resolve("minecraft:glass")
+            }
+            return false
+        }
+        // The crystal lists one callback, `use`. The input starts with the callback's bit.
+        let u = BlockUseCall.read(input, 4)
+        let world = World { raw: u.world }
+        for y in u.y + 1..u.y + 9 {
+            if (try c.live_block_get(world, u.x, y, u.z)) != self.air { break }
+            if try c.live_block_set(world, u.x, y, u.z, self.glass, BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS) { self.grown += 1 }
+        }
+        try c.log(LOG_LEVEL_INFO, "{self.grown} blocks grown")
+        return true
+    }
+}
+
+fn nbt(snbt: str) -> List<u8> ! AbiError {
+    let ok(tag) = parse_snbt(String(snbt)) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    return to_bytes(tag)
+}
+```
+
+[live showcase サンプル](../../../../../plugins/samples/live_showcase/live_showcase.calx)はさらに進んだ例です。毎ティック動き、数値を保存し、隣のブロックに渡し、コンパレーターに見せる、ブロックエンティティ付きのブロックです。
+
+## 権限とマニフェスト {#capability-and-manifest}
+
+`plugins/<id>.toml`、またはバンドルの `plugin.toml` で `live` を要求します。
+
+```toml
+id = "crystals"
+version = "0.1.0"
+api_version = "1.22"
+capabilities = ["live", "registries"]
+```
+
+`live` は、すべての `live_*` 関数を対象とします。ほかの関数には、いつもどおりそれぞれの権限が必要です。ブロックとアイテムの登録には `registries`、独自の MOD を入れたクライアントだけが知るブロックやメニューと、そのクライアントへのペイロードには `modded_clients`、`async_file` には `files` が必要です。
+
+`require-trusted-plugins=true` のときは、運営者がプラグインを `trusted-plugins` に載せるか、`live` を許可する必要があります（[権限](capabilities-and-budgets.md#capabilities)）。権限がなくてもプラグインは読み込まれますが、サーバーは live インスタンスを呼び出しません。運営者に知らせるには、`part_load` で `has_capability(CAP_LIVE)` を確認します。`has_feature(FEATURE_LIVE)` は、サーバーが live インスタンスに対応しているかどうかを返します。これは ABI 1.22 で加わりました。
+
+`calx.toml` では、`LiveInstance` と `live_call` を含む `calcite.abi` モジュールの使用をパッケージに許可します。
+
+```toml
+[package]
+name = "crystals"
+version = "0.1.0"
+allow_unsafe_modules = ["calcite.abi"]
+```
+
+## 受け取る呼び出し {#the-calls-it-gets}
+
+`abi.live_call` は呼び出しをインスタンスに渡し、最初の呼び出しのときに `create` でインスタンスを作ります。live 呼び出し用の属性はないので、どの種別の呼び出しを渡すかはパートの `part_call` が選びます。それ以外には `none` を返すと、プラグインのほかのパートに届きます。
+
+| 種別 | 届くとき | `live_*` 関数 |
+| --- | --- | --- |
+| `CALL_KIND_LIVE` | サーバーがすべての live インスタンスに知らせること。ターゲットは `LIVE_CALL_*` の番号です。 | 使えます |
+| `CALL_KIND_CALLBACK` | プラグインのブロック、アイテム、エンティティの種類の[コールバック](registries.md#callbacks)。ターゲットはその種類のレジストリエントリです。入力はコールバックのビット（リトルエンディアンの `u32`）と、それに続くレイアウトです。 | 使えます |
+| `CALL_KIND_COMMAND` | スコープ `live` で登録したコマンド。 | 使えます |
+| `CALL_KIND_EVENT`、`CALL_KIND_TASK`、`CALL_KIND_MESSAGE`、`CALL_KIND_ASYNC` とそのほか | ほかのプラグインと同じです。インスタンスのメモリは使えますが、呼び出しはリージョンかグローバルのスコープです。 | 使えません、`wrong_scope` |
+
+ワールド生成の呼び出しと生のパケットのフレーム（`CALL_KIND_FRAME`）は別の場所で実行され、インスタンスを使えません。渡さないでください。
+
+コマンドは、[`command_spec`](commands-and-permissions.md) のスコープを `"live"` にすると live インスタンスに届きます：`command_spec([String("crystals")], [], -1, "", "live")`。コンソールとプレイヤーが実行できます。`@command` ではできません。
+
+### live 呼び出し {#live-calls}
+
+| 呼び出し | いつ | 応答 |
+| --- | --- | --- |
+| `LIVE_CALL_START` | ワールドが開いた後、またはインスタンスが開始し直すとき。常に最初の呼び出しです。 | |
+| `LIVE_CALL_RELOAD` | データパックが読み込み直されました。タグとレシピを読み直してください。 | |
+| `LIVE_CALL_LEVEL_TICK` | ワールドのブロックエンティティがティックを終えました。 | |
+| `LIVE_CALL_TICK_END` | すべてのワールドがティックを終えました。 | |
+| `LIVE_CALL_CHUNK_LOAD`、`LIVE_CALL_CHUNK_UNLOAD` | プラグインのブロックエンティティがあるチャンクが完全に読み込まれたとき、またはそうでなくなったとき。 | |
+| `LIVE_CALL_CHUNK_WATCH` | そのようなチャンクがプレイヤーのクライアントに送られる直前。 | |
+| `LIVE_CALL_SAVE`、`LIVE_CALL_STOP` | サーバーがすべてを保存する直前。サーバーが止まるときやプラグインがリロードされるときは、その後に `stop` が来ます。 | |
+| `LIVE_CALL_BLOCK_ENTITY_DATA` | サーバーがプラグインのブロックエンティティに NBT を入れました。 | |
+| `LIVE_CALL_BLOCK_ENTITY_READ` | サーバーがブロックエンティティを読み取る直前。 | |
+| `LIVE_CALL_BLOCK_FIT` | `/setblock`、`/fill`、構造物が、`shape` コールバックを持つブロックを置くとき。 | その場所でのステート。 |
+| `LIVE_CALL_USE_BLOCK`、`LIVE_CALL_ITEM_USE_ON`、`LIVE_CALL_ITEM_USE`、`LIVE_CALL_USE_ENTITY`、`LIVE_CALL_ATTACK_BLOCK`、`LIVE_CALL_ATTACK_ENTITY` | プレイヤーのクリック。何かが起きる前です。`use_block`、`item_use`、`use_entity` と攻撃は、どのブロック、アイテム、エンティティでも届きます。`item_use_on` はプラグイン自身のアイテムで届きます。 | 処理したなら 1 のバイト。`use_block` は 2 も受け付けます。リファレンスを参照してください。 |
+| `LIVE_CALL_BLOCK_MINED`、`LIVE_CALL_ENTITY_HIT` | プレイヤーがブロックを壊したとき、または生きているエンティティを攻撃したとき。 | |
+| `LIVE_CALL_PROJECTILE_HIT` | 飛び道具がブロックに当たったとき。プラグインのブロックに `projectile` コールバックを持つものがある場合だけです。 | |
+| `LIVE_CALL_MENU_CLICK`、`LIVE_CALL_MENU_BUTTON`、`LIVE_CALL_MENU_CLOSE` | プレイヤーがプラグインのメニューを使ったとき。 | |
+| `LIVE_CALL_PLAYER_JOIN`、`LIVE_CALL_PLAYER_LEAVE` | プレイヤーがワールドに入ったとき、または退出する直前。 | |
+| `LIVE_CALL_PAYLOAD` | クライアントが、プラグインの名前空間のチャンネルでペイロードを送ったとき。 | |
+| `LIVE_CALL_ENTITY_LOAD`、`LIVE_CALL_ENTITY_UNLOAD`、`LIVE_CALL_ENTITY_SAVE`、`LIVE_CALL_ENTITY_SEEN`、`LIVE_CALL_ENTITY_DISMOUNT` | プラグインの種類のエンティティが現れたとき、いなくなったとき、保存される直前、プレイヤーの視界に入ったとき、乗り手が降りたとき。 | 後ろの 3 つは[エンティティ](#entities)を参照してください。 |
+| `LIVE_CALL_ENTITY_TICK`、`LIVE_CALL_ITEM_COME` | `live_entity_watch` で求めたもの。 | |
+| `LIVE_CALL_LIVING_DROPS` | モブが死んだとき。 | 1 のバイト、続いて本来のドロップの代わりに落とすスタック。 |
+| `LIVE_CALL_CONTAINER_READ`、`LIVE_CALL_CONTAINER_MAY`、`LIVE_CALL_CONTAINER_FITS`、`LIVE_CALL_CONTAINER_SET` | ホッパー、ドロッパー、クラフターがプラグインのブロックを使うとき。 | [コンテナ](#containers-and-stacks)を参照してください。 |
+| `LIVE_CALL_MAP_MARK_CHECK` | プラグインの印がある場所で地図が描き直されたとき。 | [地図の印](#marks-on-maps)を参照してください。 |
+| `LIVE_CALL_CRAFT` | クラフトのグリッドを、プラグインのレシピの種類と照合するとき。 | [データパック](registries.md#in-a-data-pack)を参照してください。 |
+
+各呼び出しの入力は[リファレンス](../../../../../docs/plugins/api/types.md#livecall)にあります。`BlockUseCall` や `LiveMenuCall` のように SDK にレコードがある入力は、その `read(input, at)` で読み取ります。ほかは `std.bytes` の `u32_le` と `u64_le` で読み取ります。プラグインが何も応答しなければ、サーバーはプラグインがないものとして進むので、応答があるときだけ `invocation_output` を呼び出してください。応答がプラグインが処理したかどうかで始まるものでは、それは 1 バイトです。
+
+チャンクの入力は、ワールドとチャンクの 16 バイトと、それに続くブロックエンティティごとの 16 バイトです。
+
+```calx
+fn places(input: List<u8>) -> List<(i32, i32, i32)> {
+    var all = List<(i32, i32, i32)>()
+    var at = 16usize
+    while at + 16 <= input.len() {
+        all.push((i32.wrap(u32_le(input, at)), i32.wrap(u32_le(input, at + 4)), i32.wrap(u32_le(input, at + 8))))
+        at += 16
+    }
+    return all
+}
+```
+
+## インスタンスの一生 {#the-life-of-an-instance}
+
+1. **読み込み。** `part_load` は、どのワールドも開いていないうちに、通常のヒープで実行されます。ブロック、アイテム、コマンド、チャンネルはここで登録します。ここでメモリに持ったものは、インスタンスには届きません。
+2. **開始。** ワールドが開くとインスタンスが作られ、`start` を受け取ります。続いて、プラグインのブロックエンティティがある読み込み済みチャンクごとに `chunk_load`、プラグインの種類のエンティティごとに `entity_load`、プレイヤーごとに `player_join` が届きます。
+3. **実行。** ティック、コールバックなど。
+4. **停止。** 最後の保存の前に `save`、続いて `stop` が届きます。メモリはサーバーとともに解放されます。
+
+事前に準備された `/restart` は、ワールドを新しいプロセスに引き渡します。古いインスタンスはその前に `save` を受け取りますが、`stop` は受け取りません。新しいプロセスは自分のインスタンスを開始します。再起動に失敗した場合、古いインスタンスはメモリ上の内容をすべて保ったまま続行します。プレイヤーはゲームに残り、プラグインの MOD を入れているプレイヤーのチャンネルと ID もそのまま使われます。プラグインが登録する内容や `pack_registry_send` が送った内容が変わった場合は、全員が再設定され、短いロード画面が表示されます。
+
+`/plugin reload` はインスタンスを置き換えます。古いインスタンスは、サーバーが止まるときと同じように、エンティティの `entity_save`、`save`、`stop` を受け取ります。その後、`on_unload` がインスタンスなしで、通常のヒープで実行されます。新しいインスタンスは、パートが渡せばグローバルスコープで種別 `CALL_KIND_RELOAD` の呼び出しを受け取り、続いて `start` と、再起動の後と同じように、すでにあるものすべての `chunk_load`、`entity_load`、`player_join` を受け取ります。メニューは閉じられます。古いバージョンが止まった後で新しいバージョンが断られると、古いインスタンスのメモリはまだ残っていて、もう一度 `start` などを受け取ります。ですから、`start` ですべてを空にしてください。ブロックを登録するプラグインは、[リロードの規則](reloading.md#when-its-refused)が許す場合だけリロードできます。
+
+### ティック {#ticks}
+
+`level_tick` は、ブロックエンティティのティックのすぐ後に、ワールドごとに順に届きます。`/tick freeze` でティックが止まっている間と、300 ティックの間だれもおらず、チャンクを強制的に読み込むものもないワールドでは届きません。`tick_end` は、止まっていてもいなくても、毎ティック 1 回届きます。機械は `level_tick` で動かします。変わったものの送信と、ファイルの読み取り結果の受け取りは `tick_end` で行います。
+
+読み込まれたチャンクがすべてティックするわけではありません。`live_chunk_state` はビットを返します。1 は完全に読み込み済み、2 はブロックがティックする、4 はエンティティがティックするという意味です。バニラと同じように、ブロックエンティティが動く前に 2 を確認してください。
+
+### チャンク {#chunks}
+
+`chunk_load` と `chunk_unload` は、プラグインのブロックエンティティがあるチャンクでだけ届きます。`chunk_load` では、それぞれを `live_block_entity_read` で読み取ります。保存されないもの、つまり `live_signal_set` の信号と `live_block_boxes` の箱を設定し直してください。`chunk_unload` では、変わったものを書き出し、ブロックエンティティを忘れます。呼び出しの間、ブロックエンティティはまだ読み書きできますが、チャンクのブロックはすでに `not_found` を返します。
+
+チャンクより長い構造物や機械は、一部だけが読み込まれていることがあります。`live_block_get` と `live_blocks_read` は、完全には読み込まれていないチャンクに `not_found` を返します。それは空気ではありません。チャンクが読み込まれてから、もう一度確認してください。
+
+### 保存 {#saving}
+
+メモリは保存されません。保存されるのは次のものです。
+
+| 何 | どこ |
+| --- | --- |
+| ブロックの状態 | そのブロックエンティティ。`live_block_entity_write` を使います |
+| エンティティの状態 | エンティティ。`live_entity_keep` を使います |
+| 地図の印 | 地図。`live_map_mark` を使います |
+| プラグイン自身のもの | `data_write` のレコード、または `async_file` のファイル |
+
+ブロックエンティティを毎ティック書き込むと遅くなります。変わったと印を付けておき、求められたとき、つまり `save`、`stop`、`chunk_unload`、`chunk_watch`、`block_entity_read` で書き込んでください。最後のものによって、`/data get block` と `/clone` が今の状態を見られます。
+
+`data_write` は、それを含む呼び出しが失敗しなかったときだけ有効です。サーバーは止まるときに、まだ進行中のファイル操作を取り消すので、ファイルの書き込みを `stop` まで残さないでください。
+
+### 障害 {#faults}
+
+パニックを起こした呼び出しや予算を使い切った呼び出しは止められ、インスタンスのメモリは解放されます。`live_*` 関数でワールドに加えた変更は残ります。通常の API に求めたものは破棄されます。開いていたメニューは閉じられます。次の呼び出しで新しいインスタンスが作られ、上のとおりに開始します。たいていは同じティックの中です。
+
+負のステータスを返した呼び出しも障害ですが、メモリは解放されません。同じインスタンスが、もう一度 `start`、`chunk_load` などを受け取ります。ですから、`start` ですべてを空にしてください。そうしないと、ブロックエンティティがそれぞれ 2 つずつになります。それよりも、負のステータスを返さないでください。例のように、エラーをログに記録して 0 を返します。
+
+60 秒間に 5 回障害が起きると、プラグインはサーバーが再起動するまで[無効](capabilities-and-budgets.md#faults)になります。そのとき、呼び出しはもう実行されないので、インスタンスは `save` も `stop` も受け取りません。ブロックエンティティ、エンティティ、レコードに書き込んでいなかったものは失われます。ブロックは残りますが、何もしません。
+
+## 変更が引き起こすこと {#what-a-change-sets-off}
+
+サーバーは、プラグインのブロックのコールバックをキューに入れ、それを引き起こしたステップ（プレイヤーのパケット、コマンド、予約されたティック）が終わるときに順に呼び出します。関数では、コマンドの 1 つ 1 つがステップです。live 呼び出しの中で別の live 呼び出しはできないので、プラグイン自身の変更が引き起こしたものも待ちます。受け取る方法は 2 つあります。
+
+- 変更のすぐ後に、呼び出しの中で `live_event` を使って取り出します。待っているもののうち最初の 1 つを返します。8 バイトのターゲットと、コールバックが受け取るはずの入力で、残りがなければ空です。ワールドはその順番で、同じワールドの中では古いものから来ます。ターゲットが 0 なら、プラグインのエンティティから乗り手が降りたこと、つまり `LIVE_CALL_ENTITY_DISMOUNT` で、その入力が続きます。
+- そのままにします。取り出さなかったものは、呼び出しが終わってから、それぞれ別の呼び出しとして届きます。ダメージを受ける落下の `fall_on` は、サーバーが応答を待つので、いつもこの形で届きます。
+
+`drops` はブロックの `remove` より前に届くので、サーバー自身のブロックエンティティはもうなくても、インスタンスにはそれについて持っていたものが残っています。`live_event` で取り出したときは応答しません。`live_item_spawn` で自分でスタックを落としてください。別の呼び出しとして届いたときは、スタックで応答します。
+
+取り出すと、バニラの順序が保たれます。バニラでは、`setBlock` の後には、隣のブロックはもう知らされています。
+
+```calx
+/// Sets a block, then deals with what that set off among the plugin's blocks.
+fn set_block(c: LiveCtx, world: World, x: i32, y: i32, z: i32, state: u32) ! AbiError {
+    _ = try c.live_block_set(world, x, y, z, state, BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS)
+    var due = List<(u64, List<u8>)>()
+    loop {
+        let one = try c.live_event()
+        if one.is_empty() { break }
+        due.push((u64_le(one, 0), one[8..].copy()))
+    }
+    // Take them all before acting on any, since acting sets off more.
+    for (target, input) in due { try happened(c, target, input) }
+}
+```
+
+どちらの場合も、そのときにはブロックが別のものになっていたり、なくなっていたりすることがあるので、何かする前に確かめてください。コールバックが示すエンティティも、同じティックの中でいなくなっていることがあり、そのときは読み取れません。
+
+互いに引き起こし合うコールバックの連鎖は、1 つのワールドで 512 回に達すると、ログに警告を残して止まります。
+
+届くのは、ブロックの定義の `callbacks` に並べたコールバックだけです。そこに `neighbor` がないブロックには、隣のブロックのことは知らされません。
+
+次のものも、引き起こした呼び出しの後に届きます。その呼び出しが加えたり取り除いたりしたエンティティの `entity_load` と `entity_unload`、ほかの原因で閉じたメニューの `menu_close`、倒したモブの `living_drops` です。`live_menu_close` と、`live_block_entity_write` が書き込んだものは、プラグインには知らされません。
+
+## ブロック {#blocks}
+
+位置は、ワールドのハンドルに続く 3 つの `i32` です。ワールドは、ほとんどの呼び出しに付いてきます。`live_worlds` は一覧を返し、`world_by_name("minecraft:overworld")` は 1 つを見つけます。
+
+| 関数 | すること |
+| --- | --- |
+| `live_block_get`、`live_blocks_read` | 1 つのステート、または最大 4,096 ブロックの箱を読み取ります。 |
+| `live_block_set` | バニラの `setBlock` のように、`BLOCK_UPDATE_*` フラグ付きでステートを設定します。何も変わらなければ false を返します。 |
+| `live_block_break` | パーティクルと音を出し、求めればドロップも出して、ブロックを壊します。 |
+| `live_block_update` | ブロックが変わったことを、`LIVE_UPDATE_*` に応じて、隣のブロック、コンパレーター、クライアントに知らせます。 |
+| `live_block_shape`、`live_survives` | あるステートが別のステートの隣で何になるか、その場所に存在できるか。 |
+| `live_block_boxes` | 定義に `own_shape` があるブロックに、個別の衝突判定と輪郭の箱を与えます。ステートの `collision` が空なら輪郭だけになり、ものはそのまま通り抜けます。 |
+| `live_signal`、`live_signal_set` | レッドストーン信号を読み取り、プラグインのブロックが出す信号を設定します。 |
+| `live_tick_schedule`、`live_fluid_tick` | その場所のブロックや液体のティックを予約します。ブロックは最大 72,000 ティック先までです。 |
+| `live_block_entity_read`、`live_block_entity_write`、`live_block_entity_client` | ブロックエンティティの保存データと、クライアントが受け取るもの。 |
+| `live_chunk_state`、`live_chunk_watchers` | チャンクがどこまで読み込まれているか、だれに見えているか。 |
+| `live_drops`、`live_tree` | ブロックが何を落とすか、苗木が何に育つか。 |
+| `live_block_projectile` | バニラのブロックを飛び道具に反応させます。 |
+| `live_block_placed` | ベッドのもう半分のように、ブロックが置かれた後にすることをします。`live_block_set` の後に呼び出してください。 |
+
+すでにあるステートで `live_block_set` を呼び出しても、何も起きません。同じブロックの別のステートにすると、ブロックエンティティは残り、`remove` は呼ばれませんが、バニラの `onPlace` と同じく `place` は届きます。`place` では、そのブロックをもう知っているかどうかを確かめるか、`BLOCK_UPDATE_SKIP_ON_PLACE` を渡してください。
+
+`remove` の呼び出しの `moved` に `BLOCK_PLACE_FLAG_SKIP_SIDE_EFFECTS` があるときは、ブロックエンティティが持っていたものを何も落とさないでください。`/setblock`、`/fill`、`/clone`、ピストンは、`destroy` のときを除き、このようにブロックを取り除きます。`BLOCK_UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS` を付けた `live_block_set` も同じです。
+
+`live_signal_set` の信号は、ブロックのステートの信号に置き換わります。`weak` と `strong` は面ごとに 4 ビットで、面 0（下）が最下位です。`analog` はコンパレーターが読み取る値で、0 から 15、なしなら -1 です。コンパレーターがブロックを見るには、定義に `analog: 1b` が必要です。この関数はどこにも知らせないので、後で `LIVE_UPDATE_NEIGHBORS` か `LIVE_UPDATE_COMPARATORS` を付けて `live_block_update` を呼び出してください。
+
+### ブロックエンティティ {#block-entities}
+
+ブロックは `block_entity` でブロックエンティティの種類を指定し、種類は `blocks` でブロックを指定します。ブロックエンティティは、サーバーがブロックと一緒に作り、取り除くので、自分で作るものはありません。インスタンスは、ワールドと位置ごとに自分の構造体を持ちます。
+
+`live_block_entity_write` は、保存データとクライアントが受け取るデータを、それぞれ名前のないバイナリ NBT のコンパウンドで受け取ります。空のバイト列なら、その部分はそのままです。書き込みのたびにコンパウンド全体が置き換わるので、すべてを書き込んでください。`send` を付けると、そのチャンクが見えている全員に、クライアントの部分がすぐに送られます。
+
+```calx
+/// Saves a machine, and shows it to those who see it.
+fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, lit: bool) ! AbiError {
+    try c.live_block_entity_write(world, x, y, z, try nbt("\{heat: {heat}\}"), try nbt("\{lit: {lit}\}"), true)
+}
+```
+
+コマンド、構造物、アイテムは、確認なしにブロックエンティティに NBT を入れます。`block_entity_data` がそれを知らせ、ワールド、位置、ステートの 24 バイトの後にデータが続きます。これは `place` の後に届きますが、`strict` 付きの `/setblock` と `/fill` は `place` を省くので、知らないブロックエンティティはここでも受け入れてください。
+
+## エンティティ {#entities}
+
+| 関数 | すること |
+| --- | --- |
+| `live_entities`、`live_entity` | 箱の中のエンティティを `LIVE_ENTITIES_*` の種別で、または 1 体を、`LiveEntity` として返します。 |
+| `live_entity_by_uuid`、`live_entity_numbered` | UUID で、またはクライアントのパケットが示すネットワーク ID で 1 体を見つけます。 |
+| `live_entity_spawn`、`live_item_spawn`、`live_entity_remove` | エンティティを加える、スタックを落とす、エンティティを取り除く。 |
+| `live_entity_place`、`live_entity_move`、`live_entity_motion`、`live_entity_level` | ある場所に置く、ブロックが許すところまで動かす、速度を設定する、別のワールドに移す。 |
+| `live_entity_set` | `LIVE_FIELD_*` の数値を 1 つ設定します。ハート半分単位の体力、ティック単位の炎、ブロック単位の落下距離など。 |
+| `live_entity_read`、`live_entity_write` | 保存データを、`/data` と同じように読み取り、マージします。ほかの関数より遅くなります。 |
+| `live_entity_kept`、`live_entity_keep` | どのエンティティにも持たせられる、プラグイン自身のデータ。エンティティと一緒に保存されます。 |
+| `live_entity_hurt`、`live_entity_attacked`、`live_entity_effect`、`live_entity_event`、`live_entity_swing` | ダメージを与える、攻撃の後に起きることをする、効果を与える・取り除く、イベントをクライアントに送る、腕を振らせる。 |
+| `live_entity_ride`、`live_entity_riders`、`live_entity_seat`、`live_entity_held` | 乗ること、乗っているもの、乗り手が座る位置。 |
+| `live_entity_stack`、`live_entity_stack_set` | 手に持つもの、身に着けているもの、またはそれ自体のスタック。`LIVE_SLOT_*` で指定します。 |
+| `live_entity_slot`、`live_entity_client`、`live_entity_spawn_data`、`live_entity_extra` | クライアントに伝えること：同期される値、見え始めたときのデータ、MOD 独自のスポーンパケット、プラグインのものではないエンティティの同期値。 |
+| `live_entity_box`、`live_entity_through`、`live_entity_block_effects` | 当たり判定、通り抜けるブロック、中にいるブロックがそのエンティティにすること。 |
+| `live_entity_watch` | ある種類のバニラのエンティティの `entity_load`、`entity_unload`、`entity_tick`、または `item_come` を求めます。 |
+| `live_watchers` | それが見えているプレイヤー。 |
+| `live_collide`、`live_clip` | 箱がどこまで動けるか、線が何に当たるか。 |
+
+プラグインのエンティティの種類は、読み込み時に[登録](registries.md#what-can-be-registered)します。状態の持ち方はブロックエンティティと同じで、メモリの構造体と、残したいもののための `live_entity_keep` です。`entity_unload` では、もう何も残せません。変わるたびに残すか、エンティティが保存や読み取りをされる直前に届く `entity_save` に、残す NBT で応答してください。
+
+```calx
+/// Puts a cart of the plugin's at a place, with what it carries kept on it.
+fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f64, load: i32) -> Entity ! AbiError {
+    let cart = try c.live_entity_spawn(world, kind, Location { world: world.raw, x: x, y: y, z: z, yaw: 0.0f32, pitch: 0.0f32 }, [])
+    try c.live_entity_keep(cart, try nbt("\{load: {load}\}"))
+    return cart
+}
+```
+
+ハンドルは、エンティティがそのワールドにいる間は有効です。別のワールドに移ると、そこでは別のハンドルを持つ別のエンティティになり、そのハンドルは `live_entity_level` が返します。プレイヤーのハンドルは変わりません。エンティティがいなくなると、関数は `not_found` を返します。これはエラーではなく、毎回確かめるべきことです。
+
+`entity_dismount` では、乗り手を降ろす場所をプラグインが決められます。`Vec3` で応答するか、何も応答せずサーバーの場所に任せます。`entity_seen` は、`live_entity_spawn_data` で `when_seen` を付けて求めたエンティティでだけ届き、そのプレイヤーに送るペイロードで応答します。プラグインの種類のエンティティは、`entity_load` の後にはじめてクライアントに送られるので、そこで設定したものは、`/summon` で加えられたエンティティでも間に合います。
+
+## プレイヤー {#players}
+
+| 関数 | すること |
+| --- | --- |
+| `live_player` | 位置、届く距離、ゲームモード、選択中のスロット、満腹度、レベル、フラグを `LivePlayer` として返します。 |
+| `live_player_stack`、`live_player_stacks`、`live_player_stack_set`、`live_player_give` | インベントリ。スロットは 0 から 40 です。 |
+| `live_player_cooldown`、`live_player_using` | アイテムのクールダウンと、使用ボタンを押し続けること。 |
+| `live_player_grant`、`live_player_stat_add`、`live_player_stat_value` | 進捗の条件を与える、統計に加える、統計を読み取る。 |
+| `live_may_build`、`live_may_build_as`、`live_may_use` | スポーン地点の保護、ワールドボーダー、ほかのプラグインの保護が、そのプレイヤーやオンラインでない人にブロックの変更を許すかどうかと、ゲームモードが許すかどうか。 |
+| `live_guarded` | ある位置にあるものをプラグイン自身が変えることを、ほかのプラグインの保護が許すかどうか。 |
+
+プレイヤーにはハンドルが 2 つあります。`live_player` が受け取る自分のハンドルと、エンティティの関数が受け取る、そのエンティティのハンドル `LivePlayer.entity` です。バニラがまだ確認していないところでプレイヤーのためにブロックを変える前に、`live_may_build` と `live_may_use` を呼び出してください。`live_block_set` では、サーバーはどちらも確認しません。ただし、ほかのプラグインが `world_guards_set` でプラグインから保護しているものは変わりません。そこでブロック、エンティティ、コンテナを変えようとすると `conflict` になり、`live_block_set` と `live_block_break` は false を返し、`live_act` は何もしません。そこにあるプラグイン自身のエンティティとブロックエンティティは変えられますが、加えることはできません。
+
+何かを移すプラグインは、ある呼び出しで取り出し、別の呼び出しで渡します。このとき、最初の呼び出しだけが拒否されることがあります。保護された場所の端にある機械は、そこのチェストを中身ごと複製したり、そこに落ちているアイテムを毎 tick 複製したりしてしまいます。そのため、取り出したり渡したりする前に、それぞれの位置を `live_guarded` で確認し、保護されているものはないものとして扱ってください。プラグインが何も変えられない位置では 2、保護されているのがほかの位置だけなら 1、ワールドに保護されているものが何もなければ 0 を返し、0 なら確認は 1 回で足ります。
+
+ほかのプラグインのイベントのうち、live 呼び出し中に発火するのは `"entity_damage"` と `"entity_heal"` だけです。そのハンドラーは、呼び出しがプレイヤーやモブに与えるダメージや回復を変更したり、キャンセルしたりできます。攻撃がキャンセルされると `live_entity_hurt` は false を返し、押し出しも `entity_hit` もドロップもありません。先に確認されるのは保護です。保護で拒否された攻撃では、どのハンドラーも呼ばれません。プラグイン自身のこの 2 つのハンドラーは、自分の live 呼び出し中には実行されません。その呼び出しから使われているサービスのプラグインや、その呼び出しが発火したイベントを処理しているプラグインのハンドラーも同じです。プラグインの型のエンティティでは発火せず、いつもどおり `hurt` コールバックが呼ばれます。ハンドラーによる変更は live 呼び出しの後に適用されますが、攻撃を受けているプレイヤーに渡したものだけはすぐに使われます。このときハンドラーはチャンクの読み込みもワールドの作成もできず、かかった時間は live 呼び出しの時間に数えられます。
+
+クリックの呼び出しは、サーバーがクリックに対して何かをする前に届きます。1 で応答すると、処理は済んだことになり、ブロックは使われず、アイテムは置かれず、ほかのプラグインの live インスタンスにも尋ねません。自分に関わるクリックにだけ、そう応答してください。
+
+## コンテナとスタック {#containers-and-stacks}
+
+スタックは、アイテムの実行時 ID（リトルエンディアンの `u32`）、個数（リトルエンディアンの `i32`）、コンポーネントがあればその名前のない NBT の順です。0 バイトは空のスタックです。アイテムの実行時 ID は、`id_resolve(REGISTRY_ITEM, ...)` が返すハンドルの下位 32 ビットです。
+
+| 関数 | すること |
+| --- | --- |
+| `live_container`、`live_container_read`、`live_container_set` | ある位置のチェスト、かまど、そのほかのコンテナ：スロットの数、中身、スロットの設定。 |
+| `live_container_side`、`live_container_may` | ある面から届くスロットと、スタックを出し入れできるかどうか。 |
+| `live_stack_encode`、`live_stack_decode`、`live_stack_json` | パケットの形で書いたスタック、パケットから読み取ったスタック、レシピの JSON から読み取ったスタック。 |
+| `live_item`、`live_burn_time` | アイテムの既定のコンポーネントと、燃える時間。 |
+| `live_craft` | クラフトのグリッドから何ができるか。 |
+| `live_act`、`live_dispense` | プレイヤーなしで、プレイヤーと同じようにスタックを使う、またはディスペンサーと同じように使う。 |
+
+ホッパー、ドロッパー、クラフターがプラグイン自身のブロックを使えるようにするには、定義に `container: 1b` を入れ、インスタンスで 3 つの呼び出しに対応します。`container_read` には 1 のバイトとその面から届くスロットで、`container_may` にはスタックを出し入れできるかどうかで応答し、`container_set` ではスロットの新しいスタックを受け取ります。`container_fits` にも、1 のバイトと、スタックを入れられて空きもあるすべてのスロットで応答してください。スロットごとの `container_may` の代わりに全スロットで 1 回の呼び出しになり、満杯のコンテナの上のホッパーはこれしか呼び出しません。
+
+## メニュー {#menus}
+
+`live_menu_open(player, menu, title)` はメニューを開き、そのウィンドウ番号を返します。`menu` にはどのメニューの種類も使えます。`REGISTRY_MENU` の `generic_9x1` のようなバニラのものは、すべてのクライアントで使えます。プラグイン独自の種類には MOD を入れたクライアントが必要で、ほかのクライアントでは `unsupported` です。タイトルが空なら、サーバーは何も送りません。独自のペイロードで画面を開くプラグインのためです。
+
+サーバーは伝えられたものを表示するだけで、スロットは保持しません。
+
+| 関数 | すること |
+| --- | --- |
+| `live_menu_slots` | プレイヤー自身の 36 スロットを含むすべてのスロットと、カーソルの中身を伝えます。クライアントには違うものだけが送られます。 |
+| `live_menu_slot` | 1 つのスロットを送ります。 |
+| `live_menu_number` | プログレスバーのような、メニューの数値を 1 つ送ります。 |
+| `live_menu_close` | メニューを閉じます。`menu_close` は届きません。 |
+
+クリックはすべて、`LiveMenuCall` 付きの `menu_click` として届きます。スロット、ボタン、クリックの種別（`LIVE_MENU_INPUT_*`）が入っています。プラグインはスタックを動かし、プレイヤーのスタックを `live_player_stack_set` でインベントリに入れて、もう一度 `live_menu_slots` を送ります。そのメニューがプレイヤーの開いているものであること、プレイヤーが生きていてスペクテイターではないことは、サーバーが確認済みです。スロットが存在すること、ボタンが合っていること、プレイヤーがまだ近くにいること、ブロックがまだあることは、自分で確認してください。クライアントは自分の側でスタックを動かしているので、断ったクリックの後にも `live_menu_slots` を送ってください。
+
+## MOD を入れたクライアント {#clients-with-the-mod}
+
+クライアントは、知っているチャンネルを伝えます。プラグイン `crystals` の `crystals:grow` のように、プラグインの名前空間のチャンネルで送られたものは、チャンネルを登録しなくても `LIVE_CALL_PAYLOAD` として届きます。中身はプレイヤーのハンドル、前に長さの付いたチャンネル、データの順です。バイト列はクライアントから来るので、その中の長さと数値をすべて確認し、求められたことをプレイヤーがしてよいかどうかも確認してください。
+
+送るには、読み込み時に `channel_register` でチャンネルを登録してから、次のようにします。
+
+```calx
+/// Sends a payload to a player's client.
+fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError {
+    let now = try c.live_player(player)
+    try c.custom_payload_send(Connection { raw: now.connection }, channel, data)
+}
+```
+
+どちらにも `modded_clients` が必要です。呼び出しが終わってから送られます。ブロックやエンティティが見えている全員に送るには、`live_chunk_watchers` と `live_watchers` を使います。MOD を入れたクライアントに必要なレジストリ ID と、バニラのクライアントに代わりに表示されるものは、[生のパケットと MOD クライアント](raw-packets.md)にあります。
+
+## 周りのワールド {#the-world-around}
+
+| 関数 | すること |
+| --- | --- |
+| `live_worlds`、`live_world` | 開いているワールドと、その時刻、天気、高さ、難易度、フラグ。 |
+| `live_light`、`live_biome` | ある位置の明るさとバイオーム。 |
+| `live_sound`、`live_particles`、`live_level_event`、`live_destroy_progress` | 近くのプレイヤーへの音、パーティクル、レベルイベント、ひび。 |
+| `live_game_event`、`live_explode` | スカルクセンサーに知らせる、爆発を起こす。 |
+| `live_loot` | ルートテーブルを引きます。 |
+| `live_portal_exit` | ネザーポータルの行き先。 |
+| `live_scores`、`live_score_set`、`live_objective_add` | スコアボードの目的。 |
+| `live_text_resolve` | テキストの中のスコア、セレクター、NBT を埋めます。 |
+| `live_map`、`live_map_mark`、`live_map_unmark`、`live_map_mark_data` | 地図の場所と縮尺、そこにあるプラグインの印。 |
+
+`live_portal_exit` はチャンクを読み込む必要がある場合がありますが、呼び出しの間には読み込めません。最初は `conflict` を返し、そのティックの終わりから 100 ティックの間、同じ呼び出しが答えを返します。求めたことを覚えておき、次のティックでもう一度呼び出してください。
+
+### 地図の印 {#marks-on-maps}
+
+`live_map_mark` は、地図の ID（スタックの `minecraft:map_id`）とプラグインのキーを指定して、地図に印を付けます。同じキーをもう一度使うと、その印が変わります。見た目は `minecraft:map_decoration_type` で、バニラのものでも、プラグインが[登録](registries.md#what-can-be-registered)したものでもかまいません。地図の中心から 63 ピクセル以内なら表示され、関数は表示されるかどうかを返します。`data` のバイト列は、印が表すブロックの場所など、プラグイン自身のものです。プラグインが登録した種類の印は、プラグインが `REGISTRY_MAP_DECORATION_TYPE` に `registry_remap` を呼び出した後にだけ、プラグインの MOD を入れたクライアントに送られます。
+
+印は地図と一緒に保存されます。プラグインが読み込まれていない間は、保持されますが表示されません。ほかのプラグインの印が同じキーを持つこともあり、互いの印は見えず、変えられません。固定した地図のコピーにも印は残ります。
+
+バニラでは、地図がその場所で描き直されたときに旗がなくなっていると、旗は地図から外れます。印では `map_mark_check` が同じ役目をします。印を付けた場所のブロックの列が描かれると、地図の ID、キー、`data` とともに届きます。ワールドのブロックを調べ、元のままでなければ `live_map_unmark` か `live_map_mark` を呼び出してください。入力は次のとおりです。
+
+| バイト | |
+| --- | --- |
+| 0 から 7 | ワールドのハンドル、`u64` |
+| 8 から 11 | 地図の ID、`i32` |
+| 12 から 15 | キーのバイト数、`u32` |
+| 16 から | キー、続いて `data` |
+
+旗のように、地図でのクリックで印を付けたり外したりするには、`minecraft:filled_map` の `use_block` に応答します。`live_map_mark_data` が、その印が持つはずのものと同じものを返せば `live_map_unmark`、そうでなければ `live_map_mark` を呼び出します。ただし、`live_map` の `counted` が 256 を超えるときは付けません。
+
+## データパック {#data-packs}
+
+プラグインの `data/` フォルダーは、レシピ、タグ、ルートテーブル、進捗を持つ[データパック](registries.md#in-a-data-pack)です。隣に `below_world` を書いた `pack.mcmeta` を置くと、ワールド自身のパックがそれらを変えられます。
+
+| 関数 | 返すもの |
+| --- | --- |
+| `live_resources` | `recipe` や `recipe/crafting` のような、すべてのパックのフォルダーにあるファイル：それぞれの ID、例えば `create:recipe/crafting/shaft.json`。 |
+| `live_resource` | 1 つのファイル。それを持つ最も上のパックから取ります。 |
+| `live_tag` | タグの中身。実行時 ID で返します。 |
+| `live_data_fix` | 古いバージョンのゲームの構造物、テキスト、ブロックステート、スタックを、このバージョンのものにします。 |
+
+必要なものは `start` で読み取り、`reload` で読み直してください。毎ティック読み取らないでください。最初の 2 つは、独自の機械のレシピのように、バニラが使わないプラグイン自身のファイルも読み取れます。存在しない名前は `not_found` になります。それをログに残すだけで見ないままにしやすいので、コードが使うタグ、音、進捗をすべて調べるテストを用意してください。
+
+## 通常の API {#the-ordinary-api}
+
+live 呼び出しの中では、リージョンとグローバルのスコープの関数のうち、リージョンに依存しないものも使えます。`log`、`id_resolve`、`player_send`、`data_read` と `data_write`、`task_schedule`、`message_send`、`async_file`、`custom_payload_send` などです。どこにいるプレイヤーにも使え、必要な権限はほかの場所と同じです。変更は呼び出しが終わってから行われ、呼び出しが失敗すると何も起きません。
+
+次のものは使えないので、代わりに live 関数を使います。
+
+| 代わりに使わないもの | 返すもの | 使うもの |
+| --- | --- | --- |
+| `block_get`、`block_set`、`blocks_read`、`blocks_write` | `out_of_region` | `live_block_get`、`live_block_set`、`live_blocks_read` |
+| `entity_spawn` など、リージョンのエンティティへの呼び出し | `wrong_phase` または `unsupported` | `live_entity_spawn` など |
+| `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
+
+`command_run_console` が実行するコマンドも呼び出しの後に来るので、その効果を同じ呼び出しの中では読み取れません。
+
+`registry_register`、`command_register`、`event_subscribe` のように読み込み時に登録するものには、`LiveCtx` のメソッドはありません。
+
+プラグインは [`whole_world`](calling-the-host.md#the-whole-world) も一緒に持てます。その場合、イベント、コマンド、タスクは通常の関数でワールド全体に届き、インスタンスのメモリも使えます。live 呼び出しは変わらず、その中では `chunk_load` と `player_has_played` は `wrong_scope` を返します。別のプラグインの `chunk_load` でチャンクが読み込まれたりアンロードされたりしたときは、そのプラグインの呼び出しが終わってからインスタンスに知らされます。
+
+## 後で実行する {#later}
+
+- **ブロックなら**：`live_tick_schedule`。そのブロックの `tick` コールバックを呼び出します。
+- **インスタンスの中のものなら**：構造体に持つティック数を、`level_tick` か `tick_end` で減らしていきます。これが普通の方法です。
+- **`task_schedule` なら**：タスクの呼び出しではインスタンスのメモリは使えますが、live スコープではないので、メモを残すことしかできません。イベント、メッセージ、`async_file` と `async_http` の結果も同じです。
+
+```calx
+struct Notes {
+    /// Results that came in and wait for the end of the tick.
+    arrived: List<List<u8>> = List<List<u8>>()
+}
+
+impl Notes {
+    fn run(mut self, c: LiveCtx, kind: u32, target: u64, input: List<u8>) ! AbiError {
+        if kind == CALL_KIND_ASYNC {
+            // No `live_*` function works here.
+            self.arrived.push(try c.async_result(AsyncOp { raw: u64_le(input, 0) }))
+        } else if kind == CALL_KIND_LIVE and u32.wrap(target) == LIVE_CALL_TICK_END {
+            for one in self.arrived.copy() { try use_result(c, one) }
+            self.arrived.clear()
+        }
+    }
+}
+```
+
+このためには `part_call` が `CALL_KIND_ASYNC` を渡す必要があり、`@io` や `kit.file` も使うプラグインは、自分の操作とそれらの操作を見分ける必要があります。
+
+## 上限 {#limits}
+
+| 上限 | |
+| --- | --- |
+| 時間 | 1 回の呼び出しにつき 60 秒。プラグインのティックの予算とは別です。これは固まった呼び出しを止めるだけです。1 ティックは全体で 50 ミリ秒なので、数ミリ秒を目安にしてください。イベントやタスクも含め、インスタンスのメモリを使うすべての呼び出しに当てはまります。ただし、サービスとほかのプラグインのイベントのハンドラーは別で、呼び出しごとに[ティック予算](capabilities-and-budgets.md#budgets)になります。`hold_tick` があっても変わらず、live 呼び出しの時間は `hold_tick` を持つプラグインの分には数えられません。 |
+| メモリ | `plugin-heap-mb`、既定値 256 MiB。または `plugins/capabilities.toml` にあるプラグイン自身の `heap-mb` で、最大 1024 です。実行している間にインスタンスが持つすべてのものが入ります。 |
+| ログ | 1 回の呼び出しで 128 行または 64 KiB。 |
+| `live_blocks_read` | 4,096 ブロック。 |
+| `live_clip` | 各軸 4,096 ブロック。 |
+| `live_collide`、`live_entity_move`、`live_entity_box` | 箱とその経路が通る 33,554,432 ブロックと、各軸 1,000 の経路。 |
+| `live_tick_schedule` | 72,000 ティック。 |
+| 位置 | 中心から x と z で 30,000,000 ブロック、y で 20,000,000 ブロック。 |
+| NBT | 496 段の入れ子。 |
+
+最後の 6 つのどれかを超えると `bad_argument` になります。
+
+`calx build --plugin --release` でビルドしてください。Create プラグインでは、デバッグビルドの約 5 倍の速さで動きます。
+
+## スレッド {#threads}
+
+インスタンスが受け取るものはすべて、サーバースレッドで 1 つずつ実行され、サーバーの残りは待ちます。ロックは必要ありません。このスレッドの外で動くのは次のものです。
+
+- ワールド生成のステージ。インスタンスのメモリのないワーカーで実行されます。
+- 生のパケットのフレーム。独自のメモリを持ちます。
+- ファイル、HTTP、SQL、ソケットの処理。結果は呼び出しとして戻ってきます。
+
+ほかのプラグインの live 呼び出しが途中に入ることもありません。live インスタンスを持つ 2 つのプラグインは、読み込み順に交代で動きます。
+
+## よくある失敗 {#pitfalls}
+
+ほとんどは、Create MOD をプラグインにする中で出てきたものです。
+
+- **来ないコールバック。** 名前が定義の `callbacks` にありません。それを知らせるものはありません。
+- **再起動の後に消えたレッドストーン信号や箱。** `live_signal_set` と `live_block_boxes` は、ブロックかそのチャンクがなくなるまでしか続きません。`chunk_load` で設定し直してください。
+- **障害の後に何もかもが 2 つずつになる。** `start` が、あったものを空にしていません。[障害](#faults)を参照してください。
+- **ループの途中で変わるリスト。** ブロックを設定すると、ブロックエンティティを加えたり取り除いたりするコールバックが来ることがあります。コピーでループし、それぞれがまだあるかどうかを確かめてください。
+- **2 つ目の `live_event` を取り出す前に最初のものを処理する。** そこですることがさらに多くを引き起こし、順序が失われます。すべて取り出してから処理してください。
+- **読み込まれていないチャンクで半分に切れた機械。** もう一方の端は `not_found` になります。そのままにしておき、そのチャンクの `chunk_load` で直してください。
+- **データの送りすぎ。** クライアントはブロックエンティティのデータをチャンクと一緒に受け取り、`chunk_watch` はその直前に届きます。角度のようにひとりでに進むものはそこで書き込み、`send` はクライアントが自分で計算できない変更にだけ使ってください。
+- **クライアントがプラグインに覚えさせられるもの。** ペイロードには、どんな位置、プレイヤー、数値でも書けます。プレイヤーごとに保持する量を制限し、`player_leave` で捨ててください。
+- **古いハンドル。** 別のワールドにいるエンティティのハンドルは別のものです。長く残すものには UUID を持ち、`live_entity_by_uuid` で探してください。
+- **グリッド以外のものにも左右される `craft` の応答。** サーバーは応答をすべて保持します。
+- **プラグイン自身のコードのレシピに `live_craft` を使う。** live 呼び出しの中で別の live 呼び出しはできないので、`live_craft` は `craft` に尋ねず、`recipe_serializer` に `crafting` があるレシピは見つかりません。自分でクラフトするプラグインは、それらも試す必要があります。同じ理由で、`entity_save` と `block_entity_read` は呼び出しの間には届きません。`live_entity_read` は最後に残されたものを返します。
+- **デバッグビルドをそのまま使う。** [上限](#limits)を参照してください。
+
+## テスト {#testing}
+
+live インスタンスにはワールドのあるサーバーが必要なので、[ホストだけのテスト](testing.md)では足りません。大切なワールドではなく、専用のワールドフォルダーでテストサーバーを起動し、`/setblock`、`/data get block`、`/execute if block`、`/tick step`、`/forceload` といったコマンドで確認してください。`data get block` が表示するのは保存される内容なので、`block_entity_read` のテストにもなります。
+
+ブロックエンティティごとに用意したいテスト：
+
+1. 置いて使い、`/data get block` を期待する結果と比べます。
+2. チャンクをアンロードして、もう一度読み込みます。`/forceload remove` がチャンクをアンロードするのは、3 チャンク以内に強制読み込みのチャンクがなく、近くにだれもいないときだけです。
+3. サーバーを止めて起動し、もう一度確認します。
+4. NBT 付きの `/setblock`、`strict` 付きの `/setblock`、`/clone`。
+5. わざとパニックを起こし、その後もすべてが動き続けること。
+
+Calcite のリポジトリでは、`src/test/plugin_live*.calx` が、小さなプラグインとサーバーを 1 つのプロセスで動かして live 関数をテストし、`src/test/support/live_probe.calx` がその準備をします。`src/test/plugin_live_showcase.calx` はサンプルを実行します。
+
+リファレンス（英語）：[live](../../../../../docs/plugins/api/live.md)、[レイアウトと定数](../../../../../docs/plugins/api/types.md)。
