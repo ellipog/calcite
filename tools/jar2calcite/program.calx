@@ -1,6 +1,6 @@
 module tools.jar2calcite.program
 
-import tools.jar2calcite.classfile.{ACC_ABSTRACT, ACC_NATIVE, ACC_PRIVATE, ACC_PUBLIC, ACC_STATIC, ClassFile, Member, signature}
+import tools.jar2calcite.classfile.{ACC_ABSTRACT, ACC_NATIVE, ACC_PRIVATE, ACC_PUBLIC, ACC_STATIC, ClassFile, Member, names_in, signature}
 import tools.jar2calcite.ir.{Body, CallKind, Kind, Lambda, kind_of, translate, unsupported}
 import tools.jar2calcite.library.{Bringer, Lib, LibFn, word_parts}
 import tools.jar2calcite.loaders.{Found, Source, World, shown_text}
@@ -120,6 +120,8 @@ pub struct Virtual {
     pub is_field: bool = false
     /// Whether it only asks if an object has such a method of the plugin's own, which only a hook does.
     pub asks: bool = false
+    /// Whether none of the library's objects is ever asked, which only a hook says: see `Hook`.
+    pub is_abstract: bool = false
     /// The functions and the lambdas it can end up at.
     pub functions: List<usize> = []
     pub lambdas: List<usize> = []
@@ -391,7 +393,7 @@ pub fn begin(lib: own Lib, world: own World, mains: List<String>) -> Program ! S
         if not h.is_exact and not h.asks {
             p.virtual_ids.insert("{h.owner}.{h.name}{h.desc}", p.virtuals.len())
         }
-        p.add_virtual(Virtual { owner: h.owner.copy(), name: h.name.copy(), desc: h.desc.copy(), is_exact: h.is_exact, is_super: h.is_super, is_field: h.is_field, asks: h.asks })
+        p.add_virtual(Virtual { owner: h.owner.copy(), name: h.name.copy(), desc: h.desc.copy(), is_exact: h.is_exact, is_super: h.is_super, is_field: h.is_field, asks: h.asks, is_abstract: h.is_abstract })
         p.live.push(false)
     }
     // The library on its own, for its tests, has all of it.
@@ -596,6 +598,9 @@ impl Program {
             }
         }
         for (v, where_at, in_library) in self.unsure.copy() {
+            if self.is_nobodys(self.virtuals[v]) {
+                continue
+            }
             if let on = self.without(v, below, mut looked) {
                 self.in_library = in_library
                 let call = self.virtuals[v].copy()
@@ -604,7 +609,7 @@ impl Program {
         }
         for (v, call) in self.virtuals.enumerate() {
             let owner = self.class_ids.get(call.owner) else continue
-            if (v < self.live.len() and not self.live[v]) or call.is_exact or call.asks or self.is_declared(owner, call.name, call.desc) {
+            if (v < self.live.len() and not self.live[v]) or call.is_exact or call.asks or call.is_abstract or self.is_nobodys(call) or self.is_declared(owner, call.name, call.desc) {
                 continue
             }
             let without = self.those_without(v, below, mut looked)
@@ -664,14 +669,25 @@ impl Program {
         return all
     }
 
-    /// Takes what's missing of a class that's nowhere out of what's missing: it's no gap.
+    /// Takes what's missing of a class that's nowhere out of what's missing: it's no gap. So is what one of the plugin's
+    /// would have from such a class above it, which can't be loaded without that, and a listener to such an event.
     pub fn set_nowhere(mut self, names: List<String>) {
         for name in names {
             self.nowhere.insert(name.copy(), String())
         }
         var left = SortedMap<String, String>()
         for (what, where_at) in self.missing {
-            let owner = owner_of(what)
+            var owner = if what.starts_with("the event ") { what["the event ".len()..].copy() } else { owner_of(what) }
+            if let id = self.class_ids.get(owner) {
+                if self.is_plugin(owner) {
+                    for up in self.classes[usize.wrap(id)].above {
+                        if self.nowhere.contains(self.classes[usize.wrap(up)].name) {
+                            owner = self.classes[usize.wrap(up)].name.copy()
+                            break
+                        }
+                    }
+                }
+            }
             if not self.nowhere.contains(owner) {
                 left.insert(what.copy(), where_at.copy())
                 continue
@@ -2169,6 +2185,11 @@ impl Program {
         self.missing.insert(shown_what, shown(where_at))
     }
 
+    /// Whether it's one of the library's that's abstract in Java.
+    pub fn is_abstract(self, class: i32) -> bool {
+        return if let Library(k) = self.classes[usize.wrap(class)].origin { self.lib.classes[k].is_abstract } else { false }
+    }
+
     /// Whether there can be an object of exactly this class: one the plugin makes, or one of the
     /// library's own, unless nothing the plugin calls gives any, or the program has the class from its
     /// library's jar in its place.
@@ -2310,6 +2331,29 @@ impl Program {
         return if is_answered or self.is_plugin(call.owner) { none } else { some(call.owner.copy()) }
     }
 
+    // Whether nothing has the method on Paper either: it's one of the server's types, by a type that only the plugin has,
+    // as a plugin asks for whose own copy of Adventure has another name.
+    fn is_nobodys(self, call: Virtual) -> bool {
+        let owner = self.class_ids.get(call.owner) else return false
+        if not is_library(self.classes[usize.wrap(owner)].origin) {
+            return false
+        }
+        return names_in(call.desc).any(|n| if let id = self.class_ids.get(n) {
+            match self.classes[usize.wrap(id)].origin {
+                Plugin(k) => not self.is_librarys(k) and not self.world.may_be_papers(n),
+                _ => false,
+            }
+        } else {
+            false
+        })
+    }
+
+    // Whether it's one that's abstract in Java and that the library makes no object of either.
+    fn is_never(self, class: i32) -> bool {
+        let Library(k) = self.classes[usize.wrap(class)].origin else return false
+        return self.lib.classes[k].is_abstract and not self.lib.classes[k].is_made
+    }
+
     // The library's classes that can be behind the call `v` and have nothing for it. One with others of the
     // library's below it that can be there is most often abstract, and those have what it has, so only they're
     // looked at.
@@ -2331,7 +2375,7 @@ impl Program {
             return known
         }
         let i = usize.wrap(id)
-        var answer = not self.classes[i].is_interface and is_library(self.classes[i].origin) and self.is_there(id)
+        var answer = not self.classes[i].is_interface and is_library(self.classes[i].origin) and self.is_there(id) and not self.is_never(id)
         if answer {
             answer = not below[i].any(|k| k != id and is_library(self.classes[usize.wrap(k)].origin) and self.can_be(k))
         }
