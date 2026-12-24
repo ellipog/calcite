@@ -4,16 +4,20 @@ import code.{start}
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.big_decimal
 import jrt.charsets.{new_byte_array}
-import jrt.classes.{GREGORIAN_CALENDAR, MYSQL_BLOB, MYSQL_CLOB, MYSQL_CONNECTION, MYSQL_ROWS, SQL_DATE, TIME as TIME_CLASS, TIMESTAMP, URL}
+import jrt.chars.{char_array}
+import jrt.classes.{GREGORIAN_CALENDAR, MYSQL_BLOB, MYSQL_CLOB, MYSQL_CONNECTION, MYSQL_ROWS, PROPERTIES, SERIAL_BLOB, SERIAL_CLOB, SQL_DATE, TIME as TIME_CLASS, TIMESTAMP, URL}
 import jrt.mysql
 import jrt.mysql_asks as asks
 import jrt.mysql_clobs as clobs
 import jrt.mysql_more as more
 import jrt.mysql_parts.{made}
+import jrt.mysql_rest as rest
 import jrt.mysql_rows as rows
 import jrt.mysql_talk.{DATE_TIME, DECIMAL, VAR_STRING}
 import jrt.net.{address_text, url_init}
 import jrt.old_dates
+import jrt.properties
+import jrt.serial_lobs
 import jrt.streams_io as io
 import jrt.vm.{MESSAGE, Vm}
 
@@ -25,6 +29,9 @@ fn main() {
     clob(mut vm)
     blob(mut vm)
     parameters(mut vm)
+    others_blobs(mut vm)
+    clients(mut vm)
+    xml(mut vm)
     println("mysql_more: all passed")
 }
 
@@ -176,6 +183,108 @@ fn blob(vm: mut Vm) {
     io.write_own_byte(mut vm, s, 9)!
     clobs.close_stream(mut vm, s)!
     is("{rows.blob_bytes(mut vm, b)!}", "[4, 5, 3, 4, 5, 9]", "written")
+}
+
+// Java's own `Blob` and `Clob`, and a value that's one as an object.
+fn others_blobs(vm: mut Vm) {
+    let connection = vm.new_object(MYSQL_CONNECTION)
+    let sql = t(mut vm, "values (?, ?, ?, ?)")
+    let s = mysql.prepare(mut vm, connection, sql)!
+    let bytes = new_byte_array(mut vm, [1, 2, 255])
+    let b = vm.new_object(SERIAL_BLOB)
+    serial_lobs.blob_init(mut vm, b, bytes)!
+    asks.set_blob(mut vm, s, 1, b)!
+    asks.set_object(mut vm, s, 2, b)!
+    let units = char_array(mut vm, [105, 116, 39, 115])
+    let c = vm.new_object(SERIAL_CLOB)
+    serial_lobs.clob_init(mut vm, c, units)!
+    more.set_clob(mut vm, s, 3, c)!
+    asks.set_object(mut vm, s, 4, c)!
+    let shown = asks.describe(mut vm, s)!
+    is(vm.text(shown)!, "com.mysql.cj.jdbc.ClientPreparedStatement: values (x'0102FF', x'0102FF', 'it''s', 'it''s')", "Java's own")
+}
+
+fn value_of(vm: mut Vm, c: Ref, name: Ref) -> String {
+    let v = rest.get_client_value(mut vm, c, name)!
+    return if v == NULL { "null" } else { vm.text(v)! }
+}
+
+// What the client says of itself, its types, and what a statement keeps.
+fn clients(vm: mut Vm) {
+    let c = vm.new_object(MYSQL_CONNECTION)
+    let name = t(mut vm, "ApplicationName")
+    let homes = t(mut vm, "homes")
+    is(value_of(mut vm, c, name), "null", "before it's set")
+    rest.set_client_value(mut vm, c, name, homes)!
+    is(value_of(mut vm, c, name), "homes", "once it's set")
+    // What's given is the caller's own.
+    let all = rest.get_client(mut vm, c)!
+    _ = properties.set_property(mut vm, all, name, name)!
+    is(value_of(mut vm, c, name), "homes", "past a change of what was given")
+    rest.set_client_value(mut vm, c, name, NULL)!
+    is(value_of(mut vm, c, name), "null", "taken out")
+    let given = vm.new_object(PROPERTIES)
+    properties.init(mut vm, given)!
+    let user = t(mut vm, "ClientUser")
+    _ = properties.set_property(mut vm, given, user, homes)!
+    rest.set_client_value(mut vm, c, name, homes)!
+    rest.set_client(mut vm, c, given)!
+    is("{value_of(mut vm, c, name)} {value_of(mut vm, c, user)}", "null homes", "all at once")
+
+    let map = rest.get_types(mut vm, c)!
+    assert(map != NULL and rest.get_types(mut vm, c)! == map)
+    rest.set_types(mut vm, c, given)!
+    assert(rest.get_types(mut vm, c)! == given)
+    let s = mysql.statement(mut vm, c)!
+    rest.set_most_bytes(mut vm, s, 9)!
+    assert(rest.get_most_bytes(vm, s)! == 9)
+    match rest.set_most_bytes(mut vm, s, -1) {
+        ok => panic("less than nothing"),
+        err(e) => is(told(mut vm, e), "java.sql.SQLException: Illegal value for setMaxFieldSize().", "less than nothing"),
+    }
+    match rest.prepare_call(mut vm, c, name) {
+        ok(_) => panic("a call"),
+        err(e) => assert(told(mut vm, e).starts_with("java.sql.SQLFeatureNotSupportedException: Calcite's driver for MySQL has no prepareCall.")),
+    }
+}
+
+fn xml_of(vm: mut Vm, x: Ref) -> String {
+    let text = rest.xml_text(mut vm, x)!
+    return vm.text(text)!
+}
+
+fn xml(vm: mut Vm) {
+    let c = vm.new_object(MYSQL_CONNECTION)
+    let x = rest.make_xml(mut vm, c)!
+    let text = t(mut vm, "<a>é</a>")
+    rest.set_xml_text(mut vm, x, text)!
+    is(xml_of(mut vm, x), "<a>é</a>", "what was set")
+    let reader = rest.xml_reader(mut vm, x)!
+    is(io.read_text(mut vm, reader)!, "<a>é</a>", "its reader")
+    let from = rest.xml_stream(mut vm, x)!
+    is("{io.drain(mut vm, from)!.len()}", "9", "its bytes")
+    let w = rest.xml_writer(mut vm, x)!
+    io.put_units(mut vm, w, [60, 98, 47, 62])!
+    clobs.close_writer(mut vm, w)!
+    is(xml_of(mut vm, x), "<b/>", "what was written")
+    let sql = t(mut vm, "values (?, ?)")
+    let s = mysql.prepare(mut vm, c, sql)!
+    rest.set_xml(mut vm, s, 1, x)!
+    rest.set_xml(mut vm, s, 2, NULL)!
+    let shown = asks.describe(mut vm, s)!
+    is(vm.text(shown)!, "com.mysql.cj.jdbc.ClientPreparedStatement: values ('<b/>', NULL)", "as a parameter")
+    rest.xml_free(mut vm, x)!
+    match rest.xml_text(mut vm, x) {
+        ok(_) => panic("a freed one"),
+        err(e) => is(told(mut vm, e), "java.sql.SQLException: Invalid operation on a freed SQLXML", "a freed one"),
+    }
+    let found = made([("doc", VAR_STRING), ("none", VAR_STRING)], [[some("<c/>"), none]])
+    let r = rows.new_rows(mut vm, MYSQL_ROWS, found, NULL, true)
+    assert(rows.next(mut vm, r)!)
+    let doc = t(mut vm, "doc")
+    let held = rest.get_xml_of(mut vm, r, doc)!
+    is(xml_of(mut vm, held), "<c/>", "one of a result")
+    assert(rest.get_xml(mut vm, r, 2)! == NULL)
 }
 
 fn parameters(vm: mut Vm) {
