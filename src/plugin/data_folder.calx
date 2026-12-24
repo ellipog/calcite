@@ -22,6 +22,9 @@
 ///   saved player files plugins read are (`link.PLUGIN_DATA_FOLDER`). A replay takes them from there
 ///   and touches no disk. A call it makes that the recording didn't is a difference, as is a write of
 ///   other bytes.
+/// - **The world's folder.** Two calls say which files and folders are in the server's world folder and how large
+///   each file is, for the plugins of Bukkit's that look there for worlds. They never give what's in a file, and go
+///   by the same rules for links, limits, recordings and replays. `WorldView` says what's left out.
 /// - **Reloads and hot restarts.** While a new version loads in a live reload, or a new process is on
 ///   probation, changes are kept in memory, where its own calls see them. They're written once it has
 ///   taken over, and dropped if it doesn't, as async I/O is held.
@@ -136,9 +139,20 @@ pub enum Ask {
     SetModified(String, i64)
     /// Something of its databases.
     Sql(SqlAsk)
+    /// What's at a path in the server's world folder, and what's in a folder there.
+    WorldStat(String)
+    WorldList(String)
 }
 
 impl Ask {
+    /// Whether it's about the server's world folder.
+    pub fn is_of_world(self) -> bool {
+        return match self {
+            Ask.WorldStat(_) | Ask.WorldList(_) => true,
+            _ => false,
+        }
+    }
+
     // What it's kept as in a recording, but for what it writes.
     fn key(self, plugin: String) -> String {
         return match self {
@@ -153,6 +167,8 @@ impl Ask {
             Ask.Space(p) => "{plugin} space {p}",
             Ask.SetModified(p, _) => "{plugin} set_modified {p}",
             Ask.Sql(ask) => "{plugin} sql {ask.key()}",
+            Ask.WorldStat(p) => "{plugin} world_stat {p}",
+            Ask.WorldList(p) => "{plugin} world_list {p}",
         }
     }
 
@@ -170,6 +186,7 @@ impl Ask {
             Ask.Space(p) => some(p.copy()),
             Ask.SetModified(p, _) => some(p.copy()),
             Ask.Sql(ask) => ask.path(),
+            Ask.WorldStat(_) | Ask.WorldList(_) => none,
         }
     }
 
@@ -208,12 +225,20 @@ impl Ask {
             Ask.Space(p) => of.problem(p, true),
             Ask.SetModified(p, _) => of.problem(p, false),
             Ask.Sql(ask) => if let p = ask.path() { of.problem(p, false) ?? of.problem("{p}{BESIDE[0]}", false) } else { none },
+            Ask.WorldStat(p) => world_problem(p),
+            Ask.WorldList(p) => world_problem(p),
         }
     }
 
     // Whether it's one of the calls a tick has only so many of. A database's rows each take one, and
     // what they cost is the time they take.
     fn counted(self) -> bool { return if let Ask.Sql(_) = self { false } else { true } }
+}
+
+// Why a call failed, in words that start with the path.
+fn said_of(ask: Ask, of: Folders, f: Failure) -> String {
+    if not ask.is_of_world() { return of.said(f) }
+    return if f.path.is_empty() { "the world's folder: {f.why}" } else { "the world's {f.path}: {f.why}" }
 }
 
 // The folders a plugin has, and whether each path says which it's in.
@@ -314,6 +339,13 @@ fn path_problem(path: String, top: usize) -> Failure? {
     return none
 }
 
+// Why `path` can't be used in the world's folder, or none.
+fn world_problem(path: String) -> Failure? {
+    if path.len() > 512 { return some(denied(String(), String("the path is over 512 bytes"))) }
+    if path.is_empty() or (valid_relative(path) and not path.to_bytes().any(|b| b < 32 or b == 127)) { return none }
+    return some(denied(path, String("not a path in the world's folder")))
+}
+
 fn parent_of(path: String) -> String {
     return if let slash = path.find_last("/") { path[..slash].copy() } else { String() }
 }
@@ -405,6 +437,14 @@ impl Held {
         if let Change.File(old, _) = change { self.bytes -= old.len() }
         _ = self.moved.remove(path)
         return change
+    }
+}
+
+fn stat_of(path: String, found: Look) -> DataFolderStat ! Failure {
+    return match found {
+        Look.Missing => fail missing(path),
+        Look.File(size, changed, _) => DataFolderStat { size: size, modified: changed, kind: DATA_FOLDER_KIND_FILE, reserved: 0 },
+        Look.Folder(changed) => DataFolderStat { size: 0, modified: changed, kind: DATA_FOLDER_KIND_FOLDER, reserved: 0 },
     }
 }
 
@@ -584,11 +624,7 @@ impl View {
     }
 
     fn stat(self, path: String) -> DataFolderStat ! Failure {
-        return match try self.look(path) {
-            Look.Missing => fail missing(path),
-            Look.File(size, changed, _) => DataFolderStat { size: size, modified: changed, kind: DATA_FOLDER_KIND_FILE, reserved: 0 },
-            Look.Folder(changed) => DataFolderStat { size: 0, modified: changed, kind: DATA_FOLDER_KIND_FOLDER, reserved: 0 },
-        }
+        return try stat_of(path, try self.look(path))
     }
 
     // The room on the disk that what's at `path` is on, for `space_of`. What's only held isn't on a disk yet, but
@@ -1128,6 +1164,84 @@ fn spent(path: String) -> Failure {
 
 // --- every plugin's folder --------------------------------------------------------------------------
 
+// What an open world has in its folder, whether anything's been saved there yet or not.
+const WORLD_FOLDERS: [str; 4] = ["data", "entities", "poi", "region"]
+// Where the server keeps what a world that was opened while it runs was made with.
+const KEPT_WORLD: str = "calcite-world.dat"
+
+// Whether plugins hear of `path` in the world's folder at all.
+fn is_shown(path: String) -> bool {
+    let parts = path.split("/")
+    if parts.len() > 1 and parts[0] != "dimensions" { return false }
+    return not parts.any(|p| p.starts_with("calcite-world") or p.starts_with(".calcite") or p.starts_with("~calcite") or is_temp(p))
+}
+
+// The server's world folder as plugins see it: `level.dat` and the other names right in it, and all that's in
+// `dimensions/`. What's in the others, such as the players' files, isn't told, nor are Calcite's own files. A
+// world has its folders as soon as it's open, or was once.
+struct WorldView {
+    // None where the server saves nothing.
+    root: String?
+    // The open worlds' folders, each as `dimensions/minecraft/overworld`.
+    open: List<String>
+}
+
+impl WorldView {
+    fn on_disk(self, path: String) -> Look ! Failure {
+        let root = self.root else return Look.Missing
+        return try View { root: root.copy() }.on_disk(path)
+    }
+
+    // Whether a world is or was at `path`.
+    fn is_world(self, path: String) -> bool {
+        if self.open.contains(path) { return true }
+        if not path.starts_with("dimensions/") { return false }
+        return if let ok(Look.File(_, _, _)) = self.on_disk("{path}/{KEPT_WORLD}") { true } else { false }
+    }
+
+    // Whether there's a folder at `path` as there's a world in it, or it's one of a world's.
+    fn is_worlds(self, path: String) -> bool {
+        if path.is_empty() or self.open.any(|o| o == path or o.starts_with("{path}/")) { return true }
+        let above = parent_of(path)
+        let name = path[above.len()..].trim_prefix("/")
+        return WORLD_FOLDERS.any(|n| name == n) and self.is_world(above)
+    }
+
+    fn look(self, path: String) -> Look ! Failure {
+        if not is_shown(path) { return Look.Missing }
+        let found = try self.on_disk(path)
+        if let Look.Missing = found { return if self.is_worlds(path) { Look.Folder(now_ms()) } else { found } }
+        return found
+    }
+
+    fn stat(self, path: String) -> DataFolderStat ! Failure { return try stat_of(path, try self.look(path)) }
+
+    fn names(self, path: String) -> List<String> ! Failure {
+        match try self.look(path) {
+            Look.Missing => fail missing(path),
+            Look.File(_, _, _) => fail broken(path, String("not a directory")),
+            Look.Folder(_) => {},
+        }
+        let before = if path.is_empty() { String() } else { "{path}/" }
+        var out = List<String>()
+        if let Look.Folder(_) = try self.on_disk(path) {
+            match list(join(self.root!, path)) {
+                ok(names) => out = names,
+                err(e) => fail failed(path, e),
+            }
+            out.retain(|n| is_shown("{before}{n}"))
+        }
+        var more = List<String>()
+        if self.is_world(path) { more.extend(WORLD_FOLDERS.map(|n| String(n))) }
+        for o in self.open {
+            if o.starts_with(before) and o.len() > before.len() { more.push(o[before.len()..].split("/")[0].copy()) }
+        }
+        for n in more { if not out.contains(n) { out.push(n.copy()) } }
+        out.sort()
+        return out
+    }
+}
+
 // What a plugin has used of its limits in this tick, or in this load or unload.
 struct Used {
     loading: bool = false
@@ -1148,6 +1262,9 @@ pub struct DataFolders {
     // Each plugin's folders, by its ID.
     folders: Map<String, Folders> = Map<String, Folders>()
     used: Map<String, Used> = Map<String, Used>()
+    /// The server's world folder, none where it saves nothing, and the IDs of the worlds that are open.
+    pub world: String? = none
+    pub open_worlds: List<String> = []
     /// How long a tick may wait for all plugins' files and chunks, `isolation.tick_wait_ns`, and how
     /// long this one has, with what was waited between it and the last one the hang guard heard of.
     pub wait_limit_ns: u64 = TICK_WAIT_NS
@@ -1378,7 +1495,7 @@ impl DataFolders {
     pub fn run(mut self, plugin: String, ask: Ask) -> Answer {
         if not self.folders.contains(plugin) { return Answer { status: STATUS_UNSUPPORTED } }
         let of = self.folders[plugin].copy()
-        if let f = ask.refused(of) { return Answer { status: f.status, why: of.said(f) } }
+        if let f = ask.refused(of) { return Answer { status: f.status, why: said_of(ask, of, f) } }
         if self.tape.replay != none { return self.replayed(ask.key(plugin), ask.digest()) }
         if self.replays { return Answer { status: STATUS_IO_ERROR, why: String("the recording has no data folder calls") } }
         if let path = ask.about() { self.note_other(plugin, of, path) }
@@ -1433,7 +1550,7 @@ impl DataFolders {
         let holds: u64? = if here { none } else { some(TICK_LATER_NS.saturating_sub(self.waited_ns)) }
         let answer = match self.act(plugin, mut view, ask, room, time, holds) {
             ok(a) => a,
-            err(f) => Answer { status: f.status, why: of.said(f) },
+            err(f) => Answer { status: f.status, why: said_of(ask, of, f) },
         }
         if let held = view.held.take() { self.held.insert(plugin.copy(), held) }
         if ask.counted() { used.calls += 1 }
@@ -1442,6 +1559,10 @@ impl DataFolders {
         if not used.untimed { self.waited(took) }
         self.used.insert(plugin.copy(), used)
         return answer
+    }
+
+    fn world_view(self) -> WorldView {
+        return WorldView { root: self.world.copy(), open: self.open_worlds.map(|id| "dimensions/{id.replace(":", "/")}") }
     }
 
     fn is_moment(self, plugin: String, ask: Ask, may: bool) -> bool {
@@ -1463,6 +1584,8 @@ impl DataFolders {
             Ask.Rename(from, to) => try view.rename(from, to),
             Ask.Space(path) => return Answer { data: try view.space(path) },
             Ask.SetModified(path, ms) => try view.set_modified(path, ms),
+            Ask.WorldStat(path) => return Answer { stat: some(try self.world_view().stat(path)) },
+            Ask.WorldList(path) => return Answer { data: (try self.world_view().names(path)).join("\u{0}").to_bytes() },
             Ask.Sql(sql) => return try self.sql(plugin, mut view, sql, unsafe { cx_clock_ns() } + time_ns, holds_ns),
         }
         return Answer {}

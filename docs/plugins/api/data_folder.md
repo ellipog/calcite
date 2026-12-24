@@ -192,3 +192,39 @@ int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_pt
 | `modified` | `i64` | The time, in milliseconds since 1970. |
 
 Returns 0 on success.
+
+## world_folder_stat
+
+Says whether a path in the server's world folder is a file or a folder, its size and when it was last changed. It's for a plugin that looks for worlds, as Bukkit's do: `dimensions/minecraft/the_nether` is the Nether's folder. An open world has its `region`, `entities`, `poi` and `data` folders even before anything's saved in them, and so has a world that a plugin made and that's closed. Outside `dimensions` it only tells of what's right in the folder. What's in a file isn't told. Returns `not_found` when nothing is there.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 680 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | version-resilient |
+
+```c
+int32_t calcite_v1_world_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `path` | `str` | The path, or empty for the world folder itself. |
+
+Result: [`layout:DataFolderStat`](types.md#datafolderstat). What's there.
+
+## world_folder_list
+
+Lists the names in a folder of the server's world folder, sorted by their bytes, by the rules of `world_folder_stat`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 681 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | version-resilient |
+
+```c
+int32_t calcite_v1_world_folder_list(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `path` | `str` | The folder, or empty for the world folder itself. |
+
+Result: `str`. The names with a zero byte between them, empty for an empty folder.
