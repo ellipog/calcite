@@ -292,7 +292,7 @@ int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, si
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | The player. |
 
-Result: `bytes`. An NBT compound: `number`, another for each opening, `menu`, the menu type's ID, `inventory` for their own or `mount` for an animal's, `size`, the slots above their own, `slots`, all of them, and `title`. Those it has: `container`, the plugin's own, `world` and `pos` of its block, `entity`, `of`, the block's or entity type's ID, `name`, what's typed in an anvil, and `offers`, what a merchant sells.
+Result: `bytes`. An NBT compound: `number`, another for each opening, `id`, the container ID that packets have, 0 for their own, `menu`, the menu type's ID, `inventory` for their own or `mount` for an animal's, `size`, the slots above their own, `slots`, all of them, and `title`. Those it has: `container`, the plugin's own, `world` and `pos` of its block, `entity`, `of`, the block's or entity type's ID, `name`, what's typed in an anvil, and `offers`, what a merchant sells.
 
 ## inventory_find
 

@@ -78,7 +78,7 @@ Returnerar 0 vid framgång.
 
 ## packet_send
 
-Skickar ett paket som pluginen byggt till en anslutning.
+Skickar ett paket som pluginen byggt till en anslutning. I serveromfånget går det ut i ordning med meddelandena, titlarna och menyerna från samma anrop, och från en region eller den globala instansen när nästa tick startar.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -249,7 +249,7 @@ Returnerar 0 vid framgång.
 
 ## packet_intercept_for
 
-Slår på eller av en av pluginens uppfångningar av paket till klienten för en anslutning, eller för varje anslutning, även de som ansluter senare, vilket också rensar det som satts för enskilda anslutningar. En uppfångning av paket till klienten börjar påslagen för varje anslutning. Anropat under laddningen, bara för varje anslutning, anger det hur uppfångningen börjar. I ett nätanrop gäller det paketen som skickas efter att anropet returnerat, och på andra ställen från början av nästa tick. Returnerar `bad_handle` för en prenumeration som inte är en av pluginens uppfångningar av paket till klienten eller en nyckel som inte är ett anslutningshandtag, och `stale_handle` för en anslutning som har försvunnit.
+Slår på eller av en av pluginens uppfångningar av paket till klienten för en anslutning, eller för varje anslutning, även de som ansluter senare, vilket också rensar det som satts för enskilda anslutningar. En uppfångning av paket till klienten börjar påslagen för varje anslutning. Anropat under laddningen, bara för varje anslutning, anger det hur uppfångningen börjar. I ett nätanrop gäller det paketen som skickas efter att anropet returnerat, i serveromfånget det som skickas efter det i anropets ordning, och på andra ställen från början av nästa tick. Returnerar `bad_handle` för en prenumeration som inte är en av pluginens uppfångningar av paket till klienten eller en nyckel som inte är ett anslutningshandtag, och `stale_handle` för en anslutning som har försvunnit.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

@@ -135,7 +135,7 @@ Først legges pluginenes falske blokker inn i pakken, så kjører krokene, og ti
 
 Tre unntak bruker allerede klientens ID-er når kroken kjører: partiklene og lyden i `explode`, blokktilstanden i `add_entity` for en fallende blokk, og ID-ene for enchantments og fyrlyseffekter i `container_set_data`. Bruk klientens ID-er når du erstatter disse feltene.
 
-Alle kroker for serverpakker er i utgangspunktet på for alle tilkoblinger. `packet_intercept_for` slår en krok av eller på for alle eller én tilkobling, slik at pluginen bare trenger å fange opp pakker for aktuelle tilkoblinger. Fra et nettverkskall gjelder endringen pakker som sendes etter at kallet returnerer. Fra en region eller den globale instansen gjelder den fra starten av neste tick. Ved ny innlasting får hver krok innstillingen fra den nye versjonen for hver tilkobling.
+Alle kroker for serverpakker er i utgangspunktet på for alle tilkoblinger. `packet_intercept_for` slår en krok av eller på for alle eller én tilkobling, slik at pluginen bare trenger å fange opp pakker for aktuelle tilkoblinger. Fra et nettverkskall gjelder endringen pakker som sendes etter at kallet returnerer. Fra [servervirkeområdet](calling-the-host.md) gjelder den det som sendes etter den i kallets rekkefølge. Fra en region eller den globale instansen gjelder den fra starten av neste tick. Ved ny innlasting får hver krok innstillingen fra den nye versjonen for hver tilkobling.
 
 Calcite klargjør vanligvis chunker på andre tråder på forhånd. Hvis en krok for `level_chunk_with_light` er på for en tilkobling, klargjøres chunkene i stedet på nettverkstråden under sending. Da koster de mer å sende.
 
@@ -168,7 +168,7 @@ I hver tick deler pluginens kall for serverpakker et eget budsjett på størrels
 
 `packet_send(connection, state, packet, data)` sender klienten en pakke pluginen har laget. `packet` er ID-en i `state` i denne protokollversjonen, og `data` er innholdet uten lengde og ID. Calcite leser ikke innholdet. Innhold klienten ikke kan lese, kobler derfor fra klienten som andre ugyldige pakker. Pakken sendes sammen med Calcites egne pakker med samme komprimering og kryptering. Tilkoblingens tilordning av register-ID-er gjelder også her. Tre deler når klienten uendret. Det er partikler og lyd i `explode`, blokktilstanden i `add_entity` for en fallende blokk og verdiene i `container_set_data`.
 
-Fra et nettverkskall sendes pakken til samme tilkobling i gjeldende tilstand når kallet returnerer, i rekkefølge med kallets egendefinerte data. Fra en region eller den globale instansen sendes den til en tilkobling i spill via det aktive handlet fra `player_connection`. Et vellykket kall betyr at pakken står i kø. Nettverket sender den ved starten av neste tick eller forkaster den hvis tilkoblingen er borte eller har forlatt spilltilstanden.
+Fra et nettverkskall sendes pakken til samme tilkobling i gjeldende tilstand når kallet returnerer, i rekkefølge med kallets egendefinerte data. Fra en region eller den globale instansen sendes den til en tilkobling i spill via det aktive handlet fra `player_connection`. Et vellykket kall betyr at pakken står i kø. Nettverket sender den ved starten av neste tick eller forkaster den hvis tilkoblingen er borte eller har forlatt spilltilstanden. Fra [servervirkeområdet](calling-the-host.md) venter den ikke på neste tick. Det et slikt kall sender en spiller, altså meldinger, titler, menyer, pakker og egendefinerte data, går ut når kallet er ferdig, i den rekkefølgen kallet ba om det.
 
 | Feil | Når |
 | --- | --- |

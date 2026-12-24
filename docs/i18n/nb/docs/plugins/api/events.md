@@ -758,6 +758,9 @@ En spiller ble overført til denne prosessen ved hot restart. Hendelsen erstatte
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `how` | [`enum:Adoption`](types.md#adoption) | nei | Hvordan spilleren ble overført. |
+| `connection` | [`handle:connection`](README.md#handles) | nei | Tilkoblingen. |
+| `address` | `str` | nei | Klientens adresse, eller den videresendte adressen bak en proxy. |
+| `transferred` | `bool` | nei | Om klienten kom via en overføring. |
 
 ## player_move
 
@@ -1553,6 +1556,14 @@ En spillers skritt er i ferd med å trykke ned en trykkplate, tråkke ned dyrket
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `pos` | `block_pos` | nei | Blokken. |
 
+## restart_handoff
+
+En hot restart er i ferd med å lagre verdenen og overlate spillerne til den nye prosessen. `on_unload` kommer etter at den siste pluginens handler er ferdig. Det en handler endrer, blir lagret og tatt med over. Handlerne kjøres fra den sist lastede pluginen til den første. Mislykkes omstarten, fortsetter denne prosessen, og en plugin som har fått `whole_world`, får `on_reload` med sin egen versjon.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 112 | 1.21 | global | nei | `core` |
+
 ## menu_drag
 
 En spiller slapp etter å ha dratt en stabel over plassene i en meny, før den legges i dem. Én plass teller også.
@@ -1965,3 +1976,33 @@ Vann eller lava er i ferd med å flyte fra én blokk til den neste.
 | `source` | `str` | nei | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
 | `actor` | `nbt` | nei | Den som står bak, som et compound med `uuid` i fire heltall. Valgfritt. |
 | `from` | `block_pos` | nei | Blokken det kommer fra, hvis det er noen. Valgfritt. |
+
+## lectern_take
+
+En spiller er i ferd med å ta boken ut av en lesepult. Avbrytes hendelsen, blir den liggende.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 180 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `pos` | `block_pos` | nei | Lesepulten. |
+| `item` | `item` | nei | Boken. |
+
+## book_edit
+
+En spiller har skrevet i en bok eller signert den, og serveren er i ferd med å lagre det. Avbrytes hendelsen, blir boken som den var.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 181 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `slot` | `i32` | nei | Plassen i hurtiglinjen der boken ligger, fra 0, eller 40 for den andre hånden. |
+| `before` | `item` | nei | Boken slik den er. |
+| `after` | `item` | ja | Boken slik den blir. |
+| `signing` | `bool` | nei | Om spilleren signerte den, som gjør den til en skrevet bok. |

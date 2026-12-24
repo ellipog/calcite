@@ -560,6 +560,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_DIG_ABORT 107u
 #define CALCITE_V1_EVENT_PLAYER_RELEASE_ITEM 108u
 #define CALCITE_V1_EVENT_PLAYER_STEP 109u
+#define CALCITE_V1_EVENT_RESTART_HANDOFF 112u
 #define CALCITE_V1_EVENT_MENU_DRAG 120u
 #define CALCITE_V1_EVENT_CREATIVE_SLOT 121u
 #define CALCITE_V1_EVENT_INVENTORY_CLOSE 122u
@@ -585,6 +586,8 @@ extern "C" {
 #define CALCITE_V1_EVENT_BLOCK_FADE 154u
 #define CALCITE_V1_EVENT_BLOCK_GROW 155u
 #define CALCITE_V1_EVENT_FLUID_FLOW 156u
+#define CALCITE_V1_EVENT_LECTERN_TAKE 180u
+#define CALCITE_V1_EVENT_BOOK_EDIT 181u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -2175,7 +2178,10 @@ CALCITE_V1_IMPORT("packet_replace") int32_t calcite_v1_packet_replace(uint64_t c
  * sends whose content Calcite keeps for the connection or waits on the client to answer. (ID 125)
  */
 CALCITE_V1_IMPORT("packet_cancel") int32_t calcite_v1_packet_cancel(uint64_t ctx);
-/* Sends a packet the plugin built to a connection. (ID 126) */
+/* Sends a packet the plugin built to a connection. In the server scope it goes out in order with
+ * the messages, titles and menus of the same call, and from a region or the global instance as the
+ * next tick starts. (ID 126)
+ */
 CALCITE_V1_IMPORT("packet_send") int32_t calcite_v1_packet_send(uint64_t ctx, uint64_t connection, uint32_t state, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
 /* The current connection's handshake, as the client sent it. (ID 127) */
 CALCITE_V1_IMPORT("handshake_read") int32_t calcite_v1_handshake_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -2380,9 +2386,10 @@ CALCITE_V1_IMPORT("path_block_type_set") int32_t calcite_v1_path_block_type_set(
  * connection, those that connect later too, which also clears what was set for single connections.
  * A clientbound interception starts on for every connection. Called while loading, only for every
  * connection, it sets how the interception starts. In a net call it applies to the packets sent
- * after the call returns, and elsewhere from the start of the next tick. Returns `bad_handle` for
- * a subscription that isn't one of the plugin's clientbound interceptions or a key that isn't a
- * connection handle, and `stale_handle` for a connection that has gone. (ID 160)
+ * after the call returns, in the server scope to what's sent after it in the call's order, and
+ * elsewhere from the start of the next tick. Returns `bad_handle` for a subscription that isn't
+ * one of the plugin's clientbound interceptions or a key that isn't a connection handle, and
+ * `stale_handle` for a connection that has gone. (ID 160)
  */
 CALCITE_V1_IMPORT("packet_intercept_for") int32_t calcite_v1_packet_intercept_for(uint64_t ctx, uint64_t subscription, uint64_t connection, uint32_t on);
 /* Limits a supported claim to the named ops. Unclaimed ops run the rest of the chain. A worldgen
@@ -2835,9 +2842,9 @@ CALCITE_V1_IMPORT("storage_current_handle") int32_t calcite_v1_storage_current_h
  * callback runs, and stays up until it is withdrawn, replaced or the plugin unloads. A live reload
  * and a hot restart keep it; publish it again after an ordinary start. Publishing the same name
  * again replaces the pack once the new one is ready, and leaves the old one up if it fails. No
- * player is offered the pack: give them the address from `resource_pack_url`. A pack can be 64
- * MiB, and a plugin can have 128 packs of 512 MiB together. Returns `denied` for a path outside
- * the folder or with 256 operations in flight. (ID 249)
+ * player is offered the pack: give them the address from `resource_pack_url`. A pack can be 250
+ * MiB, the most a client downloads, and a plugin can have 128 packs of 1 GiB together. Returns
+ * `denied` for a path outside the folder or with 256 operations in flight. (ID 249)
  */
 CALCITE_V1_IMPORT("resource_pack_publish") int32_t calcite_v1_resource_pack_publish(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t source, const uint8_t* data_ptr, size_t data_len, const uint8_t* file_name_ptr, size_t file_name_len, uint32_t callback, uint64_t* out);
 /* Takes back one of this plugin's published packs, or all of them. From the region scope it takes
@@ -3317,8 +3324,8 @@ CALCITE_V1_IMPORT("world_entities") int32_t calcite_v1_world_entities(uint64_t c
  * the call staged for entities before it is done first. It stays done if the call then fails, and
  * sets off no plugin's events: the caller knows what it did. In an event's handler the server is
  * in the middle of a step, so there it's done as the step ends, and the answer is `{later: 1b}`.
- * An act whose name starts with `get_` only looks, so it answers there too. The acts are listed in
- * the entities guide. (ID 353)
+ * What a native plugin asks for always waits like that. An act whose name starts with `get_` only
+ * looks, so it answers there too. The acts are listed in the entities guide. (ID 353)
  */
 CALCITE_V1_IMPORT("entity_act") int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
 /* Does something in a world at once, as `entity_act` does to an entity: `explode`, and `get_ray`,
