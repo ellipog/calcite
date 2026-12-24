@@ -399,10 +399,13 @@ En entitet ska just komma in i sin värld. Att avbryta håller den utanför, och
 | `made_of` | [`handle:entity`](README.md#handles) | nej | Entiteten som förvandlas till den här. `why` säger hur: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` eller `sheared`. Den finns kvar, och blir kvar om detta avbryts. Skickas av värdar från 1.21. Valfritt. |
 | `dropper` | [`handle:entity`](README.md#handles) | nej | Entiteten som släpper det, för ett föremål. Skickas av värdar från 1.21. Valfritt. |
 | `bolt` | [`handle:entity`](README.md#handles) | nej | Blixten som förvandlar `made_of` till den här. Skickas av värdar från 1.21. Valfritt. |
+| `spawner` | `block_pos` | nej | Spawnern eller prövningsspawnern den kommer från, när det är ett block. Skickas av värdar från 1.21. Valfritt. |
+| `thrower` | [`handle:player`](README.md#handles) | nej | Spelaren som kastar den, för det som kastas från ett föremål: en snöboll, ett ägg, en enderpärla, en brygd, en förtrollarflaska, en vindladdning, en treudd eller en fyrverkeriraket. `hand` och `stack` är då deras. Skickas av värdar från 1.21. Valfritt. |
+| `spends` | `bool` | ja | Om kastet förbrukar ett av `stack`. Skickas av värdar från 1.21. Valfritt. |
 
 ## entity_remove
 
-En entitet togs bort: dödad, kasserad eller despawnad. Servern utlöser inte den här händelsen ännu.
+En entitet försvann ur sin värld: dödad, kasserad, despawnad, utladdad eller på väg till en annan värld. Utlöses när ticken slutar.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -410,8 +413,12 @@ En entitet togs bort: dödad, kasserad eller despawnad. Servern utlöser inte de
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
-| `reason` | `str` | nej | Vanillas orsak till borttagningen, som `killed` eller `discarded`. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. Den är borta, så bara `body` säger vad den var. |
+| `reason` | `str` | nej | Vanillas borttagningsorsak: `killed`, `discarded`, `unloaded_to_chunk` eller `changed_dimension`. |
+| `why` | `str` | nej | Varför den försvann, noggrannare än `reason`: `death`, `despawn`, `drop`, `explode`, `hit`, `merge`, `out_of_world`, `pickup`, `plugin`, `transformation`, `unload`, `world` eller `discard`. Skickas av värdar från 1.21. Valfritt. |
+| `body` | `nbt` | nej | Vad den var: dess sparade data med `id` och `UUID`. Skickas av värdar från 1.21. Valfritt. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen den var i. Skickas av värdar från 1.21. Valfritt. |
+| `at` | `vec3` | nej | Var den var. Skickas av värdar från 1.21. Valfritt. |
 
 ## entity_damage
 
@@ -550,9 +557,9 @@ En spelare eller en annan entitet ska just gå genom en portal, innan utgången 
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
 | `from` | [`handle:world`](README.md#handles) | nej | Världen den lämnar. |
-| `to` | [`handle:world`](README.md#handles) | ja | Världen den går till. |
-| `kind` | `str` | nej | Vilket slag: `nether`, `end` eller `gateway`. Bara för en spelare, sedan 1.21. Valfritt. |
-| `at` | `vec3` | ja | Vart den skickar dem, innan en utgång har hittats där. Kan ändras för en Netherportal. Bara för en spelare, sedan 1.21. Valfritt. |
+| `to` | [`handle:world`](README.md#handles) | ja | Världen den går till. Den kan ändras för en Netherportal, och när en spelare går genom en Endportal. Annars svarar ändringen `denied`. Bara en spelare kan ledas inom världen de är i: en annan entitet blir kvar där den är. |
+| `kind` | `str` | nej | Vilket slag: `nether`, `end` eller `gateway`. Skickas av värdar från 1.21. Valfritt. |
+| `at` | `vec3` | ja | Vart den skickar dem, innan en utgång har hittats där. Kan ändras för en Netherportal, och när en spelare går genom en Endportal, som då skickar dem till exakt den platsen. Skickas av värdar från 1.21. Valfritt. |
 | `search_radius` | `i32` | ja | Hur långt bort den letar efter en portal där, i block, högst 256. Bara för en Netherportal, sedan 1.21. Valfritt. |
 | `creates` | `bool` | ja | Om en portal byggs när ingen finns. Utan en går de ingenstans. Bara för en Netherportal, sedan 1.21. Valfritt. |
 | `creation_radius` | `i32` | ja | Hur långt bort den letar efter plats att bygga en, högst 64. Bara för en Netherportal, sedan 1.21. Valfritt. |
@@ -1508,6 +1515,20 @@ En målning, en ram, en koppelknut eller en kudde ska just gå sönder, eller f�
 | `source` | [`handle:registry_entry`](README.md#handles) | nej | Skadetypen, när det skadas. Valfritt. |
 | `item` | `bool` | nej | Om bare föremålet i en ram slås ut, och ramen blir kvar. |
 
+## entity_air
+
+En spelares eller mobbs luft ska just ändras: mindre under vatten, mer ovanför. Att avbryta låter den vara som den är.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 95 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Spelaren eller mobben. |
+| `had` | `i32` | nej | Vad den har nu, i ticks. |
+| `air` | `i32` | ja | Vad den ska få. Vid -20 skadas den och har 0 igen. |
+
 ## entity_leash
 
 En entitets koppel ska just knytas fast vid något, eller lossnar. Att avbryta hindrar det när en spelare gör det. Annars har det redan hänt.
@@ -1822,6 +1843,25 @@ En spelare ska just ge ett rustningsställ något, ta något från det, eller b�
 | `held` | `item` | nej | Det de håller. Valfritt. |
 | `has` | `item` | nej | Det som stället har där. Valfritt. |
 
+## vehicle_move
+
+En båt eller en gruvvagn flyttade sig eller vände sig. Utlöses en gång när ticken slutar.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 119 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Båten eller gruvvagnen. |
+| `world` | [`handle:world`](README.md#handles) | nej | Dess värld. |
+| `from` | `vec3` | nej | Var den var. |
+| `to` | `vec3` | nej | Var den är. |
+| `from_yaw` | `f32` | nej | Vart den var vänd. |
+| `from_pitch` | `f32` | nej | Hur långt upp eller ner den pekade. |
+| `yaw` | `f32` | nej | Vart den är vänd. |
+| `pitch` | `f32` | nej | Hur långt upp eller ner den pekar. |
+
 ## menu_drag
 
 En spelare släppte efter att ha dragit en stapel över platserna i en meny, innan den läggs i dem. En enda plats räknas också.
@@ -2116,6 +2156,147 @@ Servern har gjort en karta, eller läst en för första gången sedan den starta
 | --- | --- | --- | --- |
 | `map` | `i32` | nej | Kartans nummer. |
 | `plugin` | `str` | nej | ID:t för pluginen som gjorde den eller bad om den, tomt om det var servern. |
+
+## entity_add
+
+En entitet kom in i sin värld: den spawnade, laddades med sin chunk eller kom från en annan värld. Utlöses när ticken slutar, för dem som är kvar.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 140 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
+| `world` | [`handle:world`](README.md#handles) | nej | Dess värld. |
+
+## merchant_offer
+
+En bybo eller en kringvandrande handlare ska just få en sak till att handla med. Att avbryta utelämnar den.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 141 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Bybon eller handlaren. |
+| `offer` | `nbt` | ja | Erbjudandet som spelet sparar det: `buy`, `buyB`, `sell` och resten. |
+
+## xp_bottle
+
+En förtrollarflaska gick sönder och ska just ge sin erfarenhet.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 142 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Flaskan. |
+| `hit` | [`handle:entity`](README.md#handles) | nej | Entiteten den träffade. Valfritt. |
+| `pos` | `block_pos` | nej | Blocket den träffade. Valfritt. |
+| `face` | [`enum:Face`](types.md#face) | nej | Sidan av det blocket. Valfritt. |
+| `xp` | `i32` | ja | Erfarenheten, 0 för ingen. |
+| `shows` | `bool` | ja | Om dess stänk syns och hörs. |
+
+## item_merge
+
+Ett föremål som ligger där ska just slås ihop med ett annat av samma slag. Att avbryta håller isär dem, och frågan kommer igen så länge de ligger nära varandra.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 143 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Föremålet som går in i det andra. |
+| `target` | [`handle:entity`](README.md#handles) | nej | Det andra föremålet. |
+
+## cloud_apply
+
+Ett moln av effekter, till exempel från en dröjande brygd, ska just ge dem till dem som är i det.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 144 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Molnet. |
+| `targets` | [`list:handle:entity`](README.md#handles) | ja | De som får effekterna. En hanterare kan ta bort några och lägga till andra i samma värld. |
+
+## entity_moved
+
+En entitet som inte är en spelare ska just vara någon annanstans på en gång: med `/teleport`, eller för att en enderman, en shulker eller ett husdjur gör det själv. Utlöses inte för portaler och för det som plugins teleporterar.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 145 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen den är i. |
+| `from` | `vec3` | nej | Var den är. |
+| `to_world` | [`handle:world`](README.md#handles) | ja | Världen den ska till. |
+| `to` | `vec3` | ja | Var i den. |
+
+## portal_touch
+
+En spelare eller en annan entitet är i en portal. Utlöses när varje tick slutar så länge de är där, med ett av dess block. Att avbryta gör att den tiden inte räknas mot att gå igenom.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 146 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Spelaren eller entiteten. |
+| `world` | [`handle:world`](README.md#handles) | nej | Dess värld. |
+| `pos` | `block_pos` | nej | Portalens block. |
+| `kind` | `str` | nej | `nether`, `end` eller `gateway`. |
+
+## arrow_pickup
+
+En spelare ska just plocka upp en pil eller en treudd. Att avbryta låter den ligga kvar.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 147 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Pilen eller treudden. |
+| `item` | `item` | nej | Vad de får. |
+
+## player_exhaustion
+
+Något en spelare gjorde, eller som hände dem, ska just göra dem hungrigare.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 148 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `why` | `str` | nej | `mined`, `hunger`, `hurt`, `attack`, `jump`, `sprint_jump`, `swim`, `under_water`, `on_water`, `sprint`, `sneak`, `walk`, `healing`, `enchantment` eller `unknown`. |
+| `amount` | `f32` | ja | Hur mycket. Vid 4 förlorar de en poäng mättnad eller mat. |
+
+## orb_pickup
+
+En spelare ska just ta en erfarenhetskula. Att avbryta låter den vara där den är.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 149 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Kulan. |
 
 ## block_ignite
 
@@ -2797,6 +2978,7 @@ Var en spelare som är på väg in kommer in i spelet, innan chunkarna där har 
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | nej | Deras anslutning. |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `world` | [`handle:world`](README.md#handles) | ja | Världen de kommer in i. |
 | `at` | `vec3` | ja | Var i den. En plats utanför världens gränser ändrar ingenting. |

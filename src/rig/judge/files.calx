@@ -1,0 +1,214 @@
+module rig.judge.files
+
+// What's in a server's folder, as JSON lines: a text as its text, an SQLite database as its
+// tables' rows, NBT as its text, and anything else by its size and SHA-256. It runs inside the
+// server's own box, as its user, so a link or a file made to be read wrongly leads nowhere the
+// plugin couldn't go itself.
+
+import nbt.tag.{Accounter, Tag, read_unnamed}
+import std.bytes.{hex}
+import std.fs
+import std.hash.{sha256}
+import std.json.{Json}
+import std.path.{join, parent_dir}
+import std.sqlite.{Database, Value}
+import std.zlib.{Format, decompress}
+
+// A longer text, or a table with more rows, is told by its hash or its first rows.
+const MOST_TEXT: u64 = 262144
+const MOST_READ: u64 = 67108864
+const MOST_ROWS: usize = 2000
+
+// How much text and how many rows are written out in all. Past it, a file is told by its hash.
+const MOST_ALL: usize = 67108864
+
+type Line = LinkedMap<String, Json>
+
+// The folders a server makes for itself, by the first part of a path.
+const OWN: [str; 6] = ["cache", "libraries", "versions", "logs", "crash-reports", "debug"]
+
+fn say(m: own Line) {
+    println("{Json.Object(m)}")
+}
+
+/// Prints what's in the folder at `root`.
+pub fn snapshot(root: String) {
+    let all = match fs.walk(root) {
+        ok(list) => list,
+        err(e) => {
+            println("{Json.Str("the folder can't be read: {e}")}")
+            return
+        },
+    }
+    // A folder with a `level.dat` is a world, which has far more in it than a plugin wrote.
+    var worlds = List<String>()
+    for e in all {
+        if e.path.ends_with("/level.dat") {
+            worlds.push(parent_dir(e.path) ?? String())
+        }
+    }
+    for w in worlds {
+        var m = Line()
+        m.insert("world", Json.Str(under(w, root)))
+        say(m)
+    }
+    var written = 0usize
+    for e in all {
+        let path = under(e.path, root)
+        let top = if let (first, _) = path.split_once("/") { first } else { path.copy() }
+        var skip = path.is_empty() or path.starts_with("plugins/.paper-remapped")
+        for o in OWN {
+            skip = skip or top == o
+        }
+        for w in worlds {
+            skip = skip or e.path.starts_with("{w}/") or e.path == w
+        }
+        if skip {
+            continue
+        }
+        var m = Line()
+        m.insert("file", Json.Str(path.copy()))
+        match e.kind {
+            fs.Kind.Dir => continue,
+            fs.Kind.Link => {
+                m.insert("link", Json.Str(match fs.read_link(e.path) {
+                    ok(some(l)) => l.target.copy(),
+                    _ => String("nowhere"),
+                }))
+            },
+            fs.Kind.File => contents(mut m, e.path, path, written > MOST_ALL),
+            _ => m.insert("special", Json.Bool(true)),
+        }
+        let line = "{Json.Object(m)}"
+        written += line.len()
+        println(line)
+    }
+}
+
+fn under(path: String, root: String) -> String {
+    return if path.starts_with("{root}/") { path[root.len() + 1..] } else { String() }
+}
+
+fn contents(m: mut Line, path: String, name: String, brief: bool) {
+    let size = match fs.metadata(path) {
+        ok(d) => d.size,
+        err(e) => {
+            m.insert("unreadable", Json.Str("{e}"))
+            return
+        },
+    }
+    if name.ends_with(".jar") or size > MOST_READ {
+        m.insert("size", Json.Int(i64.wrap(size)))
+        return
+    }
+    let bytes = match fs.read(path) {
+        ok(b) => b,
+        err(e) => {
+            m.insert("unreadable", Json.Str("{e}"))
+            return
+        },
+    }
+    if not brief and bytes.len() >= 16 and (String.from_utf8(bytes[..15]) ?? "") == "SQLite format 3" {
+        m.insert("tables", tables(path))
+        return
+    }
+    if not brief and (name.ends_with(".dat") or name.ends_with(".nbt") or name.ends_with(".schem")) {
+        if let tag = nbt(bytes) {
+            m.insert("nbt", Json.Str(tag.to_snbt()))
+            return
+        }
+    }
+    if not brief and size <= MOST_TEXT {
+        if let text = String.from_utf8(bytes.copy()) {
+            if not text.contains("\u{0}") {
+                m.insert("text", Json.Str(text))
+                return
+            }
+        }
+    }
+    m.insert("size", Json.Int(i64.wrap(size)))
+    m.insert("sha256", Json.Str(hex(sha256(bytes))))
+}
+
+// The tag in a file of NBT, packed or not.
+fn nbt(bytes: List<u8>) -> Tag? {
+    let raw = match decompress(bytes.copy(), Format.Gzip, usize.wrap(MOST_READ)) {
+        ok(b) => b,
+        err(_) => bytes.copy(),
+    }
+    if raw.is_empty() or raw[0] != 10 {
+        return none
+    }
+    var at = 0usize
+    var accounter = Accounter.with_quota(33554432)
+    return match read_unnamed(raw, mut at, mut accounter) {
+        ok(t) => some(t),
+        err(_) => none,
+    }
+}
+
+// A database's tables, each with its columns and its rows, in an order that isn't when they came.
+fn tables(path: String) -> Json {
+    // A copy, as one that's only read still wants to write beside it where it keeps a log.
+    let copy = join("/tmp", "judge.db")
+    for end in ["", "-wal", "-shm"] {
+        if fs.is_file("{copy}{end}") {
+            if let err(e) = fs.remove_file("{copy}{end}") {
+                return Json.Str("it can't be read: {e}")
+            }
+        }
+        if fs.is_file("{path}{end}") {
+            if let err(e) = fs.copy("{path}{end}", "{copy}{end}") {
+                return Json.Str("it can't be read: {e}")
+            }
+        }
+    }
+    let db = match Database.open(copy, no_follow: true, restricted: true) {
+        ok(d) => d,
+        err(e) => return Json.Str("it can't be read: {e}"),
+    }
+    let list = match db.query("SELECT name, sql FROM sqlite_master WHERE type = 'table' ORDER BY name") {
+        ok(rows) => rows,
+        err(e) => return Json.Str("it can't be read: {e}"),
+    }
+    var out = Line()
+    for r in list {
+        let name = cell(r[0])
+        var t = Line()
+        t.insert("made", Json.Str(cell(r[1])))
+        match db.query("SELECT * FROM \"{name.replace("\"", "\"\"")}\" LIMIT {MOST_ROWS}") {
+            ok(rows) => {
+                var lines = List<String>()
+                for row in rows {
+                    var cells = List<Json>()
+                    for v in row {
+                        cells.push(match v {
+                            Value.Null => Json.Null,
+                            Value.Int(n) => Json.Int(n),
+                            Value.Real(x) => Json.Float(x),
+                            Value.Text(s) => Json.Str(s.copy()),
+                            Value.Blob(b) => Json.Str("blob {hex(b)}"),
+                        })
+                    }
+                    lines.push("{Json.Array(cells)}")
+                }
+                lines.sort()
+                var texts = List<Json>()
+                for l in lines {
+                    texts.push(Json.Str(l.copy()))
+                }
+                t.insert("rows", Json.Array(texts))
+            },
+            err(e) => t.insert("rows", Json.Str("they can't be read: {e}")),
+        }
+        out.insert(name, Json.Object(t))
+    }
+    return Json.Object(out)
+}
+
+fn cell(v: Value) -> String {
+    return match v {
+        Value.Text(s) => s.copy(),
+        _ => String(),
+    }
+}

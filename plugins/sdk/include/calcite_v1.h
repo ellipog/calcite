@@ -555,6 +555,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_ENTITY_MOUNT 91u
 #define CALCITE_V1_EVENT_VEHICLE_DAMAGE 92u
 #define CALCITE_V1_EVENT_HANGING_BREAK 94u
+#define CALCITE_V1_EVENT_ENTITY_AIR 95u
 #define CALCITE_V1_EVENT_ENTITY_LEASH 96u
 #define CALCITE_V1_EVENT_ENTITY_TAME 97u
 #define CALCITE_V1_EVENT_CREEPER_CHARGE 98u
@@ -576,6 +577,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_TOTEM 116u
 #define CALCITE_V1_EVENT_SLIME_SPLIT 117u
 #define CALCITE_V1_EVENT_STAND_SWAP 118u
+#define CALCITE_V1_EVENT_VEHICLE_MOVE 119u
 #define CALCITE_V1_EVENT_MENU_DRAG 120u
 #define CALCITE_V1_EVENT_CREATIVE_SLOT 121u
 #define CALCITE_V1_EVENT_INVENTORY_CLOSE 122u
@@ -595,6 +597,16 @@ extern "C" {
 #define CALCITE_V1_EVENT_ENCHANT_ITEM 136u
 #define CALCITE_V1_EVENT_TRADE_SELECT 137u
 #define CALCITE_V1_EVENT_MAP_READY 138u
+#define CALCITE_V1_EVENT_ENTITY_ADD 140u
+#define CALCITE_V1_EVENT_MERCHANT_OFFER 141u
+#define CALCITE_V1_EVENT_XP_BOTTLE 142u
+#define CALCITE_V1_EVENT_ITEM_MERGE 143u
+#define CALCITE_V1_EVENT_CLOUD_APPLY 144u
+#define CALCITE_V1_EVENT_ENTITY_MOVED 145u
+#define CALCITE_V1_EVENT_PORTAL_TOUCH 146u
+#define CALCITE_V1_EVENT_ARROW_PICKUP 147u
+#define CALCITE_V1_EVENT_PLAYER_EXHAUSTION 148u
+#define CALCITE_V1_EVENT_ORB_PICKUP 149u
 #define CALCITE_V1_EVENT_BLOCK_IGNITE 150u
 #define CALCITE_V1_EVENT_BLOCK_BURN 151u
 #define CALCITE_V1_EVENT_BLOCK_SPREAD 152u
@@ -1785,7 +1797,8 @@ typedef struct CalciteHostV1 {
     void* reserved_413[7];
     int32_t (*item_to_packet)(void* host, uint64_t ctx, const uint8_t* item_ptr, size_t item_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*item_from_packet)(void* host, uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_422[28];
+    int32_t (*menu_leave)(void* host, uint64_t ctx, uint64_t player);
+    void* reserved_423[27];
     int32_t (*map_look)(void* host, uint64_t ctx, int32_t map, uint32_t drawn, uint8_t* out_ptr, size_t out_cap);
     int32_t (*map_act)(void* host, uint64_t ctx, int32_t map, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*map_asked)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -3597,6 +3610,11 @@ CALCITE_V1_IMPORT("item_to_packet") int32_t calcite_v1_item_to_packet(uint64_t c
  * 421)
  */
 CALCITE_V1_IMPORT("item_from_packet") int32_t calcite_v1_item_from_packet(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
+/* Closes the menu a player has open when the call returns, without telling their client. It goes
+ * on showing the menu until another one opens in its place, so the mouse pointer stays where it
+ * is, or until `menu_close`. (ID 422)
+ */
+CALCITE_V1_IMPORT("menu_leave") int32_t calcite_v1_menu_leave(uint64_t ctx, uint64_t player);
 /* A map as the server has it, also one nobody has opened since the server started. `not_found` if
  * there's no such map. (ID 450)
  */

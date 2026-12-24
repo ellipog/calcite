@@ -1,0 +1,936 @@
+module rig.plugin_judge
+
+// Plays plugins nobody has looked at on Paper, plays the same on any other server, and says
+// whether that did the same. `rig/plugin_judge/README.md` says how to run it and what it does.
+
+import rig.judge.box
+import rig.judge.compare
+import rig.judge.decode.{Decoder, Line}
+import rig.judge.files.{snapshot}
+import rig.judge.settings.{change}
+import rig.judge.jar.{About, about}
+import rig.judge.mirror
+import rig.judge.scout.{Scout}
+import rig.judge.server
+import rig.judge.stage.{Stage, Step}
+import rig.judge.wall
+import std.bytes.{hex}
+import std.env.{args}
+import std.fs
+import std.hash.{sha256}
+import std.io.{flush}
+import std.json.{Json, parse}
+import std.path.{file_name, file_stem, join}
+import std.process.{Child, Command, Stdio, current_exe, exit}
+import std.time.{Timestamp}
+
+const USAGE: str = "plugin_judge record --paper DIR --out DIR [--needs DIR] [--together] [JAR or FOLDER...]\nplugin_judge check --recorded DIR --out DIR --plugins DIR [--with DIR] -- SERVER...\nplugin_judge compare --recorded DIR [--out DIR]\nplugin_judge start --paper DIR --out DIR [--needs DIR] [JAR or FOLDER...]\nplugin_judge libraries --paper DIR --out DIR [--needs DIR] [--repository HOST] [JAR or FOLDER...]\nplugin_judge wall --out DIR\n\nAlso: --minecraft JAR, --java PATH, --libraries DIR, --mirror DIR, --minutes N, --patience SECONDS, --port N, --only NAME, --before SCRIPT, --hot, --again, --keep"
+
+// The recording of a server without any plugin.
+const NOTHING: str = "no-plugin"
+
+struct Options {
+    what: String
+    names: List<String> = []
+    out: String = String()
+    paper: String = String()
+    java: String = String()
+    minecraft: String = String()
+    needs: String = String()
+    recorded: String = String()
+    plugins: String = String()
+    extra: String = String()
+    only: List<String> = []
+    before: String = String()
+    // Where the libraries are that were fetched for each plugin, and those of the one that's played.
+    libraries: String = String()
+    placed: String = String()
+    mirror: String = String()
+    repositories: List<String> = []
+    program: List<String> = []
+    minutes: u64 = 30
+    patience: u64 = 300
+    port: u16 = 25565
+    together: bool = false
+    again: bool = false
+    keep: bool = false
+    // Whether the restart in the plan is Calcite's hot one.
+    hot: bool = false
+}
+
+// Says something at once, also to a file someone's watching.
+fn say(line: String) {
+    println(line)
+    flush()
+}
+
+fn full(path: String) -> String {
+    return match fs.absolute(path) {
+        ok(p) => p,
+        err(_) => path.copy(),
+    }
+}
+
+fn options(a: List<String>) -> Options ! String {
+    if a.is_empty() {
+        fail String(USAGE)
+    }
+    var o = Options { what: a[0].copy() }
+    var i = 1usize
+    while i < a.len() {
+        let word = a[i].copy()
+        i += 1
+        if word == "--" {
+            o.program = a[i..].copy()
+            break
+        }
+        if word == "--together" {
+            o.together = true
+            continue
+        }
+        if word == "--again" {
+            o.again = true
+            continue
+        }
+        if word == "--keep" {
+            o.keep = true
+            continue
+        }
+        if word == "--hot" {
+            o.hot = true
+            continue
+        }
+        if word == "--help" {
+            fail String(USAGE)
+        }
+        if not word.starts_with("--") {
+            o.names.push(full(word))
+            continue
+        }
+        if i >= a.len() {
+            fail "{word} needs a value"
+        }
+        let value = a[i].copy()
+        i += 1
+        match word {
+            "--out" => o.out = full(value),
+            "--paper" => o.paper = full(value),
+            "--java" => o.java = value,
+            "--minecraft" => o.minecraft = full(value),
+            "--needs" => o.needs = full(value),
+            "--recorded" => o.recorded = full(value),
+            "--plugins" => o.plugins = full(value),
+            "--with" => o.extra = full(value),
+            "--only" => o.only.push(value),
+            "--before" => o.before = full(value),
+            "--libraries" => o.libraries = full(value),
+            "--mirror" => o.mirror = full(value),
+            "--repository" => o.repositories.push(value),
+            "--patience" => o.patience = u64.parse(value) ?? 300,
+            "--minutes" => o.minutes = u64.parse(value) ?? 30,
+            "--port" => o.port = u16.parse(value) ?? 25565,
+            _ => fail "{word} isn't an option\n\n{USAGE}",
+        }
+    }
+    if o.java.is_empty() {
+        let arch = "/usr/lib/jvm/java-25-openjdk/bin/java"
+        o.java = if fs.is_file(arch) { String(arch) } else { String("java") }
+    }
+    return o
+}
+
+// One thing to play: a plugin, with those it needs, and what they're called together.
+struct Entry {
+    name: String
+    plugins: List<About>
+}
+
+// The jars given, and every jar in the folders given.
+fn jars(names: List<String>) -> List<About> ! String {
+    var out = List<About>()
+    for n in names {
+        if not fs.is_dir(n) {
+            out.push(try about(n))
+            continue
+        }
+        var jar_files = match fs.list(n) {
+            ok(l) => l,
+            err(e) => fail "{n}: {e}",
+        }
+        jar_files.sort()
+        for f in jar_files {
+            if f.ends_with(".jar") {
+                match about(join(n, f)) {
+                    ok(a) => out.push(a),
+                    err(e) => say("left out: {e}"),
+                }
+            }
+        }
+    }
+    return out
+}
+
+// Each plugin given, with what it needs in front of it, from among them or from those at hand.
+fn entries(o: Options) -> List<Entry> ! String {
+    let given = try jars(o.names)
+    var hand = given.copy()
+    if not o.needs.is_empty() {
+        hand.extend(try jars([o.needs.copy()]))
+    }
+    if o.together {
+        var name = String()
+        for g in given {
+            if not name.is_empty() {
+                name.push_str("+")
+            }
+            name.push_str(g.name)
+        }
+        return [Entry { name: name, plugins: given }]
+    }
+    var out = List<Entry>()
+    for g in given {
+        var list: List<About> = [g.copy()]
+        var i = 0usize
+        while i < list.len() {
+            for need in list[i].needs.copy() {
+                if list.any(|p| p.name == need) {
+                    continue
+                }
+                if let at = hand.position(|p| p.name == need) {
+                    list.push(hand[at].copy())
+                }
+            }
+            i += 1
+        }
+        for j in 1..list.len() {
+            list[j].needed = true
+        }
+        list.reverse()
+        // Two plugins may have the same name, as those that go on from an older one do.
+        let alone = given.filter(|x| x.name == g.name).len() == 1
+        out.push(Entry { name: if alone { g.name.copy() } else { "{g.name} {file_stem(g.file) ?? g.version.copy()}" }, plugins: list })
+    }
+    return out
+}
+
+// How a play went.
+struct Went {
+    seconds: u64
+    steps: i32
+    gone: String?
+    refused: String?
+}
+
+fn no_folder(path: String) {
+    if path.len() > 8 and path.starts_with("/") and (path.ends_with("/server") or path.ends_with("/box")) and fs.is_dir(path) {
+        if let err(e) = fs.remove_dir_all(path) {
+            say("{path} is still there: {e}")
+        }
+    }
+}
+
+// Plays the plan at `plan` on a server, or makes one where there's none to play yet, with the
+// recording in the folder `out`.
+fn play(o: Options, program: List<String>, shown: List<(String, String)>, plugins: List<String>, out: String, plan: String, found: List<About>?) -> Went ! String {
+    if not o.before.is_empty() {
+        match Command.new("bash").arg(o.before.copy()).stdin(Stdio.Null).status() {
+            ok(s) => {
+                if s.code != some(0) {
+                    fail "{o.before} said not to"
+                }
+            },
+            err(e) => fail "{o.before}: {e}",
+        }
+    }
+    let work = "{out}/server"
+    no_folder(work)
+    if fs.exists(work) {
+        fail "{work} is in the way"
+    }
+    for name in ["play.jsonl", "files-first.jsonl", "files-between.jsonl", "files-last.jsonl"] {
+        if fs.is_file("{out}/{name}") {
+            if let err(e) = fs.remove_file("{out}/{name}") {
+                fail "{e}"
+            }
+        }
+    }
+    let minecraft = if not o.minecraft.is_empty() { o.minecraft.copy() } else { try find_minecraft(o.paper) }
+    try server.make(work, o.port, plugins, minecraft)
+    for more in [o.extra.copy(), o.placed.copy()] {
+        if more.is_empty() {
+            continue
+        }
+        for name in match fs.list(more) {
+            ok(l) => l,
+            err(e) => fail "{more}: {e}",
+        } {
+            try server.put(join(more, name), work)
+        }
+    }
+    var pen = try box.Pen.new(work, "{out}/box")
+    pen.show(current_exe(), "/shown/judge")
+    for (from, at) in shown {
+        pen.show(from, at)
+    }
+    let lister: List<String> = [pen.named(current_exe()), "snapshot", pen.home()]
+    let decoder = match Decoder.new(minecraft) {
+        ok(d) => d,
+        err(e) => fail "{minecraft}: {e}",
+    }
+    var stage = try Stage.new(pen, program.copy(), lister, o.port, decoder, out, o.minutes * 60)
+    stage.patience = o.patience
+    var went = Went { seconds: 0, steps: 0, gone: none, refused: none }
+    if let list = found {
+        var scout = Scout.new(stage, plan, list.copy(), o.minutes * 60 / 2)
+        scout.play()
+        scout.stage.kill()
+        went = Went { seconds: scout.stage.now() / 1000000000, steps: scout.stage.steps, gone: scout.stage.gone.copy(), refused: scout.refused.copy() }
+    } else {
+        went = try replay(stage, plan, o.hot)
+    }
+    if not o.keep {
+        no_folder(work)
+        no_folder("{out}/box")
+    }
+    var m = Line()
+    m.insert("seconds", Json.Int(i64.wrap(went.seconds)))
+    m.insert("steps", Json.Int(i64(went.steps)))
+    if o.hot {
+        m.insert("hot", Json.Bool(true))
+    }
+    m.insert("gone", if let why = went.gone { Json.Str(why.copy()) } else { Json.Null })
+    try save("{out}/run.json", Json.Object(m))
+    return went
+}
+
+fn save(path: String, j: Json) ! String {
+    if let err(e) = fs.write_text(path, "{j}\n") {
+        fail "{path}: {e}"
+    }
+}
+
+// Paper keeps Mojang's own jar, which says what the numbers in the packets mean.
+fn find_minecraft(paper: String) -> String ! String {
+    if let ok(names) = fs.list("{paper}/cache") {
+        for n in names {
+            if n.starts_with("mojang_") and n.ends_with(".jar") {
+                return "{paper}/cache/{n}"
+            }
+        }
+    }
+    fail String("Mojang's server jar isn't in Paper's cache, so say where it is with --minecraft")
+}
+
+// Goes through a plan that's been written.
+fn replay(stage: own Stage, plan: String, hot: bool) -> Went ! String {
+    var s = stage
+    var steps = try compare.plan_steps(plan)
+    if hot {
+        steps = compare.handed_over(steps)
+    }
+    var revived = 0
+    for i in 0..steps.len() {
+        _ = s.run(steps[i])
+        if s.gone != none {
+            break
+        }
+        let over = steps[i].acts.any(|a| a[0] == "stop") or (i + 1 < steps.len() and steps[i + 1].acts.any(|a| a[0] == "start"))
+        if not s.running() and not over and i > 0 and i + 1 < steps.len() and not between(steps, i) {
+            revived += 1
+            if revived > 3 {
+                s.gone = some("the server ended by itself {revived} times")
+                break
+            }
+            s.revive()
+            if s.gone != none {
+                break
+            }
+        }
+    }
+    s.kill()
+    return Went { seconds: s.now() / 1000000000, steps: s.steps, gone: s.gone.copy(), refused: none }
+}
+
+// Whether the plan has the server stopped after a step.
+fn between(steps: List<Step>, at: usize) -> bool {
+    var on = false
+    for s in steps[..at + 1] {
+        for a in s.acts {
+            if a[0] == "start" {
+                on = true
+            } else if a[0] == "stop" {
+                on = false
+            }
+        }
+    }
+    return not on
+}
+
+// The steps that only see whether a plugin starts.
+const ONLY_START: str = "\{\"plan\":1\}\n\{\"key\":\"the server starts\",\"do\":[[\"start\"]],\"quiet\":100,\"least\":100,\"until\":100\}\n\{\"key\":\"the server stops\",\"do\":[[\"stop\"]],\"quiet\":1,\"least\":0,\"until\":1\}\n"
+
+// What the server said of a plugin as it started, from the recording in `dir`: whether it's
+// enabled, and the lines that say why it isn't or what went wrong all the same.
+fn started(dir: String, name: String, file: String) -> (String, List<String>) {
+    var on = false
+    var off = false
+    var why = List<String>()
+    var errors = List<String>()
+    // Which of the two gets the lines of the exception that's being told.
+    var telling = 0
+    let text = if let ok(some(t)) = fs.read_text("{dir}/play.jsonl") { t } else { String() }
+    for line in text.lines() {
+        let j = match parse(line) {
+            ok(v) => v,
+            err(_) => continue,
+        }
+        if ((j.get("step") ?? Json.Null).as_str() ?? String()).contains("the server stops") {
+            break
+        }
+        if j.get("ended") != none {
+            why.push("the server ended by itself")
+            off = true
+        }
+        let said = (j.get("log") ?? Json.Null).as_str() else continue
+        let level = (j.get("level") ?? Json.Null).as_str() ?? String()
+        if level.is_empty() and telling != 0 {
+            // An exception's own words and what caused it, but not where in the code it was.
+            if not said.starts_with("\t") and not said.trim().is_empty() {
+                if telling == 1 {
+                    why.push(said.copy())
+                } else {
+                    errors.push(said.copy())
+                }
+            }
+            continue
+        }
+        telling = 0
+        if said.contains("Enabling {name} v") {
+            on = true
+        }
+        let about_it = said.contains(name) or said.contains(file)
+        if (said.contains("Error occurred while enabling") or said.contains("Could not load") or said.contains("Error loading") or said.contains("Error initializing") or said.contains("Error occurred while loading") or said.contains("Failed to")) and about_it and (level == "ERROR" or level == "FATAL") and not (on and off) {
+            why.push(said.copy())
+            telling = 1
+            off = off or not said.contains("Failed to")
+        } else if said.contains("Disabling {name} v") {
+            why.push(said.copy())
+            off = true
+        } else if (level == "ERROR" or level == "FATAL") and not said.starts_with("No key layers in ") {
+            errors.push(said.copy())
+            telling = 2
+        }
+    }
+    if on and not off {
+        errors.extend(why)
+        return ("enabled", errors)
+    }
+    // A plugin that turns itself off says why before.
+    if why.all(|w| w.contains("Disabling {name} v")) {
+        errors.extend(why)
+        why = errors
+    }
+    return (if on { "not enabled" } else { "not loaded" }, why)
+}
+
+fn start(o: Options) ! String {
+    if not box.inside() {
+        fail String("Plugins made for Paper only run shut in, which needs Linux")
+    }
+    if o.paper.is_empty() or o.out.is_empty() {
+        fail String(USAGE)
+    }
+    try make_folder(o.out)
+    let mirroring = try with_mirror(o)
+    let (program, shown) = paper_of(o)
+    for e in try entries(o) {
+        if not o.only.is_empty() and not o.only.contains(e.name) {
+            continue
+        }
+        let dir = "{o.out}/{e.name.replace("/", "_")}"
+        if not read_json("{dir}/start.json").is_null() and not o.again {
+            say("{e.name}: already started")
+            continue
+        }
+        try make_folder(dir)
+        if let err(x) = fs.write_text("{dir}/plan.jsonl", ONLY_START) {
+            fail "{dir}/plan.jsonl: {x}"
+        }
+        var mine = placing(o, e.name)
+        mine.keep = o.keep or not o.mirror.is_empty()
+        let went = match play(mine, program, shown, e.plugins.map(|p| p.file.copy()), dir, "{dir}/plan.jsonl", none) {
+            ok(w) => w,
+            err(x) => {
+                say("{e.name}: not started: {x}")
+                continue
+            },
+        }
+        if not o.mirror.is_empty() {
+            _ = try mirror.collect(o.mirror, "{dir}/server", "{o.mirror}/libraries/{e.name.replace("/", "_")}")
+            if not o.keep {
+                no_folder("{dir}/server")
+                no_folder("{dir}/box")
+            }
+        }
+        let me = e.plugins[e.plugins.len() - 1].copy()
+        var (state, lines) = started(dir, me.name, file_name(me.file) ?? me.file.copy())
+        if let gone = went.gone {
+            lines.push(gone.copy())
+            if state == "enabled" {
+                state = "enabled, but the server didn't go on"
+            }
+        }
+        var m = Line()
+        m.insert("name", Json.Str(e.name.copy()))
+        m.insert("plugins", Json.Array(e.plugins.map(|p| p.to_json())))
+        m.insert("state", Json.Str(state.copy()))
+        m.insert("downloads", Json.Bool(me.downloads))
+        m.insert("lines", Json.Array(lines.map(|l| Json.Str(l.copy()))))
+        m.insert("seconds", Json.Int(i64.wrap(went.seconds)))
+        try save("{dir}/start.json", Json.Object(m))
+        say("{e.name}: {state}{if lines.is_empty() { String() } else { ", {lines[0]}" }}, {went.seconds} s")
+    }
+    if let c = mirroring {
+        c.kill()
+    }
+}
+
+// Starts the mirror, where one's asked for.
+fn with_mirror(o: Options) -> Child? ! String {
+    if o.mirror.is_empty() {
+        return none
+    }
+    match Command.new(current_exe()).args(["mirror", o.mirror.copy()]).ends_with_this().spawn() {
+        ok(c) => return some(c),
+        err(x) => fail "the mirror didn't start: {x}",
+    }
+}
+
+// The command that starts Paper, which comes to the mirror where there's one, and what it's shown.
+fn paper_of(o: Options) -> (List<String>, List<(String, String)>) {
+    let all = server.paper(o.java)
+    var shown: List<(String, String)> = [(o.paper.copy(), "/paper")]
+    if o.mirror.is_empty() {
+        return (all, shown)
+    }
+    var program: List<String> = [all[0].copy()]
+    program.extend(mirror.settings("/mirror"))
+    program.extend(all[1..])
+    shown.push(("{o.mirror}/shown", "/mirror"))
+    return (program, shown)
+}
+
+// The options for playing one plugin, with the libraries that were fetched for it.
+fn placing(o: Options, name: String) -> Options {
+    var mine = o.copy()
+    let there = "{o.libraries}/{name.replace("/", "_")}"
+    if not o.libraries.is_empty() and fs.is_dir(there) {
+        mine.placed = there
+    }
+    return mine
+}
+
+// The most times a plugin is started to find out what it downloads.
+const MOST_TURNS: i32 = 80
+
+// Fetches the libraries each plugin downloads as it starts. The plugin starts in the sandbox and
+// asks a mirror for them there. What it asked for is fetched after it has stopped, and it starts
+// again until it asks for nothing new.
+fn libraries(o: Options) ! String {
+    if o.paper.is_empty() or o.out.is_empty() {
+        fail String(USAGE)
+    }
+    try mirror.make(o.out, o.java, o.repositories)
+    for e in try entries(o) {
+        if not o.only.is_empty() and not o.only.contains(e.name) {
+            continue
+        }
+        let folder = "{o.out}/starts/{e.name.replace("/", "_")}"
+        let card = "{folder}/start.json"
+        // Written when it asks for nothing new, so an interrupted run goes on with this plugin.
+        let done = "{folder}/fetched.json"
+        if not o.again and not read_json(done).is_null() {
+            say("{e.name}: already fetched")
+            continue
+        }
+        var came = 0
+        var turns = 0
+        while turns < MOST_TURNS {
+            turns += 1
+            var a: List<String> = ["start", "--paper", o.paper.copy(), "--out", "{o.out}/starts", "--mirror", o.out.copy(), "--java", o.java.copy(), "--only", e.name.copy(), "--patience", "{o.patience}", "--port", "{o.port}", "--again"]
+            for (word, value) in [("--needs", o.needs.copy()), ("--before", o.before.copy()), ("--minecraft", o.minecraft.copy())] {
+                if not value.is_empty() {
+                    a.extend([String(word), value.copy()])
+                }
+            }
+            a.extend(o.names)
+            match Command.new(current_exe()).args(a).status() {
+                ok(s) => {
+                    if s.code != some(0) {
+                        fail "{e.name} couldn't be started"
+                    }
+                },
+                err(x) => fail "{x}",
+            }
+            let n = try mirror.fetch(o.out)
+            came += n
+            if n == 0 {
+                break
+            }
+        }
+        let state = (read_json(card).get("state") ?? Json.Null).as_str() ?? String("not started")
+        if let err(x) = fs.write_text(done, "\{\"starts\": {turns}, \"files\": {came}\}\n") {
+            fail "{done}: {x}"
+        }
+        say("{e.name}: {state} after {turns} starts, {came} files fetched")
+    }
+}
+
+fn read_json(path: String) -> Json {
+    if let ok(some(text)) = fs.read_text(path) {
+        if let ok(j) = parse(text) {
+            return j
+        }
+    }
+    return Json.Null
+}
+
+fn make_folder(path: String) ! String {
+    if let err(e) = fs.make_dir_all(path) {
+        fail "{path}: {e}"
+    }
+}
+
+fn sum(path: String) -> String {
+    return match fs.read(path) {
+        ok(b) => hex(sha256(b)),
+        err(_) => String(),
+    }
+}
+
+// Records one plugin on Paper twice and says what came of it.
+fn record_one(o: Options, e: Entry) -> String ! String {
+    let dir = "{o.out}/{e.name.replace("/", "_")}"
+    try make_folder("{dir}/paper-1")
+    try make_folder("{dir}/paper-2")
+    var jar_files = List<String>()
+    var list = List<Json>()
+    for p in e.plugins {
+        jar_files.push(p.file.copy())
+        var m = Line()
+        if let Json.Object(said) = p.to_json() {
+            m = said.copy()
+        }
+        m.insert("sha256", Json.Str(sum(p.file)))
+        m.insert("downloads", Json.Bool(p.downloads))
+        list.push(Json.Object(m))
+    }
+    let (program, shown) = paper_of(o)
+    let mine = placing(o, e.name)
+    let first = try play(mine, program, shown, jar_files, "{dir}/paper-1", "{dir}/plan.jsonl", some(e.plugins.copy()))
+    var card = Line()
+    card.insert("name", Json.Str(e.name.copy()))
+    card.insert("plugins", Json.Array(list))
+    card.insert("recorded", Json.Str(unsafe { Timestamp.now() }.iso(0)))
+    var state = String("recorded")
+    var why = String()
+    var seconds = first.seconds
+    if let refused = first.refused {
+        state = "fails on Paper"
+        why = refused.copy()
+    } else if let gone = first.gone {
+        // What was played until then still counts, unless it never got anywhere.
+        why = gone.copy()
+        if first.steps < 10 {
+            state = "fails on Paper"
+        }
+    }
+    if state == "recorded" {
+        let second = try play(mine, program, shown, jar_files, "{dir}/paper-2", "{dir}/plan.jsonl", none)
+        seconds += second.seconds
+        if let gone = second.gone {
+            if why.is_empty() {
+                why = "the second time: {gone}"
+            }
+        }
+    }
+    card.insert("state", Json.Str(state.copy()))
+    card.insert("why", Json.Str(why.copy()))
+    card.insert("seconds", Json.Int(i64.wrap(seconds)))
+    card.insert("steps", Json.Int(i64(first.steps)))
+    if state == "recorded" {
+        let n = try compare.noise(dir, "{o.out}/{NOTHING}")
+        card.insert("noise", Json.Int(i64.wrap(n)))
+    }
+    try save("{dir}/about.json", Json.Object(card))
+    return "{state}{if why.is_empty() { String() } else { " ({why})" }}, {first.steps} steps, {seconds} s"
+}
+
+fn record(o: Options) ! String {
+    if not box.inside() {
+        fail String("Plugins made for Paper only run shut in, which needs Linux")
+    }
+    if o.paper.is_empty() or o.out.is_empty() {
+        fail String(USAGE)
+    }
+    try make_folder(o.out)
+    var all: List<Entry> = [Entry { name: NOTHING, plugins: [] }]
+    all.extend(try entries(o))
+    let mirroring = try with_mirror(o)
+    for e in all {
+        if not o.only.is_empty() and not o.only.contains(e.name) {
+            continue
+        }
+        let done = read_json("{o.out}/{e.name.replace("/", "_")}/about.json")
+        if not done.is_null() and not o.again {
+            say("{e.name}: already {(done.get("state") ?? Json.Null).as_str() ?? "recorded"}")
+            continue
+        }
+        let said = match record_one(o, e) {
+            ok(s) => s,
+            err(why) => "not recorded: {why}",
+        }
+        say("{e.name}: {said}")
+    }
+    if let c = mirroring {
+        c.kill()
+    }
+}
+
+// The file or folder in `folder` that's a plugin's: its name with any ending, or its jar's.
+fn converted(folder: String, name: String, file: String) -> String? {
+    if folder.is_empty() {
+        return none
+    }
+    let names = match fs.list(folder) {
+        ok(l) => l,
+        err(_) => return none,
+    }
+    let stem = file_stem(file) ?? file.copy()
+    for want in [name.copy(), stem] {
+        for n in names {
+            if n.to_lower_root() == want.to_lower_root() or (file_stem(n) ?? n.copy()).to_lower_root() == want.to_lower_root() {
+                return some(join(folder, n))
+            }
+        }
+    }
+    return none
+}
+
+fn check_one(o: Options, dir: String, name: String) -> String ! String {
+    let card = read_json("{dir}/about.json")
+    let out = "{o.out}/{name}"
+    try make_folder(out)
+    var jar_files = List<String>()
+    if let Json.Array(list) = card.get("plugins") ?? Json.Null {
+        for p in list {
+            let n = (p.get("name") ?? Json.Null).as_str() ?? String()
+            let file = (p.get("file") ?? Json.Null).as_str() ?? String()
+            let found = converted(o.plugins, n, file) else {
+                // What a plugin needs may be in one file with it.
+                if n != name and converted(o.plugins, name, name) != none {
+                    continue
+                }
+                var m = Line()
+                m.insert("name", Json.Str(name.copy()))
+                m.insert("result", Json.Str("not there"))
+                m.insert("why", Json.Str("{o.plugins} has nothing for {n}"))
+                try save("{out}/result.json", Json.Object(m))
+                return "not there: {o.plugins} has nothing for {n}"
+            }
+            if found.ends_with(".jar") and not box.inside() {
+                fail "{found} is made for Paper, which only runs shut in, on Linux"
+            }
+            jar_files.push(found)
+        }
+    }
+    // Each file the command names is shown in the box at a place of its own.
+    var shown = List<(String, String)>()
+    var program = List<String>()
+    for (i, word) in o.program.enumerate() {
+        // The path may be a setting's, as in `-Dfolder=/path`.
+        var before = String()
+        var given = word.copy()
+        if let (setting, value) = word.split_once("=") {
+            before = "{setting}="
+            given = value
+        }
+        let path = if given.contains("/") { full(given) } else { given.copy() }
+        if box.inside() and given.contains("/") and fs.exists(path) and not path.starts_with("/usr/") {
+            let at = "/shown/{i}-{file_name(path) ?? "file"}"
+            shown.push((path, at.copy()))
+            program.push("{before}{at}")
+        } else {
+            program.push(if i == 0 { path } else { word.copy() })
+        }
+    }
+    let went = try play(o, program, shown, jar_files, out, "{dir}/plan.jsonl", none)
+    return "{try compare.judge(dir, out, "{o.recorded}/{NOTHING}", "{o.out}/{NOTHING}", name)}, {went.seconds} s"
+}
+
+// The recordings there are, with the one without plugins first.
+fn recordings(folder: String) -> List<String> ! String {
+    var names = match fs.list(folder) {
+        ok(l) => l,
+        err(e) => fail "{folder}: {e}",
+    }
+    names.sort()
+    var out = List<String>()
+    if names.contains(String(NOTHING)) {
+        out.push(NOTHING)
+    }
+    for n in names {
+        if n != NOTHING and fs.is_file("{folder}/{n}/about.json") {
+            out.push(n.copy())
+        }
+    }
+    return out
+}
+
+fn check(o: Options) ! String {
+    if o.recorded.is_empty() or o.out.is_empty() or o.program.is_empty() {
+        fail String(USAGE)
+    }
+    if not box.inside() {
+        say("There's no sandbox on this system: the server runs with your own rights and network.")
+    }
+    try make_folder(o.out)
+    for name in try recordings(o.recorded) {
+        if not o.only.is_empty() and not o.only.contains(name) and name != NOTHING {
+            continue
+        }
+        let dir = "{o.recorded}/{name}"
+        if (read_json("{dir}/about.json").get("state") ?? Json.Null).as_str() != some("recorded") {
+            say("{name}: fails on Paper, so it doesn't count")
+            continue
+        }
+        if not read_json("{o.out}/{name}/result.json").is_null() and not o.again {
+            say("{name}: already checked")
+            continue
+        }
+        let said = match check_one(o, dir, name) {
+            ok(s) => s,
+            err(why) => "not checked: {why}",
+        }
+        say("{name}: {said}")
+        try compare.summary(o.recorded, o.out)
+    }
+}
+
+// Compares what's been played once more, without playing it.
+fn again(o: Options) ! String {
+    if o.recorded.is_empty() {
+        fail String(USAGE)
+    }
+    for name in try recordings(o.recorded) {
+        if not o.only.is_empty() and not o.only.contains(name) {
+            continue
+        }
+        let dir = "{o.recorded}/{name}"
+        if (read_json("{dir}/about.json").get("state") ?? Json.Null).as_str() != some("recorded") {
+            continue
+        }
+        if o.out.is_empty() {
+            say("{name}: {try compare.noise(dir, "{o.recorded}/{NOTHING}")} differences between Paper's own two")
+        } else if fs.is_file("{o.out}/{name}/play.jsonl") {
+            say("{name}: {try compare.judge(dir, "{o.out}/{name}", "{o.recorded}/{NOTHING}", "{o.out}/{NOTHING}", name)}")
+        }
+    }
+    if not o.out.is_empty() {
+        try compare.summary(o.recorded, o.out)
+    }
+}
+
+// Tries to get out of the box, as a check of it.
+fn try_wall(o: Options) ! String {
+    if not box.inside() {
+        fail String("There's no box on this system")
+    }
+    let work = "{o.out}/wall/server"
+    no_folder(work)
+    try make_folder(work)
+    var pen = try box.Pen.new(work, "{o.out}/wall/box")
+    pen.show(current_exe(), "/shown/judge")
+    let held = try wall.holds(pen, [pen.named(current_exe()), "attempts"])
+    no_folder(work)
+    no_folder("{o.out}/wall/box")
+    if not held {
+        fail String("The box doesn't hold")
+    }
+}
+
+pub fn main() {
+    let a = args()
+    if a.len() == 2 and a[0] == "snapshot" {
+        snapshot(a[1])
+        return
+    }
+    if a.len() == 5 and a[0] == "change" {
+        if let wrong = change(a[1], a[2], a[3], usize.parse(a[4]) ?? 1) {
+            println(wrong)
+        }
+        return
+    }
+    if a.len() == 1 and a[0] == "attempts" {
+        wall.attempts()
+        return
+    }
+    if a.len() == 2 and a[0] == "mirror" {
+        if let err(e) = mirror.serve(a[1]) {
+            eprintln(e)
+            exit(1)
+        }
+        return
+    }
+    let o = match options(a) {
+        ok(x) => x,
+        err(e) => {
+            eprintln(e)
+            exit(2)
+        },
+    }
+    if (o.what == "record" or o.what == "start" or o.what == "check" or o.what == "wall") and box.can() {
+        if not box.inside() {
+            exit(u8.wrap(box.enter()))
+        }
+        box.follow()
+        if let err(e) = box.set_up() {
+            eprintln("the sandbox didn't start: {e}")
+            exit(1)
+        }
+    }
+    if o.what != "compare" and o.what != "libraries" and o.what != "wall" and not o.out.is_empty() {
+        // Two judges in one folder would each take away what the other's servers run on.
+        if let err(e) = make_folder(o.out) {
+            eprintln(e)
+            exit(1)
+        }
+        match fs.try_lock("{o.out}/.lock", []) {
+            ok(some(_)) => {},
+            ok(none) => {
+                eprintln("{o.out} is in use by another judge")
+                exit(1)
+            },
+            err(e) => {
+                eprintln("{o.out}/.lock: {e}")
+                exit(1)
+            },
+        }
+    }
+    if let err(e) = go(o) {
+        eprintln(e)
+        exit(1)
+    }
+}
+
+fn go(o: Options) ! String {
+    match o.what {
+        "record" => try record(o),
+        "start" => try start(o),
+        "libraries" => try libraries(o),
+        "check" => try check(o),
+        "compare" => try again(o),
+        "wall" => try try_wall(o),
+        _ => fail String(USAGE),
+    }
+}

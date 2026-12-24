@@ -292,7 +292,7 @@ int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, si
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | El jugador. |
 
-Resultado: `bytes`. Un compuesto NBT: `number`, otro en cada apertura, `id`, el ID de contenedor que llevan los paquetes, 0 para el suyo propio, `menu`, el ID del tipo de menú, `inventory` para el suyo propio o `mount` para el de un animal, `size`, las ranuras por encima de las suyas, `slots`, todas, y `title`. Las que tenga: `container`, el del propio plugin, `world` y `pos` de su bloque, `entity`, `of`, el ID del bloque o del tipo de entidad, `name`, lo escrito en un yunque, y `offers`, lo que vende un comerciante.
+Resultado: `bytes`. Un compuesto NBT: `number`, otro en cada apertura, `id`, el ID de contenedor que llevan los paquetes, 0 para el suyo propio, `last_id`, el último que tuvo un menú suyo, al que sigue el próximo, de 1 a 100, `menu`, el ID del tipo de menú, `inventory` para el suyo propio o `mount` para el de un animal, `size`, las ranuras por encima de las suyas, `slots`, todas, y `title`. Las que tenga: `container`, el del propio plugin, `world` y `pos` de su bloque, `entity`, `of`, el ID del bloque o del tipo de entidad, `name`, lo escrito en un yunque, y `offers`, lo que vende un comerciante.
 
 ## inventory_find
 
@@ -347,7 +347,7 @@ int32_t calcite_v1_menu_open(uint64_t ctx, uint64_t player, const uint8_t* menu_
 | `player` | [`handle:player`](README.md#handles) | El jugador. |
 | `menu` | `str` | El ID del tipo de menú, o vacío para guiarse por el bloque o la entidad. |
 | `title` | `bytes` | El título como componente de texto NBT, o vacío para el suyo propio. |
-| `over` | `bytes` | Lo que muestra, como en `inventory_find`: `player`, `ender_chest`, `entity`, `block` o `container`, con cualquier número que elija el plugin para uno nuevo. Vacío para un menú que funciona por sí mismo, como el de un yunque. `station`, una posición en el mundo del jugador, es lo mismo en ese bloque, y se cierra al alejarse de él salvo que `stay` sea 1. `offers`, una lista como la que recibe `menu_set_offers`, es el menú de un comerciante que las vende. |
+| `over` | `bytes` | Lo que muestra, como en `inventory_find`: `player`, `ender_chest`, `entity`, `block` o `container`, con cualquier número que elija el plugin para uno nuevo. Vacío para un menú que funciona por sí mismo, como el de un yunque. `station`, una posición en el mundo del jugador, es lo mismo en ese bloque, y se cierra al alejarse de él salvo que `stay` sea 1. Con `keep` a 1, lo que hay en sus propias ranuras sigue siendo del plugin, y el jugador no lo recupera al cerrarse. `id`, de 1 a 100, es el ID de contenedor que recibe en lugar del siguiente. `offers`, una lista como la que recibe `menu_set_offers`, es el menú de un comerciante que las vende. |
 | `items` | `bytes` | Con qué empieza un contenedor nuevo o un menú que funciona por sí mismo, como lo da `inventory_read`, o vacío para nada. |
 
 Resultado: `i64`. El número del menú, que `menu_info` tiene cuando está abierto.
@@ -538,3 +538,21 @@ int32_t calcite_v1_item_from_packet(uint64_t ctx, const uint8_t* data_ptr, size_
 | `data` | `bytes` | Los bytes del paquete a partir de la pila de objetos. Puede haber más después. |
 
 Resultado: `bytes`. Un compound NBT: `item`, la pila de objetos como NBT, omitida para ninguna, y `size`, cuántos de los bytes ocupó.
+
+## menu_leave
+
+Cierra el menú que un jugador tiene abierto cuando termina la llamada, sin avisar a su cliente. Este sigue mostrando el menú hasta que se abre otro en su lugar, así que el puntero del ratón se queda donde está, o hasta `menu_close`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 422 | 1.21 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_menu_leave(uint64_t ctx, uint64_t player);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
+
+Devuelve 0 si la operación se completa correctamente.

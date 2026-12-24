@@ -179,13 +179,13 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 
 | 操作 | 作用 | 接受 |
 | --- | --- | --- |
-| `set` | 更改保存的数据。 | `patch`，要合并进去的复合标签；`remove`，要移除的键的列表。对玩家只能更改物品、位置和能力以外游戏所保存的内容，例如 `Health`、`Fire`、`Air`、`Tags` 和 `data`。 |
+| `set` | 更改保存的数据。 | `patch`，要合并进去的复合标签；`remove`，先移除的键的列表，因此同时出现在两者中的键会被整个替换。对玩家只能更改物品、位置和能力以外游戏所保存的内容，例如 `Health`、`Fire`、`Air`、`Tags` 和 `data`。 |
 | `attribute` | 更改属性。 | `attribute`，以及以下之一：`base`，一个 double；`reset`；`add`，修饰符的 ID，附带 `amount` 和 `operation`；`remove`，修饰符的 ID。以 `keep` 0 添加的修饰符不会保存。 |
 | `hurt` | 造成伤害。返回 `hurt` 和 `dead`。 | `amount`；`type`，伤害类型；`by`，攻击者；`direct`，击中它的东西，例如箭；`at`，伤害来自哪里。`final` 是无论有何防护最终扣除的数值。 |
 | `kill` | 杀死它。 | `type`。 |
 | `effect`、`remove_effect` | 施加或移除状态效果。返回 `changed`。 | `id`、以游戏刻为单位的 `duration`、`amplifier` 和 `flags`，与 `entity_add_effect` 相同。`remove_effect` 不带 `id` 时移除全部。 |
 | `ride` | 让它骑乘某物或下来。做不到时返回 `conflict`。 | `on`，不带则下来。 |
-| `state` | 更改它正在做的事。 | `sneaking`、`sprinting`、`gliding`、`swimming`、`jumping`、`glowing`、`invisible` 和闪电的 `visual_only`，取 0 或 1；`no_physics` 让它穿过方块，对玩家只持续到其下一刻；以及 `no_damage_ticks`、`last_damage`、`attack_ticks`、`arrows` 和 `stingers`。 |
+| `state` | 更改它正在做的事。 | `sneaking`、`sprinting`、`gliding`、`swimming`、`jumping`、`glowing`、`invisible` 和闪电的 `visual_only`，取 0 或 1；`no_physics` 让它穿过方块，对玩家只持续到其下一刻；`no_damage_ticks`、`last_damage`、`attack_ticks`、`arrows` 和 `stingers`；以及[状态词](#states)中的词。 |
 | `swing` | 挥动一只手。 | `hand`。 |
 | `event`、`animate`、`hurt_look` | 向看得到它的人显示实体事件、动画或受伤时的红色晃动。 | `event`、`action` 或 `yaw`。 |
 | `by_default` | 在没有插件对玩家显示或隐藏它时，玩家能否看到它。 | `on`，0 或 1。 |
@@ -246,6 +246,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 查询 | 返回 | 接受 |
 | --- | --- | --- |
 | `get_data` | 实体保存的数据。 | `keys`，一个列表，只要其中的键。 |
+| `get_state` | [状态词](#states)中它拥有的词。 | `of`，一个词列表。 |
 | `get_synced` | `values`，客户端拥有的每个值各一个字节数组：值的 ID，不是默认值时为 1，否则为 0，然后是序列化器的 ID 和值，与 `set_entity_data` 中的写法相同。 | |
 | `get_viewers` | `viewers`，客户端中有它的玩家的 UUID，以及 `by_default`。 | |
 | `get_guards` | `guards`，各种防护会从某次伤害中减去多少。 | `type` 和 `amount`。 |
@@ -263,6 +264,61 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_loot` | 战利品表的 `type`；`roll` 为 1 时还有它给出的 `items`。物品不会放到任何地方。带有 `filled`（容器每个格子一个字节，已占用为 1）时，还有物品放入的 `slots`。 | `table`。抽取时还需要 `at`，三个 double，以及该表需要的 `luck`、`tool`、伤害类型 `damage`、方块状态 `block`、`block_data`、`explosion_radius`，和句柄 `this`、`attacker`、`direct`、`player`、`interacting`、`target`。`random` 是用来取数的 `java.util.Random` 的状态，返回时为抽取之后的状态。 |
 | `get_burn` | 物品作为燃料燃烧的 `ticks`，不能燃烧时为 0。高炉和烟熏炉会更快耗尽它。 | 物品 `item`。 |
 | `get_saved` | 玩家保存的 `data`、一项统计的 `count`，或其首次到来、上次登录和上次出现的时间。玩家不必在线。 | `uuid`，以及 `kind` 和 `value`，或 `times`。 |
+
+### 状态词 {#states}
+
+操作 `state` 更改这些词，查询 `get_state` 读取它们。它们不会被保存。实体没有的词会被忽略，查询也不会返回它。
+
+是或否为 1 或 0。另一个实体在操作中是它的句柄，没有则为 0；在查询中是它的 UUID，没有时查询会省略这个词。
+
+| 适用于 | 词 |
+| --- | --- |
+| 玩家 | `ticks`，玩家在此的时间。`exp_ticks`，多久之后才能再次捡起经验。 |
+| 玩家、生物、盔甲架 | `collides`，为 0 时其他实体不会推动它。`most_no_damage_ticks`，受击后 `no_damage_ticks` 的起始值，通常为 20。 |
+| 除玩家外的所有实体 | `ticks`，它存在的时间。`saved`，为 0 时不随世界保存。`no_physics`，为 1 时可穿过方块。 |
+| 生物、盔甲架 | `most_air`，它能屏息多少游戏刻。`arrow_ticks` 和 `stinger_ticks`，下一支脱落前的时间。`body_yaw`，身体的朝向。`uses_portals`，为 0 时不进入传送门。只读：`forwards`、`sideways` 和 `upwards`，它的行进方向。 |
+| 生物 | `aware`，为 0 时它不会自行做任何事，但仍会下落，也能被推动。`aggressive`，它是否摆出攻击姿态。`idle_ticks`，附近没有玩家的时间，足够长后可以消失。`burns_in_day`，日光是否会点燃它。`raid_ticks_outside`，它离开袭击的时间。只读：`stays_in_peaceful`。 |
+| 马及同类 | `rearing`。 |
+| 羊驼 | `caravan_head` 和 `caravan_tail`，它跟随谁，谁跟随它。 |
+| 猪、炽足兽 | `boost_ticks`，加速持续多久；`boosted_ticks`，已经过去多少。炽足兽还有 `shivering`。 |
+| 狼 | `interested`，它是否歪着头。只读：`wet`。 |
+| 狐狸 | `interested`、`pouncing`、`faceplanted` 和 `defending`。 |
+| 猫 | `lying` 和 `head_up`。 |
+| 熊猫 | `sitting`、`on_back`、`rolling` 和 `sneezing`。`unhappy`、`sneeze` 和 `eating`，以游戏刻计。只读：`thunder`，它是否害怕雷暴。 |
+| 村民、流浪商人 | `unhappy`，它摇头多少游戏刻。 |
+| 悦灵 | `dancing` 和 `can_duplicate`。 |
+| 犰狳 | `pose`：0 平静，1 正在蜷缩，2 受惊，3 正在展开。 |
+| 嗅探兽 | `pose`：0 平静，1 开心，2 闻气味，3 嗅探，4 搜寻，5 挖掘，6 起身。 |
+| 铜傀儡 | `pose`：0 平静，1 取物品，2 没有找到，3 放物品，4 没有放下。 |
+| 美西螈 | `playing_dead`。 |
+| 蝙蝠 | `flies_to`，三个 int 的数组。 |
+| 蜜蜂 | `rolling`；以及 `sting_ticks`，蜇刺后经过的时间。 |
+| 骆驼 | `dashing`。 |
+| 海豚 | `treasure`，三个 int 的数组。 |
+| 青蛙 | `tongue_target`，舌头的目标。 |
+| 鹦鹉 | 只读：`ride_ticks`，它离开肩膀的时间。 |
+| 北极熊 | `standing`。 |
+| 海龟 | `laying`。只读：`going_home`。 |
+| 嘎枝 | `active`。 |
+| 苦力怕 | `swell`，离爆炸有多近：0 尚未开始，30 即将爆炸。 |
+| 末影人 | `screaming` 和 `stared_at`。 |
+| 恶魂、恼鬼 | `charging`。 |
+| 守卫者 | `moving`；以及 `beam_target`，光束的目标。 |
+| 猪灵 | `charging_crossbow` 和 `dancing`。 |
+| 僵尸 | `drowning`，它是否在变成溺尸时颤抖。 |
+| 袭击者 | `celebrating`。 |
+| 唤魔者、幻术师 | `spell`：0 无，1 恼鬼，2 尖牙，3 wololo，4 消失，5 失明。唤魔者还有 `wololo`，它想染红的绵羊。 |
+| 女巫 | `drinking`；以及 `using_ticks`，喝完药水前的时间。 |
+| 凋灵 | `head_0`、`head_1` 和 `head_2`，每个头的目标，中间的在先。 |
+| 盔甲架 | `moves`，为 0 时停在原处。`ticks_itself`，为 0 时它不会发生任何变化。 |
+| 物品 | `mob_pickup`，为 0 时生物不能捡起它。 |
+| 矿车 | `damage`，离损坏有多近。`max_speed`，以方块每游戏刻计。`slows_empty`，无人乘坐时是否减速。`in_air` 和 `derailed`，三个 double，在空中和脱离铁轨时每游戏刻与速度相乘。 |
+| 船 | 只读：`status`：0 在水面，1 在水下，2 在流动的水下，3 在陆地，4 在空中。 |
+| 浮漂 | `hooked`，它钩住了谁。`wait_ticks`，鱼到来前的时间；`bite_ticks`，咬钩前的时间。`least_wait`、`most_wait`、`least_bite` 和 `most_bite`，它们的取值范围。`least_angle` 和 `most_angle`，鱼来的方向。`lures`、`sky` 和 `rain`，为 0 时不计饵钓、天空被遮挡和下雨对等待时间的影响。只读：`hook_state`，0 飞行中，1 已钩住，2 浮动；以及 `bites` 和 `open_water`。 |
+| 烟花火箭 | `attached`，它拉着谁。 |
+| 闪电 | `visual_only`；`flashes`，剩余次数；`bolt_ticks`，这一次持续多久；`cause`，召来它的玩家。 |
+| 末影之眼 | `eye_ticks`，它飞行的时间。`drops_item`，是否掉落为物品。`target_at`，三个 double，它飞往的位置。 |
+| 三叉戟 | `loyalty` 和 `glint`。 |
 
 ## 自定义实体类型 {#custom-entity-types}
 
