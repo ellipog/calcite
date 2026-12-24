@@ -13,7 +13,7 @@ import auth.services.{Asked, JoinCheck, KeySet, Looked, Services, named_answer, 
 import auth.session.{Joined, SessionKeys, iv_pair, server_hash, x25519_public_der}
 import auth.velocity.{channel as velocity_channel, request, read}
 import chat.component.{Argument, ClickEvent, Component, Contents, DataSource as TextSource, HoverEvent, NbtText, ObjectInfo, ObjectText, Score as ScoreText, Style, TextColor, Translation, java_string, template_string}
-import command.argument_look.{Around, Ask, BadAsk, MOST_FOUND, Read, found_place, read_ask, read_at, said_of, said_wrong, suggested}
+import command.argument_look.{Ask, BadAsk, MOST_FOUND, Read, found_place, read_ask, read_at, said_of, said_wrong, suggested}
 import command.coordinates.{Coordinates, Origin, block_pos}
 import command.dispatcher.{BlockInput, BlockNames, BlockTag, BlockTest, Builder, Holder, ItemInput, Known, Message, NOWHERE, ResourceNames, Suggestions, Tree, Value as ArgValue, Context as ParseContext, create, merge, entity_type_names, entity_types, parse_from, suggest_entities, suggest_node, suggestion_context}
 import command.item_test.{ItemTest}
@@ -12843,6 +12843,9 @@ pub struct Network {
     dynamic_root: String? = none
     world_templates: String? = none
     deferred_worlds: Map<String, String> = Map<String, String>()
+    // Whether an IO thread said that something it saved may never reach the disk, which stays so till the
+    // server starts again (CAL-2864).
+    save_lost: bool = false
     dynamic_stores: StoreOwners? = none
     dynamic_journal: LiveJournal? = none
     dynamic_opening: List<(u64, Dimension, Receiver<OpenedWorld>)> = []
@@ -14708,13 +14711,17 @@ impl Network {
     }
 
     /// Why a hot restart can't hand the players over, or none: a replay or a recording, which
-    /// couldn't play it back.
+    /// couldn't play it back, a plugin's world whose recovery waits, or a save that may never reach the
+    /// disk, after which none settles till the server starts again (CAL-3207).
     pub fn hot_restart_refused(self) -> String? {
         if self.link.replaying() or self.link.recording() {
             return some(String("the server records its inputs, which a handoff can't be played back from"))
         }
         if not self.deferred_worlds.is_empty() {
             return some(String("pending pinned-world recovery requires a cold restart"))
+        }
+        if self.save_lost {
+            return some(String("some of what was saved may not be on the disk"))
         }
         return none
     }
@@ -19289,6 +19296,9 @@ impl Network {
         var failed = false
         for e in lines {
             failed = self.chunk_io_failed(e) or failed
+            if let Look.Store(line) = e.look {
+                if line.event == StoreEvent.Unsynced { self.save_lost = true }
+            }
             self.logs.push(e.copy())
         }
         if failed { self.warn_low_disk() }
@@ -53383,13 +53393,8 @@ impl Network {
         let set = self.commands.take() else return LiveAnswer.Later
         if ask.what == "suggest" {
             let known = self.known_names(set.types, source.level, source.entity)
-            var levels = List<Identifier>()
-            for d in self.all_levels() { levels.push(self.world.dims[d].id.copy()) }
-            var teams = List<String>()
-            for (name, _) in self.world.scoreboard.teams { teams.push(name.copy()) }
-            let around = Around { levels: levels, teams: teams }
             // A panic is contained here as in a command's own parse (CAL-1046).
-            let said = match isolate(|| suggested(set.tree, ask, known, around)) {
+            let said = match isolate(|| suggested(set.tree, ask, known)) {
                 ok(tag) => LiveAnswer.Done(tag),
                 err(p) => self.argument_panic(ask, p),
             }
@@ -108382,6 +108387,29 @@ impl Network {
         }
     }
 
+    // The entity types `summon` takes, `EntityType.canSummon`, each with its description: the
+    // game's own, then those plugins register, which are named by `entity` and their ID.
+    fn summonable_names(self) -> List<(Identifier, Component)> {
+        var out = List<(Identifier, Component)>()
+        let facts = type_facts()
+        let types = entity_types()
+        for i in 0..types.entries.len().min(facts.len()) {
+            if facts[i].flags & SUMMON != 0 {
+                out.push((types.entries[i].copy(), Component.translatable(entity_type_key(types.entries[i].to_string()), [])))
+            }
+        }
+        if let r = self.world.custom_entities {
+            for e in r.value.custom(REGISTRY_ENTITY_TYPE) {
+                let PluginDef.Entity(def) = e.def else continue
+                if not def.summonable { continue }
+                if let ok(id) = Identifier.parse(e.name) {
+                    out.push((id, Component.translatable(entity_type_key(e.name.copy()), [])))
+                }
+            }
+        }
+        return out
+    }
+
     // The entity type `name` a plugin registers (CAL-1592): its ID, its name and what it is;
     // none where no plugin registers it.
     fn custom_type(self, name: String) -> (i32, String, CustomFacts)? {
@@ -142627,7 +142655,14 @@ impl Network {
                             continue
                         }
                     }
-                    self.custom_suggestions(slot, set.tree.path_to(child), p.last(), known.copy(), mut b)
+                    match s.kind {
+                        // `SuggestAvailableSounds` and `SuggestSummonableEntities`.
+                        1 => if let items = self.items {
+                            b.suggest_resources(items.builtin_entries_of("sound_event"))
+                        },
+                        2 => b.suggest_resources_named(self.summonable_names()),
+                        _ => self.custom_suggestions(slot, set.tree.path_to(child), p.last(), known.copy(), mut b),
+                    }
                 },
                 none => suggest_node(set.tree, child, mut b, known),
             }
@@ -143247,7 +143282,7 @@ impl Network {
                 types.tags = r.value.builtin[e].tags.copy()
             }
         }
-        return Known { players: self.names_offered(slot), level: level, selectors: selects or level >= GAMEMASTERS, objectives: self.world.scoreboard.objective_names(), types: types }
+        return Known { players: self.names_offered(slot), level: level, selectors: selects or level >= GAMEMASTERS, objectives: self.world.scoreboard.objective_names(), types: types, teams: self.world.scoreboard.team_names(), dimensions: self.world.dimension_names() }
     }
 
     // The players' names a completion offers the player at `slot`: an operator all of them, and others none of
