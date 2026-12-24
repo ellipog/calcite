@@ -285,7 +285,7 @@ Och för en värld, med `world_act`:
 | `get_poi` | Typerna för intressepunkterna runt omkring, `found`, och var var och en är, `at`. | `pos`, `of`, en lista med typ-ID:n, `radius` i block, högst 4096, och `taken`, 0 för dem med plats kvar och 1 för dem någon håller. |
 | `get_attributes` | `attributes`, attributen som entiteter av en typ börjar med, vart och ett med sitt grundvärde. | `of`, typens ID. |
 | `get_burn` | Hur många `ticks` ett föremål brinner som bränsle, 0 för ett som inte brinner. En masugn eller en rökugn förbrukar det snabbare. | `item`, föremålet. |
-| `get_saved` | En spelares sparade `data`, en statistiks `count`, eller när spelaren först kom, senast loggade in och senast sågs. Spelaren behöver inte vara ansluten. | `uuid`, och `kind` och `value`, eller `times`. |
+| `get_saved` | En spelares sparade `data`, en statistiks `count`, eller när spelaren först kom, lämnade förra gången, senast loggade in och senast sågs. Spelaren behöver inte vara ansluten. | `uuid`, och `kind` och `value`, eller `times`. |
 
 ### Tillstånd {#states}
 

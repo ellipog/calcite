@@ -285,7 +285,7 @@ E de um mundo, com `world_act`:
 | `get_poi` | Os tipos dos pontos de interesse em volta, `found`, e onde está cada um, `at`. | `pos`, `of`, uma lista de IDs de tipos, `radius` em blocos, no máximo 4096, e `taken`, 0 para os que têm lugar e 1 para os que alguém ocupa. |
 | `get_attributes` | `attributes`, os atributos com que as entidades de um tipo começam, cada um com a sua base. | `of`, o ID do tipo. |
 | `get_burn` | Quantos `ticks` um item queima como combustível, 0 se não queima. Um alto-forno ou um defumador o gasta mais rápido. | `item`, o item. |
-| `get_saved` | Os `data` salvos de um jogador, o `count` de uma estatística, ou quando ele chegou pela primeira vez, entrou pela última vez e foi visto pela última vez. Ele não precisa estar conectado. | `uuid`, e `kind` e `value`, ou `times`. |
+| `get_saved` | Os `data` salvos de um jogador, o `count` de uma estatística, ou quando ele chegou pela primeira vez, saiu da vez anterior, entrou pela última vez e foi visto pela última vez. Ele não precisa estar conectado. | `uuid`, e `kind` e `value`, ou `times`. |
 
 ### Estados {#states}
 
