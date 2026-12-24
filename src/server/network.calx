@@ -479,7 +479,7 @@ import world.guards.{Guards, guards_id}
 import world.world_causes.{ACT_ARRIVE, ACT_BREAK, ACT_BUILD, ACT_DROP, ACT_ENTER, ACT_FALL_HURT, ACT_HEAL, ACT_HUNGER, ACT_HURT_ANIMAL, ACT_HURT_MONSTER, ACT_LEAVE, ACT_MOB_HURT, ACT_MOB_SPAWN, ACT_MONSTER_SPAWN, ACT_OPEN, ACT_PICK_UP, ACT_PLACED_HURT, ACT_PLAYER_HURT, ACT_PVP, ACT_STEP, ACT_TRAMPLE, ACT_USE, ACT_USE_ENTITY, ACT_WARP, CAUSE_COMMAND, CAUSE_CREEPER, CAUSE_EXPLOSION, CAUSE_FALLING, CAUSE_FIREBALL, CAUSE_GROWTH, CAUSE_HOPPER, CAUSE_LIGHTNING, CAUSE_MOB, CAUSE_OTHER, CAUSE_PLAYER, CAUSE_PLUGIN, CAUSE_PORTAL, CAUSE_REDSTONE, CAUSE_TNT, CAUSE_WITHER}
 import plugin.abi_v1.{EVENT_CREEPER_CHARGE, EVENT_CUSTOM_CLICK, EVENT_ENTITY_CHANGE_BLOCK, EVENT_ENTITY_COMBUST, EVENT_ENTITY_INTERACT, EVENT_ENTITY_KNOCKBACK, EVENT_ENTITY_LEASH, EVENT_ENTITY_MOUNT}
 import plugin.abi_v1.{EVENT_ENTITY_SHEAR, EVENT_ENTITY_SHOOT, EVENT_ENTITY_SPAWN, EVENT_ENTITY_TAME, EVENT_ENTITY_TARGET, EVENT_EXPLOSION, EVENT_EXPLOSION_BLOCKS}
-import plugin.abi_v1.{EVENT_ENTITY_BREED, EVENT_HANGING_BREAK, EVENT_ITEM_DESPAWN, EVENT_OBJECT_DAMAGE, EVENT_PLAYER_TOTEM, EVENT_POTION_SPLASH, EVENT_SLIME_PIECES, EVENT_SLIME_SPLIT, EVENT_STAND_SWAP, EVENT_VEHICLE_DAMAGE}
+import plugin.abi_v1.{EVENT_ENTITY_BREED, EVENT_HANGING_BREAK, EVENT_ITEM_DESPAWN, EVENT_ITEM_SPILL, EVENT_OBJECT_DAMAGE, EVENT_PLAYER_TOTEM, EVENT_POTION_SPLASH, EVENT_SLIME_PIECES, EVENT_SLIME_SPLIT, EVENT_STAND_SWAP, EVENT_VEHICLE_DAMAGE}
 import plugin.abi_v1.{EVENT_PLAYER_BED, EVENT_PLAYER_FISH, EVENT_PLAYER_FOOD, EVENT_PLAYER_HIDE, EVENT_PLAYER_TOGGLE}
 import plugin.abi_v1.{EVENT_ARROW_PICKUP, EVENT_CLOUD_APPLY, EVENT_ENTITY_ADD, EVENT_ENTITY_AIR, EVENT_ENTITY_MOVED, EVENT_ENTITY_REMOVE, EVENT_ITEM_MERGE, EVENT_MERCHANT_OFFER, EVENT_ORB_PICKUP}
 import plugin.abi_v1.{EVENT_ENTITY_ACT, EVENT_ENTITY_GO, EVENT_ENTITY_TRACK, EVENT_EQUIPMENT_CHANGE, EVENT_MOB_MOVE, EVENT_PIGLIN_BARTER, EVENT_PLAYER_EXHAUSTION, EVENT_PLAYER_INPUT, EVENT_PLAYER_SPAWN_SET, EVENT_PLAYER_STATISTIC, EVENT_PLAYER_TRADE, EVENT_PLAYER_USE_UNKNOWN, EVENT_PORTAL_TOUCH, EVENT_SIGN_WRITTEN, EVENT_VEHICLE_MEET, EVENT_VEHICLE_MOVE, EVENT_VEHICLE_TICK, EVENT_XP_BOTTLE}
@@ -2096,16 +2096,54 @@ impl DeathKept {
 
 // What plugins' `player_death` left of a death: the message for everyone, another for their screen,
 // `screen`, whether either `shows`, whether they keep what they carry, `keeps`, what drops where that isn't
-// just what they lose, the experience that does, the `items` they're left with beside, and what they respawn with.
+// just what they lose, each with whether a plugin put it there, the experience that does, the `items` they're
+// left with beside, what they respawn with, and what's heard of it, `cry`.
 struct DeathLeft {
     message: Component? = none
     screen: Component? = none
     shows: bool = true
     keeps: bool = false
-    drops: List<Tag>? = none
+    drops: List<(Tag, bool)>? = none
     xp: i32 = 0
     items: List<Tag> = List<Tag>()
     kept: DeathKept = DeathKept()
+    cry: EntitySound? = none
+}
+
+// What's heard of a death, `cry`, as its event has it: nothing for one that isn't heard (CAL-2835).
+fn note_cry(fields: mut JavaHashMap<String, Tag>, cry: EntitySound?) {
+    let s = cry else return
+    fields.insert(String("sound"), Tag.Str(if s.sound.contains(":") { s.sound.copy() } else { "minecraft:{s.sound}" }))
+    if s.source >= 0 and usize.wrap(s.source) < SOUND_SOURCES.len() {
+        fields.insert(String("sound_category"), Tag.Str(String(SOUND_SOURCES[usize.wrap(s.source)])))
+    }
+    fields.insert(String("sound_volume"), Tag.Float(s.volume))
+    fields.insert(String("sound_pitch"), Tag.Float(s.pitch))
+}
+
+// What's heard of a death at `at` once plugins were asked: `cry` as they left it, and nothing where they
+// cancelled it or took its sound.
+fn cry_left(cry: EntitySound?, outcome: EventOutcome, at: (f64, f64, f64)) -> EntitySound? {
+    if outcome.cancelled { return none }
+    let (x, y, z) = at
+    var heard = cry?.copy() ?? EntitySound { sound: String(), x: x, y: y, z: z, volume: 1.0f32, pitch: 1.0f32 }
+    if outcome.changed("sound") {
+        let Tag.Str(name) = outcome.field("sound") ?? Tag.End else return none
+        heard.sound = name
+    }
+    if heard.sound.is_empty() { return none }
+    if let Tag.Str(name) = outcome.field("sound_category") ?? Tag.End {
+        for i in 0..SOUND_SOURCES.len() {
+            if name == SOUND_SOURCES[i] { heard.source = i32.wrap(i) }
+        }
+    }
+    if let Tag.Float(volume) = outcome.field("sound_volume") ?? Tag.End {
+        if volume.is_finite() { heard.volume = volume.max(0.0f32) }
+    }
+    if let Tag.Float(pitch) = outcome.field("sound_pitch") ?? Tag.End {
+        if pitch.is_finite() { heard.pitch = pitch.max(0.0f32) }
+    }
+    return some(heard)
 }
 
 // The health plugins left somebody whose death they cancelled, none for their most.
@@ -11481,6 +11519,8 @@ pub struct Network {
     // Whether a player may see a time or a weather of their own.
     own_skies: bool = false
     applying_menus: bool = false
+    // Whether what closes is the menu of a player who dies, so what it held falls (CAL-2835).
+    closing_dead: bool = false
     // The player whose menu is closing, while plugins hear of it: one who's leaving still has it (D2933).
     closing_menu: u64 = 0
     // Whether a plugin is being asked what a menu makes, so what it does meanwhile doesn't ask again.
@@ -42877,7 +42917,7 @@ impl Network {
         return some((profile.id.most, profile.id.least))
     }
 
-    fn entity_death_event(mut self, d: usize, sight: MobSight, credit: (i64, i64)?, stacks: List<Tag>, reward: i32, star: bool, kind: i32, cause: i32, direct: i32, by_player: (i64, i64)?) -> EventOutcome {
+    fn entity_death_event(mut self, d: usize, sight: MobSight, credit: (i64, i64)?, stacks: List<Tag>, reward: i32, star: bool, kind: i32, cause: i32, direct: i32, by_player: (i64, i64)?, cry: EntitySound?) -> EventOutcome {
         let entity = mob_snapshot(sight, entry_handle(REGISTRY_ENTITY_TYPE, sight.kind).raw)
         var fields = self.death_fields(credit, kind, cause, direct, by_player)
         fields.insert(String("entity"), Tag.Long(i64.wrap(entity.entity)))
@@ -42885,6 +42925,7 @@ impl Network {
         if star { drops.push(item_stack(String("minecraft:nether_star"))) }
         fields.insert(String("drops"), Tag.List(drops))
         fields.insert(String("xp"), Tag.Int(reward))
+        note_cry(mut fields, cry)
         let client = self.death_event_client
         return self.entity_region_event(d, EVENT_ENTITY_DEATH, fields, entity, client)
     }
@@ -43228,7 +43269,10 @@ impl Network {
         }
         self.give_back_draws(drawn)
         self.queue_plugin_writes()
+        // Closed as they die, what's in the menu and on their cursor falls. It isn't among the drops.
+        self.closing_dead = not outcome.cancelled
         if con.player.container != none { self.apply_closing(plugin_player(con)) }
+        self.closing_dead = false
         self.take_lent(mut con, lent)
         return outcome
     }
@@ -43236,7 +43280,7 @@ impl Network {
     // Asks plugins about the death of the player `con` in the level `d` before anything's done of it, as
     // `player_death`: `message` is what everyone's to be told and `xp` what they're to drop. What they left
     // of it, or none where one cancels it, and then they live on (CAL-2835).
-    fn death_let(mut self, con: mut Connection, message: Component, xp: i32, source: Damage) -> DeathLeft? {
+    fn death_let(mut self, con: mut Connection, message: Component, xp: i32, source: Damage, heard: bool) -> DeathLeft? {
         let is_spared = con.player.mode == GameType.Spectator
         let keeps = self.world.keep_inventory or is_spared
         let stacks = if keeps { List<Tag>() } else { self.death_stacks(con) }
@@ -43246,10 +43290,15 @@ impl Network {
         more.insert(String("show_messages"), Tag.Byte(if shows { 1i8 } else { 0i8 }))
         more.insert(String("keep_inventory"), Tag.Byte(if keeps { 1i8 } else { 0i8 }))
         more.insert(String("keep_level"), Tag.Byte(if keeps { 1i8 } else { 0i8 }))
+        let at = (con.player.x, con.player.y, con.player.z)
+        let cry: EntitySound? = if heard { some(EntitySound { sound: String("entity.player.death"), x: at.0, y: at.1, z: at.2, volume: 1.0f32, pitch: 1.0f32, source: PLAYERS_SOURCE }) } else { none }
+        note_cry(mut more, cry)
         let outcome = self.player_death_event(mut con, stacks.copy(), xp, source, more)
         if outcome.cancelled {
             let (most, _) = player_maxes(con.player.attributes)
             set_health(mut con.player.entity_data, revived_with(outcome) ?? most, most)
+            // Their client is told of it even where it's what they had.
+            con.player.status.sent_health = -1.0f32
             return none
         }
         var left = DeathLeft {
@@ -43259,18 +43308,28 @@ impl Network {
                 level: event_flag(outcome, "keep_level", keeps), xp: event_number(outcome, "respawn_xp", 0),
                 at_level: event_number(outcome, "respawn_level", 0).max(0), total: event_number(outcome, "respawn_total_xp", 0).max(0),
             },
+            cry: cry_left(cry, outcome, at),
         }
         if outcome.changed("screen_message") {
             if let ok(screen) = Component.from_nbt(outcome.field("screen_message") ?? Tag.End) { left.screen = some(screen) }
         }
         if outcome.changed("drops") {
             if let Tag.List(items) = outcome.field("drops") ?? Tag.End {
-                if not Tag.List(items.copy()).java_equals(Tag.List(stacks.copy())) { left.drops = some(items) }
+                if not Tag.List(items.copy()).java_equals(Tag.List(stacks.copy())) {
+                    var theirs = stacks.copy()
+                    var all = List<(Tag, bool)>()
+                    for stack in items {
+                        let known = theirs.position(|s| s.java_equals(stack))
+                        if let n = known { _ = theirs.remove(n) }
+                        all.push((stack.copy(), known == none))
+                    }
+                    left.drops = some(all)
+                }
             }
         }
         // Who keeps what they carry drops what the event has all the same, and who was to keep it and doesn't
         // now loses it.
-        if (left.keeps or keeps) and left.drops == none { left.drops = some(stacks) }
+        if (left.keeps or keeps) and left.drops == none { left.drops = some(stacks.map(|s| (s.copy(), false))) }
         if outcome.changed("keep_items") {
             if let Tag.List(items) = outcome.field("keep_items") ?? Tag.End { left.items = items }
         }
@@ -60372,7 +60431,7 @@ impl Network {
         }
         // A dead player out of their level drops them too, as `dropOrPlaceInInventory` drops them
         // for one who's removed (D427), but for one removed as they change dimension (CAL-1109).
-        if con.closing or (con.player.removed and not con.player.removed_changing) {
+        if con.closing or self.closing_dead or (con.player.removed and not con.player.removed_changing) {
             if let c = menu.take_carried_marked() {
                 fx.push(Effect.Dropped(c, true))
             }
@@ -88176,6 +88235,7 @@ impl Network {
     fn died(mut self, d: usize, id: i32, given: Death, attack_gear: List<Tag?> = []) {
         var death = given.copy()
         let (x, y, z) = (death.x, death.y, death.z)
+        let cry: EntitySound? = death.sound.take()?.value.copy()
         // A villager gives back its points of interest first, `Villager.die`'s `releaseAllPois`,
         // so one a zombie turns gives back its bed too (CAL-167).
         self.villager_died(d, id, death)
@@ -88243,7 +88303,7 @@ impl Network {
         // Or the zombie that killed it turns it into a zombie villager, `killedEntity`, so it
         // drops nothing, and is gone before its entity event (CAL-244).
         if let by = death.converted_by {
-            self.tell_infected(d, id, death)
+            self.tell_infected(d, id, death, cry)
             _ = self.zombify(d, id, by)
             return
         }
@@ -88336,9 +88396,10 @@ impl Network {
             let sight = self.entities[d]!.value!.list.mob_sight(id)
             let credit = if death.player_killed { death.killed_by } else { none }
             if let m = sight {
-                outcome = self.entity_death_event(d, m, credit, stacks, reward, death.star, death.damage, death.cause, death.dealt_by, death.by_player)
+                outcome = self.entity_death_event(d, m, credit, stacks, reward, death.star, death.damage, death.cause, death.dealt_by, death.by_player, cry)
             }
         }
+        if let s = cry_left(cry, outcome, (x, y, z)) { self.play_cry(d, s, -1) }
         if outcome.cancelled and self.saved_from_death(d, id, outcome) {
             self.make_drops(d)
             self.send_level_events(d)
@@ -88367,6 +88428,19 @@ impl Network {
         let seen = if es.trackers.contains(id) { es.trackers[id].seen_by.copy() } else { List<i32>() }
         self.put_entities(d, es)
         self.send_to_seen(seen, encode_play(ClientboundEntityEvent { entity_id: id, event: 3i8 }))
+    }
+
+    // A death's sound `cry` in the level `d`, but for the player `except`: by its name where that's no
+    // registered one, as a resource pack may have it (CAL-2835).
+    fn play_cry(mut self, d: usize, cry: EntitySound, except: i32) {
+        let ok(named) = Identifier.read_codec(cry.sound) else return
+        let name = named.to_string()
+        if self.sound_id(name.copy()) < 0 {
+            self.levels[d].play_inline_sound_except(name, none, cry.x, cry.y, cry.z, cry.source, cry.volume, cry.pitch, except)
+            return
+        }
+        let bare = if name.starts_with("minecraft:") { name[10..].copy() } else { name }
+        self.levels[d].play_sound_except(bare, cry.x, cry.y, cry.z, cry.source, cry.volume, cry.pitch, except)
     }
 
     // Whether the mob `id` of the level `d`, whose death plugins cancelled, lives on as it was (CAL-2835).
@@ -88815,12 +88889,16 @@ impl Network {
 
     // Tells plugins of the death of the villager `id` of the level `d`, about to turn into a zombie
     // villager, which drops only what they say (CAL-2835).
-    fn tell_infected(mut self, d: usize, id: i32, death: Death) {
-        if not self.plugins_listen(EVENT_ENTITY_DEATH) { return }
-        let sight = self.entities[d]!.value!.list.mob_sight(id)
-        let m = sight else return
-        let credit = if death.player_killed { death.killed_by } else { none }
-        let outcome = self.entity_death_event(d, m, credit, List<Tag>(), 0, false, death.damage, death.cause, death.dealt_by, death.by_player)
+    fn tell_infected(mut self, d: usize, id: i32, death: Death, cry: EntitySound?) {
+        var outcome = EventOutcome()
+        if self.plugins_listen(EVENT_ENTITY_DEATH) {
+            let sight = self.entities[d]!.value!.list.mob_sight(id)
+            let credit = if death.player_killed { death.killed_by } else { none }
+            if let m = sight {
+                outcome = self.entity_death_event(d, m, credit, List<Tag>(), 0, false, death.damage, death.cause, death.dealt_by, death.by_player, cry)
+            }
+        }
+        if let s = cry_left(cry, outcome, (death.x, death.y, death.z)) { self.play_cry(d, s, -1) }
         if outcome.touched.is_empty() { return }
         self.emit_death_items(d, (death.x, death.y, death.z), List<Tag>(), false, outcome)
         if let Tag.Int(xp) = outcome.field("xp") ?? Tag.End {
@@ -98248,6 +98326,11 @@ impl Network {
         } else if kind == DROP_FAKE {
             e.pickup_delay = INFINITE_PICKUP_DELAY
             e.age = 5999
+        }
+        // What a dead player's cursor and crafting grid had.
+        if (con.player.removed or self.closing_dead) and not thrown and kind == DROP_ANY and swing != none {
+            let left = self.spill_let(mut con, e) else return
+            e = left
         }
         let id = e.body.id
         let d = con.player.dim
@@ -131935,6 +132018,7 @@ impl Network {
     // where they're out, as `lend_dying` puts it back among them (CAL-850). Whether it was in a raid, and
     // whether plugins had it live on instead (CAL-2835).
     fn mob_dies(mut self, con: mut Connection, d: usize, es: mut LevelEntities, lf: LivingFacts, mob: mut Mob, source: Damage, tags: u32, by: EventSource, logged: Component?) -> (bool, bool) {
+        let cry: EntitySound? = mob.death_sound.take()?.value.copy()
         let before: Mob? = if self.plugins_listen(EVENT_ENTITY_DEATH) { some(mob.copy()) } else { none }
         // `Sniffer.die`: idle first, before `super.die` (CAL-1453).
         if mob.species == SNIFFER {
@@ -132064,7 +132148,10 @@ impl Network {
         let star = drops and mob.species == WITHER_BOSS
         let earns_xp = not caught and killed_by_player and mob.experience_drops() and mob.mob_drops and not mob.xp_consumed
         let listens = self.plugins_listen(EVENT_ENTITY_DEATH)
-        if not listens { self.emit_death_items(d, (x, y, z), stacks, star, EventOutcome()) }
+        if not listens {
+            if let s = cry { self.play_cry(d, s, -1) }
+            self.emit_death_items(d, (x, y, z), stacks, star, EventOutcome())
+        }
         var reward = 0
         if earns_xp {
             let base = mob.reward_early.take() ?? mob.experience_reward()
@@ -132074,8 +132161,9 @@ impl Network {
         if listens {
             let credit = if killed_by_player { mob.living.hurt_by_player } else { none }
             let lent = self.lend_player(con)
-            let outcome = self.entity_death_event(d, sight_of(mob), credit, stacks, reward, star, kind, source.cause, source.direct, source.player)
+            let outcome = self.entity_death_event(d, sight_of(mob), credit, stacks, reward, star, kind, source.cause, source.direct, source.player, cry)
             self.take_lent(mut con, lent)
+            if let s = cry_left(cry, outcome, (x, y, z)) { self.play_cry(d, s, -1) }
             if outcome.cancelled {
                 if let was = before {
                     mob.lives_on(lf, was, revived_with(outcome))
@@ -172530,9 +172618,12 @@ impl Network {
     // A player's death as it's heard, with thorns' hit where that was it, `thorny`.
     fn death_sounds(mut self, con: Connection, thorny: bool) {
         self.own_sound(con, String("entity.player.death"), 1.0f32, 1.0f32)
-        if thorny and not con.player.entity_data.flag(SILENT) {
-            self.levels[con.player.dim].play_sound_from_source(String("enchant.thorns.hit"), con.player.x, con.player.y, con.player.z, 7, 1.0f32, 1.0f32)
-        }
+        if thorny { self.thorns_sound(con) }
+    }
+
+    fn thorns_sound(mut self, con: Connection) {
+        if con.player.entity_data.flag(SILENT) { return }
+        self.levels[con.player.dim].play_sound_from_source(String("enchant.thorns.hit"), con.player.x, con.player.y, con.player.z, 7, 1.0f32, 1.0f32)
     }
 
     // Tells a player who died, whose name shows as `victim`, of it with `message`, and then everyone, unless
@@ -172694,13 +172785,16 @@ impl Network {
             let is_spared = self.world.keep_inventory or con.player.mode == GameType.Spectator
             let base = if self.world.keep_inventory { 0 } else { (con.player.status.xp_level * 7).min(100) }
             let xp = if caught or is_spared { 0 } else { self.player_experience(mut con, d, base) }
-            left = self.death_let(mut con, message, xp, source)
+            left = self.death_let(mut con, message, xp, source, heard != none)
             if left == none { return false }
         }
-        if let thorny = heard {
+        if let l = left {
+            if let s = l.cry { self.play_cry(d, s, me) }
+            if heard == some(true) { self.thorns_sound(con) }
+        } else if let thorny = heard {
             self.death_sounds(con, thorny)
-            self.send_level_events_with(d, mut con)
         }
+        self.send_level_events_with(d, mut con)
         if let l = left {
             self.tell_death(mut con, l.message, l.screen, l.shows, victim)
         } else {
@@ -172729,7 +172823,7 @@ impl Network {
             }
             let base = if self.world.keep_inventory { 0 } else { (con.player.status.xp_level * 7).min(100) }
             let keeps = if let l = left { l.keeps } else { self.world.keep_inventory }
-            let drops = if let l = left { l.drops.copy() } else { none }
+            let drops: List<(Tag, bool)>? = if let l = left { l.drops.copy() } else { none }
             if not keeps { self.drop_all(mut con, drops) } else if let extra = drops { self.drop_around(mut con, extra) }
             let reward = if let l = left { l.xp } else if caught { 0 } else { self.player_experience(mut con, d, base) }
             if reward > 0 {
@@ -174134,7 +174228,7 @@ impl Network {
     // stack of the 36 slots, then of the equipment, in `EquipmentSlot`'s order, dropped around
     // them, `createItemStackToDrop(stack, true, false)`, and taken out. `instead` is dropped in
     // their place where plugins' `player_death` left others.
-    fn drop_all(mut self, con: mut Connection, instead: List<Tag>?) {
+    fn drop_all(mut self, con: mut Connection, instead: List<(Tag, bool)>?) {
         // What's taken from the main hand is kept, and the item it's dropped as, for the attack
         // that may be wearing it (D450).
         let hand = usize.wrap(con.player.selected)
@@ -174250,18 +174344,52 @@ impl Network {
         }
     }
 
-    // Drops `stacks` around the dead player, as `drop_all` does what they carried.
-    fn drop_around(mut self, con: mut Connection, stacks: List<Tag>) {
+    // Drops `stacks` around the dead player, as `drop_all` does what they carried. Plugins are asked about
+    // each that one of them added.
+    fn drop_around(mut self, con: mut Connection, stacks: List<(Tag, bool)>) {
         let d = con.player.dim
-        for stack in stacks {
+        for (stack, is_added) in stacks {
             var random = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
             let made = self.made_drop_around(con.player, mut random, stack.copy())
             con.player.random = some(random)
-            let e = made else continue
+            let whole = made else continue
+            let left: ItemEntity? = if is_added { self.spill_let(mut con, whole) } else { some(whole) }
+            let e = left else continue
             let id = e.body.id
             self.add_item(d, e, some(con.player.entity_id))
             self.item_sees(d, id, mut con)
         }
+    }
+
+    // Asks plugins about `e`, which falls from the dead player `con` without them throwing it (CAL-2835): as
+    // they leave it, or none where it doesn't come. What one keeps from falling is the player's again.
+    fn spill_let(mut self, con: mut Connection, e: ItemEntity) -> ItemEntity? {
+        if self.dry != none or not self.plugins_listen(EVENT_ITEM_SPILL) { return some(e.copy()) }
+        let (item, _) = bundle_unmarked(e.stack)
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("item"), item.copy())
+        fields.insert(String("uuid"), Tag.Str(Uuid.new(e.body.uuid.0, e.body.uuid.1).to_string()))
+        fields.insert(String("nbt"), without_stack(e.saved()))
+        fields.insert(String("spawns"), Tag.Byte(1))
+        let outcome = self.client_player_event(mut con, EVENT_ITEM_SPILL, fields)
+        if outcome.cancelled {
+            // Where they respawn without what they carry, it waits for them.
+            if self.world.keep_inventory or con.player.death_kept != none {
+                self.keep_items(mut con, [item])
+            } else {
+                con.player.pending_returns.push(item)
+            }
+            return none
+        }
+        if (outcome.field("spawns") ?? Tag.Byte(1)) == Tag.Byte(0) { return none }
+        var left = e.copy()
+        if outcome.changed("nbt") { self.shape_drop(mut left, outcome.field("nbt") ?? Tag.End) }
+        if outcome.changed("item") {
+            let edited = outcome.field("item") else return none
+            if is_empty_stack(edited) { return none }
+            if self.can_drop(edited) and not edited.java_equals(item) { left.stack = edited }
+        }
+        return some(left)
     }
 
     // Whether `stack` goes as its holder dies, `vanishing` (D427).

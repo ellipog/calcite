@@ -461,6 +461,10 @@ Una criatura está a punto de morir. Si se cancela, sigue viva con `revive` de s
 | `attacker` | [`handle:player`](README.md#handles) | no | Jugador conectado que causó el daño mortal, si se conoce. La baja puede atribuirse a otro. Opcional. |
 | `direct` | `bool` | no | Indica si la entidad causante infligió el daño directamente, cuando se conocen ambas entidades. Opcional. |
 | `revive` | `f32` | sí | La salud con la que se queda si se cancela la muerte, mayor que 0 y como mucho su salud máxima. Si falta, es su salud máxima. Añadido en Calcite 1.21. Opcional. |
+| `sound` | `str` | sí | El ID del sonido con el que muere, como `minecraft:entity.zombie.death`. Si falta, no se oye nada. Añadido en Calcite 1.21. Opcional. |
+| `sound_category` | `str` | sí | Como qué suena, con el nombre que le da `/playsound`, como `hostile`. Añadido en Calcite 1.21. Opcional. |
+| `sound_volume` | `f32` | sí | Su volumen, 1 es lo normal. Añadido en Calcite 1.21. Opcional. |
+| `sound_pitch` | `f32` | sí | Su tono, 1 es lo normal. Añadido en Calcite 1.21. Opcional. |
 
 ## entity_heal
 
@@ -877,6 +881,10 @@ Un jugador está a punto de morir, antes de que se avise a nadie y antes de que 
 | `respawn_level` | `i32` | sí | El nivel con el que reaparece, antes de sumar `respawn_xp`, salvo que `keep_level` esté activado. Añadido en Calcite 1.21. Opcional. |
 | `respawn_total_xp` | `i32` | sí | La experiencia total con la que reaparece, antes de sumar `respawn_xp`, salvo que `keep_level` esté activado. Añadido en Calcite 1.21. Opcional. |
 | `revive` | `f32` | sí | La salud con la que se queda si se cancela la muerte, mayor que 0 y como mucho su salud máxima. Si falta, es su salud máxima. Añadido en Calcite 1.21. Opcional. |
+| `sound` | `str` | sí | El ID del sonido que los demás oyen cuando muere, como `minecraft:entity.player.death`. Si falta, no se oye nada. Añadido en Calcite 1.21. Opcional. |
+| `sound_category` | `str` | sí | Como qué suena, con el nombre que le da `/playsound`, como `player`. Añadido en Calcite 1.21. Opcional. |
+| `sound_volume` | `f32` | sí | Su volumen, 1 es lo normal. Añadido en Calcite 1.21. Opcional. |
+| `sound_pitch` | `f32` | sí | Su tono, 1 es lo normal. Añadido en Calcite 1.21. Opcional. |
 
 ## player_swing
 
@@ -3377,6 +3385,22 @@ Los más pequeños en los que se divide un slime, un cubo de magma o un cubo de 
 | `body` | `nbt` | no | Lo que se dividió, tal como lo da `entity_body`, sin todo lo que llevaba o hacía. Ya no está. |
 | `world` | [`handle:world`](README.md#handles) | no | Su mundo. |
 | `pieces` | [`list:handle:entity`](README.md#handles) | no | Los más pequeños. |
+
+## item_spill
+
+Un objeto está a punto de caérsele a un jugador que ha muerto, sin que lo suelte él: lo que tenía en el cursor o en una cuadrícula de fabricación cuando se le saca del mundo, o una pila que un manejador añadió a los `drops` de `player_death`. Cancelar se lo devuelve.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 236 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `item` | `item` | sí | La pila. |
+| `uuid` | `str` | no | El UUID que tendrá la entidad del objeto. Aún no está en el mundo. Opcional. |
+| `nbt` | `nbt` | sí | Lo que guardará esa entidad, igual que en `item_drop`. Opcional. |
+| `spawns` | `bool` | sí | Ponlo a falso para que la pila desaparezca. Cancelar tiene prioridad. Opcional. |
 
 ## player_join_place
 

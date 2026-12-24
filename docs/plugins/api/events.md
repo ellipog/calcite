@@ -461,6 +461,10 @@ A mob is dying. Cancelling keeps it alive with `revive` health, and nothing drop
 | `attacker` | [`handle:player`](README.md#handles) | no | Connected player who caused the lethal damage, if known. Kill credit can differ. Optional. |
 | `direct` | `bool` | no | Whether the causing entity dealt the damage itself, when both entities are known. Optional. |
 | `revive` | `f32` | yes | The health it's left with where the death is cancelled, more than 0 and up to its most. Left out, it's its most. Added in Calcite 1.21. Optional. |
+| `sound` | `str` | yes | The ID of the sound it dies with, such as `minecraft:entity.zombie.death`. Left out, nothing is heard. Added in Calcite 1.21. Optional. |
+| `sound_category` | `str` | yes | What that sound plays as, by the name `/playsound` has for it, such as `hostile`. Added in Calcite 1.21. Optional. |
+| `sound_volume` | `f32` | yes | Its volume, 1 for normal. Added in Calcite 1.21. Optional. |
+| `sound_pitch` | `f32` | yes | Its pitch, 1 for normal. Added in Calcite 1.21. Optional. |
 
 ## entity_heal
 
@@ -877,6 +881,10 @@ A player is dying, before anybody's told and before anything drops. Cancelling k
 | `respawn_level` | `i32` | yes | The level they respawn with, before `respawn_xp`, unless `keep_level` is set. Added in Calcite 1.21. Optional. |
 | `respawn_total_xp` | `i32` | yes | The total experience they respawn with, before `respawn_xp`, unless `keep_level` is set. Added in Calcite 1.21. Optional. |
 | `revive` | `f32` | yes | The health they're left with where the death is cancelled, more than 0 and up to their most. Left out, it's their most. Added in Calcite 1.21. Optional. |
+| `sound` | `str` | yes | The ID of the sound others hear as they die, such as `minecraft:entity.player.death`. Left out, nothing is heard. Added in Calcite 1.21. Optional. |
+| `sound_category` | `str` | yes | What that sound plays as, by the name `/playsound` has for it, such as `player`. Added in Calcite 1.21. Optional. |
+| `sound_volume` | `f32` | yes | Its volume, 1 for normal. Added in Calcite 1.21. Optional. |
+| `sound_pitch` | `f32` | yes | Its pitch, 1 for normal. Added in Calcite 1.21. Optional. |
 
 ## player_swing
 
@@ -3377,6 +3385,22 @@ The smaller ones a slime, a magma cube or a sulfur cube splits into are made and
 | `body` | `nbt` | no | What split, as `entity_body` has it, without everything it wore or did. It's gone already. |
 | `world` | [`handle:world`](README.md#handles) | no | Its world. |
 | `pieces` | [`list:handle:entity`](README.md#handles) | no | The smaller ones. |
+
+## item_spill
+
+An item is about to fall from a player who died, without them throwing it: what was on their cursor or in a crafting grid as they're taken out of the world, or a stack a handler added to the `drops` of `player_death`. Cancelling gives it back to them.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 236 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `item` | `item` | yes | The stack. |
+| `uuid` | `str` | no | The UUID the item entity will have. It isn't in the world yet. Optional. |
+| `nbt` | `nbt` | yes | What that entity will save, as `item_drop` has it. Optional. |
+| `spawns` | `bool` | yes | Set false to make the stack vanish. Cancelling goes before it. Optional. |
 
 ## player_join_place
 
