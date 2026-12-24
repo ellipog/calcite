@@ -46,6 +46,19 @@ listen = ["127.0.0.1:8100"]
 
 `listen` 并不授予能力本身：设为 `require-trusted-plugins=true` 时，插件还需要 `grant` 中的 `tcp_listen`。插件请求不允许打开的端口时，调用以 `denied` 失败，控制台会说明添加什么才能允许。
 
+### 证书无人签名的服务器 {#a-server-whose-certificate-nobody-signed}
+
+插件通过 TLS 连接的每台服务器，Calcite 都会检查其证书。数据库在安装时往往会自己生成证书，而这种证书没有受信任的签名。在同一台机器上或专用网络中，插件可以不做这项检查。对于其他位置的服务器，`certificates` 可以通过 SHA-256 允许一个证书：
+
+```toml
+[plugins.homes]
+certificates = ["db.example.net:3306 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"]
+```
+
+可以让 Calcite 查出 SHA-256。只写主机（与插件设置中的写法一致）和端口：`certificates = ["db.example.net:3306"]`。此时连接会失败，错误信息中有可以直接复制的整行内容。使用之前，请先确认该证书属于你的服务器。在服务器上运行 `openssl x509 -in server-cert.pem -noout -fingerprint -sha256` 可以看到它的 SHA-256。
+
+此后，插件只接受来自该主机和端口的这个证书，不接受其他证书。如果服务器换了新证书，连接会失败，错误信息中有新的一行。插件自己无法更改这些设置。
+
 ## 预算 {#budgets}
 
 | 调用 | 预算 |

@@ -15,6 +15,8 @@ import plugin.abi_v1.{
     CtxToken, check_call,
 }
 import plugin.async_io.{AsyncIo, Completion, IoQueue, MAX_BYTES, MAX_IN_FLIGHT, MAX_PEERS, MAX_PLUGIN_LISTENERS, MemoryTape, PEER_BATCH_MESSAGES, UdpInbox, host_port, http_result, read_request, sandboxed}
+import plugin.capabilities.{Budgets, Policy}
+import plugin.known_certificates.{KnownCertificate}
 import plugin.local_sql.{Database}
 import plugin.service_host.{ServiceHost, World}
 import plugin.services.{Finder, Place, Target}
@@ -23,6 +25,7 @@ import server.link.{Link}
 
 import std.env.{os, variable}
 import std.fs.{Kind, exists, kind, list, make_dir_all, make_link, metadata, read, remove_dir_all, set_modified, temp_dir, write, write_parts}
+import std.hash.{sha256}
 import std.http.{Header}
 import std.http.server.{Response, Server, ServerEvent}
 import std.http.websocket.{Message as WsMessage}
@@ -1023,6 +1026,45 @@ fn goes_under_tls(r: mut Runner, cert: Certificate, roots: String, strange: Stri
     check(r.seen[r.seen.len() - 1].contains("the TLS handshake failed"), "why not: {r.seen}")
     r.live(Act.NotSent(wrong, STATUS_BAD_HANDLE))
 
+    // What the operator says of the server counts instead, as `capabilities.toml` has it. Without a hash no
+    // certificate will do, also not one the plugin would take, and the error has the line that allows it.
+    let shows = KnownCertificate.parse(place)!
+    r.io.set_certificates("homes", [shows.copy()])
+    var line = String()
+    for own_check in [false, true] {
+        let unseen = server.asked(mut r, place, "tls")
+        r.live(if own_check { Act.StartTlsUnchecked(unseen, String("127.0.0.1")) } else { Act.StartTls(unseen, to.copy(), STATUS_OK) })
+        server.until(mut r, 1, "shown")
+        let said = r.seen[r.seen.len() - 1].copy()
+        check(said.contains("the TLS handshake failed: no certificate is allowed for this server yet. Put this under [plugins.homes] in plugins/capabilities.toml: "), "what to do: {said}")
+        line = said[said.find("certificates = [")!..].split_once("]")!.0.replace("\\", "")
+        r.live(Act.NotSent(unseen, STATUS_BAD_HANDLE))
+    }
+    let policy = Policy.parse("[plugins.homes]\n{line}]", [], Budgets {})!
+    let allowed = policy.certificates("homes")
+    check(allowed.len() == 1 and allowed[0].hash != none and policy.certificates("another").is_empty(), "the line reads: {line}")
+    for bad in ["\"db:3306\"", "[3306]", "[\"db\"]", "[\"db:3306 abcd\"]", "[\"db:3306\", \"DB:3306\"]"] {
+        if let ok(_) = Policy.parse("[plugins.homes]\ncertificates = {bad}", [], Budgets {}) { panic("{bad} reads") }
+    }
+    r.io.set_certificates("homes", allowed)
+    // By another's certificate in place of the roots it was refused above.
+    let taken = server.asked(mut r, place, "tls")
+    r.live(Act.StartTls(taken, "127.0.0.1\n{strange}", STATUS_OK))
+    server.until(mut r, 1, "allowed")
+    check(r.seen[r.seen.len() - 1].contains("ok:1b") and r.seen[r.seen.len() - 1].contains("checked:1b"), "it's the one that's allowed: {r.seen}")
+    r.live(Act.Send(taken, "echo".to_bytes()))
+    server.until(mut r, 2, "the echo and the end")
+    check(r.seen[r.seen.len() - 2].contains("data:[B;101B,99B,104B,111B]"), "the echo: {r.seen}")
+    // Another one from there won't do, whoever signed it.
+    r.io.set_certificates("homes", [KnownCertificate { host: shows.host.copy(), port: shows.port, hash: some(sha256(roots.to_bytes())) }])
+    let other = server.asked(mut r, place, "tls")
+    r.live(Act.StartTls(other, to.copy(), STATUS_OK))
+    server.until(mut r, 1, "another")
+    check(r.seen[r.seen.len() - 1].contains("the server has another certificate than the one that's allowed"), "why not: {r.seen}")
+    // What's said for another plugin doesn't hold for this one.
+    r.io.set_certificates("another", [shows])
+    r.io.set_certificates("homes", [])
+
     // A plugin that does without the check gets there, as the server is on this machine, and is told so and
     // where it is.
     let nearby = server.asked(mut r, place, "tls")
@@ -1054,7 +1096,7 @@ fn goes_under_tls(r: mut Runner, cert: Certificate, roots: String, strange: Stri
     r.live(Act.Socket(SOCKET_KIND_UDP, place.copy()))
     r.live(Act.StartTls(datagrams, to.copy(), STATUS_BAD_HANDLE))
     r.live(Act.Cancel(datagrams))
-    check(server.clear == "tlstlstlswaitwait", "nothing else came in the clear: {server.clear}")
+    check(server.clear == "tlstlstlstlstlstlstlswaitwait", "nothing else came in the clear: {server.clear}")
 }
 
 // The same from a region's tick, whose calls take effect at the barrier.
@@ -1323,6 +1365,16 @@ fn recorded_and_replayed(dir: String) {
     echoed_over_tls(mut plain, secure, "{place}\n{root_pem}", "one with the server's certificate")
     refused_over_tls(mut plain, secure, "{place}\n{strange_pem}", "one with another's")
     refused_over_tls(mut r, secure, "{place}\n{strange_pem}", "one with another's in place of the roots")
+    // The one the operator allows, for a connection under TLS from its start.
+    r.io.set_certificates("homes", [KnownCertificate.parse(place)!])
+    let shown = over_tls(mut r, secure, place, "one nobody allowed yet")
+    check(shown.len() == 1, "nothing but why: {shown}")
+    let hash = shown[0][shown[0].find("{place} ")! + place.len() + 1..][..64].copy()
+    r.io.set_certificates("homes", [KnownCertificate.parse("{place} {hash}")!])
+    echoed_over_tls(mut r, secure, "{place}\n{strange_pem}", "the one that's allowed")
+    r.io.set_certificates("homes", [])
+    let again = over_tls(mut r, secure, "{place}\n{strange_pem}", "without the operator's word")
+    check(again.len() == 1 and again[0].contains("Put this under [plugins.homes] in plugins/capabilities.toml: certificates = [") and again[0].contains("Then the error says which certificate it is"), "how to find out: {again}")
     goes_under_tls(mut r, served, root_pem, strange_pem)
     goes_under_tls_at_the_barrier(mut plain, served, root_pem)
     plain.io.stop()

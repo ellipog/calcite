@@ -46,6 +46,19 @@ Varje post är en adress och en port. `127.0.0.1:8100` låter bara program på s
 
 `listen` ger inte själva behörigheten: med `require-trusted-plugins=true` behöver pluginen också `tcp_listen` under `grant`. När en plugin ber om en port den inte får öppna misslyckas anropet med `denied`, och konsolen säger vad du lägger till för att tillåta den.
 
+### En server vars certifikat ingen har signerat {#a-server-whose-certificate-nobody-signed}
+
+Calcite kontrollerar certifikatet hos varje server som en plugin ansluter till med TLS. En databas skapar ofta sitt eget certifikat när den installeras, och det har ingen betrodd signerat. På samma maskin eller i ett privat nätverk kan en plugin klara sig utan kontrollen. För en server någon annanstans tillåter `certificates` ett certifikat genom dess SHA-256-summa:
+
+```toml
+[plugins.homes]
+certificates = ["db.example.net:3306 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"]
+```
+
+Du kan låta Calcite ta fram SHA-256-summan. Skriv bara värden, så som pluginen har den i sina inställningar, och porten: `certificates = ["db.example.net:3306"]`. Då misslyckas anslutningen, och felet innehåller hela raden att kopiera. Kontrollera först att certifikatet är din servers. `openssl x509 -in server-cert.pem -noout -fingerprint -sha256` visar SHA-256-summan på själva servern.
+
+Därefter godtar pluginen det här certifikatet från den värden och porten, och inget annat. Får servern ett nytt certifikat misslyckas anslutningen, och felet innehåller den nya raden. En plugin kan inte ändra något av detta själv.
+
 ## Budgetar {#budgets}
 
 | Anrop | Budget |

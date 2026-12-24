@@ -1,0 +1,93 @@
+/// The one certificate the operator has a plugin take from a server although nobody who's trusted
+/// signed it (D2995), such as the one MySQL 8 makes for itself as it's installed: `certificates` in
+/// `plugins/capabilities.toml`, by the server's host and port and the SHA-256 of its certificate. A
+/// plugin can't say this of itself.
+module plugin.known_certificates
+
+import std.bytes.{from_hex, hex}
+import std.hash.{sha256}
+
+/// A server, and the SHA-256 of the certificate it has to have. Without that no certificate will do,
+/// and the error says which one it has.
+pub struct KnownCertificate {
+    pub host: String
+    pub port: u16
+    pub hash: List<u8>? = none
+}
+
+impl KnownCertificate {
+    /// What `text` names: `db.example.net:3306` and after a space the SHA-256 in hex, with or without
+    /// colons between its bytes, as `openssl x509 -fingerprint -sha256` has them. None for anything else.
+    pub fn parse(text: String) -> KnownCertificate? {
+        let (place, said) = text.trim().split_once(" ") ?? (text.trim().copy(), String())
+        let colon = place.find_last(":") else return none
+        let digits = place[colon + 1..].copy()
+        // `u16.parse` takes a sign too.
+        if not digits.to_bytes().all(|b| b >= b'0' and b <= b'9') { return none }
+        let port = u16.parse(digits) else return none
+        let host = plain(place[..colon].copy())
+        if host.is_empty() or port == 0 { return none }
+        if said.is_empty() { return some(KnownCertificate { host: host, port: port }) }
+        let hash = from_hex(said.trim().replace(":", "")) else return none
+        return if hash.len() == 32 { some(KnownCertificate { host: host, port: port, hash: some(hash) }) } else { none }
+    }
+}
+
+/// What the driver knows of a plugin's servers as it opens a connection under TLS.
+pub struct Known {
+    pub plugin: String = ""
+    pub all: List<KnownCertificate> = []
+}
+
+impl Known {
+    /// What the operator says of the server at `host` and `port`, or none where they don't.
+    pub fn of(self, host: String, port: u16) -> KnownCertificate? {
+        let name = plain(host)
+        return self.all.find(|k| k.host == name and k.port == port)
+    }
+
+    /// What's said of a handshake that failed, which the system doesn't say more of.
+    pub fn failed(self, host: String, port: u16) -> String {
+        return "the TLS handshake failed. Maybe nobody who's trusted signed the server's certificate, or it's for another name. {self.put("{server(host, port)}")} Then the error says which certificate it is"
+    }
+
+    /// What's said of a server whose `certificate`, in DER, isn't the operator's for it, with what allows it.
+    pub fn refused(self, known: KnownCertificate, certificate: List<u8>) -> String {
+        let why = if known.hash == none { "no certificate is allowed for this server yet" } else { "the server has another certificate than the one that's allowed" }
+        return "the TLS handshake failed: {why}. {self.put("{server(known.host, known.port)} {hex(sha256(certificate))}")} That allows this certificate, whoever signed it"
+    }
+
+    fn put(self, entry: String) -> String {
+        return "Put this under [plugins.{self.plugin}] in plugins/capabilities.toml: certificates = [\"{entry}\"]"
+    }
+}
+
+// A host as it's compared: names are the same in capitals, with a dot at their end, and in brackets.
+fn plain(host: String) -> String {
+    let bare = if host.starts_with("[") and host.ends_with("]") and host.len() > 2 { host[1..host.len() - 1].copy() } else { host.copy() }
+    return bare.to_lower_root().trim_suffix(".").copy()
+}
+
+fn server(host: String, port: u16) -> String {
+    return if host.contains(":") { "[{host}]:{port}" } else { "{host}:{port}" }
+}
+
+@test
+fn a_certificate_is_known_by_its_servers_name_and_port() {
+    let hash = "ab".repeat(32)
+    let one = KnownCertificate.parse(" DB.example.net.:3306 {hash.to_upper_root()} ")!
+    assert(one.host == "db.example.net" and one.port == 3306 and one.hash == from_hex(hash))
+    let spaced = KnownCertificate.parse("[2001:db8::1]:5432 {"AB:".repeat(32).trim_suffix(":")}")!
+    assert(spaced.host == "2001:db8::1" and spaced.port == 5432 and spaced.hash == from_hex(hash))
+    let asks = KnownCertificate.parse("db:3306")!
+    assert(asks.hash == none)
+    for wrong in "|db|db:|db:0|db:+1|db:70000|:3306|db:3306 abcd|db:3306 {hash}00|db:3306 {"zz".repeat(32)}".split("|") {
+        assert(KnownCertificate.parse(wrong) == none, "`{wrong}` reads")
+    }
+    let known = Known { plugin: "homes", all: [one, asks.copy()] }
+    assert(known.of("db.Example.net", 3306)!.hash == from_hex(hash))
+    assert(known.of("db.example.net", 3307) == none and known.of("example.net", 3306) == none and known.of("DB", 3306)!.hash == none)
+    let line = "certificates = [\"db:3306 {hex(sha256([1, 2, 3]))}\"]"
+    assert(known.refused(asks, [1, 2, 3]).contains(line), "the line to copy")
+    assert(known.failed("2001:db8::1", 5432).contains("[plugins.homes] in plugins/capabilities.toml: certificates = [\"[2001:db8::1]:5432\"]"))
+}

@@ -46,6 +46,19 @@ Each entry is an address and a port. `127.0.0.1:8100` lets only programs on the 
 
 `listen` doesn't grant the capability: with `require-trusted-plugins=true` the plugin needs `tcp_listen` under `grant` too. When a plugin asks for a port it may not open, the call fails with `denied`, and the console says what to add to allow it.
 
+### A server whose certificate nobody signed
+
+Calcite checks the certificate of every server a plugin connects to with TLS. A database often makes its own certificate when it's installed, and nobody who's trusted has signed that one. On the same machine or in a private network, a plugin can do without the check. For a server anywhere else, `certificates` allows one certificate by its SHA-256:
+
+```toml
+[plugins.homes]
+certificates = ["db.example.net:3306 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"]
+```
+
+You can have Calcite find the SHA-256 for you. Write only the host, as the plugin has it in its settings, and the port: `certificates = ["db.example.net:3306"]`. The connection then fails, and the error has the whole line to copy. First make sure that the certificate is your server's. `openssl x509 -in server-cert.pem -noout -fingerprint -sha256` shows its SHA-256 on the server itself.
+
+From then on the plugin takes this certificate from that host and port and no other one. If the server gets a new certificate, the connection fails, and the error has the new line. A plugin can't change any of this itself.
+
 ## Budgets
 
 | Call | Budget |
