@@ -1,6 +1,6 @@
 ---
 title: Kartor över världar och generatorer
-description: Rita en sparad värld eller en generators terräng som PNG, kontrollera att en generator gör samma chunkar varje gång och jämför bilderna i CI.
+description: Rita en sparad värld eller en generators terräng som PNG, uppifrån, i snitt eller i 3D, kontrollera att en generator gör samma chunkar varje gång och jämför bilderna i CI.
 ---
 
 # Kartor över världar och generatorer
@@ -67,7 +67,10 @@ Chunkarna görs som `/pregen` gör dem, i en tillfällig mapp som tas bort efter
 | `--view heights` | Markens höjd: blått upp till havsnivån, sedan grönt, gult, brunt och vitt. | |
 | `--area X1,Z1,X2,Z2` | Blocken i två motsatta hörn. | Allt som är sparat, eller för en generator 512 × 512 block runt 0, 0 |
 | `--slice X1,Z1,X2,Z2` | Skär genom marken längs en linje och visar den från sidan. | En karta uppifrån |
-| `--y LOW,HIGH` | Det lägsta och det högsta blocket i ett snitt. | Hela dimensionens höjd |
+| `--look YAW,PITCH` | Visar blocken i 3D, från vilket håll som helst. [Fler flaggor](#look-at-it-in-3d) hör till. | En karta uppifrån |
+| `--y LOW,HIGH` | Det lägsta och det högsta blocket i ett snitt eller en 3D-bild. | Hela dimensionens höjd |
+| `--only BLOCKS` | Visar bara [de här blocken](#show-only-some-blocks). | Alla block |
+| `--without BLOCKS` | Utelämnar de här blocken. | Alla block |
 | `--dimension ID` | Dimensionen, till exempel `minecraft:the_nether`. | `minecraft:overworld` |
 | `--scale N` | En pixel för varje N × N block, upp till 1024. | 1 |
 | `--out FILE.png` | Bildens fil. Finns den redan ersätts den. | Ett nytt namn, till exempel `world-the_nether-biomes.png` |
@@ -111,6 +114,52 @@ Värdena går från -0.45833334 till 0.43309215: blått under 0, brunt över 0 o
 ```
 
 Färgerna är starkast vid värdet som är längst från 0 i bilden, så två bilder kan se likadana ut med olika värden. Den sista raden visar skillnaden.
+
+## Se det i 3D {#look-at-it-in-3d}
+
+`--look` visar blocken med deras riktiga form. Den tar en yaw och en pitch i grader, de två talen efter ”Facing” på spelets F3-skärm: en yaw på 0 tittar söderut, 90 västerut, 180 norrut och -90 österut, och en pitch på 90 tittar rakt ner.
+
+```sh
+./calcite --render-generator vanilla --seed 5 --area -128,-128,127,127 --look 45,30
+```
+
+![256 × 256 block vanillaterräng i 3D, med grottor och sjöar i sidorna där den är avskuren](../../../../guide/images/3d.png)
+
+På egen hand ger den en isometrisk bild med hela området i. De här flaggorna hör till:
+
+| Flagga | Vad den gör | Utan den |
+| --- | --- | --- |
+| `--fov DEGREES` | Ritar i perspektiv, med så många grader uppifrån och ner, 1 till 170. | Isometriskt, eller 70 med `--from` |
+| `--from X,Y,Z` | Var kameran står. | Där allt får plats |
+| `--size W,H` | Bildens bredd och höjd i pixlar. | 1280,960 |
+| `--structures` | Ritar en ruta runt varje struktur och en runt var och en av dess delar. | Inga rutor |
+| `--structure ID` | Visar en struktur och inget runt den. | Hela området |
+
+- **Varje block har en färg,** samma som på en karta, ljusare på ovansidan än på sidorna. Det finns inga texturer, inget ljus och inga skuggor, och inga mobbar eller andra entiteter.
+- **Vatten, glas, is och slem är genomskinliga,** lika mycket där de är tjocka som där de är tunna.
+- **För att se vad som finns i marken** tar du bort toppen med `--y`, till exempel `--y -64,30`.
+- **För att komma närmare** ritar du först med `--fov`. Då skrivs det ut var kameran står, och `--from` tar en plats vidare därifrån.
+- **Andra vyer:** `--view biomes` och `--view heights` färgar samma former. `--view density`, `--slice` och `--scale` kan inte användas med `--look`.
+
+`--structure` letar efter strukturen i området och tar den som är närmast mitten om det finns flera:
+
+```sh
+./calcite --render-generator vanilla --seed 5 --area 0,512,511,1023 --look 45,30 --structure minecraft:village_plains
+```
+
+![En slättby för sig själv i 3D, med hus, stigar och åkrar](../../../../guide/images/village.png)
+
+Finns det ingen listar den strukturerna som finns där.
+
+## Visa bara vissa block {#show-only-some-blocks}
+
+`--only` och `--without` tar block och blocktaggar med kommatecken emellan, på en karta, i ett snitt och i 3D. En tagg börjar med `#` och måste stå inom citattecken, eftersom de flesta skal annars läser resten av raden som en kommentar. Det här visar var diamanterna finns:
+
+```sh
+./calcite --render-generator vanilla --seed 5 --area -64,-64,63,63 --look 45,30 --only "#minecraft:diamond_ores"
+```
+
+För en sparad värld behöver taggar spelets data, som kommer från samma ställe som för en generator. Taggar från världens egna datapaket är inte kända.
 
 ## Kontrollera en generator {#check-a-generator}
 
@@ -159,13 +208,14 @@ Skriptet stannar vid det första kommandot som misslyckas, och `git diff` missly
 - En nyare version av Calcite eller Minecraft kan också ändra en bild. Rita bilderna igen när du byter.
 - Vill du se var två bilder skiljer sig kan du använda [ImageMagick](https://imagemagick.org): `compare before.png after.png difference.png`.
 
-En bild visar markens yta eller ett snitt. `--check-generator` jämför varje block, men bara mellan sina egna omgångar, inte mellan två versioner av pluginen.
+En bild visar bara det som syns i den. `--check-generator` jämför varje block, men bara mellan sina egna omgångar, inte mellan två versioner av pluginen.
 
 ## Gränser {#limits}
 
-- **Storlek:** 67 108 864 pixlar, till exempel 8 192 × 8 192. En större bild avvisas innan något ritas, och meddelandet säger vilken `--scale` som är den minsta som går.
+- **Storlek:** 67 108 864 pixlar, till exempel 8 192 × 8 192. En större bild avvisas innan något ritas. För en karta eller ett snitt säger meddelandet vilken `--scale` som är den minsta som går, och i 3D hjälper en mindre `--size`.
 - **Chunkar som en generator gör:** 262 144, lika många som 8 192 × 8 192 block har.
 - **Minne:** en sparad värld ritad i den största storleken tar omkring 700 MB. En generator tar omkring 600 MB för 1 024 chunkar och omkring 1,1 GB för 16 384.
 - **Tid:** på en Intel Core i9-13900K med 32 trådar tar en karta över 1 024 chunkar från en generator under en sekund, en över 16 384 chunkar 4,5 sekunder och kontrollen av 1 024 chunkar omkring 6 sekunder.
+- **I 3D:** 4 096 chunkar, lika många som 1 024 × 1 024 block har, i en bild på högst 16 384 pixlar åt varje håll. På samma processor tar 1 024 chunkar omkring 600 MB och 1,3 sekunder, och 4 096 tar omkring 900 MB och 2,5 sekunder, eller 1 GB och 10 sekunder i den största bilden.
 
 Ett kommando som inte kan göra det du ber om säger varför och avslutar med status 1. Ctrl+C stoppar det, och det tar bort det som det har gjort.

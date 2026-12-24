@@ -151,7 +151,7 @@ Når serveren er klar, viser en terminal kortet dens, her fra en senere oppstart
   ›  Spillere   opptil 20
 ```
 
-En fil eller en pipe, som er slik hostingpaneler kjører en server, får i stedet nøyaktig de samme linjene som fra vanilla ([Konsollen](console.md)). Første oppstart lager oppstartscachen, `cache/boot.bin`, og det tar omtrent 50 ms ekstra, eller et halvt sekund med nedlastingen. Senere oppstarter leser den og tar imot tilkoblinger noen få millisekunder etter at de starter.
+En fil eller en pipe, som er slik hostingpaneler kjører en server, får i stedet nøyaktig de samme linjene som fra vanilla ([Konsollen](console.md)). Første oppstart lager oppstartscachen, `cache/boot.bin`, og det tar omtrent et tidels sekund ekstra, eller et halvt sekund med nedlastingen. Senere oppstarter leser den og tar imot tilkoblinger innen et tidels sekund.
 
 ## Slipp inn spillere {#let-players-in}
 

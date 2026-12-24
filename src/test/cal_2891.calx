@@ -149,7 +149,11 @@ impl Files {
     fn file(self, id: str) -> String { return "{self.case}/world/players/data/{id}.dat" }
 
     fn has(self, id: str, score: i32) -> bool {
-        return is_file(self.file(id)) and read(self.file(id))! == gzipped(player_tag(id, score))
+        // Not there for a moment, or not to be read, as the saver moves the next one into its place.
+        return match read(self.file(id)) {
+            ok(bytes) => bytes == gzipped(player_tag(id, score)),
+            err(_) => false,
+        }
     }
 
     // The scores the journal has of the player, from its oldest record: one of a batch that couldn't
@@ -1031,6 +1035,36 @@ fn no_older_record_wins(dir: String) {
     }
 }
 
+// A crash right after a full save's prune, with a player and a chunk recorded since its base: both come back as
+// they were last. With the chunk alone, what the player had just put in a chest would be there twice (CAL-2947).
+// In a journal of one file, which the prune writes again, and in one of several.
+fn a_crash_after_a_prune(dir: String) {
+    for merge_from in [1u64 << 30, 0] {
+        let case = "{dir}/pruned-{merge_from}"
+        let world = "{case}/world"
+        make_dir_all("{world}/players/data")!
+        write("{world}/level.dat", level(1))!
+        var setup = setup_of(case)
+        setup.merge_from = merge_from
+        let bob = "players/data/{BOB}.dat"
+        var lines = List<Entry>()
+        var j = Journal.open(setup, world.copy(), mut lines)
+        j.add(1, [(chunk_of(1), 1u64, encode_tag(chunk_tag(1, 1), Compression.Deflate)), (bob.copy(), 1u64, gzipped(player_tag(BOB, 1)))], mut lines)
+        // The full save, whose chunks are written before the prune.
+        write("{world}/{bob}", gzipped(player_tag(BOB, 1)))!
+        j.base(mut lines, 1)
+        save_chunk(world, REGION, 1, some(chunk_tag(1, 1)))
+        j.add(2, [(chunk_of(2), 2u64, encode_tag(chunk_tag(2, 2), Compression.Deflate)), (bob.copy(), 2u64, gzipped(player_tag(BOB, 2)))], mut lines)
+        j.prune(1, mut lines)
+        check(j.active() and lines.is_empty() and records_of(case, chunk_of(1)).is_empty(), "{merge_from}: the prune let go of nothing: {lines}")
+        j.close()
+        let recovered = recover("{case}/rescue", world.copy(), String("world"), String("next"), none, mut lines)
+        let Recovery.Done(done) = recovered else panic("cal_2891: {merge_from}: a crash after a prune isn't recovered: {lines}")
+        check(done.chunks == 1 and saved_chunk(world, REGION, 2) == some(chunk_tag(2, 2)), "{merge_from}: {done.chunks} chunks came back")
+        check(done.players == 1 and read("{world}/{bob}")! == gzipped(player_tag(BOB, 2)), "{merge_from}: the player is as before the full save, {done.players} came back")
+    }
+}
+
 // The journal works again after a stop has marked the world as past it. What's journaled from then on is
 // newer than the files, so a server killed before the last of it is written gets it back, and still
 // nothing older than what the stop wrote. Where it fails once more, all of it is older again.
@@ -1121,17 +1155,22 @@ fn put_back_is_no_save(dir: String) {
 }
 
 // A world's own region files, for a recovery of `case`. A crash at each change it makes would leave what's
-// copied to `<case>-cut-<n>` then, each file with the time it had.
+// copied to `<case>-cut-<n>` then, each file with the time it had, unless it `copies` none.
 struct Cuts {
     case: String
+    copies: bool = true
     n: i32 = 0
 }
 
 impl RecoveryStores for Cuts {
     fn store(mut self, folder: String, kind: RecordKind) -> StoreFor ! String { return StoreFor.Anvil }
 
+    // What fails here does so for good.
+    fn patience(self, held: bool) -> u64 { return 0 }
+
     fn before_change(mut self) {
         self.n += 1
+        if not self.copies { return }
         let to = "{self.case}-cut-{self.n}"
         copy_dir_all(self.case.copy(), to.copy())!
         for e in walk(self.case.copy())! {
@@ -1181,8 +1220,8 @@ fn in_rescue(case: String, with: str) -> usize {
 // A start after a stop cut off that's killed itself (CAL-2980), at each change it makes in turn, as it puts
 // back what the journal has, or, with a chunk's own file that can't be written, what it had changed already.
 // The start after that one can't write that file either, and the last can. What the stop wrote stays each
-// time, and the rest is the journal's, or as it was where a start set the journal aside. The mark is there
-// for as long as a start may need it. What the killed start wrote, or put back, is no save of the stop's.
+// time, and the rest is the journal's in the end. The mark is there for as long as a start may need it. What
+// the killed start wrote, or put back, is no save of the stop's.
 fn start_killed_too(dir: String) {
     for failing in [false, true] {
         let case = "{dir}/killed-{failing}"
@@ -1220,8 +1259,9 @@ fn start_killed_too(dir: String) {
         if failing { make_dir_all("{world}/{ENTITIES}/c.32.0.mcc/in the way")! }
         var stores = Cuts { case: case.copy() }
         let first = recover_through("{case}/rescue", world, String("world"), String("world"), String("one"), none, Locale.En, mut stores, mut lines)
-        let refused = if let Recovery.Refused(_) = first { true } else { false }
-        check(refused == failing and part_of(world, failing, String("not killed")) == (if failing { 0 } else { 1 }) and marks(world).is_empty(), "a start that isn't killed: {lines}")
+        // One that fails leaves the journal for the next start (CAL-3141), which needs the mark too.
+        let waits = if let Recovery.Retry(_) = first { true } else { false }
+        check(waits == failing and part_of(world, failing, String("not killed")) == (if failing { 0 } else { 1 }) and marks(world).len() == (if failing { 1 } else { 0 }), "a start that isn't killed: {lines}")
         var begun = 0
         for n in 1..=stores.n {
             let cut = "{case}-cut-{n}"
@@ -1232,19 +1272,15 @@ fn start_killed_too(dir: String) {
             check(marks(there).len() == 1, "{how}: the mark is gone before the start is done")
             if not is_file(way.copy()) {
                 make_dir_all("{way}/in the way")!
-                let second = recover("{cut}/rescue", there, String("world"), String("two"), none, mut lines)
-                if let Recovery.Retry(_) = second {
-                    _ = part_of(there, true, how)
-                    check(marks(there).len() == 1, "{how}: the next start failed, and left {marks(there)}")
-                } else {
-                    check(part_of(there, true, how) == 0 and marks(there).is_empty(), "{how}: the next start set the journal aside from a world part way to it, or left {marks(there)}: {lines}")
-                }
+                var again = Cuts { case: cut.copy(), copies: false }
+                let Recovery.Retry(_) = recover_through("{cut}/rescue", there, String("world"), String("world"), String("two"), none, Locale.En, mut again, mut lines) else panic("cal_2891: {how}: the next start goes on, or set the journal aside: {lines}")
+                _ = part_of(there, true, how)
+                check(marks(there).len() == 1, "{how}: the next start failed, and left {marks(there)}")
                 remove_dir_all(way)!
             }
             let resumes = in_rescue(cut, "recovering-") > 0
             let last = recover("{cut}/rescue", there, String("world"), String("three"), none, mut lines)
-            let want = if in_rescue(cut, "refused-") > 0 { 0 } else { 1 }
-            check(part_of(there, false, how) == want, "{how}: the last start leaves the world at {part_of(there, false, how)}, not {want}: {lines}")
+            check(part_of(there, false, how) == 1, "{how}: the last start leaves the world at {part_of(there, false, how)}: {lines}")
             check(marks(there).is_empty() and in_rescue(cut, "journal-") == 0 and in_rescue(cut, "recovering-") == 0, "{how}: the last start left {marks(there)}, or a journal")
             if resumes {
                 let Recovery.Done(done) = last else panic("cal_2891: {how}: the start that goes on isn't done: {lines}")
@@ -1655,6 +1691,8 @@ pub fn main() {
     println("ok stops_without_the_journal")
     no_older_record_wins(dir)
     println("ok no_older_record_wins")
+    a_crash_after_a_prune(dir)
+    println("ok a_crash_after_a_prune")
     journaled_after_the_mark(dir)
     println("ok journaled_after_the_mark")
     put_back_is_no_save(dir)
