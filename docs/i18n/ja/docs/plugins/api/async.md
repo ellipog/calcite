@@ -15,7 +15,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 115 | 1.0 | region, global, net, server | `net_http` | `async_io` | プロトコルバージョンに非依存 |
+| 115 | 1.0 | region, global, net, server, live | `net_http` | `async_io` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_async_http(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
@@ -34,7 +34,7 @@ int32_t calcite_v1_async_http(uint64_t ctx, const uint8_t* request_ptr, size_t r
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 116 | 1.0 | region, global, server | `files` | `async_io` | プロトコルバージョンに非依存 |
+| 116 | 1.0 | region, global, server, live | `files` | `async_io` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_async_file(uint64_t ctx, uint32_t op, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len, uint32_t callback, uint64_t* out);
@@ -55,7 +55,7 @@ int32_t calcite_v1_async_file(uint64_t ctx, uint32_t op, const uint8_t* path_ptr
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 117 | 1.0 | region, global, net, server | `sqlite` | `async_io` | プロトコルバージョンに非依存 |
+| 117 | 1.0 | region, global, net, server, live | `sqlite` | `async_io` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_async_sql(uint64_t ctx, const uint8_t* sql_ptr, size_t sql_len, const uint8_t* params_ptr, size_t params_len, uint32_t callback, uint64_t* out);
@@ -75,7 +75,7 @@ int32_t calcite_v1_async_sql(uint64_t ctx, const uint8_t* sql_ptr, size_t sql_le
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 118 | 1.0 | region, global, server | `sockets` | `async_io` | プロトコルバージョンに非依存 |
+| 118 | 1.0 | region, global, server, live | `sockets` | `async_io` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_async_socket(uint64_t ctx, uint32_t kind, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
@@ -95,7 +95,7 @@ int32_t calcite_v1_async_socket(uint64_t ctx, uint32_t kind, const uint8_t* addr
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 119 | 1.0 | region, global, server | なし | `async_io` | プロトコルバージョンに非依存 |
+| 119 | 1.0 | region, global, server, live | なし | `async_io` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_async_send(uint64_t ctx, uint64_t op, const uint8_t* data_ptr, size_t data_len);
@@ -114,7 +114,7 @@ int32_t calcite_v1_async_send(uint64_t ctx, uint64_t op, const uint8_t* data_ptr
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 120 | 1.0 | region, global, server | なし | `async_io` | プロトコルバージョンに非依存 |
+| 120 | 1.0 | region, global, server, live | なし | `async_io` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_async_result(uint64_t ctx, uint64_t op, uint8_t* out_ptr, size_t out_cap);
@@ -132,7 +132,7 @@ int32_t calcite_v1_async_result(uint64_t ctx, uint64_t op, uint8_t* out_ptr, siz
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 121 | 1.0 | region, global, server | なし | `async_io` | プロトコルバージョンに非依存 |
+| 121 | 1.0 | region, global, server, live | なし | `async_io` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_async_cancel(uint64_t ctx, uint64_t op);
@@ -150,7 +150,7 @@ int32_t calcite_v1_async_cancel(uint64_t ctx, uint64_t op);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 232 | 1.6 | global, server | `udp_listen` | `async_io` | プロトコルバージョンに非依存 |
+| 232 | 1.6 | global, server, live | `udp_listen` | `async_io` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
@@ -169,7 +169,7 @@ int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, si
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 410 | 1.21 | global, server | `hold_tick` | `async_io` | プロトコルバージョンに非依存 |
+| 610 | 1.23 | global, server, live | `hold_tick` | `async_io` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
@@ -187,7 +187,7 @@ TCP 接続を待ち受けます。最初の結果は、ポートが開いたこ�
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 414 | 1.21 | global, server | `tcp_listen` | `async_io` | プロトコルバージョンに非依存 |
+| 614 | 1.23 | global, server, live | `tcp_listen` | `async_io` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);

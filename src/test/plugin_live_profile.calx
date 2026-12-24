@@ -1,0 +1,96 @@
+/// Checks a profile counts what a live instance does as a level's tick and the server's end under
+/// `plugin_turns`, once, and not under the steps beside it (CAL-2676, CAL-2866).
+module test.plugin_live_profile
+
+import std.env.{variable}
+import std.fs.{read_text, remove_dir_all}
+import std.json.{Json, parse}
+import std.path.{join}
+import std.time.{Instant}
+import test.support.hostile.{Rig, stopped}
+import test.support.live_probe.{joined, probe, probe_server}
+import test.support.plugin_fixture.{live_fixture, run_child_on}
+
+const ID: str = "probe"
+const TICKS: i32 = 20
+
+const CODE: str = #"
+struct Probe {
+    turns: i32 = 0,
+    spun: u32 = 1,
+}
+
+fn register(ctx: GlobalCtx) ! AbiError { _ = ctx }
+
+impl Probe {
+    // Each level's tick and the server's end take a while.
+    fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        _ = (ctx, input.len())
+        if what == LIVE_CALL_LEVEL_TICK or what == LIVE_CALL_TICK_END {
+            self.turns += 1
+            for _ in 0..1000000 { self.spun = self.spun.wrapping_mul(1664525).wrapping_add(1013904223) }
+        }
+        return false
+    }
+
+    fn step(self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        _ = (n, world, player)
+        say(ctx, "{self.turns} turns, {self.spun}")
+    }
+}
+"#
+
+fn ticks(rig: mut Rig, n: i32) {
+    for _ in 0..n {
+        rig.now += 50000000
+        let start = unsafe { Instant.now() }
+        rig.server.open_tick(rig.now)
+        rig.server.tick(rig.now)
+        rig.server.tick_took(unsafe { Instant.now() }.nanos_since(start))
+        rig.settle()
+    }
+}
+
+fn number(j: Json, key: str) -> u64 {
+    return (j.get(String(key)) ?? panic("no {key} in {j}")).as_u64() ?? panic("{key} isn't a whole number in {j}")
+}
+
+// The `total_ns` of the row `id` of the list `key`, 0 where it has none.
+fn total(profile: Json, key: str, id: str) -> u64 {
+    let Json.Array(rows) = profile.get(String(key)) ?? Json.Null else panic("no list {key} in the profile")
+    for r in rows {
+        if (r.get(String("id")) ?? Json.Null).as_str() == some(String(id)) { return number(r, "total_ns") }
+    }
+    return 0
+}
+
+fn scene(dir: String) {
+    var rig = probe_server(dir.copy(), ID)
+    _ = joined(mut rig, "Steve")
+    ticks(mut rig, 5)
+    rig.server.start_cli_profile(join(dir, "steps.json"))
+    ticks(mut rig, TICKS)
+    let saved = rig.server.finish_cli_profile() else panic("no profile was saved")
+    let profile = parse(read_text(saved)!!)!
+    let summary = profile.get("summary") ?? panic("no summary in the profile")
+    let plugins = number(summary, "plugin_ns")
+    let turns = total(profile, "steps", "plugin_turns")
+    let other = total(profile, "phases", "other")
+    let beside = total(profile, "steps", "level_events") + total(profile, "steps", "debug_views")
+    println("plugins {plugins}, plugin_turns {turns}, other {other}, beside it {beside}")
+    assert(plugins > u64.wrap(TICKS) * 1000000 and turns >= plugins, "plugin_turns took {turns} ns, and the plugin's calls {plugins}")
+    assert(turns <= other, "plugin_turns took {turns} ns, more than other's {other}")
+    assert(beside < turns / 2, "the steps beside it took {beside} ns of {turns}")
+    stopped(mut rig)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_LIVE_PROFILE") {
+        scene(dir)
+        return
+    }
+    let built = live_fixture("profile", ID, probe("AbiError, LIVE_CALL_LEVEL_TICK, LIVE_CALL_TICK_END", CODE), "\"live\"") else return
+    run_child_on("plugin_live_profile", "CALCITE_LIVE_PROFILE", built.copy(), 1, true)
+    remove_dir_all(built)!
+    println("ok")
+}
