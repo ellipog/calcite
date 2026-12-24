@@ -27,9 +27,9 @@ const USUAL: str = "<%1$s> %2$s"
 /// Where the event has the text as it was sent, and then its `SignedMessage`.
 const SENT: usize = 6
 
-// Each of the two has one after it that's on the server's thread, which old plugins listen to. That these come
-// right after theirs is a guess until a running Paper has said so (round 44), as is what the older events show
-// of a message that was decorated.
+// Each of the two has one after it that's on the server's thread, which old plugins listen to. One that's
+// cancelled is still told of in all that come after it, where a listener can let it through. All of this is as
+// recorded on Paper 26.4.1 (round 44).
 
 //@on player_chat org/bukkit/event/player/AsyncPlayerChatEvent io/papermc/paper/event/player/AsyncChatEvent io/papermc/paper/event/player/AsyncChatDecorateEvent org/bukkit/event/player/PlayerChatEvent io/papermc/paper/event/player/ChatEvent +buildConversation +beginConversation
 pub fn chatted(vm: mut Vm, e: Happening, reply: mut Reply) {
@@ -42,7 +42,11 @@ pub fn chatted(vm: mut Vm, e: Happening, reply: mut Reply) {
         }
     }
     let player = player_ref(mut vm, who)
-    let decorated = decorate(mut vm, player, said)
+    let (decorated, is_lost) = decorate(mut vm, player, said)
+    if is_lost {
+        reply.cancel()
+        return
+    }
     let first = if decorated == NULL { said.copy() } else if let ok(words) = message_codes(mut vm, decorated) { words } else { said.copy() }
     var old = player_chat(mut vm, who, first)
     if is_heard(mut vm, PLAYER_CHAT_EVENT) {
@@ -50,14 +54,16 @@ pub fn chatted(vm: mut Vm, e: Happening, reply: mut Reply) {
         for r in old.recipients { to.push(player_ref(mut vm, r)) }
         old = chat_told(mut vm, PLAYER_CHAT_EVENT, who, to, old)
     }
-    if old.is_cancelled {
-        reply.cancel()
-        return
-    }
     let is_changed = decorated != NULL or old.message != said or old.format != USUAL
-    if not is_heard(mut vm, ASYNC_CHAT_EVENT) and not is_heard(mut vm, CHAT_EVENT) and not is_changed {
-        leave_out(vm, mut reply, old.recipients.map(|r| (r.most, r.least)))
-        return
+    if not is_heard(mut vm, ASYNC_CHAT_EVENT) and not is_heard(mut vm, CHAT_EVENT) {
+        if old.is_cancelled {
+            reply.cancel()
+            return
+        }
+        if not is_changed {
+            leave_out(vm, mut reply, old.recipients.map(|r| (r.most, r.least)))
+            return
+        }
     }
     var event = new_event(mut vm, ASYNC_CHAT_EVENT, player)
     vm.put_i(event, 0, 1)
@@ -65,7 +71,11 @@ pub fn chatted(vm: mut Vm, e: Happening, reply: mut Reply) {
         log_thrown(mut vm, "ERROR", "Could not pass an event", why)
         return
     }
-    if decorated != NULL and old.message == first { vm.put_r(event, 5, decorated) }
+    vm.put_i(event, 1, int(old.is_cancelled))
+    if decorated != NULL {
+        vm.put_r(event, 4, decorated)
+        if old.message == first { vm.put_r(event, 5, decorated) }
+    }
     let renderer = vm.peek_r(event, 3)
     let message = vm.peek_r(event, 5)
     var is_cancelled = tell(mut vm, event)
@@ -106,17 +116,35 @@ pub fn chatted(vm: mut Vm, e: Happening, reply: mut Reply) {
 }
 
 // What Paper asks to have made of a message before anything else hears of it: the component a plugin made of it,
-// or null where it's as it was. What it's changed to doesn't count in one that's cancelled.
-fn decorate(vm: mut Vm, player: Ref, said: String) -> Ref {
-    if not is_heard(mut vm, ASYNC_CHAT_DECORATE_EVENT) { return NULL }
+// or null where it's as it was. What it's changed to doesn't count in one that's cancelled. One that's made nothing
+// is lost: nobody else hears of it, and the log says so.
+fn decorate(vm: mut Vm, player: Ref, said: String) -> (Ref, bool) {
+    if not is_heard(mut vm, ASYNC_CHAT_DECORATE_EVENT) { return (NULL, false) }
     let event = new_event(mut vm, ASYNC_CHAT_DECORATE_EVENT, player)
     vm.put_i(event, 0, 1)
     let original = component(mut vm, some(plain_component(said)))
     vm.put_r(event, 2, original)
     vm.put_r(event, 3, original)
-    if tell(mut vm, event) { return NULL }
+    if tell(mut vm, event) { return (NULL, false) }
     let now = vm.peek_r(event, 3)
-    return if now == original { NULL } else { now }
+    if now == NULL {
+        let why = vm.raise(NULL_POINTER_EXCEPTION, "the message's decoration is null")
+        log_thrown(mut vm, "ERROR", "Chain link failed, continuing to next one", why)
+    }
+    return (if now == original { NULL } else { now }, now == NULL)
+}
+
+/// One that a name and a message don't fill is refused.
+//@ org/bukkit/event/player/AsyncPlayerChatEvent.setFormat(Ljava/lang/String;)V
+//@ org/bukkit/event/player/PlayerChatEvent.setFormat(Ljava/lang/String;)V
+pub fn set_format(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.not_null(to)
+    let player = try vm.get_r(this, 1)
+    let name = if player == NULL { NULL } else { vm.peek_r(player, 0) }
+    let message = vm.peek_r(this, 2)
+    let given = array_of(mut vm, "java/lang/Object", [name, message])
+    _ = try string_format(mut vm, to, given)
+    vm.put_r(this, 3, to)
 }
 
 //@ io/papermc/paper/event/player/AsyncChatDecorateEvent.<init>(Lorg/bukkit/entity/Player;Lnet/kyori/adventure/text/Component;)V
@@ -144,6 +172,18 @@ pub fn new_usual_chat(vm: mut Vm, this: Ref, player: Ref, message: Ref) ! Thrown
     let all = new_table(mut vm, HASH_SET, false)
     for p in everyone(mut vm) { _ = try table_put(mut vm, all, p, NULL) }
     try new_old_chat(mut vm, this, player, message, format, all)
+}
+
+/// A command's event has a set of them too: everybody who's online, for a plugin to change, though nothing asks who's
+/// still in it.
+//@ org/bukkit/event/player/PlayerCommandPreprocessEvent.getRecipients()Ljava/util/Set;
+pub fn command_recipients(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, 3)
+    if had != NULL { return had }
+    let made = new_table(mut vm, HASH_SET, false)
+    for p in everyone(mut vm) { _ = try table_put(mut vm, made, p, NULL) }
+    vm.put_r(this, 3, made)
+    return made
 }
 
 // Keeps the message from those who aren't among `seen`.
