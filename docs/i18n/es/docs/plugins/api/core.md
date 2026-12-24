@@ -239,3 +239,22 @@ int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | `name` | `str` | El nombre de la parte, de 256 bytes como máximo. Una llamada puede nombrar 256 partes. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## guards_logins
+
+Indica que el plugin comprueba quién puede jugar, como uno que pide una contraseña a los jugadores, o que ya no lo hace. Cuando un plugin que lo indicó deja de funcionar, por sus fallos o porque lo indica él mismo, el registro y los operadores reciben el aviso de que no se comprueban los inicios de sesión, o de qué otro plugin sigue haciéndolo. Una versión nueva lo indica otra vez al cargarse.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 655 | 1.26 | global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_guards_logins(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t on);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `name` | `str` | Cómo lo llaman las líneas, para un plugin formado por varios, de 256 bytes como máximo. Vacío para el ID del plugin. |
+| `on` | `bool` | Si los comprueba. |
+
+Devuelve 0 si la operación se completa correctamente.

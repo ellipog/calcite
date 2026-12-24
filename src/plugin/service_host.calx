@@ -178,6 +178,8 @@ pub interface World {
 /// What the server says of itself to plugins that ask, as Bukkit's do (CAL-2839).
 pub struct ServerFacts {
     pub online_mode: bool = false
+    /// Whether players come from a proxy that checked their names and signs for it.
+    pub is_forwarded: bool = false
     pub max_players: i32 = 0
     pub level_name: String = ""
     /// Where the world's folder is, or none for a server that saves nothing.
@@ -677,6 +679,8 @@ pub struct Aside {
     events: List<(usize, List<EventField>)> = []
     // Its management RPC methods (CAL-2090).
     rpc: List<RpcMethod> = []
+    // What it said of checking who may play.
+    guards: List<(String, String)> = []
 }
 
 /// The services, behind `HostV1`.
@@ -700,6 +704,10 @@ pub struct ServiceHost {
     /// told of (D2927).
     pub in_vain: List<(String, List<String>)> = []
     told_in_vain: Set<String> = Set<String>()
+    /// The plugins that check who may play, each with its ID and what it's called, and those that don't any more,
+    /// which nobody was told of yet.
+    pub login_guards: List<(String, String)> = []
+    pub guards_gone: List<(String, String)> = []
     /// Commands plugins asked to run, run at the barrier.
     pub given_lines: List<GivenLine> = []
     pub broadcasts: List<Broadcast> = []
@@ -1234,6 +1242,8 @@ impl ServiceHost {
         }
         aside.looked = self.take_lookups(id)
         aside.rpc = self.rpc.of(id)
+        aside.guards = self.login_guards.filter(|g| g.0 == id).map(|g| g.copy())
+        self.login_guards.retain(|g| g.0 != id)
         // Its events stay found by their IDs, but the new version defines them again.
         for k in 0..self.events.len() {
             if self.events[k].owner == id and self.events[k].live {
@@ -1287,6 +1297,9 @@ impl ServiceHost {
             p.services = old
         }
         _ = self.take_lookups(id)
+        self.login_guards.retain(|g| g.0 != id)
+        self.login_guards.extend(aside.guards)
+        self.guards_gone.retain(|g| g.0 != id)
         for (owner, name, caller) in aside.looked {
             if let p = mut self.plugins.find(owner) {
                 for s in mut p.services {
@@ -1317,6 +1330,9 @@ impl ServiceHost {
             queue.drop_plugin(id)
         }
         self.virtuals.let_go(id.copy())
+        for g in aside.guards {
+            if not self.guards_gone.contains(g) { self.guards_gone.push(g.copy()) }
+        }
         _ = self.swapping.remove(id.copy())
         // An event the new version didn't define again stays, as the old one defined it.
         self.changed_events.retain(|c| c.0 != id)
@@ -1332,6 +1348,37 @@ impl ServiceHost {
             }
         }
         if let e = failed { self.logs.push((id.copy(), 4, e)) }
+    }
+
+    /// Plugin `token`'s says whether it, or its part `name`, checks who may play.
+    pub fn guard_logins(mut self, token: CtxToken, name: String, on: bool) -> i32 {
+        if name.len() > 256 or name.contains("\n") { return STATUS_BAD_ARGUMENT }
+        let id = self.plugin_of(token)
+        let guard = (id.copy(), if name.is_empty() { id.copy() } else { name.copy() })
+        let is_there = self.login_guards.contains(guard)
+        if on and not is_there {
+            if self.login_guards.count(|g| g.0 == id) >= 64 { return STATUS_BUDGET_EXCEEDED }
+            self.login_guards.push(guard)
+        } else if not on and is_there {
+            self.login_guards.retain(|g| g != guard)
+            self.guards_gone.push(guard)
+        }
+        return STATUS_OK
+    }
+
+    /// Takes the plugins that checked who may play and don't now, those not in `on` among them, with what those are
+    /// called that still do.
+    pub fn take_guards_gone(mut self, on: Set<String>) -> (List<String>, List<String>) {
+        var gone = List<(String, String)>()
+        for g in self.guards_gone {
+            if not self.login_guards.contains(g) { gone.push(g.copy()) }
+        }
+        self.guards_gone.clear()
+        for g in self.login_guards {
+            if not on.contains(g.0) { gone.push(g.copy()) }
+        }
+        self.login_guards.retain(|g| on.contains(g.0))
+        return (gone.map(|g| g.1.copy()), self.login_guards.map(|g| g.1.copy()))
     }
 
     // Plugin `id`'s events can't be found or fired: it's gone, or the version that defined them

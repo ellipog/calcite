@@ -4320,6 +4320,14 @@ int32_t calcite_v1_async_hash(uint64_t ctx, const uint8_t* request_ptr, size_t r
     return t->async_hash(t->host, ctx, request_ptr, request_len, callback, out);
 }
 
+int32_t calcite_v1_guards_logins(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t on) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 655u || (size_t)t->struct_size < offsetof(CalciteHostV1, guards_logins) + sizeof(t->guards_logins) || t->guards_logins == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->guards_logins(t->host, ctx, name_ptr, name_len, on);
+}
+
 int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out) {
     const CalciteHostV1* t = calcite_v1_table;
     if (t == NULL || t->fn_count <= 660u || (size_t)t->struct_size < offsetof(CalciteHostV1, command_turn) + sizeof(t->command_turn) || t->command_turn == NULL) {

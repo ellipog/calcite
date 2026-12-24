@@ -2658,7 +2658,8 @@ typedef struct CalciteHostV1 {
     int32_t (*permission_nodes)(void* host, uint64_t ctx, uint64_t seen, uint8_t* out_ptr, size_t out_cap);
     int32_t (*part_running)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
     int32_t (*async_hash)(void* host, uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
-    void* reserved_655[5];
+    int32_t (*guards_logins)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t on);
+    void* reserved_656[4];
     int32_t (*command_turn)(void* host, uint64_t ctx, int64_t number, uint32_t* out);
     int32_t (*command_check)(void* host, uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
     void* reserved_662[8];
@@ -5228,6 +5229,12 @@ CALCITE_V1_IMPORT("part_running") int32_t calcite_v1_part_running(uint64_t ctx, 
  * plugin's login `frame` calls (excluding `closed` and `accepted`) may start one. (ID 654)
  */
 CALCITE_V1_IMPORT("async_hash") int32_t calcite_v1_async_hash(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
+/* Says that the plugin checks who may play, as one does that asks players for a password, or that
+ * it doesn't any more. When a plugin that said so goes off, for its faults or by saying so itself,
+ * the log and the operators are told that logins aren't checked, or which other plugin still does.
+ * A new version says it again as it loads. (ID 655)
+ */
+CALCITE_V1_IMPORT("guards_logins") int32_t calcite_v1_guards_logins(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t on);
 /* While a command runs, has its queue call the plugin back once it comes to that, after what was
  * given before: a call for a command whose input has `turn`, the number, and an empty `command`.
  * So a plugin that runs a command of its own keeps to the game's order. False if no command runs,
