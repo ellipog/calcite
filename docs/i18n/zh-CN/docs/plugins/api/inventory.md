@@ -354,7 +354,7 @@ int32_t calcite_v1_menu_open(uint64_t ctx, uint64_t player, const uint8_t* menu_
 
 ## menu_close
 
-在调用返回时关闭玩家打开的菜单。
+在调用返回时关闭玩家打开的菜单。如果没有打开的菜单，则关闭屏幕上玩家自己的物品栏。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

@@ -65,7 +65,7 @@ En leverantör körs i kopior av pluginet, som inte vet något om det pluginet h
 
 `"terrain_wanted"` säger att chunkar väntar. Händelsen körs på serverns tråd och håller upp ticken, så gör några få och returnera: servern frågar igen direkt så länge fler väntar. `without` anger det vanilla låter bli att göra: 1 för bruset, 2 för ytan, 4 för grottor, 8 för features och det strukturer byggs av, och 16 för mobbarna en chunk kommer med.
 
-`chunk_load` kan inte vänta på en chunk som väntar på samma plugin och ger 0. Gör det som väntar och ladda den igen.
+`chunk_load` kan inte vänta på en chunk som väntar på samma plugin och ger 0. Gör det som väntar och ladda den igen. Att göra den räknas också som väntan, utan att det räknas mot pluginets budgetar, men en enda chunk får inte ta längre tid än ett anrop får. En tick väntar 15 sekunder sammanlagt. Före serverns första tick gäller inte den gränsen.
 
 Bara WASM-plugin kan göra detta, och nativa får `unsupported`. Varken `made` eller `without` sparas, så ange dem varje gång världen öppnas.
 

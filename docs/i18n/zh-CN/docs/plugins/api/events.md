@@ -32,6 +32,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `sample` | `list:str` | 是 | 客户端在指针悬停于玩家数量时显示的名称。发送前 100 个，每个最多 256 字节。 |
 | `hide_players` | `bool` | 是 | 是否省略人数和名称，使客户端显示 `???`。 |
 | `icon` | `str` | 是 | 代替服务器自身图标显示的图标：64×64 的 PNG，采用 base64。处理函数给出之前省略；空值表示不显示图标；不是 base64 或超过 64 KiB 时不作更改。 可选。 |
+| `contact` | `str` | 是 | 联系服务器管理者的方式，即 `server.properties` 中的 `status-contact-details`。没有则为空，超过 1 KiB 的不会改变任何内容。在 Calcite 1.23 中添加。 |
 
 ## pre_auth
 
@@ -699,6 +700,8 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
 | `tick` | `i64` | 否 | 游戏时间。 |
+| `took` | `i64` | 否 | 本刻到目前为止所用的时间，单位为纳秒。在 Calcite 1.23 中添加。 |
+| `left` | `i64` | 否 | 距离下一刻应开始的时间，单位为纳秒。已延迟时小于 0。在 Calcite 1.23 中添加。 |
 
 ## datapack_reload
 
@@ -838,6 +841,9 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `command` | `str` | 否 | 玩家输入的内容，不含开头的斜杠。 |
 | `suggestions` | `list:str` | 是 | 命令补全建议，每条都替换命令中的同一段。 |
+| `from` | `i32` | 是 | 该部分在 `command` 中的起始位置，以 UTF-16 单元计。会被限制在命令范围内。在 Calcite 1.23 中添加。 |
+| `length` | `i32` | 是 | 该部分的长度，以 UTF-16 单元计。在 Calcite 1.23 中添加。 |
+| `tooltips` | `list:nbt` | 是 | 客户端在指针悬停于某条建议时显示的内容：一个 compound 列表，每个包含作为 `text` 的建议和作为 `tooltip` 的文本组件。没有提示文字的建议不在其中。在 Calcite 1.23 中添加。 |
 
 ## virtual_interact
 
@@ -1689,7 +1695,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `commands` | `list:str` | 是 | 命令的名称，不含 `/`。 |
-| `trees` | `list:nbt` | 是 | 客户端为你的命令显示的参数，用来代替注册时的参数：一个最初为空的列表，可向其中添加包含 `commands`（命令的句柄）和 `nodes` 的复合标签。如果没有节点，客户端就不显示这些命令。服务器仍按注册时的方式读取命令。 |
+| `trees` | `list:nbt` | 是 | 客户端为你的命令显示的参数，用来代替注册时的参数：一个最初为空的列表，可向其中添加包含 `commands`（命令的句柄）和 `nodes` 的复合标签。如果没有节点，客户端就不显示这些命令。带有 `names` 的节点会显示为这些名称的命令，无论命令属于谁、是否存在。服务器仍按注册时的方式读取命令。 |
 
 ## client_options
 
@@ -3777,6 +3783,113 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `id` | `str` | 否 | 点击的 ID。 |
 | `payload` | `nbt` | 否 | 点击携带的数据，可以是任意类型的标签。对话框的输入以复合标签的形式传来。 可选。 |
+
+## whitelist_toggled
+
+白名单即将被开启或关闭，可能通过 `/whitelist`、管理服务器或插件。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 311 | 1.23 | global | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `on` | `bool` | 否 | 之后是否开启。 |
+
+## whitelist_change
+
+玩家即将被加入或移出白名单，可能通过 `/whitelist`、管理服务器或插件。取消则白名单保持不变。重新读取文件和清空整个列表时不会触发。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 312 | 1.23 | global | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `name` | `str` | 否 | 其名称，未知时为空。 |
+| `uuid` | `str` | 否 | 其 UUID，小写并带连字符。 |
+| `add` | `bool` | 否 | 加入时为 true，移出时为 false。 |
+
+## query
+
+某程序通过 GameSpy4 查询（用 `enable-query` 开启）请求服务器状态。修改字段会改变应答。每刻最多触发 16 次，超出的请求得到服务器自己的应答。完整状态与 Minecraft 一样保留 5 秒，期间直接重发而不再询问。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 313 | 1.23 | global | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `address` | `str` | 否 | 请求来自的地址。 |
+| `full` | `bool` | 否 | 是否请求完整状态。基本状态不含 `game_version`、`server_version`、`players` 和 `plugins`。 |
+| `motd` | `str` | 是 | 每日消息。 |
+| `game_version` | `str` | 是 | Minecraft 的版本。 |
+| `map` | `str` | 是 | 世界的名称。 |
+| `online` | `i32` | 是 | 玩家数量。 |
+| `max_players` | `i32` | 是 | 最多可容纳的玩家数。 |
+| `port` | `i32` | 是 | 服务器的端口。 |
+| `host` | `str` | 是 | 服务器的地址。 |
+| `server_version` | `str` | 是 | 服务端软件及其版本。`query-plugins` 关闭或没有插件时为空。 |
+| `players` | `list:str` | 是 | 玩家的名称。 |
+| `plugins` | `list:str` | 是 | 插件，每个为名称、一个空格和版本。 |
+
+## connection_configured
+
+客户端已完成配置，只剩接下来准备的玩家在世界中的位置。设置了 `hold` 的插件会让客户端停在这里，直到它调用 `connection_go_on`。如果有多个插件保持连接，则全部放行后才继续。被禁用或重新加载的插件会放行它保持的所有连接。服务器仍会发送保活包，并断开不应答的客户端。被保持的客户端不算在线，也不计入 `max-players`；该限制在登录时检查，并在玩家加入时再次检查。如果客户端被保持 5 分钟，日志会提示一次。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 314 | 1.23 | net | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 否 | 处于配置阶段的连接。 |
+| `player` | [`handle:player`](README.md#handles) | 否 | 正在登录的玩家。尚未在线。 |
+| `hold` | `bool` | 是 | 此插件是否保持连接。每个插件最初得到的都是 false。 |
+
+## configuration_click
+
+处于配置阶段的客户端点击了对话框按钮，其点击类型为 `custom`。在游戏阶段则为 `custom_click`。ID 和数据都由客户端自行发送，因此都不能证明玩家看到了什么。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 315 | 1.23 | net | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 否 | 处于配置阶段的连接。 |
+| `player` | [`handle:player`](README.md#handles) | 否 | 正在登录的玩家。尚未在线。 |
+| `id` | `str` | 否 | 点击的 ID。 |
+| `payload` | `nbt` | 否 | 点击携带的数据，可以是任意类型的标签。对话框的输入以复合标签的形式传来。 可选。 |
+
+## cookie_answer
+
+客户端应答了此插件用 `connection_act` 请求的 cookie。其他插件不会收到。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 316 | 1.23 | net | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 否 | 处于配置阶段或游戏阶段的连接。 |
+| `player` | [`handle:player`](README.md#handles) | 否 | 该连接的玩家。在配置阶段尚未在线。 |
+| `key` | `str` | 否 | cookie 的键。 |
+| `value` | `nbt` | 否 | cookie 的内容，一个字节数组。客户端没有该 cookie 时缺失。 可选。 |
+
+## code_of_conduct
+
+处于配置阶段的客户端即将收到行为准则，玩家必须接受才能加入。服务器没有行为准则时也会触发，以便处理函数提供一份。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 317 | 1.23 | net | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 否 | 处于配置阶段的连接。 |
+| `player` | [`handle:player`](README.md#handles) | 否 | 正在登录的玩家。尚未在线。 |
+| `text` | `str` | 是 | 文本，服务器有客户端语言的版本时使用该版本。服务器没有时缺失。空文本表示不作要求，超过 32767 个字符的不会改变任何内容。 可选。 |
 
 ## bundle_select
 

@@ -134,9 +134,17 @@ För att klona en mall, sätt `world-templates` i `calcite.properties` till en k
 
 ### Ögonblicksbilder, återställning och borttagning {#snapshots-rollback-and-deletion}
 
-`world_snapshot`, `world_rollback` och `world_delete` fungerar bara med `rescue-journal=false` i `calcite.properties`. Standardvärdet är `true`, och då misslyckas de med `unsupported`, som de gör för en värld i en plugins lagring. Världen måste vara en som servern har skapat, ny eller från en mall: en mapp som fanns där innan misslyckas med `conflict`. Detsamma gäller en bebodd eller upptagen värld, eller en där en annan av de här åtgärderna eller en urladdning väntar.
+`world_snapshot`, `world_rollback` och `world_delete` misslyckas med `unsupported` för en värld i en plugins lagring. Världen måste vara en som servern har skapat, ny eller från en mall: en mapp som fanns där innan misslyckas med `conflict`. Detsamma gäller en bebodd eller upptagen värld, eller en där en annan av de här åtgärderna eller en urladdning väntar.
 
 Vart och ett misslyckas med `pending` tills det är klart, så gör samma anrop igen i senare tickar. Efteråt går handtaget inte att använda längre. Öppna världen igen via namn med `world_create` för att få ett nytt.
+
+Vid `io_error` går inget förlorat. En värld som inte kunde sparas är fortfarande öppen. En värld vars filer inte kunde ändras är som den var, men stängd, så öppna den via namn för att fortsätta använda den. Orsaken står i serverloggen. Så länge servern inte kan skriva något den har sparat tidigare, till exempel när disken är full, ger de här anropen `io_error`, tills den kan det. Det gör de också så länge en [lagringsplugin](../../../../../docs/plugins/STORAGE.md) nekar en sparning, tills den tar emot den.
+
+De är säkra att använda med `rescue-journal=true`, som är standard. Innan en värld tas bort eller återställs rensas det journalen har om den, så en senare krasch kan inte få tillbaka världen eller lägga in nyare chunkar i den. En krasch innan världens filer har ändrats lämnar världen som den var när den stängdes. Om servern inte har kunnat ta bort en äldre journalfil misslyckas `world_delete` och `world_rollback` med `conflict` och lämnar världen öppen. Vid nästa fullständiga sparning försöker servern ta bort filen igen.
+
+För att göra det skriver servern om journalen utan den världen, utanför ticken. På maskinen där det mättes tog det upp till en kvarts sekund för en journal på 32 MiB, ungefär en sekund för 256 MiB, storleken då dess filer slås ihop som standard, och två till tre sekunder för 500 MiB, ungefär det mesta den innehåller. När processorn och disken är upptagna kan det ta flera gånger så lång tid. Tills det är klart får ticken vänta om en annan värld laddas ur eller om något av de här anropen görs för den. Om du ska rensa flera världar, vänta tills en är klar innan du börjar med nästa.
+
+En plugins egna [sparade poster](data-and-config.md) tas varken bort eller återställs med världen. Posterna för världen och dess chunkar behålls under världens namn, så en ny värld med samma namn får dem. Ta bort dem du inte vill ha innan du tar bort världen, eller när den nya är öppen.
 
 ### Lagring {#storage}
 
@@ -372,7 +380,8 @@ Sedan API 1.21. Varje anrops referens säger vad det tar, vad det ger och vad de
 | [`block_drops(world, pos, state, how)`](api/block.md#block_drops) | Vad ett block skulle släppa om det slogs sönder, utan att slå sönder det. |
 | [`block_act(world, pos, act)`](api/block.md#block_act) | Gör något med ett block så som spelet gör det, när steget som gjorde anropet är klart, i tur och ordning med blocken anropet sätter. |
 | [`block_update(world, pos, flags)`](api/block.md#block_update) | Gör det som att sätta ett block som redan står där skulle göra, utan att sätta det: säger till grannarna, klienterna eller båda. |
-| [`feature_look(world, pos, feature)`](api/world.md#feature_look) | Vad en feature, som ett träd, skulle sätta på en plats, utan att sätta det. |
+| [`feature_look(world, pos, feature, is_placed)`](api/world.md#feature_look) | Vad en feature, som ett träd, skulle sätta på en plats, utan att sätta det. |
+| [`structure_look(world, pos, structure, chunk_x, chunk_z)`](api/world.md#structure_look) | Vad en struktur gjord på en plats skulle sätta i en chunk, utan att sätta det. |
 | [`loot_look(world, roll)`](api/world.md#loot_look) | Vad en loot table ger, draget ur pluginens egen slump, utan att lägga det någonstans. |
 | [`template_read(name)`](api/world.md#template_read) | Läser en strukturmall så som filen har den: en från datapaketen eller från världens `generated`-mapp. |
 | [`template_look(world, template)`](api/world.md#template_look) | Vad en strukturmall skulle sätta på en plats, utan att sätta det. |

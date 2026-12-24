@@ -1,0 +1,511 @@
+// Menus a plugin runs itself, as the library InvUI does, against the stand-in host. The hooks here play what
+// such a plugin's class does.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ABSTRACT_CONTAINER_MENU, BUNDLE_BUILDER, CLIENTBOUND_CONTAINER_SET_CONTENT_PACKET, CLIENTBOUND_CONTAINER_SET_DATA_PACKET, CLIENTBOUND_CONTAINER_SET_SLOT_PACKET, CLIENTBOUND_PING_PACKET, CLIENTBOUND_SET_CURSOR_ITEM_PACKET, CRAFT_INVENTORY, EVENT_PRIORITY, INVENTORY_CLOSE_EVENT, INVENTORY_OPEN_EVENT, JAVA_PLUGIN, KNOWN_SLOT, MINECRAFT_BUNDLE_CONTENTS, MINECRAFT_EQUIPMENT_SLOT, MINECRAFT_ITEM_STACK, MINECRAFT_MODEL_DATA, OBJECT, PLAYER_QUIT_EVENT, SERVERBOUND_CONTAINER_BUTTON_CLICK_PACKET, SERVERBOUND_CONTAINER_CLICK_PACKET, SERVERBOUND_CONTAINER_CLOSE_PACKET, SERVERBOUND_PONG_PACKET, SERVERBOUND_SELECT_BUNDLE_ITEM_PACKET, SIMPLE_CONTAINER, SOME_PACKET}
+import jrt.component.{each}
+import jrt.enums_bukkit.{constant_name, known}
+import jrt.events
+import jrt.game.{add_to}
+import jrt.happenings.{Happening, Reply}
+import jrt.inventories
+import jrt.menu_events
+import jrt.menu_packets as packets
+import jrt.menus
+import jrt.minecraft_bundles as bundles
+import jrt.minecraft_handles as handles
+import jrt.minecraft_ids.{identifier}
+import jrt.minecraft_items as mc_items
+import jrt.minecraft_living as living
+import jrt.minecraft_menus as mc_menus
+import jrt.minecraft_packets.{PLAY, packet_from}
+import jrt.minecraft_patches as patches
+import jrt.minecraft_stacks as stacks
+import jrt.component_values.{get_list}
+import jrt.object.{box_bool, box_float, box_int, text_of}
+import jrt.outside.{Uuid}
+import jrt.own_menus
+import jrt.players.{player_ref}
+import jrt.plugins
+import jrt.remote_slots as known_slots
+import jrt.slots.{new_item, stack_of, stacks_in}
+import jrt.stack.{Stack}
+import jrt.vm.{Vm}
+import std.nbt.{Tag, parse_snbt}
+
+const PLUGIN_YML: str = ##"
+    name: Windows
+    version: '1.0'
+    main: a.Main
+    "##
+
+fn main() {
+    var failed: usize = 0
+    // One run tells of all that's wrong in any of them.
+    let parts: List<(str, fn(mut List<String>))> = [
+        ("open_and_carried", open_and_carried),
+        ("closed_by_its_plugin", closed_by_its_plugin),
+        ("closed_by_its_player", closed_by_its_player),
+        ("closed_as_they_leave", closed_as_they_leave),
+        ("closed_by_another_world", closed_by_another_world),
+        ("under_one_of_the_servers", under_one_of_the_servers),
+        ("what_it_sends", what_it_sends),
+        ("what_a_client_says", what_a_client_says),
+        ("what_a_client_shows", what_a_client_shows),
+        ("bundles_as_values", bundles_as_values),
+        ("other_values", other_values),
+        ("worn_things", worn_things),
+    ]
+    for (name, part) in parts {
+        var faults: List<String> = []
+        part(mut faults)
+        for f in faults {
+            println("{name}: {f}")
+        }
+        failed += faults.len()
+    }
+    assert(failed == 0, "{failed} things are wrong")
+    println("own_menus: all passed")
+}
+
+fn want(faults: mut List<String>, is_right: bool, otherwise: String) {
+    if not is_right {
+        faults.push(otherwise.copy())
+    }
+}
+
+fn same(faults: mut List<String>, got: List<String>, all: List<str>, about: str) {
+    if got != all.map(|w| String(w)) {
+        faults.push("{about}: {got}")
+    }
+}
+
+fn server() -> (Vm, Ref) {
+    var vm = start()
+    vm.resources.insert("plugin.yml", String(PLUGIN_YML).to_bytes())
+    vm.host.add_world("minecraft:overworld", -64, 384)
+    let who = vm.host.add_player("Ann", 1.5, 64.0, -2.5)
+    for name in ["air", "stone", "dirt", "bundle", "white_candle", "green_candle", "beehive", "ender_pearl"] {
+        vm.host.bags.entries.insert("item minecraft:{name}", Tag.Compound(LinkedMap()))
+    }
+    let made = vm.new_object(JAVA_PLUGIN)
+    plugins.init(mut vm, made)!
+    plugins.load(mut vm, made)
+    assert(plugins.enable(mut vm, made), "the plugin is enabled")
+    vm.host.done.clear()
+    vm.host.bags.done.clear()
+    let ann = player_ref(mut vm, who)
+    vm.hooks.menu_view = its_view
+    vm.hooks.carried = own_menus.carried
+    vm.hooks.set_carried = own_menus.set_carried
+    vm.hooks.menu_removed = let_go
+    return (vm, ann)
+}
+
+// A plugin's class makes its own view. This one has Bukkit's for its player's own things.
+fn its_view(vm: mut Vm, menu: Ref) -> Ref ! Thrown {
+    let had = vm.peek_r(menu, 1)
+    if had != NULL {
+        return had
+    }
+    let player = vm.peek_r(menu, 0)
+    let info = vm.host.bags.menu(who_is(vm))!
+    return menus.view_now(mut vm, player, info)
+}
+
+fn let_go(vm: mut Vm, menu: Ref, player: Ref) ! Thrown {
+    vm.host.bags.done.push("removed")
+    try own_menus.removed(mut vm, menu, player)
+}
+
+fn who_is(vm: Vm) -> Uuid {
+    return vm.host.player_with(1) ?? Uuid { most: 0, least: 0 }
+}
+
+// What the plugin did, on the server and by its listeners, in order.
+fn done(vm: mut Vm) -> List<String> {
+    let all = vm.host.bags.done.copy()
+    vm.host.bags.done.clear()
+    return all.map(|line| line.replace(who_is(vm).text(), "Ann"))
+}
+
+// The packets sent since: each one's number and its bytes.
+fn sent(vm: mut Vm) -> List<String> {
+    let all = vm.host.packets.sent.map(|p| "{p.1} {p.2}")
+    vm.host.packets.sent.clear()
+    return all
+}
+
+/// The plugin's menu, open for them with the number 7.
+fn window(vm: mut Vm, ann: Ref) -> Ref {
+    let menu = vm.new_object(ABSTRACT_CONTAINER_MENU)
+    own_menus.new_menu(mut vm, menu, NULL, 7)
+    let handle = handles.get_handle(mut vm, ann)!
+    mc_menus.set_container_menu(mut vm, handle, menu)!
+    return menu
+}
+
+fn now_open(vm: mut Vm, ann: Ref) -> Ref {
+    let handle = handles.get_handle(mut vm, ann)!
+    return mc_menus.container_menu(mut vm, handle)!
+}
+
+fn stack(vm: mut Vm, id: str, count: i32) -> Ref {
+    return mc_items.around(mut vm, Stack.new("minecraft:{id}", count))
+}
+
+fn listen(vm: mut Vm, class: i32) {
+    vm.hooks.execute_event = heard
+    let kind = vm.class_object(class)
+    let listener = vm.new_object(OBJECT)
+    let executor = vm.new_object(OBJECT)
+    let priority = known(mut vm, EVENT_PRIORITY, "NORMAL")
+    let name = vm.new_text("Windows")
+    let plugin = plugins.plugin_named(mut vm, NULL, name)!
+    events.register_event(mut vm, NULL, kind, listener, priority, executor, plugin)!
+}
+
+fn heard(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let class = vm.class_name(try vm.class_of(event))
+    let why = if vm.is_a(event, INVENTORY_CLOSE_EVENT) { " {try constant_name(vm, vm.peek_r(event, 2))}" } else { "" }
+    vm.host.bags.done.push("{class[class.find_last(".")! + 1..]}{why}")
+}
+
+fn open_and_carried(faults: mut List<String>) {
+    let (made_vm, ann) = server()
+    var vm = made_vm
+    let handle = handles.get_handle(mut vm, ann)!
+    let theirs = now_open(mut vm, ann)
+    want(mut faults, theirs == mc_menus.inventory_menu(mut vm, handle)!, "they have their own open")
+    let menu = window(mut vm, ann)
+    want(mut faults, now_open(mut vm, ann) == menu, "the plugin's isn't the one they have")
+    want(mut faults, now_open(mut vm, ann) == menu, "it's another one the next time")
+    want(mut faults, mc_menus.container_id(vm, menu)! == 7, "its number")
+    let view = menus.get_open_inventory(mut vm, ann)!
+    want(mut faults, view == its_view(mut vm, menu)!, "the view is another one")
+    same(mut faults, done(mut vm), [], "it opened and the server did")
+    // What they carry is the menu's. The server has nothing on their cursor.
+    let item = new_item(mut vm, Stack.new("minecraft:stone", 3))
+    menus.set_cursor_of(mut vm, ann, item)!
+    want(mut faults, vm.host.bags.cursor(who_is(vm)) == none, "the server has it on the cursor")
+    let there = menus.cursor_of(mut vm, ann)!
+    want(mut faults, stack_of(vm, there)!.count == 3, "they carry {stack_of(vm, there)!.count}")
+    let carried = own_menus.carried(mut vm, menu)!
+    want(mut faults, mc_items.item_in(vm, carried)!.id == "minecraft:stone", "the menu has another item")
+    // Nor does the server's own menu have it.
+    want(mut faults, mc_items.item_in(vm, own_menus.carried(mut vm, theirs)!)!.is_empty(), "their own menu has it too")
+}
+
+fn closed_by_its_plugin(faults: mut List<String>) {
+    let (made_vm, ann) = server()
+    var vm = made_vm
+    listen(mut vm, INVENTORY_CLOSE_EVENT)
+    let menu = window(mut vm, ann)
+    let item = stack(mut vm, "stone", 3)
+    own_menus.set_carried(mut vm, menu, item)!
+    menus.close_inventory(mut vm, ann)!
+    // What they carried is theirs again, and the client is sent all that they have.
+    same(mut faults, done(mut vm), ["InventoryCloseEvent PLUGIN", "removed", #"player Ann 0 {count:3,id:"minecraft:stone"}"#, "resend Ann"], "closing it")
+    same(mut faults, sent(mut vm), ["18 [7]"], "what it sent")
+    want(mut faults, now_open(mut vm, ann) != menu, "it's still open")
+    menus.close_inventory(mut vm, ann)!
+    // With none open it's what they always have, which only their client knows is on their screen.
+    same(mut faults, done(mut vm), ["InventoryCloseEvent PLUGIN", "close Ann"], "closing nothing")
+    same(mut faults, sent(mut vm), [], "sent for nothing")
+}
+
+/// Their client closed it, which the plugin takes out of the pipeline. It says itself that they have their own again.
+fn closed_by_its_player(faults: mut List<String>) {
+    let (made_vm, ann) = server()
+    var vm = made_vm
+    listen(mut vm, INVENTORY_CLOSE_EVENT)
+    let menu = window(mut vm, ann)
+    let handle = handles.get_handle(mut vm, ann)!
+    let theirs = mc_menus.inventory_menu(mut vm, handle)!
+    mc_menus.set_container_menu(mut vm, handle, theirs)!
+    same(mut faults, done(mut vm), ["resend Ann"], "setting their own")
+    same(mut faults, sent(mut vm), [], "what was sent")
+    want(mut faults, now_open(mut vm, ann) == theirs and menu != theirs, "it's still open")
+}
+
+fn closed_as_they_leave(faults: mut List<String>) {
+    let (made_vm, ann) = server()
+    var vm = made_vm
+    listen(mut vm, INVENTORY_CLOSE_EVENT)
+    listen(mut vm, PLAYER_QUIT_EVENT)
+    _ = window(mut vm, ann)
+    let who = who_is(vm)
+    _ = plugins.player_quit(mut vm, who, none, "DISCONNECTED")
+    same(mut faults, done(mut vm), ["InventoryCloseEvent CANT_USE", "removed", "resend Ann", "PlayerQuitEvent"], "leaving")
+    same(mut faults, sent(mut vm), [], "sent to one who leaves")
+}
+
+fn closed_by_another_world(faults: mut List<String>) {
+    let (made_vm, ann) = server()
+    var vm = made_vm
+    listen(mut vm, INVENTORY_CLOSE_EVENT)
+    _ = window(mut vm, ann)
+    let Compound(fields) = parse_snbt("\{player:1L\}")! else return
+    own_menus.left_world(mut vm, Happening { fields })
+    same(mut faults, done(mut vm), ["InventoryCloseEvent UNLOADED", "removed", "resend Ann"], "another world")
+}
+
+/// One of the server's opens over it.
+fn under_one_of_the_servers(faults: mut List<String>) {
+    let (made_vm, ann) = server()
+    var vm = made_vm
+    listen(mut vm, INVENTORY_CLOSE_EVENT)
+    listen(mut vm, INVENTORY_OPEN_EVENT)
+    let menu = window(mut vm, ann)
+    let Compound(fields) = parse_snbt("\{player:1L,info:\{number:4L,menu:\"minecraft:generic_9x3\",size:27\}\}")! else return
+    let e = Happening { fields }
+    var reply = Reply()
+    menu_events.opened(mut vm, e, mut reply)
+    own_menus.opened_another(mut vm, e)
+    same(mut faults, done(mut vm), ["InventoryCloseEvent OPEN_NEW", "removed", "resend Ann", "InventoryOpenEvent"], "another opens")
+    same(mut faults, sent(mut vm), [], "sent as another opens")
+    want(mut faults, now_open(mut vm, ann) != menu, "it's still open")
+    // The plugin's own call that opens one of the server's does the same.
+    _ = window(mut vm, ann)
+    let chest = inventories.create(mut vm, NULL, 27)!
+    _ = menus.open_inventory(mut vm, ann, chest)!
+    let all = done(mut vm)
+    want(mut faults, all.len() > 3 and all[0] == "InventoryCloseEvent OPEN_NEW" and all.contains("InventoryOpenEvent"), "over it: {all}")
+}
+
+fn what_it_sends(faults: mut List<String>) {
+    let (made_vm, ann) = server()
+    var vm = made_vm
+    let handle = handles.get_handle(mut vm, ann)!
+    let connection = handles.connection(mut vm, handle)!
+    let none_there = stacks.empty_stack(mut vm)
+    let two = vm.new_list([none_there, none_there])
+    let content = vm.new_object(CLIENTBOUND_CONTAINER_SET_CONTENT_PACKET)
+    packets.new_content(mut vm, content, 7, 300, two, none_there)!
+    let slot = vm.new_object(CLIENTBOUND_CONTAINER_SET_SLOT_PACKET)
+    packets.new_slot(mut vm, slot, 7, 301, 260, none_there)!
+    let data = vm.new_object(CLIENTBOUND_CONTAINER_SET_DATA_PACKET)
+    packets.new_data(mut vm, data, 7, 1, -2)
+    let cursor = vm.new_object(CLIENTBOUND_SET_CURSOR_ITEM_PACKET)
+    packets.new_cursor(mut vm, cursor, none_there)!
+    let ping = vm.new_object(CLIENTBOUND_PING_PACKET)
+    packets.new_ping(mut vm, ping, 0x01020304)
+    for packet in [content, slot, data, cursor, ping] {
+        handles.send(mut vm, connection, packet)!
+    }
+    let all: List<str> = ["19 [7, 172, 2, 2, 0, 0, 0]", "21 [7, 173, 2, 1, 4, 0]", "20 [7, 0, 1, 255, 254]", "99 [0]", "63 [1, 2, 3, 4]"]
+    same(mut faults, sent(mut vm), all, "what went out")
+}
+
+fn noted_map(vm: mut Vm) -> Ref ! Thrown {
+    return vm.new_list([])
+}
+
+fn note_entry(vm: mut Vm, _map: Ref, key: i32, value: Ref) -> Ref ! Thrown {
+    let id = try vm.text(vm.peek_r(value, packets.ITEM))
+    vm.host.bags.done.push("{key} {id} {vm.peek_i(value, packets.COUNT)} {vm.peek_i(value, packets.CHANGED)}")
+    return NULL
+}
+
+fn what_a_client_says(faults: mut List<String>) {
+    let (made_vm, _) = server()
+    var vm = made_vm
+    vm.hooks.new_int_map = noted_map
+    vm.hooks.int_map_put = note_entry
+    // Shift and a click on slot 258 with the left button. Two slots changed: 258 is empty now, and 5 has 3 of the
+    // second item there is, with a component more and one less than it had.
+    let bytes: List<u8> = [7, 0xAC, 2, 1, 2, 0xFF, 1, 2, 1, 2, 0, 0, 5, 1, 1, 3, 1, 9, 1, 2, 3, 4, 1, 6, 0]
+    let click = packet_from(mut vm, true, PLAY, 18, bytes)
+    want(mut faults, vm.class_at(click) == SERVERBOUND_CONTAINER_CLICK_PACKET, "a click has another class")
+    want(mut faults, packets.number(vm, "0", click)! == 7 and packets.number(vm, "1", click)! == 300, "its numbers")
+    want(mut faults, packets.clicked_slot(vm, click)! == 258, "its slot: {packets.clicked_slot(vm, click)!}")
+    want(mut faults, packets.clicked_button(vm, click)! == -1, "its button: {packets.clicked_button(vm, click)!}")
+    let how = packets.click_input(mut vm, click)!
+    want(mut faults, constant_name(vm, how)! == "QUICK_MOVE", "its input: {constant_name(vm, how)!}")
+    _ = packets.changed_slots(mut vm, click)!
+    same(mut faults, done(mut vm), ["258  0 0", "5 minecraft:stone 3 1"], "the slots it changed")
+    // One that ends too early has what's there.
+    let short = packet_from(mut vm, true, PLAY, 18, [7, 1, 0, 2, 0, 0, 120, 0, 1])
+    _ = packets.changed_slots(mut vm, short)!
+    let button = packet_from(mut vm, true, PLAY, 17, [7, 3])
+    want(mut faults, vm.class_at(button) == SERVERBOUND_CONTAINER_BUTTON_CLICK_PACKET and packets.number(vm, "1", button)! == 3, "a button")
+    let gone = packet_from(mut vm, true, PLAY, 19, [7])
+    want(mut faults, vm.class_at(gone) == SERVERBOUND_CONTAINER_CLOSE_PACKET and packets.number(vm, "0", gone)! == 7, "a menu closed")
+    let picked = packet_from(mut vm, true, PLAY, 3, [40, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F])
+    want(mut faults, vm.class_at(picked) == SERVERBOUND_SELECT_BUNDLE_ITEM_PACKET and packets.number(vm, "1", picked)! == -1, "nothing picked in a bundle")
+    let pong = packet_from(mut vm, true, PLAY, 45, [0xFF, 0xFF, 0xFF, 0xFE])
+    want(mut faults, vm.class_at(pong) == SERVERBOUND_PONG_PACKET and packets.pong_id(vm, pong)! == -2, "a pong: {packets.pong_id(vm, pong)!}")
+    // Those of other states and those nothing is written of are as before.
+    want(mut faults, vm.class_at(packet_from(mut vm, true, 2, 18, [])) == SOME_PACKET, "one of the login has a class")
+    want(mut faults, vm.class_at(packet_from(mut vm, true, PLAY, 60, [])) == SOME_PACKET, "one more has a class")
+}
+
+fn said(vm: mut Vm, bytes: List<u8>) -> Ref {
+    vm.hooks.new_int_map = noted_map
+    vm.hooks.int_map_put = keep_value
+    // A click that changed slot 1 to this.
+    var all: List<u8> = [7, 0, 0, 1, 0, 0, 1, 0, 1]
+    all.extend(bytes)
+    all.push(0)
+    let click = packet_from(mut vm, true, PLAY, 18, all)
+    let slots = packets.changed_slots(mut vm, click)!
+    return each(mut vm, slots)![0]
+}
+
+fn keep_value(vm: mut Vm, map: Ref, _key: i32, value: Ref) -> Ref ! Thrown {
+    add_to(mut vm, map, value)
+    return NULL
+}
+
+fn what_a_client_shows(faults: mut List<String>) {
+    let (made_vm, ann) = server()
+    var vm = made_vm
+    let slot = vm.new_object(KNOWN_SLOT)
+    known_slots.new_slot(vm, slot, NULL)!
+    let three = stack(mut vm, "stone", 3)
+    want(mut faults, not known_slots.shows(mut vm, slot, three)!, "a new one shows something")
+    known_slots.force(mut vm, slot, three)!
+    want(mut faults, known_slots.shows(mut vm, slot, three)!, "it was sent these")
+    // It keeps what was sent, not the stack itself.
+    stacks.set_count(mut vm, three, 4)!
+    want(mut faults, not known_slots.shows(mut vm, slot, three)!, "there's one more now")
+    // What the client says itself.
+    let words = said(mut vm, [1, 1, 4, 0, 0])
+    known_slots.receive(mut vm, slot, words)!
+    want(mut faults, known_slots.shows(mut vm, slot, three)!, "it says it has these")
+    want(mut faults, known_slots.shows(mut vm, slot, three)!, "and still does")
+    let changed = said(mut vm, [1, 1, 4, 1, 9, 1, 2, 3, 4, 0])
+    known_slots.receive(mut vm, slot, changed)!
+    want(mut faults, not known_slots.shows(mut vm, slot, three)!, "one with components it can't tell of")
+    let nothing = packets.nothing(mut vm)
+    known_slots.receive(mut vm, slot, nothing)!
+    want(mut faults, not known_slots.shows(mut vm, slot, three)!, "it says it has none")
+    let empty = stacks.empty_stack(mut vm)
+    want(mut faults, known_slots.shows(mut vm, slot, empty)!, "none is none")
+    // What the menu of their own inventory has.
+    let handle = handles.get_handle(mut vm, ann)!
+    let theirs = mc_menus.inventory_menu(mut vm, handle)!
+    let all = known_slots.own_slots(mut vm, theirs)!
+    let each_slot = each(mut vm, all)!
+    want(mut faults, each_slot.len() == 46 and known_slots.own_slots(mut vm, theirs)! == all, "{each_slot.len()} slots")
+    known_slots.copy_from(mut vm, each_slot[45], slot)!
+    want(mut faults, known_slots.shows(mut vm, each_slot[45], empty)!, "one copied from another")
+    want(mut faults, known_slots.next_state(mut vm, theirs)! == 1 and known_slots.next_state(mut vm, theirs)! == 2, "the next numbers")
+}
+
+fn shown(vm: mut Vm, contents: Ref) -> String {
+    let all = bundles.contents(mut vm, contents)!
+    var out: List<String> = []
+    for one in each(mut vm, all)! {
+        let made = bundles.create(mut vm, one)!
+        let its = mc_items.item_in(vm, made)!
+        out.push("{its.id.trim_prefix("minecraft:")}*{its.count}")
+    }
+    return "{out.join(" ")} {bundles.picked(vm, contents)!}"
+}
+
+fn bundles_as_values(faults: mut List<String>) {
+    let (made_vm, _) = server()
+    var vm = made_vm
+    vm.host.bags.defaults.insert("minecraft:bundle bundle_contents", Tag.List([]))
+    let which = mc_items.component_constant(mut vm, "BUNDLE_CONTENTS")!
+    let bundle = stack(mut vm, "bundle", 1)
+    let had = mc_items.get_component(mut vm, bundle, which)!
+    want(mut faults, vm.class_at(had) == MINECRAFT_BUNDLE_CONTENTS and bundles.is_empty(vm, had)! and bundles.size(vm, had)! == 0, "a new bundle has something")
+    let stone = stack(mut vm, "stone", 40)
+    want(mut faults, bundles.most_to_add(mut vm, had, stone)! == 64, "room for {bundles.most_to_add(mut vm, had, stone)!}")
+    let builder = vm.new_object(BUNDLE_BUILDER)
+    bundles.new_builder(mut vm, builder, had)!
+    want(mut faults, bundles.insert(mut vm, builder, stone)! == 40 and mc_items.item_in(vm, stone)!.is_empty(), "40 stones go in")
+    let pearls = stack(mut vm, "ender_pearl", 5)
+    want(mut faults, bundles.insert(mut vm, builder, pearls)! == 5, "5 pearls are 20 of 64")
+    let more = stack(mut vm, "stone", 40)
+    want(mut faults, bundles.insert(mut vm, builder, more)! == 4 and mc_items.item_in(vm, more)!.count == 36, "4 more stones")
+    let last = stack(mut vm, "dirt", 1)
+    want(mut faults, bundles.insert(mut vm, builder, last)! == 0, "it's full")
+    bundles.pick(mut vm, builder, 1)!
+    let made = bundles.build(mut vm, builder)!
+    want(mut faults, shown(mut vm, made) == "stone*44 ender_pearl*5 1", "it has {shown(mut vm, made)}")
+    bundles.pick(mut vm, builder, 1)!
+    let unpicked = bundles.build(mut vm, builder)!
+    want(mut faults, bundles.picked(vm, unpicked)! == -1, "picked twice")
+    bundles.pick(mut vm, builder, 2)!
+    want(mut faults, bundles.picked(vm, bundles.build(mut vm, builder)!)! == -1, "picked one that isn't there")
+    // It's the item's, and one made of what another has.
+    _ = mc_items.set_component(mut vm, bundle, which, made)!
+    let again = mc_items.get_component(mut vm, bundle, which)!
+    want(mut faults, shown(mut vm, again) == "stone*44 ender_pearl*5 -1", "the item has {shown(mut vm, again)}")
+    let held = bundles.contents(mut vm, again)!
+    let theirs = each(mut vm, held)!
+    let one = vm.new_list([theirs[1]])
+    let fresh = vm.new_object(MINECRAFT_BUNDLE_CONTENTS)
+    bundles.new_contents(mut vm, fresh, one)!
+    want(mut faults, shown(mut vm, fresh) == "ender_pearl*5 -1", "a new one has {shown(mut vm, fresh)}")
+    // A full bundle takes all there is and a sixteenth, and one with 5 pearls 20 and 4 of 64.
+    want(mut faults, bundles.most_to_add(mut vm, fresh, bundle)! == 0, "a full bundle fits")
+    let small = stack(mut vm, "bundle", 1)
+    _ = mc_items.set_component(mut vm, small, which, fresh)!
+    want(mut faults, bundles.most_to_add(mut vm, had, small)! == 2, "{bundles.most_to_add(mut vm, had, small)!} small ones fit")
+}
+
+fn other_values(faults: mut List<String>) {
+    let (made_vm, _) = server()
+    var vm = made_vm
+    // InvUI marks slots it has to send with an item no player has: a green candle with a model of its own.
+    let candles = stacks.coloured_items(mut vm, "DYED_CANDLE")!
+    let green = stacks.of_colour(mut vm, "green", candles)!
+    let its_name = stacks.item_text(mut vm, green)!
+    want(mut faults, vm.text(its_name)! == "minecraft:green_candle", "a green candle")
+    if let ok(_) = stacks.coloured_items(mut vm, "DYED_THING") {
+        faults.push("coloured things that aren't there")
+    }
+    let builder = patches.new_builder(mut vm)
+    let model = mc_items.component_constant(mut vm, "ITEM_MODEL")!
+    let id = identifier(mut vm, "invui:dirty_marker")
+    want(mut faults, patches.build_with(mut vm, builder, model, id)! == builder, "it gives itself")
+    let patch = patches.built(mut vm, builder)!
+    let marked = stack(mut vm, "green_candle", 51)
+    patches.apply_patch(mut vm, marked, patch)!
+    let its = mc_items.item_in(vm, marked)!
+    want(mut faults, its.part("item_model") == some(Tag.String("invui:dirty_marker")) and its.count == 51, "the marked item: {its.parts}")
+    let read = mc_items.get_component(mut vm, marked, model)!
+    want(mut faults, text_of(mut vm, read)! == "invui:dirty_marker", "its model reads as {text_of(mut vm, read)!}")
+    let bare = patches.new_builder(mut vm)
+    want(mut faults, patches.built(mut vm, bare)! == patches.no_patch(mut vm), "an empty one")
+    // What a resource pack picks a model by.
+    let which = mc_items.component_constant(mut vm, "CUSTOM_MODEL_DATA")!
+    let half = box_float(mut vm, 0.5)
+    let yes = box_bool(mut vm, true)
+    let word = vm.new_text("a")
+    let red = box_int(mut vm, 0xFF0000)
+    let (floats, flags, strings, colors) = (vm.new_list([half]), vm.new_list([yes]), vm.new_list([word]), vm.new_list([red]))
+    let data = vm.new_object(MINECRAFT_MODEL_DATA)
+    bundles.new_model_data(mut vm, data, floats, flags, strings, colors)!
+    _ = mc_items.set_component(mut vm, marked, which, data)!
+    let back = mc_items.get_component(mut vm, marked, which)!
+    var words: List<String> = []
+    for spec in ["floats float", "flags bool", "strings text", "colors int"] {
+        let list = get_list(mut vm, spec, back)!
+        words.push(text_of(mut vm, list)!)
+    }
+    same(mut faults, words, ["[0.5]", "[true]", "[a]", "[16711680]"], "its numbers")
+}
+
+fn worn_things(faults: mut List<String>) {
+    let (made_vm, ann) = server()
+    var vm = made_vm
+    let handle = handles.get_handle(mut vm, ann)!
+    let head = known(mut vm, MINECRAFT_EQUIPMENT_SLOT, "HEAD")
+    let hat = stack(mut vm, "stone", 1)
+    living.set_slot(mut vm, handle, head, hat)!
+    let items = mc_menus.items_of(mut vm, handle)!
+    let worn = living.equipment_of(mut vm, items)!
+    let there = living.worn_in(mut vm, worn, head)!
+    want(mut faults, vm.class_at(there) == MINECRAFT_ITEM_STACK and mc_items.item_in(vm, there)!.id == "minecraft:stone", "their hat")
+    // An inventory over a container of a plugin's, which its view shows to other plugins.
+    let container = vm.new_object(SIMPLE_CONTAINER)
+    own_menus.new_container(mut vm, container, 9)
+    let inventory = vm.new_object(CRAFT_INVENTORY)
+    own_menus.new_inventory(mut vm, inventory, container)!
+    want(mut faults, stacks_in(mut vm, inventory).len() == 9 and inventories.get_size(vm, inventory)! == 9, "it has {stacks_in(mut vm, inventory).len()} slots")
+}

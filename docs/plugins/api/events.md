@@ -32,6 +32,7 @@ A client pinged the server list. Changing the fields changes the reply, and sinc
 | `sample` | `list:str` | yes | The names a client lists under the pointer on the player count. The first 100 are sent, of up to 256 bytes each. |
 | `hide_players` | `bool` | yes | Whether to leave out the counts and the names, so clients show `???`. |
 | `icon` | `str` | yes | An icon to show in place of the server's own, a 64 by 64 PNG in base64. It's left out until a handler gives one, an empty one shows none, and one that isn't base64 or is over 64 KiB changes nothing. Optional. |
+| `contact` | `str` | yes | How to reach whoever runs the server, `status-contact-details` in `server.properties`. Empty for none, and one over 1 KiB changes nothing. Added in Calcite 1.23. |
 
 ## pre_auth
 
@@ -699,6 +700,8 @@ A tick's world phase has finished, in each region and the global phase.
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
 | `tick` | `i64` | no | The game time. |
+| `took` | `i64` | no | How long the tick has taken so far, in nanoseconds. Added in Calcite 1.23. |
+| `left` | `i64` | no | How long until the next tick is due, in nanoseconds, below 0 if it's late. Added in Calcite 1.23. |
 
 ## datapack_reload
 
@@ -838,6 +841,9 @@ A player asked for a command's suggestions. The host sends the first 1000 left a
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `command` | `str` | no | What they typed, without the slash. |
 | `suggestions` | `list:str` | yes | The suggestions, each replacing the same range of the command. |
+| `from` | `i32` | yes | Where that range begins in `command`, in UTF-16 units. It's kept within the command. Added in Calcite 1.23. |
+| `length` | `i32` | yes | How long that range is, in UTF-16 units. Added in Calcite 1.23. |
+| `tooltips` | `list:nbt` | yes | What the client shows about a suggestion under the pointer: a list of compounds, each with a suggestion as `text` and a text component as `tooltip`. Suggestions without one aren't in it. Added in Calcite 1.23. |
 
 ## virtual_interact
 
@@ -1689,7 +1695,7 @@ A player's client is about to be sent the commands it shows and completes. A nam
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `commands` | `list:str` | yes | The commands' names, without the `/`. |
-| `trees` | `list:nbt` | yes | The arguments the client shows of your commands in place of those they were registered with: a list, empty at first, to add compounds of `commands`, their handles, and `nodes` to. With no nodes, the client is shown none of them. The server still reads a command as it was registered. |
+| `trees` | `list:nbt` | yes | The arguments the client shows of your commands in place of those they were registered with: a list, empty at first, to add compounds of `commands`, their handles, and `nodes` to. With no nodes, the client is shown none of them. A node with `names` is shown as the commands of those names, whoever's they are and whether they're there or not. The server still reads a command as it was registered. |
 
 ## client_options
 
@@ -3777,6 +3783,113 @@ A client in play clicked a text or a dialog's button whose click is of the type 
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `id` | `str` | no | The click's ID. |
 | `payload` | `nbt` | no | What the click carries, a tag of any type. A dialog's inputs come as a compound. Optional. |
+
+## whitelist_toggled
+
+The whitelist is about to be turned on or off, with `/whitelist`, by the management server or by a plugin.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 311 | 1.23 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `on` | `bool` | no | Whether it's on afterwards. |
+
+## whitelist_change
+
+A player is about to be put on the whitelist or taken off it, with `/whitelist`, by the management server or by a plugin. Cancelling leaves the whitelist as it is. Reading the file again and clearing the whole list don't fire it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 312 | 1.23 | global | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `name` | `str` | no | Their name, empty if it isn't known. |
+| `uuid` | `str` | no | Their UUID, in lowercase with hyphens. |
+| `add` | `bool` | no | True if they're put on it, false if they're taken off. |
+
+## query
+
+A program asked for the server's status over the GameSpy4 query, which `enable-query` turns on. Changing the fields changes the answer. A tick fires at most 16, and a request past that gets the server's own answer. The full status is kept for 5 seconds, as Minecraft keeps it, and is sent again without asking.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 313 | 1.23 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `address` | `str` | no | The address it came from. |
+| `full` | `bool` | no | Whether it asked for the full status. The basic one leaves out `game_version`, `server_version`, `players` and `plugins`. |
+| `motd` | `str` | yes | The message of the day. |
+| `game_version` | `str` | yes | The version of Minecraft. |
+| `map` | `str` | yes | The world's name. |
+| `online` | `i32` | yes | The player count. |
+| `max_players` | `i32` | yes | The most players there's room for. |
+| `port` | `i32` | yes | The server's port. |
+| `host` | `str` | yes | The server's address. |
+| `server_version` | `str` | yes | The server software and its version. Empty if `query-plugins` is off or there are no plugins. |
+| `players` | `list:str` | yes | The players' names. |
+| `plugins` | `list:str` | yes | The plugins, each as its name, a space and its version. |
+
+## connection_configured
+
+A client is done with configuration, but for its player's place in the world, which is prepared next. A plugin that sets `hold` keeps the client here until it calls `connection_go_on`. If several plugins hold it, it goes on when all of them have let go. A plugin that's disabled or reloaded lets go of every connection it held. The server still sends keep-alives and drops a client that doesn't answer. A held client isn't online and doesn't count against `max-players`, which is checked at login and again as the player joins. The log says so once if a client is held for 5 minutes.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 314 | 1.23 | net | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | no | The connection, in configuration. |
+| `player` | [`handle:player`](README.md#handles) | no | The player logging in. They aren't online yet. |
+| `hold` | `bool` | yes | Whether this plugin holds the connection. Each plugin gets false to begin with. |
+
+## configuration_click
+
+A client in configuration clicked a dialog's button whose click is of the type `custom`. In play that's `custom_click`. The client sends the ID and the data itself, so neither proves what the player was shown.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 315 | 1.23 | net | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | no | The connection, in configuration. |
+| `player` | [`handle:player`](README.md#handles) | no | The player logging in. They aren't online yet. |
+| `id` | `str` | no | The click's ID. |
+| `payload` | `nbt` | no | What the click carries, a tag of any type. A dialog's inputs come as a compound. Optional. |
+
+## cookie_answer
+
+A client answered for a cookie this plugin asked for with `connection_act`. No other plugin hears it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 316 | 1.23 | net | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | no | The connection, in configuration or play. |
+| `player` | [`handle:player`](README.md#handles) | no | The connection's player. In configuration they aren't online yet. |
+| `key` | `str` | no | The cookie's key. |
+| `value` | `nbt` | no | What the cookie holds, a byte array. Missing if the client has no such cookie. Optional. |
+
+## code_of_conduct
+
+A client in configuration is about to get the code of conduct, which its player has to accept to join. It also fires if the server has none, so that a handler can give one.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 317 | 1.23 | net | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | no | The connection, in configuration. |
+| `player` | [`handle:player`](README.md#handles) | no | The player logging in. They aren't online yet. |
+| `text` | `str` | yes | The text, in the client's language if the server has it. Missing if the server has none. An empty one asks for nothing, and one over 32767 characters changes nothing. Optional. |
 
 ## bundle_select
 

@@ -112,7 +112,8 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 | `optional_from` | 省略できる最初の引数のインデックス。省略できる引数がなければ引数の数。 |
 | `permission` | 必要なノード、または空の文字列。 |
 | `scope` | プレイヤーだけがそのリージョンで実行するなら `"region"`、グローバルインスタンスで実行し、コンソールと RCON も実行できるようにするなら `"global"`、同じことをプラグインの [live インスタンス](live-instance.md#the-calls-it-gets)で行うなら `"live"`。 |
-| `replace` | `whole_world` を持つプラグイン用の bool。Bukkit プラグインのコマンドと同じく、バニラにその名前があっても `/<name>` を使います。そのときバニラのコマンドは `/minecraft:<name>` になり、関数からは以前のまま使えます。Calcite 自身の名前は使えません。 |
+| `replace` | `whole_world` を持つプラグイン用の bool。Bukkit プラグインのコマンドと同じく、バニラにその名前があっても `/<name>` を使います。そのときバニラのコマンドは `/minecraft:<name>` になり、関数からは以前のまま使えます。|
+| `replace_calcite` | `/health` のような Calcite 自身の名前に対する同じ設定。そのとき Calcite のコマンドは `/calcite:<name>` になり、ログに一度だけ記録されます。 |
 | `blocks` | bool。コマンドブロックとコマンドブロック付きトロッコもこのコマンドを実行できます。スコープは `"global"` である必要があります。どれが実行したかは `CommandInput.block` でわかり、`sender` は `Source.Console` です。ゲームのコマンドと同じ名前の場合、コマンドブロックもその名前でプラグインのコマンドを実行し、ゲームのものは `minecraft:` を付けて実行します。`blocks` がなければ、そこでの名前はゲームのもののままです。`block.name` は表示される名前です。付けられた名前、なければ `@`、`execute as` で実行された場合はそのエンティティの名前になります。 |
 | `namespace` | `shop` のような、プラグインの[データフォルダー](data-and-config.md)の名前（小文字）。コマンドは `/<plugin>:<name>` の代わりに `/shop:<name>` になります。`path` が同じでも `namespace` が違えば別のコマンドで、最初のものが短い名前を使います。`data_folder` の権限が必要です。 |
 

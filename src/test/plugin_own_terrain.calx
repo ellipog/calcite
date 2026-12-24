@@ -1,8 +1,8 @@
 /// Checks the terrain a plugin makes where it runs (CAL-2839) on a live server: a world of its own blocks
-/// and biomes alone, whose chunks the call that opens it makes and loads, and which goes on round a
-/// player; a flat one without its layers; and one of vanilla's ground that the plugin adds to, until it
-/// wants no more. While it doesn't answer, the server goes on, and the chunk comes once it does. A
-/// native plugin can't, and is told so.
+/// and biomes alone, whose chunks the call that opens it makes and loads, for longer than a call may take,
+/// and which goes on round a player; a flat one without its layers; and one of vanilla's ground that the
+/// plugin adds to, until it wants no more. While it doesn't answer, the server goes on, and the chunk comes
+/// once it does. A native plugin can't, and is told so.
 module test.plugin_own_terrain
 
 import plugin.abi_v1.{STATUS_UNSUPPORTED}
@@ -26,6 +26,8 @@ import calcite.{AbiError, BlockPos, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_BIOME, S
 import calcite.attrs.{command, on, plugin}
 import calcite.kit.{Event, Greedy, Text}
 import std.nbt.{Tag, decode_any, encode_any, parse_snbt}
+
+const SLOW: i32 = 40
 
 @plugin(id: "maker", api: "1.23")
 pub struct Maker {
@@ -71,9 +73,21 @@ fn floor(ctx: GlobalCtx, low: i32, sections: i32) -> List<u8> ! AbiError {
     return out
 }
 
-// Answers for the next chunk that waits, and says whether there was one.
-fn answered(ctx: GlobalCtx) -> bool ! AbiError {
+// Works for `rounds`, and gives what came of it, or it would be left out.
+fn work(rounds: i64) -> u32 {
+    var x = 2463534242u32
+    for _ in 0..rounds {
+        x ^= x << 13
+        x ^= x >> 17
+        x ^= x << 5
+    }
+    return x
+}
+
+// Answers for the next chunk that waits, after `rounds` of work, and says whether there was one.
+fn answered(ctx: GlobalCtx, rounds: i64 = 0) -> bool ! AbiError {
     let ok(bytes) = ctx.terrain_next() else return false
+    if work(rounds) == 0 { return false }
     var at = 0usize
     let ok(ask) = decode_any(bytes, mut at) else fail AbiError { code: -1 }
     let Tag.Compound(m) = ask else fail AbiError { code: -1 }
@@ -121,12 +135,15 @@ pub fn wanted(ctx: GlobalCtx, _e: Event) ! AbiError {
     }
 }
 
-// Loads a chunk, and makes what it waits for.
-fn bring(ctx: ServerCtx, world: World, x: i32, z: i32) -> i32 ! AbiError {
+// Loads a chunk, and makes what it waits for, `rounds` of work for each of the first `SLOW`.
+fn bring(ctx: ServerCtx, world: World, x: i32, z: i32, rounds: i64 = 0) -> i32 ! AbiError {
     var made = 0
     for _ in 0..2000 {
-        if try ctx.chunk_load(world, x, z) { return made }
-        while try answered(GlobalCtx { token: ctx.token }) { made += 1 }
+        if try ctx.chunk_load(world, x, z) {
+            if rounds > 0 and made < SLOW { fail AbiError { code: -4 } }
+            return made
+        }
+        while try answered(GlobalCtx { token: ctx.token }, if made < SLOW { rounds } else { 0 }) { made += 1 }
     }
     fail AbiError { code: -3 }
 }
@@ -135,11 +152,14 @@ fn done(ctx: ServerCtx, what: Tag) -> String ! AbiError {
     let bad = AbiError { code: -100 }
     let Tag.Compound(m) = what else fail bad
     let Tag.String(name) = m.find("name") else fail bad
+    let rounds = if let given = m.find("rounds") { given.as_int() ?? 0 } else { 0 }
     var made = 0
     if let settings = m.find("settings") {
         var given: List<u8> = []
         encode_any(settings, mut given)
-        made += try bring(ctx, try ctx.world_open(name.copy(), given), 0, 0)
+        made += try bring(ctx, try ctx.world_open(name.copy(), given), 0, 0, rounds)
+    } else if rounds > 0 {
+        return "worked {work(rounds)}."
     }
     let world = try ctx.world_by_name(name.copy())
     var found: List<String> = []
@@ -167,6 +187,11 @@ pub fn act(ctx: ServerCtx, how: Greedy) -> Text ! Text {
 const OWN: str = "\{dimension_type:'minecraft:overworld',generator:'minecraft:overworld',seed:9L,structures:0b,made:6,without:31\}"
 const LAYERS: str = "generator:'minecraft:flat',seed:5L,structures:0b,flat:\{layers:[\{block:'minecraft:bedrock',height:1\},\{block:'minecraft:dirt',height:2\},\{block:'minecraft:grass_block',height:1\}],biome:'minecraft:plains'\}"
 
+// What a call may take, in milliseconds, and how long the plugin takes over each of the first `SLOW` chunks
+// it makes for the first world: 8 seconds in all.
+const CALL_MS: i32 = 5000
+const CHUNK_MS: i64 = 200
+
 // What the server's process says of each thing that's wrong, all of which it tells at once.
 const WRONG: str = "wrong: "
 
@@ -176,8 +201,7 @@ fn check(okay: bool, reason: String) {
 
 fn started(dir: String, wasm: bool) -> Rig {
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: join(dir.copy(), "universe"), trusted: [String("maker")] }
-    // A machine that has other things to do is slow to make a chunk, which isn't what this is about.
-    settings.budgets.tick_ms = 30000
+    settings.budgets.tick_ms = CALL_MS
     settings.configure_dynamic_worlds()
     if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
     var host = PluginHost.start(settings, [])
@@ -241,9 +265,25 @@ fn exercise(dir: String, runtime: String) {
     println("{runtime}: worlds of a plugin's own terrain, made as they're opened, round a player, late, and over vanilla's")
 }
 
+// How many rounds of the plugin's work take `CHUNK_MS`.
+fn rounds_of_work(rig: mut Rig) -> i64 {
+    var rounds = 1000000i64
+    loop {
+        let began = unsafe { Instant.now() }
+        act(mut rig, "maker:own", "rounds:{rounds}L", String("worked "))
+        let took = i64.wrap(unsafe { Instant.now() }.nanos_since(began) / 1000000)
+        if took >= CHUNK_MS { return rounds * CHUNK_MS / took }
+        rounds *= 4
+    }
+}
+
 fn worlds(rig: mut Rig) {
-    // Its own blocks and biomes, made and loaded by the call that opens it.
-    act(mut rig, "maker:own", "settings:{OWN},at:[I;3,0,3,4,0,3,3,1,3,3,-60,3,3,60,3]", String("made gold_block stone air air air."))
+    // Its own blocks and biomes, made and loaded by the call that opens it, which takes longer over them
+    // than a call may.
+    let rounds = rounds_of_work(mut rig)
+    let opens = unsafe { Instant.now() }
+    act(mut rig, "maker:own", "rounds:{rounds}L,settings:{OWN},at:[I;3,0,3,4,0,3,3,1,3,3,-60,3,3,60,3]", String("made gold_block stone air air air."))
+    println("the first world took {unsafe { Instant.now() }.nanos_since(opens) / 1000000} ms, where a call may take {CALL_MS}")
     check(holds(mut rig, String("execute in maker:own if biome 3 60 3 minecraft:desert")), String("the biome isn't the plugin's"))
     act(mut rig, "maker:own", String("at:[I;-400,0,400,-399,0,400]"), String("made gold_block stone."))
     act(mut rig, "maker:own", String("at:[I;3,0,3]"), String("had gold_block."))
