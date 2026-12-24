@@ -9,6 +9,7 @@ module deploy.store.update_check
 
 import std.env.{script, variable}
 import std.fs.{copy, is_file, make_dir_all, make_link, read_text, remove_dir_all, remove_file, temp_dir, try_lock, write_text}
+import std.json.{Json, parse}
 import std.process.{Command, exit}
 import std.time.{Timestamp}
 
@@ -121,6 +122,19 @@ fn pause() {
     _ = line_of(Command.new(String("sleep")).args([String("1.1")]), "sleep")
 }
 
+// The change date the last build had for a file, or empty.
+fn dated(l: Lab, file: str) -> String {
+    let text = text_of("{l.root}/calls.log.dates")
+    if text.is_empty() { return text }
+    let all = match parse(text) { ok(j) => j, err(e) => panic("the change dates: {e}") }
+    return match all.get(String(file)) { some(Json.Str(date)) => date.copy(), _ => String() }
+}
+
+// When a file last changed, as git says in the checkout.
+fn last_change(l: Lab, file: str) -> String {
+    return line_of(git("{l.root}/src", ["log", "-1", "--format=%cI", "--", String(file)]), "last change")
+}
+
 fn quiet(r: Run) -> bool { return r.code == 0 and r.text.is_empty() and r.log.is_empty() }
 
 fn held(r: Run, says: String) -> bool { return r.code == 1 and r.text.contains(says) and r.log.is_empty() }
@@ -154,7 +168,7 @@ pub fn main() {
     let smoke_only = touch(l.copy(), live.copy(), "deploy/store/smoke.calx", "smoke test only")
     let site = touch(l.copy(), live.copy(), "site/README.md", "site 1")
     let site2 = touch(l.copy(), site.copy(), "site/README.md", "site 2")
-    let site3 = touch(l.copy(), site2.copy(), "site/README.md", "site 3")
+    let site3 = touch(l.copy(), site2.copy(), "docs/hosting.md", "a docs page")
     let directory = touch(l.copy(), site3.copy(), "src/directory/service.calx", "directory")
     let store_change = touch(l.copy(), site.copy(), "deploy/store/compose.yaml", "store")
     let catalog_source = show(l.copy(), live.copy(), "src/plugin/directory_store.calx")
@@ -191,6 +205,12 @@ pub fn main() {
     let caddy = "{s}/caddy/calcite-store.caddy"
     check(mut t, r.code == 0 and r.log.contains("build STORE_INDEXABLE=0") and not text_of(caddy.copy()).contains("basic_auth"), "a public deploy defaults to no gate and no indexing", r)
     check(mut t, r.code == 0 and not text_of(caddy.copy()).contains("heartbeat"), "without STORE_HEARTBEAT_UPSTREAM there's no heartbeat route", r)
+    let no_www = not text_of(caddy.copy()).contains("www.") and not text_of(caddy.copy()).contains("@WWW") and text_of("{s}/caddy/allowed-domains") == "domain=calcite.example.invalid domain=plugins.example.invalid domain=media.example.net"
+    check(mut t, r.code == 0 and no_www, "without STORE_WWW_HOST there's no other hostname to get a certificate for", r)
+    // The checkout has only deploy/store/, so there's nowhere to write the dates.
+    check(mut t, r.code == 0 and r.text.contains("the site has no change dates") and text_of("{root}/calls.log.dates").is_empty(), "a deploy that can't write the change dates goes ahead without them", r)
+    if let err(e) = make_dir_all("{src}/site") { panic("{e}") }
+    let dates_file = "{src}/site/changed.json"
 
     r = alert(l.copy(), "Store: only 5 MiB free")
     check(mut t, quiet(r) and not is_file("{s}/alerted"), "without STORE_ALERT_COMMAND a failed health check tells nobody", r)
@@ -273,12 +293,21 @@ pub fn main() {
     check(mut t, r.code == 1 and r.text.contains("automatic updates are held or failing"), "health reports the failed update", r)
 
     pause()
+    // A shallow clone, with dates left by a build that was cut off.
+    put(dates_file.copy(), String("\{\"docs/hosting.md\":\"2020-01-01T00:00:00Z\"\}\n"))
+    put("{src}/.git/shallow", "{live}\n")
     r = op(l.copy(), "deploy", "200", String(), String("/"))
+    drop("{src}/.git/shallow")
+    check(mut t, r.code == 0 and r.text.contains("shallow clone") and text_of("{root}/calls.log.dates").is_empty() and not is_file(dates_file.copy()), "a shallow clone gives no change dates, nor old ones", r)
     check(mut t, r.code == 0 and not is_file(failed.copy()), "a deploy by hand clears the failure", r)
 
     r = update(l.copy(), "200", "{live}-public,{site2}-public,{parent}-public,{parent}-internal")
     let deployed = r.code == 0 and r.text.contains("Deploying main at {site2}") and r.text.contains("Store deployed: {site2}-public") and head(l.copy()) == site2 and text_of("{s}/active-revision") == "{site2}-public" and not r.log.contains("age -r") and r.log.contains("docker image rm calcite-store-site:{parent}-public") and r.log.contains("docker image rm calcite-store-directory:{parent}-public") and not r.log.contains("rm calcite-store-site:{live}-public") and not r.log.contains("rm calcite-store-site:{site2}-public") and not r.log.contains("rm calcite-store-site:{parent}-internal") and r.log.contains("docker builder prune --force --filter until=24h")
     check(mut t, deployed, "newer commit deploys without a backup, keeps live and previous images", r)
+    let page = dated(l.copy(), "docs/hosting.md")
+    let other = dated(l.copy(), "docs/guide/README.md")
+    let from_git = not page.is_empty() and page == last_change(l.copy(), "docs/hosting.md") and not other.is_empty() and other == last_change(l.copy(), "docs/guide/README.md")
+    check(mut t, from_git and not is_file(dates_file.copy()), "the site is built with each page's change date from git, which then leaves the checkout", r)
 
     r = op(l.copy(), "health", "200", String(), String("/"))
     check(mut t, r.code == 0 and r.text.contains("Store healthy"), "health passes after a clean update", r)
@@ -293,6 +322,8 @@ pub fn main() {
     put("{s}/update-at", "{now() - 600}\n")
     r = update(l.copy(), "200", String())
     check(mut t, r.code == 0 and head(l.copy()) == site3 and text_of("{s}/active-revision") == "{site3}-public", "next change deploys after 10 minutes", r)
+    let moved = dated(l.copy(), "docs/hosting.md")
+    check(mut t, moved != page and moved == last_change(l.copy(), "docs/hosting.md") and dated(l.copy(), "docs/guide/README.md") == other, "a deploy gives only the page that changed a new date", r)
 
     pause()
     set_main(l.copy(), directory.copy())
@@ -300,6 +331,20 @@ pub fn main() {
     r = update(l.copy(), "200", String())
     let backed = r.code == 0 and head(l.copy()) == directory and text_of("{s}/active-revision") == "{directory}-public" and r.log.contains("stop directory") and r.log.contains("age -r age1test")
     check(mut t, backed, "a directory change backs up first; a stamp from the future doesn't block", r)
+
+    r = op(l.copy(), "health", "200", String(), String("/"))
+    check(mut t, r.code == 0 and r.text.split("TLS: ").len() == 4 and not r.text.contains("www."), "health checks three certificates without STORE_WWW_HOST", r)
+    for (bad, says) in [("www", "invalid STORE_WWW_HOST"), ("www.example.invalid/x", "invalid STORE_WWW_HOST"), ("calcite.example.invalid", "use a distinct STORE_WWW_HOST")] {
+        put("{s}/.env", "{env_file("main")}STORE_WWW_HOST={bad}\n")
+        r = op(l.copy(), "health", "200", String(), String("/"))
+        check(mut t, held(r, String(says)), "a bad STORE_WWW_HOST is refused", r)
+    }
+    put("{s}/.env", "{env_file("main")}STORE_WWW_HOST=www.calcite.example.invalid\n")
+    r = op(l.copy(), "render", "200", String(), String("/"))
+    let www_block = "\nwww.calcite.example.invalid \{\n\ttls \{\n\t\ton_demand\n\t\}\n\tredir https://calcite.example.invalid\{uri\} 301\n\}\n"
+    check(mut t, r.code == 0 and text_of(caddy.copy()).contains(www_block) and text_of("{s}/caddy/allowed-domains").ends_with(" domain=www.calcite.example.invalid"), "STORE_WWW_HOST redirects to the site for good, path and query kept", r)
+    r = op(l.copy(), "health", "200", String(), String("/"))
+    check(mut t, r.code == 0 and r.text.split("TLS: ").len() == 5 and r.text.contains("TLS: www.calcite.example.invalid"), "health checks its certificate too", r)
 
     pause()
     let private = "{env_file("main").replace("STORE_PRIVATE=0", "STORE_PRIVATE=1")}STORE_LEGACY_SITE_HOST=old.example.invalid\n"

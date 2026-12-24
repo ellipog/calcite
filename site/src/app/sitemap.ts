@@ -1,5 +1,5 @@
 import type { MetadataRoute } from 'next';
-import { HREFLANG, localePath, LOCALES } from '@/lib/i18n/config';
+import { DEFAULT_LOCALE, HREFLANG, localePath, LOCALES } from '@/lib/i18n/config';
 import { changed, docs, GUIDE } from '@/lib/repo';
 import { PLUGIN_DOCS, SITE } from '@/lib/site';
 import { catalogue } from '@/lib/store/api';
@@ -22,6 +22,7 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
 	for (const [p, at] of [...site, ...(await store())]) {
 		const languages: Record<string, string> = {};
 		for (const l of LOCALES) languages[HREFLANG[l]] = abs(localePath(l, p));
+		languages['x-default'] = abs(localePath(DEFAULT_LOCALE, p));
 		for (const l of LOCALES) {
 			out.push({
 				url: abs(localePath(l, p)),
