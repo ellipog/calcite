@@ -354,7 +354,7 @@ Resultado: `i64`. O número do menu, que `menu_info` tem quando ele está aberto
 
 ## menu_close
 
-Fecha o menu que um jogador tem aberto quando a chamada termina.
+Fecha o menu que um jogador tem aberto quando a chamada termina. Se nenhum estiver aberto, fecha o próprio inventário dele, se for o que está na tela.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

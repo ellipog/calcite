@@ -354,7 +354,7 @@ Result: `i64`. The menu's number, which `menu_info` has once it's open.
 
 ## menu_close
 
-Closes the menu a player has open when the call returns.
+Closes the menu a player has open when the call returns. With none open it closes their own inventory, if that's on their screen.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

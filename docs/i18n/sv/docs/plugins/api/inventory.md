@@ -354,7 +354,7 @@ Resultat: `i64`. Menyns tal, som `menu_info` har när den är öppen.
 
 ## menu_close
 
-Stänger menyn en spelare har öppen när anropet är klart.
+Stänger menyn en spelare har öppen när anropet är klart. Är ingen öppen stängs spelarens eget inventarie, om det är på skärmen.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
