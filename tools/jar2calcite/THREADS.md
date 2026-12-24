@@ -114,6 +114,6 @@ What these call is pinned, so a wait in it lets the other threads run on top (3 
 - A method with more than 1,000 calls that can wait. Each of them starts a block of its own, so a method like that can't be cut into parts, and clang spends minutes on one of tens of thousands of lines. `pausing.calx` has the limit.
 - `hashCode`, `equals`, `toString`, comparators, `Collector`s, `replaceAll` and `removeIf`, called by the library.
 - A plugin's own class loader, called by the library, and its own stream or reader where something reads it whole, such as `Scanner`, Gson or a configuration.
-- Event handlers, commands, `onLoad`, `onEnable` and `onDisable`, which the server needs an answer from right away.
+- Event handlers, commands, `onLoad`, `onEnable` and `onDisable`, which the server needs an answer from right away. Those of `AsyncPlayerConnectionConfigureEvent` can wait: the server leaves the client in configuration until they're done, as Paper does (`configuration_events.calx`).
 
 One that waits for the web or a socket holds the server up, and gets an `IOException` that says to use a scheduled task or a thread once that has taken too long.
