@@ -1,18 +1,22 @@
 module jrt.minecraft_player_info
 
-import jrt.authlib.{game_profile, properties_in}
+import jrt.authlib.{game_profile, profile_of, properties_in}
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.classes.{CHAT_SESSION_DATA, CRAFT_PLAYER, MINECRAFT_GAME_TYPE, PLAYER_INFO_ACTION, PLAYER_INFO_ENTRY, REMOTE_CHAT_SESSION}
 import jrt.component.{each}
 import jrt.data.{Data}
 import jrt.enums_bukkit.{constant_at, game_mode_number}
+import jrt.minecraft_chat.{component_of}
 import jrt.minecraft_handles.{OF}
-import jrt.minecraft_packets.{Body, fill}
+import jrt.minecraft_packets.{Body, Reader, body_in, fill}
 import jrt.minecraft_text.{minecraft_text, text_tag}
+import jrt.outside.{Uuid}
 import jrt.packet_ids as packets
 import jrt.player_client.{known_of, list_name, list_order}
 import jrt.players.{get_game_mode, get_name, get_ping, get_unique_id, uuid_of}
+import jrt.trees.{new_enum_set}
 import jrt.vm.{Vm}
+import jrt.worlds.{new_uuid}
 import std.nbt.{Tag}
 
 // The list of players, in which a client also looks up who someone it sees is: their name, their skin and
@@ -157,6 +161,154 @@ pub fn new_remove(vm: mut Vm, this: Ref, ids: Ref) ! Thrown {
         try write_id(vm, mut body, id)
     }
     fill(mut vm, this, packets.CLIENTBOUND_PLAYER_INFO_REMOVE, body)
+}
+
+// What's in a packet of these, whose bytes say it.
+
+/// Which of its things a packet tells of each.
+//@ net/minecraft/network/protocol/game/ClientboundPlayerInfoUpdatePacket.actions:Ljava/util/EnumSet;
+//@ net/minecraft/network/protocol/game/ClientboundPlayerInfoUpdatePacket.actions()Ljava/util/EnumSet;
+pub fn actions_in(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let bytes = try body_in(vm, this)
+    let bits = if bytes.is_empty() { 0 } else { i32(bytes[0]) }
+    var all: List<Ref> = []
+    for n in ADD_PLAYER..=UPDATE_HAT {
+        if bits & (1i32 << u32.wrap(n)) != 0 {
+            all.push(constant_at(mut vm, PLAYER_INFO_ACTION, n))
+        }
+    }
+    return try new_enum_set(mut vm, PLAYER_INFO_ACTION, all)
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundPlayerInfoUpdatePacket.entries:Ljava/util/List;
+//@ net/minecraft/network/protocol/game/ClientboundPlayerInfoUpdatePacket.entries()Ljava/util/List;
+pub fn entries_in(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var r = Reader { bytes: try body_in(vm, this) }
+    var all: List<Ref> = []
+    let bits = i32(r.byte())
+    for _ in 0..r.varint() {
+        all.push(try read_entry(mut vm, mut r, bits))
+        if r.is_over {
+            break
+        }
+    }
+    return vm.new_list(all)
+}
+
+// One of them. What the packet doesn't tell of it is as in a new one.
+fn read_entry(vm: mut Vm, r: mut Reader, bits: i32) -> Ref ! Thrown {
+    let entry = vm.new_object(PLAYER_INFO_ENTRY)
+    let high = i64.wrap(r.long())
+    let id = new_uuid(mut vm, Uuid { most: high, least: i64.wrap(r.long()) })
+    vm.put_r(entry, ID, id)
+    let survival = constant_at(mut vm, MINECRAFT_GAME_TYPE, 0)
+    vm.put_r(entry, MODE, survival)
+    for action in ADD_PLAYER..=UPDATE_HAT {
+        if bits & (1i32 << u32.wrap(action)) == 0 {
+            continue
+        }
+        match action {
+            ADD_PLAYER => {
+                let name = vm.new_text(r.text())
+                var properties: List<(String, String, String?)> = []
+                for _ in 0..r.varint() {
+                    let (key, value) = (r.text(), r.text())
+                    properties.push((key, value, if r.byte() != 0 { some(r.text()) } else { none }))
+                    if r.is_over {
+                        break
+                    }
+                }
+                let profile = try profile_of(mut vm, id, name, properties)
+                vm.put_r(entry, PROFILE, profile)
+            },
+            INITIALIZE_CHAT => {
+                if r.byte() != 0 {
+                    // Its ID, when its key ends, the key and what it's signed with.
+                    let from = r.at
+                    r.skip(24)
+                    for _ in 0..2usize {
+                        let length = usize.wrap(r.varint())
+                        r.skip(length)
+                    }
+                    let session = vm.new_object(CHAT_SESSION_DATA)
+                    vm.set_data(session, Data.Bytes(r.bytes[from..r.at].map(|b| i8.wrap(b))))
+                    vm.put_r(entry, SESSION, session)
+                }
+            },
+            UPDATE_GAME_MODE => {
+                let mode = game_type_by_id(mut vm, r.varint())
+                vm.put_r(entry, MODE, mode)
+            },
+            UPDATE_LISTED => vm.put_i(entry, LISTED, i32(r.byte())),
+            UPDATE_LATENCY => vm.put_i(entry, LATENCY, r.varint()),
+            UPDATE_DISPLAY_NAME => {
+                if r.byte() != 0 {
+                    let tag = r.tag()
+                    let name = component_of(mut vm, tag)
+                    vm.put_r(entry, SHOWN_NAME, name)
+                }
+            },
+            UPDATE_LIST_ORDER => vm.put_i(entry, ORDER, r.varint()),
+            _ => vm.put_i(entry, HAT, i32(r.byte())),
+        }
+    }
+    return entry
+}
+
+// What an entry has, in the order of the record's parts.
+
+//@ net/minecraft/network/protocol/game/ClientboundPlayerInfoUpdatePacket$Entry.profileId:Ljava/util/UUID;
+//@ net/minecraft/network/protocol/game/ClientboundPlayerInfoUpdatePacket$Entry.profileId()Ljava/util/UUID;
+pub fn entry_id(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, ID)
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundPlayerInfoUpdatePacket$Entry.profile:Lcom/mojang/authlib/GameProfile;
+//@ net/minecraft/network/protocol/game/ClientboundPlayerInfoUpdatePacket$Entry.profile()Lcom/mojang/authlib/GameProfile;
+pub fn entry_profile(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, PROFILE)
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundPlayerInfoUpdatePacket$Entry.listed:Z
+//@ net/minecraft/network/protocol/game/ClientboundPlayerInfoUpdatePacket$Entry.listed()Z
+pub fn entry_listed(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, LISTED)) != 0
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundPlayerInfoUpdatePacket$Entry.latency:I
+//@ net/minecraft/network/protocol/game/ClientboundPlayerInfoUpdatePacket$Entry.latency()I
+pub fn entry_latency(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, LATENCY)
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundPlayerInfoUpdatePacket$Entry.gameMode:Lnet/minecraft/world/level/GameType;
+//@ net/minecraft/network/protocol/game/ClientboundPlayerInfoUpdatePacket$Entry.gameMode()Lnet/minecraft/world/level/GameType;
+pub fn entry_mode(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, MODE)
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundPlayerInfoUpdatePacket$Entry.displayName:Lnet/minecraft/network/chat/Component;
+//@ net/minecraft/network/protocol/game/ClientboundPlayerInfoUpdatePacket$Entry.displayName()Lnet/minecraft/network/chat/Component;
+pub fn entry_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, SHOWN_NAME)
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundPlayerInfoUpdatePacket$Entry.showHat:Z
+//@ net/minecraft/network/protocol/game/ClientboundPlayerInfoUpdatePacket$Entry.showHat()Z
+pub fn entry_hat(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, HAT)) != 0
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundPlayerInfoUpdatePacket$Entry.listOrder:I
+//@ net/minecraft/network/protocol/game/ClientboundPlayerInfoUpdatePacket$Entry.listOrder()I
+pub fn entry_order(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, ORDER)
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundPlayerInfoUpdatePacket$Entry.chatSession:Lnet/minecraft/network/chat/RemoteChatSession$Data;
+//@ net/minecraft/network/protocol/game/ClientboundPlayerInfoUpdatePacket$Entry.chatSession()Lnet/minecraft/network/chat/RemoteChatSession$Data;
+pub fn entry_session(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, SESSION)
 }
 
 // What a player has there.

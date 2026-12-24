@@ -4,13 +4,14 @@ import jrt.base.{NULL, Ref, Thrown}
 import jrt.biomes.{BIOMES}
 import jrt.block_data.{block_table}
 import jrt.chunk_host.{chunk_biomes, chunk_blocks}
-import jrt.classes.{BLOCK_ENTITY_INFO, BYTE_ARRAY, CLIENTBOUND_LEVEL_CHUNK_PACKET_DATA, CLIENTBOUND_LEVEL_CHUNK_WITH_LIGHT_PACKET, DECODER_EXCEPTION}
+import jrt.classes.{BLOCK_ENTITY_INFO, BYTE_ARRAY, CLIENTBOUND_CHUNKS_BIOMES_PACKET, CLIENTBOUND_LEVEL_CHUNK_PACKET_DATA, CLIENTBOUND_LEVEL_CHUNK_WITH_LIGHT_PACKET, DECODER_EXCEPTION}
 import jrt.data.{Data}
 import jrt.iterators.{elements}
 import jrt.minecraft_blocks.{IS_AIR, IS_WET, state_ref}
-import jrt.minecraft_packets.{Body, Reader}
+import jrt.minecraft_packets.{Body, Reader, fill}
 import jrt.minecraft_resends.{OF_CHUNK}
 import jrt.minecraft_sections.{BLOCKS, put_container, put_states}
+import jrt.packet_ids as packets
 import jrt.vm.{Vm, absent}
 import jrt.worlds.{AT, CHUNK_X, CHUNK_Z, id_of, loaded}
 
@@ -176,6 +177,54 @@ pub fn tile_y(vm: Vm, this: Ref) -> i32 ! Thrown {
 
 // The data of a chunk as it is in its world now. It has the sections with their blocks and biomes, but no
 // height maps or block entities: only the server makes a packet of a chunk, and has those.
+// The numbers of the biomes in each section of a chunk, 64 to a section, and how many biomes there are.
+fn biome_cells(vm: mut Vm, world: String, x: i32, z: i32) -> (List<List<i32>>, i32) {
+    var numbers: List<i32> = []
+    var out: List<List<i32>> = []
+    if let (places, names) = chunk_biomes(mut vm.host, world, x, z) {
+        for name in names {
+            numbers.push(vm.host.packets.entry("biome", name) ?? 0)
+        }
+        for each in places {
+            var cells: List<i32> = []
+            for cell in 0..64usize {
+                // One for each four blocks every way, as the lowest of them has it.
+                let at = (cell >> 4) << 10 | (cell >> 2 & 3) << 6 | (cell & 3) << 2
+                cells.push(numbers[usize.wrap(each[if each.len() == 1 { 0 } else { at }])])
+            }
+            out.push(cells)
+        }
+    }
+    let most = (numbers.max() ?? 0).max(i32.wrap(BIOMES.split_whitespace().len()) - 1) + 1
+    return (out, most)
+}
+
+/// The biomes of some chunks as they are now.
+//@ net/minecraft/network/protocol/game/ClientboundChunksBiomesPacket.forChunks(Ljava/util/List;)Lnet/minecraft/network/protocol/game/ClientboundChunksBiomesPacket;
+pub fn biomes_of_chunks(vm: mut Vm, chunks: Ref) -> Ref ! Thrown {
+    let all = try elements(mut vm, chunks)
+    var body = Body {}
+    body.varint(i32.wrap(all.len()))
+    for of in all {
+        let chunk = try vm.get_r(of, 0)
+        let world = try id_of(vm, vm.peek_r(chunk, AT))
+        let (x, z) = (vm.peek_i(chunk, CHUNK_X), vm.peek_i(chunk, CHUNK_Z))
+        try loaded(mut vm, world, x, z)
+        let (sections, most) = biome_cells(mut vm, world, x, z)
+        var cells = Body {}
+        for section in sections {
+            put_container(mut cells, section.copy(), most, 1, 3)
+        }
+        body.long(u64.wrap(i64(z) << 32 | (i64(x) & 0xffffffff)))
+        let bytes = cells.whole()
+        body.varint(i32.wrap(bytes.len()))
+        body.raw(bytes)
+    }
+    let made = vm.new_object(CLIENTBOUND_CHUNKS_BIOMES_PACKET)
+    fill(mut vm, made, packets.CLIENTBOUND_CHUNKS_BIOMES, body)
+    return made
+}
+
 //@ net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.<init>(Lnet/minecraft/world/level/chunk/LevelChunk;)V
 pub fn data_of_chunk(vm: mut Vm, this: Ref, of: Ref) ! Thrown {
     let chunk = try vm.get_r(of, 0)
@@ -184,15 +233,7 @@ pub fn data_of_chunk(vm: mut Vm, this: Ref, of: Ref) ! Thrown {
     try loaded(mut vm, world, x, z)
     let table = block_table(mut vm)
     let blocks = chunk_blocks(vm.host, table.value, world, x, z) ?? List<List<i16>>()
-    var numbers: List<i32> = []
-    var biomes: List<List<i16>> = []
-    if let (places, names) = chunk_biomes(mut vm.host, world, x, z) {
-        for name in names {
-            numbers.push(vm.host.packets.entry("biome", name) ?? 0)
-        }
-        biomes = places
-    }
-    let most = (numbers.max() ?? 0).max(i32.wrap(BIOMES.split_whitespace().len()) - 1) + 1
+    let (biomes, most) = biome_cells(mut vm, world, x, z)
     var out = Body {}
     for (i, section) in blocks.enumerate() {
         let states = section.map(|s| i32(u16.wrap(s)))
@@ -208,16 +249,7 @@ pub fn data_of_chunk(vm: mut Vm, this: Ref, of: Ref) ! Thrown {
             wet *= i32.wrap(BLOCKS)
         }
         put_states(mut out, full, wet, states, table.value.total)
-        var cells: List<i32> = []
-        if i < biomes.len() {
-            let each = biomes[i].copy()
-            for cell in 0..64usize {
-                // One for each four blocks every way, as the lowest of them has it.
-                let at = (cell >> 4) << 10 | (cell >> 2 & 3) << 6 | (cell & 3) << 2
-                cells.push(numbers[usize.wrap(each[if each.len() == 1 { 0 } else { at }])])
-            }
-        }
-        put_container(mut out, cells, most, 1, 3)
+        put_container(mut out, if i < biomes.len() { biomes[i].copy() } else { [] }, most, 1, 3)
     }
     let held = try vm.new_bytes(BYTE_ARRAY, 0)
     vm.set_data(held, Data.Bytes(out.whole()))
