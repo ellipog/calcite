@@ -246,7 +246,7 @@ import server.counters.{Drawn, IdBlock, Seeds}
 import server.lent.{Common, Sequences}
 import server.level.{ChunkPacket, DeferredWeatherHit, Dropped, EMPTY_TICKS, EdgeStats, ExpPending, FillRow, FullChange, Heard, Level, LevelEvent, LevelRegistryFence, LightChanges, LevelParticles, MinedSearch, MobTerrain, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, WeatherReadiness, collect_ticket_anchors, promotion_order, region_about, section_key}
 import server.plugin_blocks.{block_items, block_look, break_naturally, hold_lid, place_there, tell_of_neighbor, tick_fluid_there, tick_there, update_there, use_bone_meal, work_there}
-import server.plugin_templates.{template_asked, template_tried}
+import server.plugin_templates.{placing_tried, template_asked, template_tried}
 import server.plugin_worlds.{chunk_layer, chunk_part, world_part}
 import server.link.{AUTH_PROVIDER_DISABLED, AdoptionStep, FileRead, InPass, Input, Link, LocateAnswer, LocateCame, LocateRequest, LocateStage, ReplayPlugin, Report, StreamOutcome, WorldOpen, WorldOpenOutcome, pack_publication}
 import server.play.{Dimension, DynamicDimensions, MobTypeSettings, WorldTuning}
@@ -475,8 +475,9 @@ import world.trees.{growth_fields}
 import world.block_updates.{portal_fields, let_ring, after_removal, chain_next, command_block_automatic, command_block_begins, command_block_ends, command_block_mode_switched, command_block_placed, comparator_turns_on, diode_input, falling_free, fire_state, tilt_leaf}
 import world.states.{Prop, StateCodec}
 import worldgen.shapes.{concrete_of, mossy_topper, touches_liquid, update_from_neighbours}
-import worldgen.generator.{JigsawPlacement, Placement as GenPlacement, StructurePlacement, TemplatePlacement}
+import worldgen.generator.{JigsawPlacement, PlaceBack, Placement as GenPlacement, StructurePlacement, TemplatePlacement}
 import worldgen.pieces.{Start}
+import worldgen.region.{Placing}
 import worldgen.template.{Bounds, CLOCKWISE_180, CLOCKWISE_90, COUNTERCLOCKWISE_90, FRONT_BACK, LEFT_RIGHT, MIRROR_NONE, ROTATION_NONE, EntityInfo, Template, TemplateAsk, template_path_valid, template_tag}
 import worldgen.block_entities.{light_limit, randomizable as loot_container_kind, trial_config as trial_config_read}
 import world.containers.{OpenBag, Opening, Part, items_at, items_of, keep_items, opening, put_items, start_open, stop_open}
@@ -4051,10 +4052,18 @@ impl LentChunks for ChunkLoads {
         return found
     }
 
-    fn feature(self, dim: usize, pos: PluginBlockPos, feature: String) -> (bool, List<(PluginBlockPos, u32)>)? {
+    fn feature(self, dim: usize, pos: PluginBlockPos, feature: String, is_placed: bool) -> JavaHashMap<String, Tag>? {
         let cell: [u64; 1] = [self.at]
         var network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
-        let found = network.value.plugin_feature(dim, pos, feature)
+        let found = network.value.plugin_feature(dim, pos, feature, is_placed)
+        unsafe { _ = network.into_ptr() }
+        return found
+    }
+
+    fn structure(self, dim: usize, pos: PluginBlockPos, structure: String, chunk_x: i32, chunk_z: i32) -> JavaHashMap<String, Tag>? {
+        let cell: [u64; 1] = [self.at]
+        var network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
+        let found = network.value.plugin_structure(dim, pos, structure, chunk_x, chunk_z)
         unsafe { _ = network.into_ptr() }
         return found
     }
@@ -40565,13 +40574,41 @@ impl Network {
 
     // What a feature would set at `pos` of world `dim`, for a plugin's call to set it itself
     // (CAL-2839).
-    fn plugin_feature(mut self, dim: usize, pos: PluginBlockPos, feature: String) -> (bool, List<(PluginBlockPos, u32)>)? {
+    fn plugin_feature(mut self, dim: usize, pos: PluginBlockPos, feature: String, is_placed: bool) -> JavaHashMap<String, Tag>? {
         if dim >= self.levels.len() { return none }
         self.give_env(dim)
-        let (placed, sets) = self.levels[dim].feature_tried(feature.copy(), pos.x, pos.y, pos.z) else return none
-        var out = List<(PluginBlockPos, u32)>()
-        for (at, state) in sets { out.push((PluginBlockPos { x: at.x, y: at.y, z: at.z }, state)) }
-        return some((placed, out))
+        let facts = self.block_facts(dim) else return none
+        self.ready_placing(dim)
+        let back = self.levels[dim].feature_tried(feature.copy(), is_placed, pos.x, pos.y, pos.z) else return none
+        self.numbered_so_far(back)
+        return some(placing_tried(facts, back.placed, back.done, self.world.settings.difficulty))
+    }
+
+    // What the structure `id` made at `pos` of world `dim` would set in one chunk, for a plugin's
+    // call to set it itself, and the box about all of it (CAL-2839).
+    fn plugin_structure(mut self, dim: usize, pos: PluginBlockPos, id: String, cx: i32, cz: i32) -> JavaHashMap<String, Tag>? {
+        if dim >= self.levels.len() { return none }
+        self.give_env(dim)
+        let facts = self.block_facts(dim) else return none
+        self.ready_placing(dim)
+        let (box, tried) = self.levels[dim].structure_tried(id, pos.x, pos.y, pos.z, cx, cz) else return none
+        var done = List<Placing>()
+        if let back = tried {
+            self.numbered_so_far(back)
+            done = back.done.copy()
+        }
+        var out = placing_tried(facts, box != none, done, self.world.settings.difficulty)
+        if let b = box { out.insert("box", Tag.IntArray([b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z])) }
+        return some(out)
+    }
+
+    // The entities made in trying a placement had their IDs and seeds, though none of them came into
+    // the world, so the next one made goes on from there.
+    fn numbered_so_far(mut self, back: PlaceBack) {
+        if let (ids, seeds) = back.numbered {
+            self.give_back_ids(ids)
+            self.give_back_seeds(seeds)
+        }
     }
 
     // The structure template `name`, as a file has it: one a structure block saved, one of the
@@ -45383,25 +45420,27 @@ impl Network {
     }
 
     // Closes the menu a player has open, or the one only their client still shows. `tells` is whether
-    // their client hears of it (D2932).
+    // their client hears of it (D2932). With neither it's their own inventory, which may be on their
+    // screen: only the client knows, so it's told as well, `closeContainer` (CAL-2839).
     fn close_for_plugin(mut self, con: mut Connection, tells: bool) {
         let left = con.menu_left
         let open = if let menu = con.player.container { menu.id } else { 0 }
-        if open == 0 {
-            if tells and left != 0 {
-                con.menu_left = 0
-                self.send(mut con, ClientboundContainerClose { container_id: left }, State.Play)
-            }
-            return
-        }
+        if open == 0 and not tells { return }
         con.menu_left = if tells { 0 } else { open }
         // A dead player's is as they go 20 ticks later: what the cursor carries drops, and isn't
         // put in an inventory that's gone.
         let was_removed = con.player.removed
         let dead = not player_alive(con)
-        con.close_reason = if dead { "death" } else { "plugin" }
+        if open != 0 { con.close_reason = if dead { "death" } else { "plugin" } }
         con.player.removed = was_removed or dead
-        if tells { self.close_and_tell(mut con) } else { self.close_menu(mut con) }
+        if open == 0 {
+            self.send(mut con, ClientboundContainerClose { container_id: left }, State.Play)
+            self.close_menu(mut con)
+        } else if tells {
+            self.close_and_tell(mut con)
+        } else {
+            self.close_menu(mut con)
+        }
         con.player.removed = was_removed
     }
 
@@ -48371,7 +48410,7 @@ impl Network {
                 self.link.diverged("unknown dynamic world unload {handle.index()}")
                 break
             }
-            let live = if self.link.replaying() { STATUS_OK } else { self.flush_dynamic_world(d) }
+            let live = self.save_before_unload(d)
             let outcome = if live == STATUS_OK { 0u8 } else if live == STATUS_CONFLICT { 1u8 } else { 2u8 }
             let recorded = self.link.world_unload(u64(handle.index()), outcome) else break
             let status = if recorded == 0 { STATUS_OK } else if recorded == 1 { STATUS_CONFLICT } else { STATUS_IO_ERROR }
@@ -48466,6 +48505,17 @@ impl Network {
             self.world_lifecycle_status(raw, op, if recorded == 0 { STATUS_OK } else { STATUS_IO_ERROR })
         }
     }
+
+    // Saves the world `d` that a plugin made before it's unloaded. The journal's batch then has every
+    // dimension's entities, so in a pause what they came into is read first, as for any other save in one, and
+    // in a replay too, which has no batch but has read the same (CAL-3074).
+    fn save_before_unload(mut self, d: usize) -> i32 {
+        self.read_before_pause()
+        return if self.link.replaying() { STATUS_OK } else { self.flush_dynamic_world(d) }
+    }
+
+    /// For a test: what an unload of the world `d` saves, and the status the plugin gets (CAL-3074).
+    pub fn save_before_unload_for_test(mut self, d: usize) -> i32 { return self.save_before_unload(d) }
 
     fn flush_dynamic_world(mut self, d: usize) -> i32 {
         for entry in self.connections {
@@ -139900,7 +139950,17 @@ impl Network {
         }
         var answer = ClientboundCommandSuggestions { request: id, start: i32.wrap(found.start), length: i32.wrap(found.end - found.start), suggestions: entries }
         if hooked {
+            let (start, length) = (answer.start, answer.length)
             answer = self.tab_complete(slot, command, answer, mut contributors)
+            // What a plugin gives where there was nothing is for the last word, as recorded on Paper, unless the
+            // plugin said what it replaces (CAL-2835).
+            if found.list.is_empty() and not answer.suggestions.is_empty() and (answer.start, answer.length) == (start, length) {
+                let units = units_of(command)
+                var from = units.len()
+                while from > 0 and units[from - 1] != ' ' and (from > 1 or units[0] != '/') { from -= 1 }
+                answer.start = i32.wrap(from)
+                answer.length = i32.wrap(units.len() - from)
+            }
         }
         var back = self.take_conn(slot) else return
         self.send_suggestions(mut back, answer, contributors)
@@ -142466,6 +142526,8 @@ impl Network {
         let sent = self.pack_registries.copy()
         self.pack_registries.clear()
         for known in sent { self.read_pack_registry(resources, known.registry, known.folder) }
+        // Their save starts with a journal batch, which has every entity (CAL-3193).
+        self.read_before_pause()
         self.save_players()
         let was_advancements = self.world.advancements.copy()
         let was_recipes = self.world.recipes.copy()

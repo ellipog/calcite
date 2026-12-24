@@ -1,12 +1,12 @@
 module jrt.handles
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, CLASS_CAST_EXCEPTION, CONSTANT_CALL_SITE, ILLEGAL_ACCESS_EXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, LOOKUP, METHOD_HANDLE, METHOD_TYPE, NO_SUCH_FIELD_EXCEPTION, NO_SUCH_METHOD_EXCEPTION, NULL_POINTER_EXCEPTION, OBJECT, OBJECT_ARRAY, UNSUPPORTED_OPERATION_EXCEPTION, VAR_HANDLE, WRONG_METHOD_TYPE_EXCEPTION}
+import jrt.classes.{ABSTRACT_METHOD_ERROR, ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, CLASS_CAST_EXCEPTION, CONSTANT_CALL_SITE, ILLEGAL_ACCESS_EXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, LOOKUP, METHOD_HANDLE, METHOD_TYPE, NO_SUCH_FIELD_EXCEPTION, NO_SUCH_METHOD_EXCEPTION, NULL_POINTER_EXCEPTION, OBJECT, OBJECT_ARRAY, UNSUPPORTED_OPERATION_EXCEPTION, VAR_HANDLE, WRONG_METHOD_TYPE_EXCEPTION}
 import jrt.buffers
 import jrt.dynamic.{ABOUT, A_FUNCTION, HANDLER, new_dynamic}
 import jrt.members.{construct, field_info, member_text, method_info, own_constructors, own_fields, own_methods, read_field, run_member, write_field}
 import jrt.meta.{types_of}
-import jrt.mirrors.{FINAL, IS_ACCESSIBLE, STATIC, box_value, class_object_of, elements, interfaces_of, is_primitive_name, is_reference, kind_in_box, may_use, member_class, member_name, member_type, number_of, slashed, type_name, type_of, unbox}
+import jrt.mirrors.{ABSTRACT, FINAL, IS_ACCESSIBLE, STATIC, box_value, class_object_of, elements, interfaces_of, is_primitive_name, is_reference, kind_in_box, may_use, member_class, member_name, member_type, number_of, slashed, type_name, type_of, unbox}
 import jrt.object.{hash_of, same}
 import jrt.reflect_arrays.{element, new_of_class, put_element}
 import jrt.vm.{Vm}
@@ -54,6 +54,8 @@ const FOLDS: i32 = 21
 const THROWS: i32 = 22
 /// `CALLS`, but the class's own method whatever the object's has.
 pub const CALLS_OWN: i32 = 23
+/// Added to a method's number, that's the call of its class's own code. `emit.calx` has the same.
+pub const OWN_CODE: i32 = 1 << 28
 /// Hands some of the arguments to a handle, and what that gives on in their place.
 const GATHERS: i32 = 24
 /// How long an array is, and a new array.
@@ -449,6 +451,15 @@ fn run_steps(vm: mut Vm, this: Ref, args: List<Ref>, s: mut Steps) -> Ref ! Thro
                 _ = try set_up(mut vm, that_class)
             }
             let given = try fitted(mut vm, rest, takes[takes.len() - rest.len()..].copy())
+            if does == CALLS_OWN and info.code >= 0 {
+                if info.flags & ABSTRACT != 0 {
+                    let message = try member_text(mut vm, target)
+                    fail vm.raise(ABSTRACT_METHOD_ERROR, message)
+                }
+                var its_own = info
+                its_own.code += OWN_CODE
+                return try run_member(mut vm, target, its_own, on, given)
+            }
             return try run_member(mut vm, target, info, on, given)
         },
         MAKES => {
@@ -517,14 +528,15 @@ fn run_steps(vm: mut Vm, this: Ref, args: List<Ref>, s: mut Steps) -> Ref ! Thro
             return try step(mut vm, mut s, extra[0], if count == 0 { [] } else { [result] })
         },
         SPREADS => {
-            var all = args[..args.len() - 1].copy()
-            let array = args[args.len() - 1]
             let count = usize.wrap(vm.peek_i(extra[0], 0))
-            let items = try array_items(mut vm, array)
+            let at = usize.wrap(vm.peek_i(extra[1], 0))
+            let items = try array_items(mut vm, args[at])
             if items.len() != count {
                 fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "array is not of length {count}")
             }
+            var all = args[..at].copy()
             all.extend(items)
+            all.extend(args[at + 1..])
             return try step(mut vm, mut s, target, all)
         },
         COLLECTS | COLLECTS_ANY => {
@@ -856,19 +868,30 @@ pub fn drop_arguments_list(vm: mut Vm, handle: Ref, at: i32, types: Ref) -> Ref 
 
 //@ java/lang/invoke/MethodHandle.asSpreader(Ljava/lang/Class;I)Ljava/lang/invoke/MethodHandle;
 pub fn as_spreader(vm: mut Vm, this: Ref, array: Ref, count: i32) -> Ref ! Thrown {
+    let takes = try takes_of(vm, try vm.get_r(this, HANDLE_TYPE))
+    return try as_spreader_at(mut vm, this, (i32.wrap(takes.len()) - count).max(0), array, count)
+}
+
+//@ java/lang/invoke/MethodHandle.asSpreader(ILjava/lang/Class;I)Ljava/lang/invoke/MethodHandle;
+pub fn as_spreader_at(vm: mut Vm, this: Ref, at: i32, array: Ref, count: i32) -> Ref ! Thrown {
     let of = try vm.get_r(this, HANDLE_TYPE)
     let takes = try takes_of(vm, of)
     if count < 0 or usize.wrap(count) > takes.len() {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "bad spread array length")
     }
-    var left = takes[..takes.len() - usize.wrap(count)].copy()
+    if at < 0 or usize.wrap(at) + usize.wrap(count) > takes.len() {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "bad spread position")
+    }
+    var left = takes[..usize.wrap(at)].copy()
     left.push(array)
+    left.extend(takes[usize.wrap(at) + usize.wrap(count)..])
     let its_inner = vm.peek_r(of, 0)
     let made = try new_type(mut vm, its_inner, left)
     let many = box_value(mut vm, b'I', i64(count))
+    let place = box_value(mut vm, b'I', i64(at))
     // What's in the array only has to fit once it's called.
     let inner = try as_type(mut vm, this, of)
-    return new_handle(mut vm, SPREADS, inner, made, [many])
+    return new_handle(mut vm, SPREADS, inner, made, [many, place])
 }
 
 //@ java/lang/invoke/MethodHandle.asCollector(Ljava/lang/Class;I)Ljava/lang/invoke/MethodHandle;
@@ -1305,7 +1328,19 @@ pub fn unreflect_special(vm: mut Vm, this: Ref, m: Ref, caller: Ref) -> Ref ! Th
     let flags = (try method_info(mut vm, m)).flags
     try check_special(mut vm, this, caller, flags)
     try check_lookup(mut vm, this, m, flags)
-    return try method_handle(mut vm, m, caller, CALLS_OWN)
+    // Of a class above it's what `super.name()` runs there: the nearest one's above the caller.
+    var found = m
+    let of = try member_class(vm, m)
+    let from = try number_of(vm, caller)
+    if of != from and not vm.classes[usize.wrap(of)].is_interface and vm.extends(from, of) {
+        let name = try member_name(vm, m)
+        let desc = try member_type(vm, m)
+        let above = vm.classes[usize.wrap(from)].parent
+        if let nearest = try find_method(mut vm, above, name, desc) {
+            found = nearest
+        }
+    }
+    return try method_handle(mut vm, found, caller, CALLS_OWN)
 }
 
 //@ java/lang/invoke/MethodHandles$Lookup.findSpecial(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;

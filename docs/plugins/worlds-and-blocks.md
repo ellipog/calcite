@@ -372,7 +372,8 @@ Since API 1.21. Each call's reference has what it takes, what it gives and what 
 | [`block_drops(world, pos, state, how)`](api/block.md#block_drops) | What a block would drop if it were broken, without breaking it. |
 | [`block_act(world, pos, act)`](api/block.md#block_act) | Does something to a block as the game does it, when the step that made the call ends, in turn with the blocks the call sets. |
 | [`block_update(world, pos, flags)`](api/block.md#block_update) | Does what setting a block that's already there would do, without setting it: tells its neighbors, the clients or both. |
-| [`feature_look(world, pos, feature)`](api/world.md#feature_look) | What a feature, as a tree, would set at a place, without setting it. |
+| [`feature_look(world, pos, feature, is_placed)`](api/world.md#feature_look) | What a feature, as a tree, would set at a place, without setting it. |
+| [`structure_look(world, pos, structure, chunk_x, chunk_z)`](api/world.md#structure_look) | What a structure made at a place would set in one chunk, without setting it. |
 | [`loot_look(world, roll)`](api/world.md#loot_look) | What a loot table gives, rolled from a random of the plugin's, without putting it anywhere. |
 | [`template_read(name)`](api/world.md#template_read) | Reads a structure template as its file has it: one of the data packs or of the world's `generated` folder. |
 | [`template_look(world, template)`](api/world.md#template_look) | What a structure template would set at a place, without setting it. |

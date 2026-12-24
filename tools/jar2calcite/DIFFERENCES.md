@@ -12,6 +12,16 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | The components a meta says an item hasn't any more are after the others, in an order that isn't the one they were taken away in. | They're after the others too, in the order they were taken away in. | A recording of more than one start, to find what decides it. It could be a number the JVM gives each object, which nothing can repeat. |
 | In an item's bytes, the keys of a `block_entity_data` with one more key than its `id` have the `id` last. | The `id` is first there. The NBT is the same. | The steps Minecraft takes between the compound it keeps and the one it writes. |
 
+## Menus and inventories
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| A player has places 41 and 42 for what's worn on the body and for a saddle, and keeps what a plugin puts there. | They're there and always empty. | The server having those two for players. |
+| `getItem` of an inventory a plugin made gives another object for the same place each time. | It gives the same one until something else is there. Both change what's in the inventory. | Another object for each call, of which a menu's listeners make a lot. |
+| An inventory made of the type `CRAFTER` is shown in a menu of 10 slots, whose last is what would come out. | It's shown with its 9, and what comes out is nowhere, as nothing does. | A second inventory around the plugin's for as long as it's shown. |
+| `MenuType.JUKEBOX` opens a chest's menu of 27 slots. | It has the one slot a jukebox has. | Somebody who wants it. |
+| Textures count as signed when Mojang's key says so. | They do when the signature is as long as Mojang's are. | Mojang's key and RSA with SHA-1. |
+
 ## The server itself
 
 | On Paper | In a converted plugin | What the same would take |
@@ -174,7 +184,9 @@ What plugins call past Bukkit, in `net.minecraft` and `org.bukkit.craftbukkit`. 
 | `Block.updateFromNeighbourShapes` works out which shape a block would take before it's set. WorldEdit calls it if somebody switches its side effect `validation` on, which is off at first. | It throws. | A function of the server that shapes a block without setting it. |
 | A `LevelChunkSection` of a loaded chunk can be written to, past light, clients and neighbors. | It can be read, and writing throws. Setting through the chunk or the level works. | Nothing planned: the players wouldn't see it on Paper either until they come back. |
 | An item can be used on a block with no player there, as by WorldEdit's `//brush apply` with an item. | It throws. | A function of the server that uses an item for a plugin. |
-| A chunk can be made again beside the world, step by step, and a tree, a feature or a structure be placed by its name, as for WorldEdit's `//regen`, `//feature` and `//structure`. | It throws. | Functions of the server that make a chunk or a feature for a plugin without putting it in the world. |
+| A chunk can be made again beside the world, step by step, as for WorldEdit's `//regen`. | It throws. | A world the plugin opens beside the others and reads chunk by chunk. |
+| A feature or a structure that a plugin places into a level of its own reads that level as it goes, so what the plugin put there before counts, as with WorldEdit's `//feature` and `//structure` after other edits in the same command. | It reads the world as it is. All that it comes to goes into the plugin's level after that. | A generator that asks a plugin for each block. |
+| The plugin gives the random numbers for a feature, a structure takes any seed, and it asks the plugin about the biome where it starts. | The numbers are the server's own. Another seed than the world's throws. The plugin is asked about one biome, the one at Y 64 in the middle of the first chunk. | The numbers and the seed as part of the server's function. |
 | `DedicatedServer.options` has what the server was started with. | It's null. | Nothing planned: Calcite's own options have other names. |
 | `MinecraftServer.getCommands()` has the tree of every command: the game's, Bukkit's and each plugin's. | It has only this plugin's own that are made with Brigadier. Taking one of those out of the tree, or putting one in, does the same as on Paper. A command of the game's or of another plugin's isn't in it, so taking that out does nothing, and one put in under such a name takes its place. | The server telling plugins its tree of commands and taking changes to it. |
 | CommandAPI's `NATIVE` executors get a sender that gives a command for somebody else, a `ProxiedNativeCommandSender`. | Making one throws, so such a command doesn't run. Its other executors do. | A sender in the library that hands what it's told on to another. |

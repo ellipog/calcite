@@ -372,7 +372,8 @@ Siden API 1.21. Referansen til hvert kall sier hva det tar, hva det gir og hva d
 | [`block_drops(world, pos, state, how)`](api/block.md#block_drops) | Hva en blokk ville sluppet hvis den ble knust, uten å knuse den. |
 | [`block_act(world, pos, act)`](api/block.md#block_act) | Gjør noe med en blokk slik spillet gjør det, når steget som gjorde kallet er ferdig, i tur og orden med blokkene kallet setter. |
 | [`block_update(world, pos, flags)`](api/block.md#block_update) | Gjør det som å sette en blokk som alt står der ville gjort, uten å sette den: sier fra til naboene, klientene eller begge. |
-| [`feature_look(world, pos, feature)`](api/world.md#feature_look) | Hva en feature, som et tre, ville satt på et sted, uten å sette det. |
+| [`feature_look(world, pos, feature, is_placed)`](api/world.md#feature_look) | Hva en feature, som et tre, ville satt på et sted, uten å sette det. |
+| [`structure_look(world, pos, structure, chunk_x, chunk_z)`](api/world.md#structure_look) | Hva en struktur laget på et sted ville satt i én chunk, uten å sette det. |
 | [`loot_look(world, roll)`](api/world.md#loot_look) | Hva en loot table gir, trukket fra pluginens egen tilfeldighet, uten å legge det noe sted. |
 | [`template_read(name)`](api/world.md#template_read) | Leser en strukturmal slik filen har den: en fra datapakkene eller fra verdenens `generated`-mappe. |
 | [`template_look(world, template)`](api/world.md#template_look) | Hva en strukturmal ville satt på et sted, uten å sette det. |
