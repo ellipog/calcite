@@ -278,7 +278,7 @@ Hver tick utløser opptil 16 `"status_ping"`- og 16 `"pre_auth"`-hendelser. En k
 | `"player_hide"` | nei | `player`, `uuid`, `hidden` |
 | `"player_bed"` | ja | `player`, `world`, `pos`, `what`, `result`, `allows`*, `explodes`*?, `message`*? |
 | `"player_fish"` | ja | `player`, `hook`, `state`, `caught`?, `xp`*, `hand` |
-| `"player_food"` | ja | `player`, `food`*, `item`?, `why` |
+| `"player_food"` | ja | `player`, `food`*, `item`?, `why`, `whole` |
 | `"player_exhaustion"` | ja | `player`, `why`, `amount`* |
 | `"player_lunge"` | ja | `player`, `power`* |
 | `"player_statistic"` | ja | `player`, `kind`, `value`, `was`, `now` |

@@ -1449,6 +1449,7 @@ A player's food is about to change as they eat, get hungry or have a saturation 
 | `food` | `i32` | yes | Their food after it. A changed one is kept within 0 and 20. |
 | `item` | `item` | no | What they eat. Optional. |
 | `why` | `str` | no | `eat`, `hunger` or `effect`. |
+| `whole` | `i32` | no | What `food` would be if nothing held it to 20. |
 
 ## entity_combust
 

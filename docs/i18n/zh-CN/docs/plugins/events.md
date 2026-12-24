@@ -278,7 +278,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"player_hide"` | 否 | `player`, `uuid`, `hidden` |
 | `"player_bed"` | 是 | `player`, `world`, `pos`, `what`, `result`, `allows`*, `explodes`*?, `message`*? |
 | `"player_fish"` | 是 | `player`, `hook`, `state`, `caught`?, `xp`*, `hand` |
-| `"player_food"` | 是 | `player`, `food`*, `item`?, `why` |
+| `"player_food"` | 是 | `player`, `food`*, `item`?, `why`, `whole` |
 | `"player_exhaustion"` | 是 | `player`, `why`, `amount`* |
 | `"player_lunge"` | 是 | `player`, `power`* |
 | `"player_statistic"` | 是 | `player`, `kind`, `value`, `was`, `now` |

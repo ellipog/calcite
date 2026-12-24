@@ -1449,6 +1449,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `food` | `i32` | はい | 変わったあとの満腹度。変更した値は 0 から 20 に収められます。 |
 | `item` | `item` | いいえ | 食べるもの。 省略できます。 |
 | `why` | `str` | いいえ | `eat`、`hunger`、`effect` のどれか。 |
+| `whole` | `i32` | いいえ | 20 に抑えられなかった場合の `food` の値。 |
 
 ## entity_combust
 

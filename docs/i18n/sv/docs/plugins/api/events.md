@@ -1449,6 +1449,7 @@ En spelares mat ska just ändras för att spelaren äter, blir hungrig eller har
 | `food` | `i32` | ja | Maten efteråt. Ett ändrat värde hålls mellan 0 och 20. |
 | `item` | `item` | nej | Det spelaren äter. Valfritt. |
 | `why` | `str` | nej | `eat`, `hunger` eller `effect`. |
+| `whole` | `i32` | nej | Vad `food` skulle vara om inget höll det till 20. |
 
 ## entity_combust
 

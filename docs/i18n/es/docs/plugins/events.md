@@ -278,7 +278,7 @@ Un tick dispara como mucho 16 eventos `"status_ping"` y 16 `"pre_auth"`, así qu
 | `"player_hide"` | no | `player`, `uuid`, `hidden` |
 | `"player_bed"` | sí | `player`, `world`, `pos`, `what`, `result`, `allows`*, `explodes`*?, `message`*? |
 | `"player_fish"` | sí | `player`, `hook`, `state`, `caught`?, `xp`*, `hand` |
-| `"player_food"` | sí | `player`, `food`*, `item`?, `why` |
+| `"player_food"` | sí | `player`, `food`*, `item`?, `why`, `whole` |
 | `"player_exhaustion"` | sí | `player`, `why`, `amount`* |
 | `"player_lunge"` | sí | `player`, `power`* |
 | `"player_statistic"` | sí | `player`, `kind`, `value`, `was`, `now` |

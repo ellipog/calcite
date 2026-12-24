@@ -1449,6 +1449,7 @@ Maten til en spiller skal til å endre seg fordi de spiser, blir sultne eller ha
 | `food` | `i32` | ja | Hvor mye mat de har etterpå. En endret verdi holdes mellom 0 og 20. |
 | `item` | `item` | nei | Det de spiser. Valgfritt. |
 | `why` | `str` | nei | `eat`, `hunger` eller `effect`. |
+| `whole` | `i32` | nei | Det `food` ville vært hvis ingenting holdt det på 20. |
 
 ## entity_combust
 

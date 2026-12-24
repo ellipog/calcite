@@ -1449,6 +1449,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `food` | `i32` | 是 | 改变后的饥饿值。更改后的值会限制在 0 到 20 之间。 |
 | `item` | `item` | 否 | 玩家吃的东西。 可选。 |
 | `why` | `str` | 否 | `eat`、`hunger` 或 `effect`。 |
+| `whole` | `i32` | 否 | 若不受 20 的上限限制，`food` 会是多少。 |
 
 ## entity_combust
 

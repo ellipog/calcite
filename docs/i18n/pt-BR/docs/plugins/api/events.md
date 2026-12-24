@@ -1449,6 +1449,7 @@ A comida de um jogador está prestes a mudar porque ele come, fica com fome ou t
 | `food` | `i32` | sim | A comida dele depois. Um valor mudado fica entre 0 e 20. |
 | `item` | `item` | não | O que ele come. Opcional. |
 | `why` | `str` | não | `eat`, `hunger` ou `effect`. |
+| `whole` | `i32` | não | O que `food` seria se nada o limitasse a 20. |
 
 ## entity_combust
 

@@ -13187,6 +13187,9 @@ pub struct Network {
     throw_asked: ThrowAsk? = none
     throw_refused: bool = false
     throw_spends: bool = true
+    // Whether plugins kept what was last shot or cast from flying, and a hook from being cast at all.
+    launch_refused: bool = false
+    cast_refused: bool = false
     spawner_at: ((i32, i32, i32), str)? = none
     // What was set alight since plugins were last asked of it, `ask_lit`, and the mob they won't have
     // tamed, whose hearts come next.
@@ -106670,12 +106673,17 @@ impl Network {
         let (cx, cz) = (mth_floor(x), mth_floor(z))
         var refused = false
         if let shot = self.shot_asked.take() { refused = not self.shot_let(d, id, shot, (cx, cz)) }
-        if let cast = self.cast_asked.take() { refused = refused or not self.cast_let(d, id, cast, (cx, cz)) }
-        if not refused and self.plugins_listen(EVENT_ENTITY_SPAWN) {
+        if let cast = self.cast_asked.take() {
+            self.cast_refused = not self.cast_let(d, id, cast, (cx, cz))
+            refused = refused or self.cast_refused
+        }
+        // One that a plugin took away as it heard of it doesn't come, so there's nothing more to say of it.
+        if not refused and self.entity_present(d, id) and self.plugins_listen(EVENT_ENTITY_SPAWN) {
             let outcome = self.located_region_event(d, EVENT_ENTITY_SPAWN, fields, cx, cz, none, 0, [(cx >> 4, cz >> 4)])
             refused = outcome.cancelled
             if thrown != none { self.throw_spends = if let Tag.Byte(b) = outcome.field("spends") ?? Tag.Byte(1i8) { b != 0i8 } else { true } }
         }
+        self.launch_refused = refused
         if let at = slot { self.spawn_lent = self.connections[at].take() }
         es = self.take_entities_keep_compact(d)
         var left: Entity? = none
@@ -106877,9 +106885,10 @@ impl Network {
 
     // Plugins' `player_food` for `con`, whose food is about to be `to` for `why`, by eating `item`
     // where it's that: what it's to be, or none where one leaves it as it is (CAL-2835).
-    fn food_let(mut self, con: mut Connection, to: i32, item: Tag?, why: str) -> i32? {
+    fn food_let(mut self, con: mut Connection, to: i32, item: Tag?, why: str, whole: i32) -> i32? {
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("food"), Tag.Int(to))
+        fields.insert(String("whole"), Tag.Int(whole))
         fields.insert(String("why"), Tag.Str(String(why)))
         if let stack = item { fields.insert(String("item"), bundle_unmarked(stack).0) }
         let outcome = self.client_player_event(mut con, EVENT_PLAYER_FOOD, fields)
@@ -106894,9 +106903,9 @@ impl Network {
             con.player.status.eat(nutrition, modifier)
             return
         }
-        let was = con.player.status.food
-        let to = (was + nutrition).max(0).min(20)
-        let now = self.food_let(mut con, to, item, why) else {
+        let whole = con.player.status.food + nutrition
+        let to = whole.max(0).min(20)
+        let now = self.food_let(mut con, to, item, why, whole) else {
             // Their client has fed them already.
             con.player.status.sent_food = -99999999
             return
@@ -106915,7 +106924,7 @@ impl Network {
         if s.exhaustion <= 4.0f32 or s.saturation > 0.0f32 or difficulty == 0 or s.food <= 0 or not self.plugins_listen(EVENT_PLAYER_FOOD) { return }
         let to = s.food - 1
         con.player.status.exhaustion = s.exhaustion - 4.0f32
-        if let now = self.food_let(mut con, to, none, "hunger") { con.player.status.food = now.max(0).min(20) }
+        if let now = self.food_let(mut con, to, none, "hunger", to) { con.player.status.food = now.max(0).min(20) }
     }
 
     // `entity_change_block` of the entity `id` of the level `d`, about to make the block at `at` `to`:
@@ -173124,7 +173133,7 @@ impl Network {
             let turn = Quatf.angle_axis(f64(angle * 0.017453292f32), ux, uy, uz)
             let shot = turn.transform(Vec3f { x: f32.nearest(vx), y: f32.nearest(vy), z: f32.nearest(vz) })
             if name == "minecraft:firework_rocket" {
-                self.crossbow_rocket(mut con, owner, crossbow, p.copy(), (f64(shot.x), f64(shot.y), f64(shot.z)), power, i)
+                if not self.crossbow_rocket(mut con, owner, crossbow, p.copy(), (f64(shot.x), f64(shot.y), f64(shot.z)), power, i, hand) { continue }
                 self.wear_worn(mut con, if hand == 1 { 1usize } else { 0usize }, 3)
                 let now = held_in(con, hand) else break
                 if count_of(now.copy()) <= 0 {
@@ -173155,10 +173164,13 @@ impl Network {
             self.thrower = some((owner, con.player.entity_id))
             self.shoots(con.player.entity_id, crossbow, item, hand, power / 3.0f32)
             let lent = self.spawns_by(con)
+            self.launch_refused = false
             self.add_arrow(d, a)
             self.spawned_by(mut con, lent)
             self.shot_asked = none
             self.thrower = none
+            // One plugins kept from flying is lost all the same, but doesn't wear the crossbow (CAL-2835).
+            if self.launch_refused { continue }
             if not con.player.removed {
                 self.item_sees(d, id, mut con)
             }
@@ -173204,7 +173216,7 @@ impl Network {
     // `shootProjectile`, its crossbow's shot heard, the `index`th; then added and seen,
     // `spawnProjectile`, a rocket having no weapon its enchantments would act from as it's
     // spawned.
-    fn crossbow_rocket(mut self, con: mut Connection, owner: (i64, i64), crossbow: Tag, stack: Tag, shot: (f64, f64, f64), power: f32, index: i32) {
+    fn crossbow_rocket(mut self, con: mut Connection, owner: (i64, i64), crossbow: Tag, stack: Tag, shot: (f64, f64, f64), power: f32, index: i32, hand: i32) -> bool {
         let d = con.player.dim
         let (flight, explosions) = self.rocket_facts(stack.copy())
         let id = self.take_entity_id()
@@ -173216,10 +173228,14 @@ impl Network {
         r.shoot(sx, sy, sz, power, 1.0f32)
         self.crossbow_shot_heard(mut con, index)
         self.thrower = some((owner, con.player.entity_id))
+        self.shoots(con.player.entity_id, crossbow, stack, hand, power / 3.0f32)
         let lent = self.spawns_by(con)
+        self.launch_refused = false
         self.add_thrown(d, r)
         self.spawned_by(mut con, lent)
+        self.shot_asked = none
         self.thrower = none
+        if self.launch_refused { return false }
         if not con.player.removed {
             self.item_sees(d, id, mut con)
         }
@@ -173227,6 +173243,7 @@ impl Network {
         // have no weapon argument for vanilla enchantment processing.
         let launcher = if self.hooks.has(EVENT_PLAYER_ACTION) { stack_item(some(crossbow.copy())) } else { String() }
         _ = self.projectile_spawned_by(mut con, d, id, stack.copy(), none, none, launcher: launcher)
+        return true
     }
 
     // `BowItem.use` of the bow in the player's hand `hand` (CAL-214): where they've something to
@@ -173415,10 +173432,13 @@ impl Network {
             self.thrower = some((owner, con.player.entity_id))
             self.shoots(con.player.entity_id, bow, item, hand, power / 3.0f32)
             let lent = self.spawns_by(con)
+            self.launch_refused = false
             self.add_arrow(d, a)
             self.spawned_by(mut con, lent)
             self.shot_asked = none
             self.thrower = none
+            // One plugins kept from flying is used up all the same, but doesn't wear the bow (CAL-2835).
+            if self.launch_refused { continue }
             if not con.player.removed {
                 self.item_sees(d, id, mut con)
             }
@@ -174256,8 +174276,12 @@ impl Network {
         var random = self.levels[d].lend_level_random()
         let pitch = 0.4f32 / (random.next_float() * 0.4f32 + 0.8f32)
         self.levels[d].give_back_level_random(random)
-        self.levels[d].play_sound_from_source(String("entity.fishing_bobber.throw"), x, y, z, NEUTRAL_SOURCE, 0.5f32, pitch)
-        self.send_level_events_with(d, mut con)
+        // Nobody hears a cast that plugins refuse, so where they're asked of it, it's heard once they were.
+        let asks = self.plugins_listen(EVENT_PLAYER_FISH)
+        if not asks {
+            self.levels[d].play_sound_from_source(String("entity.fishing_bobber.throw"), x, y, z, NEUTRAL_SOURCE, 0.5f32, pitch)
+            self.send_level_events_with(d, mut con)
+        }
         // Each no less than none, `getFishingTimeReduction` and `getFishingLuckBonus` (CAL-1135).
         let lure = java_int(self.player_value(mut con, held.copy(), "minecraft:fishing_time_reduction", 0.0f32).max(0.0f32) * 20.0f32)
         let luck = java_int(self.player_value(mut con, held.copy(), "minecraft:fishing_luck_bonus", 0.0f32)).max(0)
@@ -174268,12 +174292,17 @@ impl Network {
         let eyes = eyes_of(con.player)
         let hook = ThrownItem.hook_cast(id, seed, x, y + eyes, z, con.player.y_rot, con.player.x_rot, owner, luck, lure)
         self.thrower = some((owner, con.player.entity_id))
-        if self.plugins_listen(EVENT_PLAYER_FISH) { self.cast_asked = some(CastAsk { player: plugin_player(con), hand: hand }) }
+        if asks { self.cast_asked = some(CastAsk { player: plugin_player(con), hand: hand }) }
         let lent = self.spawns_by(con)
+        self.cast_refused = false
         self.add_thrown(d, hook)
         self.spawned_by(mut con, lent)
         self.thrower = none
         self.cast_asked = none
+        if asks and not self.cast_refused {
+            self.levels[d].play_sound_from_source(String("entity.fishing_bobber.throw"), x, y, z, NEUTRAL_SOURCE, 0.5f32, pitch)
+            self.send_level_events_with(d, mut con)
+        }
         // A cast plugins kept away leaves them free to cast again.
         if lent and not self.entity_present(d, id) {
             con.player.fishing = none
