@@ -151,7 +151,7 @@ När den är redo visar en terminal dess kort, här från en senare start:
   ›  Spelare    upp till 20
 ```
 
-En fil eller en pipe, som är hur hostingpaneler kör en server, får vanillas exakta rader i stället ([Konsolen](console.md)). Första starten skapar startcachen, `cache/boot.bin`, vilket tar ungefär 50 ms till, eller en halv sekund med nedladdningen. Senare starter läser den och lyssnar några millisekunder efter att de startat.
+En fil eller en pipe, som är hur hostingpaneler kör en server, får vanillas exakta rader i stället ([Konsolen](console.md)). Första starten skapar startcachen, `cache/boot.bin`, vilket tar ungefär en tiondels sekund till, eller en halv sekund med nedladdningen. Senare starter läser den och lyssnar inom en tiondels sekund.
 
 ## Släpp in spelare {#let-players-in}
 

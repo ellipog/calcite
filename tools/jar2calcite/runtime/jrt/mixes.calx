@@ -1,0 +1,204 @@
+module jrt.mixes
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{EMPTY_CHOICE, EXACT_CHOICE, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, ITEM_TYPE_CHOICE, LINKED_HASH_MAP, MATERIAL_CHOICE, NULL_POINTER_EXCEPTION, PAPER_POTION_BREWER, POTION_MIX, PREDICATE_CHOICE}
+import jrt.enums_bukkit.{whole_key}
+import jrt.game.{log_thrown, need}
+import jrt.happenings.{Happening, Reply}
+import jrt.items.{clone as clone_item, stack_nbt}
+import jrt.lists.{empty_list}
+import jrt.object.{hash_of, new_table, same, table_get, table_put, table_remove, text_of}
+import jrt.potions.{effect_refs, potion_effects, potion_key, type_create}
+import jrt.recipe_choices.{choice_tag, clone_choice, predicate_choice}
+import jrt.slots.{new_item}
+import jrt.stack.{Stack}
+import jrt.vm.{Vm}
+import jrt.work_events.{item_in}
+import std.nbt.{Tag}
+
+// Paper's `PotionMix`: what a brewing stand makes besides the game's own. The server has them, and asks
+// about a stack where a mix leaves it to the plugin.
+
+const KEY: usize = 0
+const RESULT: usize = 1
+const INPUT: usize = 2
+const INGREDIENT: usize = 3
+
+/// What the server takes for a place it's to ask about.
+const ASKS: str = "calcite:asks"
+
+fn null_clone(vm: mut Vm, class: str, name: str) -> Thrown {
+    return vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"org.bukkit.inventory.{class}.clone()\" because \"{name}\" is null")
+}
+
+/// It keeps copies.
+//@ io/papermc/paper/potion/PotionMix.<init>(Lorg/bukkit/NamespacedKey;Lorg/bukkit/inventory/ItemStack;Lorg/bukkit/inventory/RecipeChoice;Lorg/bukkit/inventory/RecipeChoice;)V
+pub fn init_mix(vm: mut Vm, this: Ref, key: Ref, result: Ref, input: Ref, ingredient: Ref) ! Thrown {
+    vm.put_r(this, KEY, key)
+    if result == NULL { fail null_clone(mut vm, "ItemStack", "result") }
+    let made = try clone_item(mut vm, result)
+    vm.put_r(this, RESULT, made)
+    for (at, given, name) in [(INPUT, input, "input"), (INGREDIENT, ingredient, "ingredient")] {
+        if given == NULL { fail null_clone(mut vm, "RecipeChoice", name) }
+        // A plugin's own kind of choice stays the same object.
+        let kept = if is_known(vm, given) or vm.is_a(given, EMPTY_CHOICE) or vm.is_a(given, PREDICATE_CHOICE) { try clone_choice(mut vm, given) } else { given }
+        vm.put_r(this, at, kept)
+    }
+}
+
+//@ io/papermc/paper/potion/PotionMix.toString()Ljava/lang/String;
+pub fn mix_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (result, input, ingredient) = (try vm.get_r(this, RESULT), try vm.get_r(this, INPUT), try vm.get_r(this, INGREDIENT))
+    let made = try text_of(mut vm, result)
+    let base = try text_of(mut vm, input)
+    let added = try text_of(mut vm, ingredient)
+    return vm.new_text("PotionMix\{result={made}, base={base}, addition={added}\}")
+}
+
+//@ io/papermc/paper/potion/PotionMix.equals(Ljava/lang/Object;)Z
+pub fn same_mix(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    if other == NULL or not vm.is_a(other, POTION_MIX) {
+        return false
+    }
+    for at in KEY..INGREDIENT + 1 {
+        let (a, b) = (try vm.get_r(this, at), try vm.get_r(other, at))
+        if not try same(mut vm, a, b) {
+            return false
+        }
+    }
+    return true
+}
+
+//@ io/papermc/paper/potion/PotionMix.hashCode()I
+pub fn mix_hash(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    var h = 1
+    for at in KEY..INGREDIENT + 1 {
+        let part = try vm.get_r(this, at)
+        h = h * 31 + (try hash_of(mut vm, part))
+    }
+    return h
+}
+
+/// The choice of whatever `asked` says yes to. It's shown as a stone.
+//@ io/papermc/paper/potion/PotionMix.createPredicateChoice(Ljava/util/function/Predicate;)Lorg/bukkit/inventory/RecipeChoice;
+pub fn by_rule(vm: mut Vm, asked: Ref) -> Ref ! Thrown {
+    let shown = new_item(mut vm, Stack.new("minecraft:stone", 1))
+    return try predicate_choice(mut vm, asked, shown)
+}
+
+// The brewer, one for the plugin. It has the mixes the plugin added by their IDs.
+
+//@ org/bukkit/Server.getPotionBrewer()Lorg/bukkit/potion/PotionBrewer;
+pub fn get_brewer(vm: mut Vm, _this: Ref) -> Ref {
+    return vm.single(PAPER_POTION_BREWER)
+}
+
+fn mixes(vm: mut Vm, brewer: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(brewer, 0)
+    if had != NULL {
+        return had
+    }
+    let made = new_table(mut vm, LINKED_HASH_MAP, true)
+    vm.put_r(brewer, 0, made)
+    return made
+}
+
+// Whether the server can look at a stack itself for the choice. It asks for any other kind.
+fn is_known(vm: Vm, choice: Ref) -> bool {
+    return vm.is_a(choice, MATERIAL_CHOICE) or vm.is_a(choice, EXACT_CHOICE) or vm.is_a(choice, ITEM_TYPE_CHOICE)
+}
+
+fn place_tag(vm: mut Vm, choice: Ref) -> Tag ! Thrown {
+    return if is_known(vm, choice) { try choice_tag(mut vm, choice) } else { Tag.String(ASKS) }
+}
+
+//@ org/bukkit/potion/PotionBrewer.addPotionMix(Lio/papermc/paper/potion/PotionMix;)V
+pub fn add_mix(vm: mut Vm, this: Ref, mix: Ref) ! Thrown {
+    if mix == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"io.papermc.paper.potion.PotionMix.getKey()\" because \"potionMix\" is null")
+    }
+    let (key, result) = (try vm.get_r(mix, KEY), try vm.get_r(mix, RESULT))
+    try vm.not_null(key)
+    let name = try whole_key(vm, key)
+    let (input, ingredient) = (try vm.get_r(mix, INPUT), try vm.get_r(mix, INGREDIENT))
+    var m: LinkedMap<String, Tag> = LinkedMap()
+    m.insert("input", try place_tag(mut vm, input))
+    m.insert("ingredient", try place_tag(mut vm, ingredient))
+    m.insert("result", (try stack_nbt(vm, result)) ?? Tag.End)
+    if let refused = vm.host.bags.add_mix(name.copy(), Tag.Compound(m)) {
+        if refused == "there" {
+            fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Duplicate recipe ignored with ID ResourceKey[minecraft:recipe / {name}]")
+        }
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Can't add the potion mix {name}: {refused}")
+    }
+    let all = try mixes(mut vm, this)
+    let id = vm.new_text(name)
+    _ = try table_put(mut vm, all, id, mix)
+}
+
+//@ org/bukkit/potion/PotionBrewer.removePotionMix(Lorg/bukkit/NamespacedKey;)V
+pub fn remove_mix(vm: mut Vm, this: Ref, key: Ref) ! Thrown {
+    try need(mut vm, key, "recipeKey cannot be null")
+    let name = try whole_key(vm, key)
+    _ = vm.host.bags.remove_mix(name.copy())
+    let all = try mixes(mut vm, this)
+    let id = vm.new_text(name)
+    _ = try table_remove(mut vm, all, id)
+}
+
+//@ org/bukkit/potion/PotionBrewer.resetPotionMixes()V
+pub fn reset_mixes(vm: mut Vm, this: Ref) ! Thrown {
+    vm.host.bags.reset_mixes()
+    try vm.set_r(this, 0, NULL)
+}
+
+//@ org/bukkit/potion/PotionBrewer.createEffect(Lorg/bukkit/potion/PotionEffectType;II)Lorg/bukkit/potion/PotionEffect;
+pub fn create_effect(vm: mut Vm, _this: Ref, kind: Ref, duration: i32, amplifier: i32) -> Ref ! Thrown {
+    try vm.not_null(kind)
+    return try type_create(mut vm, kind, duration, amplifier)
+}
+
+/// Numbers no longer stand for potions, so there are none.
+//@ org/bukkit/potion/PotionBrewer.getEffectsFromDamage(I)Ljava/util/Collection;
+pub fn effects_of_number(vm: mut Vm, _this: Ref, _number: i32) -> Ref {
+    return empty_list(mut vm)
+}
+
+/// The effects of a potion. Paper looks for its stronger or longer one by a name it can't have.
+//@ org/bukkit/potion/PotionBrewer.getEffects(Lorg/bukkit/potion/PotionType;ZZ)Ljava/util/Collection;
+pub fn get_effects(vm: mut Vm, _this: Ref, kind: Ref, upgraded: bool, extended: bool) -> Ref ! Thrown {
+    if kind == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"org.bukkit.potion.PotionType.getKey()\" because \"type\" is null")
+    }
+    let key = try potion_key(vm, kind)
+    if upgraded or extended {
+        let name = "{if upgraded { "strong" } else { "long" }}_{key}"
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Non [a-z0-9_-./] character in key '{name}' at index {name.find(":") ?? 0} (':', bytes: [58])")
+    }
+    let refs = effect_refs(mut vm, potion_effects(key))
+    return vm.new_list(refs)
+}
+
+fn answer(vm: mut Vm, e: Happening) -> bool ! Thrown {
+    let name = e.text("mix") else return false
+    let brewer = vm.single(PAPER_POTION_BREWER)
+    let all = try mixes(mut vm, brewer)
+    let id = vm.new_text(name)
+    let mix = try table_get(mut vm, all, id)
+    if mix == NULL {
+        return false
+    }
+    let choice = try vm.get_r(mix, if e.flag("ingredient") { INGREDIENT } else { INPUT })
+    let item = item_in(mut vm, e, "item")
+    // Any choice is a `Predicate`, the plugin's own kinds too.
+    return (try (vm.hooks.test_one)(mut vm, choice, item)) != 0
+}
+
+/// A stand has a stack that a mix may take.
+//@on brew_mix +addPotionMix
+pub fn on_mix(vm: mut Vm, e: Happening, reply: mut Reply) {
+    match answer(mut vm, e) {
+        ok(yes) => if yes { reply.set("takes", Tag.Byte(1i8)) },
+        err(why) => log_thrown(mut vm, "ERROR", "Could not ask a potion mix about an item", why),
+    }
+}

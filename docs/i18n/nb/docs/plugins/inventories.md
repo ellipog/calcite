@@ -336,6 +336,7 @@ Disse hendelsene kommer før noe skjer i en meny eller med et item, og en behand
 | --- | --- |
 | `recipe_add`, `recipe_remove` | Legger til en oppskrift, skrevet som i en datapakke, eller tar bort en hvilken som helst. |
 | `recipe_reset` | Tilbake til datapakkenes egne. |
+| `brew_mix_add`, `brew_mix_remove`, `brew_mix_reset` | Legger til en blanding for bryggestativer, tar bort en, eller tar bort alle. En blanding kan spørre pluginen om hver stabel, med hendelsen `brew_mix`. |
 | `recipe_names`, `recipe_read` | ID-en til alle oppskriftene, og én av dem. |
 | `recipe_match` | Hva et rutenett med items lager. |
 | `recipe_book_read`, `recipe_book_change` | Oppskriftene en spiller kan. |

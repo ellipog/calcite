@@ -1,0 +1,101 @@
+// What a plugin sets up for TLS and only keeps: `SSLParameters`, servers' names, and who's trusted. What's thrown is by
+// Java's documentation.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CERTIFICATE_IMPL, PATH_TRUST_PARAMETERS, PKIXBUILDER_PARAMETERS, PKIXPARAMETERS, SNIHOST_NAME, SSLPARAMETERS, STRING_ARRAY, TRUST_ANCHOR}
+import jrt.iterators.{array_items}
+import jrt.object.{text_of}
+import jrt.sets.{fixed_set}
+import jrt.tls
+import jrt.tls_setup as setup
+import jrt.vm.{Vm}
+
+fn main() {
+    var vm = start()
+    parameters(mut vm)!
+    names(mut vm)!
+    trusts(mut vm)!
+    println("tls_setup: all passed")
+}
+
+fn t(vm: mut Vm, s: str) -> Ref {
+    return vm.new_text(String(s))
+}
+
+fn threw(vm: mut Vm, e: Thrown, want: str) {
+    let o = vm.caught(e)
+    let got = text_of(mut vm, o)!
+    assert(got == want, "threw `{got}`, not `{want}`")
+}
+
+fn parameters(vm: mut Vm) ! Thrown {
+    let p = vm.new_object(SSLPARAMETERS)
+    setup.parameters_init(mut vm, p)
+    assert(try setup.get_ciphers(mut vm, p) == NULL and try setup.get_protocols(mut vm, p) == NULL, "nothing is set")
+    assert(try vm.array_length(try setup.get_applications(mut vm, p)) == 0 and try setup.get_again(vm, p), "but for what Java begins with")
+    let http2 = t(mut vm, "h2")
+    let http1 = t(mut vm, "http/1.1")
+    let array = vm.new_array_of(STRING_ARRAY, [http2, http1])
+    try setup.set_applications(mut vm, p, array)
+    try vm.store_r(array, 0, NULL)
+    let kept = try array_items(vm, try setup.get_applications(mut vm, p))
+    assert(try vm.text(kept[0]) == "h2", "it keeps a copy")
+    if let err(e) = setup.set_applications(mut vm, p, array) { threw(mut vm, e, "java.lang.IllegalArgumentException: An element of protocols was null/empty") } else { panic("null is no protocol") }
+    try setup.set_wants(mut vm, p, true)
+    try setup.set_needs(mut vm, p, true)
+    assert(try setup.get_needs(vm, p) and not (try setup.get_wants(vm, p)), "to need a client's certificate takes back to want one")
+    if let err(e) = setup.set_largest(mut vm, p, -1) { threw(mut vm, e, "java.lang.IllegalArgumentException: The maximum packet size cannot be negative") } else { panic("less than nothing") }
+}
+
+fn host(vm: mut Vm, name: str) -> Ref ! Thrown {
+    let o = vm.new_object(SNIHOST_NAME)
+    let a1 = t(mut vm, name)
+    try setup.host_name_init(mut vm, o, a1)
+    return o
+}
+
+fn names(vm: mut Vm) ! Thrown {
+    let one = try host(mut vm, "Example.com")
+    let other = try host(mut vm, "example.COM")
+    assert(try setup.host_name_equals(vm, one, other) and try setup.host_name_hash(vm, one) == try setup.host_name_hash(vm, other), "whatever the case")
+    assert(try text_of(mut vm, one) == "type=host_name (0), value=Example.com", "its text")
+    for (wrong, why) in [("", "Server name value of host_name cannot be empty"), ("a.", "Server name value of host_name cannot have the trailing dot"), ("a_b", "Contains non-LDH ASCII characters")] {
+        if let err(e) = host(mut vm, wrong) { assert((try vm.text(vm.peek_r(vm.caught(e), 0))) == why, "{wrong} is no host") } else { panic("{wrong} is no host") }
+    }
+    let p = vm.new_object(SSLPARAMETERS)
+    let a1 = vm.new_list([one, other])
+    if let err(e) = setup.set_server_names(mut vm, p, a1) { threw(mut vm, e, "java.lang.IllegalArgumentException: Duplicated server name of type 0") } else { panic("two hosts") }
+    let a2 = vm.new_list([one])
+    try setup.set_server_names(mut vm, p, a2)
+    let a3 = try setup.get_server_names(vm, p)
+    assert(try text_of(mut vm, a3) == "[type=host_name (0), value=Example.com]", "one")
+}
+
+fn trusts(vm: mut Vm) ! Thrown {
+    let empty = try fixed_set(mut vm, [], true)
+    let path = vm.new_object(PKIXPARAMETERS)
+    if let err(e) = setup.path_init(mut vm, path, empty) { threw(mut vm, e, "java.security.InvalidAlgorithmParameterException: the trustAnchors parameter must be non-empty") } else { panic("nobody to trust") }
+    // Any object stands for a certificate where nobody looks into it.
+    let certificate = vm.new_object(CERTIFICATE_IMPL)
+    let anchor = vm.new_object(TRUST_ANCHOR)
+    try setup.anchor_init(mut vm, anchor, certificate, NULL)
+    let build = vm.new_object(PKIXBUILDER_PARAMETERS)
+    let a1 = try fixed_set(mut vm, [anchor], true)
+    try setup.build_init(mut vm, build, a1, NULL)
+    assert(try setup.asks_revoked(vm, build) and try setup.rejects_qualifiers(vm, build) and try setup.get_longest(vm, build) == 5, "as Java begins")
+    let given = vm.new_object(PATH_TRUST_PARAMETERS)
+    try setup.path_trust_init(mut vm, given, build)
+    let a2 = t(mut vm, "PKIX")
+    let a3 = t(mut vm, "SunJSSE")
+    let factory = try setup.trust_factory_from(mut vm, a2, a3)
+    let a4 = t(mut vm, "PKIX")
+    let a5 = t(mut vm, "BC")
+    if let err(e) = setup.trust_factory_from(mut vm, a4, a5) { threw(mut vm, e, "java.security.NoSuchProviderException: no such provider: BC") } else { panic("BC isn't here") }
+    try setup.trust_init_parameters(mut vm, factory, given)
+    let managers = try array_items(vm, try tls.trust_managers(mut vm, factory))
+    let roots = try array_items(vm, try tls.issuers(mut vm, managers[0]))
+    assert(roots.len() == 1 and roots[0] == certificate, "a trust manager knows who it was told to trust")
+    try tls.trust_init(mut vm, factory, NULL)
+    let usual = try array_items(vm, try tls.trust_managers(mut vm, factory))
+    assert((try vm.array_length(try tls.issuers(mut vm, usual[0]))) == 0, "and nothing of the system's roots")
+}
