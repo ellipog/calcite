@@ -34,7 +34,7 @@ import world.clip.{border_collides}
 import world.damage.{BYPASSES_INVULNERABILITY, DamageTypes, IS_FIRE, resists}
 import world.entity_data.{EntityData, floating_data}
 import world.menu.{is_bundle_item}
-import world.inside.{Acted, BlockEffect, CLEAR_FREEZE, Collector, EXTINGUISH, FIRE_IGNITE, FREEZE, LAVA_IGNITE, Gateways, Inside, Movement, Rain, Told, Touched, bubble_open_above, fluid_effects, inside_told_for, touch_block_with}
+import world.inside.{Acted, BlockEffect, CLEAR_FREEZE, Collector, EXTINGUISH, FIRE_IGNITE, FREEZE, LAVA_IGNITE, Gateways, Inside, Movement, Rain, Told, Touched, bubble_open_above, fluid_effects, inside_told_for, risen, touch_block_with}
 import world.pos.{BlockPos}
 import world.event_source.{EventSource}
 import world.movement.{MovementStates, WHO_ITEM, cut_tiny}
@@ -332,6 +332,12 @@ impl ItemEntity {
                                         self.body.last_moves = [Movement { from: (x, y, z), to: (fx, y, fz) }]
                                     }
                                 }
+                                self.body.ask_rain(blocks)
+                                // The block whose friction slows it, which the rain's look may have pushed out
+                                // of the 4 chunks last asked for.
+                                if step4 and blocks.rains_at_all() {
+                                    _ = blocks.collision_state(bx, by - 1, bz)
+                                }
                                 self.merge_due = next_tc % 40 == 0
                                 self.resting_air_fast = true
                                 return
@@ -436,6 +442,7 @@ impl ItemEntity {
                         if self.body.owned {
                             self.body.accumulate_fall(ny - y)
                         }
+                        self.body.ask_rain(blocks)
                         let air_drag = f64(0.98f32)
                         self.body.vx = ovx * air_drag
                         self.body.vy = vy1 * air_drag
@@ -575,7 +582,7 @@ impl ItemEntity {
         if not self.body.posted.is_empty() {
             for (event, at) in self.body.take_posted() {
                 let made_by = EventSource { id: self.body.id, uuid: some(self.body.uuid), dampens: self.body.dampens }
-                self.act(Acted.GameEventBy((event.copy(), at, none, made_by)), sounds.len())
+                self.act(Acted.GameEventBy((event.copy(), at, none, made_by, true)), sounds.len())
             }
         }
         if self.body.fire > 0 {
@@ -664,9 +671,14 @@ impl ItemEntity {
 
     /// The rest of its tick, after it's looked to merge: its age, its fluids again, whether its
     /// motion changed enough to send, and its going at 6000 ticks.
-    pub fn tick_after<B: CollisionBlocks>(mut self, f: Facts, t: BodyFacts, blocks: B, fast_lava: bool, sounds: mut List<EntitySound>) {
+    pub fn tick_after<B: CollisionBlocks + Rain>(mut self, f: Facts, t: BodyFacts, blocks: B, fast_lava: bool, sounds: mut List<EntitySound>) {
         if self.resting_air_fast {
             self.resting_air_fast = false
+            // It's in no fluid, but in the rain the chunks about it are looked at again all the same, as the
+            // rain's look may have pushed one out of the 4 last asked for (CAL-3053).
+            if blocks.rains_at_all() {
+                _ = self.body.update_fluids(f, t, blocks, fast_lava, true, mut sounds)
+            }
             if self.age != INFINITE_LIFETIME {
                 self.age += 1
             }
@@ -687,7 +699,7 @@ impl ItemEntity {
         if not self.body.posted.is_empty() {
             for (event, at) in self.body.take_posted() {
                 let made_by = EventSource { id: self.body.id, uuid: some(self.body.uuid), dampens: self.body.dampens }
-                self.act(Acted.GameEventBy((event.copy(), at, none, made_by)), sounds.len())
+                self.act(Acted.GameEventBy((event.copy(), at, none, made_by, true)), sounds.len())
             }
         }
         self.body.needs_sync = self.body.needs_sync or any
@@ -753,7 +765,7 @@ impl ItemEntity {
         self.body.sync_velocity = true
         self.health = i32.saturate(f32.nearest(self.health) - amount)
         let at = (self.body.x, self.body.y, self.body.z)
-        self.act(Acted.GameEventBy((String("minecraft:entity_damage"), at, none, by)), heard)
+        self.act(Acted.GameEventBy((String("minecraft:entity_damage"), at, none, by, false)), heard)
         if self.health <= 0 {
             let held = self.contents(items)
             if not held.is_empty() {
@@ -863,14 +875,10 @@ impl ItemEntity {
         let asked = blocks.intersections_asked()
         let (inside, said) = inside_told_for(f, t.inside, blocks, self.body.last_moves, self.body.width, self.body.height, self.body.fall, asked)
         if inside.is_empty() and not asked and not self.body.owned and not lit and not froze and self.body.fire == 0 {
+            self.body.ask_rain(blocks)
             return
         }
-        var move_dy = 0.0
-        if self.body.owned {
-            for mv in self.body.last_moves {
-                move_dy = move_dy + (mv.to.1 - mv.from.1)
-            }
-        }
+        let move_dy = if self.body.owned { risen(self.body.last_moves) } else { 0.0 }
         self.apply_inside(f, t, types, items, blocks, inside, said, lit, immune, was, move_dy, asked, mut sounds)
     }
 
@@ -888,14 +896,10 @@ impl ItemEntity {
         let asked = blocks.intersections_asked()
         let (inside, said) = inside_told_for(f, t.inside, blocks, moves, self.body.width, self.body.height, self.body.fall, asked)
         if inside.is_empty() and not asked and not self.body.owned and not lit and not froze and self.body.fire == 0 {
+            self.body.ask_rain(blocks)
             return
         }
-        var move_dy = 0.0
-        if self.body.owned {
-            for mv in moves {
-                move_dy = move_dy + (mv.to.1 - mv.from.1)
-            }
-        }
+        let move_dy = if self.body.owned { risen(moves) } else { 0.0 }
         self.apply_inside(f, t, types, items, blocks, inside, said, lit, immune, was, move_dy, asked, mut sounds)
     }
 
@@ -1017,21 +1021,11 @@ impl ItemEntity {
         } else if asked and not self.body.removed {
             self.tell_met(told.rest(), sounds.len())
         }
-        // `Entity.applyEffectsFromBlocks` (`Entity.java:975-983`, `ItemEntity.java:150`, 26.4):
-        // accumulate fallDistance and run `checkFallDamage` (including `HoneyBlock.fallOn` and
-        // `HIT_GROUND`) along `moves` (including `applyEffectsFromBlocksForLastMovements`).
-        if self.body.owned {
-            self.body.check_fall_now(f, t, blocks, move_dy)
-            if let (a, heard) = self.body.honey_fall_act(mut sounds) {
-                self.act(a, heard)
-            }
-            if let state = self.body.hit_ground.take() {
-                let by = self.body.event_source(none)
-                let at = (self.body.x, self.body.y, self.body.z)
-                self.act(Acted.GameEventBy((String("minecraft:hit_ground"), at, some(state), by)), sounds.len())
-            }
+        // Its fall along `moves`, `applyEffectsFromBlocksForLastMovements`'s too.
+        for (a, heard) in self.body.land(f, t, blocks, move_dy, none, mut sounds) {
+            self.act(a.copy(), heard)
         }
-        let rained = if self.body.fire > 0 { self.body.in_rain(blocks) } else { false }
+        let rained = self.body.doused_by_rain(blocks)
         let freezing = was.1 and not self.body.extras.is_empty() and self.body.extras.contains("TicksFrozen")
         if rained or was.0 or was.1 or self.body.fire != 0 or was.2 != 0 {
             self.body.after_inside(immune, was, freezing, rained, mut sounds)
@@ -1123,7 +1117,7 @@ impl ItemEntity {
         var kept = List<Acted>()
         var kept_after = List<usize>()
         for k in 0..self.acted.len() {
-            if let Acted.GameEventBy((event, at, _, by)) = self.acted[k] {
+            if let Acted.GameEventBy((event, at, _, by, _)) = self.acted[k] {
                 if event == "minecraft:entity_damage" {
                     out.push((at, by))
                     continue
