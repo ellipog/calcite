@@ -148,8 +148,10 @@ Namnet är 1 till 64 bokstäver, siffror, `_`, `-` och `.`, stavat som mappen he
 | `data_folder_make(path)` | Skapar en mapp och de som saknas på vägen. 1 om den skapades, 0 om den fanns. |
 | `data_folder_remove(path)` | Tar bort en fil eller en tom mapp. |
 | `data_folder_rename(from, to)` | Flyttar en fil eller mapp. En fil ersätter en fil. |
+| `data_folder_space(path)` | En `DataFolderSpace`: hur stor disken är, hur mycket av den som är ledigt och hur mycket servern kan fylla. |
+| `data_folder_set_modified(path, modified)` | Sätter när en fil eller mapp senast ändrades, i millisekunder sedan 1970. |
 
-De fungerar i en region, i den globala instansen och i `NetCtx`. En sökväg är relativ till mappen, har `/` mellan namnen och är högst 512 byte. En tom sökväg är själva mappen, för `stat`, `list` och `make`. `write`, `append` och `rename` skapar inte mappen som en fil ska ligga i. När ett anrop misslyckas säger `last_error` varför, till exempel `plugins/SetHome/homes.yml: not found`:
+De fungerar i en region, i den globala instansen och i `NetCtx`. En sökväg är relativ till mappen, har `/` mellan namnen och är högst 512 byte. En tom sökväg är själva mappen, för `stat`, `list`, `make` och `space`. `write`, `append` och `rename` skapar inte mappen som en fil ska ligga i. När ett anrop misslyckas säger `last_error` varför, till exempel `plugins/SetHome/homes.yml: not found`:
 
 | Status | När |
 | --- | --- |

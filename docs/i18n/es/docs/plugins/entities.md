@@ -185,7 +185,7 @@ Estas son para cualquier entidad:
 | `kill` | La mata. | `type`. |
 | `effect`, `remove_effect` | Da un efecto o quita uno. Responde `changed`. | `id`, `duration` en ticks, `amplifier` y `flags`, como en `entity_add_effect`. `remove_effect` sin `id` los quita todos. |
 | `ride` | La monta en algo o la baja. Devuelve `conflict` donde no puede. | `on`, o nada para bajar. |
-| `state` | Cambia lo que está haciendo. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing` e `invisible`, 0 o 1, `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` y `stingers`, y las palabras de [Estados](#states). |
+| `state` | Cambia lo que está haciendo. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing`, `invisible` y `visual_only` de un rayo, 0 o 1, `no_physics` para atravesar bloques, un jugador hasta su siguiente tick, `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` y `stingers`, y las palabras de [Estados](#states). |
 | `swing` | Mueve una mano. | `hand`. |
 | `event`, `animate`, `hurt_look` | Muestra a quienes la ven un evento de entidad, una animación o la sacudida roja del daño. | `event`, `action` o `yaw`. |
 | `by_default` | Si la ven los jugadores a los que ningún plugin se la ha mostrado ni ocultado. | `on`, 0 o 1. |
@@ -247,6 +247,7 @@ Una acción cuyo nombre empieza por `get_` solo mira y responde con lo que encon
 | --- | --- | --- |
 | `get_data` | Los datos guardados de la entidad. | `keys`, una lista, para recibir solo esas. |
 | `get_state` | Las palabras de [Estados](#states) que tiene. | `of`, una lista de palabras. |
+| `get_synced` | `values`, un array de bytes por cada valor que los clientes tienen de ella: su ID, 1 si no es el valor por defecto o 0, y luego el ID de su serializador y el valor tal como van en `set_entity_data`. | |
 | `get_viewers` | `viewers`, los UUID de los jugadores cuyos clientes la tienen, y `by_default`. | |
 | `get_guards` | `guards`, lo que cada tipo de protección quitaría de un daño. | `type` y `amount`. |
 | `get_sees` | 1, o 0 donde un plugin oculta algo al jugador. | `uuid`. |

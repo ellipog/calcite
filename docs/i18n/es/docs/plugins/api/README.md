@@ -169,7 +169,7 @@ El plugin solicita capacidades en `plugin.toml`. Por defecto las recibe todas, s
 | `net_http` | 13 | no | Envía solicitudes HTTP y HTTPS a otros hosts. |
 | `sockets` | 14 | no | Abre conexiones TCP, UDP y WebSocket. |
 | `raw_packets` | 15 | no | Lee, cambia y cancela los paquetes sin procesar que envían y reciben los clientes, envía esos paquetes y cambia los saludos de conexión. |
-| `auth` | 16 | no | Decide el acceso como proveedor de autenticación. |
+| `auth` | 16 | no | Decide el acceso como proveedor de autenticación, o deja entrar a un jugador con otro nombre o UUID. |
 | `modded_clients` | 17 | no | Registra canales de cargas personalizadas y tareas de configuración, envía cargas personalizadas, reasigna IDs de registro por conexión, registra objetos sin `base` que solo muestra un cliente con mods, registra bloques que se muestran de forma distinta en un cliente vanilla que en el servidor y registra entidades cuyas dimensiones difieren de su `template` vanilla. |
 | `session_op` | 18 | no | Anula los niveles de operador de los jugadores conectados hasta la desconexión. Con `require-trusted-plugins=true` requiere una concesión explícita, incluso para los plugins de confianza. |
 | `management_rpc` | 19 | no | Registra métodos en la API JSON-RPC del servidor de administración. Sus clientes los llaman con el secreto de administración. |
@@ -202,7 +202,7 @@ Un `plugin.wasm` que importe alguna de estas funciones de `calcite_v1` debe soli
 | `sqlite` | `async_sql` |
 | `registries` | `registry_register`, `block_states_register`, `recipe_register` |
 | `providers` | `provider_claim`, `permission_invalidate`, `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target`, `mob_attack`, `goal_remove`, `goal_move`, `goal_add`, `path_malus_set`, `path_block_type_set`, `provider_claim_ops`, `worldgen_claim`, `brain_sensor_edit`, `brain_behavior_edit` |
-| `dynamic_worlds` | `world_create`, `world_unload`, `storage_claim`, `world_open_state`, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove`, `storage_file_sync`, `world_snapshot`, `world_rollback`, `world_delete`, `storage_file_read_at`, `storage_file_write_at`, `storage_file_size`, `storage_current_handle`, `world_open`, `world_close` |
+| `dynamic_worlds` | `world_create`, `world_unload`, `storage_claim`, `world_open_state`, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove`, `storage_file_sync`, `world_snapshot`, `world_rollback`, `world_delete`, `storage_file_read_at`, `storage_file_write_at`, `storage_file_size`, `storage_current_handle`, `world_open`, `world_close`, `terrain_next`, `terrain_make` |
 | `console` | `command_run_console`, `server_set_setting` |
 | `net_http` | `async_http` |
 | `sockets` | `async_socket` |
@@ -218,7 +218,7 @@ Un `plugin.wasm` que importe alguna de estas funciones de `calcite_v1` debe soli
 | `mining_observer` | `player_mining_views`, `mining_visibility_settings`, `mining_visibility_stats` |
 | `visibility_control` | `player_visibility_profile`, `player_set_visibility_profile` |
 | `hold_tick` | `async_wait` |
-| `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename`, `database_open`, `database_close`, `database_run`, `database_prepare`, `database_step`, `database_reset`, `database_set`, `database_columns`, `database_copy`, `database_result` |
+| `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename`, `database_open`, `database_close`, `database_run`, `database_prepare`, `database_step`, `database_reset`, `database_set`, `database_columns`, `database_copy`, `database_result`, `data_folder_space`, `data_folder_set_modified` |
 
 ## Exportaciones {#exports}
 

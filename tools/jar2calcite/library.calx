@@ -46,7 +46,8 @@ import tools.repo.{root}
 // converted plugin then hears that server event if it listens to one of the classes, or to one above
 // them, so the line names each that the function makes. `.` in the server's place is for the classes the
 // library tells of itself. A word with a `+` before it is a method of Bukkit's by its name: a plugin
-// that calls it hears the event too, for what the library has to know of it, whoever listens.
+// that calls it hears the event too, for what the library has to know of it, whoever listens. With a
+// class after the `+`, a plugin that has a class of its own below that one does.
 //
 // A method that only gets, sets or fills in what an event or the like holds is a line under its class's,
 // with two spaces before it, the function in `jrt.event_parts` that does it, and that function's word:
@@ -96,6 +97,11 @@ pub struct LibClass {
     pub interfaces: List<String>
     /// The interfaces it has that are in a jar and not in the library: see `Program.join`.
     pub from_jars: List<String> = []
+    /// The place of the object it's around, which gets the calls of those interfaces that the class has
+    /// no function for, or -1.
+    pub around: i32 = -1
+    /// Whether code that goes over its methods or its fields finds all that the library has of it.
+    pub is_open: bool = false
     pub is_interface: bool
     /// How many references and numbers the runtime keeps in each of its objects.
     pub refs: i32
@@ -115,8 +121,10 @@ pub struct Bringer {
     pub event: String
     /// Bukkit's classes for it.
     pub classes: List<String>
-    /// The names of Bukkit's methods that need it, whatever the plugin listens to.
+    /// The names of Bukkit's methods that need it, and Bukkit's classes that need it where the plugin has
+    /// one of its own below them, whatever it listens to.
     pub calls: List<String> = []
+    pub kinds: List<String> = []
     pub module_name: String
     pub name: String
     /// Whether the server's told something back.
@@ -143,6 +151,8 @@ pub struct Lib {
     parts: List<(String, String, String, String)> = []
     // The line of each function that a `//@` line names, by its module and name.
     fn_lines: Map<String, String> = Map()
+    // What `CLASS.name(parameters)` gives, for each function that gives an object, without its `L` and `;`.
+    results: Map<String, List<String>> = Map()
     /// The runtime's own files, by their path in it, with their text.
     pub files: List<(String, String)>
     /// What functions that can wait wait for, and the place of each by `module.function`, also of those
@@ -169,6 +179,7 @@ pub fn read_library(dir: String) -> Lib ! Error {
     }
     try lib.add_parts()
     lib.add_statics()
+    lib.add_results()
     try lib.read_waits()
     try lib.read_uses()
     // The list grows as each file adds what it imports.
@@ -274,8 +285,8 @@ impl Lib {
         self.reach = read_reach(texts, constants, names)
     }
 
-    // `class NAME [as CONSTANT] [: SUPER] [< INTERFACES] [list] [refs N] [prims N] [words ...]`, or
-    // `interface` or `array`.
+    // `class NAME [as CONSTANT] [: SUPER] [< INTERFACES] [open] [list] [refs N] [prims N] [words ...]`,
+    // or `interface` or `array`.
     fn read_classes(mut self, file: String, text: String) ! Error {
         var last = String()
         var comes_with: List<String> = []
@@ -315,8 +326,13 @@ impl Lib {
                     c.refs = i32.parse(next) ?? 0
                 } else if word == "prims" {
                     c.prims = i32.parse(next) ?? 0
+                } else if word == "around" {
+                    c.around = i32.parse(next) ?? 0
                 } else if word == "list" {
                     c.has_list = true
+                    at -= 1
+                } else if word == "open" {
+                    c.is_open = true
                     at -= 1
                 } else if word == "words" {
                     c.words = words[at + 1..].copy()
@@ -360,6 +376,9 @@ impl Lib {
                 if self.by_name.contains(up) {
                     fail "{c.name} has {up} from a jar, but the library has that itself, so it goes after `<`"
                 }
+            }
+            if c.around >= 0 and (c.from_jars.is_empty() or c.around >= c.refs) {
+                fail "{c.name} is around the object in place {c.around}, so it needs that place in `refs` and an interface after `<<`"
             }
             if not c.super_name.is_empty() and not self.by_name.contains(c.super_name) {
                 fail "{c.name} extends the unknown {c.super_name}"
@@ -489,8 +508,12 @@ impl Lib {
                 }
                 var classes: List<String> = []
                 var calls: List<String> = []
+                var kinds: List<String> = []
                 for word in words[1..] {
-                    if word.starts_with("+") {
+                    if word.starts_with("+") and word.contains("/") {
+                        if not self.by_name.contains(word[1..]) { fail "line {i + 1}: there's no class {word[1..]}" }
+                        kinds.push(word[1..].copy())
+                    } else if word.starts_with("+") {
                         calls.push(word[1..].copy())
                     } else if self.by_name.contains(word) {
                         classes.push(word.copy())
@@ -499,7 +522,7 @@ impl Lib {
                     }
                 }
                 // The function is the next one, and its own `//@` lines can come between.
-                self.bringers.push(Bringer { event: if words[0] == "." { "" } else { words[0].copy() }, classes: classes, calls: calls, module_name: module_name.copy(), name: "" })
+                self.bringers.push(Bringer { event: if words[0] == "." { "" } else { words[0].copy() }, classes: classes, calls: calls, kinds: kinds, module_name: module_name.copy(), name: "" })
                 continue
             }
             if line.starts_with("pub fn ") {
@@ -558,6 +581,44 @@ impl Lib {
         }
     }
 
+    fn add_results(mut self) {
+        for (key, _) in self.functions {
+            let (method, result) = key.split_once(")L") else continue
+            let place = "{method})"
+            if not self.results.contains(place) {
+                self.results.insert(place.copy(), [])
+            }
+            self.results[place].push(result.trim_suffix(";").copy())
+        }
+        for all in mut self.results.values() {
+            all.sort()
+        }
+    }
+
+    /// The function `class` itself has for `name` and `desc`. One that gives something nearer will do:
+    /// `TreeSet.reversed()` gives a `NavigableSet`, and who has the set as a `SequencedSet` calls it by that
+    /// type. For each of those types javac writes a method into the class, which the library doesn't have.
+    pub fn of_class(self, class: String, name: String, desc: String) -> LibFn? {
+        if let f = self.functions.find("{class}.{name}{desc}") {
+            return some(f.copy())
+        }
+        let (takes, wanted) = desc.split_once(")L") else return none
+        let method = "{class}.{name}{takes})"
+        let results = self.results.find(method) else return none
+        let nearer = results.find(|r| self.is_below(r, wanted.trim_suffix(";"))) else return none
+        return some(self.functions["{method}L{nearer};"].copy())
+    }
+
+    // Whether `class` is the class or interface `up`, or has it anywhere above.
+    fn is_below(self, class: String, up: String) -> bool {
+        if class == up {
+            return true
+        }
+        let i = self.by_name.get(class) else return false
+        let c = self.classes[i].copy()
+        return (not c.super_name.is_empty() and self.is_below(c.super_name, up)) or c.interfaces.any(|x| self.is_below(x, up))
+    }
+
     /// The function for `name` and `desc` in `owner` or what it extends, in Java's order.
     pub fn find(self, owner: String, name: String, desc: String) -> LibFn? {
         var queue: List<String> = [owner.copy()]
@@ -565,8 +626,8 @@ impl Lib {
         while at < queue.len() {
             let class = queue[at].copy()
             at += 1
-            if let f = self.functions.find("{class}.{name}{desc}") {
-                return some(f.copy())
+            if let f = self.of_class(class, name, desc) {
+                return some(f)
             }
             if let i = self.by_name.get(class) {
                 let c = self.classes[i].copy()

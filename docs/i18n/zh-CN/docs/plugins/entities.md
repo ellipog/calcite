@@ -185,7 +185,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `kill` | 杀死它。 | `type`。 |
 | `effect`、`remove_effect` | 施加或移除状态效果。返回 `changed`。 | `id`、以游戏刻为单位的 `duration`、`amplifier` 和 `flags`，与 `entity_add_effect` 相同。`remove_effect` 不带 `id` 时移除全部。 |
 | `ride` | 让它骑乘某物或下来。做不到时返回 `conflict`。 | `on`，不带则下来。 |
-| `state` | 更改它正在做的事。 | `sneaking`、`sprinting`、`gliding`、`swimming`、`jumping`、`glowing` 和 `invisible`，取 0 或 1；`no_damage_ticks`、`last_damage`、`attack_ticks`、`arrows` 和 `stingers`；以及[状态词](#states)中的词。 |
+| `state` | 更改它正在做的事。 | `sneaking`、`sprinting`、`gliding`、`swimming`、`jumping`、`glowing`、`invisible` 和闪电的 `visual_only`，取 0 或 1；`no_physics` 让它穿过方块，对玩家只持续到其下一刻；`no_damage_ticks`、`last_damage`、`attack_ticks`、`arrows` 和 `stingers`；以及[状态词](#states)中的词。 |
 | `swing` | 挥动一只手。 | `hand`。 |
 | `event`、`animate`、`hurt_look` | 向看得到它的人显示实体事件、动画或受伤时的红色晃动。 | `event`、`action` 或 `yaw`。 |
 | `by_default` | 在没有插件对玩家显示或隐藏它时，玩家能否看到它。 | `on`，0 或 1。 |
@@ -247,6 +247,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | --- | --- | --- |
 | `get_data` | 实体保存的数据。 | `keys`，一个列表，只要其中的键。 |
 | `get_state` | [状态词](#states)中它拥有的词。 | `of`，一个词列表。 |
+| `get_synced` | `values`，客户端拥有的每个值各一个字节数组：值的 ID，不是默认值时为 1，否则为 0，然后是序列化器的 ID 和值，与 `set_entity_data` 中的写法相同。 | |
 | `get_viewers` | `viewers`，客户端中有它的玩家的 UUID，以及 `by_default`。 | |
 | `get_guards` | `guards`，各种防护会从某次伤害中减去多少。 | `type` 和 `amount`。 |
 | `get_sees` | 1；插件对玩家隐藏了它时为 0。 | `uuid`。 |

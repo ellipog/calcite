@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 21u
 #define CALCITE_V1_ABI_VERSION 0x10015u
-#define CALCITE_V1_FN_COUNT 411u
+#define CALCITE_V1_FN_COUNT 422u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -554,7 +554,6 @@ extern "C" {
 #define CALCITE_V1_EVENT_ENTITY_INTERACT 90u
 #define CALCITE_V1_EVENT_ENTITY_MOUNT 91u
 #define CALCITE_V1_EVENT_VEHICLE_DAMAGE 92u
-#define CALCITE_V1_EVENT_PLAYER_JOIN_PLACE 93u
 #define CALCITE_V1_EVENT_HANGING_BREAK 94u
 #define CALCITE_V1_EVENT_ENTITY_AIR 95u
 #define CALCITE_V1_EVENT_ENTITY_LEASH 96u
@@ -629,6 +628,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_FLUID_CHANGE 169u
 #define CALCITE_V1_EVENT_WORLD_LOAD 170u
 #define CALCITE_V1_EVENT_WORLD_UNLOAD 171u
+#define CALCITE_V1_EVENT_TERRAIN_WANTED 172u
 #define CALCITE_V1_EVENT_LECTERN_TAKE 180u
 #define CALCITE_V1_EVENT_BOOK_EDIT 181u
 #define CALCITE_V1_EVENT_PLAYER_GAME_MODE 182u
@@ -647,6 +647,8 @@ extern "C" {
 #define CALCITE_V1_EVENT_BUCKET_ENTITY 195u
 #define CALCITE_V1_EVENT_RECIPE_DISCOVER 196u
 #define CALCITE_V1_EVENT_INVENTORY_SLOT_CHANGE 197u
+#define CALCITE_V1_EVENT_PLAYER_JOIN_PLACE 240u
+#define CALCITE_V1_EVENT_LOGIN_PROFILE 241u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -1385,6 +1387,17 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1AsyncWait, op) == 0, "CalciteV1AsyncW
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1AsyncWait, waited_ms) == 8, "CalciteV1AsyncWait.waited_ms is at 8");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1AsyncWait, end) == 12, "CalciteV1AsyncWait.end is at 12");
 
+/* What `data_folder_space` found, each in bytes. */
+typedef struct CalciteV1DataFolderSpace {
+    uint64_t total;
+    uint64_t free;
+    uint64_t usable;
+} CalciteV1DataFolderSpace;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1DataFolderSpace) == 24, "CalciteV1DataFolderSpace is 24 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderSpace, total) == 0, "CalciteV1DataFolderSpace.total is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderSpace, free) == 8, "CalciteV1DataFolderSpace.free is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderSpace, usable) == 16, "CalciteV1DataFolderSpace.usable is at 16");
+
 /* The table a native plugin is handed at `calcite_v1_bind`. Its slots are in function ID order,
  * and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count`,
  * `struct_size` and non-NULL slots before calling through the table, as the SDK's shim does.
@@ -1764,7 +1777,9 @@ typedef struct CalciteHostV1 {
     int32_t (*block_outline)(void* host, uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
     int32_t (*world_open)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
     int32_t (*world_close)(void* host, uint64_t ctx, uint64_t world, uint32_t save);
-    void* reserved_393[7];
+    int32_t (*terrain_next)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*terrain_make)(void* host, uint64_t ctx, uint64_t id, const uint8_t* blocks_ptr, size_t blocks_len, const uint8_t* biomes_ptr, size_t biomes_len, uint32_t again);
+    void* reserved_395[5];
     int32_t (*database_open)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t flags, uint8_t* out_ptr, size_t out_cap);
     int32_t (*database_close)(void* host, uint64_t ctx, uint32_t database, uint8_t* out_ptr, size_t out_cap);
     int32_t (*database_run)(void* host, uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint32_t later, uint8_t* out_ptr, size_t out_cap);
@@ -1776,6 +1791,11 @@ typedef struct CalciteHostV1 {
     int32_t (*database_copy)(void* host, uint64_t ctx, uint32_t database, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len, uint32_t restore, uint8_t* out_ptr, size_t out_cap);
     int32_t (*database_result)(void* host, uint64_t ctx, uint32_t call, uint32_t wait, uint8_t* out_ptr, size_t out_cap);
     int32_t (*async_wait)(void* host, uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*data_folder_space)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*data_folder_set_modified)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, int64_t modified);
+    void* reserved_413[7];
+    int32_t (*item_to_packet)(void* host, uint64_t ctx, const uint8_t* item_ptr, size_t item_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*item_from_packet)(void* host, uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3514,6 +3534,18 @@ CALCITE_V1_IMPORT("world_open") int32_t calcite_v1_world_open(uint64_t ctx, cons
  * where it can't be saved, and otherwise what `world_open` does. (ID 392)
  */
 CALCITE_V1_IMPORT("world_close") int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
+/* The next chunk that waits for this plugin, of a world it opened with `made`. A chunk worker
+ * waits with it until `terrain_make` gives its answer. Returns `not_found` where none waits. The
+ * event `terrain_wanted` says when one does. `chunk_load` can't wait for such a chunk and returns
+ * 0: the plugin makes what waits then, and loads it again. Native plugins get `unsupported`: a
+ * `worldgen` provider makes terrain for those. (ID 393)
+ */
+CALCITE_V1_IMPORT("terrain_next") int32_t calcite_v1_terrain_next(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Gives a chunk that `terrain_next` gave its blocks and biomes, and lets its generation go on.
+ * Returns `not_found` where the chunk doesn't wait any more, and `bad_argument` for blocks or
+ * biomes that aren't a chunk's of this world, which leaves it waiting. (ID 394)
+ */
+CALCITE_V1_IMPORT("terrain_make") int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks_ptr, size_t blocks_len, const uint8_t* biomes_ptr, size_t biomes_len, uint32_t again);
 /* Opens a database, or makes it. The folder it's in must be there. A plugin can have 64 open, and
  * they close with it. (ID 400)
  */
@@ -3552,6 +3584,25 @@ CALCITE_V1_IMPORT("database_result") int32_t calcite_v1_database_result(uint64_t
  * plugin has a minute. A native plugin gets `unsupported`. (ID 410)
  */
 CALCITE_V1_IMPORT("async_wait") int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
+/* Says how big the disk is that a file or folder is on, and how much of it is free. The data
+ * folder itself has an answer before it's there, and any other path returns `not_found` when
+ * nothing is at it. (ID 411)
+ */
+CALCITE_V1_IMPORT("data_folder_space") int32_t calcite_v1_data_folder_space(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+/* Sets when a file or folder was last changed, without changing what it holds. The paths are those
+ * `data_folder_write` takes. Returns `not_found` when nothing is there, and `denied` for a
+ * read-only file. (ID 412)
+ */
+CALCITE_V1_IMPORT("data_folder_set_modified") int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, int64_t modified);
+/* An item stack as a packet to a client has it, for one that a plugin writes: how many, and unless
+ * that's 0 the item's number and what it has besides. `bad_argument` for one that can't be read.
+ * (ID 420)
+ */
+CALCITE_V1_IMPORT("item_to_packet") int32_t calcite_v1_item_to_packet(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, uint8_t* out_ptr, size_t out_cap);
+/* The item stack that a packet to a client has at a place. `bad_argument` where there's none. (ID
+ * 421)
+ */
+CALCITE_V1_IMPORT("item_from_packet") int32_t calcite_v1_item_from_packet(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

@@ -310,6 +310,7 @@ Den begär `commands`, `world_write` och `whole_world`. Det som ligger i den är
 | `player_select_slot` | Får en spelare att hålla en annan plats i snabbfältet. |
 | `player_cooldown`, `player_set_cooldown` | Hur länge en spelare måste vänta innan ett föremål kan användas igen. |
 | `item_upgrade` | Ett föremål sparat av en äldre version av spelet, så som den här sparar det. |
+| `item_to_packet`, `item_from_packet` | Ett föremål så som ett paket till en klient har det, för plugins som själva skriver eller läser paket. |
 | `tag_entries` | Vad som finns i en tagg, till exempel alla stockar. |
 
 De här händelserna kommer innan något händer i en meny eller med ett föremål, och en hanterare kan stoppa det eller ändra det:

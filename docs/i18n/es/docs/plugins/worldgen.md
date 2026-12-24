@@ -54,6 +54,21 @@ Las llamadas se ejecutan en varios hilos de trabajo a la vez, así que el provee
 
 [Mapas de mundos y generadores](../guide/maps.md) explica cómo dibujar sin un servidor lo que crea un generador y cómo comprobar que crea los mismos chunks cada vez.
 
+## En el plugin en marcha {#in-the-running-plugin}
+
+Un proveedor se ejecuta en copias del plugin, que no saben nada de lo que el plugin tiene en memoria. Cuando el generador es un objeto del plugin en marcha, como en uno convertido desde Java, el plugin abre su mundo con [`world_open`](worlds-and-blocks.md) y pone en `made` las etapas que genera él mismo. Los hilos de chunks esperan entonces al plugin.
+
+| Llamada | Devuelve | Reglas y errores |
+| --- | --- | --- |
+| `terrain_next()` | El siguiente chunk que espera, como compuesto NBT: su `id`, el `name` del mundo, `x`, `z`, `stage`, `min_y`, `height`, los `biomes` que tiene hasta ahora y, cuando vanilla ya ha generado algo de él, sus `blocks`. | `not_found` cuando no espera ninguno. |
+| `terrain_make(id, blocks, biomes, again)` | Nada. | Los bloques y los biomas van sección tras sección en la forma que da la [referencia](api/world.md), o vacíos para dejarlos como están. Sin `again` no se le pide al plugin esta etapa de los demás chunks del mundo. `bad_argument` para bloques o biomas que no encajan en el mundo, y entonces el chunk sigue esperando. |
+
+`"terrain_wanted"` avisa de que hay chunks esperando. Se ejecuta en el hilo del servidor y detiene el tick, así que genera unos pocos y vuelve: el servidor pregunta de nuevo enseguida mientras esperen más. `without` indica lo que vanilla deja de generar: 1 para el ruido, 2 para la superficie, 4 para las cuevas, 8 para las features y aquello de lo que se construyen las estructuras, y 16 para los mobs con los que viene un chunk.
+
+`chunk_load` no puede esperar un chunk que espera al mismo plugin, y devuelve 0. Genera lo que espera y vuelve a cargarlo.
+
+Solo los plugins WASM pueden hacerlo, y los nativos reciben `unsupported`. Ni `made` ni `without` se guardan, así que dalos cada vez que se abra el mundo.
+
 ## Caché del trabajador {#worker-cache}
 
 Activa `init` (3) con `provider_claim_ops(claim, 9)` durante la carga, o `init` y `shutdown` (4) con la máscara `25`. Solo se aplica a reclamaciones de chunks; las del punto de aparición y la búsqueda de estructuras no cambian. `init` recibe la semilla bruta, la Y mínima, la altura y el ID del mundo. Devuelve hasta 64 KiB mediante `invocation_output`. Las etapas leen esos bytes después del ID de operación en `invocation_input`. El host mantiene el caché inmutable por reclamación y copia del trabajador.

@@ -502,3 +502,39 @@ int32_t calcite_v1_menu_set_offers(uint64_t ctx, uint64_t player, const uint8_t*
 | `show` | `bool` | Si el jugador las ve ahora. Lo que paga se comprueba con ellas en cualquier caso. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## item_to_packet
+
+Una pila de objetos tal como la lleva un paquete a un cliente, para un paquete que escribe un plugin: cuántos son y, si no es 0, el número del objeto y lo que tiene además. `bad_argument` para una que no se puede leer.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 420 | 1.21 | region, global, worldgen, net, storage, server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_item_to_packet(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `item` | `bytes` | La pila de objetos como NBT, o ningún byte para ninguna. |
+
+Resultado: `bytes`. Sus bytes en el paquete.
+
+## item_from_packet
+
+La pila de objetos que un paquete a un cliente lleva en un punto. `bad_argument` donde no hay ninguna.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 421 | 1.21 | region, global, worldgen, net, storage, server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_item_from_packet(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `data` | `bytes` | Los bytes del paquete a partir de la pila de objetos. Puede haber más después. |
+
+Resultado: `bytes`. Un compound NBT: `item`, la pila de objetos como NBT, omitida para ninguna, y `size`, cuántos de los bytes ocupó.

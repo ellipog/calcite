@@ -1,0 +1,446 @@
+module jrt.generators
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.chunk_data.{empty_data, given_data, grid_of, is_changed, max_height, min_height, number_of, put_data_biome, take_blocks, written}
+import jrt.chunk_host.{chunk_field, terrain_make, terrain_next}
+import jrt.classes.{CRAFT_WORLD_INFO, OWN_CHUNKS, RANDOM, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.enums_bukkit.{constant_name, whole_key}
+import jrt.game.{elements, log_thrown}
+import jrt.happenings.{Happening}
+import jrt.ids.{next_long, random_init_seed}
+import jrt.locations.{PITCH, YAW, block_spot}
+import jrt.outside.{TerrainWanted, Uuid}
+import jrt.vm.{Vm}
+import jrt.world_state.{put_spawn, seed as seed_of}
+import jrt.worlds.{GENERATOR, PLAN, PLANNED, POPULATORS, PROVIDER, STOPS, STRUCTURED, id_of, loaded, new_uuid, top_block, world_ref}
+import std.nbt.{Tag}
+
+// Worlds of a plugin's own `ChunkGenerator` and `BiomeProvider`. The server says which chunks wait for the
+// plugin, on its own thread, and goes on making each with what the plugin gives. What a generator leaves to
+// vanilla, or to nobody, is asked of it once, for the chunk in the middle: Bukkit asks for each chunk.
+
+// What a generator has: how deep the call to one of its methods is, and those of its methods that Bukkit's
+// own were called for.
+const ASKED: usize = 0
+const LACKS: usize = 1
+const LACKS_NOISE: i32 = 1
+const LACKS_SURFACE: i32 = 2
+const LACKS_BEDROCK: i32 = 4
+const LACKS_CAVES: i32 = 8
+const LACKS_OLD: i32 = 16
+
+// The server's `WorldgenStage`s, and what a world can be made without, as `world_open` has them.
+const BIOMES: i32 = 1
+const TERRAIN: i32 = 2
+const SURFACE: i32 = 3
+const NO_NOISE: i32 = 1
+const NO_SURFACE: i32 = 2
+const NO_CAVES: i32 = 4
+const NO_FEATURES: i32 = 8
+const NO_MOBS: i32 = 16
+
+/// Of a world's plan: whether the surface and what's below it are asked for apart from the rest, as vanilla
+/// makes some of that itself, and whether vanilla makes the blocks the plugin's go on.
+const APART: i32 = 4
+const ON_VANILLA: i32 = 8
+
+// The numbers of the one `OwnChunks`: whether a chunk is being made, and what was planned last.
+const MAKING: usize = 0
+const PLANS: usize = 1
+
+// Whether a plugin has a method itself. Bukkit's own is only called at the depth its caller was at where
+// the plugin has none, since a method of the plugin's that calls it is deeper.
+
+fn about_to_ask(vm: mut Vm, who: Ref) {
+    let deep = i32.wrap(vm.how_deep())
+    vm.put_i(who, ASKED, deep + 1)
+}
+
+fn left_to_us(vm: mut Vm, who: Ref, what: i32) {
+    if vm.peek_i(who, ASKED) == i32.wrap(vm.how_deep()) + 1 {
+        let had = vm.peek_i(who, LACKS)
+        vm.put_i(who, LACKS, had | what)
+    }
+}
+
+// What a generator does that a plugin doesn't say.
+
+//@ org/bukkit/generator/ChunkGenerator.<init>()V
+//@ org/bukkit/generator/BiomeProvider.<init>()V
+//@ org/bukkit/generator/BlockPopulator.<init>()V
+pub fn begin(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ org/bukkit/generator/ChunkGenerator.generateNoise(Lorg/bukkit/generator/WorldInfo;Ljava/util/Random;IILorg/bukkit/generator/ChunkGenerator$ChunkData;)V
+pub fn no_noise(vm: mut Vm, this: Ref, _world: Ref, _random: Ref, _x: i32, _z: i32, _data: Ref) {
+    left_to_us(mut vm, this, LACKS_NOISE)
+}
+
+//@ org/bukkit/generator/ChunkGenerator.generateSurface(Lorg/bukkit/generator/WorldInfo;Ljava/util/Random;IILorg/bukkit/generator/ChunkGenerator$ChunkData;)V
+pub fn no_surface(vm: mut Vm, this: Ref, _world: Ref, _random: Ref, _x: i32, _z: i32, _data: Ref) {
+    left_to_us(mut vm, this, LACKS_SURFACE)
+}
+
+//@ org/bukkit/generator/ChunkGenerator.generateBedrock(Lorg/bukkit/generator/WorldInfo;Ljava/util/Random;IILorg/bukkit/generator/ChunkGenerator$ChunkData;)V
+pub fn no_bedrock(vm: mut Vm, this: Ref, _world: Ref, _random: Ref, _x: i32, _z: i32, _data: Ref) {
+    left_to_us(mut vm, this, LACKS_BEDROCK)
+}
+
+//@ org/bukkit/generator/ChunkGenerator.generateCaves(Lorg/bukkit/generator/WorldInfo;Ljava/util/Random;IILorg/bukkit/generator/ChunkGenerator$ChunkData;)V
+pub fn no_caves(vm: mut Vm, this: Ref, _world: Ref, _random: Ref, _x: i32, _z: i32, _data: Ref) {
+    left_to_us(mut vm, this, LACKS_CAVES)
+}
+
+//@ org/bukkit/generator/ChunkGenerator.generateChunkData(Lorg/bukkit/World;Ljava/util/Random;IILorg/bukkit/generator/ChunkGenerator$BiomeGrid;)Lorg/bukkit/generator/ChunkGenerator$ChunkData;
+pub fn no_chunk(vm: mut Vm, this: Ref, _world: Ref, _random: Ref, _x: i32, _z: i32, _biomes: Ref) -> Ref ! Thrown {
+    left_to_us(mut vm, this, LACKS_OLD)
+    let name = vm.class_name(vm.class_at(this))
+    fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Custom generator {name} is missing required method generateChunkData")
+}
+
+//@ org/bukkit/generator/ChunkGenerator.shouldGenerateNoise()Z
+//@ org/bukkit/generator/ChunkGenerator.shouldGenerateSurface()Z
+//@ org/bukkit/generator/ChunkGenerator.shouldGenerateBedrock()Z
+//@ org/bukkit/generator/ChunkGenerator.shouldGenerateCaves()Z
+//@ org/bukkit/generator/ChunkGenerator.shouldGenerateDecorations()Z
+//@ org/bukkit/generator/ChunkGenerator.shouldGenerateMobs()Z
+//@ org/bukkit/generator/ChunkGenerator.shouldGenerateStructures()Z
+//@ org/bukkit/generator/ChunkGenerator.isParallelCapable()Z
+pub fn keeps_none(_this: Ref) -> bool {
+    return false
+}
+
+//@ org/bukkit/generator/ChunkGenerator.shouldGenerateNoise(Lorg/bukkit/generator/WorldInfo;Ljava/util/Random;II)Z
+pub fn keeps_noise_at(vm: mut Vm, this: Ref, _world: Ref, _random: Ref, _x: i32, _z: i32) -> bool ! Thrown {
+    return (try (vm.hooks.keeps_noise)(mut vm, this)) != 0
+}
+
+//@ org/bukkit/generator/ChunkGenerator.shouldGenerateSurface(Lorg/bukkit/generator/WorldInfo;Ljava/util/Random;II)Z
+pub fn keeps_surface_at(vm: mut Vm, this: Ref, _world: Ref, _random: Ref, _x: i32, _z: i32) -> bool ! Thrown {
+    return (try (vm.hooks.keeps_surface)(mut vm, this)) != 0
+}
+
+//@ org/bukkit/generator/ChunkGenerator.shouldGenerateCaves(Lorg/bukkit/generator/WorldInfo;Ljava/util/Random;II)Z
+pub fn keeps_caves_at(vm: mut Vm, this: Ref, _world: Ref, _random: Ref, _x: i32, _z: i32) -> bool ! Thrown {
+    return (try (vm.hooks.keeps_caves)(mut vm, this)) != 0
+}
+
+//@ org/bukkit/generator/ChunkGenerator.shouldGenerateDecorations(Lorg/bukkit/generator/WorldInfo;Ljava/util/Random;II)Z
+pub fn keeps_decorations_at(vm: mut Vm, this: Ref, _world: Ref, _random: Ref, _x: i32, _z: i32) -> bool ! Thrown {
+    return (try (vm.hooks.keeps_decorations)(mut vm, this)) != 0
+}
+
+//@ org/bukkit/generator/ChunkGenerator.shouldGenerateMobs(Lorg/bukkit/generator/WorldInfo;Ljava/util/Random;II)Z
+pub fn keeps_mobs_at(vm: mut Vm, this: Ref, _world: Ref, _random: Ref, _x: i32, _z: i32) -> bool ! Thrown {
+    return (try (vm.hooks.keeps_mobs)(mut vm, this)) != 0
+}
+
+//@ org/bukkit/generator/ChunkGenerator.shouldGenerateStructures(Lorg/bukkit/generator/WorldInfo;Ljava/util/Random;II)Z
+pub fn keeps_structures_at(vm: mut Vm, this: Ref, _world: Ref, _random: Ref, _x: i32, _z: i32) -> bool ! Thrown {
+    return (try (vm.hooks.keeps_structures)(mut vm, this)) != 0
+}
+
+//@ org/bukkit/generator/ChunkGenerator.getDefaultBiomeProvider(Lorg/bukkit/generator/WorldInfo;)Lorg/bukkit/generator/BiomeProvider;
+pub fn no_provider(_this: Ref, _world: Ref) -> Ref {
+    return NULL
+}
+
+//@ org/bukkit/generator/ChunkGenerator.getFixedSpawnLocation(Lorg/bukkit/World;Ljava/util/Random;)Lorg/bukkit/Location;
+pub fn no_spawn(_this: Ref, _world: Ref, _random: Ref) -> Ref {
+    return NULL
+}
+
+//@ org/bukkit/generator/ChunkGenerator.getDefaultPopulators(Lorg/bukkit/World;)Ljava/util/List;
+pub fn no_populators(vm: mut Vm, _this: Ref, _world: Ref) -> Ref {
+    return vm.new_list([])
+}
+
+//@ org/bukkit/generator/BiomeProvider.getBiome(Lorg/bukkit/generator/WorldInfo;IIILorg/bukkit/generator/BiomeParameterPoint;)Lorg/bukkit/block/Biome;
+pub fn biome_at_point(vm: mut Vm, this: Ref, world: Ref, x: i32, y: i32, z: i32, _point: Ref) -> Ref ! Thrown {
+    return try (vm.hooks.biome_at)(mut vm, this, world, x, y, z)
+}
+
+//@ org/bukkit/generator/BlockPopulator.populate(Lorg/bukkit/World;Ljava/util/Random;Lorg/bukkit/Chunk;)V
+pub fn populates_no_chunk(_this: Ref, _world: Ref, _random: Ref, _chunk: Ref) {
+}
+
+//@ org/bukkit/generator/BlockPopulator.populate(Lorg/bukkit/generator/WorldInfo;Ljava/util/Random;IILorg/bukkit/generator/LimitedRegion;)V
+pub fn populates_no_region(_this: Ref, _world: Ref, _random: Ref, _x: i32, _z: i32, _region: Ref) {
+}
+
+// Randoms.
+
+pub fn random_of(vm: mut Vm, seed: i64) -> Ref {
+    let o = vm.new_object(RANDOM)
+    random_init_seed(mut vm, o, seed)
+    return o
+}
+
+// What a chunk's own blocks are made with, whatever the world's seed.
+fn chunk_seed(x: i32, z: i32) -> i64 {
+    return i64(x) * 341873128712 + i64(z) * 132897987541
+}
+
+/// The random a chunk's populators get.
+pub fn populating_random(vm: mut Vm, seed: i64, x: i32, z: i32) -> Ref ! Thrown {
+    let r = random_of(mut vm, seed)
+    let a = (try next_long(mut vm, r)) | 1
+    let b = (try next_long(mut vm, r)) | 1
+    random_init_seed(mut vm, r, (i64(x) * a + i64(z) * b) ^ seed)
+    return r
+}
+
+// Opening a world.
+
+/// Bukkit's constructor of a creator puts these there, `jrt.world_making`.
+const OF_NAME: usize = 0
+const OF_KEY: usize = 1
+const OF_KIND: usize = 2
+const OF_GENERATOR: usize = 4
+const OF_PROVIDER: usize = 5
+const OF_SEED: usize = 0
+const OF_STRUCTURES: usize = 1
+
+// What a creator's world will be like, for what the plugin's asked before it's open.
+fn info_ahead(vm: mut Vm, creator: Ref) -> Ref ! Thrown {
+    let id = try whole_key(vm, vm.peek_r(creator, OF_KEY))
+    let o = vm.new_object(CRAFT_WORLD_INFO)
+    for (to, from) in [(0usize, OF_NAME), (1usize, OF_KIND)] {
+        let one = vm.peek_r(creator, from)
+        vm.put_r(o, to, one)
+    }
+    let uuid = vm.host.world_uuid(id)
+    let seed = vm.peek_l(creator, OF_SEED)
+    for (i, v) in [uuid.most, uuid.least, seed].enumerate() { vm.put_l(o, i, v) }
+    let (low, high) = if (try constant_name(vm, vm.peek_r(creator, OF_KIND))) == "NORMAL" { (-64, 320) } else { (0, 256) }
+    vm.put_i(o, 3, low)
+    vm.put_i(o, 4, high)
+    return o
+}
+
+//@ org/bukkit/craftbukkit/generator/CraftWorldInfo.getUID()Ljava/util/UUID;
+pub fn info_uuid(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let id = Uuid { most: try vm.get_l(this, 0), least: try vm.get_l(this, 1) }
+    return new_uuid(mut vm, id)
+}
+
+/// Asks a creator's generator what it makes itself and what it leaves to vanilla, and gives what makes the
+/// world's biomes, or null.
+pub fn plan(vm: mut Vm, creator: Ref, settings: mut LinkedMap<String, Tag>) -> Ref ! Thrown {
+    let generator = vm.peek_r(creator, OF_GENERATOR)
+    var provider = vm.peek_r(creator, OF_PROVIDER)
+    if generator == NULL and provider == NULL { return NULL }
+    let info = try info_ahead(mut vm, creator)
+    if provider == NULL {
+        provider = try (vm.hooks.provider_of)(mut vm, generator, info)
+    }
+    var made = 0
+    var without = 0
+    var known = if vm.peek_i(creator, OF_STRUCTURES) != 0 { STRUCTURED } else { 0 }
+    if provider != NULL {
+        // Bukkit asks for the list and looks at it, so one that can't give any fails here.
+        let all = try (vm.hooks.biomes_of)(mut vm, provider, info)
+        _ = try elements(mut vm, all)
+        made = 1 << BIOMES
+    }
+    if generator != NULL {
+        made = made | (1 << TERRAIN)
+        let r = random_of(mut vm, 0)
+        if (try (vm.hooks.keeps_noise_at)(mut vm, generator, info, r, 0, 0)) == 0 { without = without | NO_NOISE }
+        if (try (vm.hooks.keeps_surface_at)(mut vm, generator, info, r, 0, 0)) == 0 { without = without | NO_SURFACE }
+        if (try (vm.hooks.keeps_caves_at)(mut vm, generator, info, r, 0, 0)) == 0 { without = without | NO_CAVES }
+        if (try (vm.hooks.keeps_decorations_at)(mut vm, generator, info, r, 0, 0)) == 0 { without = without | NO_FEATURES }
+        if (try (vm.hooks.keeps_mobs_at)(mut vm, generator, info, r, 0, 0)) == 0 { without = without | NO_MOBS }
+        if (try (vm.hooks.keeps_structures_at)(mut vm, generator, info, r, 0, 0)) == 0 { settings.insert("structures", Tag.Byte(0)) }
+        known = known | PLANNED
+        if without & NO_NOISE == 0 { known = known | ON_VANILLA }
+        if without & (NO_SURFACE | NO_CAVES) != NO_SURFACE | NO_CAVES {
+            made = made | (1 << SURFACE)
+            known = known | APART
+        }
+    }
+    settings.insert("made", Tag.Int(made))
+    settings.insert("without", Tag.Int(without))
+    let one = vm.single(OWN_CHUNKS)
+    vm.put_i(one, PLANS, known)
+    return provider
+}
+
+/// Gives a world that was opened what `plan` found, and its creator's generator.
+pub fn opened(vm: mut Vm, creator: Ref, world: Ref, provider: Ref) ! Thrown {
+    let generator = vm.peek_r(creator, OF_GENERATOR)
+    vm.put_r(world, GENERATOR, generator)
+    vm.put_r(world, PROVIDER, provider)
+    let one = vm.single(OWN_CHUNKS)
+    let known = if generator == NULL { 0 } else { vm.peek_i(one, PLANS) }
+    let populators = if generator == NULL { NULL } else { try (vm.hooks.populators_of)(mut vm, generator, world) }
+    // The list the plugin gets is the world's own, for it to add to.
+    let all: List<Ref> = if populators == NULL { [] } else { try elements(mut vm, populators) }
+    let list = vm.new_list(all)
+    vm.put_r(world, POPULATORS, list)
+    vm.put_i(world, PLAN, known)
+}
+
+/// Whether nothing has made the chunk yet.
+pub fn is_new(vm: Vm, id: String, x: i32, z: i32) -> bool {
+    return (chunk_field(vm.host, id, x, z, "state", "generated").as_int() ?? 0) == 0
+}
+
+/// Where players are to spawn in a new world whose generator makes the ground: where that says, or on the
+/// highest block in the middle.
+pub fn settle(vm: mut Vm, world: Ref) ! Thrown {
+    let generator = vm.peek_r(world, GENERATOR)
+    let id = try id_of(vm, world)
+    if generator == NULL or not is_new(vm, id, 0, 0) { return }
+    let seed = try seed_of(mut vm, world)
+    let r = random_of(mut vm, seed)
+    let at = try (vm.hooks.fixed_spawn)(mut vm, generator, world, r)
+    if at != NULL {
+        let to = try block_spot(vm, at)
+        let (yaw, pitch) = (vm.peek_f(at, YAW), vm.peek_f(at, PITCH))
+        _ = try put_spawn(mut vm, world, to, yaw, pitch)
+        return
+    }
+    if vm.peek_i(world, PLAN) & ON_VANILLA != 0 { return }
+    try loaded(mut vm, id, 0, 0)
+    let top = try top_block(mut vm, world, 0, 0, STOPS)
+    _ = try put_spawn(mut vm, world, (0, top + 1, 0), 0.0, 0.0)
+}
+
+// Making chunks.
+
+fn one_of(vm: mut Vm, world: Ref, generator: Ref, stage: i32, x: i32, z: i32, data: Ref) ! Thrown {
+    let r = random_of(mut vm, chunk_seed(x, z))
+    about_to_ask(mut vm, generator)
+    match stage {
+        LACKS_NOISE => try (vm.hooks.generate_noise)(mut vm, generator, world, r, x, z, data),
+        LACKS_SURFACE => try (vm.hooks.generate_surface)(mut vm, generator, world, r, x, z, data),
+        LACKS_BEDROCK => try (vm.hooks.generate_bedrock)(mut vm, generator, world, r, x, z, data),
+        _ => {
+            // Caves have the world's own.
+            let seed = try seed_of(mut vm, world)
+            random_init_seed(mut vm, r, seed)
+            try (vm.hooks.generate_caves)(mut vm, generator, world, r, x, z, data)
+        },
+    }
+}
+
+// Whether the generator makes chunks the way it was done before 1.17.1, and then this one with it.
+fn made_the_old_way(vm: mut Vm, world: Ref, generator: Ref, x: i32, z: i32, data: Ref) -> bool ! Thrown {
+    if vm.peek_i(generator, LACKS) & LACKS_OLD != 0 { return false }
+    let r = random_of(mut vm, chunk_seed(x, z))
+    let grid = grid_of(mut vm, data)
+    about_to_ask(mut vm, generator)
+    let made = match (vm.hooks.generate_chunk)(mut vm, generator, world, r, x, z, grid) {
+        ok(made) => made,
+        err(e) => {
+            if vm.peek_i(generator, LACKS) & LACKS_OLD != 0 { return false }
+            fail e
+        },
+    }
+    if made != NULL { try take_blocks(mut vm, data, made) }
+    return true
+}
+
+/// Has a generator make the blocks of `stages`, which are what it's found to lack where it does.
+fn fill(vm: mut Vm, world: Ref, generator: Ref, x: i32, z: i32, data: Ref, stages: List<i32>) ! Thrown {
+    for stage in stages {
+        if vm.peek_i(generator, LACKS) & stage == 0 { try one_of(mut vm, world, generator, stage, x, z, data) }
+    }
+}
+
+/// The blocks of a chunk as the generator makes it all by itself.
+pub fn made_alone(vm: mut Vm, world: Ref, x: i32, z: i32) -> Ref ! Thrown {
+    let generator = vm.peek_r(world, GENERATOR)
+    let data = try empty_data(mut vm, NULL, world)
+    if generator == NULL or vm.peek_i(world, PLAN) & ON_VANILLA != 0 { return data }
+    if not try made_the_old_way(mut vm, world, generator, x, z, data) {
+        try fill(mut vm, world, generator, x, z, data, [LACKS_NOISE, LACKS_SURFACE, LACKS_BEDROCK, LACKS_CAVES])
+    }
+    return data
+}
+
+// The biome of each cell, as the plugin has it.
+fn make_biomes(vm: mut Vm, world: Ref, provider: Ref, cx: i32, cz: i32, data: Ref) ! Thrown {
+    var last = NULL
+    var number = 0
+    let (low, high) = (try min_height(vm, data), try max_height(vm, data))
+    for up in 0..(high - low) / 4 {
+        for z in 0..4 {
+            for x in 0..4 {
+                let y = low + up * 4
+                let biome = try (vm.hooks.biome_at_point)(mut vm, provider, world, cx * 16 + x * 4, y, cz * 16 + z * 4, NULL)
+                if biome != last or last == NULL {
+                    number = try number_of(mut vm, biome)
+                    last = biome
+                }
+                try put_data_biome(mut vm, data, x * 4, y, z * 4, number)
+            }
+        }
+    }
+}
+
+// Makes what the server asks for, and says whether it's to ask for the same of other chunks.
+fn make(vm: mut Vm, world: Ref, stage: i32, x: i32, z: i32, data: Ref) -> bool ! Thrown {
+    if stage == BIOMES {
+        let provider = vm.peek_r(world, PROVIDER)
+        if provider == NULL { return false }
+        try make_biomes(mut vm, world, provider, x, z, data)
+        return true
+    }
+    let generator = vm.peek_r(world, GENERATOR)
+    if generator == NULL { return false }
+    var stages: List<i32> = [LACKS_NOISE, LACKS_SURFACE, LACKS_BEDROCK, LACKS_CAVES]
+    if vm.peek_i(world, PLAN) & APART != 0 {
+        stages = if stage == TERRAIN { [LACKS_NOISE] } else { [LACKS_SURFACE, LACKS_BEDROCK, LACKS_CAVES] }
+    }
+    if stage == TERRAIN and (try made_the_old_way(mut vm, world, generator, x, z, data)) { return true }
+    try fill(mut vm, world, generator, x, z, data, stages)
+    // Bukkit's own do nothing, and never will.
+    let lacks = vm.peek_i(generator, LACKS)
+    return stages.any(|one| lacks & one == 0)
+}
+
+/// Makes the next chunk that waits for the plugin, and says whether there was one.
+pub fn make_next(vm: mut Vm) -> bool {
+    let ask = terrain_next(mut vm.host) else return false
+    let TerrainWanted { id: number, world: id, x: x, z: z, stage: stage, min_y: low, height: tall, blocks: given_blocks, biomes: given_biomes } = ask
+    let world = world_ref(mut vm, id)
+    let one = vm.single(OWN_CHUNKS)
+    vm.put_i(one, MAKING, 1)
+    var again = true
+    var blocks: List<u8> = []
+    var biomes: List<u8> = []
+    if let ok(data) = given_data(mut vm, low, tall, given_blocks, given_biomes) {
+        match make(mut vm, world, stage, x, z, data) {
+            ok(more) => again = more,
+            // What it made so far stays.
+            err(e) => log_thrown(mut vm, "ERROR", "Could not generate the chunk {x}, {z} of {id}", e),
+        }
+        if is_changed(vm, data) {
+            let (made, painted) = written(vm, data)
+            blocks = made
+            biomes = painted
+        }
+    }
+    vm.put_i(one, MAKING, 0)
+    terrain_make(mut vm.host, number, blocks, biomes, again)
+    return true
+}
+
+/// Whether a chunk is being made, which the plugin can't load others for.
+pub fn is_making(vm: mut Vm) -> bool {
+    let one = vm.single(OWN_CHUNKS)
+    return vm.peek_i(one, MAKING) != 0
+}
+
+/// How many are made before the server goes back to the game. It asks again for those that are left.
+const AT_ONCE: i32 = 4
+
+//@on terrain_wanted +org/bukkit/generator/ChunkGenerator +org/bukkit/generator/BiomeProvider
+pub fn terrain_wanted(vm: mut Vm, _e: Happening) {
+    for _ in 0..AT_ONCE {
+        if not make_next(mut vm) { return }
+    }
+}

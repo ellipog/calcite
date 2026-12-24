@@ -1,0 +1,115 @@
+/// Libraries inside a plugin's jar under names of the plugin's own, as the Gradle and Maven plugins put
+/// them there that most plugins are built with, so tests can have a real library in a plugin (CAL-2839).
+module test.support.java_shaded
+
+import std.bytes.{hex, put_u16_be}
+import std.env.{variable}
+import std.fs.{is_file, read}
+import std.hash.{sha256}
+import std.http.{get}
+import std.path.{join}
+import std.zip.{Writer, Zip}
+
+/// The jar of a library, `GROUP:NAME:VERSION SHA-256`, from Maven Central, or from the folder the converter keeps
+/// what it downloaded in, where `JAR2CALCITE_CACHE` names one.
+pub fn library(line: String) -> List<u8> {
+    let (name, sum) = line.split_once(" ")!
+    let w = name.split(":")
+    let path = "{w[0].replace(".", "/")}/{w[1]}/{w[2]}/{w[1]}-{w[2]}.jar"
+    if let folder = variable("JAR2CALCITE_CACHE") {
+        let at = join(folder, path.copy())
+        if is_file(at) {
+            let had = read(at)!
+            if hex(sha256(had)) == sum { return had }
+        }
+    }
+    let url = "https://repo1.maven.org/maven2/{path}"
+    var why = String()
+    for _ in 0..3 {
+        var asked = get(url, [], 120000, 33554432)
+        match asked.wait() {
+            ok(r) => {
+                if r.status == 200 {
+                    assert(hex(sha256(r.body)) == sum, "{url} isn't the file this knows: {hex(sha256(r.body))}")
+                    return r.body.copy()
+                }
+                why = "it answered {r.status}"
+            },
+            err(e) => why = "{e}",
+        }
+    }
+    panic("{url} can't be downloaded: {why}")
+}
+
+/// The files of a plugin's jar with `files` and the classes of `jars`, where every name that starts with
+/// one of the packages in `moved`, as in `net/kyori/`, starts with what's beside it instead.
+pub fn jar_with(files: List<(String, List<u8>)>, jars: List<List<u8>>, moved: List<(str, str)>) -> List<u8> {
+    var w = Writer.new()
+    var had = Set<String>()
+    for (name, bytes) in files {
+        had.insert(name.copy())
+        w.add(name, bytes)
+    }
+    for jar in jars {
+        let z = Zip.open(jar.copy())!
+        for (i, e) in z.entries().enumerate() {
+            // What a newer Java would take instead, and what makes the jar a module.
+            if e.is_dir() or e.name.starts_with("META-INF/versions/") or e.name.ends_with("module-info.class") { continue }
+            let is_class = e.name.ends_with(".class")
+            if not is_class and not e.name.starts_with("META-INF/services/") { continue }
+            let name = renamed(e.name, moved)
+            if had.contains(name) { continue }
+            had.insert(name.copy())
+            let bytes = z.read(i)!
+            w.add(name, if is_class { class_with(bytes, moved) } else { renamed(String.from_utf8(bytes)!, moved).to_bytes() })
+        }
+    }
+    return w.finish()
+}
+
+fn renamed(text: String, moved: List<(str, str)>) -> String {
+    var out = text.copy()
+    for (from, to) in moved {
+        out = out.replace(from, to).replace(from.replace("/", "."), to.replace("/", "."))
+    }
+    return out
+}
+
+fn number(bytes: List<u8>, at: usize) -> usize {
+    return usize(bytes[at]) << 8 | usize(bytes[at + 1])
+}
+
+// A class file whose every text has the new names, which are in types, in signatures and in what
+// reflection is given.
+fn class_with(bytes: List<u8>, moved: List<(str, str)>) -> List<u8> {
+    var out = bytes[..10].copy()
+    let count = number(bytes, 8)
+    var at: usize = 10
+    var n: usize = 1
+    while n < count {
+        let tag = bytes[at]
+        if tag == 1 {
+            let long = number(bytes, at + 1)
+            let had = bytes[at + 3..at + 3 + long].copy()
+            // Java's own way of writing a zero or a pair of surrogates isn't UTF-8, and isn't in a name.
+            let now = if let text = String.from_utf8(had.copy()) { renamed(text, moved).to_bytes() } else { had }
+            out.push(1)
+            put_u16_be(mut out, u16.wrap(now.len()))
+            out.extend(now)
+            at += 3 + long
+            n += 1
+            continue
+        }
+        let size: usize = match tag {
+            7 | 8 | 16 | 19 | 20 => 3,
+            15 => 4,
+            5 | 6 => 9,
+            _ => 5,
+        }
+        out.extend(bytes[at..at + size])
+        at += size
+        n += if tag == 5 or tag == 6 { 2 } else { 1 }
+    }
+    out.extend(bytes[at..])
+    return out
+}

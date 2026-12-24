@@ -155,3 +155,40 @@ int32_t calcite_v1_data_folder_rename(uint64_t ctx, const uint8_t* from_ptr, siz
 | `to` | `str` | 新しいパス。 |
 
 成功時は 0 を返します。
+
+## data_folder_space
+
+ファイルやフォルダーがあるディスクの容量と空き容量を返します。データフォルダー自体は、まだなくても答えが返ります。それ以外のパスに何もなければ `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 411 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_data_folder_space(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `path` | `str` | パス。空ならデータフォルダー自体。 |
+
+結果: [`layout:DataFolderSpace`](types.md#datafolderspace). ディスクの容量。
+
+## data_folder_set_modified
+
+ファイルやフォルダーの最終更新日時を、内容を変えずに設定します。使えるパスは `data_folder_write` と同じです。何もなければ `not_found`、読み取り専用のファイルなら `denied` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 412 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, int64_t modified);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `path` | `str` | ファイルまたはフォルダー。 |
+| `modified` | `i64` | 日時。1970 年からのミリ秒数。 |
+
+成功時は 0 を返します。
