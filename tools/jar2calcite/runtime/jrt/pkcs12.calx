@@ -1,0 +1,489 @@
+module jrt.pkcs12
+
+import jrt.aes.{Aes, Mode, run as run_aes}
+import jrt.charsets.{text_of_units, units_of}
+import jrt.der.{Der}
+import jrt.hashes.{HashKind}
+import jrt.old_ciphers.{des_key, rc4, run as run_old}
+import jrt.x509.{read}
+
+// PKCS #12 files by RFC 7292, which Java's key stores are since version 9: keys with their certificates, and
+// certificates that are trusted. RC2 is as Calx's own `std.crypto.pkcs12` has it, which WebAssembly can't use.
+
+/// Why one can't be read.
+pub enum Trouble {
+    WrongPassword
+    /// It isn't a file of this kind, or has something in it that nobody writes any more: what.
+    Bad(String)
+}
+
+pub struct Key {
+    /// A PKCS #8 file's bytes.
+    pub der: List<u8>
+    pub name: String?
+    /// Its certificate and then each one that signed the one before.
+    pub chain: List<List<u8>>
+}
+
+pub struct Trusted {
+    pub der: List<u8>
+    pub name: String?
+}
+
+pub struct File {
+    pub keys: List<Key> = []
+    /// Those that Java takes as trusted, which the file has to say of them.
+    pub trusted: List<Trusted> = []
+}
+
+// What's in a file before it's put together. `kind` is its bag's: 1 for a key, 3 for a certificate.
+struct Bag {
+    kind: i32
+    der: List<u8>
+    name: String?
+    id: List<u8>?
+    is_trusted: bool
+}
+
+const DATA: str = "1.2.840.113549.1.7.1"
+const ENCRYPTED: str = "1.2.840.113549.1.7.6"
+const BAGS: str = "1.2.840.113549.1.12.10.1."
+const OLD_WAYS: str = "1.2.840.113549.1.12.1."
+// As often as Java hashes a password at most.
+const MOST_ROUNDS: u32 = 5000000
+
+fn bad() -> Trouble {
+    return Trouble.Bad("it isn't a PKCS #12 file")
+}
+
+fn part(d: mut Der, tag: u8) -> Der ! Trouble {
+    let found = d.next(tag) else fail bad()
+    return found
+}
+
+fn oid(d: mut Der) -> String ! Trouble {
+    let found = d.oid() else fail bad()
+    return found
+}
+
+fn rounds_in(d: mut Der) -> u32 ! Trouble {
+    let n = d.integer() else fail bad()
+    let count = n.to_i64() ?? 0
+    if count < 1 or count > i64(MOST_ROUNDS) {
+        fail Trouble.Bad("it wants its password hashed {n} times")
+    }
+    return u32.wrap(count)
+}
+
+fn hash_of(name: String) -> HashKind ! Trouble {
+    return match name {
+        "1.3.14.3.2.26" | "1.2.840.113549.2.7" => HashKind.Sha1,
+        "2.16.840.1.101.3.4.2.4" | "1.2.840.113549.2.8" => HashKind.Sha224,
+        "2.16.840.1.101.3.4.2.1" | "1.2.840.113549.2.9" => HashKind.Sha256,
+        "2.16.840.1.101.3.4.2.2" | "1.2.840.113549.2.10" => HashKind.Sha384,
+        "2.16.840.1.101.3.4.2.3" | "1.2.840.113549.2.11" => HashKind.Sha512,
+        _ => fail Trouble.Bad("it uses the hash {name}"),
+    }
+}
+
+/// What a file has in it. Without a password nothing's checked, as Java then takes what isn't encrypted.
+pub fn read_file(bytes: List<u8>, password: String?) -> File ! Trouble {
+    var all = Der { bytes: bytes.copy() }
+    var whole = try part(mut all, 0x30)
+    _ = whole.integer()
+    var outer = try part(mut whole, 0x30)
+    if (try oid(mut outer)) != DATA {
+        fail Trouble.Bad("it's signed with a key and not a password")
+    }
+    var held = try part(mut outer, 0xA0)
+    let content = try part(mut held, 4)
+    if let word = password {
+        if let mac = whole.next(0x30) {
+            try check(mac, content.bytes, word)
+        }
+    }
+    var bags: List<Bag> = []
+    var safes = Der { bytes: content.bytes.copy() }
+    var list = try part(mut safes, 0x30)
+    while let one = list.next(0x30) {
+        var info = one.copy()
+        let kind = try oid(mut info)
+        var body = try part(mut info, 0xA0)
+        if kind == DATA {
+            let inside = try part(mut body, 4)
+            try read_bags(inside.bytes, mut bags, password, 0)
+        } else if kind == ENCRYPTED {
+            var data = try part(mut body, 0x30)
+            _ = data.integer()
+            var sealed = try part(mut data, 0x30)
+            _ = try oid(mut sealed)
+            let how = try part(mut sealed, 0x30)
+            let hidden = try part(mut sealed, 0x80)
+            // Nothing to open it with, so it stays closed.
+            let word = password.copy() else continue
+            try read_bags(try open(how, hidden.bytes, word), mut bags, password, 0)
+        } else {
+            fail Trouble.Bad("it has something of the kind {kind} in it")
+        }
+    }
+    return together(bags)
+}
+
+fn check(mac: Der, content: List<u8>, password: String) ! Trouble {
+    var d = mac.copy()
+    var info = try part(mut d, 0x30)
+    var how = try part(mut info, 0x30)
+    let hash = try hash_of(try oid(mut how))
+    let want = try part(mut info, 4)
+    let salt = try part(mut d, 4)
+    let rounds: u32 = if d.is_over() { 1u32 } else { try rounds_in(mut d) }
+    for word in words_of(password) {
+        if hash.hmac(derived(hash, 3, word, salt.bytes, rounds, hash.len()), content) == want.bytes {
+            return
+        }
+    }
+    fail Trouble.WrongPassword
+}
+
+// A password as these files have it, in UTF-16 with a zero at the end. An empty one is nothing at all to some.
+fn words_of(password: String) -> List<List<u8>> {
+    var out: List<u8> = []
+    for u in units_of(password) {
+        out.push(u8.wrap(u32(u) >> 8))
+        out.push(u8.wrap(u))
+    }
+    out.extend([0, 0])
+    return if password.is_empty() { [out, []] } else { [out] }
+}
+
+fn repeated(bytes: List<u8>, size: usize) -> List<u8> {
+    var out: List<u8> = []
+    if not bytes.is_empty() {
+        while out.len() < bytes.len() or out.len() % size != 0 {
+            out.push(bytes[out.len() % bytes.len()])
+        }
+    }
+    return out
+}
+
+// A key, an IV or a checksum's key, by 1, 2 or 3, out of a password.
+fn derived(hash: HashKind, id: u8, password: List<u8>, salt: List<u8>, rounds: u32, len: usize) -> List<u8> {
+    let size = hash.block_len()
+    var held = repeated(salt, size)
+    held.extend(repeated(password, size))
+    var out: List<u8> = []
+    loop {
+        var first: List<u8> = []
+        for _ in 0..size {
+            first.push(id)
+        }
+        first.extend(held)
+        var a = first
+        for _ in 0..rounds {
+            a = hash.digest(a)
+        }
+        out.extend(a)
+        if out.len() >= len {
+            return out[..len].copy()
+        }
+        // Each block goes on as a number, with this hash and one added.
+        for block in 0..held.len() / size {
+            var carry: u32 = 1
+            var k = size
+            while k > 0 {
+                k -= 1
+                let sum = u32(held[block * size + k]) + u32(a[k % a.len()]) + carry
+                held[block * size + k] = u8.wrap(sum)
+                carry = sum >> 8
+            }
+        }
+    }
+}
+
+fn unpadded(plain: List<u8>, size: usize) -> List<u8>? {
+    if plain.is_empty() {
+        return none
+    }
+    let n = usize(plain[plain.len() - 1])
+    if n == 0 or n > size or n > plain.len() or plain[plain.len() - n..].any(|b| usize(b) != n) {
+        return none
+    }
+    return some(plain[..plain.len() - n].copy())
+}
+
+fn with_aes(key: List<u8>, iv: List<u8>, hidden: List<u8>) -> List<u8>? {
+    if iv.len() != 16 or hidden.len() % 16 != 0 {
+        return none
+    }
+    let made = Aes.new(key) else return none
+    var turn = iv.copy()
+    return unpadded(run_aes(made, Mode.Cbc, false, mut turn, hidden), 16)
+}
+
+fn with_des(key: List<u8>, iv: List<u8>, hidden: List<u8>) -> List<u8>? {
+    if iv.len() != 8 or hidden.len() % 8 != 0 {
+        return none
+    }
+    let made = des_key(key) else return none
+    var turn = iv.copy()
+    return unpadded(run_old(made, Mode.Cbc, false, mut turn, hidden), 8)
+}
+
+fn with_rc2(key: List<u8>, iv: List<u8>, hidden: List<u8>) -> List<u8>? {
+    if iv.len() != 8 or hidden.len() % 8 != 0 {
+        return none
+    }
+    let words = rc2_keys(key, key.len() * 8)
+    var out: List<u8> = []
+    var before = iv.copy()
+    for i in 0..hidden.len() / 8 {
+        let block = hidden[i * 8..i * 8 + 8].copy()
+        for (k, b) in rc2_decrypt(block, words).enumerate() {
+            out.push(b ^ before[k])
+        }
+        before = block
+    }
+    return unpadded(out, 8)
+}
+
+// Opens what's encrypted with a password, by what its algorithm says.
+fn open(how: Der, hidden: List<u8>, password: String) -> List<u8> ! Trouble {
+    var d = how.copy()
+    let name = try oid(mut d)
+    var settings = try part(mut d, 0x30)
+    if name == "1.2.840.113549.1.5.13" {
+        // PBES2, which says one by one how the key's made and what it's for.
+        var makes = try part(mut settings, 0x30)
+        var uses = try part(mut settings, 0x30)
+        let maker = try oid(mut makes)
+        if maker != "1.2.840.113549.1.5.12" {
+            fail Trouble.Bad("it makes its keys with {maker}")
+        }
+        var made = try part(mut makes, 0x30)
+        let salt = try part(mut made, 4)
+        let rounds = try rounds_in(mut made)
+        _ = made.integer()
+        var hash = HashKind.Sha1
+        if let by = made.next(0x30) {
+            var which = by.copy()
+            hash = try hash_of(try oid(mut which))
+        }
+        let cipher = try oid(mut uses)
+        let iv = try part(mut uses, 4)
+        let len: usize = match cipher {
+            "2.16.840.1.101.3.4.1.2" => 16,
+            "2.16.840.1.101.3.4.1.22" | "1.2.840.113549.3.7" => 24,
+            "2.16.840.1.101.3.4.1.42" => 32,
+            _ => fail Trouble.Bad("it uses the cipher {cipher}"),
+        }
+        let key = hash.stretch(password.to_bytes(), salt.bytes, rounds, len)
+        let plain = if cipher == "1.2.840.113549.3.7" { with_des(key, iv.bytes, hidden) } else { with_aes(key, iv.bytes, hidden) } else fail Trouble.WrongPassword
+        return plain
+    }
+    let salt = try part(mut settings, 4)
+    let rounds = try rounds_in(mut settings)
+    for word in words_of(password) {
+        let way = name.trim_prefix(OLD_WAYS).copy()
+        let len: usize = match way {
+            "1" | "4" | "5" => 16,
+            "2" | "6" => 5,
+            "3" => 24,
+            _ => fail Trouble.Bad("it uses the cipher {name}"),
+        }
+        var key = derived(HashKind.Sha1, 1, word, salt.bytes, rounds, len)
+        let iv = derived(HashKind.Sha1, 2, word, salt.bytes, rounds, 8)
+        if way == "4" {
+            // Two keys, of which the first comes again.
+            let first = key[..8].copy()
+            key.extend(first)
+        }
+        let plain = match way {
+            "1" | "2" => some(rc4(key, 0, hidden)),
+            "3" | "4" => with_des(key, iv, hidden),
+            _ => with_rc2(key, iv, hidden),
+        }
+        if let found = plain {
+            // Without padding, only what's in it says whether it's right.
+            var inside = Der { bytes: found.copy() }
+            if inside.next(0x30) != none {
+                return found
+            }
+        }
+    }
+    fail Trouble.WrongPassword
+}
+
+fn read_bags(content: List<u8>, bags: mut List<Bag>, password: String?, depth: i32) ! Trouble {
+    if depth > 8 {
+        fail bad()
+    }
+    var all = Der { bytes: content.copy() }
+    var list = try part(mut all, 0x30)
+    while let one = list.next(0x30) {
+        var bag = one.copy()
+        let kind = try oid(mut bag)
+        var value = try part(mut bag, 0xA0)
+        var name: String? = none
+        var id: List<u8>? = none
+        var is_trusted = false
+        if let set = bag.next(0x31) {
+            var attributes = set.copy()
+            while let a = attributes.next(0x30) {
+                var pair = a.copy()
+                let which = try oid(mut pair)
+                var values = try part(mut pair, 0x31)
+                if which == "1.2.840.113549.1.9.20" {
+                    let said = try part(mut values, 30)
+                    var units: List<u16> = []
+                    for i in 0..said.bytes.len() / 2 {
+                        units.push(u16(said.bytes[i * 2]) * 256 + u16(said.bytes[i * 2 + 1]))
+                    }
+                    name = some(text_of_units(units))
+                } else if which == "1.2.840.113549.1.9.21" {
+                    let said = try part(mut values, 4)
+                    id = some(said.bytes.copy())
+                } else if which == "2.16.840.1.113894.746875.1.1" {
+                    is_trusted = true
+                }
+            }
+        }
+        match kind.trim_prefix(BAGS) {
+            "1" => {
+                let key = value.any() else fail bad()
+                bags.push(Bag { kind: 1, der: key.whole, name: name, id: id, is_trusted: false })
+            },
+            "2" => {
+                var sealed = try part(mut value, 0x30)
+                let how = try part(mut sealed, 0x30)
+                let hidden = try part(mut sealed, 4)
+                let word = password.copy() else continue
+                bags.push(Bag { kind: 1, der: try open(how, hidden.bytes, word), name: name, id: id, is_trusted: false })
+            },
+            "3" => {
+                var held = try part(mut value, 0x30)
+                if (try oid(mut held)) != "1.2.840.113549.1.9.22.1" {
+                    continue
+                }
+                var inner = try part(mut held, 0xA0)
+                let der = try part(mut inner, 4)
+                bags.push(Bag { kind: 3, der: der.bytes, name: name, id: id, is_trusted: is_trusted })
+            },
+            "6" => {
+                let more = value.any() else fail bad()
+                try read_bags(more.whole, mut bags, password, depth + 1)
+            },
+            // Lists of what's been taken back, and other secrets, which nothing here asks for.
+            _ => {},
+        }
+    }
+}
+
+// Gives each key its certificate, and that the ones above it.
+fn together(bags: List<Bag>) -> File {
+    var out = File()
+    let given = bags.filter(|b| b.kind == 3)
+    for b in bags {
+        if b.kind == 1 {
+            var chain: List<List<u8>> = []
+            var at = given.position(|c| b.id != none and c.id == b.id)
+            while let i = at {
+                let der = given[i].der.copy()
+                chain.push(der.copy())
+                let c = read(der) else break
+                // The last one signed itself, and nobody signs in a circle.
+                if c.issuer == c.subject or chain.len() > given.len() {
+                    break
+                }
+                at = given.position(|o| read(o.der).map(|x| x.subject == c.issuer) ?? false)
+            }
+            out.keys.push(Key { der: b.der.copy(), name: b.name.copy(), chain: chain })
+        } else if b.is_trusted {
+            out.trusted.push(Trusted { der: b.der.copy(), name: b.name.copy() })
+        }
+    }
+    return out
+}
+
+// RC2 (RFC 2268): the 64 key words from a key, with `effective` bits of it in use.
+fn rc2_keys(key: List<u8>, effective: usize) -> List<u32> {
+    var l: List<u8> = [0; 128]
+    for i in 0..key.len() {
+        l[i] = key[i]
+    }
+    let t = key.len()
+    for i in t..128 {
+        l[i] = RC2_PI[usize(l[i - 1] + l[i - t])]
+    }
+    let t8 = (effective + 7) / 8
+    let tm = u8.wrap(255usize >> (8 * t8 - effective))
+    l[128 - t8] = RC2_PI[usize(l[128 - t8] & tm)]
+    var i = 128 - t8
+    while i > 0 {
+        i -= 1
+        l[i] = RC2_PI[usize(l[i + 1] ^ l[i + t8])]
+    }
+    var words = List<u32>()
+    for j in 0..64usize {
+        words.push(u32(l[2 * j]) | u32(l[2 * j + 1]) << 8)
+    }
+    return words
+}
+
+// One 8-byte block decrypted with RC2's key words, 16-bit words kept in u32s.
+fn rc2_decrypt(block: List<u8>, k: List<u32>) -> List<u8> {
+    var r: List<u32> = [0; 4]
+    for i in 0..4usize {
+        r[i] = u32(block[2 * i]) | u32(block[2 * i + 1]) << 8
+    }
+    let s: List<u32> = [1, 2, 3, 5]
+    var j: usize = 63
+    // Five r-mixing rounds, an r-mashing round, six r-mixing rounds, an r-mashing round, five
+    // r-mixing rounds.
+    for step in 0..18usize {
+        if step == 5 or step == 12 {
+            var i: usize = 4
+            while i > 0 {
+                i -= 1
+                r[i] = (r[i] - k[usize(r[(i + 3) % 4] & 63)]) & 0xFFFF
+            }
+            continue
+        }
+        var i: usize = 4
+        while i > 0 {
+            i -= 1
+            let x = r[i]
+            let rotated = ((x >> s[i]) | (x << (16 - s[i]))) & 0xFFFF
+            let a = r[(i + 3) % 4]
+            r[i] = (rotated - k[j] - (a & r[(i + 2) % 4]) - ((a ^ 0xFFFF) & r[(i + 1) % 4])) & 0xFFFF
+            if j > 0 {
+                j -= 1
+            }
+        }
+    }
+    var out = List<u8>()
+    for i in 0..4usize {
+        out.push(u8.wrap(r[i]))
+        out.push(u8.wrap(r[i] >> 8))
+    }
+    return out
+}
+
+// RC2's PITABLE, RFC 2268 section 2.
+const RC2_PI: [u8; 256] = [
+    0xd9, 0x78, 0xf9, 0xc4, 0x19, 0xdd, 0xb5, 0xed, 0x28, 0xe9, 0xfd, 0x79, 0x4a, 0xa0, 0xd8, 0x9d,
+    0xc6, 0x7e, 0x37, 0x83, 0x2b, 0x76, 0x53, 0x8e, 0x62, 0x4c, 0x64, 0x88, 0x44, 0x8b, 0xfb, 0xa2,
+    0x17, 0x9a, 0x59, 0xf5, 0x87, 0xb3, 0x4f, 0x13, 0x61, 0x45, 0x6d, 0x8d, 0x09, 0x81, 0x7d, 0x32,
+    0xbd, 0x8f, 0x40, 0xeb, 0x86, 0xb7, 0x7b, 0x0b, 0xf0, 0x95, 0x21, 0x22, 0x5c, 0x6b, 0x4e, 0x82,
+    0x54, 0xd6, 0x65, 0x93, 0xce, 0x60, 0xb2, 0x1c, 0x73, 0x56, 0xc0, 0x14, 0xa7, 0x8c, 0xf1, 0xdc,
+    0x12, 0x75, 0xca, 0x1f, 0x3b, 0xbe, 0xe4, 0xd1, 0x42, 0x3d, 0xd4, 0x30, 0xa3, 0x3c, 0xb6, 0x26,
+    0x6f, 0xbf, 0x0e, 0xda, 0x46, 0x69, 0x07, 0x57, 0x27, 0xf2, 0x1d, 0x9b, 0xbc, 0x94, 0x43, 0x03,
+    0xf8, 0x11, 0xc7, 0xf6, 0x90, 0xef, 0x3e, 0xe7, 0x06, 0xc3, 0xd5, 0x2f, 0xc8, 0x66, 0x1e, 0xd7,
+    0x08, 0xe8, 0xea, 0xde, 0x80, 0x52, 0xee, 0xf7, 0x84, 0xaa, 0x72, 0xac, 0x35, 0x4d, 0x6a, 0x2a,
+    0x96, 0x1a, 0xd2, 0x71, 0x5a, 0x15, 0x49, 0x74, 0x4b, 0x9f, 0xd0, 0x5e, 0x04, 0x18, 0xa4, 0xec,
+    0xc2, 0xe0, 0x41, 0x6e, 0x0f, 0x51, 0xcb, 0xcc, 0x24, 0x91, 0xaf, 0x50, 0xa1, 0xf4, 0x70, 0x39,
+    0x99, 0x7c, 0x3a, 0x85, 0x23, 0xb8, 0xb4, 0x7a, 0xfc, 0x02, 0x36, 0x5b, 0x25, 0x55, 0x97, 0x31,
+    0x2d, 0x5d, 0xfa, 0x98, 0xe3, 0x8a, 0x92, 0xae, 0x05, 0xdf, 0x29, 0x10, 0x67, 0x6c, 0xba, 0xc9,
+    0xd3, 0x00, 0xe6, 0xcf, 0xe1, 0x9e, 0xa8, 0x2c, 0x63, 0x16, 0x01, 0x3f, 0x58, 0xe2, 0x89, 0xa9,
+    0x0d, 0x38, 0x34, 0x1b, 0xab, 0x33, 0xff, 0xb0, 0xbb, 0x48, 0x0c, 0x5f, 0xb9, 0xb1, 0xcd, 0x2e,
+    0xc5, 0xf3, 0xdb, 0x47, 0xe5, 0xa5, 0x9c, 0x77, 0x0a, 0xa6, 0x20, 0x68, 0xfe, 0x7f, 0xc1, 0xad,
+]

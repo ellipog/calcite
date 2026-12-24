@@ -118,6 +118,7 @@ En inställning som ändrats före omstarten, eller ett nytt bygge, kan betyda a
 | `motd`, `server-icon.png` | Serverns data |
 | `bug-report-link` | Serverns länkar |
 | `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `resource-pack-prompt`, `require-resource-pack` | Det gamla paketet tas bort och det nya erbjuds. Att tacka nej till ett obligatoriskt paket kopplar bort spelaren, som vid inloggning |
+| Paketet som görs av pluginernas `assets/`-mappar, `plugin-resource-pack-assets` | Har innehållet ändrats tas det gamla paketet bort och det nya erbjuds. Annars behåller spelarna det de har |
 | `max-world-size`, världsgränsen | Världsgränsen |
 | `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | Sina chunkar igen, de närmaste först, lika mycket data som när de ansluter. Med `hide-ores-decoys` på händer det vid varje hot restart, eftersom varje process lägger ut sina egna falska malmer |
 | Taggar, recept och framsteg, från datapaket eller ett nytt bygge | Taggarna, recepten, receptboken och framstegen |
@@ -368,7 +369,7 @@ Vad det kostar, mätt med 20 bottar som går och några chunkar som ändras varj
 | Entiteter nära en spelare, eller som flyttat mellan chunkar: husdjur, släppta föremål, föremålsramar, gruvvagnar | ungefär en kvarts sekund |
 | Andra entiteters plats och tillstånd, som en mobb som vandrar inom sin chunk | 10 sekunder |
 
-En skrivning kommer senare när fler chunkar har ändrats än en tick hinner kopiera, eller när de två förra inte är på disken än. Med 100 spelare kom 99 av 100 skrivningar inom 6 tick (0,3 sekunder) efter den förra, och inom 8 (0,4 sekunder) medan alla höll på att ansluta. Det längsta mellanrummet var 40 tick (2 sekunder), medan världen sparades automatiskt, vilket journalen väntar på. Med en tredjedel av tiden till att kopiera, som på en långsammare dator, kom 99 av 100 inom 7 tick, och inom 10 medan alla anslöt, och det längsta mellanrummet var 17.
+En skrivning kommer senare när fler chunkar har ändrats än en tick hinner kopiera, eller när de två förra inte är på disken än. Med 100 spelare kom 99 av 100 skrivningar inom 6 tick (0,3 sekunder) efter den förra, och inom 8 (0,4 sekunder) medan alla höll på att ansluta. De längsta mellanrummen beror på disken: på en dator som var upptagen med annat tog en skrivning 3 sekunder. En automatisk sparning gör dem knappt längre, eftersom journalen skriver vidare medan dess filer sparas. Med en tredjedel av tiden till att kopiera, som på en långsammare dator, kom 99 av 100 inom 7 tick, och inom 10 medan alla anslöt, och det längsta mellanrummet var 17.
 
 Med `rescue-journal=false` förlorar en krasch det som vanillas gör: block ungefär 10 sekunder, allt annat tiden sedan det senaste automatiska sparandet (upp till 5 minuter), och föremål som flyttats till en kista under de senaste minuterna kommer tillbaka på båda ställena. De uppmätta siffrorna, med och utan den, finns i [Vad en krasch kostar en spelare](#what-a-crash-costs-a-player).
 

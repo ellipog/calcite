@@ -435,7 +435,7 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 
 | Evento | Cancelável | Campos |
 | --- | --- | --- |
-| `"entity_spawn"` | sim | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`? |
+| `"entity_spawn"` | sim | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`? |
 | `"entity_shear"` | sim | `player`, `entity`, `item`, `hand` |
 | `"entity_shoot"` | sim | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |
 | `"entity_change_block"` | sim | `entity`, `world`, `pos`, `from`, `state` |
@@ -453,10 +453,27 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 | `"projectile_hit"` | sim | `projectile`, `entity`?, `pos`? |
 | `"explosion"` | sim | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`?, `entity`?, `uuid`? |
 | `"explosion_blocks"` | sim | `world`, `center`, `power`, `blocks`*, `effect`, `yield`*, `source`, `entity`?, `uuid`?, `actor`? |
-| `"entity_target"` | sim | `entity`, `target`*? |
+| `"entity_target"` | sim | `entity`, `target`*?, `was`?, `why`? |
+| `"entity_combust"` | sim | `entity`, `seconds`*, `by`?, `why` |
+| `"entity_interact"` | sim | `entity`, `world`, `pos`, `how` |
+| `"entity_mount"` | sim | `entity`, `vehicle`, `on`, `asked` |
+| `"vehicle_damage"` | sim | `entity`, `source`, `attacker`?, `amount`*, `breaks` |
+| `"hanging_break"` | sim | `entity`, `cause`, `by`?, `source`?, `item` |
+| `"entity_leash"` | sim | `entity`, `holder`?, `player`?, `hand`?, `why` |
+| `"entity_tame"` | sim | `entity`, `owner` |
+| `"creeper_charge"` | sim | `entity`, `bolt`? |
+| `"entity_knockback"` | sim | `entity`, `by`?, `direct`?, `source`?, `why`, `strength`, `push`* |
 | `"portal_use"` | sim | `entity`, `from`, `to` |
 
-`"entity_spawn"`, `"entity_remove"` e `"entity_target"` são aceitos no carregamento, mas ainda nunca disparam.
+`"entity_remove"` é aceito no carregamento, mas ainda nunca dispara.
+
+`"entity_spawn"` dispara quando uma entidade entra em um mundo, antes que qualquer jogador a veja e a tempo de alterá-la pelo identificador. Cancelar a deixa de fora. Nesse caso, uma criatura que viraria outra continua como está, e o item usado para colocar a entidade não é gasto. O que é salvo ou gerado com o chunk ou vem de outra dimensão não o dispara.
+
+`"entity_target"`, `"entity_combust"`, `"entity_interact"`, `"entity_tame"`, `"creeper_charge"`, `"vehicle_damage"` e `"hanging_break"` disparam antes que aconteça, então cancelar deixa tudo como está. A mesma coisa pode voltar logo em seguida: uma criatura parada no fogo queima por mais tempo a cada tick, e uma que não pode ter um alvo procura outro de novo. Faça com que esses manipuladores sejam rápidos.
+
+`"entity_mount"` e `"entity_leash"` disparam tanto no começo quanto no fim. Um montador que morre e uma guia esticada demais se soltam, não importa o que um manipulador diga.
+
+`"entity_knockback"` dispara antes que um golpe ou uma explosão empurre uma criatura ou um jogador. Um golpe pode empurrar duas vezes, uma por si mesmo e outra pela corrida ou por um encantamento, e dispara a cada vez. Defina `push` para mudar o que é somado ao movimento.
 
 `"entity_damage"` é disparado quando um jogador ou uma criatura está prestes a sofrer dano. O alvo não é imune ao golpe, e o escudo, a armadura e o cooldown de dano dele ainda não fizeram nada. Se você cancelar, é como se o golpe nunca tivesse vindo: sem dano, empurrão, som ou cooldown. `amount` é o dano do golpe antes do escudo e da armadura. `knockback` é o empurrão que acompanha o dano, 0.4 ou 0, sem o empurrão extra de uma corrida, de um encantamento ou de uma explosão. Em ambos, informe um número finito, no mínimo 0. Um golpe que o cooldown ignora não o dispara, então ficar na lava não o dispara a cada tick. Em um golpe mais forte durante o cooldown, `amount` é só o que passa do golpe anterior. Os golpes seguintes são medidos pelo golpe como ele veio, não importa o que um manipulador fez dele. O dano que um plugin causa com `entity_damage` também o dispara. `/kill` e o vazio também o disparam, então um manipulador que cancela todos os golpes também os impede. `attacker` é a entidade que causou o golpe, como o arqueiro no caso de uma flecha, e os manipuladores podem lê-la. Uma flecha que ninguém atirou é o próprio `attacker`. O campo falta quando nada causou o golpe ou quando quem o causou já não existe. Se um plugin reivindica `invulnerability`, um golpe em um jogador o dispara também durante o cooldown, porque a reivindicação decide depois. Suportes de armaduras, barcos, carrinhos de mina, entidades penduradas, cristais do End, itens e entidades personalizadas não o disparam. Uma entidade personalizada tem o próprio [callback `hurt`](registries.md). Para alterar a armadura, os escudos ou o cooldown, reivindique o [provedor `"combat"`](providers.md#combat).
 
@@ -530,9 +547,22 @@ Defina `duration` após o ajuste do jogo como um número positivo de ticks ou `-
 | `"block_fade"` | sim | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |
 | `"block_grow"` | sim | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |
 | `"fluid_flow"` | sim | `world`, `pos`, `was`, `cause`, `source`, `actor`?, `from`? |
+| `"structure_grow"` | sim | `world`, `pos`, `feature`, `meal`, `states`*, `source`, `actor`? |
+| `"block_dispense"` | sim | `world`, `pos`, `item`*, `slot`, `count`, `behavior`, `to`, `dropper`, `velocity`*?, `wearer`? |
+| `"sign_change"` | sim | `player`, `world`, `pos`, `front`, `lines`* |
+| `"portal_create"` | sim | `world`, `pos`, `reason`, `states`*, `source`, `actor`? |
+| `"sponge_absorb"` | sim | `world`, `pos`, `states`*, `source`, `actor`? |
+| `"cauldron_change"` | sim | `world`, `pos`, `was`, `state`*, `reason`, `source`, `actor`? |
+| `"tnt_prime"` | sim | `world`, `pos`, `reason`, `source`, `actor`?, `from`? |
 | `"redstone_change"` | não | `world`, `pos`, `old_power`, `new_power`* |
 | `"piston_move"` | sim | `world`, `pos`, `extending`, `blocks`, `destroyed`, `affected` |
 | `"weather_change"` | sim | `world`, `raining`*, `thundering`*, `was_raining`?, `was_thundering`?, `cause`? |
+| `"chunk_view"` | não | `player`, `world`, `sent`, `chunks` |
+| `"game_event"` | sim | `world`, `pos`, `at`, `event`, `radius`*, `actor`? |
+| `"rule_change"` | sim | `world`, `rule`, `was`, `value`*, `reason`, `actor`? |
+| `"time_skip"` | sim | `world`, `clock`, `reason`, `time`, `amount`* |
+| `"chunk_entities"` | não | `world`, `x`, `z`, `loaded`, `entities` |
+| `"fluid_change"` | sim | `world`, `pos`, `was`, `state`*, `cause`, `source`, `actor`? |
 
 `"brew_start"` é chamado uma vez quando o suporte usa combustível para começar um novo preparo. O valor inicial de `ticks` reflete a velocidade do combustível. Use um inteiro de 1 a 32767 para atualizar ao mesmo tempo o preparo e a barra de progresso. Um preparo salvo continua sem reiniciar. O suporte verifica as receitas novamente antes de `"brew"`.
 
@@ -560,11 +590,15 @@ Execute `/reload` depois de editar o arquivo. Se a recarga for bem-sucedida, um 
 
 `"block_ignite"`, `"block_burn"`, `"block_spread"`, `"block_form"`, `"block_fade"`, `"block_grow"` e `"fluid_flow"` usam o orçamento do tick na região do bloco, antes de ele mudar por conta própria. Cancelar deixa o bloco como está, e ele não solta nada. Se você mudar `state`, ele passa a ser esse estado. `cause` usa os números de [`world_guards_set`](api/world.md#world_guards_set). O fogo que se espalha dispara `"block_ignite"` e depois `"block_spread"`. Uma mudança feita por um plugin ou um comando não dispara nenhum deles, nem o que decorre de uma mudança ao lado. Enquanto um plugin escuta algum deles, os ticks aleatórios rodam em uma só thread.
 
+`"structure_grow"`, `"portal_create"` e `"sponge_absorb"` são executados no orçamento do tick na região do bloco, antes que qualquer bloco de `states` mude. Um handler pode tirar blocos, mudar seus estados ou acrescentar outros, e o que sobra é o que muda. `"block_dispense"`, `"cauldron_change"`, `"tnt_prime"` e `"sign_change"` também são executados ali, antes que o bloco ou o item mude. Enquanto um plugin escuta algum dos três primeiros, os ticks aleatórios são executados em uma única thread.
+
 `"redstone_change"` usa o orçamento do tick na região do pó de redstone, antes que qualquer um dos dois avaliadores aplique uma mudança de potência. As alterações em `new_power` são limitadas ao intervalo de 0 a 15 e afetam o pó que recebe o sinal. Outros componentes de redstone não disparam esse evento.
 
 Um plugin com `whole_world` alcança nos dois os blocos e entidades de todos os mundos, e o NBT e os inventários dos jogadores. Quando uma entidade provoca um deles de outra forma que não com uma placa de pressão ou um fio de armadilha, como uma flecha em um botão de madeira ou uma ovelha que come grama, pode ser que os jogadores sejam as únicas entidades que ele pode ler. Nesse caso `entities_in_box` devolve `wrong_phase` e a leitura pelo identificador, `stale_handle`, e o NBT dos jogadores não inclui o que eles montam nem as pérolas de ender deles.
 
 `"weather_change"` roda na instância global com o orçamento de tick do servidor antes de a chuva ou o trovão mudar pelo ciclo do clima, por um comando, pelas configurações de mundo de um plugin ou pelo sono. Cancelar mantém os indicadores anteriores; o ciclo natural ainda avança seus temporizadores e consome os mesmos valores aleatórios. `raining` e `thundering` podem ser editados. Mudanças só nos temporizadores não disparam o evento.
+
+`"rule_change"` e `"time_skip"` rodam na instância global com o orçamento de tick do servidor, antes que a regra ou o relógio mude. O que um plugin muda por conta própria dispara quando o tick termina. `"game_event"` e `"fluid_change"` são executados no orçamento do tick na região do bloco. `"game_event"` dispara a quase cada passo e cada bloco que muda, então olhe primeiro para `event`. `"chunk_view"` dispara no fim de um tick para cada jogador cujos chunks mudaram nele. `"chunk_entities"` dispara quando as entidades salvas de um chunk estão no mundo, e de novo antes que sejam salvas e saiam dele.
 
 `/weather` altera o clima compartilhado e informa o Overworld. Se for cancelado, o comando falha sem mensagem de sucesso e `execute store success` grava `0`. Se um handler trocar tempo limpo com duração definida por chuva ou trovão, o novo clima usa a duração solicitada.
 
@@ -601,4 +635,4 @@ Um plugin recebe `"plugin_enabled"` quando outro termina de carregar depois dele
 
 Uma recarga confirmada envia `"plugin_disabled"` com `reload` em `reason` e depois `"plugin_enabled"`. Se o carregamento ou a substituição for recusado, não haverá aviso de ativação nem de recarga. Quando uma falha desativa um plugin, `budget` indica que o tempo ou o combustível acabou e `faults` indica um pânico ou um retorno de erro. O aviso chega fora da chamada que falhou, no próximo tick ou antes de recarregar ou encerrar. Falhas nos ouvintes aguardam o fim do aviso atual. O encerramento definitivo segue a ordem inversa e só envia `unload` a ouvintes ainda ativos. Uma transferência reversível não envia avisos de descarregamento.
 
-Disparados hoje: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_burn"`, `"block_fade"`, `"block_form"`, `"block_grow"`, `"block_ignite"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"block_spread"`, `"book_edit"`, `"brew"`, `"brew_fuel"`, `"brew_start"`, `"bucket_use"`, `"chunk_load"`, `"chunk_unload"`, `"client_channels"`, `"client_options"`, `"client_payload"`, `"command_preprocess"`, `"commands_sent"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"creative_slot"`, `"datapack_reload"`, `"effect_apply"`, `"enchant_item"`, `"enchant_offers"`, `"entity_change_block"`, `"entity_damage"`, `"entity_death"`, `"entity_heal"`, `"entity_shear"`, `"entity_shoot"`, `"entity_spawn"`, `"explosion"`, `"explosion_blocks"`, `"falling_block_land"`, `"fluid_flow"`, `"furnace_burn"`, `"furnace_extract"`, `"furnace_smelt"`, `"furnace_start"`, `"hopper_pickup"`, `"hot_restart_adopt"`, `"inventory_click"`, `"inventory_close"`, `"item_break"`, `"item_consumed"`, `"item_damage"`, `"item_drop"`, `"item_mend"`, `"item_move"`, `"item_pickup"`, `"item_pickup_committed"`, `"lectern_take"`, `"menu_drag"`, `"menu_result"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_attack_entity"`, `"player_bed"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_dig_abort"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_experience_gain"`, `"player_fish"`, `"player_food"`, `"player_hide"`, `"player_hit_block"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_release_item"`, `"player_respawn"`, `"player_slot_change"`, `"player_step"`, `"player_swing"`, `"player_teleport"`, `"player_toggle"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"projectile_hit"`, `"redstone_change"`, `"resource_pack_status"`, `"restart_handoff"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"swap_hands"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"trade_select"`, `"unknown_command"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`. O servidor ainda não dispara os outros eventos.
+Disparados hoje: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_burn"`, `"block_dispense"`, `"block_fade"`, `"block_form"`, `"block_grow"`, `"block_ignite"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"block_spread"`, `"book_edit"`, `"brew"`, `"brew_fuel"`, `"brew_start"`, `"bucket_use"`, `"cauldron_change"`, `"chunk_entities"`, `"chunk_load"`, `"chunk_unload"`, `"chunk_view"`, `"client_channels"`, `"client_options"`, `"client_payload"`, `"command_preprocess"`, `"commands_sent"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"creative_slot"`, `"creeper_charge"`, `"datapack_reload"`, `"effect_apply"`, `"enchant_item"`, `"enchant_offers"`, `"entity_change_block"`, `"entity_combust"`, `"entity_damage"`, `"entity_death"`, `"entity_heal"`, `"entity_interact"`, `"entity_knockback"`, `"entity_leash"`, `"entity_mount"`, `"entity_shear"`, `"entity_shoot"`, `"entity_spawn"`, `"entity_tame"`, `"entity_target"`, `"explosion"`, `"explosion_blocks"`, `"falling_block_land"`, `"fluid_change"`, `"fluid_flow"`, `"furnace_burn"`, `"furnace_extract"`, `"furnace_smelt"`, `"furnace_start"`, `"game_event"`, `"hanging_break"`, `"hopper_pickup"`, `"hot_restart_adopt"`, `"inventory_click"`, `"inventory_close"`, `"item_break"`, `"item_consumed"`, `"item_damage"`, `"item_drop"`, `"item_mend"`, `"item_move"`, `"item_pickup"`, `"item_pickup_committed"`, `"lectern_take"`, `"menu_drag"`, `"menu_result"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_attack_entity"`, `"player_bed"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_dig_abort"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_experience_gain"`, `"player_fish"`, `"player_food"`, `"player_hide"`, `"player_hit_block"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_release_item"`, `"player_respawn"`, `"player_slot_change"`, `"player_step"`, `"player_swing"`, `"player_teleport"`, `"player_toggle"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_create"`, `"portal_use"`, `"pre_auth"`, `"projectile_hit"`, `"redstone_change"`, `"resource_pack_status"`, `"restart_handoff"`, `"rule_change"`, `"server_started"`, `"server_stopping"`, `"sign_change"`, `"sponge_absorb"`, `"status_ping"`, `"structure_grow"`, `"swap_hands"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"time_skip"`, `"tnt_prime"`, `"trade_select"`, `"unknown_command"`, `"vehicle_damage"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`. O servidor ainda não dispara os outros eventos.

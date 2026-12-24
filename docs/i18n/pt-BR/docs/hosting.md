@@ -118,6 +118,7 @@ Uma configuração alterada antes do reinício, ou uma build nova, pode fazer o 
 | `motd`, `server-icon.png` | Os dados do servidor |
 | `bug-report-link` | Os links do servidor |
 | `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `resource-pack-prompt`, `require-resource-pack` | O resource pack antigo é retirado e o novo é oferecido. Recusar um resource pack obrigatório desconecta o jogador, como no login |
+| O pacote feito das pastas `assets/` dos plugins, `plugin-resource-pack-assets` | Se o conteúdo mudou, o pacote antigo é retirado e o novo é oferecido. Caso contrário, os jogadores ficam com o que já têm |
 | `max-world-size`, a borda do mundo | A borda do mundo |
 | `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | Os chunks deles de novo, os mais próximos primeiro, tantos dados quanto ao entrar. Com `hide-ores-decoys` ativado, isso acontece em todo reinício sem queda, porque cada processo coloca os próprios minérios falsos |
 | Tags, receitas e conquistas, de datapacks ou de uma build nova | As tags, as receitas, o livro de receitas e as conquistas |
@@ -368,7 +369,7 @@ O que isso custa, medido com 20 bots andando e alguns chunks mudando a cada segu
 | Entidades perto de um jogador, ou que se moveram entre chunks: pets, itens largados, molduras, carrinhos de mina | cerca de um quarto de segundo |
 | Posição e estado de outras entidades, como um mob vagando dentro do seu chunk | 10 segundos |
 
-Uma escrita vem mais tarde quando mudaram mais chunks do que um tick tem tempo de copiar, ou quando as duas anteriores ainda não estão no disco. Com 100 jogadores, 99 de cada 100 escritas vieram no máximo 6 ticks (0.3 segundo) depois da anterior, e no máximo 8 (0.4 segundo) enquanto todos entravam. O maior intervalo foi de 40 ticks (2 segundos), durante um autosave, pelo qual o diário espera. Com um terço do tempo para copiar, para representar uma máquina mais lenta, 99 de cada 100 vieram em no máximo 7 ticks, e em no máximo 10 enquanto todos entravam, e o maior intervalo foi de 17.
+Uma escrita vem mais tarde quando mudaram mais chunks do que um tick tem tempo de copiar, ou quando as duas anteriores ainda não estão no disco. Com 100 jogadores, 99 de cada 100 escritas vieram no máximo 6 ticks (0.3 segundo) depois da anterior, e no máximo 8 (0.4 segundo) enquanto todos entravam. Os maiores intervalos vêm do disco: em uma máquina ocupada com outras tarefas, uma escrita levou 3 segundos. Um autosave quase não os aumenta, já que o diário continua escrevendo enquanto os arquivos dele são gravados. Com um terço do tempo para copiar, para representar uma máquina mais lenta, 99 de cada 100 vieram em no máximo 7 ticks, e em no máximo 10 enquanto todos entravam, e o maior intervalo foi de 17.
 
 Com `rescue-journal=false`, um crash perde o mesmo que perderia no vanilla: blocos de cerca de 10 segundos, todo o resto desde o último autosave (até 5 minutos), e os itens movidos para um baú nos últimos minutos voltam nos dois lugares. Os números medidos, com e sem ele, estão em [O que um crash custa a um jogador](#what-a-crash-costs-a-player).
 

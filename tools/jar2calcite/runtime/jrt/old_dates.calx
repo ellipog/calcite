@@ -2,13 +2,14 @@ module jrt.old_dates
 
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.calendar.{days_to, month_length, old_civil, old_days_to, two, week_of_old_year, week_within, weeks_in}
-import jrt.classes.{CALENDAR, DATE, DEFAULT_ZONE, GREGORIAN_CALENDAR, ILLEGAL_ARGUMENT_EXCEPTION, INSTANT, LOCAL_DATE, LOCAL_DATE_TIME, LOCAL_TIME, NO_SUCH_METHOD_ERROR, NULL_POINTER_EXCEPTION, SQL_DATE, STRING_ARRAY, TIME, TIMESTAMP, TIME_ZONE, UNSUPPORTED_OPERATION_EXCEPTION, ZONE_INFO}
+import jrt.classes.{CALENDAR, DATE, DEFAULT_ZONE, GREGORIAN_CALENDAR, HASH_MAP, ILLEGAL_ARGUMENT_EXCEPTION, INSTANT, LOCAL_DATE, LOCAL_DATE_TIME, LOCAL_TIME, NO_SUCH_METHOD_ERROR, NULL_POINTER_EXCEPTION, SQL_DATE, STRING_ARRAY, TIME, TIMESTAMP, TIME_ZONE, UNSUPPORTED_OPERATION_EXCEPTION, ZONE_INFO}
 import jrt.data.{Data}
 import jrt.locales.{country_of, default_locale, language_of}
 import jrt.moments.{default_zone_name, epoch_milli, instant_millis, new_offset, zone_called, zone_id, zoned_at}
+import jrt.object.{box_int, new_table, table_put}
 import jrt.times.{pair}
 import jrt.vm.{Vm, compare_longs}
-import jrt.words.{Width, words_in, zone_words}
+import jrt.words.{LETTERS_OF_ZONES, Width, Words, words_in, zone_words}
 import jrt.zones
 
 // `java.util.Date`, `TimeZone` and `Calendar`, and `java.sql`'s dates. All count in milliseconds since
@@ -171,8 +172,8 @@ pub fn offsets_at(vm: Vm, zone: Ref, millis: i64) -> (i32, i32) ! Thrown {
     return (k.offset * 1000, if k.is_summer { (k.offset - r.standard_at(at)) * 1000 } else { 0 })
 }
 
-// The moment a clock shows `clock`, the later one if it shows twice, and moved on where it's skipped.
-fn moment_of_clock(vm: Vm, zone: Ref, clock: i64) -> i64 ! Thrown {
+/// The moment a clock shows `clock`, the later one if it shows twice, and moved on where it's skipped.
+pub fn moment_of_clock(vm: Vm, zone: Ref, clock: i64) -> i64 ! Thrown {
     let r = (try rules(vm, zone)) else return clock - i64(vm.peek_i(zone, OFFSET))
     let s = clock.floor_div(1000)
     if let c = r.change_at(s) {
@@ -291,6 +292,37 @@ pub fn zone_display_in(vm: mut Vm, this: Ref, summer: bool, style: i32, locale: 
 //@ java/util/TimeZone.getDisplayName(Ljava/util/Locale;)Ljava/lang/String;
 pub fn zone_display_locale(vm: mut Vm, this: Ref, locale: Ref) -> Ref ! Thrown {
     return try zone_display_in(mut vm, this, false, 1, locale)
+}
+
+/// Each zone's ID, and its names when it isn't summer there and when it is, whole and short. Whoever looks for
+/// a zone by its letters takes the first that has them, so the ones they mean come first.
+pub fn zone_table(vm: mut Vm, locale: Ref) -> Ref ! Thrown {
+    var all: List<String> = []
+    for (_, name) in LETTERS_OF_ZONES {
+        if not all.any(|a| a == name) {
+            all.push(String(name))
+        }
+    }
+    let first = all.len()
+    for name in zones.names() {
+        if not all[..first].contains(name) {
+            all.push(name.copy())
+        }
+    }
+    var rows: List<Ref> = []
+    for name in all {
+        let id = vm.new_text(name.copy())
+        let zone = time_zone_called(mut vm, name)
+        var row = [id].to_list()
+        for summer in [false, true] {
+            for style in [1, 0] {
+                row.push(try zone_display_in(mut vm, zone, summer, style, locale))
+            }
+        }
+        rows.push(vm.new_array_of(STRING_ARRAY, row))
+    }
+    let class = vm.class_named("[[Ljava/lang/String;")
+    return vm.new_array_of(class, rows)
 }
 
 // A copy of an object with its numbers, its references and its payload.
@@ -1453,26 +1485,85 @@ pub fn calendar_clone(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     return made
 }
 
+/// The least that `getActualMaximum` can give for any time. October 1582, which was ten days short, isn't counted.
+//@ java/util/Calendar.getLeastMaximum(I)I
+pub fn calendar_least_top(vm: Vm, this: Ref, field: i32) -> i32 ! Thrown {
+    let at = try check_field(field)
+    try vm.not_null(this)
+    return match at {
+        DATE_FIELD => 28,
+        DAY_OF_YEAR => 365,
+        WEEK_OF_YEAR => 52,
+        WEEK_OF_MONTH | DAY_OF_WEEK_IN_MONTH => 4,
+        _ => limits(at).1,
+    }
+}
+
+/// `ALL_STYLES`, for the names of every other style but the ones of one letter.
+const ALL_STYLES: i32 = 0
+/// Added to a style, for a name that stands alone.
+const STANDALONE: i32 = 32768
+
+fn width_of(vm: mut Vm, style: i32) -> Width ! Thrown {
+    return match style & ~STANDALONE {
+        1 => Width.Short,
+        2 => Width.Whole,
+        4 => Width.Letter,
+        _ => fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, ""),
+    }
+}
+
+// The word for a field's value `v`, if it has words.
+fn field_word(words: Words, at: usize, v: i32, width: Width, alone: bool) -> String? {
+    return match at {
+        MONTH => some(words.month(v, width, alone)),
+        DAY_OF_WEEK => some(words.day((v + 5) % 7, width)),
+        AM_PM => some(String(if v == 0 { words.am } else { words.pm })),
+        ERA => some(String(if v == 0 { words.bc } else { words.ad })),
+        _ => none,
+    }
+}
+
 // A field's value as a word: styles 1 for short and 2 for whole, or with 32768 for one that stands alone.
 //@ java/util/Calendar.getDisplayName(IILjava/util/Locale;)Ljava/lang/String;
 pub fn calendar_name(vm: mut Vm, this: Ref, field: i32, style: i32, locale: Ref) -> Ref ! Thrown {
     let at = try check_field(field)
     let words = words_in(try language_of(vm, locale))
     let v = try calendar_get(mut vm, this, field)
-    let alone = style & 32768 != 0
-    let width = match style & 32767 {
-        1 => Width.Short,
-        2 => Width.Whole,
-        4 => Width.Letter,
-        _ => fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, ""),
+    let width = try width_of(mut vm, style)
+    let word = field_word(words, at, v, width, style & STANDALONE != 0) else return NULL
+    return vm.new_text(word)
+}
+
+/// The words of all of a field's values with those values, or null for a field that only has numbers.
+//@ java/util/Calendar.getDisplayNames(IILjava/util/Locale;)Ljava/util/Map;
+pub fn calendar_names(vm: mut Vm, this: Ref, field: i32, style: i32, locale: Ref) -> Ref ! Thrown {
+    let at = try check_field(field)
+    try vm.not_null(this)
+    let words = words_in(try language_of(vm, locale))
+    var styles = [(Width.Short, false), (Width.Whole, false), (Width.Short, true), (Width.Whole, true)].to_list()
+    if style != ALL_STYLES {
+        let width = try width_of(mut vm, style)
+        if width == Width.Letter and (at == MONTH or at == DAY_OF_WEEK) {
+            // Several months begin with the same letter, and what Java does then isn't known.
+            fail vm.raise(NO_SUCH_METHOD_ERROR, "java.util.Calendar.getDisplayNames with names of one letter")
+        }
+        styles = [(width, style & STANDALONE != 0)].to_list()
     }
-    return match at {
-        MONTH => vm.new_text(words.month(v, width, alone)),
-        DAY_OF_WEEK => vm.new_text(words.day((v + 5) % 7, width)),
-        AM_PM => vm.new_text(String(if v == 0 { words.am } else { words.pm })),
-        ERA => vm.new_text(String(if v == 0 { words.bc } else { words.ad })),
-        _ => NULL,
+    if field_word(words, at, 1, Width.Whole, false) == none {
+        return NULL
     }
+    let (least, most) = limits(at)
+    let out = new_table(mut vm, HASH_MAP, false)
+    for v in least..=most {
+        for (width, alone) in styles {
+            let word = field_word(words, at, v, width, alone) ?? String()
+            let key = vm.new_text(word)
+            let value = box_int(mut vm, v)
+            _ = try table_put(mut vm, out, key, value)
+        }
+    }
+    return out
 }
 
 /// The year a calendar's weeks count a day in.

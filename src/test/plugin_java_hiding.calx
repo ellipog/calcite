@@ -5,13 +5,14 @@
 /// on them. What Cid is sent shows that each of those does say who it was.
 module test.plugin_java_hiding
 
+import protocol.chat.{ServerboundChatCommand}
 import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand, ServerboundPlayerInput}
 import protocol.state.{State}
 import protocol.wire.{Writer}
 import std.bytes.{from_hex}
 import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
 import std.path.{join}
-import test.support.hostile.{answer, load_nether, named, packet, use_item}
+import test.support.hostile.{answer, chunks_received, load_nether, named, packet, use_item}
 import test.support.java_lines.{plugin_jar}
 import test.support.java_server.{Server, convert}
 import test.support.plugin_compiler.{has_wasm_ld, test_calx}
@@ -46,7 +47,10 @@ const IDS: i32 = 305_419_896
 
 struct Look {
     uuid: List<u8>
-    id: List<u8>
+    /// Their entity ID as packets have it, short and in full.
+    ids: List<List<u8>>
+    /// And with one added, as a damage has who dealt it.
+    dealt: List<u8> = []
 }
 
 fn has(body: List<u8>, part: List<u8>) -> bool {
@@ -68,7 +72,8 @@ fn naming(all: List<(String, List<u8>)>, look: Look) -> List<String> {
     var out = List<String>()
     for (name, body) in all {
         if name == "system_chat" { continue }
-        if has(body, look.uuid) or has(body, look.id) { out.push(name.copy()) }
+        let deals = name == "damage_event" and not look.dealt.is_empty() and has(body, look.dealt)
+        if deals or has(body, look.uuid) or look.ids.any(|id| has(body, id)) { out.push(name.copy()) }
     }
     return out
 }
@@ -79,16 +84,21 @@ fn look_of(s: mut Server, at: usize) -> Look {
     let words = line[0].split_whitespace()
     let id = i32.parse(words[1])!
     assert(id > IDS, "an ID of its own: {id}")
-    var w = Writer.new()
-    w.varint(id)
-    return Look { uuid: from_hex(words[0].replace("-", ""))!, id: w.into_bytes() }
+    var short = Writer.new()
+    short.varint(id)
+    var more = Writer.new()
+    more.varint(id + 1)
+    var full = Writer.new()
+    full.i32(id)
+    return Look { uuid: from_hex(words[0].replace("-", ""))!, ids: [short.into_bytes(), full.into_bytes()], dealt: more.into_bytes() }
 }
 
-/// What the plugin logs as the player `at` runs `line`.
+/// What the plugin logs as the player `at` runs `line`. What clients are sent meanwhile stays to be read.
 fn said(s: mut Server, at: usize, line: str) -> List<String> {
     s.listen()
     s.log.clear()
-    _ = s.run(at, line)
+    s.rig.send(at, packet(ServerboundChatCommand { command: String(line) }, State.Play))
+    s.rig.tick_n(3)
     s.listen()
     assert(s.faults.is_empty(), "{line}: faults: {s.faults}")
     return s.log.map(|l| l.trim_prefix("[vanish] ").copy())
@@ -119,12 +129,16 @@ impl Scene {
         for line in lines { self.s.rig.console(line) }
     }
 
-    /// The client `at` takes where it was put, loaded.
+    /// The client `at` takes where it was put, loaded, and says that it has the chunks, as it gets no
+    /// more after ten batches it says nothing to.
     fn settle(mut self, at: usize) {
         self.s.rig.tick_n(2)
         self.s.rig.accept_pending(at)
         self.s.rig.send(at, named("player_loaded", Writer.new()))
-        self.s.rig.tick_n(3)
+        for _ in 0..3 {
+            self.s.rig.send(at, chunks_received())
+            self.s.rig.tick()
+        }
     }
 
     fn respawn(mut self, at: usize) {
@@ -178,7 +192,7 @@ pub fn main() {
     h.s.want(hidden == ["false true", "hidden Bob Ann"], "hidden: {hidden}")
     h.s.rig.tick_n(3)
     let gone = naming(h.s.sent(bob), look)
-    h.s.want(gone == ["remove_entities", "player_info_remove"], "Bob's client drops Ann: {gone}")
+    h.s.want(gone == ["remove_entities", "player_info_remove", "waypoint"], "Bob's client drops Ann: {gone}")
     let others = naming(h.s.sent(cid), look)
     h.s.want(others.is_empty(), "and nobody else's does: {others}")
 
@@ -253,7 +267,7 @@ pub fn main() {
     h.console(["tp Ann 1.5 100 0.5 -90 0"])
     h.settle(ann)
     look = look_of(mut h.s, h.cid)
-    h.unnoticed(look, "joins again", [])
+    h.unnoticed(look, "joins again", ["add_entity"])
     let as_before = said(mut h.s, bob, "sees")
     h.s.want(as_before == ["false"], "hidden from Bob as before: {as_before}")
 
@@ -263,7 +277,9 @@ pub fn main() {
     h.s.want(shown == ["true", "shown Bob Ann"], "shown: {shown}")
     h.s.rig.tick_n(3)
     let back = naming(h.s.sent(bob), look)
-    h.s.want(back.len() >= 2 and back[0] == "player_info_update" and back[1] == "add_entity", "Bob's client has Ann again: {back}")
+    var stand = List<String>()
+    for n in ["Bob", "Ann", "Cid"] { stand.push("{answer(mut h.s.rig, "data get entity {n} Pos")} {answer(mut h.s.rig, "data get entity {n} Dimension")}") }
+    h.s.want(back.len() >= 2 and back[0] == "player_info_update" and back[1] == "add_entity", "Bob's client has Ann again: {back}, where {stand}")
 
     // One whom the plugin hides as they join was never there for Bob.
     h.clear()
@@ -274,7 +290,7 @@ pub fn main() {
     let numbers = dans[dans.find("[I; ")! + 4..dans.find("]")!].split(", ").map(|n| i32.parse(n.trim())!)
     var w = Writer.new()
     for n in numbers { w.i32(n) }
-    let him = Look { uuid: w.into_bytes(), id: [255u8, 255u8, 255u8, 255u8, 255u8, 255u8] }
+    let him = Look { uuid: w.into_bytes(), ids: [] }
     let to_bob = naming(h.s.sent(bob), him)
     h.s.want(to_bob.is_empty(), "Bob hears of Dan by {to_bob}")
     let to_cid = naming(h.s.sent(cid), him)
@@ -285,6 +301,8 @@ pub fn main() {
     let again = h.s.join("Bob")
     h.bob = again
     h.settle(again)
+    h.console(["gamemode creative Dan"])
+    h.s.rig.tick_n(2)
     let met = naming(h.s.sent(again), him)
     h.s.want(not met.is_empty(), "nothing is hidden from who joins")
 

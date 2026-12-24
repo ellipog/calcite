@@ -118,6 +118,7 @@ En innstilling som er endret før omstarten, eller en ny versjon, kan bety at de
 | `motd`, `server-icon.png` | Serverdataene |
 | `bug-report-link` | Serverlenkene |
 | `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `resource-pack-prompt`, `require-resource-pack` | Den gamle resource packen fjernes, og den nye tilbys. Avslår spilleren en påkrevd pakke, blir spilleren koblet fra, slik som ved innlogging |
+| Pakken laget av `assets/`-mappene til plugins, `plugin-resource-pack-assets` | Er innholdet endret, fjernes den gamle pakken, og den nye tilbys. Ellers beholder spillerne den de har |
 | `max-world-size`, world borderen | World borderen |
 | `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | Chunkene sine på nytt, de nærmeste først, like mye data som når de kommer inn. Med `hide-ores-decoys` på skjer dette ved hver hot restart, fordi hver prosess legger ut sin egen falske malm |
 | Tagger, oppskrifter og advancements, fra datapacks eller en ny versjon | Taggene, oppskriftene, oppskriftsboken og advancementene |
@@ -368,7 +369,7 @@ Hva det koster, målt med 20 boter som går rundt og noen chunker som endres hve
 | Entiteter nær en spiller, eller som har flyttet mellom chunker: kjæledyr, kastede items, item frames, gruvevogner | omtrent et kvart sekund |
 | Posisjon og tilstand for andre entiteter, for eksempel en mob som vandrer rundt inni chunken sin | 10 sekunder |
 
-En skriving kommer senere når flere chunker er endret enn en tick rekker å kopiere, eller når de to forrige ikke er på disken ennå. Med 100 spillere kom 99 av 100 skrivinger innen 6 tick (0,3 sekunder) etter den forrige, og innen 8 (0,4 sekunder) mens alle holdt på å logge inn. Det lengste mellomrommet var 40 tick (2 sekunder), under en autolagring, som journalen venter på. Med en tredel av tiden til å kopiere, som på en tregere maskin, kom 99 av 100 innen 7 tick, og innen 10 under innloggingen, og det lengste mellomrommet var 17.
+En skriving kommer senere når flere chunker er endret enn en tick rekker å kopiere, eller når de to forrige ikke er på disken ennå. Med 100 spillere kom 99 av 100 skrivinger innen 6 tick (0,3 sekunder) etter den forrige, og innen 8 (0,4 sekunder) mens alle holdt på å logge inn. De lengste mellomrommene kommer av disken: på en maskin som var opptatt med annet, tok én skriving 3 sekunder. En autolagring gjør dem knapt lengre, siden journalen skriver videre mens filene dens lagres. Med en tredel av tiden til å kopiere, som på en tregere maskin, kom 99 av 100 innen 7 tick, og innen 10 under innloggingen, og det lengste mellomrommet var 17.
 
 Med `rescue-journal=false` mister et krasj like mye som i vanilla: omtrent 10 sekunder med blokker, og alt annet siden siste autolagring (opptil 5 minutter). Items som er flyttet inn i en kiste de siste minuttene, kommer tilbake begge steder. De målte tallene, med og uten journalen, står i [Hva et krasj koster en spiller](#what-a-crash-costs-a-player).
 
