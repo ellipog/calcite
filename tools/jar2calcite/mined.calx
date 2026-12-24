@@ -31,6 +31,9 @@ const REPOSITORY_WORDS: [str; 19] = ["maven", "maven2", "mvn", "m2", "repo", "re
 /// The groups of one word that libraries have which plugins use. Any other word before a `:` is something else.
 const ONE_WORD: [str; 36] = ["antlr", "aopalliance", "args4j", "asm", "cglib", "commons-beanutils", "commons-cli", "commons-codec", "commons-collections", "commons-configuration", "commons-daemon", "commons-dbcp", "commons-dbutils", "commons-digester", "commons-fileupload", "commons-io", "commons-lang", "commons-logging", "commons-net", "commons-pool", "commons-validator", "dom4j", "javassist", "jaxen", "jdom", "jline", "joda-time", "junit", "log4j", "mysql", "ognl", "oro", "postgresql", "xalan", "xerces", "xpp3"]
 
+/// What the group of a library begins with, after which nothing in an address is the repository's own.
+const GROUP_STARTS: [str; 40] = ["com", "org", "net", "io", "dev", "me", "de", "fr", "eu", "co", "uk", "ch", "nl", "be", "at", "it", "es", "pl", "cz", "ru", "se", "no", "dk", "fi", "us", "ca", "br", "cn", "jp", "au", "gg", "xyz", "cc", "tv", "info", "app", "tech", "space", "jakarta", "javax"]
+
 /// A library that's named, and what's said of it.
 pub struct Wanted {
     pub artifact: Artifact
@@ -200,13 +203,13 @@ fn may_name_any(c: ClassFile) -> bool {
             continue
         }
         if s.contains(":") {
-            if named_in(s) != none {
+            if named_in(s) != none or at_address(s) != none {
                 return true
             }
         } else if is_version(s) {
             versions = true
-        } else if s.contains(".") or s.contains("\{\}") {
-            groups = groups or is_group(plain(s))
+        } else if s.contains(".") or s.contains("\{\}") or s.contains("/") {
+            groups = groups or is_group(as_group(s))
         }
         if versions and groups {
             return true
@@ -253,6 +256,42 @@ fn is_version(text: String) -> bool {
     }
     let is_plain = text.to_bytes().all(|b| (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'.' or b == b'_' or b == b'-' or b == b'+')
     return is_plain and not text.ends_with(".") and text != "127.0.0.1" and text != "0.0.0.0" and (from.contains(".") or from.to_bytes().all(|b| b >= b'0' and b <= b'9'))
+}
+
+// A group, also as it's written in a path: `com/zaxxer`.
+fn as_group(text: String) -> String {
+    return if text.contains(".") { plain(text) } else { plain(text).replace("/", ".") }
+}
+
+/// The library whose jar is at an address, and the address of the repository it's in:
+/// `https://repo1.maven.org/maven2/com/h2database/h2/2.2.224/h2-2.2.224.jar`.
+fn at_address(text: String) -> (String, Artifact)? {
+    if not text.starts_with("https://") or not text.ends_with(".jar") or text.len() > 300 or not is_address(text) {
+        return none
+    }
+    let parts = text[8..text.len() - 4].split("/")
+    let n = parts.len()
+    if n < 5 or not is_name(parts[n - 3]) or not is_version(parts[n - 2]) {
+        return none
+    }
+    let start = "{parts[n - 3]}-{parts[n - 2]}"
+    if not parts[n - 1].starts_with(start) {
+        return none
+    }
+    let more = parts[n - 1][start.len()..].copy()
+    if not more.is_empty() and (more.len() < 2 or not more.starts_with("-")) {
+        return none
+    }
+    for i in 1..n - 3 {
+        if not GROUP_STARTS.any(|g| parts[i] == g) and not (i == n - 4 and ONE_WORD.any(|g| parts[i] == g)) {
+            continue
+        }
+        let group = parts[i..n - 3].join(".")
+        let middle = if more.is_empty() { String() } else { "jar:{more[1..]}:" }
+        let ok(a) = artifact("{group}:{parts[n - 3]}:{middle}{parts[n - 2]}") else return none
+        return some(("https://{parts[..i].join("/")}", a))
+    }
+    return none
 }
 
 /// The library `text` names, if it's one with a version: `GROUP:NAME:VERSION`.
@@ -313,10 +352,23 @@ impl Miner {
 
     fn repository_in(mut self, text: String) {
         if let base = repository(text) {
-            if not self.out.repositories.contains(base) and self.out.repositories.len() < MOST_PLACES {
-                self.out.repositories.push(base)
-            }
+            self.asks(base)
         }
+    }
+
+    fn asks(mut self, base: String) {
+        if not self.out.repositories.contains(base) and self.out.repositories.len() < MOST_PLACES {
+            self.out.repositories.push(base.copy())
+        }
+    }
+
+    // The library a text names by itself. One that's a jar's whole address says where its repository is too.
+    fn one_named(mut self, text: String) -> Artifact? {
+        if let (base, a) = at_address(text) {
+            self.asks(base)
+            return some(a)
+        }
+        return named_in(text)
     }
 
     fn read_class(mut self, classes: List<ClassFile>, c: ClassFile) {
@@ -479,10 +531,10 @@ impl Miner {
         var found: List<Wanted> = []
         var i: usize = 0
         while i < texts.len() {
-            var a = named_in(texts[i])
+            var a = self.one_named(texts[i])
             var next = i + 1
-            if a == none and i + 2 < texts.len() and is_group(plain(texts[i])) and is_name(texts[i + 1]) and is_version(texts[i + 2]) {
-                a = named_in("{texts[i]}:{texts[i + 1]}:{texts[i + 2]}")
+            if a == none and i + 2 < texts.len() and is_group(as_group(texts[i])) and is_name(texts[i + 1]) and is_version(texts[i + 2]) {
+                a = named_in("{as_group(texts[i])}:{texts[i + 1]}:{texts[i + 2]}")
                 next = i + 3
             }
             if let one = a {
@@ -490,7 +542,7 @@ impl Miner {
                 for t in texts[next..(next + 3).min(texts.len())] {
                     if is_sum(t) {
                         sums.push(t.copy())
-                    } else if named_in(t) != none {
+                    } else if named_in(t) != none or at_address(t) != none {
                         break
                     }
                 }
@@ -577,7 +629,7 @@ impl Miner {
 
     // What a file says in one word: a library or a repository.
     fn read_word(mut self, said: String) {
-        if let a = named_in(said) {
+        if let a = self.one_named(said) {
             self.in_files.insert(a.shown())
             self.want(Wanted { artifact: a, sums: [], renames: [], beside: 1 })
         }
@@ -654,6 +706,23 @@ fn lists_in_files_are_read() {
     assert(got.repositories == ["https://repo.example.org/releases", "https://repo.other.example/public"], "{got.repositories}")
     let renames = got.libraries[0].renames.map(|r| "{r.0} {r.1}")
     assert(renames == ["com.zaxxer.hikari a.lib.hikari", "com.google.gson a.lib.gson"], "{renames}")
+}
+
+@test
+fn addresses_of_jars_are_read() {
+    for (text, want) in [
+        ("https://repo1.maven.org/maven2/com/h2database/h2/2.2.224/h2-2.2.224.jar", "https://repo1.maven.org/maven2 com.h2database:h2:2.2.224"),
+        ("https://jitpack.io/com/github/Ann/Lib/v1.2/Lib-v1.2.jar", "https://jitpack.io com.github.Ann:Lib:v1.2"),
+        ("https://repo.example.org/repository/public/io/netty/netty-all/4.1.100.Final/netty-all-4.1.100.Final-linux-x86_64.jar", "https://repo.example.org/repository/public io.netty:netty-all:4.1.100.Final:linux-x86_64"),
+        ("https://repo1.maven.org/maven2/mysql/mysql-connector-java/8.0.30/mysql-connector-java-8.0.30.jar", "https://repo1.maven.org/maven2 mysql:mysql-connector-java:8.0.30"),
+        ("https://repo1.maven.org/maven2/com/h2database/h2/2.2.224/h2-2.1.jar", "nothing"),
+        ("https://github.com/ann/plugin/releases/download/1.2/plugin-1.2.jar", "nothing"),
+        ("http://repo1.maven.org/maven2/com/h2database/h2/2.2.224/h2-2.2.224.jar", "nothing"),
+        ("https://example.org/plugin.jar", "nothing"),
+    ] {
+        let got = if let (base, a) = at_address(text) { "{base} {a.shown()}" } else { "nothing" }
+        assert(got == want, "{text}: {got}")
+    }
 }
 
 fn shown_known(k: Known) -> String? {
