@@ -260,8 +260,8 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"book_edit"` | はい | `player`, `slot`, `before`, `after`*, `signing` |
 | `"player_game_mode"` | はい | `player`, `from`, `to`, `cause`, `message`*? |
 | `"player_jump"` | はい | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
-| `"elytra_boost"` | はい | `player`, `item`, `hand`, `uuid`, `nbt`, `spends`* |
-| `"egg_throw"` | いいえ | `player`, `uuid`, `nbt`, `hatches`*, `count`* |
+| `"elytra_boost"` | はい | `player`, `item`, `hand`, `uuid`, `entity_id`, `nbt`, `spends`* |
+| `"egg_throw"` | いいえ | `player`, `uuid`, `entity_id`, `nbt`, `hatches`*, `count`* |
 | `"sign_open"` | はい | `player`, `pos`, `front`, `cause` |
 | `"sign_written"` | はい | `player`, `world`, `pos`, `front`, `lines` |
 | `"deep_sleep"` | はい | `player` |
@@ -341,7 +341,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"block_break"` | はい | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`? |
 | `"player_mined"` | いいえ | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags`? |
 | `"block_place"` | はい | `player`, `pos`, `state`*, `against`, `hand` |
-| `"item_drop"` | はい | `player`, `item`*, `uuid`?, `nbt`*?, `spawns`*? |
+| `"item_drop"` | はい | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
 | `"item_pickup"` | はい | `player`, `entity`, `item` |
 | `"arrow_pickup"` | はい | `player`, `entity`, `item` |
 | `"orb_pickup"` | はい | `player`, `entity` |
@@ -375,7 +375,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"stonecutter_select"` | はい | `player`, `info`, `recipe`* |
 | `"recipe_place"` | はい | `player`, `info`, `recipe`*, `all`* |
 | `"recipe_book_settings"` | いいえ | `player`, `book`, `open`, `filtering` |
-| `"item_spill"` | はい | `player`, `item`*, `uuid`?, `nbt`*?, `spawns`*? |
+| `"item_spill"` | はい | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
 
 `"player_break_check"`、`"block_break"`、`"player_mined"` には、クライアントが移動入力を報告している場合に `input_flags` が含まれます。ブロックが壊れるティック（二次破壊を含む）に読み取った、最後に報告された入力です: 前進 1、後退 2、左 4、右 8、ジャンプ 16、スニーク 32、ダッシュ 64。未定義の上位ビットは 0 になります。
 
@@ -685,7 +685,7 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 | `"item_move"` | はい | `world`, `from`, `to`, `item`*, `pushes` |
 | `"hopper_transfer"` | いいえ | `world`, `pos`, `from`, `to`, `pushes`, `blocked`* |
 | `"hopper_search"` | いいえ | `world`, `pos`, `pushes`, `search`, `found`* |
-| `"hopper_pickup"` | はい | `world`, `pos`, `entity`, `item` |
+| `"hopper_pickup"` | はい | `world`, `pos`, `minecart`?, `entity`, `item` |
 | `"furnace_burn"` | はい | `world`, `pos`, `item`, `burn_time`*, `consume`* |
 | `"furnace_start"` | いいえ | `world`, `pos`, `item`, `recipe`, `ticks`* |
 | `"furnace_smelt"` | はい | `world`, `pos`, `item`, `result`*, `recipe` |

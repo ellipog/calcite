@@ -260,8 +260,8 @@ Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então 
 | `"book_edit"` | sim | `player`, `slot`, `before`, `after`*, `signing` |
 | `"player_game_mode"` | sim | `player`, `from`, `to`, `cause`, `message`*? |
 | `"player_jump"` | sim | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
-| `"elytra_boost"` | sim | `player`, `item`, `hand`, `uuid`, `nbt`, `spends`* |
-| `"egg_throw"` | não | `player`, `uuid`, `nbt`, `hatches`*, `count`* |
+| `"elytra_boost"` | sim | `player`, `item`, `hand`, `uuid`, `entity_id`, `nbt`, `spends`* |
+| `"egg_throw"` | não | `player`, `uuid`, `entity_id`, `nbt`, `hatches`*, `count`* |
 | `"sign_open"` | sim | `player`, `pos`, `front`, `cause` |
 | `"sign_written"` | sim | `player`, `world`, `pos`, `front`, `lines` |
 | `"deep_sleep"` | sim | `player` |
@@ -341,7 +341,7 @@ O evento dispara depois que os itens com Maldição do Desaparecimento somem e a
 | `"block_break"` | sim | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`? |
 | `"player_mined"` | não | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags`? |
 | `"block_place"` | sim | `player`, `pos`, `state`*, `against`, `hand` |
-| `"item_drop"` | sim | `player`, `item`*, `uuid`?, `nbt`*?, `spawns`*? |
+| `"item_drop"` | sim | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
 | `"item_pickup"` | sim | `player`, `entity`, `item` |
 | `"arrow_pickup"` | sim | `player`, `entity`, `item` |
 | `"orb_pickup"` | sim | `player`, `entity` |
@@ -375,7 +375,7 @@ O evento dispara depois que os itens com Maldição do Desaparecimento somem e a
 | `"stonecutter_select"` | sim | `player`, `info`, `recipe`* |
 | `"recipe_place"` | sim | `player`, `info`, `recipe`*, `all`* |
 | `"recipe_book_settings"` | não | `player`, `book`, `open`, `filtering` |
-| `"item_spill"` | sim | `player`, `item`*, `uuid`?, `nbt`*?, `spawns`*? |
+| `"item_spill"` | sim | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
 
 `"player_break_check"`, `"block_break"` e `"player_mined"` incluem `input_flags` quando o cliente já informou seus controles de movimento. São os últimos que ele informou, lidos no tick em que o bloco quebra (incluindo quebras secundárias): frente 1, trás 2, esquerda 4, direita 8, pular 16, agachar 32, correr 64. Bits superiores não definidos são zerados.
 
@@ -685,7 +685,7 @@ Defina `duration` após o ajuste do jogo como um número positivo de ticks ou `-
 | `"item_move"` | sim | `world`, `from`, `to`, `item`*, `pushes` |
 | `"hopper_transfer"` | não | `world`, `pos`, `from`, `to`, `pushes`, `blocked`* |
 | `"hopper_search"` | não | `world`, `pos`, `pushes`, `search`, `found`* |
-| `"hopper_pickup"` | sim | `world`, `pos`, `entity`, `item` |
+| `"hopper_pickup"` | sim | `world`, `pos`, `minecart`?, `entity`, `item` |
 | `"furnace_burn"` | sim | `world`, `pos`, `item`, `burn_time`*, `consume`* |
 | `"furnace_start"` | não | `world`, `pos`, `item`, `recipe`, `ticks`* |
 | `"furnace_smelt"` | sim | `world`, `pos`, `item`, `result`*, `recipe` |
