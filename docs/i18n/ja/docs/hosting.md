@@ -118,6 +118,7 @@ D2268 以前は凍結後に新プロセスを起動していたため、同じ 7
 | `motd`, `server-icon.png` | サーバーデータ |
 | `bug-report-link` | サーバーリンク |
 | `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `resource-pack-prompt`, `require-resource-pack` | 旧パックを削除して新パックを提示。必須パックを拒否するとログイン時と同様に切断 |
+| プラグインの `assets/` フォルダーから作られるパック, `plugin-resource-pack-assets` | 内容が変わった場合は旧パックを削除して新パックを提示。変わらない場合、プレイヤーは今のパックをそのまま使用 |
 | `max-world-size`, ワールドボーダー | ワールドボーダー |
 | `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | 描画距離内のチャンクを近い順に再送信。データ量は参加時と同程度。`hide-ores-decoys` が有効なら、偽の鉱石の位置がプロセスごとに異なるため、ホットリスタートのたびに再送信 |
 | データパックや新ビルドによるタグ、レシピ、進捗 | タグ、レシピ、レシピブック、進捗 |
