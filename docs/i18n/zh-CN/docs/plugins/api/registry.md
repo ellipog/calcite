@@ -114,7 +114,7 @@ int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `name` | `str` | 配方的 ID，可以在任意命名空间中。 |
-| `recipe` | `bytes` | 一个 NBT 复合标签，字段与数据包中的配方相同。结果是一个完整的物品堆，可以带任意组件。原料可以是带有 `calcite:exact`（物品堆列表）的复合标签，表示只接受这些物品堆。 |
+| `recipe` | `bytes` | 一个 NBT 复合标签，字段与数据包中的配方相同。结果是一个完整的物品堆，可以带任意组件。原料可以是带有 `calcite:exact`（物品堆列表）的复合标签，表示只接受这些物品堆。锻造配方的结果也会带有基底物品的组件，除非 `calcite:copies` 为 false。 |
 
 成功时返回 0。
 

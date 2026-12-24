@@ -114,7 +114,7 @@ int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `name` | `str` | O ID da receita, em qualquer namespace. |
-| `recipe` | `bytes` | Um composto NBT com os campos que uma receita de pacote de dados tem. O resultado é uma pilha de itens completa com quaisquer componentes. Um ingrediente pode ser um composto com `calcite:exact`, uma lista de pilhas de itens, para aceitar só essas. |
+| `recipe` | `bytes` | Um composto NBT com os campos que uma receita de pacote de dados tem. O resultado é uma pilha de itens completa com quaisquer componentes. Um ingrediente pode ser um composto com `calcite:exact`, uma lista de pilhas de itens, para aceitar só essas. O resultado de uma receita de ferraria também tem os componentes da base, a menos que `calcite:copies` seja falso. |
 
 Retorna 0 se a operação for bem-sucedida.
 

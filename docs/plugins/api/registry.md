@@ -114,7 +114,7 @@ int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `name` | `str` | The recipe's ID, in any namespace. |
-| `recipe` | `bytes` | An NBT compound with the fields a data pack's recipe has. The result is a whole item stack with any components. An ingredient can be a compound with `calcite:exact`, a list of item stacks, to take only those. |
+| `recipe` | `bytes` | An NBT compound with the fields a data pack's recipe has. The result is a whole item stack with any components. An ingredient can be a compound with `calcite:exact`, a list of item stacks, to take only those. A smithing recipe's result has its base's components too, unless `calcite:copies` is false. |
 
 Returns 0 on success.
 
