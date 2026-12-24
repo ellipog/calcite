@@ -131,7 +131,7 @@ Un jugador está a punto de teletransportarse.
 | `to` | `vec3` | sí | La posición a la que va el jugador. |
 | `to_world` | [`handle:world`](README.md#handles) | sí | El mundo al que va el jugador. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | no | Por qué se teletransporta. |
-| `gateway` | `block_pos` | no | La puerta de enlace del End que lo lleva, en el mundo en el que está. Lo envían los servidores desde la 1.21. Opcional. |
+| `gateway` | `block_pos` | no | La puerta de enlace del End que lo lleva, en el mundo en el que está. Lo envían los servidores desde la 1.23. Opcional. |
 
 ## player_change_world
 
@@ -3466,7 +3466,7 @@ La configuración de un jugador ha terminado y está a punto de entrar. El event
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 243 | 1.21 | net | sí | `core` |
+| 243 | 1.23 | net | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3483,7 +3483,7 @@ Un bloque de comandos, o una vagoneta con uno, está a punto de ejecutar su coma
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 244 | 1.21 | global | sí | `core` |
+| 244 | 1.23 | global | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |

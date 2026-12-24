@@ -131,7 +131,7 @@ En spelare ska just teleporteras.
 | `to` | `vec3` | ja | Vart spelaren är på väg. |
 | `to_world` | [`handle:world`](README.md#handles) | ja | Världen spelaren är på väg till. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | nej | Varför spelaren teleporteras. |
-| `gateway` | `block_pos` | nej | Endporten som skickar dem, i världen de är i. Skickas av värdar från 1.21. Valfritt. |
+| `gateway` | `block_pos` | nej | Endporten som skickar dem, i världen de är i. Skickas av värdar från 1.23. Valfritt. |
 
 ## player_change_world
 
@@ -3466,7 +3466,7 @@ En spelares konfiguration är klar och hen är på väg att gå med. Händelsen 
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 243 | 1.21 | net | ja | `core` |
+| 243 | 1.23 | net | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3483,7 +3483,7 @@ Ett kommandoblock, eller en gruvvagn med ett, är på väg att köra sitt komman
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 244 | 1.21 | global | ja | `core` |
+| 244 | 1.23 | global | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |

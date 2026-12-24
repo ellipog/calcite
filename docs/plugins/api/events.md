@@ -131,7 +131,7 @@ A player is about to teleport.
 | `to` | `vec3` | yes | Where they're going. |
 | `to_world` | [`handle:world`](README.md#handles) | yes | The world they're going to. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | no | Why they're being teleported. |
-| `gateway` | `block_pos` | no | The end gateway that takes them, in the world they're in. Hosts from 1.21 on send it. Optional. |
+| `gateway` | `block_pos` | no | The end gateway that takes them, in the world they're in. Hosts from 1.23 on send it. Optional. |
 
 ## player_change_world
 
@@ -3466,7 +3466,7 @@ A player's configuration is done, and they're about to join. It starts cancelled
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 243 | 1.21 | net | yes | `core` |
+| 243 | 1.23 | net | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3483,7 +3483,7 @@ A command block, or a minecart with one, is about to run its command. Cancelling
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 244 | 1.21 | global | yes | `core` |
+| 244 | 1.23 | global | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |

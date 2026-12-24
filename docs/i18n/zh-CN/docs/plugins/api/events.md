@@ -131,7 +131,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `to` | `vec3` | 是 | 玩家要前往的位置。 |
 | `to_world` | [`handle:world`](README.md#handles) | 是 | 玩家即将前往的世界。 |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | 否 | 被传送的原因。 |
-| `gateway` | `block_pos` | 否 | 传送玩家的末地折跃门，位于玩家所在的世界。1.21 起的宿主会发送。 可选。 |
+| `gateway` | `block_pos` | 否 | 传送玩家的末地折跃门，位于玩家所在的世界。1.23 起的宿主会发送。 可选。 |
 
 ## player_change_world
 
@@ -3466,7 +3466,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 243 | 1.21 | net | 是 | `core` |
+| 243 | 1.23 | net | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3483,7 +3483,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 244 | 1.21 | global | 是 | `core` |
+| 244 | 1.23 | global | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |

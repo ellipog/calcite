@@ -131,7 +131,7 @@ En spiller skal teleporteres.
 | `to` | `vec3` | ja | Hvor spilleren skal. |
 | `to_world` | [`handle:world`](README.md#handles) | ja | Verdenen spilleren skal til. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | nei | Hvorfor spilleren teleporteres. |
-| `gateway` | `block_pos` | nei | Ende-porten som sender dem, i verdenen de er i. Sendes av verter fra 1.21. Valgfritt. |
+| `gateway` | `block_pos` | nei | Ende-porten som sender dem, i verdenen de er i. Sendes av verter fra 1.23. Valgfritt. |
 
 ## player_change_world
 
@@ -3466,7 +3466,7 @@ Konfigurasjonen til en spiller er ferdig, og de er i ferd med å bli med. Hendel
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 243 | 1.21 | net | ja | `core` |
+| 243 | 1.23 | net | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3483,7 +3483,7 @@ En kommandoblokk, eller en gruvevogn med en, er i ferd med å kjøre kommandoen 
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 244 | 1.21 | global | ja | `core` |
+| 244 | 1.23 | global | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
