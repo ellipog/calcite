@@ -948,3 +948,23 @@ int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_l
 | `act` | `bytes` | En NBT-compound vars `act` säger vad. `make` gör en karta över `world`, ett handtag, kring `x`, `z`, med sin `scale`, `tracking` och `unlimited`, så som `map_look` har dem. `explore` gör en som visar landskapets konturer, som en utforskarkarta gör, av `world` runt `x`, `z` med `scale`. `set` ger `map` de av `x`, `z`, `scale`, `world`, `tracking`, `unlimited` och `locked` som är med. `draw` säger om pluginen ritar `map` själv, `drawn`. Servern skickar ingen en sådan karta: `map_wanted` frågar pluginen efter den, och den visar den med `show_map` i `entity_act`. |
 
 Resultat: `bytes`. En NBT-compound med numret på `map`.
+
+## data_upgrade
+
+En bit av en värld som en äldre version av Minecraft sparade, så som den här sparar den. `kind` är `block_state`, `block_entity`, `entity`, `chunk`, `player` eller `structure`, eller `item_name` eller `biome`, som har sitt ID i `id`. En chunk kan ha sin dimension som `dimension` i `__context`, där Minecraft lägger den. En bit som är lika ny kommer tillbaka som den är. Ger `bad_argument` för ett slag som inte finns och för en bit som Minecraft inte kan uppgradera. `item_upgrade` gör det för en föremålsstapel.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 625 | 1.23 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `kind` | `str` | Vad det är. |
+| `data` | `bytes` | Biten, ett NBT-compound i den form den versionen hade. |
+| `version` | `i32` | Den versionens dataversion, till exempel 3700 för 1.20.4. |
+
+Resultat: `bytes`. Biten, som ett NBT-compound.

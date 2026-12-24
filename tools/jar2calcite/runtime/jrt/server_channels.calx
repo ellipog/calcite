@@ -1,0 +1,516 @@
+module jrt.server_channels
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.blocking as queues
+import jrt.classes.{CONCURRENT_LINKED_QUEUE, EARLY_LINE, SERVER_CONNECTION_LISTENER}
+import jrt.data.{Data}
+import jrt.game.{add_to, listed, log_thrown, set_listed}
+import jrt.happenings.{Happening}
+import jrt.ids.{random_uuid}
+import jrt.maps.{new_linked_hash_map, pairs_of, put, remove}
+import jrt.minecraft_handles as handles
+import jrt.minecraft_network.{belongs_to, network, new_network, set_channel}
+import jrt.minecraft_packets.{Body}
+import jrt.minecraft_server.{the_server}
+import jrt.netty_channels as channels
+import jrt.netty_futures.{settled_promise}
+import jrt.outside.{Passing, Uuid}
+import jrt.players.{everyone, player_ref}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// The server's own channel, where new connections come in, and what goes through a connection before somebody
+// plays through it. On Paper each new connection's channel goes through the server's channel's pipeline, and a
+// plugin that wants to see everything of everybody puts a handler in there: PacketEvents does.
+//
+// Here the server shows the plugin a connection's handshake, and that's when its channel is made and taken in. Of
+// the login it shows nothing, as what's in it is secret and what comes of it is the server's to say. Nor can a
+// plugin have the packets that take a client on to configuration or to play. A handler that follows where a
+// connection is by those packets still has to hear of them, so each one is made here and given to it once it has
+// happened, before the next packet the server does show. Nothing a handler makes of those changes anything, and
+// what a plugin mustn't have is left out: the salt, the keys and the signature of the encryption.
+
+// The listener's places.
+const CHANNELS: usize = 0
+const CONNECTIONS: usize = 1
+const PENDING: usize = 2
+const SESSION: usize = 3
+/// The server's channel, the connections that aren't in the game yet, and the players whose connections were
+/// among the listener's when it was last looked at.
+const LISTENING: usize = 4
+const LINES: usize = 5
+const SEEN: usize = 6
+const MEETERS: usize = 7
+const IS_SET_UP: usize = 0
+
+// What's kept of a connection that has logged in: its channel and the player's name. prims: their UUID, and whether
+// it's known. Its bytes are the profile's properties, as the network has them.
+const CHANNEL: usize = 0
+const NAME: usize = 1
+const MOST: usize = 0
+const LEAST: usize = 1
+const IS_NAMED: usize = 2
+
+// What a connection is at, as the server numbers it, besides `channels.LOGIN` and `channels.PLAY`.
+const HANDSHAKE: i32 = 0
+const CONFIGURATION: i32 = 3
+
+// The packets the server keeps to itself, by the names Minecraft has for them, of 26.4.1's protocol, 779.
+const HELLO: i32 = 0
+const CLIENT_KEY: i32 = 1
+const LOGIN_ACKNOWLEDGED: i32 = 3
+const OPTIONS_APPLIED: i32 = 5
+const SERVER_KEY: i32 = 1
+const LOGIN_FINISHED: i32 = 2
+const SETUP_COMPRESSION: i32 = 3
+const APPLY_OPTIONS: i32 = 6
+const CLIENT_FINISHES: i32 = 3
+const SERVER_FINISHES: i32 = 3
+const CONFIGURATION_ACKNOWLEDGED: i32 = 16
+const START_CONFIGURATION: i32 = 121
+
+//@ net/minecraft/server/MinecraftServer.getConnection()Lnet/minecraft/server/network/ServerConnectionListener;
+//@ net/minecraft/server/dedicated/DedicatedServer.getConnection()Lnet/minecraft/server/network/ServerConnectionListener;
+//@ net/minecraft/server/MinecraftServer.connection:Lnet/minecraft/server/network/ServerConnectionListener;
+pub fn listener(vm: mut Vm, _this: Ref) -> Ref {
+    return vm.single(SERVER_CONNECTION_LISTENER)
+}
+
+//@ net/minecraft/server/network/ServerConnectionListener.server:Lnet/minecraft/server/MinecraftServer;
+//@ net/minecraft/server/network/ServerConnectionListener.getServer()Lnet/minecraft/server/MinecraftServer;
+pub fn its_server(vm: mut Vm, _this: Ref) -> Ref {
+    return the_server(mut vm)
+}
+
+//@ net/minecraft/server/network/ServerConnectionListener.running:Z
+pub fn is_running(vm: Vm, _this: Ref) -> bool {
+    return not vm.host.stopping
+}
+
+/// The channels the server listens on, once every plugin is enabled, as on Paper. Until then the list is empty.
+//@ net/minecraft/server/network/ServerConnectionListener.channels:Ljava/util/List;
+pub fn its_channels(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, CHANNELS)
+    if had != NULL {
+        return had
+    }
+    let made = vm.new_list([])
+    vm.put_r(this, CHANNELS, made)
+    if vm.is_set_up {
+        listen(mut vm)
+    } else {
+        vm.starters.push(listen)
+    }
+    return made
+}
+
+//@ net/minecraft/server/network/ServerConnectionListener.channels=:Ljava/util/List;
+pub fn set_channels(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    _ = try its_channels(mut vm, this)
+    vm.put_r(this, CHANNELS, to)
+}
+
+// The server listens from here on, and the plugin's handlers in its channel get what comes in there.
+fn listen(vm: mut Vm) {
+    let one = vm.single(SERVER_CONNECTION_LISTENER)
+    let listening = channels.new_listening(mut vm)
+    vm.put_r(one, LISTENING, listening)
+    let future = settled_promise(mut vm, listening, NULL)
+    let list = vm.peek_r(one, CHANNELS)
+    if let err(e) = (vm.hooks.add)(mut vm, list, future) {
+        // A list of the plugin's own that won't have it.
+        _ = vm.caught(e)
+    }
+    set_up(mut vm, one)
+}
+
+fn set_up(vm: mut Vm, one: Ref) {
+    if vm.peek_i(one, IS_SET_UP) != 0 {
+        return
+    }
+    vm.put_i(one, IS_SET_UP, 1)
+    channels.take_with(mut vm, take)
+    vm.tickers.push(look_after)
+}
+
+/// Everybody's connections.
+//@ net/minecraft/server/network/ServerConnectionListener.connections:Ljava/util/List;
+//@ net/minecraft/server/network/ServerConnectionListener.getConnections()Ljava/util/List;
+pub fn its_connections(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, CONNECTIONS)
+    if had == NULL {
+        let made = vm.new_list([])
+        vm.put_r(this, CONNECTIONS, made)
+        let seen = vm.new_list([])
+        vm.put_r(this, SEEN, seen)
+        set_up(mut vm, this)
+        try bring_players(mut vm, this)
+        // Those who are still on their way in have come before anybody asked.
+        let lines = vm.peek_r(this, LINES)
+        if lines != NULL {
+            for l in listed(vm, lines) {
+                let connection = channels.receiver_in(vm, vm.peek_r(l, CHANNEL))
+                if (try (vm.hooks.contains)(mut vm, made, connection)) == 0 {
+                    _ = try (vm.hooks.add)(mut vm, made, connection)
+                }
+            }
+        }
+        return made
+    }
+    try bring_players(mut vm, this)
+    return had
+}
+
+//@ net/minecraft/server/network/ServerConnectionListener.connections=:Ljava/util/List;
+pub fn set_connections(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    _ = try its_connections(mut vm, this)
+    vm.put_r(this, CONNECTIONS, to)
+}
+
+//@ net/minecraft/server/network/ServerConnectionListener.pendingConnections:Ljava/util/Queue;
+pub fn pending(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, PENDING)
+    if had != NULL {
+        return had
+    }
+    let made = vm.new_object(CONCURRENT_LINKED_QUEUE)
+    try queues.init(mut vm, made)
+    vm.put_r(this, PENDING, made)
+    return made
+}
+
+/// What the server calls itself to clients from the first login on. Calcite's own isn't told to plugins, so this one
+/// is only the same through all the plugin sees.
+//@ net/minecraft/server/network/ServerConnectionListener.sessionId:Ljava/util/UUID;
+pub fn session(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, SESSION)
+}
+
+// Adds the connections of the players who have come since the last time to the listener's list, and takes those out
+// of it whose channel is closed.
+fn bring_players(vm: mut Vm, one: Ref) ! Thrown {
+    let list = vm.peek_r(one, CONNECTIONS)
+    if list == NULL {
+        return
+    }
+    let seen = vm.peek_r(one, SEEN)
+    let had = listed(vm, seen)
+    let now = everyone(mut vm)
+    if had == now {
+        return
+    }
+    for player in now {
+        if not had.contains(player) {
+            let theirs = try connection_of(mut vm, player)
+            if (try (vm.hooks.contains)(mut vm, list, theirs)) == 0 {
+                _ = try (vm.hooks.add)(mut vm, list, theirs)
+            }
+        }
+    }
+    for player in had {
+        if not now.contains(player) {
+            let theirs = try connection_of(mut vm, player)
+            _ = try (vm.hooks.remove)(mut vm, list, theirs)
+        }
+    }
+    set_listed(mut vm, seen, now)
+}
+
+fn connection_of(vm: mut Vm, player: Ref) -> Ref ! Thrown {
+    let handle = try handles.handle_of(mut vm, player)
+    let their_listener = try handles.connection(mut vm, handle)
+    return try network(mut vm, their_listener)
+}
+
+// Once a tick.
+fn look_after(vm: mut Vm) {
+    let one = vm.single(SERVER_CONNECTION_LISTENER)
+    if let err(e) = bring_players(mut vm, one) {
+        // A list of the plugin's own that won't have it.
+        _ = vm.caught(e)
+    }
+    let lines = vm.peek_r(one, LINES)
+    if lines == NULL {
+        return
+    }
+    let all = listed(vm, lines)
+    let left = all.filter(|l| not channels.is_shut(vm, vm.peek_r(l, CHANNEL)))
+    if left.len() == all.len() {
+        return
+    }
+    for l in all {
+        if left.contains(l) {
+            continue
+        }
+        // Whoever never got into the game is only in the list by this.
+        let connection = channels.receiver_in(vm, vm.peek_r(l, CHANNEL))
+        let list = vm.peek_r(one, CONNECTIONS)
+        if list != NULL {
+            if let err(e) = (vm.hooks.remove)(mut vm, list, connection) {
+                _ = vm.caught(e)
+            }
+        }
+    }
+    set_listed(mut vm, lines, left)
+}
+
+// A new connection.
+
+/// Takes a packet to the plugin's handlers in a connection's pipeline, after those the server kept to itself.
+pub fn take(vm: mut Vm, p: Passing) {
+    if p.state == HANDSHAKE {
+        come_in(mut vm, p.line)
+    }
+    let channel = channels.channel_at(mut vm, p.line)
+    if channel == NULL {
+        return
+    }
+    let was = channels.state_of(vm, channel)
+    if p.state >= CONFIGURATION and was < CONFIGURATION {
+        logged_in(mut vm, channel, p.line)
+    }
+    if p.state == PLAY and was != PLAY {
+        told(mut vm, channel, p.line, false, CONFIGURATION, SERVER_FINISHES, Body {}, "finish_configuration")
+        told(mut vm, channel, p.line, true, CONFIGURATION, CLIENT_FINISHES, Body {}, "finish_configuration")
+        if let who = p.who {
+            let player = player_ref(mut vm, who)
+            channels.set_player(mut vm, channel, player)
+            let connection = channels.receiver_in(vm, channel)
+            belongs_to(mut vm, connection, player)
+        }
+    } else if p.state == CONFIGURATION and was == PLAY {
+        told(mut vm, channel, p.line, false, PLAY, START_CONFIGURATION, Body {}, "start_configuration")
+        told(mut vm, channel, p.line, true, PLAY, CONFIGURATION_ACKNOWLEDGED, Body {}, "configuration_acknowledged")
+    }
+    channels.take(mut vm, p)
+}
+
+/// What a connection is at once somebody plays through it.
+const PLAY: i32 = channels.PLAY
+
+// A connection has shaken hands, so it has its channel from here on, if a plugin looks at those.
+fn come_in(vm: mut Vm, line: u64) {
+    let one = vm.single(SERVER_CONNECTION_LISTENER)
+    let listening = vm.peek_r(one, LISTENING)
+    if listening == NULL or (not channels.has_handler(vm, listening) and vm.peek_r(one, MEETERS) == NULL) {
+        return
+    }
+    let connection = new_network(mut vm)
+    let channel = channels.new_early(mut vm, line, listening, connection)
+    set_channel(mut vm, connection, channel)
+    if not channels.take_in(mut vm, listening, channel, meet) or not channels.has_handler(vm, channel) {
+        return
+    }
+    if vm.peek_r(one, LINES) == NULL {
+        let made = vm.new_list([])
+        vm.put_r(one, LINES, made)
+    }
+    let l = vm.new_object(EARLY_LINE)
+    vm.put_r(l, CHANNEL, channel)
+    let lines = vm.peek_r(one, LINES)
+    add_to(mut vm, lines, l)
+    let list = vm.peek_r(one, CONNECTIONS)
+    if list != NULL {
+        if let err(e) = (vm.hooks.add)(mut vm, list, connection) {
+            _ = vm.caught(e)
+        }
+    }
+}
+
+// Has those who asked Paper for each new channel see this one, which has the server's own handlers by now.
+fn meet(vm: mut Vm, channel: Ref) {
+    let one = vm.single(SERVER_CONNECTION_LISTENER)
+    let all = vm.peek_r(one, MEETERS)
+    if all == NULL {
+        return
+    }
+    let ok(pairs) = pairs_of(mut vm, all) else return
+    for (_, listener_there) in pairs {
+        if let err(e) = (vm.hooks.after_init_channel)(mut vm, listener_there, channel) {
+            log_thrown(mut vm, "WARN", "A plugin threw as it was shown a new connection", e)
+        }
+    }
+}
+
+/// Paper's own way for a plugin to see each new connection's channel. One with the same key takes the other's place.
+//@ io/papermc/paper/network/ChannelInitializeListenerHolder.addListener(Lnet/kyori/adventure/key/Key;Lio/papermc/paper/network/ChannelInitializeListener;)V
+pub fn add_meeter(vm: mut Vm, key: Ref, one_more: Ref) ! Thrown {
+    let one = vm.single(SERVER_CONNECTION_LISTENER)
+    // Its channel is where new connections are said to come from.
+    _ = try its_channels(mut vm, one)
+    var all = vm.peek_r(one, MEETERS)
+    if all == NULL {
+        all = try new_linked_hash_map(mut vm, 4)
+        vm.put_r(one, MEETERS, all)
+    }
+    _ = try put(mut vm, all, key, one_more)
+}
+
+//@ io/papermc/paper/network/ChannelInitializeListenerHolder.removeListener(Lnet/kyori/adventure/key/Key;)Lio/papermc/paper/network/ChannelInitializeListener;
+pub fn remove_meeter(vm: mut Vm, key: Ref) -> Ref ! Thrown {
+    let one = vm.single(SERVER_CONNECTION_LISTENER)
+    let all = vm.peek_r(one, MEETERS)
+    return if all == NULL { NULL } else { try remove(mut vm, all, key) }
+}
+
+// What's kept of a connection, by the server's number for it, or null.
+fn line_with(vm: mut Vm, line: u64) -> Ref {
+    let one = vm.single(SERVER_CONNECTION_LISTENER)
+    let lines = vm.peek_r(one, LINES)
+    if lines == NULL {
+        return NULL
+    }
+    for l in listed(vm, lines) {
+        if channels.its_line(vm, vm.peek_r(l, CHANNEL)) == line {
+            return l
+        }
+    }
+    return NULL
+}
+
+/// Who somebody who's logging in is to Mojang, or in offline mode by their name.
+//@on login_profile =server_channels.take
+pub fn has_profile(vm: mut Vm, e: Happening) {
+    let l = line_with(mut vm, u64.wrap(e.long("connection") ?? 0))
+    // Somebody a hot restart carried over has no name here, and is in the game already.
+    let name = e.text("name") else return
+    if l == NULL {
+        return
+    }
+    name_line(mut vm, l, name, e.text("uuid") ?? "")
+    var all = Body {}
+    let Tag.List(properties) = e.tag("properties") ?? Tag.List([]) else return
+    all.varint(i32.wrap(properties.len()))
+    for p in properties {
+        let Tag.Compound(m) = p else continue
+        all.text(if let t = m.find("name") { t.as_str() ?? "" } else { "" })
+        all.text(if let t = m.find("value") { t.as_str() ?? "" } else { "" })
+        let signature = if let t = m.find("signature") { t.as_str() } else { none }
+        all.boolean(signature != none)
+        if let s = signature {
+            all.text(s)
+        }
+    }
+    vm.set_data(l, Data.Bytes(all.whole()))
+}
+
+/// Who they are after every plugin has had its say.
+//@on player_login =server_channels.take
+pub fn has_player(vm: mut Vm, e: Happening) {
+    let l = line_with(mut vm, u64.wrap(e.long("connection") ?? 0))
+    let raw = u64.wrap(e.long("player") ?? 0)
+    if l == NULL {
+        return
+    }
+    let who = e.player(vm, "player") else return
+    let name = vm.host.name_with(raw) else return
+    let text = vm.new_text(name)
+    vm.put_r(l, NAME, text)
+    vm.put_l(l, MOST, who.most)
+    vm.put_l(l, LEAST, who.least)
+    vm.put_i(l, IS_NAMED, 1)
+}
+
+fn name_line(vm: mut Vm, l: Ref, name: String, id: String) {
+    let who = uuid_in(id) else return
+    let text = vm.new_text(name.copy())
+    vm.put_r(l, NAME, text)
+    vm.put_l(l, MOST, who.most)
+    vm.put_l(l, LEAST, who.least)
+    vm.put_i(l, IS_NAMED, 1)
+}
+
+// A UUID as text, with or without its hyphens.
+fn uuid_in(text: String) -> Uuid? {
+    let digits = text.replace("-", "")
+    if digits.len() != 32 {
+        return none
+    }
+    let most = u64.parse_radix(digits[..16], 16) else return none
+    let least = u64.parse_radix(digits[16..], 16) else return none
+    return some(Uuid { most: i64.wrap(most), least: i64.wrap(least) })
+}
+
+fn put_uuid(body: mut Body, most: i64, least: i64) {
+    body.long(u64.wrap(most))
+    body.long(u64.wrap(least))
+}
+
+// Shows the handlers a packet that has gone.
+fn told(vm: mut Vm, channel: Ref, line: u64, is_theirs: bool, state: i32, id: i32, body: Body, name: str) {
+    if not channels.is_shut(vm, channel) {
+        channels.show(mut vm, channel, Passing { line: line, state: state, is_theirs: is_theirs, id: id, body: body.so_far() }, name)
+    }
+}
+
+// The whole login at once, as it went.
+fn logged_in(vm: mut Vm, channel: Ref, line: u64) {
+    let l = line_with(mut vm, line)
+    let facts = vm.host.packets.facts(line)
+    if l == NULL or vm.peek_i(l, IS_NAMED) == 0 {
+        // A plugin that looks at new connections only since after this one's login.
+        return
+    }
+    let at = channels.LOGIN
+    let ok(name) = vm.text(vm.peek_r(l, NAME)) else return
+    let (most, least) = (vm.peek_l(l, MOST), vm.peek_l(l, LEAST))
+    var hello = Body {}
+    hello.text(name)
+    put_uuid(mut hello, most, least)
+    told(mut vm, channel, line, true, at, HELLO, hello, "hello")
+    var threshold = -1
+    if let f = facts {
+        threshold = f.threshold
+        if f.is_encrypted {
+            encrypted(mut vm, channel, line, f.authenticates)
+        }
+    }
+    if threshold >= 0 {
+        var body = Body {}
+        body.varint(threshold)
+        told(mut vm, channel, line, false, at, SETUP_COMPRESSION, body, "setup_compression")
+        channels.compress(mut vm, channel)
+    }
+    var finished = Body {}
+    put_uuid(mut finished, most, least)
+    finished.text(name)
+    match vm.objects[l.page()].value[l.slot()].data {
+        Bytes(b) => finished.raw(b),
+        _ => finished.varint(0),
+    }
+    let own_session = session_now(mut vm)
+    put_uuid(mut finished, vm.peek_l(own_session, 0), vm.peek_l(own_session, 1))
+    finished.byte(if threshold >= 0 { 2 } else { 0 })
+    told(mut vm, channel, line, false, at, LOGIN_FINISHED, finished, "login_finished")
+    told(mut vm, channel, line, true, at, LOGIN_ACKNOWLEDGED, Body {}, "login_acknowledged")
+}
+
+fn session_now(vm: mut Vm) -> Ref {
+    let one = vm.single(SERVER_CONNECTION_LISTENER)
+    if vm.peek_r(one, SESSION) == NULL {
+        let made = random_uuid(mut vm)
+        vm.put_r(one, SESSION, made)
+    }
+    return vm.peek_r(one, SESSION)
+}
+
+// The keys were agreed on, of which a plugin sees that it happened and no more.
+fn encrypted(vm: mut Vm, channel: Ref, line: u64, authenticates: bool) {
+    let at = channels.LOGIN
+    var ours = Body {}
+    ours.long(0)
+    ours.text("")
+    ours.varint(0)
+    ours.boolean(authenticates)
+    told(mut vm, channel, line, false, at, SERVER_KEY, ours, "the server's key")
+    var theirs = Body {}
+    theirs.varint(0)
+    for _ in 0..4 {
+        theirs.long(0)
+    }
+    told(mut vm, channel, line, true, at, CLIENT_KEY, theirs, "the client's key")
+    var options = Body {}
+    options.byte(1)
+    told(mut vm, channel, line, false, at, APPLY_OPTIONS, options, "apply_options")
+    told(mut vm, channel, line, true, at, OPTIONS_APPLIED, Body {}, "options_applied")
+}

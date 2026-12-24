@@ -40,6 +40,7 @@ import plugin.block_tables.{OwnFacts, block_table, state_table}
 import plugin.item_stacks.{checked_stack}
 import plugin.particles.{read_particle}
 import datafix.fixes.{fix_item}
+import datafix.pieces.{upgrade_piece}
 import plugin.menus.{BagKey, LentMenus, MenuOp, MenuOpening, MenuSource, MenuView, StationRules, after_ops, bag_named, sized, slots_after, slots_tag, slots_of, view_tag, works_alone}
 import plugin.loot.{LOOT_OPS, LootFallback, loot_answer, loot_target}
 import plugin.trades.{TRADE_OPS, TRADE_TARGETS, trade_answer}
@@ -125,6 +126,7 @@ import world.menu.{Clicker, add_item, count_of, same_held_components}
 import world.blocks.{STATE_COUNT}
 import world.entity_facts.{PEACEFUL, SUMMON, types as type_facts}
 import world.item.{ItemStack, SentStack}
+import world.level_writer.{UPDATE_CLIENTS, UPDATE_KNOWN_SHAPE, UPDATE_NEIGHBORS, UPDATE_SKIP_REMOVAL}
 import world.crafting.{Input, find as find_recipe, made_by, remaining_by}
 import world.recipes.{Recipes}
 import world.strict_stack.{strict_error}
@@ -626,7 +628,8 @@ impl MobCall {
 pub const MAX_BLOCKS_READ: i64 = 4096
 
 /// The most blocks one call sets, `block_set`'s and `blocks_write`'s together, its services'
-/// included: vanilla's `max_block_modifications` default, which caps a `/fill` (CAL-2200).
+/// included: vanilla's `max_block_modifications` default, which caps a `/fill` (CAL-2200). A call
+/// with the whole world sets as many as its effects hold (CAL-2839).
 pub const MAX_BLOCK_WRITES: usize = 32768
 
 /// A deferred mining request. Never carries a borrowed world, player or tool across ticks.
@@ -703,6 +706,20 @@ pub struct BlockWrite {
     pub plugin: String = ""
 }
 
+impl BlockWrite {
+    // Whether it sets the block and does nothing else.
+    fn is_plain(self) -> bool {
+        return self.deed == none and self.nbt == none and self.loot == none and self.biomes == none and not self.decay_leaves
+    }
+
+    // Whether the block is in `state` after it.
+    fn sets(self) -> bool {
+        if self.nbt != none or self.loot != none or self.biomes != none { return false }
+        let deed = self.deed else return true
+        return if let BlockDeed.Break(_, _, _, _) = deed { true } else { false }
+    }
+}
+
 /// What a plugin does to a block besides setting it, as the server does it itself (CAL-2839).
 pub enum BlockDeed {
     /// Breaks it as someone with this item would, with what it drops, its effects and its experience.
@@ -720,6 +737,12 @@ pub enum BlockDeed {
     Biome(u32)
     /// Holds its lid open, or lets it go.
     Lid(bool)
+    /// Brings about what setting the block it is with these flags would, without setting it.
+    Update(i32)
+    /// Has it hear that the block next to it that was in this state has changed.
+    Neighbor(u32)
+    /// Has it do what it does as it's put in place of this state.
+    Place(u32)
     /// Has it do what it's for.
     Work(BlockWork)
 }
@@ -769,12 +792,7 @@ impl Placed {
             self.data.insert(key, each)
             return
         }
-        var sets = w.loot == none and w.biomes == none
-        if let deed = w.deed {
-            sets = false
-            if let BlockDeed.Break(_, _, _, _) = deed { sets = true }
-        }
-        if not sets { return }
+        if not w.sets() { return }
         self.states.insert(key, w.state)
         if let had = self.data.remove(key) {
             var each = had
@@ -1376,8 +1394,8 @@ fn given_tag(bytes: List<u8>) -> Tag ! i32 {
 
 /// The settings a plugin can change while the server runs, by their names in server.properties, each
 /// with the least and the most it can be: 0 and 1 for one that's on or off, and 0 and 0 for text.
-const SETTINGS: [(str, i32, i32); 18] = [
-    ("accepts-transfers", 0, 1), ("allow-flight", 0, 1), ("difficulty", 0, 0), ("enable-status", 0, 1), ("enforce-whitelist", 0, 1),
+const SETTINGS: [(str, i32, i32); 19] = [
+    ("accepts-transfers", 0, 1), ("allow-flight", 0, 1), ("difficulty", 0, 0), ("enable-status", 0, 1), ("enforce-secure-profile", 0, 1), ("enforce-whitelist", 0, 1),
     ("entity-broadcast-range-percentage", 10, 1000), ("force-gamemode", 0, 1), ("gamemode", 0, 0), ("hide-online-players", 0, 1),
     ("max-players", 0, i32.MAX), ("motd", 0, 0), ("op-permission-level", 0, 4), ("pause-when-empty-seconds", -1, i32.MAX),
     ("player-idle-timeout", 0, i32.MAX), ("simulation-distance", 3, 32), ("spawn-protection", 0, i32.MAX), ("view-distance", 3, 32), ("white-list", 0, 1),
@@ -3468,6 +3486,12 @@ impl CoreState {
         if bytes > self.effect_left { return false }
         self.effect_left -= bytes
         return true
+    }
+
+    // The most blocks the call may set, all together.
+    fn most_blocks(self) -> usize {
+        let b = self.bindings else return MAX_BLOCK_WRITES
+        return if b.whole { EFFECT_BYTES / BLOCK_WRITE_BYTES } else { MAX_BLOCK_WRITES }
     }
 
     fn event(self) -> EventCall? {
@@ -5945,8 +5969,9 @@ impl CoreHost {
             unsafe { _ = s.into_ptr() }
             return status
         }
+        let most = s.value.most_blocks()
         var e = s.value.changes()
-        if e.value.blocks.len() + states.len() + (if biomes.is_empty() { 0 } else { 1 }) > MAX_BLOCK_WRITES {
+        if e.value.blocks.len() + states.len() + (if biomes.is_empty() { 0 } else { 1 }) > most {
             return leave(s, e, STATUS_BUDGET_EXCEEDED)
         }
         let bytes = states.len() * BLOCK_WRITE_BYTES + (if biomes.is_empty() { 0 } else { BLOCK_WRITE_BYTES + 256 })
@@ -6802,8 +6827,9 @@ fn scratch_slice(data: List<u8>, offset: u64, len: u32, out: mut List<u8>) {
 // `MAX_BLOCK_WRITES` (CAL-2200).
 fn too_many_blocks(st: mut Box<CoreState>, routed: Routed) -> bool {
     if routed.effects.blocks.is_empty() { return false }
+    let most = st.value.most_blocks()
     let e = st.value.changes()
-    let over = e.value.blocks.len() + routed.effects.blocks.len() > MAX_BLOCK_WRITES
+    let over = e.value.blocks.len() + routed.effects.blocks.len() > most
     unsafe { _ = e.into_ptr() }
     return over
 }
@@ -7727,6 +7753,15 @@ impl HostV1 for CoreHost {
         let now = fix_item(old, version) else return STATUS_BAD_ARGUMENT
         out.clear()
         return if let err(_) = now.write_any(mut out) { STATUS_INTERNAL } else { STATUS_OK }
+    }
+
+    // A piece of a world from a file of the plugin's (CAL-2839). It may hold what any data a plugin hands
+    // over may, which is less than the server takes from its worlds' files, and its time is the call's.
+    fn data_upgrade(mut self, ctx: CtxToken, kind: String, data: List<u8>, version: i32, out: mut List<u8>) -> i32 {
+        if data.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
+        let given = match generation_nbt(data) { ok(v) => v, err(e) => return e }
+        let ok(made) = upgrade_piece(kind, given, version) else return STATUS_BAD_ARGUMENT
+        return written_nbt(made, mut out)
     }
 
     fn item_to_packet(mut self, ctx: CtxToken, item: List<u8>, out: mut List<u8>) -> i32 {
@@ -9621,6 +9656,12 @@ impl HostV1 for CoreHost {
                 "random_tick" => deed = some(BlockDeed.RandomTick),
                 "lid" => deed = some(BlockDeed.Lid(number_in(given, "open") != 0)),
                 "fluid_tick" => deed = some(BlockDeed.FluidTick),
+                "neighbor" | "place" => {
+                    let from = number_in(given, "state")
+                    if from >= 0 and u32.wrap(from) < b.levels!.states(dim) {
+                        deed = some(if name == "place" { BlockDeed.Place(u32.wrap(from)) } else { BlockDeed.Neighbor(u32.wrap(from)) })
+                    }
+                },
                 "work" => deed = work_in(given, pos),
                 "event" => {
                     var record: Tag? = none
@@ -9651,8 +9692,9 @@ impl HostV1 for CoreHost {
             let id = kind else { unsafe { _ = s.into_ptr() }; return STATUS_NOT_FOUND }
             if op_only(id) and (self.granted & (1u64 << u64(CAP_CONSOLE))) == 0 { unsafe { _ = s.into_ptr() }; return STATUS_DENIED }
         }
+        let most = s.value.most_blocks()
         var e = s.value.changes()
-        if e.value.blocks.len() >= MAX_BLOCK_WRITES { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        if e.value.blocks.len() >= most { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
         let bytes = BLOCK_WRITE_BYTES + act.len()
         let reserved = if e.value.blocks.is_empty() { s.value.reserve(bytes) } else { s.value.reserve_more(bytes) }
         if not reserved { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
@@ -9666,6 +9708,36 @@ impl HostV1 for CoreHost {
 
     fn block_set(mut self, ctx: CtxToken, world: AbiHandle, pos: BlockPos, state: u32, flags: u32) -> i32 {
         return self.keep_writes(world, BlockBox { min_x: pos.x, min_y: pos.y, min_z: pos.z, max_x: pos.x, max_y: pos.y, max_z: pos.z }, [state], flags)
+    }
+
+    // The block the call set last takes these flags on where it's this one, so it's set once with all
+    // of them: a plugin that puts a block in its chunk and then tells those around it, as Minecraft's
+    // own classes let it, does what `setBlock` does.
+    fn block_update(mut self, ctx: CtxToken, world: AbiHandle, pos: BlockPos, flags: u32) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        let status = if let b = s.value.bindings { write_status(b, world, one_block(pos), []) } else { STATUS_UNSUPPORTED }
+        if status != STATUS_OK { unsafe { _ = s.into_ptr() }; return status }
+        let most = s.value.most_blocks()
+        let wanted = i32.wrap(flags)
+        var e = s.value.changes()
+        let count = e.value.blocks.len()
+        if count > 0 {
+            let i = count - 1
+            if e.value.blocks[i].world == world.raw and e.value.blocks[i].x == pos.x and e.value.blocks[i].y == pos.y and e.value.blocks[i].z == pos.z and e.value.blocks[i].is_plain() {
+                let had = e.value.blocks[i].flags
+                var now = had | (wanted & (UPDATE_NEIGHBORS | UPDATE_CLIENTS))
+                // It was put there without what the block it replaced does as it goes.
+                if had & UPDATE_NEIGHBORS == 0 and wanted & UPDATE_NEIGHBORS != 0 { now |= UPDATE_SKIP_REMOVAL }
+                if wanted & UPDATE_KNOWN_SHAPE == 0 { now &= ~UPDATE_KNOWN_SHAPE }
+                e.value.blocks[i].flags = now
+                return leave(s, e, STATUS_OK)
+            }
+        }
+        if count >= most { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        let reserved = if count == 0 { s.value.reserve(BLOCK_WRITE_BYTES) } else { s.value.reserve_more(BLOCK_WRITE_BYTES) }
+        if not reserved { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        e.value.blocks.push(BlockWrite { world: world.raw, x: pos.x, y: pos.y, z: pos.z, state: 0, flags: 0, deed: some(BlockDeed.Update(wanted)) })
+        return leave(s, e, STATUS_OK)
     }
 
     fn block_entity_nbt_read(mut self, ctx: CtxToken, world: AbiHandle, pos: BlockPos, out: mut List<u8>) -> i32 {
@@ -9690,13 +9762,14 @@ impl HostV1 for CoreHost {
         let there = write_status(b, world, one_block(pos), [])
         if there != STATUS_OK { unsafe { _ = s.into_ptr() }; return there }
         let data = self.block_data(b, world, pos) else { unsafe { _ = s.into_ptr() }; return STATUS_NOT_FOUND }
+        let most = s.value.most_blocks()
         var e = s.value.changes()
         let Tag.Compound(fields) = data else return leave(s, e, STATUS_INTERNAL)
         let Tag.Str(kind) = fields.find("id") else return leave(s, e, STATUS_NOT_FOUND)
         if op_only(kind) and (self.granted & (1u64 << u64(CAP_CONSOLE))) == 0 {
             return leave(s, e, STATUS_DENIED)
         }
-        if e.value.blocks.len() >= MAX_BLOCK_WRITES { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        if e.value.blocks.len() >= most { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
         let bytes = BLOCK_WRITE_BYTES + nbt.len()
         let reserved = if e.value.blocks.is_empty() { s.value.reserve(bytes) } else { s.value.reserve_more(bytes) }
         if not reserved { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
@@ -9722,18 +9795,19 @@ impl HostV1 for CoreHost {
         let levels = b.levels!
         let dim = world_slot(b.worlds!.value, world)!
         var state = levels.state(dim, pos.x, pos.y, pos.z)
+        let most = s.value.most_blocks()
         var e = s.value.changes()
         var i = e.value.blocks.len()
         while i > 0 {
             i -= 1
-            if e.value.blocks[i].loot == none and e.value.blocks[i].nbt == none and e.value.blocks[i].biomes == none and e.value.blocks[i].world == world.raw and e.value.blocks[i].x == pos.x and e.value.blocks[i].y == pos.y and e.value.blocks[i].z == pos.z {
+            if e.value.blocks[i].sets() and e.value.blocks[i].world == world.raw and e.value.blocks[i].x == pos.x and e.value.blocks[i].y == pos.y and e.value.blocks[i].z == pos.z {
                 state = some(e.value.blocks[i].state)
                 break
             }
         }
         let found = state else return leave(s, e, STATUS_NOT_FOUND)
         if not levels.loot_container(dim, found) { return leave(s, e, STATUS_BAD_ARGUMENT) }
-        if e.value.blocks.len() >= MAX_BLOCK_WRITES { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        if e.value.blocks.len() >= most { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
         let bytes = BLOCK_WRITE_BYTES + name.len()
         let reserved = if e.value.blocks.is_empty() { s.value.reserve(bytes) } else { s.value.reserve_more(bytes) }
         if not reserved { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
