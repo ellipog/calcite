@@ -931,7 +931,7 @@ Ett skrivskyddat besked till ägaren av en meny som följs. De vanliga hanterarn
 | `button` | `i32` | nej | Musknappen eller snabbfältstangenten. Valfritt. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nej | Vad klicket gör. Valfritt. |
 | `carried` | `item` | nej | Stacken på markören, utelämnad om den är tom. Valfritt. |
-| `inventory` | [`handle:inventory`](README.md#handles) | nej | En skrivskyddad ögonblicksbild i menyns platsordning, giltig bara under det här återanropet. Valfritt. |
+| `inventory` | [`handle:inventory`](README.md#handles) | nej | En skrivskyddad ögonblicksbild i menyns platsordning, giltig bara under det här återanropet. Vid `click` kommer menyns platser först och sedan spelarens. Vid `closed` är det bara menyns egna, och bara om spelare kunde flytta föremål i den. Valfritt. |
 
 ## block_break_check
 

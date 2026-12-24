@@ -2380,7 +2380,7 @@ fn reload_lifecycle(ctx: u64, tick: i64) -> i32 {
     return STATUS_OK
 }
 
-fn replay_lifecycle(ctx: u64, failed: bool) -> i32 {
+fn replay_lifecycle(ctx: u64, tick: i64, failed: bool) -> i32 {
     let step = recall(ctx, String("step")) ?? 0
     let name = String("ridge:moon")
     var world = recall(ctx, String("world")) ?? 0
@@ -2388,6 +2388,8 @@ fn replay_lifecycle(ctx: u64, failed: bool) -> i32 {
         if create(ctx, name, String("minecraft:overworld"), mut world) != STATUS_OK { return -100 }
         if let err(_) = remember(ctx, String("world"), world) { return -101 }
     } else if step == 1 {
+        // From 500 on it's left open for a tick, so that something can come into it.
+        if tick % 1000 == 501 { return STATUS_OK }
         var out = List<u8>()
         if abi.world_name(ctx, world, mut out) != i32.wrap(name.len()) { return -102 }
         if abi.world_unload(ctx, world, true) != STATUS_PENDING { return -103 }
@@ -2453,7 +2455,7 @@ fn call(ctx: u64, kind: u32, target: u64, _len: u32) -> i32 {
     if tick >= 6000 { return new_worlds(ctx, tick) }
     if tick >= 5000 { return template_lifecycle(ctx, tick) }
     if tick >= 4000 { return slow_open(ctx, tick) }
-    if tick >= 2000 { return replay_lifecycle(ctx, tick < 3000) }
+    if tick >= 2000 { return replay_lifecycle(ctx, tick, tick < 3000) }
     let step = recall(ctx, String("step")) ?? 0
     let name = String("ridge:moon")
     var world = recall(ctx, String("world")) ?? 0
@@ -2778,9 +2780,21 @@ fn assert_lifecycle_notice(rig: mut Rig, kind: str, expected: String) {
     assert(notices.any(|notice| match notice { Notice.Log(_, _, line) => line == expected, _ => false }), "{kind}: missing {expected}: {notices}")
 }
 
-fn exercise_lifecycle_replay(world: World, dir: String, builds: Builds, wasm: String?, failed: bool) {
-    let kind = if wasm == none { "native" } else { "wasm" }
-    let path = "{dir}/lifecycle-record-{kind}-{failed}"
+// Puts a marker in a chunk of the plugin world `name` whose own entities nobody has asked for: a
+// flush in the same tick is the first to read them, and waits for that (CAL-3194).
+fn arrive_unread(rig: mut Rig, name: str) {
+    rig.server.rcon("execute in ridge:{name} run summon marker 804.5 100.0 4.5")
+    let told = rig.server.rcon_reply()
+    rig.settle()
+    assert(told.contains("ummon"), "no marker came into {name}: {told}")
+}
+
+// A world's unload, or one that failed, replays as it was recorded, also where something had `arrived` in a chunk
+// nobody had read, so that the save before it waited for a read (CAL-3194).
+fn exercise_lifecycle_replay(world: World, dir: String, builds: Builds, wasm: String?, failed: bool, arrived: bool) {
+    let runtime = if wasm == none { "native" } else { "wasm" }
+    let kind = if not arrived { runtime } else if wasm == none { "native with an arrival" } else { "wasm with an arrival" }
+    let path = "{dir}/lifecycle-record-{runtime}-{failed}-{arrived}"
     let net = Net.new()!
     let host = lifecycle_host(world, path, builds, wasm, false)
     let (opened, _) = terrain_server("{path}/save", world.setup, world.regs, Link.record(net), host)
@@ -2788,18 +2802,21 @@ fn exercise_lifecycle_replay(world: World, dir: String, builds: Builds, wasm: St
     var lines = List<Entry>()
     let root = WorldFolder.open(path, "save", mut lines)!
     server.open_saving(PlayerFiles.open(root), root.path.copy())
-    let start = if failed { 2000i64 } else { 3000i64 }
+    let start = (if failed { 2000i64 } else { 3000i64 }) + (if arrived { 500i64 } else { 0i64 })
     server.set_game_time_for_test(0, start)
     _ = server.take_logs()
     var rig = Rig { net: net, server: server, port: 0, clients: [], now: 0, loud: false }
     rig.tick()
     rig.server.await_anvil_opens_for_test(1)
     _ = rig.server.take_logs()
+    // The world's there from this tick on.
+    if arrived { rig.tick() }
     let blocked = "{path}/save/dimensions/ridge/moon/data/minecraft/world_border.dat"
     if failed {
         make_dir_all(blocked.copy())!
         rig.console("execute in ridge:moon run worldborder set 100")
     }
+    if arrived { arrive_unread(mut rig, "moon") }
     rig.tick()
     _ = rig.server.take_logs()
     if failed { remove_dir(blocked)! }
@@ -2809,7 +2826,7 @@ fn exercise_lifecycle_replay(world: World, dir: String, builds: Builds, wasm: St
     terrain_server_halt(mut rig.server, net)
     _ = rig.server.take_logs()
     let log = rig.server.take_log()
-    let absent = "{dir}/lifecycle-replay-{kind}-{failed}"
+    let absent = "{dir}/lifecycle-replay-{runtime}-{failed}-{arrived}"
     let replay_host = lifecycle_host(world, absent, builds, wasm, true)
     let (again, _) = terrain_server("{absent}/save", world.setup, world.regs, Link.replay(log)!, replay_host)
     var replay = again
@@ -2870,6 +2887,8 @@ fn exercise_templates(world: World, dir: String, builds: Builds, wasm: String?) 
             assert(rig.server.driver.value!.host.bindings.world_opens!.value.state(WorldOpens.handle(sequence)) == none, "{kind}: world did not close at {at - 1}")
             rig.server.await_world_lifecycle_for_test()
         }
+        // The snapshot, the rollback and the deletion each save the world first (CAL-3194).
+        if at == 5002 or at == 5008 or at == 5014 { arrive_unread(mut rig, "arena") }
         rig.tick()
         _ = rig.server.take_logs()
         if at == 5001 {
@@ -3372,7 +3391,9 @@ pub fn run_replay_lifecycle() {
         exercise_templates(make_world_only(), dir, builds, none)
         exercise_template_crash(dir, builds, none, "plugin_terrain_replay_lifecycle")
         exercise_new_world_crash(make_world_only(), dir, builds, none, "plugin_terrain_replay_lifecycle")
-        for failed in [false, true] { exercise_lifecycle_replay(make_world_only(), dir, builds, none, failed) }
+        for arrived in [false, true] {
+            for failed in [false, true] { exercise_lifecycle_replay(make_world_only(), dir, builds, none, failed, arrived) }
+        }
         exercise_lifecycle(make_world_only(), dir, builds, none, rescue: true)
     }
 }
@@ -3404,7 +3425,9 @@ pub fn run_replay_stages_wasm() {
             exercise_templates(make_world_only(), dir, builds, some(wasm.copy()))
             exercise_template_crash(dir, builds, some(wasm.copy()), "plugin_terrain_replay_stages_wasm")
             exercise_new_world_crash(make_world_only(), dir, builds, some(wasm.copy()), "plugin_terrain_replay_stages_wasm")
-            for failed in [false, true] { exercise_lifecycle_replay(make_world_only(), dir, builds, some(wasm.copy()), failed) }
+            for arrived in [false, true] {
+                for failed in [false, true] { exercise_lifecycle_replay(make_world_only(), dir, builds, some(wasm.copy()), failed, arrived) }
+            }
             exercise_lifecycle(make_world_only(), dir, builds, some(wasm), rescue: true)
         } else {
             assert(variable("CI") == none, "CI runs the WASM structure-start provider, but there's no wasm-ld and no published fixture")

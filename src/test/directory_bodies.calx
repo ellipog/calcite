@@ -33,8 +33,10 @@ fn head(method: str, path: String, headers: List<Header>, length: usize) -> Stri
 }
 
 // The status a request gets that asks first and has sent nothing of its body: 100 when the body
-// is wanted.
+// is wanted. Not more than a hundred a second: Windows keeps the port of each connection for a
+// while after it, and once it has run out of them the next one doesn't open.
 fn asked(port: u16, method: str, path: String, headers: List<Header>, length: usize) -> String {
+    unsafe { sleep(10000000) }
     var all = headers.copy()
     all.push(h("Expect", String("100-continue")))
     return answered(port, head(method, path, all, length), "\r\n")[9..12].copy()
@@ -70,6 +72,20 @@ impl Unfinished {
         self.net.write(c, body)
         self.conns.push(c)
         self.got.push([])
+    }
+
+    // As `begin`, but the body goes once the service has asked for it. So the request has its room
+    // by the time this is done, and nothing asked for meanwhile can take that.
+    fn enter(mut self, port: u16, text: String, body: List<u8>, what: str) {
+        let i = self.conns.len()
+        self.begin(port, text.replace("\r\n\r\n", "\r\nExpect: 100-continue\r\n\r\n"), [])
+        let start = unsafe { Instant.now() }
+        while self.status(i) == none and not overdue(start) {
+            self.turn(50)
+        }
+        assert(self.status(i) == some(String("100")), "{what}, from its headers: HTTP {self.status(i) ?? "none"}")
+        self.got[i] = []
+        self.net.write(self.conns[i], body)
     }
 
     // Sends the rest of the request `i`, and gives all it got once that has `status` in it.
@@ -222,20 +238,29 @@ fn unanswered() {
     assert(json_of(sixth).pointer("/result/content/0/text")?.as_str() == some(String("hourly")), "a sixth over MCP: {json_of(sixth)}")
     stays(port, mcp_path.copy(), creator.copy(), BODY_MAX - 4 * mib, "503", "more than the five leave room for")
     soon(port, mcp_path.copy(), creator.copy(), BODY_MAX - 8 * mib, "100", "as much as they do")
-    sent.push(("an image", posted(port, String("/api/v1/ids/sample/media?kind=gallery&alt=A+home"), hers, picture())))
-    soon(port, mcp_path.copy(), creator.copy(), BODY_MAX - 8 * mib, "503", "that beside an image")
+    var image = Unfinished { net: Net.new()! }
+    let drawn = picture()
+    image.enter(port, head("POST", String("/api/v1/ids/sample/media?kind=gallery&alt=A+home"), hers, drawn.len()), drawn, "an image")
+    until_asked(mut image, port, creator.copy(), BODY_MAX - 8 * mib, "503", "that beside an image")
     stays(port, mcp_path.copy(), creator.copy(), BODY_MAX - 8 * mib, "503", "that while the image waits")
     soon(port, mcp_path.copy(), creator.copy(), BODY_MAX - 16 * mib, "100", "what the image leaves")
     soon(port, mcp_path.copy(), bob.copy(), BODY_MAX, "100", "another account's longest")
     for (what, r) in sent {
         assert(not r.done(), "{what} was answered while the store had nothing to say")
     }
+    image.turn(10)
+    assert(image.status(0) == none, "an image was answered while the store had nothing to say: HTTP {image.status(0) ?? ""}")
 
     _ = catalog.execute(String("ROLLBACK"))!
     for (what, r) in sent {
         let resp = answer(r, String(what))
         assert(resp.status < 500, "{what}: HTTP {resp.status}")
     }
+    let let_go = unsafe { Instant.now() }
+    while image.status(0) == none and not overdue(let_go) {
+        image.turn(50)
+    }
+    assert((image.status(0) ?? String("5")) < String("5"), "an image: HTTP {image.status(0) ?? "none"}")
     for r in pages {
         _ = answer(r, String("a page"))
     }
@@ -285,7 +310,7 @@ pub fn main() {
     let late = creator_of(port, "105")
     var never = Unfinished { net: Net.new()! }
     for _ in 0..16 {
-        never.begin(port, head("POST", String("/mcp"), late.copy(), 100), " ".to_bytes())
+        never.enter(port, head("POST", String("/mcp"), late.copy(), 100), " ".to_bytes(), "a short one")
     }
     until_asked(mut never, port, late.copy(), 100, "503", "beside sixteen short ones")
     let ci = String("/api/v1/ci/uploads")
@@ -338,7 +363,7 @@ pub fn main() {
     let bob = creator_of(port, "101")
     let mcp_path = String("/mcp")
     var hers = Unfinished { net: Net.new()! }
-    hers.begin(port, head("POST", mcp_path.copy(), creator.copy(), BODY_MAX), " ".to_bytes())
+    hers.enter(port, head("POST", mcp_path.copy(), creator.copy(), BODY_MAX), " ".to_bytes(), "her longest")
     let began_own = unsafe { Instant.now() }
     until_asked(mut hers, port, creator, LONG_BODY_MAX + 1, "503", "beside its longest")
     assert(asked(port, "POST", mcp_path.copy(), creator.copy(), LONG_BODY_MAX) == "100", "its short one")
@@ -347,7 +372,7 @@ pub fn main() {
     hers.give_up(0)
     until_asked(mut hers, port, creator, BODY_MAX, "100", "after it gave up")
     for _ in 0..8 {
-        hers.begin(port, head("POST", mcp_path.copy(), creator.copy(), LONG_BODY_MAX + 1), " ".repeat(LONG_BODY_MAX).to_bytes())
+        hers.enter(port, head("POST", mcp_path.copy(), creator.copy(), LONG_BODY_MAX + 1), " ".repeat(LONG_BODY_MAX).to_bytes(), "one of eight")
     }
     until_asked(mut hers, port, creator, LONG_BODY_MAX + 1, "503", "a ninth")
     assert(not overdue(began_own), "as they had time left")
@@ -361,7 +386,7 @@ pub fn main() {
         hers.give_up(i)
     }
     for _ in 0..16 {
-        hers.begin(port, head("POST", mcp_path.copy(), creator.copy(), 100), " ".to_bytes())
+        hers.enter(port, head("POST", mcp_path.copy(), creator.copy(), 100), " ".to_bytes(), "one of sixteen short ones")
     }
     until_asked(mut hers, port, creator, 100, "503", "a seventeenth short one")
     assert(asked(port, "POST", mcp_path.copy(), creator.copy(), BODY_MAX) == "100", "a long one beside them")
@@ -374,7 +399,7 @@ pub fn main() {
     // One that doesn't say how long it is counts as the longest its route takes.
     let ping = String(#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
     let chunked = head("POST", mcp_path.copy(), creator.copy(), 0).replace("Content-Length: 0", "Transfer-Encoding: chunked")
-    hers.begin(port, chunked, "1\r\n \r\n".to_bytes())
+    hers.enter(port, chunked, "1\r\n \r\n".to_bytes(), "one of no length")
     until_asked(mut hers, port, creator.copy(), LONG_BODY_MAX + 1, "503", "beside one of no length")
     let whole = hers.end(25, "{ping.len():x}\r\n{ping}\r\n0\r\n\r\n".to_bytes(), "200")
     assert(whole.starts_with("HTTP/1.1 200"), "one of no length: {whole}")
@@ -399,7 +424,7 @@ pub fn main() {
     let most = " ".repeat(BODY_MAX - 1).to_bytes()
     let four = [creator.copy(), bob, creator_of(port, "102"), creator_of(port, "103")]
     for i in 0usize..4 {
-        held.begin(port, head("POST", mcp_path.copy(), four[i].copy(), BODY_MAX), if i < 3 { most.copy() } else { " ".repeat(1000).to_bytes() })
+        held.enter(port, head("POST", mcp_path.copy(), four[i].copy(), BODY_MAX), if i < 3 { most.copy() } else { " ".repeat(1000).to_bytes() }, "the longest of four")
     }
     let start = unsafe { Instant.now() }
     while not held.all_sent() and not overdue(start) {

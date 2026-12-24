@@ -99,10 +99,13 @@
 /// which file (CAL-3067). On a full disk its line says about how many megabytes are missing. A file whose name
 /// the disk can't take was never in the world and never will be, so the log names it and the rest is put back
 /// (CAL-3150). So it does with a chunk that has more in it than the server reads, 32 MiB, which is then as its
-/// newest record that can be read has it, or as it was saved (CAL-2959, D2667). What the journal has and this
+/// newest record that can be read has it, or as it was saved where there's none or that's newer by its
+/// `LastUpdate` (CAL-2959, CAL-3208, D2667, D2678). What the journal has and this
 /// doesn't change, as the world holds the same or something newer, is written again as the world shows it: after
 /// a sync that failed, the system goes on showing what never got to the disk (CAL-2953). That's no change, so
-/// the log doesn't count it. Where something doesn't read back as it was written, what was replaced is put back,
+/// the log doesn't count it. A plugin's file that's to go is moved to `<name>.gone` first, which syncs its folder,
+/// also where it's gone already: a removal alone may not be on the disk when the journal is let go of (CAL-3208).
+/// Where something doesn't read back as it was written, what was replaced is put back,
 /// the folder becomes `applied-<time>/` the same way, and the journal is moved to `refused-<time>/`. A chunk
 /// the journal doesn't write that was damaged before isn't such a thing. The folder is only given up once
 /// the world is all as it was or all the journal's. So where something can't be put back (CAL-2940), or the
@@ -187,7 +190,7 @@ import json.tree.{Json, parse_object}
 import nbt.tag.{Accounter, Tag}
 import plugin.storage.{FOLDER as PLUGIN_FOLDER, file_problem as plugin_file_problem}
 import protocol.ids.{DATA_VERSION}
-import server.i18n.{Locale, log_rescue_apply_failed, log_rescue_cant_let_go, log_rescue_empty, log_rescue_full, log_rescue_half_applied, log_rescue_held, log_rescue_left_out, log_rescue_level_unread, log_rescue_lost, log_rescue_matched, log_rescue_merge_failed, log_rescue_recovering, log_rescue_mkdir_failed, log_rescue_none, log_rescue_not_put_back, log_rescue_open_failed, log_rescue_other_level, log_rescue_prune_left, log_rescue_prune_unlisted, log_rescue_recovered, log_rescue_refused, log_rescue_removed_unmoved, log_rescue_retiring_changed, log_rescue_retiring_finished, log_rescue_retiring_unreadable, log_rescue_start_failed, log_rescue_too_large, log_rescue_unfinished, log_rescue_unread, log_rescue_unreadable, log_rescue_waits, log_rescue_write_failed, log_rescue_written_again, rescue_why_also, rescue_why_begun_anvil, rescue_why_begun_pinned, rescue_why_begun_unasked, rescue_why_begun_unnamed, rescue_why_begun_world, rescue_why_damaged, rescue_why_folder_unseen, rescue_why_full, rescue_why_move_unknown, rescue_why_not_file, rescue_why_not_retiring, rescue_why_other_world, rescue_why_pinned_anvil, rescue_why_record_kept, rescue_why_record_stuck, rescue_why_record_unknown, rescue_why_unread, rescue_why_unremovable, rescue_why_unsized}
+import server.i18n.{Locale, log_rescue_apply_failed, log_rescue_cant_let_go, log_rescue_empty, log_rescue_full, log_rescue_half_applied, log_rescue_held, log_rescue_left_out, log_rescue_level_unread, log_rescue_lost, log_rescue_matched, log_rescue_merge_failed, log_rescue_recovering, log_rescue_mkdir_failed, log_rescue_none, log_rescue_not_put_back, log_rescue_open_failed, log_rescue_other_level, log_rescue_prune_left, log_rescue_prune_unlisted, log_rescue_recovered, log_rescue_refused, log_rescue_removed_unmoved, log_rescue_retiring_changed, log_rescue_retiring_finished, log_rescue_retiring_unreadable, log_rescue_start_failed, log_rescue_too_large, log_rescue_too_large_older, log_rescue_unfinished, log_rescue_unread, log_rescue_unreadable, log_rescue_waits, log_rescue_write_failed, log_rescue_written_again, rescue_why_also, rescue_why_begun_anvil, rescue_why_begun_pinned, rescue_why_begun_unasked, rescue_why_begun_unnamed, rescue_why_begun_world, rescue_why_damaged, rescue_why_folder_unseen, rescue_why_full, rescue_why_move_unknown, rescue_why_not_file, rescue_why_not_retiring, rescue_why_other_world, rescue_why_pinned_anvil, rescue_why_record_kept, rescue_why_record_stuck, rescue_why_record_unknown, rescue_why_unread, rescue_why_unremovable, rescue_why_unsized}
 import server.log.{Entry, Log}
 import server.i18n.{rescue_why_changed_record, rescue_why_corrupt_revision}
 import std.bytes.{from_hex, hex, put_u32_le, u16_le, u32_le, u64_le}
@@ -2764,15 +2767,41 @@ fn older_than_world(world: String, latest: Map<String, Latest>, order: List<Stri
 
 // Whether the world's own chunk at `pos` in `folder` reads, or why its files can't be read now.
 fn saved_reads(world: String, folder: String, pos: ChunkPos) -> bool ! String {
+    return (try saved_chunk(world, folder, pos)).0
+}
+
+// The chunks in `large`, whose newest record can't be read, that stay as the world has them: it saved them after
+// the record that would be put back. The files that merges leave have each chunk's last record only, so the
+// newest that can be read may be from before the world's last save of it (CAL-3208). With the same time, or none
+// in the world's, the journal's goes back as any other does. Only a chunk says when it was saved, not its entities.
+fn kept_as_saved(world: String, latest: Map<String, Latest>, large: List<String>, older: Set<String>) -> List<String> ! String {
+    var out = List<String>()
+    for key in large {
+        if older.contains(key) or not latest.contains(key) or latest[key].payload.is_empty() { continue }
+        let Target.Chunk(folder, pos) = target_of(key) else continue
+        let ok(root) = chunk_root(pos, latest[key].payload) else continue
+        let recorded = last_update(root) else continue
+        let (_, held) = try saved_chunk(world, folder, pos)
+        let Tag.Compound(m) = held else continue
+        let saved = last_update(m) else continue
+        if saved > recorded { out.push(key.copy()) }
+    }
+    return out
+}
+
+// Whether the world's own chunk at `pos` in `folder` reads, and what it holds, none where it doesn't or isn't
+// there; or why its files can't be read now. What's wrong with another chunk of its region file, which opening
+// that tells of, says nothing of this one.
+fn saved_chunk(world: String, folder: String, pos: ChunkPos) -> (bool, Tag?) ! String {
     var again = false
     loop {
         var regions = RegionStorage.new(join(world.copy(), folder.copy()), false)
         var problems = List<Entry>()
-        var none_there = false
+        var held: Tag? = none
         let reads = match regions.read(pos, mut problems) {
             ok(t) => {
-                none_there = t == none
-                problems.is_empty()
+                held = t
+                held != none or problems.is_empty()
             },
             err(_) => false,
         }
@@ -2780,10 +2809,11 @@ fn saved_reads(world: String, folder: String, pos: ChunkPos) -> bool ! String {
             ok => {},
             err(_) => {},
         }
-        if reads and none_there {
+        if reads and held == none {
             if let why = not_absent(world, folder, pos) { fail why }
         }
-        if reads or again { return reads }
+        if reads { return (true, held) }
+        if again { return (false, none) }
         // Damaged, unless the file couldn't be read just then (CAL-3141).
         for name in ["{folder}/{region_file(pos)}", "{folder}/c.{pos.x}.{pos.z}.mcc"] { _ = try held_now(world, name) }
         again = true
@@ -3344,8 +3374,23 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
         }
         large.retain(|key| not newer.contains(key))
     }
+    // What's told of them once it's done, as till then it may all be put back.
+    var large_lines = List<Entry>()
     if preview == none {
-        for key in large { lines.push(Entry.error(log_rescue_too_large(loc, key.copy()))) }
+        // By the times in the chunks alone, so a start that goes on with an attempt finds the same.
+        match kept_as_saved(world, latest, large, older) {
+            ok(keys) => {
+                for key in keys { older.insert(key.copy()) }
+            },
+            err(why) => return waits(rescue, why, half_applied, loc, mut stuck),
+        }
+        for key in large {
+            // Told of already, with all else in a folder whose name the disk can't take.
+            if nameless.contains(on_disk(key)) { continue }
+            // A chunk with nothing in its record is left to the world's own saves.
+            let stays = not latest.contains(key) or older.contains(key) or (is_chunk_key(key) and latest[key].payload.is_empty())
+            large_lines.push(Entry.error(if stays { log_rescue_too_large(loc, key.copy()) } else { log_rescue_too_large_older(loc, key.copy()) }))
+        }
     }
     // What's left out is nowhere else, so the journal is kept then.
     let left_some = not nameless.is_empty() or not large.is_empty()
@@ -3533,7 +3578,7 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
                 }
             }
         }
-        return recover_restartable(rescue, world, stamp, after_crash, loc, files, latest, apply_order, older, tick, torn, mut stores, held, attempt, half_applied, deferred_batches, left_some, not large.is_empty(), mut lines, mut stuck, mut wait)
+        return recover_restartable(rescue, world, stamp, after_crash, loc, files, latest, apply_order, older, tick, torn, mut stores, held, attempt, half_applied, deferred_batches, left_some, large_lines, mut lines, mut stuck, mut wait)
     }
     var done = Applied()
     done.tick = tick
@@ -3650,16 +3695,16 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
                     failed = some(e)
                     break
                 }
+                before.push((key.copy(), some(o)))
                 stores.before_change()
-                if let err(e) = remove_file(file) {
+                if let err(e) = remove_for_good(file, mut stores) {
                     failed = some("{key} can't be removed: {e}")
                     break
                 }
-                before.push((key.copy(), some(o)))
                 done.plugins += 1
             } else {
-                match file_kind(file) {
-                    ok(none) => {},
+                match file_kind(file.copy()) {
+                    ok(none) => if let err(e) = remove_for_good(file, mut stores) { failed = some("{key} can't be removed: {e}") },
                     _ => {
                         failed = some("{key} can't be removed: expected a readable file")
                         break
@@ -3863,6 +3908,7 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
             return cant_let_go(rescue, why, loc, mut lines)
         }
         if left_some { prune_applied(rescue) }
+        lines.extend(large_lines)
         if let report = after_crash {
             // Which says that nothing was lost.
             if large.is_empty() { lines.push(Entry.info(log_rescue_matched(loc, report.copy()))) }
@@ -3873,6 +3919,7 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
         return cant_let_go(rescue, why, loc, mut lines)
     }
     prune_applied(rescue)
+    lines.extend(large_lines)
     lines.push(Entry.warn(log_rescue_recovered(loc, after_crash, done.players, done.levels, done.saved, done.progress, done.chunks, done.entities, done.plugins, tick, torn > 0, applied)))
     return Recovery.Done(done)
 }
@@ -3915,8 +3962,8 @@ struct PlannedRecord {
 // The journal applied through `held`, each region folder's store, restartably, as the module's
 // top says: nothing put back where it fails, and every step one a second start can take again. With
 // `left_some` it has records that are left out, so it's kept though the world has all the others, and with
-// `large` some of them are chunks too large to read.
-fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: String, after_crash: String?, loc: Locale, files: List<(u64, String)>, latest: Map<String, Latest>, order: List<String>, older: Set<String>, tick: u64, torn: usize, stores: mut S, held: own List<FolderStore>, attempt: Attempt, resumed: bool, deferred: List<Batch>, left_some: bool, large: bool, lines: mut List<Entry>, stuck: mut Entry?, wait: mut Patience) -> Recovery {
+// `large`, the lines that tell of them, some of them are chunks too large to read.
+fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: String, after_crash: String?, loc: Locale, files: List<(u64, String)>, latest: Map<String, Latest>, order: List<String>, older: Set<String>, tick: u64, torn: usize, stores: mut S, held: own List<FolderStore>, attempt: Attempt, resumed: bool, deferred: List<Batch>, left_some: bool, large: List<Entry>, lines: mut List<Entry>, stuck: mut Entry?, wait: mut Patience) -> Recovery {
     var folders = held
     let recovering = join(rescue.copy(), attempt.folder())
     let replaced = join(recovering.copy(), String("replaced"))
@@ -3955,7 +4002,14 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
     // for its own.
     for p in planned_files {
         if failed != none { break }
-        if p.differs or p.payload.is_empty() { continue }
+        if p.differs { continue }
+        if p.payload.is_empty() {
+            // One that the world's own is newer than isn't to go, whatever is there.
+            if older.contains(p.key) { continue }
+            stores.before_change()
+            if let err(e) = remove_for_good(file_in(world, p.key), mut stores) { failed = some("{p.key} can't be removed: {e}") }
+            continue
+        }
         failed = write_again(world, p.key, p.payload, mut stores)
     }
     if failed == none {
@@ -4012,9 +4066,10 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
             return cant_let_go(rescue, why, loc, mut lines)
         }
         if left_some { prune_applied(rescue) }
+        lines.extend(large)
         if let report = after_crash {
             // Which says that nothing was lost.
-            if not large { lines.push(Entry.info(log_rescue_matched(loc, report.copy()))) }
+            if large.is_empty() { lines.push(Entry.info(log_rescue_matched(loc, report.copy()))) }
         }
         return Recovery.Matched
     }
@@ -4062,7 +4117,7 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
             }
             stores.before_change()
             if p.payload.is_empty() {
-                if let err(e) = remove_file(file) {
+                if let err(e) = remove_for_good(file, mut stores) {
                     failed = some("{p.key} can't be removed: {e}")
                     break
                 }
@@ -4257,6 +4312,7 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
     }
     stores.before_change()
     prune_applied(rescue)
+    lines.extend(large)
     lines.push(Entry.warn(log_rescue_recovered(loc, after_crash, done.players, done.levels, done.saved, done.progress, done.chunks, done.entities, done.plugins, tick, torn > 0, kept)))
     return Recovery.Done(done)
 }
@@ -4424,6 +4480,38 @@ fn write_again<S: RecoveryStores>(world: String, key: String, bytes: List<u8>, s
     stores.before_change()
     let err(e) = replace_file(file_in(world, key), bytes.copy(), anew: true) else return none
     return some("{key} can't be written: {e}")
+}
+
+// Removes a plugin's data file, and has the disk know it before the journal is let go of. A removal alone isn't
+// there once another folder is synced, on btrfs for one, so after a power cut the file would be back with nothing
+// left to remove it. So it's moved first, which syncs its folder. One that's gone already may only seem to be,
+// so a file made for that is moved in its place (CAL-3208). After a power cut the moved one may be back, which
+// nothing reads.
+fn remove_for_good<S: RecoveryStores>(file: String, stores: mut S) ! FsError {
+    let aside = "{file}.gone"
+    var from = file.copy()
+    if try file_kind(file.copy()) == none {
+        // With no folder there's no file in it.
+        if not is_dir(path.parent_dir(file.copy()) ?? String(".")) { return }
+        from = "{file}.going"
+        if let err(e) = write_anew(from, List<u8>()) {
+            forget(from)
+            fail e
+        }
+        stores.before_change()
+    }
+    if let err(e) = rename_synced(from.copy(), aside.copy()) {
+        if from != file { forget(from) }
+        forget(aside)
+        fail e
+    }
+    stores.before_change()
+    if let err(e) = remove_file(aside.copy()) {
+        if e == FsError.NotFound { return }
+        // Windows moves a read-only file and doesn't remove it. It's as it was then, not left under another name.
+        if let err(_) = rename(aside, file) {}
+        fail e
+    }
 }
 
 // Adds the place `pos` in `folder` to those of its region file in `again`.
