@@ -2,7 +2,7 @@ module jrt.brigadier
 
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.bukkit_text.{quoted}
-import jrt.classes.{BASIC_COMMAND_WRAPPER, BOOT_CONTEXT, BRIGADIER_COMMAND, COMMANDS_EVENT, COMMANDS_EVENT_TYPE, COMMAND_SOURCE, COMPONENT_MESSAGE, ENTITY, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, LIFECYCLE_HANDLER, LIFECYCLE_MANAGER, MESSAGE_SERIALIZER, NULL_POINTER_EXCEPTION, PAPER_COMMANDS, PENDING_COMMAND, REGISTRAR_CAUSE}
+import jrt.classes.{BASIC_COMMAND_WRAPPER, BOOT_CONTEXT, BRIGADIER_COMMAND, COMMANDS_EVENT, COMMANDS_EVENT_TYPE, COMMAND_SOURCE, COMPONENT_MESSAGE, ENTITY, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, LIFECYCLE_HANDLER, LIFECYCLE_MANAGER, LINKED_HASH_MAP, MESSAGE_SERIALIZER, NULL_POINTER_EXCEPTION, PAPER_COMMANDS, PENDING_COMMAND, REGISTRAR_CAUSE}
 import jrt.command_checks.{NODE, OWN_NODES, check_command}
 import jrt.command_map.{ABOUT, ALIASES, get_known, register, server_map}
 import jrt.commands.{init_named}
@@ -12,7 +12,7 @@ import jrt.events.{full_name}
 import jrt.game.{add_to, all_plugins, component, elements, json_of, listed, log_thrown, need, text_list, texts_in}
 import jrt.legacy.{plain_serialize, plain_text}
 import jrt.locations.{new_location, spot}
-import jrt.object.{table_put, table_remove}
+import jrt.object.{new_table, table_entries, table_put, table_remove}
 import jrt.outside.{Completed}
 import jrt.permissions.{allowed}
 import jrt.players.{location, send_json}
@@ -29,6 +29,9 @@ import jrt.worlds.{world_ref}
 //
 // Each is in the command map as any command is, so the server knows it by the same names. A player's client
 // is told of one argument that goes to the line's end, and asks the server for each word of it.
+
+/// The place of `Commands`' table of the commands whose names a handler's took.
+const REPLACED: usize = 3
 
 // Lifecycle events.
 
@@ -90,12 +93,12 @@ pub fn set_monitor(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 
 fn wait_for_commands(vm: mut Vm, what: Ref) {
     let event = vm.single(COMMANDS_EVENT)
-    if vm.peek_r(event, 0) == NULL {
+    if vm.peek_r(event, WAITING) == NULL {
         let made = vm.new_list([])
-        vm.put_r(event, 0, made)
+        vm.put_r(event, WAITING, made)
         vm.starters.push(bring_event)
     }
-    let all = vm.peek_r(event, 0)
+    let all = vm.peek_r(event, WAITING)
     add_to(mut vm, all, what)
 }
 
@@ -146,18 +149,85 @@ pub fn registrar(vm: mut Vm, _this: Ref) -> Ref {
 }
 
 //@ io/papermc/paper/plugin/lifecycle/event/registrar/ReloadableRegistrarEvent.cause()Lio/papermc/paper/plugin/lifecycle/event/registrar/ReloadableRegistrarEvent$Cause;
-pub fn cause(vm: mut Vm, _this: Ref) -> Ref {
-    return known(mut vm, REGISTRAR_CAUSE, "INITIAL")
+pub fn cause(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let again = (try vm.get_i(this, IS_AGAIN)) != 0
+    return known(mut vm, REGISTRAR_CAUSE, if again { "RELOAD" } else { "INITIAL" })
 }
 
-/// Brings everyone the event, by priority and then as they registered, those that only look last.
+/// The places of the event's handlers: those that wait for it, and every one there has been. The number is
+/// whether the server reads its data again.
+const WAITING: usize = 0
+const HANDLERS: usize = 1
+const IS_AGAIN: usize = 0
+
+/// Brings everyone the event.
 pub fn bring_event(vm: mut Vm) {
     let event = vm.single(COMMANDS_EVENT)
-    if vm.peek_r(event, 0) == NULL {
+    if vm.peek_r(event, WAITING) == NULL {
         return
     }
-    let all = listed(vm, vm.peek_r(event, 0))
-    vm.put_r(event, 0, NULL)
+    let all = listed(vm, vm.peek_r(event, WAITING))
+    vm.put_r(event, WAITING, NULL)
+    if vm.peek_r(event, HANDLERS) == NULL {
+        let none_yet = vm.new_list([])
+        vm.put_r(event, HANDLERS, none_yet)
+        // Before the topics of `/help` are written again.
+        vm.reloaders.insert(0, bring_again)
+    }
+    let kept = vm.peek_r(event, HANDLERS)
+    for h in all {
+        add_to(mut vm, kept, h)
+    }
+    tell_handlers(mut vm, all)
+}
+
+/// The same once the server has read its data packs again, which makes its commands anew: what the handlers
+/// gave before goes, and they give what they'd have now, as recorded on Paper 26.4.1.
+fn bring_again(vm: mut Vm) {
+    let commands = vm.single(PAPER_COMMANDS)
+    if let err(e) = take_back(mut vm, commands) {
+        log_thrown(mut vm, "ERROR", "Could not take back the plugins' commands", e)
+        return
+    }
+    let event = vm.single(COMMANDS_EVENT)
+    let every = vm.peek_r(event, HANDLERS)
+    let late = vm.peek_r(event, WAITING)
+    if late != NULL {
+        vm.put_r(event, WAITING, NULL)
+        for h in listed(vm, late) {
+            add_to(mut vm, every, h)
+        }
+    }
+    vm.put_i(event, IS_AGAIN, 1)
+    let all = listed(vm, every)
+    tell_handlers(mut vm, all)
+    vm.put_i(event, IS_AGAIN, 0)
+}
+
+// Takes what the handlers registered out of the map, and gives those they replaced their names again.
+fn take_back(vm: mut Vm, commands: Ref) ! Thrown {
+    vm.put_r(commands, 0, NULL)
+    vm.put_r(commands, OWN_NODES, NULL)
+    let map = server_map(mut vm, NULL)
+    let known_ones = try get_known(vm, map)
+    for (name, command) in try table_entries(vm, known_ones) {
+        if command != NULL and (vm.is_a(command, BRIGADIER_COMMAND) or vm.is_a(command, BASIC_COMMAND_WRAPPER)) {
+            _ = try table_remove(mut vm, known_ones, name)
+        }
+    }
+    let replaced = vm.peek_r(commands, REPLACED)
+    if replaced == NULL {
+        return
+    }
+    vm.put_r(commands, REPLACED, NULL)
+    for (name, command) in try table_entries(vm, replaced) {
+        _ = try table_put(mut vm, known_ones, name, command)
+    }
+}
+
+// By priority and then as they registered, those that only look last.
+fn tell_handlers(vm: mut Vm, all: List<Ref>) {
+    let event = vm.single(COMMANDS_EVENT)
     let commands = vm.single(PAPER_COMMANDS)
     var order: List<(i32, i32, i32, Ref)> = []
     for (i, h) in all.enumerate() {
@@ -296,7 +366,10 @@ fn add_command(vm: mut Vm, plugin: Ref, command: Ref, name: String, about: Ref, 
     let map = server_map(mut vm, NULL)
     let known_ones = try get_known(vm, map)
     let own_name = vm.new_text(name.to_lower_root())
-    _ = try table_remove(mut vm, known_ones, own_name)
+    let had = try table_remove(mut vm, known_ones, own_name)
+    if had != NULL and not vm.is_a(had, BRIGADIER_COMMAND) and not vm.is_a(had, BASIC_COMMAND_WRAPPER) {
+        try note_replaced(mut vm, own_name, had)
+    }
     var names: List<String> = []
     if try register(mut vm, map, name, owner, command) {
         names.push(name.copy())
@@ -308,6 +381,17 @@ fn add_command(vm: mut Vm, plugin: Ref, command: Ref, name: String, about: Ref, 
         names.push("{owner}:{a}")
     }
     return names
+}
+
+// Keeps a command whose name a handler's command took.
+fn note_replaced(vm: mut Vm, name: Ref, had: Ref) ! Thrown {
+    let commands = vm.single(PAPER_COMMANDS)
+    if vm.peek_r(commands, REPLACED) == NULL {
+        let made = new_table(mut vm, LINKED_HASH_MAP, true)
+        vm.put_r(commands, REPLACED, made)
+    }
+    let replaced = vm.peek_r(commands, REPLACED)
+    _ = try table_put(mut vm, replaced, name, had)
 }
 
 // The names a command has, as `Commands.register` gives them: a set as large as recorded on Paper 26.4.1, since a
