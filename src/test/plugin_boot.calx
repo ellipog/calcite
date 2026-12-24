@@ -62,11 +62,11 @@ import storage.regions.{encode_tag}
 import storage.section_delta.{SectionState, read_section_state}
 import storage.rescue.{Journal, JournalSetup, LiveJournal, LiveProviderJournal, ProviderMutation, Recovery, journal_files, preview_pinned_recovery, provider_record, read_journal, read_section_journal, recover_through, shared_provider_record, shared_section_record, spatial_key}
 import storage.world.{gzipped}
-import storage.store.{Checkpointed, DimensionStores, InstanceFactory, InstanceRead, RecordKind, Refused, StorageInstance, StoreId, StoreOwners, WorldId}
+import storage.store.{Checkpointed, DimensionStores, InstanceFactory, InstanceRead, RecordKind, RecordStore, Refused, StorageInstance, StoreId, StoreOwners, WorldId}
 import storage.store.{JournalRevision, JournalWrite, ProviderRevision, RevisionRead}
 import storage.world_gen.{WorldGenSettings}
 import test.play.{plugin_ability_fault, plugin_game_mode, plugin_inventory, plugin_teleports, session_revocation}
-import test.support.kept_world.{build_keeper, kept_world_restarts}
+import test.support.kept_world.{build_keeper, flushed_through_a_hang, kept_world_restarts}
 import test.support.plugin_compiler.{has_wasm_ld}
 import test.support.rescue_handles.{check_rescue_handles_closed}
 import test.support.server_console.{clear_folder, give_vanilla}
@@ -268,6 +268,9 @@ fn storage_callback(ctx: u64, target: u64, input: List<u8>) -> i32 {
     } else if op == 5 {
         let handle = current
         var size = 0u64
+        if abi.storage_file_remove(ctx, handle, "hang-once") == 0 {
+            while abi.storage_file_sync(ctx, handle, "handle") == 0 {}
+        }
         for file in ["section", "record", "poi"] {
             if file == "record" and abi.storage_file_size(ctx, handle, "never-sync", mut size) == 0 { continue }
             let synced = abi.storage_file_sync(ctx, handle, file)
@@ -1967,29 +1970,137 @@ fn await_saver_exit(saving: own Saving, exited: mut Receiver<bool>) {
     check(unsafe { exited.wait_for(5000000000) } == some(true), "wire section saver did not exit")
 }
 
+// A world whose records `testmod` keeps in the folder `store` of `case`, on a disk that fails or waits as
+// the files in its folder `faults` say.
+fn disk_world(case: String, host: mut PluginHost) -> (WorldId, StorageFactory) {
+    let folder = "{case}/world"
+    let faults = "{case}/faults"
+    for made in [folder.copy(), faults.copy()] { make_dir_all(made.copy())! }
+    write_bytes("{folder}/level.dat", gzipped(parse_compound("\{Data:\{version:19133,Time:1L,LevelName:\"world\",DataVersion:{DATA_VERSION}\}\}")!))!
+    let pin = pin_first(folder, "testmod", 7)!
+    var factory = host.storage_factory("testmod:store", 7, "{case}/store")!
+    factory.faults = some(faults)
+    return (pin.world.copy(), factory)
+}
+
+// The stores of the world in `case`, with what gives its journal's records. Where it's `journaled`, it
+// has a journal of its own.
+fn disk_stores(case: String, id: StoreId, world: WorldId, factory: own StorageFactory, owners: mut StoreOwners, journaled: bool) -> (DimensionStores, LiveJournal) {
+    let folder = "{case}/world"
+    let source = LiveJournal.new("world", id.world.copy())
+    if not journaled { return (owners.open_pinned(folder, world, id.dimension.copy(), factory, source.copy())!, source) }
+    var lines = List<Entry>()
+    let setup = JournalSetup { folder: "{case}/rescue", level: String("world"), provider_records: true, max_bytes: 1048576, id: String("0114"), started_ms: 1, prefix: String("entities-provider-disk") }
+    let journal = LiveProviderJournal.open(setup, folder.copy(), id.dimension, source.copy(), mut lines)!
+    return (owners.open_pinned(folder, world, id.dimension.copy(), factory, journal)!, source)
+}
+
+// The entity chunk at 9, 0 as a test saves it the `step`th time.
+fn disk_record(step: usize) -> Tag {
+    return parse_compound("\{Position:[I;9,0],DataVersion:{DATA_VERSION},Entities:[],step:{step}\}")!
+}
+
+// A record that `testmod` keeps on a disk that a test has wait.
+struct WaitingDisk {
+    case: String
+    stores: DimensionStores
+    store: RecordStore
+}
+
+impl WaitingDisk {
+    fn open(case: String, world: WorldId, factory: own StorageFactory, owners: mut StoreOwners) -> WaitingDisk {
+        let id = StoreId { world: world.to_string(), dimension: String("minecraft:overworld") }
+        var (stores, _) = disk_stores(case, id, world, factory, mut owners, true)
+        let store = stores.take(RecordKind.Entities)!
+        var disk = WaitingDisk { case: case.copy(), stores: stores, store: store }
+        disk.save(1)
+        return disk
+    }
+
+    fn save(mut self, step: usize) {
+        var lines = List<Entry>()
+        let saved = self.store.write([(ChunkPos { x: 9, z: 0 }, some(encode_tag(disk_record(step), Compression.Deflate)))], 1, mut lines)
+        check(saved.all_written(), "save {step} in {self.case}: {saved.failed}")
+    }
+
+    // Whether the instance that had the record is still the one that does after a sync of it that takes
+    // `ms`, with the record on the disk.
+    fn keeps_its_instance(mut self, ms: u32) -> bool {
+        write_text("{self.case}/faults/slow-record", "{ms}")!
+        return self.syncs("slow-record")
+    }
+
+    // Whether the instance is still the same once the record is on the disk, for which the disk or the
+    // plugin finds the file `how`.
+    fn syncs(mut self, how: str) -> bool {
+        let instance = read("{self.case}/store/handle")!
+        let refused = self.store.sync()
+        let again: String? = if refused == none { none } else { self.store.sync() }
+        check(again == none, "{self.case}: the record isn't on the disk after {how}: {refused}, {again}")
+        for at in ["faults", "store"] { check(not is_file("{self.case}/{at}/{how}"), "{self.case}: nothing found {how}") }
+        return read("{self.case}/store/handle")! == instance
+    }
+
+    fn close(own self) {
+        var disk = self
+        check(disk.store.close() == none and disk.stores.drain_rest().is_empty(), "{disk.case}: close")
+    }
+}
+
+// A disk that takes its time is no fault of the plugin, whose storage calls have longer on the clock than
+// four times their budget. One that hangs is stopped all the same, and its instance replaced. For a while
+// after that fault, a call has no longer than others (CAL-3188).
+fn waiting_disk(dir: String, settings: Settings, wasm: bool) {
+    var config = isolated_settings(settings.copy(), "{dir}/waiting-plugins")
+    config.fault_limit = 5
+    var host = PluginHost.before_packs(config)
+    var owners = StoreOwners.new()
+    let (slow_world, made) = disk_world("{dir}/disk-slow", mut host)
+    var quick = made
+    quick.budgets.worldgen_ms = 100
+    var slow = WaitingDisk.open("{dir}/disk-slow", slow_world, quick, mut owners)
+    check(slow.keeps_its_instance(800), "a slow disk is the plugin's fault")
+    slow.close()
+
+    let case = "{dir}/disk-hangs"
+    let (world, given) = disk_world(case, mut host)
+    var factory = given
+    factory.budgets.worldgen_ms = 500
+    factory.clock_ns = 2200000000
+    let account = factory.account.copy()
+    var hangs = WaitingDisk.open(case, world, factory, mut owners)
+    write_text("{case}/faults/slow-handle", "50")!
+    write_bytes("{case}/faults/stays", [])!
+    write_bytes("{case}/store/hang-once", [])!
+    let began = unsafe { Instant.now() }
+    check(not hangs.syncs("hang-once"), "the instance that hung is still there")
+    let took = unsafe { Instant.now() }.secs_since(began)
+    check(took >= 2.2 and took < 20.0, "a call that hangs was stopped after {took} seconds")
+    for file in ["slow-handle", "stays"] { remove_file("{case}/faults/{file}")! }
+    if not wasm {
+        hangs.save(2)
+        check(not hangs.keeps_its_instance(2100), "a call soon after a fault has as long as one before it")
+        account.set_fault_time_for_test(3600000000000)
+        hangs.save(3)
+        check(hangs.keeps_its_instance(2100), "a call an hour after a fault has no longer than one right after it")
+    }
+    hangs.close()
+    host.shutdown()
+}
+
 // A disk that fails as a record is synced, whose file it leaves as it was: the store isn't flushed till
 // the record is on the disk, whether its plugin faults, says so, or takes no notice (CAL-2951). Where
 // it's `journaled`, an instance that faulted is replaced at once, by one that looks for the journal's
 // records in the file.
 fn failing_disk(dir: String, host: mut PluginHost, owners: mut StoreOwners, journaled: bool) {
     let case = "{dir}/disk-{if journaled { "journaled" } else { "alone" }}"
-    let folder = "{case}/world"
     let faults = "{case}/faults"
-    for made in [folder.copy(), faults.copy()] { make_dir_all(made.copy())! }
-    write_bytes("{folder}/level.dat", gzipped(parse_compound("\{Data:\{version:19133,Time:1L,LevelName:\"world\",DataVersion:{DATA_VERSION}\}\}")!))!
-    let pin = pin_first(folder.copy(), "testmod", 7)!
     let root = "{case}/store"
-    var factory = host.storage_factory("testmod:store", 7, root)!
-    factory.faults = some(faults.copy())
-    let id = StoreId { world: pin.world.to_string(), dimension: String("minecraft:overworld") }
+    let (world, factory) = disk_world(case, mut host)
+    let id = StoreId { world: world.to_string(), dimension: String("minecraft:overworld") }
+    let (opened_stores, source) = disk_stores(case, id, world, factory, mut owners, journaled)
+    var stores = opened_stores
     var lines = List<Entry>()
-    let source = LiveJournal.new("world", id.world.copy())
-    var stores = if journaled {
-        let setup = JournalSetup { folder: "{case}/rescue", level: String("world"), provider_records: true, max_bytes: 1048576, id: String("0114"), started_ms: 1, prefix: String("entities-provider-disk") }
-        owners.open_pinned(folder.copy(), pin.world.copy(), id.dimension.copy(), factory, LiveProviderJournal.open(setup, folder.copy(), id.dimension, source.copy(), mut lines)!)!
-    } else {
-        owners.open_pinned(folder.copy(), pin.world.copy(), id.dimension.copy(), factory, source.copy())!
-    }
     var store = stores.take(RecordKind.Entities)!
     let opened = store.open_provider(mut lines)
     check(opened == none, "open on a failing disk: {opened}")
@@ -1999,7 +2110,7 @@ fn failing_disk(dir: String, host: mut PluginHost, owners: mut StoreOwners, jour
         write_bytes("{root}/{how}", [])!
         let next: [u8; 16] = [u8.wrap(i + 1); 16]
         let pos = ChunkPos { x: 9, z: 0 }
-        let tag = parse_compound("\{Position:[I;9,0],DataVersion:{DATA_VERSION},Entities:[],step:{i}\}")!
+        let tag = disk_record(i)
         var nbt = List<u8>()
         tag.write_unnamed(mut nbt)
         if journaled {
@@ -2032,8 +2143,7 @@ fn failing_disk(dir: String, host: mut PluginHost, owners: mut StoreOwners, jour
     set_mode(faults, 0o500)!
     // Windows and an administrator still write there.
     if let err(_) = write_bytes("{faults}/probe", []) {
-        let tag = parse_compound("\{Position:[I;9,0],DataVersion:{DATA_VERSION},Entities:[],step:9\}")!
-        let saved = store.write([(ChunkPos { x: 9, z: 0 }, some(encode_tag(tag, Compression.Deflate)))], 1, mut lines)
+        let saved = store.write([(ChunkPos { x: 9, z: 0 }, some(encode_tag(disk_record(9), Compression.Deflate)))], 1, mut lines)
         check(saved.all_written(), "save before the files are lost: {saved.failed}")
         for i in 0..2usize { check(store.sync() != none, "time {i}: a flush counts though nobody knows what the disk has") }
         check(not source.snapshot(id)!.is_empty(), "the journal let go of a save nobody knows the disk has")
@@ -2105,6 +2215,7 @@ fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>, parity
     check(u64_le(read(handle_file)!, 0) != reopened, "wire replacement reused the faulted handle")
     check(store.close() == none and stores.drain_rest().is_empty(), "wire close")
     for journaled in [false, true] { failing_disk(dir, mut host, mut owners, journaled) }
+    waiting_disk(dir, settings, wasm)
     let refused = host.storage_factory("testmod:close-fails", 8, "{dir}/wire-close-fails")!
     let other = WorldId.mint()
     var bad = owners.open_pinned("{dir}/wire-close-case", other, id.dimension.copy(), refused, LiveJournal.new("world", other.to_string()))!
@@ -2458,6 +2569,7 @@ fn exercise(dir: String, wasm: bool, parity: String) {
     var settings = boot_settings(dir.copy())
     settings.features |= 1u64 << FEATURE_DYNAMIC_WORLDS
     pinned_wire(dir.copy(), settings, regs, parity, wasm)
+    if not wasm { flushed_through_a_hang(join(dir.copy(), "flush-hangs"), join(dir.copy(), "keeper/plugins")) }
     if variable("CALCITE_BOOT_STORAGE_ONLY") == some(String("1")) { return }
     pinned_world_replay(dir.copy(), settings, regs)
     let player = AbiHandle.make(HANDLE_PLAYER, 4, 1).raw
