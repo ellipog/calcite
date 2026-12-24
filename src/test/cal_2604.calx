@@ -14,6 +14,18 @@ module test.cal_2604
 // thread with a copy lets it go as the chunk goes, and lights its chunks ready to be lit about it
 // first, as it does its copies.
 //
+//
+// CAL-2657: a chunk's lit, held for its copies, was dropped as the chunk stopped being full, and
+// its thread, which had lit it, didn't say so again, so a pregeneration waited for it for good.
+//
+// CAL-2659: a chunk due to be lit that went was saved unlit where its thread took both in one step.
+// A chunk that goes stops being full first, so its thread lights it before it takes that.
+//
+// CAL-2656: a thread lit its copy of a chunk while a chunk about it that it has no copy of was
+// gone, which one thread doesn't.
+//
+// CAL-2655: a copy a thread lit of a chunk that went and came again was taken for the new one.
+//
 // Here CAL-2592's 3 by 3 saved lit is read again beside the glowstone, split 2, 3 and 4 ways, with
 // the thread of the 3 by 3's east middle held while the glowstone's chunk is lit on its own, in each
 // of those orders. The chunks the glowstone's light reached are marked unsaved as on one thread,
@@ -222,6 +234,11 @@ fn east() -> i64 {
     return key(WEST + 1, 0)
 }
 
+// The chunk east of the glowstone's, on its thread, copied to no thread.
+fn glow_east() -> i64 {
+    return key(GLOW + 1, 0)
+}
+
 // The chunk south of the east middle, on its thread, about the glowstone's chunk too.
 fn east_next() -> i64 {
     return key(WEST + 1, 1)
@@ -299,6 +316,10 @@ fn came_but(saved: Map<i64, Saved>, gone: i64?) -> List<LightAsk> {
 
 fn full(k: i64) -> LightAsk {
     return LightAsk.Full { k: k, full: true }
+}
+
+fn not_full(k: i64) -> LightAsk {
+    return LightAsk.Full { k: k, full: false }
 }
 
 fn went(k: i64) -> LightAsk {
@@ -503,9 +524,6 @@ fn reseed(router: mut LightRouter, saved: Map<i64, Saved>, fulls: List<i64>, sha
         match came_of(saved, k) {
             LightAsk.Came { k: ck, body, sky, block, lighted } => router.reseed_ghost(shard, ck, body, sky, block, lighted),
             _ => panic("{named(k)} didn't come"),
-        }
-        if fulls.contains(k) {
-            router.send_to_shard(shard, LightAsk.GhostFull { k: k, full: true })
         }
     }
     for k in owned {
@@ -889,6 +907,9 @@ fn went_before_full(saved: Map<i64, Saved>, shards: usize, gone: i64, lit: List<
     router.send(full(glow_key()))
     quiet(mut router, mut seen, what)
     check(not seen.lit.contains(glow_key()), "{what}: the glowstone's chunk was lit while {named(gone)} was gone, as it isn't on one thread")
+    for (s, k, _) in seen.copies {
+        check(k != glow_key(), "{what}: thread {s} lit its copy of the glowstone's chunk while {named(gone)} was gone")
+    }
     router.hold_for_test(b, true)
     router.send(came_of(saved, gone))
     held_unlit(mut router, mut seen, b, what)
@@ -949,10 +970,227 @@ fn lost_while_gone(saved: Map<i64, Saved>, shards: usize, gone: i64, at: i64) {
     went_all(mut router, what)
 }
 
+// The glowstone's chunk is made full, and stops being full before the east middle's thread, held,
+// lit its copy, with its own lit held for that; or, if `due`, before its own thread, held instead,
+// took it made full (CAL-2657, CAL-2659). Its thread lights it once and says so once, so its lit is
+// handed on all the same, after that thread lit its copy. If `again`, it's made full again after.
+fn stopped_full(saved: Map<i64, Saved>, shards: usize, due: bool, again: bool) {
+    let when = if due { "before its thread took it made full" } else { "as its lit is held" }
+    let then = if again { " and is made full again" } else { "" }
+    let what = "the glowstone's chunk that stops being full {when}{then}, split {shards} ways"
+    let one = one_thread([came_but(saved, none), [full(glow_key())], [not_full(glow_key())]])
+    var router = LightRouter.new(split_setup(none), shards, none)
+    let a = router.owner_of(glow_key())
+    let b = east_thread(router, what)
+    let held = if due { a } else { b }
+    var seen = Seen {}
+    for ask in came_but(saved, none) {
+        router.send(ask.copy())
+    }
+    quiet(mut router, mut seen, what)
+    router.hold_for_test(held, true)
+    router.send(full(glow_key()))
+    held_unlit(mut router, mut seen, held, what)
+    router.send(not_full(glow_key()))
+    if again {
+        router.send(full(glow_key()))
+    }
+    held_unlit(mut router, mut seen, held, what)
+    router.hold_for_test(held, false)
+    quiet(mut router, mut seen, what)
+    marked_first(seen, one.unsaved, [], b, 0, what)
+    same_marks(seen, one, what)
+    check(router.unlit_for_test() == glow_keys().len() - 1, "{what}: {router.unlit_for_test()} chunks waited on to be lit, want {glow_keys().len() - 1}")
+    went_all(mut router, what)
+}
+
+// The glowstone's chunk is made full and goes itself, in the level's next step, before its thread,
+// held, took it made full: it's lit first, and saved with its light, as on one thread. It stops
+// being full before it goes if `stops`, as the level has it (CAL-2659).
+fn went_due(saved: Map<i64, Saved>, shards: usize, stops: bool) {
+    let first = if stops { " after it stops being full" } else { "" }
+    let what = "the glowstone's chunk going{first} before its thread took it made full, split {shards} ways"
+    var goes = List<LightAsk>()
+    if stops {
+        goes.push(not_full(glow_key()))
+    }
+    goes.push(went_saved(glow_key()))
+    let one = one_thread([came_but(saved, none), [full(glow_key())], goes.copy()])
+    one_glowing(one.saves, "{what}, on one thread")
+    var router = LightRouter.new(split_setup(none), shards, none)
+    let a = router.owner_of(glow_key())
+    _ = east_thread(router, what)
+    var seen = Seen {}
+    for ask in came_but(saved, none) {
+        router.send(ask.copy())
+    }
+    quiet(mut router, mut seen, what)
+    router.hold_for_test(a, true)
+    router.send(full(glow_key()))
+    router.flush()
+    for ask in goes {
+        router.send(ask.copy())
+    }
+    quiet(mut router, mut seen, what)
+    router.hold_for_test(a, false)
+    quiet(mut router, mut seen, what)
+    same_marks(seen, one, what)
+    one_glowing(seen.saves, what)
+    check(seen.saves[0].sky == one.saves[0].sky and seen.saves[0].block == one.saves[0].block, "{what}: it was saved with light other than one thread's")
+    went_all(mut router, what)
+}
+
+// The glowstone's chunk is made full, goes, and comes again, not full, all before its thread, held,
+// took any of it. The lit of the chunk that went isn't handed on with the asks up to the new one
+// coming, as the level would take it for the new one's (CAL-2659).
+fn came_in_step(saved: Map<i64, Saved>, shards: usize) {
+    let what = "the glowstone's chunk going and coming again in one step, split {shards} ways"
+    var router = LightRouter.new(split_setup(none), shards, none)
+    let a = router.owner_of(glow_key())
+    var seen = Seen {}
+    for ask in came_but(saved, none) {
+        router.send(ask.copy())
+    }
+    quiet(mut router, mut seen, what)
+    router.hold_for_test(a, true)
+    router.send(full(glow_key()))
+    router.send(went(glow_key()))
+    router.send(came_of(saved, glow_key()))
+    router.hold_for_test(a, false)
+    quiet(mut router, mut seen, what)
+    check(not seen.lit.contains(glow_key()), "{what}: the lit of the one that went was handed on for the new one")
+    router.send(full(glow_key()))
+    quiet(mut router, mut seen, what)
+    check(seen.lit.contains(glow_key()), "{what}: the new one wasn't lit")
+    went_all(mut router, what)
+}
+
+// `came_again`, where the east middle's thread takes its copy made full, going and coming again in
+// one step, so what it says of the older copy covers the new one coming too: it's waited on still
+// to light the new one (CAL-2655).
+fn came_again_taken(saved: Map<i64, Saved>, shards: usize) {
+    let what = "the glowstone's chunk coming again in the step that lit its older copy, split {shards} ways"
+    var router = LightRouter.new(split_setup(none), shards, none)
+    let b = east_thread(router, what)
+    var seen = Seen {}
+    for ask in came_but(saved, none) {
+        router.send(ask.copy())
+    }
+    quiet(mut router, mut seen, what)
+    for s in 0..shards {
+        router.hold_for_test(s, s != b)
+    }
+    router.send(full(glow_key()))
+    router.send(went(glow_key()))
+    router.send(came_of(saved, glow_key()))
+    let sent = router.sent_of(b)
+    router.flush()
+    let old = router.wait_unnoted_for_test() else panic("light's threads stopped")
+    check(old.shard == b and old.done.covered == sent, "{what}: thread {b} didn't take its copy going and coming again in one step")
+    router.hold_for_test(b, true)
+    router.send(full(glow_key()))
+    record(mut seen, router.note_for_test(old))
+    let since = seen.steps
+    for s in 0..shards {
+        router.hold_for_test(s, s == b)
+    }
+    held_unlit(mut router, mut seen, b, what)
+    router.hold_for_test(b, false)
+    quiet(mut router, mut seen, what)
+    marked_first(seen, [east()], [], b, since, what)
+    went_all(mut router, what)
+}
+
+// The next of a fixed sequence that looks random, below `n`.
+fn next(state: mut u64, n: u64) -> usize {
+    state ^= state << 13u64
+    state ^= state >> 7u64
+    state ^= state << 17u64
+    return usize.wrap((state >> 16u64) % n)
+}
+
+// The chunks beside the glowstone come, are made full, stop being full and go, in an order that
+// looks random, with threads held and let go in between. Once each is there, and full if its 3 by
+// 3 is, each full one's handed on lit since it last came, and nothing's held or waited on. A lit
+// that's lost stops a pregeneration for good (CAL-2657).
+fn any_order(saved: Map<i64, Saved>, shards: usize, round: u64) {
+    let what = "order {round}, split {shards} ways"
+    var state = (round + 1u64) * 7919u64
+    let keys = glow_keys()
+    var router = LightRouter.new(split_setup(none), shards, none)
+    var seen = Seen {}
+    var here = Set<i64>()
+    var fulls = Set<i64>()
+    for _ in 0..600 {
+        let k = keys[next(mut state, u64(keys.len()))]
+        let op = next(mut state, 16)
+        if op == 0 {
+            router.flush()
+        } else if op == 1 {
+            router.hold_for_test(next(mut state, u64(shards)), next(mut state, 2) == 0)
+        } else if op == 2 {
+            quiet(mut router, mut seen, what)
+        } else if not here.contains(k) {
+            router.send(came_of(saved, k))
+            here.insert(k)
+        } else if not fulls.contains(k) {
+            if op < 12 {
+                router.send(full(k))
+                fulls.insert(k)
+            } else {
+                router.send(went(k))
+                here.remove(k)
+            }
+        } else if op < 8 {
+            router.send(not_full(k))
+            fulls.remove(k)
+            if op < 5 {
+                router.send(went(k))
+                here.remove(k)
+            }
+        }
+    }
+    var edge = 0usize
+    for k in keys {
+        if not here.contains(k) {
+            router.send(came_of(saved, k))
+        }
+        var around = true
+        for n in keys_about(k) {
+            if not keys.contains(n) {
+                around = false
+            }
+        }
+        // One on the edge isn't left full: a full one isn't initialized till its 3 by 3 is there,
+        // nor then is one beside it lit.
+        if not around {
+            edge += 1
+        }
+        if fulls.contains(k) != around {
+            router.send(if around { full(k) } else { not_full(k) })
+        }
+    }
+    for s in 0..shards {
+        router.hold_for_test(s, false)
+    }
+    quiet(mut router, mut seen, what)
+    check(router.unlit_for_test() == edge, "{what}: {router.unlit_for_test()} chunks weren't handed on lit, want the {edge} on the edge")
+    check(router.ghost_lit_pending_for_test() == 0, "{what}: {router.ghost_lit_pending_for_test()} lits held or waited on once all were lit")
+    went_all(mut router, what)
+}
+
 pub fn main() {
     let saved = made_at(WEST)
     for shards in 2usize..5usize {
+        stopped_full(saved, shards, false, false)
+        stopped_full(saved, shards, false, true)
+        stopped_full(saved, shards, true, false)
+        stopped_full(saved, shards, true, true)
+        went_due(saved, shards, false)
+        went_due(saved, shards, true)
+        came_in_step(saved, shards)
         went_before_full(saved, shards, east_next(), [])
+        went_before_full(saved, shards, glow_east(), [])
         if shards == 4 {
             went_before_full(saved, shards, corner(), [east(), key(WEST, 0)])
         }
@@ -974,10 +1212,14 @@ pub fn main() {
         neighbour_went(saved, shards, glow_next(), false, true)
         came_as_went(saved, shards)
         came_again(saved, shards)
+        came_again_taken(saved, shards)
         lost_before_lit(saved, shards)
         lost_while_held(saved, shards)
         lost_after_went(saved, shards, east_next())
         lost_after_went(saved, shards, glow_next())
+        for round in 0u64..40u64 {
+            any_order(saved, shards, round)
+        }
         println("ok split {shards} ways")
     }
     println("ok")

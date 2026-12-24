@@ -186,6 +186,10 @@ pub enum LightAsk {
     /// Whether a halo ghost chunk at `k` is full in its owning shard (so it contributes light to
     /// adjacent owned full chunks without being scheduled as its own task).
     GhostFull { k: i64, full: bool }
+    /// The halo ghost chunk at `k` is full in its owning shard, but a chunk of its 3 by 3 is gone,
+    /// maybe one this shard has no copy of: it's initialized as a full one, and not lit here till
+    /// `GhostFull`, as its own shard doesn't light it either (CAL-2656).
+    GhostWaits(i64)
     /// The chunk at `k` went, as its holder unloaded, with its light; `save` if the light it had
     /// is wanted, to save it with.
     Went { k: i64, save: bool }
@@ -556,6 +560,9 @@ pub struct LightService {
     filled: OpenHashSet<i64> = OpenHashSet<i64>()
     ghosts: OpenHashSet<i64> = OpenHashSet<i64>()
     ghost_full: OpenHashSet<i64> = OpenHashSet<i64>()
+    // The full copies whose 3 by 3 has all come, on this shard or not, so they can be lit
+    // (CAL-2656).
+    ghost_ready: OpenHashSet<i64> = OpenHashSet<i64>()
     ghosts_to_light: OpenHashSet<i64> = OpenHashSet<i64>()
     // The holders that are full, the initialized count in each chunk's 3x3 (including itself),
     // and the chunks ready to light (`full` and all 9 initialized and unlit) in arrival order.
@@ -637,9 +644,9 @@ impl LightService {
         return false
     }
 
-    // Whether a chunk about `k`, but it, that this thread lights is full and unlit, and ready to
-    // light or has a chunk about it that came and isn't initialized yet, which may make it ready
-    // (CAL-2646).
+    // Whether a chunk about `k` that this thread lights is full and unlit, and ready to light or
+    // has a chunk about it that came and isn't initialized yet, which may make it ready
+    // (CAL-2646), or `k` itself is due to be lit (CAL-2659).
     fn has_due_near(self, k: i64) -> bool {
         if self.full.is_empty() {
             return false
@@ -653,17 +660,45 @@ impl LightService {
                 }
             }
         }
-        return false
+        return self.is_due(k)
     }
 
-    // Lights the chunks about `k`, but it, ready to be, in one run (CAL-2646).
+    // Whether the chunk at `k`, which this thread lights, is full and unlit, and ready to light or
+    // will be once those about it that came are initialized (CAL-2659).
+    fn is_due(self, k: i64) -> bool {
+        if not self.full.contains(k) or self.lit.contains(k) {
+            return false
+        }
+        return self.to_light.contains(k) or (self.has_arrived_near(k) and self.around_came(k))
+    }
+
+    // Whether the copy at `k` is due as `is_due` has a chunk of this thread's.
+    fn is_ghost_due(self, k: i64) -> bool {
+        if not self.ghosts.contains(k) or not self.ghost_ready.contains(k) or self.lit.contains(k) {
+            return false
+        }
+        let pos = unpacked(k)
+        return self.ghosts_to_light.contains(k) or (self.has_arrived_near(k) and self.around_ghost_came(pos.x, pos.z))
+    }
+
+    // Lights the copy at `k`, if it's due to be, before it's told to be lit no more, as `Full` has
+    // a chunk of this thread's own: its own thread lit it, or lights it, in the step before.
+    fn light_due_ghost(mut self, k: i64, done: mut LightDone) {
+        if self.is_ghost_due(k) {
+            self.forget_moved()
+            _ = self.initialize(mut done)
+            self.flush_ghosts(mut done)
+        }
+    }
+
+    // Lights the chunks of the 3 by 3 about `k` ready to be, in one run (CAL-2646, CAL-2659).
     fn light_due_near(mut self, k: i64, done: mut LightDone) {
         let pos = unpacked(k)
         var now = List<i64>()
         for dx in -1..2 {
             for dz in -1..2 {
                 let n = ChunkPos { x: pos.x + dx, z: pos.z + dz }.pack()
-                if n != k and self.to_light.contains(n) {
+                if self.to_light.contains(n) {
                     now.push(n)
                 }
             }
@@ -678,8 +713,8 @@ impl LightService {
         self.light_now(now, List<i64>(), mut done)
     }
 
-    // Whether a copy about `k`, full and not yet lit or ready to be, has a chunk about it that
-    // came and isn't initialized yet, which may make it ready (CAL-2604).
+    // Whether a copy about `k`, told to be lit and not yet lit or ready to be, has a chunk about it
+    // that came and isn't initialized yet, which may make it ready (CAL-2604).
     fn has_ghost_waiting_near(self, k: i64) -> bool {
         if self.arrived.is_empty() or self.ghosts.is_empty() or self.ghost_full.is_empty() {
             return false
@@ -688,7 +723,7 @@ impl LightService {
         for dx in -1..2 {
             for dz in -1..2 {
                 let g = ChunkPos { x: pos.x + dx, z: pos.z + dz }.pack()
-                if self.ghosts.contains(g) and self.ghost_full.contains(g) and not self.lit.contains(g) and not self.ghosts_to_light.contains(g) and self.has_arrived_near(g) {
+                if self.ghosts.contains(g) and self.ghost_ready.contains(g) and not self.lit.contains(g) and not self.ghosts_to_light.contains(g) and self.has_arrived_near(g) {
                     return true
                 }
             }
@@ -937,6 +972,7 @@ impl LightService {
             LightAsk.GhostFull { k, full } => {
                 if full {
                     self.ghost_full.insert(k)
+                    self.ghost_ready.insert(k)
                     if self.shards > 1 and self.ghosts.contains(k) {
                         if self.lit.contains(k) {
                             done.ghost_lit.push(k)
@@ -949,9 +985,17 @@ impl LightService {
                         }
                     }
                 } else {
+                    self.light_due_ghost(k, mut done)
                     self.ghost_full.remove(k)
+                    self.ghost_ready.remove(k)
                     self.ghosts_to_light.remove(k)
                 }
+            },
+            LightAsk.GhostWaits(k) => {
+                self.light_due_ghost(k, mut done)
+                self.ghost_full.insert(k)
+                self.ghost_ready.remove(k)
+                self.ghosts_to_light.remove(k)
             },
             LightAsk.Went { k, save } => {
                 if self.shards > 1 {
@@ -965,9 +1009,9 @@ impl LightService {
                     // before it goes, while its 3 by 3 is all here, as one thread lights it in the
                     // step it's made full, before it takes the chunk going (CAL-2646). One thread
                     // that takes both in one step lights neither, but this thread can't tell the
-                    // level's steps apart in its own. Not the chunk going: the router stopped
-                    // waiting on its copies as it went, so its lit couldn't wait for the chunks
-                    // they mark.
+                    // level's steps apart in its own. So is the chunk going, to be saved with its
+                    // light (CAL-2659). Its lit waits for no copy, as the level takes none of a
+                    // chunk that's gone; each thread with one lights it before it goes there.
                     if due {
                         self.light_due_near(k, mut done)
                     }
@@ -982,6 +1026,9 @@ impl LightService {
                     self.save(k, mut done)
                 }
                 self.went(k)
+                if self.shards > 1 {
+                    forget_told(k, mut done)
+                }
                 self.added(mut done)
             },
             LightAsk.Save(k) => self.save(k, mut done),
@@ -1007,6 +1054,14 @@ impl LightService {
                         self.to_light.insert(k)
                     }
                 } else {
+                    // One due to be lit is lit first, as one thread lights it in the step it's
+                    // made full, before it takes this: a chunk that goes stops being full first
+                    // (CAL-2659).
+                    if self.shards > 1 and self.is_due(k) {
+                        self.forget_moved()
+                        _ = self.initialize(mut done)
+                        self.light_due_near(k, mut done)
+                    }
                     self.full.remove(k)
                     self.to_light.remove(k)
                 }
@@ -1161,6 +1216,7 @@ impl LightService {
         } else {
             self.ghosts.remove(k)
             self.ghost_full.remove(k)
+            self.ghost_ready.remove(k)
             self.ghosts_to_light.remove(k)
         }
         self.light.set_here(pos.x, pos.z, not ghost)
@@ -1301,6 +1357,7 @@ impl LightService {
         self.filled.remove(k)
         self.ghosts.remove(k)
         self.ghost_full.remove(k)
+        self.ghost_ready.remove(k)
         self.ghosts_to_light.remove(k)
         self.watched.remove(k)
         self.sending.remove(k)
@@ -1471,7 +1528,7 @@ impl LightService {
                         self.init_neighbors.insert(n, c)
                         if c == 9u8 and self.full.contains(n) and not self.lit.contains(n) {
                             self.to_light.insert(n)
-                        } else if self.shards > 1 and self.ghosts.contains(n) and self.ghost_full.contains(n) and not self.lit.contains(n) {
+                        } else if self.shards > 1 and self.ghosts.contains(n) and self.ghost_ready.contains(n) and not self.lit.contains(n) {
                             if c == expected_ghost_neighbors(x, z, self.shard, self.shards) {
                                 self.ghosts_to_light.insert(n)
                             }
@@ -2339,23 +2396,19 @@ impl LightRouter {
         }
     }
 
-    // The shards of `cand` with a copy of the full chunk at `g` that have, or are sent, each
-    // chunk of its 3 by 3 they take are waited on to light their copies before its lit goes to
-    // the level, if it hasn't yet, as `send`'s `Full` has them; each told it's full again if
-    // `tell`, so one that lit its copy already says so (CAL-2604).
+    // The shards of `cand` with a copy of the full chunk at `g`, once each chunk of its 3 by 3
+    // has come, are waited on to light their copies before its lit goes to the level, if it
+    // hasn't yet, as `send`'s `Full` has them; each told it's full again if `tell`, so one that
+    // lit its copy already says so (CAL-2604).
     fn expect_ghost(mut self, g: i64, cand: u64, tell: bool) {
-        if cand == 0u64 or not self.full_chunks.contains(g) or not self.owner_active_unlit.contains(g) {
-            return
-        }
-        let ready = self.expected_ghost_present_mask(g, cand)
-        if ready == 0u64 {
+        if cand == 0u64 or not self.full_chunks.contains(g) or not self.owner_active_unlit.contains(g) or not self.around_came(g) {
             return
         }
         let mask = self.pending_ghost_lit.get(g) ?? 0u64
         var add = 0u64
         for s in 0..self.shards {
             let bit = 1u64 << u64(s)
-            if (ready & bit) == 0u64 or ((mask & bit) != 0u64 and not self.ghost_waits[s].contains(g)) {
+            if (cand & bit) == 0u64 or ((mask & bit) != 0u64 and not self.ghost_waits[s].contains(g)) {
                 continue
             }
             add |= bit
@@ -2366,9 +2419,10 @@ impl LightRouter {
         self.arm_ghost(g, add)
     }
 
-    // A chunk at `k` came, sent to the shards of `recv`: `expect_ghost` for each full chunk of
-    // the 3 by 3 about it with a copy on those shards, which may have each of its 3 by 3 now.
-    fn expect_ghosts_near(mut self, k: i64, recv: u64) {
+    // A chunk at `k` came: `expect_ghost` for each full chunk of the 3 by 3 about it with copies,
+    // whose 3 by 3 may all have come now, on every shard with one, whether or not it takes `k`
+    // (CAL-2656).
+    fn expect_ghosts_near(mut self, k: i64) {
         if self.full_chunks.is_empty() {
             return
         }
@@ -2380,46 +2434,34 @@ impl LightRouter {
                 }
                 let g = ChunkPos { x: pos.x + dx, z: pos.z + dz }.pack()
                 if self.full_chunks.contains(g) {
-                    let gmask = self.ghost_shards.get(g) ?? 0u64
-                    if (gmask & recv) != 0u64 {
-                        self.expect_ghost(g, gmask & recv, true)
-                    }
+                    let copies = self.ghost_shards.get(g) ?? 0u64
+                    self.expect_ghost(g, copies, true)
                 }
             }
         }
     }
 
-    fn expected_ghost_present_mask(self, k: i64, halo_mask: u64) -> u64 {
+    // Whether each chunk of the 3 by 3 about the one at `k`, but it, has come, on any shard.
+    fn around_came(self, k: i64) -> bool {
         let pos = unpacked(k)
-        var ready_mask: u64 = 0u64
-        for s in 0..self.shards {
-            let bit = 1u64 << u64(s)
-            if (halo_mask & bit) == 0u64 {
-                continue
-            }
-            var all_present = true
-            for dx in -1..2 {
-                for dz in -1..2 {
-                    let nx = pos.x + dx
-                    let nz = pos.z + dz
-                    let o = light_shard_of(nx, nz, self.shards)
-                    if o == s or (light_halo_shards(nx, nz, self.shards, o) & bit) != 0u64 {
-                        let nk = ChunkPos { x: nx, z: nz }.pack()
-                        if nk != k and not self.came_at.contains(nk) {
-                            all_present = false
-                            break
-                        }
-                    }
+        for dx in -1..2 {
+            for dz in -1..2 {
+                let n = ChunkPos { x: pos.x + dx, z: pos.z + dz }.pack()
+                if n != k and not self.came_at.contains(n) {
+                    return false
                 }
-                if not all_present {
-                    break
-                }
-            }
-            if all_present {
-                ready_mask |= bit
             }
         }
-        return ready_mask
+        return true
+    }
+
+    // What a shard with a copy of the full chunk at `k` is told: to light it, if its own shard
+    // does or has, or to wait while a chunk about it is gone (CAL-2656).
+    fn full_ghost(self, k: i64) -> LightAsk {
+        if self.around_came(k) or not self.owner_active_unlit.contains(k) {
+            return LightAsk.GhostFull { k: k, full: true }
+        }
+        return LightAsk.GhostWaits(k)
     }
 
     fn release_pending_ghost_for_unloaded(mut self, k: i64) {
@@ -2463,24 +2505,24 @@ impl LightRouter {
                         let block_copy: List<List<u8>?> = if block.is_empty() { [] } else { block.copy() }
                         self.push_ask(s, LightAsk.GhostCame { k: k, body: copy_light_body(body), sky: sky_copy, block: block_copy, lighted: lighted })
                         if self.full_chunks.contains(k) {
-                            self.push_ask(s, LightAsk.GhostFull { k: k, full: true })
+                            let told = self.full_ghost(k)
+                            self.push_ask(s, told)
                         }
                         mask |= bit
                     }
                     self.ghost_shards.insert(k, mask)
                     if self.full_chunks.contains(k) and mask != 0u64 {
-                        let pmask = self.expected_ghost_present_mask(k, mask)
                         self.drop_pending(k)
-                        self.arm_ghost(k, pmask)
+                        if self.around_came(k) {
+                            self.arm_ghost(k, mask)
+                        }
                     }
                 }
                 self.push_ask(owner, LightAsk.Came { k: k, body: body, sky: sky, block: block, lighted: lighted })
                 self.came_at.insert(k, self.shard_sent[owner])
-                // A full chunk beside it, whose copy on a shard it's sent to waited on it, is lit
-                // there now, before its lit's taken (CAL-2604).
-                if halo != 0u64 {
-                    self.expect_ghosts_near(k, (1u64 << u64(owner)) | halo)
-                }
+                // A full chunk beside it, whose copies waited on it, is lit on their shards now,
+                // before its lit's taken (CAL-2604).
+                self.expect_ghosts_near(k)
             },
             LightAsk.GhostCame { k, body, sky, block, lighted } => {
                 let owner = self.owner_of(k)
@@ -2489,6 +2531,10 @@ impl LightRouter {
             LightAsk.GhostFull { k, full } => {
                 let owner = self.owner_of(k)
                 self.push_ask(owner, LightAsk.GhostFull { k: k, full: full })
+            },
+            LightAsk.GhostWaits(k) => {
+                let owner = self.owner_of(k)
+                self.push_ask(owner, LightAsk.GhostWaits(k))
             },
             LightAsk.Went { k, save } => {
                 let owner = self.owner_of(k)
@@ -2523,23 +2569,32 @@ impl LightRouter {
                     self.full_chunks.insert(k)
                 } else {
                     self.full_chunks.remove(k)
-                    self.drop_pending(k)
-                    _ = self.held_lit.remove(k)
                 }
                 let owner = self.owner_of(k)
                 self.push_ask(owner, LightAsk.Full { k: k, full: full })
                 if let mask = self.ghost_shards.get(k) {
                     if mask != 0u64 and (full or self.owner_active_unlit.contains(k)) {
-                        // Told full again, a shard still waited on as a chunk about its copy
-                        // went is waited on still (CAL-2604).
-                        if full {
-                            let pmask = self.expected_ghost_present_mask(k, mask)
-                            self.arm_ghost(k, pmask)
-                        }
+                        let ready = full and self.around_came(k)
+                        let waited = self.pending_ghost_lit.get(k) ?? 0u64
                         for s in 0..self.shards {
-                            if (mask & (1u64 << u64(s))) != 0u64 {
-                                self.push_ask(s, LightAsk.GhostFull { k: k, full: full })
+                            let bit = 1u64 << u64(s)
+                            if (mask & bit) == 0u64 {
+                                continue
                             }
+                            let told = if full { self.full_ghost(k) } else { LightAsk.GhostFull { k: k, full: false } }
+                            self.push_ask(s, told)
+                            // Its own thread has lit it, or lights it first if it's due, and
+                            // doesn't say so again, so a lit held for it goes to the level all the
+                            // same, once each shard waited on has taken this, and so lit its copy
+                            // (CAL-2657).
+                            if not ready and (waited & bit) != 0u64 {
+                                self.await_taken(k, s)
+                            }
+                        }
+                        // Waited on from after it's told, so an older copy it lit before it took
+                        // this isn't taken for this one (CAL-2655).
+                        if ready {
+                            self.arm_ghost(k, mask)
                         }
                     }
                 }
@@ -2647,7 +2702,8 @@ impl LightRouter {
     pub fn reseed_ghost(mut self, shard: usize, k: i64, body: own LightBody, sky: own List<List<u8>?>, block: own List<List<u8>?>, lighted: bool) {
         self.push_ask(shard, LightAsk.GhostCame { k: k, body: body, sky: sky, block: block, lighted: lighted })
         if self.full_chunks.contains(k) {
-            self.push_ask(shard, LightAsk.GhostFull { k: k, full: true })
+            let told = self.full_ghost(k)
+            self.push_ask(shard, told)
         }
         let prev = self.ghost_shards.get(k) ?? 0u64
         self.ghost_shards.insert(k, prev | (1u64 << u64(shard)))
@@ -2936,6 +2992,30 @@ impl LightRouter {
             done.lit = keep_lit
         }
     }
+}
+
+// Drops from `done` what this step had of the chunk at `k` that goes: were it to come again in the
+// same step, the level would take it as of the new one, which isn't lit yet (CAL-2659).
+fn forget_told(k: i64, done: mut LightDone) {
+    if done.lit.contains(k) {
+        done.lit = without(done.lit, k)
+    }
+    if done.ghost_lit.contains(k) {
+        done.ghost_lit = without(done.ghost_lit, k)
+    }
+    if done.initialized.contains(k) {
+        done.initialized = without(done.initialized, k)
+    }
+}
+
+fn without(keys: List<i64>, k: i64) -> List<i64> {
+    var out = List<i64>()
+    for n in keys {
+        if n != k {
+            out.push(n)
+        }
+    }
+    return out
 }
 
 // The chunk a packed position is.
