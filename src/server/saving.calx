@@ -3,8 +3,8 @@
 /// The tick thread makes what's to be saved where vanilla saves it, a player's data, the
 /// world's `level.dat` or a file of its saved data, and hands it to the saver, which writes each crash-safely (D188), in the
 /// order it was handed over, then hands back what it logged, waking the server's poll. A tick
-/// waits for the disk only when a player joins while a save is still being written, so their
-/// data is read once it's on the disk.
+/// doesn't wait for the disk: a player who's back before what they left with is written is given it
+/// from memory (D2664).
 ///
 /// With the rescue journal on (CAL-1039, `storage.rescue`), the saver writes it too: the tick
 /// thread hands it a snapshot every second, and every save goes into the journal before its
@@ -62,8 +62,8 @@ import world.stats.{PlayerStats}
 /// Something to save.
 pub enum Save {
     /// A player's data, `players/data/<uuid>.dat`: their UUID, their name as the lines name them,
-    /// and the compound.
-    Player(Uuid, String, Tag)
+    /// and the compound, which the server keeps too where they left with it (CAL-2894).
+    Player(Uuid, String, Shared<Tag>)
     /// A player's snapshot serialized to NBT on the saver worker thread.
     PlayerSnap(Uuid, String, Box<PlayerSaveSnap>)
     /// A player's statistics snapshot serialized to JSON on the saver worker thread.
@@ -79,7 +79,7 @@ pub enum Save {
     DimensionData(Identifier, Identifier, Tag)
     /// A player's progress file, of the owner UUID and folder given, at the path given, such as
     /// `players/advancements/<uuid>.json` or legacy `<name>.json`: its members (CAL-164).
-    Progress(Uuid, ProgressFiles, String, List<Member>)
+    Progress(Uuid, ProgressFiles, String, Shared<List<Member>>)
     /// server.properties, as a setting a command changed writes it back, `settings.update`
     /// (CAL-356).
     Properties(Properties)
@@ -144,9 +144,6 @@ enum Ask {
     // What the disk refused tried again, with whether the journal has it all after. Not counted among
     // the saves handed over.
     CatchUp(Sender<bool>)
-    // What's to go in the file of the key given, or nothing where it's written. Not counted among the
-    // saves handed over.
-    Waiting(String, Sender<List<u8>>)
     // After flushing what came before, forwards `FlushUpTo(limit, to)` to each chunk gate if the
     // journal synced without failure (or replies `false` if failed), for frozen-tick autosave
     // probes where `world.game_time` cannot advance to `at + 1` (CAL-1761, CAL-1945). Not counted
@@ -192,12 +189,12 @@ pub struct Kept {
 }
 
 // What the saver sends back: what it logged, whether for one of the saves handed over, whether the
-// journal lacks something it was handed, and whether a file waits to be written.
+// journal lacks something it was handed, and what came of the players' files that wait, `Owed.news`.
 struct Told {
     of_save: bool
     lines: List<Entry>
     behind: bool
-    files_wait: bool
+    files: List<(String, List<u8>?)>
 }
 
 // How long a flush of everything asks a provider to take what it refused, and how long what only
@@ -267,6 +264,9 @@ struct Owed {
     // The newest save of each file that isn't written, by the file's key: as the journal lacks it, or
     // as the file couldn't be written.
     files: Map<String, Unwritten> = Map<String, Unwritten>()
+    // The players' files among them that began to wait since the server was last told, each by its key
+    // with what's to go in it, or none for one that waits no more (CAL-2894).
+    news: List<(String, List<u8>?)> = List<(String, List<u8>?)>()
     // Whether the log has said that a file couldn't be written, and that chunks are left out.
     told_file: bool = false
     told_no_room: bool = false
@@ -284,6 +284,26 @@ impl Owed {
     // may never be written, as where it's mounted read-only.
     fn files_wait(self) -> bool {
         return self.files.len() > if self.files.contains(PROPERTIES) { 1 } else { 0 }
+    }
+
+    // The file `key` waits for what `unwritten` has.
+    fn put(mut self, key: String, unwritten: own Unwritten) {
+        if save_player_id(unwritten.save) != none { self.news.push((key.copy(), some(unwritten.bytes.copy()))) }
+        self.files.insert(key.copy(), unwritten)
+    }
+
+    // The file `key` waits no more, if it did.
+    fn let_go(mut self, key: String) {
+        let was = self.files.remove(key) else return
+        if save_player_id(was.save) != none { self.news.push((key.copy(), none)) }
+    }
+
+    // Nothing waits any more, whether it's written or not.
+    fn forget(mut self) {
+        var keys = List<String>()
+        for (key, _) in self.files { keys.push(key.copy()) }
+        for key in keys { self.let_go(key) }
+        self = Owed { most: self.most, news: self.news.copy() }
     }
 
     // How long till it's to be tried again, none where nothing waits.
@@ -386,14 +406,14 @@ fn reason_in(lines: List<Entry>) -> String {
 fn name_of(save: Save) -> Save {
     let empty = Tag.Compound(JavaHashMap<String, Tag>())
     return match save {
-        Save.Player(id, name, _) => Save.Player(id, name.copy(), empty),
-        Save.PlayerSnap(id, name, _) => Save.Player(id, name.copy(), empty),
-        Save.StatsSnap(id, files, file, _) => Save.Progress(id, files.copy(), file.copy(), []),
-        Save.AdvancementsSnap(id, files, file, _, _) => Save.Progress(id, files.copy(), file.copy(), []),
+        Save.Player(id, name, _) => Save.Player(id, name.copy(), Shared(empty)),
+        Save.PlayerSnap(id, name, _) => Save.Player(id, name.copy(), Shared(empty)),
+        Save.StatsSnap(id, files, file, _) => Save.Progress(id, files.copy(), file.copy(), Shared(List<Member>())),
+        Save.AdvancementsSnap(id, files, file, _, _) => Save.Progress(id, files.copy(), file.copy(), Shared(List<Member>())),
         Save.Level(_) => Save.Level(empty),
         Save.Data(id, _) => Save.Data(id.copy(), empty),
         Save.DimensionData(dim, id, _) => Save.DimensionData(dim.copy(), id.copy(), empty),
-        Save.Progress(id, files, file, _) => Save.Progress(id, files.copy(), file.copy(), []),
+        Save.Progress(id, files, file, _) => Save.Progress(id, files.copy(), file.copy(), Shared(List<Member>())),
         Save.Plugin(key, _, receipt) => Save.Plugin(key.copy(), [], receipt.copy()),
         // server.properties whole, as it says where its file is. The rest has no file.
         other => other.copy(),
@@ -578,7 +598,7 @@ impl Saver {
     // What it logged by itself, with nothing handed over to send it with.
     fn tell_notes(mut self) {
         let lines = self.take_notes()
-        if not lines.is_empty() { self.tell(false, lines) }
+        if not lines.is_empty() or not self.owed.news.is_empty() { self.tell(false, lines) }
     }
 
     // What it logged since the last reply, and the journal.
@@ -593,7 +613,9 @@ impl Saver {
     }
 
     fn tell(mut self, of_save: bool, lines: own List<Entry>) {
-        self.done.send(Told { of_save: of_save, lines: lines, behind: self.behind(), files_wait: self.owed.files_wait() })
+        let news = self.owed.news.copy()
+        self.owed.news.clear()
+        self.done.send(Told { of_save: of_save, lines: lines, behind: self.behind(), files: news })
         self.waker.wake()
     }
 
@@ -866,18 +888,6 @@ impl Saver {
                     var reply = to
                     reply.send(not self.behind())
                 },
-                Ask.Waiting(key, to) => {
-                    _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
-                    self.land()
-                    entries = []
-                    held = Deque<(Ask, bool, usize?)>()
-                    tick = 0
-                    first_tick = 0
-                    entity_seq = 0
-                    first_entity_seq = 0
-                    var reply = to
-                    reply.send(if let waits = self.owed.files.find(key) { waits.bytes.copy() } else { [] })
-                },
                 Ask.FlushGates(limit, senders) => {
                     let flushed_ok = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held, now: true)
                     self.land()
@@ -1103,7 +1113,7 @@ impl Saver {
                     // before it, beside the one a hot restart's new process writes (CAL-1054).
                     self.journal = none
                     // Nor is what's left tried again, behind what the next process writes.
-                    self.owed = Owed { most: self.owed.most }
+                    self.owed.forget()
                     self.passed = []
                     if not self.ended {
                         self.tell_gates(u64.wrap(-1i64))
@@ -1273,7 +1283,7 @@ impl Saver {
                     if key == LEVEL { bytes = newest.copy() ?? bytes }
                     if owes {
                         let said = self.owed.said(key)
-                        self.owed.files.insert(key, Unwritten { save: name_of(save), bytes: bytes, told: said })
+                        self.owed.put(key, Unwritten { save: name_of(save), bytes: bytes, told: said })
                     } else if not over {
                         name = some((key, name_of(save)))
                         saves.push_last((journaled.len(), save, some(bytes), anew))
@@ -1318,7 +1328,7 @@ impl Saver {
         self.take_files(names, mut logged, mut refused)
         for i in 0..retried.len() {
             if refused[journaled.len() + i] == none {
-                _ = self.owed.files.remove(retried[i])
+                self.owed.let_go(retried[i])
                 continue
             }
             let said = self.owed.said(retried[i])
@@ -1384,12 +1394,12 @@ impl Saver {
         for i in 0..names.len() {
             let (key, save) = names[i] else continue
             let bytes = refused[i].take() else {
-                _ = self.owed.files.remove(key)
+                self.owed.let_go(key)
                 continue
             }
             let said = self.owed.said(key)
             logged[i] = some(self.file_refused(key, said, logged[i].take() ?? List<Entry>()))
-            self.owed.files.insert(key.copy(), Unwritten { save: save.copy(), bytes: bytes, told: true })
+            self.owed.put(key, Unwritten { save: save.copy(), bytes: bytes, told: true })
         }
     }
 
@@ -1437,7 +1447,7 @@ impl Saver {
         if saves.is_empty() { return }
         write_all(self.players, self.world, self.locale, saves, mut logged, mut refused)
         for i in 0..keys.len() {
-            if refused[i] == none { _ = self.owed.files.remove(keys[i]) }
+            if refused[i] == none { self.owed.let_go(keys[i]) }
             lines.extend(logged[i].take() ?? List<Entry>())
         }
     }
@@ -1981,11 +1991,6 @@ fn grouped(group: mut Deque<Ask>, ask: own Ask, held: mut bool) -> bool {
             held = false
             return true
         },
-        Ask.Waiting(key, to) => {
-            group.push_last(Ask.Waiting(key, to))
-            held = false
-            return true
-        },
         Ask.Clean(keep) => {
             group.push_last(Ask.Clean(keep))
             held = false
@@ -2009,11 +2014,11 @@ pub const WRITERS: usize = 8
 // What goes in the file of `save`, or none for one with no file, or that isn't the world's.
 fn contents_of(save: Save) -> List<u8>? {
     return match save {
-        Save.Player(_, _, data) => some(gzipped(data)),
+        Save.Player(_, _, data) => some(gzipped(data.value)),
         Save.PlayerSnap(_, _, snap) => some(gzipped(build_player_tag(snap.value))),
         Save.StatsSnap(_, files, _, stats) => some(files.text(stats.value.to_json()).to_bytes()),
         Save.AdvancementsSnap(_, files, _, adv, tree) => some(files.text(adv.value.to_json(tree.value, TimeOffsets.Local)).to_bytes()),
-        Save.Progress(_, files, _, members) => some(files.text(members.copy()).to_bytes()),
+        Save.Progress(_, files, _, members) => some(files.text(members.value.copy()).to_bytes()),
         Save.Level(data) => {
             var root = JavaHashMap<String, Tag>()
             root.insert(String("Data"), data.copy())
@@ -2114,8 +2119,8 @@ fn file_key(save: Save) -> String {
 
 fn player_key(id: Uuid) -> String { return "player {id.to_string()}" }
 
-// Of the statistics or advancements in the file at `path`.
-fn progress_key(path: String) -> String { return "progress {path}" }
+// Of the statistics or advancements in the file at `path`, however its folders are parted.
+fn progress_key(path: String) -> String { return "progress {path.replace("\\", "/")}" }
 
 // Writes `saves`, each by its place among what was handed over, and with whether its file's last
 // write failed, putting what each logged in `logged` at that place, and in `refused` what was to go in
@@ -2278,37 +2283,27 @@ fn save_player_id(save: Save) -> Uuid? {
     }
 }
 
-fn save_legacy_progress_path(save: Save) -> String? {
-    return match save {
-        Save.Progress(id, _, path, _) => {
-            let norm = path.replace("\\", "/")
-            let file = "{id.to_string()}.json"
-            if norm == file or norm.ends_with("/{file}") {
-                none
-            } else {
-                some(norm)
-            }
-        },
-        Save.StatsSnap(id, _, path, _) => {
-            let norm = path.replace("\\", "/")
-            let file = "{id.to_string()}.json"
-            if norm == file or norm.ends_with("/{file}") {
-                none
-            } else {
-                some(norm)
-            }
-        },
-        Save.AdvancementsSnap(id, _, path, _, _) => {
-            let norm = path.replace("\\", "/")
-            let file = "{id.to_string()}.json"
-            if norm == file or norm.ends_with("/{file}") {
-                none
-            } else {
-                some(norm)
-            }
-        },
-        _ => none,
+// Whether `save` goes in a file named by its player's UUID, `id`, and not one of statistics that's
+// still under their name, which is moved as they join, `ProgressFiles.locate`.
+fn by_uuid(save: Save, id: Uuid) -> bool {
+    let path = match save {
+        Save.Progress(_, _, path, _) => path.copy(),
+        Save.StatsSnap(_, _, path, _) => path.copy(),
+        Save.AdvancementsSnap(_, _, path, _, _) => path.copy(),
+        _ => return true,
     }
+    let file = "{id.to_string()}.json"
+    let norm = path.replace("\\", "/")
+    return norm == file or norm.ends_with("/{file}")
+}
+
+// The last save handed over of a player's file: its number, whose it is, and, where they left with it,
+// the save itself, so that one who's back before it's written is read from here and the tick waits for
+// neither the disk nor a storage provider that the saver is in a call to (CAL-2894).
+struct Handed {
+    seq: u64
+    id: Uuid
+    save: Save? = none
 }
 
 /// The saver, and the queues to and from it.
@@ -2318,10 +2313,8 @@ pub struct Saving {
     // What the journal is done with, `Saver.taken`, and how many of what was handed over that is.
     taken: Receiver<u64>
     journaled: u64 = 0
-    // Whether the journal lacked something it was handed, and whether a file waited to be written, as
-    // the saver last said.
+    // Whether the journal lacked something it was handed, as the saver last said.
     late: bool = false
-    files_wait: bool = false
     journal_durable: Receiver<u64>
     // What came back while the tick thread waited, not taken yet, and how many of those are what a
     // save logged; and how many saves were handed over whose lines haven't been taken.
@@ -2331,8 +2324,11 @@ pub struct Saving {
     issued: u64 = 0
     completed: u64 = 0
     last_pruned_completed: u64 = 0
-    player_seq: Map<Uuid, u64> = Map<Uuid, u64>()
-    legacy_progress_seq: Map<String, u64> = Map<String, u64>()
+    // Of the players' files, by their keys, `file_key`: what was last handed over of each, till it's done;
+    // and what's to go in those that the disk refused, or the journal that comes first, as the saver last
+    // said.
+    files: Map<String, Handed> = Map<String, Handed>()
+    refused: Map<String, List<u8>> = Map<String, List<u8>>()
     /// The world's folder, whose disk's room `warnOnLowDiskSpace` reads (CAL-505).
     pub world: String = String()
     /// The tick the saves handed over now are of, for the journal's batches.
@@ -2410,19 +2406,16 @@ impl Saving {
         }
     }
 
-    fn record_player_save(mut self, save: Save) {
-        if let id = save_player_id(save) {
-            self.player_seq.insert(id, self.issued)
-        }
-        if let legacy = save_legacy_progress_path(save) {
-            self.legacy_progress_seq.insert(legacy, self.issued)
-        }
+    fn record_player_save(mut self, save: Save, leaves: bool) {
+        let id = save_player_id(save) else return
+        self.files.insert(file_key(save), Handed { seq: self.issued, id: id, save: if leaves and by_uuid(save, id) { some(save.copy()) } else { none } })
     }
 
-    /// Hands `save` to the saver.
-    pub fn save(mut self, save: own Save) {
+    /// Hands `save` to the saver. With `leaves` its player leaves with it, so it's kept here too till
+    /// it's written, for `waiting_player` and `waiting_progress` (CAL-2894).
+    pub fn save(mut self, save: own Save, leaves: bool = false) {
         self.issued += 1
-        self.record_player_save(save)
+        self.record_player_save(save, leaves)
         self.to.send(Ask.Live(save, self.tick))
         self.pending += 1
     }
@@ -2448,15 +2441,16 @@ impl Saving {
     }
 
     /// One indivisible request: journal `saves` and `live` together, then write only
-    /// `live` to the world's files, with a reply for the snapshot and each file.
-    pub fn snapshot(mut self, tick: u64, saves: own List<Save>, live: own List<Save> = [], batch_seq: u64 = 0, entity_tick: u64? = none) {
+    /// `live` to the world's files, with a reply for the snapshot and each file. `leaves` is as `save`
+    /// has it, of `live`.
+    pub fn snapshot(mut self, tick: u64, saves: own List<Save>, live: own List<Save> = [], batch_seq: u64 = 0, entity_tick: u64? = none, leaves: bool = false) {
         if not self.journaling {
             return
         }
         self.issued += 1
         for s in live {
             self.issued += 1
-            self.record_player_save(s)
+            self.record_player_save(s, leaves)
         }
         self.pending += 1 + live.len()
         self.to.send(Ask.Snapshot(tick, batch_seq, saves, live, entity_tick))
@@ -2643,8 +2637,11 @@ impl Saving {
 
     fn take_in(mut self, given: own Told) {
         self.late = given.behind
-        self.files_wait = given.files_wait
-        self.held.push_last(given.lines)
+        for (key, bytes) in given.files {
+            if let waits = bytes { self.refused.insert(key.copy(), waits.copy()) } else { _ = self.refused.remove(key) }
+        }
+        // It may have only that to say.
+        if given.of_save or not given.lines.is_empty() { self.held.push_last(given.lines) }
         if given.of_save {
             self.answered += 1
             self.completed += 1
@@ -2652,74 +2649,45 @@ impl Saving {
     }
 
     fn prune_completed_players(mut self) {
-        if self.completed == self.last_pruned_completed or (self.player_seq.is_empty() and self.legacy_progress_seq.is_empty()) {
-            self.last_pruned_completed = self.completed
-            return
-        }
+        if self.completed == self.last_pruned_completed { return }
         self.last_pruned_completed = self.completed
         if self.completed >= self.issued {
-            self.player_seq.clear()
-            self.legacy_progress_seq.clear()
+            self.files.clear()
             return
         }
-        var done_ids = List<Uuid>()
-        for (id, seq) in self.player_seq {
-            if seq <= self.completed {
-                done_ids.push(id)
-            }
+        var done = List<String>()
+        for (key, handed) in self.files {
+            if handed.seq <= self.completed { done.push(key.copy()) }
         }
-        for id in done_ids {
-            _ = self.player_seq.remove(id)
-        }
-        var done_paths = List<String>()
-        for (path, seq) in self.legacy_progress_seq {
-            if seq <= self.completed {
-                done_paths.push(path.copy())
-            }
-        }
-        for path in done_paths {
-            _ = self.legacy_progress_seq.remove(path)
-        }
+        for key in done { _ = self.files.remove(key) }
     }
 
-    fn pending_seq_for(mut self, id: Uuid, legacy_path: String?) -> u64 {
+    // The number of the last save that isn't done of the files of the player `id`, or of the one at
+    // `legacy_path`, 0 where there's none. With `unkept`, only of those that aren't kept here.
+    fn pending_seq_for(self, id: Uuid, legacy_path: String?, unkept: bool) -> u64 {
+        if self.files.is_empty() { return 0 }
+        let legacy = if let path = legacy_path { progress_key(path) } else { String() }
         var need: u64 = 0
-        if let seq = self.player_seq.get(id) {
-            if self.completed >= seq {
-                _ = self.player_seq.remove(id)
-            } else {
-                need = seq
-            }
-        }
-        if not self.legacy_progress_seq.is_empty() {
-            if let raw = legacy_path {
-                let norm = raw.replace("\\", "/")
-                if let seq = self.legacy_progress_seq.get(norm) {
-                    if self.completed >= seq {
-                        _ = self.legacy_progress_seq.remove(norm)
-                    } else if seq > need {
-                        need = seq
-                    }
-                }
-            }
+        for (key, handed) in self.files {
+            if handed.seq <= self.completed or (unkept and handed.save != none) { continue }
+            if handed.id == id or key == legacy { need = need.max(handed.seq) }
         }
         return need
     }
 
     /// Whether a file save for player `id` or `legacy_path` is still in flight on the saver.
     pub fn has_pending_player_save(mut self, id: Uuid, legacy_path: String? = none) -> bool {
-        if self.player_seq.is_empty() and self.legacy_progress_seq.is_empty() {
-            return false
-        }
         self.drain_done()
-        return self.pending_seq_for(id, legacy_path) != 0
+        return self.pending_seq_for(id, legacy_path, false) != 0
     }
 
     /// Waits only until any in-flight save for player `id` (or `legacy_path`, if given) is written,
-    /// without blocking on unrelated saves when none is pending.
+    /// without blocking on unrelated saves when none is pending. What they left with isn't waited for,
+    /// as `waiting_player` and `waiting_progress` have it (CAL-2894), but for statistics still in a file
+    /// under a player's name, which a join may move.
     pub fn wait_player(mut self, id: Uuid, legacy_path: String? = none) {
         self.drain_done()
-        let need = self.pending_seq_for(id, legacy_path)
+        let need = self.pending_seq_for(id, legacy_path, true)
         if need == 0 {
             return
         }
@@ -2731,9 +2699,9 @@ impl Saving {
         self.prune_completed_players()
     }
 
-    /// What's to go in the data file of the player `id` and isn't there yet, as the disk refused it or
-    /// the journal that comes first: newer than what's there. Empty where there's no such thing. For
-    /// once `wait_player` has waited (CAL-2891).
+    /// What's to go in the data file of the player `id` and isn't there yet: what they left with, till
+    /// it's written, or what the disk refused, or the journal that comes first. It's newer than what's
+    /// there. Empty where there's no such thing. For once `wait_player` has waited (CAL-2891).
     pub fn waiting_player(mut self, id: Uuid) -> List<u8> {
         return self.waiting(player_key(id))
     }
@@ -2745,11 +2713,12 @@ impl Saving {
 
     fn waiting(mut self, key: String) -> List<u8> {
         self.drain_done()
-        if not self.files_wait { return [] }
-        self.release()
-        var reply = Receiver<List<u8>>()
-        self.to.send(Ask.Waiting(key.copy(), reply.sender()))
-        return reply.wait() ?? []
+        if let handed = self.files.find(key) {
+            if handed.seq > self.completed {
+                if let save = handed.save { return contents_of(save) ?? [] }
+            }
+        }
+        return if let bytes = self.refused.find(key) { bytes.copy() } else { [] }
     }
 
     /// What each save logged since this was last asked, in the order they were handed over, an
@@ -2780,8 +2749,7 @@ impl Saving {
             let given = self.done.wait() else return
             self.take_in(given)
         }
-        self.player_seq.clear()
-        self.legacy_progress_seq.clear()
+        self.files.clear()
     }
 
     /// How many saves were handed over whose lines haven't been taken.

@@ -7,7 +7,8 @@
 /// changed; a stop and a crash while a save waits, and the next start; and the saver, whose batches
 /// have a player in them, with a flush, a prune and a stop while a save waits. Also which saves the
 /// provider is asked for a revision before (D2606), and that none builds on a wrong one. And what
-/// becomes of them while the rescue journal itself can't be written (CAL-2891, D2576).
+/// becomes of them while the rescue journal itself can't be written (CAL-2891, D2576); and that a
+/// player who's back while the saver is in the provider's calls doesn't wait for it (CAL-2894).
 module test.storage_refused
 
 import java.uuid.{Uuid}
@@ -17,7 +18,7 @@ import server.entity_io.{Ask as EntityAsk, EntityGate}
 import server.i18n.{Locale, StoreEvent}
 import server.log.{Entry, Look}
 import server.saving.{SETTLE_NANOS, Save, Saving, StoreReaders}
-import std.fs.{copy_dir_all, make_dir_all, read, remove_dir_all, temp_dir, walk, write}
+import std.fs.{copy_dir_all, make_dir_all, read, remove_dir_all, remove_file, rename, temp_dir, walk, write}
 import std.net.{Net}
 import std.thread
 import std.time.{Instant, Timestamp}
@@ -1485,10 +1486,11 @@ impl Server {
         return self.done()
     }
 
-    fn hand_over(mut self, x: i32, name: String) {
+    // With `leaves` the player leaves with it.
+    fn hand_over(mut self, x: i32, name: String, leaves: bool = false) {
         self.tick += 1
         self.saving.tick = self.tick
-        self.saving.snapshot(self.tick, [Save.Entities("dimensions/{self.id.dimension.replace(":", "/")}/entities", at(x), some(named(at(x), name)))], live: [Save.Player(Uuid.parse(String(PLAYER))!, String("Tester"), player_tag(self.tick))], batch_seq: self.tick, entity_tick: some(self.tick))
+        self.saving.snapshot(self.tick, [Save.Entities("dimensions/{self.id.dimension.replace(":", "/")}/entities", at(x), some(named(at(x), name)))], live: [Save.Player(Uuid.parse(String(PLAYER))!, String("Tester"), Shared(player_tag(self.tick)))], batch_seq: self.tick, entity_tick: some(self.tick), leaves: leaves)
     }
 
     // What the journal lets go of after a full save: everything before it that needn't stay.
@@ -1565,6 +1567,48 @@ fn saver_goes_on(dir: String) {
     s.saving.clean()
     _ = s.done()
     check(journal_files("{s.case}/rescue", "journal").is_empty(), "a clean stop left its journal")
+    check(s.stores.drain_rest().is_empty(), "the store didn't close")
+}
+
+// A player who's back while the saver is in the provider's calls is given what they left with, and what
+// the disk refused of theirs, and the saver isn't waited for: it's done with none of it by then.
+fn back_during_a_call(dir: String) {
+    var s = open_server(dir, "saver-stalled")
+    let id = Uuid.parse(String(PLAYER))!
+    let data = "{s.case}/world/players/data"
+    _ = s.batch(1, "one")
+    s.saved_player("a batch before they leave")
+    // The provider's next call waits for its disk.
+    let (disk, back) = s.provider.take()
+    var put = back
+    s.hand_over(1, "two", leaves: true)
+    s.saving.wait_player(id)
+    check(s.saving.waiting_player(id) == gzipped(player_tag(2)), "a player who's back isn't given what they left with")
+    check(s.saving.has_pending_player_save(id) and read("{data}/{PLAYER}.dat")! == gzipped(player_tag(1)), "a player who's back waited for the provider")
+    put.send(disk)
+    check(s.done().is_empty(), "a player who's back logs something")
+    s.saved_player("a save whose player was back before it was written")
+    check(s.saving.waiting_player(id).is_empty() and s.has(1, "two"), "what's written is still kept")
+    // Their file can't be written, then the provider has the saver wait again.
+    rename(data.copy(), "{data}-away")!
+    write(data.copy(), [1u8])!
+    s.hand_over(1, "three", leaves: true)
+    check(not s.done().is_empty(), "a file that can't be written logs nothing")
+    let (again, back_again) = s.provider.take()
+    var put_again = back_again
+    s.saving.snapshot(4, [Save.Entities("dimensions/{s.id.dimension.replace(":", "/")}/entities", at(2), some(named(at(2), "four")))], batch_seq: 4, entity_tick: some(4u64))
+    s.saving.wait_player(id)
+    check(s.saving.waiting_player(id) == gzipped(player_tag(3)), "a player who's back isn't given what the disk refused")
+    check(s.saving.take_done().is_empty(), "a player whose file the disk refused waited for the provider")
+    put_again.send(again)
+    remove_file(data.copy())!
+    rename("{data}-away", data.copy())!
+    s.tick = 4
+    _ = s.batch(1, "five")
+    s.saved_player("a batch once the disk takes files again")
+    check(s.saving.waiting_player(id).is_empty(), "what the disk refused is still given once a newer save is written")
+    s.saving.clean()
+    _ = s.done()
     check(s.stores.drain_rest().is_empty(), "the store didn't close")
 }
 
@@ -1955,7 +1999,7 @@ fn saver_stops_without_the_journal(dir: String) {
     s.tick = 1
     s.saving.tick = 1
     let id = Uuid.parse(String(PLAYER))!
-    s.saving.snapshot(1, [Save.Entities(String("dimensions/minecraft/overworld/entities"), at(1), some(named(at(1), "one"))), Save.Entities(String(nether), at(1), some(named(at(1), "old"))), Save.Entities(String(nether), at(2), some(named(at(2), "old")))], live: [Save.Player(id, String("Tester"), player_tag(1))], batch_seq: 1, entity_tick: some(1u64))
+    s.saving.snapshot(1, [Save.Entities(String("dimensions/minecraft/overworld/entities"), at(1), some(named(at(1), "one"))), Save.Entities(String(nether), at(1), some(named(at(1), "old"))), Save.Entities(String(nether), at(2), some(named(at(2), "old")))], live: [Save.Player(id, String("Tester"), Shared(player_tag(1)))], batch_seq: 1, entity_tick: some(1u64))
     _ = s.done()
     let synced = read(journal_files("{s.case}/rescue", "journal")[0].1)!.len()
     s.saving.fail_journal_syncs(ALWAYS)
@@ -2033,6 +2077,7 @@ pub fn main() {
     replaced_with_no_word_of_its_files(dir)
     stopped_while_refusing(dir)
     saver_goes_on(dir)
+    back_during_a_call(dir)
     saver_keeps_what_is_not_flushed(dir)
     saver_lets_go_after_the_saves(dir)
     saver_keeps_the_failures_of_others(dir)
