@@ -294,3 +294,40 @@ int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
 ```
 
 成功时返回 0。
+
+## data_pack_file
+
+将文件放入插件自己的数据包。该数据包在世界的数据包和插件的 `data` 文件夹之后加载。它可以向任意命名空间的任意注册表和标签添加内容，也可以更改游戏已有的内容。每次加载插件时都会重新创建数据包，因此每次都要提供所有文件。服务器运行期间，只有提供的文件相同时才能重新加载插件。如果路径或 JSON 有误，则返回 `bad_argument`，原因见 `last_error`。对于可以执行命令的内容（`function`、`structure`、`worldgen`、`trial_spawner` 和函数标签），没有 `console` 权限时返回 `denied`。如果服务器启动时无法读取该数据包，服务器会停用该插件，并在没有它的情况下启动。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 703 | 1.23 | global, 仅加载阶段 | `registries` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `path` | `str` | 文件在数据包中的路径，例如 `data/my_plugin/enchantment/zap.json`。`data` 之前可以有覆盖层文件夹，`pack.mcmeta` 也可以作为文件。 |
+| `contents` | `bytes` | 文件的内容，最大 16 MiB。 |
+
+成功时返回 0。
+
+## data_pack_read
+
+在世界加载之前，读取要加载的数据包中某个文件夹里的 JSON 文件：包括 Minecraft 自己的数据包、世界的数据包，以及在此插件之前加载的插件的数据包。此插件提供的文件尚不在其中。如果不是数据包可以拥有的文件夹，则返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 704 | 1.23 | global, 仅加载阶段 | `registries` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_data_pack_read(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `folder` | `str` | 每个命名空间中的文件夹，例如 `tags/item` 或 `enchantment`。其中的子文件夹也计算在内。 |
+
+结果： `bytes`. 一个 NBT 复合标签，每个文件的 ID 对应一个列表：各数据包中该文件的内容，以字节数组表示，最低的数据包在前。

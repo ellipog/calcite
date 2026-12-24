@@ -337,4 +337,37 @@ The server keeps each answer and asks again only for another grid, after `/reloa
 
 Blocks and entities that keep state in memory and act every tick are in [Live instances](live-instance.md).
 
+## A data pack of its own
+
+A plugin can also make a data pack as it loads, with whatever a data pack can have: enchantments, damage types, tags, recipes, loot tables and the rest, in any namespace. It's read after the world's packs and the plugin's `data` folder. `/datapack list` shows it as `plugin/<id>/made`. It's made anew each time the plugin loads, so it can follow the plugin's settings.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "lamps", name: "Lamps", version: "0.1.0")
+pub struct Lamps {
+    glow: Glow
+}
+
+pub struct Glow {}
+
+impl Part for Glow {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.data_pack_file(String("data/lamps/enchantment/glow.json"), #"{"description": "Glow", "supported_items": "minecraft:redstone_lamp", "weight": 5, "max_level": 1, "min_cost": {"base": 10, "per_level_above_first": 0}, "max_cost": {"base": 40, "per_level_above_first": 0}, "anvil_cost": 2, "slots": ["hand"]}"#.to_bytes())
+        try ctx.data_pack_file(String("data/minecraft/tags/enchantment/in_enchanting_table.json"), #"{"values": ["lamps:glow"]}"#.to_bytes())
+    }
+}
+```
+
+In a tag, what other packs have stays unless the file has `"replace": true`.
+
+| Call | Does | Fails with |
+| --- | --- | --- |
+| `data_pack_file(path, contents)` | Puts a file in the pack, or replaces the one it gave for that path. JSON has to be JSON. What's in it is checked as the server reads its packs. | `missing_capability` without `registries`. `denied` without `console` for functions, structures, world generation, trial spawners and the tags of functions, which can run commands. `wrong_phase` after load. `bad_argument` for a path a pack can't have, text that isn't JSON or a pack that's too large, with the reason in `last_error`. |
+| `data_pack_read(folder)` | Gives the JSON files in a folder such as `tags/item`, with the folders in it: an NBT compound with a list for each file's ID, of the file as each pack has it, the lowest pack's first. It has Minecraft's packs, the world's and those of the plugins loaded before this one. | `missing_capability` without `registries`. `wrong_phase` after load. `bad_argument` for a folder a pack can't have. |
+
+If the pack can't be read as the server starts, the server logs why, turns the plugin off and starts without it. While the server runs, the plugin can only be reloaded if it gives the same files. Otherwise it takes a restart.
+
 Reference: [registry](api/registry.md).

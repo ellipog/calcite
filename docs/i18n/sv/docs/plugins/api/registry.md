@@ -294,3 +294,40 @@ int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
 ```
 
 Returnerar 0 vid framgång.
+
+## data_pack_file
+
+Lägger en fil i pluginens eget datapaket, som läses in efter världens paket och pluginens mapp `data`. Det kan lägga till i alla register och taggar i alla namnrymder, och ändra det spelet har. Paketet görs på nytt varje gång pluginen laddas, så ge alla filer varje gång. Medan servern kör kan pluginen bara laddas om ifall den ger samma filer. `bad_argument` om sökvägen eller JSON:en är fel, med orsaken i `last_error`. `denied` utan behörigheten `console` för sådant som kan köra kommandon: `function`, `structure`, `worldgen`, `trial_spawner` och taggar för funktioner. Om paketet inte går att läsa när servern startar stänger servern av pluginen och startar utan den.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 703 | 1.23 | global, bara laddningsfasen | `registries` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `path` | `str` | Filens sökväg i paketet, till exempel `data/my_plugin/enchantment/zap.json`. En overlay-mapp kan stå före `data`, och `pack.mcmeta` är också en fil. |
+| `contents` | `bytes` | Det som står i filen, högst 16 MiB. |
+
+Returnerar 0 vid framgång.
+
+## data_pack_read
+
+Läser JSON-filerna i en mapp i de datapaket som läses in, innan världen gör det: Minecrafts eget paket, världens, och de från pluginer som laddats före den här. Det som den här pluginen ger finns inte där än. `bad_argument` om det inte är en mapp som ett paket kan ha.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 704 | 1.23 | global, bara laddningsfasen | `registries` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_data_pack_read(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `folder` | `str` | Mappen i varje namnrymd, till exempel `tags/item` eller `enchantment`. Mapparna i den räknas också. |
+
+Resultat: `bytes`. En NBT-compound med en lista för varje fils ID: filen så som varje paket har den, som en byte-array, det lägsta paketets först.

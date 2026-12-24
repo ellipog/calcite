@@ -337,4 +337,37 @@ impl Part for Recipes {
 
 状態をメモリに保持して毎ティック動くブロックとエンティティについては、[live インスタンス](live-instance.md)を参照してください。
 
+## 独自のデータパック {#data-pack}
+
+プラグインは、読み込み中にデータパックを作ることもできます。エンチャント、ダメージの種類、タグ、レシピ、ルートテーブルなど、データパックが持てるものなら何でも、どの名前空間にも入れられます。このパックは、ワールドのパックとプラグインの `data` フォルダーの後に読み込まれます。`/datapack list` では `plugin/<id>/made` と表示されます。プラグインを読み込むたびに作り直されるので、プラグインの設定に合わせられます。
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "lamps", name: "Lamps", version: "0.1.0")
+pub struct Lamps {
+    glow: Glow
+}
+
+pub struct Glow {}
+
+impl Part for Glow {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.data_pack_file(String("data/lamps/enchantment/glow.json"), #"{"description": "Glow", "supported_items": "minecraft:redstone_lamp", "weight": 5, "max_level": 1, "min_cost": {"base": 10, "per_level_above_first": 0}, "max_cost": {"base": 40, "per_level_above_first": 0}, "anvil_cost": 2, "slots": ["hand"]}"#.to_bytes())
+        try ctx.data_pack_file(String("data/minecraft/tags/enchantment/in_enchanting_table.json"), #"{"values": ["lamps:glow"]}"#.to_bytes())
+    }
+}
+```
+
+タグでは、ファイルに `"replace": true` がない限り、ほかのパックの内容が残ります。
+
+| 呼び出し | 動作 | 失敗 |
+| --- | --- | --- |
+| `data_pack_file(path, contents)` | パックにファイルを入れるか、同じパスに渡したファイルを置き換えます。JSON は正しい JSON でなければなりません。内容はサーバーがパックを読み込むときに検証されます。 | `registries` がなければ `missing_capability`。コマンドを実行できる関数、構造物、ワールド生成、トライアルスポナー、関数のタグは、`console` がなければ `denied`。読み込み後は `wrong_phase`。パックが持てないパス、JSON でないテキスト、大きすぎるパックは `bad_argument` で、理由は `last_error` で分かります。 |
+| `data_pack_read(folder)` | `tags/item` のようなフォルダーと、その中のフォルダーにある JSON ファイルを返します。ファイルの ID ごとにリストを持つ NBT コンパウンドで、各パックにあるファイルが最も下のパックから順に並びます。Minecraft のパック、ワールドのパック、このプラグインより前に読み込まれたプラグインのパックが対象です。 | `registries` がなければ `missing_capability`。読み込み後は `wrong_phase`。パックが持てないフォルダーは `bad_argument`。 |
+
+サーバーの起動時にパックを読み込めない場合、サーバーは理由をログに記録し、プラグインを無効にして、プラグインなしで起動します。サーバーの実行中は、同じファイルを渡す場合にだけプラグインを再読み込みできます。そうでなければ再起動が必要です。
+
 リファレンス（英語）：[レジストリ](../../../../../docs/plugins/api/registry.md)。

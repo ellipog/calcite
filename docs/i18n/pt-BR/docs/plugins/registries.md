@@ -337,4 +337,37 @@ O servidor guarda cada resposta e só pergunta de novo para outra grade, depois 
 
 Blocos e entidades que guardam o estado na memória e agem a cada tick estão em [Instâncias live](live-instance.md).
 
+## Um datapack próprio {#data-pack}
+
+Um plugin também pode criar um datapack enquanto carrega, com tudo o que um datapack pode ter: encantamentos, tipos de dano, tags, receitas, tabelas de loot e o resto, em qualquer namespace. Ele é lido depois dos datapacks do mundo e da pasta `data` do plugin. `/datapack list` o mostra como `plugin/<id>/made`. Ele é criado de novo a cada vez que o plugin carrega, então pode seguir as configurações do plugin.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "lamps", name: "Lamps", version: "0.1.0")
+pub struct Lamps {
+    glow: Glow
+}
+
+pub struct Glow {}
+
+impl Part for Glow {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.data_pack_file(String("data/lamps/enchantment/glow.json"), #"{"description": "Glow", "supported_items": "minecraft:redstone_lamp", "weight": 5, "max_level": 1, "min_cost": {"base": 10, "per_level_above_first": 0}, "max_cost": {"base": 40, "per_level_above_first": 0}, "anvil_cost": 2, "slots": ["hand"]}"#.to_bytes())
+        try ctx.data_pack_file(String("data/minecraft/tags/enchantment/in_enchanting_table.json"), #"{"values": ["lamps:glow"]}"#.to_bytes())
+    }
+}
+```
+
+Em uma tag, o que outros datapacks têm permanece, a menos que o arquivo tenha `"replace": true`.
+
+| Chamada | O que faz | Falha com |
+| --- | --- | --- |
+| `data_pack_file(path, contents)` | Coloca um arquivo no datapack, ou substitui o que o plugin deu para aquele caminho. O JSON precisa ser JSON. O conteúdo é verificado quando o servidor lê seus datapacks. | `missing_capability` sem `registries`. `denied` sem `console` para funções, estruturas, geração de mundos, geradores de desafio e tags de funções, que podem executar comandos. `wrong_phase` depois do carregamento. `bad_argument` para um caminho que um datapack não pode ter, um texto que não é JSON ou um datapack grande demais, com o motivo em `last_error`. |
+| `data_pack_read(folder)` | Dá os arquivos JSON de uma pasta como `tags/item`, com as pastas dentro dela: um composto NBT com uma lista para o ID de cada arquivo, com o arquivo como cada datapack o tem, primeiro o do mais baixo. Inclui os datapacks do Minecraft, os do mundo e os dos plugins carregados antes deste. | `missing_capability` sem `registries`. `wrong_phase` depois do carregamento. `bad_argument` para uma pasta que um datapack não pode ter. |
+
+Se o datapack não puder ser lido quando o servidor iniciar, o servidor registra o motivo, desativa o plugin e inicia sem ele. Com o servidor em execução, o plugin só pode ser recarregado se der os mesmos arquivos. Caso contrário, é preciso reiniciar.
+
 Referência (em inglês): [registry](../../../../../docs/plugins/api/registry.md).

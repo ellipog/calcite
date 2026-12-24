@@ -166,10 +166,10 @@ O plugin solicita capacidades em `plugin.toml`. Por padrão, recebe todas elas, 
 | `virtual` | 6 | sim | Mostra aos jogadores objetos que só existem em pacotes e contêineres virtuais. |
 | `files` | 7 | sim | Lê e grava arquivos na pasta do próprio plugin. |
 | `sqlite` | 8 | sim | Usa o banco de dados SQLite do próprio plugin. |
-| `registries` | 9 | não | Registra conteúdo personalizado, o que altera os mundos salvos e o que os clientes precisam conhecer. |
+| `registries` | 9 | não | Registra conteúdo personalizado, o que altera os mundos salvos e o que os clientes precisam conhecer, e adiciona um datapack que muda os dados do jogo enquanto o plugin estiver carregado. |
 | `providers` | 10 | não | Encapsula ou substitui um sistema de jogo. Com `require-trusted-plugins=true`, o sim de um provedor de permissões a um comando do Minecraft só conta se o plugin também tiver `session_op`, e o não sempre conta. |
 | `dynamic_worlds` | 11 | não | Cria e descarrega mundos. |
-| `console` | 12 | não | Executa comandos como o console. |
+| `console` | 12 | não | Executa comandos como o console, e coloca funções, estruturas e geração de mundos, que podem executar comandos, em um datapack criado pelo plugin. |
 | `net_http` | 13 | não | Envia requisições HTTP e HTTPS a outros hosts. |
 | `sockets` | 14 | não | Abre conexões TCP, UDP e WebSocket. |
 | `raw_packets` | 15 | não | Lê, altera e cancela os pacotes brutos enviados e recebidos pelos clientes, envia pacotes brutos e altera os handshakes. |
@@ -206,7 +206,7 @@ Um `plugin.wasm` que importe uma destas funções de `calcite_v1` precisa solici
 | `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix`, `player_set_prefix_layer`, `player_open_book`, `inventory_track_virtual`, `inventory_edit_virtual`, `inventory_close_virtual`, `inventory_set_virtual_title`, `player_set_skin`, `player_reset_skin` |
 | `files` | `async_file` |
 | `sqlite` | `async_sql` |
-| `registries` | `registry_register`, `block_states_register`, `recipe_register` |
+| `registries` | `registry_register`, `block_states_register`, `recipe_register`, `data_pack_file`, `data_pack_read` |
 | `providers` | `provider_claim`, `permission_invalidate`, `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target`, `mob_attack`, `goal_remove`, `goal_move`, `goal_add`, `path_malus_set`, `path_block_type_set`, `provider_claim_ops`, `worldgen_claim`, `brain_sensor_edit`, `brain_behavior_edit` |
 | `dynamic_worlds` | `world_create`, `world_unload`, `storage_claim`, `world_open_state`, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove`, `storage_file_sync`, `world_snapshot`, `world_rollback`, `world_delete`, `storage_file_read_at`, `storage_file_write_at`, `storage_file_size`, `storage_current_handle`, `world_open`, `world_close`, `terrain_next`, `terrain_make` |
 | `console` | `command_run_console`, `server_set_setting`, `command_run_now` |

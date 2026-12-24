@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 23u
 #define CALCITE_V1_ABI_VERSION 0x10017u
-#define CALCITE_V1_FN_COUNT 703u
+#define CALCITE_V1_FN_COUNT 705u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2611,6 +2611,8 @@ typedef struct CalciteHostV1 {
     int32_t (*brew_mix_add)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
     int32_t (*brew_mix_remove)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
     int32_t (*brew_mix_reset)(void* host, uint64_t ctx);
+    int32_t (*data_pack_file)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+    int32_t (*data_pack_read)(void* host, uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5140,6 +5142,21 @@ CALCITE_V1_IMPORT("brew_mix_add") int32_t calcite_v1_brew_mix_add(uint64_t ctx, 
 CALCITE_V1_IMPORT("brew_mix_remove") int32_t calcite_v1_brew_mix_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
 /* Takes away every mix plugins added. (ID 702) */
 CALCITE_V1_IMPORT("brew_mix_reset") int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
+/* Puts a file in a data pack of the plugin's own, which loads after the world's packs and the
+ * plugin's `data` folder. It can add to any registry and tag in any namespace, and change what the
+ * game has. The pack is made anew each time the plugin loads, so give every file each time. While
+ * the server runs, the plugin can only be reloaded if it gives the same files. `bad_argument` if
+ * the path or the JSON is wrong, with the reason in `last_error`. `denied` without the `console`
+ * capability for what can run commands: `function`, `structure`, `worldgen`, `trial_spawner` and
+ * the tags of functions. If the pack doesn't read as the server starts, the server turns the
+ * plugin off and starts without it. (ID 703)
+ */
+CALCITE_V1_IMPORT("data_pack_file") int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+/* Reads the JSON files in a folder of the data packs that load, before the world does: Minecraft's
+ * own pack, the world's, and those of the plugins loaded before this one. What this plugin gives
+ * isn't there yet. `bad_argument` if it isn't a folder a pack can have. (ID 704)
+ */
+CALCITE_V1_IMPORT("data_pack_read") int32_t calcite_v1_data_pack_read(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
