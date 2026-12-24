@@ -25,7 +25,7 @@ import world.implicit_components.{op_only}
 import plugin.mining_views.{VisibilitySnapshot, ViewRow, view_page}
 import plugin.abi_v1.{CAP_VIRTUAL, CAP_WHOLE_WORLD, EVENT_VIRTUAL_MENU, VISIBILITY_PROFILE_ORDINARY}
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, CAP_PROTECT_MINING}
-import plugin.abi_v1.{ACCESS_LIST_IP_BANS, ACCESS_LIST_OPERATORS, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK}
+import plugin.abi_v1.{ACCESS_LIST_IP_BANS, ACCESS_LIST_OPERATORS, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_TICK_END, EVENT_TICK_START}
 import plugin.abi_v1.{EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, EVENT_FLAG_WRITABLE, EVENT_PLAYER_EQUIPMENT_CHANGED, event_mutable_fields}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_EXPLOSION_BLOCKS, EVENT_ITEM_DROP, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, event_field}
 import world.effects.{effect_id as gear_effect_id}
@@ -4747,11 +4747,12 @@ impl CoreHost {
     }
 
     // The world as it is, for a call in the server scope (CAL-2835). A native plugin's calls run on
-    // its own heap, which what the server makes for one can't go on, as for `chunk_load`.
-    fn live(self) -> dyn LentLive? {
+    // its own heap, which what the server makes for one can't go on, as for `chunk_load`. `natives`
+    // is for what the server only looks up, without a queue, which a native plugin may ask for too.
+    fn live(self, natives: bool = false) -> dyn LentLive? {
         let s = unsafe { state_at(self.state) }
         var found: dyn LentLive? = none
-        if not s.value.native {
+        if natives or not s.value.native {
             if let b = s.value.bindings {
                 if b.whole and b.subject == none and not b.serving and b.mob == none { found = b.live.copy() }
             }
@@ -4789,7 +4790,7 @@ impl CoreHost {
         if let b = s.value.bindings {
             draws = b.draws
             // Those run in the plugins' own turn, as commands and tasks do.
-            is_free = match b.event { some(e) => e.event == EVENT_SERVER_STARTED or e.event == EVENT_SERVER_STOPPING or e.event == EVENT_RESTART_HANDOFF or e.event == EVENT_PLAYER_JOIN, none => true }
+            is_free = match b.event { some(e) => [EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_RESTART_HANDOFF, EVENT_PLAYER_JOIN, EVENT_TICK_START, EVENT_TICK_END].contains(e.event), none => true }
         }
         var orders = List<EntityOrder>()
         // One that's to wait, for plugins to hear of what comes of it, which can't be in this call.
@@ -5690,6 +5691,14 @@ pub fn generation_nbt(nbt: List<u8>) -> JavaHashMap<String, Tag> ! i32 {
     if at != nbt.len() { fail STATUS_BAD_LAYOUT }
     let Tag.Compound(fields) = tag else fail STATUS_BAD_ARGUMENT
     return fields.copy()
+}
+
+// Whether `argument_look` is asked to find a profile.
+fn finds_profile(ask: JavaHashMap<String, Tag>) -> bool {
+    if not ask.contains("do") or not ask.contains("type") { return false }
+    let Tag.Str(what) = ask["do"] else return false
+    let Tag.Str(name) = ask["type"] else return false
+    return what == "find" and name.trim_prefix("minecraft:") == "game_profile"
 }
 
 // Whether `v` is a point in the world's bounds, as `player_teleport` takes them.
@@ -8267,6 +8276,30 @@ impl HostV1 for CoreHost {
         let worlds = self.worlds() else return STATUS_WRONG_PHASE
         let dim = world_slot(worlds.value, world) else return STATUS_STALE_HANDLE
         return self.live_act(AbiHandle { raw: 0 }, dim, act, Tag.Compound(given), with.len(), mut out)
+    }
+
+    // One argument of a command by itself (CAL-2839). A profile may have to be asked of Mojang, which
+    // takes a queue, so a native plugin can't, and the time that takes isn't the plugin's.
+    fn argument_look(mut self, ctx: CtxToken, ask: List<u8>, out: mut List<u8>) -> i32 {
+        if ask.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
+        let given = match generation_nbt(ask) { ok(v) => v, err(e) => return e }
+        let live = self.live(natives: true) else return STATUS_WRONG_PHASE
+        let is_profile = finds_profile(given)
+        let s = unsafe { state_at(self.state) }
+        let native = s.value.native
+        let clocks = if let b = s.value.bindings { (b.folder_clock, b.service_clock) } else { (0u64, 0u64) }
+        unsafe { _ = s.into_ptr() }
+        if is_profile and native { return STATUS_UNSUPPORTED }
+        let wall = call_begins_ns()
+        let cpu = unsafe { cx_clock_thread_cpu_ns() }
+        let status = live_answer(live.read(0, "argument", Tag.Compound(given)), mut out)
+        // On a set clock no time passes in the host, so there's none to give back.
+        if is_profile and clocks.0 != 0 {
+            var cells: List<u64> = [clocks.0]
+            if clocks.1 != 0 { cells.push(clocks.1) }
+            off_budget(cells, call_time_since(wall), unsafe { cx_clock_thread_cpu_ns() }.saturating_sub(cpu))
+        }
+        return status
     }
 
     fn entity_remove(mut self, ctx: CtxToken, entity: AbiHandle) -> i32 {

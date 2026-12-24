@@ -1,0 +1,262 @@
+/// Checks `argument_look` (CAL-2839) on a live server, natively and on Wasmtime: a plugin asks what
+/// Minecraft's own reader makes of an argument, what it completes, which entities, places and
+/// profiles it means for whoever asks, and whether a predicate holds. Places in the text are in
+/// UTF-16 units. A selector that finds nobody, a mistake with its place, and what it refuses.
+module test.plugin_argument_look
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ClientboundSystemChat, ON_GROUND, ServerboundMovePlayerRot}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import server.i18n.{Locale}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, load_vanilla_data_for, open_server, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+
+const ASKER: str = #"
+import calcite.{AbiError, Entity, RegistryEntry, ServerCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Greedy, Source, Text, to_bytes}
+import std.nbt.{Tag, decode_any, parse_snbt}
+
+@plugin(id: "asker", api: "1.21")
+pub struct Asker {
+    ask: Ask
+    long: Long
+}
+
+// `given` with the handles it names in place: `entity:'me'` who asks, and `world` a world by its name.
+fn filled(ctx: ServerCtx, src: Source, given: LinkedMap<String, Tag>) -> Tag ! AbiError {
+    var out = LinkedMap<String, Tag>()
+    for (key, value) in given {
+        var there = value.copy()
+        if let Tag.Compound(inner) = value { there = try filled(ctx, src, inner) }
+        if let Tag.String(name) = value {
+            if key == "world" { there = Tag.Long(i64.wrap((try ctx.world_by_name(name)).raw)) }
+            if key == "entity" {
+                if let me = src.player() { there = Tag.Long(i64.wrap((try ctx.player_entity(me)).raw)) }
+            }
+        }
+        out.insert(key.copy(), there)
+    }
+    return Tag.Compound(out)
+}
+
+// What the server says to `ask`, and the kinds of the entities it found.
+fn answer(ctx: ServerCtx, asked: Tag) -> String ! AbiError {
+    let bytes = match ctx.argument_look(to_bytes(asked)) {
+        ok(b) => b,
+        err(e) => return "refused {e.name()}"
+    }
+    var at: usize = 0
+    let tag = decode_any(bytes, mut at)!
+    var kinds = String()
+    if let Tag.Compound(m) = tag {
+        if let found = m.find("found") {
+            if let Tag.LongArray(all) = found {
+                for raw in all {
+                    let seen = try ctx.entity_snapshot(Entity { raw: u64.wrap(raw) })
+                    kinds.push_str(" {try ctx.id_name(RegistryEntry { raw: seen.kind })}")
+                }
+            }
+        }
+    }
+    return "got {tag.to_snbt()} of{kinds}"
+}
+
+@command("ask")
+pub fn ask(ctx: ServerCtx, src: Source, what: Greedy) -> Text ! Text {
+    let ok(tag) = parse_snbt(what.text) else fail Text.plain("that isn't SNBT.")
+    let Tag.Compound(given) = tag else fail Text.plain("that isn't a compound.")
+    return Text.plain("{try answer(ctx, try filled(ctx, src, given))}.")
+}
+
+// A text of `units` characters, the last of them a selector's `@`.
+@command("long")
+pub fn long(ctx: ServerCtx, units: i32) -> Text ! Text {
+    var asked = LinkedMap<String, Tag>()
+    asked.insert("do", Tag.String("read"))
+    asked.insert("type", Tag.String("word"))
+    asked.insert("text", Tag.String("a".repeat(usize.wrap(units))))
+    return Text.plain("{try answer(ctx, Tag.Compound(asked))}.".replace("aaaa", ""))
+}
+"#
+
+fn check(okay: bool, reason: String) {
+    if not okay { panic(reason) }
+}
+
+fn started(dir: String, wasm: bool) -> Rig {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: join(dir.copy(), "universe"), trusted: [String("asker")], fault_limit: 5 }
+    settings.budgets.tick_ms = 5000
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    let net = Net.new()!
+    let (v, ready) = load_vanilla_data_for(host)
+    var server = open_server(v, net, RsaKey.generate(1024), join(dir, "world"), true)
+    server.install_plugins(ready)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+// What the player at `at` is told after running `line`.
+fn said(rig: mut Rig, at: usize, line: String) -> String {
+    rig.clients[at].command_packets = some([])
+    rig.send(at, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
+    var reply: String? = none
+    for _ in 0..400 {
+        rig.tick()
+        if let packets = mut rig.clients[at].command_packets {
+            while let (name, body) = packets.pop() {
+                if name == "system_chat" {
+                    var r = Reader.new(body)
+                    reply = some(ClientboundSystemChat.read(mut r)!.content.to_json())
+                }
+            }
+        }
+        if reply != none { break }
+    }
+    let got = reply else panic("no answer to {line}")
+    // A command counts 20 towards the spam kick, which falls one a tick.
+    rig.tick_n(20)
+    rig.settle()
+    return got.replace("\\\"", "\"")
+}
+
+// Asks `ask` and wants each of `wanted` in the answer. What isn't goes on `wrong`.
+fn expect(rig: mut Rig, wrong: mut List<String>, at: usize, ask: str, wanted: List<String>) {
+    let got = said(mut rig, at, "asker:ask {ask}")
+    for one in wanted { if not got.contains(one) { wrong.push("{ask}: {got}, not {one}") } }
+}
+
+fn exercise(dir: String, runtime: String) {
+    var rig = started(dir, runtime == "wasm")
+    var wrong: List<String> = []
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule random_tick_speed 0"] { rig.console(String(c)) }
+    rig.tick_n(20)
+    let steve = rig.join(String("Steve"))
+    for c in ["op Steve", "gamemode creative Steve", "tp Steve 0.5 -60 0.5"] { rig.console(String(c)) }
+    rig.accept_pending(steve)
+    rig.send(steve, packet(ServerboundMovePlayerRot { y_rot: 20.0f32, x_rot: 5.0f32, flags: ON_GROUND }, State.Play))
+    rig.tick_n(5)
+    for c in ["summon pig 4.5 -60 2.5 \{NoAI:1b\}", "summon pig 5.5 -60 2.5 \{NoAI:1b\}", "summon cow 12.5 -60 2.5 \{NoAI:1b\}", "setblock 6 -60 6 minecraft:oak_stairs[facing=west]"] { rig.console(String(c)) }
+    rig.tick_n(5)
+
+    // Two, in the order they came, and one of its own, by where whoever asks stands.
+    expect(mut rig, mut wrong, steve, "\{do:'find',type:'entity',text:'@e[type=pig]',by:\{selectors:1b\}\}", ["of minecraft:pig minecraft:pig."])
+    expect(mut rig, mut wrong, steve, "\{do:'find',type:'entity',props:\{single:1b\},text:'@n[type=!player]',by:\{entity:'me',pos:[11d,-60d,2d],selectors:1b\}\}", ["of minecraft:cow."])
+    expect(mut rig, mut wrong, steve, "\{do:'find',type:'entity',props:\{single:1b\},text:'@n[type=!player]',by:\{entity:'me',selectors:1b\}\}", ["of minecraft:pig."])
+    expect(mut rig, mut wrong, steve, "\{do:'find',type:'entity',props:\{single:1b,players:1b\},text:'@s',by:\{entity:'me',selectors:1b\}\}", ["of minecraft:player."])
+    expect(mut rig, mut wrong, steve, "\{do:'find',type:'entity',props:\{players:1b\},text:'steve'\}", ["of minecraft:player."])
+    expect(mut rig, mut wrong, steve, "\{do:'find',type:'entity',text:'@e[type=pig]',by:\{world:'minecraft:the_nether',selectors:1b\}\}", ["of minecraft:pig minecraft:pig."])
+    expect(mut rig, mut wrong, steve, "\{do:'find',type:'entity',text:'@e[type=pig,distance=..50]',by:\{world:'minecraft:the_nether',pos:[0d,0d,0d],selectors:1b\}\}", ["found:[L;]", "of."])
+
+    // Nobody: one that has to be there is Minecraft's error, with no place; several may be none. What
+    // Paper does of the second is question 1 of asks12, and up to the library.
+    expect(mut rig, mut wrong, steve, "\{do:'find',type:'entity',text:'@e[type=sheep]',by:\{selectors:1b\}\}", ["found:[L;]", "of."])
+    expect(mut rig, mut wrong, steve, "\{do:'find',type:'entity',props:\{single:1b\},text:'@e[type=sheep,limit=1]',by:\{selectors:1b\}\}", ["argument.entity.notfound.entity", "cursor:-1"])
+    expect(mut rig, mut wrong, steve, "\{do:'find',type:'entity',props:\{single:1b,players:1b\},text:'Alex'\}", ["argument.entity.notfound.player", "cursor:-1"])
+
+    // A mistake and where it is, past an emoji too, which is two units.
+    expect(mut rig, mut wrong, steve, "\{do:'read',type:'entity',text:'heal @x',at:5,by:\{selectors:1b\}\}", ["argument.entity.selector.unknown", "cursor:6"])
+    expect(mut rig, mut wrong, steve, "\{do:'read',type:'entity',text:'heal @e[typo=pig]',at:5,by:\{selectors:1b\}\}", ["argument.entity.options.unknown", "cursor:8"])
+    expect(mut rig, mut wrong, steve, "\{do:'read',type:'entity',text:'😀 @e[typo=pig]',at:3,by:\{selectors:1b\}\}", ["argument.entity.options.unknown", "cursor:6"])
+    expect(mut rig, mut wrong, steve, "\{do:'read',type:'entity',text:'@a'\}", ["argument.entity.selector.not_allowed"])
+    expect(mut rig, mut wrong, steve, "\{do:'read',type:'entity',props:\{single:1b\},text:'@e',by:\{selectors:1b\}\}", ["argument.entity.toomany"])
+    expect(mut rig, mut wrong, steve, "\{do:'read',type:'entity',text:'heal @e[type=pig] now',at:5,by:\{selectors:1b\}\}", ["got \{end:17\}"])
+
+    // What's completed, with its tooltip and what it takes the place of.
+    expect(mut rig, mut wrong, steve, "\{do:'suggest',type:'entity',text:'@',by:\{selectors:1b\}\}", ["argument.entity.selector.nearestPlayer", "text:\"@p\"", "start:0", "end:1"])
+    expect(mut rig, mut wrong, steve, "\{do:'suggest',type:'entity',text:'😀 @e[ty',at:3,by:\{selectors:1b\}\}", ["text:\"type=\"", "argument.entity.options.type.description", "start:6", "end:8"])
+    expect(mut rig, mut wrong, steve, "\{do:'suggest',type:'entity',text:'ste'\}", ["text:\"Steve\"", "start:0", "end:3"])
+    expect(mut rig, mut wrong, steve, "\{do:'suggest',type:'dimension',text:'the_n'\}", ["options:[\{text:\"minecraft:the_nether\"\}]"])
+    expect(mut rig, mut wrong, steve, "\{do:'suggest',type:'block_pos',text:'1 '\}", ["text:\"1 ~\"", "text:\"1 ~ ~\""])
+    expect(mut rig, mut wrong, steve, "\{do:'suggest',type:'uuid',text:''\}", ["options:[]", "start:0", "end:0"])
+
+    // Places from where whoever asks is, or from where the ask puts them.
+    expect(mut rig, mut wrong, steve, "\{do:'find',type:'block_pos',text:'~ ~1 ~',by:\{entity:'me'\}\}", ["found:[I;0,-59,0]"])
+    expect(mut rig, mut wrong, steve, "\{do:'find',type:'vec3',text:'^ ^ ^2',by:\{pos:[0.5d,-60d,0.5d],turn:[0f,0f]\}\}", ["found:[0.5d,-60.0d,2.5d]"])
+    expect(mut rig, mut wrong, steve, "\{do:'find',type:'rotation',text:'~10 ~',by:\{entity:'me'\}\}", ["found:[30.0f,5.0f]"])
+    expect(mut rig, mut wrong, steve, "\{do:'find',type:'angle',text:'~10',by:\{entity:'me'\}\}", ["found:30.0f"])
+    expect(mut rig, mut wrong, steve, "\{do:'find',type:'column_pos',text:'3 -4'\}", ["found:[I;3,-4]"])
+    expect(mut rig, mut wrong, steve, "\{do:'find',type:'message',text:'hi @p',by:\{entity:'me',selectors:1b\}\}", ["hi ", "Steve"])
+
+    // What's read as it is.
+    expect(mut rig, mut wrong, steve, "\{do:'read',type:'resource',props:\{registry:'entity_type'\},text:'pig'\}", ["value:\"minecraft:pig\""])
+    expect(mut rig, mut wrong, steve, "\{do:'read',type:'item_stack',text:'stone[max_stack_size=5] 3'\}", ["end:23", "id:\"minecraft:stone\"", "\"minecraft:max_stack_size\":5"])
+    expect(mut rig, mut wrong, steve, "\{do:'read',type:'time',text:'2s'\}", ["value:40"])
+
+    // Predicates.
+    expect(mut rig, mut wrong, steve, "\{do:'test',type:'block_predicate',text:'oak_stairs[facing=west]',world:'minecraft:overworld',pos:[6,-60,6]\}", ["passed:1b"])
+    expect(mut rig, mut wrong, steve, "\{do:'test',type:'block_predicate',text:'#stairs[facing=east]',world:'minecraft:overworld',pos:[6,-60,6]\}", ["passed:0b"])
+    expect(mut rig, mut wrong, steve, "\{do:'test',type:'block_predicate',text:'stone',world:'minecraft:overworld',pos:[100000,-60,6]\}", ["passed:-1b"])
+    expect(mut rig, mut wrong, steve, "\{do:'test',type:'item_predicate',text:'*[count~\{min:2\}]',item:\{id:'minecraft:stone',count:3\}\}", ["passed:1b"])
+    expect(mut rig, mut wrong, steve, "\{do:'test',type:'item_predicate',text:'*[count~\{min:2\}]',item:\{id:'minecraft:stone',count:1\}\}", ["passed:0b"])
+
+    // A name the server knows. One it doesn't may be asked of Mojang, which a native plugin can't wait for.
+    expect(mut rig, mut wrong, steve, "\{do:'find',type:'game_profile',text:'Steve'\}", [if runtime == "wasm" { "name:\"Steve\"" } else { "refused unsupported" }])
+
+    // What there isn't is refused, not guessed.
+    for (ask, status) in [
+        ("\{do:'guess',type:'entity',text:'@e'\}", "bad_argument"),
+        ("\{do:'read',type:'thing',text:'x'\}", "bad_argument"),
+        ("\{do:'read',type:'resource',text:'pig'\}", "bad_argument"),
+        ("\{do:'read',type:'word',text:'x',at:2\}", "bad_argument"),
+        ("\{do:'find',type:'word',text:'x'\}", "bad_argument"),
+        ("\{do:'test',type:'word',text:'x'\}", "bad_argument"),
+        ("\{do:'find',type:'entity',text:'@s',by:\{entity:77L,selectors:1b\}\}", "stale_handle"),
+        ("\{do:'find',type:'vec3',text:'~ ~ ~',by:\{world:77L\}\}", "stale_handle"),
+    ] { expect(mut rig, mut wrong, steve, ask, ["refused {status}."]) }
+    let fits = said(mut rig, steve, String("asker:long 32767"))
+    check(fits.contains("end:32767"), "the longest text: {fits}")
+    let over = said(mut rig, steve, String("asker:long 32768"))
+    check(over.contains("refused budget_exceeded."), "a longer text: {over}")
+    check(wrong.is_empty(), wrong.join("\n"))
+
+    // The commands themselves read as before.
+    rig.server.rcon("execute if entity @e[type=pig]")
+    let still = rig.server.rcon_reply()
+    check(still.contains("Count: 2"), "the server's own selector: {still}")
+    stopped(mut rig)
+    println(runtime)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_ARGUMENT_LOOK_DIR") {
+        exercise(dir, variable("CALCITE_ARGUMENT_LOOK_RUNTIME") ?? String("native"))
+        return
+    }
+    let prebuilt = variable("CALCITE_ARGUMENT_LOOK_FIXTURES")
+    let publish = "CALCITE_BUILD_ARGUMENT_LOOK_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["asker"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            check(build_plugin(dir.copy(), "asker", String(ASKER), "\"commands\", \"whole_world\"", runtime == "wasm", "1.21"), String("building asker needs calx"))
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            // Native libraries stay mapped till the process that loaded them exits.
+            let child = Command.new(current_exe()).arg("plugin_argument_look").env("CALCITE_ARGUMENT_LOOK_DIR", dir.copy()).env("CALCITE_ARGUMENT_LOOK_RUNTIME", String(runtime)).output()!
+            check(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+            print(child.text())
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}
