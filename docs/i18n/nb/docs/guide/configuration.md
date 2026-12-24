@@ -265,6 +265,22 @@ Calcite har en kopi av hver pakke som deles fra porten til spillet, i `cache/plu
 - **Omstart:** Når `crash-keep-players` er på, fortsetter en nedlasting gjennom en hot restart. Ellers blir den brutt, og spilleren må starte den på nytt.
 - **Tilgang:** Porten til spillet sender pakkene over HTTP uten kryptering, og alle som har adressen til en pakke, kan laste den ned.
 
+### Plugins konvertert fra Java {#plugins-converted-from-java}
+
+En plugin laget av en Java-plugin for Paper har `follows = "paper"` i sin `plugin.toml`, og det er konvertereren som skriver det. Mens en slik plugin kjører, gjør serveren dette som Paper:
+
+| Hva | I spillet | Som på Paper |
+| --- | --- | --- |
+| Det de andre får beskjed om når en spiller blir kastet ut | Navnet kan klikkes på | Navnet er vanlig tekst |
+| Når en spiller først kom inn og sist logget inn | Lagres ikke | Lagres i spillerens fil, i `bukkit` og `Paper` |
+| Ruten på hurtiglinjen en spiller har valgt etter å ha dødd og kommet tilbake | Den første | Den de hadde valgt |
+| Hvor langt en spiller har gått siden forrige fottrinn, etter å ha dødd og kommet tilbake | Telles fra null | Telles videre |
+| Det spillerens klient får sammen med inventaret når spilleren kommer tilbake eller bytter verden | Ingen attributter | Spillerens attributter også |
+
+Alt annet er som i spillet, og på en server uten en slik plugin er dette det også. Sett `follow-paper=false` i `calcite.properties` for å beholde også dette som i spillet. Standard er `true`. En konvertert plugin som regner med noe av dette, kan da oppføre seg annerledes enn på Paper.
+
+Sier loggen at en plugin ble konvertert med en eldre konverterer, må du konvertere jar-filen på nytt.
+
 ### Pluginkatalogen {#the-plugin-directory}
 
 `update --plugins` henter en signert nøkkelliste og en indeks fra en pluginkatalog. Den oppdaterer installerte `.calcite`-pakker som finnes i indeksen til nyere godkjente utgaver, selv om serverprogrammet er oppdatert. Før installasjonen kontrollerer den at ID, versjon og SHA-256 stemmer nøyaktig med det som er godkjent. `--force` omgår ikke kravet om godkjenning. Hvis katalogen har trukket tilbake en installert utgave, får du beskjed, men utgaven blir liggende. En plugin som kjører, lastes inn på nytt med en gang hvis den kan det. Ellers kjører den gamle versjonen til neste omstart. Serveren starter bare på nytt av seg selv når Calcite også er oppdatert. Planlagte oppdateringer installerer aldri plugins. [`/plugin`](installing-plugins.md) installerer bare fra den offisielle katalogen.

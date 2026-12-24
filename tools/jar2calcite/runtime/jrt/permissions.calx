@@ -3,7 +3,7 @@ module jrt.permissions
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.boxes.{bool_value}
 import jrt.classes.{ATTACHMENTS, CRAFT_PLAYER, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, LINKED_HASH_MAP, PERMISSIBLE_BASE, PERMISSION, PERMISSION_ATTACHMENT, PERMISSION_ATTACHMENT_INFO, PERMISSION_DEFAULT, REMOVE_ATTACHMENT}
-import jrt.enums_bukkit.{PLACE, default_for, known}
+import jrt.enums_bukkit.{default_for, known}
 import jrt.events.{full_name}
 import jrt.game.{PERMISSIONS, add_to, list_in, listed, log_thrown, need, set_listed}
 import jrt.game_permissions.{assume, below}
@@ -83,13 +83,9 @@ fn op_of(vm: mut Vm, who: Ref) -> bool ! Thrown {
     return try is_op(vm, who)
 }
 
-// Whether an operator has a permission that nobody says anything of, or somebody who isn't one: as whoever made it
-// says, a plugin or Paper itself, and one nobody knows is for operators.
-fn by_default(vm: mut Vm, name: String, op: bool) -> bool ! Thrown {
-    let made = find_permission(mut vm, name)
-    if made != NULL {
-        return try default_for(vm, vm.peek_r(made, FALLBACK), op)
-    }
+// Whether an operator has a permission that no plugin made or gives, or somebody who isn't one: as Paper says of its
+// own, and one nobody knows is for operators.
+fn unmade(vm: Vm, name: String, op: bool) -> bool {
     if let of_papers = vm.usual {
         if let to = of_papers(name.copy()) {
             return match to {
@@ -103,12 +99,109 @@ fn by_default(vm: mut Vm, name: String, op: bool) -> bool ! Thrown {
     return op
 }
 
+// Whether an operator has a permission that nobody says anything of, or somebody who isn't one.
+fn by_default(vm: mut Vm, name: String, op: bool) -> bool ! Thrown {
+    try settle_defaults(mut vm)
+    if let (for_ops, for_others) = vm.defaults.get(name) {
+        return if op { for_ops } else { for_others }
+    }
+    return unmade(vm, name, op)
+}
+
+// The same for somebody whose permissions are cleared, for whom only the permission's own default is left.
+fn by_its_own(vm: mut Vm, name: String, op: bool) -> bool ! Thrown {
+    let made = find_permission(mut vm, name)
+    return if made == NULL { unmade(vm, name, op) } else { try default_for(vm, vm.peek_r(made, FALLBACK), op) }
+}
+
+/// Works out who has each permission by default, and tells the server of what's new. All that somebody has by a
+/// permission's own default they have with its children, and the last one that says something of a permission counts.
+/// So one that's declared as nobody's is an operator's where it's a child of one that operators have.
+pub fn settle_defaults(vm: mut Vm) ! Thrown {
+    if not vm.defaults_old {
+        return
+    }
+    vm.defaults_old = false
+    let all = list_in(mut vm, PERMISSIONS)
+    var made: List<(String, Ref)> = []
+    var under: Map<String, List<(String, bool)>> = Map()
+    for p in listed(vm, all) {
+        let name = (try vm.text(vm.peek_r(p, NAME))).to_lower_root()
+        if not under.contains(name) {
+            under.insert(name.copy(), try children_of(mut vm, p))
+            made.push((name, vm.peek_r(p, FALLBACK)))
+        }
+    }
+    var for_ops = LinkedMap<String, bool>()
+    var for_others = LinkedMap<String, bool>()
+    for (name, fallback) in made {
+        if try default_for(vm, fallback, true) {
+            spread(under, vm.known_below, mut for_ops, name, true, 0)
+        }
+        if try default_for(vm, fallback, false) {
+            spread(under, vm.known_below, mut for_others, name, true, 0)
+        }
+    }
+    var now = LinkedMap<String, (bool, bool)>()
+    for (name, _) in made {
+        now.insert(name.copy(), (for_ops.get(name) ?? false, for_others.get(name) ?? false))
+    }
+    for (name, has) in for_ops {
+        if not now.contains(name) {
+            now.insert(name.copy(), (has, for_others.get(name) ?? unmade(vm, name, false)))
+        }
+    }
+    for (name, has) in for_others {
+        if not now.contains(name) {
+            now.insert(name.copy(), (unmade(vm, name, true), has))
+        }
+    }
+    let before = vm.defaults.copy()
+    vm.defaults = now.copy()
+    for (name, who) in now {
+        if before.get(name) != some(who) {
+            vm.host.add_permission(name.copy(), granted(who), under.contains(name))
+        }
+    }
+    for (name, _) in before {
+        if not now.contains(name) {
+            let left = granted((unmade(vm, name, true), unmade(vm, name, false)))
+            vm.host.add_permission(name.copy(), left, false)
+        }
+    }
+}
+
+fn granted(who: (bool, bool)) -> Granted {
+    let (for_ops, for_others) = who
+    if for_ops {
+        return if for_others { Granted.Everyone } else { Granted.Op }
+    }
+    return if for_others { Granted.NotOp } else { Granted.Nobody }
+}
+
+// Puts what `name` comes to in `out`, with all it gives and takes by `under`.
+fn spread(under: Map<String, List<(String, bool)>>, papers: (fn(String) -> List<String>)?, out: mut LinkedMap<String, bool>, name: String, has: bool, depth: i32) {
+    out.insert(name.copy(), has)
+    if depth > 16 {
+        return
+    }
+    if let its = under.find(name) {
+        for (child, gives) in its {
+            spread(under, papers, mut out, child, gives == has, depth + 1)
+        }
+    } else if let there = papers {
+        for child in there(name.copy()) {
+            spread(under, papers, mut out, child, has, depth + 1)
+        }
+    }
+}
+
 // Whether whoever this is has a permission itself.
 fn holds(vm: mut Vm, who: Ref, name: String) -> bool ! Thrown {
     try vm.not_null(who)
     if is_others(vm, who) {
         let op = try op_of(mut vm, who)
-        return try by_default(mut vm, name, op)
+        return if is_cleared(vm, who) { try by_its_own(mut vm, name, op) } else { try by_default(mut vm, name, op) }
     }
     if is_console(vm, who) or is_command_block(vm, who) {
         return try by_default(mut vm, name, true)
@@ -117,9 +210,18 @@ fn holds(vm: mut Vm, who: Ref, name: String) -> bool ! Thrown {
     if not (try is_here(vm, who)) and not (vm.is_a(who, CRAFT_PLAYER) and vm.host.is_arriving(try uuid_of(vm, who))) {
         return false
     }
+    try settle_defaults(mut vm)
     return vm.host.has_permission(try uuid_of(vm, who), name)
 }
 
+// Whether somebody has a permission only as it's theirs by default.
+fn has_by_default(vm: mut Vm, who: Ref, name: String) -> bool ! Thrown {
+    let op = is_console(vm, who) or is_command_block(vm, who) or (try op_of(mut vm, who))
+    return try by_default(mut vm, name, op)
+}
+
+// What a permission somebody has by default gives and takes is in who has those by default. What another plugin on the
+// server gave them comes on top.
 fn holds_somehow(vm: mut Vm, who: Ref, name: String, depth: i32) -> bool ! Thrown {
     var has = try holds(mut vm, who, name)
     if depth > 8 or is_cleared(vm, who) {
@@ -132,7 +234,7 @@ fn holds_somehow(vm: mut Vm, who: Ref, name: String, depth: i32) -> bool ! Throw
                 continue
             }
             let parent = (try vm.text(vm.peek_r(p, NAME))).to_lower_root()
-            if parent != name and (try holds_somehow(mut vm, who, parent, depth + 1)) {
+            if parent != name and (try holds_somehow(mut vm, who, parent, depth + 1)) and not (try has_by_default(mut vm, who, parent)) {
                 has = gives
             }
         }
@@ -286,21 +388,10 @@ pub fn add_permission(vm: mut Vm, permission: Ref) ! Thrown {
     try vm.not_null(permission)
     let all = list_in(mut vm, PERMISSIONS)
     add_to(mut vm, all, permission)
-    try tell_server(mut vm, permission)
+    vm.defaults_old = true
     if let changed = vm.permission_changed {
         try changed(mut vm, permission, true)
     }
-}
-
-fn tell_server(vm: mut Vm, permission: Ref) ! Thrown {
-    let name = (try vm.text(vm.peek_r(permission, NAME))).to_lower_root()
-    let to = match vm.peek_i(vm.peek_r(permission, FALLBACK), PLACE) {
-        0 => Granted.Everyone,
-        1 => Granted.Nobody,
-        2 => Granted.Op,
-        _ => Granted.NotOp,
-    }
-    vm.host.add_permission(name, to)
 }
 
 //@ org/bukkit/permissions/Permission.<init>(Ljava/lang/String;)V
@@ -391,7 +482,7 @@ pub fn recalculate(vm: mut Vm, this: Ref) ! Thrown {
     try vm.not_null(this)
     let all = list_in(mut vm, PERMISSIONS)
     if listed(vm, all).contains(this) {
-        try tell_server(mut vm, this)
+        vm.defaults_old = true
         if let again = vm.tell_attached {
             try again(mut vm)
         }
@@ -455,6 +546,7 @@ pub fn remove_permission_named(vm: mut Vm, _this: Ref, name: Ref) ! Thrown {
     let gone = find_permission(mut vm, node)
     let left = listed(vm, all).filter(|p| p != gone)
     set_listed(mut vm, all, left)
+    vm.defaults_old = true
     if let changed = vm.permission_changed {
         if gone != NULL {
             try changed(mut vm, gone, false)

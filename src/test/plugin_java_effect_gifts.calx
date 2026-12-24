@@ -1,0 +1,279 @@
+/// Effects the server gives a player, for two converted plugins on a live server (CAL-2835): from a command, a
+/// beacon, a conduit, a totem, a mob's bite, a wither rose and a turtle helmet. A plugin that refuses one keeps it
+/// from them, and one that won't have it override leaves the one they have. One that runs out is asked of once a
+/// tick for as long as a plugin keeps it. It's all as Paper 26.4.1 has it, where that's recorded.
+module test.plugin_java_effect_gifts
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+field String refuses
+field String leaves
+enable
+  refuses = "nothing"
+  leaves = "nothing"
+on EntityPotionEffectEvent
+  String cause = e.getCause().toString()
+  String kinds = "ADDED,CHANGED"
+  if kinds.contains(e.getAction().toString())
+    log e.getModifiedType().getKey().getKey(), e.getAction(), cause, e.isOverride(), e.getNewEffect().getDuration(), e.getNewEffect().getAmplifier(), e.getNewEffect().isAmbient(), Objects.nonNull(e.getSource())
+  else
+    log e.getModifiedType().getKey().getKey(), e.getAction(), cause, e.isOverride(), e.getOldEffect().getDuration()
+  end
+  if refuses.equals(cause)
+    e.setCancelled(true)
+  end
+  if leaves.equals(cause)
+    e.setOverride(false)
+  end
+command no_command
+  refuses = "COMMAND"
+command no_beacon
+  refuses = "BEACON"
+command no_conduit
+  refuses = "CONDUIT"
+command no_totem
+  refuses = "TOTEM"
+command no_attack
+  refuses = "ATTACK"
+command no_wither_rose
+  refuses = "WITHER_ROSE"
+command no_turtle_helmet
+  refuses = "TURTLE_HELMET"
+command no_expiration
+  refuses = "EXPIRATION"
+command old_stays
+  leaves = "COMMAND"
+command own_gift
+  Bukkit.getScheduler().runTask(this, () -> Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "effect give Ann night_vision 10"))
+command own_blow
+  Bukkit.getScheduler().runTask(this, () -> Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "damage Ann 1000 generic"))
+command allow
+  refuses = "nothing"
+  leaves = "nothing"
+"#
+
+/// Another plugin, which only listens.
+const OTHER: str = #"
+on EntityPotionEffectEvent MONITOR
+  log e.getModifiedType().getKey().getKey(), e.getAction(), e.getCause(), e.isCancelled()
+"#
+
+struct Scene {
+    s: Server
+}
+
+impl Scene {
+    /// What the first plugin logged since, after `ticks`.
+    fn log(mut self, ticks: i32) -> List<String> {
+        self.s.rig.tick_n(ticks)
+        self.s.listen()
+        let all = self.s.log.filter(|l| l.contains("[gifts] ")).map(|l| l.trim_prefix("[gifts] ").copy())
+        self.s.log.clear()
+        return all
+    }
+
+    /// Runs these at the console and forgets what comes of it.
+    fn quietly(mut self, lines: List<str>) {
+        for line in lines { self.s.rig.console(line) }
+        _ = self.log(3)
+    }
+
+    /// What comes of running this at the console, `ticks` ticks later.
+    fn after(mut self, line: str, ticks: i32) -> List<String> {
+        self.s.rig.console(line)
+        return self.log(ticks)
+    }
+
+    /// Waits until an effect came for `cause`, `most` ticks at the longest, and gives that line and how long it took.
+    fn first(mut self, cause: str, most: i32) -> (String, i32) {
+        for t in 0..most {
+            for l in self.log(1) {
+                if l.contains(" {cause} ") { return (l.copy(), t + 1) }
+            }
+        }
+        return (String("nothing"), most)
+    }
+
+    fn same(mut self, what: str, is: List<String>, should: List<str>) {
+        self.s.want(is == should.map(|l| String(l)), "{what}: {is}")
+    }
+
+    fn has(mut self, effect: str, should: bool, what: String) {
+        let all = answer_fast(mut self.s.rig, "data get entity Ann active_effects")
+        self.s.want(all.contains("minecraft:{effect}\"") == should, "{what}, {effect}: {all}")
+    }
+}
+
+fn commands(h: mut Scene) {
+    let is_109 = h.after("effect give Ann speed 10 1", 2)
+    h.same("given", is_109, ["speed ADDED COMMAND false 200 1 false false"])
+    let is_111 = h.after("effect give Ann speed 20 2", 2)
+    h.same("stronger", is_111, ["speed CHANGED COMMAND true 400 2 false false"])
+    let is_113 = h.after("effect give Ann speed 5 0", 2)
+    h.same("weaker", is_113, ["speed CHANGED COMMAND false 100 0 false false"])
+    let kept = answer_fast(mut h.s.rig, "data get entity Ann active_effects")
+    h.s.want(kept.contains("amplifier: 2b"), "the stronger stays: {kept}")
+    h.quietly(["old_stays", "effect give Ann speed 30 4"])
+    let left = answer_fast(mut h.s.rig, "data get entity Ann active_effects")
+    h.s.want(left.contains("amplifier: 2b"), "a plugin has the old one stay: {left}")
+    h.quietly(["allow", "no_command"])
+    let told = answer_fast(mut h.s.rig, "effect give Ann haste 10")
+    h.s.want(told.contains("Unable to apply") or told.contains("effect.give.failed"), "refused: {told}")
+    let is_123 = h.log(2)
+    h.same("refused", is_123, ["haste ADDED COMMAND false 200 0 false false"])
+    h.has("haste", false, "a command's, refused")
+    // One that a plugin runs itself is asked of too, once its call is over.
+    let is_own: List<str> = ["night_vision ADDED COMMAND false 200 0 false false"]
+    let own_refused = h.after("own_gift", 3)
+    h.same("a plugin's own, refused", own_refused, is_own)
+    h.has("night_vision", false, "a plugin's own, refused")
+    h.quietly(["allow"])
+    let owned = h.after("own_gift", 3)
+    h.same("a plugin's own", owned, is_own)
+    h.has("night_vision", true, "a plugin's own")
+    h.quietly(["effect clear Ann"])
+}
+
+/// A beacon gives its effect every 80 ticks, a conduit every 40.
+fn givers(h: mut Scene) {
+    let beacon: List<str> = ["fill 9 99 -1 11 99 1 iron_block", #"setblock 10 100 0 beacon{primary_effect:"minecraft:haste"}"#]
+    let conduit: List<str> = ["fill 10 101 8 14 105 12 prismarine", "fill 11 102 9 13 104 11 water", "setblock 12 103 10 conduit[waterlogged=true]", "fill -1 100 -1 1 101 1 glass", "fill 0 100 0 0 101 0 water"]
+    for (cause, effect, lines, least, every) in [("BEACON", "haste", beacon, "220 0 true false", 80), ("CONDUIT", "conduit_power", conduit, "260 0 true false", 40)] {
+        for line in lines { h.s.rig.console(line) }
+        let (came, _) = h.first(cause, 400)
+        h.s.want(came == "{effect} ADDED {cause} false {least}", "the first of {cause}: {came}")
+        for _ in 0..2 {
+            let (again, ticks) = h.first(cause, 400)
+            h.s.want(again == "{effect} CHANGED {cause} true {least}" and ticks == every, "again from {cause}: {again} after {ticks}")
+        }
+        h.has(effect, true, "from {cause}")
+        h.quietly(["effect clear Ann"])
+        h.s.rig.console("no_{cause.to_lower_root()}")
+        for _ in 0..2 {
+            let (asked, _) = h.first(cause, 400)
+            h.s.want(asked == "{effect} ADDED {cause} false {least}", "refused from {cause}: {asked}")
+            h.has(effect, false, "refused from {cause}")
+        }
+        h.quietly(["allow", "fill 9 99 -1 11 100 1 stone", "fill -1 100 -1 1 101 1 air", "fill 10 101 8 14 105 12 air", "effect clear Ann"])
+    }
+    h.quietly(["fill 9 100 -1 11 100 1 air"])
+}
+
+fn totems(h: mut Scene) {
+    let gifts: List<str> = ["regeneration ADDED TOTEM false 900 1 false false", "absorption ADDED TOTEM false 100 1 false false", "fire_resistance ADDED TOTEM false 800 0 false false"]
+    h.quietly(["effect clear Ann", "item replace entity Ann weapon.offhand with totem_of_undying", "effect give Ann speed 100"])
+    var should = List<str>()
+    let told = h.after("damage Ann 1000 generic", 2)
+    h.s.want(told.len() == 4 and told[0].starts_with("speed CLEARED TOTEM true "), "what a totem clears comes first: {told}")
+    for g in gifts { should.push(g) }
+    h.s.want(told.len() == 4 and should.all(|g| told.contains(g)), "a totem's: {told}")
+    // As hard a blow is no blow within ten ticks.
+    h.s.rig.tick_n(20)
+    h.quietly(["effect clear Ann", "item replace entity Ann weapon.offhand with totem_of_undying", "effect give Ann speed 100", "no_totem"])
+    let refused = h.after("damage Ann 1000 generic", 2)
+    h.s.want(refused.len() == 4 and should.all(|g| refused.contains(g)), "a refused totem's: {refused}")
+    h.has("speed", true, "the old one stays")
+    for one in ["regeneration", "absorption", "fire_resistance"] { h.has(one, false, "a refused totem's") }
+    let health = answer_fast(mut h.s.rig, "data get entity Ann Health")
+    let used = answer_fast(mut h.s.rig, "execute if items entity Ann weapon.offhand totem_of_undying")
+    h.s.want(health.contains("1.0f") and used.contains("failed"), "it saves her all the same, and is used up: {health} {used}")
+    // The same where a plugin strikes the blow with a command of its own.
+    h.s.rig.tick_n(20)
+    h.quietly(["allow", "effect clear Ann", "item replace entity Ann weapon.offhand with totem_of_undying", "effect give Ann speed 100", "no_totem"])
+    let owned = h.after("own_blow", 3)
+    h.s.want(owned.len() == 4 and owned[0].starts_with("speed CLEARED TOTEM true ") and should.all(|g| owned.contains(g)), "a totem used up by a plugin's own command: {owned}")
+    for one in ["regeneration", "absorption", "fire_resistance"] { h.has(one, false, "a refused totem's, by a plugin's own command") }
+    h.quietly(["allow", "effect clear Ann", "effect give Ann instant_health 1 5"])
+}
+
+/// What isn't recorded on Paper: which cause it says is by its documentation.
+fn others(h: mut Scene) {
+    for (cause, effect, line, over, is) in [
+        ("ATTACK", "poison", "summon cave_spider 1.5 100 0.5 \{PersistenceRequired:1b\}", "kill @e[type=cave_spider]", "poison ADDED ATTACK false 140 0 false true"),
+        ("WITHER_ROSE", "wither", "setblock 0 100 0 wither_rose", "setblock 0 100 0 air", "wither ADDED WITHER_ROSE false 40 0 false false"),
+        ("TURTLE_HELMET", "water_breathing", "item replace entity Ann armor.head with turtle_helmet", "item replace entity Ann armor.head with air", "water_breathing ADDED TURTLE_HELMET false 200 0 false false"),
+    ] {
+        for refused in [true, false] {
+            if refused { h.s.rig.console("no_{cause.to_lower_root()}") }
+            h.s.rig.console(line)
+            let (came, _) = h.first(cause, 200)
+            h.s.want(came == is, "{cause}, refused {refused}: {came}")
+            h.has(effect, not refused, "{cause}, refused {refused}")
+            h.quietly([over, "allow"])
+            h.quietly(["effect clear Ann", "effect give Ann instant_health 1 5", "effect clear Ann"])
+        }
+    }
+}
+
+/// One that runs out and is kept stays, with no ticks left, and is asked of once in each tick.
+fn endings(h: mut Scene) {
+    h.quietly(["effect clear Ann", "no_expiration"])
+    h.s.rig.console("effect give Ann speed 1 1")
+    let (came, _) = h.first("EXPIRATION", 30)
+    h.s.want(came == "speed REMOVED EXPIRATION true 0", "it runs out: {came}")
+    for _ in 0..5 {
+        let kept = h.log(1)
+        h.same("kept", kept, ["speed REMOVED EXPIRATION true 0"])
+    }
+    h.has("speed", true, "kept")
+    let faster = answer_fast(mut h.s.rig, "attribute Ann movement_speed modifier value get minecraft:effect.speed")
+    h.s.want(faster.contains("0.4"), "it still makes her faster: {faster}")
+    // It can be given anew.
+    let is_206 = h.after("effect give Ann speed 1 1", 1).filter(|l| l.contains("COMMAND")).map(|l| l.copy())
+    h.same("given anew", is_206, ["speed CHANGED COMMAND true 20 1 false false"])
+    let (again, _) = h.first("EXPIRATION", 30)
+    h.s.want(again == came, "it runs out again: {again}")
+    h.s.rig.console("allow")
+    _ = h.log(2)
+    h.has("speed", false, "let go")
+    let is_213 = h.log(5)
+    h.same("let go", is_213, [])
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    for (name, lines) in [("Gifts", PLUGIN), ("Others", OTHER)] {
+        let jar = join(dir.copy(), "{name}.jar")
+        write(jar, plugin_jar(name, lines))!
+        let told = convert(calx, [jar], join(plugins, "{name.to_lower_root()}.calcite"))
+        assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    }
+    var s = Server.start(dir.copy(), 2)
+    let ann = s.join("Ann")
+    for line in ["gamemode survival Ann", "difficulty normal", "time set midnight", "gamerule spawn_mobs false", "gamerule natural_health_regeneration false", "kill @e[type=!player]", "fill -3 99 -3 14 99 14 stone", "fill -3 100 -3 14 106 14 air", "tp Ann 0.5 100 0.5"] { s.rig.console(line) }
+    s.rig.accept_pending(ann)
+    s.rig.tick_n(3)
+    s.listen()
+    s.log.clear()
+    var h = Scene { s: s }
+    commands(mut h)
+    // The other plugin hears whether it was refused.
+    h.s.rig.console("no_command")
+    h.s.rig.console("effect give Ann luck 5")
+    h.s.rig.tick_n(2)
+    h.s.listen()
+    let other = h.s.log.copy()
+    h.s.want(other.contains("[others] luck ADDED COMMAND true"), "the other one: {other}")
+    h.quietly(["allow"])
+    givers(mut h)
+    totems(mut h)
+    others(mut h)
+    endings(mut h)
+    h.s.stop()
+    h.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}
