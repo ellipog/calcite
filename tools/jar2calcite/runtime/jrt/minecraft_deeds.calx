@@ -1,0 +1,290 @@
+module jrt.minecraft_deeds
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bukkit.{get_console}
+import jrt.chat.{COLOR_VALUES, Style}
+import jrt.classes.{ACK_TASK, BRAND_PAYLOAD, CHUNK_PACKET_CONTROLLER, DISCARDED_PAYLOAD, ILLEGAL_ARGUMENT_EXCEPTION, INT_BETWEEN, MINECRAFT_ABILITIES, MINECRAFT_GAME_RULE, MINECRAFT_GAME_RULES, NO_SUCH_FIELD_ERROR}
+import jrt.component.{each, restyled, style_of}
+import jrt.entries.{entries}
+import jrt.enums_bukkit.{game_mode}
+import jrt.game.{name_in, named_in}
+import jrt.game_rules.{rule_of}
+import jrt.ids.{next_int_below}
+import jrt.jobs.{after_ticks}
+import jrt.message_senders
+import jrt.minecraft_entities.{send_system_message}
+import jrt.minecraft_handles.{OF, handle_of}
+import jrt.minecraft_ids.{id_in}
+import jrt.minecraft_levels.{dimension, level_of}
+import jrt.minecraft_packets.{Body, PLAY, fill, packet_from, send_to}
+import jrt.minecraft_text.{adventure_text}
+import jrt.packet_ids as packets
+import jrt.players.{everyone, get_fly_speed, get_walk_speed, is_op, send_action_bar, set_fly_speed, set_game_mode, set_walk_speed, uuid_of}
+import jrt.sets.{add, new_linked_hash_set}
+import jrt.vm.{Vm}
+import jrt.world_state.{change, rule_in, set_rule}
+import jrt.worlds.{all_worlds}
+import std.nbt.{Tag}
+
+// What a plugin does to a player, a world and the server through Minecraft's own classes where Bukkit has the same.
+
+// Players.
+
+const CREATIVE: i32 = 1
+
+/// Whether that changed anything, as nothing does for a mode they're in or one a plugin won't let them have.
+//@ net/minecraft/server/level/ServerPlayer.setGameMode(Lnet/minecraft/world/level/GameType;)Z
+pub fn set_mode(vm: mut Vm, this: Ref, to: Ref) -> bool ! Thrown {
+    let player = try vm.get_r(this, OF)
+    let who = try uuid_of(vm, player)
+    let wanted = try vm.get_i(to, 0)
+    if vm.host.game_mode(who) == wanted {
+        return false
+    }
+    let mode = game_mode(mut vm, wanted)
+    try set_game_mode(mut vm, player, mode)
+    return vm.host.game_mode(who) == wanted
+}
+
+/// Whether they can use command blocks and the like.
+//@ net/minecraft/server/level/ServerPlayer.canUseGameMasterBlocks()Z
+pub fn is_game_master(vm: Vm, this: Ref) -> bool ! Thrown {
+    let player = try vm.get_r(this, OF)
+    return vm.host.game_mode(try uuid_of(vm, player)) == CREATIVE and try is_op(vm, player)
+}
+
+// How fast they are, which Bukkit counts twice as high. refs: the player of Bukkit's.
+
+//@ net/minecraft/server/level/ServerPlayer.getAbilities()Lnet/minecraft/world/entity/player/Abilities;
+pub fn abilities(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let player = try vm.get_r(this, OF)
+    let made = vm.new_object(MINECRAFT_ABILITIES)
+    vm.put_r(made, 0, player)
+    return made
+}
+
+//@ net/minecraft/world/entity/player/Abilities.getFlyingSpeed()F
+pub fn flying_speed(vm: Vm, this: Ref) -> f32 ! Thrown {
+    return (try get_fly_speed(vm, try vm.get_r(this, 0))) / 2.0
+}
+
+//@ net/minecraft/world/entity/player/Abilities.getWalkingSpeed()F
+pub fn walking_speed(vm: Vm, this: Ref) -> f32 ! Thrown {
+    return (try get_walk_speed(vm, try vm.get_r(this, 0))) / 2.0
+}
+
+/// The player is told of it at once.
+//@ net/minecraft/world/entity/player/Abilities.setFlyingSpeed(F)V = fly
+//@ net/minecraft/world/entity/player/Abilities.setWalkingSpeed(F)V = walk
+pub fn set_speed(vm: mut Vm, which: str, this: Ref, speed: f32) ! Thrown {
+    let player = try vm.get_r(this, 0)
+    // Bukkit's own takes no more than 1 either way.
+    let twice = (speed * 2.0).max(-1.0).min(1.0)
+    if which == "fly" {
+        try set_fly_speed(mut vm, player, twice)
+    } else {
+        try set_walk_speed(mut vm, player, twice)
+    }
+}
+
+/// Tells a client that all it did up to a number has been done. That goes out in the next tick, as the server's own
+/// does, once the client has the blocks of this one. refs of the task: the player of Bukkit's. prims: the number.
+//@ net/minecraft/server/network/ServerGamePacketListenerImpl.ackBlockChangesUpTo(I)V
+pub fn acknowledge(vm: mut Vm, this: Ref, sequence: i32) ! Thrown {
+    let player = try vm.get_r(this, OF)
+    if sequence < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Expected packet sequence nr >= 0")
+    }
+    let task = vm.new_object(ACK_TASK)
+    vm.put_r(task, 0, player)
+    vm.put_i(task, 0, sequence)
+    _ = after_ticks(mut vm, task, NULL, 1, 0)
+}
+
+//@ calcite/AckTask.run()V
+pub fn send_acknowledged(vm: mut Vm, this: Ref) ! Thrown {
+    let who = try uuid_of(vm, try vm.get_r(this, 0))
+    if not vm.host.is_online(who) {
+        return
+    }
+    var body = Body {}
+    body.varint(vm.peek_i(this, 0))
+    let packet = packet_from(mut vm, false, PLAY, packets.CLIENTBOUND_BLOCK_CHANGED_ACK, body.so_far())
+    try send_to(mut vm, who, packet)
+}
+
+/// Says something to everybody, and to the console, in the chat or with `above` over what they hold.
+//@ net/minecraft/server/players/PlayerList.broadcastSystemMessage(Lnet/minecraft/network/chat/Component;Z)V
+pub fn tell_everyone(vm: mut Vm, this: Ref, message: Ref, above: bool) ! Thrown {
+    try vm.not_null(this)
+    let text = try adventure_text(vm, message)
+    let console = get_console(mut vm)
+    try message_senders.send_component_to(mut vm, console, text)
+    for player in everyone(mut vm) {
+        if above {
+            try send_action_bar(mut vm, player, text)
+        } else {
+            let handle = try handle_of(mut vm, player)
+            try send_system_message(mut vm, handle, message)
+        }
+    }
+}
+
+/// A plugin's own message, on the channel it names.
+//@ net/minecraft/network/protocol/common/ClientboundCustomPayloadPacket.<init>(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload;)V
+pub fn new_payload(vm: mut Vm, this: Ref, payload: Ref) ! Thrown {
+    var body = Body {}
+    if vm.is_a(payload, BRAND_PAYLOAD) {
+        body.text("minecraft:brand")
+        body.text(try vm.text(vm.peek_r(payload, 0)))
+    } else {
+        // Any other class of a plugin's isn't one that Minecraft knows how to write.
+        let known = try vm.cast(payload, DISCARDED_PAYLOAD)
+        body.text(try id_in(vm, try vm.get_r(known, 0)))
+        let data = try vm.get_r(known, 1)
+        try vm.not_null(data)
+        if let Bytes(b) = vm.objects[data.page()].value[data.slot()].data {
+            body.raw(b)
+        }
+    }
+    fill(mut vm, this, packets.CLIENTBOUND_CUSTOM_PAYLOAD, body)
+}
+
+// Worlds.
+
+/// The keys of all the worlds there are.
+//@ net/minecraft/server/MinecraftServer.levelKeys()Ljava/util/Set;
+pub fn level_keys(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    var keys: List<Ref> = []
+    for world in all_worlds(mut vm) {
+        let level = try level_of(mut vm, world)
+        keys.push(try dimension(mut vm, level))
+    }
+    let made = try new_linked_hash_set(mut vm, 16)
+    for key in keys {
+        _ = try add(mut vm, made, key)
+    }
+    return made
+}
+
+/// For how many ticks it stays clear or, with 0, how many ticks the rain and the thunder take.
+//@ net/minecraft/server/MinecraftServer.setWeatherParameters(Lnet/minecraft/server/level/ServerLevel;IIZZ)V
+pub fn set_weather(vm: mut Vm, this: Ref, level: Ref, clear: i32, ticks: i32, raining: bool, thundering: bool) ! Thrown {
+    try vm.not_null(this)
+    let world = try vm.get_r(level, OF)
+    _ = try change(mut vm, world, "weather", [("clear", Tag.Int(clear)), ("rain", Tag.Int(ticks)), ("thunder", Tag.Int(ticks)), ("raining", on(raining)), ("thundering", on(thundering))])
+}
+
+fn on(yes: bool) -> Tag {
+    return Tag.Byte(if yes { 1 } else { 0 })
+}
+
+/// A number from the least to the most that weather takes. prims: both.
+//@ net/minecraft/server/level/ServerLevel.RAIN_DELAY:Lnet/minecraft/util/valueproviders/IntProvider; = 12000 180000
+//@ net/minecraft/server/level/ServerLevel.RAIN_DURATION:Lnet/minecraft/util/valueproviders/IntProvider; = 12000 24000
+//@ net/minecraft/server/level/ServerLevel.THUNDER_DELAY:Lnet/minecraft/util/valueproviders/IntProvider; = 12000 180000
+//@ net/minecraft/server/level/ServerLevel.THUNDER_DURATION:Lnet/minecraft/util/valueproviders/IntProvider; = 3600 15600
+pub fn weather_length(vm: mut Vm, ends: str) -> Ref {
+    let made = vm.new_object(INT_BETWEEN)
+    for (n, end) in ends.split(" ").enumerate() {
+        vm.put_i(made, n, i32.parse(end) ?? 0)
+    }
+    return made
+}
+
+//@ calcite/IntBetween.sample(Lnet/minecraft/util/RandomSource;)I
+pub fn sample(vm: mut Vm, this: Ref, random: Ref) -> i32 ! Thrown {
+    let (least, most) = (try vm.get_i(this, 0), try vm.get_i(this, 1))
+    return least + try next_int_below(mut vm, random, most - least + 1)
+}
+
+/// Whether Paper hides ores in chunks. The server has no such setting, so it's as Paper is without it.
+//@ net/minecraft/world/level/Level.chunkPacketBlockController:Lio/papermc/paper/antixray/ChunkPacketBlockController;
+pub fn packet_controller(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.single(CHUNK_PACKET_CONTROLLER)
+}
+
+//@ io/papermc/paper/antixray/ChunkPacketBlockController.shouldModify(Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/world/level/chunk/LevelChunk;)Z
+pub fn hides_ores(vm: Vm, this: Ref, _player: Ref, _chunk: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return false
+}
+
+// Game rules. refs of a world's: Bukkit's world. refs of a rule: Bukkit's.
+
+//@ net/minecraft/server/level/ServerLevel.getGameRules()Lnet/minecraft/world/level/gamerules/GameRules;
+pub fn rules_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let world = try vm.get_r(this, OF)
+    let made = vm.new_object(MINECRAFT_GAME_RULES)
+    vm.put_r(made, 0, world)
+    return made
+}
+
+//@ net/minecraft/world/level/gamerules/GameRules.*:Lnet/minecraft/world/level/gamerules/GameRule;
+pub fn rule_constant(vm: mut Vm, name: String) -> Ref ! Thrown {
+    let all = entries(mut vm, MINECRAFT_GAME_RULE, "")
+    let had = named_in(vm, all, name)
+    if had != NULL {
+        return had
+    }
+    let rule = rule_of(mut vm, name.to_lower_root())
+    if rule == NULL {
+        fail vm.raise(NO_SUCH_FIELD_ERROR, "net.minecraft.world.level.gamerules.GameRules.{name}")
+    }
+    let made = vm.new_object(MINECRAFT_GAME_RULE)
+    vm.put_r(made, 0, rule)
+    name_in(mut vm, all, name, made)
+    return made
+}
+
+//@ net/minecraft/world/level/gamerules/GameRules.get(Lnet/minecraft/world/level/gamerules/GameRule;)Ljava/lang/Object;
+pub fn rule_there(vm: mut Vm, this: Ref, rule: Ref) -> Ref ! Thrown {
+    let world = try vm.get_r(this, 0)
+    let its_rule = try vm.get_r(rule, 0)
+    return try rule_in(mut vm, world, its_rule)
+}
+
+//@ net/minecraft/world/level/gamerules/GameRules.set(Lnet/minecraft/world/level/gamerules/GameRule;Ljava/lang/Object;Lnet/minecraft/server/level/ServerLevel;)V
+pub fn set_rule_there(vm: mut Vm, this: Ref, rule: Ref, value: Ref, _level: Ref) ! Thrown {
+    let world = try vm.get_r(this, 0)
+    let its_rule = try vm.get_r(rule, 0)
+    _ = try set_rule(mut vm, world, its_rule, value)
+}
+
+// The looks a text can have by one word each: 16 colors, five others and none at all.
+
+const LOOKS: usize = 16
+const NO_LOOK: usize = 21
+
+fn look_like(vm: mut Vm, this: Ref, looks: List<Ref>) -> Ref ! Thrown {
+    let text = try adventure_text(vm, this)
+    var style = try style_of(vm, text)
+    for look in looks {
+        let at = usize.wrap(try vm.get_i(look, 0))
+        if at == NO_LOOK {
+            style = Style()
+        } else if at < LOOKS {
+            style.color = some(COLOR_VALUES[at])
+        } else {
+            style.marks[at - LOOKS] = some(true)
+        }
+    }
+    let made = try restyled(mut vm, text, style)
+    vm.put_r(this, 0, made)
+    return this
+}
+
+//@ net/minecraft/network/chat/MutableComponent.withStyle(Lnet/minecraft/ChatFormatting;)Lnet/minecraft/network/chat/MutableComponent;
+pub fn with_look(vm: mut Vm, this: Ref, look: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return try look_like(mut vm, this, [look])
+}
+
+//@ net/minecraft/network/chat/MutableComponent.withStyle([Lnet/minecraft/ChatFormatting;)Lnet/minecraft/network/chat/MutableComponent;
+pub fn with_looks(vm: mut Vm, this: Ref, looks: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let all = try each(mut vm, looks)
+    return try look_like(mut vm, this, all)
+}
