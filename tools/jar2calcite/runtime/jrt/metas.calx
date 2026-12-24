@@ -1,7 +1,7 @@
 module jrt.metas
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{ARMOR_TRIM, AXOLOTL_VARIANT, BANNER_PATTERN, BOOK_GENERATION, CRAFT_META_BOOK, FIREWORK_EFFECT, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, ITEM_STACK, POTION_EFFECT, TROPICAL_FISH_PATTERN, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.classes.{ARMOR_TRIM, AXOLOTL_VARIANT, BANNER_PATTERN, BOOK_GENERATION, CRAFT_META_BOOK, FIREWORK_EFFECT, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, ITEM_STACK, NULL_POINTER_EXCEPTION, POTION_EFFECT, TROPICAL_FISH_PATTERN, UNSUPPORTED_OPERATION_EXCEPTION}
 import jrt.colors.{dye_name, dye_ref, firework_ref, firework_tag, rgb_of, solid}
 import jrt.component_forms.{only}
 import jrt.entries.{entry_key}
@@ -152,7 +152,8 @@ pub fn set_note_sound(vm: mut Vm, this: Ref, key: Ref) ! Thrown {
     try put_part(mut vm, this, "note_block_sound", t)
 }
 
-// Books. A written one's pages are components, and one still being written has plain text.
+// Books. A written one's pages are components, however many, and one still being written has plain text and
+// neither a title, an author nor a generation.
 
 const WRITTEN: str = "written_book_content"
 const WRITABLE: str = "writable_book_content"
@@ -180,14 +181,23 @@ pub fn pages_of(vm: Vm, this: Ref) -> List<Tag> ! Thrown {
 
 pub fn put_pages(vm: mut Vm, this: Ref, pages: own List<Tag>) ! Thrown {
     var all = pages
-    all.truncate(MOST_PAGES)
-    try put_any_pages(mut vm, this, all)
-}
-
-/// The pages as they are, however many there are.
-pub fn put_any_pages(vm: mut Vm, this: Ref, all: List<Tag>) ! Thrown {
     let part = book_part(vm, this)
-    try put_sub(mut vm, this, part, "pages", if all.is_empty() { none } else { some(Tag.List(all.map(|p| only("raw", p.copy())))) })
+    if part == WRITABLE {
+        all.truncate(MOST_PAGES)
+    }
+    let t: Tag? = if all.is_empty() { none } else { some(Tag.List(all.map(|p| only("raw", p.copy())))) }
+    if part == WRITTEN {
+        try put_written(mut vm, this, "pages", t)
+        return
+    }
+    // Without a page it keeps the component, with nothing in it.
+    var m = compound((try stack_of(vm, this)).part(part))
+    if let pages_now = t {
+        m.insert("pages", pages_now)
+    } else {
+        _ = m.remove("pages")
+    }
+    try put_part(mut vm, this, part, some(Tag.Compound(m)))
 }
 
 fn shortened(text: String, most: usize) -> String {
@@ -245,7 +255,9 @@ fn check_page(vm: mut Vm, page: i32, n: usize) ! Thrown {
 //@ org/bukkit/inventory/meta/WritableBookMeta.getPage(I)Ljava/lang/String;
 pub fn get_page(vm: mut Vm, this: Ref, page: i32) -> Ref ! Thrown {
     let all = try pages_of(vm, this)
-    try check_page(mut vm, page, all.len())
+    if page < 1 or usize.wrap(page) > all.len() {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Invalid page number ({page})")
+    }
     let text = page_text(vm, this, all[usize.wrap(page) - 1])
     return vm.new_text(text)
 }
@@ -279,6 +291,9 @@ fn add_texts(vm: mut Vm, this: Ref, texts: List<Ref>, first: bool) ! Thrown {
 
 //@ org/bukkit/inventory/meta/WritableBookMeta.setPages(Ljava/util/List;)V
 pub fn set_pages(vm: mut Vm, this: Ref, pages: Ref) ! Thrown {
+    if pages == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"java.util.List.isEmpty()\" because \"pages\" is null")
+    }
     let texts = try elements(mut vm, pages)
     try add_texts(mut vm, this, texts, true)
 }
@@ -329,6 +344,11 @@ fn add_components(vm: mut Vm, this: Ref, more: List<Ref>, first: bool) ! Thrown 
 
 //@ org/bukkit/inventory/meta/BookMeta.pages(Ljava/util/List;)Lorg/bukkit/inventory/meta/BookMeta;
 pub fn set_pages_components(vm: mut Vm, this: Ref, all: Ref) -> Ref ! Thrown {
+    if all == NULL {
+        // It lets go of the pages it has before it looks.
+        try put_pages(mut vm, this, List<Tag>())
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"java.util.List.iterator()\" because \"pages\" is null")
+    }
     let more = try elements(mut vm, all)
     try add_components(mut vm, this, more, true)
     return this
@@ -349,6 +369,9 @@ pub fn add_pages(vm: mut Vm, this: Ref, all: Ref) ! Thrown {
 
 // Minecraft wants a title and an author of a written book, even if they're empty.
 fn put_written(vm: mut Vm, this: Ref, name: str, value: own Tag?) ! Thrown {
+    if book_part(vm, this) == WRITABLE {
+        return
+    }
     var m = compound((try stack_of(vm, this)).part(WRITTEN))
     if let t = value {
         m.insert(String(name), if name == "title" { only("raw", t) } else { t })
@@ -383,15 +406,23 @@ pub fn get_title(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 
 //@ org/bukkit/inventory/meta/BookMeta.setTitle(Ljava/lang/String;)Z
 pub fn set_title(vm: mut Vm, this: Ref, title: Ref) -> bool ! Thrown {
-    if title == NULL {
-        try put_written(mut vm, this, "title", none)
-        return true
-    }
-    let text = try vm.text(title)
-    if text.utf16_len() > TITLE_LENGTH {
+    let text: String? = if title == NULL { none } else { some(try vm.text(title)) }
+    return try put_title(mut vm, this, text)
+}
+
+// Whether it's the book's title now, which one that's too long isn't.
+fn put_title(vm: mut Vm, this: Ref, title: String?) -> bool ! Thrown {
+    if book_part(vm, this) == WRITABLE {
         return false
     }
-    try put_written(mut vm, this, "title", some(Tag.String(text)))
+    if let text = title {
+        if text.utf16_len() > TITLE_LENGTH {
+            return false
+        }
+        try put_written(mut vm, this, "title", some(Tag.String(text.copy())))
+        return true
+    }
+    try put_written(mut vm, this, "title", none)
     return true
 }
 
@@ -404,7 +435,7 @@ pub fn title_component(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 //@ org/bukkit/inventory/meta/BookMeta.title(Lnet/kyori/adventure/text/Component;)Lorg/bukkit/inventory/meta/BookMeta;
 pub fn set_title_component(vm: mut Vm, this: Ref, to: Ref) -> Ref ! Thrown {
     let t = try component_tag(vm, to)
-    try put_written(mut vm, this, "title", if let c = t { some(Tag.String(tag_text(c))) } else { none })
+    _ = try put_title(mut vm, this, if let c = t { some(tag_text(c)) } else { none })
     return this
 }
 
