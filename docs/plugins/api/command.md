@@ -132,3 +132,21 @@ int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 ```
 
 Result: `bytes`. An NBT list of strings, without a `/`.
+
+## argument_look
+
+Looks at one argument of a command, for a plugin that reads its commands itself. `read` says how far Minecraft's reader gets at a place in a text and what it makes of it, or what's wrong and where. `suggest` says what Minecraft completes there, `find` which entities, profiles or place it means for whoever asks, and `test` whether a predicate holds for a block or an item. It changes nothing. Whether selectors may be used is the caller's word, `selectors` under `by`: the server doesn't check a permission. The commands guide lists what to ask and what comes back. Returns `bad_argument` for a question or a type there isn't, `stale_handle` for an entity or a world that's gone, `budget_exceeded` for a text of more than 32,767 UTF-16 units or a selector that picks more than 65,536 entities, and `wrong_phase` where the server is in the middle of something and can't look around. A native plugin gets `unsupported` for `find` of a `game_profile`, which may have to wait for Mojang's answer.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 440 | 1.21 | server | `whole_world` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_argument_look(uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `ask` | `bytes` | What to look at, an NBT compound. |
+
+Result: `bytes`. What it is, an NBT compound.

@@ -132,3 +132,21 @@ int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 ```
 
 结果： `bytes`. 由字符串组成的 NBT 列表，不带 `/`。
+
+## argument_look
+
+查看命令中的单个参数，供自行读取命令的插件使用。`read` 给出 Minecraft 的读取器从文本某处能读到哪里、读出了什么，或者哪里出了什么错。`suggest` 给出 Minecraft 在该处的补全，`find` 给出它对询问者来说指的是哪些实体、玩家档案或哪个位置，`test` 给出谓词对某个方块或物品是否成立。它不改变任何东西。能否使用选择器由调用方通过 `by` 中的 `selectors` 决定：服务器不检查权限。可以问什么、会得到什么，见命令指南。问题或类型不存在时返回 `bad_argument`，实体或世界已不存在时返回 `stale_handle`，文本超过 32,767 个 UTF-16 单元或选择器选中超过 65,536 个实体时返回 `budget_exceeded`，服务器正处理到一半、无法查看周围时返回 `wrong_phase`。对 `game_profile` 使用 `find` 可能要等待 Mojang 的回应，因此原生插件会得到 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 440 | 1.21 | server | `whole_world` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_argument_look(uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `ask` | `bytes` | 要查看的内容，一个 NBT compound。 |
+
+结果： `bytes`. 结果，一个 NBT compound。

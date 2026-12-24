@@ -96,7 +96,7 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 | `arg_parsed<T>(cmd, name)` | `T.parse_arg` で読み取ったプラグイン独自の引数。 |
 | `need(value, name)` | 値。必須の引数がない場合は「missing argument」という失敗。 |
 | `reply(ctx, text, failure)` | 送信者に `text` を送ります。`failure` が true の場合は赤字です。 |
-| `suggest(ctx, options)` | 補完要求に応答します。先頭の 1000 個の候補が送られ、引数全体を置き換えます。`greedy` の引数の後ろの単語を補完するには、`options` と、その単語より前の UTF-16 単位の数 `from` を持つコンパウンドを出力に設定します。 |
+| `suggest(ctx, options)` | 補完要求に応答します。先頭の 1000 個の候補が送られ、引数全体を置き換えます。`greedy` の引数の後ろの単語を補完するには、`options` と、その単語より前の UTF-16 単位の数 `from` を持つコンパウンドを出力に設定します。そこでは、候補をコンパウンドにすることもできます。中身は `text`、テキストコンポーネントの `tooltip`、並べ替えに使う `number` です。 |
 | `command_spec(path, args, optional_from, permission, scope)` | `command_register` が受け取る仕様を組み立てます。各引数は `arg_spec` で組み立てます。 |
 
 `arg_` で始まるヘルパーは、指定されなかった引数には `none` を返し、その型として読み取れない引数には `Text` で失敗します。
@@ -153,6 +153,83 @@ impl Part for KitCommand {
 
 パス `["/set"]` または `@command("/set")` で登録したコマンドは、チャットでは `//set`、プラグイン ID を付けると `/<plugin>:/set` になります。コンソールと RCON は行の先頭の `/` を 1 つ取り除くので、そこでも `//set` と入力します。関数ファイルの行は `/` で始められないので、`<plugin>:/set` と書いてください。`command_run_console` は渡された行をそのまま使うので、そこでは `/set` と書きます。古いサーバーはこのような名前を `bad_layout` で拒否します。
 
+### 引数を 1 つだけ調べる {#one-argument-by-itself}
+
+`whole_world` を持ち、コマンドを自分のコードで読むプラグインは、引数 1 つをサーバーに調べさせることができます。コマンドを `greedy_string` で登録し、行の各部分を `argument_look` に尋ねます。サーバーは自身のコマンドの読み取りと補完で答えるので、セレクター、ブロック、アイテムはバニラと同じように読まれ、エラーも同じです。次のコードは、セレクターが指すプレイヤーを見つけます：
+
+```calx
+import calcite.{AbiError, Entity, ServerCtx}
+import calcite.kit.{to_bytes}
+import std.nbt.{Tag, decode_any}
+
+pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<Entity> ! AbiError {
+    var props = LinkedMap<String, Tag>()
+    props.insert(String("players"), Tag.Byte(1))
+    var by = LinkedMap<String, Tag>()
+    by.insert(String("entity"), Tag.Long(i64.wrap(who.raw)))
+    by.insert(String("selectors"), Tag.Byte(1))
+    var ask = LinkedMap<String, Tag>()
+    ask.insert(String("do"), Tag.String(String("find")))
+    ask.insert(String("type"), Tag.String(String("entity")))
+    ask.insert(String("props"), Tag.Compound(props))
+    ask.insert(String("text"), Tag.String(line.copy()))
+    ask.insert(String("at"), Tag.Int(at))
+    ask.insert(String("by"), Tag.Compound(by))
+    let bytes = try ctx.argument_look(to_bytes(Tag.Compound(ask)))
+    var start: usize = 0
+    let ok(said) = decode_any(bytes, mut start) else return []
+    let Tag.LongArray(found) = said.get("found") ?? Tag.End else return []
+    return found.map(|raw| Entity { raw: u64.wrap(raw) })
+}
+```
+
+質問は NBT コンパウンドです：
+
+| キー | 内容 |
+| --- | --- |
+| `do` | `read`、`suggest`、`find`、`test` のいずれか。 |
+| `type` | 引数の種類。`entity` や `block_predicate` など、`score_holder` を除くバニラのすべての種類。Brigadier の文字列は `word`、`quoted_string`、`greedy_string` です。 |
+| `props` | 種類ごとの設定。仕様と同じです。`vec3` と `vec2` は byte の `center` も受け取り、0 にすると整数をそのまま使い、ブロックの中央に移しません。`time` は `min` を受け取ります。 |
+| `text` | 行。最大 32,767 UTF-16 単位。 |
+| `at` | `text` の中で引数が始まる位置。省略すると 0。 |
+| `by` | 尋ねる人のコンパウンド：エンティティのハンドル `entity`、その場所でない場合の `world`、`pos`、`turn`（ヨーとピッチ）、`@a` などのセレクターを使えるなら 1 にする byte の `selectors`。サーバーはそのパーミッションを確認しないので、先に確認してください。`by` がなければ、セレクターを使えないコンソールになります。 |
+| `world`、`pos` | `block_predicate` で調べるブロック。 |
+| `item` | `item_predicate` で調べるスタック。 |
+
+答えもコンパウンドです：
+
+| `do` | 答え |
+| --- | --- |
+| `read` | `text` の中で引数が終わる位置 `end` と、その内容 `value`。後で探すものを指す引数には `value` がありません。 |
+| `suggest` | `options`。それぞれに `text` があり、説明があれば `tooltip`、数値なら `number` も付きます。`start` と `end` は、候補が置き換える `text` の範囲です。最初の 16,384 個を返し、それより多いときは `total` が総数を示します。 |
+| `find` | `found`：セレクターが選ぶエンティティのハンドル、`game_profile` の各プレイヤーの `uuid` と `name`、座標が指す場所、`rotation` のヨーとピッチ、`angle` の数値、またはセレクターが選ぶ名前を入れた `message` のテキスト。 |
+| `test` | `passed`：1 か 0。ロードされていないチャンクのブロックでは -1。 |
+
+引数が読めない場合や、指すはずの 1 体のエンティティがいない場合、答えには `error`（バニラのメッセージのテキストコンポーネント）と `cursor`（`text` の中の位置、なければ -1）だけが入ります。位置は Brigadier と同じく UTF-16 単位で数えます。
+
+### プレイヤーに見せるもの {#what-a-player-is-shown}
+
+クライアントは、サーバーから送られたコマンドのツリーを使ってコマンドを補完し、確認します。`greedy_string` を受け取って行を自分で読むプラグインも、コマンドの本当の引数をクライアントに見せることができます。プレイヤーのクライアントにコマンドが送られる直前に、毎回 `"commands_sent"` が `trees` 付きで発生します。`trees` は最初は空のリストです。別の形で見せたいコマンドごとにコンパウンドを 1 つ追加し、ほかのプラグインが追加したものは残してください：
+
+| キー | 内容 |
+| --- | --- |
+| `commands` | `command_register` が返したコマンドのハンドルのリスト。 |
+| `nodes` | ツリーのノードのリスト。最初はコマンド自身です。空にすると、そのコマンドはプレイヤーに表示されません。 |
+
+ノードはコンパウンドです：
+
+| キー | 内容 |
+| --- | --- |
+| `name` | 単語、または引数の名前。 |
+| `parser`、`props` | 引数の種類とその設定。`argument_look` と同じです。`pattern`、`score_holder`、およびルート、スロットソース、数値プロバイダーの種類は表示できません。`parser` のないノードは単語です。 |
+| `suggest` | 仕様と同じく、`ask_server` にするとプラグインが引数を補完します。 |
+| `runs` | コマンドがここで終わってよいなら byte の 1。 |
+| `restricted` | 使えないプレイヤーがいるなら byte の 1。チャットのクリックで実行する前に、クライアントが確認します。 |
+| `children` | 後に続けられるノードの、`nodes` でのインデックス。 |
+| `redirect` | このノードの後に続く子を持つノードのインデックス。-1 なら、`execute run` の後のようにすべてのコマンドが続きます。 |
+
+サーバーは引き続き、登録されたとおりにコマンドを読みます。そのため、誰が実行できるかはこれでは決まりません。循環しているツリーや、存在しないパーサーを持つツリーなど、クライアントが使えないものは除外され、ログに警告が出ます。その場合、プレイヤーには登録時の引数が表示されます。1 人のプレイヤーに送るツリーは、合わせて 8,192 ノードまでです。
+
 ## パーミッションノード {#permission-nodes}
 
 `@permission("node")` は空の構造体に付け、読み込み時にノードを登録します。構造体には `node()` と、`permission_check` を呼び出す `check(ctx, player)` が追加されます。ノードは 1 から 128 バイトの小文字の英字、数字、`_`、`-` からなり、`homes.use` や `homes.admin.reload` のようにドットで区切った部分で構成されます。
@@ -180,6 +257,7 @@ impl Part for KitCommand {
 | `command_run_console(line)` | `/` なしのコマンドをキューに入れ、バリアでコンソールとして実行します。失敗した呼び出しのコマンドは破棄されます。`"player_quit"` の中で求めたコマンドは、プレイヤーがまだいる間に実行され、プレイヤーへの変更は保存されます。グローバルインスタンス。`console` が必要です。この権限はあらゆるコマンドを実行できるため、`require-trusted-plugins=true` の場合は、サーバー管理者が[付与する](capabilities-and-budgets.md#capabilities)か、プラグインを信頼する必要があります。 | 空行または改行を含む場合は `bad_argument`。呼び出しの効果予算を使い切った場合は `budget_exceeded`。 |
 | `command_add(spec)` | プラグインの読み込み後に、`command_register` と同じ仕様でコマンドを登録します。プレイヤーは遅くとも次のティックから使えます。失敗した呼び出しでは登録されません。グローバルインスタンス。 | `command_register` と同じ。コマンドが 4096 個を超えると `budget_exceeded`。 |
 | `command_remove(command)` | プラグインが登録したコマンドを取り消します。グローバルインスタンス。 | 持っていないコマンドなら `stale_handle`。 |
+| `argument_look(ask)` | サーバー自身のコマンドと同じように、[引数を 1 つだけ](#one-argument-by-itself)読み、補完し、探し、または判定します。何も変更しません。サーバースコープ専用です。 | 存在しない質問や種類、テキストの外の `at` には `bad_argument`。なくなったエンティティやワールドには `stale_handle`。32,767 UTF-16 単位を超えるテキストや、65,536 を超えるエンティティを選ぶセレクターには `budget_exceeded`。サーバーが何かの途中で周りを調べられないときは `wrong_phase`。ネイティブプラグインが `game_profile` の `find` を求めた場合は、Mojang への問い合わせが必要になりうるため `unsupported`。 |
 | `command_names()` | サーバー自身のものとプラグインのもの、すべてのコマンドの名前を文字列の NBT リストで返します。プラグインのコマンドは `<名前空間>:<名前>` の形でも含まれます。リージョン、グローバルインスタンス、net。 | ロード中は `wrong_phase`。 |
 | `player_run_command(player, line)` | `/` なしのコマンドをキューに入れ、バリアでプレイヤーとして実行します。本人が入力したのと同じですが、`"command_preprocess"` は発生しません。同じ呼び出しで取り消しても、求めた時点の権限で実行されます。リージョンまたはグローバルインスタンス。`player_admin` が必要です。 | 空の行や改行を含む行は `bad_argument`。いなくなったプレイヤーは `stale_handle`。 |
 | `permission_register(node, granted_to)` | ノードをその `PermissionDefault` とともに登録します。再度登録すると既定値が変わります。`@permission` がこれを呼び出します。グローバルインスタンスで、読み込みフェーズのみ。 | 無効なノード、または 5 を超える既定値は `bad_argument`。ほかのプラグインが登録したノードは `conflict`。読み込み後は `wrong_phase`。 |

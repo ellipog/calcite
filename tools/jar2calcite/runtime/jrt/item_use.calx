@@ -1,0 +1,158 @@
+module jrt.item_use
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CRAFT_ITEM_STACK, CRAFT_PLAYER, ILLEGAL_ARGUMENT_EXCEPTION, PLAYER_ITEM_BREAK_EVENT, PLAYER_ITEM_DAMAGE_EVENT}
+import jrt.entities.{here, uuid_of}
+import jrt.entity_host.{act, act_on}
+import jrt.entity_parts.{item_of}
+import jrt.enums_bukkit.{constant_name}
+import jrt.equipment.{gear_slot, slot_name}
+import jrt.events.{new_event}
+import jrt.items.{clone, empty, get_amount, levels_in, put_damage}
+import jrt.materials.{durability_of}
+import jrt.player_events.{tell}
+import jrt.players.{get_game_mode}
+import jrt.slots.{set_stack, stack_of}
+import jrt.stack.{Stack}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// Somebody using what they hold, as they eat, draw a bow or hold up a shield, and what wears down as it's
+// used.
+
+// 0 for the main hand and 1 for the other.
+fn hand_number(vm: mut Vm, hand: Ref) -> i32 ! Thrown {
+    let name = try constant_name(vm, hand)
+    return match name {
+        "HAND" => 0,
+        "OFF_HAND" => 1,
+        _ => fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "EquipmentSlot.{name} is not a hand"),
+    }
+}
+
+//@ org/bukkit/entity/LivingEntity.startUsingItem(Lorg/bukkit/inventory/EquipmentSlot;)V
+pub fn start_using(vm: mut Vm, this: Ref, hand: Ref) ! Thrown {
+    let number = try hand_number(mut vm, hand)
+    let who = (try here(mut vm, this)) else return
+    _ = act(mut vm.host, who, "use", [("do", Tag.String("start")), ("hand", Tag.Int(number))])
+}
+
+//@ org/bukkit/entity/LivingEntity.clearActiveItem()V = stop
+//@ org/bukkit/entity/LivingEntity.completeUsingActiveItem()V = finish
+pub fn end_using(vm: mut Vm, way: str, this: Ref) ! Thrown {
+    let who = (try here(mut vm, this)) else return
+    _ = act(mut vm.host, who, "use", [("do", Tag.String(String(way)))])
+}
+
+//@ org/bukkit/entity/LivingEntity.setActiveItemRemainingTime(I)V
+//@ org/bukkit/entity/LivingEntity.setItemInUseTicks(I)V
+pub fn set_using_left(vm: mut Vm, this: Ref, ticks: i32) ! Thrown {
+    let who = (try here(mut vm, this)) else return
+    _ = act(mut vm.host, who, "use", [("ticks", Tag.Int(ticks))])
+}
+
+/// Shows it flying to somebody as if they took it. It stays where it is, but clients have it no more.
+//@ org/bukkit/entity/LivingEntity.playPickupItemAnimation(Lorg/bukkit/entity/Item;I)V
+pub fn show_taken(vm: mut Vm, this: Ref, item: Ref, amount: i32) ! Thrown {
+    let which = try uuid_of(vm, item)
+    let who = (try here(mut vm, this)) else return
+    _ = act_on(mut vm.host, who, "pickup", which, [("amount", Tag.Int(amount))])
+}
+
+//@ org/bukkit/entity/LivingEntity.playPickupItemAnimation(Lorg/bukkit/entity/Item;)V
+pub fn show_all_taken(vm: mut Vm, this: Ref, item: Ref) ! Thrown {
+    let stack = try item_of(mut vm, "Item", item)
+    let amount = try get_amount(vm, stack)
+    try show_taken(mut vm, this, item, amount)
+}
+
+// Wear.
+
+/// What it wears or holds there, by the server's rules: a creative player's doesn't wear, and one that's
+/// used up breaks for everybody to see.
+//@ org/bukkit/entity/LivingEntity.damageItemStack(Lorg/bukkit/inventory/EquipmentSlot;I)V
+pub fn wear_slot(vm: mut Vm, this: Ref, slot: Ref, amount: i32) ! Thrown {
+    let place = gear_slot(try slot_name(vm, slot))
+    let who = (try here(mut vm, this)) else return
+    _ = act(mut vm.host, who, "wear", [("slot", Tag.Int(place)), ("amount", Tag.Int(amount))])
+}
+
+// How much of the wear unbreaking leaves: each point may be let off, one of armor less often.
+fn let_off(vm: mut Vm, s: Stack, amount: i32) -> i32 {
+    let levels = levels_in(s, "enchantments")
+    let level = levels.find("minecraft:unbreaking")?.as_int() ?? 0
+    if level <= 0 {
+        return amount
+    }
+    let is_armor = ["_helmet", "_chestplate", "_leggings", "_boots"].any(|part| s.id.ends_with(part))
+    let whole = level.min(255)
+    var left = 0
+    for _ in 0..amount.min(100_000) {
+        // By level n, n of n + 1 tools' points are let off, and of armor's only two of five of those.
+        let spared = i64.wrap(vm.host.random_bits() >> 33) % (whole + 1) < whole and (not is_armor or i64.wrap(vm.host.random_bits() >> 33) % 5 < 2)
+        if not spared {
+            left += 1
+        }
+    }
+    return left
+}
+
+/// A stack of nobody's own is copied first, and one that an inventory has changes there.
+//@ org/bukkit/entity/LivingEntity.damageItemStack(Lorg/bukkit/inventory/ItemStack;I)Lorg/bukkit/inventory/ItemStack;
+pub fn wear_stack(vm: mut Vm, this: Ref, item: Ref, amount: i32) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if item == NULL {
+        return empty(mut vm)
+    }
+    return try worn_by(mut vm, item, amount, this)
+}
+
+//@ org/bukkit/inventory/ItemStack.damage(ILorg/bukkit/entity/LivingEntity;)Lorg/bukkit/inventory/ItemStack;
+pub fn worn_by(vm: mut Vm, item: Ref, amount: i32, who: Ref) -> Ref ! Thrown {
+    try vm.not_null(who)
+    let out = if (try vm.class_of(item)) == CRAFT_ITEM_STACK { item } else { try clone(mut vm, item) }
+    var s = try stack_of(vm, out)
+    let most = s.int_part("max_damage") ?? durability_of(mut vm, s.id)
+    if s.is_empty() or most <= 0 or s.has("unbreakable") {
+        return out
+    }
+    let is_player = vm.is_a(who, CRAFT_PLAYER)
+    if is_player {
+        let mode = try get_game_mode(mut vm, who)
+        if (try constant_name(vm, mode)) == "CREATIVE" {
+            return out
+        }
+    }
+    var wear = let_off(mut vm, s, amount)
+    if wear <= 0 {
+        return out
+    }
+    if is_player {
+        let event = new_event(mut vm, PLAYER_ITEM_DAMAGE_EVENT, who)
+        vm.put_r(event, 2, out)
+        vm.put_i(event, 2, wear)
+        vm.put_i(event, 3, amount)
+        let is_off = tell(mut vm, event)
+        wear = vm.peek_i(event, 2)
+        if is_off or wear <= 0 {
+            return out
+        }
+        s = try stack_of(vm, out)
+    }
+    let now = i64(s.int_part("damage") ?? 0) + i64(wear)
+    if now < i64(most) {
+        put_damage(mut vm, mut s, i32.wrap(now))
+        try set_stack(mut vm, out, s)
+        return out
+    }
+    if is_player and s.count == 1 {
+        let event = new_event(mut vm, PLAYER_ITEM_BREAK_EVENT, who)
+        vm.put_r(event, 2, out)
+        _ = tell(mut vm, event)
+    }
+    // One of them breaks, and the next is as good as new.
+    s.count -= 1
+    put_damage(mut vm, mut s, 0)
+    try set_stack(mut vm, out, if s.count > 0 { s } else { Stack() })
+    return out
+}

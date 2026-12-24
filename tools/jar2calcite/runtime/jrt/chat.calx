@@ -262,6 +262,36 @@ impl Node {
         return false
     }
 
+    /// Adds what it has of the plugin's: the renderers of its virtual components and what those are given.
+    pub fn renderers(self, out: mut List<Ref>) {
+        match self.contents {
+            Rendered(r) => {
+                out.push(r.context)
+                out.push(r.renderer)
+            },
+            Virtual(o) => o.inside.value.renderers(mut out),
+            Translatable(t) => {
+                for a in t.args {
+                    a.renderers(mut out)
+                }
+            },
+            Selector(_, separator) => renderers_of(separator, mut out),
+            Nbt(t) => renderers_of(t.separator, mut out),
+            Object(o) => renderers_of(o.fallback, mut out),
+            Text(_) | Keybind(_) | Score(_, _, _) | Literal(_) => {},
+        }
+        if let hover = self.style.hover {
+            match hover {
+                Text(n) => n.value.renderers(mut out),
+                Entity(e) => renderers_of(e.name, mut out),
+                Item(_) | Achievement(_) => {},
+            }
+        }
+        for e in self.extra {
+            e.renderers(mut out)
+        }
+    }
+
     /// Adds a piece after it.
     pub fn add(mut self, more: own Node) {
         if not more.is_nothing() {
@@ -272,52 +302,84 @@ impl Node {
     /// `Component.compact()`: the same text in the fewest pieces. `around` is the style of what it
     /// goes in, whose parts it needn't repeat.
     pub fn compact(self, around: Style?) -> Node {
-        let style = if let a = around { self.style.without(a) } else { self.style.copy() }
-        if self.extra.len() == 1 and self.has_no_text() {
-            // Only a wrapper, so its one child takes its place.
-            var child = self.extra[0].copy()
-            child.style = child.style.over(style)
-            return child.compact(none)
-        }
-        var out = Node { contents: self.contents.copy(), style: style }
-        let whole = if let a = around { out.style.over(a) } else { out.style.copy() }
-        var rest: List<Node> = []
-        for e in self.extra {
-            let child = e.compact(some(whole.copy()))
-            if not (child.extra.is_empty() and child.has_no_text()) {
-                rest.push(child)
-            }
-        }
-        // Text at the front that looks the same goes in this one's own text.
-        if let Text(own_text) = mut out.contents {
-            while not rest.is_empty() and rest[0].style.over(whole) == whole {
-                if let Text(t) = rest[0].contents {
-                    own_text.push_str(t)
-                } else {
-                    break
-                }
-                let first = rest.remove(0)
-                for (i, e) in first.extra.enumerate() {
-                    rest.insert(i, e.copy())
-                }
-            }
-        }
-        // And text next to text that looks the same goes together.
-        for next in rest {
-            if let last = out.extra.pop() {
-                if let both = joined(last, next, whole) {
-                    out.extra.push(both)
-                    continue
-                }
-                out.extra.push(last)
-            }
-            out.extra.push(next.copy())
-        }
+        var out = self.copy()
+        out.shrink(around.copy() ?? Style())
         return out
     }
 
-    /// The text with nothing about how it looks. A translation is its fallback or its key: `with_words` of
-    /// `jrt.flattener` puts the server's words in first.
+    // This one calls itself for each piece in a piece, and the stack a plugin has is small. So what
+    // takes much of that is in functions of its own.
+    fn shrink(mut self, around: Style) {
+        let whole = self.unwrap(around)
+        for i in 0..self.extra.len() {
+            self.extra[i].shrink(whole)
+        }
+        self.join_up(whole)
+    }
+
+    // Takes off what's around it already. Gives the style that its pieces have around them.
+    @noinline
+    fn unwrap(mut self, around: Style) -> Style {
+        self.style = self.style.without(around)
+        if self.extra.len() != 1 or not self.has_no_text() {
+            return self.style.over(around)
+        }
+        // Only a wrapper, so its one child takes its place, and what's around that is in it now.
+        while self.extra.len() == 1 and self.has_no_text() {
+            var child = self.extra.remove(0)
+            child.style = child.style.over(self.style)
+            self = child
+        }
+        return self.style.copy()
+    }
+
+    // Leaves out the pieces with nothing in them, and puts text that looks the same together.
+    @noinline
+    fn join_up(mut self, whole: Style) {
+        self.extra.retain(|e| not (e.extra.is_empty() and e.has_no_text()))
+        while self.takes_first(whole) {
+            var first = self.extra.remove(0)
+            if let Text(own_text) = mut self.contents {
+                own_text.push_str(first.text_of())
+            }
+            while let e = first.extra.pop() {
+                self.extra.insert(0, e)
+            }
+        }
+        var done: List<Node> = []
+        self.extra.reverse()
+        while let next = self.extra.pop() {
+            let at = done.len()
+            if at > 0 and goes_on(done[at - 1], next, whole) {
+                if let Text(before) = mut done[at - 1].contents {
+                    before.push_str(next.text_of())
+                }
+                done[at - 1].extra = next.extra
+            } else {
+                done.push(next)
+            }
+        }
+        self.extra = done
+    }
+
+    // Whether the first piece is text that looks like this one's own, and can go in that.
+    fn takes_first(self, whole: Style) -> bool {
+        if self.extra.is_empty() or not self.is_text() or not self.extra[0].is_text() {
+            return false
+        }
+        return self.extra[0].style.over(whole) == whole
+    }
+
+    fn is_text(self) -> bool {
+        return if let Text(_) = self.contents { true } else { false }
+    }
+
+    fn text_of(self) -> String {
+        return if let Text(t) = self.contents { t.copy() } else { String() }
+    }
+
+    /// The text with nothing about how it looks, as `PlainTextComponentSerializer` has it. A
+    /// translation is its fallback or its key, since the client has the words.
     pub fn plain(self) -> String {
         var out = String()
         self.add_plain(mut out)
@@ -331,7 +393,7 @@ impl Node {
         }
     }
 
-    /// What it says by itself, without what's in it. A translation is its fallback or its key.
+    /// The text of its own, without its children's.
     pub fn own_text(self) -> String {
         return match self.contents {
             Text(t) => t.copy(),
@@ -348,12 +410,22 @@ impl Node {
         }
     }
 
-    /// Its text with all that's after it.
-    pub fn say(self, out: mut String) {
-        out.push_str(self.own_text())
-        for e in self.extra {
-            e.say(mut out)
+    /// Each piece of its text with the style it's shown in.
+    pub fn runs(self, around: Style, out: mut List<(String, Style)>) {
+        let whole = self.style.over(around)
+        let t = self.own_text()
+        if not t.is_empty() {
+            out.push((t, whole.copy()))
         }
+        for e in self.extra {
+            e.runs(whole, mut out)
+        }
+    }
+}
+
+fn renderers_of(n: Box<Node>?, out: mut List<Ref>) {
+    if let node = n {
+        node.value.renderers(mut out)
     }
 }
 
@@ -363,13 +435,8 @@ pub fn short_key(key: String) -> String {
 }
 
 // Two pieces beside each other in text that looks like `whole`, as one, if they look the same.
-fn joined(a: Node, b: Node, whole: Style) -> Node? {
-    let Text(first) = a.contents else return none
-    let Text(second) = b.contents else return none
-    if not a.extra.is_empty() or a.style.over(whole) != b.style.over(whole) {
-        return none
-    }
-    return some(Node { contents: Contents.Text("{first}{second}"), style: a.style.copy(), extra: b.extra.copy() })
+fn goes_on(a: Node, b: Node, whole: Style) -> bool {
+    return a.is_text() and b.is_text() and a.extra.is_empty() and a.style.over(whole) == b.style.over(whole)
 }
 
 // Writing Minecraft's JSON, in the order Adventure's Gson serializer writes it. It follows
