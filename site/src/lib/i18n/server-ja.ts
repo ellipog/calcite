@@ -2,14 +2,22 @@ import type { ServerDict } from './server-en';
 
 export const SERVER_JA: ServerDict = {
 	site: {
-		title: 'calcite · Calx で書かれた Minecraft サーバー',
-		description: 'Linux、macOS、Windows 用の Minecraft: Java Edition サーバーを設定し、ワールド生成速度を Pumpkin、バニラ、Paper、C2ME と比較できます。',
+		title: 'Calcite: ワールド生成が速い Minecraft Java サーバー',
+		description: 'Windows、Linux、macOS 用の Minecraft: Java Edition サーバーです。設定方法を確認し、ワールド生成速度を Pumpkin、バニラ、Paper、C2ME と比較できます。',
 		lead: 'Calx でゼロから書いた Minecraft: Java Edition サーバーです。',
 		suffix: ' · calcite Minecraft サーバー',
 		notMojang: 'Minecraft の公式製品ではありません。Mojang または Microsoft によって承認・関連付けられたものではありません。',
 		skipToPage: '本文へ移動',
 		softwareSubCategory: 'Minecraft サーバー',
 		softwareRequirements: '参加には Minecraft が必要です',
+	},
+	search: {
+		download: {
+			title: 'Minecraft {version} 用 Calcite をダウンロード（Windows、Linux、macOS）',
+			description: 'Calcite は Minecraft: Java Edition {version} のサーバーです。Windows、Linux、macOS 版のダウンロードと、設定方法、動作要件。',
+		},
+		reference: '{title}（API リファレンス）',
+		guide: '{title}（プラグインガイド）',
 	},
 	pages: {
 		benchmarks: {
@@ -61,7 +69,7 @@ export const SERVER_JA: ServerDict = {
 		docs: 'ドキュメント',
 	},
 	docPage: {
-		groups: { running: 'サーバーの運用', plugins: 'プラグイン', reference: 'プラグイン ABI リファレンス（英語）' },
+		groups: { running: 'サーバーの運用', plugins: 'プラグイン', reference: 'プラグイン ABI リファレンス' },
 		colSetting: '設定',
 		colDefault: '既定値',
 		colWhatItDoes: '内容',

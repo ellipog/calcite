@@ -2,14 +2,22 @@ import type { ServerDict } from './server-en';
 
 export const SERVER_PT: ServerDict = {
 	site: {
-		title: 'calcite · um servidor de Minecraft escrito em Calx',
-		description: 'Configure um servidor de Minecraft: Java Edition para Linux, macOS ou Windows e compare a geração de mundos com Pumpkin, vanilla, Paper e C2ME.',
+		title: 'Calcite: servidor de Minecraft Java com geração de mundos rápida',
+		description: 'Um servidor de Minecraft: Java Edition para Windows, Linux e macOS. Configure-o e compare a geração de mundos com Pumpkin, vanilla, Paper e C2ME.',
 		lead: 'Um servidor de Minecraft: Java Edition escrito do zero em Calx.',
 		suffix: ' · servidor de Minecraft calcite',
 		notMojang: 'Não é um produto oficial do Minecraft, nem é aprovado ou associado à Mojang ou à Microsoft.',
 		skipToPage: 'Pular para o conteúdo',
 		softwareSubCategory: 'Servidor de Minecraft',
 		softwareRequirements: 'Minecraft para entrar',
+	},
+	search: {
+		download: {
+			title: 'Baixar Calcite para Minecraft {version} (Windows, Linux, macOS)',
+			description: 'Calcite é um servidor para Minecraft: Java Edition {version}. Baixe para Windows, Linux ou macOS e veja como configurar e do que ele precisa.',
+		},
+		reference: '{title} (referência da API)',
+		guide: '{title} (guia de plugins)',
 	},
 	pages: {
 		benchmarks: {
@@ -61,7 +69,7 @@ export const SERVER_PT: ServerDict = {
 		docs: 'A documentação',
 	},
 	docPage: {
-		groups: { running: 'Como rodar um servidor', plugins: 'Plugins', reference: 'Referência da ABI de plugins (em inglês)' },
+		groups: { running: 'Como rodar um servidor', plugins: 'Plugins', reference: 'Referência da ABI de plugins' },
 		colSetting: 'Configuração',
 		colDefault: 'Padrão',
 		colWhatItDoes: 'O que faz',

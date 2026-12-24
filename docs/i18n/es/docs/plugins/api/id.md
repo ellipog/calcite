@@ -1,6 +1,6 @@
 ---
 title: ID con espacio de nombres
-description: Funciones de calcite_v1 del grupo id.
+description: Busca bloques, objetos y demás por nombre, como minecraft:stone, para que un plugin siga funcionando cuando cambien los ID numéricos de Minecraft.
 ---
 
 # ID con espacio de nombres

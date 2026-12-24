@@ -8,11 +8,12 @@ import { CAMS, fade, view } from '@/lib/brand/terrain';
 import { openGraphLocale } from '@/lib/i18n/config';
 import { getServerDict } from '@/lib/i18n/server';
 import { bitsToPNG } from '@/lib/png';
+import { SITE } from '@/lib/site';
 
 // The card link previews show: the mark and the name over the world, seen from the ground, in one
 // ink, every dot a whole 2 × 2 pixels. The text is set, not dithered, as the brand has it.
 
-export const alt = 'calcite: a Minecraft server written in Calx';
+export const alt = SITE.title;
 export const size = { width: 1200, height: 630 };
 export const contentType = 'image/png';
 
@@ -21,7 +22,7 @@ const url = (png: Buffer) => `data:image/png;base64,${png.toString('base64')}`;
 export default async function Image(props?: { params?: Promise<{ locale?: string }> }) {
 	const locale = openGraphLocale((await props?.params)?.locale ?? 'en');
 	// The wordmark above the tagline already gives the site name.
-	const tagline = getServerDict(locale).site.title.replace(/^calcite · /, '');
+	const tagline = getServerDict(locale).site.title.replace(/^Calcite(?:: |：)/, '');
 	const fonts = join(process.cwd(), 'src/app/fonts');
 	const [display, mono] = await Promise.all([readFile(join(fonts, 'BricolageGrotesque-ExtraBold.ttf')), readFile(join(fonts, 'DMMono-Regular.ttf'))]);
 

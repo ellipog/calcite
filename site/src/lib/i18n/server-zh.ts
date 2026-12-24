@@ -2,14 +2,22 @@ import type { ServerDict } from './server-en';
 
 export const SERVER_ZH: ServerDict = {
 	site: {
-		title: 'calcite · 使用 Calx 编写的 Minecraft 服务端',
-		description: '配置适用于 Linux、macOS 和 Windows 的 Minecraft Java 版服务端，对比 Pumpkin、原版、Paper 和 C2ME 的世界生成速度。',
+		title: 'Calcite：世界生成快速的 Minecraft Java 版服务端',
+		description: '适用于 Windows、Linux 和 macOS 的 Minecraft Java 版服务端。了解如何配置，并对比 Pumpkin、原版、Paper 和 C2ME 的世界生成速度。',
 		lead: '用 Calx 从零编写的 Minecraft Java 版服务端。',
 		suffix: ' · calcite Minecraft 服务端',
 		notMojang: '非官方 Minecraft 产品。未经 Mojang 或 Microsoft 批准或与其关联。',
 		skipToPage: '跳至正文',
 		softwareSubCategory: 'Minecraft 服务端',
 		softwareRequirements: '需使用 Minecraft 加入',
+	},
+	search: {
+		download: {
+			title: '下载适用于 Minecraft {version} 的 Calcite（Windows、Linux、macOS）',
+			description: 'Calcite 是 Minecraft Java 版 {version} 的服务端。下载 Windows、Linux 或 macOS 版本，并查看配置方法和系统要求。',
+		},
+		reference: '{title}（API 参考）',
+		guide: '{title}（插件指南）',
 	},
 	pages: {
 		benchmarks: {
@@ -61,7 +69,7 @@ export const SERVER_ZH: ServerDict = {
 		docs: '查看文档',
 	},
 	docPage: {
-		groups: { running: '运行服务端', plugins: '插件', reference: '插件 ABI 参考（英文）' },
+		groups: { running: '运行服务端', plugins: '插件', reference: '插件 ABI 参考' },
 		colSetting: '配置项',
 		colDefault: '默认值',
 		colWhatItDoes: '作用',
