@@ -223,6 +223,8 @@ pub struct Advancements {
     name_sets: Map<usize, Set<String>> = Map<usize, Set<String>>()
     // Whether any rewards a function (CAL-2571).
     function_rewards: bool = false
+    // How many there were once each was last laid out where it is, 0 for where the packs had it.
+    laid_out: List<usize> = List<usize>()
 }
 
 impl Advancements {
@@ -291,6 +293,29 @@ impl Advancements {
         }
         out.default_listeners = some(build_default_listeners(out))
         return out
+    }
+
+    /// These with `more` after them, which plugins load while the server runs (CAL-2839). Each keeps
+    /// its place, so what holds one of the old ones by its place goes on with these. Those that are
+    /// still without their parent stay out of the tree.
+    pub fn with(self, more: List<Shared<Advancement>>) -> Advancements {
+        var all = self.all.copy()
+        for a in more {
+            all.push(a.value.copy())
+        }
+        var unlogged = List<Entry>()
+        var out = Advancements.made(all, mut unlogged)
+        for i in 0..out.all.len() {
+            let is_old = i < self.all.len()
+            let stays = is_old and self.x[i] == out.x[i] and self.y[i] == out.y[i]
+            out.laid_out.push(if not stays { out.all.len() } else if i < self.laid_out.len() { self.laid_out[i] } else { 0 })
+        }
+        return out
+    }
+
+    /// Whether the advancement `i` was laid out anew since there were only `count`.
+    pub fn moved_since(self, i: usize, count: usize) -> bool {
+        return i < self.laid_out.len() and self.laid_out[i] > count
     }
 
     /// Whether any of them rewards a function, which runs as it's granted, in a player's tick or
@@ -1185,13 +1210,7 @@ impl PlayerAdvancements {
     /// progress among what's changed and its tree to be looked at again; then, as `fresh`, each
     /// one's criteria listened for in the registry's order.
     pub fn loaded(a: Advancements, json: Json?, path: String, lines: mut List<Entry>) -> PlayerAdvancements {
-        var out = PlayerAdvancements()
-        out.progress.reserve(a.all.len())
-        out.visible.reserve(a.all.len())
-        for _ in a.all {
-            out.progress.push(none)
-            out.visible.push(false)
-        }
+        var found = List<(usize, Progress)>()
         if let value = json {
             match read_data(value) {
                 ok(read) => {
@@ -1213,17 +1232,32 @@ impl PlayerAdvancements {
                             lines.push(Entry.warn("Ignored advancement '{id}' in progress file {path} - it doesn't exist anymore?"))
                             continue
                         }
-                        var started = p.copy()
-                        started.update(a.all[at])
-                        out.progress[at] = some(Box(started))
-                        out.started.push(at)
-                        out.loaded_order.push(at)
-                        out.changed.insert(identifier(a.all[at].id))
-                        out.mark_visibility(a, at)
+                        found.push((at, p.copy()))
                     }
                 },
                 err(_) => lines.push(Entry.error("Couldn't parse player advancements in {path}")),
             }
+        }
+        return PlayerAdvancements.with_progress(a, found)
+    }
+
+    // A player's advancements with the progress `found` in those at their places, in its order.
+    fn with_progress(a: Advancements, found: List<(usize, Progress)>) -> PlayerAdvancements {
+        var out = PlayerAdvancements()
+        out.progress.reserve(a.all.len())
+        out.visible.reserve(a.all.len())
+        for _ in a.all {
+            out.progress.push(none)
+            out.visible.push(false)
+        }
+        for (at, p) in found {
+            var started = p.copy()
+            started.update(a.all[at])
+            out.progress[at] = some(Box(started))
+            out.started.push(at)
+            out.loaded_order.push(at)
+            out.changed.insert(identifier(a.all[at].id))
+            out.mark_visibility(a, at)
         }
         out.all_started = true
         if let dl = a.default_listeners {
@@ -1392,8 +1426,58 @@ impl PlayerAdvancements {
         return out
     }
 
+    /// Takes in the advancements at the end of `a` that came since these were made, `Advancements.with`
+    /// (CAL-2839): what's listened for is worked out again from everyone's, and each new one's tree is
+    /// looked at as the next update is sent. That's a whole new one, as a player's first is, where one
+    /// their client shows has been laid out somewhere else, as it can't move one.
+    pub fn catch_up(mut self, a: Advancements) {
+        let had = self.progress.len()
+        if had >= a.all.len() or not self.all_started {
+            return
+        }
+        var found = List<(usize, Progress)>()
+        var is_in = Set<usize>()
+        var order = self.loaded_order.copy()
+        for i in 0..had {
+            order.push(i)
+        }
+        for i in order {
+            if is_in.contains(i) {
+                continue
+            }
+            is_in.insert(i)
+            if let b = self.progress[i] {
+                if b.value.has_progress() {
+                    found.push((i, b.value.copy()))
+                }
+            }
+        }
+        var next = PlayerAdvancements.with_progress(a, found)
+        next.last_tab = self.last_tab.copy()
+        next.muted_gen = self.muted_gen + 1u64
+        var has_moved = false
+        for i in 0..had {
+            if self.visible[i] and a.moved_since(i, had) {
+                has_moved = true
+            }
+        }
+        if not has_moved {
+            next.first = self.first
+            next.changed = self.changed.copy()
+            next.roots = self.roots.copy()
+            for i in 0..had {
+                next.visible[i] = self.visible[i]
+            }
+        }
+        for i in had..a.all.len() {
+            next.mark_visibility(a, i)
+        }
+        self = next
+    }
+
     /// `getOrStartProgress` of the advancement `i`: its progress, started where it wasn't.
     pub fn start(mut self, a: Advancements, i: usize) {
+        self.catch_up(a)
         if self.progress[i] != none {
             return
         }
@@ -1405,6 +1489,7 @@ impl PlayerAdvancements {
 
     /// Whether the advancement `i` is done, its progress started if it wasn't.
     pub fn is_done(mut self, a: Advancements, i: usize) -> bool {
+        self.catch_up(a)
         if self.progress[i] == none and self.all_started {
             return a.is_default_done(i)
         }
@@ -1438,13 +1523,18 @@ impl PlayerAdvancements {
     /// Whether the advancement `i` is done, `getOrStartProgress`'s `isDone`, without starting it,
     /// as one not started has nothing done (CAL-165).
     pub fn done_now(self, a: Advancements, i: usize) -> bool {
+        if i >= self.progress.len() {
+            return false
+        }
         let b = self.progress[i] else return false
         return b.value.is_done(a.all[i])
     }
 
     /// The progress in the advancement `i` as it is, without starting it.
     pub fn progress_now(self, a: Advancements, i: usize) -> Progress {
-        if let b = self.progress[i] { return b.value.copy() }
+        if i < self.progress.len() {
+            if let b = self.progress[i] { return b.value.copy() }
+        }
         var p = Progress()
         p.update(a.all[i])
         return p
@@ -1466,11 +1556,13 @@ impl PlayerAdvancements {
     /// Whether the advancement `i`'s criterion `name` is obtained, `getCriterion`'s `isDone`,
     /// without starting it, or `none` where it has no such criterion (CAL-165).
     pub fn criterion_done(self, a: Advancements, i: usize, name: String) -> bool? {
-        if let b = self.progress[i] {
-            if b.value.criteria.contains(name) {
-                return some(b.value.has(name))
+        if i < self.progress.len() {
+            if let b = self.progress[i] {
+                if b.value.criteria.contains(name) {
+                    return some(b.value.has(name))
+                }
+                return none
             }
-            return none
         }
         if a.has_criterion(i, name) {
             return some(false)
@@ -1825,9 +1917,10 @@ impl PlayerAdvancements {
         self.roots.insert(identifier(a.all[a.root(i)].id))
     }
 
-    /// Whether `flush` has any pending visibility or progress updates to compute and send.
-    pub fn needs_flush(self) -> bool {
-        return self.first or not self.roots.is_empty() or not self.changed.is_empty()
+    /// Whether `flush` has any pending visibility or progress updates to compute and send, with as many
+    /// as `count` advancements now.
+    pub fn needs_flush(self, count: usize) -> bool {
+        return self.first or not self.roots.is_empty() or not self.changed.is_empty() or (self.all_started and self.progress.len() < count)
     }
 
     /// `flushDirty`: where it's their first or anything's changed, each marked tree's showing
@@ -1835,6 +1928,7 @@ impl PlayerAdvancements {
     /// there's anything in it, written with `streams` against `r`, with `show`.
     pub fn flush(mut self, a: Advancements, show: bool, streams: Streams, r: Registries) -> SentAdvancements? {
         var sent: SentAdvancements? = none
+        self.catch_up(a)
         if self.first or not self.roots.is_empty() or not self.changed.is_empty() {
             var added = JavaHashSet<Identifier>()
             var removed = JavaHashSet<Identifier>()

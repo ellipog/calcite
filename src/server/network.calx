@@ -202,11 +202,12 @@ import server.command_permissions.{Access as CommandAccess, Decisions, Paths, co
 import server.commands.{packet as command_packet}
 import command.dispatcher.{ArgType, Kind as DispatchKind, Node as DispatchNode, PluginRun, finish as finish_command, signed_spans}
 import registry.builtin.{builtin_entries, builtin_names}
+import registry.codec.{Codecs}
 import registry.codecs.{environment_attributes}
 import registry.components.{BLOCK_ITEM_DEPTH, CONTAINER_STACK_DEPTH, ENTITY_ITEM_DEPTH, ItemCodecs, PLAYER_STACK_DEPTH}
 import registry.craft_answers.{CRAFT_ANSWERS, CraftAnswer, CraftAnswers, CraftAsk}
 import registry.item_views.{shown_ids, shown_item_ids}
-import registry.load.{reload_registries}
+import registry.load.{advancement_reader, parse_resource_json, read_loaded_advancement, reload_registries}
 import server.pack_registries.{Unfit, registry_packets as pack_registry_packets}
 import registry.loot_tables.{LootCodecs}
 import registry.registries.{ItemExtensions, Registries, builtin_registries}
@@ -215,7 +216,7 @@ import registry.tags.{TagFiles, build_tags, tag_entries}
 import registry.streams.{Streams, WirePart, filter_wire, for_wire, has_filters}
 import random.source.{RandomSource, shuffle}
 import random.taped.{RecordedRandom, TapedRandom}
-import resources.identifier.{Identifier}
+import resources.identifier.{Identifier, portable_name}
 import protocol.play.{ClientboundDebugBlockValue, ClientboundDebugChunkValue, ClientboundDebugEntityValue, DEBUG_BEES, DEBUG_BEE_HIVES, DEBUG_BRAINS, DEBUG_BREEZES, DEBUG_ENTITY_BLOCK_INTERSECTIONS, DEBUG_ENTITY_PATHS, DEBUG_GAME_EVENT_LISTENERS, DEBUG_GOAL_SELECTORS, DEBUG_NEIGHBOR_UPDATES, DEBUG_POIS, DEBUG_RAIDS, DEBUG_STRUCTURES, DEBUG_SUBSCRIPTION_COUNT, DEBUG_VILLAGE_SECTIONS, DebugBee, DebugBox, DebugGoal, DebugHive, DebugNode, DebugPath, DebugPiece, DebugStructure, DebugUpdate, DebugValue}
 import server.debug_views.{ChunkKey, DebugSent, EntitySource, POI_SYNC, SYNC_COUNT, ValueSource, VILLAGE_SYNC, poi_value, game_event_id}
 import server.plugin_state.{ban_in, format_in, list_tag, named_in, number_in, objective_with, team_with, text_in}
@@ -336,7 +337,7 @@ import storage.saved.{SavedFiles}
 import storage.store.{DimensionStores, ProviderCheckpoint, RecordKind, RecordStore, StoreId, StoreOwners, WorldId, store_error, store_line}
 import std.fs.{Kind as FsKind, kind as fs_kind}
 import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_IO_ERROR, STATUS_UNSUPPORTED}
-import std.fs.{disk_usage, is_dir, is_file, list as list_dir, make_dir, make_dir_all, read_text, remove_dir_all, temp_dir, write as write_bytes}
+import std.fs.{disk_usage, is_dir, is_file, list as list_dir, make_dir, make_dir_all, read_text, remove_dir_all, remove_file, temp_dir, write as write_bytes}
 import std.zip.{Writer as ZipWriter, Zip}
 import storage.world.{join as join_path, read_compressed, write_compressed}
 import storage.world_gen.{world_gen_id}
@@ -533,7 +534,7 @@ import world.raids.{RaidNews, RaidView, raid_at, LOSS, MAX_OMEN, ONGOING, PRE_RA
 import world.stopwatches.{Watch, stopwatches_id}
 import world.scoreboard.{ALLY_TAME, Allegiance, Change, Objective, Scoreboard, RULE_ALWAYS, RULE_OTHER_TEAMS, RULE_OWN_TEAM, ScoreSent, Team, collision_name, color_name, color_rgb, format_on_wire, read_only, saved_id as scoreboard_id, slot_name, slot_of, team_pushes, visibility_name, criteria_named}
 import world.random_ticks.{TickPlace, Viewer}
-import world.advancements.{Advancements, DisplayInfo, Listener, PlayerAdvancements, Progress, TimeOffsets, decode_conditions_nbt}
+import world.advancements.{Advancement, Advancements, DisplayInfo, Listener, PlayerAdvancements, Progress, TimeOffsets, decode_conditions_nbt}
 import world.recipes.{RecipeBook, Recipes, Stonecutting, mixes_in, registered_stations}
 import world.sources.{hook_placed, lectern_page, plate_signal, take_lectern_book, turn_lectern_page}
 import world.spawners.{SpawnerPlayer, SpawnerView, Spawners, patrol_offset, trader_id}
@@ -4192,12 +4193,28 @@ impl LentMenus for MenuReads {
         return seen
     }
 
-    fn advancement(self, at: usize) -> Tag? {
+    fn advancement(self, all: Shared<Advancements>, at: usize) -> Tag {
         let cell: [u64; 1] = [self.at]
         let network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
-        let seen = if let a = network.value.world.advancements { some(advancement_tag(a.value, at, network.value.world.registries)) } else { none }
+        let seen = advancement_tag(all.value, at, network.value.world.registries)
         unsafe { _ = network.into_ptr() }
         return seen
+    }
+
+    fn read_advancement(self, id: String, json: String) -> Advancement? {
+        let cell: [u64; 1] = [self.at]
+        var network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
+        let found = network.value.read_advancement(id, json)
+        unsafe { _ = network.into_ptr() }
+        return found
+    }
+
+    fn keeps_advancement(self, id: String) -> bool {
+        let cell: [u64; 1] = [self.at]
+        let network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
+        let there = if let path = network.value.kept_advancement(id) { is_file(path) } else { false }
+        unsafe { _ = network.into_ptr() }
+        return there
     }
 
     fn progress(self, player: u64, at: usize) -> Progress? {
@@ -13141,6 +13158,9 @@ pub struct Network {
     // How many times `reload_packs` has replaced `world.advancements`, so what holds a place among
     // them across a reward function finds it again by ID, `advancement_now` (CAL-2640).
     advancement_reloads: u64 = 0u64
+    // What reads the advancements plugins load while the server runs, with the registries as they are now,
+    // once one has been (CAL-2839).
+    advancement_reader: Box<Codecs>? = none
     // Whether what's done now is held, `held_grants`, whatever it needs, as a fishing hook
     // another player owns, reeled in by the one out of the connections, grants its owner what it
     // gives once both are among the others, so its announcement reaches both (CAL-1363).
@@ -45237,9 +45257,117 @@ impl Network {
                 ops = d.host.take_menus(all)
             }
             if ops.is_empty() { return }
-            self.applying_menus = true
-            for op in ops { self.apply_menu_op(op) }
-            self.applying_menus = false
+            self.do_menu_ops(ops)
+        }
+    }
+
+    // `ops` in their order, the advancements they load one after another all at once.
+    fn do_menu_ops(mut self, ops: List<MenuOp>) {
+        self.applying_menus = true
+        var loads = List<(Shared<Advancement>, String?)>()
+        for op in ops {
+            if let MenuOp.Load(one, kept) = op {
+                loads.push((one.copy(), kept.copy()))
+                continue
+            }
+            if not loads.is_empty() {
+                self.load_advancements(loads)
+                loads.clear()
+            }
+            self.apply_menu_op(op)
+        }
+        if not loads.is_empty() { self.load_advancements(loads) }
+        self.applying_menus = false
+    }
+
+    // An advancement a plugin loads, as a data pack's is read (CAL-2839), or none where it isn't one.
+    fn read_advancement(mut self, id: String, json: String) -> Advancement? {
+        let r = self.world.registries.copy() else return none
+        let ok(value) = parse_resource_json(json.to_bytes()) else return none
+        let reader = self.advancement_reader.take() ?? Box(advancement_reader(r.value, some(self.lang.copy())))
+        let found = read_loaded_advancement(reader.value, r.value, value)
+        self.advancement_reader = some(reader)
+        return if let tag = found { some(Advancement.of(id.copy(), tag)) } else { none }
+    }
+
+    // Puts what plugins loaded among the advancements, each with its JSON if the world keeps it: every
+    // player who's here takes them in, and hears of them as their tick ends where they're shown them.
+    fn load_advancements(mut self, given: List<(Shared<Advancement>, String?)>) {
+        self.ensure_advancements()
+        let was = self.world.advancements.copy() else return
+        var more = List<Shared<Advancement>>()
+        for (one, kept) in given {
+            if was.value.find(one.value.id) != none or more.any(|a| a.value.id == one.value.id) { continue }
+            if let json = kept { self.keep_advancement(one.value.id, json) }
+            more.push(one.copy())
+        }
+        if more.is_empty() { return }
+        let now = Shared(was.value.with(more))
+        var orphans = List<String>()
+        for i in was.value.all.len()..now.value.all.len() {
+            if not now.value.placed[i] { orphans.push(now.value.all[i].id.copy()) }
+        }
+        if not orphans.is_empty() { self.logs.push(Entry.error("Couldn't load advancements: [{orphans.join(", ")}]")) }
+        var moves = false
+        for i in 0..was.value.all.len() {
+            if now.value.moved_since(i, was.value.all.len()) { moves = true }
+        }
+        for i in 0..self.connections.len() {
+            if not self.playing(i) { continue }
+            var con = self.take_conn(i) else continue
+            // What they're owed comes first, since a client shows no toast for what's in a whole new update.
+            if moves { self.flush_advancements(mut con) }
+            con.player.advancements.catch_up(now.value)
+            // As for a reload.
+            con.player.tick_trig_muted_gen = 0u64
+            con.player.tick_trig_muted_epoch = -1i64
+            self.put_conn(i, con)
+        }
+        self.world.advancements = some(now)
+        self.advancement_rewards_cached = none
+        self.advancement_reloads += 1u64
+        self.clear_conditions()
+        if not moves { return }
+        for i in 0..self.connections.len() {
+            if not self.playing(i) { continue }
+            var con = self.take_conn(i) else continue
+            self.flush_advancements(mut con)
+            self.put_conn(i, con)
+        }
+    }
+
+    // Where the world keeps the advancement `id` for plugins, `none` for a world that wasn't given where its
+    // packs are: the pack `bukkit`, where Paper keeps them, so a world that comes from it or goes to it has
+    // them still.
+    fn kept_advancement(self, id: String) -> String? {
+        let setup = self.world.packs_setup else return none
+        let (namespace, path) = id.split_once(":") else return none
+        return some(join_path(setup.datapacks, "bukkit/data/{namespace}/advancement/{path}.json"))
+    }
+
+    fn keep_advancement(mut self, id: String, json: String) {
+        let path = self.kept_advancement(id) else return
+        let setup = self.world.packs_setup.copy() else return
+        let meta = join_path(setup.datapacks, String("bukkit/pack.mcmeta"))
+        var is_kept = false
+        if let at = path.find_last("/") {
+            if let ok = make_dir_all(path[..at].copy()) {
+                is_kept = if let ok = write_bytes(path, json.to_bytes()) { true } else { false }
+                if is_kept and not is_file(meta) {
+                    let format = Json.Number("{DATA_PACK_MAJOR}")
+                    let pack: List<Member> = [Member { key: String("description"), value: Json.Str(String("What plugins have added")) }, Member { key: String("min_format"), value: format.copy() }, Member { key: String("max_format"), value: format }]
+                    let text = pretty_plain(Json.Object([Member { key: String("pack"), value: Json.Object(pack) }]))
+                    is_kept = if let ok = write_bytes(meta, text.to_bytes()) { true } else { false }
+                }
+            }
+        }
+        if not is_kept { self.logs.push(Entry.error("Couldn't keep the advancement {id} in {path}")) }
+    }
+
+    fn unkeep_advancement(mut self, id: String) {
+        let path = self.kept_advancement(id) else return
+        if is_file(path) {
+            if let err(_) = remove_file(path) { self.logs.push(Entry.error("Couldn't remove {path}")) }
         }
     }
 
@@ -45261,9 +45389,7 @@ impl Network {
             if upto == 0 { return }
             now = d.host.take_menus(upto)
         }
-        self.applying_menus = true
-        for op in now { self.apply_menu_op(op) }
-        self.applying_menus = false
+        self.do_menu_ops(now)
     }
 
     // The same up to the number `upto` of all there were since the server started, for what a call did
@@ -45276,9 +45402,7 @@ impl Network {
             let n = d.host.menus_up_to(upto)
             now = d.host.take_menus(n)
         }
-        self.applying_menus = true
-        for op in now { self.apply_menu_op(op) }
-        self.applying_menus = false
+        self.do_menu_ops(now)
     }
 
     fn apply_menu_op(mut self, op: MenuOp) {
@@ -45293,6 +45417,14 @@ impl Network {
             MenuOp.Cooldown(who, _, _) => who,
             MenuOp.Book(who, _, _) => who,
             MenuOp.Advancement(who, _, _, _, _) => who,
+            MenuOp.Load(one, kept) => {
+                self.load_advancements([(one.copy(), kept.copy())])
+                return
+            },
+            MenuOp.Unkeep(id) => {
+                self.unkeep_advancement(id)
+                return
+            },
             MenuOp.Sell(who, _, _) => who,
             MenuOp.Put(bag, at, stack) => {
                 self.put_in_bag(bag, usize.wrap(at), stack)
@@ -45365,6 +45497,8 @@ impl Network {
                 }
             },
             MenuOp.Put(_, _, _) => {},
+            MenuOp.Load(_, _) => {},
+            MenuOp.Unkeep(_) => {},
             MenuOp.Packet(_, _, _) => {},
             MenuOp.Catch(_, _, _, _) => {},
             MenuOp.Message(_, _, _, _) => {},
@@ -59191,7 +59325,8 @@ impl Network {
     // `flushDirty` with `show` given, as `advancement grant ... everything` flushes them, shown
     // before, then not (CAL-165).
     fn flush_advancements_shown(mut self, con: mut Connection, show: bool) {
-        if not con.player.advancements.needs_flush() {
+        let count = if let a = self.world.advancements { a.value.all.len() } else { 0usize }
+        if not con.player.advancements.needs_flush(count) {
             return
         }
         let a = self.world.advancements.copy() else return
@@ -142455,6 +142590,7 @@ impl Network {
         self.refresh_anvil_opens()
         self.world.advancements = some(advancements.copy())
         self.advancement_rewards_cached = none
+        self.advancement_reader = none
         self.advancement_reloads += 1u64
         self.clear_conditions()
         self.biomes_set_cache.clear()
@@ -186937,32 +187073,6 @@ fn valid_pack_id(id: String) -> bool {
     for i in 0..id.len() {
         let b = id.byte_at(i)
         if not ((b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 45 or b == 46 or b == 95) {
-            return false
-        }
-    }
-    return true
-}
-
-// `FileUtil.isPathPartPortable` (D573): a name Windows takes, not ending in `.`, and not one it
-// keeps for devices, `CON`, `PRN`, `AUX`, `NUL`, `COM`, `CLOCK$`, `COM1` to `COM9` or `LPT1` to
-// `LPT9`, in any case, alone or before a `.`.
-fn portable_name(name: String) -> bool {
-    if name.ends_with(".") {
-        return false
-    }
-    let stem = match name.find(".") {
-        some(at) => name[..at],
-        none => name.copy(),
-    }
-    let lower = stem.to_lower_root()
-    for d in ["com", "clock$", "con", "prn", "aux", "nul"] {
-        if lower == String(d) {
-            return false
-        }
-    }
-    if lower.len() == 4 and (lower.starts_with("com") or lower.starts_with("lpt")) {
-        let b = lower.byte_at(3)
-        if b >= 49 and b <= 57 {
             return false
         }
     }
