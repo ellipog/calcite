@@ -1,7 +1,7 @@
 module jrt.potions
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{BOOLEAN, CRAFT_POTION_EFFECT_TYPE, EFFECT_CATEGORY, INTEGER, LINKED_HASH_MAP, NULL_POINTER_EXCEPTION, POTION_EFFECT, POTION_EFFECT_TYPE, POTION_TYPE, STRING}
+import jrt.classes.{BOOLEAN, CRAFT_POTION_EFFECT_TYPE, EFFECT_CATEGORY, INTEGER, LINKED_HASH_MAP, NULL_POINTER_EXCEPTION, PAPER_EFFECT_CATEGORY, POTION_EFFECT, POTION_EFFECT_TYPE, POTION_TYPE, STRING}
 import jrt.colors.{get_named, lacks, put_named, solid}
 import jrt.enchants.{new_name, old_name}
 import jrt.entries.{KEY, PLACE, all_entries, entry_constant, entry_key, entry_or_new, facts_of, find_entry, same_entry}
@@ -112,14 +112,32 @@ pub fn type_rgb(vm: Vm, this: Ref) -> i32 ! Thrown {
     return i32.parse(try fact(vm, this, COLOR_AT)) ?? 0
 }
 
-//@ org/bukkit/potion/PotionEffectType.getCategory()Lorg/bukkit/potion/PotionEffectTypeCategory;
-pub fn type_category(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let name = match try fact(vm, this, KIND_AT) {
+fn category_name(vm: Vm, this: Ref) -> str ! Thrown {
+    return match try fact(vm, this, KIND_AT) {
         "good" => "BENEFICIAL",
         "bad" => "HARMFUL",
         _ => "NEUTRAL",
     }
+}
+
+//@ org/bukkit/potion/PotionEffectType.getCategory()Lorg/bukkit/potion/PotionEffectTypeCategory;
+pub fn type_category(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = try category_name(vm, this)
     return known(mut vm, EFFECT_CATEGORY, name)
+}
+
+/// `PotionEffectTypeCategory` as Paper has it.
+//@ org/bukkit/potion/PotionEffectType.getEffectCategory()Lorg/bukkit/potion/PotionEffectType$Category;
+pub fn type_paper_category(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = try category_name(vm, this)
+    return known(mut vm, PAPER_EFFECT_CATEGORY, name)
+}
+
+/// How much longer one of a potion takes, which is the same for each.
+//@ org/bukkit/potion/PotionEffectType.getDurationModifier()D
+pub fn type_duration(vm: Vm, this: Ref) -> f64 ! Thrown {
+    try vm.not_null(this)
+    return 1.0
 }
 
 /// An instant one takes no longer whatever it's given.
@@ -172,6 +190,7 @@ fn shown_type(key: String) -> String {
 // `PotionEffect`.
 
 const KIND: usize = 0
+const HIDDEN: usize = 1
 const DURATION: usize = 0
 const AMPLIFIER: usize = 1
 const AMBIENT: usize = 2
@@ -187,6 +206,10 @@ pub fn effect_ref(vm: mut Vm, e: Effect) -> Ref {
 
 fn fill(vm: mut Vm, o: Ref, kind: Ref, e: Effect) {
     vm.put_r(o, KIND, kind)
+    if not e.hidden.is_empty() {
+        let after = effect_ref(mut vm, e.hidden[0].copy())
+        vm.put_r(o, HIDDEN, after)
+    }
     vm.put_i(o, DURATION, e.duration)
     vm.put_i(o, AMPLIFIER, e.amplifier)
     vm.put_i(o, AMBIENT, int(e.ambient))
@@ -196,7 +219,12 @@ fn fill(vm: mut Vm, o: Ref, kind: Ref, e: Effect) {
 
 pub fn effect_of(vm: Vm, o: Ref) -> Effect ! Thrown {
     let kind = try vm.get_r(o, KIND)
-    return Effect { key: try entry_key(vm, kind), duration: vm.peek_i(o, DURATION), amplifier: vm.peek_i(o, AMPLIFIER), ambient: vm.peek_i(o, AMBIENT) != 0, particles: vm.peek_i(o, PARTICLES) != 0, icon: vm.peek_i(o, ICON) != 0 }
+    let after = vm.peek_r(o, HIDDEN)
+    var hidden: List<Effect> = []
+    if after != NULL {
+        hidden.push(try effect_of(vm, after))
+    }
+    return Effect { key: try entry_key(vm, kind), duration: vm.peek_i(o, DURATION), amplifier: vm.peek_i(o, AMPLIFIER), ambient: vm.peek_i(o, AMBIENT) != 0, particles: vm.peek_i(o, PARTICLES) != 0, icon: vm.peek_i(o, ICON) != 0, hidden: hidden }
 }
 
 //@ org/bukkit/potion/PotionEffect.toString()Ljava/lang/String;
@@ -207,10 +235,12 @@ pub fn effect_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 
 /// What an effect says of itself.
 pub fn shown_effect(e: Effect) -> String {
-    return "PotionEffect\{amplifier={e.amplifier}, duration={e.duration}, type={shown_type(e.key)}, ambient={e.ambient}, particles={e.particles}, icon={e.icon}, hiddenEffect=null\}"
+    let after = if e.hidden.is_empty() { String("null") } else { shown_effect(e.hidden[0]) }
+    return "PotionEffect\{amplifier={e.amplifier}, duration={e.duration}, type={shown_type(e.key)}, ambient={e.ambient}, particles={e.particles}, icon={e.icon}, hiddenEffect={after}\}"
 }
 
-/// An effect as an item or an entity has it in NBT.
+/// An effect as an item or an entity has it in NBT. What a plugin gave it for afterwards is left out, as
+/// on Paper.
 pub fn effect_tag(e: Effect) -> Tag {
     var m = LinkedMap<String, Tag>()
     m.insert("id", Tag.String(e.key.copy()))
@@ -234,7 +264,15 @@ pub fn effect_tag(e: Effect) -> Tag {
 pub fn tag_effect(t: Tag) -> Effect {
     let m = compound(some(t.copy()))
     let particles = is_set(m, "show_particles", true)
-    return Effect { key: text_in(m, "id") ?? "minecraft:speed", duration: int_in(m, "duration", 0), amplifier: int_in(m, "amplifier", 0) & 0xFF, ambient: is_set(m, "ambient", false), particles: particles, icon: is_set(m, "show_icon", particles) }
+    let key = text_in(m, "id") ?? "minecraft:speed"
+    var hidden: List<Effect> = []
+    if let after = m.find("hidden_effect") {
+        // It says no type of its own.
+        var one = tag_effect(after)
+        one.key = key.copy()
+        hidden.push(one)
+    }
+    return Effect { key: key, duration: int_in(m, "duration", 0), amplifier: int_in(m, "amplifier", 0) & 0xFF, ambient: is_set(m, "ambient", false), particles: particles, icon: is_set(m, "show_icon", particles), hidden: hidden }
 }
 
 fn init_with(vm: mut Vm, this: Ref, kind: Ref, e: Effect) ! Thrown {
@@ -246,6 +284,13 @@ fn init_with(vm: mut Vm, this: Ref, kind: Ref, e: Effect) ! Thrown {
 //@ org/bukkit/potion/PotionEffect.<init>(Lorg/bukkit/potion/PotionEffectType;IIZZZ)V
 pub fn init_all(vm: mut Vm, this: Ref, kind: Ref, duration: i32, amplifier: i32, ambient: bool, particles: bool, icon: bool) ! Thrown {
     try init_with(mut vm, this, kind, Effect { key: "", duration: duration, amplifier: amplifier, ambient: ambient, particles: particles, icon: icon })
+}
+
+/// With one that goes on after it, which may be of another type.
+//@ org/bukkit/potion/PotionEffect.<init>(Lorg/bukkit/potion/PotionEffectType;IIZZZLorg/bukkit/potion/PotionEffect;)V
+pub fn init_hidden(vm: mut Vm, this: Ref, kind: Ref, duration: i32, amplifier: i32, ambient: bool, particles: bool, icon: bool, after: Ref) ! Thrown {
+    try init_all(mut vm, this, kind, duration, amplifier, ambient, particles, icon)
+    vm.put_r(this, HIDDEN, after)
 }
 
 //@ org/bukkit/potion/PotionEffect.<init>(Lorg/bukkit/potion/PotionEffectType;IIZZ)V
@@ -307,7 +352,9 @@ pub fn init_map(vm: mut Vm, this: Ref, map: Ref) ! Thrown {
     let ambient = try bool_in(mut vm, map, "ambient", false)
     let particles = try bool_in(mut vm, map, "has-particles", true)
     let icon = try bool_in(mut vm, map, "has-icon", particles)
-    try init_all(mut vm, this, kind, duration, amplifier, ambient, particles, icon)
+    let after = try get_named(mut vm, map, "hidden_effect")
+    let hidden = if vm.is_a(after, POTION_EFFECT) { after } else { NULL }
+    try init_hidden(mut vm, this, kind, duration, amplifier, ambient, particles, icon, hidden)
 }
 
 //@ org/bukkit/potion/PotionEffect.serialize()Ljava/util/Map;
@@ -326,12 +373,22 @@ pub fn serialize(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     try put_named(mut vm, out, "has-particles", particles)
     let icon = box_bool(mut vm, e.icon)
     try put_named(mut vm, out, "has-icon", icon)
+    let after = vm.peek_r(this, HIDDEN)
+    if after != NULL {
+        try put_named(mut vm, out, "hidden_effect", after)
+    }
     return out
 }
 
 //@ org/bukkit/potion/PotionEffect.getType()Lorg/bukkit/potion/PotionEffectType;
 pub fn get_type(vm: Vm, this: Ref) -> Ref ! Thrown {
     return try vm.get_r(this, KIND)
+}
+
+/// The one that goes on after it, or null.
+//@ org/bukkit/potion/PotionEffect.getHiddenPotionEffect()Lorg/bukkit/potion/PotionEffect;
+pub fn get_hidden(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, HIDDEN)
 }
 
 //@ org/bukkit/potion/PotionEffect.getDuration()I
@@ -378,8 +435,9 @@ pub fn is_shorter(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
     return mine != -1 and (theirs == -1 or mine < theirs)
 }
 
+// One that's changed has none after it.
 fn changed(vm: mut Vm, e: Effect) -> Ref {
-    return effect_ref(mut vm, e)
+    return effect_ref(mut vm, Effect { key: e.key.copy(), duration: e.duration, amplifier: e.amplifier, ambient: e.ambient, particles: e.particles, icon: e.icon })
 }
 
 //@ org/bukkit/potion/PotionEffect.withType(Lorg/bukkit/potion/PotionEffectType;)Lorg/bukkit/potion/PotionEffect;
@@ -442,7 +500,9 @@ pub fn hash_code(vm: Vm, this: Ref) -> i32 ! Thrown {
     h = h * 31 + e.duration
     h = h ^ (0x22222222 >> (if e.ambient { 1 } else { -1 }))
     h = h ^ (0x22222222 >> (if e.particles { 1 } else { -1 }))
-    return h ^ (0x22222222 >> (if e.icon { 1 } else { -1 }))
+    h = h ^ (0x22222222 >> (if e.icon { 1 } else { -1 }))
+    let after = vm.peek_r(this, HIDDEN)
+    return if after == NULL { h } else { h * 31 + (try hash_code(vm, after)) }
 }
 
 // `PotionType`, an enum whose facts are in its word.
