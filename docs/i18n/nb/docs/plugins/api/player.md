@@ -1163,7 +1163,7 @@ Om en spiller har vært på denne serveren før, pålogget eller ikke: Spilleren
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 282 | 1.20 | server | ingen | `core` | versjonsuavhengig |
+| 282 | 1.20 | net, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1181,7 +1181,7 @@ Operatørnivået til en spiller, pålogget eller ikke.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 296 | 1.20 | region, global, server | ingen | `core` | versjonsuavhengig |
+| 296 | 1.20 | region, global, net, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_op_level(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);

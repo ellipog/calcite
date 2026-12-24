@@ -1,12 +1,12 @@
 module jrt.host
 
-import calcite.{ASYNC_WAIT_END_NOTHING, ASYNC_WAIT_END_RESULT, ASYNC_WAIT_END_TIME_UP, AbiError, AsyncOp, BlockPos, CAP_DATA_FOLDER, Connection, Entity, EntitySnapshot, ExperienceStatus, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_1, Player, REGISTRY_BIOME, RegistryEntry, SOCKET_KIND_TCP, STATUS_BAD_HANDLE, STATUS_NOT_FOUND, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_SCOPE, ServerCtx, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, Vec3, World, Abilities as ServerAbilities, Uuid as ServerUuid}
+import calcite.{ASYNC_WAIT_END_NOTHING, ASYNC_WAIT_END_RESULT, ASYNC_WAIT_END_TIME_UP, AbiError, AsyncOp, BlockPos, CAP_DATA_FOLDER, Connection, Entity, EntitySnapshot, ExperienceStatus, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_1, Player, REGISTRY_BIOME, RegistryEntry, SOCKET_KIND_TCP, STATUS_BAD_HANDLE, STATUS_NOT_FOUND, STATUS_DENIED, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, STATUS_WRONG_SCOPE, ServerCtx, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, Vec3, World, Abilities as ServerAbilities, Uuid as ServerUuid}
 import calcite.abi
 import calcite.kit.{IoResult, Request, arg_spec, command_spec, from_bytes, to_bytes}
 import jrt.access_lists.{OPERATORS, changed, whose}
 import jrt.bag_host.{BagHost}
 import jrt.block_host.{BlockHost}
-import jrt.outside.{Abilities, Border, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Held, Look, Place, Shown, SocketNews, SqlAsk, TitleTimes, Uuid, WorldInfo}
+import jrt.outside.{Abilities, Border, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Held, Look, Place, Shown, SocketNews, SqlAsk, TitleTimes, Uuid, WorldDone, WorldInfo}
 import jrt.packet_host.{PacketHost}
 import jrt.bodies.{Unborn, Waiting}
 import jrt.waits.{HttpAnswer, HttpAsk, HttpFailure, HttpHeader, HttpResult}
@@ -79,6 +79,8 @@ pub struct Host {
     answers_console: bool = false
     /// A player who's leaving, whom the plugin still finds online.
     leaving: Uuid? = none
+    /// A player who's logging in, whom the server only knows in this call, by this handle.
+    arriving: (Uuid, u64)? = none
     /// Whether the server is stopping.
     pub stopping: bool = false
     /// Whether the call is about a packet, and where the players are whose packets the plugin gets.
@@ -140,6 +142,7 @@ impl Host {
         self.loading = loading
         self.answers_console = false
         self.leaving = none
+        self.arriving = none
         self.shown.clear()
         self.waiting = Waiting()
         if let ok(now) = self.ctx().server_now_millis() {
@@ -151,6 +154,11 @@ impl Host {
         if loading {
             return
         }
+        self.look_at_worlds()
+    }
+
+    // The loaded worlds as they are now.
+    fn look_at_worlds(mut self) {
         let ok(all) = self.ctx().server_worlds() else return
         // Their names don't change, so only a list that isn't the same is read.
         if all.map(|w| w.world) == self.worlds.map(|w| w.0) {
@@ -211,6 +219,15 @@ impl Host {
         self.leaving = some(who)
         _ = self.titles.remove((who.most, who.least))
         self.going.retain(|g| g.who != who)
+    }
+
+    /// A player is logging in, who has the permissions they'll have.
+    pub fn greet(mut self, who: Uuid, raw: u64) {
+        self.arriving = some((who, raw))
+    }
+
+    pub fn is_arriving(self, who: Uuid) -> bool {
+        return if let (id, _) = self.arriving { id == who } else { false }
     }
 
     /// Shows the plugin a block in the state it's about to have, till `take_shown`.
@@ -991,14 +1008,24 @@ impl Host {
         self.owed.push((who, nodes.copy()))
     }
 
+    // Whom the server is asked about: one who's here, or is logging in.
+    fn asked_of(self, who: Uuid) -> u64? {
+        if let (id, raw) = self.arriving {
+            if id == who {
+                return some(raw)
+            }
+        }
+        return if let p = self.here(who) { some(p.raw) } else { none }
+    }
+
     pub fn has_permission(self, who: Uuid, node: String) -> bool {
-        let p = self.here(who) else return false
+        let raw = self.asked_of(who) else return false
         // Bukkit gives a permission nobody has heard of to operators.
         let default = self.nodes.get(node) ?? PERMISSION_DEFAULT_OP_LEVEL_1
         if default == PERMISSION_DEFAULT_OP_LEVEL_1 and self.made_op(who) == some(true) {
             return true
         }
-        return abi.permission_check_default(self.token, p.raw, node, default) == 1
+        return abi.permission_check_default(self.token, raw, node, default) == 1
     }
 
     // What a player sees.
@@ -1108,6 +1135,31 @@ impl Host {
 
     pub fn loaded_worlds(self) -> List<WorldInfo> {
         return self.worlds.map(|w| w.1.copy())
+    }
+
+    /// The plugin's own ID on this server.
+    pub fn own_id(self) -> String {
+        return if let ok(id) = self.ctx().plugin_id() { id } else { String() }
+    }
+
+    /// Opens a world, or makes it with `settings`, as `world_open` of the plugin interface has them.
+    pub fn open_world(mut self, id: String, settings: Tag) -> WorldDone {
+        let code = if let err(e) = self.ctx().world_open(id.copy(), to_bytes(settings)) { e.code } else { STATUS_OK }
+        return self.world_done("opening the world {id}", code)
+    }
+
+    /// Closes a world, and saves it first if `save` says so.
+    pub fn close_world(mut self, id: String, save: bool) -> WorldDone {
+        let w = self.world(id) else return WorldDone.Refused
+        self.blocks.forget_parts()
+        let code = if let err(e) = self.ctx().world_close(w, save) { e.code } else { STATUS_OK }
+        return self.world_done("closing the world {id}", code)
+    }
+
+    fn world_done(mut self, what: String, code: i32) -> WorldDone {
+        if code == STATUS_WRONG_PHASE { return WorldDone.NotNow }
+        self.look_at_worlds()
+        return if self.did(what, code) { WorldDone.Done } else { WorldDone.Refused }
     }
 
     pub fn level_name(self) -> String {
@@ -1405,12 +1457,30 @@ impl Host {
         return typed.copy()
     }
 
+    // The line as the server has it, or nothing if there's no such command. Bukkit has the game's own
+    // after `minecraft:` too, which the server has only where a plugin's took the name.
+    fn known_line(self, line: String) -> String? {
+        let ok(bytes) = self.ctx().command_names() else return some(line.copy())
+        let ok(tag) = from_bytes(bytes) else return some(line.copy())
+        let List(names) = tag else return some(line.copy())
+        let word = line.split(" ")[0].copy()
+        if names.any(|n| n.as_str() == some(word.copy())) {
+            return some(line.copy())
+        }
+        let bare = word.trim_prefix("minecraft:").copy()
+        if bare != word and names.any(|n| n.as_str() == some(bare.copy())) {
+            return some(line.trim_prefix("minecraft:").copy())
+        }
+        return none
+    }
+
     pub fn run_console(mut self, line: String) -> bool {
-        let code = abi.command_run_console(self.token, line)
+        let known = self.known_line(line) else return false
+        let code = abi.command_run_console(self.token, known)
         if not self.did("a console command", code) {
             return false
         }
-        self.own_lines.push(line.copy())
+        self.own_lines.push(known)
         return true
     }
 
@@ -1424,7 +1494,8 @@ impl Host {
 
     pub fn run_as(mut self, who: Uuid, line: String) -> bool {
         let p = self.here(who) else return false
-        let code = abi.player_run_command(self.token, p.raw, line)
+        let known = self.known_line(line) else return false
+        let code = abi.player_run_command(self.token, p.raw, known)
         return self.did("a player's command", code)
     }
 }

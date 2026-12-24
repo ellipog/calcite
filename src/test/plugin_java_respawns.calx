@@ -1,0 +1,74 @@
+/// A player who comes back, for a converted plugin on a live server (CAL-2835): it hears whether they
+/// respawn at their bed, so one that sends everybody else to its own spawn leaves them there, and the
+/// direction it sets is the one they face.
+module test.plugin_java_respawns
+
+import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand, ServerboundPlayerLoaded}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+on PlayerRespawnEvent
+  log "back", e.isBedSpawn(), e.isAnchorSpawn(), e.isMissingRespawnBlock(), e.getRespawnReason(), e.getRespawnFlags()
+  if e.getRespawnFlags().isEmpty()
+    e.setRespawnLocation(new Location(e.getPlayer().getWorld(), 5.5, 100.0, 0.5, 45.0f, 10.0f))
+  end
+"#
+
+/// Has Ann die and come back, and gives what the plugin logged of it and which way she looks then.
+fn comes_back(s: mut Server, ann: usize) -> (List<String>, String) {
+    s.rig.console("kill Ann")
+    s.rig.tick_n(2)
+    s.listen()
+    s.log.clear()
+    s.rig.send(ann, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    s.rig.tick_n(10)
+    // The rig's client answers a teleport looking south, so this is before it does.
+    let turned = answer_fast(mut s.rig, "data get entity Ann Rotation")
+    s.rig.accept_pending(ann)
+    s.rig.send(ann, packet(ServerboundPlayerLoaded {}, State.Play))
+    s.rig.tick_n(2)
+    s.listen()
+    return (s.log.map(|l| l.trim_prefix("[respawns] ").copy()), turned)
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Respawns.jar")
+    write(jar, plugin_jar("Respawns", PLUGIN))!
+    let told = convert(calx, [jar], join(plugins, "respawns.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    var s = Server.start(dir.copy())
+    let ann = s.join("Ann")
+    for line in ["gamemode survival Ann", "fill -3 99 -3 8 99 3 stone", "fill -3 100 -3 8 104 3 air", "setblock 1 100 0 red_bed[facing=east,part=foot]", "setblock 2 100 0 red_bed[facing=east,part=head]", "spawnpoint Ann 2 100 0"] { s.rig.console(line) }
+
+    let (bed, _) = comes_back(mut s, ann)
+    s.want(bed == [String("back true false false DEATH [BED_SPAWN]")], "at her bed: {bed}")
+    let near = answer_fast(mut s.rig, "execute positioned 2 100 0 if entity @a[name=Ann,distance=..4]")
+    let sent = answer_fast(mut s.rig, "execute positioned 5.5 100 0.5 if entity @a[name=Ann,distance=..0.1]")
+    let by_it = answer_fast(mut s.rig, "data get entity Ann Pos")
+    s.want(near.contains("passed") and sent.contains("failed"), "she's by it: {by_it}")
+
+    for line in ["setblock 1 100 0 air", "setblock 2 100 0 air", "spawnpoint Ann 2 100 0"] { s.rig.console(line) }
+    let (without, turned) = comes_back(mut s, ann)
+    s.want(without == [String("back false false false DEATH []")], "without one: {without}")
+    let place = answer_fast(mut s.rig, "data get entity Ann Pos")
+    s.want(place.contains("[5.5d, 100.0d, 0.5d]") and turned.contains("45.0f, 10.0f"), "where the plugin says, facing its way: {place} {turned}")
+
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}
