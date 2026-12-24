@@ -165,7 +165,7 @@ O Calcite deve fazer o mesmo que o vanilla em tudo o que um jogador, uma farm ou
 
 ## Documentação
 
-**Rode um servidor:** [Primeiros passos](pt-BR/docs/guide/start.md) · [Jogar com amigos](pt-BR/docs/guide/friends.md) · [Configuração](pt-BR/docs/guide/configuration.md) · [Docker e painéis de hospedagem](pt-BR/docs/guide/docker.md) · [Reinícios, crashes e hospedagem](pt-BR/docs/hosting.md) · [Pré-geração de chunks](pt-BR/docs/pregen.md) · [Atrás de um proxy](pt-BR/docs/guide/proxies.md) · [O console](pt-BR/docs/guide/console.md) · [Profiling](pt-BR/docs/guide/profiling.md) · [Gravação e replay](pt-BR/docs/guide/recording.md) · [Mundos e vanilla](pt-BR/docs/guide/vanilla.md)
+**Rode um servidor:** [Primeiros passos](pt-BR/docs/guide/start.md) · [Jogar com amigos](pt-BR/docs/guide/friends.md) · [Configuração](pt-BR/docs/guide/configuration.md) · [Docker e painéis de hospedagem](pt-BR/docs/guide/docker.md) · [Reinícios, crashes e hospedagem](pt-BR/docs/hosting.md) · [Pré-geração de chunks](pt-BR/docs/pregen.md) · [Atrás de um proxy](pt-BR/docs/guide/proxies.md) · [O console](pt-BR/docs/guide/console.md) · [Profiling](pt-BR/docs/guide/profiling.md) · [Gravação e replay](pt-BR/docs/guide/recording.md) · [Mundos e vanilla](pt-BR/docs/guide/vanilla.md) · [Mapas de mundos e geradores](pt-BR/docs/guide/maps.md)
 
 **Escreva plugins:** [Seu primeiro plugin](pt-BR/docs/plugins/first-plugin.md) · [API de plugins, com todos os guias](pt-BR/plugins/api/HOST_API.md) · [Referência da API](pt-BR/docs/plugins/api/README.md) · [Empacotamento](pt-BR/docs/plugins/packaging.md) · [WebAssembly](pt-BR/docs/plugins/wasm.md) · [Testes](pt-BR/docs/plugins/testing.md) · [Exemplos](pt-BR/plugins/samples/README.md)
 

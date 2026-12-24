@@ -31,5 +31,6 @@ Calcite 已通过其[开发计划](../../../../PLAN.md)中第 0 至第 6 阶段�
 9. [安装插件](installing-plugins.md)
 10. [录制与回放](recording.md)
 11. [世界与原版兼容性](vanilla.md)
-12. [性能分析](profiling.md)
-13. [编写第一个原生 Calx 插件](../plugins/first-plugin.md)
+12. [世界与生成器的地图](maps.md)
+13. [性能分析](profiling.md)
+14. [编写第一个原生 Calx 插件](../plugins/first-plugin.md)
