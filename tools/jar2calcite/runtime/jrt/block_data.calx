@@ -5,6 +5,7 @@ import jrt.classes.{AMETHYST_CLUSTER_CRAFTED, ANVIL_CRAFTED, ATTACHED_STEM_CRAFT
 import jrt.block_table.{BlockTable, OCCLUDES, NEEDS_TOOL, RANDOM_TICKS, REPLACEABLE, Spot, StateFacts}
 import jrt.enums_bukkit.{constant_name, find_constant, is_block, key_text, known}
 import jrt.game.{need}
+import jrt.game_words.{said_with}
 import jrt.materials.{material_ref}
 import jrt.throwable.{init_both}
 import jrt.vm.{Vm}
@@ -312,6 +313,12 @@ pub fn material_state(vm: mut Vm, material: Ref) -> i32? ! Thrown {
 // Texts.
 
 /// Reads a text as commands take a block, and stops where it ends.
+struct Trouble {
+    key: String
+    with: List<String>
+    place: String
+}
+
 struct Reader {
     text: String
     at: usize = 0
@@ -342,7 +349,7 @@ impl Reader {
     }
 
     // A word, or one in quotes.
-    fn word(mut self) -> String ! String {
+    fn word(mut self) -> String ! Trouble {
         let quote = self.peek()
         if quote != 34 and quote != 39 {
             let from = self.at
@@ -365,17 +372,18 @@ impl Reader {
                 out.push_str(self.text[from..self.at])
                 self.at += 1
                 if self.peek() != quote and self.peek() != 92 {
-                    fail self.trouble("Invalid escape sequence '{self.text[self.at..self.at + next_len(self.text, self.at)]}' in quoted string")
+                    fail self.trouble("parsing.quote.escape", [self.text[self.at..self.at + next_len(self.text, self.at)].copy()])
                 }
                 from = self.at
             }
             self.at += 1
         }
-        fail self.trouble("Unclosed quoted string")
+        fail self.trouble("parsing.quote.expected.end", [])
     }
 
-    // What Brigadier says of a mistake here: with where it is and up to ten letters before it.
-    fn trouble(self, what: String) -> String {
+    // A mistake here: the key of what Minecraft says of it, what goes in there, and where it is with up to ten
+    // letters before it, as Brigadier has them.
+    fn trouble(self, key: str, with: own List<String>) -> Trouble {
         let before = self.text[..self.at].utf16_len()
         var from = self.at
         for _ in 0..10 {
@@ -386,7 +394,7 @@ impl Reader {
                 }
             }
         }
-        return "{what} at position {before}: {if before > 10 { "..." } else { "" }}{self.text[from..self.at]}<--[HERE]"
+        return Trouble { key: String(key), with: with, place: " at position {before}: {if before > 10 { "..." } else { "" }}{self.text[from..self.at]}<--[HERE]" }
     }
 }
 
@@ -412,19 +420,19 @@ fn is_id_letter(b: u8) -> bool {
 
 // Reads a state: its number and the properties the text gave, in its order. What's left of the text
 // is up to the caller.
-fn read_state(table: BlockTable, r: mut Reader) -> (i32, String) ! String {
+fn read_state(table: BlockTable, r: mut Reader) -> (i32, String) ! Trouble {
     if r.peek() == 35 {
-        fail r.trouble("Tags aren't allowed here; only actual blocks are")
+        fail r.trouble("argument.block.tag.disallowed", [])
     }
     let written = r.id()
     let end = r.at
     r.at = 0
     let parts = written.split(":")
     if parts.len() > 2 or (parts.len() == 2 and parts[0].contains("/")) {
-        fail r.trouble("Invalid ID")
+        fail r.trouble("argument.id.invalid", [])
     }
     let name = if parts.len() == 1 { "minecraft:{written}" } else if parts[0].is_empty() { "minecraft:{parts[1]}" } else { written }
-    let block = table.find(name) else fail r.trouble("Unknown block type '{name}'")
+    let block = table.find(name) else fail r.trouble("argument.block.id.invalid", [name])
     r.at = end
     var state = table.default[usize.wrap(block)]
     var given: List<String> = []
@@ -440,15 +448,15 @@ fn read_state(table: BlockTable, r: mut Reader) -> (i32, String) ! String {
         let property = try r.word()
         let s = table.spot(block, property) else {
             r.at = from
-            fail r.trouble("Block {name} does not have property '{property}'")
+            fail r.trouble("argument.block.property.unknown", [name, property])
         }
         if seen.contains(property) {
             r.at = from
-            fail r.trouble("Property '{property}' can only be set once for block {name}")
+            fail r.trouble("argument.block.property.duplicate", [property, name])
         }
         r.skip_spaces()
         if r.peek() != 61 {
-            fail r.trouble("Expected value for property '{property}' on block {name}")
+            fail r.trouble("argument.block.property.novalue", [property, name])
         }
         r.at += 1
         r.skip_spaces()
@@ -456,7 +464,7 @@ fn read_state(table: BlockTable, r: mut Reader) -> (i32, String) ! String {
         let value = try r.word()
         let place = value_place(table, s, value) else {
             r.at = value_at
-            fail r.trouble("Block {name} does not accept '{value}' for {property} property")
+            fail r.trouble("argument.block.property.invalid", [name, value, property])
         }
         state = table.with(state, s, place)
         given.push("{property}={table.properties[s.property].values[usize.wrap(place)]}")
@@ -474,7 +482,7 @@ fn read_state(table: BlockTable, r: mut Reader) -> (i32, String) ! String {
         }
     }
     if r.peek() != 93 {
-        fail r.trouble("Expected closing ] for block state properties")
+        fail r.trouble("argument.block.property.unclosed", [])
     }
     r.at += 1
     return (state, given.join(","))
@@ -503,7 +511,8 @@ fn parse_data(vm: mut Vm, text: String) -> Ref ! Thrown {
         err(why) => {
             // Paper's is Brigadier's own, which a plugin may not have. It's only here to be printed.
             vm.classes[usize.wrap(BLOCK_PARSE_EXCEPTION)].name = "com/mojang/brigadier/exceptions/CommandSyntaxException"
-            let cause = vm.new_throwable(BLOCK_PARSE_EXCEPTION, why)
+            let what = said_with(mut vm, why.key, why.with)
+            let cause = vm.new_throwable(BLOCK_PARSE_EXCEPTION, "{what}{why.place}")
             let made = vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION)
             let message = vm.new_text("Could not parse data: {text}")
             init_both(mut vm, made, message, cause)
