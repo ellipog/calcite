@@ -2345,6 +2345,34 @@ As entidades de um chunk entraram no mundo, ou estão prestes a ser salvas e sai
 | `source` | `str` | não | O tipo da entidade por trás disso, como `minecraft:player`, ou vazio se não houver. |
 | `actor` | `nbt` | não | Quem está por trás disso, como um composto com o `uuid` em quatro inteiros. Opcional. |
 
+## world_load
+
+Um mundo foi aberto enquanto o servidor funciona. O evento dispara quando a chamada que o abriu termina, também para o plugin que fez isso.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 170 | 1.21 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `name` | `str` | não | O ID dele. |
+| `plugin` | `str` | não | O ID do plugin que o abriu. |
+
+## world_unload
+
+Um mundo foi fechado enquanto o servidor funciona e não existe mais. O evento dispara quando a chamada que o fechou termina, também para o plugin que fez isso.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 171 | 1.21 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O identificador que ele tinha. |
+| `name` | `str` | não | O ID dele. |
+| `plugin` | `str` | não | O ID do plugin que o fechou. |
+
 ## lectern_take
 
 Um jogador está tirando o livro de um atril. Cancelar o deixa lá.

@@ -685,7 +685,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## world_look
 
-Lee una parte de un mundo cargado, contando lo que esta llamada y las anteriores le hicieron. `time` tiene `clock`, el reloj por el que se rige, si lo hay, `time`, los ticks de ese reloj, o 0 si no lo hay, `game_time`, `fixed` donde el día no avanza, y `bright` donde el cielo tiene tanta luz que nadie puede dormir. `weather` tiene `raining`, `thundering` y cuántos ticks duran aún el buen tiempo, `clear`, la lluvia, `rain`, y la tormenta, `thunder`. `rules` tiene las reglas de juego del servidor, con las de sí o no como byte. `settings` tiene `seed`, `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`, `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`, `flat` y `weather`, que es 1 donde puede llover. `border` tiene `damage` por cada bloque más allá de `buffer`, `warning_distance` y `warning_time` en ticks. `spawn` tiene `pos`, `yaw` y `pitch`, o solo `height`, la Y donde lo pondría su generador, si no se le dio ninguno al mundo. `chunks` tiene los chunks cargados, `loaded`, y los que se mantienen cargados, `forced`, empaquetados como `x & 0xFFFFFFFF | z << 32`. Devuelve `bad_argument` para otra parte.
+Lee una parte de un mundo cargado, contando lo que esta llamada y las anteriores le hicieron. `time` tiene `clock`, el reloj por el que se rige, si lo hay, `time`, los ticks de ese reloj, o 0 si no lo hay, `game_time`, `fixed` donde el día no avanza, y `bright` donde el cielo tiene tanta luz que nadie puede dormir. `weather` tiene `raining`, `thundering` y cuántos ticks duran aún el buen tiempo, `clear`, la lluvia, `rain`, y la tormenta, `thunder`. `rules` tiene las reglas de juego del servidor, con las de sí o no como byte. `settings` tiene `dimension_type`, `seed`, `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`, `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`, `flat`, `structures`, que es 1 donde se generan estructuras, y `weather`, que es 1 donde puede llover. `border` tiene `damage` por cada bloque más allá de `buffer`, `warning_distance` y `warning_time` en ticks. `spawn` tiene `pos`, `yaw` y `pitch`, o solo `height`, la Y donde lo pondría su generador, si no se le dio ninguno al mundo. `chunks` tiene los chunks cargados, `loaded`, y los que se mantienen cargados, `forced`, empaquetados como `x & 0xFFFFFFFF | z << 32`. Devuelve `bad_argument` para otra parte.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -782,3 +782,41 @@ int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, in
 | `layer` | [`enum:ChunkLayer`](types.md#chunklayer) | Cuál de ellos. |
 
 Resultado: `bytes`. Las secciones del chunk desde la más baja. Cada una empieza con un byte: 1 donde sigue un solo valor para toda la sección, 0 donde hay uno para cada bloque, en el índice `(y * 16 + z) * 16 + x`. Un bloque es un `u32` little-endian, su estado, un bioma también, su número en el registro, y un nivel de luz un byte.
+
+## world_open
+
+Abre un mundo mientras la llamada espera, y lo crea si no hay ninguno con ese nombre. Está disponible durante el resto de la llamada. Un mundo que ya se abrió antes conserva los ajustes con los que se creó, sin importar los que se den ahora. Devuelve `conflict` si hay un mundo abierto con ese nombre, `io_error` si no se puede crear o leer, con el motivo en el registro, y `wrong_phase` en medio de otro trabajo con los mundos, como en un evento de un bloque que cambia por sí solo. Los plugins nativos, las grabaciones y las reproducciones reciben `unsupported`: para ellos, `world_create` abre un mundo.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 391 | 1.21 | server | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `name` | `str` | El ID del mundo, en cualquier espacio de nombres. |
+| `settings` | `bytes` | Un compuesto NBT: la cadena `dimension_type`, la cadena `generator` (un ID de ajustes de ruido o `minecraft:flat`), el entero largo `seed`, el compuesto `flat` con los ajustes de un mundo plano, tal como los tiene `generator_settings` en `server.properties`, y el byte opcional `structures`, que es 0 para un mundo sin estructuras. La cadena `like` puede nombrar un mundo cargado en lugar de `dimension_type`, `generator`, `seed` y `flat`. |
+
+Resultado: [`handle:world`](README.md#handles). El mundo.
+
+## world_close
+
+Cierra un mundo que abrió un plugin mientras la llamada espera. Después, su identificador deja de existir. Devuelve `conflict` si hay un jugador en él, `denied` para un mundo propio del servidor, `io_error` si no se puede guardar y, en los demás casos, lo mismo que `world_open`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 392 | 1.21 | server | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `save` | `bool` | Indica si se guarda lo que cambió en él. Sin eso, al volver a abrirlo está como se guardó por última vez, y el servidor guarda los mundos por sí solo cada pocos minutos. |
+
+Devuelve 0 si la operación se completa correctamente.

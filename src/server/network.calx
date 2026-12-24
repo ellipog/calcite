@@ -300,7 +300,7 @@ import storage.poi.{PoiFormat}
 import storage.saved.{SavedFiles}
 import storage.store.{DimensionStores, ProviderCheckpoint, RecordKind, RecordStore, StoreId, StoreOwners, WorldId, store_error, store_line}
 import std.fs.{Kind as FsKind, kind as fs_kind}
-import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, STATUS_CONFLICT, STATUS_IO_ERROR, STATUS_UNSUPPORTED}
+import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_IO_ERROR, STATUS_UNSUPPORTED}
 import std.fs.{disk_usage, is_dir, is_file, list as list_dir, make_dir, make_dir_all, read_text, remove_dir_all, temp_dir, write as write_bytes}
 import std.zip.{Writer as ZipWriter, Zip}
 import storage.world.{join as join_path, read_compressed, write_compressed}
@@ -474,7 +474,7 @@ import plugin.abi_v1.{EVENT_HANGING_BREAK, EVENT_VEHICLE_DAMAGE}
 import plugin.abi_v1.{EVENT_PLAYER_BED, EVENT_PLAYER_FISH, EVENT_PLAYER_FOOD, EVENT_PLAYER_HIDE, EVENT_PLAYER_TOGGLE}
 import plugin.abi_v1.{SPAWN_REASON_BREEDING, SPAWN_REASON_COMMAND, SPAWN_REASON_CONVERSION, SPAWN_REASON_NATURAL, SPAWN_REASON_OTHER, SPAWN_REASON_PLUGIN, SPAWN_REASON_SPAWNER, SPAWN_REASON_SPAWN_EGG}
 import world.entities.{entity_mob, entity_spot, entity_stand, mob_entity, stand_entity}
-import plugin.abi_v1.{EVENT_CHUNK_ENTITIES, EVENT_CHUNK_VIEW, EVENT_FLUID_CHANGE, EVENT_GAME_EVENT, EVENT_RULE_CHANGE, EVENT_TIME_SKIP}
+import plugin.abi_v1.{EVENT_CHUNK_ENTITIES, EVENT_CHUNK_VIEW, EVENT_FLUID_CHANGE, EVENT_GAME_EVENT, EVENT_RULE_CHANGE, EVENT_TIME_SKIP, EVENT_WORLD_LOAD, EVENT_WORLD_UNLOAD}
 import plugin.abi_v1.{EVENT_BLOCK_DISPENSE, EVENT_CAULDRON_CHANGE, EVENT_PORTAL_CREATE, EVENT_SIGN_CHANGE, EVENT_SPONGE_ABSORB, EVENT_STRUCTURE_GROW, EVENT_TNT_PRIME, EVENT_BLOCK_BURN, EVENT_BLOCK_FADE, EVENT_BLOCK_FORM, EVENT_BLOCK_GROW, EVENT_BLOCK_IGNITE, EVENT_BLOCK_SPREAD, EVENT_FLUID_FLOW}
 import world.ticks.{ScheduledTick}
 import world.entity_facts.{CREATURE, MONSTER, PEACEFUL, SUMMON, living_types, types as type_facts}
@@ -3630,6 +3630,26 @@ impl LentChunks for ChunkLoads {
         let there = network.value.plugin_chunk_load(dim, ChunkPos { x: cx, z: cz }, mut draws)
         unsafe { _ = network.into_ptr() }
         return there
+    }
+
+    fn open_world(self, name: Identifier, settings: List<u8>, by: String, b: mut Bindings) -> AbiHandle ! i32 {
+        let cell: [u64; 1] = [self.at]
+        var network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
+        let made = match network.value.plugin_world_open(name, settings, by, mut b) {
+            ok(world) => (world, STATUS_OK),
+            err(status) => (AbiHandle { raw: 0 }, status),
+        }
+        unsafe { _ = network.into_ptr() }
+        if made.1 != STATUS_OK { fail made.1 }
+        return made.0
+    }
+
+    fn close_world(self, world: AbiHandle, save: bool, by: String, b: mut Bindings) -> i32 {
+        let cell: [u64; 1] = [self.at]
+        var network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
+        let status = network.value.plugin_world_close(world, save, by, mut b)
+        unsafe { _ = network.into_ptr() }
+        return status
     }
 
     fn world_part(self, dim: usize, part: String) -> JavaHashMap<String, Tag>? {
@@ -9269,6 +9289,8 @@ const LOCATE_WAIT_NANOS: u64 = 25000000
 // chunk before it gives up on it (CAL-478), in nanoseconds.
 const PASS_PARK_NANOS: u64 = 100000
 const PASS_GIVES_UP_NANOS: u64 = 60000000000
+// How many worlds plugins' calls can always open before the next tick, `room_for_worlds`.
+const WORLD_ROOM: usize = 128
 
 // How long the start of a tick waits for the entity chunks asked for before it, `entities_wait`,
 // before it lets the tick go on without them (CAL-760), in nanoseconds.
@@ -9378,6 +9400,14 @@ fn movement_wait_keys() {
 // waits in, or none for the server's; whether it's a join on that level's points of interest'
 // IO, which runs no tasks as it waits (CAL-527); each level's `in_tick` and light parking as
 // they were; when it began, and how many steps it's taken.
+// A world opened, or closed, while the server runs: its handle, its name and the plugin that did it.
+struct WorldTold {
+    opened: bool
+    world: u64
+    name: String
+    by: String
+}
+
 struct Pass {
     level: usize?
     join: bool
@@ -11095,6 +11125,10 @@ pub struct Network {
     views_told: List<(u64, bool, usize, ChunkPos)> = []
     // And of the chunks whose entities came into their level.
     entities_came: List<(usize, i64)> = []
+    // And of the worlds opened and closed while the server runs, told once no plugin's call waits.
+    worlds_told: List<WorldTold> = []
+    // The world that's closing without what changed in it being saved.
+    leaving_unsaved: usize? = none
     kept_away: Everyone = Everyone()
     // The panics contained as packets were read, and commands parsed, in the last minute (CAL-1046).
     packet_panics: Budget = Budget { site: Site.PacketDecode }
@@ -38491,6 +38525,196 @@ impl Network {
         return there
     }
 
+    // Whether a world can be opened or closed while a plugin's call waits: not in a recording or a
+    // replay, which know of them between ticks only, nor in the middle of other work with the levels
+    // (CAL-2839).
+    fn worlds_may_change(self) -> i32 {
+        if self.link.recording() or self.link.replaying() { return STATUS_UNSUPPORTED }
+        return if self.loading_for_plugin or self.dry != none or not self.pass_allowed() { STATUS_WRONG_PHASE } else { STATUS_OK }
+    }
+
+    // Keeps room for worlds that plugins' calls open while the server waits (CAL-2839): whoever such a
+    // call came from can hold a level or a dimension, so the lists of them can't move then.
+    fn room_for_worlds(mut self) {
+        if not self.whole_world() { return }
+        if self.levels.capacity() - self.levels.len() < WORLD_ROOM { self.levels.reserve(2 * WORLD_ROOM) }
+        if self.world.dims.capacity() - self.world.dims.len() < WORLD_ROOM { self.world.dims.reserve(2 * WORLD_ROOM) }
+        if self.entities.capacity() - self.entities.len() < WORLD_ROOM { self.entities.reserve(2 * WORLD_ROOM) }
+    }
+
+    fn has_room_for_world(self) -> bool {
+        return self.levels.len() < self.levels.capacity() and self.world.dims.len() < self.world.dims.capacity() and self.entities.len() < self.entities.capacity()
+    }
+
+    // Opens the world `name` for a call in the server scope of the plugin `by`, which waits for it
+    // (CAL-2839), as `cut_world_opens` does between ticks. `b`, what the call was lent, has it then.
+    fn plugin_world_open(mut self, name: Identifier, settings: List<u8>, by: String, b: mut Bindings) -> AbiHandle ! i32 {
+        let may = self.worlds_may_change()
+        if may != STATUS_OK { fail may }
+        if not self.has_room_for_world() { fail STATUS_BUDGET_EXCEEDED }
+        let opens = if let d = self.driver.value { d.host.bindings.world_opens.copy() } else { none }
+        let current = opens else fail STATUS_UNSUPPORTED
+        if current.value.contains(name) or self.world.dimension_of(name) != none { fail STATUS_CONFLICT }
+        let sequence = current.value.next_at_once() else fail STATUS_BUDGET_EXCEEDED
+        let (dim, stores, id) = match self.world_made_now(sequence, name, settings) {
+            ok(made) => made,
+            err(why) => {
+                self.logs.push(Entry.error("Could not open world {name.to_string()}: {why}"))
+                fail STATUS_IO_ERROR
+            },
+        }
+        let rules = self.rule_window
+        self.close_rules()
+        let d = self.publish_world(sequence, dim, some(stores), true)
+        var state = current.value.copy()
+        state.opened(name, d, id)
+        if let driver = mut self.driver.value { driver.host.bindings.world_opens = some(Shared(state)) }
+        self.frame_block_rules(false)
+        if rules { self.open_rules() }
+        let handle = WorldOpens.handle(sequence)
+        self.worlds_told.push(WorldTold { opened: true, world: handle.raw, name: name.to_string(), by: by.copy() })
+        self.lend_worlds_again(mut b)
+        return handle
+    }
+
+    // What `prepare_anvil_world` and `open_dynamic_stores` make of `settings`, or of those the world
+    // has already where it was opened before.
+    fn world_made_now(mut self, sequence: u64, name: Identifier, settings: List<u8>) -> (Dimension, DimensionStores, WorldId) ! String {
+        let root = self.dynamic_root.copy() else fail String("the server has no world folder")
+        let kept = join_path(root, "dimensions/{name.namespace}/{name.path}/calcite-world.dat")
+        var asked = settings.copy()
+        if let ok(some(FsKind.File)) = fs_kind(kept.copy()) {
+            var limit = Accounter.new(65536, 16)
+            let given = try read_compressed(kept, mut limit)
+            asked = List<u8>()
+            Tag.Compound(given).write_any(mut asked)!
+        }
+        let open = OpenRequest { sequence: sequence, handle: WorldOpens.handle(sequence), name: name.copy(), settings: asked }
+        let source = try self.world.dynamic_dimensions()
+        let deferred = if let why = self.deferred_worlds.find(name.to_string()) { some(why.copy()) } else { none }
+        let job = AnvilOpen { request: open.copy(), source: AnvilSource.Available(source.copy()), root: some(root), templates: self.world_templates.copy(),
+            locale: self.locale, journal: self.dynamic_journal != none, twin: try self.twin_asked(open), deferred: deferred,
+            gate: none, copy_gate: none, registry: self.anvil_registry }
+        let (dim, folder, storage) = try Network.prepare_anvil_world(job, source, none)
+        if storage != none { fail String("a storage provider keeps it, which only world_create can open") }
+        if let cached = source.mob_type(dim) { self.world.cache_mob_type(dim.type_id, cached) }
+        let (stores, id) = try self.open_dynamic_stores(dim.id, folder, none)
+        return (dim, stores, id)
+    }
+
+    // Lends the call whose bindings are `b`, and those after it, the worlds as they are now.
+    fn lend_worlds_again(mut self, b: mut Bindings) {
+        self.publish_facts()
+        let view = self.plugin_snapshot()
+        self.publish_plugin_services(view)
+        self.bind_world_state()
+        let worlds = Shared(self.plugin_worlds())
+        let levels = LentLevels.of(self.levels).beside(unsafe { u64(addr_of(self.world.scoreboard).addr()) })
+        let entities = self.lend_region_entities(worlds.copy(), b.owners.copy())
+        if let d = mut self.driver.value {
+            if d.host.bindings.worlds != none { d.host.bindings.worlds = some(worlds.copy()) }
+            if d.host.bindings.levels != none { d.host.bindings.levels = some(levels) }
+            if d.host.bindings.region_entities != none { d.host.bindings.region_entities = some(entities.copy()) }
+            b.world_opens = d.host.bindings.world_opens.copy()
+            b.world_borders = d.host.bindings.world_borders.copy()
+            b.world_clocks = d.host.bindings.world_clocks.copy()
+            b.world_weather = d.host.bindings.world_weather.copy()
+        }
+        b.worlds = some(worlds)
+        if b.levels != none { b.levels = some(levels) }
+        if b.region_entities != none { b.region_entities = some(entities) }
+    }
+
+    // Closes `world`, which was opened while the server ran, for a call in the server scope of the
+    // plugin `by`, which waits for it (CAL-2839). What changed in it since it was last saved is saved,
+    // or left behind where it isn't to be.
+    fn plugin_world_close(mut self, world: AbiHandle, save: bool, by: String, b: mut Bindings) -> i32 {
+        let may = self.worlds_may_change()
+        if may != STATUS_OK { return may }
+        let opens = if let d = self.driver.value { d.host.bindings.world_opens.copy() } else { none }
+        let current = opens else return STATUS_UNSUPPORTED
+        let d = current.value.dimension(world) else return STATUS_STALE_HANDLE
+        if self.players_in(d) or self.pregen_in(d) != none { return STATUS_CONFLICT }
+        let rules = self.rule_window
+        self.close_rules()
+        self.give_back_draws(b.draws)
+        self.loading_for_plugin = true
+        let previous = self.sequences_at
+        self.wait_for_level(d)
+        let status = if save { self.flush_dynamic_world(d) } else {
+            self.leave_unsaved(d)
+            STATUS_OK
+        }
+        if status == STATUS_OK {
+            self.close_dynamic_world(d)
+            var state = current.value.copy()
+            assert(state.retire(world))
+            if let driver = mut self.driver.value { driver.host.bindings.world_opens = some(Shared(state)) }
+            self.worlds_told.push(WorldTold { opened: false, world: world.raw, name: self.world.dims[d].id.to_string(), by: by.copy() })
+        }
+        if previous != some(d) { self.restore_sequences(previous) }
+        self.loading_for_plugin = false
+        let fresh = self.lend_draws()
+        if b.draws != none {
+            b.draws = some(fresh)
+            if let driver = mut self.driver.value { driver.host.bindings.draws = some(fresh) }
+        }
+        self.frame_block_rules(false)
+        if rules { self.open_rules() }
+        self.lend_worlds_again(mut b)
+        return status
+    }
+
+    fn players_in(self, d: usize) -> bool {
+        for entry in self.connections {
+            let cell = entry else continue
+            let c = cell.value else continue
+            if in_world(c) and c.player.dim == d { return true }
+        }
+        return false
+    }
+
+    // Waits till the level `d` has all it asked its threads for, as closing it can't leave any behind.
+    fn wait_for_level(mut self, d: usize) {
+        let opened = self.pass_open(some(d), false) else return
+        var p = opened
+        p.quiet = true
+        loop {
+            let done = not self.levels[d].has_pending_io() and not self.levels[d].work_away()
+            if not self.pass_more(mut p, done) { break }
+            self.pass_settle(p)
+        }
+        self.pass_close(p)
+    }
+
+    // Has nothing more of the level `d` saved, which is about to close: what its files have stays.
+    fn leave_unsaved(mut self, d: usize) {
+        var gone = List<Save>()
+        let folder = "{self.dim_folder(d)}/region"
+        for k in self.levels[d].unsaved_keys() {
+            let pos = ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }
+            self.unstage_journal_chunk(folder.copy(), pos)
+            gone.push(Save.Chunk(folder.copy(), pos, none))
+        }
+        self.levels[d].leave_unsaved()
+        self.leaving_unsaved = some(d)
+        if self.journal_every > 0 and not gone.is_empty() { self.journal_snapshot_with(gone, [], true, false) }
+    }
+
+    // Tells plugins of the worlds opened and closed since it last did, once no call waits (CAL-2839).
+    fn tell_worlds(mut self) {
+        if self.worlds_told.is_empty() { return }
+        let told = self.worlds_told.copy()
+        self.worlds_told.clear()
+        for one in told {
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("world"), Tag.Long(i64.wrap(one.world)))
+            fields.insert(String("name"), Tag.Str(one.name.copy()))
+            fields.insert(String("plugin"), Tag.Str(one.by.copy()))
+            _ = if one.opened { self.ask_server(EVENT_WORLD_LOAD, fields) } else { self.ask_server(EVENT_WORLD_UNLOAD, fields) }
+        }
+    }
+
     // The part `part` of a chunk, as `chunk_look` has it (CAL-2839).
     fn plugin_chunk_part(mut self, dim: usize, pos: ChunkPos, part: String) -> JavaHashMap<String, Tag>? {
         if dim >= self.levels.len() { return none }
@@ -43203,6 +43427,7 @@ impl Network {
     }
 
     fn cut_world_opens(mut self) {
+        self.room_for_worlds()
         let anvil = if let d = self.driver.value { d.host.bindings.anvil_worlds } else { false }
         if self.pending_worlds == none and not anvil { return }
         let tick = self.link.tick_count()
@@ -43427,6 +43652,7 @@ impl Network {
             }
             let default_anvil = self.pending_worlds == none
             published = some(self.publish_world(record.request, template, stores, default_anvil))
+            self.worlds_told.push(WorldTold { opened: true, world: WorldOpens.handle(record.request).raw, name: name.to_string(), by: name.namespace.copy() })
         } else if let WorldOpenOutcome.Failed(why) = record.outcome {
             if self.pending_worlds == none { self.logs.push(Entry.error("Could not open world {name.to_string()}: {why}")) }
         }
@@ -44138,6 +44364,7 @@ impl Network {
     fn plugin_barrier(mut self, finish_reloads: bool = false) {
         self.flush_effect_writes()
         self.tell_late_loads()
+        self.tell_worlds()
         self.apply_waiting_changes()
         self.notify_effect_removals()
         self.notify_level_changes()
@@ -44721,7 +44948,13 @@ impl Network {
         let Tag.Str(dimension_type) = fields.find(String("dimension_type")) else fail String("missing dimension type")
         let Tag.Str(generator) = fields.find(String("generator")) else fail String("missing generator")
         let Tag.Long(seed) = fields.find(String("seed")) else fail String("missing seed")
-        var dim = try source.build(open.name, dimension_type, generator, seed)
+        let flat = if let given = fields.find(String("flat")) { some(given.copy()) } else { none }
+        var dim = try source.build(open.name, dimension_type, generator, seed, flat)
+        if let Tag.Byte(structures) = fields.find(String("structures")) {
+            var gen = dim.gen.take()!
+            gen.structures = structures != 0
+            dim.gen = some(gen)
+        }
         var context = dim.context.take()!
         context.light = some(LightStates.with_table(some(context.table.copy())))
         dim.context = some(context)
@@ -44731,7 +44964,7 @@ impl Network {
     fn finish_anvil_template(self, dim: mut Dimension) {
         var gen = dim.gen.take()!
         gen.difficulty = self.world.settings.difficulty
-        gen.structures = self.structures_on
+        gen.structures = gen.structures and self.structures_on
         gen.generated = self.generated_folder.copy()
         gen.entity_base = self.entity_base()
         gen.lang = some(Shared(self.lang.copy()))
@@ -44769,6 +45002,9 @@ impl Network {
             settings.insert("dimension_type", Tag.Str(dimension_type.copy()))
             settings.insert("generator", Tag.Str(generator.copy()))
             settings.insert("seed", Tag.Long(gen.seed))
+            for name in ["flat", "structures"] {
+                if let given = fields.find(String(name)) { settings.insert(String(name), given.copy()) }
+            }
         }
         if provider { settings.insert("storage", Tag.Str(storage.copy())) }
         let expected = Tag.Compound(settings)
@@ -44910,6 +45146,7 @@ impl Network {
             let status = if recorded == 0 { STATUS_OK } else if recorded == 1 { STATUS_CONFLICT } else { STATUS_IO_ERROR }
             if status == STATUS_OK {
                 self.close_dynamic_world(d)
+                self.told_closed(raw, d)
                 var opens = current.value.copy()
                 assert(opens.retire(handle))
                 if let driver = mut self.driver.value { driver.host.bindings.world_opens = some(Shared(opens)) }
@@ -44924,6 +45161,12 @@ impl Network {
         self.publish_plugin_services(view)
         self.frame_block_rules(false)
         if rules { self.open_rules() }
+    }
+
+    // Notes that the world `d`, whose handle was `raw`, closed as the plugin it's named after asked.
+    fn told_closed(mut self, raw: u64, d: usize) {
+        let id = self.world.dims[d].id.copy()
+        self.worlds_told.push(WorldTold { opened: false, world: raw, name: id.to_string(), by: id.namespace.copy() })
     }
 
     fn world_lifecycle_status(mut self, raw: u64, op: u8, status: i32) {
@@ -44957,6 +45200,7 @@ impl Network {
             return
         }
         self.close_dynamic_world(d)
+        self.told_closed(raw, d)
         assert(opens.closing(handle))
         if let driver = mut self.driver.value { driver.host.bindings.world_opens = some(Shared(opens)) }
         self.anvil_lifecycle.push_last((raw, op))
@@ -45060,6 +45304,7 @@ impl Network {
             if let s = self.take_sequences() { self.sequences_home(s) }
         }
         self.levels[d] = Level.new(0, 0)
+        self.leaving_unsaved = none
         if d < self.weather_plans.len() { self.weather_plans[d] = none }
         if d < self.spawn_regions.len() { self.spawn_regions[d] = none }
         self.release_spawn_terrain(d)
@@ -99174,10 +99419,12 @@ impl Network {
         es.saved_all = true
         self.put_entities(d, es)
         let came = self.take_in_entities(d)
-        if first {
-            self.save_entity_chunks(d)
-        } else {
-            self.store_came(d, came)
+        if self.leaving_unsaved != some(d) {
+            if first {
+                self.save_entity_chunks(d)
+            } else {
+                self.store_came(d, came)
+            }
         }
         var after = self.take_entities(d)
         var away: usize = 0
@@ -178020,6 +178267,7 @@ impl Network {
 
     fn server_lifecycle(mut self, event: u32) {
         if not self.plugins_listen(event) { return }
+        self.room_for_worlds()
         var input: List<u8> = [10, 0]
         if event == EVENT_SERVER_STARTED and not self.settings.local_identity_provider.is_empty() and self.local_identity_owner() != none {
             let port = self.link.startup_game_port(self.hot.port)
@@ -178045,6 +178293,7 @@ impl Network {
             d.host.client = client
         }
         self.give_back_draws(drawn)
+        self.tell_worlds()
         self.queue_plugin_writes()
         self.apply_waiting_changes()
         self.drain_between()

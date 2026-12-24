@@ -54,6 +54,8 @@ Cada llamada solo pone en cola el trabajo, que se hace fuera del tick. Conserva 
 | `world_snapshot(world)` | Guarda y descarga el mundo, y luego conserva una copia de él en lugar de la anterior. | Como `world_unload`, y consulta más abajo. |
 | `world_rollback(world)` | Descarga el mundo y restaura la instantánea. | Lo mismo. |
 | `world_delete(world)` | Descarga el mundo y lo elimina junto con su instantánea. La plantilla se conserva. | Lo mismo. |
+| `world_open(name, settings)` | Abre un mundo en cualquier espacio de nombres mientras la llamada espera, y lo crea si no existe. El identificador sirve de inmediato. | `conflict` para un mundo abierto o que se está abriendo. `bad_argument` como en `world_create`. `io_error` si no se pudo crear o leer. `wrong_phase` durante la carga, en una llamada de servicio y en medio de otro trabajo con los mundos, como en un evento de un bloque que cambia por sí solo. `unsupported` en un plugin nativo y mientras se graba o se reproduce la entrada. |
+| `world_close(world, save)` | Cierra un mundo que abrió un plugin mientras la llamada espera. Sin `save`, se descarta lo que cambió en él desde la última vez que se guardó. | `conflict` mientras haya un jugador en el mundo. `denied` para uno propio del servidor. `io_error` si no se pudo guardar. Por lo demás, como `world_open`. |
 
 `settings` es un compuesto NBT:
 
@@ -65,6 +67,8 @@ Cada llamada solo pone en cola el trabajo, que se hace fuera del tick. Conserva 
 | `like` | Desde la API 1.11, en lugar de las tres anteriores. El nombre de un mundo cargado. El nuevo se genera como aquel, sin revelar la semilla al plugin. |
 | `storage` | Opcional. `anvil`, el valor por defecto, o el nombre de la [reclamación de almacenamiento](../../../../../docs/plugins/STORAGE.md) de un plugin. |
 | `source` | Opcional, solo con `anvil`. El nombre de una plantilla que copiar cuando el mundo aún no existe. |
+
+`world_open` es para código que necesita el mundo en la misma llamada, como un plugin convertido desde Java, y mientras tanto detiene el tick. No acepta `storage` ni `source`, un mundo ya guardado conserva sus ajustes sin importar los que se den, y conoce dos claves más. Con `minecraft:flat` como `generator`, el compuesto `flat` contiene lo mismo que `generator_settings` en `server.properties`. `structures` es un byte, 0 para un mundo sin estructuras.
 
 Un mundo que ya está guardado solo se abre con los `dimension_type`, `generator`, `seed` y `storage` con los que se creó. Los jugadores y el terreno de un mundo creado funcionan como en cualquier otro. Tras un reinicio, el mundo desaparece de la lista hasta que el plugin lo crea otra vez, con sus chunks guardados.
 
