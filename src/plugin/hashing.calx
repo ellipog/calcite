@@ -1,0 +1,161 @@
+/// Password hashes that plugins ask for with `async_hash`, worked out beside the tick (CAL-2835).
+///
+/// - **What for.** Argon2, BCrypt and PBKDF2 take long on purpose, a tenth of a second and more. A
+///   plugin that worked one out itself would hold the server up for that long at each login.
+/// - **Threads.** Each hash has a thread of its own. `HashQueue` runs as many at once as half the
+///   processors, `MOST_AT_ONCE` at most, and as many as fit in `MOST_MEMORY`. The others wait, in the
+///   order they were asked for, so a crowd that logs in costs time and not memory.
+/// - **Limits.** What one may cost is limited too (`read_ask`), as a hash that has begun isn't
+///   stopped, but for BCrypt. A plugin that needs more has to work it out itself.
+module plugin.hashing
+
+import plugin.bcrypt.{hashed as bcrypt_hashed}
+import std.crypto.{Argon2Type, argon2}
+import std.hash.{Algorithm, pbkdf2_hmac}
+import std.nbt.{Tag, decode_any}
+import std.process.{processors}
+
+/// The most hashes that run at the same time.
+pub const MOST_AT_ONCE: usize = 4
+
+/// The most memory hashes use at the same time, and so the most one can ask for, in KiB.
+pub const MOST_MEMORY: u32 = 262144
+
+/// The most KiB a hash with Argon2 goes over in all its passes: a few seconds' work.
+const MOST_WORK: u64 = 8388608
+const MOST_LANES: u32 = 16
+/// BCrypt's cost of 18.
+const MOST_KEYS: u32 = 262144
+const MOST_ROUNDS: u64 = 10000000
+const MOST_LEN: usize = 1024
+
+/// How a password is hashed.
+pub enum Way {
+    /// How many KiB of memory, how many passes over it and in how many lanes, then the key that isn't
+    /// stored and what else is tied to it.
+    Argon2(Argon2Type, u32, u32, u32, List<u8>, List<u8>)
+    /// How many times its key is made.
+    Bcrypt(u32)
+    Pbkdf2(Algorithm, u32)
+}
+
+pub struct HashAsk {
+    way: Way
+    password: List<u8>
+    salt: List<u8>
+    len: usize
+}
+
+fn bytes_at(m: LinkedMap<String, Tag>, name: str) -> List<u8> {
+    if let Tag.ByteArray(b) = m.find(name) { return b.map(|x| u8.wrap(x)) }
+    return []
+}
+
+fn int_at(m: LinkedMap<String, Tag>, name: str, usual: i32) -> u32? {
+    if not m.contains(name) { return some(u32.wrap(usual)) }
+    let Tag.Int(v) = m.find(name) else return none
+    return if v < 0 { none } else { some(u32.wrap(v)) }
+}
+
+/// What a request asks for, or `none` for one that can't be read, is out of range or costs too much.
+pub fn read_ask(nbt: List<u8>) -> HashAsk? {
+    var at: usize = 0
+    let ok(Tag.Compound(m)) = decode_any(nbt, mut at) else return none
+    let Tag.String(algorithm) = m.find("algorithm") else return none
+    let rounds = int_at(m, "rounds", 0) else return none
+    let asked = int_at(m, "length", 32) else return none
+    let len = usize(asked)
+    let salt = bytes_at(m, "salt")
+    let password = bytes_at(m, "password")
+    if rounds < 1 { return none }
+    let hash = match algorithm {
+        "pbkdf2_sha1" => some(Algorithm.Sha1),
+        "pbkdf2_sha256" => some(Algorithm.Sha256),
+        "pbkdf2_sha384" => some(Algorithm.Sha384),
+        "pbkdf2_sha512" => some(Algorithm.Sha512),
+        _ => none,
+    }
+    if let a = hash {
+        if len < 1 or len > MOST_LEN or u64(rounds) * u64((len + a.len() - 1) / a.len()) > MOST_ROUNDS { return none }
+        return some(HashAsk { way: Way.Pbkdf2(a, rounds), password: password, salt: salt, len: len })
+    }
+    if algorithm == "bcrypt" {
+        if salt.len() != 16 or rounds > MOST_KEYS { return none }
+        return some(HashAsk { way: Way.Bcrypt(rounds), password: password, salt: salt, len: 24 })
+    }
+    let kind = match algorithm {
+        "argon2d" => Argon2Type.D,
+        "argon2i" => Argon2Type.I,
+        "argon2id" => Argon2Type.Id,
+        _ => return none,
+    }
+    let memory = int_at(m, "memory", 65536) else return none
+    let lanes = int_at(m, "lanes", 1) else return none
+    let fits = lanes >= 1 and lanes <= MOST_LANES and memory >= 8 * lanes and memory <= MOST_MEMORY and u64(memory) * u64(rounds) <= MOST_WORK
+    if not fits or salt.len() < 8 or len < 4 or len > MOST_LEN { return none }
+    return some(HashAsk { way: Way.Argon2(kind, memory, rounds, lanes, bytes_at(m, "secret"), bytes_at(m, "data")), password: password, salt: salt, len: len })
+}
+
+impl HashAsk {
+    // The memory it takes, in KiB.
+    fn memory(self) -> u32 {
+        return if let Way.Argon2(_, memory, _, _, _, _) = self.way { memory } else { 0 }
+    }
+
+    /// Its bytes, or none if `stops` says so before it's done.
+    pub fn work(self, stops: mut Receiver<bool>) -> List<u8> {
+        return match self.way {
+            Way.Argon2(kind, memory, passes, lanes, secret, data) => argon2(self.password, self.salt, memory, passes, lanes, self.len, secret, data, kind),
+            Way.Bcrypt(rounds) => bcrypt_hashed(self.password, self.salt, rounds, mut stops),
+            Way.Pbkdf2(hash, rounds) => pbkdf2_hmac(hash, self.password, self.salt, rounds, self.len),
+        }
+    }
+}
+
+/// The hashes that run and those that wait for it. The driver has their threads.
+pub struct HashQueue {
+    waiting: List<(u64, HashAsk)> = []
+    // Those that run: the memory each takes, and what tells it to stop.
+    running: Map<u64, (u32, Sender<bool>)> = Map<u64, (u32, Sender<bool>)>()
+}
+
+impl HashQueue {
+    pub fn is_empty(self) -> bool {
+        return self.running.is_empty() and self.waiting.is_empty()
+    }
+
+    pub fn add(mut self, handle: u64, ask: own HashAsk) {
+        self.waiting.push((handle, ask))
+    }
+
+    /// The next to run, the first that came, if there's room for it beside those that do: its operation's
+    /// handle, what it is, and what tells it to stop.
+    pub fn next(mut self) -> (u64, HashAsk, Receiver<bool>)? {
+        let most = usize(unsafe { processors() } / 2).max(1).min(MOST_AT_ONCE)
+        if self.waiting.is_empty() or self.running.len() >= most { return none }
+        var memory = self.waiting[0].1.memory()
+        for (_, (takes, _)) in self.running { memory += takes }
+        if memory > MOST_MEMORY { return none }
+        let (h, ask) = self.waiting.remove(0)
+        let stops = Receiver<bool>()
+        self.running.insert(h, (ask.memory(), stops.sender()))
+        return some((h, ask, stops))
+    }
+
+    /// Takes in that `handle`'s hash was given back.
+    pub fn finished(mut self, handle: u64) {
+        _ = self.running.remove(handle)
+    }
+
+    /// Lets go of a hash nobody waits for any more. One that runs still has to end.
+    pub fn cancel(mut self, handle: u64) {
+        self.waiting.retain(|w| w.0 != handle)
+        if let (_, stop) = mut self.running.find(handle) { stop.send(true) }
+    }
+
+    /// Lets go of all of them.
+    pub fn stop(mut self) {
+        self.waiting.clear()
+        for v in mut self.running.values() { v.1.send(true) }
+    }
+}

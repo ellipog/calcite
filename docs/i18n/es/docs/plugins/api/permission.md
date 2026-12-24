@@ -92,7 +92,7 @@ Da permisos a un jugador o se los quita, digan lo que digan su nivel, los valore
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 507 | 1.26 | region, global, server, live | `player_admin` | `core` | independiente de la versión del protocolo |
+| 507 | 1.27 | region, global, server, live | `player_admin` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);
@@ -111,7 +111,7 @@ Hace que el servidor pregunte al plugin si un jugador tiene un nodo de permiso d
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 650 | 1.26 | region, global, server, live | `player_admin` | `core` | independiente de la versión del protocolo |
+| 650 | 1.27 | region, global, server, live | `player_admin` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_permission_answers(uint64_t ctx, uint32_t on);
@@ -129,7 +129,7 @@ Los nodos de permiso que registraron los plugins y los que necesitan sus comando
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 652 | 1.26 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 652 | 1.27 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_ptr, size_t out_cap);
@@ -140,3 +140,22 @@ int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_pt
 | `seen` | `u64` | La versión que el plugin ya tiene, o 0. |
 
 Resultado: `bytes`. Los nodos, un compuesto NBT.
+
+## permission_set_default
+
+Registra un nodo de permiso cuando el plugin ya se ha cargado, o cambia el valor predeterminado de uno que registró. Cuenta de inmediato, también para los comandos que ven los jugadores, y se deshace si la llamada falla.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 656 | 1.27 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_permission_set_default(uint64_t ctx, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `node` | `str` | El nodo de permiso, por ejemplo `homes.use`. |
+| `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Quién tiene el permiso de forma predeterminada. |
+
+Devuelve 0 si la operación se completa correctamente.

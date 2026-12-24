@@ -105,6 +105,8 @@ Et kall til en lagringsplugin om verdenen den har, får minst 10 sekunder i fakt
 
 En plugin som er satt sammen av flere, for eksempel en pakke med konverterte plugins, kan si med `part_running(name)` hvilken av dem som kjører fra det punktet i kallet. Hvis kallet stoppes eller feiler, navngir loggen og rapporten den delen, og delen som brukte mest av tiden til kallet hvis det er en annen.
 
+En plugin som sjekker hvem som får spille, for eksempel en som ber spillerne om et passord, sier fra om det med `guards_logins(name, on)`. Går den av, på grunn av feilene sine eller fordi den sier det selv, får loggen og operatørene vite at ingens innlogging sjekkes, eller hvilken annen plugin som fortsatt gjør det. Uten en proxy som videresender spillere, slipper en server i frakoblet modus da inn hvem som helst under et hvilket som helst navn, og det sier linjen også.
+
 ## Minne {#memory}
 
 `plugin-heap-mb` i `calcite.properties` (normalt 256 MiB, fra 1 til 1 024) eller pluginens egen `heap-mb` setter minnegrensen. Så lenge `plugin-heap-mb` er 256, har en plugin med `hold_tick` og uten egen `heap-mb` 512.

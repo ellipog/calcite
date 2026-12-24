@@ -105,6 +105,8 @@ A chamada a um plugin de armazenamento pelo mundo que ele guarda tem pelo menos 
 
 Um plugin formado por vários, como um pacote de plugins convertidos, pode dizer com `part_running(name)` qual deles roda a partir daquele ponto da chamada. Se a chamada for interrompida ou falhar, o log e o relatório citam essa parte, e também a que levou a maior parte do tempo da chamada, se for outra.
 
+Um plugin que verifica quem pode jogar, como um que pede uma senha aos jogadores, diz isso com `guards_logins(name, on)`. Se ele parar, por suas falhas ou por dizer isso ele mesmo, o log e os operadores são avisados de que o login de ninguém é verificado, ou de qual outro plugin ainda verifica. Sem um proxy que encaminhe os jogadores, um servidor em modo offline deixa então qualquer um entrar com qualquer nome, e a linha também diz isso.
+
 ## Memória {#memory}
 
 `plugin-heap-mb` em `calcite.properties` (256 MiB por padrão, de 1 a 1024) ou o `heap-mb` próprio de um plugin limita a memória dele. Enquanto `plugin-heap-mb` for 256, um plugin com `hold_tick` e sem `heap-mb` próprio tem 512.

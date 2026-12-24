@@ -92,7 +92,7 @@ int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 507 | 1.26 | region, global, server, live | `player_admin` | `core` | 不绑定协议版本 |
+| 507 | 1.27 | region, global, server, live | `player_admin` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);
@@ -111,7 +111,7 @@ int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const u
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 650 | 1.26 | region, global, server, live | `player_admin` | `core` | 不绑定协议版本 |
+| 650 | 1.27 | region, global, server, live | `player_admin` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_permission_answers(uint64_t ctx, uint32_t on);
@@ -129,7 +129,7 @@ int32_t calcite_v1_permission_answers(uint64_t ctx, uint32_t on);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 652 | 1.26 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
+| 652 | 1.27 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_ptr, size_t out_cap);
@@ -140,3 +140,22 @@ int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_pt
 | `seen` | `u64` | 插件已有的版本，没有则为 0。 |
 
 结果： `bytes`. 这些节点，为 NBT 复合标签。
+
+## permission_set_default
+
+在插件加载之后注册权限节点，或更改它已注册节点的默认授权。立即生效，玩家看到的命令也随之改变；调用失败时会撤销。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 656 | 1.27 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_permission_set_default(uint64_t ctx, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `node` | `str` | 权限节点，例如 `homes.use`。 |
+| `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | 默认获得该权限的对象。 |
+
+成功时返回 0。

@@ -169,7 +169,7 @@ int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, si
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 610 | 1.26 | global, server, live | `hold_tick` | `async_io` | プロトコルバージョンに非依存 |
+| 610 | 1.27 | global, server, live | `hold_tick` | `async_io` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
@@ -187,7 +187,7 @@ TCP 接続を待ち受けます。最初の結果は、ポートが開いたこ�
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 614 | 1.26 | global, server, live | `tcp_listen` | `async_io` | プロトコルバージョンに非依存 |
+| 614 | 1.27 | global, server, live | `tcp_listen` | `async_io` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
@@ -206,7 +206,7 @@ int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, si
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 630 | 1.26 | global, server, live | なし | `async_io` | プロトコルバージョンに非依存 |
+| 630 | 1.27 | global, server, live | なし | `async_io` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_between_ask(uint64_t ctx);
@@ -220,10 +220,29 @@ int32_t calcite_v1_between_ask(uint64_t ctx);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 631 | 1.26 | global, server, live | なし | `async_io` | プロトコルバージョンに非依存 |
+| 631 | 1.27 | global, server, live | なし | `async_io` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_between_left(uint64_t ctx);
 ```
 
 件数を返します。 残りの時間 (マイクロ秒)。
+
+## async_hash
+
+パスワードをティック外でハッシュ化します。保存と確認には意図的に時間がかかるためです。Argon2、BCrypt、PBKDF2 を使えます。同時に動くハッシュは数個で、メモリは合計 256 MiB までです。残りは順番を待ちます。読み取れないリクエストや、1 つのハッシュに許される量を超えるリクエストは `bad_argument` になります。net スコープでは、認証プロバイダーのログインコールバックおよび変換プラグインのログイン `frame` 呼び出し（`closed` と `accepted` を除く）からのみ開始できます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 654 | 1.27 | region, global, net, server, live | なし | `async_io` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_async_hash(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `request` | `bytes` | NBT コンパウンド。`algorithm` は `argon2d`, `argon2i`, `argon2id`, `bcrypt`, `pbkdf2_sha1`, `pbkdf2_sha256`, `pbkdf2_sha384`、`pbkdf2_sha512` のいずれか、`password` と `salt` はバイト配列、`rounds` は回数、`length` は返すバイト数で、省略すると 32 です。Argon2 には KiB 単位の `memory`（省略すると 65536）、`lanes`（省略すると 1）、バイト配列の `secret` と `data` もあります。 |
+| `callback` | `u32` | 完了時にプラグインの `on_call` が受け取るコールバック番号。そのとき `async_result` の `data` にハッシュのバイト列が入ります。 |
+
+結果: [`handle:async_op`](README.md#handles). 操作。

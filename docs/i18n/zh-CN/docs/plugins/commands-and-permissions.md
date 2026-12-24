@@ -280,6 +280,7 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 | `command_turn(number)` | 当有命令正在运行时，让其队列在轮到时回调插件：这是一次命令调用，其 `CommandInput.turn` 为该编号。没有命令在运行时返回 false。仅限服务器作用域。 | |
 | `command_check(from, line)` | 以 `known` 说明 `from` 所指的一方是否有该行开头的命令；该行无法读取时，以 `fault` 说明问题所在。`from` 与 `command_run_now` 相同，或带有 `player`。仅限服务器作用域。 | 对方已不在时为 `stale_handle`。 |
 | `permission_register(node, granted_to)` | 注册一个节点及其 `PermissionDefault`。再次注册会更改其默认值。`@permission` 会调用它。仅限全局实例的加载阶段。 | 节点无效或默认值大于 5 时返回 `bad_argument`。节点已由其他插件注册时返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
+| `permission_set_default(node, granted_to)` | 在插件加载之后做同样的事。立即生效，玩家看到的命令也随之改变；调用失败时会撤销。区域、全局实例和网络。 | 与 `permission_register` 相同，但不会返回 `wrong_phase`。服务器已有 65536 个节点时返回 `budget_exceeded`。 |
 | `permission_register_namespace(prefix, granted_to)` | 为 `prefix` 下的每个节点设置默认值，包括之后才首次使用的节点，例如 `homes.warp` 下的 `homes.warp.spawn`。不包括前缀本身。在插件卸载之前一直有效。仅限全局实例的加载阶段。 | 前缀不是插件的 ID 且不在其下、超过 126 字节，或默认值大于 5 时返回 `bad_argument`。加载之后调用返回 `wrong_phase`。 |
 | `permission_check(player, node)` | 玩家是否拥有该节点：1 表示是，0 表示否。如果有插件声明了权限提供者，则询问该提供者，否则按默认值和玩家的管理员等级判断。区域、全局实例和 net。 | 句柄不是玩家的句柄时返回 `bad_handle`。服务器不认识该玩家时返回 `stale_handle`。在权限提供者自己的检查中调用时返回 `denied`。 |
 | `player_set_permissions(player, nodes)` | 给予或收回玩家的节点，不论其他设置怎么说。`nodes` 是 NBT compound，每个节点一个 byte，值为 1 或 0。它会替换该插件此前对该玩家的全部设置，因此传空 compound 即可撤回。多个插件不一致时，以最后一次调用为准。有效期到玩家离开或插件重载为止。区域或全局实例。需要 `player_admin`。 | 节点无效时返回 `bad_argument`。超过 4096 个节点返回 `budget_exceeded`。玩家已离开时返回 `stale_handle`。 |

@@ -279,6 +279,8 @@ Calcite 在 `cache/plugins/packs/` 中为每个由游戏端口提供的资源包
 
 其他一切都与游戏本来的方式相同；没有这类插件的服务器上，以上事项也是如此。如果希望以上事项也始终保持游戏本来的方式，请在 `calcite.properties` 中设置 `follow-paper=false`。默认值为 `true`。这样一来，依赖其中某一项的转换插件可能会与在 Paper 上的表现不同。
 
+转换多个插件时请使用 `--each`，例如 `calx tools/jar2calcite.calx 文件夹 --each plugins`。互相需要的插件会放进同一个包，其余每个插件各有自己的包。把互不需要的插件放进同一个包，会占用更多内存，加载时间也更长。
+
 如果日志提示某个插件是用旧版转换器转换的，请重新转换它的 jar。
 
 ### 插件目录 {#the-plugin-directory}
