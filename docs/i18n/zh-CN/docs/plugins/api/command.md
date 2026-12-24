@@ -70,7 +70,7 @@ int32_t calcite_v1_command_run_console(uint64_t ctx, const uint8_t* line_ptr, si
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 501 | 1.25 | global, server, live | `commands` | `core` | 不绑定协议版本 |
+| 501 | 1.26 | global, server, live | `commands` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
@@ -88,7 +88,7 @@ int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spe
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 502 | 1.25 | global, server, live | `commands` | `core` | 不绑定协议版本 |
+| 502 | 1.26 | global, server, live | `commands` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_command_remove(uint64_t ctx, uint64_t command);
@@ -106,7 +106,7 @@ int32_t calcite_v1_command_remove(uint64_t ctx, uint64_t command);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 503 | 1.25 | region, global, server, live | `player_admin` | `core` | 不绑定协议版本 |
+| 503 | 1.26 | region, global, server, live | `player_admin` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_run_command(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
@@ -125,7 +125,7 @@ int32_t calcite_v1_player_run_command(uint64_t ctx, uint64_t player, const uint8
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 517 | 1.25 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
+| 517 | 1.26 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -139,7 +139,7 @@ int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 522 | 1.25 | server | `console` | `core` | 不绑定协议版本 |
+| 522 | 1.26 | server | `console` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
@@ -158,7 +158,7 @@ int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 523 | 1.25 | server | `player_admin` | `core` | 不绑定协议版本 |
+| 523 | 1.26 | server | `player_admin` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_run_command_now(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
@@ -177,7 +177,7 @@ int32_t calcite_v1_player_run_command_now(uint64_t ctx, uint64_t player, const u
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 640 | 1.25 | server | `whole_world` | `core` | 不绑定协议版本 |
+| 640 | 1.26 | server | `whole_world` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_argument_look(uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
@@ -195,7 +195,7 @@ int32_t calcite_v1_argument_look(uint64_t ctx, const uint8_t* ask_ptr, size_t as
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 660 | 1.25 | server | 无 | `core` | 不绑定协议版本 |
+| 660 | 1.26 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out);
@@ -213,7 +213,7 @@ int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 661 | 1.25 | server | 无 | `core` | 不绑定协议版本 |
+| 661 | 1.26 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);

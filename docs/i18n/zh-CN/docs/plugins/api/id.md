@@ -107,7 +107,7 @@ int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_p
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 524 | 1.25 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+| 524 | 1.26 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
@@ -126,7 +126,7 @@ int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, siz
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 539 | 1.25 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+| 539 | 1.26 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
@@ -145,7 +145,7 @@ int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 549 | 1.25 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+| 549 | 1.26 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -164,7 +164,7 @@ int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 580 | 1.25 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+| 580 | 1.26 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -178,10 +178,10 @@ int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 581 | 1.25 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+| 581 | 1.26 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-结果： `bytes`. 一个 NBT 复合标签。每个状态：字节数组 `light`、`map_color` 和 `sound`（在 `sounds` 中的位置），整数数组 `shape`（在 `shapes` 中的位置），以及整数数组 `flags`。每个方块：`hardness`、`resistance`、`push_reaction`（0 正常，1 被破坏，2 阻挡，3 忽略，4 只能推）、`redstone`（1 发出信号，2 可被比较器读取，3 两者皆是）和 `item`。形状是一个列表，列出每个箱子的最低角和最高角，每个箱子六个数。标志依次为：1 固体，2 可替换，4 没有碰撞，8 碰撞为完整方块，16 液体，32 会被熔岩点燃，64 传导红石，128 随机刻，256 能遮住相邻的面，512 含有流体，1024 有方块实体，2048 没有正确的工具就不掉落，4096 自行决定是否造成窒息，8192 会造成窒息。从第 14 位起每组六位：下、上、北、南、西、东各面，分别表示能支撑完整的东西、中央的东西和刚性的东西。
+结果： `bytes`. 一个 NBT 复合标签。每个状态：字节数组 `light`、`map_color` 和 `sound`（在 `sounds` 中的位置），整数数组 `shape`（在 `shapes` 中的位置），以及整数数组 `flags`。每个方块：`hardness`、`resistance`、`push_reaction`（0 正常，1 被破坏，2 阻挡，3 忽略，4 只能推）、`redstone`（1 发出信号，2 可被比较器读取，3 两者皆是）、`reacts`（1 相邻方块变化时会有动作，2 放置时会有动作，3 两者皆是）和 `item`。形状是一个列表，列出每个箱子的最低角和最高角，每个箱子六个数。标志依次为：1 固体，2 可替换，4 没有碰撞，8 碰撞为完整方块，16 液体，32 会被熔岩点燃，64 传导红石，128 随机刻，256 能遮住相邻的面，512 含有流体，1024 有方块实体，2048 没有正确的工具就不掉落，4096 自行决定是否造成窒息，8192 会造成窒息。从第 14 位起每组六位：下、上、北、南、西、东各面，分别表示能支撑完整的东西、中央的东西和刚性的东西。

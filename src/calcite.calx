@@ -77,7 +77,8 @@ import server.lifecycle.{has_foreign_entries, world_lifecycle_with}
 import plugin.bundle.{may_have_plugins}
 import plugin.capabilities.{Budgets, parse_trusted}
 import plugin.clocks.{CPU_MARK, FRESH_MARK}
-import plugin.isolation.{hang_limit, hold_start_ns, hold_tick_ms, tick_wait_ns}
+import plugin.isolation.{hang_limit, hold_reload_ms, hold_start_ns, hold_tick_ms, quiet_reload_ms, tick_wait_ns}
+import plugin.load_watch.{LoadWatch}
 import plugin.loader.{PluginHost, ReloadAsked, Settings, WarmPlugins}
 import plugin.storage_instance.{PinnedRecovery, StorageFactory}
 import plugin.wasm.{PinnedSidecar, WasmConfig}
@@ -916,7 +917,7 @@ fn load_data(setup: Setup, plugins: PluginHost, allow: mut AllowList, out: mut L
                     if k == cached_key {
                         if let kept = load_boot(cache_path(), k) {
                             var boot = kept
-                            boot.files = vanilla_files
+                            boot.files = some(vanilla_files)
                             for e in lines {
                                 main_log(mut out, e)
                             }
@@ -980,7 +981,7 @@ fn load_data(setup: Setup, plugins: PluginHost, allow: mut AllowList, out: mut L
     let foreign = has_foreign_entries(registries, packs_info)
     var checks: List<BuildCheck> = [BuildCheck { recipes: false }, BuildCheck { recipes: true }]
     parallel for c in mut checks { c.run(registries) }
-    let boot = Boot { language: language, registries: registries, chat_types: chat_types, packs: packs_info, selected: selected, features: features, logs: made, available: available, found_packs: found_packs, advancement_logs: checks[0].logs.copy(), recipe_logs: checks[1].logs.copy(), has_foreign: foreign, files: vanilla_files }
+    let boot = Boot { language: language, registries: registries, chat_types: chat_types, packs: packs_info, selected: selected, features: features, logs: made, available: available, found_packs: found_packs, advancement_logs: checks[0].logs.copy(), recipe_logs: checks[1].logs.copy(), has_foreign: foreign, files: some(vanilla_files) }
     if cacheable {
         match publish_boot_for(cache_path(), before_key, discovered_fp, resources, boot) {
             ok(_) => {},
@@ -2770,11 +2771,18 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
                 err(e) => out.write("ServerMain", Level.Warn, log_restart_plugin_state(Locale.En, e), Look.Words(log_restart_plugin_state(server_locale, e))),
             }
         }
-        if let warm = warmed_plugins.take() {
+        // A hot restart's program keeps what it logs till it has the server, so it says nothing of this.
+        if replaying == none and handoff_flag == none and may_have_plugins(plugin_config.dir) {
+            plugin_config.load_watch = some(Shared(LoadWatch.start(out.share(), server_locale)))
+        }
+        pulse.busy(PLUGINS_BUSY_S)
+        let loaded = if let warm = warmed_plugins.take() {
             PluginHost.after_prewarm(plugin_config, mut link, warm)
         } else {
             PluginHost.before_packs_with_inputs(plugin_config, mut link)
         }
+        pulse.busy(0)
+        loaded
     }
     var pinned_factory: StorageFactory? = none
     var deferred_worlds = Map<String, String>()
@@ -3725,7 +3733,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     // Then everything's saved, as `initServer` ends, so what was made afresh is written from
     // the start (CAL-170).
     network.save_everything()
+    pulse.busy(PLUGINS_BUSY_S)
     network.server_started()
+    pulse.busy(0)
     // And a hot restart's players, each joined this process as a login joins them (CAL-909).
     if carried {
         network.rejoined_notes()
@@ -4160,6 +4170,10 @@ fn spawn_percent(ready: i32, total: i32) -> i32 {
 
 // How long a stopping server waits for the players it told to go.
 const DRAIN_NS: u64 = 3000000000
+
+// How long the supervisor lets the start wait for plugins once a stop is typed: as long as two bundles with the
+// most time there is (D2993).
+const PLUGINS_BUSY_S: i64 = 600
 
 // Takes what was typed since the server began to stop, which it runs no more, and says whether a
 // stop is in it.
@@ -5063,6 +5077,8 @@ fn pinned_plugin_settings(config: CalciteConfig, dev: bool, held: List<String>, 
     let limit = hang_limit(config.crash_hang_seconds, max_tick_ms)
     s.hold_ms = hold_tick_ms(limit)
     s.hold_start_ns = hold_start_ns(limit)
+    s.reload_ms = hold_reload_ms(limit)
+    s.quiet_reload_ms = quiet_reload_ms(max_tick_ms)
     s.tick_wait_ns = tick_wait_ns(limit)
     s.fault_limit = config.plugin_fault_limit
     s.permission_fallback = config.plugin_permission_fallback

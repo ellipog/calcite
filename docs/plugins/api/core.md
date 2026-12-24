@@ -210,7 +210,7 @@ Sends the console a message: a line in the server's log without the plugin's nam
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 651 | 1.25 | region, global, net, server, live | none | `core` | version-resilient |
+| 651 | 1.26 | region, global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
@@ -228,7 +228,7 @@ Says which part of the plugin runs from here on in this call, for a plugin made 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 653 | 1.25 | region, global, net, server, live | none | `core` | version-resilient |
+| 653 | 1.26 | region, global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);

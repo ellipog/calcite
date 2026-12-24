@@ -1,11 +1,12 @@
 module jrt.host
 
-import calcite.{ASYNC_WAIT_END_NOTHING, ASYNC_WAIT_END_RESULT, ASYNC_WAIT_END_TIME_UP, AbiError, AsyncOp, BlockPos, CAP_DATA_FOLDER, Connection, Entity, EntitySnapshot, ExperienceStatus, LOG_LEVEL_DEBUG, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_1, Player, REGISTRY_BIOME, RegistryEntry, SOCKET_KIND_TCP, SOCKET_KIND_TLS, STATUS_BAD_HANDLE, STATUS_MISSING_CAPABILITY, STATUS_NOT_FOUND, STATUS_DENIED, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, STATUS_WRONG_SCOPE, ServerCtx, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, VIRTUAL_KIND_WORLD_BORDER, Vec3, World, Abilities as ServerAbilities, Uuid as ServerUuid}
+import calcite.{ASYNC_WAIT_END_NOTHING, ASYNC_WAIT_END_RESULT, ASYNC_WAIT_END_TIME_UP, AbiError, AsyncOp, BlockBox, BlockPos, CAP_DATA_FOLDER, Connection, Entity, EntitySnapshot, ExperienceStatus, LOG_LEVEL_DEBUG, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_1, Player, REGISTRY_BIOME, RegistryEntry, SOCKET_KIND_TCP, SOCKET_KIND_TLS, STATUS_BAD_HANDLE, STATUS_MISSING_CAPABILITY, STATUS_NOT_FOUND, STATUS_DENIED, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, STATUS_WRONG_SCOPE, ServerCtx, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, VIRTUAL_KIND_WORLD_BORDER, Vec3, World, Abilities as ServerAbilities, Uuid as ServerUuid}
 import calcite.abi
 import calcite.kit.{IoResult, Request, arg_spec, command_spec, from_bytes, to_bytes}
 import jrt.access_lists.{OPERATORS, changed, whose}
 import jrt.bag_host.{BagHost}
 import jrt.block_host.{BlockHost}
+import jrt.cubes.{Cubes}
 import jrt.outside.{Abilities, Border, CommandRun, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Held, Look, Place, PortCaller, PortState, RunsAs, SocketNews, SqlAsk, TitleTimes, Uuid, WorldDone, WorldInfo}
 import jrt.packet_host.{PacketHost}
 import jrt.packet_ids.{CLIENTBOUND_CLEAR_TITLES, CLIENTBOUND_SET_SUBTITLE_TEXT, CLIENTBOUND_SET_TITLES_ANIMATION, CLIENTBOUND_SET_TITLE_TEXT, CLIENTBOUND_SYSTEM_CHAT}
@@ -130,6 +131,8 @@ pub struct Host {
     pub bags: BagHost = BagHost()
     /// What blocks there are.
     pub blocks: BlockHost = BlockHost()
+    /// The blocks this call has read.
+    pub cubes: Cubes = Cubes()
     /// The server's numbers for biomes, for a plugin that makes worlds of them.
     pub biome_numbers: Map<String, i32> = Map()
     /// Packets.
@@ -740,6 +743,7 @@ impl Host {
         if self.worlds.is_empty() {
             return
         }
+        self.cubes.forget()
         self.waiting.is_later = match self.ctx().world_act(World { raw: self.worlds[0].0 }, "settle", to_bytes(Tag.Compound(LinkedMap()))) {
             ok(said) => not said.is_empty(),
             err(_) => true,
@@ -1943,9 +1947,9 @@ impl Host {
         if let s = self.bags.shown.find(|s| s.at == (x, y, z) and s.world == id) {
             return some(s.text.copy())
         }
-        let info = self.worlds[at].1.copy()
+        let low = self.worlds[at].1.min_y
         let world = World { raw: self.worlds[at].0 }
-        if y < info.min_y or y >= info.min_y + info.height {
+        if y < low or y >= low + self.worlds[at].1.height {
             return if self.chunk_loaded(id, x >> 4, z >> 4) { some("minecraft:void_air") } else { none }
         }
         let ok(state) = self.ctx().block_get(world, BlockPos { x: x, y: y, z: z }) else return none
@@ -1957,10 +1961,20 @@ impl Host {
         if let s = self.bags.shown.find(|s| s.at == (x, y, z) and s.world == id) {
             return some(s.state)
         }
-        let info = self.worlds[at].1.copy()
+        let low = self.worlds[at].1.min_y
         let world = World { raw: self.worlds[at].0 }
-        if y < info.min_y or y >= info.min_y + info.height {
+        if y < low or y >= low + self.worlds[at].1.height {
             return if self.chunk_loaded(id, x >> 4, z >> 4) { self.blocks.table().value.parse("minecraft:void_air") } else { none }
+        }
+        match self.cubes.see(self.calls, world.raw, x, y, z) {
+            Is(state) => return some(state),
+            Fetch => {
+                let (a, b, c) = (x & ~15, y & ~15, z & ~15)
+                if let ok(bytes) = self.ctx().blocks_read(world, BlockBox { min_x: a, min_y: b, min_z: c, max_x: a + 15, max_y: b + 15, max_z: c + 15 }) {
+                    self.cubes.keep(world.raw, x, y, z, bytes)
+                }
+            },
+            Ask => {},
         }
         return if let ok(state) = self.ctx().block_get(world, BlockPos { x: x, y: y, z: z }) { some(i32.wrap(state)) } else { none }
     }
@@ -1992,6 +2006,7 @@ impl Host {
         // The block that was there drops what it held, as on Paper.
         self.bags.block_changed()
         let code = abi.block_set(self.token, w.raw, BlockPos { x: x, y: y, z: z }.encode(), u32.wrap(state), u32.wrap(flags))
+        if code == STATUS_OK { self.cubes.put(w.raw, x, y, z, state) } else { self.cubes.forget() }
         return self.did("a block", code)
     }
 
@@ -2048,6 +2063,7 @@ impl Host {
             self.blocks.hold_lid(id, (x, y, z), open != 0)
         }
         self.bags.block_changed()
+        self.cubes.forget()
         let code = abi.block_act(self.token, w.raw, BlockPos { x: x, y: y, z: z }.encode(), to_bytes(Tag.Compound(said)))
         // A block without data of its own has none to give it.
         return if code == STATUS_NOT_FOUND { false } else { self.did("a change to a block", code) }
@@ -2091,6 +2107,7 @@ impl Host {
     /// What a search in a world finds, as `world_act`'s acts that only look have it, or `none` for nothing.
     pub fn seek(mut self, id: String, what: str, how: Tag) -> Tag? {
         let w = self.world(id) else return none
+        self.cubes.forget()
         match self.ctx().world_act(w, String(what), to_bytes(how)) {
             ok(bytes) => {
                 let ok(t) = from_bytes(bytes) else return none
@@ -2421,6 +2438,7 @@ impl Host {
             from.insert("hears", Tag.Byte(1))
         }
         let is_console = from.is_empty()
+        self.cubes.forget()
         var bytes: List<u8> = []
         let code = if let p = player { abi.player_run_command_now(self.token, p.raw, known, mut bytes) } else { abi.command_run_now(self.token, if is_console { [] } else { to_bytes(Tag.Compound(from)) }, known, mut bytes) }
         if not self.did("a command", code) {

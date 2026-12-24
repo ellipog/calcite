@@ -160,7 +160,7 @@ data_folder = "SetHome"
 | `io_error` | 其他情况：磁盘已满、应为文件处是文件夹、文件夹非空，或文件超过 16 MiB。 |
 | `budget_exceeded` | 插件在本 tick 内已调用 4,096 次或读写了 64 MiB，或本 tick 已为所有插件的文件和[区块](calling-the-host.md)总共等待了 15 秒。`crash-hang-seconds` 或 `max-tick-time` 低于 25 秒时会更短。在 `on_load` 和 `on_unload` 中为 65,536 次和 1 GiB，服务器启动和停止期间没有时间限制。 |
 
-从 1.25 起，`world_folder_stat(path)` 和 `world_folder_list(path)` 对服务器的世界文件夹提供同样的信息，供在其中查找世界的插件使用：`dimensions/minecraft/the_nether` 是下界的文件夹。已打开的世界即使尚未保存任何内容，也有 `region`、`entities`、`poi` 和 `data` 文件夹。它们只提供名称、大小和时间，不提供文件的内容；在 `dimensions` 之外，只提供直接位于世界文件夹中的内容。
+从 1.26 起，`world_folder_stat(path)` 和 `world_folder_list(path)` 对服务器的世界文件夹提供同样的信息，供在其中查找世界的插件使用：`dimensions/minecraft/the_nether` 是下界的文件夹。已打开的世界即使尚未保存任何内容，也有 `region`、`entities`、`poi` 和 `data` 文件夹。它们只提供名称、大小和时间，不提供文件的内容；在 `dimensions` 之外，只提供直接位于世界文件夹中的内容。
 
 服务器会像 Paper 一样等待磁盘，因此磁盘慢时 tick 也会变慢。这段时间不算在插件头上：不计入其[预算](capabilities-and-budgets.md#what-a-budget-measures)，也不会使调用出错。
 
