@@ -191,12 +191,14 @@ De här är för alla entiteter:
 | `by_default` | Om spelare ser den som ingen plugin har visat eller dolt den för. | `on`, 0 eller 1. |
 | `target`, `attack` | Får en mobb att ge sig på något eller slå det en gång. | `to`. Utan den släpper mobben sitt mål vid `target`. |
 | `walk` | Får en mobb att gå någonstans. | `to` och `speed`. Utan `to` stannar den. |
-| `look` | Får en mobb att titta någonstans. | `at`. |
+| `look` | Får en mobb att titta någonstans. | `at`, och `turn` och `tilt`, hur många grader den vrider sig per tick och hur långt den lutar huvudet som mest. |
 | `use` | Får den att använda det den håller i. | `do`, som är `start`, `stop` eller `finish`, `hand`, och `ticks`, hur länge det är kvar. |
 | `wear` | Sliter på det den håller i eller har på sig, som när det används. | `amount` och `slot`: 0 huvudhand, 1 andra handen, 2 till 5 fötter till huvud, 6 kropp, 7 sadel. |
-| `pickup` | Visar att den plockar upp ett föremål, som ligger kvar. | `item` och `amount`. |
+| `pickup` | Visar att den plockar upp ett föremål, som ligger kvar. | `entity`, föremålet, och `amount`. |
 | `shear` | Klipper en mobb, som släpper det den skulle släppa. | |
 | `zombify` | Gör en bybo till en zombiebybo. Svarar med dess `uuid`. | |
+| `trades` | Ändrar vad en bybo säljer. Svarar med `added`, hur många byten den fick. | `do`, som är `restock`, `demand` för att bara räkna om priserna, `add` eller `levels`, och `amount`, hur många byten av nivån eller hur många nivåer upp. |
+| `memory` | Får hjärnan hos en mobb som har en att minnas något för gott, eller glömma det. | `name`, som `minecraft:home`, och `value` som sparade data har det, eller inget för att glömma. |
 | `goals_out` | Tar bort mål från en mobb så länge den är inläst: de med ett `name`, de som tar en av `controls`, eller alla. | `name`, som `get_goals` har det, och `controls`: 1 röra sig, 2 titta, 4 hoppa och 8 vem den är ute efter, summerade. |
 | `goal` | Håller en plats bland en mobbs mål åt ett som pluginen kör själv. Så länge det vill köra (`wants`) och har sina kontroller får inget mål med ett högre `priority`-tal dem. | `id`, ett tal som pluginen väljer, `priority`, `controls` och `wants`. `gone` ger upp platsen. |
 
@@ -259,6 +261,8 @@ En handling vars namn börjar med `get_` bara tittar och svarar med det den fann
 | `get_synced` | `values`, en byte-array för varje värde klienterna har av den: dess ID, 1 om det inte är standardvärdet eller 0, och sedan serialiserarens ID och värdet så som `set_entity_data` har dem. | |
 | `get_path` | Vägen en mobb går, eller den den skulle hitta: `nodes`, en heltals-array med `x`, `y` och `z` för varje punkt, `next`, punkten den går mot, och `reached`, om den kommer ända fram. Tom när det inte finns någon. | `to` och `reach`, hur många block bort som är nära nog. |
 | `get_goals` | `goals`, en compound för varje mål en mobb har: `name`, eller `id` för ett av pluginens egna, `priority`, `controls` och `running`. | |
+| `get_memory` | `value`, det en mobbs hjärna minns under ett namn, utelämnat när det är inget. | `name`. |
+| `get_reward` | `experience`, det en mobb skulle släppa nu. En del av det dras varje gång. | |
 | `get_hangs` | 1, eller 0 om en tavla eller en ram skulle falla ner med detta ändrat. | `Facing` för en ram, `facing` eller `variant` för en tavla, så som de sparar dem. |
 | `get_viewers` | `viewers`, UUID:n för spelarna vars klienter har den, och `by_default`. | |
 | `get_guards` | `guards`, vad varje sorts skydd skulle dra av från en skada. | `type` och `amount`. |
@@ -283,12 +287,12 @@ Ja eller nej är 1 eller 0. En annan entitet är sitt handtag i handlingen, elle
 
 | För | Ord |
 | --- | --- |
-| Spelare | `ticks`, hur länge de har varit här. `exp_ticks`, hur länge tills de kan plocka upp erfarenhet igen. Bara för läsning: `view_chunks`, det `view_distance` satte. |
+| Spelare | `ticks`, hur länge de har varit här. `exp_ticks`, hur länge tills de kan plocka upp erfarenhet igen. `affects_spawning`, 0 för att inget ska dyka upp för deras skull. `flying_fall_damage`, 1 för att fall ska skada dem även om de får flyga, -1 tills en plugin ställer in det. `floating_ticks`, hur länge de har hängt i luften, vilket de kopplas från för. Bara för läsning: `view_chunks`, det `view_distance` satte. |
 | Spelare, mobbar, rustningsställ | `collides`, 0 för att andra inte ska knuffa den. `most_no_damage_ticks`, det som `no_damage_ticks` börjar på efter ett slag, vanligen 20. `pose_locked` och `freeze_locked`, 1 för att hålla ställningen, eller hur frusen den är, som den är. Bara för ändring: `stance`, ställningens nummer. |
-| Alla utom spelare | `ticks`, hur länge den har levt. `saved`, 0 för att hålla den utanför världens sparning. `no_physics`, 1 för att släppa den genom block. `incendiary`, om explosionen lämnar eld, utelämnat tills en plugin sätter det. |
-| Mobbar, rustningsställ | `most_air`, hur många tickar den kan hålla andan. `arrow_ticks` och `stinger_ticks`, hur länge tills nästa faller ut. `body_yaw`, vart kroppen är vänd. `uses_portals`, 0 för att hålla den borta från portaler. Bara för läsning: `forwards`, `sideways` och `upwards`, hur den styr. |
+| Alla utom spelare | `ticks`, hur länge den har levt. `saved`, 0 för att hålla den utanför världens sparning. `no_physics`, 1 för att släppa den genom block. `incendiary`, om explosionen lämnar eld, utelämnat tills en plugin sätter det. `shot_from`, dispensern den kom ut ur, en int array på tre. |
+| Mobbar, rustningsställ | `most_air`, hur många tickar den kan hålla andan. `arrow_ticks` och `stinger_ticks`, hur länge tills nästa faller ut. `body_yaw`, vart kroppen är vänd. `uses_portals`, 0 för att hålla den borta från portaler. `riptiding`, om den snurrar som med vattenström, även en spelares. Bara för läsning: `forwards`, `sideways` och `upwards`, hur den styr. |
 | Mobbar | `aware`, 0 för att den inte ska göra något av sig själv, även om den fortfarande faller och kan knuffas. `aggressive`, om den ser redo ut att anfalla. `idle_ticks`, hur länge den inte har haft någon spelare i närheten, vilket till slut låter den försvinna. `burns_in_day`, om dagsljus bränner den. `raid_ticks_outside`, hur länge den har varit borta från sin räd. Bara för läsning: `stays_in_peaceful`. `floats`, `opens_doors` och `passes_doors`, om dess vägar går genom vatten, stängda dörrar och öppna dörrar. |
-| Hästar och liknande | `rearing`. |
+| Hästar och liknande | `rearing`. `most_temper`, hur högt temperamentet går, 100 eller 30 för en lama. |
 | Lamadjur | `caravan_head` och `caravan_tail`, vem den följer och vem som följer den. |
 | Grisar, striders | `boost_ticks`, hur länge farten varar, och `boosted_ticks`, hur mycket av den som är över. En strider har `shivering` också. |
 | Vargar | `interested`, om den lägger huvudet på sned. Bara för läsning: `wet`. |
@@ -296,7 +300,8 @@ Ja eller nej är 1 eller 0. En annan entitet är sitt handtag i handlingen, elle
 | Katter | `lying` och `head_up`. |
 | Pandor | `sitting`, `on_back`, `rolling` och `sneezing`. `unhappy`, `sneeze` och `eating`, i tickar. Bara för läsning: `thunder`, om den är rädd för ett oväder. |
 | Bybor, kringresande handlare | `unhappy`, hur många tickar den skakar på huvudet. |
-| Allays | `dancing` och `can_duplicate`. `keeps_dancing`, 1 för att dansa vidare utan jukebox. |
+| Allays | `dancing` och `can_duplicate`. `keeps_dancing`, 1 för att dansa vidare utan jukebox. `jukebox`, var jukeboxen den dansar till står, en int-array på tre. |
+| Mobbar som kan klippas | Bara för läsning: `shearable`, om det finns något att klippa av just nu. |
 | Slemmar, magmakuber, svavelkuber | `wanders`, 0 för att hålla den där den är så länge den inte är ute efter någon. |
 | Vandrande handlare | `drinks_potions` och `drinks_milk`, 0 för att hindra den från att dricka dem. |
 | Bältdjur | `pose`: 0 lugn, 1 rullar ihop sig, 2 rädd, 3 rullar ut sig. |
@@ -312,7 +317,7 @@ Ja eller nej är 1 eller 0. En annan entitet är sitt handtag i handlingen, elle
 | Isbjörnar | `standing`. |
 | Sköldpaddor | `laying`. Bara för läsning: `going_home`. |
 | Creakings | `active`. |
-| Creepers | `swell`, hur nära den är att explodera: 0 inte alls, 30 framme. |
+| Creepers | `swell`, hur nära den är att explodera: 0 inte alls, 30 framme. `igniter`, UUID:t för den som tände den, så som det sparas. |
 | Endermän | `screaming` och `stared_at`. |
 | Ghaster, vexer | `charging`. |
 | Guardians | `moving`, och `beam_target`, vem strålen är riktad mot. |

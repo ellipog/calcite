@@ -191,12 +191,14 @@ These are for any entity:
 | `by_default` | Whether players see it whom no plugin showed or hid it from. | `on`, 0 or 1. |
 | `target`, `attack` | Has a mob go after something, or hit it once. | `to`. Without it, `target` has the mob let go. |
 | `walk` | Has a mob walk somewhere. | `to` and `speed`. Without `to` it stops. |
-| `look` | Has a mob look somewhere. | `at`. |
+| `look` | Has a mob look somewhere. | `at`, and `turn` and `tilt`, how many degrees a tick it turns and how far it tilts its head at most. |
 | `use` | Has it use what it holds. | `do`, which is `start`, `stop` or `finish`, `hand`, and `ticks`, how long is left. |
 | `wear` | Wears down what it holds or wears, as using it does. | `amount` and `slot`: 0 main hand, 1 off hand, 2 to 5 feet to head, 6 body, 7 saddle. |
-| `pickup` | Shows it picking up an item, which stays where it is. | `item` and `amount`. |
+| `pickup` | Shows it picking up an item, which stays where it is. | `entity`, the item, and `amount`. |
 | `shear` | Shears a mob, which drops what it would. | |
 | `zombify` | Turns a villager into a zombie villager. Answers its `uuid`. | |
+| `trades` | Changes what a villager sells. Answers `added`, how many trades it got. | `do`, which is `restock`, `demand` to only work out its prices anew, `add` or `levels`, and `amount`, how many trades of its level or how many levels up. |
+| `memory` | Has the brain of a mob that has one remember something for good, or forget it. | `name`, such as `minecraft:home`, and `value` as saves have it, or none to forget. |
 | `goals_out` | Takes goals out of a mob for as long as it's loaded: those of a `name`, those that take one of the `controls`, or all. | `name`, as `get_goals` has it, and `controls`: 1 moving, 2 looking, 4 jumping and 8 its target, added up. |
 | `goal` | Keeps a place among a mob's goals for one the plugin runs itself. While it `wants` to run and has its controls, no goal of a greater `priority` number gets them. | `id`, a number the plugin picks, `priority`, `controls` and `wants`. `gone` gives the place up. |
 
@@ -259,6 +261,8 @@ An act whose name starts with `get_` only looks and answers with what it found, 
 | `get_synced` | `values`, a byte array for each value clients have of it: its ID, 1 if it isn't the default or 0, then its serializer's ID and the value as `set_entity_data` has them. | |
 | `get_path` | The path a mob is on, or the one it would find: `nodes`, an int array of `x`, `y` and `z` for each, `next`, the one it walks to, and `reached`, whether it ends there. Empty for none. | `to` and `reach`, how many blocks off is near enough. |
 | `get_goals` | `goals`, a compound for each of a mob's goals: `name`, or `id` for a plugin's own, `priority`, `controls` and `running`. | |
+| `get_memory` | `value`, what a mob's brain remembers under a name, left out where that's nothing. | `name`. |
+| `get_reward` | `experience`, what a mob would drop now. Some of it is drawn each time. | |
 | `get_hangs` | 1, or 0 if a painting or an item frame would fall with this changed. | `Facing` for a frame, `facing` or `variant` for a painting, as each saves them. |
 | `get_viewers` | `viewers`, the UUIDs of the players whose clients have it, and `by_default`. | |
 | `get_guards` | `guards`, what each kind of protection would take off some damage. | `type` and `amount`. |
@@ -283,12 +287,12 @@ Yes or no is 1 or 0. Another entity is its handle in the act, or 0 for none, and
 
 | For | Words |
 | --- | --- |
-| Players | `ticks`, how long they've been here. `exp_ticks`, how long until they can pick up experience again. Only to look at: `view_chunks`, what `view_distance` set. |
+| Players | `ticks`, how long they've been here. `exp_ticks`, how long until they can pick up experience again. `affects_spawning`, 0 to have nothing spawn for them. `flying_fall_damage`, 1 to have falls hurt them even if they may fly, -1 until a plugin sets it. `floating_ticks`, how long they've hung in the air, for which they're disconnected. Only to look at: `view_chunks`, what `view_distance` set. |
 | Players, mobs, armor stands | `collides`, 0 so that others don't push it. `most_no_damage_ticks`, what `no_damage_ticks` starts at after a blow, usually 20. `pose_locked` and `freeze_locked`, 1 to keep its pose, or how frozen it is, as it is. Only to change: `stance`, the number of its pose. |
-| All but players | `ticks`, how long it has lived. `saved`, 0 to keep it out of the world's save. `no_physics`, 1 to let it through blocks. `incendiary`, whether its explosion leaves fire, left out until a plugin sets it. |
-| Mobs, armor stands | `most_air`, how many ticks it can hold its breath. `arrow_ticks` and `stinger_ticks`, how long until the next one falls out. `body_yaw`, where its body faces. `uses_portals`, 0 to keep it out of portals. Only to look at: `forwards`, `sideways` and `upwards`, how it steers. |
+| All but players | `ticks`, how long it has lived. `saved`, 0 to keep it out of the world's save. `no_physics`, 1 to let it through blocks. `incendiary`, whether its explosion leaves fire, left out until a plugin sets it. `shot_from`, the dispenser it came out of, an int array of three. |
+| Mobs, armor stands | `most_air`, how many ticks it can hold its breath. `arrow_ticks` and `stinger_ticks`, how long until the next one falls out. `body_yaw`, where its body faces. `uses_portals`, 0 to keep it out of portals. `riptiding`, whether it spins as riptide has somebody do, a player's too. Only to look at: `forwards`, `sideways` and `upwards`, how it steers. |
 | Mobs | `aware`, 0 so that it does nothing by itself, though it still falls and is pushed. `aggressive`, whether it looks ready to attack. `idle_ticks`, how long it has had no player near, after which it can despawn. `burns_in_day`, whether daylight burns it. `raid_ticks_outside`, how long it has been away from its raid. Only to look at: `stays_in_peaceful`. `floats`, `opens_doors` and `passes_doors`, whether its paths go through water, shut doors and open ones. |
-| Horses and the like | `rearing`. |
+| Horses and the like | `rearing`. `most_temper`, how high its temper goes, 100 or 30 for a llama. |
 | Llamas | `caravan_head` and `caravan_tail`, whom it follows and who follows it. |
 | Pigs, striders | `boost_ticks`, how long its burst of speed lasts, and `boosted_ticks`, how much of it is over. A strider has `shivering` too. |
 | Wolves | `interested`, whether it tilts its head. Only to look at: `wet`. |
@@ -296,7 +300,8 @@ Yes or no is 1 or 0. Another entity is its handle in the act, or 0 for none, and
 | Cats | `lying` and `head_up`. |
 | Pandas | `sitting`, `on_back`, `rolling` and `sneezing`. `unhappy`, `sneeze` and `eating`, in ticks. Only to look at: `thunder`, whether it's afraid of a storm. |
 | Villagers, wandering traders | `unhappy`, how many ticks it shakes its head. |
-| Allays | `dancing` and `can_duplicate`. `keeps_dancing`, 1 to dance on without a jukebox. |
+| Allays | `dancing` and `can_duplicate`. `keeps_dancing`, 1 to dance on without a jukebox. `jukebox`, where the one it dances to is, an int array of three. |
+| Mobs that can be shorn | Only to look at: `shearable`, whether there's something to shear off right now. |
 | Slimes, magma cubes, sulfur cubes | `wanders`, 0 to keep it where it is while it's after nobody. |
 | Wandering traders | `drinks_potions` and `drinks_milk`, 0 to keep it from drinking them. |
 | Armadillos | `pose`: 0 idle, 1 rolling up, 2 scared, 3 unrolling. |
@@ -312,7 +317,7 @@ Yes or no is 1 or 0. Another entity is its handle in the act, or 0 for none, and
 | Polar bears | `standing`. |
 | Turtles | `laying`. Only to look at: `going_home`. |
 | Creakings | `active`. |
-| Creepers | `swell`, how far it is from exploding: 0 not at all, 30 there. |
+| Creepers | `swell`, how far it is from exploding: 0 not at all, 30 there. `igniter`, the UUID of who lit it, as it's saved. |
 | Endermen | `screaming` and `stared_at`. |
 | Ghasts, vexes | `charging`. |
 | Guardians | `moving`, and `beam_target`, whom its beam is on. |

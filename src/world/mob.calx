@@ -1036,12 +1036,13 @@ pub fn monster_kind(species: i32) -> bool {
 }
 
 /// What a plugin has a mob leave or keep doing, `Mob.plugin_ways` (CAL-2835): an allay dance with no
-/// jukebox about, a slime stay where it is with no target, and a wandering trader leave its potion or
-/// its milk.
+/// jukebox about, a slime stay where it is with no target, a wandering trader leave its potion or its
+/// milk, and any mob use up what it eats or drinks, as only a trader does by itself.
 pub const KEEPS_DANCING: u8 = 1
 pub const STAYS_PUT: u8 = 2
 pub const LEAVES_POTIONS: u8 = 4
 pub const LEAVES_MILK: u8 = 8
+pub const USES_UP: u8 = 16
 
 /// Whether the kind `species` is a cube mob, `AbstractCubeMob`: a slime or a magma cube (CAL-200),
 /// or a sulfur cube (CAL-402).
@@ -2193,6 +2194,9 @@ pub struct Mob {
     pub unaware: bool = false
     /// What a plugin has it leave or keep doing, `KEEPS_DANCING` and those after it (CAL-2835).
     pub plugin_ways: u8 = 0
+    /// How high a plugin lets a horse's temper go, and who lit a creeper (CAL-2835).
+    pub own_most_temper: i32? = none
+    pub lit_by: (i64, i64)? = none
     pub no_action_time: i32 = 0
     pub ambient_sound_time: i32 = 0
     pub ambient_interval: i32 = 80
@@ -2224,7 +2228,7 @@ pub struct Mob {
     /// An allay's vibrations' listener, `vibrationData`, and the jukebox it dances to,
     /// `jukeboxPos` (CAL-275).
     pub allay_listener: Carried = Carried {}
-    jukebox_pos: (i32, i32, i32)? = none
+    pub jukebox_pos: (i32, i32, i32)? = none
     /// A warden's anger at those it suspects, `angerManagement`, its listener its vibrations',
     /// `allay_listener` (CAL-207), and how many times its `conversionDelay` was redrawn on load
     /// (CAL-1440).
@@ -10973,9 +10977,10 @@ impl Mob {
     // every effect off; one of it used and what it leaves, its `use_remainder`, in its hand, and
     // its use stopped.
     fn trader_drink_tick<C, B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, min_y: i32, left: i32, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) {
-        if self.species != WANDERING_TRADER {
+        if self.species != WANDERING_TRADER and self.plugin_ways & USES_UP == 0 {
             return
         }
+        let hand = self.living.used_hand()
         let stack = self.living.use_item.copy() else return
         let tag = items.worn_component(stack.copy(), String("minecraft:consumable")) ?? Tag.End
         let c = read_consumable(tag) else return
@@ -10989,7 +10994,7 @@ impl Mob {
         _ = self.mob_consumed(lf, f, m, mut blocks, items, min_y, stack.copy(), c, false, mut sounds, mut rows, mut wake_ctx)
         let have = count_of(some(stack.copy()))
         if have > 1 {
-            self.living.equipment[0] = some(stack_of_count(stack, have - 1))
+            self.living.equipment[hand] = some(stack_of_count(stack, have - 1))
         } else {
             var rest: Tag? = none
             if let r = items.worn_component(stack, String("minecraft:use_remainder")) {
@@ -11001,7 +11006,7 @@ impl Mob {
             if rest != none {
                 self.unequip_heard(none, rest.copy(), sounds.len())
             }
-            self.replace_equipment(0, rest)
+            self.replace_equipment(hand, rest)
         }
         self.living.stop_using(sounds.len())
     }
@@ -11021,7 +11026,14 @@ impl Mob {
             let second = self.living.body.random.next_float()
             pitch = 1.0f32 + 0.2f32 * (first - second)
         }
-        let sound = if stack_named(some(stack.copy()), "minecraft:milk_bucket") { "entity.wandering_trader.drink_milk" } else { "entity.wandering_trader.drink_potion" }
+        let sound = if self.species != WANDERING_TRADER {
+            // Any other mob that a plugin has eat or drink.
+            if drinks { "entity.generic.drink" } else { "entity.generic.eat" }
+        } else if stack_named(some(stack.copy()), "minecraft:milk_bucket") {
+            "entity.wandering_trader.drink_milk"
+        } else {
+            "entity.wandering_trader.drink_potion"
+        }
         self.living.play(mut sounds, String(sound), volume, pitch)
     }
 
@@ -19483,11 +19495,11 @@ impl Mob {
     // `Villager.restock` at the game time `now` (CAL-160): its offers' demand updated, then their
     // uses none again, then priced again for the player trading with it, sent them; and its last
     // restock now, one more today.
-    fn restock(mut self, now: i64, sounds: List<EntitySound>) {
+    pub fn restock(mut self, now: i64, heard: usize) {
         self.update_demand()
         self.reset_uses()
         if self.reprice() {
-            self.living.show(Shown.Repriced, sounds.len())
+            self.living.show(Shown.Repriced, heard)
         }
         self.last_restock = now
         self.restocks_today += 1
@@ -19773,7 +19785,7 @@ impl Mob {
                 }
                 var fresh: i32? = none
                 if self.should_restock(now, mut fresh, sounds) {
-                    self.restock(now, sounds)
+                    self.restock(now, sounds.len())
                 }
                 if let k = fresh {
                     let (x, y, z) = (self.living.body.x, self.living.body.y, self.living.body.z)
@@ -26492,6 +26504,25 @@ impl Mob {
         var out = self.live_ai[0].goals.seen(self.species, namer)
         out.extend(self.live_ai[0].targets.seen(self.species, namer))
         return out
+    }
+
+    /// What its brain remembers under a name, `Brain.told`, and has it remember.
+    pub fn memory_told(self, name: String) -> Tag? {
+        if self.live_ai.is_empty() { return none }
+        let brain = self.live_ai[0].brain else return none
+        return brain.told(name)
+    }
+
+    pub fn tell_memory(mut self, name: String, to: Tag?) -> bool {
+        if self.live_ai.is_empty() { return false }
+        if let brain = mut self.live_ai[0].brain { return brain.tell(name, to) }
+        return false
+    }
+
+    /// Has it look at a point, turning at most `turn` degrees a tick and tilting its head at most
+    /// `tilt`, `LookControl.setLookAt` (CAL-2835).
+    pub fn look_with(mut self, x: f64, y: f64, z: f64, turn: f32, tilt: f32) {
+        self.look.set_look_at(x, y, z, turn, tilt)
     }
 
     /// `GoalSelector.hold` of a goal a plugin runs by itself, among those that choose whom it's after
@@ -34323,7 +34354,7 @@ impl Mob {
 
     /// Its temper's most, `getMaxTemper`: a llama's 30, a horse's 100 (CAL-201).
     pub fn max_temper(self) -> i32 {
-        return if llama_kind(self.species) { 30 } else { 100 }
+        return self.own_most_temper ?? (if llama_kind(self.species) { 30 } else { 100 })
     }
 
     // `Llama.handleEating` of `item` (CAL-201), as `horse_fed` has a horse's: wheat heals it by 2,
@@ -39522,6 +39553,7 @@ impl Mob {
             let pitch = self.living.body.random.next_float() * 0.4f32 + 0.8f32
             var out = Interaction { result: INTERACT_SUCCESS, used: false, wear_or_shrink: true }
             out.placed_except.push((String(if item == "minecraft:fire_charge" { "item.firecharge.use" } else { "item.flintandsteel.use" }), HOSTILE_SOURCE, 1.0f32, pitch))
+            self.lit_by = some(player)
             self.living.data.set(MONSTER_OWN + 2, Value.Bool(true))
             return out
         }
@@ -44601,6 +44633,15 @@ impl Mob {
             out.orb = some(pop)
         }
         return out
+    }
+
+    /// Up a level, `increaseMerchantCareer`, where a plugin has it go up (CAL-2835). False at the
+    /// highest.
+    pub fn up_a_level(mut self) -> bool {
+        let (kind, profession, level) = self.living.data.villager(OWN + 1)
+        if level < 1 or level >= 5 { return false }
+        self.living.data.set(OWN + 1, Value.Villager(kind, profession, level + 1))
+        return true
     }
 
     /// `updateTrades` of a level it went up to, its offers `more` added to those it has (CAL-160).
