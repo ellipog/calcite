@@ -3,7 +3,7 @@ module tools.jar2calcite.mined
 import std.json.{Json, parse as parse_json}
 import tools.jar2calcite.classfile.{ClassFile, Member}
 import tools.jar2calcite.ir.{Body, Val, translate}
-import tools.jar2calcite.maven.{Artifact, artifact}
+import tools.jar2calcite.maven.{Artifact, GAME, artifact}
 
 // Which libraries a plugin's code downloads as it runs, and from where. Paper knows nothing of them, so nothing
 // lists them: a plugin has their names in its texts, and gives them to a loader of its own or somebody else's
@@ -13,6 +13,10 @@ import tools.jar2calcite.maven.{Artifact, artifact}
 // So this goes through each method that has such texts, keeps what's known of every value, and looks at which texts
 // come together in one: a library, its checksum, and the packages that are renamed in it. It doesn't run anything,
 // and what it can't tell is left out. A wrong guess is one that no repository has.
+//
+// A plugin with a library for each version of Minecraft puts the server's in the name as it runs:
+// `"com.example.nms." + version + ":nms:1.0"`. The name has a hole there, and what fits is among the plugin's
+// texts if it knows this version, as `v26_4` or however it writes it.
 
 /// The most this takes from one plugin, and the most statements it goes through for it.
 const MOST_WANTED: usize = 200
@@ -24,6 +28,14 @@ const MOST_OF_A_LOADER: usize = 100
 const MOST_SAID: usize = 400
 /// The most a file with a list of libraries may have.
 const MOST_LIST: usize = 1048576
+/// The most ways to write this version of Minecraft that are taken from one plugin.
+const MOST_WAYS: usize = 8
+
+/// What stands in a text for a value that's only known as the plugin runs. A class file has the same.
+const HOLE: str = "\u{1}"
+/// What stands for it in a library's name, and where that has a version.
+const PUT_IN: str = "xholex"
+const VERSION_PUT_IN: str = "0.xholex"
 
 /// What a repository's address has among its words.
 const REPOSITORY_WORDS: [str; 19] = ["maven", "maven2", "mvn", "m2", "repo", "repo1", "repo2", "repos", "repository", "repositories", "nexus", "artifactory", "artifacts", "libraries", "libs", "jitpack", "releases", "snapshots", "packages"]
@@ -43,6 +55,42 @@ pub struct Wanted {
     pub renames: List<(String, String)>
     /// How many libraries were named together with it. With fewer it's surer what's said of it alone.
     pub beside: usize
+    /// Where its name has a hole, what it can be: this version of Minecraft in each way the plugin writes it.
+    pub guesses: List<Artifact> = []
+}
+
+/// Whether a part of a library's name is only put in as the plugin runs.
+pub fn has_hole(a: Artifact) -> bool {
+    return a.shown().contains(PUT_IN)
+}
+
+/// A library's name for a person, with a `*` for what's only put in as the plugin runs.
+pub fn shown_with_hole(a: Artifact) -> String {
+    return a.shown().replace(VERSION_PUT_IN, "*").replace(PUT_IN, "*")
+}
+
+/// The library with `what` in its hole.
+fn with_put_in(a: Artifact, what: String) -> Artifact? {
+    let kind = if a.classifier.is_empty() { String() } else { "jar:{a.classifier}:" }
+    return named_in("{a.group}:{a.name}:{kind}{a.version}".replace(VERSION_PUT_IN, what).replace(PUT_IN, what))
+}
+
+/// Which library with a hole in its name `file` is, by where the plugin put it: `com.example.v26_4.tool-1.jar`, as
+/// some loaders call them, or `com/example/v26_4/tool/1/tool-1.jar`, as Maven does.
+pub fn by_its_file(a: Artifact, file: String) -> Artifact? {
+    let at = "/{file.replace("\\", "/")}"
+    for form in ["/{a.group}.{a.jar_name()}", a.address("")] {
+        let whole = form.replace(VERSION_PUT_IN, PUT_IN)
+        let (before, after) = whole.split_once(PUT_IN) else continue
+        let start = at.find_last(before) else continue
+        let from = start + before.len()
+        let len = at[from..].find(after[..after.find(PUT_IN) ?? after.len()].copy()) else continue
+        let what = at[from..from + len].copy()
+        if at[start..] == whole.replace(PUT_IN, what) {
+            return with_put_in(a, what)
+        }
+    }
+    return none
 }
 
 pub struct Mined {
@@ -117,6 +165,8 @@ struct Miner {
     /// The packages that a file says are renamed, and which libraries are named in files.
     file_renames: List<(String, String)> = []
     in_files: Set<String> = Set()
+    /// How the plugin writes this version of Minecraft.
+    ways: List<String> = []
 }
 
 /// What the classes and the files name. `files` are the ones that could be a list, by their names.
@@ -125,7 +175,7 @@ pub fn mine(classes: List<ClassFile>, files: List<(String, List<u8>)>) -> Mined 
     for (i, c) in classes.enumerate() {
         places.insert(c.name.copy(), i)
     }
-    var m = Miner { out: Mined(), places: places }
+    var m = Miner { out: Mined(), places: places, ways: ways_to_write_it(classes) }
     for c in classes {
         m.repositories_of(c)
         // libby gets a tool with these, which the converter has itself.
@@ -193,6 +243,29 @@ pub fn mine_loader(classes: List<ClassFile>, class: ClassFile, files: List<(Stri
     return out
 }
 
+// Each text the classes have for this version of Minecraft, the longest first, which says the most.
+fn ways_to_write_it(classes: List<ClassFile>) -> List<String> {
+    var out: List<String> = []
+    for c in classes {
+        for k in c.consts.value {
+            let Utf8(s) = k else continue
+            if s.len() < 20 and out.len() < MOST_WAYS and is_this_game(s) and not out.contains(s) {
+                out.push(s.copy())
+            }
+        }
+    }
+    out.sort_by(|a, b| b.len().cmp(a.len()))
+    return out
+}
+
+// Whether a text is this version of Minecraft or its first one: `26.4.1`, `26.4`, `v26_4` or `v26_4_R1`.
+fn is_this_game(text: String) -> bool {
+    let plain_text = text.trim_prefix("v").replace("_", ".").replace("-", ".")
+    let version = plain_text[..plain_text.find(".R") ?? plain_text.len()].copy()
+    let first = GAME.split(".")
+    return version == GAME or version == "{first[0]}.{first[1]}"
+}
+
 // Whether a class has texts that could be a library's name and version.
 fn may_name_any(c: ClassFile) -> bool {
     var versions = false
@@ -203,7 +276,8 @@ fn may_name_any(c: ClassFile) -> bool {
             continue
         }
         if s.contains(":") {
-            if named_in(s) != none or at_address(s) != none {
+            // One with a hole is whole in newer classes, and older ones have what's before it and after.
+            if at_address(s) != none or [s.copy(), "{s}{HOLE}", "{s}{HOLE}:1", "a.b{s}", "a.b:c{s}"].any(|t| named_in(t) != none or with_hole(t) != none) {
                 return true
             }
         } else if is_version(s) {
@@ -296,11 +370,36 @@ fn at_address(text: String) -> (String, Artifact)? {
 
 /// The library `text` names, if it's one with a version: `GROUP:NAME:VERSION`.
 fn named_in(text: String) -> Artifact? {
-    let parts = plain(text).split(":")
-    if parts.len() < 3 or parts.len() > 5 or not (is_group(parts[0]) or ONE_WORD.any(|g| parts[0] == g)) or not is_name(parts[1]) or not is_version(parts[parts.len() - 1]) {
+    let given = plain(text)
+    var parts = given.trim_suffix("@jar").split(":")
+    if parts.len() < 3 or parts.len() > 5 {
         return none
     }
-    return if let ok(a) = artifact(plain(text)) { some(a) } else { none }
+    // Gradle has the classifier after the version, and Maven before it with the file's kind.
+    if parts.len() == 4 and parts[2] != "jar" and is_version(parts[2]) and is_part(parts[3]) {
+        parts = [parts[0].copy(), parts[1].copy(), "jar", parts[3].copy(), parts[2].copy()]
+    }
+    if not (is_group(parts[0]) or ONE_WORD.any(|g| parts[0] == g)) or not is_name(parts[1]) or not is_version(parts[parts.len() - 1]) {
+        return none
+    }
+    return if let ok(a) = artifact(parts.join(":")) { some(a) } else { none }
+}
+
+// The library a text with a hole names, with something else there.
+fn with_hole(text: String) -> Artifact? {
+    if not text.contains(HOLE) {
+        return none
+    }
+    var parts = text.split(":")
+    for i in 0..parts.len() {
+        parts[i] = parts[i].replace(HOLE, if i < 2 { PUT_IN } else { VERSION_PUT_IN })
+    }
+    return named_in(parts.join(":"))
+}
+
+// `text` if it says something with the holes it has.
+fn worth_keeping(text: String) -> String? {
+    return if not text.contains(HOLE) or with_hole(text) != none { some(text.copy()) } else { none }
 }
 
 /// Whether `text` can be a checksum: SHA-256 in base 64, or SHA-256, SHA-1 or MD5 in hexadecimal.
@@ -368,7 +467,7 @@ impl Miner {
             self.asks(base)
             return some(a)
         }
-        return named_in(text)
+        return if let a = named_in(text) { some(a) } else { with_hole(text) }
     }
 
     fn read_class(mut self, classes: List<ClassFile>, c: ClassFile) {
@@ -456,7 +555,8 @@ impl Miner {
                             let k = vals.of(body, v)
                             texts.push(shown_known(vals.all[k]))
                         }
-                        made = some(vals.add(Known { text: joined(recipe, constants, texts) }))
+                        let whole = joined(recipe, constants, texts)
+                        made = some(vals.add(Known { text: if let t = whole { worth_keeping(t) } else { none } }))
                     },
                     Call(_, m, args) => {
                         var given: List<usize> = []
@@ -546,7 +646,15 @@ impl Miner {
                         break
                     }
                 }
-                found.push(Wanted { artifact: one, sums: sums, renames: [], beside: 0 })
+                var guesses: List<Artifact> = []
+                if has_hole(one) {
+                    for way in self.ways {
+                        if let g = with_put_in(one, way) {
+                            guesses.push(g)
+                        }
+                    }
+                }
+                found.push(Wanted { artifact: one, sums: sums, renames: [], beside: 0, guesses: guesses })
                 i = next
             } else {
                 i += 1
@@ -732,7 +840,39 @@ fn shown_known(k: Known) -> String? {
     return if let n = k.number { some("{n}") } else { none }
 }
 
-// A text put together from known ones, or none.
+@test
+fn names_with_a_hole_are_kept() {
+    let a = with_hole("com\{\}example\{\}nms.\u{1}:tool:2.0-DEV-7:all") ?? panic("it names a library")
+    assert(shown_with_hole(a) == "com.example.nms.*:tool:2.0-DEV-7:all" and has_hole(a), "{shown_with_hole(a)}")
+    let filled = with_put_in(a, "v26_4") ?? panic("it's one with that in it")
+    assert(filled.shown() == "com.example.nms.v26_4:tool:2.0-DEV-7:all" and not has_hole(filled), "{filled.shown()}")
+    for file in ["com.example.nms.v26_4.tool-2.0-DEV-7-all.jar", "plugins\\T\\com.example.nms.v26_4.tool-2.0-DEV-7-all.jar", "libs/com/example/nms/v26_4/tool/2.0-DEV-7/tool-2.0-DEV-7-all.jar"] {
+        let found = by_its_file(a, file) ?? panic("{file} isn't known")
+        assert(found.shown() == filled.shown(), "{file}: {found.shown()}")
+    }
+    for file in ["tool-2.0-DEV-7-all.jar", "com.example.nms.v26_4.tool-2.0-DEV-8-all.jar", "com.example.nms.a:b.tool-2.0-DEV-7-all.jar"] {
+        assert(by_its_file(a, file) == none, "{file}")
+    }
+    let by_version = with_hole("com.example:tool:\u{1}") ?? panic("only its version isn't there")
+    assert(shown_with_hole(by_version) == "com.example:tool:*", "{shown_with_hole(by_version)}")
+    let in_folders = by_its_file(by_version, "com/example/tool/1.2/tool-1.2.jar") ?? panic("Maven's folders have its version twice")
+    assert(in_folders.shown() == "com.example:tool:1.2", "{in_folders.shown()}")
+    for text in ["\u{1}:\u{1}:\u{1}", "\u{1}: joined", "Loading \u{1}:tool:1.0", "minecraft:\u{1}"] {
+        assert(with_hole(text) == none, "{text}")
+    }
+    for (text, wanted) in [("26.4.1", true), ("v26_4", true), ("v26_4_R1", true), ("26.4", true), ("26.3", false), ("v1_26_4", false), ("26.4.10", false), ("26", false)] {
+        assert(is_this_game(text) == wanted, "{text}")
+    }
+}
+
+@test
+fn a_classifier_is_known_in_both_orders() {
+    for text in ["org.example:tool:1.0:all", "org.example:tool:jar:all:1.0", "org.example:tool:1.0:all@jar"] {
+        assert((named_in(text) ?? panic("{text} names a library")).shown() == "org.example:tool:1.0:all", "{text}")
+    }
+}
+
+// A text put together from others, with a hole for each that isn't known.
 fn joined(recipe: String, constants: List<String>, values: List<String?>) -> String? {
     var out = String()
     var v: usize = 0
@@ -742,8 +882,7 @@ fn joined(recipe: String, constants: List<String>, values: List<String?>) -> Str
             if v >= values.len() {
                 return none
             }
-            let part = values[v].copy() else return none
-            out.push_str(part)
+            out.push_str(values[v].copy() ?? String(HOLE))
             v += 1
         } else if r == '\u{2}' {
             if c >= constants.len() {
@@ -766,13 +905,13 @@ fn text_made(all: mut List<Known>, m: Member, given: List<usize>) -> String? {
     if m.owner == "java/lang/StringBuilder" {
         let at = given[0]
         if m.name == "<init>" {
-            all[at].built = if given.len() == 1 { some(String()) } else { all[given[1]].text.copy() }
+            all[at].built = some(if given.len() == 1 or m.desc == "(I)V" { String() } else { all[given[1]].text.copy() ?? HOLE })
         } else if m.name == "append" {
-            let had = all[at].built.copy()
-            let more = shown_known(all[given[1]])
-            all[at].built = if let a = had { if let b = more { some("{a}{b}") } else { none } } else { none }
+            let k = all[given[1]].copy()
+            let more = if m.desc.starts_with("(C)") { of_chars([i32.wrap(k.number ?? 0)]) } else { shown_known(k) }
+            all[at].built = if let had = all[at].built.copy() { if had.len() > 1000 { none } else { some("{had}{more ?? String(HOLE)}") } } else { none }
         } else if m.name == "toString" {
-            return all[at].built.copy()
+            return if let t = all[at].built.copy() { worth_keeping(t) } else { none }
         }
         return none
     }
