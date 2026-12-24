@@ -664,6 +664,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_INPUT 245u
 #define CALCITE_V1_EVENT_PLAYER_STATISTIC 246u
 #define CALCITE_V1_EVENT_BREW_MIX 300u
+#define CALCITE_V1_EVENT_CUSTOM_CLICK 310u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -1819,7 +1820,8 @@ typedef struct CalciteHostV1 {
     int32_t (*menu_leave)(void* host, uint64_t ctx, uint64_t player);
     void* reserved_423[17];
     int32_t (*argument_look)(void* host, uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_441[19];
+    int32_t (*server_data_packs)(void* host, uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
+    void* reserved_442[18];
     int32_t (*command_turn)(void* host, uint64_t ctx, int64_t number, uint32_t* out);
     int32_t (*command_check)(void* host, uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
     void* reserved_462[38];
@@ -3699,6 +3701,15 @@ CALCITE_V1_IMPORT("menu_leave") int32_t calcite_v1_menu_leave(uint64_t ctx, uint
  * `game_profile`, which may have to wait for Mojang's answer. (ID 440)
  */
 CALCITE_V1_IMPORT("argument_look") int32_t calcite_v1_argument_look(uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
+/* The data packs the server has found and which of them are on, as `/datapack list` has them. An
+ * NBT compound with two lists. `packs` has a compound for each pack in the order of their IDs:
+ * `id`, `title` and `description` as text components, `shown`, the text that command shows of it,
+ * `source` (`built_in`, `feature`, `world` or `plugin`), `compatibility` (`compatible`, `too_old`,
+ * `too_new` or `unknown`) and `features`, the feature flags it needs. `enabled` has the IDs of
+ * those that are on, in the order they load. To turn one on or off, run `datapack` with
+ * `command_run_console`. (ID 441)
+ */
+CALCITE_V1_IMPORT("server_data_packs") int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
 /* While a command runs, has its queue call the plugin back once it comes to that, after what was
  * given before: a call for a command whose input has `turn`, the number, and an empty `command`.
  * So a plugin that runs a command of its own keeps to the game's order. False if no command runs,

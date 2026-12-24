@@ -2,7 +2,7 @@ module jrt.descriptions
 
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.boxes.{bool_value}
-import jrt.classes.{BOOLEAN, ILLEGAL_ARGUMENT_EXCEPTION, INVALID_DESCRIPTION_EXCEPTION, ITERABLE, LINKED_HASH_MAP, LIST, MAP, NULL_POINTER_EXCEPTION, PERMISSION_DEFAULT, PLUGIN_AWARENESS_FLAGS, PLUGIN_LOAD_ORDER}
+import jrt.classes.{BOOLEAN, ILLEGAL_ARGUMENT_EXCEPTION, INVALID_DESCRIPTION_EXCEPTION, ITERABLE, LINKED_HASH_MAP, LIST, MAP, NULL_POINTER_EXCEPTION, PERMISSION_DEFAULT, PLUGIN_AWARENESS, PLUGIN_AWARENESS_FLAGS, PLUGIN_LOAD_ORDER, STRING}
 import jrt.config.{objects_in, pairs_of}
 import jrt.enums_bukkit.{default_named, known}
 import jrt.format.{string_format}
@@ -50,8 +50,8 @@ fn put_text(vm: mut Vm, this: Ref, at: usize, text: String?) {
     }
 }
 
-// The texts of a list, or none for a key that isn't there. `told` is what's said of anything else.
-fn texts_in(vm: mut Vm, pairs: List<(Ref, Ref)>, key: str, told: String) -> List<String> ! Thrown {
+// What's in a list, or nothing for a key that isn't there. `told` is what's said of anything else.
+fn listed_at(vm: mut Vm, pairs: List<(Ref, Ref)>, key: str, told: String) -> List<Ref> ! Thrown {
     let value = try value_at(mut vm, pairs, key)
     if value == NULL {
         return []
@@ -60,8 +60,21 @@ fn texts_in(vm: mut Vm, pairs: List<(Ref, Ref)>, key: str, told: String) -> List
         let cause = vm.caught(e)
         fail wrong(mut vm, told, cause)
     }
+    return try elements(mut vm, value)
+}
+
+// The texts of a list. What's said of a null in it is `empty`, or only that it's null where that's none, which
+// Paper calls `called` then.
+fn texts_in(vm: mut Vm, pairs: List<(Ref, Ref)>, key: str, told: String, empty: String?, called: str) -> List<String> ! Thrown {
     var out: List<String> = []
-    for o in try elements(mut vm, value) {
+    for o in try listed_at(mut vm, pairs, key, told) {
+        if o == NULL {
+            let cause = vm.new_throwable(NULL_POINTER_EXCEPTION, "Cannot invoke \"Object.toString()\" because \"{called}\" is null")
+            if let message = empty {
+                fail wrong(mut vm, message, cause)
+            }
+            fail Thrown.Ex(cause)
+        }
         out.push(try text_of(mut vm, o))
     }
     return out
@@ -87,9 +100,27 @@ fn required(vm: mut Vm, pairs: List<(Ref, Ref)>, key: str) -> String ! Thrown {
     return text
 }
 
-// What `!@UTF8` stands for in a list of what a plugin's aware of: its name.
+// What `!@UTF8` stands for in a list of what a plugin's aware of.
 fn awareness_of(vm: mut Vm, tag: String) -> Ref? {
-    return if tag.starts_with("!@") { some(vm.new_text(tag[2..].copy())) } else { none }
+    return if tag.starts_with("!@UTF8") { some(known(mut vm, PLUGIN_AWARENESS_FLAGS, "UTF8")) } else { none }
+}
+
+// What a plugin's aware of. Anything but a list is as good as none.
+fn awareness_in(vm: mut Vm, pairs: List<(Ref, Ref)>) -> List<String> ! Thrown {
+    let value = try value_at(mut vm, pairs, "awareness")
+    if not vm.is_a(value, ITERABLE) {
+        return []
+    }
+    var out: List<String> = []
+    for o in try elements(mut vm, value) {
+        try vm.not_null(o)
+        if let err(e) = vm.cast(o, PLUGIN_AWARENESS) {
+            let cause = vm.caught(e)
+            fail wrong(mut vm, "awareness has wrong type", cause)
+        }
+        out.push(try text_of(mut vm, o))
+    }
+    return out
 }
 
 // Fills in a description from `text`, the YAML of it.
@@ -114,7 +145,7 @@ fn fill(vm: mut Vm, this: Ref, text: String) ! Thrown {
     put_text(mut vm, this, MAIN, some(main))
     try fill_commands(mut vm, this, all)
     for (at, key) in [(DEPENDS, "depend"), (SOFT_DEPENDS, "softdepend"), (LOADS_BEFORE, "loadbefore"), (PROVIDES, "provides")] {
-        let names = try texts_in(mut vm, all, key, "{key} is of wrong type")
+        let names = try texts_in(mut vm, all, key, "{key} is of wrong type", some("invalid {key} format"), "entry")
         let held = fixed_texts(mut vm, names.map(|n| n.replace(" ", "_")))
         vm.put_r(this, at, held)
     }
@@ -122,8 +153,19 @@ fn fill(vm: mut Vm, this: Ref, text: String) ! Thrown {
         let given = try text_in(mut vm, all, key)
         put_text(mut vm, this, at, given)
     }
-    if let order = try text_in(mut vm, all, "load") {
-        let word = order.to_upper_root()
+    let load = try value_at(mut vm, all, "load")
+    if let err(e) = vm.cast(load, STRING) {
+        let cause = vm.caught(e)
+        fail wrong(mut vm, "load is of wrong type", cause)
+    }
+    if load != NULL {
+        // Whatever isn't a letter, a digit or `_` doesn't count.
+        var word = String()
+        for r in (try vm.text(load)).to_upper_root().runes() {
+            if r == '_' or (r >= 'A' and r <= 'Z') or (r >= '0' and r <= '9') {
+                word.push(r)
+            }
+        }
         if word != "STARTUP" and word != "POSTWORLD" {
             let cause = vm.new_throwable(ILLEGAL_ARGUMENT_EXCEPTION, "No enum constant org.bukkit.plugin.PluginLoadOrder.{word}")
             fail wrong(mut vm, "load is not a valid choice", cause)
@@ -134,14 +176,17 @@ fn fill(vm: mut Vm, this: Ref, text: String) ! Thrown {
     if let one = try text_in(mut vm, all, "author") {
         authors.push(one)
     }
-    authors.extend(try texts_in(mut vm, all, "authors", "authors are of wrong type"))
+    authors.extend(try texts_in(mut vm, all, "authors", "authors are of wrong type", some(String("authors are improperly defined")), "o"))
     let who = fixed_texts(mut vm, authors)
     vm.put_r(this, AUTHORS, who)
-    for (at, key) in [(CONTRIBUTORS, "contributors"), (LIBRARIES, "libraries"), (AWARE_OF, "awareness")] {
-        let texts = try texts_in(mut vm, all, key, "{key} are of wrong type")
+    for (at, key) in [(CONTRIBUTORS, "contributors"), (LIBRARIES, "libraries")] {
+        let texts = try texts_in(mut vm, all, key, "{key} are of wrong type", none, "o")
         let held = fixed_texts(mut vm, texts)
         vm.put_r(this, at, held)
     }
+    let aware = try awareness_in(mut vm, all)
+    let flags = fixed_texts(mut vm, aware)
+    vm.put_r(this, AWARE_OF, flags)
     var usual = known(mut vm, PERMISSION_DEFAULT, "OP")
     if let word = try text_in(mut vm, all, "default-permission") {
         put_text(mut vm, this, USUAL_DEFAULT, some(word.copy()))
@@ -183,16 +228,17 @@ fn fill_commands(vm: mut Vm, this: Ref, all: List<(Ref, Ref)>) ! Thrown {
             fail wrong(mut vm, "commands are of wrong type", cause)
         }
         if about != NULL {
+            // A setting without a value isn't there, nor is a null in a list of them (which is a guess).
             for (key, value) in try pairs_of(mut vm, about) {
+                if value == NULL {
+                    continue
+                }
                 let word = try new_text_of(mut vm, key)
                 let held = if vm.is_a(value, LIST) {
-                    var texts: List<String> = []
-                    for o in try elements(mut vm, value) {
-                        texts.push(try text_of(mut vm, o))
-                    }
-                    fixed_texts(mut vm, texts)
+                    let all_of_them = (try elements(mut vm, value)).filter(|o| o != NULL)
+                    fixed_list_with_nulls(mut vm, all_of_them)
                 } else {
-                    try new_text_of(mut vm, value)
+                    value
                 }
                 _ = try table_put(mut vm, settings, word, held)
             }
@@ -222,7 +268,13 @@ pub fn init_from_reader(vm: mut Vm, this: Ref, reader: Ref) ! Thrown {
 //@ org/bukkit/plugin/PluginDescriptionFile.<init>(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
 pub fn init_of_three(vm: mut Vm, this: Ref, name: Ref, version: Ref, main: Ref) ! Thrown {
     try vm.not_null(this)
+    if name == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"java.lang.CharSequence.length()\" because \"this.text\" is null")
+    }
     let given = try vm.text(name)
+    if not is_name(given) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "name '{given}' contains invalid characters.")
+    }
     let called = vm.new_text(given.replace(" ", "_"))
     vm.put_r(this, NAME, called)
     vm.put_r(this, VERSION, version)
