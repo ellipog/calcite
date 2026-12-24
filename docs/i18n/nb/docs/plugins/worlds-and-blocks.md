@@ -372,6 +372,11 @@ Siden API 1.21. Referansen til hvert kall sier hva det tar, hva det gir og hva d
 | [`block_drops(world, pos, state, how)`](api/block.md#block_drops) | Hva en blokk ville sluppet hvis den ble knust, uten å knuse den. |
 | [`block_act(world, pos, act)`](api/block.md#block_act) | Gjør noe med en blokk slik spillet gjør det, når steget som gjorde kallet er ferdig, i tur og orden med blokkene kallet setter. |
 | [`feature_look(world, pos, feature)`](api/world.md#feature_look) | Hva en feature, som et tre, ville satt på et sted, uten å sette det. |
+| [`loot_look(world, roll)`](api/world.md#loot_look) | Hva en loot table gir, trukket fra pluginens egen tilfeldighet, uten å legge det noe sted. |
+| [`template_read(name)`](api/world.md#template_read) | Leser en strukturmal slik filen har den: en fra datapakkene eller fra verdenens `generated`-mappe. |
+| [`template_look(world, template)`](api/world.md#template_look) | Hva en strukturmal ville satt på et sted, uten å sette det. |
+| [`map_look(map, part)`](api/world.md#map_look) | Leser én del av et kart. |
+| [`map_change(act)`](api/world.md#map_change) | Lager et kart eller endrer et, med en gang. |
 | [`chunk_look(world, chunk_x, chunk_z, part)`](api/world.md#chunk_look) | Leser én del av hvordan en chunk er akkurat nå, uten å laste den inn. |
 | [`chunk_layer(world, chunk_x, chunk_z, layer)`](api/world.md#chunk_layer) | Blokkene, biomene eller lyset i en hel innlastet chunk i ett kall. |
 | [`world_look(world, part)`](api/world.md#world_look) | Leser én del av en innlastet verden, der det dette kallet og kallene før det har gjort med den er regnet med. |

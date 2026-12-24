@@ -227,6 +227,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `show_tile` | 方块实体的其他数据。 | `pos`、`type` 和 `data`。 |
 | `show_crack` | 正在被破坏的方块。 | `pos`；`id`，每个所显示方块各用一个数字；`stage`，0 到 9。 |
 | `show_level_event` | 世界事件。 | `pos`、`event` 和 `data`；事件需要歌曲时用 `record`，即那张唱片的物品。 |
+| `show_map` | 地图上的内容。 | `map`、`scale`、`locked`，`icons`（每个含 `type`、`x`、`y`、`rotation`，可能有 `name`），以及 `x`、`y`、`width`、`height` 和 `colors`，即图像中变化的部分。 |
 | `show_experience` | 其他经验条。 | `progress`、`level` 和 `total`。 |
 | `show_health` | 其他生命值和饥饿值，或恢复玩家自己的。 | `health`、`food` 和 `saturation`。 |
 | `health_scale` | 把满生命值显示为这么多点，两点为一颗心，持续到玩家离开。 | `scale` 和 `on`。 |

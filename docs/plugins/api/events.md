@@ -2497,6 +2497,129 @@ Chunks of worlds that a plugin opened with `made` wait for it. The plugin takes 
 | --- | --- | --- | --- |
 | `plugin` | `str` | no | The ID of the plugin they wait for. |
 
+## map_ready
+
+A map was made, or read for the first time since the server started. It fires at the end of the tick.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 173 | 1.21 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `map` | `i32` | no | The map's number. |
+
+## map_wanted
+
+A player has a map that a plugin draws, in their inventory or in an item frame near them. It fires at the end of each tick for each of them, and of every tenth for one in a frame.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 174 | 1.21 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `map` | `i32` | no | The map's number. |
+| `whole` | `bool` | no | Whether they were never sent it. |
+| `due` | `bool` | no | Whether it's their turn to be sent what's on it, every fifth time. |
+
+## loot_generate
+
+The loot of a chest, another container or a chest vehicle was drawn from its loot table, as somebody opens it or something looks into it, and is about to be put in. Cancelling leaves it empty.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 175 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The container, or the block a vehicle is in. |
+| `at` | `vec3` | no | Where the loot is made for: the middle of the container, or where the vehicle is. |
+| `table` | `str` | no | The loot table, such as `minecraft:chests/simple_dungeon`. |
+| `items` | `list:item` | yes | What came of it, before it's split up and spread over the slots. |
+| `luck` | `f32` | no | The luck it was drawn with. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The vehicle, where it's one. Optional. |
+| `source` | `str` | no | The type of the entity behind it, such as `minecraft:player`, or empty for none. |
+| `actor` | `nbt` | no | Whoever is behind it, as a compound with the `uuid` as four ints. Optional. |
+
+## crafter_craft
+
+A crafter is about to craft. Cancelling leaves what's in it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 176 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The crafter. |
+| `recipe` | `str` | no | The recipe. |
+| `result` | `item` | yes | What it makes. |
+
+## block_cook
+
+Food starts to cook on a campfire or is done there, or a brewing stand starts to brew. Cancelling keeps food that's done on the campfire, where it's asked about again the next tick, and does nothing for what starts. Furnaces have `furnace_start` and `furnace_smelt`.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 177 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The campfire or the brewing stand. |
+| `what` | `str` | no | `campfire_start`, `campfire` for food that's done, or `brewing_start`. |
+| `item` | `item` | no | The food, or the ingredient of what's brewed. |
+| `result` | `item` | yes | What becomes of food that's done. Optional. |
+| `recipe` | `str` | no | The recipe, or empty for a brewing stand. |
+| `slot` | `i32` | no | The slot of the campfire or the brewing stand it's in. |
+| `ticks` | `i32` | yes | How many ticks it takes from now, for what starts. |
+| `total` | `i32` | yes | How many ticks the arrow of a brewing stand counts as the whole. |
+| `source` | `str` | no | The type of the entity that put food on a campfire, such as `minecraft:player`, or empty for none. |
+| `actor` | `nbt` | no | Whoever put it there, as a compound with the `uuid` as four ints. Optional. |
+
+## block_destroy
+
+A block is about to break without anybody mining it, such as a torch whose wall is gone, a plant water reaches, or one a command destroys. Cancelling leaves it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 178 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block. |
+| `was` | `u32` | no | The runtime block-state ID it has now. |
+| `state` | `u32` | no | The runtime block-state ID it leaves: air, or the water it stood in. |
+| `effect` | `u32` | yes | The runtime block-state ID of the block whose particles and sound are played. Air has none. |
+| `drops` | `bool` | yes | Whether it drops its items. |
+| `source` | `str` | no | The type of the entity behind it, such as `minecraft:player`, or empty for none. |
+| `actor` | `nbt` | no | Whoever is behind it, as a compound with the `uuid` as four ints. Optional. |
+
+## block_ring
+
+A note block is about to play or a bell to ring, or a bell that has rung shows the raiders near it. Cancelling keeps the first two silent.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 179 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block. |
+| `what` | `str` | no | `note`, `bell`, or `resonate` for the raiders. |
+| `instrument` | `str` | yes | The instrument of a note block, as its block state names it, such as `harp`. Optional. |
+| `note` | `i32` | yes | Its note, from 0 to 24. Optional. |
+| `side` | [`enum:Face`](types.md#face) | no | The side a bell is hit on. Optional. |
+| `entities` | [`list:handle:entity`](README.md#handles) | no | The raiders that will glow. Optional. |
+| `source` | `str` | no | The type of the entity that rings a bell, such as `minecraft:player`, or empty for none. |
+| `actor` | `nbt` | no | Whoever rings it, as a compound with the `uuid` as four ints. Optional. |
+
 ## lectern_take
 
 A player is taking the book out of a lectern. Cancelling leaves it there.

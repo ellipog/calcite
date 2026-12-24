@@ -372,6 +372,11 @@ API 1.21 以降で使えます。引数、返すもの、失敗のしかたは�
 | [`block_drops(world, pos, state, how)`](api/block.md#block_drops) | ブロックを壊さずに、壊したら何を落とすかを調べます。 |
 | [`block_act(world, pos, act)`](api/block.md#block_act) | ゲームと同じやり方でブロックに何かをします。 |
 | [`feature_look(world, pos, feature)`](api/world.md#feature_look) | 木などの feature がある場所に置くはずのブロックを、置かずに調べます。 |
+| [`loot_look(world, roll)`](api/world.md#loot_look) | ルートテーブルから出るものを、どこにも入れずに、プラグイン自身の乱数で引きます。 |
+| [`template_read(name)`](api/world.md#template_read) | 構造物テンプレートをファイルにあるとおりに読みます。 |
+| [`template_look(world, template)`](api/world.md#template_look) | 構造物テンプレートがある場所に置くはずのものを、置かずに調べます。 |
+| [`map_look(map, part)`](api/world.md#map_look) | 地図の一部を読みます。 |
+| [`map_change(act)`](api/world.md#map_change) | 地図を作るか、変更します。 |
 | [`chunk_look(world, chunk_x, chunk_z, part)`](api/world.md#chunk_look) | チャンクをロードせずに、今の様子の一部を読み取ります。 |
 | [`chunk_layer(world, chunk_x, chunk_z, layer)`](api/world.md#chunk_layer) | ロード済みチャンク全体のブロック、バイオーム、または光を、1 回の呼び出しで返します。 |
 | [`world_look(world, part)`](api/world.md#world_look) | ロード済みワールドの一部分を読み取ります。 |

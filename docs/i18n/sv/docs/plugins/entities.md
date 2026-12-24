@@ -227,6 +227,7 @@ Och de här ändrar bara vad spelarens klient visar, tills servern nästa gång 
 | `show_tile` | Andra data i en blockentitet. | `pos`, `type` och `data`. |
 | `show_crack` | Ett block som bryts. | `pos`, `id`, ett tal för varje block som visas, och `stage`, 0 till 9. |
 | `show_level_event` | En nivåhändelse. | `pos`, `event` och `data`, eller `record`, skivan som föremål där en händelse tar dess låt. |
+| `show_map` | Det som är på en karta. | `map`, `scale`, `locked`, `icons`, var och en med `type`, `x`, `y`, `rotation` och kanske `name`, och `x`, `y`, `width`, `height` och `colors`, den del av bilden som ändras. |
 | `show_experience` | En annan erfarenhetsmätare. | `progress`, `level` och `total`. |
 | `show_health` | Andra hjärtan och annan mat, eller spelarens egna igen. | `health`, `food` och `saturation`. |
 | `health_scale` | Full hälsa som så många poäng, två per hjärta, tills spelaren lämnar. | `scale` och `on`. |
