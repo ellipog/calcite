@@ -2778,3 +2778,22 @@ Where a player who's joining comes into the game, before the chunks there are lo
 | `yaw` | `f32` | yes | Which way they'll face. |
 | `pitch` | `f32` | yes | How far up or down. |
 | `first` | `bool` | no | Whether they have no saved data here, so it's a place at the world's spawn. |
+
+## login_profile
+
+It's settled who a client is, by the session server, the authentication provider, a proxy or, in offline mode, its own name, and nothing else has been checked. Cancelling turns it away with the reason. The profile can be changed, and the bans, the whitelist, the room, the operators' list, the player's file and `player_login` then go by the new one. A client is also turned away if a handler fails, or leaves a name or a UUID no player can have.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 241 | 1.21 | net | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | no | The connection. |
+| `player` | [`handle:player`](README.md#handles) | no | The player. The handle gives the name and UUID they came with. |
+| `address` | `str` | no | The client's address, or the forwarded one behind a proxy. |
+| `transferred` | `bool` | no | Whether it came by a transfer. |
+| `name` | `str` | yes | The name, 1 to 16 printable ASCII characters without a space. Only a plugin with `auth` can change it. |
+| `uuid` | `str` | yes | The UUID as text. Only a plugin with `auth` can change it. |
+| `properties` | `nbt` | yes | What the session server says of them, a list of compounds with `name`, `value` and, if it's signed, `signature`. The skin is in the one named `textures`. |
+| `reason` | `text` | yes | Why it's turned away, if cancelled. |

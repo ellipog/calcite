@@ -2778,3 +2778,22 @@ Hvor en spiller som er på vei inn, kommer inn i spillet, før chunkene der er l
 | `yaw` | `f32` | ja | Hvilken vei de kommer til å se. |
 | `pitch` | `f32` | ja | Hvor langt opp eller ned. |
 | `first` | `bool` | nei | Om de ikke har lagrede data her, så det er et sted ved verdenens startpunkt. |
+
+## login_profile
+
+Det er avgjort hvem en klient er, av øktserveren, autentiseringsleverandøren, en proxy eller, i offline-modus, klientens eget navn, og ingenting annet er sjekket. Avbrytes hendelsen, avvises klienten med begrunnelsen. Profilen kan endres, og da går utestengelsene, hvitelisten, plassen, operatørlisten, spillerfilen og `player_login` etter den nye. En klient avvises også hvis en behandler feiler, eller etterlater et navn eller en UUID ingen spiller kan ha.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 241 | 1.21 | net | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | nei | Tilkoblingen. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. Håndtaket gir navnet og UUID-en de kom med. |
+| `address` | `str` | nei | Klientens adresse, eller den videresendte bak en proxy. |
+| `transferred` | `bool` | nei | Om den kom ved en overføring. |
+| `name` | `str` | ja | Navnet, 1 til 16 skrivbare ASCII-tegn uten mellomrom. Bare en plugin med `auth` kan endre det. |
+| `uuid` | `str` | ja | UUID-en som tekst. Bare en plugin med `auth` kan endre den. |
+| `properties` | `nbt` | ja | Det øktserveren sier om dem, en liste over compounder med `name`, `value` og, hvis den er signert, `signature`. Skinnet er i den som heter `textures`. |
+| `reason` | `text` | ja | Hvorfor den avvises, hvis hendelsen avbrytes. |

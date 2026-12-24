@@ -169,7 +169,7 @@ En plugin ber om rettigheter i `plugin.toml`. Som standard får den alle, unntat
 | `net_http` | 13 | nei | Sende HTTP- og HTTPS-forespørsler til andre hoster. |
 | `sockets` | 14 | nei | Åpne TCP-, UDP- og WebSocket-tilkoblinger. |
 | `raw_packets` | 15 | nei | Lese, endre og avbryte råpakker til og fra klienter, sende råpakker og endre håndtrykk. |
-| `auth` | 16 | nei | Avgjøre hvem som får logge inn, i rollen som autentiseringsleverandør. |
+| `auth` | 16 | nei | Avgjøre hvem som får logge inn, i rollen som autentiseringsleverandør, eller slippe inn en spiller med et annet navn eller en annen UUID. |
 | `modded_clients` | 17 | nei | Registrere egendefinerte datakanaler og konfigurasjonsoppgaver, sende egendefinerte nyttelaster og omtilordne register-ID-er per tilkobling. Registrere items uten `base` som bare moddede klienter viser, blokker som en vanilla-klient ville vist annerledes enn de er på serveren, og entiteter med andre mål enn i vanillas `template`. |
 | `session_op` | 18 | nei | Overstyre op-nivået til påloggede spillere til de kobler fra. Med `require-trusted-plugins=true` må rettigheten gis eksplisitt, også til klarerte plugins. |
 | `management_rpc` | 19 | nei | Registrere metoder i administrasjonsserverens JSON-RPC-API, som klientene kaller med den delte administrasjonshemmeligheten. |
