@@ -135,6 +135,17 @@ A plugin's handlers in the pipeline of a connection, as PacketEvents and Protoco
 | A plugin can send a packet to a client at any time from the handshake on, and answers the request of a login plugin of its own. | Before somebody is in the game a packet only goes out while one of the plugin's handlers has a packet of theirs, after the login. Any other is left out, and the log says so. | Taking packets for connections in the configuration from anywhere, and requests of plugins in the login. |
 | The channel of a player who leaves is closed by the time of `PlayerQuitEvent`. | It's closed at the end of that tick. | Telling the plugin of the closed connection before the event. |
 | `Channel.localAddress()` is the server's address the client came in at. | It's the address in `server-ip`, or `127.0.0.1` where that's empty. | The server telling plugins the address of its end of each connection. |
+| Reflection finds the fields of every packet's class, which is how ProtocolLib reads and changes a packet. | It finds those of the packets that plugins with ProtocolLib take apart (`runtime/jrt/packet_fields.calx`), and asking for another's throws. Of those, one can be read and changed if all it has are numbers, texts and UUIDs. One with an item, a message, an entity's data or another of Minecraft's objects in it throws. | The order of the fields of more packets, and objects of the library's for what's in them. |
+
+## Classes made as a plugin runs
+
+Byte Buddy's calls are in the library (D2935), so ProtocolLib can make the few classes it needs that way. What isn't there says so with its name.
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| Byte Buddy can extend any class there is. | It can extend and implement those that the converter finds in the plugin's code, as it follows what's given to `subclass` and `implement`. For another, `load` throws and names the class. | Every call in a plugin asking whether its object is of a made class, which costs all of them. |
+| Of several methods that a call could go to, `MethodDelegation` picks one by their parameters. | The object or class has to have one that takes part, or it throws when the method is called. | Byte Buddy's rules for which one is closer, held against recordings of it. |
+| `getBytes` and `saveIn` give the class file, `redefine` and `rebase` change a class, and ASM writes one by hand. | They aren't there. | An interpreter for Java's bytecode in the plugin, which isn't planned. |
 
 ## Numbers
 
