@@ -1,5 +1,6 @@
 module tools.jar2calcite.program
 
+import tools.jar2calcite.bytecode.{ALOAD, ILOAD, INVOKESPECIAL, IRETURN, RETURN, decode}
 import tools.jar2calcite.classfile.{ACC_ABSTRACT, ACC_NATIVE, ACC_PRIVATE, ACC_PUBLIC, ACC_STATIC, ClassFile, Member, names_in, signature}
 import tools.jar2calcite.ir.{Body, CallKind, Kind, Lambda, kind_of, translate, unsupported}
 import tools.jar2calcite.library.{Bringer, Lib, LibFn, word_parts}
@@ -457,6 +458,18 @@ pub fn begin(lib: own Lib, world: own World, mains: List<String>) -> Program ! S
 pub const BOOTSTRAP: str = "(Lio/papermc/paper/plugin/bootstrap/BootstrapContext;)V"
 pub const CREATE_PLUGIN: str = "(Lio/papermc/paper/plugin/bootstrap/PluginProviderContext;)Lorg/bukkit/plugin/java/JavaPlugin;"
 
+// The local that holds what a method was given in the place `n`, itself first.
+fn loaded_at(desc: String, n: usize) -> i32 {
+    if n == 0 { return 0 }
+    let ok(sig) = signature(desc) else return -1
+    if n > sig.params.len() { return -1 }
+    var at = 1
+    for p in sig.params[..n - 1] {
+        at += if p == "J" or p == "D" { 2 } else { 1 }
+    }
+    return at
+}
+
 fn is_plugins(o: Origin) -> bool {
     return if let Plugin(_) = o { true } else { false }
 }
@@ -482,7 +495,68 @@ impl Program {
         if not b.kinds.is_empty() and self.classes.any(|c| c.made and is_plugins(c.origin) and c.above.any(|a| b.kinds.contains(self.classes[usize.wrap(a)].name))) {
             return true
         }
+        for (owner, method) in b.overrides {
+            if self.overrides(owner, method) { return true }
+        }
         return self.listens_to().any(|e| b.classes.any(|c| self.is_told(e, c)))
+    }
+
+    /// Whether a class that the plugin makes has a `method`, `name(TYPES)TYPE`, of its own in place of the one of the
+    /// library's class `owner`, and one that does something else.
+    pub fn overrides(self, owner: String, method: String) -> bool {
+        let of = self.class_ids.get(owner) else return false
+        let paren = method.find("(") else return false
+        for c in self.classes {
+            if not c.made or not c.above.contains(of) { continue }
+            for up in c.above {
+                if let Plugin(k) = self.classes[usize.wrap(up)].origin {
+                    let m = self.files[k].find_method(method[..paren], method[paren..]) else continue
+                    if not self.files[k].methods[m].flags & (ACC_ABSTRACT | ACC_STATIC) != 0 and not self.only_calls_above(k, m) { return true }
+                }
+            }
+        }
+        return false
+    }
+
+    /// The methods of the plugin's own entities of Minecraft's that the game would ask and the library doesn't, as
+    /// `CLASS.name`, each once and only with its own class.
+    pub fn unasked(self) -> List<String> {
+        var out: List<String> = []
+        for (owner, method) in self.lib.unasked {
+            let of = self.class_ids.get(owner) else continue
+            let paren = method.find("(") else continue
+            for c in self.classes {
+                let Plugin(k) = c.origin else continue
+                // One that's only there for others to extend is made as part of them.
+                if not c.above.contains(of) or not self.classes.any(|d| d.made and d.above.contains(self.class_ids.get(c.name) ?? -1)) { continue }
+                let m = self.files[k].find_method(method[..paren], method[paren..]) else continue
+                if self.files[k].methods[m].flags & (ACC_ABSTRACT | ACC_STATIC) == 0 and not self.only_calls_above(k, m) { out.push("{c.name.replace("/", ".")}.{method[..paren]}") }
+            }
+        }
+        out.sort()
+        return out
+    }
+
+    /// Whether all that a method does is to call the same one of a class above it that isn't the plugin's.
+    pub fn only_calls_above(self, file: usize, method: usize) -> bool {
+        let (name, desc) = (self.files[file].methods[method].name.copy(), self.files[file].methods[method].desc.copy())
+        let code = self.files[file].methods[method].code.copy() else return false
+        let ok(all) = decode(code.bytes) else return false
+        var called = false
+        for (n, x) in all.enumerate() {
+            if x.op == INVOKESPECIAL and not called {
+                let ok(to) = self.files[file].member(usize.wrap(x.a)) else return false
+                if to.name != name or to.desc != desc { return false }
+                let above = self.class_ids.get(to.owner) else return false
+                if is_plugins(self.classes[usize.wrap(above)].origin) { return false }
+                called = true
+            } else if x.op >= IRETURN and x.op <= RETURN {
+                return called and n + 1 == all.len()
+            } else if x.op < ILOAD or x.op > ALOAD or called or x.a != loaded_at(desc, n) {
+                return false
+            }
+        }
+        return false
     }
 
     /// The events that it has a handler for, and those it registers a listener for by their classes.
