@@ -5,16 +5,22 @@
 /// given one save for them all.
 ///
 /// A save that can't go in the journal yet is kept in memory alone, `aside`: the journal holds as
-/// much for refused saves as it may, or the provider can't be asked what the save builds on.
+/// much for refused saves as it may, or the provider can't be asked what the save builds on. One the
+/// memory has no room for either is kept compressed, and goes the same way once the journal has room
+/// (CAL-3076). Past that a new one is turned away.
 ///
 /// Nothing here calls the provider or reads the clock: `storage.store` does, and gives the time in
 /// nanoseconds since its store began.
 module storage.held
 
-import storage.section_delta.{SectionEntry, SectionResult, SectionState, section_revision, wire_section_revision}
+import std.zlib.{Format, compress, decompress}
+import storage.section_delta.{SectionEntry, SectionResult, SectionState, read_section_state, section_revision, wire_section_revision}
 
 /// How many bytes of refused saves the journal holds, and how many more are kept in memory alone.
 pub const HELD_LIMIT: u64 = 268435456
+
+/// How many bytes of those past both are kept compressed.
+pub const PACKED_LIMIT: u64 = 67108864
 
 /// How long after a refusal the provider is asked again: a second, then twice as long each time it
 /// takes nothing, up to `RETRY_MOST` times this.
@@ -63,6 +69,58 @@ impl Contents {
         }
         return size
     }
+}
+
+// A record's contents, compressed: how many bytes they are else, and the smaller ones.
+enum Packed {
+    Nbt(usize, List<u8>)
+    Deleted
+    Sections(usize, List<u8>)
+}
+
+impl Packed {
+    // None for what can't be written down as a whole record.
+    fn of(contents: Contents) -> Packed? {
+        return match contents {
+            Contents.Nbt(some(nbt)) => some(Packed.Nbt(nbt.len(), squeezed(nbt))),
+            Contents.Nbt(none) => some(Packed.Deleted),
+            Contents.Sections(state) => match state.encode_snapshot() {
+                ok(bytes) => some(Packed.Sections(bytes.len(), squeezed(bytes))),
+                err(_) => none,
+            },
+            Contents.Changes(_) => none,
+        }
+    }
+
+    fn contents(self) -> Contents {
+        return match self {
+            Packed.Nbt(size, bytes) => Contents.Nbt(some(decompress(bytes, Format.Zlib, size)!)),
+            Packed.Deleted => Contents.Nbt(none),
+            Packed.Sections(size, bytes) => Contents.Sections(read_section_state(decompress(bytes, Format.Zlib, size)!)!),
+        }
+    }
+
+    // How many bytes it takes, and how many its contents do.
+    fn size(self) -> u64 {
+        return match self {
+            Packed.Nbt(_, bytes) => u64(bytes.len()),
+            Packed.Deleted => 0,
+            Packed.Sections(_, bytes) => u64(bytes.len()),
+        }
+    }
+
+    fn whole_size(self) -> u64 {
+        return match self {
+            Packed.Nbt(size, _) => u64(size),
+            Packed.Deleted => 0,
+            Packed.Sections(size, _) => u64(size),
+        }
+    }
+}
+
+// At the fastest level, in a list with no room to spare.
+fn squeezed(bytes: List<u8>) -> List<u8> {
+    return compress(bytes, Format.Zlib, 1).copy()
 }
 
 /// How much of the room for refused saves, in the journal and in memory each, a save may take.
@@ -124,6 +182,8 @@ pub struct HeldCount {
     pub held: usize = 0
     /// Those in memory alone.
     pub aside: usize = 0
+    /// Whether the journal may have some of those now, as far as that's known without a look at each.
+    pub goes: bool = false
     /// Whether a save the provider took may not be on its disk, as it refused to flush.
     pub unflushed: bool = false
 }
@@ -164,9 +224,14 @@ pub struct HeldSaves {
     // The records of `aside` in the order they came, and those of them that may take half the room.
     aside_queue: Deque<RecordKey> = Deque<RecordKey>()
     aside_half: Set<RecordKey> = Set<RecordKey>()
+    // Those past the memory's limit, compressed. A record is here or in `aside`, never in both, and in
+    // `aside_queue` either way.
+    packed: Map<RecordKey, Packed> = Map<RecordKey, Packed>()
+    packed_bytes: u64 = 0
     journaled: u64 = 0
     in_memory: u64 = 0
     limit: u64
+    packed_limit: u64
     unit: u64
     // The records it refused to save since it last took one, and those it refused to read since it
     // last answered a read.
@@ -189,14 +254,16 @@ pub struct HeldSaves {
 }
 
 impl HeldSaves {
-    /// None held, `limit` bytes the most in the journal and in memory each, and `unit` nanoseconds
-    /// from a refusal to the first retry.
-    pub fn new(limit: u64 = HELD_LIMIT, unit: u64 = RETRY_NS) -> HeldSaves {
-        return HeldSaves { limit: limit, unit: unit }
+    /// None held, `limit` bytes the most in the journal and in memory each, `packed` bytes of those past
+    /// it, compressed, and `unit` nanoseconds from a refusal to the first retry.
+    pub fn new(limit: u64 = HELD_LIMIT, unit: u64 = RETRY_NS, packed: u64 = PACKED_LIMIT) -> HeldSaves {
+        return HeldSaves { limit: limit, packed_limit: packed, unit: unit }
     }
 
     pub fn count(self) -> HeldCount {
-        return HeldCount { held: self.held.len() + self.taken.len(), aside: self.aside.len(), unflushed: self.unflushed }
+        let aside = self.aside.len() + self.packed.len()
+        let goes = aside > 0 and (self.probe != none or not (self.overdue() or (self.full(Room.All) and self.away())))
+        return HeldCount { held: self.held.len() + self.taken.len(), aside: aside, goes: goes, unflushed: self.unflushed }
     }
 
     /// The records whose saves the journal must keep: refused, or taken and not flushed.
@@ -218,6 +285,7 @@ impl HeldSaves {
     /// The newest contents of the record, where the provider doesn't have them.
     pub fn contents(self, key: RecordKey) -> Contents? {
         if let c = self.aside.find(key) { return some(c.copy()) }
+        if let p = self.packed.find(key) { return some(p.contents()) }
         if let h = self.held.find(key) { return some(h.contents.copy()) }
         return none
     }
@@ -227,15 +295,16 @@ impl HeldSaves {
     pub fn changed(self) -> List<(RecordKey, bool)> {
         var out = List<(RecordKey, bool)>()
         for (key, c) in self.aside { out.push((key, c != Contents.Nbt(none))) }
+        for (key, p) in self.packed { out.push((key, p != Packed.Deleted)) }
         for (key, h) in self.held {
-            if not self.aside.contains(key) { out.push((key, h.contents != Contents.Nbt(none))) }
+            if not self.is_aside(key) { out.push((key, h.contents != Contents.Nbt(none))) }
         }
         return out
     }
 
     /// Whether a save of the record is in memory alone.
     pub fn is_aside(self, key: RecordKey) -> bool {
-        return self.aside.contains(key)
+        return self.aside.contains(key) or self.packed.contains(key)
     }
 
     /// Whether the record's saves are held.
@@ -403,32 +472,57 @@ impl HeldSaves {
         return not self.unreadable() or self.held.contains(key) or self.known(key) != none
     }
 
-    /// Keeps `contents`, the record's newest, in memory alone, or says that there's no room.
+    /// Keeps `contents`, the record's newest, in memory alone, or says that there's no room. Past the
+    /// limit they're kept compressed, but for a half-made chunk's.
     pub fn put_aside(mut self, key: RecordKey, contents: own Contents, now: u64, room: Room = Room.All) -> bool {
         let size = contents.size()
-        let before = if let c = self.aside.find(key) { some(c.size()) } else { none }
-        let left = self.in_memory - (before ?? 0)
-        if left + size > self.most(room) { return false }
-        if before == none { self.aside_queue.push_last(key) }
-        if room == Room.Half { self.aside_half.insert(key) } else { self.aside_half.remove(key) }
-        self.in_memory = left + size
-        self.aside.insert(key, contents)
+        let before = if let c = self.aside.find(key) { c.size() } else { 0 }
+        let waited = self.is_aside(key)
+        if self.in_memory - before + size > self.most(room) {
+            if room == Room.Half or not self.put_packed(key, contents) { return false }
+        } else {
+            self.take_aside(key)
+            if room == Room.Half { self.aside_half.insert(key) }
+            self.in_memory += size
+            self.aside.insert(key, contents)
+        }
+        if not waited { self.aside_queue.push_last(key) }
         self.schedule(now)
         return true
+    }
+
+    // The same past the memory's limit.
+    fn put_packed(mut self, key: RecordKey, contents: Contents) -> bool {
+        let packed = Packed.of(contents) else return false
+        let before = if let p = self.packed.find(key) { p.size() } else { 0 }
+        if self.packed_bytes - before + packed.size() > self.packed_limit { return false }
+        self.take_aside(key)
+        self.packed_bytes += packed.size()
+        self.packed.insert(key, packed)
+        return true
+    }
+
+    // Takes what's in memory alone of the record from there.
+    fn take_aside(mut self, key: RecordKey) {
+        if let c = self.aside.remove(key) { self.in_memory -= c.size() }
+        if let p = self.packed.remove(key) { self.packed_bytes -= p.size() }
+        self.aside_half.remove(key)
     }
 
     /// `contents` in the place of what's in memory alone of the record, whatever room there is, as
     /// the journal is to have them next.
     pub fn renew_aside(mut self, key: RecordKey, contents: own Contents) {
-        let before = if let c = self.aside.find(key) { c.size() } else { return }
-        self.in_memory = self.in_memory - before + contents.size()
+        if not self.is_aside(key) { return }
+        let half = self.aside_half.contains(key)
+        self.take_aside(key)
+        if half { self.aside_half.insert(key) }
+        self.in_memory += contents.size()
         self.aside.insert(key, contents)
     }
 
     /// The record's save in memory alone is in the journal now, or a newer one is.
     pub fn drop_aside(mut self, key: RecordKey) {
-        if let c = self.aside.remove(key) { self.in_memory -= c.size() }
-        self.aside_half.remove(key)
+        self.take_aside(key)
         if self.probe == some(key) { self.probe = none }
     }
 
@@ -438,7 +532,8 @@ impl HeldSaves {
     }
 
     /// The records in memory alone that may go in the journal now, those that came first first, up
-    /// to `most` bytes of them, or one. With `force`, whatever the limit.
+    /// to `most` bytes of them, or one. With `force`, whatever the limit. One that was compressed isn't
+    /// any more, whatever room there is.
     pub fn ready(mut self, force: bool, most: u64) -> List<(RecordKey, Contents)> {
         var out = List<(RecordKey, Contents)>()
         var size: u64 = 0
@@ -446,15 +541,17 @@ impl HeldSaves {
         var seen = Set<RecordKey>()
         for _ in 0..self.aside_queue.len() {
             let key = self.aside_queue.pop_first() else break
-            if seen.contains(key) or not self.aside.contains(key) { continue }
+            if seen.contains(key) or not self.is_aside(key) { continue }
             seen.insert(key)
             self.aside_queue.push_last(key)
-            let c = self.aside.find(key) else continue
             if not force and not self.may_journal(key, self.room_of(key)) { continue }
             if not self.may_read(key) { continue }
-            if not out.is_empty() and size + c.size() > most { continue }
-            size += c.size()
-            out.push((key, c.copy()))
+            let its = if let p = self.packed.find(key) { p.whole_size() } else { self.aside[key].size() }
+            if not out.is_empty() and size + its > most { continue }
+            size += its
+            let contents = self.contents(key) else continue
+            if self.packed.contains(key) { self.renew_aside(key, contents.copy()) }
+            out.push((key, contents))
         }
         return out
     }
@@ -502,7 +599,7 @@ impl HeldSaves {
 
     /// Whether the provider is to be asked again.
     pub fn waiting(self) -> bool {
-        return not self.held.is_empty() or not self.taken.is_empty() or self.unflushed or not self.aside.is_empty()
+        return not self.held.is_empty() or not self.taken.is_empty() or self.unflushed or not self.aside.is_empty() or not self.packed.is_empty()
     }
 
     /// How long till the next retry: none while a pass goes on.
@@ -518,7 +615,7 @@ impl HeldSaves {
     /// Starts a pass over every held save, from where the last one stopped. With `last`, the one
     /// before the instance closes.
     pub fn begin(mut self, last: bool = false) {
-        self.pass = some(Pass { left: self.held.len(), aside: self.aside.len(), last: last })
+        self.pass = some(Pass { left: self.held.len(), aside: self.aside.len() + self.packed.len(), last: last })
     }
 
     /// The next record the pass tries: none once it has tried each, or the provider refused
@@ -542,7 +639,7 @@ impl HeldSaves {
         if not self.spend_probe() { return none }
         for _ in 0..self.aside_queue.len() {
             let key = self.aside_queue.pop_first() else break
-            if not self.aside.contains(key) { continue }
+            if not self.is_aside(key) { continue }
             self.aside_queue.push_last(key)
             if self.held.contains(key) or (self.may_journal(key, self.room_of(key)) and self.may_read(key)) { continue }
             return some(key)
@@ -800,7 +897,7 @@ fn a_later_save_joins_the_one_that_is_held() {
 
 @test
 fn past_the_limit_only_what_would_be_held_stays_out_of_the_journal() {
-    var saves = HeldSaves.new(10, 10)
+    var saves = HeldSaves.new(10, 10, packed: 0)
     saves.hold(test_key(1), none, test_rev(1), test_nbt(6), 0)
     assert(saves.may_journal(test_key(1)))
     saves.join(test_key(1), test_rev(2), test_nbt(6))
@@ -846,13 +943,14 @@ fn a_pass_lets_one_in_past_those_refused_for_good() {
     for i in 0..10i64 { saves.hold(test_key(i), none, test_rev(1), test_nbt(10), 0) }
     assert(saves.away())
     for i in 20..24i64 { assert(saves.put_aside(test_key(i), test_nbt(10), 0)) }
+    assert(not saves.count().goes)
     saves.begin()
     while let key = saves.next() { saves.refused_again(key) }
     assert(saves.next_aside() == none)
     let first = saves.next_probe()!
     assert(first == test_key(20))
     saves.let_in(first)
-    assert(saves.next_probe() == none)
+    assert(saves.next_probe() == none and saves.count().goes)
     let ready = saves.ready(false, 100)
     assert(ready.len() == 1 and ready[0].0 == first)
     saves.hold(first, none, test_rev(1), test_nbt(10), 0)
@@ -863,7 +961,7 @@ fn a_pass_lets_one_in_past_those_refused_for_good() {
     assert(saves.next() == some(first))
     saves.took(first)
     saves.answered()
-    assert(not saves.away() and saves.ready(false, 100).len() == 3)
+    assert(not saves.away() and saves.count().goes and saves.ready(false, 100).len() == 3)
     // Refused, each pass lets another in, till a quarter more than the limit is held.
     var let_in: u32 = 0
     for i in 0..10i64 { saves.refused_again(test_key(i)) }
@@ -960,8 +1058,55 @@ fn the_last_pass_puts_everything_in_the_journal() {
 }
 
 @test
-fn what_is_in_memory_is_renewed_whatever_room_there_is() {
+fn past_the_memory_saves_are_kept_compressed() {
+    var state = SectionState { revision: 3 }
+    state.sections.insert(4, [5u8; 300])
+    state.metadata.insert(String("Status"), [6u8; 20])
     var saves = HeldSaves.new(10, 10)
+    saves.hold(test_key(1), none, test_rev(1), test_nbt(10), 0)
+    assert(saves.put_aside(test_key(1), test_nbt(8), 0) and saves.put_aside(test_key(2), test_nbt(500), 0))
+    assert(saves.put_aside(test_key(3), Contents.Sections(state.copy()), 0) and saves.put_aside(test_key(4), test_nbt(600), 0))
+    assert(saves.in_memory == 8 and saves.packed_bytes > 0 and saves.packed_bytes < 200)
+    assert(saves.count() == HeldCount { held: 1, aside: 4, goes: true } and saves.waiting() and saves.is_aside(test_key(3)))
+    assert(saves.contents(test_key(2)) == some(test_nbt(500)) and saves.contents(test_key(3)) == some(Contents.Sections(state.copy())))
+    // A half-made chunk isn't kept so, and leaves an older save as it is.
+    assert(not saves.put_aside(test_key(5), test_nbt(500), 0, Room.Half) and not saves.put_aside(test_key(4), test_nbt(500), 0, Room.Half))
+    // A newer save takes the place of the older one, wherever there's room for it, a delete too.
+    assert(saves.put_aside(test_key(2), test_nbt(501), 0) and saves.contents(test_key(2)) == some(test_nbt(501)))
+    assert(saves.put_aside(test_key(4), Contents.Nbt(none), 0) and saves.put_aside(test_key(1), test_nbt(700), 0))
+    assert(saves.in_memory == 0 and saves.count().aside == 4 and saves.contents(test_key(1)) == some(test_nbt(700)))
+    var there = List<(i64, bool)>()
+    for (key, is_there) in saves.changed() { there.push((key.1, is_there)) }
+    there.sort()
+    assert(there == [(1i64, true), (2, true), (3, true), (4, false)])
+    // They're handed out in the order they came, some at a time, and are read till the journal has them.
+    assert(saves.ready(true, 1000) == [(test_key(1), test_nbt(700)), (test_key(4), Contents.Nbt(none))])
+    assert(saves.packed.len() == 2 and saves.contents(test_key(1)) == some(test_nbt(700)))
+    saves.renew_aside(test_key(1), test_nbt(9))
+    assert(saves.contents(test_key(1)) == some(test_nbt(9)))
+    for key in [1i64, 4] { saves.drop_aside(test_key(key)) }
+    assert(saves.ready(true, 1000) == [(test_key(2), test_nbt(501)), (test_key(3), Contents.Sections(state.copy()))])
+    for key in [2i64, 3] { saves.drop_aside(test_key(key)) }
+    assert(saves.in_memory == 0 and saves.packed_bytes == 0 and saves.count() == HeldCount { held: 1 })
+}
+
+@test
+fn past_the_compressed_ones_a_save_is_turned_away() {
+    let size = Packed.of(test_nbt(500))!.size()
+    var saves = HeldSaves.new(10, 10, size * 3)
+    for i in 0..3i64 { assert(saves.put_aside(test_key(i), test_nbt(500), 0)) }
+    assert(not saves.put_aside(test_key(3), test_nbt(500), 0) and saves.contents(test_key(3)) == none)
+    // A newer save of one that's kept still takes its place, unless it's larger than what's left.
+    assert(saves.put_aside(test_key(1), Contents.Nbt(some([8u8; 500])), 0) and not saves.put_aside(test_key(1), test_nbt(90000), 0))
+    assert(saves.contents(test_key(1)) == some(Contents.Nbt(some([8u8; 500]))) and saves.count() == HeldCount { aside: 3, goes: true })
+    // One that's small enough for the memory has room there, and leaves some for another.
+    assert(saves.put_aside(test_key(0), test_nbt(10), 0) and saves.put_aside(test_key(3), test_nbt(500), 0))
+    assert(saves.count().aside == 4 and saves.packed_bytes == size * 3 and saves.in_memory == 10)
+}
+
+@test
+fn what_is_in_memory_is_renewed_whatever_room_there_is() {
+    var saves = HeldSaves.new(10, 10, packed: 0)
     assert(saves.put_aside(test_key(1), test_nbt(6), 0))
     assert(not saves.put_aside(test_key(1), test_nbt(20), 0))
     saves.renew_aside(test_key(1), test_nbt(20))

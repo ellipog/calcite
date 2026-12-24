@@ -228,8 +228,10 @@ pub struct StoreReaders {
     pub entities: EntityGate? = none
 }
 
-// How long chunks that an IO thread handed over wait for a batch of something else to go with.
+// How long chunks that an IO thread handed over wait for a batch of something else to go with, and how
+// long after the last ask what the stores keep in memory alone is put in the journal, where it may be.
 const HANDED_WAIT_NANOS: u64 = 1000000000
+const ASIDE_WAIT_NANOS: u64 = 1000000000
 
 // A record of a provider's, staged for the journal's next batch, with the tick it's of where that
 // isn't the batch's, and whether an IO thread handed it over.
@@ -614,11 +616,13 @@ impl Task for Saver {
 impl Saver {
     // The next ask, or none once nobody is left to ask. Till it comes, memory nothing uses is let go
     // of, what the disk refused is tried again once it's time to, and what IO threads handed over is
-    // saved once it has waited long enough.
+    // saved once it has waited long enough, as is what the stores keep in memory alone.
     fn next_ask(mut self, dirty_mem: mut bool) -> Ask? {
         loop {
             var due = self.owed.left()
             if let left = self.handed_due() { due = some(left.min(due ?? left)) }
+            let aside = self.waits_aside()
+            if aside { due = some(ASIDE_WAIT_NANOS.min(due ?? ASIDE_WAIT_NANOS)) }
             let trims = self.save_cache != none or dirty_mem
             if not trims and due == none { return self.asks.wait() }
             let nanos = if trims { self.idle_nanos.min(due ?? self.idle_nanos) } else { due! }
@@ -632,12 +636,26 @@ impl Saver {
             } else if self.handed_due() == some(0) {
                 _ = self.flush(0, 0, 0, 0, [], Deque<(Ask, bool, usize?)>())
                 dirty_mem = true
+            } else if aside {
+                _ = self.flush(0, 0, 0, 0, [], Deque<(Ask, bool, usize?)>())
+                self.tell_notes()
+                dirty_mem = true
             } else if trims {
                 self.save_cache = none
                 dirty_mem = false
                 self.trim_idle()
             }
         }
+    }
+
+    // Whether a store keeps a save in memory alone that the journal may have. A batch takes it along, but
+    // none may come, as while the server is paused with nobody on it.
+    fn waits_aside(mut self) -> bool {
+        if self.ended or self.owed.journal or self.journal == none { return false }
+        for provider in mut self.providers.values() {
+            if provider.shared_journal and provider.waiting().goes { return true }
+        }
+        return false
     }
 
     // What the disk refused, tried again with nothing handed over since.

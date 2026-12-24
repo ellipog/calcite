@@ -8,9 +8,11 @@
 /// have a player in them, with a flush, a prune and a stop while a save waits. The saver is also
 /// handed half-made chunks by their level's chunk thread (CAL-2890): alone and with a batch, refused,
 /// after or before the finished chunk, and past the limit. Also which saves the provider is asked for a
-/// revision before (D2606), and that none builds on a wrong one. And what becomes of them all while the
-/// rescue journal itself can't be written (CAL-2891, D2576); and that a player who's back while the
-/// saver is in the provider's calls doesn't wait for it (CAL-2894).
+/// revision before (D2606), and that none builds on a wrong one. What becomes of them all while the
+/// rescue journal itself can't be written (CAL-2891, D2576). And of those past the limit of the journal's
+/// and of the memory's: they're kept compressed and get to the provider by themselves, or by way of a
+/// stop, till there's no room for that either (CAL-3076). And a player who's back while the saver is in the
+/// provider's calls doesn't wait for it (CAL-2894).
 module test.storage_refused
 
 import java.uuid.{Uuid}
@@ -35,7 +37,7 @@ import storage.players.{PlayerFiles}
 import storage.region.{Compression}
 import storage.regions.{ChunkRead, RegionStorage, encode_tag}
 import storage.chunk.{join_chunk_sections}
-import storage.held.{Contents, Known, Room}
+import storage.held.{Contents, Known, PACKED_LIMIT, Room}
 import storage.rescue.{JournalSetup, LiveJournal, LiveProviderJournal, Recovery, RecoveryStores, StoreFor, dimension_of, journal_files, read_journal, recover_shared, recover_through}
 import storage.section_delta.{SectionEntry, SectionResult, SectionState, wire_section_revision}
 import storage.store.{DimensionStores, InstanceFactory, InstanceRead, RecordKind, RecordStore, StorageInstance, StoreId, StoreOwners}
@@ -515,7 +517,7 @@ pub struct World {
 
 /// Opens one in a new world, its journal of `most` bytes before it's too big. With `whole` the journal
 /// keeps what a flush covers.
-pub fn open_world(dir: String, name: String, by_section: bool = false, limit: u64 = 1 << 20, retry: u64 = RETRY, raw: bool = true, most: u64 = 1 << 30, whole: bool = false) -> World {
+pub fn open_world(dir: String, name: String, by_section: bool = false, limit: u64 = 1 << 20, retry: u64 = RETRY, raw: bool = true, most: u64 = 1 << 30, whole: bool = false, packed: u64 = PACKED_LIMIT) -> World {
     let case = "{dir}/{name}"
     new_world(case)
     let folder = "{case}/world"
@@ -528,7 +530,7 @@ pub fn open_world(dir: String, name: String, by_section: bool = false, limit: u6
     let journal = LiveProviderJournal.open(setup, folder.copy(), id.dimension, source.copy(), mut lines)!
     let provider = Provider.new()
     var owners = StoreOwners.new()
-    owners.set_retries_for_test(limit, retry)
+    owners.set_retries_for_test(limit, retry, packed)
     let factory = MemoryFactory { provider: provider.copy(), by_section: by_section, raw: raw }
     var stores = if whole {
         owners.open_pinned(folder, pin.world, id.dimension, factory, WholeJournal { of: journal.copy() })!
@@ -1031,7 +1033,7 @@ fn first_saves_without_a_read(dir: String) {
 // be lost; each goes on by itself once the provider takes what's held.
 fn past_the_limit(dir: String) {
     let size = u64(nbt_of(at(1), "save 000").len())
-    var w = open_world(dir, "limit", limit: size * 2)
+    var w = open_world(dir, "limit", limit: size * 2, packed: 0)
     w.provider.refuse(["save 1"])
     for i in 0i32..2 { w.save(1, "save 00{i}") }
     check(w.source.snapshot(w.id)!.len() == 2, "saves under the limit aren't in the journal")
@@ -1461,7 +1463,7 @@ struct Server {
     net: Net
 }
 
-fn open_server(dir: String, name: String, limit: u64 = 1 << 20, own_journal: bool = false, by_section: bool = false, retry: u64 = RETRY, dimension: str = DIMENSION) -> Server {
+fn open_server(dir: String, name: String, limit: u64 = 1 << 20, own_journal: bool = false, by_section: bool = false, retry: u64 = RETRY, dimension: str = DIMENSION, packed: u64 = PACKED_LIMIT) -> Server {
     let case = "{dir}/{name}"
     new_world(case)
     let folder = "{case}/world"
@@ -1471,7 +1473,7 @@ fn open_server(dir: String, name: String, limit: u64 = 1 << 20, own_journal: boo
     let playback = source.for_provider(id.world.copy())
     let provider = Provider.new()
     var owners = StoreOwners.new()
-    owners.set_retries_for_test(limit, retry)
+    owners.set_retries_for_test(limit, retry, packed)
     var lines = List<Entry>()
     let factory = MemoryFactory { provider: provider.copy(), by_section: by_section }
     var stores = if own_journal {
@@ -1671,9 +1673,9 @@ fn saver_keeps_what_is_not_flushed(dir: String) {
 
 /// The next start of a server that stopped or crashed in the folder `case`, which gives `provider`
 /// what the saver's journal there has of its world `world`.
-pub fn start_shared(case: String, provider: Provider, world: String, stamp: str) {
+pub fn start_shared(case: String, provider: Provider, world: String, stamp: str, by_section: bool = false) {
     var lines = List<Entry>()
-    var stores = MemoryStores.new(provider, false, world)
+    var stores = MemoryStores.new(provider, by_section, world)
     match recover_shared("{case}/rescue", "{case}/world", String("world"), "2026-12-22_{stamp}", none, Locale.En, mut stores, mut lines, Set<String>()) {
         Recovery.Done(_) => {},
         other => panic("storage_refused: the start after it came to {other}: {lines}"),
@@ -1748,6 +1750,142 @@ fn saver_past_the_limit(dir: String) {
         check(events(lines) == [String("refused"), String("in memory"), String("taken")], "the saver logs {lines} after the limit")
         check(s.stores.drain_rest().is_empty(), "the store didn't close")
     }
+}
+
+// The `InhabitedTime` the provider has of the chunk at `x`, by which these tests tell its saves apart.
+fn inhabited(provider: Provider, x: i32) -> i64? {
+    let wanted = String("InhabitedTime").to_bytes()
+    let bytes = (if let state = provider.sections_of(x) { some(state.metadata[String("InhabitedTime")].copy()) } else { provider.has(RecordKind.Chunk, x) }) else return none
+    for i in wanted.len()..bytes.len() - 7 {
+        if bytes[i - wanted.len()..i] != wanted { continue }
+        var value: i64 = 0
+        for k in 0usize..8 { value = value << 8 | i64(bytes[i + k]) }
+        return some(value)
+    }
+    return none
+}
+
+// The last save of the entity chunk at `x` in `saver_hands_over_what_had_no_room`: one of those in memory
+// and one that's compressed are saved again.
+fn last_of(x: i32) -> str { return if x == 10 or x == 13 { "newer" } else { "first" } }
+
+// What the provider doesn't have of the last saves there.
+fn lacks_of(s: Server) -> List<String> {
+    var out = List<String>()
+    for x in 1i32..14 {
+        if not s.has(x, String(last_of(x))) { out.push("the entities at {x}") }
+    }
+    let time = inhabited(s.provider, 20)
+    if time != some(7) { out.push("the chunk, whose time is {time}") }
+    return out
+}
+
+// Past the limits of the journal's and of the memory's the saves are kept compressed, each record's
+// newest, and reads get them. Once the provider takes saves again it gets them all, with nothing handed
+// over since. A stop while it still refuses puts them in the journal, and the next start gives them to it.
+fn saver_hands_over_what_had_no_room(dir: String) {
+    let size = u64(nbt_of(at(1), "first").len())
+    let folder = String("dimensions/minecraft/overworld/region")
+    let context = chunk_context()
+    let whole = Whole { chunk: Shared(Chunk.new(context.table, -64, 24, context.format.plains)), rest: PackedRest.of(ChunkRest.empty(24)), light_on: false }
+    for (stops, by_section) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = "{if stops { "a stop" } else { "going on" }}, {if by_section { "by section" } else { "whole" }}"
+        var s = open_server(dir, "saver-packed-{stops}-{by_section}", limit: size * 2, by_section: by_section)
+        s.saving.context(folder.copy(), context.copy())
+        var reader = Receiver<EntityAsk>()
+        s.saving.read_by(String(DIMENSION), StoreReaders { entities: some(EntityGate.of(reader.sender())) })
+        s.provider.refuse(["save"])
+        var lines = List<Entry>()
+        for x in 1i32..14 { lines.extend(s.batch(x, "first")) }
+        // The chunk is saved again too, twice.
+        for x in [10i32, 13] { lines.extend(s.batch(x, String(last_of(x)))) }
+        for time in 5i64..8 {
+            var saved = whole.copy()
+            saved.inhabited = time
+            s.tick += 1
+            s.saving.tick = s.tick
+            s.saving.snapshot(s.tick, [Save.Chunk(folder.copy(), at(20), some(saved))], batch_seq: s.tick)
+            lines.extend(s.done())
+        }
+        check(events(lines) == [String("refused"), String("in memory")], "{what}: the saver logs {lines}")
+        let said = told_reader(mut reader)
+        check(said.len() == 18 and said.all(|t| not t.contains("but")), "{what}: what reads the saves is told {said}")
+        var entities = s.stores.take(RecordKind.Entities)!
+        for x in 1i32..14 {
+            match entities.read(at(x), mut lines) {
+                ok(some(tag)) => check(tag == named(at(x), String(last_of(x))), "{what}: {x} reads as {tag}"),
+                _ => panic("storage_refused: {what}: {x} reads as nothing"),
+            }
+        }
+        s.saving.begin_flush()
+        check(s.saving.flush_status() == (true, false) and not s.all_written(), "{what}: a flush says it's done while saves wait")
+        check(lacks_of(s).len() == 14, "{what}: the provider has what it refused")
+        if stops {
+            s.saving.settle_providers(SETTLE_NANOS)
+            lines.extend(s.done())
+            check(entities.close() == none and not s.stores.drain_rest().is_empty(), "{what}: a stop with saves left says it's done")
+            lines.extend(entities.untold())
+            check(events(lines) == [String("refused"), String("in memory")], "{what}: the log says {lines}")
+            s.provider.refuse([])
+            let left = "{s.case}-left"
+            copy_dir_all(s.case.copy(), left.copy())!
+            start_shared(left, s.provider, s.id.world, "06-00-00", by_section: by_section)
+            check(lacks_of(s).is_empty(), "{what}: after the next start the provider lacks {lacks_of(s)}")
+            continue
+        }
+        s.provider.refuse([])
+        let began = unsafe { Instant.now() }
+        while not lacks_of(s).is_empty() {
+            check(unsafe { Instant.now() }.secs_since(began) < 60.0, "{what}: the provider never gets {lacks_of(s)}: {lines}")
+            unsafe { thread.sleep(RETRY) }
+        }
+        s.saving.begin_flush()
+        check(s.saving.flush_status() == (true, true) and s.all_written(), "{what}: a flush isn't done once the provider has them all")
+        lines.extend(s.batch(1, "last"))
+        check(s.has(1, "last"), "{what}: saves don't go on")
+        check(events(lines) == [String("refused"), String("in memory"), String("taken")], "{what}: the saver logs {lines} in the end")
+        check(entities.close() == none and s.stores.drain_rest().is_empty(), "{what}: the store didn't close")
+    }
+}
+
+// Past the room for compressed saves too a new one is turned away, as what reads it is told. The others
+// get to the provider by themselves, and a flush says no till each that was turned away is saved again.
+fn saver_turns_away_past_that(dir: String) {
+    let size = u64(nbt_of(at(1), "first").len())
+    var s = open_server(dir, "saver-packed-full", limit: size * 2, packed: size * 3)
+    var reader = Receiver<EntityAsk>()
+    s.saving.read_by(String(DIMENSION), StoreReaders { entities: some(EntityGate.of(reader.sender())) })
+    s.provider.refuse(["save"])
+    var lines = List<Entry>()
+    for x in 1i32..31 { lines.extend(s.batch(x, "first")) }
+    check(events(lines) == [String("refused"), String("in memory"), String("no room")], "with no room left the saver logs {lines}")
+    let said = told_reader(mut reader)
+    var gone = List<i32>()
+    for x in 1i32..31 {
+        if said[usize.wrap(x) - 1].contains("but") { gone.push(x) }
+    }
+    check(said.len() == 30 and gone.len() > 9 and gone[0] > 11 and gone[0] == 31 - i32.wrap(gone.len()), "it's told {said}")
+    s.provider.refuse([])
+    let began = unsafe { Instant.now() }
+    var left = gone[0] - 1
+    while left > 0 {
+        if s.has(left, "first") {
+            left -= 1
+            continue
+        }
+        check(unsafe { Instant.now() }.secs_since(began) < 60.0, "the provider never gets {left}, which there was room for: {lines}")
+        unsafe { thread.sleep(RETRY) }
+    }
+    s.saving.begin_flush()
+    check(s.saving.flush_status() == (true, false) and not s.all_written(), "a flush says it's done though saves were turned away")
+    for x in gone {
+        check(not s.has(x, "first"), "{x} was turned away, and the provider has it")
+        _ = s.batch(x, "again")
+    }
+    s.saving.begin_flush()
+    check(s.saving.flush_status() == (true, true) and s.all_written(), "a flush isn't done once each was saved again")
+    for x in gone { check(s.has(x, "again"), "{x} isn't the provider's") }
+    check(s.stores.drain_rest().is_empty(), "the store didn't close")
 }
 
 // As `stuck_past_the_limit`, in the saver's journal: each batch takes what may go in it.
@@ -1879,7 +2017,7 @@ fn saver_tells_what_reads(dir: String) {
     _ = s.stores.drain_rest()
 
     let size = u64(nbt_of(at(1), "one").len())
-    var full = open_server(dir, "saver-reads-full", limit: size * 2)
+    var full = open_server(dir, "saver-reads-full", limit: size * 2, packed: 0)
     var other = Receiver<EntityAsk>()
     full.saving.read_by(String(DIMENSION), StoreReaders { entities: some(EntityGate.of(other.sender())) })
     full.saving.fail_journal_syncs(ALWAYS)
@@ -1893,7 +2031,7 @@ fn saver_tells_what_reads(dir: String) {
     _ = full.stores.drain_rest()
 
     // The same for a store with a journal of its own, once its provider has refused enough.
-    var alone = open_server(dir, "saver-reads-own", limit: size * 2, own_journal: true)
+    var alone = open_server(dir, "saver-reads-own", limit: size * 2, own_journal: true, packed: 0)
     var third = Receiver<EntityAsk>()
     alone.saving.read_by(String(DIMENSION), StoreReaders { entities: some(EntityGate.of(third.sender())) })
     alone.provider.refuse(["save"])
@@ -2410,6 +2548,8 @@ pub fn main() {
     saver_lets_go_after_the_saves(dir)
     saver_keeps_the_failures_of_others(dir)
     saver_past_the_limit(dir)
+    saver_hands_over_what_had_no_room(dir)
+    saver_turns_away_past_that(dir)
     saver_goes_past_the_stuck(dir)
     saver_waits_for_the_journal(dir)
     saver_tells_what_reads(dir)
