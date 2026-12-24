@@ -11601,10 +11601,13 @@ pub struct Network {
     kept_result: (bool, i32)? = none
     hearer: List<Component> = List<Component>()
     queue_held: bool = false
-    // Whether such a command runs now, and where the events it would have told somebody of are noted, a bit
-    // each, 0 outside the tests that check `command_events` with them.
+    // Whether such a command runs now. The rest is for a test of `command_events`: where the events it would
+    // have told somebody of are noted, a bit each, the address of that, 0 for none, and the commands that
+    // set off one `caused_by` doesn't have.
     queue_asked: bool = false
+    missed_bits: List<u64> = List<u64>()
     missed: u64 = 0
+    unlisted: List<String> = List<String>()
     // The successes a command block's command has had, as its callback counts them (CAL-410).
     command_successes: i32 = 0
     // The command block whose command runs, its level, place and which block entity it is, by
@@ -46385,15 +46388,21 @@ impl Network {
             },
         }
         if self.net_hooks.out_version != 0 { return LiveRun.Waits("packets") }
+        var known = List<u32>()
         if let p = typed {
             match caused_by(p) {
                 Causes.Plugin => return LiveRun.Waits("plugin"),
                 Causes.Never => return LiveRun.Waits("busy"),
-                Causes.Anything => if self.any_heard(anything()) { return LiveRun.Waits("heard") },
-                Causes.Events(all) => if self.any_heard(all) and not self.gives_only(asked, p) { return LiveRun.Waits("heard") },
+                Causes.Anything => known = anything(),
+                Causes.Events(all) => known = all,
             }
         }
-        if self.any_heard(self.caused_before(ask)) { return LiveRun.Waits("heard") }
+        if self.missed != 0 {
+            _ = take_missed(self.missed)
+        } else {
+            if self.any_heard(known) and not (if let p = typed { self.gives_only(asked, p) } else { false }) { return LiveRun.Waits("heard") }
+            if self.any_heard(self.caused_before(ask)) { return LiveRun.Waits("heard") }
+        }
         let began = unsafe { Instant.now() }
         self.give_back_draws(draws)
         self.loading_for_plugin = true
@@ -46437,9 +46446,13 @@ impl Network {
         let is_lent = draws != none
         if is_lent { draws = some(fresh) }
         var missed = List<u32>()
+        if self.missed != 0 {
+            let new = take_missed(self.missed).filter(|e| not known.contains(e))
+            if not new.is_empty() { self.unlisted.push("{input}: {new}") }
+        }
         if let d = mut self.driver.value {
             d.host.runs_command = false
-            missed = d.host.unheard.copy()
+            missed = d.host.unheard.filter(|e| not known.contains(e))
             d.host.unheard.clear()
             if is_lent { d.host.bindings.draws = some(fresh) }
             d.host.waited(unsafe { Instant.now() }.nanos_since(began))
@@ -46448,10 +46461,18 @@ impl Network {
         return LiveRun.Ran(said)
     }
 
-    /// Notes from now on which events a command within a call would have told a plugin of, in the 256 bits
-    /// at `at`, for a test (D2905).
-    pub fn note_missed_at(mut self, at: u64) {
-        self.missed = at
+    /// Has commands within calls run whoever listens, from now on, and notes those that set off an event
+    /// they aren't known to (D2905). For a test.
+    pub fn check_command_events(mut self) {
+        self.missed_bits = [0, 0, 0, 0]
+        self.missed = unsafe { u64(self.missed_bits.as_ptr().addr()) }
+    }
+
+    /// Those commands since the last time, each with the events by number.
+    pub fn take_unlisted(mut self) -> List<String> {
+        let all = self.unlisted.copy()
+        self.unlisted.clear()
+        return all
     }
 
     // Does what plugins' calls did so far, which waited for the call to end.
@@ -176163,6 +176184,22 @@ fn note_missed(at: u64, event: u32) {
         let word = cell.as_ptr().cast<*u64>().read().add(usize(event >> 6))
         word.write(word.read() | (1u64 << u64(event & 63)))
     }
+}
+
+// The events noted at `at` since the last time.
+fn take_missed(at: u64) -> List<u32> {
+    var out = List<u32>()
+    let cell: [u64; 1] = [at]
+    for n in 0u32..256 {
+        unsafe {
+            let word = cell.as_ptr().cast<*u64>().read().add(usize(n >> 6))
+            if word.read() & (1u64 << u64(n & 63)) != 0 { out.push(n) }
+        }
+    }
+    for n in 0usize..4 {
+        unsafe { cell.as_ptr().cast<*u64>().read().add(n).write(0) }
+    }
+    return out
 }
 
 // What `command_run_now` answers of a command that ran.
