@@ -163,6 +163,13 @@ pub fn class_text(name: String, code: String, extra: String = "") -> String {
         if raw.starts_with(" ") {
             assert(not blocks.is_empty(), "a line before any block: {line}")
             blocks[blocks.len() - 1].lines.push(line.copy())
+        } else if line.starts_with("known class ") or line.starts_with("known interface ") {
+            // A class the library lacks, and what's above it.
+            let words = line.split_whitespace()
+            if not m.lib.by_name.contains(words[2]) {
+                m.lib.by_name.insert(words[2].copy(), m.lib.classes.len())
+                m.lib.classes.push(Known { name: words[2].copy(), above: words[3..].map(|w| w.copy()), is_interface: words[1] == "interface" })
+            }
         } else if line.starts_with("known ") {
             m.lib.functions.insert(line[6..].trim().copy())
         } else if line.starts_with("field ") {
@@ -286,7 +293,10 @@ impl Maker {
         var found: List<String> = []
         for c in self.lib.classes {
             let cut = c.name.find_last("$") ?? c.name.find_last("/") ?? 0
-            if c.name == simple or c.name[cut + 1..] == simple {
+            let from = c.name.find_last("/") ?? 0
+            if c.name == simple or c.name[from + 1..] == simple {
+                found.insert(0, c.name.copy())
+            } else if c.name[cut + 1..] == simple {
                 found.push(c.name.copy())
             }
         }
@@ -350,7 +360,7 @@ impl Maker {
                 _ => none,
             }
         }
-        if from == "F" and to == "D" {
+        if (from == "F" and to == "D") or ((from == "S" or from == "B") and to == "I") {
             return some(1)
         }
         if not is_reference(from) or not is_reference(to) {
@@ -477,8 +487,8 @@ impl Maker {
     fn guarded(mut self, line: String) {
         let (from, to, handler, after) = (self.label(), self.label(), self.label(), self.label())
         let code = self.statement(line)
+        // Nothing needs it after the line, so the next one may use the same.
         let held = self.next
-        self.next += 1
         self.put("label {from}\n{code}label {to}\ngoto {after}\nlabel {handler}\nastore {held}\naload_0\ninvokevirtual {MAIN}.getLogger ()Ljava/util/logging/Logger;\naload {held}\nconcat (Ljava/lang/Throwable;)Ljava/lang/String; \"threw @\ninvokevirtual java/util/logging/Logger.info (Ljava/lang/String;)V\nlabel {after}\ncatch {from} {to} {handler} java/lang/Throwable")
     }
 
@@ -742,15 +752,40 @@ impl Maker {
                 best = some((far, desc.copy()))
             }
         }
-        let (_, desc) = best else self.stop("the library has no {class}.{name} for {args.map(|a| a.kind.copy())}, only {all}")
-        return desc
+        if let (_, desc) = best {
+            return desc
+        }
+        // The last ones as an array, for a method with `...`.
+        for desc in all {
+            let (wanted, _) = types_in(desc)
+            if wanted.is_empty() or not wanted[wanted.len() - 1].starts_with("[") or args.len() + 1 < wanted.len() {
+                continue
+            }
+            let before = wanted.len() - 1
+            let each = wanted[before][1..].copy()
+            var fine = is_reference(each)
+            for i in 0..args.len() {
+                if args[i].kind.starts_with("?") or self.fits(args[i].kind, if i < before { wanted[i].copy() } else { each.copy() }) == none {
+                    fine = false
+                }
+            }
+            if fine {
+                return desc.copy()
+            }
+        }
+        self.stop("the library has no {class}.{name} for {args.map(|a| a.kind.copy())}, only {all}")
     }
 
     // The arguments as `desc` wants them.
     fn given(mut self, args: List<Made>, desc: String) -> String {
         let (wanted, _) = types_in(desc)
         var out = String()
+        let last = if wanted.is_empty() { 0usize } else { wanted.len() - 1 }
+        let is_many = not wanted.is_empty() and wanted[last].starts_with("[") and (args.len() != wanted.len() or self.fits(args[last].kind, wanted[last]) == none)
         for i in 0..args.len() {
+            if is_many and i >= last {
+                break
+            }
             if args[i].kind.starts_with("?") {
                 let name = name_of(wanted[i])
                 let (_, method, erased) = FUNCTIONS.find(|f| f.0 == name)!
@@ -766,6 +801,13 @@ impl Maker {
                 out.push_str("aload_0\nlambda {name}.{method} (L{MAIN};)L{name}; {erased} special {MAIN}.{made} {exact} {exact}\n")
             } else {
                 out.push_str(self.turned(args[i], wanted[i]))
+            }
+        }
+        if is_many {
+            let each = wanted[last][1..].copy()
+            out.push_str("ldc_w int {args.len() - last}\nanewarray {name_of(each)}\n")
+            for (i, x) in args[last..].enumerate() {
+                out.push_str("dup\nldc_w int {i}\n{self.turned(x, each)}aastore\n")
             }
         }
         return out
