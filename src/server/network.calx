@@ -8855,6 +8855,10 @@ const DRAINED_WAITS: i32 = -1073741824
 // less the level's index (CAL-1418).
 const FLUSH_WAITS: i32 = -536870912
 
+// How long, in seconds, the supervisor is told that the tick thread may wait for the disk at a `save-all
+// flush`, or at an unload or a snapshot of a plugin's world: as long as it's told of a hot restart (D2677).
+const DISK_BUSY_S: i64 = 150
+
 // The levels of the statuses the server's thread reads chunks at, `ChunkLevel.byStatus`
 // (CAL-526): `FULL`'s 33; `STRUCTURE_STARTS`' and `EMPTY`'s 44, `FULL`'s generation reaching 11
 // chunks out to them.
@@ -10603,6 +10607,10 @@ pub struct Network {
     // stop begins, before its saves, which its hang guard would otherwise take for a hang
     // (CAL-1756).
     supervisor: Conn? = none
+    // Whether it was told of a wait for the disk since `take_told_busy` last asked (CAL-3232).
+    told_busy: bool = false
+    // For a check: how many milliseconds each such wait takes, and the seconds it's told.
+    crash_test_wait: (u64, i64)? = none
     travels: List<Travel> = List<Travel>()
     // Every player's chunks nearest first, for the widest view yet.
     spiral: Spiral
@@ -16316,6 +16324,24 @@ impl Network {
         self.supervisor = supervisor
     }
 
+    // Tells the supervisor that the tick thread may wait for the disk for up to `DISK_BUSY_S` from now,
+    // which its hang guard would otherwise take for a hang (CAL-3232). The next beat ends that.
+    fn waits_for_disk(mut self) {
+        let (ms, seconds) = self.crash_test_wait ?? (0u64, DISK_BUSY_S)
+        if let c = self.supervisor {
+            self.link.tell(c, "busy {seconds}\n")
+            self.told_busy = true
+        }
+        if ms > 0 { unsafe { thread.sleep(ms * 1000000) } }
+    }
+
+    /// Whether the supervisor was told of a wait for the disk since this was last asked.
+    pub fn take_told_busy(mut self) -> bool {
+        let told = self.told_busy
+        self.told_busy = false
+        return told
+    }
+
     // Stops the server once the tick a stop came in is done, as vanilla's loop stops once
     // `halt(false)` has it no longer running (D432).
     fn stop_if_due(mut self) {
@@ -16647,6 +16673,12 @@ impl Network {
         self.crash_test_work = some((work, first))
     }
 
+    /// The crash rig's directive for a slow disk: each `save-all flush` and each unload of a plugin's
+    /// world takes `ms` longer, and tells the supervisor it may take `seconds` (CAL-3232).
+    pub fn set_crash_test_wait(mut self, ms: u64, seconds: i64) {
+        self.crash_test_wait = some((ms, seconds))
+    }
+
     /// Reads the quarantine list, `calcite-quarantine.json` (CAL-1045), and, after a crash whose
     /// report `after` the supervisor gives, adds what that report's frames of context name, where
     /// the server that crashed couldn't add it itself; then keeps each level's places from ticking.
@@ -16902,7 +16934,7 @@ impl Network {
         self.end_diags()
         self.halted = true
         if let c = self.supervisor {
-            self.link.tell(c, "stopping\n")
+            self.link.tell(c, String("stopping\n"))
         }
         self.server_stopping()
         // The management server's clients told first, `serverShuttingDown` (CAL-509).
@@ -17119,6 +17151,7 @@ impl Network {
         self.live_save(false)
         self.note_alloc_activity()
         if flush {
+            self.waits_for_disk()
             if let s = mut self.saving { s.begin_flush() }
         } else {
             self.read_before_pause()
@@ -43793,6 +43826,7 @@ impl Network {
         }
         if self.pregen_in(d) != none or self.levels[d].has_pending_io() or self.levels[d].work_away() { return STATUS_CONFLICT }
         if self.saving == none { return STATUS_IO_ERROR }
+        self.waits_for_disk()
         self.save_dimension(d)
         self.levels[d].pump()
         self.entity_drops(d)
