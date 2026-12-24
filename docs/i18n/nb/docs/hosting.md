@@ -22,7 +22,7 @@ Slik starter du en:
 
 SIGTERM, SIGINT og SIGHUP stopper fortsatt serveren.
 
-Hot restart krever Linux eller macOS, og er testet på Linux. På Windows, og når serveren tar opp inndataene sine (`record-inputs`), gjør `restart` i stedet en omstart med overføring (se under). Spillere som er koblet til gjennom en plugin som oversetter protokollversjonen til klienten, forblir også tilkoblet hvis pluginen kan ta over tilkoblingen igjen. Ellers får de beskjed om å koble til igjen.
+Hot restart krever Linux eller macOS, og er testet på Linux. På Windows, og når serveren tar opp inndataene sine (`record-inputs`), stopper `restart` serveren og starter den deretter igjen ([Omstarter som stopper serveren først](#restarts-that-stop-first)). Spillere som er koblet til gjennom en plugin som oversetter protokollversjonen til klienten, forblir også tilkoblet hvis pluginen kan ta over tilkoblingen igjen. Ellers får de beskjed om å koble til igjen.
 
 ### Hva som skjer {#what-happens}
 
@@ -159,6 +159,21 @@ Disse innstillingene sendes ikke til klientene og gjelder fra den nye prosessen 
 
 Spillere blir bare sendt bort når den nye prosessen ikke kan ta over tilkoblingene deres i det hele tatt: klientene bruker en protokoll den ikke kan (en ny spillversjon), den kan ikke lese formatet på overleveringen, `restart transfer` ba om det, en verden som lagres av en plugin, har fortsatt en gjenoppretting som venter, serveren kjører på Windows, eller den tar opp inndataene sine (`record-inputs`). Konsollen sier hvilken av grunnene det er, i linjene om omstarten, og spillerne sendes tilbake med overføring, eller får beskjed om å koble til igjen der `accepts-transfers` er av (se under). Et eldre bygg kan ofte ikke lese det et nyere overleverer, så en omstart tilbake til et eldre bygg sender vanligvis spillerne bort.
 
+### Omstarter som stopper serveren først {#restarts-that-stop-first}
+
+Noen ganger kan ingen ny prosess ta over for en server som fortsatt kjører. Da stopper `restart` serveren slik `stop` gjør, og starter den igjen når den har gitt slipp på verdenen. En oppdatering gjør det samme. Det gjelder:
+
+- på Windows
+- når serveren tar opp inndataene sine (`record-inputs`)
+- når en lagringsplugin har serverens egen verden
+- når gjenopprettingen av en verden som en plugin har laget, fortsatt venter
+
+Spillerne sendes tilbake med overføring eller får beskjed om å koble til igjen, som beskrevet i [Omstart med overføring](#restarting-by-transfer).
+
+Prosessen du starter, blir værende til den siste serveren har stoppet. En container, en tjeneste, et hostingpanel eller en terminal ser derfor aldri at den avslutter, og starter ingen server nummer to. Hvis serveren blir bedt om å stoppe i mellomtiden, med `stop`, Ctrl+C eller et signal, forblir den stoppet. På Linux og macOS er det supervisoren som starter serveren igjen, og med `crash-guard=false` tar det nye programmet plassen til det gamle med samme prosess-ID.
+
+På Windows kjører prosessen du starter, serveren som en egen `calcite.exe` og venter på den, så Oppgavebehandling viser to. Den første bruker rundt 5 MB, overlater konsollen til serveren og avslutter med serverens status, og `--pidFile` får prosess-ID-en dens. Avslutter du en av dem i Oppgavebehandling, avslutter serveren uten å lagre. Med `crash-guard=false` er det bare én prosess. Da stopper `restart` serveren uten å starte den igjen, og en oppdatering starter den nye serveren som en egen prosess.
+
 ### Holderen {#the-holder}
 
 Med `crash-guard` på, som er standard på Linux og macOS, er supervisoren (se [Ny oppstart etter et krasj](#starting-again-after-a-crash)) holderen fra starten av: den sender signalene videre, rydder opp etter prosesser som avslutter, og avslutter sammen med den siste serveren, så ingenting av det som følger, trengs.
@@ -208,7 +223,7 @@ Hva som skjer:
 Hva det krever:
 
 - `accepts-transfers=true` i server.properties. Er den av, ville serveren avvist spillere som kommer tilbake med overføring, så hver spiller får i stedet beskjed om å koble til igjen, med teksten fra `restart-rejoin-message`.
-- Noe må allerede ta imot tilkoblinger på den adressen når overføringen sendes. En vanilla-klient kobler til én gang, umiddelbart, og viser «Failed to connect to the server» hvis ingenting svarer. Ved en hot restart har den nye prosessen allerede lyttesocketen da. En omstart uten ny prosess, for eksempel en der den nye prosessen ikke kunne startes, overfører bare spillere når `restart-transfer-address` peker på en server som svarer. Ellers stopper den serveren med meldingen over, og det som kjører Calcite, starter den igjen: `restart: unless-stopped` i Docker, eller en systemd-enhet med `Restart=always`.
+- Noe må allerede ta imot tilkoblinger på den adressen når overføringen sendes. En vanilla-klient kobler til én gang, umiddelbart, og viser «Failed to connect to the server» hvis ingenting svarer. Ved en hot restart har den nye prosessen allerede lyttesocketen da. En omstart som [stopper serveren først](#restarts-that-stop-first), overfører bare spillere når `restart-transfer-address` peker på en server som svarer. Ellers får de meldingen over.
 
 Hvem som får meldingen i stedet for en overføring:
 
@@ -220,7 +235,7 @@ Hvem som får meldingen i stedet for en overføring:
 
 ### restart-transfer-address {#restart-transfer-address}
 
-`restart-transfer-address` i calcite.properties er dit spillerne sendes i stedet for adressen de koblet til, som `host` eller `host:port`. Porten er 25565 som standard, og en IPv6-adresse skrives i hakeparenteser: `[2001:db8::1]:25565`. Sett den når serveren kommer tilbake et annet sted, eller når adressen spillerne skriver inn, ikke er en serveren kan sende dem tilbake til. Før en omstart uten ny prosess sender noen dit, slutter den å lytte og sjekker så at adressen tar imot en tilkobling. En adresse som peker tilbake på denne serveren, stryker dermed på sjekken i stedet for å svare for en server som holder på å stoppe.
+`restart-transfer-address` i calcite.properties er dit spillerne sendes i stedet for adressen de koblet til, som `host` eller `host:port`. Porten er 25565 som standard, og en IPv6-adresse skrives i hakeparenteser: `[2001:db8::1]:25565`. Sett den når spillerne skal til en annen server mens denne starter på nytt, for eksempel en lobby, eller når adressen spillerne skriver inn, ikke er en serveren kan sende dem tilbake til. Før en omstart som [stopper serveren først](#restarts-that-stop-first), sender noen dit, slutter den å lytte og sjekker så at adressen tar imot en tilkobling. En adresse som peker tilbake på denne serveren, stryker dermed på sjekken i stedet for å svare for en server som holder på å stoppe. Serveren starter igjen her enten spillerne ble sendt dit eller ikke. Skal du flytte en server for godt, bruker du `stop`.
 
 Serveren på den adressen trenger den samme `calcite-restart.secret` for å slippe spillerne stille inn. Uten den kommer de inn som alle andre. Hold klokkene på de to maskinene innenfor noen få sekunder av hverandre.
 
@@ -421,6 +436,8 @@ Den endrer ingenting og låser ikke verdenen. Kjør den mens serveren er stoppet
 
 Vanilla avslutter når den krasjer, og det som startet den, må starte den igjen. Calcite starter seg selv på nytt. Med `crash-guard=true`, som er standard på Linux og macOS, er prosessen du starter, en supervisor: Den kjører serveren som en egen prosess og starter den på nytt etter et krasj. Supervisoren beholder prosess-ID-en sin hele tiden, så PID 1 i en container, en systemd-tjeneste eller en terminal fortsetter å vente på den, og den er [holderen](#the-holder) ved hot restart.
 
+På Windows er det ingen supervisor. Et krasj avslutter prosessen du startet, og det som startet den, må starte den igjen. Der gjør `crash-guard=true` bare at serveren starter igjen [etter en omstart](#restarts-that-stop-first).
+
 - **Signaler** går gjennom den: SIGTERM, SIGINT og SIGHUP stopper serveren, SIGUSR2 starter den på nytt, og supervisoren avslutter med samme status som serveren stoppet med.
 - **Konsollen** er serverens, som før. Supervisoren sender serverens standard error videre til sin egen og tar vare på de siste 256 KB av den.
 - **`--pidFile`** får supervisorens prosess-ID, siden det er den som blir værende.
@@ -521,7 +538,7 @@ Disse står i calcite.properties og leses når serveren starter, og på nytt fø
 
 | Innstilling | Standard | Hva den gjør |
 | --- | --- | --- |
-| `crash-guard` | `true` | `false` kjører serveren i prosessen du starter, slik vanilla gjør, uten omstart etter et krasj. Leses bare når prosessen starter |
+| `crash-guard` | `true` | `false` kjører serveren i prosessen du starter, slik vanilla gjør, uten omstart etter et krasj. På Windows stopper `restart` da serveren uten å starte den igjen. Leses bare når prosessen starter |
 | `crash-loop-limit` | 3 | Hvor mange krasj innenfor `crash-loop-minutes` som gjør at serveren ikke lenger startes på nytt, fra 1 til 100 |
 | `crash-loop-minutes` | 10 | Antall minutter krasjene telles over, fra 1 til 1 440 |
 | `crash-hang-seconds` | 25 | Hvor lenge serveren kan gå uten en tick mens spillere spiller, før den drepes og startes på nytt, fra 3 til 600. 0 slår det av |

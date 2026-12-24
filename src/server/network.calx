@@ -12647,9 +12647,10 @@ impl Network {
     }
 
     /// Whether a restart stops this server before the new process starts: a storage provider keeps its
-    /// own world, which no new process opens while this one may run on (D2645).
+    /// own world, which no new process opens while this one may run on (D2645), or a hot restart can't
+    /// hand the players over, `hot_restart_refused`.
     pub fn stops_to_restart(self) -> bool {
-        return self.provider_world and not self.link.replaying()
+        return not self.link.replaying() and (self.provider_world or self.hot_restart_refused() != none)
     }
 
     /// Why a hot restart can't hand the players over, or none: a replay or a recording, which
@@ -15391,7 +15392,7 @@ impl Network {
             var context: ChunkContext? = none
             if let c = self.world.dims[d].context {
                 if shared_light == none {
-                    shared_light = some(LightStates.with_table(some(c.table.copy())))
+                    shared_light = some(c.light.copy() ?? LightStates.with_table(some(c.table.copy())))
                 }
                 var cc = c.copy()
                 cc.light = shared_light.copy()
@@ -17312,7 +17313,7 @@ impl Network {
         var saving = self.saving.take() else return
         var saves = self.player_saves(con, stats, true)
         while let s = saves.pop_first() {
-            saving.save(s)
+            saving.save(s, leaves: true)
         }
         self.saving = some(saving)
     }
@@ -17487,7 +17488,7 @@ impl Network {
         if not pending.is_empty() {
             tag.insert("calcite:pending_returns", Tag.List(pending))
         }
-        out.push_last(Save.Player(p.id, p.name.copy(), Tag.Compound(tag)))
+        out.push_last(Save.Player(p.id, p.name.copy(), Shared(Tag.Compound(tag))))
         if not progress {
             return out
         }
@@ -17500,7 +17501,7 @@ impl Network {
             if let files = self.progress_files {
                 // Each time at the local offset of its own moment (CAL-755).
                 let members = con.player.advancements.to_json(a.value, TimeOffsets.Local)
-                out.push_last(Save.Progress(p.id, files.copy(), files.file(p.id.to_string()), members))
+                out.push_last(Save.Progress(p.id, files.copy(), files.file(p.id.to_string()), Shared(members)))
             }
         }
         return out
@@ -17512,7 +17513,7 @@ impl Network {
         let p = con.profile else return none
         let files = self.stats_files else return none
         let path = if stats.file.is_empty() { files.file(p.id.to_string()) } else { stats.file.copy() }
-        return some(Save.Progress(p.id, files.copy(), path, stats.to_json()))
+        return some(Save.Progress(p.id, files.copy(), path, Shared(stats.to_json())))
     }
 
     // Saves `level.dat`, as `saveDataTag` does, with the game time and the wall clock's time now,
@@ -18137,14 +18138,14 @@ impl Network {
     }
 
     // Hands the saver `saves` as the journal's batch `batch_seq`, all as this tick has them, beside
-    // `live`; false where there's no saver.
+    // `live`, what a player leaves with; false where there's no saver.
     fn hand_batch(mut self, saves: own List<Save>, live: own List<Save>, batch_seq: u64) -> bool {
         var saving = self.saving.take() else return false
         let tick = u64.wrap(self.world.game_time)
         saving.tick = tick
         let snapshot_tick = tick.max(self.journal_entity_tick ?? tick)
         self.journal_entity_tick = some(snapshot_tick + 1)
-        saving.snapshot(tick, saves, live, batch_seq, some(snapshot_tick))
+        saving.snapshot(tick, saves, live, batch_seq, some(snapshot_tick), leaves: true)
         self.saving = some(saving)
         return true
     }
@@ -18867,6 +18868,8 @@ impl Network {
         return none
     }
 
+    // Waits for the saves of the player `id` that a join can't be given while they're written: none of
+    // what they left with, `Saving.wait_player` (CAL-2894).
     fn wait_player_saves(mut self, id: Uuid, legacy_path: String? = none) {
         var saving = self.saving.take() else return
         let began = self.tick_waits.start()
@@ -19338,8 +19341,8 @@ impl Network {
     }
 
     // Lends the level `d` the item codecs it loads block entities read from region files with: the
-    // commands' (CAL-869), or, while nothing has needed the commands, some made once for every
-    // level, which it keeps till it's lent the commands' (CAL-2794).
+    // commands' (CAL-869), or, while nothing has needed the commands, the server's own, which it
+    // keeps till it's lent the commands' (CAL-2794).
     fn lend_items(mut self, d: usize) {
         if self.commands != none {
             let made = if let set = self.commands { set.tree.items.copy() } else { none }
@@ -19355,11 +19358,7 @@ impl Network {
                 return
             }
         }
-        let registries = self.world.registries.copy() else return
-        var items = ItemCodecs.new(registries)
-        items.set_language(self.lang.copy())
-        self.share_item_defaults(mut items)
-        self.levels[d].shared_items = some(Shared(items))
+        self.levels[d].shared_items = self.server_items()
     }
 
     // Lends the levels item codecs of the registries as they're now, once a reload has let go of the
@@ -41986,9 +41985,7 @@ impl Network {
             level.world_seed = world_seed
             level.features = if self.level_data != none { self.world_features() } else { VANILLA_FEATURES }
             level.experimental_redstone = level.features & REDSTONE_EXPERIMENTS != 0
-            var items = ItemCodecs.new(self.world.registries.copy()!)
-            self.share_item_defaults(mut items)
-            level.shared_items = some(Shared(items))
+            level.shared_items = self.server_items()
         }
         level.set_bounds(dim.min_y, dim.height, biome_seed)
         level.set_flat_light(dim.ground.light())
@@ -43073,11 +43070,7 @@ impl Network {
         let Tag.Str(dimension_type) = fields.find(String("dimension_type")) else fail String("missing dimension type")
         let Tag.Str(generator) = fields.find(String("generator")) else fail String("missing generator")
         let Tag.Long(seed) = fields.find(String("seed")) else fail String("missing seed")
-        var dim = try source.build(open.name, dimension_type, generator, seed)
-        var context = dim.context.take()!
-        context.light = some(LightStates.with_table(some(context.table.copy())))
-        dim.context = some(context)
-        return dim
+        return try source.build(open.name, dimension_type, generator, seed)
     }
 
     fn finish_anvil_template(self, dim: mut Dimension) {
@@ -45631,8 +45624,14 @@ impl Network {
         var stats_json: Json? = none
         let legacy_stats = self.legacy_stats_path(profile.name)
         self.wait_player_saves(profile.id, legacy_stats)
-        if let files = self.stats_files { stats_path = files.locate(profile.id.to_string(), profile.name.copy(), mut stats_lines) }
-        let waiting = if let saving = mut self.saving { saving.waiting_progress(stats_path) } else { List<u8>() }
+        // What's still to go in their UUID's file is read from memory, and nothing is looked for on the
+        // disk: the saver may be replacing the file just then (CAL-2894).
+        if let files = self.stats_files { stats_path = files.file(profile.id.to_string()) }
+        var waiting = if let saving = mut self.saving { saving.waiting_progress(stats_path) } else { List<u8>() }
+        if waiting.is_empty() {
+            if let files = self.stats_files { stats_path = files.locate(profile.id.to_string(), profile.name.copy(), mut stats_lines) }
+            if let saving = mut self.saving { waiting = saving.waiting_progress(stats_path) }
+        }
         if let files = self.stats_files { stats_json = files.load(stats_path, mut stats_lines, waiting) }
         let (stats_read, stats_found) = self.link.json_file(stats_path, stats_json, mut stats_lines)
         if let codecs = self.items {
@@ -54925,15 +54924,16 @@ impl Network {
         self.items = some(items)
     }
 
-    // Gives `items`, codecs of the world's registries, the default components the server's own have
-    // read, so what reads stacks with them doesn't read those from their JSON each time (CAL-2683).
-    // Where a reload changed the registries, the server's own must have been made anew before.
-    fn share_item_defaults(mut self, items: mut ItemCodecs) {
-        if self.items_ready() {
-            if let bound = self.items {
-                items.share_defaults(bound)
-            }
+    // The server's own item codecs to lend out, a copy that shares all they hold, so nothing makes
+    // the same ones of the same registries again (CAL-1820). None without registries. Those packets
+    // are written with, as `items` may be lent itself, and has the ones from before a reload once a
+    // sign's click that ran it has put them back.
+    fn server_items(mut self) -> Shared<ItemCodecs>? {
+        if self.world.registries == none or not self.items_ready() {
+            return none
         }
+        let made = self.packet_items.copy() ?? self.items.copy()
+        return if let items = made { some(Shared(items)) } else { none }
     }
 
     // Whether players' items can be read and sent: the item codecs and their streams, made the
@@ -127506,13 +127506,10 @@ impl Network {
         if missing {
             var t = if let merged = self.plugin_commands { merged.tree.copy() } else { full_tree_for(self.world_features()) }
             t.resources = self.resource_names()
-            // Codecs of its own, for `item_stack` arguments to read with as the tree's shared.
+            // Item codecs for `item_stack` arguments to read with as the tree's shared.
             if let r = self.world.registries.copy() {
                 if let merged = self.plugin_commands { merged.bind_resources(r.value, mut t) }
-                var items = ItemCodecs.new(r.copy())
-                items.set_language(self.lang.copy())
-                self.share_item_defaults(mut items)
-                t.items = some(Shared(items))
+                t.items = self.server_items()
                 var loot = LootCodecs.new(r.copy())
                 loot.set_language(self.lang.copy())
                 t.loot = some(Shared(loot))
@@ -174158,8 +174155,8 @@ impl Network {
     /// the world quietly, what they ride and their ender pearls with them as `PlayerList.remove`
     /// takes them, then sent on, and the world saved without them. Otherwise nothing would be
     /// accepting as they came back, which a vanilla client doesn't retry, so it's `stop`, each
-    /// player told the server is restarting. The server ends once it's saved, for whatever
-    /// started it to start it again.
+    /// player told the server is restarting. The server ends once it's saved, and is started again
+    /// then, `Restarter.take_start_again`.
     pub fn restart_by_transfer(mut self, reason: String) {
         if self.halted {
             return
@@ -176582,6 +176579,7 @@ fn level_item_defaults_reload() {
         var allow = AllowList.nothing()
         let repository = discover(Zip.open(pack.finish())!, setup, mut allow, mut logs)
         let source = server.rcon_source()
+        let before = server.items.copy()
         server.reload_packs(source, repository, ["vanilla"])
         // As the server's own are made from the new registries.
         let fresh = codecs_of(server.world.registries.copy()!, server.lang)
@@ -176591,6 +176589,12 @@ fn level_item_defaults_reload() {
         for name in ["minecraft:repairable", "minecraft:max_damage", "minecraft:lore"] {
             assert(lent.value.default_component(plate.copy(), String(name)) == fresh.default_component(plate.copy(), String(name)), "tag {tagged}: the level tells a chestplate's {name} as before the reload")
         }
+        // A sign's click that ran the reload puts back the ones from before it. The commands and the
+        // levels are still lent the new ones (CAL-1820).
+        server.items = before
+        let later = server.server_items() ?? panic("no item codecs to lend after the reload")
+        assert((later.value.default_component(plate.copy(), durability.copy()) != none) == tagged, "tag {tagged}: the codecs lent after a sign's reload are the ones from before it")
+        server.items = some(fresh)
     }
 }
 
