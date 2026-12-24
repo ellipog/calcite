@@ -258,7 +258,7 @@ int32_t calcite_v1_access_change(uint64_t ctx, uint32_t list, const uint8_t* ent
 
 ## server_settings
 
-サーバーが今使っている設定を `server.properties` の名前で返します。起動後にコマンドや管理 API が変更していることがあります。
+サーバーが今使っている設定を `server.properties` の名前で返します。起動後にコマンドや管理 API が変更していることがあります。バニラの設定がすべてありますが、パスワードや鍵などは含みません。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |

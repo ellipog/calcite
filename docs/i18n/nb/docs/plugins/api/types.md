@@ -789,7 +789,7 @@ Hvordan en blokk er der den står, utenom tilstanden. 48 byte, justert til 8 byt
 | `temperature` | `f32` | 32 | Hvor varmt det er der. Det blir kaldere med høyden. |
 | `downfall` | `f32` | 36 | Hvor vått biomet er. |
 | `stands` | `u32` | 40 | 1 hvis tilstanden det ble spurt om kan stå der, ellers 0. |
-| `working` | `u32` | 44 | For en beholder med lokk, hvor mange spillere som har den åpen, og 65536 i tillegg så lenge en plugin holder den åpen. For en kanaliserer, 1 så lenge den er aktiv. 0 for alle andre blokker. |
+| `working` | `u32` | 44 | For en beholder med lokk, hvor mange spillere som har den åpen, og 65536 i tillegg så lenge en plugin holder den åpen. For en kanaliserer, 1 så lenge den er aktiv. For en klokke, to tall på 16 biter: i den nedre halvdelen hvor mange tikk den har ristet pluss 1, i den øvre hvor mange tikk den har gitt gjenklang pluss 1, hvert av dem 0 så lenge den ikke gjør det. 0 for alle andre blokker. |
 
 ### StageInfo
 
