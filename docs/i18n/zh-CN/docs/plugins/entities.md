@@ -180,7 +180,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 操作 | 作用 | 接受 |
 | --- | --- | --- |
 | `set` | 更改保存的数据。 | `patch`，要合并进去的复合标签；`remove`，先移除的键的列表，因此同时出现在两者中的键会被整个替换。对玩家只能更改物品、位置和能力以外游戏所保存的内容，例如 `Health`、`Fire`、`Air`、`Tags` 和 `data`。 |
-| `attribute` | 更改属性。 | `attribute`，以及以下之一：`base`，一个 double；`reset`；`add`，修饰符的 ID，附带 `amount` 和 `operation`；`remove`，修饰符的 ID。以 `keep` 0 添加的修饰符不会保存。`register` 为实体添加其类型所没有的属性，取该属性自身的默认值。 |
+| `attribute` | 更改属性。 | `attribute`，以及以下之一：`base`，一个 double；`reset`；`add`，修饰符的 ID，附带 `amount` 和 `operation`；`remove`，修饰符的 ID。以 `keep` 0 添加的修饰符不会保存。`register` 为实体添加其类型所没有的属性，取该属性自身的默认值。已有的属性会重新开始。 |
 | `hurt` | 造成伤害。返回 `hurt` 和 `dead`。 | `amount`；`type`，伤害类型；`by`，攻击者；`direct`，击中它的东西，例如箭；`at`，伤害来自哪里。`final` 是无论有何防护最终扣除的数值。带有 `told` 时，不会运行该插件自己的 `"entity_damage"` 处理程序。 |
 | `kill` | 杀死它。 | `type`。 |
 | `effect`、`remove_effect` | 施加或移除状态效果。返回 `changed`。 | `id`、以游戏刻为单位的 `duration`、`amplifier` 和 `flags`，与 `entity_add_effect` 相同。`remove_effect` 不带 `id` 时移除全部。 |
@@ -190,6 +190,8 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `event`、`animate`、`hurt_look` | 向看得到它的人显示实体事件、动画或受伤时的红色晃动。 | `event`、`action` 或 `yaw`。 |
 | `by_default` | 在没有插件对玩家显示或隐藏它时，玩家能否看到它，这会随它一起保存。给出 `changed`，即因此开始或不再看到它的玩家的 UUID，按加入顺序排列。 | `on`，0 或 1。 |
 | `target`、`attack` | 让生物追击某个对象，或攻击它一次。 | `to`。`target` 不带它时，生物放弃目标。 |
+| `shoot` | 让会射击或投掷的生物在它的下一回合向某个对象出手。 | `to`，以及拉弓的力度 `power`，省略时为 1。 |
+| `blink` | 让末影人传送。返回 `moved`。 | `to`，传送到某个对象附近；省略则为 32 格以内的任意位置。 |
 | `walk` | 让生物走到某处。 | `to` 和 `speed`。不带 `to` 时停下。返回 `goes`，即是否有路可走。 |
 | `look` | 让生物看向某处。 | `at`，以及 `turn` 和 `tilt`，每刻最多转多少度、头最多倾斜多少度。 |
 | `use` | 让它使用手中的物品。 | `do`（`start`、`stop` 或 `finish`）、`hand`，以及剩余时间 `ticks`。 |
@@ -300,7 +302,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 
 | 适用于 | 词 |
 | --- | --- |
-| 玩家 | `ticks`，玩家在此的时间。`exp_ticks`，多久之后才能再次捡起经验。`affects_spawning`，设为 0 时不会因他们而生成任何东西。`flying_fall_damage`，设为 1 时即使能飞行也会受到摔落伤害，插件设置之前为 -1。`floating_ticks`，在空中悬停的时间，过久会被断开。只读：`view_chunks`，由 `view_distance` 设置的值；以及 `simulation_chunks`，由 `simulation_distance` 设置的值。 |
+| 玩家 | `ticks`，玩家在此的时间。`exp_ticks`，多久之后才能再次捡起经验。`affects_spawning`，设为 0 时不会因他们而生成任何东西。`flying_fall_damage`，设为 1 时即使能飞行也会受到摔落伤害，插件设置之前为 -1。`floating_ticks`，在空中悬停的时间，过久会被断开。`full_regen_every`，饱食时两次恢复之间的刻数，通常为 10；`regen_every`，未完全饱食时的间隔，通常为 80；`starve_every`，饥饿再次造成伤害之前的刻数，通常为 80。`hurt_yaw`，最近一次受击来自哪个方向，以偏离其面向的角度表示。只读：`view_chunks`，由 `view_distance` 设置的值；以及 `simulation_chunks`，由 `simulation_distance` 设置的值。 |
 | 玩家、生物、盔甲架 | `collides`，为 0 时其他实体不会推动它，弹射物也会穿过它。`most_no_damage_ticks`，受击后 `no_damage_ticks` 的起始值，通常为 20。`pose_locked` 和 `freeze_locked`，为 1 时保持它的姿势或冰冻程度不变。只写：`stance`，姿势的编号。`exempt`，对其 `collides` 相反的实体的 UUID 列表。只读：`slots`，它现在能使用的装备槽位之和：主手 1、副手 2、脚 4、腿 8、胸 16、头 32、身体 64、鞍 128。 |
 | 除玩家外的所有实体 | `ticks`，它存在的时间。`saved`，为 0 时不随世界保存。`no_physics`，为 1 时可穿过方块。`incendiary`，它的爆炸是否留下火，在插件设置之前不出现。`blast_power`，火球或凋灵之首的爆炸有多强，在插件设置之前不出现。`shot_from`，射出它的发射器的位置，三个数的 int array。 `size`，它的宽和高，两个 float，在决定其大小的东西改变之前有效；空列表恢复平常的大小。只能查看：`controller`，谁在驾驭它。 |
 | 生物 | 只能查看：`seats`，骑乘者在它转身之前所在的位置，每个是三个 double 的列表。`moves_to`，它沿直线去的地方和速度，四个 double，空列表则停下。`behaviors`，它的大脑是否有事可做，0 则全部去掉。只能更改：`strafes`，向前和向侧面走多少，两个 float；`jumps`，1 让它跳。只能查看：`moves` 和 `looks`，它是否正沿直线前进、是否看向某处；`looks_to`，看向哪里。 |

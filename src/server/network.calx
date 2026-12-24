@@ -6269,6 +6269,8 @@ struct Player {
     /// where no plugin has said (CAL-2835).
     no_spawning: bool = false
     flying_falls: i32 = -1
+    /// `hurtDir`, which way the last hit that tilted their view came from, off where they faced (CAL-2835).
+    hurt_yaw: f32 = 0.0f32
     // The block a plugin lets them through (CAL-2676).
     through: (i32, i32, i32)? = none
     body: Box<Living>? = none
@@ -50219,6 +50221,35 @@ impl Network {
                 self.plugin_mob_moved(d, id, dx, dy, dz)
                 return done
             },
+            // A shot at somebody, as its kind shoots, on its next turn.
+            "shoot" => {
+                let Picked.Entity(_, id) = picked else return refused
+                let to = self.handled_in(m, "to") else return refused
+                let es = self.take_entities(d)
+                let can = es.list.is_mob(id) and es.list.mob(id).is_shooter()
+                self.put_entities(d, es)
+                if not can { return refused }
+                let target = self.picked_id(to)
+                _ = self.plugin_mob_follows(d, id, MobOrder.Shoot(target, float_field(m, "power", 1.0f32)))
+                return done
+            },
+            // An enderman's teleport, near somebody or anywhere about.
+            "blink" => {
+                let Picked.Entity(_, id) = picked else return refused
+                let es = self.take_entities(d)
+                let can = es.list.is_mob(id) and es.list.mob(id).species == ENDERMAN
+                self.put_entities(d, es)
+                if not can { return refused }
+                var to: Follower? = none
+                if let other = self.handled_in(m, "to") {
+                    let near = self.picked_id(other)
+                    to = self.plugin_follower(d, near)
+                    if to == none { return refused }
+                }
+                var out = JavaHashMap<String, Tag>()
+                out.insert(String("moved"), Tag.Byte(if self.plugin_mob_blinks(d, id, to) { 1 } else { 0 }))
+                return LiveAnswer.Done(Tag.Compound(out))
+            },
             // The place a plugin keeps among a mob's goals for one that it runs itself, or the end of it.
             "goal" => {
                 let Picked.Entity(_, id) = picked else return refused
@@ -50339,16 +50370,35 @@ impl Network {
         return self.plugin_player_act(slot, what, m, plugin)
     }
 
+    // The player or mob `id` of the level `d` as those who follow it see it.
+    fn plugin_follower(mut self, d: usize, id: i32) -> Follower? {
+        let u = self.uuid_with(d, id) else return none
+        let all = self.take_entities(d)
+        let found = self.living_in(d, all.list, (u.most, u.least))
+        self.put_entities(d, all)
+        return found
+    }
+
+    // Has the enderman `id` teleport at once, `Mob.blink`, and says whether it did.
+    fn plugin_mob_blinks(mut self, d: usize, id: i32, to: Follower?) -> bool {
+        let f = self.block_facts(d) else return false
+        self.prepare_moving(f)
+        let lf = self.living_facts.take() else return false
+        var did = false
+        if let m = self.movement.take() {
+            var all = self.take_entities(d)
+            did = all.list.mob_blinks(id, to, lf, f, m, self.levels[d], self.world.dims[d].min_y)
+            self.put_entities(d, all)
+            self.movement = some(m)
+        }
+        self.living_facts = some(lf)
+        return did
+    }
+
     // Has the mob `id` do `order` at once, `Mob.follow_now`.
     fn plugin_mob_follows(mut self, d: usize, id: i32, order: MobOrder) -> bool {
         var to: Follower? = none
-        if let MobOrder.Target(some(other)) = order {
-            if let u = self.uuid_with(d, other) {
-                let all = self.take_entities(d)
-                to = self.living_in(d, all.list, (u.most, u.least))
-                self.put_entities(d, all)
-            }
-        }
+        if let MobOrder.Target(some(other)) = order { to = self.plugin_follower(d, other) }
         let f = self.block_facts(d) else return false
         self.prepare_moving(f)
         let lf = self.living_facts.take() else return false
@@ -51088,6 +51138,10 @@ impl Network {
                         "pose_locked" => con.player.pose_held = n != 0,
                         "affects_spawning" => con.player.no_spawning = n == 0,
                         "flying_fall_damage" => con.player.flying_falls = clamp(n, -1, 1),
+                        "full_regen_every" => con.player.status.full_every = n,
+                        "regen_every" => con.player.status.fed_every = n,
+                        "starve_every" => con.player.status.starve_every = n,
+                        "hurt_yaw" => con.player.hurt_yaw = said.number_float() ?? 0.0f32,
                         "floating_ticks" => {
                             con.player.floating_ticks = n.max(0)
                             con.player.vehicle_floating_ticks = n.max(0)
@@ -52670,6 +52724,10 @@ impl Network {
                         "simulation_chunks" => some(Tag.Int(c.player.simulation_chosen)),
                         "affects_spawning" => some(Tag.Byte(if c.player.no_spawning { 0 } else { 1 })),
                         "flying_fall_damage" => some(Tag.Int(c.player.flying_falls)),
+                        "full_regen_every" => some(Tag.Int(c.player.status.full_every)),
+                        "regen_every" => some(Tag.Int(c.player.status.fed_every)),
+                        "starve_every" => some(Tag.Int(c.player.status.starve_every)),
+                        "hurt_yaw" => some(Tag.Float(c.player.hurt_yaw)),
                         "floating_ticks" => some(Tag.Int(c.player.floating_ticks.max(c.player.vehicle_floating_ticks))),
                         "riptiding" => some(Tag.Byte(if i32(c.player.entity_data.byte(LIVING_FLAGS)) & 4 != 0 { 1 } else { 0 })),
                         _ => none,
@@ -177635,6 +177693,7 @@ impl Network {
         }
         let angle = table_atan2(zd, xd) ?? 0.0
         let yaw = f32.nearest(angle * RAD_TO_DEG - f64(con.player.y_rot))
+        con.player.hurt_yaw = yaw
         let me = con.player.entity_id
         self.send(mut con, ClientboundHurtAnimation { entity_id: me, yaw: yaw }, State.Play)
     }
@@ -184770,6 +184829,9 @@ fn respawned_player(old: Player, information: ClientInformation, random: own Leg
         status.saturation = old.status.saturation
         status.exhaustion = old.status.exhaustion
         status.food_timer = old.status.food_timer
+        status.full_every = old.status.full_every
+        status.fed_every = old.status.fed_every
+        status.starve_every = old.status.starve_every
     }
     status.xp_seed = old.status.xp_seed
     if keeps and keeps_level {
