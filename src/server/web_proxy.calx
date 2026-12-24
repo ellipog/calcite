@@ -58,6 +58,8 @@ const BEHIND_NS: u64 = SECOND
 pub const BUDGET: u64 = 67108864
 pub const ADDRESS_BUDGET: u64 = 16777216
 pub const PAIR_BUDGET: u64 = 8388608
+/// How much may come before what's held is added up again, where that could be too much by then.
+pub const COUNTED: u64 = 262144
 // How much may wait for one side before the other has to, and how much once a quarter of the budget
 // is used. The other goes on when it's down to a quarter of that.
 const HIGH: u64 = 262144
@@ -227,6 +229,19 @@ impl Table {
     }
 }
 
+/// A resource pack for a client whose bytes another thread passes on, which that thread sends itself:
+/// `std.net` can't send a file through a pipe on every Windows, and it would all wait in memory there.
+pub struct Handed {
+    /// Its pipe's token.
+    pub token: List<u8>
+    /// How many bytes have come through the pipe for the client by then, the pack's head the last.
+    pub after: u64
+    /// The file, and from which byte up to which it goes.
+    pub file: String
+    pub from: u64
+    pub end: u64
+}
+
 // --- one side of a connection --------------------------------------------------------------------
 
 /// A client's connection, or a program's.
@@ -261,6 +276,11 @@ impl End {
     /// Whether it's `c`.
     pub fn is(self, c: Conn) -> bool {
         return self.conn == some(c)
+    }
+
+    /// Its connection, once the `Net` has all that was to go.
+    pub fn ready(self) -> Conn? {
+        return if self.late_at < self.late.len() { none } else { self.conn }
     }
 
     fn there(self) -> bool {
@@ -436,6 +456,11 @@ struct Pair {
     keep: bool = false
     keep_program: bool = false
     feed: Feed? = none
+    // For one from a pipe, the token it came with, the pack to be sent to it by the thread that has its
+    // client, till that's told, and whether that sends it one.
+    token: List<u8> = List<u8>()
+    hands: Handed? = none
+    handed: bool = false
     // Since when it has waited for a program that isn't there, 0 till it has found that out itself, and
     // whether it just did.
     waits_from: u64 = 0
@@ -846,8 +871,15 @@ impl Pair {
         if r.method == "GET" {
             let feed = Feed.part(p.body, from, end, now) else return self.say(net, 404, String(), String(), now)
             self.client.send(net, pack_head(p, range))
-            self.feed = some(feed)
             self.stage = Stage.Pack
+            if self.token.is_empty() {
+                self.feed = some(feed)
+            } else {
+                // It's there, and is opened again where it's sent.
+                feed.stop()
+                self.hands = some(Handed { token: self.token.copy(), after: self.client.given, file: pack.file.copy(), from: from, end: end })
+                self.handed = true
+            }
         } else {
             self.client.send(net, pack_head(p, ByteRange.All))
             self.end(net, LINGER_MS)
@@ -857,6 +889,8 @@ impl Pair {
 
     // Gives up what takes too long.
     fn time(mut self, net: Net, table: Table, now: u64) {
+        // Whoever sends a pack sees whether its client takes it. Its bytes aren't among those counted here.
+        if self.stage == Stage.Pack { return }
         if self.client.stalled(net, now) or self.program.stalled(net, now) {
             self.broken = true
             return
@@ -898,6 +932,11 @@ impl Pair {
     // Whether something waits on it, or for it, and it has to be looked at soon again.
     fn waits(self, net: Net) -> bool {
         return self.wants or self.client.socket >= 0 or self.program.socket >= 0 or self.client.waiting(net) > 0 or self.program.waiting(net) > 0
+    }
+
+    // Whether it downloads a resource pack.
+    fn downloads(self) -> bool {
+        return self.feed != none or self.handed
     }
 
     // How many bytes are held for it.
@@ -979,6 +1018,10 @@ pub struct PageServer {
     /// clients' bytes holds.
     pub budget: u64 = BUDGET
     pub elsewhere: u64 = 0
+    /// The packs to be sent by the thread that has the clients, for it to be told of.
+    pub handed: List<Handed> = List<Handed>()
+    // How many bytes have come since the last look.
+    came: u64 = 0
     /// How many bytes were held at the last look, and the most there ever were, before anyone was
     /// cut off for it.
     pub held: u64 = 0
@@ -1051,8 +1094,8 @@ impl PageServer {
         }
     }
 
-    /// The same for a connection of its own `Net`.
-    pub fn take_conn(mut self, c: Conn, peer: Address, origin: i64, bytes: own List<u8>, now: u64) {
+    /// The same for a connection of its own `Net`, a pipe that came with `token` or a client's.
+    pub fn take_conn(mut self, c: Conn, peer: Address, origin: i64, bytes: own List<u8>, now: u64, token: List<u8> = []) {
         let counted = if is_public(peer.ip) { origin } else { 0i64 }
         let extra = not self.has_room(counted, now)
         if extra and self.extras >= MOST_EXTRA {
@@ -1072,7 +1115,7 @@ impl PageServer {
         }
         if i == self.pairs.len() { self.pairs.push(none) }
         if extra { self.extras += 1 }
-        self.pairs[i] = some(Pair { client: End.of(c, now, not self.holds_back), address: text, origin: counted, extra: extra, since: now, heard: now, body: Body.new(Length.Nothing), reply: Body.new(Length.Nothing) })
+        self.pairs[i] = some(Pair { client: End.of(c, now, not self.holds_back), address: text, origin: counted, extra: extra, token: token.copy(), since: now, heard: now, body: Body.new(Length.Nothing), reply: Body.new(Length.Nothing) })
         self.count += 1
         self.name(c, i, true)
         self.touched.push(i)
@@ -1146,6 +1189,7 @@ impl PageServer {
                         after.place = self.places
                     }
                 }
+                if let h = after.hands.take() { self.handed.push(h) }
                 if let c = after.spare.take() {
                     if let r = after.route { self.spares.push(Spare { conn: c, host: r.host.copy(), port: r.port, since: now }) } else { self.net.abort(c) }
                 }
@@ -1184,7 +1228,7 @@ impl PageServer {
         var from_it: usize = 0
         for pair in self.pairs {
             if let p = pair {
-                if p.feed == none { continue }
+                if not p.downloads() { continue }
                 all += 1
                 if p.origin == origin { from_it += 1 }
             }
@@ -1358,7 +1402,10 @@ impl PageServer {
                     var bytes = List<u8>()
                     _ = self.net.read(c, mut bytes)
                     if bytes.is_empty() { return }
+                    self.came += u64(bytes.len())
                     self.turn(i, if client { What.Client(bytes) } else { What.Program(bytes) }, now)
+                    // Much can come before the next `step`.
+                    if self.came >= COUNTED and self.held + self.came + self.elsewhere > self.budget { self.keep_to_budget(now) }
                 } else if let k = self.spares.position(|s| s.conn == c) {
                     // Nobody asked it anything, so what it says would pass for the answer to the next.
                     _ = self.spares.remove(k)
@@ -1413,7 +1460,7 @@ impl PageServer {
         }
         let (_, peer, origin, _) = self.expected.remove(k)
         let (_, said, _) = self.pipes.remove(at)
-        self.take_conn(c, peer, origin, said[TOKEN..].copy(), now)
+        self.take_conn(c, peer, origin, said[TOKEN..].copy(), now, token)
     }
 
     /// Sends what's to go, has the quicker side of each connection wait for the slower, and gives up
@@ -1574,8 +1621,8 @@ impl PageServer {
         for i in 0..self.pairs.len() {
             let p = self.pairs[i] else continue
             // A pack's bytes are in its file.
-            if p.feed != none {
-                busy = true
+            if p.downloads() {
+                if p.feed != none { busy = true }
                 continue
             }
             let n = p.holds(net)
@@ -1601,6 +1648,7 @@ impl PageServer {
             if origin != 0 { by_address.insert(origin, its - n) }
         }
         self.held = all
+        self.came = 0
         if behind.len() > self.most_behind {
             behind.sort()
             for (_, i) in behind[..behind.len() - self.most_behind] { self.cut(i) }

@@ -51,8 +51,11 @@ const SECOND: u64 = 1000000000
 
 enum Way { Listener, Port, Pipes, Gate, GatePipes }
 
-// How long anything may take that has to happen, in seconds: only a test that fails waits for it.
-const LONG: f64 = 60.0
+// How long anything may take that has to happen, in seconds: only a test that fails waits for it. The
+// pages give up themselves what stands still for 60, which would hide that it did.
+const LONG: f64 = 50.0
+// How much more than the budget may be held for a moment: what comes in one read, and `COUNTED` bytes.
+const SLACK: u64 = 4194304
 // How often each `Net` is polled in a step at most, till nothing more has come.
 const POLLS: i32 = 1000
 
@@ -99,6 +102,8 @@ struct Rig {
     // Browsers that take nothing till they're `awake`: a `Net` that's polled takes in all that comes.
     still: Net
     awake: bool = false
+    // Whether they take only what one read gives them in a step.
+    sips: bool = false
     // The program's connections it sends more on as they take it, and how much more on each.
     floods: List<(usize, usize)> = List<(usize, usize)>()
     // What the gate had to say.
@@ -268,7 +273,7 @@ impl Rig {
             }
         }
         if self.awake {
-            for _ in 0..POLLS {
+            for _ in 0..if self.sips { 1 } else { POLLS } {
                 self.still.poll(0, mut events)
                 if events.is_empty() { break }
                 for e in events {
@@ -435,9 +440,17 @@ impl Rig {
     fn closes(mut self, client: usize) {
         let began = unsafe { Instant.now() }
         while not self.clients[client].closed {
-            assert(unsafe { Instant.now() }.secs_since(began) < LONG, "{name(self.way)}: client {client} is still open, with [{shown(self.clients[client].got)}]")
+            assert(unsafe { Instant.now() }.secs_since(began) < LONG, "{name(self.way)}: client {client} is still open, with {self.has(client)}")
             self.step()
         }
+    }
+
+    // What a client has got, the text or the head of it, and what the main thread does for it.
+    fn has(self, client: usize) -> String {
+        let got = self.clients[client].got.copy()
+        let end = if let at = find(got, "\r\n\r\n".to_bytes()) { at + 4 } else { got.len() }
+        let state = if let g = self.gate { g.page_state() } else { self.server.page_state() }
+        return "{got.len()} bytes, [{shown(got[..end].copy())}] and {got.len() - end} after it; {state}"
     }
 
     fn program_closes(mut self, at: usize) {
@@ -1093,9 +1106,17 @@ fn packs_come_first(way: Way) {
         let got = rig.clients[at].got.copy()
         let end = find(got, "\r\n\r\n".to_bytes())! + 4
         if not (rig.gate != none and at == alone) {
-            assert(got[end..] == bytes, "{name(way)}: {got.len()} bytes")
+            assert(got[end..] == bytes, "{name(way)}, {if at == alone { "alone" } else { "after a page" }}: {rig.has(at)}")
         }
     }
+    // A request whose first line comes in two parts could be for a page or a pack till then.
+    let split = rig.ask("GET /{sha[..20]}")
+    rig.settle()
+    rig.send(split, "{sha[20..]}.zip HTTP/1.1\r\nHost: a\r\n\r\n")
+    rig.closes(split)
+    let halves = rig.clients[split].got.copy()
+    let body = find(halves, "\r\n\r\n".to_bytes())! + 4
+    assert(halves[body..] == bytes, "{name(way)}, in two parts: {rig.has(split)}")
     // One that isn't there is the page's to answer.
     let other = rig.ask("GET /{"0".repeat(40)}.zip HTTP/1.1\r\nHost: a\r\n\r\n")
     rig.heard(2, "\r\n\r\n")
@@ -1115,6 +1136,52 @@ fn packs_come_first(way: Way) {
     let head = shown(part[..from].copy())
     assert(head.starts_with("HTTP/1.1 206 ") and head.contains("Content-Range: bytes 299978-299999/300000\r\n") and head.contains("Content-Length: 22\r\n"), "{name(way)}: {head}")
     assert(part[from..] == bytes[299978..], "{name(way)}: {part.len() - from} bytes")
+    rig.end()
+}
+
+// A pack is more than may wait for one client, and takes a slow one minutes, which it gets on a page's
+// connection too.
+fn a_big_pack_reaches_a_slow_reader(way: Way) {
+    var rig = Rig.new(way)
+    let size: usize = 30000000
+    var bytes = List<u8>()
+    for i in 0..size { bytes.push(u8.wrap(i * 7 + i / 251)) }
+    let sha = rig.publish("big", bytes)
+    rig.settle()
+    let at = rig.ask_and_sleep(String(GET))
+    rig.reply(0, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+    rig.awake = true
+    rig.until(at, "ok")
+    rig.awake = false
+    rig.clients[at].got.clear()
+    rig.still.write(rig.clients[at].conn, "GET /{sha}.zip HTTP/1.1\r\nHost: a\r\n\r\n".to_bytes())
+    rig.still.flush()
+    rig.settle()
+    let began = unsafe { Instant.now() }
+    rig.sips = true
+    for _ in 0..4 {
+        // The pages alone go by the test's clock.
+        rig.now += 25 * SECOND
+        let had = rig.clients[at].got.len()
+        rig.awake = true
+        while rig.clients[at].got.len() < had + 1000000 {
+            assert(unsafe { Instant.now() }.secs_since(began) < LONG and not rig.clients[at].closed, "{name(way)}: {rig.has(at)}")
+            rig.step()
+        }
+        rig.awake = false
+        rig.settle()
+    }
+    rig.sips = false
+    rig.awake = true
+    while not rig.clients[at].closed {
+        assert(unsafe { Instant.now() }.secs_since(began) < 2.0 * LONG, "{name(way)}: {rig.has(at)}")
+        rig.step()
+    }
+    let got = rig.clients[at].got.copy()
+    let end = find(got, "\r\n\r\n".to_bytes())! + 4
+    assert(got[end..] == bytes, "{name(way)}: {rig.has(at)}")
+    let held = rig.server.page_relays_after(0)
+    assert(held < 1048576, "{name(way)}: the main thread held {held} bytes of a pack")
     rig.end()
 }
 
@@ -1679,7 +1746,7 @@ fn many_who_never_read_hold_no_more_than_the_budget(waits: bool, many: usize, bu
     rig.floods.clear()
     var kept: usize = 0
     if let p = rig.pages { kept = p.len() }
-    assert(after <= budget, "{after} bytes were held after cutting off, of {budget}")
+    assert(after <= budget and rig.most <= budget + SLACK, "{after} bytes were held after cutting off, and {rig.most} before, of {budget}")
     if tried == budget { assert(kept < many, "{kept} are left, though there was too much") }
     // Someone else's page still comes at once.
     let began = unsafe { Instant.now() }
@@ -1710,13 +1777,14 @@ fn pipes_hold_no_more_than_their_budget() {
         rig.floods.push((i, 1000 * 65536))
     }
     let began = unsafe { Instant.now() }
-    // Thirty who hold what they can don't fit.
-    while rig.server.page_relays() > many / 2 {
-        assert(unsafe { Instant.now() }.secs_since(began) < LONG, "{rig.server.page_relays()} are left, with {rig.server.page_relays_after(0)} bytes at most")
+    // Thirty who hold what they can don't fit. One that the pages cut off is still offered what the main
+    // thread has for it, for a minute.
+    while rig.server.pages_serving() > many / 2 {
+        assert(unsafe { Instant.now() }.secs_since(began) < LONG, "too many are served: {rig.server.page_state()}, with {rig.server.page_relays_after(0)} bytes at most")
         rig.step()
     }
-    let kept = rig.server.page_relays()
-    assert(rig.server.page_relays_after(0) < budget * 2, "{rig.server.page_relays_after(0)} bytes")
+    let kept = rig.server.pages_serving()
+    assert(rig.server.page_relays_after(0) <= budget + SLACK, "{rig.server.page_relays_after(0)} bytes were held, of {budget}")
     let at = rig.ask(String(GET))
     rig.heard(many + 1, "\r\n\r\n")
     rig.reply(many, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
@@ -1843,6 +1911,7 @@ pub fn main() {
         fifty_at_once_all_get_their_page(way)
         either_side_may_go_whenever_it_likes(way)
         packs_come_first(way)
+        a_big_pack_reaches_a_slow_reader(way)
         players_come_as_before(way)
         a_route_ends_what_was_under_it(way)
         a_bug_ends_no_more_than_it_must(way)
