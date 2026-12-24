@@ -3511,7 +3511,7 @@ A block is about to fall: sand, gravel, an anvil, scaffolding, a stalactite and 
 
 ## player_respawned
 
-A player has respawned and is where they go.
+A player has respawned and is where they go. In a hardcore world they're put in spectator mode just after it.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -3637,6 +3637,44 @@ A player no longer has an effect. With their death it comes as they're taken out
 | `flags` | `i32` | no | 1 for ambient, 2 for particles, 4 for the icon, added up. |
 | `cause` | `str` | no | Why it's gone: `expired`, `death`, `totem`, `consume`, `command`, `plugin` or `other`. |
 | `all` | `bool` | no | Whether all their effects went at once, as with milk. |
+
+## player_effect_give
+
+The server is about to give a player an effect: from a command, a beacon, a conduit, a totem or a mob. Cancelling it leaves their effects as they are. Potions, food, clouds and tipped arrows have `effect_apply` instead, and what a plugin gives has neither.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 261 | 1.26 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | no | The effect. |
+| `duration` | `i32` | no | Its ticks, -1 for ever. |
+| `amplifier` | `i32` | no | Its amplifier, 0 for the first level. |
+| `flags` | `i32` | no | 1 for ambient, 2 for particles, 4 for the icon, added up. |
+| `cause` | `str` | no | What gives it: `command`, `beacon`, `conduit`, `totem`, `attack`, `arrow` (a spectral one), `axolotl`, `dolphin`, `illusioner`, `nautilus`, `turtle_helmet`, `warden`, `wither_rose` or `other`. |
+| `replaces` | `bool` | no | Whether it changes what they have. False where the effect they have of this type is stronger or lasts longer. |
+| `source` | [`handle:entity`](README.md#handles) | no | The entity it comes from, where there is one. Optional. |
+| `current_duration` | `i32` | no | The ticks left of the effect they have of this type. Optional. |
+| `current_amplifier` | `i32` | no | The amplifier of the effect they have of this type. Optional. |
+| `current_flags` | `i32` | no | The flags of the effect they have of this type. Optional. |
+
+## player_effect_expire
+
+A player's effect has run out and is about to go. Cancelled, it stays with no ticks left and does nothing, and the event comes again on the next tick, until it may go. An effect that hides a longer one of its type gives way to it without this event.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 262 | 1.26 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | no | The effect. |
+| `duration` | `i32` | no | The ticks it has left: 0, or more where it ends early, as absorption does once it's used up. |
+| `amplifier` | `i32` | no | Its amplifier, 0 for the first level. |
+| `flags` | `i32` | no | 1 for ambient, 2 for particles, 4 for the icon, added up. |
 
 ## block_shear
 

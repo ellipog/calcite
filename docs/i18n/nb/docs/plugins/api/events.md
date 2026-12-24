@@ -3511,7 +3511,7 @@ En blokk skal til å falle: sand, grus, en ambolt, stillas, en stalaktitt og lig
 
 ## player_respawned
 
-En spiller har respawnet og er der spilleren skal være.
+En spiller har respawnet og er der spilleren skal være. I en hardcore-verden settes spilleren i tilskuermodus rett etter.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -3637,6 +3637,44 @@ En spiller har ikke lenger en effekt. Ved død kommer den når spilleren tas ut 
 | `flags` | `i32` | nei | 1 for omgivelseseffekt, 2 for partikler og 4 for ikonet, lagt sammen. |
 | `cause` | `str` | nei | Hvorfor den er borte: `expired`, `death`, `totem`, `consume`, `command`, `plugin` eller `other`. |
 | `all` | `bool` | nei | Om alle effektene forsvant på én gang, som med melk. |
+
+## player_effect_give
+
+Serveren er i ferd med å gi en spiller en effekt: fra en kommando, et beacon, en conduit, en totem eller et vesen. Avbrytes den, blir effektene som de er. Potions, mat, skyer og piler med potion har `effect_apply` i stedet, og det en plugin gir har ingen av dem.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 261 | 1.26 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nei | Effekten. |
+| `duration` | `i32` | nei | Antall tick, -1 for ubegrenset. |
+| `amplifier` | `i32` | nei | Forsterkningen, 0 for første nivå. |
+| `flags` | `i32` | nei | 1 for omgivelseseffekt, 2 for partikler og 4 for ikonet, lagt sammen. |
+| `cause` | `str` | nei | Hva som gir den: `command`, `beacon`, `conduit`, `totem`, `attack`, `arrow` (en spektralpil), `axolotl`, `dolphin`, `illusioner`, `nautilus`, `turtle_helmet`, `warden`, `wither_rose` eller `other`. |
+| `replaces` | `bool` | nei | Om den endrer det spilleren har. Usann når effekten spilleren har av denne typen er sterkere eller varer lenger. |
+| `source` | [`handle:entity`](README.md#handles) | nei | Entiteten den kommer fra, hvis det finnes en. Valgfritt. |
+| `current_duration` | `i32` | nei | Gjenværende tick av effekten spilleren har av denne typen. Valgfritt. |
+| `current_amplifier` | `i32` | nei | Forsterkningen til effekten spilleren har av denne typen. Valgfritt. |
+| `current_flags` | `i32` | nei | Flaggene til effekten spilleren har av denne typen. Valgfritt. |
+
+## player_effect_expire
+
+En spillers effekt har løpt ut og er i ferd med å forsvinne. Avbrytes den, blir effekten værende uten tick igjen og gjør ingenting, og hendelsen kommer igjen på neste tick til den får forsvinne. En effekt som skjuler en lengre av samme type, viker for den uten denne hendelsen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 262 | 1.26 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nei | Effekten. |
+| `duration` | `i32` | nei | Antall tick igjen: 0, eller flere når den slutter tidlig, slik absorpsjon gjør når den er brukt opp. |
+| `amplifier` | `i32` | nei | Forsterkningen, 0 for første nivå. |
+| `flags` | `i32` | nei | 1 for omgivelseseffekt, 2 for partikler og 4 for ikonet, lagt sammen. |
 
 ## block_shear
 

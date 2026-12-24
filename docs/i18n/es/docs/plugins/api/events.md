@@ -3511,7 +3511,7 @@ Un bloque está a punto de caer: arena, grava, un yunque, un andamio, una estala
 
 ## player_respawned
 
-Un jugador ha reaparecido y está donde le corresponde.
+Un jugador ha reaparecido y está donde le corresponde. En un mundo extremo pasa al modo espectador justo después.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -3637,6 +3637,44 @@ Un jugador ya no tiene un efecto. Con su muerte llega cuando se le saca del mund
 | `flags` | `i32` | no | 1 para ambiente, 2 para partículas y 4 para el icono, sumados. |
 | `cause` | `str` | no | Por qué se fue: `expired`, `death`, `totem`, `consume`, `command`, `plugin` u `other`. |
 | `all` | `bool` | no | Si se fueron todos sus efectos a la vez, como con la leche. |
+
+## player_effect_give
+
+El servidor está a punto de dar un efecto a un jugador: por un comando, un faro, un canalizador, un tótem o una criatura. Si se cancela, sus efectos quedan como están. Las pociones, la comida, las nubes y las flechas con poción tienen `effect_apply` en su lugar, y lo que da un plugin no tiene ninguno.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 261 | 1.26 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | no | El efecto. |
+| `duration` | `i32` | no | Sus ticks, -1 si es infinito. |
+| `amplifier` | `i32` | no | Su amplificador, 0 para el primer nivel. |
+| `flags` | `i32` | no | 1 para ambiental, 2 para partículas y 4 para el icono, sumados. |
+| `cause` | `str` | no | Qué lo da: `command`, `beacon`, `conduit`, `totem`, `attack`, `arrow` (una espectral), `axolotl`, `dolphin`, `illusioner`, `nautilus`, `turtle_helmet`, `warden`, `wither_rose` u `other`. |
+| `replaces` | `bool` | no | Si cambia lo que tiene. Falso cuando el efecto que tiene de este tipo es más fuerte o dura más. |
+| `source` | [`handle:entity`](README.md#handles) | no | La entidad de la que viene, si hay una. Opcional. |
+| `current_duration` | `i32` | no | Los ticks que quedan del efecto que tiene de este tipo. Opcional. |
+| `current_amplifier` | `i32` | no | El amplificador del efecto que tiene de este tipo. Opcional. |
+| `current_flags` | `i32` | no | Las opciones del efecto que tiene de este tipo. Opcional. |
+
+## player_effect_expire
+
+Un efecto de un jugador se ha agotado y está a punto de irse. Si se cancela, se queda sin ticks y no hace nada, y el evento vuelve en el siguiente tick hasta que pueda irse. Un efecto que oculta otro más largo de su tipo le cede el sitio sin este evento.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 262 | 1.26 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | no | El efecto. |
+| `duration` | `i32` | no | Los ticks que le quedan: 0, o más si termina antes, como la absorción cuando se gasta. |
+| `amplifier` | `i32` | no | Su amplificador, 0 para el primer nivel. |
+| `flags` | `i32` | no | 1 para ambiental, 2 para partículas y 4 para el icono, sumados. |
 
 ## block_shear
 

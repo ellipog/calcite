@@ -288,6 +288,63 @@ pub fn tell_effect(vm: mut Vm, entity: Ref, had: Effect?, gets: Effect?, cause: 
     return (is_off, vm.peek_i(event, 2) != 0)
 }
 
+// The effect that's about to be given, and the one there is of its type, out of the fields of `e`.
+fn effects_of(vm: Vm, e: Happening) -> (Effect, Effect?) {
+    let key = vm.host.entry_name(u64.wrap(e.long("effect") ?? 0))
+    let flags = e.int("flags") ?? 0
+    var had: Effect? = none
+    if let left = e.int("current_duration") {
+        let seen = e.int("current_flags") ?? 0
+        had = some(Effect { key: key.copy(), duration: left, amplifier: e.int("current_amplifier") ?? 0, ambient: seen & 1 != 0, particles: seen & 2 != 0, icon: seen & 4 != 0 })
+    }
+    return (Effect { key: key, duration: e.int("duration") ?? 0, amplifier: e.int("amplifier") ?? 0, ambient: flags & 1 != 0, particles: flags & 2 != 0, icon: flags & 4 != 0 }, had)
+}
+
+//@on player_effect_give org/bukkit/event/entity/EntityPotionEffectEvent
+pub fn effect_given(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let player = player_in(mut vm, e, "player")
+    if player == NULL {
+        return
+    }
+    let (gets, had) = effects_of(vm, e)
+    let cause = match e.text("cause") ?? "" {
+        "command" => "COMMAND",
+        "beacon" => "BEACON",
+        "conduit" => "CONDUIT",
+        "totem" => "TOTEM",
+        "attack" => "ATTACK",
+        "arrow" => "ARROW",
+        "axolotl" => "AXOLOTL",
+        "dolphin" => "DOLPHIN",
+        "illusioner" => "ILLUSION",
+        "nautilus" => "NAUTILUS",
+        "turtle_helmet" => "TURTLE_HELMET",
+        "warden" => "WARDEN",
+        "wither_rose" => "WITHER_ROSE",
+        _ => "UNKNOWN",
+    }
+    let source = entity_in(mut vm, e, "source")
+    // One that isn't there yet overrides nothing. One that would and no longer may leaves the old one.
+    let is_over = had != none and e.flag("replaces")
+    let (is_off, stays_over) = tell_effect(mut vm, player, had, some(gets), cause, source, is_over)
+    if is_off or (is_over and not stays_over) {
+        reply.cancel()
+    }
+}
+
+// The server asks as an effect runs out, and again on each tick for as long as a plugin keeps it.
+//@on player_effect_expire org/bukkit/event/entity/EntityPotionEffectEvent
+pub fn effect_expired(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let player = player_in(mut vm, e, "player")
+    if player == NULL {
+        return
+    }
+    let (had, _) = effects_of(vm, e)
+    if tell_effect(mut vm, player, some(had), none, "EXPIRATION", NULL, true).0 {
+        reply.cancel()
+    }
+}
+
 //@on effect_apply org/bukkit/event/entity/EntityPotionEffectEvent
 pub fn affected(vm: mut Vm, e: Happening, reply: mut Reply) {
     // One that works at once isn't added, so Bukkit's event isn't about it.
@@ -298,14 +355,7 @@ pub fn affected(vm: mut Vm, e: Happening, reply: mut Reply) {
     if entity == NULL {
         return
     }
-    let key = vm.host.entry_name(u64.wrap(e.long("effect") ?? 0))
-    let flags = e.int("flags") ?? 0
-    let gets = Effect { key: key.copy(), duration: e.int("duration") ?? 0, amplifier: e.int("amplifier") ?? 0, ambient: flags & 1 != 0, particles: flags & 2 != 0, icon: flags & 4 != 0 }
-    var had: Effect? = none
-    if let left = e.int("current_duration") {
-        let seen = e.int("current_flags") ?? 0
-        had = some(Effect { key: key, duration: left, amplifier: e.int("current_amplifier") ?? 0, ambient: seen & 1 != 0, particles: seen & 2 != 0, icon: seen & 4 != 0 })
-    }
+    let (gets, had) = effects_of(vm, e)
     let cause = match e.text("cause") ?? "" {
         "drink" => "POTION_DRINK",
         "consume" => "FOOD",
@@ -314,7 +364,7 @@ pub fn affected(vm: mut Vm, e: Happening, reply: mut Reply) {
         "arrow" => "ARROW",
         _ => "UNKNOWN",
     }
-    let stronger = if let old = had { gets.amplifier > old.amplifier or (gets.amplifier == old.amplifier and (gets.duration == -1 or (old.duration != -1 and gets.duration > old.duration))) } else { true }
+    let stronger = if let old = had { gets.amplifier > old.amplifier or (gets.amplifier == old.amplifier and (gets.duration == -1 or (old.duration != -1 and gets.duration > old.duration))) } else { false }
     var source = NULL
     if let text = e.text("source_uuid") {
         let given = vm.new_text(text)
@@ -324,12 +374,14 @@ pub fn affected(vm: mut Vm, e: Happening, reply: mut Reply) {
             }
         }
     }
-    if tell_effect(mut vm, entity, had, some(gets), cause, source, stronger).0 {
+    let (is_off, stays_over) = tell_effect(mut vm, entity, had, some(gets), cause, source, stronger)
+    if is_off or (stronger and not stays_over) {
         reply.cancel()
     }
 }
 
-// An effect that's gone. The server took it already, so where a plugin wants it kept, it's given back.
+// An effect that's gone, but for one that ran out, which `effect_expired` has. The server took it already, so
+// where a plugin wants it kept, it's given back.
 //@on player_effect_end org/bukkit/event/entity/EntityPotionEffectEvent
 pub fn effect_ended(vm: mut Vm, e: Happening) {
     let player = player_in(mut vm, e, "player")
@@ -341,7 +393,7 @@ pub fn effect_ended(vm: mut Vm, e: Happening) {
     let had = Effect { key: key, duration: e.int("duration") ?? 0, amplifier: e.int("amplifier") ?? 0, ambient: flags & 1 != 0, particles: flags & 2 != 0, icon: flags & 4 != 0 }
     let is_all = e.flag("all")
     let cause = match e.text("cause") ?? "" {
-        "expired" => "EXPIRATION",
+        "expired" => return,
         "death" => "DEATH",
         "totem" => "TOTEM",
         "consume" => if is_all { "MILK" } else { "FOOD" },
