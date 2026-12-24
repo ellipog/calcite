@@ -651,6 +651,17 @@ O controle de volume com que o cliente toca um som.
 | `voice` | 9 | Voz e fala. |
 | `ui` | 10 | A interface. |
 
+### AsyncWaitEnd
+
+O que encerrou um `async_wait`.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `result` | 0 | Uma das operações do plugin tem um resultado, ou um socket uma mensagem. |
+| `time_up` | 1 | Nada chegou no tempo pedido. |
+| `limit` | 2 | Nada chegou no tempo que o servidor tem para isso. |
+| `nothing` | 3 | O plugin não tem nenhuma operação em andamento, então nada pode chegar. |
+
 ## Layouts {#layouts}
 
 Layouts são registros fixos little-endian, iguais em C, Calx e WASM. Deslocamentos e tamanhos são em bytes.
@@ -1153,3 +1164,13 @@ O que `data_folder_stat` encontrou. 24 bytes, com alinhamento de 8.
 | `modified` | `i64` | 8 | Quando foi alterado pela última vez, em milissegundos desde 1970. |
 | `kind` | `u32` | 16 | Um `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Zero. |
+
+### AsyncWait
+
+No que deu o `async_wait`. 16 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `op` | `u64` | 0 | A operação, para `async_result`, ou 0 se nada chegou. |
+| `waited_ms` | `u32` | 8 | Por quanto tempo o servidor foi segurado, em milissegundos, como consta no log de entrada. `server_now_millis` continua sendo o que era. |
+| `end` | `u32` | 12 | Um `AsyncWaitEnd`. |

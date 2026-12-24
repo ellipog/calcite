@@ -66,6 +66,8 @@ Kode skrevet for Paper holder serveren igjen mens den jobber, og ingenting stopp
 
 Når en slik plugin holder serveren igjen i 50 ms eller mer i én tick, sier loggen hvor lenge og i hvilken håndterer, høyst én gang per 10 sekunder. Et kall som aldri blir ferdig, stoppes etter de 5 sekundene, lenge før `crash-hang-seconds` starter serveren på nytt. Når disse pluginene har holdt en tick igjen i ett sekund til sammen, hoppes de senere kallene deres i den ticken over, som når et budsjett er brukt opp.
 
+En slik plugin kan også vente på nettet, en database eller en annen server midt i et kall, med [`async_wait`](async-io.md#the-calls), slik hovedtråden til Paper gjør. Hele serveren står stille imens. Den tiden går ikke av pluginens budsjett. I en tick kan hver plugin vente like lenge som kallene dens kan ta, 5 sekunder, og alle plugins til sammen 15 sekunder med filene og chunkene de venter på, mindre når `crash-hang-seconds` eller `max-tick-time` er under 25 sekunder. Mens serveren starter, før den første ticken, har hver av dem ett minutt.
+
 Med `require-trusted-plugins=true` må du gi `hold_tick`, eller pluginen må være klarert. Uten den lastes pluginen likevel inn, med de vanlige 10 ms, og konsollen advarer om at den kan slutte å virke.
 
 ### Hva budsjettet måler {#what-a-budget-measures}

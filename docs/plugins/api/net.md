@@ -78,7 +78,7 @@ Returns 0 on success.
 
 ## packet_send
 
-Sends a packet the plugin built to a connection.
+Sends a packet the plugin built to a connection. In the server scope it goes out in order with the messages, titles and menus of the same call, and from a region or the global instance as the next tick starts.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -249,7 +249,7 @@ Returns 0 on success.
 
 ## packet_intercept_for
 
-Turns one of the plugin's clientbound interceptions on or off for one connection, or for every connection, those that connect later too, which also clears what was set for single connections. A clientbound interception starts on for every connection. Called while loading, only for every connection, it sets how the interception starts. In a net call it applies to the packets sent after the call returns, and elsewhere from the start of the next tick. Returns `bad_handle` for a subscription that isn't one of the plugin's clientbound interceptions or a key that isn't a connection handle, and `stale_handle` for a connection that has gone.
+Turns one of the plugin's clientbound interceptions on or off for one connection, or for every connection, those that connect later too, which also clears what was set for single connections. A clientbound interception starts on for every connection. Called while loading, only for every connection, it sets how the interception starts. In a net call it applies to the packets sent after the call returns, in the server scope to what's sent after it in the call's order, and elsewhere from the start of the next tick. Returns `bad_handle` for a subscription that isn't one of the plugin's clientbound interceptions or a key that isn't a connection handle, and `stale_handle` for a connection that has gone.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

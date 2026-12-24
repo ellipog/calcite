@@ -78,7 +78,7 @@ Returnerer 0 når kallet lykkes.
 
 ## packet_send
 
-Sender en pakke pluginen har laget, over en tilkobling.
+Sender en pakke pluginen har laget, over en tilkobling. I servervirkeområdet går den ut i rekkefølge med meldingene, titlene og menyene fra samme kall, og fra en region eller den globale instansen når neste tick starter.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -249,7 +249,7 @@ Returnerer 0 når kallet lykkes.
 
 ## packet_intercept_for
 
-Slår av eller på én av pluginens avlyttinger av pakker til klienten. Endringen kan gjelde én tilkobling eller alle, også fremtidige. Velger du alle, nullstilles innstillingene per tilkobling. Avlytting er i utgangspunktet på for alle. Under innlasting kan du bare angi startinnstillingen for alle tilkoblinger samlet. I et net-kall gjelder endringen for pakker sendt etter at kallet returnerer, ellers fra starten av neste tick. Gir `bad_handle` hvis abonnementet ikke gjelder pluginens egen avlytting av pakker til klienten eller nøkkelen ikke er et tilkoblingshandle, og `stale_handle` hvis tilkoblingen er borte.
+Slår av eller på én av pluginens avlyttinger av pakker til klienten. Endringen kan gjelde én tilkobling eller alle, også fremtidige. Velger du alle, nullstilles innstillingene per tilkobling. Avlytting er i utgangspunktet på for alle. Under innlasting kan du bare angi startinnstillingen for alle tilkoblinger samlet. I et net-kall gjelder endringen for pakker sendt etter at kallet returnerer, i servervirkeområdet for det som sendes etter den i kallets rekkefølge, ellers fra starten av neste tick. Gir `bad_handle` hvis abonnementet ikke gjelder pluginens egen avlytting av pakker til klienten eller nøkkelen ikke er et tilkoblingshandle, og `stale_handle` hvis tilkoblingen er borte.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

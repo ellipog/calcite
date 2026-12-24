@@ -355,6 +355,24 @@ fn list(ctx: RegionCtx) ! AbiError {
 
 Kall for blokkentitetsdata og chunkdata krever et vanlig regionkall og en helt innlastet chunk i regionen. Skriving trer først i kraft etter et vellykket kall. Lesing viser bekreftede data. Du kan beholde et handle fra `chunk_at` mellom kall. Et handle fra en chunkhendelse er bare gyldig under callbacken. Hver lesing kontrollerer at chunken fortsatt er helt innlastet i regionen som gjør kallet. Les ukomprimerte Anvil-NBT-data med `scratch_read` og frigjør dem med `scratch_free`.
 
+## Mer om blokker, chunker og verdener {#more-about-blocks-chunks-and-worlds}
+
+Siden API 1.21. Referansen til hvert kall sier hva det tar, hva det gir og hva det feiler med.
+
+| Kall | Virkning |
+| --- | --- |
+| [`block_table()`](api/id.md#block_table) | Alle blokker med tilstandene og egenskapene deres, til å lese én gang: med dem kan en utvidelse regne med tilstandsnumre selv. |
+| [`block_facts()`](api/id.md#block_facts) | Hvordan hver blokktilstand er, uansett hvor den står, til å lese én gang. |
+| [`block_look(world, pos, state)`](api/block.md#block_look) | Biomet, lyset, redstone-signalene og klimaet til en blokk, og om en tilstand kunne stått der. |
+| [`block_outline(state, x, z)`](api/block.md#block_outline) | Omrisset av en blokktilstand, slik en spiller som ser på den, ser det. |
+| [`block_drops(world, pos, state, how)`](api/block.md#block_drops) | Hva en blokk ville sluppet hvis den ble knust, uten å knuse den. |
+| [`block_act(world, pos, act)`](api/block.md#block_act) | Gjør noe med en blokk slik spillet gjør det, når steget som gjorde kallet er ferdig, i tur og orden med blokkene kallet setter. |
+| [`feature_look(world, pos, feature)`](api/world.md#feature_look) | Hva en feature, som et tre, ville satt på et sted, uten å sette det. |
+| [`chunk_look(world, chunk_x, chunk_z, part)`](api/world.md#chunk_look) | Leser én del av hvordan en chunk er akkurat nå, uten å laste den inn. |
+| [`chunk_layer(world, chunk_x, chunk_z, layer)`](api/world.md#chunk_layer) | Blokkene, biomene eller lyset i en hel innlastet chunk i ett kall. |
+| [`world_look(world, part)`](api/world.md#world_look) | Leser én del av en innlastet verden, der det dette kallet og kallene før det har gjort med den er regnet med. |
+| [`world_change(world, act)`](api/world.md#world_change) | Endrer noe ved en innlastet verden ved tick-barrieren etter et vellykket kall. |
+
 ## Speilvend og roter et utvalg {#mirror-and-rotate-a-selection}
 
 `blocks_transform(box, states, mirror, rotation)` tar bytene `blocks_read` ga for en boks, speilvender dem og roterer dem deretter. Du får tilbake byte du kan sende til `blocks_write`. Trapper, dører og lignende roteres med boksen, som i strukturer i vanilla. Kallet endrer ingen blokker. Blokkentiteter og entiteter er ikke med i bytene, så en kiste blir tom.

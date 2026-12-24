@@ -8,8 +8,8 @@ import { posix } from 'node:path';
 import { CodeBlock } from '@/components/ui/overlay';
 import { Table } from '@/components/ui/feedback';
 import { cn } from '@/lib/cn';
-import { inline, parse, plain, type Block, type Inline } from '@/lib/markdown';
-import { decisions } from '@/lib/repo';
+import { inline, parse, picture, plain, type Block, type Inline } from '@/lib/markdown';
+import { decisions, pictureAt } from '@/lib/repo';
 import { SITE } from '@/lib/site';
 
 export interface MarkdownProps {
@@ -29,15 +29,20 @@ export interface MarkdownProps {
 const TRANSLATION = /^docs\/i18n\/[^/]+\//;
 
 /**
- * Where a link in the file at `from` goes: a page of the site, or the file on GitHub. In a
- * translation under docs/i18n/<locale>/, a link reaches the same file whether it's written from
- * the translation's own place, as GitHub reads it, or from the English file's.
+ * The file in the repo that `p` in the file at `from` is. In a translation under
+ * docs/i18n/<locale>/, it's the same file whether it's written from the translation's own place, as
+ * GitHub reads it, or from the English file's.
  */
+function targetOf(p: string, from: string) {
+	const joined = posix.normalize(posix.join(posix.dirname(from), p)).replace(/\/$/, '');
+	return TRANSLATION.test(from) ? joined.replace(TRANSLATION, '') : joined;
+}
+
+/** Where a link in the file at `from` goes: a page of the site, or the file on GitHub. */
 export function resolve(href: string, from: string, routes: Record<string, string> = {}) {
 	if (/^[a-z]+:/i.test(href) || href.startsWith('#') || href.startsWith('/')) return href;
 	const [p, hash] = href.split('#');
-	const joined = posix.normalize(posix.join(posix.dirname(from), p)).replace(/\/$/, '');
-	const target = TRANSLATION.test(from) ? joined.replace(TRANSLATION, '') : joined;
+	const target = targetOf(p, from);
 	const site = routes[target];
 	if (site !== undefined) return site + (hash ? `#${hash}` : '');
 	const dir = !posix.extname(target);
@@ -135,12 +140,19 @@ function Blocks({ blocks, ctx, tight }: { blocks: Block[]; ctx: Ctx; tight?: boo
 					</Tag>
 				);
 			}
-			case 'p':
+			case 'p': {
+				const drawn = picture(b.c);
+				if (drawn) {
+					const { src, width, height } = pictureAt(targetOf(drawn.src, ctx.path));
+					// eslint-disable-next-line @next/next/no-img-element -- a small PNG, whose pixels are blocks
+					return <img key={k} src={src} width={width} height={height} alt={drawn.alt} loading="lazy" className="mb-6 h-auto max-w-full border border-ink" />;
+				}
 				return (
 					<p key={k} className={cn('max-w-[68ch] text-[17px] leading-[1.65]', tight ? 'mb-2 last:mb-0' : 'mb-5')}>
 						<Runs c={b.c} ctx={ctx} />
 					</p>
 				);
+			}
 			case 'list': {
 				const L = b.ordered ? 'ol' : 'ul';
 				return (

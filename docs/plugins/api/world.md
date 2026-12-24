@@ -723,7 +723,7 @@ Returns 0 on success.
 
 ## feature_look
 
-What a feature, as a tree, would set at a place, without setting it. It comes out another way each time. Chunks around it that aren't loaded count as air. Returns what `block_get` does where it can't read the block, `not_found` for a feature there isn't, and `budget_exceeded` for one with more blocks than fit.
+What a feature, as a tree, would set at a place, without setting it. It comes out another way each time. Chunks around it that aren't loaded count as air. Returns what `block_get` does where it can't read the block, `not_found` for a feature there isn't, and `budget_exceeded` for one with more blocks than fit. Only WebAssembly plugins can ask: a native plugin gets `unsupported`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -743,7 +743,7 @@ Result: `bytes`. An NBT compound: `placed`, 1 if it would be placed there, and `
 
 ## chunk_look
 
-Reads one part of what a chunk is like as it stands, without loading it. `state` has `loaded`, `generated`, `forced`, `inhabited`, the ticks players have been near it, `ticking`, how much of it ticks: 0 nothing, 1 its blocks, 2 its entities too, and `tickets`, the IDs of the plugins that keep it loaded. `contents` has `block_entities`, X, Y and Z of each block entity in turn. `viewers` has `players`, the handles of the players whose clients have it. `structures` has `structures`, a list of the structures that reach into it, each with its `id`, the chunk `x`, `z` it starts in, and `pieces`, the lowest and highest corner of each piece, six numbers each. Returns `bad_argument` for another part.
+Reads one part of what a chunk is like as it stands, without loading it. `state` has `loaded`, `generated`, `forced`, `inhabited`, the ticks players have been near it, `ticking`, how much of it ticks: 0 nothing, 1 its blocks, 2 its entities too, and `tickets`, the IDs of the plugins that keep it loaded. `contents` has `block_entities`, X, Y and Z of each block entity in turn. `viewers` has `players`, the handles of the players whose clients have it. `structures` has `structures`, a list of the structures that reach into it, each with its `id`, the chunk `x`, `z` it starts in, and `pieces`, the lowest and highest corner of each piece, six numbers each. Returns `bad_argument` for another part. A native plugin gets `unsupported` for the `state` of a chunk that isn't loaded.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

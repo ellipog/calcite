@@ -2122,3 +2122,153 @@ Water or lava is about to flow from one block to the next.
 | `source` | `str` | no | The type of the entity behind it, such as `minecraft:player`, or empty for none. |
 | `actor` | `nbt` | no | Whoever is behind it, as a compound with the `uuid` as four ints. Optional. |
 | `from` | `block_pos` | no | The block it comes from, if any. Optional. |
+
+## structure_grow
+
+Something is about to grow many blocks at once: a tree, a huge mushroom or fungus, or whatever bone meal makes. None of them is there yet.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 157 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block that grows. |
+| `feature` | `str` | no | The feature it is, such as `minecraft:fancy_oak`, or empty for none. |
+| `meal` | `bool` | no | Whether bone meal does it. |
+| `states` | `nbt` | yes | `blocks`, four ints for each block that changes: its x, y and z and the runtime block-state ID it becomes. What a handler takes out stays as it is. |
+| `source` | `str` | no | The type of the entity behind it, such as `minecraft:player`, or empty for none. |
+| `actor` | `nbt` | no | Whoever is behind it, as a compound with the `uuid` as four ints. Optional. |
+
+## block_dispense
+
+A dispenser or a dropper is about to do something with an item. Cancelling leaves the item in it. What a dropper moves into a container fires `item_move` instead.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 158 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The dispenser or dropper. |
+| `item` | `item` | yes | One of the item it drew. Another one is dispensed in its place, and one of what was drawn is used up. |
+| `slot` | `i32` | no | The slot it's in, 0 to 8. |
+| `dropper` | `bool` | no | Whether it's a dropper. |
+| `velocity` | `vec3` | yes | How fast the item goes, only where it's dropped. Optional. |
+| `wearer` | `nbt` | no | Who would put it on, only where someone does, as a compound with the `uuid` as four ints. Optional. |
+
+## sign_change
+
+A player is about to write on a sign. Cancelling leaves the text it had.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 159 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The sign. |
+| `front` | `bool` | no | Whether it's the sign's front. |
+| `lines` | `nbt` | yes | `lines`, its four lines from the top, each a text component as NBT. |
+
+## portal_create
+
+A portal is about to form: lit in its frame, built where another one leads, or the End's platform. Whoever would have gone through one that isn't built stays where they are.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 160 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The lowest corner of a nether portal's inside, or the middle of the platform. |
+| `reason` | `str` | no | `fire`, `nether_pair` or `end_platform`. |
+| `states` | `nbt` | yes | `blocks`, four ints for each block that changes: its x, y and z and the runtime block-state ID it becomes. What a handler takes out stays as it is. |
+| `source` | `str` | no | The type of the entity behind it, such as `minecraft:player`, or empty for none. |
+| `actor` | `nbt` | no | Whoever is behind it, as a compound with the `uuid` as four ints. Optional. |
+
+## sponge_absorb
+
+A sponge is about to soak up the water around it. Cancelling leaves the water, and the sponge dry.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 161 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The sponge. |
+| `states` | `nbt` | yes | `blocks`, four ints for each block that changes: its x, y and z and the runtime block-state ID it becomes. What a handler takes out stays as it is. |
+| `source` | `str` | no | The type of the entity behind it, such as `minecraft:player`, or empty for none. |
+| `actor` | `nbt` | no | Whoever is behind it, as a compound with the `uuid` as four ints. Optional. |
+
+## cauldron_change
+
+A cauldron is about to fill or empty. Cancelling leaves it, and the item used on it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 162 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The cauldron. |
+| `was` | `u32` | no | The runtime block-state ID it has now. |
+| `state` | `u32` | yes | The runtime block-state ID it becomes. |
+| `reason` | `str` | no | `bucket_fill`, `bucket_empty`, `bottle_fill`, `bottle_empty`, `banner_wash`, `armor_wash`, `shulker_wash`, `extinguish` for whoever burnt in it, or `natural_fill`. A bucket or a bottle is what's filled, not the cauldron. |
+| `source` | `str` | no | The type of the entity behind it, such as `minecraft:player`, or empty for none. |
+| `actor` | `nbt` | no | Whoever is behind it, as a compound with the `uuid` as four ints. Optional. |
+
+## tnt_prime
+
+A block of TNT is about to be primed. Cancelling leaves the block, or only the TNT unprimed where the block is gone anyway.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 163 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The TNT. |
+| `reason` | `str` | no | `fire`, `redstone`, `player`, `explosion`, `projectile`, `block_break` or `dispenser`. |
+| `source` | `str` | no | The type of the entity behind it, such as `minecraft:player`, or empty for none. |
+| `actor` | `nbt` | no | Whoever is behind it, as a compound with the `uuid` as four ints. Optional. |
+| `from` | `block_pos` | no | The dispenser that lit it, if one did. Optional. |
+
+## lectern_take
+
+A player is taking the book out of a lectern. Cancelling leaves it there.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 180 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `pos` | `block_pos` | no | The lectern. |
+| `item` | `item` | no | The book. |
+
+## book_edit
+
+A player has written in a book or signed it, and the server is about to keep that. Cancelling leaves the book as it was.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 181 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `slot` | `i32` | no | The slot of the hotbar the book is in, from 0, or 40 for the off hand. |
+| `before` | `item` | no | The book as it is. |
+| `after` | `item` | yes | The book as it will be. |
+| `signing` | `bool` | no | Whether they signed it, which makes it a written book. |

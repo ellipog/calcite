@@ -66,6 +66,8 @@ El código escrito para Paper detiene el servidor mientras trabaja, y nada lo in
 
 Cuando un plugin así detiene el servidor 50 ms o más en un tick, el registro dice cuánto y en qué manejador, como mucho una vez cada 10 segundos. Una llamada que no termina nunca se detiene tras esos 5 segundos, mucho antes de que `crash-hang-seconds` reinicie el servidor. Cuando estos plugins han detenido un tick un segundo en total, sus llamadas posteriores en él se omiten, como al agotar un presupuesto.
 
+Un plugin así también puede esperar a la web, a una base de datos o a otro servidor en medio de una llamada, con [`async_wait`](async-io.md#the-calls), como hace el hilo principal de Paper. Mientras tanto, todo el servidor está parado. Ese tiempo no sale del presupuesto del plugin. En un tick, cada plugin puede esperar tanto como pueden durar sus llamadas, 5 segundos, y todos los plugins juntos 15 segundos con los archivos y chunks que esperan, menos si `crash-hang-seconds` o `max-tick-time` equivale a menos de 25 segundos. Mientras el servidor arranca, antes del primer tick, cada uno tiene un minuto.
+
 Con `require-trusted-plugins=true`, `hold_tick` necesita tu concesión o un plugin de confianza. Sin él, el plugin se carga igualmente, con los 10 ms de siempre, y la consola avisa de que puede dejar de funcionar.
 
 ### Qué mide un presupuesto {#what-a-budget-measures}

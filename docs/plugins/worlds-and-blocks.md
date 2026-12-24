@@ -355,6 +355,24 @@ fn list(ctx: RegionCtx) ! AbiError {
 
 Block entity and chunk data calls require an ordinary region call and a full chunk in that region. Writes take effect only after a successful call; reads see committed data. A handle returned by `chunk_at` can be kept across calls; a handle supplied by a chunk event is valid only during its callback. Each read checks that the chunk is still fully loaded in the caller's region. Read the uncompressed Anvil NBT with `scratch_read` and release it with `scratch_free`.
 
+## More about blocks, chunks and worlds
+
+Since API 1.21. Each call's reference has what it takes, what it gives and what it fails with.
+
+| Call | Does |
+| --- | --- |
+| [`block_table()`](api/id.md#block_table) | Every block with its states and their properties, to read once: with it a plugin can work with state numbers itself. |
+| [`block_facts()`](api/id.md#block_facts) | What every block state is like, wherever it is, to read once. |
+| [`block_look(world, pos, state)`](api/block.md#block_look) | The biome, the light, the redstone signals and the climate of a block, and whether a state could stay there. |
+| [`block_outline(state, x, z)`](api/block.md#block_outline) | The outline of a block state, as a player who looks at it sees it. |
+| [`block_drops(world, pos, state, how)`](api/block.md#block_drops) | What a block would drop if it were broken, without breaking it. |
+| [`block_act(world, pos, act)`](api/block.md#block_act) | Does something to a block as the game does it, when the step that made the call ends, in turn with the blocks the call sets. |
+| [`feature_look(world, pos, feature)`](api/world.md#feature_look) | What a feature, as a tree, would set at a place, without setting it. |
+| [`chunk_look(world, chunk_x, chunk_z, part)`](api/world.md#chunk_look) | Reads one part of what a chunk is like as it stands, without loading it. |
+| [`chunk_layer(world, chunk_x, chunk_z, layer)`](api/world.md#chunk_layer) | The blocks, the biomes or the light of a whole loaded chunk in one call. |
+| [`world_look(world, part)`](api/world.md#world_look) | Reads one part of a loaded world, with what this call and those before it did to it counted in. |
+| [`world_change(world, act)`](api/world.md#world_change) | Changes something about a loaded world at the tick barrier after a successful call. |
+
 ## Mirror and rotate a selection
 
 `blocks_transform(box, states, mirror, rotation)` takes the bytes `blocks_read` gave for a box, mirrors them, then turns them, and gives back bytes for `blocks_write`. Stairs, doors and the like turn with the box, as vanilla's structures do. It changes no blocks. Block entities and entities aren't in the bytes, so a chest comes out empty.

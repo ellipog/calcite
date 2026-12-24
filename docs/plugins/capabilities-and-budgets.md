@@ -66,6 +66,8 @@ Code written for Paper holds the server up while it works, and nothing stops it.
 
 When such a plugin holds the server up for 50 ms or more in a tick, the log says for how long and in which handler, at most once in 10 seconds. A call that never ends is stopped after the 5 seconds, which is well before `crash-hang-seconds` restarts the server. Once these plugins have held a tick up for a second in all, their later calls in it are skipped, as after a spent budget.
 
+Such a plugin can also wait for the web, a database or another server in the middle of a call, with [`async_wait`](async-io.md#the-calls), as Paper's main thread does. The whole server stands still meanwhile. That time isn't on the plugin's budget. In a tick each plugin can wait as long as its calls may take, 5 seconds, and all plugins together 15 seconds with the files and chunks they wait for, less where `crash-hang-seconds` or `max-tick-time` comes to under 25 seconds. While the server starts, before the first tick, each has a minute.
+
 With `require-trusted-plugins=true`, `hold_tick` needs your grant or a trusted plugin. Without it the plugin still loads, on the usual 10 ms, and the console warns that it may stop working.
 
 ### What a budget measures

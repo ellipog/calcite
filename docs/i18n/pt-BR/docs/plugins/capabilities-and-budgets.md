@@ -66,6 +66,8 @@ Código escrito para o Paper segura o servidor enquanto trabalha, e nada o inter
 
 Quando um plugin assim segura o servidor por 50 ms ou mais em um tick, o log diz por quanto tempo e em qual handler, no máximo uma vez a cada 10 segundos. Uma chamada que nunca termina é interrompida depois dos 5 segundos, bem antes de `crash-hang-seconds` reiniciar o servidor. Quando esses plugins já seguraram um tick por um segundo no total, as chamadas seguintes deles nesse tick são puladas, como depois de um orçamento esgotado.
 
+Um plugin assim também pode esperar pela web, por um banco de dados ou por outro servidor no meio de uma chamada, com [`async_wait`](async-io.md#the-calls), como faz a thread principal do Paper. Enquanto isso, o servidor inteiro fica parado. Esse tempo não sai do orçamento do plugin. Em um tick, cada plugin pode esperar tanto quanto suas chamadas podem durar, 5 segundos, e todos os plugins juntos 15 segundos com os arquivos e chunks que esperam, menos quando `crash-hang-seconds` ou `max-tick-time` equivale a menos de 25 segundos. Enquanto o servidor inicia, antes do primeiro tick, cada um tem um minuto.
+
 Com `require-trusted-plugins=true`, `hold_tick` precisa da sua concessão ou de um plugin confiável. Sem ele, o plugin ainda carrega, com os 10 ms de sempre, e o console avisa que ele pode parar de funcionar.
 
 ### O que um orçamento mede {#what-a-budget-measures}

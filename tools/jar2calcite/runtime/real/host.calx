@@ -1,12 +1,13 @@
 module jrt.host
 
-import calcite.{AbiError, AsyncOp, BlockPos, CAP_DATA_FOLDER, Connection, Entity, EntitySnapshot, ExperienceStatus, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_1, Player, REGISTRY_BIOME, RegistryEntry, SOCKET_KIND_TCP, STATUS_BAD_HANDLE, STATUS_NOT_FOUND, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_SCOPE, ServerCtx, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, Vec3, World, Abilities as ServerAbilities, Uuid as ServerUuid}
+import calcite.{ASYNC_WAIT_END_NOTHING, ASYNC_WAIT_END_RESULT, ASYNC_WAIT_END_TIME_UP, AbiError, AsyncOp, BlockPos, CAP_DATA_FOLDER, Connection, Entity, EntitySnapshot, ExperienceStatus, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_1, Player, REGISTRY_BIOME, RegistryEntry, SOCKET_KIND_TCP, STATUS_BAD_HANDLE, STATUS_NOT_FOUND, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_SCOPE, ServerCtx, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, Vec3, World, Abilities as ServerAbilities, Uuid as ServerUuid}
 import calcite.abi
 import calcite.kit.{IoResult, Request, arg_spec, command_spec, from_bytes, to_bytes}
 import jrt.access_lists.{OPERATORS, changed, whose}
 import jrt.bag_host.{BagHost}
 import jrt.block_host.{BlockHost}
-import jrt.outside.{Abilities, Border, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Look, Place, SocketNews, SqlAsk, TitleTimes, Uuid, WorldInfo}
+import jrt.outside.{Abilities, Border, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Held, Look, Place, Shown, SocketNews, SqlAsk, TitleTimes, Uuid, WorldInfo}
+import jrt.packet_host.{PacketHost}
 import jrt.bodies.{Unborn, Waiting}
 import jrt.waits.{HttpAnswer, HttpAsk, HttpFailure, HttpHeader, HttpResult}
 import jrt.wire.{component_bytes}
@@ -59,6 +60,8 @@ pub struct Host {
     pub bags: BagHost = BagHost()
     /// What blocks there are.
     pub blocks: BlockHost = BlockHost()
+    /// Packets.
+    pub packets: PacketHost = PacketHost()
     /// The names of the folders in `plugins/` the plugins in this one have. The server gives the paths in
     /// the only one as they are, and where there are more, each after its folder's name.
     pub folders: List<String> = []
@@ -78,8 +81,8 @@ pub struct Host {
     leaving: Uuid? = none
     /// Whether the server is stopping.
     pub stopping: bool = false
-    /// The block a player is placing, which isn't in the world yet, and Bukkit says it is.
-    placing: (String, (i32, i32, i32), String)? = none
+    /// The blocks the plugin sees another way while an event goes on.
+    shown: List<Shown> = []
     /// How often it has done something, so no two random numbers of one tick are the same.
     made: usize = 0
     clock: i64 = 0
@@ -133,13 +136,14 @@ impl Host {
         self.loading = loading
         self.answers_console = false
         self.leaving = none
-        self.placing = none
+        self.shown.clear()
         self.waiting = Waiting()
         if let ok(now) = self.ctx().server_now_millis() {
             self.clock = now
         }
         self.lend_bags()
         self.blocks.begin(token, loading)
+        self.packets.begin(token)
         if loading {
             return
         }
@@ -174,9 +178,16 @@ impl Host {
         self.going.retain(|g| g.who != who)
     }
 
-    /// Shows the plugin a block that's about to be placed.
-    pub fn show_block(mut self, world: String, at: (i32, i32, i32), state: String) {
-        self.placing = some((world.copy(), at, state.copy()))
+    /// Shows the plugin a block in the state it's about to have, till `take_shown`.
+    pub fn show_block(mut self, world: String, at: (i32, i32, i32), state: i32) {
+        self.shown.push(Shown { world: world.copy(), at: at, state: state, text: self.state_name(u32.wrap(state)) })
+    }
+
+    /// The blocks that were shown, as the plugin left them, and shows them no more.
+    pub fn take_shown(mut self) -> List<Shown> {
+        let all = self.shown.copy()
+        self.shown.clear()
+        return all
     }
 
     /// Whether the plugin itself asked for this teleport, which has told its listeners already.
@@ -656,6 +667,32 @@ impl Host {
         return self.answers.remove(id) ?? HttpResult.Waiting
     }
 
+    pub fn http_forget(mut self, id: i64) {
+        _ = self.answers.remove(id)
+        if id > 0 {
+            if let err(_) = self.ctx().async_cancel(AsyncOp { raw: u64.wrap(id) }) {}
+        }
+    }
+
+    pub fn wait_outside(mut self, millis: i64) -> (i64, Held) {
+        let ok(w) = self.ctx().async_wait(u32.wrap(millis)) else return (0, Held.Limit)
+        // `server_now_millis` stands still in a tick.
+        self.clock += i64(w.waited_ms)
+        if w.op != 0 {
+            if self.sockets.contains(i64.wrap(w.op)) {
+                self.take_news(w.op)
+            } else {
+                self.take_answer(w.op)
+            }
+        }
+        return (i64(w.waited_ms), match w.end {
+            ASYNC_WAIT_END_RESULT => Held.Came,
+            ASYNC_WAIT_END_TIME_UP => Held.TimeUp,
+            ASYNC_WAIT_END_NOTHING => Held.Nothing,
+            _ => Held.Limit,
+        })
+    }
+
     pub fn socket_open(mut self, address: String) -> i64 {
         match self.ctx().async_socket(SOCKET_KIND_TCP, address, SOCKET_CALLBACK) {
             ok(op) => {
@@ -1082,10 +1119,8 @@ impl Host {
 
     pub fn block(self, id: String, x: i32, y: i32, z: i32) -> String? {
         let at = self.worlds.position(|w| w.1.id == id) else return none
-        if let (world, pos, state) = self.placing {
-            if world == id and pos == (x, y, z) {
-                return some(state.copy())
-            }
+        if let s = self.shown.find(|s| s.at == (x, y, z) and s.world == id) {
+            return some(s.text.copy())
         }
         let info = self.worlds[at].1.copy()
         let world = World { raw: self.worlds[at].0 }
@@ -1098,11 +1133,9 @@ impl Host {
 
     pub fn state_at(mut self, id: String, x: i32, y: i32, z: i32) -> i32? {
         let at = self.worlds.position(|w| w.1.id == id) else return none
-        var placed: String? = none
-        if let (world, pos, state) = self.placing {
-            if world == id and pos == (x, y, z) { placed = some(state.copy()) }
+        if let s = self.shown.find(|s| s.at == (x, y, z) and s.world == id) {
+            return some(s.state)
         }
-        if let state = placed { return self.blocks.table().value.parse(state) }
         let info = self.worlds[at].1.copy()
         let world = World { raw: self.worlds[at].0 }
         if y < info.min_y or y >= info.min_y + info.height {
@@ -1111,7 +1144,7 @@ impl Host {
         return if let ok(state) = self.ctx().block_get(world, BlockPos { x: x, y: y, z: z }) { some(i32.wrap(state)) } else { none }
     }
 
-    /// The state of what a block being placed takes the place of, which the world still has.
+    /// The state the world still has of a block that's shown in another.
     pub fn state_replaced(self, id: String, x: i32, y: i32, z: i32) -> i32 {
         let w = self.world(id) else return 0
         return if let ok(state) = self.ctx().block_get(w, BlockPos { x: x, y: y, z: z }) { i32.wrap(state) } else { 0 }
@@ -1124,6 +1157,13 @@ impl Host {
 
     pub fn put_state(mut self, id: String, x: i32, y: i32, z: i32, state: i32, physics: bool) -> bool {
         let w = self.world(id) else return false
+        // The server has it once the event is over.
+        if let i = self.shown.position(|s| s.at == (x, y, z) and s.world == id) {
+            self.shown[i].state = state
+            self.shown[i].text = self.state_name(u32.wrap(state))
+            self.shown[i].is_changed = true
+            return true
+        }
         // Neighbours and clients, or clients alone with no neighbour shaped by it.
         let flags = if physics { 3u32 } else { 18u32 }
         let code = abi.block_set(self.token, w.raw, BlockPos { x: x, y: y, z: z }.encode(), u32.wrap(state), flags)

@@ -1,0 +1,169 @@
+/// Many blocks that change at once, held back till plugins are asked of all of them (CAL-2839), as a
+/// tree grows, a sponge soaks up water or a portal forms: each write, kept as it'll be done, and what
+/// the world had and is to have where they go.
+module server.held_writes
+
+import nbt.tag.{Tag}
+import world.level_writer.{UPDATE_ALL}
+import world.pos.{BlockPos}
+import worldgen.region.{Placing}
+
+/// A block written, with its flags, all that a feature's placing did, or what a block drops.
+pub enum Held {
+    Write(i32, i32, i32, u32, i32)
+    Placed(List<Placing>)
+    Drops(u32, i32, i32, i32)
+}
+
+pub struct HeldWrites {
+    /// In the order they came.
+    pub held: List<Held> = List<Held>()
+    /// Each write's place and what it was there before it.
+    pub undo: List<(i32, i32, i32, u32)> = List<(i32, i32, i32, u32)>()
+    /// The feature that grew, if any.
+    pub feature: String = String()
+    // Each place in the order they came to it, with what was there first and what's to be there.
+    spots: LinkedMap<i64, (u32, u32)> = LinkedMap<i64, (u32, u32)>()
+}
+
+fn at(x: i32, y: i32, z: i32) -> i64 {
+    return BlockPos { x: x, y: y, z: z }.pack()
+}
+
+/// Blocks as events name them, in a compound with an int array: x, y, z and the state of each.
+pub fn states_tag(blocks: List<i32>) -> Tag {
+    var out = JavaHashMap<String, Tag>()
+    out.insert(String("blocks"), Tag.IntArray(blocks.copy()))
+    return Tag.Compound(out)
+}
+
+/// The blocks of such a compound, none where a plugin left something else.
+pub fn states_of(tag: Tag?) -> List<i32>? {
+    let Tag.Compound(all) = tag else return none
+    let Tag.IntArray(blocks) = all.find("blocks") else return none
+    return if blocks.len() % 4 == 0 { some(blocks.copy()) } else { none }
+}
+
+// The place of a step that's of one block, and not only what its setting drew.
+fn place_of(one: Placing) -> (i32, i32, i32)? {
+    return match one {
+        Placing.Set(x, y, z, _, _) => some((x, y, z)),
+        Placing.Section(x, y, z, _) => some((x, y, z)),
+        Placing.BlockTick(_, x, y, z, _, _) => some((x, y, z)),
+        Placing.FluidTick(_, x, y, z) => some((x, y, z)),
+        Placing.Loaded(x, y, z, _) => some((x, y, z)),
+        Placing.Destroy(x, y, z, _, _) => some((x, y, z)),
+        Placing.Neighbours(x, y, z, _) => some((x, y, z)),
+        Placing.Changed(x, y, z) => some((x, y, z)),
+        Placing.Sound(x, y, z, _) => some((x, y, z)),
+        _ => none,
+    }
+}
+
+impl HeldWrites {
+    /// `state` was written in the place of `old`.
+    pub fn wrote(mut self, x: i32, y: i32, z: i32, old: u32, state: u32) {
+        self.undo.push((x, y, z, old))
+        let k = at(x, y, z)
+        let first = if let (was, _) = self.spots.get(k) { was } else { old }
+        self.spots.insert(k, (first, state))
+    }
+
+    /// Each block that comes out another than it was: x, y, z and its state.
+    pub fn asked(self) -> List<i32> {
+        var out = List<i32>()
+        for (k, (was, now)) in self.spots {
+            if was == now { continue }
+            let p = BlockPos.unpack(k)
+            out.extend([p.x, p.y, p.z, i32.wrap(now)])
+        }
+        return out
+    }
+
+    /// Leaves of what `asked` gave only what's in `left`, with the states there. What wasn't
+    /// asked of stays, and what's new is set after all else.
+    pub fn keep_only(mut self, left: List<i32>) {
+        var wanted = Map<i64, u32>()
+        var more = List<Held>()
+        for i in 0..left.len() / 4 {
+            let (x, y, z, state) = (left[i * 4], left[i * 4 + 1], left[i * 4 + 2], u32.wrap(left[i * 4 + 3]))
+            let k = at(x, y, z)
+            wanted.insert(k, state)
+            let there = self.spots.get(k)
+            if there == none or there!.0 == there!.1 { more.push(Held.Write(x, y, z, state, UPDATE_ALL)) }
+        }
+        var gone = Set<i64>()
+        var other = Map<i64, u32>()
+        for (k, (was, now)) in self.spots {
+            if was == now { continue }
+            if let to = wanted.get(k) {
+                if to != now { other.insert(k, to) }
+            } else {
+                gone.insert(k)
+            }
+        }
+        // Only the last write to a place is what stays there, so it's from the end.
+        var out = List<Held>()
+        var i = self.held.len()
+        while i > 0 {
+            i -= 1
+            match self.held[i] {
+                Held.Write(x, y, z, state, flags) => {
+                    let k = at(x, y, z)
+                    if gone.contains(k) { continue }
+                    out.push(Held.Write(x, y, z, other.remove(k) ?? state, flags))
+                },
+                Held.Placed(done) => out.push(Held.Placed(left_of(done, gone, mut other))),
+                Held.Drops(state, x, y, z) => { if not gone.contains(at(x, y, z)) { out.push(Held.Drops(state, x, y, z)) } },
+            }
+        }
+        out.reverse()
+        out.extend(more)
+        self.held = out
+    }
+}
+
+fn left_of(done: List<Placing>, gone: Set<i64>, other: mut Map<i64, u32>) -> List<Placing> {
+    var out = List<Placing>()
+    var i = done.len()
+    // What a step's setting drew comes after it, and goes with it.
+    var drawn = List<Placing>()
+    while i > 0 {
+        i -= 1
+        let one = done[i].copy()
+        if let (x, y, z) = place_of(one) {
+            let k = at(x, y, z)
+            if gone.contains(k) {
+                drawn.clear()
+                continue
+            }
+            out.extend(drawn)
+            drawn.clear()
+            if let Placing.Set(sx, sy, sz, state, flags) = one {
+                out.push(Placing.Set(sx, sy, sz, other.remove(k) ?? state, flags))
+            } else {
+                out.push(one)
+            }
+        } else if is_drawn(one) {
+            drawn.push(one)
+        } else {
+            out.extend(drawn)
+            drawn.clear()
+            out.push(one)
+        }
+    }
+    out.extend(drawn)
+    out.reverse()
+    return out
+}
+
+// Whether a step only says what the one before it drew.
+fn is_drawn(one: Placing) -> bool {
+    return match one {
+        Placing.CascadeDestroy(_, _, _, _, _) => true,
+        Placing.PrimeTnt(_, _, _, _) => true,
+        Placing.ToggleFloat(_) => true,
+        Placing.ShapeInt(_) => true,
+        _ => false,
+    }
+}

@@ -64,7 +64,7 @@ pub enum Ask {
     Batched(u64)
     /// The store has those of the batches up to the one numbered so, but for those of the chunks given.
     Stored(u64, List<ChunkPos>)
-    /// The journal has failed, so nothing takes them to the store any more.
+    /// A store has ended, so nothing takes them to the store any more.
     StoreLost
     Close
     /// From now on, each batch written is first added to a rescue journal of its own, as `setup`
@@ -622,10 +622,11 @@ impl EntityIoState {
         return self.pending_regions.len()
     }
 
-    pub fn fail_next_wal_sync(mut self) {
+    /// For tests: the log's next `count` batches can't be synced.
+    pub fn fail_wal_syncs(mut self, count: u32) {
         if let j = self.wal.take() {
             var journal = j
-            journal.fail_next_sync()
+            journal.fail_syncs(count)
             self.wal = some(journal)
         }
     }
@@ -643,6 +644,14 @@ impl EntityIoState {
     // regions recovers atomically (CAL-1761).
     fn journal_pending(mut self) -> bool {
         return self.journal_pending_with(false)
+    }
+
+    // The log says once that the journal can't be written, not once for each dimension: `logged`, what a
+    // failed batch of `journal`, this dimension's log, logged, is left out while the saver's fails too.
+    fn leave_unsaid(self, journal: mut Journal, logged: mut List<Entry>) {
+        if self.gate_failed_from == 0 or logged.is_empty() { return }
+        logged.clear()
+        journal.unsay()
     }
 
     fn journal_pending_with(mut self, ignore_gate: bool) -> bool {
@@ -680,6 +689,7 @@ impl EntityIoState {
             var logged = List<Entry>()
             journal.add(most, entries, mut logged, force, gens)
             durable = journal.active()
+            if not durable { self.leave_unsaid(mut journal, mut logged) }
             self.wal_failed = not durable
             if durable {
                 for i in 0..self.writes.list.len() {
@@ -769,6 +779,7 @@ impl EntityIoState {
             // and journaled as it comes (CAL-1976).
             journal.add(most, entries, mut logged, force)
             let active = journal.active()
+            if not active { self.leave_unsaid(mut journal, mut logged) }
             self.wal_failed = not active
             if active {
                 self.wal_failed_at = none
@@ -936,7 +947,7 @@ impl EntityIoState {
         return journaled
     }
 
-    // Caps `self.writes` at `WRITE_HARD_CAP` while `EntityGate` is in a latched failure state
+    // Caps `self.writes` at `WRITE_HARD_CAP` while the saver's journal can't be written
     // (`gate_failed_from > 0`) by flushing the oldest held region to storage without clearing
     // `gate_failed_from`, preventing unbounded memory growth after a saver failure (CAL-1761).
     fn flush_overflow_while_failed(mut self) {
@@ -1722,7 +1733,9 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
             s.gate_failed_from = 0
         },
         Ask.Durable(seq) => {
-            s.durable = durable_after(s.durable, s.gate_failed_from, seq)
+            // Batches that failed before are in it too (CAL-2891).
+            s.gate_failed_from = 0
+            s.durable = s.durable.max(seq)
             if not s.waiting_flushes.is_empty() {
                 var any_ready = false
                 for (need, replaced, _) in s.waiting_flushes {
@@ -1800,8 +1813,9 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
                 wreply.send(good and allowed)
             }
             var logged = List<Entry>()
-            // As the chunk thread's close says it (CAL-1882, CAL-2827).
-            var flushed = wrote and s.failed_writes.is_empty() and not (s.storage.is_anvil() and s.sync_failed)
+            // As the chunk thread's close says it (CAL-1882, CAL-2827): what went to the region files
+            // past a log that can't be written is kept all the same (CAL-2891).
+            var flushed = s.writes.is_empty() and s.failed_writes.is_empty() and not (s.storage.is_anvil() and s.sync_failed)
             let why = if s.release_on_close { s.storage.close() } else { s.storage.drain() }
             if let e = why {
                 logged.extend(s.storage.untold())
@@ -1971,11 +1985,6 @@ impl EntityFlush {
     }
 }
 
-fn durable_after(durable: u64, failed_from: u64, seq: u64) -> u64 {
-    let cap = if failed_from > 0 { failed_from - 1 } else { seq }
-    return durable.max(seq.min(cap))
-}
-
 // A single queue token serializes saver notices with the first start, which publishes the
 // accumulated watermark before releasing the token or accepting any entity IO work.
 struct EntityGateStart {
@@ -1992,7 +2001,11 @@ pub struct EntityGate {
 }
 
 impl EntityGate {
-    /// The saver's atomic rescue-journal batches up to `seq` are durable on disk.
+    /// A gate that talks to the thread's queue `to` directly.
+    pub fn of(to: own Sender<Ask>) -> EntityGate { return EntityGate { to: to } }
+
+    /// The saver's atomic rescue-journal batches up to `seq` are durable on disk, those that failed
+    /// before among them.
     pub fn durable(mut self, seq: u64) {
         self.notice(seq, false)
     }
@@ -2003,13 +2016,14 @@ impl EntityGate {
         self.to.send(Ask.Stored(batch, refused))
     }
 
-    /// The journal has failed, so no batch takes anything to the store from here.
+    /// Nothing is saved to the store any more, as one that shares the journal has ended.
     pub fn store_lost(mut self) {
         self.to.send(Ask.StoreLost)
     }
 
-    /// The saver's atomic rescue-journal batch `seq` failed to write or sync; do not advance
-    /// `durable` and fail any `FlushAt` probes waiting on `<= seq`.
+    /// The saver's atomic rescue-journal batch `seq` failed to write or sync: nothing after it is
+    /// written until `durable` says it's on the disk after all, and any `FlushAt` probe waiting for
+    /// it is answered no.
     pub fn failed(mut self, seq: u64) {
         self.notice(seq, true)
     }
@@ -2025,7 +2039,8 @@ impl EntityGate {
                         state.failed_from = seq
                     }
                 } else {
-                    state.durable = durable_after(state.durable, state.failed_from, seq)
+                    state.failed_from = 0
+                    state.durable = state.durable.max(seq)
                 }
                 put.send(state)
                 self.before_start = some(pending)
