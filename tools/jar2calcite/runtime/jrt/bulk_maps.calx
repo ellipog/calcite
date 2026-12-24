@@ -1,0 +1,266 @@
+module jrt.bulk_maps
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.vm.{Vm}
+
+// `ConcurrentHashMap`'s methods that go over all of it at once: `forEach` with a transformer, `search` and `reduce`. In
+// Java several threads share the work when there's much of it. Here one does all of it, as Java does below the threshold.
+
+const KEYS: i32 = 0
+const VALUES: i32 = 1
+const ENTRIES: i32 = 2
+/// Each key with its value, for a function of two.
+const PAIRS: i32 = 3
+
+// What goes over the entries, or the keys or the values.
+fn over(vm: mut Vm, map: Ref, which: i32) -> Ref ! Thrown {
+    let all = match which {
+        KEYS => try (vm.hooks.key_set)(mut vm, map),
+        VALUES => try (vm.hooks.values)(mut vm, map),
+        _ => try (vm.hooks.entry_set)(mut vm, map),
+    }
+    return try (vm.hooks.iterator)(mut vm, all)
+}
+
+// The next there is, with its value where there are two, or none after the last.
+fn next(vm: mut Vm, it: Ref, which: i32) -> (Ref, Ref)? ! Thrown {
+    if (try (vm.hooks.has_next)(mut vm, it)) == 0 {
+        return none
+    }
+    let x = try (vm.hooks.next)(mut vm, it)
+    if which != PAIRS {
+        return some((x, NULL))
+    }
+    let key = try (vm.hooks.get_key)(mut vm, x)
+    let value = try (vm.hooks.get_value)(mut vm, x)
+    return some((key, value))
+}
+
+// The next that `f` makes something of, or null after the last.
+fn next_made(vm: mut Vm, it: Ref, which: i32, f: Ref) -> Ref ! Thrown {
+    while let (a, b) = try next(mut vm, it, which) {
+        let made = if which == PAIRS { try (vm.hooks.apply_two)(mut vm, f, a, b) } else { try (vm.hooks.apply)(mut vm, f, a) }
+        if made != NULL {
+            return made
+        }
+    }
+    return NULL
+}
+
+fn each_made(vm: mut Vm, map: Ref, which: i32, f: Ref, to: Ref) ! Thrown {
+    try vm.not_null(f)
+    try vm.not_null(to)
+    let it = try over(mut vm, map, which)
+    loop {
+        let made = try next_made(mut vm, it, which, f)
+        if made == NULL {
+            return
+        }
+        try (vm.hooks.accept)(mut vm, to, made)
+    }
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.forEach(JLjava/util/function/BiFunction;Ljava/util/function/Consumer;)V
+pub fn each_pair(vm: mut Vm, this: Ref, _threshold: i64, f: Ref, to: Ref) ! Thrown {
+    try each_made(mut vm, this, PAIRS, f, to)
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.forEachKey(JLjava/util/function/Function;Ljava/util/function/Consumer;)V
+pub fn each_key(vm: mut Vm, this: Ref, _threshold: i64, f: Ref, to: Ref) ! Thrown {
+    try each_made(mut vm, this, KEYS, f, to)
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.forEachValue(JLjava/util/function/Function;Ljava/util/function/Consumer;)V
+pub fn each_value(vm: mut Vm, this: Ref, _threshold: i64, f: Ref, to: Ref) ! Thrown {
+    try each_made(mut vm, this, VALUES, f, to)
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.forEachEntry(JLjava/util/function/Function;Ljava/util/function/Consumer;)V
+pub fn each_entry(vm: mut Vm, this: Ref, _threshold: i64, f: Ref, to: Ref) ! Thrown {
+    try each_made(mut vm, this, ENTRIES, f, to)
+}
+
+fn first_made(vm: mut Vm, map: Ref, which: i32, f: Ref) -> Ref ! Thrown {
+    try vm.not_null(f)
+    let it = try over(mut vm, map, which)
+    return try next_made(mut vm, it, which, f)
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.search(JLjava/util/function/BiFunction;)Ljava/lang/Object;
+pub fn search(vm: mut Vm, this: Ref, _threshold: i64, f: Ref) -> Ref ! Thrown {
+    return try first_made(mut vm, this, PAIRS, f)
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.searchKeys(JLjava/util/function/Function;)Ljava/lang/Object;
+pub fn search_keys(vm: mut Vm, this: Ref, _threshold: i64, f: Ref) -> Ref ! Thrown {
+    return try first_made(mut vm, this, KEYS, f)
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.searchValues(JLjava/util/function/Function;)Ljava/lang/Object;
+pub fn search_values(vm: mut Vm, this: Ref, _threshold: i64, f: Ref) -> Ref ! Thrown {
+    return try first_made(mut vm, this, VALUES, f)
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.searchEntries(JLjava/util/function/Function;)Ljava/lang/Object;
+pub fn search_entries(vm: mut Vm, this: Ref, _threshold: i64, f: Ref) -> Ref ! Thrown {
+    return try first_made(mut vm, this, ENTRIES, f)
+}
+
+// All that `f` makes, put together by `by`, or null for nothing.
+fn all_made(vm: mut Vm, map: Ref, which: i32, f: Ref, by: Ref) -> Ref ! Thrown {
+    try vm.not_null(f)
+    try vm.not_null(by)
+    let it = try over(mut vm, map, which)
+    var out = try next_made(mut vm, it, which, f)
+    while out != NULL {
+        let more = try next_made(mut vm, it, which, f)
+        if more == NULL {
+            break
+        }
+        out = try (vm.hooks.apply_two)(mut vm, by, out, more)
+    }
+    return out
+}
+
+// The same for the keys, values or entries as they are.
+fn all_joined(vm: mut Vm, map: Ref, which: i32, by: Ref) -> Ref ! Thrown {
+    try vm.not_null(by)
+    let it = try over(mut vm, map, which)
+    let (first, _) = (try next(mut vm, it, which)) else return NULL
+    var out = first
+    while let (more, _) = try next(mut vm, it, which) {
+        out = if out == NULL { more } else { try (vm.hooks.apply_two)(mut vm, by, out, more) }
+    }
+    return out
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.reduce(JLjava/util/function/BiFunction;Ljava/util/function/BiFunction;)Ljava/lang/Object;
+pub fn reduce(vm: mut Vm, this: Ref, _threshold: i64, f: Ref, by: Ref) -> Ref ! Thrown {
+    return try all_made(mut vm, this, PAIRS, f, by)
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.reduceKeys(JLjava/util/function/Function;Ljava/util/function/BiFunction;)Ljava/lang/Object;
+pub fn reduce_keys(vm: mut Vm, this: Ref, _threshold: i64, f: Ref, by: Ref) -> Ref ! Thrown {
+    return try all_made(mut vm, this, KEYS, f, by)
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.reduceValues(JLjava/util/function/Function;Ljava/util/function/BiFunction;)Ljava/lang/Object;
+pub fn reduce_values(vm: mut Vm, this: Ref, _threshold: i64, f: Ref, by: Ref) -> Ref ! Thrown {
+    return try all_made(mut vm, this, VALUES, f, by)
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.reduceEntries(JLjava/util/function/Function;Ljava/util/function/BiFunction;)Ljava/lang/Object;
+pub fn reduce_entries(vm: mut Vm, this: Ref, _threshold: i64, f: Ref, by: Ref) -> Ref ! Thrown {
+    return try all_made(mut vm, this, ENTRIES, f, by)
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.reduceKeys(JLjava/util/function/BiFunction;)Ljava/lang/Object;
+pub fn join_keys(vm: mut Vm, this: Ref, _threshold: i64, by: Ref) -> Ref ! Thrown {
+    return try all_joined(mut vm, this, KEYS, by)
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.reduceValues(JLjava/util/function/BiFunction;)Ljava/lang/Object;
+pub fn join_values(vm: mut Vm, this: Ref, _threshold: i64, by: Ref) -> Ref ! Thrown {
+    return try all_joined(mut vm, this, VALUES, by)
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.reduceEntries(JLjava/util/function/BiFunction;)Ljava/util/Map$Entry;
+pub fn join_entries(vm: mut Vm, this: Ref, _threshold: i64, by: Ref) -> Ref ! Thrown {
+    return try all_joined(mut vm, this, ENTRIES, by)
+}
+
+fn to_ints(vm: mut Vm, map: Ref, which: i32, f: Ref, start: i32, by: Ref) -> i32 ! Thrown {
+    try vm.not_null(f)
+    try vm.not_null(by)
+    let it = try over(mut vm, map, which)
+    var out = start
+    while let (a, b) = try next(mut vm, it, which) {
+        let v = if which == PAIRS { try (vm.hooks.two_to_int)(mut vm, f, a, b) } else { try (vm.hooks.to_int)(mut vm, f, a) }
+        out = try (vm.hooks.ints_to_int)(mut vm, by, out, v)
+    }
+    return out
+}
+
+fn to_longs(vm: mut Vm, map: Ref, which: i32, f: Ref, start: i64, by: Ref) -> i64 ! Thrown {
+    try vm.not_null(f)
+    try vm.not_null(by)
+    let it = try over(mut vm, map, which)
+    var out = start
+    while let (a, b) = try next(mut vm, it, which) {
+        let v = if which == PAIRS { try (vm.hooks.two_to_long)(mut vm, f, a, b) } else { try (vm.hooks.to_long)(mut vm, f, a) }
+        out = try (vm.hooks.longs_to_long)(mut vm, by, out, v)
+    }
+    return out
+}
+
+fn to_doubles(vm: mut Vm, map: Ref, which: i32, f: Ref, start: f64, by: Ref) -> f64 ! Thrown {
+    try vm.not_null(f)
+    try vm.not_null(by)
+    let it = try over(mut vm, map, which)
+    var out = start
+    while let (a, b) = try next(mut vm, it, which) {
+        let v = if which == PAIRS { try (vm.hooks.two_to_double)(mut vm, f, a, b) } else { try (vm.hooks.to_double)(mut vm, f, a) }
+        out = try (vm.hooks.doubles_to_double)(mut vm, by, out, v)
+    }
+    return out
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.reduceToInt(JLjava/util/function/ToIntBiFunction;ILjava/util/function/IntBinaryOperator;)I
+pub fn pairs_to_int(vm: mut Vm, this: Ref, _threshold: i64, f: Ref, start: i32, by: Ref) -> i32 ! Thrown {
+    return try to_ints(mut vm, this, PAIRS, f, start, by)
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.reduceKeysToInt(JLjava/util/function/ToIntFunction;ILjava/util/function/IntBinaryOperator;)I
+pub fn keys_to_int(vm: mut Vm, this: Ref, _threshold: i64, f: Ref, start: i32, by: Ref) -> i32 ! Thrown {
+    return try to_ints(mut vm, this, KEYS, f, start, by)
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.reduceValuesToInt(JLjava/util/function/ToIntFunction;ILjava/util/function/IntBinaryOperator;)I
+pub fn values_to_int(vm: mut Vm, this: Ref, _threshold: i64, f: Ref, start: i32, by: Ref) -> i32 ! Thrown {
+    return try to_ints(mut vm, this, VALUES, f, start, by)
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.reduceEntriesToInt(JLjava/util/function/ToIntFunction;ILjava/util/function/IntBinaryOperator;)I
+pub fn entries_to_int(vm: mut Vm, this: Ref, _threshold: i64, f: Ref, start: i32, by: Ref) -> i32 ! Thrown {
+    return try to_ints(mut vm, this, ENTRIES, f, start, by)
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.reduceToLong(JLjava/util/function/ToLongBiFunction;JLjava/util/function/LongBinaryOperator;)J
+pub fn pairs_to_long(vm: mut Vm, this: Ref, _threshold: i64, f: Ref, start: i64, by: Ref) -> i64 ! Thrown {
+    return try to_longs(mut vm, this, PAIRS, f, start, by)
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.reduceKeysToLong(JLjava/util/function/ToLongFunction;JLjava/util/function/LongBinaryOperator;)J
+pub fn keys_to_long(vm: mut Vm, this: Ref, _threshold: i64, f: Ref, start: i64, by: Ref) -> i64 ! Thrown {
+    return try to_longs(mut vm, this, KEYS, f, start, by)
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.reduceValuesToLong(JLjava/util/function/ToLongFunction;JLjava/util/function/LongBinaryOperator;)J
+pub fn values_to_long(vm: mut Vm, this: Ref, _threshold: i64, f: Ref, start: i64, by: Ref) -> i64 ! Thrown {
+    return try to_longs(mut vm, this, VALUES, f, start, by)
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.reduceEntriesToLong(JLjava/util/function/ToLongFunction;JLjava/util/function/LongBinaryOperator;)J
+pub fn entries_to_long(vm: mut Vm, this: Ref, _threshold: i64, f: Ref, start: i64, by: Ref) -> i64 ! Thrown {
+    return try to_longs(mut vm, this, ENTRIES, f, start, by)
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.reduceToDouble(JLjava/util/function/ToDoubleBiFunction;DLjava/util/function/DoubleBinaryOperator;)D
+pub fn pairs_to_double(vm: mut Vm, this: Ref, _threshold: i64, f: Ref, start: f64, by: Ref) -> f64 ! Thrown {
+    return try to_doubles(mut vm, this, PAIRS, f, start, by)
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.reduceKeysToDouble(JLjava/util/function/ToDoubleFunction;DLjava/util/function/DoubleBinaryOperator;)D
+pub fn keys_to_double(vm: mut Vm, this: Ref, _threshold: i64, f: Ref, start: f64, by: Ref) -> f64 ! Thrown {
+    return try to_doubles(mut vm, this, KEYS, f, start, by)
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.reduceValuesToDouble(JLjava/util/function/ToDoubleFunction;DLjava/util/function/DoubleBinaryOperator;)D
+pub fn values_to_double(vm: mut Vm, this: Ref, _threshold: i64, f: Ref, start: f64, by: Ref) -> f64 ! Thrown {
+    return try to_doubles(mut vm, this, VALUES, f, start, by)
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.reduceEntriesToDouble(JLjava/util/function/ToDoubleFunction;DLjava/util/function/DoubleBinaryOperator;)D
+pub fn entries_to_double(vm: mut Vm, this: Ref, _threshold: i64, f: Ref, start: f64, by: Ref) -> f64 ! Thrown {
+    return try to_doubles(mut vm, this, ENTRIES, f, start, by)
+}

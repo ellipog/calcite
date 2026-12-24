@@ -101,24 +101,62 @@ int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_p
 
 结果： `str`. 方块状态，例如 `minecraft:chest[facing=north,type=single,waterlogged=false]`。
 
+## registry_names
+
+注册表中的 ID，包括数据包和插件添加的条目；也可以是其标签的 ID，以数据包当前的定义为准。服务器没有该注册表时返回 `not_found`。配方请使用 `recipe_names`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 324 | 1.21 | region, global, worldgen, net, storage, server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `registry` | `str` | 注册表，例如 `minecraft:enchantment` 或 `minecraft:worldgen/biome`。 |
+| `tags` | `bool` | 是否改为返回其标签，不带 `#`。 |
+
+结果： `bytes`. 一个 NBT 字符串列表，按注册表的顺序排列。
+
 ## tag_entries
 
-标签中的条目，以数据包当前的定义为准。没有该标签时返回 `not_found`。
+标签中的条目，以数据包当前的定义为准。没有该注册表或标签时返回 `not_found`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
 | 339 | 1.21 | region, global, worldgen, net, storage, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
-int32_t calcite_v1_tag_entries(uint64_t ctx, uint32_t registry, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `registry` | [`enum:Registry`](types.md#registry) | 该标签所属的注册表。 |
+| `registry` | `str` | 该标签所属的注册表，例如 `minecraft:item`。 |
 | `tag` | `str` | 标签，例如 `minecraft:logs`，不带 `#`。 |
 
 结果： `bytes`. 一个 NBT 列表，按标签的顺序列出每个条目的 ID。
+
+## registry_read
+
+由数据包定义的注册表中的一个条目，例如魔咒、曲目或画。在服务器重启之前不会改变。没有该注册表或条目时返回 `not_found`；服务器只有其 ID 时返回 `unsupported`，例如游戏在代码中定义的物品，以及世界生成使用的大部分内容。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 349 | 1.21 | region, global, worldgen, net, storage, server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `registry` | `str` | 注册表，例如 `minecraft:enchantment`。 |
+| `name` | `str` | 条目的 ID，例如 `minecraft:sharpness`。 |
+
+结果： `bytes`. 一个 NBT 复合标签，字段与数据包中该条目的文件相同。
 
 ## block_table
 

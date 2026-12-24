@@ -70,6 +70,8 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_abilities(player)` | 一个 `Abilities`：`flags`（1 无敌，2 正在飞行，4 可以飞行，8 创造模式：瞬间破坏方块，不消耗物品）、`fly_speed` 和 `walk_speed`。 | `out_of_region`、`stale_handle`。 |
 | `player_experience(player)` | 返回回调开始时已确认的 `ExperienceStatus`，包含等级 `level`、经验条比例 `progress` 和已保存的总值 `total`（`XpTotal`）。不包括 `player_give_experience` 尚未提交的更改。 | 无法获取快照时返回 `wrong_phase`。`out_of_region`、`stale_handle`。 |
 | `player_advancement_done(player, id)` | 玩家是否已完成 `minecraft:story/root` 等进度。仅当进度存在但尚未完成时返回 `false`。 | ID 格式无效时返回 `bad_argument`，进度不存在时返回 `not_found`。无法获取快照时返回 `wrong_phase`。`out_of_region`、`stale_handle`。 |
+| `advancement_list()`、`advancement_read(id)` | 所有进度的 ID，以及其中一项的内容：名称、条件和达成要求、在进度树中的位置以及显示方式。需在服务器作用域中使用，并拥有 `whole_world`。 | 进度不存在时返回 `not_found`，在其他作用域中返回 `wrong_phase`。 |
+| `player_advancement_read(player, id)`、`player_advancement_change(player, id, criterion, grant)` | 玩家在某项进度上的完成情况及达成每个条件的时间，以及给予或撤销一个条件。需在服务器作用域中使用，并拥有 `whole_world`。 | 进度不存在时返回 `not_found`。`stale_handle`。在其他作用域中返回 `wrong_phase`。 |
 | `player_entity(player)` | 玩家的 `Entity`，用于 `entity_snapshot`。重生、切换世界或离开会使其失效。 | 玩家的实体存在之前返回 `unsupported`。`out_of_region`、`stale_handle`。 |
 | `player_inventory(player)` | 玩家的物品栏，在本次调用内有效。见[物品栏](inventories.md)。 | `out_of_region`、`stale_handle`。 |
 | `player_selected_slot(player)` | 玩家当前选中的快捷栏槽位索引，范围为 `0` 到 `8`（与 `player_inventory` 的快捷栏槽位一致）。 | `out_of_region`、`stale_handle`。 |

@@ -1,0 +1,155 @@
+/// Advancements for a converted plugin on a live server (CAL-2835): it reads one, grants a criterion of it
+/// and takes it back, hears of both and can undo either, and has the last word on what everyone is told.
+module test.plugin_java_advancements
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+on PlayerAdvancementDoneEvent
+  if e.getAdvancement().getKey().getKey().startsWith("story/")
+    log "done", e.getAdvancement().getKey()
+    if e.getPlayer().getScoreboardTags().contains("refuse")
+      e.message(null)
+    end
+    if e.getPlayer().getScoreboardTags().contains("other")
+      e.message(Component.text("Own words"))
+    end
+  end
+on PlayerAdvancementCriterionGrantEvent
+  if e.getAdvancement().getKey().getKey().startsWith("story/")
+    log "got", e.getAdvancement().getKey(), e.getCriterion(), e.getAdvancementProgress().getAwardedCriteria()
+    if e.getPlayer().getScoreboardTags().contains("undo")
+      e.setCancelled(true)
+    end
+  end
+on PlayerAdvancementCriterionRevokeEvent
+  log "lost", e.getAdvancement().getKey(), e.getCriterion()
+  if e.getPlayer().getScoreboardTags().contains("undo")
+    e.setCancelled(true)
+  end
+command look
+  Advancement a = Bukkit.getAdvancement(NamespacedKey.minecraft("story/mine_stone"))
+  log "look", a.getCriteria(), a.getParent().getKey(), a.getRoot().getKey(), a.getChildren().size()
+  log "shown", a.getDisplay().frame(), a.getDisplay().icon().getType(), a.getDisplay().doesShowToast(), a.getDisplay().doesAnnounceToChat(), a.getDisplay().isHidden()
+  log "none", Bukkit.getAdvancement(NamespacedKey.minecraft("story/nothing"))
+command award
+  Player p = sender as Player
+  AdvancementProgress g = p.getAdvancementProgress(Bukkit.getAdvancement(NamespacedKey.minecraft("story/mine_stone")))
+  log "before", g.isDone(), g.getRemainingCriteria()
+  log "award", g.awardCriteria("nothing"), g.awardCriteria("get_stone"), g.awardCriteria("get_stone")
+  log "after", g.isDone(), g.getAwardedCriteria()
+command revoke
+  Player p = sender as Player
+  AdvancementProgress g = p.getAdvancementProgress(Bukkit.getAdvancement(NamespacedKey.minecraft("story/mine_stone")))
+  log "revoke", g.revokeCriteria("get_stone"), g.isDone()
+"#
+
+const STONE: str = "minecraft:story/mine_stone"
+
+/// The plugin logged exactly these lines since.
+fn logged(s: mut Server, want: List<str>, what: String) {
+    s.rig.tick_n(2)
+    s.listen()
+    let faults: String = "{what}: faults: {s.faults}"
+    let fine = s.faults.is_empty()
+    s.want(fine, faults)
+    let got = s.log.map(|l| l.trim_prefix("[advancements] ").copy())
+    s.want(got == want.map(|w| String(w)), "{what}: {got}")
+    s.log.clear()
+}
+
+/// Whether Ann has the advancement.
+fn has(s: mut Server, wanted: bool, what: str) {
+    let answer = answer_fast(mut s.rig, "execute if entity @a[name=Ann,advancements=\{{STONE}=true\}]")
+    s.want(answer.contains("passed") == wanted, "{what}: whether she has it: {answer}")
+}
+
+/// Starts over with only this tag, and nothing said.
+fn tagged(s: mut Server, ann: usize, tag: str) {
+    for t in ["undo", "refuse", "other"] { s.rig.console("tag Ann remove {t}") }
+    s.rig.console("advancement revoke Ann only {STONE}")
+    if not tag.is_empty() { s.rig.console("tag Ann add {tag}") }
+    s.rig.tick_n(2)
+    _ = s.told(ann)
+    s.listen()
+    s.log.clear()
+}
+
+// What everyone's told as she completes one, as it is, without it and with the plugin's own words.
+fn completes(s: mut Server, ann: usize) {
+    for (tag, wanted) in [("", "chat.type.advancement.task"), ("refuse", ""), ("other", "Own words")] {
+        tagged(mut s, ann, tag)
+        s.rig.console("advancement grant Ann only {STONE}")
+        logged(mut s, ["got minecraft:story/mine_stone get_stone [get_stone]", "done minecraft:story/mine_stone"], "granted, {tag}")
+        let told = s.told(ann)
+        s.want(if wanted.is_empty() { told.is_empty() } else { told.len() == 1 and told[0].contains(wanted) }, "granted, {tag}: she's told {told}")
+        has(mut s, true, "granted")
+    }
+}
+
+// The plugin undoes a grant, which then does nothing, and a revocation.
+fn undone(s: mut Server, ann: usize) {
+    tagged(mut s, ann, "undo")
+    s.rig.console("advancement grant Ann only {STONE}")
+    logged(mut s, ["got minecraft:story/mine_stone get_stone [get_stone]"], "undone")
+    let told = s.told(ann)
+    s.want(told.is_empty(), "undone: she's told {told}")
+    has(mut s, false, "undone")
+
+    tagged(mut s, ann, "")
+    s.rig.console("advancement grant Ann only {STONE}")
+    s.rig.console("tag Ann add undo")
+    s.rig.tick_n(2)
+    s.listen()
+    s.log.clear()
+    s.rig.console("advancement revoke Ann only {STONE}")
+    logged(mut s, ["lost minecraft:story/mine_stone get_stone"], "a revocation undone")
+    has(mut s, true, "a revocation undone")
+}
+
+// The plugin grants it and takes it back by itself.
+fn by_itself(s: mut Server, ann: usize) {
+    tagged(mut s, ann, "")
+    _ = s.run(ann, "award")
+    logged(mut s, ["before false [get_stone]", "award false true false", "after true [get_stone]", "got minecraft:story/mine_stone get_stone [get_stone]", "done minecraft:story/mine_stone"], "awarded")
+    has(mut s, true, "awarded")
+    _ = s.run(ann, "revoke")
+    logged(mut s, ["revoke true false", "lost minecraft:story/mine_stone get_stone"], "taken back")
+    has(mut s, false, "taken back")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Advancements.jar")
+    write(jar, plugin_jar("Advancements", PLUGIN))!
+    let told = convert(calx, [jar], join(plugins, "advancements.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    var s = Server.start(dir.copy())
+    let ann = s.join("Ann")
+    s.rig.tick_n(2)
+    s.listen()
+    s.log.clear()
+
+    _ = s.run(ann, "look")
+    logged(mut s, ["look [get_stone] minecraft:story/root minecraft:story/root 1", "shown TASK WOODEN_PICKAXE true true false", "none null"], "what it is")
+    completes(mut s, ann)
+    undone(mut s, ann)
+    by_itself(mut s, ann)
+
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

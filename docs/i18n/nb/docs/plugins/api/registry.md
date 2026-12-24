@@ -67,6 +67,38 @@ int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t
 
 Returnerer 0 når kallet lykkes.
 
+## advancement_list
+
+Alle advancements som finnes, også de som bare gir oppskrifter.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 318 | 1.21 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_advancement_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. En NBT-liste med ID-en til hver av dem, i rekkefølgen serveren har dem.
+
+## advancement_read
+
+Hva en advancement er: hvordan den vises, hvor den er i treet sitt og hva som skal til. `not_found` hvis ingen har denne ID-en.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 319 | 1.21 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_advancement_read(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `id` | `str` | ID-en. Standard navnerom er `minecraft`. |
+
+Resultat: `bytes`. En NBT-sammensetning: `id`, `name` slik den står i chatten, `criteria`, en liste med navnene på kriteriene, `requirements`, en liste med lister av dem, der ett fra hver er nok, `parent` hvis den har en, `root` og `children`, som ID-er. En som vises, har også `display` med `title`, `description`, `icon`, `frame` (`task`, `goal` eller `challenge`), `background` hvis den har en, `toast`, `announce`, `hidden`, `x` og `y`.
+
 ## recipe_add
 
 Legger til en oppskrift mens serveren kjører. Den er der til `/reload`, en omstart eller `recipe_remove`. `conflict` hvis det finnes en med samme ID, og `bad_argument` hvis det ikke er en oppskrift.

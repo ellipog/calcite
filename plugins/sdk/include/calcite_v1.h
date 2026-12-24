@@ -570,6 +570,12 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_RELEASE_ITEM 108u
 #define CALCITE_V1_EVENT_PLAYER_STEP 109u
 #define CALCITE_V1_EVENT_RESTART_HANDOFF 112u
+#define CALCITE_V1_EVENT_ITEM_DESPAWN 113u
+#define CALCITE_V1_EVENT_POTION_SPLASH 114u
+#define CALCITE_V1_EVENT_ENTITY_BREED 115u
+#define CALCITE_V1_EVENT_PLAYER_TOTEM 116u
+#define CALCITE_V1_EVENT_SLIME_SPLIT 117u
+#define CALCITE_V1_EVENT_STAND_SWAP 118u
 #define CALCITE_V1_EVENT_MENU_DRAG 120u
 #define CALCITE_V1_EVENT_CREATIVE_SLOT 121u
 #define CALCITE_V1_EVENT_INVENTORY_CLOSE 122u
@@ -612,6 +618,22 @@ extern "C" {
 #define CALCITE_V1_EVENT_WORLD_UNLOAD 171u
 #define CALCITE_V1_EVENT_LECTERN_TAKE 180u
 #define CALCITE_V1_EVENT_BOOK_EDIT 181u
+#define CALCITE_V1_EVENT_PLAYER_GAME_MODE 182u
+#define CALCITE_V1_EVENT_PLAYER_JUMP 183u
+#define CALCITE_V1_EVENT_ELYTRA_BOOST 184u
+#define CALCITE_V1_EVENT_EGG_THROW 185u
+#define CALCITE_V1_EVENT_SIGN_OPEN 186u
+#define CALCITE_V1_EVENT_DEEP_SLEEP 187u
+#define CALCITE_V1_EVENT_FLOWER_POT 188u
+#define CALCITE_V1_EVENT_MOVE_FAILED 189u
+#define CALCITE_V1_EVENT_PLAYER_VELOCITY 190u
+#define CALCITE_V1_EVENT_PLAYER_RIPTIDE 191u
+#define CALCITE_V1_EVENT_ADVANCEMENT_DONE 192u
+#define CALCITE_V1_EVENT_ADVANCEMENT_CRITERION 193u
+#define CALCITE_V1_EVENT_BLOCK_HARVEST 194u
+#define CALCITE_V1_EVENT_BUCKET_ENTITY 195u
+#define CALCITE_V1_EVENT_RECIPE_DISCOVER 196u
+#define CALCITE_V1_EVENT_INVENTORY_SLOT_CHANGE 197u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -1679,7 +1701,12 @@ typedef struct CalciteHostV1 {
     int32_t (*server_data_version)(void* host, uint64_t ctx, int32_t* out);
     int32_t (*item_parse)(void* host, uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*command_names)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_318[7];
+    int32_t (*advancement_list)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*advancement_read)(void* host, uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_advancement_read)(void* host, uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_advancement_change)(void* host, uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
+    void* reserved_322[2];
+    int32_t (*registry_names)(void* host, uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
     int32_t (*menu_info)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
     int32_t (*inventory_find)(void* host, uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint64_t* out);
     int32_t (*inventory_read)(void* host, uint64_t ctx, uint64_t inventory, uint8_t* out_ptr, size_t out_cap);
@@ -1694,7 +1721,7 @@ typedef struct CalciteHostV1 {
     int32_t (*player_set_cooldown)(void* host, uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
     int32_t (*container_revision)(void* host, uint64_t ctx, int64_t container, int64_t* out);
     int32_t (*item_upgrade)(void* host, uint64_t ctx, const uint8_t* item_ptr, size_t item_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
-    int32_t (*tag_entries)(void* host, uint64_t ctx, uint32_t registry, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*tag_entries)(void* host, uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*recipe_add)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* recipe_ptr, size_t recipe_len);
     int32_t (*recipe_remove)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
     int32_t (*recipe_reset)(void* host, uint64_t ctx, uint32_t empty);
@@ -1704,7 +1731,7 @@ typedef struct CalciteHostV1 {
     int32_t (*recipe_book_read)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
     int32_t (*recipe_book_change)(void* host, uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
     int32_t (*menu_set_offers)(void* host, uint64_t ctx, uint64_t player, const uint8_t* offers_ptr, size_t offers_len, uint32_t show);
-    void* reserved_349[1];
+    int32_t (*registry_read)(void* host, uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*entity_body)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
     int32_t (*entity_attribute)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*world_entities)(void* host, uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -3259,6 +3286,26 @@ CALCITE_V1_IMPORT("item_parse") int32_t calcite_v1_item_parse(uint64_t ctx, cons
  * after its namespace, as `shop:balance`. A command this call has added is among them. (ID 317)
  */
 CALCITE_V1_IMPORT("command_names") int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Every advancement there is, those that only give recipes too. (ID 318) */
+CALCITE_V1_IMPORT("advancement_list") int32_t calcite_v1_advancement_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* What an advancement is: how it's shown, where it's in its tree and what it takes. `not_found` if
+ * there's none with this ID. (ID 319)
+ */
+CALCITE_V1_IMPORT("advancement_read") int32_t calcite_v1_advancement_read(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+/* How far a player is with an advancement, after what this call has granted and revoked.
+ * `not_found` if there's none with this ID. (ID 320)
+ */
+CALCITE_V1_IMPORT("player_advancement_read") int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+/* Grants a player one criterion of an advancement, or takes it back. The last one an advancement
+ * needs completes it, with its rewards and message. `not_found` if there's no advancement with
+ * this ID. (ID 321)
+ */
+CALCITE_V1_IMPORT("player_advancement_change") int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
+/* The IDs in a registry, a data pack's and a plugin's too, or those of its tags as data packs
+ * define them now. `not_found` if the server has no such registry. Recipes have `recipe_names`.
+ * (ID 324)
+ */
+CALCITE_V1_IMPORT("registry_names") int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
 /* The menu a player has open, with what this call changed of it. Their own inventory is one too,
  * with the number 0. (ID 325)
  */
@@ -3303,8 +3350,10 @@ CALCITE_V1_IMPORT("container_revision") int32_t calcite_v1_container_revision(ui
  * that can't be read. (ID 338)
  */
 CALCITE_V1_IMPORT("item_upgrade") int32_t calcite_v1_item_upgrade(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
-/* The entries of a tag, as data packs define it now. `not_found` if there's no such tag. (ID 339) */
-CALCITE_V1_IMPORT("tag_entries") int32_t calcite_v1_tag_entries(uint64_t ctx, uint32_t registry, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+/* The entries of a tag, as data packs define it now. `not_found` if there's no such registry or
+ * tag. (ID 339)
+ */
+CALCITE_V1_IMPORT("tag_entries") int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
 /* Adds a recipe while the server runs. It's there until `/reload`, a restart or `recipe_remove`.
  * `conflict` if there's one with its ID, and `bad_argument` if it isn't a recipe. (ID 340)
  */
@@ -3333,6 +3382,12 @@ CALCITE_V1_IMPORT("recipe_book_change") int32_t calcite_v1_recipe_book_change(ui
  * for any other. (ID 348)
  */
 CALCITE_V1_IMPORT("menu_set_offers") int32_t calcite_v1_menu_set_offers(uint64_t ctx, uint64_t player, const uint8_t* offers_ptr, size_t offers_len, uint32_t show);
+/* An entry of a registry that data packs define, such as an enchantment, a song or a painting. It
+ * stays the same until the server restarts. `not_found` if there's no such registry or entry, and
+ * `unsupported` for one the server only has the ID of: those the game defines in code, such as
+ * items, and most of what worldgen uses. (ID 349)
+ */
+CALCITE_V1_IMPORT("registry_read") int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
 /* What an entity is right now that its saved data doesn't say, a player too, as an NBT compound:
  * `number`, the ID its packets have; `box`, its bounding box as six doubles; `eyes`, how high its
  * eyes are; `pose`; `vehicle` and `passengers`, by UUID; `flags`, a list of what's so of `water`,

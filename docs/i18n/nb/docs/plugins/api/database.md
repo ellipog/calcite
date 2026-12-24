@@ -62,7 +62,7 @@ int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* 
 | --- | --- | --- |
 | `database` | `u32` | Databasen. |
 | `sql` | `bytes` | Setningene, i UTF-8. |
-| `later` | `bool` | Om den kan fortsette utenfor ticken der den tar lang tid, slik en commit som venter på disken gjør. Svaret har da flagg 4 og et nummer (`u32`) til `database_result`, og andre kall på databasen venter på den. |
+| `later` | `bool` | Om den kan fortsette utenfor ticken der den tar lang tid, slik en commit som venter på disken gjør. Svaret har da flagg 4 og et nummer (`u32`) til `database_result`, og andre kall på databasen venter på den. Et kall fra en native plugin gjør det aldri. |
 
 Resultat: `bytes`. Et svar med hvor mange byte av teksten som er ferdige (`u32`), fram til setningen som mislyktes, hvis en gjorde det.
 
@@ -103,7 +103,7 @@ int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t star
 | `start` | `bool` | Om den begynner på nytt, med verdiene i `values`. Ellers fortsetter den der den stoppet. |
 | `values` | `bytes` | En verdi for hver parameter: en byte for hva den er, og så verdien. 0 er null, 1 et heltall (`i64`), 2 et desimaltall (`f64`), og 3 en tekst og 4 en blob, hver med lengden (`u32`) først. |
 | `most` | `u32` | Den stopper etter raden som får dem over så mange byte, så 0 er én rad. |
-| `later` | `bool` | Om den kan fortsette utenfor ticken der den tar lang tid, slik en commit som venter på disken gjør. Svaret har da flagg 4 og et nummer (`u32`) til `database_result`, og andre kall på databasen venter på den. |
+| `later` | `bool` | Om den kan fortsette utenfor ticken der den tar lang tid, slik en commit som venter på disken gjør. Svaret har da flagg 4 og et nummer (`u32`) til `database_result`, og andre kall på databasen venter på den. Et kall fra en native plugin gjør det aldri. |
 
 Resultat: `bytes`. Et svar med hvor mange kolonner radene har og hvor mange rader det er (`u32` hver), og så verdiene i hver rad, som i `values`. Et desimaltall har teksten SQLite har for det, etter seg, med lengden (`u32`) først.
 
