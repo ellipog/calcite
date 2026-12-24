@@ -62,7 +62,7 @@ int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* 
 | --- | --- | --- |
 | `database` | `u32` | La base de datos. |
 | `sql` | `bytes` | Las sentencias, en UTF-8. |
-| `later` | `bool` | Si puede seguir fuera del tick cuando tarda, como un commit que espera al disco. La respuesta tiene entonces el indicador 4 y un número (`u32`) para `database_result`, y las demás llamadas a la base de datos la esperan. |
+| `later` | `bool` | Si puede seguir fuera del tick cuando tarda, como un commit que espera al disco. La respuesta tiene entonces el indicador 4 y un número (`u32`) para `database_result`, y las demás llamadas a la base de datos la esperan. La llamada de un plugin nativo nunca lo hace. |
 
 Resultado: `bytes`. Una respuesta con cuántos bytes del texto están hechos (`u32`), hasta la sentencia que falló si falló alguna.
 
@@ -103,7 +103,7 @@ int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t star
 | `start` | `bool` | Si empieza de nuevo, con los valores de `values`. Si no, sigue desde donde se detuvo. |
 | `values` | `bytes` | Un valor para cada parámetro: un byte que dice qué es y después el valor. 0 es null, 1 un entero (`i64`), 2 un número con decimales (`f64`), y 3 un texto y 4 un blob, cada uno con su longitud (`u32`) delante. |
 | `most` | `u32` | Se detiene tras la fila con la que superan esta cantidad de bytes, así que 0 es una fila. |
-| `later` | `bool` | Si puede seguir fuera del tick cuando tarda, como un commit que espera al disco. La respuesta tiene entonces el indicador 4 y un número (`u32`) para `database_result`, y las demás llamadas a la base de datos la esperan. |
+| `later` | `bool` | Si puede seguir fuera del tick cuando tarda, como un commit que espera al disco. La respuesta tiene entonces el indicador 4 y un número (`u32`) para `database_result`, y las demás llamadas a la base de datos la esperan. La llamada de un plugin nativo nunca lo hace. |
 
 Resultado: `bytes`. Una respuesta con cuántas columnas tienen las filas y cuántas filas hay (`u32` cada uno), y después los valores de cada fila, como en `values`. Un número con decimales lleva detrás el texto que le da SQLite, con su longitud (`u32`) delante.
 

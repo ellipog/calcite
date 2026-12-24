@@ -1,13 +1,13 @@
 module jrt.plugins
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{ACTION, ASYNC_PLAYER_CHAT_EVENT, BLOCK_FACE, CRAFT_SERVER, EQUIPMENT_SLOT, EVENT_RESULT, FILE, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INVALID_PLUGIN_EXCEPTION, INVOCATION_TARGET_EXCEPTION, JAVA_PLUGIN, LINKED_HASH_MAP, PERMISSION_DEFAULT, PLAYER_COMMAND_PREPROCESS_EVENT, PLAYER_INTERACT_EVENT, PLAYER_JOIN_EVENT, PLAYER_MOVE_EVENT, PLAYER_QUIT_EVENT, PLAYER_RESPAWN_EVENT, PLAYER_RESPAWN_EVENT_RESPAWN_REASON, PLAYER_TELEPORT_EVENT, PLUGIN_DESCRIPTION_FILE, PLUGIN_DISABLE_EVENT, PLUGIN_ENABLE_EVENT, QUIT_REASON, SIMPLE_PLUGIN_MANAGER, TELEPORT_CAUSE}
+import jrt.classes.{ACTION, ASYNC_PLAYER_CHAT_EVENT, BLOCK_FACE, CRAFT_SERVER, EQUIPMENT_SLOT, EVENT_RESULT, FILE, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INVALID_PLUGIN_EXCEPTION, INVOCATION_TARGET_EXCEPTION, JAVA_PLUGIN, LINKED_HASH_MAP, PERMISSION_DEFAULT, PLAYER_COMMAND_PREPROCESS_EVENT, PLAYER_INTERACT_EVENT, PLAYER_JOIN_EVENT, PLAYER_MOVE_EVENT, PLAYER_POST_RESPAWN_EVENT, PLAYER_QUIT_EVENT, PLAYER_RESPAWN_EVENT, PLAYER_RESPAWN_EVENT_RESPAWN_REASON, PLAYER_TELEPORT_EVENT, PLUGIN_DESCRIPTION_FILE, PLUGIN_DISABLE_EVENT, PLUGIN_ENABLE_EVENT, QUIT_REASON, SIMPLE_PLUGIN_MANAGER, TELEPORT_CAUSE}
 import jrt.command_map.{sync_commands}
 import jrt.commands.{CommandPlan, add_command, complete_line, find_command, owner_of as command_owner, run_line}
 import jrt.enums_bukkit.{default_named, find_constant, known}
-import jrt.events.{CAUSE, CLICK_POINT, FROM, MESSAGE, TO, fire, full_name, is_cancelled, is_click_cancelled, new_event, unregister_all_of}
+import jrt.events.{CAUSE, CLICK_POINT, FROM, MESSAGE, TO, fire, full_name, is_cancelled, is_click_cancelled, is_heard, new_event, unregister_all_of}
 import jrt.game.{PLUGINS, add_to, all_plugins, array_of, component, jar_of, json_of, list_in, listed, log_thrown, plugin_of, plugin_with, set_listed, text_list}
-import jrt.outside.{Place, Uuid}
+import jrt.outside.{Comeback, Place, Uuid}
 import jrt.file_systems.{at_exit}
 import jrt.lang
 import jrt.logging.{logger_name as name_of_logger, new_logger}
@@ -638,6 +638,7 @@ pub fn enable_all(vm: mut Vm) {
         let begin = vm.starters[i]
         begin(mut vm)
     }
+    vm.is_set_up = true
     tell_started(mut vm)
     sync_commands(mut vm)
 }
@@ -799,6 +800,11 @@ pub fn disable(vm: mut Vm, plugin: Ref) {
 /// Runs a line without its `/`, and says whether it's one of the plugin's commands.
 pub fn run_command(vm: mut Vm, who: Who, line: String) -> bool {
     let from = sender(mut vm, who)
+    return run_from(mut vm, from, line)
+}
+
+/// The same for a sender's object.
+pub fn run_from(vm: mut Vm, from: Ref, line: String) -> bool {
     match run_line(mut vm, from, line) {
         ok(ran) => return ran,
         err(e) => {
@@ -824,6 +830,9 @@ pub fn complete_command(vm: mut Vm, who: Who, line: String) -> List<String> {
 pub fn tick(vm: mut Vm) {
     let now = vm.host.now_millis()
     vm.ticks += 1
+    if not vm.came_back.is_empty() {
+        tell_back(mut vm)
+    }
     run_due(mut vm, now)
     sync_commands(mut vm)
     for i in 0..vm.tickers.len() {
@@ -923,14 +932,29 @@ pub fn player_teleport(vm: mut Vm, who: Uuid, from: Place, to: Place, cause: str
     return moving(mut vm, PLAYER_TELEPORT_EVENT, who, from, to, cause)
 }
 
-/// What a player respawns at, and why.
-pub struct Comeback {
-    pub is_bed: bool = false
-    pub is_anchor: bool = false
-    /// Whether the bed or the anchor they had is gone.
-    pub is_missing: bool = false
-    /// Whether they come from the End's credits.
-    pub ends: bool = false
+// What both events of a respawn say of it.
+fn put_comeback(vm: mut Vm, event: Ref, how: Comeback) {
+    let why = known(mut vm, PLAYER_RESPAWN_EVENT_RESPAWN_REASON, if how.ends { "END_PORTAL" } else if how.is_asked { "PLUGIN" } else { "DEATH" })
+    vm.put_r(event, 3, why)
+    vm.put_i(event, 2, int(how.is_bed))
+    vm.put_i(event, 3, int(how.is_anchor))
+    vm.put_i(event, 4, int(how.is_missing))
+}
+
+/// Paper's event for a player who's back. The server has them back within the tick they respawn in, so
+/// it's told as the next one begins.
+fn tell_back(vm: mut Vm) {
+    let all = vm.came_back.copy()
+    vm.came_back.clear()
+    for (who, how) in all {
+        let here = vm.host.place_of(who) else continue
+        let player = player_ref(mut vm, who)
+        let event = new_event(mut vm, PLAYER_POST_RESPAWN_EVENT, player)
+        let at = location_at(mut vm, here)
+        vm.put_r(event, 2, at)
+        put_comeback(mut vm, event, how)
+        give(mut vm, event)
+    }
 }
 
 /// A player respawns at a place. Gives where the plugin wants them.
@@ -939,14 +963,14 @@ pub fn player_respawn(vm: mut Vm, who: Uuid, at: Place, how: Comeback) -> Place 
     let event = new_event(mut vm, PLAYER_RESPAWN_EVENT, player)
     let there = location_at(mut vm, at)
     vm.put_r(event, 2, there)
-    let is_asked = vm.asked_back.contains(who)
+    var full = how
+    full.is_asked = vm.asked_back.contains(who)
     vm.asked_back.retain(|w| w != who)
-    let why = known(mut vm, PLAYER_RESPAWN_EVENT_RESPAWN_REASON, if how.ends { "END_PORTAL" } else if is_asked { "PLUGIN" } else { "DEATH" })
-    vm.put_r(event, 3, why)
-    vm.put_i(event, 2, int(how.is_bed))
-    vm.put_i(event, 3, int(how.is_anchor))
-    vm.put_i(event, 4, int(how.is_missing))
+    put_comeback(mut vm, event, full)
     give(mut vm, event)
+    if is_heard(mut vm, PLAYER_POST_RESPAWN_EVENT) {
+        vm.came_back.push((who, full))
+    }
     let now = place_in(mut vm, event, 2)
     return now ?? at.copy()
 }

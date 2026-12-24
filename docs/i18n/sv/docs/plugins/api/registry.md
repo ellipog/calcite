@@ -67,6 +67,38 @@ int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t
 
 Returnerar 0 vid framgång.
 
+## advancement_list
+
+Alla framsteg som finns, även de som bara ger recept.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 318 | 1.21 | server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_advancement_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. En NBT-lista med id:t för vart och ett, i den ordning servern har dem.
+
+## advancement_read
+
+Vad ett framsteg är: hur det visas, var i sitt träd det är och vad som krävs. `not_found` om inget har detta id.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 319 | 1.21 | server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_advancement_read(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `id` | `str` | Dess id. Namnrymden är som standard `minecraft`. |
+
+Resultat: `bytes`. En NBT-sammansättning: `id`, `name` som det står i chatten, `criteria`, en lista med kriteriernas namn, `requirements`, en lista med listor av dem, där ett ur varje räcker, `parent` om det har ett, `root` och `children`, som id. Ett som visas har också `display` med `title`, `description`, `icon`, `frame` (`task`, `goal` eller `challenge`), `background` om det har en, `toast`, `announce`, `hidden`, `x` och `y`.
+
 ## recipe_add
 
 Lägger till ett recept medan servern körs. Det finns kvar till `/reload`, en omstart eller `recipe_remove`. `conflict` om det finns ett med samma ID, och `bad_argument` om det inte är ett recept.

@@ -67,6 +67,38 @@ int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t
 
 Returns 0 on success.
 
+## advancement_list
+
+Every advancement there is, those that only give recipes too.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 318 | 1.21 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_advancement_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: `bytes`. An NBT list with the ID of each, in the order the server has them.
+
+## advancement_read
+
+What an advancement is: how it's shown, where it's in its tree and what it takes. `not_found` if there's none with this ID.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 319 | 1.21 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_advancement_read(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `id` | `str` | Its ID. The namespace defaults to `minecraft`. |
+
+Result: `bytes`. An NBT compound: `id`, `name` as chat shows it, `criteria`, a list of their names, `requirements`, a list of lists of them, one of each being enough, `parent` if it has one, `root` and `children`, by ID. One that's shown also has `display` with `title`, `description`, `icon`, `frame` (`task`, `goal` or `challenge`), `background` if it has one, `toast`, `announce`, `hidden`, `x` and `y`.
+
 ## recipe_add
 
 Adds a recipe while the server runs. It's there until `/reload`, a restart or `recipe_remove`. `conflict` if there's one with its ID, and `bad_argument` if it isn't a recipe.
