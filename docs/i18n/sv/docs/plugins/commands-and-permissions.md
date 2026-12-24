@@ -214,7 +214,7 @@ En klient kompletterar och kontrollerar ett kommando utifrån det kommandoträd 
 
 | Nyckel | Innehåller |
 | --- | --- |
-| `commands` | En lista med handtagen som `command_register` returnerade för kommandona. |
+| `commands` | En lista med handtagen som `command_register` returnerade för kommandona. Ett träd vars noder har `names` behöver ingen. |
 | `nodes` | En lista med trädets noder, med själva kommandot först. Är den tom får spelaren inte se kommandot. |
 
 En nod är ett compound:
@@ -228,6 +228,8 @@ En nod är ett compound:
 | `restricted` | Byten 1 om vissa spelare inte får använda det. Klienten frågar då innan ett klick i chatten kör det. |
 | `children` | Indexen i `nodes` för de noder som kan följa. |
 | `redirect` | Index för den nod vars barn följer efter den här, eller -1 för alla kommandon som finns, som efter `execute run`. |
+| `names` | Namnen på de kommandon som ett ord visas som, så som de står i händelsens `commands`. De kan vara vems som helst. Ett namn som ingen har visas också, men kan inte köras. |
+| `adds` | Byten 1 för att lägga nodens `children` bredvid det som kommandona redan har, i stället för att ersätta det. |
 
 Servern läser fortfarande kommandot som det registrerades, så det här avgör inte vem som får köra det. Ett träd som ingen klient kan använda, till exempel ett som går i cirkel eller har en parser som inte finns, utelämnas med en varning i loggen. Spelaren ser då de argument som kommandot registrerades med. Alla träd för en spelare kan ha 8 192 noder tillsammans.
 

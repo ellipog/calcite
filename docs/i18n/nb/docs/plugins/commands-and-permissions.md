@@ -214,7 +214,7 @@ En klient fullfører og sjekker en kommando ut fra kommandotreet serveren sender
 
 | Nøkkel | Inneholder |
 | --- | --- |
-| `commands` | En liste over håndtakene `command_register` returnerte for kommandoene. |
+| `commands` | En liste over håndtakene `command_register` returnerte for kommandoene. Et tre der noder har `names`, trenger ingen. |
 | `nodes` | En liste over nodene i treet, med selve kommandoen først. Er den tom, får ikke spilleren se kommandoen. |
 
 En node er en compound:
@@ -228,6 +228,8 @@ En node er en compound:
 | `restricted` | Byten 1 hvis noen spillere ikke kan bruke den. Klienten spør da før et klikk i chatten kjører den. |
 | `children` | Indeksene i `nodes` til nodene som kan følge etter. |
 | `redirect` | Indeksen til noden med de barna som følger etter denne, eller -1 for alle kommandoene som finnes, som etter `execute run`. |
+| `names` | Navnene på kommandoene et ord vises som, slik de står i `commands` i hendelsen. De kan være hvem som helst sine. Et navn ingen har, vises også, men kan ikke kjøres. |
+| `adds` | Byten 1 for å legge nodens `children` ved siden av det kommandoene har fra før, i stedet for å erstatte det. |
 
 Serveren leser fortsatt kommandoen slik den ble registrert, så dette avgjør ikke hvem som kan kjøre den. Et tre ingen klient kan bruke, for eksempel et som går i ring eller har en parser som ikke finnes, utelates med en advarsel i loggen. Spilleren ser da argumentene kommandoen ble registrert med. Alle trærne til én spiller kan ha 8192 noder til sammen.
 

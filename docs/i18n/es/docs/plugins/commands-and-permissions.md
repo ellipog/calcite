@@ -214,7 +214,7 @@ Un cliente completa y comprueba un comando con el árbol de comandos que le env�
 
 | Clave | Contiene |
 | --- | --- |
-| `commands` | Una lista con los handles que devolvió `command_register` para los comandos. |
+| `commands` | Una lista con los handles que devolvió `command_register` para los comandos. Un árbol cuyos nodos tienen `names` no la necesita. |
 | `nodes` | Una lista con los nodos del árbol, el propio comando primero. Si está vacía, el comando no se muestra al jugador. |
 
 Un nodo es un compuesto:
@@ -228,6 +228,8 @@ Un nodo es un compuesto:
 | `restricted` | El byte 1 si algunos jugadores no pueden usarlo. El cliente pregunta entonces antes de que un clic en el chat lo ejecute. |
 | `children` | Los índices en `nodes` de los nodos que pueden seguir. |
 | `redirect` | El índice del nodo cuyos hijos siguen a este, o -1 para todos los comandos que hay, como después de `execute run`. |
+| `names` | Los nombres de los comandos como los que se muestra una palabra, tal como están en el `commands` del evento. Pueden ser de cualquiera. Un nombre que nadie tiene también se muestra, pero no se puede ejecutar. |
+| `adds` | El byte 1 para poner los `children` del nodo junto a lo que esos comandos ya tienen, y no en su lugar. |
 
 El servidor sigue leyendo el comando como se registró, así que esto no decide quién puede ejecutarlo. Un árbol que ningún cliente podría usar, como uno que da vueltas en círculo o tiene un parser que no existe, se omite con un aviso en el registro. El jugador ve entonces los argumentos con los que se registró el comando. Todos los árboles de un jugador pueden tener 8192 nodos en total.
 
