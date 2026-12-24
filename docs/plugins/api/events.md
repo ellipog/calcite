@@ -3824,7 +3824,7 @@ The cracks on a block that's being mined, or on a door a zombie breaks, change.
 
 ## spawn_change
 
-A world's spawn point moved.
+A world's spawn point moved, or a plugin put it where it was already.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |

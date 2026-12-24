@@ -3824,7 +3824,7 @@ Sprekkene i en blokk noen hogger på, eller i en dør en zombie ødelegger, endr
 
 ## spawn_change
 
-Startpunktet til en verden er flyttet.
+Startpunktet til en verden ble flyttet, eller en plugin satte det der det alt var.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
