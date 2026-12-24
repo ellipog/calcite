@@ -73,6 +73,7 @@ En spelare anslöt och är i världen. Spelare som förts över av en hot restar
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `message` | `text` | ja | Anslutningsmeddelandet, utelämnat för att inte skicka något. Valfritt. |
+| `to_player` | `bool` | ja | Skickas aldrig. Sätt den till true för att meddelandet också ska gå till spelaren som anslöt, som annars inte får det, som i vanilla. Sedan 1.23. Valfritt. |
 
 ## player_quit
 

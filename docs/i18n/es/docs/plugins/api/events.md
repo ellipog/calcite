@@ -73,6 +73,7 @@ Un jugador se unió y ya está en el mundo. Para los jugadores traspasados en un
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `message` | `text` | sí | El mensaje de entrada. Si se omite, no se envía ninguno. Opcional. |
+| `to_player` | `bool` | sí | Nunca se envía. Ponlo en true para que el mensaje llegue también al jugador que se unió, a quien si no, como en vanilla, no se le envía. Desde la 1.23. Opcional. |
 
 ## player_quit
 

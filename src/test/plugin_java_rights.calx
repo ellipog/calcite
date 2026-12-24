@@ -1,0 +1,116 @@
+/// Two converted plugins, each in a bundle of its own, on a live server (CAL-2835). What they send the console is
+/// there without a name before it, and what they answer RCON with goes there alone (D2928). A message somebody
+/// joins with is sent to them too if a plugin set it (D2929).
+module test.plugin_java_rights
+
+import protocol.play.{ClientboundSystemChat}
+import protocol.wire.{Reader}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{leave_heard}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const RANKS: str = #"
+command speak
+  Bukkit.getConsoleSender().sendMessage("§6Gold §land bold")
+  Bukkit.getConsoleSender().sendMessage("one\ntwo")
+  sender.sendMessage("§afor who asked\n§bin two lines")
+  sender.sendMessage(sender.getName())
+  log "a line of the log"
+on PlayerJoinEvent
+  if e.getPlayer().getName().equals("Ann")
+    e.setJoinMessage("§eWelcome back, Ann")
+  end
+"#
+
+const SHOPS: str = #"
+on PlayerJoinEvent
+  log "joins with", e.getJoinMessage()
+"#
+
+fn chat(packets: List<(String, List<u8>)>) -> List<String> {
+    var out = List<String>()
+    for (name, body) in packets {
+        if name != "system_chat" { continue }
+        var r = Reader.new(body.copy())
+        out.push(ClientboundSystemChat.read(mut r)!.content.to_json())
+    }
+    return out
+}
+
+/// Lets `name` join, and gives who they are here and all they're sent as they do.
+fn come(s: mut Server, name: String) -> (usize, List<String>) {
+    let at = s.rig.configure(name)
+    s.rig.clients[at].play_bytes = some([])
+    s.rig.finish_join(at)
+    s.rig.tick_n(3)
+    return (at, chat(s.sent(at)))
+}
+
+fn console(s: mut Server, line: str) -> String {
+    s.rig.server.rcon(String(line))
+    let answer = s.rig.server.rcon_reply()
+    s.rig.settle()
+    s.rig.tick_n(2)
+    s.listen()
+    return answer
+}
+
+fn joins(s: mut Server) {
+    // Ann's is set, so Ann has it too, and once, with two bundles that hear of it.
+    let (ann, hers) = come(mut s, "Ann")
+    let count = hers.filter(|m| m.contains("Welcome back")).len()
+    s.want(count == 1, "Ann is told {hers} as they join")
+    s.logged("joins with §eWelcome back, Ann")
+    // Bob's is as Minecraft has it, so Bob doesn't.
+    _ = s.sent(ann)
+    let (bob, theirs) = come(mut s, "Bob")
+    s.want(not theirs.any(|m| m.contains("joined")), "Bob is told {theirs} as they join")
+    let heard = chat(s.sent(ann))
+    s.want(heard.filter(|m| m.contains("multiplayer.player.joined")).len() == 1, "Ann is told {heard} as Bob joins")
+    _ = leave_heard(mut s.rig, ann, bob)
+    s.rig.tick_n(3)
+}
+
+fn speaks(s: mut Server) {
+    s.log.clear()
+    let answer = console(mut s, "speak")
+    s.want(answer == "§afor who asked\n§bin two lines\nRcon\n", "RCON is told {answer}")
+    let logged = s.log.copy()
+    s.want(logged.contains(String("[ranks] a line of the log")) and logged.contains(String("Gold and bold")) and logged.contains(String("one\ntwo")), "the log as RCON asks: {logged}")
+    s.want(not logged.any(|l| l.contains("who asked")), "RCON's answer is in the log: {logged}")
+    // A command of the console's own.
+    s.log.clear()
+    s.rig.server.command("speak")
+    s.rig.tick_n(3)
+    s.listen()
+    let said = s.log.copy()
+    s.want(said.contains(String("Gold and bold")) and said.contains(String("for who asked\nin two lines")) and said.contains(String("CONSOLE")), "the console: {said}")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    for (name, code) in [("Ranks", RANKS), ("Shops", SHOPS)] {
+        let from = join(dir.copy(), "{name}.jar")
+        write(from, plugin_jar(name, code))!
+        let told = convert(calx, [from], join(plugins, "{name}.calcite"))
+        assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    }
+    var s = Server.start(dir.copy(), plugins: 2)
+    s.rig.tick_n(2)
+    joins(mut s)
+    speaks(mut s)
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}
