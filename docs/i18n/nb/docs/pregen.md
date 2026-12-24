@@ -79,4 +79,4 @@ Kortet må ha en driver med OpenCL, som følger med den vanlige skjermkortdriver
 
 Ingenting venter på skjermkortet. En chunk det ikke rekker, genereres på prosessoren. Finnes det ikke noe skjermkort eller noen driver, sier serveren hvorfor og genererer alt på prosessoren. Driveren kjører i en egen prosess, så serveren fortsetter selv om den krasjer eller henger: Den prøver kortet igjen etter noen sekunder og lar det være etter tre feil på rad.
 
-Noen chunker genereres alltid på prosessoren: de som ligger inntil chunker fra en eldre versjon og blandes med dem, og de i en dimensjon der datapakken bruker noe skjermkortet ikke kan regne ut nøyaktig. Når en hel dimensjon holdes utenfor, står det i loggen, sammen med grunnen.
+Noen chunker genereres alltid på prosessoren: de som ligger inntil chunker fra en eldre versjon og blandes med dem, og de i en dimensjon der datapakken bruker noe skjermkortet ikke kan regne ut nøyaktig. Med noen datapakker gjør kortet bare en del av terrenget i en dimensjon, og sparer mindre. Når en dimensjon holdes utenfor eller bare gjøres delvis, står det i loggen, sammen med grunnen.

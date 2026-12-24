@@ -79,4 +79,4 @@ A card needs a driver with OpenCL, which comes with the usual graphics driver on
 
 Nothing waits for the card. A chunk it hasn't finished in time is generated on the processor. If there's no card or driver, the server says why and generates everything on the processor. The driver runs in a process of its own, so if it crashes or hangs, the server carries on: it tries the card again after a few seconds, and leaves it alone after three failures in a row.
 
-Some chunks are always generated on the processor: those beside chunks from an older version, which are blended into them, and those of a dimension whose data pack uses something the card can't do exactly. The log says when a whole dimension is left out, and why.
+Some chunks are always generated on the processor: those beside chunks from an older version, which are blended into them, and those of a dimension whose data pack uses something the card can't do exactly. With some data packs the card does only a part of a dimension's terrain, and saves less. The log says when a dimension is left out or only done in part, and why.

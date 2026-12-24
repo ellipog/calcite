@@ -79,4 +79,4 @@ A placa precisa de um driver com OpenCL, que no Windows vem com o driver de víd
 
 Nada espera pela placa. Um chunk que ela não termina a tempo é gerado no processador. Se não houver placa ou driver, o servidor diz por quê e gera tudo no processador. O driver roda em um processo próprio, então, se ele travar ou falhar, o servidor continua funcionando: tenta usar a placa de novo após alguns segundos e desiste dela depois de três falhas seguidas.
 
-Alguns chunks são sempre gerados no processador: os que ficam ao lado de chunks de uma versão mais antiga, que são mesclados com eles, e os de uma dimensão cujo pacote de dados usa algo que a placa não consegue calcular com exatidão. Quando uma dimensão inteira fica de fora, o log informa isso e o motivo.
+Alguns chunks são sempre gerados no processador: os que ficam ao lado de chunks de uma versão mais antiga, que são mesclados com eles, e os de uma dimensão cujo pacote de dados usa algo que a placa não consegue calcular com exatidão. Com alguns pacotes de dados, a placa faz só uma parte do terreno de uma dimensão e economiza menos. Quando uma dimensão fica de fora ou é feita só em parte, o log informa isso e o motivo.

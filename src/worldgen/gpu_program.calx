@@ -429,6 +429,8 @@ pub fn translate(p: Program, root: usize, low: i32, height: i32, facts: FillFact
             },
             err(e) => no_fill = e,
         }
+    } else {
+        no_fill = String("its blocks or its aquifers aren't ones the card can place")
     }
     let stride = if let l = fill { l.cells + 1 + l.cell_count * 2 } else { corner_words }
     var text = List<String>()
@@ -1404,11 +1406,80 @@ impl Writer {
 
 // The least `s` is from 0, or 0 where it may be that or isn't known.
 fn least(p: Program, s: usize) -> f64 {
-    let (lo, hi) = p.range_of(s)
-    if not p.always_finite(s) or (lo <= 0.0f32 and hi >= 0.0f32) {
+    if not p.always_finite(s) {
         return 0.0
     }
-    return f64(lo.abs().min(hi.abs()))
+    let (lo, hi) = extent(p, s, 0)
+    return if lo > 0.0 { lo } else if hi < 0.0 { -hi } else { 0.0 }
+}
+
+// What `s` is between, nearer than the program's own range where it's a spline, however it's kept
+// and whatever it's blended with: vanilla's Overworld divides by one that's never near 0, though its
+// range, worked out as if each step were for itself, goes to both sides. `s` is a number everywhere.
+fn extent(p: Program, s: usize, deep: usize) -> (f64, f64) {
+    let (lo, hi) = p.range_of(s)
+    let (a, b) = (f64(lo), f64(hi))
+    if a > 0.0 or b < 0.0 or deep > 8 {
+        return (a, b)
+    }
+    let (c, d) = match p.samplers[s] {
+        Caching { input, .. } => extent(p, input, deep + 1),
+        SliceY { input, .. } => extent(p, input, deep + 1),
+        Lerp { alpha, first, second } => blended(p, alpha, extent(p, first, deep + 1), extent(p, second, deep + 1)) ?? (a, b),
+        LerpConstFirst { alpha, first, second } => blended(p, alpha, (f64(first), f64(first)), extent(p, second, deep + 1)) ?? (a, b),
+        LerpConstSecond { alpha, first, second } => blended(p, alpha, extent(p, first, deep + 1), (f64(second), f64(second))) ?? (a, b),
+        Spline { curve, .. } => curve_extent(p, curve) ?? (a, b),
+        _ => (a, b),
+    }
+    return (a.max(c), b.min(d))
+}
+
+// What's between `f` and `l`, by a part of the way that's from 0 to 1.
+fn blended(p: Program, alpha: usize, f: (f64, f64), l: (f64, f64)) -> (f64, f64)? {
+    let (lo, hi) = p.range_of(alpha)
+    if lo < 0.0f32 or hi > 1.0f32 {
+        return none
+    }
+    return some(with_room(f.0.min(l.0), f.1.max(l.1)))
+}
+
+// Room for each step's rounding.
+fn with_room(lo: f64, hi: f64) -> (f64, f64) {
+    let room = (lo.abs() + hi.abs()) * 0.00001
+    return (lo - room, hi + room)
+}
+
+// What a curve is between: its points' values, as it goes from one to the next without passing
+// either where it's level at both; as far past them as its slopes there take it, 4/27 of the way
+// between the two at most; and on from its ends as far as what it's of goes.
+fn curve_extent(p: Program, c: usize) -> (f64, f64)? {
+    let Points { sampler, locations, derivatives, values, .. } = p.curves[c] else {
+        if let Constant(v) = p.curves[c] {
+            return some((f64(v), f64(v)))
+        }
+        return none
+    }
+    let at = p.floats[locations].copy()
+    let slopes = p.floats[derivatives].copy()
+    let kids = p.lists[values].copy()
+    if kids.is_empty() or at.len() != kids.len() or slopes.len() != kids.len() or not p.always_finite(sampler) {
+        return none
+    }
+    var lo = f64.INFINITY
+    var hi = -f64.INFINITY
+    for k in kids {
+        let (a, b) = curve_extent(p, k) ?? { return none }
+        lo = lo.min(a)
+        hi = hi.max(b)
+    }
+    let (from, to) = p.range_of(sampler)
+    let last = kids.len() - 1
+    var past = f64(slopes[0].abs()) * f64(at[0] - from).max(0.0) + f64(slopes[last].abs()) * f64(to - at[last]).max(0.0)
+    for i in 0..last {
+        past = past.max(f64(slopes[i].abs() + slopes[i + 1].abs()) * f64((at[i + 1] - at[i]).abs()) * 4.0 / 27.0)
+    }
+    let (a, b) = with_room(lo - past, hi + past)
+    return if a.is_finite() and b.is_finite() { some((a, b)) } else { none }
 }
 
 // A product where one side may be infinite and the other 0.

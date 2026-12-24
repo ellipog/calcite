@@ -79,4 +79,4 @@ Kortet behöver en drivrutin med OpenCL, som följer med den vanliga grafikdrivr
 
 Ingenting väntar på grafikkortet. En chunk som det inte hinner med genereras på processorn. Finns det inget grafikkort eller ingen drivrutin säger servern varför och genererar allt på processorn. Drivrutinen körs i en egen process, så servern fortsätter även om den kraschar eller hänger sig: den provar kortet igen efter några sekunder och låter det vara efter tre fel i rad.
 
-Vissa chunkar genereras alltid på processorn: de som ligger intill chunkar från en äldre version och blandas med dem, och de i en dimension vars datapaket använder något som grafikkortet inte kan räkna ut exakt. När en hel dimension lämnas utanför står det i loggen, tillsammans med orsaken.
+Vissa chunkar genereras alltid på processorn: de som ligger intill chunkar från en äldre version och blandas med dem, och de i en dimension vars datapaket använder något som grafikkortet inte kan räkna ut exakt. Med vissa datapaket gör kortet bara en del av terrängen i en dimension och sparar mindre. När en dimension lämnas utanför eller bara görs till en del står det i loggen, tillsammans med orsaken.
