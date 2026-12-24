@@ -1,0 +1,157 @@
+module jrt.minecraft_trackers
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CLIENTBOUND_ADD_ENTITY_PACKET, MINECRAFT_LIVING_ENTITY, SERVER_ENTITY, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.entities.{here, info, kind_of}
+import jrt.entity_host.{act}
+import jrt.entries.{entry_key}
+import jrt.minecraft_entities.{get_motion, get_uuid, get_x_rot, get_y_rot, position}
+import jrt.minecraft_entity_packets.{new_add_entity, shown_type}
+import jrt.minecraft_handles.{craft_of}
+import jrt.minecraft_living.{head_yaw}
+import jrt.minecraft_places.{pos_of, vec_of}
+import jrt.minecraft_syncher.{get_id}
+import jrt.minecraft_tags.{tag_id}
+import jrt.players.{eye_height}
+import jrt.traits.{set_state}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// What the game asks an entity of a plugin's own class now and then, and what it says where the class has nothing to
+// say: how clients first hear of it, whether it stays on what goes under water, whether its eyes are in water, and
+// how it jumps.
+
+/// Which entity a tracker is of.
+const OF: usize = 0
+
+fn add_packet(vm: mut Vm, this: Ref, of: Ref, at: (f64, f64, f64), data: i32) ! Thrown {
+    let id = try get_id(mut vm, of)
+    let uuid = try get_uuid(mut vm, of)
+    // Its class can say it's of another type.
+    let kind = try (vm.hooks.own_type)(mut vm, of)
+    let motion = try get_motion(mut vm, of)
+    let (pitch, yaw, head) = (try get_x_rot(mut vm, of), try get_y_rot(mut vm, of), try head_yaw(mut vm, of))
+    try new_add_entity(mut vm, this, id, uuid, at.0, at.1, at.2, pitch, yaw, kind, data, motion, f64(head))
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundAddEntityPacket.<init>(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/server/level/ServerEntity;)V
+pub fn add_packet_tracked(vm: mut Vm, this: Ref, of: Ref, tracker: Ref) ! Thrown {
+    try add_packet_data(mut vm, this, of, tracker, 0)
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundAddEntityPacket.<init>(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/server/level/ServerEntity;I)V
+pub fn add_packet_data(vm: mut Vm, this: Ref, of: Ref, tracker: Ref, data: i32) ! Thrown {
+    try vm.not_null(of)
+    try vm.not_null(tracker)
+    let spot = try position(mut vm, of)
+    let at = try vec_of(vm, spot)
+    try add_packet(mut vm, this, of, at, data)
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundAddEntityPacket.<init>(Lnet/minecraft/world/entity/Entity;ILnet/minecraft/core/BlockPos;)V
+pub fn add_packet_at(vm: mut Vm, this: Ref, of: Ref, data: i32, pos: Ref) ! Thrown {
+    try vm.not_null(of)
+    try vm.not_null(pos)
+    let (x, y, z) = pos_of(vm, pos)
+    try add_packet(mut vm, this, of, (f64(x), f64(y), f64(z)), data)
+}
+
+/// What clients first hear of one that's alive. Others say more of themselves with it.
+//@ net/minecraft/world/entity/Entity.getAddEntityPacket(Lnet/minecraft/server/level/ServerEntity;)Lnet/minecraft/network/protocol/Packet;
+pub fn usual_add_packet(vm: mut Vm, this: Ref, tracker: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if not vm.is_a(this, MINECRAFT_LIVING_ENTITY) {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Calcite only makes this packet for an entity that's alive")
+    }
+    let made = vm.new_object(CLIENTBOUND_ADD_ENTITY_PACKET)
+    try add_packet_tracked(mut vm, made, this, tracker)
+    return made
+}
+
+// Where a tracker's entity is and how it goes, which here is what clients were told last.
+
+//@ net/minecraft/server/level/ServerEntity.getPositionBase()Lnet/minecraft/world/phys/Vec3;
+pub fn tracked_at(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let of = try vm.get_r(this, OF)
+    return try position(mut vm, of)
+}
+
+//@ net/minecraft/server/level/ServerEntity.getLastSentMovement()Lnet/minecraft/world/phys/Vec3;
+pub fn tracked_motion(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let of = try vm.get_r(this, OF)
+    return try get_motion(mut vm, of)
+}
+
+//@ net/minecraft/server/level/ServerEntity.getLastSentXRot()F
+pub fn tracked_pitch(vm: mut Vm, this: Ref) -> f32 ! Thrown {
+    let of = try vm.get_r(this, OF)
+    return try get_x_rot(mut vm, of)
+}
+
+//@ net/minecraft/server/level/ServerEntity.getLastSentYRot()F
+pub fn tracked_yaw(vm: mut Vm, this: Ref) -> f32 ! Thrown {
+    let of = try vm.get_r(this, OF)
+    return try get_y_rot(mut vm, of)
+}
+
+//@ net/minecraft/server/level/ServerEntity.getLastSentYHeadRot()F
+pub fn tracked_head(vm: mut Vm, this: Ref) -> f32 ! Thrown {
+    let of = try vm.get_r(this, OF)
+    return try head_yaw(mut vm, of)
+}
+
+/// Asks one of a class with a `getAddEntityPacket` or a `getType` of its own what clients are to take it for, and
+/// tells the server. The rest of that packet is the server's.
+pub fn tell_shown(vm: mut Vm, this: Ref, craft: Ref) ! Thrown {
+    let tracker = vm.new_object(SERVER_ENTITY)
+    vm.put_r(tracker, OF, this)
+    let packet = try (vm.hooks.own_shown)(mut vm, this, tracker)
+    let usual = try kind_of(mut vm, craft)
+    var kind = usual.copy()
+    if packet != NULL and vm.class_at(packet) == CLIENTBOUND_ADD_ENTITY_PACKET {
+        let its = try shown_type(mut vm, packet)
+        kind = try entry_key(vm, its)
+    } else {
+        let name = vm.class_name(vm.class_at(this))
+        vm.host.log("WARN", "Clients see an entity of {name} as Calcite tells them of it, since its packet for them is of another kind")
+    }
+    try set_state(mut vm, craft, "shown_as", Tag.String(if kind == usual { String() } else { kind }))
+}
+
+/// Whether those who ride it have to get off as it goes under water.
+//@ net/minecraft/world/entity/Entity.dismountsUnderwater()Z
+pub fn usual_sheds(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    let kind = try kind_of(mut vm, craft)
+    return vm.host.bags.is_tagged("entity_type", "minecraft:dismounts_underwater", kind)
+}
+
+//@ net/minecraft/world/entity/Entity.isEyeInFluid(Lnet/minecraft/tags/TagKey;)Z
+pub fn usual_eyes(vm: mut Vm, this: Ref, tag: Ref) -> bool ! Thrown {
+    try vm.not_null(tag)
+    let id = try tag_id(vm, tag)
+    let craft = try craft_of(mut vm, this)
+    let there = (try info(mut vm, craft)) else return false
+    let up = try eye_height(mut vm, craft)
+    let at = there.place.copy()
+    let state = vm.host.block(at.world, i32.saturate(at.x.floor()), i32.saturate((at.y + up).floor()), i32.saturate(at.z.floor())) else return false
+    let fluid = fluid_in(state) else return false
+    return vm.host.bags.is_tagged("fluid", id, fluid)
+}
+
+// The fluid in a block's state.
+fn fluid_in(state: String) -> String? {
+    let name = state[..state.find("[") ?? state.len()]
+    if name == "minecraft:lava" { return some("minecraft:lava") }
+    let wet = ["minecraft:water", "minecraft:bubble_column", "minecraft:seagrass", "minecraft:tall_seagrass", "minecraft:kelp", "minecraft:kelp_plant"].any(|w| name == w)
+    return if wet or state.contains("waterlogged=true") { some("minecraft:water") } else { none }
+}
+
+/// Off the ground as its kind does it, wherever it is.
+//@ net/minecraft/world/entity/LivingEntity.jumpFromGround()V
+pub fn usual_jump(vm: mut Vm, this: Ref) ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    let who = (try here(mut vm, craft)) else return
+    if vm.host.unborn.any(|u| u.id == who) { return }
+    _ = act(mut vm.host, who, "jump", [])
+}

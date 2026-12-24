@@ -20,8 +20,10 @@ import jrt.minecraft_places.{new_block_pos, new_vec, vec_of}
 import jrt.minecraft_levels.{level_of}
 import jrt.minecraft_moving.{move, set_motion_to}
 import jrt.minecraft_results.{result}
+import jrt.minecraft_trackers.{tell_shown}
 import jrt.minecraft_sounds.{cry_at, event_key}
 import jrt.minecraft_syncher.{define_own}
+import jrt.minecraft_tags.{fluid_tag}
 import jrt.mob_goals.{clear_later, keep_usual}
 import jrt.outside.{Uuid}
 import jrt.players.{entity_ref, get_world, get_yaw}
@@ -42,7 +44,7 @@ import std.nbt.{Tag}
 /// and how many steps it has taken. Then whether it's known how it was as its tick began, and that:
 /// where, its yaw and pitch, and the yaws of its body and its head. Last, what it has said of itself: a bit for
 /// each of what's asked, set once it's been asked, and 8 places higher one for a yes. And how high it stepped up
-/// before its class was asked, or less than nothing.
+/// before its class was asked, or less than nothing, and how many jumps the server has counted.
 const HANDLE: usize = 0
 const CRAFT: usize = 1
 const SOUND: usize = 2
@@ -61,6 +63,7 @@ pub const WAS_BODY: usize = 11
 pub const WAS_HEAD: usize = 12
 const SAID: usize = 13
 const STEPPED: usize = 14
+const JUMPED: usize = 15
 const STEP_HEIGHT: str = "minecraft:step_height"
 
 /// The places of all of them. refs: them, the one whose tick runs, what's kept of the one whose turn it is, the
@@ -103,9 +106,13 @@ const STAYS: i32 = 524288
 const CLICK: i32 = 1048576
 const MOB_CLICK: i32 = 2097152
 const MOUNT: i32 = 4194304
+const JUMP: i32 = 8388608
+const EYES: i32 = 16777216
+const SHEDS: i32 = 33554432
+const SHOWN: i32 = 67108864
 
 /// What of that there's something to do for in each tick, and what the server tells of itself.
-const EACH_TICK: i32 = TICK | TRAVEL | AMBIENT | PLAY_STEP | MOVE | STEP_ON | THOUGHTS | CRY
+const EACH_TICK: i32 = TICK | TRAVEL | AMBIENT | PLAY_STEP | MOVE | STEP_ON | THOUGHTS | CRY | JUMP
 const HURTS: i32 = BLOW | PROOF | HARM
 
 /// The bits of `SAID`: whether it's kept in the world's files, takes portals, can be pushed and stays when everybody
@@ -115,6 +122,8 @@ const PASSES: i32 = 2
 const IS_PUSHED: i32 = 4
 const IS_STAYING: i32 = 8
 const TRIED: i32 = 16
+const HAS_WET_EYES: i32 = 32
+const IS_SHEDDING: i32 = 64
 const YES: u32 = 8
 
 /// How many ticks pass between two looks at what only seldom changes, and at what hardly ever does.
@@ -155,6 +164,7 @@ pub fn look_after(vm: mut Vm, this: Ref, craft: Ref) ! Thrown {
     if has & (CLICK | MOB_CLICK) != 0 { vm.asks_of_click = some(asked_of_click) }
     if has & MOUNT != 0 { vm.asks_of_mount = some(asked_of_mount) }
     if has & PLAY_STEP != 0 { try set_state(mut vm, craft, "steps_heard", Tag.Byte(0)) }
+    if has & JUMP != 0 { try set_state(mut vm, craft, "jumps_itself", Tag.Byte(0)) }
     if has != 0 {
         let o = vm.new_object(ALIVE_ENTITY)
         vm.put_r(o, HANDLE, this)
@@ -186,6 +196,10 @@ fn own_ways(vm: mut Vm, this: Ref) -> i32 ! Thrown {
     if (try (vm.hooks.has_own_step_up)(mut vm, this)) != 0 { has |= STEP_UP }
     if (try (vm.hooks.has_own_saved)(mut vm, this)) != 0 or (try (vm.hooks.has_own_save)(mut vm, this)) != 0 or (try (vm.hooks.has_own_save_riding)(mut vm, this)) != 0 { has |= SAVE }
     if not vm.is_a(this, MINECRAFT_LIVING_ENTITY) { return has }
+    if (try (vm.hooks.has_own_jump)(mut vm, this)) != 0 { has |= JUMP }
+    if (try (vm.hooks.has_own_eyes)(mut vm, this)) != 0 { has |= EYES }
+    if (try (vm.hooks.has_own_sheds)(mut vm, this)) != 0 { has |= SHEDS }
+    if (try (vm.hooks.has_own_shown)(mut vm, this)) != 0 or (try (vm.hooks.has_own_type)(mut vm, this)) != 0 { has |= SHOWN }
     if (try (vm.hooks.has_own_proof)(mut vm, this)) != 0 { has |= PROOF }
     if (try (vm.hooks.has_own_harm)(mut vm, this)) != 0 { has |= HARM }
     if (try (vm.hooks.has_own_portal)(mut vm, this)) != 0 { has |= PORTAL }
@@ -203,6 +217,16 @@ fn own_ways(vm: mut Vm, this: Ref) -> i32 ! Thrown {
     if (try (vm.hooks.has_own_ambient)(mut vm, this)) != 0 { has |= AMBIENT }
     if (try (vm.hooks.has_own_step_sound)(mut vm, this)) != 0 { has |= STEP }
     return has
+}
+
+/// Before one comes into a world: tells the server what clients are to take it for, where its class says so.
+pub fn show_first(vm: mut Vm, this: Ref, craft: Ref) ! Thrown {
+    for o in kept(mut vm) {
+        if vm.peek_r(o, HANDLE) == this and vm.peek_i(o, HAS) & SHOWN != 0 {
+            try tell_shown(mut vm, this, craft)
+            return
+        }
+    }
 }
 
 fn kept(vm: mut Vm) -> List<Ref> {
@@ -377,6 +401,15 @@ fn turn(vm: mut Vm, o: Ref, craft: Ref, who: Uuid) ! Thrown {
             if has & CRY != 0 { try (vm.hooks.own_cry)(mut vm, this) } else { try usual_cry(mut vm, this) }
         }
     }
+    if has & JUMP != 0 {
+        // The server says when it would have jumped, and how it does is its class's.
+        let jumps = i32.wrap(((try state_of(mut vm, craft, "jumps_tried")) ?? Tag.End).as_int() ?? 0)
+        if jumps != vm.peek_i(o, JUMPED) {
+            vm.put_i(o, JUMPED, jumps)
+            try (vm.hooks.own_jump)(mut vm, this)
+            if (try info(mut vm, craft)) == none { return }
+        }
+    }
     if has & (TRAVEL | MOVE) != 0 {
         let said = look(vm.host, who, "get_state", [("of", Tag.List([Tag.String("sideways"), Tag.String("upwards"), Tag.String("forwards")]))]) ?? Tag.End
         let by = new_vec(mut vm, number(said, "sideways"), number(said, "upwards"), number(said, "forwards"))
@@ -448,6 +481,17 @@ fn ask_all(vm: mut Vm, o: Ref, this: Ref, craft: Ref, has: i32) ! Thrown {
         let can = (try (vm.hooks.own_pushed)(mut vm, this)) != 0
         if says(mut vm, o, IS_PUSHED, can) { try set_state(mut vm, craft, "collides", flag(can)) }
     }
+    if has & EYES != 0 {
+        let water = fluid_tag(mut vm, "WATER")
+        let wet = (try (vm.hooks.own_eyes)(mut vm, this, water)) != 0
+        if says(mut vm, o, HAS_WET_EYES, wet) { try set_state(mut vm, craft, "eyes_in_water", flag(wet)) }
+    }
+    if has & SHEDS != 0 {
+        let does = (try (vm.hooks.own_sheds)(mut vm, this)) != 0
+        if says(mut vm, o, IS_SHEDDING, does) { try set_state(mut vm, craft, "dismounts_underwater", flag(does)) }
+    }
+    // It was asked before it came into the world as well, and may have another answer for those who see it later.
+    if has & SHOWN != 0 and vm.peek_i(o, AGE) != 0 { try tell_shown(mut vm, this, craft) }
     if has & STAYS != 0 {
         let does = try stays(mut vm, this)
         if says(mut vm, o, IS_STAYING, does) { try set_saved_flag(mut vm, "PersistenceRequired", craft, does) }
@@ -779,16 +823,11 @@ fn within(angle: f32) -> f32 {
 // What the game asks its entities on Paper, plugins have an answer of their own to, and nobody asks here. The converter
 // names these for the class they're in.
 
-//@unasked net/minecraft/world/entity/Entity.dismountsUnderwater()Z
-//@unasked net/minecraft/world/entity/Entity.getAddEntityPacket(Lnet/minecraft/server/level/ServerEntity;)Lnet/minecraft/network/protocol/Packet;
 //@unasked net/minecraft/world/entity/Entity.getName()Lnet/minecraft/network/chat/Component;
-//@unasked net/minecraft/world/entity/Entity.getType()Lnet/minecraft/world/entity/EntityType;
-//@unasked net/minecraft/world/entity/Entity.isEyeInFluid(Lnet/minecraft/tags/TagKey;)Z
 //@unasked net/minecraft/world/entity/Entity.load(Lnet/minecraft/world/level/storage/ValueInput;)V
 //@unasked net/minecraft/world/entity/Entity.remove(Lnet/minecraft/world/entity/Entity$RemovalReason;)V
 //@unasked net/minecraft/world/entity/LivingEntity.die(Lnet/minecraft/world/damagesource/DamageSource;)V
 //@unasked net/minecraft/world/entity/LivingEntity.hurtArmor(Lnet/minecraft/world/damagesource/DamageSource;F)V
-//@unasked net/minecraft/world/entity/LivingEntity.jumpFromGround()V
 //@unasked net/minecraft/world/entity/LivingEntity.onClimbable()Z
 //@unasked net/minecraft/world/entity/monster/zombie/Zombie.convertsInWater()Z
 //@unasked net/minecraft/world/entity/Mob.createNavigation(Lnet/minecraft/world/level/Level;)Lnet/minecraft/world/entity/ai/navigation/PathNavigation;
