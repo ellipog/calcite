@@ -2,20 +2,18 @@ module jrt.mysql_asks
 
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.big_decimal
-import jrt.charsets.{byte_array, text_of_units}
-import jrt.classes.{BATCH_UPDATE_EXCEPTION, BIG_DECIMAL, BIG_INTEGER, MYSQL_BLOB, BOOLEAN, BYTE, BYTE_ARRAY, CALENDAR, CHARACTER, DATE as UTIL_DATE, DOUBLE, FLOAT, INSTANT, INTEGER, INT_ARRAY, LOCAL_DATE, LOCAL_DATE_TIME, LOCAL_TIME, LONG, MYSQL_CLOB, MYSQL_COLUMNS, MYSQL_NCLOB, MYSQL_PARAMETERS, OFFSET_DATE_TIME, SERIAL_BLOB, SERIAL_CLOB, SHORT, SQLEXCEPTION, SQL_DATE, STRING, TIME, TIMESTAMP, ZONED_DATE_TIME}
+import jrt.charsets.{byte_array}
+import jrt.classes.{BATCH_UPDATE_EXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, INT_ARRAY, MYSQL_COLUMNS, MYSQL_PARAMETERS, MYSQL_PREPARED, NULL_POINTER_EXCEPTION, SQLEXCEPTION, SQLSYNTAX_ERROR_EXCEPTION, SQLTRANSIENT_CONNECTION_EXCEPTION}
 import jrt.data.{Data}
-import jrt.moments.{to_instant}
-import jrt.mysql.{BY_CANCEL, CHANGES_ROWS, KIND, QUERY_LIMIT, RUNS, WANTS_KEYS, ask_all, ask_for, has_plain_backslashes, number_of, stop_asking, ways_for}
-import jrt.mysql_binary.{Given, quoted_bytes}
-import jrt.mysql_kin.{new_kin}
+import jrt.mysql.{BY_CANCEL, CHANGES_ROWS, KIND, QUERY_LIMIT, RUNS, WANTS_KEYS, ask_all, ask_for, has_plain_backslashes, misused, number_of, stop_asking, ways_for}
+import jrt.mysql_binary.{Given, quoted_bytes, shown_by_maria}
+import jrt.mysql_kin.{is_maria, new_kin}
 import jrt.mysql_parts.{Found, Part, Run, changes_too, first_word, gives_no_rows, gives_rows, joined_rows, keys_given, made, written}
-import jrt.mysql_rows.{CAN_CHANGE, close as close_rows, new_rows}
+import jrt.mysql_rows.{CAN_CHANGE, close as close_rows, close_with_statement, new_rows}
 import jrt.mysql_served.{ask_served, give_back, run_of}
 import jrt.mysql_talk.{Answer, BLOB, DATE as DAY_KIND, DATE_TIME as MOMENT_KIND, DECIMAL as DECIMAL_KIND, DOUBLE as DOUBLE_KIND, FLOAT as FLOAT_KIND, LONG as INT_KIND, LONG_LONG, NULL_KIND, SHORT as SHORT_KIND, TIME as CLOCK_KIND, TINY, VAR_STRING}
-import jrt.object.{text_of}
-import jrt.old_dates.{calendar_millis, default_zone, shown_at, sql_date_text, stamp_from, stamp_init, time_zone_called}
-import jrt.serial_lobs.{bytes_of, units_of_clob}
+import jrt.old_dates.{default_zone, shown_at, sql_date_text, time_zone_called}
+import jrt.serial_lobs.{bytes_of}
 import jrt.sql.{batch_init_code_cause, get_code, get_state, sql_error}
 import jrt.streams_io.{drain, read_text}
 import jrt.throwable.{get_message}
@@ -27,7 +25,7 @@ import jrt.waits.{STOP_FRAME}
 // itself (`jrt.mysql_served`).
 
 // A statement's references: its connection, the result it's at, and the keys that came with a change.
-pub const CONNECTION: usize = 0
+const CONNECTION: usize = 0
 const RESULT: usize = 1
 /// What the server warned of, once somebody wanted it: `jrt.mysql_warnings`.
 pub const WARNINGS: usize = 2
@@ -45,6 +43,7 @@ pub const MOST_BYTES: usize = 9
 pub const WARNED: usize = 10
 
 const WRONG_USE: str = "S1009"
+const ONLY_CHANGES: str = "Statement.executeUpdate() or Statement.executeLargeUpdate() cannot issue statements that produce result sets."
 const EXECUTE_FAILED: i32 = -3
 const NO_COUNT: i32 = -2
 
@@ -52,9 +51,18 @@ const NO_COUNT: i32 = -2
 pub fn is_usable(vm: mut Vm, s: Ref) -> Ref ! Thrown {
     try vm.not_null(s)
     if vm.peek_i(s, IS_CLOSED) != 0 and not vm.goes_on() {
+        if is_maria(vm, s) {
+            fail misuse(mut vm, s, "Cannot do an operation on a closed statement")
+        }
         fail sql_error(mut vm, SQLEXCEPTION, "No operations allowed after statement closed.", WRONG_USE)
     }
     return vm.peek_r(s, CONNECTION)
+}
+
+// What MariaDB's driver says of a wrong use of a statement.
+fn misuse(vm: mut Vm, s: Ref, words: str) -> Thrown {
+    let c = vm.peek_r(s, CONNECTION)
+    return misused(mut vm, c, SQLSYNTAX_ERROR_EXCEPTION, String(words), "42000")
 }
 
 /// Keeps what a question came to.
@@ -139,9 +147,20 @@ pub fn changed(vm: Vm, s: Ref) -> i64 {
     return if let Done(o) = answer { o.count } else { -1 }
 }
 
-fn text_given(vm: mut Vm, sql: Ref) -> String ! Thrown {
+// The text that `method` was given.
+fn text_given(vm: mut Vm, this: Ref, method: str, sql: Ref) -> String ! Thrown {
+    if is_maria(vm, this) {
+        if vm.is_a(this, MYSQL_PREPARED) {
+            let c = vm.peek_r(this, CONNECTION)
+            fail misused(mut vm, c, SQLSYNTAX_ERROR_EXCEPTION, "{method}(String sql) cannot be called on preparedStatement", "42000")
+        }
+        if sql == NULL {
+            fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"String.length()\" because \"str\" is null")
+        }
+        return try vm.text(sql)
+    }
     if sql == NULL {
-        fail sql_error(mut vm, SQLEXCEPTION, "Can not issue NULL query.", WRONG_USE)
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "The source string must not be null.")
     }
     let text = try vm.text(sql)
     if text.trim().is_empty() {
@@ -150,15 +169,20 @@ fn text_given(vm: mut Vm, sql: Ref) -> String ! Thrown {
     return text
 }
 
-fn wants_rows(vm: mut Vm, sql: String) ! Thrown {
-    if gives_no_rows(first_word(sql)) {
+// MariaDB's driver runs a change that's asked as a query, and gives a result without rows for it.
+fn wants_rows(vm: mut Vm, this: Ref, sql: String) ! Thrown {
+    if gives_no_rows(first_word(sql)) and not is_maria(vm, this) {
         fail sql_error(mut vm, SQLEXCEPTION, "Statement.executeQuery() cannot issue statements that do not produce result sets.", WRONG_USE)
     }
 }
 
-fn wants_none(vm: mut Vm, sql: String) ! Thrown {
+fn wants_none(vm: mut Vm, this: Ref, sql: String) ! Thrown {
     if gives_rows(first_word(sql)) {
-        fail sql_error(mut vm, SQLEXCEPTION, "Statement.executeUpdate() or Statement.executeLargeUpdate() cannot issue statements that produce result sets.", WRONG_USE)
+        if is_maria(vm, this) {
+            let c = vm.peek_r(this, CONNECTION)
+            fail misused(mut vm, c, SQLEXCEPTION, "the given SQL statement produces an unexpected ResultSet object", "HY000")
+        }
+        fail sql_error(mut vm, SQLEXCEPTION, ONLY_CHANGES, "01S03")
     }
 }
 
@@ -167,7 +191,7 @@ fn wants_none(vm: mut Vm, sql: String) ! Thrown {
 //@ com/mysql/cj/jdbc/StatementImpl.execute(Ljava/lang/String;)Z
 //~ pausable
 pub fn execute(vm: mut Vm, this: Ref, sql: Ref) -> bool ! Thrown {
-    let text = try text_given(mut vm, sql)
+    let text = try text_given(mut vm, this, "execute", sql)
     return try run(mut vm, this, text)
 }
 
@@ -182,14 +206,18 @@ pub fn execute_for_keys(vm: mut Vm, this: Ref, sql: Ref, keys: i32) -> bool ! Th
 //@ com/mysql/cj/jdbc/StatementImpl.executeQuery(Ljava/lang/String;)Ljava/sql/ResultSet;
 //~ pausable
 pub fn query(vm: mut Vm, this: Ref, sql: Ref) -> Ref ! Thrown {
-    let text = try text_given(mut vm, sql)
-    try wants_rows(mut vm, text)
+    let text = try text_given(mut vm, this, "executeQuery", sql)
+    try wants_rows(mut vm, this, text)
     _ = try run(mut vm, this, text)
     return try result_of(mut vm, this)
 }
 
 /// The result it's at, for a method that has to give one.
 pub fn result_of(vm: mut Vm, s: Ref) -> Ref ! Thrown {
+    if vm.peek_r(s, RESULT) == NULL and is_maria(vm, s) {
+        let r = new_rows(mut vm, s, Found.nothing(), s, false)
+        vm.put_r(s, RESULT, r)
+    }
     if vm.peek_r(s, RESULT) == NULL {
         fail sql_error(mut vm, SQLEXCEPTION, "Statement.executeQuery() cannot issue statements that do not produce result sets.", WRONG_USE)
     }
@@ -199,8 +227,8 @@ pub fn result_of(vm: mut Vm, s: Ref) -> Ref ! Thrown {
 //@ com/mysql/cj/jdbc/StatementImpl.executeLargeUpdate(Ljava/lang/String;)J
 //~ pausable
 pub fn update_large(vm: mut Vm, this: Ref, sql: Ref) -> i64 ! Thrown {
-    let text = try text_given(mut vm, sql)
-    try wants_none(mut vm, text)
+    let text = try text_given(mut vm, this, "executeUpdate", sql)
+    try wants_none(mut vm, this, text)
     _ = try run(mut vm, this, text)
     return changed(vm, this)
 }
@@ -269,6 +297,10 @@ pub fn get_more_and(vm: mut Vm, this: Ref, current_too: i32) -> bool ! Thrown {
 //@ com/mysql/cj/jdbc/StatementImpl.getGeneratedKeys()Ljava/sql/ResultSet;
 pub fn get_keys(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     _ = try is_usable(mut vm, this)
+    let of_maria = is_maria(vm, this)
+    if vm.peek_i(this, WANTS_KEYS) == 0 and of_maria {
+        fail sql_error(mut vm, SQLEXCEPTION, "Cannot return generated keys: query was not set with Statement.RETURN_GENERATED_KEYS", "")
+    }
     if vm.peek_i(this, WANTS_KEYS) == 0 {
         fail sql_error(mut vm, SQLEXCEPTION, "Generated keys not requested. You need to specify Statement.RETURN_GENERATED_KEYS to Statement.executeUpdate(), Statement.executeLargeUpdate() or Connection.prepareStatement().", WRONG_USE)
     }
@@ -277,20 +309,27 @@ pub fn get_keys(vm: mut Vm, this: Ref) -> Ref ! Thrown {
         if let Asks(a) = b.value {
             for answer in a.answers {
                 if let Done(o) = answer {
-                    for i in 0..keys_given(o, a.changed_too) {
+                    // MariaDB's driver knows the first alone, whatever number of rows a statement put in.
+                    let count = if not of_maria { keys_given(o, a.changed_too) } else if o.id > 0 { 1 } else { 0 }
+                    for i in 0..count {
                         ids.push([some("{o.id + i}")])
                     }
                 }
             }
         }
     }
-    return new_rows(mut vm, this, made([("GENERATED_KEY", LONG_LONG)], ids), this, true)
+    return new_rows(mut vm, this, made([(if of_maria { "insert_id" } else { "GENERATED_KEY" }, LONG_LONG)], ids), this, true)
 }
 
 //@ com/mysql/cj/jdbc/StatementImpl.close()V
 pub fn close(vm: mut Vm, this: Ref) ! Thrown {
     try vm.not_null(this)
     if vm.peek_i(this, IS_CLOSED) == 0 {
+        let had = vm.peek_r(this, RESULT)
+        if had != NULL and is_maria(vm, this) {
+            close_with_statement(mut vm, had)
+            vm.put_r(this, RESULT, NULL)
+        }
         try drop_result(mut vm, this)
         vm.put_i(this, IS_CLOSED, 1)
         hold(mut vm, this, [], false)
@@ -352,6 +391,10 @@ pub fn get_query_limit(vm: Vm, this: Ref) -> i32 ! Thrown {
 /// All rows come at once, whatever it's set to. `Integer.MIN_VALUE` asks for one at a time.
 //@ com/mysql/cj/jdbc/StatementImpl.setFetchSize(I)V
 pub fn set_fetch_size(vm: mut Vm, this: Ref, rows: i32) ! Thrown {
+    if rows < 0 and is_maria(vm, this) {
+        _ = try is_usable(mut vm, this)
+        fail misuse(mut vm, this, "invalid fetch size")
+    }
     try set_number(mut vm, this, FETCH_SIZE, if rows == i32.MIN { 0 } else { rows }, "setFetchSize")
     vm.put_i(this, FETCH_SIZE, rows)
 }
@@ -480,7 +523,7 @@ pub fn run_batch(vm: mut Vm, this: Ref) -> Ref ! Thrown {
         all = rows.map(|r| r.0.copy())
     }
     let served: Run? = if runs.is_empty() { none } else { run_of(vm, this, runs) }
-    let (each, answers, why) = if let asks = served { try ask_served(mut vm, c, this, asks) } else { try ask_all(mut vm, c, this, all) }
+    let (each, answers, failed) = if let asks = served { try ask_served(mut vm, c, this, asks) } else { try ask_all(mut vm, c, this, all) }
     var counts = each.copy()
     if not rows.is_empty() {
         counts.clear()
@@ -495,16 +538,42 @@ pub fn run_batch(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let changed_too = vm.peek_i(this, WANTS_KEYS) != 0 and (all.any(|sql| changes_too(sql)) or changes_too(text_with_marks(vm, this)))
     hold(mut vm, this, answers, changed_too)
     try clear_batch(mut vm, this)
+    var why = failed
+    if is_maria(vm, this) {
+        // It doesn't say which of them failed, and a query among them is one that nobody counted.
+        let all_failed = failed != NULL
+        for n in mut counts {
+            n = if all_failed { none } else if n == some(-1) { some(i64(NO_COUNT)) } else { n }
+        }
+    } else if counts.any(|n| n == some(-1)) {
+        for n in mut counts {
+            n = if n == some(-1) { none } else { n }
+        }
+        if why == NULL {
+            let thrown = sql_error(mut vm, SQLEXCEPTION, ONLY_CHANGES, "01S03")
+            why = vm.caught(thrown)
+        }
+    }
     let list = vm.new_with(INT_ARRAY, Data.Ints(counts.map(|n| i32.wrap(n ?? i64(EXECUTE_FAILED)))))
     if why == NULL {
         return list
     }
+    let e = try batch_failed(mut vm, why, list)
+    if is_maria(vm, this) {
+        // Its cause is another of the same.
+        let outer = try batch_failed(mut vm, e, list)
+        fail Thrown.Ex(outer)
+    }
+    fail Thrown.Ex(e)
+}
+
+fn batch_failed(vm: mut Vm, why: Ref, counts: Ref) -> Ref ! Thrown {
     let e = vm.new_object(BATCH_UPDATE_EXCEPTION)
     let message = try get_message(vm, why)
     let state = try get_state(vm, why)
     let code = try get_code(vm, why)
-    batch_init_code_cause(mut vm, e, message, state, code, list, why)
-    fail Thrown.Ex(e)
+    batch_init_code_cause(mut vm, e, message, state, code, counts, why)
+    return e
 }
 
 // `PreparedStatement`.
@@ -525,6 +594,10 @@ fn values_of(vm: mut Vm, s: Ref) -> List<Given> ! Thrown {
         }
     }
     if let n = missing {
+        if is_maria(vm, s) {
+            let c = vm.peek_r(s, CONNECTION)
+            fail misused(mut vm, c, SQLTRANSIENT_CONNECTION_EXCEPTION, "Parameter at position {n} is not set", "07004")
+        }
         fail sql_error(mut vm, SQLEXCEPTION, "No value specified for parameter {n}", "07001")
     }
     return out
@@ -593,7 +666,7 @@ pub fn query_prepared(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     _ = try is_usable(mut vm, this)
     _ = try values_of(mut vm, this)
     let sql = text_with_marks(vm, this)
-    try wants_rows(mut vm, sql)
+    try wants_rows(mut vm, this, sql)
     _ = try run_filled(mut vm, this)
     return try result_of(mut vm, this)
 }
@@ -604,7 +677,7 @@ pub fn update_prepared_large(vm: mut Vm, this: Ref) -> i64 ! Thrown {
     _ = try is_usable(mut vm, this)
     _ = try values_of(mut vm, this)
     let sql = text_with_marks(vm, this)
-    try wants_none(mut vm, sql)
+    try wants_none(mut vm, this, sql)
     _ = try run_filled(mut vm, this)
     return changed(vm, this)
 }
@@ -659,10 +732,34 @@ pub fn asked_with(vm: Vm, this: Ref) -> (String, List<String?>) {
     return (String(), [])
 }
 
+// MariaDB's driver shows the text with its question marks, and what's set so far after it.
+fn describe_marias(vm: mut Vm, this: Ref) -> Ref {
+    let kind = if ways_for(vm, vm.peek_r(this, CONNECTION)).prepares { "ServerPreparedStatement" } else { "ClientPreparedStatement" }
+    var text = String()
+    var values: List<String> = []
+    if let MySql(b) = vm.objects[this.page()].value[this.slot()].data {
+        if let Asks(a) = b.value {
+            text = a.pieces.join("?")
+            for (i, v) in a.values.enumerate() {
+                if let given = v {
+                    while values.len() < i {
+                        values.push(String("null"))
+                    }
+                    values.push(shown_by_maria(given))
+                }
+            }
+        }
+    }
+    return vm.new_text("{kind}\{sql:'{text}', parameters:[{values.join(",")}]\}")
+}
+
 /// Its class and its text, with `** NOT SPECIFIED **` for what isn't set.
 //@ com/mysql/cj/jdbc/ClientPreparedStatement.toString()Ljava/lang/String;
 pub fn describe(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
+    if is_maria(vm, this) {
+        return describe_marias(mut vm, this)
+    }
     let plain = has_plain_backslashes(vm, vm.peek_r(this, CONNECTION))
     var out = "{vm.class_name(vm.class_at(this))}: "
     if let MySql(b) = vm.objects[this.page()].value[this.slot()].data {
@@ -671,7 +768,7 @@ pub fn describe(vm: mut Vm, this: Ref) -> Ref ! Thrown {
                 out.push_str(piece)
                 if i < a.values.len() {
                     if let v = a.values[i] {
-                        out.push_str(v.sql(plain))
+                        out.push_str(if v.source == "" { v.sql(plain) } else { String("'** STREAM DATA **'") })
                     } else {
                         out.push_str("** NOT SPECIFIED **")
                     }
@@ -733,6 +830,10 @@ pub fn put(vm: mut Vm, s: Ref, at: i32, kind: u8, text: own String) ! Thrown {
     _ = try is_usable(mut vm, s)
     let most = parameters(vm, s)
     if at < 1 {
+        if is_maria(vm, s) {
+            let c = vm.peek_r(s, CONNECTION)
+            fail misused(mut vm, c, SQLSYNTAX_ERROR_EXCEPTION, "wrong parameter index {at}", "42000")
+        }
         fail sql_error(mut vm, SQLEXCEPTION, "Parameter index out of range ({at} < 1 ).", WRONG_USE)
     }
     if usize.wrap(at) > most {
@@ -743,6 +844,29 @@ pub fn put(vm: mut Vm, s: Ref, at: i32, kind: u8, text: own String) ! Thrown {
             a.values[usize.wrap(at) - 1] = some(Given { kind: kind, text: text })
         }
     }
+}
+
+/// Notes what a parameter that's just been set was read from, for the statement's own text.
+pub fn came_from(vm: mut Vm, s: Ref, at: i32, source: str) {
+    if let MySql(b) = mut vm.objects[s.page()].value[s.slot()].data {
+        if let Asks(a) = mut b.value {
+            if let g = mut a.values[usize.wrap(at) - 1] {
+                g.source = source
+            }
+        }
+    }
+}
+
+/// What one is set to so far, as the server would get it, but for a text's quotes.
+pub fn value_text(vm: Vm, s: Ref, at: i32) -> String? {
+    if let MySql(b) = vm.objects[s.page()].value[s.slot()].data {
+        if let Asks(a) = b.value {
+            if let given = a.values[usize.wrap(at) - 1] {
+                return some(given.text.copy())
+            }
+        }
+    }
+    return none
 }
 
 /// Sets it to a text.
@@ -839,20 +963,23 @@ pub fn set_bytes(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
     try put(mut vm, this, at, BLOB, quoted_bytes(bytes))
 }
 
-// The text of a time without a fraction of nothing, and no finer than MySQL has it.
-fn trimmed(text: String, has_fraction: bool) -> String {
+/// The text of a time without a fraction of nothing, and no finer than MySQL has it. MariaDB's driver writes
+/// `in_full` six digits of one.
+pub fn trimmed(text: String, has_fraction: bool, in_full: bool) -> String {
     let (whole, fraction) = text.split_once(".") else return text.copy()
     var kept = if has_fraction { fraction[..fraction.len().min(6)].copy() } else { String() }
     while kept.ends_with("0") {
         kept = kept[..kept.len() - 1].copy()
     }
-    return if kept.is_empty() { whole.copy() } else { "{whole}.{kept}" }
+    if kept.is_empty() {
+        return whole.copy()
+    }
+    return if in_full { "{whole}.{"{kept}00000"[..6]}" } else { "{whole}.{kept}" }
 }
 
 //@ com/mysql/cj/jdbc/ClientPreparedStatement.setTimestamp(ILjava/sql/Timestamp;)V
 pub fn set_stamp(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
-    let ways = ways_for(vm, try is_usable(mut vm, this))
-    let zone = if ways.zone.is_empty() or not ways.keeps_moments { default_zone(mut vm) } else { time_zone_called(mut vm, ways.zone) }
+    let zone = try zone_for(mut vm, this)
     try put_stamp(mut vm, this, at, v, zone)
 }
 
@@ -862,18 +989,37 @@ pub fn put_stamp(vm: mut Vm, this: Ref, at: i32, v: Ref, zone: Ref) ! Thrown {
         try put_null(mut vm, this, at)
         return
     }
+    let (millis, nanos) = (vm.peek_l(v, 0), vm.peek_l(v, 1))
+    let of_maria = is_maria(vm, this)
+    try put_moment(mut vm, this, at, millis, nanos, zone, of_maria)
+}
+
+fn put_moment(vm: mut Vm, this: Ref, at: i32, millis: i64, nanos: i64, zone: Ref, in_full: bool) ! Thrown {
     let ways = ways_for(vm, try is_usable(mut vm, this))
-    let s = try shown_at(vm, zone, vm.peek_l(v, 0))
-    let nanos = vm.peek_l(v, 1)
-    let text = trimmed("{s.year:04}-{s.month:02}-{s.day:02} {s.hour:02}:{s.minute:02}:{s.second:02}.{nanos:09}", ways.sends_fractions)
+    let s = try shown_at(vm, zone, millis)
+    let text = trimmed("{s.year:04}-{s.month:02}-{s.day:02} {s.hour:02}:{s.minute:02}:{s.second:02}.{nanos:09}", ways.sends_fractions, in_full)
     try put(mut vm, this, at, MOMENT_KIND, text)
+}
+
+/// Sets it to a moment that has no nanoseconds.
+pub fn set_millis(vm: mut Vm, this: Ref, at: i32, millis: i64) ! Thrown {
+    let zone = try zone_for(mut vm, this)
+    try put_moment(mut vm, this, at, millis, (millis % 1000 + 1000) % 1000 * 1000000, zone, false)
+}
+
+// The zone that the settings have moments written in.
+fn zone_for(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let ways = ways_for(vm, try is_usable(mut vm, this))
+    return if ways.zone.is_empty() or not ways.keeps_moments { default_zone(mut vm) } else { time_zone_called(mut vm, ways.zone) }
 }
 
 /// Sets it to the time that the clock shows in a zone at a `Time`.
 pub fn put_clock(vm: mut Vm, this: Ref, at: i32, v: Ref, zone: Ref) ! Thrown {
     let ways = ways_for(vm, try is_usable(mut vm, this))
     let s = try shown_at(vm, zone, vm.peek_l(v, 0))
-    let text = trimmed("{s.hour:02}:{s.minute:02}:{s.second:02}.{s.milli:03}", ways.sends_fractions and ways.sends_time_fractions)
+    let whole = "{s.hour:02}:{s.minute:02}:{s.second:02}.{s.milli:03}"
+    // MariaDB's driver always writes the thousandths.
+    let text = if is_maria(vm, this) { whole } else { trimmed(whole, ways.sends_fractions and ways.sends_time_fractions, false) }
     try put(mut vm, this, at, CLOCK_KIND, text)
 }
 
@@ -921,6 +1067,7 @@ pub fn set_stream_part(vm: mut Vm, this: Ref, at: i32, from: Ref, len: i64) ! Th
         bytes.truncate(usize.wrap(len))
     }
     try put(mut vm, this, at, BLOB, quoted_bytes(bytes.map(|b| u8.wrap(b))))
+    came_from(mut vm, this, at, "class java.io.InputStream")
 }
 
 //@ com/mysql/cj/jdbc/ClientPreparedStatement.setBlob(ILjava/sql/Blob;)V
@@ -931,6 +1078,7 @@ pub fn set_blob(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
     }
     let bytes = try bytes_of(mut vm, v)
     try put(mut vm, this, at, BLOB, quoted_bytes(bytes))
+    came_from(mut vm, this, at, "interface java.sql.Blob")
 }
 
 //@ com/mysql/cj/jdbc/ClientPreparedStatement.setCharacterStream(ILjava/io/Reader;)V
@@ -942,98 +1090,5 @@ pub fn set_reader(vm: mut Vm, this: Ref, at: i32, from: Ref) ! Thrown {
     }
     let text = try read_text(mut vm, from)
     try put_text(mut vm, this, at, text)
-}
-
-/// The server turns a value into the column's type itself, whatever `kind` says.
-//@ com/mysql/cj/jdbc/ClientPreparedStatement.setObject(ILjava/lang/Object;I)V
-pub fn set_typed(vm: mut Vm, this: Ref, at: i32, v: Ref, _kind: i32) ! Thrown {
-    try set_object(mut vm, this, at, v)
-}
-
-//@ com/mysql/cj/jdbc/ClientPreparedStatement.setObject(ILjava/lang/Object;II)V
-pub fn set_scaled(vm: mut Vm, this: Ref, at: i32, v: Ref, _kind: i32, _scale: i32) ! Thrown {
-    try set_object(mut vm, this, at, v)
-}
-
-//@ com/mysql/cj/jdbc/ClientPreparedStatement.setObject(ILjava/lang/Object;)V
-pub fn set_object(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
-    if v == NULL {
-        try put_null(mut vm, this, at)
-        return
-    }
-    match vm.class_at(v) {
-        STRING | CHARACTER => {
-            let text = try text_of(mut vm, v)
-            try put_text(mut vm, this, at, text)
-        },
-        BOOLEAN => {
-            let b = vm.peek_i(v, 0) != 0
-            try set_boolean(mut vm, this, at, b)
-        },
-        INTEGER | LONG | SHORT | BYTE | BIG_INTEGER => {
-            let kind = match vm.class_at(v) {
-                INTEGER => INT_KIND,
-                LONG => LONG_LONG,
-                SHORT => SHORT_KIND,
-                BYTE => TINY,
-                _ => DECIMAL_KIND,
-            }
-            let text = try text_of(mut vm, v)
-            try put(mut vm, this, at, kind, text)
-        },
-        DOUBLE => {
-            let d = vm.peek_d(v, 0)
-            try set_double(mut vm, this, at, d)
-        },
-        FLOAT => {
-            let f = vm.peek_f(v, 0)
-            try set_float(mut vm, this, at, f)
-        },
-        BIG_DECIMAL => try set_decimal(mut vm, this, at, v),
-        BYTE_ARRAY => try set_bytes(mut vm, this, at, v),
-        TIMESTAMP => try set_stamp(mut vm, this, at, v),
-        SQL_DATE => try set_date(mut vm, this, at, v),
-        TIME => try set_time(mut vm, this, at, v),
-        UTIL_DATE => {
-            let millis = vm.peek_l(v, 0)
-            try set_millis(mut vm, this, at, millis)
-        },
-        INSTANT | OFFSET_DATE_TIME | ZONED_DATE_TIME => {
-            let instant = if vm.class_at(v) == INSTANT { v } else { try to_instant(mut vm, v) }
-            let stamp = try stamp_from(mut vm, instant)
-            try set_stamp(mut vm, this, at, stamp)
-        },
-        LOCAL_DATE | LOCAL_TIME | LOCAL_DATE_TIME => {
-            let shown = try text_of(mut vm, v)
-            let ways = ways_for(vm, try is_usable(mut vm, this))
-            let text = trimmed(shown.replace("T", " "), ways.sends_fractions)
-            // Java leaves the seconds out where there are none.
-            let kind = match vm.class_at(v) {
-                LOCAL_DATE => DAY_KIND,
-                LOCAL_TIME => CLOCK_KIND,
-                _ => MOMENT_KIND,
-            }
-            try put(mut vm, this, at, kind, text)
-        },
-        MYSQL_BLOB | SERIAL_BLOB => try set_blob(mut vm, this, at, v),
-        MYSQL_CLOB | MYSQL_NCLOB | SERIAL_CLOB => {
-            let units = try units_of_clob(mut vm, v)
-            try put_text(mut vm, this, at, text_of_units(units))
-        },
-        _ => {
-            if vm.is_a(v, CALENDAR) {
-                let millis = try calendar_millis(mut vm, v)
-                try set_millis(mut vm, this, at, millis)
-                return
-            }
-            let class = vm.class_name(vm.class_at(v))
-            fail sql_error(mut vm, SQLEXCEPTION, "Calcite can't write an object of {class} into a statement. As a text or its bytes it can", WRONG_USE)
-        },
-    }
-}
-
-fn set_millis(vm: mut Vm, this: Ref, at: i32, millis: i64) ! Thrown {
-    let stamp = vm.new_object(TIMESTAMP)
-    stamp_init(mut vm, stamp, millis)
-    try set_stamp(mut vm, this, at, stamp)
+    came_from(mut vm, this, at, "class java.io.Reader")
 }
