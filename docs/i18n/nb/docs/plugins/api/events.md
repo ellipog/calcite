@@ -3078,6 +3078,20 @@ Det en plass i inventaret til en spiller holder, har endret seg, uansett hva som
 | `item` | `item` | nei | Det plassen holder nå. Utelates hvis den er tom. Valgfritt. |
 | `triggers` | `bool` | ja | Om advancements som ser på inventaret, får vite om det. |
 
+## container_closing
+
+Menyen en spiller har åpen, er i ferd med å lukkes, med alt fortsatt i plassene og på pekeren. Det en håndterer tar ut av den, får ikke spilleren tilbake.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 200 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `info` | `nbt` | nei | Det `menu_info` sier om menyen. |
+| `reason` | `str` | nei | Hvorfor den lukkes, som i `container_close`. |
+
 ## player_join_place
 
 Hvor en spiller som er på vei inn, kommer inn i spillet, før chunkene der er lastet. De er ikke pålogget ennå, men håndtaket gir navnet og UUID-en deres så lenge. Den utløses ikke for en spiller som en varm omstart tok med seg.

@@ -3078,6 +3078,20 @@ Mudou o que um espaço do inventário de um jogador contém, seja qual for a cau
 | `item` | `item` | não | O que contém agora. Omitido se está vazio. Opcional. |
 | `triggers` | `bool` | sim | Se os progressos que olham o inventário ficam sabendo. |
 
+## container_closing
+
+O menu que um jogador tem aberto está prestes a fechar, com tudo ainda nos slots e no cursor. O que um manipulador tira dele não volta para o jogador.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 200 | 1.21 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `info` | `nbt` | não | O que `menu_info` diz do menu. |
+| `reason` | `str` | não | Por que fecha, como em `container_close`. |
+
 ## player_join_place
 
 Onde um jogador que está entrando aparece no jogo, antes de os chunks de lá serem carregados. Ele ainda não está online, mas o identificador já dá o nome e o UUID dele. Não é disparado para um jogador mantido em uma reinicialização a quente.
