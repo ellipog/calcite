@@ -1,0 +1,477 @@
+/// The worlds that plugins made on a Bukkit server from before 26.1 (D2979). Each has a folder of its own
+/// beside the server's world, with a `level.dat`, where today's servers have it in `dimensions/` of the
+/// server's world. Paper moves the folder as a plugin opens the world. Calcite copies it, and never changes
+/// anything in the old one.
+///
+/// The copy is made in a folder of its own beside the new world's place, brought into today's layout there
+/// by `storage.filefix` and moved in whole. So a server that's stopped meanwhile leaves no half of a world,
+/// and what it leaves is cleared away as the next one's brought over.
+module storage.older_worlds
+
+import nbt.tag.{Accounter, Tag}
+import resources.identifier.{Identifier}
+import server.log.{Entry}
+import std.fs.{Kind, copy, disk_usage, exists, kind, list, make_dir_all, metadata, open, remove_dir_all, rename}
+import std.path.{join, parent_dir}
+import std.time.{Instant}
+import storage.filefix.{UpgradeNote, fix_world}
+import storage.level.{LevelData, openable}
+import storage.saved.{SavedFiles}
+import storage.world.{WorldFolder, read_compressed}
+import storage.world_templates.{directory, mark_managed, publish, write_settings}
+import world.border.{Border, BorderSettings, saved_id as border_id}
+import world.clocks.{saved_id as clocks_id}
+import world.game_rule_map.{game_rules_id, read_rules}
+import world.weather.{saved_id as weather_id}
+
+// What the copy's called till it's moved in, as `world_templates.NEW`. No world can have a `~` in its name.
+const STAGE: str = "~calcite-older"
+
+// How much has to stay free on the disk beside the copy.
+const SPARE: u64 = 64 << 20
+
+// The most a `level.dat` may take, as `storage.world` reads one.
+const LEVEL_QUOTA: i64 = 104857600
+
+/// Which of the three a world is. Bukkit has the chunks of a Nether or an End in a folder in the world's.
+pub enum OlderKind {
+    Overworld
+    Nether
+    End
+}
+
+impl OlderKind {
+    /// The one whose dimension type is `name`, and the Overworld for any other.
+    pub fn of(name: String) -> OlderKind {
+        return match name {
+            "minecraft:the_nether" => OlderKind.Nether,
+            "minecraft:the_end" => OlderKind.End,
+            _ => OlderKind.Overworld,
+        }
+    }
+
+    pub fn dimension_type(self) -> str {
+        return match self {
+            Overworld => "minecraft:overworld",
+            Nether => "minecraft:the_nether",
+            End => "minecraft:the_end",
+        }
+    }
+
+    /// The noise settings of a new one.
+    pub fn generator(self) -> str {
+        return match self {
+            Overworld => "minecraft:overworld",
+            Nether => "minecraft:nether",
+            End => "minecraft:end",
+        }
+    }
+
+    // Where its chunks are in a folder: before 26.1, and in today's layout.
+    fn before(self) -> str {
+        return match self {
+            Overworld => "",
+            Nether => "DIM-1",
+            End => "DIM1",
+        }
+    }
+
+    fn today(self) -> str {
+        return match self {
+            Overworld => "dimensions/minecraft/overworld",
+            Nether => "dimensions/minecraft/the_nether",
+            End => "dimensions/minecraft/the_end",
+        }
+    }
+}
+
+/// An older world that can be brought over.
+pub struct OlderWorld {
+    pub folder: String
+    /// What the server's folder has it under, which is the name the plugin gave.
+    pub name: String
+    pub kind: OlderKind
+    /// Whether its `level.dat` can't be read, so that `level.dat_old` counts.
+    pub is_fallback: bool
+    /// How much there is to copy.
+    pub bytes: u64
+    // Its `Data`, the file it's from, and the files to copy, from the folder.
+    level: JavaHashMap<String, Tag>
+    level_file: String
+    files: List<String>
+}
+
+/// What there is under a name in the server's folder.
+pub enum Older {
+    Nothing
+    /// Chunks with no `level.dat`, which Paper leaves alone too.
+    NoLevel(String)
+    World(OlderWorld)
+}
+
+/// The copy, not moved in yet.
+pub struct Staged {
+    /// Where it is, to be `target`.
+    pub folder: String
+    target: String
+}
+
+// Whether `name` is the name of a folder and nothing else on any system.
+fn is_plain(name: String) -> bool {
+    if name.is_empty() or name == "." or name == ".." or name.ends_with(".") or name.ends_with(" ") { return false }
+    for c in name.to_bytes() {
+        if c < 32 or c == 47 or c == 92 or c == 58 { return false }
+    }
+    return true
+}
+
+// The folder of an older world that a plugin calls `name`, where that can be one: right beside `root`, the
+// server's world, and not that itself.
+fn folder_of(root: String, name: String) -> String? {
+    let parts = root.replace("\\", "/").split("/")
+    if not is_plain(name) or name.to_lower_root() == parts[parts.len() - 1].to_lower_root() { return none }
+    return some(join(parent_dir(root) ?? ".", name))
+}
+
+fn is_dir(path: String) -> bool {
+    return if let ok(some(Kind.Dir)) = kind(path) { true } else { false }
+}
+
+fn is_file(path: String) -> bool {
+    return if let ok(some(Kind.File)) = kind(path) { true } else { false }
+}
+
+fn has_level(folder: String) -> bool {
+    return is_file(join(folder.copy(), "level.dat")) or is_file(join(folder, "level.dat_old"))
+}
+
+/// The folder of the older world `name`, whether it can be brought over or not, for a world that's in
+/// `dimensions/` already.
+pub fn older_beside(root: String, name: String) -> String? {
+    let folder = folder_of(root, name) else return none
+    return if is_dir(folder.copy()) and has_level(folder.copy()) { some(folder) } else { none }
+}
+
+fn holds_chunks(folder: String) -> bool {
+    let region = join(folder, "region")
+    if not is_dir(region.copy()) { return false }
+    let ok(names) = list(region) else return false
+    return names.any(|n| n.ends_with(".mca"))
+}
+
+// Where the chunks of `kind` are in `folder`, from there.
+fn place_in(folder: String, one: OlderKind) -> str? {
+    for place in [one.before(), one.today()] {
+        if holds_chunks(if place.is_empty() { folder.copy() } else { join(folder.copy(), place) }) { return some(place) }
+    }
+    return none
+}
+
+// Fails for anything in `folder` that's neither a file nor a folder, so for any link.
+fn only_files(folder: String) ! String {
+    let names = match list(folder.copy()) { ok(all) => all, err(e) => fail "{folder}: {e}" }
+    for name in names {
+        let at = join(folder.copy(), name)
+        match kind(at.copy()) {
+            ok(some(Kind.Dir)) => try only_files(at),
+            ok(some(Kind.File)) => {},
+            ok(some(Kind.Link)) => fail "{at} is a link, and a world with one isn't copied",
+            _ => fail "{at} is not a regular file or directory",
+        }
+    }
+}
+
+// Adds what's in `at` of `folder`, with its size.
+fn gather(folder: String, at: String, files: mut List<String>, bytes: mut u64) ! String {
+    let here = join(folder.copy(), at.copy())
+    if not is_dir(here.copy()) { return }
+    let names = match list(here.copy()) { ok(all) => all, err(e) => fail "{here}: {e}" }
+    for name in names {
+        let path = join(here.copy(), name.copy())
+        if is_dir(path.copy()) {
+            try gather(folder, "{at}/{name}", mut files, mut bytes)
+        } else {
+            match metadata(path.copy()) {
+                ok(m) => bytes += m.size,
+                err(e) => fail "{path}: {e}",
+            }
+            files.push("{at}/{name}")
+        }
+    }
+}
+
+fn level_in(file: String) -> JavaHashMap<String, Tag>? {
+    if not is_file(file.copy()) { return none }
+    var limit = Accounter.with_quota(LEVEL_QUOTA)
+    let ok(root) = read_compressed(file, mut limit) else return none
+    let Tag.Compound(data) = root.find(String("Data")) else return none
+    return some(data.copy())
+}
+
+/// Looks for the older world `name` right beside `root`, the server's world, for a plugin that asked for one
+/// that's `asked`. Fails with why there's one that can't be brought over. Nothing's changed.
+pub fn look_beside(root: String, name: String, asked: OlderKind) -> Older ! String {
+    let folder = folder_of(root, name) else return Older.Nothing
+    match kind(folder.copy()) {
+        ok(some(Kind.Dir)) => {},
+        ok(some(Kind.Link)) => {
+            // Only what looks like a world is worth a word.
+            if exists(join(folder.copy(), "level.dat")) { fail "{folder} is a link, and a world with one isn't copied" }
+            return Older.Nothing
+        },
+        _ => return Older.Nothing,
+    }
+    let all = [OlderKind.Overworld, OlderKind.Nether, OlderKind.End]
+    let there = all.filter(|k| place_in(folder, k) != none)
+    if not has_level(folder.copy()) { return if there.is_empty() { Older.Nothing } else { Older.NoLevel(folder) } }
+    try only_files(folder.copy())
+    var level_file = String("level.dat")
+    var read = level_in(join(folder.copy(), level_file.copy()))
+    let is_fallback = read == none
+    if is_fallback {
+        level_file = String("level.dat_old")
+        read = level_in(join(folder.copy(), level_file.copy()))
+    }
+    let data = read else fail "neither level.dat nor level.dat_old in {folder} can be read, so nothing was copied and the folder is as it was"
+    match try openable(data) {
+        Yes => {},
+        Old => fail "{folder} has to be opened in an older version first, like 1.6.4",
+        Incompatible => fail "{folder} was created by an incompatible version",
+    }
+    let of_asked = there.any(|k| k.dimension_type() == asked.dimension_type())
+    if not of_asked and there.len() > 1 {
+        fail "{folder} has the chunks of {there.map(|k| k.dimension_type()).join(" and ")}, and none of {asked.dimension_type()}, which was asked for"
+    }
+    let found = if of_asked or there.is_empty() { asked } else { there[0] }
+    var files: List<String> = []
+    var bytes: u64 = 0
+    try gather(folder, "data", mut files, mut bytes)
+    let place = place_in(folder, found) ?? found.before()
+    for part in ["region", "entities", "poi", "data"] {
+        if place.is_empty() and part == "data" { continue }
+        try gather(folder, if place.is_empty() { String(part) } else { "{place}/{part}" }, mut files, mut bytes)
+    }
+    return Older.World(OlderWorld { folder: folder, name: name.copy(), kind: found, is_fallback: is_fallback, bytes: bytes, level: data, level_file: level_file, files: files })
+}
+
+fn clear(path: String) ! String {
+    match kind(path.copy()) {
+        ok(none) => {},
+        ok(some(Kind.Dir)) => if let err(e) = remove_dir_all(path.copy()) { fail "{path}: {e}" },
+        _ => fail "{path} is not a directory",
+    }
+}
+
+fn copy_synced(from: String, to: String) ! String {
+    if let err(e) = copy(from, to.copy()) { fail "{to}: {e}" }
+    let file = match open(to.copy()) { ok(f) => f, err(e) => fail "{to}: {e}" }
+    if let err(e) = file.sync() { fail "{to}: {e}" }
+    if let err(e) = file.close() { fail "{to}: {e}" }
+}
+
+/// Clears away the copies in `root`, the server's world, that a stop cut short, as the server starts. The old
+/// folder has all of it still, so the next plugin that opens the world has it copied again. Gives how many
+/// there were.
+pub fn clear_older(root: String) -> usize ! String {
+    return try clear_in(join(root, "dimensions"))
+}
+
+fn clear_in(folder: String) -> usize ! String {
+    if not is_dir(folder.copy()) { return 0 }
+    let names = match list(folder.copy()) { ok(all) => all, err(e) => fail "{folder}: {e}" }
+    var cleared: usize = 0
+    for name in names {
+        let at = join(folder.copy(), name.copy())
+        if name == STAGE {
+            try clear(at)
+            cleared += 1
+        } else if not (["region", "entities", "poi", "data"]).any(|part| name == part) {
+            // A world can be in another's folder.
+            cleared += try clear_in(at)
+        }
+    }
+    return cleared
+}
+
+/// Copies `world` beside `target`, the folder that's to be its, in today's layout. Fails with why it can't,
+/// also where it takes more than `most_ns`, and leaves nothing behind then. What the fixer says goes into
+/// `lines`. `now` is the time in milliseconds since 1970.
+pub fn stage_older(world: OlderWorld, target: String, now: i64, most_ns: u64?, lines: mut List<Entry>) -> Staged ! String {
+    let above = parent_dir(target.copy()) ?? "."
+    let stage = join(above.copy(), STAGE)
+    try clear(stage.copy())
+    if let err(e) = make_dir_all(above.copy()) { fail "{above}: {e}" }
+    match unsafe { disk_usage(above.copy()) } {
+        ok(room) => if room.available < world.bytes + SPARE {
+            fail "copying it takes {(world.bytes >> 20) + 1} MB, with {SPARE >> 20} MB to spare, and only {room.available >> 20} MB are free"
+        },
+        err(e) => fail "{above}: {e}",
+    }
+    match staged(world, stage.copy(), now, most_ns, mut lines) {
+        ok(folder) => return Staged { folder: folder, target: target.copy() },
+        err(why) => {
+            if let err(_) = clear(stage) {}
+            fail why
+        },
+    }
+}
+
+fn staged(world: OlderWorld, stage: String, now: i64, most_ns: u64?, lines: mut List<Entry>) -> String ! String {
+    let began = unsafe { Instant.now() }
+    // The fixer moves folders about beside the world it's given.
+    let work = join(stage.copy(), "older")
+    let old = join(work.copy(), world.name.copy())
+    if let err(e) = make_dir_all(old.copy()) { fail "{old}: {e}" }
+    try copy_synced(join(world.folder.copy(), world.level_file.copy()), join(old.copy(), "level.dat"))
+    var made = Set<String>()
+    for file in world.files {
+        if let most = most_ns {
+            if unsafe { Instant.now() }.nanos_since(began) > most {
+                fail "copying its {world.bytes >> 20} MB takes more than {most / 1000000000} seconds, which is too long while players are on. With nobody on it takes as long as it needs"
+            }
+        }
+        let to = join(old.copy(), file.copy())
+        let folder = parent_dir(to.copy()) ?? "."
+        if not made.contains(folder) {
+            if let err(e) = make_dir_all(folder.copy()) { fail "{folder}: {e}" }
+            made.insert(folder)
+        }
+        try copy_synced(join(world.folder.copy(), file.copy()), to)
+    }
+    var opened = try WorldFolder.open(work, world.name.copy(), mut lines)
+    var notes = List<UpgradeNote>()
+    let fixed = match fix_world(mut opened, world.level.copy(), now, mut lines, mut notes) {
+        ok(data) => data,
+        err(why) => {
+            opened.close(mut lines)
+            fail why
+        },
+    }
+    opened.close(mut lines)
+    let done = join(stage, "new")
+    try directory(done.copy())
+    let its = join(old.copy(), world.kind.today())
+    for part in ["region", "entities", "poi", "data"] {
+        let from = join(its.copy(), part)
+        let to = join(done.copy(), part)
+        if is_dir(from.copy()) {
+            if let err(e) = rename(from, to.copy()) { fail "{to}: {e}" }
+        } else {
+            try directory(to)
+        }
+    }
+    try settle(world, old, done.copy(), fixed, mut lines)
+    try mark_managed(done.copy())
+    return done
+}
+
+fn data_of(files: SavedFiles, id: Identifier, lines: mut List<Entry>) -> JavaHashMap<String, Tag>? {
+    let root = files.load(id, mut lines) else return none
+    let Tag.Compound(data) = root.find(String("data")) else return none
+    return some(data.copy())
+}
+
+fn named(namespace: str, path: str) -> Identifier {
+    return Identifier { namespace: String(namespace), path: String(path) }
+}
+
+// Gives the copy in `done` what was the whole world's, which Bukkit had for each of its own, from `old`,
+// the older world in today's layout, and `level`, its level data.
+fn settle(world: OlderWorld, old: String, done: String, level: JavaHashMap<String, Tag>, lines: mut List<Entry>) ! String {
+    let whole = SavedFiles.at(join(old, "data"))
+    let its = SavedFiles.at(join(done.copy(), "data"))
+    var settings = JavaHashMap<String, Tag>()
+    let read = LevelData.parse(level)
+    if read.initialized and level.contains("spawn") {
+        var spawn = JavaHashMap<String, Tag>()
+        spawn.insert(String("pos"), Tag.IntArray([read.spawn.pos.x, read.spawn.pos.y, read.spawn.pos.z]))
+        spawn.insert(String("yaw"), Tag.Float(read.spawn.yaw))
+        spawn.insert(String("pitch"), Tag.Float(read.spawn.pitch))
+        settings.insert(String("spawn"), Tag.Compound(spawn))
+    }
+    settings.insert(String("difficulty"), Tag.Int(read.difficulty.difficulty.id()))
+    if let weather = data_of(whole, weather_id(), mut lines) { settings.insert(String("weather"), Tag.Compound(weather)) }
+    if let clocks = data_of(whole, clocks_id(), mut lines) { settings.insert(String("clocks"), Tag.Compound(clocks)) }
+    if let given = data_of(whole, game_rules_id(), mut lines) {
+        let (rules, _) = read_rules(given)
+        for (rule, name) in [("minecraft:pvp", "pvp"), ("minecraft:spawn_mobs", "spawning")] {
+            if let value = rules.find(String(rule)) {
+                if let on = value.number_bool() { settings.insert(String(name), Tag.Byte(if on { 1 } else { 0 })) }
+            }
+        }
+        // All of them, where today's servers have a world's own, for when each world goes by its own.
+        try its.save(game_rules_id(), Tag.Compound(given), mut lines)
+    }
+    let gen = named("minecraft", "world_gen_settings")
+    if let data = data_of(whole, gen, mut lines) { try its.save(gen, Tag.Compound(data), mut lines) }
+    var border = data_of(its, border_id(), mut lines) ?? JavaHashMap<String, Tag>()
+    if border.is_empty() {
+        if let Tag.Compound(plain) = Border.new(BorderSettings.default(), 0, 29999984).pack() { border = plain }
+    }
+    border.insert(String("calcite:world_settings"), Tag.Compound(settings))
+    try its.save(border_id(), Tag.Compound(border), mut lines)
+    // What plugins kept on the world itself, where Paper has it today.
+    if let Tag.Compound(values) = world.level.find(String("BukkitValues")) {
+        if not values.is_empty() { try its.save(named("paper", "persistent_data_container"), Tag.Compound(values.copy()), mut lines) }
+    }
+    let uid = join(world.folder.copy(), "uid.dat")
+    if is_file(uid.copy()) { try copy_synced(uid, join(done.copy(), "uid.dat")) }
+    try note_older(done, world.name)
+}
+
+fn note_id() -> Identifier {
+    return named("calcite", "older_world")
+}
+
+/// Whether it was said already that the world in `folder` is used and not the older one of its name.
+pub fn is_noted(folder: String) -> bool {
+    return is_file(join(folder, "data/calcite/older_world.dat"))
+}
+
+/// Notes that it was, or that the world was brought over from the folder `name`.
+pub fn note_older(folder: String, name: String) ! String {
+    var data = JavaHashMap<String, Tag>()
+    data.insert(String("folder"), Tag.Str(name.copy()))
+    var lines = List<Entry>()
+    try SavedFiles.at(join(folder, "data")).save(note_id(), Tag.Compound(data), mut lines)
+    if not lines.is_empty() { fail lines[0].message.copy() }
+}
+
+/// The game rules the copy in `folder` keeps, by their IDs.
+pub fn rules_kept(folder: String) -> JavaHashMap<String, Tag> {
+    var lines = List<Entry>()
+    let given = data_of(SavedFiles.at(join(folder, "data")), game_rules_id(), mut lines) else return JavaHashMap<String, Tag>()
+    let (rules, _) = read_rules(given)
+    return rules
+}
+
+/// Moves the copy in as the world it's to be, made with `settings`.
+pub fn bring_in(copied: Staged, settings: Tag) ! String {
+    let stage = join(parent_dir(copied.target.copy()) ?? ".", STAGE)
+    if let err(why) = moved(copied, settings) {
+        if let err(_) = clear(stage) {}
+        fail why
+    }
+    // It's in, so what's left is only in the way, and goes with the next one if not now.
+    if let err(_) = clear(stage) {}
+}
+
+fn moved(copied: Staged, settings: Tag) ! String {
+    try write_settings(join(copied.folder.copy(), "calcite-world.dat"), settings)
+    try sync_files(join(copied.folder.copy(), "data"))
+    try publish(copied.folder.copy(), copied.target.copy())
+}
+
+fn sync_files(folder: String) ! String {
+    let names = match list(folder.copy()) { ok(all) => all, err(e) => fail "{folder}: {e}" }
+    for name in names {
+        let at = join(folder.copy(), name)
+        if is_dir(at.copy()) {
+            try sync_files(at)
+            continue
+        }
+        let file = match open(at.copy()) { ok(f) => f, err(e) => fail "{at}: {e}" }
+        if let err(e) = file.sync() { fail "{at}: {e}" }
+        if let err(e) = file.close() { fail "{at}: {e}" }
+    }
+}

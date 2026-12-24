@@ -344,7 +344,9 @@ import std.fs.{disk_usage, is_dir, is_file, list as list_dir, make_dir, make_dir
 import std.zip.{Writer as ZipWriter, Zip}
 import storage.world.{FirstLevel, join as join_path, read_compressed, write_compressed}
 import storage.world_gen.{WorldGenSettings, stem_type, world_gen_id}
-import server.i18n.{log_world_folder_slow}
+import server.i18n.{log_older_world_brought, log_older_world_brings, log_older_world_fallback, log_older_world_kind, log_older_world_no_level, log_older_world_rules, log_older_world_unused, log_world_folder_slow}
+import server.watchdog.{Watch as WatchdogNote}
+import storage.older_worlds.{clear_older, OlderKind, bring_in, is_noted, look_beside, note_older, older_beside, rules_kept, stage_older}
 import storage.world_templates.{FolderProblem, clone_world as clone_world_folder, look_to_clone, look_to_remove, remove_world as remove_world_folder, replace_settings, stage_new, write_settings}
 import world.dragon.{BODY as DRAGON_BODY, HEAD as DRAGON_HEAD, HOLDING_PATTERN, PARTS as DRAGON_PARTS, part_size}
 import world.dragon_fight.{ARENA_REACH, BEAMS_Y, CRYSTAL_SCANS, DragonFight, GATEWAY_Y as FIGHT_GATEWAY_Y, HIGHEST, LOWEST, PILLAR_BLAST, PILLAR_CLEARED, PILLAR_TICKS, PLAYER_SCANS, DRAGON_TICKS, PREPARING_PILLARS, PREPARING_TICKS, RESPAWN_START, SUMMONING_DRAGON, SUMMONING_PILLARS, SUMMON_ROAR, UNSEEN_TICKS, saved_id as fight_id}
@@ -10238,6 +10240,10 @@ const TERRAIN_SLICE_NS: u64 = 25000000
 // How many worlds plugins' calls can always open before the next tick, `room_for_worlds`.
 const WORLD_ROOM: usize = 128
 
+// How long an older world may take to be brought over while players are on (D2979): the hang guard gives up
+// on the server after 25 seconds, and players' clients after 30.
+const OLDER_WORLD_NS: u64 = 10000000000
+
 // How long the start of a tick waits for the entity chunks asked for before it, `entities_wait`,
 // before it lets the tick go on without them (CAL-760), in nanoseconds.
 const ENTITIES_WAIT_NANOS: u64 = 2000000000
@@ -12430,6 +12436,9 @@ pub struct Network {
     // panic, `WORK_SPAWNING` or `WORK_RANDOM`, and whether in its first turn or its last (CAL-2988).
     quarantine: Quarantine = Quarantine()
     keeper: Sender<Keep>? = none
+    // For what can't wait till the tick's over: the log, and the watchdog (D2979).
+    voice: Log? = none
+    watching: Sender<WatchdogNote>? = none
     next_keep: i64 = 0
     keeper_details_key: String = String()
     keeper_levels_sent: usize = 0
@@ -17319,6 +17328,7 @@ impl Network {
 
     pub fn open_saving(mut self, players: own PlayerFiles, world: own String, coalesce: bool = true) {
         self.dynamic_root = some(world.copy())
+        if let err(why) = clear_older(world.copy()) { self.logs.push(Entry.warn("Could not clear away the copy of an older world that a stop cut short: {why}")) }
         self.data_files = some(SavedFiles.at(join_path(world, "data")))
         self.generated_folder = some(join_path(world, "generated"))
         match self.link.waker() {
@@ -40848,7 +40858,17 @@ impl Network {
             fail STATUS_CONFLICT
         }
         let sequence = current.value.next_at_once() else fail STATUS_BUDGET_EXCEEDED
-        let plan = plan_of(try generation_nbt(settings), by)
+        let wanted = try generation_nbt(settings)
+        if let Tag.Str(older) = wanted.find(String("older")) {
+            if not Network.asks_temporary(settings) and self.own_closed_at(name) == none {
+                if let err(problem) = self.bring_older(name, settings, older, by) {
+                    self.logs.push(Entry.error("Could not open world {name.to_string()}: {problem}"))
+                    why.push_str(problem)
+                    fail STATUS_IO_ERROR
+                }
+            }
+        }
+        let plan = plan_of(wanted, by)
         if plan != none and self.terrain_desk == none { self.terrain_desk = some(TerrainDesk.new()) }
         let comes_back = self.own_closed_at(name) != none
         if comes_back {
@@ -40890,6 +40910,99 @@ impl Network {
         if not temporary { self.worlds_told.push(WorldTold { opened: true, world: handle.raw, name: name.to_string(), by: by.copy() }) }
         self.lend_worlds_again(mut b)
         return handle
+    }
+
+    /// Gives the server a log of its own for what's said before a call that takes long, not after.
+    pub fn speaks_with(mut self, voice: own Log) {
+        self.voice = some(voice)
+    }
+
+    /// Gives the server a way to tell the watchdog of such a call.
+    pub fn watched_by(mut self, watching: own Sender<WatchdogNote>) {
+        self.watching = some(watching)
+    }
+
+    fn say_now(mut self, e: own Entry) {
+        if let given = self.voice.take() {
+            var voice = given
+            voice.entry(String("Server thread"), e)
+            self.voice = some(voice)
+        } else {
+            self.logs.push(e)
+        }
+    }
+
+    // Brings over the world that a plugin made as `older` on a Bukkit server from before 26.1, for the
+    // plugin `by`, which opens it as `name` with `settings` (D2979). It's a copy: nothing in the old folder
+    // changes. Without such a folder nothing happens, and one that can't be brought over is an error, as a
+    // new world in its place would hide it for good.
+    fn bring_older(mut self, name: Identifier, settings: List<u8>, older: String, by: String) ! String {
+        let root = self.dynamic_root.copy() else return
+        let loc = self.locale
+        let place = join_path(root, "dimensions/{name.namespace}/{name.path}")
+        if self.has_folder(name) {
+            let unused = older_beside(root, older) else return
+            if is_noted(place) { return }
+            self.logs.push(Entry.warn(log_older_world_unused(self.locale, name.to_string(), place.copy(), unused)))
+            if let err(why) = note_older(place, older) { self.logs.push(Entry.warn("Could not note the older world {older}: {why}")) }
+            return
+        }
+        var at: usize = 0
+        var limit = Accounter.new(2097152, 510)
+        let ok(Tag.Compound(fields)) = read_any(settings, mut at, mut limit) else return
+        if fields.contains("like") { return }
+        let asked = OlderKind.of(stem_type(try Network.stem_asked(fields)) ?? String())
+        let world = match try look_beside(root, older, asked) {
+            World(found) => found,
+            NoLevel(folder) => {
+                self.logs.push(Entry.warn(log_older_world_no_level(self.locale, folder, name.to_string())))
+                return
+            },
+            Nothing => return,
+        }
+        if world.is_fallback { self.say_now(Entry.warn(log_older_world_fallback(loc, world.folder.copy()))) }
+        var given = fields.copy()
+        if world.kind.dimension_type() != asked.dimension_type() {
+            self.say_now(Entry.warn(log_older_world_kind(loc, world.folder.copy(), String(world.kind.dimension_type()), String(asked.dimension_type()))))
+            for part in ["stem", "flat", "biome"] { _ = given.remove(String(part)) }
+            given.insert(String("dimension_type"), Tag.Str(String(world.kind.dimension_type())))
+            given.insert(String("generator"), Tag.Str(String(world.kind.generator())))
+        }
+        for part in ["older", "made", "without"] { _ = given.remove(String(part)) }
+        self.say_now(Entry.info(log_older_world_brings(loc, by.copy(), world.folder.copy(), (world.bytes >> 20) + 1)))
+        let began = unsafe { Instant.now() }
+        // Players' clients give up on a server that says nothing for 30 seconds, and the hang guard before
+        // that. With nobody on it takes the time it needs, which the watchdog isn't to end.
+        let most = if self.players_online() > 0 { some(OLDER_WORLD_NS) } else { none }
+        if most == none {
+            if let to = self.watching.take() {
+                var sender = to
+                sender.send(WatchdogNote.Pause)
+                self.watching = some(sender)
+            }
+        }
+        var lines = List<Entry>()
+        let copied = match stage_older(world, place, unsafe { Timestamp.now() }.unix_ms, most, mut lines) {
+            ok(staged) => staged,
+            err(why) => {
+                self.logs.extend(lines)
+                fail why
+            },
+        }
+        self.logs.extend(lines)
+        let kept = rules_kept(copied.folder)
+        let own_settings = try self.settings_there(copied.folder, Tag.Compound(given))
+        try bring_in(copied, own_settings)
+        let took = unsafe { Instant.now() }.nanos_since(began)
+        self.logs.push(Entry.info(log_older_world_brought(self.locale, world.folder.copy(), place.copy(), took / 1000000)))
+        var differing = List<String>()
+        for (rule, value) in self.world.game_rules.rules() {
+            if rule == "pvp" or rule == "spawn_mobs" { continue }
+            if let its = kept.find("minecraft:{rule}") {
+                if its.number_int() != some(value) { differing.push(rule.copy()) }
+            }
+        }
+        if not differing.is_empty() { self.logs.push(Entry.warn(log_older_world_rules(self.locale, name.to_string(), differing.join(", "), join_path(place, "data/minecraft/game_rules.dat")))) }
     }
 
     // The file with the settings of the world `name`, where it was made before.
