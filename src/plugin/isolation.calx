@@ -142,7 +142,8 @@ pub const HELD_UP_NS: u64 = 50000000
 /// The seconds without a tick from which the limits above fit under the hang restart as they are. Of
 /// fewer, each gets its share: a fifth for a plugin that may hold the tick up, half as long again on a
 /// busy machine; a twenty-fifth for others like it to have started before; and three fifths for
-/// waiting. That's under the whole.
+/// waiting. That's under the whole. A live instance's `start` has two fifths, as it comes once: a
+/// tick is over the whole only if that runs out and plugins wait as long as they may in it too.
 const HANG_ROOM: i32 = 25
 
 /// How many seconds without a tick end the server, 0 for never: `crash-hang-seconds`, or
@@ -899,6 +900,8 @@ pub struct Guard {
     pub waits: bool = false
     // Whether a call on `Budget.Live` ran past its budget in this tick (CAL-2676).
     live_spent: bool = false
+    /// Whether its next call on `Budget.Live` is its live instance's `start`, which has longer.
+    pub starts_live: bool = false
     tick_cutoff_ns: u64 = 0
     // The clock that gathers the time of data folder calls, and what it held as the tick began.
     folder_clock: u64 = 0
@@ -1900,8 +1903,13 @@ impl Guard {
     /// hang restart comes (CAL-3082).
     pub fn real_end_ns(self, budget: Budget) -> u64 {
         if not self.may_hold(budget) or self.forced != none or self.call_clock.is_set() { return 0 }
-        let ms = if budget == Budget.Live { self.budgets.live_ms } else { self.budgets.tick_ms.max(self.budgets.hold_ms) }
+        let ms = if budget == Budget.Live { self.live_ms() } else { self.budgets.tick_ms.max(self.budgets.hold_ms) }
         return unsafe { cx_clock_ns() } + u64.wrap(ms) * 1500000
+    }
+
+    // The milliseconds the next call on `Budget.Live` may take.
+    fn live_ms(self) -> i32 {
+        return if self.starts_live { self.budgets.live_start_ms } else { self.budgets.live_ms }
     }
 
     /// The milliseconds a call on `budget` may take now.
@@ -1923,7 +1931,7 @@ impl Guard {
             },
             Budget.Worldgen => i64(self.budgets.worldgen_ms),
             Budget.Load => i64(LOAD_BUDGET_MS),
-            Budget.Live => if self.live_spent { 0 } else { i64(self.budgets.live_ms) },
+            Budget.Live => if self.live_spent { 0 } else { i64(self.live_ms()) },
             Budget.Service => i64(self.budgets.tick_ms),
             Budget.Client => {
                 let theirs = self.clients.get(self.client) ?? 0
@@ -2176,7 +2184,9 @@ impl Guard {
         let fuel = if limited { cap } else { ms * FUEL_PER_MS }
         let frame_limit = self.budgets.frame_limit_ms()
         let frame_ms = if frame_limit < 1 { 1i64 } else { i64(frame_limit) }
-        let frame_fuel = if live_call { i64(self.budgets.live_ms) * FUEL_PER_MS } else { frame_ms * FUEL_PER_MS }
+        // A live instance keeps the fuel it's made with, so that's its `start`'s. The clock holds its
+        // later calls to their own time.
+        let frame_fuel = if live_call { i64(self.budgets.live_start_ms) * FUEL_PER_MS } else { frame_ms * FUEL_PER_MS }
         let guest_cpu_start = if trace { unsafe { cx_clock_thread_cpu_ns() } } else { 0u64 }
         let guest_start = if trace { unsafe { cx_clock_ns() } } else { 0u64 }
         if use_connection_heap {
