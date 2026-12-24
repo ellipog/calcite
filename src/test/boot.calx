@@ -19,6 +19,7 @@ import std.env.{os}
 import std.fs.{exists, is_dir, list as list_dir, make_dir_all, make_link, metadata, read, remove_dir_all, remove_file, rename, separator, set_modified, temp_dir, write}
 import std.hash.{Algorithm, Digest, sha256}
 import std.process.{Command}
+import std.uuid.{Uuid}
 import std.zip.{Zip}
 import std.zlib.{Format, compress, crc32}
 import storage.level.{DataPacks, VANILLA_FEATURES}
@@ -1686,6 +1687,69 @@ fn new_world_cache_and_invalidation() {
     remove_dir_all(root)!
 }
 
+// A cache with any one byte changed isn't read, whichever part of it or of its header the byte is in, and
+// neither is one cut short anywhere or a byte longer (CAL-1819).
+fn changed_anywhere(bytes: List<u8>) {
+    let file = "{temp_dir()!}{separator()}calcite-boot-changed-{Uuid.random().simple()}.bin"
+    for i in 0..bytes.len() {
+        for bit in [1u8, 128u8] {
+            var changed = bytes.copy()
+            changed[i] ^= bit
+            if let ok(some(_)) = decode(changed.copy(), String("build data")) { panic("a cache changed at {i} was read") }
+            if i % 7 == 0 {
+                write(file.copy(), changed)!
+                check("{load_boot(file.copy(), String("build data")) == none}", "true")
+            }
+        }
+    }
+    for n in 0..bytes.len() {
+        if let ok(some(_)) = decode(bytes[..n].copy(), String("build data")) { panic("a cache cut to {n} bytes was read") }
+        if n % 7 == 0 {
+            write(file.copy(), bytes[..n].copy())!
+            check("{load_boot(file.copy(), String("build data")) == none}", "true")
+        }
+    }
+    write(file.copy(), bytes)!
+    check("{load_boot(file.copy(), String("build data")) != none}", "true")
+    var longer = bytes.copy()
+    longer.push(0)
+    write(file.copy(), longer)!
+    check("{load_boot(file.copy(), String("build data")) == none}", "true")
+    remove_file(file)!
+}
+
+// The language's texts are in one buffer in their keys' order, each found by its key's bytes (CAL-1819).
+fn texts_in_one_buffer() {
+    let keys: List<String> = ["", "a", "a.b", "a.b.c", "ab", "b", "block.minecraft.stone", "z", "zz", "å", "鐵", "🙂"]
+    var table = Map<String, String>()
+    for k in keys { table.insert(k.copy(), "text of {k} å🙂") }
+    table.insert(String("empty"), String())
+    let made = Language.from_map(table)
+    let (ends, texts) = made.to_bytes()
+    var again = Language.from_bytes(ends.copy(), texts.copy())!
+    for lang in [made.copy(), again.copy()] {
+        check("{lang.len()} {lang.texts().len()}", "{keys.len() + 1} {keys.len() + 1}")
+        for k in keys { check(lang.get_or_default(k, "none"), "text of {k} å🙂") }
+        check(lang.get_or_default("empty", "none"), "")
+        for k in ["A", "a.", "a.b.", "a.b.c.d", "aa", "block.minecraft", "c", "emptz", "zzz", "é", "鐵🙂", "🙃"] {
+            check(lang.get_or_default(k, "none"), "none")
+        }
+        for (k, text) in lang.texts() { check(lang.get_or_default(k, "none"), text) }
+    }
+    check(Language.empty().get_or_default("a", "none"), "none")
+    // One added, and one changed, while a copy made before has what it had.
+    let before = again.copy()
+    again.add(String("aa"), String("new"))
+    again.add(String("a"), String("changed"))
+    check("{again.len()} {again.get_or_default("aa", "none")} {again.get_or_default("a", "none")} {again.get_or_default("a.b", "none")}", "{keys.len() + 2} new changed text of a.b å🙂")
+    check("{before.len()} {before.get_or_default("aa", "none")} {before.get_or_default("a", "none")}", "{keys.len() + 1} none text of a å🙂")
+    // Ends of half a pair, past what's there, short of it, and out of order.
+    let wrong: List<(List<u8>, List<u8>)> = [([1, 0, 0, 0], [65]), ([1, 0, 0, 0, 9, 0, 0, 0], [65, 66]), ([1, 0, 0, 0, 1, 0, 0, 0], [65, 66]), ([2, 0, 0, 0, 1, 0, 0, 0], [65])]
+    for (its_ends, its_texts) in wrong {
+        if let ok(_) = Language.from_bytes(its_ends, its_texts.copy()) { panic("{its_ends} was read as a language") }
+    }
+}
+
 pub fn main() {
     let boot = sample()
     let bytes = encode(boot, String("build data"))
@@ -1711,8 +1775,10 @@ pub fn main() {
     longer.push(0)
     match decode(longer, String("build data")) {
         ok(_) => panic("a cache with a byte after its end read"),
-        err(e) => check(e.message, "boot cache checksum mismatch"),
+        err(e) => check(e.message, "{bytes.len() + 1} bytes, not {bytes.len()}"),
     }
+    changed_anywhere(bytes)
+    texts_in_one_buffer()
     var rich = sample()
     var lang_table = Map<String, String>()
     for i in 0..500 {

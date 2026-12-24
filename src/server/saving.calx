@@ -41,13 +41,13 @@ import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
 import storage.players.{PlayerFiles}
 import storage.progress.{ProgressFiles}
-import server.chunk_jobs.{ChunkContext, ChunkGate, Whole, journal_bytes_cached, journal_sections_cached}
+import server.chunk_jobs.{ChunkContext, ChunkGate, HandedChunk, TakesChunks, Whole, journal_bytes_cached, journal_sections_cached}
 import server.entity_io.{EntityGate}
 import server.player_save.{PlayerSaveSnap, build_player_tag}
 import storage.chunk.{SaveCache}
 import storage.entities.{write_entities}
-import storage.held.{Contents}
-import storage.section_delta.{SectionState}
+import storage.held.{Contents, Room}
+import storage.section_delta.{SectionState, read_section_state}
 import storage.region.{Compression}
 import storage.regions.{encode_tag}
 import storage.rescue.{Journal, JournalSetup, LiveJournal, ProviderMutation, Record, SAVER, dimension_of as storage_dimension, is_chunk_key, mark_all_past, mark_past, remove_journals, shared_provider_record, shared_record_problem, shared_section_record, spatial_key}
@@ -122,6 +122,20 @@ impl SaverFlush {
     }
 }
 
+/// What a level's chunk IO thread hands the chunks it has to write to, where they're kept by a storage
+/// provider that has only what the rescue journal has: half-made ones and those finished with nobody
+/// asking for them, as the level hands over its own itself (CAL-2890).
+pub struct SaverChunks {
+    to: Sender<Ask>
+    dimension: String
+}
+
+impl TakesChunks for SaverChunks {
+    fn take_chunks(mut self, chunks: own List<HandedChunk>, now: bool) {
+        self.to.send(Ask.Handed(self.dimension.copy(), chunks, now))
+    }
+}
+
 // What the saver's handed: a save, with the tick it was handed on; the journal to open; a
 // snapshot for the journal alone, of a tick; a full save that's to reach the disk, after which
 // the journal starts again, with its number among them (CAL-1976); and a clean stop's end, after
@@ -170,6 +184,11 @@ enum Ask {
     // What of a dimension that a provider keeps reads the saves its store doesn't have yet.
     Readers(String, StoreReaders)
     RetireProvider(String)
+    // Chunks that the IO thread of the dimension named hands over, `SaverChunks`, to be saved with
+    // what's saved next, or right away with `true`, as something waits for them; and before the first
+    // of them, what's told what came of each. Neither is counted among the saves handed over.
+    Handed(String, List<HandedChunk>, bool)
+    TellHanded(String, ChunkGate)
     Prune(u64, Sender<bool>)
     // The folder of a closed world whose records the journal's to let go of, and why it couldn't.
     // It isn't counted among the saves handed over.
@@ -224,16 +243,28 @@ pub struct StoreReaders {
     pub entities: EntityGate? = none
 }
 
+// How long chunks that an IO thread handed over wait for a batch of something else to go with.
+const HANDED_WAIT_NANOS: u64 = 1000000000
+
 // A record of a provider's, staged for the journal's next batch, with the tick it's of where that
-// isn't the batch's.
+// isn't the batch's, and whether an IO thread handed it over.
 struct Staged {
     dimension: String
     kind: RecordKind
     pos: ChunkPos
     contents: Contents
     tick: u64?
+    handed: bool = false
     // A newer save of the record couldn't be made, so the record isn't saved once this one is.
     outdated: bool = false
+}
+
+// A chunk that the IO thread of `dimension` handed over, and its number there.
+struct Handed {
+    dimension: String
+    pos: ChunkPos
+    bytes: Shared<List<u8>>
+    number: u64
 }
 
 // A save of a provider's record in the journal's batch, with a chunk's sections in it.
@@ -471,6 +502,17 @@ struct Saver {
     refused: List<(String, RecordKind, ChunkPos)> = []
     // Whether `readers` were told that nothing is saved to a store any more.
     told_lost: bool = false
+    // The chunks that IO threads handed over, by the journal's key of each, for the next batch
+    // (CAL-2890); since when the first of them waits, and whether something waits for them; why those
+    // of the batch under way can't be saved; and what's told, by dimension.
+    handed: Map<String, Handed> = Map<String, Handed>()
+    handed_since: Instant? = none
+    handed_now: bool = false
+    handed_why: Map<String, String> = Map<String, String>()
+    answers: Map<String, ChunkGate> = Map<String, ChunkGate>()
+    // The finished chunks each level handed over itself, by dimension. What its IO thread hands over of
+    // one is older, so it never goes over them.
+    by_level: Map<String, OpenHashSet<i64>> = Map<String, OpenHashSet<i64>>()
     // Lines that say nothing of the journal, for the next reply to log.
     notes: List<Entry> = List<Entry>()
     // Why each record that could not be saved to its provider last could not be, as the log said it.
@@ -563,19 +605,24 @@ impl Task for Saver {
 
 impl Saver {
     // The next ask, or none once nobody is left to ask. Till it comes, memory nothing uses is let go
-    // of, and what the disk refused is tried again once it's time to.
+    // of, what the disk refused is tried again once it's time to, and what IO threads handed over is
+    // saved once it has waited long enough.
     fn next_ask(mut self, dirty_mem: mut bool) -> Ask? {
         loop {
-            let retry = self.owed.left()
+            var due = self.owed.left()
+            if let left = self.handed_due() { due = some(left.min(due ?? left)) }
             let trims = self.save_cache != none or dirty_mem
-            if not trims and retry == none { return self.asks.wait() }
-            let nanos = if trims { self.idle_nanos.min(retry ?? self.idle_nanos) } else { retry! }
+            if not trims and due == none { return self.asks.wait() }
+            let nanos = if trims { self.idle_nanos.min(due ?? self.idle_nanos) } else { due! }
             let began = unsafe { Instant.now() }
             if let ask = unsafe { self.asks.wait_for(nanos) } { return some(ask) }
             // None before then: nobody is left to ask.
             if unsafe { Instant.now() }.nanos_since(began) < nanos { return none }
             if self.owed.left() == some(0) {
                 self.retry()
+                dirty_mem = true
+            } else if self.handed_due() == some(0) {
+                _ = self.flush(0, 0, 0, 0, [], Deque<(Ask, bool, usize?)>())
                 dirty_mem = true
             } else if trims {
                 self.save_cache = none
@@ -971,6 +1018,8 @@ impl Saver {
                         held.push_last((Ask.Hold, false, none))
                     }
                 },
+                Ask.Handed(dimension, chunks, now) => self.take_handed(dimension, chunks, now),
+                Ask.TellHanded(dimension, gate) => self.answers.insert(dimension, gate),
                 Ask.Provider(key, provider) => {
                     self.providers.insert(key, provider)
                     if held.is_empty() {
@@ -991,6 +1040,8 @@ impl Saver {
                     first_entity_seq = 0
                     _ = self.providers.remove(key)
                     _ = self.readers.remove(key)
+                    _ = self.answers.remove(key)
+                    _ = self.by_level.remove(key)
                     _ = self.contexts.remove("dimensions/{key.replace(":", "/")}/region")
                     // A record's kind comes after its dimension, whose name may start another's.
                     let its = [RecordKind.Chunk, RecordKind.Entities, RecordKind.Poi].map(|kind| "{key}/{kind.folder()}")
@@ -1159,8 +1210,82 @@ impl Saver {
                 },
             }
         }
-        _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
+        // What IO threads handed over waits a while for something to go with.
+        let nothing_else = tick == 0 and entries.is_empty() and held.is_empty() and self.provider_staged.is_empty()
+        if not nothing_else or (self.handed_due() ?? 0) == 0 {
+            _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
+        }
         if by_itself { self.tell_notes() }
+    }
+
+    // How long till the chunks handed over are saved though nothing else is: none where none wait.
+    fn handed_due(self) -> u64? {
+        let since = self.handed_since else return none
+        if self.handed_now { return some(0) }
+        return some(HANDED_WAIT_NANOS.saturating_sub(unsafe { Instant.now() }.nanos_since(since)))
+    }
+
+    // Chunks that the IO thread of `dimension` handed over, each in the place of an earlier one of the
+    // same chunk that waits here, which nothing is said of.
+    fn take_handed(mut self, dimension: String, chunks: List<HandedChunk>, now: bool) {
+        for c in chunks {
+            self.handed.insert(record_key(dimension, RecordKind.Chunk, c.pos), Handed { dimension: dimension.copy(), pos: c.pos, bytes: c.bytes.copy(), number: c.number })
+        }
+        if self.handed.is_empty() { return }
+        if self.handed_since == none { self.handed_since = some(unsafe { Instant.now() }) }
+        if now { self.handed_now = true }
+    }
+
+    // Stages the chunks that IO threads handed over: them all, by their keys, to be answered once the
+    // batch is written. One that the level has handed over itself isn't, as that's newer.
+    fn stage_handed(mut self) -> List<(String, Handed)> {
+        var keys = List<String>()
+        for (key, _) in self.handed { keys.push(key.copy()) }
+        var out = List<(String, Handed)>()
+        for key in keys {
+            let h = self.handed.remove(key) else continue
+            let finished = if let its = self.by_level.find(h.dimension) { its.contains(h.pos.pack()) } else { false }
+            if not finished and not self.provider_staged.contains(key) {
+                match self.handed_contents(h) {
+                    ok(contents) => {
+                        // In one batch with a save of the level's that couldn't be made, it's the older one.
+                        let outdated = self.refused.any(|r| r.0 == h.dimension and r.1 == RecordKind.Chunk and r.2 == h.pos)
+                        if not outdated { self.outdated_aside.remove(key) }
+                        self.provider_staged.insert(key.copy(), Staged { dimension: h.dimension.copy(), kind: RecordKind.Chunk, pos: h.pos, contents: contents, tick: none, handed: true, outdated: outdated })
+                    },
+                    err(why) => self.handed_why.insert(key.copy(), why),
+                }
+            }
+            out.push((key.copy(), h))
+        }
+        self.handed_since = none
+        self.handed_now = false
+        return out
+    }
+
+    fn handed_contents(mut self, h: Handed) -> Contents ! String {
+        let sections = if let provider = self.providers.find(h.dimension) { provider.sections } else { fail String("the world is closed") }
+        if sections { return Contents.Sections(try read_section_state(h.bytes.value.copy())) }
+        return try checkpoint_contents(h.pos, some(h.bytes.value.copy()), mut self.notes)
+    }
+
+    // Tells the IO threads what came of `handed`, the chunks of theirs in a batch: one is saved once its
+    // store has it, also in memory alone, as while the journal can't be written (CAL-2891). With `over`
+    // nothing is saved any more, nor are those that weren't in the batch, nor any without a journal.
+    fn tell_handed(mut self, handed: own List<(String, Handed)>, over: bool) {
+        var out = Map<String, List<(ChunkPos, u64, String?)>>()
+        var all = handed
+        if not self.handed.is_empty() { all.extend(self.stage_handed()) }
+        for (key, h) in all {
+            var why = self.handed_why.remove(key)
+            if why == none and over { why = some(String("nothing is saved there till the server starts again")) }
+            if why == none and self.journal == none { why = some(String("the rescue journal is closed")) }
+            if not out.contains(h.dimension) { out.insert(h.dimension.copy(), []) }
+            out[h.dimension].push((h.pos, h.number, why))
+        }
+        for (dimension, answers) in out {
+            if let gate = mut self.answers.find(dimension) { gate.taken(answers.copy()) }
+        }
     }
 
     // Tells each level's chunk IO thread the journal's batches are on the disk up to `tick`, once
@@ -1242,6 +1367,11 @@ impl Saver {
         if not journal_lines.is_empty() { self.ended = true }
         let entry_count = entries.len()
         if tick > self.last_tick { self.last_tick = tick }
+        // What IO threads handed over goes with this batch, for the journal or for their stores' memory. With
+        // no journal, as once a hot restart has closed it, a store would hold it for nobody and not let go.
+        // What nobody waits for stays here a while, as a restart that fails opens the journal again.
+        let closed = self.journal == none
+        let handed = if closed or self.journal_over() { List<(String, Handed)>() } else { self.stage_handed() }
         let owed_before = self.owed.journal
         // Whether the journal has this batch and all before it.
         var has_it = self.journal != none and not self.journal_over() and (again or not owed_before)
@@ -1286,7 +1416,9 @@ impl Saver {
         let over = self.journal_over()
         let owes = not has_it and not over and self.journal != none
         if not has_it and not over { self.set_staged_aside() }
+        if not handed.is_empty() or (not self.handed.is_empty() and (not closed or self.handed_due() == some(0))) { self.tell_handed(handed, over) }
         self.provider_staged.clear()
+        self.handed_why.clear()
         var newest_tick = tick
         var newest_seq = entity_seq
         if owes {
@@ -1505,7 +1637,24 @@ impl Saver {
             let staged = self.provider_staged.remove(key) else continue
             var kept = Checkpointed.Saved
             let outdated = staged.outdated
-            if let provider = mut self.providers.find(staged.dimension) { kept = provider.put_aside(staged.kind, staged.pos, staged.contents, mut self.notes) }
+            let room = if staged.handed { Room.Half } else { Room.All }
+            if let provider = mut self.providers.find(staged.dimension) { kept = provider.put_aside(staged.kind, staged.pos, staged.contents, room, mut self.notes) }
+            if staged.handed {
+                // What an IO thread handed over it's told of, and that tells of it.
+                _ = self.handed_why.remove(key)
+                match kept {
+                    Checkpointed.Saved => if outdated { self.outdated_aside.insert(key.copy()) },
+                    Checkpointed.Dropped => self.handed_why.insert(key.copy(), String(NO_ROOM)),
+                    Checkpointed.Failed(why) => self.handed_why.insert(key.copy(), why),
+                    Checkpointed.Ended(why) => {
+                        self.handed_why.insert(key.copy(), why.copy())
+                        self.provider_failure.push(Entry.error("Failed to keep a provider checkpoint for {key}: {why}"))
+                    },
+                }
+                // The level's own save of the chunk, which is newer, still isn't in the store.
+                if outdated { refused.push((staged.dimension.copy(), staged.kind, staged.pos)) }
+                continue
+            }
             match kept {
                 Checkpointed.Saved => {
                     if not outdated {
@@ -1634,6 +1783,14 @@ impl Saver {
         let dimension = storage_dimension(folder)
         if not self.providers.contains(dimension) { return false }
         self.batch_of.insert(dimension.copy())
+        if let Save.Chunk(_, _, whole) = save {
+            if let w = whole {
+                if not w.half_made() {
+                    if not self.by_level.contains(dimension) { self.by_level.insert(dimension.copy(), OpenHashSet<i64>()) }
+                    self.by_level[dimension].insert(pos.pack())
+                }
+            }
+        }
         if self.ended or not self.provider_failure.is_empty() { return true }
         let key = spatial_key(folder, pos)
         let sections = self.providers[dimension].sections
@@ -1775,20 +1932,20 @@ impl Saver {
     // Stages the saves the stores keep in memory alone that the journal may have now, some of them
     // at a time, or any of them with `force`. A newer save of the same record goes before.
     fn stage_aside(mut self, force: bool) {
-        var ready = List<(String, RecordKind, ChunkPos, Contents)>()
+        var ready = List<(String, RecordKind, ChunkPos, Contents, bool)>()
         for dimension in self.provider_names() {
             let provider = mut self.providers.find(dimension) else continue
             if not provider.shared_journal { continue }
-            for (kind, pos, contents) in provider.aside(force, mut self.notes) {
-                ready.push((dimension.copy(), kind, pos, contents.copy()))
+            for (kind, pos, contents, handed) in provider.aside(force, mut self.notes) {
+                ready.push((dimension.copy(), kind, pos, contents.copy(), handed))
             }
         }
-        for (dimension, kind, pos, contents) in ready {
+        for (dimension, kind, pos, contents, handed) in ready {
             let key = record_key(dimension, kind, pos)
             if self.provider_staged.contains(key) { continue }
             let outdated = self.outdated_aside.contains(key)
             self.outdated_aside.remove(key)
-            self.provider_staged.insert(key, Staged { dimension: dimension.copy(), kind: kind, pos: pos, contents: contents.copy(), tick: none, outdated: outdated })
+            self.provider_staged.insert(key, Staged { dimension: dimension.copy(), kind: kind, pos: pos, contents: contents.copy(), tick: none, handed: handed, outdated: outdated })
         }
     }
 
@@ -1798,7 +1955,6 @@ impl Saver {
         var out = List<Checkpoint>()
         var problems = List<(String, String)>()
         var dropped = List<String>()
-        var refused = List<(String, RecordKind, ChunkPos)>()
         var keys = List<String>()
         for (key, _) in self.provider_staged { keys.push(key.copy()) }
         keys.sort()
@@ -1807,7 +1963,8 @@ impl Saver {
             var problem: String? = none
             let provider = mut self.providers.find(staged.dimension) else continue
             let order = JournalRevision { tick: staged.tick ?? self.last_tick, saver: true, prefix: String(SAVER), file: 0, batch: 0, index: 0 }
-            match provider.prepare(staged.kind, staged.pos, staged.contents.copy(), order, force, mut self.notes) {
+            let room = if force { Room.Any } else if staged.handed { Room.Half } else { Room.All }
+            match provider.prepare(staged.kind, staged.pos, staged.contents.copy(), order, room, mut self.notes) {
                 Prepared.Write(given) => {
                     match shared_checkpoint_record(key.copy(), given) {
                         ok(record) => {
@@ -1820,10 +1977,7 @@ impl Saver {
                 },
                 Prepared.Same => {},
                 Prepared.Aside => if staged.outdated { self.outdated_aside.insert(key.copy()) },
-                Prepared.Dropped => {
-                    dropped.push(key.copy())
-                    refused.push((staged.dimension.copy(), staged.kind, staged.pos))
-                },
+                Prepared.Dropped => dropped.push(key.copy()),
                 Prepared.Failed(why) => {
                     if provider.ended() {
                         lines.push(Entry.error("Failed to prepare a provider checkpoint for {key}: {why}"))
@@ -1832,17 +1986,32 @@ impl Saver {
                     problem = some(why)
                 },
             }
-            if let why = problem {
-                problems.push((key.copy(), why.copy()))
-                refused.push((staged.dimension.copy(), staged.kind, staged.pos))
-            } else if not staged.outdated {
-                _ = self.unsaved.remove(key)
+            if let why = problem { problems.push((key.copy(), why.copy())) } else if not staged.outdated { _ = self.unsaved.remove(key) }
+        }
+        // What an IO thread handed over it's told of, and that tells of it.
+        for (key, why) in problems {
+            if self.provider_staged[key].handed {
+                self.handed_why.insert(key.copy(), why.copy())
+            } else {
+                self.refuse(key)
+                self.not_saved(key, why)
             }
         }
-        self.refused.extend(refused)
-        for (key, why) in problems { self.not_saved(key, why) }
-        for key in dropped { self.lost(key, String(NO_ROOM)) }
+        for key in dropped {
+            if self.provider_staged[key].handed {
+                self.handed_why.insert(key.copy(), String(NO_ROOM))
+            } else {
+                self.refuse(key)
+                self.lost(key, String(NO_ROOM))
+            }
+        }
         return some(out)
+    }
+
+    // The record staged as `key` is in no store after this batch, for `tell_readers`.
+    fn refuse(mut self, key: String) {
+        let staged = self.provider_staged[key].copy()
+        self.refused.push((staged.dimension.copy(), staged.kind, staged.pos))
     }
 
     // Gives each provider the saves the journal has now, at `orders`, then has it make them durable.
@@ -2600,6 +2769,13 @@ impl Saving {
         self.to.send(Ask.Readers(dimension, readers))
         self.issued += 1
         self.pending += 1
+    }
+
+    /// What the chunk IO thread of `dimension` hands its chunks to, once `provider` has said who
+    /// keeps them; `answers` is told what came of each (CAL-2890).
+    pub fn chunks_of(mut self, dimension: own String, answers: own ChunkGate) -> SaverChunks {
+        self.to.send(Ask.TellHanded(dimension.copy(), answers))
+        return SaverChunks { to: self.to.copy(), dimension: dimension }
     }
 
     pub fn retire_provider(mut self, dimension: own String) {
