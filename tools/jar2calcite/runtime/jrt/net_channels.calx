@@ -1,0 +1,701 @@
+module jrt.net_channels
+
+import jrt.addresses.{is_unresolved}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.buffers.{give_bytes, remaining, take_bytes}
+import jrt.classes.{ALREADY_BOUND_EXCEPTION, ALREADY_CONNECTED_EXCEPTION, ASYNCHRONOUS_CLOSE_EXCEPTION, CLOSED_CHANNEL_EXCEPTION, CONNECTION_PENDING_EXCEPTION, HASH_SET, ILLEGAL_BLOCKING_MODE_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, INET_SOCKET_ADDRESS, NOT_YET_BOUND_EXCEPTION, NOT_YET_CONNECTED_EXCEPTION, NO_CONNECTION_PENDING_EXCEPTION, SELECTOR_PROVIDER_IMPL, SERVER_CHANNEL_IMPL, SERVER_SOCKET, SOCKET, SOCKET_CHANNEL_IMPL, STANDARD_PROTOCOL_FAMILY, STANDARD_PROTOCOL_FAMILY_ARRAY, UNRESOLVED_ADDRESS_EXCEPTION, UNSUPPORTED_ADDRESS_TYPE_EXCEPTION, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.data.{Data}
+import jrt.files.{place_of}
+import jrt.interfaces.{option}
+import jrt.iterators.{array_items}
+import jrt.lang.{library_enum}
+import jrt.object.{box_bool, box_int, text_of}
+import jrt.server_sockets as ports
+import jrt.sets.{add as set_add, unmodifiable_set}
+import jrt.sockets
+import jrt.table.{Table}
+import jrt.vm.{Vm}
+import jrt.waits.{CREATE_FRAME, FILL_FRAME}
+
+// `java.nio.channels.SocketChannel` and `ServerSocketChannel`. Each is another way to a `Socket` or a `ServerSocket`, which
+// has all of its state, so closing one closes the other. In the mode that doesn't wait, each call does what it can at once.
+// `jrt.selectors` says when there's something to do.
+
+// Any of them.
+pub const SOCKET_OF: usize = 0
+pub const KEYS: usize = 1
+const NO_WAIT: usize = 0
+const IS_PENDING: usize = 1
+
+/// What one write takes at once.
+const PIECE: i32 = 1048576
+
+pub fn is_server(vm: Vm, this: Ref) -> bool {
+    return vm.is_a(this, SERVER_CHANNEL_IMPL)
+}
+
+/// Whether it's closed, by itself or by its socket.
+pub fn is_shut(vm: Vm, this: Ref) -> bool {
+    let socket = vm.peek_r(this, SOCKET_OF)
+    if is_server(vm, this) {
+        return if let ok(is_so) = ports.is_closed(vm, socket) { is_so } else { true }
+    }
+    return if let ok(is_so) = sockets.is_closed(vm, socket) { is_so } else { true }
+}
+
+fn check_open(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    if is_shut(vm, this) {
+        fail vm.raise_plain(CLOSED_CHANNEL_EXCEPTION)
+    }
+}
+
+pub fn waits(vm: Vm, this: Ref) -> bool {
+    return vm.peek_i(this, NO_WAIT) == 0
+}
+
+pub fn is_pending(vm: Vm, this: Ref) -> bool {
+    return not is_server(vm, this) and vm.peek_i(this, IS_PENDING) != 0
+}
+
+// Making them.
+
+fn begin(vm: mut Vm, this: Ref, socket: Ref) {
+    vm.put_r(this, SOCKET_OF, socket)
+    let keys = vm.new_list([])
+    vm.put_r(this, KEYS, keys)
+}
+
+fn new_channel(vm: mut Vm) -> Ref {
+    let socket = vm.new_object(SOCKET)
+    sockets.init(mut vm, socket)
+    return channel_of(mut vm, socket)
+}
+
+fn channel_of(vm: mut Vm, socket: Ref) -> Ref {
+    let made = vm.new_object(SOCKET_CHANNEL_IMPL)
+    begin(mut vm, made, socket)
+    sockets.belongs_to(mut vm, socket, made)
+    return made
+}
+
+//@ java/nio/channels/SocketChannel.open()Ljava/nio/channels/SocketChannel;
+pub fn open_socket(vm: mut Vm) -> Ref {
+    return new_channel(mut vm)
+}
+
+// The one it's connecting is in its frame.
+//@ java/nio/channels/SocketChannel.open(Ljava/net/SocketAddress;)Ljava/nio/channels/SocketChannel;
+//~ pausable
+pub fn open_to(vm: mut Vm, address: Ref) -> Ref ! Thrown {
+    var made = NULL
+    if let f = vm.back_to(CREATE_FRAME) {
+        made = f.refs[0]
+    } else {
+        made = new_channel(mut vm)
+    }
+    match connect(mut vm, made, address) {
+        ok(_) => {},
+        err(e) => fail vm.leave(e, CREATE_FRAME, [made], []),
+    }
+    return made
+}
+
+//@ java/nio/channels/ServerSocketChannel.open()Ljava/nio/channels/ServerSocketChannel;
+pub fn open_server(vm: mut Vm) -> Ref {
+    let socket = vm.new_object(SERVER_SOCKET)
+    ports.init(mut vm, socket)
+    let made = vm.new_object(SERVER_CHANNEL_IMPL)
+    begin(mut vm, made, socket)
+    ports.belongs_to(mut vm, socket, made)
+    return made
+}
+
+// A family of addresses: both kinds the server has go through the same port.
+fn check_family(vm: mut Vm, asked: Ref) ! Thrown {
+    let name = try text_of(mut vm, asked)
+    if name != "INET" and name != "INET6" {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Protocol family not supported")
+    }
+}
+
+//@ java/nio/channels/SocketChannel.open(Ljava/net/ProtocolFamily;)Ljava/nio/channels/SocketChannel;
+pub fn open_socket_in(vm: mut Vm, asked: Ref) -> Ref ! Thrown {
+    try vm.not_null(asked)
+    try check_family(mut vm, asked)
+    return new_channel(mut vm)
+}
+
+//@ java/nio/channels/ServerSocketChannel.open(Ljava/net/ProtocolFamily;)Ljava/nio/channels/ServerSocketChannel;
+pub fn open_server_in(vm: mut Vm, asked: Ref) -> Ref ! Thrown {
+    try vm.not_null(asked)
+    try check_family(mut vm, asked)
+    return open_server(mut vm)
+}
+
+//@ java/net/StandardProtocolFamily.*:Ljava/net/StandardProtocolFamily;
+pub fn family(vm: mut Vm, name: String) -> Ref {
+    return library_enum(mut vm, STANDARD_PROTOCOL_FAMILY, place_of("INET INET6 UNIX", name), name)
+}
+
+//@ java/net/StandardProtocolFamily.values()[Ljava/net/StandardProtocolFamily;
+pub fn families(vm: mut Vm) -> Ref {
+    var all: List<Ref> = []
+    for name in ["INET", "INET6", "UNIX"] {
+        all.push(family(mut vm, name))
+    }
+    return vm.new_array_of(STANDARD_PROTOCOL_FAMILY_ARRAY, all)
+}
+
+// What both have.
+
+//@ java/nio/channels/SelectableChannel.isOpen()Z
+pub fn is_open(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return not is_shut(vm, this)
+}
+
+//@ java/nio/channels/SelectableChannel.close()V
+pub fn close(vm: mut Vm, this: Ref) ! Thrown {
+    let socket = try vm.get_r(this, SOCKET_OF)
+    if is_server(vm, this) {
+        try ports.close(mut vm, socket)
+    } else {
+        try sockets.close(mut vm, socket)
+    }
+}
+
+//@ java/nio/channels/SelectableChannel.isBlocking()Z
+pub fn is_blocking(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return waits(vm, this)
+}
+
+//@ java/nio/channels/SelectableChannel.blockingLock()Ljava/lang/Object;
+pub fn lock(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, KEYS)
+}
+
+//@ java/nio/channels/SelectableChannel.isRegistered()Z
+pub fn is_registered(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let keys = try vm.get_r(this, KEYS)
+    return (try (vm.hooks.size)(mut vm, keys)) > 0
+}
+
+//@ java/nio/channels/SelectableChannel.configureBlocking(Z)Ljava/nio/channels/SelectableChannel;
+pub fn configure(vm: mut Vm, this: Ref, on: bool) -> Ref ! Thrown {
+    try check_open(mut vm, this)
+    if on and not waits(vm, this) and try is_registered(mut vm, this) {
+        fail vm.raise_plain(ILLEGAL_BLOCKING_MODE_EXCEPTION)
+    }
+    vm.put_i(this, NO_WAIT, if on { 0 } else { 1 })
+    return this
+}
+
+//@ java/nio/channels/SocketChannel.validOps()I
+pub fn socket_ops(_this: Ref) -> i32 {
+    return 13
+}
+
+//@ java/nio/channels/ServerSocketChannel.validOps()I
+pub fn server_ops(_this: Ref) -> i32 {
+    return 16
+}
+
+//@ java/nio/channels/SocketChannel.socket()Ljava/net/Socket;
+//@ java/nio/channels/ServerSocketChannel.socket()Ljava/net/ServerSocket;
+pub fn socket_of(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, SOCKET_OF)
+}
+
+// Options.
+
+//@ java/nio/channels/SocketChannel.setOption(Ljava/net/SocketOption;Ljava/lang/Object;)Ljava/nio/channels/SocketChannel;
+//@ java/nio/channels/SocketChannel.setOption(Ljava/net/SocketOption;Ljava/lang/Object;)Ljava/nio/channels/NetworkChannel;
+//@ java/nio/channels/ServerSocketChannel.setOption(Ljava/net/SocketOption;Ljava/lang/Object;)Ljava/nio/channels/ServerSocketChannel;
+//@ java/nio/channels/ServerSocketChannel.setOption(Ljava/net/SocketOption;Ljava/lang/Object;)Ljava/nio/channels/NetworkChannel;
+pub fn set_option(vm: mut Vm, this: Ref, called: Ref, value: Ref) -> Ref ! Thrown {
+    try vm.not_null(called)
+    try check_open(mut vm, this)
+    let socket = vm.peek_r(this, SOCKET_OF)
+    if is_server(vm, this) {
+        _ = try set_port_option(mut vm, socket, called, value)
+    } else {
+        _ = try known(mut vm, false, called)
+        _ = try sockets.set_option(mut vm, socket, called, value)
+    }
+    return this
+}
+
+//@ java/net/ServerSocket.setOption(Ljava/net/SocketOption;Ljava/lang/Object;)Ljava/net/ServerSocket;
+pub fn set_port_option(vm: mut Vm, socket: Ref, called: Ref, value: Ref) -> Ref ! Thrown {
+    try vm.not_null(called)
+    let at = try known(mut vm, true, called)
+    let n = try vm.get_i(value, 0)
+    if at == 2 {
+        try ports.set_in_room(mut vm, socket, n)
+    } else {
+        try ports.set_reuse(mut vm, socket, n != 0)
+    }
+    return socket
+}
+
+//@ java/nio/channels/SocketChannel.getOption(Ljava/net/SocketOption;)Ljava/lang/Object;
+//@ java/nio/channels/ServerSocketChannel.getOption(Ljava/net/SocketOption;)Ljava/lang/Object;
+pub fn get_option(vm: mut Vm, this: Ref, called: Ref) -> Ref ! Thrown {
+    try vm.not_null(called)
+    try check_open(mut vm, this)
+    let socket = vm.peek_r(this, SOCKET_OF)
+    return if is_server(vm, this) { try get_port_option(mut vm, socket, called) } else { try get_socket_option(mut vm, socket, called) }
+}
+
+//@ java/net/ServerSocket.getOption(Ljava/net/SocketOption;)Ljava/lang/Object;
+pub fn get_port_option(vm: mut Vm, socket: Ref, called: Ref) -> Ref ! Thrown {
+    try vm.not_null(called)
+    if try known(mut vm, true, called) == 2 {
+        let n = try ports.in_room(mut vm, socket)
+        return box_int(mut vm, n)
+    }
+    let on = try ports.reuse(mut vm, socket)
+    return box_bool(mut vm, on)
+}
+
+//@ java/net/Socket.getOption(Ljava/net/SocketOption;)Ljava/lang/Object;
+pub fn get_socket_option(vm: mut Vm, socket: Ref, called: Ref) -> Ref ! Thrown {
+    try vm.not_null(called)
+    let at = try known(mut vm, false, called)
+    let is_switch = at == 0 or at == 3 or at == 4 or at == 7
+    let n = match at {
+        1 => try sockets.out_room(mut vm, socket),
+        2 => try sockets.in_room(mut vm, socket),
+        5 => try sockets.linger(mut vm, socket),
+        6 => try sockets.traffic(mut vm, socket),
+        0 => if try sockets.keep_alive(mut vm, socket) { 1 } else { 0 },
+        7 => if try sockets.no_delay(mut vm, socket) { 1 } else { 0 },
+        _ => if try sockets.reuse(mut vm, socket) { 1 } else { 0 },
+    }
+    return if is_switch { box_bool(mut vm, n != 0) } else { box_int(mut vm, n) }
+}
+
+fn options_of(of_server: bool) -> List<str> {
+    return if of_server { ["SO_RCVBUF", "SO_REUSEADDR", "SO_REUSEPORT"] } else { ["SO_SNDBUF", "SO_RCVBUF", "SO_KEEPALIVE", "SO_REUSEADDR", "SO_REUSEPORT", "SO_LINGER", "TCP_NODELAY", "IP_TOS"] }
+}
+
+// Which option it is, by its place among `StandardSocketOptions`, for one that a port or a connection has.
+fn known(vm: mut Vm, of_server: bool, called: Ref) -> i32 ! Thrown {
+    for name in options_of(of_server) {
+        if option(mut vm, String(name)) == called {
+            return try vm.get_i(called, 0)
+        }
+    }
+    let shown = try text_of(mut vm, called)
+    fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "'{shown}' not supported")
+}
+
+//@ java/nio/channels/SocketChannel.supportedOptions()Ljava/util/Set;
+//@ java/nio/channels/ServerSocketChannel.supportedOptions()Ljava/util/Set;
+pub fn options(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let of_server = is_server(vm, this)
+    return try options_for(mut vm, of_server)
+}
+
+//@ java/net/Socket.supportedOptions()Ljava/util/Set;
+pub fn socket_options(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return try options_for(mut vm, false)
+}
+
+//@ java/net/ServerSocket.supportedOptions()Ljava/util/Set;
+pub fn port_options(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return try options_for(mut vm, true)
+}
+
+fn options_for(vm: mut Vm, of_server: bool) -> Ref ! Thrown {
+    let all = vm.new_with(HASH_SET, Data.Table(Table.new(false, -1)))
+    for name in options_of(of_server) {
+        let one = option(mut vm, String(name))
+        _ = try set_add(mut vm, all, one)
+    }
+    return try unmodifiable_set(mut vm, all)
+}
+
+// Where they are.
+
+//@ java/nio/channels/SocketChannel.getLocalAddress()Ljava/net/SocketAddress;
+//@ java/nio/channels/ServerSocketChannel.getLocalAddress()Ljava/net/SocketAddress;
+pub fn local(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try check_open(mut vm, this)
+    let socket = vm.peek_r(this, SOCKET_OF)
+    return if is_server(vm, this) { try ports.bound_to(mut vm, socket) } else { try sockets.local(mut vm, socket) }
+}
+
+//@ java/nio/channels/SocketChannel.getRemoteAddress()Ljava/net/SocketAddress;
+pub fn remote(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try check_open(mut vm, this)
+    return try sockets.remote(vm, vm.peek_r(this, SOCKET_OF))
+}
+
+fn check_address(vm: mut Vm, address: Ref) ! Thrown {
+    if not vm.is_a(address, INET_SOCKET_ADDRESS) {
+        fail vm.raise_plain(UNSUPPORTED_ADDRESS_TYPE_EXCEPTION)
+    }
+}
+
+//@ java/nio/channels/SocketChannel.bind(Ljava/net/SocketAddress;)Ljava/nio/channels/SocketChannel;
+//@ java/nio/channels/SocketChannel.bind(Ljava/net/SocketAddress;)Ljava/nio/channels/NetworkChannel;
+pub fn bind_socket(vm: mut Vm, this: Ref, address: Ref) -> Ref ! Thrown {
+    try check_open(mut vm, this)
+    if is_pending(vm, this) {
+        fail vm.raise_plain(CONNECTION_PENDING_EXCEPTION)
+    }
+    let socket = vm.peek_r(this, SOCKET_OF)
+    if try sockets.is_bound(vm, socket) {
+        fail vm.raise_plain(ALREADY_BOUND_EXCEPTION)
+    }
+    if address != NULL {
+        try check_address(mut vm, address)
+    }
+    try sockets.bind(mut vm, socket, address)
+    return this
+}
+
+//@ java/nio/channels/ServerSocketChannel.bind(Ljava/net/SocketAddress;)Ljava/nio/channels/ServerSocketChannel;
+//@ java/nio/channels/ServerSocketChannel.bind(Ljava/net/SocketAddress;)Ljava/nio/channels/NetworkChannel;
+//~ pausable
+pub fn bind_server(vm: mut Vm, this: Ref, address: Ref) -> Ref ! Thrown {
+    return try bind_server_with(mut vm, this, address, 0)
+}
+
+//@ java/nio/channels/ServerSocketChannel.bind(Ljava/net/SocketAddress;I)Ljava/nio/channels/ServerSocketChannel;
+//~ pausable
+pub fn bind_server_with(vm: mut Vm, this: Ref, address: Ref, backlog: i32) -> Ref ! Thrown {
+    let socket = try vm.get_r(this, SOCKET_OF)
+    if not vm.goes_on() {
+        try check_open(mut vm, this)
+        if try ports.is_bound(vm, socket) {
+            fail vm.raise_plain(ALREADY_BOUND_EXCEPTION)
+        }
+        if address != NULL {
+            try check_address(mut vm, address)
+            if try is_unresolved(vm, address) {
+                fail vm.raise_plain(UNRESOLVED_ADDRESS_EXCEPTION)
+            }
+        }
+    }
+    try ports.bind_with(mut vm, socket, address, backlog)
+    return this
+}
+
+// Connections that come.
+
+//@ java/nio/channels/ServerSocketChannel.accept()Ljava/nio/channels/SocketChannel;
+//~ pausable
+pub fn accept(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let server = try vm.get_r(this, SOCKET_OF)
+    if not vm.goes_on() {
+        try check_open(mut vm, this)
+        if not try ports.is_bound(vm, server) {
+            fail vm.raise_plain(NOT_YET_BOUND_EXCEPTION)
+        }
+    }
+    if waits(vm, this) {
+        // How long the ServerSocket waits is its own affair, and only for its own `accept`.
+        try ports.await_caller(mut vm, server)
+        if is_shut(vm, this) {
+            fail vm.raise_plain(ASYNCHRONOUS_CLOSE_EXCEPTION)
+        }
+    }
+    let socket = vm.new_object(SOCKET)
+    if not try ports.take_now(mut vm, server, socket) {
+        return NULL
+    }
+    return channel_of(mut vm, socket)
+}
+
+// Connections it makes.
+
+//@ java/nio/channels/SocketChannel.isConnected()Z
+pub fn is_connected(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return vm.peek_i(this, IS_PENDING) == 0 and not is_shut(vm, this) and try sockets.is_connected(vm, vm.peek_r(this, SOCKET_OF))
+}
+
+//@ java/nio/channels/SocketChannel.isConnectionPending()Z
+pub fn is_connecting(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return is_pending(vm, this) and not is_shut(vm, this)
+}
+
+//@ java/nio/channels/SocketChannel.connect(Ljava/net/SocketAddress;)Z
+//~ pausable
+pub fn connect(vm: mut Vm, this: Ref, address: Ref) -> bool ! Thrown {
+    let socket = try vm.get_r(this, SOCKET_OF)
+    if not vm.goes_on() {
+        if address == NULL {
+            fail Thrown.NullPointer
+        }
+        try check_open(mut vm, this)
+        if is_pending(vm, this) {
+            fail vm.raise_plain(CONNECTION_PENDING_EXCEPTION)
+        }
+        if try is_connected(vm, this) {
+            fail vm.raise_plain(ALREADY_CONNECTED_EXCEPTION)
+        }
+        try check_address(mut vm, address)
+    }
+    if waits(vm, this) {
+        try sockets.connect_within(mut vm, socket, address, 0)
+        return true
+    }
+    try sockets.dial(mut vm, socket, address)
+    vm.put_i(this, IS_PENDING, 1)
+    return false
+}
+
+//@ java/nio/channels/SocketChannel.finishConnect()Z
+//~ pausable
+pub fn finish_connect(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let socket = try vm.get_r(this, SOCKET_OF)
+    if not vm.goes_on() {
+        try check_open(mut vm, this)
+        if try is_connected(vm, this) {
+            return true
+        }
+        if not is_pending(vm, this) {
+            fail vm.raise_plain(NO_CONNECTION_PENDING_EXCEPTION)
+        }
+    }
+    if waits(vm, this) {
+        try sockets.await_connection(mut vm, socket)
+    } else if not sockets.is_settled(mut vm, socket) {
+        return false
+    }
+    vm.put_i(this, IS_PENDING, 0)
+    if is_shut(vm, this) {
+        fail vm.raise_plain(ASYNCHRONOUS_CLOSE_EXCEPTION)
+    }
+    try sockets.dialled(mut vm, socket)
+    return true
+}
+
+//@ java/nio/channels/SocketChannel.shutdownInput()Ljava/nio/channels/SocketChannel;
+pub fn shut_input(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let socket = try connected(mut vm, this)
+    if not try sockets.is_input_shut(vm, socket) {
+        try sockets.shut_input(mut vm, socket)
+    }
+    return this
+}
+
+//@ java/nio/channels/SocketChannel.shutdownOutput()Ljava/nio/channels/SocketChannel;
+pub fn shut_output(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let socket = try connected(mut vm, this)
+    if not try sockets.is_output_shut(vm, socket) {
+        try sockets.shut_output(mut vm, socket)
+    }
+    return this
+}
+
+// Its Socket, once it's connected.
+fn connected(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try check_open(mut vm, this)
+    if not try is_connected(vm, this) {
+        fail vm.raise_plain(NOT_YET_CONNECTED_EXCEPTION)
+    }
+    return vm.peek_r(this, SOCKET_OF)
+}
+
+// Reading and writing.
+
+//@ java/nio/channels/SocketChannel.read(Ljava/nio/ByteBuffer;)I
+//~ pausable
+pub fn read(vm: mut Vm, this: Ref, to: Ref) -> i32 ! Thrown {
+    try vm.not_null(to)
+    let room = try remaining(vm, to)
+    let socket = if vm.goes_on() { vm.peek_r(this, SOCKET_OF) } else { try connected(mut vm, this) }
+    if room == 0 {
+        return 0
+    }
+    if waits(vm, this) {
+        try sockets.await_input(mut vm, socket)
+        if is_shut(vm, this) {
+            fail vm.raise_plain(ASYNCHRONOUS_CLOSE_EXCEPTION)
+        }
+    }
+    let got = sockets.take_now(mut vm, socket, room) else return -1
+    try give_bytes(mut vm, to, got.map(|b| u8.wrap(b)))
+    return i32.wrap(got.len())
+}
+
+//@ java/nio/channels/SocketChannel.write(Ljava/nio/ByteBuffer;)I
+//~ pausable
+pub fn write(vm: mut Vm, this: Ref, from: Ref) -> i32 ! Thrown {
+    var done: i32 = 0
+    var socket = NULL
+    if let f = vm.back_to(FILL_FRAME) {
+        done = i32.wrap(f.prims[0])
+        socket = vm.peek_r(this, SOCKET_OF)
+    } else {
+        try vm.not_null(from)
+        socket = try connected(mut vm, this)
+        if try sockets.is_output_shut(vm, socket) {
+            fail vm.raise_plain(CLOSED_CHANNEL_EXCEPTION)
+        }
+    }
+    while (try remaining(vm, from)) > 0 {
+        if waits(vm, this) {
+            let number = sockets.number_of(vm, socket)
+            if let err(e) = sockets.make_room(mut vm, number) {
+                fail vm.leave(e, FILL_FRAME, [], [i64(done)])
+            }
+            if is_shut(vm, this) {
+                fail vm.raise_plain(ASYNCHRONOUS_CLOSE_EXCEPTION)
+            }
+        } else if not sockets.is_writable(mut vm, socket) {
+            break
+        }
+        let part = try take_bytes(mut vm, from, PIECE)
+        try sockets.send_now(mut vm, socket, part)
+        done += i32.wrap(part.len())
+    }
+    return done
+}
+
+fn check_part(vm: mut Vm, all: Ref, off: i32, count: i32) -> List<Ref> ! Thrown {
+    let buffers = try array_items(vm, all)
+    let size = i32.wrap(buffers.len())
+    if off < 0 or count < 0 or off > size - count {
+        fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "Range [{off}, {off} + {count}) out of bounds for length {size}")
+    }
+    return buffers[usize.wrap(off)..usize.wrap(off + count)].copy()
+}
+
+//@ java/nio/channels/SocketChannel.read([Ljava/nio/ByteBuffer;II)J
+//~ pausable
+pub fn read_several(vm: mut Vm, this: Ref, all: Ref, off: i32, count: i32) -> i64 ! Thrown {
+    let buffers = try check_part(mut vm, all, off, count)
+    var got: i64 = 0
+    let socket = try vm.get_r(this, SOCKET_OF)
+    for buffer in buffers {
+        if (try remaining(vm, buffer)) == 0 {
+            continue
+        }
+        // Only the first waits. The others take what's there with it.
+        if got > 0 and not sockets.is_readable(mut vm, socket) {
+            break
+        }
+        let n = try read(mut vm, this, buffer)
+        if n < 0 {
+            return if got > 0 { got } else { -1 }
+        }
+        got += i64(n)
+        if (try remaining(vm, buffer)) > 0 {
+            break
+        }
+    }
+    if got == 0 {
+        _ = try connected(mut vm, this)
+    }
+    return got
+}
+
+//@ java/nio/channels/SocketChannel.read([Ljava/nio/ByteBuffer;)J
+//~ pausable
+pub fn read_all(vm: mut Vm, this: Ref, all: Ref) -> i64 ! Thrown {
+    let n = try vm.array_length(all)
+    return try read_several(mut vm, this, all, 0, n)
+}
+
+//@ java/nio/channels/SocketChannel.write([Ljava/nio/ByteBuffer;II)J
+//~ pausable
+pub fn write_several(vm: mut Vm, this: Ref, all: Ref, off: i32, count: i32) -> i64 ! Thrown {
+    var at: i64 = 0
+    var done: i64 = 0
+    if let f = vm.back_to(CREATE_FRAME) {
+        at = f.prims[0]
+        done = f.prims[1]
+    } else {
+        _ = try connected(mut vm, this)
+    }
+    let buffers = try check_part(mut vm, all, off, count)
+    while usize.wrap(at) < buffers.len() {
+        let buffer = buffers[usize.wrap(at)]
+        match write(mut vm, this, buffer) {
+            ok(n) => done += i64(n),
+            err(e) => fail vm.leave(e, CREATE_FRAME, [], [at, done]),
+        }
+        if (try remaining(vm, buffer)) > 0 {
+            break
+        }
+        at += 1
+    }
+    return done
+}
+
+//@ java/nio/channels/SocketChannel.write([Ljava/nio/ByteBuffer;)J
+//~ pausable
+pub fn write_all(vm: mut Vm, this: Ref, all: Ref) -> i64 ! Thrown {
+    let n = try vm.array_length(all)
+    return try write_several(mut vm, this, all, 0, n)
+}
+
+//@ java/nio/channels/SocketChannel.toString()Ljava/lang/String;
+//@ java/nio/channels/ServerSocketChannel.toString()Ljava/lang/String;
+pub fn to_string(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let name = if is_server(vm, this) { "java.nio.channels.ServerSocketChannel" } else { "java.nio.channels.SocketChannel" }
+    if is_shut(vm, this) {
+        return vm.new_text("{name}[closed]")
+    }
+    let here = try local(mut vm, this)
+    let shown = if here == NULL { String("unbound") } else { try text_of(mut vm, here) }
+    if is_server(vm, this) {
+        return vm.new_text("{name}[{shown}]")
+    }
+    let there = try remote(mut vm, this)
+    if there == NULL {
+        let how = if is_pending(vm, this) { "connection-pending" } else { "unconnected" }
+        return vm.new_text("{name}[{how}]")
+    }
+    let far = try text_of(mut vm, there)
+    return vm.new_text("{name}[connected local={shown} remote={far}]")
+}
+
+// `SelectorProvider`, which has them all.
+
+//@ java/nio/channels/spi/SelectorProvider.provider()Ljava/nio/channels/spi/SelectorProvider;
+pub fn provider(vm: mut Vm) -> Ref {
+    return vm.single(SELECTOR_PROVIDER_IMPL)
+}
+
+//@ java/nio/channels/SelectableChannel.provider()Ljava/nio/channels/spi/SelectorProvider;
+pub fn provider_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return provider(mut vm)
+}
+
+//@ java/nio/channels/spi/SelectorProvider.openSocketChannel()Ljava/nio/channels/SocketChannel;
+pub fn provide_socket(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return new_channel(mut vm)
+}
+
+//@ java/nio/channels/spi/SelectorProvider.openSocketChannel(Ljava/net/ProtocolFamily;)Ljava/nio/channels/SocketChannel;
+pub fn provide_socket_in(vm: mut Vm, this: Ref, given: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return try open_socket_in(mut vm, given)
+}
+
+//@ java/nio/channels/spi/SelectorProvider.openServerSocketChannel()Ljava/nio/channels/ServerSocketChannel;
+pub fn provide_server(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return open_server(mut vm)
+}
+
+//@ java/nio/channels/spi/SelectorProvider.openServerSocketChannel(Ljava/net/ProtocolFamily;)Ljava/nio/channels/ServerSocketChannel;
+pub fn provide_server_in(vm: mut Vm, this: Ref, given: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return try open_server_in(mut vm, given)
+}
