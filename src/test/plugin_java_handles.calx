@@ -7,7 +7,7 @@ import protocol.play.{ServerboundAttack, ServerboundInteract, ServerboundPlayerI
 import protocol.state.{State}
 import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
 import std.path.{join}
-import test.support.hostile.{packet, use_item}
+import test.support.hostile.{answer_fast, chunks_received, packet, use_item}
 import test.support.java_lines.{plugin_jar}
 import test.support.java_server.{Server, convert}
 import test.support.plugin_compiler.{has_wasm_ld, test_calx}
@@ -38,6 +38,9 @@ on EntityPlaceEvent
   log "puts", e.getPlayer().getName(), e.getEntity().getType()
 on EntityTameEvent
   log "tames", e.getOwner().getName(), e.getEntity().getType()
+  if e.getEntity().getScoreboardTags().contains("wild")
+    e.setCancelled(true)
+  end
 "#
 
 /// The plugin logged a line with each of these since.
@@ -63,6 +66,39 @@ fn summon(s: mut Server, ann: usize, line: str) -> i32 {
     let seen = s.rig.clients[ann].seen.copy()
     s.want(seen.len() == 1, "{line}: Ann's client is shown {seen}")
     return if seen.is_empty() { 0 } else { seen[0] }
+}
+
+/// Everything but the players gone, and then what it dropped, which would be in the way.
+fn clears(s: mut Server) {
+    s.rig.console("kill @e[type=!player]")
+    s.rig.tick_n(25)
+    s.rig.console("kill @e[type=!player]")
+    s.rig.tick_n(3)
+}
+
+/// Puts Ann `east` blocks from where she began. Her client says it has the chunks it's sent, as a real one does: the
+/// server stops sending them otherwise, and what comes into one it hasn't sent isn't shown to her.
+fn goes(s: mut Server, ann: usize, east: str) {
+    s.rig.console("tp Ann {east} 100 0.5 -90 0")
+    s.rig.tick()
+    s.rig.accept_pending(ann)
+    for _ in 0..30 {
+        s.rig.send(ann, chunks_received())
+        s.rig.tick()
+    }
+}
+
+/// Gives the wolf bones until it's tamed, which one in three does.
+fn feeds(s: mut Server, ann: usize, wolf: i32, what: str) {
+    holds(mut s, "bone 64")
+    s.log.clear()
+    for _ in 0..60 {
+        s.rig.send(ann, packet(ServerboundInteract { entity_id: wolf, hand: 0, rest: [0u8, 0u8] }, State.Play))
+        s.rig.tick_n(2)
+        s.listen()
+        if s.log.any(|l| l.contains("tames")) { break }
+    }
+    told(mut s, ["tames Ann WOLF"], what)
 }
 
 fn holds(s: mut Server, item: str) {
@@ -99,11 +135,19 @@ pub fn main() {
     told(mut s, ["keys Ann false", "clicks Ann 99999999 true"], "a hit on what isn't there")
 
     holds(mut s, "iron_sword")
-    let pig = summon(mut s, ann, "pig 2 100 0.5 \{NoAI:1b,Health:1.0f\}")
+    _ = summon(mut s, ann, "pig 2 100 0.5 \{NoAI:1b,Health:1.0f\}")
     told(mut s, ["sees Ann PIG"], "a pig comes")
+    goes(mut s, ann, "300.5")
+    told(mut s, ["loses Ann PIG"], "she's far from it")
+    // It can have another number by then.
+    s.rig.clients[ann].seen.clear()
+    goes(mut s, ann, "0.5")
+    told(mut s, ["sees Ann PIG"], "she's back")
+    let seen = s.rig.clients[ann].seen.copy()
+    let pig = if seen.is_empty() { 0 } else { seen[seen.len() - 1] }
     s.rig.send(ann, packet(ServerboundAttack { entity_id: pig }, State.Play))
     s.rig.tick_n(25)
-    told(mut s, ["attacks Ann PIG", "counts Ann KILL_ENTITY PIG", "loses Ann PIG"], "a pig is killed")
+    told(mut s, ["attacks Ann PIG", "counts Ann KILL_ENTITY PIG"], "a pig is killed")
 
     holds(mut s, "snowball")
     s.rig.send(ann, use_item(1, -90.0f32, -30.0f32))
@@ -116,8 +160,7 @@ pub fn main() {
     holds(mut s, "air")
     s.rig.send(ann, packet(ServerboundInteract { entity_id: sheep, hand: 0, rest: [0u8, 0u8] }, State.Play))
     told(mut s, ["unties Ann SHEEP PLAYER_UNLEASH"], "it comes off")
-    s.rig.console("kill @e[type=!player]")
-    s.rig.tick_n(25)
+    clears(mut s)
 
     // On the side of a block, and on the floor.
     s.rig.console("setblock 3 101 0 stone")
@@ -126,20 +169,18 @@ pub fn main() {
         s.rig.send(ann, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: x, y: y, z: 0 }, direction: side, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 1 }, State.Play))
         told(mut s, [want], item)
     }
-    s.rig.console("kill @e[type=!player]")
-    s.rig.tick_n(25)
+    clears(mut s)
 
-    // One bone in three does it.
-    holds(mut s, "bone 64")
+    // One the plugin keeps wild, and one it doesn't.
+    let wild = summon(mut s, ann, "wolf 2 100 0.5 \{NoAI:1b,Tags:[wild]\}")
+    feeds(mut s, ann, wild, "a wolf that stays wild")
+    let owner = answer_fast(mut s.rig, "data get entity @e[type=wolf,limit=1] Owner")
+    s.want(owner.contains("Found no elements"), "it has no owner: {owner}")
+    clears(mut s)
     let wolf = summon(mut s, ann, "wolf 2 100 0.5 \{NoAI:1b\}")
-    s.log.clear()
-    for _ in 0..60 {
-        s.rig.send(ann, packet(ServerboundInteract { entity_id: wolf, hand: 0, rest: [0u8, 0u8] }, State.Play))
-        s.rig.tick_n(2)
-        s.listen()
-        if s.log.any(|l| l.contains("tames")) { break }
-    }
-    told(mut s, ["tames Ann WOLF"], "a wolf")
+    feeds(mut s, ann, wolf, "a wolf")
+    let hers = answer_fast(mut s.rig, "data get entity @e[type=wolf,limit=1] Owner")
+    s.want(not hers.contains("Found no elements"), "it's hers: {hers}")
 
     s.stop()
     s.all_well()
