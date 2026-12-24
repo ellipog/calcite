@@ -804,7 +804,7 @@ int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name
 
 ## world_close
 
-在调用等待期间关闭一个由插件打开的世界。之后它的句柄就不再存在。世界里有玩家时返回 `conflict`，服务器自己的世界返回 `denied`，无法保存时返回 `io_error`，其他情况与 `world_open` 相同。
+在调用等待期间关闭一个由插件打开的世界。之后它的句柄就不再存在。调用在此之前所做的会先完成：被它送往其他世界的玩家已经离开；使用 `save` 时，它在其中所做的更改也会保存。调用结束后，插件会收到这些玩家的 `player_change_world`。世界里有玩家时返回 `conflict`，服务器自己的世界返回 `denied`，无法保存时返回 `io_error`，其他情况与 `world_open` 相同。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

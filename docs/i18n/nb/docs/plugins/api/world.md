@@ -804,7 +804,7 @@ Resultat: [`handle:world`](README.md#handles). Verdenen.
 
 ## world_close
 
-Lukker en verden som en plugin har åpnet, mens kallet venter. Etterpå er handlet borte. Returnerer `conflict` når en spiller er i den, `denied` for en av serverens egne verdener, `io_error` når den ikke kan lagres, og ellers det samme som `world_open`.
+Lukker en verden som en plugin har åpnet, mens kallet venter. Etterpå er handlet borte. Det kallet gjorde før det, gjøres først: Spillere det sendte til en annen verden, er ute av den, og med `save` lagres også det som kallet endret i den. Plugins får høre om `player_change_world` for disse spillerne når kallet er over. Returnerer `conflict` når en spiller er i den, `denied` for en av serverens egne verdener, `io_error` når den ikke kan lagres, og ellers det samme som `world_open`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

@@ -55,7 +55,7 @@ Cada llamada solo pone en cola el trabajo, que se hace fuera del tick. Conserva 
 | `world_rollback(world)` | Descarga el mundo y restaura la instantánea. | Lo mismo. |
 | `world_delete(world)` | Descarga el mundo y lo elimina junto con su instantánea. La plantilla se conserva. | Lo mismo. |
 | `world_open(name, settings)` | Abre un mundo en cualquier espacio de nombres mientras la llamada espera, y lo crea si no existe. El identificador sirve de inmediato. | `conflict` para un mundo abierto o que se está abriendo. `bad_argument` como en `world_create`. `io_error` si no se pudo crear o leer. `wrong_phase` durante la carga, en una llamada de servicio y en medio de otro trabajo con los mundos, como en un evento de un bloque que cambia por sí solo. `unsupported` en un plugin nativo y mientras se graba o se reproduce la entrada. |
-| `world_close(world, save)` | Cierra un mundo que abrió un plugin mientras la llamada espera. Sin `save`, se descarta lo que cambió en él desde la última vez que se guardó. | `conflict` mientras haya un jugador en el mundo. `denied` para uno propio del servidor. `io_error` si no se pudo guardar. Por lo demás, como `world_open`. |
+| `world_close(world, save)` | Cierra un mundo que abrió un plugin mientras la llamada espera. Sin `save`, se descarta lo que cambió en él desde la última vez que se guardó. Los jugadores que la misma llamada envió a otro mundo salen antes. | `conflict` mientras haya un jugador en el mundo. `denied` para uno propio del servidor. `io_error` si no se pudo guardar. Por lo demás, como `world_open`. |
 
 `settings` es un compuesto NBT:
 

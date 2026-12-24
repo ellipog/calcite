@@ -804,7 +804,7 @@ Resultat: [`handle:world`](README.md#handles). Världen.
 
 ## world_close
 
-Stänger en värld som en plugin har öppnat, medan anropet väntar. Efter det finns dess handtag inte längre. Returnerar `conflict` när en spelare är i den, `denied` för en av serverns egna världar, `io_error` när den inte kan sparas, och annars samma som `world_open`.
+Stänger en värld som en plugin har öppnat, medan anropet väntar. Efter det finns dess handtag inte längre. Det anropet gjorde innan görs först: spelare som det skickade till en annan värld är ute ur den, och med `save` sparas också det som det ändrade i den. Plugins hör om de spelarnas `player_change_world` när anropet är klart. Returnerar `conflict` när en spelare är i den, `denied` för en av serverns egna världar, `io_error` när den inte kan sparas, och annars samma som `world_open`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

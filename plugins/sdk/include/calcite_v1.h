@@ -3625,9 +3625,12 @@ CALCITE_V1_IMPORT("block_outline") int32_t calcite_v1_block_outline(uint64_t ctx
  * replays get `unsupported`: `world_create` opens a world for those. (ID 391)
  */
 CALCITE_V1_IMPORT("world_open") int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
-/* Closes a world that a plugin opened, while the call waits. Its handle is gone after that.
- * Returns `conflict` where a player is in it, `denied` for a world of the server's own, `io_error`
- * where it can't be saved, and otherwise what `world_open` does. (ID 392)
+/* Closes a world that a plugin opened, while the call waits. Its handle is gone after that. What
+ * the call did before it goes first: players it sent to another world are out of it, and with
+ * `save` what it changed in there is saved too. Plugins hear of those players'
+ * `player_change_world` once the call is over. Returns `conflict` where a player is in it,
+ * `denied` for a world of the server's own, `io_error` where it can't be saved, and otherwise what
+ * `world_open` does. (ID 392)
  */
 CALCITE_V1_IMPORT("world_close") int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
 /* The next chunk that waits for this plugin, of a world it opened with `made`. A chunk worker

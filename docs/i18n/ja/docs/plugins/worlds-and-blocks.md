@@ -55,7 +55,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `world_rollback(world)` | ワールドをアンロードし、スナップショットに戻します。 | 同上。 |
 | `world_delete(world)` | ワールドをアンロードし、ワールドとそのスナップショットを削除します。テンプレートは残ります。 | 同上。 |
 | `world_open(name, settings)` | 呼び出しの間に、任意の名前空間のワールドを開きます。なければ作成します。ハンドルはすぐに使えます。 | 開いている、または開く途中のワールドでは `conflict`。`bad_argument` は `world_create` と同じ。作成も読み込みもできなければ `io_error`。ロード中、サービス呼び出しの中、およびひとりでに変化するブロックのイベントのようなワールドに関する別の処理の途中では `wrong_phase`。ネイティブプラグインと、入力の記録中や再生中は `unsupported`。 |
-| `world_close(world, save)` | プラグインが開いたワールドを、呼び出しの間に閉じます。`save` がなければ、最後の保存以降の変更は捨てられます。 | ワールドにプレイヤーがいる間は `conflict`。サーバー自身のワールドでは `denied`。保存できなければ `io_error`。それ以外は `world_open` と同じ。 |
+| `world_close(world, save)` | プラグインが開いたワールドを、呼び出しの間に閉じます。`save` がなければ、最後の保存以降の変更は捨てられます。同じ呼び出しで別のワールドへ送ったプレイヤーは、先にそこから出ます。 | ワールドにプレイヤーがいる間は `conflict`。サーバー自身のワールドでは `denied`。保存できなければ `io_error`。それ以外は `world_open` と同じ。 |
 
 `settings` は NBT コンパウンドです：
 

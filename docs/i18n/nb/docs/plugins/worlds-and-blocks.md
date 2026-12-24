@@ -55,7 +55,7 @@ Hvert kall setter bare arbeidet i kø, og selve arbeidet skjer utenfor ticken. B
 | `world_rollback(world)` | Laster ut verdenen og legger tilbake øyeblikksbildet. | Det samme. |
 | `world_delete(world)` | Laster ut verdenen og sletter både den og øyeblikksbildet. Malen beholdes. | Det samme. |
 | `world_open(name, settings)` | Åpner en verden i et hvilket som helst navnerom mens kallet venter, og lager den hvis den ikke finnes. Handlet virker med en gang. | `conflict` for en verden som er åpen eller på vei. `bad_argument` som for `world_create`. `io_error` når den ikke kunne lages eller leses. `wrong_phase` under lasting, i et tjenestekall og midt i annet arbeid med verdenene, som i en hendelse om en blokk som endrer seg av seg selv. `unsupported` i en native plugin, og mens inndata tas opp eller spilles av. |
-| `world_close(world, save)` | Lukker en verden som en plugin har åpnet, mens kallet venter. Uten `save` forkastes det som er endret i den siden den sist ble lagret. | `conflict` mens en spiller er i verdenen. `denied` for en av serverens egne. `io_error` når den ikke kunne lagres. Ellers som `world_open`. |
+| `world_close(world, save)` | Lukker en verden som en plugin har åpnet, mens kallet venter. Uten `save` forkastes det som er endret i den siden den sist ble lagret. Spillere som samme kall sendte til en annen verden, er ute av den først. | `conflict` mens en spiller er i verdenen. `denied` for en av serverens egne. `io_error` når den ikke kunne lagres. Ellers som `world_open`. |
 
 `settings` er en NBT-sammensetning:
 

@@ -55,7 +55,7 @@ Each call only queues the work, which happens off the tick. Keep the `World` han
 | `world_rollback(world)` | Unloads the world and puts the snapshot back. | The same. |
 | `world_delete(world)` | Unloads the world and deletes it and its snapshot. The template stays. | The same. |
 | `world_open(name, settings)` | Opens a world in any namespace while the call waits, and makes it where there's none. The handle works at once. | `conflict` for a world that's open or on its way. `bad_argument` as for `world_create`. `io_error` when it couldn't be made or read. `wrong_phase` during load, in a service call and in the middle of other work with the worlds, as in an event about a block that changes by itself. `unsupported` in a native plugin, and while input is recorded or replayed. |
-| `world_close(world, save)` | Closes a world that a plugin opened while the call waits. Without `save`, what changed in it since it was last saved is dropped. | `conflict` while a player is in the world. `denied` for one of the server's own. `io_error` when it couldn't be saved. Otherwise as `world_open`. |
+| `world_close(world, save)` | Closes a world that a plugin opened while the call waits. Without `save`, what changed in it since it was last saved is dropped. Players the same call sent to another world are out of it first. | `conflict` while a player is in the world. `denied` for one of the server's own. `io_error` when it couldn't be saved. Otherwise as `world_open`. |
 
 `settings` is an NBT compound:
 

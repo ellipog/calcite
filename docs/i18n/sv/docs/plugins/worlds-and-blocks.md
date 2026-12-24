@@ -55,7 +55,7 @@ Varje anrop ställer bara arbetet i kö, och det görs utanför ticken. Behåll 
 | `world_rollback(world)` | Laddar ur världen och lägger tillbaka ögonblicksbilden. | Samma. |
 | `world_delete(world)` | Laddar ur världen och tar bort den och dess ögonblicksbild. Mallen finns kvar. | Samma. |
 | `world_open(name, settings)` | Öppnar en värld i vilken namnrymd som helst medan anropet väntar, och skapar den om den inte finns. Handtaget fungerar direkt. | `conflict` för en värld som är öppen eller på väg. `bad_argument` som för `world_create`. `io_error` när den inte kunde skapas eller läsas. `wrong_phase` under inläsning, i ett tjänsteanrop och mitt i annat arbete med världarna, som i en händelse om ett block som ändras av sig självt. `unsupported` i ett native plugin, och medan indata spelas in eller spelas upp. |
-| `world_close(world, save)` | Stänger en värld som ett plugin har öppnat, medan anropet väntar. Utan `save` kastas det som har ändrats i den sedan den senast sparades. | `conflict` medan en spelare är i världen. `denied` för en av serverns egna. `io_error` när den inte kunde sparas. Annars som `world_open`. |
+| `world_close(world, save)` | Stänger en värld som ett plugin har öppnat, medan anropet väntar. Utan `save` kastas det som har ändrats i den sedan den senast sparades. Spelare som samma anrop skickade till en annan värld är ute ur den först. | `conflict` medan en spelare är i världen. `denied` för en av serverns egna. `io_error` när den inte kunde sparas. Annars som `world_open`. |
 
 `settings` är ett NBT-compound:
 

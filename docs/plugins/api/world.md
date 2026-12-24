@@ -804,7 +804,7 @@ Result: [`handle:world`](README.md#handles). The world.
 
 ## world_close
 
-Closes a world that a plugin opened, while the call waits. Its handle is gone after that. Returns `conflict` where a player is in it, `denied` for a world of the server's own, `io_error` where it can't be saved, and otherwise what `world_open` does.
+Closes a world that a plugin opened, while the call waits. Its handle is gone after that. What the call did before it goes first: players it sent to another world are out of it, and with `save` what it changed in there is saved too. Plugins hear of those players' `player_change_world` once the call is over. Returns `conflict` where a player is in it, `denied` for a world of the server's own, `io_error` where it can't be saved, and otherwise what `world_open` does.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
