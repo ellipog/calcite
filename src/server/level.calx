@@ -65,7 +65,7 @@ import registry.names.{Names}
 import registry.songs.{JukeboxSong, Songs}
 import random.xoroshiro.{mix_stafford13}
 import server.chunk_jobs.{ChunkContext, ChunkFlush, ChunkGate, ChunkJobs, ChunkWorkerBarrier, Done, GenDiag, IoDiag, INIT_FINISH, INIT_GONE, INIT_LEFT, INIT_WANT, Loaded, Proto, SavedChunk, TakesChunks, VibrationPatch, Whole, checked_starts, decorated_saved, gen_thread, generated, has_pieces, held_structures, lit_as_saved, prepare, proto_of, report_io, saved_of, starts_of, whole_of, with_late_rest, with_read_light, with_structures}
-import server.chunks.{Chunks, Next}
+import server.chunks.{Chunks, LightSource, Next}
 import server.layout.{Layout, Placed as PlacedPlayer, TicketAnchor}
 import server.light_service.{LIGHT_ASKS, LightAsk, LightBlock, LightBody, LightDone, LightProbe, LightRegistryFence, LightRouter, LightService, LightSetup, LightThread, RESET_STEP, SavedLight, ShardDone, bulk_light_shards, light_halo_shards, light_shard_of, reset_done, saves_in}
 import server.debug_views.{DebugSent, DebugViews, POI_SYNC, VILLAGE_SYNC, game_event_id, poi_value}
@@ -12185,6 +12185,31 @@ impl Level {
         return out
     }
 
+    // How many asks the light that has the chunk at `k` has taken.
+    fn light_covered_of(self, k: i64) -> u64 {
+        return if let pool = self.light_pool { pool.covered_of(pool.owner_of(k)) } else { self.light_covered }
+    }
+
+    /// The light of the chunk at `pos` in its sections from `lowest` to `highest` by their Y, as it is
+    /// now, those the world has light for: none where it isn't here.
+    pub fn light_of_sections(self, pos: ChunkPos, lowest: i32, highest: i32) -> LightData? {
+        // The light's sections start one below the world and end one above.
+        let below = self.min_section - 1
+        var bits = LightBits {}
+        for y in lowest.max(below)..highest.min(below + self.sections + 1) + 1 {
+            mask_set(mut bits.sky, y - below)
+            mask_set(mut bits.block, y - below)
+        }
+        if let l = self.light_data.find(pos.pack()) {
+            return some(compact_light_part(l.value, bits))
+        }
+        if self.lighting and not self.flat_around(pos) {
+            return none
+        }
+        let flat = self.shared_flat_light else return none
+        return some(compact_light_part(CompactLight.of(flat.value.copy()), bits))
+    }
+
     // Waits for the light of the chunk at `pos`, whose light changed and isn't here, for the
     // broadcast (CAL-555): asked for again unless it's been asked for since light last gave it,
     // then waited for as the sender waits, `waited_light`; a test's level, whose light steps
@@ -12192,8 +12217,7 @@ impl Level {
     fn broadcast_light(mut self, pos: ChunkPos) -> bool {
         let k = pos.pack()
         let asked = self.watching.get(k) ?? 0u64
-        let covered = if let pool = self.light_pool { pool.covered_of(pool.owner_of(k)) } else { self.light_covered }
-        if not self.watching.contains(k) or asked <= covered {
+        if not self.watching.contains(k) or asked <= self.light_covered_of(k) {
             self.watch(k)
         }
         if self.light_eager {
@@ -30087,6 +30111,27 @@ impl Level {
         self.watching.insert(k, self.light_sent)
     }
 
+    /// How much light has been told of the chunk at `k` and what's about it up to now, for
+    /// `light_through`: every block that changed so far among it.
+    pub fn light_told(mut self, k: i64) -> u64 {
+        self.flush_light_blocks()
+        if self.light_eager { _ = self.step_here() }
+        if let pool = self.light_pool { return pool.sent_of(pool.owner_of(k)) }
+        return self.light_sent
+    }
+
+    /// Whether the light the chunk at `k` would be sent with has all that light had been told when
+    /// `light_told` gave `told`.
+    pub fn light_through(self, k: i64, told: u64) -> bool {
+        if not self.lighting { return true }
+        // Never more than has been told since, as a pool that starts counts anew.
+        if let pool = self.light_pool {
+            let i = pool.owner_of(k)
+            return pool.covered_of(i) >= told.min(pool.sent_of(i))
+        }
+        return self.light_covered >= told.min(self.light_sent)
+    }
+
     // Doesn't want the chunk at `k`'s light any more, if it did, and lets go of what light gave.
     fn release(mut self, k: i64) {
         let hold_full = (self.told_full.contains(k) or self.lit.contains(k)) and (not self.bulk_pregen_only(k) or self.spawn_due.contains(k) or self.post_lit.contains(k) or self.ticking.contains(k) or self.dm.in_entity_ticking_range(k))
@@ -41337,6 +41382,35 @@ impl EntityTicking for Level {
 
     fn item_streak_clean(self) -> bool {
         return not self.has_events() and self.entity_hearings.is_empty() and self.queue.is_empty()
+    }
+}
+
+impl LightSource for Level {
+    /// Asks light for the light of the chunk at `pos` with everything that's changed by now, for a
+    /// client that's to be sent it once more (D2670): how much it has to have been through by then,
+    /// `has_light_after`.
+    fn ask_light_after(mut self, pos: ChunkPos) -> u64 {
+        if not self.lighting or self.flat_around(pos) {
+            return 0
+        }
+        let k = pos.pack()
+        let told = self.light_told(k)
+        // As `broadcast_light` asks: again only where it isn't here, nor on its way.
+        if not self.watching.contains(k) or (not self.light_data.contains(k) and self.watching[k] <= self.light_covered_of(k)) {
+            self.watch(k)
+            return self.light_told(k)
+        }
+        return told
+    }
+
+    /// Whether the light of the chunk at `pos` is here with what light had been told when
+    /// `ask_light_after` gave `after`.
+    fn has_light_after(self, pos: ChunkPos, after: u64) -> bool {
+        if not self.lighting or self.flat_around(pos) {
+            return true
+        }
+        let k = pos.pack()
+        return self.light_data.contains(k) and self.light_through(k, after)
     }
 }
 

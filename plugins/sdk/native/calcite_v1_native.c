@@ -3416,4 +3416,20 @@ int32_t calcite_v1_live_guarded(uint64_t ctx, uint64_t world, int32_t x, int32_t
     return t->live_guarded(t->host, ctx, world, x, y, z, out);
 }
 
+int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 422u || (size_t)t->struct_size < offsetof(CalciteHostV1, connection_resend_chunk) + sizeof(t->connection_resend_chunk) || t->connection_resend_chunk == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->connection_resend_chunk(t->host, ctx, connection, chunk_x, chunk_z);
+}
+
+int32_t calcite_v1_connection_resend_light(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z, int32_t lowest_section, int32_t highest_section) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 423u || (size_t)t->struct_size < offsetof(CalciteHostV1, connection_resend_light) + sizeof(t->connection_resend_light) || t->connection_resend_light == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->connection_resend_light(t->host, ctx, connection, chunk_x, chunk_z, lowest_section, highest_section);
+}
+
 #endif

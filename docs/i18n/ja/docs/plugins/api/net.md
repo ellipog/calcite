@@ -605,3 +605,45 @@ int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const u
 | `folder` | `str` | 各名前空間の中のフォルダー。例: `mymod/gem_type`。 |
 
 成功時は 0 を返します。
+
+## connection_resend_chunk
+
+変換されたクライアントに、すでに持っているチャンクを 1 つだけもう一度送信します。変更された内容よりもチャンクそのものを受け取るほうがよいクライアント向けです。たとえば 1.13.2 までのゲームは、`section_blocks_update` のブロックごとに光を自分で計算するため、地面よりずっと高い場所に大きな床ができると止まってしまいます。呼び出しが成功すると、そのチャンクは `connection_resend` が待たせているものより先に、まだ届いていないチャンクが残した空きを使って、呼び出し前の変更が光に反映されしだい、たいていは数 tick 以内に送信されます。送信時点の内容を持つ `level_chunk_with_light` で、ほかのものと同じようにフレームとしてプラグインに届きます。その間もクライアントはチャンクを持ち続けるため、その中の変更や動きはこれまでどおり送信されます。すでに待っているチャンクは一度だけ送信されます。クライアントが持っていないチャンクや、いずれかの軸でプレイヤーから 33 を超えて離れたチャンクについては何も送信されません。`PRIORITY_OBSERVE` の場合、またはこのプラグインが `connection_translate` で接続を取得していない場合は `denied`、play 以外と `closed`、`accepted`、認証プロバイダーの呼び出しでは `wrong_phase`、別の接続では `stale_handle` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 422 | 1.22 | net | `raw_packets` | `raw_packets` | プロトコルバージョンに依存 |
+
+```c
+int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | このプラグインが取得した現在の接続。 |
+| `chunk_x` | `i32` | チャンクの X 座標。ブロックの X を 16 で割って切り下げた値です。 |
+| `chunk_z` | `i32` | チャンクの Z 座標。 |
+
+成功時は 0 を返します。
+
+## connection_resend_light
+
+変換されたクライアントに、すでに持っているチャンクの一部のセクションの光をもう一度送信します。知らないブロックの代わりに別のブロックを見せているクライアント向けです。クライアントは変更されたブロックの周りの光を、見せられているブロックから自分で計算するため、光を出さないブロックとして見せたランプは暗いままになります。呼び出しが成功すると、呼び出しより前の変更をすべて光エンジンが取り込んだ時点で、たいていは次の tick に、それらのセクションの空の光とブロックの光を持つ `light_update` がクライアントに送信されます。ほかのものと同じようにフレームとしてプラグインに届きます。それまでに同じチャンクについて行われた呼び出しは、求められた最も低いセクションから最も高いセクションまでをまとめて一度に送信されます。クライアントが持っていないチャンクや、いずれかの軸でプレイヤーから 33 を超えて離れたチャンクについては何も送信されません。`highest_section` が `lowest_section` より低い場合は `bad_argument`、`PRIORITY_OBSERVE` の場合、またはこのプラグインが `connection_translate` で接続を取得していない場合は `denied`、play 以外と `closed`、`accepted`、認証プロバイダーの呼び出しでは `wrong_phase`、別の接続では `stale_handle` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 423 | 1.22 | net | `raw_packets` | `raw_packets` | プロトコルバージョンに依存 |
+
+```c
+int32_t calcite_v1_connection_resend_light(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z, int32_t lowest_section, int32_t highest_section);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | このプラグインが取得した現在の接続。 |
+| `chunk_x` | `i32` | チャンクの X 座標。ブロックの X を 16 で割って切り下げた値です。 |
+| `chunk_z` | `i32` | チャンクの Z 座標。 |
+| `lowest_section` | `i32` | 最も低いセクションの Y 座標。ブロックの Y を 16 で割って切り下げた値です。ワールドのすぐ下のセクションにも光があり、それより下は省かれます。 |
+| `highest_section` | `i32` | 最も高いセクションの Y 座標。ワールドのすぐ上のセクションにも光があり、それより上は省かれます。 |
+
+成功時は 0 を返します。
