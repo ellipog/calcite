@@ -3913,12 +3913,12 @@ impl LentLive for LiveWorld {
         return is_queued
     }
 
-    fn knows(self, ask: LiveCommand) -> bool? {
+    fn check(self, ask: LiveCommand) -> LiveRun? {
         let cell: [u64; 1] = [self.at]
         var network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
-        let known = network.value.command_is_known(ask)
+        let kept = network.value.check_command(ask)
         unsafe { _ = network.into_ptr() }
-        return known
+        return kept
     }
 
     fn everyone(self, dim: usize) -> List<u64> {
@@ -46841,7 +46841,7 @@ impl Network {
                 self.run_parsed(source, ready, [], input)
                 return some(LiveRun.Queued(true))
             },
-            CommandRead.Fails(f) => return if is_unknown_command(f) and not self.has_command(source, input) { some(LiveRun.Queued(false)) } else { none },
+            CommandRead.Fails(f) => return some(self.line_fault(source, input, f)),
         }
     }
 
@@ -46854,14 +46854,34 @@ impl Network {
         return true
     }
 
-    // Whether whoever runs `ask` has the command it begins with, none where they're gone.
-    fn command_is_known(mut self, ask: LiveCommand) -> bool? {
+    // What keeps `ask` from being run however long it waits (D2905), none where nothing does or where that can't
+    // be told now.
+    fn check_command(mut self, ask: LiveCommand) -> LiveRun? {
+        if self.dry != none or self.halted { return none }
         let slot = match self.asked_slot(ask) {
             ok(s) => s,
-            err(why) => return if let LiveRun.Refused(_) = why { none } else { some(true) },
+            err(why) => return if let LiveRun.Refused(_) = why { some(why) } else { none },
         }
-        let source = self.asked_source(slot, ask.from) else return none
-        return some(self.has_command(source, if ask.line.starts_with("/") { ask.line[1..].copy() } else { ask.line.copy() }))
+        let input = if ask.line.starts_with("/") { ask.line[1..].copy() } else { ask.line.copy() }
+        let before = self.lend_asked(slot, ask)
+        let kept = self.check_line(ask, slot, input)
+        self.unlend_asked(slot, ask, before)
+        return kept
+    }
+
+    fn check_line(mut self, ask: LiveCommand, slot: usize?, input: String) -> LiveRun? {
+        let source = self.asked_source(slot, ask.from) else return some(LiveRun.Refused(STATUS_STALE_HANDLE))
+        if let s = slot { if not self.unsigned_command_allowed(s, input) { return none } }
+        let found = self.read_command(source, input) else return none
+        if let CommandRead.Fails(f) = found { return some(self.line_fault(source, input, f)) }
+        return none
+    }
+
+    // A line that can't be read: there's no such command for whoever runs it, or what's wrong with the rest, as
+    // vanilla's exception says it.
+    fn line_fault(mut self, source: Source, input: String, f: Failure) -> LiveRun {
+        if is_unknown_command(f) and not self.has_command(source, input) { return LiveRun.Queued(false) }
+        return LiveRun.Faulty(exception_message(f, self.lang))
     }
 
     fn command_in_call(mut self, ask: LiveCommand, slot: usize?, input: String, draws: mut EntityDraws?) -> LiveRun {
@@ -46869,14 +46889,10 @@ impl Network {
         if let s = slot { if not self.unsigned_command_allowed(s, input) { return LiveRun.Ran(ran_command(true, none, [])) } }
         let found = self.read_command(asked, input) else return LiveRun.Ran(ran_command(true, none, []))
         var typed: Parsed? = none
-        var failed: Failure? = none
         match found {
             CommandRead.Reads(p) => typed = some(p),
-            CommandRead.Fails(f) => {
-                // Nobody's told of one there isn't, as the plugin is.
-                if is_unknown_command(f) and not self.has_command(asked, input) { return LiveRun.Ran(ran_command(false, none, [])) }
-                failed = some(f)
-            },
+            // Nobody's told of one there isn't or one that can't be read, as the plugin is.
+            CommandRead.Fails(f) => return self.line_fault(asked, input, f),
         }
         if self.net_hooks.out_version != 0 { return LiveRun.Waits("packets") }
         var known = List<u32>()
@@ -46917,9 +46933,7 @@ impl Network {
             heard.callback = self.add_callback(Callback.Keep)
             push_context_values("command {input} for {ask.plugin}", [8])
             let was = self.begin_commands(heard)
-            if let f = failed {
-                self.command_failed(heard, f)
-            } else if let p = typed {
+            if let p = typed {
                 let stamped_p = if needs_stamp(p) { stamped(p, 0, self.adventure_kept.fresh()) } else { p }
                 self.run_parsed(heard, stamped_p, [], input)
             }

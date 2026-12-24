@@ -135,7 +135,7 @@ Resultat: `bytes`. En NBT-liste med strenger, uten `/`.
 
 ## command_run_now
 
-Kjører en kommando som konsollen, en entitet eller en kommandoblokk før funksjonen returnerer, etter alt kallet har gjort så langt, slik at neste kall leser det som kom av den. Det blir stående selv om kallet feiler etterpå. `command_preprocess` utløses ikke. Mens en kommando kjører, som i en av pluginens egne eller i en hendelse den utløste, går denne inn i køen til den, som i spillet: Den kjører når kallet og det som ble gitt før den, er over, `later` er `command`, og `known` sier om det er en kommando de har. Med `hears` venter den ikke på det. Ellers: Kan den ikke kjøre ennå, legges den i kø slik `command_run_console` gjør, og `later` sier hvorfor: `heard`, en plugin lytter til noe kommandoen kan utløse, og serveren kaller ingen plugin mens kallet til en annen pågår; `packets`, en plugin fanger opp det klientene sendes; `busy`, serveren er midt i noe; `plugin`, kommandoen er en annen plugins; eller `native`, den som kaller, er en native plugin.
+Kjører en kommando som konsollen, en entitet eller en kommandoblokk før funksjonen returnerer, etter alt kallet har gjort så langt, slik at neste kall leser det som kom av den. Det blir stående selv om kallet feiler etterpå. `command_preprocess` utløses ikke. Mens en kommando kjører, som i en av pluginens egne eller i en hendelse den utløste, går denne inn i køen til den, som i spillet: Den kjører når kallet og det som ble gitt før den, er over, `later` er `command`, og `known` sier om det er en kommando de har. Med `hears` venter den ikke på det. Ellers: Kan den ikke kjøre ennå, legges den i kø slik `command_run_console` gjør, og `later` sier hvorfor: `heard`, en plugin lytter til noe kommandoen kan utløse, og serveren kaller ingen plugin mens kallet til en annen pågår; `packets`, en plugin fanger opp det klientene sendes; `busy`, serveren er midt i noe; `plugin`, kommandoen er en annen plugins; eller `native`, den som kaller, er en native plugin. En linje som ikke kan leses, kjøres ikke, ingen får vite noe, og `fault` sier hva som er galt med den.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -150,7 +150,7 @@ int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t
 | `from` | `bytes` | Hvem som kjører den, et NBT-compound. Tomt er konsollen. `entity`, et håndtak, er en entitet, og en gruvevogn med kommandoblokk kjører den som en slik. `block`, en posisjon, og `world`, et håndtak, er en kommandoblokk. `at`, tre doubler, `yaw`, `pitch`, `world` og `level`, 0 til 4, endrer hvor konsollen eller en entitet kjører den og hva den har lov til. Med `hears` 1 kommer det kommandoen sier, tilbake i `said`, og ingen andre får det. |
 | `line` | `str` | Kommandoen uten `/`. |
 
-Resultat: `bytes`. Et NBT-compound. `later` hvis den er lagt i kø, og `known` sammen med den hvis den er `command`. Ellers `known`, om det er en kommando de har, `success` og `result`, det som kom av den, og med `hears` også `said`, en liste over tekstkomponenter.
+Resultat: `bytes`. Et NBT-compound. `fault` hvis linjen ikke kan leses, spillets egne ord på engelsk og hvor i linjen det er, med `known` 1. `later` hvis den er lagt i kø, og `known` sammen med den hvis den er `command`. Ellers `known`, om det er en kommando de har, `success` og `result`, det som kom av den, og med `hears` også `said`, en liste over tekstkomponenter.
 
 ## player_run_command_now
 
@@ -189,16 +189,16 @@ int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out);
 
 Resultat: `bool`. Om en kommando kjører og har det nå.
 
-## command_known
+## command_check
 
-Om det finnes en kommando med navnet som er det første ordet på en linje, for den som ville kjørt den. Ingenting kjøres, og ingen får vite noe.
+Om en linje kunne vært kjørt: om den som ville kjørt den, har kommandoen det første ordet er navnet på, og hva som er galt med resten, slik `command_run_now` ville sett det. Ingenting kjøres, og ingen får vite noe.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
 | 461 | 1.21 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
-int32_t calcite_v1_command_known(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint32_t* out);
+int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parameter | Type | Beskrivelse |
@@ -206,4 +206,4 @@ int32_t calcite_v1_command_known(uint64_t ctx, const uint8_t* from_ptr, size_t f
 | `from` | `bytes` | Hvem som ville kjørt den, som for `command_run_now`, eller `player`, et håndtak, for en spiller. |
 | `line` | `str` | Kommandoen uten `/`. |
 
-Resultat: `bool`. Om de har den.
+Resultat: `bytes`. Et NBT-compound: `known`, om de har den, og `fault`, hva som er galt med linjen, hvis den ikke kan leses.

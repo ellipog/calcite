@@ -3176,12 +3176,12 @@ int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out) {
     return t->command_turn(t->host, ctx, number, out);
 }
 
-int32_t calcite_v1_command_known(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint32_t* out) {
+int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap) {
     const CalciteHostV1* t = calcite_v1_table;
-    if (t == NULL || t->fn_count <= 461u || (size_t)t->struct_size < offsetof(CalciteHostV1, command_known) + sizeof(t->command_known) || t->command_known == NULL) {
+    if (t == NULL || t->fn_count <= 461u || (size_t)t->struct_size < offsetof(CalciteHostV1, command_check) + sizeof(t->command_check) || t->command_check == NULL) {
         return CALCITE_V1_STATUS_UNSUPPORTED;
     }
-    return t->command_known(t->host, ctx, from_ptr, from_len, line_ptr, line_len, out);
+    return t->command_check(t->host, ctx, from_ptr, from_len, line_ptr, line_len, out_ptr, out_cap);
 }
 
 #endif

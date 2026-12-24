@@ -135,7 +135,7 @@ int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 
 ## command_run_now
 
-以控制台、实体或命令方块的身份运行命令，运行完才返回。本次调用此前所做的一切都会先生效，因此下一次调用就能读到结果。即使调用随后失败，结果也会保留。不会触发 `command_preprocess`。当有命令正在运行时（例如在插件自己的命令中，或在命令引发的事件中），与游戏一样，它会进入该命令的队列：在本次调用以及此前交付的内容结束后运行，`later` 为 `command`，`known` 说明是否为其可用的命令。有 `hears` 时不会为此等待。其他情况下，如果还不能运行，则像 `command_run_console` 一样排队，并由 `later` 说明原因：`heard` 表示有插件监听命令可能引发的事，而服务器在某个插件的调用进行期间不会调用其他插件；`packets` 表示有插件拦截发给客户端的内容；`busy` 表示服务器正处在某件事中间；`plugin` 表示这是其他插件的命令；`native` 表示调用者是原生插件。
+以控制台、实体或命令方块的身份运行命令，运行完才返回。本次调用此前所做的一切都会先生效，因此下一次调用就能读到结果。即使调用随后失败，结果也会保留。不会触发 `command_preprocess`。当有命令正在运行时（例如在插件自己的命令中，或在命令引发的事件中），与游戏一样，它会进入该命令的队列：在本次调用以及此前交付的内容结束后运行，`later` 为 `command`，`known` 说明是否为其可用的命令。有 `hears` 时不会为此等待。其他情况下，如果还不能运行，则像 `command_run_console` 一样排队，并由 `later` 说明原因：`heard` 表示有插件监听命令可能引发的事，而服务器在某个插件的调用进行期间不会调用其他插件；`packets` 表示有插件拦截发给客户端的内容；`busy` 表示服务器正处在某件事中间；`plugin` 表示这是其他插件的命令；`native` 表示调用者是原生插件。无法读取的行不会运行，也不会告知任何人，`fault` 说明问题所在。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -150,7 +150,7 @@ int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t
 | `from` | `bytes` | 由谁运行，一个 NBT compound。为空表示控制台。`entity`（句柄）表示一个实体，命令方块矿车会以其自身身份运行。`block`（位置）和 `world`（句柄）表示一个命令方块。`at`（三个 double）、`yaw`、`pitch`、`world` 和 `level`（0 到 4）可更改控制台或实体运行命令的位置和权限。`hears` 为 1 时，命令的输出由 `said` 返回，不会告诉其他任何人。 |
 | `line` | `str` | 命令，不含开头的 `/`。 |
 
-结果： `bytes`. 一个 NBT compound。排队时有 `later`，若其为 `command` 则还有 `known`。否则有 `known`（是否为其可用的命令）、`success` 和 `result`（结果），有 `hears` 时还有 `said`（文本组件列表）。
+结果： `bytes`. 一个 NBT compound。该行无法读取时有 `fault`（游戏自身的英文说明及位置），且 `known` 为 1。排队时有 `later`，若其为 `command` 则还有 `known`。否则有 `known`（是否为其可用的命令）、`success` 和 `result`（结果），有 `hears` 时还有 `said`（文本组件列表）。
 
 ## player_run_command_now
 
@@ -189,16 +189,16 @@ int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out);
 
 结果： `bool`. 是否有命令正在运行并已接收。
 
-## command_known
+## command_check
 
-对于将要运行它的一方，是否有以某行第一个词为名的命令。不会运行任何内容，也不会告知任何人。
+某行能否运行：将要运行它的一方是否有第一个词所指的命令，以及其余部分有何问题，与 `command_run_now` 的判断相同。不会运行任何内容，也不会告知任何人。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
 | 461 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
-int32_t calcite_v1_command_known(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint32_t* out);
+int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | 参数 | 类型 | 说明 |
@@ -206,4 +206,4 @@ int32_t calcite_v1_command_known(uint64_t ctx, const uint8_t* from_ptr, size_t f
 | `from` | `bytes` | 由谁运行，与 `command_run_now` 相同；玩家则用 `player`（句柄）。 |
 | `line` | `str` | 命令，不含开头的 `/`。 |
 
-结果： `bool`. 是否可用。
+结果： `bytes`. 一个 NBT compound：`known` 表示是否可用；该行无法读取时有 `fault`，说明问题所在。

@@ -1813,7 +1813,7 @@ typedef struct CalciteHostV1 {
     int32_t (*menu_leave)(void* host, uint64_t ctx, uint64_t player);
     void* reserved_423[37];
     int32_t (*command_turn)(void* host, uint64_t ctx, int64_t number, uint32_t* out);
-    int32_t (*command_known)(void* host, uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint32_t* out);
+    int32_t (*command_check)(void* host, uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3362,7 +3362,8 @@ CALCITE_V1_IMPORT("player_advancement_change") int32_t calcite_v1_player_advance
  * something the command can set off, and the server calls no plugin while another's call is under
  * way; `packets`, a plugin intercepts what clients are sent; `busy`, the server is in the middle
  * of something; `plugin`, it's another plugin's command; or `native`, the caller is a native
- * plugin. (ID 322)
+ * plugin. A line that can't be read isn't run, nobody is told, and `fault` says what's wrong with
+ * it. (ID 322)
  */
 CALCITE_V1_IMPORT("command_run_now") int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
 /* Runs a command as a player, with what they may do, before it returns, as `command_run_now` does
@@ -3679,10 +3680,11 @@ CALCITE_V1_IMPORT("menu_leave") int32_t calcite_v1_menu_leave(uint64_t ctx, uint
  * and nothing's done then. (ID 460)
  */
 CALCITE_V1_IMPORT("command_turn") int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out);
-/* Whether there's a command by the first word of a line for whoever would run it. Nothing's run
- * and nobody's told. (ID 461)
+/* Whether a line could be run: whether whoever would run it has the command its first word names,
+ * and what's wrong with the rest, as `command_run_now` would see it. Nothing's run and nobody's
+ * told. (ID 461)
  */
-CALCITE_V1_IMPORT("command_known") int32_t calcite_v1_command_known(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint32_t* out);
+CALCITE_V1_IMPORT("command_check") int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

@@ -135,7 +135,7 @@ int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 
 ## command_run_now
 
-コンソール、エンティティ、またはコマンドブロックとしてコマンドを実行し、終わってから戻ります。この呼び出しがそれまでに行ったことがすべて先に反映されるので、次の呼び出しで結果を読めます。あとで呼び出しが失敗しても取り消されません。`command_preprocess` は発生しません。プラグイン自身のコマンドの中や、コマンドが起こしたイベントの中など、コマンドの実行中は、ゲームと同じくそのコマンドのキューに入ります。この呼び出しと先に頼まれたものが終わってから実行され、`later` は `command`、`known` はそのコマンドが使えるかどうかです。`hears` があれば待ちません。それ以外で、まだ実行できない場合は `command_run_console` と同じようにキューに入り、`later` に理由が入ります。`heard` はコマンドが起こしうることをプラグインが待ち受けている場合で、サーバーはあるプラグインの呼び出し中にほかのプラグインを呼び出しません。`packets` はクライアントに送るものをプラグインが傍受している場合、`busy` はサーバーが何かの途中の場合、`plugin` はほかのプラグインのコマンドの場合、`native` は呼び出し元がネイティブプラグインの場合です。
+コンソール、エンティティ、またはコマンドブロックとしてコマンドを実行し、終わってから戻ります。この呼び出しがそれまでに行ったことがすべて先に反映されるので、次の呼び出しで結果を読めます。あとで呼び出しが失敗しても取り消されません。`command_preprocess` は発生しません。プラグイン自身のコマンドの中や、コマンドが起こしたイベントの中など、コマンドの実行中は、ゲームと同じくそのコマンドのキューに入ります。この呼び出しと先に頼まれたものが終わってから実行され、`later` は `command`、`known` はそのコマンドが使えるかどうかです。`hears` があれば待ちません。それ以外で、まだ実行できない場合は `command_run_console` と同じようにキューに入り、`later` に理由が入ります。`heard` はコマンドが起こしうることをプラグインが待ち受けている場合で、サーバーはあるプラグインの呼び出し中にほかのプラグインを呼び出しません。`packets` はクライアントに送るものをプラグインが傍受している場合、`busy` はサーバーが何かの途中の場合、`plugin` はほかのプラグインのコマンドの場合、`native` は呼び出し元がネイティブプラグインの場合です。読み取れない行は実行されず、誰にも伝わりません。`fault` にどこがおかしいかが入ります。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -150,7 +150,7 @@ int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t
 | `from` | `bytes` | 実行者を表す NBT compound。空ならコンソールです。`entity`（ハンドル）はエンティティで、コマンドブロック付きトロッコならそのトロッコとして実行します。`block`（位置）と `world`（ハンドル）はコマンドブロックです。`at`（3つの double）、`yaw`、`pitch`、`world`、`level`（0 から 4）は、コンソールやエンティティが実行する場所と権限を変えます。`hears` が 1 なら、コマンドの出力は `said` で返り、ほかの誰にも伝わりません。 |
 | `line` | `str` | コマンド。先頭の `/` は含みません。 |
 
-結果: `bytes`. NBT compound。キューに入った場合は `later`、それが `command` なら `known` も入ります。それ以外は、そのコマンドが使えるかどうかの `known`、結果の `success` と `result`、`hears` があればテキストコンポーネントのリスト `said`。
+結果: `bytes`. NBT compound。行を読み取れない場合は、ゲームの英語の文言と位置の `fault` と、1 の `known` が入ります。キューに入った場合は `later`、それが `command` なら `known` も入ります。それ以外は、そのコマンドが使えるかどうかの `known`、結果の `success` と `result`、`hears` があればテキストコンポーネントのリスト `said`。
 
 ## player_run_command_now
 
@@ -189,16 +189,16 @@ int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out);
 
 結果: `bool`. コマンドが実行中で、キューに入ったかどうか。
 
-## command_known
+## command_check
 
-行の最初の単語のコマンドを、実行する人が使えるかどうか。何も実行されず、誰にも伝わりません。
+行を実行できるかどうか。最初の単語のコマンドを実行する人が使えるか、残りにおかしいところがあるかを、`command_run_now` と同じように調べます。何も実行されず、誰にも伝わりません。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
 | 461 | 1.21 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
-int32_t calcite_v1_command_known(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint32_t* out);
+int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | 引数 | 型 | 説明 |
@@ -206,4 +206,4 @@ int32_t calcite_v1_command_known(uint64_t ctx, const uint8_t* from_ptr, size_t f
 | `from` | `bytes` | 実行する人。`command_run_now` と同じか、プレイヤーなら `player`（ハンドル）。 |
 | `line` | `str` | コマンド。先頭の `/` は含みません。 |
 
-結果: `bool`. 使えるかどうか。
+結果: `bytes`. NBT compound。`known` は使えるかどうか、`fault` は行を読み取れない場合にどこがおかしいか。

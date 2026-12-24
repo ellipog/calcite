@@ -135,7 +135,7 @@ Result: `bytes`. An NBT list of strings, without a `/`.
 
 ## command_run_now
 
-Runs a command as the console, an entity or a command block before it returns, after everything the call has done so far, so the next call reads what came of it. It stays done if the call then fails. `command_preprocess` isn't fired. While a command runs, as within a plugin's own or an event it set off, this one goes into that one's queue, as in the game: it runs once the call and what was given before it are over, `later` is `command`, and `known` says whether it's a command they have. With `hears` it doesn't wait for that. If it can't run yet for another reason, it's queued as `command_run_console` queues it, and `later` says why: `heard`, a plugin listens to something the command can set off, and the server calls no plugin while another's call is under way; `packets`, a plugin intercepts what clients are sent; `busy`, the server is in the middle of something; `plugin`, it's another plugin's command; or `native`, the caller is a native plugin.
+Runs a command as the console, an entity or a command block before it returns, after everything the call has done so far, so the next call reads what came of it. It stays done if the call then fails. `command_preprocess` isn't fired. While a command runs, as within a plugin's own or an event it set off, this one goes into that one's queue, as in the game: it runs once the call and what was given before it are over, `later` is `command`, and `known` says whether it's a command they have. With `hears` it doesn't wait for that. If it can't run yet for another reason, it's queued as `command_run_console` queues it, and `later` says why: `heard`, a plugin listens to something the command can set off, and the server calls no plugin while another's call is under way; `packets`, a plugin intercepts what clients are sent; `busy`, the server is in the middle of something; `plugin`, it's another plugin's command; or `native`, the caller is a native plugin. A line that can't be read isn't run, nobody is told, and `fault` says what's wrong with it.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -150,7 +150,7 @@ int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t
 | `from` | `bytes` | Who runs it, an NBT compound. Empty is the console. `entity`, a handle, is an entity, and a command block minecart runs it as one. `block`, a position, and `world`, a handle, are a command block. `at`, three doubles, `yaw`, `pitch`, `world` and `level`, 0 to 4, change where the console or an entity runs it and what it may do. With `hears` 1 what it says comes back in `said`, and nobody else is told. |
 | `line` | `str` | The command, without the `/`. |
 
-Result: `bytes`. An NBT compound. `later` if it's queued, and with it `known` if that's `command`. Otherwise `known`, whether it's a command they have, `success` and `result`, what came of it, and with `hears` also `said`, a list of text components.
+Result: `bytes`. An NBT compound. `fault` if the line can't be read, the game's own words in English and where in the line, with `known` 1. `later` if it's queued, and with it `known` if that's `command`. Otherwise `known`, whether it's a command they have, `success` and `result`, what came of it, and with `hears` also `said`, a list of text components.
 
 ## player_run_command_now
 
@@ -189,16 +189,16 @@ int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out);
 
 Result: `bool`. Whether a command runs and has it now.
 
-## command_known
+## command_check
 
-Whether there's a command by the first word of a line for whoever would run it. Nothing's run and nobody's told.
+Whether a line could be run: whether whoever would run it has the command its first word names, and what's wrong with the rest, as `command_run_now` would see it. Nothing's run and nobody's told.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
 | 461 | 1.21 | server | none | `core` | version-resilient |
 
 ```c
-int32_t calcite_v1_command_known(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint32_t* out);
+int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parameter | Type | Description |
@@ -206,4 +206,4 @@ int32_t calcite_v1_command_known(uint64_t ctx, const uint8_t* from_ptr, size_t f
 | `from` | `bytes` | Who would run it, as for `command_run_now`, or `player`, a handle, for a player. |
 | `line` | `str` | The command, without the `/`. |
 
-Result: `bool`. Whether they have it.
+Result: `bytes`. An NBT compound: `known`, whether they have it, and `fault`, what's wrong with the line, if it can't be read.
