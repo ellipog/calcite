@@ -683,6 +683,43 @@ int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* soun
 
 Devuelve 0 si la operación se completa correctamente.
 
+## world_state
+
+Lee la hora, el clima, la dificultad y los ajustes de un mundo cargado, contando lo que esta llamada haya fijado con `world_set_*`. La luna sigue una hora fijada en esta llamada una vez aplicada. `server_tick` da el tiempo de juego, que comparten todos los mundos. Da `stale_handle` para un mundo que no está cargado, `pending` para uno que aún se está abriendo, `io_error` para uno que no se pudo abrir, `bad_handle` para un handle que no es de un mundo y `wrong_phase` mientras el plugin se carga.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 422 | 1.23 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_state(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+
+Resultado: [`layout:WorldState`](types.md#worldstate). El estado del mundo.
+
+## world_game_rule
+
+Lee una regla de juego en un mundo cargado. Los mundos comparten sus reglas, pero `pvp` y `spawn_mobs` dan lo que `world_set_pvp` y `world_set_spawning` hayan fijado para este mundo. Da `not_found` para una regla que el servidor no tiene, o una cuyo experimento está desactivado, `stale_handle` para un mundo que no está cargado, `pending` para uno que aún se está abriendo, `io_error` para uno que no se pudo abrir, `bad_handle` para un handle que no es de un mundo y `wrong_phase` mientras el plugin se carga.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 423 | 1.23 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+| `rule` | `str` | El ID de la regla, como `minecraft:keep_inventory`. Se puede omitir `minecraft:`. |
+
+Resultado: `str`. `true`, `false` o un número entero, como lo muestra `/gamerule`.
+
 ## world_look
 
 Lee una parte de un mundo cargado, contando lo que esta llamada y las anteriores le hicieron. `time` tiene `clock`, el reloj por el que se rige, si lo hay, `time`, los ticks de ese reloj, o 0 si no lo hay, `paused` si está parado, `rate`, lo rápido que va, `game_time`, `fixed` donde el día no avanza, y `bright` donde el cielo tiene tanta luz que nadie puede dormir. `weather` tiene `raining`, `thundering` y cuántos ticks duran aún el buen tiempo, `clear`, la lluvia, `rain`, y la tormenta, `thunder`. `rules` tiene las reglas de juego del servidor, con las de sí o no como byte. `settings` tiene `dimension_type`, `seed`, `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`, `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`, `flat`, `autosave`, `view_distance`, `simulation_distance`, `structures`, que es 1 donde se generan estructuras, `weather`, que es 1 donde puede llover, y `made` y `without` tal como los recibió `world_open`, o 0. `spawning` tiene `monsters` y `animals`, 1 si aparecen solos, y `limits` y `every`, cuántos puede haber por jugador y cada cuántos ticks salen más, para `monster`, `creature`, `ambient`, `axolotls`, `underground_water_creature`, `water_creature` y `water_ambient`, en ese orden. `ticks` tiene el `rate` de ticks del servidor, si está `frozen` o `sprinting`, cuántos `steps` y cuánto `sprint` le quedan, cuánto tardaron los últimos ticks, `times`, y su media, `average`, en nanosegundos. `raids` tiene `raids`, cada una con su número `raid`, `started`, su `status`, que es `ongoing`, `victory`, `loss` o `stopped`, `ticks`, `omen`, cuántas de sus oleadas, `waves`, han salido, `spawned`, `pos`, los UUID de sus `heroes`, los handles de sus `raiders` y la vida de todos juntos, `health`. `battle` tiene, en un mundo con una pelea contra el dragón, `killed`, `previously_killed`, el UUID del `dragon`, dónde está su portal de salida, `portal`, la fase de su regreso, `stage`, de 0 a 4, cuántos `gateways` quedan por salir y los UUID de los `crystals` que lo traen de vuelta. Los dos tienen `bar`, la barra de jefe en las pantallas de los jugadores: su `title`, su `color` y su `style`, un número cada uno, `flags`, 1 para oscurecer el cielo, 2 para la música y 4 para la niebla, sumados, `visible`, `progress` y los UUID de los `players` que la ven. `border` tiene `damage` por cada bloque más allá de `buffer`, `warning_distance` y `warning_time` en ticks. `spawn` tiene `pos`, `yaw` y `pitch`, o solo `height`, la Y donde lo pondría su generador, si no se le dio ninguno al mundo. `spawn` dice además con `first` si los jugadores llegan primero a este mundo. `chunks` tiene los chunks cargados, `loaded`, y los que se mantienen cargados, `forced`, empaquetados como `x & 0xFFFFFFFF | z << 32`. Devuelve `bad_argument` para otra parte.

@@ -683,6 +683,43 @@ int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* soun
 
 成功时返回 0。
 
+## world_state
+
+读取已加载世界的时间、天气、难度和设置，并计入本次调用通过 `world_set_*` 设置的内容。月相在本次调用设置的时间应用之后才会随之变化。所有世界共用的游戏时间由 `server_tick` 给出。世界未加载时返回 `stale_handle`，世界仍在打开时返回 `pending`，世界未能打开时返回 `io_error`，句柄不是世界的句柄时返回 `bad_handle`，插件加载期间返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 422 | 1.23 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_state(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+
+结果： [`layout:WorldState`](types.md#worldstate). 世界的状态。
+
+## world_game_rule
+
+读取已加载世界中的一条游戏规则。各世界共用规则，但 `pvp` 和 `spawn_mobs` 返回 `world_set_pvp` 和 `world_set_spawning` 为该世界设置的值。服务器没有该规则，或其实验性内容未启用时，返回 `not_found`；世界未加载时返回 `stale_handle`，世界仍在打开时返回 `pending`，世界未能打开时返回 `io_error`，句柄不是世界的句柄时返回 `bad_handle`，插件加载期间返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 423 | 1.23 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+| `rule` | `str` | 规则的 ID，例如 `minecraft:keep_inventory`。可以省略 `minecraft:`。 |
+
+结果： `str`. `true`、`false` 或整数，与 `/gamerule` 显示的一致。
+
 ## world_look
 
 读取已加载世界的一个部分，并计入本次调用和之前的调用对它所做的更改。`time` 包含所依据的时钟 `clock`（如果有）、该时钟的刻数 `time`（没有时钟时为 0）、时钟是否停住 `paused`、运行速度 `rate`、`game_time`、昼夜不变时的 `fixed`，以及天空亮到无法睡觉时的 `bright`。`weather` 包含 `raining`、`thundering`，以及晴天 `clear`、降雨 `rain` 和雷暴 `thunder` 还会持续的刻数。`rules` 包含服务器的游戏规则，开关类规则为 byte。`settings` 包含 `dimension_type`、`seed`、`difficulty`、`hardcore`、`pvp`、`spawning`、`sea_level`、`logical_height`、`scale`、`ambient_light`、`sky_light`、`ceiling`、`flat`、`autosave`、`view_distance`、`simulation_distance`、`structures`（会生成结构时为 1）、`weather`（可以下雨时为 1），以及传给 `world_open` 的 `made` 和 `without`（没有时为 0）。`spawning` 包含 `monsters` 和 `animals`（会自然生成时为 1），以及 `limits` 和 `every`，即每名玩家对应的数量上限和每隔多少刻再生成，依次对应 `monster`、`creature`、`ambient`、`axolotls`、`underground_water_creature`、`water_creature` 和 `water_ambient`。`ticks` 包含服务器的刻速率 `rate`、是否冻结 `frozen` 或冲刺 `sprinting`、剩余的 `steps` 和 `sprint`、最近各刻的用时 `times` 及其平均值 `average`（纳秒）。`raids` 包含 `raids`，每项有编号 `raid`、`started`、`status`（`ongoing`、`victory`、`loss` 或 `stopped`）、`ticks`、`omen`、`waves` 中已出现的波数 `spawned`、`pos`、`heroes` 的 UUID、`raiders` 的句柄及其生命值总和 `health`。在有末影龙战斗的世界中，`battle` 包含 `killed`、`previously_killed`、`dragon` 的 UUID、返回传送门的位置 `portal`、复活阶段 `stage`（0 到 4）、尚未出现的 `gateways` 数量，以及用来复活它的 `crystals` 的 UUID。两者都有 `bar`，即玩家屏幕上的 Boss 栏：`title`，数字 `color` 和 `style`，`flags`，为 1 天空变暗、2 音乐、4 迷雾之和，`visible`，`progress`，以及能看到它的 `players` 的 UUID。`border` 包含超出 `buffer` 后每个方块的 `damage`、`warning_distance`，以及以刻为单位的 `warning_time`。`spawn` 包含 `pos`、`yaw` 和 `pitch`；未给该世界设置时只有 `height`，即其生成器会放置它的 Y。`spawn` 还用 `first` 表示玩家是否最先来到该世界。`chunks` 包含已加载的区块 `loaded` 和保持加载的区块 `forced`，按 `x & 0xFFFFFFFF | z << 32` 打包。对其他部分返回 `bad_argument`。

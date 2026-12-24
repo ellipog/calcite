@@ -1333,6 +1333,37 @@ A player's level is no longer what plugins last knew, whatever changed it: exper
 | `old_level` | `i32` | no | The level before. |
 | `new_level` | `i32` | no | The level now. |
 
+## world_state_change
+
+A world's time was moved, its clock started or stopped, or its weather, difficulty, PvP or mob spawning is no longer what it was, whatever changed it. Time passing doesn't fire it. Delivered at the next plugin barrier in the order things changed, one event for each world and field, with changes in between joined into one. `weather_change` can refuse weather beforehand.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 80 | 1.23 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `what` | [`enum:WorldStateField`](types.md#worldstatefield) | no | What changed. |
+| `cause` | [`enum:StateCause`](types.md#statecause) | no | What changed it, the last where several did. |
+| `before` | `i64` | no | The value before, as `what` says. |
+| `after` | `i64` | no | The value it was changed to. A running clock may have moved on since. |
+
+## game_rule_change
+
+A game rule has a new value. Delivered at the next plugin barrier, in order with `world_state_change`, with changes in between joined into one. Setting a rule to the value it has doesn't fire it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 81 | 1.23 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `rule` | `str` | no | The rule's ID, such as `minecraft:keep_inventory`. |
+| `cause` | [`enum:StateCause`](types.md#statecause) | no | What changed it, the last where several did. |
+| `before` | `str` | no | The value before: `true`, `false` or a whole number. |
+| `after` | `str` | no | The value now. |
+
 ## explosion_blocks
 
 An explosion has hurt and pushed what it reached, and is about to break blocks. Cancelling keeps them, and the explosion isn't seen or heard. To stop all of one, cancel `explosion`, which comes before anyone is hurt.

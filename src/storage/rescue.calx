@@ -96,7 +96,11 @@
 /// (CAL-3141, D2659). Where another program has a file on Windows it's a minute, and the log says at once
 /// which file (CAL-3067). On a full disk its line says about how many megabytes are missing. A file whose name
 /// the disk can't take was never in the world and never will be, so the log names it and the rest is put back
-/// (CAL-3150). Where something doesn't read back as it was written, what was replaced is put back,
+/// (CAL-3150). So it does with a chunk that has more in it than the server reads, 32 MiB, which is then as its
+/// newest record that can be read has it, or as it was saved (CAL-2959, D2667). What the journal has and this
+/// doesn't change, as the world holds the same or something newer, is written again as the world shows it: after
+/// a sync that failed, the system goes on showing what never got to the disk (CAL-2953). That's no change, so
+/// the log doesn't count it. Where something doesn't read back as it was written, what was replaced is put back,
 /// the folder becomes `applied-<time>/` the same way, and the journal is moved to `refused-<time>/`. A chunk
 /// the journal doesn't write that was damaged before isn't such a thing. The folder is only given up once
 /// the world is all as it was or all the journal's. So where something can't be put back (CAL-2940), or the
@@ -108,7 +112,8 @@
 /// any is a store's of its own, an instance's, or an attempt was begun, recovery is restartable instead.
 /// Each store is opened before anything changes, and one that can't be leaves the world and the
 /// journal as they are. Each file and record is read, and only those that differ from the
-/// journal's are written. Before the first is, the attempt's folder, `recovering-<id>/`, is made,
+/// journal's are written, once the world's own files and region files have the others again as above.
+/// Before the first is, the attempt's folder, `recovering-<id>/`, is made,
 /// then its marker, `attempt.bin`: the level, the world's ID, the attempt's random ID, each region
 /// folder it writes and whether through a provider's store or the world's own region files, each
 /// journal it applies with its length and SHA-256, the SHA-256 of what it writes, and each record it leaves
@@ -180,7 +185,7 @@ import json.tree.{Json, parse_object}
 import nbt.tag.{Accounter, Tag}
 import plugin.storage.{FOLDER as PLUGIN_FOLDER, file_problem as plugin_file_problem}
 import protocol.ids.{DATA_VERSION}
-import server.i18n.{Locale, log_rescue_apply_failed, log_rescue_cant_let_go, log_rescue_empty, log_rescue_full, log_rescue_half_applied, log_rescue_held, log_rescue_left_out, log_rescue_level_unread, log_rescue_lost, log_rescue_matched, log_rescue_merge_failed, log_rescue_recovering, log_rescue_mkdir_failed, log_rescue_none, log_rescue_not_put_back, log_rescue_open_failed, log_rescue_other_level, log_rescue_prune_left, log_rescue_prune_unlisted, log_rescue_recovered, log_rescue_refused, log_rescue_removed_unmoved, log_rescue_retiring_changed, log_rescue_retiring_finished, log_rescue_retiring_unreadable, log_rescue_start_failed, log_rescue_unfinished, log_rescue_unread, log_rescue_unreadable, log_rescue_waits, log_rescue_write_failed, log_rescue_written_again, rescue_why_also, rescue_why_begun_anvil, rescue_why_begun_pinned, rescue_why_begun_unasked, rescue_why_begun_unnamed, rescue_why_begun_world, rescue_why_damaged, rescue_why_folder_unseen, rescue_why_full, rescue_why_move_unknown, rescue_why_not_file, rescue_why_not_retiring, rescue_why_other_world, rescue_why_pinned_anvil, rescue_why_record_kept, rescue_why_record_stuck, rescue_why_record_unknown, rescue_why_unread, rescue_why_unremovable, rescue_why_unsized}
+import server.i18n.{Locale, log_rescue_apply_failed, log_rescue_cant_let_go, log_rescue_empty, log_rescue_full, log_rescue_half_applied, log_rescue_held, log_rescue_left_out, log_rescue_level_unread, log_rescue_lost, log_rescue_matched, log_rescue_merge_failed, log_rescue_recovering, log_rescue_mkdir_failed, log_rescue_none, log_rescue_not_put_back, log_rescue_open_failed, log_rescue_other_level, log_rescue_prune_left, log_rescue_prune_unlisted, log_rescue_recovered, log_rescue_refused, log_rescue_removed_unmoved, log_rescue_retiring_changed, log_rescue_retiring_finished, log_rescue_retiring_unreadable, log_rescue_start_failed, log_rescue_too_large, log_rescue_unfinished, log_rescue_unread, log_rescue_unreadable, log_rescue_waits, log_rescue_write_failed, log_rescue_written_again, rescue_why_also, rescue_why_begun_anvil, rescue_why_begun_pinned, rescue_why_begun_unasked, rescue_why_begun_unnamed, rescue_why_begun_world, rescue_why_damaged, rescue_why_folder_unseen, rescue_why_full, rescue_why_move_unknown, rescue_why_not_file, rescue_why_not_retiring, rescue_why_other_world, rescue_why_pinned_anvil, rescue_why_record_kept, rescue_why_record_stuck, rescue_why_record_unknown, rescue_why_unread, rescue_why_unremovable, rescue_why_unsized}
 import server.log.{Entry, Log}
 import server.i18n.{rescue_why_changed_record, rescue_why_corrupt_revision}
 import std.bytes.{from_hex, hex, put_u32_le, u16_le, u32_le, u64_le}
@@ -194,7 +199,7 @@ import std.signal.{Signal, pending as signal_waits, raise, take}
 import std.time.{Instant, Timestamp}
 import storage.check.{Checked, RegionKind, check_json, check_nbt, check_region}
 import storage.pin.{pin_read}
-import storage.region.{External, Stored, file_name as region_file, index_of, saved_times, unpack}
+import storage.region.{External, Stored, file_name as region_file, index_of, saved_times, unpack, write_chunks_again}
 import storage.regions.{ChunkRead, RegionStorage, unpack_root}
 import storage.section_delta.{SectionEntry, decode_section_entry, validate_section_entry, wire_section_revision}
 import storage.store.{JournalReplay, JournalRevision, JournalWrite, ProviderRevision, RecordKind, RecordStore, RevisionRead, RevisionWrite, StoreId, WorldId, changed_elsewhere, keep_late, revision_start, revision_step}
@@ -1400,6 +1405,27 @@ pub fn chunk_root(pos: ChunkPos, payload: List<u8>) -> JavaHashMap<String, Tag> 
     match found {
         Tag.Compound(m) => return m.copy(),
         _ => fail String("isn't a compound"),
+    }
+}
+
+// Whether the chunk that `payload`, the record for `key`, has is whole and only holds more than the server reads
+// of one, 32 MiB (CAL-2959).
+fn too_large(key: String, payload: List<u8>) -> bool {
+    let (_, pos) = place_of(target_of(key)) else return false
+    var ignored = List<Entry>()
+    return match unpack(pos, Stored { sectors: payload.copy(), length: i64.wrap(payload.len()), external: External.None }, mut ignored) {
+        ok(_) => false,
+        err(e) => e.too_large(),
+    }
+}
+
+// The folder of region files that `target` is in, and where it is there, for a chunk of any kind.
+fn place_of(target: Target?) -> (String, ChunkPos)? {
+    return match target {
+        some(Target.Chunk(folder, pos)) => some((folder.copy(), pos)),
+        some(Target.Entities(folder, pos)) => some((folder.copy(), pos)),
+        some(Target.Poi(folder, pos)) => some((folder.copy(), pos)),
+        _ => none,
     }
 }
 
@@ -3024,6 +3050,8 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
     var saver_known = Set<String>()
     var latest = Map<String, Latest>()
     var order = List<String>()
+    // Each chunk whose newest record is too large to read, and that record without its payload.
+    var oversized = Map<String, Latest>()
     var tick: u64 = 0
     var batches: usize = 0
     var torn: usize = 0
@@ -3176,6 +3204,13 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
                     break
                 }
                 if let p = journal_record_problem(rec.key, rec.payload, DATA_VERSION, poi) {
+                    // The checksum says that the server wrote it so. That's no reason to lose everything else, so
+                    // only this record is left out, and the chunk's newest that can be read stands (CAL-2959).
+                    if too_large(rec.key, rec.payload) {
+                        let newer = (latest.contains(rec.key) and latest[rec.key].tick > rec.tick) or (oversized.contains(rec.key) and oversized[rec.key].tick > rec.tick)
+                        if not newer { oversized.insert(rec.key.copy(), Latest { tick: rec.tick, payload: List<u8>(), past: past }) }
+                        continue
+                    }
                     problem = some("{name}: {p}")
                     break
                 }
@@ -3192,6 +3227,7 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
                 } else if chunk and latest[rec.key].tick > rec.tick {
                     continue
                 }
+                if oversized.contains(rec.key) and oversized[rec.key].tick <= rec.tick { _ = oversized.remove(rec.key) }
                 latest.insert(rec.key.copy(), Latest { tick: rec.tick, payload: rec.payload.copy(), past: past })
             }
             if not deferred_records.is_empty() {
@@ -3284,6 +3320,9 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
         order.retain(|key| not nameless.contains(on_disk(key)))
     }
     var older = Set<String>()
+    var large = List<String>()
+    for (key, _) in oversized { large.push(key.copy()) }
+    large.sort()
     if let a = begun {
         for key in a.older { older.insert(key.copy()) }
     } else {
@@ -3291,7 +3330,18 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
             ok(keys) => keys,
             err(why) => return waits(rescue, why, false, loc, mut stuck),
         }
+        // Where the world has a newer one of it, nothing is missing.
+        let newer = match older_than_world(world, oversized, large, marks) {
+            ok(keys) => keys,
+            err(why) => return waits(rescue, why, false, loc, mut stuck),
+        }
+        large.retain(|key| not newer.contains(key))
     }
+    if preview == none {
+        for key in large { lines.push(Entry.error(log_rescue_too_large(loc, key.copy()))) }
+    }
+    // What's left out is nowhere else, so the journal is kept then.
+    let left_some = not nameless.is_empty() or not large.is_empty()
     var left_out = List<String>()
     for key in order {
         if older.contains(key) { left_out.push(key.copy()) }
@@ -3476,7 +3526,7 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
                 }
             }
         }
-        return recover_restartable(rescue, world, stamp, after_crash, loc, files, latest, apply_order, older, tick, torn, mut stores, held, attempt, half_applied, deferred_batches, not nameless.is_empty(), mut lines, mut stuck, mut wait)
+        return recover_restartable(rescue, world, stamp, after_crash, loc, files, latest, apply_order, older, tick, torn, mut stores, held, attempt, half_applied, deferred_batches, left_some, not large.is_empty(), mut lines, mut stuck, mut wait)
     }
     var done = Applied()
     done.tick = tick
@@ -3504,15 +3554,29 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
     // The chunks to write, by their folder, in the order the keys came.
     var folders = List<String>()
     var chunks = Map<String, List<(ChunkPos, List<u8>?)>>()
+    // The places in region files that are written again as they are.
+    var again = Map<String, List<ChunkPos>>()
     for key in order {
         if failed != none { break }
-        if older.contains(key) { continue }
         let payload = latest[key].payload.copy()
         let target = target_of(key) else continue
+        if older.contains(key) {
+            if let (folder, pos) = place_of(target_of(key)) {
+                add_again(mut again, folder, pos)
+                continue
+            }
+            match held_now(world, key) {
+                ok(some((b, _))) => failed = write_again(world, key, b, mut stores),
+                ok(none) => {},
+                err(why) => failed = some(why),
+            }
+            continue
+        }
         match target {
             Target.Chunk(folder, pos) => {
                 // One the journal left to its saves stays as saved.
                 if payload.is_empty() {
+                    add_again(mut again, folder, pos)
                     continue
                 }
                 // Every change in play is in the batch after it, so a saved chunk newer than its record
@@ -3539,12 +3603,15 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
                 done.chunks += 1
                 continue
             },
+            // The region writer doesn't clear one again that reads as cleared.
             Target.Entities(folder, pos) => {
+                if payload.is_empty() { add_again(mut again, folder, pos) }
                 add_chunk(mut folders, mut chunks, folder, pos, if payload.is_empty() { none } else { some(payload) })
                 done.entities += 1
                 continue
             },
             Target.Poi(folder, pos) => {
+                if payload.is_empty() { add_again(mut again, folder, pos) }
                 add_chunk(mut folders, mut chunks, folder, pos, if payload.is_empty() { none } else { some(payload) })
                 done.pois += 1
                 continue
@@ -3596,6 +3663,7 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
         }
         if let o = old {
             if o == payload {
+                failed = write_again(world, key, payload, mut stores)
                 continue
             }
         }
@@ -3684,6 +3752,7 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
             }
         }
     }
+    if failed == none { failed = chunks_again(world, again, mut stores) }
     // Each file written read back, as `calcite --check-world` reads it, and as the bytes written.
     if failed == none {
         var checked = Checked.new()
@@ -3781,15 +3850,15 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
     }
     if written.is_empty() and regions_written.is_empty() and done.plugins == 0 {
         // Removed as one too: a journal left behind as one after it couldn't be removed would put
-        // its older records back over what the world holds (CAL-1938). With a record that's left out it's kept
-        // like one that was applied, as that's nowhere else.
-        let keeps: String? = if nameless.is_empty() { none } else { some(to.copy()) }
+        // its older records back over what the world holds (CAL-1938).
+        let keeps: String? = if left_some { some(to.copy()) } else { none }
         if let why = retire(rescue.copy(), level.copy(), keeps, files, sums, mut stores, loc, mut lines, mut wait) {
             return cant_let_go(rescue, why, loc, mut lines)
         }
-        if not nameless.is_empty() { prune_applied(rescue) }
+        if left_some { prune_applied(rescue) }
         if let report = after_crash {
-            lines.push(Entry.info(log_rescue_matched(loc, report.copy())))
+            // Which says that nothing was lost.
+            if large.is_empty() { lines.push(Entry.info(log_rescue_matched(loc, report.copy()))) }
         }
         return Recovery.Matched
     }
@@ -3838,8 +3907,9 @@ struct PlannedRecord {
 
 // The journal applied through `held`, each region folder's store, restartably, as the module's
 // top says: nothing put back where it fails, and every step one a second start can take again. With
-// `left_some` it has records that are left out, so it's kept though the world has all the others.
-fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: String, after_crash: String?, loc: Locale, files: List<(u64, String)>, latest: Map<String, Latest>, order: List<String>, older: Set<String>, tick: u64, torn: usize, stores: mut S, held: own List<FolderStore>, attempt: Attempt, resumed: bool, deferred: List<Batch>, left_some: bool, lines: mut List<Entry>, stuck: mut Entry?, wait: mut Patience) -> Recovery {
+// `left_some` it has records that are left out, so it's kept though the world has all the others, and with
+// `large` some of them are chunks too large to read.
+fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: String, after_crash: String?, loc: Locale, files: List<(u64, String)>, latest: Map<String, Latest>, order: List<String>, older: Set<String>, tick: u64, torn: usize, stores: mut S, held: own List<FolderStore>, attempt: Attempt, resumed: bool, deferred: List<Batch>, left_some: bool, large: bool, lines: mut List<Entry>, stuck: mut Entry?, wait: mut Patience) -> Recovery {
     var folders = held
     let recovering = join(rescue.copy(), attempt.folder())
     let replaced = join(recovering.copy(), String("replaced"))
@@ -3872,6 +3942,28 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
     }
     if failed == none {
         failed = plan_records(world, latest, order, older, mut folders, mut planned, mut done, loc, mut lines)
+    }
+    // What stays as it is may only seem to be on the disk, also as a start before this one may have written it and
+    // failed. Writing it again changes nothing, so that needs no attempt (CAL-2953). A provider's store answers
+    // for its own.
+    for p in planned_files {
+        if failed != none { break }
+        if p.differs or p.payload.is_empty() { continue }
+        failed = write_again(world, p.key, p.payload, mut stores)
+    }
+    if failed == none {
+        var not_again = Set<String>()
+        for p in planned { if p.differs { not_again.insert(p.key.copy()) } }
+        var elsewhere = Set<String>()
+        for (folder, through) in attempt.stores { if through { elsewhere.insert(folder.copy()) } }
+        var again = Map<String, List<ChunkPos>>()
+        for key in order {
+            if not_again.contains(key) { continue }
+            if let (folder, pos) = place_of(target_of(key)) {
+                if not elsewhere.contains(folder) { add_again(mut again, folder, pos) }
+            }
+        }
+        failed = chunks_again(world, again, mut stores)
     }
     var changes = not deferred.is_empty()
     for p in planned_files {
@@ -3914,7 +4006,8 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
         }
         if left_some { prune_applied(rescue) }
         if let report = after_crash {
-            lines.push(Entry.info(log_rescue_matched(loc, report.copy())))
+            // Which says that nothing was lost.
+            if not large { lines.push(Entry.info(log_rescue_matched(loc, report.copy()))) }
         }
         return Recovery.Matched
     }
@@ -4315,6 +4408,34 @@ fn held_now(world: String, key: String) -> (List<u8>, Timestamp)? ! String {
         ok(b) => some((b, m.modified)),
         err(e) => fail "{key} can't be read: {e}",
     }
+}
+
+// Writes the world's file `key` again, which stays as it is, `bytes`. After a sync that failed the system goes on
+// showing what never got to the disk, and once the journal is let go of nothing else has it (CAL-2953). Why
+// not, where it can't be. The next try may take it for one saved past the journal then, and does the same.
+fn write_again<S: RecoveryStores>(world: String, key: String, bytes: List<u8>, stores: mut S) -> String? {
+    stores.before_change()
+    let err(e) = replace_file(file_in(world, key), bytes.copy(), anew: true) else return none
+    return some("{key} can't be written: {e}")
+}
+
+// Adds the place `pos` in `folder` to those of its region file in `again`.
+fn add_again(again: mut Map<String, List<ChunkPos>>, folder: String, pos: ChunkPos) {
+    let rel = "{folder}/{region_file(pos)}"
+    if not again.contains(rel) { again.insert(rel.copy(), List<ChunkPos>()) }
+    again[rel].push(pos)
+}
+
+// The same as `write_again` for the places `again` names in each region file of the world.
+fn chunks_again<S: RecoveryStores>(world: String, again: Map<String, List<ChunkPos>>, stores: mut S) -> String? {
+    var files = List<String>()
+    for (rel, _) in again { files.push(rel.copy()) }
+    files.sort()
+    for rel in files {
+        stores.before_change()
+        if let err(e) = write_chunks_again(join(world.copy(), rel.copy()), again[rel]) { return some("{rel} can't be written: {e}") }
+    }
+    return none
 }
 
 // Each file the journal writes, in `order`, as `latest` has it and as the world holds it now, which

@@ -523,6 +523,28 @@ extern "C" {
 #define CALCITE_V1_VIRTUAL_MENU_PHASE_REJECTED 3u
 #define CALCITE_V1_VISIBILITY_PROFILE_ORDINARY 0u
 #define CALCITE_V1_VISIBILITY_PROFILE_STRICT_RAYS 1u
+#define CALCITE_V1_WORLD_FLAG_RAINING 1u
+#define CALCITE_V1_WORLD_FLAG_THUNDERING 2u
+#define CALCITE_V1_WORLD_FLAG_HAS_WEATHER 4u
+#define CALCITE_V1_WORLD_FLAG_HAS_CLOCK 8u
+#define CALCITE_V1_WORLD_FLAG_FIXED_TIME 16u
+#define CALCITE_V1_WORLD_FLAG_TIME_RUNNING 32u
+#define CALCITE_V1_WORLD_FLAG_HARDCORE 64u
+#define CALCITE_V1_WORLD_FLAG_PVP 128u
+#define CALCITE_V1_WORLD_FLAG_SPAWNING 256u
+#define CALCITE_V1_WORLD_STATE_FIELD_TIME 0u
+#define CALCITE_V1_WORLD_STATE_FIELD_WEATHER 1u
+#define CALCITE_V1_WORLD_STATE_FIELD_DIFFICULTY 2u
+#define CALCITE_V1_WORLD_STATE_FIELD_PVP 3u
+#define CALCITE_V1_WORLD_STATE_FIELD_SPAWNING 4u
+#define CALCITE_V1_WORLD_STATE_FIELD_TIME_RUNNING 5u
+#define CALCITE_V1_STATE_CAUSE_COMMAND 0u
+#define CALCITE_V1_STATE_CAUSE_SLEEP 1u
+#define CALCITE_V1_STATE_CAUSE_CYCLE 2u
+#define CALCITE_V1_STATE_CAUSE_PLUGIN 3u
+#define CALCITE_V1_STATE_CAUSE_CLIENT 4u
+#define CALCITE_V1_STATE_CAUSE_MANAGEMENT 5u
+#define CALCITE_V1_STATE_CAUSE_TEST 6u
 #define CALCITE_V1_SOUND_SOURCE_MASTER 0u
 #define CALCITE_V1_SOUND_SOURCE_MUSIC 1u
 #define CALCITE_V1_SOUND_SOURCE_RECORDS 2u
@@ -732,6 +754,8 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_BOXES_CHANGED 77u
 #define CALCITE_V1_EVENT_PLAYER_EXPERIENCE_GAIN 78u
 #define CALCITE_V1_EVENT_PLAYER_LEVEL_CHANGE 79u
+#define CALCITE_V1_EVENT_WORLD_STATE_CHANGE 80u
+#define CALCITE_V1_EVENT_GAME_RULE_CHANGE 81u
 #define CALCITE_V1_EVENT_EXPLOSION_BLOCKS 82u
 #define CALCITE_V1_EVENT_ENTITY_CHANGE_BLOCK 83u
 #define CALCITE_V1_EVENT_ENTITY_SHOOT 84u
@@ -1996,6 +2020,27 @@ CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1PluginLimits) == 16, "CalciteV1PluginLi
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1PluginLimits, memory_bytes) == 0, "CalciteV1PluginLimits.memory_bytes is at 0");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1PluginLimits, stack_bytes) == 8, "CalciteV1PluginLimits.stack_bytes is at 8");
 
+/* A loaded world's time, weather and settings. */
+typedef struct CalciteV1WorldState {
+    int64_t time;
+    int64_t day;
+    uint64_t dimension_type;
+    uint32_t day_length;
+    uint32_t moon_phase;
+    uint32_t difficulty;
+    uint32_t flags;
+    uint32_t reserved[2];
+} CalciteV1WorldState;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1WorldState) == 48, "CalciteV1WorldState is 48 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldState, time) == 0, "CalciteV1WorldState.time is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldState, day) == 8, "CalciteV1WorldState.day is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldState, dimension_type) == 16, "CalciteV1WorldState.dimension_type is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldState, day_length) == 24, "CalciteV1WorldState.day_length is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldState, moon_phase) == 28, "CalciteV1WorldState.moon_phase is at 28");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldState, difficulty) == 32, "CalciteV1WorldState.difficulty is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldState, flags) == 36, "CalciteV1WorldState.flags is at 36");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldState, reserved) == 40, "CalciteV1WorldState.reserved is at 40");
+
 /* What `data_folder_stat` found. */
 typedef struct CalciteV1DataFolderStat {
     uint64_t size;
@@ -2491,7 +2536,9 @@ typedef struct CalciteHostV1 {
     int32_t (*live_block_placed)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len);
     int32_t (*pack_registry_send)(void* host, uint64_t ctx, uint64_t connection, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* folder_ptr, size_t folder_len);
     int32_t (*live_guarded)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
-    void* reserved_422[79];
+    int32_t (*world_state)(void* host, uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*world_game_rule)(void* host, uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, uint8_t* out_ptr, size_t out_cap);
+    void* reserved_424[77];
     int32_t (*command_add)(void* host, uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
     int32_t (*command_remove)(void* host, uint64_t ctx, uint64_t command);
     int32_t (*player_run_command)(void* host, uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
@@ -4545,6 +4592,22 @@ CALCITE_V1_IMPORT("pack_registry_send") int32_t calcite_v1_pack_registry_send(ui
  * needn't be loaded. (ID 421)
  */
 CALCITE_V1_IMPORT("live_guarded") int32_t calcite_v1_live_guarded(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
+/* Reads a loaded world's time, weather, difficulty and settings, with what this call set through
+ * `world_set_*` counted in. The moon follows a time set in this call once it's applied.
+ * `server_tick` gives the game time, which every world shares. Returns `stale_handle` for a world
+ * that isn't loaded, `pending` for one that's still opening, `io_error` for one that couldn't be
+ * opened, `bad_handle` for a handle that isn't a world's, and `wrong_phase` while the plugin
+ * loads. (ID 422)
+ */
+CALCITE_V1_IMPORT("world_state") int32_t calcite_v1_world_state(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+/* Reads a game rule in a loaded world. Worlds share their rules, but `pvp` and `spawn_mobs` give
+ * what `world_set_pvp` and `world_set_spawning` set for this world. Returns `not_found` for a rule
+ * the server doesn't have, or one whose experiment is off, `stale_handle` for a world that isn't
+ * loaded, `pending` for one that's still opening, `io_error` for one that couldn't be opened,
+ * `bad_handle` for a handle that isn't a world's, and `wrong_phase` while the plugin loads. (ID
+ * 423)
+ */
+CALCITE_V1_IMPORT("world_game_rule") int32_t calcite_v1_world_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, uint8_t* out_ptr, size_t out_cap);
 /* Registers a command, as `command_register` does, once the plugin has loaded. Players have it in
  * the commands they're sent next, by the next tick. If the call faults, it isn't registered. A
  * plugin can have 4096 commands. (ID 501)
