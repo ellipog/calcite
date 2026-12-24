@@ -1405,7 +1405,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## entity_shoot
 
-玩家或生物即将用弓或弩射击。在所射之物的 `entity_spawn` 之前触发。取消后弹射物不会进入世界，但弹药仍会消耗。
+玩家或生物即将用弓或弩射击。在所射之物的 `entity_spawn` 之前触发。取消后弹射物不会进入世界，但弹药仍会消耗。如果插件在此移除了弹射物，就不会再触发它的 `entity_spawn`。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -1449,6 +1449,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `food` | `i32` | 是 | 改变后的饥饿值。更改后的值会限制在 0 到 20 之间。 |
 | `item` | `item` | 否 | 玩家吃的东西。 可选。 |
 | `why` | `str` | 否 | `eat`、`hunger` 或 `effect`。 |
+| `whole` | `i32` | 否 | 若不受 20 的上限限制，`food` 会是多少。 |
 
 ## entity_combust
 
@@ -3510,7 +3511,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## player_respawned
 
-玩家已重生，并已在其目的地。
+玩家已重生，并已在其目的地。在极限模式的世界中，玩家随后立即进入旁观模式。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -3618,6 +3619,62 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `power` | `i32` | 是 | 突进的强度：长矛上魔咒的等级。推力和消耗随之增大。任何数字都可以：0 不会推动玩家，小于 0 则把玩家向后推。 |
+
+## player_effect_end
+
+玩家不再拥有某个效果。因死亡失去时，在玩家被移出世界时送达，早于光标和合成格中物品的掉落；其他情况在下一次插件屏障处送达。穿戴物品带来的加成不算在内。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 260 | 1.26 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 该玩家。 |
+| `effect` | [`handle:registry_entry`](README.md#handles) | 否 | 该效果。 |
+| `duration` | `i32` | 否 | 剩余的游戏刻，无限为 -1。 |
+| `amplifier` | `i32` | 否 | 效果的倍率，一级为 0。 |
+| `flags` | `i32` | 否 | 环境效果为 1，粒子为 2，图标为 4，相加而得。 |
+| `cause` | `str` | 否 | 消失的原因：`expired`、`death`、`totem`、`consume`、`command`、`plugin` 或 `other`。 |
+| `all` | `bool` | 否 | 是否所有效果同时消失，例如喝牛奶。 |
+
+## player_effect_give
+
+服务器即将给玩家一个效果，来自命令、信标、潮涌核心、不死图腾或生物。取消后，玩家的效果保持不变。药水、食物、效果云和药箭改用 `effect_apply`，插件给予的效果两者都没有。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 261 | 1.26 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 该玩家。 |
+| `effect` | [`handle:registry_entry`](README.md#handles) | 否 | 该效果。 |
+| `duration` | `i32` | 否 | 持续的刻数，无限为 -1。 |
+| `amplifier` | `i32` | 否 | 倍率，第一级为 0。 |
+| `flags` | `i32` | 否 | 环境效果为 1，粒子为 2，图标为 4，相加而成。 |
+| `cause` | `str` | 否 | 效果的来源：`command`、`beacon`、`conduit`、`totem`、`attack`、`arrow`（光灵箭）、`axolotl`、`dolphin`、`illusioner`、`nautilus`、`turtle_helmet`、`warden`、`wither_rose` 或 `other`。 |
+| `replaces` | `bool` | 否 | 是否会改变玩家已有的效果。已有的同类效果更强或更久时为 false。 |
+| `source` | [`handle:entity`](README.md#handles) | 否 | 效果来自的实体，如果有的话。 可选。 |
+| `current_duration` | `i32` | 否 | 已有的同类效果剩余的刻数。 可选。 |
+| `current_amplifier` | `i32` | 否 | 已有的同类效果的倍率。 可选。 |
+| `current_flags` | `i32` | 否 | 已有的同类效果的标志。 可选。 |
+
+## player_effect_expire
+
+玩家的效果已到时间，即将消失。取消后，它以 0 刻保留且不起作用，此事件会在下一刻再次触发，直到允许其消失。如果它隐藏着同类的更长效果，则由后者接替，不触发此事件。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 262 | 1.26 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 该玩家。 |
+| `effect` | [`handle:registry_entry`](README.md#handles) | 否 | 该效果。 |
+| `duration` | `i32` | 否 | 剩余的刻数：为 0；提前结束时会更多，例如伤害吸收耗尽时。 |
+| `amplifier` | `i32` | 否 | 倍率，第一级为 0。 |
+| `flags` | `i32` | 否 | 环境效果为 1，粒子为 2，图标为 4，相加而成。 |
 
 ## block_shear
 

@@ -1,0 +1,155 @@
+/// A player a converted plugin kills as they leave is dead (CAL-2835): everyone's told of it before they're told the
+/// player left, what they carried and their experience fall where they stood, and they come back dead, with nothing. It
+/// isn't lost or there twice if the server ends hard right after it either. So Paper 26.4.1 has it of GriefPrevention,
+/// for one who leaves a fight. What else a plugin does to them then is saved with them too.
+module test.plugin_java_fight
+
+import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand}
+import protocol.state.{State}
+import server.log.{Entry}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.time.{Instant}
+import storage.rescue.{JournalSetup, Recovery, recover}
+import test.support.hostile.{answer, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+on PlayerDeathEvent
+  log "died", e.getPlayer().getName(), e.getDrops().size(), e.getDroppedExp(), e.getPlayer().getHealth()
+on PlayerQuitEvent
+  Player p = e.getPlayer()
+  if p.getName().equals("Bob")
+    p.setHealth(0.0)
+    log "quits", p.isDead(), p.getHealth()
+  else
+    p.setHealth(7.0)
+    p.setCustomName("Gone")
+  end
+"#
+
+// How often Bob's stones lie about, and whether there's experience too.
+fn fallen(s: mut Server) -> (String, bool) {
+    let items = answer(mut s.rig, #"execute if entity @e[type=item,nbt={Item:{id:"minecraft:stone",count:3}}]"#)
+    let orbs = answer(mut s.rig, "execute if entity @e[type=experience_orb]")
+    return (items, orbs.contains("passed"))
+}
+
+fn lies_once(s: mut Server, at: str) {
+    let (items, orbs) = fallen(mut s)
+    s.want(items.contains("passed") and items.contains("count: 1") and orbs, "{at}: the stones are there once and there's experience, {orbs}: {items}")
+}
+
+fn says(s: mut Server, line: str, want: str, at: str) {
+    let there = answer(mut s.rig, String(line))
+    s.want(there.contains(want), "{at}, {line}: {there}, not {want}")
+}
+
+// Bob comes back dead and with nothing, and is alive with nothing once he respawns.
+fn returns(s: mut Server, at: str) {
+    let bob = s.join("Bob")
+    s.rig.tick_n(2)
+    says(mut s, "data get entity Bob Health", "0.0f", at)
+    says(mut s, "clear Bob stone 0", "No items", at)
+    lies_once(mut s, at)
+    // So he can't pick them up.
+    s.rig.console("kill @e[type=!player]")
+    s.rig.send(bob, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    s.rig.tick_n(3)
+    s.rig.accept_pending(bob)
+    s.rig.tick_n(2)
+    says(mut s, "data get entity Bob Health", "20.0f", at)
+    says(mut s, "clear Bob stone 0", "No items", at)
+    says(mut s, "experience query Bob levels", "has 0 experience levels", at)
+}
+
+fn leaves(s: mut Server, at: usize) {
+    s.rig.net.close(s.rig.clients[at].conn)
+    s.rig.clients[at].closed = true
+    s.rig.settle()
+    s.rig.tick()
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let before = join(dir.copy(), "before")
+    let after = join(dir.copy(), "after")
+    let rescue = join(dir.copy(), "rescue")
+    let left = join(dir.copy(), "left")
+    for d in [join(before.copy(), "plugins"), join(before.copy(), "world"), join(after.copy(), "world"), rescue.copy()] { make_dir_all(d)! }
+    let jar = join(dir.copy(), "Fight.jar")
+    write(jar, plugin_jar("Fight", PLUGIN))!
+    let told = convert(calx, [jar], join(before.copy(), "plugins/fight.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    copy_dir_all(join(before.copy(), "plugins"), join(after.copy(), "plugins"))!
+
+    var s = Server.start(before.copy())
+    s.keep_players(before.copy())
+    write(join(before, "world/level.dat"), [1u8, 2u8, 3u8])!
+    // So seldom that only what's written as somebody leaves is in it.
+    s.rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("f1"), started_ms: 1, prefix: String("journal") }, 10000)
+    let ann = s.join("Ann")
+    let bob = s.join("Bob")
+    let cid = s.join("Cid")
+    s.rig.console("fill -2 99 -2 14 99 14 stone")
+    for (who, at) in [("Ann", "12.5 100 12.5"), ("Bob", "4.5 100 4.5"), ("Cid", "12.5 100 0.5")] { s.rig.console("tp {who} {at}") }
+    s.rig.tick_n(2)
+    for who in [ann, bob, cid] { s.rig.accept_pending(who) }
+    for line in ["item replace entity Bob hotbar.0 with stone 3", "experience set Bob 3 levels"] { s.rig.console(String(line)) }
+    s.rig.tick_n(2)
+    s.listen()
+    s.log.clear()
+    _ = s.told(ann)
+
+    leaves(mut s, bob)
+    s.listen()
+    let logged = s.log.map(|l| l.trim_prefix("[fight] ").copy())
+    s.want(logged.len() == 2 and logged.contains("quits true 0.0") and logged.contains("died Bob 1 21 0.0"), "what the plugin hears: {logged}")
+    let chat = s.told(ann)
+    let death = chat.position(|l| l.contains("death.attack.generic"))
+    let leave = chat.position(|l| l.contains("multiplayer.player.left"))
+    s.want(chat.len() == 2 and death == some(0usize) and leave == some(1usize), "what Ann reads: {chat}")
+    lies_once(mut s, "after he left")
+    let start = unsafe { Instant.now() }
+    while s.rig.server.saves_away() > 0 {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "the journal wasn't written: {s.rig.server.saves_away()} saves")
+        s.rig.wait_step()
+    }
+    // What there is on the disk if the server ends here.
+    copy_dir_all(rescue, left.copy())!
+
+    leaves(mut s, cid)
+    s.rig.tick_n(2)
+    _ = s.join("Cid")
+    s.rig.tick_n(2)
+    says(mut s, "data get entity Cid Health", "7.0f", "what's done to one who leaves")
+    says(mut s, "data get entity Cid CustomName", "Gone", "what's done to one who leaves")
+    returns(mut s, "the same server")
+    s.stop()
+    s.all_well()
+
+    let restored = join(after.copy(), "world")
+    write(join(restored.copy(), "level.dat"), [1u8, 2u8, 3u8])!
+    var lines = List<Entry>()
+    match recover(left, restored, String("world"), String("test"), none, mut lines) {
+        Recovery.Done(_) => {},
+        Recovery.Refused(why) => panic("the journal was refused: {why}"),
+        _ => panic("nothing came back"),
+    }
+    var next = Server.start(after.copy())
+    next.keep_players(after)
+    _ = next.join("Ann")
+    next.rig.tick_n(20)
+    returns(mut next, "after the crash")
+    next.stop()
+    next.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

@@ -1,0 +1,118 @@
+/// What a converted plugin made of a player is still so after a server that ended hard: it's in the saves in between,
+/// not only in the one as they leave, and goes on outlasting a respawn. So is when they first came (CAL-2835).
+module test.plugin_java_crash
+
+import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand}
+import protocol.state.{State}
+import server.log.{Entry}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.time.{Instant, Timestamp}
+import storage.rescue.{JournalSetup, Recovery, recover}
+import test.support.hostile.{packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+command change
+  Player p = Bukkit.getPlayer("Ann")
+  p.setWalkSpeed(0.4f)
+  p.setCustomName("Annie")
+
+command who
+  Player p = Bukkit.getPlayer("Ann")
+  log "who", p.getWalkSpeed(), p.getCustomName(), p.isDead()
+
+command first
+  log Bukkit.getPlayer("Ann").getFirstPlayed()
+"#
+
+fn said(s: mut Server, line: str) -> List<String> {
+    s.listen()
+    s.log.clear()
+    s.rig.console(String(line))
+    s.rig.tick_n(1)
+    s.listen()
+    return s.log.filter(|l| l.starts_with("[crash] ")).map(|l| l.trim_prefix("[crash] ").copy())
+}
+
+fn wind(s: mut Server) {
+    s.rig.server.set_clock(unsafe { Timestamp.now() })
+}
+
+// Has the journal write what's there now, and waits for it.
+fn journaled(s: mut Server) {
+    s.rig.tick_n(12)
+    let start = unsafe { Instant.now() }
+    while s.rig.server.saves_away() > 0 {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "the journal wasn't written: {s.rig.server.saves_away()} saves")
+        s.rig.wait_step()
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let before = join(dir.copy(), "before")
+    let after = join(dir.copy(), "after")
+    let rescue = join(dir.copy(), "rescue")
+    let left = join(dir.copy(), "left")
+    for d in [join(before.copy(), "plugins"), join(before.copy(), "world"), join(after.copy(), "world"), rescue.copy()] { make_dir_all(d)! }
+    let jar = join(dir.copy(), "Crash.jar")
+    write(jar, plugin_jar("Crash", PLUGIN))!
+    let told = convert(calx, [jar], join(before.copy(), "plugins/crash.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    copy_dir_all(join(before.copy(), "plugins"), join(after.copy(), "plugins"))!
+
+    var s = Server.start(before.copy())
+    s.keep_players(before.copy())
+    let world = join(before, "world")
+    write(join(world, "level.dat"), [1u8, 2u8, 3u8])!
+    s.rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("c1"), started_ms: 1, prefix: String("journal") }, 5)
+    wind(mut s)
+    _ = s.join("Ann")
+    s.rig.tick_n(2)
+    let first = said(mut s, "first")
+    _ = said(mut s, "change")
+    let made = said(mut s, "who")
+    s.want(made == [String("who 0.4 Annie false")], "as it was changed: {made}")
+    journaled(mut s)
+    // What there is on the disk if the server ends here, with nobody saved as they leave.
+    copy_dir_all(rescue, left.copy())!
+    s.stop()
+    s.all_well()
+
+    let restored = join(after.copy(), "world")
+    write(join(restored.copy(), "level.dat"), [1u8, 2u8, 3u8])!
+    var lines = List<Entry>()
+    match recover(left, restored, String("world"), String("test"), none, mut lines) {
+        Recovery.Done(a) => assert(a.players == 1, "{a.players} players came back"),
+        Recovery.Refused(why) => panic("the journal was refused: {why}"),
+        _ => panic("nothing came back"),
+    }
+
+    var next = Server.start(after.copy())
+    next.keep_players(after)
+    wind(mut next)
+    let ann = next.join("Ann")
+    next.rig.tick_n(2)
+    let back = said(mut next, "who")
+    next.want(back == made, "after the crash: {back}")
+    let since = said(mut next, "first")
+    next.want(first.len() == 1 and since == first, "when she first came: {first}, after the crash {since}")
+    next.rig.console("kill Ann")
+    next.rig.tick_n(3)
+    next.rig.send(ann, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    next.rig.tick_n(3)
+    let alive = said(mut next, "who")
+    next.want(alive == made, "after the crash and a respawn: {alive}")
+    next.stop()
+    next.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

@@ -1405,7 +1405,7 @@ Uma entidade que não é um jogador está prestes a mudar um bloco: um enderman 
 
 ## entity_shoot
 
-Um jogador ou uma criatura está prestes a atirar com um arco ou uma besta. Dispara antes do `entity_spawn` do que é atirado. Cancelar impede que o projétil entre no mundo. A munição é gasta mesmo assim.
+Um jogador ou uma criatura está prestes a atirar com um arco ou uma besta. Dispara antes do `entity_spawn` do que é atirado. Cancelar impede que o projétil entre no mundo. A munição é gasta mesmo assim. `entity_spawn` não vem para um projétil que um plugin remove aqui.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -1449,6 +1449,7 @@ A comida de um jogador está prestes a mudar porque ele come, fica com fome ou t
 | `food` | `i32` | sim | A comida dele depois. Um valor mudado fica entre 0 e 20. |
 | `item` | `item` | não | O que ele come. Opcional. |
 | `why` | `str` | não | `eat`, `hunger` ou `effect`. |
+| `whole` | `i32` | não | O que `food` seria se nada o limitasse a 20. |
 
 ## entity_combust
 
@@ -3510,7 +3511,7 @@ Um bloco está prestes a cair: areia, cascalho, uma bigorna, um andaime, uma est
 
 ## player_respawned
 
-Um jogador renasceu e está no lugar para onde foi.
+Um jogador renasceu e está no lugar para onde foi. Em um mundo hardcore, ele passa ao modo espectador logo depois.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3618,6 +3619,62 @@ Um jogador está prestes a dar uma investida com a lança, depois do que a estoc
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `power` | `i32` | sim | A força dela: o nível do encantamento da lança. O empurrão e a exaustão crescem com ele. Qualquer número serve: 0 não o empurra, e um menor o empurra para trás. |
+
+## player_effect_end
+
+Um jogador não tem mais um efeito. Com a morte, chega quando ele é tirado do mundo, antes de cair o que está no cursor e na grade de fabricação, e nos outros casos na próxima barreira de plugins. Um bônus do que ele veste não conta.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 260 | 1.26 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | não | O efeito. |
+| `duration` | `i32` | não | Os ticks que restavam, -1 se era infinito. |
+| `amplifier` | `i32` | não | O amplificador, 0 para o primeiro nível. |
+| `flags` | `i32` | não | 1 para ambiente, 2 para partículas e 4 para o ícone, somados. |
+| `cause` | `str` | não | Por que acabou: `expired`, `death`, `totem`, `consume`, `command`, `plugin` ou `other`. |
+| `all` | `bool` | não | Se todos os efeitos acabaram de uma vez, como com leite. |
+
+## player_effect_give
+
+O servidor está prestes a dar um efeito a um jogador: de um comando, um sinalizador, um canalizador, um totem ou uma criatura. Se for cancelado, os efeitos ficam como estão. Poções, comida, nuvens e flechas com poção têm `effect_apply` no lugar, e o que um plugin dá não tem nenhum dos dois.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 261 | 1.26 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | não | O efeito. |
+| `duration` | `i32` | não | Os ticks dele, -1 se for infinito. |
+| `amplifier` | `i32` | não | O amplificador, 0 para o primeiro nível. |
+| `flags` | `i32` | não | 1 para ambiente, 2 para partículas e 4 para o ícone, somados. |
+| `cause` | `str` | não | O que o dá: `command`, `beacon`, `conduit`, `totem`, `attack`, `arrow` (uma espectral), `axolotl`, `dolphin`, `illusioner`, `nautilus`, `turtle_helmet`, `warden`, `wither_rose` ou `other`. |
+| `replaces` | `bool` | não | Se muda o que ele tem. Falso quando o efeito que ele tem deste tipo é mais forte ou dura mais. |
+| `source` | [`handle:entity`](README.md#handles) | não | A entidade de onde vem, se houver uma. Opcional. |
+| `current_duration` | `i32` | não | Os ticks que restam do efeito que ele tem deste tipo. Opcional. |
+| `current_amplifier` | `i32` | não | O amplificador do efeito que ele tem deste tipo. Opcional. |
+| `current_flags` | `i32` | não | As opções do efeito que ele tem deste tipo. Opcional. |
+
+## player_effect_expire
+
+Um efeito de um jogador se esgotou e está prestes a sair. Se for cancelado, ele fica sem ticks e não faz nada, e o evento volta no próximo tick até que possa sair. Um efeito que esconde outro mais longo do mesmo tipo dá lugar a ele sem este evento.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 262 | 1.26 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | não | O efeito. |
+| `duration` | `i32` | não | Os ticks que restam: 0, ou mais quando termina antes, como a absorção depois de gasta. |
+| `amplifier` | `i32` | não | O amplificador, 0 para o primeiro nível. |
+| `flags` | `i32` | não | 1 para ambiente, 2 para partículas e 4 para o ícone, somados. |
 
 ## block_shear
 

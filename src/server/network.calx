@@ -520,7 +520,7 @@ import plugin.abi_v1.{EVENT_ARMOR_STAND_DEATH, EVENT_ENTITY_BREED, EVENT_HANGING
 import plugin.abi_v1.{EVENT_ENTITY_SHEAR, EVENT_ENTITY_SHOOT, EVENT_ENTITY_SPAWN, EVENT_ENTITY_TAME, EVENT_ENTITY_TARGET, EVENT_EXPLOSION, EVENT_EXPLOSION_BLOCKS, EVENT_DISPENSER_SHEAR}
 import plugin.abi_v1.{EVENT_PLAYER_BED, EVENT_PLAYER_FISH, EVENT_PLAYER_FOOD, EVENT_PLAYER_HIDE, EVENT_PLAYER_TOGGLE}
 import plugin.abi_v1.{EVENT_ARROW_PICKUP, EVENT_CLOUD_APPLY, EVENT_ENTITY_ADD, EVENT_ENTITY_AIR, EVENT_ENTITY_MOVED, EVENT_ENTITY_REMOVE, EVENT_ITEM_MERGE, EVENT_MERCHANT_OFFER, EVENT_ORB_PICKUP}
-import plugin.abi_v1.{EVENT_ENTITY_ACT, EVENT_ENTITY_GO, EVENT_ENTITY_TRACK, EVENT_EQUIPMENT_CHANGE, EVENT_MOB_MOVE, EVENT_PIGLIN_BARTER, EVENT_PLAYER_EXHAUSTION, EVENT_PLAYER_INPUT, EVENT_PLAYER_LUNGE, EVENT_PLAYER_SPAWN_SET, EVENT_PLAYER_STATISTIC, EVENT_PLAYER_TRADE, EVENT_PLAYER_USE_UNKNOWN, EVENT_PORTAL_TOUCH, EVENT_SIGN_WRITTEN, EVENT_VEHICLE_MEET, EVENT_VEHICLE_MOVE, EVENT_VEHICLE_TICK, EVENT_XP_BOTTLE}
+import plugin.abi_v1.{EVENT_ENTITY_ACT, EVENT_ENTITY_GO, EVENT_ENTITY_TRACK, EVENT_EQUIPMENT_CHANGE, EVENT_MOB_MOVE, EVENT_PIGLIN_BARTER, EVENT_PLAYER_EFFECT_END, EVENT_PLAYER_EFFECT_EXPIRE, EVENT_PLAYER_EFFECT_GIVE, EVENT_PLAYER_EXHAUSTION, EVENT_PLAYER_INPUT, EVENT_PLAYER_LUNGE, EVENT_PLAYER_SPAWN_SET, EVENT_PLAYER_STATISTIC, EVENT_PLAYER_TRADE, EVENT_PLAYER_USE_UNKNOWN, EVENT_PORTAL_TOUCH, EVENT_SIGN_WRITTEN, EVENT_VEHICLE_MEET, EVENT_VEHICLE_MOVE, EVENT_VEHICLE_TICK, EVENT_XP_BOTTLE}
 import plugin.abi_v1.{SPAWN_REASON_BREEDING, SPAWN_REASON_COMMAND, SPAWN_REASON_CONVERSION, SPAWN_REASON_NATURAL, SPAWN_REASON_OTHER, SPAWN_REASON_PLUGIN, SPAWN_REASON_SPAWNER, SPAWN_REASON_SPAWN_EGG}
 import world.entities.{Departed, Synced, Traveler, entity_mob, entity_spot, entity_stand, mob_entity, stand_entity}
 import plugin.abi_v1.{EVENT_CHUNK_ENTITIES, EVENT_CHUNK_VIEW, EVENT_FLUID_CHANGE, EVENT_GAME_EVENT, EVENT_RULE_CHANGE, EVENT_TIME_SKIP, EVENT_WORLD_LOAD, EVENT_WORLD_UNLOAD}
@@ -11240,6 +11240,14 @@ struct Comeback {
     to: u64
 }
 
+// An effect the player `who` no longer has, as `player_effect_end` says it, and the plugin that took it from
+// them where that one has told its own listeners, else empty (CAL-2835).
+struct EffectEnd {
+    who: u64
+    owner: String
+    fields: JavaHashMap<String, Tag>
+}
+
 enum PlayerTask {
     /// To respawn, where they're dead or see the credits.
     Respawn
@@ -12168,6 +12176,9 @@ pub struct Network {
     plugin_containers: Map<(u32, u64, i64), PluginContainer> = Map()
     menus_numbered: i64 = 0
     effect_removals: List<(usize, u64, i32)> = []
+    late_ends: List<EffectEnd> = []
+    // The plugin whose call takes effects from somebody, which has told its own listeners.
+    effect_taker: String = String()
     // Whether a plugin hears of level changes, so `told_level` is kept.
     levels_heard: bool = false
     last_break_op: i64 = 0
@@ -12790,6 +12801,10 @@ pub struct Network {
     live_marks: Map<u32, (u32, u32)> = Map<u32, (u32, u32)>()
     live_following: bool = false
     live_leaving: u64 = 0
+    // Whose leaving plugins are being told of, still theirs to change meanwhile, and whether any of them did
+    // (CAL-2835).
+    quitting: u64 = 0
+    quit_changed: bool = false
     // The slot of whoever `live_act` has act, kept free for the next, whether one acts now, and
     // whether what's used is only the stack they hold, not the block first, or only the block
     // (CAL-2676).
@@ -13176,6 +13191,9 @@ pub struct Network {
     throw_asked: ThrowAsk? = none
     throw_refused: bool = false
     throw_spends: bool = true
+    // Whether plugins kept what was last shot or cast from flying, and a hook from being cast at all.
+    launch_refused: bool = false
+    cast_refused: bool = false
     spawner_at: ((i32, i32, i32), str)? = none
     // What was set alight since plugins were last asked of it, `ask_lit`, and the mob they won't have
     // tamed, whose hearts come next.
@@ -27371,7 +27389,7 @@ impl Network {
         made.insert(String("show_icon"), Tag.Byte(1i8))
         if let e = ActiveEffect.read(Tag.Compound(made)) {
             for i in near {
-                self.give_slot_effect(i, e.copy())
+                self.give_slot_effect(i, e.copy(), "conduit")
             }
         }
         self.conduit_hunt(d, p.x, p.y, p.z, p.conduit >= 42)
@@ -27458,7 +27476,7 @@ impl Network {
         self.put_entities(d, all)
         for (slot, eyes) in near {
             if self.gas_reaches(d, f, p.x, p.top, p.z, eyes) {
-                self.give_slot_effect(slot, nausea.copy())
+                self.give_slot_effect(slot, nausea.copy(), "other")
             }
         }
     }
@@ -27677,11 +27695,11 @@ impl Network {
         }
     }
 
-    // The effect `e` given the player in the slot `slot`, `effect_player` (D520).
-    fn give_slot_effect(mut self, slot: usize, e: ActiveEffect) {
+    // The effect `e` given the player in the slot `slot`, `effect_player` (D520), `cause` what plugins hear of it.
+    fn give_slot_effect(mut self, slot: usize, e: ActiveEffect, cause: str) {
         let held = self.take_conn(slot) else return
         var con = held
-        _ = self.effect_player(mut con, e, none)
+        _ = self.effect_player(mut con, e, none, cause)
         self.put_conn(slot, con)
     }
 
@@ -30967,7 +30985,7 @@ impl Network {
                 let near = self.pulse_slots(d, p)
                 for (n, e) in pulse_effects(p).enumerate() {
                     for i in near.copy() {
-                        if let left = self.choose_beacon(d, p, i, e, n == 0) { self.give_slot_effect(i, left) }
+                        if let left = self.choose_beacon(d, p, i, e, n == 0) { self.give_slot_effect(i, left, "beacon") }
                     }
                 }
                 continue
@@ -31049,12 +31067,12 @@ impl Network {
                         let lent = self.lend_player(con)
                         let left = if lent { self.choose_beacon(d, p, con.conn.slot(), e, n == 0) } else { some(e.copy()) }
                         self.take_lent(mut con, lent)
-                        if let one = left { _ = self.effect_player(mut con, one, none) }
+                        if let one = left { _ = self.effect_player(mut con, one, none, "beacon") }
                     }
                     let was = self.catching_grant_chat
                     self.catching_grant_chat = true
                     for i in near.copy() {
-                        if let left = self.choose_beacon(d, p, i, e, n == 0) { self.give_slot_effect(i, left) }
+                        if let left = self.choose_beacon(d, p, i, e, n == 0) { self.give_slot_effect(i, left, "beacon") }
                     }
                     self.catching_grant_chat = was
                     self.send_pending_grant_chat(mut con)
@@ -40608,11 +40626,12 @@ impl Network {
         let join_hook = joins and self.plugins_listen(EVENT_PLAYER_JOIN)
         let adopt_hook = joins and self.plugins_listen(EVENT_HOT_RESTART_ADOPT)
         let dynamic = self.dynamic_handles.copy()
+        let quitting = self.quitting
         let mining_tick = if let d = self.driver.value { d.host.permission_tick } else { 0u64 }
         for slot in slots {
             if let cx_cb_26167 = mut self.connections[slot] {
                 if let c = mut cx_cb_26167.value {
-                    if c.profile == none or (leaving != some(slot) and (c.closing or c.gone)) { continue }
+                    if c.profile == none or (leaving != some(slot) and (quitting == 0 or plugin_player(c) != quitting) and (c.closing or c.gone)) { continue }
                     let due = if c.player.adoption == none { join_hook } else { adopt_hook }
                     if due and not c.player.join_sent {
                         joined.push(online.len())
@@ -44622,6 +44641,11 @@ impl Network {
         let draws = self.lend_draws()
         var drawn: EntityDraws? = none
         self.lend_players(some(leaving))
+        let before = (self.quitting, self.quit_changed)
+        if event == EVENT_PLAYER_QUIT {
+            self.quitting = leaving
+            self.quit_changed = false
+        }
         var said = message
         var pending = List<(usize, PlayerChange)>()
         var changed = false
@@ -44676,8 +44700,8 @@ impl Network {
         self.give_back_draws(drawn)
         if event == EVENT_PLAYER_QUIT {
             // A command a handler ran finds what the handlers did before it, and the player still
-            // here, for the plugins too (CAL-2835).
-            let commands = if let d = self.driver.value { d.host.commands_waiting() } else { false }
+            // here, for the plugins too. So does their death, where a handler killed them (CAL-2835).
+            let commands = if let d = self.driver.value { d.host.commands_waiting() or not d.host.entity_orders.is_empty() } else { false }
             if commands {
                 self.queue_plugin_writes()
                 self.apply_player_changes(pending, slots, some(leaving))
@@ -44687,7 +44711,7 @@ impl Network {
             }
             if let d = mut self.driver.value {
                 let writes = d.host.finish_quit(view, id, leaving)
-                changed = commands or writes or not pending.is_empty() or not d.host.inventory_changes.is_empty()
+                changed = commands or writes or self.quit_changed or not pending.is_empty() or not d.host.inventory_changes.is_empty()
             }
         } else {
             // Hide the handle again, retaining its records until the actual quit.
@@ -44699,6 +44723,8 @@ impl Network {
         self.apply_player_changes(pending, slots, some(leaving))
         self.drain_between()
         self.take_lent(mut con, lent)
+        self.quitting = before.0
+        self.quit_changed = before.1
         return (said, changed)
     }
 
@@ -45145,7 +45171,7 @@ impl Network {
             put = d.host.inventory_changes.copy()
             put.extend(d.host.kept_inventory.copy())
         }
-        return PlayersNow { network: unsafe { u64(addr_of(mut self).addr()) }, put: put, leaving: leaving }
+        return PlayersNow { network: unsafe { u64(addr_of(mut self).addr()) }, put: put, leaving: leaving ?? (if self.quitting != 0 { some(self.quitting) } else { none }) }
     }
 
     // Kill credit may survive a later environmental killing blow. Report
@@ -45555,6 +45581,7 @@ impl Network {
         self.give_back_draws(drawn)
         // Who's given health lives on, whatever else comes of their death.
         let lives = self.done_to_player(con.conn.slot())
+        self.said_at_once()
         self.queue_plugin_writes()
         // Closed as they die, what's in the menu and on their cursor falls. It isn't among the drops.
         self.closing_dead = not outcome.cancelled and not lives
@@ -45562,6 +45589,36 @@ impl Network {
         self.closing_dead = false
         self.take_lent(mut con, lent)
         return outcome
+    }
+
+    // Sends what plugins said to players as they heard of a death, before anything's said of it, as it's sent in
+    // the middle of the event on Paper. What they sent after a title, a book or a packet waits with that, to come
+    // in their order (CAL-2835).
+    fn said_at_once(mut self) {
+        var said = List<(usize, PlayerChange)>()
+        if let d = mut self.driver.value {
+            if not d.host.player_changes.any(|c| match c.1 { PlayerChange.Send(_, _, _) => true, _ => false }) { return }
+            var rest = List<(usize, PlayerChange)>()
+            var in_order = true
+            for (owner, change) in d.host.player_changes {
+                match change {
+                    PlayerChange.Send(_, _, _) if in_order => said.push((owner, change.copy())),
+                    PlayerChange.Sent(_) | PlayerChange.Title(_, _, _, _, _, _) | PlayerChange.ClearTitle(_, _) | PlayerChange.OpenBook(_, _) => {
+                        in_order = false
+                        rest.push((owner, change.copy()))
+                    },
+                    _ => rest.push((owner, change.copy())),
+                }
+            }
+            d.host.player_changes = rest
+        }
+        for (owner, change) in said {
+            if self.waits_for_move(owner, change) {
+                self.late_shows.push((owner, change.copy()))
+            } else if self.plugin_enabled(owner) {
+                self.player_change(owner, change)
+            }
+        }
     }
 
     // Does what plugins did to the player of `slot` themselves as they heard of what's to happen to them,
@@ -47820,6 +47877,46 @@ impl Network {
         }
     }
 
+    // Tells the plugins which effects of the player are gone: with their death at once, before what they hold
+    // falls, and otherwise at the next barrier, as whoever took them may be in the middle of it (CAL-2835).
+    fn effects_gone(mut self, con: mut Connection) {
+        if con.player.effects.gone.is_empty() { return }
+        let gone = con.player.effects.gone.copy()
+        con.player.effects.gone.clear()
+        if self.dry != none or not self.hooks.has(EVENT_PLAYER_EFFECT_END) { return }
+        for g in gone {
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
+            fields.insert(String("effect"), Tag.Long(i64.wrap(entry_handle(REGISTRY_MOB_EFFECT, u32.wrap(g.effect.id)).raw)))
+            fields.insert(String("duration"), Tag.Int(g.effect.duration()))
+            fields.insert(String("amplifier"), Tag.Int(g.effect.amplifier()))
+            fields.insert(String("flags"), Tag.Int(effect_flags(g.effect.now)))
+            fields.insert(String("cause"), Tag.Str(String(g.why)))
+            fields.insert(String("all"), Tag.Byte(if g.all { 1i8 } else { 0i8 }))
+            if g.why == "death" and self.plugins_listen(EVENT_PLAYER_EFFECT_END) {
+                _ = self.client_player_event(mut con, EVENT_PLAYER_EFFECT_END, fields)
+            } else {
+                self.late_ends.push(EffectEnd { who: plugin_player(con), owner: self.effect_taker.copy(), fields: fields })
+            }
+        }
+    }
+
+    fn tell_effect_ends(mut self) {
+        if self.late_ends.is_empty() { return }
+        let all = self.late_ends.copy()
+        self.late_ends.clear()
+        for end in all {
+            let slot = self.plugin_teleport_slot(end.who) else continue
+            if end.owner.is_empty() {
+                if self.plugins_listen(EVENT_PLAYER_EFFECT_END) { _ = self.slot_event(slot, EVENT_PLAYER_EFFECT_END, end.fields.copy()) }
+            } else if self.others_listen(EVENT_PLAYER_EFFECT_END, end.owner) {
+                self.unheard_by(EVENT_PLAYER_EFFECT_END, end.owner)
+                _ = self.slot_event(slot, EVENT_PLAYER_EFFECT_END, end.fields.copy())
+                self.heard_by_all()
+            }
+        }
+    }
+
     // Tells the plugins of each player whose level isn't what they last knew, however it changed.
     // Those already here as the first plugin listens, or who have just joined, start from the
     // level they have.
@@ -47906,6 +48003,7 @@ impl Network {
             }
         }
         self.effect_removals.clear()
+        self.late_ends.clear()
         self.commands = none
         if self.registry_reloaded {
             self.registry_reloaded = false
@@ -48068,6 +48166,7 @@ impl Network {
         self.tell_worlds()
         self.apply_waiting_changes()
         self.notify_effect_removals()
+        self.tell_effect_ends()
         self.notify_level_changes()
         if finish_reloads { self.finish_plugin_reloads() }
         // Whatever a step left queued is drained before the barrier's work (CAL-2200).
@@ -50252,7 +50351,10 @@ impl Network {
             return
         }
         if order.player != 0 {
-            let slot = self.plugin_teleport_slot(order.player) else return
+            // An act on who's leaving is still done, as they're saved after it (CAL-2835).
+            let acts = match order.action { EntityAction.Act(_, _) => true, _ => false }
+            let going: u64? = if acts and self.quitting != 0 { some(self.quitting) } else { none }
+            let slot = (if going == some(order.player) { self.plugin_slot(order.player, going) } else { self.plugin_teleport_slot(order.player) }) else return
             let local = {
                 let cx_cb = self.connections[slot] else return
                 let c = cx_cb.value else return
@@ -50501,7 +50603,7 @@ impl Network {
             MobOrder.RemoveEffect(name) => {
                 if let k = effect_id(name.copy()) {
                     if let lf = self.living_facts.take() {
-                        _ = c.player.effects.remove(lf, k, mut c.player.attributes, mut c.player.entity_data)
+                        _ = c.player.effects.remove(lf, k, mut c.player.attributes, mut c.player.entity_data, why: "plugin")
                         self.living_facts = some(lf)
                         self.tell_effects(mut c)
                     }
@@ -50523,7 +50625,7 @@ impl Network {
             for slot in 0..self.connections.len() {
                 let bx = self.connections[slot] else continue
                 let c = bx.value else continue
-                if c.player.plugin_entity == raw and not c.closing and not c.gone { return some(Picked.Player(slot)) }
+                if c.player.plugin_entity == raw and ((not c.closing and not c.gone) or self.is_quitting(c)) { return some(Picked.Player(slot)) }
             }
             return none
         }
@@ -50569,6 +50671,7 @@ impl Network {
         if act.what == "settle" {
             answer = LiveAnswer.Done(Tag.End)
         } else if act.entity == 0 or who != none {
+            if self.quitting != 0 { self.quit_changed = true }
             let d = match who {
                 some(Picked.Entity(at, _)) => at,
                 some(Picked.Player(slot)) => self.connections[slot]!.value!.player.dim,
@@ -51134,7 +51237,9 @@ impl Network {
                 return done
             },
             "effect" | "remove_effect" => {
+                self.effect_taker = plugin.copy()
                 let changed = self.plugin_effect(picked, d, what == "effect", m)
+                self.effect_taker = String()
                 var out = JavaHashMap<String, Tag>()
                 out.insert(String("changed"), Tag.Byte(if changed { 1 } else { 0 }))
                 return LiveAnswer.Done(Tag.Compound(out))
@@ -52036,6 +52141,9 @@ impl Network {
             if let Tag.Compound(patch) = m["patch"] {
                 let (max_health, max_absorption) = player_maxes(con.player.attributes)
                 for (key, value) in patch {
+                    // Who's dead stays so till they respawn, which they couldn't with any health: their
+                    // client waits at its death screen. As plugins hear of the death they may still be saved.
+                    if key == "Health" and not player_alive(con) and (con.player.waiting_for_respawn or con.player.death_time > 0) { continue }
                     let n = value.number_int() ?? 0
                     match key {
                         "Health" => con.player.entity_data.set(HEALTH, Value.Float((value.number_float() ?? 0.0f32).max(0.0f32).min(max_health))),
@@ -52143,7 +52251,7 @@ impl Network {
                 } else if let lf = self.living_facts.take() {
                     var gone: List<i32> = []
                     for held in con.player.effects.list { if kind == none or kind == some(held.id) { gone.push(held.id) } }
-                    for id in gone { _ = con.player.effects.remove(lf, id, mut con.player.attributes, mut con.player.entity_data) }
+                    for id in gone { _ = con.player.effects.remove(lf, id, mut con.player.attributes, mut con.player.entity_data, why: "plugin") }
                     changed = not gone.is_empty()
                     self.living_facts = some(lf)
                     self.tell_effects(mut con)
@@ -54624,6 +54732,11 @@ impl Network {
         return String()
     }
 
+    // Whether plugins are being told that the player of `c` leaves.
+    fn is_quitting(self, c: Connection) -> bool {
+        return self.quitting != 0 and plugin_player(c) == self.quitting
+    }
+
     fn plugin_teleport_slot(self, raw: u64) -> usize? {
         let slot = self.plugin_slot(raw) else return none
         if self.connections[slot]!.value!.player.removed { return none }
@@ -55864,7 +55977,7 @@ impl Network {
             if self.stands_in(slot) { continue }
             if let cx_cb = self.connections[slot] {
                 if let con = cx_cb.value {
-                    if leaving == some(slot) or (not con.gone and not con.closing) {
+                    if leaving == some(slot) or (not con.gone and not con.closing) or self.is_quitting(con) {
                         let snap = self.conn_snapshot(con)
                         out.insert(snap.handle, snap)
                     }
@@ -58688,7 +58801,7 @@ impl Network {
         let lf = self.living_facts.take() else return
         let source = Damage { kind: lf.damage.id("wither") }
         if not self.spares(con, lf.damage, source) {
-            _ = self.give_effect(mut con, lf, ActiveEffect.new(WITHER, 40, 0), none)
+            _ = self.give_effect(mut con, lf, ActiveEffect.new(WITHER, 40, 0), none, "wither_rose")
         }
         self.living_facts = some(lf)
     }
@@ -70105,7 +70218,7 @@ impl Network {
                 },
                 AreaEffect.Aura(source, e, silent) => {
                     var con = self.take_conn(s) else return
-                    _ = self.effect_player(mut con, e, source)
+                    _ = self.effect_player(mut con, e, source, if silent == none { "warden" } else { "attack" })
                     if let quiet = silent {
                         self.send(mut con, ClientboundGameEvent { event: 10u8, param: if quiet { 0.0f32 } else { 1.0f32 } }, State.Play)
                     }
@@ -74184,7 +74297,7 @@ impl Network {
                 if not con.player.effects.has(BREATH_OF_THE_NAUTILUS) or self.world.game_time % 40 == 0 {
                     var e = ActiveEffect.new(BREATH_OF_THE_NAUTILUS, 60, 0)
                     e.now.ambient = true
-                    _ = self.effect_player(mut con, e, none)
+                    _ = self.effect_player(mut con, e, none, "nautilus")
                 }
                 self.put_conn(slot, con)
             }
@@ -74216,7 +74329,7 @@ impl Network {
                     return self.take_entities(d)
                 }
                 let from = self.effect_source(d, id, con)
-                self.axolotl_supports(mut con, from)
+                self.axolotl_supports(mut con, from, id)
                 self.put_conn(slot, con)
             }
         }
@@ -74234,7 +74347,7 @@ impl Network {
             if let held = self.take_conn(slot) {
                 var con = held
                 let from = self.effect_source(d, id, con)
-                _ = self.effect_player(mut con, ActiveEffect.new(DOLPHINS_GRACE, 100, 0), from)
+                _ = self.effect_player(mut con, ActiveEffect.new(DOLPHINS_GRACE, 100, 0), from, "dolphin", id)
                 self.put_conn(slot, con)
             }
         }
@@ -74253,7 +74366,7 @@ impl Network {
             if let held = self.take_conn(slot) {
                 var con = held
                 let from = self.effect_source(d, id, con)
-                _ = self.effect_player(mut con, ActiveEffect.new(BLINDNESS, 400, 0), from)
+                _ = self.effect_player(mut con, ActiveEffect.new(BLINDNESS, 400, 0), from, "illusioner", id)
                 self.put_conn(slot, con)
             }
         } else if let lf = self.living_facts.take() {
@@ -78216,31 +78329,16 @@ impl Network {
             // part of the local difficulty (CAL-175), from the husk (CAL-755).
             let (bx, by, bz) = (i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()))
             let ticks = 140 * i32.saturate(f64(self.difficulty_at(d, bx, by, bz).effective).floor())
-            if let fed = self.take_conn(slot) {
-                var c = fed
-                let from = mob_effect_source(mob, c, blow)
-                _ = self.effect_player(mut c, ActiveEffect.new(HUNGER, ticks, 0), from)
-                self.put_conn(slot, c)
-            }
+            mob = self.mob_afflicts(slot, mob, blow, ActiveEffect.new(HUNGER, ticks, 0))
         }
         if mob.species == FROSTBITE {
             // `Frostbite.doHurtTarget` (26.4): 60 ticks of `FREEZING`.
-            if let chilled = self.take_conn(slot) {
-                var c = chilled
-                let from = mob_effect_source(mob, c, blow)
-                _ = self.effect_player(mut c, ActiveEffect.new(FREEZING, 60, 0), from)
-                self.put_conn(slot, c)
-            }
+            mob = self.mob_afflicts(slot, mob, blow, ActiveEffect.new(FREEZING, 60, 0))
         }
         if mob.species == WITHER_SKELETON {
             // `WitherSkeleton.doHurtTarget`, after a mob's: wither on them for 200 ticks
             // (CAL-200), from the wither skeleton (CAL-755).
-            if let withered = self.take_conn(slot) {
-                var c = withered
-                let from = mob_effect_source(mob, c, blow)
-                _ = self.effect_player(mut c, ActiveEffect.new(WITHER, 200, 0), from)
-                self.put_conn(slot, c)
-            }
+            mob = self.mob_afflicts(slot, mob, blow, ActiveEffect.new(WITHER, 200, 0))
         }
         if mob.species == CAVE_SPIDER {
             // `CaveSpider.doHurtTarget`, after a mob's: poison on them for 7 seconds on normal and 15
@@ -78248,16 +78346,23 @@ impl Network {
             // (CAL-755).
             let difficulty = self.difficulty_in(d).id()
             let seconds = if difficulty == 2 { 7 } else if difficulty == 3 { 15 } else { 0 }
-            if seconds > 0 {
-                if let poisoned = self.take_conn(slot) {
-                    var c = poisoned
-                    let from = mob_effect_source(mob, c, blow)
-                    _ = self.effect_player(mut c, ActiveEffect.new(POISON, seconds * 20, 0), from)
-                    self.put_conn(slot, c)
-                }
-            }
+            if seconds > 0 { mob = self.mob_afflicts(slot, mob, blow, ActiveEffect.new(POISON, seconds * 20, 0)) }
         }
         return mob
+    }
+
+    // The effect `e` on the player in `slot` from the mob `hitter`, which has just hurt them with `blow`.
+    // Plugins find it where it struck from, as they do while it hurts them (CAL-2835).
+    fn mob_afflicts(mut self, slot: usize, hitter: own Mob, blow: MobAttack, e: ActiveEffect) -> Mob {
+        let mob = hitter
+        let id = mob.living.body.id
+        let held = self.take_conn(slot) else return mob
+        var c = held
+        let from = mob_effect_source(mob, c, blow)
+        self.striking = some(mob)
+        _ = self.effect_player(mut c, e, from, "attack", id)
+        self.put_conn(slot, c)
+        return self.striking.take() ?? panic("a mob striking a player went missing")
     }
 
     // `HoglinBase.hurtAndThrowTarget` of the player `con` by the hoglin or zoglin `mob` in level
@@ -78961,7 +79066,10 @@ impl Network {
         if seconds > 0 {
             // From the bee (CAL-755).
             let from = mob_effect_source(bee, con, blow)
-            _ = self.effect_player(mut con, ActiveEffect.new(POISON, seconds * 20, 0), from)
+            let id = bee.living.body.id
+            self.striking = some(bee)
+            _ = self.effect_player(mut con, ActiveEffect.new(POISON, seconds * 20, 0), from, "attack", id)
+            bee = self.striking.take() ?? panic("a bee stinging a player went missing")
         }
         bee.stung()
         // Unheard from a silent bee, `Entity.playSound` (CAL-1371).
@@ -79937,7 +80045,7 @@ impl Network {
         for slot in given {
             var con = self.take_conn(slot) else continue
             let from = self.effect_source(d, id, con)
-            _ = self.effect_player(mut con, ActiveEffect.new(MINING_FATIGUE, 6000, 2), from)
+            _ = self.effect_player(mut con, ActiveEffect.new(MINING_FATIGUE, 6000, 2), from, "attack", id)
             self.put_conn(slot, con)
         }
         for slot in given {
@@ -80123,7 +80231,7 @@ impl Network {
             self.send(mut con, ClientboundGameEvent { event: 9u8, param: 0.0f32 }, State.Play)
         }
         let from = self.effect_source(d, id, con)
-        _ = self.effect_player(mut con, ActiveEffect.new(POISON, 60 * puff, 0), from)
+        _ = self.effect_player(mut con, ActiveEffect.new(POISON, 60 * puff, 0), from, "attack", id)
     }
 
     // A warden's sonic boom on the living entity `target`, `SonicBoom.tick` (CAL-207): its hurt of
@@ -81330,7 +81438,7 @@ impl Network {
                     let owner = if by != none { shot.owner } else { none }
                     let reviewed = self.tipped_doses(all.list, d, h, item, effects, owner)
                     if not reviewed.is_empty() {
-                        all = self.arrow_effects(all, d, h, reviewed, from, context.attacker)
+                        all = self.arrow_effects(all, d, h, reviewed, from, context.attacker, "")
                     }
                     if self.has_effect_writes() {
                         self.put_entities(d, all)
@@ -81338,7 +81446,7 @@ impl Network {
                         all = self.take_entities(d)
                     }
                 } else {
-                    all = self.arrow_effects(all, d, h, effects, from, context.attacker)
+                    all = self.arrow_effects(all, d, h, effects, from, context.attacker, if potion_arrow { "" } else { "arrow" })
                 }
                 // What their `EFFECTS_CHANGED` granted a player, before the arrow's sound, as
                 // `doPostHurtEffects` comes before it (CAL-1240).
@@ -81491,8 +81599,10 @@ impl Network {
 
     // `addEffect` of `e` to the player (D514), `PlayerEffects.add`, from `source`, what criteria
     // read of the entity it came from, where it came from one and they read it (CAL-755), what it
-    // did told them at once, `tell_effects`. Whether it changed their effects.
-    fn effect_player(mut self, con: mut Connection, e: ActiveEffect, source: LootEntity?) -> bool {
+    // did told them at once, `tell_effects`. Whether it changed their effects. `cause` and `by` are for
+    // `effect_let`.
+    fn effect_player(mut self, con: mut Connection, e: ActiveEffect, source: LootEntity?, cause: str = "", by: i32 = -1) -> bool {
+        if not cause.is_empty() and not self.effect_let(mut con, e, cause, by) { return false }
         let lf = self.living_facts.take() else return false
         let changed = con.player.effects.add(lf, e, source, mut con.player.attributes, mut con.player.entity_data)
         self.living_facts = some(lf)
@@ -81500,10 +81610,57 @@ impl Network {
         return changed
     }
 
+    // Whether plugins let the player of `con` get the effect `e`, `player_effect_give`, `cause` why they
+    // do and `by` the entity it's from, -1 for none. What a potion, food or a plugin gives isn't asked of
+    // here, as `effect_apply` or the plugin itself has it (CAL-2835).
+    fn effect_let(mut self, con: mut Connection, e: ActiveEffect, cause: str, by: i32) -> bool {
+        if self.dry != none or not self.plugins_listen(EVENT_PLAYER_EFFECT_GIVE) or con.closing or con.gone or con.player.removed { return true }
+        // What went before it is told first, as a totem's are.
+        if not self.late_ends.is_empty() and self.lend_player(con) {
+            self.tell_effect_ends()
+            self.take_lent(mut con, true)
+        }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("effect"), Tag.Long(i64.wrap(entry_handle(REGISTRY_MOB_EFFECT, u32.wrap(e.id)).raw)))
+        fields.insert(String("duration"), Tag.Int(e.duration()))
+        fields.insert(String("amplifier"), Tag.Int(e.amplifier()))
+        fields.insert(String("flags"), Tag.Int(effect_flags(e.now)))
+        fields.insert(String("cause"), Tag.Str(String(cause)))
+        var takes = true
+        if let i = con.player.effects.at(e.id) {
+            // What they wear gives way to any.
+            if not con.player.effects.from_equipment(e.id) {
+                var had = con.player.effects.list[i].copy()
+                fields.insert(String("current_duration"), Tag.Int(had.duration()))
+                fields.insert(String("current_amplifier"), Tag.Int(had.amplifier()))
+                fields.insert(String("current_flags"), Tag.Int(effect_flags(had.now)))
+                takes = had.update(e.now)
+            }
+        }
+        fields.insert(String("replaces"), Tag.Byte(if takes { 1i8 } else { 0i8 }))
+        if by >= 0 { fields.insert(String("source"), Tag.Long(i64.wrap(self.live_handle_of(by)))) }
+        let outcome = self.client_player_event(mut con, EVENT_PLAYER_EFFECT_GIVE, fields)
+        return not outcome.cancelled and not con.closing and not con.gone and not con.player.removed
+    }
+
+    // Whether plugins let the player's effect at `i` go as it ends, `player_effect_expire`, `kept` its
+    // act's answer (CAL-2835).
+    fn effect_goes(mut self, con: mut Connection, i: usize, kept: bool) -> bool {
+        if self.dry != none or not self.plugins_listen(EVENT_PLAYER_EFFECT_EXPIRE) { return true }
+        let e = con.player.effects.list[i].copy()
+        if con.player.effects.from_equipment(e.id) { return true }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("effect"), Tag.Long(i64.wrap(entry_handle(REGISTRY_MOB_EFFECT, u32.wrap(e.id)).raw)))
+        fields.insert(String("duration"), Tag.Int(if kept { 0 } else { e.duration() }))
+        fields.insert(String("amplifier"), Tag.Int(e.amplifier()))
+        fields.insert(String("flags"), Tag.Int(effect_flags(e.now)))
+        return not self.client_player_event(mut con, EVENT_PLAYER_EFFECT_EXPIRE, fields).cancelled
+    }
+
     // `Axolotl.applySupportingEffects` for the player (CAL-207): regeneration where they have none
     // or it ends within 2399 ticks, for 100 ticks more than they had, 2400 at most, from the
-    // axolotl, `source` (CAL-755); then their mining fatigue taken off, all told them.
-    fn axolotl_supports(mut self, con: mut Connection, source: LootEntity?) {
+    // axolotl `by`, `source` (CAL-755); then their mining fatigue taken off, all told them.
+    fn axolotl_supports(mut self, con: mut Connection, source: LootEntity?, by: i32) {
         var had = 0
         var due = true
         if let i = con.player.effects.at(REGENERATION) {
@@ -81512,7 +81669,7 @@ impl Network {
             had = e.duration
         }
         if due {
-            _ = self.effect_player(mut con, ActiveEffect.new(REGENERATION, (100 + had).min(2400), 0), source)
+            _ = self.effect_player(mut con, ActiveEffect.new(REGENERATION, (100 + had).min(2400), 0), source, "axolotl", by)
         }
         let lf = self.living_facts.take() else return
         _ = con.player.effects.remove(lf, MINING_FATIGUE, mut con.player.attributes, mut con.player.entity_data)
@@ -81529,6 +81686,7 @@ impl Network {
     // `MobEffect.onEffectAdded` plays it from them, of the players' source, sent at once; and
     // what's missing, said.
     fn tell_effects(mut self, con: mut Connection) {
+        self.effects_gone(mut con)
         if con.player.effects.told.is_empty() {
             return
         }
@@ -82396,7 +82554,7 @@ impl Network {
         _ = con.player.effects.remove(lf, BAD_OMEN, mut con.player.attributes, mut con.player.entity_data)
         self.living_facts = some(lf)
         self.tell_effects(mut con)
-        _ = self.effect_player(mut con, ActiveEffect.new(TRIAL_OMEN, duration, 0), none)
+        _ = self.effect_player(mut con, ActiveEffect.new(TRIAL_OMEN, duration, 0), none, "other")
     }
 
     // `applyOminous` of the trial spawner at x, y, z (CAL-458): its block ominous,
@@ -84174,7 +84332,7 @@ impl Network {
                     some(id) => self.effect_source(con.player.dim, id, con),
                     none => none,
                 }
-                _ = self.effect_player(mut con, darkness_effect(), from)
+                _ = self.effect_player(mut con, darkness_effect(), from, "warden", by ?? -1)
             }
         }
     }
@@ -85135,7 +85293,7 @@ impl Network {
                         let held = self.take_conn(slot) else continue
                         var con = held
                         self.put_entities(d, es)
-                        _ = self.give_effect(mut con, lf, ActiveEffect.new(GLOWING, 60, 0), none)
+                        _ = self.give_effect(mut con, lf, ActiveEffect.new(GLOWING, 60, 0), none, "other")
                         es = self.take_entities(d)
                         self.put_conn(slot, con)
                         continue
@@ -85514,7 +85672,7 @@ impl Network {
                             if not con.player.removed and con.player.mode != GameType.Spectator {
                                 var hero = ActiveEffect.new(HERO_OF_THE_VILLAGE, 48000, raid.omen - 1)
                                 hero.now.visible = false
-                                _ = self.effect_player(mut con, hero, none)
+                                _ = self.effect_player(mut con, hero, none, "other")
                                 con.player.stats.award_custom("raid_win", 1)
                                 self.trigger_simple(mut con, "minecraft:hero_of_the_village")
                             }
@@ -86257,11 +86415,22 @@ impl Network {
             let e = con.player.effects.list[i].copy()
             if e.id == BAD_OMEN and not spectator and e.remaining() and self.bad_omen_takes(con) {
                 let had = con.player.effects.list.any(|o| o.id == RAID_OMEN)
-                _ = con.player.effects.add(lf, ActiveEffect.new(RAID_OMEN, 600, e.amplifier()), none, mut con.player.attributes, mut con.player.entity_data)
-                con.player.raid_omen_at = some(player_block(con))
-                self.tell_effects(mut con)
-                if not had {
-                    break
+                let mod_before = con.player.effects.mod_count
+                let gets = self.effect_let(mut con, ActiveEffect.new(RAID_OMEN, 600, e.amplifier()), "other", -1)
+                if con.player.effects.mod_count != mod_before { break }
+                if gets {
+                    _ = con.player.effects.add(lf, ActiveEffect.new(RAID_OMEN, 600, e.amplifier()), none, mut con.player.attributes, mut con.player.entity_data)
+                    con.player.raid_omen_at = some(player_block(con))
+                    self.tell_effects(mut con)
+                    if not had {
+                        break
+                    }
+                }
+                let goes = self.effect_goes(mut con, i, false)
+                if con.player.effects.mod_count != mod_before { break }
+                if not goes {
+                    i += 1
+                    continue
                 }
                 _ = con.player.effects.end(lf, i, false, mut con.player.attributes, mut con.player.entity_data)
                 self.tell_effects(mut con)
@@ -86296,6 +86465,18 @@ impl Network {
             }
             if i >= con.player.effects.list.len() {
                 break
+            }
+            if con.player.effects.ends(i, kept) {
+                // One a plugin keeps is asked of again in the next tick, not in this one. Where a plugin
+                // changed their effects meanwhile, the rest waits as it does for vanilla (CAL-2835).
+                let mod_before = con.player.effects.mod_count
+                let goes = self.effect_goes(mut con, i, kept)
+                if con.player.effects.mod_count != mod_before { break }
+                if not goes {
+                    con.player.effects.held(i)
+                    i += 1
+                    continue
+                }
             }
             let on = con.player.effects.end(lf, i, kept, mut con.player.attributes, mut con.player.entity_data)
             self.tell_effects(mut con)
@@ -86376,8 +86557,9 @@ impl Network {
     // What a tipped arrow's potion does to the living thing it hurt, `h`'s target, of the level
     // `d`, `Arrow.doPostHurtEffects` (D513): each of its `effects` added, `addEffect`, as its type
     // lets it, in their order, the sounds of those that have one played; a player's given them,
-    // `effect_player` (D514), each from the entity `from`, its `getEffectSource` (CAL-755).
-    fn arrow_effects(mut self, es: own LevelEntities, d: usize, h: ArrowHit, effects: List<ActiveEffect>, from: i32, attacker: LootEntity?) -> LevelEntities {
+    // `effect_player` (D514), each from the entity `from`, its `getEffectSource` (CAL-755), `cause` what
+    // plugins hear of it.
+    fn arrow_effects(mut self, es: own LevelEntities, d: usize, h: ArrowHit, effects: List<ActiveEffect>, from: i32, attacker: LootEntity?, cause: str) -> LevelEntities {
         var all = es
         if h.player {
             if let slot = self.slot_of_entity(h.target) {
@@ -86385,7 +86567,10 @@ impl Network {
                     var con = held
                     for e in effects {
                         let source = if attacker != none and attacker!.frozen { attacker.copy() } else { self.effect_source_in(d, all.list, from, con) }
-                        _ = self.effect_player(mut con, e, source)
+                        // Its level's entities are back for as long as plugins hear of it.
+                        self.put_entities(d, all)
+                        _ = self.effect_player(mut con, e, source, cause, from)
+                        all = self.take_entities(d)
                     }
                     self.put_conn(slot, con)
                 }
@@ -90399,7 +90584,9 @@ impl Network {
                         if let hit = self.take_conn(slot) {
                             var c = hit
                             let from = self.thrown_effect_source(d, all.list, by, s.id, s.loot.copy() ?? gone_looted(String("minecraft:wither_skull"), some((s.x, s.y, s.z)), s.name.copy()), c)
-                            _ = self.effect_player(mut c, ActiveEffect.new(WITHER, 20 * seconds, 1), from)
+                            self.put_entities(d, all)
+                            _ = self.effect_player(mut c, ActiveEffect.new(WITHER, 20 * seconds, 1), from, "attack", if let o = by { o.id } else { s.id })
+                            all = self.take_entities(d)
                             self.put_conn(slot, c)
                         }
                     }
@@ -90558,7 +90745,9 @@ impl Network {
                     var con = held
                     // From its owner, or itself where it has none (CAL-755).
                     let from = self.thrown_effect_source(d, all.list, by, s.id, s.loot.copy() ?? gone_looted(String("minecraft:shulker_bullet"), some((s.x, s.y, s.z)), s.name.copy()), con)
-                    _ = self.effect_player(mut con, levitation, from)
+                    self.put_entities(d, all)
+                    _ = self.effect_player(mut con, levitation, from, "attack", if let o = by { o.id } else { s.id })
+                    all = self.take_entities(d)
                     self.put_conn(slot, con)
                 }
             }
@@ -106611,12 +106800,17 @@ impl Network {
         let (cx, cz) = (mth_floor(x), mth_floor(z))
         var refused = false
         if let shot = self.shot_asked.take() { refused = not self.shot_let(d, id, shot, (cx, cz)) }
-        if let cast = self.cast_asked.take() { refused = refused or not self.cast_let(d, id, cast, (cx, cz)) }
-        if not refused and self.plugins_listen(EVENT_ENTITY_SPAWN) {
+        if let cast = self.cast_asked.take() {
+            self.cast_refused = not self.cast_let(d, id, cast, (cx, cz))
+            refused = refused or self.cast_refused
+        }
+        // One that a plugin took away as it heard of it doesn't come, so there's nothing more to say of it.
+        if not refused and self.entity_present(d, id) and self.plugins_listen(EVENT_ENTITY_SPAWN) {
             let outcome = self.located_region_event(d, EVENT_ENTITY_SPAWN, fields, cx, cz, none, 0, [(cx >> 4, cz >> 4)])
             refused = outcome.cancelled
             if thrown != none { self.throw_spends = if let Tag.Byte(b) = outcome.field("spends") ?? Tag.Byte(1i8) { b != 0i8 } else { true } }
         }
+        self.launch_refused = refused
         if let at = slot { self.spawn_lent = self.connections[at].take() }
         es = self.take_entities_keep_compact(d)
         var left: Entity? = none
@@ -106818,9 +107012,10 @@ impl Network {
 
     // Plugins' `player_food` for `con`, whose food is about to be `to` for `why`, by eating `item`
     // where it's that: what it's to be, or none where one leaves it as it is (CAL-2835).
-    fn food_let(mut self, con: mut Connection, to: i32, item: Tag?, why: str) -> i32? {
+    fn food_let(mut self, con: mut Connection, to: i32, item: Tag?, why: str, whole: i32) -> i32? {
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("food"), Tag.Int(to))
+        fields.insert(String("whole"), Tag.Int(whole))
         fields.insert(String("why"), Tag.Str(String(why)))
         if let stack = item { fields.insert(String("item"), bundle_unmarked(stack).0) }
         let outcome = self.client_player_event(mut con, EVENT_PLAYER_FOOD, fields)
@@ -106835,9 +107030,9 @@ impl Network {
             con.player.status.eat(nutrition, modifier)
             return
         }
-        let was = con.player.status.food
-        let to = (was + nutrition).max(0).min(20)
-        let now = self.food_let(mut con, to, item, why) else {
+        let whole = con.player.status.food + nutrition
+        let to = whole.max(0).min(20)
+        let now = self.food_let(mut con, to, item, why, whole) else {
             // Their client has fed them already.
             con.player.status.sent_food = -99999999
             return
@@ -106856,7 +107051,7 @@ impl Network {
         if s.exhaustion <= 4.0f32 or s.saturation > 0.0f32 or difficulty == 0 or s.food <= 0 or not self.plugins_listen(EVENT_PLAYER_FOOD) { return }
         let to = s.food - 1
         con.player.status.exhaustion = s.exhaustion - 4.0f32
-        if let now = self.food_let(mut con, to, none, "hunger") { con.player.status.food = now.max(0).min(20) }
+        if let now = self.food_let(mut con, to, none, "hunger", to) { con.player.status.food = now.max(0).min(20) }
     }
 
     // `entity_change_block` of the entity `id` of the level `d`, about to make the block at `at` `to`:
@@ -110646,7 +110841,12 @@ impl Network {
                 let pitch = if i == 0 { 1.0f32 } else { self.crossbow_pitch(d, s.owner, i & 1 == 1) }
                 self.levels[d].play_sound_from_source(String("item.crossbow.shoot"), s.x, s.y, s.z, s.source, 1.0f32, pitch)
                 self.send_level_events(d)
+                self.mob_shoots(d, s.owner, weapon, whole_stack(p.copy()), i32.wrap(s.hand), s.power / 3.0f32)
+                self.launch_refused = false
                 self.add_thrown(d, r)
+                self.shot_asked = none
+                // As a player's: one plugins kept from flying is lost, but doesn't wear the crossbow (CAL-2835).
+                if self.launch_refused { continue }
                 self.projectile_spawned(d, id, whole_stack(p.copy()), none)
                 match self.wear_crossbow(d, s.owner, s.hand, weapon.copy(), 3) {
                     some(worn) => weapon = worn,
@@ -110686,8 +110886,10 @@ impl Network {
             // Heard as it's played, before the arrow's tracked.
             self.send_level_events(d)
             self.mob_shoots(d, s.owner, weapon, item, i32.wrap(s.hand), s.power / 3.0f32)
+            self.launch_refused = false
             self.add_arrow(d, a)
             self.shot_asked = none
+            if self.launch_refused { continue }
             self.projectile_spawned(d, id, item.copy(), some(weapon.copy()))
             match self.wear_crossbow(d, s.owner, s.hand, weapon.copy(), 1) {
                 some(worn) => weapon = worn,
@@ -117840,7 +118042,7 @@ impl Network {
         // helmet worn where its `equippable` puts it, `isEquipped`, water breathing for 200 ticks,
         // not ambient, no particles, its icon shown, from no entity, `addEffect` (CAL-755).
         if not con.player.eye_in_water and self.turtle_helmet_worn(con) {
-            _ = self.effect_player(mut con, ActiveEffect { id: WATER_BREATHING, now: Details { duration: 200, amplifier: 0, visible: false } }, none)
+            _ = self.effect_player(mut con, ActiveEffect { id: WATER_BREATHING, now: Details { duration: 200, amplifier: 0, visible: false } }, none, "turtle_helmet")
         }
         // `Player.tick`'s cooldowns: a tick more, the client told of each that ended, 0 (D579),
         // and their pose, as `Player.tick` ends, before `doTick` goes on to their food and
@@ -159361,7 +159563,7 @@ impl Network {
                         var e = ActiveEffect.new(kind, duration, amplifier)
                         e.now.visible = particles
                         e.now.show_icon = particles
-                        if self.give_effect(mut con, lf, e, from) {
+                        if self.give_effect(mut con, lf, e, from, "command") {
                             applied += 1
                         }
                     }
@@ -159439,7 +159641,7 @@ impl Network {
                         var con = self.take_conn(slot) else continue
                         var removed: i32 = 0
                         for k in kinds {
-                            if con.player.effects.remove(lf, k, mut con.player.attributes, mut con.player.entity_data) {
+                            if con.player.effects.remove(lf, k, mut con.player.attributes, mut con.player.entity_data, why: "command") {
                                 removed += 1
                             }
                         }
@@ -159484,7 +159686,7 @@ impl Network {
                         continue
                     }
                     var con = self.take_conn(slot) else continue
-                    let had = con.player.effects.remove_all(lf, mut con.player.attributes, mut con.player.entity_data)
+                    let had = con.player.effects.remove_all(lf, mut con.player.attributes, mut con.player.entity_data, why: "command")
                     self.tell_effects(mut con)
                     self.put_conn(slot, con)
                     found.push((self.name_of(slot), if had { 1 } else { 0 }))
@@ -169038,7 +169240,7 @@ impl Network {
                     let seconds = theirs.next_float() * (high - low) + low
                     let level = theirs.next_float() * (strong - weak) + weak
                     con.player.random = some(theirs)
-                    _ = self.effect_player(mut con, ActiveEffect.new(pick, round_float(seconds * 20.0f32), round_float(level).max(0)), none)
+                    _ = self.effect_player(mut con, ActiveEffect.new(pick, round_float(seconds * 20.0f32), round_float(level).max(0)), none, "other", cause ?? -1)
                 }
             },
             Attacked.Explode(b) => {
@@ -171056,7 +171258,7 @@ impl Network {
         }
         let (max_health, _) = player_maxes(con.player.attributes)
         set_health(mut con.player.entity_data, 1.0f32, max_health)
-        self.consume_player(mut con, lf, death_effects(p), none)
+        self.consume_player(mut con, lf, death_effects(p), none, why: "totem")
         let me = con.player.entity_id
         self.send_seen_and_self(mut con, encode_play(ClientboundEntityEvent { entity_id: me, event: 35i8 }))
         return true
@@ -171069,7 +171271,7 @@ impl Network {
     // `blockPosition()`, of the players' source, heard by all near (CAL-1088); a random teleport,
     // `teleport_randomly`. A mob effect tag's effects are taken off in its order (CAL-648). The
     // living facts are `lf`, lent out by the caller.
-    fn consume_player(mut self, con: mut Connection, lf: LivingFacts, effects: List<ConsumeEffect>, watched: Tag?) {
+    fn consume_player(mut self, con: mut Connection, lf: LivingFacts, effects: List<ConsumeEffect>, watched: Tag?, why: str = "consume") {
         for e in effects {
             match e {
                 ConsumeEffect.Apply(list, probability) => {
@@ -171084,19 +171286,19 @@ impl Network {
                                 let changed = self.consumed_effect(mut con, contents, each, false, "consume") else continue
                                 _ = self.give_effect(mut con, lf, changed, none)
                             } else {
-                                _ = self.give_effect(mut con, lf, each.copy(), none)
+                                _ = self.give_effect(mut con, lf, each.copy(), none, if why == "totem" { "totem" } else { "" })
                             }
                         }
                     }
                 },
                 ConsumeEffect.Remove(ids) => {
                     for id in ids {
-                        _ = con.player.effects.remove(lf, id, mut con.player.attributes, mut con.player.entity_data)
+                        _ = con.player.effects.remove(lf, id, mut con.player.attributes, mut con.player.entity_data, why: why)
                     }
                     self.tell_effects(mut con)
                 },
                 ConsumeEffect.ClearAll => {
-                    _ = con.player.effects.remove_all(lf, mut con.player.attributes, mut con.player.entity_data)
+                    _ = con.player.effects.remove_all(lf, mut con.player.attributes, mut con.player.entity_data, why: why)
                     self.tell_effects(mut con)
                 },
                 ConsumeEffect.Teleport(diameter, directional) => self.teleport_randomly(mut con, lf, diameter, directional),
@@ -171112,7 +171314,7 @@ impl Network {
                         ids = items.holder_set_entries("minecraft:mob_effect", Tag.Str("#{name}"))
                     }
                     for id in ids {
-                        _ = con.player.effects.remove(lf, id, mut con.player.attributes, mut con.player.entity_data)
+                        _ = con.player.effects.remove(lf, id, mut con.player.attributes, mut con.player.entity_data, why: why)
                     }
                     self.tell_effects(mut con)
                 },
@@ -171233,8 +171435,9 @@ impl Network {
 
     // `addEffect` of the effect `e` to the player with the living facts `lf`, lent out by the
     // caller, from `source`, told them as `effect_player` tells it (D519, CAL-755). Whether it
-    // changed their effects.
-    fn give_effect(mut self, con: mut Connection, lf: LivingFacts, e: ActiveEffect, source: LootEntity?) -> bool {
+    // changed their effects. `cause` is for `effect_let`.
+    fn give_effect(mut self, con: mut Connection, lf: LivingFacts, e: ActiveEffect, source: LootEntity?, cause: str = "") -> bool {
+        if not cause.is_empty() and not self.effect_let(mut con, e, cause, -1) { return false }
         let changed = con.player.effects.add(lf, e, source, mut con.player.attributes, mut con.player.entity_data)
         self.tell_effects(mut con)
         return changed
@@ -173065,7 +173268,7 @@ impl Network {
             let turn = Quatf.angle_axis(f64(angle * 0.017453292f32), ux, uy, uz)
             let shot = turn.transform(Vec3f { x: f32.nearest(vx), y: f32.nearest(vy), z: f32.nearest(vz) })
             if name == "minecraft:firework_rocket" {
-                self.crossbow_rocket(mut con, owner, crossbow, p.copy(), (f64(shot.x), f64(shot.y), f64(shot.z)), power, i)
+                if not self.crossbow_rocket(mut con, owner, crossbow, p.copy(), (f64(shot.x), f64(shot.y), f64(shot.z)), power, i, hand) { continue }
                 self.wear_worn(mut con, if hand == 1 { 1usize } else { 0usize }, 3)
                 let now = held_in(con, hand) else break
                 if count_of(now.copy()) <= 0 {
@@ -173096,10 +173299,13 @@ impl Network {
             self.thrower = some((owner, con.player.entity_id))
             self.shoots(con.player.entity_id, crossbow, item, hand, power / 3.0f32)
             let lent = self.spawns_by(con)
+            self.launch_refused = false
             self.add_arrow(d, a)
             self.spawned_by(mut con, lent)
             self.shot_asked = none
             self.thrower = none
+            // One plugins kept from flying is lost all the same, but doesn't wear the crossbow (CAL-2835).
+            if self.launch_refused { continue }
             if not con.player.removed {
                 self.item_sees(d, id, mut con)
             }
@@ -173145,7 +173351,7 @@ impl Network {
     // `shootProjectile`, its crossbow's shot heard, the `index`th; then added and seen,
     // `spawnProjectile`, a rocket having no weapon its enchantments would act from as it's
     // spawned.
-    fn crossbow_rocket(mut self, con: mut Connection, owner: (i64, i64), crossbow: Tag, stack: Tag, shot: (f64, f64, f64), power: f32, index: i32) {
+    fn crossbow_rocket(mut self, con: mut Connection, owner: (i64, i64), crossbow: Tag, stack: Tag, shot: (f64, f64, f64), power: f32, index: i32, hand: i32) -> bool {
         let d = con.player.dim
         let (flight, explosions) = self.rocket_facts(stack.copy())
         let id = self.take_entity_id()
@@ -173157,10 +173363,14 @@ impl Network {
         r.shoot(sx, sy, sz, power, 1.0f32)
         self.crossbow_shot_heard(mut con, index)
         self.thrower = some((owner, con.player.entity_id))
+        self.shoots(con.player.entity_id, crossbow, stack, hand, power / 3.0f32)
         let lent = self.spawns_by(con)
+        self.launch_refused = false
         self.add_thrown(d, r)
         self.spawned_by(mut con, lent)
+        self.shot_asked = none
         self.thrower = none
+        if self.launch_refused { return false }
         if not con.player.removed {
             self.item_sees(d, id, mut con)
         }
@@ -173168,6 +173378,7 @@ impl Network {
         // have no weapon argument for vanilla enchantment processing.
         let launcher = if self.hooks.has(EVENT_PLAYER_ACTION) { stack_item(some(crossbow.copy())) } else { String() }
         _ = self.projectile_spawned_by(mut con, d, id, stack.copy(), none, none, launcher: launcher)
+        return true
     }
 
     // `BowItem.use` of the bow in the player's hand `hand` (CAL-214): where they've something to
@@ -173356,10 +173567,13 @@ impl Network {
             self.thrower = some((owner, con.player.entity_id))
             self.shoots(con.player.entity_id, bow, item, hand, power / 3.0f32)
             let lent = self.spawns_by(con)
+            self.launch_refused = false
             self.add_arrow(d, a)
             self.spawned_by(mut con, lent)
             self.shot_asked = none
             self.thrower = none
+            // One plugins kept from flying is used up all the same, but doesn't wear the bow (CAL-2835).
+            if self.launch_refused { continue }
             if not con.player.removed {
                 self.item_sees(d, id, mut con)
             }
@@ -174197,8 +174411,12 @@ impl Network {
         var random = self.levels[d].lend_level_random()
         let pitch = 0.4f32 / (random.next_float() * 0.4f32 + 0.8f32)
         self.levels[d].give_back_level_random(random)
-        self.levels[d].play_sound_from_source(String("entity.fishing_bobber.throw"), x, y, z, NEUTRAL_SOURCE, 0.5f32, pitch)
-        self.send_level_events_with(d, mut con)
+        // Nobody hears a cast that plugins refuse, so where they're asked of it, it's heard once they were.
+        let asks = self.plugins_listen(EVENT_PLAYER_FISH)
+        if not asks {
+            self.levels[d].play_sound_from_source(String("entity.fishing_bobber.throw"), x, y, z, NEUTRAL_SOURCE, 0.5f32, pitch)
+            self.send_level_events_with(d, mut con)
+        }
         // Each no less than none, `getFishingTimeReduction` and `getFishingLuckBonus` (CAL-1135).
         let lure = java_int(self.player_value(mut con, held.copy(), "minecraft:fishing_time_reduction", 0.0f32).max(0.0f32) * 20.0f32)
         let luck = java_int(self.player_value(mut con, held.copy(), "minecraft:fishing_luck_bonus", 0.0f32)).max(0)
@@ -174209,12 +174427,17 @@ impl Network {
         let eyes = eyes_of(con.player)
         let hook = ThrownItem.hook_cast(id, seed, x, y + eyes, z, con.player.y_rot, con.player.x_rot, owner, luck, lure)
         self.thrower = some((owner, con.player.entity_id))
-        if self.plugins_listen(EVENT_PLAYER_FISH) { self.cast_asked = some(CastAsk { player: plugin_player(con), hand: hand }) }
+        if asks { self.cast_asked = some(CastAsk { player: plugin_player(con), hand: hand }) }
         let lent = self.spawns_by(con)
+        self.cast_refused = false
         self.add_thrown(d, hook)
         self.spawned_by(mut con, lent)
         self.thrower = none
         self.cast_asked = none
+        if asks and not self.cast_refused {
+            self.levels[d].play_sound_from_source(String("entity.fishing_bobber.throw"), x, y, z, NEUTRAL_SOURCE, 0.5f32, pitch)
+            self.send_level_events_with(d, mut con)
+        }
         // A cast plugins kept away leaves them free to cast again.
         if lent and not self.entity_present(d, id) {
             con.player.fishing = none
@@ -181533,12 +181756,13 @@ impl Network {
             self.player_is_back(mut con, client)
             return
         }
-        if self.world.settings.hardcore {
-            _ = self.mode_changed(mut con, GameType.Spectator, "hardcore")
-        }
         let client = plugin_player(con)
         self.player_changed_world(mut con, from, client)
         self.player_is_back(mut con, client)
+        // Last, as on Paper: whoever hears that they're back finds them in the mode they died in (CAL-2835).
+        if self.world.settings.hardcore {
+            _ = self.mode_changed(mut con, GameType.Spectator, "hardcore")
+        }
     }
 
     // Plugins' `player_respawned`, for who's in their level again (CAL-2835). The plugin that has them respawn in the
@@ -204181,8 +204405,8 @@ impl Network {
                     if let taken = self.take_conn(slot) {
                         var con = taken
                         had = match one {
-                            some(k) => con.player.effects.remove(facts, k, mut con.player.attributes, mut con.player.entity_data),
-                            none => con.player.effects.remove_all(facts, mut con.player.attributes, mut con.player.entity_data),
+                            some(k) => con.player.effects.remove(facts, k, mut con.player.attributes, mut con.player.entity_data, why: "plugin"),
+                            none => con.player.effects.remove_all(facts, mut con.player.attributes, mut con.player.entity_data, why: "plugin"),
                         }
                         self.tell_effects(mut con)
                         self.put_conn(slot, con)
