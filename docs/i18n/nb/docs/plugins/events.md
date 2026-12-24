@@ -199,7 +199,7 @@ Disse kjører i nettverkets virkeområde med en `NetCtx`, unntatt `"resource_pac
 | `"configuration_click"` | nei | `connection`, `player`, `id`, `payload`? |
 | `"cookie_answer"` | nei | `connection`, `player`, `key`, `value`? |
 
-I `"status_ping"` er `protocol` først den versjonen klienten sier at den bruker. Endrer du feltet, endres tallet i svaret. Det tallet avgjør om klienten viser serveren som kompatibel.
+I `"status_ping"` er `protocol` først den versjonen klienten sier at den bruker. Endrer du feltet, endres tallet i svaret. Det tallet avgjør om klienten viser serveren som kompatibel. Bare en plugin med `api_version` 1.27 eller nyere, eller en som er laget av en Java-plugin, kan avbryte hendelsen. Andre får `denied`.
 
 `"resource_pack_status"` melder hva klienten sier at den gjorde med en resource pack. `pack` er UUID-en til pakken, og `action` er statusen. Under konfigureringen har hendelsen `connection` og kjører i nettverkets virkeområde. Under spill har den `player` og kjører i spillerens region. En håndterer med `NetCtx` får bare det første tilfellet, og en med `RegionCtx` bare det andre. En med `u64` får begge og ser etter hvilket av feltene som finnes. Hendelsen endrer ikke hva serveren gjør med en påkrevd resource pack.
 

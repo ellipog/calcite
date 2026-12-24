@@ -199,7 +199,7 @@ Se ejecutan en el ámbito net, con un `NetCtx`, salvo `"resource_pack_status"` e
 | `"configuration_click"` | no | `connection`, `player`, `id`, `payload`? |
 | `"cookie_answer"` | no | `connection`, `player`, `key`, `value`? |
 
-En `"status_ping"`, `protocol` empieza siendo la versión que el cliente dijo que usa. Cambiarlo cambia el número de la respuesta, que decide si el cliente muestra el servidor como compatible.
+En `"status_ping"`, `protocol` empieza siendo la versión que el cliente dijo que usa. Cambiarlo cambia el número de la respuesta, que decide si el cliente muestra el servidor como compatible. Solo puede cancelarlo un plugin con `api_version` 1.27 o posterior, o uno hecho a partir de uno de Java. Los demás reciben `denied`.
 
 `"resource_pack_status"` informa de lo que un cliente dice que hizo con un paquete de recursos: `pack` es el UUID del paquete y `action` el estado. Mientras el jugador está en configuración, tiene `connection` y se ejecuta en el ámbito net. En el juego tiene `player` y se ejecuta en la región del jugador. Un manejador con `NetCtx` recibe solo el primer caso, y uno con `RegionCtx`, solo el segundo. Uno con `u64` recibe ambos y mira qué campo está presente. No cambia lo que hace el servidor con un paquete obligatorio.
 

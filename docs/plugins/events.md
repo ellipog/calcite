@@ -199,7 +199,7 @@ These run in the net scope, with a `NetCtx`, except `"resource_pack_status"` in 
 | `"configuration_click"` | no | `connection`, `player`, `id`, `payload`? |
 | `"cookie_answer"` | no | `connection`, `player`, `key`, `value`? |
 
-In `"status_ping"`, `protocol` starts as the version the client said it speaks. Changing it changes the number in the reply, which decides whether the client shows the server as compatible.
+In `"status_ping"`, `protocol` starts as the version the client said it speaks. Changing it changes the number in the reply, which decides whether the client shows the server as compatible. Only a plugin with `api_version` 1.27 or newer, or one made from a Java plugin, can cancel it. Others get `denied`.
 
 `"resource_pack_status"` reports what a client says it did with a resource pack: `pack` is the pack's UUID and `action` the status. While the player is configuring it has `connection` and runs in the net scope. In play it has `player` and runs in the player's region. A handler with `NetCtx` gets only the first, and one with `RegionCtx` only the second. One with `u64` gets both and looks at which field is there. It doesn't change what the server does about a required pack.
 
