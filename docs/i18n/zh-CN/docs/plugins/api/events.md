@@ -2010,3 +2010,117 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `from` | [`enum:GameMode`](types.md#gamemode) | 否 | 玩家当前的游戏模式。 |
 | `to` | [`enum:GameMode`](types.md#gamemode) | 否 | 玩家即将进入的游戏模式。 |
 | `cause` | `str` | 否 | 原因：`command`、客户端自带菜单为 `switcher`、服务器为所有人设置的模式为 `default`、极限模式中死亡为 `hardcore`，或 `plugin`。 |
+
+## player_jump
+
+玩家跳了起来，在同一次移动的 `player_move` 之前触发。取消后玩家会被送回原处，朝向也恢复原样。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 183 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `from` | `vec3` | 否 | 玩家之前的位置。 |
+| `to` | `vec3` | 否 | 玩家要前往的位置。 |
+| `from_yaw` | `f32` | 否 | 变化前的偏航角。 |
+| `from_pitch` | `f32` | 否 | 变化前的俯仰角。 |
+| `to_yaw` | `f32` | 否 | 变化后的偏航角。 |
+| `to_pitch` | `f32` | 否 | 变化后的俯仰角。 |
+
+## elytra_boost
+
+正在滑翔的玩家即将使用烟花火箭加速。取消后玩家保持原状，火箭仍留在手中。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 184 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `item` | `item` | 否 | 火箭所在的物品堆。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 拿着它的那只手。 |
+| `uuid` | `str` | 否 | 火箭作为实体将拥有的 UUID。它尚未出现在世界中。 |
+| `nbt` | `nbt` | 否 | 火箭将保存的内容。 |
+| `spends` | `bool` | 是 | 是否从物品堆中消耗这枚火箭。 |
+
+## egg_throw
+
+玩家扔出的蛋击中了某物，无论是否会孵化。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 185 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 扔出它的玩家。 |
+| `uuid` | `str` | 否 | 蛋作为实体的 UUID。 |
+| `nbt` | `nbt` | 否 | 蛋保存的内容。 |
+| `hatches` | `bool` | 是 | 是否会孵化出东西。 |
+| `count` | `i32` | 是 | 孵化出的数量，最多 127。 |
+
+## sign_open
+
+玩家即将编辑告示牌，其客户端即将打开编辑界面。取消后不会打开。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 186 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 告示牌。 |
+| `front` | `bool` | 否 | 书写的是否为正面。 |
+| `cause` | `str` | 否 | 原因：刚放置的告示牌为 `place`，点击已有的告示牌为 `use`。 |
+
+## deep_sleep
+
+玩家已睡得足够久，可计入跳过夜晚所需的人数。取消后，玩家需起床并重新上床才会计入。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 187 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+
+## flower_pot
+
+玩家即将把植物放入花盆或取出。取消后，花盆和玩家手中的物品保持不变。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 188 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 花盆。 |
+| `item` | `item` | 否 | 植物。 |
+| `places` | `bool` | 否 | 是否为放入，而不是取出。 |
+
+## move_failed
+
+服务器即将拒绝玩家的移动，并将其送回原处。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 189 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `from` | `vec3` | 否 | 玩家之前的位置。 |
+| `to` | `vec3` | 否 | 玩家要前往的位置。 |
+| `from_yaw` | `f32` | 否 | 变化前的偏航角。 |
+| `from_pitch` | `f32` | 否 | 变化前的俯仰角。 |
+| `to_yaw` | `f32` | 否 | 变化后的偏航角。 |
+| `to_pitch` | `f32` | 否 | 变化后的俯仰角。 |
+| `reason` | `str` | 否 | 原因：`too_quickly`、服务器得出的位置与客户端不同时为 `wrongly`，或 `into_block`。 |
+| `allowed` | `bool` | 是 | 设为 true 则仍然接受这次移动。 |
+| `logged` | `bool` | 是 | 服务器是否记录警告。`into_block` 没有警告。 |

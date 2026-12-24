@@ -2010,3 +2010,117 @@ En spelares spelläge är på väg att ändras. Avbryts händelsen stannar spela
 | `from` | [`enum:GameMode`](types.md#gamemode) | nej | Spelläget spelaren är i. |
 | `to` | [`enum:GameMode`](types.md#gamemode) | nej | Spelläget spelaren är på väg att få. |
 | `cause` | `str` | nej | Varför: `command`, `switcher` för klientens egen meny, `default` för ett spelläge som servern sätter alla i, `hardcore` för en död i hardcore, eller `plugin`. |
+
+## player_jump
+
+En spelare hoppade, före `player_move` för samma rörelse. Avbryts händelsen skickas spelaren tillbaka och tittar åt samma håll som förut.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 183 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `from` | `vec3` | nej | Var spelaren var. |
+| `to` | `vec3` | nej | Vart spelaren är på väg. |
+| `from_yaw` | `f32` | nej | Spelarens yaw före. |
+| `from_pitch` | `f32` | nej | Spelarens pitch före. |
+| `to_yaw` | `f32` | nej | Spelarens yaw efter. |
+| `to_pitch` | `f32` | nej | Spelarens pitch efter. |
+
+## elytra_boost
+
+En spelare som glidflyger är på väg att använda en fyrverkeriraket för att få mer fart. Avbryts händelsen fortsätter spelaren som förut med raketen kvar i handen.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 184 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `item` | `item` | nej | Stapeln som raketen kommer från. |
+| `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som håller den. |
+| `uuid` | `str` | nej | Det UUID som raketen får som entitet. Den finns inte i världen än. |
+| `nbt` | `nbt` | nej | Det som raketen kommer att spara. |
+| `spends` | `bool` | ja | Om raketen tas från stapeln. |
+
+## egg_throw
+
+Ett ägg som en spelare kastade träffade något, vare sig det kläcks eller inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 185 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Den som kastade det. |
+| `uuid` | `str` | nej | Det UUID som ägget har som entitet. |
+| `nbt` | `nbt` | nej | Det som ägget sparar. |
+| `hatches` | `bool` | ja | Om något kläcks. |
+| `count` | `i32` | ja | Hur många som kläcks, högst 127. |
+
+## sign_open
+
+En spelare är på väg att redigera en skylt, och klienten att öppna redigeraren för den. Avbryts händelsen öppnas den inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 186 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `pos` | `block_pos` | nej | Skylten. |
+| `front` | `bool` | nej | Om det är framsidan som det skrivs på. |
+| `cause` | `str` | nej | Varför: `place` för en skylt som spelaren just satte upp, eller `use` för en som klickades på. |
+
+## deep_sleep
+
+En spelare har sovit länge nog för att hjälpa natten att gå. Avbryts händelsen räknas inte spelaren förrän hen har gått upp och lagt sig igen.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 187 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+
+## flower_pot
+
+En spelare är på väg att sätta en växt i en blomkruka eller ta ut en. Avbryts händelsen förblir krukan och det som spelaren håller som de är.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 188 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `pos` | `block_pos` | nej | Krukan. |
+| `item` | `item` | nej | Växten. |
+| `places` | `bool` | nej | Om den sätts i, och inte tas ut. |
+
+## move_failed
+
+Servern är på väg att neka en spelares rörelse och skicka tillbaka spelaren.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 189 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `from` | `vec3` | nej | Var spelaren var. |
+| `to` | `vec3` | nej | Vart spelaren är på väg. |
+| `from_yaw` | `f32` | nej | Spelarens yaw före. |
+| `from_pitch` | `f32` | nej | Spelarens pitch före. |
+| `to_yaw` | `f32` | nej | Spelarens yaw efter. |
+| `to_pitch` | `f32` | nej | Spelarens pitch efter. |
+| `reason` | `str` | nej | Varför: `too_quickly`, `wrongly` när servern hamnar någon annanstans än klienten, eller `into_block`. |
+| `allowed` | `bool` | ja | Sätt den till true för att godta rörelsen ändå. |
+| `logged` | `bool` | ja | Om servern loggar sin varning. Den har ingen för `into_block`. |

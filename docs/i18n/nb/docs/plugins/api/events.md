@@ -2010,3 +2010,117 @@ Spillmodusen til en spiller er i ferd med å endre seg. Avbrytes hendelsen, blir
 | `from` | [`enum:GameMode`](types.md#gamemode) | nei | Spillmodusen spilleren er i. |
 | `to` | [`enum:GameMode`](types.md#gamemode) | nei | Spillmodusen spilleren er i ferd med å få. |
 | `cause` | `str` | nei | Hvorfor: `command`, `switcher` for klientens egen meny, `default` for en spillmodus serveren setter alle i, `hardcore` for en død i hardcore, eller `plugin`. |
+
+## player_jump
+
+En spiller hoppet, før `player_move` for den samme bevegelsen. Avbrytes hendelsen, sendes spilleren tilbake og ser samme vei som før.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 183 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `from` | `vec3` | nei | Hvor spilleren var. |
+| `to` | `vec3` | nei | Hvor spilleren skal. |
+| `from_yaw` | `f32` | nei | Vannrett synsvinkel før. |
+| `from_pitch` | `f32` | nei | Loddrett synsvinkel før. |
+| `to_yaw` | `f32` | nei | Vannrett synsvinkel etterpå. |
+| `to_pitch` | `f32` | nei | Loddrett synsvinkel etterpå. |
+
+## elytra_boost
+
+En spiller som svever, er i ferd med å bruke en fyrverkerirakett for å få mer fart. Avbrytes hendelsen, fortsetter spilleren som før med raketten i hånden.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 184 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `item` | `item` | nei | Stabelen raketten er fra. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som holder den. |
+| `uuid` | `str` | nei | UUID-en raketten får som entitet. Den er ikke i verdenen ennå. |
+| `nbt` | `nbt` | nei | Det raketten kommer til å lagre. |
+| `spends` | `bool` | ja | Om raketten tas fra stabelen. |
+
+## egg_throw
+
+Et egg en spiller kastet, traff noe, enten det klekkes eller ikke.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 185 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Den som kastet det. |
+| `uuid` | `str` | nei | UUID-en egget har som entitet. |
+| `nbt` | `nbt` | nei | Det egget lagrer. |
+| `hatches` | `bool` | ja | Om noe klekkes. |
+| `count` | `i32` | ja | Hvor mange som klekkes, høyst 127. |
+
+## sign_open
+
+En spiller er i ferd med å redigere et skilt, og klienten med å åpne redigeringen av det. Avbrytes hendelsen, åpnes den ikke.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 186 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `pos` | `block_pos` | nei | Skiltet. |
+| `front` | `bool` | nei | Om det er forsiden det skrives på. |
+| `cause` | `str` | nei | Hvorfor: `place` for et skilt spilleren nettopp satte ut, eller `use` for et som ble klikket på. |
+
+## deep_sleep
+
+En spiller har sovet lenge nok til å hjelpe natten med å gå. Avbrytes hendelsen, teller ikke spilleren med før de har stått opp og lagt seg igjen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 187 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+
+## flower_pot
+
+En spiller er i ferd med å sette en plante i en blomsterpotte eller ta en ut. Avbrytes hendelsen, blir potten og det spilleren holder, som de er.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 188 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `pos` | `block_pos` | nei | Potten. |
+| `item` | `item` | nei | Planten. |
+| `places` | `bool` | nei | Om den settes i, og ikke tas ut. |
+
+## move_failed
+
+Serveren er i ferd med å avvise en spillers bevegelse og sende spilleren tilbake.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 189 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `from` | `vec3` | nei | Hvor spilleren var. |
+| `to` | `vec3` | nei | Hvor spilleren skal. |
+| `from_yaw` | `f32` | nei | Vannrett synsvinkel før. |
+| `from_pitch` | `f32` | nei | Loddrett synsvinkel før. |
+| `to_yaw` | `f32` | nei | Vannrett synsvinkel etterpå. |
+| `to_pitch` | `f32` | nei | Loddrett synsvinkel etterpå. |
+| `reason` | `str` | nei | Hvorfor: `too_quickly`, `wrongly` når serveren ender et annet sted enn klienten, eller `into_block`. |
+| `allowed` | `bool` | ja | Sett den til true for å godta bevegelsen likevel. |
+| `logged` | `bool` | ja | Om serveren logger advarselen sin. Den har ingen for `into_block`. |

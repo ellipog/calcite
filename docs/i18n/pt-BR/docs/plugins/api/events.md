@@ -2010,3 +2010,117 @@ O modo de jogo de um jogador está prestes a mudar. Cancelar o deixa no modo em 
 | `from` | [`enum:GameMode`](types.md#gamemode) | não | O modo de jogo em que está. |
 | `to` | [`enum:GameMode`](types.md#gamemode) | não | O modo de jogo em que vai ficar. |
 | `cause` | `str` | não | O motivo: `command`, `switcher` para o menu do próprio cliente, `default` para um modo de jogo em que o servidor coloca todos, `hardcore` para uma morte no modo hardcore, ou `plugin`. |
+
+## player_jump
+
+Um jogador pulou, antes do `player_move` do mesmo movimento. Cancelar o manda de volta, olhando para onde olhava.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 183 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `from` | `vec3` | não | A posição anterior do jogador. |
+| `to` | `vec3` | não | A posição para a qual o jogador vai. |
+| `from_yaw` | `f32` | não | O ângulo horizontal antes da mudança. |
+| `from_pitch` | `f32` | não | O ângulo vertical antes da mudança. |
+| `to_yaw` | `f32` | não | O ângulo horizontal após a mudança. |
+| `to_pitch` | `f32` | não | O ângulo vertical após a mudança. |
+
+## elytra_boost
+
+Um jogador que está planando está prestes a usar um foguete para ir mais rápido. Cancelar o deixa como estava, com o foguete ainda na mão.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 184 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `item` | `item` | não | A pilha de onde vem o foguete. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão que a segura. |
+| `uuid` | `str` | não | O UUID que o foguete terá como entidade. Ele ainda não está no mundo. |
+| `nbt` | `nbt` | não | O que o foguete vai salvar. |
+| `spends` | `bool` | sim | Se o foguete é tirado da pilha. |
+
+## egg_throw
+
+Um ovo que um jogador jogou acertou alguma coisa, choque ou não.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 185 | 1.21 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | Quem o jogou. |
+| `uuid` | `str` | não | O UUID do ovo como entidade. |
+| `nbt` | `nbt` | não | O que o ovo salva. |
+| `hatches` | `bool` | sim | Se alguma coisa choca. |
+| `count` | `i32` | sim | Quantos chocam, no máximo 127. |
+
+## sign_open
+
+Um jogador está prestes a editar uma placa, e o cliente dele a abrir o editor. Cancelar o mantém fechado.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 186 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `pos` | `block_pos` | não | A placa. |
+| `front` | `bool` | não | Se é a frente que será escrita. |
+| `cause` | `str` | não | Por quê: `place` para uma placa que ele acabou de colocar, ou `use` para uma em que clicou. |
+
+## deep_sleep
+
+Um jogador dormiu o bastante para ajudar a noite a passar. Cancelar faz com que ele não conte até se levantar e se deitar de novo.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 187 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+
+## flower_pot
+
+Um jogador está prestes a colocar uma planta em um vaso ou a tirá-la. Cancelar deixa o vaso e o que ele segura como estão.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 188 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `pos` | `block_pos` | não | O vaso. |
+| `item` | `item` | não | A planta. |
+| `places` | `bool` | não | Se ela é colocada, e não tirada. |
+
+## move_failed
+
+O servidor está prestes a recusar o movimento de um jogador e mandá-lo de volta.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 189 | 1.21 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `from` | `vec3` | não | A posição anterior do jogador. |
+| `to` | `vec3` | não | A posição para a qual o jogador vai. |
+| `from_yaw` | `f32` | não | O ângulo horizontal antes da mudança. |
+| `from_pitch` | `f32` | não | O ângulo vertical antes da mudança. |
+| `to_yaw` | `f32` | não | O ângulo horizontal após a mudança. |
+| `to_pitch` | `f32` | não | O ângulo vertical após a mudança. |
+| `reason` | `str` | não | Por quê: `too_quickly`, `wrongly` quando o servidor chega a um lugar diferente do cliente, ou `into_block`. |
+| `allowed` | `bool` | sim | Defina como true para aceitar o movimento mesmo assim. |
+| `logged` | `bool` | sim | Se o servidor registra o aviso no log. Ele não tem nenhum para `into_block`. |

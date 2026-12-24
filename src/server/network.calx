@@ -86,7 +86,7 @@ import plugin.abi_v1.{EVENT_PLAYER_ACTION, EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAY
 import plugin.abi_v1.{EVENT_WEATHER_CHANGE}
 import plugin.abi_v1.{EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
 import plugin.abi_v1.{EVENT_VIRTUAL_INTERACT, VIRTUAL_INTERACT_ACTION_ATTACK, VIRTUAL_INTERACT_ACTION_INTERACT}
-import plugin.abi_v1.{EVENT_BOOK_EDIT, EVENT_FALLING_BLOCK_LAND, EVENT_LECTERN_TAKE, EVENT_PLAYER_GAME_MODE, EVENT_PLAYER_DIG_ABORT, EVENT_PLAYER_HIT_BLOCK, EVENT_PLAYER_RELEASE_ITEM, EVENT_PLAYER_STEP, EVENT_PLAYER_ITEM_WEAR, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING, EVENT_RESOURCE_PACK_STATUS, HAND_MAIN, RESOURCE_PACK_ACTION_ACCEPTED, RESOURCE_PACK_ACTION_DECLINED, RESOURCE_PACK_ACTION_DISCARDED, RESOURCE_PACK_ACTION_DOWNLOADED, RESOURCE_PACK_ACTION_FAILED_DOWNLOAD, RESOURCE_PACK_ACTION_FAILED_RELOAD, RESOURCE_PACK_ACTION_INVALID_URL, RESOURCE_PACK_ACTION_SUCCESSFULLY_LOADED}
+import plugin.abi_v1.{EVENT_BOOK_EDIT, EVENT_DEEP_SLEEP, EVENT_EGG_THROW, EVENT_ELYTRA_BOOST, EVENT_FALLING_BLOCK_LAND, EVENT_FLOWER_POT, EVENT_LECTERN_TAKE, EVENT_MOVE_FAILED, EVENT_PLAYER_GAME_MODE, EVENT_PLAYER_DIG_ABORT, EVENT_PLAYER_JUMP, EVENT_SIGN_OPEN, EVENT_PLAYER_HIT_BLOCK, EVENT_PLAYER_RELEASE_ITEM, EVENT_PLAYER_STEP, EVENT_PLAYER_ITEM_WEAR, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING, EVENT_RESOURCE_PACK_STATUS, HAND_MAIN, RESOURCE_PACK_ACTION_ACCEPTED, RESOURCE_PACK_ACTION_DECLINED, RESOURCE_PACK_ACTION_DISCARDED, RESOURCE_PACK_ACTION_DOWNLOADED, RESOURCE_PACK_ACTION_FAILED_DOWNLOAD, RESOURCE_PACK_ACTION_FAILED_RELOAD, RESOURCE_PACK_ACTION_INVALID_URL, RESOURCE_PACK_ACTION_SUCCESSFULLY_LOADED}
 import plugin.loader.{AheadAsk, EventOutcome}
 import plugin.escape.{escaped as escape_log_text}
 import plugin.packs.{Pack as PublishedPack}
@@ -399,7 +399,7 @@ import worldgen.interval.{Thrown}
 import worldgen.locate.{BiomeAsk, Nearest, Reach, Wanted as Sought}
 import worldgen.survive.{Env, can_survive, collision_empty_at, facing_of, scaffolding_distance, sturdy_at, suffocating_at}
 import worldgen.portal_shape.{find_any_shape}
-import world.block_use.{Handed, Used, User, douse_fire, douse_places, item_stack, proper_bell_hit, resolves_text, sign_editable, sign_lines_of, styled_line, use_item_on, use_without_item, water_bottle, water_potion}
+import world.block_use.{Handed, Used, User, douse_fire, douse_places, item_stack, pot_change, proper_bell_hit, resolves_text, sign_editable, sign_lines_of, styled_line, use_item_on, use_without_item, water_bottle, water_potion}
 import world.level_writer.{UPDATE_ALL, UPDATE_LIMIT, UPDATE_NEIGHBORS, UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS, UPDATE_SUPPRESS_DROPS}
 import world.pistons.{PistonPlan, base_push, honey_carries, check_if_extend, push_area, push_by, push_step, stuck_area}
 import world.placing.{PlaceFacts, Placement, bucket_stack, can_be_replaced, component_of, placement_state, stack_has_enchantments, stack_is_item, stack_item}
@@ -5498,6 +5498,10 @@ struct Player {
     // `SleepTimer`; and where they respawn, `respawnConfig`, as a bed sets it (D574).
     sleeping: (i32, i32, i32)? = none
     sleep_counter: i32 = 0
+    // Whether a plugin keeps them from counting as asleep for the night to pass, `deep_sleep`
+    // (CAL-2835), until they're up.
+    sleeps_lightly: bool = false
+    sleep_told: bool = false
     respawn: RespawnConfig? = none
     // What sits on their shoulders, a parrot as it's saved with its type, `shoulderEntityLeft`
     // and `shoulderEntityRight`, saved as `ShoulderEntityLeft` and `ShoulderEntityRight`; and the
@@ -65326,8 +65330,8 @@ impl Network {
 
     // `show_one`'s `Shown.Egged`, in a function of its own, so its locals aren't in a debug
     // build's frame of `show_one`, which every shown effect goes through (CAL-1375).
-    fn shown_egged(mut self, es: own LevelEntities, d: usize, id: i32, shown: (PearlHit, i32, f32, Tag)) -> LevelEntities {
-        let (landed, count, y_rot, item) = shown
+    fn shown_egged(mut self, es: own LevelEntities, d: usize, id: i32, shown: (PearlHit, i32, f32, Tag, Tag)) -> LevelEntities {
+        let (landed, count, y_rot, item, saved) = shown
         // An egg's hit (CAL-214): what it hit hurt by none, `onHitEntity`; then the
         // chickens it hatches; then its event 3, its particles, before it's gone.
         self.send_level_events(d)
@@ -65337,9 +65341,29 @@ impl Network {
         }
         // Its `PROJECTILE_LAND`, `super.onHit`, before it hatches anything (CAL-953).
         all = self.post_land(all, d, id, landed.land)
-        if count > 0 {
+        var hatches = count
+        if self.plugins_listen(EVENT_EGG_THROW) {
+            // Whoever threw it is told of it, whether it hatches or not (`egg_throw`, CAL-2835).
             self.put_entities(d, all)
-            self.hatch(d, landed.hit_at, y_rot, item, count)
+            if let slot = self.slot_of_uuid_anywhere(landed.owner ?? (0i64, 0i64)) {
+                let thrower = plugin_player(self.connections[slot]!.value!)
+                var fields = JavaHashMap<String, Tag>()
+                fields.insert(String("player"), Tag.Long(i64.wrap(thrower)))
+                fields.insert(String("uuid"), Tag.Str(Uuid.new(landed.uuid.0, landed.uuid.1).to_string()))
+                fields.insert(String("nbt"), saved.copy())
+                fields.insert(String("hatches"), Tag.Byte(if count > 0 { 1 } else { 0 }))
+                fields.insert(String("count"), Tag.Int(count))
+                let outcome = self.slot_event(slot, EVENT_EGG_THROW, fields)
+                if outcome.changed("hatches") or outcome.changed("count") {
+                    let some_do = (outcome.field("hatches") ?? Tag.Byte(0)) != Tag.Byte(0)
+                    hatches = if some_do { ((outcome.field("count") ?? Tag.Int(count)).number_int() ?? count).max(0).min(127) } else { 0 }
+                }
+            }
+            all = self.take_entities(d)
+        }
+        if hatches > 0 {
+            self.put_entities(d, all)
+            self.hatch(d, landed.hit_at, y_rot, item, hatches)
             all = self.take_entities(d)
         }
         if all.trackers.contains(id) {
@@ -105214,7 +105238,12 @@ impl Network {
         // ticks since go on, to 0 again at 110.
         if con.player.sleeping != none {
             con.player.sleep_counter = (con.player.sleep_counter + 1).min(100)
-            if self.bed_forbids_sleep(con) {
+            // `deep_sleep` once, as they've slept long enough (CAL-2835).
+            if con.player.sleep_counter == 100 and not con.player.sleep_told {
+                con.player.sleep_told = true
+                con.player.sleeps_lightly = self.plugins_listen(EVENT_DEEP_SLEEP) and self.client_player_event(mut con, EVENT_DEEP_SLEEP, JavaHashMap<String, Tag>()).cancelled
+            }
+            if con.player.sleeping != none and self.bed_forbids_sleep(con) {
                 self.stop_sleep_in_bed(mut con, false, true)
             }
         } else if con.player.sleep_counter > 0 {
@@ -108701,6 +108730,8 @@ impl Network {
         if not self.bed_let(mut con, (x, y, z), "enter", "ok") { return }
         if self.start_sleeping(mut con, f, x, y, z) {
             con.player.sleep_counter = 0
+            con.player.sleep_told = false
+            con.player.sleeps_lightly = false
             let straw = f.is_a(f.block(state), "StrawBedBlock")
             con.player.stats.award_custom(if straw { "sleep_in_straw_bed" } else { "sleep_in_bed" }, 1)
             if can_set_spawn {
@@ -109043,7 +109074,7 @@ impl Network {
         for slot in self.level_slots(d) {
             if let cx_cb_82509 = self.connections[slot] {
                 let c = cx_cb_82509.value else panic("empty conn")
-                if not c.player.removed and c.player.sleeping != none and c.player.sleep_counter >= 100 {
+                if not c.player.removed and c.player.sleeping != none and c.player.sleep_counter >= 100 and not c.player.sleeps_lightly {
                     deep += 1
                 }
             }
@@ -109753,6 +109784,23 @@ impl Network {
         // A custom block's `use` that its plugin handled is the block's own use, and its
         // template's doesn't run (CAL-2160, D2371).
         if self.block_use_callback(mut con, d, state, x, y, z, who) { return some(2) }
+        if self.plugins_listen(EVENT_FLOWER_POT) {
+            if let (places, plant) = pot_change(f, p, state, who) {
+                var fields = JavaHashMap<String, Tag>()
+                fields.insert(String("pos"), Tag.IntArray([x, y, z]))
+                fields.insert(String("item"), plant)
+                fields.insert(String("places"), Tag.Byte(if places { 1 } else { 0 }))
+                let outcome = self.client_player_event(mut con, EVENT_FLOWER_POT, fields)
+                if con.closing or con.gone or con.player.removed or con.player.dim != d { return none }
+                if outcome.cancelled or self.block_at(d, f, x, y, z) != some(state) {
+                    // The client has done it by then: the pot and what's in the hands are sent again.
+                    let now = self.block_at(d, f, x, y, z) ?? state
+                    self.send(mut con, ClientboundBlockUpdate { pos: BlockPos { x: x, y: y, z: z }, state: i32.wrap(now) }, State.Play)
+                    self.send_inventory(mut con)
+                    return none
+                }
+            }
+        }
         let items = self.items.take() else return some(0)
         var missing = List<String>()
         let lent_maps = self.maps_acquire(d)
@@ -109962,7 +110010,12 @@ impl Network {
                 Handed.Honeycomb(_, _, _) => {},
                 Handed.Carved(_, _, _, _) => {},
                 Handed.Berries(_, _, _) => {},
-                Handed.SignEdit(sx, sy, sz, front) => self.open_sign_editor(mut con, sx, sy, sz, front),
+                Handed.SignEdit(sx, sy, sz, front) => {
+                    // With the items back, for a plugin's handler.
+                    self.items = some(items.copy())
+                    self.open_sign_editor(mut con, sx, sy, sz, front, "use")
+                    _ = self.items.take()
+                },
                 Handed.ClickDisabled => self.send(mut con, ClientboundSystemChat { content: Component.translatable("sign.click_actions_disabled", []).colored("red"), overlay: true }, State.Play),
                 Handed.SignClicks(at, events) => {
                     // Run as they come, with the items back for the commands (CAL-503).
@@ -115255,8 +115308,17 @@ impl Network {
     // `SignBlock.openTextEdit` of the sign at x, y, z for the player (CAL-443): they're the one
     // who may edit it, `setAllowedPlayerEditor`, and they're sent the block there and its editor
     // for the side, `ServerPlayer.openTextEdit`.
-    fn open_sign_editor(mut self, con: mut Connection, x: i32, y: i32, z: i32, front: bool) {
+    // Plugins hear of it first, and why, `cause` (`sign_open`, CAL-2835).
+    fn open_sign_editor(mut self, con: mut Connection, x: i32, y: i32, z: i32, front: bool, cause: str) {
         let d = con.player.dim
+        if self.plugins_listen(EVENT_SIGN_OPEN) {
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("pos"), Tag.IntArray([x, y, z]))
+            fields.insert(String("front"), Tag.Byte(if front { 1 } else { 0 }))
+            fields.insert(String("cause"), Tag.Str(String(cause)))
+            let outcome = self.client_player_event(mut con, EVENT_SIGN_OPEN, fields)
+            if outcome.cancelled or con.closing or con.gone or con.player.removed or con.player.dim != d { return }
+        }
         let uuid = match con.profile {
             some(prof) => (prof.id.most, prof.id.least),
             none => return,
@@ -115282,7 +115344,7 @@ impl Network {
         let front = if m.contains("front_text") { m["front_text"].copy() } else { Tag.Compound(JavaHashMap<String, Tag>()) }
         let Tag.Compound(side) = front else return
         if sign_editable(side, con.information.text_filtering_enabled) {
-            self.open_sign_editor(mut con, x, y, z, true)
+            self.open_sign_editor(mut con, x, y, z, true, "place")
         }
     }
 
@@ -151625,23 +151687,17 @@ impl Network {
     // gives the yaw and pitch it ends at (D2336), then, unless that's cancelled, a walk's
     // `player_move_block`, where `crossed`. The event that cancelled it, if one did, as one does
     // whose handler that could cancel it didn't run, its budget for clients spent (CAL-2019).
-    fn cancel_walk(mut self, con: mut Connection, before: own Connection, to: (f64, f64, f64), turn: (f32, f32)?, crossed: bool) -> u32? {
+    // A jump's `player_jump` comes before both, where `leap` gives how it ends turned (CAL-2835).
+    fn cancel_walk(mut self, con: mut Connection, before: own Connection, to: (f64, f64, f64), turn: (f32, f32)?, crossed: bool, leap: (f32, f32)?) -> u32? {
         let slot = before.conn.slot()
         if self.connections[slot] != none { return none }
         let raw = plugin_player(before)
         let (tx, ty, tz) = to
+        let start = (before.player.x, before.player.y, before.player.z)
+        var leapt: List<u8>? = none
+        if let facing = leap { leapt = some(frame_event(move_fields(before, start, to, facing))!) }
         var moved: List<u8>? = none
-        if let (to_yaw, to_pitch) = turn {
-            var fields = JavaHashMap<String, Tag>()
-            fields.insert(String("player"), Tag.Long(i64.wrap(raw)))
-            fields.insert(String("from"), Tag.List([Tag.Double(before.player.x), Tag.Double(before.player.y), Tag.Double(before.player.z)]))
-            fields.insert(String("to"), Tag.List([Tag.Double(tx), Tag.Double(ty), Tag.Double(tz)]))
-            fields.insert(String("from_yaw"), Tag.Float(before.player.y_rot))
-            fields.insert(String("from_pitch"), Tag.Float(before.player.x_rot))
-            fields.insert(String("to_yaw"), Tag.Float(to_yaw))
-            fields.insert(String("to_pitch"), Tag.Float(to_pitch))
-            moved = some(frame_event(fields)!)
-        }
+        if let facing = turn { moved = some(frame_event(move_fields(before, start, to, facing))!) }
         var walked: List<u8>? = none
         if crossed {
             var fields = JavaHashMap<String, Tag>()
@@ -151678,8 +151734,11 @@ impl Network {
                 d.host.bindings.region_world = player.info.world
                 d.host.bindings.region_player = raw
                 d.host.client = raw
+                if let input = leapt {
+                    if d.host.dispatch_event(EVENT_PLAYER_JUMP, SCOPE_REGION, input) { by = some(EVENT_PLAYER_JUMP) }
+                }
                 if let input = moved {
-                    if d.host.dispatch_event(EVENT_PLAYER_MOVE, SCOPE_REGION, input) { by = some(EVENT_PLAYER_MOVE) }
+                    if by == none and d.host.dispatch_event(EVENT_PLAYER_MOVE, SCOPE_REGION, input) { by = some(EVENT_PLAYER_MOVE) }
                 }
                 if let input = walked {
                     if by == none and d.host.dispatch_event(EVENT_PLAYER_MOVE_BLOCK, SCOPE_REGION, input) { by = some(EVENT_PLAYER_MOVE_BLOCK) }
@@ -151703,6 +151762,29 @@ impl Network {
         // The directory may have allocated the first entity handle of this life.
         con.player.plugin_entity = self.take_conn(slot)!.player.plugin_entity
         return by
+    }
+
+    // Whether plugins have the server take a move of the player's from `from` to `to` it's about to
+    // refuse for `reason` (`move_failed`), and whether it still logs its warning, `logged`; none where
+    // one of them sent the player elsewhere meanwhile (CAL-2835). They see them where they were.
+    fn move_refused(mut self, con: mut Connection, from: (f64, f64, f64), to: (f64, f64, f64), facing: (f32, f32), reason: str, logged: bool) -> (bool, bool)? {
+        if not self.plugins_listen(EVENT_MOVE_FAILED) { return some((false, logged)) }
+        let now = (con.player.x, con.player.y, con.player.z)
+        let d = con.player.dim
+        let teleport = con.player.teleport_id
+        con.player.x = from.0
+        con.player.y = from.1
+        con.player.z = from.2
+        var fields = move_fields(con, from, to, facing)
+        fields.insert(String("reason"), Tag.Str(String(reason)))
+        fields.insert(String("allowed"), Tag.Byte(0))
+        fields.insert(String("logged"), Tag.Byte(if logged { 1 } else { 0 }))
+        let outcome = self.client_player_event(mut con, EVENT_MOVE_FAILED, fields)
+        if con.closing or con.gone or con.player.removed or con.player.dim != d or con.player.teleport_id != teleport { return none }
+        con.player.x = now.0
+        con.player.y = now.1
+        con.player.z = now.2
+        return some(((outcome.field("allowed") ?? Tag.Byte(0)) != Tag.Byte(0), logged and (outcome.field("logged") ?? Tag.Byte(1)) != Tag.Byte(0)))
     }
 
     // Apply listener writes to the final player, so a plugin teleport isn't overwritten
@@ -151781,11 +151863,14 @@ impl Network {
         let checks = self.world.movement_check and (not glides or self.world.game_rules.flag("elytra_movement_check"))
         let limit = if glides { 300.0 } else { 100.0 }
         if runs and checks and not con.player.changing_dimension and xd * xd + yd * yd + zd * zd - expected > limit * f64(packets) * fly_margin(con.player.abilities) {
-            let name = con.name.copy() ?? String()
-            self.logs.push(Entry.warn("{name} moved too quickly! {xd},{yd},{zd}"))
-            let (pyr, pxr) = (con.player.y_rot, con.player.x_rot)
-            self.teleport(mut con, sx, sy, sz, pyr, pxr)
-            return true
+            let (allowed, warns) = self.move_refused(mut con, (sx, sy, sz), (tx, ty, tz), (y_rot, x_rot), "too_quickly", true) else return true
+            if not allowed {
+                let name = con.name.copy() ?? String()
+                if warns { self.logs.push(Entry.warn("{name} moved too quickly! {xd},{yd},{zd}")) }
+                let (pyr, pxr) = (con.player.y_rot, con.player.x_rot)
+                self.teleport(mut con, sx, sy, sz, pyr, pxr)
+                return true
+            }
         }
         let old = scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, sx, sy, sz)
         let (lx, ly, lz) = con.player.last_good ?? (sx, sy, sz)
@@ -151801,18 +151886,29 @@ impl Network {
             let to_pitch = clamp_f32(wrap_degrees(x_rot), -90.0, 90.0) % 360.0
             if (sx, sy, sz) != (tx, ty, tz) or to_yaw != con.player.y_rot or to_pitch != con.player.x_rot { turn = some((to_yaw, to_pitch)) }
         }
-        let watching = crossed or turn != none
+        // `player_jump` (CAL-2835): only a move up off the ground can be one.
+        let may_leap = packet and walk and dy > 0.0 and not ground and con.player.on_ground and self.plugins_listen(EVENT_PLAYER_JUMP)
+        let watching = crossed or turn != none or may_leap
         var before: Box<Connection>? = if watching { some(Box(con.copy())) } else { none }
         let jumped = self.client_move(mut con, tx - lx, dy, tz - lz, ground)
         let (wx, wz) = (tx - con.player.x, tz - con.player.z)
         let mode = con.player.mode
         let spectator = mode == GameType.Spectator
-        let wrong = not con.player.changing_dimension and wx * wx + wz * wz > 0.0625 and mode != GameType.Creative and not spectator and con.player.impulse_grace == 0
+        var wrong = not con.player.changing_dimension and wx * wx + wz * wz > 0.0625 and mode != GameType.Creative and not spectator and con.player.impulse_grace == 0
         if wrong {
-            let name = con.name.copy() ?? String()
-            self.logs.push(Entry.warn("{name} moved wrongly!"))
+            let (allowed, warns) = self.move_refused(mut con, (sx, sy, sz), (tx, ty, tz), (y_rot, x_rot), "wrongly", true) else return true
+            if allowed {
+                wrong = false
+            } else if warns {
+                let name = con.name.copy() ?? String()
+                self.logs.push(Entry.warn("{name} moved wrongly!"))
+            }
         }
-        let blocked_new = not con.player.no_physics and ((wrong and self.box_free(con, old)) or self.meets_new(con, old, tx, ty, tz))
+        var blocked_new = not con.player.no_physics and ((wrong and self.box_free(con, old)) or self.meets_new(con, old, tx, ty, tz))
+        if blocked_new and not wrong {
+            let (allowed, _) = self.move_refused(mut con, (sx, sy, sz), (tx, ty, tz), (y_rot, x_rot), "into_block", false) else return true
+            if allowed { blocked_new = false }
+        }
         if blocked_new {
             self.reject_move(mut con, (sx, sy, sz), y_rot, x_rot, ground)
             return true
@@ -151830,8 +151926,9 @@ impl Network {
             let b = before.take()!
             let was = b.value.copy()
             let faced = (was.player.y_rot, was.player.x_rot)
-            if let by = self.cancel_walk(mut con, was, (tx, ty, tz), turn, crossed) {
-                let (ry, rx) = if by == EVENT_PLAYER_MOVE { faced } else { (y_rot, x_rot) }
+            let leap = if may_leap and jumped { some((y_rot, x_rot)) } else { none }
+            if let by = self.cancel_walk(mut con, was, (tx, ty, tz), turn, crossed, leap) {
+                let (ry, rx) = if by == EVENT_PLAYER_MOVE or by == EVENT_PLAYER_JUMP { faced } else { (y_rot, x_rot) }
                 self.reject_move(mut con, (sx, sy, sz), ry, rx, ground)
                 self.finish_walk(mut con)
                 return true
@@ -160480,6 +160577,27 @@ impl Network {
         let d = con.player.dim
         let profile = con.profile.copy() else return
         let owner = (profile.id.most, profile.id.least)
+        // Plugins hear of it with the rocket as it'll be (`elytra_boost`, CAL-2835), so that one is made
+        // first where they listen.
+        var ready: ThrownItem? = none
+        var spends = true
+        if self.plugins_listen(EVENT_ELYTRA_BOOST) {
+            let made = self.stuck_rocket(con, owner, held)
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("item"), held.copy())
+            fields.insert(String("hand"), Tag.Int(hand))
+            fields.insert(String("uuid"), Tag.Str(Uuid.new(made.body.uuid.0, made.body.uuid.1).to_string()))
+            fields.insert(String("nbt"), made.saved())
+            fields.insert(String("spends"), Tag.Byte(1))
+            ready = some(made)
+            let outcome = self.client_player_event(mut con, EVENT_ELYTRA_BOOST, fields)
+            if con.closing or con.gone or con.player.removed or con.player.dim != d { return }
+            if outcome.cancelled or held_in(con, hand) != some(held.copy()) {
+                self.send_inventory(mut con)
+                return
+            }
+            spends = (outcome.field("spends") ?? Tag.Byte(1)) != Tag.Byte(0)
+        }
         let pose = con.player.entity_data.number(POSE_ID)
         let mine = scaled_pose_box(pose, con.player.scale, con.player.x, con.player.y, con.player.z)
         var es = self.take_entities(d)
@@ -160505,10 +160623,8 @@ impl Network {
             self.levels[d].play_from_entity(String("item.lead.break"), con.player.entity_id, con.player.x, con.player.y, con.player.z, NEUTRAL_SOURCE, 1.0f32, 1.0f32, -1)
             self.send_level_events_with(d, mut con)
         }
-        let (flight, explosions) = self.rocket_facts(held.copy())
-        let id = self.take_entity_id()
-        let seed = self.entity_seed(id)
-        let rocket = ThrownItem.rocket_stuck(id, seed, con.player.x, con.player.y, con.player.z, some(owner), held.copy(), flight, explosions, con.player.entity_id)
+        let rocket = ready.take() ?? self.stuck_rocket(con, owner, held)
+        let id = rocket.body.id
         self.thrower = some((owner, con.player.entity_id))
         let lent = self.spawns_by(con)
         self.add_thrown(d, rocket)
@@ -160519,7 +160635,7 @@ impl Network {
         }
         _ = self.projectile_spawned_by(mut con, d, id, held.copy(), none, some(hand))
         con.player.stats.award(String("minecraft:used"), stack_item(some(held.copy())), 1)
-        self.use_one_instantly(mut con, hand, held)
+        if spends { self.use_one_instantly(mut con, hand, held) } else { self.after_use(mut con, hand, held) }
         self.use_swung = true
     }
 
@@ -160939,6 +161055,14 @@ impl Network {
         con.player.stats.award(String("minecraft:used"), stack_item(some(held.copy())), 1)
         self.use_one_instantly(mut con, hand, held)
         self.use_swung = true
+    }
+
+    // The rocket of the stack `held` that boosts the player, where they are, not in the world yet.
+    fn stuck_rocket(mut self, con: Connection, owner: (i64, i64), held: Tag) -> ThrownItem {
+        let (flight, explosions) = self.rocket_facts(held.copy())
+        let id = self.take_entity_id()
+        let seed = self.entity_seed(id)
+        return ThrownItem.rocket_stuck(id, seed, con.player.x, con.player.y, con.player.z, some(owner), held.copy(), flight, explosions, con.player.entity_id)
     }
 
     // The `count` chickens an egg of the stack `item` hatches where it hit, `at`, turned as it
@@ -174990,6 +175114,20 @@ fn plugin_slot_of(n: usize) -> i32 {
     if n >= 9 and n < 36 { return i32.wrap(n) }
     if n >= 5 and n <= 8 { return 44 - i32.wrap(n) }
     return if n == 45 { 40 } else { -1 }
+}
+
+// What `player_move`, `player_jump` and `move_failed` say of a move of the player's from `from` to `to`,
+// which leaves them turned as `facing` says.
+fn move_fields(con: Connection, from: (f64, f64, f64), to: (f64, f64, f64), facing: (f32, f32)) -> JavaHashMap<String, Tag> {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
+    fields.insert(String("from"), Tag.List([Tag.Double(from.0), Tag.Double(from.1), Tag.Double(from.2)]))
+    fields.insert(String("to"), Tag.List([Tag.Double(to.0), Tag.Double(to.1), Tag.Double(to.2)]))
+    fields.insert(String("from_yaw"), Tag.Float(con.player.y_rot))
+    fields.insert(String("from_pitch"), Tag.Float(con.player.x_rot))
+    fields.insert(String("to_yaw"), Tag.Float(wrap_degrees(facing.0) % 360.0))
+    fields.insert(String("to_pitch"), Tag.Float(clamp_f32(wrap_degrees(facing.1), -90.0, 90.0) % 360.0))
+    return fields
 }
 
 // What the commands of `all` are called.

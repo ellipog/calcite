@@ -2010,3 +2010,117 @@ A player's game mode is about to change. Cancelling leaves them in the one they'
 | `from` | [`enum:GameMode`](types.md#gamemode) | no | The game mode they're in. |
 | `to` | [`enum:GameMode`](types.md#gamemode) | no | The one they're about to be in. |
 | `cause` | `str` | no | Why: `command`, `switcher` for the client's own menu for it, `default` for a game mode the server puts everyone in, `hardcore` for a death in hardcore, or `plugin`. |
+
+## player_jump
+
+A player jumped, before `player_move` for the same move. Cancelling sends them back, facing the way they did.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 183 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `from` | `vec3` | no | Where they were. |
+| `to` | `vec3` | no | Where they're going. |
+| `from_yaw` | `f32` | no | Their yaw before. |
+| `from_pitch` | `f32` | no | Their pitch before. |
+| `to_yaw` | `f32` | no | Their yaw after. |
+| `to_pitch` | `f32` | no | Their pitch after. |
+
+## elytra_boost
+
+A gliding player is about to use a firework rocket to go faster. Cancelling leaves them as they are, with the rocket still in their hand.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 184 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `item` | `item` | no | The stack the rocket is from. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand that holds it. |
+| `uuid` | `str` | no | The UUID the rocket will have as an entity. It isn't in the world yet. |
+| `nbt` | `nbt` | no | What the rocket will save. |
+| `spends` | `bool` | yes | Whether the rocket is taken from the stack. |
+
+## egg_throw
+
+An egg a player threw hit something, whether it hatches or not.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 185 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | Whoever threw it. |
+| `uuid` | `str` | no | The egg's UUID as an entity. |
+| `nbt` | `nbt` | no | What the egg saves. |
+| `hatches` | `bool` | yes | Whether something hatches. |
+| `count` | `i32` | yes | How many hatch, 127 at most. |
+
+## sign_open
+
+A player is about to edit a sign, and their client to open its editor. Cancelling keeps it shut.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 186 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `pos` | `block_pos` | no | The sign. |
+| `front` | `bool` | no | Whether it's the front they'll write on. |
+| `cause` | `str` | no | Why: `place` for a sign they just placed, or `use` for one they clicked. |
+
+## deep_sleep
+
+A player has slept long enough to help the night pass. Cancelling means they don't, until they get up and go to bed again.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 187 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+
+## flower_pot
+
+A player is about to put a plant in a flower pot or take one out. Cancelling leaves the pot and what they hold as they are.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 188 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `pos` | `block_pos` | no | The pot. |
+| `item` | `item` | no | The plant. |
+| `places` | `bool` | no | Whether it goes in, and not out. |
+
+## move_failed
+
+The server is about to refuse a player's move and send them back.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 189 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `from` | `vec3` | no | Where they were. |
+| `to` | `vec3` | no | Where they're going. |
+| `from_yaw` | `f32` | no | Their yaw before. |
+| `from_pitch` | `f32` | no | Their pitch before. |
+| `to_yaw` | `f32` | no | Their yaw after. |
+| `to_pitch` | `f32` | no | Their pitch after. |
+| `reason` | `str` | no | Why: `too_quickly`, `wrongly` where the server ends up somewhere else than the client, or `into_block`. |
+| `allowed` | `bool` | yes | Set true to take the move after all. |
+| `logged` | `bool` | yes | Whether the server logs its warning. It has none for `into_block`. |
