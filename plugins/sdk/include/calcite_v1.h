@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 21u
 #define CALCITE_V1_ABI_VERSION 0x10015u
-#define CALCITE_V1_FN_COUNT 423u
+#define CALCITE_V1_FN_COUNT 462u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -240,6 +240,7 @@ extern "C" {
 #define CALCITE_V1_PRIORITY_OBSERVE 3u
 #define CALCITE_V1_COMMAND_ANSWER_DONE 0u
 #define CALCITE_V1_COMMAND_ANSWER_UNKNOWN 1313820229u
+#define CALCITE_V1_COMMAND_ANSWER_THREW 1414025815u
 #define CALCITE_V1_PERMISSION_DEFAULT_EVERYONE 0u
 #define CALCITE_V1_PERMISSION_DEFAULT_OP_LEVEL_1 1u
 #define CALCITE_V1_PERMISSION_DEFAULT_OP_LEVEL_2 2u
@@ -1810,6 +1811,9 @@ typedef struct CalciteHostV1 {
     int32_t (*item_to_packet)(void* host, uint64_t ctx, const uint8_t* item_ptr, size_t item_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*item_from_packet)(void* host, uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*menu_leave)(void* host, uint64_t ctx, uint64_t player);
+    void* reserved_423[37];
+    int32_t (*command_turn)(void* host, uint64_t ctx, int64_t number, uint32_t* out);
+    int32_t (*command_known)(void* host, uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint32_t* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3350,12 +3354,15 @@ CALCITE_V1_IMPORT("player_advancement_read") int32_t calcite_v1_player_advanceme
 CALCITE_V1_IMPORT("player_advancement_change") int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
 /* Runs a command as the console, an entity or a command block before it returns, after everything
  * the call has done so far, so the next call reads what came of it. It stays done if the call then
- * fails. `command_preprocess` isn't fired. If it can't run yet, it's queued as
- * `command_run_console` queues it, and `later` says why: `heard`, a plugin listens to something
- * the command can set off, and the server calls no plugin while another's call is under way;
- * `packets`, a plugin intercepts what clients are sent; `busy`, the server is in the middle of
- * something; `plugin`, it's another plugin's command; or `native`, the caller is a native plugin.
- * (ID 322)
+ * fails. `command_preprocess` isn't fired. While a command runs, as within a plugin's own or an
+ * event it set off, this one goes into that one's queue, as in the game: it runs once the call and
+ * what was given before it are over, `later` is `command`, and `known` says whether it's a command
+ * they have. With `hears` it doesn't wait for that. If it can't run yet for another reason, it's
+ * queued as `command_run_console` queues it, and `later` says why: `heard`, a plugin listens to
+ * something the command can set off, and the server calls no plugin while another's call is under
+ * way; `packets`, a plugin intercepts what clients are sent; `busy`, the server is in the middle
+ * of something; `plugin`, it's another plugin's command; or `native`, the caller is a native
+ * plugin. (ID 322)
  */
 CALCITE_V1_IMPORT("command_run_now") int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
 /* Runs a command as a player, with what they may do, before it returns, as `command_run_now` does
@@ -3666,6 +3673,16 @@ CALCITE_V1_IMPORT("item_from_packet") int32_t calcite_v1_item_from_packet(uint64
  * is, or until `menu_close`. (ID 422)
  */
 CALCITE_V1_IMPORT("menu_leave") int32_t calcite_v1_menu_leave(uint64_t ctx, uint64_t player);
+/* While a command runs, has its queue call the plugin back once it comes to that, after what was
+ * given before: a call for a command whose input has `turn`, the number, and an empty `command`.
+ * So a plugin that runs a command of its own keeps to the game's order. False if no command runs,
+ * and nothing's done then. (ID 460)
+ */
+CALCITE_V1_IMPORT("command_turn") int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out);
+/* Whether there's a command by the first word of a line for whoever would run it. Nothing's run
+ * and nobody's told. (ID 461)
+ */
+CALCITE_V1_IMPORT("command_known") int32_t calcite_v1_command_known(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint32_t* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

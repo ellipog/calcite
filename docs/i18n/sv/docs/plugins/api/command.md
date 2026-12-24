@@ -135,7 +135,7 @@ Resultat: `bytes`. En NBT-lista med strängar, utan `/`.
 
 ## command_run_now
 
-Kör ett kommando som konsolen, en entitet eller ett kommandoblock innan funktionen returnerar, efter allt anropet har gjort hittills, så att nästa anrop läser vad som kom av det. Det står kvar även om anropet misslyckas efteråt. `command_preprocess` utlöses inte. Kan det inte köras än läggs det i kö som `command_run_console` gör, och `later` säger varför: `heard`, en plugin lyssnar på något som kommandot kan utlösa, och servern anropar ingen plugin medan en annans anrop pågår; `packets`, en plugin fångar upp det klienterna skickas; `busy`, servern är mitt i något; `plugin`, kommandot är en annan plugins; eller `native`, den som anropar är en native plugin.
+Kör ett kommando som konsolen, en entitet eller ett kommandoblock innan funktionen returnerar, efter allt anropet har gjort hittills, så att nästa anrop läser vad som kom av det. Det står kvar även om anropet misslyckas efteråt. `command_preprocess` utlöses inte. Medan ett kommando körs, som i ett av pluginens egna eller i en händelse som det utlöste, går detta in i dess kö, som i spelet: det körs när anropet och det som gavs före det är över, `later` är `command`, och `known` säger om det är ett kommando de har. Med `hears` väntar det inte på det. Annars: Kan det inte köras än läggs det i kö som `command_run_console` gör, och `later` säger varför: `heard`, en plugin lyssnar på något som kommandot kan utlösa, och servern anropar ingen plugin medan en annans anrop pågår; `packets`, en plugin fångar upp det klienterna skickas; `busy`, servern är mitt i något; `plugin`, kommandot är en annan plugins; eller `native`, den som anropar är en native plugin.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -150,7 +150,7 @@ int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t
 | `from` | `bytes` | Vem som kör det, en NBT-compound. Tom är konsolen. `entity`, ett handtag, är en entitet, och en gruvvagn med kommandoblock kör det som en sådan. `block`, en position, och `world`, ett handtag, är ett kommandoblock. `at`, tre doubler, `yaw`, `pitch`, `world` och `level`, 0 till 4, ändrar var konsolen eller en entitet kör det och vad den får göra. Med `hears` 1 kommer det kommandot säger tillbaka i `said`, och ingen annan får det. |
 | `line` | `str` | Kommandot, utan `/`. |
 
-Resultat: `bytes`. En NBT-compound. `later` om det ligger i kö. Annars `known`, om det är ett kommando de har, `success` och `result`, vad som kom av det, och med `hears` även `said`, en lista med textkomponenter.
+Resultat: `bytes`. En NBT-compound. `later` om det ligger i kö, och med den `known` om den är `command`. Annars `known`, om det är ett kommando de har, `success` och `result`, vad som kom av det, och med `hears` även `said`, en lista med textkomponenter.
 
 ## player_run_command_now
 
@@ -170,3 +170,40 @@ int32_t calcite_v1_player_run_command_now(uint64_t ctx, uint64_t player, const u
 | `line` | `str` | Kommandot, utan `/`. |
 
 Resultat: `bytes`. Som för `command_run_now`, utan `said`.
+
+## command_turn
+
+Medan ett kommando körs, låter dess kö anropa pluginen tillbaka när den kommer dit, efter det som gavs före: ett anrop för ett kommando vars input har `turn`, talet, och en tom `command`. Så håller en plugin som kör ett eget kommando spelets ordning. Falskt om inget kommando körs, och då händer inget.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 460 | 1.21 | server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `number` | `i64` | Det anropet får, som pluginen känner igen det på. |
+
+Resultat: `bool`. Om ett kommando körs och har det nu.
+
+## command_known
+
+Om det finns ett kommando med en rads första ord för den som skulle köra det. Inget körs och ingen får veta något.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 461 | 1.21 | server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_command_known(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `from` | `bytes` | Vem som skulle köra det, som för `command_run_now`, eller `player`, ett handtag, för en spelare. |
+| `line` | `str` | Kommandot, utan `/`. |
+
+Resultat: `bool`. Om de har det.

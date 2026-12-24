@@ -135,7 +135,7 @@ Resultado: `bytes`. Uma lista NBT de strings, sem `/`.
 
 ## command_run_now
 
-Executa um comando como o console, uma entidade ou um bloco de comando antes de retornar, depois de tudo o que a chamada fez até então, para que a próxima chamada leia o que resultou. Continua feito mesmo que a chamada falhe depois. `command_preprocess` não é disparado. Se ainda não puder ser executado, fica na fila como com `command_run_console`, e `later` diz por quê: `heard`, um plugin escuta algo que o comando pode provocar, e o servidor não chama nenhum plugin enquanto a chamada de outro está em andamento; `packets`, um plugin intercepta o que é enviado aos clientes; `busy`, o servidor está no meio de algo; `plugin`, é o comando de outro plugin; ou `native`, quem chama é um plugin nativo.
+Executa um comando como o console, uma entidade ou um bloco de comando antes de retornar, depois de tudo o que a chamada fez até então, para que a próxima chamada leia o que resultou. Continua feito mesmo que a chamada falhe depois. `command_preprocess` não é disparado. Enquanto um comando roda, como dentro de um do próprio plugin ou de um evento que ele provocou, este entra na fila dele, como no jogo: é executado quando a chamada e o que foi dado antes terminam, `later` é `command`, e `known` diz se é um comando que ele tem. Com `hears`, não espera por isso. Nos demais casos: Se ainda não puder ser executado, fica na fila como com `command_run_console`, e `later` diz por quê: `heard`, um plugin escuta algo que o comando pode provocar, e o servidor não chama nenhum plugin enquanto a chamada de outro está em andamento; `packets`, um plugin intercepta o que é enviado aos clientes; `busy`, o servidor está no meio de algo; `plugin`, é o comando de outro plugin; ou `native`, quem chama é um plugin nativo.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -150,7 +150,7 @@ int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t
 | `from` | `bytes` | Quem o executa, um compound NBT. Vazio é o console. `entity`, um identificador, é uma entidade, e um carrinho com bloco de comando o executa como tal. `block`, uma posição, e `world`, um identificador, são um bloco de comando. `at`, três doubles, `yaw`, `pitch`, `world` e `level`, de 0 a 4, mudam onde o console ou uma entidade o executa e o que pode fazer. Com `hears` 1, o que ele diz volta em `said` e ninguém mais recebe. |
 | `line` | `str` | O comando, sem a `/`. |
 
-Resultado: `bytes`. Um compound NBT. `later` se ficou na fila. Senão, `known`, se é um comando que ele tem, `success` e `result`, o que resultou, e com `hears` também `said`, uma lista de componentes de texto.
+Resultado: `bytes`. Um compound NBT. `later` se ficou na fila, e com ele `known` se for `command`. Senão, `known`, se é um comando que ele tem, `success` e `result`, o que resultou, e com `hears` também `said`, uma lista de componentes de texto.
 
 ## player_run_command_now
 
@@ -170,3 +170,40 @@ int32_t calcite_v1_player_run_command_now(uint64_t ctx, uint64_t player, const u
 | `line` | `str` | O comando, sem a `/`. |
 
 Resultado: `bytes`. Como em `command_run_now`, sem `said`.
+
+## command_turn
+
+Enquanto um comando roda, faz a fila dele chamar o plugin de volta quando chegar a vez, depois do que foi dado antes: uma chamada de comando cuja entrada tem `turn`, o número, e um `command` vazio. Assim, um plugin que executa um comando próprio mantém a ordem do jogo. Falso se nenhum comando roda, e então nada acontece.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 460 | 1.21 | server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `number` | `i64` | O que a chamada recebe, para o plugin reconhecê-la. |
+
+Resultado: `bool`. Se um comando está rodando e já o tem.
+
+## command_known
+
+Se quem o executaria tem um comando com a primeira palavra de uma linha. Nada é executado e ninguém é avisado.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 461 | 1.21 | server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_command_known(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint32_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `from` | `bytes` | Quem o executaria, como em `command_run_now`, ou `player`, um identificador, para um jogador. |
+| `line` | `str` | O comando, sem a `/`. |
+
+Resultado: `bool`. Se ele o tem.

@@ -3168,4 +3168,20 @@ int32_t calcite_v1_menu_leave(uint64_t ctx, uint64_t player) {
     return t->menu_leave(t->host, ctx, player);
 }
 
+int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 460u || (size_t)t->struct_size < offsetof(CalciteHostV1, command_turn) + sizeof(t->command_turn) || t->command_turn == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->command_turn(t->host, ctx, number, out);
+}
+
+int32_t calcite_v1_command_known(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint32_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 461u || (size_t)t->struct_size < offsetof(CalciteHostV1, command_known) + sizeof(t->command_known) || t->command_known == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->command_known(t->host, ctx, from_ptr, from_len, line_ptr, line_len, out);
+}
+
 #endif

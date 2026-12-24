@@ -167,8 +167,8 @@ import world.living.{BURNS_FIRE, BURNS_LAVA, COMBAT_COOLDOWN, COMBAT_DAMAGE, COM
 import world.effects.{INVISIBILITY}
 import world.entity_data.{BOOLEAN, GLOWING_FLAG, INT, OPTIONAL_UNSIGNED_INT, SyncedValue}
 import plugin.text.{markup as rank_text}
-import plugin.commands.{Call as PluginCall, Merged, PlayerFinder, Resync, Source as CommandSender, read_suggestions}
-import plugin.abi_v1.{CALL_KIND_COMMAND, CALL_KIND_RPC, COMMAND_ANSWER_UNKNOWN}
+import plugin.commands.{Call as PluginCall, Merged, PlayerFinder, Resync, Source as CommandSender, read_suggestions, turn_call}
+import plugin.abi_v1.{CALL_KIND_COMMAND, CALL_KIND_RPC, COMMAND_ANSWER_THREW, COMMAND_ANSWER_UNKNOWN}
 import plugin.isolation.{Budget as PluginBudget, CLIENT_ADDRESS}
 import plugin.value_codec.{Codec, ComponentDef}
 import protocol.play.{RuleEntry, UPDATE_DISPLAY_NAME}
@@ -3895,6 +3895,30 @@ impl LentLive for LiveWorld {
         let answer = network.value.plugin_command_now(ask, mut draws)
         unsafe { _ = network.into_ptr() }
         return answer
+    }
+
+    fn queued(self, ask: LiveCommand) -> LiveRun? {
+        let cell: [u64; 1] = [self.at]
+        var network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
+        let answer = network.value.queued_command(ask)
+        unsafe { _ = network.into_ptr() }
+        return answer
+    }
+
+    fn turn(self, plugin: String, number: i64) -> bool {
+        let cell: [u64; 1] = [self.at]
+        var network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
+        let is_queued = network.value.queued_turn(plugin, number)
+        unsafe { _ = network.into_ptr() }
+        return is_queued
+    }
+
+    fn knows(self, ask: LiveCommand) -> bool? {
+        let cell: [u64; 1] = [self.at]
+        var network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
+        let known = network.value.command_is_known(ask)
+        unsafe { _ = network.into_ptr() }
+        return known
     }
 
     fn everyone(self, dim: usize) -> List<u64> {
@@ -10388,11 +10412,6 @@ enum PlayerTask {
     Save
 }
 
-// Whether a command that a plugin runs while the server runs another, as within its own command, joins that
-// one's queue and so runs after the plugin's call, as vanilla's `Commands.executeCommandInContext` has a
-// command that another runs. Paper may do that too, which is yet to be recorded (D2905).
-const JOINS_QUEUE: bool = false
-
 // A command as it's read: the command, or why there's none.
 enum CommandRead {
     Reads(Parsed)
@@ -10417,6 +10436,7 @@ struct HeldQueue {
     functions_loaded: usize
     successes: i32
     held: bool
+    line: String
 }
 
 struct CommandPlayers {
@@ -10439,6 +10459,8 @@ struct CommandResult {
     output: List<u8>
     // The plugin says there's no such command for this sender.
     unknown: bool = false
+    // Why, where an exception came out of it.
+    threw: String? = none
 }
 
 // Every command, and the entity types a selector may name (CAL-165).
@@ -11658,6 +11680,8 @@ pub struct Network {
     // may run; and the result callbacks, commands, lists of sources and sums its entries name by
     // place, all let go once it's done.
     queue_running: bool = false
+    // The outermost command of the queue that runs, as it was given, empty for a function.
+    queue_line: String = String()
     queue_overflow: bool = false
     queue: List<QueueEntry> = List<QueueEntry>()
     queue_new: List<QueueEntry> = List<QueueEntry>()
@@ -39879,7 +39903,7 @@ impl Network {
             d.host.bindings.bans = none
             d.host.bindings.world_borders_read_only = false
             if out.fault == none and out.status != none and out.code() >= 0 {
-                result = some(CommandResult { replies: out.effects.replies.copy(), output: if suggesting { d.host.output(owner) } else { [] }, unknown: out.code() == i32.wrap(COMMAND_ANSWER_UNKNOWN) })
+                result = some(CommandResult { replies: out.effects.replies.copy(), output: if suggesting { d.host.output(owner) } else { [] }, unknown: out.code() == i32.wrap(COMMAND_ANSWER_UNKNOWN), threw: if out.code() == i32.wrap(COMMAND_ANSWER_THREW) { some(String.from_utf8(d.host.output(owner)) ?? String()) } else { none } })
                 // A command can fail with a text reply even when its ABI call succeeded.
                 if out.effects.grant != none and out.effects.replies.position(|reply| reply.1) == none {
                     if d.host.inventory_changes.position(|change| change.player == session) != none {
@@ -41671,7 +41695,8 @@ impl Network {
             Output.Console | Output.Rcon => true,
             _ => false,
         }
-        let call = self.plugin_commands!.call(ctx, input, sender, players) else fail failed
+        let outer = if self.queue_line != input { self.queue_line.copy() } else { String() }
+        let call = self.plugin_commands!.call(ctx, input, sender, players, outer) else fail failed
         let result = self.invoke_command(call, false, typed: typed) else fail failed
         if result.unknown { fail Failure { message: Component.translatable("command.unknown.command", []), input: input.copy(), cursor: 0 } }
         var count = 1
@@ -41684,7 +41709,19 @@ impl Network {
                 self.source_failure(source, message)
             } else { self.success(source, message, false) }
         }
+        // As vanilla has it of a command that throws: the queue ends, and whoever began it is told.
+        if let why = result.threw { fail thrown_failure(why) }
         return count
+    }
+
+    // A plugin's own turn in the queue (`command_turn`, D2905), which runs a command of its own there.
+    fn plugin_turn(mut self, plugin: String, number: i64) -> i32 ! Failure {
+        // As `plugin_command`.
+        if self.dry_stop(DryStop.GuestCall) { return 0 }
+        let call = turn_call(plugin, number, self.queue_line)
+        let result = self.invoke_command(call, false) else return 0
+        if let why = result.threw { fail thrown_failure(why) }
+        return 1
     }
 
     fn apply_player_changes(mut self, pending: List<(usize, PlayerChange)>, slots: List<usize>, leaving: u64? = none) {
@@ -46687,18 +46724,87 @@ impl Network {
             if let d = self.driver.value { if d.host.bindings.permissions != none { return LiveRun.Waits("plugin") } }
         }
         let input = if ask.line.starts_with("/") { ask.line[1..].copy() } else { ask.line.copy() }
-        // They have what the call gave them, as for one that waits (`run_as_player`).
-        var before = Map<String, bool>()
-        if let s = slot {
-            if ask.as_operator { self.lend_level(s, true) }
-            if let d = mut self.driver.value { before = d.host.give_permissions(ask.plugin, ask.player, ask.given.copy()) }
-        }
+        let before = self.lend_asked(slot, ask)
         let answer = self.command_in_call(ask, slot, input, mut draws)
-        if let s = slot {
-            if let d = mut self.driver.value { _ = d.host.give_permissions(ask.plugin, ask.player, before) }
-            if ask.as_operator and self.plugin_slot(ask.player) == some(s) { self.lend_level(s, false) }
-        }
+        self.unlend_asked(slot, ask, before)
         return answer
+    }
+
+    // Gives whoever is in `slot` what the call gave them, as for a command that waits (`run_as_player`), and
+    // what they had after it.
+    fn lend_asked(mut self, slot: usize?, ask: LiveCommand) -> Map<String, bool> {
+        let s = slot else return Map<String, bool>()
+        if ask.as_operator { self.lend_level(s, true) }
+        if let d = mut self.driver.value { return d.host.give_permissions(ask.plugin, ask.player, ask.given.copy()) }
+        return Map<String, bool>()
+    }
+
+    fn unlend_asked(mut self, slot: usize?, ask: LiveCommand, before: own Map<String, bool>) {
+        let s = slot else return
+        if let d = mut self.driver.value { _ = d.host.give_permissions(ask.plugin, ask.player, before) }
+        if ask.as_operator and self.plugin_slot(ask.player) == some(s) { self.lend_level(s, false) }
+    }
+
+    // The slot of the player who runs `ask`, none for another, or what keeps it from being asked of them.
+    fn asked_slot(self, ask: LiveCommand) -> usize? ! LiveRun {
+        if ask.player == 0 { return none }
+        for held in self.connections {
+            if let bx = held { if bx.value == none { fail LiveRun.Waits("busy") } }
+        }
+        let slot = self.plugin_slot(ask.player) else fail LiveRun.Refused(STATUS_STALE_HANDLE)
+        // What they may do is another plugin's to say.
+        if let d = self.driver.value { if d.host.bindings.permissions != none { fail LiveRun.Waits("plugin") } }
+        return some(slot)
+    }
+
+    // The command `ask` in the queue of the one that runs, as `Commands.executeCommandInContext` has it (D2905):
+    // it runs once the plugin's call and all that was given before it are over, by whoever gave it as they are
+    // now. Recorded on Paper 26.4.1, also for an event that a command sets off. None where no command runs, and
+    // for one that's read with a fault, which is told of at once and never queued.
+    fn queued_command(mut self, ask: LiveCommand) -> LiveRun? {
+        if not self.queue_running or ask.from.contains("hears") or self.dry != none or self.halted { return none }
+        let slot = match self.asked_slot(ask) {
+            ok(s) => s,
+            err(why) => return some(why),
+        }
+        let input = if ask.line.starts_with("/") { ask.line[1..].copy() } else { ask.line.copy() }
+        let before = self.lend_asked(slot, ask)
+        let answer = self.queue_line_of(ask, slot, input)
+        self.unlend_asked(slot, ask, before)
+        return answer
+    }
+
+    fn queue_line_of(mut self, ask: LiveCommand, slot: usize?, input: String) -> LiveRun? {
+        let source = self.asked_source(slot, ask.from) else return some(LiveRun.Refused(STATUS_STALE_HANDLE))
+        if let s = slot { if not self.unsigned_command_allowed(s, input) { return some(LiveRun.Queued(true)) } }
+        let found = self.read_command(source, input) else return some(LiveRun.Queued(true))
+        match found {
+            CommandRead.Reads(p) => {
+                let ready = if needs_stamp(p) { stamped(p, 0, self.adventure_kept.fresh()) } else { p }
+                self.run_parsed(source, ready, [], input)
+                return some(LiveRun.Queued(true))
+            },
+            CommandRead.Fails(f) => return if is_unknown_command(f) and not self.has_command(source, input) { some(LiveRun.Queued(false)) } else { none },
+        }
+    }
+
+    // Has the queue that runs call the plugin `plugin` back with `number` (`command_turn`, D2905). Whether one
+    // runs.
+    fn queued_turn(mut self, plugin: String, number: i64) -> bool {
+        if not self.queue_running or self.dry != none or self.halted { return false }
+        let source = self.console_source()
+        self.run_parsed(source, Parsed.PluginTurn(plugin.copy(), number), [], String())
+        return true
+    }
+
+    // Whether whoever runs `ask` has the command it begins with, none where they're gone.
+    fn command_is_known(mut self, ask: LiveCommand) -> bool? {
+        let slot = match self.asked_slot(ask) {
+            ok(s) => s,
+            err(why) => return if let LiveRun.Refused(_) = why { none } else { some(true) },
+        }
+        let source = self.asked_source(slot, ask.from) else return none
+        return some(self.has_command(source, if ask.line.starts_with("/") { ask.line[1..].copy() } else { ask.line.copy() }))
     }
 
     fn command_in_call(mut self, ask: LiveCommand, slot: usize?, input: String, draws: mut EntityDraws?) -> LiveRun {
@@ -46716,13 +46822,6 @@ impl Network {
             },
         }
         if self.net_hooks.out_version != 0 { return LiveRun.Waits("packets") }
-        if JOINS_QUEUE and self.queue_running {
-            if let p = typed {
-                let ready = if needs_stamp(p) { stamped(p, 0, self.adventure_kept.fresh()) } else { p }
-                self.run_parsed(asked, ready, [], input)
-            } else if let f = failed { self.command_failed(asked, f) }
-            return LiveRun.Ran(ran_command(true, some((true, 0)), []))
-        }
         var known = List<u32>()
         if let p = typed {
             match caused_by(p) {
@@ -46972,7 +47071,7 @@ impl Network {
             running: self.queue_running, overflow: self.queue_overflow, queue: self.queue.copy(), queue_new: self.queue_new.copy(),
             frames: self.frames.copy(), depth: self.queue_depth, quota: self.quota, command_limit: self.command_limit, fork_limit: self.fork_limit,
             callbacks: self.callbacks.copy(), plans: self.plans.copy(), source_lists: self.source_lists.copy(), sums: self.sums.copy(),
-            functions_loaded: self.functions_loaded, successes: self.command_successes, held: self.queue_held,
+            functions_loaded: self.functions_loaded, successes: self.command_successes, held: self.queue_held, line: self.queue_line.copy(),
         }
         self.queue_held = self.queue_running
         if self.queue_running { self.functions_loaded = self.functions.len() }
@@ -47006,6 +47105,7 @@ impl Network {
         self.functions_loaded = held.functions_loaded
         self.command_successes = held.successes
         self.queue_held = held.held
+        self.queue_line = held.line
     }
 
     // A command plugins asked for as somebody `command_run_now` names, which had to wait (D2905).
@@ -51635,7 +51735,7 @@ impl Network {
     // inventory menu's. A command within a plugin's call leaves it to the player's part of the tick
     // where somebody listens to what it brings, as no plugin can be told then (D2905).
     fn broadcast_menu(mut self, con: mut Connection) {
-        if self.queue_asked and self.any_heard(STACKS.to_list()) { return }
+        if self.queue_asked and STACKS.any(|e| self.hooks.has(e)) { return }
         if con.player.container != none {
             self.broadcast_container(mut con)
         } else {
@@ -135159,6 +135259,12 @@ impl Network {
                     err(f) => done = some(f),
                 }
             },
+            Parsed.PluginTurn(plugin, number) => {
+                match self.plugin_turn(plugin, number) {
+                    ok(r) => result = r,
+                    err(f) => done = some(f),
+                }
+            },
             Parsed.Plugin(ctx, input, run) => {
                 match self.plugin_command(source, ctx, input, run) {
                     ok(r) => result = r,
@@ -137057,6 +137163,7 @@ impl Network {
             return
         }
         self.queue_running = true
+        self.queue_line = if let Action.Command(_, plan) = top { self.plans[plan].input.copy() } else { String() }
         self.player_writes += 1
         let was = self.begin_commands(sender)
         let suspended_maps = self.suspend_map_loans()
@@ -137102,6 +137209,7 @@ impl Network {
         }
         self.queue_depth = 0
         self.queue_running = false
+        self.queue_line = String()
         self.resume_map_loans(suspended_maps)
         if self.queue_held { return }
         for held in mut self.entities {
