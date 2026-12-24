@@ -1,0 +1,186 @@
+module jrt.click_callbacks
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.chat.{Click}
+import jrt.classes.{CLICK_CALLBACKS, HASH_MAP, KEPT_CALLBACK, NULL_POINTER_EXCEPTION}
+import jrt.component.{new_click}
+import jrt.object.{new_table, table_entries, table_get, table_put, table_remove}
+import jrt.times.{millis_of}
+import jrt.vm.{Vm}
+
+import std.nbt.{Tag}
+
+// `ClickEvent.callback`: a click that runs a function of the plugin's. Adventure leaves how to the server,
+// and Paper makes it a click with the ID `paper:click_callback` that carries the function's own UUID, which
+// the client sends back. Who may run it and how often follows adventure-api 5.2.0 (MIT, see
+// licences/kyori.txt): anybody who was sent the text, once within twelve hours where nothing else was asked
+// for. A click that doesn't count any more does nothing, without a word, as on a running Paper 26.4.1.
+
+const CLICKED: str = "paper:click_callback"
+const TWELVE_HOURS: i64 = 43200000
+/// How many are kept before those whose time is over are looked for.
+const MANY: i32 = 256
+
+// In a kept one: the function, how often it may still run or -1 for no limit, when its time is over in
+// milliseconds, and whether it's a dialog's.
+const FUNCTION: usize = 0
+const USES: usize = 0
+const UNTIL: usize = 1
+const OF_DIALOG: usize = 2
+
+fn raise_missing(vm: mut Vm, what: str) -> Thrown {
+    return vm.raise(NULL_POINTER_EXCEPTION, what)
+}
+
+fn all_kept(vm: mut Vm) -> Ref {
+    let state = vm.single(CLICK_CALLBACKS)
+    let had = vm.peek_r(state, 0)
+    if had != NULL {
+        return had
+    }
+    let made = new_table(mut vm, HASH_MAP, false)
+    vm.put_r(state, 0, made)
+    vm.put_i(state, 0, MANY)
+    return made
+}
+
+fn now(vm: Vm) -> i64 {
+    return vm.now_nanos() / 1000000
+}
+
+// Lets go of those whose time is over, now and then.
+fn tidy(vm: mut Vm, all: Ref) ! Thrown {
+    let entries = try table_entries(vm, all)
+    let state = vm.single(CLICK_CALLBACKS)
+    if i32.wrap(entries.len()) < vm.peek_i(state, 0) {
+        return
+    }
+    let at = now(vm)
+    var left: i32 = 0
+    for (key, one) in entries {
+        if vm.peek_l(one, UNTIL) <= at {
+            _ = try table_remove(mut vm, all, key)
+        } else {
+            left += 1
+        }
+    }
+    vm.put_i(state, 0, (left * 2).max(MANY))
+}
+
+/// Keeps a function a client may ask for, and says the ID that asks for it, as the four numbers NBT has.
+pub fn keep(vm: mut Vm, function: Ref, uses: i32, lifetime: i64, of_dialog: bool) -> List<i32> ! Thrown {
+    let all = all_kept(mut vm)
+    try tidy(mut vm, all)
+    let one = vm.new_object(KEPT_CALLBACK)
+    vm.put_r(one, FUNCTION, function)
+    vm.put_i(one, USES, uses)
+    let start = now(vm)
+    vm.put_l(one, UNTIL, if lifetime > i64.MAX - start { i64.MAX } else { start + lifetime })
+    vm.put_i(one, OF_DIALOG, if of_dialog { 1 } else { 0 })
+    // Nobody can guess one: the server's own random numbers, as in `UUID.randomUUID`.
+    let high = (vm.host.random_bits() & ~0xF000u64) | 0x4000
+    let low = (vm.host.random_bits() & 0x3FFFFFFFFFFFFFFF) | 0x8000000000000000
+    let id: List<i32> = [i32.wrap(high >> 32), i32.wrap(high), i32.wrap(low >> 32), i32.wrap(low)]
+    let key = vm.new_text("{id}")
+    _ = try table_put(mut vm, all, key, one)
+    return id
+}
+
+/// What the options say of how often and for how long, or Adventure's own answer where there are none.
+pub fn limits(vm: mut Vm, options: Ref) -> (i32, i64) ! Thrown {
+    if options == NULL {
+        return (1, TWELVE_HOURS)
+    }
+    let uses = try (vm.hooks.callback_uses)(mut vm, options)
+    let lifetime = try (vm.hooks.callback_lifetime)(mut vm, options)
+    // One that's longer than there are milliseconds for is for ever.
+    if (try vm.get_l(lifetime, 0)) > i64.MAX / 1000 - 1 {
+        return (uses, i64.MAX)
+    }
+    return (uses, try millis_of(mut vm, lifetime))
+}
+
+fn click_for(vm: mut Vm, function: Ref, options: Ref) -> Ref ! Thrown {
+    let (uses, lifetime) = try limits(mut vm, options)
+    let id = try keep(mut vm, function, uses, lifetime, false)
+    return new_click(mut vm, Click { action: "custom", value: CLICKED, payload: some("\{id:[I;{id.map(|n| "{n}").join(",")}]\}") })
+}
+
+//@ net/kyori/adventure/text/event/ClickEvent.callback(Lnet/kyori/adventure/text/event/ClickCallback;)Lnet/kyori/adventure/text/event/ClickEvent;
+pub fn callback(vm: mut Vm, function: Ref) -> Ref ! Thrown {
+    if function == NULL {
+        fail raise_missing(mut vm, "function")
+    }
+    return try click_for(mut vm, function, NULL)
+}
+
+//@ net/kyori/adventure/text/event/ClickEvent.callback(Lnet/kyori/adventure/text/event/ClickCallback;Lnet/kyori/adventure/text/event/ClickCallback$Options;)Lnet/kyori/adventure/text/event/ClickEvent;
+pub fn callback_with(vm: mut Vm, function: Ref, options: Ref) -> Ref ! Thrown {
+    if function == NULL {
+        fail raise_missing(mut vm, "function")
+    }
+    if options == NULL {
+        fail raise_missing(mut vm, "options")
+    }
+    return try click_for(mut vm, function, options)
+}
+
+//@ net/kyori/adventure/text/event/ClickEvent.callback(Lnet/kyori/adventure/text/event/ClickCallback;Ljava/util/function/Consumer;)Lnet/kyori/adventure/text/event/ClickEvent;
+pub fn callback_built(vm: mut Vm, function: Ref, configure: Ref) -> Ref ! Thrown {
+    if function == NULL {
+        fail raise_missing(mut vm, "function")
+    }
+    let builder = try (vm.hooks.callback_options)(mut vm)
+    if configure == NULL {
+        fail raise_missing(mut vm, "optionsBuilder")
+    }
+    try (vm.hooks.accept)(mut vm, configure, builder)
+    let options = try (vm.hooks.build_any)(mut vm, builder)
+    return try click_for(mut vm, function, options)
+}
+
+// The ID in what a client sent, a list or an array of four numbers.
+fn asked(payload: Tag) -> List<i32>? {
+    let given = payload.get("id") else return none
+    let all: List<i32> = match given {
+        IntArray(ns) => ns.copy(),
+        List(ns) => ns.map(|n| i32.wrap(n.as_int() ?? 0)),
+        _ => return none,
+    }
+    return if all.len() == 4 { some(all) } else { none }
+}
+
+/// The function a client asks for with what it sent, if there is one that may still run, which has it run
+/// once less. What a client makes up finds nothing.
+pub fn take(vm: mut Vm, payload: Tag, of_dialog: bool) -> Ref ! Thrown {
+    let id = asked(payload) else return NULL
+    let all = all_kept(mut vm)
+    let key = vm.new_text("{id}")
+    let one = try table_get(mut vm, all, key)
+    if one == NULL or (vm.peek_i(one, OF_DIALOG) != 0) != of_dialog {
+        return NULL
+    }
+    let uses = vm.peek_i(one, USES)
+    if uses == 0 or vm.peek_l(one, UNTIL) <= now(vm) {
+        _ = try table_remove(mut vm, all, key)
+        return NULL
+    }
+    if uses > 0 {
+        vm.put_i(one, USES, uses - 1)
+        if uses == 1 {
+            _ = try table_remove(mut vm, all, key)
+        }
+    }
+    return vm.peek_r(one, FUNCTION)
+}
+
+/// Runs what a player clicked, if it's a callback.
+pub fn run_clicked(vm: mut Vm, player: Ref, id: String, payload: Tag) ! Thrown {
+    if id != CLICKED {
+        return
+    }
+    let function = try take(mut vm, payload, false)
+    if function != NULL {
+        try (vm.hooks.click_back)(mut vm, function, player)
+    }
+}

@@ -1,0 +1,193 @@
+module jrt.typed_help
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CRAFT_PLAYER}
+import jrt.game.{elements}
+import jrt.help.{get_topic, get_topics, help_map}
+import jrt.vm.{Vm}
+
+// What `/help` says on Paper 26.4.1, as recorded: a topic by its name, the index of all without one, or the
+// topics whose names look like it. A player gets pages, and the console all of it at once.
+
+/// Whether a server with converted plugins has Paper's `/help` in place of the game's. This is the one switch.
+pub const HAS_PAPERS_HELP: bool = false
+
+/// How wide a player's chat is taken to be, and how many lines a page has after its header.
+const WIDE: usize = 55
+const LINES: usize = 9
+
+/// The lines for what somebody typed after `/help`, with their color codes.
+pub fn help_lines(vm: mut Vm, who: Ref, typed: List<String>) -> List<String> ! Thrown {
+    var words = typed.copy()
+    var page: usize = 1
+    if not words.is_empty() {
+        if let n = usize.parse(words[words.len() - 1]) {
+            page = n
+            _ = words.pop()
+        }
+    }
+    let wanted = words.join(" ")
+    let map = help_map(mut vm, NULL)
+    var topic = try named(mut vm, map, wanted.copy())
+    if topic == NULL and not wanted.is_empty() {
+        topic = try named(mut vm, map, "/{wanted}")
+    }
+    var title = String()
+    var text = String()
+    if topic == NULL {
+        let found = try alike(mut vm, map, who, wanted)
+        if found.is_empty() {
+            return ["§cNo help for {wanted}"]
+        }
+        title = "Search"
+        text = "§7Search for: {wanted.trim_prefix("/")}\n{found.join("\n")}"
+    } else {
+        if (try (vm.hooks.topic_seen)(mut vm, topic, who)) == 0 {
+            return ["§cNo help for {wanted}"]
+        }
+        title = try text_or_empty(vm, try (vm.hooks.topic_name)(mut vm, topic))
+        text = try text_or_empty(vm, try (vm.hooks.topic_full)(mut vm, topic, who))
+    }
+    let is_paged = vm.is_a(who, CRAFT_PLAYER)
+    var lines: List<String> = []
+    for line in text.trim_suffix("\n").split("\n") {
+        if is_paged {
+            lines.extend(wrapped(line))
+        } else {
+            lines.push(line.copy())
+        }
+    }
+    let pages = if is_paged { ((lines.len() + LINES - 1) / LINES).max(1) } else { 1 }
+    let at = page.max(1).min(pages)
+    var out: List<String> = [header(if pages > 1 { "{title} ({at}/{pages})" } else { title.copy() })]
+    if is_paged {
+        out.extend(lines[(at - 1) * LINES..(at * LINES).min(lines.len())].copy())
+    } else {
+        out.extend(lines)
+    }
+    return out
+}
+
+fn named(vm: mut Vm, map: Ref, name: String) -> Ref ! Thrown {
+    let key = vm.new_text(name.copy())
+    return try get_topic(mut vm, map, key)
+}
+
+fn text_or_empty(vm: Vm, text: Ref) -> String ! Thrown {
+    return if text == NULL { String() } else { try vm.text(text) }
+}
+
+fn header(title: String) -> String {
+    let taken = "--------- Help: {title} ".utf16_len()
+    return "§e--------- §fHelp: §r{title} §e{"-".repeat(if taken < WIDE { WIDE - taken } else { 0 })}"
+}
+
+// A line broken between words where it's too wide, its color codes not counted, with the color it has there
+// before what goes on. A word that's too wide itself is broken where the line ends.
+fn wrapped(line: String) -> List<String> {
+    var out: List<String> = []
+    var now = String()
+    var wide: usize = 0
+    var color = String()
+    for (i, word) in line.split(" ").enumerate() {
+        let long = seen_width(word)
+        if i > 0 {
+            if wide + 1 + long > WIDE {
+                out.push(now.copy())
+                now = color.copy()
+                wide = 0
+            } else {
+                now.push_str(" ")
+                wide += 1
+            }
+        }
+        var is_code = false
+        for c in word.runes() {
+            if is_code {
+                is_code = false
+                color = "§{c}"
+            } else if c == '§' {
+                is_code = true
+            } else {
+                if wide >= WIDE {
+                    out.push(now.copy())
+                    now = color.copy()
+                    wide = 0
+                }
+                wide += 1
+            }
+            now.push(c)
+        }
+    }
+    out.push(now)
+    return out
+}
+
+fn seen_width(text: String) -> usize {
+    var out: usize = 0
+    var is_code = false
+    for c in text.runes() {
+        if is_code {
+            is_code = false
+        } else if c == '§' {
+            is_code = true
+        } else {
+            out += 1
+        }
+    }
+    return out
+}
+
+// The lines of an index with the topics whose names look like a word that has none, and that the one who asks
+// may see. The first letter has to be right. A longer name counts by as many letters as the word has, and a
+// shorter one never does. With each five letters one more may be wrong.
+fn alike(vm: mut Vm, map: Ref, who: Ref, wanted: String) -> List<String> ! Thrown {
+    let word = letters(wanted)
+    if word.is_empty() {
+        return []
+    }
+    let topics = try get_topics(mut vm, map)
+    let index = try named(mut vm, map, String())
+    var out: List<String> = []
+    for topic in try elements(mut vm, topics) {
+        let name = letters(try text_or_empty(vm, try (vm.hooks.topic_name)(mut vm, topic)))
+        if name.len() < word.len() or "{name[0]}".to_lower_root() != "{word[0]}".to_lower_root() {
+            continue
+        }
+        if steps(word, name[..word.len()].copy()) > word.len() / 5 + 2 or (try (vm.hooks.topic_seen)(mut vm, topic, who)) == 0 {
+            continue
+        }
+        out.push(try text_or_empty(vm, try (vm.hooks.index_line)(mut vm, index, who, topic)))
+    }
+    return out
+}
+
+fn letters(name: String) -> List<rune> {
+    var out: List<rune> = []
+    for c in name.trim_prefix("/").runes() {
+        out.push(c)
+    }
+    return out
+}
+
+// How many letters have to be put in, taken out, changed or swapped with the next to make one of the other.
+fn steps(a: List<rune>, b: List<rune>) -> usize {
+    var first: List<usize> = []
+    for j in 0..b.len() + 1 {
+        first.push(j)
+    }
+    var rows: List<List<usize>> = [first]
+    for i in 1..a.len() + 1 {
+        var row: List<usize> = [i]
+        for j in 1..b.len() + 1 {
+            let other = if a[i - 1] == b[j - 1] { 0usize } else { 1 }
+            var best = (rows[i - 1][j] + 1).min(row[j - 1] + 1).min(rows[i - 1][j - 1] + other)
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1] {
+                best = best.min(rows[i - 2][j - 2] + 1)
+            }
+            row.push(best)
+        }
+        rows.push(row)
+    }
+    return rows[a.len()][b.len()]
+}

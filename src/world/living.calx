@@ -55,7 +55,7 @@ import world.consume_effects.{ConsumeEffect, ConsumeSound, death_effects}
 import world.digging.{java_int, shrunk, value_effect}
 import registry.builtin.{builtin_entries}
 import world.effects.{ABSORBS, ABSORPTION, ActiveEffect, CONDUIT_POWER, FREEZES, FREEZING, HASTE, MINING_FATIGUE, DOLPHINS_GRACE, EffectFacts, GLOWING, HARMS_NOW, HEALS, HEALS_NOW, INFESTED, INVISIBILITY, JUMP_BOOST, LEVITATION, MAGIC_HURT, NO_HURT, OOZING, POISON, POISONS, REGENERATION, RESISTANCE, SLOW_FALLING, WEAKNESS, WEAVING, WIND_CHARGED, WITHER, WITHERS, WITHER_HURT, effect_facts, effect_names, jump_boost_power}
-import world.damage_worn.{Worn}
+import world.damage_worn.{Worn, damage_parts}
 import world.damage.{Aim, DAMAGES_HELMET, ALWAYS_KILLS_ARMOR_STANDS, BURNS_ARMOR_STANDS, BYPASSES_ARMOR, BYPASSES_WOLF_ARMOR, BYPASSES_COOLDOWN, BYPASSES_EFFECTS, BYPASSES_ENCHANTMENTS, BYPASSES_INVULNERABILITY, BYPASSES_RESISTANCE, CAN_BREAK_ARMOR_STAND, Damage, DamageTypes, IGNITES_ARMOR_STANDS, IS_EXPLOSION, IS_FALL, IS_FIRE, IS_FREEZING, NO_ANGER, NO_IMPACT, NO_KNOCKBACK, WITCH_RESISTANT_TO}
 import world.experience_orb.{Follower}
 import world.entity_data.{AIR_SUPPLY, ARROW_COUNT, STINGER_COUNT, ARMS_FLAG, LIVING_FLAGS, BODY_POSE, CUSTOM_NAME, CUSTOM_NAME_VISIBLE, DYING, EFFECT_AMBIENCE, EFFECT_PARTICLES, EntityData, FALL_FLYING_FLAG, GLOWING_FLAG, HEAD_POSE, HEALTH, INVISIBLE_FLAG, LEFT_ARM_POSE, LEFT_LEG_POSE, MARKER_FLAG, NO_BASE_PLATE_FLAG, NO_GRAVITY, ON_FIRE_FLAG, POSE_ID, RIGHT_ARM_POSE, RIGHT_LEG_POSE, SHARED_FLAGS, SILENT, SLEEPING, SLEEPING_POS, SMALL_FLAG, STAND_FLAGS, SWIMMING_FLAG, TICKS_FROZEN, Value, armor_stand_data}
@@ -180,6 +180,8 @@ pub struct Barter {
     pub lift: f64
     pub to: (f64, f64, f64)
     pub thrower: (i64, i64)
+    /// What a piglin was given (CAL-2835).
+    pub item: Tag? = none
 }
 
 /// A piglin's hunt, `StartHuntingHoglin`, after it's angry at the hoglin `target` and not hunting
@@ -218,6 +220,13 @@ pub struct Spread {
     pub dz: f64
     pub speed: f64
 }
+
+/// Where a jump off the ground is that plugins are asked of first: not wanted, wanted, waiting for them,
+/// and let (CAL-2835).
+pub const LEAP_NONE: u8 = 0
+pub const LEAP_ASKS: u8 = 1
+pub const LEAP_WAITS: u8 = 2
+pub const LEAP_MAY: u8 = 3
 
 /// What set a mob alight in its tick, for `Shown.Burns` (CAL-2835).
 pub const BURNS_SUN: u8 = 0
@@ -313,6 +322,8 @@ pub enum Shown {
     Tamed((i64, i64))
     /// The targets it would take or let go, of which its level asks plugins (CAL-2835).
     Targets
+    /// What it does by itself, of which its level asks plugins, `Mob.acts` (CAL-2835).
+    Acts
     /// The sun or a block set it alight in its tick: the fire it had before, the ticks of it that gives
     /// before its burning time, and which, `BURNS_SUN`, for its level to ask plugins of (CAL-2835).
     Burns((i32, i32, u8))
@@ -748,8 +759,8 @@ pub enum Shown {
     /// deals before its tick goes on (CAL-159).
     Shot(List<ArrowHit>, Box<ArrowAttack>?)
     /// What a projectile's way met, an entity by its ID, else the block there, which its level
-    /// asks plugins about before the hit lands (CAL-2763).
-    HitAsk(i32?, (i32, i32, i32)?)
+    /// asks plugins about before the hit lands (CAL-2763). The block's side comes last (CAL-2835).
+    HitAsk(i32?, (i32, i32, i32, i32)?)
     /// The block an arrow struck, what it does of it, `onProjectileHit`, which its level deals
     /// before the arrow lands (CAL-159).
     Struck(BlockStruck)
@@ -902,6 +913,8 @@ pub struct Blast {
     pub name: Tag? = none
     /// Whether it was in water, `isInWater` (CAL-1016).
     pub wet: bool = false
+    /// Whether it makes fire, by what a plugin made of the TNT (CAL-2835).
+    pub fire: bool = false
     /// Source entity UUID snapshotted when the blast was queued, so `GameEvent.EXPLODE` still
     /// carries the source entity's UUID if it was removed before the blast runs (CAL-1481).
     pub source_uuid: (i64, i64)? = none
@@ -1034,6 +1047,8 @@ pub struct Hurled {
     pub spit: bool = false
     pub ice_ball: bool = false
     pub item: Tag? = none
+    /// Whom it throws a potion at (CAL-2835).
+    pub target: i32? = none
 }
 
 /// A spear's `KineticWeapon`, as the component has it (CAL-159): how long an entity it hit is
@@ -2277,6 +2292,9 @@ pub struct Living {
     pub no_collide: bool = false
     /// Whether plugins are to be asked as its air changes, `entity_air` (CAL-2835).
     pub asks_air: bool = false
+    /// Whether they're asked before it jumps off the ground, and where that is, `LEAP_NONE`.
+    pub asks_leap: bool = false
+    pub leap: u8 = LEAP_NONE
     pub last_hurt: f32 = 0.0f32
     pub last_damage: Damage? = none
     pub last_damage_tags: u32 = 0
@@ -3277,8 +3295,13 @@ impl Living {
         let full = rule == HIT_FULL
         let deals = if full { damage } else { damage - self.last_hurt }
         let push = if full and not types.is(d.kind, NO_KNOCKBACK) { HURT_PUSH } else { 0.0 }
-        let (left, pushed) = blocks.ask_hurt(mob, self.victim(), d, deals, push) else return none
-        return some(AskedHit { damage: damage, rule: rule, cooldown: cooldown, deals: left, push: pushed })
+        // What protects it, for them to work out what's taken in the end; the cooldown is `rule`'s.
+        var worn = self.worn_against(types.is(d.kind, IS_FREEZING) and lf.freeze_hurts_extra.contains(self.kind))
+        worn.cooldown = 0
+        var guards = damage_parts(types, d.kind, deals, worn) ?? JavaHashMap<String, Tag>()
+        if not full { guards.insert(String("last"), Tag.Double(f64(self.last_hurt))) }
+        let left = blocks.ask_hurt(mob, self.victim(), d, deals, push, Tag.Compound(guards)) else return none
+        return some(AskedHit { damage: damage, rule: rule, cooldown: cooldown, deals: left.deals, push: left.push, taken: left.taken })
     }
 
     pub fn hurt_server<B: Warding, R: RandomSource>(mut self, lf: LivingFacts, types: DamageTypes, d: Damage, amount: f32, now: i64, fire_resistant: bool, fire_immune: bool, ward: Ward, blocks: B, random: mut R, sounds: mut List<EntitySound>, missing: mut List<String>, asked: AskedHit? = none, mob: u64 = 0) -> Hurt {
@@ -3308,7 +3331,8 @@ impl Living {
         if out.full {
             self.damage_cooldown = hit.1
         }
-        let (resisted, absorbed, ran) = self.actually_hurt(lf, types, d, deals, fire_immune, ward, blocks, mut random, sounds.len(), mut missing)
+        let fixed = (if let a = asked { a.taken } else { none }) ?? d.fixed
+        let (resisted, absorbed, ran) = self.actually_hurt(lf, types, d, deals, fixed, fire_immune, ward, blocks, mut random, sounds.len(), mut missing)
         out.resisted = resisted
         out.absorbed = absorbed
         out.actually = ran
@@ -3510,7 +3534,7 @@ impl Living {
     // took and what absorption took, for the player who caused it to count (CAL-164). What its
     // level tells it of its enchantments, `blocks`, draws from the level's random, `random`, and
     // what the level can't tell is said in `missing`.
-    fn actually_hurt<B: Warding, R: RandomSource>(mut self, lf: LivingFacts, types: DamageTypes, d: Damage, amount: f32, fire_immune: bool, ward: Ward, blocks: B, random: mut R, heard: usize, missing: mut List<String>) -> (f32, f32, bool) {
+    fn actually_hurt<B: Warding, R: RandomSource>(mut self, lf: LivingFacts, types: DamageTypes, d: Damage, amount: f32, fixed: f32?, fire_immune: bool, ward: Ward, blocks: B, random: mut R, heard: usize, missing: mut List<String>) -> (f32, f32, bool) {
         if self.stands_on_hurt {
             // A camel's `standUpInstantly`'s `ENTITY_ACTION`, before the rest (CAL-950).
             self.post(String("minecraft:entity_action"), none, heard)
@@ -3628,8 +3652,8 @@ impl Living {
         if blocks.combat_asks(self.kind, COMBAT_DAMAGE) {
             if let answer = blocks.combat_damage(self.victim(), d, types, r) { damage = answer }
         }
-        // What a plugin made of it in the end (CAL-2835).
-        if let fixed = d.fixed { damage = fixed }
+        // What a plugin made of it in the end, `fixed` (CAL-2835).
+        if let in_the_end = fixed { damage = in_the_end }
         let original = damage
         damage = (damage - self.absorption).max(0.0f32)
         let absorbed = self.absorption - (original - damage)
@@ -3932,7 +3956,12 @@ impl Living {
     }
 
     pub fn lie_dying(mut self) {
-        self.data.set(POSE_ID, Value.Number(DYING))
+        self.pose_as(DYING)
+    }
+
+    /// `setPose`, which does nothing where a plugin holds its pose, `hasFixedPose` (CAL-2835).
+    pub fn pose_as(mut self, pose: i32) {
+        if not self.body.pose_held { self.data.set(POSE_ID, Value.Number(pose)) }
     }
 
     /// Its air, `getAirSupply`.
@@ -4421,7 +4450,7 @@ impl Living {
     /// `Entity.freezeForTicks`: adds `ticks` to `DATA_TICKS_FROZEN` (capped at `TICKS_TO_FREEZE`)
     /// when `can_freeze` holds.
     pub fn freeze_for_ticks(mut self, lf: LivingFacts, ticks: i32) {
-        if self.can_freeze(lf) {
+        if self.can_freeze(lf) and not self.body.freeze_held {
             let frozen = self.data.number(TICKS_FROZEN)
             self.data.set(TICKS_FROZEN, Value.Number((frozen + ticks).min(TICKS_TO_FREEZE)))
         }
@@ -4965,7 +4994,8 @@ impl Living {
         _ = blocks
         let frozen = self.data.number(TICKS_FROZEN)
         let can = self.can_freeze(lf)
-        let thawed = if not can or (not self.body.in_powder_snow and not self.has_effect(FREEZING)) { if frozen - 2 > 0 { frozen - 2 } else { 0 } } else { frozen }
+        let thaws = not self.body.freeze_held and (not can or (not self.body.in_powder_snow and not self.has_effect(FREEZING)))
+        let thawed = if thaws { if frozen - 2 > 0 { frozen - 2 } else { 0 } } else { frozen }
         self.data.set(TICKS_FROZEN, Value.Number(thawed))
         if thawed > 0 {
             let snow = powder_snow_id()
@@ -5166,6 +5196,11 @@ impl Living {
         if water_jump or lava_jump {
             self.jump_in_liquid(lava_jump)
         } else if self.body.on_ground and self.no_jump_delay == 0 {
+            if self.asks_leap and self.leap != LEAP_MAY {
+                if self.leap == LEAP_NONE { self.leap = LEAP_ASKS }
+                return
+            }
+            self.leap = LEAP_NONE
             self.jump_from_ground(lf, f, m, t, blocks)
             if let h = self.hop {
                 self.rabbit_hop(h, heard)
@@ -8320,6 +8355,15 @@ pub struct AskedHit {
     pub cooldown: i32
     pub deals: f32
     pub push: f64
+    /// What's taken in the end, before absorption, where one of them set that (CAL-2835).
+    pub taken: f32? = none
+}
+
+/// What plugins' `entity_damage` leaves of a hit, as `AskedHit` has it (CAL-2822).
+pub struct HitLeft {
+    pub deals: f32
+    pub push: f64
+    pub taken: f32? = none
 }
 
 /// What a hit does against its victim's damage cooldown, the ABI's `HitCooldown` (CAL-2186):
@@ -8338,7 +8382,7 @@ pub fn cooldown_rule(damage: f32, last_hurt: f32, cooldown: i32, bypasses: bool,
     if i64(cooldown) * 2 > i64(most) and not bypasses {
         return (if damage <= last_hurt { HIT_IGNORE } else { HIT_EXCESS }, 0)
     }
-    return (HIT_FULL, most)
+    return (HIT_FULL, most.max(0))
 }
 
 /// What pushes a living entity, the ABI's `KnockbackKind` (CAL-2187): a hurt's own knockback, an
@@ -8494,7 +8538,7 @@ pub interface CombatCalls {
     fn damage(self, here: u64, victim: Victim, d: Damage, types: DamageTypes, r: Reductions) -> f32?
     fn cooldown(self, here: u64, victim: Victim, d: Damage, types: DamageTypes, damage: f32, last_hurt: f32, cooldown: i32) -> (u32, i32)?
     fn knockback(self, here: u64, victim: Victim, d: Damage, types: DamageTypes, k: Knock) -> (f64, f64, f64)?
-    fn hurt(self, here: u64, mob: u64, victim: Victim, d: Damage, amount: f32, push: f64) -> (f32, f64)?
+    fn hurt(self, here: u64, mob: u64, victim: Victim, d: Damage, amount: f32, push: f64, guards: Tag) -> HitLeft?
     fn heal(self, here: u64, mob: u64, victim: Victim, amount: f32, reason: str) -> f32?
 }
 
@@ -8626,10 +8670,10 @@ pub interface Warding {
         return false
     }
     /// What plugins' `entity_damage` leaves of a hit by `d` on `victim`, the mob at the address
-    /// `mob`, that's to deal it `amount` and push it by `push`: none where one cancels it
-    /// (CAL-2822).
-    fn ask_hurt(self, mob: u64, victim: Victim, d: Damage, amount: f32, push: f64) -> (f32, f64)? {
-        return some((amount, push))
+    /// `mob`, that's to deal it `amount` and push it by `push`, with `guards` to protect it, as the
+    /// event has them: none where one cancels it (CAL-2822).
+    fn ask_hurt(self, mob: u64, victim: Victim, d: Damage, amount: f32, push: f64, guards: Tag) -> HitLeft? {
+        return some(HitLeft { deals: amount, push: push })
     }
     /// What plugins' `entity_heal` leaves of a heal of `amount` of `victim`, the mob at the address
     /// `mob`, `reason` why: none where one cancels it (CAL-2822).
@@ -8790,7 +8834,7 @@ pub fn use_vibrates(stack: Tag?) -> bool {
 }
 
 // `getUseDuration` of the stack `stack`: a bow's 72000 (CAL-159); a mob uses nothing else yet.
-fn use_duration(stack: Tag) -> i32 {
+pub fn use_duration(stack: Tag) -> i32 {
     let item = item_named(stack)
     if item == "minecraft:bow" or item == "minecraft:crossbow" or item == "minecraft:trident" {
         return 72000

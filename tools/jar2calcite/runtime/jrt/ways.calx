@@ -1,16 +1,20 @@
 module jrt.ways
 
 import jrt.base.{NULL, Ref}
-import jrt.classes.{ENTITY_PORTAL_ENTER_EVENT, ENTITY_PORTAL_EVENT, ENTITY_TELEPORT_EVENT, PORTAL_TYPE, VEHICLE_MOVE_EVENT}
+import jrt.classes.{
+    ENTITY_MOVE_EVENT, ENTITY_PORTAL_ENTER_EVENT, ENTITY_PORTAL_EVENT, ENTITY_PORTAL_READY_EVENT, ENTITY_TELEPORT_EVENT, PORTAL_TYPE, VEHICLE_BLOCK_COLLISION_EVENT, VEHICLE_ENTITY_COLLISION_EVENT,
+    VEHICLE_MOVE_EVENT, VEHICLE_UPDATE_EVENT,
+}
 import jrt.entity_events.{entity_in}
 import jrt.entity_host.{move_to}
 import jrt.enums_bukkit.{known}
 import jrt.events.{new_event}
 import jrt.happenings.{Happening, Reply}
+import jrt.locations.{new_vector}
 import jrt.outside.{Place}
 import jrt.player_events.{tell}
 import jrt.vm.{Vm, int}
-import jrt.worlds.{location_at, place_at}
+import jrt.worlds.{id_of, location_at, new_block, place_at, world_ref}
 import std.nbt.{Tag}
 
 // Where entities go: vehicles as they move, and what teleports or goes through a portal. A player's own
@@ -54,6 +58,77 @@ fn trip(vm: mut Vm, class: i32, entity: Ref, from: Place, to: Place) -> Ref {
     let end = location_at(mut vm, to)
     vm.put_r(event, TO, end)
     return event
+}
+
+/// It ran into something: another entity or a block.
+//@on vehicle_meet org/bukkit/event/vehicle/VehicleEntityCollisionEvent org/bukkit/event/vehicle/VehicleBlockCollisionEvent
+pub fn collided(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let vehicle = entity_in(mut vm, e, "entity")
+    if vehicle == NULL {
+        return
+    }
+    if let (x, y, z) = e.block("pos") {
+        let name = e.world(vm, "world") else return
+        let event = new_event(mut vm, VEHICLE_BLOCK_COLLISION_EVENT, vehicle)
+        let world = world_ref(mut vm, name)
+        let block = new_block(mut vm, world, x, y, z)
+        vm.put_r(event, 2, block)
+        let motion = new_vector(mut vm, e.point("motion") ?? (0.0, 0.0, 0.0))
+        vm.put_r(event, 3, motion)
+        _ = tell(mut vm, event)
+        return
+    }
+    let other = entity_in(mut vm, e, "other")
+    if other == NULL {
+        return
+    }
+    let event = new_event(mut vm, VEHICLE_ENTITY_COLLISION_EVENT, vehicle)
+    vm.put_r(event, 2, other)
+    // The one of the two flags that says what comes of it now.
+    let flag = if e.flag("boards") { 2usize } else { 3usize }
+    if tell(mut vm, event) or vm.peek_i(event, flag) != 0 {
+        reply.cancel()
+    }
+}
+
+/// Bukkit has it for every one in every tick, moving or not.
+//@on vehicle_tick org/bukkit/event/vehicle/VehicleUpdateEvent
+pub fn ticked(vm: mut Vm, e: Happening) {
+    let vehicle = entity_in(mut vm, e, "entity")
+    if vehicle == NULL {
+        return
+    }
+    let event = new_event(mut vm, VEHICLE_UPDATE_EVENT, vehicle)
+    _ = tell(mut vm, event)
+}
+
+//@on mob_move io/papermc/paper/event/entity/EntityMoveEvent
+pub fn walked(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.entity(vm, "entity") else return
+    let world = e.world(vm, "world") else return
+    let from = place_in(e, "from", world, turned(e, "from_yaw"), turned(e, "from_pitch")) else return
+    let to = place_in(e, "to", world, turned(e, "yaw"), turned(e, "pitch")) else return
+    let entity = entity_in(mut vm, e, "entity")
+    let event = trip(mut vm, ENTITY_MOVE_EVENT, entity, from, to)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    let goal = vm.peek_r(event, TO)
+    let ok(last) = place_at(mut vm, goal) else return
+    if last.world != to.world {
+        _ = move_to(mut vm.host, who, last)
+        return
+    }
+    if (last.x, last.y, last.z) != (to.x, to.y, to.z) {
+        reply.set("to", point_tag(last))
+    }
+    if last.yaw != to.yaw {
+        reply.set("yaw", Tag.Float(last.yaw))
+    }
+    if last.pitch != to.pitch {
+        reply.set("pitch", Tag.Float(last.pitch))
+    }
 }
 
 /// What the plugin teleports itself is told of as it does so.
@@ -113,6 +188,32 @@ pub fn touched(vm: mut Vm, e: Happening, reply: mut Reply) {
 
 /// An entity's portal, but not a player's. One that's lead elsewhere looks for a portal there if it's a
 /// nether portal. Any other, and one lead within its own world, goes to the very place.
+/// Paper tells of it first, with the world alone, players too.
+//@on portal_use io/papermc/paper/event/entity/EntityPortalReadyEvent
+pub fn is_ready(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let goal = e.world(vm, "to") else return
+    let entity = entity_in(mut vm, e, "entity")
+    if entity == NULL {
+        return
+    }
+    let event = new_event(mut vm, ENTITY_PORTAL_READY_EVENT, entity)
+    let world = world_ref(mut vm, goal)
+    vm.put_r(event, 2, world)
+    let named = portal_type(mut vm, e.text("kind") ?? "")
+    vm.put_r(event, 3, named)
+    if tell(mut vm, event) or vm.peek_r(event, 2) == NULL {
+        reply.cancel()
+        return
+    }
+    if let ok(now) = id_of(vm, vm.peek_r(event, 2)) {
+        if now != goal {
+            if let raw = vm.host.handle_of(now) {
+                reply.set("to", Tag.Long(i64.wrap(raw)))
+            }
+        }
+    }
+}
+
 //@on portal_use org/bukkit/event/entity/EntityPortalEvent
 pub fn portals(vm: mut Vm, e: Happening, reply: mut Reply) {
     let who = e.entity(vm, "entity") else return

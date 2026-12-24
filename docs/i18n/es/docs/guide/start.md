@@ -151,7 +151,7 @@ Cuando está listo, una terminal muestra su tarjeta, aquí en un inicio posterio
   ›  Jugadores  hasta 20
 ```
 
-Un archivo o una tubería, que es como los paneles de alojamiento ejecutan un servidor, reciben en su lugar las líneas exactas de vanilla ([La consola](console.md)). El primer inicio crea la caché de arranque, `cache/boot.bin`, lo que toma unos 50 ms más, o medio segundo con la descarga. Los inicios posteriores la leen y quedan escuchando pocos milisegundos después de arrancar.
+Un archivo o una tubería, que es como los paneles de alojamiento ejecutan un servidor, reciben en su lugar las líneas exactas de vanilla ([La consola](console.md)). El primer inicio crea la caché de arranque, `cache/boot.bin`, lo que toma cerca de una décima de segundo más, o medio segundo con la descarga. Los inicios posteriores la leen y quedan escuchando en menos de una décima de segundo.
 
 ## Permitir la entrada de jugadores {#let-players-in}
 

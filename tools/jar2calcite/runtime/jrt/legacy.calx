@@ -1,34 +1,18 @@
 module jrt.legacy
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.chat.{BEFORE_1_16, BOLD, COLOR_NAMES, COLOR_VALUES, Click, Form, ITALIC, Node, OBFUSCATED, STRIKETHROUGH, Style, UNDERLINED, color_name, hex_color, nearest_color}
+import jrt.chat.{BEFORE_1_16, COLOR_NAMES, COLOR_VALUES, Click, Form, ITALIC, Node, Style, hex_color}
 import jrt.chat_read.{from_json_in}
 import jrt.classes.{BUNGEE_CHAT_COLOR, CHAT_COLOR, GSON_COMPONENT_SERIALIZER_IMPL, ILLEGAL_ARGUMENT_EXCEPTION, LEGACY_COMPONENT_SERIALIZER_IMPL, LEGACY_COMPONENT_SERIALIZER_IMPL_BUILDER_IMPL, NO_SUCH_ELEMENT_EXCEPTION, PLAIN_TEXT_COMPONENT_SERIALIZER_IMPL}
 import jrt.component.{BUNGEE_COLORS, CHAT_COLORS, constant, enum_value_of, enum_values, is_link, new_component, node_of}
+import jrt.flattener.{with_words}
+import jrt.game.{need}
+import jrt.legacy_codes.{CODES, Code, Legacy, code_at, mark_for}
 import jrt.vm.{Vm, char_text}
 import std.json.{parse}
 
 // Text with `§` codes: what a plugin sends as a String, Adventure's serializers for it, and the two
 // `ChatColor`s.
-
-const CODES: str = "0123456789abcdefklmnor"
-
-// The place in `CODES` of a code's letter, in either case.
-fn code_at(r: rune) -> usize? {
-    let small = if r >= 'A' and r <= 'Z' { rune.try_from(u32(r) + 32) ?? r } else { r }
-    return CODES.find("{small}")
-}
-
-// The decoration a code from `k` to `o` stands for.
-fn mark_for(at: usize) -> usize {
-    return match at {
-        16 => OBFUSCATED,
-        17 => BOLD,
-        18 => STRIKETHROUGH,
-        19 => UNDERLINED,
-        _ => ITALIC,
-    }
-}
 
 // What a plugin sends as a String, as CraftBukkit makes components of it. Each message is an empty
 // component with a piece for each run of text in one style.
@@ -241,182 +225,24 @@ fn in_host(b: u8) -> bool {
 
 // Adventure's `LegacyComponentSerializer`.
 
-/// How one reads and writes: its character, the one before a hex color, whether it writes those
-/// colors, and whether as `x` and a code for each digit.
-pub struct Legacy {
-    pub character: rune = '§'
-    pub hex_character: rune = '#'
-    pub writes_hex: bool = false
-    pub writes_x: bool = false
-}
+/// The places of what a serializer and its builder were given that few are: what finds links, the plugin's
+/// own flattener, and its letters as a text.
+pub const LINKS: usize = 0
+pub const FLATTENER: usize = 1
+pub const LETTERS: usize = 2
 
-enum Code {
-    Color(i32)
-    Mark(usize)
-    Reset
-}
-
-impl Legacy {
-    /// The component in a text with codes.
-    pub fn read(self, text: String) -> Node {
-        var runes: List<rune> = []
-        for r in text.runes() {
-            runes.push(r)
-        }
-        // From the end back, so that a color covers only what no other color comes before.
-        var parts: List<Node> = []
-        var current: Node? = none
-        var is_done = false
-        var end = runes.len()
-        var at = runes.len()
-        while at > 0 {
-            at -= 1
-            if runes[at] != self.character or at + 1 >= runes.len() {
-                continue
-            }
-            let (code, before, after) = self.code_in(runes, at) else continue
-            var piece = current.take()
-            if at + after != end {
-                if let had = piece {
-                    if is_done {
-                        parts.push(had)
-                        is_done = false
-                        piece = some(Node.text(""))
-                    } else {
-                        piece = some(Node { contents: Node.text("").contents, extra: [had] })
-                    }
-                }
-                var next = piece ?? Node.text("")
-                next.contents = Node.text(text_of_runes(runes, at + after, end)).contents
-                piece = some(next)
-            }
-            var made = piece ?? Node.text("")
-            if not is_done {
-                match code {
-                    Color(c) => {
-                        made.style.color = made.style.color ?? some(c)
-                        is_done = true
-                    },
-                    Mark(i) => made.style.marks[i] = some(true),
-                    Reset => is_done = true,
-                }
-            }
-            current = some(made)
-            at -= before
-            end = at
-        }
-        if let last = current {
-            parts.push(last)
-        }
-        if parts.len() == 1 and end == 0 {
-            return parts[0].copy()
-        }
-        parts.reverse()
-        var out = Node.text(text_of_runes(runes, 0, end))
-        for p in parts {
-            out.add(p.copy())
-        }
-        return out
-    }
-
-    // The code at `at`, how much before `at` belongs to it, and how much from `at` on.
-    fn code_in(self, runes: List<rune>, at: usize) -> (Code, usize, usize)? {
-        let letter = runes[at + 1]
-        // The last of `§x§R§R§G§G§B§B`, whose digits are codes too.
-        if at >= 12 and runes[at - 12] == self.character and runes[at - 11] == 'x' {
-            var digits = String("#")
-            for i in 0usize..6 {
-                digits.push(runes[at - 9 + i * 2])
-            }
-            if let c = six_digits(digits) {
-                return some((Code.Color(c), 12, 2))
-            }
-        }
-        if letter == self.hex_character and at + 8 <= runes.len() {
-            if let c = six_digits("#{text_of_runes(runes, at + 2, at + 8)}") {
-                return some((Code.Color(c), 0, 8))
-            }
-        }
-        let i = code_at(letter) else return none
-        let code = if i < 16 { Code.Color(COLOR_VALUES[i]) } else if i < 21 { Code.Mark(mark_for(i)) } else { Code.Reset }
-        return some((code, 0, 2))
-    }
-
-    /// A component as text with codes. Only what a code can say is left.
-    pub fn write(self, n: Node) -> String {
-        var runs: List<(String, Style)> = []
-        n.runs(Style(), mut runs)
-        var out = String()
-        var color: i32? = none
-        var marks: [bool; 5] = [false; 5]
-        for (text, style) in runs {
-            let wanted: i32? = if let c = style.color { some(if self.writes_hex { c } else { nearest_color(c) }) } else { none }
-            var loses = false
-            for i in 0usize..5 {
-                loses = loses or (marks[i] and not (style.marks[i] ?? false))
-            }
-            // Nothing turns a decoration off but a color or a reset, which turn them all off.
-            if wanted != color or loses {
-                out.push_str(self.color_code(wanted))
-                marks = [false; 5]
-                color = wanted
-            }
-            for code in 16usize..21 {
-                let i = mark_for(code)
-                if (style.marks[i] ?? false) and not marks[i] {
-                    out.push_str("{self.character}{CODES[code..code + 1]}")
-                    marks[i] = true
-                }
-            }
-            out.push_str(text)
-        }
-        return out
-    }
-
-    fn color_code(self, color: i32?) -> String {
-        let c = color else return "{self.character}r"
-        if let name = color_name(c) {
-            let i = COLOR_NAMES.position(|n| n == name) ?? 0
-            return "{self.character}{CODES[i..i + 1]}"
-        }
-        let digits = "{c:06x}"
-        if not self.writes_x {
-            return "{self.character}{self.hex_character}{digits}"
-        }
-        var out = "{self.character}x"
-        for r in digits.runes() {
-            out.push(self.character)
-            out.push(r)
-        }
-        return out
-    }
-}
-
-// `#` and six digits as a color. `hex_color` would take a sign too.
-fn six_digits(text: String) -> i32? {
-    if text.len() != 7 or text.contains("+") or text.contains("-") {
-        return none
-    }
-    return hex_color(text)
-}
-
-fn text_of_runes(runes: List<rune>, from: usize, to: usize) -> String {
-    var out = String()
-    for i in from..to {
-        out.push(runes[i])
-    }
-    return out
-}
-
-// The places of a serializer's and its builder's numbers.
+// The places of their numbers.
 const CHARACTER: usize = 0
 const HEX_CHARACTER: usize = 1
 const WRITES_HEX: usize = 2
 const WRITES_X: usize = 3
 
-fn legacy_of(vm: Vm, this: Ref) -> Legacy ! Thrown {
+pub fn legacy_of(vm: Vm, this: Ref) -> Legacy ! Thrown {
     let character = try vm.get_i(this, CHARACTER)
+    let kept = vm.peek_r(this, LETTERS)
+    let letters: List<(rune, Code)>? = if kept == NULL { none } else { some(letters_in(try vm.text(kept))) }
     return Legacy {
+        letters: letters,
         character: rune.try_from(character) ?? '§',
         hex_character: rune.try_from(vm.peek_i(this, HEX_CHARACTER)) ?? '#',
         writes_hex: vm.peek_i(this, WRITES_HEX) != 0,
@@ -424,19 +250,39 @@ fn legacy_of(vm: Vm, this: Ref) -> Legacy ! Thrown {
     }
 }
 
+// The plugin's own letters, each with its number, what it is and its value: `99 c 16733525,114 r 0`.
+fn letters_in(text: String) -> List<(rune, Code)> {
+    var out: List<(rune, Code)> = []
+    for one in text.split(",") {
+        let words = one.split(" ")
+        if words.len() == 3 {
+            let value = i32.parse(words[2]) ?? 0
+            let code = if words[1] == "c" { Code.Color(value) } else if words[1] == "m" { Code.Mark(usize.wrap(value)) } else { Code.Reset }
+            out.push((rune.try_from(u32.parse(words[0]) ?? 0) ?? '§', code))
+        }
+    }
+    return out
+}
+
 fn new_legacy(vm: mut Vm, class: i32, character: i32, writes_hex: bool) -> Ref {
     let made = vm.new_object(class)
+    set_legacy(mut vm, made, character, writes_hex)
+    return made
+}
+
+fn set_legacy(vm: mut Vm, made: Ref, character: i32, writes_hex: bool) {
     vm.put_i(made, CHARACTER, character)
     vm.put_i(made, HEX_CHARACTER, 35)
     vm.put_i(made, WRITES_HEX, if writes_hex { 1 } else { 0 })
     vm.put_i(made, WRITES_X, if writes_hex { 1 } else { 0 })
-    return made
 }
 
 //@ net/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer.legacySection()Lnet/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer;
 pub fn legacy_section(vm: mut Vm) -> Ref {
-    // Paper has its own of these two, which write hex colors as Bungee does.
-    return new_legacy(mut vm, LEGACY_COMPONENT_SERIALIZER_IMPL, 167, true)
+    // Paper has its own of these two, which write hex colors as Bungee does. It's the same object each time.
+    let made = vm.single(LEGACY_COMPONENT_SERIALIZER_IMPL)
+    set_legacy(mut vm, made, 167, true)
+    return made
 }
 
 //@ net/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer.legacyAmpersand()Lnet/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer;
@@ -460,6 +306,10 @@ fn legacy_copy(vm: mut Vm, this: Ref, class: i32) -> Ref ! Thrown {
     for i in 0usize..4 {
         let v = vm.peek_l(this, i)
         vm.put_l(made, i, v)
+    }
+    for i in 0usize..3 {
+        let r = vm.peek_r(this, i)
+        vm.put_r(made, i, r)
     }
     return made
 }
@@ -503,18 +353,53 @@ pub fn legacy_x_format(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 //@ net/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer.deserialize(Ljava/lang/Object;)Lnet/kyori/adventure/text/Component;
 pub fn legacy_deserialize(vm: mut Vm, this: Ref, text: Ref) -> Ref ! Thrown {
     let n = (try legacy_of(vm, this)).read(try vm.text(text))
-    return new_component(mut vm, n)
+    let made = new_component(mut vm, n)
+    let links = vm.peek_r(this, LINKS)
+    if links != NULL {
+        if let find = vm.find_links {
+            return try find(mut vm, made, links)
+        }
+    }
+    return made
 }
 
 //@ net/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer.serialize(Lnet/kyori/adventure/text/Component;)Ljava/lang/String;
 //@ net/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer.serialize(Lnet/kyori/adventure/text/Component;)Ljava/lang/Object;
 pub fn legacy_serialize(vm: mut Vm, this: Ref, component: Ref) -> Ref ! Thrown {
-    let s = (try legacy_of(vm, this)).write(try node_of(vm, component))
+    let flattener = try vm.get_r(this, FLATTENER)
+    try need(mut vm, component, "input")
+    if flattener != NULL {
+        if let write = vm.write_flattened {
+            return try write(mut vm, this, flattener, component)
+        }
+    }
+    let n = try node_of(vm, component)
+    let said = with_words(mut vm, n)
+    let s = (try legacy_of(vm, this)).write(said)
     return vm.new_text(s)
 }
 
-// `PlainTextComponentSerializer`.
+/// What a component is as text with `§` codes by `legacySection()`, which is what the older methods of events
+/// and commands give, or null for null. Those of names over heads, teams and scoreboards are CraftBukkit's:
+/// `bukkit_text.coded_text`.
+pub fn section_text(vm: mut Vm, component: Ref) -> Ref ! Thrown {
+    if component == NULL {
+        return NULL
+    }
+    let section = legacy_section(mut vm)
+    return try legacy_serialize(mut vm, section, component)
+}
 
+/// The component those methods make of such a text, or null for null.
+pub fn section_component(vm: mut Vm, text: Ref) -> Ref ! Thrown {
+    if text == NULL {
+        return NULL
+    }
+    let section = legacy_section(mut vm)
+    return try legacy_deserialize(mut vm, section, text)
+}
+
+// `PlainTextComponentSerializer`.
 //@ net/kyori/adventure/text/serializer/plain/PlainTextComponentSerializer.plainText()Lnet/kyori/adventure/text/serializer/plain/PlainTextComponentSerializer;
 pub fn plain_text(vm: mut Vm) -> Ref {
     return vm.single(PLAIN_TEXT_COMPONENT_SERIALIZER_IMPL)
@@ -523,9 +408,16 @@ pub fn plain_text(vm: mut Vm) -> Ref {
 //@ net/kyori/adventure/text/serializer/plain/PlainTextComponentSerializer.serialize(Lnet/kyori/adventure/text/Component;)Ljava/lang/String;
 //@ net/kyori/adventure/text/serializer/plain/PlainTextComponentSerializer.serialize(Lnet/kyori/adventure/text/Component;)Ljava/lang/Object;
 pub fn plain_serialize(vm: mut Vm, this: Ref, component: Ref) -> Ref ! Thrown {
-    try vm.not_null(this)
+    let flattener = try vm.get_r(this, 0)
+    try need(mut vm, component, "component")
+    if flattener != NULL {
+        if let write = vm.write_flattened {
+            return try write(mut vm, this, flattener, component)
+        }
+    }
     let n = try node_of(vm, component)
-    return vm.new_text(n.plain())
+    let said = with_words(mut vm, n).plain()
+    return vm.new_text(said)
 }
 
 //@ net/kyori/adventure/text/serializer/plain/PlainTextComponentSerializer.deserialize(Ljava/lang/String;)Lnet/kyori/adventure/text/TextComponent;
@@ -551,9 +443,14 @@ fn form_of(vm: Vm, serializer: Ref) -> Form ! Thrown {
 
 //@ net/kyori/adventure/text/serializer/gson/GsonComponentSerializer.colorDownsamplingGson()Lnet/kyori/adventure/text/serializer/gson/GsonComponentSerializer;
 pub fn gson_named_colors(vm: mut Vm) -> Ref {
-    let made = vm.new_object(GSON_COMPONENT_SERIALIZER_IMPL)
-    vm.put_i(made, 0, 1)
-    return made
+    // The other one keeps it, so it's the same one each time.
+    let keeper = gson(mut vm)
+    if vm.peek_r(keeper, 0) == NULL {
+        let made = vm.new_object(GSON_COMPONENT_SERIALIZER_IMPL)
+        vm.put_i(made, 0, 1)
+        vm.put_r(keeper, 0, made)
+    }
+    return vm.peek_r(keeper, 0)
 }
 
 //@ net/kyori/adventure/text/serializer/gson/GsonComponentSerializer.serialize(Lnet/kyori/adventure/text/Component;)Ljava/lang/Object;

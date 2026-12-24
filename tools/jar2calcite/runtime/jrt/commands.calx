@@ -1,18 +1,21 @@
 module jrt.commands
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.bukkit_text.{quoted, red_component}
-import jrt.classes.{BRIGADIER_COMMAND, COMMAND_EXCEPTION, CRAFT_PLAYER, CRAFT_REMOTE_CONSOLE_COMMAND_SENDER, PLUGIN_COMMAND, SERVER_COMMAND_EXCEPTION, TAB_COMPLETER, TERMINAL_CONSOLE_COMMAND_SENDER, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.bukkit_text.{red_component}
+import jrt.classes.{BLOCK_PARSE_EXCEPTION, BRIGADIER_COMMAND, COMMAND_EXCEPTION, CRAFT_BLOCK_COMMAND_SENDER, CRAFT_PLAYER, CRAFT_REMOTE_CONSOLE_COMMAND_SENDER, ENTITY, LISTENING_SENDER, PLUGIN_COMMAND, SERVER_COMMAND_EXCEPTION, TAB_COMPLETER, UNSUPPORTED_OPERATION_EXCEPTION}
 import jrt.command_map.{ABOUT, ALIASES, GIVEN_ALIASES, LABEL, NAME, NEXT_LABEL, PERMISSION, PERMISSION_MESSAGE, REGISTERED, USAGE, commands_changed, known_commands, register, server_map}
 import jrt.event_parts.{from_codes}
 import jrt.events.{full_name, report}
 import jrt.game.{json_of, log_thrown, named_in, need, text_array, text_list, texts_in}
-import jrt.bukkit_text.{coded}
+import jrt.legacy.{section_text}
 import jrt.permissions.{allowed}
-import jrt.players.{everyone, name_text, send_json, send_text, uuid_of}
+import jrt.items.{tag_component}
+import jrt.outside.{LineRan, RunsAs}
+import jrt.players.{SENDER_BLOCK, everyone, is_console, name_text, send_json, send_text, uuid_of}
 import jrt.object.{text_of}
 import jrt.throwable.{init_both}
-import jrt.vm.{MESSAGE, Vm}
+import jrt.vm.{AskedLine, MESSAGE, Vm}
+import jrt.worlds.{AT, id_of, position}
 
 // Commands: the ones `plugin.yml` names and those a plugin makes, and running and completing them as
 // Paper does. `jrt.command_map` has where they're registered.
@@ -22,7 +25,7 @@ const EXECUTOR: usize = 9
 const COMPLETER: usize = 10
 const OWNER: usize = 11
 
-const NOT_ALLOWED: str = "I'm sorry, but you do not have permission to perform this command. Please contact the server administrators if you believe that this is in error."
+pub const NOT_ALLOWED: str = "I'm sorry, but you do not have permission to perform this command. Please contact the server administrators if you believe that this is in error."
 const FAILED_COMPLETING: str = "An internal error occurred while attempting to tab-complete this command"
 
 /// What `plugin.yml` says about a command.
@@ -179,11 +182,10 @@ fn execute(vm: mut Vm, command: Ref, who: Ref, label: String, args: Ref) -> bool
     return done
 }
 
-/// Runs a line without its `/` if it's one of the plugin's commands, and says whether it was. An
-/// exception is told to the sender and logged. A command they may not run isn't there for them, so the
-/// server answers as for any unknown one: recorded on Paper 26.4.1, which never shows a command's own
-/// `permission-message` here.
-pub fn run_line(vm: mut Vm, who: Ref, line: String) -> bool ! Thrown {
+// The plugin's command a line without its `/` begins with, with its label and arguments, or none if it isn't one
+// or `who` may not run it. A command they may not run isn't there for them, so the server answers as for any
+// unknown one: recorded on Paper 26.4.1, which never shows a command's own `permission-message` here.
+fn own_command(vm: mut Vm, who: Ref, line: String) -> (Ref, String, Ref)? ! Thrown {
     var words: List<String> = []
     for w in line.split(" ") {
         if not w.is_empty() {
@@ -191,30 +193,56 @@ pub fn run_line(vm: mut Vm, who: Ref, line: String) -> bool ! Thrown {
         }
     }
     if words.is_empty() {
-        return false
+        return none
     }
     let label = words[0].to_lower_root()
     let command = find_command(mut vm, label)
     if command == NULL or (try (vm.hooks.may_use_command)(mut vm, command, who)) == 0 {
-        return false
+        return none
     }
     // Brigadier reads the line itself, with every space in it.
     let rest = if let at = line.find(" ") { line[at + 1..].copy() } else { String() }
     let is_whole = vm.is_a(command, BRIGADIER_COMMAND) and not rest.trim().is_empty()
     let args = text_array(mut vm, if is_whole { [rest] } else { words[1..].copy() })
+    return some((command, label, args))
+}
+
+// Paper's `/help`, where the library has it, and whether that's what the line is.
+fn helps(vm: mut Vm, who: Ref, line: String) -> bool ! Thrown {
+    let help_lines = vm.types_help else return false
+    let words = line.split_whitespace()
+    if words.is_empty() or not ["help", "?", "bukkit:help", "bukkit:?"].any(|n| n == words[0].to_lower_root()) or find_command(mut vm, words[0].to_lower_root()) != NULL {
+        return false
+    }
+    for said in try help_lines(mut vm, who, words[1..].copy()) {
+        try send_text(mut vm, who, said)
+    }
+    return true
+}
+
+/// Runs a line without its `/` if it's one of the plugin's commands. An exception is logged with `outer`, the
+/// outermost command that runs, as recorded on Paper 26.4.1, and whoever gave that one is the caller's to tell.
+pub fn run_line(vm: mut Vm, who: Ref, line: String, outer: String) -> LineRan ! Thrown {
+    let (command, label, args) = (try own_command(mut vm, who, line)) else {
+        return if try helps(mut vm, who, line) { LineRan.Done } else { LineRan.Unknown }
+    }
     match run_any(mut vm, command, who, label, args, line) {
-        ok(_) => {},
+        ok(_) => return LineRan.Done,
         err(e) => {
             if e.passes() {
                 fail e
             }
             let why = vm.caught(e)
-            report(mut vm, "ERROR", "Command exception: /{line}", Thrown.Ex(why), SERVER_COMMAND_EXCEPTION, [command, who, args])
-            // As recorded on Paper 26.4.1: what failed shows when the player points at it, and not why.
-            let said = try vm.text(vm.peek_r(why, MESSAGE))
-            try send_json(mut vm, who, "\{\"text\":\"\",\"extra\":[\{\"translate\":\"command.failed\",\"hover_event\":\{\"action\":\"show_text\",\"value\":{quoted(said)}\}\}],\"color\":\"red\"\}")
+            report(mut vm, "ERROR", "Command exception: /{outer}", Thrown.Ex(why), SERVER_COMMAND_EXCEPTION, [command, who, args])
+            return LineRan.Threw(try vm.text(vm.peek_r(why, MESSAGE)))
         },
     }
+}
+
+// The same with no command around it, which lets out what it throws. Whether it's one of the plugin's.
+fn run_asked(vm: mut Vm, asked: AskedLine) -> bool ! Thrown {
+    let (command, label, args) = (try own_command(mut vm, asked.who, asked.line)) else return false
+    _ = try run_any(mut vm, command, asked.who, label, args, asked.line)
     return true
 }
 
@@ -299,6 +327,7 @@ fn player_names(vm: mut Vm, args: Ref) -> List<String> ! Thrown {
 /// What completes a line without its `/`, or nothing if it isn't one of the plugin's commands, or they
 /// may not run it.
 pub fn complete_line(vm: mut Vm, who: Ref, line: String) -> List<String> ! Thrown {
+    vm.completed = none
     let words = line.split(" ")
     let label = words[0].to_lower_root()
     let command = find_command(mut vm, label)
@@ -307,8 +336,15 @@ pub fn complete_line(vm: mut Vm, who: Ref, line: String) -> List<String> ! Throw
     }
     let args = text_array(mut vm, words[1..])
     match complete_any(mut vm, command, who, label, args) {
-        ok(all) => return all,
+        ok(all) => {
+            // One that completed another inside its own answer said only that one's words.
+            if vm.class_at(command) != BRIGADIER_COMMAND {
+                vm.completed = none
+            }
+            return all
+        },
         err(e) => {
+            vm.completed = none
             let name = try name_text(mut vm, who)
             log_thrown(mut vm, "ERROR", "Exception when {name} attempted to tab complete /{line}", e)
             try send_json(mut vm, who, red_component(FAILED_COMPLETING))
@@ -317,30 +353,222 @@ pub fn complete_line(vm: mut Vm, who: Ref, line: String) -> List<String> ! Throw
     }
 }
 
-/// `Bukkit.dispatchCommand`: the plugin's own command now, or another as whoever it's for once this is
-/// over.
+/// `Bukkit.dispatchCommand`: the plugin's own command or another. As in the game, and as recorded on Paper
+/// 26.4.1, it runs before this returns if no command runs. If one does, as in an `onCommand` or an event a
+/// command set off, it goes into that one's queue and runs once this call is over (D2905). Either way the answer
+/// is whether it's a command they have.
 pub fn dispatch(vm: mut Vm, who: Ref, line: String) -> bool ! Thrown {
     let given = line.trim_prefix("/").copy()
-    if try run_line(mut vm, who, given) {
+    let is_own = (try own_command(mut vm, who, given)) != none
+    let by: RunsAs? = if is_own { none } else { some(try others_as(mut vm, who, given)) }
+    if vm.runs_own {
+        if let b = by {
+            if not try can_run(mut vm, b, given) {
+                return false
+            }
+        }
+        vm.asked_lines.push(AskedLine { who: who, line: given })
         return true
     }
+    let listens = vm.is_a(who, LISTENING_SENDER)
+    if is_own or listens {
+        if let b = by {
+            if not try can_run(mut vm, b, given) {
+                return false
+            }
+        }
+        if vm.host.command_turn(vm.next_turn) {
+            vm.turns.push((vm.next_turn, AskedLine { who: who, line: given }))
+            vm.next_turn += 1
+            vm.takes_turn = some(take_turn)
+            return true
+        }
+        // No command runs, so what's left here was dropped with a queue that ended.
+        vm.turns.clear()
+    }
+    if let b = by {
+        return try other_line(mut vm, who, b, given)
+    }
+    try at_once(mut vm, who, given)
+    return true
+}
+
+// Whether `by` has the command of a line that isn't the plugin's, for one that has to wait. One that can't be read
+// never does.
+fn can_run(vm: mut Vm, by: RunsAs, line: String) -> bool ! Thrown {
+    let seen = vm.host.check(by, line)
+    if let fault = seen.fault {
+        fail unread(mut vm, line, fault)
+    }
+    return seen.known
+}
+
+// What `dispatchCommand` throws for a line that can't be read, as recorded on Paper 26.4.1. Nobody's told.
+fn unread(vm: mut Vm, line: String, fault: String) -> Thrown {
+    // The cause is Brigadier's own, which a plugin may not have. It's only here to be printed.
+    vm.classes[usize.wrap(BLOCK_PARSE_EXCEPTION)].name = "com/mojang/brigadier/exceptions/CommandSyntaxException"
+    let cause = vm.new_throwable(BLOCK_PARSE_EXCEPTION, fault)
+    let e = vm.new_object(COMMAND_EXCEPTION)
+    let text = vm.new_text("Unhandled exception executing '{line}' in org.bukkit.craftbukkit.command.VanillaCommandWrapper({line.split(" ")[0]})")
+    init_both(mut vm, e, text, cause)
+    return Thrown.Ex(e)
+}
+
+// Runs the plugin's own command with no command around it. What it gives while it runs waits until it's over, and
+// goes before what waited already, in its order, as the game's queue has it. What any of them throws ends all of it
+// and goes out to who asked for the first, and nothing's logged and nobody told, as recorded on Paper 26.4.1.
+fn at_once(vm: mut Vm, who: Ref, line: String) ! Thrown {
+    var waiting: List<AskedLine> = [AskedLine { who: who, line: line.copy() }]
+    while let next = waiting.pop() {
+        vm.runs_own = true
+        vm.asked_lines.clear()
+        let is_own = match run_asked(mut vm, next) {
+            ok(one) => one,
+            err(e) => {
+                vm.runs_own = false
+                vm.asked_lines.clear()
+                fail e
+            },
+        }
+        vm.runs_own = false
+        var asked = vm.asked_lines.copy()
+        vm.asked_lines.clear()
+        if not is_own {
+            let by = try others_as(mut vm, next.who, next.line)
+            _ = try other_line(mut vm, next.who, by, next.line)
+        }
+        while let last = asked.pop() {
+            waiting.push(last)
+        }
+    }
+}
+
+/// The plugin's own turn `number` in the queue of a command that runs (`dispatch`), `outer` the first of them.
+pub fn take_turn(vm: mut Vm, number: i64, outer: String) -> LineRan ! Thrown {
+    let at = vm.turns.position(|t| t.0 == number) else return LineRan.Done
+    let (_, asked) = vm.turns.remove(at)
+    let ran = try run_line(mut vm, asked.who, asked.line, outer)
+    if ran == LineRan.Unknown {
+        let by = try others_as(mut vm, asked.who, asked.line)
+        _ = try other_line(mut vm, asked.who, by, asked.line)
+        return LineRan.Done
+    }
+    return ran
+}
+
+// Whom the server takes `who` for.
+fn others_as(vm: mut Vm, who: Ref, line: String) -> RunsAs ! Thrown {
+    if let by = try runs_as(vm, who) {
+        return by
+    }
+    let kind = vm.class_name(vm.class_at(who))
+    fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Calcite can't run another plugin's command as a {kind}: /{line}")
+}
+
+// Counts a command for `say_waits`. One in a running command's queue waits on Paper too.
+fn count_wait(vm: mut Vm, line: String, waits: String?) {
+    if waits == some("command") {
+        return
+    }
+    vm.given_alone += 1
+    if let why = waits {
+        let what = "{why} /{line.split(" ")[0]}"
+        let n = (vm.late_commands.get(what) ?? 0) + 1
+        vm.late_commands.insert(what, n)
+    }
+}
+
+/// As the server stops: how often a command waited that Paper would have run before `dispatchCommand` returned. Only
+/// for a plugin converted with `--traces`, to find out whether it matters (D2905).
+pub fn say_waits(vm: mut Vm) {
+    if not vm.shows_calls {
+        return
+    }
+    var all = 0
+    var parts: List<String> = []
+    for (what, n) in vm.late_commands {
+        all += n
+        parts.push("; {what} {n}")
+    }
+    vm.host.log("INFO", "Commands that waited: {all} of {vm.given_alone}{parts.join("")}")
+}
+
+// Runs a command that isn't the plugin's. Where the server can't run it before this call is over although no
+// command runs, that's logged once for each command and reason, as what the plugin reads next isn't what it
+// would be on Paper then.
+fn other_line(vm: mut Vm, who: Ref, by: RunsAs, line: String) -> bool ! Thrown {
+    let listens = vm.is_a(who, LISTENING_SENDER)
+    let ran = vm.host.run_now(by, line, listens)
+    if let fault = ran.fault {
+        fail unread(mut vm, line, fault)
+    }
+    if vm.shows_calls and ran.known {
+        count_wait(mut vm, line, ran.waits)
+    }
+    if let why = ran.waits {
+        let word = line.split(" ")[0].copy()
+        let once = "{word} {why}"
+        if why != "command" and not vm.waited_for.contains(once) {
+            vm.waited_for.insert(once)
+            let reason = match why {
+                "heard" => String("a plugin listens to something it can set off"),
+                "before" => String("one given before it waits"),
+                "packets" => String("a plugin intercepts what clients are sent"),
+                "plugin" => String("it's another plugin's"),
+                "busy" => String("the server is in the middle of something"),
+                _ => "of {why}",
+            }
+            vm.host.log("DEBUG", "/{word} runs once this call of the plugin is over, not before dispatchCommand returns, because {reason}")
+        }
+    }
+    let listener = if listens { vm.peek_r(who, 0) } else { NULL }
+    for tag in ran.said {
+        let told = tag_component(mut vm, some(tag.copy()))
+        try (vm.hooks.accept)(mut vm, listener, told)
+    }
+    return ran.known
+}
+
+// As whom the server runs a command for `who`, or `none` where it can't.
+fn runs_as(vm: Vm, who: Ref) -> RunsAs? ! Thrown {
     let class = try vm.class_of(who)
-    if class == TERMINAL_CONSOLE_COMMAND_SENDER or class == CRAFT_REMOTE_CONSOLE_COMMAND_SENDER {
-        return vm.host.run_console(given)
+    if is_console(vm, who) or class == CRAFT_REMOTE_CONSOLE_COMMAND_SENDER {
+        return some(RunsAs.Console)
     }
     if class == CRAFT_PLAYER {
-        let id = try uuid_of(vm, who)
-        return vm.host.run_as(id, given)
+        return some(RunsAs.Player(try uuid_of(vm, who)))
     }
-    let kind = vm.class_name(class)
-    fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Calcite can't run another plugin's command as a {kind}: /{given}")
+    if class == CRAFT_BLOCK_COMMAND_SENDER {
+        let block = vm.peek_r(who, SENDER_BLOCK)
+        let at = try position(vm, block)
+        let world = try id_of(vm, vm.peek_r(block, AT))
+        return some(RunsAs.Block(world, at))
+    }
+    if vm.is_a(who, ENTITY) {
+        return some(RunsAs.Entity(try uuid_of(vm, who)))
+    }
+    return none
+}
+
+//@ org/bukkit/Bukkit.createCommandSender(Ljava/util/function/Consumer;)Lorg/bukkit/command/CommandSender;
+pub fn create_sender(vm: mut Vm, listener: Ref) -> Ref {
+    let o = vm.new_object(LISTENING_SENDER)
+    vm.put_r(o, 0, listener)
+    return o
+}
+
+//@ org/bukkit/Server.createCommandSender(Ljava/util/function/Consumer;)Lorg/bukkit/command/CommandSender;
+pub fn create_sender_of(vm: mut Vm, _this: Ref, listener: Ref) -> Ref {
+    return create_sender(mut vm, listener)
 }
 
 //@ org/bukkit/command/CommandMap.dispatch(Lorg/bukkit/command/CommandSender;Ljava/lang/String;)Z
 pub fn dispatch_in(vm: mut Vm, this: Ref, who: Ref, line: Ref) -> bool ! Thrown {
     try vm.not_null(this)
     let text = try vm.text(line)
-    return try run_line(mut vm, who, text)
+    let (command, label, args) = (try own_command(mut vm, who, text)) else return false
+    _ = try run_any(mut vm, command, who, label, args, text)
+    return true
 }
 
 //@ org/bukkit/command/CommandMap.tabComplete(Lorg/bukkit/command/CommandSender;Ljava/lang/String;)Ljava/util/List;
@@ -517,8 +745,8 @@ pub fn set_permission(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
 
 //@ org/bukkit/command/Command.getPermissionMessage()Ljava/lang/String;
 pub fn get_permission_message(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let json = try json_of(vm, try vm.get_r(this, PERMISSION_MESSAGE))
-    return if let j = json { vm.new_text(coded(j)) } else { NULL }
+    let held = try vm.get_r(this, PERMISSION_MESSAGE)
+    return try section_text(mut vm, held)
 }
 
 //@ org/bukkit/command/Command.setPermissionMessage(Ljava/lang/String;)Lorg/bukkit/command/Command;

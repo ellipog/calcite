@@ -1,0 +1,244 @@
+module jrt.profile_lookups
+
+import jrt.access_lists.{field}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{PROFILE_UPDATE}
+import jrt.futures.{supply_async}
+import jrt.ids.{new_uuid}
+import jrt.jobs.{exchange}
+import jrt.outside.{Uuid}
+import jrt.players.{offline_uuid}
+import jrt.profiles.{clone, complete_from_cache, get_id, get_name, has_textures, is_complete, new_property, set_id, set_looks, set_name}
+import jrt.vm.{Vm}
+import jrt.waits.{HttpAsk, PROFILE_FRAME}
+import std.json.{Json, parse}
+
+// What a profile lacks, from Mojang's services, which know every player by name and by UUID. On Paper too
+// such a call waits for the web, so plugins make it off the server's thread or take `update`'s future.
+//
+// A server in offline mode has nobody checked, so there a name's UUID comes from the name alone.
+
+const BY_NAME: str = "https://api.mojang.com/users/profiles/minecraft/"
+const BY_ID: str = "https://sessionserver.mojang.com/session/minecraft/profile/"
+
+/// What a profile is missing that's being asked for.
+const THE_ID: i32 = 0
+const THE_REST: i32 = 1
+
+/// What the services say at an address, or `none` for nobody or no answer.
+//~ pausable
+fn told_at(vm: mut Vm, url: own String) -> Json? ! Thrown {
+    let ask = HttpAsk { method: "GET", url: url, headers: [], body: [], follow: true, timeout: 0 }
+    match exchange(mut vm, ask, false) {
+        ok(Answered(a)) => {
+            if a.status != 200 {
+                return none
+            }
+            let text = String.from_utf8(a.body.copy()) else return none
+            return if let ok(said) = parse(text) { some(said) } else { none }
+        },
+        ok(_) => return none,
+        err(e) => {
+            // One that can't be waited for any longer is as good as none.
+            _ = try vm.landed(e)
+            return none
+        },
+    }
+}
+
+/// Whether a name can be somebody's, which keeps anything else out of an address.
+fn is_name(name: String) -> bool {
+    return not name.is_empty() and name.len() <= 25 and name.to_bytes().all(|b| (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'_')
+}
+
+/// A UUID's halves from its 32 digits.
+fn halves(digits: String) -> (i64, i64)? {
+    let plain = digits.replace("-", "")
+    if plain.len() != 32 {
+        return none
+    }
+    let high = u64.parse_radix(plain[..16], 16) else return none
+    let low = u64.parse_radix(plain[16..], 16) else return none
+    return some((i64.wrap(high), i64.wrap(low)))
+}
+
+fn undashed(vm: Vm, id: Ref) -> String ! Thrown {
+    return "{u64.wrap(try vm.get_l(id, 0)):016x}{u64.wrap(try vm.get_l(id, 1)):016x}"
+}
+
+/// Gives the profile the UUID and the name in `said`.
+fn take_person(vm: mut Vm, profile: Ref, said: Json) ! Thrown {
+    if let digits = (said.get("id") ?? Json.Null).as_str() {
+        if let (high, low) = halves(digits) {
+            let id = new_uuid(mut vm, high, low)
+            _ = try set_id(mut vm, profile, id)
+        }
+    }
+    if let name = (said.get("name") ?? Json.Null).as_str() {
+        let text = vm.new_text(name)
+        _ = try set_name(mut vm, profile, text)
+    }
+}
+
+/// Gives it the skin and whatever else the services say somebody has.
+fn take_properties(vm: mut Vm, profile: Ref, said: Json) ! Thrown {
+    var all: List<Ref> = []
+    if let Json.Array(list) = said.get("properties") ?? Json.Null {
+        for one in list {
+            let name = (one.get("name") ?? Json.Null).as_str() ?? ""
+            let value = (one.get("value") ?? Json.Null).as_str() ?? ""
+            let signature: String? = (one.get("signature") ?? Json.Null).as_str()
+            all.push(new_property(mut vm, name, value, signature))
+        }
+    }
+    try set_looks(mut vm, profile, all)
+}
+
+/// Asks for the UUID if there's only a name, and then for the rest. `anew` asks for that whatever there
+/// is already, and otherwise it's for the textures alone.
+//~ pausable
+fn fill(vm: mut Vm, given: Ref, textures: bool, online: bool, anew: bool) -> Ref ! Thrown {
+    var profile = given
+    var step = THE_ID
+    var is_asked = false
+    if let f = vm.back_to(PROFILE_FRAME) {
+        profile = f.refs[0]
+        step = i32.wrap(f.prims[0])
+        is_asked = true
+    } else if anew {
+        profile = try clone(mut vm, given)
+    } else {
+        _ = try complete_from_cache(mut vm, given)
+    }
+    let shown = try get_name(vm, profile)
+    let name = if shown == NULL { String() } else { try vm.text(shown) }
+    if step == THE_ID and (is_asked or ((try get_id(vm, profile)) == NULL and is_name(name))) {
+        if online or is_asked {
+            match told_at(mut vm, "{BY_NAME}{name}") {
+                ok(some(said)) => try take_person(mut vm, profile, said),
+                ok(none) => _ = 0,
+                err(e) => fail vm.leave(e, PROFILE_FRAME, [profile], [i64(THE_ID)]),
+            }
+        } else {
+            let who = offline_uuid(name)
+            let id = new_uuid(mut vm, who.most, who.least)
+            _ = try set_id(mut vm, profile, id)
+        }
+        is_asked = false
+    }
+    let id = try get_id(vm, profile)
+    let is_wanted = anew or (textures and online and not (try has_textures(vm, profile)))
+    if is_asked or (id != NULL and is_wanted) {
+        let url = if id == NULL { String() } else { "{BY_ID}{try undashed(vm, id)}?unsigned=false" }
+        match told_at(mut vm, url) {
+            ok(some(said)) => {
+                try take_person(mut vm, profile, said)
+                try take_properties(mut vm, profile, said)
+            },
+            ok(none) => _ = 0,
+            err(e) => fail vm.leave(e, PROFILE_FRAME, [profile], [i64(THE_REST)]),
+        }
+    }
+    return profile
+}
+
+fn is_online(vm: Vm) -> bool {
+    let set = vm.host.settings()
+    return (field(set, "online-mode").as_int() ?? 0) != 0 or (field(set, "velocity").as_int() ?? 0) != 0
+}
+
+//@ com/destroystokyo/paper/profile/PlayerProfile.completeFromCache()Z
+pub fn known_here(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let online = is_online(vm)
+    return try known_as(mut vm, this, online)
+}
+
+/// Where accounts aren't checked, a name is enough to know the ID.
+//@ com/destroystokyo/paper/profile/PlayerProfile.completeFromCache(Z)Z
+pub fn known_as(vm: mut Vm, this: Ref, online: bool) -> bool ! Thrown {
+    _ = try complete_from_cache(mut vm, this)
+    let name = try get_name(vm, this)
+    if not online and name != NULL and (try get_id(vm, this)) == NULL {
+        let who = offline_uuid(try vm.text(name))
+        let id = new_uuid(mut vm, who.most, who.least)
+        _ = try set_id(mut vm, this, id)
+    }
+    return try is_complete(vm, this)
+}
+
+//@ com/destroystokyo/paper/profile/PlayerProfile.completeFromCache(ZZ)Z
+pub fn known_by(vm: mut Vm, this: Ref, _lookup: bool, online: bool) -> bool ! Thrown {
+    return try known_as(mut vm, this, online)
+}
+
+//@ com/destroystokyo/paper/profile/PlayerProfile.complete(ZZ)Z
+//~ pausable
+pub fn complete_as(vm: mut Vm, this: Ref, textures: bool, online: bool) -> bool ! Thrown {
+    try vm.not_null(this)
+    if not vm.goes_on() and (try is_complete(vm, this)) and (not textures or (try has_textures(vm, this))) {
+        return true
+    }
+    _ = try fill(mut vm, this, textures, online, false)
+    return try is_complete(vm, this)
+}
+
+//@ com/destroystokyo/paper/profile/PlayerProfile.complete(Z)Z
+//~ pausable
+pub fn complete_with(vm: mut Vm, this: Ref, textures: bool) -> bool ! Thrown {
+    let online = is_online(vm)
+    return try complete_as(mut vm, this, textures, online)
+}
+
+//@ com/destroystokyo/paper/profile/PlayerProfile.complete()Z
+//~ pausable
+pub fn complete(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return try complete_with(mut vm, this, true)
+}
+
+/// Another profile, with what's true of the player now. For nobody the services know it's equal to this one.
+//@ com/destroystokyo/paper/profile/PlayerProfile.update()Ljava/util/concurrent/CompletableFuture;
+//@ org/bukkit/profile/PlayerProfile.update()Ljava/util/concurrent/CompletableFuture;
+//~ pausable
+pub fn update(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var work = NULL
+    if not vm.goes_on() {
+        let copied = try clone(mut vm, this)
+        work = vm.new_object(PROFILE_UPDATE)
+        vm.put_r(work, 0, copied)
+    }
+    return try supply_async(mut vm, work)
+}
+
+//@ calcite/ProfileUpdate.get()Ljava/lang/Object;
+//~ pausable
+pub fn updated(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let from = try vm.get_r(this, 0)
+    return try fill(mut vm, from, true, true, true)
+}
+
+/// The UUID a server in offline mode gives a name.
+pub fn id_without_account(vm: mut Vm, name: String) -> Ref {
+    let who: Uuid = offline_uuid(name)
+    return new_uuid(mut vm, who.most, who.least)
+}
+
+//@ org/bukkit/Server.getPlayerUniqueId(Ljava/lang/String;)Ljava/util/UUID;
+//~ pausable
+pub fn id_by_name(vm: mut Vm, _this: Ref, name: Ref) -> Ref ! Thrown {
+    let text = try vm.text(name)
+    if not vm.goes_on() {
+        if let who = vm.host.find_player(text) {
+            return new_uuid(mut vm, who.most, who.least)
+        }
+        if not is_online(vm) {
+            return id_without_account(mut vm, text)
+        }
+        if not is_name(text) {
+            return NULL
+        }
+    }
+    let said = (try told_at(mut vm, "{BY_NAME}{text}")) else return NULL
+    let digits = (said.get("id") ?? Json.Null).as_str() else return NULL
+    let (high, low) = halves(digits) else return NULL
+    return new_uuid(mut vm, high, low)
+}

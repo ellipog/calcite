@@ -2,20 +2,24 @@ module jrt.brigadier
 
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.bukkit_text.{quoted}
-import jrt.classes.{BASIC_COMMAND_WRAPPER, BRIGADIER_COMMAND, COMMANDS_EVENT, COMMANDS_EVENT_TYPE, COMMAND_SOURCE, COMPONENT_MESSAGE, CRAFT_PLAYER, LIFECYCLE_HANDLER, LIFECYCLE_MANAGER, LINKED_HASH_SET, MESSAGE_SERIALIZER, PAPER_COMMANDS, PENDING_COMMAND, REGISTRAR_CAUSE}
+import jrt.classes.{BASIC_COMMAND_WRAPPER, BRIGADIER_COMMAND, COMMANDS_EVENT, COMMANDS_EVENT_TYPE, COMMAND_SOURCE, COMPONENT_MESSAGE, ENTITY, LIFECYCLE_HANDLER, LIFECYCLE_MANAGER, LINKED_HASH_SET, MESSAGE_SERIALIZER, NULL_POINTER_EXCEPTION, PAPER_COMMANDS, PENDING_COMMAND, REGISTRAR_CAUSE}
+import jrt.command_checks.{NODE, check_command}
 import jrt.command_map.{ABOUT, ALIASES, register, server_map}
 import jrt.commands.{init_named}
 import jrt.enums_bukkit.{known}
 import jrt.events.{full_name}
 import jrt.game.{add_to, all_plugins, component, elements, json_of, listed, log_thrown, need, text_list, texts_in}
 import jrt.legacy.{plain_serialize, plain_text}
+import jrt.locations.{new_location, spot}
 import jrt.object.{new_table, table_put}
-import jrt.outside.{Place}
+import jrt.outside.{Completed}
 import jrt.permissions.{allowed}
 import jrt.players.{location, send_json}
+import jrt.text_tags.{json_tag}
 import jrt.futures.{future_join}
 import jrt.vm.{PLUGIN_DESCRIPTION, PLUGIN_NAME, Vm}
-import jrt.worlds.{location_at}
+import jrt.world_state.{get_spawn}
+import jrt.worlds.{world_ref}
 
 // Paper's commands: a plugin takes part in the `COMMANDS` lifecycle event, and registers trees of Mojang's
 // Brigadier or a `BasicCommand` with the `Commands` it's given. Brigadier itself is Mojang's library as it
@@ -157,15 +161,16 @@ pub fn bring_event(vm: mut Vm) {
     vm.put_r(commands, 1, NULL)
 }
 
-// `Commands`.
+// `Commands`. Its two functions' names are no words: a word in a text here, as `argument` is in some below,
+// would count as a call to them, and bring Brigadier into every plugin.
 
 //@ io/papermc/paper/command/brigadier/Commands.literal(Ljava/lang/String;)Lcom/mojang/brigadier/builder/LiteralArgumentBuilder;
-pub fn literal(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+pub fn literal_builder(vm: mut Vm, name: Ref) -> Ref ! Thrown {
     return try (vm.hooks.new_literal)(mut vm, name)
 }
 
 //@ io/papermc/paper/command/brigadier/Commands.argument(Ljava/lang/String;Lcom/mojang/brigadier/arguments/ArgumentType;)Lcom/mojang/brigadier/builder/RequiredArgumentBuilder;
-pub fn argument(vm: mut Vm, name: Ref, kind: Ref) -> Ref ! Thrown {
+pub fn argument_builder(vm: mut Vm, name: Ref, kind: Ref) -> Ref ! Thrown {
     return try (vm.hooks.new_argument)(mut vm, name, kind)
 }
 
@@ -249,6 +254,7 @@ pub fn register_node(vm: mut Vm, this: Ref, node: Ref, about: Ref, aliases: Ref)
 
 fn register_for(vm: mut Vm, plugin: Ref, node: Ref, about: Ref, aliases: Ref) -> Ref ! Thrown {
     try vm.not_null(node)
+    try check_command(mut vm, plugin, node)
     // One of its own, so commands of one name don't become one tree.
     let own_one = try (vm.hooks.new_dispatcher)(mut vm)
     let root = try (vm.hooks.dispatcher_root)(mut vm, own_one)
@@ -384,26 +390,31 @@ pub fn may_use(vm: mut Vm, this: Ref, who: Ref) -> bool ! Thrown {
 
 // Running one.
 
-/// The places of a `BrigadierCommand` and a `BasicCommandWrapper` after a command's own.
+/// The places of a `BrigadierCommand`'s dispatcher and what a `BasicCommandWrapper` is around, after a
+/// command's own. `NODE` is the one after.
 const DISPATCHER: usize = 9
-const NODE: usize = 10
 const BASIC: usize = 9
 
-const SENDER: usize = 0
-const EXECUTOR: usize = 1
-const WHERE: usize = 2
+/// The places of a `CommandSource`'s sender, who it's run as and where.
+pub const SENDER: usize = 0
+pub const EXECUTOR: usize = 1
+pub const WHERE: usize = 2
 
-fn new_source(vm: mut Vm, who: Ref) -> Ref ! Thrown {
+/// The source a command of `who`'s has: an entity where it is, and the console where players spawn.
+pub fn new_source(vm: mut Vm, who: Ref) -> Ref ! Thrown {
     let o = vm.new_object(COMMAND_SOURCE)
     vm.put_r(o, SENDER, who)
-    if vm.is_a(who, CRAFT_PLAYER) {
+    if vm.is_a(who, ENTITY) {
         vm.put_r(o, EXECUTOR, who)
         let at = try location(mut vm, who)
         vm.put_r(o, WHERE, at)
-    } else {
-        let at = location_at(mut vm, Place { world: "minecraft:overworld", x: 0.0, y: 0.0, z: 0.0 })
-        vm.put_r(o, WHERE, at)
+        return o
     }
+    let world = world_ref(mut vm, "minecraft:overworld")
+    let spawn = try get_spawn(mut vm, world)
+    let place = try spot(vm, spawn)
+    let at = new_location(mut vm, world, place, 0.0, 0.0)
+    vm.put_r(o, WHERE, at)
     return o
 }
 
@@ -434,11 +445,17 @@ fn with(vm: mut Vm, this: Ref, at: usize, to: Ref) -> Ref ! Thrown {
 
 //@ io/papermc/paper/command/brigadier/CommandSourceStack.withLocation(Lorg/bukkit/Location;)Lio/papermc/paper/command/brigadier/CommandSourceStack;
 pub fn source_at(vm: mut Vm, this: Ref, to: Ref) -> Ref ! Thrown {
+    if to == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"org.bukkit.Location.x()\" because \"location\" is null")
+    }
     return try with(mut vm, this, WHERE, to)
 }
 
 //@ io/papermc/paper/command/brigadier/CommandSourceStack.withExecutor(Lorg/bukkit/entity/Entity;)Lio/papermc/paper/command/brigadier/CommandSourceStack;
 pub fn source_as(vm: mut Vm, this: Ref, to: Ref) -> Ref ! Thrown {
+    if to == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Executor cannot be null.")
+    }
     return try with(mut vm, this, EXECUTOR, to)
 }
 
@@ -520,16 +537,22 @@ fn translated(text: String) -> String {
     return quoted(text)
 }
 
+// A message as the text component a client is shown, or none for null.
+fn message_json(vm: mut Vm, message: Ref) -> String? ! Thrown {
+    if vm.is_a(message, COMPONENT_MESSAGE) {
+        return try json_of(vm, vm.peek_r(message, 0))
+    }
+    if message == NULL {
+        return none
+    }
+    let held = try (vm.hooks.message_string)(mut vm, message)
+    return some(translated(try vm.text(held)))
+}
+
 // Says what's wrong with a line and where, as Minecraft does.
 fn tell_syntax(vm: mut Vm, who: Ref, why: Ref) ! Thrown {
     let raw = try (vm.hooks.syntax_message)(mut vm, why)
-    var message = String("\"\"")
-    if vm.is_a(raw, COMPONENT_MESSAGE) {
-        message = (try json_of(vm, vm.peek_r(raw, 0))) ?? "\"\""
-    } else if raw != NULL {
-        let held = try (vm.hooks.message_string)(mut vm, raw)
-        message = translated(try vm.text(held))
-    }
+    let message = (try message_json(mut vm, raw)) ?? "\"\""
     try send_json(mut vm, who, "\{\"text\":\"\",\"extra\":[{message}],\"color\":\"red\"\}")
     let held = try (vm.hooks.syntax_input)(mut vm, why)
     let cursor = try (vm.hooks.syntax_cursor)(mut vm, why)
@@ -596,12 +619,21 @@ pub fn complete(vm: mut Vm, this: Ref, who: Ref, _label: Ref, args: Ref) -> Ref 
     let list = try (vm.hooks.suggestion_list)(mut vm, found)
     // Bukkit's completions take the last word's place, and Brigadier's may start before it.
     let word = if let at = line.find_last(" ") { at + 1 } else { 0 }
+    let number_class = vm.find_class("com/mojang/brigadier/suggestion/IntegerSuggestion") ?? -1
+    let first = line.split(" ")[0].utf16_len() + 1
+    // The client is sent each as Brigadier has it: they all start at one place of the line.
+    var whole = Completed { from: 0, options: [] }
     var out: List<String> = []
     for s in try elements(mut vm, list) {
         let held = try (vm.hooks.suggestion_text)(mut vm, s)
         let shown = try vm.text(held)
         let range = try (vm.hooks.suggestion_range)(mut vm, s)
         let start = usize.wrap(try (vm.hooks.range_start)(mut vm, range))
+        let about = try (vm.hooks.suggestion_tooltip)(mut vm, s)
+        let tooltip = try message_json(mut vm, about)
+        let number: i32? = if number_class >= 0 and vm.is_a(s, number_class) { some(try (vm.hooks.suggestion_number)(mut vm, s)) } else { none }
+        whole.from = start - start.min(first)
+        whole.options.push((shown.copy(), if let json = tooltip { some(json_tag(json)) } else { none }, number))
         if start < word and line.to_bytes().all(|b| b < 128) {
             let typed = line[start..word].copy()
             if shown.starts_with(typed) {
@@ -611,6 +643,7 @@ pub fn complete(vm: mut Vm, this: Ref, who: Ref, _label: Ref, args: Ref) -> Ref 
         }
         out.push(shown)
     }
+    vm.completed = some(whole)
     return text_list(mut vm, out)
 }
 

@@ -336,6 +336,7 @@ Os [registros](registries.md) adicionam receitas quando um plugin carrega. Uma c
 | --- | --- |
 | `recipe_add`, `recipe_remove` | Adiciona uma receita, escrita como em um pacote de dados, ou tira qualquer uma. |
 | `recipe_reset` | Volta às dos pacotes de dados. |
+| `brew_mix_add`, `brew_mix_remove`, `brew_mix_reset` | Adiciona uma mistura para suportes de poções, remove uma ou remove todas. Uma mistura pode perguntar ao plugin sobre cada pilha, com o evento `brew_mix`. |
 | `recipe_names`, `recipe_read` | O ID de todas as receitas, e uma delas. |
 | `recipe_match` | O que uma grade de itens faz. |
 | `recipe_book_read`, `recipe_book_change` | As receitas que um jogador conhece. |

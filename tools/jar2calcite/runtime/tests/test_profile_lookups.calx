@@ -1,0 +1,154 @@
+// What Mojang's services say of a player, for a profile that lacks something.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{EXCEPTION, PROFILE_UPDATE}
+import jrt.futures
+import jrt.jobs
+import jrt.profile_lookups
+import jrt.profiles.{equals, get_id, get_name, has_textures, is_complete, new_profile}
+import jrt.object.{text_of}
+import jrt.vm.{Vm}
+import jrt.waits.{HttpAnswer, HttpResult}
+import std.nbt.{Tag}
+
+const NOTCH: str = "https://api.mojang.com/users/profiles/minecraft/notch"
+const NOBODY: str = "https://api.mojang.com/users/profiles/minecraft/nobody"
+const THEIRS: str = "https://sessionserver.mojang.com/session/minecraft/profile/069a79f444e94726a5befca90e38aaf5?unsigned=false"
+const ID: str = "069a79f4-44e9-4726-a5be-fca90e38aaf5"
+
+fn main() {
+    completes()
+    says_nothing_twice()
+    without_accounts()
+    updates()
+    println("profile_lookups: all passed")
+}
+
+fn answer(status: i32, body: str) -> HttpResult {
+    return HttpResult.Answered(HttpAnswer { status: status, headers: [], body: String(body).to_bytes() })
+}
+
+fn server(online: bool) -> Vm {
+    var vm = start()
+    vm.host.set_setting("online-mode", Tag.Byte(if online { 1 } else { 0 }))
+    vm.host.web.insert(NOTCH, answer(200, #"{"id":"069a79f444e94726a5befca90e38aaf5","name":"Notch"}"#))
+    vm.host.web.insert(NOBODY, answer(404, #"{"errorMessage":"Couldn't find any profile with name nobody"}"#))
+    vm.host.web.insert(THEIRS, answer(200, #"{"id":"069a79f444e94726a5befca90e38aaf5","name":"Notch","properties":[{"name":"textures","value":"dGV4","signature":"c2ln"}],"profileActions":[]}"#))
+    return vm
+}
+
+fn text(vm: mut Vm, o: Ref) -> String {
+    return if o == NULL { "null" } else { text_of(mut vm, o)! }
+}
+
+/// Runs `complete` on a thread of its own, a round for each time it waits, and says how many it took.
+fn rounds(vm: mut Vm, profile: Ref, textures: bool) -> i32 {
+    let task = vm.new_object(EXCEPTION)
+    vm.keep(task)
+    vm.put_r(task, 1, profile)
+    vm.hooks.run = if textures { all_of_it } else { its_id }
+    vm.pausable.run = vm.hooks.run
+    let thread = jobs.new_thread(mut vm, "async")
+    _ = jobs.after_nanos(mut vm, task, thread, 0, 0, false)
+    var n = 0
+    while n < 9 {
+        n += 1
+        vm.host.clock += 50
+        let now = vm.host.clock
+        jobs.run_due(mut vm, now)
+        vm.collect()
+        if vm.stopped.is_empty() {
+            break
+        }
+    }
+    vm.release(task)
+    return n
+}
+
+fn all_of_it(vm: mut Vm, task: Ref) ! Thrown {
+    let profile = vm.peek_r(task, 1)
+    let done = try profile_lookups.complete(mut vm, profile)
+    vm.host.log("INFO", "{done}")
+}
+
+fn its_id(vm: mut Vm, task: Ref) ! Thrown {
+    let profile = vm.peek_r(task, 1)
+    let done = try profile_lookups.complete_with(mut vm, profile, false)
+    vm.host.log("INFO", "{done}")
+}
+
+fn kept_profile(vm: mut Vm, name: str) -> Ref {
+    let shown = vm.new_text(String(name))
+    let p = new_profile(mut vm, NULL, shown)
+    vm.keep(p)
+    return p
+}
+
+fn completes() {
+    var vm = server(true)
+    let p = kept_profile(mut vm, "notch")
+    assert(rounds(mut vm, p, true) == 3, "it waits for who they are and for their skin")
+    let id = get_id(vm, p)!
+    let name = get_name(vm, p)!
+    assert(text(mut vm, id) == ID and text(mut vm, name) == "Notch" and has_textures(vm, p)!, "with the name as it's written")
+    assert(vm.host.asked.len() == 2, "two requests")
+    // Somebody who isn't there, and a name that can't be anybody's.
+    let nobody = kept_profile(mut vm, "nobody")
+    assert(rounds(mut vm, nobody, true) == 2 and not is_complete(vm, nobody)!, "nobody")
+    let odd = kept_profile(mut vm, "a/../b")
+    assert(rounds(mut vm, odd, true) == 1 and not is_complete(vm, odd)! and vm.host.asked.len() == 3, "nothing is asked of it")
+    // The textures are only fetched where they're wanted.
+    let short = kept_profile(mut vm, "notch")
+    assert(rounds(mut vm, short, false) == 2 and is_complete(vm, short)! and not has_textures(vm, short)!, "without the skin")
+    assert(vm.host.done[1..].join("|") == "log INFO true|log INFO false|log INFO false|log INFO true", "said {vm.host.done}")
+}
+
+fn says_nothing_twice() {
+    var vm = server(true)
+    let p = kept_profile(mut vm, "notch")
+    _ = rounds(mut vm, p, true)
+    assert(rounds(mut vm, p, true) == 1 and vm.host.asked.len() == 2, "one that's whole asks nobody")
+}
+
+fn without_accounts() {
+    var vm = server(false)
+    let p = kept_profile(mut vm, "Steve")
+    assert(rounds(mut vm, p, true) == 1 and vm.host.asked.is_empty(), "nobody's asked")
+    let id = get_id(vm, p)!
+    assert(text(mut vm, id) == "5627dd98-e6be-3c21-b8a8-e92344183641" and is_complete(vm, p)!, "the UUID of a name in offline mode")
+    // The cache needn't have them for that either.
+    let other = kept_profile(mut vm, "Steve")
+    assert(not profile_lookups.known_as(mut vm, other, true)! and get_id(vm, other)! == NULL, "it isn't known where accounts are checked")
+    assert(profile_lookups.known_here(mut vm, other)!, "and here it is")
+    let same_id = get_id(vm, other)!
+    assert(text(mut vm, same_id) == "5627dd98-e6be-3c21-b8a8-e92344183641", "by the name alone")
+}
+
+fn supply(vm: mut Vm, work: Ref) -> Ref ! Thrown {
+    assert(vm.class_at(work) == PROFILE_UPDATE, "an update")
+    return try profile_lookups.updated(mut vm, work)
+}
+
+fn updates() {
+    var vm = server(true)
+    vm.hooks.supply = supply
+    vm.pausable.supply = supply
+    for name in ["notch", "nobody"] {
+        let p = kept_profile(mut vm, name)
+        let future = profile_lookups.update(mut vm, p)!
+        vm.keep(future)
+        for _ in 0..5 {
+            vm.host.clock += 50
+            let now = vm.host.clock
+            jobs.run_due(mut vm, now)
+        }
+        assert(futures.future_is_done(vm, future)!, "{name}: it's there")
+        let made = futures.future_join(mut vm, future)!
+        assert(made != p and not has_textures(vm, p)! and get_id(vm, p)! == NULL, "{name}: this one stays as it was")
+        if name == "notch" {
+            assert(has_textures(vm, made)! and is_complete(vm, made)!, "whole")
+        } else {
+            assert(equals(mut vm, made, p)!, "equal to what it came from")
+        }
+    }
+}

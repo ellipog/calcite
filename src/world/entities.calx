@@ -888,6 +888,19 @@ fn living_equal_for_check(a: Living, b: Living) -> String? {
     return none
 }
 
+/// Where an entity is and how it's turned, how it moves, and whether something's in its way across, as
+/// what plugins hear of its ways is worked out from (CAL-2835).
+pub struct Traveler {
+    pub id: i32
+    pub at: (f64, f64, f64, f32, f32)
+    pub motion: (f64, f64, f64)
+    pub blocked: bool = false
+}
+
+fn traveler_of(b: Body) -> Traveler {
+    return Traveler { id: b.id, at: (b.x, b.y, b.z, b.y_rot, b.x_rot), motion: (b.vx, b.vy, b.vz), blocked: b.horizontal_collision }
+}
+
 /// An entity that went out of its level, for plugins to hear of (CAL-2835): its ID, its saved data, where
 /// it was, and why it went, by the words of the event `entity_remove`.
 pub struct Departed {
@@ -2450,7 +2463,20 @@ pub struct Entities {
     /// out knows; the mob that turned into another last; and how far down the world goes (CAL-2835).
     pub tells_ways: bool = false
     pub departed: List<Departed> = List<Departed>()
+    /// Whether what goes as it does something that plugins hear of is kept for them, what it saved, and
+    /// those that went so since the last tick began: a snowball that hit, a potion that broke, TNT
+    /// that went off (CAL-2835).
+    pub notes_passed: bool = false
+    pub passed: LinkedMap<i32, Tag> = LinkedMap<i32, Tag>()
     pub arrived: List<i32> = List<i32>()
+    /// Whether plugins are asked of what vehicles run into, `vehicle_meet`; the vehicles of this tick
+    /// each with what it met and whether that's to board it; and what plugins said of the last tick's,
+    /// by the two (CAL-2835).
+    pub asks_meets: bool = false
+    pub met: List<(i32, i32, bool)> = List<(i32, i32, bool)>()
+    pub met_said: Map<(i32, i32), bool> = Map<(i32, i32), bool>()
+    /// The orbs that would take in another, and that one, which plugins are asked of first (CAL-2835).
+    pub merges_due: List<(i32, i32)> = []
     pub leaving: str = ""
     pub turned: i32 = -1
     pub lowest: f64 = -128.0
@@ -2976,6 +3002,10 @@ pub struct Entities {
     pub asks_merges: bool = false
     pub asks_air: bool = false
     pub asks_jumps: bool = false
+    /// Whether plugins are asked of what mobs do by themselves, `entity_act`, and of how they get about,
+    /// `entity_go`.
+    pub asks_acts: bool = false
+    pub asks_goes: bool = false
     // The boat whose tick stopped as its leash's began, at the end of `Entity.baseTick`, for the
     // knot its leash was saved tied to, its handle, which the next `tick_next` goes on
     // with once its level's got or made the knot (CAL-676, CAL-680).
@@ -8075,6 +8105,30 @@ impl Entities {
         return out
     }
 
+    /// `Mob.follow_now` of the mob `id`, `to` being the one its order names.
+    pub fn mob_follows<B: CollisionBlocks + MobLight + NavLevel>(mut self, id: i32, order: MobOrder, to: Follower?, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, min_y: i32) {
+        var cache = self.path_types.take() ?? PathTypeCache.new()
+        if let lent = self.lend_mob(id) {
+            var mob = lent
+            mob.follow_now(order, to, lf, f, m, blocks, mut cache, min_y)
+            self.give_back_mob(mob)
+        }
+        self.path_types = some(cache)
+    }
+
+    /// `Mob.path_seen` of the mob `id`.
+    pub fn mob_path<B: CollisionBlocks + MobLight + NavLevel>(mut self, id: i32, to: (i32, i32, i32)?, reach: i32, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, min_y: i32) -> (List<(i32, i32, i32)>, i32, bool)? {
+        var found: (List<(i32, i32, i32)>, i32, bool)? = none
+        var cache = self.path_types.take() ?? PathTypeCache.new()
+        if let lent = self.lend_mob(id) {
+            let mob = lent
+            found = mob.path_seen(to, reach, lf, f, m, blocks, mut cache, min_y)
+            self.give_back_mob(mob)
+        }
+        self.path_types = some(cache)
+        return found
+    }
+
     /// Gives the mob `id` the orders a plugin's `mob_ai` `act` gave it as its turn began, which it
     /// follows as it thinks (CAL-1568). Another owner's mob, while an owner's turn runs, gets none
     /// (CAL-2568).
@@ -10015,6 +10069,7 @@ impl Entities {
             return
         }
         if self.tells_ways { self.note_departed(i, id) }
+        if self.notes_passed and not self.unloading { self.note_passed(i, id) }
         if self.noting_placed and not self.unloading { self.note_placed(id, CHANGE_ENTITY_GONE) }
         var left: (f32, bool, (i64, i64))? = none
         var owned_by: (i64, i64)? = none
@@ -10323,6 +10378,33 @@ impl Entities {
         self.departed.push(Departed { id: id, saved: saved, at: at, why: why })
     }
 
+    // Keeps what the entity `id` at `i` saved, as it goes, where what it does then may be told: it's gone
+    // from the world before anybody's hurt by it (CAL-2835).
+    fn note_passed(mut self, i: usize, id: i32) {
+        var does = false
+        if let row = self.stores[self.source(i)].rows[self.offset[i]] {
+            does = match row.value! {
+                Entity.Thrown(p) => not p.bobber,
+                Entity.Tnt(_) | Entity.Fireball(_) | Entity.Arrow(_) | Entity.Cart(_) | Entity.Crystal(_) => true,
+                _ => false,
+            }
+        }
+        if not does { return }
+        let saved = self.saved(id)
+        self.passed.insert(id, saved)
+    }
+
+    /// Keeps what the entity `id` is, which goes as it turns into another, for plugins to find it in the
+    /// event about that. Whether it's still to be read (CAL-2835).
+    pub fn keep_passed(mut self, id: i32) -> bool {
+        if not self.at.contains(id) { return false }
+        let i = self.at[id]
+        if self.stores[self.source(i)].rows[self.offset[i]] == none { return false }
+        let saved = self.saved(id)
+        self.passed.insert(id, saved)
+        return true
+    }
+
     /// `remove` of the entity `id`, for the reason `why`, as plugins hear it (CAL-2835).
     pub fn remove_as(mut self, id: i32, why: str) {
         let was = self.leaving
@@ -10333,13 +10415,56 @@ impl Entities {
 
     /// The boats and minecarts here and where each is and points, for plugins to hear of those that
     /// move (CAL-2835).
-    pub fn vehicle_spots(self) -> List<(i32, (f64, f64, f64, f32, f32))> {
-        var out = List<(i32, (f64, f64, f64, f32, f32))>()
+    pub fn vehicle_spots(self) -> List<Traveler> {
+        var out = List<Traveler>()
         for row in 0..self.home.len() {
             let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
             match e.value! {
-                Entity.Boat(b) => if not b.body.removed { out.push((b.body.id, (b.body.x, b.body.y, b.body.z, b.body.y_rot, b.body.x_rot))) },
-                Entity.Cart(c) => if not c.body.removed { out.push((c.body.id, (c.body.x, c.body.y, c.body.z, c.body.y_rot, c.body.x_rot))) },
+                Entity.Boat(b) => if not b.body.removed { out.push(traveler_of(b.body)) },
+                Entity.Cart(c) => if not c.body.removed { out.push(traveler_of(c.body)) },
+                _ => {},
+            }
+        }
+        return out
+    }
+
+    /// The same of its mobs and armor stands.
+    pub fn living_spots(self) -> List<Traveler> {
+        var out = List<Traveler>()
+        for row in 0..self.home.len() {
+            let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
+            match e.value! {
+                Entity.Mob(__mb_spots) => {
+                    let m = __mb_spots.value else continue
+                    if not m.living.body.removed { out.push(traveler_of(m.living.body)) }
+                },
+                Entity.Stand(__sb_spots) => {
+                    let s = __sb_spots.value else continue
+                    if not s.living.body.removed { out.push(traveler_of(s.living.body)) }
+                },
+                _ => {},
+            }
+        }
+        return out
+    }
+
+    /// What each mob and armor stand holds and wears, and where it is, for plugins to hear of a change
+    /// (CAL-2835).
+    pub fn living_gear(self) -> List<(i32, (f64, f64, f64), List<Tag?>)> {
+        var out = List<(i32, (f64, f64, f64), List<Tag?>)>()
+        for row in 0..self.home.len() {
+            let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
+            match e.value! {
+                Entity.Mob(__mb_gear) => {
+                    let m = __mb_gear.value else continue
+                    if m.living.body.removed { continue }
+                    out.push((m.living.body.id, (m.living.body.x, m.living.body.y, m.living.body.z), m.living.equipment.copy()))
+                },
+                Entity.Stand(__sb_gear) => {
+                    let s = __sb_gear.value else continue
+                    if s.living.body.removed { continue }
+                    out.push((s.living.body.id, (s.living.body.x, s.living.body.y, s.living.body.z), s.living.equipment.copy()))
+                },
                 _ => {},
             }
         }
@@ -11669,6 +11794,7 @@ impl Entities {
             Entity.Arrow(p) => trident_trait(p, word),
             Entity.Boat(b) => if word == "status" { some(Tag.Int(b.status)) } else { none },
             Entity.Item(p) => if word == "mob_pickup" { some(Tag.Byte(if p.no_mobs { 0i8 } else { 1i8 })) } else { none },
+            Entity.Falling(p) => if word == "expires" { some(Tag.Byte(if p.lasts { 0i8 } else { 1i8 })) } else { none },
             _ => none,
         }
         return if own_trait != none { own_trait } else { body_trait(body_of(held.value!), word) }
@@ -11697,6 +11823,10 @@ impl Entities {
             Entity.Item(p) => {
                 if word == "mob_pickup" { p.no_mobs = (to.number_int() ?? 1) == 0 }
                 word == "mob_pickup"
+            },
+            Entity.Falling(p) => {
+                if word == "expires" { p.lasts = (to.number_int() ?? 1) == 0 }
+                word == "expires"
             },
             _ => false,
         }
@@ -20941,6 +21071,8 @@ impl Entities {
             asks_burns: self.asks_burns,
             asks_air: self.asks_air,
             asks_jumps: self.asks_jumps,
+            asks_acts: self.asks_acts,
+            asks_goes: self.asks_goes,
             ominous_layers: self.ominous_layers,
             tnt_explodes: self.tnt_explodes,
             mob_drops: self.mob_drops,
@@ -21748,7 +21880,7 @@ impl Entities {
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(e))
         self.move_section(id, key)
         let target: i32? = if let h = ask.hit { some(h.target) } else { none }
-        let pos: (i32, i32, i32)? = if target == none { some((way.bx, way.by, way.bz)) } else { none }
+        let pos: (i32, i32, i32, i32)? = if target == none { some((way.bx, way.by, way.bz, way.face)) } else { none }
         self.shown.push(Shown.HitAsk(target, pos))
         self.shown_by.push(id)
         self.shown_after.push(heard)
@@ -22675,7 +22807,7 @@ impl Entities {
                 if out {
                     let (x, y, z) = p.blast_at()
                     let snap = snapshot_looted(String("minecraft:tnt"), p.body, p.saved(), none)
-                    self.shown.push(Shown.Blew(Blast { at: (p.body.x, p.body.y, p.body.z), x: x, y: y, z: z, power: p.power, portal: p.used_portal, owner: p.owner, silent: p.silent(), name: p.body.custom_name_tag(), wet: p.body.in_water, source_uuid: some(p.body.uuid), loot: some(snap) }))
+                    self.shown.push(Shown.Blew(Blast { at: (p.body.x, p.body.y, p.body.z), x: x, y: y, z: z, power: p.power, portal: p.used_portal, owner: p.owner, silent: p.silent(), name: p.body.custom_name_tag(), wet: p.body.in_water, fire: p.body.blast_fire ?? false, source_uuid: some(p.body.uuid), loot: some(snap) }))
                     self.shown_by.push(id)
                     self.shown_after.push(sounds.len())
                 }
@@ -22716,7 +22848,7 @@ impl Entities {
         if out {
             let (x, y, z) = p.blast_at()
             let snap = snapshot_looted(String("minecraft:tnt"), p.body, p.saved(), none)
-            self.shown.push(Shown.Blew(Blast { at: (p.body.x, p.body.y, p.body.z), x: x, y: y, z: z, power: p.power, portal: p.used_portal, owner: p.owner, silent: p.silent(), name: p.body.custom_name_tag(), wet: p.body.in_water, source_uuid: some(p.body.uuid), loot: some(snap) }))
+            self.shown.push(Shown.Blew(Blast { at: (p.body.x, p.body.y, p.body.z), x: x, y: y, z: z, power: p.power, portal: p.used_portal, owner: p.owner, silent: p.silent(), name: p.body.custom_name_tag(), wet: p.body.in_water, fire: p.body.blast_fire ?? false, source_uuid: some(p.body.uuid), loot: some(snap) }))
             self.shown_by.push(id)
             self.shown_after.push(sounds.len())
         }
@@ -24283,7 +24415,7 @@ impl Entities {
                 some(b) => b.passengers.is_empty(),
                 none => false,
             }
-            if not golem and empty and self.vehicle_of(other) == none {
+            if not golem and empty and self.vehicle_of(other) == none and self.vehicle_meets(id, other, true) {
                 if self.start_riding(other, id, false) {
                     self.boarded(other, id)
                     return true
@@ -24291,6 +24423,23 @@ impl Entities {
             }
         }
         return false
+    }
+
+    // Whether the vehicle `id` pushes `other`, which it runs into or which runs into it, or takes it in,
+    // `boards`. Plugins are asked of all those met in a tick once it's done, so what they refuse is let
+    // be for as long as they meet, but for a first push; what's to board waits for the answer (CAL-2835).
+    fn vehicle_meets(mut self, id: i32, other: i32, boards: bool) -> bool {
+        if not self.asks_meets { return true }
+        if not self.met.any(|m| m.0 == id and m.1 == other) { self.met.push((id, other, boards)) }
+        return self.met_said.get((id, other)) ?? not boards
+    }
+
+    /// What the vehicles of the level ran into since this was last asked.
+    pub fn take_met(mut self) -> List<(i32, i32, bool)> {
+        let all = self.met.copy()
+        self.met.clear()
+        self.met_said.clear()
+        return all
     }
 
     // What the minecart `id` pushes where it is, its box a hair wider, as
@@ -24353,6 +24502,7 @@ impl Entities {
     // server, `player_pushes`.
     fn pushed_off_cart<B: CollisionBlocks + EntityTicking>(mut self, other: i32, cart: i32, ox: f64, oz: f64, lf: LivingFacts, f: Facts, blocks: B) {
         let cb = self.body_at(cart) else return
+        if not self.vehicle_meets(cart, other, false) { return }
         if self.is_cart(other) {
             self.cart_pushes_cart(other, cart)
             return
@@ -24410,6 +24560,7 @@ impl Entities {
     // far the other way, whatever it is, a player's push kept for the server, `player_pushes`.
     // Nothing riding either keeps it from it.
     fn cart_pushed(mut self, cart: i32, other: i32, ox: f64, oz: f64, player: bool) {
+        if not self.vehicle_meets(cart, other, false) { return }
         let cidx = self.at.get(cart) else return
         let (ax, az) = match self.stores[self.source(cidx)].rows[self.offset[cidx]] {
             some(eb) => match eb.value! {
@@ -24705,7 +24856,7 @@ impl Entities {
         if not boat and not (min_y <= b_min_y) {
             return
         }
-        if self.root_vehicle(id) == self.root_of(other) or b_no_phys {
+        if self.root_vehicle(id) == self.root_of(other) or b_no_phys or not self.vehicle_meets(id, other, false) {
             return
         }
         let player = self.players_in.contains(other)
@@ -28867,6 +29018,9 @@ impl Entities {
             a.asks_burn = self.asks_burns
             a.living.asks_air = self.asks_air
             a.asks_jump = self.asks_jumps
+            a.asks_act = self.asks_acts
+            a.asks_go = self.asks_goes
+            a.living.asks_leap = self.asks_goes
             a.ominous_layers = self.ominous_layers
             a.tnt_explodes = self.tnt_explodes
             a.forget_ghosts()
@@ -29066,6 +29220,9 @@ impl Entities {
         a.asks_burn = self.asks_burns
         a.living.asks_air = self.asks_air
         a.asks_jump = self.asks_jumps
+        a.asks_act = self.asks_acts
+        a.asks_go = self.asks_goes
+        a.living.asks_leap = self.asks_goes
         a.ominous_layers = self.ominous_layers
         a.tnt_explodes = self.tnt_explodes
         a.forget_ghosts()
@@ -33158,7 +33315,7 @@ impl Entities {
                 // `boat.push(player)`: where the player's no higher than its bottom and they don't
                 // ride together, each pushed away from the other (CAL-315).
                 let ob = self.body_at(other) else continue
-                if not (b.min_y <= ob.bounding_box().min_y) or ob.no_physics or self.root_vehicle(other) == self.root_of(me) {
+                if not (b.min_y <= ob.bounding_box().min_y) or ob.no_physics or self.root_vehicle(other) == self.root_of(me) or not self.vehicle_meets(other, me, false) {
                     continue
                 }
                 let away = push_between(ob.x, ob.z, x, z) else continue
@@ -34376,6 +34533,9 @@ impl Entities {
                 it.asks_burn = self.asks_burns
                 it.living.asks_air = self.asks_air
                 it.asks_jump = self.asks_jumps
+                it.asks_act = self.asks_acts
+                it.asks_go = self.asks_goes
+                it.living.asks_leap = self.asks_goes
                 it.game_time = self.game_time
                 it.hard = self.hard
                 it.living.body.steerer_known = none
@@ -35336,16 +35496,22 @@ impl Entities {
             }
         }
         for other in found {
-            var into = self.lend_orb(id) else return
-            var from = self.lend_orb(other) else {
-                self.give_back_orb(into)
-                continue
-            }
-            into.take_in(mut from)
-            self.give_back_orb(into)
-            self.give_back_orb(from)
-            self.remove(other)
+            if self.asks_acts { self.merges_due.push((id, other)) } else { _ = self.merge_orbs(id, other) }
         }
+    }
+
+    /// The orb `id` takes in the orb `other`, which goes. False where one of them isn't there any more.
+    pub fn merge_orbs(mut self, id: i32, other: i32) -> bool {
+        var into = self.lend_orb(id) else return false
+        var from = self.lend_orb(other) else {
+            self.give_back_orb(into)
+            return false
+        }
+        into.take_in(mut from)
+        self.give_back_orb(into)
+        self.give_back_orb(from)
+        self.remove(other)
+        return true
     }
 
     /// The `tick` callbacks the turns asked for since they were last taken, in order (CAL-2160).
@@ -39616,6 +39782,8 @@ pub struct IsoMobConfig {
     pub asks_burns: bool
     pub asks_air: bool
     pub asks_jumps: bool
+    pub asks_acts: bool
+    pub asks_goes: bool
     pub ominous_layers: u8
     pub tnt_explodes: bool
     pub mob_drops: bool
@@ -39816,6 +39984,9 @@ pub fn run_iso_mob_lane<B: CollisionBlocks + MobLight + NavLevel + Rain + Wardin
                         a.asks_burn = cfg.asks_burns
                         a.living.asks_air = cfg.asks_air
                         a.asks_jump = cfg.asks_jumps
+                        a.asks_act = cfg.asks_acts
+                        a.asks_go = cfg.asks_goes
+                        a.living.asks_leap = cfg.asks_goes
                         a.ominous_layers = cfg.ominous_layers
                         a.tnt_explodes = cfg.tnt_explodes
                         a.forget_ghosts()

@@ -1,13 +1,15 @@
 module jrt.ping_events
 
 import std.bytes
+import jrt.access_lists.{field as setting}
 import jrt.addresses.{address_of}
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{CRAFT_ICON_CACHE, EXCEPTION, ILLEGAL_STATE_EXCEPTION, LISTED_PLAYER_INFO, NO_SUCH_ELEMENT_EXCEPTION, PAPER_SERVER_LIST_PING_EVENT, PING_ITERATOR}
+import jrt.classes.{CRAFT_ICON_CACHE, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, LISTED_PLAYER_INFO, NO_SUCH_ELEMENT_EXCEPTION, NULL_POINTER_EXCEPTION, PAPER_SERVER_LIST_PING_EVENT, PING_ITERATOR}
 import jrt.events.{new_event}
-import jrt.files.{file_path, read_path}
+import jrt.files.{file_path, is_file_at, read_path}
 import jrt.game.{component, json_of, listed, need, set_listed}
 import jrt.happenings.{Happening, Reply}
+import jrt.images
 import jrt.outside.{Uuid}
 import jrt.player_events.{tell}
 import jrt.players.{everyone}
@@ -156,7 +158,7 @@ pub fn next(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let all = listed(vm, vm.peek_r(this, 1))
     let at = vm.peek_i(this, 0)
     if usize.wrap(at) >= all.len() {
-        fail Thrown.Ex(vm.new_object(NO_SUCH_ELEMENT_EXCEPTION))
+        fail vm.raise_plain(NO_SUCH_ELEMENT_EXCEPTION)
     }
     vm.put_i(this, 0, at + 1)
     vm.put_i(this, 1, 1)
@@ -166,7 +168,7 @@ pub fn next(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 //@ calcite/PingIterator.remove()V
 pub fn remove(vm: mut Vm, this: Ref) ! Thrown {
     if vm.peek_i(this, 1) == 0 {
-        fail Thrown.Ex(vm.new_object(ILLEGAL_STATE_EXCEPTION))
+        fail vm.raise_plain(ILLEGAL_STATE_EXCEPTION)
     }
     vm.put_i(this, 1, 0)
     let event = vm.peek_r(this, 0)
@@ -185,17 +187,23 @@ fn is_of(vm: Vm, info: Ref, player: Ref) -> bool {
 
 // Icons.
 
-//@ org/bukkit/Server.loadServerIcon(Ljava/io/File;)Lorg/bukkit/util/CachedServerIcon;
-pub fn load_icon(vm: mut Vm, _this: Ref, file: Ref) -> Ref ! Thrown {
-    try need(mut vm, file, "file cannot be null")
-    let path = try file_path(vm, file)
-    let data = try read_path(mut vm, path)
-    // A PNG starts with eight bytes of its own, and has its width and height in its first chunk.
+// A PNG starts with eight bytes of its own, and has its width and height in its first chunk.
+fn png_size(data: List<u8>) -> (i32, i32)? {
     if data.len() < 24 or data[..8] != [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] {
-        fail vm.raise(EXCEPTION, "{path} is not a PNG image")
+        return none
     }
-    if data[16..24] != [0, 0, 0, 64, 0, 0, 0, 64] {
-        fail vm.raise(EXCEPTION, "A server icon has to be 64 by 64 pixels")
+    var sizes = [0i32; 2]
+    for i in 0usize..8 {
+        sizes[i / 4] = sizes[i / 4] << 8 | i32(data[16 + i])
+    }
+    return some((sizes[0], sizes[1]))
+}
+
+fn icon_of(vm: mut Vm, data: List<u8>, wide: i32, high: i32) -> Ref ! Thrown {
+    for (size, what) in [(wide, "wide"), (high, "high")] {
+        if size != 64 {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "BufferedImage must be 64 pixels {what} ({size})")
+        }
     }
     let o = vm.new_object(CRAFT_ICON_CACHE)
     let text = vm.new_text(bytes.base64(data))
@@ -203,9 +211,50 @@ pub fn load_icon(vm: mut Vm, _this: Ref, file: Ref) -> Ref ! Thrown {
     return o
 }
 
+//@ org/bukkit/Server.loadServerIcon(Ljava/io/File;)Lorg/bukkit/util/CachedServerIcon;
+pub fn load_icon(vm: mut Vm, _this: Ref, file: Ref) -> Ref ! Thrown {
+    try need(mut vm, file, "File cannot be null")
+    let path = try file_path(vm, file)
+    if not is_file_at(vm, path) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "File ({path}) is not a valid file")
+    }
+    let data = try read_path(mut vm, path)
+    // Paper reads a picture in there first, and has none here.
+    let (wide, high) = png_size(data) else fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"java.awt.image.BufferedImage.getWidth()\" because \"image\" is null")
+    return try icon_of(mut vm, data, wide, high)
+}
+
+//@ org/bukkit/Server.loadServerIcon(Ljava/awt/image/BufferedImage;)Lorg/bukkit/util/CachedServerIcon;
+pub fn load_image_icon(vm: mut Vm, _this: Ref, image: Ref) -> Ref ! Thrown {
+    try need(mut vm, image, "Image cannot be null")
+    let wide = try images.width(vm, image)
+    let high = try images.height(vm, image)
+    let data = try images.png_of(vm, image)
+    return try icon_of(mut vm, data, wide, high)
+}
+
+/// The server's own, from its `server-icon.png` or the one of its world, and an empty one without either.
+//@ org/bukkit/Server.getServerIcon()Lorg/bukkit/util/CachedServerIcon;
+pub fn server_icon(vm: mut Vm, _this: Ref) -> Ref ! Thrown {
+    let level = setting(vm.host.settings(), "level-name").as_str() ?? "world"
+    for path in [String("server-icon.png"), "{level}/icon.png"] {
+        if is_file_at(vm, path) {
+            let data = try read_path(mut vm, path)
+            if (png_size(data) ?? (0, 0)) == (64, 64) {
+                return try icon_of(mut vm, data, 64, 64)
+            }
+        }
+    }
+    return vm.new_object(CRAFT_ICON_CACHE)
+}
+
 //@ org/bukkit/util/CachedServerIcon.getData()Ljava/lang/String;
 pub fn icon_data(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let text = try vm.text(try vm.get_r(this, 0))
+    let kept = try vm.get_r(this, 0)
+    if kept == NULL {
+        return NULL
+    }
+    let text = try vm.text(kept)
     return vm.new_text("data:image/png;base64,{text}")
 }
 

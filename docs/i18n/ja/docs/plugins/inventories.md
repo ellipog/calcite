@@ -336,6 +336,7 @@ pub fn open_bin(ctx: ServerCtx, src: Source) ! Text {
 | --- | --- |
 | `recipe_add`、`recipe_remove` | データパックと同じ形で書いたレシピを追加します。また、どのレシピでも取り除けます。 |
 | `recipe_reset` | データパックのレシピに戻します。 |
+| `brew_mix_add`、`brew_mix_remove`、`brew_mix_reset` | 醸造台の調合を追加する、1つを取り除く、またはすべて取り除きます。調合は`brew_mix`イベントでスタックごとにプラグインへ尋ねることもできます。 |
 | `recipe_names`、`recipe_read` | すべてのレシピのIDと、そのうちの1つ。 |
 | `recipe_match` | 並べたアイテムからできるもの。 |
 | `recipe_book_read`、`recipe_book_change` | プレイヤーが知っているレシピ。 |
