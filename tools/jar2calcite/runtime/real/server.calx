@@ -1,6 +1,6 @@
 module jrt.server
 
-import calcite.{CALL_KIND_ASYNC, CALL_KIND_COMMAND, CALL_KIND_RELOAD, CALL_KIND_TASK, CAP_WHOLE_WORLD, COMMAND_ANSWER_DONE, COMMAND_ANSWER_UNKNOWN, EVENT_DATAPACK_RELOAD, EVENT_RESTART_HANDOFF, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, LOG_LEVEL_ERROR, PRIORITY_NORMAL, PluginLimits, STATUS_BAD_LAYOUT, STATUS_INTERNAL, STATUS_MISSING_CAPABILITY, STATUS_OK, TASK_OWNER_GLOBAL, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
+import calcite.{CALL_KIND_ASYNC, CALL_KIND_COMMAND, CALL_KIND_RELOAD, CALL_KIND_TASK, CAP_WHOLE_WORLD, COMMAND_ANSWER_DONE, COMMAND_ANSWER_THREW, COMMAND_ANSWER_UNKNOWN, EVENT_DATAPACK_RELOAD, EVENT_RESTART_HANDOFF, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, LOG_LEVEL_ERROR, PRIORITY_NORMAL, PluginLimits, STATUS_BAD_LAYOUT, STATUS_INTERNAL, STATUS_MISSING_CAPABILITY, STATUS_OK, TASK_OWNER_GLOBAL, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
 import calcite.abi
 import calcite.kit.{CommandBlock, CommandInput, Event, input_of, to_bytes, u64_le}
 import jrt.block_senders.{run_by_block, run_by_minecart}
@@ -9,11 +9,12 @@ import jrt.completions.{completion_answer}
 import jrt.happenings.{Happening, Reply}
 import jrt.host.{HTTP_CALLBACK, SOCKET_CALLBACK}
 import jrt.leavings
-import jrt.outside.{Comeback, Place, Uuid}
+import jrt.outside.{Comeback, LineRan, Place, Uuid}
 import jrt.players.{Who, forget, player_ref}
 import jrt.plugin_events.{tell_reloaded}
 import jrt.plugins.{Moved, enable_all, shut_down}
 import jrt.plugins
+import jrt.typed_help.{HAS_PAPERS_HELP, help_lines}
 import jrt.vm.{SPARE_BYTES, Vm}
 import jrt.wire.{component_bytes, component_json}
 import std.memory.{Global}
@@ -157,6 +158,9 @@ fn begin_plugin(m: mut Machine) {
     m.begun = true
     m.put_away = false
     m.handed = false
+    if HAS_PAPERS_HELP {
+        m.vm.types_help = some(help_lines)
+    }
     enable_all(mut m.vm)
 }
 
@@ -292,21 +296,36 @@ fn command(token: u64) -> i32 {
             words = " {s}"
         }
     }
-    // One they may not run isn't there for them, and the server says so in its own words.
+    // One they may not run isn't there for them, and the server says so in its own words. It tells whoever gave
+    // the outermost command of an exception too.
     let line = "{label}{words}"
-    let known = if let b = cmd.block { by_block(mut m, b, line) } else { plugins.run_command(mut m.vm, who, line) }
+    let outer = cmd.outer ?? line.copy()
+    let ran = if let number = cmd.turn {
+        plugins.run_turn(mut m.vm, number, outer)
+    } else if let b = cmd.block {
+        by_block(mut m, b, line, outer)
+    } else {
+        plugins.run_command(mut m.vm, who, line, outer)
+    }
     put(m)
-    return i32.wrap(if known { COMMAND_ANSWER_DONE } else { COMMAND_ANSWER_UNKNOWN })
+    match ran {
+        LineRan.Done => return i32.wrap(COMMAND_ANSWER_DONE),
+        LineRan.Unknown => return i32.wrap(COMMAND_ANSWER_UNKNOWN),
+        LineRan.Threw(why) => {
+            _ = abi.invocation_output(token, why.to_bytes())
+            return i32.wrap(COMMAND_ANSWER_THREW)
+        },
+    }
 }
 
-fn by_block(m: mut Machine, from: CommandBlock, line: String) -> bool {
-    let world = m.vm.host.world_of(from.world.raw) else return false
+fn by_block(m: mut Machine, from: CommandBlock, line: String, outer: String) -> LineRan {
+    let world = m.vm.host.world_of(from.world.raw) else return LineRan.Unknown
     if let at = from.pos {
-        return run_by_block(mut m.vm, world, (at.x, at.y, at.z), line)
+        return run_by_block(mut m.vm, world, (at.x, at.y, at.z), line, outer)
     }
-    let cart = from.minecart else return false
-    let who = m.vm.host.uuid_of_entity(cart.raw) else return false
-    return run_by_minecart(mut m.vm, who, line)
+    let cart = from.minecart else return LineRan.Unknown
+    let who = m.vm.host.uuid_of_entity(cart.raw) else return LineRan.Unknown
+    return run_by_minecart(mut m.vm, who, line, outer)
 }
 
 // Events. Each reads what the server says, tells the plugin, and gives the server what it changed.

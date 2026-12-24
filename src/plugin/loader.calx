@@ -44,7 +44,7 @@ import plugin.carry.{Carried, rebase}
 import plugin.virtual.{Spec, VirtualOp}
 import plugin.abi_v1.{STATUS_PENDING}
 import plugin.abi_v1.{EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE}
-import plugin.service_host.{Broadcast, Departures, LiveInputs, ServerFacts, ServiceHost, ServiceUndo, Snapshot, TypedLine}
+import plugin.service_host.{Broadcast, Departures, GivenLine, LiveInputs, ServerFacts, ServiceHost, ServiceUndo, Snapshot}
 import plugin.services.{Delivery, Finder, Firing, Follows, MAX_RETAINED, MAX_RETAINED_BYTES, Message, Place, PostSnapshot, Scheduled, Scheduler, SchedulerSnapshot, Target, loading_chunk}
 import plugin.callbacks.{answer_ok}
 import plugin.stats.{FAULT_BUDGET, FAULT_NONE, FAULT_OTHER, PluginRow, PluginStats, PluginTick, SLOT_BY_KIND, SLOT_CALLBACK, SLOT_COMMAND, SLOT_LOAD, SLOT_MOB_ACT, SLOT_MOB_SENSE, SLOT_PERMISSIONS, SLOT_POST_LISTEN, SLOT_SERVICE, SLOT_UNLOAD, SLOT_WORLDGEN, slot_of}
@@ -56,7 +56,7 @@ import server.saving.{Save, Saving}
 import java.uuid.{Uuid}
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
 import plugin.resource_assets.{Assets, Pack as AssetPack, snapshot as snapshot_assets}
-import plugin.host.{AuthCompletion, PermissionSubject, StorageClaim, VirtualInventoryOpen, VirtualMenuOp, services_at}
+import plugin.host.{AuthCompletion, PermissionSubject, Staged, StorageClaim, VirtualInventoryOpen, VirtualMenuOp, services_at}
 import plugin.host.{AheadCall, AheadRun, BlockWrite, Effects, EntityOrder, MAX_SERVICE_BYTES, MobCall, Post, Routed, ServiceRouter, TerrainRequest, TerrainTicket, WorldgenCall, WorldgenContinuation}
 import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, FEATURE_VIRTUAL, STATUS_DENIED, STATUS_SERVICE_FAILED, STATUS_STALE_CONTEXT}
 import plugin.abi_v1.{CALL_KIND_SERVICE_UNDO, CAP_MODERATION, PROVIDER_MOB_AI}
@@ -3904,6 +3904,13 @@ pub struct PluginHost {
     plugin_subs: Shared<Map<u32, List<(usize, u32)>>> = Shared(Map<u32, List<(usize, u32)>>())
     /// The built-in events an enabled plugin subscribes to (D2315).
     pub hooks: ActiveHooks = ActiveHooks()
+    /// The event whose next dispatch leaves out this plugin, by its place, as it has told its own
+    /// listeners of it already: of a hurt it deals (CAL-2835).
+    pub left_out: (u32, usize)? = none
+    /// Whether a call waits for a command it runs, and the events that would have been told meanwhile, which
+    /// is a mistake of the server's: a command that sets off one a plugin listens to waits (D2905).
+    pub runs_command: bool = false
+    pub unheard: List<u32> = []
     pub bindings: Bindings
     // The server's language, for the services' `text_plain`, once it's read.
     language: Language? = none
@@ -5944,6 +5951,8 @@ impl PluginHost {
         // While one plugin's call loads a chunk, what the chunk sets off calls none: what they'd do
         // would be made under that call's hands, and it's vanilla's rules till it returns (CAL-2839).
         if self.calling or i >= self.plugins.len() or not self.calls_run(i) {
+            // An event a command would have told it of, which was to wait then (D2905).
+            if self.calling and self.runs_command and kind == CALL_KIND_EVENT and i < self.plugins.len() { self.unheard.push(u32.wrap(subject)) }
             return Outcome { status: none, fault: none, micros: 0 }
         }
         // A plugin granted `whole_world` has these calls in the server scope, whichever region or
@@ -6627,6 +6636,12 @@ impl PluginHost {
         return self.hooks.has(event)
     }
 
+    /// Whether an enabled plugin besides the one named `owner` subscribes to the built-in event `event`.
+    pub fn others_listen(self, event: u32, owner: String) -> bool {
+        if not self.hooks.has(event) { return false }
+        return self.events[usize(event)].any(|s| self.plugins[s.0].enabled and self.plugins[s.0].manifest.id != owner)
+    }
+
     /// Whether a plugin may read or move an entity row while a level's split entity tick runs,
     /// so none of its owners may be sealed (CAL-2305, CAL-2549). Each call in a region's scope
     /// reads every row, and what it orders is done in that tick. A plugin reaches rows only
@@ -6743,6 +6758,13 @@ impl PluginHost {
         let info = event_info(event) else return outcome
         if info.scopes & scope_bit(scope) == 0 { return outcome }
         if event == EVENT_VIRTUAL_MENU and only == none { return EventOutcome { skipped: true } }
+        var knows: usize? = none
+        if let (of, who) = self.left_out {
+            if of == event {
+                knows = some(who)
+                self.left_out = none
+            }
+        }
         let at = usize(event)
         var current = input.copy()
         var frame = original
@@ -6769,7 +6791,7 @@ impl PluginHost {
                 let i = if leaves { hearing - 1 - heard } else { heard }
                 let (plugin, mask) = self.events[at][i]
                 if let wanted = only { if wanted != plugin { continue } }
-                if mask & bit == 0 { continue }
+                if mask & bit == 0 or knows == some(plugin) { continue }
                 // A tick ends once for the whole server, not once for each region (CAL-2839).
                 if event == EVENT_TICK_END and scope == SCOPE_REGION and self.plugins[plugin].whole() { continue }
                 if let n = notice {
@@ -8755,27 +8777,37 @@ impl PluginHost {
         return messages
     }
 
-    pub fn take_console_commands(mut self) -> List<String> {
+    /// The commands plugins asked for since, in the order they did.
+    pub fn take_given_lines(mut self) -> List<GivenLine> {
         let s = mut self.services else return []
-        if s.value.console.is_empty() { return [] }
-        let commands = s.value.console.copy()
-        s.value.console.clear()
+        if s.value.given_lines.is_empty() { return [] }
+        let commands = s.value.given_lines.copy()
+        s.value.given_lines.clear()
         return commands
     }
 
     /// Whether plugins asked for commands that haven't run yet.
     pub fn commands_waiting(self) -> bool {
         let s = self.services else return false
-        return not s.value.console.is_empty() or not s.value.typed.is_empty()
+        return not s.value.given_lines.is_empty()
     }
 
-    /// The commands plugins asked to run as players since.
-    pub fn take_typed_commands(mut self) -> List<TypedLine> {
-        let s = mut self.services else return []
-        if s.value.typed.is_empty() { return [] }
-        let commands = s.value.typed.copy()
-        s.value.typed.clear()
-        return commands
+    /// Takes on what a call did before a command it runs now, behind what the calls before it did, for the
+    /// server to do first (D2905), as `call` does with all of a call as it ends.
+    pub fn stage(mut self, plugin: String, before: Staged) {
+        let menus_before = self.menus_taken + u64(self.menu_ops.len())
+        self.menu_ops.extend(before.menus)
+        self.recipe_ops.extend(before.recipes)
+        for placed in before.blocks {
+            var owned = placed.copy()
+            owned.plugin = plugin.copy()
+            self.block_writes.push(owned)
+        }
+        for (of, change) in before.players {
+            self.player_changes.push((of, if let PlayerChange.Sent(upto) = change { PlayerChange.Sent(menus_before + upto) } else { change.copy() }))
+        }
+        if not before.inventory.is_empty() { self.take_inventory(before.inventory) }
+        self.entity_orders.extend(before.entity_orders)
     }
 
     /// A logical save boundary, including in a replay without a file writer.

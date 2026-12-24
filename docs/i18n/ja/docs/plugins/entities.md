@@ -171,7 +171,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 
 アクションは、1 つの語と、必要なものを入れた NBT のコンパウンドです。とくに断りがなければ、キーは省略できます。コンパウンドの中では、エンティティはハンドルを long で、`at` と `to` は 3 つの double のリストで、`pos` は 3 つの int の配列で、テキストはコンポーネントの NBT で表します。
 
-アクションは、その呼び出しが先にエンティティについてキューに入れたものの後、すぐに行われます。そのため、呼び出しが次に読む内容には結果が含まれます。あとで呼び出しが失敗しても取り消されず、プラグインにイベントは届きません。コンパウンドに `after` を入れると、呼び出しが終わってから行われ、プラグインにイベントが届きます。
+アクションは、その呼び出しが先にエンティティについてキューに入れたものの後、すぐに行われます。そのため、呼び出しが次に読む内容には結果が含まれます。あとで呼び出しが失敗しても取り消されず、プラグインにイベントは届きません。ただし、スポーンさせたものについては、呼び出しが終わったあとに `"entity_spawn"` が発火します。別のプラグインが `"entity_damage"` を扱っている場合は、それを止められるように、`hurt` も呼び出しが終わるまで待ちます。コンパウンドに `after` を入れると、呼び出しが終わってから行われ、プラグインにイベントが届きます。
 
 イベントのハンドラーの中では、サーバーはステップの途中です。そこではアクションはステップの終わりに行われ、答えは `{later:1b}` になります。`"server_started"`、`"server_stopping"`、`"restart_handoff"`、`"player_join"` は例外で、アクションはすぐに行われます。ネイティブプラグインのアクションは、いつも呼び出しが終わるまで待ちます。
 
@@ -181,7 +181,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | --- | --- | --- |
 | `set` | 保存データを変更します。 | マージするコンパウンド `patch` と、先に取り除くキーのリスト `remove`。両方にあるキーは置き換えられます。プレイヤーの場合は、`Health`、`Fire`、`Air`、`Tags`、`data` など、アイテム、場所、能力以外にゲームが保存するものだけです。 |
 | `attribute` | 属性を変更します。 | `attribute` と、double の `base`、`reset`、修飾子の ID である `add`（`amount` と `operation` を添えます）、修飾子の ID である `remove` のどれか。`keep` を 0 にして追加した修飾子は保存されません。 |
-| `hurt` | ダメージを与えます。答えは `hurt` と `dead`。 | `amount`、ダメージタイプの `type`、攻撃者の `by`、矢のように当たったものを示す `direct`、どこから来たかを示す `at`。`final` は、どんな防御があっても最終的に減る量です。 |
+| `hurt` | ダメージを与えます。答えは `hurt` と `dead`。 | `amount`、ダメージタイプの `type`、攻撃者の `by`、矢のように当たったものを示す `direct`、どこから来たかを示す `at`。`final` は、どんな防御があっても最終的に減る量です。`told` を付けると、そのプラグイン自身の `"entity_damage"` ハンドラーは実行されません。 |
 | `kill` | 倒します。 | `type`。 |
 | `effect`、`remove_effect` | ステータス効果を付与または取り除きます。答えは `changed`。 | `id`、ティック単位の `duration`、`amplifier`、`flags`。`entity_add_effect` と同じです。`id` のない `remove_effect` はすべて取り除きます。 |
 | `ride` | 何かに乗せるか、降ろします。できないときは `conflict` を返します。 | `on`。降ろすときは何も入れません。 |
@@ -212,6 +212,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `respawn_point` | リスポーンする場所を設定するか、忘れさせます。 | `pos`、`dimension`、`yaw`、`pitch`、`forced`。 |
 | `sleep`、`wake` | ベッドに寝かせるか、起こします。`sleep` の答えは `slept`。 | `pos`。時刻に関係なく眠らせるなら `forced`。 |
 | `sleep_ignored` | 本人が眠らなくても夜が明けるようにします。 | `on`。 |
+| `open_sign` | 呼び出しが終わったあとに、プレイヤーのワールドにある看板の編集画面を開きます。 | `pos`。裏面なら `front` を 0 に。 |
 | `camera` | スペクテイターの視点を何かに移します。 | `to`。自分の視点に戻すときは何も入れません。 |
 | `stat` | 統計を設定します。 | `kind`、`value`、`count`。 |
 | `cooldown` | アイテムを使えない時間を設定します。 | `group` と `ticks`。 |
@@ -236,6 +237,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | --- | --- | --- |
 | `show_block`、`show_blocks` | 別のブロック。 | `pos` と `state`、または、それぞれの `x`、`y`、`z`、状態を並べた int の配列 `blocks`。 |
 | `show_tile` | ブロックエンティティの別のデータ。 | `pos`、`type`、`data`。 |
+| `show_sign` | 実際にはなくてもよい看板の編集画面。書いた内容は `"sign_written"` として届きます。 | `pos`。裏面なら `front` を 0 に。 |
 | `show_crack` | 壊れかけのブロック。 | `pos`、見せるブロックごとの番号 `id`、0 から 9 の `stage`。 |
 | `show_level_event` | レベルイベント。 | `pos`、`event`、`data`。曲を取るイベントでは、`data` の代わりにそのレコードのアイテム `record`。 |
 | `show_map` | 地図の内容。 | `map`、`scale`、`locked`、それぞれ `type`、`x`、`y`、`rotation` と任意の `name` を持つ `icons`、画像の変わる部分を示す `x`、`y`、`width`、`height`、`colors`。 |

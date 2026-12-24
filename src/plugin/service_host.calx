@@ -182,6 +182,8 @@ pub struct ServerFacts {
     pub settings: List<u8> = []
     /// Each of the players' lists as `access_read` gives it, by its `AccessList`.
     pub lists: List<Shared<List<u8>>> = []
+    /// The data packs as `server_data_packs` gives them.
+    pub packs: Shared<List<u8>> = Shared(List<u8>())
 }
 
 /// A command a plugin asked to run as a player, and what the player could do when it asked: a plugin that
@@ -194,6 +196,19 @@ pub struct TypedLine {
     pub given: Map<String, bool>
     /// Whether it had put them on the operators' list in the same call.
     pub as_operator: bool = false
+}
+
+/// A command a plugin asked to run as somebody `command_run_now` names, where it had to wait (D2905).
+pub struct AskedLine {
+    pub from: JavaHashMap<String, Tag>
+    pub line: String
+}
+
+/// A command a plugin gave that waits for the barrier. They run in the order they were given, whoever runs them.
+pub enum GivenLine {
+    Console(String)
+    Player(TypedLine)
+    Other(AskedLine)
 }
 
 /// A world as `world_uuid` needs it (CAL-2839).
@@ -424,9 +439,7 @@ pub struct Call {
     // (CAL-1760): they go out in that order.
     sent: List<u64> = []
     config: PluginConfig? = none
-    commands: List<String> = []
-    // What it runs as players, each by their handle.
-    typed: List<TypedLine> = []
+    commands: List<GivenLine> = []
     // What it said of single players' permissions before, by their handles, put back if it fails.
     given: List<(u64, Map<String, bool>)> = []
     // The commands it registered and took back once its plugin had loaded, undone if it fails.
@@ -666,10 +679,8 @@ pub struct ServiceHost {
     pub io: AsyncIo
     /// Lines plugins logged: the plugin, the level and the line.
     pub logs: List<(String, u32, String)>
-    /// Commands plugins asked to run as the console, run at the barrier.
-    pub console: List<String>
-    /// Commands plugins asked to run as players, each by their handle, run after those.
-    pub typed: List<TypedLine> = []
+    /// Commands plugins asked to run, run at the barrier.
+    pub given_lines: List<GivenLine> = []
     pub broadcasts: List<Broadcast> = []
     pub player_files: PlayerFileTape = PlayerFileTape {}
     /// The folder of the players' saved data, once the server knows it, and the players known to
@@ -958,7 +969,6 @@ impl ServiceHost {
             post: Post.new(),
             io: AsyncIo.new(plugins.copy(), replays),
             logs: [],
-            console: [],
             folders: DataFolders.new(plugins, replays),
             files: DiskFiles { root: universe.copy(), replay: replays },
             world: world,
@@ -1777,10 +1787,7 @@ impl ServiceHost {
                 for (_, region, m) in out { self.post.send(region, m.copy()) }
             }
             if not call.commands.is_empty() {
-                self.console.extend(call.commands.copy())
-            }
-            if not call.typed.is_empty() {
-                self.typed.extend(call.typed.copy())
+                self.given_lines.extend(call.commands.copy())
             }
             if not call.broadcasts.is_empty() {
                 self.broadcasts.extend(call.broadcasts.copy())
@@ -2175,9 +2182,36 @@ impl ServiceHost {
 
     /// The last command this call asked to run as a player runs with the player an operator, whom the call
     /// had just made one.
+    pub fn run_as_asked(mut self, ctx: CtxToken, from: JavaHashMap<String, Tag>, line: String) -> i32 {
+        if let c = mut self.calls[usize(ctx.slot())] {
+            c.commands.push(GivenLine.Other(AskedLine { from: from.copy(), line: line.copy() }))
+            c.dirty = true
+        }
+        return STATUS_OK
+    }
+
+    /// Whether a command that the calls under way or those before them gave still waits. One given after it does
+    /// too then (D2905).
+    pub fn lines_wait(self) -> bool {
+        if not self.given_lines.is_empty() { return true }
+        for held in self.calls {
+            if let c = held { if not c.commands.is_empty() { return true } }
+        }
+        return false
+    }
+
+    /// What the plugin that makes the call says of a player's permissions, as `TypedLine.given` has it.
+    pub fn given_now(self, ctx: CtxToken, player: AbiHandle) -> Map<String, bool> {
+        return self.permissions.given_by(self.plugin_of(ctx), player.raw)
+    }
+
     pub fn last_typed_as_operator(mut self, ctx: CtxToken) {
         if let c = mut self.calls[usize(ctx.slot())] {
-            if not c.typed.is_empty() { c.typed[c.typed.len() - 1].as_operator = true }
+            if let GivenLine.Player(typed) = c.commands.pop() {
+                var by_operator = typed
+                by_operator.as_operator = true
+                c.commands.push(GivenLine.Player(by_operator))
+            }
         }
     }
 
@@ -2558,7 +2592,7 @@ impl HostV1 for ServiceHost {
         let plugin = self.plugin_of(ctx)
         let given = self.permissions.given_by(plugin, player.raw)
         if let c = mut self.calls[usize(ctx.slot())] {
-            c.typed.push(TypedLine { player: player.raw, line: line.copy(), plugin: plugin, given: given })
+            c.commands.push(GivenLine.Player(TypedLine { player: player.raw, line: line.copy(), plugin: plugin, given: given }))
             c.dirty = true
         }
         return STATUS_OK
@@ -2567,7 +2601,7 @@ impl HostV1 for ServiceHost {
     fn command_run_console(mut self, ctx: CtxToken, line: String) -> i32 {
         if not valid_console_line(line) { return STATUS_BAD_ARGUMENT }
         if let c = mut self.calls[usize(ctx.slot())] {
-            c.commands.push(line.copy())
+            c.commands.push(GivenLine.Console(line.copy()))
             c.dirty = true
         }
         return STATUS_OK

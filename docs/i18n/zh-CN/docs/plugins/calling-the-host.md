@@ -67,6 +67,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_protocol` | 服务器使用的协议版本。 | |
 | `server_game_version` | Minecraft 版本，如 `26.4.1`。 | |
 | `server_data_version` | 游戏为其存档数据格式指定的编号，每个版本都会增大：26.4.1 为 5141。 | |
+| `server_data_packs` | 服务器找到的数据包以及其中哪些已启用，以 NBT 表示。使用 `refresh` 时会先重新查找，只有服务器作用域可以这样做。 | 在其他作用域使用 `refresh` 时返回 `wrong_scope`，服务器尚未就绪时返回 `wrong_phase`。 |
 | `random_u64` | 来自插件在本区域、全局实例或本区块阶段中自己的随机数流的 64 位数据。net 作用域中不可用。 | |
 | `random_bytes` | 从同一随机数流中取出 `len` 个字节。net 作用域中不可用。 | 超过 65,536 字节时返回 `bad_argument`。 |
 

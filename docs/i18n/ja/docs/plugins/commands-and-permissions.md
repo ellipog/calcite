@@ -195,6 +195,7 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 | `by` | 尋ねる人のコンパウンド：エンティティのハンドル `entity`、その場所でない場合の `world`、`pos`、`turn`（ヨーとピッチ）、`@a` などのセレクターを使えるなら 1 にする byte の `selectors`。サーバーはそのパーミッションを確認しないので、先に確認してください。`by` がなければ、セレクターを使えないコンソールになります。 |
 | `world`、`pos` | `block_predicate` で調べるブロック。 |
 | `item` | `item_predicate` で調べるスタック。 |
+| `about` | `component` のスコアの `*` が指すエンティティのハンドル。 |
 
 答えもコンパウンドです：
 
@@ -202,7 +203,7 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 | --- | --- |
 | `read` | `text` の中で引数が終わる位置 `end` と、その内容 `value`。後で探すものを指す引数には `value` がありません。 |
 | `suggest` | `options`。それぞれに `text` があり、説明があれば `tooltip`、数値なら `number` も付きます。`start` と `end` は、候補が置き換える `text` の範囲です。最初の 16,384 個を返し、それより多いときは `total` が総数を示します。 |
-| `find` | `found`：セレクターが選ぶエンティティのハンドル、`game_profile` の各プレイヤーの `uuid` と `name`、座標が指す場所、`rotation` のヨーとピッチ、`angle` の数値、またはセレクターが選ぶ名前を入れた `message` のテキスト。 |
+| `find` | `found`：セレクターが選ぶエンティティのハンドル、`game_profile` の各プレイヤーの `uuid` と `name`、座標が指す場所、`rotation` のヨーとピッチ、`angle` の数値、セレクターが選ぶ名前を入れた `message` のテキスト、またはセレクター、スコア、NBT をその内容に置き換えた `component`。 |
 | `test` | `passed`：1 か 0。ロードされていないチャンクのブロックでは -1。 |
 
 引数が読めない場合や、指すはずの 1 体のエンティティがいない場合、答えには `error`（バニラのメッセージのテキストコンポーネント）と `cursor`（`text` の中の位置、なければ -1）だけが入ります。位置は Brigadier と同じく UTF-16 単位で数えます。
@@ -260,6 +261,10 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 | `argument_look(ask)` | サーバー自身のコマンドと同じように、[引数を 1 つだけ](#one-argument-by-itself)読み、補完し、探し、または判定します。何も変更しません。サーバースコープ専用です。 | 存在しない質問や種類、テキストの外の `at` には `bad_argument`。なくなったエンティティやワールドには `stale_handle`。32,767 UTF-16 単位を超えるテキストや、65,536 を超えるエンティティを選ぶセレクターには `budget_exceeded`。サーバーが何かの途中で周りを調べられないときは `wrong_phase`。ネイティブプラグインが `game_profile` の `find` を求めた場合は、Mojang への問い合わせが必要になりうるため `unsupported`。 |
 | `command_names()` | サーバー自身のものとプラグインのもの、すべてのコマンドの名前を文字列の NBT リストで返します。プラグインのコマンドは `<名前空間>:<名前>` の形でも含まれます。リージョン、グローバルインスタンス、net。 | ロード中は `wrong_phase`。 |
 | `player_run_command(player, line)` | `/` なしのコマンドをキューに入れ、バリアでプレイヤーとして実行します。本人が入力したのと同じですが、`"command_preprocess"` は発生しません。同じ呼び出しで取り消しても、求めた時点の権限で実行されます。リージョンまたはグローバルインスタンス。`player_admin` が必要です。 | 空の行や改行を含む行は `bad_argument`。いなくなったプレイヤーは `stale_handle`。 |
+| `command_run_now(from, line)` | コンソール、エンティティ、またはコマンドブロックとしてコマンドを実行し、終わってから結果を返します。`@command` のハンドラーや、コマンドが起こしたイベントのハンドラーの中など、コマンドの実行中は、ゲームと同じくそのコマンドのキューに入り、呼び出しが終わってから実行されます。そのとき答えの `later` は `command` です。コマンドが起こすことをプラグインが待ち受けているときなど、できない場合は上と同じようにキューに入り、答えの `later` に理由が入ります。読み取れない行は実行されず、答えの `fault` にどこがおかしいかが入ります。サーバースコープでのみ使えます。 | `command_run_console` と同じ。実行者がもういない場合は `stale_handle`。 |
+| `player_run_command_now(player, line)` | プレイヤーとして同じことをします。 | `player_run_command` と同じ。 |
+| `command_turn(number)` | コマンドの実行中に、順番が来たらプラグインを呼び返すよう、そのキューに頼みます。`CommandInput.turn` がその番号のコマンド呼び出しです。実行中のコマンドがなければ false。サーバースコープでのみ使えます。 | |
+| `command_check(from, line)` | 行の最初のコマンドを `from` の人が使えるかどうかを `known` で、行を読み取れない場合はどこがおかしいかを `fault` で返します。`from` は `command_run_now` と同じか、`player` を含みます。サーバースコープでのみ使えます。 | その人がもういない場合は `stale_handle`。 |
 | `permission_register(node, granted_to)` | ノードをその `PermissionDefault` とともに登録します。再度登録すると既定値が変わります。`@permission` がこれを呼び出します。グローバルインスタンスで、読み込みフェーズのみ。 | 無効なノード、または 5 を超える既定値は `bad_argument`。ほかのプラグインが登録したノードは `conflict`。読み込み後は `wrong_phase`。 |
 | `permission_register_namespace(prefix, granted_to)` | `prefix` の配下にあるすべてのノードの既定値を設定します。`homes.warp` の配下の `homes.warp.spawn` のように、後で初めて使われるノードも含みます。接頭辞そのものは対象になりません。プラグインがアンロードされるまで有効です。グローバルインスタンスで、読み込みフェーズのみ。 | プラグイン ID でもその配下でもない接頭辞、126 バイトを超える接頭辞、または 5 を超える既定値は `bad_argument`。読み込み後は `wrong_phase`。 |
 | `permission_check(player, node)` | プレイヤーがノードを持つかどうか：持つなら 1、持たないなら 0。パーミッションプロバイダーが取得されていればそれに問い合わせ、なければ既定値とプレイヤーの OP レベルで判断します。リージョン、グローバルインスタンス、net。 | プレイヤーのものでないハンドルは `bad_handle`。サーバーが知らないプレイヤーは `stale_handle`。パーミッションプロバイダー自身のチェック内では `denied`。 |
