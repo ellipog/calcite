@@ -557,9 +557,9 @@ En spelare eller en annan entitet ska just gå genom en portal, innan utgången 
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
 | `from` | [`handle:world`](README.md#handles) | nej | Världen den lämnar. |
-| `to` | [`handle:world`](README.md#handles) | ja | Världen den går till. Bara en spelare kan ledas inom världen de är i: en annan entitet blir kvar där den är. |
+| `to` | [`handle:world`](README.md#handles) | ja | Världen den går till. Den kan ändras för en Netherportal, och när en spelare går genom en Endportal. Annars svarar ändringen `denied`. Bara en spelare kan ledas inom världen de är i: en annan entitet blir kvar där den är. |
 | `kind` | `str` | nej | Vilket slag: `nether`, `end` eller `gateway`. Skickas av värdar från 1.21. Valfritt. |
-| `at` | `vec3` | ja | Vart den skickar dem, innan en utgång har hittats där. Kan ändras för en Netherportal. Skickas av värdar från 1.21. Valfritt. |
+| `at` | `vec3` | ja | Vart den skickar dem, innan en utgång har hittats där. Kan ändras för en Netherportal, och när en spelare går genom en Endportal, som då skickar dem till exakt den platsen. Skickas av värdar från 1.21. Valfritt. |
 | `search_radius` | `i32` | ja | Hur långt bort den letar efter en portal där, i block, högst 256. Bara för en Netherportal, sedan 1.21. Valfritt. |
 | `creates` | `bool` | ja | Om en portal byggs när ingen finns. Utan en går de ingenstans. Bara för en Netherportal, sedan 1.21. Valfritt. |
 | `creation_radius` | `i32` | ja | Hur långt bort den letar efter plats att bygga en, högst 64. Bara för en Netherportal, sedan 1.21. Valfritt. |

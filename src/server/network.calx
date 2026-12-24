@@ -5728,6 +5728,8 @@ struct Player {
     entered_nether: (f64, f64, f64)? = none
     portal_known: (usize, Set<i64>)? = none
     portal_plan: PortalPlan? = none
+    // Where `portal_use`'s handlers have the end portal they're about to go through take them instead.
+    portal_to: (usize, f64, f64, f64)? = none
     carried_path: (List<PathStep>, i32)? = none
     // Whether they've won the game, `wonGame`, taken out of the End through its portal and shown
     // the credits, till they ask to respawn; and whether they've seen them, `seenCredits`, saved
@@ -109244,6 +109246,7 @@ impl Network {
     // portal, platform or gateway exit. One the world has no way for, or its rules don't allow,
     // isn't offered. A handler that moves the player itself ends the trip too.
     fn portal_allowed(mut self, con: mut Connection, p: PortalProcess) -> bool {
+        con.player.portal_to = none
         if self.dry != none or not self.plugins_listen(EVENT_PORTAL_USE) { return true }
         let d = con.player.dim
         let target: usize? = if p.gateway {
@@ -109291,7 +109294,10 @@ impl Network {
         self.take_lent(mut con, true)
         if outcome.cancelled or not live or not can_use_portal(con) or self.plugin_world_slot(world) != some(to) { return false }
         if before != (con.player.dim, con.player.x, con.player.y, con.player.z, con.player.teleport_id) { return false }
-        let had = way else return true
+        let had = way else {
+            if p.end { con.player.portal_to = self.end_portal_changed((to, at!.0, at!.1, at!.2), outcome) }
+            return true
+        }
         let now = self.portal_changed(had, outcome)
         if now == had { return true }
         // Somewhere else, so what's there is read first.
@@ -109301,6 +109307,23 @@ impl Network {
         con.player.portal_plan = none
         self.levels[d].unimplemented(String("A portal's way to where a plugin had it go couldn't be read"))
         return false
+    }
+
+    // Where the handlers of `portal_use` have an end portal take the player instead of `had`, or none where
+    // they left that alone or it's outside the world's bounds.
+    fn end_portal_changed(self, had: (usize, f64, f64, f64), outcome: EventOutcome) -> (usize, f64, f64, f64)? {
+        var now = had
+        if outcome.changed("to") {
+            if let Tag.Long(raw) = outcome.field("to") ?? Tag.End { now.0 = self.plugin_world_slot(u64.wrap(raw)) ?? had.0 }
+        }
+        if outcome.changed("at") {
+            if let Tag.List(at) = outcome.field("at") ?? Tag.End {
+                if at.len() == 3 { now = (now.0, at[0].number_double() ?? had.1, at[1].number_double() ?? had.2, at[2].number_double() ?? had.3) }
+            }
+        }
+        // `isInSpawnableBounds`, which is false for what isn't a number too.
+        let is_in = now.1.abs() < 30000000.0 and now.2.abs() < 20000000.0 and now.3.abs() < 30000000.0
+        return if now == had or not is_in { none } else { some(now) }
     }
 
     // The nether portal's way `had` as the handlers of `portal_use` left it.
@@ -110452,18 +110475,25 @@ impl Network {
     // Out of the End, to where they'd respawn, `end_portal_ready`, facing as the respawn does,
     // still, nothing heard and no ticket, `DO_NOTHING`, into the Nether only where portals may
     // take them there, `isAllowedToEnterPortal`, told first where the block their spawn's set by
-    // is missing. Where the world has no End, nowhere.
+    // is missing. Where the world has no End, nowhere. Where `portal_use`'s handlers named another place,
+    // there instead, facing as they did, with no platform made and nothing said of their bed (CAL-2835).
     fn end_portal_travel(mut self, con: mut Connection, client: u64 = 0) {
+        let asked = con.player.portal_to.take()
+        if let (d, _, _, _) = asked {
+            if self.dim_is(d, "the_nether") and not self.world.nether_portals { return }
+        }
         if not self.dim_is(con.player.dim, "the_end") {
             let end = self.the_end() else return
             let ex = f64(END_SPAWN_X) + 0.5
             let ey = f64(END_SPAWN_Y - 1)
             let ez = f64(END_SPAWN_Z) + 0.5
             let original = (end, ex, ey, ez)
+            let planned = asked ?? original
+            let facing = if asked == none { 90.0f32 } else { con.player.y_rot }
             let (to, x, y, z) = if self.plugins_listen(EVENT_PLAYER_TELEPORT) {
-                let edited = self.teleport_event(mut con, end, ex, ey, ez, TELEPORT_CAUSE_PORTAL, client) else return
+                let edited = self.teleport_event(mut con, planned.0, planned.1, planned.2, planned.3, TELEPORT_CAUSE_PORTAL, client) else return
                 edited
-            } else { original }
+            } else { planned }
             let here = (con.player.x, con.player.y, con.player.z)
             if self.kept_in_place(mut con, here, to, (x, y, z)) { return }
             if (to, x, y, z) == original and con.player.mode != GameType.Spectator {
@@ -110476,20 +110506,19 @@ impl Network {
                 self.send_level_events(to)
             }
             let from = con.player.dim
-            let changed = self.change_dimension_core(mut con, to, x, y, z, 90.0f32, 0.0f32, END_RELATIVES, client) else return
+            let changed = self.change_dimension_core(mut con, to, x, y, z, facing, 0.0f32, END_RELATIVES, client) else return
             self.send(mut con, ClientboundLevelEvent { kind: 1032, pos: BlockPos { x: 0, y: 0, z: 0 }, data: 0, global: false }, State.Play)
             self.levels[to].load_portal(ChunkPos { x: i32.saturate(con.player.x.floor()) >> 4, z: i32.saturate(con.player.z.floor()) >> 4 })
             self.level_lines()
             self.levels[to].dispatch()
             if changed {
-                self.spectators_follow_player(mut con, from, x, y, z, 90.0f32, 0.0f32, END_RELATIVES, true, none, client)
+                self.spectators_follow_player(mut con, from, x, y, z, facing, 0.0f32, END_RELATIVES, true, none, client)
             }
             return
         }
-        let d = con.prepare.dim
-        let missing = con.prepare.missing
-        let (x, y, z) = (con.prepare.x, con.prepare.y, con.prepare.z)
-        let (y_rot, x_rot) = (con.prepare.y_rot, con.prepare.x_rot)
+        let missing = con.prepare.missing and asked == none
+        let (d, x, y, z) = asked ?? (con.prepare.dim, con.prepare.x, con.prepare.y, con.prepare.z)
+        let (y_rot, x_rot) = if asked == none { (con.prepare.y_rot, con.prepare.x_rot) } else { (con.player.y_rot, con.player.x_rot) }
         con.prepare = Prepare()
         if self.dim_is(d, "the_nether") and not self.world.nether_portals {
             return
