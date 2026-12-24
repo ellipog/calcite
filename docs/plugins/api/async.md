@@ -83,7 +83,7 @@ int32_t calcite_v1_async_socket(uint64_t ctx, uint32_t kind, const uint8_t* addr
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `kind` | [`enum:SocketKind`](types.md#socketkind) | TCP, UDP or WebSocket. |
+| `kind` | [`enum:SocketKind`](types.md#socketkind) | TCP, UDP, WebSocket or TLS. |
 | `address` | `str` | `host:port`, or a `ws://` or `wss://` URL. |
 | `callback` | `u32` | The callback number. |
 
@@ -199,3 +199,31 @@ int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, si
 | `callback` | `u32` | The callback number. |
 
 Result: [`handle:async_op`](README.md#handles). The listener. `async_cancel` closes the port.
+
+## between_ask
+
+Asks for a `between` call as soon as the server has time between two ticks. Asking again before it comes changes nothing. Returns `unsupported` to a plugin without `between_ticks = true` in its `plugin.toml`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 630 | 1.23 | global, server, live | none | `async_io` | version-resilient |
+
+```c
+int32_t calcite_v1_between_ask(uint64_t ctx);
+```
+
+Returns 0 on success.
+
+## between_left
+
+How much longer the `between` call may go on, as recorded in the input log. A plugin with more to do than fits looks at this between its steps, and then asks for another call. What it takes beyond that comes off its later calls. 0 in any other call.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 631 | 1.23 | global, server, live | none | `async_io` | version-resilient |
+
+```c
+int32_t calcite_v1_between_left(uint64_t ctx);
+```
+
+Returns the count. The time left, in microseconds.

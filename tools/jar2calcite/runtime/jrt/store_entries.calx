@@ -1,0 +1,222 @@
+module jrt.store_entries
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.certificates.{get_certificate, get_chain, get_key, has_name, is_certificate, load, password_text, public_key, set_certificate, set_key}
+import jrt.charsets.{units_of}
+import jrt.classes.{CERTIFICATE_ARRAY, CHAR_ARRAY, DESTROY_FAILED_EXCEPTION, ECPRIVATE_KEY_IMPL, ECPUBLIC_KEY_IMPL, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, KEY_STORE_EXCEPTION, OTHER_PUBLIC_KEY, PASSWORD_PROTECTION, PRIVATE_KEY_ENTRY, RSAPRIVATE_CRT_KEY_IMPL, RSAPUBLIC_KEY_IMPL, SECRET_KEY, SECRET_KEY_ENTRY, TRUSTED_CERTIFICATE_ENTRY, UNRECOVERABLE_ENTRY_EXCEPTION, UNRECOVERABLE_KEY_EXCEPTION, UNSUPPORTED_OPERATION_EXCEPTION, X509_CERTIFICATE, X509_CERTIFICATE_ARRAY}
+import jrt.data.{Data}
+import jrt.iterators.{array_items}
+import jrt.mirrors.{number_of}
+import jrt.security.{key_algorithm}
+import jrt.vm.{Vm}
+
+// `KeyStore.Entry` and what goes with it, by Java's documentation: a key or a certificate under one name, in one object,
+// and the password it's behind.
+
+const PASSWORD: usize = 0
+const IS_DESTROYED: usize = 0
+
+/// The password is copied, so the plugin can wipe its own.
+//@ java/security/KeyStore$PasswordProtection.<init>([C)V
+pub fn password_init(vm: mut Vm, this: Ref, password: Ref) ! Thrown {
+    try vm.not_null(this)
+    if password != NULL {
+        let units = units_of(try password_text(vm, password))
+        let kept = vm.new_with(CHAR_ARRAY, Data.Chars(units))
+        vm.put_r(this, PASSWORD, kept)
+    }
+}
+
+/// The one it keeps, and not a copy.
+//@ java/security/KeyStore$PasswordProtection.getPassword()[C
+pub fn password_get(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if (try vm.get_i(this, IS_DESTROYED)) != 0 {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "password has been cleared")
+    }
+    return vm.peek_r(this, PASSWORD)
+}
+
+/// Leaves nothing of the password in memory.
+//@ java/security/KeyStore$PasswordProtection.destroy()V
+pub fn password_destroy(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.set_i(this, IS_DESTROYED, 1)
+    let kept = vm.peek_r(this, PASSWORD)
+    if kept != NULL {
+        if let Chars(units) = mut vm.objects[kept.page()].value[kept.slot()].data {
+            for i in 0..units.len() { units[i] = 32 }
+        }
+    }
+}
+
+//@ java/security/KeyStore$PasswordProtection.isDestroyed()Z
+pub fn password_is_destroyed(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, IS_DESTROYED)) != 0
+}
+
+/// What has no way of its own to be wiped, a key among them, says so.
+//@ javax/security/auth/Destroyable.destroy()V
+pub fn cannot_destroy(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    fail vm.raise_plain(DESTROY_FAILED_EXCEPTION)
+}
+
+//@ javax/security/auth/Destroyable.isDestroyed()Z
+pub fn not_destroyed(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return false
+}
+
+// A `PrivateKeyEntry`'s refs: its key and its chain.
+const CHAIN_AT: usize = 1
+
+// What kind of key it is, if it's one of the library's.
+fn kind_of_key(vm: mut Vm, key: Ref) -> String? ! Thrown {
+    let class = vm.class_at(key)
+    if class == ECPUBLIC_KEY_IMPL or class == ECPRIVATE_KEY_IMPL {
+        return some("EC")
+    }
+    if not [RSAPUBLIC_KEY_IMPL, RSAPRIVATE_CRT_KEY_IMPL, OTHER_PUBLIC_KEY].contains(class) {
+        return none
+    }
+    let name = try key_algorithm(mut vm, key)
+    return some(try vm.text(name))
+}
+
+//@ java/security/KeyStore$PrivateKeyEntry.<init>(Ljava/security/PrivateKey;[Ljava/security/cert/Certificate;)V
+pub fn private_init(vm: mut Vm, this: Ref, key: Ref, chain: Ref) ! Thrown {
+    try vm.not_null(key)
+    try vm.not_null(chain)
+    let all = try array_items(vm, chain)
+    if all.is_empty() {
+        fail vm.raise_plain(ILLEGAL_ARGUMENT_EXCEPTION)
+    }
+    // The first certificate is the one for this key.
+    let public_one = try public_key(mut vm, all[0])
+    let theirs = try kind_of_key(mut vm, public_one)
+    let own_one = try kind_of_key(mut vm, key)
+    if theirs != none and own_one != none and theirs != own_one {
+        fail vm.raise_plain(ILLEGAL_ARGUMENT_EXCEPTION)
+    }
+    let kept = chain_of(mut vm, all)
+    vm.put_r(this, 0, key)
+    vm.put_r(this, 1, kept)
+}
+
+// An array of its own, of the type Java gives: an `X509Certificate[]` where all of them are.
+fn chain_of(vm: mut Vm, all: own List<Ref>) -> Ref {
+    let class = if all.all(|c| vm.is_a(c, X509_CERTIFICATE)) { X509_CERTIFICATE_ARRAY } else { CERTIFICATE_ARRAY }
+    return vm.new_array_of(class, all)
+}
+
+//@ java/security/KeyStore$PrivateKeyEntry.getPrivateKey()Ljava/security/PrivateKey;
+//@ java/security/KeyStore$SecretKeyEntry.getSecretKey()Ljavax/crypto/SecretKey;
+//@ java/security/KeyStore$TrustedCertificateEntry.getTrustedCertificate()Ljava/security/cert/Certificate;
+pub fn entry_first(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ java/security/KeyStore$PrivateKeyEntry.getCertificateChain()[Ljava/security/cert/Certificate;
+pub fn private_chain(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try array_items(vm, try vm.get_r(this, CHAIN_AT))
+    return chain_of(mut vm, all)
+}
+
+//@ java/security/KeyStore$PrivateKeyEntry.getCertificate()Ljava/security/cert/Certificate;
+pub fn private_certificate(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.load_r(try vm.get_r(this, CHAIN_AT), 0)
+}
+
+//@ java/security/KeyStore$SecretKeyEntry.<init>(Ljavax/crypto/SecretKey;)V
+//@ java/security/KeyStore$TrustedCertificateEntry.<init>(Ljava/security/cert/Certificate;)V
+pub fn one_init(vm: mut Vm, this: Ref, of: Ref) ! Thrown {
+    try vm.not_null(of)
+    try vm.set_r(this, 0, of)
+}
+
+// The password in a `ProtectionParameter`, or null in one without. None if it's of another kind.
+fn word_in(vm: mut Vm, how: Ref) -> Ref? ! Thrown {
+    if not vm.is_a(how, PASSWORD_PROTECTION) {
+        return none
+    }
+    return some(try password_get(mut vm, how))
+}
+
+/// What a store has under a name, or null.
+//@ java/security/KeyStore.getEntry(Ljava/lang/String;Ljava/security/KeyStore$ProtectionParameter;)Ljava/security/KeyStore$Entry;
+pub fn get_entry(vm: mut Vm, this: Ref, name: Ref, how: Ref) -> Ref ! Thrown {
+    if not try has_name(mut vm, this, name) {
+        return NULL
+    }
+    if try is_certificate(mut vm, this, name) {
+        if how != NULL {
+            fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "trusted certificate entries are not password-protected")
+        }
+        let certificate = try get_certificate(mut vm, this, name)
+        let made = vm.new_object(TRUSTED_CERTIFICATE_ENTRY)
+        try one_init(mut vm, made, certificate)
+        return made
+    }
+    if how == NULL {
+        fail vm.raise(UNRECOVERABLE_KEY_EXCEPTION, "requested entry requires a password")
+    }
+    let word = (try word_in(mut vm, how)) else fail vm.raise_plain(UNRECOVERABLE_ENTRY_EXCEPTION)
+    let key = try get_key(mut vm, this, name, word)
+    if vm.is_a(key, SECRET_KEY) {
+        let secret = vm.new_object(SECRET_KEY_ENTRY)
+        try one_init(mut vm, secret, key)
+        return secret
+    }
+    let chain = try get_chain(mut vm, this, name)
+    let made = vm.new_object(PRIVATE_KEY_ENTRY)
+    try private_init(mut vm, made, key, chain)
+    return made
+}
+
+//@ java/security/KeyStore.setEntry(Ljava/lang/String;Ljava/security/KeyStore$Entry;Ljava/security/KeyStore$ProtectionParameter;)V
+pub fn set_entry(vm: mut Vm, this: Ref, name: Ref, entry: Ref, how: Ref) ! Thrown {
+    try vm.not_null(name)
+    try vm.not_null(entry)
+    if vm.is_a(entry, TRUSTED_CERTIFICATE_ENTRY) {
+        if how != NULL and (try word_in(mut vm, how)) != some(NULL) {
+            fail vm.raise(KEY_STORE_EXCEPTION, "trusted certificate entries are not password-protected")
+        }
+        let certificate = vm.peek_r(entry, 0)
+        try set_certificate(mut vm, this, name, certificate)
+        return
+    }
+    let is_private = vm.is_a(entry, PRIVATE_KEY_ENTRY)
+    if not is_private and not vm.is_a(entry, SECRET_KEY_ENTRY) {
+        let what = vm.class_name(vm.class_at(entry))
+        fail vm.raise(KEY_STORE_EXCEPTION, "unsupported entry type: {what}")
+    }
+    let word = if how == NULL { some(NULL) } else { try word_in(mut vm, how) }
+    if word == none or word == some(NULL) {
+        fail vm.raise(KEY_STORE_EXCEPTION, "non-null password required to create {if is_private { "PrivateKeyEntry" } else { "SecretKeyEntry" }}")
+    }
+    let key = vm.peek_r(entry, 0)
+    let chain = if is_private { try private_chain(mut vm, entry) } else { NULL }
+    try set_key(mut vm, this, name, key, word ?? NULL, chain)
+}
+
+/// Whether what's under a name is of a kind of entry, or one below it.
+//@ java/security/KeyStore.entryInstanceOf(Ljava/lang/String;Ljava/lang/Class;)Z
+pub fn is_entry_of(vm: mut Vm, this: Ref, name: Ref, kind: Ref) -> bool ! Thrown {
+    try vm.not_null(kind)
+    if not try has_name(mut vm, this, name) {
+        return false
+    }
+    // A key without a certificate is a secret one, as a private one always has its chain.
+    let its_kind = if try is_certificate(mut vm, this, name) { TRUSTED_CERTIFICATE_ENTRY } else if (try get_certificate(mut vm, this, name)) == NULL { SECRET_KEY_ENTRY } else { PRIVATE_KEY_ENTRY }
+    let wanted = try number_of(vm, kind)
+    return vm.extends(its_kind, wanted)
+}
+
+/// With nothing given it's an empty store, as `load(null, null)` makes one.
+//@ java/security/KeyStore.load(Ljava/security/KeyStore$LoadStoreParameter;)V
+pub fn load_by(vm: mut Vm, this: Ref, how: Ref) ! Thrown {
+    if how != NULL {
+        try vm.not_null(this)
+        fail vm.raise_plain(ILLEGAL_ARGUMENT_EXCEPTION)
+    }
+    try load(mut vm, this, NULL, NULL)
+}

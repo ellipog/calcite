@@ -3,14 +3,19 @@ module jrt.mysql_rows
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.big_decimal
 import jrt.big_integer
-import jrt.boxes.{parse_double, parse_float}
+
 import jrt.charsets.{byte_array, new_byte_array}
-import jrt.classes.{BIG_DECIMAL, BIG_INTEGER, CALENDAR, DATE as UTIL_DATE, GREGORIAN_CALENDAR, MYSQL_BLOB, BOOLEAN, BYTE_ARRAY, DOUBLE as DOUBLE_CLASS, FLOAT as FLOAT_CLASS, INSTANT, INTEGER, LOCAL_DATE, LOCAL_DATE_TIME, LOCAL_TIME, LONG as LONG_CLASS, MYSQL_COLUMNS, MYSQL_ROWS, OBJECT, OFFSET_DATE_TIME, SHORT as SHORT_CLASS, SQLDATA_EXCEPTION, SQLEXCEPTION, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, SQL_DATE, STRING as STRING_CLASS, TIME as TIME_CLASS, TIMESTAMP as TIMESTAMP_CLASS, ZONED_DATE_TIME}
+import jrt.classes.{BIG_DECIMAL, BIG_INTEGER, CALENDAR, DATE as UTIL_DATE, GREGORIAN_CALENDAR, MYSQL_BLOB, BOOLEAN, BYTE_ARRAY, DOUBLE as DOUBLE_CLASS, FLOAT as FLOAT_CLASS, INSTANT, INTEGER, LOCAL_DATE, LOCAL_DATE_TIME, LOCAL_TIME, LONG as LONG_CLASS, MYSQL_COLUMNS, MYSQL_ROWS, OBJECT, OFFSET_DATE_TIME, SHORT as SHORT_CLASS, SQLDATA_EXCEPTION, SQLEXCEPTION, SQLSYNTAX_ERROR_EXCEPTION, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, SQL_DATE, STRING as STRING_CLASS, TIME as TIME_CLASS, TIMESTAMP as TIMESTAMP_CLASS, UUID, ZONED_DATE_TIME}
 import jrt.data.{Data}
 import jrt.moments
-import jrt.mysql_kin.{new_kin}
+import jrt.mariadb_values as maria
+import jrt.mysql.{misused}
+import jrt.mysql_cell.{Cell, is_number}
+import jrt.mysql_kin.{is_maria, new_kin}
 import jrt.mysql_parts.{Found, Part}
-import jrt.mysql_talk.{BIT, COUNTS_UP, Column, DATE, DATE_TIME, DECIMAL, DOUBLE, FLOAT, LONG, LONG_LONG, MEDIUM, NOT_NULL, NULL_KIND, OLD_DECIMAL, SHORT, TIME, TIMESTAMP, TINY, Ways, YEAR, ZEROS_ARE_NULL, ZEROS_ROUND}
+import jrt.mysql_talk.{BIT, COUNTS_UP, Column, DATE, DATE_TIME, DECIMAL, NOT_NULL, NULL_KIND, OLD_DECIMAL, TIME, TIMESTAMP, Ways, YEAR}
+import jrt.ids.{uuid_from_text}
+import jrt.mysql_values as values
 import jrt.object.{box_bool, box_double, box_float, box_int, box_long, text_of}
 import jrt.old_dates.{calendar_init, calendar_set_millis, moment_of_clock, new_date, sql_date_of_text, sql_time_of_text, stamp_instant, stamp_of_text, time_zone_called}
 import jrt.sql.{sql_error}
@@ -31,6 +36,10 @@ const GOES_BACK: usize = 2
 pub const CAN_CHANGE: usize = 3
 pub const ON_NEW: usize = 4
 
+// What `IS_CLOSED` is.
+const CLOSED: i32 = 1
+const CLOSED_WITH_STATEMENT: i32 = 2
+
 const FORWARD_ONLY: i32 = 1003
 const WRONG_USE: str = "S1009"
 const GENERAL: str = "S1000"
@@ -47,7 +56,7 @@ pub fn new_rows(vm: mut Vm, of: Ref, found: own Found, statement: Ref, goes_back
 
 pub fn is_open(vm: mut Vm, this: Ref) ! Thrown {
     try vm.not_null(this)
-    if vm.peek_i(this, IS_CLOSED) != 0 {
+    if vm.peek_i(this, IS_CLOSED) == CLOSED {
         fail sql_error(mut vm, SQLEXCEPTION, "Operation not allowed after ResultSet closed", GENERAL)
     }
 }
@@ -94,6 +103,14 @@ pub fn next(vm: mut Vm, this: Ref) -> bool ! Thrown {
 // Going anywhere but on is for a result that was asked to.
 fn move_to(vm: mut Vm, this: Ref, row: i64) -> bool ! Thrown {
     try is_open(mut vm, this)
+    if vm.peek_i(this, GOES_BACK) == 0 and is_maria(vm, this) {
+        // It refuses the way back alone.
+        if row >= row_of(vm, this) and row > 0 {
+            return go_to(mut vm, this, row)
+        }
+        let c = connection_of(vm, this)
+        fail misused(mut vm, c, SQLEXCEPTION, "Operation not permit on TYPE_FORWARD_ONLY resultSet", "HY000")
+    }
     if vm.peek_i(this, GOES_BACK) == 0 {
         fail sql_error(mut vm, SQLEXCEPTION, "Operation not allowed for a result set of type ResultSet.TYPE_FORWARD_ONLY.", GENERAL)
     }
@@ -178,8 +195,19 @@ pub fn get_row(vm: mut Vm, this: Ref) -> i32 ! Thrown {
 //@ com/mysql/cj/jdbc/result/ResultSetImpl.close()V
 pub fn close(vm: mut Vm, this: Ref) ! Thrown {
     try vm.not_null(this)
-    vm.put_i(this, IS_CLOSED, 1)
+    vm.put_i(this, IS_CLOSED, CLOSED)
     vm.set_data(this, Data.Nothing)
+}
+
+/// Closes one as MariaDB's driver does with its statement: it says that it's closed, and still gives its rows.
+pub fn close_with_statement(vm: mut Vm, this: Ref) {
+    vm.put_i(this, IS_CLOSED, CLOSED_WITH_STATEMENT)
+}
+
+/// The connection a result is from, or null for one that nobody asked the server for.
+pub fn connection_of(vm: Vm, this: Ref) -> Ref {
+    let statement = vm.peek_r(this, STATEMENT)
+    return if statement == NULL { NULL } else { vm.peek_r(statement, 0) }
 }
 
 //@ com/mysql/cj/jdbc/result/ResultSetImpl.isClosed()Z
@@ -216,8 +244,12 @@ pub fn get_direction(_this: Ref) -> i32 {
 }
 
 //@ com/mysql/cj/jdbc/result/ResultSetImpl.getHoldability()I
-pub fn get_holds(_this: Ref) -> i32 {
-    return 2
+pub fn get_holds(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    if not is_maria(vm, this) {
+        fail vm.raise_plain(SQLFEATURE_NOT_SUPPORTED_EXCEPTION)
+    }
+    return 1
 }
 
 //@ com/mysql/cj/jdbc/result/ResultSetImpl.getFetchSize()I
@@ -248,18 +280,26 @@ pub fn clear_warnings(vm: mut Vm, this: Ref) ! Thrown {
 //@ com/mysql/cj/jdbc/result/ResultSetImpl.findColumn(Ljava/lang/String;)I
 pub fn find(vm: mut Vm, this: Ref, name: Ref) -> i32 ! Thrown {
     try is_open(mut vm, this)
-    if name == NULL {
-        fail sql_error(mut vm, SQLEXCEPTION, "Column 'null' not found.", "S0022")
-    }
-    let text = try vm.text(name)
+    let text: String = if name == NULL { "null" } else { try vm.text(name) }
+    var labels = List<String>()
     if let MySql(b) = vm.objects[this.page()].value[this.slot()].data {
         if let Found(f) = b.value {
-            if let position = f.position(text) {
-                return i32.wrap(position) + 1
+            if name != NULL {
+                if let position = f.position(text) {
+                    return i32.wrap(position) + 1
+                }
+            }
+            for c in f.columns {
+                let (before, after) = if c.table.is_empty() { (c.name.copy(), ".{c.name}") } else { ("{c.table}.{c.name}", c.name.copy()) }
+                labels.push(before.to_lower_root())
+                labels.push(after.to_lower_root())
             }
         }
     }
-    fail sql_error(mut vm, SQLEXCEPTION, "Column '{text}' not found.", "S0022")
+    if is_maria(vm, this) {
+        fail sql_error(mut vm, SQLEXCEPTION, "Unknown label '{text}'. Possible value [{labels.join(", ")}]", "")
+    }
+    fail sql_error(mut vm, SQLSYNTAX_ERROR_EXCEPTION, "Column '{text}' not found.", "42S22")
 }
 
 // A column's kind, where it can be read now.
@@ -279,58 +319,41 @@ pub fn look(vm: mut Vm, this: Ref, column: i32) -> (u8, bool) ! Thrown {
             }
         }
     }
+    let its_own = is_maria(vm, this)
+    if its_own and (column < 1 or usize.wrap(column) > most) {
+        fail sql_error(mut vm, SQLEXCEPTION, "Wrong index position. Is {column} but must be in 1-{most} range", "")
+    }
     if column < 1 {
         fail sql_error(mut vm, SQLEXCEPTION, "Column Index out of range, {column} < 1.", WRONG_USE)
     }
     if usize.wrap(column) > most {
-        fail sql_error(mut vm, SQLEXCEPTION, "Column Index out of range, {column} > {most}.", WRONG_USE)
+        // The space after it is the driver's own.
+        fail sql_error(mut vm, SQLEXCEPTION, "Column Index out of range, {column} > {most}. ", WRONG_USE)
     }
     if vm.peek_i(this, ON_NEW) != 0 {
         fail sql_error(mut vm, SQLEXCEPTION, "Calcite can't read a new row before insertRow and moveToCurrentRow", GENERAL)
     }
+    if not has_row and its_own {
+        fail sql_error(mut vm, SQLDATA_EXCEPTION, "wrong row position", "22023")
+    }
     if not has_row {
-        let words = if count(vm, this) == 0 {
-            "Illegal operation on empty result set."
-        } else if row_of(vm, this) == 0 {
-            "Before start of result set"
-        } else {
-            "After end of result set"
-        }
+        // It says the first of these past the last row, too.
+        let words = if count(vm, this) == 0 or row_of(vm, this) > 0 { "Illegal operation on empty result set." } else { "Before start of result set" }
         fail sql_error(mut vm, SQLEXCEPTION, words, GENERAL)
     }
     return (kind, is_text)
 }
 
-fn bytes_in(vm: mut Vm, this: Ref, column: i32) -> List<u8>? {
-    var out: List<u8>? = none
+/// The value in a column of the row it's at, or none for a NULL.
+pub fn cell_in(vm: mut Vm, this: Ref, column: i32) -> Cell? ! Thrown {
+    _ = try look(mut vm, this, column)
+    var out: Cell? = none
     if let MySql(b) = vm.objects[this.page()].value[this.slot()].data {
         if let Found(f) = b.value {
-            out = f.value(usize.wrap(column) - 1)
-        }
-    }
-    vm.put_i(this, WAS_NULL, if out == none { 1 } else { 0 })
-    return out
-}
-
-// Bits are a number, the highest first.
-fn bits_text(bytes: List<u8>) -> String {
-    var n: u64 = 0
-    for b in bytes {
-        n = (n << 8) | u64(b)
-    }
-    return "{n}"
-}
-
-pub fn text_in(vm: mut Vm, this: Ref, column: i32) -> String? ! Thrown {
-    let (kind, _) = try look(mut vm, this, column)
-    if kind == BIT {
-        let bytes = bytes_in(mut vm, this, column) else return none
-        return some(bits_text(bytes))
-    }
-    var out: String? = none
-    if let MySql(b) = vm.objects[this.page()].value[this.slot()].data {
-        if let Found(f) = b.value {
-            out = f.text(usize.wrap(column) - 1)
+            let at = usize.wrap(column) - 1
+            if let bytes = f.value(at) {
+                out = some(Cell.new(f.columns[at], bytes))
+            }
         }
     }
     vm.put_i(this, WAS_NULL, if out == none { 1 } else { 0 })
@@ -338,62 +361,27 @@ pub fn text_in(vm: mut Vm, this: Ref, column: i32) -> String? ! Thrown {
 }
 
 //@ com/mysql/cj/jdbc/result/ResultSetImpl.getString(I)Ljava/lang/String;
-//@ com/mysql/cj/jdbc/result/ResultSetImpl.getNString(I)Ljava/lang/String;
 pub fn get_string(vm: mut Vm, this: Ref, column: i32) -> Ref ! Thrown {
-    let (kind, _) = try look(mut vm, this, column)
-    let text = try text_in(mut vm, this, column) else return NULL
+    let cell = try cell_in(mut vm, this, column) else return NULL
+    if is_maria(vm, this) {
+        return vm.new_text(maria.string(cell))
+    }
     // A year is a date to Java, unless the settings say it's a number.
-    let is_date = kind == YEAR and ways_in(vm, this).kinds.year_is_date
+    let is_date = cell.kind == YEAR and ways_in(vm, this).kinds.year_is_date
+    let text = values.string(cell)
     return vm.new_text(if is_date { "{text}-01-01" } else { text })
 }
 
 //@ com/mysql/cj/jdbc/result/ResultSetImpl.getString(Ljava/lang/String;)Ljava/lang/String;
-//@ com/mysql/cj/jdbc/result/ResultSetImpl.getNString(Ljava/lang/String;)Ljava/lang/String;
 pub fn get_string_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
     let column = try find(mut vm, this, name)
     return try get_string(mut vm, this, column)
 }
 
-pub fn is_number(kind: u8) -> bool {
-    return match kind {
-        TINY | SHORT | MEDIUM | LONG | LONG_LONG | FLOAT | DOUBLE | DECIMAL | OLD_DECIMAL | BIT | YEAR => true,
-        _ => false,
-    }
-}
-
 // A value as a whole number for one of Java's types, `name`, or none for a NULL.
 fn whole(vm: mut Vm, this: Ref, column: i32, low: i64, high: i64, name: str) -> i64? ! Thrown {
-    let (kind, _) = try look(mut vm, this, column)
-    let text = try text_in(mut vm, this, column) else return none
-    if kind == DATE or kind == DATE_TIME or kind == TIMESTAMP or kind == TIME {
-        let from = if kind == DATE { "DATE" } else if kind == TIME { "TIME" } else { "TIMESTAMP" }
-        fail sql_error(mut vm, SQLDATA_EXCEPTION, "Unsupported conversion from {from} to {name}", WRONG_USE)
-    }
-    if let n = i64.parse(text) {
-        if n < low or n > high {
-            fail out_of_range(mut vm, text, name)
-        }
-        return some(n)
-    }
-    if text.is_empty() {
-        return some(0)
-    }
-    let d = f64.parse(text.trim()) else fail not_a_value(mut vm, text)
-    if d.is_nan() {
-        fail not_a_value(mut vm, text)
-    }
-    if d < f64.nearest(low) or d > f64.nearest(high) {
-        fail out_of_range(mut vm, text, name)
-    }
-    return some(i64.saturate(d))
-}
-
-fn out_of_range(vm: mut Vm, text: String, name: str) -> Thrown {
-    return sql_error(mut vm, SQLDATA_EXCEPTION, "Value '{text}' is outside of valid range for type {name}", "22003")
-}
-
-fn not_a_value(vm: mut Vm, text: String) -> Thrown {
-    return sql_error(mut vm, SQLDATA_EXCEPTION, "Cannot determine value type from string '{text}'", WRONG_USE)
+    let cell = try cell_in(mut vm, this, column) else return none
+    return some(if is_maria(vm, this) { try maria.whole(mut vm, cell, low, high, name) } else { try values.whole(mut vm, cell, low, high, name) })
 }
 
 //@ com/mysql/cj/jdbc/result/ResultSetImpl.getInt(I)I
@@ -442,20 +430,8 @@ pub fn get_byte_of(vm: mut Vm, this: Ref, name: Ref) -> i8 ! Thrown {
 
 //@ com/mysql/cj/jdbc/result/ResultSetImpl.getDouble(I)D
 pub fn get_double(vm: mut Vm, this: Ref, column: i32) -> f64 ! Thrown {
-    let s = try number_text(mut vm, this, column) else return 0.0
-    return try parse_double(mut vm, s)
-}
-
-// A value's text where it's a number, or none for a NULL and for no text at all.
-fn number_text(vm: mut Vm, this: Ref, column: i32) -> Ref? ! Thrown {
-    let text = try text_in(mut vm, this, column) else return none
-    if text.is_empty() {
-        return none
-    }
-    if f64.parse(text.trim()) == none {
-        fail not_a_value(mut vm, text)
-    }
-    return some(vm.new_text(text))
+    let cell = try cell_in(mut vm, this, column) else return 0.0
+    return if is_maria(vm, this) { try maria.number(mut vm, cell, "Double") } else { try values.number(mut vm, cell, "java.lang.Double") }
 }
 
 //@ com/mysql/cj/jdbc/result/ResultSetImpl.getDouble(Ljava/lang/String;)D
@@ -466,8 +442,10 @@ pub fn get_double_of(vm: mut Vm, this: Ref, name: Ref) -> f64 ! Thrown {
 
 //@ com/mysql/cj/jdbc/result/ResultSetImpl.getFloat(I)F
 pub fn get_float(vm: mut Vm, this: Ref, column: i32) -> f32 ! Thrown {
-    let s = try number_text(mut vm, this, column) else return 0.0
-    return try parse_float(mut vm, s)
+    let cell = try cell_in(mut vm, this, column) else return 0.0
+    let d = if is_maria(vm, this) { try maria.number(mut vm, cell, "Float") } else { try values.number(mut vm, cell, "java.lang.Float") }
+    // From the text it is, and not from that as a double.
+    return if cell.is_number() and cell.kind != BIT { f32.parse(cell.text()) ?? 0.0 } else { f32.nearest(d) }
 }
 
 //@ com/mysql/cj/jdbc/result/ResultSetImpl.getFloat(Ljava/lang/String;)F
@@ -476,20 +454,10 @@ pub fn get_float_of(vm: mut Vm, this: Ref, name: Ref) -> f32 ! Thrown {
     return try get_float(mut vm, this, column)
 }
 
-/// A number is true unless it's 0 or less, but for -1, and a text by what it says.
 //@ com/mysql/cj/jdbc/result/ResultSetImpl.getBoolean(I)Z
 pub fn get_boolean(vm: mut Vm, this: Ref, column: i32) -> bool ! Thrown {
-    let (kind, _) = try look(mut vm, this, column)
-    let text = try text_in(mut vm, this, column) else return false
-    if not is_number(kind) {
-        match text.to_lower_root() {
-            "y" | "yes" | "t" | "true" => return true,
-            "n" | "no" | "f" | "false" | "" => return false,
-            _ => {},
-        }
-    }
-    let n = f64.parse(text) else fail not_a_value(mut vm, text)
-    return n > 0.0 or n == -1.0
+    let cell = try cell_in(mut vm, this, column) else return false
+    return if is_maria(vm, this) { try maria.boolean(mut vm, cell) } else { try values.boolean(mut vm, cell) }
 }
 
 //@ com/mysql/cj/jdbc/result/ResultSetImpl.getBoolean(Ljava/lang/String;)Z
@@ -500,9 +468,16 @@ pub fn get_boolean_of(vm: mut Vm, this: Ref, name: Ref) -> bool ! Thrown {
 
 //@ com/mysql/cj/jdbc/result/ResultSetImpl.getBytes(I)[B
 pub fn get_bytes(vm: mut Vm, this: Ref, column: i32) -> Ref ! Thrown {
-    _ = try look(mut vm, this, column)
-    let bytes = bytes_in(mut vm, this, column) else return NULL
-    return new_byte_array(mut vm, bytes)
+    return try bytes_as(mut vm, this, column, "byte[]")
+}
+
+// A value's bytes, for what MariaDB's driver calls `name` where they're no value's.
+fn bytes_as(vm: mut Vm, this: Ref, column: i32, name: str) -> Ref ! Thrown {
+    let cell = try cell_in(mut vm, this, column) else return NULL
+    if is_maria(vm, this) {
+        try maria.has_bytes(mut vm, cell, name)
+    }
+    return new_byte_array(mut vm, cell.bytes)
 }
 
 //@ com/mysql/cj/jdbc/result/ResultSetImpl.getBytes(Ljava/lang/String;)[B
@@ -513,9 +488,8 @@ pub fn get_bytes_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
 
 //@ com/mysql/cj/jdbc/result/ResultSetImpl.getBinaryStream(I)Ljava/io/InputStream;
 pub fn get_stream(vm: mut Vm, this: Ref, column: i32) -> Ref ! Thrown {
-    _ = try look(mut vm, this, column)
-    let bytes = bytes_in(mut vm, this, column) else return NULL
-    return new_input(mut vm, bytes)
+    let cell = try cell_in(mut vm, this, column) else return NULL
+    return new_input(mut vm, cell.bytes)
 }
 
 //@ com/mysql/cj/jdbc/result/ResultSetImpl.getBinaryStream(Ljava/lang/String;)Ljava/io/InputStream;
@@ -526,7 +500,7 @@ pub fn get_stream_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
 
 //@ com/mysql/cj/jdbc/result/ResultSetImpl.getBlob(I)Ljava/sql/Blob;
 pub fn get_blob(vm: mut Vm, this: Ref, column: i32) -> Ref ! Thrown {
-    let bytes = try get_bytes(mut vm, this, column)
+    let bytes = try bytes_as(mut vm, this, column, "Blob")
     if bytes == NULL {
         return NULL
     }
@@ -543,14 +517,8 @@ pub fn get_blob_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
 
 //@ com/mysql/cj/jdbc/result/ResultSetImpl.getBigDecimal(I)Ljava/math/BigDecimal;
 pub fn get_decimal(vm: mut Vm, this: Ref, column: i32) -> Ref ! Thrown {
-    let text = try text_in(mut vm, this, column) else return NULL
-    if f64.parse(text) == none {
-        fail not_a_value(mut vm, text)
-    }
-    let s = vm.new_text(text)
-    let d = vm.new_object(BIG_DECIMAL)
-    try big_decimal.init(mut vm, d, s)
-    return d
+    let cell = try cell_in(mut vm, this, column) else return NULL
+    return if is_maria(vm, this) { try maria.decimal(mut vm, cell, "BigDecimal") } else { try values.decimal(mut vm, cell) }
 }
 
 //@ com/mysql/cj/jdbc/result/ResultSetImpl.getBigDecimal(Ljava/lang/String;)Ljava/math/BigDecimal;
@@ -594,46 +562,15 @@ pub fn moment_in(vm: mut Vm, this: Ref, column: i32, class: i32, name: str, zone
     return some((at, nanos))
 }
 
-// A value's date and time as text, where either can be missing.
+// A value's date and time as text, where either can be missing. `name` is the class that's asked for.
 fn moment(vm: mut Vm, this: Ref, column: i32, name: str) -> (String, String)? ! Thrown {
-    let (kind, is_text) = try look(mut vm, this, column)
-    let whole_text = try text_in(mut vm, this, column) else return none
-    let text = whole_text.trim().copy()
-    if kind == YEAR {
-        return some(("{text}-01-01", String()))
+    let cell = try cell_in(mut vm, this, column) else return none
+    let zeros = ways_in(vm, this).zeros
+    let found = if is_maria(vm, this) { try maria.moment(mut vm, cell, name) } else { try values.moment(mut vm, cell, name, zeros) }
+    if found == none {
+        vm.put_i(this, WAS_NULL, 1)
     }
-    if is_number(kind) or (not is_text and kind != DATE and kind != DATE_TIME and kind != TIMESTAMP and kind != TIME) {
-        let from = type_name_at(vm, this, column)
-        fail sql_error(mut vm, SQLDATA_EXCEPTION, "Unsupported conversion from {from} to {name}", WRONG_USE)
-    }
-    if text.starts_with("0000-00-00") {
-        match ways_in(vm, this).zeros {
-            ZEROS_ARE_NULL => {
-                vm.put_i(this, WAS_NULL, 1)
-                return none
-            },
-            ZEROS_ROUND => return some((String("0001-01-01"), String("00:00:00"))),
-            _ => fail sql_error(mut vm, SQLDATA_EXCEPTION, "Zero date value prohibited", WRONG_USE),
-        }
-    }
-    let (date, time) = text.split_once(" ") ?? text.split_once("T") ?? if text.contains(":") { (String(), text.copy()) } else { (text.copy(), String()) }
-    let parts = date.split("-")
-    if not date.is_empty() and (parts.len() != 3 or parts.any(|p| i32.parse(p) == none)) {
-        fail not_a_value(mut vm, text)
-    }
-    if not time.is_empty() and time.split(":").len() < 2 {
-        fail not_a_value(mut vm, text)
-    }
-    return some((date, time))
-}
-
-fn type_name_at(vm: Vm, this: Ref, column: i32) -> String {
-    if let MySql(b) = vm.objects[this.page()].value[this.slot()].data {
-        if let Found(f) = b.value {
-            return f.columns[usize.wrap(column) - 1].type_name()
-        }
-    }
-    return String()
+    return found
 }
 
 //@ com/mysql/cj/jdbc/result/ResultSetImpl.getTimestamp(I)Ljava/sql/Timestamp;
@@ -721,8 +658,7 @@ pub fn local(vm: mut Vm, this: Ref, column: i32, class: i32, name: str) -> Ref !
 /// A value as the class its column has.
 //@ com/mysql/cj/jdbc/result/ResultSetImpl.getObject(I)Ljava/lang/Object;
 pub fn get_object(vm: mut Vm, this: Ref, column: i32) -> Ref ! Thrown {
-    _ = try look(mut vm, this, column)
-    if bytes_in(mut vm, this, column) == none {
+    if try cell_in(mut vm, this, column) == none {
         return NULL
     }
     var class: str = ""
@@ -759,7 +695,7 @@ pub fn get_object(vm: mut Vm, this: Ref, column: i32) -> Ref ! Thrown {
         "java.time.LocalDateTime" => return try local(mut vm, this, column, LOCAL_DATE_TIME, class),
         "java.sql.Date" => return try get_date(mut vm, this, column),
         "java.sql.Time" => return try get_time(mut vm, this, column),
-        "[B" => return try get_bytes(mut vm, this, column),
+        "[B" | "byte[]" | "java.sql.Blob" => return try bytes_as(mut vm, this, column, "byte[]"),
         _ => return try get_string(mut vm, this, column),
     }
 }
@@ -772,9 +708,14 @@ fn boxed_short(vm: mut Vm, this: Ref, column: i32) -> Ref ! Thrown {
 }
 
 fn big_whole(vm: mut Vm, this: Ref, column: i32) -> Ref ! Thrown {
-    let text = try text_in(mut vm, this, column) else return NULL
+    let cell = try cell_in(mut vm, this, column) else return NULL
+    let text = if is_maria(vm, this) { cell.text() } else { values.string(cell) }
     if text.trim_prefix("-").is_empty() or text.trim_prefix("-").to_bytes().any(|b| b < b'0' or b > b'9') {
-        fail not_a_value(mut vm, text)
+        if is_maria(vm, this) {
+            let d = try maria.decimal(mut vm, cell, "BigInteger")
+            return try big_decimal.to_big(mut vm, d)
+        }
+        fail values.not_whole(mut vm, cell, column)
     }
     let n = try big_integer.read(mut vm, text, 10)
     return big_integer.new_big(mut vm, n)
@@ -793,9 +734,15 @@ pub fn get_as(vm: mut Vm, this: Ref, column: i32, class: Ref) -> Ref ! Thrown {
         fail sql_error(mut vm, SQLEXCEPTION, "Type parameter can not be null", WRONG_USE)
     }
     let c = try vm.get_i(class, 0)
-    _ = try look(mut vm, this, column)
-    if bytes_in(mut vm, this, column) == none {
-        return NULL
+    let of_maria = is_maria(vm, this)
+    if not of_maria and [INSTANT, OBJECT, UUID].contains(c) {
+        // Not for a NULL either.
+        _ = try look(mut vm, this, column)
+        fail no_such_class(mut vm, c)
+    }
+    let cell = try cell_in(mut vm, this, column) else return NULL
+    if of_maria and c != OBJECT {
+        try maria.takes(mut vm, cell, c)
     }
     match c {
         STRING_CLASS => return try get_string(mut vm, this, column),
@@ -829,21 +776,35 @@ pub fn get_as(vm: mut Vm, this: Ref, column: i32, class: Ref) -> Ref ! Thrown {
         LOCAL_DATE_TIME => return try local(mut vm, this, column, c, "java.time.LocalDateTime"),
         LOCAL_DATE => return try local(mut vm, this, column, c, "java.time.LocalDate"),
         LOCAL_TIME => return try local(mut vm, this, column, c, "java.time.LocalTime"),
-        INSTANT | OFFSET_DATE_TIME | ZONED_DATE_TIME | UTIL_DATE | CALENDAR => return try moment_as(mut vm, this, column, c),
-        OBJECT => return try get_object(mut vm, this, column),
-        _ => {
-            let shown = vm.class_name(c)
-            fail sql_error(mut vm, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, "Conversion not supported for type {shown}", WRONG_USE)
+        UTIL_DATE => {
+            // MariaDB's gives the day alone, but for a time.
+            return if not of_maria { try moment_as(mut vm, this, column, c) } else if cell.kind == TIME { try get_stamp(mut vm, this, column) } else { try get_date(mut vm, this, column) }
         },
+        OFFSET_DATE_TIME | ZONED_DATE_TIME => return try moment_as(mut vm, this, column, c),
+        CALENDAR if not of_maria => return try moment_as(mut vm, this, column, c),
+        INSTANT => return try moment_as(mut vm, this, column, c),
+        OBJECT => return try get_object(mut vm, this, column),
+        UUID => {
+            let s = try get_string(mut vm, this, column)
+            return try uuid_from_text(mut vm, s)
+        },
+        _ => fail no_such_class(mut vm, c),
     }
+}
+
+fn no_such_class(vm: mut Vm, c: i32) -> Thrown {
+    let shown = vm.class_name(c)
+    return sql_error(mut vm, SQLEXCEPTION, "Conversion not supported for type {shown}", WRONG_USE)
 }
 
 // A value's moment as another class that means one. Those with a zone have Java's own.
 fn moment_as(vm: mut Vm, this: Ref, column: i32, class: i32) -> Ref ! Thrown {
-    let stamp = try get_stamp(mut vm, this, column)
-    if stamp == NULL {
+    // The errors name the class it asks for first.
+    let name = if class == OFFSET_DATE_TIME { "java.time.OffsetDateTime" } else if class == ZONED_DATE_TIME { "java.time.ZonedDateTime" } else if class == INSTANT { "java.time.Instant" } else { "java.sql.Timestamp" }
+    if try moment(mut vm, this, column, name) == none {
         return NULL
     }
+    let stamp = try get_stamp(mut vm, this, column)
     let millis = vm.peek_l(stamp, 0)
     if class == UTIL_DATE {
         return new_date(mut vm, UTIL_DATE, millis)

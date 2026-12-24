@@ -1,0 +1,145 @@
+/// A folder of Java plugins that `tools/jar2calcite.calx FOLDER --each OUT` sorts into bundles itself (CAL-2835).
+/// One has an interface for money, one gives it an object, and a shop asks for that: these are in one bundle,
+/// though the shop and the one with the money never name each other. One that only says it likes the first is in
+/// a bundle of its own, and the converter says how to have both in one. One that depends on what isn't there is
+/// converted, and isn't loaded, as on Paper. A jar that's no plugin stops nobody else's. The bundles then run on a
+/// live server.
+module test.plugin_java_folder
+
+import std.fs.{list, make_dir_all, remove_dir_all, remove_file, temp_dir, write}
+import std.path.{join}
+import std.process.{Command}
+import std.zip.{Writer}
+import test.support.java_class.{jar_of}
+import test.support.java_lines.{class_text, plugin_jar}
+import test.support.java_server.{Server}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const VAULT: str = #"
+enable
+  log "is here"
+"#
+
+const ECONOMY: str = #"
+class vault/Economy flags public interface abstract
+method pay (I)I public abstract
+end
+endclass
+"#
+
+const MONEY: str = #"
+known interface vault/Economy java/lang/Object
+known class money/Purse java/lang/Object vault/Economy
+known money/Purse.<init>()V
+enable
+  Bukkit.getServicesManager().register(Economy.class, new Purse(), this, ServicePriority.Normal)
+"#
+
+const PURSE: str = #"
+class money/Purse implements vault/Economy
+method <init> ()V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+return
+end
+method pay (I)I public
+iload_1
+bipush 100
+iadd
+ireturn
+end
+endclass
+"#
+
+const SHOP: str = #"
+known interface vault/Economy java/lang/Object
+known vault/Economy.pay(I)I
+command buy
+  Economy bank = Bukkit.getServicesManager().load(Economy.class) as Economy
+  log "has", bank.pay(20)
+"#
+
+const STATS: str = #"
+enable
+  log "finds", Bukkit.getPluginManager().getPlugin("Vault")
+"#
+
+const LOST: str = #"
+enable
+  log "was never to be here"
+"#
+
+fn bundle(id: str, folders: str) -> List<u8> {
+    var w = Writer.new()
+    w.add("plugin.toml", "id = \"{id}\"\nname = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"data_folder\"]\ndata_folder = {folders}\n".to_bytes())
+    return w.finish()
+}
+
+fn has(text: String, wanted: String) {
+    assert(text.contains(wanted), "it doesn't say\n{wanted}\nbut\n{text}")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let jars = join(dir.copy(), "jars")
+    let out = join(dir.copy(), "plugins")
+    make_dir_all(jars)!
+    make_dir_all(out)!
+    // The order of the files is another than the one they load in.
+    let all = [
+        ("z-vault", jar_of("{class_text("Vault", VAULT)}{ECONOMY}")),
+        ("money", jar_of("{class_text("Money", MONEY, "softdepend: [Vault]\n")}{PURSE}")),
+        ("a-shop", plugin_jar("Shop", SHOP, "depend: [Vault]\n")),
+        ("stats", plugin_jar("Stats", STATS, "softdepend: [Vault, Absent]\n")),
+        ("lost", plugin_jar("Lost", LOST, "depend: [NotHere, Vault]\n")),
+        ("mod", jar_of("file fabric.mod.json\n\{\}\nendfile\n")),
+    ]
+    for (name, jar) in all {
+        write(join(jars.copy(), "{name}.jar"), jar)!
+    }
+    // Two from before: one has the shop too, and the other nobody of these.
+    let old = join(out.copy(), "old.calcite")
+    let other = join(out.copy(), "other.calcite")
+    write(old.copy(), bundle("old", "[\"Homes\", \"Shop\"]"))!
+    write(other.copy(), bundle("other", "\"Homes\""))!
+
+    let made = Command.new(calx.copy()).args(["tools/jar2calcite.calx", jars.copy(), "--each", out.copy()]).output()!
+    let told = "{made.text()}{made.error_text()}"
+    // The one jar that can't be converted.
+    assert(made.status.code == some(1), "{made.status}: {told}")
+    has(told, "{join(jars.copy(), "mod.jar")} can't be converted: it's for Fabric")
+    has(told, "5 plugins in 2 bundles:\n  vault.calcite: Shop, Lost, Money and Vault\n    Shop depends on Vault\n    Lost depends on Vault\n    Money uses vault.Economy, which Vault has\n  stats.calcite: Stats\n")
+    has(told, "2 bundles in {out}, with 5 plugins")
+    has(told, "Lost needs NotHere, and there's no jar of it here. Like Paper, the server doesn't load Lost without it")
+    has(told, "Stats can use Vault (in vault.calcite), but none of its classes is named in it. It runs as if it weren't there. To have them in one bundle, delete {join(out.copy(), "stats.calcite")} and run: calx tools/jar2calcite.calx {join(jars.copy(), "stats.jar")} {join(jars.copy(), "a-shop.jar")} {join(jars.copy(), "lost.jar")} {join(jars.copy(), "money.jar")} {join(jars.copy(), "z-vault.jar")} {join(out.copy(), "vault.calcite")}")
+    has(told, "it can use Absent, if that's converted with it into one bundle")
+    has(told, "{old} is from before and has Shop too. Delete it")
+    assert(not told.contains("{other} is from before") and not told.contains("aren't there."), told)
+    remove_file(old)!
+    remove_file(other)!
+    var names = list(out.copy())!
+    names.sort()
+    assert(names == ["stats.calcite", "vault.calcite"], "the folder has {names}")
+
+    var s = Server.start(dir.copy(), plugins: 2)
+    s.rig.tick_n(2)
+    s.logged("[Vault] is here")
+    s.logged("[ModernPluginLoadingStrategy] Could not load 'plugins/Lost.calcite' in 'plugins'")
+    s.logged("Unknown/missing dependency plugins: [NotHere]. Please download and install these plugins to run 'Lost'.")
+    // What's in another bundle isn't there for it.
+    s.logged("finds null")
+    s.rig.server.command("buy")
+    s.rig.tick_n(3)
+    s.logged("[Shop] has 120")
+    let lost = s.whole.filter(|l| l.contains("was never to be here"))
+    s.want(lost.is_empty(), "one that lacks what it depends on is enabled")
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

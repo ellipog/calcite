@@ -7,8 +7,9 @@ import jrt.bag_host.{BagHost}
 import jrt.bags.{Bag}
 import jrt.block_host.{BlockHost}
 import jrt.block_table.{FULL_COLLISION}
-import jrt.tile_items.{items_of, with_items}
-import jrt.outside.{Abilities, Border, CommandRun, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Held, Look, Place, PortCaller, PortState, RunsAs, Shown, SocketNews, SqlAsk, TerrainWanted, TitleTimes, Uuid, WorldDone, WorldInfo, turned_spot}
+import jrt.awaited_blocks.{Shown}
+import jrt.tile_items.{block_name, items_of, slots_in, with_items}
+import jrt.outside.{Abilities, Border, CommandRun, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Held, Look, Place, PortCaller, PortState, RunsAs, SocketNews, SqlAsk, TerrainWanted, TitleTimes, Uuid, WorldDone, WorldInfo, turned_spot}
 import jrt.waits.{HttpAsk, HttpFailure, HttpResult}
 import jrt.packet_host.{PacketHost}
 import std.nbt.{Tag, parse_snbt}
@@ -24,6 +25,8 @@ pub const CAREFUL: bool = true
 pub struct FakeSocket {
     pub address: String
     pub news: List<SocketNews> = []
+    /// What a connection under TLS trusts in place of the system's list, and none for one in the clear.
+    pub roots: String? = none
     pub sent: List<u8> = []
     pub closed: bool = false
     at: i64
@@ -57,8 +60,7 @@ pub struct Host {
     /// The words the server has under its translation keys, and how often it was asked for some.
     pub words: Map<String, String> = Map()
     pub words_asked: i32 = 0
-    /// The blocks the plugin sees another way while an event goes on.
-    shown: List<Shown> = []
+
     /// The boxes a state is outlined with, where those are more than what there is to bump into.
     pub outlines: Map<i32, List<f64>> = Map()
     /// Paths from the server's folder, such as `plugins/SetHome/homes.yml`.
@@ -85,6 +87,10 @@ pub struct Host {
     /// tick.
     pub answers_after: i64 = 20
     pub held_most: i64 = 5000
+    /// How much longer a call between two ticks may go on, in microseconds, and how many are gone each time the
+    /// library looks.
+    pub gap: i64 = 0
+    pub gap_step: i64 = 0
     /// Who can be connected to, by name or address and port, and what each says to what: first what the plugin sends
     /// in one write, or nothing as it connects, and then what comes back. With a `\u{4}` at the end of that, the
     /// connection is over. Nobody else is there.
@@ -94,6 +100,8 @@ pub struct Host {
     pub other_end: (fn(mut FakeSocket))? = none
     /// Every connection the plugin has made. A test can add to its news.
     pub sockets: List<FakeSocket> = []
+    /// The certificates of every peer that speaks TLS, in DER.
+    pub secured: List<List<u8>> = []
     /// The addresses, `host:port` or `*:port`, that can't be listened on, each with why.
     pub no_ports: Map<String, String> = Map()
     /// Every port the plugin has opened, or asked for.
@@ -155,6 +163,9 @@ pub struct Host {
     /// The maps' parts, as `3 view`.
     pub maps: LinkedMap<String, Tag> = LinkedMap()
     pub permissions: Map<String, Granted> = Map()
+    /// How often it said that it answers for permissions, and those other plugins have.
+    pub answers_permissions: i32 = 0
+    pub others_nodes: List<String> = []
     /// The commands the plugin told the server about.
     pub commands: List<String> = []
     /// What `command_names` gives.
@@ -391,6 +402,12 @@ impl Host {
         return (took, if took == takes { Held.Came } else if most == millis { Held.TimeUp } else { Held.Limit })
     }
 
+    /// How much longer this call between two ticks may go on, in microseconds.
+    pub fn time_left(mut self) -> i64 {
+        self.gap = (self.gap - self.gap_step).max(0)
+        return self.gap
+    }
+
     /// Lets go of a request nobody waits for any more.
     pub fn http_forget(mut self, id: i64) {
         self.answered.insert(usize.wrap(id))
@@ -409,6 +426,19 @@ impl Host {
         }
         self.sockets.push(s)
         return i64.wrap(self.sockets.len())
+    }
+
+    /// The same under TLS. `roots` are the certificates that are trusted in place of the system's, in PEM, or nothing.
+    /// Here a peer has the certificates in `secured`, and one without any fails the handshake.
+    pub fn socket_open_secured(mut self, address: String, roots: String) -> i64 {
+        let number = self.socket_open(address)
+        let at = self.sockets.len() - 1
+        self.sockets[at].roots = some(roots.copy())
+        self.sockets[at].news = self.sockets[at].news.map(|n| match n {
+            SocketNews.Opened(_) => if self.secured.is_empty() { SocketNews.Ended("the TLS handshake failed") } else { SocketNews.Secured(0x0304, 0x1301, self.secured.copy()) },
+            _ => n.copy(),
+        })
+        return number
     }
 
     /// What has come of a connection since this was last asked, in order.
@@ -548,30 +578,6 @@ fn tag_text(t: Tag) -> String {
         Int(n) => "{n}",
         Float(x) => "{x}",
         _ => "{t}",
-    }
-}
-
-// A block's ID without its properties.
-fn block_name(state: String) -> String {
-    return state[..state.find("[") ?? state.len()]
-}
-
-// How many slots a block of this kind has.
-fn slots_in(kind: String) -> i32 {
-    if kind.ends_with("shulker_box") {
-        return 27
-    }
-    if kind.ends_with("_shelf") {
-        return 3
-    }
-    return match kind[..] {
-        "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:barrel" => 27,
-        "minecraft:dispenser" | "minecraft:dropper" | "minecraft:crafter" => 9,
-        "minecraft:chiseled_bookshelf" => 6,
-        "minecraft:hopper" | "minecraft:brewing_stand" => 5,
-        "minecraft:furnace" | "minecraft:smoker" | "minecraft:blast_furnace" => 3,
-        "minecraft:jukebox" | "minecraft:lectern" | "minecraft:decorated_pot" => 1,
-        _ => 0,
     }
 }
 
@@ -1088,6 +1094,23 @@ impl Host {
         self.permissions.insert(node.copy(), to)
     }
 
+    /// Who has one of the server's own that no plugin made.
+    pub fn assume_permission(mut self, node: String, to: Granted) {
+        if not self.permissions.contains(node.copy()) {
+            self.permissions.insert(node.copy(), to)
+        }
+    }
+
+    /// Has the server ask about permissions it wasn't told of, from now on, and forget what was answered.
+    pub fn answer_permissions(mut self) {
+        self.answers_permissions += 1
+    }
+
+    /// The permissions of other plugins, and those their commands need.
+    pub fn other_permissions(self) -> List<String> {
+        return self.others_nodes.copy()
+    }
+
     /// Tells the server what it's owed of players who have come since. Once a tick.
     pub fn tell_owed(mut self) {
         for (who, nodes) in self.owed.copy() {
@@ -1278,6 +1301,12 @@ impl Host {
         return self.worlds[at].can_load
     }
 
+    /// Loads several chunks, making those that are new side by side. They aren't there after it where the
+    /// server can't wait for them.
+    pub fn load_chunks(mut self, id: String, all: List<(i32, i32)>) {
+        for (x, z) in all { _ = self.load_chunk(id, x, z) }
+    }
+
     /// The block state at a position, such as `minecraft:oak_log[axis=y]`: `minecraft:void_air` above
     /// and below the world, and `none` where the chunk isn't loaded.
     pub fn block(self, id: String, x: i32, y: i32, z: i32) -> String? {
@@ -1289,7 +1318,7 @@ impl Host {
         if y < info.min_y or y >= info.min_y + info.height {
             return some("minecraft:void_air")
         }
-        if let s = self.shown.find(|s| s.at == (x, y, z) and s.world == id) {
+        if let s = self.bags.shown.find(|s| s.at == (x, y, z) and s.world == id) {
             return some(s.text.copy())
         }
         if let state = self.worlds[at].blocks.find((x, y, z)) {
@@ -1298,15 +1327,16 @@ impl Host {
         return some("minecraft:air")
     }
 
-    /// Shows the plugin a block in the state it's about to have, till `take_shown`.
-    pub fn show_block(mut self, world: String, at: (i32, i32, i32), state: i32) {
-        self.shown.push(Shown { world: world.copy(), at: at, state: state, text: self.blocks.table().value.text(state) })
+    /// Shows the plugin a block in the state it's about to have, with what its block entity will have,
+    /// till `take_shown`.
+    pub fn show_block(mut self, world: String, at: (i32, i32, i32), state: i32, data: Tag?) {
+        self.bags.shown.push(Shown { world: world.copy(), at: at, state: state, text: self.blocks.table().value.text(state), data: data.copy() })
     }
 
     /// The blocks that were shown, as the plugin left them, and shows them no more.
     pub fn take_shown(mut self) -> List<Shown> {
-        let all = self.shown.copy()
-        self.shown.clear()
+        let all = self.bags.shown.copy()
+        self.bags.shown.clear()
         return all
     }
 
@@ -1317,10 +1347,9 @@ impl Host {
         if (self.block(id, x, y, z) ?? "minecraft:void_air") == "minecraft:void_air" {
             return false
         }
-        if let i = self.shown.position(|s| s.at == (x, y, z) and s.world == id) {
-            self.shown[i].state = self.blocks.table().value.parse(state) ?? 0
-            self.shown[i].text = state.copy()
-            self.shown[i].is_changed = true
+        if let i = self.bags.shown.position(|s| s.at == (x, y, z) and s.world == id) {
+            let number = self.blocks.table().value.parse(state) ?? 0
+            self.bags.shown[i].turn(number, state)
             return true
         }
         // Another block starts with its own slots, and with nothing of what the last one had.
@@ -1422,8 +1451,14 @@ impl Host {
     /// interface takes it. False where that can't be.
     pub fn act(mut self, id: String, x: i32, y: i32, z: i32, act: Tag) -> bool {
         let at = self.world_at(id) else return false
-        self.done.push("act {id} {x} {y} {z} {act.to_snbt()}")
         let Compound(given) = act else return false
+        if let i = self.bags.shown.position(|s| s.at == (x, y, z) and s.world == id) {
+            if let data = given.find("data") {
+                self.bags.shown[i].give(data)
+                return true
+            }
+        }
+        self.done.push("act {id} {x} {y} {z} {act.to_snbt()}")
         if let String(what) = given.find("act") {
             if what == "break" {
                 _ = self.worlds[at].blocks.remove((x, y, z))
@@ -1458,6 +1493,9 @@ impl Host {
     /// What the block entity at a place has, or `none` without one.
     pub fn tile(self, id: String, x: i32, y: i32, z: i32) -> Tag? {
         let at = self.world_at(id) else return none
+        if let s = self.bags.shown.find(|s| s.at == (x, y, z) and s.world == id) {
+            return s.data.copy()
+        }
         let kept = if let data = self.worlds[at].tiles.find((x, y, z)) { some(data.copy()) } else { none }
         let bag = Bag.Block(id.copy(), x, y, z)
         let slots = self.bags.own_slots(bag) else return kept

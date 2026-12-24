@@ -206,6 +206,44 @@ int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, con
 
 Resultado: `bytes`. Um composto NBT com `recipe`, o ID dela, `result`, a pilha que ela faz, e `remaining`, as pilhas que ficam na grade por espaço, como baldes vazios.
 
+## advancement_load
+
+Adiciona um progresso com o servidor em execução. O resto da chamada pode lê-lo e concedê-lo, e os clientes ficam sabendo quando o tick termina, com o aviso se ele tiver sido concedido até lá. `keep` diz se o mundo o guarda, no pacote de dados `bukkit`, como o Paper faz. Um que não é guardado fica até `/reload` ou uma reinicialização. `conflict` se já houver um com esse ID e `bad_argument` se não for um progresso ou, com `keep`, se o ID não puder ser o nome de um arquivo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 645 | 1.23 | server | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_advancement_load(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* json_ptr, size_t json_len, uint32_t keep);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `id` | `str` | O ID dele. O espaço de nomes padrão é `minecraft`. |
+| `json` | `str` | O progresso, como o arquivo de um pacote de dados o tem. |
+| `keep` | `bool` | Se o mundo o guarda. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## advancement_remove
+
+Tira um progresso do que o mundo guarda para `advancement_load`. Como no Paper, ele fica até `/reload` ou uma reinicialização, então ainda pode ser concedido a um jogador.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 646 | 1.23 | server | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_advancement_remove(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `id` | `str` | O ID dele. O espaço de nomes padrão é `minecraft`. |
+
+Resultado: `bool`. Se o mundo o guardava.
+
 ## brew_mix_add
 
 Adiciona uma mistura para suportes de poções com o servidor em funcionamento. Ela usa uma unidade do ingrediente e transforma cada garrafa que aceita no resultado. As misturas vêm antes das receitas, a última adicionada primeiro. Elas não ficam na lista de receitas, mas `recipe_read` e `recipe_remove` aceitam seus IDs. Permanece até uma reinicialização, `brew_mix_remove` ou o recarregamento dos plugins. `conflict` se já houver uma mistura ou uma receita com o ID, e `bad_argument` se não for uma mistura.

@@ -74,6 +74,7 @@ En spelare anslöt och är i världen. Spelare som förts över av en hot restar
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `message` | `text` | ja | Anslutningsmeddelandet, utelämnat för att inte skicka något. Valfritt. |
+| `to_player` | `bool` | ja | Skickas aldrig. Sätt den till true för att meddelandet också ska gå till spelaren som anslöt, som annars inte får det, som i vanilla. Sedan 1.23. Valfritt. |
 
 ## player_quit
 
@@ -263,6 +264,7 @@ En spelare håller på att placera ett block. Händelsen utlöses innan servern 
 | `state` | `u32` | ja | Dess blocktillstånds-id vid körning. |
 | `against` | `block_pos` | nej | Blocket det placerades mot. |
 | `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som håller blocket. Sedan 1.23. |
+| `data` | `nbt` | ja | Vad dess blockentitet kommer att ha, som föremålet ger den och som `block_entity_nbt_read` skulle visa den. Saknas för ett block utan en. Det en hanterare sätter får den när blocket är placerat. Dess `id`, `x`, `y` och `z` går inte att ändra. Sedan 1.23. Valfritt. |
 
 ## item_drop
 
@@ -2696,7 +2698,7 @@ Vatten eller lava som inte fylls på längre är på väg att sjunka eller torka
 
 ## world_load
 
-En värld öppnades medan servern kör. Händelsen utlöses när anropet som öppnade den är över, även för pluginen som gjorde det.
+En värld öppnades medan servern kör. Händelsen utlöses när anropet som öppnade den är över, även för pluginen som gjorde det. Är världen stängd igen vid det laget utlöses varken den här eller `world_unload`.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -2853,7 +2855,7 @@ Ett notblock är på väg att spela eller en klocka att ringa, eller en klocka s
 | `instrument` | `str` | ja | Notblockets instrument, så som blocktillståndet kallar det, till exempel `harp`. Valfritt. |
 | `note` | `i32` | ja | Dess not, från 0 till 24. Valfritt. |
 | `side` | [`enum:Face`](types.md#face) | nej | Sidan en klocka träffas på. Valfritt. |
-| `entities` | [`list:handle:entity`](README.md#handles) | nej | Plundrarna som ska lysa. Valfritt. |
+| `entities` | [`list:handle:entity`](README.md#handles) | ja | Plundrarna som ska lysa. Bara de som redan är bland dem kan bli kvar. Valfritt. |
 | `source` | `str` | nej | Typen på entiteten som ringer en klocka, till exempel `minecraft:player`, eller tom utan någon. |
 | `actor` | `nbt` | nej | Den som ringer den, som en compound med `uuid` i fyra heltal. Valfritt. |
 
@@ -3775,6 +3777,71 @@ Vatten som rinner in eller en kolv har sönder ett block, och det som blocket sl
 | `state` | `u32` | nej | Dess blocktillstånds-ID vid körning. |
 | `from` | `block_pos` | nej | Vattnet eller kolven som har sönder det. |
 | `items` | `list:item` | ja | Det som det släpper. |
+
+## block_act
+
+Ett block gör något av sig självt som ingen annan händelse berättar om. Bara `bloom` kan avbrytas.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 296 | 1.23 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Blocket, eller för `bloom` platsen som laddningen utgår från. |
+| `what` | `str` | nej | `beacon_on` och `beacon_off` när en fyr börjar och slutar fungera, `dispense_fail` för en tom utmatare eller utkastare, eller `bloom` för en sculkkatalysator som tar upp en laddning. |
+| `effect` | `bool` | ja | Om klicket från `dispense_fail` hörs. Valfritt. |
+| `from` | `block_pos` | nej | Katalysatorn för `bloom`. Valfritt. |
+| `charge` | `i32` | ja | Laddningen för `bloom`, högst 1000. Valfritt. |
+
+## block_can_build
+
+En spelare försöker placera ett block, och servern har räknat ut om det får plats. Den utlöses före `block_place`, och även när blocket inte får plats.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 297 | 1.23 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `pos` | `block_pos` | nej | Var det ska stå. |
+| `state` | `u32` | nej | Dess blocktillstånds-ID under körning. |
+| `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som håller blocket. |
+| `allowed` | `bool` | ja | Om det får stå där. |
+
+## block_crack
+
+Sprickorna i ett block som någon hugger på, eller i en dörr som en zombie har sönder, ändras.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 298 | 1.23 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Blocket. |
+| `stage` | `i32` | nej | Hur långt det har kommit, från 0 till 10, eller -1 när sprickorna försvinner. |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som hugger. Valfritt. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Varelsen som har sönder det. Valfritt. |
+
+## spawn_change
+
+En världs startpunkt har flyttats, eller så satte en plugin den där den redan var.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 299 | 1.23 | global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen den är i nu. |
+| `was_world` | [`handle:world`](README.md#handles) | nej | Världen den var i. |
+| `was` | `block_pos` | nej | Var den var. |
+| `was_yaw` | `f32` | nej | Åt vilket håll den vände. |
+| `was_pitch` | `f32` | nej | Hur långt upp eller ned den vände. |
 
 ## brew_mix
 

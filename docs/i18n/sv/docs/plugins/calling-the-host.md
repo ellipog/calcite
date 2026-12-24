@@ -49,6 +49,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `plugin_limits` | Hur mycket minne pluginen får ha och hur mycket av stacken ett anrop får använda, båda i byte. Stacken är 0 för en native plugin. | |
 | `last_error` | Varför det senaste misslyckade anropet i den här hanteraren misslyckades, i ord, eller en tom sträng. | |
 | `log` | Skriver en rad till serverloggen under pluginens id, på en `LOG_LEVEL_*`. | `budget_exceeded` efter 128 rader eller 64 KiB i en hanterare. |
+| `console_send` | Skriver ett meddelande till konsolen som det är, med färger och utan pluginens id. Loggfilen får texten. Använd `command_reply` för att svara på ett kommando. | Som `log`, och `bad_argument` om det inte är en textkomponent. |
 | `plugin_id` | Pluginens id från `plugin.toml`. | |
 | `invocation_input` | Bytena som värden skickade till det här anropet. Attributen läser dem åt dig. | |
 | `invocation_output` | Sätter det här anropets resultat, som en leverantörsåtgärds svar. Attributen sätter det åt dig. | |
@@ -132,6 +133,7 @@ Ett anrop ser sina egna ändringar direkt: spelare och entiteter där det flytta
 | `player_has_played` | Om en spelare har varit på servern förut. Finns även i nätomfånget. | |
 | `players_known` | Alla med sparade data på servern, och när de senast sparades. Anropet läser filernas namn, så inte varje tick. Bara i serveromfånget. | |
 | `chunk_load` | Läser in en chunk innan anropet returnerar, och skapar den om den inte finns. Servern väntar på den, utan att det räknas mot pluginets budgetar. 0 när den inte kan vänta, till exempel mitt i en entitets tick, eller när ticken har väntat 15 sekunder på pluginernas [filer](data-and-config.md) och chunkar. Chunken kan finnas där i en senare tick. Kräver `world_write`. Bara i serveromfånget. | `stale_handle` för en värld som inte är inläst. `bad_argument` bortom världens kant. `unsupported` i en native plugin, för en chunk som inte är inläst. |
+| `chunks_load` | Läser in upp till 4096 chunkar så som `chunk_load` läser in en, och skapar de nya sida vid sida. Ger hur många av dem som är inlästa då. | Som `chunk_load`, men alltid `unsupported` i en native plugin. `budget_exceeded` för fler. |
 | `world_uuid` | En världs eget UUID, detsamma efter en omstart. Det kommer från Bukkits `uid.dat` i världens mapp när filen finns. Finns även i region- och global-omfånget. | `wrong_phase` under laddningen. `stale_handle` |
 | `player_op_level` | En operatörs nivå efter UUID, online eller inte, och 0 för alla andra. Finns även i region-, global- och nätomfånget. | `wrong_phase` under laddningen. |
 | `player_sound`, `world_sound` | Spelar ett ljud med samma namn som i `/playsound`, under ett `SOUND_CATEGORY_*`-reglage. Finns även i regionomfånget. | `bad_argument` för ett namn som inte är ett ID eller ett okänt reglage. |

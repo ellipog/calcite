@@ -74,6 +74,7 @@ Um jogador entrou e já está no mundo. Para jogadores transferidos em uma reini
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `message` | `text` | sim | A mensagem de entrada. Se omitida, nenhuma é enviada. Opcional. |
+| `to_player` | `bool` | sim | Nunca é enviado. Defina como true para que a mensagem chegue também ao jogador que entrou, a quem, do contrário, como no jogo base, ela não é enviada. Desde a 1.23. Opcional. |
 
 ## player_quit
 
@@ -263,6 +264,7 @@ Um jogador está colocando um bloco. Dispara antes de o servidor gravar o bloco 
 | `state` | `u32` | sim | Seu ID de estado de bloco em tempo de execução. |
 | `against` | `block_pos` | não | O bloco contra o qual foi colocado. |
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão que segura o bloco. Desde a 1.23. |
+| `data` | `nbt` | sim | O que a entidade de bloco dele vai ter, como o item dá e como `block_entity_nbt_read` mostraria. Falta em um bloco sem uma. O que um manipulador define é dado a ela quando o bloco está colocado. O `id`, `x`, `y` e `z` dela não podem ser mudados. Desde a 1.23. Opcional. |
 
 ## item_drop
 
@@ -2696,7 +2698,7 @@ As entidades de um chunk entraram no mundo, ou estão prestes a ser salvas e sai
 
 ## world_load
 
-Um mundo foi aberto enquanto o servidor funciona. O evento dispara quando a chamada que o abriu termina, também para o plugin que fez isso.
+Um mundo foi aberto enquanto o servidor funciona. O evento dispara quando a chamada que o abriu termina, também para o plugin que fez isso. Se o mundo já tiver sido fechado até lá, nem este evento nem `world_unload` dispara.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -2853,7 +2855,7 @@ Um bloco musical está prestes a tocar ou um sino a soar, ou um sino que soou mo
 | `instrument` | `str` | sim | O instrumento de um bloco musical, como o estado de bloco dele o chama, por exemplo `harp`. Opcional. |
 | `note` | `i32` | sim | A nota dele, de 0 a 24. Opcional. |
 | `side` | [`enum:Face`](types.md#face) | não | O lado em que um sino é atingido. Opcional. |
-| `entities` | [`list:handle:entity`](README.md#handles) | não | Os saqueadores que vão brilhar. Opcional. |
+| `entities` | [`list:handle:entity`](README.md#handles) | sim | Os saqueadores que vão brilhar. Só ficam os que já estavam entre eles. Opcional. |
 | `source` | `str` | não | O tipo da entidade que toca um sino, como `minecraft:player`, ou vazio se não houver. |
 | `actor` | `nbt` | não | Quem o toca, como um composto com o `uuid` em quatro inteiros. Opcional. |
 
@@ -3775,6 +3777,71 @@ A água que entra ou um pistão quebra um bloco, e o que ele solta está prestes
 | `state` | `u32` | não | O ID de estado de bloco em tempo de execução dele. |
 | `from` | `block_pos` | não | A água ou o pistão que o quebra. |
 | `items` | `list:item` | sim | O que ele solta. |
+
+## block_act
+
+Um bloco faz sozinho algo que nenhum outro evento avisa. Só `bloom` pode ser cancelado.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 296 | 1.23 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco, ou em `bloom` o lugar de onde a carga parte. |
+| `what` | `str` | não | `beacon_on` e `beacon_off` quando um sinalizador começa e para de funcionar, `dispense_fail` para um ejetor ou liberador vazio, ou `bloom` para um catalisador de sculk que absorve uma carga. |
+| `effect` | `bool` | sim | Se o clique de `dispense_fail` é ouvido. Opcional. |
+| `from` | `block_pos` | não | O catalisador de `bloom`. Opcional. |
+| `charge` | `i32` | sim | A carga de `bloom`, no máximo 1000. Opcional. |
+
+## block_can_build
+
+Um jogador tenta colocar um bloco, e o servidor já sabe se ele cabe. Dispara antes de `block_place`, e também quando o bloco não cabe.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 297 | 1.23 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `pos` | `block_pos` | não | Onde ele vai. |
+| `state` | `u32` | não | O ID do estado de bloco em execução. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão que segura o bloco. |
+| `allowed` | `bool` | sim | Se ele pode ir ali. |
+
+## block_crack
+
+As rachaduras de um bloco que alguém minera, ou de uma porta que um zumbi quebra, mudam.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 298 | 1.23 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco. |
+| `stage` | `i32` | não | Até onde foi, de 0 a 10, ou -1 quando as rachaduras somem. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que o minera. Opcional. |
+| `entity` | [`handle:entity`](README.md#handles) | não | A criatura que o quebra. Opcional. |
+
+## spawn_change
+
+O ponto de surgimento de um mundo mudou de lugar, ou um plugin o colocou onde já estava.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 299 | 1.23 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo em que ele está agora. |
+| `was_world` | [`handle:world`](README.md#handles) | não | O mundo em que ele estava. |
+| `was` | `block_pos` | não | Onde ele estava. |
+| `was_yaw` | `f32` | não | Para que lado ele virava. |
+| `was_pitch` | `f32` | não | Quanto ele virava para cima ou para baixo. |
 
 ## brew_mix
 

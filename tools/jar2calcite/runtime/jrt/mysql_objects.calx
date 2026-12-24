@@ -1,0 +1,300 @@
+module jrt.mysql_objects
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.big_decimal
+import jrt.big_integer
+import jrt.boxes.{parse_double, parse_long}
+import jrt.charsets.{text_of_units}
+import jrt.classes.{BIG_DECIMAL, BIG_INTEGER, BOOLEAN, BYTE, BYTE_ARRAY, BYTE_ARRAY_OUTPUT_STREAM, CALENDAR, CHARACTER, DATE as UTIL_DATE, DOUBLE, FLOAT, INSTANT, INTEGER, LOCAL_DATE, LOCAL_DATE_TIME, LOCAL_TIME, LONG, MYSQL_BLOB, MYSQL_CLOB, MYSQL_NCLOB, OBJECT_OUTPUT_STREAM, OFFSET_DATE_TIME, SERIALIZABLE, SERIAL_BLOB, SERIAL_CLOB, SHORT, SQLEXCEPTION, SQLSYNTAX_ERROR_EXCEPTION, SQL_DATE, STRING, TIME, TIMESTAMP, UUID, ZONED_DATE_TIME}
+import jrt.moments.{to_instant}
+import jrt.mysql.{misused, ways_for}
+import jrt.mysql_asks.{came_from, is_usable, put, put_null, put_text, set_blob, set_boolean, set_bytes, set_date, set_decimal, set_double, set_float, set_millis, set_stamp, set_time, trimmed, value_text}
+import jrt.mysql_binary.{quoted_bytes}
+import jrt.mysql_kin.{is_maria}
+import jrt.mysql_talk.{BLOB, DATE as DAY_KIND, DATE_TIME as MOMENT_KIND, DECIMAL as DECIMAL_KIND, LONG as INT_KIND, LONG_LONG, SHORT as SHORT_KIND, TIME as CLOCK_KIND, TINY}
+import jrt.mysql_values.{parts_of}
+import jrt.object.{text_of}
+import jrt.object_out
+import jrt.old_dates.{calendar_millis, stamp_from}
+import jrt.serial_lobs.{units_of_clob}
+import jrt.sql.{sql_error}
+import jrt.streams_io.{bytes_out_init, written}
+import jrt.vm.{Vm}
+
+// Setting a statement's parameters to any object, with a type of `java.sql.Types` or without one, as Paper's two
+// drivers do it.
+
+const WRONG_USE: str = "S1009"
+
+// `java.sql.Types`.
+const T_BIT: i32 = -7
+const T_TINYINT: i32 = -6
+const T_BIGINT: i32 = -5
+const T_LONGVARBINARY: i32 = -4
+const T_VARBINARY: i32 = -3
+const T_BINARY: i32 = -2
+const T_NULL: i32 = 0
+const T_NUMERIC: i32 = 2
+const T_DECIMAL: i32 = 3
+const T_INTEGER: i32 = 4
+const T_SMALLINT: i32 = 5
+const T_FLOAT: i32 = 6
+const T_REAL: i32 = 7
+const T_DOUBLE: i32 = 8
+const T_BOOLEAN: i32 = 16
+const T_DATE: i32 = 91
+const T_TIME: i32 = 92
+const T_TIMESTAMP: i32 = 93
+const T_OTHER: i32 = 1111
+const T_BLOB: i32 = 2004
+
+//@ com/mysql/cj/jdbc/ClientPreparedStatement.setObject(ILjava/lang/Object;I)V
+pub fn set_typed(vm: mut Vm, this: Ref, at: i32, v: Ref, kind: i32) ! Thrown {
+    try set_scaled(mut vm, this, at, v, kind, -1)
+}
+
+/// `scale` is how many digits a decimal keeps after the point, or -1 for all.
+//@ com/mysql/cj/jdbc/ClientPreparedStatement.setObject(ILjava/lang/Object;II)V
+pub fn set_scaled(vm: mut Vm, this: Ref, at: i32, v: Ref, kind: i32, scale: i32) ! Thrown {
+    if v == NULL {
+        try put_null(mut vm, this, at)
+        return
+    }
+    let of_maria = is_maria(vm, this)
+    if kind == T_NULL or kind == T_OTHER {
+        if of_maria {
+            fail try cannot_be(mut vm, this, v, kind)
+        }
+        if kind == T_NULL {
+            try put_null(mut vm, this, at)
+        } else {
+            try set_written(mut vm, this, at, v)
+        }
+        return
+    }
+    let is_text = vm.class_at(v) == STRING
+    if is_text or is_number(vm, v) {
+        let text = try text_of(mut vm, v)
+        try set_simple(mut vm, this, at, v, text, is_text, kind, scale)
+        return
+    }
+    try set_object(mut vm, this, at, v)
+    // A moment is only the part of it that the type has.
+    if kind != T_DATE and kind != T_TIME {
+        return
+    }
+    let shown = value_text(vm, this, at) else return
+    if let (date, time) = parts_of(shown) {
+        if kind == T_DATE and not date.is_empty() {
+            try put(mut vm, this, at, DAY_KIND, date)
+        } else if kind == T_TIME and not time.is_empty() {
+            try put(mut vm, this, at, CLOCK_KIND, time)
+        }
+    }
+}
+
+fn is_number(vm: Vm, v: Ref) -> bool {
+    return [INTEGER, LONG, SHORT, BYTE, BIG_INTEGER, BIG_DECIMAL, DOUBLE, FLOAT].contains(vm.class_at(v))
+}
+
+// A text or a number as another type.
+fn set_simple(vm: mut Vm, this: Ref, at: i32, v: Ref, text: String, is_text: bool, kind: i32, scale: i32) ! Thrown {
+    let of_maria = is_maria(vm, this)
+    match kind {
+        T_TINYINT | T_SMALLINT | T_INTEGER | T_BIGINT if is_text => {
+            let n = match parse_long(mut vm, v) {
+                ok(n) => n,
+                err(e) => fail if of_maria { not_so(mut vm, this, text, kind) } else { e },
+            }
+            try put(mut vm, this, at, LONG_LONG, "{n}")
+        },
+        T_FLOAT | T_REAL | T_DOUBLE => {
+            let shown = vm.new_text(text.copy())
+            let d = match parse_double(mut vm, shown) {
+                ok(d) => d,
+                err(e) => fail if of_maria { not_so(mut vm, this, text, kind) } else { e },
+            }
+            try set_double(mut vm, this, at, d)
+        },
+        T_NUMERIC | T_DECIMAL => {
+            let shown = vm.new_text(text.copy())
+            let d = vm.new_object(BIG_DECIMAL)
+            if let err(e) = big_decimal.init(mut vm, d, shown) {
+                fail if of_maria { not_so(mut vm, this, text, kind) } else { e }
+            }
+            // Rounded half up.
+            let kept = if scale < 0 { d } else { try big_decimal.set_scale_int(mut vm, d, scale, 4) }
+            try set_decimal(mut vm, this, at, kept)
+        },
+        T_BIT | T_BOOLEAN => {
+            if of_maria and not is_text {
+                fail try cannot_be(mut vm, this, v, kind)
+            }
+            let low = text.to_lower_root()
+            if let n = f64.parse(text) {
+                try set_boolean(mut vm, this, at, n != 0.0)
+            } else if low == "true" or low == "false" {
+                try set_boolean(mut vm, this, at, low == "true")
+            } else {
+                try set_object(mut vm, this, at, v)
+            }
+        },
+        T_DATE | T_TIME | T_TIMESTAMP => {
+            if not is_text {
+                if of_maria {
+                    fail try cannot_be(mut vm, this, v, kind)
+                }
+                let class = vm.class_name(vm.class_at(v))
+                fail sql_error(mut vm, SQLEXCEPTION, "Conversion from {class} to {moment_name(kind)} is not supported.", WRONG_USE)
+            }
+            // MySQL's driver takes an hour alone for a time.
+            let is_hour = not of_maria and text.len() == 2 and u8.parse(text) != none
+            let (date, time) = if is_hour { (String(), "{text}:00:00") } else { parts_of(text.trim().copy()) ?? (String(), String()) }
+            if (if kind == T_TIME { time.is_empty() } else { date.is_empty() }) {
+                if of_maria {
+                    fail if kind == T_DATE { try cannot_be(mut vm, this, v, kind) } else { not_so(mut vm, this, text, kind) }
+                }
+                let words = if time.is_empty() { "There is no known date-time pattern for '{text}' value" } else { "Conversion from java.time.LocalTime to {moment_name(kind)} is not supported." }
+                fail sql_error(mut vm, SQLEXCEPTION, words, WRONG_USE)
+            }
+            if kind == T_DATE {
+                try put(mut vm, this, at, DAY_KIND, date)
+            } else if kind == T_TIME {
+                try put(mut vm, this, at, CLOCK_KIND, time)
+            } else {
+                try put(mut vm, this, at, MOMENT_KIND, if time.is_empty() { "{date} 00:00:00" } else { "{date} {time}" })
+            }
+        },
+        T_BINARY | T_VARBINARY | T_LONGVARBINARY | T_BLOB if of_maria => {
+            if not is_text {
+                fail try cannot_be(mut vm, this, v, kind)
+            }
+            let c = try is_usable(mut vm, this)
+            fail misused(mut vm, c, SQLSYNTAX_ERROR_EXCEPTION, "Cannot convert a string to a Blob", "42000")
+        },
+        // Texts, which a number becomes with MariaDB's driver alone.
+        -16 | -15 | -9 | -1 | 1 | 12 | 2005 | 2011 if of_maria and not is_text => try put_text(mut vm, this, at, text.copy()),
+        _ => try set_object(mut vm, this, at, v),
+    }
+}
+
+fn moment_name(kind: i32) -> str {
+    return if kind == T_DATE { "DATE" } else if kind == T_TIME { "TIME" } else { "TIMESTAMP" }
+}
+
+// What MariaDB's driver says of a type that nothing of the kind becomes, and of a text that isn't one.
+fn cannot_be(vm: mut Vm, this: Ref, v: Ref, kind: i32) -> Thrown ! Thrown {
+    let c = try is_usable(mut vm, this)
+    let text = try text_of(mut vm, v)
+    return misused(mut vm, c, SQLSYNTAX_ERROR_EXCEPTION, "Could not convert [{text}] to {kind}", "42000")
+}
+
+fn not_so(vm: mut Vm, this: Ref, text: String, kind: i32) -> Thrown {
+    let c = vm.peek_r(this, 0)
+    return misused(mut vm, c, SQLEXCEPTION, "Could not convert [{text}] to java.sql.Type {kind}", "HY000")
+}
+
+//@ com/mysql/cj/jdbc/ClientPreparedStatement.setObject(ILjava/lang/Object;)V
+pub fn set_object(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
+    if v == NULL {
+        try put_null(mut vm, this, at)
+        return
+    }
+    let of_maria = is_maria(vm, this)
+    match vm.class_at(v) {
+        STRING => {
+            let text = try text_of(mut vm, v)
+            try put_text(mut vm, this, at, text)
+        },
+        UUID if of_maria => {
+            let text = try text_of(mut vm, v)
+            try put_text(mut vm, this, at, text)
+        },
+        BOOLEAN => {
+            let b = vm.peek_i(v, 0) != 0
+            try set_boolean(mut vm, this, at, b)
+        },
+        INTEGER | LONG | SHORT | BYTE | BIG_INTEGER => {
+            let kind = match vm.class_at(v) {
+                INTEGER => INT_KIND,
+                LONG => LONG_LONG,
+                SHORT => SHORT_KIND,
+                BYTE => TINY,
+                _ => DECIMAL_KIND,
+            }
+            // MySQL's driver keeps a long of a `BigInteger`, whatever is above it.
+            let text = if vm.class_at(v) == BIG_INTEGER and not of_maria { "{try big_integer.long_value(vm, v)}" } else { try text_of(mut vm, v) }
+            try put(mut vm, this, at, kind, text)
+        },
+        DOUBLE => {
+            let d = vm.peek_d(v, 0)
+            try set_double(mut vm, this, at, d)
+        },
+        FLOAT => {
+            let f = vm.peek_f(v, 0)
+            try set_float(mut vm, this, at, f)
+        },
+        BIG_DECIMAL => try set_decimal(mut vm, this, at, v),
+        BYTE_ARRAY => try set_bytes(mut vm, this, at, v),
+        TIMESTAMP => try set_stamp(mut vm, this, at, v),
+        SQL_DATE => try set_date(mut vm, this, at, v),
+        TIME => try set_time(mut vm, this, at, v),
+        UTIL_DATE => {
+            let millis = vm.peek_l(v, 0)
+            try set_millis(mut vm, this, at, millis)
+        },
+        INSTANT | OFFSET_DATE_TIME | ZONED_DATE_TIME => {
+            let instant = if vm.class_at(v) == INSTANT { v } else { try to_instant(mut vm, v) }
+            let stamp = try stamp_from(mut vm, instant)
+            try set_stamp(mut vm, this, at, stamp)
+        },
+        LOCAL_DATE | LOCAL_TIME | LOCAL_DATE_TIME => {
+            let shown = try text_of(mut vm, v)
+            let ways = ways_for(vm, try is_usable(mut vm, this))
+            let text = trimmed(shown.replace("T", " "), ways.sends_fractions, of_maria)
+            // Java leaves the seconds out where there are none.
+            let kind = match vm.class_at(v) {
+                LOCAL_DATE => DAY_KIND,
+                LOCAL_TIME => CLOCK_KIND,
+                _ => MOMENT_KIND,
+            }
+            try put(mut vm, this, at, kind, text)
+        },
+        MYSQL_BLOB | SERIAL_BLOB => try set_blob(mut vm, this, at, v),
+        MYSQL_CLOB | MYSQL_NCLOB | SERIAL_CLOB => {
+            let units = try units_of_clob(mut vm, v)
+            try put_text(mut vm, this, at, text_of_units(units))
+            came_from(mut vm, this, at, "interface java.sql.Clob")
+        },
+        _ => {
+            if of_maria {
+                let class = vm.class_name(vm.class_at(v))
+                fail sql_error(mut vm, SQLEXCEPTION, "Type {class} not supported type", "")
+            }
+            if vm.is_a(v, CALENDAR) {
+                let millis = try calendar_millis(mut vm, v)
+                try set_millis(mut vm, this, at, millis)
+                return
+            }
+            try set_written(mut vm, this, at, v)
+        },
+    }
+}
+
+// MySQL's driver writes what it has no type for as `ObjectOutputStream` does, a `UUID` and a `Character` too.
+fn set_written(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
+    let class = vm.class_at(v)
+    if not vm.is_a(v, SERIALIZABLE) and class != STRING and class != CHARACTER and class != UUID and not vm.class_name(class).starts_with("[") {
+        let name = vm.class_name(class)
+        fail sql_error(mut vm, SQLEXCEPTION, "Calcite can't write an object of {name} into a statement, since it isn't Serializable", WRONG_USE)
+    }
+    let bytes = vm.new_object(BYTE_ARRAY_OUTPUT_STREAM)
+    bytes_out_init(mut vm, bytes)
+    let out = vm.new_object(OBJECT_OUTPUT_STREAM)
+    try object_out.init(mut vm, out, bytes)
+    try object_out.write_object(mut vm, out, v)
+    try object_out.flush(mut vm, out)
+    let all = try written(vm, bytes)
+    try put(mut vm, this, at, BLOB, quoted_bytes(all))
+    came_from(mut vm, this, at, "class java.lang.Object")
+}

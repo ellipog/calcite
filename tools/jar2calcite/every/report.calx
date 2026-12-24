@@ -1,0 +1,229 @@
+module tools.jar2calcite.every.report
+
+import std.fs.{read_text, write}
+import std.path
+
+// Puts what the calls found in order, the worst first, in `OUT/report.txt`, and gives the numbers.
+
+const KINDS: [(str, str); 15] = [
+    ("1", "ends the whole plugin"),
+    ("4", "never ends, or takes memory without end"),
+    ("2", "gives or passes on what isn't of its type"),
+    ("9", "is called by the library itself with an object of a class it doesn't take"),
+    ("3", "throws what only a fault of the library's throws"),
+    ("6", "says it isn't there"),
+    ("5", "refuses every value it was given"),
+    ("8", "throws a NullPointerException for a null that the Javadoc says it takes"),
+    ("7", "ends the whole plugin, or never ends, once a value is null or of another class"),
+    ("a", "takes a value, and what tells of it never does"),
+    ("b", "takes a value, and what tells of it doesn't for some"),
+    ("c", "sets what a clone doesn't have"),
+    ("d", "sets what changes with a clone's"),
+    ("e", "sets what's lost once it was saved"),
+    ("r", "adds what's still there once it was removed"),
+]
+
+/// What the lines on values that were set count.
+const PAIRED: [(str, str); 11] = [
+    ("asked", "methods that set something, once for each class that has them and something that tells of it"),
+    ("kept", "told of each value they were given"),
+    ("same", "told of each, which it was already"),
+    ("some", "told of some"),
+    ("never", "told of none"),
+    ("refuses", "refused each value"),
+    ("server", "only told the server, so a running one has to say"),
+    ("unbuilt", "are of a builder that needs more before it builds"),
+    ("c", "had it in a clone"),
+    ("e", "had it after a configuration, an item's bytes or a state's update()"),
+    ("r", "no longer had it once it was removed"),
+]
+
+struct Fault {
+    kind: String
+    key: String
+    module_name: String
+    on: String
+    given: String
+    what: String
+    times: i32
+}
+
+/// How a module's methods and constants went, each counted once.
+struct Went {
+    all: Set<String>
+    called: Set<String>
+    /// Ends the plugin, gives the wrong type, throws a fault's exception, isn't there.
+    ends: Set<String>
+    wrong: Set<String>
+    throws: Set<String>
+    absent: Set<String>
+}
+
+/// A module is named first if more than one in this many of its methods go wrong.
+const MANY: usize = 10
+
+/// `known` has a line for each that's as it should be: the kind, how the method's whole name begins, and why.
+pub fn report(out: String, known: String) -> String ! Error {
+    let text = (try read_text(path.join(out, "results"))) else fail "the results aren't UTF-8"
+    var expected: List<(String, String, bool)> = []
+    for line in known.lines() {
+        let p = line.split(" ")
+        if p.len() >= 3 and not line.starts_with("#") {
+            expected.push((p[0].copy(), p[1].copy(), false))
+        }
+    }
+    var passed = 0
+    var works = 0
+    var refuses = 0
+    var lacks = 0
+    var never = 0
+    var constants = 0
+    var missing: Map<String, i32> = Map()
+    var faults: List<Fault> = []
+    var place: Map<String, usize> = Map()
+    var refusing = false
+    var modules: Map<String, Went> = Map()
+    var made: Map<String, String> = Map()
+    var module_name = String()
+    var method = String()
+    var paired: Map<String, i32> = Map()
+    for line in text.lines() {
+        let p = line.split("\t")
+        if p[0] == "Q" and p.len() >= 6 {
+            refusing = false
+            module_name = p[5].copy()
+            method = p[2].copy()
+            paired.insert(p[1].copy(), (paired.get(p[1]) ?? 0) + 1)
+        } else if p[0] == "P" and p.len() >= 4 {
+            if not made.contains(p[1]) {
+                made.insert(p[1].copy(), short(p[3]))
+            }
+        } else if p[0] == "M" and p.len() >= 6 {
+            refusing = false
+            module_name = p[5].copy()
+            method = p[3].copy()
+            if not modules.contains(module_name) {
+                modules.insert(module_name.copy(), Went { all: Set(), called: Set(), ends: Set(), wrong: Set(), throws: Set(), absent: Set() })
+            }
+            modules[module_name].all.insert(method.copy())
+            if p[1] == "works" or p[1] == "refuses" {
+                modules[module_name].called.insert(method.copy())
+            }
+            if p[2] == "any" {
+                constants += 1
+            }
+            if p[2] == "abstract" {
+                never += 1
+            } else if p[1] == "works" {
+                works += 1
+            } else if p[1] == "refuses" {
+                refuses += 1
+                refusing = true
+            } else {
+                lacks += 1
+                missing.insert(p[4].copy(), (missing.get(p[4]) ?? 0) + 1)
+            }
+        } else if p[0] == "F" and p.len() >= 6 {
+            if p[1] == "5" and not refusing {
+                continue
+            }
+            // A function the library calls with another class is named with that class.
+            let whole = if p[1] == "9" { "{p[2]}:{p[3]}" } else { p[2].copy() }
+            if let at = expected.position(|e| e.0 == p[1] and whole.starts_with(e.1)) {
+                expected[at].2 = true
+                passed += 1
+                continue
+            }
+            match p[1] {
+                "1" | "4" => modules[module_name].ends.insert(method.copy()),
+                "6" => modules[module_name].absent.insert(method.copy()),
+                "2" => modules[module_name].wrong.insert(method.copy()),
+                "3" => modules[module_name].throws.insert(method.copy()),
+                _ => {},
+            }
+            // One of a kind for each method, with the first of what it was called with.
+            let same = "{p[1]} {p[2]} {if p[1] == "5" { String() } else if p[1] == "9" { p[3].copy() } else { without_numbers(p[5]) }}"
+            if let at = place.get(same) {
+                faults[at].times += 1
+                continue
+            }
+            place.insert(same, faults.len())
+            faults.push(Fault { kind: p[1].copy(), key: p[2].copy(), module_name: module_name.copy(), on: p[3].copy(), given: p[4].copy(), what: p[5..].join(" "), times: 1 })
+        }
+    }
+    var lines: List<String> = ["{works + refuses + lacks + never} calls in the plan, {constants} of them constants: {works} work, {refuses} refuse every value, {lacks} can't be called for want of a value, {never} are constructors of abstract classes"]
+    for (kind, name) in KINDS {
+        var keys = Set<String>()
+        for f in faults {
+            if f.kind == kind {
+                keys.insert(f.key.copy())
+            }
+        }
+        if keys.is_empty() and (kind >= "7" and kind != "a") { continue }
+        lines.push("{keys.len():>6} methods: {name}")
+    }
+    if not paired.is_empty() {
+        lines.push("What was set:")
+        for (word, name) in PAIRED {
+            lines.push("{paired.get(word) ?? 0:>6} {name}")
+        }
+    }
+    lines.push("{passed:>6} faults in all are expected, see every/known.txt")
+    for (kind, start, was_seen) in expected {
+        if not was_seen { lines.push("       {start} no longer goes wrong ({kind}), so it can leave every/known.txt") }
+    }
+    let summary = lines.join("\n")
+    lines.push("\n== by module: how many methods and constants it has, how many were called, and how many of those end the plugin, give the wrong type, throw a fault's exception or aren't there\n")
+    var table: List<(bool, i64, String)> = []
+    for (name, went) in modules {
+        var bad = went.ends.copy()
+        for x in went.wrong { bad.insert(x.copy()) }
+        for x in went.throws { bad.insert(x.copy()) }
+        for x in went.absent { bad.insert(x.copy()) }
+        if bad.is_empty() {
+            continue
+        }
+        let part = bad.len() * 1000 / went.called.len().max(1)
+        table.push((bad.len() * MANY <= went.called.len(), -i64.wrap(bad.len()), "{f64.nearest(part) / 10.0:>6.1}%  {name:<24} {went.all.len():>5} methods {went.called.len():>5} called {went.ends.len():>4} end it {went.wrong.len():>4} wrong {went.throws.len():>4} throw {went.absent.len():>4} not there"))
+    }
+    table.sort()
+    for (_, _, line) in table {
+        lines.push(line.copy())
+    }
+    for (kind, name) in KINDS {
+        lines.push("\n== {name}\n")
+        for f in faults {
+            if f.kind == kind {
+                let from = if let how = made.find(f.on) { " (from {how})" } else { String() }
+                lines.push("[{f.module_name}] {f.key}{if f.on.is_empty() { String() } else { " on {f.on}{from}" }} with ({f.given}): {f.what}{if f.times > 1 { " [{f.times} times]" } else { "" }}")
+            }
+        }
+    }
+    lines.push("\n== what there's no value of, and how many methods want it\n")
+    var wanted: List<(i32, String)> = []
+    for (name, n) in missing {
+        wanted.push((-n, name.copy()))
+    }
+    wanted.sort()
+    for (n, name) in wanted {
+        lines.push("{-n:>6} {name}")
+    }
+    try write(path.join(out, "report.txt"), "{lines.join("\n")}\n".to_bytes())
+    return summary
+}
+
+// What made an object, without its descriptor and package.
+fn short(from: String) -> String {
+    let name = from[..from.find("(") ?? from.len()].copy()
+    return if name.contains(" ") { name } else { name[if let at = name.find_last("/") { at + 1 } else { 0 }..].copy() }
+}
+
+fn without_numbers(text: String) -> String {
+    var out = String()
+    for r in text.runes() {
+        if r < '0' or r > '9' {
+            out.push(r)
+        }
+    }
+    return out
+}

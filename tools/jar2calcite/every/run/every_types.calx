@@ -1,0 +1,233 @@
+import jrt.base.{Ref}
+
+/// What a method gave: a reference, a whole number, one with a fraction, or nothing.
+pub enum Got {
+    R(Ref)
+    I(i64)
+    D(f64)
+    V
+}
+
+/// A Java type as the Javadoc writes it, with what's in it.
+pub struct Type {
+    pub name: String
+    pub inside: List<Type> = []
+    pub dims: i32 = 0
+}
+
+impl Type {
+    pub fn text(self) -> String {
+        let inside = if self.inside.is_empty() { String() } else { "<{self.inside.map(|x| x.text()).join(",")}>" }
+        return "{self.name}{inside}{"[]".repeat(usize.wrap(self.dims))}"
+    }
+
+    /// The type with each of `params` as what's at its place in `inside`, or none if one has nothing.
+    pub fn with(self, params: List<String>, inside: List<Type>) -> Type? {
+        if let at = params.position(|p| p == self.name) {
+            if at >= inside.len() { return none }
+            var is = inside[at].copy()
+            is.dims += self.dims
+            return some(is)
+        }
+        var all: List<Type> = []
+        for one in self.inside {
+            let t = one.with(params, inside) else return none
+            all.push(t)
+        }
+        return some(Type { name: self.name.copy(), inside: all, dims: self.dims })
+    }
+}
+
+pub const OBJECT_NAME: str = "java/lang/Object"
+
+/// One line of the plan, see `plan_text` in call_every.calx.
+pub struct Case {
+    pub n: i32
+    pub how: String
+    pub owner: String
+    pub name: String
+    pub desc: String
+    pub params: List<String>
+    pub result: String
+    /// `never` if the Javadoc says it isn't null.
+    pub null: String
+    pub gives: Type?
+    pub takes: List<Type>
+    /// Which of those the Javadoc says can be null.
+    pub may: List<bool>
+    /// The type parameters of the method and of its class, each with what it has to be.
+    pub variables: List<(String, Type)>
+    pub of_class: List<(String, Type)>
+    pub holders: List<(i32, i32)>
+    pub field: String
+    pub module_name: String
+}
+
+impl Case {
+    pub fn key(self) -> String {
+        return "{self.owner}.{if self.field.is_empty() { self.name.copy() } else { self.field.copy() }}{self.desc}"
+    }
+
+    pub fn has(self, class: i32) -> bool {
+        return self.holders.any(|h| h.0 <= class and class <= h.1)
+    }
+}
+
+/// Reads `java/util/Map<K,? extends java/util/List<V>>[]`.
+pub fn parse_type(text: String) -> Type {
+    var rest = text.trim().copy()
+    for word in ["may ", "? extends ", "? super ", "final ", "@Nullable ", "@NotNull "] {
+        rest = rest.trim_prefix(word).trim().copy()
+    }
+    if let (first, _) = outside(rest).split_once("&") {
+        rest = rest[..first.len()].trim().copy()
+    }
+    var dims = 0
+    loop {
+        if rest.ends_with("[]") {
+            rest = rest.trim_suffix("[]").trim().copy()
+        } else if rest.ends_with("...") {
+            rest = rest.trim_suffix("...").trim().copy()
+        } else {
+            break
+        }
+        dims += 1
+    }
+    if rest.is_empty() or rest == "?" {
+        return Type { name: OBJECT_NAME, dims: dims }
+    }
+    let open = rest.find("<") else return Type { name: rest, dims: dims }
+    let inside = rest[open + 1..].trim_suffix(">").copy()
+    return Type { name: rest[..open].trim().copy(), inside: split_types(inside, ',').map(|t| parse_type(t)), dims: dims }
+}
+
+// The text with what's inside `<>` blanked out, as long as before.
+fn outside(text: String) -> String {
+    var depth = 0
+    var out = String()
+    for r in text.runes() {
+        if r == '<' { depth += 1 }
+        out.push(if depth == 0 { r } else { '.' })
+        if r == '>' { depth -= 1 }
+    }
+    return out
+}
+
+/// The parts of `text` between those `by` that aren't inside `<>`.
+pub fn split_types(text: String, by: rune) -> List<String> {
+    var out: List<String> = []
+    var depth = 0
+    var one = String()
+    for r in text.runes() {
+        if r == '<' { depth += 1 }
+        if r == '>' { depth -= 1 }
+        if r == by and depth == 0 {
+            out.push(one.copy())
+            one.clear()
+        } else {
+            one.push(r)
+        }
+    }
+    if not one.trim().is_empty() { out.push(one) }
+    return out
+}
+
+/// The names in `<T extends org/bukkit/Keyed, C>`, each with what it has to be.
+fn read_variables(text: String) -> List<(String, Type)> {
+    let inside = text.trim().trim_prefix("<").trim_suffix(">").copy()
+    var out: List<(String, Type)> = []
+    for part in split_types(inside, ',') {
+        let one = part.trim().copy()
+        if let (name, bound) = one.split_once(" extends ") {
+            out.push((name.trim().copy(), parse_type(bound)))
+        } else {
+            out.push((one, Type { name: OBJECT_NAME }))
+        }
+    }
+    return out
+}
+
+/// The type a descriptor names.
+pub fn type_of(desc: String) -> Type {
+    var dims = 0
+    var rest = desc.copy()
+    while rest.starts_with("[") {
+        dims += 1
+        rest = rest[1..].copy()
+    }
+    let name = match rest.byte_at(0) {
+        b'Z' => String("boolean"),
+        b'B' => String("byte"),
+        b'S' => String("short"),
+        b'C' => String("char"),
+        b'I' => String("int"),
+        b'J' => String("long"),
+        b'F' => String("float"),
+        b'D' => String("double"),
+        b'V' => String("void"),
+        _ => rest[1..rest.len() - 1].copy(),
+    }
+    return Type { name: name, dims: dims }
+}
+
+fn descriptors(desc: String) -> (List<String>, String) {
+    if desc.starts_with(":") { return ([], desc[1..].copy()) }
+    var out: List<String> = []
+    var at: usize = 1
+    while desc.byte_at(at) != b')' {
+        let start = at
+        while desc.byte_at(at) == b'[' { at += 1 }
+        if desc.byte_at(at) == b'L' {
+            while desc.byte_at(at) != b';' { at += 1 }
+        }
+        at += 1
+        out.push(desc[start..at].copy())
+    }
+    return (out, desc[at + 1..].copy())
+}
+
+/// The plan's lines on what each class is.
+pub fn read_views(text: String) -> Map<String, (String, String)> {
+    var out: Map<String, (String, String)> = Map()
+    for line in text.lines() {
+        let p = line.split("\t")
+        if p.len() == 4 and p[0] == "S" { out.insert(p[1].copy(), (p[2].copy(), p[3].copy())) }
+    }
+    return out
+}
+
+// `may java/lang/String[]` is an array with nulls in it, and `java/lang/String may []` one that can be null.
+fn is_nullable(said: String) -> bool {
+    let t = said.trim()
+    return if t.ends_with("]") or t.ends_with("...") { t.contains("may [") } else { t.starts_with("may ") }
+}
+
+/// The plan's lines on what to call.
+pub fn read_cases(text: String) -> List<Case> {
+    var out: List<Case> = []
+    for line in text.lines() {
+        let p = line.split("\t")
+        if p.len() < 13 or p[0] == "R" { continue }
+        let (all, result) = descriptors(p[4])
+        var params = all.copy()
+        var gives = result.copy()
+        if p[4].starts_with(":") and p[3].ends_with("=") {
+            params = [result.copy()]
+            gives = "V"
+        }
+        let said = if p[7].is_empty() { List<String>() } else { p[7].split(" ; ") }
+        var takes: List<Type> = []
+        for (i, d) in params.enumerate() {
+            takes.push(if said.len() == params.len() { parse_type(said[i]) } else { type_of(d) })
+        }
+        var holders: List<(i32, i32)> = []
+        for one in p[10].split(",") {
+            if one.is_empty() { continue }
+            let (a, b) = one.split_once("-") ?? (one.copy(), one.copy())
+            holders.push((i32.parse(a) ?? 0, i32.parse(b) ?? 0))
+        }
+        let may = if said.len() == params.len() { said.map(|x| is_nullable(x)) } else { [false; params.len()] }
+        out.push(Case { n: i32.parse(p[0]) ?? 0, how: p[1].copy(), owner: p[2].copy(), name: p[3].copy(), desc: p[4].copy(), params: params, result: gives, null: p[5].copy(), gives: if p[6].is_empty() or p[6] == "void" { none } else { some(parse_type(p[6])) }, takes: takes, may: may, variables: read_variables(p[8]), of_class: read_variables(p[9]), holders: holders, field: p[11].copy(), module_name: p[12].copy() })
+    }
+    return out
+}

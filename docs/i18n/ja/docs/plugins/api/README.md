@@ -160,14 +160,14 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `events` | 0 | はい | イベントを購読し、その結果を変更します。 |
 | `commands` | 1 | はい | コマンドを登録し、実行者に応答します。 |
 | `world_write` | 2 | はい | ブロック、ブロックエンティティ、エンティティ、インベントリを変更します。 |
-| `player_admin` | 3 | はい | プレイヤーをキック、転送し、ゲームモードや能力を変更します。 |
+| `player_admin` | 3 | はい | プレイヤーをキック、転送し、ゲームモードや能力を変更し、権限を与えます。これには `/op` を含む Minecraft のすべてのコマンドの権限も含まれます。`require-trusted-plugins=true` の場合、Minecraft のコマンドのノードや `minecraft.commandblock` を true にしても、有効なのは `session_op` もあるプラグインが設定したときだけです。 |
 | `persistence` | 4 | はい | ワールドデータの隣に永続データとセッションデータを保存します（D36）。 |
 | `messaging` | 5 | はい | 他のプラグインへのメッセージ送信、プラグインイベントの定義、サービスのエクスポートと呼び出しを行います。 |
 | `virtual` | 6 | はい | パケットだけで表示するオブジェクトや仮想コンテナをプレイヤーに表示します。 |
 | `files` | 7 | はい | プラグイン自身のフォルダー内のファイルを読み書きします。 |
 | `sqlite` | 8 | はい | プラグイン自身の SQLite データベースを使用します。 |
 | `registries` | 9 | いいえ | カスタムコンテンツを登録します。保存されたワールドと、クライアントに必要な情報が変わります。 |
-| `providers` | 10 | いいえ | ゲームシステムをラップまたは置き換えます。 |
+| `providers` | 10 | いいえ | ゲームシステムをラップまたは置き換えます。`require-trusted-plugins=true` の場合、パーミッションプロバイダーによる Minecraft のコマンドの許可は、プラグインに `session_op` もあるときだけ有効です。拒否は常に有効です。 |
 | `dynamic_worlds` | 11 | いいえ | ワールドを作成、アンロードします。 |
 | `console` | 12 | いいえ | コンソールとしてコマンドを実行します。 |
 | `net_http` | 13 | いいえ | 他のホストに HTTP、HTTPS リクエストを送ります。 |
@@ -175,7 +175,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `raw_packets` | 15 | いいえ | クライアントが送受信する生パケットの読み取り、変更、キャンセル、生パケットの送信、ハンドシェイクの変更を行います。 |
 | `auth` | 16 | いいえ | 認証プロバイダーとしてログインを判定するか、プレイヤーを別の名前や UUID で参加させます。 |
 | `modded_clients` | 17 | いいえ | カスタムペイロードのチャンネルと設定タスクを登録し、カスタムペイロードを送信し、接続ごとにレジストリ ID を再割り当てします。また、MOD 入りのクライアントだけに表示される `base` のないアイテムや、バニラのクライアントにはサーバーと異なる形で表示されるブロック、バニラの `template` と寸法が異なるエンティティを登録します。 |
-| `session_op` | 18 | いいえ | オンラインプレイヤーのオペレーターレベルを切断まで上書きします。`require-trusted-plugins=true` の場合は、信頼済みプラグインでも明示的な許可が必要です。 |
+| `session_op` | 18 | いいえ | オンラインプレイヤーのオペレーターレベルを切断まで上書きします。`require-trusted-plugins=true` のサーバーで、`player_set_permissions` により Minecraft のコマンドをプレイヤーに与えるときにも必要です。`require-trusted-plugins=true` の場合は、信頼済みプラグインでも明示的な許可が必要です。 |
 | `management_rpc` | 19 | いいえ | 管理サーバーの JSON-RPC API にメソッドを登録します。クライアントは管理用シークレットで呼び出します。 |
 | `moderation` | 20 | いいえ | プレイヤーの BAN を読み取り、作成し、条件付きで解除します。 |
 | `mine_as_player` | 21 | いいえ | プレイヤーがブロックを採掘した後、サバイバルモードでの追加の採掘を要求します。`require-trusted-plugins=true` の場合は、信頼済みのプラグインにも明示的な許可が必要です。 |
@@ -199,8 +199,8 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | --- | --- |
 | `events` | `event_subscribe`, `event_lookup` |
 | `commands` | `command_register`, `command_add`, `command_remove` |
-| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`, `player_teleport_cost_points`, `player_give_levels`, `player_set_experience`, `block_decay_leaves`, `chunk_load`, `scoreboard_change`, `player_advancement_change`, `menu_open`, `menu_close`, `menu_set_title`, `menu_set_property`, `player_select_slot`, `player_set_cooldown`, `recipe_add`, `recipe_remove`, `recipe_reset`, `recipe_book_change`, `menu_set_offers`, `entity_act`, `world_act`, `block_act`, `world_change`, `map_change`, `menu_leave`, `block_update`, `connection_go_on`, `connection_act`, `brew_mix_add`, `brew_mix_remove`, `brew_mix_reset` |
-| `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities`, `player_run_command`, `player_set_permissions`, `player_run_command_now` |
+| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`, `player_teleport_cost_points`, `player_give_levels`, `player_set_experience`, `block_decay_leaves`, `chunk_load`, `scoreboard_change`, `player_advancement_change`, `menu_open`, `menu_close`, `menu_set_title`, `menu_set_property`, `player_select_slot`, `player_set_cooldown`, `recipe_add`, `recipe_remove`, `recipe_reset`, `recipe_book_change`, `menu_set_offers`, `entity_act`, `world_act`, `block_act`, `world_change`, `map_change`, `menu_leave`, `block_update`, `chunks_load`, `connection_go_on`, `connection_act`, `advancement_load`, `advancement_remove`, `brew_mix_add`, `brew_mix_remove`, `brew_mix_reset` |
+| `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities`, `player_run_command`, `player_set_permissions`, `player_run_command_now`, `permission_answers` |
 | `persistence` | `data_read`, `data_write`, `data_remove`, `player_data_read`, `player_data_write` |
 | `messaging` | `event_define`, `event_fire`, `message_send_plugin`, `service_export`, `service_lookup`, `service_call` |
 | `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix`, `player_set_prefix_layer`, `player_open_book`, `inventory_track_virtual`, `inventory_edit_virtual`, `inventory_close_virtual`, `inventory_set_virtual_title`, `player_set_skin`, `player_reset_skin` |

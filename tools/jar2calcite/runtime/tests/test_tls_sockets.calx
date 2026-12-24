@@ -1,0 +1,366 @@
+// `SSLSocket` on the stand-in for a server, which plays the other side's TLS: a session and what it says, a handshake that
+// failed, a `TrustManager` of the plugin's own that refuses and one that takes everybody, certificates of the plugin's own in
+// place of the system's, and a socket over one that's open already.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.certificates.{new_certificate, set_certificate, store}
+import jrt.certificates
+import jrt.charsets.{byte_array, new_byte_array}
+import jrt.classes.{BYTE_ARRAY, CERTIFICATE_EXCEPTION, SOCKET, STRING_ARRAY, TRUST_MANAGER_ARRAY, TRUST_MANAGER_IMPL, URL, X509_CERTIFICATE_ARRAY, X509_TRUST_MANAGER}
+import jrt.dynamic.{A_PROXY, new_dynamic}
+import jrt.https
+import jrt.iterators.{array_items}
+import jrt.net
+import jrt.object.{text_of}
+import jrt.sockets
+import jrt.streams_io
+import jrt.tls
+import jrt.tls_setup as setup
+import jrt.tls_sockets as secure
+import jrt.tls_trust as trust
+import jrt.vm.{CAUSE, Vm}
+import jrt.waits.{HttpAnswer, HttpHeader, HttpResult}
+import std.bytes.{from_base64}
+
+const SERVER: str = "MIICpjCCAg+gAwIBAgICEjQwDQYJKoZIhvcNAQELBQAwPjELMAkGA1UEBhMCTk8xFjAUBgNVBAoMDUNhbGNpdGUgVGVzdHMxFzAVBgNVBAMMDlRlc3QgQXV0aG9yaXR5MB4XDTI2MTIyNDAwMTQwMloXDTM2MTIyMTAwMTQwMlowbDELMAkGA1UEBhMCTk8xFDASBgNVBAoMC0Zpc2gsIENoaXBzMRIwEAYDVQQLDAlEYXRhYmFzZXMxEzARBgNVBAMMCmRiLmV4YW1wbGUxHjAcBgkqhkiG9w0BCQEWD2FubkBleGFtcGxlLm9yZzCBnzANBgkqhkiG9w0BAQEFAAOBjQAwgYkCgYEA7fNUeP3VRbMNsfBMU84H2oVNiNhVMfRZt6QLQsJiIx1ALcd8l+Grc8kZv8mmdX2r3mP/KwNGAdpWrRzp1kByUHTNtgWaE5SQEfrsTM+6gAdYwiUZbXrYxr8SuPhK6SeJETOn3Mi7XSmSnVyrdEQH3TCMd4lbAjt1PZ+bRo0pOCcCAwEAAaOBhDCBgTAJBgNVHRMEAjAAMA4GA1UdDwEB/wQEAwIFoDATBgNVHSUEDDAKBggrBgEFBQcDATBPBgNVHREESDBGggpkYi5leGFtcGxlggwqLmRiLmV4YW1wbGWHBAoAAAeBD2FubkBleGFtcGxlLm9yZ4YTaHR0cHM6Ly9kYi5leGFtcGxlLzANBgkqhkiG9w0BAQsFAAOBgQARRz+jwRy35XJDgi20s3h2rZ2IYjEdJa8UwVGi/a8dZdAsCfwwrmA2B2N04iXaPcGf8b1Ji3tO16F5yQItcZFl1Sj3ZQYI4l71IRLpGC5AFEOa+jZAl2VeV33cB2vJty5467ia7iN4klJk95lJXWzJISw0VCz902hUbUi1z2a7BA=="
+
+const HOST: str = "mail.example.com"
+
+fn main() {
+    a_session()
+    a_failed_handshake()
+    a_plugins_say()
+    own_certificates()
+    over_another()
+    what_is_wanted()
+    requests()
+    println("tls_sockets: all passed")
+}
+
+fn t(vm: mut Vm, s: str) -> Ref {
+    return vm.new_text(String(s))
+}
+
+fn shown(vm: mut Vm, o: Ref) -> String {
+    return if o == NULL { String("null") } else { text_of(mut vm, o)! }
+}
+
+fn threw(vm: mut Vm, e: Thrown, want: String) {
+    let o = vm.caught(e)
+    let got = text_of(mut vm, o)!
+    assert(got.starts_with(want), "threw `{got}`, not `{want}`")
+}
+
+fn server_der() -> List<u8> {
+    return from_base64(SERVER) ?? panic("not base64")
+}
+
+// A mail server that greets, and a database that waits to be spoken to. `is_trusted` is what the server's own check of
+// their certificates says.
+fn world(is_trusted: bool) -> Vm {
+    var vm = start()
+    vm.host.peers.insert("mail.example.com:993", [(String(), String("* OK\r\n")), (String("a1 LOGOUT\r\n"), String("* BYE\r\n\u{4}"))])
+    vm.host.peers.insert("db.example.com:5432", [(String("ping"), String("pong"))])
+    if is_trusted {
+        vm.host.secured = [server_der()]
+    }
+    return vm
+}
+
+fn read(vm: mut Vm, input: Ref) -> String ! Thrown {
+    let room = try vm.new_bytes(BYTE_ARRAY, 64)
+    let n = try sockets.read_part(mut vm, input, room, 0, 64)
+    if n < 0 {
+        return String("the end")
+    }
+    return String.from_utf8((try byte_array(vm, room))[..usize.wrap(n)].copy()) ?? "not text"
+}
+
+fn say(vm: mut Vm, output: Ref, words: str) ! Thrown {
+    let bytes = new_byte_array(mut vm, words.to_bytes())
+    try sockets.write_part(mut vm, output, bytes, 0, i32.wrap(words.len()))
+}
+
+fn a_session() {
+    var vm = world(true)
+    let factory = tls.default_factory(mut vm)
+    let a1 = t(mut vm, HOST)
+    let s = secure.create_to_name(mut vm, factory, a1, 993)!
+    assert(vm.host.sockets[0].address == "mail.example.com:993" and vm.host.sockets[0].roots == some(String()), "connected under TLS, by the system's list")
+    assert(secure.application(mut vm, s)! == NULL, "nothing agreed yet")
+    secure.shake(mut vm, s)!
+    secure.shake(mut vm, s)!
+    let a2 = secure.application(mut vm, s)!
+    assert(shown(mut vm, a2) == "", "no protocol is offered")
+    let session = secure.get_session(mut vm, s)!
+    let a3 = secure.session_protocol(mut vm, session)!
+    let a4 = secure.session_cipher(mut vm, session)!
+    let a5 = secure.session_host(vm, session)!
+    let said = "{shown(mut vm, a3)} {shown(mut vm, a4)} {shown(mut vm, a5)} {secure.session_port(vm, session)!} {secure.session_is_valid(vm, session)!}"
+    assert(said == "TLSv1.3 TLS_AES_128_GCM_SHA256 mail.example.com 993 true", said)
+    let chain = array_items(vm, secure.session_certificates(mut vm, session)!)!
+    assert(chain.len() == 1 and certificates.der_of(vm, chain[0])! == server_der(), "the server's certificate")
+    let a6 = secure.session_peer(mut vm, session)!
+    let peer = shown(mut vm, a6)
+    assert(peer.contains("CN="), peer)
+    let a7 = t(mut vm, "mine")
+    secure.session_put(mut vm, session, a7, factory)!
+    let a8 = t(mut vm, "mine")
+    assert(secure.session_get(mut vm, session, a8)! == factory, "what a plugin keeps in it")
+    let input = secure.get_input(mut vm, s)!
+    let output = secure.get_output(mut vm, s)!
+    assert(read(mut vm, input)! == "* OK\r\n", "the greeting")
+    say(mut vm, output, "a1 LOGOUT\r\n")!
+    assert(read(mut vm, input)! == "* BYE\r\n" and read(mut vm, input)! == "the end", "the answer and the end")
+}
+
+fn stream_of(vm: mut Vm, s: Ref, how: i32) -> Ref ! Thrown {
+    return if how == 1 { try secure.get_input(mut vm, s) } else { try secure.get_output(mut vm, s) }
+}
+
+// An object of a class of the plugin's that is a `TrustManager`.
+fn own_manager(vm: mut Vm) -> Ref {
+    return new_dynamic(mut vm, [X509_TRUST_MANAGER], A_PROXY)
+}
+
+fn a_failed_handshake() {
+    var vm = world(false)
+    let factory = tls.default_factory(mut vm)
+    let a1 = t(mut vm, HOST)
+    let s = secure.create_to_name(mut vm, factory, a1, 993)!
+    assert(sockets.is_connected(vm, s)!, "it's connected, and its handshake comes later")
+    let session = secure.get_session(mut vm, s)!
+    let a2 = secure.session_cipher(mut vm, session)!
+    assert(shown(mut vm, a2) == "SSL_NULL_WITH_NULL_NULL" and not secure.session_is_valid(vm, session)!, "a session that isn't one")
+    if let err(e) = secure.session_certificates(mut vm, session) { threw(mut vm, e, "javax.net.ssl.SSLPeerUnverifiedException: peer not authenticated") } else { panic("nobody's certificate") }
+    assert(sockets.is_closed(vm, s)!, "and it's closed after it")
+    for how in [1, 2, 3] {
+        let a3 = t(mut vm, HOST)
+        let other = secure.create_to_name(mut vm, factory, a3, 993)!
+        if let err(e) = stream_of(mut vm, other, how) { threw(mut vm, e, "javax.net.ssl.SSLHandshakeException: No secure connection to mail.example.com:993: its certificate isn't signed by anybody who's trusted") } else { panic("nothing is read or written") }
+        assert(vm.host.sockets[vm.host.sockets.len() - 1].sent.is_empty(), "nothing is sent")
+    }
+    // Where nobody is, it's as for any socket.
+    let a4 = t(mut vm, "nobody.example.com")
+    if let err(e) = secure.create_to_name(mut vm, factory, a4, 1) { threw(mut vm, e, "java.net.ConnectException: Connection refused") } else { panic("nobody's there") }
+}
+
+// A context with one manager of the plugin's own class.
+fn own_factory(vm: mut Vm, manager: Ref) -> Ref ! Thrown {
+    let a1 = t(mut vm, "TLS")
+    let context = try tls.context(mut vm, a1)
+    let managers = vm.new_array_of(TRUST_MANAGER_ARRAY, [manager])
+    try tls.context_init(mut vm, context, NULL, managers, NULL)
+    return try tls.context_factory(mut vm, context)
+}
+
+fn takes_all(vm: mut Vm, _manager: Ref, _chain: Ref, _how: Ref) ! Thrown {
+    vm.touch()
+}
+
+fn takes_none(vm: mut Vm, _manager: Ref, chain: Ref, how: Ref) ! Thrown {
+    let n = try vm.array_length(chain)
+    let kind = try vm.text(how)
+    fail vm.raise(CERTIFICATE_EXCEPTION, "not pinned, of {n} by {kind}")
+}
+
+// Most of a plugin's own ask Java's first.
+fn asks_javas(vm: mut Vm, _manager: Ref, chain: Ref, how: Ref) ! Thrown {
+    let usual = vm.new_object(TRUST_MANAGER_IMPL)
+    try trust.check_server(mut vm, usual, chain, how)
+}
+
+fn a_plugins_say() {
+    var vm = world(true)
+    let manager = own_manager(mut vm)
+    let factory = own_factory(mut vm, manager)!
+    for (hook, is_taken) in [(takes_all, true), (asks_javas, true), (takes_none, false)] {
+        vm.hooks.check_server = hook
+        let a1 = t(mut vm, HOST)
+        let s = secure.create_to_name(mut vm, factory, a1, 993)!
+        match secure.shake(mut vm, s) {
+            ok => assert(is_taken, "it was refused"),
+            err(e) => {
+                assert(not is_taken, "it was taken")
+                let o = vm.caught(e)
+                let said = shown(mut vm, o)
+                assert(said == "javax.net.ssl.SSLHandshakeException: java.security.cert.CertificateException: not pinned, of 1 by UNKNOWN", said)
+                let a2 = vm.peek_r(o, CAUSE)
+                assert(shown(mut vm, a2) == "java.security.cert.CertificateException: not pinned, of 1 by UNKNOWN", "and why")
+                assert(sockets.is_closed(vm, s)!, "it's closed")
+            },
+        }
+    }
+    // Java's own says nothing of a server nobody's connecting to.
+    let stranger = new_certificate(mut vm, server_der())!
+    let chain = vm.new_array_of(X509_CERTIFICATE_ARRAY, [stranger])
+    let a3 = t(mut vm, "RSA")
+    if let err(e) = asks_javas(mut vm, manager, chain, a3) { threw(mut vm, e, "java.security.cert.CertificateException: Calcite can only check") } else { panic("nobody checked it") }
+
+    // One that takes everybody doesn't get past the server's own check.
+    var strict = world(false)
+    strict.hooks.check_server = takes_all
+    let everybody = own_manager(mut strict)
+    let lenient = own_factory(mut strict, everybody)!
+    let name = t(mut strict, HOST)
+    let s = secure.create_to_name(mut strict, lenient, name, 993)!
+    if let err(e) = secure.shake(mut strict, s) {
+        let o = strict.caught(e)
+        let said = shown(mut strict, o)
+        assert(said.contains("No secure connection") and said.contains("can only refuse more") and said.contains("in a KeyStore"), said)
+    } else {
+        panic("a certificate nobody has signed")
+    }
+}
+
+fn own_certificates() {
+    var vm = world(true)
+    let a1 = t(mut vm, "PKCS12")
+    let keys = store(mut vm, a1)!
+    certificates.load(mut vm, keys, NULL, NULL)!
+    for is_filled in [false, true] {
+        if is_filled {
+            let a2 = t(mut vm, "ours")
+            let a3 = new_certificate(mut vm, server_der())!
+            set_certificate(mut vm, keys, a2, a3)!
+        }
+        let a4 = t(mut vm, "PKIX")
+        let trusting = tls.trust_factory(mut vm, a4)!
+        tls.trust_init(mut vm, trusting, keys)!
+        let a5 = t(mut vm, "TLS")
+        let context = tls.context(mut vm, a5)!
+        let a6 = tls.trust_managers(mut vm, trusting)!
+        tls.context_init(mut vm, context, NULL, a6, NULL)!
+        let factory = tls.context_factory(mut vm, context)!
+        let a7 = t(mut vm, HOST)
+        match secure.create_to_name(mut vm, factory, a7, 993) {
+            ok(s) => {
+                assert(is_filled, "an empty store trusts nobody")
+                secure.shake(mut vm, s)!
+                let roots = vm.host.sockets[vm.host.sockets.len() - 1].roots.copy() ?? String()
+                assert(roots.starts_with("-----BEGIN CERTIFICATE-----\nMII") and roots.trim().ends_with("-----END CERTIFICATE-----"), roots)
+            },
+            err(e) => {
+                assert(not is_filled and vm.host.sockets.is_empty(), "nobody was connected to")
+                threw(mut vm, e, "javax.net.ssl.SSLException: Unexpected error: java.security.InvalidAlgorithmParameterException: the trustAnchors parameter must be non-empty")
+            },
+        }
+    }
+}
+
+fn over_another() {
+    var vm = world(true)
+    let factory = tls.default_factory(mut vm)
+    // Nothing has been said on it: this one takes its place.
+    let quiet = vm.new_object(SOCKET)
+    let a1 = t(mut vm, "db.example.com")
+    sockets.init_to_name(mut vm, quiet, a1, 5432)!
+    let a2 = t(mut vm, "db.example.com")
+    let s = secure.create_over(mut vm, factory, quiet, a2, 5432, true)!
+    assert(sockets.is_closed(vm, quiet)! and vm.host.sockets[0].closed, "the other is closed")
+    assert(vm.host.sockets[1].address == "db.example.com:5432" and vm.host.sockets[1].roots != none, "and this one connected")
+    let output = secure.get_output(mut vm, s)!
+    say(mut vm, output, "ping")!
+    let a3 = secure.get_input(mut vm, s)!
+    assert(read(mut vm, a3)! == "pong", "it works as any")
+    // Something has: written by the plugin, or come and not read yet. That can't be encrypted, and doesn't go on.
+    for place in ["db.example.com:5432", "mail.example.com:993"] {
+        let (name, port) = place.split_once(":") ?? panic("no port")
+        let busy = vm.new_object(SOCKET)
+        let a4 = vm.new_text(name.copy())
+        sockets.init_to_name(mut vm, busy, a4, i32.parse(port)!)!
+        if name.starts_with("db") {
+            let words = sockets.output_of(mut vm, busy)!
+            say(mut vm, words, "STARTTLS")!
+        }
+        vm.host.clock += 50
+        if let err(e) = secure.create_over(mut vm, factory, busy, NULL, 0, true) { threw(mut vm, e, "java.lang.IllegalStateException: Calcite can't encrypt a connection to {name}:{port} that's already in use") } else { panic("it was in use") }
+        assert(sockets.is_closed(vm, busy)!, "it doesn't stay open")
+    }
+}
+
+fn answer(status: i32, body: str, to: str) -> HttpResult {
+    let place = HttpHeader { name: "Location", value: String(to) }
+    return HttpResult.Answered(HttpAnswer { status: status, headers: if to == "" { [] } else { [place] }, body: body.to_bytes() })
+}
+
+fn requested(vm: mut Vm, address: str) -> Ref ! Thrown {
+    let url = vm.new_object(URL)
+    try net.open_url(mut vm, url, String(address))
+    return try net.open_connection(mut vm, url)
+}
+
+fn body_of(vm: mut Vm, c: Ref) -> String ! Thrown {
+    let stream = try net.get_input_stream(mut vm, c)
+    return String.from_utf8((try streams_io.drain(mut vm, stream)).map(|b| u8.wrap(b))) ?? "not text"
+}
+
+// A request through a connection whose plugin has a say in whom it trusts.
+fn requests() {
+    var vm = world(true)
+    vm.host.peers.insert("a.example:443", [])
+    vm.host.peers.insert("b.example:8443", [])
+    vm.host.web.insert("https://a.example/file", answer(302, "", "https://b.example:8443/real"))
+    vm.host.web.insert("https://b.example:8443/real", answer(200, "the file", ""))
+    // Java's own way needs no connection beside the request's.
+    let usual = requested(mut vm, "https://b.example:8443/real")!
+    let a1 = https.get_default_verifier(mut vm)
+    https.set_verifier(mut vm, usual, a1)!
+    let a2 = tls.default_factory(mut vm)
+    https.set_factory(mut vm, usual, a2)!
+    assert(body_of(mut vm, usual)! == "the file" and vm.host.sockets.is_empty(), "as if nothing was set")
+
+    // The plugin's is asked about each host on the way, before the request goes there.
+    let manager = own_manager(mut vm)
+    let factory = own_factory(mut vm, manager)!
+    https.set_default_factory(mut vm, factory)!
+    vm.hooks.check_server = takes_all
+    let led = requested(mut vm, "https://a.example/file")!
+    assert(body_of(mut vm, led)! == "the file", "through a redirect")
+    let asked = vm.host.sockets.map(|s| s.address.copy()).join(" ")
+    assert(asked == "a.example:443 b.example:8443", asked)
+    assert(vm.host.sockets.all(|s| s.closed and s.sent.is_empty()), "nothing is sent on those")
+    vm.hooks.check_server = takes_none
+    let before = vm.host.asked.len()
+    let refused = requested(mut vm, "https://a.example/file")!
+    if let err(e) = body_of(mut vm, refused) { threw(mut vm, e, "javax.net.ssl.SSLHandshakeException: java.security.cert.CertificateException: not pinned") } else { panic("it was refused") }
+    assert(vm.host.asked.len() == before, "and no request goes")
+
+    // What a request can't do is said, and not done in another way.
+    let a3 = t(mut vm, "TLS")
+    let context = tls.context(mut vm, a3)!
+    let a4 = t(mut vm, "PKIX")
+    let trusting = tls.trust_factory(mut vm, a4)!
+    let ours = new_certificate(mut vm, server_der())!
+    tls.trust_these(mut vm, trusting, [ours])!
+    let a5 = tls.trust_managers(mut vm, trusting)!
+    tls.context_init(mut vm, context, NULL, a5, NULL)!
+    let c = requested(mut vm, "https://a.example/file")!
+    let a6 = tls.context_factory(mut vm, context)!
+    https.set_factory(mut vm, c, a6)!
+    if let err(e) = body_of(mut vm, c) { threw(mut vm, e, "javax.net.ssl.SSLException: Calcite can't trust certificates of the plugin's own") } else { panic("certificates of its own") }
+    if let err(e) = https.set_factory(mut vm, c, NULL) { threw(mut vm, e, "java.lang.IllegalArgumentException: no SSLSocketFactory specified") } else { panic("no factory") }
+}
+
+fn what_is_wanted() {
+    var vm = world(true)
+    let a1 = tls.default_factory(mut vm)
+    let s = secure.create(mut vm, a1)!
+    if let err(e) = secure.shake(mut vm, s) { threw(mut vm, e, "java.net.SocketException: Socket is not connected") } else { panic("nobody to shake hands with") }
+    let protocols = array_items(vm, secure.enabled_protocols(mut vm, s)!)!
+    assert(protocols.len() == 2 and vm.text(protocols[0])! == "TLSv1.3", "what it begins with")
+    let context = tls.default_context(mut vm)
+    let its = secure.context_parameters(mut vm, context)!
+    let ciphers = array_items(vm, setup.get_ciphers(mut vm, its)!)!
+    assert(ciphers.len() == 31 and vm.text(ciphers[0])! == "TLS_AES_256_GCM_SHA384" and vm.text(ciphers[30])! == "TLS_EMPTY_RENEGOTIATION_INFO_SCSV", "Java's ciphers, by the SSLContext")
+    let only = t(mut vm, "TLSv1.2")
+    let a2 = vm.new_array_of(STRING_ARRAY, [only])
+    secure.enable_protocols(mut vm, s, a2)!
+    let p = secure.get_parameters(mut vm, s)!
+    assert(array_items(vm, setup.get_protocols(mut vm, p)!)!.len() == 1, "the parameters say so too")
+    setup.set_protocols(mut vm, p, NULL)!
+    secure.set_parameters(mut vm, s, p)!
+    assert(array_items(vm, secure.enabled_protocols(mut vm, s)!)!.len() == 1, "null says nothing")
+    if let err(e) = secure.enable_ciphers(mut vm, s, NULL) { threw(mut vm, e, "java.lang.IllegalArgumentException") } else { panic("no ciphers") }
+    if let err(e) = secure.use_client_mode(mut vm, s, false) { threw(mut vm, e, "java.lang.UnsupportedOperationException") } else { panic("the server's side") }
+}

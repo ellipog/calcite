@@ -246,11 +246,22 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 | `default: Access.Op, level: n` | `op_level_1` 到 `op_level_4` | 等级 `n` 及以上的管理员。未给出 `level` 时为 1。 |
 | `default: Access.Nobody` | `nobody` | 任何人都没有，直到权限提供者授予。 |
 
-声明了权限提供者的插件可以为任何玩家授予或拒绝任何节点。提供者无意见时，使用默认值。见[提供者](providers.md)。没有任何插件注册的节点只有等级 4 的管理员拥有。
+声明了权限提供者的插件可以为任何玩家授予或拒绝任何节点。设为 `require-trusted-plugins=true` 时，权限提供者对 Minecraft 命令的授予只有在插件同时拥有 `session_op` 时才有效，拒绝则始终有效。提供者无意见时，使用默认值。见[提供者](providers.md)。没有任何插件注册的节点只有等级 4 的管理员拥有。
 
 带有 `requires` 的命令不会出现在发送给缺少该节点的玩家的命令树中，这些玩家也无法运行它。当玩家可用的内容发生变化时（注册了节点、插件加载或卸载、权限提供者通过 `permission_invalidate` 通知，或玩家的管理员等级变化），服务器会向其发送新的命令树。控制台和 RCON 可以运行所有全局命令，不论其节点，但不能运行任何区域命令。
 
 答复会在每个区域中缓存到本游戏刻结束，因此对同一玩家再次检查同一节点的开销很小。
+
+### Minecraft 的命令 {#minecrafts-commands}
+
+拥有 `player_admin` 的插件还可以用 `player_set_permissions` 把 Minecraft 自己的命令给予玩家，或收回所有人都有的命令。这些节点采用 Paper 的名称：`minecraft.command.` 加上命令名，例如 `minecraft.command.time`。其中也包括 `minecraft.command.op`：得到它的人可以运行 `/op`，从而让自己成为管理员。请只把 `player_admin` 授予你信得过的插件。默认情况下，与 Paper 一样，`player_admin` 足以给予任何命令。设为 `require-trusted-plugins=true` 时，设为 true 的 Minecraft 命令节点或 `minecraft.commandblock` 只有来自同时拥有 `session_op` 的插件时才有效。收回命令时仍只需要 `player_admin`，日志会说明一次哪个插件需要授权。
+
+- 需要管理员等级的命令，有该等级或有该节点的玩家都能使用。收回节点不会让管理员失去任何东西。
+- `/me`、`/msg`、`/teammsg`、`/random`、`/trigger`、`/help` 和 `/list` 不需要等级。一旦有插件说明了它们的节点，就只看节点，对管理员也是如此。`/tell` 和 `/w` 使用 `minecraft.command.msg`，`/help` 使用 `bukkit.command.help`。
+- 在 `execute run` 之后，命令需要它自己的节点。`@a` 等目标选择器需要 `minecraft.command.selector`。
+- 还有几个节点对没有等级的玩家也有效：`minecraft.commandblock` 用于在创造模式下修改和破坏命令方块，`minecraft.debugstick` 用于在该模式下使用调试棒，`minecraft.debugstick.always` 用于在任何模式下使用调试棒，`minecraft.nbt.place` 用于放置带数据的刷怪笼。`minecraft.nbt.copy` 用于选取方块及其数据，在被取走之前所有人都可以。`minecraft.admin.command_feedback` 单独决定谁会收到他人执行命令的通知。
+
+没有任何插件说明过的玩家，拥有其管理员等级所给的命令。插件所说的内容从玩家输入的下一条命令起生效。客户端不会因此重新收到命令列表，[操作](entities.md#acts) `commands` 可以重新发送。
 
 ## 调用 {#calls}
 
@@ -272,7 +283,9 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 | `permission_register_namespace(prefix, granted_to)` | 为 `prefix` 下的每个节点设置默认值，包括之后才首次使用的节点，例如 `homes.warp` 下的 `homes.warp.spawn`。不包括前缀本身。在插件卸载之前一直有效。仅限全局实例的加载阶段。 | 前缀不是插件的 ID 且不在其下、超过 126 字节，或默认值大于 5 时返回 `bad_argument`。加载之后调用返回 `wrong_phase`。 |
 | `permission_check(player, node)` | 玩家是否拥有该节点：1 表示是，0 表示否。如果有插件声明了权限提供者，则询问该提供者，否则按默认值和玩家的管理员等级判断。区域、全局实例和 net。 | 句柄不是玩家的句柄时返回 `bad_handle`。服务器不认识该玩家时返回 `stale_handle`。在权限提供者自己的检查中调用时返回 `denied`。 |
 | `player_set_permissions(player, nodes)` | 给予或收回玩家的节点，不论其他设置怎么说。`nodes` 是 NBT compound，每个节点一个 byte，值为 1 或 0。它会替换该插件此前对该玩家的全部设置，因此传空 compound 即可撤回。多个插件不一致时，以最后一次调用为准。有效期到玩家离开或插件重载为止。区域或全局实例。需要 `player_admin`。 | 节点无效时返回 `bad_argument`。超过 4096 个节点返回 `budget_exceeded`。玩家已离开时返回 `stale_handle`。 |
+| `permission_answers(on)` | 让服务器就插件未用 `player_set_permissions` 说明的节点询问该插件，或停止询问。此后，其他插件在 global 或 server 作用域中的 `permission_check` 会等待答复。插件在目标为 0 的 `provider` 类调用中作答，方式与权限提供者相同。区域中的检查从不等待。答复会一直保留，直到插件再次说明该玩家的权限。多个插件都调用时，询问最后调用的那个。区域或全局实例。需要 `player_admin`。 | |
+| `permission_nodes(seen)` | 插件注册的节点及其命令所需的节点，各带其 `PermissionDefault`，以及一个 `version`。下次把它作为 `seen` 传入，若没有变化就不再返回节点。区域、全局实例和 net。 | |
 
-同时适用多个时，`player_set_permissions` 对该玩家的设置优先，其次是权限提供者的答复，再次是节点自己的注册，最后是最长的前缀。
+同时适用多个时，`player_set_permissions` 对该玩家的设置优先，其次是调用了 `permission_answers` 的插件的答复，再次是权限提供者的答复，然后是节点自己的注册，最后是最长的前缀。
 
 参考文档（英文）：[command](../../../../../docs/plugins/api/command.md)、[permission](../../../../../docs/plugins/api/permission.md)。

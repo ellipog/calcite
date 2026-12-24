@@ -1,16 +1,18 @@
 module jrt.host
 
-import calcite.{ASYNC_WAIT_END_NOTHING, ASYNC_WAIT_END_RESULT, ASYNC_WAIT_END_TIME_UP, AbiError, AsyncOp, BlockPos, CAP_DATA_FOLDER, Connection, Entity, EntitySnapshot, ExperienceStatus, LOG_LEVEL_DEBUG, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_1, Player, REGISTRY_BIOME, RegistryEntry, SOCKET_KIND_TCP, STATUS_BAD_HANDLE, STATUS_MISSING_CAPABILITY, STATUS_NOT_FOUND, STATUS_DENIED, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, STATUS_WRONG_SCOPE, ServerCtx, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, VIRTUAL_KIND_WORLD_BORDER, Vec3, World, Abilities as ServerAbilities, Uuid as ServerUuid}
+import calcite.{ASYNC_WAIT_END_NOTHING, ASYNC_WAIT_END_RESULT, ASYNC_WAIT_END_TIME_UP, AbiError, AsyncOp, BlockPos, CAP_DATA_FOLDER, Connection, Entity, EntitySnapshot, ExperienceStatus, LOG_LEVEL_DEBUG, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_1, Player, REGISTRY_BIOME, RegistryEntry, SOCKET_KIND_TCP, SOCKET_KIND_TLS, STATUS_BAD_HANDLE, STATUS_MISSING_CAPABILITY, STATUS_NOT_FOUND, STATUS_DENIED, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, STATUS_WRONG_SCOPE, ServerCtx, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, VIRTUAL_KIND_WORLD_BORDER, Vec3, World, Abilities as ServerAbilities, Uuid as ServerUuid}
 import calcite.abi
 import calcite.kit.{IoResult, Request, arg_spec, command_spec, from_bytes, to_bytes}
 import jrt.access_lists.{OPERATORS, changed, whose}
 import jrt.bag_host.{BagHost}
 import jrt.block_host.{BlockHost}
-import jrt.outside.{Abilities, Border, CommandRun, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Held, Look, Place, PortCaller, PortState, RunsAs, Shown, SocketNews, SqlAsk, TitleTimes, Uuid, WorldDone, WorldInfo}
+import jrt.outside.{Abilities, Border, CommandRun, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Held, Look, Place, PortCaller, PortState, RunsAs, SocketNews, SqlAsk, TitleTimes, Uuid, WorldDone, WorldInfo}
 import jrt.packet_host.{PacketHost}
+import jrt.awaited_blocks.{Shown}
 import jrt.bodies.{Made, Unborn, Waiting, tag_uuid}
 import jrt.waits.{HttpAnswer, HttpAsk, HttpFailure, HttpHeader, HttpResult}
 import jrt.wire.{component_bytes}
+import std.bytes.{put_u32_le}
 import std.nbt.{Tag}
 
 // Everything outside the machine, on Calcite's plugin SDK. It has the same functions as the stand-in
@@ -39,6 +41,9 @@ struct OpenPort {
     state: PortState
     callers: List<PortCaller> = []
 }
+
+// How many chunks the server is asked for at once.
+const CHUNKS_AT_ONCE: usize = 1024
 
 /// Every server has this one. A plugin that makes sure of it gets on, and one that writes there is refused.
 const LOGS_FOLDER: str = "logs"
@@ -99,9 +104,6 @@ pub struct Host {
     /// Whether the plugin is loading, when the server takes commands and permissions but has no
     /// worlds or players to ask about.
     loading: bool = false
-    /// Whether the command that's running came from the console or RCON, which gets what's sent to
-    /// the console.
-    answers_console: bool = false
     /// A player who's leaving, whom the plugin still finds online.
     leaving: Uuid? = none
     /// A player who's logging in, whom the server only knows in this call, by this handle.
@@ -113,8 +115,7 @@ pub struct Host {
     /// Whether the call is about an event with a handler of the library's.
     pub in_event: bool = false
     places: Map<(i64, i64), Place> = Map()
-    /// The blocks the plugin sees another way while an event goes on.
-    shown: List<Shown> = []
+
     /// How often it has done something, so no two random numbers of one tick are the same.
     made: usize = 0
     clock: i64 = 0
@@ -124,6 +125,9 @@ pub struct Host {
     /// Who has the plugin's own permissions, and which of them the server knows.
     nodes: Map<String, u32> = Map()
     server_nodes: Set<String> = Set()
+    /// The permissions of other plugins, as the server had them last.
+    others_nodes: List<String> = []
+    others_version: u64 = 0
     going: List<Going> = []
     /// The virtual objects the library made, by its names for them, and how many calls there have been.
     huds: Map<String, u64> = Map()
@@ -169,6 +173,8 @@ pub struct Host {
     pub turning: (Uuid, List<Uuid>)? = none
     /// The one its listeners hear of now, before it's in its world.
     pub coming: Uuid? = none
+    /// The last item of nothing that the plugin dropped, which is among the `unborn`.
+    pub nothing: Uuid? = none
 }
 
 impl Host {
@@ -187,10 +193,9 @@ impl Host {
         self.lists.clear()
         self.set_to.clear()
         self.loading = loading
-        self.answers_console = false
         self.leaving = none
         self.arriving = none
-        self.shown.clear()
+        self.bags.shown.clear()
         self.waiting = Waiting()
         self.left_health.clear()
         self.turning = none
@@ -268,10 +273,6 @@ impl Host {
         self.bags.begin(self.token, self.worlds.map(|w| (w.0, w.1.id.copy())))
     }
 
-    pub fn answer_console(mut self) {
-        self.answers_console = true
-    }
-
     pub fn see_off(mut self, who: Uuid) {
         self.leaving = some(who)
         _ = self.titles.remove((who.most, who.least))
@@ -287,15 +288,16 @@ impl Host {
         return if let (id, _) = self.arriving { id == who } else { false }
     }
 
-    /// Shows the plugin a block in the state it's about to have, till `take_shown`.
-    pub fn show_block(mut self, world: String, at: (i32, i32, i32), state: i32) {
-        self.shown.push(Shown { world: world.copy(), at: at, state: state, text: self.state_name(u32.wrap(state)) })
+    /// Shows the plugin a block in the state it's about to have, with what its block entity will have,
+    /// till `take_shown`.
+    pub fn show_block(mut self, world: String, at: (i32, i32, i32), state: i32, data: Tag?) {
+        self.bags.shown.push(Shown { world: world.copy(), at: at, state: state, text: self.state_name(u32.wrap(state)), data: data.copy() })
     }
 
     /// The blocks that were shown, as the plugin left them, and shows them no more.
     pub fn take_shown(mut self) -> List<Shown> {
-        let all = self.shown.copy()
-        self.shown.clear()
+        let all = self.bags.shown.copy()
+        self.bags.shown.clear()
         return all
     }
 
@@ -330,7 +332,7 @@ impl Host {
         }
         let news = match self.ctx().async_result(AsyncOp { raw: op }) {
             ok(bytes) => match IoResult.read(bytes) {
-                ok(r) => if not r.ok { SocketNews.Ended(r.error) } else if r.data.is_empty() { SocketNews.Opened(r.address) } else { SocketNews.Came(r.data) },
+                ok(r) => if not r.ok { SocketNews.Ended(r.error) } else if not r.certificates.is_empty() { SocketNews.Secured(r.tls_version, r.tls_cipher, r.certificates.copy()) } else if r.data.is_empty() { SocketNews.Opened(r.address) } else { SocketNews.Came(r.data) },
                 err(why) => SocketNews.Ended(why),
             },
             err(e) => SocketNews.Ended(String(e.name())),
@@ -949,6 +951,11 @@ impl Host {
         }
     }
 
+    /// How much longer this call between two ticks may go on, in microseconds.
+    pub fn time_left(self) -> i64 {
+        return if let ok(us) = self.ctx().between_left() { i64(us) } else { 0 }
+    }
+
     pub fn wait_outside(mut self, millis: i64) -> (i64, Held) {
         let ok(w) = self.ctx().async_wait(u32.wrap(millis)) else return (0, Held.Limit)
         // `server_now_millis` stands still in a tick.
@@ -968,8 +975,18 @@ impl Host {
         })
     }
 
+    /// Under TLS, which the server makes and whose certificate it always checks. `roots` are trusted in place of the
+    /// system's list, in PEM, if there are any.
+    pub fn socket_open_secured(mut self, address: String, roots: String) -> i64 {
+        return self.open_socket(SOCKET_KIND_TLS, if roots.is_empty() { address.copy() } else { "{address}\n{roots}" })
+    }
+
     pub fn socket_open(mut self, address: String) -> i64 {
-        match self.ctx().async_socket(SOCKET_KIND_TCP, address, SOCKET_CALLBACK) {
+        return self.open_socket(SOCKET_KIND_TCP, address)
+    }
+
+    fn open_socket(mut self, kind: u32, address: String) -> i64 {
+        match self.ctx().async_socket(kind, address, SOCKET_CALLBACK) {
             ok(op) => {
                 self.sockets.insert(i64.wrap(op.raw), [])
                 return i64.wrap(op.raw)
@@ -1308,6 +1325,37 @@ impl Host {
         }
     }
 
+    /// Who has one of the server's own that no plugin made. The server hears of it as it's asked.
+    pub fn assume_permission(mut self, node: String, to: Granted) {
+        if not self.nodes.contains(node.copy()) {
+            self.nodes.insert(node.copy(), if to == Granted.Nobody { PERMISSION_DEFAULT_NOBODY } else { PERMISSION_DEFAULT_EVERYONE })
+        }
+    }
+
+    /// Has the server ask about permissions it wasn't told of, from now on, and forget what was answered.
+    pub fn answer_permissions(mut self) {
+        let code = abi.permission_answers(self.token, true)
+        _ = self.did("answering for players' permissions", code)
+    }
+
+    /// The permissions of other plugins, and those their commands need.
+    pub fn other_permissions(mut self) -> List<String> {
+        let ok(bytes) = self.ctx().permission_nodes(self.others_version) else return self.others_nodes.copy()
+        let ok(Compound(all)) = from_bytes(bytes) else return self.others_nodes.copy()
+        if let Compound(nodes) = all.find("nodes") {
+            self.others_nodes = []
+            for (node, _) in nodes {
+                if not self.nodes.contains(node.copy()) {
+                    self.others_nodes.push(node.copy())
+                }
+            }
+        }
+        if let Long(version) = all.find("version") {
+            self.others_version = u64.wrap(version)
+        }
+        return self.others_nodes.copy()
+    }
+
     /// Tells the server what it's owed of players who have come since. Once a tick.
     pub fn tell_owed(mut self) {
         for (who, nodes) in self.owed.copy() {
@@ -1367,23 +1415,14 @@ impl Host {
         _ = self.did("a message", code)
     }
 
-    /// Tells whoever gave the command that's running. A command block hears nothing after its command.
+    /// Tells whoever gave the command that's running. A command block and RCON hear nothing after their command.
     pub fn reply(self, json: String) {
         _ = abi.command_reply(self.token, component_bytes(json), false)
     }
 
     pub fn send_console(mut self, json: String) {
-        let text = component_bytes(json)
-        if self.answers_console {
-            let code = abi.command_reply(self.token, text, false)
-            _ = self.did("an answer", code)
-            return
-        }
-        let code = match self.ctx().text_plain(text) {
-            ok(shown) => abi.log(self.token, LOG_LEVEL_INFO, shown),
-            err(e) => e.code,
-        }
-        _ = self.did("a line in the log", code)
+        let code = abi.console_send(self.token, component_bytes(json))
+        _ = self.did("a line on the console", code)
     }
 
     pub fn action_bar(mut self, who: Uuid, json: String) {
@@ -1547,9 +1586,24 @@ impl Host {
         }
     }
 
+    pub fn load_chunks(mut self, id: String, all: List<(i32, i32)>) {
+        let w = self.world(id) else return
+        var at = 0usize
+        while at < all.len() {
+            var some_of: List<u8> = []
+            let end = (at + CHUNKS_AT_ONCE).min(all.len())
+            for (x, z) in all[at..end] {
+                put_u32_le(mut some_of, u32.wrap(x))
+                put_u32_le(mut some_of, u32.wrap(z))
+            }
+            if let err(e) = self.ctx().chunks_load(w, some_of) { _ = self.did("loading chunks", e.code) }
+            at = end
+        }
+    }
+
     pub fn block(self, id: String, x: i32, y: i32, z: i32) -> String? {
         let at = self.worlds.position(|w| w.1.id == id) else return none
-        if let s = self.shown.find(|s| s.at == (x, y, z) and s.world == id) {
+        if let s = self.bags.shown.find(|s| s.at == (x, y, z) and s.world == id) {
             return some(s.text.copy())
         }
         let info = self.worlds[at].1.copy()
@@ -1563,7 +1617,7 @@ impl Host {
 
     pub fn state_at(mut self, id: String, x: i32, y: i32, z: i32) -> i32? {
         let at = self.worlds.position(|w| w.1.id == id) else return none
-        if let s = self.shown.find(|s| s.at == (x, y, z) and s.world == id) {
+        if let s = self.bags.shown.find(|s| s.at == (x, y, z) and s.world == id) {
             return some(s.state)
         }
         let info = self.worlds[at].1.copy()
@@ -1593,12 +1647,13 @@ impl Host {
     pub fn lay(mut self, id: String, x: i32, y: i32, z: i32, state: i32, flags: i32) -> bool {
         let w = self.world(id) else return false
         // The server has it once the event is over.
-        if let i = self.shown.position(|s| s.at == (x, y, z) and s.world == id) {
-            self.shown[i].state = state
-            self.shown[i].text = self.state_name(u32.wrap(state))
-            self.shown[i].is_changed = true
+        if let i = self.bags.shown.position(|s| s.at == (x, y, z) and s.world == id) {
+            let text = self.state_name(u32.wrap(state))
+            self.bags.shown[i].turn(state, text)
             return true
         }
+        // The block that was there drops what it held, as on Paper.
+        self.bags.block_changed()
         let code = abi.block_set(self.token, w.raw, BlockPos { x: x, y: y, z: z }.encode(), u32.wrap(state), u32.wrap(flags))
         return self.did("a block", code)
     }
@@ -1606,7 +1661,7 @@ impl Host {
     pub fn update_block(mut self, id: String, x: i32, y: i32, z: i32, flags: i32) -> bool {
         let w = self.world(id) else return false
         // The server does the same for a block it puts there once the event is over.
-        if self.shown.any(|s| s.at == (x, y, z) and s.world == id) {
+        if self.bags.shown.any(|s| s.at == (x, y, z) and s.world == id) {
             return true
         }
         let code = abi.block_update(self.token, w.raw, BlockPos { x: x, y: y, z: z }.encode(), u32.wrap(flags))
@@ -1639,6 +1694,12 @@ impl Host {
     pub fn act(mut self, id: String, x: i32, y: i32, z: i32, act: Tag) -> bool {
         let w = self.world(id) else return false
         let Compound(given) = act else return false
+        if let i = self.bags.shown.position(|s| s.at == (x, y, z) and s.world == id) {
+            if let data = given.find("data") {
+                self.bags.shown[i].give(data)
+                return true
+            }
+        }
         var said = given.copy()
         if let String(name) = given.find("biome") {
             // Whose number the server takes. A look in the same call finds it.
@@ -1649,6 +1710,7 @@ impl Host {
         if let Byte(open) = given.find("open") {
             self.blocks.hold_lid(id, (x, y, z), open != 0)
         }
+        self.bags.block_changed()
         let code = abi.block_act(self.token, w.raw, BlockPos { x: x, y: y, z: z }.encode(), to_bytes(Tag.Compound(said)))
         // A block without data of its own has none to give it.
         return if code == STATUS_NOT_FOUND { false } else { self.did("a change to a block", code) }
@@ -1663,6 +1725,9 @@ impl Host {
 
     pub fn tile(self, id: String, x: i32, y: i32, z: i32) -> Tag? {
         let w = self.world(id) else return none
+        if let s = self.bags.shown.find(|s| s.at == (x, y, z) and s.world == id) {
+            return s.data.copy()
+        }
         let ok(bytes) = self.ctx().block_entity_nbt_read(w, BlockPos { x: x, y: y, z: z }) else return none
         return if let ok(data) = from_bytes(bytes) { some(data) } else { none }
     }

@@ -1,0 +1,213 @@
+/// Hoppers a converted plugin holds back, smithing with its own recipes, and items it reads from texts,
+/// on a live server (CAL-2835). What's wanted here is what Paper 26.4.1 did with the same towers, menus
+/// and texts. The plugin is lines of a little Java, which `test.support.java_lines` makes a jar of.
+module test.plugin_java_hoppers
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+field World world
+field ItemFactory items
+field RecipeChoice flint
+field RecipeChoice feather
+field RecipeChoice stick
+field Inventory smithy
+field ItemMeta made
+field ArmorMeta worn
+enable
+  world = getServer().getWorlds().get(0) as World
+  items = getServer().getItemFactory()
+on PrepareHopperTransferEvent
+  log "asks", e.getInitiator().getLocation().getBlockX(), e.getSource().getType(), e.getDestination().getType(), e.isSlotAllowed(0)
+  if e.getInitiator().getLocation().getX() > 13.5
+    e.setSlotAllowed(0, false)
+    e.setSlotAllowed(1, false)
+  else
+    if e.getInitiator().getLocation().getX() > 11.5
+      if e.getSource().getType().equals(InventoryType.CHEST)
+        e.setSlotAllowed(0, false)
+      end
+    end
+  end
+on InventoryMoveItemEvent
+  log "moves", e.getInitiator().getLocation().getBlockX(), e.getItem().getType(), e.getItem().getAmount(), e.getSource().getType(), e.getDestination().getType()
+command smith
+  flint = new MaterialChoice(Material.FLINT)
+  feather = new MaterialChoice(Material.FEATHER)
+  stick = new MaterialChoice(Material.STICK)
+  ItemStack bread = items.createItemStack("bread[custom_name='Made',max_stack_size=16]")
+  log getServer().addRecipe(new SmithingTransformRecipe(new NamespacedKey("a", "copying"), bread, flint, stick, stick, true))
+  log getServer().addRecipe(new SmithingTransformRecipe(new NamespacedKey("a", "bare"), bread, feather, stick, stick, false))
+  log getServer().addRecipe(new SmithingTrimRecipe(new NamespacedKey("a", "copying_trim"), flint, new MaterialChoice(Material.IRON_HELMET), new MaterialChoice(Material.GOLD_INGOT), TrimPattern.BOLT, true))
+  log getServer().addRecipe(new SmithingTrimRecipe(new NamespacedKey("a", "bare_trim"), feather, new MaterialChoice(Material.IRON_HELMET), new MaterialChoice(Material.GOLD_INGOT), TrimPattern.BOLT, false))
+  smithy = (sender as Player).openSmithingTable(null, true).getTopInventory()
+  smithy.setItem(0, new ItemStack(Material.FLINT))
+  smithy.setItem(1, items.createItemStack("stick[custom_data={old:1b},lore=['old'],max_stack_size=7]"))
+  smithy.setItem(2, new ItemStack(Material.STICK))
+  made = smithy.getItem(3).getItemMeta()
+  log smithy.getSize(), smithy.getItem(3).getType(), made.getDisplayName(), made.getLore(), made.getMaxStackSize(), made.getPersistentDataContainer().isEmpty()
+  smithy.setItem(0, new ItemStack(Material.FEATHER))
+  made = smithy.getItem(3).getItemMeta()
+  log smithy.getItem(3).getType(), made.getDisplayName(), made.getLore(), made.getMaxStackSize()
+  smithy.setItem(1, items.createItemStack("iron_helmet[damage=3,enchantments={'minecraft:mending':1}]"))
+  smithy.setItem(2, new ItemStack(Material.GOLD_INGOT))
+  worn = smithy.getItem(3).getItemMeta() as ArmorMeta
+  log "bare", worn.getTrim().getPattern().equals(TrimPattern.BOLT), worn.getTrim().getMaterial().equals(TrimMaterial.GOLD), worn.hasEnchants(), (worn as Damageable).getDamage()
+  smithy.setItem(0, new ItemStack(Material.FLINT))
+  worn = smithy.getItem(3).getItemMeta() as ArmorMeta
+  log "copying", worn.getTrim().getPattern().equals(TrimPattern.BOLT), worn.getTrim().getMaterial().equals(TrimMaterial.GOLD), worn.hasEnchants(), (worn as Damageable).getDamage()
+  smithy.setItem(1, items.createItemStack("iron_helmet[trim={material:'minecraft:gold',pattern:'minecraft:bolt'}]"))
+  log smithy.getItem(3)
+  smithy.clear()
+command read
+  log items.createItemStack("stone")
+  log items.createItemStack("minecraft:stone[]")
+  log items.createItemStack("stone[max_stack_size=5]")
+  log items.createItemStack("air").getAmount()
+  for String text : args
+    log items.createItemStack(text)
+  end
+  log items.createItemStack("")
+  log items.createItemStack(" stone")
+  log items.createItemStack("stone ")
+  log items.createItemStack("stone 3")
+  log items.createItemStack("stone abc")
+  log items.createItemStack(null)
+"#
+
+/// What the plugin logged since the last look.
+fn said(s: mut Server, what: str) -> List<String> {
+    s.listen()
+    assert(s.faults.is_empty(), "{what}: faults: {s.faults}")
+    let got = s.log.map(|l| l.trim_prefix("[hoppers] ").copy())
+    s.log.clear()
+    return got
+}
+
+fn is_said(s: mut Server, what: str, want: List<str>) {
+    let got = said(mut s, what)
+    s.want(got == want.map(|w| String(w)), "{what}: {got}, not {want}")
+}
+
+/// The first `most` lines about the tower `x`, each after the ticks since the first of them all.
+fn tower(all: List<(i32, String)>, x: i32, most: usize) -> List<String> {
+    var out: List<String> = []
+    for (tick, line) in all {
+        if (line.starts_with("asks {x} ") or line.starts_with("moves {x} ")) and out.len() < most {
+            out.push("{tick - all[0].0} {line}")
+        }
+    }
+    return out
+}
+
+fn goes(s: mut Server, all: List<(i32, String)>, x: i32, want: List<str>) {
+    let got = tower(all, x, want.len())
+    s.want(got == want.map(|w| String(w)), "tower {x}: {got.join("\n")}\nnot\n{want.map(|w| String(w)).join("\n")}")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Hoppers.jar")
+    write(jar, plugin_jar("Hoppers", PLUGIN))!
+    let told = convert(calx, [jar], join(plugins, "hoppers.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+
+    var s = Server.start(dir.copy())
+    let ann = s.join("Ann")
+    for line in ["gamerule spawn_mobs false", "gamemode creative Ann", "fill -3 99 -8 30 99 8 stone", "fill -3 100 -8 30 106 8 air", "tp Ann 0.5 100 0.5 -90 0"] {
+        s.rig.console(line)
+    }
+    s.rig.tick_n(2)
+    s.rig.accept_pending(ann)
+    s.rig.tick_n(2)
+    _ = said(mut s, "before")
+
+    // A chest above each hopper has dirt first and stone after it. The first hopper may take all of
+    // it, the second nothing of the first place, and the third nothing at all.
+    let chest = "chest\{Items:[\{Slot:0b,id:\"minecraft:dirt\",count:2\},\{Slot:1b,id:\"minecraft:stone\",count:2\}]\}"
+    for x in [11, 12, 14] {
+        s.rig.console("setblock {x} 100 0 chest")
+        s.rig.console("setblock {x} 102 0 {chest}")
+        s.rig.console("setblock {x} 101 0 hopper")
+    }
+    var all: List<(i32, String)> = []
+    for tick in 0..30 {
+        s.rig.tick_n(1)
+        for line in said(mut s, "the towers") {
+            all.push((tick, line.copy()))
+        }
+    }
+    s.want(not all.is_empty(), "no hopper asked")
+    if not all.is_empty() {
+        // One question for each try, however many items it may move: down before up in one tick, and
+        // eight ticks after something moved.
+        goes(mut s, all, 11, [
+            "0 asks 11 CHEST HOPPER true", "0 moves 11 DIRT 1 CHEST HOPPER",
+            "8 asks 11 HOPPER CHEST true", "8 moves 11 DIRT 1 HOPPER CHEST", "8 asks 11 CHEST HOPPER true", "8 moves 11 DIRT 1 CHEST HOPPER",
+            "16 asks 11 HOPPER CHEST true", "16 moves 11 DIRT 1 HOPPER CHEST", "16 asks 11 CHEST HOPPER true", "16 moves 11 STONE 1 CHEST HOPPER",
+            "24 asks 11 HOPPER CHEST true", "24 moves 11 STONE 1 HOPPER CHEST",
+        ])
+        goes(mut s, all, 12, [
+            "0 asks 12 CHEST HOPPER true", "0 moves 12 STONE 1 CHEST HOPPER",
+            "8 asks 12 HOPPER CHEST true", "8 moves 12 STONE 1 HOPPER CHEST", "8 asks 12 CHEST HOPPER true", "8 moves 12 STONE 1 CHEST HOPPER",
+            "16 asks 12 HOPPER CHEST true", "16 moves 12 STONE 1 HOPPER CHEST", "16 asks 12 CHEST HOPPER true",
+            "24 asks 12 CHEST HOPPER true",
+        ])
+        // It asks again at once while it may take nothing.
+        goes(mut s, all, 14, [
+            "0 asks 14 CHEST HOPPER true", "1 asks 14 CHEST HOPPER true", "2 asks 14 CHEST HOPPER true",
+            "3 asks 14 CHEST HOPPER true", "4 asks 14 CHEST HOPPER true", "5 asks 14 CHEST HOPPER true",
+        ])
+    }
+    s.rig.console("fill 11 100 0 14 102 0 air")
+    s.rig.console("kill @e[type=item]")
+    s.rig.tick_n(3)
+    _ = said(mut s, "the end of the towers")
+
+    // A recipe copies what the item had, or doesn't, and a trim that's there already makes nothing.
+    _ = s.run(ann, "smith")
+    is_said(mut s, "smith", [
+        "true", "true", "true", "true",
+        "4 BREAD Made [old] 16 false",
+        "BREAD Made null 16",
+        "bare true true false 0",
+        "copying true true true 3",
+        "null",
+    ])
+
+    let wrong = "threw java.lang.IllegalArgumentException: Could not parse ItemStack:"
+    let after = "threw java.lang.IllegalArgumentException: Trailing input found when parsing ItemStack:"
+    _ = s.run(ann, "read nothing stone[ stone[damage=x] stone[max_stack_size=500] stone[nothing=1] stone[damage] stone[damage=1,damage=2] STONE stone[max_damage=5,max_stack_size=5] stone[]x stone\{a:1\}")
+    let got = said(mut s, "read")
+    let want: List<String> = [
+        String("ItemStack\{STONE x 1\}"),
+        String("ItemStack\{STONE x 1\}"),
+        String("ItemStack\{STONE x 1, UNSPECIFIC_META:\{meta-type=UNSPECIFIC, max-stack-size=5\}\}"),
+        String("0"),
+        "{wrong} nothing", "{wrong} stone[", "{wrong} stone[damage=x]", "{wrong} stone[max_stack_size=500]", "{wrong} stone[nothing=1]",
+        "{wrong} stone[damage]", "{wrong} stone[damage=1,damage=2]", "{wrong} STONE", "{wrong} stone[max_damage=5,max_stack_size=5]",
+        "{after} x", "{after} \{a:1\}",
+        "{wrong} ", "{wrong}  stone", "{after}  ", "{after}  3", "{after}  abc",
+        String("threw java.lang.NullPointerException: Cannot invoke \"String.length()\" because \"this.string\" is null"),
+    ]
+    s.want(got.len() == want.len(), "read {got.len()} of {want.len()}")
+    for i in 0..want.len().min(got.len()) {
+        s.want(got[i] == want[i], "read {i}: {got[i]}, not {want[i]}")
+    }
+
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}
