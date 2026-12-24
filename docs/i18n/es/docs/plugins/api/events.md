@@ -3103,6 +3103,43 @@ El menú que un jugador tiene abierto está a punto de cerrarse, con todo aún e
 | `info` | `nbt` | no | Lo que `menu_info` dice del menú. |
 | `reason` | `str` | no | Por qué se cierra, como en `container_close`. |
 
+## entity_act
+
+@@ to be translated
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 201 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | no | @@ to be translated |
+| `act` | `str` | no | @@ to be translated |
+| `other` | [`handle:entity`](README.md#handles) | no | @@ to be translated Opcional. |
+| `at` | `vec3` | no | @@ to be translated Opcional. |
+| `word` | `str` | sí | @@ to be translated |
+| `amount` | `f64` | sí | @@ to be translated |
+| `was` | `f64` | no | @@ to be translated Opcional. |
+| `data` | `nbt` | sí | @@ to be translated Opcional. |
+
+## entity_go
+
+@@ to be translated
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 202 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | no | @@ to be translated |
+| `act` | `str` | no | @@ to be translated |
+| `other` | [`handle:entity`](README.md#handles) | no | @@ to be translated Opcional. |
+| `at` | `vec3` | no | @@ to be translated Opcional. |
+| `amount` | `f64` | sí | @@ to be translated |
+
 ## player_join_place
 
 Dónde entra en el juego un jugador que se está conectando, antes de que se carguen los chunks de ese lugar. Todavía no está en línea, pero su identificador ya da su nombre y su UUID. No se dispara para un jugador que se conservó en un reinicio en caliente.

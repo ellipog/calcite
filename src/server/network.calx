@@ -453,7 +453,7 @@ import world.crafting.{Input as CraftInput, RecipeCache, made_by, result as craf
 import world.brain_dump.{Names, brain_dump, held_ids}
 import world.goal_names.{debug_goals, edit_name}
 import world.goals.{Bred, GoalSelector, GoalTable, Grazed, PluginGoal, sees as line_of_sight}
-import world.mob.{GOAL_PHASE_START, GoalAnswer, GoalCalls}
+import world.mob.{GOAL_PHASE_START, GoalAnswer, GoalCalls, MobAct}
 import world.mob.{TARGET_ATTACKED_IT, TARGET_ATTACKED_KIN, TARGET_ATTACKED_OWNER, TARGET_COLLIDED, TARGET_OF_OWNER, TARGET_OF_VILLAGE, TARGET_REINFORCED, TargetAsk}
 import world.enchanting_table.{bookshelves, enchantable, enchanted_with, table_offers, table_picks}
 import world.anvil.{Anvil, anvil_result, remove_component_named, repairs, valid_name}
@@ -478,7 +478,7 @@ import plugin.abi_v1.{EVENT_ENTITY_SHEAR, EVENT_ENTITY_SHOOT, EVENT_ENTITY_SPAWN
 import plugin.abi_v1.{EVENT_ENTITY_BREED, EVENT_HANGING_BREAK, EVENT_ITEM_DESPAWN, EVENT_PLAYER_TOTEM, EVENT_POTION_SPLASH, EVENT_SLIME_SPLIT, EVENT_STAND_SWAP, EVENT_VEHICLE_DAMAGE}
 import plugin.abi_v1.{EVENT_PLAYER_BED, EVENT_PLAYER_FISH, EVENT_PLAYER_FOOD, EVENT_PLAYER_HIDE, EVENT_PLAYER_TOGGLE}
 import plugin.abi_v1.{EVENT_ARROW_PICKUP, EVENT_CLOUD_APPLY, EVENT_ENTITY_ADD, EVENT_ENTITY_AIR, EVENT_ENTITY_MOVED, EVENT_ENTITY_REMOVE, EVENT_ITEM_MERGE, EVENT_MERCHANT_OFFER, EVENT_ORB_PICKUP}
-import plugin.abi_v1.{EVENT_PLAYER_EXHAUSTION, EVENT_PORTAL_TOUCH, EVENT_VEHICLE_MOVE, EVENT_XP_BOTTLE}
+import plugin.abi_v1.{EVENT_ENTITY_ACT, EVENT_ENTITY_GO, EVENT_PLAYER_EXHAUSTION, EVENT_PORTAL_TOUCH, EVENT_VEHICLE_MOVE, EVENT_XP_BOTTLE}
 import plugin.abi_v1.{SPAWN_REASON_BREEDING, SPAWN_REASON_COMMAND, SPAWN_REASON_CONVERSION, SPAWN_REASON_NATURAL, SPAWN_REASON_OTHER, SPAWN_REASON_PLUGIN, SPAWN_REASON_SPAWNER, SPAWN_REASON_SPAWN_EGG}
 import world.entities.{Departed, Synced, entity_mob, entity_spot, entity_stand, mob_entity, stand_entity}
 import plugin.abi_v1.{EVENT_CHUNK_ENTITIES, EVENT_CHUNK_VIEW, EVENT_FLUID_CHANGE, EVENT_GAME_EVENT, EVENT_RULE_CHANGE, EVENT_TIME_SKIP, EVENT_WORLD_LOAD, EVENT_WORLD_UNLOAD}
@@ -56341,6 +56341,17 @@ impl Network {
             return
         }
         let d = con.player.dim
+        if data > 0 and self.dry == none and self.plugins_listen(EVENT_ENTITY_ACT) {
+            let jumps = if let bx = self.entities[d] { if let es = bx.value { es.list.is_mob(vehicle) and es.list.mob(vehicle).may_ride_jump() } else { false } } else { false }
+            if jumps {
+                // As strong as `AbstractHorse.getPlayerJumpPendingScale` has it.
+                let power = if data >= 90 { 1.0 } else { 0.4 + 0.4 * f64(data) / 90.0 }
+                let lent = self.lend_player(con)
+                let left = self.act_let(d, vehicle, MobAct { act: "ride_jump", other: some(con.player.entity_id), amount: power })
+                self.take_lent(mut con, lent)
+                if left == none or con.player.dim != d { return }
+            }
+        }
         var es = self.take_entities(d)
         var sounds = List<EntitySound>()
         var shown = List<Shown>()
@@ -63971,6 +63982,8 @@ impl Network {
             es.list.asks_merges = self.dry == none and self.plugins_listen(EVENT_ITEM_MERGE)
             es.list.asks_air = self.dry == none and self.plugins_listen(EVENT_ENTITY_AIR)
             es.list.asks_jumps = self.dry == none and self.plugins_listen(EVENT_ENTITY_MOVED)
+            es.list.asks_acts = self.dry == none and self.plugins_listen(EVENT_ENTITY_ACT)
+            es.list.asks_goes = self.dry == none and self.plugins_listen(EVENT_ENTITY_GO)
             es.list.scored = if self.world.scoreboard.scores.is_empty() and self.world.scoreboard.team_of.is_empty() { List<(i64, i64)>() } else { self.world.scoreboard.uuid_holders() }
             es.list.game_time = self.world.game_time
             es.list.hard = self.difficulty_in(d) == Difficulty.Hard
@@ -66784,7 +66797,7 @@ impl Network {
             Shown.Blew(b) => return self.shown_blew(es, d, id, b),
             Shown.Fired(shot) => return self.shown_fired(es, d, shot),
             Shown.CrossbowShot(shot) => return self.shown_crossbow_shot(es, d, shot),
-            Shown.Hurled(thrown) => return self.shown_hurled(es, d, thrown),
+            Shown.Hurled(thrown) => return self.shown_hurled(es, d, id, thrown),
             Shown.FireballFired(shot) => return self.shown_fireball_fired(es, d, shot),
             Shown.Dust(dust) => self.levels[d].fall_dust(dust.state, dust.x, dust.y, dust.z, dust.count),
             Shown.Level((kind, x, y, z, data)) => self.levels[d].mob_level_event(kind, x, y, z, data),
@@ -66803,6 +66816,7 @@ impl Network {
             Shown.Tamed(owner) => return self.shown_tamed(es, d, id, owner),
             Shown.Burns(shown) => return self.shown_burns(es, d, id, shown),
             Shown.Targets => return self.shown_targets(es, d, id),
+            Shown.Acts => return self.shown_acts(es, d, id),
             Shown.Shouldered(shown) => return self.shown_shouldered(es, d, id, shown),
             Shown.ThrewPlayer => {
                 self.send_level_events(d)
@@ -67905,9 +67919,18 @@ impl Network {
         // it's gone, as no one sees it then (CAL-707). A redirectable projectile it hit
         // sent on first, `onRedirectProjectile` (CAL-953).
         self.send_level_events(d)
+        var there = es
+        if self.dry == none and self.plugins_listen(EVENT_ENTITY_ACT) {
+            // Where plugins refuse it, it's gone all the same (CAL-2835).
+            self.put_entities(d, there)
+            let (x, _, z) = burst.at
+            let left = self.act_told(d, id, MobAct { act: "explode", at: some(burst.at) }, (i32.saturate(x.floor()), i32.saturate(z.floor())))
+            there = self.take_entities(d)
+            if left == none { return there }
+        }
         var all = match burst.target {
-            some(target) => self.redirect(es, target, burst.owner),
-            none => es,
+            some(target) => self.redirect(there, target, burst.owner),
+            none => there,
         }
         if burst.seen and all.trackers.contains(id) {
             self.send_to_seen(all.trackers[id].seen_by, encode_play(ClientboundEntityEvent { entity_id: id, event: i8.wrap(17) }))
@@ -68098,10 +68121,25 @@ impl Network {
 
     // `show_one`'s `Shown.Hurled`, in a function of its own, so its locals aren't in a debug
     // build's frame of `show_one`, which every shown effect goes through (CAL-1375).
-    fn shown_hurled(mut self, es: own LevelEntities, d: usize, thrown: Hurled) -> LevelEntities {
+    fn shown_hurled(mut self, es: own LevelEntities, d: usize, id: i32, thrown: Hurled) -> LevelEntities {
         self.send_level_events(d)
         self.put_entities(d, es)
-        self.mob_hurls(d, thrown)
+        if thrown.potion.is_empty() {
+            self.mob_hurls(d, thrown, none)
+            return self.take_entities(d)
+        }
+        var contents = JavaHashMap<String, Tag>()
+        contents.insert(String("potion"), Tag.Str(thrown.potion.copy()))
+        var components = JavaHashMap<String, Tag>()
+        components.insert(String("minecraft:potion_contents"), Tag.Compound(contents))
+        var stack = JavaHashMap<String, Tag>()
+        stack.insert(String("id"), Tag.Str(String("minecraft:splash_potion")))
+        stack.insert(String("count"), Tag.Int(1))
+        stack.insert(String("components"), Tag.Compound(components))
+        // Plugins may keep a witch from throwing it, or have it throw another (CAL-2835).
+        if let left = self.act_let(d, id, MobAct { act: "throw_potion", other: thrown.target, data: some(Tag.Compound(stack)) }) {
+            if let potion = left.data.copy() { self.mob_hurls(d, thrown, some(potion)) }
+        }
         return self.take_entities(d)
     }
 
@@ -68314,6 +68352,96 @@ impl Network {
             self.put_entities(d, all)
         }
         return self.take_entities(d)
+    }
+
+    // `show_one`'s `Shown.Acts` (CAL-2835): plugins are asked of each thing the mob `id` does by itself,
+    // which is done, or undone, as they leave it.
+    fn shown_acts(mut self, es: own LevelEntities, d: usize, id: i32) -> LevelEntities {
+        self.send_level_events(d)
+        var kept = es
+        var asking = kept.list.lend_mob(id) else return kept
+        let asks = asking.acts.copy()
+        asking.acts.clear()
+        kept.list.give_back_mob(asking)
+        let living = self.living_facts.copy() ?? (if let still = self.kept_living_facts { some(still.value.copy()) } else { none })
+        let lf = living else return kept
+        self.put_entities(d, kept)
+        for ask in asks {
+            let left = self.act_let(d, id, ask)
+            var all = self.take_entities(d)
+            var mob = all.list.lend_mob(id) else return all
+            // What it shows and plays now is heard and seen now.
+            let had = mob.living.shown.len()
+            var sounds = List<EntitySound>()
+            mob.act_settled(lf, ask, left, mut sounds)
+            var fresh = List<Shown>()
+            for k in had..mob.living.shown.len() {
+                fresh.push(mob.living.shown[k].copy())
+            }
+            mob.living.shown.truncate(had)
+            mob.living.shown_after.truncate(had)
+            all.list.give_back_mob(mob)
+            _ = self.play_until(d, sounds, 0, sounds.len())
+            for w in fresh {
+                all = self.show(all, d, id, w)
+            }
+            self.put_entities(d, all)
+        }
+        return self.take_entities(d)
+    }
+
+    // Asks plugins of `act`, which the entity `id` is about to do, `entity_act` or `entity_go`: as they
+    // leave it, or none where they refused it.
+    fn act_let(mut self, d: usize, id: i32, act: MobAct) -> MobAct? {
+        let at = self.entity_column(d, id) else return some(act.copy())
+        return self.act_told(d, id, act, at)
+    }
+
+    // The same of one that's in the block column `at`.
+    fn act_told(mut self, d: usize, id: i32, act: MobAct, at: (i32, i32)) -> MobAct? {
+        let event = if act.goes { EVENT_ENTITY_GO } else { EVENT_ENTITY_ACT }
+        if self.dry != none or not self.plugins_listen(event) { return some(act.copy()) }
+        let (bx, bz) = at
+        var other: u64? = none
+        if let near = act.other {
+            other = self.entity_interact_handle(near)
+        } else if let who = act.who {
+            if let slot = self.slot_of_uuid(d, who) {
+                if let con = mut self.connections[slot] {
+                    if let there = mut con.value { other = some(player_handle(mut there.player, mut self.plugin_entities)) }
+                }
+            }
+        }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
+        fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
+        fields.insert(String("act"), Tag.Str(String(act.act)))
+        if let there = other {
+            if there != 0u64 { fields.insert(String("other"), Tag.Long(i64.wrap(there))) }
+        }
+        if let spot = act.at { fields.insert(String("at"), spot_tag(spot)) }
+        if not act.goes { fields.insert(String("word"), Tag.Str(act.word.copy())) }
+        fields.insert(String("amount"), Tag.Double(act.amount))
+        if let before = act.before { fields.insert(String("was"), Tag.Double(before)) }
+        if let data = act.data { fields.insert(String("data"), data.copy()) }
+        let outcome = self.located_region_event(d, event, fields, bx, bz, none, 0, [(bx >> 4, bz >> 4)])
+        if outcome.cancelled { return none }
+        var left = act.copy()
+        if outcome.changed("word") {
+            if let Tag.Str(word) = outcome.field("word") ?? Tag.Int(0) { left.word = word.copy() }
+        }
+        if outcome.changed("amount") {
+            if let amount = outcome.field("amount") { left.amount = amount.number_double() ?? act.amount }
+        }
+        if outcome.changed("data") {
+            // An item that's no more is none.
+            let now = outcome.field("data") ?? Tag.End
+            left.data = match now {
+                Tag.Compound(_) => some(now.copy()),
+                _ => none,
+            }
+        }
+        return some(left)
     }
 
     // `show_one`'s `Shown.Shouldered`, in a function of its own, so its locals aren't in a debug
@@ -72717,6 +72845,15 @@ impl Network {
                 continue
             }
             given.push(slot)
+        }
+        if self.dry == none and self.plugins_listen(EVENT_ENTITY_ACT) {
+            // Not those plugins don't have it appear to (CAL-2835).
+            var seeing = List<usize>()
+            for slot in given {
+                let who = if let bx = self.connections[slot] { if let con = bx.value { con.player.entity_id } else { continue } } else { continue }
+                if self.act_let(d, id, MobAct { act: "appear", other: some(who) }) != none { seeing.push(slot) }
+            }
+            given = seeing
         }
         for slot in given {
             var con = self.take_conn(slot) else continue
@@ -102460,26 +102597,18 @@ impl Network {
         return pitch
     }
 
-    // A witch's throw in the level `d`, `Witch.performRangedAttack` (D528): a splash potion of its
-    // choice, `PotionContents.createItemStack`, thrown with the next ID from a tenth below its
+    // A witch's throw in the level `d`, `Witch.performRangedAttack` (D528): `potion`, a splash potion of
+    // its choice, `PotionContents.createItemStack`, thrown with the next ID from a tenth below its
     // eyes, `spawnProjectileUsingShoot`, along its aim at its power and its uncertainty, a
     // witch's its own, `rangedAttackUncertainty`, and added, `addFreshEntity`. A potion has no
     // enchantments to do anything as it's spawned.
-    fn mob_hurls(mut self, d: usize, h: Hurled) {
-        var contents = JavaHashMap<String, Tag>()
-        contents.insert(String("potion"), Tag.Str(h.potion.copy()))
-        var components = JavaHashMap<String, Tag>()
-        components.insert(String("minecraft:potion_contents"), Tag.Compound(contents))
-        var stack = JavaHashMap<String, Tag>()
-        stack.insert(String("id"), Tag.Str(String("minecraft:splash_potion")))
-        stack.insert(String("count"), Tag.Int(1))
-        stack.insert(String("components"), Tag.Compound(components))
+    fn mob_hurls(mut self, d: usize, h: Hurled, potion: Tag?) {
         let id = self.take_entity_id()
         let seed = self.entity_seed(id)
         // A snow golem's snowball (CAL-201), as `Projectile.spawnProjectile` makes it: shot, then
         // added.
         // A llama's spit (CAL-201), `Projectile.spawnProjectileUsingShoot`, so too.
-        var thrown = if h.spit { ThrownItem.spit_made(id, seed, h.x, h.y, h.z, h.owner) } else if h.ice_ball { ThrownItem.ice_ball_thrown(id, seed, h.x, h.y, h.z, h.owner, h.item.copy() ?? ice_ball_item()) } else if h.snowball { ThrownItem.snowball_thrown(id, seed, h.x, h.y, h.z, h.owner, snowball_item()) } else { ThrownItem.thrown(id, seed, h.x, h.y, h.z, h.owner, Tag.Compound(stack)) }
+        var thrown = if h.spit { ThrownItem.spit_made(id, seed, h.x, h.y, h.z, h.owner) } else if h.ice_ball { ThrownItem.ice_ball_thrown(id, seed, h.x, h.y, h.z, h.owner, h.item.copy() ?? ice_ball_item()) } else if h.snowball { ThrownItem.snowball_thrown(id, seed, h.x, h.y, h.z, h.owner, snowball_item()) } else { ThrownItem.thrown(id, seed, h.x, h.y, h.z, h.owner, potion.copy() ?? Tag.End) }
         thrown.shoot(h.xd, h.yd, h.zd, h.power, h.uncertainty)
         self.add_thrown(d, thrown)
     }

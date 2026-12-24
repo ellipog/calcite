@@ -3103,6 +3103,43 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 | `info` | `nbt` | いいえ | `menu_info`がメニューについて返すもの。 |
 | `reason` | `str` | いいえ | 閉じる理由。`container_close`と同じです。 |
 
+## entity_act
+
+@@ to be translated
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 201 | 1.21 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | いいえ | @@ to be translated |
+| `act` | `str` | いいえ | @@ to be translated |
+| `other` | [`handle:entity`](README.md#handles) | いいえ | @@ to be translated 省略できます。 |
+| `at` | `vec3` | いいえ | @@ to be translated 省略できます。 |
+| `word` | `str` | はい | @@ to be translated |
+| `amount` | `f64` | はい | @@ to be translated |
+| `was` | `f64` | いいえ | @@ to be translated 省略できます。 |
+| `data` | `nbt` | はい | @@ to be translated 省略できます。 |
+
+## entity_go
+
+@@ to be translated
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 202 | 1.21 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | いいえ | @@ to be translated |
+| `act` | `str` | いいえ | @@ to be translated |
+| `other` | [`handle:entity`](README.md#handles) | いいえ | @@ to be translated 省略できます。 |
+| `at` | `vec3` | いいえ | @@ to be translated 省略できます。 |
+| `amount` | `f64` | はい | @@ to be translated |
+
 ## player_join_place
 
 参加中のプレイヤーがゲームに入る場所です。そこのチャンクが読み込まれる前に発生します。まだオンラインではありませんが、ハンドルから名前と UUID を取得できます。ホットリスタートで引き継がれたプレイヤーでは発生しません。

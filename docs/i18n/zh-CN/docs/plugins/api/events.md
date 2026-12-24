@@ -3103,6 +3103,43 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `info` | `nbt` | 否 | `menu_info` 对该菜单给出的内容。 |
 | `reason` | `str` | 否 | 关闭的原因，与 `container_close` 相同。 |
 
+## entity_act
+
+@@ to be translated
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 201 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | 否 | @@ to be translated |
+| `act` | `str` | 否 | @@ to be translated |
+| `other` | [`handle:entity`](README.md#handles) | 否 | @@ to be translated 可选。 |
+| `at` | `vec3` | 否 | @@ to be translated 可选。 |
+| `word` | `str` | 是 | @@ to be translated |
+| `amount` | `f64` | 是 | @@ to be translated |
+| `was` | `f64` | 否 | @@ to be translated 可选。 |
+| `data` | `nbt` | 是 | @@ to be translated 可选。 |
+
+## entity_go
+
+@@ to be translated
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 202 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | 否 | @@ to be translated |
+| `act` | `str` | 否 | @@ to be translated |
+| `other` | [`handle:entity`](README.md#handles) | 否 | @@ to be translated 可选。 |
+| `at` | `vec3` | 否 | @@ to be translated 可选。 |
+| `amount` | `f64` | 是 | @@ to be translated |
+
 ## player_join_place
 
 正在加入的玩家进入游戏的位置，在那里的区块加载之前触发。玩家此时还不在线，但可以通过句柄获得其名称和 UUID。热重启保留下来的玩家不会触发。

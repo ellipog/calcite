@@ -3103,6 +3103,43 @@ Menyn en spelare har öppen är på väg att stängas, med allt kvar på platser
 | `info` | `nbt` | nej | Det `menu_info` säger om menyn. |
 | `reason` | `str` | nej | Varför den stängs, som i `container_close`. |
 
+## entity_act
+
+@@ to be translated
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 201 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | nej | @@ to be translated |
+| `act` | `str` | nej | @@ to be translated |
+| `other` | [`handle:entity`](README.md#handles) | nej | @@ to be translated Valfritt. |
+| `at` | `vec3` | nej | @@ to be translated Valfritt. |
+| `word` | `str` | ja | @@ to be translated |
+| `amount` | `f64` | ja | @@ to be translated |
+| `was` | `f64` | nej | @@ to be translated Valfritt. |
+| `data` | `nbt` | ja | @@ to be translated Valfritt. |
+
+## entity_go
+
+@@ to be translated
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 202 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | nej | @@ to be translated |
+| `act` | `str` | nej | @@ to be translated |
+| `other` | [`handle:entity`](README.md#handles) | nej | @@ to be translated Valfritt. |
+| `at` | `vec3` | nej | @@ to be translated Valfritt. |
+| `amount` | `f64` | ja | @@ to be translated |
+
 ## player_join_place
 
 Var en spelare som är på väg in kommer in i spelet, innan chunkarna där har laddats. De är inte inloggade än, men handtaget ger deras namn och UUID så länge. Den utlöses inte för en spelare som en varm omstart tog med sig.

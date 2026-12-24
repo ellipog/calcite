@@ -3103,6 +3103,43 @@ The menu a player has open is about to close, with everything still in its slots
 | `info` | `nbt` | no | What `menu_info` says of the menu. |
 | `reason` | `str` | no | Why it closes, as in `container_close`. |
 
+## entity_act
+
+An entity is about to do something by itself, or has just begun: `act` says what, and the table in the guide what the other fields are for each. Cancelling keeps it from it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 201 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
+| `world` | [`handle:world`](README.md#handles) | no | The world it's in. |
+| `act` | `str` | no | What it does, such as `fall_in_love` or `cast_spell`. |
+| `other` | [`handle:entity`](README.md#handles) | no | Who else is in it: the player who fed it, whom it's after. Optional. |
+| `at` | `vec3` | no | Where, for one that has a place. Optional. |
+| `word` | `str` | yes | What it's about in a word, such as a villager's new profession. Empty for one without. |
+| `amount` | `f64` | yes | How much or how long. 0 for one without. |
+| `was` | `f64` | no | How much it was before, for a warden's anger and how far a pufferfish is blown up. Optional. |
+| `data` | `nbt` | yes | The item or the trade it's about, as it's saved. Optional. |
+
+## entity_go
+
+An entity is about to get somewhere by itself: `act` says how, `find_path`, `jump`, or a slime's `wander`, `swim`, `chase` and `turn`. Cancelling keeps it from it. Mobs do this all the time, so only ask for it where you need it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 202 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
+| `world` | [`handle:world`](README.md#handles) | no | The world it's in. |
+| `act` | `str` | no | What it does. |
+| `other` | [`handle:entity`](README.md#handles) | no | Whom it goes to, for a path and a slime's chase. Optional. |
+| `at` | `vec3` | no | Where a path leads. Optional. |
+| `amount` | `f64` | yes | Where a slime turns to, in degrees. 0 for the others. |
+
 ## player_join_place
 
 Where a player who's joining comes into the game, before the chunks there are loaded. They aren't online yet, but their handle gives their name and UUID meanwhile. It isn't fired for a player a hot restart carried over.

@@ -3103,6 +3103,43 @@ Menyen en spiller har åpen, er i ferd med å lukkes, med alt fortsatt i plassen
 | `info` | `nbt` | nei | Det `menu_info` sier om menyen. |
 | `reason` | `str` | nei | Hvorfor den lukkes, som i `container_close`. |
 
+## entity_act
+
+@@ to be translated
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 201 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | nei | @@ to be translated |
+| `act` | `str` | nei | @@ to be translated |
+| `other` | [`handle:entity`](README.md#handles) | nei | @@ to be translated Valgfritt. |
+| `at` | `vec3` | nei | @@ to be translated Valgfritt. |
+| `word` | `str` | ja | @@ to be translated |
+| `amount` | `f64` | ja | @@ to be translated |
+| `was` | `f64` | nei | @@ to be translated Valgfritt. |
+| `data` | `nbt` | ja | @@ to be translated Valgfritt. |
+
+## entity_go
+
+@@ to be translated
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 202 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | nei | @@ to be translated |
+| `act` | `str` | nei | @@ to be translated |
+| `other` | [`handle:entity`](README.md#handles) | nei | @@ to be translated Valgfritt. |
+| `at` | `vec3` | nei | @@ to be translated Valgfritt. |
+| `amount` | `f64` | ja | @@ to be translated |
+
 ## player_join_place
 
 Hvor en spiller som er på vei inn, kommer inn i spillet, før chunkene der er lastet. De er ikke pålogget ennå, men håndtaket gir navnet og UUID-en deres så lenge. Den utløses ikke for en spiller som en varm omstart tok med seg.
