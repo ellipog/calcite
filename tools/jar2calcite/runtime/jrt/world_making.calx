@@ -10,9 +10,10 @@ import jrt.locations.{block_spot}
 import jrt.object.{box_float}
 import jrt.player_events.{tell}
 import jrt.plugins.{plugin_named}
+import jrt.populators.{ready}
 import jrt.vm.{Vm, int}
 import jrt.world_state.{generates_structures, put_spawn, seed as seed_of, world_type}
-import jrt.worlds.{bukkit_name, get_environment, id_of, name_world, world_named, world_ref}
+import jrt.worlds.{GENERATOR as WORLD_GENERATOR, PROVIDER as WORLD_BIOMES, bukkit_name, get_environment, id_of, name_world, world_named, world_ref}
 import std.json.{Json, parse}
 import std.nbt.{Tag}
 
@@ -136,9 +137,10 @@ pub fn copy_world(vm: mut Vm, this: Ref, world: Ref) -> Ref ! Thrown {
     vm.put_r(this, TYPE, shape)
     let structures = try generates_structures(mut vm, world)
     vm.put_i(this, STRUCTURES, int(structures))
-    // The server's own generators have no object, so a world has no other here either.
-    vm.put_r(this, GENERATOR, NULL)
-    vm.put_r(this, BIOMES, NULL)
+    for (to, from) in [(GENERATOR, WORLD_GENERATOR), (BIOMES, WORLD_BIOMES)] {
+        let one = vm.peek_r(world, from)
+        vm.put_r(this, to, one)
+    }
     return this
 }
 
@@ -213,12 +215,14 @@ pub fn set_keeps(vm: mut Vm, this: Ref, keeps: Ref) -> Ref ! Thrown {
 //@ org/bukkit/WorldCreator.generator(Lorg/bukkit/generator/ChunkGenerator;)Lorg/bukkit/WorldCreator;
 pub fn set_generator(vm: mut Vm, this: Ref, generator: Ref) -> Ref ! Thrown {
     try vm.set_r(this, GENERATOR, generator)
+    ready(mut vm)
     return this
 }
 
 //@ org/bukkit/WorldCreator.biomeProvider(Lorg/bukkit/generator/BiomeProvider;)Lorg/bukkit/WorldCreator;
 pub fn set_biomes(vm: mut Vm, this: Ref, biomes: Ref) -> Ref ! Thrown {
     try vm.set_r(this, BIOMES, biomes)
+    ready(mut vm)
     return this
 }
 
@@ -292,8 +296,7 @@ pub fn biomes_for(vm: mut Vm, world: Ref, name: Ref, _teller: Ref) -> Ref ! Thro
 pub fn set_generator_named(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
     let world = try vm.get_r(this, NAME)
     let made = try made_by(mut vm, world, name, false)
-    vm.put_r(this, GENERATOR, made)
-    return this
+    return try set_generator(mut vm, this, made)
 }
 
 //@ org/bukkit/WorldCreator.generator(Ljava/lang/String;Lorg/bukkit/command/CommandSender;)Lorg/bukkit/WorldCreator;
@@ -305,8 +308,7 @@ pub fn set_generator_told(vm: mut Vm, this: Ref, name: Ref, _teller: Ref) -> Ref
 pub fn set_biomes_named(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
     let world = try vm.get_r(this, NAME)
     let made = try made_by(mut vm, world, name, true)
-    vm.put_r(this, BIOMES, made)
-    return this
+    return try set_biomes(mut vm, this, made)
 }
 
 //@ org/bukkit/WorldCreator.biomeProvider(Ljava/lang/String;Lorg/bukkit/command/CommandSender;)Lorg/bukkit/WorldCreator;
@@ -354,7 +356,7 @@ fn flat_settings(vm: mut Vm, given: String) -> Tag ! Thrown {
 }
 
 // What the server makes a creator's world with.
-fn settings_for(vm: mut Vm, creator: Ref) -> Tag ! Thrown {
+fn settings_for(vm: mut Vm, creator: Ref) -> LinkedMap<String, Tag> ! Thrown {
     let kind = try constant_name(vm, vm.peek_r(creator, KIND))
     let held = vm.peek_r(creator, TYPE)
     let shape = if held == NULL { String("NORMAL") } else { try constant_name(vm, held) }
@@ -383,7 +385,7 @@ fn settings_for(vm: mut Vm, creator: Ref) -> Tag ! Thrown {
         let text = if given == NULL { String() } else { try vm.text(given) }
         out.insert("flat", try flat_settings(mut vm, text))
     }
-    return Tag.Compound(out)
+    return out
 }
 
 /// Makes the world, or opens the one that was made before, or gives the one that's open. The plugin's own
@@ -398,33 +400,39 @@ pub fn create_world(vm: mut Vm, _this: Ref, creator: Ref) -> Ref ! Thrown {
     if vm.host.loaded_worlds().any(|w| w.id == id) {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Cannot create a world with key {id} and name {name} one (or both) already match a world that exists")
     }
-    if vm.peek_r(creator, GENERATOR) != NULL or vm.peek_r(creator, BIOMES) != NULL {
-        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Calcite can't make a world with a plugin's own generator yet, which {name} needs")
-    }
-    let settings = try settings_for(mut vm, creator)
+    var settings = try settings_for(mut vm, creator)
+    let terrain = vm.own_terrain
+    var provider = NULL
+    if let own_ones = terrain { provider = try (own_ones.plan)(mut vm, creator, mut settings) }
     for (what, i) in [("hardcore", HARDCORE), ("a bonus chest", CHEST)] {
         if vm.peek_i(creator, i) != 0 {
             vm.host.log("WARN", "The world {name} is made without {what}, which Calcite has for the whole server only")
         }
     }
-    match vm.host.open_world(id, settings) {
+    match vm.host.open_world(id, Tag.Compound(settings)) {
         Done => {},
         NotNow => fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Cannot create a world while worlds are being ticked"),
         Refused => return NULL,
     }
     let world = world_ref(mut vm, id)
     name_world(mut vm, world, name)
+    if let own_ones = terrain { try (own_ones.opened)(mut vm, creator, world, provider) }
+    say(mut vm, WORLD_INIT_EVENT, world)
     let spawn = vm.peek_r(creator, SPAWN)
     if spawn != NULL {
         let to = try block_spot(vm, spawn)
         let (yaw, pitch) = (vm.peek_f(creator, FACING), vm.peek_f(creator, LEANING))
         _ = try put_spawn(mut vm, world, to, yaw, pitch)
+    } else if let own_ones = terrain {
+        try (own_ones.settle)(mut vm, world)
     }
-    for class in [WORLD_INIT_EVENT, WORLD_LOAD_EVENT] {
-        let event = new_event(mut vm, class, world)
-        _ = tell(mut vm, event)
-    }
+    say(mut vm, WORLD_LOAD_EVENT, world)
     return world
+}
+
+fn say(vm: mut Vm, class: i32, world: Ref) {
+    let event = new_event(mut vm, class, world)
+    _ = tell(mut vm, event)
 }
 
 //@ org/bukkit/WorldCreator.createWorld()Lorg/bukkit/World;
@@ -474,10 +482,8 @@ pub fn world_came(vm: mut Vm, e: Happening) {
     if is_own(vm, e) { return }
     let id = e.text("name") else return
     let world = world_ref(mut vm, id)
-    for class in [WORLD_INIT_EVENT, WORLD_LOAD_EVENT] {
-        let event = new_event(mut vm, class, world)
-        _ = tell(mut vm, event)
-    }
+    say(mut vm, WORLD_INIT_EVENT, world)
+    say(mut vm, WORLD_LOAD_EVENT, world)
 }
 
 //@on world_unload org/bukkit/event/world/WorldUnloadEvent
@@ -485,6 +491,5 @@ pub fn world_went(vm: mut Vm, e: Happening) {
     if is_own(vm, e) { return }
     let id = e.text("name") else return
     let world = world_ref(mut vm, id)
-    let event = new_event(mut vm, WORLD_UNLOAD_EVENT, world)
-    _ = tell(mut vm, event)
+    say(mut vm, WORLD_UNLOAD_EVENT, world)
 }
