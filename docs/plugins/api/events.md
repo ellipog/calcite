@@ -3226,3 +3226,20 @@ A player's statistic went up. It comes as their part of the tick ends, once for 
 | `value` | `str` | no | What it counts: a block, an item, an entity's type or, for `minecraft:custom`, its own name, such as `minecraft:jump`. |
 | `from` | `i32` | no | What it was. |
 | `to` | `i32` | no | What it is now. |
+
+## brew_mix
+
+Asks about a stack in a brewing stand, for a mix `brew_mix_add` got with `calcite:asks`. An answer is good for that kind of stack in that stand for a second.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 300 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The brewing stand. |
+| `mix` | `str` | no | The mix's ID. Leave out those of other plugins. |
+| `ingredient` | `bool` | no | Whether it's in the ingredient's slot, and not in one for bottles. |
+| `item` | `item` | no | The stack. |
+| `takes` | `bool` | yes | Whether the mix takes it, which is false to begin with. |

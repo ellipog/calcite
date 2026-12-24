@@ -1,0 +1,396 @@
+module jrt.modules
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ANNOTATION_ARRAY, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_CALLER_EXCEPTION, MODULE, MODULE_DESCRIPTOR, MODULE_LAYER}
+import jrt.data.{Data, Items}
+import jrt.loaders.{loader_of, loader_resource_stream}
+import jrt.mirrors.{is_primitive_name, number_of, slashed}
+import jrt.optionals.{empty, of as optional_of}
+import jrt.reflection.{class_called}
+import jrt.sets.{fixed_set}
+import jrt.sources.{number_of_loader}
+import jrt.vm.{Vm}
+
+// Java's modules, of which a plugin sees little: its own classes and the server's are in the unnamed one of their
+// loader, which may do anything, and Java's are in named ones, which stay as they are. Those of Java's that the library
+// has nothing of aren't there, as in a Java that was put together without them.
+
+// refs of a module: its name, or null, and its loader. Of a layer: nothing, and the boot layer has every module there is.
+const NAME: usize = 0
+const LOADER: usize = 1
+
+/// Which of Java's modules a package is in, the longer beginnings first. What isn't here is in `java.base`.
+const PACKAGES: str = "java/util/logging/ java.logging|java/util/prefs/ java.prefs|java/sql/ java.sql|javax/sql/rowset/ java.sql.rowset|javax/sql/ java.sql|javax/transaction/xa/ java.transaction.xa|java/net/http/ java.net.http|jdk/internal/net/http/ java.net.http|java/awt/ java.desktop|java/beans/ java.desktop|javax/imageio/ java.desktop|sun/java2d/ java.desktop|javax/xml/ java.xml|org/w3c/dom/ java.xml|org/xml/sax/ java.xml|com/sun/org/apache/ java.xml|java/lang/management/ java.management|javax/management/ java.management|sun/management/ java.management|com/sun/jmx/ java.management|com/sun/management/ jdk.management|javax/naming/ java.naming|javax/script/ java.scripting|sun/misc/ jdk.unsupported|jdk/nio/zipfs/ jdk.zipfs|java/ java.base|javax/annotation/ |javax/ java.base|sun/ java.base|jdk/ java.base"
+
+fn place_of(class: String) -> String {
+    for entry in PACKAGES.split("|") {
+        let (start, name) = entry.split_once(" ") ?? (String(), String())
+        if class.starts_with(start) {
+            return name
+        }
+    }
+    return ""
+}
+
+fn names() -> List<String> {
+    var out: List<String> = []
+    for entry in PACKAGES.split("|") {
+        let (_, name) = entry.split_once(" ") ?? (String(), String())
+        if not name.is_empty() and not out.contains(name) {
+            out.push(name)
+        }
+    }
+    return out
+}
+
+// The one object of a module.
+fn shared(vm: mut Vm, name: String, loader: Ref) -> Ref ! Thrown {
+    let holder = vm.single(MODULE)
+    var known: List<Ref> = []
+    if let Items(xs) = vm.objects[holder.page()].value[holder.slot()].data {
+        known = xs.list.copy()
+    }
+    for m in known {
+        let its = try name_of(vm, m)
+        if its == name and vm.peek_r(m, LOADER) == loader {
+            return m
+        }
+    }
+    let made = vm.new_object(MODULE)
+    if not name.is_empty() {
+        let text = vm.new_text(name.copy())
+        vm.put_r(made, NAME, text)
+    }
+    vm.put_r(made, LOADER, loader)
+    known.push(made)
+    vm.set_data(holder, Data.Items(Items { list: known }))
+    return made
+}
+
+// Its name, or nothing for one without.
+fn name_of(vm: Vm, this: Ref) -> String ! Thrown {
+    let name = try vm.get_r(this, NAME)
+    return if name == NULL { "" } else { try vm.text(name) }
+}
+
+// An array's name down to its elements.
+fn without_depth(name: String) -> String {
+    var at: usize = 0
+    while at < name.len() and name.byte_at(at) == b'[' {
+        at += 1
+    }
+    return name[at..].copy()
+}
+
+//@ java/lang/Class.getModule()Ljava/lang/Module;
+pub fn module_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let class = try number_of(vm, this)
+    let name = without_depth(slashed(vm, class))
+    if name.len() == 1 or is_primitive_name(name) {
+        return try shared(mut vm, "java.base", NULL)
+    }
+    let place = place_of(if slashed(vm, class).starts_with("[") { name[1..].copy() } else { name })
+    if not place.is_empty() {
+        return try shared(mut vm, place, NULL)
+    }
+    let loader = try loader_of(mut vm, this)
+    return try shared(mut vm, "", loader)
+}
+
+/// None is found where the module isn't the class's, and nothing is set up.
+//@ java/lang/Class.forName(Ljava/lang/Module;Ljava/lang/String;)Ljava/lang/Class;
+pub fn class_in(vm: mut Vm, place: Ref, name: Ref) -> Ref ! Thrown {
+    try vm.not_null(place)
+    let text = try vm.text(name)
+    let loader = vm.peek_r(place, LOADER)
+    let number = number_of_loader(vm, loader)
+    let class = class_called(mut vm, number, text) else return NULL
+    let made = vm.class_object(class)
+    return if (try module_of(mut vm, made)) == place { made } else { NULL }
+}
+
+//@ java/lang/ClassLoader.getUnnamedModule()Ljava/lang/Module;
+pub fn unnamed_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return try shared(mut vm, "", this)
+}
+
+//@ java/lang/Module.isNamed()Z
+pub fn is_named(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_r(this, NAME)) != NULL
+}
+
+//@ java/lang/Module.getName()Ljava/lang/String;
+pub fn get_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, NAME)
+}
+
+//@ java/lang/Module.getClassLoader()Ljava/lang/ClassLoader;
+pub fn get_loader(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, LOADER)
+}
+
+fn shown(vm: Vm, this: Ref) -> String ! Thrown {
+    let name = try name_of(vm, this)
+    return if name.is_empty() { "unnamed module @1b" } else { "module {name}" }
+}
+
+//@ java/lang/Module.toString()Ljava/lang/String;
+pub fn describe(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let text = try shown(vm, this)
+    return vm.new_text(text)
+}
+
+//@ java/lang/Module.getDescriptor()Ljava/lang/module/ModuleDescriptor;
+pub fn descriptor(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = try vm.get_r(this, NAME)
+    if name == NULL {
+        return NULL
+    }
+    let made = vm.new_object(MODULE_DESCRIPTOR)
+    vm.put_r(made, 0, name)
+    return made
+}
+
+//@ java/lang/Module.getLayer()Ljava/lang/ModuleLayer;
+pub fn layer_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return if try is_named(vm, this) { boot(mut vm) } else { NULL }
+}
+
+/// Paper isn't started with `--enable-native-access`.
+//@ java/lang/Module.isNativeAccessEnabled()Z
+pub fn is_native(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try name_of(vm, this)) == "java.base"
+}
+
+/// Whether one of Java's own is open to everybody: what `jdk.unsupported` is there for.
+fn is_for_all(vm: Vm, this: Ref) -> bool ! Thrown {
+    let name = try name_of(vm, this)
+    return name.is_empty() or name == "jdk.unsupported"
+}
+
+//@ java/lang/Module.canRead(Ljava/lang/Module;)Z
+pub fn can_read(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(other)
+    return this == other or not (try is_named(vm, this)) or (try name_of(vm, other)) == "java.base"
+}
+
+// A package that's one of the module's, in words with slashes, or none.
+fn package_in(vm: Vm, this: Ref, package: Ref) -> String? ! Thrown {
+    try vm.not_null(package)
+    let its_name = try name_of(vm, this)
+    let start = "{(try vm.text(package)).replace(".", "/")}/"
+    return if place_of(start) == its_name { some(start) } else { none }
+}
+
+// Java's packages that anybody may use: those that begin with `java` or are of the W3C and SAX.
+fn is_public(start: String) -> bool {
+    return start.starts_with("java/") or start.starts_with("javax/") or start.starts_with("org/") or start == "sun/misc/" or start == "com/sun/management/"
+}
+
+//@ java/lang/Module.isExported(Ljava/lang/String;)Z
+pub fn is_exported(vm: Vm, this: Ref, package: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(package)
+    if not try is_named(vm, this) {
+        return true
+    }
+    let start = (try package_in(vm, this, package)) else return false
+    return is_public(start)
+}
+
+//@ java/lang/Module.isExported(Ljava/lang/String;Ljava/lang/Module;)Z
+pub fn is_exported_to(vm: Vm, this: Ref, package: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(other)
+    if this == other {
+        return (try package_in(vm, this, package)) != none
+    }
+    return try is_exported(vm, this, package)
+}
+
+//@ java/lang/Module.isOpen(Ljava/lang/String;)Z
+pub fn is_open(vm: Vm, this: Ref, package: Ref) -> bool ! Thrown {
+    try vm.not_null(package)
+    return try is_for_all(vm, this)
+}
+
+//@ java/lang/Module.isOpen(Ljava/lang/String;Ljava/lang/Module;)Z
+pub fn is_open_to(vm: Vm, this: Ref, package: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(other)
+    if this == other and try is_named(vm, this) {
+        return (try package_in(vm, this, package)) != none
+    }
+    return try is_open(vm, this, package)
+}
+
+// Who asks is always a plugin, so none of Java's own modules is the one it asks for.
+fn not_its_own(vm: mut Vm, this: Ref) -> Thrown ! Thrown {
+    let message = "unnamed module @1b != {try shown(vm, this)}"
+    return vm.raise(ILLEGAL_CALLER_EXCEPTION, message)
+}
+
+//@ java/lang/Module.addReads(Ljava/lang/Module;)Ljava/lang/Module;
+pub fn add_reads(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(other)
+    if try is_named(vm, this) {
+        fail try not_its_own(mut vm, this)
+    }
+    return this
+}
+
+fn no_package(vm: mut Vm) -> Thrown {
+    return vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "package is null")
+}
+
+//@ java/lang/Module.addExports(Ljava/lang/String;Ljava/lang/Module;)Ljava/lang/Module;
+pub fn add_exports(vm: mut Vm, this: Ref, package: Ref, other: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if package == NULL {
+        fail no_package(mut vm)
+    }
+    try vm.not_null(other)
+    if try is_named(vm, this) {
+        fail try not_its_own(mut vm, this)
+    }
+    return this
+}
+
+//@ java/lang/Module.addOpens(Ljava/lang/String;Ljava/lang/Module;)Ljava/lang/Module;
+pub fn add_opens(vm: mut Vm, this: Ref, package: Ref, other: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if package == NULL {
+        fail no_package(mut vm)
+    }
+    try vm.not_null(other)
+    if not try is_for_all(vm, this) {
+        let message = "{try vm.text(package)} is not open to unnamed module @1b"
+        fail vm.raise(ILLEGAL_CALLER_EXCEPTION, message)
+    }
+    return this
+}
+
+//@ java/lang/Module.addUses(Ljava/lang/Class;)Ljava/lang/Module;
+pub fn add_uses(vm: mut Vm, this: Ref, service: Ref) -> Ref ! Thrown {
+    try vm.not_null(service)
+    if try is_named(vm, this) {
+        fail try not_its_own(mut vm, this)
+    }
+    return this
+}
+
+//@ java/lang/Module.getPackages()Ljava/util/Set;
+pub fn packages(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let its_name = try name_of(vm, this)
+    let loader = vm.peek_r(this, LOADER)
+    var found: List<String> = []
+    for i in 1..i32.wrap(vm.classes.len()) {
+        let name = slashed(vm, i)
+        let slash = name.find_last("/") else continue
+        if name.starts_with("[") or place_of(name) != its_name or found.contains(name[..slash]) {
+            continue
+        }
+        if its_name.is_empty() {
+            let class = vm.class_object(i)
+            if (try loader_of(mut vm, class)) != loader {
+                continue
+            }
+        }
+        found.push(name[..slash].copy())
+    }
+    return try texts(mut vm, found.map(|p| p.replace("/", ".")))
+}
+
+fn texts(vm: mut Vm, all: List<String>) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    for text in all {
+        out.push(vm.new_text(text.copy()))
+    }
+    return try fixed_set(mut vm, out, true)
+}
+
+/// What's in the jar of an unnamed one. Java's own files aren't here.
+//@ java/lang/Module.getResourceAsStream(Ljava/lang/String;)Ljava/io/InputStream;
+pub fn resource(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    try vm.not_null(name)
+    let loader = try vm.get_r(this, LOADER)
+    let text = (try vm.text(name)).trim_prefix("/").copy()
+    let path = vm.new_text(text)
+    return if loader == NULL { NULL } else { try loader_resource_stream(mut vm, loader, path) }
+}
+
+/// Neither a plugin's nor Java's have any that's kept.
+//@ java/lang/Module.getAnnotation(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;
+pub fn annotation(vm: Vm, this: Ref, kind: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(kind)
+    return NULL
+}
+
+//@ java/lang/Module.getAnnotations()[Ljava/lang/annotation/Annotation;
+//@ java/lang/Module.getDeclaredAnnotations()[Ljava/lang/annotation/Annotation;
+pub fn annotations(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.new_array_of(ANNOTATION_ARRAY, [])
+}
+
+// `ModuleLayer`.
+
+//@ java/lang/ModuleLayer.boot()Ljava/lang/ModuleLayer;
+pub fn boot(vm: mut Vm) -> Ref {
+    return vm.single(MODULE_LAYER)
+}
+
+// The module of Java's by its name, or null.
+fn named(vm: mut Vm, name: String) -> Ref ! Thrown {
+    return if names().contains(name) { try shared(mut vm, name, NULL) } else { NULL }
+}
+
+//@ java/lang/ModuleLayer.findModule(Ljava/lang/String;)Ljava/util/Optional;
+pub fn find_module(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let text = try vm.text(name)
+    let found = try named(mut vm, text)
+    return if found == NULL { empty(mut vm) } else { try optional_of(mut vm, found) }
+}
+
+//@ java/lang/ModuleLayer.findLoader(Ljava/lang/String;)Ljava/lang/ClassLoader;
+pub fn find_loader(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let text = try vm.text(name)
+    if (try named(mut vm, text)) == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Module {text} not known to this layer")
+    }
+    return NULL
+}
+
+//@ java/lang/ModuleLayer.modules()Ljava/util/Set;
+pub fn modules(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    var out: List<Ref> = []
+    for name in names() {
+        out.push(try shared(mut vm, name, NULL))
+    }
+    return try fixed_set(mut vm, out, true)
+}
+
+//@ java/lang/ModuleLayer.toString()Ljava/lang/String;
+pub fn describe_layer(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.new_text(names().join(", "))
+}
+
+// `ModuleDescriptor`. refs: its module's name.
+
+//@ java/lang/module/ModuleDescriptor.name()Ljava/lang/String;
+pub fn described_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ java/lang/module/ModuleDescriptor.isOpen()Z
+//@ java/lang/module/ModuleDescriptor.isAutomatic()Z
+pub fn is_loose(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return false
+}

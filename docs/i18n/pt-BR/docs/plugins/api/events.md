@@ -3226,3 +3226,20 @@ Uma estatística de um jogador subiu. Vem quando a parte dele no tick termina, u
 | `value` | `str` | não | O que ela conta: um bloco, um item, um tipo de entidade ou, para `minecraft:custom`, o próprio nome, como `minecraft:jump`. |
 | `from` | `i32` | não | O que era. |
 | `to` | `i32` | não | O que é agora. |
+
+## brew_mix
+
+Pergunta sobre uma pilha em um suporte de poções, para uma mistura que `brew_mix_add` recebeu com `calcite:asks`. Uma resposta vale por um segundo para esse tipo de pilha nesse suporte.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 300 | 1.21 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O suporte de poções. |
+| `mix` | `str` | não | O ID da mistura. Não responda pelas de outros plugins. |
+| `ingredient` | `bool` | não | Se está no espaço do ingrediente, e não em um das garrafas. |
+| `item` | `item` | não | A pilha. |
+| `takes` | `bool` | sim | Se a mistura a aceita. Começa como falso. |
