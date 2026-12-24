@@ -82,7 +82,7 @@ int32_t calcite_v1_packet_cancel(uint64_t ctx);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 126 | 1.0 | region, global, net, server | `raw_packets` | `raw_packets` | プロトコルバージョンに依存 |
+| 126 | 1.0 | region, global, net, server, live | `raw_packets` | `raw_packets` | プロトコルバージョンに依存 |
 
 ```c
 int32_t calcite_v1_packet_send(uint64_t ctx, uint64_t connection, uint32_t state, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
@@ -154,7 +154,7 @@ int32_t calcite_v1_channel_register(uint64_t ctx, const uint8_t* channel_ptr, si
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 130 | 1.0 | region, global, net, server | `modded_clients` | `modded_clients` | プロトコルバージョンに非依存 |
+| 130 | 1.0 | region, global, net, server, live | `modded_clients` | `modded_clients` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_custom_payload_send(uint64_t ctx, uint64_t connection, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -233,7 +233,7 @@ int32_t calcite_v1_registry_remap(uint64_t ctx, uint64_t connection, uint32_t re
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 134 | 1.0 | net, global, server | `auth` | `providers` | プロトコルバージョンに非依存 |
+| 134 | 1.0 | net, global, server, live | `auth` | `providers` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t accept, const uint8_t* profile_ptr, size_t profile_len);
@@ -253,7 +253,7 @@ int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t acc
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 160 | 1.0 | global, region, net, server | `raw_packets` | `raw_packets` | プロトコルバージョンに依存 |
+| 160 | 1.0 | global, region, net, server, live | `raw_packets` | `raw_packets` | プロトコルバージョンに依存 |
 
 ```c
 int32_t calcite_v1_packet_intercept_for(uint64_t ctx, uint64_t subscription, uint64_t connection, uint32_t on);
@@ -312,7 +312,7 @@ int32_t calcite_v1_frame_replace(uint64_t ctx, uint32_t packet, const uint8_t* d
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 208 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | プロトコルバージョンに依存 |
+| 208 | 1.3 | net, global, server, live | `raw_packets` | `raw_packets` | プロトコルバージョンに依存 |
 
 ```c
 int32_t calcite_v1_frame_emit(uint64_t ctx, uint64_t connection, uint32_t direction, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
@@ -333,7 +333,7 @@ int32_t calcite_v1_frame_emit(uint64_t ctx, uint64_t connection, uint32_t direct
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 209 | 1.3 | net, region, global, server | なし | `core` | プロトコルバージョンに非依存 |
+| 209 | 1.3 | net, region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_connection_state_read(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -351,7 +351,7 @@ int32_t calcite_v1_connection_state_read(uint64_t ctx, uint64_t connection, uint
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 210 | 1.3 | net, region, global, server | なし | `core` | プロトコルバージョンに非依存 |
+| 210 | 1.3 | net, region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_connection_state_write(uint64_t ctx, uint64_t connection, const uint8_t* data_ptr, size_t data_len);
@@ -389,7 +389,7 @@ int32_t calcite_v1_connection_protocol_set(uint64_t ctx, uint64_t connection, in
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 212 | 1.3 | net, region, global, server | なし | `core` | プロトコルバージョンに非依存 |
+| 212 | 1.3 | net, region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_connection_info(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -407,7 +407,7 @@ int32_t calcite_v1_connection_info(uint64_t ctx, uint64_t connection, uint8_t* o
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 213 | 1.3 | net, global, server | `raw_packets` | `core` | プロトコルバージョンに非依存 |
+| 213 | 1.3 | net, global, server, live | `raw_packets` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_connection_disconnect(uint64_t ctx, uint64_t connection, const uint8_t* reason_ptr, size_t reason_len);
@@ -426,7 +426,7 @@ int32_t calcite_v1_connection_disconnect(uint64_t ctx, uint64_t connection, cons
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 214 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | プロトコルバージョンに依存 |
+| 214 | 1.3 | net, global, server, live | `raw_packets` | `raw_packets` | プロトコルバージョンに依存 |
 
 ```c
 int32_t calcite_v1_connection_set_encryption(uint64_t ctx, uint64_t connection, const uint8_t* keys_ptr, size_t keys_len);
@@ -445,7 +445,7 @@ int32_t calcite_v1_connection_set_encryption(uint64_t ctx, uint64_t connection, 
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 215 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | プロトコルバージョンに依存 |
+| 215 | 1.3 | net, global, server, live | `raw_packets` | `raw_packets` | プロトコルバージョンに依存 |
 
 ```c
 int32_t calcite_v1_connection_set_compression(uint64_t ctx, uint64_t connection, int32_t threshold);
@@ -464,7 +464,7 @@ int32_t calcite_v1_connection_set_compression(uint64_t ctx, uint64_t connection,
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 216 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | プロトコルバージョンに依存 |
+| 216 | 1.3 | net, global, server, live | `raw_packets` | `raw_packets` | プロトコルバージョンに依存 |
 
 ```c
 int32_t calcite_v1_connection_login_complete(uint64_t ctx, uint64_t connection, const uint8_t* profile_ptr, size_t profile_len);
@@ -583,5 +583,25 @@ int32_t calcite_v1_connection_resend(uint64_t ctx, uint64_t connection);
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `connection` | [`handle:connection`](README.md#handles) | このプラグインが取得した現在の接続。 |
+
+成功時は 0 を返します。
+
+## pack_registry_send
+
+コンフィグレーション中のクライアントに、その Mod のデータパックレジストリを送ります。Mod が `RegistryDataLoader.SYNCHRONIZED_REGISTRIES` に追加するレジストリで、クライアントはどのサーバーからも送られることを前提としています。エントリは、有効なデータパックの `data/<namespace>/<folder>/` とその下のフォルダーにある `.json` ファイルです。ファイルの ID は `.json` を除いた `<namespace>:<path>` です。各 ID について最後のパックのファイルが使われ、クライアントは JSON を NBT にしたものを ID 順に受け取ります。null のフィールドは省かれます。送れないファイルはログに記録され、除外されます。JSON でないもの、リストに null を含むもの、1 MiB を超えるものです。ファイルがなければ、クライアントは空のレジストリを受け取ります。呼び出しが終わった後に、その呼び出しのカスタムペイロードと順番どおりに送られ、何度呼び出しても 1 回のコンフィグレーションにつき 1 回だけです。名前やフォルダーとして使えない場合は `bad_argument`、コンフィグレーション以外では `wrong_phase`、サーバー自身が送るレジストリには `denied` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 420 | 1.22 | net | `modded_clients` | `modded_clients` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* folder_ptr, size_t folder_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 接続。 |
+| `registry` | `str` | レジストリの名前。例: `mymod:gem_type`。 |
+| `folder` | `str` | 各名前空間の中のフォルダー。例: `mymod/gem_type`。 |
 
 成功時は 0 を返します。
