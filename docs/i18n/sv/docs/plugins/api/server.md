@@ -258,7 +258,7 @@ Returnerar 0 vid framgång.
 
 ## server_settings
 
-Inställningarna som servern kör med nu, efter namnen i `server.properties`. Ett kommando eller hanterings-API:t kan ha ändrat en sedan servern startade.
+Inställningarna som servern kör med nu, efter namnen i `server.properties`. Ett kommando eller hanterings-API:t kan ha ändrat en sedan servern startade. Alla inställningar som vanilla känner till finns med, utom lösenord, nycklar och liknande.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

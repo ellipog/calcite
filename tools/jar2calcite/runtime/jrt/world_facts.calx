@@ -1,0 +1,160 @@
+module jrt.world_facts
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_data.{block_table}
+import jrt.chunk_host.{chunk_field}
+import jrt.classes.{NULL_POINTER_EXCEPTION}
+import jrt.entity_host.{entities_in, raw_of}
+import jrt.entries.{entry_key}
+import jrt.locations.{block_spot, new_location, spot}
+import jrt.materials.{material_ref}
+import jrt.players.{uuid_of}
+import jrt.searches.{points}
+import jrt.sets.{fixed_set}
+import jrt.vm.{Vm}
+import jrt.world_state.{change, says}
+import jrt.worlds.{STOPS, id_of, state_in, top_block}
+import std.nbt.{Tag}
+
+// What else there's to know of a world: what burns in it forever, how many of its block entities do
+// something each tick, where lightning goes, and which of the game's experiments it has.
+
+/// No world here was made with one.
+//@ org/bukkit/World.hasBonusChest()Z
+pub fn has_bonus_chest(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return false
+}
+
+//@ org/bukkit/World.setHardcore(Z)V
+pub fn set_hardcore(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    let now = (try says(mut vm, this, "settings", "hardcore")).as_int() ?? 0
+    if (now != 0) != on {
+        vm.host.log("WARN", "A plugin wants a world to be hardcore or not, which only server.properties says here")
+    }
+}
+
+/// The blocks fire never goes out on.
+//@ org/bukkit/World.getInfiniburn()Ljava/util/Collection;
+pub fn infiniburn(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let kind = (try says(mut vm, this, "settings", "dimension_type")).as_str() ?? String()
+    let tag = match kind {
+        "minecraft:the_nether" => "minecraft:infiniburn_nether",
+        "minecraft:the_end" => "minecraft:infiniburn_end",
+        _ => "minecraft:infiniburn_overworld",
+    }
+    var out: List<Ref> = []
+    let ids: List<String> = vm.host.bags.tagged("block", String(tag)) ?? List<String>()
+    for id in ids {
+        let o = material_ref(mut vm, id)
+        if o != NULL {
+            out.push(o)
+        }
+    }
+    return try fixed_set(mut vm, out, false)
+}
+
+// The blocks whose entities the server ticks, besides signs and shulker boxes.
+const TICKING: str = "furnace blast_furnace smoker brewing_stand hopper jukebox daylight_detector beacon beehive bee_nest bell campfire soul_campfire conduit crafter creaking_heart end_gateway spawner trial_spawner vault sculk_sensor calibrated_sculk_sensor sculk_shrieker sculk_catalyst moving_piston potent_sulfur"
+
+fn ticks(block: String) -> bool {
+    return block.ends_with("_sign") or block.ends_with("shulker_box") or TICKING.split(" ").any(|n| n == block)
+}
+
+//@ org/bukkit/World.getTickableTileEntityCount()I
+pub fn ticking_count(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let id = try id_of(vm, this)
+    let LongArray(all) = try says(mut vm, this, "chunks", "loaded") else return 0
+    let table = block_table(mut vm)
+    var n = 0
+    for k in all {
+        let IntArray(places) = chunk_field(vm.host, id, i32.wrap(k), i32.wrap(k >> 32), "contents", "block_entities") else continue
+        for i in 0..places.len() / 3 {
+            let state = try state_in(mut vm, this, (places[i * 3], places[i * 3 + 1], places[i * 3 + 2]))
+            if ticks(table.value.name_of(state).trim_prefix("minecraft:").copy()) {
+                n += 1
+            }
+        }
+    }
+    return n
+}
+
+// Lightning.
+
+/// How far off a lightning rod draws it, in blocks.
+const ROD_REACH: i32 = 128
+
+// The server's number for the height map of anything that isn't air.
+const ANYTHING: i32 = 1
+
+// The nearest rod with nothing above it.
+fn nearest_rod(vm: mut Vm, world: Ref, from: (i32, i32, i32)) -> (i32, i32, i32)? ! Thrown {
+    var nearest = 0i64
+    var best: (i32, i32, i32)? = none
+    for (_, at) in try points(mut vm, world, from, [String("minecraft:lightning_rod")], ROD_REACH, -1) {
+        let (dx, dy, dz) = (i64(at.0 - from.0), i64(at.1 - from.1), i64(at.2 - from.2))
+        let far = dx * dx + dy * dy + dz * dz
+        if best != none and far >= nearest {
+            continue
+        }
+        if (try top_block(mut vm, world, at.0, at.2, ANYTHING)) == at.1 {
+            nearest = far
+            best = some(at)
+        }
+    }
+    return best
+}
+
+//@ org/bukkit/World.findLightningRod(Lorg/bukkit/Location;)Lorg/bukkit/Location;
+pub fn find_rod(vm: mut Vm, this: Ref, from: Ref) -> Ref ! Thrown {
+    try vm.not_null(from)
+    let place = try block_spot(vm, from)
+    let at = (try nearest_rod(mut vm, this, place)) else return NULL
+    return new_location(mut vm, this, (f64(at.0), f64(at.1), f64(at.2)), 0.0, 0.0)
+}
+
+/// Where lightning in a column goes instead: on a rod, or on somebody in the open near it. Null for
+/// neither.
+//@ org/bukkit/World.findLightningTarget(Lorg/bukkit/Location;)Lorg/bukkit/Location;
+pub fn find_target(vm: mut Vm, this: Ref, from: Ref) -> Ref ! Thrown {
+    try vm.not_null(from)
+    let (x, _, z) = try block_spot(vm, from)
+    let y = (try top_block(mut vm, this, x, z, STOPS)) + 1
+    if let at = try nearest_rod(mut vm, this, (x, y, z)) {
+        return new_location(mut vm, this, (f64(at.0), f64(at.1 + 1), f64(at.2)), 0.0, 0.0)
+    }
+    let id = try id_of(vm, this)
+    let near = entities_in(vm.host, id, some((f64(x) - 3.0, f64(y) - 3.0, f64(z) - 3.0, f64(x) + 4.0, f64(y) + 1000.0, f64(z) + 4.0)))
+    var open: List<(i32, i32, i32)> = []
+    for s in near {
+        let at = (i32.saturate(s.info.place.x.floor()), i32.saturate(s.info.place.y.floor()), i32.saturate(s.info.place.z.floor()))
+        if s.info.living and s.info.kind != "minecraft:armor_stand" and (try top_block(mut vm, this, at.0, at.2, STOPS)) < at.1 {
+            open.push(at)
+        }
+    }
+    if open.is_empty() {
+        return NULL
+    }
+    let one = open[usize.wrap(vm.host.random_bits() % u64(open.len()))]
+    return new_location(mut vm, this, (f64(one.0), f64(one.1), f64(one.2)), 0.0, 0.0)
+}
+
+// What sculk hears.
+
+//@ org/bukkit/World.sendGameEvent(Lorg/bukkit/entity/Entity;Lorg/bukkit/GameEvent;Lorg/bukkit/util/Vector;)V
+pub fn send_game_event(vm: mut Vm, this: Ref, by: Ref, event: Ref, at: Ref) ! Thrown {
+    if event == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"org.bukkit.GameEvent.getKey()\" because \"gameEvent\" is null")
+    }
+    if at == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"org.bukkit.util.Vector.getX()\" because \"vector\" is null")
+    }
+    let (x, y, z) = try spot(vm, at)
+    var fields = [("event", Tag.String(try entry_key(vm, event))), ("at", Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))].to_list()
+    if by != NULL {
+        if let raw = raw_of(vm.host, try uuid_of(vm, by)) {
+            fields.push(("by", Tag.Long(i64.wrap(raw))))
+        }
+    }
+    _ = try change(mut vm, this, "game_event", fields)
+}

@@ -1,0 +1,637 @@
+/// Checks the events of raids, borders, the difficulty, searches for structures, and of blocks that do
+/// something by themselves or for a player (CAL-2839) on a live server, natively and on Wasmtime: targets,
+/// sculk, vaults, locks, shears and beacons. Each that can be is let be, stopped, and changed.
+module test.plugin_machine_events
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import protocol.wire.{Writer}
+import protocol.play.{ServerboundContainerClick, ServerboundContainerClose}
+import protocol.state.{State}
+import server.i18n.{Locale}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import storage.players.{PlayerFiles}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, named, open_server, packet, stopped, use_on}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+import world.pos.{BlockPos}
+
+// What it does with a block goes by the block two below: red concrete cancels, blue concrete changes it,
+// and a gold block has a stick tried as the key.
+const WARDER: str = #"
+import calcite.{AbiError, BlockPos, GlobalCtx, LOG_LEVEL_INFO, RegionCtx, Vec3, World}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "warder", api: "1.21")
+pub struct Warder {
+    difficulty: Difficulty
+    border: Border
+    locate: Locate
+    raid: Raid
+    strike: Strike
+    hears: Hears
+    vault: Vault
+    loot: Loot
+    lock: Lock
+    shear: Shear
+    effect: Effect
+    pay: Pay
+}
+
+fn bad() -> AbiError {
+    return AbiError { code: -1 }
+}
+
+fn field(e: Event, name: str) -> Tag {
+    return if let v = e.fields.find(name) { v.copy() } else { Tag.End }
+}
+
+fn text(e: Event, name: str) -> String {
+    if let Tag.String(said) = field(e, name) { return said }
+    return String("-")
+}
+
+fn whoever(e: Event) -> str {
+    return if e.fields.contains("actor") { "somebody" } else { "nobody" }
+}
+
+fn stack(tag: Tag) -> String {
+    let Tag.Compound(of) = tag else return String("-")
+    let Tag.String(id) = of.find("id") else return String("-")
+    let count = if let n = of.find("count") { n.as_int() ?? 1 } else { 1 }
+    return "{count}x{id.trim_prefix("minecraft:")}"
+}
+
+fn stacks(tag: Tag) -> String {
+    let Tag.List(all) = tag else return String("none")
+    var names: List<String> = []
+    for each in all { names.push(stack(each)) }
+    return names.join(" ")
+}
+
+fn one(id: str) -> Tag {
+    var all: LinkedMap<String, Tag> = LinkedMap()
+    all.insert("id", Tag.String(String(id)))
+    all.insert("count", Tag.Int(1))
+    return Tag.Compound(all)
+}
+
+@on("difficulty_change")
+pub fn difficulty(ctx: GlobalCtx, e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "difficulty {e.get<i32>("difficulty") ?? -1} {text(e, "reason")} by {whoever(e)}")
+}
+
+// It never gets 77 wide nor has its center at x 5, 88 is 90 at once, and x 6 is 7.
+@on("border_change")
+pub fn border(ctx: GlobalCtx, given: Event) ! AbiError {
+    var e = given.copy()
+    let what = text(e, "what")
+    let was = e.get<f64>("was") else fail bad()
+    let size = e.get<f64>("size") else fail bad()
+    let ticks = e.get<i64>("ticks") else fail bad()
+    let from = e.get<Vec3>("from") else fail bad()
+    let to = e.get<Vec3>("to") else fail bad()
+    try ctx.log(LOG_LEVEL_INFO, "border {what} {i64.saturate(was)} > {i64.saturate(size)} in {ticks} at {i64.saturate(from.x)} {i64.saturate(from.z)} > {i64.saturate(to.x)} {i64.saturate(to.z)}")
+    if what == "size" and size == 77.0 { try Event.cancel(ctx, true) }
+    if what == "size" and size == 88.0 {
+        try e.set(ctx, "size", 90.0)
+        try e.set(ctx, "ticks", 0i64)
+    }
+    if what == "center" and to.x == 5.0 { try Event.cancel(ctx, true) }
+    if what == "center" and to.x == 6.0 { try e.set(ctx, "to", Vec3 { x: 7.0, y: 0.0, z: 8.0 }) }
+}
+
+// Nobody finds a mansion, and an igloo is always at the same place.
+@on("structure_locate")
+pub fn locate(ctx: GlobalCtx, e: Event) ! AbiError {
+    let from = e.get<BlockPos>("from") else fail bad()
+    let radius = e.get<i32>("radius") else fail bad()
+    let Tag.List(all) = field(e, "structures") else fail bad()
+    var names: List<String> = []
+    for each in all { if let Tag.String(id) = each { names.push(id.copy()) } }
+    let said = names.join(" ")
+    try ctx.log(LOG_LEVEL_INFO, "locate {said} from {from.x},{from.y},{from.z} in {radius}")
+    if said == "minecraft:mansion" { try Event.cancel(ctx, true) }
+    if said == "minecraft:igloo" {
+        var found: LinkedMap<String, Tag> = LinkedMap()
+        found.insert("structure", Tag.String("minecraft:igloo"))
+        found.insert("pos", Tag.IntArray([300, 70, 400]))
+        try ctx.event_set_field("found", to_bytes(Tag.Compound(found)))
+    }
+}
+
+// No raid of three waves, which an easy world has, begins.
+@on("raid_change")
+pub fn raid(ctx: GlobalCtx, e: Event) ! AbiError {
+    let Tag.Compound(of) = field(e, "raid") else fail bad()
+    let waves = if let n = of.find("waves") { n.as_int() ?? -1 } else { -1 }
+    let Tag.String(status) = of.find("status") else fail bad()
+    let what = text(e, "what")
+    let raiders = if let Tag.List(all) = field(e, "raiders") { "{all.len()} raiders" } else { String("no list") }
+    let leader = if e.fields.contains("leader") { "led" } else { "not led" }
+    try ctx.log(LOG_LEVEL_INFO, "raid {what} of {waves} {status} {text(e, "reason")}| by {whoever(e)}, {raiders}, {leader}")
+    if what == "trigger" and waves == 3 { try Event.cancel(ctx, true) }
+}
+
+fn mark(ctx: RegionCtx, e: Event) -> String ! AbiError {
+    let at = e.get<BlockPos>("pos") else fail bad()
+    let world = if let w = e.get<u64>("world") { World { raw: w } } else { try ctx.world_by_name("minecraft:overworld") }
+    return try ctx.block_state_name(try ctx.block_get(world, BlockPos { x: at.x, y: at.y - 2, z: at.z }))
+}
+
+// Logs it, cancels it where there's red concrete, and says whether it's to be changed.
+fn told(ctx: RegionCtx, what: str, e: Event, more: String) -> bool ! AbiError {
+    let at = e.get<BlockPos>("pos") else fail bad()
+    try ctx.log(LOG_LEVEL_INFO, "{what} {at.x},{at.y},{at.z} {more}")
+    let sign = try mark(ctx, e)
+    if sign == "minecraft:red_concrete" { try Event.cancel(ctx, true) }
+    return sign == "minecraft:blue_concrete"
+}
+
+@on("target_hit")
+pub fn strike(ctx: RegionCtx, e: Event) ! AbiError {
+    let signal = e.get<i32>("signal") else fail bad()
+    let thing = if e.get<i64>("entity") == none { "nothing" } else { "something" }
+    if try told(ctx, "target", e, "{e.get<i32>("side") ?? -1} hit by {thing}: {signal}") { try ctx.event_set_field("signal", to_bytes(Tag.Int(3))) }
+}
+
+@on("block_hears")
+pub fn hears(ctx: RegionCtx, e: Event) ! AbiError {
+    if text(e, "event") != "minecraft:block_activate" { return }
+    let at = e.get<BlockPos>("pos") else fail bad()
+    let heard = e.get<bool>("hears") else fail bad()
+    try ctx.log(LOG_LEVEL_INFO, "hears {at.x},{at.y},{at.z} {heard} by {whoever(e)}")
+    if (try mark(ctx, e)) == "minecraft:red_concrete" { try ctx.event_set_field("hears", to_bytes(Tag.Byte(0))) }
+}
+
+@on("vault_change")
+pub fn vault(ctx: RegionCtx, e: Event) ! AbiError {
+    let what = text(e, "what")
+    let shown = if what == "display" and e.fields.contains("item") { "an item" } else { "none" }
+    let blue = try told(ctx, "vault", e, "{what} {text(e, "was")} > {text(e, "state")} by {whoever(e)}, {shown}")
+    if blue and what == "display" { try ctx.event_set_field("item", to_bytes(one("minecraft:gold_ingot"))) }
+}
+
+@on("block_loot")
+pub fn loot(ctx: RegionCtx, e: Event) ! AbiError {
+    let many = if let Tag.List(all) = field(e, "items") { all.len() } else { 0 }
+    if try told(ctx, "loot", e, "{text(e, "table")} {if many > 0 { "something" } else { "nothing" }} by {whoever(e)}") {
+        try ctx.event_set_field("items", to_bytes(Tag.List([one("minecraft:diamond")])))
+    }
+}
+
+@on("lock_check")
+pub fn lock(ctx: RegionCtx, e: Event) ! AbiError {
+    let at = e.get<BlockPos>("pos") else fail bad()
+    try ctx.log(LOG_LEVEL_INFO, "lock {at.x},{at.y},{at.z} {e.get<i32>("result") ?? -1} {stack(field(e, "item"))} {text(e, "sound")}")
+    match try mark(ctx, e) {
+        "minecraft:red_concrete" => {
+            try ctx.event_set_field("result", to_bytes(Tag.Int(2)))
+            try ctx.event_set_field("sound", to_bytes(Tag.String("")))
+        },
+        "minecraft:blue_concrete" => try ctx.event_set_field("result", to_bytes(Tag.Int(1))),
+        "minecraft:gold_block" => try ctx.event_set_field("item", to_bytes(one("minecraft:stick"))),
+        _ => {},
+    }
+}
+
+@on("block_shear")
+pub fn shear(ctx: RegionCtx, e: Event) ! AbiError {
+    if try told(ctx, "shear", e, "{stack(field(e, "item"))} in {e.get<i32>("hand") ?? -1} gives {stacks(field(e, "items"))}") {
+        try ctx.event_set_field("items", to_bytes(Tag.List([one("minecraft:gold_nugget")])))
+    }
+}
+
+@on("beacon_effect")
+pub fn effect(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.Compound(of) = field(e, "effect") else fail bad()
+    let Tag.String(id) = of.find("id") else fail bad()
+    let ticks = if let n = of.find("duration") { n.as_int() ?? -1 } else { -1 }
+    if try told(ctx, "effect", e, "{id} for {ticks} {if e.get<bool>("primary") ?? false { "first" } else { "second" }}") {
+        var more: LinkedMap<String, Tag> = of.copy()
+        more.insert("amplifier", Tag.Byte(3))
+        try ctx.event_set_field("effect", to_bytes(Tag.Compound(more)))
+    }
+}
+
+@on("beacon_change")
+pub fn pay(ctx: RegionCtx, e: Event) ! AbiError {
+    if try told(ctx, "pay", e, "{text(e, "primary")}|{text(e, "secondary")}| {e.get<bool>("consume") ?? false}") {
+        try ctx.event_set_field("primary", to_bytes(Tag.String("minecraft:haste")))
+        try ctx.event_set_field("consume", to_bytes(Tag.Byte(0)))
+    }
+}
+"#
+
+// The X of each of the three places, farther apart than a beacon of one layer reaches.
+const LEFT: i32 = 4
+const STOPPED: i32 = 36
+const CHANGED: i32 = 68
+
+// What the server's process says of each thing that's wrong, all of which it tells at once.
+const WRONG: str = "wrong: "
+
+fn check(okay: bool, reason: String) {
+    if not okay { println("{WRONG}{reason}") }
+}
+
+fn started(dir: String, wasm: bool) -> Rig {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: join(dir.copy(), "universe"), trusted: [String("warder")] }
+    settings.budgets.tick_ms = 5000
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    let net = Net.new()!
+    let (v, ready) = load_vanilla_data_for(host)
+    let world = join(dir, "world")
+    var server = open_server(v, net, RsaKey.generate(1024), world.copy(), true)
+    make_dir_all("{world}/players/data")!
+    server.open_saving(PlayerFiles { folder: "{world}/players/data" }, world)
+    server.install_plugins(ready)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+// Adds what the plugin said since the last time to `lines`.
+fn listen(rig: mut Rig, lines: mut List<String>) {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    for n in d.host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => lines.push(text.copy()),
+            Notice.Faulted(f) => panic("a plugin fault in {f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+}
+
+// Ticks till the plugin has said something that starts with `front`, and gives that line, or nothing.
+fn heard(rig: mut Rig, lines: mut List<String>, front: String, most: i32) -> String {
+    var i = 0
+    while i < most {
+        listen(mut rig, mut lines)
+        for line in lines { if line.starts_with(front) { return line.copy() } }
+        rig.tick_n(5)
+        i += 5
+    }
+    check(false, "nothing said of {front} in {most} ticks, only:\n{lines[..lines.len().min(40)].copy().join("\n")}")
+    return String()
+}
+
+fn says(rig: mut Rig, lines: mut List<String>, line: String) {
+    _ = heard(mut rig, mut lines, line, 40)
+}
+
+fn answers(rig: mut Rig, question: String, reply: str) {
+    let said = answer(mut rig, question.copy())
+    check(said.contains(reply), "{question} says {said} and not {reply}")
+}
+
+fn holds(rig: mut Rig, x: i32, y: i32, z: i32, block: String) -> bool {
+    return answer(mut rig, "execute if block {x} {y} {z} minecraft:{block}").contains("Test passed")
+}
+
+fn mark(rig: mut Rig, x: i32, y: i32, z: i32) {
+    if x >= CHANGED { rig.console("setblock {x} {y - 2} {z} minecraft:blue_concrete") }
+    else if x >= STOPPED { rig.console("setblock {x} {y - 2} {z} minecraft:red_concrete") }
+}
+
+fn goes(rig: mut Rig, steve: usize, x: i32, z: i32) {
+    rig.console("tp Steve {x}.5 -60 {z}.5 180 0")
+    rig.accept_pending(steve)
+    rig.tick_n(2)
+}
+
+fn exercise(dir: String, runtime: String) {
+    var rig = started(dir, runtime == "wasm")
+    var lines: List<String> = []
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule advance_weather false", "gamerule random_tick_speed 0", "time set 6000"] { rig.console(String(c)) }
+    rig.tick_n(20)
+    let steve = rig.join(String("Steve"))
+    for c in ["op Steve", "gamemode creative Steve"] { rig.console(String(c)) }
+    // Farther than players keep chunks ticking on this server.
+    rig.console(String("forceload add 0 0 95 63"))
+    goes(mut rig, steve, 20, 20)
+    rig.tick_n(5)
+
+    difficulties(mut rig, mut lines)
+    borders(mut rig, mut lines)
+    searches(mut rig, mut lines)
+    targets(mut rig, mut lines)
+    sculk(mut rig, mut lines)
+    vaults(mut rig, steve, mut lines)
+    locks(mut rig, steve, mut lines)
+    shears(mut rig, steve, mut lines)
+    beacons(mut rig, steve, mut lines)
+    raids(mut rig, steve, mut lines)
+
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+    println("{runtime}: difficulty, borders, searches, targets, sculk, vaults, locks, shears, beacons and raids told of, stopped and changed")
+}
+
+fn difficulties(rig: mut Rig, lines: mut List<String>) {
+    rig.console(String("difficulty hard"))
+    rig.tick_n(3)
+    listen(mut rig, mut lines)
+    let said = lines.filter(|l| l.starts_with("difficulty 3 command by nobody")).len()
+    check(said == 3, "three worlds got hard, and {said} were told of: {lines.join("; ")}")
+    lines.clear()
+    rig.console(String("difficulty hard"))
+    rig.tick_n(3)
+    listen(mut rig, mut lines)
+    check(not lines.any(|l| l.starts_with("difficulty ")), String("a difficulty that stays was told of"))
+}
+
+fn borders(rig: mut Rig, lines: mut List<String>) {
+    lines.clear()
+    rig.console(String("worldborder set 1000"))
+    says(mut rig, mut lines, String("border size 59999968 > 1000 in 0 at 0 0 > 0 0"))
+    answers(mut rig, String("worldborder get"), "1000 block")
+    rig.console(String("worldborder set 77"))
+    says(mut rig, mut lines, String("border size 1000 > 77 in 0 "))
+    answers(mut rig, String("worldborder get"), "1000 block")
+    rig.console(String("worldborder set 88 100"))
+    says(mut rig, mut lines, String("border size 1000 > 88 in 2000 "))
+    answers(mut rig, String("worldborder get"), "90 block")
+    rig.console(String("worldborder center 5 0"))
+    says(mut rig, mut lines, String("border center 90 > 90 in 0 at 0 0 > 5 0"))
+    rig.console(String("worldborder center 6 0"))
+    says(mut rig, mut lines, String("border center 90 > 90 in 0 at 0 0 > 6 0"))
+    lines.clear()
+    rig.console(String("worldborder set 60 2"))
+    says(mut rig, mut lines, String("border size 90 > 60 in 40 at 7 8 > 7 8"))
+    _ = heard(mut rig, mut lines, String("border finish 90 > 60 in "), 100)
+    answers(mut rig, String("worldborder get"), "60 block")
+    rig.console(String("worldborder center 0 0"))
+    rig.console(String("worldborder set 59999968"))
+}
+
+fn searches(rig: mut Rig, lines: mut List<String>) {
+    lines.clear()
+    answers(mut rig, String("execute positioned 10 64 20 run locate structure minecraft:igloo"), "[300, ~, 400]")
+    says(mut rig, mut lines, String("locate minecraft:igloo from 10,64,20 in 100"))
+    answers(mut rig, String("execute positioned 0 64 0 run locate structure minecraft:mansion"), "Could not find")
+    says(mut rig, mut lines, String("locate minecraft:mansion from 0,64,0 in 100"))
+}
+
+// An arrow falls on the middle of each target.
+fn targets(rig: mut Rig, lines: mut List<String>) {
+    lines.clear()
+    for x in [LEFT, STOPPED, CHANGED] {
+        rig.console("setblock {x} -60 8 minecraft:target")
+        mark(mut rig, x, -60, 8)
+    }
+    for x in [LEFT, STOPPED, CHANGED] { rig.console("summon minecraft:arrow {x}.5 -57 8.5 \{Motion:[0.0d,-1.0d,0.0d]\}") }
+    var most: List<i32> = [0, 0, 0]
+    for _ in 0..12 {
+        rig.tick()
+        for (i, x) in [LEFT, STOPPED, CHANGED].enumerate() {
+            for power in [3, 15] { if holds(mut rig, x, -60, 8, "target[power={power}]") { most[i] = most[i].max(power) } }
+        }
+    }
+    for x in [LEFT, STOPPED, CHANGED] { says(mut rig, mut lines, "target {x},-60,8 1 hit by something: 15") }
+    check(most == [15, 0, 3], "the targets gave {most}")
+    rig.console(String("kill @e[type=minecraft:arrow]"))
+}
+
+// An empty dispenser clicks, 6 blocks from a sensor.
+fn sculk(rig: mut Rig, lines: mut List<String>) {
+    lines.clear()
+    for x in [LEFT, STOPPED] {
+        rig.console("setblock {x} -60 40 minecraft:sculk_sensor")
+        mark(mut rig, x, -60, 40)
+        rig.console("setblock {x + 6} -60 40 minecraft:dispenser[facing=up]")
+    }
+    rig.tick_n(60)
+    for x in [LEFT, STOPPED] { rig.console("setblock {x + 6} -60 41 minecraft:redstone_block") }
+    var woke: List<i32> = []
+    for _ in 0..30 {
+        rig.tick()
+        for x in [LEFT, STOPPED] {
+            if not woke.contains(x) and holds(mut rig, x, -60, 40, String("sculk_sensor[sculk_sensor_phase=active]")) { woke.push(x) }
+        }
+    }
+    for x in [LEFT, STOPPED] { says(mut rig, mut lines, "hears {x},-60,40 true by nobody") }
+    check(woke == [LEFT], "the sensors at {woke} heard, and not only the first")
+}
+
+fn use(rig: mut Rig, steve: usize, x: i32, y: i32, z: i32) {
+    let sequence = i32.wrap(rig.now)
+    rig.send(steve, use_on(BlockPos { x: x, y: y, z: z }, sequence))
+    rig.tick_n(3)
+}
+
+// The first vault keeps what it has where its loot is cancelled, and opens later; the second doesn't even
+// wake; and the third shows gold and gives a diamond.
+fn vaults(rig: mut Rig, steve: usize, lines: mut List<String>) {
+    lines.clear()
+    for x in [LEFT, STOPPED, CHANGED] {
+        mark(mut rig, x, -60, 20)
+        rig.console("setblock {x} -60 20 minecraft:vault[facing=north]")
+    }
+    rig.console(String("item replace entity Steve weapon.mainhand with minecraft:trial_key"))
+    goes(mut rig, steve, STOPPED, 22)
+    _ = heard(mut rig, mut lines, "vault {STOPPED},-60,20 state inactive > active by nobody, none", 60)
+    rig.tick_n(25)
+    check(holds(mut rig, STOPPED, -60, 20, String("vault[vault_state=inactive]")), String("the vault the plugin kept asleep woke"))
+
+    goes(mut rig, steve, LEFT, 22)
+    _ = heard(mut rig, mut lines, "vault {LEFT},-60,20 state inactive > active by nobody, none", 60)
+    _ = heard(mut rig, mut lines, "vault {LEFT},-60,20 display active > active by nobody, an item", 60)
+    check(holds(mut rig, LEFT, -60, 20, String("vault[vault_state=active]")), String("the vault left alone didn't wake"))
+    rig.console("setblock {LEFT} -62 20 minecraft:red_concrete")
+    use(mut rig, steve, LEFT, -60, 20)
+    _ = heard(mut rig, mut lines, "loot {LEFT},-60,20 minecraft:chests/trial_chambers/reward something by somebody", 5)
+    check(holds(mut rig, LEFT, -60, 20, String("vault[vault_state=active]")), String("the vault whose loot was cancelled opened"))
+    answers(mut rig, "data get block {LEFT} -60 20 server_data.rewarded_players", "Found no elements")
+    rig.console("setblock {LEFT} -62 20 minecraft:stone")
+    use(mut rig, steve, LEFT, -60, 20)
+    _ = heard(mut rig, mut lines, "vault {LEFT},-60,20 state active > unlocking by somebody, none", 5)
+    _ = heard(mut rig, mut lines, "vault {LEFT},-60,20 state unlocking > ejecting by nobody, none", 60)
+    rig.tick_n(45)
+    check(answer(mut rig, "execute positioned {LEFT}.5 -60 20.5 if entity @e[type=item,distance=..8]").contains("Test passed"), String("the vault left alone gave nothing"))
+    rig.console(String("kill @e[type=item]"))
+
+    goes(mut rig, steve, CHANGED, 22)
+    _ = heard(mut rig, mut lines, "vault {CHANGED},-60,20 display active > active by nobody, an item", 100)
+    rig.tick_n(2)
+    answers(mut rig, "data get block {CHANGED} -60 20 shared_data.display_item.id", "minecraft:gold_ingot")
+    use(mut rig, steve, CHANGED, -60, 20)
+    _ = heard(mut rig, mut lines, "vault {CHANGED},-60,20 state unlocking > ejecting by nobody, none", 60)
+    rig.tick_n(45)
+    answers(mut rig, "execute positioned {CHANGED}.5 -60 20.5 if entity @e[type=item,distance=..8]", "Count: 1")
+    answers(mut rig, "data get entity @e[type=item,limit=1] Item.id", "minecraft:diamond")
+    rig.console(String("kill @e[type=item]"))
+    rig.console(String("item replace entity Steve weapon.mainhand with minecraft:air"))
+    goes(mut rig, steve, 20, 20)
+}
+
+// Whether the chest Steve uses at `x` opens, which he shuts again.
+fn opens(rig: mut Rig, steve: usize, x: i32) -> bool {
+    let before = rig.clients[steve].container
+    goes(mut rig, steve, x, 30)
+    use(mut rig, steve, x, -60, 28)
+    let now = rig.clients[steve].container
+    if now == before { return false }
+    rig.send(steve, packet(ServerboundContainerClose { container_id: now }, State.Play))
+    rig.tick_n(2)
+    return true
+}
+
+// A locked chest stays shut, and one without a lock too where a plugin says so; one opens by what a plugin
+// says, and one by the key it has tried.
+fn locks(rig: mut Rig, steve: usize, lines: mut List<String>) {
+    lines.clear()
+    for x in [LEFT, STOPPED, CHANGED, CHANGED + 6] {
+        let locked = if x == STOPPED { "" } else { "\{lock:\{items:\"minecraft:stick\"\}\}" }
+        mark(mut rig, x, -60, 28)
+        rig.console("setblock {x} -60 28 minecraft:chest{locked}")
+    }
+    rig.console("setblock {CHANGED + 6} -62 28 minecraft:gold_block")
+    rig.tick_n(3)
+    check(not opens(mut rig, steve, LEFT), String("a locked chest opened"))
+    check(not opens(mut rig, steve, STOPPED), String("a chest the plugin kept shut opened"))
+    check(opens(mut rig, steve, CHANGED), String("a locked chest the plugin opened stayed shut"))
+    check(opens(mut rig, steve, CHANGED + 6), String("a locked chest stayed shut for the key the plugin tried"))
+    for x in [LEFT, STOPPED, CHANGED, CHANGED + 6] { says(mut rig, mut lines, "lock {x},-60,28 0 - minecraft:block.chest.locked") }
+}
+
+fn shears(rig: mut Rig, steve: usize, lines: mut List<String>) {
+    lines.clear()
+    rig.console(String("item replace entity Steve weapon.mainhand with minecraft:shears"))
+    for x in [LEFT, STOPPED, CHANGED] {
+        rig.console("setblock {x} -60 34 minecraft:pumpkin")
+        mark(mut rig, x, -60, 34)
+        goes(mut rig, steve, x, 37)
+        use(mut rig, steve, x, -60, 34)
+        says(mut rig, mut lines, "shear {x},-60,34 1xshears in 0 gives 4xpumpkin_seeds")
+        let carved = holds(mut rig, x, -60, 34, String("carved_pumpkin"))
+        check(carved == (x != STOPPED), "whether the pumpkin at {x} is carved: {carved}")
+        let near = "execute positioned {x}.5 -60 34.5"
+        if x == STOPPED { answers(mut rig, "{near} if entity @e[type=item,distance=..6]", "Test failed") }
+        if x == LEFT { answers(mut rig, "{near} run data get entity @e[type=item,distance=..6,limit=1] Item.id", "minecraft:pumpkin_seeds") }
+        if x == CHANGED { answers(mut rig, "{near} run data get entity @e[type=item,distance=..6,limit=1] Item.id", "minecraft:gold_nugget") }
+    }
+    rig.console(String("kill @e[type=item]"))
+}
+
+// Steve pays each beacon an ingot for speed: the first gives it, the second takes nothing, and the third
+// gives haste and leaves the ingot. Then each has speed set, which only the first gives as it is.
+fn beacons(rig: mut Rig, steve: usize, lines: mut List<String>) {
+    lines.clear()
+    for x in [LEFT, STOPPED, CHANGED] {
+        rig.console("fill {x - 1} -60 49 {x + 1} -60 51 minecraft:iron_block")
+        mark(mut rig, x, -59, 50)
+        rig.console("setblock {x} -59 50 minecraft:beacon")
+    }
+    rig.console("data get block {LEFT} -59 50 Levels")
+    rig.tick_n(170)
+    for x in [LEFT, STOPPED, CHANGED] {
+        rig.console(String("item replace entity Steve weapon.mainhand with minecraft:iron_ingot"))
+        goes(mut rig, steve, x, 53)
+        let before = rig.clients[steve].container
+        use(mut rig, steve, x, -59, 50)
+        let menu = rig.clients[steve].container
+        check(menu != before, "the beacon at {x} didn't open")
+        // The first slot of the hotbar comes after the payment and the 27 of the inventory.
+        let state = rig.clients[steve].state_id
+        rig.send(steve, packet(ServerboundContainerClick { container_id: menu, state_id: state, slot: 28, button: 0, input: 1, rest: [0u8, 0u8] }, State.Play))
+        rig.tick_n(2)
+        var w = Writer.new()
+        w.bool(true)
+        w.varint(0)
+        w.bool(false)
+        rig.send(steve, named(String("set_beacon"), w))
+        rig.tick_n(2)
+        says(mut rig, mut lines, "pay {x},-59,50 minecraft:speed|| true")
+        check(not rig.clients[steve].closed, "Steve was thrown out at the beacon at {x}")
+        rig.send(steve, packet(ServerboundContainerClose { container_id: menu }, State.Play))
+        rig.tick_n(2)
+        let kept = answer(mut rig, "data get entity @e[type=item,limit=1] Item.id").contains("minecraft:iron_ingot") or answer(mut rig, String("data get entity Steve Inventory")).contains("minecraft:iron_ingot")
+        check(kept == (x != LEFT), "whether the ingot for the beacon at {x} is left: {kept}")
+        rig.console(String("kill @e[type=item]"))
+        rig.console(String("clear Steve"))
+        let has = answer(mut rig, "data get block {x} -59 50 primary_effect")
+        let wanted = if x == LEFT { "\"minecraft:speed\"" } else if x == STOPPED { "Found no elements" } else { "\"minecraft:haste\"" }
+        check(has.contains(wanted), "the beacon at {x} has {has} and not {wanted}")
+    }
+    for x in [LEFT, STOPPED, CHANGED] {
+        lines.clear()
+        rig.console("data merge block {x} -59 50 \{primary_effect:\"minecraft:speed\"\}")
+        goes(mut rig, steve, x, 53)
+        rig.console(String("effect clear Steve"))
+        _ = heard(mut rig, mut lines, "effect {x},-59,50 minecraft:speed for 180 first", 200)
+        rig.tick_n(2)
+        let has = answer(mut rig, String("data get entity Steve active_effects"))
+        check(has.contains("minecraft:speed") == (x != STOPPED), "by the beacon at {x} Steve has {has}")
+        check(has.contains("amplifier: 3b") == (x == CHANGED), "by the beacon at {x} Steve has {has}")
+    }
+    for x in [LEFT, STOPPED, CHANGED] { rig.console("setblock {x} -59 50 minecraft:air") }
+    rig.console(String("effect clear Steve"))
+}
+
+// A village of one: the raid of an easy world never begins, and that of a normal one sends a wave, and
+// goes with the game rule.
+fn raids(rig: mut Rig, steve: usize, lines: mut List<String>) {
+    rig.console(String("setblock 48 -60 30 minecraft:white_bed[facing=north,part=foot]"))
+    rig.console(String("setblock 48 -60 29 minecraft:white_bed[facing=north,part=head]"))
+    rig.console(String("summon minecraft:villager 47.5 -60 30.5 \{PersistenceRequired:1b,Tags:[\"host\"]\}"))
+    goes(mut rig, steve, 44, 30)
+    for _ in 0..40 {
+        rig.tick_n(5)
+        if answer(mut rig, String("data get entity @e[tag=host,limit=1] Brain.memories")).contains("minecraft:home") { break }
+    }
+    lines.clear()
+    rig.console(String("difficulty easy"))
+    rig.console(String("effect give Steve minecraft:bad_omen 1000 0"))
+    _ = heard(mut rig, mut lines, String("raid trigger of 3 ongoing | by somebody, no list, not led"), 700)
+    rig.tick_n(320)
+    listen(mut rig, mut lines)
+    check(not lines.any(|l| l.starts_with("raid wave")), String("a raid the plugin cancelled sent a wave"))
+    lines.clear()
+    rig.console(String("difficulty normal"))
+    rig.console(String("effect give Steve minecraft:bad_omen 1000 0"))
+    _ = heard(mut rig, mut lines, String("raid trigger of 5 ongoing | by somebody, no list, not led"), 700)
+    let wave = heard(mut rig, mut lines, String("raid wave of 5 ongoing | by nobody, "), 700)
+    check(wave.ends_with(" raiders, led") and not wave.contains(" 0 raiders"), wave)
+    rig.console(String("gamerule raids false"))
+    says(mut rig, mut lines, String("raid stop of 5 ongoing rule| by nobody, no list, not led"))
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_MACHINE_EVENTS_DIR") {
+        exercise(dir, variable("CALCITE_MACHINE_EVENTS_RUNTIME") ?? String("native"))
+        return
+    }
+    let prebuilt = variable("CALCITE_MACHINE_EVENTS_FIXTURES")
+    let publish = "CALCITE_BUILD_MACHINE_EVENTS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["warder"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            assert(build_plugin(dir.copy(), "warder", String(WARDER), "\"events\", \"world_write\", \"whole_world\"", runtime == "wasm", "1.21"), "building warder needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            // Native libraries stay mapped till the process that loaded them exits.
+            let child = Command.new(current_exe()).arg("plugin_machine_events").env("CALCITE_MACHINE_EVENTS_DIR", dir.copy()).env("CALCITE_MACHINE_EVENTS_RUNTIME", String(runtime)).output()!
+            assert(child.status.success() and not child.text().contains(WRONG), "{runtime}: {child.text()}{child.error_text()}")
+            print(child.text())
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

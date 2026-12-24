@@ -258,7 +258,7 @@ int32_t calcite_v1_access_change(uint64_t ctx, uint32_t list, const uint8_t* ent
 
 ## server_settings
 
-服务器当前使用的设置，以 `server.properties` 中的名称表示。服务器启动后，命令或管理 API 可能已更改其中某项。
+服务器当前使用的设置，以 `server.properties` 中的名称表示。服务器启动后，命令或管理 API 可能已更改其中某项。包含原版的所有设置，但不包括密码、密钥等内容。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
