@@ -2628,3 +2628,17 @@ Un jugador está a punto de meter un pez, un ajolote, un renacuajo o un cubo de 
 | `item` | `item` | no | El cubo que lleva en la mano. |
 | `result` | `item` | no | El cubo con el mob dentro. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | La mano que sostiene el cubo. |
+
+## recipe_discover
+
+Un jugador está a punto de recibir en su libro de recetas una receta que no tenía. Si se cancela, no se añade.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 196 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `recipe` | `str` | no | El ID de la receta. |
+| `notify` | `bool` | sí | Si el cliente se lo muestra al jugador. |

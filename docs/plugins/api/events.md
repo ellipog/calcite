@@ -2628,3 +2628,17 @@ A player is about to take a fish, an axolotl, a tadpole or a sulfur cube into a 
 | `item` | `item` | no | The bucket they hold. |
 | `result` | `item` | no | The bucket with the mob in it. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand that holds the bucket. |
+
+## recipe_discover
+
+A player is about to get a recipe in their recipe book that they didn't have. Cancelling keeps it out.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 196 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `recipe` | `str` | no | The recipe's ID. |
+| `notify` | `bool` | yes | Whether their client shows them. |

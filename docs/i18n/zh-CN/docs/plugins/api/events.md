@@ -2628,3 +2628,17 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `item` | `item` | 否 | 玩家手中的桶。 |
 | `result` | `item` | 否 | 装有生物的桶。 |
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 持桶的手。 |
+
+## recipe_discover
+
+玩家即将在配方书中获得一个此前没有的配方。取消后不会加入。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 196 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `recipe` | `str` | 否 | 配方 ID。 |
+| `notify` | `bool` | 是 | 客户端是否向玩家显示提示。 |

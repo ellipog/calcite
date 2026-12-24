@@ -2628,3 +2628,17 @@ En spiller er i ferd med å ta en fisk, en aksolotl, et rumpetroll eller en svov
 | `item` | `item` | nei | Bøtta spilleren holder. |
 | `result` | `item` | nei | Bøtta med moben i. |
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som holder bøtta. |
+
+## recipe_discover
+
+En spiller er i ferd med å få en oppskrift i oppskriftsboka som de ikke hadde. Avbrytes hendelsen, kommer den ikke inn.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 196 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `recipe` | `str` | nei | ID-en til oppskriften. |
+| `notify` | `bool` | ja | Om klienten viser det til spilleren. |

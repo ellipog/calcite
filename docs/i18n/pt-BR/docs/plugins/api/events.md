@@ -2628,3 +2628,17 @@ Um jogador está prestes a colocar um peixe, um axolote, um girino ou um cubo de
 | `item` | `item` | não | O balde que o jogador segura. |
 | `result` | `item` | não | O balde com o mob dentro. |
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão que segura o balde. |
+
+## recipe_discover
+
+Um jogador está prestes a receber no livro de receitas uma receita que não tinha. Cancelar impede que ela entre.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 196 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `recipe` | `str` | não | O ID da receita. |
+| `notify` | `bool` | sim | Se o cliente mostra isso ao jogador. |

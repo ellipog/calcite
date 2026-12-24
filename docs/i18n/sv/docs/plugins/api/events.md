@@ -2628,3 +2628,17 @@ En spelare är på väg att ta upp en fisk, en axolotl, ett grodyngel eller en s
 | `item` | `item` | nej | Hinken spelaren håller. |
 | `result` | `item` | nej | Hinken med moben i. |
 | `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som håller hinken. |
+
+## recipe_discover
+
+En spelare är på väg att få ett recept i receptboken som de inte hade. Avbryts händelsen kommer det inte in.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 196 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `recipe` | `str` | nej | Receptets id. |
+| `notify` | `bool` | ja | Om klienten visar det för spelaren. |
