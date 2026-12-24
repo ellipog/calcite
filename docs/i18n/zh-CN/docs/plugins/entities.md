@@ -201,7 +201,6 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `memory` | 让有大脑的生物永久记住某事，或忘掉它。 | `name`，例如 `minecraft:home`，以及与存档形式相同的 `value`；省略则为忘掉。 |
 | `goals_out` | 在生物加载期间去掉它的目标：某个 `name` 的、占用某项 `controls` 的，或全部。 | `name`，与 `get_goals` 中相同，以及 `controls`：1 移动、2 看向、4 跳跃、8 攻击对象，相加。 |
 | `goal` | 在生物的目标中为插件自己运行的目标保留一个位置。当它想运行（`wants`）并占有其控制时，`priority` 数值更大的目标得不到这些控制。 | 插件自选的编号 `id`、`priority`、`controls` 和 `wants`。`gone` 放弃该位置。 |
-| `combat` | 更改生物最近受到的伤害记录，死亡消息由这些记录组成。 | `entries`，用来替换现有记录的伤害列表；`add`，再加一次伤害，可能会开始战斗；或 `reset`，全部忘记。伤害的形式与 `get_combat` 给出的相同。 |
 
 以下操作适用于玩家：
 
@@ -270,7 +269,6 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_hangs` | 1；若这样更改后画或物品展示框会掉落则为 0。 | 展示框用 `Facing`，画用 `facing` 或 `variant`，与各自保存的写法相同。 |
 | `get_viewers` | `viewers`，客户端中有它的玩家的 UUID，以及 `by_default`。 | |
 | `get_guards` | `guards`，各种防护会从某次伤害中减去多少。 | `type` 和 `amount`。 |
-| `get_combat` | 生物最近受到的伤害：`entries` 中每一项有 `type`、`amount`、当时已坠落的距离 `distance`，可能还有造成者的 UUID `by` 和 `direct`，以及坠落开始之处 `from`。`fall` 是列表中被认为导致坠落的那一项的位置。还有 `fighting`、`hurt`、以刻为单位的 `duration`、上次受伤时它的刻数 `last`、现在会得到的死亡消息 `message`，以及现在坠落会从何处开始的 `from`。 | |
 | `get_sees` | 1；插件对玩家隐藏了它时为 0。 | `uuid`。 |
 | `get_client` | 服务器所知的玩家客户端信息，例如 `brand`、`address`、`input` 和 `idle_ms`。 | |
 | `get_respawn` | 玩家的床或重生锚会让其在哪里重生：`dimension`、`at`、`yaw` 和 `pitch`。 | |

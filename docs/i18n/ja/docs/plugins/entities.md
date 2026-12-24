@@ -201,7 +201,6 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `memory` | 脳を持つモブに何かをずっと覚えさせるか、忘れさせます。 | `minecraft:home` のような `name` と、保存データと同じ形の `value`。忘れさせるときは `value` を省きます。 |
 | `goals_out` | 読み込まれている間、モブからゴールを取り除きます。`name` のもの、`controls` のどれかを使うもの、またはすべてです。 | `get_goals` と同じ `name` と、`controls`（1 移動、2 視線、4 ジャンプ、8 標的の合計）。 |
 | `goal` | プラグイン自身が動かすゴールのために、モブのゴールの中に場所を取ります。`wants` で操作を持っている間、`priority` の数がより大きいゴールはその操作を得られません。 | プラグインが選ぶ番号 `id`、`priority`、`controls`、`wants`。`gone` で場所を手放します。 |
-| `combat` | 生き物が最近受けたダメージの記録を変えます。死亡メッセージはこの記録から作られます。 | 今の記録と置き換えるダメージのリスト `entries`、戦闘を始めることもあるダメージを 1 つ加える `add`、またはすべて忘れる `reset`。ダメージの形は `get_combat` と同じです。 |
 
 プレイヤー用のもの：
 
@@ -270,7 +269,6 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_hangs` | 1。これを変えると絵画や額縁が落ちるなら 0。 | 額縁なら `Facing`、絵画なら `facing` か `variant`。それぞれの保存データと同じ形です。 |
 | `get_viewers` | クライアントがそれを持っているプレイヤーの UUID `viewers` と、`by_default`。 | |
 | `get_guards` | あるダメージを各種の防御がどれだけ減らすかを示す `guards`。 | `type` と `amount`。 |
-| `get_combat` | 生き物が最近受けたダメージ。`entries` のそれぞれに `type`、`amount`、それまでに落ちた距離 `distance`、場合によっては与えた相手の UUID `by` と `direct`、落下が始まった場所 `from` があります。`fall` は落下の原因とされるもののリスト内の位置です。ほかに `fighting`、`hurt`、tick 単位の `duration`、最後にダメージを受けたときの tick `last`、今の記録での死亡メッセージ `message`、今落ちるとしたら始まる場所 `from`。 | |
 | `get_sees` | 1。プラグインがプレイヤーから隠しているものは 0。 | `uuid`。 |
 | `get_client` | `brand`、`address`、`input`、`idle_ms` など、プレイヤーのクライアントについてサーバーが知っていること。 | |
 | `get_respawn` | プレイヤーのベッドやアンカーでリスポーンする場所。`dimension`、`at`、`yaw`、`pitch`。 | |

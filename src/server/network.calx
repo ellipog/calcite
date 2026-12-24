@@ -367,7 +367,7 @@ import world.minecart.{Minecart, is_minecart_kind}
 import world.rails.{CartOutput, is_rail, rail_shape}
 import world.tnt.{PrimedTnt}
 import world.item_entity.{INFINITE_PICKUP_DELAY, ItemEntity}
-import world.combat.{Blame, CombatEntry, CombatTracker, WATER_FALL, display_name_typed, entity_display_name, fall_location_names, item_display_name, localized_death_message, stack_display_name, without_clicks}
+import world.combat.{Blame, CombatEntry, CombatTracker, WATER_FALL, display_name_typed, entity_display_name, item_display_name, localized_death_message, stack_display_name, without_clicks}
 import world.inside.{Acted, box_clip, BlockEffect, bubble_open_above, Collector, FIRE_IGNITE, fluid_effects, fluid_met, FREEZE, GatewayExit, GatewayMove, Inside, inside_told, intersected, LAVA_IGNITE, Movement, PortalProcess, Touched, touch_block, Travel as PortalWay}
 import world.drops.{award_experience, checked_roll, clone_with_block_entity, get_drops_at_or_throw, holds_items, loot_too_deep, modify_stack_exploring_or_throw, roll_exploring, roll_exploring_or_throw, set_stack_component, with_block_entity_data, loot_table_of as block_loot_table, pop_resource, spill_stack}
 import world.be_components.{collect_components, no_lock}
@@ -48259,7 +48259,6 @@ impl Network {
                 }
                 return done
             },
-            "combat" => return self.plugin_combat_act(picked, d, m),
             // The place a plugin keeps among a mob's goals for one that it runs itself, or the end of it.
             "goal" => {
                 let Picked.Entity(_, id) = picked else return refused
@@ -50089,7 +50088,6 @@ impl Network {
                 out.insert(String("values"), Tag.List(values))
                 return LiveAnswer.Done(Tag.Compound(out))
             },
-            "get_combat" => return self.plugin_combat(who),
             "get_hangs" => {
                 let Tag.Compound(m) = with else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a compound")
                 let Picked.Entity(d, id) = who else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not one that hangs")
@@ -50382,175 +50380,6 @@ impl Network {
 
     fn rained_on(mut self, d: usize, x: i32, y: i32, z: i32) -> bool {
         return if let ok(wet) = self.levels[d].raining_at(x, y, z) { wet } else { false }
-    }
-
-    // `get_combat`: what hurt someone living lately, `CombatTracker`, what a death message would say of it,
-    // and where a fall would begin now (CAL-2839).
-    fn plugin_combat(mut self, who: Picked) -> LiveAnswer {
-        var d: usize = 0
-        var id = 0
-        var now = 0
-        var tracker = CombatTracker()
-        var victim: Component? = none
-        var by: (i64, i64)? = none
-        var is_by_player = false
-        var falls: u8? = none
-        match who {
-            Picked.Player(slot) => {
-                let bx = self.connections[slot] else return LiveAnswer.Later
-                let c = bx.value else return LiveAnswer.Later
-                d = c.player.dim
-                if not self.entities_in(d) { return LiveAnswer.Later }
-                now = c.player.own_ticks
-                tracker = c.player.combat.copy()
-                if let p = c.profile { victim = some(self.player_name(p)) }
-                if let u = c.player.hurt_by_player {
-                    by = some(u)
-                    is_by_player = true
-                } else if let (other, _) = c.player.hurt_by_mob {
-                    if let u = self.uuid_with(d, other) { by = some((u.most, u.least)) }
-                }
-                falls = self.fall_location(c)
-            },
-            Picked.Entity(at, number) => {
-                let bx = self.entities[at] else return LiveAnswer.Later
-                let es = bx.value else return LiveAnswer.Later
-                d = at
-                id = number
-                if es.list.is_mob(id) {
-                    let mob = es.list.mob(id)
-                    now = mob.living.body.tick_count
-                    if let kept = mob.living.combat { tracker = kept.copy() }
-                    is_by_player = mob.living.hurt_by_player != none
-                    by = if is_by_player { mob.living.hurt_by_player } else { mob.living.hurt_by_mob }
-                    if let (x, y, z) = mob.living.last_climbable {
-                        falls = some(self.levels[d].fall_location_at(x, y, z))
-                    } else if mob.living.body.in_water {
-                        falls = some(WATER_FALL)
-                    }
-                } else if not es.list.is_stand(id) {
-                    return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not one that lives")
-                }
-            },
-        }
-        if not self.living_ready(d) { return LiveAnswer.Refused(STATUS_NOT_FOUND, "not ready") }
-        let lf = self.living_facts.take() else return LiveAnswer.Refused(STATUS_NOT_FOUND, "not ready")
-        let places = fall_location_names()
-        var entries = List<Tag>()
-        for e in tracker.entries {
-            var out = JavaHashMap<String, Tag>()
-            let name = if e.kind >= 0 and usize.wrap(e.kind) < lf.damage.names.len() { lf.damage.names[usize.wrap(e.kind)].copy() } else { String("generic") }
-            out.insert(String("type"), Tag.Str(if name.contains(":") { name } else { "minecraft:{name}" }))
-            for (key, one) in [("by", e.cause), ("direct", e.direct)] {
-                if one >= 0 { if let u = self.uuid_with(d, one) { out.insert(String(key), Tag.IntArray(u.ints())) } }
-            }
-            out.insert(String("amount"), Tag.Float(e.damage))
-            if let at = e.fall_location { out.insert(String("from"), Tag.Str(String(places[usize(at)]))) }
-            out.insert(String("distance"), Tag.Float(e.fall_distance))
-            entries.push(Tag.Compound(out))
-        }
-        let worst = tracker.most_significant_fall(lf.damage)
-        self.living_facts = some(lf)
-        let (is_fighting, is_hurt, last) = tracker.told()
-        var out = JavaHashMap<String, Tag>()
-        out.insert(String("entries"), Tag.List(entries))
-        out.insert(String("fighting"), Tag.Byte(if is_fighting { 1 } else { 0 }))
-        out.insert(String("hurt"), Tag.Byte(if is_hurt { 1 } else { 0 }))
-        out.insert(String("duration"), Tag.Int(tracker.duration(now)))
-        out.insert(String("last"), Tag.Int(last))
-        if let at = worst { out.insert(String("fall"), Tag.Int(i32.wrap(at))) }
-        if let at = falls { out.insert(String("from"), Tag.Str(String(places[usize(at)]))) }
-        if let message = self.death_told(d, id, victim, tracker, by, is_by_player) { out.insert(String("message"), message.to_nbt()) }
-        return LiveAnswer.Done(Tag.Compound(out))
-    }
-
-    // The act `combat`: a hurt added to those that someone living had lately, other ones in their place,
-    // or none at all and out of combat (CAL-2839).
-    fn plugin_combat_act(mut self, who: Picked, d: usize, m: JavaHashMap<String, Tag>) -> LiveAnswer {
-        let refused = LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no act combat for it")
-        if not self.living_ready(d) { return LiveAnswer.Refused(STATUS_NOT_FOUND, "not ready") }
-        var added: (CombatEntry, bool)? = none
-        if m.contains("add") {
-            let Tag.Compound(e) = m["add"] else return refused
-            added = self.plugin_hurt(e)
-            if added == none { return LiveAnswer.Refused(STATUS_NOT_FOUND, "no such damage type") }
-        }
-        var others: List<CombatEntry>? = none
-        if m.contains("entries") {
-            let Tag.List(all) = m["entries"] else return refused
-            var given = List<CombatEntry>()
-            for one in all {
-                let Tag.Compound(e) = one else return refused
-                let (entry, _) = self.plugin_hurt(e) else return LiveAnswer.Refused(STATUS_NOT_FOUND, "no such damage type")
-                given.push(entry)
-            }
-            others = some(given)
-        }
-        let is_reset = m.contains("reset")
-        match who {
-            Picked.Player(slot) => {
-                var con = self.take_conn(slot) else return refused
-                let (now, is_alive) = (con.player.own_ticks, player_alive(con))
-                if is_reset {
-                    if con.player.combat.reset(now) {
-                        let duration = con.player.combat.duration(now)
-                        self.send(mut con, ClientboundPlayerCombatEnd { duration: duration }, State.Play)
-                    }
-                }
-                if let all = others { con.player.combat.entries = all }
-                if let (entry, is_living) = added {
-                    let (ended, is_entered) = con.player.combat.record(entry, now, is_alive, is_living)
-                    if let duration = ended { self.send(mut con, ClientboundPlayerCombatEnd { duration: duration }, State.Play) }
-                    if is_entered { self.send(mut con, ClientboundPlayerCombatEnter {}, State.Play) }
-                }
-                self.put_conn(slot, con)
-            },
-            Picked.Entity(_, id) => {
-                var es = self.take_entities(d)
-                let lent = if es.list.is_mob(id) { es.list.lend_mob(id) } else { none }
-                if let own_mob = lent {
-                    var mob = own_mob
-                    var kept = mob.living.combat.take() ?? CombatTracker()
-                    let now = mob.living.body.tick_count
-                    if is_reset { _ = kept.reset(now) }
-                    if let all = others { kept.entries = all }
-                    if let (entry, is_living) = added { _ = kept.record(entry, now, mob.living.alive(), is_living) }
-                    mob.living.combat = some(kept)
-                    es.list.give_back_mob(mob)
-                }
-                self.put_entities(d, es)
-            },
-        }
-        return LiveAnswer.Done(Tag.End)
-    }
-
-    // A hurt as a plugin names it, and whether someone living caused it. None where there's no such type.
-    fn plugin_hurt(mut self, m: JavaHashMap<String, Tag>) -> (CombatEntry, bool)? {
-        let kind = if let lf = self.living_facts { lf.damage.id_named(text_field(m, "type") ?? String("minecraft:generic")) } else { -1 }
-        if kind < 0 { return none }
-        // By their UUIDs, as `get_combat` has them.
-        let cause = if let u = uuid_field(m, "by") { self.uuid_picked(u) } else { none }
-        let direct = if let u = uuid_field(m, "direct") { self.uuid_picked(u) } else { none }
-        var is_living = false
-        if let by = cause {
-            is_living = match by {
-                Picked.Player(_) => true,
-                Picked.Entity(d, id) => if let bx = self.entities[d] { if let es = bx.value { es.list.is_mob(id) or es.list.is_stand(id) } else { false } } else { false },
-            }
-        }
-        var from: u8? = none
-        if let said = text_field(m, "from") {
-            let places = fall_location_names()
-            for i in 0..places.len() { if said == places[i] { from = some(u8.wrap(i)) } }
-        }
-        return some((CombatEntry {
-            kind: kind,
-            cause: if let by = cause { self.picked_id(by) } else { -1 },
-            direct: if let by = direct { self.picked_id(by) } else { -1 },
-            damage: float_field(m, "amount", 0.0f32),
-            fall_location: from,
-            fall_distance: float_field(m, "distance", 0.0f32),
-        }, is_living))
     }
 
     // The UUID of the entity or player whose entity ID in the level `d` is `id`.
@@ -64611,15 +64440,10 @@ impl Network {
     // where `by_player`, `getPlayerInAnyDimension`, else anything living in any level (CAL-701).
     // None where the damage types aren't read.
     fn mob_death_message(mut self, d: usize, id: i32, combat: CombatTracker, hurt_by: (i64, i64)?, by_player: bool) -> Component? {
-        return self.death_told(d, id, none, combat, hurt_by, by_player)
-    }
-
-    // `mob_death_message`, or that of the player whose name shows as `named`.
-    fn death_told(mut self, d: usize, id: i32, named: Component?, combat: CombatTracker, hurt_by: (i64, i64)?, by_player: bool) -> Component? {
         let lf = self.living_facts.take() else return none
         let es = self.take_entities(d)
-        var victim = named.copy() ?? Component.literal(String())
-        if named == none and es.list.is_mob(id) {
+        var victim = Component.literal(String())
+        if es.list.is_mob(id) {
             victim = self.mob_shown(d, mob_display_name(es.list.mob(id)), es.list.mob(id))
         }
         let c = self.named_now(es, d, combat, none)
