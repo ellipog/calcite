@@ -1,0 +1,582 @@
+module jrt.xml_dates
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.big_decimal.{Decimal, decimal_of, new_decimal}
+import jrt.calendar.{days_to, month_length}
+import jrt.classes.{GREGORIAN_CALENDAR, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, QNAME, XML_CALENDAR, XML_CALENDAR_IMPL, XML_DATATYPES_IMPL}
+import jrt.old_dates.{DATE_FIELD, DST_OFFSET, ERA, HOUR_OF_DAY, MILLISECOND, MINUTE, MONTH, SECOND, YEAR, ZONE_OFFSET, calendar_get, calendar_init_zone, default_zone, set_clock, time_zone_called}
+import jrt.vm.{Vm}
+import jrt.xml_names.{init_in}
+import std.bigint.{BigInt}
+
+// `javax.xml.datatype`: the dates of XML Schema, read and written by its rules, and as Java's documentation has them.
+// `xml_spans.calx` has its spans of time.
+
+/// Where the schema's own types are.
+pub const SCHEMA: str = "http://www.w3.org/2001/XMLSchema"
+
+/// A field that isn't set, `DatatypeConstants.FIELD_UNDEFINED`.
+pub const NOT_SET: i32 = i32.MIN
+
+// prims of a date: its fields. refs: the digits of its second behind the point, or null for one that has none.
+const Y: usize = 0
+const MO: usize = 1
+const D: usize = 2
+const H: usize = 3
+const MI: usize = 4
+const S: usize = 5
+const Z: usize = 6
+const PART: usize = 0
+const NAMES: [str; 7] = ["Year", "Month", "Day", "Hour", "Minute", "Second", "Timezone"]
+
+// The widest a zone can be, in minutes.
+const WIDEST: i32 = 14 * 60
+
+// What `compare` gives.
+const LESSER: i32 = -1
+const EQUAL: i32 = 0
+const GREATER: i32 = 1
+const NOT_KNOWN: i32 = 2
+
+// The fields, with the zone in minutes ahead of UTC.
+struct Fields {
+    n: [i32; 7] = [NOT_SET; 7]
+    part: String? = none
+}
+
+//@ javax/xml/datatype/DatatypeFactory.newInstance()Ljavax/xml/datatype/DatatypeFactory;
+//@ javax/xml/datatype/DatatypeFactory.newDefaultInstance()Ljavax/xml/datatype/DatatypeFactory;
+pub fn new_datatypes(vm: mut Vm) -> Ref {
+    return vm.new_object(XML_DATATYPES_IMPL)
+}
+
+fn illegal(vm: mut Vm, why: String) -> Thrown {
+    return vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, why)
+}
+
+fn put_part(vm: mut Vm, o: Ref, part: String?) {
+    let kept = if let digits = part { vm.new_text(digits.copy()) } else { NULL }
+    vm.put_r(o, PART, kept)
+}
+
+fn made_of(vm: mut Vm, f: Fields) -> Ref {
+    let o = vm.new_object(XML_CALENDAR_IMPL)
+    for i in 0..7usize { vm.put_i(o, i, f.n[i]) }
+    put_part(mut vm, o, f.part.copy())
+    return o
+}
+
+fn fields_of(vm: Vm, o: Ref) -> Fields ! Thrown {
+    try vm.not_null(o)
+    var f = Fields()
+    for i in 0..7usize { f.n[i] = vm.peek_i(o, i) }
+    let part = vm.peek_r(o, PART)
+    if part != NULL { f.part = some(try vm.text(part)) }
+    return f
+}
+
+// Reading.
+
+fn is_digits(s: String) -> bool {
+    return not s.is_empty() and s.to_bytes().all(|c| c >= b'0' and c <= b'9')
+}
+
+fn two_digits(s: String) -> i32? {
+    return if s.len() == 2 and is_digits(s) { i32.parse(s) } else { none }
+}
+
+// `+01:00`, in minutes.
+fn zone_in(s: String) -> i32? {
+    if s.len() != 6 or s.to_bytes()[3] != b':' or not (s.starts_with("+") or s.starts_with("-")) { return none }
+    let hours = two_digits(s[1..3].copy()) else return none
+    let minutes = two_digits(s[4..].copy()) else return none
+    if minutes > 59 { return none }
+    return some((hours * 60 + minutes) * (if s.starts_with("-") { -1 } else { 1 }))
+}
+
+// A year has four digits or more, and none too many before them. One past nine digits isn't read.
+fn year_in(s: String) -> i32? {
+    let digits = s.trim_prefix("-")
+    if not is_digits(digits) or digits.len() < 4 or digits.len() > 9 or (digits.len() > 4 and digits.starts_with("0")) { return none }
+    let n = i32.parse(digits) else return none
+    return some(if s.starts_with("-") { -n } else { n })
+}
+
+// Sets a field to what was read, if something was.
+fn takes(f: mut Fields, at: usize, n: i32?) -> bool {
+    let had = n else return false
+    f.n[at] = had
+    return true
+}
+
+// `2026-12-24`, `2026-12`, `2026`, `--12-24`, `--12` or `---24`.
+fn date_in(s: String, f: mut Fields) -> bool {
+    if s.starts_with("---") { return takes(mut f, D, two_digits(s[3..].copy())) }
+    let is_yearless = s.starts_with("--")
+    let is_below = not is_yearless and s.starts_with("-")
+    let words = s.trim_prefix("--").trim_prefix("-").split("-")
+    var at = 0usize
+    if not is_yearless {
+        if not takes(mut f, Y, year_in(if is_below { "-{words[0]}" } else { words[0].copy() })) { return false }
+        at = 1
+    }
+    if words.len() > 2 + at or (words.len() > at and not takes(mut f, MO, two_digits(words[at].copy()))) { return false }
+    return words.len() <= at + 1 or takes(mut f, D, two_digits(words[at + 1].copy()))
+}
+
+// `12:34:56.789`.
+fn time_in(s: String, f: mut Fields) -> bool {
+    let words = s.split(":")
+    if words.len() != 3 or not takes(mut f, H, two_digits(words[0].copy())) or not takes(mut f, MI, two_digits(words[1].copy())) { return false }
+    var second = words[2].copy()
+    if let (whole, part) = words[2].split_once(".") {
+        if not is_digits(part.copy()) { return false }
+        f.part = some(part.copy())
+        second = whole.copy()
+    }
+    return takes(mut f, S, two_digits(second))
+}
+
+fn day_most(year: i32, month: i32) -> i32 {
+    // Without a year it may be a leap year.
+    return if month == NOT_SET { 31 } else { month_length(if year == NOT_SET { 2000i64 } else { i64(year) }, month) }
+}
+
+fn is_within(n: i32, least: i32, most: i32) -> bool {
+    return n == NOT_SET or (n >= least and n <= most)
+}
+
+fn can_be(f: Fields) -> bool {
+    return f.n[Y] != 0 and is_within(f.n[MO], 1, 12) and is_within(f.n[D], 1, day_most(f.n[Y], f.n[MO])) and is_within(f.n[H], 0, 23) and
+        is_within(f.n[MI], 0, 59) and is_within(f.n[S], 0, 59) and is_within(f.n[Z], -WIDEST, WIDEST)
+}
+
+fn read(text: String) -> Fields? {
+    var f = Fields()
+    var rest = text.copy()
+    if text.ends_with("Z") {
+        f.n[Z] = 0
+        rest = text[..text.len() - 1].copy()
+    } else if text.len() > 6 and [b'+', b'-'].contains(text.to_bytes()[text.len() - 6]) {
+        if let zone = zone_in(text[text.len() - 6..].copy()) {
+            f.n[Z] = zone
+            rest = text[..text.len() - 6].copy()
+        }
+    }
+    let is_read = if let (date, time) = rest.split_once("T") {
+        date_in(date.copy(), mut f) and f.n[Y] != NOT_SET and f.n[D] != NOT_SET and time_in(time.copy(), mut f)
+    } else if rest.contains(":") {
+        time_in(rest, mut f)
+    } else {
+        date_in(rest, mut f)
+    }
+    if not is_read { return none }
+    // Midnight can be written as the end of the day before it.
+    if f.n[H] == 24 and f.n[MI] == 0 and f.n[S] == 0 and (f.part.copy() ?? String()).replace("0", "").is_empty() {
+        f.n[H] = 0
+        if f.n[Y] != NOT_SET {
+            if not can_be(f) { return none }
+            f.n[D] += 1
+            if f.n[D] > day_most(f.n[Y], f.n[MO]) { f.n[D] = 1; f.n[MO] += 1 }
+            if f.n[MO] > 12 { f.n[MO] = 1; f.n[Y] = if f.n[Y] == -1 { 1 } else { f.n[Y] + 1 } }
+        }
+    }
+    return if can_be(f) { some(f) } else { none }
+}
+
+//@ javax/xml/datatype/DatatypeFactory.newXMLGregorianCalendar(Ljava/lang/String;)Ljavax/xml/datatype/XMLGregorianCalendar;
+pub fn calendar_read(vm: mut Vm, this: Ref, text: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let said = try vm.text(text)
+    let f = read(said.copy()) else fail illegal(mut vm, said)
+    return made_of(mut vm, f)
+}
+
+/// One with nothing set.
+//@ javax/xml/datatype/DatatypeFactory.newXMLGregorianCalendar()Ljavax/xml/datatype/XMLGregorianCalendar;
+pub fn calendar_empty(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return made_of(mut vm, Fields())
+}
+
+// One of the numbers a plugin gives, if they can be. The fraction is of a second, in thousandths.
+fn given(vm: mut Vm, this: Ref, n: [i32; 7], millis: i32) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let f = Fields { n: n, part: if millis == NOT_SET { none } else { some(three(millis)) } }
+    if not can_be(f) or not is_within(millis, 0, 999) {
+        fail illegal(mut vm, "Invalid values: year {n[Y]}, month {n[MO]}, day {n[D]}, hour {n[H]}, minute {n[MI]}, second {n[S]}, millisecond {millis}, timezone {n[Z]}")
+    }
+    return made_of(mut vm, f)
+}
+
+//@ javax/xml/datatype/DatatypeFactory.newXMLGregorianCalendar(IIIIIIII)Ljavax/xml/datatype/XMLGregorianCalendar;
+pub fn calendar_given(vm: mut Vm, this: Ref, year: i32, month: i32, day: i32, hour: i32, minute: i32, second: i32, millis: i32, zone: i32) -> Ref ! Thrown {
+    return try given(mut vm, this, [year, month, day, hour, minute, second, zone], millis)
+}
+
+//@ javax/xml/datatype/DatatypeFactory.newXMLGregorianCalendarDate(IIII)Ljavax/xml/datatype/XMLGregorianCalendar;
+pub fn calendar_given_date(vm: mut Vm, this: Ref, year: i32, month: i32, day: i32, zone: i32) -> Ref ! Thrown {
+    return try given(mut vm, this, [year, month, day, NOT_SET, NOT_SET, NOT_SET, zone], NOT_SET)
+}
+
+//@ javax/xml/datatype/DatatypeFactory.newXMLGregorianCalendarTime(IIII)Ljavax/xml/datatype/XMLGregorianCalendar;
+pub fn calendar_given_time(vm: mut Vm, this: Ref, hour: i32, minute: i32, second: i32, zone: i32) -> Ref ! Thrown {
+    return try given(mut vm, this, [NOT_SET, NOT_SET, NOT_SET, hour, minute, second, zone], NOT_SET)
+}
+
+fn shown(vm: mut Vm, from: Ref, field: usize) -> i32 ! Thrown {
+    return try calendar_get(mut vm, from, i32.wrap(field))
+}
+
+/// All of what a `GregorianCalendar` shows, with the zone it has at that time.
+//@ javax/xml/datatype/DatatypeFactory.newXMLGregorianCalendar(Ljava/util/GregorianCalendar;)Ljavax/xml/datatype/XMLGregorianCalendar;
+pub fn calendar_from(vm: mut Vm, this: Ref, from: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(from)
+    let year = try shown(mut vm, from, YEAR)
+    let is_below = (try shown(mut vm, from, ERA)) == 0
+    var f = Fields()
+    f.n[Y] = if is_below { -year } else { year }
+    f.n[MO] = (try shown(mut vm, from, MONTH)) + 1
+    f.n[D] = try shown(mut vm, from, DATE_FIELD)
+    f.n[H] = try shown(mut vm, from, HOUR_OF_DAY)
+    f.n[MI] = try shown(mut vm, from, MINUTE)
+    f.n[S] = try shown(mut vm, from, SECOND)
+    f.part = some(three(try shown(mut vm, from, MILLISECOND)))
+    let zone = try shown(mut vm, from, ZONE_OFFSET)
+    f.n[Z] = (zone + try shown(mut vm, from, DST_OFFSET)) / 60000
+    return made_of(mut vm, f)
+}
+
+// Writing.
+
+fn two(n: i32) -> String {
+    return if n < 10 { "0{n}" } else { "{n}" }
+}
+
+fn three(n: i32) -> String {
+    return if n < 10 { "00{n}" } else if n < 100 { "0{n}" } else { "{n}" }
+}
+
+// Which type of the schema has these fields, or none if none does.
+fn type_of(f: Fields) -> str? {
+    let has = f.n.map(|n| n != NOT_SET)
+    let has_time = has[H] and has[MI] and has[S]
+    let has_none = not has[H] and not has[MI] and not has[S]
+    return match (has[Y], has[MO], has[D]) {
+        (true, true, true) => if has_time { some("dateTime") } else if has_none { some("date") } else { none },
+        (false, false, false) => if has_time { some("time") } else { none },
+        (true, true, false) => if has_none { some("gYearMonth") } else { none },
+        (true, false, false) => if has_none { some("gYear") } else { none },
+        (false, true, true) => if has_none { some("gMonthDay") } else { none },
+        (false, true, false) => if has_none { some("gMonth") } else { none },
+        (false, false, true) => if has_none { some("gDay") } else { none },
+        _ => none,
+    }
+}
+
+fn written(f: Fields, kind: str) -> String {
+    let number = i64(f.n[Y]).abs()
+    let year = "{if f.n[Y] < 0 { "-" } else { "" }}{number:04}"
+    let time = "{two(f.n[H])}:{two(f.n[MI])}:{two(f.n[S])}{if (f.part.copy() ?? String()).is_empty() { "" } else { "." }}{f.part.copy() ?? String()}"
+    let (month, day) = (two(f.n[MO]), two(f.n[D]))
+    let body = match kind {
+        "dateTime" => "{year}-{month}-{day}T{time}",
+        "date" => "{year}-{month}-{day}",
+        "time" => time,
+        "gYearMonth" => "{year}-{month}",
+        "gYear" => year,
+        "gMonthDay" => "--{month}-{day}",
+        "gMonth" => "--{month}",
+        _ => "---{day}",
+    }
+    let ahead = i64(f.n[Z]).abs()
+    return if f.n[Z] == NOT_SET { body } else if ahead == 0 { "{body}Z" } else { "{body}{if f.n[Z] < 0 { "-" } else { "+" }}{two(i32.wrap(ahead / 60))}:{two(i32.wrap(ahead % 60))}" }
+}
+
+fn known_type(vm: mut Vm, f: Fields) -> str ! Thrown {
+    if let kind = type_of(f) { return kind }
+    fail vm.raise(ILLEGAL_STATE_EXCEPTION, "No XML Schema type has just these fields: {shown_fields(f)}")
+}
+
+fn shown_fields(f: Fields) -> String {
+    var all: List<String> = []
+    for i in 0..7usize { if f.n[i] != NOT_SET { all.push("{NAMES[i]} {f.n[i]}") } }
+    return if all.is_empty() { String("none") } else { all.join(", ") }
+}
+
+//@ javax/xml/datatype/XMLGregorianCalendar.toXMLFormat()Ljava/lang/String;
+//@ javax/xml/datatype/XMLGregorianCalendar.toString()Ljava/lang/String;
+pub fn calendar_written(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let f = try fields_of(vm, this)
+    let kind = try known_type(mut vm, f)
+    return vm.new_text(written(f, kind))
+}
+
+//@ javax/xml/datatype/XMLGregorianCalendar.getXMLSchemaType()Ljavax/xml/namespace/QName;
+pub fn calendar_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let f = try fields_of(vm, this)
+    let kind = try known_type(mut vm, f)
+    return try schema_name(mut vm, SCHEMA, kind)
+}
+
+/// A name in the schema.
+pub fn schema_name(vm: mut Vm, space: str, name: str) -> Ref ! Thrown {
+    let made = vm.new_object(QNAME)
+    let space_text = vm.new_text(String(space))
+    let words = vm.new_text(String(name))
+    try init_in(mut vm, made, space_text, words)
+    return made
+}
+
+//@ javax/xml/datatype/DatatypeConstants.*:Ljavax/xml/namespace/QName;
+pub fn type_named(vm: mut Vm, name: String) -> Ref ! Thrown {
+    return match name {
+        "DATETIME" => try schema_name(mut vm, SCHEMA, "dateTime"),
+        "TIME" => try schema_name(mut vm, SCHEMA, "time"),
+        "DATE" => try schema_name(mut vm, SCHEMA, "date"),
+        "GYEARMONTH" => try schema_name(mut vm, SCHEMA, "gYearMonth"),
+        "GMONTHDAY" => try schema_name(mut vm, SCHEMA, "gMonthDay"),
+        "GYEAR" => try schema_name(mut vm, SCHEMA, "gYear"),
+        "GMONTH" => try schema_name(mut vm, SCHEMA, "gMonth"),
+        "GDAY" => try schema_name(mut vm, SCHEMA, "gDay"),
+        "DURATION" => try schema_name(mut vm, SCHEMA, "duration"),
+        "DURATION_DAYTIME" => try schema_name(mut vm, "http://www.w3.org/2003/11/xpath-datatypes", "dayTimeDuration"),
+        _ => try schema_name(mut vm, "http://www.w3.org/2003/11/xpath-datatypes", "yearMonthDuration"),
+    }
+}
+
+// The fields.
+
+//@ javax/xml/datatype/XMLGregorianCalendar.getYear()I
+pub fn get_year(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, Y)
+}
+
+//@ javax/xml/datatype/XMLGregorianCalendar.getMonth()I
+pub fn get_month(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, MO)
+}
+
+//@ javax/xml/datatype/XMLGregorianCalendar.getDay()I
+pub fn get_day(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, D)
+}
+
+//@ javax/xml/datatype/XMLGregorianCalendar.getHour()I
+pub fn get_hour(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, H)
+}
+
+//@ javax/xml/datatype/XMLGregorianCalendar.getMinute()I
+pub fn get_minute(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, MI)
+}
+
+//@ javax/xml/datatype/XMLGregorianCalendar.getSecond()I
+pub fn get_second(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, S)
+}
+
+//@ javax/xml/datatype/XMLGregorianCalendar.getTimezone()I
+pub fn get_zone(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, Z)
+}
+
+// The first three digits of a fraction.
+fn millis_of(part: String) -> i32 {
+    let digits = "{part}000"
+    return i32.parse(digits[..3].copy()) ?? 0
+}
+
+//@ javax/xml/datatype/XMLGregorianCalendar.getMillisecond()I
+pub fn get_millisecond(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let f = try fields_of(vm, this)
+    return if let part = f.part { millis_of(part.copy()) } else { NOT_SET }
+}
+
+//@ javax/xml/datatype/XMLGregorianCalendar.getFractionalSecond()Ljava/math/BigDecimal;
+pub fn get_fraction(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let f = try fields_of(vm, this)
+    let part = f.part else return NULL
+    let n = BigInt.parse("0{part}") ?? BigInt.zero()
+    return new_decimal(mut vm, Decimal { n: n, scale: i32.wrap(part.len()) })
+}
+
+// Sets one field, `NOT_SET` for none.
+fn set_field(vm: mut Vm, this: Ref, field: usize, to: i32) ! Thrown {
+    try vm.not_null(this)
+    var f = Fields()
+    f.n[field] = to
+    if not can_be(f) {
+        fail illegal(mut vm, "Invalid value {to} for {NAMES[field]} field.")
+    }
+    vm.put_i(this, field, to)
+}
+
+//@ javax/xml/datatype/XMLGregorianCalendar.setYear(I)V
+pub fn set_year(vm: mut Vm, this: Ref, to: i32) ! Thrown {
+    try set_field(mut vm, this, Y, to)
+}
+
+//@ javax/xml/datatype/XMLGregorianCalendar.setMonth(I)V
+pub fn set_month(vm: mut Vm, this: Ref, to: i32) ! Thrown {
+    try set_field(mut vm, this, MO, to)
+}
+
+//@ javax/xml/datatype/XMLGregorianCalendar.setDay(I)V
+pub fn set_day(vm: mut Vm, this: Ref, to: i32) ! Thrown {
+    try set_field(mut vm, this, D, to)
+}
+
+//@ javax/xml/datatype/XMLGregorianCalendar.setHour(I)V
+pub fn set_hour(vm: mut Vm, this: Ref, to: i32) ! Thrown {
+    try set_field(mut vm, this, H, to)
+}
+
+//@ javax/xml/datatype/XMLGregorianCalendar.setMinute(I)V
+pub fn set_minute(vm: mut Vm, this: Ref, to: i32) ! Thrown {
+    try set_field(mut vm, this, MI, to)
+}
+
+//@ javax/xml/datatype/XMLGregorianCalendar.setSecond(I)V
+pub fn set_second(vm: mut Vm, this: Ref, to: i32) ! Thrown {
+    try set_field(mut vm, this, S, to)
+}
+
+//@ javax/xml/datatype/XMLGregorianCalendar.setTimezone(I)V
+pub fn set_zone(vm: mut Vm, this: Ref, to: i32) ! Thrown {
+    try set_field(mut vm, this, Z, to)
+}
+
+//@ javax/xml/datatype/XMLGregorianCalendar.setMillisecond(I)V
+pub fn set_millisecond(vm: mut Vm, this: Ref, to: i32) ! Thrown {
+    try vm.not_null(this)
+    if not is_within(to, 0, 999) {
+        fail illegal(mut vm, "Invalid value {to} for Millisecond field.")
+    }
+    put_part(mut vm, this, if to == NOT_SET { none } else { some(three(to)) })
+}
+
+//@ javax/xml/datatype/XMLGregorianCalendar.setFractionalSecond(Ljava/math/BigDecimal;)V
+pub fn set_fraction(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.not_null(this)
+    if to == NULL {
+        put_part(mut vm, this, none)
+        return
+    }
+    let plain = (try decimal_of(vm, to)).plain()
+    if not (plain == "0" or plain.starts_with("0.")) {
+        fail illegal(mut vm, "Invalid value {plain} for Fractional Second field.")
+    }
+    put_part(mut vm, this, some(plain.trim_prefix("0").trim_prefix(".").copy()))
+}
+
+//@ javax/xml/datatype/XMLGregorianCalendar.setTime(III)V
+pub fn set_time(vm: mut Vm, this: Ref, hour: i32, minute: i32, second: i32) ! Thrown {
+    try set_time_millis(mut vm, this, hour, minute, second, NOT_SET)
+}
+
+//@ javax/xml/datatype/XMLGregorianCalendar.setTime(IIII)V
+pub fn set_time_millis(vm: mut Vm, this: Ref, hour: i32, minute: i32, second: i32, millis: i32) ! Thrown {
+    try set_hour(mut vm, this, hour)
+    try set_minute(mut vm, this, minute)
+    try set_second(mut vm, this, second)
+    try set_millisecond(mut vm, this, millis)
+}
+
+//@ javax/xml/datatype/XMLGregorianCalendar.clear()V
+pub fn calendar_clear_all(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    for i in 0..7usize { vm.put_i(this, i, NOT_SET) }
+    vm.put_r(this, PART, NULL)
+}
+
+//@ javax/xml/datatype/XMLGregorianCalendar.isValid()Z
+pub fn calendar_can_be(vm: Vm, this: Ref) -> bool ! Thrown {
+    let f = try fields_of(vm, this)
+    return type_of(f) != none and can_be(f)
+}
+
+//@ javax/xml/datatype/XMLGregorianCalendar.clone()Ljava/lang/Object;
+pub fn calendar_copied(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let f = try fields_of(vm, this)
+    return made_of(mut vm, f)
+}
+
+// As a time.
+
+fn or_else(n: i32, other: i32) -> i64 {
+    return i64(if n == NOT_SET { other } else { n })
+}
+
+// Milliseconds on the clock it shows. What it doesn't have is as in 1970.
+fn clock_of(f: Fields) -> i64 {
+    // There's no year 0 in the schema, but there is where days are counted.
+    let year = or_else(f.n[Y], 1970)
+    let days = days_to(if year < 0 { year + 1 } else { year }, i32.wrap(or_else(f.n[MO], 1)), i32.wrap(or_else(f.n[D], 1)))
+    return (days * 86400 + or_else(f.n[H], 0) * 3600 + or_else(f.n[MI], 0) * 60 + or_else(f.n[S], 0)) * 1000 + i64(millis_of(f.part.copy() ?? String()))
+}
+
+/// The zone it's in, or the one so many minutes ahead if it has none, or else the server's.
+//@ javax/xml/datatype/XMLGregorianCalendar.getTimeZone(I)Ljava/util/TimeZone;
+pub fn calendar_zone_or(vm: mut Vm, this: Ref, other: i32) -> Ref ! Thrown {
+    let f = try fields_of(vm, this)
+    let minutes = if f.n[Z] == NOT_SET { other } else { f.n[Z] }
+    if minutes == NOT_SET { return default_zone(mut vm) }
+    let ahead = minutes.abs()
+    return time_zone_called(mut vm, if ahead == 0 { String("GMT") } else { "GMT{if minutes < 0 { "-" } else { "+" }}{two(ahead / 60)}:{two(ahead % 60)}" })
+}
+
+//@ javax/xml/datatype/XMLGregorianCalendar.toGregorianCalendar()Ljava/util/GregorianCalendar;
+pub fn calendar_to(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let f = try fields_of(vm, this)
+    let zone = try calendar_zone_or(mut vm, this, NOT_SET)
+    let c = vm.new_object(GREGORIAN_CALENDAR)
+    try calendar_init_zone(mut vm, c, zone)
+    try set_clock(mut vm, c, clock_of(f))
+    return c
+}
+
+// The order of the two if one without a zone is `minutes` ahead.
+fn order_in(a: Fields, b: Fields, minutes: i32) -> i32 {
+    let left = clock_of(a) - or_else(a.n[Z], minutes) * 60000
+    let right = clock_of(b) - or_else(b.n[Z], minutes) * 60000
+    if left != right { return if left < right { LESSER } else { GREATER } }
+    let (left_part, right_part) = (finer(a), finer(b))
+    return if left_part == right_part { EQUAL } else if left_part < right_part { LESSER } else { GREATER }
+}
+
+// Its order, by the schema: with a zone in one only, there's an order just if it holds in every zone there is.
+fn order(a: Fields, b: Fields) -> i32 {
+    if type_of(a) != type_of(b) { return NOT_KNOWN }
+    if (a.n[Z] == NOT_SET) == (b.n[Z] == NOT_SET) { return order_in(a, b, 0) }
+    let early = order_in(a, b, WIDEST)
+    return if early == order_in(a, b, -WIDEST) { early } else { NOT_KNOWN }
+}
+
+// The digits of a second past the third, without the zeros at the end, which are in order as text.
+fn finer(f: Fields) -> String {
+    var part = f.part.copy() ?? String()
+    while part.ends_with("0") { part = part[..part.len() - 1].copy() }
+    return if part.len() > 3 { part[3..].copy() } else { String() }
+}
+
+//@ javax/xml/datatype/XMLGregorianCalendar.compare(Ljavax/xml/datatype/XMLGregorianCalendar;)I
+pub fn calendar_compare(vm: Vm, this: Ref, other: Ref) -> i32 ! Thrown {
+    let a = try fields_of(vm, this)
+    let b = try fields_of(vm, other)
+    return order(a, b)
+}
+
+//@ javax/xml/datatype/XMLGregorianCalendar.equals(Ljava/lang/Object;)Z
+pub fn calendar_same(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    return other != NULL and vm.is_a(other, XML_CALENDAR) and (try calendar_compare(vm, this, other)) == EQUAL
+}
+
+//@ javax/xml/datatype/XMLGregorianCalendar.hashCode()I
+pub fn calendar_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let f = try fields_of(vm, this)
+    let millis = clock_of(f) - or_else(f.n[Z], 0) * 60000
+    return i32.wrap(millis ^ (millis >> 32))
+}

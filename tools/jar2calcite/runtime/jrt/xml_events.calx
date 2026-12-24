@@ -1,0 +1,147 @@
+module jrt.xml_events
+
+import jrt.xml_dom.{XMLNS, XML_SPACE}
+import jrt.xml_text.{Problem, Reader}
+
+// A document's pieces with their names worked out: which namespace each is in, and an end for every start. It has nothing
+// of the machine in it.
+
+pub struct Name {
+    pub prefix: String = String()
+    pub local: String
+    /// Empty for none.
+    pub uri: String = String()
+}
+
+pub enum Event {
+    Start(Name, List<(Name, String)>)
+    End(Name)
+    Words(String)
+    Cdata(String)
+    Comment(String)
+    Instruction(String, String)
+    Doctype(String)
+}
+
+struct Scope {
+    prefix: String
+    uri: String
+    // How deep the element is that says it.
+    depth: usize
+}
+
+pub struct Events {
+    pub reader: Reader
+    /// Whether names are in namespaces. Without, a name is all of its text, and what declares one is like any attribute.
+    pub aware: bool = true
+    /// Whether text comes whole, with its CDATA sections.
+    pub joins: bool = false
+    scopes: List<Scope> = []
+    open: List<Name> = []
+    // The end of an element that ended where it started, and what came after a text that was put together.
+    due: Event? = none
+    later: Event? = none
+}
+
+impl Events {
+    pub fn new(text: String) -> Events {
+        return Events { reader: Reader.new(text) }
+    }
+
+    fn uri_of(self, prefix: String) -> String? {
+        if prefix == "xml" { return some(String(XML_SPACE)) }
+        if prefix == "xmlns" { return some(String(XMLNS)) }
+        for s in self.scopes.rev() {
+            if s.prefix == prefix { return some(s.uri.copy()) }
+        }
+        return none
+    }
+
+    fn start(mut self, whole: String, given: List<(String, String)>, ends: bool) -> Event ! Problem {
+        let depth = self.open.len() + 1
+        if not self.aware {
+            let plain = Name { local: whole.copy() }
+            self.open.push(plain.copy())
+            if ends { self.due = some(self.end()) }
+            return Event.Start(plain, given.map(|a| (Name { local: a.0.copy() }, a.1.copy())))
+        }
+        for (n, value) in given {
+            if n == "xmlns" {
+                self.scopes.push(Scope { prefix: "", uri: value.copy(), depth: depth })
+            } else if n.starts_with("xmlns:") {
+                self.scopes.push(Scope { prefix: n[6..].copy(), uri: value.copy(), depth: depth })
+            }
+        }
+        var name = split(whole)
+        if let uri = self.uri_of(name.prefix) {
+            name.uri = uri
+        } else if not name.prefix.is_empty() {
+            fail self.reader.wrong("The prefix \"{name.prefix}\" for element \"{whole}\" is not bound.")
+        }
+        var all: List<(Name, String)> = []
+        for (n, value) in given {
+            if n == "xmlns" or n.starts_with("xmlns:") { continue }
+            var its = split(n)
+            if not its.prefix.is_empty() {
+                let uri = self.uri_of(its.prefix) else {
+                    fail self.reader.wrong("The prefix \"{its.prefix}\" for attribute \"{n}\" associated with an element type \"{whole}\" is not bound.")
+                }
+                its.uri = uri
+            }
+            all.push((its, value.copy()))
+        }
+        self.open.push(name.copy())
+        if ends { self.due = some(self.end()) }
+        return Event.Start(name, all)
+    }
+
+    fn end(mut self) -> Event {
+        let depth = self.open.len()
+        self.scopes.retain(|s| s.depth < depth)
+        return Event.End(self.open.pop() ?? Name { local: String() })
+    }
+
+    /// The next one, or none at the document's end.
+    pub fn next(mut self) -> Event? ! Problem {
+        if let had = self.later.take() { return some(had) }
+        let first = try self.one()
+        if not self.joins { return first }
+        let event = first else return none
+        var words = match event {
+            Words(w) => w.copy(),
+            Cdata(w) => w.copy(),
+            _ => return some(event),
+        }
+        loop {
+            let next = (try self.one()) else break
+            match next {
+                Words(w) => words.push_str(w),
+                Cdata(w) => words.push_str(w),
+                _ => {
+                    self.later = some(next)
+                    break
+                },
+            }
+        }
+        return some(Event.Words(words))
+    }
+
+    fn one(mut self) -> Event? ! Problem {
+        if let had = self.due.take() { return some(had) }
+        let piece = (try self.reader.next()) else return none
+        return some(match piece {
+            Start(name, given, ends) => try self.start(name, given, ends),
+            End(_) => self.end(),
+            Words(words) => Event.Words(words.copy()),
+            Cdata(words) => Event.Cdata(words.copy()),
+            Comment(words) => Event.Comment(words.copy()),
+            Instruction(target, words) => Event.Instruction(target.copy(), words.copy()),
+            Doctype(d) => Event.Doctype(d.name.copy()),
+        })
+    }
+}
+
+fn split(whole: String) -> Name {
+    if let (before, after) = whole.split_once(":") { return Name { prefix: before.copy(), local: after.copy() } }
+    return Name { local: whole.copy() }
+}
