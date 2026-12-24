@@ -198,8 +198,6 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `shear` | モブの毛などを刈り、出るはずのものを落とさせます。 | |
 | `zombify` | 村人を村人ゾンビにします。その `uuid` を返します。 | |
 | `trades` | 村人が売るものを変えます。増えた取引の数 `added` を返します。 | `do` は `restock`、価格だけを計算し直す `demand`、`add`、`levels` のいずれか。`amount` はそのレベルの取引の数か、上げるレベルの数。`make` は、まだ誰にも聞かれていない村人か行商人に、売るものを今作らせます。`added` はその取引の数です。 |
-| `memory` | 脳を持つモブに何かをずっと覚えさせるか、忘れさせます。 | `minecraft:home` のような `name` と、保存データと同じ形の `value`。忘れさせるときは `value` を省きます。 |
-| `trades` | 村人が売るものを変えます。増えた取引の数 `added` を返します。 | `do` は `restock`、価格だけを計算し直す `demand`、`add`、`levels` のいずれか。`amount` はそのレベルの取引の数か、上げるレベルの数。 |
 | `memory` | 脳を持つモブに何かを覚えさせるか、忘れさせます。 | `minecraft:home` のような `name` と、保存データと同じ形の `value`。忘れさせるときは `value` を省きます。`ticks` は覚えている長さで、省くとずっと覚えています。 |
 | `combat` | プレイヤーやモブが今の戦いで受けたダメージの記録を変えます。死亡メッセージはこの記録から作られます。 | `reset` を 1 にするとすべて忘れます。`entries` は代わりに残す記録、`add` は追加する 1 件で、どれも `get_combat` と同じ形です。 |
 | `goals_out` | 読み込まれている間、モブからゴールを取り除きます。`name` のもの、`controls` のどれかを使うもの、またはすべてです。 | `get_goals` と同じ `name` と、`controls`（1 移動、2 視線、4 ジャンプ、8 標的の合計）。 |
@@ -302,9 +300,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 対象 | 語 |
 | --- | --- |
 | プレイヤー | `ticks` はここにいる時間。`exp_ticks` は再び経験値を拾えるまでの時間。`affects_spawning` を 0 にすると、その人のためには何もスポーンしません。`flying_fall_damage` を 1 にすると、飛べる人も落下でダメージを受けます（プラグインが設定するまでは -1）。`floating_ticks` は空中に浮いている時間で、長いと切断されます。読み取り専用は、`view_distance` で設定した値の `view_chunks` と、`simulation_distance` で設定した値の `simulation_chunks`。 |
-| プレイヤー、モブ、防具立て | `collides` を 0 にすると他のものに押されません。`most_no_damage_ticks` は攻撃を受けた後の `no_damage_ticks` の開始値で、通常は 20。`pose_locked` と `freeze_locked` を 1 にすると、姿勢や凍り具合がそのまま保たれます。変更専用は、姿勢の番号の `stance`。`exempt` は `collides` が逆になる相手の UUID のリスト。読み取り専用は、いま使える装備スロットを足し合わせた `slots`: メインハンド 1、オフハンド 2、足 4、脚 8、胴 16、頭 32、体 64、鞍 128。 |
-| プレイヤー以外のすべて | `ticks` は存在している時間。`saved` を 0 にするとワールドの保存に含まれません。`no_physics` を 1 にするとブロックを通り抜けます。`incendiary` は爆発が火を残すかどうかで、プラグインが設定するまで省かれます。`shot_from` は撃ち出したディスペンサーの位置で、3 つの値の int array です。 |
-| プレイヤー、モブ、防具立て | `collides` を 0 にすると他のものに押されず、飛び道具も通り抜けます。`most_no_damage_ticks` は攻撃を受けた後の `no_damage_ticks` の開始値で、通常は 20。`pose_locked` と `freeze_locked` を 1 にすると、姿勢や凍り具合がそのまま保たれます。変更専用は、姿勢の番号の `stance`。読み取り専用は、いま使える装備スロットを足し合わせた `slots`: メインハンド 1、オフハンド 2、足 4、脚 8、胴 16、頭 32、体 64、鞍 128。 |
+| プレイヤー、モブ、防具立て | `collides` を 0 にすると他のものに押されず、飛び道具も通り抜けます。`most_no_damage_ticks` は攻撃を受けた後の `no_damage_ticks` の開始値で、通常は 20。`pose_locked` と `freeze_locked` を 1 にすると、姿勢や凍り具合がそのまま保たれます。変更専用は、姿勢の番号の `stance`。`exempt` は `collides` が逆になる相手の UUID のリスト。読み取り専用は、いま使える装備スロットを足し合わせた `slots`: メインハンド 1、オフハンド 2、足 4、脚 8、胴 16、頭 32、体 64、鞍 128。 |
 | プレイヤー以外のすべて | `ticks` は存在している時間。`saved` を 0 にするとワールドの保存に含まれません。`no_physics` を 1 にするとブロックを通り抜けます。`incendiary` は爆発が火を残すかどうかで、プラグインが設定するまで省かれます。`blast_power` は火の玉やウィザーの頭蓋骨の爆発の強さで、プラグインが設定するまで省かれます。`shot_from` は撃ち出したディスペンサーの位置で、3 つの値の int array です。 |
 | モブ、防具立て | `most_air` は息を止めていられるティック数。`arrow_ticks` と `stinger_ticks` は次の 1 本が抜け落ちるまでの時間。`body_yaw` は体の向き。`uses_portals` を 0 にするとポータルに入りません。`riptiding` は激流のように回転しているかどうかで、プレイヤーにもあります。読み取り専用は、進もうとする向きの `forwards`、`sideways`、`upwards`。 |
 | モブ | `aware` を 0 にすると自分からは何もしませんが、落下はし、押されもします。`aggressive` は攻撃の構えかどうか。`idle_ticks` は近くにプレイヤーがいない時間で、長くなるとデスポーンできます。`burns_in_day` は日光で燃えるかどうか。`raid_ticks_outside` は襲撃から離れている時間。読み取り専用は `stays_in_peaceful`。`floats`、`opens_doors`、`passes_doors` は、経路が水、閉じたドア、開いたドアを通るかどうか。 |
