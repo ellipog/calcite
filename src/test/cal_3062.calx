@@ -14,7 +14,7 @@
 /// Both are done again with `parallel-regions` on and a second player far off, so workers tick the
 /// chunks, on copies that have bits of their own. A chunk lent again keeps those of the sections it
 /// still shares with the copy before, and has the others worked out once they've been left alone for a
-/// while (CAL-3197).
+/// while, or at once, so the garden's chunks have theirs as they change (CAL-3197).
 module test.cal_3062
 
 import nbt.tag.{Accounter, read_unnamed}
@@ -270,12 +270,18 @@ struct Run {
     saves: List<(String, String)>
 }
 
+struct Way {
+    by_bits: bool
+    // Whether a second player is far off and each region's chunks tick on a worker.
+    apart: bool = false
+    // Whether a worker works out the bits of a section that changed at once.
+    at_once: bool = true
+}
+
 struct Garden {
     rig: Rig
     table: BlockStates
-    by_bits: bool
-    // Whether a second player is far off and each region's chunks tick on a worker.
-    apart: bool
+    way: Way
     keep_alive: i32
     ticks: List<String>
 }
@@ -331,12 +337,12 @@ impl Garden {
                 var wants = false
                 let (full, ticks, _) = self.rig.server.chunk_load_parts(0, cx, cz)
                 let bits = self.rig.server.tick_bits_for_test(0, cx, cz)
-                check(bits == none or (full and ticks and self.by_bits), "{when}: chunk {cx}, {cz} has bits, and is full: {full}, ticks: {ticks}")
+                check(bits == none or (full and ticks and self.way.by_bits), "{when}: chunk {cx}, {cz} has bits, and is full: {full}, ticks: {ticks}")
                 // As a worker has it, its blocks are those the last tick started with, and what it changed.
                 var on_worker = false
                 for chunk in self.rig.server.worker_tick_bits_for_test(0, cx, cz).0 {
                     if chunk.tick_bits_held() == none { continue }
-                    check(self.by_bits and self.apart, "{when}: a worker has bits for chunk {cx}, {cz}")
+                    check(self.way.by_bits and self.way.apart, "{when}: a worker has bits for chunk {cx}, {cz}")
                     garden_bits_right(chunk, self.table, "{when}: chunk {cx}, {cz} on a worker")
                     on_worker = true
                 }
@@ -355,7 +361,7 @@ impl Garden {
                         }
                     }
                 }
-                check(bits != none or on_worker or not wants or not self.by_bits, "{when}: chunk {cx}, {cz} ticks without its bits")
+                check(bits != none or on_worker or not wants or not self.way.by_bits or not self.way.at_once, "{when}: chunk {cx}, {cz} ticks without its bits")
             }
         }
         return held
@@ -366,11 +372,11 @@ impl Garden {
     }
 }
 
-fn server_of(v: Vanilla, folder: String, by_bits: bool, apart: bool, now: u64, wipe: bool) -> Rig {
+fn server_of(v: Vanilla, folder: String, way: Way, now: u64, wipe: bool) -> Rig {
     let net = Net.new()!
     var server = open_server_with(v, Link.live(net), folder.copy(), wipe, true, none, deterministic_saves: true)
-    server.use_tick_bits_for_test(by_bits)
-    if apart { check(server.use_parallel_regions(true), String("regions aren't on")) }
+    server.use_tick_bits_for_test(way.by_bits, way.at_once)
+    if way.apart { check(server.use_parallel_regions(true), String("regions aren't on")) }
     server.set_clock(Timestamp { unix_ms: 1700000000000 })
     server.seed_entities(3062)
     let players = "{folder}/players/data"
@@ -441,16 +447,16 @@ fn saved(folder: String) -> List<(String, String)> {
 
 // The new server a hot restart starts, with the old one's player and nothing ticking at random yet.
 // Windows can't hand a connection over, so there they join again.
-fn restarted(v: Vanilla, old: own Rig, folder: String, by_bits: bool, apart: bool) -> Rig {
+fn restarted(v: Vanilla, old: own Rig, folder: String, way: Way) -> Rig {
     var from = old
     let handed = from.server.handed(from.net, -1, from.port, none, 0, from.now)
     let now = from.now
     stopped(mut from)
-    var rig = server_of(v, folder, by_bits, apart, now, false)
+    var rig = server_of(v, folder, way, now, false)
     rig.server.reseed_levels(0, 30620)
     rig.console("gamerule random_tick_speed 0")
-    if os() == "windows" or apart {
-        join_all(mut rig, apart)
+    if os() == "windows" or way.apart {
+        join_all(mut rig, way.apart)
         return rig
     }
     rig.server.continue_counts(handed)
@@ -469,13 +475,16 @@ fn restarted(v: Vanilla, old: own Rig, folder: String, by_bits: bool, apart: boo
     return rig
 }
 
-fn run(v: Vanilla, by_bits: bool, apart: bool) -> Run {
-    let folder = "{WORLDS}/cal3062-{by_bits}-{apart}"
-    var rig = server_of(v, folder.copy(), by_bits, apart, 0, true)
+fn run(v: Vanilla, way: Way) -> Run {
+    let Way { by_bits, apart, at_once } = way
+    // Whether every chunk of the garden that ticks has its bits all the time.
+    let sure = by_bits and at_once
+    let folder = "{WORLDS}/cal3062-{by_bits}-{apart}-{at_once}"
+    var rig = server_of(v, folder.copy(), way, 0, true)
     rig.server.reseed_levels(0, 3062)
     join_all(mut rig, apart)
     let keep_alive = i32.wrap(packet_names(State.Play, Bound.Clientbound).position(|n| n == "keep_alive")!)
-    var g = Garden { rig: rig, table: block_states(v.registries.value)!, by_bits: by_bits, apart: apart, keep_alive: keep_alive, ticks: List<String>() }
+    var g = Garden { rig: rig, table: block_states(v.registries.value)!, way: way, keep_alive: keep_alive, ticks: List<String>() }
     for line in ["gamemode creative Gardener", "gamerule random_tick_speed 0", "gamerule advance_time false", "time set noon"] { g.rig.console(line) }
     plant(mut g)
     g.tick(5)
@@ -507,12 +516,12 @@ fn run(v: Vanilla, by_bits: bool, apart: bool) -> Run {
     let (chunks, bytes) = g.held()
     let worked = g.check_bits("before they leave")
     // The neighbour's chunks tick too.
-    check((chunks == worked or (apart and chunks > worked)) and (bytes > 0) == by_bits, "{chunks} chunks have {bytes} bytes of bits, {worked} of them in the garden")
+    check(not at_once or ((chunks == worked or (apart and chunks > worked)) and (bytes > 0) == by_bits), "{chunks} chunks have {bytes} bytes of bits, {worked} of them in the garden")
     let on_workers = g.rig.server.worker_tick_bits_for_test(0, 0, 0).1
     check(on_workers == (if apart { chunks } else { 0usize }), "{on_workers} of {chunks} chunks have their bits on a worker")
     let redone = g.rig.server.weather_redone_for_test()
     check((redone.0 > 0 and redone.1 > 0) == apart, "workers left {redone} chunks")
-    if by_bits { check(early >= 16 and worked >= early, "{early} chunks have their bits, then {worked}") }
+    if sure { check(early >= 16 and worked >= early, "{early} chunks have their bits, then {worked}") }
 
     // Far enough that the garden stops ticking and unloads, and back, once it's read again.
     g.clear()
@@ -532,7 +541,7 @@ fn run(v: Vanilla, by_bits: bool, apart: bool) -> Run {
     // With the garden saved and not changed since, then written to.
     g.clear()
     let returned = g.blocks()
-    g.rig = restarted(v, g.rig, folder.copy(), by_bits, apart)
+    g.rig = restarted(v, g.rig, folder.copy(), way)
     g.tick(20)
     g.nothing_read()
     g.rig.console("gamerule random_tick_speed 2")
@@ -544,7 +553,7 @@ fn run(v: Vanilla, by_bits: bool, apart: bool) -> Run {
         g.tick(10)
         _ = g.check_bits("written to after the restart")
     }
-    if by_bits { check(again >= 16 and fresh >= 16, "{again} chunks have their bits again, then {fresh}") }
+    if sure { check(again >= 16 and fresh >= 16, "{again} chunks have their bits again, then {fresh}") }
     let last = g.blocks()
     check(last != returned, String("nothing grew after the restart"))
 
@@ -559,13 +568,27 @@ fn run(v: Vanilla, by_bits: bool, apart: bool) -> Run {
         g.tick(1)
         given.push(g.held().0)
     }
-    if by_bits { check(given[0] > fresh and (given[0] < 100 or apart) and given[1] <= given[0] + 64 and given[3] >= 100, "{given} chunks have their bits as a hundred start to tick") }
+    if sure { check(given[0] > fresh and (given[0] < 100 or apart) and given[1] <= given[0] + 64 and given[3] >= 100, "{given} chunks have their bits as a hundred start to tick") }
+    // Long enough for a worker to have worked out what it left at first.
+    g.tick(25)
+    let settled = g.held().0
+    check((settled >= 90) == by_bits, "{settled} chunks have their bits 25 ticks later")
     g.rig.console("forceload remove all")
     g.tick(25)
     check(g.held().0 < 64, "{g.held().0} chunks have their bits once they're let go")
-    println("bits {by_bits}, regions {apart}: {early} chunks have theirs after 5 ticks, {worked} before leaving, {on_workers} on workers, in {bytes} bytes, {again} once back, {fresh} after the restart, then {given}; {g.ticks.len()} ticks")
+    println("bits {by_bits}, regions {apart}, at once {at_once}: {early} chunks have theirs after 5 ticks, {worked} before leaving, {on_workers} on workers, in {bytes} bytes, {again} once back, {fresh} after the restart, then {given} and {settled}; {g.ticks.len()} ticks")
     stopped(mut g.rig)
     return Run { ticks: g.ticks, blocks: [planted, grown, returned, last], saves: saved(folder) }
+}
+
+fn agree(with: Run, without: Run, what: str) {
+    check(with.ticks.len() == without.ticks.len(), "{what}: {with.ticks.len()} ticks against {without.ticks.len()}")
+    for i in 0..with.ticks.len() {
+        check(with.ticks[i] == without.ticks[i], "{what}: look {i} of {with.ticks.len()} at what a tick sent a client has {with.ticks[i]} with the bits and {without.ticks[i]} without")
+    }
+    for i in 0..with.blocks.len() { check(with.blocks[i] == without.blocks[i], "{what}: the blocks differ at look {i}") }
+    check(with.saves == without.saves and with.saves.len() >= 100, "{what}: the saved worlds differ, or have few chunks: {with.saves.len()} and {without.saves.len()}")
+    println("ok the same with the bits and without, {what}: {with.ticks.len()} looks at a tick, {with.saves.len()} saved chunks")
 }
 
 pub fn main() {
@@ -573,16 +596,9 @@ pub fn main() {
     chunk_keeps_its_bits(block_states(v.registries.value)!)
     copies_keep_their_bits(block_states(v.registries.value)!)
     println("ok a chunk's bits")
-    for apart in [false, true] {
-        let with = run(v, true, apart)
-        let without = run(v, false, apart)
-        check(with.ticks.len() == without.ticks.len(), "regions {apart}: {with.ticks.len()} ticks against {without.ticks.len()}")
-        for i in 0..with.ticks.len() {
-            check(with.ticks[i] == without.ticks[i], "regions {apart}: look {i} of {with.ticks.len()} at what a tick sent a client has {with.ticks[i]} with the bits and {without.ticks[i]} without")
-        }
-        for i in 0..with.blocks.len() { check(with.blocks[i] == without.blocks[i], "regions {apart}: the blocks differ at look {i}") }
-        check(with.saves == without.saves and with.saves.len() >= 100, "regions {apart}: the saved worlds differ, or have few chunks: {with.saves.len()} and {without.saves.len()}")
-        println("ok the same with the bits and without, regions {apart}: {with.ticks.len()} looks at a tick, {with.saves.len()} saved chunks")
-    }
+    agree(run(v, Way { by_bits: true }), run(v, Way { by_bits: false }), "without regions")
+    let without = run(v, Way { by_bits: false, apart: true })
+    agree(run(v, Way { by_bits: true, apart: true }), without, "on workers")
+    agree(run(v, Way { by_bits: true, apart: true, at_once: false }), without, "on workers that wait")
     println("ok")
 }
