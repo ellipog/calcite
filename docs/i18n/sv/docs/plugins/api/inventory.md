@@ -1,6 +1,6 @@
 ---
 title: Inventarier och föremål
-description: Funktionerna i calcite_v1 i gruppen inventory.
+description: Läs och ändra inventarier, skapa föremål och öppna menyer utan något block bakom.
 ---
 
 # Inventarier och föremål

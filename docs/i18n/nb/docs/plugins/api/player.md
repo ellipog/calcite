@@ -1,6 +1,6 @@
 ---
 title: Spillere
-description: Funksjonene i gruppen player i calcite_v1.
+description: Finn spillere, les navn og posisjon, og send dem meldinger, teleporter, helbred eller endre dem.
 ---
 
 # Spillere

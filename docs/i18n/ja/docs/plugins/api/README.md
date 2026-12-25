@@ -1,6 +1,6 @@
 ---
 title: calcite_v1 リファレンス
-description: 唯一の定義 plugins/api/v1/calcite_v1.toml から生成した calcite_v1 プラグイン ABI。
+description: Calcite のプラグイン API の仕組み。呼び出し規約、バージョン管理、ケイパビリティ、ステータスと、関数グループごとのページ。
 ---
 
 # calcite_v1 リファレンス
@@ -41,7 +41,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | [ワールド](world.md) | ワールド、高さマップ、サウンドとパーティクル、稼働中に作成するワールド。 |
 | [ブロックとチャンク](block.md) | 単体、ボックス一括、チャンクセクション単位で扱うブロック状態と、ブロックエンティティの NBT。 |
 | [インベントリとアイテム](inventory.md) | ハンドルで扱うインベントリ、仮想コンテナー、NBT 形式のアイテムスタック。 |
-| [イベント](event.md) | イベントの購読、現在のイベントの変更とキャンセル、およびプラグイン定義のイベント。 |
+| [イベント関数](event.md) | イベントの購読、現在のイベントの変更とキャンセル、およびプラグイン定義のイベント。 |
 | [コマンド](command.md) | ロード時の Brigadier コマンドツリー登録、送信者への返信、コンソールコマンドの実行。 |
 | [権限](permission.md) | オペレーターレベルに応じた既定値を持つ権限ノードと、その確認。 |
 | [永続データとセッションデータ](data.md) | プレイヤー、エンティティ、チャンク、ワールド、グローバルインスタンスごとにホストが管理する NBT レコード。ワールドに付随して保存し、復旧ジャーナルにも記録します (D36)。 |
@@ -50,7 +50,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | [メッセージ](message.md) | 同じプラグインのインスタンス間や別のプラグインに送るメッセージ。バリアで決まった順序で配信します (D16、D50)。 |
 | [サービス](service.md) | あるプラグインがエクスポートし、他のプラグインが呼び出す型付きサービス。ネイティブでも WASM でも使えます。 |
 | [カスタムレジストリ](registry.md) | プラグインのロード時、ワールドのロード前に登録する追記専用のカスタムレジストリエントリー。 |
-| [プロバイダー](provider.md) | ゲームシステムをラップまたは置き換えるクレームと、次のプロバイダーやバニラ実装の呼び出し。 |
+| [プロバイダー関数](provider.md) | ゲームシステムをラップまたは置き換えるクレームと、次のプロバイダーやバニラ実装の呼び出し。 |
 | [ワールド生成](worldgen.md) | ワールド生成コンテキストにおけるチャンク段階のセクション、高さマップ、エンティティ、ブロックエンティティ。 |
 | [仮想オブジェクト](virtual.md) | 指定したプレイヤーにパケットだけで表示するオブジェクト。 |
 | [非同期 I/O](async.md) | ティック処理の外で行う I/O。完了は記録された入力としてティックに渡るため、`--replay` は外部環境なしで再現できます (D21)。 |
@@ -197,7 +197,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 
 | 権限 | インポート |
 | --- | --- |
-| `events` | `event_subscribe`, `event_lookup` |
+| `events` | `event_subscribe`, `event_lookup`, `event_levels` |
 | `commands` | `command_register`, `command_add`, `command_remove` |
 | `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`, `player_teleport_cost_points`, `player_give_levels`, `player_set_experience`, `block_decay_leaves`, `chunk_load`, `player_move_by`, `scoreboard_change`, `player_advancement_change`, `menu_open`, `menu_close`, `menu_set_title`, `menu_set_property`, `player_select_slot`, `player_set_cooldown`, `recipe_add`, `recipe_remove`, `recipe_reset`, `recipe_book_change`, `menu_set_offers`, `entity_act`, `world_act`, `block_act`, `world_change`, `map_change`, `menu_leave`, `block_update`, `chunks_load`, `connection_go_on`, `connection_act`, `advancement_load`, `advancement_remove`, `brew_mix_add`, `brew_mix_remove`, `brew_mix_reset` |
 | `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities`, `player_run_command`, `player_set_permissions`, `player_run_command_now`, `permission_answers` |
@@ -211,7 +211,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `dynamic_worlds` | `world_create`, `world_unload`, `storage_claim`, `world_open_state`, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove`, `storage_file_sync`, `world_snapshot`, `world_rollback`, `world_delete`, `storage_file_read_at`, `storage_file_write_at`, `storage_file_size`, `storage_current_handle`, `world_open`, `world_close`, `terrain_next`, `terrain_make`, `world_remove`, `world_clone` |
 | `console` | `command_run_console`, `server_set_setting`, `command_run_now` |
 | `net_http` | `async_http` |
-| `sockets` | `async_socket` |
+| `sockets` | `async_socket`, `async_start_tls` |
 | `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers`, `connection_clicks_by_item`, `connection_use_once`, `connection_resend`, `connection_resend_chunk` |
 | `auth` | `auth_complete` |
 | `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `custom_payload_channel`, `pack_registry_send`, `channel_open`, `channel_close`, `player_send_payload` |

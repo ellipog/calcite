@@ -1,6 +1,6 @@
 ---
 title: Bases de datos en la carpeta de datos
-description: Funciones de calcite_v1 del grupo de bases de datos.
+description: Abre bases de datos SQLite en la carpeta de datos del plugin, y lee y cambia lo que contienen.
 ---
 
 # Bases de datos en la carpeta de datos

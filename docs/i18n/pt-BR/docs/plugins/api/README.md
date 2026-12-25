@@ -1,6 +1,6 @@
 ---
 title: Referência de calcite_v1
-description: A ABI de plugins calcite_v1, gerada a partir de sua única definição em plugins/api/v1/calcite_v1.toml.
+description: Como funciona a API de plugins do Calcite, com a convenção de chamada, versões, capacidades e status, e uma página para cada grupo de funções.
 ---
 
 # Referência de calcite_v1
@@ -41,7 +41,7 @@ A ABI estável e plana entre o Calcite e seus plugins. Plugins nativos usam a ta
 | [Mundos](world.md) | Mundos, mapas de altura, sons, partículas e mundos criados em tempo de execução. |
 | [Blocos e chunks](block.md) | Estados de bloco individuais, em caixas e em seções de chunk, e NBT de entidades de bloco. |
 | [Inventários e itens](inventory.md) | Inventários acessíveis por identificador, contêineres virtuais e pilhas de itens em NBT. |
-| [Eventos](event.md) | Assinatura de eventos, alteração e cancelamento do evento atual e eventos definidos por plugins. |
+| [Funções de eventos](event.md) | Assinatura de eventos, alteração e cancelamento do evento atual e eventos definidos por plugins. |
 | [Comandos](command.md) | Árvores de comandos do Brigadier registradas no carregamento, respostas aos emissores e comandos do console. |
 | [Permissões](permission.md) | Nós de permissão com valores padrão por nível de operador e verificação de permissões. |
 | [Dados persistentes e de sessão](data.md) | Registros NBT mantidos pelo host por jogador, entidade, chunk, mundo ou instância global, salvos junto do mundo e no diário de resgate (D36). |
@@ -50,7 +50,7 @@ A ABI estável e plana entre o Calcite e seus plugins. Plugins nativos usam a ta
 | [Mensagens](message.md) | Mensagens entre instâncias do mesmo plugin e para outros plugins, entregues na barreira em ordem fixa (D16, D50). |
 | [Serviços](service.md) | Serviços tipados que um plugin exporta e outros chamam, sejam eles nativos ou WASM. |
 | [Registros personalizados](registry.md) | Entradas personalizadas de registro que só podem ser acrescentadas, registradas ao carregar o plugin, antes de carregar o mundo. |
-| [Provedores](provider.md) | Reivindicação de sistemas de jogo para envolvê-los ou substituí-los e chamada ao próximo provedor ou ao jogo base. |
+| [Funções de provedores](provider.md) | Reivindicação de sistemas de jogo para envolvê-los ou substituí-los e chamada ao próximo provedor ou ao jogo base. |
 | [Geração de mundos](worldgen.md) | Seções, mapas de altura, entidades e entidades de bloco de uma etapa do chunk em um contexto de geração. |
 | [Objetos virtuais](virtual.md) | Objetos representados apenas por pacotes e exibidos a jogadores selecionados. |
 | [E/S assíncrona](async.md) | E/S fora do tick. As conclusões entram no tick como entradas registradas, então `--replay` as reproduz sem depender do ambiente externo (D21). |
@@ -197,7 +197,7 @@ Um `plugin.wasm` que importe uma destas funções de `calcite_v1` precisa solici
 
 | Capacidade | Importações |
 | --- | --- |
-| `events` | `event_subscribe`, `event_lookup` |
+| `events` | `event_subscribe`, `event_lookup`, `event_levels` |
 | `commands` | `command_register`, `command_add`, `command_remove` |
 | `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`, `player_teleport_cost_points`, `player_give_levels`, `player_set_experience`, `block_decay_leaves`, `chunk_load`, `player_move_by`, `scoreboard_change`, `player_advancement_change`, `menu_open`, `menu_close`, `menu_set_title`, `menu_set_property`, `player_select_slot`, `player_set_cooldown`, `recipe_add`, `recipe_remove`, `recipe_reset`, `recipe_book_change`, `menu_set_offers`, `entity_act`, `world_act`, `block_act`, `world_change`, `map_change`, `menu_leave`, `block_update`, `chunks_load`, `connection_go_on`, `connection_act`, `advancement_load`, `advancement_remove`, `brew_mix_add`, `brew_mix_remove`, `brew_mix_reset` |
 | `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities`, `player_run_command`, `player_set_permissions`, `player_run_command_now`, `permission_answers` |
@@ -211,7 +211,7 @@ Um `plugin.wasm` que importe uma destas funções de `calcite_v1` precisa solici
 | `dynamic_worlds` | `world_create`, `world_unload`, `storage_claim`, `world_open_state`, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove`, `storage_file_sync`, `world_snapshot`, `world_rollback`, `world_delete`, `storage_file_read_at`, `storage_file_write_at`, `storage_file_size`, `storage_current_handle`, `world_open`, `world_close`, `terrain_next`, `terrain_make`, `world_remove`, `world_clone` |
 | `console` | `command_run_console`, `server_set_setting`, `command_run_now` |
 | `net_http` | `async_http` |
-| `sockets` | `async_socket` |
+| `sockets` | `async_socket`, `async_start_tls` |
 | `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers`, `connection_clicks_by_item`, `connection_use_once`, `connection_resend`, `connection_resend_chunk` |
 | `auth` | `auth_complete` |
 | `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `custom_payload_channel`, `pack_registry_send`, `channel_open`, `channel_close`, `player_send_payload` |

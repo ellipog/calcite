@@ -1,6 +1,6 @@
 ---
 title: Verdener
-description: Funksjonene i gruppen world i calcite_v1.
+description: Opprett, kopier, lagre og gjenopprett verdener, sett tid, vær, grense og vanskelighetsgrad, og spill av lyder og partikler.
 ---
 
 # Verdener

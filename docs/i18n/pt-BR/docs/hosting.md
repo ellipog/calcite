@@ -287,6 +287,8 @@ Com as configurações como vêm de fábrica, no Linux ou no macOS, um jogador n
 
 Ninguém precisa entrar de novo, iniciar o servidor outra vez nem reparar o mundo. O crash report fica em `crash-reports/`, e o que derrubou o servidor fica fora do mundo até que um operador o deixe voltar.
 
+Demora mais quando os jogadores acabaram de passar por muito terreno novo, porque antes cada chunk do diário é gravado no mundo e verificado. Até lá os jogadores continuam conectados e veem "Reconfiguring". Com 12 jogadores, dois deles voando sobre terreno novo, um kill -9 do servidor aos 6 minutos deixou 20.026 chunks e 30.551 chunks de entidades para restaurar, o que levou 68 segundos. Depois de matar o supervisor e o servidor juntos, 13.527 chunks e 23.735 chunks de entidades levaram 48 segundos. As duas medições foram em quatro processadores de um desktop Ryzen com btrfs. Com 500 ou mais para restaurar, o console diz quantos são e depois, a cada 5 segundos mais ou menos, em que ponto está. Deixe terminar: se for morto, o próximo início faz tudo de novo.
+
 Medido com `src/rig/crash_guard.calx --shipped`: três jogadores colocando blocos, andando, enchendo um baú, renomeando um pet e largando itens, o console definindo uma pontuação e o horário, e o servidor dando crash entre 22 e 31 segundos depois, 10 vezes de cada jeito. A última coluna é um kill -9 com o supervisor e o diário desligados, que salvam como o vanilla, 20 execuções com o último salvamento de 20 a 35 segundos antes do kill. O vanilla faz autosave a cada 5 minutos, então pode perder até isso. Mediana / pior caso, em segundos:
 
 | | Panic na thread do servidor | Panic no tick de um mob | kill -9 do servidor | kill -9, como o vanilla |

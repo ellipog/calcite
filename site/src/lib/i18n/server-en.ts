@@ -9,6 +9,14 @@ export interface ServerDict {
 		softwareSubCategory: string;
 		softwareRequirements: string;
 	};
+	search: {
+		/** The download page, for a Minecraft `{version}`. */
+		download: { title: string; description: string };
+		/** A page of the plugin API reference, by its `{title}`. */
+		reference: string;
+		/** A page of the plugin guide that shares its `{title}` with one of the reference. */
+		guide: string;
+	};
 	pages: {
 		benchmarks: { title: string; description: string };
 		plugins: { title: string; description: string };
@@ -227,14 +235,22 @@ export interface ServerDict {
 
 export const SERVER_EN: ServerDict = {
 	site: {
-		title: 'calcite · a Minecraft server written in Calx',
-		description: 'Run a Minecraft: Java Edition server on Linux, macOS or Windows. Configure a nightly build and compare world generation with Pumpkin, vanilla, Paper and C2ME.',
+		title: 'Calcite: Minecraft Java server with fast world generation',
+		description: 'A Minecraft: Java Edition server for Windows, Linux and macOS. Set it up and compare its world generation with Pumpkin, vanilla, Paper and C2ME.',
 		lead: 'A Minecraft: Java Edition server written from scratch in Calx.',
 		suffix: ' · calcite Minecraft server',
 		notMojang: 'Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.',
 		skipToPage: 'Skip to the page',
 		softwareSubCategory: 'Minecraft server',
 		softwareRequirements: 'Minecraft to join',
+	},
+	search: {
+		download: {
+			title: 'Download Calcite for Minecraft {version} (Windows, Linux, macOS)',
+			description: 'Calcite is a server for Minecraft: Java Edition {version}. Download it for Windows, Linux or macOS, and see how to set it up and what it needs.',
+		},
+		reference: '{title} (API reference)',
+		guide: '{title} (plugin guide)',
 	},
 	pages: {
 		benchmarks: {

@@ -1,6 +1,6 @@
 ---
 title: Asynkron I/O
-description: Funksjonene i gruppen async i calcite_v1.
+description: Send HTTP-forespørsler, les og skriv filer, søk i SQLite, og åpne sockets uten å holde igjen ticken.
 ---
 
 # Asynkron I/O
@@ -246,3 +246,23 @@ int32_t calcite_v1_async_hash(uint64_t ctx, const uint8_t* request_ptr, size_t r
 | `callback` | `u32` | Callbacknummeret pluginens `on_call` får når den er ferdig. `async_result` har da hashens byte i `data`. |
 
 Resultat: [`handle:async_op`](README.md#handles). Operasjonen.
+
+## async_start_tls
+
+Fortsetter med TLS over en åpen TCP-socket, for en protokoll som begynner ukryptert og så bytter, når pluginen har lest serverens svar på det. Socketen beholder handlen sin. Det neste resultatet sier at den er åpen igjen, med det som ble avtalt, som for en socket av typen `tls`, eller hvorfor ikke, og da er socketen lukket: den går aldri tilbake til ukryptert. Fram til det resultatet gir `async_send` `pending` og sender ingenting. Det som ble sendt før, går først. `conflict` så lenge pluginen ikke har fått noe serveren har sendt, `pending` før socketen er åpen, `bad_handle` for alt annet enn en TCP-tilkobling pluginen åpnet, og `bad_argument` for en vert som ikke kan være en. Sier serveren mer før håndtrykket, avvises det, siden det kom ukryptert, og socketen lukkes.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 705 | 1.27 | region, global, server, live | `sockets` | `async_io` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len, uint32_t own_check);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `op` | [`handle:async_op`](README.md#handles) | Socketen. |
+| `server` | `str` | Hvem serverens sertifikat må gjelde for: navnet pluginen koblet til, uten porten. Sertifikater i PEM etter et linjeskift stoles på i stedet for systemets. |
+| `own_check` | `bool` | Om pluginen klarer seg uten Calcites kontroll av det sertifikatet, fordi den kontrollerer det selv eller godtar et hvilket som helst. Det gjelder bare for en server på denne maskinen eller på en privat adresse, etter hvor socketen faktisk er koblet til. Da er `checked` i resultatet 0, med IP-adressen i `address`. Alle andre steder kontrolleres det uansett. |
+
+Returnerer 0 når kallet lykkes.

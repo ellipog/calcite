@@ -4,6 +4,8 @@ import { notFound } from 'next/navigation';
 import { DownloadSections } from '@/components/site/download-sections';
 import { Disclosure } from '@/components/ui/feedback';
 import { DATA } from '@/lib/data';
+import { DEFAULT_RELEASE_LINE } from '@/lib/downloads';
+import { t } from '@/lib/i18n/client-en';
 import { INTL_LOCALE, isLocale, localePath } from '@/lib/i18n/config';
 import { getServerDict } from '@/lib/i18n/server';
 import { JsonLd, trail } from '@/lib/ld';
@@ -16,8 +18,9 @@ export const revalidate = 300;
 export async function generateMetadata({ params }: { params: Promise<{ locale: string }> }): Promise<Metadata> {
 	const { locale } = await params;
 	if (!isLocale(locale)) return {};
-	const p = getServerDict(locale).pages.download;
-	return meta({ title: p.title, description: p.description, path: '/download', locale });
+	const p = getServerDict(locale).search.download;
+	const version = DEFAULT_RELEASE_LINE.version;
+	return meta({ full: t(p.title, { version }), description: t(p.description, { version }), path: '/download', locale });
 }
 
 export default async function Download({ params }: { params: Promise<{ locale: string }> }) {

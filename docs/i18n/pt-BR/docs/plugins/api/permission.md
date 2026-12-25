@@ -1,6 +1,6 @@
 ---
 title: Permissões
-description: Funções de calcite_v1 do grupo de permissões.
+description: Registre nós de permissão com um padrão para cada nível de operador e verifique se um jogador tem uma permissão.
 ---
 
 # Permissões

@@ -307,6 +307,7 @@ import server.light_service.{LightProbe}
 import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, describe as describe_held, describe_in as describe_held_in, entity_file}
 import server.player_save.{DEATH_KEPT, LASTS, PlayerSaveSnap, PlayerTimes, last_times, put_times}
 import server.saving.{Kept, SETTLE_NANOS, Save, Saving, StoreReaders, WRITERS as SAVE_WRITERS, SaverFlush}
+import storage.paper.{paper_ids}
 import storage.pin.{pin_read}
 import storage.world_templates.{ROLLBACK as WORLD_ROLLBACK, SNAPSHOT as WORLD_SNAPSHOT, is_managed as managed_anvil, lifecycle as world_folder_lifecycle, mark_managed, publish as publish_template, ready as world_folder_ready, recover_world, stage_template, delete_temporary, is_temporary, mark_temporary}
 import storage.rescue.{JournalSetup, LiveJournal, remove_journals, remove_logs}
@@ -19423,6 +19424,7 @@ impl Network {
             _ = self.drain_untaken(d, true)
         }
         self.save_level()
+        self.let_go_of_paper()
         if self.journal_every > 0 {
             if let s = mut self.saving {
                 s.stop_gate(u64.wrap(self.world.game_time))
@@ -19457,9 +19459,34 @@ impl Network {
             self.save_entity_chunks(d)
         }
         self.save_level()
+        self.let_go_of_paper()
         self.journal_base()
         self.rpc_notify("server/saved", none)
         self.warn_low_disk()
+    }
+
+    // Writes the `level.dat` of a world from Paper without Paper's mark, once the settings read from the
+    // Overworld's folder are on the disk in the world's own: a start killed before that reads the
+    // Overworld's again (D2684). Where the disk refuses one of them, the mark stays till a save or a stop
+    // that it takes it at.
+    fn let_go_of_paper(mut self) {
+        if let data = self.level_data {
+            if data.paper == none { return }
+        } else {
+            return
+        }
+        self.waits_for_disk()
+        let began = self.tick_waits.start()
+        let wrote = if let s = mut self.saving { s.wrote(paper_ids()) } else { false }
+        self.tick_waits.end(WAIT_SAVES, began)
+        if not wrote { return }
+        if let kept = self.level_data.take() {
+            var data = kept
+            data.paper = none
+            data.time = self.world.game_time
+            if let s = mut self.saving { s.save(Save.Level(data.write(self.clock.unix_ms))) }
+            self.level_data = some(data)
+        }
     }
 
     // `warnOnLowDiskSpace` (CAL-505), after everything's saved and after a chunk fails to load
@@ -19594,6 +19621,7 @@ impl Network {
         // A replay, which writes nothing, gives the answer the recording had (CAL-3007).
         let worked = if flush { self.saved_synced() } else { self.journal_takes(force) }
         let saved = self.link.flushed(worked)
+        self.let_go_of_paper()
         if saved {
             self.rpc_notify("server/saved", none)
         }
@@ -21212,7 +21240,18 @@ impl Network {
     fn journal_clean(mut self) -> Entry? {
         self.journal_prune_logs = none
         let keep = not self.journal_unflushed.is_empty()
-        if let saving = mut self.saving { saving.clean(keep) }
+        // Where the journal can't be written, the settings of a world from Paper only are now, so its mark goes
+        // after them (D2684).
+        var last: (Tag, List<Identifier>)? = none
+        if let kept = self.level_data {
+            if kept.paper != none {
+                var data = kept.copy()
+                data.paper = none
+                data.time = self.world.game_time
+                last = some((data.write(self.clock.unix_ms), paper_ids()))
+            }
+        }
+        if let saving = mut self.saving { saving.clean_with(keep, last) }
         if not keep { return none }
         let en = restart_stores(Locale.En, self.journal_unflushed.copy())
         let words = journal_kept_unflushed(self.locale, restart_stores(self.locale, self.journal_unflushed.copy()))
@@ -193971,6 +194010,7 @@ impl Network {
             _ = self.drain_untaken(d, true)
         }
         self.save_level()
+        self.let_go_of_paper()
         if self.journal_every > 0 {
             if let s = mut self.saving {
                 s.stop_gate(u64.wrap(self.world.game_time))

@@ -287,6 +287,8 @@ Med innstillingene slik Calcite leveres, på Linux eller macOS, skjer dette med 
 
 Ingen trenger å koble til på nytt, starte serveren igjen eller reparere verdenen. Krasjrapporten ligger i `crash-reports/`, og det som krasjet serveren, holdes utenfor verdenen til en operatør slipper det inn igjen.
 
+Det tar lengre tid når spillere nettopp har vært over mye nytt land, fordi hver chunk i journalen først skrives inn i verdenen og kontrolleres. Spillerne er tilkoblet og ser «Reconfiguring» så lenge. Med 12 spillere, der to fløy over nytt land, måtte 20 026 chunker og 30 551 entitetschunker gjenopprettes etter en kill -9 av serveren etter 6 minutter, og det tok 68 sekunder. Da supervisoren og serveren ble drept samtidig, tok 13 527 chunker og 23 735 entitetschunker 48 sekunder. Begge ble målt på fire prosessorer i en stasjonær Ryzen-maskin med btrfs. Når 500 eller flere skal gjenopprettes, sier konsollen hvor mange det er, og deretter omtrent hvert 5. sekund hvor langt den er kommet. La den bli ferdig: Hvis den drepes, gjør neste oppstart det på nytt.
+
 Målt med `src/rig/crash_guard.calx --shipped`: Tre spillere plasserer blokker, går rundt, fyller en kiste, gir et kjæledyr nytt navn og kaster items, og konsollen setter en poengsum og tiden. Serveren krasjer etter 22 til 31 sekunder, 10 ganger på hver måte. Den siste kolonnen er en kill -9 med supervisoren og journalen slått av, så serveren lagrer slik vanilla gjør. Det er 20 kjøringer, der siste lagring skjedde 20 til 35 sekunder før kill -9. Vanilla autolagrer hvert 5. minutt, så den kan miste opptil så mye. Median / verste, i sekunder:
 
 | | Panic i servertråden | Panic i ticken til en mob | kill -9 av serveren | kill -9, som i vanilla |

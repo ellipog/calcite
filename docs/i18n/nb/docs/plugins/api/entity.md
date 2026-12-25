@@ -1,6 +1,6 @@
 ---
 title: Entiteter
-description: Funksjonene i gruppen entity i calcite_v1.
+description: Spawn, flytt, skad, helbred og fjern entiteter, les dataene deres, og bestem hvor mobs skal gå og hva de skal angripe.
 ---
 
 # Entiteter

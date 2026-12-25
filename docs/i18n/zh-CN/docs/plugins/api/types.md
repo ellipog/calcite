@@ -1,6 +1,6 @@
 ---
 title: 类型
-description: calcite_v1 的枚举及批量记录布局。
+description: 插件 API 中的所有枚举和记录布局，包括它们的值、字段和大小。
 ---
 
 # 类型
@@ -436,6 +436,19 @@ description: calcite_v1 的枚举及批量记录布局。
 | `cancellable` | 1 | 处理程序可以取消该事件。没有此位时，`event_cancel` 返回 `denied`。即便如此，`player_break_check` 或 `block_break_check` 中的否决也不可撤销。 |
 | `writable` | 2 | 处理程序至少可以修改一个字段。`event_set_field` 仍可能拒绝其他字段，例如已经生成了部分掉落物的 `block_break` 的 `drops`。 |
 | `cancelled` | 4 | 该事件目前已被取消，与 `event_cancelled` 一致。 |
+
+### EventLevel
+
+插件在其他插件之间何时接收事件，用于 `event_levels`。六个级别都可以更改和取消结果。 位集合。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `first` | 1 | 最先。 |
+| `early` | 2 | 与 `Priority` 的 `early` 同时。 |
+| `normal` | 4 | 与 `Priority` 的 `normal` 同时。 |
+| `late` | 8 | 与 `Priority` 的 `late` 同时。 |
+| `last` | 16 | 在 `late` 之后。 |
+| `monitor` | 32 | 在其他所有级别之后，但在 `Priority` 的 `observe` 之前。 |
 
 ### ParticleFlag
 

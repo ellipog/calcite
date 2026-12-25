@@ -1,6 +1,6 @@
 ---
 title: Server, tid och slump
-description: Funktionerna i calcite_v1 i gruppen server.
+description: Läs speltiden och vilka spelare som är online, skicka ett meddelande till alla och få slumptal som blir likadana vid uppspelning.
 ---
 
 # Server, tid och slump

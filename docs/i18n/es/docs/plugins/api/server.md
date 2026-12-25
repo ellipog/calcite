@@ -1,6 +1,6 @@
 ---
 title: Servidor, tiempo y números aleatorios
-description: Funciones de calcite_v1 del grupo de servidor.
+description: Lee la hora del juego y los jugadores conectados, envía un mensaje a todos y obtén números aleatorios que se repiten igual en una reproducción.
 ---
 
 # Servidor, tiempo y números aleatorios

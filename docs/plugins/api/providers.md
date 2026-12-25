@@ -1,6 +1,6 @@
 ---
 title: Providers
-description: Every replaceable calcite_v1 game system and its ops.
+description: Every game system a plugin can replace, such as world generation, combat and loot, with the calls each one gets.
 ---
 
 # Providers

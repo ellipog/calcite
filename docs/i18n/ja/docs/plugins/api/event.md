@@ -1,9 +1,9 @@
 ---
-title: イベント
-description: calcite_v1 のイベントグループの関数。
+title: イベント関数
+description: サーバーのイベントを購読し、変更またはキャンセルし、プラグイン独自のイベントを定義します。
 ---
 
-# イベント
+# イベント関数
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
@@ -149,3 +149,22 @@ int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
 ```
 
 結果: [`enum:EventFlag`](types.md#eventflag). `EventFlag` のビット。
+
+## event_levels
+
+プラグインが購読している組み込みイベントを、`event_subscribe` の優先度の代わりに、`EventLevel` の 6 つの段階のうちどれで受け取るかを指定します。呼び出しが終わった時点から有効で、サーバーの実行中にも変更できます。空の集合にすると、そのイベントではプラグインが呼び出されません。同じ段階では、登録された順に呼び出されます。`early`、`normal`、`late` は `Priority` のものと同じで、`observe` は 6 つすべての後です。各呼び出しは、どの段階のものかを示します。ターゲットは、イベントの ID に集合の 2^40 倍を足したものです。間にほかのリスナーがいない連続した段階は、1 回の呼び出しにまとめられます。そのイベントの `@on` ハンドラーは、呼び出しのたびに実行されます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 657 | 1.27 | region, global, net, server, live | `events` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_event_levels(uint64_t ctx, uint32_t event, uint32_t levels);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `event` | `event` | イベントの ID。プラグイン独自のイベントは `bad_argument`、プラグインが購読していないイベントは `not_found` を返します。 |
+| `levels` | [`enum:EventLevel`](types.md#eventlevel) | `EventLevel` のビット。なしは 0 です。それ以外のビットは `bad_argument` を返します。 |
+
+成功時は 0 を返します。

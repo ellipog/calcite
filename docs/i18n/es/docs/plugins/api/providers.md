@@ -1,6 +1,6 @@
 ---
 title: Proveedores
-description: Todos los sistemas de juego reemplazables de calcite_v1 y sus operaciones.
+description: Todos los sistemas del juego que puede sustituir un plugin, como la generación de mundos, el combate y el botín, con las llamadas que recibe cada uno.
 ---
 
 # Proveedores

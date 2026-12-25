@@ -1,6 +1,6 @@
 ---
 title: Eventos
-description: Todos los eventos de calcite_v1, los ámbitos en los que se ejecutan sus manejadores y sus campos.
+description: Todos los eventos que puede gestionar un plugin, como la entrada de un jugador o la rotura de un bloque, con sus campos y si se pueden cancelar.
 ---
 
 # Eventos

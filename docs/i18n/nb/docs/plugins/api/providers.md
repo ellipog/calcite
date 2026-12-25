@@ -1,6 +1,6 @@
 ---
 title: Leverandører
-description: Alle utskiftbare spillsystemer i calcite_v1 og operasjonene deres.
+description: Alle spillsystemer en plugin kan erstatte, som verdensgenerering, kamp og loot, med kallene hvert av dem får.
 ---
 
 # Leverandører

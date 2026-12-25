@@ -287,6 +287,8 @@ With the settings as they ship, on Linux or macOS, a player in the world when th
 
 Nobody has to rejoin, start the server again or repair the world. The crash report is in `crash-reports/`, and whatever crashed the server is kept out of the world until an operator lets it back.
 
+It takes longer where players have just been over a lot of new land, as every chunk in the journal is written into the world and checked first. Players stay connected and see "Reconfiguring" till then. With 12 players, two of them flying over new land, a kill -9 of the server after 6 minutes left 20,026 chunks and 30,551 entity chunks to put back, which took 68 seconds. After a kill of the supervisor and the server together, 13,527 chunks and 23,735 entity chunks took 48 seconds. Both were on four processors of a Ryzen desktop with btrfs. With 500 or more to put back, the console says how many there are, then about every 5 seconds how far it is. Let it finish: if it's killed, the next start does it again.
+
 Measured with `src/rig/crash_guard.calx --shipped`: three players placing blocks, walking, filling a chest, renaming a pet and dropping items, the console setting a score and the time, and the server crashed 22 to 31 seconds in, 10 times each way. The last column is a kill -9 with the supervisor and the journal off, which save as vanilla does, 20 runs with the last save 20 to 35 seconds before the kill. Vanilla autosaves every 5 minutes, so it can lose up to that. Median / worst, in seconds:
 
 | | Panic on the server thread | Panic in a mob's tick | kill -9 of the server | kill -9, as vanilla |

@@ -1,9 +1,9 @@
 ---
-title: Händelser
-description: Funktionerna i calcite_v1 i gruppen event.
+title: Händelsefunktioner
+description: Prenumerera på serverns händelser, ändra eller avbryt dem och definiera en plugins egna händelser.
 ---
 
-# Händelser
+# Händelsefunktioner
 
 Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
 
@@ -149,3 +149,22 @@ int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
 ```
 
 Resultat: [`enum:EventFlag`](types.md#eventflag). Bitarna i `EventFlag`.
+
+## event_levels
+
+Säger på vilka av de sex nivåerna i `EventLevel` pluginen hör en inbyggd händelse som den prenumererar på, i stället för prioriteterna i `event_subscribe`. Det gäller från att anropet är över, även medan servern körs, och en tom mängd gör att pluginen inte anropas för händelsen. På samma nivå går hanterare i den ordning de kom. `early`, `normal` och `late` är desamma som i `Priority`, och `observe` kommer efter alla sex. Varje anrop säger vilka nivåer det gäller: målet är händelsens ID plus mängden gånger 2^40. Nivåer som följer på varandra utan att någon annan lyssnar emellan kommer i ett anrop. En `@on`-hanterare för händelsen anropas för vart och ett av dem.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 657 | 1.27 | region, global, net, server, live | `events` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_event_levels(uint64_t ctx, uint32_t event, uint32_t levels);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `event` | `event` | Händelsens ID. En plugins egen händelse ger `bad_argument`, och en som pluginen inte prenumererar på ger `not_found`. |
+| `levels` | [`enum:EventLevel`](types.md#eventlevel) | Bitarna i `EventLevel`, 0 för ingen. Andra bitar ger `bad_argument`. |
+
+Returnerar 0 vid framgång.

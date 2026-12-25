@@ -1,6 +1,6 @@
 ---
 title: E/S assíncrona
-description: Funções de calcite_v1 do grupo assíncrono.
+description: Faça requisições HTTP, leia e grave arquivos, consulte SQLite e abra sockets sem atrasar o tick.
 ---
 
 # E/S assíncrona
@@ -246,3 +246,23 @@ int32_t calcite_v1_async_hash(uint64_t ctx, const uint8_t* request_ptr, size_t r
 | `callback` | `u32` | O número do callback que o `on_call` do plugin recebe ao terminar. `async_result` então tem os bytes do hash em `data`. |
 
 Resultado: [`handle:async_op`](README.md#handles). A operação.
+
+## async_start_tls
+
+Continua com TLS sobre um socket TCP aberto, para um protocolo que começa sem criptografia e depois muda, quando o plugin já leu a resposta do servidor a essa mudança. O socket mantém o seu handle. O próximo resultado diz que ele está aberto de novo, com o que foi acordado, como em um socket do tipo `tls`, ou por que não, e então o socket está fechado: ele nunca volta a ficar sem criptografia. Até esse resultado, `async_send` retorna `pending` e não envia nada. O que foi enviado antes vai primeiro. `conflict` enquanto o plugin não tiver recebido algo que o servidor enviou, `pending` antes de o socket estar aberto, `bad_handle` para tudo que não seja uma conexão TCP aberta pelo plugin, e `bad_argument` para um host que não pode ser um. Se o servidor disser mais alguma coisa antes do handshake, isso é recusado, pois chegou sem criptografia, e o socket é fechado.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 705 | 1.27 | region, global, server, live | `sockets` | `async_io` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len, uint32_t own_check);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `op` | [`handle:async_op`](README.md#handles) | O socket. |
+| `server` | `str` | Para quem o certificado do servidor precisa ser: o nome ao qual o plugin se conectou, sem a porta. Certificados em PEM depois de uma quebra de linha são confiados no lugar dos do sistema. |
+| `own_check` | `bool` | Se o plugin dispensa a verificação desse certificado pelo Calcite, porque ele mesmo o verifica ou aceita qualquer um. Isso só vale para um servidor nesta máquina ou em um endereço privado, de acordo com onde o socket está realmente conectado. Nesse caso, `checked` é 0 no resultado, com o IP em `address`. Em qualquer outro lugar ele é verificado do mesmo jeito. |
+
+Retorna 0 se a operação for bem-sucedida.
