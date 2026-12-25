@@ -31,7 +31,7 @@ import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BRE
 import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
 import plugin.abi_v1.{Abilities, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_LIVE, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode, WorldInfo}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FN_LOG, FRAME_DIRECTION_ACCEPTED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PARTICLE_FLAG_FORCE, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN, TRANSLATE_FLAG_RESUME, check_call, dispatch, event_info, fn_info, status_name}
-import plugin.abi_v1.{CAP_AUTH, CAP_LIVE, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
+import plugin.abi_v1.{CAP_AUTH, CAP_LIVE, CAP_MODDED_CLIENTS, FN_LIVE_ENTITY_REMOVE, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
 import plugin.abi_v1.{WorldBorderState, REGISTRY_DIMENSION_TYPE, WORLD_FLAG_HARDCORE, WORLD_FLAG_PVP, WORLD_FLAG_RAINING, WORLD_FLAG_SPAWNING, WORLD_FLAG_THUNDERING, WorldState}
 import plugin.abi_v1.{PROVIDER_LOOT, PROVIDER_TRADES}
 import plugin.item_stacks.{checked_stack}
@@ -8485,22 +8485,6 @@ impl HostV1 for CoreHost {
         if not s.value.reserve(channel.len() + payload.len()) { return exhausted(s) }
         var e = s.value.changes()
         let status = if let b = s.value.bindings { b.send(mut e.value, ctx, connection, channel, payload) } else { STATUS_WRONG_PHASE }
-        // What a live call changes shows at once, so what it tells a client goes out in order with
-        // that (CAL-3314), unless something the call queued for that client before waits, or the
-        // server has it wait. As when it's queued, the plugin isn't told whether it was sent.
-        if status == STATUS_OK and ctx.scope() == SCOPE_LIVE {
-            if let post = e.value.posts.pop() {
-                var sent = false
-                if let Post.Payload(to, on, data) = post {
-                    if not e.value.posts.any(|p| waits_for(p, to)) {
-                        if let b = mut s.value.bindings {
-                            if let live = mut b.live { sent = live.custom_payload_send(ctx, AbiHandle { raw: to }, on, data) == STATUS_OK }
-                        }
-                    }
-                }
-                if not sent { e.value.posts.push(post) }
-            }
-        }
         return leave(s, e, status)
     }
 
@@ -10062,11 +10046,37 @@ impl NativeCtx {
         return over
     }
 
+    // Sends the payloads the live call that runs has queued, as it's about to remove an entity: that
+    // shows at once, and a payload about the entity is lost on a client that no longer has it
+    // (CAL-3314). What the server has wait, and what's behind it for the same client, stays queued.
+    fn send_queued(self, ctx: CtxToken) {
+        var s = unsafe { state_at(self.state) }
+        if s.value.effects != 0 {
+            var e = s.value.changes()
+            if let b = mut s.value.bindings {
+                if let live = mut b.live {
+                    let queued = e.value.posts.copy()
+                    e.value.posts.clear()
+                    for post in queued {
+                        var sent = false
+                        if let Post.Payload(to, on, data) = post {
+                            if not e.value.posts.any(|p| waits_for(p, to)) { sent = live.custom_payload_send(ctx, AbiHandle { raw: to }, on, data) == STATUS_OK }
+                        }
+                        if not sent { e.value.posts.push(post.copy()) }
+                    }
+                }
+            }
+            unsafe { _ = e.into_ptr() }
+        }
+        unsafe { _ = s.into_ptr() }
+    }
+
     // Runs a function of the live scope, which the server that lent itself answers.
     fn call_live(mut self, id: u32, ctx: CtxToken, args: List<u64>) -> i32 {
         let now = self.host.invocation(ctx) else return STATUS_STALE_CONTEXT
         let checked = check_call(id, ctx, now)
         if checked != STATUS_OK { return checked }
+        if id == FN_LIVE_ENTITY_REMOVE { self.send_queued(ctx) }
         var s = unsafe { state_at(self.state) }
         var status = STATUS_WRONG_PHASE
         var kept: List<u8>? = none

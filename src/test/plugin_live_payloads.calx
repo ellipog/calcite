@@ -1,8 +1,8 @@
-/// Checks that what a live instance sends players' clients on its channel goes out in order with what
-/// else the call changes, and after what the plugin queued for them before the call (CAL-3314): to
-/// whoever set the call off and to another player, on one thread and on several, with a world's work
-/// shared between cores. A call that fails has sent it all the same, and a client that doesn't know
-/// the channel is sent nothing.
+/// Checks when players' clients get what a live instance sends them on its channel (CAL-3314): once the
+/// call has ended, after what it spawned, but before the removal where the call then removes an entity,
+/// and always after what was queued for them before the call. That's to whoever set the call off and
+/// to another player, on one thread and on several, with a world's work shared between cores. A client
+/// that doesn't know the channel is sent nothing.
 module test.plugin_live_payloads
 
 import protocol.common.{ServerboundCustomPayload}
@@ -29,8 +29,15 @@ struct Probe {
 }
 
 fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "crate", nbt("\{template:'minecraft:interaction',width:1f,height:1f\}"))
     try ctx.channel_register("probe:told", 1u32 << PROTOCOL_STATE_PLAY)
     _ = try ctx.event_subscribe(EVENT_PLAYER_SLOT_CHANGE, PRIORITY_NORMAL)
+}
+
+// One of its own entities, which clients are shown once the call has ended.
+fn crate(ctx: LiveCtx, world: World) -> Entity ! AbiError {
+    let kind = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "probe:crate")
+    return try ctx.live_entity_spawn(world, kind, Location { x: 8.5, y: -60.0, z: 1.5, yaw: 0.0f32, pitch: 0.0f32 }, [])
 }
 
 impl Probe {
@@ -41,6 +48,7 @@ impl Probe {
             try ctx.custom_payload_send(connection, "probe:told", [what])
         }
     }
+
 
     fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
         if what == LIVE_CALL_PLAYER_JOIN {
@@ -64,13 +72,20 @@ impl Probe {
         } else if n == 3 {
             try self.tell(ctx, 3)
             panic("it fails")
+        } else if n == 4 {
+            _ = try crate(ctx, world)
+            try self.tell(ctx, 4)
+        } else if n == 5 {
+            _ = try crate(ctx, world)
+            try self.tell(ctx, 5)
+            try ctx.live_entity_remove(Entity { raw: self.pig }, LIVE_REMOVE_DISCARD)
         }
     }
 }
 "#
 
 // What the player `client` was sent since it was last asked, of the plugin's payloads and of
-// entities that went.
+// entities that came and went.
 fn wire(rig: mut Rig, client: usize) -> String {
     let names = packet_names(State.Play, Bound.Clientbound)
     let raw = rig.clients[client].play_bytes.copy() ?? List<(i32, List<u8>)>()
@@ -81,6 +96,8 @@ fn wire(rig: mut Rig, client: usize) -> String {
         var r = Reader.new(body.copy())
         if name == "remove_entities" {
             out.push("gone")
+        } else if name == "add_entity" {
+            out.push("came")
         } else if name == "custom_payload" {
             if r.string(32767)! == "probe:told" { out.push("{r.rest()[0]}") }
         }
@@ -88,8 +105,9 @@ fn wire(rig: mut Rig, client: usize) -> String {
     return if out.is_empty() { String("nothing") } else { out.join(" ") }
 }
 
-// What both were sent.
+// What both were sent, once what's queued has gone out too.
 fn both(rig: mut Rig, steve: usize, alex: usize) -> String {
+    rig.tick_n(1)
     let one = wire(mut rig, steve)
     return "steve {one}, alex {wire(mut rig, alex)}"
 }
@@ -123,8 +141,13 @@ fn scene(dir: String) {
         _ = both(mut rig, steve, alex)
         _ = step(mut rig, by, 2)
         got.push("{who} sets it off: {both(mut rig, steve, alex)}")
-        // What was queued goes out by itself at the next tick, and no later than what a live call
-        // sends in the tick it was queued.
+        _ = step(mut rig, by, 4)
+        got.push("{who} has one made: {both(mut rig, steve, alex)}")
+        _ = step(mut rig, by, 1)
+        _ = both(mut rig, steve, alex)
+        _ = step(mut rig, by, 5)
+        got.push("{who} has one made and one gone: {both(mut rig, steve, alex)}")
+        // What an ordinary call queued in the same tick goes before what a live call sends.
         _ = step(mut rig, by, 1)
         _ = both(mut rig, steve, alex)
         picks(mut rig, alex, if who == "steve" { 1 } else { 2 })
@@ -135,19 +158,24 @@ fn scene(dir: String) {
         rig.tick_n(2)
         got.push("{who} picks: {both(mut rig, steve, alex)}")
     }
-    // The next call starts the instance anew, which is told of both as they were when they joined.
+    // What a call that fails has queued is dropped. The next one starts the instance anew, which is
+    // told of both as they were when they joined.
     _ = step(mut rig, steve, 3)
     got.push("failed: {both(mut rig, steve, alex)}")
     stopped(mut rig)
     went(got, [
         "unknown: steve gone, alex gone",
         "steve sets it off: steve 1 gone 2, alex 1 gone 2",
+        "steve has one made: steve came 4, alex came 4",
+        "steve has one made and one gone: steve gone came 5, alex gone came 5",
         "steve after a pick: steve 9 1 gone 2, alex 9 1 gone 2",
         "steve picks: steve 9, alex 9",
         "alex sets it off: steve 1 gone 2, alex 1 gone 2",
+        "alex has one made: steve came 4, alex came 4",
+        "alex has one made and one gone: steve gone came 5, alex gone came 5",
         "alex after a pick: steve 9 1 gone 2, alex 9 1 gone 2",
         "alex picks: steve 9, alex 9",
-        "failed: steve 3 7 7, alex 3 7",
+        "failed: steve 7 7, alex 7",
     ])
 }
 
@@ -156,7 +184,7 @@ pub fn main() {
         scene(dir)
         return
     }
-    let built = live_fixture("payloads", ID, probe(IMPORTS, CODE), "\"live\", \"modded_clients\", \"events\"") else return
+    let built = live_fixture("payloads", ID, probe(IMPORTS, CODE), "\"live\", \"modded_clients\", \"events\", \"registries\"") else return
     for threads in [1usize, 4] { run_child_on("plugin_live_payloads", "CALCITE_LIVE_PAYLOADS", built, threads, true) }
     remove_dir_all(built)!
     println("ok")

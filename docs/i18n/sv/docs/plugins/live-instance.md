@@ -414,7 +414,7 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 }
 ```
 
-Båda kräver `modded_clients`. Den går ut direkt, i ordning med det andra som anropet ändrar: det du skickar om en entitet innan du tar bort den når klienten innan den försvinner. För alla som ser ett block eller en entitet, använd `live_chunk_watchers` och `live_watchers`. [Råa paket och moddade klienter](raw-packets.md) har register-id:na som en klient med modden behöver, och vad vanilla-klienter får se i stället.
+Båda kräver `modded_clients`. Den går ut när anropet är slut. Om anropet tar bort en entitet efter att du har skickat den går den ut före borttagningen, så att klienten har entiteten kvar. För alla som ser ett block eller en entitet, använd `live_chunk_watchers` och `live_watchers`. [Råa paket och moddade klienter](raw-packets.md) har register-id:na som en klient med modden behöver, och vad vanilla-klienter får se i stället.
 
 ## Världen runt om {#the-world-around}
 
