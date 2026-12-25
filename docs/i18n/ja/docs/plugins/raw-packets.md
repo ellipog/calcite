@@ -197,7 +197,8 @@ net の呼び出しからの場合、呼び出し自身の接続に、接続の�
 | `custom_payload_send(connection, channel, payload)` | プラグインのチャンネルの 1 つでペイロードを送ります。net の呼び出しでは、呼び出しが戻った後に送られます。 | 1 MiB を超えると `bad_argument`。どのプラグインも登録していないチャンネルは `not_found`。ほかのプラグインのチャンネルは `denied`。net の呼び出しでは、接続の状態で開いていないチャンネルは `wrong_phase`、ほかの接続は `stale_handle`。 |
 | `connection_player(connection)` | プレイ中の現在の接続のプレイヤー（ペイロードを送ったプレイヤーなど）を返します。 | プレイ以外では `wrong_phase`。別の接続には `stale_handle`。 |
 | `channel_open(channel)` | Bukkit のプラグインメッセージのように、プレイ中のチャンネルをいつでも開きます。同じチャンネルをいくつのプラグインでも開けます。クライアントに知らせ、クライアントが送ったものはプレイヤーのリージョンで `"client_payload"` を発火します。無効化または再読み込みされたプラグインはチャンネルを手放します。 | ID ではない名前では `bad_argument`。読み込み時にプラグインが登録したチャンネル、`minecraft:register`、`minecraft:unregister`、`velocity:player_info` では `conflict`。 |
-| `channel_close(channel)` | プラグインが開いたチャンネルを手放します。誰も開いていなくなると、クライアントに知らせます。 | `channel_open` と同じ。 |
+| `channel_close(channel)` | プラグインが開いたチャンネルを手放します。誰も開いていなくなると、クライアントに知らせます。`channel_open_quietly` で開いたものは、誰にも知らせずに閉じます。 | `channel_open` と同じ。 |
+| `channel_open_quietly(channel, at_join)` | `channel_open` と同じようにチャンネルを開きますが、クライアントへの知らせ方は Paper と同じです。Paper に従うプラグイン向けです。開いたときも閉じたときも、誰にも知らせません。`at_join` を付けると、各クライアントに参加時に知らせます。設定中はブランドの直後、プレイ中はログインの直後に、それぞれ `minecraft:register` を 1 つ送り、各 ID のあとに NUL バイトを付けます。付けなければ、どのクライアントにも知らせません。 | `channel_open` と同じ。 |
 | `player_send_payload(player, channel, payload)` | プラグインが開いたチャンネルで、呼び出しが終わったあとにプレイヤーへペイロードを送ります。クライアントがチャンネルを知らせていなければ破棄されます。 | 1 MiB を超えると `bad_argument`。退出したプレイヤーでは `stale_handle`。 |
 
 リージョンやグローバルインスタンスからの場合、成功はペイロードがキューに入ったことを意味します。ネットワークは呼び出しの後にそれを送るか、接続がなくなっている、接続の状態でチャンネルが開いていない、またはプレイ中にクライアントがチャンネルを通知していない場合は破棄します。これらの呼び出しには接続の有効なハンドルが必要で、オンラインのプレイヤーについては `player_connection` がそれを返します。現在の接続を表すハンドルはそこでは `stale_handle` で失敗します。
