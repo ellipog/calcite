@@ -305,6 +305,7 @@ E de um mundo, com `world_act`:
 | `get_synced_type` | `values`, o que os clientes têm de um mob de um tipo assim que é criado, como em `get_synced`. | `of`, o ID do tipo. |
 | `get_path_type` | O que um lugar é para um mob que anda, `type`: o nome que o Minecraft lhe dá em minúsculas, como `walkable`. | `pos`. |
 | `get_saved` | Os `data` salvos de um jogador, o `count` de uma estatística, ou quando ele chegou pela primeira vez, saiu da vez anterior, entrou pela última vez e foi visto pela última vez. Ele não precisa estar conectado. | `uuid`, e `kind` e `value`, ou `times`. |
+| `get_player_entity` | O `entity` de um jogador. Ao contrário de `player_entity`, responde também por quem morreu e ainda não renasceu, cujos atributos e dados ainda podem ser lidos. | `player`. |
 
 ### Estados {#states}
 
@@ -364,7 +365,7 @@ Sim ou não é 1 ou 0. Outra entidade é o seu handle na ação, ou 0 para nenhu
 | Blocos caindo | `expires`, 0 para que caia pelo tempo que for preciso. |
 | Carrinhos de mina | `damage`, quão perto está de quebrar. `max_speed`, em blocos por tick. `slows_empty`, se freia quando não leva ninguém. `in_air` e `derailed`, três double pelos quais a velocidade é multiplicada a cada tick no ar e fora dos trilhos. |
 | Barcos | Só para ler: `status`: 0 na água, 1 debaixo dela, 2 debaixo de água corrente, 3 em terra, 4 no ar. |
-| Anzóis | `hooked`, quem ele fisgou. `wait_ticks`, quanto falta para vir um peixe, e `bite_ticks`, para ele morder. `least_wait`, `most_wait`, `least_bite` e `most_bite`, de onde esses são sorteados. `least_angle` e `most_angle`, de onde o peixe vem. `lures`, `sky` e `rain`, 0 para não contar o que Isca, um céu coberto e a chuva fazem com a espera. Só para ler: `hook_state`, 0 voando, 1 fisgado, 2 boiando, e `bites` e `open_water`. |
+| Anzóis | `hooked`, quem ele fisgou. `wait_ticks`, quanto falta para vir um peixe, e `bite_ticks`, para ele morder. `least_wait`, `most_wait`, `least_bite` e `most_bite`, de onde esses são sorteados. `least_angle` e `most_angle`, de onde o peixe vem. `lures`, `sky` e `rain`, 0 para não contar o que Isca, um céu coberto e a chuva fazem com a espera. Só para ler: `hook_state`, 0 voando, 1 fisgado, 2 boiando, e `bites` e `open_water` e `angler`, o UUID de quem o lançou. |
 | Foguetes de fogos de artifício | `attached`, quem ele puxa junto. |
 | Raios | `visual_only`, `flashes`, quantos restam, `bolt_ticks`, quanto este dura, e `cause`, o jogador que o invocou. |
 | Olhos de ender | `eye_ticks`, há quanto tempo voa. `drops_item`, se cai como item. `target_at`, três double, para onde voa. |
