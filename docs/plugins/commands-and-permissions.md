@@ -246,7 +246,7 @@ Who has a node by default is a `PermissionDefault`:
 | `default: Access.Op, level: n` | `op_level_1` to `op_level_4` | Operators of level `n` and up. `level` is 1 unless given. |
 | `default: Access.Nobody` | `nobody` | No one, until a permissions provider grants it. |
 
-A plugin that claims the permissions provider can grant or deny any node for any player. With `require-trusted-plugins=true`, a permissions provider's yes to one of Minecraft's commands only counts if the plugin also has `session_op`, and its no always does. Where it has no opinion, the default applies. See [Providers](providers.md). A node no plugin registered is held only by operators of level 4.
+A plugin that claims the permissions provider can grant or deny any node for any player. With `require-trusted-plugins=true`, a permissions provider's yes to one of Minecraft's commands only counts if the plugin also has `session_op`, and its no always does. Where it has no opinion, the default applies. See [Providers](providers.md). A node no plugin registered is held only by operators of level 4. A provider that allows Minecraft's commands should ask for `session_op` in its `plugin.toml`.
 
 A command with `requires` is left out of the tree sent to each player who lacks the node, and they can't run it. When what a player may use changes, because a node is registered, a plugin loads or unloads, a permissions provider says so with `permission_invalidate`, or their operator level changes, the server sends them a fresh tree. The console and RCON can run every global command, whatever its node, and no region command.
 

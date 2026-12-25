@@ -270,6 +270,7 @@ See [Packaging a native plugin](packaging.md) for commands to create and inspect
   ├── plugin.wasm              # optional universal WASM binary (fallback, or WASM-only plugin)
   ├── src/                     # optional .calx source + calx.toml (dev / source-compiled mode)
   ├── data/                    # optional Minecraft data pack
+  ├── pack.mcmeta              # optional settings of that data pack
   └── assets/                  # optional resource pack entries
   ```
   `calcite --pack-plugin FOLDER` writes one. Every entry name is ASCII letters, digits, `.`, `_` and `-` between `/`, with no Windows device name and no two names equal when case is ignored, so a bundle unpacks to the same files on every system ([accepted form and names](packaging.md#accepted-form-and-names)).

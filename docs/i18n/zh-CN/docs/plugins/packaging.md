@@ -91,7 +91,7 @@ Calcite 根据服务器的操作系统和 CPU 精确匹配路径。要在同一�
 
 ## 接受的格式和名称 {#accepted-form-and-names}
 
-`--pack-plugin` 会打包 `plugin.toml`、`plugin.wasm` 以及 `native/`、`src/`、`data/`、`assets/` 目录，跳过名称以 `.` 开头的条目，例如 `.gitkeep`、`.DS_Store` 或 `.git/`。遇到未跳过的链接或其他特殊文件、`native/` 中直接存放的 `.so`、`.dll` 或 `.dylib` 以外的文件，或者不是 UTF-8 的 `plugin.toml` 时会停止。打包结束前不要修改该目录：期间被替换为链接的文件，可能会以链接指向的文件被打包。
+`--pack-plugin` 会打包 `plugin.toml`、`plugin.wasm`、`pack.mcmeta` 以及 `native/`、`src/`、`data/`、`assets/` 目录，跳过名称以 `.` 开头的条目，例如 `.gitkeep`、`.DS_Store` 或 `.git/`。遇到未跳过的链接或其他特殊文件、`native/` 中直接存放的 `.so`、`.dll` 或 `.dylib` 以外的文件，或者不是 UTF-8 的 `plugin.toml` 时会停止。打包结束前不要修改该目录：期间被替换为链接的文件，可能会以链接指向的文件被打包。
 
 只有当包中的每条路径都符合以下规则时，Calcite 才会加载该插件包：
 
@@ -100,7 +100,7 @@ Calcite 根据服务器的操作系统和 CPU 精确匹配路径。要在同一�
 - 每一部分最多 100 字节，整条路径最多 200 字节。
 - 不能有仅大小写不同的两条路径或两个目录，也不能有在不区分大小写时与目录同名的文件。
 
-插件目录只接受 `--pack-plugin` 写出的格式的压缩包。用其他 zip 工具制作的压缩包即使内容相同也会被拒绝。此外，在插件目录中，`plugin.toml` 的 `version` 最多 128 字节。插件目录最多接受 4096 个文件，打包后和解压后都不超过 128 MiB（134217728 字节），`plugin.toml` 不超过 16 KiB（16384 字节）。`--pack-plugin` 最多打包 65534 个文件，每个文件不超过 128 MiB（134217728 字节），`plugin.toml` 不超过 1 MiB（1048576 字节），打包后和解压后都不超过 512 MiB；包每超过一项插件目录的上限，就会显示一条对应的警告。
+插件目录只接受 `--pack-plugin` 写出的格式的压缩包。用其他 zip 工具制作的压缩包即使内容相同也会被拒绝。此外，在插件目录中，`plugin.toml` 的 `version` 最多 128 字节。插件目录最多接受 8192 个文件，打包后和解压后都不超过 128 MiB（134217728 字节），`plugin.toml` 和 `pack.mcmeta` 各不超过 16 KiB（16384 字节）。`--pack-plugin` 最多打包 65534 个文件，每个文件不超过 128 MiB（134217728 字节），`plugin.toml` 和 `pack.mcmeta` 各不超过 1 MiB（1048576 字节），打包后和解压后都不超过 512 MiB；包每超过一项插件目录的上限，就会显示一条对应的警告。
 
 ## 安装并检查信任设置 {#install-and-check-trust}
 

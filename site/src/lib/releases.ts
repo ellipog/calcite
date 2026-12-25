@@ -1,7 +1,8 @@
 // Server-side GitHub Releases discovery for /download and /download/archive.
 // Reads published releases (dated nightlies on main + maintenance bugfix builds on older branches),
 // fetches their nightly.json metadata, and falls back to the static RELEASE_LINES if the GitHub
-// API is unavailable or rate-limited.
+// API is unavailable or rate-limited. Releases such as v1.0.0 are kept apart from those, in
+// fetchReleases.
 
 import {
 	compareVersionsDesc,
@@ -12,13 +13,21 @@ import {
 	RELEASE_LINES,
 	releaseDownloadBase,
 	releasePageUrl,
+	releaseVersion,
 	type Nightly,
 	type ReleaseBuild,
 	type VersionLine,
 } from '@/lib/downloads';
 
-const REPO_API = 'https://api.github.com/repos/ellipog/calcite/releases?per_page=50';
+// Next keeps no answer over 2 MB, and each release is about 40 KB of one.
+const PER_PAGE = 30;
+const MAX_PAGES = 4;
+const REPO_API = `https://api.github.com/repos/ellipog/calcite/releases?per_page=${PER_PAGE}`;
+// GitHub's latest release, which is never a prerelease, so never a nightly.
+const LATEST_METADATA = 'https://github.com/ellipog/calcite/releases/latest/download/nightly.json';
+const MAX_NIGHTLIES = 50;
 const MAX_METADATA_FETCHES = 20;
+const MAX_RELEASES = 10;
 const REVALIDATE_SECONDS = 300;
 
 interface GithubReleaseAsset {
@@ -49,8 +58,12 @@ function githubHeaders(): HeadersInit {
 }
 
 async function fetchNightlyJson(tag: string, fresh = false): Promise<Nightly | null> {
+	return fetchMetadata(`${releaseDownloadBase(tag)}nightly.json`, fresh);
+}
+
+async function fetchMetadata(url: string, fresh = false): Promise<Nightly | null> {
 	try {
-		const r = await fetch(`${releaseDownloadBase(tag)}nightly.json`, {
+		const r = await fetch(url, {
 			...(fresh ? { cache: 'no-store' as const } : { next: { revalidate: REVALIDATE_SECONDS } }),
 			signal: AbortSignal.timeout(5000),
 		});
@@ -89,9 +102,19 @@ async function fallbackCatalog(formatDate: (iso: string) => string): Promise<Ver
 	return entries;
 }
 
+// Every release, the newest first, or as many pages of them as GitHub gave.
 async function fetchGithubReleases(fresh = false): Promise<GithubRelease[] | null> {
+	const all = await fetchGithubPage(1, fresh);
+	if (!all) return null;
+	for (let page = 2; page <= MAX_PAGES && all.length === (page - 1) * PER_PAGE; page++) {
+		all.push(...((await fetchGithubPage(page, fresh)) ?? []));
+	}
+	return all;
+}
+
+async function fetchGithubPage(page: number, fresh: boolean): Promise<GithubRelease[] | null> {
 	try {
-		const r = await fetch(REPO_API, {
+		const r = await fetch(page === 1 ? REPO_API : `${REPO_API}&page=${page}`, {
 			headers: githubHeaders(),
 			...(fresh ? { cache: 'no-store' as const } : { next: { revalidate: REVALIDATE_SECONDS } }),
 			signal: AbortSignal.timeout(5000),
@@ -106,6 +129,58 @@ async function fetchGithubReleases(fresh = false): Promise<GithubRelease[] | nul
 	return null;
 }
 
+// The nightlies and maintenance builds, newest first.
+function nightlies(raw: GithubRelease[]): GithubRelease[] {
+	return raw
+		.filter((rel) => !releaseVersion(rel.tag_name))
+		.slice(0, MAX_NIGHTLIES)
+		.filter((rel) => !rel.draft && isValidReleaseTag(rel.tag_name))
+		.sort((a, b) => (b.published_at ?? b.created_at).localeCompare(a.published_at ?? a.created_at));
+}
+
+export interface Release extends ReleaseBuild {
+	version: string;
+	nightly: Nightly;
+}
+
+// The published releases of Calcite, the newest version first; none before v1.0.0 is out. One whose
+// metadata can't be read, or is another build's, is left out.
+export async function fetchReleases(formatDate: (iso: string) => string = (iso) => iso.slice(0, 10)): Promise<Release[]> {
+	const raw = await fetchGithubReleases();
+	if (!raw) {
+		const latest = await fetchMetadata(LATEST_METADATA);
+		const release = latest?.tag ? asRelease(latest.tag, latest, latest.built, formatDate) : null;
+		return release ? [release] : [];
+	}
+	const listed = raw
+		.filter((rel) => !rel.draft && !rel.prerelease && releaseVersion(rel.tag_name) && rel.assets.some((a) => a.name === 'nightly.json'))
+		.sort((a, b) => compareVersionsDesc(a.tag_name.slice(1), b.tag_name.slice(1)))
+		.slice(0, MAX_RELEASES);
+	const releases = await Promise.all(
+		listed.map(async (rel) => {
+			const release = asRelease(rel.tag_name, await fetchNightlyJson(rel.tag_name), rel.published_at ?? rel.created_at, formatDate);
+			return release && { ...release, assets: rel.assets.map((a) => a.name) };
+		}),
+	);
+	return releases.filter((release) => release !== null);
+}
+
+function asRelease(tag: string, meta: Nightly | null, publishedAt: string, formatDate: (iso: string) => string): Release | null {
+	const version = releaseVersion(tag);
+	if (!version || meta?.tag !== tag || !meta.minecraft || !Array.isArray(meta.assets)) return null;
+	return {
+		version,
+		tag,
+		title: `Calcite ${version}`,
+		minecraft: meta.minecraft,
+		kind: 'release',
+		publishedAt,
+		committedDate: formatDate(meta.committed ?? publishedAt),
+		htmlUrl: releasePageUrl(tag),
+		nightly: meta,
+	};
+}
+
 export async function fetchReleaseCatalog(formatDate: (iso: string) => string = (iso) => iso.slice(0, 10)): Promise<VersionLine[]> {
 	const raw = await fetchGithubReleases();
 
@@ -113,9 +188,7 @@ export async function fetchReleaseCatalog(formatDate: (iso: string) => string = 
 		return fallbackCatalog(formatDate);
 	}
 
-	const valid = raw
-		.filter((rel) => !rel.draft && isValidReleaseTag(rel.tag_name))
-		.sort((a, b) => (b.published_at ?? b.created_at).localeCompare(a.published_at ?? a.created_at));
+	const valid = nightlies(raw);
 
 	if (valid.length === 0) {
 		return [];
@@ -185,9 +258,7 @@ export async function resolveReleaseTag(tagOrAlias: string, options?: { fresh?: 
 		const raw = await fetchGithubReleases(options?.fresh);
 		if (!raw) return undefined;
 		if (raw.length > 0) {
-			const valid = raw
-				.filter((rel) => !rel.draft && isValidReleaseTag(rel.tag_name))
-				.sort((a, b) => (b.published_at ?? b.created_at).localeCompare(a.published_at ?? a.created_at));
+			const valid = nightlies(raw);
 			const nightly = valid.find((rel) => isNightlyTag(rel.tag_name)) ?? valid[0];
 			if (nightly) return nightly.tag_name;
 		}
