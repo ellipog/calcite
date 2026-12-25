@@ -1330,6 +1330,8 @@ pub struct DataFolders {
     // The plugins that are called between two ticks, and what wakes the server's loop for them (D2960).
     between: Set<String> = Set<String>()
     wakes: Waker? = none
+    // The plugins that may hold a tick up, with `hold_tick`: each has a load's calls and bytes in a tick too.
+    holders: Set<String> = Set<String>()
     /// When the call between two ticks that's under way began, and how long it may go on.
     pub span: (Instant, u64)? = none
     /// Whether the system moves, replaces and removes no file that SQLite has open, as Windows doesn't.
@@ -1368,6 +1370,7 @@ impl DataFolders {
         _ = self.outside.remove(id.copy())
         _ = self.held.remove(id.copy())
         self.between.remove(id)
+        self.holders.remove(id)
         self.readers.remove(id)
         self.secret_told.remove(id)
         if let reads = mut self.reads { reads.drop_plugin(id) }
@@ -1376,22 +1379,29 @@ impl DataFolders {
     }
 
     /// Has plugin `id` told of between two ticks, `between_news`, when a call to one of its databases that
-    /// went on off the tick is done (D2960).
+    /// went on off the tick is done, or the copy of a world's file it waits for is there (D2960).
     pub fn call_between(mut self, id: String) { self.between.insert(id.copy()) }
 
     /// What wakes the server's loop for that.
-    pub fn wake_on(mut self, waker: Waker) { self.wakes = some(waker) }
+    pub fn wake_on(mut self, waker: Waker) {
+        self.wakes = some(waker)
+        if let reads = mut self.reads { reads.wakes = some(waker) }
+    }
 
     /// The plugins called between two ticks that such a call is done for since this was last asked.
-    pub fn between_news(self) -> List<String> {
+    pub fn between_news(mut self) -> List<String> {
         var out = List<String>()
         for id in self.between {
-            if let engine = self.databases.find(id) {
-                if engine.takes_news() { out.push(id.copy()) }
-            }
+            var came = if let engine = self.databases.find(id) { engine.takes_news() } else { false }
+            if let reads = mut self.reads { if reads.takes_news(id) { came = true } }
+            if came { out.push(id.copy()) }
         }
         return out
     }
+
+    /// Plugin `id` may hold a tick up, with `hold_tick`. What code made for Paper does in one go it does here in one tick,
+    /// so its time is its only limit, as it is while it loads.
+    pub fn may_hold(mut self, id: String) { self.holders.insert(id.copy()) }
 
     /// Closes every plugin's databases, as the services stop.
     pub fn close_all(mut self) {
@@ -1610,7 +1620,11 @@ impl DataFolders {
     }
 
     /// Has the copies of worlds' files that plugins read in `folder`.
-    pub fn keep_copies_in(mut self, folder: String) { self.reads = some(WorldReads.new(folder)) }
+    pub fn keep_copies_in(mut self, folder: String) {
+        var reads = WorldReads.new(folder)
+        reads.wakes = self.wakes
+        self.reads = some(reads)
+    }
 
     /// Whether plugin `id` may read worlds' files.
     pub fn may_read_worlds(mut self, id: String, on: bool) {
@@ -1679,8 +1693,9 @@ impl DataFolders {
 
     fn live(mut self, plugin: String, of: Folders, ask: Ask) -> Answer {
         var used = self.used.get(plugin) ?? Used {}
-        let calls = if used.loading { LOAD_CALLS } else { TICK_CALLS }
-        let bytes = if used.loading { LOAD_BYTES } else { TICK_BYTES }
+        let has_more = used.loading or self.holders.contains(plugin)
+        let calls = if has_more { LOAD_CALLS } else { TICK_CALLS }
+        let bytes = if has_more { LOAD_BYTES } else { TICK_BYTES }
         let room = bytes.saturating_sub(used.bytes)
         // Before the first tick and after the last nobody waits, and as a version loads it's all in its way.
         // In a native plugin's call Calx starts no thread and takes no queue made outside it, so there it's all done here.

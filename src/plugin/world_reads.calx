@@ -17,6 +17,7 @@ import plugin.abi_v1.{STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_IO_ERROR
 import server.chunk_jobs.{ChunkFlush}
 import server.entity_io.{EntityFlush}
 import std.fs.{FsError, copy, disk_usage, make_dir_all, metadata, read_part, remove_dir_all, remove_file}
+import std.net.{Waker}
 import std.path.{join}
 import std.thread.{Task, set_name as thread_name}
 
@@ -68,6 +69,8 @@ struct Job {
     to: String
     // None once the copy is there, or why it isn't.
     back: Sender<String?>
+    // What to wake then, for a plugin that's called between two ticks.
+    wakes: Waker? = none
 }
 
 impl Job {
@@ -111,6 +114,7 @@ impl Task for Copier {
             var job = next
             let said = job.run()
             job.back.send(said)
+            if let w = job.wakes { w.wake() }
         }
     }
 }
@@ -145,6 +149,8 @@ pub struct WorldReads {
     asked: List<Job> = List<Job>()
     // The copies that nobody wants any more and that weren't there yet as they were let go of.
     late: List<(String, Receiver<String?>)> = List<(String, Receiver<String?>)>()
+    /// What wakes the server's loop once a copy is there (D2960).
+    pub wakes: Waker? = none
 }
 
 impl WorldReads {
@@ -175,7 +181,7 @@ impl WorldReads {
         self.next = if self.next == 0x7FFFFFFF { 1 } else { self.next + 1 }
         let to = join(self.folder, "{number}")
         let back = Receiver<String?>()
-        self.asked.push(Job { source: source, live: live.copy(), to: to.copy(), back: back.sender() })
+        self.asked.push(Job { source: source, live: live.copy(), to: to.copy(), back: back.sender(), wakes: self.wakes })
         self.bytes += info.size
         var mine = self.open.remove(plugin.copy()) ?? Map<u32, Reading>()
         mine.insert(number, Reading { path: path.copy(), at: to, size: info.size, back: some(back) })
@@ -211,7 +217,9 @@ impl WorldReads {
 
     /// Whether a file's copy is there, waiting up to `wait_ns` for it. Fails with why it can't be made.
     fn is_there(mut self, plugin: String, number: u32, wait_ns: u64, here: bool) -> Reading ! Refused {
-        let gone = Refused { status: STATUS_BAD_HANDLE, why: String("no file of a world is open by that number") }
+        // After a hot restart or a reload an old number can still be somewhere in the plugin's data.
+        let reason = if number > 0 and number < self.next { "the file of a world isn't open any more: it was closed, or the plugin was loaded again since" } else { "no file of a world is open by that number" }
+        let gone = Refused { status: STATUS_BAD_HANDLE, why: String(reason) }
         var mine = self.open.remove(plugin.copy()) else fail gone
         var one = mine.remove(number) else {
             self.open.insert(plugin.copy(), mine)
@@ -231,6 +239,27 @@ impl WorldReads {
         if waits { fail Refused { status: STATUS_PENDING, why: String() } }
         if let why = found.why { fail Refused { status: STATUS_IO_ERROR, why: "{found.path}: it can't be copied: {why}" } }
         return found
+    }
+
+    /// Whether a copy the plugin waits for has come since this was last asked.
+    pub fn takes_news(mut self, plugin: String) -> bool {
+        var mine = self.open.remove(plugin.copy()) else return false
+        var waits = List<u32>()
+        for (number, one) in mine { if one.back != none { waits.push(number) } }
+        var came = false
+        for number in waits {
+            var one = mine.remove(number) else continue
+            if let back = one.back.take() {
+                var still = back
+                if let end = still.next() {
+                    one.why = end
+                    came = true
+                } else { one.back = some(still) }
+            }
+            mine.insert(number, one)
+        }
+        self.open.insert(plugin.copy(), mine)
+        return came
     }
 
     /// Up to `length` bytes from `from` on, fewer at the file's end and none past it.
