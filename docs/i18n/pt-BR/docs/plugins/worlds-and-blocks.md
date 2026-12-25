@@ -190,7 +190,7 @@ As chamadas que os mudam rodam na instância global em qualquer mundo carregado,
 | `world_set_pvp(world, enabled)` | Se os jogadores podem ferir uns aos outros ali. | `stale_handle`. |
 | `world_set_spawning(world, enabled)` | Se criaturas surgem ali. | `stale_handle`. |
 | `world_set_difficulty(world, difficulty)` | 0 pacífica, 1 fácil, 2 normal ou 3 difícil. | `bad_argument` para outro número. |
-| `world_set_time(world, ticks)` | Define o relógio padrão do mundo. | `bad_argument` para ticks negativos. `unsupported` para um mundo sem relógio. |
+| `world_set_time(world, ticks)` | Define o relógio padrão do mundo. A partir daí o mundo tem um horário próprio, que `/time` executado nele também muda. | `bad_argument` para ticks negativos. `unsupported` para um mundo sem relógio. |
 | `world_set_weather(world, weather, ticks)` | 0 limpo, 1 chuva ou 2 tempestade, por esse tempo. Dispara `"weather_change"`. | `bad_argument` para outro número ou uma duração abaixo de 1. `unsupported` para um mundo sem clima. |
 
 ## Olhar um lugar antes de um teletransporte {#looking-at-a-place-before-a-teleport}
