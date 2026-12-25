@@ -240,6 +240,8 @@ heap-mb = 512
 
 `--dev` 和 `compile-source-plugins` 都不会自动信任插件。对于文件夹、包内源码和缓存的构建，Calcite 都会检查信任设置，并根据构建记录校验缓存的库。请确保 `plugins/` 和 `cache/plugins/` 由服务端控制。导致服务端崩溃的插件会被隔离，直到执行 `quarantine release <id>`。
 
+Calcite 首次在 WebAssembly 上运行某个插件时会先编译它，大型插件可能需要数秒。编译结果保存在 `cache/plugins/modules/` 中，因此之后的启动和热重启不必再等待编译。这些文件是服务端会执行的机器码，所以只有运行服务端的用户才能打开它们。如果某个文件已损坏、可能被其他用户改动过，或由其他版本的 Wasmtime 生成，Calcite 会丢弃它并重新编译插件。一周内没有任何启动用过的文件会被删除。所有文件合计最多占用 4 GiB；如果保存后磁盘剩余空间会少于 1 GiB，Calcite 就不保存。最久未使用的文件最先删除，没有对应文件的插件每次启动时都会重新编译。多个服务端可以共用一个缓存文件夹。你可以随时删除该文件夹。
+
 [相机和边界](../plugins/virtual-objects.md#camera-and-border)按玩家设置。[声音和粒子](../plugins/worlds-and-blocks.md)可以发送给单个玩家或附近玩家。
 
 ### 插件资源包 {#plugin-resource-packs}
