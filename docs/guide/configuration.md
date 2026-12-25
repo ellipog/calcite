@@ -284,6 +284,8 @@ Everything else stays as in the game, and so does all of it on a server without 
 
 Convert several plugins with `--each`, as in `calx tools/jar2calcite.calx FOLDER --each plugins`. Plugins that need each other then go into one bundle, and each of the others gets its own. In one bundle, plugins that don't need each other take more memory and longer to load.
 
+The first start with a new or updated plugin compiles it, which takes longer and needs more memory than later starts. Six plugins took about a minute on an i9-13900K with 8 threads, and at most 2.2 GiB with a bundle each. As one bundle they needed 5.5 GiB, so a server with 4 GB couldn't start with it. Later starts took about a second and at most 0.6 GiB. The log warns before the server compiles a plugin that needs more memory than is free.
+
 If the log says that a plugin was converted with an older converter, convert its jar again.
 
 ### The plugin directory

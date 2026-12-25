@@ -284,6 +284,8 @@ Todo lo demás sigue como en el juego, y en un servidor sin un plugin así tambi
 
 Convierte varios plugins con `--each`, por ejemplo `calx tools/jar2calcite.calx CARPETA --each plugins`. Los plugins que se necesitan entre sí quedan entonces en un mismo paquete, y cada uno de los demás recibe el suyo. En un solo paquete, los plugins que no se necesitan ocupan más memoria y tardan más en cargarse.
 
+El primer inicio con un plugin nuevo o actualizado lo compila, y eso tarda más y necesita más memoria que los inicios posteriores. Seis plugins tardaron alrededor de un minuto en un i9-13900K con 8 hilos, y usaron como máximo 2,2 GiB con un paquete cada uno. En un solo paquete necesitaron 5,5 GiB, así que un servidor con 4 GB no pudo iniciar con él. Los inicios posteriores tardaron alrededor de un segundo y usaron como máximo 0,6 GiB. El registro avisa antes de que el servidor compile un plugin que necesita más memoria de la que hay libre.
+
 Si el registro dice que un plugin se convirtió con un conversor antiguo, convierte de nuevo su jar.
 
 ### El directorio de plugins {#the-plugin-directory}

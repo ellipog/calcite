@@ -284,6 +284,8 @@ Todo o resto continua como no jogo, e em um servidor sem um plugin assim isto ta
 
 Converta vários plugins com `--each`, por exemplo `calx tools/jar2calcite.calx PASTA --each plugins`. Os plugins que precisam uns dos outros ficam então em um mesmo pacote, e cada um dos demais recebe o seu. Em um só pacote, plugins que não precisam uns dos outros usam mais memória e demoram mais para carregar.
 
+A primeira inicialização com um plugin novo ou atualizado compila o plugin, e isso demora mais e precisa de mais memória do que as seguintes. Seis plugins levaram cerca de um minuto em um i9-13900K com 8 threads, e usaram no máximo 2,2 GiB com um pacote para cada um. Em um só pacote precisaram de 5,5 GiB, então um servidor com 4 GB não conseguiu iniciar com ele. As inicializações seguintes levaram cerca de um segundo e usaram no máximo 0,6 GiB. O log avisa antes de o servidor compilar um plugin que precisa de mais memória do que há livre.
+
 Se o log disser que um plugin foi convertido com um conversor antigo, converta o jar dele de novo.
 
 ### O diretório de plugins {#the-plugin-directory}
