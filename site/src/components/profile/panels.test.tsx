@@ -245,3 +245,22 @@ test('the system panel shows what the server ran with, in every language', () =>
 	const text = runText('en');
 	for (const word of [text.build, text.processor, text.container, text.threads, text.settings, text.rules, text.packs]) assert.ok(!older.includes(`>${word}<`), word);
 });
+
+test('German profile measurements, findings and file errors use the selected language', async () => {
+	const profile = makeSampleProfile();
+	profile.server.tick_rate = 12.5;
+	const html = renderToStaticMarkup(
+		<LocaleProvider locale="de" dict={getClientDict('de')}>
+			<Overview profile={profile} />
+			<Findings findings={analyzeProfile(profile, 'de', profilePhases('de'))} />
+			<Compare base={profile} head={profile} diff={diffProfiles(profile, profile)} onClose={() => {}} />
+			<EntitiesPanel profile={profile} ticks={profile.tick_count} />
+			<SystemPanel profile={profile} />
+		</LocaleProvider>,
+	);
+	for (const text of ['12,5 TPS', 'Langsamster Tick', 'Ergebnisse', 'Vergleichen', 'Entitäten', 'Umgebung']) {
+		assert.ok(html.includes(text), text);
+	}
+	assert.doesNotMatch(html, /Slowest tick|tick work|tick budget|Block entities|Worldgen workers|\{\w+\}/);
+	await assert.rejects(parseUploadedFile(new File(['{'], 'invalid.json'), 'de'), { message: 'Die Datei enthält kein gültiges JSON.' });
+});

@@ -130,7 +130,7 @@ export const SERVER_ES: ServerDict = {
 			statLostLabel: 'Máximo progreso perdido',
 			statLostNote: 'en cualquier fallo; {offRolled} guardando como vanilla',
 			statDupLabel: 'Ítems perdidos o duplicados',
-			statDupNote: '{offDuplicated} duplicados guardando como vanilla',
+			statDupNote: '{low} a {high} de {total} duplicados guardando como vanilla',
 		},
 		performance: {
 			title: 'Generación de mundos',

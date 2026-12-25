@@ -95,6 +95,52 @@ const NB: RunText = {
 	wait_save_writers: 'Spillerdata og andre filer som ble skrevet',
 };
 
+const DE: RunText = {
+	build: 'Build',
+	release: 'Release',
+	debug: 'Debug',
+	branch: 'Branch',
+	localChanges: '{branch}, mit lokalen Änderungen',
+	processor: 'Prozessor',
+	container: 'Container',
+	yes: 'ja',
+	packs: 'Datenpakete',
+	otherPacks: 'weitere: {count}',
+	threads: 'Threads',
+	pool: 'Threadpool',
+	count: 'Maximale Threadzahl',
+	perDimension: '{count} pro Dimension',
+	settings: 'Einstellungen',
+	setting: 'Einstellung',
+	rules: 'Spielregeln',
+	rule: 'Spielregel',
+	value: 'Wert',
+	tick_work: 'Parallele Arbeit im Tick',
+	generators: 'Weltgenerierung',
+	chunk_readers: 'Chunks lesen',
+	chunk_savers: 'Chunks speichern',
+	packets: 'Pakete kodieren',
+	rays: 'Verborgene Erze im Sichtfeld finden',
+	save_writers: 'Spielerdaten und andere Dateien schreiben',
+	region_files: 'Regionsdateien lesen und schreiben',
+	light: 'Beleuchtung',
+	generator_lead: 'Weltgenerierung auf Threads verteilen',
+	other: 'Sonstiges',
+	busy: 'Ausgelastet',
+	inLine: 'Warten auf einen Prozessor',
+	queue: 'Laufende Aufgaben, Mittelwert / Maximum',
+	chunksAway: 'Angeforderte, noch ausstehende Chunks, Mittelwert / Maximum',
+	waits: 'Worauf der Tick-Thread gewartet hat',
+	waitedFor: 'Gewartet auf {what}',
+	times: 'Häufigkeit',
+	wait_chunk: 'Sofort benötigter Chunk',
+	wait_light: 'Beleuchtung',
+	wait_generator: 'Suche oder Platzierung einer Struktur oder eines Bioms',
+	wait_region_read: 'Lesen aus einer Regionsdatei',
+	wait_region_sync: 'Schreiben von Regionsdateien auf den Datenträger',
+	wait_save_writers: 'Schreiben von Spielerdaten und anderen Dateien',
+};
+
 const SV: RunText = {
 	build: 'Bygge',
 	release: 'release',
@@ -325,7 +371,7 @@ const ZH: RunText = {
 	wait_save_writers: '写入玩家数据等文件',
 };
 
-const TEXT: Record<Locale, RunText> = { en: EN, zh: ZH, ja: JA, es: ES, pt: PT, nb: NB, sv: SV };
+const TEXT: Record<Locale, RunText> = { en: EN, zh: ZH, ja: JA, es: ES, pt: PT, nb: NB, sv: SV, de: DE };
 
 export function runText(locale: Locale): RunText {
 	return TEXT[locale];

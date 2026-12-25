@@ -130,7 +130,7 @@ export const SERVER_ZH: ServerDict = {
 			statLostLabel: '最多回滚进度',
 			statLostNote: '任意崩溃下；按原版方式保存为 {offRolled}',
 			statDupLabel: '丢失或复制物品',
-			statDupNote: '按原版方式保存时复制了 {offDuplicated}',
+			statDupNote: '按原版方式保存时，{total} 件中复制了 {low} 至 {high} 件',
 		},
 		performance: {
 			title: '世界生成',

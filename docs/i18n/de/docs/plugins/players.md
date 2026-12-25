@@ -1,0 +1,226 @@
+---
+title: Spieler
+description: Spieler finden, ihre Position abfragen, ihnen Nachrichten schicken, sie teleportieren und ihren Zustand ändern.
+---
+
+# Spieler
+
+In deinem Plugin verweist ein `Player`-Handle auf einen Spieler. Im Handler erhältst du es aus dem Ereignis (`e.player("player")`). Mit `server_players`, `player_by_name` und `player_by_uuid` kannst du Spieler suchen. Ein Handle gilt für genau eine Sitzung. Sobald der Spieler den Server verlässt, meldet `player_online` ihn als offline und die übrigen Aufrufe schlagen mit `stale_handle` fehl.
+
+```calx
+import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, Text, tell, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "lobby", name: "Lobby", version: "0.1.0")
+pub struct Lobby {
+    join: Join
+}
+
+// Everyone joins in adventure mode, on the lobby team, with bread in the
+// first hotbar slot if it's empty.
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    if try ctx.player_game_mode(player) != GAME_MODE_ADVENTURE {
+        try ctx.player_set_game_mode(player, GAME_MODE_ADVENTURE)
+    }
+    try ctx.team_create(String("lobby"))
+    try ctx.player_set_team(player, String("lobby"))
+    let bag = try ctx.player_inventory(player)
+    if (try ctx.inventory_get(bag, 0)).is_empty() {
+        var bread = LinkedMap<String, Tag>()
+        bread.insert(String("id"), Tag.String(String("minecraft:bread")))
+        bread.insert(String("count"), Tag.Int(3))
+        try ctx.inventory_set(bag, 0, to_bytes(Tag.Compound(bread)))
+    }
+    let name = try ctx.player_name(player)
+    try tell(ctx, player, Text.plain("Welcome, {name}"))
+}
+```
+
+Das Plugin fordert die Berechtigungen `events`, `player_admin` und `world_write` in `plugin.toml` an. Alle drei werden auf Anfrage gewährt.
+
+Der Server merkt Änderungen vor und übernimmt sie der Reihe nach, sobald der Handler zurückkehrt. Die meisten Änderungen siehst du schon beim nächsten Lesen im selben Aufruf. So liefert `player_game_mode` direkt nach `player_set_game_mode` den neuen Spielmodus. Ausnahmen wie Erfahrung, Präfixe und Skins sind unten beschrieben.
+
+## Regionen {#regions}
+
+Die meisten Aufrufe funktionieren nur für Spieler in der aufrufenden Region. Bei Spielern in anderen Regionen erhältst du `out_of_region`. Betrifft ein Ereignis einen Spieler, läuft der Handler in dessen Region. Die Abfragen `player_by_name`, `player_by_uuid`, `player_online`, `player_name` und `player_uuid` funktionieren in jeder Region, in der globalen Instanz und im Netzwerk-Thread.
+
+## Spieler finden {#finding-players}
+
+| Aufruf | Rückgabewert | Fehler |
+| --- | --- | --- |
+| `player_by_uuid(uuid)` | Der Spieler mit dieser UUID, wenn er online ist oder der Server ihn von einer früheren Sitzung kennt. | `not_found`. Beim Laden `wrong_phase`. |
+| `player_by_name(name)` | Wie oben, aber die Suche erfolgt nach Namen ohne Beachtung der Groß- und Kleinschreibung. | `not_found`. Beim Laden `wrong_phase`. |
+| `player_online(player)` | Gibt an, ob der Spieler zu Beginn des Ticks online war. Mit einem Handle aus einer früheren Sitzung gilt er als offline. | Beim Laden `wrong_phase`. |
+| `player_name(player)` | Der Name des Spielers. | `stale_handle`, wenn der Server den Spieler nicht kennt. |
+| `player_uuid(player)` | Die UUID des Spielers. | `stale_handle`. |
+| `player_locale(player)` | Die im Client eingestellte Sprache, etwa `en_us`. Im Netzwerk-Thread funktioniert die Abfrage für alle Spieler, die online sind. | `stale_handle`. `out_of_region` bei einer Abfrage aus einer Region oder der globalen Instanz, wenn sich der Spieler in einer anderen Region befindet. |
+
+Ist ein bereits bekannter Spieler offline, kannst du sein Handle nur mit `player_name`, `player_uuid` und `player_online` verwenden.
+
+## Spielerdaten abfragen {#reading-a-player}
+
+| Aufruf | Rückgabewert | Fehler |
+| --- | --- | --- |
+| `player_location(player)` | Ein `Location` mit dem Welt-Handle sowie `x`, `y`, `z`, `yaw` und `pitch`. | `out_of_region`, `stale_handle`. |
+| `player_game_mode(player)` | `GAME_MODE_SURVIVAL`, `GAME_MODE_CREATIVE`, `GAME_MODE_ADVENTURE` oder `GAME_MODE_SPECTATOR`. | `out_of_region`, `stale_handle`. |
+| `player_abilities(player)` | Ein `Abilities` mit `flags` (1 unverwundbar, 2 fliegt, 4 darf fliegen, 8 Kreativmodus mit sofortigem Blockabbau und ohne Gegenstandsverbrauch), `fly_speed` und `walk_speed`. | `out_of_region`, `stale_handle`. |
+| `player_experience(player)` | Ein `ExperienceStatus` mit den zu Beginn des Callbacks festgeschriebenen Werten für Level (`level`), Füllstand des Erfahrungsbalkens (`progress`) und gespeicherte Gesamtpunktzahl `total` (`XpTotal`). Vorgemerkte Änderungen durch `player_give_experience` sind noch nicht enthalten. | `wrong_phase`, wenn keine Momentaufnahme vorliegt. `out_of_region`, `stale_handle`. |
+| `player_advancement_done(player, id)` | Gibt an, ob der Spieler einen Fortschritt wie `minecraft:story/root` abgeschlossen hat. Nur bei einem bekannten, noch offenen Fortschritt erhältst du `false`. | `bad_argument` bei ungültiger ID, `not_found` bei unbekanntem Fortschritt. `wrong_phase`, wenn keine Momentaufnahme vorliegt. `out_of_region`, `stale_handle`. |
+| `player_entity(player)` | Die `Entity` des Spielers für `entity_snapshot`. Das Handle verfällt beim Respawn, beim Weltwechsel und beim Verlassen des Servers. | `unsupported`, solange die Spielerentität noch nicht existiert. `out_of_region`, `stale_handle`. |
+| `player_inventory(player)` | Das Inventar des Spielers für diesen Aufruf. Siehe [Inventare](inventories.md). | `out_of_region`, `stale_handle`. |
+| `player_selected_slot(player)` | Der Index des ausgewählten Slots in der Schnellzugriffsleiste von `0` bis `8` (wie in `player_inventory`). | `out_of_region`, `stale_handle`. |
+| `player_merchant(player)` | Ein `Merchant` für das geöffnete Handelsmenü mit der `entity` des Händlers, der Handelserfahrung `xp` und dem `level` des Dorfbewohners sowie `flags` (1 Dorfbewohner statt fahrender Händler, 2 hat einen Arbeitsplatz). Bei einem fahrenden Händler sind `xp` und `level` jeweils 0. | `not_found`, wenn kein Handelsmenü geöffnet ist. `out_of_region`, `stale_handle`. |
+
+## Spielerzustand ändern und Aktionen auslösen {#changing-a-player}
+
+| Aufruf | Wirkung | Fehler |
+| --- | --- | --- |
+| `player_send(player, text, overlay)` | Sendet eine Systemnachricht. Ist `overlay` wahr, erscheint sie über der Schnellzugriffsleiste. Für `text` brauchst du eine NBT-Textkomponente, die du mit `Text.component` erstellst. `tell` fasst diese Schritte zusammen. | `bad_layout`, wenn `text` keine NBT-Daten enthält, `bad_argument`, wenn es keine Textkomponente ist oder die Größe 1 MiB überschreitet. `stale_handle`, wenn der Spieler gerade den Server verlässt. |
+| `player_teleport(player, to)` | Teleportiert den Spieler zu einer `Location`. Innerhalb der Region geschieht das sofort. Andernfalls übernimmt die Zielregion den Spieler, sobald ihre Chunks geladen sind. Benötigt `world_write`. | `bad_argument` bei nicht endlichen Koordinaten oder Blickwinkeln sowie bei Werten außerhalb dieser Grenzen: −30.000.000 ≤ X, Z < 30.000.000 und −20.000.000 ≤ Y < 20.000.000. `bad_handle`, wenn `to.world` keine Welt bezeichnet. `stale_handle`, wenn die Welt nicht geladen ist oder der Spieler tot ist, gerade respawnt oder den Server verlässt. `denied` in einem `"player_teleport"`-Handler. Ändere dort direkt das Feld `to` des Ereignisses. |
+| `player_move_by(player, by)` | Verschiebt den Spieler innerhalb seiner Welt um den angegebenen Versatz, ähnlich wie `/tp @s ~100 ~ ~`. Der Client addiert den Versatz zur dann aktuellen Position. So kann der Spieler weiterlaufen und sich umsehen, während `player_teleport` beides unterbricht. Das eignet sich für Übergänge zwischen zwei gleich aussehenden Orten. Benötigt `world_write`. | Wie bei `player_teleport`. Du erhältst `bad_argument`, wenn eine Komponente des Versatzes nicht endlich ist oder das Ziel außerhalb der genannten Grenzen liegt. |
+| `player_teleport_cost(player, to, levels)` | Merkt eine Teleportation zum Preis von `levels` Erfahrungsleveln vor. Benötigt `world_write`. Bei einem Preis von 0 verhält sich der Aufruf wie `player_teleport`. Bei kostenpflichtigen Teleportationen prüft der Server den Levelstand erneut und zieht die Level erst bei der Ankunft ab. Die Zielkoordinaten dürfen sich innerhalb der angeforderten Welt ändern. Bei Abbruch, Umleitung in eine andere Welt, ungeladenem Zielchunk oder zu wenigen Leveln zum Zeitpunkt der Teleportation fallen keine Kosten an. | Wie bei `player_teleport`, zusätzlich `bad_argument` bei negativem Preis, `denied` bei zu wenigen Leveln zum Zeitpunkt der Anfrage und `wrong_phase`, wenn keine Momentaufnahme der Erfahrung vorliegt. |
+| `player_teleport_cost_points(player, to, points)` | Merkt eine Teleportation für `points` Erfahrungspunkte vor. Ein Punkt ist auf jedem Level gleich viel wert. Es zählen die für das aktuelle Level nötigen Punkte und die Punkte im Erfahrungsbalken. Der Wert `total` bleibt unberücksichtigt. Wie bei `player_teleport_cost` wird erst bei Ankunft abgerechnet. Benötigt `world_write`. | Wie bei `player_teleport_cost`. Bei zu wenigen Punkten zum Zeitpunkt der Anfrage erhältst du `denied`. |
+| `player_set_game_mode(player, mode)` | Ändert den Spielmodus wie `/gamemode`. Benötigt `player_admin`. | `bad_argument` bei unbekanntem Spielmodus. |
+| `player_heal(player, amount)` | Heilt nach erfolgreichem Aufruf einen lebenden Spieler in dieser Region bis höchstens zur aktuellen Maximalgesundheit. Benötigt `world_write`. Der Client erhält die Änderung über das übliche Gesundheitspaket. Du kannst die Funktion aus `item_consumed` aufrufen. | `bad_argument` bei einem negativen oder nicht endlichen Wert. Tote Spieler werden nicht wiederbelebt. |
+| `player_give_experience(player, points)` | Gibt einem lebenden Spieler in dieser Region nach erfolgreichem Aufruf wie `/xp add <player> <points> points` Erfahrungspunkte. Der Server aktualisiert Level, Erfahrungsbalken und Gesamtpunktzahl und sendet sie erneut an den Client. Ein negativer Wert für `points` zieht Punkte bis auf 0 ab. Benötigt `world_write`. | `stale_handle` oder `out_of_region`, wenn der Spieler nicht in dieser Region ist oder keine Entität hat. |
+| `player_give_levels(player, levels)` | Vergibt nach erfolgreichem Aufruf wie `/xp add <player> <levels> levels` ganze Level. Der Füllstand des Erfahrungsbalkens bleibt erhalten. Negative Werte für `levels` ziehen Level ab, höchstens bis Level 0 mit leerem Balken. Benötigt `world_write`. | `stale_handle` oder `out_of_region`, wenn der Spieler nicht in dieser Region ist oder keine Entität hat. |
+| `player_set_experience(player, experience)` | Ersetzt Level, Erfahrungsbalken und gespeicherte Gesamtpunktzahl. Mit einem zuvor ausgelesenen `ExperienceStatus` stellst du den ursprünglichen Stand exakt wieder her, etwa nach einem Minispiel. Dabei ertönt kein Ton für den Levelaufstieg. Benötigt `world_write`. | `bad_argument` bei einem Level außerhalb von 0 bis 238609311, einem Füllstand unter 0 oder ab 1 oder einer negativen Gesamtpunktzahl. |
+| `player_show_experience(player, level, progress)` | Zeigt nur im Client dieses Spielers ein anderes Level und einen anderen Balken an, etwa für einen Countdown. Die tatsächliche Erfahrung bleibt unverändert. Die Anzeige gilt bis zur nächsten Übertragung der echten Werte. Um sie vorher wiederherzustellen, zeige die Werte aus `player_experience` an. | `bad_argument` bei negativem Level oder einem Füllstand außerhalb von 0 bis 1. |
+| `player_merchant_reset(player)` | Wählt für den Dorfbewohner im geöffneten Handelsmenü neue Angebote aus und zeigt sie samt Preisen an. Die Auswahl erfolgt wie bei den ersten Angeboten in Vanilla anhand von Beruf und Stufe. Nach der Rückkehr aus dem Aufruf muss das Menü noch geöffnet sein. Benötigt `world_write`. Dein Plugin entscheidet, welche Dorfbewohner infrage kommen. Frage dazu zuerst `player_merchant` ab. | `not_found`, wenn kein Handelsmenü geöffnet ist. `bad_argument` bei einem fahrenden Händler. |
+| `player_set_abilities(player, abilities)` | Ändert die Fähigkeiten und sendet sie an den Client. Benötigt `player_admin`. | `bad_argument` bei einem Flagwert über 15, bei aktivem Flug ohne Flugerlaubnis oder einer Geschwindigkeit außerhalb von 0 bis 1. |
+| `player_kick(player, reason)` | Trennt die Verbindung des Spielers unter Angabe eines Grundes. | `unsupported`. |
+| `player_transfer(player, server, port)` | Leitet den Spieler wie `/transfer` an einen anderen Server weiter. Die Weiterleitung wird vorgemerkt. Sobald der aufrufende Handler oder Callback zurückkehrt, wird wie bei `"player_transfer"` das Ereignis `/transfer` ausgelöst. Ein Abbruch verhindert die Weiterleitung. Das Ergebnis erfährst du im eigenen `"player_transfer"`-Handler. Benötigt `player_admin`. | `bad_argument`, wenn `server` leer oder länger als 32767 Byte ist oder der Port außerhalb von 1 bis 65535 liegt. `denied` in einem `"player_transfer"`-Handler. `stale_handle`, wenn der Spieler gerade den Server verlässt. |
+| `player_connection(player)` | Liefert die Verbindung des Spielers für [eigene Nutzdaten und Rohpakete](raw-packets.md). In Handlern für `player_login` und `configuration_start` funktioniert das auch für den Spieler des Ereignisses, der noch nicht online ist. | `stale_handle`, wenn der Spieler offline ist oder gerade den Server verlässt. |
+| `connection_player(connection)` | Liefert im Netzwerk-Thread umgekehrt den Spieler zur Verbindung des aktuellen Aufrufs, etwa den Absender eigener Nutzdaten. | `wrong_phase` außerhalb eines Netzwerkaufrufs oder bevor die Verbindung die Spielphase erreicht hat. |
+
+Die Berechnungen übernimmt `calcite.experience`. Mit `spendable(xp)` ermittelst du die verfügbaren Punkte eines Spielers, mit `to_reach(level)` die für ein Level insgesamt nötigen Punkte und mit `needed(level)` die Punkte bis zum nächsten Level. `from_points(points)` liefert den zu einer Punktzahl gehörenden `ExperienceStatus`. `spend(ctx, player, points)` zieht die Punkte nur bei ausreichendem Guthaben ab und meldet, ob das gelungen ist. Verwende die Funktion pro Aufruf nur einmal je Spieler, da sie vorgemerkte Änderungen noch nicht sieht. `drop_points(ctx, world, at, points)` lässt Erfahrungskugeln im entsprechenden Wert fallen.
+
+Eine Teleportation löst `"player_teleport"` aus. Das Feld `cause` nennt den Auslöser: Befehl, Enderperle, Chorusfrucht, Portal oder Plugin.
+
+Im Host noch nicht verfügbar: `player_kick`. Der Aufruf liefert `unsupported`.
+
+## Spielersperren {#player-bans}
+
+Für diese Aufrufe brauchst du `moderation`. Sie funktionieren nur in Befehlen und geplanten Callbacks der globalen Instanz (sonst `wrong_phase`). Du liest und änderst dieselben Sperren wie mit `/ban` und `/pardon`. Da die UUID den Spieler identifiziert, kann er dabei offline sein.
+
+| Aufruf | Wirkung | Fehler |
+| --- | --- | --- |
+| `player_ban_create(uuid, name, expires, reason)` | Sperrt den Spieler, sobald der Aufruf zurückkehrt. `expires` ist ein Unix-Zeitstempel in Millisekunden, aufgerundet auf die nächste volle Sekunde. 0 bedeutet eine dauerhafte Sperre. Bleibt `reason` leer, verwendet der Server seinen Standardgrund. | `bad_argument` bei ungültigem Spielernamen, einem Grund mit mehr als 4096 Byte oder einem Ablaufzeitpunkt `expires` in der Vergangenheit oder nach dem Jahr 9999. `conflict`, wenn der Spieler bereits gesperrt ist oder eine Änderung seiner Sperre aussteht. |
+| `player_ban_read(uuid)` | Liefert die aktive Sperre als NBT-Compound mit `entry`, `name`, `source`, `created` und, sofern vorhanden, `expires` und `reason`. Änderungen aus dem aktuellen Aufruf sind noch nicht enthalten. | `not_found`, wenn keine Sperre besteht. |
+| `player_ban_pardon(uuid, entry)` | Hebt die Sperre auf, deren `entry`-Token du von `player_ban_read` erhalten hast. So kann ein Plugin nur eine Sperre aufheben, die es zuvor gelesen hat. Das Token gilt bis zum nächsten Serverneustart. | `not_found`, wenn keine Sperre besteht. `conflict` bei einem anderen Eintrag oder einer ausstehenden Änderung. |
+
+Bei der ersten Anmeldung nach Ablauf einer befristeten Sperre führt der Server die übrigen Prüfungen wie die der Whitelist durch.
+
+Mit `/tempban` sperrst du einen Spieler für die angegebene Anzahl von Minuten:
+
+```calx
+import calcite.{GlobalCtx, Player}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text, now_millis}
+
+@plugin(id: "tempban", name: "Temporary bans", version: "0.1.0")
+pub struct TempBan {
+    use_tempban: UseTempBan
+    tempban: Tempban
+}
+
+@permission("tempban.use", default: Access.Op, level: 3)
+pub struct UseTempBan {}
+
+@command("tempban", requires: "tempban.use")
+pub fn tempban(ctx: GlobalCtx, who: Player, minutes: i32) -> Text ! Text {
+    if minutes < 1 { fail Text.plain("Give at least one minute.") }
+    let name = try ctx.player_name(who)
+    let until = (try now_millis(ctx)) + i64(minutes) * 60000
+    try ctx.player_ban_create(try ctx.player_uuid(who), name.copy(), until, String("Take a break."))
+    return Text.plain("Banned {name} for {minutes} minutes.")
+}
+```
+
+Ist der Spieler online, trennt der Server die Verbindung mit der üblichen Sperrmeldung von Vanilla.
+
+## Teams, Präfixe und Operatorstufen {#teams-prefixes-and-operator-levels}
+
+Diese Aufrufe kannst du in einer Region oder in der globalen Instanz für alle Spieler verwenden, die online sind.
+
+| Aufruf | Wirkung | Fehler |
+| --- | --- | --- |
+| `team_create(team)` | Erstellt ein Scoreboard-Team, falls es noch nicht existiert. Es wird mit der Welt gespeichert. Benötigt `world_write`. | `bad_argument`, wenn der Name nicht aus 1 bis 16 ASCII-Buchstaben, Ziffern, Punkten, Unterstrichen oder Bindestrichen besteht. |
+| `team_remove(team)` | Entfernt ein Team und alle Mitgliedschaften darin. Benötigt `world_write`. | `bad_argument` bei ungültigem Namen. |
+| `team_format(team, color, prefix, suffix)` | Legt die Teamfarbe (0 bis 15, −1 zum Zurücksetzen) und den formatierten Text vor und hinter den Namen der Mitglieder fest. Die übrigen Teamoptionen bleiben erhalten. Fehlt das Team, passiert nichts. Benötigt `world_write`. | `bad_argument` bei ungültigem Namen, unzulässigem Farbwert oder einem Präfix oder Suffix mit mehr als 256 Byte. |
+| `player_set_team(player, team)` | Ordnet den Spieler einem Team zu. Mit `""` entfernst du ihn aus seinem bisherigen Team. Fehlt das angegebene Team, passiert nichts. Benötigt `world_write`. | `bad_argument` bei ungültigem Namen. `stale_handle`, wenn der Spieler offline ist. |
+| `player_set_prefix(player, prefix)` | Zeigt im Chat, in der Tab-Liste und über dem Kopf des Spielers formatierten Text vor seinem Namen an. Mit `""` entfernst du das Präfix. Teams und signierter Chat bleiben unverändert. Benötigt `virtual`. | `bad_argument` bei mehr als 256 Byte. `stale_handle`. |
+| `player_set_prefix_layer(player, prefix)` | Fügt auf dieselbe Weise ein vorübergehendes Präfix wie `[AFK]` hinzu. Jedes Plugin hat dafür eine eigene Ebene. Neue Ebenen erscheinen vor älteren und vor dem Basispräfix. Beim Aktualisieren behält die Ebene ihre Position. Mit `""` entfernst du nur die Ebene deines Plugins. Sie entfällt auch, wenn der Spieler die Verbindung trennt oder das Plugin entladen oder neu geladen wird. Benötigt `virtual`. | `bad_argument` bei mehr als 256 Byte. `stale_handle`. |
+| `player_prefix(player)` | Liefert das von Plugins gesetzte Präfix mit allen Ebenen als NBT-Textkomponente. Teampräfixe und vorgemerkte Änderungen sind nicht enthalten. | `stale_handle`. |
+| `player_set_op_level(player, level)` | Gibt dem Spieler eine Operatorstufe von 0 bis 4. Sie gilt, bis du sie entfernst, der Spieler die Verbindung trennt oder das Plugin entladen wird. `ops.json` bleibt unverändert. Benötigt `session_op`. | `bad_argument` außerhalb von 0 bis 4. `stale_handle`. |
+| `player_clear_op_level(player)` | Entfernt die vom Plugin gesetzte Operatorstufe. Damit gilt wieder die gespeicherte Stufe des Spielers. Benötigt `session_op`. | `stale_handle`. |
+
+Fordert das Manifest `session_op` an, erhält das Plugin diese Berechtigung, sofern der Serverbetreiber sie nicht verweigert. Bei `require-trusted-plugins=true` ist ein ausdrücklicher `grant`-Eintrag in `plugins/capabilities.toml` erforderlich, auch für Plugins aus `trusted-plugins`. Siehe [Berechtigungen](capabilities-and-budgets.md#capabilities).
+
+## Titel, Nahrung und Bücher {#titles-food-and-books}
+
+Für diese Aufrufe brauchst du ein Manifest für API 1.1. Der Spieler muss sich in der aufrufenden Region befinden.
+
+| Aufruf | Wirkung | Fehler |
+| --- | --- | --- |
+| `player_send_title(player, title, subtitle, fade_in, stay, fade_out)` | Sendet zuerst die Zeitangaben in Ticks, dann den Untertitel und zuletzt den Titel. Beide Zeilen sind NBT-Textkomponenten. Eine leere Bytefolge lässt die jeweilige Zeile unverändert. | `bad_argument` bei negativen Zeitangaben, einer Gesamtdauer über 2.147.483.647 Ticks oder wenn eine Zeile keine Textkomponente ist. |
+| `player_clear_title(player, reset)` | Löscht beide Zeilen. Ist `reset` wahr, gelten wieder die Standardzeiten des Clients. | `out_of_region`, `stale_handle`. |
+| `player_set_time(player, mode, ticks)` | Zeigt diesem Spieler eine eigene Tageszeit an. Modus 1 hält die Zeit bei `ticks` an, Modus 2 lässt sie der Weltzeit um `ticks` Ticks vorauslaufen und Modus 0 stellt die Weltzeit wieder her. Die Einstellung gilt, bis der Spieler den Server verlässt, der Server neu startet oder das Plugin neu geladen wird. | `bad_argument` bei einem anderen Modus oder wenn `ticks` in Modus 1 negativ ist. `out_of_region`, `stale_handle`. |
+| `player_set_weather(player, weather)` | Zeigt diesem Spieler eigenes Wetter an. 0 steht für klaren Himmel, 1 für Regen, 2 für Gewitter und −1 für das Wetter der Welt. Die Einstellung gilt so lange wie die persönliche Tageszeit. | `bad_argument` bei anderen Werten. `out_of_region`, `stale_handle`. |
+| `player_food(player)` | Ein `FoodStatus` mit dem Nahrungswert `food` (0 bis 20) und der Sättigung `saturation` (0 bis `food`). Frühere Änderungen aus diesem Aufruf sind bereits enthalten. | `out_of_region`, `stale_handle`. |
+| `player_set_food(player, food, saturation)` | Setzt beide Werte und übermittelt sie an den Client. Die Erschöpfung bleibt unverändert. Benötigt `world_write`. | `bad_argument` bei Werten außerhalb dieser Bereiche. |
+| `player_open_book(player, book)` | Öffnet ein beschriebenes Buch auf dem Bildschirm des Spielers, ohne es ihm zu geben. `book` ist ein Gegenstandsstapel im NBT-Format. Der Client meldet weder das Umblättern noch das Schließen des Buchs. Verwende für Bestätigungen daher einen [Dialog](virtual-objects.md). Benötigt `virtual`. | `bad_argument`, wenn der Stapel kein `minecraft:written_book` mit `written_book_content` ist oder mehr als 1 MiB umfasst. |
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, Text}
+
+@plugin(id: "titles", name: "Titles", version: "0.1.0")
+pub struct Titles {
+    arrive: Arrive
+}
+
+// Half a second in, three seconds on screen, one second out.
+@on("player_join")
+pub fn arrive(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let title = try Text.parse("<gold>Welcome</gold>").component(ctx)
+    let below = try Text.plain("Type /help to get started").component(ctx)
+    try ctx.player_send_title(player, title, below, 10, 60, 20)
+}
+```
+
+## Geräusche und Partikel für einzelne Spieler {#sounds-and-particles-for-one-player}
+
+`player_play_sound(player, sound, at, volume, pitch)` und `player_particles(player, particle, at, spread, count, speed)` senden Geräusche und Partikel nur an den angegebenen Spieler. Die Position in seiner Welt darf beliebig weit entfernt sein. `world_play_sound` und `world_particles` erreichen dagegen alle Spieler in der Nähe der Position. Unter [Welten und Blöcke](worlds-and-blocks.md#sounds-and-particles) findest du auch die möglichen Fehler. Für Partikel mit Optionen wie farbigen Staub übergibst du den Spieler an `particle_show`.
+
+## Ausrüstungsboni {#gear-bonuses}
+
+Mit `player_equipment_effects(player, revision, rows)` verleihst du einem Spieler Effekte für seine angelegte Ausrüstung. Das funktioniert nur in einem `"player_equipment_changed"`-Handler und erfordert `world_write`. `rows` ist ein NBT-Compound mit Effekt-IDs und Verstärkerstufen von 0 bis 255. Er ersetzt alle bisher von deinem Plugin vergebenen Ausrüstungsboni. Ein leerer Compound entfernt sie.
+
+- Wähle höchstens acht Effekte aus `speed`, `haste`, `strength`, `jump_boost`, `resistance`, `fire_resistance`, `water_breathing`, `night_vision`, `slow_falling` und `dolphins_grace`. Stelle jeder ID `minecraft:` voran.
+- Die Effekte enden beim Ausrüstungswechsel, beim Tod, beim Trennen der Verbindung oder wenn das Plugin neu geladen wird. Sie werden nie gespeichert.
+- Du erhältst `wrong_phase` in einem anderen Handler, `denied` bei einem anderen Spieler als dem des Ereignisses, `conflict` bei einer veralteten `revision` oder wenn das Ereignis `unavailable` meldet und `bad_argument` bei einem unzulässigen Effekt oder einer ungültigen Verstärkerstufe.
+
+Die [Hilfsfunktionen für Ausrüstung](inventories.md#equipment-sets-and-stats) im SDK erstellen `rows` aus den Setboni.
+
+## Temporäre Skins {#temporary-skins}
+
+| Aufruf | Wirkung | Fehler |
+| --- | --- | --- |
+| `player_skin(player)` | Liefert den Skin, den andere sehen, als NBT-Compound mit der Zeichenkette `value` und optional einer `signature`. Ein leerer Compound steht für den Standardskin. Vorgemerkte Änderungen sind noch nicht enthalten. | `stale_handle`. |
+| `player_set_skin(player, skin)` | Zeigt einen anderen Skin im selben Format an. Jedes Plugin hat eine eigene Ebene. Die neueste liegt oben. Benötigt `virtual`. | `bad_argument`, wenn `value` länger als 8192 Byte oder `signature` länger als 1024 Byte ist, wenn die Texturangabe keine Base64-kodierte textures-Eigenschaft mit `SKIN` ist oder wenn die Textur nicht auf `textures.minecraft.net` liegt. |
+| `player_reset_skin(player)` | Entfernt nur die Ebene dieses Plugins. Benötigt `virtual`. | `stale_handle`. |
+
+Das Spielerkonto bleibt unverändert. Die Ebene entfällt, wenn der Spieler die Verbindung trennt oder das Plugin entladen oder neu geladen wird. Andere Spieler sehen den neuen Skin mit kurzer Verzögerung, weil der Server begrenzt, wie oft er ihn erneut sendet. Der Spieler selbst sieht ihn nach dem nächsten Respawn oder Dimensionswechsel. Ein Client kann eine Textur ablehnen, wenn die Signaturprüfung fehlschlägt.
+
+`kit.player_head(ctx, player)` liefert einen Spielerkopf mit dem Skin, den andere sehen, als NBT-Daten eines Gegenstandsstapels.
+
+In einer [Live-Instanz](live-instance.md#players) funktionieren diese Aufrufe für alle Spieler. `live_player` und weitere Aufrufe wirken dort sofort.
+
+Referenz: [player](api/player.md).

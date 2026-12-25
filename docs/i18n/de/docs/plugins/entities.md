@@ -1,0 +1,113 @@
+---
+title: Entitäten
+description: Position, Bewegung und Zustand von Entitäten abfragen, Entitäten spawnen, bewegen, verändern und ihnen Schaden zufügen.
+---
+
+# Entitäten
+
+Mit einem `Entity`-Handle verweist dein Plugin auf eine Entität. Ihren Zustand liest du als `EntitySnapshot` aus. Entitätsaufrufe laufen in einer Region und gelten für die dortigen Entitäten. Eine [Live-Instanz](live-instance.md#entities) bietet eigene Aufrufe für alle Entitäten auf dem Server.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "nosprint", name: "No sprinting", version: "0.1.0")
+pub struct NoSprint {
+    walk: Walk
+}
+
+// Players can't sprint into a new block: the move is rejected.
+@on("player_move_block")
+pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let me = try ctx.entity_snapshot(try ctx.player_entity(player))
+    if me.flags & 4 != 0 {
+        try Event.cancel(ctx, true)
+    }
+}
+```
+
+In normalen Regionsereignissen, Aufgaben, die einem Spieler folgen, und Regionsbefehlen kannst du lokale Entitäten abfragen und mit `world_write` Änderungen vormerken. Beim Lesen siehst du die Momentaufnahme des aktuellen Callbacks ohne die vorgemerkten Änderungen. Am Ende des Schritts führt der Server erfolgreiche Änderungen der Reihe nach aus. Bei einem Fehler verwirft er alle Änderungen des betroffenen Aufrufs. Für [Mob-KI](providers.md#mob-ai) und [Kampf](providers.md#combat) gelten weiterhin die Regeln des jeweiligen Providers.
+
+## Momentaufnahmen {#snapshots}
+
+`entity_snapshot(entity)` gibt ein `EntitySnapshot` zurück:
+
+| Feld | Inhalt |
+| --- | --- |
+| `entity` | Das Handle der Entität. |
+| `kind` | Der Registereintrag des Entitätstyps für `id_name`. |
+| `uuid_most`, `uuid_least` | Die UUID. |
+| `x`, `y`, `z` | Die Position. |
+| `vx`, `vy`, `vz` | Die Geschwindigkeit in Blöcken pro Tick. |
+| `yaw`, `pitch` | Die Blickrichtung. |
+| `health` | Die Gesundheit, bei unbelebten Entitäten 0. |
+| `flags` | 1 am Boden, 2 schleicht, 4 sprintet, 8 brennt, 16 unsichtbar, 32 leuchtet, 64 Lebewesen, 128 Spieler. |
+
+Findet der Server die Entität nicht, erhältst du `stale_handle`. Liegt sie in einer anderen Region, erhältst du `out_of_region`.
+
+## Aufrufe {#calls}
+
+Jeder Aufruf, dem du eine Entität übergibst, kann auch mit `stale_handle` fehlschlagen, wenn sie nicht mehr existiert, oder mit `bad_handle`, wenn das Handle zu etwas anderem gehört. Für Änderungen brauchst du `world_write`. Eine neu gespawnte Entität kannst du noch im selben Aufruf ändern.
+
+| Aufruf | Wirkung | Fehler |
+| --- | --- | --- |
+| `entity_snapshot(entity)` | Liest den Zustand der Entität wie oben beschrieben. | `stale_handle`, `out_of_region`. |
+| `entities_in_box(world, box)` | Liefert zuerst die Spieler in der Reihenfolge ihres Beitritts, dann alle übrigen Entitäten nach Entitäts-ID sortiert. | `out_of_region`, wenn mindestens ein Chunk des Bereichs außerhalb der Region liegt. `bad_argument` bei vertauschten Grenzen oder mehr als 1024 Chunks. |
+| `entity_spawn(world, kind, at, nbt)` | Merkt wie `/summon` das Erzeugen einer Entität in dieser Region vor und gibt ihr Handle zurück. Für `nbt` übergibst du einen NBT-Compound mit Zusatzdaten oder lässt das Feld leer. | `denied`, wenn sich der Typ nicht beschwören lässt oder im Schwierigkeitsgrad „Friedlich“ unzulässig ist. `bad_argument` bei einer Position außerhalb der Welt oder wenn `nbt` den Schlüssel `Passengers` enthält. `out_of_region`. `wrong_phase` bei einem `mob_ai`-Aufruf sowie in einem `"player_death"`-Handler, wenn der Spieler während des Entitäts-Ticks stirbt. |
+| `entity_remove(entity)` | Entfernt eine Entität, ohne sie zu töten oder Gegenstände fallen zu lassen. | `denied` bei Spielern. `out_of_region`. |
+| `entity_teleport(entity, to)` | Teleportiert eine lokale Entität. Verlässt ein Spieler dabei die Region, erfolgt die Übergabe an der Synchronisationsbarriere. | `bad_argument` bei einer Position außerhalb der Welt oder einem nicht endlichen Winkel. `bad_handle` oder `stale_handle` für die Welt. `denied` in einem `"player_teleport"`-Handler. `out_of_region`. |
+| `entity_set_velocity(entity, velocity)` | Legt die Geschwindigkeit in Blöcken pro Tick fest. | `bad_argument`, wenn eine Komponente nicht endlich ist oder außerhalb von −10 bis 10 liegt. `out_of_region`. |
+| `entity_damage(entity, amount, source, attacker)` | Fügt wie `/damage` nach den Schadensregeln des Servers Schaden zu. `source` gibt die Schadensart an, `attacker` einen Mob aus dieser Region oder das Null-Handle, falls es keinen Angreifer gibt. Der Schaden wird keinem Spieler zugerechnet. Hat ein Spieler den Mob in den letzten 100 Ticks verletzt, zählt die Tötung trotzdem für ihn. | `bad_argument` bei negativem oder nicht endlichem Schaden, wenn `source` keine Schadensart ist oder wenn ein Spieler oder ein gezähmtes Tier mit Besitzer angreift. `out_of_region`. |
+| `entity_heal(entity, amount)` | Heilt die Entität höchstens bis zu ihrer maximalen Gesundheit. | `bad_argument` bei einem negativen oder nicht endlichen Wert. `out_of_region`. |
+| `entity_add_effect(entity, effect, duration, amplifier, flags)` | Fügt einen Statuseffekt hinzu. `duration` gibt die Dauer in Ticks an, −1 steht für unbegrenzte Dauer. Für `flags` gilt 1 für Umgebungseffekte, 2 für sichtbare Partikel und 4 für ein sichtbares Symbol. | `bad_argument` bei einer Dauer von 0 oder unter −1, einer Verstärkerstufe außerhalb von 0 bis 255 oder einem unbekannten Flag. `out_of_region`. |
+| `entity_remove_effect(entity, effect)` | Entfernt einen Statuseffekt. | `bad_argument`, wenn der angegebene Wert kein Statuseffekt ist. `out_of_region`. |
+| `entity_nbt_read(entity)` | Liefert die NBT-Daten der Entität wie bei `/data get entity`. | `out_of_region`. `budget_exceeded` bei mehr als 1 MiB. |
+| `entity_nbt_merge(entity, nbt)` | Führt die übergebenen NBT-Daten wie bei `/data merge entity` mit denen der Entität zusammen. | `denied` bei Spielern. `bad_layout`, wenn die Bytes kein einzelnes NBT-Tag ergeben, `bad_argument`, wenn das Tag kein Compound ist. `out_of_region`. `budget_exceeded` bei mehr als 1 MiB. |
+
+Darf ein Aufruf keine Entitäten ändern, etwa bei einer Berechtigungsprüfung, geben Änderungsversuche `wrong_phase` zurück. In einem `"mob_ai"`-Aufruf kannst du von den bereits vorhandenen Entitäten nur den gerade handelnden Mob ändern ([Mob-KI](providers.md#mob-ai)).
+
+Beim Lesen erhältst du auch die NBT-Daten von Spielern und die gespeicherten Schlüssel eigener Entitäten. Beim Zusammenführen bleibt die UUID der Entität erhalten. Wie beim entsprechenden Befehl kannst du damit keine Spieler ändern. Selektoren akzeptieren registrierte Typen, etwa `@e[type=my_plugin:wisp]`. Hat ein gespeicherter Schlüssel denselben Namen wie ein eigener Datenslot, übernimmt der Slot den Wert, sofern er zu seinem Codec passt.
+
+Klickt ein Spieler auf eine Glocke, lässt dieses Plugin alle Mobs im Umkreis von 8 Blöcken um die Glocke leuchten:
+
+```calx
+import calcite.{AbiError, BlockBox, BlockPos, Entity, REGISTRY_MOB_EFFECT, RegionCtx, World}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "bellglow", name: "Bell glow", version: "0.1.0")
+pub struct BellGlow {
+    ring: Ring
+}
+
+const LIVING: u32 = 64
+const PLAYER: u32 = 128
+
+@on("player_interact_block")
+pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let at = e.get<BlockPos>("pos") else return
+    let here = try ctx.player_location(player)
+    let world = World { raw: here.world }
+    let clicked = try ctx.block_state_name(try ctx.block_get(world, at))
+    if not clicked.starts_with("minecraft:bell") { return }
+    let glowing = try ctx.id_resolve(REGISTRY_MOB_EFFECT, String("minecraft:glowing"))
+    let box = BlockBox { min_x: at.x - 8, min_y: at.y - 8, min_z: at.z - 8, max_x: at.x + 8, max_y: at.y + 8, max_z: at.z + 8 }
+    for near in try ctx.entities_in_box(world, box) {
+        if near.flags & LIVING == 0 or near.flags & PLAYER != 0 { continue }
+        try ctx.entity_add_effect(Entity { raw: near.entity }, glowing, 200, 0, 0)
+    }
+}
+```
+
+Das Plugin benötigt `events` und `world_write`. Am Rand einer Region kann der Suchbereich über die Regionsgrenze hinausragen. Dann schlägt `entities_in_box` mit `out_of_region` fehl.
+
+## Eigene Entitätstypen {#custom-entity-types}
+
+Entitäten eines Typs, den dein Plugin [registriert](registries.md), kannst du mit `entity_spawn` erzeugen. Mit `/summon` geht das ebenfalls, wenn für den Typ `summonable` gesetzt ist. Die Entität hat wie jede andere eine Position, eine Ausrichtung, Tags und weitere Eigenschaften. Ihre Größe legt der Typ fest, auch 0 × 0 ist möglich. Sie bleibt an Ort und Stelle, sofern der Typ keinen [`physics`-Callback](registries.md#callbacks) hat, der sie in jedem Tick bewegt. Beim Speichern bleiben alle Schlüssel erhalten, die der Server selbst nicht ausliest, etwa die deines Plugins. Ist das Plugin beim Laden des Chunks nicht geladen, verwirft der Server die gespeicherte Entität. So verfährt auch Vanilla mit unbekannten Entitätstypen.
+
+Kennt ein Client den eigenen Typ über seine [Registerzuordnung](raw-packets.md#registry-remapping), erhält er diesen Typ. Andere Clients sehen die Vanilla-Vorlage `template` in `add_entity` oder gar keine Entität, wenn die Vorlage fehlt. Ohne `modded_clients` müssen `width`, `height` und `eye_height` mit der Vorlage übereinstimmen, sonst gibt die Registrierung `bad_argument` zurück. Für einen eigenen `data`-Slot innerhalb der Vorlage musst du denselben Serializer verwenden wie die Vorlage an diesem Index. Zusätzliche Slots außerhalb der Vorlage erhalten Vanilla-Clients nicht. Beim Speichern bleibt die ID des eigenen Typs erhalten.
+
+Referenz: [entity](api/entity.md).

@@ -1,0 +1,1250 @@
+---
+title: Ereignisse
+description: Alle Ereignisse, die ein Plugin verarbeiten kann, etwa der Beitritt eines Spielers oder der Abbau eines Blocks. Zu jedem Ereignis siehst du die Felder und ob es sich abbrechen lässt.
+---
+
+# Ereignisse
+
+Von tools/gen_plugin_abi.calx aus plugins/api/v1/calcite_v1.toml generiert. Nicht bearbeiten.
+
+Abonniere mit `event_subscribe` jede Kombination aus Ereignis und Priorität nur einmal. Bei `CallKind.event` ist die Ereignis-ID das Ziel des Callbacks. Abonniert das Plugin dasselbe Ereignis mit mehreren Prioritäten, enthalten die unteren 32 Bits weiterhin die ID und die oberen 32 Bits die um eins erhöhte Priorität. Bei gleicher Priorität richtet sich die Reihenfolge zuerst nach den Abhängigkeiten und dann nach der ID. Das SDK führt passende Handler in der Reihenfolge der Plugin-Felder aus.
+
+Der Handler liest die Felder mit `invocation_input` als NBT-Compound mit Feldnamen als Schlüsseln. Mit `event_set_field` ändert er veränderbare Felder, mit `event_cancel` bricht er ein abbrechbares Ereignis ab. Die Weitergabe läuft trotzdem weiter. Spätere Handler können den Abbruch bis zur schreibgeschützten Phase `observe` rückgängig machen.
+
+Feldtypen entsprechen NBT-Tags. Ganzzahlen, Gleitkommazahlen und boolesche Werte verwenden ihre jeweiligen Tags (boolesche Werte als Byte), Handles einen Long, `str` einen String, `text` eine Textkomponente, `item` einen Compound für einen Gegenstandsstapel, `nbt` einen Compound, `block_pos` ein Array aus 3 Integern, `vec3` eine Liste aus 3 Double-Werten und `list:` eine Liste. Optionale Felder ohne Wert entfallen.
+
+## status_ping
+
+Ein Client hat den Serverstatus für die Serverliste abgefragt. Änderungen an den Feldern ändern die Antwort.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 0 | 1.0 | net | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | nein | Die Verbindung, über die der Ping einging. |
+| `protocol` | `u32` | ja | Die vom Client angegebene Protokollversion. Wenn du sie änderst, legst du damit die Protokollnummer in der Statusantwort fest. |
+| `motd` | `text` | ja | Die Nachricht des Tages. |
+| `online` | `i32` | ja | Die angezeigte Spielerzahl. |
+| `max_players` | `i32` | ja | Die angezeigte maximale Spielerzahl. |
+| `version_name` | `str` | ja | Der angezeigte Versionsname. |
+
+## pre_auth
+
+Ein Client hat die Anmeldung begonnen. Die Authentifizierung steht noch aus. Ein Abbruch lehnt die Anmeldung mit dem angegebenen Grund ab.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 1 | 1.0 | net | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | nein | Die Verbindung. |
+| `name` | `str` | nein | Der vom Client angegebene Name. |
+| `address` | `str` | nein | Die Adresse des Clients, hinter einem Proxy die weitergeleitete Adresse. |
+| `reason` | `text` | ja | Bei einem Abbruch der Grund für die Ablehnung. |
+
+## configuration_start
+
+Eine Verbindung ist nach der Anmeldung oder nach einer Rückkehr zur Konfiguration in die Konfigurationsphase eingetreten.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 2 | 1.0 | net | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | nein | Die Verbindung. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+
+## player_join
+
+Ein Spieler ist dem Server beigetreten und befindet sich in der Welt. Bei Spielern, die während eines Hot Restarts übernommen wurden, tritt stattdessen `hot_restart_adopt` ein.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 3 | 1.0 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `message` | `text` | ja | Die Beitrittsnachricht. Lass das Feld weg, um keine Nachricht zu senden. Optional. |
+
+## player_quit
+
+Ein Spieler hat den Server verlassen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 4 | 1.0 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `message` | `text` | ja | Die Abschiedsnachricht. Lass das Feld weg, um keine Nachricht zu senden. Optional. |
+
+## player_kick
+
+Ein Spieler soll vom Server geworfen werden. Bei einem Abbruch bleibt er verbunden.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 5 | 1.0 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `reason` | `text` | ja | Der Grund, den der Spieler sieht. |
+
+## player_move_block
+
+Ein Spieler hat sich auf eine andere Blockposition bewegt. Der Server ruft die Listener nur für Bewegungen auf, die er akzeptieren würde. Bei einem Abbruch lehnt er die Bewegung wie gewohnt ab. Er setzt den Spieler zurück und dessen Geschwindigkeit auf null. Bereits eingetretene Folgen bleiben bestehen. Dazu zählen erneut gesendete Daten zum tragenden Block, Schrittgeräusche, Spielereignisse, Sprünge, das Zurücksetzen der Fallhöhe und die zur Prüfung geladenen Chunks.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 6 | 1.0 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `from` | `block_pos` | nein | Der Block, den der Spieler verlassen hat. |
+| `to` | `block_pos` | nein | Der Block, den der Spieler betreten hat. |
+| `cause` | [`enum:MoveCause`](types.md#movecause) | nein | Der Grund für die Bewegung. |
+
+## player_teleport
+
+Ein Spieler wird gleich teleportiert.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 7 | 1.0 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `from` | `vec3` | nein | Die aktuelle Position des Spielers. |
+| `to` | `vec3` | ja | Das Ziel. |
+| `to_world` | [`handle:world`](README.md#handles) | ja | Die Zielwelt des Spielers. |
+| `cause` | [`enum:TeleportCause`](types.md#teleportcause) | nein | Der Grund für die Teleportation. |
+
+## player_change_world
+
+Ein Spieler hat die Welt gewechselt.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 8 | 1.0 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `from` | [`handle:world`](README.md#handles) | nein | Die Welt, die der Spieler verlassen hat. |
+| `to` | [`handle:world`](README.md#handles) | nein | Die Welt, in der sich der Spieler jetzt befindet. |
+
+## player_respawn
+
+Ein Spieler respawnt.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 9 | 1.0 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `world` | [`handle:world`](README.md#handles) | ja | Die Welt, in der der Spieler respawnt. |
+| `at` | `vec3` | ja | Die Respawn-Position des Spielers. |
+
+## player_chat
+
+Ein Spieler hat eine signierte Chatnachricht gesendet. Du kannst die Zustellung verhindern oder die Nachricht mit der Vanilla-Filtermaske maskieren. Damit die Signatur gültig bleibt, kannst du den Inhalt nicht ändern (D45).
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 10 | 1.0 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `message` | `str` | nein | Die Nachricht. |
+| `filter_mask` | `nbt` | ja | Vanilla-Filtermaske mit `type` und bei teilweiser Maskierung auch `mask` als Long-Array. Optional. |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | ja | Handles der Spieler, die diese Nachricht nicht erhalten dürfen. Fehlt die Liste oder ist sie leer, wird niemand ausgeschlossen. Eine neue Liste ersetzt alle bisherigen Ausschlüsse. Auch der Absender kann ausgeschlossen werden. Doppelte oder veraltete Handles und Handles anderer Entitäten bleiben wirkungslos. Optional. |
+
+## command_preprocess
+
+Ein Befehl wird gleich ausgeführt, entweder von einem Spieler in seiner Region oder von der Konsole an der Synchronisationsbarriere. Änderungen am Feld `command` der Konsole erfordern `console`. Ohne diese Berechtigung liefert der Aufruf `missing_capability`.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 11 | 1.0 | region, global | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der den Befehl gesendet hat. Bei Konsolenbefehlen entfällt dieses Feld. Optional. |
+| `command` | `str` | ja | Der Befehl ohne den vom Spieler eingegebenen Schrägstrich `/`. Beginnt er nach einer Änderung mit `/`, wird er nur ausgeführt, wenn ein Plugin einen entsprechenden Befehl wie `//set` registriert hat. Andernfalls wird er verworfen. |
+
+## player_interact_block
+
+Ein Spieler hat einen Gegenstand auf einen Block angewendet oder den Block mit leerer Hand angeklickt.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 12 | 1.0 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `pos` | `block_pos` | nein | Der Block. |
+| `face` | [`enum:Face`](types.md#face) | nein | Die angeklickte Blockseite. |
+| `hand` | [`enum:Hand`](types.md#hand) | nein | Die verwendete Hand. |
+| `item` | `item` | nein | Der Gegenstand in der Hand. Entfällt bei leerer Hand. Optional. |
+
+## player_interact_entity
+
+Ein Spieler hat einen Gegenstand auf eine Entität angewendet oder sie mit leerer Hand angeklickt.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 13 | 1.0 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
+| `hand` | [`enum:Hand`](types.md#hand) | nein | Die verwendete Hand. |
+
+## block_break
+
+Ein Spieler hat einen Block abgebaut. Bei Abbruch bleibt der Block erhalten. Der Abbau lässt sich nicht abbrechen, wenn er einen Block aktualisiert, den ein Plugin über `block_rules` verwaltet. Dasselbe gilt, wenn eine dadurch ausgelöste Fortschrittsbelohnung eine unumkehrbare Aktion ausführt, etwa einen Plugin-Befehl oder eine Änderung an einem anderen Spieler oder einer anderen Entität. Dann ist der Block bereits entfernt und die Belohnungsfunktion ausgeführt, sodass `event_cancel` den Status `denied` zurückgibt. `drops` und `xp` lassen sich weiterhin ändern, sofern von der jeweiligen Art noch nichts erschienen ist. Sind etwa schon Gegenstände aus einer Truhe oder Erfahrungspunkte aus einem Ofen erschienen, gibt `event_set_field` für das betreffende Feld `denied` zurück.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 14 | 1.0 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `pos` | `block_pos` | nein | Der Block. |
+| `state` | `u32` | nein | Die Laufzeit-ID des Blockzustands. |
+| `drops` | `list:item` | ja | Die fallengelassene Beute. |
+| `xp` | `i32` | ja | Die abgegebenen Erfahrungspunkte. |
+| `input_flags` | `i32` | nein | Die letzten vom Client im Tick des Blockabbaus gemeldeten Bewegungseingaben, auch bei Folgeaktionen: vorwärts 1, rückwärts 2, links 4, rechts 8, springen 16, schleichen 32, sprinten 64. Nicht definierte höhere Bits werden gelöscht. Dies sind Eingaben, keine physischen Tastencodes oder Belege für eine Bewegung. Optional. |
+
+## block_place
+
+Ein Spieler platziert einen Block. Das Ereignis tritt ein, bevor der Server den Block setzt oder den Gegenstand verbraucht. Bei Abbruch bleiben die Welt und der gehaltene Stapel unverändert.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 15 | 1.0 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `pos` | `block_pos` | nein | Position des platzierten Blocks. |
+| `state` | `u32` | ja | Die Laufzeit-ID des Blockzustands. |
+| `against` | `block_pos` | nein | Der Block, an dem der neue Block platziert wurde. |
+
+## item_drop
+
+Ein Spieler lässt einen Gegenstand fallen. Bei einem Abbruch bleibt der Gegenstand an seinem Platz. Im Kreativmodus entsteht beim Fallenlassen ein neuer Gegenstand. Ein Abbruch fügt dem Inventar daher nichts hinzu.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 16 | 1.0 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `item` | `item` | ja | Der fallen gelassene Stapel. |
+
+## item_pickup
+
+Ein Spieler ist im Begriff, eine Gegenstandsentität aufzusammeln.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 17 | 1.0 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Gegenstandsentität. |
+| `item` | `item` | nein | Der Stapel der Gegenstandsentität. |
+
+## item_consumed
+
+Ein Spieler hat etwas gegessen oder getrunken. Bei einem Abbruch behält er den Gegenstand und die Wirkung bleibt aus.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 18 | 1.0 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `item` | `item` | nein | Der Gegenstandsstapel. |
+
+## inventory_click
+
+Ein Spieler hat in einen geöffneten Behälter oder in sein Inventar geklickt. Das gilt auch für virtuelle Behälter.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 19 | 1.0 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `inventory` | [`handle:inventory`](README.md#handles) | nein | Das offene Inventar. |
+| `slot` | `i32` | nein | Der Slot oder -999 für einen Klick außerhalb des Fensters. |
+| `button` | `i32` | nein | Die Maustaste oder Taste der Schnellzugriffsleiste. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | nein | Die mit dem Klick ausgeführte Aktion. |
+| `carried` | `item` | nein | Der Stapel am Mauszeiger. Entfällt bei leerem Stapel. Optional. |
+
+## container_open
+
+Ein Spieler öffnet einen Container.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 20 | 1.0 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `pos` | `block_pos` | nein | Der Block des Containers. Bei Containern ohne Block, etwa dem einer Entität, entfällt dieses Feld. Optional. |
+| `inventory` | [`handle:inventory`](README.md#handles) | nein | Das Inventar des Containers. |
+
+## container_close
+
+Ein Spieler hat einen Container geschlossen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 21 | 1.0 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `inventory` | [`handle:inventory`](README.md#handles) | nein | Das Inventar des Containers. |
+
+## craft_item
+
+Ein Spieler entnimmt das Ergebnis eines Handwerksvorgangs.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 22 | 1.0 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `recipe` | `str` | nein | Die ID des Rezepts. |
+| `result` | `item` | ja | Das Ergebnis. |
+| `grid` | `nbt` | nein | Eingabestapel zu Beginn dieses Durchgangs. Schlüssel sind die zeilenweise ab null nummerierten Slots. Leere Slots entfallen. |
+| `width` | `i32` | nein | Breite des Handwerksfelds, 2 im Inventar oder 3 an der Werkbank. |
+| `batch` | `i32` | nein | Nummer des Durchgangs bei diesem Klick, beginnend bei eins. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | nein | Die Aktion des Klicks. |
+| `button` | `i32` | nein | Die Maustaste oder Taste der Schnellzugriffsleiste. |
+
+## entity_spawn
+
+Eine Entität wird gleich spawnen. Ein Abbruch verhindert das Spawnen. Der Server löst dieses Ereignis noch nicht aus.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 23 | 1.0 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
+| `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nein | Warum die Entität spawnt. |
+
+## entity_remove
+
+Eine Entität wurde getötet, verworfen oder ist despawnt. Der Server löst dieses Ereignis noch nicht aus.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 24 | 1.0 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
+| `reason` | `str` | nein | Grund für das Entfernen gemäß Vanilla, etwa `killed` oder `discarded`. |
+
+## entity_damage
+
+Ein Spieler oder Mob erleidet gleich Schaden. Ein Abbruch macht den Treffer vollständig rückgängig.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 25 | 1.0 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
+| `source` | [`handle:registry_entry`](README.md#handles) | nein | Die Schadensart. |
+| `attacker` | [`handle:entity`](README.md#handles) | nein | Die angreifende Entität, sofern vorhanden. Optional. |
+| `amount` | `f32` | ja | Schaden vor Berücksichtigung von Schild und Rüstung. Während der Unverwundbarkeitszeit zählt nur der Schaden, der den des letzten Treffers übersteigt. Der Wert muss endlich und mindestens 0 sein. |
+| `knockback` | `f64` | ja | Stärke des mit dem Schaden verbundenen Rückstoßes. Der Wert muss endlich und mindestens 0 sein. |
+
+## entity_death
+
+Ein Mob ist gestorben.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 26 | 1.0 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
+| `killer` | [`handle:player`](README.md#handles) | nein | Der Spieler, der der Entität innerhalb der letzten 100 Ticks Schaden zugefügt hat, sofern vorhanden. Optional. |
+| `weapon` | `item` | nein | Momentaufnahme der Waffe des Angreifers zum Todeszeitpunkt des Opfers. Optional. |
+| `drops` | `list:item` | ja | Die fallengelassene Beute. |
+| `xp` | `i32` | ja | Die abgegebenen Erfahrungspunkte. |
+| `source` | [`handle:registry_entry`](README.md#handles) | nein | Die tödliche Schadensart, sofern bekannt. Optional. |
+| `attacker` | [`handle:player`](README.md#handles) | nein | Der verbundene Spieler, der den tödlichen Schaden verursacht hat, sofern bekannt. Die Tötung kann jemand anderem angerechnet werden. Optional. |
+| `direct` | `bool` | nein | Ob die verursachende Entität den Schaden selbst zugefügt hat, sofern beide Entitäten bekannt sind. Optional. |
+
+## entity_heal
+
+Ein Spieler oder Mob erhält gleich Lebenspunkte zurück.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 27 | 1.0 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
+| `amount` | `f32` | ja | Lebenspunkte, endlich und mindestens 0. |
+| `reason` | `str` | nein | Ursache (`eating`, `peaceful`, `regen`, `magic` oder `wither`). |
+
+## effect_apply
+
+Bevor der Effekt eines Tranks oder Verbrauchsgegenstands auf ein einzelnes Ziel wirkt. Ein Abbruch verhindert nur diese Dosis.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 28 | 1.0 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nein | Der Statuseffekt. |
+| `duration` | `i32` | ja | Dauer in Ticks nach der Skalierung durch Vanilla oder -1 für unbegrenzte Dauer. Setze einen positiven Wert oder -1. Ist `instant` wahr, ist das Feld schreibgeschützt. |
+| `amplifier` | `i32` | ja | Effektstufe minus eins, von 0 bis 255. |
+| `cause` | `str` | nein | Art der Verabreichung (`drink`, `consume`, `splash`, `cloud` oder `arrow`). |
+| `instant` | `bool` | nein | Ob diese Dosis sofort wirkt, statt als aktiver Effekt hinzugefügt zu werden. In diesem Fall sind `duration` und `flags` schreibgeschützt. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der den Effekt erhält. Bei Mobs entfällt dieses Feld. Optional. |
+| `potion` | `str` | nein | ID des Basistranks mit Namensraum und gegebenenfalls dem Präfix `long_` oder `strong_`. Fehlt bei eigenen Effekten ohne Basistrank. Optional. |
+| `source_uuid` | `str` | nein | UUID desjenigen, der den Gegenstand konsumiert oder geworfen hat, des Besitzers der Wolke oder des ermittelten Schützen, sofern bekannt. Optional. |
+| `flags` | `u32` | ja | Dieselbe Bitbelegung wie bei entity_add_effect. Addiere 1 für den Umgebungseffekt, 2 für Partikel und 4 für das Symbol. Ist `instant` wahr, ist das Feld schreibgeschützt. |
+| `current_duration` | `i32` | nein | Verbleibende Ticks des aktiven Effekts dieses Typs beim Auslösen des Ereignisses oder -1 für unbegrenzte Dauer. Fehlt, wenn das Ziel keinen solchen Effekt hat. Optional. |
+| `current_amplifier` | `i32` | nein | Verstärkungswert des aktiven Effekts. Verborgene Effekte bleiben unberücksichtigt. Optional. |
+| `current_flags` | `u32` | nein | Anzeigeflags des aktiven Effekts mit derselben Bitbelegung wie flags. Optional. |
+| `cloud_uuid` | `str` | nein | UUID der Effektwolke. Alle Dosen aus derselben Wolke haben diesen Wert. Das Feld ist nur bei Dosen aus einer Wolke vorhanden. Optional. |
+
+## projectile_hit
+
+Ein Projektil trifft gleich eine Entität oder einen Block. Brichst du einen Treffer auf eine Entität ab, fliegt das Projektil an ihr vorbei. Bei einem abgebrochenen Blocktreffer bleibt der Block unverändert und die Wirkung des Projektils an dieser Stelle entfällt.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 29 | 1.0 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | nein | Das Projektil. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die getroffene Entität, sofern vorhanden. Optional. |
+| `pos` | `block_pos` | nein | Der getroffene Block, sofern vorhanden. Optional. |
+
+## explosion
+
+Eine Explosion steht bevor, die Blöcke zerstört und Entitäten Schaden zufügt. Ein Abbruch verhindert auch das Explosionsgeräusch. Ein Handler kann Blöcke aus `blocks` entfernen. Hinzugefügte Blöcke werden ignoriert. Wenn du `power` änderst, berechnet der Server die betroffenen Blöcke neu und ignoriert `blocks`. Mit `world_guards_set` kannst du Explosionen in einem Gebiet ohne Handler-Aufruf verhindern.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 30 | 1.0 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `center` | `vec3` | nein | Das Zentrum der Explosion. |
+| `power` | `f32` | ja | Die Stärke der Explosion. |
+| `blocks` | `list:block_pos` | ja | Die Blöcke, die die Explosion zerstört. |
+| `entities` | [`list:handle:entity`](README.md#handles) | nein | Die betroffenen Entitäten. |
+| `cause` | `i32` | nein | Explosionsursache nach der Nummerierung von `world_guards_set`. 4 steht für TNT, 5 für einen Creeper, 6 für einen Feuerball, 7 für den Wither und 8 für alle anderen Ursachen. Hosts ab 1.11 senden dieses Feld. Optional. |
+| `source` | `str` | nein | Typ der explodierten Entität, etwa `minecraft:tnt`. Das Feld bleibt leer, wenn keine Entität explodiert ist, etwa bei einem Bett. Hosts ab 1.11 senden dieses Feld. Optional. |
+| `actor` | `nbt` | nein | Wer die Explosion ausgelöst hat, sofern dem Server bekannt. Der Compound enthält die `uuid` als vier Ganzzahlen. Hosts ab 1.11 senden dieses Feld. Optional. |
+
+## entity_target
+
+Ein Mob wählt ein neues Ziel. Der Server löst dieses Ereignis bisher nicht aus.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 31 | 1.0 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Mob. |
+| `target` | [`handle:entity`](README.md#handles) | ja | Das neue Ziel. Entfällt, wenn es kein Ziel gibt. Optional. |
+
+## portal_use
+
+Ein Spieler oder eine andere Entität steht kurz vor dem Durchqueren eines Portals. Der Ausgang wurde noch nicht gebaut.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 32 | 1.0 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
+| `from` | [`handle:world`](README.md#handles) | nein | Die Welt, die sie verlässt. |
+| `to` | [`handle:world`](README.md#handles) | nein | Die Zielwelt der Entität. |
+
+## chunk_load
+
+Ein Chunk wurde in die Region geladen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 33 | 1.0 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `chunk` | [`handle:chunk`](README.md#handles) | nein | Der Chunk. |
+| `generated` | `bool` | nein | Ob der Chunk gerade erst generiert wurde. |
+
+## chunk_unload
+
+Ein Chunk wird gleich entladen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 34 | 1.0 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `chunk` | [`handle:chunk`](README.md#handles) | nein | Der Chunk. |
+
+## block_physics
+
+Ein Block reagiert gleich auf die Änderung eines Nachbarblocks. Bei Abbruch entfällt die Aktualisierung.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 35 | 1.0 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der zu aktualisierende Block. |
+| `state` | `u32` | nein | Die Laufzeit-ID des Blockzustands. |
+| `source` | `block_pos` | nein | Der geänderte Nachbarblock. |
+
+## redstone_change
+
+Die Signalstärke von Redstone-Staub ändert sich. Andere Komponenten lösen dieses Ereignis nicht aus. Änderungen an `new_power` begrenzt der Server auf den Bereich von 0 bis 15.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 36 | 1.0 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Die Komponente. |
+| `old_power` | `i32` | nein | Die vorherige Signalstärke. |
+| `new_power` | `i32` | ja | Die neue Signalstärke. |
+
+## piston_move
+
+Ein Kolben fährt gleich aus oder ein.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 37 | 1.0 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Kolben. |
+| `extending` | `bool` | nein | Ob der Kolben ausfährt. |
+| `blocks` | `list:block_pos` | nein | Die Blöcke, die der Kolben verschiebt. |
+| `destroyed` | `list:block_pos` | nein | Die Blöcke, die der Kolben zerstört. Seit 1.5. |
+| `affected` | `list:block_pos` | nein | Alle Positionen, die sich durch die Bewegung ändern würden, jeweils einmal. Dazu gehören Kolben und Kolbenkopf, die alten und neuen Positionen der verschobenen Blöcke, die Positionen zerstörter Blöcke und die Stelle, an der ein einfahrender klebriger Kolben einen noch bewegten Block stoppt. Seit 1.5. |
+
+## weather_change
+
+Das Wetter der Welt ändert sich.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 38 | 1.0 | global | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `raining` | `bool` | ja | Ob es regnet. |
+| `thundering` | `bool` | ja | Ob es donnert. |
+
+## tick_start
+
+Ein Tick beginnt.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 39 | 1.0 | global | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `tick` | `i64` | nein | Die Spielzeit. |
+
+## tick_end
+
+Die Weltphase eines Ticks ist in allen Regionen und in der globalen Phase abgeschlossen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 40 | 1.0 | region, global | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `tick` | `i64` | nein | Die Spielzeit. |
+
+## datapack_reload
+
+Die Datenpakete wurden durch `/reload` oder eine geänderte Paketauswahl neu geladen. Die aufgelösten Tags können sich geändert haben.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 41 | 1.0 | global | nein | `core` |
+
+## server_started
+
+Der Server ist gestartet und nimmt Spielerverbindungen an.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 42 | 1.0 | global | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `game_port` | `i32` | nein | Der TCP-Port für die Java Edition beim Start. Nur vorhanden, wenn der Port bekannt und der konfigurierte lokale Identitätsanbieter aktiv ist. Optional. |
+
+## server_stopping
+
+Der Server fährt herunter. Er hat noch nicht gespeichert.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 43 | 1.0 | global | nein | `core` |
+
+## autosave
+
+Ein automatischer Speichervorgang beginnt. Die Plugin-Daten werden mitgespeichert.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 44 | 1.0 | global | nein | `core` |
+
+## plugin_enabled
+
+Ein anderes Plugin wurde vollständig geladen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 45 | 1.0 | global | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `plugin` | `str` | nein | Die ID des Plugins. |
+
+## plugin_disabled
+
+Ein weiteres Plugin wurde deaktiviert oder entladen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 46 | 1.0 | global | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `plugin` | `str` | nein | Die ID des Plugins. |
+| `reason` | `str` | nein | Der Grund ist `unload`, `reload`, `faults` oder `budget`. |
+
+## player_login
+
+Ein Client hat sich angemeldet. Der Server hat Sperrliste, Whitelist und freie Plätze geprüft. Lehnt der Server die Anmeldung ab, ist das Ereignis bereits mit der Begründung des Servers als abgebrochen markiert. Wenn du das Ereignis abbrichst, wird die Anmeldung mit dem angegebenen Grund abgelehnt. Hebst du den Abbruch auf, darf der Client die fehlgeschlagene Prüfung passieren. Alle anderen Prüfungen gelten weiterhin.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 47 | 1.0 | net | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | nein | Die Verbindung. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `address` | `str` | nein | Die Adresse des Clients, hinter einem Proxy die weitergeleitete Adresse. |
+| `transferred` | `bool` | nein | Ob die Verbindung durch einen Servertransfer zustande kam. |
+| `reason` | `text` | ja | Bei einem Abbruch der Grund für die Ablehnung. |
+
+## player_transfer
+
+Ein Spieler soll über `/transfer` oder `player_transfer` auf einen anderen Server wechseln. Bei einem Abbruch bleibt er auf diesem Server. Transfers im Rahmen eines Hot Restarts lösen das Ereignis nicht aus.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 48 | 1.0 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `host` | `str` | ja | Der Hostname oder die Adresse des Zielservers. Ein leerer Wert behält die bisherige Angabe bei. |
+| `port` | `i32` | ja | Der Port des Zielservers. Bei Werten außerhalb des Bereichs von 1 bis 65535 bleibt der bisherige Port erhalten. |
+
+## hot_restart_adopt
+
+Dieser Prozess hat bei einem Hot Restart einen Spieler übernommen. Das Ereignis ersetzt `player_join`. Es erscheint keine Beitrittsnachricht.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 49 | 1.0 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `how` | [`enum:Adoption`](types.md#adoption) | nein | Wie der Spieler in diesen Prozess gelangt ist. |
+
+## player_move
+
+Ein Spieler hat sich selbst bewegt oder gedreht. Das Ereignis tritt vor `player_move_block` ein. Ein Abbruch stellt die vorherige Position und Blickrichtung wieder her.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 50 | 1.0 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `from` | `vec3` | nein | Die vorherige Position des Spielers. |
+| `to` | `vec3` | nein | Das Ziel. |
+| `from_yaw` | `f32` | nein | Der vorherige horizontale Blickwinkel. |
+| `from_pitch` | `f32` | nein | Der vorherige vertikale Blickwinkel. |
+| `to_yaw` | `f32` | nein | Der neue horizontale Blickwinkel. |
+| `to_pitch` | `f32` | nein | Der neue vertikale Blickwinkel. |
+
+## tab_complete
+
+Ein Spieler hat Vorschläge für einen Befehl angefordert. Der Host sendet die ersten 1000 Vorschläge, die nach der Verarbeitung durch die Handler übrig sind.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 51 | 1.0 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `command` | `str` | nein | Die Eingabe des Spielers ohne den führenden Schrägstrich. |
+| `suggestions` | `list:str` | ja | Die Vorschläge, die jeweils den gleichen Bereich des Befehls ersetzen. |
+
+## virtual_interact
+
+Ein Spieler hat eine vom Plugin erzeugte virtuelle Entität angegriffen oder mit ihr interagiert. Nur das zuständige Plugin erhält dieses Ereignis. Es zählt zum Client-Budget. Eine Vanilla-Aktion an der Entität findet nicht statt. Der Client liefert die Felder hand, hit und secondary.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 52 | 1.0 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `object` | [`handle:virtual_object`](README.md#handles) | nein | Das virtuelle Objekt der aktiven virtuellen Entität. Die Netzwerk-ID wird hier nicht verwendet. |
+| `action` | [`enum:VirtualInteractAction`](types.md#virtualinteractaction) | nein | Angriff oder Interaktion. |
+| `hand` | [`enum:Hand`](types.md#hand) | nein | Die verwendete Hand. Entfällt bei einem Angriff. Optional. |
+| `hit` | `vec3` | nein | Die Trefferposition relativ zur Entität. Entfällt bei einem Angriff. Optional. |
+| `secondary` | `bool` | nein | Ob der Spieler die Schleichtaste gedrückt hielt. Entfällt bei einem Angriff. Optional. |
+
+## player_death
+
+Ein Spieler ist gestorben. Gegenstände mit dem Fluch des Verschwindens sind bereits verschwunden, andere Gegenstände noch nicht gefallen. Bei aktiviertem `keepInventory` oder im Zuschauermodus bleibt `drops` leer und `xp` beträgt 0. Beute aus separaten Beutetabellen ist in `drops` nicht enthalten.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 53 | 1.0 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `pos` | `block_pos` | nein | Der Todesort des Spielers. |
+| `drops` | `list:item` | ja | Die Stapel aus Inventar und Ausrüstung, die der Spieler fallen lässt, nach Slots geordnet. |
+| `xp` | `i32` | ja | Die Erfahrungspunkte, die der Spieler fallen lässt. |
+| `source` | [`handle:registry_entry`](README.md#handles) | nein | Die tödliche Schadensart, sofern bekannt. Optional. |
+| `attacker` | [`handle:player`](README.md#handles) | nein | Der verbundene Spieler, der den tödlichen Schaden verursacht hat, sofern bekannt. Die Tötung kann jemand anderem angerechnet werden. Optional. |
+| `direct` | `bool` | nein | Ob die verursachende Entität den Schaden selbst zugefügt hat, sofern beide Entitäten bekannt sind. Optional. |
+| `killer` | [`handle:player`](README.md#handles) | nein | Der verbundene Spieler, dem die Tötung angerechnet wird, sofern vorhanden. Optional. |
+| `weapon` | `item` | nein | Momentaufnahme der Waffe des Spielers, dem die Tötung angerechnet wird, zum Todeszeitpunkt. Optional. |
+
+## player_swing
+
+Ein Client hat eine Schlagbewegung angefordert. Der Server hat sie noch nicht verarbeitet. Da das Paket keine Hand angibt, verwendet der Server die Haupthand.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 54 | 1.1 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `hand` | [`enum:Hand`](types.md#hand) | nein | Die Haupthand. |
+| `item` | `item` | nein | Der Stapel in der Haupthand. Entfällt bei leerer Hand. Optional. |
+| `sneaking` | `bool` | nein | Ob der Spieler aus Sicht des Servers schleicht. |
+
+## player_slot_change
+
+Ein Client hat einen anderen Slot der Schnellzugriffsleiste angefordert. Bei einem Abbruch behält der Server den bisherigen Slot bei und sendet ihn erneut an den Client. Die laufende Nutzung eines Gegenstands wird dabei nicht unterbrochen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 55 | 1.1 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `old_slot` | `i32` | nein | Der aktuelle Slot der Schnellzugriffsleiste von 0 bis 8. |
+| `new_slot` | `i32` | nein | Der angeforderte Slot der Schnellzugriffsleiste von 0 bis 8. |
+
+## falling_block_land
+
+Ein fallender Block wurde bei der Landung als Block platziert oder wird stattdessen als Gegenstand fallen gelassen. Bei aufgeschobener Landung oder abgelaufener Lebensdauer der Entität entfällt das Ereignis.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 56 | 1.1 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität des fallenden Blocks. Während des Ereignisses kannst du sie auslesen. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt, in der der Block gelandet ist. |
+| `pos` | `block_pos` | nein | Die Position des Landeblocks. |
+| `state` | `u32` | nein | Der Blockzustand bei der Landung oder beim Fallenlassen als Gegenstand. |
+| `dropped` | `bool` | nein | Ob der Block als Gegenstand fällt, statt als Block platziert zu werden. |
+
+## resource_pack_status
+
+Ein Client hat den Status eines Ressourcenpakets gemeldet. Für Antworten während der Konfiguration gilt der Gültigkeitsbereich net, für Antworten im Spiel region. Die Behandlung verpflichtender Ressourcenpakete bleibt unverändert.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 57 | 1.1 | net, region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | nein | Die Verbindung während der Konfigurationsphase. Optional. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler während der Spielphase. Optional. |
+| `pack` | `str` | nein | Die UUID des Ressourcenpakets im Standardformat mit Bindestrichen. |
+| `action` | [`enum:ResourcePackAction`](types.md#resourcepackaction) | nein | Der vom Client gemeldete Status. |
+
+## player_break_check
+
+Ein Spieler will einen Block abbauen. Ein Abbruch verhindert den Abbau, bevor sich Block, Werkzeug, Beute oder Fortschrittsbelohnungen ändern.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 58 | 1.2 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Block. |
+| `state` | `u32` | nein | Die Laufzeit-ID des Blockzustands vor dem Abbau. |
+| `op` | `i64` | nein | Die Nummer des Vorgangs in dieser Serversitzung. |
+| `origin` | `i64` | nein | Die Vorgangsnummer des direkten Blockabbaus. Bei direktem Abbau entspricht sie `op`. |
+| `secondary` | `bool` | nein | Ob ein Plugin diesen Blockabbau angefordert hat. |
+| `input_flags` | `i32` | nein | Die letzten vom Client im Tick des Blockabbaus gemeldeten Bewegungseingaben, auch bei Folgeaktionen: vorwärts 1, rückwärts 2, links 4, rechts 8, springen 16, schleichen 32, sprinten 64. Nicht definierte höhere Bits werden gelöscht. Dies sind Eingaben, keine physischen Tastencodes oder Belege für eine Bewegung. Optional. |
+
+## player_mined
+
+Ein Spieler hat im Überlebensmodus erfolgreich einen Block abgebaut. Nur ein direkter Blockabbau kann eine neue Folge von Anfragen auslösen. Erfordert `mine_as_player`.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 59 | 1.2 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Block. |
+| `state` | `u32` | nein | Die Laufzeit-ID des Blockzustands vor dem Abbau. |
+| `op` | `i64` | nein | Die Nummer des Vorgangs in dieser Serversitzung. |
+| `origin` | `i64` | nein | Die Vorgangsnummer des direkten Blockabbaus. Bei direktem Abbau entspricht sie `op`. |
+| `secondary` | `bool` | nein | Ob ein Plugin diesen Blockabbau angefordert hat. |
+| `xp` | `i32` | nein | Die nach Änderungen an der Beute noch zur direkten Vergabe vorgesehenen Erfahrungspunkte aus diesem Abbau. Null, wenn der Wert nicht verfügbar ist. |
+| `instant_xp` | `bool` | ja | Setze den Wert auf true, um die Erfahrung aus diesem Abbau sofort aufzusammeln. Der Standardwert ist false. Der Server repariert zuerst geeignete Ausrüstung und gibt dem Spieler die restlichen Erfahrungspunkte. |
+| `input_flags` | `i32` | nein | Die letzten vom Client im Tick des Blockabbaus gemeldeten Bewegungseingaben, auch bei Folgeaktionen: vorwärts 1, rückwärts 2, links 4, rechts 8, springen 16, schleichen 32, sprinten 64. Nicht definierte höhere Bits werden gelöscht. Dies sind Eingaben, keine physischen Tastencodes oder Belege für eine Bewegung. Optional. |
+
+## player_break_result
+
+Das Ergebnis von `try_break_as_player` erhält nur das anfragende Plugin, solange es aktiviert bleibt. Erfordert `mine_as_player`.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 60 | 1.2 | global | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `request` | `i64` | nein | Die Anfragenummer. |
+| `origin` | `i64` | nein | Die Vorgangsnummer des ursprünglichen direkten Blockabbaus. |
+| `op` | `i64` | nein | Die Vorgangsnummer des Abbauversuchs oder null, wenn der Versuch bereits vor der Abbauprüfung abgelehnt wurde. |
+| `pos` | `block_pos` | nein | Der angeforderte Block. |
+| `reason` | `str` | nein | Bei Erfolg `mined`, sonst `denied`, `offline`, `interrupted`, `wrong_world`, `wrong_region`, `out_of_reach`, `unloaded`, `stale`, `tool_changed` oder `not_harvestable`. |
+| `check_failed` | `bool` | nein | Nur wahr, wenn eine erforderliche Prüfung beim Abbau fehlgeschlagen ist oder nicht ausgeführt werden konnte. Der Grund bleibt `denied`. Ein Veto allein setzt dieses Feld nicht. Optional. |
+
+## virtual_menu
+
+Schreibgeschützte Meldung an das Plugin, das das Menü überwacht. Die üblichen Handler für `container_open` und `inventory_click` können die Aktion weiterhin abbrechen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 61 | 1.4 | region | nein | `virtual` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `uuid` | `str` | nein | Die UUID des Spielers in Kleinbuchstaben mit Bindestrichen, auch nach dem Trennen der Verbindung. |
+| `view` | `i64` | nein | Die von `inventory_track_virtual` zurückgegebene Ansichtsnummer. |
+| `key` | `i64` | nein | Die Nummer, die das Plugin beim Einrichten der Menüüberwachung angegeben hat. |
+| `phase` | [`enum:VirtualMenuPhase`](types.md#virtualmenuphase) | nein | Was mit dieser Ansicht passiert ist. |
+| `size` | `i32` | nein | Die Anzahl der Anzeigeslots über dem Spielerinventar. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, solange er verbunden ist. Optional. |
+| `slot` | `i32` | nein | Der Slot oder -999 für einen Klick außerhalb des Fensters. Optional. |
+| `button` | `i32` | nein | Die Maustaste oder Taste der Schnellzugriffsleiste. Optional. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | nein | Die mit dem Klick ausgeführte Aktion. Optional. |
+| `carried` | `item` | nein | Der Stapel am Mauszeiger. Entfällt bei leerem Stapel. Optional. |
+| `inventory` | [`handle:inventory`](README.md#handles) | nein | Schreibgeschützte Momentaufnahme in der Reihenfolge der Menüslots. Sie gilt nur während dieses Callbacks. Bei `click` folgen auf die Slots des Menüs die des Spielers. Bei `closed` sind nur die Slots des Menüs enthalten, und auch nur dann, wenn Spieler darin Gegenstände verschieben konnten. Optional. |
+
+## block_break_check
+
+Vor der Simulation des Blockabbaus durch einen Spieler, einschließlich der Blockentitätsdaten des Ziels. Erfordert `action_audit`. Ein Veto lässt sich nicht zurücknehmen. Nur Lesen, Protokollieren und Abbrechen sind erlaubt.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 62 | 1.4 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `record` | `nbt` | nein | Der unveränderliche Aktionsdatensatz. Die Felder sind im Leitfaden zu Ereignissen beschrieben. |
+
+## block_break_committed
+
+Nachdem ein Spieler einen Block entfernt hat. Erfordert `action_audit`. Der Datensatz beschreibt das Ziel und alle fallengelassenen Gegenstände, die sich seinem Container zuordnen lassen. Er erfasst nicht den gesamten Tick.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 63 | 1.4 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `record` | `nbt` | nein | Der unveränderliche Aktionsdatensatz. Die Felder sind im Leitfaden zu Ereignissen beschrieben. |
+
+## item_pickup_committed
+
+Das Ereignis tritt ein, sobald das Aufsammeln eines Gegenstands das Inventar eines Spielers verändert, auch bei teilweise aufgesammelten Stapeln. Erfordert `action_audit`. Eine übereinstimmende Gegenstands-UUID allein belegt nicht, dass der Stapel nie mit einem anderen zusammengeführt wurde.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 64 | 1.4 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `record` | `nbt` | nein | Der unveränderliche Aktionsdatensatz. Die Felder sind im Leitfaden zu Ereignissen beschrieben. |
+
+## world_restore_result
+
+Das Ergebnis von `world_restore` erhält nur das anfragende Plugin, solange es aktiviert bleibt. Erfordert `action_audit`. Bei einem Konflikt bleibt alles unverändert.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 65 | 1.5 | global | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `request` | `i64` | nein | Die Anfragenummer. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `record` | `nbt` | nein | Das Ergebnis, der `key` des Plans und etwaige Konflikte. Die Felder sind im Leitfaden zu Welten und Blöcken beschrieben. |
+
+## brew
+
+Im letzten Tick eines gültigen Brauvorgangs, bevor die Zutat verbraucht wird. Bei Abbruch bleiben die eingesetzten Gegenstände erhalten und der Brauvorgang pausiert.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 66 | 1.6 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Braustands. |
+| `pos` | `block_pos` | nein | Der Braustand. |
+| `ingredient` | `item` | nein | Der Zutatenstapel, bevor der Braustand eine Zutat entnimmt. |
+| `bottles` | `nbt` | nein | Eingabestapel mit dem belegten Flaschenslot als Schlüssel (`0`, `1`, `2`). |
+| `recipes` | `nbt` | nein | Passende Rezept-IDs mit dem Flaschenslot als Schlüssel. |
+| `results` | `nbt` | ja | Ausgabestapel mit dem Flaschenslot als Schlüssel. Ersetze das gesamte Compound in einem Schritt. Behalte die Schlüssel bei und verwende pro geändertem Slot genau einen Gegenstand. |
+| `ticks` | `i32` | nein | Gesamte Braudauer dieses Durchgangs in Ticks. |
+
+## brew_start
+
+Nachdem der Braustand zum Start eines neuen Brauvorgangs eine Brennstoffeinheit verbraucht hat. Ein gespeicherter Brauvorgang startet beim Laden nicht erneut.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 67 | 1.6 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Braustands. |
+| `pos` | `block_pos` | nein | Der Braustand. |
+| `ingredient` | `item` | nein | Der Zutatenstapel, bevor der Braustand eine Zutat entnimmt. |
+| `bottles` | `nbt` | nein | Eingabestapel mit dem belegten Flaschenslot als Schlüssel (`0`, `1`, `2`). |
+| `recipes` | `nbt` | nein | Passende Rezept-IDs mit dem Flaschenslot als Schlüssel. |
+| `ticks` | `i32` | ja | Die berechnete Braudauer. Setze einen Wert von 1 bis 32767 Ticks, um Restdauer und Gesamtdauer gemeinsam zu ändern. |
+
+## player_use_item
+
+Ein Spieler will den Stapel in seiner Hand verwenden, ohne gezielt mit einem Block oder einer Entität zu interagieren. Der Client kann dies auch anfordern, wenn eine vorherige Interaktion unbehandelt blieb. Ein Abbruch verhindert sowohl die normale Verwendung als auch die ersatzweise festgelegte Abklingzeit.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 68 | 1.6 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `hand` | [`enum:Hand`](types.md#hand) | nein | Die verwendete Hand. |
+| `item` | `item` | nein | Der gehaltene Stapel. |
+| `sneaking` | `bool` | nein | Ob der Spieler aus Sicht des Servers schleicht. |
+| `handled` | `bool` | ja | Setze den Wert auf true, um die normale Verwendung zu ersetzen. Der Gegenstand bleibt erhalten und der Server wendet nur die angeforderte Abklingzeit an. |
+| `cooldown_ticks` | `i32` | ja | Ein Wert von 1 bis 72000 legt die Abklingzeit in Ticks für die normale Gruppe des Stapels fest, unabhängig davon, ob das Plugin die Verwendung übernimmt. Sie beginnt mit der Verwendung und ersetzt die eigene Abklingzeit des Gegenstands. Bei 0 startet keine Ersatzabklingzeit. Bei normaler Verwendung gilt dann die eigene Abklingzeit des Gegenstands. |
+
+## player_crafted
+
+Ein einzelner Herstellungsvorgang eines Spielers. Erst wenn der gesamte Klick verarbeitet ist, meldet der Server die Durchgänge der Reihe nach. Bei einem abgelehnten Klick entfallen alle Meldungen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 69 | 1.6 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `recipe` | `str` | nein | Die ID des Rezepts. |
+| `result` | `item` | nein | Das freigegebene Rezeptergebnis vor der Kartenverarbeitung oder vor Änderungen an einem geworfenen Gegenstand. |
+| `grid` | `nbt` | nein | Eingabestapel zu Beginn dieses Durchgangs. Schlüssel sind die zeilenweise ab null nummerierten Slots. Leere Slots entfallen. |
+| `width` | `i32` | nein | Breite des Handwerksfelds, 2 im Inventar oder 3 an der Werkbank. |
+| `batch` | `i32` | nein | Nummer des Durchgangs bei diesem Klick, beginnend bei eins. |
+| `batches` | `i32` | nein | Die Gesamtzahl der mit diesem Klick abgeschlossenen Durchgänge. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | nein | Die mit dem Klick ausgeführte Aktion. |
+| `button` | `i32` | nein | Die Maustaste oder Taste der Schnellzugriffsleiste. |
+
+## player_effect_removed
+
+Ein Effekt wurde aus der Liste aktiver Effekte eines verbundenen Spielers entfernt. An der nächsten Plugin-Barriere meldet der Server die Entfernungen der Reihe nach. Wenn ein verborgener Effekt aktiv wird, gilt das als Aktualisierung. Stilles Zurücksetzen bei Tod oder Verbindungsabbruch löst dieses Ereignis nicht aus.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 70 | 1.6 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nein | Der entfernte Mob-Effekt. |
+| `active_again` | `bool` | nein | Ob beim Eintreffen der Meldung bereits wieder ein Effekt desselben Typs aktiv ist. |
+
+## player_item_wear
+
+Verbleibender Haltbarkeitsverlust nach Berücksichtigung von Verzauberungen und Reparaturen im selben Tick, etwa durch die Verzauberung Reparatur. Die Meldung erfolgt im nächsten Spieltick nach Spielern gruppiert, mit einem Eintrag pro betroffenem Slot.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 71 | 1.6 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `changes` | `nbt` | nein | Liste von Compounds mit slot (Index im Spielermenü von 0-45 oder 46 für den Mauszeiger im geöffneten Menü), item (Stapel vor der ersten Änderung seiner Haltbarkeit in diesem Tick), max und left (verbleibende Haltbarkeit, bei Bruch 0). |
+
+## player_equipment_changed
+
+Die Ausrüstung eines Spielers am Ende des Verarbeitungsschritts an der Plugin-Barriere. Bei der ersten Beobachtung, beim Respawn und beim Neuladen des Plugins erhältst du eine neue Momentaufnahme. Spätere Meldungen fassen Änderungen zusammen, einschließlich Stückzahlen und Komponenten. Leere Slots entfallen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 72 | 1.7 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der die Gegenstände trägt oder hält. |
+| `revision` | `i64` | nein | Positive Beobachtungsnummer für diese Verbindung. Jede neuere Revision ersetzt die gesamte vorherige Momentaufnahme. |
+| `initial` | `bool` | nein | Bei einer neuen Momentaufnahme wahr, auch wenn alle Slots leer sind. |
+| `before` | `nbt` | nein | Vorherige Ausrüstung nach Slot oder ein leerer Compound bei einer neuen Momentaufnahme. |
+| `after` | `nbt` | nein | Aktuelle Stapel mit den Schlüsseln mainhand, offhand, feet, legs, chest, head, body und saddle. |
+| `unavailable` | `bool` | nein | Wahr, wenn die aktuelle Ausrüstung nicht in ein Ereignis passt. Beide Compounds sind leer. Verwirf bisherige Boni und warte auf eine neue Momentaufnahme. Optional. |
+
+## player_action
+
+Eine bereits ausgeführte Spielaktion. Über dieses Ereignis kannst du sie nur beobachten. Optionale Kontextdaten gelten ausschließlich für diese Aktion. Eine Ziel-ID gilt nur in der jeweiligen Welt zum Zeitpunkt der Aktion und eignet sich nicht als dauerhafte Referenz.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 73 | 1.10 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der die Aktion ausgeführt hat. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt, in der das Ereignis stattfand. |
+| `action` | `str` | nein | Der Aktionsschlüssel. Die unterstützten Werte findest du im Leitfaden zu Ereignissen. |
+| `tick` | `i64` | nein | Der Server-Tick der Aktion. |
+| `x` | `f64` | nein | X-Koordinate des Spielers. |
+| `y` | `f64` | nein | Y-Koordinate des Spielers. |
+| `z` | `f64` | nein | Z-Koordinate des Spielers. |
+| `target` | `i32` | nein | Die Laufzeit-ID der Entität zum Zeitpunkt der Aktion. Optional. |
+| `item` | `str` | nein | Registry-Schlüssel des Gegenstands für diese Aktion. Optional. |
+| `weapon` | `str` | nein | Registry-Schlüssel des Bogens oder der Armbrust, mit dem bzw. der das Projektil abgeschossen wurde, sofern angegeben. Optional. |
+| `slot` | `str` | nein | Der Ausrüstungsslot des reparierten Gegenstands. Optional. |
+| `amount` | `i32` | nein | Durch diese Reparatur wiederhergestellte Haltbarkeit in Punkten. Optional. |
+| `block` | `block_pos` | nein | Der Zielblock der Aktion, sofern vorhanden. Optional. |
+
+## block_placed
+
+Ein Blockgegenstand hat seinen primären Block erfolgreich platziert. Das Ereignis meldet den Zustand nach den Platzierungs-Callbacks. Verwende block_place, um die Platzierung vor dem Setzen des Blocks abzubrechen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 74 | 1.10 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der die Aktion ausgeführt hat. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt, in der das Ereignis stattfand. |
+| `pos` | `block_pos` | nein | Die primäre Platzierungsposition. |
+| `state` | `u32` | nein | Der aktuelle Blockzustand zur Laufzeit nach der Platzierung. |
+| `against` | `block_pos` | nein | Der angeklickte Block. |
+| `hand` | [`enum:Hand`](types.md#hand) | nein | Die verwendete Hand. |
+| `item` | `str` | nein | Ursprünglicher Registry-Schlüssel des Gegenstands. |
+| `tick` | `i64` | nein | Der Server-Tick der Aktion. |
+
+## piston_committed
+
+Ein Kolben hat begonnen, Blöcke zu verschieben. Bis die Bewegung endet, können sich an den Zielpositionen noch bewegte Blöcke befinden. Prüfe den Endzustand erneut, bevor du eine Vorrichtung aktivierst.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 75 | 1.10 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt, in der das Ereignis stattfand. |
+| `pos` | `block_pos` | nein | Der Kolben. |
+| `extending` | `bool` | nein | Ob der Kolben ausfährt. |
+| `blocks` | `list:block_pos` | nein | Die Ausgangspositionen der verschobenen Blöcke. |
+| `destinations` | `list:block_pos` | nein | Die Zielposition zu jeder Ausgangsposition. |
+| `states` | `nbt` | nein | Int-Array mit den Laufzeit-IDs der Blockzustände an den Ausgangspositionen in derselben Reihenfolge. |
+| `destroyed` | `list:block_pos` | nein | Positionen der durch die Bewegung zerstörten Blöcke. |
+
+## player_attack_entity
+
+Ein Spieler holt zu einem Nahkampftreffer gegen eine Entität in Reichweite aus. Das kann ein Mob, ein anderer Spieler, ein Rahmen, ein Gemälde, ein Rüstungsständer, ein Fahrzeug oder jede andere treffbare Entität sein. Bei einem Rundumschlag oder Stich wird das Ereignis für jede getroffene Entität einmal ausgelöst. Bei einem Abbruch bleibt die Entität unverändert. Sie erleidet keinen Schaden, wird nicht zurückgestoßen und gerät nicht in Brand. Projektile lösen das Ereignis nicht aus.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 76 | 1.11 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität, gegebenenfalls ein Spieler. |
+
+## player_boxes_changed
+
+Ein Spieler befindet sich in anderen markierten Bereichen aus `world_guards_set` dieses Plugins als im vorherigen Tick. Er ist gelaufen, geritten, teleportiert worden, hat die Welt gewechselt oder den Server betreten. Auch die Bereiche selbst können sich geändert haben. Nur das zuständige Plugin erhält nach der Bewegung eine Meldung, höchstens einmal pro Tick. Beim Verlassen des Servers wird nur `player_quit` gemeldet, kein Verlassen der Bereiche. Um das Verlassen oder Betreten zu verhindern, verweigere im Bereich die entsprechende Aktion 45 oder 46.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 77 | 1.11 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die aktuelle Welt des Spielers. In ihr liegen die neu betretenen Bereiche. |
+| `change` | `nbt` | nein | Ein Compound mit zwei Int-Arrays für die Bereichskennungen `entered` und `left`. Verlassene Bereiche können zur vorherigen Welt gehören. |
+
+## player_experience_gain
+
+Ein Spieler erhält gleich Erfahrung aus einer Erfahrungskugel oder beim Abbau mit `instant_xp`. Der Anteil für die Verzauberung Reparatur ist bereits abgezogen. Bei einem Abbruch erhält der Spieler keine Erfahrung, die Kugel wird trotzdem verbraucht. Befehle, Fortschritte und Plugins lösen das Ereignis nicht aus.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 78 | 1.15 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `amount` | `i32` | ja | Erfahrungspunkte, mindestens 0. |
+| `reason` | `str` | nein | Herkunft der Erfahrungspunkte, entweder `orb` oder `mining`. |
+
+## player_level_change
+
+Die Erfahrungsstufe eines Spielers hat sich seit der letzten Meldung an die Plugins geändert. Mögliche Ursachen sind Erfahrungspunkte, Verzaubern, die Nutzung eines Ambosses, ein Befehl, ein Plugin oder der Verlust der Stufe beim Respawn. Der Server fasst alle Änderungen bis zur nächsten Plugin-Barriere zusammen und meldet sie dort. Der Beitritt löst das Ereignis nicht aus.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 79 | 1.15 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `old_level` | `i32` | nein | Die vorherige Erfahrungsstufe. |
+| `new_level` | `i32` | nein | Die aktuelle Erfahrungsstufe. |
+
+## world_state_change
+
+In einer Welt wurde die Zeit verstellt oder die Uhr gestartet oder angehalten. Auch Änderungen an Wetter, Schwierigkeitsgrad, PvP oder dem Spawnen von Mobs lösen das Ereignis unabhängig von ihrer Ursache aus. Der normale Zeitablauf löst es nicht aus. An der nächsten Plugin-Barriere meldet der Server die Änderungen in zeitlicher Reihenfolge. Er fasst zwischenzeitliche Änderungen pro Welt und Feld zu einem Ereignis zusammen. Mit `weather_change` kannst du einen Wetterwechsel vorab verhindern.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 80 | 1.23 | global | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `what` | [`enum:WorldStateField`](types.md#worldstatefield) | nein | Was sich geändert hat. |
+| `cause` | [`enum:StateCause`](types.md#statecause) | nein | Die Ursache der Änderung, bei mehreren die letzte. |
+| `before` | `i64` | nein | Der vorherige Wert des durch `what` bezeichneten Feldes. |
+| `after` | `i64` | nein | Der neu gesetzte Wert. Bei laufender Uhr kann die Zeit inzwischen weiter fortgeschritten sein. |
+
+## game_rule_change
+
+Eine Spielregel hat einen neuen Wert. Der Server meldet die Änderung an der nächsten Plugin-Barriere in zeitlicher Reihenfolge mit `world_state_change`. Mehrere Änderungen dazwischen fasst er zusammen. Wenn du den bisherigen Wert erneut setzt, entfällt das Ereignis.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 81 | 1.23 | global | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `rule` | `str` | nein | Die ID der Spielregel, etwa `minecraft:keep_inventory`. |
+| `cause` | [`enum:StateCause`](types.md#statecause) | nein | Die Ursache der Änderung, bei mehreren die letzte. |
+| `before` | `str` | nein | Der vorherige Wert, also `true`, `false` oder eine ganze Zahl. |
+| `after` | `str` | nein | Der aktuelle Wert. |
