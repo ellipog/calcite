@@ -414,7 +414,7 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 }
 ```
 
-Begge deler krever `modded_clients`. Den sendes når kallet er ferdig. For alle som ser en blokk eller en entitet, bruker du `live_chunk_watchers` og `live_watchers`. [Råpakker og moddede klienter](raw-packets.md) har register-ID-ene en klient med moden trenger, og det vanilla-klienter ser i stedet.
+Begge deler krever `modded_clients`. Den sendes med en gang, i rekkefølge med det andre kallet endrer: Det du sender om en entitet før du fjerner den, når klienten før entiteten forsvinner. For alle som ser en blokk eller en entitet, bruker du `live_chunk_watchers` og `live_watchers`. [Råpakker og moddede klienter](raw-packets.md) har register-ID-ene en klient med moden trenger, og det vanilla-klienter ser i stedet.
 
 ## Verdenen rundt {#the-world-around}
 

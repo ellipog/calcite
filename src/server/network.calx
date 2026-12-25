@@ -95,7 +95,7 @@ import plugin.resource_assets.{Assets, Pack as PluginPackZip, merge as merge_plu
 import plugin.hooks.{ActiveHooks}
 import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_DATAPACK_RELOAD}
 import plugin.abi_v1.{CALL_KIND_EVENT, EVENT_CONFIGURATION_START, EVENT_PLAYER_LOGIN, EVENT_PRE_AUTH, EVENT_STATUS_PING, PROTOCOL_STATE_STATUS, SCOPE_NET}
-import plugin.host.{ConnSnapshot, NetCall, NetSubject, Post, parse_login_profile}
+import plugin.host.{ConnSnapshot, NetCall, NetSubject, Post, parse_login_profile, waits_for}
 import plugin.host.{BanAction, BanFrame, WorldChange, WorldRow}
 import plugin.abi_v1.{WorldBorderState}
 import plugin.host.{Fare, PacketFx}
@@ -10957,6 +10957,8 @@ pub struct Network {
     // registry and its ID.
     live_marks: Map<u32, (u32, u32)> = Map<u32, (u32, u32)>()
     live_following: bool = false
+    // What plugins queued for clients before the last live call, for `live_send`.
+    live_posts: List<Post> = List<Post>()
     live_leaving: u64 = 0
     // The slot of whoever `live_act` has act, kept free for the next, whether one acts now, and
     // whether what's used is only the stack they hold, not the block first, or only the block
@@ -45567,14 +45569,39 @@ impl Network {
         r.position = some(pos)
     }
 
+    // `custom_payload_send` from a live call: sent now, after what plugins queued for that connection
+    // before the call (CAL-3314). False where it has to wait: the connection is out of its slot, or
+    // something else than a payload or a packet waits for it.
+    fn live_send(mut self, connection: u64, on: String, data: List<u8>) -> bool {
+        let slot = usize(AbiHandle { raw: connection }.index())
+        if slot >= self.connections.len() or self.connections[slot] == none { return false }
+        var i = 0usize
+        while i < self.live_posts.len() {
+            if not waits_for(self.live_posts[i], connection) {
+                i += 1
+                continue
+            }
+            match self.live_posts[i] {
+                Post.Payload(_, _, _) => {},
+                Post.Packet(_, _) => {},
+                _ => return false,
+            }
+            match self.live_posts.remove(i) {
+                Post.Payload(to, channel, bytes) => { _ = self.plugin_send(to, channel, bytes) },
+                Post.Packet(to, bytes) => self.plugin_packet(to, bytes.copy()),
+                _ => {},
+            }
+        }
+        _ = self.plugin_send(connection, on, data)
+        return true
+    }
+
     /// Region and global calls enqueue owned payloads. Only the network touches live slots.
     pub fn flush_plugin_posts(mut self) {
-        let posts = if let d = mut self.driver.value {
-            if d.host.posts.is_empty() { return }
-            let queued = d.host.posts.copy()
-            d.host.posts.clear()
-            queued
-        } else { return }
+        self.hold_posts()
+        if self.live_posts.is_empty() { return }
+        let posts = self.live_posts.copy()
+        self.live_posts.clear()
         for sent in posts {
             match sent {
                 Post.Payload(connection, on, data) => { _ = self.plugin_send(connection, on, data) },
@@ -45589,6 +45616,15 @@ impl Network {
             }
         }
         self.flush()
+    }
+
+    // Takes over what plugins queued for clients since, behind what it has of that already.
+    fn hold_posts(mut self) {
+        if let d = mut self.driver.value {
+            if d.host.posts.is_empty() { return }
+            self.live_posts.extend(d.host.posts.copy())
+            d.host.posts.clear()
+        }
     }
 
     // Turns off the clientbound interceptions of plugins disabled since, and brings what each
@@ -180625,6 +180661,14 @@ impl HostV1 for LentServer {
         return self.kept.take()
     }
 
+    // One the plugin's own host has checked. `wrong_phase` has it wait there.
+    fn custom_payload_send(mut self, ctx: CtxToken, connection: AbiHandle, channel: String, payload: List<u8>) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let sent = n.value.live_send(connection.raw, channel, payload)
+        unsafe { _ = n.into_ptr() }
+        return if sent { STATUS_OK } else { STATUS_WRONG_PHASE }
+    }
+
     fn live_event(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
         var n = unsafe { network_at(self.at) }
         n.value.live_event(self.plugin, self.custom.value, mut out)
@@ -181693,6 +181737,7 @@ impl Network {
         self.clear_waypoint_defaults()
         self.clear_player_sync()
         self.live_late_chunks()
+        self.hold_posts()
         let frame = self.callback_frame()
         let entities = self.lend_region_entities(frame.worlds.copy(), frame.owners.copy())
         let at = unsafe { u64(addr_of(mut self).addr()) }

@@ -414,7 +414,7 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 }
 ```
 
-Both need `modded_clients`. It goes out once the call ends. For everyone who sees a block or an entity, use `live_chunk_watchers` and `live_watchers`. [Raw packets and modded clients](raw-packets.md) has the registry IDs a client with the mod needs, and what vanilla clients are shown instead.
+Both need `modded_clients`. It goes out at once, in order with what else the call changes: what's sent about an entity before it's removed reaches the client before the removal. For everyone who sees a block or an entity, use `live_chunk_watchers` and `live_watchers`. [Raw packets and modded clients](raw-packets.md) has the registry IDs a client with the mod needs, and what vanilla clients are shown instead.
 
 ## The world around
 
