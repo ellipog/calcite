@@ -246,3 +246,23 @@ int32_t calcite_v1_async_hash(uint64_t ctx, const uint8_t* request_ptr, size_t r
 | `callback` | `u32` | Återanropets nummer, som pluginens `on_call` får när åtgärden är klar. `async_result` har då hashens byte i `data`. |
 
 Resultat: [`handle:async_op`](README.md#handles). Åtgärden.
+
+## async_start_tls
+
+Fortsätter med TLS över en öppen TCP-socket, för ett protokoll som börjar okrypterat och sedan växlar, när pluginen har läst serverns svar på det. Socketen behåller sin handle. Nästa resultat säger att den är öppen igen, med det som avtalades, som för en socket av typen `tls`, eller varför inte, och då är socketen stängd: den går aldrig tillbaka till okrypterat. Fram till det resultatet ger `async_send` `pending` och skickar ingenting. Det som skickades innan går först. `conflict` så länge pluginen inte har fått något som servern har skickat, `pending` innan socketen är öppen, `bad_handle` för allt annat än en TCP-anslutning som pluginen öppnade, och `bad_argument` för en värd som inte kan vara en. Säger servern mer före handskakningen avvisas det, eftersom det kom okrypterat, och socketen stängs.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 705 | 1.27 | region, global, server, live | `sockets` | `async_io` | versionstålig |
+
+```c
+int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len, uint32_t own_check);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `op` | [`handle:async_op`](README.md#handles) | Socketen. |
+| `server` | `str` | Vem serverns certifikat måste gälla för: namnet pluginen anslöt till, utan porten. Certifikat i PEM efter en radbrytning litas på i stället för systemets. |
+| `own_check` | `bool` | Om pluginen klarar sig utan Calcites kontroll av det certifikatet, eftersom den kontrollerar det själv eller godtar vilket som helst. Det gäller bara för en server på den här maskinen eller på en privat adress, efter vart socketen faktiskt är ansluten. Då är `checked` i resultatet 0, med IP-adressen i `address`. På alla andra ställen kontrolleras det ändå. |
+
+Returnerar 0 vid framgång.
