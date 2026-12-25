@@ -52,7 +52,7 @@ import server.crash.{Category, ContainedReport, ContainedTarget, CrashReport, Re
 import server.i18n.{CardLine, Locale, ParkEvent, ParkFailure, ParkLine}
 import server.log.{Entry, Look}
 import server.threads.{here, readers_at_once, savers_at_once}
-import server.unstored.{Unstored}
+import server.unstored.{GoneBack, Unstored}
 import std.c.{CLibrary}
 import std.env.{os}
 import std.net.{Waker}
@@ -2181,6 +2181,8 @@ pub enum Ask {
     Batched(u64)
     /// The store has those of the batches up to the one numbered so, but for those of the chunks given.
     Stored(u64, List<ChunkPos>)
+    /// Gives back some of those the store didn't take, where it's time to, for a later batch (CAL-3187).
+    Again(Sender<List<(i64, Whole)>>)
     // A save encoded, with the place it was asked in among saves, its save generation, and its
     // bytes (none if encoding failed).
     Saved(ChunkPos, u64, u64, List<u8>?)
@@ -3036,6 +3038,10 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
         },
         Ask.Unstored(pos, save, gone, ready) => s.keep_unstored(pos, save, gone, ready),
         Ask.Batched(batch) => s.unstored.batched(batch),
+        Ask.Again(to) => {
+            var reply = to
+            reply.send(s.saves_again())
+        },
         Ask.Stored(batch, refused) => {
             var finished = List<(i64, u64)>()
             for (k, save) in s.unstored.stored(batch, refused.map(|pos| chunk_key(pos.x, pos.z))) {
@@ -3989,6 +3995,19 @@ impl IoState {
     // have yet.
     fn newest_unstored(self, key: i64) -> bool {
         return self.unstored.saves.contains(key) and not self.writes.has(key) and not self.away.contains(key) and not self.parking.contains(key)
+    }
+
+    // Some of the finished chunks' saves that the store didn't take, where it's time to hand them over
+    // again. One of a half-made chunk stays, as worldgen may be saving it anew.
+    fn saves_again(mut self) -> List<(i64, Whole)> {
+        if self.closed or not self.unstored.due_again() { return [] }
+        var except = Set<i64>()
+        for (key, save) in self.unstored.saves {
+            if save.what.whole.half_made() or not self.newest_unstored(key) { except.insert(key) }
+        }
+        var out = List<(i64, Whole)>()
+        for (key, save) in self.unstored.go_again(except) { out.push((key, save.whole.copy())) }
+        return out
     }
 
     // What `unstored` has of the chunk at `pos`, as its store will give it.
@@ -11612,8 +11631,10 @@ pub struct ChunkJobs {
     // Whether the generator hands back each chunk's first look, for the input log (CAL-114).
     record_looks: bool = false
     late_left: bool = false
-    // Whether the IO thread keeps the saves the rescue journal takes to the store, `keep_unstored`.
+    // Whether the IO thread keeps the saves the rescue journal takes to the store, `keep_unstored`, and
+    // those of them that come back.
     keeps_unstored: bool = false
+    gone_back: GoneBack<Whole> = GoneBack<Whole> {}
     // How many chunks are asked for and not back, how many regions, and whether the spawn is.
     chunks_away: usize
     regions_away: usize
@@ -12292,6 +12313,7 @@ impl ChunkJobs {
     pub fn hold_unstored(mut self, pos: ChunkPos, whole: own Whole, gone: bool, ready: bool) {
         if not self.keeps_unstored { return }
         self.start()
+        self.gone_back.handed(chunk_key(pos.x, pos.z))
         let context = self.context_shared()
         self.to_asks.send(Ask.Unstored(pos, HeldSave { whole: whole, context: context }, gone, ready))
     }
@@ -12300,6 +12322,15 @@ impl ChunkJobs {
     /// saver has the batch.
     pub fn batched(mut self, batch: u64) {
         if self.keeps_unstored and self.storage == none { self.to_asks.send(Ask.Batched(batch)) }
+    }
+
+    /// Chunks whose last save the store didn't take, to be in the next batch, each with that save, and has
+    /// the IO thread look for more. Asked once for each batch, and as often while none is made (CAL-3187).
+    pub fn saves_again(mut self) -> List<(i64, Whole)> {
+        if not self.keeps_unstored or self.storage != none { return [] }
+        let came = self.gone_back.take()
+        if let to = self.gone_back.ask() { self.to_asks.send(Ask.Again(to)) }
+        return came
     }
 
     /// Has the IO thread put `pieces`, the pieces decorations changed of the starts of the chunk at
@@ -12312,6 +12343,7 @@ impl ChunkJobs {
             self.add_saver(tables)
             self.notify_gen_saver_count()
         }
+        self.gone_back.handed(chunk_key(pos.x, pos.z))
         self.to_asks.send(Ask.PatchStarts(pos, pieces, need))
     }
 

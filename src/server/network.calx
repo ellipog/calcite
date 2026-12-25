@@ -11818,6 +11818,21 @@ pub fn cap_journal_unloaded(map: mut Map<i64, (ChunkPos, Tag?, u64)>, limit: usi
     }
 }
 
+// Has the entity chunks whose last save the store didn't take, and that came back, in the rescue journal's
+// next batch, a loaded one's entities as they are then, as after a load; and looks for more. Whether any
+// came back (CAL-3187).
+fn entities_again(es: mut LevelEntities) -> bool {
+    let jobs = mut es.jobs else return false
+    let again = jobs.saves_again()
+    for (k, tag) in again {
+        let pos = ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }
+        es.journal_unloaded.insert(k, (pos, tag.copy(), 0u64))
+        if es.loads.get(k) == some(true) { es.journal_reloaded.insert(k) }
+        jobs.hold_unstored(pos, tag.copy())
+    }
+    return not again.is_empty()
+}
+
 /// The share of the rescue journal's player progress saves (statistics and advancements) that
 /// connection `accepted` belongs to, of `shares`: elapsed slot `s` saves progress for connections
 /// whose share equals `s % shares`, spreading progress serialization evenly across
@@ -18408,6 +18423,22 @@ impl Network {
         return true
     }
 
+    // While an empty server is paused no batch follows another, so what a world's store turned away is
+    // looked for here, as often, and a batch made only where some came back (CAL-3187).
+    fn journal_paused(mut self) {
+        if self.journal_every <= 0 or self.halted or self.empty_ticks % self.journal_every != 0 { return }
+        var came = false
+        for d in self.all_levels() {
+            if not self.shared_provider_dimensions.contains(d) { continue }
+            came = self.levels[d].take_again() or came
+            var es = self.take_entities(d)
+            came = entities_again(mut es) or came
+            self.put_entities(d, es)
+        }
+        // One that couldn't have every chunk in this tick goes on in the next.
+        if came or self.journal_stage_started != none { _ = self.journal_snapshot_live() }
+    }
+
     // One atomic batch for the rescue journal, all as this tick left it (CAL-1039): each player in
     // the world as `save_player_as` saves them, with their statistics and advancements staggered
     // over `JOURNAL_PROGRESS_TICKS` by connection `accepted` ID and elapsed-tick catch-up;
@@ -18745,6 +18776,8 @@ impl Network {
             }
             if let jobs = mut es.jobs { jobs.batched(batch_seq) }
             cap_journal_unloaded(mut es.journal_unloaded, JOURNAL_UNLOADED_MAX)
+            // Only now, as the cap lets go of the oldest, and these aren't in a batch yet.
+            _ = entities_again(mut es)
         }
         self.put_entities_box_inner(d, es_bx, false)
     }
@@ -20771,6 +20804,10 @@ impl Network {
             self.let_go_once_written()
             self.maybe_trim_alloc()
             self.profiler.part(STEP_ALLOC_TRIM)
+            if not self.shared_provider_dimensions.is_empty() {
+                self.journal_paused()
+                self.profiler.part(STEP_JOURNAL)
+            }
             self.profiler.add_phase_since(PHASE_PERSISTENCE, trim_0)
             self.set_in_tick(false)
             self.park_light(false)
