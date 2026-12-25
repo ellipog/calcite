@@ -74,10 +74,27 @@ function doc(slug: string, path: string, group: string, locale: Locale = DEFAULT
 	return { slug, path, sourcePath, group, title: meta.title ?? h1, description: first, body: `# ${h1}\n\n${cut < 0 ? '' : rest.slice(cut + 2)}` };
 }
 
-// When a file last changed, from git, as an ISO date. Nothing in a shallow clone, where a file
-// untouched since the clone's oldest commit would look as new as that commit, or without git.
+/** The dates of the pages in site/changed.json, which deploy/store/store.calx writes as it builds
+ *  the image, since that has no git history. None without the file, or for what isn't a date. */
+export function writtenDates(text: string): Map<string, string> {
+	let all: unknown;
+	try {
+		all = JSON.parse(text);
+	} catch {
+		return new Map();
+	}
+	if (typeof all !== 'object' || all === null || Array.isArray(all)) return new Map();
+	return new Map(
+		Object.entries(all).filter((e): e is [string, string] => typeof e[1] === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(Z|[+-]\d\d:\d\d)$/.test(e[1]) && !Number.isNaN(Date.parse(e[1]))),
+	);
+}
+
+// When a file last changed, from git, as an ISO date. In a shallow clone, where a file untouched
+// since the clone's oldest commit would look as new as that commit, or without git, it's the date
+// site/changed.json gives, or none.
 const changes = new Map<string, string | undefined>();
 let shallow: boolean | undefined;
+let written: Map<string, string> | undefined;
 export function changed(path: string): string | undefined {
 	if (changes.has(path)) return changes.get(path);
 	let at: string | undefined;
@@ -87,6 +104,11 @@ export function changed(path: string): string | undefined {
 		if (!shallow) at = git('log', '-1', '--format=%cI', '--', path) || undefined;
 	} catch {
 		shallow = true;
+	}
+	if (shallow) {
+		const file = join(process.cwd(), 'changed.json');
+		written ??= writtenDates(existsSync(file) ? readFileSync(file, 'utf8') : '');
+		at = written.get(path);
 	}
 	changes.set(path, at);
 	return at;
