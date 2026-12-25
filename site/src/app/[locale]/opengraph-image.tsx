@@ -1,7 +1,8 @@
 import { LOCALES } from '@/lib/i18n/config';
+import { SITE } from '@/lib/site';
 import Card from '../opengraph-image';
 
-export const alt = 'calcite · Minecraft · Calx';
+export const alt = SITE.title;
 export const size = { width: 1200, height: 630 };
 export const contentType = 'image/png';
 export const dynamicParams = false;

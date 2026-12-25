@@ -1,13 +1,13 @@
 ---
 title: Referens för calcite_v1
-description: Plugin-ABI:t calcite_v1, genererat från sin enda definition, plugins/api/v1/calcite_v1.toml.
+description: Så fungerar plugin-API:et i Calcite, med anropskonvention, versioner, kapabiliteter och statusar, och en sida för varje funktionsgrupp.
 ---
 
 # Referens för calcite_v1
 
 Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
 
-Version 1.23, från [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Designen finns i [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Version 1.27, från [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Designen finns i [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 Det stabila, platta ABI:t mellan Calcite och dess pluginer. Native pluginer når det genom värdtabellen som lämnas till `calcite_v1_bind`; WASM-pluginer importerar samma funktioner från modulen `calcite_v1`. Argument är bara vanliga C- och WASM-värden: heltal, flyttal, 64-bitarshandtag, en kontexttoken och par av pekare och längd in i pluginens eget minne.
 
@@ -41,7 +41,7 @@ Det stabila, platta ABI:t mellan Calcite och dess pluginer. Native pluginer når
 | [Världar](world.md) | Världar, höjdkartor, ljud och partiklar, och världar som skapas under körning. |
 | [Block och chunkar](block.md) | Blocktillstånd ett i taget och i stora lådor och chunksektioner, och blockentiteters NBT. |
 | [Inventarier och föremål](inventory.md) | Inventarier efter handtag, virtuella behållare, och föremålsstackar som NBT. |
-| [Händelser](event.md) | Prenumerera på händelser, ändra och avbryta den aktuella, och händelser som pluginer definierar. |
+| [Händelsefunktioner](event.md) | Prenumerera på händelser, ändra och avbryta den aktuella, och händelser som pluginer definierar. |
 | [Kommandon](command.md) | Brigadier-kommandoträd som registreras vid laddningen, svar till avsändare och konsolkommandon. |
 | [Behörigheter](permission.md) | Behörighetsnoder med standardvärden efter operatörsnivå, och kontroll av dem. |
 | [Varaktig data och sessionsdata](data.md) | NBT-poster som värden äger per spelare, entitet, chunk, värld eller den globala instansen, sparade bredvid världen och i rescue-journalen (D36). |
@@ -50,7 +50,7 @@ Det stabila, platta ABI:t mellan Calcite och dess pluginer. Native pluginer når
 | [Meddelanden](message.md) | Meddelanden mellan en plugins instanser och till andra pluginer, levererade vid barriären i en fast ordning (D16, D50). |
 | [Tjänster](service.md) | Typade tjänster som en plugin exporterar och andra anropar, native eller WASM. |
 | [Egna register](registry.md) | Egna registerposter som bara kan läggas till, registrerade vid laddningen, innan världen läses in. |
-| [Leverantörer](provider.md) | Anspråk på spelsystem för att omsluta eller ersätta dem, och anrop av nästa leverantör eller vanillas. |
+| [Leverantörsfunktioner](provider.md) | Anspråk på spelsystem för att omsluta eller ersätta dem, och anrop av nästa leverantör eller vanillas. |
 | [Världsgenerering](worldgen.md) | Ett chunkstegs sektioner, höjdkartor, entiteter och blockentiteter, i en kontext för världsgenerering. |
 | [Virtuella objekt](virtual.md) | Objekt som bara finns i paket och visas för utvalda spelare. |
 | [Asynkron I/O](async.md) | I/O utanför ticken vars slutföranden kommer in i ticken som inspelade indata, så att `--replay` återskapar dem utan omvärlden (D21). |
@@ -166,7 +166,7 @@ En plugin begär behörigheter i `plugin.toml`. Som standard får den alla, utom
 | `files` | 7 | ja | Läsa och skriva filer i pluginens egen mapp. |
 | `sqlite` | 8 | ja | Använda pluginens egen SQLite-databas. |
 | `registries` | 9 | nej | Registrera eget innehåll, vilket ändrar sparade världar och vad klienterna måste känna till. |
-| `providers` | 10 | nej | Omsluta eller ersätta ett spelsystem. |
+| `providers` | 10 | nej | Omsluta eller ersätta ett spelsystem. Med `require-trusted-plugins=true` räknas en behörighetsleverantörs ja till ett av Minecrafts kommandon bara om pluginen också har `session_op`, medan ett nej alltid räknas. |
 | `dynamic_worlds` | 11 | nej | Skapa och ladda ur världar. |
 | `console` | 12 | nej | Köra kommandon som konsolen. |
 | `net_http` | 13 | nej | Göra HTTP- och HTTPS-förfrågningar till andra värdar. |
@@ -174,7 +174,7 @@ En plugin begär behörigheter i `plugin.toml`. Som standard får den alla, utom
 | `raw_packets` | 15 | nej | Läsa, ändra och avbryta de råa paket som klienter skickar och får, skicka råa paket och ändra handskakningar. |
 | `auth` | 16 | nej | Avgöra inloggningar som autentiseringsleverantör. |
 | `modded_clients` | 17 | nej | Registrera egna payload-kanaler och konfigurationsuppgifter, skicka egna payloads, mappa om register-id:n per anslutning, registrera föremål utan `base`, som bara en moddad klient visar, registrera block som en vanilla-klient skulle visas på ett annat sätt än servern har dem, och registrera entiteter vars mått skiljer sig från deras vanilla-`template`. |
-| `session_op` | 18 | nej | Åsidosätta inloggade spelares operatörsnivåer tills de kopplar från. Med `require-trusted-plugins=true` krävs en uttrycklig tilldelning, även för betrodda pluginer. |
+| `session_op` | 18 | nej | Åsidosätta inloggade spelares operatörsnivåer tills de kopplar från. Med `require-trusted-plugins=true` krävs en uttrycklig tilldelning, även för betrodda pluginer. Där behöver även en behörighetsleverantör den för att dess ja till ett av Minecrafts kommandon ska räknas. |
 | `management_rpc` | 19 | nej | Registrera metoder i hanteringsserverns JSON-RPC-API, som dess klienter anropar med hanteringshemligheten. |
 | `moderation` | 20 | nej | Läsa, skapa och villkorligt ta bort bannlysningar av spelare. |
 | `mine_as_player` | 21 | nej | Begära ytterligare brytningsåtgärder i överlevnad efter att en spelare brutit ett block. Med `require-trusted-plugins=true` krävs en uttrycklig tilldelning, även för betrodda pluginer. |
@@ -197,11 +197,11 @@ En `plugin.wasm` som importerar någon av de här `calcite_v1`-funktionerna mås
 | --- | --- |
 | `events` | `event_subscribe`, `event_lookup` |
 | `commands` | `command_register` |
-| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`, `player_teleport_cost_points`, `player_give_levels`, `player_set_experience`, `block_decay_leaves`, `chunk_load`, `crafting_transfer` |
+| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`, `player_teleport_cost_points`, `player_give_levels`, `player_set_experience`, `block_decay_leaves`, `chunk_load`, `player_move_by`, `crafting_transfer` |
 | `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities` |
 | `persistence` | `data_read`, `data_write`, `data_remove`, `player_data_read`, `player_data_write` |
 | `messaging` | `event_define`, `event_fire`, `message_send_plugin`, `service_export`, `service_lookup`, `service_call` |
-| `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix`, `player_set_prefix_layer`, `player_open_book`, `inventory_track_virtual`, `inventory_edit_virtual`, `inventory_close_virtual`, `inventory_set_virtual_title`, `player_set_skin`, `player_reset_skin` |
+| `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix`, `player_set_prefix_layer`, `player_open_book`, `inventory_track_virtual`, `inventory_edit_virtual`, `inventory_close_virtual`, `inventory_set_virtual_title`, `player_set_skin`, `player_reset_skin`, `inventory_set_virtual_interactive` |
 | `files` | `async_file` |
 | `sqlite` | `async_sql` |
 | `registries` | `registry_register`, `block_states_register`, `recipe_register` |
@@ -210,7 +210,7 @@ En `plugin.wasm` som importerar någon av de här `calcite_v1`-funktionerna mås
 | `console` | `command_run_console` |
 | `net_http` | `async_http` |
 | `sockets` | `async_socket` |
-| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers`, `connection_clicks_by_item`, `connection_use_once`, `connection_resend` |
+| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers`, `connection_clicks_by_item`, `connection_use_once`, `connection_resend`, `connection_resend_chunk` |
 | `auth` | `auth_complete` |
 | `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `custom_payload_channel`, `pack_registry_send`, `recipe_stream`, `recipe_holders_stream` |
 | `session_op` | `player_set_op_level`, `player_clear_op_level` |

@@ -2,14 +2,22 @@ import type { ServerDict } from './server-en';
 
 export const SERVER_ZH: ServerDict = {
 	site: {
-		title: 'calcite · 使用 Calx 编写的 Minecraft 服务端',
-		description: '配置适用于 Linux、macOS 和 Windows 的 Minecraft Java 版服务端，对比 Pumpkin、原版、Paper 和 C2ME 的世界生成速度。',
+		title: 'Calcite：世界生成快速的 Minecraft Java 版服务端',
+		description: '适用于 Windows、Linux 和 macOS 的 Minecraft Java 版服务端。了解如何配置，并对比 Pumpkin、原版、Paper 和 C2ME 的世界生成速度。',
 		lead: '用 Calx 从零编写的 Minecraft Java 版服务端。',
 		suffix: ' · calcite Minecraft 服务端',
 		notMojang: '非官方 Minecraft 产品。未经 Mojang 或 Microsoft 批准或与其关联。',
 		skipToPage: '跳至正文',
 		softwareSubCategory: 'Minecraft 服务端',
 		softwareRequirements: '需使用 Minecraft 加入',
+	},
+	search: {
+		download: {
+			title: '下载适用于 Minecraft {version} 的 Calcite（Windows、Linux、macOS）',
+			description: 'Calcite 是 Minecraft Java 版 {version} 的服务端。下载 Windows、Linux 或 macOS 版本，并查看配置方法和系统要求。',
+		},
+		reference: '{title}（API 参考）',
+		guide: '{title}（插件指南）',
 	},
 	pages: {
 		benchmarks: {
@@ -61,7 +69,7 @@ export const SERVER_ZH: ServerDict = {
 		docs: '查看文档',
 	},
 	docPage: {
-		groups: { running: '运行服务端', plugins: '插件', reference: '插件 ABI 参考（英文）' },
+		groups: { running: '运行服务端', plugins: '插件', reference: '插件 ABI 参考' },
 		colSetting: '配置项',
 		colDefault: '默认值',
 		colWhatItDoes: '作用',
@@ -92,7 +100,7 @@ export const SERVER_ZH: ServerDict = {
 		start: '安装指南',
 		warning: '目前仅提供每夜构建版。打开世界前请先备份。',
 		worlds: { title: '迁移原版世界', text: '请使用世界文件夹的副本。数据包、白名单和 server.properties 无需转换。' },
-		cores: { title: '多线程处理', text: '世界生成、光照计算和存档由多个线程处理。游戏模拟仍在单个线程上运行。' },
+		cores: { title: '多线程处理', text: '世界生成、光照计算和存档由多个线程处理。玩家相距较远时，生物生成、作物生长和天气也是如此。实体在单个线程上运行。' },
 		plugins: { title: '插件支持', text: 'Calcite 加载 Calx 原生插件和 WebAssembly 插件，不支持 Bukkit 插件。可试用带权限检查的玩家命令。' },
 		uptime: {
 			lead: '在 Linux 和 macOS 上，重启或崩溃时玩家仍保持连接。在 Windows 上，重启后玩家会自动重连，但崩溃会导致服务器停止运行。',
@@ -280,7 +288,7 @@ export const SERVER_ZH: ServerDict = {
 		coversTitle: 'API 覆盖范围',
 		coversLead: 'API 的每个部分都有对应的指南页面。原生插件与 WASM 插件调用相同的函数。',
 		whereTitle: '代码运行位置',
-		whereLead: 'API 将区域内的工作与全服任务分开。世界模拟目前仍在单个线程上运行。',
+		whereLead: 'API 将区域内的工作与全服任务分开。实体目前仍在单个线程上运行。',
 		samplesTitle: '五个示例插件',
 		samplesLead: '这五个示例最初起草时 Calx 与 API 都还不存在，用来弄清两者需要哪些能力。现在它们都能用 SDK 构建，既可编译为原生库，也可编译为 WebAssembly，Calcite 会在测试服务器上测试这两种构建。',
 		samplesTabLabel: '示例插件',

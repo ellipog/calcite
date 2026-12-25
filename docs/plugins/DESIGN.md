@@ -270,6 +270,7 @@ See [Packaging a native plugin](packaging.md) for commands to create and inspect
   ├── plugin.wasm              # optional universal WASM binary (fallback, or WASM-only plugin)
   ├── src/                     # optional .calx source + calx.toml (dev / source-compiled mode)
   ├── data/                    # optional Minecraft data pack
+  ├── pack.mcmeta              # optional settings of that data pack
   └── assets/                  # optional resource pack entries
   ```
   `calcite --pack-plugin FOLDER` writes one. Every entry name is ASCII letters, digits, `.`, `_` and `-` between `/`, with no Windows device name and no two names equal when case is ignored, so a bundle unpacks to the same files on every system ([accepted form and names](packaging.md#accepted-form-and-names)).
@@ -327,7 +328,7 @@ An admin key (`D2515`) starts `admin_` and is issued from an admin's browser ses
 
 A draft starts at revision 1. Editing or submitting requires the current revision. A draft with a field a listing can't have is refused with `invalid_listing`, the field and why. `PUT /api/v1/projects/<id>` and `PUT /api/v1/profile` answer 400 with the `field` at fault and the `reason`, or only the `reason` when the body as a whole is. Drafts are private to the account and do not reserve an ID. The catalog checks the revision again after inspecting the archive, and the archive must name the requested plugin ID. The draft snapshot and creator notes do not affect the signed entry. First approval still establishes ownership, and the existing upload, review, publication and handover rules apply. MCP accepts archives up to 50 MiB or the operator's lower upload limit ([D2643](../decisions/D2643.md)), and refuses a larger one with `bundle_too_large` and the limit. Beside the archive or the media it carries, a request can have 1 MiB and 1,000 lists, objects and commas. One with more gets the JSON-RPC error `Request too large`. The directory's archive expansion limit and upload quotas still apply.
 
-Set the reverse proxy's `POST /mcp` body limit to `4 * ceil(50 MiB / 3) + 16 KiB`, 69,921,452 bytes, to allow for base64 and JSON framing. A lower `upload_bytes` doesn't lower it, since trailers up to 50 MiB come the same way. Keep the existing limits for the other routes.
+Set the reverse proxy's `POST /mcp` body limit to `4 * ceil(50 MiB / 3) + 16 KiB`, 69,921,452 bytes, to allow for base64 and JSON framing. A lower `upload_bytes` doesn't lower it, since trailers up to 50 MiB come the same way. Keep the existing limits for the other routes. The service refuses a request from its headers where it can, before its body is read, and limits how much of the bodies it holds until they're answered, for one account and for all of them, and how long each may take to come ([D2649](../decisions/D2649.md)).
 
 ### Admin review and release checks (G7.8)
 

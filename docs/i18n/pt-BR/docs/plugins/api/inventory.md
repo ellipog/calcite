@@ -1,6 +1,6 @@
 ---
 title: Inventários e itens
-description: Funções de calcite_v1 do grupo de inventários.
+description: Leia e altere inventários, crie itens e abra menus sem nenhum bloco por trás.
 ---
 
 # Inventários e itens
@@ -258,13 +258,33 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 
 Retorna 0 se a operação for bem-sucedida.
 
+## inventory_set_virtual_interactive
+
+Permite que os jogadores movam itens em um menu virtual monitorado, durante a chamada que o abre. `put` e `take` têm um bit para cada espaço, o mais baixo para o espaço 0: um espaço pode receber itens, entregá-los, fazer as duas coisas ou ficar bloqueado como um botão, com qualquer clique que um baú aceite. Sem nenhum bit, é um menu de botões, como sem esta chamada. `inventory_click` ainda vem antes de cada clique e pode cancelá-lo. Depois `virtual_menu` envia `click` quando os itens já se moveram, também para um clique que não moveu nada, e `closed` com o que havia nos espaços. Esses itens são do plugin, então ele deve salvá-los a cada clique: fechar o menu só devolve o que está no cursor. `conflict` para um menu que não é monitorado, `unsupported` para uma bigorna, `bad_argument` para um bit além do último espaço e `denied` para o menu de outro plugin ou um que já está aberto.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 425 | 1.25 | region, server, live | `virtual` | `virtual` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | O inventário retornado por `inventory_open_virtual`. |
+| `put` | `u64` | Os espaços em que os jogadores podem pôr itens. |
+| `take` | `u64` | Os espaços de que os jogadores podem tirar itens. |
+
+Retorna 0 se a operação for bem-sucedida.
+
 ## crafting_transfer
 
 Agenda uma transferência atômica para a bancada de trabalho aberta pelo jogador a partir de um manipulador de payload em jogo. Usa apenas os nove espaços de entrada e os 36 espaços do inventário principal. Uma colocação completa atualiza os inventários e recalcula o resultado. Quando há um canal de resposta do plugin, a resposta termina em 1 se aplicada ou 0 se recusada.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 423 | 1.23 | net | `world_write` | `modded_clients` | independente da versão do protocolo |
+| 428 | 1.27 | net | `world_write` | `modded_clients` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);

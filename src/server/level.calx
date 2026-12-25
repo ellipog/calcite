@@ -66,6 +66,7 @@ import registry.songs.{JukeboxSong, Songs}
 import random.xoroshiro.{mix_stafford13}
 import server.chunk_jobs.{ChunkContext, ChunkFlush, ChunkGate, ChunkJobs, ChunkWorkerBarrier, Done, GenDiag, IoDiag, INIT_FINISH, INIT_GONE, INIT_LEFT, INIT_WANT, Loaded, Proto, SavedChunk, TakesChunks, VibrationPatch, Whole, checked_starts, decorated_saved, gen_thread, generated, has_pieces, held_structures, lit_as_saved, prepare, proto_of, report_io, saved_of, starts_of, whole_of, with_late_rest, with_read_light, with_structures}
 import server.chunks.{Chunks, Next}
+import server.cpu_room.{CpuRoom}
 import server.layout.{Layout, Placed as PlacedPlayer, TicketAnchor}
 import server.light_service.{LIGHT_ASKS, LightAsk, LightBlock, LightBody, LightDone, LightProbe, LightRegistryFence, LightRouter, LightService, LightSetup, LightThread, RESET_STEP, SavedLight, ShardDone, bulk_light_shards, light_halo_shards, light_shard_of, reset_done, saves_in}
 import server.debug_views.{DebugSent, DebugViews, POI_SYNC, VILLAGE_SYNC, game_event_id, poi_value}
@@ -9041,6 +9042,12 @@ impl Level {
         self.templates_link = some(link)
     }
 
+    /// For a test: its generator's workers, if it hasn't started, leave the tick thread `room`
+    /// (CAL-3106).
+    pub fn share_room_for_test(mut self, room: own CpuRoom) {
+        if let j = mut self.jobs { j.share_room(room) }
+    }
+
     /// Has light, run here, take the steps the recording's light took, each as `replay_light`
     /// hands it over, rather than a step each time the level settles.
     pub fn light_as_recorded(mut self) {
@@ -9160,6 +9167,11 @@ impl Level {
     /// Whether a read of the chunk at `pos` was asked for, which `read_chunk` takes (D589).
     pub fn asked_read(self, pos: ChunkPos) -> bool {
         return (self.asked.get(pos.pack()) ?? 0) > 0
+    }
+
+    /// Whether a save of the chunk at `pos` still waits for its light, which a read of it waits for.
+    pub fn save_waits(self, pos: ChunkPos) -> bool {
+        return self.saves_waiting.contains(pos.pack())
     }
 
     /// How many chunks are loaded or being read for holders, and how many far chunks for
@@ -16522,6 +16534,38 @@ impl Level {
         }
         if self.columns.chunk_hoppers_pending.is_empty() {
             self.columns.chunk_hoppers_pending = Map<i64, Set<i64>>()
+        }
+        self.block_ticks.shrink_idle()
+        self.fluid_ticks.shrink_idle()
+        if self.running.is_empty() {
+            self.running = List<ScheduledTick>()
+        }
+        if self.fluid_running.is_empty() {
+            self.fluid_running = List<ScheduledTick>()
+        }
+        if self.to_run.is_empty() {
+            self.to_run = Set<(i64, u32)>()
+        }
+        if self.update_stack.is_empty() {
+            self.update_stack = List<Update>()
+        }
+        if self.update_added.is_empty() {
+            self.update_added = List<Update>()
+        }
+        if self.asks.is_empty() {
+            self.asks = List<Ask>()
+        }
+        if self.light_held.is_empty() {
+            self.light_held = Deque<LightDone>()
+        }
+        if self.saving.is_empty() {
+            self.saving = Deque<(i64, Whole)>()
+        }
+        // Keep each shard at its index even when its save queue has drained.
+        for i in 0..self.saving_per_shard.len() {
+            if self.saving_per_shard[i].is_empty() {
+                self.saving_per_shard[i] = Deque<(i64, Whole)>()
+            }
         }
         self.dm.shrink_idle()
         if let j = mut self.jobs {
@@ -27697,6 +27741,11 @@ impl Level {
         var still = List<i64>()
         for p in self.parked {
             if p == k {
+                // Said when it was asked for, but the save's INIT_GONE took it back. A player's far
+                // read of it, which may wait here too, is of a finished one.
+                if self.init_asked.contains(k) and not self.finish_asked.contains(k) and not self.far.contains(k) {
+                    self.asks.push(Ask.Init(unpacked(k), INIT_WANT))
+                }
                 self.asks.push(Ask.Chunk(unpacked(k)))
             } else {
                 still.push(p)
@@ -30055,6 +30104,27 @@ impl Level {
         self.watching.insert(k, self.light_sent)
     }
 
+    /// How much light has been told of the chunk at `k` and what's about it up to now, for
+    /// `light_through`: every block that changed so far among it.
+    pub fn light_told(mut self, k: i64) -> u64 {
+        self.flush_light_blocks()
+        if self.light_eager { _ = self.step_here() }
+        if let pool = self.light_pool { return pool.sent_of(pool.owner_of(k)) }
+        return self.light_sent
+    }
+
+    /// Whether the light the chunk at `k` would be sent with has all that light had been told when
+    /// `light_told` gave `told`.
+    pub fn light_through(self, k: i64, told: u64) -> bool {
+        if not self.lighting { return true }
+        // Never more than has been told since, as a pool that starts counts anew.
+        if let pool = self.light_pool {
+            let i = pool.owner_of(k)
+            return pool.covered_of(i) >= told.min(pool.sent_of(i))
+        }
+        return self.light_covered >= told.min(self.light_sent)
+    }
+
     // Doesn't want the chunk at `k`'s light any more, if it did, and lets go of what light gave.
     fn release(mut self, k: i64) {
         let hold_full = (self.told_full.contains(k) or self.lit.contains(k)) and (not self.bulk_pregen_only(k) or self.spawn_due.contains(k) or self.post_lit.contains(k) or self.ticking.contains(k) or self.dm.in_entity_ticking_range(k))
@@ -30533,7 +30603,8 @@ impl Level {
             let shape = self.light_body_now(k) else continue
             let (sky, block, lighted) = self.light_seed_for(k)
             pool.reseed_ghost(shard, k, shape, sky, block, lighted)
-            if self.told_full.contains(k) or self.lit.contains(k) {
+            // A full one's been told so with the copy. One lit that isn't full is lit there too.
+            if self.lit.contains(k) {
                 pool.send_to_shard(shard, LightAsk.GhostFull { k: k, full: true })
             }
         }
@@ -31367,6 +31438,42 @@ impl Level {
             _ => {},
         }
     }
+}
+
+@test
+fn idle_trim_keeps_pending_work_and_save_shards() {
+    var level = Level.new(0, 0)
+    let tick = ScheduledTick { kind: 7, x: 0, y: 64, z: 0, trigger: 1, priority: 0, sub: 0 }
+    level.running.push(tick)
+    level.fluid_running.push(tick)
+    level.to_run.insert((0, 7))
+    level.update_stack.reserve(32)
+    level.update_added.reserve(32)
+    level.asks.push(Ask.Spawn)
+    let chunk = Chunk.new(BlockStates.new([1], [1], 1), 0, 1, 0).into_shared()
+    let whole = Whole { chunk: chunk, rest: PackedRest.of(ChunkRest.empty(1)) }
+    level.saving_per_shard.push(Deque<(i64, Whole)>())
+    level.saving_per_shard.push(Deque<(i64, Whole)>())
+    for k in [3i64, 1i64] {
+        level.light_held.push_last(LightDone { covered: u64.wrap(k) })
+        level.saving.push_last((k, whole.copy()))
+        level.saving_per_shard[1].push_last((k, whole.copy()))
+    }
+    level.shrink_idle()
+    assert(level.running == [tick] and level.fluid_running == [tick] and level.to_run.contains((0, 7)))
+    assert(level.update_stack.capacity() == 0 and level.update_added.capacity() == 0)
+    assert(level.asks.pop()! == Ask.Spawn)
+    assert(level.saving_per_shard.len() == 2 and level.saving_per_shard[0].is_empty())
+    for k in [3i64, 1i64] {
+        assert(level.light_held.pop_first()!.covered == u64.wrap(k))
+        assert(level.saving.pop_first()!.0 == k and level.saving_per_shard[1].pop_first()!.0 == k)
+    }
+    level.running.clear()
+    level.fluid_running.clear()
+    level.shrink_idle()
+    assert(level.running.capacity() == 0 and level.fluid_running.capacity() == 0 and level.asks.capacity() == 0)
+    level.saving_per_shard[0].push_last((4, whole))
+    assert(level.saving_per_shard[0].pop_first()!.0 == 4 and level.saving_empty())
 }
 
 @test
@@ -33591,41 +33698,28 @@ impl Level {
             }
         }
         self.read_references(x, z)
-        if not self.columns.rests.index.contains(k) {
-            return none
-        }
-        var any_override = false
-        for (id, _) in self.columns.rests.index[k].references {
-            if mobs.structures.contains(id) {
-                if cat < mobs.structures[id].overrides.len() and mobs.structures[id].overrides[cat] != none {
-                    any_override = true
-                    break
+        // Keep the matching references in order before start_in can change the level.
+        // Each structure needs one lookup here, even when it has no override for this category.
+        var refs = List<(String, List<i64>, bool, i32)>()
+        if let index = self.columns.rests.index.find(k) {
+            for (id, keys) in index.references {
+                let spawns = mobs.structures.find(id) else continue
+                if cat >= spawns.overrides.len() { continue }
+                let piece = match spawns.overrides[cat] {
+                    some((p, _)) => p,
+                    none => continue,
                 }
+                let by = if spawns.adapted { 12 } else { 0 }
+                refs.push((id.copy(), keys.copy(), piece, by))
             }
         }
-        if not any_override {
-            return none
-        }
-        var refs = List<(String, List<i64>)>()
-        for (id, keys) in self.columns.rests.index[k].references {
-            if mobs.structures.contains(id) {
-                if cat < mobs.structures[id].overrides.len() and mobs.structures[id].overrides[cat] != none {
-                    refs.push((id.copy(), keys.copy()))
-                }
-            }
-        }
-        for (id, keys) in refs {
-            let piece = match mobs.structures[id].overrides[cat] {
-                some((p, _)) => p,
-                none => continue,
-            }
-            let by = if mobs.structures[id].adapted { 12 } else { 0 }
+        for (id, keys, piece, by) in refs {
             var matched = false
             for key in keys {
                 if self.region == none and not self.read_cache_hit(key, READ_STARTS, true) {
                     self.read_cache_miss(key, READ_STARTS, true, true)
                 }
-                let (_, held) = self.start_in(key, id.copy())
+                let (_, held) = self.start_in(key, id)
                 if not matched {
                     if let s = held {
                         if let b = s.whole {
@@ -39940,6 +40034,25 @@ impl CollisionBlocks for Level {
         return self.flat_chunks(x0, z0, x1, z1) and self.look_about(x0, z0, x1, z1)
     }
 
+    // Only where `box_air` can tell of all of it, and `fluids_seen_in` reads no block.
+    fn flat_to_ask(self, x0: i32, z0: i32, x1: i32, z1: i32, top: i32) -> bool {
+        let (rx, rz) = (self.columns.rtick_cx, self.columns.rtick_cz)
+        if not self.columns.rtick_flat_around or (x0 >> 4) < rx - 1 or (x1 >> 4) > rx + 1 or (z0 >> 4) < rz - 1 or (z1 >> 4) > rz + 1 {
+            return false
+        }
+        if self.columns.flat_has_fluids or top >= (self.min_section + self.sections) * 16 or not self.flat_chunks(x0, z0, x1, z1) {
+            return false
+        }
+        for cz in (z0 >> 4)..=(z1 >> 4) {
+            for cx in (x0 >> 4)..=(x1 >> 4) {
+                if self.read_cache_peek_full(pack_chunk(cx, cz)) == HELD_NONE {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
     fn flat_layer_state(self, y: i32) -> u32 {
         let ly = y - self.columns.flat_min_y
         if ly >= 0 and usize.wrap(ly) < self.columns.flat_layer_states.len() {
@@ -39949,7 +40062,8 @@ impl CollisionBlocks for Level {
     }
 
     // Every read `collision_state` makes of the box asks the one chunk's cache entry, which
-    // asking again leaves as it is, then reads air.
+    // asking again leaves as it is, then reads air. In more than one chunk the order of the reads
+    // matters, unless the cache has them all: then no read changes it (CAL-3242).
     fn read_air(self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> bool {
         if not self.box_air(x0, y0, z0, x1, y1, z1) {
             return false
@@ -39962,12 +40076,7 @@ impl CollisionBlocks for Level {
             self.read_block_chunk(x0, y0, z0)
             return true
         }
-        for cz in cz0..=cz1 {
-            for cx in cx0..=cx1 {
-                self.read_block_chunk(cx * 16, y0, cz * 16)
-            }
-        }
-        return true
+        return self.asks_nothing(x0, z0, x1, z1)
     }
 
     fn read_plain(self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, plain: List<bool>) -> bool {

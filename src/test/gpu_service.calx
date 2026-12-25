@@ -1,0 +1,440 @@
+/// Checks `gpu.service` with a stand-in for the graphics card's process, which needs no card: this
+/// test's own program, started as the helper is. One that never reads what it's sent doesn't hold
+/// the service up, one that refuses turns the card off with its reason, one of another build isn't
+/// spoken to, one that sends nonsense is given up on, and one that's started again after it ended
+/// has its first chunks checked anew, however many the one before had right. One whose driver prints
+/// in the middle of its answers is understood all the same, one that's signalled while it waits to be
+/// read sends all of them whole, and one that can't send all of an answer ends. A card that's wrong in
+/// one dimension is off in every other, its process there ended and what it gave last not used. One
+/// that gives two answers for a chunk is off everywhere too, but what it gave before is right
+/// (D2619).
+module test.gpu_service
+
+import gpu.helper.{MARK, SAY_DONE, SAY_FAILED, SAY_HERE, SAY_READY, this_build}
+import gpu.plan.{Pass, Plan, Reader, put_count, put_fault, put_text, put_u32, u32_of}
+import gpu.service.{CHECKED_FIRST, Card, Standing, Ticket, Verdict, start_card}
+import gpu.system.{Answers}
+import server.i18n.{CardFault, Locale}
+import std.c.{CLibrary}
+import std.env.{args, os}
+import std.io.{flush, read_exact, write}
+import std.process.{Command, Stdio, current_exe, exit}
+import std.signal.{handle}
+import std.thread.{sleep}
+import std.time.{Instant}
+
+// How many chunks the stand-in works out before it ends.
+const LIFE: usize = 24
+// How many numbers one that floods the pipe sends, 50,000 at a time: 30 times what a pipe holds.
+const FLOOD: usize = 500000
+
+// Prints as a driver may: through Calx, through the system's C library, and past both of them.
+fn chatter() {
+    println("a driver's words")
+    flush()
+    let words = "a driver's words\0"
+    let windows = os() == "windows"
+    let name = if windows { "ucrtbase.dll" } else if os() == "macos" { "libSystem.dylib" } else { "libc.so.6" }
+    unsafe {
+        let c = CLibrary.open(name)!
+        _ = (c.symbol("puts").to_fn<extern "C" fn(*const u8) -> i32>())(words.as_ptr())
+        _ = (c.symbol("fflush").to_fn<extern "C" fn(usize) -> i32>())(0)
+        _ = (c.symbol(if windows { "_write" } else { "write" }).to_fn<extern "C" fn(i32, *const u8, u32) -> i32>())(1, words.as_ptr(), 16u32)
+        if windows {
+            let k = CLibrary.open("kernel32.dll")!
+            let out = (k.symbol("GetStdHandle").to_fn<extern "C" fn(u32) -> usize>())(0xFFFFFFF5u32)
+            var n: List<u32> = [0u32]
+            _ = (k.symbol("WriteFile").to_fn<extern "C" fn(usize, *const u8, u32, *u32, usize) -> i32>())(out, words.as_ptr(), 16u32, n.as_mut_ptr(), 0)
+        }
+    }
+}
+
+// Sends one message, with `to` as the helper does and with a driver's words before it, in it and
+// after it.
+fn say(to: Answers?, kind: u32, body: List<u8>) {
+    var out = List<u8>()
+    put_u32(mut out, MARK)
+    put_u32(mut out, kind)
+    put_count(mut out, body.len())
+    out.extend(body)
+    if let own_way = to {
+        chatter()
+        own_way.send(out[..out.len() / 2].copy())
+        chatter()
+        own_way.send(out[out.len() / 2..].copy())
+        chatter()
+        return
+    }
+    write(out)
+    flush()
+}
+
+fn text(s: str) -> List<u8> {
+    var out = List<u8>()
+    put_text(mut out, String(s))
+    return out
+}
+
+// The next `n` bytes sent, or none once there's nothing more.
+fn next(n: usize) -> List<u8>? {
+    var out = List<u8>()
+    if not read_exact(mut out, n) {
+        return none
+    }
+    return some(out)
+}
+
+// Sends more than a pipe holds, a piece at a time, to whoever isn't reading yet. A signal cuts its
+// writes short, as one a driver handles its own way does.
+fn floods() {
+    let to = Answers.take()!
+    if os() != "windows" {
+        handle()
+        unsafe {
+            let c = CLibrary.open(if os() == "macos" { "libSystem.dylib" } else { "libc.so.6" })!
+            assert((c.symbol("siginterrupt").to_fn<extern "C" fn(i32, i32) -> i32>())(15, 1) == 0, "signals won't cut a write short")
+        }
+    }
+    var at: usize = 0
+    while at < FLOOD {
+        var piece = List<u8>()
+        for i in at..at + 50000 {
+            put_u32(mut piece, u32.wrap(i))
+        }
+        to.send(piece)
+        at += 50000
+    }
+}
+
+// Answers a pipe that nobody reads any more, which has to end it. Not on Windows.
+fn unheard() {
+    unsafe {
+        let c = CLibrary.open(if os() == "macos" { "libSystem.dylib" } else { "libc.so.6" })!
+        var ends: List<i32> = [0i32, 0i32]
+        assert((c.symbol("pipe").to_fn<extern "C" fn(*i32) -> i32>())(ends.as_mut_ptr()) == 0, "no pipe")
+        assert((c.symbol("dup2").to_fn<extern "C" fn(i32, i32) -> i32>())(ends[1], 1) == 1, "the pipe isn't standard output")
+        let to = Answers.take()!
+        _ = (c.symbol("close").to_fn<extern "C" fn(i32) -> i32>())(ends[0])
+        to.send(text("an answer"))
+    }
+    exit(7)
+}
+
+/// The stand-in: `how` is the card asked for.
+pub fn stand_in(how: String) {
+    if how == "deaf" {
+        loop { unsafe { sleep(100000000) } }
+    }
+    if how == "floods" {
+        floods()
+        return
+    }
+    if how == "unheard" {
+        unheard()
+    }
+    let to = if how == "chatters" { some(Answers.take()!) } else { none }
+    var build = List<u8>()
+    put_text(mut build, if how == "older" { String("another build") } else { this_build() })
+    say(to, SAY_HERE, build)
+    let head = next(8) ?? { return }
+    _ = next(usize(u32_of(head, 4))) ?? { return }
+    if how == "refuses" {
+        var why = List<u8>()
+        put_fault(mut why, CardFault.NoDoubles("a stand-in"))
+        say(to, SAY_FAILED, why)
+        return
+    }
+    if how == "babbles" {
+        // More than any answer is, and nothing after it.
+        var out = List<u8>()
+        put_u32(mut out, MARK)
+        put_u32(mut out, SAY_READY)
+        put_u32(mut out, 0xFFFFFFFFu32)
+        write(out)
+        flush()
+        loop { unsafe { sleep(100000000) } }
+    }
+    say(to, SAY_READY, text("a stand-in"))
+    var done: usize = 0
+    while done < LIFE or how == "stays" {
+        let asked = next(16) ?? { return }
+        let n = usize(u32_of(asked, 8))
+        let spots = next(n * 8) ?? { return }
+        if how == "wavers" and done > 0 {
+            var why = List<u8>()
+            put_fault(mut why, CardFault.TwoAnswers)
+            say(to, SAY_FAILED, why)
+            return
+        }
+        var body = List<u8>()
+        put_u32(mut body, u32_of(asked, 4))
+        put_u32(mut body, 100u32)
+        for i in 0..n {
+            put_u32(mut body, f32.nearest(i32.wrap(u32_of(spots, i * 8))).to_bits())
+            put_u32(mut body, f32.nearest(i32.wrap(u32_of(spots, i * 8 + 4))).to_bits())
+        }
+        say(to, SAY_DONE, body)
+        done += n
+    }
+}
+
+fn plan() -> Plan {
+    // More than a pipe holds, so one that doesn't read it leaves whoever writes it waiting.
+    return Plan { source: String("// nothing\n").repeat(400000), each: [8], passes: [Pass { kernel: String("none"), items: 1, args: [1] }], outputs: [1] }
+}
+
+fn until<F: Fn() -> bool>(what: str, ready: F) {
+    let from = unsafe { Instant.now() }
+    while not ready() {
+        assert(unsafe { Instant.now() }.nanos_since(from) < 30000000000, "it took too long: {what}")
+        unsafe { sleep(2000000) }
+    }
+}
+
+fn start(how: str) -> Card {
+    return start_in(how, Shared(Verdict.new()))
+}
+
+fn start_in(how: str, verdict: own Shared<Verdict>) -> Card {
+    return start_card(plan(), current_exe(), String(how), Shared(Standing.new(verdict)))
+}
+
+// The next thing the card has to say, in English.
+fn line(card: mut Card, what: str) -> String {
+    let said = card.says() ?? panic("nothing said of {what}")
+    return said.words(Locale.En)
+}
+
+fn ask(card: mut Card, from: i32, n: i32) -> List<Shared<Ticket>> {
+    var out = List<Shared<Ticket>>()
+    for i in 0..n {
+        let t = Shared(Ticket.new(from + i, -7, 2))
+        card.ask(t.copy())
+        out.push(t)
+    }
+    return out
+}
+
+fn deaf() {
+    var card = start("deaf")
+    let standing = card.standing.copy()
+    _ = ask(mut card, 0, 3)
+    unsafe { sleep(300000000) }
+    assert(standing.value.held() == 3, "{standing.value.held()} held by a helper that isn't up")
+    // The service has to notice this at once, which it can't while it waits to be read.
+    standing.value.turn_off()
+    until("a deaf helper given up", || standing.value.held() == 0)
+}
+
+fn refuses() {
+    var card = start("refuses")
+    let standing = card.standing.copy()
+    let asked = ask(mut card, 0, 1)
+    until("a refusal", || standing.value.off())
+    until("its line", || standing.value.held() == 0)
+    let said = line(mut card, "a refusal")
+    assert(said.contains("a stand-in has no double precision"), said)
+    assert(not asked[0].value.take(), "a value from a card that refused")
+    assert(not standing.value.found_wrong() and standing.value.wrong_at() == none, "a refusal is no wrong answer")
+}
+
+fn of_another_build() {
+    var card = start("older")
+    let standing = card.standing.copy()
+    _ = ask(mut card, 0, 1)
+    until("another build given up", || standing.value.off() and standing.value.held() == 0)
+    let said = line(mut card, "another build")
+    assert(said.contains("has been replaced"), said)
+}
+
+fn babbles() {
+    var card = start("babbles")
+    let standing = card.standing.copy()
+    _ = ask(mut card, 0, 1)
+    until("nonsense given up", || standing.value.held() == 0)
+    let said = line(mut card, "nonsense")
+    assert(said.contains("isn't an answer"), said)
+    assert(not standing.value.running() and not standing.value.off(), "one bad answer is for good")
+}
+
+fn chatters() {
+    var card = start("chatters")
+    let standing = card.standing.copy()
+    let asked = ask(mut card, 40, 12)
+    until("the chunks of a card whose driver prints", || asked.all(|t| t.value.ready()) or standing.value.held() == 0)
+    let said = line(mut card, "a card whose driver prints")
+    assert(said.contains("a stand-in"), said)
+    for t in asked {
+        assert(t.value.take(), "a chunk isn't there")
+        assert(t.value.values[0] == f32.nearest(t.value.x) and t.value.values[1] == -7.0, "a driver's words are a chunk's values")
+        assert(t.value.given_by().0 == 1, "it had to be started again")
+    }
+    card.close()
+}
+
+fn floods_whole() {
+    var child = Command.new(current_exe()).args([String("--internal-gpu"), String("floods")]).stdout(Stdio.Pipe).stderr(Stdio.Inherit).spawn()!
+    let from = unsafe { Instant.now() }
+    // It handles signals before it writes, so none comes too early once there's something of it.
+    var got = List<u8>()
+    while got.is_empty() {
+        assert(unsafe { Instant.now() }.nanos_since(from) < 30000000000, "nothing came")
+        got.extend(child.read(1000))
+    }
+    // It's stuck by then, with the pipe full, and each of these comes while it is.
+    unsafe { sleep(1000000000) }
+    if os() != "windows" {
+        for _ in 0..10 {
+            child.signal(15)!
+            unsafe { sleep(20000000) }
+        }
+    }
+    while got.len() < FLOOD * 4 {
+        assert(unsafe { Instant.now() }.nanos_since(from) < 30000000000, "{got.len()} bytes came of {FLOOD * 4}")
+        got.extend(child.read(1000))
+    }
+    for i in 0..FLOOD {
+        assert(u32_of(got, i * 4) == u32.wrap(i), "number {i} is {u32_of(got, i * 4)}")
+    }
+    let done = child.wait()
+    assert(done.status.success() and done.stdout.is_empty(), "{done.stdout.len()} bytes more, and {done.status}")
+}
+
+fn unheard_ends() {
+    if os() == "windows" {
+        return
+    }
+    let done = Command.new(current_exe()).args([String("--internal-gpu"), String("unheard")]).timeout(30000).output()!
+    assert(done.status.code == some(1), "one that couldn't send its answer went on: {done.status}")
+}
+
+fn wrong_in_one() {
+    let verdict = Shared(Verdict.new())
+    var here = start_in("stays", verdict.copy())
+    var there = start_in("stays", verdict.copy())
+    let one = here.standing.copy()
+    let other = there.standing.copy()
+    let asked = ask(mut here, 7, 1)
+    let left = ask(mut there, 9, 1)
+    until("a chunk in each", || asked[0].value.ready() and left[0].value.ready())
+    assert(other.value.running() and not other.value.off(), "the other dimension's card is off before it's wrong")
+    one.value.count_checked(asked[0].value, false)
+    assert(one.value.off() and other.value.off(), "a card that's wrong is still used somewhere")
+    assert(one.value.wrong_at() == some((7, -7)) and other.value.wrong_at() == none, "the wrong chunk isn't told of where it is")
+    // Nothing's asked of either: each ends its process of itself.
+    until("both processes ended", || not one.value.running() and not other.value.running())
+    let late = ask(mut there, 20, 1)
+    until("what's asked after let go", || other.value.held() == 0)
+    assert(not late[0].value.ready(), "a wrong card's still answering")
+}
+
+fn two_answers_in_one() {
+    let verdict = Shared(Verdict.new())
+    var here = start_in("wavers", verdict.copy())
+    let there = start_in("stays", verdict.copy())
+    let one = here.standing.copy()
+    let other = there.standing.copy()
+    let first = ask(mut here, 7, 1)
+    until("a chunk with one answer", || first[0].value.ready())
+    _ = line(mut here, "the card in use")
+    let second = ask(mut here, 8, 1)
+    until("the card given up", || other.value.off() and one.value.held() == 0)
+    let said = here.says() ?? panic("nothing said of two answers")
+    assert(said.warns() and said.words(Locale.En).contains("two different answers"), said.words(Locale.En))
+    assert(not second[0].value.ready(), "a chunk with two answers has one")
+    // What it gave before had one, so nobody's told to make those chunks again.
+    assert(one.value.off() and not one.value.found_wrong() and one.value.wrong_at() == none and not other.value.found_wrong(), "two answers count as a wrong chunk")
+}
+
+fn faults_come_across() {
+    for f in [CardFault.NoDriver, CardFault.NoCard, CardFault.NoneCalled("a", "b, c"), CardFault.Inexact("a"), CardFault.NoDoubles("a"), CardFault.TwoAnswers, CardFault.Other("a")] {
+        var out = List<u8>()
+        put_fault(mut out, f)
+        for loc in Locale.all() {
+            var r = Reader.new(out.copy())
+            let back = r.fault() ?? panic("{f.words(loc)} doesn't come back")
+            assert(back.words(loc) == f.words(loc), "{back.words(loc)}, not {f.words(loc)}")
+        }
+        for n in 0..out.len() {
+            var r = Reader.new(out[..n].copy())
+            assert(r.fault() == none, "a fault cut short is one")
+        }
+    }
+}
+
+fn started_again() {
+    var card = start("works")
+    let standing = card.standing.copy()
+    let first = ask(mut card, 100, i32.wrap(LIFE))
+    until("the first chunks", || first.all(|t| t.value.ready()))
+    var late: Shared<Ticket>? = none
+    var early: usize = 0
+    for t in first {
+        assert(t.value.take(), "a ready chunk isn't there")
+        assert(t.value.values[0] == f32.nearest(t.value.x) and t.value.values[1] == -7.0, "another chunk's values")
+        let (helper, before) = t.value.given_by()
+        assert(helper == 1, "helper {helper}")
+        if u64(before) >= CHECKED_FIRST { late = some(t.copy()) } else { early += 1 }
+        assert(standing.value.unproven(t.value), "a chunk goes unchecked before any was right")
+    }
+    assert(u64(early) == CHECKED_FIRST, "{early} of the first chunks are checked")
+    let after = late ?? panic("no chunk after the first ones")
+    for i in 0..usize.wrap(CHECKED_FIRST) {
+        assert(standing.value.unproven(after.value), "enough after {i}")
+        standing.value.count_checked(first[i].value, true)
+    }
+    assert(not standing.value.unproven(after.value), "every chunk's checked for good")
+    // It's ended by now. The next that's asked for once it's been left alone a while starts another.
+    var again = List<Shared<Ticket>>()
+    let from = unsafe { Instant.now() }
+    loop {
+        // A second between them, as each that's asked for till it's there is one of its few.
+        again = ask(mut card, 500, 1)
+        unsafe { sleep(1000000000) }
+        if again[0].value.ready() { break }
+        assert(unsafe { Instant.now() }.nanos_since(from) < 60000000000, "it never started again")
+    }
+    let (helper, before) = again[0].value.given_by()
+    assert(helper == 2, "helper {helper} after the first ended")
+    assert(u64(before) < CHECKED_FIRST and standing.value.unproven(again[0].value), "the second helper's first chunks go unchecked")
+    assert(standing.value.unproven(after.value), "what a helper that ended gave is trusted")
+    let more = ask(mut card, 501, i32.wrap(CHECKED_FIRST))
+    until("the second helper's first chunks", || more.all(|t| t.value.ready()))
+    for t in more {
+        standing.value.count_checked(t.value, true)
+    }
+    // The last asked for is done first, so which of them has 16 before it isn't told by its place.
+    assert(more.any(|t| not standing.value.unproven(t.value)), "the second helper's chunks are checked for good")
+    assert(standing.value.unproven(after.value), "what a helper that ended gave is trusted once the next one's right")
+    // A chunk made with a value is told from one that wasn't, and one that's wrong turns the card
+    // off for good.
+    assert(not again[0].value.used(), "a chunk's made before it is")
+    again[0].value.use_up()
+    assert(again[0].value.used() and not again[0].value.take(), "a value's used twice")
+    standing.value.count_checked(again[0].value, true)
+    assert(not standing.value.off(), "a chunk that's right turns the card off")
+    standing.value.count_checked(again[0].value, false)
+    assert(standing.value.off() and standing.value.wrong() == 1, "a wrong chunk is let by")
+    card.close()
+    until("the end", || standing.value.held() == 0)
+}
+
+pub fn main() {
+    let a = args()
+    if a.len() > 1 and a[0] == "--internal-gpu" {
+        stand_in(a[1].copy())
+    } else {
+        faults_come_across()
+        deaf()
+        refuses()
+        of_another_build()
+        babbles()
+        chatters()
+        floods_whole()
+        unheard_ends()
+        wrong_in_one()
+        two_answers_in_one()
+        started_again()
+        println("ok")
+    }
+}

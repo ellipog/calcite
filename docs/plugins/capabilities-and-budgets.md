@@ -28,7 +28,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-In strict mode, a plugin whose ID is in `trusted-plugins` is granted every capability it asks for except `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player`, and `protect_mining`, which still require explicit grants. Capability grants are not a sandbox for native code. The [reference](api/README.md#capabilities) lists which capabilities are granted on request.
+In strict mode, a plugin whose ID is in `trusted-plugins` is granted every capability it asks for except `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player`, and `protect_mining`, which still require explicit grants. Capability grants are not a sandbox for native code. The [reference](api/README.md#capabilities) lists which capabilities are granted on request. With `require-trusted-plugins=true`, a permissions provider's yes to one of Minecraft's commands only counts if the plugin also has `session_op`, and its no always does.
 
 A plugin that asks for a capability it isn't granted still loads. The console names what it wasn't granted, `has_capability` returns false for it, and each function that needs it returns `missing_capability`. A [reload](reloading.md) whose new version would be granted other capabilities is refused, so the change needs a restart.
 
@@ -40,6 +40,7 @@ A plugin that asks for a capability it isn't granted still loads. The console na
 | The same calls of a plugin with [`hold_tick`](#plugins-that-may-be-slow), and those for what a client sent | 5 s, or a fifth of `crash-hang-seconds` or `max-tick-time` where that's less |
 | A call for what a client sent, such as a `"player_move"` handler, or a management client's call of a plugin's [RPC method](services.md#management-rpc-methods) | The tick budget for each call, with each client's calls held to a share of one more tick budget ([floods](events.md#floods)) |
 | A world generation stage | The worldgen budget, 500 ms by default, for each chunk stage |
+| A storage plugin's call for the world it keeps | The worldgen budget for each call, and at least 10 s in real time ([what a budget measures](#what-a-budget-measures)) |
 | A raw network hook's call for a packet the server sends | The tick budget, shared by the plugin's calls for packets the server sends in the tick, apart from its other calls ([raw packets](raw-packets.md#budget)) |
 | Another plugin's call of one of its [services](services.md#time), or its handler of [another plugin's event](events.md#a-plugins-own-events) | The tick budget for each call, apart from its own calls in the tick, and no more than its caller has left less 1 ms |
 | A `"mob_ai"` [layer](providers.md#wraps) that the layer before it hands a call on to | What the plugin's tick budget has left, as for its other calls in the tick, and no more than its caller has left less 1 ms. Its time isn't charged to its caller. |
@@ -71,7 +72,9 @@ With `require-trusted-plugins=true`, `hold_tick` needs your grant or a trusted p
 
 ### What a budget measures
 
-A budget counts the CPU time the plugin's thread spends on the call, the host functions it calls included. Time the thread spends waiting to run, as when the machine is overloaded or swapping, doesn't count. A call that takes more than four times its budget in real time, and at least 50 ms, is over budget whatever its CPU time, so one that sleeps or waits on a lock or I/O still can't hold the tick up. On Linux, that real time leaves out how long the machine held the thread back, as when every processor is busy or a container's CPU limit is used up. Windows and macOS don't say how long that was, so there it counts. A translator frame has at least 1 second of real time, since each one over budget disconnects a player. Time spent in the [data folder](data-and-config.md#the-data-folder)'s calls counts toward neither.
+A budget counts the CPU time the plugin's thread spends on the call, the host functions it calls included. Time the thread spends waiting to run, as when the machine is overloaded or swapping, doesn't count. A call that takes more than four times its budget in real time, and at least 50 ms, is over budget whatever its CPU time, so one that sleeps or waits on a lock or I/O still can't hold the tick up. On Linux and Windows, that real time leaves out how long the machine held the thread back, as when every processor is busy or a container's CPU limit is used up. On Windows it counts if the thread also slept or waited on something at about that time, and on macOS it always counts, as they don't say how long it was. A translator frame has at least 1 second of real time, since each one over budget disconnects a player. Time spent in the [data folder](data-and-config.md#the-data-folder)'s calls counts toward neither.
+
+A storage plugin's call for the world it keeps has at least 10 seconds of real time, since it waits for the disk. For `plugin-fault-window-seconds` after a fault of the plugin that's four times the budget again, so one that hangs each time doesn't hold up `save-all flush` for long.
 
 ### How a call is stopped
 

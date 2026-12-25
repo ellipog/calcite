@@ -1,6 +1,6 @@
 ---
 title: Inventories and items
-description: The calcite_v1 functions in the inventory group.
+description: Read and change inventories, make items, and open menus with no block behind them.
 ---
 
 # Inventories and items
@@ -258,13 +258,33 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 
 Returns 0 on success.
 
+## inventory_set_virtual_interactive
+
+Lets players move items in a tracked virtual menu, during the call that opens it. `put` and `take` each have a bit for every slot, the lowest for slot 0: a slot can take items in, give them out, do both, or stay locked as a button, by whatever click a chest takes. With no bit set, it's a menu of buttons, as without this call. `inventory_click` still comes before a click and can cancel it. `virtual_menu` then sends `click` once the items have moved, also for a click that moved nothing, and `closed` with what the slots held. Those items are the plugin's, so it saves them at each click: closing the menu gives back only what the cursor carries. `conflict` for a menu that isn't tracked, `unsupported` for an anvil, `bad_argument` for a bit past the last slot, and `denied` for another plugin's menu or one that's already open.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 425 | 1.25 | region, server, live | `virtual` | `virtual` | version-resilient |
+
+```c
+int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | The inventory returned by `inventory_open_virtual`. |
+| `put` | `u64` | The slots players may put items into. |
+| `take` | `u64` | The slots players may take items out of. |
+
+Returns 0 on success.
+
 ## crafting_transfer
 
 Queues an atomic transfer of the current client's items into its open vanilla crafting table. Call from a play custom payload handler. Only the nine input slots and 36 main inventory slots participate. Only successful complete placements change the inventories. The server recomputes the result and sends the menu changes. When a reply channel is supplied, the server appends a byte to the reply prefix, 1 if committed or 0 if refused. An empty channel requests no reply.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 423 | 1.23 | net | `world_write` | `modded_clients` | version-resilient |
+| 428 | 1.27 | net | `world_write` | `modded_clients` | version-resilient |
 
 ```c
 int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);

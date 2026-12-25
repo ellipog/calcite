@@ -1,6 +1,6 @@
 ---
 title: Custom registries
-description: The calcite_v1 functions in the registry group.
+description: Add blocks, items, recipes and other entries of a plugin's own before the world loads.
 ---
 
 # Custom registries
@@ -50,7 +50,7 @@ Result: `u32`. The block's first state ID. The rest follow in mixed-radix order.
 
 ## recipe_register
 
-Register a recipe during load. Use the `minecraft:` prefix with `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` or `smithing_trim`. Data packs take precedence. Changes require a server restart. Limits are 256 recipes per plugin and 1024 total. For shaped, shapeless and transmutation recipes, set `player_only` to true to skip automatic crafting and dye mixing. Check player permissions in `craft_item`. The default is false. For a trim, supply a named `pattern` instead of `result`. The server skips recipes with missing patterns. Register the custom recipe and its calcite:jei example through recipe_register after registering the crafting serializer. Raw custom serializer recipes from datapacks retain only their type, so declare their examples through this API.
+Register a recipe during load. Use the `minecraft:` prefix with `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` or `smithing_trim`. Data packs take precedence. Changes require a server restart. Limits are 256 recipes per plugin and 1024 total. For shaped, shapeless and transmutation recipes, set `player_only` to true to skip automatic crafting and dye mixing. Check player permissions in `craft_item`. The default is false. For a trim, supply a named `pattern` instead of `result`. The server skips recipes with missing patterns.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -73,7 +73,7 @@ Encodes recipes from the active table for modded clients. It includes recipes fr
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 422 | 1.23 | global, region, net, live | `modded_clients` | `modded_clients` | version-resilient |
+| 427 | 1.27 | global, region, net, live | `modded_clients` | `modded_clients` | version-resilient |
 
 ```c
 int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint8_t* out_ptr, size_t out_cap);
@@ -91,7 +91,7 @@ Encodes the active recipes as vanilla recipe holders, including the recipe types
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 424 | 1.23 | global, region, net, live | `modded_clients` | `modded_clients` | version-resilient |
+| 429 | 1.27 | global, region, net, live | `modded_clients` | `modded_clients` | version-resilient |
 
 ```c
 int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

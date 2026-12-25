@@ -81,6 +81,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | --- | --- | --- |
 | `player_send(player, text, overlay)` | 发送一条系统消息，`overlay` 为 true 时改为在快捷栏上方显示一行。`text` 是 NBT 文本组件，可由 `Text.component` 生成。`tell` 对其进行了封装。 | `text` 不是 NBT 时返回 `bad_layout`，不是文本组件或超过 1 MiB 时返回 `bad_argument`。玩家正在离开时返回 `stale_handle`。 |
 | `player_teleport(player, to)` | 将玩家移动到某个 `Location`。在本区域内会立即完成。否则在目标处的区块加载后，将玩家移交给目标所在的区域。需要 `world_write`。 | 坐标、yaw 或 pitch 不是有限值，或 X、Z 不在 -30,000,000（含）到 30,000,000（不含）之间，或 Y 不在 -20,000,000（含）到 20,000,000（不含）之间时，返回 `bad_argument`。`to.world` 不是世界时返回 `bad_handle`。世界未加载，或玩家已死亡、正在重生或正在离开时返回 `stale_handle`。在 `"player_teleport"` 处理函数中返回 `denied`，此时应改为修改事件自己的 `to`。 |
+| `player_move_by(player, by)` | 将玩家在其所在世界中移动一段距离，与 `/tp @s ~100 ~ ~` 相同。客户端会把这段距离加到自己当时的位置上，因此玩家可以继续行走和转动视角，而 `player_teleport` 会打断这些动作。适合在两个看起来一样的地点之间使用。需要 `world_write`。 | 与 `player_teleport` 的错误相同；距离的任一分量不是有限值，或目的地超出上述范围时，返回 `bad_argument`。 |
 | `player_teleport_cost(player, to, levels)` | 将消耗 `levels` 级经验的传送请求加入队列。需要 `world_write`。费用为零时与 `player_teleport` 相同。付费传送会再次检查等级并且只在到达时扣费。允许在指定世界内更改坐标。传送取消、目标世界改变、目标区块未加载或移动时等级不足均不扣费。 | 除 `player_teleport` 的错误外，费用为负时返回 `bad_argument`，请求时等级不足返回 `denied`，无法获取经验快照时返回 `wrong_phase`。 |
 | `player_teleport_cost_points(player, to, points)` | 将花费 `points` 点经验值的传送请求加入队列，点数在任何等级价值都相同。计算的是达到玩家当前等级所需的点数加上经验条中的点数，而不是 `total`。其他方面与 `player_teleport_cost` 相同：只在到达时扣费，需要 `world_write`。 | `player_teleport_cost` 的错误，请求时点数不足返回 `denied`。 |
 | `player_set_game_mode(player, mode)` | 更改游戏模式，与 `/gamemode` 相同。需要 `player_admin`。 | 模式未知时返回 `bad_argument`。 |

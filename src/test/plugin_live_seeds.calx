@@ -1,0 +1,167 @@
+/// Two worlds that a plugin makes with seeds of their own, on a server with another (CAL-3259), on
+/// Wasmtime. The animals each chunk comes with go by its own world's seed, and `seed` tells the seed
+/// of the world it's run in.
+module test.plugin_live_seeds
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import random.legacy.{LegacyRandom}
+import random.worldgen.{WorldgenRandom}
+import server.i18n.{Locale}
+import std.env.{variable}
+import std.path.{join}
+import test.support.hostile.{Rig, answer, load_vanilla_data, stopped}
+import test.support.live_probe.{plugin_server, probe}
+import test.support.plugin_compiler.{has_wasm_ld}
+import test.support.plugin_fixture.{live_fixture, run_child}
+
+const ID: str = "probe"
+
+const CODE: str = #"
+struct Probe {}
+
+fn register(_ctx: GlobalCtx) ! AbiError {}
+
+impl Probe {
+    fn other(self, _ctx: LiveCtx, _what: u32, _input: List<u8>) -> bool ! AbiError {
+        _ = self
+        return false
+    }
+
+    fn step(self, _ctx: LiveCtx, _n: i32, _world: World, _player: Player) ! AbiError {
+        _ = self
+    }
+}
+"#
+
+const SEEDS: str = #"
+import calcite.{AbiError, BlockBox, REGISTRY_ENTITY_TYPE, ServerCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text, to_bytes}
+import std.nbt.{parse_snbt}
+
+@plugin(id: "seeds", api: "1.20")
+pub struct Seeds {
+    make: Make
+    animals: Animals
+}
+
+/// Makes the world `w` and the seed, with that seed.
+@command("make")
+pub fn make(ctx: ServerCtx, seed: i32) -> Text ! Text {
+    let settings = "\{dimension_type:'minecraft:overworld',generator:'minecraft:overworld',seed:{seed}L\}"
+    _ = try ctx.world_create("seeds:w{seed}", to_bytes(parse_snbt(settings)!))
+    return Text.plain("made")
+}
+
+/// Which chunks of that world have animals, of the 256 from 0 0.
+@command("animals")
+pub fn animals(ctx: ServerCtx, seed: i32) -> Text ! Text {
+    let w = try ctx.world_by_name("seeds:w{seed}")
+    var kinds = List<u64>()
+    for name in ["minecraft:cow", "minecraft:pig", "minecraft:sheep", "minecraft:chicken"] {
+        kinds.push((try ctx.id_resolve(REGISTRY_ENTITY_TYPE, String(name))).raw)
+    }
+    var said = String()
+    for e in try ctx.entities_in_box(w, BlockBox { min_x: 0, min_y: 50, min_z: 0, max_x: 255, max_y: 319, max_z: 255 }) {
+        if kinds.contains(e.kind) { said.push_str("{i32.saturate(e.x.floor()) >> 4} {i32.saturate(e.z.floor()) >> 4},") }
+    }
+    return Text.plain(said)
+}
+"#
+
+// The server with both plugins, on a flat world.
+fn both(dir: String) -> Rig {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String(ID)], live_terrain: false }
+    settings.wasm = some(WasmConfig { allow_download: true })
+    settings.configure_dynamic_worlds()
+    let vanilla = load_vanilla_data()
+    var host = PluginHost.boot(settings, [], some(vanilla.registries.copy()))
+    for n in host.take_notices() {
+        if let Notice.Refused(who, problem) = n { panic("{who}: {why(problem, Locale.En)}") }
+    }
+    assert(host.load_order.len() == 2, "{host.load_order}")
+    var rig = plugin_server(host, dir, true, worldgen: true, saving: true)
+    rig.server.server_started()
+    return rig
+}
+
+// Makes the world of `seed`, has 256 of its chunks generated, and gives those with animals.
+fn animals_of(rig: mut Rig, seed: i32) -> List<(i32, i32)> {
+    let made = answer(mut rig, "seeds:make {seed}")
+    assert(made == "made", made)
+    let place = "execute in seeds:w{seed}"
+    var added = String()
+    for _ in 0..2000 {
+        rig.tick()
+        rig.wait_step()
+        added = answer(mut rig, "{place} run forceload add 0 0 255 255")
+        if added.starts_with("Marked") { break }
+    }
+    assert(added.starts_with("Marked"), "the world of seed {seed} didn't open: {added}")
+    for x in 0..16 {
+        for z in 0..16 {
+            var there = false
+            for _ in 0..20000 {
+                there = answer(mut rig, "{place} if loaded {x * 16} 64 {z * 16}").contains("passed")
+                if there { break }
+                rig.tick()
+                rig.wait_step()
+            }
+            assert(there, "chunk {x} {z} of seed {seed} didn't load")
+        }
+    }
+    rig.tick_n(5)
+    var out = List<(i32, i32)>()
+    for part in answer(mut rig, "seeds:animals {seed}").split(",") {
+        if part.is_empty() { continue }
+        let at = part.split(" ")
+        let chunk = (i32.parse(at[0]) ?? panic(part.copy()), i32.parse(at[1]) ?? panic(part.copy()))
+        if not out.contains(chunk) { out.push(chunk) }
+    }
+    return out
+}
+
+// Whether a chunk can come with animals in a world of `seed`: the first number its random draws is
+// under a tenth, the most that any of the Overworld's biomes has for it.
+fn can_have(seed: i64, chunk: (i32, i32)) -> bool {
+    let (x, z) = chunk
+    var r = WorldgenRandom.new(LegacyRandom.new(0))
+    _ = r.set_decoration_seed(seed, x * 16, z * 16)
+    return r.next_float() < 0.1f32
+}
+
+fn scene(dir: String) {
+    var rig = both(dir)
+    // What's there stays in the chunk it came with.
+    rig.console(String("tick freeze"))
+    // These chunks are mostly forest with seed 5 and plains with seed 12, which both have animals. With
+    // seed 6 it's all ocean.
+    for seed in [5, 12] {
+        let chunks = animals_of(mut rig, seed)
+        assert(chunks.len() >= 4, "seed {seed} has animals in {chunks} only")
+        for c in chunks {
+            assert(can_have(i64(seed), c), "chunk {c} of seed {seed} has animals that another seed gave it, of {chunks}")
+        }
+    }
+    for seed in [5, 12] {
+        let told = answer(mut rig, "execute in seeds:w{seed} run seed")
+        assert(told == "Seed: [{seed}]", "the seed of its own: {told}")
+    }
+    let servers = answer(mut rig, String("seed"))
+    assert(servers == "Seed: [20261207]", "the server's own: {servers}")
+    stopped(mut rig)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_LIVE_SEEDS_RUN") {
+        scene(dir)
+        return
+    }
+    if variable("CALCITE_LIVE_INSTANCE_FIXTURES") == none and not has_wasm_ld() { return }
+    let caps = "\"live\", \"registries\", \"modded_clients\""
+    let built = live_fixture("seeds", ID, probe("AbiError", CODE), caps, [("seeds", String(SEEDS), "\"commands\", \"events\", \"world_write\", \"whole_world\", \"hold_tick\", \"dynamic_worlds\"")]) else return
+    run_child("plugin_live_seeds", "CALCITE_LIVE_SEEDS_RUN", built)
+    println("ok")
+}

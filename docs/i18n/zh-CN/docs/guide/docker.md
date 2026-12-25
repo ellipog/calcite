@@ -208,7 +208,13 @@ Calcite 按它可用的处理器数量设定线程池大小：默认是宿主机
 按 4 个处理器分配线程：每个维度 3 个世界生成线程，最多 3 个区块读取线程和 3 个保存线程；最多 3 个数据包编码线程；4 个并行线程
 ```
 
+在 CPU 限制下，当容器接近该限制时，生成工作线程会等待，这样玩家前往新地形时能给刻留出更多 CPU。如果服务端跟得上，新地形的生成速度与之前相同。如果跟不上，新地形会生成得更慢：在 4 个 CPU 上有 20 名玩家、其中 12 名在飞行时，生成的新地形少了约四分之一，服务端每秒运行约 17 刻，而不是 13 刻。没有限制时工作线程从不等待。与线程池不同，这会跟随你在服务端运行时更改的限制。
+
+若要优先生成新地形，请在 `calcite.properties` 中设置 `leave-cpu-for-ticks=false`，或使用 `CALCITE_PROPERTY_LEAVE_CPU_FOR_TICKS=false`。
+
 `chunk-workers` 仍然设定生成工作线程数，区块读取和保存线程随之变化，最多 10 个。较早的构建按宿主机的处理器数量设定线程池，也不会输出这一行。在这些构建上，请把 `chunk-workers` 设为比 CPU 限制少一：4 个 CPU 时用 `CALCITE_PROPERTY_CHUNK_WORKERS=3`，面板上则在 `calcite.properties` 中写 `chunk-workers=3`。
+
+有三个或更多处理器时，如果玩家相距较远，服务端还会用多个线程处理自然生成、随机刻以及雨雪，并在日志中输出 `parallel-regions（多线程区域）：已开启`。如需自行决定，请将 `parallel-regions` 或 `CALCITE_PROPERTY_PARALLEL_REGIONS` 设为 `true` 或 `false`。
 
 ### 自建镜像 {#your-own-image}
 

@@ -1,6 +1,6 @@
 ---
 title: Inventarier och föremål
-description: Funktionerna i calcite_v1 i gruppen inventory.
+description: Läs och ändra inventarier, skapa föremål och öppna menyer utan något block bakom.
 ---
 
 # Inventarier och föremål
@@ -258,13 +258,33 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 
 Returnerar 0 vid framgång.
 
+## inventory_set_virtual_interactive
+
+Låter spelare flytta föremål i en virtuell meny som följs, under anropet som öppnar den. `put` och `take` har en bit för varje plats, den lägsta för plats 0: en plats kan ta emot föremål, lämna ut dem, göra båda delarna eller förbli låst som en knapp, vid varje klick som en kista godtar. Utan någon bit är det en meny med knappar, som utan det här anropet. `inventory_click` kommer fortfarande före ett klick och kan avbryta det. Därefter skickar `virtual_menu` `click` när föremålen har flyttats, även för ett klick som inte flyttade något, och `closed` med det som låg i platserna. De föremålen är pluginens, så den bör spara dem vid varje klick: när menyn stängs ges bara det markören håller tillbaka. `conflict` för en meny som inte följs, `unsupported` för ett städ, `bad_argument` för en bit efter den sista platsen, och `denied` för en annan plugins meny eller en som redan är öppen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 425 | 1.25 | region, server, live | `virtual` | `virtual` | versionstålig |
+
+```c
+int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | Inventariet som `inventory_open_virtual` returnerade. |
+| `put` | `u64` | Platserna som spelare får lägga föremål i. |
+| `take` | `u64` | Platserna som spelare får ta föremål ur. |
+
+Returnerar 0 vid framgång.
+
 ## crafting_transfer
 
 Köar en atomär flytt till spelarens öppna arbetsbänk från en anpassad spelnyttolast. Endast de nio indatarutorna och de 36 huvudplatserna i spelarens förråd används. En fullständig placering uppdaterar förråden och beräknar om resultatet. Om en svarskanal som ägs av pluginen anges, avslutas svaret med 1 vid framgång eller 0 vid avslag.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 423 | 1.23 | net | `world_write` | `modded_clients` | versionstålig |
+| 428 | 1.27 | net | `world_write` | `modded_clients` | versionstålig |
 
 ```c
 int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);

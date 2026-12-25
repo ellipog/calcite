@@ -1,6 +1,6 @@
 ---
 title: 物品栏和物品
-description: calcite_v1 物品栏组中的函数。
+description: 读取和更改物品栏，创建物品，并打开没有对应方块的菜单。
 ---
 
 # 物品栏和物品
@@ -258,13 +258,33 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 
 成功时返回 0。
 
+## inventory_set_virtual_interactive
+
+在打开菜单的调用中，允许玩家在已跟踪的虚拟菜单里移动物品。`put` 和 `take` 中每个槽位各占一位，最低位对应槽位 0：一个槽位可以放入物品、取出物品、两者皆可，或保持锁定、当作按钮，对箱子接受的任何点击方式都有效。没有设置任何位时，它是按钮菜单，与不调用此函数相同。`inventory_click` 仍在点击之前触发，并可取消点击。物品移动后，`virtual_menu` 发送 `click`，没有移动任何物品的点击也会发送；关闭时发送 `closed`，并带有槽位中的物品。这些物品属于插件，因此插件应在每次点击时保存它们：关闭菜单只会归还光标上的物品。菜单未被跟踪时返回 `conflict`，铁砧返回 `unsupported`，有超出最后一个槽位的位时返回 `bad_argument`，菜单属于其他插件或已经打开时返回 `denied`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 425 | 1.25 | region, server, live | `virtual` | `virtual` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | `inventory_open_virtual` 返回的物品栏。 |
+| `put` | `u64` | 玩家可以放入物品的槽位。 |
+| `take` | `u64` | 玩家可以取出物品的槽位。 |
+
+成功时返回 0。
+
 ## crafting_transfer
 
 在游戏阶段的自定义负载处理器中调用，将物品原子地移入玩家当前打开的原版工作台。只使用九个输入槽和主物品栏的 36 个槽。仅在完整摆放成功后更新物品栏并重新计算合成结果。若指定本插件的应答通道，则在应答末尾附加一个字节，成功为 1，拒绝为 0。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 423 | 1.23 | net | `world_write` | `modded_clients` | 不绑定协议版本 |
+| 428 | 1.27 | net | `world_write` | `modded_clients` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);

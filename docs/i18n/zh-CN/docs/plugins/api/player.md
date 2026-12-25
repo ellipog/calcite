@@ -1,6 +1,6 @@
 ---
 title: 玩家
-description: calcite_v1 玩家组中的函数。
+description: 查找玩家，读取名称和位置，并向玩家发送消息、传送、治疗玩家或更改其状态。
 ---
 
 # 玩家
@@ -1213,5 +1213,24 @@ int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* so
 | `at` | [`layout:Vec3`](types.md#vec3) | 在玩家所在世界中的位置。 |
 | `volume` | `f32` | 音量，1 为正常。 |
 | `pitch` | `f32` | 音高，1 为正常。 |
+
+成功时返回 0。
+
+## player_move_by
+
+让玩家在其所在的世界中移动一段距离，与 `/tp @s ~100 ~ ~` 相同。客户端会把这段距离加到它当时所在的位置上，并照常继续行走和转动视角，而 `player_teleport` 会使其中断。其他方面与 `player_teleport` 相同。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 424 | 1.24 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* by_ptr, size_t by_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `by` | [`layout:Vec3`](types.md#vec3) | 沿每个轴移动的距离。 |
 
 成功时返回 0。

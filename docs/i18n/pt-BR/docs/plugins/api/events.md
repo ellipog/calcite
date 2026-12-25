@@ -1,6 +1,6 @@
 ---
 title: Eventos
-description: Todos os eventos de calcite_v1, os escopos em que seus manipuladores são executados e seus campos.
+description: Todos os eventos que um plugin pode tratar, como a entrada de um jogador ou a quebra de um bloco, com os campos e se podem ser cancelados.
 ---
 
 # Eventos
@@ -931,7 +931,7 @@ Notificação somente leitura para o proprietário de um menu monitorado. Os man
 | `button` | `i32` | não | O botão do mouse ou a tecla da barra rápida. Opcional. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | não | A ação do clique. Opcional. |
 | `carried` | `item` | não | A pilha no cursor, omitida se vazia. Opcional. |
-| `inventory` | [`handle:inventory`](README.md#handles) | não | Um instantâneo somente leitura na ordem dos espaços do menu, válido apenas durante este callback. Opcional. |
+| `inventory` | [`handle:inventory`](README.md#handles) | não | Um instantâneo somente leitura na ordem dos espaços do menu, válido apenas durante este callback. Com `click`, os espaços do menu e depois os do jogador. Com `closed`, só os do menu, e apenas se os jogadores podiam mover itens nele. Opcional. |
 
 ## block_break_check
 
@@ -1036,7 +1036,7 @@ Antes de usar o item na mão sem direcionar a ação a um bloco ou entidade. O c
 | `item` | `item` | não | A pilha de itens. |
 | `sneaking` | `bool` | não | Se o jogador está agachado segundo o servidor. |
 | `handled` | `bool` | sim | Defina como true para substituir o uso normal. O servidor mantém o item e aplica apenas a recarga solicitada. |
-| `cooldown_ticks` | `i32` | sim | Para um uso substituído, 0 significa sem recarga e 1 a 72000 é a duração em ticks para o grupo de recarga do item. |
+| `cooldown_ticks` | `i32` | sim | De 1 a 72000 para iniciar uma recarga com essa duração em ticks no grupo normal do item, com o uso substituído ou não. Ela começa com o uso e substitui a recarga do próprio item. Com 0 nenhuma é iniciada, e um uso normal mantém a do item. |
 
 ## player_crafted
 
@@ -1217,3 +1217,34 @@ O nível de um jogador não é mais o último que os plugins conheciam, seja qua
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `old_level` | `i32` | não | O nível anterior. |
 | `new_level` | `i32` | não | O nível atual. |
+
+## world_state_change
+
+A hora de um mundo foi movida, seu relógio começou ou parou, ou seu clima, dificuldade, PvP ou surgimento de mobs não é mais o que era, seja qual for a causa. A passagem do tempo não o dispara. Entregue na próxima barreira de plugins, na ordem em que as coisas mudaram, um evento para cada mundo e campo, com as mudanças intermediárias unidas em uma. `weather_change` pode recusar o clima antes.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 80 | 1.23 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `what` | [`enum:WorldStateField`](types.md#worldstatefield) | não | O que mudou. |
+| `cause` | [`enum:StateCause`](types.md#statecause) | não | O que mudou isso, o último caso tenham sido vários. |
+| `before` | `i64` | não | O valor anterior, conforme `what`. |
+| `after` | `i64` | não | O valor para o qual mudou. Um relógio em andamento pode ter avançado desde então. |
+
+## game_rule_change
+
+Uma regra do jogo tem um novo valor. Entregue na próxima barreira de plugins, em ordem com `world_state_change`, com as mudanças intermediárias unidas em uma. Definir uma regra com o valor que ela já tem não o dispara.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 81 | 1.23 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `rule` | `str` | não | O ID da regra, como `minecraft:keep_inventory`. |
+| `cause` | [`enum:StateCause`](types.md#statecause) | não | O que a mudou, o último caso tenham sido vários. |
+| `before` | `str` | não | O valor anterior: `true`, `false` ou um número inteiro. |
+| `after` | `str` | não | O valor atual. |

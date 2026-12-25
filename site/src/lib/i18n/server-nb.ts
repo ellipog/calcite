@@ -2,14 +2,22 @@ import type { ServerDict } from './server-en';
 
 export const SERVER_NB: ServerDict = {
 	site: {
-		title: 'calcite · en Minecraft-server skrevet i Calx',
-		description: 'Kjør en server for Minecraft: Java Edition på Linux, macOS eller Windows. Sett opp en nightly-versjon og sammenlign verdensgenereringen med Pumpkin, vanilla, Paper og C2ME.',
+		title: 'Calcite: Minecraft Java-server med rask verdensgenerering',
+		description: 'En server for Minecraft: Java Edition på Windows, Linux og macOS. Sett den opp, og sammenlign verdensgenereringen med Pumpkin, vanilla, Paper og C2ME.',
 		lead: 'En server for Minecraft: Java Edition, skrevet fra bunnen av i Calx.',
 		suffix: ' · Minecraft-serveren calcite',
 		notMojang: 'Ikke et offisielt Minecraft-produkt. Ikke godkjent av eller tilknyttet Mojang eller Microsoft.',
 		skipToPage: 'Hopp til innholdet',
 		softwareSubCategory: 'Minecraft-server',
 		softwareRequirements: 'Minecraft for å koble til',
+	},
+	search: {
+		download: {
+			title: 'Last ned Calcite for Minecraft {version} (Windows, Linux, macOS)',
+			description: 'Calcite er en server for Minecraft: Java Edition {version}. Last den ned for Windows, Linux eller macOS, og se hvordan du setter den opp og hva den krever.',
+		},
+		reference: '{title} (API-referanse)',
+		guide: '{title} (plugin-guide)',
 	},
 	pages: {
 		benchmarks: {
@@ -92,7 +100,7 @@ export const SERVER_NB: ServerDict = {
 		start: 'Installasjonsguide',
 		warning: 'Bare nightly-versjoner foreløpig. Ta sikkerhetskopi av verdenen før du åpner den.',
 		worlds: { title: 'Flytt en vanilla-verden', text: 'Bruk en kopi av verdensmappen. Datapackene, hvitelisten og server.properties virker som de er, uten konvertering.' },
-		cores: { title: 'Flere tråder', text: 'Verdensgenerering, lysberegning og lagring kjører på egne arbeidstråder. Selve spillsimuleringen går fortsatt på én tråd.' },
+		cores: { title: 'Flere tråder', text: 'Verdensgenerering, lysberegning og lagring kjører på egne arbeidstråder. Det gjør også spawning, vekst og vær når spillerne er langt fra hverandre. Entitetene går på én tråd.' },
 		plugins: { title: 'Støtte for plugins', text: 'Calcite laster native Calx-plugins og WebAssembly-plugins, ikke Bukkit-plugins. Prøv en spillerkommando med en tilgangssjekk.' },
 		uptime: {
 			lead: 'På Linux og macOS forblir spillerne tilkoblet gjennom omstarter og krasj. På Windows kobles spillerne til igjen etter en omstart, men et krasj stopper serveren.',
@@ -280,7 +288,7 @@ export const SERVER_NB: ServerDict = {
 		coversTitle: 'Hva API-et dekker',
 		coversLead: 'Hver del av API-et har sin egen side i guiden. Native plugins og WASM-plugins kaller de samme funksjonene.',
 		whereTitle: 'Hvor koden kjører',
-		whereLead: 'API-et skiller arbeid i én region fra oppgaver for hele serveren. Simuleringen kjører fortsatt på én tråd.',
+		whereLead: 'API-et skiller arbeid i én region fra oppgaver for hele serveren. Entitetene kjører fortsatt på én tråd.',
 		samplesTitle: 'De fem eksemplene',
 		samplesLead: 'De første utkastene ble skrevet før Calx eller API-et fantes, for å finne ut hva begge ville trenge. Nå bygges alle fem med SDK-et, som native biblioteker eller som WebAssembly, og Calcite tester begge byggene på en testserver.',
 		samplesTabLabel: 'Eksempler på plugins',

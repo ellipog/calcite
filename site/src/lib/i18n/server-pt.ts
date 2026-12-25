@@ -2,14 +2,22 @@ import type { ServerDict } from './server-en';
 
 export const SERVER_PT: ServerDict = {
 	site: {
-		title: 'calcite · um servidor de Minecraft escrito em Calx',
-		description: 'Configure um servidor de Minecraft: Java Edition para Linux, macOS ou Windows e compare a geração de mundos com Pumpkin, vanilla, Paper e C2ME.',
+		title: 'Calcite: servidor de Minecraft Java com geração de mundos rápida',
+		description: 'Um servidor de Minecraft: Java Edition para Windows, Linux e macOS. Configure-o e compare a geração de mundos com Pumpkin, vanilla, Paper e C2ME.',
 		lead: 'Um servidor de Minecraft: Java Edition escrito do zero em Calx.',
 		suffix: ' · servidor de Minecraft calcite',
 		notMojang: 'Não é um produto oficial do Minecraft, nem é aprovado ou associado à Mojang ou à Microsoft.',
 		skipToPage: 'Pular para o conteúdo',
 		softwareSubCategory: 'Servidor de Minecraft',
 		softwareRequirements: 'Minecraft para entrar',
+	},
+	search: {
+		download: {
+			title: 'Baixar Calcite para Minecraft {version} (Windows, Linux, macOS)',
+			description: 'Calcite é um servidor para Minecraft: Java Edition {version}. Baixe para Windows, Linux ou macOS e veja como configurar e do que ele precisa.',
+		},
+		reference: '{title} (referência da API)',
+		guide: '{title} (guia de plugins)',
 	},
 	pages: {
 		benchmarks: {
@@ -61,7 +69,7 @@ export const SERVER_PT: ServerDict = {
 		docs: 'A documentação',
 	},
 	docPage: {
-		groups: { running: 'Como rodar um servidor', plugins: 'Plugins', reference: 'Referência da ABI de plugins (em inglês)' },
+		groups: { running: 'Como rodar um servidor', plugins: 'Plugins', reference: 'Referência da ABI de plugins' },
 		colSetting: 'Configuração',
 		colDefault: 'Padrão',
 		colWhatItDoes: 'O que faz',
@@ -92,7 +100,7 @@ export const SERVER_PT: ServerDict = {
 		start: 'Guia de instalação',
 		warning: 'Só há versões de desenvolvimento. Faça um backup do mundo antes de abri-lo.',
 		worlds: { title: 'Migrar um mundo vanilla', text: 'Use uma cópia da pasta do mundo. Os pacotes de dados, a lista de permissões e o server.properties não precisam de conversão.' },
-		cores: { title: 'Uso de vários núcleos', text: 'A geração, a iluminação e o salvamento usam várias threads. A simulação ainda roda em uma só.' },
+		cores: { title: 'Uso de vários núcleos', text: 'A geração, a iluminação e o salvamento usam várias threads. A geração de mobs, o crescimento e o clima também, se os jogadores estiverem longe uns dos outros. As entidades rodam em uma só.' },
 		plugins: { title: 'Plugins', text: 'O Calcite carrega plugins nativos em Calx e plugins WebAssembly, não plugins do Bukkit. Teste um comando de jogador com verificação de permissão.' },
 		uptime: {
 			lead: 'No Linux e no macOS, os jogadores continuam conectados durante reinícios e falhas. O Windows reconecta os jogadores após um reinício, mas uma falha para o servidor.',
@@ -280,7 +288,7 @@ export const SERVER_PT: ServerDict = {
 		coversTitle: 'O que a API cobre',
 		coversLead: 'Cada parte da API tem uma página no guia. Os plugins nativos e os WASM chamam as mesmas funções.',
 		whereTitle: 'Onde o código roda',
-		whereLead: 'A API separa o trabalho de cada região das tarefas globais do servidor. A simulação ainda roda em uma única thread.',
+		whereLead: 'A API separa o trabalho de cada região das tarefas globais do servidor. As entidades ainda rodam em uma única thread.',
 		samplesTitle: 'Os cinco exemplos',
 		samplesLead: 'Eles foram esboçados antes de o Calx e a API existirem, para descobrir do que os dois precisariam. Hoje os cinco compilam com o SDK, como bibliotecas nativas ou como WebAssembly, e o Calcite testa as duas builds em um servidor de teste.',
 		samplesTabLabel: 'Plugins de exemplo',

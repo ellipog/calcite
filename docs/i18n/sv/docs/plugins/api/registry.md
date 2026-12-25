@@ -1,6 +1,6 @@
 ---
 title: Egna register
-description: Funktionerna i calcite_v1 i gruppen registry.
+description: Lägg till en plugins egna block, föremål, recept och andra poster innan världen laddas.
 ---
 
 # Egna register
@@ -73,7 +73,7 @@ Kodar aktiva recept för modifierade klienter. Tar med kompatibla datapaketrecep
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 422 | 1.23 | global, region, net, live | `modded_clients` | `modded_clients` | versionstålig |
+| 427 | 1.27 | global, region, net, live | `modded_clients` | `modded_clients` | versionstålig |
 
 ```c
 int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint8_t* out_ptr, size_t out_cap);
@@ -91,7 +91,7 @@ Kodar aktiva recept för modifierade klienter. Tar med kompatibla datapaketrecep
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 424 | 1.23 | global, region, net, live | `modded_clients` | `modded_clients` | versionstålig |
+| 429 | 1.27 | global, region, net, live | `modded_clients` | `modded_clients` | versionstålig |
 
 ```c
 int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

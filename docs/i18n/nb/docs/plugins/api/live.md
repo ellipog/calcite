@@ -1,6 +1,6 @@
 ---
 title: Live-instans
-description: Funksjonene i live-gruppen i calcite_v1.
+description: Endre blokker, entiteter og verdener med en gang fra en native plugin på servertråden.
 ---
 
 # Live-instans

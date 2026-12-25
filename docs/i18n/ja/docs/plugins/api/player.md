@@ -1,6 +1,6 @@
 ---
 title: プレイヤー
-description: calcite_v1 のプレイヤーグループの関数。
+description: プレイヤーを検索し、名前と位置を読み取り、メッセージの送信、テレポート、回復、状態の変更を行います。
 ---
 
 # プレイヤー
@@ -1213,5 +1213,24 @@ int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* so
 | `at` | [`layout:Vec3`](types.md#vec3) | プレイヤーのワールド内の位置。 |
 | `volume` | `f32` | 音量。通常は 1。 |
 | `pitch` | `f32` | 音の高さ。通常は 1。 |
+
+成功時は 0 を返します。
+
+## player_move_by
+
+プレイヤーを、いるワールドの中で指定した距離だけ動かします。`/tp @s ~100 ~ ~` と同じです。クライアントはその時点の自分の位置に距離を足し、歩く動きも視点もそのまま続けます。`player_teleport` ではどちらも止まります。それ以外は `player_teleport` と同じです。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 424 | 1.24 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* by_ptr, size_t by_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `by` | [`layout:Vec3`](types.md#vec3) | 各軸に沿った距離。 |
 
 成功時は 0 を返します。

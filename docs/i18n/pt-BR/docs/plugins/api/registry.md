@@ -1,6 +1,6 @@
 ---
 title: Registros personalizados
-description: Funções de calcite_v1 do grupo de registros.
+description: Adicione blocos, itens, receitas e outras entradas próprias de um plugin antes de o mundo carregar.
 ---
 
 # Registros personalizados
@@ -73,7 +73,7 @@ Codifica receitas ativas para clientes modificados. Inclui receitas compatíveis
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 422 | 1.23 | global, region, net, live | `modded_clients` | `modded_clients` | independente da versão do protocolo |
+| 427 | 1.27 | global, region, net, live | `modded_clients` | `modded_clients` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint8_t* out_ptr, size_t out_cap);
@@ -91,7 +91,7 @@ Codifica receitas ativas para clientes modificados. Inclui receitas compatíveis
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 424 | 1.23 | global, region, net, live | `modded_clients` | `modded_clients` | independente da versão do protocolo |
+| 429 | 1.27 | global, region, net, live | `modded_clients` | `modded_clients` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

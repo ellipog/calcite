@@ -600,9 +600,11 @@ impl Section {
         }
     }
 
-    // Its `CellGroups`, `states` room to read its blocks into.
-    fn cell_groups(self, table: BlockStates, states: mut List<u32>) -> CellGroups {
-        if self.only_air() {
+    // Its `CellGroups`, `states` room to read its blocks into, and the words of its groups that are
+    // `mixed` at the end of `words`.
+    fn cell_groups(self, table: BlockStates, states: mut List<u32>, words: mut List<u64>) -> CellGroups {
+        // Custom states can count as air and still need random ticks.
+        if self.only_uniform_air() {
             return CellGroups()
         }
         if self.block_container.bits() == 0 {
@@ -611,14 +613,24 @@ impl Section {
         }
         states.clear()
         self.block_container.values_into(mut states)
-        var out = CellGroups { clear: 0 }
+        var out = CellGroups { clear: 0, first: u32.wrap(words.len()) }
         for g in 0..64usize {
             var all = CONDUCTS | NEVER_CONDUCTS
             var any = 0u8
-            for i in (g * 64)..(g * 64 + 64) {
-                let flags = table.cell_flags(states[i])
+            var told = true
+            var word = 0u64
+            for i in 0..64usize {
+                let flags = table.cell_flags(states[g * 64 + i])
                 all &= flags
                 any |= flags
+                told = told and flags & (CONDUCTS | NEVER_CONDUCTS) != 0
+                if flags & CONDUCTS != 0 {
+                    word |= 1u64 << u64(i)
+                }
+            }
+            if told and all & (CONDUCTS | NEVER_CONDUCTS) == 0 {
+                out.mixed |= 1u64 << u64(g)
+                words.push(word)
             }
             if all & CONDUCTS != 0 {
                 out.conduct |= 1u64 << u64(g)
@@ -630,6 +642,7 @@ impl Section {
                 out.ticking |= 1u64 << u64(g)
             }
         }
+        out.told = out.mixed
         return out
     }
 
@@ -1111,6 +1124,13 @@ struct CellGroups {
     conduct: u64 = 0u64
     clear: u64 = ~0u64
     ticking: u64 = 0u64
+    // The groups where some conduct and the others never do. Each has a word in the chunk's
+    // `conductors`, in their order from `first` on, with a bit for each block that does, along x and
+    // then z. The words are never changed: `told` has the groups whose word still holds, until a block
+    // is set that it's wrong of.
+    mixed: u64 = 0u64
+    told: u64 = 0u64
+    first: u32 = 0u32
 }
 
 /// A bit for each block of a chunk's sections that tick, set where the block or its fluid may tick at
@@ -1208,6 +1228,8 @@ pub struct Chunk {
     // Each section's `CellGroups`, from the bottom, where they've been worked out: a random read
     // of the chunk, as a mob spawn or random tick makes, mostly needs no more than this.
     groups: Shared<List<CellGroups>>? = none
+    // The words of those groups that are `mixed`, as they were when they were worked out.
+    conductors: Shared<List<u64>>? = none
     // Its `TickBits`, while it's a level's own to change and ticks.
     tick_bits: TickBits? = none
     // Cached uniform biome ID (`>= 0` if every section has 0-bit biomes with that ID, `-1` if mixed).
@@ -1881,7 +1903,7 @@ impl Chunk {
 
     /// Shallow copy of this chunk (ref-bumping all shared sections and heightmaps) with `packed` cleared.
     pub fn without_packed(self) -> Chunk {
-        return Chunk { bottom: self.bottom, bottom_section: self.bottom_section, non_empty_mask: self.non_empty_mask, place: self.place.copy(), mine: self.mine.copy(), kept: self.kept.copy(), heightmaps: self.heightmaps.copy(), shared_heightmaps: self.shared_heightmaps.copy(), uniform_heights: self.uniform_heights, held_wg: self.held_wg, packed: none, section_hashes: none, tick_mask: self.tick_mask, groups: self.groups.copy(), single_biome_cached: self.single_biome_cached }
+        return Chunk { bottom: self.bottom, bottom_section: self.bottom_section, non_empty_mask: self.non_empty_mask, place: self.place.copy(), mine: self.mine.copy(), kept: self.kept.copy(), heightmaps: self.heightmaps.copy(), shared_heightmaps: self.shared_heightmaps.copy(), uniform_heights: self.uniform_heights, held_wg: self.held_wg, packed: none, section_hashes: none, tick_mask: self.tick_mask, groups: self.groups.copy(), conductors: self.conductors.copy(), single_biome_cached: self.single_biome_cached }
     }
 
     pub fn section_packed_blocks(self, index: usize) -> Shared<Packed>? {
@@ -2388,18 +2410,21 @@ impl Chunk {
         var groups = List<CellGroups>()
         groups.reserve(self.place.len())
         var states = List<u32>()
+        var words = List<u64>()
         for i in 0..self.place.len() {
             let p = self.place[i]
             if p == SHARED {
                 match self.kept[i] {
-                    some(s) => groups.push(s.value.cell_groups(table, mut states)),
+                    some(s) => groups.push(s.value.cell_groups(table, mut states, mut words)),
                     none => panic("section {i} is neither a chunk's own nor shared"),
                 }
             } else {
-                groups.push(self.mine[usize(p)].cell_groups(table, mut states))
+                groups.push(self.mine[usize(p)].cell_groups(table, mut states, mut words))
             }
         }
         self.groups = some(Shared(groups))
+        // A copy, as that takes no more than the words do.
+        self.conductors = if words.is_empty() { none } else { some(Shared(words.copy())) }
     }
 
     // The `TickBits` of the section `i` at the end of `words`, `states` room to read its blocks into.
@@ -2542,21 +2567,36 @@ impl Chunk {
     // `x`, `y`, `z` of it.
     fn regroup(mut self, table: BlockStates, i: usize, x: i32, y: i32, z: i32, state: u32) {
         let flags = table.cell_flags(state)
-        self.regroup_cells(i, y, z, flags)
+        self.regroup_cells(i, x, y, z, flags)
         self.rebit(table, i, x, y, z, flags & MAY_TICK != 0u8)
     }
 
-    fn regroup_cells(mut self, i: usize, y: i32, z: i32, flags: u8) {
+    // Whether the word of the group `group`, one bit, of `known` has the block at `x`, `z` conduct
+    // redstone. None if the chunk has no words.
+    fn word_conducts(self, known: CellGroups, group: u64, x: i32, z: i32) -> bool? {
+        let words = self.conductors else return none
+        let at = usize(known.first) + usize.wrap((known.mixed & (group - 1u64)).count_ones())
+        return some(words.value[at] >> u64.wrap(((z & 3) << 4) | (x & 15)) & 1u64 != 0u64)
+    }
+
+    fn regroup_cells(mut self, i: usize, x: i32, y: i32, z: i32, flags: u8) {
         let was = if let held = self.groups { held.value[i] } else { return }
         let group = cell_group(y, z)
         let conduct = if flags & CONDUCTS != 0 { was.conduct } else { was.conduct & ~group }
         let clear = if flags & NEVER_CONDUCTS != 0 { was.clear } else { was.clear & ~group }
         let ticking = if flags & MAY_TICK != 0 { was.ticking | group } else { was.ticking }
-        if conduct == was.conduct and clear == was.clear and ticking == was.ticking {
+        var told = was.told
+        if told & group != 0 {
+            let holds = if let conducts = self.word_conducts(was, group, x, z) { flags & (if conducts { CONDUCTS } else { NEVER_CONDUCTS }) != 0 } else { false }
+            if not holds {
+                told &= ~group
+            }
+        }
+        if conduct == was.conduct and clear == was.clear and ticking == was.ticking and told == was.told {
             return
         }
         var now = self.groups!.value.copy()
-        now[i] = CellGroups { conduct: conduct, clear: clear, ticking: ticking }
+        now[i] = CellGroups { conduct: conduct, clear: clear, ticking: ticking, mixed: was.mixed, told: told, first: was.first }
         self.groups = some(Shared(now))
     }
 
@@ -2568,10 +2608,15 @@ impl Chunk {
         if i < 0 or usize.wrap(i) >= groups.value.len() {
             return none
         }
-        _ = x
         let known = groups.value[usize.wrap(i)]
         let group = cell_group(y & 15, z & 15)
-        return if known.conduct & group != 0 { some(true) } else if known.clear & group != 0 { some(false) } else { none }
+        if known.conduct & group != 0 {
+            return some(true)
+        }
+        if known.clear & group != 0 {
+            return some(false)
+        }
+        return if known.told & group != 0 { self.word_conducts(known, group, x, z) } else { none }
     }
 
     /// Moves any chunk-owned (`mine`) sections into `kept` as `Shared<Section>` so subsequent

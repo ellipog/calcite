@@ -1,9 +1,9 @@
 ---
-title: プロバイダー
-description: calcite_v1 のプロバイダーグループの関数。
+title: プロバイダー関数
+description: Mob の AI、権限の確認、チャンクの保存先など、ゲームシステムを置き換えるかラップします。
 ---
 
-# プロバイダー
+# プロバイダー関数
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 

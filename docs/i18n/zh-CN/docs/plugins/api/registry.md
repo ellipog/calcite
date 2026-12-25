@@ -1,6 +1,6 @@
 ---
 title: 自定义注册表
-description: calcite_v1 注册表组中的函数。
+description: 在世界加载之前添加插件自己的方块、物品、配方和其他条目。
 ---
 
 # 自定义注册表
@@ -73,7 +73,7 @@ int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 422 | 1.23 | global, region, net, live | `modded_clients` | `modded_clients` | 不绑定协议版本 |
+| 427 | 1.27 | global, region, net, live | `modded_clients` | `modded_clients` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint8_t* out_ptr, size_t out_cap);
@@ -91,7 +91,7 @@ int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, s
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 424 | 1.23 | global, region, net, live | `modded_clients` | `modded_clients` | 不绑定协议版本 |
+| 429 | 1.27 | global, region, net, live | `modded_clients` | `modded_clients` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

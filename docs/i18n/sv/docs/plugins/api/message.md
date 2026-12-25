@@ -1,6 +1,6 @@
 ---
 title: Meddelanden
-description: Funktionerna i calcite_v1 i gruppen message.
+description: Skicka data mellan en plugins instanser och till andra plugins.
 ---
 
 # Meddelanden

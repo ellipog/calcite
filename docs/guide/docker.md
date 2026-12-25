@@ -208,7 +208,13 @@ Calcite sizes its thread pools from the processors it may use: the host's, or fe
 Threads for 4 processors: per dimension 3 world generators and up to 3 chunk readers and 3 savers; up to 3 packet encoders; 4 for parallel work
 ```
 
+Under a CPU limit, the generation workers wait while the container is close to that limit, which leaves more of it for ticks as players reach new land. Where the server keeps up, new land comes as fast as before. Where it can't, new land comes more slowly: with 20 players on 4 CPUs, 12 of them flying, about a quarter less of it was made, and the server ran about 17 ticks a second, not 13. Without a limit the workers never wait. Unlike the pools, this follows a limit you change while the server runs.
+
+To put new land first, set `leave-cpu-for-ticks=false` in `calcite.properties`, or `CALCITE_PROPERTY_LEAVE_CPU_FOR_TICKS=false`.
+
 `chunk-workers` still sets the generation workers, and the chunk readers and savers follow it up to 10. Older builds sized their pools from the host's processors and don't log that line. On those, set `chunk-workers` to one fewer than the CPU limit: `CALCITE_PROPERTY_CHUNK_WORKERS=3` for 4 CPUs, or `chunk-workers=3` in `calcite.properties` on a panel.
+
+With three processors or more, the server also spawns mobs, runs random ticks and handles rain and snow on several threads where players are far apart, and logs `Parallel regions: on`. To decide it yourself, set `parallel-regions` to `true` or `false`, or `CALCITE_PROPERTY_PARALLEL_REGIONS`.
 
 ### Your own image
 

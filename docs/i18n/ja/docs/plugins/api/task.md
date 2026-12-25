@@ -1,6 +1,6 @@
 ---
 title: タスク
-description: calcite_v1 のタスクグループの関数。
+description: コードを後で、または一定間隔で実行し、取り消します。
 ---
 
 # タスク

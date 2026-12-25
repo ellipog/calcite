@@ -67,6 +67,13 @@ pub fn main() {
     effects_by_enchantment(loot)
     plain_items(loot, registries.value)
     tick_effects_worn(loot, lf, mf)
+    // In the bounded world chunk 1 ticks, 2 is only listed, and 3 isn't listed.
+    let ms = MovementStates.new(f)
+    let bf = BodyFacts.new(f)
+    for (dest, close_portal, mount) in [(1, false, false), (2, false, false), (3, false, false), (3, true, false), (1, false, true)] {
+        equipped_turns(loot, f, ms, bf, lf, mf, dest, close_portal, mount)
+    }
+    gone_turns(loot, f, ms, bf, lf, mf)
 
     println("ok")
 }
@@ -109,6 +116,7 @@ struct World {
     placed: List<(BlockPos, u32)>
     reads: Reads
     trace: Sender<(i32, i32, i32, i32)>? = none
+    bounded: bool = false
 }
 
 impl CollisionBlocks for World {
@@ -133,9 +141,18 @@ impl EntityTicking for World {
             var tx = log.share()
             tx.send((1, chunk_x, 0, chunk_z))
         }
-        return true
+        return not self.bounded or chunk_x <= 1
     }
-    fn listed(self, chunk_x: i32, chunk_z: i32) -> bool { _ = (chunk_x, chunk_z); return true }
+    fn listed(self, chunk_x: i32, chunk_z: i32) -> bool {
+        if not self.bounded {
+            return true
+        }
+        if let log = self.trace {
+            var tx = log.share()
+            tx.send((2, chunk_x, 0, chunk_z))
+        }
+        return chunk_x <= 2
+    }
 }
 
 impl MobLight for World {
@@ -543,4 +560,141 @@ fn tick_effects_worn(loot: Loot, lf: LivingFacts, mf: MobFacts) {
     check(es.mob_wears_enchanted(2, items) and not es.mob_wears_effects(2, items, "minecraft:tick"), "a mob with sharpness and protection has none")
     check(es.mob_wears_effects(3, items, "minecraft:tick"), "a mob with soul speed boots has them")
     check(not es.mob_wears_effects(99, items, "minecraft:tick"), "no mob has none")
+}
+
+// An equipped mob still asks about tick effects. Between peeking and taking its turn
+// a callback can change its gear, its chunk, its vehicle or the portal setting.
+// Even an unlisted mob must see a portal change before its turn is skipped.
+fn equipped_turns(loot: Loot, f: Facts, ms: MovementStates, bf: BodyFacts, lf: LivingFacts, mf: MobFacts, dest: i32, close_portal: bool, mount: bool) {
+    for split in [false, true] {
+        var cold_events = List<(i32, i32, i32, i32)>()
+        var cold_rows = List<Tag>()
+        for hot in [false, true] {
+            let what = "chunk {dest}, close {close_portal}, mount {mount}, split {split}, hot {hot}"
+            var es = Entities.new()
+            es.set_check_entities(true)
+            es.debug_no_hot_reads = not hot
+            var mob = Mob.made(lf, mf, ZOMBIE, 1u32, 1, 1i64, -16.25, 64.0, -0.125)
+            mob.living.data.set_flag(MOB_FLAGS, NO_AI_FLAG, true)
+            mob.living.equipment[0] = some(enchanted("diamond_sword", [String("minecraft:sharpness")]))
+            es.add_mob(mob)
+            es.add_mob(Mob.made(lf, mf, ZOMBIE, 1u32, 2, 2i64, 24.25, 64.0, -16.0))
+            if split {
+                var homes = Map<i32, usize>()
+                homes.insert(1, 1)
+                homes.insert(2, 1)
+                es.migrate(homes, 2)
+            }
+            es.begin_tick()
+            if split {
+                es.begin_owner(1)
+            }
+            var w = world_of(f, [])
+            var rx = Receiver<(i32, i32, i32, i32)>()
+            w.bounded = true
+            w.trace = some(rx.sender())
+            let (id, slow, kind, cx, cz, _) = es.skip_and_peek_fast(u64.MAX, w, List<Follower>(), false, loot.items)!
+            check(id == 1 and not slow and kind == -1 and cx == -2 and cz == -1, "sharpness at {cx}, {cz}")
+            var equipped = es.lend_mob(1)!
+            equipped.living.equipment[2] = some(enchanted("diamond_boots", [String("minecraft:soul_speed")]))
+            es.give_back_mob(equipped)
+            let (_, effects, _, _, _, _) = es.skip_and_peek_fast(u64.MAX, w, List<Follower>(), false, loot.items)!
+            check(effects, "soul speed needs its tick effects")
+            var moved = es.lend_mob(1)!
+            moved.living.body.x = f64(dest * 16) + 0.25
+            moved.living.body.z = -16.0
+            moved.living.equipment[2] = none
+            es.give_back_mob(moved)
+            if mount {
+                check(es.start_riding(1, 2, true), "couldn't board after the peek, {what}")
+                // Boarding invalidates both rows. Exercise the refreshed hot row's vehicle guard.
+                _ = es.hot_rows(some(true))
+            }
+            es.portal_open = not close_portal
+            check(es.reads_hot_for_test(1) == hot, "the moved mob's hot row")
+            var sounds = List<EntitySound>()
+            check(es.tick_next_live(u64.MAX, f, ms, bf, lf, EmptyWear {}, mut w, -64, false, List<Follower>(), mut sounds, none), "the moved mob's turn")
+            let after = es.mob(1)
+            let turns = if dest == 1 and not mount { 1 } else { 0 }
+            check(after.living.body.tick_count == turns and es.mob(2).living.body.tick_count == 0, "wrong turn count, {what}")
+            check(es.next_up(u64.MAX) == some(2), "the next turn isn't mob 2, {what}")
+            check(after.living.body.portal_open == not close_portal, "stale portal flag, {what}")
+            if mount {
+                check(after.living.body.vehicle == some(2) and es.passengers_of(2) == [1], "lost rider, {what}")
+            }
+            let rows: List<Tag> = [es.saved(1), es.saved(2)]
+            if split {
+                es.end_owner()
+            }
+            es.end_tick()
+            var events = List<(i32, i32, i32, i32)>()
+            while let event = rx.next() {
+                events.push(event)
+            }
+            check(events.len() >= 5 and events[0] == (2, -2, 0, -1) and events[1] == (1, -2, 0, -1) and events[2] == events[0] and events[3] == events[1], "wrong peek reads, {what}")
+            check(events[4] == (2, dest, 0, -1), "wrong listed chunk, {what}")
+            if dest == 3 {
+                check(events.len() == 5, "asked whether an unlisted chunk ticks, {what}")
+            } else {
+                check(events.len() >= 6 and events[5] == (1, dest, 0, -1), "wrong ticking chunk, {what}")
+            }
+            if hot {
+                check(events == cold_events and rows == cold_rows, "hot reads changed the world reads or saved mobs, {what}")
+            } else {
+                cold_events = events
+                cold_rows = rows
+            }
+        }
+    }
+}
+
+// A mob that a callback takes away or unloads after the peek has no turn, and the next one has its
+// own, in its own chunk.
+fn gone_turns(loot: Loot, f: Facts, ms: MovementStates, bf: BodyFacts, lf: LivingFacts, mf: MobFacts) {
+    for split in [false, true] {
+        for unload in [false, true] {
+            for hot in [false, true] {
+                let what = "unload {unload}, split {split}, hot {hot}"
+                var es = Entities.new()
+                es.set_check_entities(true)
+                es.debug_no_hot_reads = not hot
+                for (id, x) in [(1, 8.5), (2, -40.5)] {
+                    var mob = Mob.made(lf, mf, ZOMBIE, 1u32, id, i64(id), x, 64.0, 8.5)
+                    mob.living.data.set_flag(MOB_FLAGS, NO_AI_FLAG, true)
+                    mob.living.equipment[0] = some(enchanted("diamond_sword", [String("minecraft:sharpness")]))
+                    es.add_mob(mob)
+                }
+                if split {
+                    var homes = Map<i32, usize>()
+                    homes.insert(1, 1)
+                    homes.insert(2, 1)
+                    es.migrate(homes, 2)
+                }
+                es.begin_tick()
+                if split {
+                    es.begin_owner(1)
+                }
+                var w = world_of(f, [])
+                w.bounded = true
+                let (id, slow, _, cx, cz, _) = es.skip_and_peek_fast(u64.MAX, w, List<Follower>(), false, loot.items)!
+                check(id == 1 and not slow and cx == 0 and cz == 0, "the first mob's turn is up, {what}")
+                if unload {
+                    es.unload(1)
+                } else {
+                    es.remove(1)
+                }
+                var rx = Receiver<(i32, i32, i32, i32)>()
+                w.trace = some(rx.sender())
+                var sounds = List<EntitySound>()
+                check(es.tick_next_live(u64.MAX, f, ms, bf, lf, EmptyWear {}, mut w, -64, false, List<Follower>(), mut sounds, none), "the second mob's turn, {what}")
+                check(not es.contains(1) and es.mob(2).living.body.tick_count == 1, "wrong mob ticked, {what}")
+                check(rx.next() == some((2, -3, 0, 0)) and rx.next() == some((1, -3, 0, 0)), "wrong chunk, {what}")
+                check(es.next_up(u64.MAX) == none, "a third turn, {what}")
+                if split {
+                    es.end_owner()
+                }
+                es.end_tick()
+            }
+        }
+    }
 }

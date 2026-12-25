@@ -1,18 +1,49 @@
-(store_directory) {
-	reverse_proxy @DIRECTORY_UPSTREAM@ {
-		transport http {
-			max_conns_per_host 8
-			dial_timeout 5s
-			response_header_timeout 180s
-		}
+# At most this many requests at once, each on a connection of its own. Past that Caddy answers with
+# 503, and store_busy says when to try again. It counts them by the address as it's written, so
+# tcp/, tcp4/ and neither keep the long bodies, the downloads and the rest apart, and one of them
+# that's full leaves the others alone. Together those in use are fewer than the 512 connections the
+# directory takes, and past that it closes idle ones first.
+(store_requests) {
+	unhealthy_request_count {args[0]}
+	transport http {
+		max_conns_per_host {args[0]}
+		dial_timeout 5s
+		response_header_timeout 180s
 	}
 }
 
-(store_bundle) {
-	request_body {
-		max_size @BUNDLE@
+(store_busy) {
+	handle_errors 503 {
+		header {
+			Cache-Control no-store
+			Content-Type application/json
+			Retry-After 10
+		}
+		respond `{"error":"busy","message":"The directory is busy; try again in 10 seconds"}` 503
 	}
-	import store_directory
+}
+
+# A long body, of up to the bytes given. The directory takes 32 at once and refuses what's over
+# that itself.
+(store_long) {
+	request_body {
+		max_size {args[0]}
+	}
+	reverse_proxy tcp/@DIRECTORY_UPSTREAM@ {
+		import store_requests 96
+	}
+}
+
+# A body of up to 16 KiB is here whole before the directory is asked, so a slow one keeps none of
+# its connections.
+(store_short) {
+	request_body {
+		max_size 16384
+	}
+	reverse_proxy @DIRECTORY_UPSTREAM@ {
+		request_buffers 16384
+		import store_requests 128
+	}
 }
 
 (store_site_limits) {
@@ -22,44 +53,32 @@
 		expression {http.request.uri.query.kind} == "trailer"
 	}
 	handle @trailer_upload {
-		request_body {
-			max_size 52428800
-		}
-		import store_directory
+		import store_long 52428800
 	}
 	@media_upload {
 		method POST
 		path_regexp upload ^/api/v1/ids/[^/]+/media$
 	}
 	handle @media_upload {
-		request_body {
-			max_size 8388608
-		}
-		import store_directory
+		import store_long 8388608
 	}
 	@bundle_upload {
 		method POST
 		path /api/v1/uploads /api/v1/ci/uploads
 	}
 	handle @bundle_upload {
-		import store_bundle
+		import store_long @BUNDLE@
 	}
 	@project_write {
 		method PUT
 		path /api/v1/projects/*
 	}
 	handle @project_write {
-		request_body {
-			max_size 524288
-		}
-		import store_directory
+		import store_long 524288
 	}
 	@directory_browser path /api/v1/* /auth/callback/directory
 	handle @directory_browser {
-		request_body {
-			max_size 16384
-		}
-		import store_directory
+		import store_short
 	}
 	@profile path /api/profiles
 	handle @profile {
@@ -80,10 +99,7 @@
 	route {
 		@HEARTBEAT@
 		handle /mcp {
-			request_body {
-				max_size @MCP@
-			}
-			import store_directory
+			import store_long @MCP@
 		}
 		handle {
 			route {
@@ -93,9 +109,10 @@
 			}
 		}
 	}
+	import store_busy
 }
 
-@LEGACY_SITE_BLOCK@
+@LEGACY_SITE_BLOCK@@WWW_BLOCK@
 
 @DOWNLOAD@ {
 	@TLS@
@@ -105,22 +122,32 @@
 			path /api/v1/ci/uploads
 		}
 		handle @ci {
-			import store_bundle
+			import store_long @BUNDLE@
 		}
-		@files {
+		@documents {
 			method GET HEAD
-			path /keys.json /index.json /blobs/*
+			path /keys.json /index.json
 		}
-		handle @files {
+		handle @documents {
+			import store_short
+		}
+		@downloads {
+			method GET HEAD
+			path /blobs/*
+		}
+		handle @downloads {
 			request_body {
 				max_size 1
 			}
-			import store_directory
+			reverse_proxy tcp4/@DIRECTORY_UPSTREAM@ {
+				import store_requests 192
+			}
 		}
 		handle {
 			respond 404
 		}
 	}
+	import store_busy
 }
 
 @MEDIA@ {
@@ -131,14 +158,11 @@
 			max_size 1
 		}
 		reverse_proxy @MEDIA_UPSTREAM@ {
-			transport http {
-				max_conns_per_host 8
-				dial_timeout 5s
-				response_header_timeout 30s
-			}
+			import store_requests 256
 		}
 	}
 	handle {
 		respond 405
 	}
+	import store_busy
 }

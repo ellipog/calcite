@@ -1,9 +1,9 @@
 ---
-title: Eventos
-description: Funções de calcite_v1 do grupo de eventos.
+title: Funções de eventos
+description: Inscreva-se nos eventos do servidor, altere-os ou cancele-os e defina eventos próprios de um plugin.
 ---
 
-# Eventos
+# Funções de eventos
 
 Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
 

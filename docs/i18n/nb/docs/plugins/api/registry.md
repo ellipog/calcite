@@ -1,6 +1,6 @@
 ---
 title: Egendefinerte registre
-description: Funksjonene i gruppen registry i calcite_v1.
+description: Legg til pluginens egne blokker, items, oppskrifter og andre oppføringer før verdenen lastes.
 ---
 
 # Egendefinerte registre
@@ -73,7 +73,7 @@ Koder aktive oppskrifter for moddede klienter. Tar med støttede datapakkeoppskr
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 422 | 1.23 | global, region, net, live | `modded_clients` | `modded_clients` | versjonsuavhengig |
+| 427 | 1.27 | global, region, net, live | `modded_clients` | `modded_clients` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint8_t* out_ptr, size_t out_cap);
@@ -91,7 +91,7 @@ Koder aktive oppskrifter for moddede klienter. Tar med støttede datapakkeoppskr
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 424 | 1.23 | global, region, net, live | `modded_clients` | `modded_clients` | versjonsuavhengig |
+| 429 | 1.27 | global, region, net, live | `modded_clients` | `modded_clients` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

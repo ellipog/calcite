@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 23u
-#define CALCITE_V1_ABI_VERSION 0x10017u
-#define CALCITE_V1_FN_COUNT 425u
+#define CALCITE_V1_ABI_MINOR 27u
+#define CALCITE_V1_ABI_VERSION 0x1001bu
+#define CALCITE_V1_FN_COUNT 430u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -519,6 +519,28 @@ extern "C" {
 #define CALCITE_V1_VIRTUAL_MENU_PHASE_REJECTED 3u
 #define CALCITE_V1_VISIBILITY_PROFILE_ORDINARY 0u
 #define CALCITE_V1_VISIBILITY_PROFILE_STRICT_RAYS 1u
+#define CALCITE_V1_WORLD_FLAG_RAINING 1u
+#define CALCITE_V1_WORLD_FLAG_THUNDERING 2u
+#define CALCITE_V1_WORLD_FLAG_HAS_WEATHER 4u
+#define CALCITE_V1_WORLD_FLAG_HAS_CLOCK 8u
+#define CALCITE_V1_WORLD_FLAG_FIXED_TIME 16u
+#define CALCITE_V1_WORLD_FLAG_TIME_RUNNING 32u
+#define CALCITE_V1_WORLD_FLAG_HARDCORE 64u
+#define CALCITE_V1_WORLD_FLAG_PVP 128u
+#define CALCITE_V1_WORLD_FLAG_SPAWNING 256u
+#define CALCITE_V1_WORLD_STATE_FIELD_TIME 0u
+#define CALCITE_V1_WORLD_STATE_FIELD_WEATHER 1u
+#define CALCITE_V1_WORLD_STATE_FIELD_DIFFICULTY 2u
+#define CALCITE_V1_WORLD_STATE_FIELD_PVP 3u
+#define CALCITE_V1_WORLD_STATE_FIELD_SPAWNING 4u
+#define CALCITE_V1_WORLD_STATE_FIELD_TIME_RUNNING 5u
+#define CALCITE_V1_STATE_CAUSE_COMMAND 0u
+#define CALCITE_V1_STATE_CAUSE_SLEEP 1u
+#define CALCITE_V1_STATE_CAUSE_CYCLE 2u
+#define CALCITE_V1_STATE_CAUSE_PLUGIN 3u
+#define CALCITE_V1_STATE_CAUSE_CLIENT 4u
+#define CALCITE_V1_STATE_CAUSE_MANAGEMENT 5u
+#define CALCITE_V1_STATE_CAUSE_TEST 6u
 #define CALCITE_V1_SOUND_SOURCE_MASTER 0u
 #define CALCITE_V1_SOUND_SOURCE_MUSIC 1u
 #define CALCITE_V1_SOUND_SOURCE_RECORDS 2u
@@ -716,6 +738,8 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_BOXES_CHANGED 77u
 #define CALCITE_V1_EVENT_PLAYER_EXPERIENCE_GAIN 78u
 #define CALCITE_V1_EVENT_PLAYER_LEVEL_CHANGE 79u
+#define CALCITE_V1_EVENT_WORLD_STATE_CHANGE 80u
+#define CALCITE_V1_EVENT_GAME_RULE_CHANGE 81u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -1796,6 +1820,27 @@ CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1PluginLimits) == 16, "CalciteV1PluginLi
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1PluginLimits, memory_bytes) == 0, "CalciteV1PluginLimits.memory_bytes is at 0");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1PluginLimits, stack_bytes) == 8, "CalciteV1PluginLimits.stack_bytes is at 8");
 
+/* A loaded world's time, weather and settings. */
+typedef struct CalciteV1WorldState {
+    int64_t time;
+    int64_t day;
+    uint64_t dimension_type;
+    uint32_t day_length;
+    uint32_t moon_phase;
+    uint32_t difficulty;
+    uint32_t flags;
+    uint32_t reserved[2];
+} CalciteV1WorldState;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1WorldState) == 48, "CalciteV1WorldState is 48 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldState, time) == 0, "CalciteV1WorldState.time is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldState, day) == 8, "CalciteV1WorldState.day is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldState, dimension_type) == 16, "CalciteV1WorldState.dimension_type is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldState, day_length) == 24, "CalciteV1WorldState.day_length is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldState, moon_phase) == 28, "CalciteV1WorldState.moon_phase is at 28");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldState, difficulty) == 32, "CalciteV1WorldState.difficulty is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldState, flags) == 36, "CalciteV1WorldState.flags is at 36");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldState, reserved) == 40, "CalciteV1WorldState.reserved is at 40");
+
 /* What `data_folder_stat` found. */
 typedef struct CalciteV1DataFolderStat {
     uint64_t size;
@@ -2242,6 +2287,11 @@ typedef struct CalciteHostV1 {
     int32_t (*live_block_placed)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len);
     int32_t (*pack_registry_send)(void* host, uint64_t ctx, uint64_t connection, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* folder_ptr, size_t folder_len);
     int32_t (*live_guarded)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
+    int32_t (*world_state)(void* host, uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*world_game_rule)(void* host, uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_move_by)(void* host, uint64_t ctx, uint64_t player, const uint8_t* by_ptr, size_t by_len);
+    int32_t (*inventory_set_virtual_interactive)(void* host, uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
+    int32_t (*connection_resend_chunk)(void* host, uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);
     int32_t (*recipe_stream)(void* host, uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*crafting_transfer)(void* host, uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);
     int32_t (*recipe_holders_stream)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -3279,9 +3329,7 @@ CALCITE_V1_IMPORT("async_udp_listen") int32_t calcite_v1_async_udp_listen(uint64
  * 1024 total. For shaped, shapeless and transmutation recipes, set `player_only` to true to skip
  * automatic crafting and dye mixing. Check player permissions in `craft_item`. The default is
  * false. For a trim, supply a named `pattern` instead of `result`. The server skips recipes with
- * missing patterns. Register the custom recipe and its calcite:jei example through recipe_register
- * after registering the crafting serializer. Raw custom serializer recipes from datapacks retain
- * only their type, so declare their examples through this API. (ID 233)
+ * missing patterns. (ID 233)
  */
 CALCITE_V1_IMPORT("recipe_register") int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len);
 /* Reads the visible textures property of an online player at the last snapshot. Queued changes are
@@ -4158,12 +4206,61 @@ CALCITE_V1_IMPORT("pack_registry_send") int32_t calcite_v1_pack_registry_send(ui
  * needn't be loaded. (ID 421)
  */
 CALCITE_V1_IMPORT("live_guarded") int32_t calcite_v1_live_guarded(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
+/* Reads a loaded world's time, weather, difficulty and settings, with what this call set through
+ * `world_set_*` counted in. The moon follows a time set in this call once it's applied.
+ * `server_tick` gives the game time, which every world shares. Returns `stale_handle` for a world
+ * that isn't loaded, `pending` for one that's still opening, `io_error` for one that couldn't be
+ * opened, `bad_handle` for a handle that isn't a world's, and `wrong_phase` while the plugin
+ * loads. (ID 422)
+ */
+CALCITE_V1_IMPORT("world_state") int32_t calcite_v1_world_state(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+/* Reads a game rule in a loaded world. Worlds share their rules, but `pvp` and `spawn_mobs` give
+ * what `world_set_pvp` and `world_set_spawning` set for this world. Returns `not_found` for a rule
+ * the server doesn't have, or one whose experiment is off, `stale_handle` for a world that isn't
+ * loaded, `pending` for one that's still opening, `io_error` for one that couldn't be opened,
+ * `bad_handle` for a handle that isn't a world's, and `wrong_phase` while the plugin loads. (ID
+ * 423)
+ */
+CALCITE_V1_IMPORT("world_game_rule") int32_t calcite_v1_world_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, uint8_t* out_ptr, size_t out_cap);
+/* Moves a player by a distance in the world they're in, as `/tp @s ~100 ~ ~` does. Their client
+ * adds it to wherever it is by then, and keeps walking and looking around as it was, which
+ * `player_teleport` stops. Otherwise it works like `player_teleport`. (ID 424)
+ */
+CALCITE_V1_IMPORT("player_move_by") int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* by_ptr, size_t by_len);
+/* Lets players move items in a tracked virtual menu, during the call that opens it. `put` and
+ * `take` each have a bit for every slot, the lowest for slot 0: a slot can take items in, give
+ * them out, do both, or stay locked as a button, by whatever click a chest takes. With no bit set,
+ * it's a menu of buttons, as without this call. `inventory_click` still comes before a click and
+ * can cancel it. `virtual_menu` then sends `click` once the items have moved, also for a click
+ * that moved nothing, and `closed` with what the slots held. Those items are the plugin's, so it
+ * saves them at each click: closing the menu gives back only what the cursor carries. `conflict`
+ * for a menu that isn't tracked, `unsupported` for an anvil, `bad_argument` for a bit past the
+ * last slot, and `denied` for another plugin's menu or one that's already open. (ID 425)
+ */
+CALCITE_V1_IMPORT("inventory_set_virtual_interactive") int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
+/* Sends a translated client one chunk it has once more, for one that's better off with the chunk
+ * than with what changed in it. A game up to 1.13.2 works out the light for each block of a
+ * `section_blocks_update` by itself, for example, and stands still for a large floor high above
+ * the ground. After a successful call the chunk goes before those `connection_resend` queued, in
+ * the room the chunks the client's still to get leave, as soon as light has been through what
+ * changed before the call, most often within a few ticks. It's a `level_chunk_with_light` with
+ * what the chunk holds when it's sent, and reaches the plugin as a frame like any other. The
+ * client keeps the chunk meanwhile, so what changes and moves in it is sent as before. Asked for
+ * again while it waits, a chunk goes at most twice, the last time with everything from before the
+ * last call. With 1,024 of them waiting, one more has every chunk the client has sent, as
+ * `connection_resend` does. Nothing is sent for one the client doesn't have, or one more than 33
+ * from the player on either axis. Returns `bad_argument` for a chunk outside the world, `denied`
+ * in `PRIORITY_OBSERVE` or if this plugin didn't claim the connection with `connection_translate`,
+ * `wrong_phase` outside play and on `closed`, `accepted` and auth-provider calls, and
+ * `stale_handle` for another connection. (ID 426)
+ */
+CALCITE_V1_IMPORT("connection_resend_chunk") int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);
 /* Encodes recipes from the active table for modded clients. It includes recipes from loaded packs
  * and plugin declarations that a supported vanilla stream codec can represent. Custom crafting
  * serializers may supply a validated shaped or shapeless example in calcite:jei. Player-only
  * recipes are included. Component-constrained ingredients and custom matchers without an example
  * are omitted. Returns `wrong_phase` before recipes are ready and `budget_exceeded` if the result
- * exceeds 1 MiB. (ID 422)
+ * exceeds 1 MiB. (ID 427)
  */
 CALCITE_V1_IMPORT("recipe_stream") int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint8_t* out_ptr, size_t out_cap);
 /* Queues an atomic transfer of the current client's items into its open vanilla crafting table.
@@ -4171,14 +4268,14 @@ CALCITE_V1_IMPORT("recipe_stream") int32_t calcite_v1_recipe_stream(uint64_t ctx
  * participate. Only successful complete placements change the inventories. The server recomputes
  * the result and sends the menu changes. When a reply channel is supplied, the server appends a
  * byte to the reply prefix, 1 if committed or 0 if refused. An empty channel requests no reply.
- * (ID 423)
+ * (ID 428)
  */
 CALCITE_V1_IMPORT("crafting_transfer") int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);
 /* Encodes the active recipes as vanilla recipe holders, including the recipe types present. Custom
  * crafting serializers may supply a validated shaped or shapeless example in calcite:jei.
  * Player-only recipes are included. Component-constrained ingredients and custom matchers without
  * an example are omitted. Returns `wrong_phase` before recipes are ready and `budget_exceeded` if
- * the result exceeds 1 MiB. (ID 424)
+ * the result exceeds 1 MiB. (ID 429)
  */
 CALCITE_V1_IMPORT("recipe_holders_stream") int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 

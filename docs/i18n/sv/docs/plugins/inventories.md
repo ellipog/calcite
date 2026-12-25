@@ -203,12 +203,13 @@ let worn = try ctx.item_component(edge, damage)    // 5, as NBT
 
 ## Virtuella behållare {#virtual-containers}
 
-En plugin kan öppna en behållarskärm som inte har något block bakom sig, för en meny med knappar. Föremålen i den visas bara: ett klick flyttar aldrig något i menyn eller spelarens inventarium, och när den stängs återställs markören. De här anropen kräver `virtual`, och en spelare i den anropande regionen.
+En plugin kan öppna en behållarskärm som inte har något block bakom sig, för en meny med knappar. Föremålen i den visas bara: ett klick flyttar aldrig något i menyn eller spelarens inventarium, och när den stängs återställs markören, om inte pluginen låter spelare flytta föremål i den. De här anropen kräver `virtual`, och en spelare i den anropande regionen.
 
 | Anrop | Gör | Misslyckas med |
 | --- | --- | --- |
 | `inventory_open_virtual(player, menu, title)` | Öppnar skärmen när anropet har lyckats och returnerar dess inventarium, som du fyller med `inventory_set` i samma anrop. `menu` är `minecraft:generic_9x1` till `minecraft:generic_9x6` (9 till 54 platser), `minecraft:anvil` (3) eller `minecraft:hopper` (5). `title` är en textkomponent. | `unsupported` för en annan meny. `bad_handle` för något som inte är en meny. `denied` i en `"container_open"`- eller `"container_close"`-hanterare. `bad_layout` eller `bad_argument` för titeln. |
 | `inventory_track_virtual(inventory, key)` | Ber i samma anrop om `"virtual_menu"`-händelser om den här skärmen, och returnerar dess vynummer. `key` är ett tal som pluginen väljer för att skilja sina menyer åt. | `bad_argument` för en negativ nyckel. `conflict` när den redan spåras. `denied` för en annan plugins skärm. |
+| `inventory_set_virtual_interactive(inventory, put, take)` | Låter i samma anrop, när skärmen följs, spelare lägga föremål i vissa platser och ta ut dem ur vissa. `put` och `take` har en bit för varje plats, den lägsta för plats 0. | `conflict` när den inte spåras. `unsupported` för ett städ. `bad_argument` för en bit efter den sista platsen. `denied` för en annan plugins skärm, eller en som redan är öppen. |
 | `inventory_edit_virtual(player, view)` | En kopia av den öppna skärmens platser att ändra med `inventory_set`. Alla ändras tillsammans när anropet har lyckats. | `stale_handle` när den skärmen inte är öppen längre. `denied` för en annan plugins. `conflict` när en ändring eller stängning väntar. |
 | `inventory_set_virtual_title(inventory, title)` | Byter titel med en sådan ändring, utan att stänga skärmen. | `unsupported` för ett städ eller en tratt. `denied` för ett inventarium som inte är en ändring. |
 | `inventory_close_virtual(player, view)` | Stänger skärmen, om det fortfarande är den som är öppen. | Som `inventory_edit_virtual`. |
@@ -265,6 +266,8 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 Den begär `commands`, `events`, `persistence`, `virtual` och `world_write`. [Händelser](events.md#blocks-items-and-inventories) har mer om faserna, och om hur `"inventory_click"` kan stoppa ett klick först. Ett andra klick som skickas innan klienten har sett resultatet av det första förs inte vidare: servern skickar om skärmen i stället.
+
+För att spelare ska kunna lägga föremål i en sådan skärm anropar du `inventory_set_virtual_interactive` efter `inventory_track_virtual`. För de två första raderna i en kista är både `put` och `take` `(1u64 << 18) - 1`, och alla andra platser förblir knappar. Föremål flyttas där som i en kista, och `"virtual_menu"` kommer efter varje klick med platserna som klicket lämnade dem. Föremålen i de platserna är pluginens, så spara dem vid varje klick. När skärmen stängs får spelarna bara tillbaka det markören håller, och `closed` har platserna en gång till.
 
 ## Ge ett helt paket {#giving-a-whole-kit}
 

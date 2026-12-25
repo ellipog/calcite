@@ -1,6 +1,6 @@
 ---
 title: Inventarios y objetos
-description: Funciones de calcite_v1 del grupo de inventarios.
+description: Lee y modifica inventarios, crea objetos y abre menús sin ningún bloque detrás.
 ---
 
 # Inventarios y objetos
@@ -258,13 +258,33 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 
 Devuelve 0 si la operación se completa correctamente.
 
+## inventory_set_virtual_interactive
+
+Permite a los jugadores mover objetos en un menú virtual en seguimiento, durante la llamada que lo abre. `put` y `take` tienen un bit por cada ranura, el más bajo para la ranura 0: una ranura puede aceptar objetos, darlos, hacer las dos cosas o quedar bloqueada como un botón, con cualquier clic que acepte un cofre. Sin ningún bit, es un menú de botones, como sin esta llamada. `inventory_click` sigue llegando antes de cada clic y puede cancelarlo. Después `virtual_menu` envía `click` cuando los objetos ya se han movido, también si el clic no movió nada, y `closed` con lo que había en las ranuras. Esos objetos son del plugin, así que debe guardarlos en cada clic: al cerrar el menú solo se devuelve lo que lleva el cursor. `conflict` para un menú sin seguimiento, `unsupported` para un yunque, `bad_argument` para un bit más allá de la última ranura y `denied` para el menú de otro plugin o uno que ya está abierto.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 425 | 1.25 | region, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | El inventario devuelto por `inventory_open_virtual`. |
+| `put` | `u64` | Las ranuras en las que los jugadores pueden poner objetos. |
+| `take` | `u64` | Las ranuras de las que los jugadores pueden sacar objetos. |
+
+Devuelve 0 si la operación se completa correctamente.
+
 ## crafting_transfer
 
 Mueve los objetos del cliente a la mesa de trabajo abierta en una transacción atómica. Se llama desde un manejador de cargas en juego. Solo utiliza los nueve espacios de entrada y los 36 del inventario principal. Un traslado completo actualiza ambos inventarios y el resultado. Si se indica un canal de respuesta del plugin, la respuesta añade 1 si se aplicó o 0 si se rechazó.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 423 | 1.23 | net | `world_write` | `modded_clients` | independiente de la versión del protocolo |
+| 428 | 1.27 | net | `world_write` | `modded_clients` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);

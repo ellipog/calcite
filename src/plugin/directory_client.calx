@@ -15,8 +15,8 @@ module plugin.directory_client
 import directory.remote_blobs.{base_problem}
 import plugin.directory_index.{Directory, INDEX_BYTES_MAX, Index, IndexProblem, KEYS_BYTES_MAX, Release, VerifiedBlob, VerifiedFile, download_limit}
 import plugin.directory_seen.{Refusal, accept_index}
-import server.build_info.{BUILD_TAG}
-import server.i18n.{Locale, plugin_directory_bad_blob, plugin_directory_bad_source, plugin_directory_below_floor, plugin_directory_changed, plugin_directory_expired, plugin_directory_no_download, plugin_directory_not_set_up, plugin_directory_not_text, plugin_directory_rollback, plugin_directory_state, plugin_directory_status, plugin_directory_too_long, plugin_directory_unreachable, plugin_directory_untrusted}
+import server.build_info.{BUILD_DATE, BUILD_TAG}
+import server.i18n.{Locale, plugin_directory_bad_blob, plugin_directory_bad_source, plugin_directory_below_floor, plugin_directory_busy, plugin_directory_changed, plugin_directory_expired, plugin_directory_no_download, plugin_directory_not_set_up, plugin_directory_not_text, plugin_directory_rollback, plugin_directory_state, plugin_directory_status, plugin_directory_too_long, plugin_directory_unreachable, plugin_directory_untrusted}
 import std.fs.{File, create_new}
 import std.http
 import std.http.{Header, Version}
@@ -29,6 +29,8 @@ const READ_MS: u32 = 30000
 const DOCUMENT_MS: u32 = 120000
 // A bundle may be up to 64 MiB, so its whole download gets longer.
 const BLOB_MS: u32 = 1800000
+// The longest wait a busy directory may ask for that's told as one, in seconds.
+const RETRY_MAX: i64 = 3600
 // A directory behind a CDN may redirect once or twice; more is a loop.
 const REDIRECTS: u32 = 3
 
@@ -64,6 +66,9 @@ pub enum FetchProblem {
     Unreachable(String, String)
     /// A file was answered with this HTTP status, not 200: which, and the status.
     Status(String, u32)
+    /// The directory was too busy to give a file, and said in how many seconds to ask again:
+    /// which file, and the seconds.
+    Busy(String, i64)
     /// A file is longer than Calcite reads: which, and the most bytes it reads.
     TooLong(String, u64)
     /// A document isn't UTF-8 text: which.
@@ -84,6 +89,7 @@ impl FetchProblem {
             FetchProblem.BadSource(why) => why.copy(),
             FetchProblem.Unreachable(file, why) => "can't fetch {file}: {why}",
             FetchProblem.Status(file, status) => "{file} was answered with HTTP {status}",
+            FetchProblem.Busy(file, seconds) => "the directory is too busy for {file}: try again in {seconds} s",
             FetchProblem.TooLong(file, max) => "{file} is longer than {max} bytes",
             FetchProblem.NotText(file) => "{file} isn't UTF-8 text",
             FetchProblem.Refused(Refusal.Untrusted(p)) => "not trusted: {p.describe()}",
@@ -101,6 +107,7 @@ impl FetchProblem {
             FetchProblem.BadSource(why) => plugin_directory_bad_source(loc, why.copy()),
             FetchProblem.Unreachable(file, why) => plugin_directory_unreachable(loc, file.copy(), why.copy()),
             FetchProblem.Status(file, status) => plugin_directory_status(loc, file.copy(), status),
+            FetchProblem.Busy(_, seconds) => plugin_directory_busy(loc, seconds),
             FetchProblem.TooLong(file, max) => plugin_directory_too_long(loc, file.copy(), max),
             FetchProblem.NotText(file) => plugin_directory_not_text(loc, file.copy()),
             FetchProblem.Refused(Refusal.Untrusted(p)) => match p {
@@ -130,11 +137,21 @@ pub fn clock_floor(wall: i64, build: i64) -> i64 {
     return wall.max(build)
 }
 
-/// The time this build's release tag dates it, or 0 for a build without a dated tag, such as a
-/// local one. It comes from the tag the release was stamped with, never from when it was compiled,
-/// so two builds of one release are the same.
+/// The time this build's release tag dates it, or its commit's time where the tag has no date, as
+/// `v1.0.0` hasn't (CAL-3272). 0 for a local build. It comes from what the release was stamped with,
+/// never from when it was compiled, so two builds of one release are the same.
 pub fn build_time() -> i64 {
-    return tag_time(String(BUILD_TAG))
+    return stamped_time(String(BUILD_TAG), String(BUILD_DATE))
+}
+
+/// `build_time` for a build stamped with `tag` and its commit's time, `date`.
+pub fn stamped_time(tag: String, date: String) -> i64 {
+    let dated = tag_time(tag)
+    if dated > 0 {
+        return dated
+    }
+    let at = Timestamp.parse_iso(date) else return 0
+    return at.unix_ms / 1000
 }
 
 /// The start, in UTC, of the day a release tag ends with: `nightly-2026-12-10` and
@@ -182,12 +199,24 @@ fn fetch(source: Source, file: own String, limit: u64, total_ms: u32) -> List<u8
         err(e) => fail FetchProblem.Unreachable(file, "{e}"),
     }
     if resp.status != 200 {
-        fail FetchProblem.Status(file, resp.status)
+        fail refused(file, resp.status, resp.header(String("Retry-After")))
     }
     if u64(resp.body.len()) > limit {
         fail FetchProblem.TooLong(file, limit)
     }
     return resp.body
+}
+
+// Why `file` was answered with `status`, not 200, and `retry_after`.
+fn refused(file: String, status: u32, retry_after: String?) -> FetchProblem {
+    if status == 503 or status == 429 {
+        if let seconds = i64.parse(retry_after.copy() ?? String()) {
+            if seconds >= 1 and seconds <= RETRY_MAX {
+                return FetchProblem.Busy(file.copy(), seconds)
+            }
+        }
+    }
+    return FetchProblem.Status(file.copy(), status)
 }
 
 fn fetch_text(source: Source, file: str, limit: usize) -> String ! FetchProblem {
@@ -261,7 +290,7 @@ fn stream_bundle(source: Source, file: String, limit: u64, part: File) ! FetchPr
         err(e) => fail FetchProblem.Unreachable(file.copy(), "{e}"),
     }
     if head.status != 200 {
-        fail FetchProblem.Status(file.copy(), head.status)
+        fail refused(file, head.status, head.header(String("Retry-After")))
     }
     if let length = u64.parse(head.header(String("Content-Length")) ?? String()) {
         if length > limit {

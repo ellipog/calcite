@@ -1,6 +1,6 @@
 ---
 title: 协议和连接
-description: calcite_v1 网络组中的函数。
+description: 读取、更改和发送原始数据包，使用自定义载荷通道，并决定谁可以登录。
 ---
 
 # 协议和连接
@@ -603,5 +603,25 @@ int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const u
 | `connection` | [`handle:connection`](README.md#handles) | 连接。 |
 | `registry` | `str` | 注册表的名称，例如 `mymod:gem_type`。 |
 | `folder` | `str` | 每个命名空间中的文件夹，例如 `mymod/gem_type`。 |
+
+成功时返回 0。
+
+## connection_resend_chunk
+
+将转译客户端已有的单个区块再发送一次，用于收到整个区块比收到其中的变化更合适的客户端。例如，1.13.2 及更早的游戏会自行为 `section_blocks_update` 中的每个方块计算光照，遇到远高于地面的大片地板时会卡住不动。调用成功后，该区块会排在 `connection_resend` 加入队列的区块之前，占用尚未收到的区块留下的空位，在光照处理完调用之前的变化后立即发送，多数情况下在几刻之内。它是一个 `level_chunk_with_light`，内容为发送时区块中的内容，并像其他包一样作为帧到达插件。在此期间客户端保留该区块，因此其中的变化和移动照常发送。在等待期间再次请求的区块最多发送两次，最后一次包含最后一次调用之前的所有变化。已有 1,024 个区块在等待时，再请求一个会像 `connection_resend` 那样发送客户端拥有的所有区块。对于客户端没有的区块，或在任一轴上距玩家超过 33 的区块，不会发送任何内容。对于世界之外的区块返回 `bad_argument`。在 `PRIORITY_OBSERVE` 中或本插件未用 `connection_translate` 接管该连接时返回 `denied`，在 play 之外以及 `closed`、`accepted` 和身份验证提供者调用中返回 `wrong_phase`，其他连接返回 `stale_handle`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 426 | 1.26 | net | `raw_packets` | `raw_packets` | 绑定协议版本 |
+
+```c
+int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 由本插件接管的当前连接。 |
+| `chunk_x` | `i32` | 区块的 X 坐标，即方块 X 除以 16 并向下取整。 |
+| `chunk_z` | `i32` | 区块的 Z 坐标。 |
 
 成功时返回 0。

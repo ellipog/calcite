@@ -6,10 +6,17 @@ import std.fs.{Kind, kind, make_dir_all}
 import std.path
 import std.sqlite.{Backup, Cancellation, Database as Connection, Limit, SqliteError, Statement, Value}
 import std.text.mutf8
-import std.thread.{Task, set_name as thread_name}
+import std.thread.{Task, set_name as thread_name, sleep}
 
 pub const MAX_STATEMENT: usize = 1048576
 pub const MAX_PARAMS: usize = 1024
+
+// How long a statement may hold up the worker that every plugin's files and statements share. The
+// first counts only the time the worker runs, so a statement isn't stopped because the machine is
+// busy. One that runs without end is. The second counts the time that passes, for one that waits,
+// as on a slow disk. A wait for a lock ends by the busy timeout.
+const RUN_MS: u32 = 500
+const TAKE_MS: u32 = 5000
 
 struct Watch {
     token: Cancellation
@@ -101,11 +108,25 @@ fn new_file(file: String) -> Connection ! SqliteError {
 @handle
 pub struct Database {
     db: Connection
+    run_ms: u32 = RUN_MS
+    take_ms: u32 = TAKE_MS
+    stall_ns: u64 = 0
 }
 
 impl Database {
     pub fn open(file: String) -> Database ! String {
         return Database { db: try connect(file, true) }
+    }
+
+    /// Makes each statement stand still for so long before its first step, as on a machine that's too
+    /// busy to run it.
+    pub fn stall_for_test(mut self, stall_ns: u64) {
+        self.stall_ns = stall_ns
+    }
+
+    pub fn limits_for_test(mut self, run_ms: u32, take_ms: u32) {
+        self.run_ms = run_ms
+        self.take_ms = take_ms
     }
 
     pub fn in_transaction(self) -> bool {
@@ -144,7 +165,7 @@ impl Database {
         if sql.contains("\u{0}") or sql.len() > MAX_STATEMENT {
             fail String("invalid SQL")
         }
-        let token = match self.db.set_progress(timeout_ms: 500) {
+        let token = match self.db.set_progress(timeout_ms: self.take_ms, cpu_ms: self.run_ms) {
             ok(t) => t,
             err(e) => fail e.message,
         }
@@ -158,6 +179,7 @@ impl Database {
         match self.db.prepare(statement) {
             err(e) => error = some(if e.code == 21 { String("expected one SQL statement") } else { e.message }),
             ok(stmt) => {
+                if self.stall_ns > 0 { unsafe { sleep(self.stall_ns) } }
                 match run(stmt, statement, params, max_bytes) {
                     ok(r) => rows = r,
                     err(e) => error = some(e),

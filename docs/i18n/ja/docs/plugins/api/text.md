@@ -1,6 +1,6 @@
 ---
 title: テキスト
-description: calcite_v1 の text グループの関数。
+description: 色、スタイル、クリック操作を含むマークアップを Minecraft のテキストに変換し、テキストから文字だけを取り出します。
 ---
 
 # テキスト

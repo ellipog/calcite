@@ -1,6 +1,6 @@
 ---
 title: Jugadores
-description: Funciones de calcite_v1 del grupo de jugadores.
+description: Busca jugadores, lee su nombre y ubicación, y envíales mensajes, teletranspórtalos, cúralos o modifícalos.
 ---
 
 # Jugadores
@@ -1213,5 +1213,24 @@ int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* so
 | `at` | [`layout:Vec3`](types.md#vec3) | En qué punto del mundo del jugador. |
 | `volume` | `f32` | Volumen, 1 para el normal. |
 | `pitch` | `f32` | Tono, 1 para el normal. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_move_by
+
+Mueve a un jugador una distancia dentro del mundo en el que está, como hace `/tp @s ~100 ~ ~`. Su cliente la suma al punto donde esté en ese momento y sigue caminando y mirando como antes, algo que `player_teleport` interrumpe. Por lo demás funciona como `player_teleport`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 424 | 1.24 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* by_ptr, size_t by_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `by` | [`layout:Vec3`](types.md#vec3) | Cuánto en cada eje. |
 
 Devuelve 0 si la operación se completa correctamente.

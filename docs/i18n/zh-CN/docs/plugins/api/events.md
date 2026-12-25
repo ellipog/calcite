@@ -1,6 +1,6 @@
 ---
 title: 事件
-description: calcite_v1 的所有事件，以及其处理器运行的作用域和事件字段。
+description: 插件可以处理的所有事件，例如玩家加入或方块被破坏，以及各事件的字段和是否可以取消。
 ---
 
 # 事件
@@ -931,7 +931,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `button` | `i32` | 否 | 鼠标按键或快捷栏按键。 可选。 |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | 否 | 点击执行的操作。 可选。 |
 | `carried` | `item` | 否 | 光标上的物品堆，为空时省略。 可选。 |
-| `inventory` | [`handle:inventory`](README.md#handles) | 否 | 按菜单槽位顺序排列的只读快照，仅在本次回调中有效。 可选。 |
+| `inventory` | [`handle:inventory`](README.md#handles) | 否 | 按菜单槽位顺序排列的只读快照，仅在本次回调中有效。`click` 时先是菜单的槽位，然后是玩家的槽位。`closed` 时只有菜单自己的槽位，且仅当玩家可以在菜单中移动物品时才有。 可选。 |
 
 ## block_break_check
 
@@ -1036,7 +1036,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `item` | `item` | 否 | 物品堆叠。 |
 | `sneaking` | `bool` | 否 | 服务器是否认为玩家正在潜行。 |
 | `handled` | `bool` | 是 | 设为 true 可替代正常使用。服务器保留物品，只应用指定的冷却时间。 |
-| `cooldown_ticks` | `i32` | 是 | 替代使用时，0 表示无冷却，1 到 72000 表示物品原冷却组的游戏刻数。 |
+| `cooldown_ticks` | `i32` | 是 | 1 到 72000 表示为物品的原冷却组开始相应游戏刻数的冷却，无论是否替代使用。冷却从使用开始时计算，并取代物品自身的冷却。0 表示不开始冷却，正常使用仍保留物品自身的冷却。 |
 
 ## player_crafted
 
@@ -1217,3 +1217,34 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `old_level` | `i32` | 否 | 之前的等级。 |
 | `new_level` | `i32` | 否 | 现在的等级。 |
+
+## world_state_change
+
+世界的时间被改动，时钟开始或停止，或其天气、难度、PvP 或生物生成与之前不同，无论原因为何。时间流逝不会触发。在下一个插件屏障处按更改发生的顺序送达，每个世界的每个字段一个事件，期间的多次更改合并为一个。`weather_change` 可以事先拒绝天气变化。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 80 | 1.23 | global | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `what` | [`enum:WorldStateField`](types.md#worldstatefield) | 否 | 改变的内容。 |
+| `cause` | [`enum:StateCause`](types.md#statecause) | 否 | 改变它的原因，有多个时为最后一个。 |
+| `before` | `i64` | 否 | 之前的值，含义由 `what` 决定。 |
+| `after` | `i64` | 否 | 改变后的值。走动中的时钟此后可能已继续前进。 |
+
+## game_rule_change
+
+某条游戏规则有了新值。在下一个插件屏障处送达，与 `world_state_change` 一起按顺序排列，期间的多次更改合并为一个。将规则设为其已有的值不会触发。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 81 | 1.23 | global | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `rule` | `str` | 否 | 规则的 ID，例如 `minecraft:keep_inventory`。 |
+| `cause` | [`enum:StateCause`](types.md#statecause) | 否 | 改变它的原因，有多个时为最后一个。 |
+| `before` | `str` | 否 | 之前的值：`true`、`false` 或整数。 |
+| `after` | `str` | 否 | 现在的值。 |

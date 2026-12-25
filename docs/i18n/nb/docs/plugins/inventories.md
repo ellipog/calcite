@@ -203,12 +203,13 @@ let worn = try ctx.item_component(edge, damage)    // 5, as NBT
 
 ## Virtuelle beholdere {#virtual-containers}
 
-En plugin kan åpne et beholdervindu uten en blokk bak, for eksempel en meny med knapper. Items i det vises bare fram. Et klikk flytter aldri noe i menyen eller i spillerens inventar, og når vinduet lukkes, får markøren tilbake det den holdt. Kallene krever `virtual` og en spiller i regionen som gjør kallet.
+En plugin kan åpne et beholdervindu uten en blokk bak, for eksempel en meny med knapper. Items i det vises bare fram. Et klikk flytter aldri noe i menyen eller i spillerens inventar, og når vinduet lukkes, får markøren tilbake det den holdt, med mindre pluginen lar spillere flytte items i det. Kallene krever `virtual` og en spiller i regionen som gjør kallet.
 
 | Kall | Hva det gjør | Mulige feil |
 | --- | --- | --- |
 | `inventory_open_virtual(player, menu, title)` | Åpner vinduet når kallet har lyktes, og returnerer inventaret. Fyll det med `inventory_set` i samme kall. `menu` er `minecraft:generic_9x1` til `minecraft:generic_9x6` (9 til 54 plasser), `minecraft:anvil` (3) eller `minecraft:hopper` (5). `title` er en tekstkomponent. | `unsupported` for en annen meny. `bad_handle` for noe som ikke er en meny. `denied` i en håndterer for `"container_open"` eller `"container_close"`. `bad_layout` eller `bad_argument` for tittelen. |
 | `inventory_track_virtual(inventory, key)` | Ber i samme kall om `"virtual_menu"`-hendelser for vinduet og returnerer visningsnummeret. `key` er et tall pluginen velger for å skille menyene sine fra hverandre. | `bad_argument` for en negativ nøkkel. `conflict` når vinduet allerede spores. `denied` for vinduet til en annen plugin. |
+| `inventory_set_virtual_interactive(inventory, put, take)` | Lar i samme kall, når vinduet spores, spillere legge items i noen plasser og ta dem ut av noen. `put` og `take` har én bit for hver plass, den laveste for plass 0. | `conflict` når vinduet ikke spores. `unsupported` for en ambolt. `bad_argument` for en bit etter den siste plassen. `denied` for vinduet til en annen plugin, eller et som allerede er åpent. |
 | `inventory_edit_virtual(player, view)` | En kopi av plassene i det åpne vinduet, som du endrer med `inventory_set`. Alle endres samtidig når kallet har lyktes. | `stale_handle` når vinduet ikke er åpent lenger. `denied` for vinduet til en annen plugin. `conflict` når en redigering eller lukking allerede venter. |
 | `inventory_set_virtual_title(inventory, title)` | Endrer tittelen gjennom en slik redigering, uten å lukke vinduet. | `unsupported` for en ambolt eller en trakt. `denied` for et inventar som ikke er en redigering. |
 | `inventory_close_virtual(player, view)` | Lukker vinduet hvis det fortsatt er det som er åpent. | Som `inventory_edit_virtual`. |
@@ -265,6 +266,8 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 Den ber om `commands`, `events`, `persistence`, `virtual` og `world_write`. På siden [Hendelser](events.md#blocks-items-and-inventories) kan du lese mer om fasene og om hvordan `"inventory_click"` kan stoppe et klikk først. Et nytt klikk som ble sendt før klienten så resultatet av det første, går ikke videre til pluginen. Serveren sender i stedet vinduet på nytt.
+
+Skal spillere kunne legge items i et slikt vindu, kaller du `inventory_set_virtual_interactive` etter `inventory_track_virtual`. For de to øverste radene i en kiste er både `put` og `take` `(1u64 << 18) - 1`, og alle andre plasser er fortsatt knapper. Items flyttes der som i en kiste, og `"virtual_menu"` kommer etter hvert klikk med plassene slik klikket etterlot dem. Det som ligger i de plassene, er pluginens, så lagre det ved hvert klikk. Når vinduet lukkes, får spillerne bare tilbake det markøren holder, og `closed` har plassene en gang til.
 
 ## Gi et helt utstyrssett {#giving-a-whole-kit}
 

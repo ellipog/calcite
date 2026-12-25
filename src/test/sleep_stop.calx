@@ -1,0 +1,498 @@
+module test.sleep_stop
+
+// The supervisor of a server that goes to sleep (`server.sleep`, D2663), with a server played here, so
+// what happens on the way there can be told exactly when to: somebody joins, `stop` is typed, SIGTERM or
+// SIGUSR2 comes or it crashes, each after it said it's `sleeping` and before it's `asleep`; it ends
+// badly, its process stays, or it never gets there. No server is started before the last one's process
+// is gone, with a signal held back from its supervisor, or behind another local socket than the last.
+// Somebody who joins once it's asleep starts one too.
+// Once it's asleep, a connection is answered the server list once and closed as it asks again, and one
+// that says nothing is closed after 30 seconds, both by the loop in `doze.c` and by the gate where that
+// can't be. Skipped on Windows, which has no supervisor.
+import protocol.codec.{Codec}
+import protocol.frame.{frame}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{PROTOCOL_VERSION}
+import protocol.state.{State}
+import protocol.status.{ServerboundStatusRequest}
+import server.doze.{doze_stage, woken}
+import server.proxy.{packet_bytes}
+import server.restart.{CONSOLE_CHANNEL}
+import server.sleep.{Slept, asleep_line}
+import server.supervisor.{SleepLimits, supervise}
+import std.env.{args, os, variable}
+import std.fs.{is_file, list, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
+import std.net.{Conn, Event, Net}
+import std.process.{Child, Command, Stdio, current_exe, exit}
+import std.signal.{handle}
+import std.thread.{Task, sleep}
+import std.time.{Instant}
+
+const CASE: str = "CALCITE_SLEEP_STOP"
+
+// The longest anything's waited for, in ms, and the limits the supervisor has here.
+const WAIT_MS: u64 = 20000
+const STOP_MS: u64 = 3000
+const GONE_MS: u64 = 4000
+
+// How long a process that ends late stays, under `GONE_MS`.
+const LATE_MS: u64 = 1000
+
+const STATUS: str = "\{\"description\":\"Asleep\"\}"
+
+const CASES: [str; 13] = ["login", "login asleep", "stop", "SIGTERM", "SIGUSR2", "crash", "bad end", "late end", "no end", "hang", "a stop after all", "asked and silent", "asked and silent, at the gate"]
+
+// The most memory a supervisor has that waits in `doze.c`, in kB. The whole program has some 11000.
+const DOZE_KB: i64 = 2000
+
+fn ms_since(t: Instant) -> u64 {
+    return unsafe { Instant.now() }.nanos_since(t) / 1000000
+}
+
+fn rest(ms: u64) {
+    unsafe { sleep(ms * 1000000) }
+}
+
+fn until_file(name: String, what: String) {
+    let began = unsafe { Instant.now() }
+    while not is_file(name.copy()) {
+        if ms_since(began) > WAIT_MS {
+            panic("{what}: no {name}")
+        }
+        rest(5)
+    }
+}
+
+// Whether the process `pid` is there.
+fn runs(pid: String) -> bool {
+    return match Command.new(String("kill")).args([String("-0"), pid.copy()]).stderr(Stdio.Null).status() {
+        ok(s) => s.success(),
+        err(_) => false,
+    }
+}
+
+// The line of `/proc/PID/status` that begins with `name`, without that, or none where there is none.
+fn status_line(pid: String, name: str) -> String? {
+    if let ok(some(text)) = read_text("/proc/{pid}/status") {
+        for line in text.lines() {
+            if line.starts_with(name) {
+                return some(line[name.len()..].trim())
+            }
+        }
+    }
+    return none
+}
+
+// Whether the process `pid` holds a signal back. It does for a moment as it starts another.
+fn holds_back(pid: String) -> bool {
+    let began = unsafe { Instant.now() }
+    while let held = status_line(pid.copy(), "SigBlk:") {
+        if held.replace("0", "").is_empty() {
+            return false
+        }
+        if ms_since(began) > 1000 {
+            return true
+        }
+        rest(5)
+    }
+    return false
+}
+
+fn say(net: Net, control: Conn, line: String) {
+    net.write(control, "{line}\n".to_bytes())
+    _ = net.drain(1000)
+}
+
+// The server, as far as the supervisor knows one: the first goes to sleep as the case has it, once
+// it's told to go on; and the next, where there's one, says whether the first is gone, and stops.
+fn play(case: String, channel: i64, console: i64, gate: String) -> never {
+    // As a server does: a signal to the supervisor's process group is no end to it.
+    handle()
+    let net = Net.new()!
+    let control = net.adopt(channel)!
+    let me = "{unsafe { getpid() }}"
+    say(net, control, "beat {me} 0")
+    if is_file(String("first.txt")) {
+        let first = read_text(String("first.txt"))! ?? String()
+        let found = if runs(first) {
+            "started beside it"
+        } else if holds_back(status_line(String("self"), "PPid:") ?? String()) {
+            "alone, with a signal held back from its supervisor"
+        } else if (read_text(String("gate.txt"))! ?? String()) != gate {
+            "alone, behind another socket"
+        } else {
+            "alone"
+        }
+        write_text(String("second.txt"), found)!
+        say(net, control, String("stopping"))
+        say(net, control, String("exit 0"))
+        exit(0)
+    }
+    write_text(String("gate.txt"), gate)!
+    write_text(String("first.txt"), me)!
+    say(net, control, String("sleeping"))
+    say(net, control, String("stopping"))
+    if case == "stop" {
+        let typed = net.adopt(console)!
+        net.write(typed, "stop\n".to_bytes())
+        _ = net.drain(1000)
+    }
+    write_text(String("sleeping.txt"), "")!
+    until_file(String("go.txt"), case.copy())
+    if case == "crash" {
+        exit(101)
+    }
+    if case == "hang" {
+        // It's ended by the SIGKILL after the SIGQUIT, which a system can take minutes to write the core
+        // dump of a big program for.
+        _ = unsafe { signal(3, 1) }
+        rest(WAIT_MS * 3)
+        exit(0)
+    }
+    say(net, control, asleep_line(Slept { status: some(String(STATUS)) }))
+    if case == "a stop after all" {
+        say(net, control, String("exit 0"))
+    }
+    if case == "bad end" {
+        exit(3)
+    }
+    if case == "late end" or case == "no end" {
+        // All the supervisor hears it by closes, and the process stays.
+        net.close(control, 0)
+        _ = net.drain(1000)
+        _ = unsafe { close(2) }
+        rest(if case == "late end" { LATE_MS } else { WAIT_MS * 3 })
+    }
+    exit(0)
+}
+
+extern "C" {
+    fn signal(number: i32, how: usize) -> usize
+    fn getpid() -> i32
+    fn close(descriptor: i32) -> i32
+}
+
+// This program again, as the supervisor or the server it starts.
+fn child(case: String) -> never {
+    let all = args()
+    var channel: i64? = none
+    var console: i64 = -1
+    var gate = String()
+    for i in 0..all.len() {
+        if all[i] == "--gated" {
+            channel = i64.parse(all[i + 1])
+        } else if all[i] == "--gate-socket" {
+            gate = all[i + 1].copy()
+        } else if all[i].starts_with(CONSOLE_CHANNEL) {
+            console = i64.parse(all[i][CONSOLE_CHANNEL.len()..]) ?? -1
+        }
+    }
+    if let c = channel {
+        play(case, c, console, gate)
+    }
+    supervise(current_exe(), ["sleep_stop"], woken(), SleepLimits { stop_ms: STOP_MS, gone_ms: GONE_MS, dozes: not case.ends_with("at the gate") })
+}
+
+// A supervisor whose server is going to sleep, and a client of its own.
+struct Going {
+    case: String
+    dir: String
+    port: u16
+    supervisor: Child
+    net: Net
+}
+
+fn opening(intention: ClientIntent) -> List<u8> {
+    return frame(packet_bytes(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: intention }, State.Handshake))!
+}
+
+impl Going {
+    // Once more on another port where something else on the machine took the one that was free.
+    fn start(root: String, case: str) -> Going {
+        for n in 0..5 {
+            let g = Going.start_in("{root}/{case.replace(" ", "-").replace(",", "")}-{n}", case)
+            if not g.said().contains("can't listen on port") { return g }
+            g.supervisor.kill_tree()
+        }
+        panic("{case}: no port stays free")
+    }
+
+    fn start_in(dir: own String, case: str) -> Going {
+        make_dir_all(dir.copy())!
+        let net = Net.new()!
+        let port = net.listen(String("127.0.0.1"), 0)!
+        _ = net.stop_listening(port)
+        write_text("{dir}/server.properties", "server-ip=127.0.0.1\nserver-port={port}\n")!
+        write_text("{dir}/calcite.properties", "deep-sleep=true\ncrash-loop-limit=10\nlanguage=en\n")!
+        let supervisor = Command.new(current_exe()).arg("sleep_stop").env(String(CASE), String(case)).dir(dir.copy()).stdin(Stdio.Pipe).stdout(Stdio.File("{dir}/out.txt")).stderr(Stdio.Stdout).own_group().spawn()!
+        let g = Going { case: String(case), dir: dir, port: port, supervisor: supervisor, net: net }
+        until_file("{g.dir}/sleeping.txt", String(case))
+        return g
+    }
+
+    fn said(self) -> String {
+        return match read_text("{self.dir}/out.txt") {
+            ok(some(t)) => t,
+            _ => String(),
+        }
+    }
+
+    fn fail_with(self, why: String) -> never {
+        self.supervisor.kill_tree()
+        panic("{self.case}: {why}\n{self.said()}")
+    }
+
+    fn go_on(self) {
+        write_text("{self.dir}/go.txt", "")!
+    }
+
+    fn until_said(self, text: str) {
+        let began = unsafe { Instant.now() }
+        while not self.said().contains(text) {
+            if ms_since(began) > WAIT_MS {
+                self.fail_with("never said {text}")
+            }
+            rest(5)
+        }
+    }
+
+    // Till the supervisor waits in `doze.c`, where it can.
+    fn until_dozes(self) {
+        if os() != "linux" {
+            return
+        }
+        let began = unsafe { Instant.now() }
+        while (i64.parse((status_line("{self.supervisor.id()}", "VmRSS:") ?? String()).replace("kB", "").trim()) ?? i64.MAX) > DOZE_KB {
+            if ms_since(began) > WAIT_MS {
+                self.fail_with(String("the supervisor never dozed"))
+            }
+            rest(5)
+        }
+    }
+
+    // Connects and sends `bytes`, and waits till they've gone.
+    fn connect(self, bytes: List<u8>) -> Conn {
+        let c = self.net.connect(String("127.0.0.1"), self.port)!
+        var events = List<Event>()
+        let began = unsafe { Instant.now() }
+        loop {
+            self.net.poll(20, mut events)
+            for e in events {
+                if e == Event.Connected(c) {
+                    self.net.write(c, bytes)
+                    _ = self.net.drain(1000)
+                    return c
+                }
+            }
+            if ms_since(began) > WAIT_MS {
+                self.fail_with(String("the gate took no connection"))
+            }
+        }
+    }
+
+    // How many packets each of `clients` is sent till it's closed, and after how long that is.
+    fn until_closed(self, clients: List<Conn>, most_ms: u64) -> List<(usize, u64)> {
+        var codecs = List<Codec>()
+        var got: List<(usize, u64)> = [(0, 0); clients.len()]
+        for _ in clients {
+            codecs.push(Codec.new())
+        }
+        var events = List<Event>()
+        var open = clients.len()
+        let began = unsafe { Instant.now() }
+        while open > 0 {
+            if ms_since(began) > most_ms {
+                self.fail_with("{open} still connected after {most_ms} ms: {got}")
+            }
+            self.net.poll(20, mut events)
+            for e in events {
+                for i in 0..clients.len() {
+                    let c = clients[i]
+                    if e == Event.Received(c) or e == Event.Closed(c) {
+                        _ = codecs[i].read_from(self.net, c)
+                        while let ok(some(_)) = codecs[i].next() {
+                            got[i].0 += 1
+                        }
+                    }
+                    if e == Event.Closed(c) {
+                        got[i].1 = ms_since(began)
+                        open -= 1
+                    }
+                }
+            }
+        }
+        return got
+    }
+
+    // How many times one that sends `bytes` is answered before it's closed.
+    fn answers(self, bytes: List<u8>) -> usize {
+        return self.until_closed([self.connect(bytes)], WAIT_MS)[0].0
+    }
+
+    // The supervisor ends with status 0, and what the second server found, or none where there was
+    // to be none.
+    fn ends(self, second: String?) {
+        let status = self.supervisor.wait_timeout(WAIT_MS) ?? self.fail_with(String("the supervisor never ended"))
+        if not status.success() {
+            self.fail_with("the supervisor ended with {status}")
+        }
+        let file = "{self.dir}/second.txt"
+        let found = if is_file(file.copy()) { read_text(file)! } else { none }
+        if found != second {
+            self.fail_with("the second server says {found}, not {second}")
+        }
+    }
+
+    // How many crash reports there are, and that one says `why`.
+    fn reported(self, why: str) {
+        var said = String()
+        if let ok(names) = list("{self.dir}/crash-reports") {
+            for name in names {
+                said.push_str(read_text("{self.dir}/crash-reports/{name}")! ?? String())
+            }
+        }
+        if not said.contains(why) or self.said().split("**** The server crashed").len() != 2 {
+            self.fail_with("not one crash, for {why}:\n{said}")
+        }
+    }
+}
+
+struct Checked {
+    root: String
+    case: str
+}
+
+impl Task for Checked {
+    fn run(own self) {
+        let g = Going.start(self.root, self.case)
+        let alone = some(String("alone"))
+        match self.case {
+            "login" => {
+                _ = g.connect(opening(ClientIntent.Login))
+                g.go_on()
+                g.ends(alone)
+                g.until_said("A player is joining, so the server wakes up")
+            },
+            "login asleep" => {
+                g.go_on()
+                g.until_said("The server is asleep")
+                g.until_dozes()
+                _ = g.connect(opening(ClientIntent.Login))
+                g.ends(alone)
+                g.until_said("A player is joining, so the server wakes up")
+            },
+            "stop" => {
+                g.go_on()
+                g.ends(none)
+            },
+            "SIGTERM" => {
+                g.supervisor.signal(15)!
+                rest(300)
+                g.go_on()
+                g.ends(none)
+            },
+            "SIGUSR2" => {
+                _ = Command.new(String("kill")).args([String("-USR2"), "{g.supervisor.id()}"]).status()!
+                rest(300)
+                g.go_on()
+                g.ends(alone)
+                g.until_said("SIGUSR2")
+            },
+            "crash" => {
+                // It's no sleeping server that somebody joins, but one that crashed.
+                _ = g.connect(opening(ClientIntent.Login))
+                g.go_on()
+                g.ends(alone)
+                g.reported("exited with status 101")
+            },
+            "bad end" => {
+                g.go_on()
+                g.ends(alone)
+                g.reported("exited with status 3")
+            },
+            "late end" => {
+                _ = g.connect(opening(ClientIntent.Login))
+                g.go_on()
+                g.ends(alone)
+                if g.said().contains("crashed") {
+                    g.fail_with(String("it was taken for a crash"))
+                }
+            },
+            "no end" => {
+                _ = g.connect(opening(ClientIntent.Login))
+                g.go_on()
+                g.ends(alone)
+                g.until_said("its process is still there after 4 seconds")
+                g.reported("its process was still there after 4 seconds")
+            },
+            "hang" => {
+                g.go_on()
+                g.ends(alone)
+                g.until_said("and is still stopping after 3 seconds")
+                g.reported("still stopping to sleep after 3 seconds")
+            },
+            "a stop after all" => {
+                g.go_on()
+                g.ends(none)
+            },
+            _ => asleep(g),
+        }
+    }
+}
+
+fn asleep(g: Going) {
+    g.go_on()
+    g.until_said("The server is asleep")
+    // One that asks as often as it can, all at once, one that asks twice at once, and one that asks
+    // again once it's been answered.
+    let request = frame(packet_bytes(ServerboundStatusRequest {}, State.Status))!
+    var often = opening(ClientIntent.Status)
+    for _ in 0..1000 {
+        often.extend(request)
+    }
+    let at_once = g.answers(often)
+    // Closed with what it sent unread, it may have been reset before it read the one answer.
+    if at_once > 1 {
+        g.fail_with("a client that asked 1000 times was answered {at_once} times")
+    }
+    var twice = opening(ClientIntent.Status)
+    twice.extend(request)
+    let c = g.connect(twice)
+    rest(300)
+    g.net.write(c, request)
+    let one_by_one = g.until_closed([c], WAIT_MS)[0].0
+    twice.extend(request)
+    let two = g.answers(twice)
+    if one_by_one != 1 or two != 1 {
+        g.fail_with("a client that asked twice was answered {one_by_one} times, and {two} where it asked at once")
+    }
+    // One that says nothing, and one that only says what it came for.
+    for (got, after) in g.until_closed([g.connect(List<u8>()), g.connect(opening(ClientIntent.Status))], 60000) {
+        if got != 0 or after < 28500 {
+            g.fail_with("a silent client was closed after {after} ms, with {got} packets")
+        }
+    }
+    g.supervisor.signal(15)!
+    g.ends(none)
+}
+
+pub fn main() {
+    if os() == "windows" {
+        println("ok")
+        return
+    }
+    if let case = variable(String(CASE)) {
+        doze_stage()
+        child(case)
+    }
+    let root = temp_dir()!
+    var threads = List<Thread>()
+    for case in CASES {
+        threads.push(unsafe { Thread.spawn(Checked { root: root.copy(), case: case }) })
+    }
+    while let t = threads.pop() {
+        t.join()
+    }
+    remove_dir_all(root)!
+    println("ok")
+}

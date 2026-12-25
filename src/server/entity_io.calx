@@ -64,8 +64,6 @@ pub enum Ask {
     Batched(u64)
     /// The store has those of the batches up to the one numbered so, but for those of the chunks given.
     Stored(u64, List<ChunkPos>)
-    /// A store has ended, so nothing takes them to the store any more.
-    StoreLost
     Close
     /// From now on, each batch written is first added to a rescue journal of its own, as `setup`
     /// says, its chunks' keys in the folder given (CAL-1040).
@@ -689,6 +687,8 @@ impl EntityIoState {
         var durable = journal.active()
         if not entries.is_empty() {
             var logged = List<Entry>()
+            // Without the `level.dat` this start writes, a recovery would refuse what's in here.
+            self.storage.may_write()
             journal.add(most, entries, mut logged, force, gens)
             durable = journal.active()
             if not durable { self.leave_unsaid(mut journal, mut logged) }
@@ -779,6 +779,7 @@ impl EntityIoState {
             var logged = List<Entry>()
             // Each marked with the last base the log was told of, as the batch is handed in one ask
             // and journaled as it comes (CAL-1976).
+            self.storage.may_write()
             journal.add(most, entries, mut logged, force)
             let active = journal.active()
             if not active { self.leave_unsaid(mut journal, mut logged) }
@@ -890,6 +891,13 @@ impl EntityIoState {
         let kept = self.storage.all_kept(mut logged)
         self.tell(logged)
         return kept
+    }
+
+    // Tells the server as soon as something the rescue journal has may be missing on the disk, though no
+    // probe asks, as the chunk thread does (CAL-3250).
+    fn tell_lost(mut self) {
+        if self.closed or not self.gated or self.storage.is_whole() { return }
+        _ = self.all_kept()
     }
 
     // Before the files are closed, all that the probes of the rescue journal's wait for synced: whether
@@ -1023,14 +1031,17 @@ impl EntityIoState {
     fn flush_batch(mut self, batch: own List<PendingEntityWrite>) {
         var encoded = List<(ChunkPos, List<u8>?)>()
         encoded.reserve(batch.len())
+        // Only a store that also has these saves from the saver asks which is newer.
+        var ticks = List<(ChunkPos, u64)>()
         for w in batch {
+            if not self.storage.is_anvil() and w.tick > 0 { ticks.push((w.pos, w.tick)) }
             let bytes: List<u8>? = match w.tag {
                 some(t) => some(encode_tag_cached(t, self.compression, mut self.nbt_buf, mut self.comp_buf)),
                 none => none,
             }
             encoded.push((w.pos, bytes))
         }
-        write_out(mut self.storage, mut encoded, mut self.done, self.waker, mut self.failed_writes, self.deterministic_saves)
+        write_out(mut self.storage, mut encoded, mut self.done, self.waker, mut self.failed_writes, self.deterministic_saves, ticks)
     }
 
     fn sync_instance(mut self) {
@@ -1253,7 +1264,7 @@ fn any_blocked(positions: List<ChunkPos>, blocked: Set<i64>) -> bool {
 // the disk, which changes nothing a read gives, as that comes from what's held first (CAL-1902).
 fn reads_pass(ask: Ask) -> bool {
     return match ask {
-        Ask.Batched(_) | Ask.Stored(_, _) | Ask.StoreLost => true,
+        Ask.Batched(_) | Ask.Stored(_, _) => true,
         Ask.Durable(_) | Ask.Failed(_) | Ask.Base(_) | Ask.Prune(_) => true,
         Ask.Flush(_) | Ask.FlushReady(_) | Ask.FlushAt(_, _, _) | Ask.Sync(_) => true,
         _ => false,
@@ -1459,6 +1470,7 @@ fn wait_backoff_or_disconnect(s: mut EntityIoState, asks: mut Receiver<Ask>) -> 
 }
 
 pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> bool {
+    s.tell_lost()
     if not s.sealed {
         s.drain_asks(mut asks)
         if let ask = s.finishing.take() {
@@ -1595,6 +1607,14 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
                 on_io(logged, mut lines)
                 s.done.send(EntityDone.Wrote(lines))
                 s.waker.wake()
+            }
+            s.tell_lost()
+            // One still held for the journal's batch isn't in the files either, and it's not to go past the
+            // journal (CAL-1761), so that stays as well (CAL-3250).
+            if s.storage.is_anvil() and s.gated and not s.writes.is_empty() {
+                var held = List<Entry>()
+                s.storage.journal_alone(mut held)
+                s.tell(held)
             }
             s.sealed = true
             var reply = to
@@ -1780,7 +1800,6 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
         },
         Ask.Batched(batch) => s.unstored.batched(batch),
         Ask.Stored(batch, refused) => _ = s.unstored.stored(batch, refused.map(|pos| chunk_key(pos.x, pos.z))),
-        Ask.StoreLost => s.unstored.lose_all(),
         Ask.Gate => {
             s.gated = true
             s.durable = 0
@@ -1966,12 +1985,12 @@ fn has_records(t: Tag) -> bool {
 }
 
 // Writes the chunks held, each that fails logging vanilla's `Failed to store entity chunk` line.
-fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, done: mut Sender<EntityDone>, waker: Waker, failed_writes: mut Set<i64>, deterministic_saves: bool) {
+fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, done: mut Sender<EntityDone>, waker: Waker, failed_writes: mut Set<i64>, deterministic_saves: bool, ticks: List<(ChunkPos, u64)> = []) {
     var logged = List<Entry>()
     let now = if deterministic_saves { 0 } else { i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000) }
     // Each that failed then reported, `reportChunkSaveFailure` (CAL-505): Anvil's write fails
     // every chunk of it at once, as a region file's write does.
-    let result = storage.write(writes, now, mut logged)
+    let result = storage.write(writes, now, mut logged, ticks)
     var failed_set = Set<i64>()
     for (pos, e) in result.failed {
         let key = chunk_key(pos.x, pos.z)
@@ -2068,11 +2087,6 @@ impl EntityGate {
     /// `refused`, which it couldn't take (CAL-3017).
     pub fn stored(mut self, batch: u64, refused: own List<ChunkPos>) {
         self.to.send(Ask.Stored(batch, refused))
-    }
-
-    /// Nothing is saved to the store any more, as one that shares the journal has ended.
-    pub fn store_lost(mut self) {
-        self.to.send(Ask.StoreLost)
     }
 
     /// The saver's atomic rescue-journal batch `seq` failed to write or sync: nothing after it is

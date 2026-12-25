@@ -51,6 +51,12 @@ import auth.profile.{GameProfile}
 import plugin.wasm_sidecar.{locate}
 import java.uuid.{Uuid}
 import nbt.tag.{Accounter, Tag}
+import protocol.ids.{DATA_VERSION}
+import server.i18n.{Locale, log_rescue_progress, log_rescue_putting_back}
+import server.log.{Entry}
+import storage.region.{Compression}
+import storage.regions.{RegionStorage, encode_tag}
+import storage.rescue.{Journal, JournalSetup, rescue_folder, spatial_key}
 import pack.resources.{KnownPack}
 import protocol.chat.{ChatSession, ClientboundPlayerChat, LastSeenUpdate, MessageSignature, ServerboundChat, ServerboundChatCommand, ServerboundChatSessionUpdate}
 import protocol.codec.{Codec}
@@ -72,7 +78,7 @@ import std.bytes.{base64, hex}
 import std.cli.{cli}
 import std.crypto.{RsaKey, X25519Key, random_bytes}
 import std.env.{os, variable}
-import std.fs.{Kind, absolute, append_text, copy, exists, make_dir_all, metadata, read, read_text, remove_dir_all, rename, set_mode, walk, write, write_text}
+import std.fs.{Kind, absolute, append_text, copy, copy_dir_all, exists, make_dir_all, metadata, read, read_text, remove_dir_all, rename, set_mode, walk, write, write_text}
 import std.hash.{Algorithm, sha256}
 import std.http.server.{Response, Server}
 import std.net.{Conn, Event, Net}
@@ -90,7 +96,7 @@ import storage.world.{read_gzipped}
 import storage.check.{check_world}
 import test.support.plugin_fixture.{build_plugin}
 import world.digging.{START_DESTROY_BLOCK, STOP_DESTROY_BLOCK}
-import world.pos.{BlockPos}
+import world.pos.{BlockPos, ChunkPos}
 import std.process.{exit}
 
 // The check's ports, from `HOT_RESTART_PORT`, 25645 where it isn't set, so two checks on one
@@ -1851,7 +1857,7 @@ fn script(file: String, body: str) {
 struct Args {
     /// A server already built, instead of building one.
     server: String?
-    /// Only one phase: `cold-upgrade`, `crash`, `hops`, `plugins`, `rcon`, `server-ip`, `stop-hang` or `update-wasm`.
+    /// Only one phase: `cold-upgrade`, `crash`, `hops`, `plugins`, `rcon`, `server-ip`, `sleep`, `stop-hang` or `update-wasm`.
     only: String?
     /// A build from before the console channel (CAL-1756), which the stop-hang phase restarts
     /// into and back from before its hang.
@@ -1967,6 +1973,10 @@ pub fn main() {
         cold_upgrade_server(program, dir)
         return
     }
+    if args.only == some(String("sleep")) {
+        sleep_server(program, dir)
+        return
+    }
     if args.only == some(String("update-wasm")) {
         updated_wasm_server(program, dir)
         return
@@ -2007,6 +2017,7 @@ pub fn main() {
         pid_one(program.copy(), discovery.copy(), dir.copy())
         updated_wasm_server(program.copy(), dir.copy())
         cold_upgrade_server(program.copy(), dir.copy())
+        sleep_server(program.copy(), dir.copy())
     }
     stop_hang_server(program.copy(), discovery.copy(), dir.copy(), older)
     crash_server(program, discovery, dir)
@@ -4220,6 +4231,347 @@ fn cold_upgrade_server(program: String, dir: String) {
     println("cold-upgrade: original supervisor kept its PID and gate, one replacement answered status, and the panel did not restart it")
 }
 
+// Says who answers the server list, as a plugin that sets its text does.
+const SLEEP_PLUGIN: str = #"
+import calcite.{AbiError, NetCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "sleeper")
+pub struct Sleeper {
+    ping: Ping
+}
+
+@on("status_ping")
+pub fn ping(ctx: NetCtx, e: Event) ! AbiError {
+    _ = e
+    try ctx.event_set_field("version_name", to_bytes(Tag.String(String("A plugin's own"))))
+}
+"#
+
+// Holds the server up as it stops, for as long as there's a hold.txt.
+const HOLD_PLUGIN: str = #"
+import calcite.{GlobalCtx, LOG_LEVEL_INFO}
+import std.fs.{is_file, write_text}
+import std.thread.{sleep}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    _ = token
+    return 0
+}
+
+@export_c("calcite_v1_on_unload")
+fn unload(token: u64) -> i32 {
+    GlobalCtx { token: token }.log(LOG_LEVEL_INFO, "holding the server up")!
+    write_text(String("held.txt"), "")!
+    while is_file(String("hold.txt")) {
+        unsafe { sleep(10000000) }
+    }
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
+    _ = token
+    _ = kind
+    _ = target
+    _ = len
+    return 0
+}
+"#
+
+// Waits till the server's asleep, having said so since its line `from`: its process has ended, the
+// supervisor's the only one left, and the server list is answered as before with nobody on. Asking
+// for that, or only connecting, doesn't wake it. On Linux the supervisor has next to no memory then.
+// Gives how many lines the server had said by then.
+fn slept_since(check: mut Check, from: usize, why: str) -> usize {
+    check.expect_since(from, "The server is asleep")
+    let lines = check.lines.len()
+    for _ in 0..3 {
+        let json = status_of(check.port) ?? check.abort("{why}: asleep, the gate answered no status")
+        if not json.contains("\"online\":0") or not json.contains("Sleeps") {
+            check.abort("{why}: asleep, the gate answered {json}")
+        }
+        let conn = check.net.connect("127.0.0.1", check.port)!
+        check.pump(500)
+        check.net.close(conn)
+    }
+    if let pid = first_child(check.server.id()) {
+        check.abort("{why}: asleep, the server's process {pid} is still there")
+    }
+    if os() == "linux" {
+        dozes(mut check, why)
+    }
+    if check.lines.len() != lines or check.server.ended() {
+        check.abort("{why}: it didn't stay asleep")
+    }
+    return lines
+}
+
+// The most memory a supervisor whose server sleeps may have on Linux, in kB: it has some 80, and one
+// that waits with the whole program in memory some 11000 (`server.doze`).
+const DOZE_KB: i64 = 512
+
+// Once the last connection has gone, the supervisor of a server that sleeps has next to no memory, and
+// with nobody there it doesn't run at all.
+fn dozes(check: mut Check, why: str) {
+    let pid = check.server.id()
+    let began = check.now()
+    var kb = i64.MAX
+    while kb > DOZE_KB {
+        if check.now() - began > 5000 {
+            check.abort("{why}: asleep, the supervisor has {kb} kB of memory")
+        }
+        check.pump(50)
+        kb = proc_number("/proc/{pid}/smaps_rollup", "Rss:")
+    }
+    let ran = proc_number("/proc/{pid}/status", "voluntary_ctxt_switches:")
+    check.pump(1500)
+    let after = proc_number("/proc/{pid}/status", "voluntary_ctxt_switches:")
+    if after != ran {
+        check.abort("{why}: asleep with nobody there, the supervisor ran {after - ran} times in 1.5 s")
+    }
+}
+
+// The number on the line of `file` that begins with `name`.
+fn proc_number(file: String, name: str) -> i64 {
+    let text = match read_text(file) {
+        ok(some(t)) => t,
+        _ => return i64.MAX,
+    }
+    for line in text.lines() {
+        if line.starts_with(name) {
+            return i64.parse(line.replace(name, "").replace("kB", "").trim()) ?? i64.MAX
+        }
+    }
+    return i64.MAX
+}
+
+// `deep-sleep` (D2663): the server's process ends once nobody's been on for `deep-sleep-after-seconds`,
+// and not before, while the supervisor answers the server list. A player who joins starts it and
+// gets in, with what the world had, as does a command typed, which runs, and SIGUSR2. A player's
+// back where they left. SIGTERM ends it asleep with status 0, and so does a `stop` typed. What a
+// plugin made of the server list's status is what's answered asleep too, and it's loaded again.
+fn sleep_server(program: String, dir: String) {
+    let world = path.join(dir, "sleep-{hex(random_bytes(6))}")
+    let port = crash_port()
+    for ending in ["stop", "SIGTERM"] {
+        prepare(world.copy(), Props { port: port, online_mode: false })
+        let settings = path.join(world.copy(), "server.properties")
+        let text = read_text(settings.copy())! ?? String()
+        put(settings, "{text}motd=Sleeps\n")
+        let plugged = ending == "SIGTERM"
+        crash_settings(world.copy(), "auto-update=off\ntrusted-plugins=sleeper\ndeep-sleep=true\ndeep-sleep-after-seconds=2\n")
+        if plugged {
+            assert(build_plugin(world.copy(), "sleeper", String(SLEEP_PLUGIN), "\"events\""), "the sleep rig needs calx")
+        }
+        let server = Command.new(program.copy()).dir(world.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn()!
+        var check = Check { net: Net.new()!, slow_net: Net.new()!, port: port, server: server, start: unsafe { Instant.now() } }
+        check.expect_since(0, "Done (")
+        let supervisor = check.server.id()
+        if not plugged {
+            let ada = check.connect("Ada", false)
+            check.expect_since(0, "Ada joined the game")
+            // A floor in the air, of a block that isn't there by itself, where Ada walks a bit.
+            let teleports = check.players[ada].teleports
+            check.enter(String("tp Ada 1.5 121 1.5"))
+            while check.players[ada].teleports == teleports or not check.players[ada].placed {
+                if check.now() > WAIT_MS {
+                    check.abort("Ada was never teleported")
+                }
+                check.pump(20)
+            }
+            check.enter(String("fill 0 120 0 9 120 3 minecraft:gold_block"))
+            check.expect_since(0, "Successfully filled 40 block(s)")
+            check.players[ada].walking = true
+            check.pump(1500)
+            check.players[ada].walking = false
+            check.pump(2500)
+            if check.count("going to sleep") != 0 {
+                check.abort("it went to sleep with Ada on")
+            }
+            let floor = check.players[ada].block(9, 120, 3)
+            let stood = (check.players[ada].x, check.players[ada].y, check.players[ada].z)
+            if floor == none or stood.0 < 2.5 or stood.1 != 121.0 {
+                check.abort("Ada stands at {stood} by {floor}")
+            }
+            var from = check.lines.len()
+            check.net.close(check.players[ada].conn)
+            check.players[ada].gone = true
+            from = slept_since(mut check, from, "Ada left")
+            let began = check.now()
+            let bea = check.connect("Bea", false)
+            check.expect_since(from, "Bea joined the game")
+            let took = check.now() - began
+            if check.count("A player is joining, so the server wakes up") != 1 {
+                check.abort("Bea joined, and the supervisor never said it woke the server")
+            }
+            // Ada's back where they stood, on the floor that was put there.
+            let back = check.connect("Ada", false)
+            let since = check.now()
+            while not check.players[back].placed or check.players[back].block(9, 120, 3) == none {
+                if check.now() - since > WAIT_MS {
+                    check.abort("Ada wasn't back in the world")
+                }
+                check.pump(20)
+            }
+            let stands = (check.players[back].x, check.players[back].y, check.players[back].z)
+            if stands != stood or check.players[back].block(9, 120, 3) != floor {
+                check.abort("Ada stood at {stood} by {floor}, and is back at {stands} by {check.players[back].block(9, 120, 3)}")
+            }
+            from = check.lines.len()
+            for i in [bea, back] {
+                check.net.close(check.players[i].conn)
+                check.players[i].gone = true
+            }
+            from = slept_since(mut check, from, "Bea and Ada left")
+            check.enter(String("say Awake again"))
+            check.expect_since(from, "[Server] Awake again")
+            from = slept_since(mut check, from, "a command was typed")
+            if let err(e) = Command.new(String("kill")).args([String("-USR2"), "{supervisor}"]).run() {
+                check.abort("couldn't send the supervisor SIGUSR2: {e}")
+            }
+            check.expect_since(from, "Done (")
+            from = slept_since(mut check, from, "SIGUSR2")
+            check.enter(String("stop"))
+            println("sleep: Bea was in {took} ms after she connected to a server that slept")
+        } else {
+            check.expect_since(0, "Loaded plugin sleeper")
+            // The gate closes a ping that comes before it knows the server's up.
+            var awake = String()
+            while not awake.contains("A plugin's own") {
+                if check.now() > WAIT_MS or check.count("The server is asleep") != 0 {
+                    check.abort("awake, the plugin's status never came: {awake}")
+                }
+                check.pump(20)
+                awake = status_of(port) ?? String()
+            }
+            var from = slept_since(mut check, 0, "nobody came")
+            let asleep = status_of(port) ?? check.abort("asleep, the gate answered no status")
+            if asleep != awake {
+                check.abort("the plugin's status was {awake}, and asleep {asleep}")
+            }
+            let cat = check.connect("Cat", false)
+            check.expect_since(from, "Loaded plugin sleeper")
+            check.expect_since(from, "Cat joined the game")
+            from = check.lines.len()
+            check.net.close(check.players[cat].conn)
+            check.players[cat].gone = true
+            _ = slept_since(mut check, from, "Cat left")
+            if let err(e) = Command.new(String("kill")).args([String("-TERM"), "{supervisor}"]).run() {
+                check.abort("couldn't send the supervisor SIGTERM: {e}")
+            }
+        }
+        let ended = check.server.wait_timeout(WAIT_MS) ?? check.abort("{ending}: the supervisor did not end")
+        if not ended.success() {
+            check.abort("{ending}: the supervisor ended with {ended}")
+        }
+    }
+    remove_dir_all(world)!
+    sleep_cut_short(program.copy(), dir.copy())
+    sleep_and_updates(program, dir)
+    println("sleep: the server's process ended while nobody was on, the server list was answered, and a player, a command and SIGUSR2 each started it again")
+}
+
+// What can happen between the server saying it goes to sleep and its process being gone, held up there
+// by a plugin: somebody joins, who's let in once it's started again; it's killed, which is a crash like
+// any other; and SIGTERM, or a `stop` typed, which ends it all with status 0.
+fn sleep_cut_short(program: String, dir: String) {
+    let world = path.join(dir, "sleep-cut-{hex(random_bytes(6))}")
+    let port = crash_port()
+    prepare(world.copy(), Props { port: port, online_mode: false })
+    crash_settings(world.copy(), "auto-update=off\ntrusted-plugins=holder\ndeep-sleep=true\ndeep-sleep-after-seconds=2\n")
+    assert(build_plugin(world.copy(), "holder", String(HOLD_PLUGIN), "\"events\"", own_unsafe: true), "the sleep rig needs calx")
+    let (hold, held) = (path.join(world.copy(), "hold.txt"), path.join(world.copy(), "held.txt"))
+    for ending in ["SIGTERM", "stop"] {
+        put(hold.copy(), String())
+        let server = Command.new(program.copy()).dir(world.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn()!
+        var check = Check { net: Net.new()!, slow_net: Net.new()!, port: port, server: server, start: unsafe { Instant.now() } }
+        check.expect_since(0, "Loaded plugin holder")
+        var from: usize = 0
+        for case in ["a login", "kill -9", ending] {
+            // What it logged since it began to stop comes once the plugin lets it go on.
+            let began = check.now()
+            while not exists(held.copy()) {
+                if check.now() - began > WAIT_MS or check.server.ended() {
+                    check.abort("{case}: the plugin was never unloaded")
+                }
+                check.pump(10)
+            }
+            if check.count("The server is asleep") != (if case == "a login" { 0 } else { 1 }) {
+                check.abort("{case}: it was asleep before its process had ended")
+            }
+            from = check.lines.len()
+            if case == "a login" {
+                let dee = check.connect("Dee", false)
+                check.pump(300)
+                remove_file(held.copy())!
+                remove_file(hold.copy())!
+                check.expect_since(from, "A player is joining, so the server wakes up")
+                check.expect_since(from, "Dee joined the game")
+                put(hold.copy(), String())
+                from = check.lines.len()
+                check.net.close(check.players[dee].conn)
+                check.players[dee].gone = true
+                continue
+            }
+            if case == "kill -9" {
+                let pid = first_child(check.server.id()) ?? check.abort("{case}: there's no server")
+                Command.new(String("kill")).args([String("-9"), "{pid}"]).run()!
+                remove_file(held.copy())!
+                check.expect_since(from, "The server crashed (killed by SIGKILL (9))")
+                check.expect_since(from, "Starting the server again")
+                continue
+            }
+            if case == "stop" {
+                check.enter(String("stop"))
+            } else {
+                Command.new(String("kill")).args([String("-TERM"), "{check.server.id()}"]).run()!
+            }
+            check.pump(300)
+            if check.server.ended() {
+                check.abort("{case}: the supervisor ended before the server")
+            }
+            remove_file(held.copy())!
+            remove_file(hold.copy())!
+        }
+        let ended = check.server.wait_timeout(WAIT_MS) ?? check.abort("{ending}: the supervisor did not end")
+        if not ended.success() or check.count("The server is asleep") != 1 {
+            check.abort("{ending}: the supervisor ended with {ended}")
+        }
+    }
+    remove_dir_all(world)!
+}
+
+// A server with nobody on stays awake while its updater waits for an answer, and sleeps once it has it.
+fn sleep_and_updates(program: String, dir: String) {
+    let world = path.join(dir, "sleep-updates-{hex(random_bytes(6))}")
+    let port = crash_port()
+    prepare(world.copy(), Props { port: port, online_mode: false })
+    crash_settings(world.copy(), "auto-update=off\ndeep-sleep=true\ndeep-sleep-after-seconds=2\n")
+    var web = Server.listen(0)!
+    let server = Command.new(program).args(["--hot-test", "files"]).dir(world.copy()).env("CALCITE_UPDATER_TEST_PORT", "{web.port}").stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn()!
+    var check = Check { net: Net.new()!, slow_net: Net.new()!, port: port, server: server, start: unsafe { Instant.now() } }
+    check.expect_since(0, "Done (")
+    check.enter(String("update check"))
+    let asked = web.next(i64.wrap(WAIT_MS)) ?? check.abort("the updater never asked for the releases")
+    check.pump(4500)
+    if check.count("going to sleep") != 0 {
+        check.abort("it went to sleep while it checked for an update")
+    }
+    web.respond(asked, Response.text(String("not found"), 404))
+    check.expect_since(0, "The server is asleep")
+    check.enter(String("stop"))
+    let ended = check.server.wait_timeout(WAIT_MS) ?? check.abort("the supervisor did not end")
+    if not ended.success() {
+        check.abort("the supervisor ended with {ended}")
+    }
+    web.shutdown(1000)
+    remove_dir_all(world)!
+}
+
 // The server list's status of what listens on `port`, as a client asks for it: its JSON.
 fn status_of(port: u16) -> String? {
     let net = Net.new()!
@@ -4235,7 +4587,8 @@ fn status_of(port: u16) -> String? {
     let request = codec.encode(packet(ServerboundStatusRequest {}, State.Status))!
     let began = unsafe { Instant.now() }
     var events = List<Event>()
-    while ms_since(began) < 5000 {
+    var closed = false
+    while not closed and ms_since(began) < 5000 {
         net.poll(20, mut events)
         for e in events {
             if e == Event.Connected(conn) {
@@ -4243,6 +4596,8 @@ fn status_of(port: u16) -> String? {
                 net.write(conn, request.copy())
             } else if e == Event.Received(conn) {
                 _ = codec.read_from(net, conn)
+            } else if e == Event.Closed(conn) {
+                closed = true
             }
         }
         if let ok(some(body)) = codec.next() {
@@ -4283,6 +4638,8 @@ fn stop_hang_server(program: String, discovery: String, dir: String, older: Stri
     k.expect("Gina joined the game")
     k.pump(1500)
     k.all_in("as she joined")
+
+    slow_flush(mut k, world.copy())
 
     // A hang with no stop typed: started again, and Gina back in play.
     let logins = k.players[gina].logins.len()
@@ -4399,6 +4756,9 @@ fn stop_hang_server(program: String, discovery: String, dir: String, older: Stri
     // Slow as it starts but going on, with a stop typed: it finishes starting and runs the stop.
     slow_start_stops(program.copy(), discovery.copy(), dir.copy())
 
+    // The same while a large rescue journal is put back.
+    slow_recovery_stops(program.copy(), discovery.copy(), dir.copy())
+
     // A `stop` typed as a restart's new process warms, at one tick a second so it waits for the
     // next tick as the new process says it's warm: the stop runs, and the restart doesn't.
     var w = Check { net: Net.new()!, slow_net: Net.new()!, port: crash_port(), server: start_crash_hot_server(program.copy(), world.copy(), discovery.copy()), start: unsafe { Instant.now() } }
@@ -4437,6 +4797,47 @@ fn stop_hang_server(program: String, discovery: String, dir: String, older: Stri
         c.abort("the supervisor ended with {ended} after `stop` was typed during a restart that failed after go")
     }
     println("stop during a hang: the next start loaded the world, and a `stop` typed during a restart that failed after go was run by the server that took back, ending with status 0")
+}
+
+// A `save-all flush` whose wait for the disk takes twice the hang guard's 4 seconds: the server that
+// says so is still the one that ticks after it. One that takes longer than it said is killed and
+// started again (CAL-3232). The one player's back in play after that.
+fn slow_flush(k: mut Check, world: String) {
+    let at = k.lines.len()
+    put(path.join(world.copy(), "crash-test-now.txt"), String("slow-disk 8000 150\n"))
+    k.expect_since(at, "tell of 150 s")
+    let slow = k.now()
+    k.enter(String("save-all flush"))
+    k.expect_since(at, "Saved the game")
+    let took = k.now() - slow
+    if took < 8000 { k.abort("a flush on a slow disk took {took} ms") }
+    // Past where the guard would have killed it for the same time without a tick.
+    k.pump(3000)
+    k.enter(String("list"))
+    k.expect_since(at, "There are 1 of a max of")
+    for line in k.lines[at..] {
+        if line.contains("Starting the server again") { k.abort("a flush of {took} ms was taken for a hang") }
+    }
+    k.all_in("after a flush on a slow disk")
+
+    let logins = k.players[0].logins.len()
+    let from = k.lines.len()
+    put(path.join(world, "crash-test-now.txt"), String("slow-disk 600000 6\n"))
+    k.expect_since(from, "tell of 6 s")
+    let hung = k.now()
+    k.enter(String("save-all flush"))
+    k.expect_since(from, "Starting the server again")
+    let ended = k.now() - hung
+    if ended < 6000 { k.abort("a flush that said it may take 6 seconds was killed after {ended} ms") }
+    k.expect_since(from, "Done (")
+    let began = k.now()
+    while k.players[0].logins.len() <= logins or not k.players[0].placed {
+        if k.now() - began >= WAIT_MS { k.abort(String("the player wasn't back in play after a flush that hung")) }
+        k.pump(20)
+    }
+    k.pump(1500)
+    k.all_in("after a flush that hung")
+    println("slow disk: a flush of {took} ms left the server running, and one that never ended was killed after {ended} ms")
 }
 
 // A start slowed past the hang guard's 4 seconds by work it gets on with, with a stop typed as it
@@ -4516,6 +4917,188 @@ fn slow_start_stops(program: String, discovery: String, dir: String) {
         s.abort("the start was done {after} ms after `stop` was typed, not slow enough to pass the hang guard's 4 seconds")
     }
     println("stop during a hang: a start still going on {after} ms after `stop` was typed finished, ran the stop and the supervisor ended with status 0")
+}
+
+// The chunks, and as many entity chunks, in the journal `slow_recovery_stops` writes, and where they
+// are: far from any the server has open.
+const JOURNALED: i32 = 12000
+
+// Whether the chunk `i` has entities in that journal. The rest have none left, and each of those is
+// synced by itself, which is what takes long.
+fn journaled_entities(i: i32) -> bool { return i % 4 == 0 }
+
+fn journaled_at(i: i32) -> ChunkPos { return ChunkPos { x: 3200 + i % 160, z: 3200 + i / 160 } }
+
+// A compound with `i` in it, and 4 KB that don't compress, for the chunk `i`, or its entities.
+fn journaled(i: i32, entities: bool, seed: mut u64) -> List<u8> {
+    let pos = journaled_at(i)
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("DataVersion"), Tag.Int(DATA_VERSION))
+    m.insert(String("n"), Tag.Int(i))
+    if entities {
+        let spot: List<i32> = [pos.x, pos.z]
+        m.insert(String("Position"), Tag.IntArray(spot))
+        m.insert(String("Entities"), Tag.List([]))
+    } else {
+        m.insert(String("xPos"), Tag.Int(pos.x))
+        m.insert(String("zPos"), Tag.Int(pos.z))
+        m.insert(String("LastUpdate"), Tag.Long(200))
+    }
+    var noise = List<i64>()
+    for _ in 0..512 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        noise.push(i64.wrap(seed ^ (seed >> 29)))
+    }
+    m.insert(String("noise"), Tag.LongArray(noise))
+    return encode_tag(Tag.Compound(m), Compression.Deflate)
+}
+
+// Starts the server `program` in `world` as `start_crash_server` does, on one CPU.
+fn start_on_one_cpu(program: String, world: String, discovery: String) -> Child {
+    return match Command.new(String("taskset")).args(["-c", "0", program.copy(), "-Dminecraft.api.discovery.host={discovery}", "--crash-test", "files"]).dir(world.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn() {
+        ok(c) => c,
+        err(why) => die("hot_restart: starting the crash guard's server on one CPU: {why}"),
+    }
+}
+
+// What a server says and does while it puts a large rescue journal back (CAL-3290):
+//
+// - Crashed with Gina in play and 1024 changed chunks not saved yet: the new server says how many it puts back, on the
+//   console the supervisor started with, and Gina's back in play.
+// - A journal that takes longer than the hang guard's 4 seconds, on one CPU, with a stop typed as it's put back: it
+//   says how far it is, finishes, runs the stop and ends with status 0, and every chunk is in the world.
+// - The same journal, with another after it that's a pipe no one writes, and a stop typed: the hang guard ends it.
+fn slow_recovery_stops(program: String, discovery: String, dir: String) {
+    if os() != "linux" {
+        println("stop during a hang: a slow recovery with a stop typed is checked on Linux only")
+        return
+    }
+    let world = path.join(dir.copy(), "world-slow-recovery")
+    prepare(world.copy(), Props { port: crash_port() })
+    crash_settings(world.copy(), "crash-loop-limit=10\ncrash-hang-seconds=4\n")
+    var k = Check { net: Net.new()!, slow_net: Net.new()!, port: crash_port(), server: start_crash_server(program.copy(), world.copy(), discovery.copy()), start: unsafe { Instant.now() } }
+    k.expect("Done (")
+    let gina = k.connect("Gina", false)
+    k.expect("Gina joined the game")
+    for x in [1600, 1856] {
+        for z in [1600, 1856] {
+            k.enter("forceload add {x} {z} {x + 255} {z + 255}")
+        }
+    }
+    let asked = k.now()
+    while k.count("to be force loaded") < 4 {
+        if k.now() - asked >= WAIT_MS { k.abort(String("the 4 forceload commands weren't all run")) }
+        k.pump(20)
+    }
+    // A layer of each chunk changed, as the journal has only what's changed, 32768 blocks at most each time.
+    for x in [1600, 1856] {
+        for z in [1600, 1728, 1856, 1984] {
+            k.enter("fill {x} -50 {z} {x + 255} -50 {z + 127} minecraft:stone")
+        }
+    }
+    let filling = k.now()
+    while k.count("Successfully filled 32768 block") < 8 {
+        if k.now() - filling >= WAIT_MS {
+            k.abort(String("the 8 fill commands weren't all run"))
+        }
+        k.pump(20)
+    }
+    // The journal is written each 5 ticks.
+    k.pump(3000)
+    let logins = k.players[gina].logins.len()
+    let from = k.lines.len()
+    put(path.join(world.copy(), "crash-test-now.txt"), String("abort\n"))
+    k.expect_since(from, "Starting the server again")
+    k.expect_since(from, "Putting the world back from the rescue journal: chunks: ")
+    k.expect_since(from, "Done (")
+    let began = k.now()
+    while k.players[gina].logins.len() <= logins or not k.players[gina].placed {
+        if k.now() - began >= WAIT_MS { k.abort(String("Gina wasn't back in play after the recovery")) }
+        k.pump(20)
+    }
+    k.pump(1500)
+    k.all_in("after the recovery")
+    k.enter(String("stop"))
+    let first = k.server.wait_timeout(WAIT_MS) ?? k.abort("the server didn't stop after a recovery")
+    if not first.success() { k.abort("the server ended with {first} after a recovery") }
+
+    let level = path.join(world.copy(), "world")
+    let rescue = rescue_folder(world.copy(), String("world"))
+    var said = List<Entry>()
+    var journal = Journal.open(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 4000000000, id: String("0011"), started_ms: 5, prefix: String("journal"), merge_from: 0 }, level.copy(), mut said)
+    let folders = ["dimensions/minecraft/overworld/region", "dimensions/minecraft/overworld/entities"]
+    var seed: u64 = 1
+    for i in 0..JOURNALED {
+        let tick = u64.wrap(i) + 1
+        journal.add(tick, [(spatial_key(String(folders[0]), journaled_at(i)), tick, journaled(i, false, mut seed)), (spatial_key(String(folders[1]), journaled_at(i)), tick, if journaled_entities(i) { journaled(i, true, mut seed) } else { List<u8>() })], mut said)
+    }
+    journal.close()
+    if not said.is_empty() { die("hot_restart: writing a large journal: {said}") }
+    let stuck = path.join(dir.copy(), "world-stuck-recovery")
+    if exists(stuck.copy()) {
+        if let err(why) = remove_dir_all(stuck.copy()) { die("hot_restart: removing {stuck}: {why}") }
+    }
+    if let err(why) = copy_dir_all(world.copy(), stuck.copy()) { die("hot_restart: copying {world}: {why}") }
+
+    var s = Check { net: Net.new()!, slow_net: Net.new()!, port: crash_port(), server: start_on_one_cpu(program.copy(), world.copy(), discovery.copy()), start: unsafe { Instant.now() } }
+    // Typed as soon as the supervisor runs, so most of the recovery comes after it.
+    s.pump(500)
+    s.enter(String("stop"))
+    let typed = s.now()
+    var done_after: u64? = none
+    while not s.server.ended() {
+        if done_after == none and s.count("Done (") > 0 { done_after = some(s.now() - typed) }
+        if s.now() - typed >= WAIT_MS * 3 { s.abort(String("a slow recovery didn't end after `stop` was typed during it")) }
+        s.pump(20)
+    }
+    s.pump(200)
+    let status = s.server.wait_timeout(5000) ?? s.abort("the supervisor's status after `stop` was typed during a slow recovery")
+    if s.count("and `stop` was typed, so it's killed") > 0 { s.abort(String("the hang guard killed a recovery that was going on")) }
+    if not status.success() { s.abort("the supervisor ended with {status} after `stop` was typed during a slow recovery, not status 0") }
+    let after = done_after ?? s.abort("the slow recovery never came to an end before it stopped")
+    if after < 8000 { s.abort("the recovery was done {after} ms after `stop` was typed, not slow enough to pass the hang guard's 4 seconds") }
+    let how_many = log_rescue_putting_back(Locale.En, usize.wrap(JOURNALED), usize.wrap(JOURNALED))
+    if s.lines.count(|l| l.contains(how_many)) != 1 { s.abort(String("the slow recovery didn't say once how many chunks it puts back")) }
+    var far: usize = 0
+    for step in 1usize..4 {
+        for percent in 0usize..101 {
+            let line = log_rescue_progress(Locale.En, step, percent)
+            far += s.lines.count(|l| l.contains(line))
+        }
+    }
+    if far == 0 { s.abort(String("the slow recovery never said how far it was")) }
+    for folder in folders {
+        var store = RegionStorage.new("{level}/{folder}", false)
+        for i in 0..JOURNALED {
+            if folder == folders[1] and not journaled_entities(i) {
+                if store.read(journaled_at(i), mut said)! != none {
+                    die("hot_restart: {folder}: the chunk {i} still has entities")
+                }
+                continue
+            }
+            let Tag.Compound(m) = store.read(journaled_at(i), mut said)!! else die("hot_restart: {folder}: the chunk {i} isn't a compound")
+            if m["n"] != Tag.Int(i) { die("hot_restart: {folder}: the chunk {i} is {m["n"]}") }
+        }
+        store.close()!
+    }
+    println("stop during a hang: a recovery still going on {after} ms after `stop` was typed said {far} times how far it was, put {JOURNALED * 2} records back, ran the stop and the supervisor ended with status 0")
+
+    let pipe = path.join(rescue_folder(stuck.copy(), String("world")), "entities-stuck-99999.bin")
+    let made = match Command.new(String("mkfifo")).args([pipe.copy()]).spawn() {
+        ok(p) => {
+            var running = p
+            running.wait()
+        },
+        err(why) => die("hot_restart: making a journal a pipe: {why}"),
+    }
+    if not made.status.success() { die("hot_restart: making a journal a pipe: {made.status}") }
+    var h = Check { net: Net.new()!, slow_net: Net.new()!, port: crash_port(), server: start_crash_server(program, stuck.copy(), discovery), start: unsafe { Instant.now() } }
+    h.pump(2000)
+    typed_stop_ends(mut h, stuck.copy(), 0, reports(stuck.copy()), "while its recovery was stuck")
+    if h.count("Done (") > 0 { h.abort(String("the server started with a journal that's a pipe no one writes")) }
+    for gone in [world, stuck] {
+        if let err(why) = remove_dir_all(gone.copy()) { die("hot_restart: removing {gone}: {why}") }
+    }
 }
 
 // `start_crash_server`'s server with the hot restart check's directives on too.
