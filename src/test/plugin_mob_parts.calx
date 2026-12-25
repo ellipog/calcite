@@ -1,0 +1,234 @@
+/// Checks that a plugin can run the parts of a mob's turn itself while it keeps the mob's AI off (CAL-2839), on a
+/// live server, natively and on Wasmtime: a pig walks, a parrot flies up, and the pig finds its way through the
+/// air once it's told to, all in one command and none of it by itself.
+module test.plugin_mob_parts
+
+import protocol.chat.{ServerboundChatCommand}
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundSystemChat}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, load_vanilla_data, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes, recorded_server}
+
+const PARTS: str = #"
+import calcite.{ServerCtx, Uuid}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Greedy, Text, from_bytes, to_bytes}
+import std.nbt.{Tag, parse_snbt}
+
+@plugin(id: "parts", api: "1.25")
+pub struct Parts {
+    act: Act
+    drive: Drive
+}
+
+fn told(ctx: ServerCtx, which: i64, what: String, with: Tag) -> Tag? ! Text {
+    let ok(mob) = ctx.entity_by_uuid(Uuid { most: 4294967298, least: u64.wrap(which) }) else fail Text.plain("nobody.")
+    return match ctx.entity_act(mob, what, to_bytes(with)) {
+        ok(said) => if let ok(t) = from_bytes(said) { some(t) } else { none },
+        err(e) => fail Text.plain("refused {e.name()}."),
+    }
+}
+
+fn snbt(text: String) -> Tag ! Text {
+    let ok(tag) = parse_snbt(text) else fail Text.plain("that isn't SNBT.")
+    return tag
+}
+
+@command("act")
+pub fn act(ctx: ServerCtx, which: i32, what: String, with: Greedy) -> Text ! Text {
+    let said = try told(ctx, i64(which), what, try snbt(with.text))
+    return Text.plain(if let t = said { "said {t.to_snbt()}" } else { "done." })
+}
+
+@command("drive")
+pub fn drive(ctx: ServerCtx, which: i32, times: i32, way: String) -> Text ! Text {
+    let mob = i64(which)
+    for _ in 0..times {
+        _ = try told(ctx, mob, "run", try snbt("\{part:\"navigation\"\}"))
+        _ = try told(ctx, mob, "run", try snbt(if way == "own" { "\{part:\"moves\"\}" } else { "\{part:\"moves\",as:\"{way}\"\}" }))
+        _ = try told(ctx, mob, "run", try snbt("\{part:\"look\"\}"))
+        _ = try told(ctx, mob, "run", try snbt("\{part:\"jump\"\}"))
+        _ = try told(ctx, mob, "run", try snbt("\{part:\"body\"\}"))
+        let state = (try told(ctx, mob, "get_state", try snbt("\{of:[\"sideways\",\"upwards\",\"forwards\"]\}"))) else fail Text.plain("no state.")
+        var by: List<Tag> = []
+        for w in ["sideways", "upwards", "forwards"] { by.push(Tag.Double((state.get(w) ?? Tag.End).as_float() ?? 0.0)) }
+        var with = try snbt("\{\}")
+        _ = with.insert(String("by"), Tag.List(by))
+        _ = try told(ctx, mob, "travel", with)
+    }
+    return Text.plain("driven.")
+}
+"#
+
+/// What the plugin answers Steve's command. The game's own lines, such as what the console did, are only given when
+/// there's no answer.
+fn said(rig: mut Rig, at: usize, what: String) -> String {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    rig.clients[at].play_bytes = some([])
+    rig.send(at, packet(ServerboundChatCommand { command: "parts:{what}" }, State.Play))
+    var others: List<String> = []
+    for _ in 0..25 {
+        rig.tick()
+        let sent: List<(i32, List<u8>)> = rig.clients[at].play_bytes.take() ?? []
+        for (id, body) in sent {
+            if names[usize.wrap(id)] == "system_chat" {
+                var r = Reader.new(body.copy())
+                let line = ClientboundSystemChat.read(mut r)!.content.to_json()
+                if line.contains("\"translate\"") {
+                    others.push(line)
+                    continue
+                }
+                rig.clients[at].play_bytes = none
+                return line
+            }
+        }
+        rig.clients[at].play_bytes = some([])
+    }
+    rig.clients[at].play_bytes = none
+    return "no answer, but {others}"
+}
+
+fn answers(rig: mut Rig, at: usize, what: String, part: str, why: str) {
+    let answer = said(mut rig, at, what)
+    assert(answer.contains(part), "{why}: {answer}")
+}
+
+fn answers_without(rig: mut Rig, at: usize, what: String, part: str, why: str) {
+    let answer = said(mut rig, at, what)
+    assert(not answer.contains(part), "{why}: {answer}")
+}
+
+/// Where the mob is, from its saved data.
+fn place(rig: mut Rig, at: usize, which: i32) -> List<f64> {
+    let text = said(mut rig, at, "act {which} get_data \{keys:[\"Pos\"]\}")
+    let from = text.find("Pos:[") ?? panic("no place in {text}")
+    let rest = text[from + 5..].copy()
+    let to = rest.find("]") ?? panic("no end in {text}")
+    return rest[0..to].split(",").map(|n| f64.parse(n.trim().trim_suffix("d"))!)
+}
+
+fn exercise(dir: String, runtime: String) {
+    var rig = recorded_server(dir.copy(), [String("parts")], load_vanilla_data(), join(dir, "world"), runtime == "wasm")
+    let steve = rig.join(String("Steve"))
+    rig.console("op Steve")
+    rig.console("gamemode creative Steve")
+    rig.console("tp Steve 104.5 151 104.5")
+    rig.accept_pending(steve)
+    rig.tick_n(40)
+    rig.console("fill 100 149 100 114 158 114 air")
+    rig.console("fill 100 149 100 114 149 114 stone")
+    rig.console("summon pig 101.5 150 101.5 \{NoAI:1b,UUID:[I;1,2,0,3]\}")
+    rig.console("summon parrot 101.5 150 104.5 \{NoAI:1b,UUID:[I;1,2,0,4]\}")
+    rig.tick_n(5)
+    for which in [3, 4] {
+        let there = said(mut rig, steve, "act {which} get_state \{of:[\"operation\"]\}")
+        assert(there.contains("operation:0"), "mob {which} is there: {there}")
+    }
+
+    if runtime != "wasm" {
+        // What a native plugin has done waits for the step to end, so each is its own command.
+        for (what, word, is) in [("turns_body:0b", "turns_body", "0b"), ("moves_itself:0b", "moves_itself", "0b"), ("looks_itself:0b", "looks_itself", "0b"), ("operation:3", "operation", "3")] {
+            let told = said(mut rig, steve, "act 3 state \{{what}\}")
+            assert(told.contains("later"), "{what} natively: {told}")
+            let now = said(mut rig, steve, "act 3 get_state \{of:[\"{word}\"]\}")
+            assert(now.contains("{word}:{is}"), "{what} natively: {now}")
+        }
+        let wings = said(mut rig, steve, "act 3 gets_about \{way:\"flying\"\}")
+        assert(wings.contains("later"), "wings natively: {wings}")
+        let path = said(mut rig, steve, "act 3 get_path \{to:[108.5d,155.0d,108.5d],reach:0\}")
+        assert(path.contains("reached:1b"), "a pig finds its way through the air: {path}")
+        stopped(mut rig)
+        println(runtime)
+        return
+    }
+
+    // On its feet, its own way.
+    let goes = said(mut rig, steve, "act 3 walk \{to:[108.5d,150.0d,101.5d],speed:1.0d\}")
+    assert(goes.contains("goes:1b"), "a pig walks: {goes}")
+    rig.tick_n(20)
+    let before = place(mut rig, steve, 3)
+    assert((before[0] - 101.5).abs() < 0.01, "a pig without AI walked by itself: {before}")
+    answers(mut rig, steve, "drive 3 40 own", "driven.", "a pig is driven")
+    let after = place(mut rig, steve, 3)
+    assert(after[0] > before[0] + 1.0 and (after[1] - before[1]).abs() < 0.6, "a pig went from {before} to {after}")
+    let still = place(mut rig, steve, 3)
+    assert(still[0] - after[0] < 0.5, "a pig went on by itself: {after} {still}")
+
+    // Up through the air, as a parrot does.
+    let flies = said(mut rig, steve, "act 4 walk \{to:[107.5d,155.0d,104.5d],speed:1.0d\}")
+    assert(flies.contains("goes:1b"), "a parrot flies: {flies}")
+    let low = place(mut rig, steve, 4)
+    answers(mut rig, steve, "drive 4 60 flying", "driven.", "a parrot is driven")
+    let high = place(mut rig, steve, 4)
+    assert(high[0] > low[0] + 0.5 and high[1] > low[1] + 0.5, "a parrot went from {low} to {high}")
+
+    // A pig that finds its way as one that flies has a path up there, and one on its feet hasn't.
+    let up = "act 3 get_path \{to:[108.5d,155.0d,108.5d],reach:0\}"
+    answers_without(mut rig, steve, up, "reached:1b", "a pig on its feet gets up there")
+    answers_without(mut rig, steve, "act 3 gets_about \{way:\"flying\"\}", "refused", "a pig is given wings")
+    let path = said(mut rig, steve, up)
+    assert(path.contains("reached:1b"), "a pig finds its way through the air: {path}")
+
+    // What it's about to do can change while where to stays.
+    _ = said(mut rig, steve, "act 3 state \{moves_to:[1.0d,2.0d,3.0d,0.5d]\}")
+    _ = said(mut rig, steve, "act 3 state \{operation:0\}")
+    let waits = said(mut rig, steve, "act 3 get_state \{of:[\"operation\",\"moves_to\"]\}")
+    assert(waits.contains("operation:0") and waits.contains("[1.0d,2.0d,3.0d,0.5d]"), "a pig that waits: {waits}")
+
+    // Its next step, and its own legs again.
+    answers(mut rig, steve, "act 3 walk \{to:[108.5d,155.0d,108.5d],speed:1.0d\}", "goes:1b", "a pig flies")
+    answers_without(mut rig, steve, "act 3 state \{path_next:2\}", "refused", "a pig skips a step")
+    let on = said(mut rig, steve, "act 3 get_path \{\}")
+    assert(on.contains("next:2"), "a pig that skipped a step goes to {on}")
+    answers_without(mut rig, steve, "act 3 gets_about \{way:\"own\"\}", "refused", "a pig has its legs again")
+    answers_without(mut rig, steve, up, "reached:1b", "a pig on its own legs gets up there")
+    answers_without(mut rig, steve, "act 3 gets_about \{way:\"flying\"\}", "refused", "a pig is given wings again")
+
+    answers(mut rig, steve, "act 3 get_state \{of:[\"turns_body\"]\}", "turns_body:1b", "a pig turns itself")
+    _ = said(mut rig, steve, "act 3 state \{turns_body:0b\}")
+    answers(mut rig, steve, "act 3 get_state \{of:[\"turns_body\"]\}", "turns_body:0b", "a pig no longer turns itself")
+    // It keeps out of what costs less than 0.
+    answers_without(mut rig, steve, "act 3 path_costs \{costs:\{open:-1.0f,walkable:-1.0f\}\}", "refused", "a pig is kept in")
+    answers_without(mut rig, steve, up, "reached:1b", "a pig that may go nowhere gets up there")
+    for wrong in ["gets_about \{way:\"digging\"\}", "gets_about \{\}", "gets_about \{way:\"ground\",costs:\{mud:1.0f\}\}", "path_costs \{costs:\{open:\"no\"\}\}", "run \{\}", "run \{part:\"moves\",as:\"digging\"\}", "run \{part:\"tail\"\}"] {
+        let answer = said(mut rig, steve, "act 3 {wrong}")
+        assert(answer.contains("refused"), "{wrong}: {answer}")
+    }
+    stopped(mut rig)
+    println(runtime)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_MOB_PARTS_DIR") {
+        exercise(dir, variable("CALCITE_MOB_PARTS_RUNTIME") ?? String("native"))
+        return
+    }
+    let prebuilt = variable("CALCITE_MOB_PARTS_FIXTURES")
+    let publish = "CALCITE_BUILD_MOB_PARTS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["parts"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            assert(build_plugin(dir.copy(), "parts", String(PARTS), "\"commands\", \"whole_world\", \"world_write\"", runtime == "wasm", "1.25"), "building it for {runtime}")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            // Native libraries stay mapped till the process that loaded them exits.
+            let child = Command.new(current_exe()).arg("plugin_mob_parts").env("CALCITE_MOB_PARTS_DIR", dir.copy()).env("CALCITE_MOB_PARTS_RUNTIME", String(runtime)).output()!
+            assert(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+            print(child.text())
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

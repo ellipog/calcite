@@ -187,6 +187,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `ride` | 让它骑乘某物或下来。做不到时返回 `conflict`。 | `on`，不带则下来。 |
 | `state` | 更改它正在做的事。 | `sneaking`、`sprinting`、`gliding`、`swimming`、`jumping`、`glowing`、`invisible` 和闪电的 `visual_only`，取 0 或 1；`no_physics` 让它穿过方块，对玩家只持续到其下一刻；`no_damage_ticks`、`last_damage`、`attack_ticks`、`arrows` 和 `stingers`；`velocity`，以三个数的列表表示的运动，在受击事件中设置时，这次受击的推力会加在它上面；以及[状态词](#states)中的词。 |
 | `swing` | 挥动一只手。 | `hand`。 |
+| `sight_range` | 让它在这么远的地方也能被看到，但不超出玩家的视野，直到所在区块卸载。没有 `blocks` 时恢复为该类型的距离。 | `blocks`。 |
 | `event`、`animate`、`hurt_look` | 向看得到它的人显示实体事件、动画或受伤时的红色晃动。 | `event`、`action` 或 `yaw`。 |
 | `by_default` | 在没有插件对玩家显示或隐藏它时，玩家能否看到它，这会随它一起保存。给出 `changed`，即因此开始或不再看到它的玩家的 UUID，按加入顺序排列。 | `on`，0 或 1。 |
 | `target`、`attack` | 让生物追击某个对象，或攻击它一次。 | `to`。`target` 不带它时，生物放弃目标。 |
@@ -214,6 +215,9 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `move` | 立即移动生物，直到被途中的方块挡住。 | `by`，三个 double。 |
 | `travel` | 让生物像在自己的刻里那样移动，能穿过水和空气，也能上台阶，速度为它的 `speed`。 | `by`，三个 double：横向、向上和向前。 |
 | `jump` | 让生物按其种类的方式从地面跳起，无论它在哪里。 | |
+| `run` | 立即执行生物回合中的一个部分，供用 `NoAI` 关闭其 AI 并自行移动它的插件使用，之后再用 `travel`。 | `part`：`navigation`、`moves`、`look`、`jump` 或 `body`。有 `as` 时，`moves` 按 `walking`、`flying`（`tilt` 和 `hovers`）或 `swimming`（`tilt`、`turn`、`in_water`、`out_of_water` 和 `held_up`）执行，`look` 按 `walking` 或 `swimming`（`turn`）执行，而不是按它的种类执行。 |
+| `gets_about` | 让生物用不同于其种类的方式寻路，直到它被重新加载。它会放弃当前的路径。 | `way`：`ground`、`flying`、`swimming`、`amphibious` 或 `climbing`。`costs`，寻路时各路径类型的代价，例如 `{walkable: 0.0f}`。 `way` 也可以是 `own`，恢复它这种生物自己的方式。 |
+| `path_costs` | 更改各路径类型对生物的代价，直到它被重新加载。 | `costs`，由路径类型（例如 `water_border`）和浮点数组成的 compound。小于 0 时它会避开这些类型。 |
 
 以下操作适用于玩家：
 
@@ -276,6 +280,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_data` | 实体保存的数据。 | `keys`，一个列表，只要其中的键。 |
 | `get_state` | [状态词](#states)中它拥有的词。 | `of`，一个词列表。 |
 | `get_synced` | `values`，客户端拥有的每个值各一个字节数组：值的 ID，不是默认值时为 1，否则为 0，然后是序列化器的 ID 和值，与 `set_entity_data` 中的写法相同。 | |
+| `get_sight_range` | 能从多远看到它，以方块计：`blocks` 是它自身的距离，`reach` 还算上骑在它上面的实体。尚未被追踪时为空。 | |
 | `get_path` | 生物正在走的路径，或它会找到的路径：`nodes`，每个点的 `x`、`y`、`z` 组成的整数数组；`next`，它正走向的点；`reached`，能否到达终点。没有时为空。 | `to`，以及距离多少方块即算到达的 `reach`。 |
 | `get_goals` | `goals`，生物的每个目标各一个 compound：`name`，插件自己的则为 `id`，以及 `priority`、`controls` 和 `running`。`targets` 表示它是否选择生物的攻击对象。与它们并列的 `chooses` 表示目标是否在下一个 tick 开始和停止，每隔一个 tick 如此。 | |
 | `get_dig` | 对嗅探兽：`can`，它能否在所在处挖掘；或 `at`，它可以挖掘的一个方块，每次不同，找不到时不出现。 | `finds`，为 1 时给出 `at`。 |
@@ -318,9 +323,9 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 玩家 | `ticks`，玩家在此的时间。`exp_ticks`，多久之后才能再次捡起经验。`affects_spawning`，设为 0 时不会因他们而生成任何东西。`flying_fall_damage`，设为 1 时即使能飞行也会受到摔落伤害，插件设置之前为 -1。`floating_ticks`，在空中悬停的时间，过久会被断开。`full_regen_every`，饱食时两次恢复之间的刻数，通常为 10；`regen_every`，未完全饱食时的间隔，通常为 80；`starve_every`，饥饿再次造成伤害之前的刻数，通常为 80。`hurt_yaw`，最近一次受击来自哪个方向，以偏离其面向的角度表示。只读：`view_chunks`，由 `view_distance` 设置的值；以及 `simulation_chunks`，由 `simulation_distance` 设置的值。 |
 | 玩家、生物、盔甲架 | `most_air`，它能屏息多少游戏刻。`collides`，为 0 时其他实体不会推动它，弹射物也会穿过它。`most_no_damage_ticks`，受击后 `no_damage_ticks` 的起始值，通常为 20。`pose_locked` 和 `freeze_locked`，为 1 时保持它的姿势或冰冻程度不变。只写：`stance`，姿势的编号。`exempt`，对其 `collides` 相反的实体的 UUID 列表。只读：`slots`，它现在能使用的装备槽位之和：主手 1、副手 2、脚 4、腿 8、胸 16、头 32、身体 64、鞍 128。 |
 | 除玩家外的所有实体 | `ticks`，它存在的时间。`saved`，为 0 时不随世界保存。`no_physics`，为 1 时可穿过方块。`incendiary`，它的爆炸是否留下火，在插件设置之前不出现。`blast_power`，火球或凋灵之首的爆炸有多强，在插件设置之前不出现。`shot_from`，射出它的发射器的位置，三个数的 int array。 `size`，它的宽和高，两个 float，在决定其大小的东西改变之前有效；空列表恢复平常的大小。只能查看：`controller`，谁在驾驭它；`can_be_shot`，弹射物能否击中它；`lets_through`，火球是否仍会穿过它。`ticks_itself`，为 0 时服务器不会对它执行刻，它会保持原样，直到插件更改它。`step_height`，它一步能上多高，而活物的则由属性决定。 `friction`，为 0 时空气和地面都不会使它减速，为 1 时总会减速，为 -1 时按其种类而定。物品只保持水平速度，矿车不受其影响。`needs_sync`，设为1则在本刻内告知客户端它如何移动。只能查看：`was_at`，它上一刻开始时所在的位置，三个double；`collided`，它当时撞到了什么，相加：墙为1，上方或下方的东西为2，地面为4。 |
-| 生物 | 只能查看：`seats`，骑乘者在它转身之前所在的位置，每个是三个 double 的列表。`moves_to`，它沿直线去的地方和速度，四个 double，空列表则停下。`behaviors`，它的大脑是否有事可做，0 则全部去掉。只能更改：`strafes`，向前和向侧面走多少，两个 float；`jumps`，1 让它跳。只能查看：`moves` 和 `looks`，它是否正沿直线前进、是否看向某处；`looks_to`，看向哪里。 |
+| 生物 | 只能查看：`seats`，骑乘者在它转身之前所在的位置，每个是三个 double 的列表。`moves_to`，它沿直线去的地方和速度，四个 double，空列表则停下。`operation`，0 为等待，1 为正在前往，2 为横向移动，3 为跳上方块。`behaviors`，它的大脑是否有事可做，0 则全部去掉。只能更改：`behaving`，0 结束它的大脑正在做的事，下次思考时重新开始；`path_next`，它接下来走向所在路径的哪个节点；`strafes`，向前和向侧面走多少，两个 float；`jumps`，1 让它跳。只能查看：`moves` 和 `looks`，它是否正沿直线前进、是否看向某处；`looks_to`，看向哪里。 |
 | 生物、盔甲架 | `arrow_ticks` 和 `stinger_ticks`，下一支脱落前的时间。`body_yaw` 和 `head_yaw`，身体和头部的朝向。`uses_portals`，为 0 时不进入传送门。`riptiding`，是否像激流那样旋转，玩家也有。`forwards`、`sideways` 和 `upwards`，它的行进方向，以及 `speed`，它朝那里走得多快。`travels`，为 0 时它会定方向但不会自行移动，供用 `travel` 移动它的插件使用。`hurt_ticks`，它还会显得受伤多久。`steps_heard`，为 0 时脚步无声。只能更改：`step_sound`，脚步的声音。只读：`steps`，它走了多少无声的步子。 `fire_immune` 和 `fall_immune`，火焰和摔落是否对它无效。 `jumps_itself`，为 0 时它本该跳跃时不会离开地面，供用 `jump` 让它跳跃的插件使用；只读的 `jumps_tried` 是它本该跳跃的次数。`eyes_in_water` 和 `dismounts_underwater`，它的眼睛是否算在水下，以及骑乘者在水下是否必须下来：1、0，或 -1 表示照常。只能更改：`shown_as`，此后开始看到它的玩家把它当作的类型，空文本表示它自己的类型。 生成时数据中带有 `CalciteShownAs` 的实体从一开始就是这样。 |
-| 生物 | `aware`，为 0 时它不会自行做任何事，但仍会下落，也能被推动。`aggressive`，它是否摆出攻击姿态。`idle_ticks`，附近没有玩家的时间，足够长后可以消失。`burns_in_day`，日光是否会点燃它。`raid_ticks_outside`，它离开袭击的时间。只读：`stays_in_peaceful`；`sunlight`，假如它会被阳光点燃，每刻被点燃的几率。`floats`、`opens_doors` 和 `passes_doors`，它的路径是否经过水、关着的门和开着的门。只能更改：`ambient_sound`、`hurt_sound` 和 `death_sound`，用来代替它自己声音的声音 ID，空文本则无声。 `goes_in_peaceful`，和平难度下是否离开世界，-1 表示按其类型。 只能更改的 `synced` 是一个值列表，写法与 `get_synced` 相同，用于该种类自己的 8 号及以后的值，生命值除外，指向其他内容的值（如变种或物品）也除外。 |
+| 生物 | `aware`，为 0 时它不会自行做任何事，但仍会下落，也能被推动。`turns_body`、`moves_itself` 和 `looks_itself` 为 0 时，身体如何转动、如何移动以及看向哪里交给插件，由它用 `run` 执行。`aggressive`，它是否摆出攻击姿态。`idle_ticks`，附近没有玩家的时间，足够长后可以消失。`burns_in_day`，日光是否会点燃它。`raid_ticks_outside`，它离开袭击的时间。只读：`stays_in_peaceful`；`sunlight`，假如它会被阳光点燃，每刻被点燃的几率。`floats`、`opens_doors` 和 `passes_doors`，它的路径是否经过水、关着的门和开着的门。只能更改：`ambient_sound`、`hurt_sound` 和 `death_sound`，用来代替它自己声音的声音 ID，空文本则无声。 `goes_in_peaceful`，和平难度下是否离开世界，-1 表示按其类型。 只能更改的 `synced` 是一个值列表，写法与 `get_synced` 相同，用于该种类自己的 8 号及以后的值，生命值除外，指向其他内容的值（如变种或物品）也除外。 |
 | 马及同类 | `rearing`。`most_temper`，脾气的上限，100，羊驼为 30。 |
 | 羊驼 | `caravan_head` 和 `caravan_tail`，它跟随谁，谁跟随它。 |
 | 猪、炽足兽 | `boost_ticks`，加速持续多久；`boosted_ticks`，已经过去多少。炽足兽还有 `shivering`。 |

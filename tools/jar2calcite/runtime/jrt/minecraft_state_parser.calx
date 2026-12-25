@@ -1,0 +1,119 @@
+module jrt.minecraft_state_parser
+
+import jrt.argument_kinds.{BLOCK_STATE, BLOCK_TEST}
+import jrt.arguments.{new_argument, read_with, whole}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BLOCK_STATE_ARGUMENT, BLOCK_STATE_RESULT, BLOCK_TAG_RESULT, BLOCK_TEST_ARGUMENT, HOLDER_SET_NAMED, LINKED_HASH_MAP}
+import jrt.object.{new_table, table_put}
+import jrt.iterators.{elements}
+import jrt.minecraft_blocks.{definition, get_block, state_ref}
+import jrt.minecraft_nbt.{new_tag}
+import jrt.minecraft_registries.{BLOCKS, held}
+import jrt.minecraft_states.{get_value, property_named}
+import jrt.minecraft_tags.{holders, set_named}
+import jrt.stack.{whole as with_namespace}
+import jrt.vm.{Vm}
+import std.nbt.{parse_snbt}
+
+// Blocks and tags of blocks that are written out as commands have them: `wheat[age=7]`, `#logs[axis=x]`.
+// Both results have in refs what was found, the properties that were given and the data, or null.
+
+const FOUND: usize = 0
+const GIVEN: usize = 1
+const DATA: usize = 2
+
+/// A block's state on the left, or a tag on the right.
+//@ net/minecraft/commands/arguments/blocks/BlockStateParser.parseForTesting(Lnet/minecraft/core/HolderGetter;Lcom/mojang/brigadier/StringReader;Z)Lcom/mojang/datafixers/util/Either;
+pub fn parse_tested(vm: mut Vm, _blocks: Ref, reader: Ref, takes_data: bool) -> Ref ! Thrown {
+    try vm.not_null(reader)
+    let line = try vm.text(try (vm.hooks.reader_text)(mut vm, reader))
+    let start = usize.wrap(try (vm.hooks.reader_cursor)(mut vm, reader))
+    let is_tag = start < line.len() and line[start..].starts_with("#")
+    let kind = if is_tag { new_argument(mut vm, BLOCK_TEST_ARGUMENT, BLOCK_TEST, 0) } else { new_argument(mut vm, BLOCK_STATE_ARGUMENT, BLOCK_STATE, 0) }
+    let r = try read_with(mut vm, kind, reader, NULL)
+    let end = usize.wrap(try (vm.hooks.reader_cursor)(mut vm, reader))
+    var used = line[start..end.min(line.len())].copy()
+    var data = String()
+    if let at = used.find("\{") {
+        data = used[at..].copy()
+        used = used[..at].copy()
+        if not takes_data {
+            data = String()
+            try (vm.hooks.reader_goes_to)(mut vm, reader, i32.wrap(start + at))
+        }
+    }
+    let given = new_table(mut vm, LINKED_HASH_MAP, true)
+    let made = vm.new_object(if is_tag { BLOCK_TAG_RESULT } else { BLOCK_STATE_RESULT })
+    vm.put_r(made, GIVEN, given)
+    if not data.is_empty() {
+        if let ok(tag) = parse_snbt(data) {
+            let its = try new_tag(mut vm, tag)
+            vm.put_r(made, DATA, its)
+        }
+    }
+    if is_tag {
+        let set = set_named(mut vm, BLOCKS, with_namespace(used[1..used.find("[") ?? used.len()].trim()))
+        vm.put_r(made, FOUND, set)
+        for (name, value) in named_in(used) {
+            let key = vm.new_text(name.copy())
+            let said = vm.new_text(value.copy())
+            _ = try table_put(mut vm, given, key, said)
+        }
+        return try (vm.hooks.either_right)(mut vm, made)
+    }
+    let state = state_ref(mut vm, whole(r.value, "state"))
+    vm.put_r(made, FOUND, state)
+    let block = try get_block(mut vm, state)
+    let all = try definition(mut vm, block)
+    for (name, _) in named_in(used) {
+        let key = vm.new_text(name.copy())
+        let property = try property_named(mut vm, all, key)
+        if property != NULL {
+            let value = try get_value(mut vm, state, property)
+            _ = try table_put(mut vm, given, property, value)
+        }
+    }
+    return try (vm.hooks.either_left_of)(mut vm, made)
+}
+
+// The properties between the brackets, each with its value.
+fn named_in(used: String) -> List<(String, String)> {
+    var out: List<(String, String)> = []
+    let from = used.find("[") else return out
+    let to = used.find_last("]") ?? used.len()
+    for one in used[from + 1..to].split(",") {
+        if let (name, value) = one.split_once("=") {
+            out.push((bare(name), bare(value)))
+        }
+    }
+    return out
+}
+
+// A word without the spaces and the quotes around it.
+fn bare(word: String) -> String {
+    return word.trim().trim_prefix("\"").trim_suffix("\"").copy()
+}
+
+//@ net/minecraft/commands/arguments/blocks/BlockStateParser$BlockResult.blockState()Lnet/minecraft/world/level/block/state/BlockState; = 0
+//@ net/minecraft/commands/arguments/blocks/BlockStateParser$BlockResult.properties()Ljava/util/Map; = 1
+//@ net/minecraft/commands/arguments/blocks/BlockStateParser$BlockResult.nbt()Lnet/minecraft/nbt/CompoundTag; = 2
+//@ net/minecraft/commands/arguments/blocks/BlockStateParser$TagResult.tag()Lnet/minecraft/core/HolderSet; = 0
+//@ net/minecraft/commands/arguments/blocks/BlockStateParser$TagResult.vagueProperties()Ljava/util/Map; = 1
+//@ net/minecraft/commands/arguments/blocks/BlockStateParser$TagResult.nbt()Lnet/minecraft/nbt/CompoundTag; = 2
+pub fn part_of_result(vm: Vm, which: str, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, usize.parse(which) ?? 0)
+}
+
+/// Whether the state's block is one of a tag's, or of a list of holders.
+//@ net/minecraft/world/level/block/state/BlockState.is(Lnet/minecraft/core/HolderSet;)Z
+pub fn is_one_of(vm: mut Vm, this: Ref, set: Ref) -> bool ! Thrown {
+    let block = try get_block(mut vm, this)
+    try vm.not_null(set)
+    let list = if vm.is_a(set, HOLDER_SET_NAMED) { try holders(mut vm, set) } else { set }
+    for holder in try elements(mut vm, list) {
+        if (try held(vm, holder)) == block {
+            return true
+        }
+    }
+    return false
+}

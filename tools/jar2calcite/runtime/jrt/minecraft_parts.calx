@@ -1,0 +1,490 @@
+module jrt.minecraft_parts
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{MINECRAFT_AMPHIBIOUS_NAVIGATION, MINECRAFT_AMPHIBIOUS_NODE_EVALUATOR, MINECRAFT_BODY_CONTROL, MINECRAFT_CLIMBER_NAVIGATION, MINECRAFT_FLYING_MOVE_CONTROL, MINECRAFT_FLYING_NAVIGATION, MINECRAFT_FLY_NODE_EVALUATOR, MINECRAFT_MOB_PARTS, MINECRAFT_MOVE_OPERATION, MINECRAFT_PATH_FINDER, MINECRAFT_PATH_REGION, MINECRAFT_SWIMMING_LOOK_CONTROL, MINECRAFT_SWIMMING_MOVE_CONTROL, MINECRAFT_SWIM_NODE_EVALUATOR, MINECRAFT_WALK_NODE_EVALUATOR, MINECRAFT_WATER_NAVIGATION}
+import jrt.entities.{here, info}
+import jrt.entity_host.{act}
+import jrt.entity_values.{saved_flag}
+import jrt.enums_bukkit.{constant_at, constant_name}
+import jrt.game.{elements, log_thrown}
+import jrt.minecraft_handles.{BODY_PART, LOOK_PART, MOVES_PART, NAVIGATION_PART, craft_of, handle_of}
+import jrt.minecraft_moving.{want_to_be, wanted_speed, wanted_x, wanted_y, wanted_z}
+import jrt.outside.{Uuid}
+import jrt.players.{uuid_of}
+import jrt.traits.{set_state, set_state_flag, state_flag, state_of}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// The parts of a mob's turn: how it finds its way, and what moves it, turns its head and turns its body. Each kind of
+// mob has its own of these in the server, and a plugin can put one it made in their place. The server has each of
+// Minecraft's own classes of them and runs one of those where the plugin says so. One of the plugin's class is asked
+// here once a tick, where the mob has its turn in the game.
+
+// Of one a plugin made. prims: whether a plugin made it, and what its constructor was given.
+const MADE: usize = 0
+const FIRST: usize = 1
+const SECOND: usize = 2
+const THIRD: usize = 3
+const FOURTH: usize = 4
+const FIFTH: usize = 5
+
+/// Whether a plugin made this one, or it's the one its mob's kind has.
+fn is_made(vm: Vm, part: Ref) -> bool {
+    return vm.peek_i(part, MADE) != 0
+}
+
+// One part of its turn, now. Nothing for a mob that isn't there yet, or any more.
+fn run(vm: mut Vm, this: Ref, part: str, fields: List<(str, Tag)>) ! Thrown {
+    let craft = try vm.get_r(this, 0)
+    let who = (try here(mut vm, craft)) else return
+    var with: List<(str, Tag)> = [("part", Tag.String(String(part)))]
+    with.extend(fields)
+    _ = act(mut vm.host, who, "run", with)
+}
+
+fn yes(on: bool) -> Tag {
+    return Tag.Byte(if on { 1 } else { 0 })
+}
+
+/// The mob one is of.
+//@ net/minecraft/world/entity/ai/control/MoveControl.mob:Lnet/minecraft/world/entity/Mob;
+//@ net/minecraft/world/entity/ai/control/LookControl.mob:Lnet/minecraft/world/entity/Mob;
+//@ net/minecraft/world/entity/ai/control/BodyRotationControl.mob:Lnet/minecraft/world/entity/Mob;
+//@ net/minecraft/world/entity/ai/navigation/PathNavigation.mob:Lnet/minecraft/world/entity/Mob;
+pub fn mob_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let craft = try vm.get_r(this, 0)
+    return if craft == NULL { NULL } else { try handle_of(mut vm, craft) }
+}
+
+// What moves it.
+
+//@ net/minecraft/world/entity/ai/control/MoveControl.<init>(Lnet/minecraft/world/entity/Mob;)V
+//@ net/minecraft/world/entity/ai/control/LookControl.<init>(Lnet/minecraft/world/entity/Mob;)V
+//@ net/minecraft/world/entity/ai/control/BodyRotationControl.<init>(Lnet/minecraft/world/entity/Mob;)V
+pub fn init_control(vm: mut Vm, this: Ref, mob: Ref) ! Thrown {
+    let craft = try craft_of(mut vm, mob)
+    vm.put_r(this, 0, craft)
+    vm.put_i(this, MADE, 1)
+}
+
+/// How far it tilts in a tick, and whether it hangs in the air where it has nowhere to go.
+//@ net/minecraft/world/entity/ai/control/FlyingMoveControl.<init>(Lnet/minecraft/world/entity/Mob;IZ)V
+pub fn init_flying(vm: mut Vm, this: Ref, mob: Ref, tilt: i32, hovers: bool) ! Thrown {
+    try init_control(mut vm, this, mob)
+    vm.put_i(this, FIRST, tilt)
+    vm.put_i(this, SECOND, if hovers { 1 } else { 0 })
+}
+
+/// How far it tilts and turns in a tick, how fast it is in water and out of it, and whether water holds it up.
+//@ net/minecraft/world/entity/ai/control/SmoothSwimmingMoveControl.<init>(Lnet/minecraft/world/entity/Mob;IIFFZ)V
+pub fn init_swimming(vm: mut Vm, this: Ref, mob: Ref, tilt: i32, turn: i32, in_water: f32, out_of_water: f32, held_up: bool) ! Thrown {
+    try init_control(mut vm, this, mob)
+    vm.put_i(this, FIRST, tilt)
+    vm.put_i(this, SECOND, turn)
+    vm.put_f(this, THIRD, in_water)
+    vm.put_f(this, FOURTH, out_of_water)
+    vm.put_i(this, FIFTH, if held_up { 1 } else { 0 })
+}
+
+/// How far its head turns away from its body.
+//@ net/minecraft/world/entity/ai/control/SmoothSwimmingLookControl.<init>(Lnet/minecraft/world/entity/Mob;I)V
+pub fn init_swimming_look(vm: mut Vm, this: Ref, mob: Ref, turn: i32) ! Thrown {
+    try init_control(mut vm, this, mob)
+    vm.put_i(this, FIRST, turn)
+}
+
+//@ net/minecraft/world/entity/ai/control/MoveControl.tick()V
+pub fn move_tick(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    let fields: List<(str, Tag)> = if not is_made(vm, this) {
+        // The mob's own, however its kind moves.
+        []
+    } else if vm.is_a(this, MINECRAFT_FLYING_MOVE_CONTROL) {
+        [("as", Tag.String("flying")), ("tilt", Tag.Int(vm.peek_i(this, FIRST))), ("hovers", yes(vm.peek_i(this, SECOND) != 0))]
+    } else if vm.is_a(this, MINECRAFT_SWIMMING_MOVE_CONTROL) {
+        [("as", Tag.String("swimming")), ("tilt", Tag.Int(vm.peek_i(this, FIRST))), ("turn", Tag.Int(vm.peek_i(this, SECOND))), ("in_water", Tag.Float(vm.peek_f(this, THIRD))), ("out_of_water", Tag.Float(vm.peek_f(this, FOURTH))), ("held_up", yes(vm.peek_i(this, FIFTH) != 0))]
+    } else {
+        [("as", Tag.String("walking"))]
+    }
+    try run(mut vm, this, "moves", fields)
+}
+
+//@ net/minecraft/world/entity/ai/control/LookControl.tick()V
+pub fn look_tick(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    let fields: List<(str, Tag)> = if not is_made(vm, this) {
+        []
+    } else if vm.is_a(this, MINECRAFT_SWIMMING_LOOK_CONTROL) {
+        [("as", Tag.String("swimming")), ("turn", Tag.Int(vm.peek_i(this, FIRST)))]
+    } else {
+        [("as", Tag.String("walking"))]
+    }
+    try run(mut vm, this, "look", fields)
+}
+
+//@ net/minecraft/world/entity/ai/control/JumpControl.tick()V = jump
+//@ net/minecraft/world/entity/ai/navigation/PathNavigation.tick()V = navigation
+//@ net/minecraft/world/entity/ai/control/BodyRotationControl.clientTick()V = body
+pub fn other_tick(vm: mut Vm, part: str, this: Ref) ! Thrown {
+    try run(mut vm, this, part, [])
+}
+
+//@ net/minecraft/world/entity/ai/control/MoveControl.operation:Lnet/minecraft/world/entity/ai/control/MoveControl$Operation;
+pub fn operation(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let craft = try vm.get_r(this, 0)
+    let at = ((try state_of(mut vm, craft, String("operation"))) ?? Tag.End).as_int() ?? 0
+    return constant_at(mut vm, MINECRAFT_MOVE_OPERATION, i32.wrap(at))
+}
+
+/// Where it's going stays as it is.
+//@ net/minecraft/world/entity/ai/control/MoveControl.operation=:Lnet/minecraft/world/entity/ai/control/MoveControl$Operation;
+pub fn set_operation(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.not_null(to)
+    let craft = try vm.get_r(this, 0)
+    let at = match try constant_name(vm, to) {
+        "MOVE_TO" => 1,
+        "STRAFE" => 2,
+        "JUMPING" => 3,
+        _ => 0,
+    }
+    try set_state(mut vm, craft, String("operation"), Tag.Int(at))
+}
+
+//@ net/minecraft/world/entity/ai/control/MoveControl.wantedX:D = moves_to
+//@ net/minecraft/world/entity/ai/control/LookControl.wantedX:D = looks_to
+pub fn field_x(vm: mut Vm, word: str, this: Ref) -> f64 ! Thrown {
+    return try wanted_x(mut vm, word, this)
+}
+
+//@ net/minecraft/world/entity/ai/control/MoveControl.wantedY:D = moves_to
+//@ net/minecraft/world/entity/ai/control/LookControl.wantedY:D = looks_to
+pub fn field_y(vm: mut Vm, word: str, this: Ref) -> f64 ! Thrown {
+    return try wanted_y(mut vm, word, this)
+}
+
+//@ net/minecraft/world/entity/ai/control/MoveControl.wantedZ:D = moves_to
+//@ net/minecraft/world/entity/ai/control/LookControl.wantedZ:D = looks_to
+pub fn field_z(vm: mut Vm, word: str, this: Ref) -> f64 ! Thrown {
+    return try wanted_z(mut vm, word, this)
+}
+
+//@ net/minecraft/world/entity/ai/control/MoveControl.speedModifier:D
+pub fn field_speed(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    return try wanted_speed(mut vm, this)
+}
+
+/// One of the four of where it's going. What it's at stays as it is.
+//@ net/minecraft/world/entity/ai/control/MoveControl.wantedX=:D = 0
+//@ net/minecraft/world/entity/ai/control/MoveControl.wantedY=:D = 1
+//@ net/minecraft/world/entity/ai/control/MoveControl.wantedZ=:D = 2
+//@ net/minecraft/world/entity/ai/control/MoveControl.speedModifier=:D = 3
+pub fn set_wanted(vm: mut Vm, which: str, this: Ref, to: f64) ! Thrown {
+    let had = try operation(mut vm, this)
+    var all = [try wanted_x(mut vm, "moves_to", this), try wanted_y(mut vm, "moves_to", this), try wanted_z(mut vm, "moves_to", this), try wanted_speed(mut vm, this)]
+    all[usize.parse(which) ?? 0] = to
+    try want_to_be(mut vm, this, all[0], all[1], all[2], all[3])
+    try set_operation(mut vm, this, had)
+}
+
+// How it finds its way. refs: the mob and what looks for the path. prims: whether a plugin made it, and whether it
+// floats and opens doors as the plugin said: 0 for neither, 1 for no and 2 for yes.
+
+const EVALUATOR: usize = 1
+const FLOATS: usize = 1
+const OPENS: usize = 2
+
+//@ net/minecraft/world/entity/ai/navigation/GroundPathNavigation.<init>(Lnet/minecraft/world/entity/Mob;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/ai/navigation/FlyingPathNavigation.<init>(Lnet/minecraft/world/entity/Mob;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/ai/navigation/WaterBoundPathNavigation.<init>(Lnet/minecraft/world/entity/Mob;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/ai/navigation/AmphibiousPathNavigation.<init>(Lnet/minecraft/world/entity/Mob;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/ai/navigation/WallClimberNavigation.<init>(Lnet/minecraft/world/entity/Mob;Lnet/minecraft/world/level/Level;)V
+pub fn init_navigation(vm: mut Vm, this: Ref, mob: Ref, level: Ref) ! Thrown {
+    try vm.not_null(level)
+    let craft = try craft_of(mut vm, mob)
+    vm.put_r(this, 0, craft)
+    vm.put_i(this, MADE, 1)
+    // As many nodes as its constructor allows, which the server counts itself.
+    if (try (vm.hooks.has_own_path_finder)(mut vm, this)) != 0 { _ = try (vm.hooks.own_path_finder)(mut vm, this, 0) }
+}
+
+//@ net/minecraft/world/entity/ai/navigation/PathNavigation.createPathFinder(I)Lnet/minecraft/world/level/pathfinder/PathFinder;
+pub fn usual_path_finder(vm: mut Vm, this: Ref, _most: i32) -> Ref ! Thrown {
+    let with = try evaluator(mut vm, this)
+    let made = vm.new_object(MINECRAFT_PATH_FINDER)
+    vm.put_r(made, 0, with)
+    return made
+}
+
+//@ net/minecraft/world/entity/ai/navigation/PathNavigation.getNodeEvaluator()Lnet/minecraft/world/level/pathfinder/NodeEvaluator;
+//@ net/minecraft/world/entity/ai/navigation/PathNavigation.nodeEvaluator:Lnet/minecraft/world/level/pathfinder/NodeEvaluator;
+pub fn evaluator(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, EVALUATOR)
+    if had != NULL { return had }
+    let class = if vm.is_a(this, MINECRAFT_FLYING_NAVIGATION) {
+        MINECRAFT_FLY_NODE_EVALUATOR
+    } else if vm.is_a(this, MINECRAFT_WATER_NAVIGATION) {
+        MINECRAFT_SWIM_NODE_EVALUATOR
+    } else if vm.is_a(this, MINECRAFT_AMPHIBIOUS_NAVIGATION) {
+        MINECRAFT_AMPHIBIOUS_NODE_EVALUATOR
+    } else {
+        MINECRAFT_WALK_NODE_EVALUATOR
+    }
+    let made = vm.new_object(class)
+    vm.put_r(this, EVALUATOR, made)
+    return made
+}
+
+//@ net/minecraft/world/entity/ai/navigation/PathNavigation.nodeEvaluator=:Lnet/minecraft/world/level/pathfinder/NodeEvaluator;
+pub fn set_evaluator(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.not_null(this)
+    vm.put_r(this, EVALUATOR, to)
+}
+
+//@ net/minecraft/world/level/pathfinder/PathFinder.<init>(Lnet/minecraft/world/level/pathfinder/NodeEvaluator;I)V
+pub fn init_path_finder(vm: mut Vm, this: Ref, with: Ref, _most: i32) ! Thrown {
+    try vm.not_null(this)
+    vm.put_r(this, 0, with)
+}
+
+/// Whether paths are to be found as they are by default, or as somebody wanted before they liked shallow water less.
+//@ net/minecraft/world/level/pathfinder/AmphibiousNodeEvaluator.<init>(Z)V
+pub fn init_amphibious(vm: Vm, this: Ref, _shallow: bool) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ net/minecraft/world/level/pathfinder/NodeEvaluator.<init>()V
+//@ net/minecraft/world/level/pathfinder/NodeEvaluator.done()V
+pub fn nothing(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+/// What it does before each search is the server's: what a plugin's class adds is asked for once, as its navigation is
+/// given to a mob.
+//@ net/minecraft/world/level/pathfinder/NodeEvaluator.prepare(Lnet/minecraft/world/level/PathNavigationRegion;Lnet/minecraft/world/entity/Mob;)V
+pub fn prepare(vm: Vm, this: Ref, _region: Ref, mob: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(mob)
+}
+
+fn costs(all: List<(String, f32)>) -> Tag {
+    var out = Tag.Compound(LinkedMap())
+    for (name, cost) in all { _ = out.insert(name.copy(), Tag.Float(cost)) }
+    return out
+}
+
+/// What a kind of place costs the mob on its way, less than 0 to keep out of it.
+//@ net/minecraft/world/entity/Mob.setPathfindingMalus(Lnet/minecraft/world/level/pathfinder/PathType;F)V
+pub fn set_cost(vm: mut Vm, this: Ref, kind: Ref, cost: f32) ! Thrown {
+    try vm.not_null(kind)
+    let name = (try constant_name(vm, kind)).to_lower_root()
+    let craft = try craft_of(mut vm, this)
+    if let all = mut vm.path_costs {
+        all.push((name, cost))
+        return
+    }
+    let who = (try here(mut vm, craft)) else return
+    if waits(mut vm, who) {
+        if let all = mut vm.ways_to_be {
+            if let at = all.position(|w| w.0 == who) { all[at].1.push((name, cost)) }
+        }
+        return
+    }
+    _ = act(mut vm.host, who, "path_costs", [("costs", costs([(name, cost)]))])
+}
+
+// Whether a mob is in no world yet, and has the server hear of it once it is.
+fn waits(vm: mut Vm, who: Uuid) -> bool {
+    if not vm.host.unborn.any(|u| u.id == who) { return false }
+    if vm.ways_to_be == none {
+        vm.births.push(born)
+        vm.ways_to_be = some([])
+    }
+    if let all = mut vm.ways_to_be {
+        if not all.any(|w| w.0 == who) { all.push((who, [])) }
+    }
+    return true
+}
+
+// Tells the server of what one was told before it came into a world.
+fn born(vm: mut Vm, craft: Ref) ! Thrown {
+    let who = try uuid_of(vm, craft)
+    var told: List<(String, f32)>? = none
+    if let all = mut vm.ways_to_be {
+        if let at = all.position(|w| w.0 == who) { told = some(all.remove(at).1) }
+    }
+    let costing = told else return
+    if not costing.is_empty() { _ = act(mut vm.host, who, "path_costs", [("costs", costs(costing))]) }
+    let mob = try handle_of(mut vm, craft)
+    let navigation = vm.peek_r(mob, NAVIGATION_PART)
+    if navigation != NULL { try give(mut vm, mob, craft, who, navigation) }
+}
+
+// What the plugin's own evaluator says paths cost while one's looked for.
+fn asked_costs(vm: mut Vm, navigation: Ref, mob: Ref) -> Tag ! Thrown {
+    let with = vm.peek_r(navigation, EVALUATOR)
+    if with == NULL or (try (vm.hooks.has_own_prepare)(mut vm, with)) == 0 { return costs([]) }
+    let region = vm.new_object(MINECRAFT_PATH_REGION)
+    vm.path_costs = some([])
+    var threw: Thrown? = none
+    if let err(e) = (vm.hooks.own_prepare)(mut vm, with, region, mob) { threw = some(e) }
+    let all: List<(String, f32)> = vm.path_costs.take() ?? []
+    if let e = threw { fail e }
+    return costs(all)
+}
+
+fn way_of(vm: Vm, navigation: Ref) -> str {
+    return if vm.is_a(navigation, MINECRAFT_FLYING_NAVIGATION) {
+        "flying"
+    } else if vm.is_a(navigation, MINECRAFT_WATER_NAVIGATION) {
+        "swimming"
+    } else if vm.is_a(navigation, MINECRAFT_AMPHIBIOUS_NAVIGATION) {
+        "amphibious"
+    } else if vm.is_a(navigation, MINECRAFT_CLIMBER_NAVIGATION) {
+        "climbing"
+    } else {
+        "ground"
+    }
+}
+
+/// Has it find its way by one the plugin made, or by its own again.
+//@ net/minecraft/world/entity/Mob.navigation=:Lnet/minecraft/world/entity/ai/navigation/PathNavigation;
+pub fn set_navigation(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.not_null(to)
+    let craft = try craft_of(mut vm, this)
+    let had = vm.peek_r(this, NAVIGATION_PART)
+    if had == to { return }
+    let is_new = is_made(vm, to)
+    vm.put_r(this, NAVIGATION_PART, if is_new { to } else { NULL })
+    if not is_new and had == NULL { return }
+    let who = (try here(mut vm, craft)) else return
+    if waits(mut vm, who) { return }
+    if is_new { try give(mut vm, this, craft, who, to) } else { _ = act(mut vm.host, who, "gets_about", [("way", Tag.String("own"))]) }
+}
+
+// Has the server give a mob the way of one that the plugin made.
+fn give(vm: mut Vm, mob: Ref, craft: Ref, who: Uuid, to: Ref) ! Thrown {
+    let asked = try asked_costs(mut vm, to, mob)
+    let way = way_of(vm, to)
+    _ = act(mut vm.host, who, "gets_about", [("way", Tag.String(String(way))), ("costs", asked)])
+    for (place, word) in [(FLOATS, "floats"), (OPENS, "opens_doors")] {
+        let told = vm.peek_i(to, place)
+        if told != 0 { try set_state_flag(mut vm, word, craft, told == 2) }
+    }
+}
+
+// Whether its mob finds its way by this one, rather than that a plugin has only made it yet.
+fn is_used(vm: mut Vm, navigation: Ref) -> bool ! Thrown {
+    if not is_made(vm, navigation) { return true }
+    let mob = try mob_of(mut vm, navigation)
+    return vm.peek_r(mob, NAVIGATION_PART) == navigation
+}
+
+//@ net/minecraft/world/entity/ai/navigation/PathNavigation.setCanFloat(Z)V = floats
+//@ net/minecraft/world/entity/ai/navigation/GroundPathNavigation.setCanOpenDoors(Z)V = opens_doors
+pub fn set_may(vm: mut Vm, word: str, this: Ref, on: bool) ! Thrown {
+    let craft = try vm.get_r(this, 0)
+    // One for both water and land never floats, whatever it's told.
+    if vm.is_a(this, MINECRAFT_AMPHIBIOUS_NAVIGATION) and word == "floats" { return }
+    vm.put_i(this, if word == "floats" { FLOATS } else { OPENS }, if on { 2 } else { 1 })
+    if try is_used(mut vm, this) { try set_state_flag(mut vm, word, craft, on) }
+}
+
+//@ net/minecraft/world/entity/ai/navigation/PathNavigation.canFloat()Z = floats
+pub fn may(vm: mut Vm, word: str, this: Ref) -> bool ! Thrown {
+    let craft = try vm.get_r(this, 0)
+    if not (try is_used(mut vm, this)) { return vm.peek_i(this, FLOATS) == 2 }
+    return try state_flag(mut vm, word, craft)
+}
+
+// One of a plugin's in place of the mob's own.
+
+/// The mobs that have one that's to be asked each tick, by what Minecraft has of them.
+fn kept(vm: mut Vm) -> List<Ref> {
+    let store = vm.single(MINECRAFT_MOB_PARTS)
+    let all = vm.peek_r(store, 0)
+    if all == NULL { return [] }
+    return if let ok(xs) = elements(mut vm, all) { xs } else { [] }
+}
+
+fn keep(vm: mut Vm, all: own List<Ref>) {
+    let store = vm.single(MINECRAFT_MOB_PARTS)
+    let list = vm.new_list(all)
+    vm.put_r(store, 0, list)
+}
+
+// Puts one in its place, with the server leaving that to it, or for the mob's own takes the last out.
+fn put_in(vm: mut Vm, this: Ref, place: usize, word: str, to: Ref) ! Thrown {
+    try vm.not_null(to)
+    let craft = try craft_of(mut vm, this)
+    let had = vm.peek_r(this, place)
+    let is_new = is_made(vm, to)
+    if had == to or (not is_new and had == NULL) { return }
+    vm.put_r(this, place, if is_new { to } else { NULL })
+    try set_state_flag(mut vm, word, craft, not is_new)
+    if not is_new { return }
+    var all = kept(mut vm)
+    if all.contains(this) { return }
+    let store = vm.single(MINECRAFT_MOB_PARTS)
+    if vm.peek_r(store, 0) == NULL { vm.tickers.push(tick_all) }
+    all.push(this)
+    keep(mut vm, all)
+}
+
+//@ net/minecraft/world/entity/Mob.moveControl=:Lnet/minecraft/world/entity/ai/control/MoveControl;
+pub fn set_move_control(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try put_in(mut vm, this, MOVES_PART, "moves_itself", to)
+}
+
+//@ net/minecraft/world/entity/Mob.lookControl=:Lnet/minecraft/world/entity/ai/control/LookControl;
+pub fn set_look_control(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try put_in(mut vm, this, LOOK_PART, "looks_itself", to)
+}
+
+//@ net/minecraft/world/entity/Mob.bodyRotationControl=:Lnet/minecraft/world/entity/ai/control/BodyRotationControl;
+pub fn set_body_control(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try put_in(mut vm, this, BODY_PART, "turns_body", to)
+}
+
+//@ net/minecraft/world/entity/Mob.bodyRotationControl:Lnet/minecraft/world/entity/ai/control/BodyRotationControl;
+pub fn body_control(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    let had = vm.peek_r(this, BODY_PART)
+    if had != NULL { return had }
+    let made = vm.new_object(MINECRAFT_BODY_CONTROL)
+    vm.put_r(made, 0, craft)
+    return made
+}
+
+// A mob's own turn: what moves it and turns its head where it thinks at all, and its body in any case.
+fn take_turn(vm: mut Vm, mob: Ref, craft: Ref) ! Thrown {
+    if not (try saved_flag(mut vm, "NoAI", craft)) {
+        let moves = vm.peek_r(mob, MOVES_PART)
+        if moves != NULL { try (vm.hooks.tick_moves)(mut vm, moves) }
+        let looks = vm.peek_r(mob, LOOK_PART)
+        if looks != NULL { try (vm.hooks.tick_look)(mut vm, looks) }
+    }
+    let body = vm.peek_r(mob, BODY_PART)
+    if body != NULL { try (vm.hooks.tick_body)(mut vm, body) }
+}
+
+fn tick_all(vm: mut Vm) {
+    let all = kept(mut vm)
+    if all.is_empty() { return }
+    var gone: List<Ref> = []
+    for mob in all {
+        let craft = vm.peek_r(mob, 0)
+        let is_there = if let ok(e) = info(mut vm, craft) { e != none } else { false }
+        if not is_there or [MOVES_PART, LOOK_PART, BODY_PART].all(|p| vm.peek_r(mob, p) == NULL) {
+            gone.push(mob)
+            continue
+        }
+        let found = if let ok(who) = here(mut vm, craft) { who } else { none }
+        let who = found else continue
+        if vm.host.unborn.any(|u| u.id == who) { continue }
+        if let err(e) = take_turn(mut vm, mob, craft) { log_thrown(mut vm, "ERROR", String("Entity threw exception"), e) }
+    }
+    if not gone.is_empty() {
+        let left = kept(mut vm).filter(|o| not gone.contains(o))
+        keep(mut vm, left)
+    }
+}
