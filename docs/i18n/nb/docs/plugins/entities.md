@@ -305,6 +305,7 @@ Og for en verden, med `world_act`:
 | `get_synced_type` | `values`, det klientene har av en mob av en type idet den lages, slik `get_synced` har dem. | `of`, typens ID. |
 | `get_path_type` | Hva et sted er for en mob som går, `type`: navnet Minecraft har på det, med små bokstaver, som `walkable`. | `pos`. |
 | `get_saved` | De lagrede dataene til en spiller, `data`, tallet i en statistikk, `count`, eller når spilleren først kom, gikk forrige gang, sist logget inn og sist ble sett. Spilleren trenger ikke å være logget inn. | `uuid`, og `kind` og `value`, eller `times`. |
+| `get_player_entity` | `entity` for en spiller. I motsetning til `player_entity` svarer det også for en som er død og ikke har kommet tilbake ennå. Attributtene og dataene kan fortsatt leses. | `player`. |
 
 ### Tilstander {#states}
 
@@ -364,7 +365,7 @@ Ja eller nei er 1 eller 0. En annen entitet er sitt handle i handlingen, eller 0
 | Fallende blokker | `expires`, 0 for å la den falle så lenge det tar. |
 | Gruvevogner | `damage`, hvor nær den er å gå i stykker. `max_speed`, i blokker per tick. `slows_empty`, om den bremser når ingen sitter i den. `in_air` og `derailed`, tre doubler som farten ganges med hvert tick i lufta og utenfor skinnene. |
 | Båter | Bare til å lese: `status`: 0 på vann, 1 under vann, 2 under rennende vann, 3 på land, 4 i lufta. |
-| Fiskekroker | `hooked`, hvem den har fanget. `wait_ticks`, hvor lenge til det kommer en fisk, og `bite_ticks`, til den biter. `least_wait`, `most_wait`, `least_bite` og `most_bite`, det disse trekkes fra. `least_angle` og `most_angle`, hvor fisken kommer fra. `lures`, `sky` og `rain`, 0 for å se bort fra det Lokk, en dekket himmel og regn gjør med ventetiden. Bare til å lese: `hook_state`, 0 flyr, 1 fanget, 2 dupper, og `bites` og `open_water`. |
+| Fiskekroker | `hooked`, hvem den har fanget. `wait_ticks`, hvor lenge til det kommer en fisk, og `bite_ticks`, til den biter. `least_wait`, `most_wait`, `least_bite` og `most_bite`, det disse trekkes fra. `least_angle` og `most_angle`, hvor fisken kommer fra. `lures`, `sky` og `rain`, 0 for å se bort fra det Lokk, en dekket himmel og regn gjør med ventetiden. Bare til å lese: `hook_state`, 0 flyr, 1 fanget, 2 dupper, og `bites` og `open_water` og `angler`, UUID-en til den som kastet den ut. |
 | Fyrverkeriraketter | `attached`, hvem den trekker med seg. |
 | Lyn | `visual_only`, `flashes`, hvor mange som er igjen, `bolt_ticks`, hvor lenge dette varer, og `cause`, spilleren som kalte det ned. |
 | Enderøyne | `eye_ticks`, hvor lenge det har fløyet. `drops_item`, om det faller ned som en gjenstand. `target_at`, tre doubler, hvor det flyr. |
