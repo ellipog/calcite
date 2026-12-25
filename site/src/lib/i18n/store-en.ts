@@ -503,6 +503,7 @@ export const STORE_EN: StoreDict = {
 		hold_tick: 'Can hold the server up for up to 5 seconds at a time',
 		live: 'Reads and changes the world, its entities and players at once, from memory of its own',
 		tcp_listen: 'Opens network ports of its own, for a web page or other programs to connect to',
+		world_files: 'Reads the files of every world, and so every player\'s inventory, ender chest and position',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',
