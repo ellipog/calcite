@@ -245,7 +245,8 @@ import server.pack_serving.{Downloads, Found as PackFound, asks_http, found as p
 import server.proxy.{CLOSE, DATA, INFO, Offer, PHASE, PROFILE, Records, Resume, TRANSLATED, gate_hello, gate_turns_away, phase_byte}
 import server.rays.{Eyes as RayEyes, NEVER as RAY_NEVER, RayStats, Reach as RayReach, ReachStats, Reached as RayReached, Watch as RayWatch, section_of as ray_section_of}
 import server.ray_work.{RayDone, RayJob, RayOp, Rays as RayThreads}
-import server.cpu_probe.{cpu_model, in_container}
+import server.cpu_probe.{cpu_limit, cpu_model, in_container}
+import server.cpu_room.{CpuRoom, Rush}
 import server.diag.{DIAG_SECONDS, DiagJob, write_diag}
 import server.sleep.{Slept}
 import server.i18n.{log_sleeping}
@@ -8966,6 +8967,9 @@ struct Pass {
     quiet: bool = false
     steps: u64
     chunk_wait: (usize, List<i64>, List<i64>)? = none
+    // Held as it lasts, so the generators' workers don't hold back for a tick that waits for what they
+    // make (CAL-3106).
+    rush: Rush? = none
 }
 
 impl Pass {
@@ -11118,6 +11122,15 @@ pub struct Network {
     tick_waits: TickWaits = TickWaits()
     // What the server was built from and the settings it started with, for a profile (CAL-2869).
     built: BuildFacts = BuildFacts()
+    // The room the levels' generators leave the tick thread under a processor limit, none till a
+    // level has some, where `leave-cpu-for-ticks` is off, and in a replay (CAL-3106). They leave none
+    // while `room_waits`, which holds the `room_rush`: as the levels are prepared, and once the server
+    // stops.
+    cpu_room: CpuRoom? = none
+    room_waits: bool = false
+    room_rush: Rush? = none
+    // Held while a respawn holds the tick, `respawns_wait`.
+    respawn_rush: Rush? = none
     start_facts: List<Fact> = List<Fact>()
     profile_source: (Source, i32?)? = none
     monitor_source: (Source, i32?)? = none
@@ -12466,6 +12479,7 @@ impl Network {
     // most `REST_WAIT_S`, as one may wait for a plugin, whose answer may not come (CAL-2884).
     fn rest_for_restart(mut self) {
         let start = unsafe { Instant.now() }
+        let _rush = self.rush()
         for d in self.all_levels() { self.levels[d].rest_generator_again() }
         while not self.rest_generators(true) {
             if unsafe { Instant.now() }.secs_since(start) >= REST_WAIT_S { return }
@@ -15660,6 +15674,7 @@ impl Network {
                                 if let link = templates {
                                     j.share_templates(link.share())
                                 }
+                                if let room = self.room_for_jobs() { j.share_room(room) }
                                 jobs = some(j)
                                 reads = true
                             } else {
@@ -19210,6 +19225,26 @@ impl Network {
         return self.levels[d].stall_chunk_io_for_test()
     }
 
+    /// For a test: the generators that haven't started leave the tick thread `room` in place of what
+    /// the process's own limit gives it (CAL-3106).
+    pub fn share_room_for_test(mut self, room: own CpuRoom) {
+        for d in 0..self.levels.len() { self.levels[d].share_room_for_test(room.share()) }
+        self.cpu_room = some(room)
+        let waits = self.room_waits
+        self.room_waits_for(waits)
+    }
+
+    /// For a test: the room its levels' generators leave the tick thread, if any (CAL-3106).
+    pub fn cpu_room_for_test(self) -> CpuRoom? {
+        return if let room = self.cpu_room { some(room.share()) } else { none }
+    }
+
+    /// For a test: the server's thread gives up on a wait for a chunk after `ns` nanoseconds, as it does
+    /// in a plugin's call, or as ever again.
+    pub fn passes_give_up_for_test(mut self, ns: u64?) {
+        self.plugin_waits = ns
+    }
+
     /// For a test: the level `d`'s chunks go to a storage provider from the rescue journal's batches,
     /// as a plugin's world's do (CAL-2901).
     pub fn checkpoint_chunks_for_test(mut self, d: usize) {
@@ -19656,7 +19691,31 @@ impl Network {
             self.preparing_total += i32.wrap(self.preparing[d].len())
         }
         self.levels_ready = false
+        self.room_waits_for(true)
         self.dispatch_all()
+    }
+
+    // Has the levels' generators leave the tick thread no room for now, `on`, or again.
+    fn room_waits_for(mut self, on: bool) {
+        self.room_waits = on
+        self.room_rush = if on { self.rush() } else { none }
+    }
+
+    // What's held as the server's thread waits for what the generators make, so none of their workers
+    // leaves it room (CAL-3106).
+    fn rush(self) -> Rush? {
+        return if let room = self.cpu_room { some(room.rush()) } else { none }
+    }
+
+    // The room a level's generator leaves the tick thread, made with the first (CAL-3106): none where
+    // the setting's off, and where the system has no processor limits.
+    fn room_for_jobs(mut self) -> CpuRoom? {
+        if self.cpu_room == none and self.world.settings.leave_cpu_for_ticks {
+            self.cpu_room = CpuRoom.new()
+            let waits = self.room_waits
+            self.room_waits_for(waits)
+        }
+        return if let room = self.cpu_room { some(room.share()) } else { none }
     }
 
     // Lends the level `d` the item codecs it loads block entities read from region files with: the
@@ -20307,6 +20366,7 @@ impl Network {
         if not self.levels_ready {
             if self.prepared() {
                 self.levels_ready = true
+                self.room_waits_for(false)
                 // As `prepareLevels` ends (CAL-705).
                 self.update_effective_respawn()
             }
@@ -20611,6 +20671,7 @@ impl Network {
         // `read_arena` (CAL-478). Its `managedBlock` polls as it waits, so light's told at once
         // till the tick runs.
         let waits = self.respawns_wait()
+        if not waits { self.respawn_rush = none } else if self.respawn_rush == none { self.respawn_rush = self.rush() }
         self.profiler.lap(STEP_RESPAWN_WAIT)
         if waits {
             self.plugin_barrier()
@@ -37398,6 +37459,7 @@ impl Network {
         }
         if self.driver.value == none { return }
         var fences = List<Receiver<bool>>()
+        let _rush = self.rush()
         for level in mut self.levels {
             if let fence = level.pause_terrain(true) { fences.push(fence) }
         }
@@ -42410,6 +42472,7 @@ impl Network {
                 if let c = context {
                     if let chunks = held.take(RecordKind.Chunk) {
                         var jobs = ChunkJobs.with_store(chunks, c.copy(), with_card(dim.gen.copy(), self.world.settings), waker, self.world.settings.chunk_workers)
+                        if let room = self.room_for_jobs() { jobs.share_room(room) }
                         if self.link.recording() { jobs.hand_back_looks() }
                         if anvil { jobs.close_permanently_on_stop() }
                         store_jobs = some(jobs)
@@ -44075,6 +44138,7 @@ impl Network {
 
     fn close_dynamic_world(mut self, d: usize) {
         self.unloading_world = some(d)
+        let _rush = self.rush()
         self.close_level_chunks(d)
         self.levels[d].close_pois()
         if self.link.replaying() {
@@ -131702,6 +131766,7 @@ impl Network {
         let facts = snap.run.copy()
         var server = self.diag_head(stamp)
         server.extend(run_lines(facts))
+        if let room = self.cpu_room { server.push(room.told(cpu_limit().cores())) }
         server.push(format_overload_cause(self.recent_cause(), en))
         let health = self.health_lines(en)
         server.extend(self.plain_lines(health))
@@ -143634,6 +143699,7 @@ impl Network {
                     if not self.locates_held {
                         let by_rig = self.world.settings.rig_gate and self.world.settings.rig_unpaced
                         let wait = if by_rig { LOCATE_WAIT_RIG_NANOS } else { self.locate_wait }
+                        let _rush = self.rush()
                         if let found = unsafe { a.reply.wait_for(wait) } { live = some(LocateCame.Found(found)) }
                     }
                 }
@@ -164291,6 +164357,7 @@ impl Network {
             p.quiet = true
         }
         self.pass_suspend(p)
+        p.rush = self.rush()
         return some(p)
     }
 
@@ -174187,6 +174254,7 @@ impl Network {
     }
 
     fn server_stopping(mut self) {
+        self.room_waits_for(true)
         if self.started {
             self.server_lifecycle(EVENT_SERVER_STOPPING)
         }
