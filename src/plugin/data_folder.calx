@@ -48,6 +48,7 @@ import plugin.async_io.{valid_relative}
 import plugin.escape.{escaped}
 import plugin.db_copy.{CopyAsk, CopyEnd, EngineCopier, Wanted}
 import plugin.sql_engine.{Engine, SqlAsk, Trouble}
+import plugin.world_reads.{Source, WorldReads, WorldWriters, kept_beside}
 import protocol.wire.{DecodeError, Reader, Writer}
 import server.link.{PlayerFileInput, PlayerFileTape}
 import std.fs.{FsError, Kind, append, create_new, disk_usage, kind, list, make_dir, metadata, read_part, real_path, remove_dir, remove_file, rename, set_modified}
@@ -146,13 +147,18 @@ pub enum Ask {
     /// What's at a path in the server's world folder, and what's in a folder there.
     WorldStat(String)
     WorldList(String)
+    /// A file there opened to be read, so many bytes of an open one from a place on, waiting till it's there or not, and
+    /// one closed (D3000).
+    WorldOpen(String)
+    WorldRead(u32, u64, u32, bool)
+    WorldClose(u32)
 }
 
 impl Ask {
     /// Whether it's about the server's world folder.
     pub fn is_of_world(self) -> bool {
         return match self {
-            Ask.WorldStat(_) | Ask.WorldList(_) => true,
+            Ask.WorldStat(_) | Ask.WorldList(_) | Ask.WorldOpen(_) | Ask.WorldRead(_, _, _, _) | Ask.WorldClose(_) => true,
             _ => false,
         }
     }
@@ -173,6 +179,9 @@ impl Ask {
             Ask.Sql(ask) => "{plugin} sql {ask.key()}",
             Ask.WorldStat(p) => "{plugin} world_stat {p}",
             Ask.WorldList(p) => "{plugin} world_list {p}",
+            Ask.WorldOpen(p) => "{plugin} world_open {p}",
+            Ask.WorldRead(file, from, length, waits) => "{plugin} world_read {file} {from} {length} {waits}",
+            Ask.WorldClose(file) => "{plugin} world_close {file}",
         }
     }
 
@@ -190,7 +199,7 @@ impl Ask {
             Ask.Space(p) => some(p.copy()),
             Ask.SetModified(p, _) => some(p.copy()),
             Ask.Sql(ask) => ask.path(),
-            Ask.WorldStat(_) | Ask.WorldList(_) => none,
+            _ => none,
         }
     }
 
@@ -231,6 +240,8 @@ impl Ask {
             Ask.Sql(ask) => if let p = ask.path() { of.problem(p, false) ?? of.problem("{p}{BESIDE[0]}", false) } else { none },
             Ask.WorldStat(p) => world_problem(p),
             Ask.WorldList(p) => world_problem(p),
+            Ask.WorldOpen(p) => world_problem(p),
+            Ask.WorldRead(_, _, _, _) | Ask.WorldClose(_) => none,
         }
     }
 
@@ -292,6 +303,13 @@ pub struct Answer {
     pub data: List<u8> = []
     /// What `Stat` found.
     pub stat: DataFolderStat? = none
+}
+
+impl Answer {
+    // It with only how many bytes there were, for a recording.
+    fn without_data(self) -> Answer {
+        return Answer { status: self.status, why: self.why.copy(), data: if self.data.is_empty() { [] } else { "{self.data.len()}".to_bytes() }, stat: self.stat }
+    }
 }
 
 struct Failure {
@@ -1173,10 +1191,18 @@ const WORLD_FOLDERS: [str; 4] = ["data", "entities", "poi", "region"]
 // Where the server keeps what a world that was opened while it runs was made with.
 const KEPT_WORLD: str = "calcite-world.dat"
 
-// Whether plugins hear of `path` in the world's folder at all.
-fn is_shown(path: String) -> bool {
+// The secret of `seed-protection` (D2491), which whoever has can work out the ores from. No plugin gets it (D3000).
+const SECRET_FOLDER: str = "data/calcite"
+const SECRET_FILE: str = "worldgen_secret.dat"
+const SECRET_KEPT: str = "whoever has it can work out where the world's ores and structures are, and without it new chunks of a restored world don't fit the old ones"
+
+fn is_secret(path: String) -> bool { return path.ends_with("{SECRET_FOLDER}/{SECRET_FILE}") }
+
+// Whether plugins hear of `path` in the world's folder at all, or one that may read worlds' files where `whole`.
+fn is_shown(path: String, whole: bool) -> bool {
     let parts = path.split("/")
-    if parts.len() > 1 and parts[0] != "dimensions" { return false }
+    if parts.len() > 1 and parts[0] != "dimensions" and not whole { return false }
+    if is_secret(path) { return false }
     return not parts.any(|p| p.starts_with("calcite-world") or p.starts_with(".calcite") or p.starts_with("~calcite") or is_temp(p))
 }
 
@@ -1188,6 +1214,9 @@ struct WorldView {
     root: String?
     // The open worlds' folders, each as `dimensions/minecraft/overworld`.
     open: List<String>
+    // Whether it's for a plugin that may read worlds' files. It's told of all that's in the folder but Calcite's own files
+    // that are only there for a moment, and the secret.
+    whole: bool = false
 }
 
 impl WorldView {
@@ -1195,6 +1224,8 @@ impl WorldView {
         let root = self.root else return Look.Missing
         return try View { root: root.copy() }.on_disk(path)
     }
+
+    fn is_on_disk(self, path: String) -> bool { return if let ok(Look.File(_, _, _)) = self.on_disk(path) { true } else { false } }
 
     // Whether a world is or was at `path`.
     fn is_world(self, path: String) -> bool {
@@ -1212,9 +1243,12 @@ impl WorldView {
     }
 
     fn look(self, path: String) -> Look ! Failure {
-        if not is_shown(path) { return Look.Missing }
+        if not is_shown(path, self.whole) { return Look.Missing }
         let found = try self.on_disk(path)
-        if let Look.Missing = found { return if self.is_worlds(path) { Look.Folder(now_ms()) } else { found } }
+        if let Look.Missing = found {
+            if self.is_worlds(path) { return Look.Folder(now_ms()) }
+            if let beside = kept_beside(path) { return try self.on_disk(beside) }
+        }
         return found
     }
 
@@ -1233,7 +1267,12 @@ impl WorldView {
                 ok(names) => out = names,
                 err(e) => fail failed(path, e),
             }
-            out.retain(|n| is_shown("{before}{n}"))
+            out.retain(|n| is_shown("{before}{n}", self.whole))
+            // One that a save is putting in its place now.
+            for n in out.copy() {
+                let name = n.trim_suffix("_old").copy()
+                if name.len() < n.len() and not out.contains(name) and kept_beside("{before}{name}") != none { out.push(name) }
+            }
         }
         var more = List<String>()
         if self.is_world(path) { more.extend(WORLD_FOLDERS.map(|n| String(n))) }
@@ -1269,6 +1308,12 @@ pub struct DataFolders {
     /// The server's world folder, none where it saves nothing, and the IDs of the worlds that are open.
     pub world: String? = none
     pub open_worlds: List<String> = []
+    /// The threads that write the open worlds' region files, which copy one for a plugin that reads it (D3000).
+    pub writers: List<WorldWriters> = []
+    // What plugins read of worlds' files, those that may, and those whose owner was told of the secret.
+    reads: WorldReads? = none
+    readers: Set<String> = Set<String>()
+    secret_told: Set<String> = Set<String>()
     /// How long a tick may wait for all plugins' files and chunks, `isolation.tick_wait_ns`, and how
     /// long this one has, with what was waited between it and the last one the hang guard heard of.
     pub wait_limit_ns: u64 = TICK_WAIT_NS
@@ -1293,6 +1338,8 @@ pub struct DataFolders {
     // The plugins that are called between two ticks, and what wakes the server's loop for them (D2960).
     between: Set<String> = Set<String>()
     wakes: Waker? = none
+    // The plugins that may hold a tick up, with `hold_tick`: each has a load's calls and bytes in a tick too.
+    holders: Set<String> = Set<String>()
     /// When the call between two ticks that's under way began, and how long it may go on.
     pub span: (Instant, u64)? = none
     /// Whether the system moves, replaces and removes no file that SQLite has open, as Windows doesn't.
@@ -1331,32 +1378,44 @@ impl DataFolders {
         _ = self.outside.remove(id.copy())
         _ = self.held.remove(id.copy())
         self.between.remove(id)
+        self.holders.remove(id)
+        self.readers.remove(id)
+        self.secret_told.remove(id)
+        if let reads = mut self.reads { reads.drop_plugin(id) }
         if let engine = self.databases.remove(id.copy()) { engine.close_all() }
         if let engine = self.replaced.remove(id.copy()) { engine.close_all() }
     }
 
     /// Has plugin `id` told of between two ticks, `between_news`, when a call to one of its databases that
-    /// went on off the tick is done (D2960).
+    /// went on off the tick is done, or the copy of a world's file it waits for is there (D2960).
     pub fn call_between(mut self, id: String) { self.between.insert(id.copy()) }
 
     /// What wakes the server's loop for that.
-    pub fn wake_on(mut self, waker: Waker) { self.wakes = some(waker) }
+    pub fn wake_on(mut self, waker: Waker) {
+        self.wakes = some(waker)
+        if let reads = mut self.reads { reads.wakes = some(waker) }
+    }
 
     /// The plugins called between two ticks that such a call is done for since this was last asked.
-    pub fn between_news(self) -> List<String> {
+    pub fn between_news(mut self) -> List<String> {
         var out = List<String>()
         for id in self.between {
-            if let engine = self.databases.find(id) {
-                if engine.takes_news() { out.push(id.copy()) }
-            }
+            var came = if let engine = self.databases.find(id) { engine.takes_news() } else { false }
+            if let reads = mut self.reads { if reads.takes_news(id) { came = true } }
+            if came { out.push(id.copy()) }
         }
         return out
     }
+
+    /// Plugin `id` may hold a tick up, with `hold_tick`. What code made for Paper does in one go it does here in one tick,
+    /// so its time is its only limit, as it is while it loads.
+    pub fn may_hold(mut self, id: String) { self.holders.insert(id.copy()) }
 
     /// Closes every plugin's databases, as the services stop.
     pub fn close_all(mut self) {
         for (_, engine) in self.databases { engine.close_all() }
         for (_, engine) in self.replaced { engine.close_all() }
+        if let reads = mut self.reads { reads.close_all() }
         // Their files are closed now, and the backup can remove them. Windows removes no open file.
         self.copies.stop()
         self.databases.clear()
@@ -1365,6 +1424,8 @@ impl DataFolders {
 
     /// Plugin `id`'s new version loads: it opens databases of its own, and the old version's wait.
     pub fn replace_databases(mut self, id: String) {
+        // The new version doesn't know the numbers of the files the old one read.
+        if let reads = mut self.reads { reads.drop_plugin(id) }
         if let old = self.databases.remove(id.copy()) { self.replaced.insert(id.copy(), old) }
     }
 
@@ -1442,6 +1503,10 @@ impl DataFolders {
         self.waited_ns = if let before = self.heard_ns.take() { self.waited_ns.saturating_sub(before) } else { 0 }
         if not self.used.is_empty() { self.used.clear() }
         if not self.outside.is_empty() { self.outside.clear() }
+        if let reads = mut self.reads {
+            reads.hand_over()
+            reads.clear_late()
+        }
     }
 
     /// Has plugins wait as before the first tick, till the next one begins: the server is about to tell them it has
@@ -1544,12 +1609,77 @@ impl DataFolders {
         if not self.folders.contains(plugin) { return Answer { status: STATUS_UNSUPPORTED } }
         let of = self.folders[plugin].copy()
         if let f = ask.refused(of) { return Answer { status: f.status, why: said_of(ask, of, f) } }
-        if self.tape.replay != none { return self.replayed(ask.key(plugin), ask.digest()) }
+        if self.tape.replay != none {
+            if let Ask.WorldRead(_, _, _, _) = ask { return self.read_again(ask.key(plugin)) }
+            return self.replayed(ask.key(plugin), ask.digest())
+        }
         if self.replays { return Answer { status: STATUS_IO_ERROR, why: String("the recording has no data folder calls") } }
         if let path = ask.about() { self.note_other(plugin, of, path) }
         let answer = self.live(plugin, of, ask)
-        if self.tape.recording { self.tape.kept.push(PlayerFileInput { key: ask.key(plugin), data: encode(answer, ask.digest()) }) }
+        if self.tape.recording {
+            // What's in a world's files isn't for whoever gets the recording, and would make it as large as the world.
+            let kept = if let Ask.WorldRead(_, _, _, _) = ask { encode(answer.without_data(), xxh32(answer.data, 0)) } else { encode(answer, ask.digest()) }
+            self.tape.kept.push(PlayerFileInput { key: ask.key(plugin), data: kept })
+        }
         return answer
+    }
+
+    // On a replay, a read of a world's file: what it came to where that was no bytes. A recording has only how many there
+    // were and their checksum.
+    fn read_again(mut self, key: String) -> Answer {
+        let data = self.recorded(key) else return Answer { status: STATUS_IO_ERROR, why: String("the recording has no such call") }
+        let ok((answer, sum)) = decode(data) else return Answer { status: STATUS_IO_ERROR, why: String("the recording's call can't be read") }
+        if answer.status != STATUS_OK or answer.data.is_empty() { return answer }
+        let why = "a plugin read {String.from_utf8(answer.data) ?? "?"} bytes of a world's file here, checksum {sum:08x}, and a recording doesn't keep what's in worlds' files. So this replay can't go on as the server did"
+        self.differ(why.copy())
+        return Answer { status: STATUS_IO_ERROR, why: why }
+    }
+
+    /// Has the copies of worlds' files that plugins read in `folder`.
+    pub fn keep_copies_in(mut self, folder: String) {
+        var reads = WorldReads.new(folder)
+        reads.wakes = self.wakes
+        self.reads = some(reads)
+    }
+
+    /// Whether plugin `id` may read worlds' files.
+    pub fn may_read_worlds(mut self, id: String, on: bool) {
+        if on { self.readers.insert(id.copy()) } else { self.readers.remove(id) }
+    }
+
+    /// Whether any plugin may.
+    pub fn has_world_readers(self) -> bool { return not self.readers.is_empty() }
+
+    // Opens the file `path` of the server's world folder for `plugin`, and gives its number.
+    fn open_world_file(mut self, plugin: String, path: String) -> Answer ! Failure {
+        if not self.readers.contains(plugin) { fail denied(path, String("the plugin doesn't have world_files")) }
+        let view = self.world_view(plugin)
+        match try view.look(path) {
+            Look.File(_, _, _) => {},
+            Look.Folder(_) => fail broken(path, String("a folder")),
+            Look.Missing => {
+                if is_secret(path) and view.is_on_disk(path) { fail denied(path, String(SECRET_KEPT)) }
+                fail missing(path)
+            },
+        }
+        let root = self.world.copy() else fail missing(path)
+        var source = Source.Free
+        for w in self.writers { if let its = w.source_of(path) { source = its } }
+        let reads = mut self.reads else fail Failure { status: STATUS_UNSUPPORTED, path: path.copy(), why: String("this server copies no files for plugins") }
+        return match reads.open_file(plugin, path, join(root, path), source, unsafe { cx_in_plugin() } != 0) {
+            ok(number) => Answer { status: i32.wrap(number) },
+            err(e) => fail Failure { status: e.status, path: path.copy(), why: e.why.copy() },
+        }
+    }
+
+    fn read_world_file(mut self, plugin: String, file: u32, from: u64, length: u32, room: u64, wait_ns: u64) -> Answer ! Failure {
+        if usize(length) > MAX_FILE { fail Failure { status: STATUS_BAD_ARGUMENT, path: String(), why: "at most {MAX_FILE / 1048576} MiB at a time" } }
+        if u64(length) > room { fail spent(String()) }
+        let reads = mut self.reads else fail Failure { status: STATUS_BAD_HANDLE, path: String(), why: String("no such file is open") }
+        return match reads.read(plugin, file, from, usize(length), wait_ns, unsafe { cx_in_plugin() } != 0) {
+            ok(bytes) => Answer { data: bytes },
+            err(e) => fail Failure { status: e.status, path: String(), why: e.why.copy() },
+        }
     }
 
     /// What there is to say in the log since this last asked, by the plugin's ID.
@@ -1579,8 +1709,9 @@ impl DataFolders {
 
     fn live(mut self, plugin: String, of: Folders, ask: Ask) -> Answer {
         var used = self.used.get(plugin) ?? Used {}
-        let calls = if used.loading { LOAD_CALLS } else { TICK_CALLS }
-        let bytes = if used.loading { LOAD_BYTES } else { TICK_BYTES }
+        let has_more = used.loading or self.holders.contains(plugin)
+        let calls = if has_more { LOAD_CALLS } else { TICK_CALLS }
+        let bytes = if has_more { LOAD_BYTES } else { TICK_BYTES }
         let room = bytes.saturating_sub(used.bytes)
         // Before the first tick and after the last nobody waits, and as a version loads it's all in its way.
         // In a native plugin's call Calx starts no thread and takes no queue made outside it, so there it's all done here.
@@ -1609,8 +1740,16 @@ impl DataFolders {
         return answer
     }
 
-    fn world_view(self) -> WorldView {
-        return WorldView { root: self.world.copy(), open: self.open_worlds.map(|id| "dimensions/{id.replace(":", "/")}") }
+    fn world_view(self, plugin: String) -> WorldView {
+        return WorldView { root: self.world.copy(), open: self.open_worlds.map(|id| "dimensions/{id.replace(":", "/")}"), whole: self.readers.contains(plugin) }
+    }
+
+    // Says once to the server's owner that the world's secret is left out of what `plugin` sees.
+    fn note_secret(mut self, plugin: String, folder: String) {
+        if not self.readers.contains(plugin) or not folder.ends_with(SECRET_FOLDER) or self.secret_told.contains(plugin) { return }
+        if not self.world_view(plugin).is_on_disk("{folder}/{SECRET_FILE}") { return }
+        self.secret_told.insert(plugin.copy())
+        self.notes.push((plugin.copy(), "reads the files of worlds, but isn't shown {folder}/{SECRET_FILE}: {SECRET_KEPT}. Keep a copy of it yourself with any backup this plugin makes"))
     }
 
     fn is_moment(self, plugin: String, ask: Ask, may: bool) -> bool {
@@ -1632,8 +1771,14 @@ impl DataFolders {
             Ask.Rename(from, to) => try view.rename(from, to),
             Ask.Space(path) => return Answer { data: try view.space(path) },
             Ask.SetModified(path, ms) => try view.set_modified(path, ms),
-            Ask.WorldStat(path) => return Answer { stat: some(try self.world_view().stat(path)) },
-            Ask.WorldList(path) => return Answer { data: (try self.world_view().names(path)).join("\u{0}").to_bytes() },
+            Ask.WorldStat(path) => return Answer { stat: some(try self.world_view(plugin).stat(path)) },
+            Ask.WorldList(path) => {
+                self.note_secret(plugin, path)
+                return Answer { data: (try self.world_view(plugin).names(path)).join("\u{0}").to_bytes() }
+            },
+            Ask.WorldOpen(path) => return try self.open_world_file(plugin, path),
+            Ask.WorldRead(file, from, length, waits) => return try self.read_world_file(plugin, file, from, length, room, if waits { time_ns } else { 0 }),
+            Ask.WorldClose(file) => return Answer { status: if let reads = mut self.reads { reads.close(plugin, file) } else { STATUS_BAD_HANDLE } },
             Ask.Sql(sql) => return try self.sql(plugin, mut view, sql, unsafe { cx_clock_ns() } + time_ns, holds_ns),
         }
         return Answer {}

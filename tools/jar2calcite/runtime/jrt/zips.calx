@@ -12,7 +12,7 @@ import jrt.inflate.{Inflate, adler_on}
 import jrt.iterators.{enumeration}
 import jrt.moments.{offset_at, zone_default}
 import jrt.object.{new_table, table_entries, table_get, table_put}
-import jrt.packing.{LEVEL, RAW}
+import jrt.packing.{LEVEL, PIECE, RAW, piece}
 import jrt.streams_io.{drain, new_input, put_bytes}
 import jrt.vm.{Vm}
 import jrt.zip_format.{AFTER, DEFLATED, Entry, HEADER, LEFT_OUT, NO_CODE, STORED, content, descriptor, directory, ending, header_length, local_header, next_entry, passing_content}
@@ -473,9 +473,13 @@ pub fn deflater_finish(vm: mut Vm, this: Ref) ! Thrown {
 
 //@ java/util/zip/Deflater.needsInput()Z
 pub fn deflater_needs_input(vm: mut Vm, this: Ref) -> bool ! Thrown {
-    // What it's been given it has taken, though nothing comes out before the end or a flush.
+    // What it's been given it has taken, though nothing comes out before there's enough for a piece, the end or a flush.
     try need_open(mut vm, this, D_ENDED, "Deflater")
-    return true
+    return held_count(vm, this) < PIECE and ready_left(vm, this) == 0
+}
+
+fn held_count(vm: Vm, this: Ref) -> usize {
+    return if let Bytes(xs) = vm.objects[this.page()].value[this.slot()].data { xs.len() } else { 0 }
 }
 
 //@ java/util/zip/Deflater.finished()Z
@@ -513,8 +517,8 @@ fn held_input(vm: mut Vm, this: Ref) -> List<u8> {
     return out
 }
 
-// Makes what there is to give ready: all of it once it's finished, or what's come so far for a flush.
-fn make_ready(vm: mut Vm, this: Ref, flush: bool) {
+// Makes what there is to give ready: all of it once it's finished, or what's come so far, for a flush or as it's enough.
+fn make_ready(vm: mut Vm, this: Ref) {
     if vm.peek_i(this, D_DONE) != 0 {
         return
     }
@@ -522,9 +526,6 @@ fn make_ready(vm: mut Vm, this: Ref, flush: bool) {
     let level = vm.peek_i(this, LEVEL)
     let is_first = vm.peek_i(this, D_STARTED) == 0
     let ends = vm.peek_i(this, D_FINISH) != 0
-    if not ends and not flush {
-        return
-    }
     let input = held_input(mut vm, this)
     let how = u32.wrap(if level < 0 { 6 } else { level })
     if ends and is_first {
@@ -533,7 +534,6 @@ fn make_ready(vm: mut Vm, this: Ref, flush: bool) {
         add_ready(mut vm, this, all)
         return
     }
-    // A flush in the middle has to end at a whole byte with the stream still open. Blocks that aren't compressed do.
     var out: List<u8> = []
     if is_first and not raw {
         out = [0x78, if how < 2 { 0x01 } else if how < 6 { 0x5E } else if how == 6 { 0x9C } else { 0xDA }]
@@ -547,27 +547,17 @@ fn make_ready(vm: mut Vm, this: Ref, flush: bool) {
             out.extend([u8.wrap(sum >> 24), u8.wrap(sum >> 16), u8.wrap(sum >> 8), u8.wrap(sum)])
         }
     } else {
-        var at: usize = 0
-        while at < input.len() {
-            let n = (input.len() - at).min(65535)
-            out.extend([0, u8.wrap(n), u8.wrap(n >> 8), u8.wrap(~n), u8.wrap(~n >> 8)])
-            out.extend(input[at..at + n])
-            at += n
-        }
-        out.extend([0, 0, 0, 0xFF, 0xFF])
+        out.extend(piece(input, how))
     }
     add_ready(mut vm, this, out)
 }
 
 fn deflated(vm: mut Vm, this: Ref, n: i32, flush: bool) -> List<u8> ! Thrown {
     try need_open(mut vm, this, D_ENDED, "Deflater")
-    var has_input = false
-    if let Bytes(xs) = vm.objects[this.page()].value[this.slot()].data {
-        has_input = not xs.is_empty()
-    }
+    let held = held_count(vm, this)
     // A flush with nothing new to flush gives nothing, or the caller would never be done.
-    if vm.peek_i(this, D_FINISH) != 0 or (flush and has_input) {
-        make_ready(mut vm, this, flush)
+    if vm.peek_i(this, D_FINISH) != 0 or (flush and held > 0) or held >= PIECE {
+        make_ready(mut vm, this)
     }
     let count = ready_left(vm, this).min(n)
     let from = vm.peek_i(this, D_TAKEN)
@@ -1235,6 +1225,11 @@ const O_AT: usize = 5
 const O_METHOD: usize = 6
 const O_LEVEL: usize = 7
 const O_FINISHED: usize = 8
+// What of the entry it has written already, a piece at a time: its checksum so far, how much there was and how much
+// that came to.
+const O_CRC: usize = 9
+const O_PLAIN: usize = 10
+const O_PACKED: usize = 11
 
 //@ java/util/zip/ZipOutputStream.<init>(Ljava/io/OutputStream;)V
 //@ java/util/jar/JarOutputStream.<init>(Ljava/io/OutputStream;)V
@@ -1346,6 +1341,24 @@ pub fn zip_out_write(vm: mut Vm, this: Ref, from: Ref, off: i32, len: i32) ! Thr
     if let Bytes(xs) = mut vm.objects[this.page()].value[this.slot()].data {
         xs.extend(signed(part))
     }
+    if held_count(vm, this) >= PIECE {
+        try write_piece(mut vm, this, false)
+    }
+}
+
+// Writes what it holds of its entry, whose last this is or not.
+fn write_piece(vm: mut Vm, this: Ref, is_last: bool) ! Thrown {
+    let plain = try byte_array(vm, this)
+    vm.set_data(this, Data.Bytes([]))
+    let crc = i64(crc32_range(plain, 0, plain.len(), u32.wrap(vm.peek_l(this, O_CRC))))
+    let size = vm.peek_l(this, O_PLAIN) + i64.wrap(plain.len())
+    let level = u32.wrap(vm.peek_i(this, O_LEVEL))
+    let packed = if vm.peek_i(vm.peek_r(this, O_ENTRY), E_METHOD) == STORED { plain } else if is_last { compress(plain, Format.Raw, level) } else { piece(plain, level) }
+    let packed_size = vm.peek_l(this, O_PACKED) + i64.wrap(packed.len())
+    vm.put_l(this, O_CRC, crc)
+    vm.put_l(this, O_PLAIN, size)
+    vm.put_l(this, O_PACKED, packed_size)
+    try write_out(mut vm, this, packed)
 }
 
 //@ java/util/zip/ZipOutputStream.write(I)V
@@ -1361,33 +1374,29 @@ pub fn zip_out_close_entry(vm: mut Vm, this: Ref) ! Thrown {
     if entry == NULL {
         return
     }
+    var failed: Thrown? = none
+    if let err(e) = write_piece(mut vm, this, true) { failed = some(e) }
     vm.put_r(this, O_ENTRY, NULL)
-    let plain = try byte_array(vm, this)
-    vm.set_data(this, Data.Bytes([]))
-    let crc = i64(crc32_range(plain, 0, plain.len()))
-    let size = i64.wrap(plain.len())
-    let is_stored = vm.peek_i(entry, E_METHOD) == STORED
-    let level = u32.wrap(vm.peek_i(this, O_LEVEL))
-    let packed = if is_stored { plain } else { compress(plain, Format.Raw, level) }
-    if is_stored or vm.peek_i(entry, E_FLAGS) & 8 == 0 {
+    let (crc, size, packed) = (vm.peek_l(this, O_CRC), vm.peek_l(this, O_PLAIN), vm.peek_l(this, O_PACKED))
+    for at in [O_CRC, O_PLAIN, O_PACKED] { vm.put_l(this, at, 0) }
+    if let e = failed { fail e }
+    if vm.peek_i(entry, E_METHOD) == STORED or vm.peek_i(entry, E_FLAGS) & 8 == 0 {
         // The entry said what these are, before what's in it was there.
         let e = try entry_of(vm, entry)
         if e.size != size {
             fail zip_failure(mut vm, "invalid entry size (expected {e.size} but got {size} bytes)")
         }
-        if e.packed != i64.wrap(packed.len()) {
-            fail zip_failure(mut vm, "invalid entry compressed size (expected {e.packed} but got {packed.len()} bytes)")
+        if e.packed != packed {
+            fail zip_failure(mut vm, "invalid entry compressed size (expected {e.packed} but got {packed} bytes)")
         }
         if e.crc != crc {
             fail zip_failure(mut vm, "invalid entry CRC-32 (expected 0x{e.crc:x} but got 0x{crc:x})")
         }
-        try write_out(mut vm, this, packed)
         return
     }
     vm.put_l(entry, E_CRC, crc)
     vm.put_l(entry, E_SIZE, size)
-    vm.put_l(entry, E_PACKED, i64.wrap(packed.len()))
-    try write_out(mut vm, this, packed)
+    vm.put_l(entry, E_PACKED, packed)
     let e = try entry_of(vm, entry)
     try write_out(mut vm, this, descriptor(e))
 }

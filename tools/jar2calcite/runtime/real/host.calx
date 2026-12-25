@@ -1,6 +1,6 @@
 module jrt.host
 
-import calcite.{ASYNC_WAIT_END_NOTHING, ASYNC_WAIT_END_RESULT, ASYNC_WAIT_END_TIME_UP, AbiError, AsyncOp, BlockBox, BlockPos, CAP_DATA_FOLDER, Connection, Entity, EntitySnapshot, ExperienceStatus, LOG_LEVEL_DEBUG, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_1, Player, REGISTRY_BIOME, RegistryEntry, SOCKET_KIND_TCP, SOCKET_KIND_TLS, STATUS_BAD_HANDLE, STATUS_MISSING_CAPABILITY, STATUS_NOT_FOUND, STATUS_DENIED, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, STATUS_WRONG_SCOPE, ServerCtx, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, VIRTUAL_KIND_WORLD_BORDER, Vec3, World, Abilities as ServerAbilities, Uuid as ServerUuid}
+import calcite.{ASYNC_WAIT_END_NOTHING, ASYNC_WAIT_END_RESULT, ASYNC_WAIT_END_TIME_UP, AbiError, AsyncOp, BlockBox, BlockPos, CAP_DATA_FOLDER, Connection, Entity, EntitySnapshot, ExperienceStatus, LOG_LEVEL_DEBUG, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_1, Player, REGISTRY_BIOME, RegistryEntry, SOCKET_KIND_TCP, SOCKET_KIND_TLS, STATUS_BAD_HANDLE, STATUS_MISSING_CAPABILITY, STATUS_NOT_FOUND, STATUS_PENDING, STATUS_DENIED, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, STATUS_WRONG_SCOPE, ServerCtx, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, VIRTUAL_KIND_WORLD_BORDER, Vec3, World, Abilities as ServerAbilities, Uuid as ServerUuid}
 import calcite.abi
 import calcite.kit.{IoResult, Request, arg_spec, command_spec, from_bytes, to_bytes}
 import jrt.access_lists.{OPERATORS, changed, whose}
@@ -100,6 +100,10 @@ const SERVERS_OWN: [str; 24] = [
 ]
 /// Where a server looks for new versions of its plugins. One put there would only be a jar for Java.
 const UPDATE_FOLDER: str = "update"
+/// How much of a world's file is asked for at a time.
+const WORLD_PART: usize = 8388608
+/// The most a call writes into the data folder.
+const MOST_WRITTEN: usize = 16777216
 
 /// The file bStats reads its settings from, in a folder every plugin with bStats shares. The plugin
 /// can't reach that folder, and this answers in its place: bStats is off. Its report describes the
@@ -1033,14 +1037,75 @@ impl Host {
         }
     }
 
+    /// Opens a file of a world to be read, as a copy that the server makes, and gives its number (D3000).
+    pub fn world_open(self, path: String) -> u32 ! FileError {
+        let at = self.in_world(path) else fail FileError.Missing
+        match self.ctx().world_file_open(at) {
+            ok(file) => return file,
+            err(e) => fail self.file_error(e),
+        }
+    }
+
+    /// Up to `most` bytes of it from `at` on, none at its end, or `none` while the copy isn't there, for which it waits
+    /// where `waits`.
+    pub fn world_read(self, file: u32, at: usize, most: usize, waits: bool) -> List<u8>? ! FileError {
+        match self.ctx().world_file_read(file, u64(at), u32.wrap(most), waits) {
+            ok(bytes) => return some(bytes),
+            err(e) => {
+                if e.code == STATUS_PENDING { return none }
+                fail self.file_error(e)
+            },
+        }
+    }
+
+    pub fn world_close(self, file: u32) {
+        if let err(_) = self.ctx().world_file_close(file) {}
+    }
+
+    /// All of it, for which the server waits.
+    pub fn world_whole(self, path: String) -> List<u8> ! FileError {
+        let file = try self.world_open(path)
+        var all: List<u8> = []
+        loop {
+            match self.world_read(file, all.len(), WORLD_PART, true) {
+                ok(some(part)) => {
+                    if part.is_empty() {
+                        self.world_close(file)
+                        return all
+                    }
+                    all.extend(part)
+                },
+                ok(none) => {
+                    self.world_close(file)
+                    fail FileError.Failed("the server hasn't copied it in the time a tick may wait")
+                },
+                err(e) => {
+                    self.world_close(file)
+                    fail e
+                },
+            }
+        }
+    }
+
     pub fn write_file(mut self, path: String, bytes: List<u8>, append: bool) ! FileError {
         let at = self.inside_to_write(path) else fail self.outside()
         if append {
             if let err(e) = self.ctx().data_folder_append(at, bytes) {
                 fail self.file_error(e)
             }
-        } else if let err(e) = self.ctx().data_folder_write(at, bytes) {
-            fail self.file_error(e)
+        } else {
+            // A call takes 16 MiB at most, and a region file can be larger.
+            var from = bytes.len().min(MOST_WRITTEN)
+            if let err(e) = self.ctx().data_folder_write(at, bytes[..from]) {
+                fail self.file_error(e)
+            }
+            while from < bytes.len() {
+                let end = (from + MOST_WRITTEN).min(bytes.len())
+                if let err(e) = self.ctx().data_folder_append(at, bytes[from..end]) {
+                    fail self.file_error(e)
+                }
+                from = end
+            }
         }
         self.made += 1
     }

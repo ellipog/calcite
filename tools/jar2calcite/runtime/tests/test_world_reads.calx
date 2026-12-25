@@ -1,0 +1,330 @@
+// Streams on the files of worlds (D3000) on the stand-in for a server: read in parts, with a copy that's there at once or
+// comes late, on the server's own thread, which holds the server up for it, and on one of the plugin's, which waits by itself.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.charsets.{byte_array, new_byte_array}
+import jrt.classes.{BUFFERED_INPUT_STREAM, BYTE_ARRAY_OUTPUT_STREAM, FILE_INPUT_STREAM, PACKAGE, THREAD}
+import jrt.file_trees
+import jrt.files
+import jrt.jobs.{has_more, run_between, run_due}
+import jrt.open_files
+import jrt.streams_io as streams
+import jrt.threads.{thread_init_both, thread_run, thread_start}
+import jrt.vm.{MESSAGE, Vm}
+import jrt.world_reading
+import std.memory.{Global}
+
+const FILE: str = "world/dimensions/minecraft/overworld/region/r.0.0.mca"
+const SIZE: usize = 2500000
+
+fn main() {
+    on_the_servers_thread()
+    ends()
+    on_a_thread()
+    in_turns()
+    println("world reads: all passed")
+}
+
+fn bytes() -> List<u8> {
+    var out: List<u8> = []
+    for i in 0usize..SIZE { out.push(u8.wrap(i * 7 + i / 1000)) }
+    return out
+}
+
+fn server() -> Vm {
+    var vm = start()
+    vm.world_reading = some(world_reading.all())
+    vm.pausable_world = world_reading.next_part
+    vm.pausable_world_whole = world_reading.whole_waited
+    vm.host.add_world("minecraft:overworld", -64, 384)
+    for path in ["world", "world/dimensions", "world/dimensions/minecraft", "world/dimensions/minecraft/overworld", "world/dimensions/minecraft/overworld/region"] { vm.host.folders.insert(String(path), true) }
+    vm.host.files.insert(String(FILE), bytes())
+    vm.host.files.insert("world/level.dat", "level".to_bytes())
+    return vm
+}
+
+fn told(vm: mut Vm, e: Thrown) -> String {
+    let o = vm.caught(e)
+    let message = vm.peek_r(o, MESSAGE)
+    return "{vm.class_name(vm.class_at(o))}: {if message == NULL { String("null") } else { vm.text(message)! }}"
+}
+
+fn open(vm: mut Vm, path: str) -> Ref {
+    let s = vm.new_object(FILE_INPUT_STREAM)
+    let name = vm.new_text(String(path))
+    streams.file_input_init_text(mut vm, s, name)!
+    return s
+}
+
+// All of a stream, so many bytes at a time.
+fn all_of(vm: mut Vm, s: Ref, most: i32) -> List<u8> {
+    let empty: List<u8> = [0; 300000]
+    let into = new_byte_array(mut vm, empty)
+    var out: List<u8> = []
+    loop {
+        let n = streams.read_ready_some(mut vm, s, into, 0, most)!
+        if n < 0 { return out }
+        out.extend(byte_array(vm, into)![..usize.wrap(n)])
+    }
+}
+
+fn on_the_servers_thread() {
+    var vm = server()
+    let s = open(mut vm, FILE)
+    assert(streams.available(mut vm, s)! == i32.wrap(SIZE), "there's {streams.available(mut vm, s)!} to read")
+    assert(vm.host.world_reads.len() == 1, "it's open at the server")
+    // What the world has changes, and what's read doesn't.
+    vm.host.files.insert(String(FILE), "new".to_bytes())
+    assert(all_of(mut vm, s, 300000) == bytes(), "all of it")
+    // The server's copy goes at the end, whether the plugin closes the stream or not.
+    assert(vm.host.world_reads.is_empty(), "it's still open at its end")
+    assert(streams.read_ready(mut vm, s)! == -1 and streams.available(mut vm, s)! == 0, "past the end")
+    streams.close_file_input(mut vm, s)!
+    streams.close_file_input(mut vm, s)!
+    if let err(e) = streams.read_ready(mut vm, s) { assert(told(mut vm, e) == "java.io.IOException: Stream Closed", "closed") } else { panic("a closed stream is read") }
+
+    // One behind a buffer, a byte and a part at a time.
+    vm.host.files.insert(String(FILE), bytes())
+    let inner = open(mut vm, FILE)
+    let buffered = vm.new_object(BUFFERED_INPUT_STREAM)
+    streams.filter_input_init(mut vm, buffered, inner)
+    assert(streams.read_ready(mut vm, buffered)! == 0 and streams.read_ready(mut vm, buffered)! == 7, "its first two bytes")
+    assert(all_of(mut vm, buffered, 5000) == bytes()[2..], "the rest through a buffer")
+
+    // A copy that's late holds the server up here.
+    vm.host.late = 2
+    let late = open(mut vm, "world/level.dat")
+    assert(all_of(mut vm, late, 100) == "level".to_bytes(), "a late one")
+    assert(vm.host.done.contains("the server waits for a copy"), "the server didn't wait")
+}
+
+fn ends() {
+    var vm = server()
+    var all: List<Ref> = []
+    for _ in 0..16 { all.push(open(mut vm, "world/level.dat")) }
+    let s = vm.new_object(FILE_INPUT_STREAM)
+    let name = vm.new_text("world/level.dat")
+    if let err(e) = streams.file_input_init_text(mut vm, s, name) {
+        assert(told(mut vm, e) == "java.io.FileNotFoundException: world/level.dat (the plugin has 16 files of worlds open, which is the most at a time)", "one too many")
+    } else { panic("a seventeenth is open") }
+    streams.close_file_input(mut vm, all[3])!
+    assert(vm.host.world_reads.len() == 15, "closing one lets go of it")
+    streams.file_input_init_text(mut vm, s, name)!
+    let folder = vm.new_text("world/dimensions")
+    if let err(e) = streams.file_input_init_text(mut vm, s, folder) { assert(told(mut vm, e) == "java.io.FileNotFoundException: world/dimensions (Is a directory)", "a folder") } else { panic("a folder is read") }
+}
+
+// A thread of the plugin's own that reads two files, each of whose copies is late.
+fn job(vm: mut Vm, o: Ref) ! Thrown {
+    if vm.is_a(o, THREAD) {
+        try thread_run(mut vm, o)
+        return
+    }
+    var at: i64 = 0
+    if let f = vm.back_to(1) { at = f.prims[0] }
+    while at < 2 {
+        if vm.peek_r(o, 0) == NULL {
+            let made = open(mut vm, "world/level.dat")
+            vm.put_r(o, 0, made)
+        }
+        let (s, into) = (vm.peek_r(o, 0), vm.peek_r(o, 1))
+        match streams.read_ready_some(mut vm, s, into, 0, 100) {
+            ok(n) => {
+                tell("{n} bytes in tick {vm.host.current_tick()}")
+                streams.close_file_input(mut vm, s)!
+                vm.put_r(o, 0, NULL)
+                at += 1
+            },
+            err(e) => fail vm.leave(e, 1, [], [at]),
+        }
+    }
+}
+
+fn tell(line: String) {
+    var lines = unsafe { Global<List<String>>.take() }!
+    lines.push(line.copy())
+    unsafe { Global.put(lines) }
+}
+
+fn on_a_thread() {
+    var vm = server()
+    vm.classes[usize.wrap(PACKAGE)].refs = 3
+    vm.hooks.run = job
+    vm.pausable = vm.hooks
+    unsafe { Global.put(List<String>()) }
+    vm.host.late = 6
+    let its = vm.new_object(PACKAGE)
+    let empty: List<u8> = [0; 100]
+    let into = new_byte_array(mut vm, empty)
+    vm.put_r(its, 1, into)
+    let thread = vm.new_object(THREAD)
+    let name = vm.new_text("backup")
+    thread_init_both(mut vm, thread, its, name)!
+    thread_start(mut vm, thread)!
+    for _ in 0..40 {
+        vm.host.clock += 50
+        let now = vm.host.now_millis()
+        run_due(mut vm, now)
+    }
+    let lines = unsafe { Global<List<String>>.take() }!
+    assert(lines.len() == 2 and lines.all(|l| l.starts_with("5 bytes")), "the thread read {lines}")
+    assert(not vm.host.done.contains("the server waits for a copy"), "the server waited for a plugin's own thread")
+    assert(vm.host.world_reads.is_empty(), "a file is still open")
+}
+
+// The other ways to read a file on a thread of the plugin's, each of which gives way to the server in between: what one tick
+// reads is a share of the file, and more only where there's time between two ticks.
+const COPY: str = "plugins/CopyPlugin/r.0.0.mca"
+const WAYS: usize = 6
+
+fn way(vm: mut Vm, o: Ref, at: usize) ! Thrown {
+    let from = files.new_path(mut vm, FILE)
+    let none_of_them = vm.new_list([])
+    match at {
+        0 => {
+            let to = files.new_path(mut vm, COPY)
+            _ = try files.files_copy(mut vm, from, to, none_of_them)
+            assert(vm.host.files[String(COPY)] == bytes(), "Files.copy to a file")
+        },
+        1 => {
+            let read = try files.read_all_bytes(mut vm, from)
+            assert(byte_array(vm, read)! == bytes(), "Files.readAllBytes")
+        },
+        2 => {
+            // Kept over the wait, as a local of the plugin's would be.
+            if vm.peek_r(o, 0) == NULL {
+                let made = vm.new_object(BYTE_ARRAY_OUTPUT_STREAM)
+                streams.bytes_out_init(mut vm, made)
+                vm.put_r(o, 0, made)
+            }
+            let out = vm.peek_r(o, 0)
+            assert((try streams.copy_out(mut vm, from, out)) == i64.wrap(SIZE), "how much Files.copy gave a stream")
+            let given = streams.to_byte_array(mut vm, out)!
+            assert(byte_array(vm, given)! == bytes(), "Files.copy to a stream")
+            vm.put_r(o, 0, NULL)
+        },
+        3 => {
+            let channel = try open_files.channel_open(mut vm, from, none_of_them)
+            // The file changes behind it, and what's open doesn't.
+            vm.host.files.insert(String(FILE), "new".to_bytes())
+            assert(open_files.channel_size(mut vm, channel)! == i64.wrap(SIZE), "FileChannel.open")
+            vm.host.files.insert(String(FILE), bytes())
+        },
+        4 => {
+            // One byte of a stream, and then its channel.
+            if vm.peek_r(o, 0) == NULL {
+                let made = open(mut vm, FILE)
+                vm.put_r(o, 0, made)
+            }
+            let s = vm.peek_r(o, 0)
+            if vm.peek_r(o, 2) == NULL {
+                assert((try streams.read_ready(mut vm, s)) == 0, "a stream's first byte")
+                let once = vm.new_object(PACKAGE)
+                vm.put_r(o, 2, once)
+            }
+            let channel = try open_files.input_channel(mut vm, s)
+            assert(open_files.channel_position(mut vm, channel)! == 1 and open_files.channel_size(mut vm, channel)! == i64.wrap(SIZE), "a stream's channel")
+            streams.close_file_input(mut vm, s)!
+            vm.put_r(o, 0, NULL)
+        },
+        _ => {
+            let root = files.new_path(mut vm, "world")
+            _ = try file_trees.walk_tree(mut vm, root, o)
+        },
+    }
+}
+
+// The visitor of the walk: it reads each file whole, on the same thread.
+fn sees(vm: mut Vm, _o: Ref, path: Ref, _about: Ref) -> Ref ! Thrown {
+    let read = try files.read_all_bytes(mut vm, path)
+    tell("{files.path_text(vm, path)!} {vm.array_length(read)!}")
+    return file_trees.visit_result(mut vm, "CONTINUE")
+}
+
+fn comes(vm: mut Vm, _o: Ref, path: Ref, _about: Ref) -> Ref ! Thrown {
+    tell("into {files.path_text(vm, path)!}")
+    return file_trees.visit_result(mut vm, "CONTINUE")
+}
+
+fn goes(vm: mut Vm, _o: Ref, path: Ref, _why: Ref) -> Ref ! Thrown {
+    tell("out of {files.path_text(vm, path)!}")
+    return file_trees.visit_result(mut vm, "CONTINUE")
+}
+
+fn job_of_ways(vm: mut Vm, o: Ref) ! Thrown {
+    if vm.is_a(o, THREAD) {
+        try thread_run(mut vm, o)
+        return
+    }
+    var at: i64 = 0
+    if let f = vm.back_to(1) { at = f.prims[0] }
+    while at < i64.wrap(WAYS) {
+        if let err(e) = way(mut vm, o, usize.wrap(at)) { fail vm.leave(e, 1, [], [at]) }
+        tell("way {at} in tick {vm.host.current_tick()}")
+        at += 1
+    }
+}
+
+fn reader() -> Vm {
+    var vm = server()
+    vm.classes[usize.wrap(PACKAGE)].refs = 3
+    vm.hooks.run = job_of_ways
+    vm.hooks.visit_file = sees
+    vm.hooks.visit_before = comes
+    vm.hooks.visit_after = goes
+    vm.pausable = vm.hooks
+    vm.pausable.read_bytes = streams.read_ready_some
+    unsafe { Global.put(List<String>()) }
+    vm.host.folders.insert("plugins/CopyPlugin", true)
+    let its = vm.new_object(PACKAGE)
+    let thread = vm.new_object(THREAD)
+    let name = vm.new_text("backup")
+    thread_init_both(mut vm, thread, its, name)!
+    thread_start(mut vm, thread)!
+    return vm
+}
+
+fn tick(vm: mut Vm) {
+    vm.host.clock += 50
+    let now = vm.host.now_millis()
+    run_due(mut vm, now)
+}
+
+fn in_turns() {
+    // A server with no time between its ticks: 256 KiB in each, so ten ticks for a file of 2.4 MiB.
+    var busy = reader()
+    busy.host.late = 2
+    for _ in 0..100 { tick(mut busy) }
+    let lines = unsafe { Global<List<String>>.take() }!
+    let took = lines.filter(|l| l.starts_with("way ")).map(|l| i64.parse(l[(l.find_last(" ") ?? 0) + 1..])!)
+    assert(took.len() == WAYS, "it did {lines}")
+    for i in 1..WAYS { assert(took[i] - took[i - 1] >= 9 and took[i] - took[i - 1] <= 15, "way {i} took {took[i] - took[i - 1]} ticks") }
+    let seen = lines.filter(|l| not l.starts_with("way "))
+    assert(seen == [
+        "into world", "into world/dimensions", "into world/dimensions/minecraft", "into world/dimensions/minecraft/overworld",
+        "into world/dimensions/minecraft/overworld/region", "{FILE} {SIZE}", "out of world/dimensions/minecraft/overworld/region",
+        "out of world/dimensions/minecraft/overworld", "out of world/dimensions/minecraft", "out of world/dimensions", "world/level.dat 5", "out of world",
+    ], "the walk was {seen}")
+    assert(busy.host.world_reads.is_empty(), "a file is still open")
+    assert(not busy.host.done.contains("the server waits for a copy"), "the server waited for a plugin's own thread")
+
+    // One with time: it asks for a call between two ticks, and goes on there for as long as it lasts.
+    var idle = reader()
+    tick(mut idle)
+    assert(has_more(mut idle), "it wants more after its turn")
+    idle.host.gap = 1000
+    idle.host.gap_step = 100
+    run_between(mut idle)
+    // Ten turns, as the clock is looked at after each, and the last part of a file leaves room for some of the next.
+    let part = i64.wrap(idle.waits.read_in_tick)
+    assert(part > 2300000 and part < 3300000, "in a call with time for ten turns it read {part} bytes")
+    idle.host.gap = 1000000
+    var calls = 0
+    while has_more(mut idle) {
+        run_between(mut idle)
+        calls += 1
+    }
+    let done = unsafe { Global<List<String>>.take() }!
+    // At most 16 MiB in a tick, which is all six here and 5 bytes.
+    assert(done.filter(|l| l.starts_with("way ")).len() == WAYS and calls == 1, "between two ticks it did {done} in {calls} calls")
+}

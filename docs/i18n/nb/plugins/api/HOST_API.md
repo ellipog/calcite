@@ -87,7 +87,7 @@ capabilities = ["files", "net_http"]
 
 Som standard får en plugin alle rettighetene den ber om, med mindre de står under `deny` for den i `plugins/capabilities.toml`.
 
-Med `require-trusted-plugins=true` i `calcite.properties` gis bare 9 av de 33 rettighetene på forespørsel, blant annet `files`. De 24 andre, som `providers`, `console` og `net_http`, må operatøren også gi i `plugins/capabilities.toml`:
+Med `require-trusted-plugins=true` i `calcite.properties` gis bare 9 av de 34 rettighetene på forespørsel, blant annet `files`. De 25 andre, som `providers`, `console` og `net_http`, må operatøren også gi i `plugins/capabilities.toml`:
 
 ```toml
 [plugins.notes]

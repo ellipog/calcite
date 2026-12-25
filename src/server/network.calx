@@ -226,7 +226,7 @@ import server.users.{Profiles, UserCache}
 import server.build_info.{BUILD_COMMIT, BUILD_TAG, build_label, current_target, short_commit}
 import server.console.{is_stop}
 import server.chat.{Chain, ChatMessage, LastSeenValidator, MOST_PENDING, MessageBody, SignatureCache, Throttler, is_illegal, signed_by_services}
-import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, GenDiag, IoDiag, Loaded, Proto, SavedChunk, Whole as ChunkWhole}
+import server.chunk_jobs.{ChunkContext, ChunkFlush, ChunkJobs, Done, GenDiag, IoDiag, Loaded, Proto, SavedChunk, Whole as ChunkWhole}
 import server.contain.{Budget, CODEC_MARKER, PACKET_MARKER, PARSE_MARKER, Site, contained_report}
 import server.chunks.{ChunkSender, Spiral, VANILLA_VIEW, chunks_held, column, in_view}
 import server.commands.{RestartAsk, UpdateAsk, UpgradeAsk, ProfileAction, ComputeFrom, TestAction, TestNear, TestPick, DebugAction, ProfileAsk, TickAction, WhitelistAction, SOUND_SOURCES, PostEffectAction, CLONE_MOVE, CLONE_NORMAL, CloneFilter, ADVANCEMENT_EVERYTHING, ADVANCEMENT_FROM, ADVANCEMENT_THROUGH, ADVANCEMENT_UNTIL, BossBarAction, Condition, DamageFrom, DataAction, ForceLoadAction, DataPackAction, PackPlace, ItemAction, ItemFrom, ItemTarget, SlotsGiven, DataHow, DataSource, DataTarget, Destination, ExecuteEnd, ExecuteStep, Facing, Failure, FunctionArgs, ScheduleAction, TimeAction, GAMEMASTERS, NumberFormatGiven, OWNERS, Parsed, PregenCommand, ScoreboardAction, StoreTarget, TeamAction, TeamChange, TitleAction, WaypointAction, BorderAction, LootSource, LootTarget, LootTool, DialogAction, ParticleGiven, StopwatchAction, SAVE_ALL, SAVE_FLUSH, SAVE_OFF, TriggerChange, WeatherKind, failure_context, full_tree_for, registry_resource_names, help_node, parse_in, signable_in, tree, usage}
@@ -284,7 +284,7 @@ import server.sending.{INLINE_BYTES, Outbox, SectionReveal, Sending, UNTRANSLATE
 import server.status.{PlayerSample, ServerStatus}
 import server.text_filter.{FilteredText, Filtering, TextFilter, apply_mask, chat_mask_tag, plugin_chat_mask}
 import server.play.{environment_with, with_card, World, WorldState, block_states, component_of as text_of, damage_types_of, entity_tag_kinds, entity_tag_names, natural_source, poi_tag_bits, synced_tag_names, item_tag_names, synced_id, team_display_name, level_random_seed, mob_facts_of, temptations_of, archetypes_of}
-import server.entity_io.{DecodedEntityChunk, EntityDone, EntityJobs, decode_entity_chunk}
+import server.entity_io.{DecodedEntityChunk, EntityDone, EntityFlush, EntityJobs, decode_entity_chunk}
 import server.alloc_trim.{BgTrim}
 import server.entity_regions.{EntityRegions, RegionTally}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
@@ -531,6 +531,7 @@ import plugin.abi_v1.{SPAWN_REASON_BREEDING, SPAWN_REASON_COMMAND, SPAWN_REASON_
 import world.entities.{Departed, Synced, Traveler, entity_mob, entity_spot, entity_stand, mob_entity, stand_entity}
 import plugin.abi_v1.{EVENT_CHUNK_ENTITIES, EVENT_CHUNK_VIEW, EVENT_FLUID_CHANGE, EVENT_GAME_EVENT, EVENT_RULE_CHANGE, EVENT_TIME_SKIP, EVENT_WORLD_LOAD, EVENT_WORLD_UNLOAD}
 import plugin.abi_v1.{EVENT_BLOCK_ACT, EVENT_BLOCK_FALL, EVENT_BLOCK_BREAK_BLOCK, EVENT_BLOCK_CAN_BUILD, EVENT_BLOCK_CRACK, EVENT_SPAWN_CHANGE, EVENT_BLOCK_COOK, EVENT_BLOCK_DESTROY, EVENT_BLOCK_RING, EVENT_BREW_MIX, EVENT_CRAFTER_CRAFT, EVENT_LOOT_GENERATE, EVENT_BLOCK_DISPENSE, EVENT_CAULDRON_CHANGE, EVENT_PORTAL_CREATE, EVENT_SIGN_CHANGE, EVENT_SPONGE_ABSORB, EVENT_STRUCTURE_GROW, EVENT_TNT_PRIME, EVENT_BLOCK_BURN, EVENT_BLOCK_FADE, EVENT_BLOCK_FORM, EVENT_BLOCK_GROW, EVENT_BLOCK_IGNITE, EVENT_BLOCK_SPREAD, EVENT_FLUID_FLOW}
+import plugin.world_reads.{WorldWriters}
 import world.ticks.{ScheduledTick}
 import world.entity_facts.{CREATURE, MISC, MONSTER, PEACEFUL, SUMMON, category_names, living_attribute_bases, living_attribute_starts, living_attributes, living_types, path_type_names, types as type_facts}
 import world.environment.{BiomeEntry, Environment, creaking_active, cloud_alpha, cloud_height, Reading as AttributeReading, Value as AttributeValue, find as find_attribute, can_pillager_patrol_spawn, can_start_raid, eyeblossom_open, snow_golem_melts, baby_villager_activity, bed_rule, bees_stay_in_hive, fast_lava, increased_fire_burnout, monsters_burn, moon_phase, nether_portal_spawns_piglin, piglins_zombify, respawn_anchor_works, sun_angle, straw_bed_rule, surface_slime_spawn_chance, turtle_egg_hatch_chance, cat_waking_up_gift_chance, villager_activity, water_evaporates}
@@ -12994,6 +12995,8 @@ pub struct Network {
     // What plugins are told of the settings that stay as they were at the start.
     start_settings: List<(str, Tag)> = List<(str, Tag)>()
     dynamic_root: String? = none
+    // The threads that write each open world's region files, once a plugin may read those, `know_writers`.
+    writers: List<WorldWriters> = []
     world_templates: String? = none
     deferred_worlds: Map<String, String> = Map<String, String>()
     // Whether an IO thread said that something it saved may never reach the disk, which stays so till the
@@ -17011,6 +17014,7 @@ impl Network {
     /// `setModdedInfo` marks it for a server whose brand isn't vanilla's.
     pub fn set_level(mut self, level: own LevelData?, name: own String, brand: own String) {
         self.level_name = name
+        self.facts_told = none
         if let given = level {
             var data = given
             self.world.game_time = data.time
@@ -17475,6 +17479,8 @@ impl Network {
 
     pub fn open_saving(mut self, players: own PlayerFiles, world: own String, coalesce: bool = true) {
         self.dynamic_root = some(world.copy())
+        // The plugins were told of none as they were installed, before this.
+        self.facts_told = none
         if let err(why) = clear_older(world.copy()) { self.logs.push(Entry.warn("Could not clear away the copy of an older world that a stop cut short: {why}")) }
         self.data_files = some(SavedFiles.at(join_path(world, "data")))
         self.generated_folder = some(join_path(world, "generated"))
@@ -42098,10 +42104,54 @@ impl Network {
         }
     }
 
+    /// Tests only: the threads that write the region files and the points of interest of level `d`.
+    pub fn writers_of(self, d: usize) -> (ChunkFlush?, EntityFlush?) { return self.levels[d].flushers() }
+
+    // Notes the threads that write the open worlds' region files, for plugins that read those (D3000). A level's start as
+    // it first has something to do, and the entities of one that ticks are out of reach, so those known already stay.
+    fn know_writers(mut self) {
+        let worlds = self.world.dims.filter(|d| not d.inactive).map(|d| "dimensions/{d.id.namespace}/{d.id.path}")
+        if self.writers.map(|w| w.folder.copy()) != worlds {
+            self.writers = worlds.map(|f| WorldWriters { folder: f.copy() })
+            self.facts_told = none
+        }
+        var at = 0usize
+        for d in 0..self.world.dims.len() {
+            if self.world.dims[d].inactive { continue }
+            let known = self.writers[at].copy()
+            if d < self.levels.len() and (known.chunks == none or known.pois == none) {
+                let (chunks, pois) = self.levels[d].flushers()
+                if known.chunks == none and chunks != none {
+                    self.writers[at].chunks = chunks
+                    self.facts_told = none
+                }
+                if known.pois == none and pois != none {
+                    self.writers[at].pois = pois
+                    self.facts_told = none
+                }
+            }
+            if d < self.entities.len() and known.entities == none {
+                var its: EntityFlush? = none
+                if let out = self.entities[d] {
+                    if let all = out.value {
+                        if let jobs = all.jobs { its = jobs.flusher() }
+                    }
+                }
+                if its != none {
+                    self.writers[at].entities = its
+                    self.facts_told = none
+                }
+            }
+            at += 1
+        }
+    }
+
     // What the server says of itself to the plugins that ask (CAL-2839).
     fn publish_facts(mut self) {
         let asked = if let d = self.driver.value { not d.host.plugins.is_empty() } else { false }
         if not asked { return }
+        let reads = if let d = self.driver.value { d.host.has_world_readers() } else { false }
+        if reads { self.know_writers() }
         // Plugins are told on every call, and nearly always of nothing new.
         var gone: usize = 0
         for d in self.world.dims { if d.inactive { gone += 1 } }
@@ -42129,7 +42179,7 @@ impl Network {
         }
         let names = self.names_told.copy() ?? Shared(root_names(full_tree_for(self.world_features())))
         self.names_told = some(names.copy())
-        let facts = ServerFacts { online_mode: self.settings.online_mode, is_forwarded: self.settings.velocity_secret != none, max_players: self.world.settings.max_players, level_name: self.level_name.copy(), folder: self.dynamic_root.copy(), commands: names, ops: self.access.op_levels(), worlds: worlds, settings: shown, lists: self.lists_told.copy(), packs: packs }
+        let facts = ServerFacts { online_mode: self.settings.online_mode, is_forwarded: self.settings.velocity_secret != none, max_players: self.world.settings.max_players, level_name: self.level_name.copy(), folder: self.dynamic_root.copy(), commands: names, ops: self.access.op_levels(), worlds: worlds, settings: shown, lists: self.lists_told.copy(), packs: packs, writers: self.writers.copy() }
         if let d = mut self.driver.value { d.host.know_facts(facts) }
     }
 

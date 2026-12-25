@@ -158,6 +158,7 @@ extern "C" {
 #define CALCITE_V1_CAP_LIVE 31u
 #define CALCITE_V1_CAP_HOLD_TICK 30u
 #define CALCITE_V1_CAP_DATA_FOLDER 29u
+#define CALCITE_V1_CAP_WORLD_FILES 33u
 #define CALCITE_V1_CAP_TCP_LISTEN 32u
 
 #define CALCITE_V1_HANDLE_PLAYER 1u
@@ -2672,10 +2673,12 @@ typedef struct CalciteHostV1 {
     int32_t (*guards_logins)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t on);
     int32_t (*permission_set_default)(void* host, uint64_t ctx, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
     int32_t (*event_levels)(void* host, uint64_t ctx, uint32_t event, uint32_t levels);
-    void* reserved_658[2];
+    int32_t (*world_file_open)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t* out);
+    int32_t (*world_file_read)(void* host, uint64_t ctx, uint32_t file, uint64_t from, uint32_t length, uint32_t wait, uint8_t* out_ptr, size_t out_cap);
     int32_t (*command_turn)(void* host, uint64_t ctx, int64_t number, uint32_t* out);
     int32_t (*command_check)(void* host, uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_662[8];
+    int32_t (*world_file_close)(void* host, uint64_t ctx, uint32_t file);
+    void* reserved_663[7];
     int32_t (*server_time_zone)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     void* reserved_671[9];
     int32_t (*world_folder_stat)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -5289,6 +5292,22 @@ CALCITE_V1_IMPORT("permission_set_default") int32_t calcite_v1_permission_set_de
  * come in one call. An `@on` handler of the event is called for each of those. (ID 657)
  */
 CALCITE_V1_IMPORT("event_levels") int32_t calcite_v1_event_levels(uint64_t ctx, uint32_t event, uint32_t levels);
+/* Opens a file in the server's world folder to be read, and gives its number, more than 0. What's
+ * read is a copy of the file as it is now, with all that the server has given out to be written to
+ * it, so a region file is whole however long the plugin takes and whatever the server saves
+ * meanwhile. Whether several files fit together is up to the plugin: `save-off`, `save-all flush`,
+ * the files, then `save-on`. The copy is made off the tick, so this never waits. At most 16 files
+ * at a time, and past the limits on copies and on the disk's free room it's `budget_exceeded`.
+ * `not_found` when no such file is there, and `denied` for the world's own secret,
+ * `worldgen_secret.dat`. (ID 658)
+ */
+CALCITE_V1_IMPORT("world_file_open") int32_t calcite_v1_world_file_open(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t* out);
+/* Reads from an open file. Gives fewer bytes than asked for only at the file's end, and none past
+ * it. While its copy isn't there yet it's `pending`. `io_error` if it can't be made. A recording
+ * keeps how many bytes were read and their checksum, not the bytes, so a replay that comes to a
+ * read stops being the same there. (ID 659)
+ */
+CALCITE_V1_IMPORT("world_file_read") int32_t calcite_v1_world_file_read(uint64_t ctx, uint32_t file, uint64_t from, uint32_t length, uint32_t wait, uint8_t* out_ptr, size_t out_cap);
 /* While a command runs, has its queue call the plugin back once it comes to that, after what was
  * given before: a call for a command whose input has `turn`, the number, and an empty `command`.
  * So a plugin that runs a command of its own keeps to the game's order. False if no command runs,
@@ -5300,6 +5319,10 @@ CALCITE_V1_IMPORT("command_turn") int32_t calcite_v1_command_turn(uint64_t ctx, 
  * told. (ID 661)
  */
 CALCITE_V1_IMPORT("command_check") int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
+/* Lets go of an open file. All of a plugin's go as it ends or a new version of it takes over. (ID
+ * 662)
+ */
+CALCITE_V1_IMPORT("world_file_close") int32_t calcite_v1_world_file_close(uint64_t ctx, uint32_t file);
 /* The name of the time zone the server's machine is in, as the tz database has it, such as
  * `Europe/Oslo`. It's for a plugin that shows a time of day or waits for one. How far the zone is
  * ahead of UTC changes over the year, so look that up for the moment it's about. The name is `UTC`
@@ -5312,7 +5335,8 @@ CALCITE_V1_IMPORT("server_time_zone") int32_t calcite_v1_server_time_zone(uint64
  * `dimensions/minecraft/the_nether` is the Nether's folder. An open world has its `region`,
  * `entities`, `poi` and `data` folders even before anything's saved in them, and so has a world
  * that a plugin made and that's closed. Outside `dimensions` it only tells of what's right in the
- * folder. What's in a file isn't told. Returns `not_found` when nothing is there. (ID 680)
+ * folder. What's in a file isn't told. Returns `not_found` when nothing is there. A plugin with
+ * `world_files` is told of all that's in the folder. (ID 680)
  */
 CALCITE_V1_IMPORT("world_folder_stat") int32_t calcite_v1_world_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
 /* Lists the names in a folder of the server's world folder, sorted by their bytes, by the rules of

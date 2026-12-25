@@ -3,11 +3,11 @@
 /// kept from it, that nothing there is a way out, and that a replay has the same answers from the log alone.
 module test.plugin_world_folder
 
-import plugin.abi_v1.{DATA_FOLDER_KIND_FILE, DATA_FOLDER_KIND_FOLDER, STATUS_DENIED, STATUS_IO_ERROR, STATUS_NOT_FOUND}
+import plugin.abi_v1.{DATA_FOLDER_KIND_FILE, DATA_FOLDER_KIND_FOLDER, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_DENIED, STATUS_IO_ERROR, STATUS_NOT_FOUND}
 import plugin.data_folder.{Ask, DataFolders}
 import server.link.{PlayerFileTape}
 import std.env.{os}
-import std.fs.{exists, make_dir_all, make_link, remove_dir_all, temp_dir, write_text}
+import std.fs.{exists, make_dir_all, make_link, remove_dir_all, rename, temp_dir, write_text}
 import std.path.{join}
 
 fn check(good: bool, what: String) {
@@ -44,6 +44,71 @@ fn folders(plugins: String, world: String?) -> DataFolders {
     f.world = world.copy()
     f.open_worlds = ["minecraft:overworld", "founder:deep/hills"]
     return f
+}
+
+// What a plugin with `world_files` gets more, and what of it a recording and a replay have (D3000).
+fn reading(plugins: String, world: String, copies: String) {
+    var f = folders(plugins.copy(), some(world.copy()))
+    f.keep_copies_in(copies.copy())
+    let refused = f.run("homes", Ask.WorldOpen(String("level.dat")))
+    check(refused.status == STATUS_DENIED and refused.why.contains("world_files"), "without the right it's {refused.status} {refused.why}")
+    make_dir_all(join(world, "data/calcite"))!
+    write_text(join(world, "data/calcite/worldgen_secret.dat"), "secret")!
+    write_text(join(world, "data/calcite/pregen.dat"), "pregen")!
+    f.may_read_worlds("homes", true)
+    _ = f.take_notes()
+    // All of the folder, but the secret.
+    lists(mut f, "players/data", String("steve.dat"))
+    lists(mut f, "data/calcite", String("pregen.dat"))
+    lists(mut f, "data/calcite", String("pregen.dat"))
+    let notes = f.take_notes()
+    check(notes.len() == 1 and notes[0].1.contains("worldgen_secret.dat"), "the log says of the secret: {notes}")
+    let secret = f.run("homes", Ask.WorldOpen(String("data/calcite/worldgen_secret.dat")))
+    check(secret.status == STATUS_DENIED and secret.why.contains("ores"), "the secret is {secret.status} {secret.why}")
+    for (path, status) in [("none.dat", STATUS_NOT_FOUND), ("players", STATUS_IO_ERROR), ("../plugins/x", STATUS_DENIED)] {
+        let a = f.run("homes", Ask.WorldOpen(String(path)))
+        check(a.status == status and not a.why.is_empty(), "{path} opens as {a.status} {a.why}")
+    }
+    f.tape.recording = true
+    let opened = f.run("homes", Ask.WorldOpen(String("players/data/steve.dat")))
+    check(opened.status > 0, "a player's file is {opened.status} {opened.why}")
+    let file = u32.wrap(opened.status)
+    let all = f.run("homes", Ask.WorldRead(file, 0, 100, true))
+    check(all.status == 0 and all.data == "steve".to_bytes(), "it has {all.status} {all.why} {all.data}")
+    let end = f.run("homes", Ask.WorldRead(file, 5, 100, true))
+    check(end.status == 0 and end.data.is_empty(), "past its end there's {end.data}")
+    let much = f.run("homes", Ask.WorldRead(file, 0, 16777217, true))
+    check(much.status == STATUS_BAD_ARGUMENT, "over 16 MiB at a time is {much.status}")
+    check(f.run("homes", Ask.WorldClose(file)).status == 0 and f.run("homes", Ask.WorldClose(file)).status == STATUS_BAD_HANDLE, "closed once")
+    let recorded = f.tape.kept.copy()
+    f.tape.recording = false
+    // A save moves a player's file out of its place for a moment. It's there all the same, and so is the world's own.
+    for (path, folder, all_names, text) in [("players/data/steve.dat", "players/data", "steve.dat,steve.dat_old", "steve"), ("level.dat", "", "data,dimensions,level.dat,level.dat_old,players", "level")] {
+        rename(join(world, path), join(world, "{path}_old"))!
+        is(mut f, path, "file true 5")
+        lists(mut f, folder, String(all_names))
+        let between = f.run("homes", Ask.WorldOpen(String(path)))
+        check(between.status > 0, "{path} is {between.status} {between.why} as it's saved")
+        let its = f.run("homes", Ask.WorldRead(u32.wrap(between.status), 0, 100, true))
+        check(its.data == text.to_bytes(), "as it's saved {path} has {its.why} {its.data}")
+        // Back in its place before the copy is made, and out of it.
+        let soon = f.run("homes", Ask.WorldOpen(String(path)))
+        rename(join(world, "{path}_old"), join(world, path))!
+        check(f.run("homes", Ask.WorldRead(u32.wrap(soon.status), 0, 100, true)).data == text.to_bytes(), "{path} is back in its place")
+        for a in [between.status, soon.status] { _ = f.run("homes", Ask.WorldClose(u32.wrap(a))) }
+    }
+    check(recorded.len() == 6 and not recorded.any(|k| has(k.data, "steve".to_bytes())), "a recording has what's in the file")
+    f.close_all()
+
+    // A replay comes as far as the first bytes, and says so.
+    var again = DataFolders.new(String("nowhere"), true)
+    again.open("homes", ["Homes"])
+    again.may_read_worlds("homes", true)
+    again.tape = PlayerFileTape { replay: some(recorded) }
+    check(again.run("homes", Ask.WorldOpen(String("players/data/steve.dat"))).status == opened.status, "a replay opens it")
+    let read = again.run("homes", Ask.WorldRead(file, 0, 100, true))
+    let why = again.problem() ?? String()
+    check(read.status == STATUS_IO_ERROR and why.contains("5 bytes of a world's file") and why.contains("doesn't keep"), "a replay's read is {read.status}, and it says {why}")
 }
 
 pub fn main() {
@@ -96,6 +161,8 @@ pub fn main() {
         check(got.starts_with("{STATUS_DENIED} "), "a link is {got}")
     }
 
+    reading(plugins.copy(), world.copy(), join(dir, "copies"))
+
     // A server that saves nothing has its open worlds.
     var bare = folders(plugins, none)
     lists(mut bare, "", String("dimensions"))
@@ -112,4 +179,11 @@ pub fn main() {
     check(again.problem() == none and not exists(join(dir, "nowhere")), "a replay that did the same: {again.problem()}")
     remove_dir_all(dir)!
     println("ok")
+}
+
+// Whether `all` has `part` in it.
+fn has(all: List<u8>, part: List<u8>) -> bool {
+    if all.len() < part.len() { return false }
+    for at in 0..=all.len() - part.len() { if all[at..at + part.len()] == part { return true } }
+    return false
 }

@@ -19,6 +19,8 @@ Hver oppstart skriver da en ny inndatalogg i `recordings/`, oppkalt etter dagen:
 
 Når du har lastet inn plugins, viser loggen også hva klokka avgjorde for kallene deres, både i ticken og mens pluginene lastes inn og ut: hvilke som gikk over tidsgrensen, hvilke som ble hoppet over fordi pluginen hadde brukt opp tiden sin for denne ticken, og når hver feil oppsto. Ved avspilling følger serveren loggen i stedet for klokka. Dermed stopper den kall, hopper over dem og deaktiverer plugins på samme sted, selv om maskinen er raskere eller tregere. Du kan ikke laste inn plugins på nytt mens serveren tar opp.
 
+En plugin med rettigheten `world_files`, for eksempel en som tar sikkerhetskopier, leser hele verdener. Loggen har bare hvor mange byte hver slik lesing ga, og sjekksummen deres. En avspilling kan ikke gi pluginen innholdet, så den sier fra når den kommer til en slik lesing, og er ikke lenger lik derfra.
+
 En egen tråd skriver loggen etter hver runde i løkken, så ticken venter aldri på disken. Opptaket koster omtrent et mikrosekund for hver chunk på 7 KB som sendes, fordi den må hashes. Når opptak er slått av, koster det ingenting.
 
 Loggen inneholder det spillerne sendte, og den private nøkkelen til serveren. Hold den for deg selv.

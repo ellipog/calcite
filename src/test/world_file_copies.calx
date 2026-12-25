@@ -1,0 +1,120 @@
+/// A region file is copied out whole while its thread goes on writing it (D3000): each copy can be read to its last chunk,
+/// has all that was handed over before it was asked for, and changes nothing in the world's own.
+module test.world_file_copies
+
+import nbt.tag.{Tag}
+import server.entity_io.{EntityJobs}
+import server.log.{Entry}
+import std.fs.{make_dir_all, read, read_part, remove_dir_all, temp_dir}
+import std.net.{Event, Net}
+import std.path.{join}
+import storage.region.{Compression, stored_in, unpack}
+import storage.regions.{read_root}
+import world.pos.{ChunkPos}
+
+/// How many of a region's chunks are written each time.
+const CHUNKS: i32 = 400
+const TURNS: i32 = 8
+/// How often the thread saves all of them while a file is read past it.
+const SAVES: i32 = 3
+
+// A chunk's NBT that says which round it's from. Its size changes with the round, so a chunk moves in the file.
+fn chunk_of(round: i32, at: i32) -> Tag {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("round"), Tag.Int(round))
+    var x = u32.wrap(round * 7919 + at + 1)
+    var noise = List<i8>()
+    for _ in 0..300 + (round * 37 + at * 11) % 4000 {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 17)
+        x = x ^ (x << 5)
+        noise.push(i8.wrap(x))
+    }
+    fields.insert(String("noise"), Tag.ByteArray(noise))
+    return Tag.Compound(fields)
+}
+
+// The round each chunk of a region file is from. Every one has to be there and readable.
+fn rounds_in(bytes: List<u8>, what: String) -> List<i32> {
+    var out = List<i32>()
+    for i in 0..CHUNKS {
+        let stored = stored_in(bytes, usize.wrap(i)) ?? panic("{what}: chunk {i} isn't there")
+        var lines = List<Entry>()
+        let ok(some(payload)) = unpack(ChunkPos { x: i % 32, z: i / 32 }, stored, mut lines) else panic("{what}: chunk {i} can't be unpacked")
+        let ok(Tag.Compound(fields)) = read_root(payload) else panic("{what}: chunk {i} isn't NBT")
+        out.push(fields.find("round")?.int_value() ?? -1)
+    }
+    return out
+}
+
+// A file's bytes, of which `head` was read before, the rest a piece at a time.
+fn rest_of(path: String, head: List<u8>) -> List<u8> {
+    var out = head.copy()
+    loop {
+        let piece = read_part(path, u64(out.len()), 65536)!
+        if piece.is_empty() { return out }
+        out.extend(piece)
+    }
+}
+
+// Whether a chunk of a region file's bytes can't be read, or two rounds are mixed in one that is.
+fn is_torn(bytes: List<u8>) -> bool {
+    for i in 0..CHUNKS {
+        let stored = stored_in(bytes, usize.wrap(i)) else return true
+        var lines = List<Entry>()
+        let ok(some(payload)) = unpack(ChunkPos { x: i % 32, z: i / 32 }, stored, mut lines) else return true
+        let ok(_) = read_root(payload) else return true
+    }
+    return false
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    let folder = join(dir.copy(), "entities")
+    make_dir_all(folder.copy())!
+    let net = Net.new()!
+    var jobs = EntityJobs.new(folder.copy(), Compression.Deflate, net.waker()!, false)
+    for i in 0..CHUNKS { jobs.write(ChunkPos { x: i % 32, z: i / 32 }, some(chunk_of(0, i))) }
+    var thread = jobs.flusher() ?? panic("the thread isn't started")
+    var began = thread.ask()
+    assert(began.wait() == some(true), "the first round isn't written")
+    let live = join(folder.copy(), "r.0.0.mca")
+    var torn = 0
+    var round = 0
+    for turn in 0..TURNS {
+        // What reads the live file has its header here, and goes on once the thread has saved a few times.
+        let head = read_part(live, 0, 65536)!
+        var saved = List<Receiver<bool>>()
+        var copied: Receiver<String?>? = none
+        let to = join(dir.copy(), "copy-{turn}.mca")
+        for save in 0..SAVES {
+            round += 1
+            for i in 0..CHUNKS { jobs.write(ChunkPos { x: i % 32, z: i / 32 }, some(chunk_of(round, i))) }
+            saved.push(thread.ask())
+            if save == 0 { copied = some(thread.copy_out("r.0.0.mca", to.copy())) }
+        }
+        for s in mut saved { assert(s.wait() == some(true), "turn {turn}: a save isn't written") }
+        var answer = copied ?? panic("nothing was asked for")
+        let said = answer.wait() ?? panic("the thread is gone")
+        assert(said == none, "turn {turn} isn't copied: {said}")
+        let rounds = rounds_in(read(to)!, "turn {turn}")
+        assert(rounds.all(|r| r >= round - SAVES and r <= round), "turn {turn}: the copy has chunks of {rounds}")
+        if is_torn(rest_of(live, head)) { torn += 1 }
+    }
+    // Without this the test would pass whatever a copy is made by.
+    assert(torn > 0, "a file read past the thread is never torn, so this shows nothing")
+    // One that isn't there says so, and the thread goes on.
+    var none_there = thread.copy_out("r.9.9.mca", join(dir.copy(), "none.mca"))
+    let why = none_there.wait() ?? panic("the thread is gone")
+    assert(why != none, "a file that isn't there is copied")
+    jobs.close()
+    var events = List<Event>()
+    while jobs.closing() > 0 {
+        _ = jobs.take_done()
+        if jobs.closing() > 0 { net.poll(5, mut events) }
+    }
+    assert(rounds_in(read(join(folder, "r.0.0.mca"))!, "the world's own").all(|r| r == round), "the world's own file isn't as it was written last")
+    remove_dir_all(dir)!
+    println("{TURNS} copies, all whole. Read past the thread, {torn} of {TURNS} were torn")
+    println("ok")
+}

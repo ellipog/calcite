@@ -193,9 +193,66 @@ int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_pt
 
 Retorna 0 se a operação for bem-sucedida.
 
+## world_file_open
+
+Abre para leitura um arquivo da pasta do mundo do servidor e devolve o número dele, maior que 0. O que se lê é uma cópia do arquivo como ele está agora, com tudo o que o servidor já entregou para ser gravado nele. Por isso um arquivo de região está inteiro, por mais que o plugin demore e o que quer que o servidor salve enquanto isso. Se vários arquivos combinam entre si depende do plugin: `save-off`, `save-all flush`, os arquivos e depois `save-on`. A cópia é feita fora do tick, então esta chamada nunca espera. No máximo 16 arquivos por vez; além dos limites de cópias e de espaço livre no disco, devolve `budget_exceeded`. `not_found` quando não existe esse arquivo, e `denied` para o segredo do próprio mundo, `worldgen_secret.dat`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 658 | 1.27 | region, global, net, server, live | `world_files` | `data_folder` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_file_open(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `path` | `str` | O arquivo, como `world_folder_list` o mostra. |
+
+Resultado: `u32`. O número do arquivo.
+
+## world_file_read
+
+Lê de um arquivo aberto. Só dá menos bytes do que o pedido no fim do arquivo, e nenhum depois dele. Enquanto a cópia não está pronta, devolve `pending`, e `io_error` se ela não puder ser feita. Uma gravação guarda quantos bytes foram lidos e a soma de verificação deles, não os bytes, então uma reprodução que chega a uma leitura deixa de ser igual a partir dali.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 659 | 1.27 | region, global, net, server, live | `world_files` | `data_folder` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_file_read(uint64_t ctx, uint32_t file, uint64_t from, uint32_t length, uint32_t wait, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `file` | `u32` | O número que `world_file_open` deu. |
+| `from` | `u64` | A posição do primeiro byte no arquivo. |
+| `length` | `u32` | Quantos bytes, no máximo 16 MiB. |
+| `wait` | `bool` | Se a chamada espera pela cópia, enquanto o tick ainda puder esperar. O servidor fica parado nesse tempo, então é melhor que uma thread do próprio plugin pergunte de novo. |
+
+Resultado: `bytes`. O que há ali.
+
+## world_file_close
+
+Solta um arquivo aberto. Todos os de um plugin são soltos quando ele termina ou quando uma versão nova dele assume.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 662 | 1.27 | region, global, net, server, live | `world_files` | `data_folder` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_file_close(uint64_t ctx, uint32_t file);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `file` | `u32` | O número que `world_file_open` deu. |
+
+Retorna 0 se a operação for bem-sucedida.
+
 ## world_folder_stat
 
-Diz se um caminho na pasta do mundo do servidor é um arquivo ou uma pasta, o tamanho e quando foi alterado pela última vez. É para um plugin que procura mundos, como fazem os do Bukkit: `dimensions/minecraft/the_nether` é a pasta do Nether. Um mundo aberto tem suas pastas `region`, `entities`, `poi` e `data` mesmo antes de algo ser salvo nelas, e um mundo fechado que um plugin criou também tem. Fora de `dimensions`, só informa o que está diretamente na pasta. O conteúdo dos arquivos não é informado. Retorna `not_found` quando não há nada lá.
+Diz se um caminho na pasta do mundo do servidor é um arquivo ou uma pasta, o tamanho e quando foi alterado pela última vez. É para um plugin que procura mundos, como fazem os do Bukkit: `dimensions/minecraft/the_nether` é a pasta do Nether. Um mundo aberto tem suas pastas `region`, `entities`, `poi` e `data` mesmo antes de algo ser salvo nelas, e um mundo fechado que um plugin criou também tem. Fora de `dimensions`, só informa o que está diretamente na pasta. O conteúdo dos arquivos não é informado. Retorna `not_found` quando não há nada lá. Um plugin com `world_files` vê tudo o que há nela.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

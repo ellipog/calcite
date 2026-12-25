@@ -14,6 +14,7 @@ import jrt.outside.{FileInfo}
 import jrt.sets.{unmodifiable_set}
 import jrt.throwable.{get_cause, init_cause_only}
 import jrt.vm.{Vm}
+import jrt.waits.{Frame, WALK_FRAME}
 
 // What's left of `java.nio.file.Files`: times and attributes, going over a tree of files, and temporary files.
 
@@ -335,6 +336,7 @@ pub fn probe_type(vm: mut Vm, path: Ref) -> Ref ! Thrown {
 }
 
 //@ java/nio/file/Files.lines(Ljava/nio/file/Path;Ljava/nio/charset/Charset;)Ljava/util/stream/Stream;
+//~ pausable
 pub fn lines_in(vm: mut Vm, path: Ref, charset: Ref) -> Ref ! Thrown {
     let all = try read_all_lines_in(mut vm, path, charset)
     return try (vm.hooks.stream)(mut vm, all)
@@ -466,6 +468,7 @@ pub fn visitor_throws(vm: mut Vm, _this: Ref, path: Ref, problem: Ref) -> Ref ! 
 }
 
 //@ java/nio/file/Files.walkFileTree(Ljava/nio/file/Path;Ljava/nio/file/FileVisitor;)Ljava/nio/file/Path;
+//~ pausable
 pub fn walk_tree(vm: mut Vm, start: Ref, visitor: Ref) -> Ref ! Thrown {
     return try walk_tree_to(mut vm, start, NULL, i32.MAX, visitor)
 }
@@ -477,23 +480,54 @@ struct Level {
     next: usize = 0
 }
 
+// What the visitor is to hear next: which of its methods, with the path and its attributes, or what's wrong with it. A
+// folder's names are looked up before the visitor hears of it, as Java opens it then.
+struct Visit {
+    kind: i32
+    at: String
+    path: Ref
+    more: Ref
+    names: List<String> = []
+}
+
+const TO_FILE: i32 = 0
+const BEFORE: i32 = 1
+const AFTER: i32 = 2
+const TO_FAILED: i32 = 3
+
 // What a visitor's method answers.
 fn answer(vm: Vm, result: Ref) -> i32 ! Thrown {
     return try vm.get_i(result, 0)
 }
 
 //@ java/nio/file/Files.walkFileTree(Ljava/nio/file/Path;Ljava/util/Set;ILjava/nio/file/FileVisitor;)Ljava/nio/file/Path;
+//~ pausable
 pub fn walk_tree_to(vm: mut Vm, start: Ref, _options: Ref, depth: i32, visitor: Ref) -> Ref ! Thrown {
-    let first = try path_text(vm, start)
-    try vm.not_null(visitor)
-    if depth < 0 {
-        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "'maxDepth' is negative")
-    }
-    goes_over(mut vm, first)
     let since = vm.began()
     var levels: List<Level> = []
-    var said = try visit(mut vm, first, visitor, depth, mut levels)
-    while said != TERMINATE and not levels.is_empty() {
+    var now = Visit { kind: TO_FILE, at: "", path: NULL, more: NULL }
+    if let f = vm.back_to(WALK_FRAME) {
+        now = try walk_again(vm, f, mut levels)
+    } else {
+        let first = try path_text(vm, start)
+        try vm.not_null(visitor)
+        if depth < 0 {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "'maxDepth' is negative")
+        }
+        goes_over(mut vm, first)
+        now = come_to(mut vm, first, depth, 0)
+    }
+    loop {
+        let result = match call_visitor(mut vm, visitor, now) {
+            ok(r) => r,
+            err(e) => fail walk_left(mut vm, e, levels, now),
+        }
+        let said = try answer(vm, result)
+        if said == TERMINATE { return start }
+        if said == CONTINUE and now.kind == BEFORE {
+            levels.push(Level { path: now.at.copy(), names: now.names.copy() })
+        }
+        if levels.is_empty() { return start }
         if vm.is_full() {
             vm.clean(since, [])
         }
@@ -504,41 +538,71 @@ pub fn walk_tree_to(vm: mut Vm, start: Ref, _options: Ref, depth: i32, visitor: 
         if levels[top].next < levels[top].names.len() {
             let child = resolved(levels[top].path, levels[top].names[levels[top].next])
             levels[top].next += 1
-            said = try visit(mut vm, child, visitor, depth, mut levels)
+            now = come_to(mut vm, child, depth, levels.len())
         } else {
             let path = new_path(mut vm, levels[top].path)
+            now = Visit { kind: AFTER, at: levels[top].path.copy(), path: path, more: NULL }
             _ = levels.pop()
-            said = try answer(vm, try (vm.hooks.visit_after)(mut vm, visitor, path, NULL))
         }
     }
-    return start
 }
 
-// Comes to one file, or into a folder, which it adds to `levels`.
-fn visit(vm: mut Vm, at: String, visitor: Ref, depth: i32, levels: mut List<Level>) -> i32 ! Thrown {
+// What there's to say of a path that the walk comes to.
+fn come_to(vm: mut Vm, at: String, depth: i32, level: usize) -> Visit {
     let path = new_path(mut vm, at)
     let i = at_path(vm, at) else {
         let gone = failure(mut vm, NO_SUCH_FILE_EXCEPTION, at, "", "")
         let problem = vm.caught(gone)
-        return try answer(vm, try (vm.hooks.visit_failed)(mut vm, visitor, path, problem))
+        return Visit { kind: TO_FAILED, at: at.copy(), path: path, more: problem }
     }
     let about = new_attributes(mut vm, i)
-    if not i.is_folder or i32.wrap(levels.len()) >= depth {
-        return try answer(vm, try (vm.hooks.visit_file)(mut vm, visitor, path, about))
+    if not i.is_folder or i32.wrap(level) >= depth {
+        return Visit { kind: TO_FILE, at: at.copy(), path: path, more: about }
     }
-    match listed(mut vm, at) {
-        ok(names) => {
-            let said = try answer(vm, try (vm.hooks.visit_before)(mut vm, visitor, path, about))
-            if said == CONTINUE {
-                levels.push(Level { path: at.copy(), names })
-            }
-            return said
-        },
-        err(e) => {
-            let problem = vm.caught(e)
-            return try answer(vm, try (vm.hooks.visit_failed)(mut vm, visitor, path, problem))
-        },
+    return match listed(mut vm, at) {
+        ok(names) => Visit { kind: BEFORE, at: at.copy(), path: path, more: about, names: names },
+        err(e) => Visit { kind: TO_FAILED, at: at.copy(), path: path, more: vm.caught(e) },
     }
+}
+
+//~ pausable
+fn call_visitor(vm: mut Vm, visitor: Ref, now: Visit) -> Ref ! Thrown {
+    return match now.kind {
+        TO_FILE => try (vm.pausable.visit_file)(mut vm, visitor, now.path, now.more),
+        BEFORE => try (vm.pausable.visit_before)(mut vm, visitor, now.path, now.more),
+        AFTER => try (vm.pausable.visit_after)(mut vm, visitor, now.path, now.more),
+        _ => try (vm.pausable.visit_failed)(mut vm, visitor, now.path, now.more),
+    }
+}
+
+// Puts a walk aside whose visitor waits, with the names of each folder in one text, as no name has a zero in it.
+fn walk_left(vm: mut Vm, e: Thrown, levels: List<Level>, now: Visit) -> Thrown {
+    if e != Thrown.Waiting { return e }
+    let its = names_kept(mut vm, now.names)
+    var refs: List<Ref> = [now.path, now.more, its]
+    var prims: List<i64> = [i64(now.kind)]
+    for l in levels {
+        refs.push(vm.new_text(l.path.copy()))
+        refs.push(names_kept(mut vm, l.names))
+        prims.push(i64.wrap(l.next))
+    }
+    return vm.leave(e, WALK_FRAME, refs, prims)
+}
+
+fn names_kept(vm: mut Vm, names: List<String>) -> Ref {
+    return vm.new_text(names.join("\0"))
+}
+
+fn names_again(vm: Vm, kept: Ref) -> List<String> ! Thrown {
+    let all = try vm.text(kept)
+    return if all.is_empty() { [] } else { all.split("\0") }
+}
+
+fn walk_again(vm: Vm, f: Frame, levels: mut List<Level>) -> Visit ! Thrown {
+    for i in 1..f.prims.len() {
+        levels.push(Level { path: try vm.text(f.refs[2 * i + 1]), names: try names_again(vm, f.refs[2 * i + 2]), next: usize.wrap(f.prims[i]) })
+    }
+    return Visit { kind: i32.wrap(f.prims[0]), at: try path_text(vm, f.refs[0]), path: f.refs[0], more: f.refs[1], names: try names_again(vm, f.refs[2]) }
 }
 
 //@ java/nio/file/Files.find(Ljava/nio/file/Path;ILjava/util/function/BiPredicate;[Ljava/nio/file/FileVisitOption;)Ljava/util/stream/Stream;
