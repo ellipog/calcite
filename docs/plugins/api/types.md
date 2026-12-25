@@ -437,6 +437,19 @@ What `event_flags` says of the current event. A bit set.
 | `writable` | 2 | The handler can change at least one of its fields. `event_set_field` can still refuse another, such as a `block_break`'s `drops` once some have spawned. |
 | `cancelled` | 4 | It's cancelled so far, as `event_cancelled` says. |
 
+### EventLevel
+
+When a plugin hears an event among others, for `event_levels`. All six can change and cancel the outcome. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `first` | 1 | Before all others. |
+| `early` | 2 | Along with `Priority`'s `early`. |
+| `normal` | 4 | Along with `Priority`'s `normal`. |
+| `late` | 8 | Along with `Priority`'s `late`. |
+| `last` | 16 | After `late`. |
+| `monitor` | 32 | After all the others, but before `Priority`'s `observe`. |
+
 ### ParticleFlag
 
 How `particle_show` shows a particle. A bit set.

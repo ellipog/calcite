@@ -79,7 +79,7 @@ import plugin.abi_v1.{Location, Uuid as PluginUuid, Vec3}
 import plugin.host.{Bindings, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, LOG_BYTES, LOG_LINES, INVENTORY_SERIAL_MASK, InventoryChange, LogLine, NetCall, PlayerChange, PlayerItems, WHOLE_LOG_BYTES, WHOLE_LOG_LINES, collect_effects, frame_event, log_lines, ordered_players, CallAside}
 import plugin.host.{BanChange, DEFAULT_TERRAIN_TICKETS, LentRegionEntities, LentWorlds, MineRequest, MineUpdate, Placed, WorldChange, WorldRow}
 import plugin.restore.{RestoreRequest}
-import plugin.host.{Fare, MAX_CALL_EDITS, take_parts}
+import plugin.host.{EVENT_LEVELS, Fare, MAX_CALL_EDITS, take_parts}
 import world.edits.{EditJob, JOB_BYTES}
 import world.guards.{GuardSet, Guards}
 import world.goal_names.{edit_name}
@@ -4222,6 +4222,11 @@ pub struct PluginHost {
     terrain_scratch: TerrainScratch? = none
     // Plugin index and priority mask in successful load order, per built-in event, at its ID.
     events: List<List<(usize, u32)>> = []
+    // The levels of those that said some, by event and plugin (CAL-2835), and the calls all that comes to, per
+    // event, at its ID. A dispatch goes by those it began with.
+    heard: Map<(u32, usize), Heard> = Map<(u32, usize), Heard>()
+    steps: List<Shared<List<Step>>> = []
+    levels_begun: u64 = 0
     plugin_changes: Deque<(usize, PluginChange)> = Deque<(usize, PluginChange)>()
     next_snapshot: u64 = 0
     // The high 47 bits of a view number count eligible calls across plugin reloads.
@@ -4400,6 +4405,24 @@ pub struct PluginHost {
     reports_out: Shared<ReportQueue>? = none
     report_writer: Thread? = none
     deadline_watch: Shared<DeadlineWatch>? = none
+}
+
+// Where the priorities of `event_subscribe` come among those levels: `observe` is after them all.
+const PRIORITY_PLACES: [u32; 4] = [1, 2, 3, 6]
+
+// The levels a plugin hears an event at, and for each since when, by a count of all that ever began.
+struct Heard {
+    set: u32 = 0
+    since: [u64; 6] = [0; 6]
+}
+
+// One call of a dispatch: to which plugin, for which of its priorities, one bit each, or of its levels, 8 bits up,
+// and what the call's target says.
+struct Step {
+    plugin: usize
+    bits: u32
+    target: u64
+    observe: bool
 }
 
 // Observe-only handlers cannot stop a break, including when they fail.
@@ -5066,6 +5089,8 @@ impl PluginHost {
                     self.subscribe_at(slot, event, mask)
                     if event < PLUGIN_EVENT_BASE { _ = self.hooks.add(event) }
                 }
+                let to_be = self.plugins.len()
+                for (event, set) in registration.levels { self.set_levels(to_be, event, set, loads: true) }
                 if registration.goals.len() != self.bindings.goal_edits.value.len() { self.goal_version += 1 }
                 if registration.brains.len() != self.bindings.brain_edits.value.len() { self.brain_version += 1 }
                 if registration.paths.len() != self.bindings.path_edits.value.len() { self.path_version += 1 }
@@ -6592,6 +6617,7 @@ impl PluginHost {
                 self.batch_mines.push(i, self.plugins[i].reload_epoch, request, self.permission_tick)
             }
             self.keep_protection(id, out.effects)
+            for (of, event, set) in out.effects.levels { self.set_levels(usize(of), event, set) }
             for request in out.effects.restores {
                 self.restores.push((i, self.plugins[i].reload_epoch, request.copy()))
             }
@@ -6866,7 +6892,7 @@ impl PluginHost {
         if self.living == none or not self.hooks.has(event) { return false }
         let all = self.living_all()
         for (plugin, _) in self.events[usize(event)] {
-            if not all.contains(plugin) and self.plugins[plugin].enabled { return true }
+            if not all.contains(plugin) and self.plugins[plugin].enabled and self.hears(plugin, event) { return true }
         }
         return false
     }
@@ -7319,7 +7345,12 @@ impl PluginHost {
     /// Whether an enabled plugin besides the one named `owner` subscribes to the built-in event `event`.
     pub fn others_listen(self, event: u32, owner: String) -> bool {
         if not self.hooks.has(event) { return false }
-        return self.events[usize(event)].any(|s| self.plugins[s.0].enabled and self.plugins[s.0].manifest.id != owner)
+        return self.events[usize(event)].any(|s| self.plugins[s.0].enabled and self.plugins[s.0].manifest.id != owner and self.hears(s.0, event))
+    }
+
+    // Whether the plugin `i`, which subscribes to `event`, is called for it now.
+    fn hears(self, i: usize, event: u32) -> bool {
+        return if let h = self.heard.find((event, i)) { h.set != 0 } else { true }
     }
 
     /// Whether a plugin may read or move an entity row while a level's split entity tick runs,
@@ -7466,17 +7497,17 @@ impl PluginHost {
         let budget = if load_call { Budget.Load } else if self.client == 0 { Budget.Tick } else if lifecycle { Budget.Packet } else { Budget.Client }
         let tick_limited = not load_call and event != EVENT_PLAYER_JOIN and event != EVENT_HOT_RESTART_ADOPT
         var unjudged = false
-        for priority in 0..=PRIORITY_OBSERVE {
-            let bit = 1u32 << priority
+        // They put themselves away from the last to the first, as one may need what an earlier one gives
+        // it (CAL-2835).
+        let steps = if leaves { Shared(self.steps_of(event, true)) } else { self.steps[at].copy() }
+        for step in steps.value {
+            let bit = step.bits
             if let r = retry { if r & bit == 0 { continue } }
-            let hearing = self.events[at].len()
-            for heard in 0..hearing {
-                // They put themselves away from the last to the first, as one may need what an earlier
-                // one gives it (CAL-2835).
-                let i = if leaves { hearing - 1 - heard } else { heard }
-                let (plugin, mask) = self.events[at][i]
+            // One turn, so what's below can leave it.
+            for _ in 0..1 {
+                let plugin = step.plugin
                 if let wanted = only { if wanted != plugin { continue } }
-                if mask & bit == 0 or knows == some(plugin) { continue }
+                if knows == some(plugin) { continue }
                 // A tick ends once for the whole server, not once for each region (CAL-2839).
                 if event == EVENT_TICK_END and scope == SCOPE_REGION and self.plugins[plugin].whole() { continue }
                 if let n = notice {
@@ -7484,8 +7515,8 @@ impl PluginHost {
                     // have already run on_unload and cannot be called again.
                     if plugin == n.subject or plugin >= n.before or not self.calls_run(plugin) { continue }
                 }
-                let target = if mask == bit { u64(event) } else { u64(event) | ((u64(priority) + 1) << 32) }
-                let observe = priority == PRIORITY_OBSERVE
+                let target = step.target
+                let observe = step.observe
                 var call_input = current.copy()
                 var snapshot: (AbiHandle, Shared<List<Tag?>>)? = none
                 if let slots = contents {
@@ -8358,6 +8389,8 @@ impl PluginHost {
         self.spawning_chains = none
         self.spawning_dirty = false
         self.events.clear()
+        self.heard.clear()
+        self.steps.clear()
         self.plugin_subs = Shared(Map<u32, List<(usize, u32)>>())
         self.hooks = ActiveHooks()
         if let s = mut self.services { s.value.stop() }
@@ -11017,6 +11050,8 @@ impl PluginHost {
             return self.not_reloaded(id, from, Problem.ReloadBusy)
         }
         let events = self.events.copy()
+        let heard = self.heard.copy()
+        let steps = self.steps.copy()
         let subs = self.plugin_subs.copy()
         self.unsubscribe(i)
         // The old version's goal edits are set aside, so the new one's edit the goals afresh, from
@@ -11144,6 +11179,8 @@ impl PluginHost {
             self.retire(fresh.backend)
             self.plugins.insert(i, old)
             self.events = events
+            self.heard = heard
+            self.steps = steps
             self.plugin_subs = subs
             self.rebuild_hooks()
             self.bindings.goal_edits = goal_edits
@@ -11232,6 +11269,7 @@ impl PluginHost {
             for (event, mask) in reg.events {
                 self.subscribe_at(i, event, mask)
             }
+            for (event, set) in reg.levels { self.set_levels(i, event, set) }
             // Its mobs' goals are edited again between ticks: a goal the new version adds as the
             // old one did keeps its place, running or not, and its calls go to the new version.
             if had_goals or reg.goals.len() != self.bindings.goal_edits.value.len() { self.goal_version += 1 }
@@ -11446,8 +11484,11 @@ impl PluginHost {
 
     // Takes plugin `i` off every event it listens to. The hook set is left to `rebuild_hooks`.
     fn unsubscribe(mut self, i: usize) {
-        for listeners in mut self.events {
-            listeners.retain(|e| e.0 != i)
+        for e in 0..self.events.len() {
+            if not self.events[e].any(|l| l.0 == i) { continue }
+            self.events[e].retain(|l| l.0 != i)
+            _ = self.heard.remove((u32.wrap(e), i))
+            self.plan(u32.wrap(e))
         }
         var subs = self.plugin_subs.value.copy()
         for listeners in mut subs.values() {
@@ -11473,12 +11514,79 @@ impl PluginHost {
             return
         }
         let at = usize(event)
-        while self.events.len() <= at { self.events.push([]) }
+        while self.events.len() <= at {
+            self.events.push([])
+            self.steps.push(Shared(List<Step>()))
+        }
         var place = 0usize
         for (j, _) in self.events[at] {
             if j < i { place += 1 }
         }
         self.events[at].insert(place, (i, mask))
+        self.plan(event)
+    }
+
+    // Has plugin `i` hear `event` at the levels in `set` alone from now on. One it didn't hear it at comes after
+    // those that are there, or as it `loads`, in the load order among those that do.
+    fn set_levels(mut self, i: usize, event: u32, set: u32, loads: bool = false) {
+        let at = usize(event)
+        if at >= self.events.len() or not self.events[at].any(|l| l.0 == i) { return }
+        let had = self.heard.get((event, i))
+        var now = had ?? Heard {}
+        if had != none and now.set == set { return }
+        for level in 0..EVENT_LEVELS {
+            if (set & ~now.set) >> level & 1 == 0 { continue }
+            if not loads { self.levels_begun += 1 }
+            now.since[usize(level)] = if loads { 0 } else { self.levels_begun }
+        }
+        now.set = set
+        self.heard.insert((event, i), now)
+        self.plan(event)
+    }
+
+    fn plan(mut self, event: u32) {
+        self.steps[usize(event)] = Shared(self.steps_of(event, false))
+    }
+
+    // The calls a dispatch of `event` makes, in order: by level, within one by when they came, and then in load
+    // order, or against it where it's `reversed`. A plugin's levels with nobody else in between are one call.
+    fn steps_of(self, event: u32, reversed: bool) -> List<Step> {
+        var all = List<(u32, u64, usize, u32, u32)>()
+        for (plugin, mask) in self.events[usize(event)] {
+            let place = if reversed { self.plugins.len() - plugin } else { plugin }
+            if let h = self.heard.find((event, plugin)) {
+                for level in 0..EVENT_LEVELS {
+                    if h.set >> level & 1 != 0 { all.push((level, h.since[usize(level)], place, 0, 1u32 << level)) }
+                }
+                continue
+            }
+            for priority in 0..=PRIORITY_OBSERVE {
+                let bit = 1u32 << priority
+                // Only one that subscribes at several priorities is told which it is.
+                if mask & bit != 0 { all.push((PRIORITY_PLACES[usize(priority)], 0, place, if mask == bit { bit } else { bit | (1u32 << 31) }, 0)) }
+            }
+        }
+        all.sort()
+        var out = List<Step>()
+        for (_, _, place, native, level) in all {
+            let plugin = if reversed { self.plugins.len() - place } else { place }
+            if native != 0 {
+                let bit = native & 15
+                var priority = 0u64
+                while bit >> priority != 1 { priority += 1 }
+                let target = if native == bit { u64(event) } else { u64(event) | ((priority + 1) << 32) }
+                out.push(Step { plugin: plugin, bits: bit, target: target, observe: bit == 1u32 << PRIORITY_OBSERVE })
+                continue
+            }
+            let last = out.len()
+            if last > 0 and out[last - 1].plugin == plugin and out[last - 1].bits >= 256 {
+                out[last - 1].bits = out[last - 1].bits | (level << 8)
+                out[last - 1].target = out[last - 1].target | (u64(level) << 40)
+                continue
+            }
+            out.push(Step { plugin: plugin, bits: level << 8, target: u64(event) | (u64(level) << 40), observe: false })
+        }
+        return out
     }
 
     // Lets go of a backend that won't run again. A native library stays mapped.

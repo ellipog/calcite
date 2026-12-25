@@ -149,3 +149,22 @@ int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
 ```
 
 结果： [`enum:EventFlag`](types.md#eventflag). `EventFlag` 位。
+
+## event_levels
+
+指定插件在 `EventLevel` 的六个级别中的哪些级别接收它订阅的内置事件，取代 `event_subscribe` 的优先级。从本次调用结束起生效，服务器运行期间也可以更改；传入空集合时，该事件不会调用此插件。同一级别内按登记的先后顺序调用。`early`、`normal` 和 `late` 与 `Priority` 中的相同，`observe` 在这六个级别之后。每次调用都会说明对应哪些级别：目标为事件 ID 加上级别集合乘以 2^40。相邻的级别之间如果没有其他监听者，会合并为一次调用。该事件的 `@on` 处理程序每次都会被调用。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 657 | 1.27 | region, global, net, server, live | `events` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_event_levels(uint64_t ctx, uint32_t event, uint32_t levels);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `event` | `event` | 事件的 ID。插件自定义的事件返回 `bad_argument`，插件未订阅的事件返回 `not_found`。 |
+| `levels` | [`enum:EventLevel`](types.md#eventlevel) | `EventLevel` 的位，0 表示没有。其他位返回 `bad_argument`。 |
+
+成功时返回 0。
