@@ -1,0 +1,341 @@
+---
+title: Rejestry
+description: Jak podczas ładowania wtyczki dodawać do rejestrów bloki, przedmioty, typy bytów, receptury i inne wpisy oraz jak widzą je klienci.
+---
+
+# Rejestry
+
+Podczas ładowania wtyczki, jeszcze przed wczytaniem świata, możesz dodawać do rejestrów gry bloki wraz z ich stanami, przedmioty, typy bytów i inne wpisy. Nowe wpisy można dopisywać tylko na końcu rejestru. Otrzymują numery po wszystkich standardowych wpisach danego rejestru, więc żaden standardowy identyfikator liczbowy się nie zmienia. W zapisach świata wpisy mają identyfikatory z przestrzenią nazw. Dzięki temu świat zachowuje bloki i przedmioty wtyczki, nawet gdy jej aktualizacja zmieni ich numerację. Po załadowaniu wtyczek Calcite blokuje rejestry. Jeśli operator ustawił `plugin-reload-registry-policy=reconfigure`, podczas [przeładowania wtyczki bez zatrzymywania serwera](reloading.md) można jeszcze dodawać wpisy z wyjątkiem receptur.
+
+## Przykład {#example}
+
+Poniższy przykład definiuje blok z właściwością `lit`, który działa jak lampa redstone, oraz przedmiot służący do jego stawiania.
+
+```calx
+import calcite.attrs.{block, item, plugin}
+
+@plugin(id: "lamps", name: "Lamps", version: "0.1.0")
+pub struct Lamps {
+    lamp: Lamp
+    lamp_item: LampItem
+}
+
+@block("lamps:lamp", template: "minecraft:redstone_lamp")
+pub struct Lamp {
+    pub lit: bool = false
+}
+
+@item("lamps:lamp", base: "minecraft:redstone_lamp")
+pub struct LampItem {
+    pub block: String = "lamps:lamp"
+}
+```
+
+| Atrybut | Co rejestruje |
+| --- | --- |
+| `@block(id, template:)` | Blok, który zachowuje się jak blok wskazany przez `template` (domyślnie `minecraft:stone`). Każde pole odpowiada jednej właściwości. Pole typu `bool` przyjmuje wartości `false` i `true`, a pole całkowitoliczbowe wartości z zakresu `@range(min, max)`. Muszą się one mieścić w typie pola, a jeśli zakres zaczyna się od wartości mieszczącej się w `i32`, nie może przekroczyć 2 147 483 647. Pole typu `String` przyjmuje wartości z `@values("a", "b")`, zapisane małymi literami, cyframi i znakiem `_`. Domyślna wartość każdego pola musi być literałem. Razem wartości te określają domyślny stan bloku. Blok może mieć do 65 536 stanów. |
+| `@item(id, base:)` | Przedmiot, którego definicję tworzą nazwy pól i ich wartości domyślne. Obsługiwane pola to `max_stack` (`i32`), `components` (`String` zawierający złożony znacznik NBT w formacie SNBT, na przykład `#"{'minecraft:rarity': 'rare'}"#`), `block`, `base` i `crafting_remainder` (`String`), `creative`, `swings` i `breaks_blocks` (`bool`), `use_duration` (`i32`) oraz `callbacks` (lista literałów typu `List<String>`). Zamiast pola `base` możesz użyć argumentu atrybutu. Kompilacja kończy się błędem, jeśli pole ma inną nazwę lub typ albo wartość niedozwoloną przez serwer, na przykład `max_stack` spoza zakresu od 1 do 99 lub `block` albo `base` bez prawidłowego identyfikatora. |
+| `@entity(id)` | Typ bytu definiowany w ten sam sposób. Dostępne pola to `template` i `display` (`String`), `width`, `height` i `eye_height` (`f32`), `category` (`String`), `tracking_range` i `update_interval` (`i32`), `fire_immune`, `summonable`, `sync_velocity`, `no_gravity`, `no_physics`, `saved`, `solo_rider`, `attached`, `pickable` i `ignore_rider_moves` (`bool`), `pick_item` (`String`), `held` (`String` z listą 3 liczb w formacie SNBT), `data` (`String` z listą złożonych znaczników slotów w formacie SNBT) oraz `callbacks` (`List<String>`). Podczas ładowania wtyczki serwer sprawdza `codec` każdego slotu w `data` oraz zgodność wartości `default` z tym kodekiem. |
+
+Klucze, których nie da się podać w polach, takie jak `resistance` bloku czy siła sygnału redstone w wybranych stanach, ustaw w osobnej części wtyczki za pomocą `registry_register` i `block_states_register`. W tym przykładzie ta sama lampa ma odporność na wybuchy równą odporności kamienia, a gdy świeci, emituje sygnał redstone o sile 15.
+
+```calx
+import calcite.{AbiError, GlobalCtx, REGISTRY_BLOCK, REGISTRY_ITEM, STATUS_BAD_ARGUMENT}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part, to_bytes}
+import std.nbt.{parse_snbt}
+
+@plugin(id: "lamps", name: "Lamps", version: "0.1.0")
+pub struct Lamps {
+    content: Content
+}
+
+pub struct Content {}
+
+impl Part for Content {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        let lamp = try ctx.registry_register(REGISTRY_BLOCK, String("lamp"), try nbt(#"{template: "minecraft:redstone_lamp", resistance: 6.0f, item: "lamps:lamp"}"#))
+        _ = try ctx.block_states_register(lamp, try nbt(#"{properties: {lit: ["false", "true"]}, states: [{when: {lit: "true"}, weak: 15}]}"#))
+        _ = try ctx.registry_register(REGISTRY_ITEM, String("lamp"), try nbt(#"{block: "lamps:lamp", base: "minecraft:redstone_lamp"}"#))
+    }
+}
+
+fn nbt(snbt: str) -> List<u8> ! AbiError {
+    let ok(tag) = parse_snbt(String(snbt)) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    return to_bytes(tag)
+}
+```
+
+Rejestracja wymaga uprawnienia `registries`. Serwer przyznaje je na żądanie w pliku `plugin.toml`, o ile operator go nie odmówi. Przy ustawieniu `require-trusted-plugins=true` operator musi dodać wtyczkę do listy `trusted-plugins` lub jawnie przyznać jej [uprawnienie](capabilities-and-budgets.md#capabilities).
+
+```toml
+# plugins/capabilities.toml
+[plugins.lamps]
+grant = ["registries"]
+```
+
+## Wywołania {#calls}
+
+Te wywołania działają tylko w instancji globalnej podczas ładowania wtyczki. Funkcję `recipe_register` opisano w [osobnej sekcji](#recipes).
+
+| Wywołanie | Działanie | Możliwe błędy |
+| --- | --- | --- |
+| `registry_register(registry, name, definition)` | Dodaje wpis do rejestru `REGISTRY_*` i zwraca jego uchwyt. Nazwa `name` należy do przestrzeni nazw wyznaczonej przez identyfikator wtyczki, więc `lamp` i `lamps:lamp` oznaczają to samo. Argument `definition` jest złożonym znacznikiem NBT z opisanymi poniżej kluczami. | `missing_capability` bez uprawnienia `registries`. `wrong_phase` po załadowaniu wtyczki. `bad_argument` dla nieprawidłowego rejestru, nazwy, która nie jest identyfikatorem, należy do innej przestrzeni nazw lub jest zastrzeżona (przestrzenie `minecraft` i `calcite` oraz wpisy z podstawowej gry), a także definicji, która nie jest złożonym znacznikiem NBT lub której nie można odczytać. Ten sam błąd występuje dla przedmiotu bez `base`, gdy brakuje uprawnienia `modded_clients`, dla bloku, którego `shown` nie jest stanem bloku z podstawowej gry, oraz dla bloku, którego zachowanie klient bez modyfikacji przewidziałby inaczej niż serwer, jeśli wtyczka nie ma `modded_clients`. `conflict` dla zajętej nazwy. `budget_exceeded` dla definicji zbyt dużej na jedno wywołanie. |
+| `block_states_register(block, properties)` | Definiuje stany bloku wtyczki i zwraca identyfikator pierwszego stanu. Kolejne stany są numerowane w systemie o mieszanej podstawie. Właściwości są uporządkowane według nazw, a ostatnia zmienia się najszybciej. | `missing_capability` przy braku uprawnienia. `wrong_phase` po załadowaniu wtyczki, po zdefiniowaniu stanów tego bloku lub po zarejestrowaniu następnego bloku. `bad_handle`, jeśli uchwyt nie wskazuje bloku dodanego przez wtyczkę. `denied` dla bloku innej wtyczki. `bad_argument` dla nieczytelnych właściwości, wartości `shown`, która nie jest stanem bloku z podstawowej gry, lub, przy braku `modded_clients`, stanu, którego zachowanie klient bez modyfikacji przewidziałby inaczej niż serwer. Możliwy jest też błąd `budget_exceeded`. |
+
+Argument `properties` to złożony znacznik NBT. Zawiera `properties` z listą wartości każdej właściwości, `default` z wartościami stanu domyślnego i `states` z listą znaczników złożonych. Każdy z nich podaje w `when` pasujące wartości właściwości oraz w osobnych kluczach bloku ustawienia światła, kształtu i sygnałów dla tych stanów. Nazwy i wartości właściwości mogą zawierać litery ASCII, cyfry oraz znaki `_`, `-`, `.` i `+`. Polecenia odczytują je bez cudzysłowów. Blok może mieć do 65 536 stanów. Wartości rosnące co jeden od liczby mieszczącej się w `i32`, na przykład `0`, `1` i `2`, tworzą właściwość całkowitoliczbową typu `i32`. Dlatego ciąg, który zaczyna się od liczby nie większej niż 2 147 483 647 i przekracza tę granicę, powoduje błąd `bad_argument`. Stany można też podać w definicji bloku pod tymi samymi kluczami. Zrób to przed zarejestrowaniem następnego bloku. Blok bez określonych stanów ma jeden stan.
+
+Funkcja `id_resolve` wyszukuje po nazwie zarówno wpisy dodane przez wtyczki, jak i standardowe wpisy gry.
+
+## Co można zarejestrować {#what-can-be-registered}
+
+| Rejestr | Klucze definicji |
+| --- | --- |
+| `REGISTRY_BLOCK` | `template` wskazuje blok z podstawowej gry, którego zachowanie przejmuje nowy blok (domyślnie `minecraft:stone`). `shown` określa stan standardowego bloku widoczny w jego miejsce dla klientów bez modyfikacji, na przykład `minecraft:oak_slab[type=top]`. Kolejne klucze to `hardness`, `resistance`, `sound` oraz `light` i `opacity` o wartościach od 0 do 15. `collision` i `outline` to listy prostopadłościanów `[x0, y0, z0, x1, y1, z1]` o współrzędnych w szesnastych częściach bloku. `support` również za pomocą prostopadłościanów określa kształt, na którym mogą stać lub z którego mogą zwisać inne bloki (domyślnie kształt kolizji). `ignite` i `burn` określają w skali od 0 do 255, jak łatwo sąsiedni ogień podpala i spala blok (domyślnie jak we wzorcu). `weak`, `strong` i `conductor` sterują sygnałem redstone, a `analog` określa, czy komparator odczytuje sygnał z bloku (domyślnie jak we wzorcu). `loot_table` wyznacza łupy. Domyślnie obowiązuje tabela o identyfikatorze bloku `<namespace>:blocks/<path>`, jeśli istnieje w paczce danych wtyczki lub świata, a w przeciwnym razie tabela wzorca. Wartość `minecraft:empty` oznacza brak łupów. `tool` określa, czy do uzyskania łupów potrzeba odpowiedniego narzędzia. `push` określa reakcję na tłok i przyjmuje wartości `push_pull`, `push`, `popped`, `immoveable` lub `ignore_entity`. `bounce` określa w skali od 0 do 1, jaką część prędkości spadania byt odzyskuje przy odbiciu. Dostępne są też `replaceable` i `random_ticks`. `solid` określa, czy blok zatrzymuje ruch, a tym samym deszcz, i czy moby uznają go za szczyt kolumny (domyślnie zależy od obecności `collision`). `suffocates` określa, czy byt z głową wewnątrz bloku się dusi, `burns` określa, czy lawa podpala blok, a `map_color` to numer koloru na mapie (domyślnie jak we wzorcu). `skylight` określa, czy światło z nieba przechodzi przez blok bez osłabienia. `occludes`, `shape_occludes` i `occlusion` sterują zasłanianiem światła i sąsiednich bloków. Zasłonięte ściany oznacza się bitami w kolejności kierunków (domyślnie jak we wzorcu). `fluid` wskazuje płyn w bloku, a `fluid_level` jego poziom. Wartość 0 oznacza źródło, od 1 do 7 coraz niższy poziom, a 8 spadający płyn. Dostępny jest też klucz `air`. `fall_damage` określa w skali od 0 do 1, jaka część obrażeń od upadku pozostaje po lądowaniu na bloku. `landing_particles` określa, czy przy lądowaniu unosi się pył (domyślnie tak), a `friction` określa śliskość. `passes_power` decyduje, czy blok będący przewodnikiem (`conductor`) przekazuje sygnał redstone z otoczenia (domyślnie tak). `wire` wyznacza strony, z których pył redstone łączy się z blokiem. Przesuń bitowo 1 w lewo o numer kierunku od pyłu do bloku (0 w dół, 1 w górę, 2 na północ, 3 na południe, 4 na zachód, 5 na wschód). Wartość 64 oznacza pył o blok wyżej lub niżej. `pathfindable` określa, czy moby mogą wytyczać drogę przez blok. `picked` wskazuje przedmiot otrzymywany po wybraniu bloku. `absorbs` wymienia typy rzucanych przedmiotów, takich jak `minecraft:egg`, które po trafieniu w blok znikają bez dodatkowych skutków. `no_flow` wskazuje oś `x` lub `z`, wzdłuż której płyn nad blokiem nie może płynąć, albo trzy przesunięcia od -1 do 1 do bloku, z którego ma pochodzić wartość `no_flow`. `plain_rail` ogranicza działanie toru do cech wspólnych wszystkim torom, nawet jeśli wzorzec ma dodatkowe funkcje. `door` określa, czy moby, ładunki wiatru i drabiny traktują blok jak drewniane drzwi (`wooden`), żelazne drzwi (`iron`) czy klapę (`trapdoor`). Uwzględniają przy tym `open`, `half`, `facing` i `powered`, a otwarcie zlecają wtyczce przez funkcję zwrotną `open`. `collision_for` to znacznik złożony z odrębnymi kształtami kolizji dla `player`, `item` i `minecart`, jeśli różnią się od zwykłego kształtu. Przy włączonym `scaffold` kolizja działa jak na rusztowaniu, tylko dla bytów znajdujących się powyżej i nieporuszających się w dół. Skradanie pozwala zejść niżej. `counts_as` wskazuje klucz w zapisanych danych bytu bloku, pod którym znajduje się zastępczy stan bloku (`{id, properties}`). Stan ten określa śliskość, twardość, głośność, odporność na wybuchy, narzędzie do wydobycia, amortyzację upadku, możliwość zniszczenia przez bossów i wpływ na stół do zaklinania. `turned`, `left_right` i `front_back` określają [stany po przekształceniu](#blocks-that-turn) przy obrocie lub odbiciu lustrzanym struktury. `own_shape` pozwala wtyczce przypisać poszczególnym blokom własne prostopadłościany przez `live_block_boxes` (domyślnie wyłączone). Przy pustym `collision` wyznaczają one tylko obrys. `weathers` wskazuje blok, w który ten blok losowo się zmienia, tak jak miedź podczas utleniania. `age` określa stopień tego procesu od 0 do 3, a `waxed` wskazuje blok powstający po użyciu plastra miodu. `block_entity` określa typ bytu bloku. W stanach bez takiego bytu `has_block_entity` ma wartość fałsz. `container` określa, czy leje, podajniki i automaty rzemieślnicze mogą wkładać i wyjmować stosy zgodnie z odpowiedzią instancji wtyczki w trybie live na `container_read`. `item` wskazuje przedmiot otrzymywany po wybraniu bloku, którym można też połączyć dwie półpłytki w pełny blok. Domyślnie jest to pierwszy przedmiot wtyczki, którego pole `block` wskazuje ten blok. Jeśli żaden nie pasuje, blok nie ma przypisanego przedmiotu. Definicja obejmuje też stany bloku. |
+| `REGISTRY_ITEM` | `max_stack` przyjmuje wartości od 1 do 99 (domyślnie 64). `components` określa komponenty danych wspólne dla wszystkich stosów, o ile dany stos ich nie nadpisze. `block` wskazuje blok stawiany wtedy, gdy wtyczka sama nie obsłuży użycia przedmiotu. Obowiązują reguły wzorca `template` tego bloku. Półpłytki łączą się w pełny blok, schody się obracają, mur łączy się z sąsiednimi blokami, a drzwi otrzymują górną połowę. `base` wskazuje przedmiot z podstawowej gry pokazywany w jego miejsce klientom bez modyfikacji. `creative` określa, czy gracz w trybie kreatywnym może utworzyć przedmiot (domyślnie tak). `use_duration` to czas użycia w tickach, co najmniej 1 (domyślnie według komponentów). `crafting_remainder` wskazuje przedmiot pozostały po zużyciu jednej sztuki przy wytwarzaniu, warzeniu mikstur lub jako paliwa. Ustaw `swings` na fałsz, jeśli ręka gracza trzymająca przedmiot ma pozostać nieruchoma, a `breaks_blocks` na fałsz, jeśli gracz z tym przedmiotem w głównej ręce nie może niszczyć bloków. `callbacks` to lista funkcji zwrotnych wybranych spośród `use_tick`, `finish`, `release`, `stacked_on`, `stacked_on_me` i `dispense`. |
+| `REGISTRY_DATA_COMPONENT_TYPE` | Oprócz `codec`, `persistent` i `synced` możesz podać `predicate`, czyli powiązany z komponentem predykat przedmiotu do użycia w poleceniach i paczkach danych. Klucz `id` określa jego nazwę w `minecraft:data_component_predicate_type`, `field` wskazuje pole rekordu kodeka porównywane z podaną wartością, a `default` określa wartość tego pola dla stosu bez komponentu. |
+| `REGISTRY_BLOCK_ENTITY_TYPE` | `blocks` wymienia bloki, w których może występować byt tego typu. Dostępne są też `ticks` oraz `sync`, które określa, czy gracze śledzący chunk otrzymują zmiany. |
+| `REGISTRY_ENTITY_TYPE` | `template` wskazuje standardowy typ pokazywany klientom, które nie znają typu wtyczki. `width` i `height` muszą być skończone i nieujemne (dopuszczalne jest 0 × 0, jak w standardowym typie `marker`). Dostępne są też `eye_height` i `category`. `tracking_range` podaje się w chunkach, a `update_interval` w tickach. Kolejne klucze to `fire_immune`, `summonable` oraz `sync_velocity`, który określa, czy serwer wysyła zmiany prędkości (domyślnie tak). `no_gravity` wyłącza grawitację, a `no_physics` pozwala bytowi przenikać przez bloki, gdy przesuwa go wtyczka. `held` to punkt `[x, y, z]` liczony od stóp bytu, w którym podtrzymuje go pojazd lub wierzchowiec. `saved` określa, czy byt i jego pasażerowie są zapisywani razem z chunkiem (domyślnie tak). `solo_rider` określa, czy przy wyjściu z gry gracz będący jedynym pasażerem zabiera byt ze sobą, jak w przypadku konia, zamiast zostawiać go w chunku (domyślnie tak). `attached` określa, czy byt wisi na bloku jak obraz (domyślnie nie). Próba przesunięcia lub popchnięcia go przez tłok, shulkera lub inny obiekt wywołuje wówczas `hurt` z typem obrażeń `minecraft:generic_kill` zamiast go przesunąć. Wybuch, który nie niszczy bloków lub którego źródło znajduje się w wodzie, nie dosięga takiego bytu. `pickable` określa, czy strzały i inne pociski, haczyki wędek oraz włócznie mogą trafić w obszar kolizji bytu i wywołać `hurt`, gdy zadają obrażenia (domyślnie nie). `ignore_rider_moves` pozwala ignorować położenie pojazdu zgłaszane przez klienta pasażera. Przydaje się w przypadku pojazdu, którego ruch każdy klient oblicza samodzielnie, a pozycję ustala wtyczka. Gdy opcja jest wyłączona (domyślnie), serwer zapisuje w dzienniku rozbieżności większe niż jeden blok i odsyła poprawną pozycję. Gdy jest włączona, pozycja różniąca się od serwerowej jedynie zeruje licznik bezczynności gracza. `pick_item` wskazuje przedmiot, który gracz otrzymuje po wybraniu bytu środkowym przyciskiem myszy. `data` zawiera własne sloty synchronizowanych danych bytu. |
+| `REGISTRY_FLUID` | `block` wskazuje blok płynu. Jego właściwość `level` określa poziom płynu. Wartość 0 oznacza źródło, od 1 do 7 coraz niższy poziom, a 8 spadający płyn. Bez bloku płyn się nie rozlewa. `bucket` wskazuje wiadro, które gracze i dozowniki mogą napełniać i opróżniać. `tick_rate` to liczba ticków między kolejnymi krokami symulacji (domyślnie 5). `spread` określa zasięg przepływu po płaskim podłożu od 1 do 8 (domyślnie 4). Reguły podstawowej gry nie przewidują odległości od 4 do 6, więc dają one zasięg 3. Dla wody zasięg wynosi 7. `slope_distance` określa, jak daleko płyn szuka drogi w dół, od 1 do 8 (domyślnie 4). `source_conversion` określa, czy dwa źródła tworzą trzecie (domyślnie tak). `turns_lava` zawiera dwa stany bloków, na przykład `minecraft:oak_log[axis=x]`, w które przy kontakcie z płynem zamieniają się odpowiednio źródło lawy i płynąca lawa. `physics` określa zasady ruchu w płynie. Wartość `none` oznacza ruch jak w powietrzu (domyślnie), `water` pozwala pływać, unosić się i tonąć jak w wodzie, a `lava` spowalnia ruch jak w płytkiej lawie, ale nie podpala bytów i sprawia, że przedmioty toną. `fall_distance` określa w skali od 0 do 1, jaka część przebytej drogi spadania pozostaje po każdym ruchu w płynie (domyślnie 0 dla `water`, 0,5 dla `lava` i 1 dla `none`). Inny płyn może zająć jego miejsce tylko wtedy, gdy paczka danych wtyczki doda jego blok do tagu `minecraft:washed_away_by_fluids`, do którego należą też woda i lawa. Wszystkie wtyczki mogą dodać łącznie do 29 płynów. |
+| `REGISTRY_MENU` | `slots`, `screen`. |
+| `REGISTRY_PARTICLE_TYPE` | `always_show`, `codec`. |
+| `REGISTRY_SOUND_EVENT` | `range` określa stały zasięg słyszalności dźwięku. |
+| `REGISTRY_RECIPE_SERIALIZER` | `codec`. |
+| `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec` oraz `fallback`, czyli zastępczy typ argumentu z podstawowej gry (domyślnie `brigadier:string`). |
+| `REGISTRY_MOB_EFFECT` | `category` o wartości `beneficial`, `harmful` lub `neutral`, `color` w formacie `0xRRGGBB` oraz `instant`. |
+| `REGISTRY_MAP_DECORATION_TYPE` | `asset_id` wskazuje grafikę w atlasie `map_decorations` klienta (domyślnie identyfikator samego wpisu). `show_on_item_frame` określa, czy znacznik jest widoczny na mapie w ramce (domyślnie nie). `track_count` określa, czy znacznik wlicza się do limitu 256 dekoracji, po przekroczeniu którego nie można już dodawać sztandarów do mapy (domyślnie nie). Aby umieścić taki znacznik na mapie, użyj [`live_map_mark`](live-instance.md#marks-on-maps). Klient, który nie zna tego typu, nie otrzymuje takich znaczników. |
+
+Jeśli we wpisie brakuje klucza, obowiązuje jego wartość domyślna. Host zachowuje też klucze, których nie rozpoznaje. Dla bloków i typów bytów możesz dodatkowo podać `callbacks`, czyli opisaną poniżej listę metod obsługiwanych przez wtyczkę. W pozostałych rejestrach, na przykład biomów, zaklęć i typów obrażeń, definicja ma taką samą zawartość jak wpis w paczce danych. Host zachowuje ją bez zmian i nie sprawdza jej poprawności.
+
+### Obracanie i odbijanie bloków {#blocks-that-turn}
+
+Gdy polecenie `/place`, blok struktur, blok układanki lub generator świata umieszcza obróconą albo odbitą lustrzanie strukturę, odpowiednio zmieniają się stany standardowych bloków. Tak samo działa `blocks_transform`. Blok wtyczki pozostaje bez zmian, chyba że w jego definicji określisz, w jaki stan ma przejść każdy z jego stanów.
+
+| Klucz | Przekształcenie |
+| --- | --- |
+| `turned` | Obrót o ćwierć obrotu zgodnie z ruchem wskazówek zegara. Dwa takie obroty dają pół obrotu, a trzy odpowiadają ćwierci obrotu w przeciwną stronę. |
+| `left_right` | Odbicie lustrzane w osi lewo–prawo. Północ i południe zamieniają się miejscami. |
+| `front_back` | Odbicie lustrzane w osi przód–tył. Wschód i zachód zamieniają się miejscami. |
+
+Każdy z tych kluczy zawiera tablicę liczb całkowitych, po jednej dla każdego stanu bloku, w kolejności nadanej przez `block_states_register`. Numer 0 oznacza pierwszy stan. W poniższym przykładzie kolejne kierunki bloku to `north`, `east`, `south` i `west`.
+
+```
+{properties: {facing: ["north", "east", "south", "west"]}, turned: [I; 1, 2, 3, 0], left_right: [I; 2, 1, 0, 3], front_back: [I; 0, 3, 2, 1]}
+```
+
+Lista o niewłaściwej długości lub zawierająca numer, który nie odpowiada żadnemu stanowi bloku, powoduje błąd `bad_argument`. Jeśli definicja zawiera `properties`, błąd zwraca `registry_register`, a w przeciwnym razie `block_states_register`. Blok bez zdefiniowanych stanów się nie obraca.
+
+## Funkcje zwrotne {#callbacks}
+
+Dla każdej funkcji zwrotnej wymienionej w `callbacks` host wysyła do wtyczki, która zarejestrowała blok lub typ bytu, wywołanie rodzaju `callback`. Celem jest uchwyt wpisu danego typu w rejestrze. Dane wejściowe zaczynają się od bitu funkcji zwrotnej zapisanego jako `u32` w porządku little-endian. Po nim następują dane w formacie właściwym dla tej funkcji.
+
+| Funkcja zwrotna | Kiedy jest wywoływana | Odpowiedź |
+| --- | --- | --- |
+| Blok `neighbor` | Po obsłudze przez wzorzec, gdy zmienia się sąsiedni blok. | Opóźnienie lub brak odpowiedzi. |
+| Blok `tick` | Po obsłudze przez wzorzec, gdy nadchodzi zaplanowany tick bloku. | Opóźnienie lub brak odpowiedzi. |
+| Blok `random_tick` | Po obsłudze przez wzorzec, podczas losowego ticka bloku. Losowe ticki są domyślnie włączone dla każdego stanu, chyba że jego definicja stanowi inaczej. | Opóźnienie lub brak odpowiedzi. |
+| Blok `place` | Po obsłudze przez wzorzec, gdy blok zostaje postawiony. | Opóźnienie lub brak odpowiedzi. |
+| Blok `use` | Przed obsługą przez wzorzec, gdy gracz używa bloku. | Zwróć 1, jeśli wtyczka obsłużyła użycie i należy pominąć działanie wzorca. W przeciwnym razie nie zwracaj nic. Nawet przy pustej odpowiedzi obsługa kliknięcia kończy się tutaj, jeśli wywołanie zmieniło zawartość ręki gracza. |
+| Blok `break` | Po obsłudze przez wzorzec, gdy poza trybem kreatywnym gracz niszczy blok czymś, co pozwala go wydobyć. W podstawowej grze odpowiada temu `playerDestroy`. | Brak. |
+| Blok `remove` | Gdy inny blok zajmuje jego miejsce. | Brak. |
+| Blok `shape` | Po obsłudze przez wzorzec, gdy sąsiedni blok zmienia kształt. | Brak. |
+| Blok `inside` | Raz na tick, gdy obszar kolizji bytu nachodzi na przestrzeń bloku. | Brak. |
+| Blok `land` | Przy każdym ruchu bytu stojącego na tym bloku. | Brak. |
+| Blok `step_on` | W każdym ticku, w którym byt ma kontakt z podłożem na tym bloku. | Brak. |
+| Blok `fall_on` | Gdy po upadku byt ląduje na bloku, zanim otrzyma obrażenia od upadku, a w przypadku wagonika, zanim otrzymają je pasażerowie. | Zwróć 1, aby zapobiec obrażeniom, lub nie zwracaj nic, aby o obrażeniach decydowało `fall_damage` bloku lub stan wskazany przez `counts_as`. Odpowiedź nie ma wpływu na spadający blok ani na wybuchający wagonik z TNT. |
+| Blok `projectile` | Gdy pocisk trafia w blok. | Brak. |
+| Blok `minecart` | Gdy po bloku będącym torem przejeżdża wagonik. | Brak. |
+| Blok `neighbor_changed_entity` | Gdy zmienia się to, co komparator odczytuje z sąsiedniego bloku, na przykład stosy w kontenerze. | Brak. |
+| Blok `before_break` | Zanim gracz zniszczy blok, również w trybie kreatywnym. Blok i jego byt blokowy wciąż są na miejscu. | Zwróć 1, aby zachować blok, lub nie zwracaj nic. |
+| Blok `pick` | Gdy gracz wybiera blok. Funkcja zastępuje wybór przedmiotu z pola `picked`. | Stos do pobrania, poprzedzony długością zapisaną jako `u32` w porządku little-endian. Nie zwracaj nic, jeśli gracz nie ma otrzymać przedmiotu. |
+| Blok `drops` | Zamiast tabeli łupów, zanim z bloku wypadną przedmioty. Jeśli blok niszczy gracz, blok i jego byt blokowy wciąż są na miejscu. | Stosy, które mają wypaść z bloku. Każdy poprzedź jego długością zapisaną jako `u32` w porządku little-endian. |
+| Przedmiot `use_tick` | W każdym ticku, w którym gracz nadal używa przedmiotu. | Brak. |
+| Przedmiot `finish` | Gdy upłynie pełny czas użycia przedmiotu. | Zwróć 1, jeśli wtyczka obsłużyła działanie przedmiotu. Jeśli nie zwrócisz nic i po wywołaniu gracz nadal trzyma ten sam przedmiot, serwer zużyje go zgodnie z `minecraft:consumable`. |
+| Przedmiot `release` | Gdy gracz wcześniej przestanie używać przedmiotu. | Zwróć 1, jeśli przerwanie użycia odniosło skutek, lub nie zwracaj nic. |
+| Przedmiot `stacked_on` | Gdy gracz klika slot, trzymając przedmiot na kursorze. W trybie kreatywnym kliknięcia we własnym ekwipunku obsługuje klient. | Nowy stos w slocie, a następnie nowy stos na kursorze. Każdy poprzedź jego długością zapisaną jako `u32` w porządku little-endian. Nie zwracaj nic, aby zachować zwykły efekt kliknięcia. |
+| Przedmiot `stacked_on_me` | Gdy gracz klika slot z tym przedmiotem, a stos na kursorze nie obsłużył kliknięcia. | Tak jak w `stacked_on`. |
+| Byt `tick` | Po własnym ticku bytu, na koniec jego kolejki. | Brak. |
+| Byt `physics` | Po `tick`, z informacjami o położeniu i ruchu bytu. | Wektor przesunięcia `Vec3`. Każda składowa musi być skończona i mieć wartość bezwzględną najwyżej 10 bloków. Serwer zatrzymuje byt na przeszkodach. Pusta odpowiedź pozostawia go w miejscu. |
+| Byt `interact` | Przed domyślną obsługą interakcji gracza z bytem. | Zwróć 1, jeśli wtyczka obsłużyła interakcję i należy pominąć domyślne działanie. W przeciwnym razie nie zwracaj nic. |
+| Byt `collide` | Gdy inny byt na niego nachodzi. Żaden z nich nie zostaje odepchnięty. | Brak. |
+| Byt `hurt` | Gdy byt zostaje trafiony, po wywołaniu ewentualnego dostawcy mechaniki walki. Funkcja otrzymuje typ obrażeń, napastnika i wielkość obrażeń. | Zwróć 1, aby przyjąć trafienie. Wartość 0 lub pusta odpowiedź oznacza zignorowanie trafienia, więc byt typu bez tej funkcji nie może otrzymać obrażeń. |
+
+Opóźnienie to liczba od 1 do 72 000 ticków zapisana jako `u32` w porządku little-endian. Po tym czasie blok otrzyma kolejny tick, o ile nadal będzie w tym samym stanie. Odpowiedź niezgodna z wymaganym formatem powoduje błąd wywołania. Nieudane wywołanie niczego nie zmienia.
+
+Wywołania wykonują się w wątku ticka, w regionie bloku lub bytu, i obciążają budżet na tick. Mogą odczytywać bloki w swoim regionie za pomocą `block_get`, `blocks_read` i `world_top_y`, zmieniać je za pomocą `block_set` i `blocks_write` oraz korzystać z [funkcji obsługujących byty](entities.md#calls) w tym regionie. Zmiany trafiają do kolejki za oczekującymi już wywołaniami. Funkcje `use`, `before_break`, `break` i `interact` działają w trakcie akcji gracza, podobnie jak `fall_on` przy upadku gracza i `drops` przy wydobywaniu przez niego bloku. Jeśli podczas swojego ticka byt wyzwoli `inside`, `land`, `step_on`, `fall_on` lub `minecart`, serwer wywoła te funkcje po zakończeniu ticków wszystkich bytów w danym świecie, w kolejności ich ticków. Pozostałe funkcje zwrotne bloku trafiają do kolejki danego świata. Serwer wywołuje je w kolejności zgłoszeń na koniec etapu, który je wyzwolił, na przykład zaplanowanego ticka lub obsługi pakietu gracza. Wywołania wywołane przez te funkcje trafiają na koniec kolejki. Po 512 wywołaniach serwer przerywa łańcuch i zapisuje w dzienniku, co pominął.
+
+Jeśli wtyczka ma uprawnienie `live`, te wywołania trafiają do jej [instancji w trybie live](live-instance.md#what-a-change-sets-off). Mogą korzystać z funkcji `live_*` i nie obciążają budżetu na tick.
+
+W SDK atrybuty `@block` i `@entity` przyjmują dla każdej funkcji zwrotnej argument z przedrostkiem `on_`, który wskazuje nazwę wywoływanej funkcji. Atrybuty dodają tę funkcję zwrotną do listy `callbacks`.
+
+```calx
+import calcite.{BlockPlaceCall, BlockTickCall, BlockUseCall, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{block}
+
+@block("lamps:lamp", template: "minecraft:redstone_lamp", on_use: "lamp_use", on_place: "lamp_place", on_tick: "lamp_tick")
+pub struct Lamp {
+    pub lit: bool = false
+}
+
+// A use on the lamp's top face is the plugin's; any other is the redstone lamp's.
+fn lamp_use(ctx: RegionCtx, call: BlockUseCall) -> bool ! AbiError {
+    if call.face != 1 {
+        return false
+    }
+    try ctx.log(LOG_LEVEL_INFO, "lamp used at {call.x} {call.y} {call.z}")
+    return true
+}
+
+// A placed lamp ticks a second later, and each tick schedules the next.
+fn lamp_place(_ctx: RegionCtx, _call: BlockPlaceCall) -> u32 ! AbiError {
+    return 20
+}
+
+fn lamp_tick(ctx: RegionCtx, call: BlockTickCall) -> u32 ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "lamp ticked at {call.x} {call.y} {call.z}")
+    return 20
+}
+```
+
+Funkcje bloku `on_neighbor`, `on_tick`, `on_random_tick` i `on_place` zwracają opóźnienie, gdzie 0 oznacza brak opóźnienia do zaplanowania. Funkcja bloku `on_use` i funkcja bytu `on_interact` informują, czy obsłużyły interakcję. Funkcja bloku `on_break` oraz funkcje bytu `on_tick` i `on_collide` niczego nie zwracają. Funkcja bytu `on_physics` zwraca wartość typu `Vec3?`, a `on_hurt` określa, czy byt przyjmuje trafienie.
+
+W tym przykładzie błędny ognik unosi się o 0,02 bloku na tick i jest odporny na wszystkie obrażenia poza magicznymi.
+
+```calx
+import calcite.{EntityHurtCall, EntityPhysicsCall, RegionCtx, RegistryEntry, Vec3}
+import calcite.attrs.{entity, plugin}
+
+@plugin(id: "wisps", name: "Wisps", version: "0.1.0")
+pub struct Wisps {
+    wisp: Wisp
+}
+
+@entity("wisps:wisp", on_physics: "wisp_move", on_hurt: "wisp_hurt")
+pub struct Wisp {
+    pub template: String = "minecraft:interaction"
+    pub width: f32 = 0.0f32
+    pub height: f32 = 0.0f32
+    pub eye_height: f32 = 0.0f32
+    pub summonable: bool = true
+    pub data: String = #"[{name: 'width', index: 8, serializer: 3, codec: 'float', default: 1.0f}, {name: 'height', index: 9, serializer: 3, codec: 'float', default: 1.0f}]"#
+}
+
+fn wisp_move(_ctx: RegionCtx, call: EntityPhysicsCall) -> Vec3? ! AbiError {
+    return some(Vec3 { x: call.vx, y: 0.02, z: call.vz })
+}
+
+fn wisp_hurt(ctx: RegionCtx, call: EntityHurtCall) -> bool ! AbiError {
+    return (try ctx.id_name(RegistryEntry { raw: call.damage_type })) == "minecraft:magic"
+}
+```
+
+Blok wtyczki wskazuje typ swojego bytu blokowego w polu `block_entity`. Gdy definicja tego typu zawiera `ticks: 1b`, wtyczka, która go zarejestrowała, otrzymuje wywołanie zwrotne w każdym ticku, w którym dany byt blokowy może wykonać swój tick. Obowiązuje kolejność przetwarzania bytów blokowych. Celem jest uchwyt wpisu typu bytu blokowego. Dane wejściowe to `BLOCK_CALLBACK_TICK`, a następnie `BlockTickCall`. Odpowiedź musi być pusta. Do obsługi zapisanych danych służą `block_entity_nbt_read` i `block_entity_nbt_merge`. Przy domyślnym ustawieniu `sync: 1b` serwer wysyła zmiany i początkowe dane chunka do klientów, dla których zdefiniowano mapowanie tego typu lub jego odpowiednik z podstawowej gry.
+
+## Klienci {#clients}
+
+Rejestry biomów, typów wymiarów, zaklęć i typów obrażeń podlegają synchronizacji. Podczas konfiguracji serwer wysyła je każdemu klientowi wraz z wpisami dodanymi przez wtyczki.
+
+Pozostałych rejestrów serwer nie wysyła podczas konfiguracji. Bloki, przedmioty z polem `base` i byty z polem `template` mają odpowiedniki w podstawowej grze. W drzewie poleceń własny typ argumentu wtyczki zastępuje typ wskazany w `fallback`. Klient z modami może korzystać z własnych identyfikatorów dzięki [mapowaniu](raw-packets.md#registry-remapping) dla danego połączenia.
+
+### Bloki w klientach bez modyfikacji {#blocks-on-vanilla-clients}
+
+Każdy stan bloku wtyczki trafia do klienta jako stan bloku z podstawowej gry. Jest to stan wskazany przez `shown` albo domyślnie stan wzorca o tych samych wartościach wspólnych właściwości. Jeśli w `shown` pominiesz właściwość dostępną w wyświetlanym bloku, przyjmie ona wartość ze stanu bloku wtyczki. Jeśli wszystkie bloki powiązane z własnym typem bytu blokowego wtyczki są wyświetlane jako bloki o tym samym standardowym typie bytu blokowego, serwer wysyła byt jako byt tego typu. W przeciwnym razie go nie wysyła.
+
+Właściwość o tej samej nazwie co we wzorcu nadaje każdemu stanowi zachowanie odpowiadającego mu stanu wzorca. Na przykład blok oparty na `minecraft:redstone_lamp` z właściwością `lit` po włączeniu emituje światło o poziomie 15. Blok oparty na `minecraft:oak_door` z właściwościami drzwi ma w każdym stanie kształt odpowiadający położeniu drzwi. Jeśli wzorzec nie obsługuje danej wartości właściwości, obowiązuje jego wartość domyślna. Klucze podane w definicji mają pierwszeństwo przed kluczami wzorca.
+
+Klient bez modyfikacji sam przewiduje część cech i zachowań bloku. Należą do nich kształt kolizji i obrys, emitowane światło i nieprzezroczystość, zawarty w bloku płyn, możliwość zastąpienia bloku, jego twardość oraz efekt użycia. Jeśli stan bloku różni się pod którymkolwiek z tych względów od stanu pokazywanego klientowi, serwer odrzuca blok, chyba że wtyczka ma uprawnienie `modded_clients`. W przeciwnym razie klient bez modyfikacji inaczej niż serwer obsługiwałby kolizje, oświetlenie, wydobywanie lub używanie bloku. Bloku z funkcją zwrotną `use` nie można pokazać jako bloku, którego użycie przewiduje klient, na przykład skrzyni lub drzwi. Blok zachowujący sposób użycia wzorca musi mieć wszystkie jego właściwości i te same wartości w tej samej kolejności. Serwer odrzuca też bloki wyświetlane jako takie, których kształt klient przesuwa w zależności od ich położenia lub tego, co się na nich znajduje. Dotyczy to na przykład kwiatów, bambusa, rusztowania i sypkiego śniegu. Serwer nie przesuwa bowiem kształtu bloku wtyczki. Dźwięki, sygnały redstone, odporność na wybuchy i losowe ticki mogą się różnić, ponieważ klient ich nie przewiduje. Serwer zawsze odrzuca wartość `shown`, która nie jest stanem bloku z podstawowej gry, niezależnie od uprawnienia `modded_clients`.
+
+W tagach i statystykach bloków wysyłanych do klienta bez modyfikacji serwer pomija bloki wtyczek. Jeśli połączenie ma własne mapowanie bloków, klient otrzymuje identyfikatory zgodne z tym mapowaniem. Gdy wtyczka mapuje bloki dla całego serwera, dotyczy to wszystkich połączeń. Świat zapisuje bloki wtyczek według identyfikatorów. Serwer bez danej wtyczki odczytuje jej bloki jako powietrze.
+
+W definicji bloku lub bytu ustaw `display` na identyfikator modelu przedmiotu, na przykład `lamps:lamp`. W atrybucie `@block` podaj `display: "lamps:lamp"`. W przypadku `@entity` użyj pól `display` i `template`. Dodaj plik `assets/lamps/items/lamp.json` do paczki zasobów tej wtyczki. Dodatkowy model przedmiotu widzą tylko gracze korzystający z klienta bez modyfikacji, którym udało się wczytać udostępnioną paczkę. Model pojawia się na środku bloku lub podąża za bytem. Wzorzec nadal określa kolizje i obszary trafień. Model nie jest zapisywany i nie można z nim wchodzić w interakcje.
+
+### Przedmioty w klientach bez modyfikacji {#items-on-vanilla-clients}
+
+Pole `base` wskazuje przedmiot bazowy z podstawowej gry, inny niż powietrze. Każdy klient otrzymuje stos przedmiotu wtyczki jako stos przedmiotu bazowego. Własne komponenty przedmiotu nakładają się na komponenty bazy, a w `custom_data` klucz `"calcite:item"` zawiera identyfikator przedmiotu wtyczki. Stos zachowuje więc nazwę, rozmiar stosu i pozostałe komponenty tego przedmiotu, a wygląda jak przedmiot bazowy. Jeśli przedmiot nie ma własnego `item_name`, jego nazwę określa klucz tłumaczenia `item.<namespace>.<path>`. Tłumaczenie może pochodzić z paczki zasobów. Jeśli go brakuje, nazwą jest ścieżka z każdym wyrazem pisanym wielką literą, więc `lamps:lamp` otrzyma nazwę `Lamp`. W recepturach, książce receptur i komponentach wymieniających przedmioty, takich jak `repairable`, w miejsce przedmiotu wtyczki pojawia się jego baza. Tagi przedmiotów pomijają przedmiot wtyczki, a serwer nie wysyła jego statystyk.
+
+Serwer odrzuca przedmiot bez `base`, chyba że wtyczka ma uprawnienie `modded_clients`. Taki przedmiot może wyświetlić tylko klient z modem, który go dodaje.
+
+Jeśli w `components` przedmiotu znajduje się `enchantable`, można na niego nałożyć te same zaklęcia co na jego `base`. Dotyczy to stołu do zaklinania, kowadła, polecenia `/enchant` i zaklęć z łupów. Przedmiot z `base: "minecraft:mace"` i `enchantable: {value: 15}` przyjmie `minecraft:density`, ale nie `minecraft:sharpness`. Jeśli paczka danych zmieni zestaw zaklęć dostępnych dla bazy, zmiana obejmie też przedmiot. Przedmiot bez `enchantable`, na przykład przycisk menu wyglądający jak miecz, nie dziedziczy po bazie żadnych zaklęć. Jeśli pole `supported_items` zaklęcia wskazuje dany przedmiot lub tag, do którego należy, można nałożyć na niego to zaklęcie niezależnie od bazy. Tylko `minecraft:mace` pozwala wykonać miażdżący atak buławą, więc wzmacniająca go Gęstość nie działa na przedmiot, który jedynie wygląda jak buława. Szerokie ostrze działa tylko na przedmiotach z tagiem `minecraft:swords`, bo tylko nimi można wykonać atak obszarowy.
+
+Przedmiot z ustawionym `max_damage` i wartością `max_stack` równą 1 zaczyna z wartością `damage` równą 0, tak jak w podstawowej grze, chyba że w `components` podano inną wartość. Taki przedmiot może się zużyć i zniszczyć. Dwa egzemplarze można połączyć na kowadle, w kamieniu szlifierskim lub w siatce wytwarzania. Działają też zaklęcia Niezniszczalność i Naprawa. O tym, co zużywa przedmiot, decydują jego własne `components`, niezależnie od bazy. Na przykład przy `weapon` zużywa go każde trafienie. Jeśli przedmiot ma się nigdy nie zużywać, ustaw `unbreakable: {}`.
+
+Dozownik wyrzuca przedmiot wtyczki niezależnie od tego, jak obsługuje jego `base`, chyba że w `components` przedmiotu określono `dispense_behavior`.
+
+W trybie kreatywnym klient może zapisywać `custom_data`, tak jak w podstawowej grze. Gracz może więc utworzyć stos dowolnego przedmiotu wtyczki, dodając odpowiedni znacznik do stosu przedmiotu bazowego. Serwer przekształca stos w przedmiot wtyczki bez jej własnych komponentów, których nigdy nie wysyła klientowi. Jeśli ustawisz `creative` na fałsz (domyślnie prawda), przedmiotu nie da się utworzyć w ten sposób. Serwer ignoruje próbę umieszczenia go w slocie w trybie kreatywnym. W tym trybie nie można też przenieść ani usunąć stosu takich przedmiotów ani stosu, który zawiera taki przedmiot. Serwer ponownie wysyła klientowi zawartość slotu.
+
+Klucz `"calcite:item"` w `custom_data` jest zastrzeżony dla serwera. Funkcja `registry_register` odrzuca definicję przedmiotu, którego komponenty ustawiają ten klucz, a `item_make` odrzuca same komponenty, które go ustawiają.
+
+## Receptury {#recipes}
+
+Wywołanie `recipe_register(name, definition)` dodaje recepturę podczas ładowania wtyczki. Argument `definition` to tekst JSON w formacie receptury z paczki danych, z pełnym identyfikatorem w polu `type`. Wywołanie wymaga uprawnienia `registries`.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "forge", name: "Forge", version: "0.1.0")
+pub struct Forge {
+    recipes: Recipes
+}
+
+pub struct Recipes {}
+
+impl Part for Recipes {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        // Eight sticks around a coal block make 16 torches. Only players can craft it.
+        try ctx.recipe_register(String("torches"), String(#"
+            {
+              "type": "minecraft:crafting_shaped",
+              "pattern": ["///", "/C/", "///"],
+              "key": { "/": "minecraft:stick", "C": "minecraft:coal_block" },
+              "result": { "id": "minecraft:torch", "count": 16 },
+              "player_only": true
+            }
+        "#))
+        try ctx.recipe_register(String("glass_pane"), String(#"
+            {
+              "type": "minecraft:stonecutting",
+              "ingredient": "minecraft:glass",
+              "result": { "id": "minecraft:glass_pane", "count": 2 }
+            }
+        "#))
+    }
+}
+```
+
+| Typ | Uwagi |
+| --- | --- |
+| `crafting_shaped`, `crafting_shapeless` | Składnik może mieć postać `{"item": ..., "components": {...}}`. Każdy wymieniony komponent musi się w pełni zgadzać. Takie receptury nie pojawiają się w książce receptur. |
+| `crafting_transmute` | Kopiuje komponenty przedmiotu `input` do jednej sztuki przedmiotu `result`. Wartość `material_count` wynosi od 1 do 8. |
+| `smelting`, `blasting`, `smoking`, `campfire_cooking` | Jeden składnik `ingredient` i czas `cookingtime` od 1 do 32 767 ticków. |
+| `brewing` | `input`, `reagent` i jeden `output` na każdą butelkę. Przykład znajdziesz w opisie zdarzenia [`"brew"`](events.md#world). |
+| `stonecutting` | Jeden składnik `ingredient`. |
+| `smithing_transform` | `base` oraz opcjonalne `template` i `addition`. |
+| `smithing_trim` | Pole `pattern` zamiast `result`. Jeśli serwer nie ma wskazanego wzoru, pomija recepturę. |
+
+Każdy typ zaczyna się od `minecraft:`. W recepturach wytwarzania ustawienie `"player_only": true` ogranicza użycie receptury do graczy. Wytwarzacze ją pomijają. Jeśli dostępność receptury ma zależeć od tego, kto wytwarza przedmiot, sprawdź to podczas obsługi [`"craft_item"`](events.md#blocks-items-and-inventories). Poza siatką wytwarzania składnikami są przedmioty z podstawowej gry. Wynikiem może być własny przedmiot wtyczki, jeśli został już zarejestrowany i ma pole `base`.
+
+Receptura z paczki danych o tej samej nazwie ma pierwszeństwo. Dodanie lub zmiana receptury wymaga ponownego uruchomienia serwera. Serwer odrzuci próbę przeładowania takiej wtyczki w trakcie pracy.
+
+Wywołanie zwraca błąd `bad_argument`, jeśli nie da się odczytać definicji, jej rozmiar przekracza 8192 bajty albo nazwa ma więcej niż 256 bajtów lub należy do innej przestrzeni nazw. Zajęta nazwa powoduje błąd `conflict`. Przekroczenie limitu 256 receptur na wtyczkę lub 1024 na wszystkie wtyczki powoduje błąd `budget_exceeded`. Po załadowaniu wtyczki wywołanie zwraca `wrong_phase`.
+
+## W paczce danych {#in-a-data-pack}
+
+Pliki w katalogu `data/` wtyczki oraz w każdej innej paczce danych mogą odwoływać się do bloków, przedmiotów, komponentów, płynów i typów bytów wtyczki za pomocą ich identyfikatorów. Możesz ich używać w recepturach, tagach, tabelach łupów, postępach, zaklęciach i przekształceniach bloków.
+
+Paczka danych wtyczki ładuje się po paczkach świata, więc jej pliki mają pierwszeństwo. Aby paczki świata mogły zmieniać lub usuwać zawartość dostarczaną przez wtyczkę, tak jak w przypadku moda na platformie Fabric, umieść plik `pack.mcmeta` obok folderu `data/` w katalogu `plugins/<id>/` lub w głównym katalogu pakietu `.calcite`. W pliku obok klucza `pack` dodaj `"calcite": {"below_world": true}`. Paczka wtyczki załaduje się wtedy zaraz po paczce podstawowej gry.
+
+Pole `type` receptury może wskazywać `recipe_serializer` zarejestrowany przez wtyczkę. Serwer sprawdza tylko, czy plik zawiera obiekt znanego typu. Receptura nie pojawia się w żadnej książce receptur, ale mogą się do niej odwoływać postępy i tagi receptur. Wtyczka sama odczytuje plik za pomocą `live_resource` ze swojej [instancji w trybie live](live-instance.md#data-packs).
+
+Serwer nigdy nie stosuje takiej receptury w piecu ani w przecinarce. Jeśli definicja serializatora zawiera `crafting: 1b`, serwer stosuje ją na stole rzemieślniczym, w siatce wytwarzania gracza i w wytwarzaczu, podobnie jak `CustomRecipe` w Javie. Wtedy instancja wtyczki w trybie live określa wynik wytwarzania dla danej siatki w wywołaniu `craft`.
+
+- Dane wejściowe zaczynają się od szerokości i wysokości siatki zapisanych jako liczby `u32` w porządku little-endian. Wymiary pomijają puste wiersze i kolumny wokół zajętego obszaru. Dalej następuje identyfikator receptury, a po nim stosy z kolejnych slotów, wiersz po wierszu, każdy z liczbą przedmiotów równą 1. Identyfikator i każdy stos są poprzedzone swoją długością zapisaną jako `u32` w porządku little-endian.
+- Zwróć stos powstający z zawartości siatki. Jeśli receptura nie pasuje, nie zwracaj nic. Serwer sprawdzi wtedy kolejne receptury.
+- W każdym slocie pozostaje przedmiot wskazany przez `crafting_remainder` danego składnika.
+
+Serwer zapamiętuje każdą odpowiedź. Pyta ponownie tylko dla innej zawartości siatki, po `/reload` lub po ponownym uruchomieniu instancji w trybie live. Dlatego odpowiedź może zależeć wyłącznie od danych wejściowych. Wywołania nie zawierają informacji o graczu. Jeśli wtyczka zgłosi błąd, nic nie powstanie. Funkcja `live_craft` pomija te receptury w przypadku siatek, o które serwer jeszcze nie pytał.
+
+Więcej o blokach i bytach, które przechowują stan w pamięci i działają w każdym ticku, przeczytasz w rozdziale [Instancje w trybie live](live-instance.md).
+
+Zobacz też [opis funkcji API do obsługi rejestrów](api/registry.md).

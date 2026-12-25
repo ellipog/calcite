@@ -138,14 +138,14 @@ Den er av som standard, og gjør ingenting mens serveren tar opp det den mottar.
 
 ## Språk {#language}
 
-Calcites egne kommandoer, varsler i spillet (meldinger om omstart og krasj over hotbaren, beskjeden spillere får når de må koble til på nytt eller ved en oppgradering, fremdrift for forhåndsgenerering) og Calcites egen konsollvisning og serverlogger finnes på engelsk (`en`), forenklet kinesisk (`zh`), japansk (`ja`), spansk (`es`), brasiliansk portugisisk (`pt`), norsk bokmål (`nb`), svensk (`sv`) og tysk (`de`).
+Calcites egne kommandoer, varsler i spillet (meldinger om omstart og krasj over hotbaren, beskjeden spillere får når de må koble til på nytt eller ved en oppgradering, fremdrift for forhåndsgenerering) og Calcites egen konsollvisning og serverlogger finnes på engelsk (`en`), forenklet kinesisk (`zh`), japansk (`ja`), spansk (`es`), brasiliansk portugisisk (`pt`), norsk bokmål (`nb`), svensk (`sv`), tysk (`de`) og polsk (`pl`).
 
 Som standard står `language=auto` i `calcite.properties`:
 
 - Hver spiller i spillet ser Calcite-meldingene på språket til Minecraft-klienten sin, og på engelsk hvis Calcite ikke har det språket ennå. En klient på nynorsk (`nn_no`) får norsk bokmål.
 - Interaktive terminaler finner språket til systemet (`LC_ALL`, `LC_MESSAGES`, `LANG`). Pipes, hostingpaneler og `logs/latest.log` forblir kompatible med vanilla.
-- Du kan velge språk for serveren ved å sette `language` til `zh`, `ja`, `es`, `pt`, `nb`, `sv`, `de` eller `en`. Du kan også bruke språkkoder som `zh-CN`, `pt-BR`, `nb-NO` og `sv-SE`.
-- Operatører og konsollen kan bytte språk mens serveren kjører, med `/language [auto|en|zh|ja|es|pt|nb|sv|de]`.
+- Du kan velge språk for serveren ved å sette `language` til `zh`, `ja`, `es`, `pt`, `nb`, `sv`, `de`, `pl` eller `en`. Du kan også bruke språkkoder som `zh-CN`, `pt-BR`, `nb-NO` og `sv-SE`.
+- Operatører og konsollen kan bytte språk mens serveren kjører, med `/language [auto|en|zh|ja|es|pt|nb|sv|de|pl]`.
 - Egne meldinger om omstart eller krasj som du har skrevet i `calcite.properties`, vises ordrett og blir ikke oversatt.
 
 ## Heartbeat {#heartbeat}

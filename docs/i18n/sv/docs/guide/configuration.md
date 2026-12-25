@@ -138,14 +138,14 @@ Den är av som standard och gör ingenting medan servern spelar in det den tar e
 
 ## Språk {#language}
 
-Calcites egna kommandon, meddelanden i spelet (meddelanden i snabbfältet om omstart och krasch, orsaker till återanslutning och uppgradering, besked om förgenerering), och Calcites konsolgränssnitt och serverloggar finns på engelska (`en`), förenklad kinesiska (`zh`), japanska (`ja`), spanska (`es`), brasiliansk portugisiska (`pt`), norskt bokmål (`nb`), svenska (`sv`) och tyska (`de`).
+Calcites egna kommandon, meddelanden i spelet (meddelanden i snabbfältet om omstart och krasch, orsaker till återanslutning och uppgradering, besked om förgenerering), och Calcites konsolgränssnitt och serverloggar finns på engelska (`en`), förenklad kinesiska (`zh`), japanska (`ja`), spanska (`es`), brasiliansk portugisiska (`pt`), norskt bokmål (`nb`), svenska (`sv`), tyska (`de`) och polska (`pl`).
 
 Som standard är `language=auto` i `calcite.properties`:
 
 - Varje spelare i spelet ser Calcites meddelanden på sin Minecraft-klients språk, och på engelska om Calcite inte har det språket ännu.
 - Interaktiva terminaler känner av systemets språk (`LC_ALL`, `LC_MESSAGES`, `LANG`); pipes, hostingpaneler och `logs/latest.log` förblir kompatibla med vanilla.
-- `language=zh`, `ja`, `es`, `pt`, `nb`, `sv`, `de` eller `en` (eller taggar som `zh-CN`, `pt-BR`, `nb-NO` och `sv-SE`) anger serverns språk uttryckligen.
-- Operatörer och konsolen kan byta språk direkt med `/language [auto|en|zh|ja|es|pt|nb|sv|de]`.
+- `language=zh`, `ja`, `es`, `pt`, `nb`, `sv`, `de`, `pl` eller `en` (eller taggar som `zh-CN`, `pt-BR`, `nb-NO` och `sv-SE`) anger serverns språk uttryckligen.
+- Operatörer och konsolen kan byta språk direkt med `/language [auto|en|zh|ja|es|pt|nb|sv|de|pl]`.
 - Ett eget meddelande för omstart eller krasch som ändrats i `calcite.properties` behålls ordagrant i stället för att översättas.
 
 ## Heartbeat {#heartbeat}

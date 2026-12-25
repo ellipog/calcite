@@ -138,14 +138,14 @@ Die Einstellung ist standardmäßig deaktiviert und hat keine Wirkung, solange d
 
 ## Sprache {#language}
 
-Die eigenen Befehle von Calcite, Hinweise im Spiel (Meldungen über der Schnellzugriffsleiste bei Neustarts und Abstürzen, Gründe für einen erneuten Beitritt oder ein Upgrade sowie Fortschrittsmeldungen zur Vorgenerierung), die Konsole im Calcite-Stil und die Serverlogs sind in folgenden Sprachen verfügbar: Englisch (`en`), vereinfachtes Chinesisch (`zh`), Japanisch (`ja`), Spanisch (`es`), brasilianisches Portugiesisch (`pt`), Norwegisch Bokmål (`nb`), Schwedisch (`sv`) und Deutsch (`de`).
+Die eigenen Befehle von Calcite, Hinweise im Spiel (Meldungen über der Schnellzugriffsleiste bei Neustarts und Abstürzen, Gründe für einen erneuten Beitritt oder ein Upgrade sowie Fortschrittsmeldungen zur Vorgenerierung), die Konsole im Calcite-Stil und die Serverlogs sind in folgenden Sprachen verfügbar: Englisch (`en`), vereinfachtes Chinesisch (`zh`), Japanisch (`ja`), Spanisch (`es`), brasilianisches Portugiesisch (`pt`), Norwegisch Bokmål (`nb`), Schwedisch (`sv`), Deutsch (`de`) und Polnisch (`pl`).
 
 In `calcite.properties` ist `language=auto` voreingestellt.
 
 - Im Spiel sieht jeder Spieler die Calcite-Meldungen in der Sprache seines Minecraft-Clients. Unterstützt Calcite diese Sprache noch nicht, erscheinen die Meldungen auf Englisch.
 - Interaktive Terminals erkennen die Systemsprache anhand von `LC_ALL`, `LC_MESSAGES` und `LANG`. Die Ausgabe für Pipes, Hosting-Panels und `logs/latest.log` bleibt mit Vanilla kompatibel.
-- Mit `language=zh`, `ja`, `es`, `pt`, `nb`, `sv`, `de` oder `en` legst du die Serversprache ausdrücklich fest. Du kannst auch Sprachcodes wie `zh-CN`, `pt-BR`, `nb-NO` und `sv-SE` verwenden.
-- Operatoren und die Konsole können die Sprache im laufenden Betrieb mit `/language [auto|en|zh|ja|es|pt|nb|sv|de]` wechseln.
+- Mit `language=zh`, `ja`, `es`, `pt`, `nb`, `sv`, `de`, `pl` oder `en` legst du die Serversprache ausdrücklich fest. Du kannst auch Sprachcodes wie `zh-CN`, `pt-BR`, `nb-NO` und `sv-SE` verwenden.
+- Operatoren und die Konsole können die Sprache im laufenden Betrieb mit `/language [auto|en|zh|ja|es|pt|nb|sv|de|pl]` wechseln.
 - Eigene Neustart- oder Absturzmeldungen aus `calcite.properties` übernimmt Calcite unverändert und übersetzt sie nicht.
 
 ## Heartbeat {#heartbeat}

@@ -67,7 +67,7 @@ Nach den Vanilla-Befehlen folgen die eigenen Befehle von Calcite. Für `gmc` und
 | `plugin ...` | Damit kannst du Plugins suchen, installieren, aktualisieren, entfernen und neu laden ([Plugins installieren](installing-plugins.md)) |
 | `flyspeed [<speed>]` | Legt für Tests die Fluggeschwindigkeit eines Spielers als Vielfaches der Vanilla-Geschwindigkeit fest, bis zum 1.000-Fachen. Die zulässige Bewegungsdistanz beim Fliegen steigt entsprechend, damit der Server den Spieler bei schnellen Flügen nicht zurücksetzt |
 | `dimension <dimension> [<player>]` | Versetzt einen Spieler zu Testzwecken in eine andere Dimension |
-| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv\|de]` | Zeigt die Sprache der Calcite-Befehle und Spielmeldungen an oder ändert sie. In der Konsole gilt die Auswahl auch für die Calcite-Konsolenansicht und die Serverlogs |
+| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv\|de\|pl]` | Zeigt die Sprache der Calcite-Befehle und Spielmeldungen an oder ändert sie. In der Konsole gilt die Auswahl auch für die Calcite-Konsolenansicht und die Serverlogs |
 
 ## Logs {#logs}
 

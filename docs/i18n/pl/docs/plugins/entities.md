@@ -1,0 +1,113 @@
+---
+title: Byty
+description: Jak odczytywać położenie, prędkość i stan bytów, przywoływać je, przemieszczać, zadawać im obrażenia i zmieniać ich właściwości.
+---
+
+# Byty
+
+Wtyczka odwołuje się do bytu za pomocą uchwytu `Entity`, a jego stan odczytuje w postaci struktury `EntitySnapshot`. Funkcje obsługujące byty działają w obrębie regionu, w którym je wywołano. [Instancja live](live-instance.md#entities) ma własne funkcje, które działają na dowolnym bycie na serwerze.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "nosprint", name: "No sprinting", version: "0.1.0")
+pub struct NoSprint {
+    walk: Walk
+}
+
+// Players can't sprint into a new block: the move is rejected.
+@on("player_move_block")
+pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let me = try ctx.entity_snapshot(try ctx.player_entity(player))
+    if me.flags & 4 != 0 {
+        try Event.cancel(ctx, true)
+    }
+}
+```
+
+Podczas obsługi zwykłych zdarzeń regionalnych, w zadaniach podążających za graczem i w poleceniach regionalnych możesz odczytywać dane lokalnych bytów, a z uprawnieniem `world_write` także dodawać zmiany do kolejki. Odczyty zwracają migawkę stanu dostępną w bieżącej funkcji zwrotnej. Nie uwzględniają zmian z kolejki. Na koniec kroku serwer wprowadza zmiany w kolejności zgłoszeń. W razie błędu odrzuca wszystkie zmiany z danego wywołania. W przypadku [sztucznej inteligencji mobów](providers.md#mob-ai) i [walki](providers.md#combat) nadal obowiązują zasady danego dostawcy.
+
+## Migawki {#snapshots}
+
+Funkcja `entity_snapshot(entity)` zwraca strukturę `EntitySnapshot` z następującymi polami.
+
+| Pole | Zawartość |
+| --- | --- |
+| `entity` | Uchwyt bytu. |
+| `kind` | Wpis typu bytu w rejestrze, który można przekazać do `id_name`. |
+| `uuid_most`, `uuid_least` | Identyfikator UUID bytu. |
+| `x`, `y`, `z` | Położenie. |
+| `vx`, `vy`, `vz` | Składowe prędkości w blokach na tick. |
+| `yaw`, `pitch` | Kierunek, w którym patrzy byt. |
+| `health` | Liczba punktów zdrowia lub 0, jeśli byt nie jest istotą żywą. |
+| `flags` | 1 – stoi na ziemi, 2 – skrada się, 4 – biegnie sprintem, 8 – płonie, 16 – jest niewidzialny, 32 – ma efekt blasku, 64 – jest istotą żywą, 128 – jest graczem. |
+
+Jeśli nie uda się znaleźć bytu, funkcja zwraca błąd `stale_handle`. Jeśli byt znajduje się w innym regionie, zwraca `out_of_region`.
+
+## Wywołania {#calls}
+
+Każda funkcja, która przyjmuje uchwyt bytu, może też zwrócić `stale_handle`, jeśli byt już nie istnieje, lub `bad_handle`, jeśli uchwyt nie wskazuje na byt. Funkcje wprowadzające zmiany wymagają uprawnienia `world_write`. Przywołany byt możesz modyfikować jeszcze w tym samym wywołaniu wtyczki.
+
+| Wywołanie | Działanie | Możliwe błędy |
+| --- | --- | --- |
+| `entity_snapshot(entity)` | Odczytuje stan bytu zgodnie z opisem powyżej. | `stale_handle`, `out_of_region`. |
+| `entities_in_box(world, box)` | Zwraca najpierw graczy w kolejności dołączania do serwera, a następnie pozostałe byty w kolejności ich identyfikatorów. | `out_of_region`, jeśli choć jeden chunk w podanym obszarze leży poza regionem. `bad_argument`, jeśli granice obszaru podano w odwrotnej kolejności lub obszar obejmuje ponad 1024 chunki. |
+| `entity_spawn(world, kind, at, nbt)` | Dodaje do kolejki żądanie przywołania bytu w tym regionie, tak jak polecenie `/summon`, i zwraca jego uchwyt. W `nbt` przekaż tag złożony NBT z dodatkowymi danymi lub pusty ciąg bajtów. | `denied`, jeśli bytu tego typu nie można przywołać lub nie pozwala na to pokojowy poziom trudności. `bad_argument` dla położenia poza światem lub gdy `nbt` zawiera `Passengers`. `out_of_region`. `wrong_phase` w wywołaniu `mob_ai` oraz podczas obsługi `"player_death"`, jeśli gracz zginął podczas aktualizacji bytów w danym ticku. |
+| `entity_remove(entity)` | Usuwa byt inny niż gracz, nie powodując jego śmierci ani wypadnięcia przedmiotów. | `denied` w przypadku gracza. `out_of_region`. |
+| `entity_teleport(entity, to)` | Teleportuje byt z bieżącego regionu. Jeśli gracz trafia poza region, serwer przekazuje go do nowego regionu na barierze synchronizacyjnej. | `bad_argument`, jeśli położenie wypada poza światem lub kąt nie jest liczbą skończoną. `bad_handle` lub `stale_handle` dla uchwytu świata. `denied` podczas obsługi `"player_teleport"`. `out_of_region`. |
+| `entity_set_velocity(entity, velocity)` | Ustawia prędkość w blokach na tick. | `bad_argument`, jeśli którakolwiek składowa prędkości nie jest liczbą skończoną lub jej wartość bezwzględna przekracza 10. `out_of_region`. |
+| `entity_damage(entity, amount, source, attacker)` | Zadaje obrażenia zgodnie z zasadami serwera, tak jak `/damage`. Parametr `source` określa typ obrażeń, a `attacker` wskazuje moba w tym regionie. Jeśli nie ma napastnika, przekaż uchwyt zerowy. Funkcja nie przypisuje obrażeń żadnemu graczowi. Jeśli jednak gracz zranił moba w ciągu ostatnich 100 ticków, zabicie moba nadal zalicza się temu graczowi. | `bad_argument`, jeśli wartość obrażeń jest ujemna lub nie jest liczbą skończoną, `source` nie wskazuje typu obrażeń albo napastnikiem jest gracz lub oswojone zwierzę mające właściciela. `out_of_region`. |
+| `entity_heal(entity, amount)` | Przywraca podaną liczbę punktów zdrowia, nie przekraczając maksimum. | `bad_argument`, jeśli podana wartość jest ujemna lub nie jest liczbą skończoną. `out_of_region`. |
+| `entity_add_effect(entity, effect, duration, amplifier, flags)` | Nakłada na byt efekt statusu. Parametr `duration` określa czas trwania w tickach, a -1 oznacza efekt bezterminowy. W polu `flags` wartość 1 oznacza efekt otoczenia, 2 włącza cząsteczki, a 4 włącza ikonę. | `bad_argument`, jeśli czas trwania wynosi 0 lub mniej niż -1, poziom wzmocnienia wykracza poza zakres od 0 do 255 lub ustawiono inną flagę. `out_of_region`. |
+| `entity_remove_effect(entity, effect)` | Usuwa efekt statusu z bytu. | `bad_argument`, jeśli wskazany wpis nie jest efektem statusu. `out_of_region`. |
+| `entity_nbt_read(entity)` | Zwraca dane NBT bytu w takiej postaci, jaką pokazuje `/data get entity`. | `out_of_region`. `budget_exceeded` po przekroczeniu 1 MiB. |
+| `entity_nbt_merge(entity, nbt)` | Scala podane dane NBT z danymi bytu, tak jak `/data merge entity`. | `denied` w przypadku gracza. `bad_layout`, jeśli bajty nie tworzą pojedynczego tagu NBT, `bad_argument`, jeśli nie jest to tag złożony. `out_of_region`. `budget_exceeded` po przekroczeniu 1 MiB. |
+
+Próba zmiany bytu zwraca również `wrong_phase`, jeśli w danym wywołaniu nie wolno modyfikować bytów, np. podczas sprawdzania uprawnień. W wywołaniu `"mob_ai"` spośród istniejących już bytów można zmieniać tylko moba, który właśnie wykonuje akcję (zob. [Sztuczna inteligencja mobów](providers.md#mob-ai)).
+
+Odczyt obejmuje również dane NBT graczy i zachowane klucze bytów zdefiniowanych przez wtyczki. Scalanie zachowuje UUID bytu i podobnie jak samo polecenie nie pozwala zmieniać danych graczy. W selektorach możesz używać zarejestrowanych typów, np. `@e[type=my_plugin:wisp]`. Jeśli zachowany klucz ma taką samą nazwę jak własne pole danych bytu, jego wartość trafia do tego pola, o ile akceptuje ją kodek pola.
+
+Gdy gracz kliknie dzwon, poniższa wtyczka nakłada efekt blasku na wszystkie moby w odległości do 8 bloków od dzwonu.
+
+```calx
+import calcite.{AbiError, BlockBox, BlockPos, Entity, REGISTRY_MOB_EFFECT, RegionCtx, World}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "bellglow", name: "Bell glow", version: "0.1.0")
+pub struct BellGlow {
+    ring: Ring
+}
+
+const LIVING: u32 = 64
+const PLAYER: u32 = 128
+
+@on("player_interact_block")
+pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let at = e.get<BlockPos>("pos") else return
+    let here = try ctx.player_location(player)
+    let world = World { raw: here.world }
+    let clicked = try ctx.block_state_name(try ctx.block_get(world, at))
+    if not clicked.starts_with("minecraft:bell") { return }
+    let glowing = try ctx.id_resolve(REGISTRY_MOB_EFFECT, String("minecraft:glowing"))
+    let box = BlockBox { min_x: at.x - 8, min_y: at.y - 8, min_z: at.z - 8, max_x: at.x + 8, max_y: at.y + 8, max_z: at.z + 8 }
+    for near in try ctx.entities_in_box(world, box) {
+        if near.flags & LIVING == 0 or near.flags & PLAYER != 0 { continue }
+        try ctx.entity_add_effect(Entity { raw: near.entity }, glowing, 200, 0, 0)
+    }
+}
+```
+
+Wtyczka wymaga uprawnień `events` i `world_write`. Jeśli dzwon stoi blisko granicy regionu, sprawdzany obszar może poza nią wykraczać. Funkcja `entities_in_box` zwraca wtedy błąd `out_of_region`.
+
+## Własne typy bytów {#custom-entity-types}
+
+Gdy wtyczka [zarejestruje](registries.md) własny typ bytu, możesz przywoływać byty tego typu funkcją `entity_spawn`. Możesz też użyć polecenia `/summon`, jeśli typ ma ustawioną flagę `summonable`. Taki byt ma położenie, orientację, tagi i wszystkie pozostałe właściwości wspólne dla bytów. Jego rozmiar zależy od typu i może wynosić nawet 0 × 0. Byt pozostaje w miejscu, chyba że jego typ ma [funkcję zwrotną `physics`](registries.md#callbacks), która porusza nim w każdym ticku. Przy zapisie zachowuje wszystkie klucze, których serwer nie odczytuje, w tym klucze wtyczki. Jeśli podczas wczytywania chunka wtyczka nie jest załadowana, serwer pomija zapisany byt, tak jak standardowy Minecraft pomija byty nieznanego typu.
+
+Klient, który zna własny typ bytu dzięki [mapowaniu rejestrów](raw-packets.md#registry-remapping), otrzymuje ten typ. Pozostali klienci widzą standardowy typ wskazany przez `template`, który serwer wysyła w pakiecie `add_entity`. Jeśli nie podano szablonu, ci klienci nie widzą bytu. Bez uprawnienia `modded_clients` wartości `width`, `height` i `eye_height` muszą być takie same jak w szablonie, inaczej rejestracja zwróci `bad_argument`. Własne pole `data` na pozycji objętej szablonem musi korzystać z tego samego serializatora co pole szablonu o tym indeksie. Serwer nie wysyła pól spoza szablonu klientom bez modyfikacji. W zapisie pozostaje identyfikator własnego typu.
+
+Zobacz też [opis funkcji API dla bytów](api/entity.md).

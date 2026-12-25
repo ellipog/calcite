@@ -1,0 +1,569 @@
+---
+title: Instancje live
+description: Jak zachować w pamięci stan wtyczki natywnej od uruchomienia do wyładowania. Jak od razu zmieniać światy, byty i dane graczy w wątku serwera i na co przy tym uważać.
+---
+
+# Instancje live
+
+Wtyczka z uprawnieniem `live` ma jedną instancję live. Jest to wartość zdefiniowana przez wtyczkę, która pozostaje w pamięci między wywołaniami. Serwer wywołuje instancję w swoim głównym wątku. Zmiany wprowadzone za pomocą funkcji `live_*` wchodzą w życie natychmiast, więc już w następnym wierszu kodu możesz odczytać nowy stan bloku, bytu lub stosu przedmiotów. Instancje live przydają się w modach z własnymi maszynami, sieciami lub pojazdami, w których jedna zmiana pociąga za sobą kolejne w tym samym ticku.
+
+Z instancji live mogą korzystać tylko wtyczki natywne zbudowane za pomocą SDK w wersji 1.22 lub nowszej, ponieważ `abi.live_call` wymaga natywnej części SDK. Jeśli uprawnienie `live` otrzyma wtyczka niespełniająca tych warunków, serwer jej nie załaduje.
+
+## Kiedy warto użyć instancji live {#when-to-use-one}
+
+| Zastosowania instancji live | Zastosowania zwykłego API |
+| --- | --- |
+| Bloki i byty, których stan przechowujesz w strukturach i przeliczasz w każdym ticku. | Polecenia, czat, uprawnienia, ekonomia, ochrona i inne zastosowania, w których wtyczka kończy pracę po obsłużeniu zdarzenia. |
+| Zmiany zależne od wyniku poprzednich zmian, na przykład przeniesienie stosu przez pięć pojemników w jednym ticku. | Zmiany, które mogą poczekać do końca wywołania, wprowadzane za pomocą `block_set` lub `blocks_write`. |
+| Przechwytywanie akcji, dla których nie ma zdarzeń, na przykład każdego użycia dowolnego bloku, zanim blok zareaguje. | Anulowanie lub modyfikowanie akcji graczy za pomocą [zdarzeń](events.md) i ich priorytetów. |
+| Menu z własnymi slotami i klienty gry z twoim modem. | Menu skrzyń i okna dialogowe na klientach bez modów, obsługiwane przez [API ekwipunków](inventories.md). |
+
+Zwykłe API ma też inne zalety.
+
+- Jeśli funkcja obsługi zdarzenia zakończy się błędem, żadna z jej zmian nie wejdzie w życie. W przypadku błędu w wywołaniu live wprowadzone już zmiany pozostają.
+- Funkcję obsługi ogranicza budżet czasu na tick, więc serwer przerywa działanie zbyt wolnej wtyczki. Wywołanie live może zablokować serwer na 5 sekund.
+- Serwer automatycznie zapisuje rekordy oznaczone atrybutem [`@save`](data-and-config.md). Dane przechowywane w pamięci instancji live przepadną, jeśli instancja sama ich nie zapisze.
+- Podczas działania funkcji obsługi serwer w miarę możliwości wykonuje równolegle pozostałe prace w danym ticku. Podczas wywołania live pozostałe prace muszą poczekać.
+- Wtyczkę możesz też skompilować do [WebAssembly](wasm.md).
+
+Wtyczka z instancją live nadal może korzystać z większości funkcji [zwykłego API](#the-ordinary-api).
+
+## Przykład {#example}
+
+Po użyciu kryształu wyrasta na nim szklana kolumna o wysokości do 8 bloków. Cała kolumna powstaje w jednym wywołaniu. Instancja pamięta, ile bloków utworzyła od chwili uruchomienia.
+
+```calx
+import calcite.{AbiError, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_NEIGHBORS, BlockUseCall, CALL_KIND_CALLBACK, CALL_KIND_LIVE, GlobalCtx, LIVE_CALL_START, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LiveCtx, REGISTRY_BLOCK, REGISTRY_ITEM, STATUS_BAD_ARGUMENT, World}
+import calcite.abi
+import calcite.attrs.{plugin}
+import calcite.kit.{Part, to_bytes}
+import std.nbt.{parse_snbt}
+
+@plugin(id: "crystals", name: "Crystals", version: "0.1.0", api: "1.22")
+pub struct Crystals {
+    crystal: Crystal
+}
+
+pub struct Crystal {}
+
+impl Part for Crystal {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try ctx.registry_register(REGISTRY_BLOCK, String("crystal"), try nbt(#"{shown: "minecraft:amethyst_block", hardness: 1.5f, item: "crystals:crystal", callbacks: ["use"]}"#))
+        _ = try ctx.registry_register(REGISTRY_ITEM, String("crystal"), try nbt(#"{block: "crystals:crystal", base: "minecraft:amethyst_block"}"#))
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_LIVE and kind != CALL_KIND_CALLBACK { return none }
+        return some(abi.live_call(token, kind, target, u32.wrap(data.len()), create))
+    }
+}
+
+fn create() -> dyn abi.LiveInstance { return Grower {} }
+
+/// Stays in memory between calls.
+struct Grower {
+    air: u32 = 0
+    glass: u32 = 0
+    grown: i32 = 0
+}
+
+impl abi.LiveInstance for Grower {
+    fn call(mut self, ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+        let c = LiveCtx { token: ctx }
+        var input = List<u8>()
+        if input_len > 0 {
+            let n = abi.invocation_input(ctx, mut input)
+            if n < 0 { return n }
+        }
+        match self.run(c, kind, target, input) {
+            ok(handled) => if handled { return abi.invocation_output(ctx, [1]) },
+            // A negative status is a fault, so a failed call is only logged.
+            err(e) => if let err(_) = c.log(LOG_LEVEL_ERROR, "call {kind} {target}: {e.name()}") {},
+        }
+        return 0
+    }
+}
+
+impl Grower {
+    fn run(mut self, c: LiveCtx, kind: u32, target: u64, input: List<u8>) -> bool ! AbiError {
+        if kind == CALL_KIND_LIVE {
+            if u32.wrap(target) == LIVE_CALL_START {
+                self.air = try c.block_state_resolve("minecraft:air")
+                self.glass = try c.block_state_resolve("minecraft:glass")
+            }
+            return false
+        }
+        // The crystal lists one callback, `use`. The input starts with the callback's bit.
+        let u = BlockUseCall.read(input, 4)
+        let world = World { raw: u.world }
+        for y in u.y + 1..u.y + 9 {
+            if (try c.live_block_get(world, u.x, y, u.z)) != self.air { break }
+            if try c.live_block_set(world, u.x, y, u.z, self.glass, BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS) { self.grown += 1 }
+        }
+        try c.log(LOG_LEVEL_INFO, "{self.grown} blocks grown")
+        return true
+    }
+}
+
+fn nbt(snbt: str) -> List<u8> ! AbiError {
+    let ok(tag) = parse_snbt(String(snbt)) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    return to_bytes(tag)
+}
+```
+
+[Bardziej rozbudowany przykład](../../../../../plugins/samples/live_showcase/live_showcase.calx) pokazuje blok, którego byt blokowy działa w każdym ticku, zapisuje swoją wartość liczbową, przekazuje ją sąsiednim blokom i udostępnia komparatorom.
+
+## Uprawnienie i manifest {#capability-and-manifest}
+
+W pliku `plugins/<id>.toml` (lub `plugin.toml` w przypadku pakietu) dodaj `live` do listy wymaganych uprawnień.
+
+```toml
+id = "crystals"
+version = "0.1.0"
+api_version = "1.22"
+capabilities = ["live", "registries"]
+```
+
+Uprawnienie `live` obejmuje wszystkie funkcje `live_*`. Pozostałe funkcje wymagają tych samych uprawnień co zwykle. Do rejestrowania bloków i przedmiotów potrzebujesz `registries`. Uprawnienie `modded_clients` pozwala korzystać z bloków i menu rozpoznawanych tylko przez klienta z twoim modem oraz wysyłać do niego dane. Uprawnienie `files` jest potrzebne do korzystania z `async_file`.
+
+Przy ustawieniu `require-trusted-plugins=true` operator musi dodać wtyczkę do `trusted-plugins` lub przyznać jej `live` zgodnie z opisem [uprawnień](capabilities-and-budgets.md#capabilities). Bez tego uprawnienia wtyczka nadal się załaduje, ale serwer nigdy nie wywoła instancji live. Aby móc powiadomić o tym operatora, sprawdź wynik `has_capability(CAP_LIVE)` w `part_load`. Funkcja `has_feature(FEATURE_LIVE)` pozwala ustalić, czy serwer w ogóle obsługuje instancje live. Są dostępne od wersji ABI 1.22.
+
+W pliku `calx.toml` zezwól pakietowi na korzystanie z modułu `calcite.abi`, który udostępnia `LiveInstance` i `live_call`.
+
+```toml
+[package]
+name = "crystals"
+version = "0.1.0"
+allow_unsafe_modules = ["calcite.abi"]
+```
+
+## Wywołania przekazywane instancji {#the-calls-it-gets}
+
+Funkcja `abi.live_call` przekazuje wywołanie do instancji, a przy pierwszym wywołaniu tworzy ją za pomocą `create`. Wywołania live nie mają własnych atrybutów, więc to metoda `part_call` danego komponentu decyduje, które rodzaje wywołań przekazać instancji. Dla pozostałych zwraca `none`, dzięki czemu trafiają one do innych komponentów wtyczki.
+
+| Rodzaj | Kiedy trafia do instancji | Dostęp do funkcji `live_*` |
+| --- | --- | --- |
+| `CALL_KIND_LIVE` | Serwer przekazuje informacje każdej instancji live. Celem wywołania jest numer `LIVE_CALL_*`. | Tak |
+| `CALL_KIND_CALLBACK` | [Wywołania zwrotne](registries.md#callbacks) bloków, przedmiotów i typów bytów wtyczki. Celem jest wpis danego typu w rejestrze. Dane wejściowe zaczynają się od bitu wywołania zwrotnego zapisanego jako `u32` w porządku little-endian. Dalej są dane w formacie właściwym dla tego wywołania. | Tak |
+| `CALL_KIND_COMMAND` | Polecenie zarejestrowane w zakresie `live`. | Tak |
+| `CALL_KIND_EVENT`, `CALL_KIND_TASK`, `CALL_KIND_MESSAGE`, `CALL_KIND_ASYNC` i pozostałe | Tak jak w każdej wtyczce. Pamięć instancji jest dostępna, ale wywołanie ma zakres regionalny lub globalny. | Nie, `wrong_scope` |
+
+Wywołania związane z generowaniem świata i obsługą ramek surowych pakietów (`CALL_KIND_FRAME`) są wykonywane gdzie indziej i nie mają dostępu do instancji. Nie przekazuj ich dalej.
+
+Aby polecenie trafiło do instancji live, ustaw zakres `"live"` w [`command_spec`](commands-and-permissions.md), na przykład `command_spec([String("crystals")], [], -1, "", "live")`. Polecenie mogą wykonać zarówno gracze, jak i operator z konsoli. Atrybut `@command` nie daje takiej możliwości.
+
+### Wywołania live {#live-calls}
+
+| Wywołanie | Kiedy następuje | Odpowiedź |
+| --- | --- | --- |
+| `LIVE_CALL_START` | Serwer otworzył światy lub instancja uruchamia się ponownie. Zawsze jest to pierwsze wywołanie. | |
+| `LIVE_CALL_RELOAD` | Serwer ponownie wczytał paczki danych. Odczytaj na nowo tagi i receptury. | |
+| `LIVE_CALL_LEVEL_TICK` | Serwer zakończył przetwarzanie bytów blokowych danego świata w bieżącym ticku. | |
+| `LIVE_CALL_TICK_END` | Wszystkie światy zakończyły bieżący tick. | |
+| `LIVE_CALL_CHUNK_LOAD`, `LIVE_CALL_CHUNK_UNLOAD` | Chunk zawierający byty blokowe wtyczki właśnie osiągnął lub utracił stan pełnego załadowania. | |
+| `LIVE_CALL_CHUNK_WATCH` | Klient gracza za chwilę otrzyma taki chunk. | |
+| `LIVE_CALL_SAVE`, `LIVE_CALL_STOP` | Serwer za chwilę zapisze wszystkie dane. Przy zatrzymywaniu serwera lub przeładowywaniu wtyczki kolejnym wywołaniem jest `stop`. | |
+| `LIVE_CALL_BLOCK_ENTITY_DATA` | Serwer zapisał dane NBT w jednym z bytów blokowych wtyczki. | |
+| `LIVE_CALL_BLOCK_ENTITY_READ` | Serwer za chwilę odczyta taki byt blokowy. | |
+| `LIVE_CALL_BLOCK_FIT` | Serwer wykonuje polecenie `/setblock` lub `/fill` albo umieszcza strukturę i w ten sposób stawia blok z funkcją zwrotną `shape`. | Stan bloku w tym miejscu. |
+| `LIVE_CALL_USE_BLOCK`, `LIVE_CALL_ITEM_USE_ON`, `LIVE_CALL_ITEM_USE`, `LIVE_CALL_USE_ENTITY`, `LIVE_CALL_ATTACK_BLOCK`, `LIVE_CALL_ATTACK_ENTITY` | Gracz kliknął, ale serwer jeszcze nie zareagował. Wywołania `use_block`, `item_use`, `use_entity` i wywołania dotyczące ataków obejmują wszystkie bloki, przedmioty i byty. Wywołanie `item_use_on` dotyczy tylko przedmiotów wtyczki. Jeśli wtyczka nie obsłuży kliknięcia, serwer kontynuuje akcję z tym, co po wywołaniu pozostało w ręce gracza, o ile to nadal ten sam przedmiot. Jeśli przedmiot się zmienił, serwer kończy obsługę kliknięcia. | Bajt o wartości 1, jeśli wtyczka obsłużyła kliknięcie. Dla `use_block` można też zwrócić 2 zgodnie z opisem w dokumentacji API. |
+| `LIVE_CALL_BLOCK_MINED`, `LIVE_CALL_ENTITY_HIT` | Gracz zniszczył blok lub uderzył żywy byt. | |
+| `LIVE_CALL_PROJECTILE_HIT` | Pocisk trafił w blok. Wywołanie następuje tylko wtedy, gdy któryś z bloków wtyczki ma funkcję zwrotną `projectile`. | |
+| `LIVE_CALL_MENU_CLICK`, `LIVE_CALL_MENU_BUTTON`, `LIVE_CALL_MENU_CLOSE` | Gracz skorzystał z menu wtyczki. | |
+| `LIVE_CALL_PLAYER_JOIN`, `LIVE_CALL_PLAYER_LEAVE` | Gracz znalazł się w świecie lub za chwilę go opuści. | |
+| `LIVE_CALL_PAYLOAD` | Klient wysłał dane kanałem z przestrzeni nazw wtyczki. | |
+| `LIVE_CALL_ENTITY_LOAD`, `LIVE_CALL_ENTITY_UNLOAD`, `LIVE_CALL_ENTITY_SAVE`, `LIVE_CALL_ENTITY_SEEN`, `LIVE_CALL_ENTITY_DISMOUNT` | Byt jednego z typów wtyczki został załadowany, został wyładowany, za chwilę zostanie zapisany, pojawił się w polu widzenia gracza lub zsiadł z niego pasażer. | Opis trzech ostatnich wywołań znajdziesz w sekcji [Byty](#entities). |
+| `LIVE_CALL_ENTITY_TICK`, `LIVE_CALL_ITEM_COME` | Wystąpiło zdarzenie, o którego śledzenie wtyczka poprosiła za pomocą `live_entity_watch`. | |
+| `LIVE_CALL_LIVING_DROPS` | Zginął mob. | Bajt o wartości 1, a po nim stosy przedmiotów, które mają wypaść z moba zamiast zwykłych łupów. |
+| `LIVE_CALL_CONTAINER_READ`, `LIVE_CALL_CONTAINER_MAY`, `LIVE_CALL_CONTAINER_FITS`, `LIVE_CALL_CONTAINER_SET` | Lej, podajnik lub wytwarzacz uzyskuje dostęp do bloku wtyczki. | Zobacz [Pojemniki i stosy przedmiotów](#containers-and-stacks). |
+| `LIVE_CALL_MAP_MARK_CHECK` | Mapa została ponownie narysowana w miejscu, w którym wtyczka umieściła znacznik. | Zobacz [Znaczniki na mapach](#marks-on-maps). |
+| `LIVE_CALL_CRAFT` | Serwer sprawdza, czy układ przedmiotów w siatce wytwarzania pasuje do receptury typu zdefiniowanego przez wtyczkę. | Zobacz [Paczki danych](registries.md#in-a-data-pack). |
+
+Format danych wejściowych każdego wywołania znajdziesz w [dokumentacji API](api/types.md#livecall). Jeśli SDK zawiera odpowiedni rekord, na przykład `BlockUseCall` lub `LiveMenuCall`, odczytaj dane jego metodą `read(input, at)`. Do odczytu pozostałych danych użyj `u32_le` i `u64_le` z modułu `std.bytes`. Gdy wtyczka nie odpowiada, serwer działa dalej tak, jakby jej nie było. Wywołuj więc `invocation_output` tylko wtedy, gdy masz odpowiedź do przekazania. Jeśli odpowiedź zaczyna się od informacji o tym, czy wtyczka obsłużyła wywołanie, informacja ta zajmuje jeden bajt.
+
+W danych wejściowych dotyczących chunka pierwsze 16 bajtów opisuje świat i chunk. Na każdy kolejny byt blokowy przypada po 16 bajtów.
+
+```calx
+fn places(input: List<u8>) -> List<(i32, i32, i32)> {
+    var all = List<(i32, i32, i32)>()
+    var at = 16usize
+    while at + 16 <= input.len() {
+        all.push((i32.wrap(u32_le(input, at)), i32.wrap(u32_le(input, at + 4)), i32.wrap(u32_le(input, at + 8))))
+        at += 16
+    }
+    return all
+}
+```
+
+## Cykl życia instancji {#the-life-of-an-instance}
+
+1. **Ładowanie.** Funkcja `part_load` korzysta ze zwykłej sterty i uruchamia się, zanim serwer otworzy jakikolwiek świat. To tutaj zarejestruj bloki, przedmioty, polecenia i kanały. Żadne dane pozostawione przez tę funkcję w pamięci nie trafią do instancji.
+2. **Uruchamianie.** Po otwarciu światów serwer tworzy instancję i przekazuje jej `start`. Następnie wywołuje `chunk_load` dla każdego załadowanego chunka z bytami blokowymi wtyczki, `entity_load` dla każdego bytu należącego do jednego z jej typów oraz `player_join` dla każdego gracza.
+3. **Działanie.** Instancja obsługuje ticki, wywołania zwrotne i pozostałe wywołania.
+4. **Zatrzymywanie.** Serwer zamyka otwarte menu wtyczki. Dla każdego z nich wywołuje `menu_close`, żeby przedmioty trzymane na kursorze mogły wrócić do gracza. Następnie, przed ostatnim zapisem, wywołuje kolejno `save` i `stop`. Pamięć instancji zostaje zwolniona wraz z pamięcią serwera.
+
+Przy restarcie poleceniem `/restart` serwer przekazuje świat przygotowanemu wcześniej procesowi. Przed przekazaniem świata stara instancja otrzymuje `save` bez `stop`, a nowy proces uruchamia własną instancję. Jeśli restart się nie powiedzie, stara instancja działa dalej z całą zawartością pamięci. Gracze pozostają w grze, a ci, którzy korzystają z moda wtyczki, zachowują swoje kanały i identyfikatory. Jeśli zmieniły się wpisy rejestrowane przez wtyczki lub dane wysłane przez `pack_registry_send`, wszyscy gracze ponownie przechodzą przez fazę konfiguracji i na chwilę widzą ekran ładowania.
+
+Polecenie `/plugin reload` zastępuje instancję. Tak jak przy zatrzymywaniu serwera stara instancja otrzymuje `menu_close` dla otwartych menu, `entity_save` dla swoich bytów, a następnie `save` i `stop`. Potem na zwykłej stercie, bez dostępu do instancji, wykonuje się `on_unload`. Nowa instancja otrzymuje w zakresie globalnym wywołanie typu `CALL_KIND_RELOAD`, jeśli komponent je przekaże. Następnie, tak jak po restarcie, otrzymuje `start` oraz odpowiednio `chunk_load`, `entity_load` i `player_join` dla wszystkich obecnych chunków, bytów i graczy. Jeśli po zatrzymaniu starej wersji serwer odrzuci nową, zawartość pamięci starej instancji pozostanie nienaruszona. Instancja ponownie otrzyma `start` i kolejne wywołania. Dlatego przy `start` wyczyść cały stan. Wtyczkę rejestrującą bloki możesz przeładować tylko wtedy, gdy pozwalają na to [zasady przeładowywania wtyczek](reloading.md#when-its-refused).
+
+### Ticki {#ticks}
+
+Serwer wywołuje `level_tick` kolejno dla każdego świata, zaraz po przetworzeniu jego bytów blokowych w danym ticku. Pomija to wywołanie, gdy ticki są wstrzymane poleceniem `/tick freeze` lub gdy przez 300 ticków w danym świecie nie było graczy i nic nie wymuszało załadowania chunków. Wywołanie `tick_end` następuje raz na tick, także przy wstrzymanych tickach. Działanie maszyn obsługuj w `level_tick`. Wysyłanie zmian i odbieranie wyników odczytu plików zostaw na `tick_end`.
+
+Nie każdy załadowany chunk jest przetwarzany w każdym ticku. Funkcja `live_chunk_state` zwraca maskę bitową. Bit 1 oznacza w pełni załadowany chunk, bit 2 oznacza przetwarzanie bloków, a bit 4 przetwarzanie bytów. Przed wykonaniem pracy przez byt blokowy sprawdź bit 2, tak jak robi to podstawowa wersja gry.
+
+### Chunki {#chunks}
+
+Wywołania `chunk_load` i `chunk_unload` dotyczą wyłącznie chunków zawierających byty blokowe wtyczki. Przy `chunk_load` odczytaj każdy z tych bytów za pomocą `live_block_entity_read`. Ustaw ponownie dane, których serwer nie zapisuje, czyli sygnały z `live_signal_set` i bryły określające kolizje i obrys z `live_block_boxes`. Przy `chunk_unload` zapisz zmiany i usuń dane bytów blokowych z pamięci instancji. W trakcie tego wywołania nadal możesz odczytywać i zapisywać byty blokowe, choć próba odczytu bloków chunka zwraca już `not_found`.
+
+Struktura lub maszyna rozciągająca się na kilka chunków może być załadowana tylko częściowo. Dla chunka, który nie jest w pełni załadowany, funkcje `live_block_get` i `live_blocks_read` zwracają `not_found`. Nie traktuj tego wyniku jak bloku powietrza. Ponów odczyt, gdy chunk się załaduje.
+
+### Zapisywanie danych {#saving}
+
+Serwer nie zapisuje zawartości pamięci instancji. Poszczególne dane możesz utrwalić w następujący sposób.
+
+| Dane | Miejsce i sposób zapisu |
+| --- | --- |
+| Stan bloku | W jego bycie blokowym za pomocą `live_block_entity_write` |
+| Stan bytu | W samym bycie za pomocą `live_entity_keep` |
+| Znacznik na mapie | Na mapie za pomocą `live_map_mark` |
+| Własne dane wtyczki | W rekordzie za pomocą `data_write` lub w pliku za pomocą `async_file` |
+
+Zapisywanie bytu blokowego w każdym ticku jest kosztowne. Oznacz byt jako zmieniony i zapisz go, gdy serwer poprosi o jego dane przy wywołaniach `save`, `stop`, `chunk_unload`, `chunk_watch` i `block_entity_read`. Dzięki ostatniemu z nich polecenia `/data get block` i `/clone` widzą bieżący stan bytu.
+
+Zapis przez `data_write` jest zatwierdzany tylko wtedy, gdy wywołanie, w którym go zlecono, zakończy się powodzeniem. Przy zatrzymywaniu serwer anuluje trwające operacje na plikach, więc nie odkładaj zapisu pliku do `stop`.
+
+### Awarie {#faults}
+
+W razie paniki lub wyczerpania budżetu czasu serwer przerywa wywołanie i zwalnia pamięć instancji. Zmiany wprowadzone w świecie za pomocą funkcji `live_*` pozostają. Serwer odrzuca operacje zlecone przez zwykłe API i zamyka otwarte menu instancji. Przy kolejnym wywołaniu tworzy nową instancję i uruchamia ją zgodnie z powyższym opisem. Zwykle dzieje się to jeszcze w tym samym ticku, a po wyczerpaniu budżetu czasu w następnym. Instancja obsługuje również zdarzenia i zadania. Awaria podczas ich obsługi tak samo kończy działanie instancji, a jej stan przepada bez wywołania `save`.
+
+Ujemny kod stanu zwrócony przez wywołanie też oznacza awarię, ale serwer zachowuje pamięć instancji. Ta sama instancja ponownie otrzymuje `start`, `chunk_load` i kolejne wywołania. Wyczyść więc cały stan przy `start`, inaczej każdy byt blokowy pojawi się dwukrotnie. Najlepiej w ogóle nie zwracaj ujemnego kodu stanu. Tak jak w przykładzie zapisz błąd w dzienniku i zwróć 0.
+
+Po 5 awariach w ciągu 60 sekund serwer [wyłącza wtyczkę](capabilities-and-budgets.md#faults) do następnego restartu. Przestaje wykonywać jej kod, więc instancja nie otrzymuje ani `save`, ani `stop`. Wszystko, czego nie zdążyła zapisać w bytach blokowych, bytach lub rekordach, przepada. Bloki wtyczki pozostają w świecie, ale przestają działać.
+
+## Skutki zmian {#what-a-change-sets-off}
+
+Serwer umieszcza w kolejce wywołania zwrotne bloków wtyczki. Wykonuje je po kolei, gdy kończy się krok, który je wywołał, na przykład obsługa pakietu gracza, polecenia lub zaplanowanego ticka. W funkcji każde polecenie stanowi osobny krok. Wywołań live nie można zagnieżdżać, więc na swoją kolej czekają też wywołania zwrotne wynikające ze zmian wprowadzonych przez samą wtyczkę. Masz dwa sposoby ich obsługi.
+
+- Pobierz je za pomocą `live_event` jeszcze w trakcie wywołania, zaraz po zmianie. Funkcja zwraca pierwszy oczekujący wpis. Pierwsze 8 bajtów określa cel, po nich następują dane wejściowe w takim samym formacie jak dla wywołania zwrotnego. Gdy kolejka jest pusta, funkcja nie zwraca żadnych bajtów. Wpisy są pobierane w kolejności światów, a w obrębie świata od najstarszego. Cel równy 0 oznacza, że pasażer zsiadł z bytu wtyczki. Po celu następują `LIVE_CALL_ENTITY_DISMOUNT` i dane wejściowe tego wywołania.
+- Zostaw je w kolejce. Po zakończeniu bieżącego wywołania każdy niepobrany wpis trafi do wtyczki jako osobne wywołanie. Tak zawsze dociera `fall_on` w przypadku upadku powodującego obrażenia, ponieważ serwer czeka na odpowiedź.
+
+Wywołanie `drops` poprzedza `remove` danego bloku. Instancja ma więc jeszcze własne dane bytu blokowego, choć serwer usunął już ten byt. Jeśli pobierzesz wywołanie za pomocą `live_event`, nie możesz na nie odpowiedzieć. Wtedy samodzielnie upuść stosy przedmiotów za pomocą `live_item_spawn`. Jeśli otrzymasz osobne wywołanie, zwróć stosy w odpowiedzi.
+
+Pobierając wpisy z kolejki, zachowasz kolejność znaną z podstawowej wersji gry. Gdy `setBlock` kończy działanie, sąsiednie bloki są już powiadomione o zmianie.
+
+```calx
+/// Sets a block, then deals with what that set off among the plugin's blocks.
+fn set_block(c: LiveCtx, world: World, x: i32, y: i32, z: i32, state: u32) ! AbiError {
+    _ = try c.live_block_set(world, x, y, z, state, BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS)
+    var due = List<(u64, List<u8>)>()
+    loop {
+        let one = try c.live_event()
+        if one.is_empty() { break }
+        due.push((u64_le(one, 0), one[8..].copy()))
+    }
+    // Take them all before acting on any, since acting sets off more.
+    for (target, input) in due { try happened(c, target, input) }
+}
+```
+
+W obu przypadkach sprawdź blok przed wykonaniem akcji, bo mógł już zniknąć lub zostać zastąpiony innym. Byt wskazany w wywołaniu zwrotnym mógł zniknąć w tym samym ticku. Wtedy jego danych nie da się już odczytać.
+
+Po 512 wywołaniach zwrotnych, które uruchamiają się wzajemnie w jednym świecie, serwer przerywa ich łańcuch i zapisuje ostrzeżenie w dzienniku.
+
+Serwer wykonuje tylko te wywołania zwrotne, które wymieniono w polu `callbacks` definicji bloku. Jeśli brakuje tam `neighbor`, blok nigdy nie otrzyma powiadomień o zmianach u sąsiadów.
+
+Po zakończeniu wywołania, które je spowodowało, przychodzą też `entity_load` i `entity_unload` dla dodanych lub usuniętych bytów, `menu_close` dla menu zamkniętego z innej przyczyny oraz `living_drops` dla zabitego moba. Wtyczka nie dostaje powiadomień o zamknięciu menu przez `live_menu_close` ani o danych zapisanych przez `live_block_entity_write`.
+
+## Bloki {#blocks}
+
+Po uchwycie świata podaj trzy współrzędne typu `i32`. Większość wywołań przekazuje uchwyt świata. Funkcja `live_worlds` zwraca listę światów, a `world_by_name("minecraft:overworld")` wyszukuje konkretny świat.
+
+| Funkcja | Działanie |
+| --- | --- |
+| `live_block_get`, `live_blocks_read` | Odczyt stanu jednego bloku lub stanów maksymalnie 4096 bloków w prostopadłościennym obszarze. |
+| `live_block_set` | Ustawia stan tak jak `setBlock` w podstawowej wersji gry, z uwzględnieniem flag `BLOCK_UPDATE_*`. Zwraca fałsz, jeśli nic się nie zmieniło. |
+| `live_block_break` | Niszczy blok z towarzyszącymi temu cząsteczkami i dźwiękiem. Na żądanie upuszcza też przedmioty. |
+| `live_block_update` | Zależnie od wartości `LIVE_UPDATE_*` powiadamia o zmianie bloku sąsiednie bloki, komparatory lub klienty gry. |
+| `live_block_shape`, `live_survives` | Sprawdzają, jaki stan przyjąłby blok w sąsiedztwie innego bloku i czy mógłby pozostać w danym miejscu. |
+| `live_block_boxes` | Pozwala określić za pomocą prostopadłościanów własny kształt kolizji i obrys pojedynczego bloku, jeśli jego definicja zawiera `own_shape`. Jeśli pole `collision` danego stanu jest puste, prostopadłościany określają tylko obrys i przez blok nadal można przechodzić. |
+| `live_signal`, `live_signal_set` | Odczyt sygnału redstone i ustawianie sygnałów emitowanych przez blok wtyczki. |
+| `live_tick_schedule`, `live_fluid_tick` | Planowanie ticka bloku lub płynu we wskazanym miejscu. Tick bloku można zaplanować najwyżej 72 000 ticków naprzód. |
+| `live_block_entity_read`, `live_block_entity_write`, `live_block_entity_client` | Dostęp do zapisanych danych bytu blokowego i danych przekazywanych klientom. |
+| `live_chunk_state`, `live_chunk_watchers` | Sprawdzanie stopnia załadowania chunka i tego, którzy gracze go widzą. |
+| `live_drops`, `live_tree` | Sprawdzanie, co wypadłoby z bloku i jakie drzewo wyrosłoby z sadzonki. |
+| `live_block_projectile` | Wywołuje reakcję bloku z podstawowej wersji gry na trafienie pociskiem. |
+| `live_block_placed` | Wykonuje czynności związane z postawieniem bloku, na przykład umieszcza drugą połowę łóżka. Wywołaj po `live_block_set`. |
+
+Wywołanie `live_block_set` z takim samym stanem, jaki blok już ma, nic nie zmienia. Ustawienie innego stanu tego samego bloku zachowuje byt blokowy i pomija `remove`, ale powoduje wywołanie `place` tak jak `onPlace` w podstawowej wersji gry. Dlatego w `place` sprawdź, czy instancja już zna blok, lub przekaż flagę `BLOCK_UPDATE_SKIP_ON_PLACE`.
+
+Jeśli wywołanie `remove` zawiera flagę `BLOCK_PLACE_FLAG_SKIP_SIDE_EFFECTS` w polu `moved`, nie upuszczaj niczego z zawartości bytu blokowego. W ten sposób usuwają bloki polecenia `/setblock`, `/fill` i `/clone` (z wyjątkiem trybu `destroy`) oraz tłoki. Tak samo działa `live_block_set` z flagą `BLOCK_UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS`.
+
+Sygnały ustawione przez `live_signal_set` zastępują sygnały wynikające ze stanu bloku. W polach `weak` i `strong` na każdą stronę przypadają 4 bity. Najmniej znaczące bity odpowiadają stronie 0 (spód). Pole `analog` określa odczyt komparatora od 0 do 15, przy czym -1 oznacza brak odczytu. Żeby komparator w ogóle sprawdzał blok, jego definicja musi zawierać `analog: 1b`. Sama funkcja nie wysyła powiadomień, więc potem wywołaj `live_block_update` z flagą `LIVE_UPDATE_NEIGHBORS` lub `LIVE_UPDATE_COMPARATORS`.
+
+### Byty blokowe {#block-entities}
+
+W definicji bloku pole `block_entity` wskazuje typ bytu blokowego, a w definicji typu pole `blocks` wskazuje blok. Serwer tworzy i usuwa byt blokowy razem z blokiem, więc wtyczka nie musi go tworzyć. Dla każdego bytu blokowego instancja przechowuje własną strukturę, którą wyszukuje według świata i położenia.
+
+Funkcja `live_block_entity_write` przyjmuje dane do zapisania oraz dane wysyłane do klientów. Każda z tych części ma postać bezimiennego tagu złożonego w binarnym formacie NBT. Pusty ciąg bajtów pozostawia daną część bez zmian. Każdy zapis zastępuje cały tag, więc zawsze podawaj go w całości. Po włączeniu opcji `send` wszyscy gracze, którzy widzą chunk, od razu dostają część przeznaczoną dla klientów.
+
+```calx
+/// Saves a machine, and shows it to those who see it.
+fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, lit: bool) ! AbiError {
+    try c.live_block_entity_write(world, x, y, z, try nbt("\{heat: {heat}\}"), try nbt("\{lit: {lit}\}"), true)
+}
+```
+
+Polecenia, struktury i przedmioty mogą zapisywać dane NBT w bycie blokowym bez udziału wtyczki. Informuje o tym wywołanie `block_entity_data`, w którym po 24 bajtach opisujących świat, położenie i stan następują dane NBT. Zwykle wywołanie to następuje po `place`, ale polecenia `/setblock` i `/fill` z opcją `strict` pomijają `place`. Dlatego również tutaj obsłuż byt blokowy, którego instancja jeszcze nie zna.
+
+## Byty {#entities}
+
+| Funkcja | Działanie |
+| --- | --- |
+| `live_entities`, `live_entity` | Odczyt bytów z danego obszaru według rodzajów `LIVE_ENTITIES_*` lub jednego bytu w postaci struktury `LiveEntity`. |
+| `live_entity_by_uuid`, `live_entity_numbered` | Wyszukiwanie bytu po UUID lub po identyfikatorze sieciowym z pakietu klienta. |
+| `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Dodawanie bytu, upuszczanie stosu przedmiotów i usuwanie bytu. |
+| `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Umieszczanie bytu we wskazanym miejscu, przesuwanie go na tyle, na ile pozwalają bloki, ustawianie jego prędkości i przenoszenie go do innego świata. |
+| `live_entity_set` | Ustawia jedną właściwość liczbową wskazaną przez `LIVE_FIELD_*`, na przykład zdrowie w połówkach serca, czas palenia się w tickach lub odległość upadku w blokach. |
+| `live_entity_read`, `live_entity_write` | Odczyt i scalanie zapisanych danych bytu tak jak w poleceniu `/data`. Te funkcje działają wolniej od pozostałych. |
+| `live_entity_kept`, `live_entity_keep` | Dostęp do własnych danych wtyczki przechowywanych w dowolnym bycie i zapisywanych razem z nim. |
+| `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Zadawanie obrażeń, stosowanie skutków ataku, dodawanie lub usuwanie efektu, wysyłanie zdarzenia bytu do klientów i wykonywanie zamachu ręką. |
+| `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Obsługa jazdy, sprawdzanie listy pasażerów i ustalanie miejsca, w którym siedzi pasażer. |
+| `live_entity_stack`, `live_entity_stack_set` | Dostęp do stosu, który byt trzyma, nosi lub sam reprezentuje. Slot wskazuje `LIVE_SLOT_*`. |
+| `live_entity_slot`, `live_entity_client`, `live_entity_spawn_data`, `live_entity_extra` | Przekazywanie klientom synchronizowanych wartości, danych potrzebnych, gdy byt staje się widoczny, własnego pakietu moda tworzącego byt oraz synchronizowanych wartości dla bytów spoza wtyczki. |
+| `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Dostęp do bryły ograniczającej bytu, bloku, przez który byt przechodzi, i efektów wywieranych na byt przez bloki, w których się znajduje. |
+| `live_entity_watch` | Zgłasza zapotrzebowanie na wywołania `entity_load`, `entity_unload` i `entity_tick` dla bytów określonego typu z podstawowej wersji gry lub na wywołanie `item_come`. |
+| `live_watchers` | Zwraca graczy, którzy widzą ten byt. |
+| `live_collide`, `live_clip` | Sprawdzanie, jak daleko można przesunąć prostopadłościan i co przecina dany odcinek. |
+
+Własny typ bytu [zarejestruj](registries.md#what-can-be-registered) podczas ładowania wtyczki. Stan bytu przechowuj tak jak stan bytu blokowego. W pamięci trzymaj strukturę, a dane, które mają przetrwać, zapisuj za pomocą `live_entity_keep`. Przy `entity_unload` jest już za późno na zapis. Zapisuj dane na bieżąco przy każdej zmianie albo w odpowiedzi na `entity_save` zwróć dane NBT do zachowania. Serwer wysyła to wywołanie tuż przed zapisem lub odczytem bytu.
+
+```calx
+/// Puts a cart of the plugin's at a place, with what it carries kept on it.
+fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f64, load: i32) -> Entity ! AbiError {
+    let cart = try c.live_entity_spawn(world, kind, Location { world: world.raw, x: x, y: y, z: z, yaw: 0.0f32, pitch: 0.0f32 }, [])
+    try c.live_entity_keep(cart, try nbt("\{load: {load}\}"))
+    return cart
+}
+```
+
+Uchwyt jest ważny, dopóki byt pozostaje w swoim świecie. Po przeniesieniu do innego świata powstaje tam nowy byt z nowym uchwytem, który zwraca `live_entity_level`. Gracze zachowują swoje uchwyty. Gdy byt zniknie, funkcje zwracają dla niego `not_found`. To normalna sytuacja, którą trzeba uwzględnić przy każdym wywołaniu.
+
+Wywołanie `entity_dismount` pozwala wtyczce wybrać miejsce, w którym znajdzie się zsiadający pasażer. Zwróć `Vec3` lub pozostaw wybór serwerowi, nie zwracając niczego. Wywołanie `entity_seen` dotyczy tylko bytów, dla których w `live_entity_spawn_data` ustawiono opcję `when_seen`. W odpowiedzi zwróć dane przeznaczone dla danego gracza. Serwer wysyła klientom byt typu zdefiniowanego przez wtyczkę dopiero po jego `entity_load`. Dzięki temu klienci otrzymają na czas wszystko, co tam ustawisz, również dla bytu przywołanego poleceniem `/summon`.
+
+## Gracze {#players}
+
+| Funkcja | Działanie |
+| --- | --- |
+| `live_player` | Zwraca położenie, zasięg, tryb gry, wybrany slot, poziom głodu, poziomy doświadczenia i flagi w postaci struktury `LivePlayer`. |
+| `live_player_stack`, `live_player_stacks`, `live_player_stack_set`, `live_player_give` | Dostęp do ekwipunku gracza, od slotu 0 do 40. |
+| `live_player_cooldown`, `live_player_using` | Czas do ponownego użycia przedmiotu i stan przytrzymania przycisku użycia. |
+| `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Zaliczanie kryterium postępu, zwiększanie wartości statystyki i jej odczyt. |
+| `live_may_build`, `live_may_build_as`, `live_may_use` | Sprawdzanie, czy ochrona miejsca odrodzenia, granica świata, zabezpieczenia innych wtyczek i tryb gry pozwalają graczowi zmienić blok. Można też sprawdzić gracza, który jest poza grą. |
+| `live_guarded` | Sprawdza, czy zabezpieczenia innych wtyczek pozwalają samej wtyczce wprowadzać zmiany w danym miejscu. |
+
+Gracz ma dwa uchwyty. Jego własny uchwyt przyjmuje `live_player`, a uchwyt jego bytu, `LivePlayer.entity`, przyjmują funkcje obsługujące byty. Zanim wtyczka zmieni blok w imieniu gracza w sytuacji, w której podstawowa wersja gry sama nie sprawdza jego uprawnień, wywołaj `live_may_build` i `live_may_use`. Serwer nie wykonuje żadnego z tych sprawdzeń przy `live_block_set`. Nadal obowiązuje ochrona przed zmianami ze strony wtyczek ustawiona przez inną wtyczkę za pomocą `world_guards_set`. Próba zmiany bloku, bytu lub pojemnika w chronionym miejscu zwraca `conflict`. Funkcje `live_block_set` i `live_block_break` zwracają wtedy fałsz, a `live_act` nic nie robi. Wtyczka wciąż może modyfikować w tym miejscu własne byty i byty blokowe, ale nie może dodawać nowych.
+
+Gdy wtyczka coś przenosi, w jednym wywołaniu zabiera obiekt, a w drugim umieszcza go w nowym miejscu. Może się zdarzyć, że serwer odrzuci tylko pierwsze wywołanie. Maszyna na skraju chronionego obszaru mogłaby wtedy skopiować stojącą tam skrzynię wraz z zawartością albo co tick kopiować leżący tam przedmiot. Zanim więc cokolwiek zabierzesz lub umieścisz, sprawdź każdą pozycję za pomocą `live_guarded`. Traktuj obiekty w chronionych miejscach tak, jakby ich nie było. Wynik 2 oznacza, że wtyczka nie może nic zmienić w danym miejscu, 1 oznacza, że chronione są tylko inne miejsca, a 0 oznacza brak ochrony w całym świecie. W ostatnim przypadku wystarczy jedno sprawdzenie.
+
+Podczas wywołania live inne wtyczki otrzymują tylko zdarzenia `"entity_damage"` i `"entity_heal"`. Ich funkcje obsługi mogą zmienić lub anulować skutki działania wtyczki wobec gracza lub moba. Gdy anulują uderzenie, `live_entity_hurt` zwraca fałsz, nie dochodzi do odrzutu ani wywołania `entity_hit` i nie wypadają żadne przedmioty. Najpierw serwer sprawdza zabezpieczenia. Jeśli blokują uderzenie, nie pyta już żadnej wtyczki. Podczas własnych wywołań live wtyczka nie obsługuje tych dwóch zdarzeń. Serwer pomija również funkcje obsługi należące do wtyczki, której usługa jest właśnie wykonywana w ramach tego wywołania lub która obsługuje wywołane przez nie zdarzenie. Byt typu zdefiniowanego przez wtyczkę nigdy nie wywołuje tych zdarzeń. Jak zwykle otrzymuje wywołanie zwrotne `hurt`. Zmiany wprowadzone przez funkcje obsługi wchodzą w życie po zakończeniu wywołania live, z wyjątkiem tego, co funkcje te przekazują uderzonemu graczowi. W tym czasie nie mogą ładować chunków ani tworzyć światów, a ich czas wykonania wlicza się do czasu wywołania live.
+
+Wywołania dotyczące kliknięcia trafiają do wtyczki, zanim serwer podejmie jakąkolwiek akcję. Odpowiedź 1 oznacza, że wtyczka obsłużyła kliknięcie. Serwer nie użyje wtedy bloku, nie umieści przedmiotu ani nie zapyta instancji live innych wtyczek. Odpowiadaj tak tylko wtedy, gdy twoja wtyczka rzeczywiście obsługuje dane kliknięcie.
+
+## Pojemniki i stosy przedmiotów {#containers-and-stacks}
+
+Zapis stosu zaczyna się od identyfikatora przedmiotu nadanego w czasie działania serwera, zapisanego jako `u32`, oraz liczby przedmiotów zapisanej jako `i32`. Obie liczby są w porządku little-endian. Dalej następują komponenty przedmiotu w postaci bezimiennego tagu NBT, o ile przedmiot je ma. Pusty ciąg bajtów oznacza pusty stos. Identyfikator przedmiotu to 32 najmniej znaczące bity uchwytu zwracanego przez `id_resolve(REGISTRY_ITEM, ...)`.
+
+| Funkcja | Działanie |
+| --- | --- |
+| `live_container`, `live_container_read`, `live_container_set` | Sprawdzanie liczby slotów oraz odczyt i ustawianie ich zawartości w skrzyni, piecu lub innym pojemniku we wskazanym miejscu. |
+| `live_container_side`, `live_container_may` | Sprawdzanie, które sloty są dostępne z danej strony oraz czy można włożyć lub wyjąć stos. |
+| `live_stack_encode`, `live_stack_decode`, `live_stack_json` | Kodowanie stosu w formacie pakietu, odczyt z pakietu lub z pliku JSON receptury. |
+| `live_item`, `live_burn_time` | Odczyt domyślnych komponentów przedmiotu i czasu jego spalania. |
+| `live_craft` | Zwraca wynik wytwarzania dla danego układu przedmiotów w siatce. |
+| `live_act`, `live_dispense` | Użycie stosu tak, jak zrobiłby to gracz (bez udziału gracza) lub dozownik. |
+
+Aby leje, podajniki i wytwarzacze mogły korzystać z bloku wtyczki, dodaj `container: 1b` do jego definicji i obsłuż w instancji trzy wywołania. W odpowiedzi na `container_read` zwróć bajt o wartości 1 i sloty dostępne z danej strony. W odpowiedzi na `container_may` podaj, czy można włożyć lub wyjąć stos. Wywołanie `container_set` przekazuje nowy stos dla danego slotu. Obsłuż też `container_fits`, zwracając bajt o wartości 1 i wszystkie sloty, do których wolno włożyć dany stos i w których jest na niego miejsce. Jedno takie wywołanie dla wszystkich slotów zastępuje osobne wywołania `container_may` dla każdego z nich. To jedyne wywołanie, jakie wykonuje lej nad pełnym pojemnikiem.
+
+## Menu {#menus}
+
+Funkcja `live_menu_open(player, menu, title)` otwiera menu i zwraca numer jego okna. W parametrze `menu` możesz podać dowolny typ menu. Typy z podstawowej wersji gry, na przykład `generic_9x1` z rejestru `REGISTRY_MENU`, działają u każdego klienta. Własny typ wtyczki wymaga klienta z modem. Dla pozostałych klientów funkcja zwraca `unsupported`. Jeśli podasz pusty tytuł, serwer nic nie wyśle. Pozwala to wtyczce otworzyć ekran za pomocą własnego komunikatu.
+
+Serwer wyświetla to, co wskaże wtyczka. Sam nie przechowuje zawartości slotów.
+
+| Funkcja | Działanie |
+| --- | --- |
+| `live_menu_slots` | Określa zawartość wszystkich slotów, w tym 36 slotów gracza, oraz zawartość kursora. Klient otrzymuje tylko różnice. |
+| `live_menu_slot` | Wysyła zawartość jednego slotu. |
+| `live_menu_number` | Wysyła jedną z wartości liczbowych menu, na przykład stan paska postępu. |
+| `live_menu_close` | Zamyka menu bez wywoływania `menu_close`. |
+
+Każde kliknięcie trafia do wtyczki jako `menu_click` ze strukturą `LiveMenuCall`. Zawiera ona slot, przycisk i rodzaj kliknięcia określony przez `LIVE_MENU_INPUT_*`. Wtyczka przenosi stosy, umieszcza stosy gracza w jego ekwipunku za pomocą `live_player_stack_set` i ponownie wywołuje `live_menu_slots`. Serwer sprawdził już, czy gracz ma otwarte właśnie to menu, czy żyje i czy nie jest w trybie widza. Resztę sprawdź we wtyczce. Upewnij się, że slot istnieje, przycisk jest prawidłowy, gracz nadal jest w pobliżu, a blok wciąż jest na miejscu. Wywołaj `live_menu_slots` również po odrzuceniu kliknięcia, ponieważ klient przeniósł już stos po swojej stronie.
+
+## Klienty gry z modem {#clients-with-the-mod}
+
+Klient zgłasza, które kanały obsługuje. Gdy wysyła dane kanałem z przestrzeni nazw wtyczki, na przykład `crystals:grow` dla wtyczki `crystals`, wtyczka otrzymuje wywołanie `LIVE_CALL_PAYLOAD` bez konieczności rejestrowania kanału. Zawiera ono kolejno uchwyt gracza, długość nazwy kanału, nazwę kanału i dane. Bajty pochodzą od klienta, więc sprawdź wszystkie długości i wartości liczbowe oraz upewnij się, że gracz ma prawo wykonać żądaną czynność.
+
+Aby wysłać dane do klienta, zarejestruj kanał podczas ładowania wtyczki za pomocą `channel_register`, a następnie użyj poniższej funkcji.
+
+```calx
+/// Sends a payload to a player's client.
+fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError {
+    let now = try c.live_player(player)
+    try c.custom_payload_send(Connection { raw: now.connection }, channel, data)
+}
+```
+
+Do odbierania i wysyłania danych potrzebujesz uprawnienia `modded_clients`. Serwer wysyła dane po zakończeniu wywołania. Jeśli w tym samym wywołaniu po zleceniu wysyłki usuniesz byt, serwer wyśle dane przed informacją o usunięciu bytu, gdy klient jeszcze go zna. Aby dotrzeć do wszystkich graczy, którzy widzą blok lub byt, użyj `live_chunk_watchers` i `live_watchers`. W rozdziale [Surowe pakiety i zmodyfikowane klienty gry](raw-packets.md) znajdziesz identyfikatory z rejestrów potrzebne klientowi z modem oraz opis tego, co w zamian widzą gracze bez moda.
+
+## Świat i otoczenie {#the-world-around}
+
+| Funkcja | Działanie |
+| --- | --- |
+| `live_worlds`, `live_world` | Odczyt listy otwartych światów oraz czasu, pogody, wysokości, poziomu trudności i flag wybranego świata. |
+| `live_light`, `live_biome` | Odczyt poziomu oświetlenia i biomu w danym miejscu. |
+| `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Wysyłanie pobliskim graczom dźwięków, cząsteczek, zdarzeń świata i pęknięć na blokach. |
+| `live_game_event`, `live_explode` | Powiadamianie czujników sculku i wywoływanie eksplozji. |
+| `live_loot` | Losuje łup z tabeli łupów. |
+| `live_portal_exit` | Wskazuje, dokąd prowadzi portal do Netheru. |
+| `live_scores`, `live_score_set`, `live_objective_add` | Obsługa celów tablicy wyników. |
+| `live_text_resolve` | Wstawia do tekstu wyniki, wartości selektorów i dane NBT. |
+| `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | Dostęp do położenia i skali mapy oraz znaczników umieszczonych na niej przez wtyczkę. |
+
+Funkcja `live_portal_exit` może wymagać załadowania chunków, co jest niemożliwe w trakcie wywołania. Za pierwszym razem zwraca wtedy `conflict`. Od końca tego ticka przez 100 ticków to samo wywołanie zwraca już wynik. Zapamiętaj więc żądanie i ponów je w następnym ticku.
+
+### Znaczniki na mapach {#marks-on-maps}
+
+Funkcja `live_map_mark` umieszcza znacznik na mapie. Podaj identyfikator mapy z komponentu `minecraft:map_id` jej stosu oraz własny klucz wtyczki. Ponowne użycie tego samego klucza zmienia istniejący znacznik. O wyglądzie znacznika decyduje typ `minecraft:map_decoration_type` z podstawowej wersji gry lub typ, który wtyczka sama [zarejestrowała](registries.md#what-can-be-registered). Znacznik jest widoczny w odległości do 63 pikseli od środka mapy. Funkcja zwraca informację o tym, czy go widać. W polu `data` wtyczka może umieścić własne bajty, na przykład położenie bloku, który oznacza znacznik. Klient z modem wtyczki otrzyma znacznik typu zarejestrowanego przez wtyczkę dopiero wtedy, gdy wywoła ona `registry_remap` dla `REGISTRY_MAP_DECORATION_TYPE`.
+
+Znaczniki zapisują się razem z mapą. Gdy wtyczka nie jest załadowana, jej znaczniki pozostają zapisane, ale ich nie widać. Inna wtyczka może używać tych samych kluczy. Żadna z wtyczek nie widzi ani nie zmienia znaczników drugiej. Zablokowana kopia mapy również zawiera znaczniki.
+
+W podstawowej wersji gry przy ponownym rysowaniu fragmentu mapy znika z niego sztandar, którego nie ma już w świecie. Wywołanie `map_mark_check` pozwala tak samo obsłużyć znacznik. Po narysowaniu kolumny bloków, w której umieszczono znacznik, wtyczka otrzymuje identyfikator mapy, klucz i `data`. Sprawdź blok w świecie i jeśli się zmienił, wywołaj `live_map_unmark` lub `live_map_mark`. Dane wejściowe mają następujący układ.
+
+| Bajty | |
+| --- | --- |
+| Od 0 do 7 | Uchwyt świata typu `u64` |
+| Od 8 do 11 | Identyfikator mapy typu `i32` |
+| Od 12 do 15 | Długość klucza w bajtach jako `u32` |
+| Od 16 | Klucz, po nim `data` |
+
+Aby kliknięcie z mapą w ręce dodawało lub usuwało znacznik tak jak w przypadku sztandaru, obsłuż `use_block` dla `minecraft:filled_map`. Wywołaj `live_map_unmark`, jeśli `live_map_mark_data` zwraca takie same dane, jakie miałby nowy znacznik. W przeciwnym razie wywołaj `live_map_mark`, chyba że według `live_map` liczba znaczników oznaczonych jako `counted` przekracza 256.
+
+## Paczki danych {#data-packs}
+
+Katalog `data/` wtyczki to [paczka danych](registries.md#in-a-data-pack) z jej recepturami, tagami, tabelami łupów i postępami. Jeśli obok katalogu umieścisz plik `pack.mcmeta` z ustawieniem `below_world`, własne paczki danych świata będą mogły zmieniać tę zawartość.
+
+| Funkcja | Wynik |
+| --- | --- |
+| `live_resources` | Identyfikatory plików we wskazanym katalogu wszystkich paczek, na przykład `recipe` lub `recipe/crafting`. Przykładowy identyfikator to `create:recipe/crafting/shaft.json`. |
+| `live_resource` | Jeden plik z paczki o najwyższym priorytecie spośród tych, które go zawierają. |
+| `live_tag` | Zawartość tagu w postaci identyfikatorów nadanych w czasie działania serwera. |
+| `live_data_fix` | Struktura, tekst, stan bloku lub stos przedmiotów ze starszej wersji gry po konwersji do bieżącej wersji. |
+
+Odczytaj potrzebne dane przy `start`, a następnie ponownie przy `reload`. Nie rób tego w każdym ticku. W obu wywołaniach możesz czytać własne pliki wtyczki, których podstawowa wersja gry nie używa, na przykład receptury dla maszyn wtyczki. Jeśli pod daną nazwą nic nie ma, funkcja zwraca `not_found`. Taki błąd łatwo przeoczyć w dzienniku, więc napisz test, który wyszuka każdy tag, dźwięk i postęp wymieniony w kodzie.
+
+## Zwykłe API {#the-ordinary-api}
+
+Podczas wywołania live działają też funkcje zakresu regionalnego i globalnego, które nie zależą od konkretnego regionu. Są to między innymi `log`, `id_resolve`, `player_send`, `data_read` i `data_write`, `task_schedule`, `message_send`, `async_file` oraz `custom_payload_send`. Można ich użyć dla dowolnego gracza niezależnie od jego położenia. Wymagają tych samych uprawnień co w innych zakresach. Zmiany wchodzą w życie dopiero po pomyślnym zakończeniu wywołania. W razie błędu serwer je odrzuca.
+
+Poniższe funkcje nie działają w tym zakresie. Skorzystaj z ich odpowiedników w trybie live.
+
+| Niedostępne funkcje | Zwracany błąd | Odpowiedniki w trybie live |
+| --- | --- | --- |
+| `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
+| `entity_spawn` i inne operacje na bytach w regionie | `wrong_phase` lub `unsupported` | `live_entity_spawn` i pozostałe funkcje tego rodzaju |
+| `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
+
+Polecenie zlecone przez `command_run_console` również wykonuje się po zakończeniu wywołania, więc jego skutków nie da się odczytać w tym samym wywołaniu.
+
+Funkcje służące do rejestracji podczas ładowania wtyczki, takie jak `registry_register`, `command_register` i `event_subscribe`, nie mają odpowiedników wśród metod `LiveCtx`.
+
+Wtyczka może też mieć uprawnienie [`whole_world`](calling-the-host.md#the-whole-world). Przy obsłudze zdarzeń, poleceń i zadań ma wtedy dostęp do całego świata przez zwykłe funkcje oraz do pamięci instancji. Wywołania live działają jak dotychczas. Funkcje `chunk_load` i `player_has_played` zwracają w nich `wrong_scope`. Jeśli wywołanie `chunk_load` przez inną wtyczkę spowoduje załadowanie lub wyładowanie chunków, instancja zostanie o tym powiadomiona po zakończeniu wywołania tej wtyczki.
+
+## Planowanie działań na później {#later}
+
+- **Dla bloku** użyj `live_tick_schedule`. Funkcja ta uruchomi jego wywołanie zwrotne `tick`.
+- **Dla dowolnej operacji w instancji** zapisz w strukturze liczbę ticków i odliczaj je w `level_tick` lub `tick_end`. To najczęściej stosowany sposób.
+- **Przy użyciu `task_schedule`** zadanie ma dostęp do pamięci instancji, ale działa poza zakresem live. Może więc tylko zapisać informację do późniejszego wykorzystania. To samo dotyczy zdarzeń, wiadomości oraz wyników `async_file` i `async_http`.
+
+```calx
+struct Notes {
+    /// Results that came in and wait for the end of the tick.
+    arrived: List<List<u8>> = List<List<u8>>()
+}
+
+impl Notes {
+    fn run(mut self, c: LiveCtx, kind: u32, target: u64, input: List<u8>) ! AbiError {
+        if kind == CALL_KIND_ASYNC {
+            // No `live_*` function works here.
+            self.arrived.push(try c.async_result(AsyncOp { raw: u64_le(input, 0) }))
+        } else if kind == CALL_KIND_LIVE and u32.wrap(target) == LIVE_CALL_TICK_END {
+            for one in self.arrived.copy() { try use_result(c, one) }
+            self.arrived.clear()
+        }
+    }
+}
+```
+
+Aby ten przykład działał, metoda `part_call` musi przekazywać wywołania `CALL_KIND_ASYNC` do instancji. Jeśli wtyczka korzysta też z `@io` lub `kit.file`, musi odróżniać własne operacje od tych, które zleciły te mechanizmy.
+
+## Limity {#limits}
+
+| Limit | |
+| --- | --- |
+| Czas | Każde wywołanie ma osobny limit czasu, niezależny od budżetu wtyczki na tick. Wynosi 5 sekund lub jedną piątą wartości `crash-hang-seconds` albo `max-tick-time`, jeśli daje to krótszy czas. Dla `start` limit jest dwukrotnie wyższy. Jeśli w ustawieniu `tick-budget-ms` w pliku `plugins/capabilities.toml` podano wyższą wartość, to ona obowiązuje. Limit służy tylko do przerywania wywołań, które się zawiesiły. Na cały tick przypada 50 ms, więc staraj się zmieścić w kilku milisekundach. Limit dotyczy wszystkich wywołań z dostępem do pamięci instancji, także zdarzeń i zadań. Dla usług wtyczki i jej funkcji obsługujących zdarzenia innych wtyczek obowiązuje osobny [budżet czasu na tick](capabilities-and-budgets.md#budgets) dla każdego wywołania. Uprawnienie `hold_tick` tego nie zmienia. W przypadku wtyczek z tym uprawnieniem wywołania live nie obciążają tego budżetu. |
+| Pamięć | Obowiązuje wartość `plugin-heap-mb` (domyślnie 256 MiB) lub ustawienie `heap-mb` danej wtyczki w pliku `plugins/capabilities.toml`, maksymalnie 1024 MiB. Limit obejmuje wszystkie dane, które instancja przechowuje w pamięci przez cały czas działania. |
+| Dziennik | 128 wierszy lub 64 KiB na wywołanie. |
+| `live_blocks_read` | 4096 bloków. |
+| `live_clip` | 4096 bloków wzdłuż każdej osi. |
+| `live_collide`, `live_entity_move`, `live_entity_box` | 33 554 432 bloki w obszarze zajmowanym przez bryłę na całej trasie ruchu oraz przesunięcie do 1000 bloków wzdłuż każdej osi. |
+| `live_tick_schedule` | 72 000 ticków. |
+| Współrzędne | Od środka świata do 30 000 000 bloków wzdłuż osi x i z oraz do 20 000 000 wzdłuż osi y. |
+| NBT | 496 poziomów zagnieżdżenia. |
+
+Przekroczenie któregokolwiek z sześciu ostatnich limitów powoduje zwrócenie błędu `bad_argument`.
+
+Zbuduj wtyczkę poleceniem `calx build --plugin --release`. Tak zbudowana wtyczka Create działa około pięciu razy szybciej niż w wersji do debugowania.
+
+## Wątki {#threads}
+
+Serwer wykonuje wszystkie wywołania instancji w swoim wątku, jedno po drugim. Reszta serwera w tym czasie czeka, więc instancja nie potrzebuje blokad. Poza wątkiem serwera odbywają się następujące operacje.
+
+- Etapy generowania świata wykonują się w wątkach roboczych bez dostępu do pamięci instancji.
+- Obsługa ramek surowych pakietów korzysta z osobnej pamięci.
+- Wyniki operacji na plikach i gniazdach, żądań HTTP oraz zapytań SQL wracają do wtyczki w postaci wywołań.
+
+Trwającego wywołania nie przerwie też wywołanie live innej wtyczki. Gdy dwie wtyczki mają instancje live, serwer wywołuje je po kolei, w takiej kolejności, w jakiej je załadował.
+
+## Typowe pułapki {#pitfalls}
+
+Większość tych problemów pojawiła się podczas przenoszenia moda Create do wtyczki.
+
+- **Wywołanie zwrotne nigdy nie następuje.** W polu `callbacks` definicji brakuje jego nazwy. Serwer o tym nie ostrzega.
+- **Po restarcie znikają sygnały redstone lub bryły określające kolizje lub obrys.** Ustawienia `live_signal_set` i `live_block_boxes` obowiązują do usunięcia bloku lub wyładowania jego chunka. Ustaw je ponownie przy `chunk_load`.
+- **Po awarii wszystko pojawia się podwójnie.** Podczas `start` nie wyczyszczono poprzedniego stanu. Zobacz [Awarie](#faults).
+- **Lista zmienia się w trakcie pętli.** Ustawienie bloku może uruchomić funkcje zwrotne, które dodają lub usuwają byty blokowe. Przechodź po kopii listy i za każdym razem sprawdzaj, czy dany byt blokowy nadal istnieje.
+- **Obsługa pierwszego wyniku `live_event` przed pobraniem drugiego.** Podjęte działania wywołują kolejne zdarzenia i zaburzają ich kolejność. Najpierw pobierz wszystkie wyniki, a dopiero potem je obsłuż.
+- **Część maszyny znajduje się w niewczytanym chunku.** Próba odczytu drugiego końca maszyny zwraca `not_found`. Pozostaw maszynę bez zmian i przywróć jej prawidłowy stan przy `chunk_load` tego chunka.
+- **Zbyt częste wysyłanie danych.** Klient dostaje dane bytu blokowego razem z chunkiem, a tuż przed wysyłką wtyczka otrzymuje `chunk_watch`. Wtedy zapisz wartości, których dalsze zmiany klient może sam obliczyć, na przykład kąt obrotu. Używaj `send` tylko do przesyłania zmian, których klient nie potrafi sam ustalić.
+- **Dane, które klient może kazać wtyczce zapamiętać.** Wysłany przez klienta komunikat może wskazywać dowolną pozycję, gracza lub liczbę. Ogranicz ilość danych przechowywanych dla każdego gracza i usuń je przy `player_leave`.
+- **Nieaktualny uchwyt.** Po przeniesieniu do innego świata byt ma inny uchwyt. Jeśli odwołanie ma pozostać ważne, zachowaj UUID i wyszukuj byt za pomocą `live_entity_by_uuid`.
+- **Odpowiedź na `craft` zależy od danych spoza siatki wytwarzania.** Serwer zapamiętuje każdą odpowiedź.
+- **Użycie `live_craft` dla receptury obsługiwanej przez własny kod wtyczki.** Wywołań live nie można zagnieżdżać, więc `live_craft` nie wywołuje `craft` i nie znajduje żadnej receptury, której `recipe_serializer` zawiera `crafting`. Wtyczka samodzielnie wytwarzająca przedmioty musi też sprawdzać te receptury. Z tego samego powodu w trakcie wywołania nie pojawiają się `entity_save` ani `block_entity_read`, a `live_entity_read` zwraca ostatnio zachowane dane.
+- **Wtyczka działa w wersji do debugowania.** Zobacz [Limity](#limits).
+
+## Testowanie {#testing}
+
+Instancja live potrzebuje serwera z otwartymi światami, więc [test samego hosta](testing.md) nie wystarczy. Uruchom serwer testowy z osobnym katalogiem świata. Nigdy nie używaj do tego świata, na którym ci zależy. Sprawdź działanie wtyczki poleceniami `/setblock`, `/data get block`, `/execute if block`, `/tick step` i `/forceload`. Polecenie `data get block` pokazuje dane, które zostaną zapisane, więc sprawdza też działanie `block_entity_read`.
+
+Dla każdego bytu blokowego warto wykonać następujące testy.
+
+1. Postaw blok, użyj go i porównaj wynik `/data get block` z oczekiwanym.
+2. Wyładuj chunk z tym blokiem i wczytaj go ponownie. Polecenie `/forceload remove` wyładuje chunk tylko wtedy, gdy w promieniu trzech chunków nie ma żadnego chunka z wymuszonym ładowaniem, a w pobliżu nie ma graczy.
+3. Zatrzymaj serwer, uruchom go ponownie i jeszcze raz sprawdź stan bloku.
+4. Wypróbuj `/setblock` z danymi NBT, `/setblock` z opcją `strict` oraz `/clone`.
+5. Celowo wywołaj panikę i sprawdź, czy po niej wszystko nadal działa.
+
+W repozytorium Calcite testy `src/test/plugin_live*.calx` sprawdzają funkcje live za pomocą małej wtyczki i serwera działających w jednym procesie. Środowisko to przygotowuje `src/test/support/live_probe.calx`. Test `src/test/plugin_live_showcase.calx` uruchamia przykładową wtyczkę.
+
+Zobacz też [opis funkcji live](api/live.md) oraz [układy danych i stałe](api/types.md).
