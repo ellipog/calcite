@@ -1,0 +1,102 @@
+---
+title: IDs mit Namensraum
+description: Blöcke, Gegenstände und andere Einträge über Namen wie minecraft:stone nachschlagen, damit das Plugin auch bei Änderungen der numerischen Minecraft-IDs funktioniert.
+---
+
+# IDs mit Namensraum
+
+Von tools/gen_plugin_abi.calx aus plugins/api/v1/calcite_v1.toml generiert. Nicht bearbeiten.
+
+Beim Laden werden IDs mit Namensraum in Laufzeit-Handles aufgelöst. So enthalten kompilierte Plugins keine fest eingebauten numerischen Vanilla-IDs und müssen nach Minecraft-Updates nicht neu kompiliert werden.
+
+## id_resolve
+
+Löst eine ID mit Namensraum in einer Vanilla- oder Plugin-Registry auf.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 18 | 1.0 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_id_resolve(uint64_t ctx, uint32_t registry, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `registry` | [`enum:Registry`](types.md#registry) | Die Registry. |
+| `name` | `str` | Die ID, wie `minecraft:diamond_sword`. |
+
+Ergebnis: [`handle:registry_entry`](README.md#handles). Der Eintrag.
+
+## id_name
+
+Die ID eines Registry-Eintrags einschließlich Namensraum.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 19 | 1.0 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_id_name(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entry` | [`handle:registry_entry`](README.md#handles) | Der Eintrag. |
+
+Ergebnis: `str`. Die ID.
+
+## id_in_tag
+
+Prüft anhand der aktuellen Datenpakete, ob ein Registry-Eintrag zu einem Tag gehört. Derzeit nur für Blöcke in einem Aufruf des Providers `feature` verfügbar. In allen anderen Fällen lautet das Ergebnis `unsupported`. Bei Live-Aufrufen liefert `live_tag` den Inhalt eines Tags.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 20 | 1.0 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_id_in_tag(uint64_t ctx, uint64_t entry, const uint8_t* tag_ptr, size_t tag_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entry` | [`handle:registry_entry`](README.md#handles) | Der Eintrag. |
+| `tag` | `str` | Das Tag, wie `minecraft:logs`, ohne das `#`. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## block_state_resolve
+
+Ermittelt den Blockzustand aus der Schreibweise für Befehle.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 21 | 1.0 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_block_state_resolve(uint64_t ctx, const uint8_t* state_ptr, size_t state_len, uint32_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `state` | `str` | Der Blockzustand, etwa `minecraft:chest[facing=north]`. Für ausgelassene Eigenschaften gelten die Standardwerte. |
+
+Ergebnis: `u32`. Die Laufzeit-ID des Blockzustands. Sie gilt bis zum nächsten Serverstart.
+
+## block_state_name
+
+Ein Blockzustand mit Blocknamen und sämtlichen Eigenschaften.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 22 | 1.0 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `state` | `u32` | Die Laufzeit-ID des Blockzustands. |
+
+Ergebnis: `str`. Der Blockzustand, etwa `minecraft:chest[facing=north,type=single,waterlogged=false]`.

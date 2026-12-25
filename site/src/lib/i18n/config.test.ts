@@ -5,8 +5,6 @@ import config from '../../../next.config';
 import { getClientDict } from './client';
 import { getServerDict } from './server';
 import { getStoreDict } from './store';
-import { profileText } from './profile';
-import { profileCharts } from './profile-charts';
 import { LOCALES, localePath, openGraphLocale, pickLocale, preferredLocale, stripLocale } from './config';
 
 test('Norwegian browser tags select Bokmål and respect language priorities', () => {
@@ -120,11 +118,11 @@ function checkTranslation(en: unknown, translated: unknown, key: string) {
 	}
 }
 
-for (const locale of ['nb', 'sv', 'de'] as const) {
+for (const locale of LOCALES) {
+	if (locale === 'en') continue;
 	test(`${locale} preserves the placeholders in every English string`, () => {
-		for (const get of [getClientDict, getServerDict, getStoreDict, profileText]) {
+		for (const get of [getClientDict, getServerDict, getStoreDict]) {
 			checkTranslation(get('en'), get(locale), get.name);
 		}
-		checkTranslation(profileCharts('en').label, profileCharts(locale).label, 'charts');
 	});
 }

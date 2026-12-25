@@ -7,7 +7,7 @@
 
 Calcite ist ein Server für Minecraft: Java Edition 26.4.1, von Grund auf in [Calx](https://calxlang.com) geschrieben. Du kannst mit dem ganz normalen Minecraft-Client beitreten. Calcite liest und schreibt dieselben Welten, Datenpakete und `server.properties` wie Vanilla, der offizielle Server von Mojang.
 
-[Download](https://calcitemc.com/download) · [Dokumentation](https://calcitemc.com/docs) · [Plugin-Store](https://calcitemc.com/plugins) · [Discord](https://calcitemc.com/discord)
+[Download](https://calcitemc.com/de/download) · [Dokumentation](https://calcitemc.com/de/docs) · [Plugin-Store](https://calcitemc.com/de/plugins) · [Discord](https://calcitemc.com/discord)
 
 [English](../../README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Norsk](README.nb.md) · [Svenska](README.sv.md) · Deutsch
 
@@ -18,7 +18,7 @@ Calcite ist ein Server für Minecraft: Java Edition 26.4.1, von Grund auf in [Ca
 - **Befehle und Datenpakete:** Calcite unterstützt die Vanilla-Befehle und Datenpakete mit Funktionen, Rezepten, Beutetabellen und Weltgenerierung.
 - **Konten und Chat:** Online-Modus mit Mojang-Konten, signierter Chat und Velocity-Proxys.
 - **Neustarts:** Unter Linux und macOS bleiben die Spieler verbunden, während der Server neu startet oder auf einen neuen Build wechselt.
-- **Abstürze:** Unter Linux und macOS startet der Server von selbst neu. Die Spieler sind [etwa eine Sekunde später](https://calcitemc.com/docs/hosting#what-a-crash-costs-a-player) wieder in der Welt, ohne sich erneut verbinden zu müssen.
+- **Abstürze:** Unter Linux und macOS startet der Server von selbst neu. Die Spieler sind [etwa eine Sekunde später](https://calcitemc.com/de/docs/hosting#what-a-crash-costs-a-player) wieder in der Welt, ohne sich erneut verbinden zu müssen.
 - **Plugins:** Calcites eigene API unterstützt native Plugins und WebAssembly-Plugins. Letztere laufen in einer Sandbox. Du kannst beide im laufenden Betrieb neu laden.
 - **Hosting:** Es gibt Builds für Windows, Linux und macOS, ein Docker-Image und Eggs für Pterodactyl und Pelican. Außerdem kannst du Chunks vorgenerieren und mit dem Profiler die Serverleistung untersuchen.
 
@@ -27,7 +27,7 @@ Calcite ist ein Server für Minecraft: Java Edition 26.4.1, von Grund auf in [Ca
 - **Es gibt noch keine stabile Version**, nur Nightly-Builds. Sichere deine Welt, bevor du sie mit einem solchen Build öffnest.
 - **Ein einziger Thread aktualisiert alle Entitäten pro Tick**, genau wie in Vanilla. Andere Threads generieren, beleuchten, laden und speichern Chunks und übernehmen das Kodieren und Komprimieren von Paketen. Stehen mindestens drei Prozessoren zur Verfügung und sind die Spieler weit genug voneinander entfernt, übernehmen andere Threads auch das natürliche Spawnen, zufällige Ticks, Regen und Schnee.
 - **Plugins und Mods für andere Server laufen nicht auf Calcite.** Das gilt unter anderem für Plugins für Bukkit, Spigot und Paper sowie für Mods für Fabric, Forge und NeoForge.
-- **Die Plugin-API ist noch in Arbeit.** Einige Ereignisse und Funktionen [sind noch nicht verfügbar](https://calcitemc.com/docs/host-api#status). Bis zur ersten Veröffentlichung können weitere hinzukommen.
+- **Die Plugin-API ist noch in Arbeit.** Einige Ereignisse und Funktionen [sind noch nicht verfügbar](https://calcitemc.com/de/docs/host-api#status). Bis zur ersten Veröffentlichung können weitere hinzukommen.
 - **Unter Windows** müssen sich alle Spieler nach einem Neustart erneut verbinden. Nach einem Absturz musst du den Server selbst wieder starten.
 
 ## Einen Server einrichten
@@ -59,7 +59,7 @@ echo "eula=true" > eula.txt
 ./calcite
 ```
 
-Unter Linux auf ARM64 heißt die Datei `calcite-linux-arm64.tar.gz`, auf einem Mac mit Apple Silicon `calcite-macos-arm64.tar.gz`. Bei einer minimalen Linux-Installation musst du eventuell zuerst [libcurl und CA-Zertifikate](https://calcitemc.com/docs/start#download-a-nightly) installieren.
+Unter Linux auf ARM64 heißt die Datei `calcite-linux-arm64.tar.gz`, auf einem Mac mit Apple Silicon `calcite-macos-arm64.tar.gz`. Bei einer minimalen Linux-Installation musst du eventuell zuerst [libcurl und CA-Zertifikate](https://calcitemc.com/de/docs/start#download-a-nightly) installieren.
 
 **Windows** (PowerShell)
 
@@ -90,9 +90,9 @@ Beim ersten Start lädt der Server einige Megabyte Spieldaten von Mojang herunte
   ›  Players    up to 20
 ```
 
-Auf der [Downloadseite](https://calcitemc.com/download) findest du alle Builds, auch einen für Prozessoren ohne AVX2. Dort kannst du deine Einstellungen, die Whitelist und die Liste der Operatoren direkt ins Archiv aufnehmen. Die Anleitung [Erste Schritte](de/docs/guide/start.md) erklärt die einzelnen Schritte und zeigt dir, wie du Calcite aus dem Quellcode baust.
+Auf der [Downloadseite](https://calcitemc.com/de/download) findest du alle Builds, auch einen für Prozessoren ohne AVX2. Dort kannst du deine Einstellungen, die Whitelist und die Liste der Operatoren direkt ins Archiv aufnehmen. Die Anleitung [Erste Schritte](de/docs/guide/start.md) erklärt die einzelnen Schritte und zeigt dir, wie du Calcite aus dem Quellcode baust.
 
-Einmal pro Stunde meldet der Server an calcitemc.com, dass er läuft. Dabei übermittelt er [nur eine zufällige ID](https://calcitemc.com/docs/configuration#heartbeat). Mit `heartbeat=false` in `calcite.properties` schaltest du diese Meldung aus.
+Einmal pro Stunde meldet der Server an calcitemc.com, dass er läuft. Dabei übermittelt er [nur eine zufällige ID](https://calcitemc.com/de/docs/configuration#heartbeat). Mit `heartbeat=false` in `calcite.properties` schaltest du diese Meldung aus.
 
 ## Benchmarks
 
@@ -119,7 +119,7 @@ So viele Chunks mit Vanilla-Gelände generieren die Server pro Sekunde, je nach 
 
 <!-- /worldgen -->
 
-Gemessen auf einem i9-13900K unter Linux. Angegeben ist der Median aus 3 Durchläufen. Auf Calcite lief Minecraft 26.4.1, auf Pumpkin 26.4 und auf den übrigen Servern 26.3. Bei den Messungen mit 1 bzw. 8 Threads galt die Begrenzung bei Pumpkin für den gesamten Prozess, bei den anderen Servern nur für die Threads zur Weltgenerierung.
+Gemessen auf einem i9-13900K unter Linux. Angegeben ist der Median aus 3 Durchläufen. Calcite lief mit Minecraft 26.4.1, Pumpkin mit 26.4 und die übrigen mit 26.3. Bei den Messungen mit 1 bzw. 8 Threads galt die Begrenzung bei Pumpkin für den gesamten Prozess, bei den anderen Servern nur für die Threads zur Weltgenerierung.
 
 Weitere Messungen auf demselben Rechner:
 
@@ -155,7 +155,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-Beginne mit der Anleitung [Dein erstes Plugin](../../docs/plugins/first-plugin.md) oder sieh dir die [Beispiel-Plugins](../../plugins/samples/README.md) an. Beide Seiten sind auf Englisch.
+Beginne mit der Anleitung [Dein erstes Plugin](de/docs/plugins/first-plugin.md) oder sieh dir die [Beispiel-Plugins](../../plugins/samples/README.md) an. Beide Seiten sind auf Englisch.
 
 ## So vergleichen wir Calcite mit Vanilla
 
@@ -165,9 +165,9 @@ Das [Testsystem](../../rig/README.md) gibt Vanilla und Calcite dieselben Eingabe
 
 ## Dokumentation
 
-**Server betreiben** (teilweise auf Englisch): [Erste Schritte](de/docs/guide/start.md) · [Mit Freunden spielen](de/docs/guide/friends.md) · [Konfiguration](../../docs/guide/configuration.md) · [Docker und Hosting-Panels](../../docs/guide/docker.md) · [Neustarts, Abstürze und Hosting](../../docs/hosting.md) · [Chunks vorgenerieren](../../docs/pregen.md) · [Betrieb hinter einem Proxy](de/docs/guide/proxies.md) · [Konsole](de/docs/guide/console.md) · [Profiling](../../docs/guide/profiling.md) · [Aufzeichnung und Wiedergabe](../../docs/guide/recording.md) · [Welten und Vanilla](../../docs/guide/vanilla.md) · [Karten von Welten und Generatoren](../../docs/guide/maps.md)
+**Server betreiben**: [Erste Schritte](de/docs/guide/start.md) · [Mit Freunden spielen](de/docs/guide/friends.md) · [Konfiguration](de/docs/guide/configuration.md) · [Docker und Hosting-Panels](de/docs/guide/docker.md) · [Neustarts, Abstürze und Hosting](de/docs/hosting.md) · [Chunks vorgenerieren](de/docs/pregen.md) · [Betrieb hinter einem Proxy](de/docs/guide/proxies.md) · [Konsole](de/docs/guide/console.md) · [Profiling](de/docs/guide/profiling.md) · [Aufzeichnung und Wiedergabe](de/docs/guide/recording.md) · [Welten und Vanilla](de/docs/guide/vanilla.md) · [Karten von Welten und Generatoren](de/docs/guide/maps.md)
 
-**Plugins schreiben** (auf Englisch): [Dein erstes Plugin](../../docs/plugins/first-plugin.md) · [Plugin-API mit allen Anleitungen](../../plugins/api/HOST_API.md) · [API-Referenz](../../docs/plugins/api/README.md) · [Paketierung](../../docs/plugins/packaging.md) · [WebAssembly](../../docs/plugins/wasm.md) · [Tests](../../docs/plugins/testing.md) · [Beispiele](../../plugins/samples/README.md)
+**Plugins schreiben** (auf Englisch): [Dein erstes Plugin](de/docs/plugins/first-plugin.md) · [Plugin-API mit allen Anleitungen](../../plugins/api/HOST_API.md) · [API-Referenz](de/docs/plugins/api/README.md) · [Paketierung](de/docs/plugins/packaging.md) · [WebAssembly](de/docs/plugins/wasm.md) · [Tests](de/docs/plugins/testing.md) · [Beispiele](../../plugins/samples/README.md)
 
 **An Calcite mitarbeiten** (auf Englisch): [Mitwirken](../../CONTRIBUTING.md) · [Quellcode](../../src/README.md) · [Testsystem](../../rig/README.md) · [Benchmarks](../../bench/README.md) · [Datengenerator](../../oracle/datagen/README.md) · [Website](../../site/README.md) · [Entwicklungsplan](../PLAN.md) · [Entscheidungsprotokoll](../decisions.md)
 

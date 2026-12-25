@@ -22,7 +22,7 @@ test('every language fills in the same values as English', () => {
 				const shown = (text as Record<string, string>)[key];
 				assert.ok(shown.trim() && !shown.includes('\u2014'), `${locale} ${name} ${key}`);
 				// Chinese and Japanese need no word for ticks beside their count
-				const wanted = key === 'exceeded' && !shown.includes('{unit}') ? holes(value).filter((h) => h !== '{unit}') : holes(value);
+				const wanted = (locale === 'zh' || locale === 'ja') && key === 'exceeded' && !shown.includes('{unit}') ? holes(value).filter((h) => h !== '{unit}') : holes(value);
 				assert.deepEqual(holes(shown), wanted, `${locale} ${name} ${key}`);
 			}
 		}

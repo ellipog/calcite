@@ -1,11 +1,11 @@
 ---
 title: Profiling
-description: Der integrierte Server-Profiler, /tps, /mspt, /health, Profiling bei der Wiedergabe, calcitemc.com/profile und perf unter Linux.
+description: Der integrierte Server-Profiler, /tps, /mspt, /health, Profiling bei der Wiedergabe, calcitemc.com/de/profile und perf unter Linux.
 ---
 
 # Profiling
 
-Calcite bietet einen integrierten Profiler, zeichnet Verzögerungsspitzen laufend auf und zeigt mit mehreren Befehlen aktuelle Leistungsdaten an. Unter [calcitemc.com/profile](https://calcitemc.com/profile) kannst du Profile im Browser auswerten. Das funktioniert unter Linux, Windows und macOS ohne zusätzliche Berechtigungen oder Shell-Zugriff.
+Calcite bietet einen integrierten Profiler, zeichnet Verzögerungsspitzen laufend auf und zeigt mit mehreren Befehlen aktuelle Leistungsdaten an. Unter [calcitemc.com/de/profile](https://calcitemc.com/de/profile) kannst du Profile im Browser auswerten. Das funktioniert unter Linux, Windows und macOS ohne zusätzliche Berechtigungen oder Shell-Zugriff.
 
 ## Live-Befehle {#live-commands}
 
@@ -56,7 +56,7 @@ Weitere Unterbefehle von `/profile`:
 | `/profile xray` | Zeigt für jede Anti-Xray-Komponente Zeitaufwand und Ausführungsort sowie Zähler und Speicherbedarf von Anti-Xray. Die Werte gelten seit Beginn der laufenden Aufzeichnung, sonst seit dem Serverstart. |
 | `/profile monitor [ms\|stop]` | Meldet Ticks, die länger als `ms` dauern (Standardwert 50), höchstens einmal pro Sekunde im Chat oder in der Konsole. |
 
-Der Vanilla-Befehl `/perf start|stop` verwendet denselben Profiler für die einzelnen Codeabschnitte. Er schreibt die vollständige hierarchische Aufschlüsselung in `server/profiling.txt` und `server/profile.json` im Archiv `debug/profiling/*.zip`. Das Archiv kannst du direkt auf `calcitemc.com/profile` ziehen.
+Der Vanilla-Befehl `/perf start|stop` verwendet denselben Profiler für die einzelnen Codeabschnitte. Er schreibt die vollständige hierarchische Aufschlüsselung in `server/profiling.txt` und `server/profile.json` im Archiv `debug/profiling/*.zip`. Das Archiv kannst du direkt auf [`calcitemc.com/profile`](https://calcitemc.com/de/profile) ziehen.
 
 ## Eine Diagnosedatei weitergeben {#a-file-to-hand-over}
 
@@ -119,7 +119,7 @@ Du kannst den integrierten Profiler bei der deterministischen Wiedergabe mitlauf
 ./calcite --replay recordings/2026-12-10-1.inputs --profile before.calcite-profile.json
 ```
 
-Ziehe `before.calcite-profile.json` auf `calcitemc.com/profile`, klicke auf **Compare file** und wähle `after.calcite-profile.json` aus. So siehst du bei identischen Eingaben die genauen Unterschiede je Phase und Entität.
+Ziehe `before.calcite-profile.json` auf [`calcitemc.com/profile`](https://calcitemc.com/de/profile), klicke auf **Mit Datei vergleichen** und wähle `after.calcite-profile.json` aus. So siehst du bei identischen Eingaben die genauen Unterschiede je Phase und Entität.
 
 ## Warnungen bei Überlastung {#overload-warnings}
 
