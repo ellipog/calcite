@@ -284,6 +284,8 @@ Allt annat är som i spelet, och på en server utan en sådan plugin är det hä
 
 Konvertera flera pluginer med `--each`, till exempel `calx tools/jar2calcite.calx MAPP --each plugins`. Pluginer som behöver varandra hamnar då i samma paket, och var och en av de andra får sitt eget. I ett enda paket tar pluginer som inte behöver varandra mer minne och längre tid att läsa in.
 
+Första starten med en ny eller uppdaterad plugin kompilerar den, och det tar längre tid och kräver mer minne än senare starter. Sex pluginer tog ungefär en minut på en i9-13900K med 8 trådar, och som mest 2,2 GiB med var sitt paket. I ett enda paket behövde de 5,5 GiB, så en server med 4 GB kunde inte starta med det. Senare starter tog ungefär en sekund och som mest 0,6 GiB. Loggen varnar innan servern kompilerar en plugin som behöver mer minne än vad som är ledigt.
+
 Om loggen säger att en plugin konverterades med en äldre konverterare ska du konvertera dess jar igen.
 
 ### Pluginkatalogen {#the-plugin-directory}
