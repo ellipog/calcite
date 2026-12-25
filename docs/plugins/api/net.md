@@ -684,7 +684,7 @@ Returns 0 on success.
 
 ## connection_go_on
 
-Lets go of a connection this plugin holds since `connection_configured`, as the next tick starts. The client goes on once no other plugin holds it. Does nothing to a connection this plugin doesn't hold.
+Lets go of a connection this plugin holds since `connection_configured` or `login_profile`, as the next tick starts. The client goes on once no other plugin holds it, and after `login_profile` the handler that held it gets the event again. Does nothing to a connection this plugin doesn't hold.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

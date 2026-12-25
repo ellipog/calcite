@@ -1,0 +1,436 @@
+/// Checks that a handler of `login_profile` can hold one login while it waits for something (D2999), on a live
+/// server, natively and on Wasmtime: nobody else waits for it, the handler gets the event again with what it left
+/// and the others only once, it can hold it again or refuse it, and nobody gets in because it never answered, failed,
+/// or its plugin was reloaded or disabled meanwhile.
+module test.plugin_held_logins
+
+import plugin.loader.{Notice}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import std.time.{Instant}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server_with_plugins, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes, plugin_host}
+
+// What it does with somebody goes by the first letter of their name, and how often it has been asked is in the reason
+// it leaves: H is held once and T twice, E is refused after a wait, F fails after one, and N is never let go.
+const KEEPER: str = #"
+import calcite.{AbiError, Connection, LOG_LEVEL_INFO, NetCtx, ServerCtx}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "keeper", api: "1.27")
+pub struct Keeper {
+    asked: Asked
+    free: Free
+    fall: Fall
+}
+
+fn text(e: Event, name: str) -> String {
+    let t = e.fields.find(String(name)) else return String("-")
+    return match t {
+        Tag.String(s) => s.copy(),
+        _ => t.to_snbt(),
+    }
+}
+
+@on("login_profile")
+pub fn asked(ctx: NetCtx, e: Event) ! AbiError {
+    let name = text(e, "name")
+    let raw: i64? = e.get("connection")
+    let before = text(e, "reason")
+    let times = if before == "1" { 1 } else if before == "2" { 2 } else { 0 }
+    try ctx.log(LOG_LEVEL_INFO, "keeper {name} {times} {text(e, "hold")} {raw ?? 0}")
+    let holds = match name[0..1] {
+        "H" | "E" | "F" => times < 1,
+        "T" => times < 2,
+        "N" => true,
+        _ => false,
+    }
+    if holds {
+        try ctx.event_set_field("reason", to_bytes(Tag.String("{times + 1}")))
+        try ctx.event_set_field("hold", to_bytes(Tag.Byte(1)))
+        return
+    }
+    if name.starts_with("E") {
+        try ctx.event_set_field("reason", to_bytes(Tag.String("no, after all")))
+        try Event.cancel(ctx, true)
+    }
+    if name.starts_with("F") { panic("the keeper fell asleep") }
+}
+
+@command("fall")
+pub fn fall(_ctx: ServerCtx) -> Text ! Text {
+    panic("the keeper fell down")
+}
+
+@command("free")
+pub fn free(ctx: ServerCtx, raw: i64) -> Text ! Text {
+    return match ctx.connection_go_on(Connection { raw: u64.wrap(raw) }) {
+        ok => Text.plain("done."),
+        err(e) => Text.plain("refused {e.name()}."),
+    }
+}
+"#
+
+// One handler before the keeper's and one after.
+const PORTER: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, NetCtx}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "porter", api: "1.27")
+pub struct Porter {
+    early: Early
+    late: Late
+}
+
+fn text(e: Event, name: str) -> String {
+    let t = e.fields.find(String(name)) else return String("-")
+    return match t {
+        Tag.String(s) => s.copy(),
+        _ => t.to_snbt(),
+    }
+}
+
+@on("login_profile", priority: Priority.Early)
+pub fn early(ctx: NetCtx, e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "early {text(e, "name")}")
+}
+
+@on("login_profile", priority: Priority.Late)
+pub fn late(ctx: NetCtx, e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "late {text(e, "name")} {text(e, "hold")} {try ctx.event_cancelled()}")
+}
+"#
+
+// Hears it at three levels, with the others in between. It holds whoever begins with L at the second, and says in the
+// reason how often it was called.
+const LAYERS: str = #"
+import calcite.{AbiError, Connection, EVENT_LEVEL_FIRST, EVENT_LEVEL_LAST, EVENT_LEVEL_NORMAL, EVENT_LOGIN_PROFILE, GlobalCtx, LOG_LEVEL_INFO, NetCtx, ServerCtx}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Part, Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "layers", api: "1.27")
+pub struct Layers {
+    asked: Asked
+    says: Says
+    free: Free
+    hear: Hear
+}
+
+pub struct Says {}
+
+impl Part for Says {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.event_levels(EVENT_LOGIN_PROFILE, EVENT_LEVEL_FIRST | EVENT_LEVEL_NORMAL | EVENT_LEVEL_LAST)
+    }
+}
+
+fn text(e: Event, name: str) -> String {
+    if let Tag.String(s) = e.fields.find(String(name)) { return s.copy() }
+    return String()
+}
+
+@on("login_profile")
+pub fn asked(ctx: NetCtx, e: Event) ! AbiError {
+    let name = text(e, "name")
+    if not name.starts_with("L") { return }
+    // Until somebody sets it, it's the server's own words.
+    let said = text(e, "reason")
+    let before = if ["i", "ii", "iii"].any(|s| said == s) { said } else { String() }
+    let raw: i64? = e.get("connection")
+    try ctx.log(LOG_LEVEL_INFO, "layers {name} {before} {raw ?? 0}")
+    try ctx.event_set_field("reason", to_bytes(Tag.String("{before}i")))
+    if before == "i" { try ctx.event_set_field("hold", to_bytes(Tag.Byte(1))) }
+}
+
+@command("hear")
+pub fn hear(ctx: ServerCtx, set: i32) -> Text ! Text {
+    return match ctx.event_levels(EVENT_LOGIN_PROFILE, u32.wrap(set)) {
+        ok => Text.plain("done."),
+        err(e) => Text.plain("refused {e.name()}."),
+    }
+}
+
+@command("free")
+pub fn free(ctx: ServerCtx, raw: i64) -> Text ! Text {
+    return match ctx.connection_go_on(Connection { raw: u64.wrap(raw) }) {
+        ok => Text.plain("done."),
+        err(e) => Text.plain("refused {e.name()}."),
+    }
+}
+"#
+
+/// What the plugins logged since they were last asked, and `faults` of theirs.
+fn told(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    var out = List<String>()
+    for n in d.host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Faulted(f) => out.push("fault {f.handler}"),
+            _ => {},
+        }
+    }
+    return out
+}
+
+fn check(got: List<String>, want: List<String>, what: String) {
+    if got != want { panic("{what}\n got: {got.join(" | ")}\nwant: {want.join(" | ")}") }
+}
+
+fn epoch_of(rig: Rig, id: str) -> u64 {
+    let d = rig.server.driver.value else panic("no plugins")
+    for p in d.host.plugins { if p.manifest.id == id { return p.reload_epoch } }
+    panic("no {id}")
+}
+
+fn runs(rig: Rig, id: str) -> bool {
+    let d = rig.server.driver.value else panic("no plugins")
+    return d.host.plugins.any(|p| p.manifest.id == id and p.enabled)
+}
+
+/// The lines of those that hold without the connection they end in, and that connection.
+fn cut(all: List<String>) -> (List<String>, String) {
+    var out = List<String>()
+    var raw = String()
+    for line in all {
+        let words = line.split(" ")
+        if words[0] != "keeper" and words[0] != "layers" {
+            out.push(line.copy())
+            continue
+        }
+        raw = words[words.len() - 1].copy()
+        out.push(words[0..words.len() - 1].join(" "))
+    }
+    return (out, raw)
+}
+
+/// What became of somebody's login: `closed`, `in` or `waits`.
+fn became(rig: Rig, at: usize) -> str {
+    return if rig.clients[at].closed { "closed" } else if rig.clients[at].finished { "in" } else { "waits" }
+}
+
+fn is_waiting(rig: Rig, at: usize) -> bool {
+    return not rig.clients[at].finished and not rig.clients[at].closed
+}
+
+fn exercise(dir: String, runtime: String) {
+    let host = plugin_host(dir.copy(), [], 50, wasm: runtime == "wasm")
+    let net = Net.new()!
+    let server = open_server_with_plugins(load_vanilla_data(), net, host, join(dir, "world"))
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.tick()
+    _ = told(mut rig)
+
+    // One is held, and somebody who comes after her is through before her.
+    let hal = rig.hello(String("Hal"))
+    rig.tick_n(3)
+    let (first, hers) = cut(told(mut rig))
+    check(first, ["early Hal", "keeper Hal 0 0b"], "held at the keeper's")
+    let ann = rig.join(String("Ann"))
+    assert(not rig.clients[ann].closed and is_waiting(rig, hal), "Ann is in, and Hal waits")
+    let (anns, _) = cut(told(mut rig))
+    check(anns, ["early Ann", "keeper Ann 0 0b", "late Ann 0b false"], "Ann's")
+    rig.tick_n(40)
+    check(told(mut rig), [], "nobody's asked while it waits")
+    _ = answer(mut rig, "keeper:free {hers}")
+    rig.until_finished(hal)
+    assert(not rig.clients[hal].closed, "let in")
+    check(cut(told(mut rig)).0, ["keeper Hal 1 0b", "late Hal 0b false"], "the one who held it again, with what it left, and then the next")
+
+    // It can hold it more than once.
+    let tom = rig.hello(String("Tom"))
+    rig.tick_n(3)
+    let toms = cut(told(mut rig)).1
+    _ = answer(mut rig, "keeper:free {toms}")
+    rig.tick_n(3)
+    assert(is_waiting(rig, tom), "held again")
+    check(cut(told(mut rig)).0, ["keeper Tom 1 0b"], "asked again")
+    _ = answer(mut rig, "keeper:free {toms}")
+    rig.until_finished(tom)
+    check(cut(told(mut rig)).0, ["keeper Tom 2 0b", "late Tom 0b false"], "through at last")
+
+    // Ten at once each wait for their own, whatever order they're let go in.
+    var ten: List<(usize, String)> = []
+    for n in 0..10 { ten.push((rig.hello("Hen{n}"), String())) }
+    rig.tick_n(3)
+    let all = told(mut rig)
+    for i in 0..ten.len() {
+        let its = all.filter(|l| l.starts_with("keeper Hen{i} "))
+        assert(its.len() == 1, "Hen{i} is asked about once: {all}")
+        ten[i].1 = cut(its).1
+        assert(is_waiting(rig, ten[i].0), "Hen{i} waits")
+    }
+    ten.reverse()
+    for (at, raw) in ten {
+        _ = answer(mut rig, "keeper:free {raw}")
+        rig.until_finished(at)
+        assert(not rig.clients[at].closed, "{rig.clients[at].name} is in")
+    }
+    _ = told(mut rig)
+    _ = rig.server.take_logs()
+
+    // One that hears it at several levels holds it at one of them: those before it aren't asked again, and those after
+    // it wait, its own too. So it is if it says other levels meanwhile, even without the one it held it at.
+    for (name, set) in [("Lea", 0), ("Liv", 1 | 8), ("Lou", 1 | 4)] {
+        let at = rig.hello(String(name))
+        rig.tick_n(3)
+        let (before, raw) = cut(told(mut rig))
+        check(before, ["layers {name} ", "early {name}", "keeper {name} 0 0b", "layers {name} i"], "{name}, held at the second level")
+        if set != 0 {
+            let said = answer(mut rig, "layers:hear {set}")
+            assert(said.contains("done."), "{name}: {said}")
+        }
+        rig.tick_n(10)
+        assert(is_waiting(rig, at), "{name} waits")
+        check(told(mut rig), [], "{name}: nobody's asked while it waits")
+        _ = answer(mut rig, "layers:free {raw}")
+        rig.until_finished(at)
+        assert(not rig.clients[at].closed, "{name} is in")
+        var want: List<String> = ["layers {name} ii", "late {name} 0b false"]
+        if name != "Lou" { want.push("layers {name} iii") }
+        check(cut(told(mut rig)).0, want, "{name}, let go of")
+        _ = answer(mut rig, "layers:hear {1 | 4 | 16}")
+    }
+
+    // Refused after a wait, and by a handler that fails after one.
+    let eve = rig.hello(String("Eve"))
+    rig.tick_n(3)
+    let theirs = cut(told(mut rig)).1
+    _ = answer(mut rig, "keeper:free {theirs}")
+    rig.tick_n(3)
+    assert(rig.closes(eve), "Eve is turned away")
+    check(cut(told(mut rig)).0, ["keeper Eve 1 0b", "late Eve 0b true"], "the next one hears of it")
+    let eves_log = rig.server.take_logs().map(|e| e.message.copy())
+    assert(eves_log.any(|l| l.contains("Eve") and l.ends_with(": no, after all")), "she's told why: {eves_log}")
+    let fay = rig.hello(String("Fay"))
+    rig.tick_n(3)
+    let fays = cut(told(mut rig)).1
+    _ = answer(mut rig, "keeper:free {fays}")
+    rig.tick_n(3)
+    assert(rig.closes(fay), "a handler that fails lets nobody in")
+    _ = told(mut rig)
+    // The reason is still what its first call left, which went well.
+    let fays_log = rig.server.take_logs().map(|e| e.message.copy())
+    assert(fays_log.any(|l| l.contains("Fay") and l.ends_with(": 1")), "Fay is told: {fays_log}")
+
+    // Somebody who leaves while they wait is gone, and letting go of them does nothing.
+    let gone = rig.hello(String("Hugo"))
+    rig.tick_n(3)
+    let left = cut(told(mut rig)).1
+    rig.net.close(rig.clients[gone].conn)
+    rig.clients[gone].closed = true
+    rig.settle()
+    rig.tick()
+    let late = answer(mut rig, "keeper:free {left}")
+    assert(late.contains("refused stale_handle."), "of one who left: {late}")
+    rig.tick_n(3)
+    check(told(mut rig), [], "nobody's asked about them")
+
+    // Nobody waits longer than a login may take, and the log says whose fault it is.
+    _ = rig.server.take_logs()
+    let ned = rig.hello(String("Ned"))
+    rig.tick_n(590)
+    assert(is_waiting(rig, ned), "a login may take 30 seconds")
+    rig.tick_n(20)
+    assert(rig.closes(ned), "and no more")
+    let slow = rig.server.take_logs().map(|e| e.message.copy())
+    assert(slow.contains("Ned was turned away, as the plugin keeper held their login for too long"), "the log: {slow}")
+    assert(slow.any(|l| l.contains("Took too long to log in")), "Ned is told: {slow}")
+    _ = told(mut rig)
+
+    // A plugin that's loaded anew or disabled knows nothing of whom it held, so they're turned away. So is one it
+    // let go of in the tick it went off in, before it was asked about them again. A reload gets the new one ready
+    // first, so there the old one is asked again and lets them in itself.
+    for (does, names) in [("reload", ["Hedda", "Holly"]), ("disable", ["Hilda", "Henry"])] {
+        let waits = rig.hello(String(names[0]))
+        rig.tick_n(3)
+        _ = told(mut rig)
+        let freed = rig.hello(String(names[1]))
+        rig.tick_n(3)
+        let its = cut(told(mut rig)).1
+        assert(is_waiting(rig, waits) and is_waiting(rig, freed), "{does}: both wait")
+        let let_go = answer(mut rig, "keeper:free {its}")
+        assert(let_go.contains("done."), "{does}: {let_go}")
+        var after = List<String>()
+        if does == "reload" {
+            // Getting the new one ready takes as long as it takes, and the old one runs until then.
+            let old = epoch_of(rig, "keeper")
+            _ = answer(mut rig, "plugin reload keeper")
+            let since = unsafe { Instant.now() }
+            while epoch_of(rig, "keeper") == old and unsafe { Instant.now() }.secs_since(since) < 120.0 { rig.tick() }
+            assert(epoch_of(rig, "keeper") != old, "it's loaded anew")
+        } else {
+            for _ in 0..60 {
+                if not runs(rig, "keeper") { break }
+                _ = answer(mut rig, "keeper:fall")
+            }
+            assert(not runs(rig, "keeper"), "too many faults turn it off")
+        }
+        // Whoever is let in goes no further here, until the time a login may take is over.
+        for ticks in [1, 4, 35] {
+            rig.tick_n(ticks)
+            for (name, at) in [(names[0], waits), (names[1], freed)] {
+                rig.settle()
+                after.push("{name} {became(rig, at)}")
+            }
+        }
+        let said = rig.server.take_logs().map(|e| e.message.copy())
+        let what = "{does}, 1, 5 and 40 ticks after it: {after}, the log: {said}"
+        let heard = cut(told(mut rig)).0
+        let answered = heard.contains("keeper {names[1]} 1 0b")
+        assert(after[2..].all(|a| a.ends_with(" closed") or (answered and a == "{names[1]} in")), what)
+        assert(not after.contains("{names[0]} in") and not said.any(|l| l.contains("joined the game")), "nobody it held got in: {what}")
+        assert(not after.contains("{names[1]} in") or answered, "only the keeper's own answer lets one in: {heard}, {what}")
+        assert(does == "reload" or not answered, "it's off, so it answers nobody: {heard}")
+        for name in names {
+            let is_told = said.contains("{name} was turned away, as the plugin keeper was disabled or reloaded while it held their login")
+            assert(is_told != (answered and name == names[1]), "{name}: {what}")
+        }
+    }
+    // Without the keeper nobody is asked but the porter, and a login is what it was before.
+    let zoe = rig.join(String("Zoe"))
+    assert(not rig.clients[zoe].closed, "Zoe is in")
+    check(cut(told(mut rig)).0, ["early Zoe", "late Zoe 0b false"], "Zoe's")
+    stopped(mut rig)
+    println(runtime)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_HELD_LOGINS_DIR") {
+        exercise(dir, variable("CALCITE_HELD_LOGINS_RUNTIME") ?? String("native"))
+        return
+    }
+    let prebuilt = variable("CALCITE_HELD_LOGINS_FIXTURES")
+    let publish = "CALCITE_BUILD_HELD_LOGINS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["keeper", "layers", "porter"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            assert(build_plugin(dir.copy(), "keeper", String(KEEPER), "\"commands\", \"events\", \"world_write\"", runtime == "wasm", "1.27"), "building keeper needs calx")
+            assert(build_plugin(dir.copy(), "layers", String(LAYERS), "\"commands\", \"events\", \"world_write\"", runtime == "wasm", "1.27"), "building layers needs calx")
+            assert(build_plugin(dir.copy(), "porter", String(PORTER), "\"events\"", runtime == "wasm", "1.27"), "building porter needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            // Native libraries stay mapped till the process that loaded them exits.
+            let child = Command.new(current_exe()).arg("plugin_held_logins").env("CALCITE_HELD_LOGINS_DIR", dir.copy()).env("CALCITE_HELD_LOGINS_RUNTIME", String(runtime)).output()!
+            assert(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+            print(child.text())
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

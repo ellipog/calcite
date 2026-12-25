@@ -3554,7 +3554,7 @@ Where a player who's joining comes into the game, before the chunks there are lo
 
 ## login_profile
 
-It's settled who a client is, by the session server, the authentication provider, a proxy or, in offline mode, its own name, and nothing else has been checked. Cancelling turns it away with the reason. The profile can be changed, and the bans, the whitelist, the room, the operators' list, the player's file and `player_login` then go by the new one. A client is also turned away if a handler fails, or leaves a name or a UUID no player can have.
+It's settled who a client is, by the session server, the authentication provider, a proxy or, in offline mode, its own name, and nothing else has been checked. Cancelling turns it away with the reason. The profile can be changed, and the bans, the whitelist, the room, the operators' list, the player's file and `player_login` then go by the new one. A client is also turned away if a handler fails, or leaves a name or a UUID no player can have. A handler that has to wait for something, such as a database, sets `hold`: this login waits, and nothing else does, until the plugin calls `connection_go_on`. Then the same handler gets the event again, with what it left the first time, and the ones after it follow. It can hold it again. A login takes 30 seconds at most, and a client is turned away after that, or if the plugin that holds it is disabled or reloaded.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -3570,6 +3570,7 @@ It's settled who a client is, by the session server, the authentication provider
 | `uuid` | `str` | yes | The UUID as text. Only a plugin with `auth` can change it. |
 | `properties` | `list:nbt` | yes | What the session server says of them, a list of compounds with `name`, `value` and, if it's signed, `signature`. The skin is in the one named `textures`. |
 | `reason` | `text` | yes | Why it's turned away, if cancelled. |
+| `hold` | `bool` | yes | Whether this plugin holds the login. Each call starts with false. |
 
 ## sign_written
 

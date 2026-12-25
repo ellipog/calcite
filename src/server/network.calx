@@ -92,7 +92,7 @@ import plugin.abi_v1.{EVENT_GAME_RULE_CHANGE, EVENT_WORLD_STATE_CHANGE, STATE_CA
 import plugin.abi_v1.{EVENT_BLOCK_COMMAND, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
 import plugin.abi_v1.{EVENT_VIRTUAL_INTERACT, VIRTUAL_INTERACT_ACTION_ATTACK, VIRTUAL_INTERACT_ACTION_INTERACT}
 import plugin.abi_v1.{EVENT_ADVANCEMENT_CRITERION, EVENT_ADVANCEMENT_DONE, EVENT_BLOCK_HARVEST, EVENT_BOOK_EDIT, EVENT_BUCKET_ENTITY, EVENT_DEEP_SLEEP, EVENT_EGG_THROW, EVENT_ELYTRA_BOOST, EVENT_FALLING_BLOCK_LAND, EVENT_FLOWER_POT, EVENT_INVENTORY_SLOT_CHANGE, EVENT_LECTERN_TAKE, EVENT_MOVE_FAILED, EVENT_PLAYER_GAME_MODE, EVENT_PLAYER_DIG_ABORT, EVENT_PLAYER_JOIN_PLACE, EVENT_PLAYER_JUMP, EVENT_PLAYER_RIPTIDE, EVENT_PLAYER_VELOCITY, EVENT_RECIPE_DISCOVER, EVENT_SIGN_OPEN, EVENT_PLAYER_HIT_BLOCK, EVENT_PLAYER_RELEASE_ITEM, EVENT_PLAYER_STEP, EVENT_PLAYER_ITEM_WEAR, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING, EVENT_RESOURCE_PACK_STATUS, HAND_MAIN, RESOURCE_PACK_ACTION_ACCEPTED, RESOURCE_PACK_ACTION_DECLINED, RESOURCE_PACK_ACTION_DISCARDED, RESOURCE_PACK_ACTION_DOWNLOADED, RESOURCE_PACK_ACTION_FAILED_DOWNLOAD, RESOURCE_PACK_ACTION_FAILED_RELOAD, RESOURCE_PACK_ACTION_INVALID_URL, RESOURCE_PACK_ACTION_SUCCESSFULLY_LOADED}
-import plugin.loader.{AheadAsk, EventOutcome}
+import plugin.loader.{AheadAsk, EventHold, EventOutcome}
 import plugin.escape.{escaped as escape_log_text}
 import plugin.packs.{Pack as PublishedPack}
 import plugin.resource_assets.{Assets, Pack as PluginPackZip, merge as merge_plugin_assets}
@@ -292,7 +292,7 @@ import server.i18n.{RescuePruneWait, StoreEvent, journal_kept_unflushed, log_rep
 import server.i18n.{anti_xray_layers, log_craft_not_stack, log_entities_unread, log_queue_too_deep, log_sets_too_deep, mspt_anti_xray}
 import server.i18n.{log_pack_registry_unfit, log_pack_registry_unread}
 import server.saved_guards.{read_saved_guards}
-import server.i18n.{log_connection_held, log_plugin_asset_conflict, log_plugin_assets_behind_velocity, log_plugin_resource_pack, log_profile_given, log_profile_refused, log_restart_unclaimed, login_profile_wrong, plugin_invalid_provider_starts, log_world_delete_failed, log_world_rollback_failed, log_world_snapshot_failed}
+import server.i18n.{log_connection_held, log_login_held, log_login_left, log_plugin_asset_conflict, log_plugin_assets_behind_velocity, log_plugin_resource_pack, log_profile_given, log_profile_refused, log_restart_unclaimed, login_profile_wrong, plugin_invalid_provider_starts, log_world_delete_failed, log_world_rollback_failed, log_world_snapshot_failed}
 import plugin.abi_v1.{BLOCK_CALLBACK_TICK, BlockBreakCall, BlockNeighborCall, BlockPlaceCall, BlockTickCall, BlockUseCall, CALL_KIND_CALLBACK, CALL_KIND_LIVE, CtxToken, EntityCollideCall, EntityHurtCall, EntityInteractCall, EntityPhysicsCall, EntityTickCall, HostV1, Invocation, LIVE_CALL_ATTACK_BLOCK, LIVE_CALL_ATTACK_ENTITY, LIVE_CALL_BLOCK_FIT, LIVE_CALL_CHUNK_LOAD, LIVE_CALL_CHUNK_UNLOAD, LIVE_CALL_CHUNK_WATCH, LIVE_CALL_ITEM_USE, LIVE_CALL_ITEM_USE_ON, LIVE_CALL_LEVEL_TICK, LIVE_CALL_PROJECTILE_HIT, LIVE_CALL_SAVE, LIVE_CALL_START, LIVE_CALL_STOP, LIVE_CALL_TICK_END, LIVE_CALL_USE_BLOCK, LIVE_CALL_USE_ENTITY, LIVE_SIGNAL_ANALOG, LIVE_SIGNAL_BEST, LIVE_SIGNAL_DIRECT_FROM, LIVE_SIGNAL_DIRECT_TO, LIVE_SIGNAL_FROM, LIVE_UPDATE_CLIENTS, LIVE_UPDATE_COMPARATORS, LIVE_UPDATE_INDIRECT, LIVE_UPDATE_NEIGHBORS, LIVE_UPDATE_NEIGHBORS_EXCEPT, LIVE_UPDATE_ONE, LIVE_UPDATE_SHAPES, LivePortalExit, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ITEM, SCOPE_LIVE}
 import plugin.callbacks.{delay_of, handled as answered_handled}
 import plugin.stats.{SLOT_CALLBACK, SLOT_OTHER}
@@ -962,6 +962,15 @@ enum PreAuthTurn {
     Waits
 }
 
+/// A `login_profile` that isn't over (D2999): where it goes on, with its fields as they were left, and since
+/// which load of the plugin that holds it. It goes on once that plugin has let go.
+struct ProfileHold {
+    at: EventHold
+    epoch: u64
+    fields: JavaHashMap<String, Tag>
+    is_let_go: bool
+}
+
 /// What the plugins' `player_login` made of a login (D2336).
 enum LoginTurn {
     /// The login goes on.
@@ -1188,6 +1197,8 @@ struct Connection {
     // Whether the plugins were asked of the login's profile, and whether one gave the player another UUID than
     // the one their client has, which its chat key is signed for (D2904).
     profile_asked: bool = false
+    // The `login_profile` of this login that a plugin holds.
+    profile_hold: Box<ProfileHold>? = none
     renamed: bool = false
     // Why the server ended it, which is logged once it's gone.
     reason: Box<Component>?
@@ -38456,12 +38467,25 @@ impl Network {
     // `login_profile` (D2904): who the client of `con` is, settled by whoever says so for this server and
     // not looked at yet, as the plugins leave it. What comes after, the restart cookie and every check of
     // `verify`, goes by the profile that's left. Past the tick's `NET_EVENTS_PER_TICK`, or where a handler
-    // didn't run, the login waits as at `player_login`. A handler that fails refuses it.
+    // didn't run, the login waits as at `player_login`. A handler that fails refuses it. One that sets `hold`
+    // keeps this login alone waiting until its plugin lets go, and then gets the event again (D2999).
     fn login_profile(mut self, con: mut Connection) -> LoginTurn {
-        if self.net_profiles_asked >= NET_EVENTS_PER_TICK { return self.player_login_later(mut con) }
+        let given = Component.literal(login_refused(self.locale))
+        var from: Box<ProfileHold>? = none
+        if let h = con.profile_hold {
+            if self.plugin_epoch(h.value.at.plugin) != some(h.value.epoch) {
+                let who = if let p = con.profile { p.name.copy() } else { con.ip.copy() }
+                let by = self.plugin_named(h.value.at.plugin)
+                self.logs.push(Entry.warn(log_login_left(Locale.En, who, by)).calcite(Look.Words(log_login_left(self.locale, who, by))))
+                return LoginTurn.Refused(given)
+            }
+            if not h.value.is_let_go or self.net_profiles_asked >= NET_EVENTS_PER_TICK { return LoginTurn.Waits }
+        } else if self.net_profiles_asked >= NET_EVENTS_PER_TICK {
+            return self.player_login_later(mut con)
+        }
+        from = con.profile_hold.take()
         self.net_profiles_asked += 1
         let profile = con.profile.copy() else return LoginTurn.Go
-        let given = Component.literal(login_refused(self.locale))
         let player = plugin_player(con)
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("connection"), Tag.Long(i64.wrap(connection_handle(con.conn.slot(), con.accepted).raw)))
@@ -38476,16 +38500,36 @@ impl Network {
         }
         fields.insert(String("properties"), properties)
         fields.insert(String("reason"), given.to_nbt())
+        fields.insert(String("hold"), Tag.Byte(0))
+        if let h = from { fields = h.value.fields.copy() }
         // Whether they're an operator may have changed since plugins were last told.
         self.publish_facts()
         if let d = mut self.driver.value {
             let uuid = PluginUuid { most: u64.wrap(profile.id.most), least: u64.wrap(profile.id.least) }
             d.host.bindings.net_subject = some(NetSubject { player: player, name: profile.name.copy(), uuid: uuid })
         }
-        let outcome = self.net_event(mut con, PROTOCOL_STATE_LOGIN, EVENT_LOGIN_PROFILE, fields)
-        if let d = mut self.driver.value { d.host.bindings.net_subject = none }
+        var was_cancelled = false
+        if let h = from {
+            was_cancelled = h.value.at.cancelled
+            if let d = mut self.driver.value { d.host.goes_on_at = some(h.value.at.copy()) }
+        }
+        let outcome = self.net_event(mut con, PROTOCOL_STATE_LOGIN, EVENT_LOGIN_PROFILE, fields, was_cancelled)
+        var is_unheard = false
+        if let d = mut self.driver.value {
+            d.host.bindings.net_subject = none
+            is_unheard = d.host.goes_on_at.take() != none
+        }
         if con.closing { return LoginTurn.Throttled }
-        if outcome.skipped { return self.player_login_later(mut con) }
+        // Whoever held it can't be asked, and nobody else may answer for them.
+        if is_unheard { return LoginTurn.Refused(given) }
+        // Nobody has held it, so there's nothing yet that must not be asked twice.
+        if outcome.skipped and from == none { return self.player_login_later(mut con) }
+        if let h = outcome.held {
+            let epoch = self.plugin_epoch(h.plugin) else return LoginTurn.Refused(given)
+            let left = if let f = outcome.fields { f.copy() } else { return LoginTurn.Refused(given) }
+            con.profile_hold = some(Box(ProfileHold { at: h.copy(), epoch: epoch, fields: left, is_let_go: outcome.skipped }))
+            return LoginTurn.Waits
+        }
         if outcome.cancelled {
             var reason = given
             if let tag = outcome.field("reason") {
@@ -38537,7 +38581,7 @@ impl Network {
     // Whether the login of `con` goes on past the plugins' `login_profile`, asked once for each login. Where
     // not, it's refused or waits.
     fn profile_settled(mut self, con: mut Connection) -> bool {
-        if con.profile_asked or con.profile == none or not self.plugins_listen(EVENT_LOGIN_PROFILE) { return true }
+        if con.profile_asked or con.profile == none or (con.profile_hold == none and not self.plugins_listen(EVENT_LOGIN_PROFILE)) { return true }
         match self.login_profile(mut con) {
             LoginTurn.Go => {
                 con.profile_asked = true
@@ -39297,6 +39341,11 @@ impl Network {
         let ticks = con.login_ticks
         con.login_ticks += 1
         if ticks == MAX_LOGIN_TICKS {
+            if let h = con.profile_hold {
+                let who = if let p = con.profile { p.name.copy() } else { con.ip.copy() }
+                let by = self.plugin_named(h.value.at.plugin)
+                self.logs.push(Entry.warn(log_login_held(Locale.En, who, by)).calcite(Look.Words(log_login_held(self.locale, who, by))))
+            }
             self.disconnect(mut con, Component.translatable("multiplayer.disconnect.slow_login", []))
             self.close(mut con)
         }
@@ -56326,6 +56375,8 @@ impl Network {
         var con = self.take_conn(slot) else return
         if connection_handle(slot, con.accepted).raw == connection and not con.closing and not con.gone {
             if let waits = mut con.waits { waits.value.holders.retain(|h| h.0 != usize(plugin)) }
+            // Its login is looked at again with the next tick's connections.
+            if let h = mut con.profile_hold { if h.value.at.plugin == usize(plugin) { h.value.is_let_go = true } }
             self.go_on_if_free(mut con)
         }
         self.put_conn(slot, con)

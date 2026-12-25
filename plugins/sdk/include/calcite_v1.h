@@ -5186,8 +5186,9 @@ CALCITE_V1_IMPORT("argument_look") int32_t calcite_v1_argument_look(uint64_t ctx
  * `command_run_console`. (ID 641)
  */
 CALCITE_V1_IMPORT("server_data_packs") int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
-/* Lets go of a connection this plugin holds since `connection_configured`, as the next tick
- * starts. The client goes on once no other plugin holds it. Does nothing to a connection this
+/* Lets go of a connection this plugin holds since `connection_configured` or `login_profile`, as
+ * the next tick starts. The client goes on once no other plugin holds it, and after
+ * `login_profile` the handler that held it gets the event again. Does nothing to a connection this
  * plugin doesn't hold. (ID 642)
  */
 CALCITE_V1_IMPORT("connection_go_on") int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);

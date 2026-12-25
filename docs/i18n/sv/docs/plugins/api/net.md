@@ -684,7 +684,7 @@ Returnerar 0 vid framgång.
 
 ## connection_go_on
 
-Släpper en anslutning som den här pluginen håller kvar sedan `connection_configured`, när nästa tick startar. Klienten går vidare när ingen annan plugin håller kvar den. Gör inget med en anslutning som den här pluginen inte håller kvar.
+Släpper en anslutning som den här pluginen håller kvar sedan `connection_configured` eller `login_profile`, när nästa tick startar. Klienten går vidare när ingen annan plugin håller kvar den, och efter `login_profile` får hanteraren som höll kvar den händelsen igen. Gör inget med en anslutning som den här pluginen inte håller kvar.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
