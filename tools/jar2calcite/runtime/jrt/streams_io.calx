@@ -14,7 +14,7 @@ import jrt.object.{text_of}
 import jrt.throwable.{init_cause, stack_text}
 import jrt.vm.{Vm}
 import jrt.inflate.{adler_on}
-import jrt.packing.{packing}
+import jrt.packing.{PIECE, packing, piece}
 import jrt.waits.{ANSWER_FRAME, CHAR_FRAME, COPY_OUT_FRAME, DRAIN_FRAME, EACH_BYTE_FRAME, FILL_FRAME, PART_FRAME, SKIP_FRAME, TRANSFER_FRAME, UTF_FRAME}
 import std.text.mutf8.{decode as decode_mutf8, encode as encode_mutf8}
 import std.zlib.{Error as ZlibError, Format, compress, crc32_range, decompress}
@@ -60,6 +60,7 @@ const OUT_CLOSED: usize = 0
 const COUNT: usize = 1
 /// Of one that compresses: 1 if a flush gives what's come so far and 2 once one did, and then that's checksum and size.
 const FLUSHES: usize = 2
+const BEGUN: i32 = 2
 const SUM: usize = 3
 const SIZE: usize = 4
 // A writer's numbers.
@@ -1594,6 +1595,10 @@ fn held_bytes(vm: Vm, this: Ref) -> List<i8> {
     return []
 }
 
+fn held_count(vm: Vm, this: Ref) -> usize {
+    return if let Bytes(xs) = vm.objects[this.page()].value[this.slot()].data { xs.len() } else { 0 }
+}
+
 // Takes what it holds, and leaves it with nothing.
 fn release_bytes(vm: mut Vm, this: Ref) -> List<i8> {
     let all = held_bytes(vm, this)
@@ -1640,6 +1645,10 @@ fn own_bytes(vm: mut Vm, this: Ref, bytes: List<i8>) ! Thrown {
             fail vm.raise(IOEXCEPTION, "write beyond end of stream")
         }
         hold_bytes(mut vm, this, bytes)
+        if held_count(vm, this) >= PIECE {
+            let to = vm.peek_r(this, INNER)
+            try give_so_far(mut vm, this, to)
+        }
         return
     }
     let inner = vm.peek_r(this, INNER)
@@ -1897,13 +1906,13 @@ pub fn gzip_init_flushing(vm: mut Vm, this: Ref, inner: Ref, size: i32, flushes:
     vm.put_i(this, FLUSHES, if flushes { 1 } else { 0 })
 }
 
-// What's come so far, for a stream that gives it at a flush. It ends at a whole byte with the stream still open, which
-// blocks that aren't compressed do.
+// What's come so far, for a stream that gives it at a flush, and for one with so much of it that it packs it now.
 fn give_so_far(vm: mut Vm, this: Ref, inner: Ref) ! Thrown {
     let plain = unsigned(release_bytes(mut vm, this))
     var out: List<u8> = []
-    if vm.peek_i(this, FLUSHES) == 1 {
-        vm.put_i(this, FLUSHES, 2)
+    let how = vm.peek_i(this, FLUSHES)
+    if how < BEGUN {
+        vm.put_i(this, FLUSHES, how + BEGUN)
         let (format, level) = try format_of(vm, this)
         let empty = compress([], format, level)
         // What each format begins with.
@@ -1913,14 +1922,8 @@ fn give_so_far(vm: mut Vm, this: Ref, inner: Ref) ! Thrown {
         return
     }
     try note_sum(mut vm, this, plain)
-    var at: usize = 0
-    while at < plain.len() {
-        let n = (plain.len() - at).min(65535)
-        out.extend([0, u8.wrap(n), u8.wrap(n >> 8), u8.wrap(~n), u8.wrap(~n >> 8)])
-        out.extend(plain[at..at + n])
-        at += n
-    }
-    out.extend([0, 0, 0, 0xFF, 0xFF])
+    let (_, at_level) = try format_of(vm, this)
+    out.extend(piece(plain, at_level))
     try put_bytes(mut vm, inner, signed(out))
 }
 
@@ -1948,7 +1951,7 @@ pub fn flush_through(vm: mut Vm, this: Ref) ! Thrown {
             try put_bytes(mut vm, inner, held)
         }
     }
-    if vm.is_a(this, DEFLATER_OUTPUT_STREAM) and vm.peek_i(this, FLUSHES) != 0 and vm.peek_l(this, OUT_CLOSED) == 0 {
+    if vm.is_a(this, DEFLATER_OUTPUT_STREAM) and vm.peek_i(this, FLUSHES) % BEGUN != 0 and vm.peek_l(this, OUT_CLOSED) == 0 {
         try give_so_far(mut vm, this, inner)
     }
     try (vm.hooks.flush)(mut vm, inner)
@@ -1963,7 +1966,7 @@ pub fn finish(vm: mut Vm, this: Ref) ! Thrown {
     let plain = unsigned(release_bytes(mut vm, this))
     let (format, level) = try format_of(vm, this)
     let inner = vm.peek_r(this, INNER)
-    if vm.peek_i(this, FLUSHES) == 2 {
+    if vm.peek_i(this, FLUSHES) >= BEGUN {
         // It has begun, so this is the rest of it and what each format ends with.
         try note_sum(mut vm, this, plain)
         var out = compress(plain, Format.Raw, level)
