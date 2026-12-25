@@ -1,6 +1,6 @@
 ---
 title: 命名空间 ID
-description: calcite_v1 的 ID 相关函数。
+description: 按名称（例如 minecraft:stone）查找方块、物品等内容，使插件在 Minecraft 的数字 ID 变化后仍能正常工作。
 ---
 
 # 命名空间 ID

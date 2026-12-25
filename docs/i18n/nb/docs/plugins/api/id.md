@@ -1,6 +1,6 @@
 ---
 title: ID-er med navnerom
-description: Funksjonene i gruppen id i calcite_v1.
+description: Slå opp blokker, items og annet etter navn, for eksempel minecraft:stone, så en plugin fortsatt virker når tall-ID-ene i Minecraft endres.
 ---
 
 # ID-er med navnerom

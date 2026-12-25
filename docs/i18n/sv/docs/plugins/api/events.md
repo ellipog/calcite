@@ -1,6 +1,6 @@
 ---
 title: Händelser
-description: Varje händelse i calcite_v1, omfången som dess hanterare körs i, och dess fält.
+description: Alla händelser en plugin kan hantera, till exempel att en spelare ansluter eller ett block slås sönder, med fälten och om de kan avbrytas.
 ---
 
 # Händelser

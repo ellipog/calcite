@@ -1,6 +1,6 @@
 ---
 title: live 实例
-description: calcite_v1 中 live 组的函数。
+description: 由原生插件在服务器线程上立即更改方块、实体和世界。
 ---
 
 # live 实例

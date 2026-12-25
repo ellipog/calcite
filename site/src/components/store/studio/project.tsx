@@ -7,7 +7,7 @@ import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
 import { useCallback, useEffect, useState } from 'react';
 import { fill } from '@/lib/i18n/store-en';
-import { utc } from '@/lib/store/admin';
+import { formatTimestamp } from '@/lib/store/admin';
 import { projectPath, STUDIO, STUDIO_TABS, studioPath, type StudioTab } from '@/lib/store/config';
 import { listedCapabilities } from '@/lib/store/directory';
 import { size } from '@/lib/store/format';
@@ -46,7 +46,7 @@ export function ReleaseRow({ u, name }: { u: Upload; name?: string }) {
 				<small className="state" data-state={state}>
 					{s.releaseStates[state]}
 				</small>
-				<small className="when">{utc(intl, u.published_at ?? u.decided_at ?? u.staged_at)}</small>
+				<small className="when">{formatTimestamp(intl, u.published_at ?? u.decided_at ?? u.staged_at)}</small>
 			</div>
 			{u.release_notes && <p className="release-notes">{u.release_notes}</p>}
 			{u.feedback && (

@@ -25,7 +25,7 @@ import {
 	type Metric,
 	type Period,
 } from '@/lib/store/analytics';
-import { utc } from '@/lib/store/admin';
+import { formatTimestamp } from '@/lib/store/admin';
 import { number } from '@/lib/store/format';
 import { labelOf } from '@/lib/store/studio';
 import { SOURCES, type Source } from '@/lib/store/visits';
@@ -217,7 +217,7 @@ export function Performance() {
 												{s.releaseStates[state]}
 											</small>
 										)}
-										<small className="when">{utc(intl, u.published_at ?? 0)}</small>
+										<small className="when">{formatTimestamp(intl, u.published_at ?? 0)}</small>
 									</li>
 								);
 							})}

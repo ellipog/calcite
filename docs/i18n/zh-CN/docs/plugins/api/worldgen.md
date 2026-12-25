@@ -1,6 +1,6 @@
 ---
 title: 世界生成
-description: calcite_v1 世界生成组中的函数。
+description: 生成地形：在区块生成过程中设置方块、高度图、实体和方块实体。
 ---
 
 # 世界生成

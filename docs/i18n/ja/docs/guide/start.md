@@ -50,16 +50,16 @@ curl -fsSL https://calcitemc.com/install.sh | sh -s -- --yes --accept-eula --dir
 
 毎晩、テストを通過した `main` の最新コミットが Windows、Linux、macOS（x86-64 および ARM64）向けに日付付きプレリリース（`nightly-YYYY-MM-DD`、30 日間保持）と自動変更履歴付きでビルドされます。[calcitemc.com/download](https://calcitemc.com/download) に最新・最近のビルドがあり、[GitHub Releases](https://github.com/ellipog/calcite/releases) で各ビルドのコミット、変更履歴、チェックサムを確認できます。最新ナイトリーの固定 URL は毎日同じです。
 
-- Windows (x86-64): <https://calcitemc.com/download/archive/calcite-windows-x64.zip>
-- Windows (ARM64): <https://calcitemc.com/download/archive/calcite-windows-arm64.zip>
-- Linux (x86-64): <https://calcitemc.com/download/archive/calcite-linux-x64.tar.gz>
-- Linux (ARM64): <https://calcitemc.com/download/archive/calcite-linux-arm64.tar.gz>
-- macOS (Apple Silicon): <https://calcitemc.com/download/archive/calcite-macos-arm64.tar.gz>
+- [Windows (x86-64)](https://calcitemc.com/download/archive/calcite-windows-x64.zip)
+- [Windows (ARM64)](https://calcitemc.com/download/archive/calcite-windows-arm64.zip)
+- [Linux (x86-64)](https://calcitemc.com/download/archive/calcite-linux-x64.tar.gz)
+- [Linux (ARM64)](https://calcitemc.com/download/archive/calcite-linux-arm64.tar.gz)
+- [macOS (Apple Silicon)](https://calcitemc.com/download/archive/calcite-macos-arm64.tar.gz)
 
 上記の x86-64 ビルドには AVX2 対応のプロセッサー（x86-64-v3：2013 年以降の Intel Haswell、2015 年以降の AMD Excavator、およびそれより新しいもの）が必要です。それより古いプロセッサー（Ivy Bridge 世代のノート PC など）では、不正な命令（illegal instruction）ですぐに停止します。その場合は Legacy x86-64-v2 ビルドを使ってください。
 
-- Windows (x86-64, Legacy): <https://calcitemc.com/download/archive/calcite-windows-x64-v2.zip>
-- Linux (x86-64, Legacy): <https://calcitemc.com/download/archive/calcite-linux-x64-v2.tar.gz>
+- [Windows (x86-64, Legacy)](https://calcitemc.com/download/archive/calcite-windows-x64-v2.zip)
+- [Linux (x86-64, Legacy)](https://calcitemc.com/download/archive/calcite-linux-x64-v2.tar.gz)
 
 Linux では、AVX2 のないプロセッサーで `grep -c avx2 /proc/cpuinfo` が `0` を出力します。Legacy のサーバーの `update` と `upgrade` は Legacy ビルドだけをインストールします。
 

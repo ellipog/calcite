@@ -1,9 +1,9 @@
 ---
-title: 提供程序
-description: calcite_v1 提供程序组中的函数。
+title: 提供程序函数
+description: 接管或包装某个游戏系统，例如生物 AI、权限检查或区块的保存位置。
 ---
 
-# 提供程序
+# 提供程序函数
 
 由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
 

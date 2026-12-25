@@ -23,6 +23,8 @@ Hur riggen fungerar, och hur du kör den, står i [dess README](../../../../../r
 
 Världar kan flyttas fram och tillbaka: Calcite läser och skriver vanillas format, regionfilerna, `level.dat`, spelardata och resten, så en värld kan flyttas från vanilla till Calcite och tillbaka. Ha ändå en säkerhetskopia: Calcite är inte släppt än.
 
+En värld från Paper 26.4.1 öppnas som den är. Paper sparar seeden, spelreglerna, vädret, tiden, den kringvandrande handlaren och de schemalagda funktionerna i varje dimensions mapp, och Calcite använder Overworlds för hela världen. Papers egna filer lämnas som de är.
+
 Calcite uppgraderar en värld från en äldre version som vanilla uppgraderar den, med vanillas datarättningar från 1.9 och framåt. Som vanilla läser den allt äldre som om det kom från 1.9. En värld som fortfarande är i McRegion-formatet, från före 1.2, öppnas inte.
 
 ## Datapaket {#data-packs}

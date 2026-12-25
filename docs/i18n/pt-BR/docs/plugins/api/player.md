@@ -1,6 +1,6 @@
 ---
 title: Jogadores
-description: Funções de calcite_v1 do grupo de jogadores.
+description: Encontre jogadores, leia o nome e a localização deles e envie mensagens, teleporte, cure ou modifique jogadores.
 ---
 
 # Jogadores

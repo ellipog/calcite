@@ -1,6 +1,6 @@
 ---
 title: Generación de mundos
-description: Funciones de calcite_v1 del grupo de generación de mundos.
+description: Genera terreno y coloca bloques, mapas de altura, entidades y entidades de bloque mientras se crea un chunk.
 ---
 
 # Generación de mundos

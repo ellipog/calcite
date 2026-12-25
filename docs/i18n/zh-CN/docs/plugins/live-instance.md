@@ -414,7 +414,7 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 }
 ```
 
-两者都需要 `modded_clients`。它在调用结束后发出。要发给所有能看到某个方块或实体的人，请使用 `live_chunk_watchers` 和 `live_watchers`。装有模组的客户端需要的注册表 ID，以及原版客户端看到的替代内容，见[原始数据包和模组客户端](raw-packets.md)。
+两者都需要 `modded_clients`。它在调用结束后发出。如果该调用在发送之后移除了某个实体，它会在移除之前发出，这样客户端仍拥有该实体。要发给所有能看到某个方块或实体的人，请使用 `live_chunk_watchers` 和 `live_watchers`。装有模组的客户端需要的注册表 ID，以及原版客户端看到的替代内容，见[原始数据包和模组客户端](raw-packets.md)。
 
 ## 周围的世界 {#the-world-around}
 

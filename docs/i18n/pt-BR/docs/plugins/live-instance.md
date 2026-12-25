@@ -414,7 +414,7 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 }
 ```
 
-Os dois precisam de `modded_clients`. Ele sai quando a chamada termina. Para todos que veem um bloco ou uma entidade, use `live_chunk_watchers` e `live_watchers`. [Pacotes brutos e clientes com mods](raw-packets.md) tem os IDs de registro de que um cliente com o mod precisa, e o que é mostrado aos clientes vanilla no lugar.
+Os dois precisam de `modded_clients`. Ele sai quando a chamada termina. Se a chamada remover uma entidade depois de enviá-lo, ele sai antes da remoção, para o cliente ainda ter a entidade. Para todos que veem um bloco ou uma entidade, use `live_chunk_watchers` e `live_watchers`. [Pacotes brutos e clientes com mods](raw-packets.md) tem os IDs de registro de que um cliente com o mod precisa, e o que é mostrado aos clientes vanilla no lugar.
 
 ## O mundo ao redor {#the-world-around}
 

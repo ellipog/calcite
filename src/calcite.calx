@@ -99,7 +99,7 @@ import server.updater.{RestartWay, StagedUpdate, UpdateEvent, UpdateMsg, Updater
 import server.i18n.{log_sleep_ports, log_sleep_unsupported}
 import server.sleep.{EmptyClock}
 import server.i18n.{log_restart_start_failed, log_restart_starts_again, updater_restart_busy}
-import server.i18n.{log_anti_seed_cracker, log_open_files_few, log_seed_key_made, log_seed_key_no_random, log_seed_key_not_saved, log_seed_key_unreadable, log_seed_key_unusable}
+import server.i18n.{log_anti_seed_cracker, log_open_files_few, log_paper_settings, log_paper_settings_left, log_seed_key_made, log_seed_key_no_random, log_seed_key_not_saved, log_seed_key_unreadable, log_seed_key_unusable}
 import server.plugin_set.{BACKUPS, PluginPaths, RestoreProblem, restore_at_boot, restore_pending, rollback_point}
 import plugin.manifest.{id_problem}
 import server.plugin_store.{StoreLine, changed_since, installed_plugins, reload_lines, rollback_hint}
@@ -160,6 +160,7 @@ import storage.check.{check_world}
 import storage.filefix.{UpgradeNote, fix_world, is_current, needs_file_fixing}
 import storage.older_dimensions.{tell_older_dimensions}
 import storage.level.{DataPacks, LevelData, MINECART_IMPROVEMENTS, Openable, Spawn, VANILLA_FEATURES, feature_ids, openable}
+import storage.paper.{OVERWORLD_DATA, PaperSettings}
 import storage.pin.{Pin, journal_refusal, pin_read}
 import storage.players.{PlayerFiles}
 import storage.progress.{ProgressFiles}
@@ -1173,72 +1174,101 @@ fn preset_dimensions(data: Shared<Data>?, id: String) -> Json? {
 // them from `data/minecraft/world_gen_settings.dat`, or, where an older world has none, as it kept
 // them in `level.dat`, `older`, with `generate_features` as `generate_structures`, as the upgrade
 // to 26.3 moves them. Settings that can't be read or parsed are logged as vanilla logs them, and
-// the world gets a new random seed and the normal preset's dimensions, as vanilla's fall back.
-fn world_gen_of(folder: WorldFolder?, older: own JavaHashMap<String, Tag>?, registries: Registries, link: mut Link, out: mut Log) -> WorldGenSettings {
+// the world gets a new random seed and the normal preset's dimensions, as vanilla's fall back. A
+// world from Paper has them in the Overworld's folder, `paper` (D2684). Where the world has them in both
+// folders and the first's can't be read or parsed, that's logged and the other's are taken.
+fn world_gen_of(paper: mut PaperSettings?, older: own JavaHashMap<String, Tag>?, registries: Registries, link: mut Link, out: mut Log) -> WorldGenSettings {
     let falling_back = "Unable to read or access the world gen settings file! Falling back to the default settings with a random world seed."
     var lines = List<Entry>()
     var found = FileRead.Absent
-    if let f = folder {
-        match read_world_gen(f) {
-            ok(root) => found = FileRead.Read(root),
-            err(message) => {
-                if let g = older {
-                    var data = g.copy()
-                    if not data.contains("generate_structures") and data.contains("generate_features") {
-                        data.insert("generate_structures", data["generate_features"].copy())
+    if let p = mut paper {
+        let places = p.places(world_gen_id())
+        // What the first folder's file came to: what it holds, if it can be read, or why it can't.
+        var first: JavaHashMap<String, Tag>? = none
+        var problem = String()
+        var taken = false
+        for i in 0..places.len() {
+            let (files, theirs) = places[i]
+            match read_world_gen(files) {
+                ok(root) => {
+                    var ignored = List<Entry>()
+                    let parses = places.len() == 1 or (match gen_of(root, registries, mut ignored) {
+                        ok(_) => true,
+                        err(_) => false,
+                    })
+                    if parses {
+                        if theirs { p.took(world_gen_id()) }
+                        if i > 0 { lines.push(Entry.error("Error loading saved data: SavedDataType[{world_gen_id().to_string()}]")) }
+                        found = FileRead.Read(root)
+                        taken = true
+                        break
                     }
-                    var root = JavaHashMap<String, Tag>()
-                    root.insert("data", Tag.Compound(data))
-                    found = FileRead.Read(root)
-                } else {
-                    lines.push(Entry.error("{falling_back} {message}"))
-                    found = FileRead.Unreadable
+                    if i == 0 { first = some(root) }
+                },
+                err(message) => if i == 0 { problem = message },
+            }
+        }
+        if not taken {
+            if let root = first {
+                found = FileRead.Read(root)
+            } else if let g = older {
+                var data = g.copy()
+                if not data.contains("generate_structures") and data.contains("generate_features") {
+                    data.insert("generate_structures", data["generate_features"].copy())
                 }
-            },
+                var root = JavaHashMap<String, Tag>()
+                root.insert("data", Tag.Compound(data))
+                found = FileRead.Read(root)
+            } else {
+                lines.push(Entry.error("{falling_back} {problem}"))
+                found = FileRead.Unreadable
+            }
         }
     }
     let given = link.file(found, mut lines)
     for e in lines {
         out.entry("Worker-Main-1", e)
     }
-    match given {
-        FileRead.Read(root) => {
-            var data = JavaHashMap<String, Tag>()
-            if root.contains("data") {
-                match root["data"] {
-                    Tag.Compound(d) => data = d.copy(),
-                    _ => {},
-                }
-            }
-            match WorldGenSettings.parse(data) {
-                ok(s) => {
-                    // Each flat generator's settings read as `FlatLevelGeneratorSettings.CODEC`
-                    // reads them, which logs a biome it doesn't know; one that doesn't read is
-                    // the whole file's error (CAL-500). Those that read are kept as the codec
-                    // decoded them, to be written back so.
-                    var failed: String? = none
-                    var decoded = s
-                    for (name, settings) in decoded.flat_settings() {
-                        let flat_read = FlatSettings.read_saved(settings, registries)
-                        if flat_read.unknown_biome and flat_read.settings != none {
-                            out.entry("Worker-Main-1", Entry.error(String("Unknown biome, defaulting to plains")))
-                        }
-                        if failed == none and (flat_read.settings == none or not flat_read.errors.is_empty()) {
-                            failed = some(join_errors(flat_read.errors))
-                        }
-                        if let f = flat_read.settings {
-                            decoded = decoded.with_flat_in(name, f.copy().decoded_in(registries).tag())
-                        }
-                    }
-                    let e = failed else return decoded
-                    out.entry("Worker-Main-1", Entry.error("{falling_back} {e}"))
-                },
-                err(e) => out.entry("Worker-Main-1", Entry.error("{falling_back} {e}")),
-            }
-        },
-        _ => {},
+    if let FileRead.Read(root) = given {
+        var said = List<Entry>()
+        var settings: WorldGenSettings? = none
+        match gen_of(root, registries, mut said) {
+            ok(s) => settings = some(s),
+            err(e) => said.push(Entry.error("{falling_back} {e}")),
+        }
+        for e in said {
+            out.entry("Worker-Main-1", e)
+        }
+        if let s = settings { return s }
     }
     return WorldGenSettings.new_world(random_seed(link.random(8)), true, String("minecraft:normal"))
+}
+
+// The generator's settings that `root`, the root of their file, holds, or why they can't be parsed.
+fn gen_of(root: JavaHashMap<String, Tag>, registries: Registries, lines: mut List<Entry>) -> WorldGenSettings ! String {
+    var data = JavaHashMap<String, Tag>()
+    if root.contains("data") {
+        if let Tag.Compound(d) = root["data"] { data = d.copy() }
+    }
+    // Each flat generator's settings read as `FlatLevelGeneratorSettings.CODEC` reads them, which logs
+    // a biome it doesn't know; one that doesn't read is the whole file's error (CAL-500). Those that read
+    // are kept as the codec decoded them, to be written back so.
+    var failed: String? = none
+    var decoded = try WorldGenSettings.parse(data)
+    for (name, settings) in decoded.flat_settings() {
+        let flat_read = FlatSettings.read_saved(settings, registries)
+        if flat_read.unknown_biome and flat_read.settings != none {
+            lines.push(Entry.error(String("Unknown biome, defaulting to plains")))
+        }
+        if failed == none and (flat_read.settings == none or not flat_read.errors.is_empty()) {
+            failed = some(join_errors(flat_read.errors))
+        }
+        if let f = flat_read.settings {
+            decoded = decoded.with_flat_in(name, f.copy().decoded_in(registries).tag())
+        }
+    }
+    if let e = failed { fail e }
+    return decoded
 }
 
 // The pregen tasks the world's `data/calcite/pregen.dat` keeps, each with the name of the
@@ -1331,11 +1361,12 @@ struct Rules {
 }
 
 // The game rules, as `Rules` has them, of a world whose feature flags are `features`.
-fn rules_of(folder: WorldFolder?, features: u32, link: mut Link, out: mut Log) -> Rules {
+fn rules_of(paper: mut PaperSettings?, features: u32, link: mut Link, out: mut Log) -> Rules {
     var rules = Rules()
     let minecarts = (features & MINECART_IMPROVEMENTS) != 0
     rules.map = GameRuleMap.fresh(minecarts)
-    let root = saved_root(folder, none, game_rules_id(), mut link, mut out) else return rules
+    let (file, anew) = settings_root(mut paper, game_rules_id(), mut link, mut out)
+    let root = file else return rules
     if not root.contains("data") {
         return rules
     }
@@ -1478,6 +1509,7 @@ fn rules_of(folder: WorldFolder?, features: u32, link: mut Link, out: mut Log) -
                 rules.lava_source_conversion = d["minecraft:lava_source_conversion"].number_bool() ?? false
             }
             rules.map = GameRuleMap.load(d.copy(), minecarts)
+            if anew { rules.map.dirty = true }
         },
         other => main_log(mut out, parse_failed(game_rules_id(), "Not a map: {other.to_snbt()}")),
     }
@@ -1502,6 +1534,76 @@ fn saved_root(folder: WorldFolder?, dim: Identifier?, id: Identifier, link: mut 
         main_log(mut out, e)
     }
     return root
+}
+
+// The root of the world's settings `id`, as `saved_root` reads it, from the Overworld's folder where the
+// world comes from Paper (D2684), and whether it's from there, so that the world's own gets it at the
+// next save. Where the world has it in both folders and the first's is damaged, the other's is read.
+fn settings_root(paper: mut PaperSettings?, id: Identifier, link: mut Link, out: mut Log) -> (JavaHashMap<String, Tag>?, bool) {
+    var lines = List<Entry>()
+    let given = settings_root_lines(mut paper, id, mut link, mut lines)
+    for e in lines {
+        main_log(mut out, e)
+    }
+    return given
+}
+
+// `settings_root`, what reading it logs put in `lines`.
+fn settings_root_lines(paper: mut PaperSettings?, id: Identifier, link: mut Link, lines: mut List<Entry>) -> (JavaHashMap<String, Tag>?, bool) {
+    var found = FileRead.Absent
+    var anew = false
+    if let p = mut paper {
+        let places = p.places(id)
+        for i in 0..places.len() {
+            let (files, theirs) = places[i]
+            let data = files.load(id, mut lines) else continue
+            // What it's read as says what's wrong with it, where there's no other.
+            if i + 1 < places.len() and not holds_data(data) {
+                lines.push(Entry.error("Error loading saved data: SavedDataType[{id.to_string()}]"))
+                continue
+            }
+            found = FileRead.Read(data)
+            if theirs {
+                p.took(id)
+                anew = true
+            }
+            break
+        }
+    }
+    let given = link.file(found, mut lines)
+    return match given {
+        FileRead.Read(r) => (some(r), anew),
+        _ => (none, false),
+    }
+}
+
+fn holds_data(root: JavaHashMap<String, Tag>) -> bool {
+    if not root.contains("data") { return false }
+    return match root["data"] {
+        Tag.Compound(_) => true,
+        _ => false,
+    }
+}
+
+// Says which of the world's settings came from the Overworld's folder, if any did, and which of the other
+// dimensions had some of their own, which Calcite has no place for.
+fn say_paper_settings(folder: WorldFolder?, paper: PaperSettings?, world: World, loc: Locale, out: mut Log) {
+    let f = folder else return
+    let p = paper else return
+    if p.taken.is_empty() { return }
+    let files = p.taken.join(", ")
+    var others = List<Identifier>()
+    for d in world.dims {
+        if d.id.to_string() != "minecraft:overworld" { others.push(d.id.copy()) }
+    }
+    let left = p.left_behind(f, others).join(", ")
+    var line = log_paper_settings(Locale.En, files, OVERWORLD_DATA)
+    var shown = log_paper_settings(loc, files, OVERWORLD_DATA)
+    if not left.is_empty() {
+        line = "{line}. {log_paper_settings_left(Locale.En, left)}"
+        shown = "{shown}. {log_paper_settings_left(loc, left)}"
+    }
+    say(mut out, Level.Info, line, Look.Words(shown))
 }
 
 // `saved_root`, what reading it logs put in `lines` for its reader to log when vanilla reads it.
@@ -1588,8 +1690,9 @@ fn worldgen_secret(folder: WorldFolder?, link: mut Link, out: mut Log, loc: Loca
 // has waiting, or none, to be saved, as the server's made (D569, D575, D606). Then the dragon
 // fight of each dimension whose type has one, `data/minecraft/ender_dragon_fight.dat`, as its
 // level's made (D586). The weather and the clocks are new and to be saved where there's no file
-// or it can't be read, as `computeIfAbsent` makes them (D689).
-fn world_state_of(folder: WorldFolder?, world: World, rules: Rules, props: ServerProperties, level_seed: i64?, first_level: mut FirstLevel?, link: mut Link, out: mut Log) -> WorldState {
+// or it can't be read, as `computeIfAbsent` makes them (D689). A world from Paper has its weather,
+// clocks, trader and scheduled functions in the Overworld's folder, `paper` (D2684).
+fn world_state_of(folder: WorldFolder?, paper: mut PaperSettings?, world: World, rules: Rules, props: ServerProperties, level_seed: i64?, first_level: mut FirstLevel?, link: mut Link, out: mut Log) -> WorldState {
     var sequences = RandomSequences.fresh()
     if let root = saved_root(folder, none, sequences_id(), mut link, mut out) {
         var lines = List<Entry>()
@@ -1599,9 +1702,11 @@ fn world_state_of(folder: WorldFolder?, world: World, rules: Rules, props: Serve
         }
     }
     var weather = Weather.fresh()
-    if let root = saved_root(folder, none, weather_id(), mut link, mut out) {
+    let (saved_weather, weather_anew) = settings_root(mut paper, weather_id(), mut link, mut out)
+    if let root = saved_weather {
         var lines = List<Entry>()
         weather = Weather.load(root, mut lines)
+        if weather_anew { weather.dirty = true }
         for e in lines {
             main_log(mut out, e)
         }
@@ -1611,9 +1716,11 @@ fn world_state_of(folder: WorldFolder?, world: World, rules: Rules, props: Serve
         names.push(c.name.copy())
     }
     var clocks = Clocks.fresh(names)
-    if let root = saved_root(folder, none, clocks_id(), mut link, mut out) {
+    let (saved_clocks, clocks_anew) = settings_root(mut paper, clocks_id(), mut link, mut out)
+    if let root = saved_clocks {
         var lines = List<Entry>()
         clocks = Clocks.load(names, root, mut lines)
+        if clocks_anew { clocks.dirty = true }
         for e in lines {
             main_log(mut out, e)
         }
@@ -1644,8 +1751,10 @@ fn world_state_of(folder: WorldFolder?, world: World, rules: Rules, props: Serve
     // it, `getTraderData` (CAL-1404).
     var trader = TraderData()
     var trader_lines = List<Entry>()
-    if let root = saved_root_lines(folder, none, trader_id(), mut link, mut trader_lines) {
+    let (saved_trader, trader_anew) = settings_root_lines(mut paper, trader_id(), mut link, mut trader_lines)
+    if let root = saved_trader {
         trader = TraderData.load(root, mut trader_lines)
+        if trader_anew { trader.dirty = true }
     }
     trader.read_lines = trader_lines
     let trader_seed = match level_seed {
@@ -1727,9 +1836,11 @@ fn world_state_of(folder: WorldFolder?, world: World, rules: Rules, props: Serve
         }
     }
     var scheduled = ScheduledEvents.fresh()
-    if let root = saved_root(folder, none, scheduled_id(), mut link, mut out) {
+    let (saved_events, events_anew) = settings_root(mut paper, scheduled_id(), mut link, mut out)
+    if let root = saved_events {
         var lines = List<Entry>()
         scheduled = ScheduledEvents.load(root, mut lines)
+        if events_anew { scheduled.dirty = true }
         for e in lines {
             main_log(mut out, e)
         }
@@ -2439,11 +2550,11 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
             var previewed: String? = none
             if let pin = pinned {
                 previewed = some(pin.world.to_string())
-            } else if has_shared_recovery(rescue, rescue_level) {
+            } else if has_shared_recovery(rescue, rescue_level, some(pulse)) {
                 previewed = some(rescue_level.copy())
             }
             let recovery = if let world_id = previewed {
-                match preview_pinned_recovery(rescue, f.path.copy(), rescue_level.copy(), world_id, server_locale, mut recovered, some(out.share())) {
+                match preview_pinned_recovery(rescue, f.path.copy(), rescue_level.copy(), world_id, server_locale, mut recovered, some(out.share()), some(pulse)) {
                     ok(preview) => recovery_preview = some(preview),
                     err(why) => {
                         // What the lines say to do about it, before the server stops for `why`.
@@ -2453,8 +2564,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
                 }
                 Recovery.Nothing
             } else {
-                recover_in(rescue, f.path.copy(), rescue_level.copy(), stamp, flag(arguments, "--after-crash"), server_locale, mut recovered, some(out.share()))
+                recover_in(rescue, f.path.copy(), rescue_level.copy(), stamp, flag(arguments, "--after-crash"), server_locale, mut recovered, some(out.share()), some(pulse))
             }
+            pulse.beat()
             for e in recovered {
                 main_log(mut out, e)
             }
@@ -2727,6 +2839,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
                 var recovered = List<Entry>()
                 var recovery = PinnedRecovery.new(factory.copy(), f.path, pin.world.copy())
                 recovery.out = some(out.share())
+                recovery.pulse = some(pulse)
                 let result = recover_through(rescue_folder(universe.copy(), rescue_level.copy()), f.path.copy(), rescue_level.copy(), pin.world.to_string(), stamp, flag(arguments, "--after-crash"), server_locale, mut recovery, mut recovered)
                 for e in recovered { main_log(mut out, e) }
                 match result {
@@ -2759,6 +2872,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
             var recovered = List<Entry>()
             var recovery = PinnedRecovery.shared(f.path.copy(), dynamic)
             recovery.out = some(out.share())
+            recovery.pulse = some(pulse)
             let result = recover_shared(rescue_folder(universe.copy(), rescue_level.copy()), f.path.copy(), rescue_level.copy(), stamp, flag(arguments, "--after-crash"), server_locale, mut recovery, mut recovered, unavailable)
             for e in recovered { main_log(mut out, e) }
             match result {
@@ -2839,8 +2953,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     }
     gen_settings.bonus_chest = demo or options.has("bonusChest")
     let new_world = level_data == none
+    var paper: PaperSettings? = if let f = folder { some(PaperSettings.new(f, if let d = level_data { d.paper != none } else { false })) } else { none }
     if level_data != none {
-        gen_settings = world_gen_of(folder, older_gen, boot.registries, mut link, mut out)
+        gen_settings = world_gen_of(mut paper, older_gen, boot.registries, mut link, mut out)
         seed = gen_settings.seed
         props.level_type = gen_settings.overworld_type()
     }
@@ -3118,14 +3233,20 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
             }
         }
     }
+    // The old server of a hot restart has saved the world's own settings, also where this one began to read
+    // the world before that (D2684).
+    if adoption != none {
+        if let f = folder { paper = some(PaperSettings.new(f, false)) }
+    }
     // The overworld's game rules, `data/minecraft/game_rules.dat`, of which the spawn search
     // reads `respawn_radius`.
-    let rules = rules_of(folder, world_features, mut link, mut out)
+    let rules = rules_of(mut paper, world_features, mut link, mut out)
     let respawn_radius = rules.respawn_radius
     // The pregen tasks the world kept, `data/calcite/pregen.dat`, which carry on (CAL-71).
     let pregen_tasks = pregen_of(folder, mut link, mut out)
     // The weather, the clocks and the borders it saved, and its levels' randoms' seeds (CAL-105).
-    let world_state = world_state_of(folder, world, rules, props, parse_seed(config.level_random_seed), mut first_level, mut link, mut out)
+    let world_state = world_state_of(folder, mut paper, world, rules, props, parse_seed(config.level_random_seed), mut first_level, mut link, mut out)
+    say_paper_settings(folder, paper, world, server_locale, mut out)
     pulse.beat()
 
     // `--port` and `--serverId`, read as the server's made, `MinecraftServer.spin`: a port of 0
