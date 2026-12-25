@@ -3,6 +3,7 @@ module jrt.minecraft_container_codecs
 import jrt.base.{Ref, Thrown}
 import jrt.block_data.{block_table}
 import jrt.classes.{BLOCK_STATE_CODEC, CONTAINER_CODEC, CONTAINER_STRATEGY, PALETTED_CONTAINER}
+import jrt.codec_words.{bad_location, no_key, not_a_map, shown, unknown_in}
 import jrt.data.{Data}
 import jrt.minecraft_blocks.{state_ref}
 import jrt.minecraft_codecs.{fault, is_for_nbt}
@@ -10,6 +11,7 @@ import jrt.minecraft_containers.{LEAST, init, kinds_in, state_of, states_of, unp
 import jrt.minecraft_patches.{tree_with}
 import jrt.minecraft_sections.{BLOCKS, bits_for}
 import jrt.object.{text_of}
+import jrt.stack.{whole}
 import jrt.text_tags.{json_tag}
 import jrt.vm.{Vm}
 import std.nbt.{Tag}
@@ -42,29 +44,53 @@ fn success(vm: mut Vm, nbt: bool, made: Ref) -> Ref ! Thrown {
     return try (vm.hooks.data_success)(mut vm, pair)
 }
 
-// The state a tag has: its block's ID, or that and its properties, the block's own for those that aren't there.
-fn state_in(vm: mut Vm, tag: Tag) -> i32 ! String {
-    var id = String()
+// A state's data is its block's ID or a map, and where it's neither, Minecraft says why for both.
+fn neither(first: String, second: String) -> String {
+    return "Failed to parse either. First: {first}; Second: {second}"
+}
+
+fn not_a_text(nbt: bool, tag: Tag) -> String {
+    return if nbt { String("Not a string") } else { "Not a string: {shown(nbt, tag)}" }
+}
+
+// The block with this ID, or why there's none.
+fn block_in(vm: mut Vm, id: String) -> i32 ! String {
+    if let why = bad_location(id) {
+        fail why
+    }
+    let name = whole(id)
+    let block = block_table(mut vm).value.find(name) else fail unknown_in("block", name)
+    return block
+}
+
+// The state a tag has: its block's ID, or that and its properties, the block's own for those that aren't there
+// or have a value they can't have.
+fn state_in(vm: mut Vm, nbt: bool, tag: Tag) -> i32 ! String {
+    var block = 0i32
     var properties: LinkedMap<String, Tag> = LinkedMap()
     match tag {
-        String(text) => id = text.copy(),
+        String(text) => match block_in(mut vm, text) {
+            ok(it) => block = it,
+            err(why) => fail neither(why, not_a_map(nbt, tag)),
+        },
         Compound(all) => {
-            let named = all.find("id")?.as_str() else fail "No key id in {tag.to_snbt()}"
-            id = named.copy()
+            let named = all.find("id")?.as_str() else fail neither(not_a_text(nbt, tag), no_key(nbt, "id", tag))
+            match block_in(mut vm, named) {
+                ok(it) => block = it,
+                err(why) => fail neither(not_a_text(nbt, tag), why),
+            }
             if let Compound(theirs) = at_key(all, "properties") {
                 properties = theirs.copy()
             }
         }
-        _ => fail "Not a string: {tag.to_snbt()}",
+        _ => fail neither(not_a_text(nbt, tag), not_a_map(nbt, tag)),
     }
-    let name = if id.contains(":") { id } else { "minecraft:{id}" }
     let blocks = block_table(mut vm)
-    let block = blocks.value.find(name) else fail "Unknown registry key in ResourceKey[minecraft:root / minecraft:block]: {name}"
     var state = blocks.value.default[usize.wrap(block)]
     for (key, value) in properties {
         let spot = blocks.value.spot(block, key) else continue
         let word = value.as_str() ?? ""
-        let place = blocks.value.find_value(spot, word.copy()) else fail "Unable to read property: {key} with value: {value.to_snbt()}"
+        let place = blocks.value.find_value(spot, word.copy()) else continue
         state = blocks.value.with(state, spot, place)
     }
     return state
@@ -74,7 +100,7 @@ fn state_in(vm: mut Vm, tag: Tag) -> i32 ! String {
 pub fn decode_state(vm: mut Vm, _this: Ref, ops: Ref, input: Ref) -> Ref ! Thrown {
     let nbt = try is_for_nbt(mut vm, ops)
     let tag = try tag_of(mut vm, nbt, input)
-    match state_in(mut vm, tag) {
+    match state_in(mut vm, nbt, tag) {
         ok(state) => {
             let made = state_ref(mut vm, state)
             return try success(mut vm, nbt, made)
@@ -117,15 +143,15 @@ pub fn decode_container(vm: mut Vm, this: Ref, ops: Ref, input: Ref) -> Ref ! Th
     let element = try vm.get_r(this, ELEMENT)
     let nbt = try is_for_nbt(mut vm, ops)
     let tag = try tag_of(mut vm, nbt, input)
-    let Compound(all) = tag else return try fault(mut vm, "Not a map: {tag.to_snbt()}")
-    let List(kinds) = at_key(all, "palette") else return try fault(mut vm, "No key palette in {tag.to_snbt()}")
+    let Compound(all) = tag else return try fault(mut vm, not_a_map(nbt, tag))
+    let List(kinds) = at_key(all, "palette") else return try fault(mut vm, no_key(nbt, "palette", tag))
     if kinds.is_empty() or kinds.len() > BLOCKS {
         return try fault(mut vm, "a palette of {kinds.len()}")
     }
     var palette: List<i32> = []
     for kind in kinds {
         if vm.class_at(element) == BLOCK_STATE_CODEC {
-            match state_in(mut vm, kind) {
+            match state_in(mut vm, nbt, kind) {
                 ok(state) => palette.push(state),
                 err(words) => return try fault(mut vm, words.copy()),
             }

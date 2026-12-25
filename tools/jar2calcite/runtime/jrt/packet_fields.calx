@@ -5,14 +5,11 @@ import jrt.classes.{CLIENT_COMMAND_ACTION, CLIENT_INTENT, FIRST_PLUGIN_CLASS, MI
 import jrt.data.{Data}
 import jrt.enums_bukkit.{all_constants, constant_at}
 import jrt.meta.{ClassInfoNotes, FieldInfo, HAS_FIELDS}
-import jrt.minecraft_chat.{component_of}
-import jrt.minecraft_packet_parts.{read_values}
 import jrt.minecraft_packets.{Body, Reader, body_in}
 import jrt.minecraft_places.{pos_from_long, pos_long}
-import jrt.minecraft_syncher.{write_values}
-import jrt.minecraft_text.{text_tag}
 import jrt.mirrors.{box_value, slashed, unbox}
 import jrt.outside.{Uuid}
+import jrt.packet_values.{can_change, is_unread, next_object, next_steps, put_object, put_steps}
 import jrt.players.{uuid_of}
 import jrt.vm.{Vm}
 import jrt.worlds.{new_uuid}
@@ -32,11 +29,18 @@ const PACKAGE: str = "net/minecraft/network/protocol/"
 // Each one's class, whether that's a record, the fields it has itself in their order, and what goes over the
 // network, each field with how it's written. A field with `true` or `false` isn't sent: it's that in every
 // one of the class. Several with a `+` between are bits, the lowest first, and `_` is one that's nobody's.
-const PACKETS: [(str, bool, str, str); 32] = [
+const PACKETS: [(str, bool, str, str); 39] = [
     ("login/ServerboundHelloPacket", true, "name:Ljava/lang/String; profileId:Ljava/util/UUID;", "name:text profileId:uuid"),
     ("game/ClientboundContainerSetContentPacket", true, "containerId:I stateId:I items:Ljava/util/List<Lnet/minecraft/world/item/ItemStack;>; carriedItem:Lnet/minecraft/world/item/ItemStack;", "containerId:varint stateId:varint items:items carriedItem:item"),
     ("game/ClientboundContainerSetSlotPacket", false, "containerId:I stateId:I slot:I itemStack:Lnet/minecraft/world/item/ItemStack;", "containerId:varint stateId:varint slot:short itemStack:item"),
+    ("game/ClientboundSetPlayerInventoryPacket", true, "slot:I contents:Lnet/minecraft/world/item/ItemStack;", "slot:varint contents:item"),
+    ("game/ClientboundSetCursorItemPacket", true, "contents:Lnet/minecraft/world/item/ItemStack;", "contents:item"),
+    ("game/ClientboundSetEquipmentPacket", false, "entity:I slots:Ljava/util/List<Lcom/mojang/datafixers/util/Pair<Lnet/minecraft/world/entity/EquipmentSlot;Lnet/minecraft/world/item/ItemStack;>;>;", "entity:varint slots:worn"),
+    ("game/ClientboundOpenScreenPacket", false, "containerId:I type:Lnet/minecraft/world/inventory/MenuType<*>; title:Lnet/minecraft/network/chat/Component;", "containerId:varint type:menu title:component"),
     ("game/ClientboundMerchantOffersPacket", false, "containerId:I offers:Lnet/minecraft/world/item/trading/MerchantOffers; villagerLevel:I villagerXp:I showProgress:Z canRestock:Z", "containerId:varint offers:offers villagerLevel:varint villagerXp:varint showProgress:bool canRestock:bool"),
+    ("game/ClientboundSetEntityMotionPacket", false, "id:I movement:Lnet/minecraft/world/phys/Vec3;", "id:varint movement:motion"),
+    ("game/ClientboundRemoveEntitiesPacket", false, "entityIds:Lit/unimi/dsi/fastutil/ints/IntList;", "entityIds:int_list"),
+    ("game/ClientboundSetPassengersPacket", false, "vehicle:I passengers:[I", "vehicle:varint passengers:ints"),
     ("game/ClientboundAddEntityPacket", false, "id:I uuid:Ljava/util/UUID; type:Lnet/minecraft/world/entity/EntityType<*>; x:D y:D z:D movement:Lnet/minecraft/world/phys/Vec3; xRot:B yRot:B yHeadRot:B data:I", "id:varint uuid:uuid type:entity_type x:double y:double z:double movement:motion xRot:byte yRot:byte yHeadRot:byte data:varint"),
     ("game/ClientboundMoveEntityPacket", false, "entityId:I delta:Lnet/minecraft/network/protocol/game/VecDelta; yRot:B xRot:B onGround:Z hasRot:Z hasPos:Z", ""),
     ("game/ClientboundMoveEntityPacket$Pos", false, "", "entityId:varint onGround+delta:steps yRot:0 xRot:0 hasRot:false hasPos:true"),
@@ -93,13 +97,11 @@ fn one_of(vm: mut Vm, desc: String, place: i32) -> Ref? {
 const CALLS: i32 = 0xF00000
 const EACH: i32 = 64
 
-/// Where a packet's object has the values of its fields, all in their boxes, once one was asked for.
+/// Where a packet's object has the values of its fields, all in their boxes, once one was asked for. Past them is
+/// whether a plugin has something of the packet's that it can change without setting a field: null if not.
 const VALUES: usize = 0
 
 const PRIVATE_FINAL: i32 = 0x12
-
-// How an entity's data is written.
-const VALUES_WORD: str = "data"
 
 fn row_of(name: String) -> usize? {
     return PACKETS.position(|p| p.0 == name)
@@ -142,7 +144,7 @@ pub fn dress(vm: mut Vm, class: i32, name: String) -> bool {
     // One that has a place for its values was here before, but for the library's own, which are made with it and
     // whose methods and constructors stay.
     let is_librarys = class < FIRST_PLUGIN_CLASS
-    let is_done = if is_librarys { vm.packers.any(|p| p.0 == class) } else { vm.classes[at].refs != 0 }
+    let is_done = if is_librarys { vm.meta.of(class).value.fields.any(|f| f.at < -CALLS) } else { vm.classes[at].refs != 0 }
     if is_done {
         return false
     }
@@ -185,20 +187,85 @@ fn call_field(vm: mut Vm, n: i32, on: Ref, refs: List<Ref>, numbers: List<i64>) 
         let call = vm.plain_member!
         return try call(mut vm, n, on, refs, numbers)
     }
-    let values = try values_of(mut vm, on)
     let at = (n - CALLS) % EACH / 2
+    let row = usize.wrap((n - CALLS) / EACH)
     if n % 2 == 0 {
-        return try vm.load_r(values, at)
+        return try value_at(mut vm, on, row, at)
     }
-    let desc = fields_of(usize.wrap((n - CALLS) / EACH))[usize.wrap(at)].1.copy()
+    let (_, desc) = fields_of(row)[usize.wrap(at)].copy()
     let value = if refs.is_empty() { box_value(mut vm, desc.byte_at(0), numbers[0]) } else { refs[0] }
+    try set_at(mut vm, on, row, at, value)
+    return NULL
+}
+
+/// The value of a packet's field by its name, in its box if it's a number, for one that the converter has given the
+/// field by a line of the library's.
+pub fn field_called(vm: mut Vm, packet: Ref, name: str) -> Ref ! Thrown {
+    let (row, at) = try place_of(mut vm, packet, name)
+    return try value_at(mut vm, packet, row, at)
+}
+
+pub fn set_field_called(vm: mut Vm, packet: Ref, name: str, value: Ref) ! Thrown {
+    let (row, at) = try place_of(mut vm, packet, name)
+    try set_at(mut vm, packet, row, at, value)
+}
+
+// The row of a packet's class and which of its fields has a name. The packet is written from its fields from now on.
+fn place_of(vm: mut Vm, packet: Ref, name: str) -> (usize, i32) ! Thrown {
+    try vm.not_null(packet)
+    let class = vm.class_at(packet)
+    let row = row_of(slashed(vm, class)[PACKAGE.len()..]) else fail unknown(mut vm, packet, String(name))
+    let at = fields_of(row).position(|f| f.0 == name) else fail unknown(mut vm, packet, String(name))
+    if not vm.packers.any(|p| p.0 == class) {
+        vm.packers.push((class, write_fields))
+    }
+    return (row, i32.wrap(at))
+}
+
+// The field at a place among a packet's, as it is now.
+fn value_at(vm: mut Vm, on: Ref, row: usize, at: i32) -> Ref ! Thrown {
+    let values = try values_of(mut vm, on)
+    let field = try touched(mut vm, on, values, row, at)
+    let has = try vm.load_r(values, at)
+    if is_unread(vm, has) {
+        fail unknown(mut vm, on, field)
+    }
+    return has
+}
+
+// The field's name, once it's noted whether a plugin that has its value can change it from there.
+fn touched(vm: mut Vm, on: Ref, values: Ref, row: usize, at: i32) -> String ! Thrown {
+    let fields = fields_of(row)
+    let field = fields[usize.wrap(at)].0.copy()
+    // One of several of its kind has how it's written in its own row.
+    let own_row = row_of(slashed(vm, vm.class_at(on))[PACKAGE.len()..]) ?? row
+    if can_change(how_of(own_row, field)) {
+        let yes = box_value(mut vm, b'Z', 1)
+        try vm.store_r(values, i32.wrap(fields.len()), yes)
+    }
+    return field
+}
+
+fn set_at(vm: mut Vm, on: Ref, row: usize, at: i32, value: Ref) ! Thrown {
+    let values = try values_of(mut vm, on)
+    _ = try touched(mut vm, on, values, row, at)
     try vm.store_r(values, at, value)
     // What it was as bytes is over. One whose other fields aren't set yet is only written once it's sent.
     vm.set_data(on, Data.Nothing)
     if let err(e) = write_fields(mut vm, on) {
         _ = vm.caught(e)
     }
-    return NULL
+}
+
+// How a field is written, or nothing for one of a few bits.
+fn how_of(row: usize, field: String) -> String {
+    for word in PACKETS[row].3.split_whitespace() {
+        let (name, how) = word.split_once(":")!
+        if name == field {
+            return how.copy()
+        }
+    }
+    return String()
 }
 
 // What fails where a field holds what nothing here makes an object of.
@@ -234,9 +301,21 @@ fn values_of(vm: mut Vm, packet: Ref) -> Ref ! Thrown {
                 }
                 continue
             }
+            if how == "steps" {
+                let (way, on_ground) = next_steps(mut vm, mut r)
+                let (ground, along) = names.split_once("+")!
+                for (at, (name, _)) in fields.enumerate() {
+                    if name == ground {
+                        out[at] = box_value(mut vm, b'Z', if on_ground { 1 } else { 0 })
+                    } else if name == along {
+                        out[at] = way
+                    }
+                }
+                continue
+            }
             let at = fields.position(|f| f.0 == names) else fail unknown(mut vm, packet, names.copy())
-            if how == VALUES_WORD {
-                out[at] = try read_values(mut vm, mut r)
+            if let made = try next_object(mut vm, mut r, how) {
+                out[at] = made
                 continue
             }
             let value = read_value(mut vm, mut r, how.copy(), fields[at].1) else fail unknown(mut vm, packet, names.copy())
@@ -247,6 +326,7 @@ fn values_of(vm: mut Vm, packet: Ref) -> Ref ! Thrown {
             fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "a {name} here has something else in it than the converter knows")
         }
     }
+    out.push(NULL)
     let made = vm.new_array_of(OBJECT_ARRAY, out)
     vm.put_r(packet, VALUES, made)
     return made
@@ -278,10 +358,6 @@ fn read_value(vm: mut Vm, r: mut Reader, how: String, desc: String) -> Ref? {
             let packed = i64.wrap(r.long())
             return some(pos_from_long(mut vm, packed))
         },
-        "component" => {
-            let tag = r.tag()
-            return some(component_of(mut vm, tag))
-        },
         "uuid" => {
             let high = i64.wrap(r.long())
             return some(new_uuid(mut vm, Uuid { most: high, least: i64.wrap(r.long()) }))
@@ -291,16 +367,18 @@ fn read_value(vm: mut Vm, r: mut Reader, how: String, desc: String) -> Ref? {
     return some(box_value(mut vm, desc.byte_at(0), number))
 }
 
-/// Writes a packet whose fields were set. What's in a list that was read from one can have changed without that.
+/// Writes a packet whose fields were set. A stack or a list that a plugin has out of one can have changed without
+/// that.
 pub fn write_fields(vm: mut Vm, packet: Ref) ! Thrown {
     let row = row_of(slashed(vm, vm.class_at(packet))[PACKAGE.len()..])!
+    let fields = fields_of(row)
     if let Bytes(_) = vm.objects[packet.page()].value[packet.slot()].data {
-        if vm.peek_r(packet, VALUES) == NULL or not PACKETS[row].3.contains(":{VALUES_WORD}") {
+        let had = vm.peek_r(packet, VALUES)
+        if had == NULL or (try vm.load_r(had, i32.wrap(fields.len()))) == NULL {
             return
         }
     }
     let values = try values_of(mut vm, packet)
-    let fields = fields_of(row)
     var out = Body {}
     for word in PACKETS[row].3.split_whitespace() {
         let (names, how) = word.split_once(":")!
@@ -314,6 +392,22 @@ pub fn write_fields(vm: mut Vm, packet: Ref) ! Thrown {
                 }
             }
             out.byte(bits)
+            continue
+        }
+        if how == "steps" {
+            let (ground, along) = names.split_once("+")!
+            var on_ground = false
+            var way = NULL
+            for (at, (name, _)) in fields.enumerate() {
+                if name == ground {
+                    on_ground = (unbox(vm, try vm.load_r(values, i32.wrap(at)), b'Z') ?? 0) != 0
+                } else if name == along {
+                    way = try vm.load_r(values, i32.wrap(at))
+                }
+            }
+            if not put_steps(vm, mut out, way, on_ground) {
+                fail unknown(mut vm, packet, along.copy())
+            }
             continue
         }
         let at = fields.position(|f| f.0 == names) else fail unknown(mut vm, packet, names.copy())
@@ -334,14 +428,16 @@ pub fn write_fields(vm: mut Vm, packet: Ref) ! Thrown {
             "pos" => {
                 out.long(u64.wrap(try pos_long(vm, value)))
             },
-            "component" => out.tag(try text_tag(vm, value)),
-            VALUES_WORD => try write_values(mut vm, mut out, value),
             "uuid" => {
                 let id = try uuid_of(vm, value)
                 out.long(u64.wrap(id.most))
                 out.long(u64.wrap(id.least))
             },
-            _ => fail unknown(mut vm, packet, names.copy()),
+            _ => {
+                if not try put_object(mut vm, mut out, how, value) {
+                    fail unknown(mut vm, packet, names.copy())
+                }
+            },
         }
     }
     vm.set_data(packet, Data.Bytes(out.whole()))

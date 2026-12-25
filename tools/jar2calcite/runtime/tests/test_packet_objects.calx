@@ -1,0 +1,451 @@
+// The fields of packets that hold objects of Minecraft's, as ProtocolLib reads, changes and sets them: stacks,
+// what's worn, types of entities, motions, places, steps and lists, against the stand-in host.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.boxes.{int_box}
+import jrt.classes.{ARRAY_LIST, CLIENTBOUND_CONTAINER_SET_SLOT_PACKET, MERCHANT_OFFERS, MERCHANT_RECIPE, MINECRAFT_EQUIPMENT_SLOT, OBJECT_ARRAY}
+import jrt.data.{Data, Items}
+import jrt.enums_bukkit.{constant_at}
+import jrt.members.{field_info, own_fields, read_field, write_field}
+import jrt.menu_packets.{new_slot}
+import jrt.merchants
+import jrt.meta.{FieldInfo}
+import jrt.minecraft_entity_packets as entity_packets
+import jrt.minecraft_items as stacks
+import jrt.minecraft_offers as offers
+import jrt.minecraft_packets.{Body, PLAY, bytes_of, packet_from}
+import jrt.minecraft_places as places
+import jrt.minecraft_registries.{by_id, entity_types, get_id, type_numbered}
+import jrt.packet_plain_fields.{double_in, set_whole, thing_in, whole_in}
+import jrt.mirrors.{box_value}
+import jrt.object.{text_of}
+import jrt.optionals
+import jrt.packet_types as types
+import jrt.slots.{new_server_item, set_stack}
+import jrt.stack.{Stack}
+import jrt.vm.{MESSAGE, Vm}
+import std.nbt.{Tag}
+
+fn main() {
+    var failed: usize = 0
+    let all: List<(str, fn(mut List<String>))> = [("one_stack", one_stack), ("many_stacks", many_stacks), ("worn", worn), ("nothing_worn", nothing_worn), ("by_name", by_name), ("registry_numbers", registry_numbers), ("entities", entities), ("moves", moves), ("numbers", numbers), ("left_alone", left_alone), ("trades", trades)]
+    for (name, part) in all {
+        var faults: List<String> = []
+        part(mut faults)
+        for f in faults {
+            println("{name}: {f}")
+        }
+        failed += faults.len()
+    }
+    assert(failed == 0, "{failed} things are wrong")
+    println("packet_objects: all passed")
+}
+
+fn want(faults: mut List<String>, is_so: bool, said: String) {
+    if not is_so {
+        faults.push(said.copy())
+    }
+}
+
+fn why(vm: mut Vm, e: Thrown) -> String {
+    let o = vm.caught(e)
+    return "{vm.class_name(vm.class_of(o)!)}: {vm.text(vm.peek_r(o, MESSAGE))!}"
+}
+
+fn ready() -> Vm {
+    var vm = start()
+    vm.hooks.new_pair = new_pair
+    vm.hooks.pair_first = first
+    vm.hooks.pair_second = second
+    vm.hooks.new_int_list = new_numbers
+    _ = types.unbound(mut vm, "0")
+    return vm
+}
+
+fn new_pair(vm: mut Vm, a: Ref, b: Ref) -> Ref ! Thrown {
+    return vm.new_array_of(OBJECT_ARRAY, [a, b])
+}
+
+fn first(vm: mut Vm, pair: Ref) -> Ref ! Thrown {
+    _ = vm.new_text("")
+    return try vm.load_r(pair, 0)
+}
+
+fn second(vm: mut Vm, pair: Ref) -> Ref ! Thrown {
+    _ = vm.new_text("")
+    return try vm.load_r(pair, 1)
+}
+
+// fastutil's list of numbers is a plain one here.
+fn new_numbers(vm: mut Vm, array: Ref) -> Ref ! Thrown {
+    var all: List<Ref> = []
+    for i in 0..try vm.array_length(array) {
+        let n = try vm.load_i(array, i)
+        all.push(int_box(mut vm, n))
+    }
+    return vm.new_with(ARRAY_LIST, Data.Items(Items { list: all }))
+}
+
+// The number in play of the packet with a class.
+fn number_of(vm: mut Vm, name: str) -> i32 {
+    for id in 0..160 {
+        let packet = packet_from(mut vm, false, PLAY, id, [])
+        if vm.class_name(vm.class_at(packet)).ends_with(".{name}") {
+            return id
+        }
+    }
+    panic("no packet of play is a {name}")
+}
+
+// The field of a packet's class, or of the one that has it.
+fn field_of(vm: mut Vm, packet: Ref, name: str) -> FieldInfo {
+    var class = vm.class_at(packet)
+    while class > 0 {
+        for f in own_fields(mut vm, class)! {
+            let info = field_info(mut vm, f)!
+            if info.name == name {
+                return info
+            }
+        }
+        class = vm.classes[usize.wrap(class)].parent
+    }
+    panic("no field {name}")
+}
+
+fn got(vm: mut Vm, packet: Ref, name: str) -> Ref {
+    let info = field_of(mut vm, packet, name)
+    return read_field(mut vm, info, packet)!
+}
+
+fn put(vm: mut Vm, packet: Ref, name: str, value: Ref) {
+    let info = field_of(mut vm, packet, name)
+    assert(write_field(mut vm, info, packet, value)!, "{name} can't hold it")
+}
+
+fn body_of(vm: mut Vm, packet: Ref) -> List<u8> {
+    return bytes_of(mut vm, packet)!.1
+}
+
+fn some_item(vm: mut Vm, id: str, count: i32) -> Ref {
+    return stacks.around(mut vm, Stack { id: String(id), count: count })
+}
+
+fn one_stack(faults: mut List<String>) {
+    var vm = ready()
+    let id = number_of(mut vm, "ClientboundContainerSetSlotPacket")
+    let item = some_item(mut vm, "minecraft:stone", 3)
+    var body = Body {}
+    body.varint(2)
+    body.varint(300)
+    body.short(-1)
+    body.plain(stacks.item_bytes(mut vm, item)!)
+    let whole = body.so_far()
+    let packet = packet_from(mut vm, false, PLAY, id, whole.copy())
+    want(mut faults, body_of(mut vm, packet) == whole, "one that wasn't read is another")
+    let held = got(mut vm, packet, "itemStack")
+    want(mut faults, stacks.item_in(vm, held)!.id == "minecraft:stone" and stacks.item_in(vm, held)!.count == 3, "the stack is {stacks.item_in(vm, held)!.id}")
+    want(mut faults, body_of(mut vm, packet) == whole, "one that was only read is another")
+    // The stack is changed where it is, as a plugin does with Bukkit's.
+    let craft = vm.peek_r(held, stacks.OF)
+    set_stack(mut vm, craft, Stack { id: "minecraft:dirt", count: 9 })!
+    let sent = body_of(mut vm, packet)
+    let again = packet_from(mut vm, false, PLAY, id, sent)
+    let now = got(mut vm, again, "itemStack")
+    want(mut faults, stacks.item_in(vm, now)!.id == "minecraft:dirt" and stacks.item_in(vm, now)!.count == 9, "the change isn't sent")
+    // Another one set, and one made with nothing.
+    let other = some_item(mut vm, "minecraft:apple", 1)
+    let its_class = vm.class_at(packet)
+    let made = vm.create(its_class)!
+    put(mut vm, made, "itemStack", other)
+    let slot = box_value(mut vm, b'I', 7)
+    put(mut vm, made, "slot", slot)
+    let made_body = body_of(mut vm, made)
+    want(mut faults, made_body[..4] == [0u8, 0, 0, 7], "it's for {made_body[..4]}")
+    let read = packet_from(mut vm, false, PLAY, id, made_body)
+    let apple = got(mut vm, read, "itemStack")
+    want(mut faults, stacks.item_in(vm, apple)!.id == "minecraft:apple", "an apple is {stacks.item_in(vm, apple)!.id}")
+    // None at all can't be written.
+    put(mut vm, made, "itemStack", NULL)
+    want(mut faults, if let err(_) = bytes_of(mut vm, made) { true } else { false }, "a packet without a stack is sent")
+}
+
+fn many_stacks(faults: mut List<String>) {
+    var vm = ready()
+    let id = number_of(mut vm, "ClientboundContainerSetContentPacket")
+    let item = some_item(mut vm, "minecraft:stone", 3)
+    let bytes = stacks.item_bytes(mut vm, item)!
+    var body = Body {}
+    for n in [1, 4, 3] {
+        body.varint(n)
+    }
+    body.byte(0)
+    body.plain(bytes)
+    body.byte(0)
+    body.byte(0)
+    let whole = body.so_far()
+    let packet = packet_from(mut vm, false, PLAY, id, whole.copy())
+    let list = got(mut vm, packet, "items")
+    let all = vm.items(list)!
+    want(mut faults, all.len() == 3 and stacks.item_in(vm, all[0])!.is_empty() and stacks.item_in(vm, all[1])!.count == 3, "{all.len()} stacks of 3")
+    want(mut faults, body_of(mut vm, packet) == whole, "one that was only read is another")
+    let fewer = vm.new_list([all[1]])
+    put(mut vm, packet, "items", fewer)
+    put(mut vm, packet, "carriedItem", all[1])
+    var next = Body {}
+    for n in [1, 4, 1] {
+        next.varint(n)
+    }
+    next.plain(bytes)
+    next.plain(bytes)
+    want(mut faults, body_of(mut vm, packet) == next.so_far(), "the stacks that were set are sent as others")
+}
+
+fn worn(faults: mut List<String>) {
+    var vm = ready()
+    let id = number_of(mut vm, "ClientboundSetEquipmentPacket")
+    let item = some_item(mut vm, "minecraft:stone", 1)
+    let bytes = stacks.item_bytes(mut vm, item)!
+    var body = Body {}
+    body.varint(500)
+    body.byte(128)
+    body.plain(bytes)
+    body.byte(5)
+    body.byte(0)
+    let packet = packet_from(mut vm, false, PLAY, id, body.so_far())
+    let entity = got(mut vm, packet, "entity")
+    want(mut faults, text_of(mut vm, entity)! == "500", "it's {text_of(mut vm, entity)!}'s")
+    let slots = got(mut vm, packet, "slots")
+    let pairs = vm.items(slots)!
+    want(mut faults, pairs.len() == 2, "{pairs.len()} slots of 2")
+    want(mut faults, body_of(mut vm, packet) == body.so_far(), "one that was only read is another")
+    let head = constant_at(mut vm, MINECRAFT_EQUIPMENT_SLOT, 5)
+    let pair = vm.new_array_of(OBJECT_ARRAY, [head, item])
+    let one = vm.new_list([pair])
+    put(mut vm, packet, "slots", one)
+    var next = Body {}
+    next.varint(500)
+    next.byte(5)
+    next.plain(bytes)
+    want(mut faults, body_of(mut vm, packet) == next.so_far(), "the gear that was set is sent as {body_of(mut vm, packet)}")
+}
+
+/// The fields a plugin finds by their names, where nothing has asked for all the packets there are. Then ProtocolLib
+/// does, and the packet's still the same.
+fn by_name(faults: mut List<String>) {
+    var vm = start()
+    let item = some_item(mut vm, "minecraft:stone", 3)
+    let made = vm.new_object(CLIENTBOUND_CONTAINER_SET_SLOT_PACKET)
+    new_slot(mut vm, made, 2, 300, 9, item)!
+    let whole = body_of(mut vm, made)
+    want(mut faults, whole_in(mut vm, "stateId", made)! == 300 and body_of(mut vm, made) == whole, "its state is {whole_in(mut vm, "stateId", made)!}")
+    let held = thing_in(mut vm, "itemStack", made)!
+    let craft = vm.peek_r(held, stacks.OF)
+    set_stack(mut vm, craft, Stack { id: "minecraft:dirt", count: 7 })!
+    set_whole(mut vm, "slot", made, 11)!
+    let other = vm.new_object(CLIENTBOUND_CONTAINER_SET_SLOT_PACKET)
+    let dirt = some_item(mut vm, "minecraft:dirt", 7)
+    new_slot(mut vm, other, 2, 300, 11, dirt)!
+    let wanted = body_of(mut vm, other)
+    want(mut faults, body_of(mut vm, made) == wanted, "it's sent as {body_of(mut vm, made)}, and should be {wanted}")
+    _ = types.unbound(mut vm, "0")
+    _ = number_of(mut vm, "ClientboundContainerSetSlotPacket")
+    let slot = got(mut vm, made, "slot")
+    want(mut faults, text_of(mut vm, slot)! == "11" and body_of(mut vm, made) == wanted, "to ProtocolLib it's for {text_of(mut vm, slot)!}")
+    if let ok(_) = double_in(mut vm, "nowhere", made) {
+        faults.push("it has a field that isn't there")
+    }
+}
+
+/// What ProtocolLib makes to begin with, whose list is empty and gets set right away.
+fn nothing_worn(faults: mut List<String>) {
+    var vm = ready()
+    let id = number_of(mut vm, "ClientboundSetEquipmentPacket")
+    let packet = packet_from(mut vm, false, PLAY, id, [0])
+    let slots = got(mut vm, packet, "slots")
+    want(mut faults, vm.items(slots)!.is_empty(), "it wears something")
+    let head = constant_at(mut vm, MINECRAFT_EQUIPMENT_SLOT, 5)
+    let item = some_item(mut vm, "minecraft:stone", 1)
+    let pair = vm.new_array_of(OBJECT_ARRAY, [head, item])
+    let one = vm.new_list([pair])
+    put(mut vm, packet, "slots", one)
+    var next = Body {}
+    next.varint(0)
+    next.byte(5)
+    next.plain(stacks.item_bytes(mut vm, item)!)
+    want(mut faults, body_of(mut vm, packet) == next.so_far(), "the first gear is sent as {body_of(mut vm, packet)}")
+}
+
+/// A registry's numbers, which ProtocolLib finds the method for by its types.
+fn registry_numbers(faults: mut List<String>) {
+    var vm = ready()
+    for (n, name) in ["minecraft:pig", "minecraft:cow"].enumerate() {
+        vm.host.packets.entries.insert("entity_type {name}", i32.wrap(n))
+        vm.host.bags.entries.insert("entity_type {name}", Tag.End)
+    }
+    let all = entity_types(mut vm)
+    let cow = type_numbered(mut vm, 1)
+    let pig = type_numbered(mut vm, 0)
+    let at = get_id(mut vm, all, cow)!
+    want(mut faults, at == 1, "the cow is {at}")
+    want(mut faults, get_id(mut vm, all, NULL)! == 0, "nothing isn't the pig, which is the default")
+    want(mut faults, by_id(mut vm, all, 1)! == cow, "1 isn't the cow")
+    want(mut faults, by_id(mut vm, all, 7)! == pig, "7 isn't the pig")
+}
+
+fn entities(faults: mut List<String>) {
+    var vm = ready()
+    for (n, name) in ["minecraft:pig", "minecraft:cow"].enumerate() {
+        vm.host.packets.entries.insert("entity_type {name}", i32.wrap(n))
+        vm.host.bags.entries.insert("entity_type {name}", Tag.End)
+    }
+    let id = number_of(mut vm, "ClientboundAddEntityPacket")
+    var body = Body {}
+    body.varint(500)
+    body.long(1)
+    body.long(2)
+    body.varint(1)
+    for v in [1.5, 64.0, -3.0] {
+        body.double(v)
+    }
+    body.byte(0)
+    for n in [1, 2, 3] {
+        body.byte(n)
+    }
+    body.varint(0)
+    let packet = packet_from(mut vm, false, PLAY, id, body.so_far())
+    let kind = got(mut vm, packet, "type")
+    let its = entity_packets.shown_type(mut vm, packet)!
+    want(mut faults, kind != NULL and kind == its, "the field and the method have two types")
+    let still = got(mut vm, packet, "movement")
+    want(mut faults, places.vec_of(vm, still)! == (0.0, 0.0, 0.0), "it moves")
+    want(mut faults, body_of(mut vm, packet) == body.so_far(), "one that was only read is another")
+    // What's set without reflection is seen with it.
+    let first_kind = type_numbered(mut vm, 0)
+    entity_packets.set_shown_type(mut vm, packet, first_kind)!
+    want(mut faults, got(mut vm, packet, "type") == first_kind, "the field has what it was")
+    put(mut vm, packet, "type", kind)
+    want(mut faults, body_of(mut vm, packet) == body.so_far(), "the type that was set back is another")
+    let up = places.new_vec(mut vm, 0.0, 0.5, 0.0)
+    put(mut vm, packet, "movement", up)
+    let sent = body_of(mut vm, packet)
+    let again = packet_from(mut vm, false, PLAY, id, sent)
+    let rises = got(mut vm, again, "movement")
+    let (x, y, _) = places.vec_of(vm, rises)!
+    want(mut faults, x.abs() < 0.001 and (y - 0.5).abs() < 0.001, "it goes {x} {y}")
+}
+
+fn moves(faults: mut List<String>) {
+    var vm = ready()
+    // To a place, two of it told as how much more.
+    let id = number_of(mut vm, "ClientboundTeleportEntityPacket")
+    var body = Body {}
+    body.varint(500)
+    for v in [1.0, 2.0, 3.0, 0.0, 0.25, 0.0] {
+        body.double(v)
+    }
+    body.float(90.0)
+    body.float(-10.0)
+    body.int(9)
+    body.boolean(true)
+    let packet = packet_from(mut vm, false, PLAY, id, body.so_far())
+    let change = got(mut vm, packet, "change")
+    let to = places.moved_to(vm, change)!
+    want(mut faults, places.vec_of(vm, to)! == (1.0, 2.0, 3.0) and places.moved_yaw(vm, change)! == 90.0, "it goes elsewhere")
+    let how = got(mut vm, packet, "relatives")
+    put(mut vm, packet, "relatives", how)
+    want(mut faults, body_of(mut vm, packet) == body.so_far(), "one set to what it was is another")
+    // A little further, in one go and in steps.
+    let both: List<(str, List<u8>)> = [("ClientboundMoveEntityPacket$Pos", [9, 1, 0, 1, 255, 255, 1, 0]), ("ClientboundMoveEntityPacket$PosRot", [9, 0, 0, 1, 0, 2, 0, 3, 4, 5])]
+    for (name, bytes) in both {
+        let number = number_of(mut vm, name)
+        let one = packet_from(mut vm, false, PLAY, number, bytes.copy())
+        let way = got(mut vm, one, "delta")
+        let ground = got(mut vm, one, "onGround")
+        want(mut faults, vm.peek_i(way, 0) == 1 and text_of(mut vm, ground)! == (if bytes[1] == 1 { "true" } else { "false" }), "{name} goes {vm.peek_i(way, 0)}")
+        put(mut vm, one, "onGround", ground)
+        want(mut faults, body_of(mut vm, one) == bytes, "{name} is {body_of(mut vm, one)}")
+    }
+    let number = number_of(mut vm, "ClientboundMoveEntityPacket$PosRot")
+    let bytes: List<u8> = [9, 5, 1, 2, 0, 1, 255, 254, 1, 44, 3, 0, 4, 0, 5, 0, 6, 253, 4]
+    let steps = packet_from(mut vm, false, PLAY, number, bytes.copy())
+    let whose = got(mut vm, steps, "entityId")
+    want(mut faults, text_of(mut vm, whose)! == "9", "steps are {text_of(mut vm, whose)!}'s")
+    let info = field_of(mut vm, steps, "delta")
+    match read_field(mut vm, info, steps) {
+        ok(_) => faults.push("steps are an object"),
+        err(e) => {
+            let said = why(mut vm, e)
+            want(mut faults, said.contains("no object for its delta"), said)
+        },
+    }
+    let no = box_value(mut vm, b'Z', 0)
+    put(mut vm, steps, "onGround", no)
+    var off = bytes.copy()
+    off[1] = 4
+    want(mut faults, body_of(mut vm, steps) == off, "steps in the air are {body_of(mut vm, steps)}")
+}
+
+fn numbers(faults: mut List<String>) {
+    var vm = ready()
+    let gone = number_of(mut vm, "ClientboundRemoveEntitiesPacket")
+    let packet = packet_from(mut vm, false, PLAY, gone, [2, 5, 172, 2])
+    let list = got(mut vm, packet, "entityIds")
+    want(mut faults, text_of(mut vm, list)! == "[5, 300]", "gone are {text_of(mut vm, list)!}")
+    // The list is changed where it is.
+    let eight = int_box(mut vm, 8)
+    vm.set_data(list, Data.Items(Items { list: [eight] }))
+    want(mut faults, body_of(mut vm, packet) == [1u8, 8], "gone are sent as {body_of(mut vm, packet)}")
+    let rides = number_of(mut vm, "ClientboundSetPassengersPacket")
+    let riders = packet_from(mut vm, false, PLAY, rides, [4, 2, 5, 6])
+    let array = got(mut vm, riders, "passengers")
+    vm.store_i(array, 1, 7)!
+    want(mut faults, body_of(mut vm, riders) == [4u8, 2, 5, 7], "the riders are {body_of(mut vm, riders)}")
+    // What's set past reflection is what it has.
+    entity_packets.set_vehicle(mut vm, riders, 3)!
+    let vehicle = got(mut vm, riders, "vehicle")
+    want(mut faults, text_of(mut vm, vehicle)! == "3", "they ride {text_of(mut vm, vehicle)!}")
+}
+
+// What nothing here has an object for stays as it was when another field is set.
+fn left_alone(faults: mut List<String>) {
+    var vm = ready()
+    let id = number_of(mut vm, "ClientboundSetScorePacket")
+    let bytes: List<u8> = [1, b'a', 1, b'k', 5, 0, 1, 0]
+    let packet = packet_from(mut vm, false, PLAY, id, bytes.copy())
+    let shown = got(mut vm, packet, "display")
+    want(mut faults, optionals.is_empty(vm, shown)!, "it's shown as something")
+    let six = box_value(mut vm, b'I', 6)
+    put(mut vm, packet, "score", six)
+    var next = bytes.copy()
+    next[4] = 6
+    want(mut faults, body_of(mut vm, packet) == next, "a format that wasn't touched is {body_of(mut vm, packet)}")
+    let nothing = optionals.empty(mut vm)
+    put(mut vm, packet, "numberFormat", nothing)
+    want(mut faults, body_of(mut vm, packet) == [1u8, b'a', 1, b'k', 6, 0, 0], "no format is {body_of(mut vm, packet)}")
+}
+
+// A trade between Bukkit's class and Minecraft's.
+fn trades(faults: mut List<String>) {
+    var vm = ready()
+    let recipe = vm.new_object(MERCHANT_RECIPE)
+    let result = new_server_item(mut vm, Stack { id: "minecraft:apple", count: 2 })
+    merchants.init_demand(mut vm, recipe, result, 1, 7, true, 3, 0.5, 2, -1)!
+    let price = new_server_item(mut vm, Stack { id: "minecraft:emerald", count: 4 })
+    merchants.add_ingredient(mut vm, recipe, price)!
+    let craft = offers.from_recipe(mut vm, recipe)!
+    want(mut faults, craft != recipe and offers.from_recipe(mut vm, craft)! == craft, "each time it's another")
+    let offer = offers.to_minecraft(mut vm, craft)!
+    want(mut faults, offers.to_minecraft(mut vm, craft)! == offer and offers.as_bukkit(vm, offer)! == craft, "the two don't know each other")
+    for (which, n) in [("uses", 1), ("most", 7), ("villager", 3), ("demand", 2), ("special", -1)] {
+        want(mut faults, offers.offer_number(vm, which, offer)! == n, "{which} is {offers.offer_number(vm, which, offer)!}")
+    }
+    want(mut faults, not offers.is_out(vm, offer)!, "it's sold out")
+    // 4, and half of 4 times 2, and one less.
+    let first_cost = offers.first_cost(mut vm, offer)!
+    want(mut faults, stacks.item_in(vm, first_cost)!.count == 7, "it costs {stacks.item_in(vm, first_cost)!.count}")
+    let no_more = offers.second_cost(mut vm, offer)!
+    want(mut faults, stacks.item_in(vm, no_more)!.is_empty(), "it costs more")
+    let all = vm.new_object(MERCHANT_OFFERS)
+    offers.init_offers(mut vm, all)
+    want(mut faults, vm.items(all)!.is_empty(), "a new list has something")
+}

@@ -1,0 +1,272 @@
+module jrt.packet_values
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.boxes.{int_value}
+import jrt.classes.{BYTE_ARRAY, INT_ARRAY, LINEAR_MOVE, MINECRAFT_RELATIVE, POSITION_MOVE_ROTATION}
+import jrt.component.{each}
+import jrt.data.{Data}
+import jrt.minecraft_chat.{component_of}
+import jrt.minecraft_entity_packets.{motion_in, write_motion}
+import jrt.minecraft_items.{item_of, next_item, put_item, put_worn}
+import jrt.minecraft_loads.{relatives_in}
+import jrt.minecraft_offers.{read_offers, write_offers}
+import jrt.minecraft_packet_parts.{next_worn, read_values}
+import jrt.minecraft_packets.{Body, Reader}
+import jrt.minecraft_places.{new_vec, vec_of}
+import jrt.minecraft_registries.{menu_numbered, number_in_packets, type_numbered}
+import jrt.minecraft_syncher.{write_values}
+import jrt.minecraft_text.{text_tag}
+import jrt.minecraft_trades.{untrusted_bytes, without_lengths}
+import jrt.optionals
+import jrt.vm.{Vm}
+
+// What the fields of packets hold that's an object of Minecraft's, read out of a packet's bytes and written again.
+// `jrt.packet_fields` has which field is which.
+
+// The three numbers of a point.
+fn next_point(vm: mut Vm, r: mut Reader) -> Ref {
+    let x = f64.from_bits(r.long())
+    let y = f64.from_bits(r.long())
+    return new_vec(mut vm, x, y, f64.from_bits(r.long()))
+}
+
+/// What's left of a packet, for a field that nothing here makes an object of. It's written as it was, and it
+/// can't be asked for: `is_unread` says so.
+fn rest(vm: mut Vm, r: mut Reader) -> Ref {
+    let n = r.bytes.len() - r.at
+    return unread(mut vm, mut r, n)
+}
+
+fn unread(vm: mut Vm, r: mut Reader, n: usize) -> Ref {
+    let some_bytes = r.some(n)
+    return vm.new_with(BYTE_ARRAY, Data.Bytes(some_bytes))
+}
+
+pub fn is_unread(vm: Vm, value: Ref) -> bool {
+    return value != NULL and vm.class_at(value) == BYTE_ARRAY
+}
+
+fn put_unread(vm: Vm, out: mut Body, value: Ref) {
+    if let Bytes(all) = vm.objects[value.page()].value[value.slot()].data {
+        out.raw(all)
+    }
+}
+
+/// How far something went, and whether it's on the ground, which are written together: a bit for the ground, and
+/// how many steps it takes above that. Without steps it's one move.
+pub fn next_steps(vm: mut Vm, r: mut Reader) -> (Ref, bool) {
+    let from = r.at
+    let how = r.varint()
+    let on_ground = how & 1 != 0
+    if how >> 1 == 0 {
+        let made = vm.new_object(LINEAR_MOVE)
+        for axis in 0usize..3 {
+            let high = i32(i8.wrap(r.byte()))
+            let n = high << 8 | i32(r.byte())
+            vm.put_i(made, axis, n)
+        }
+        return (made, on_ground)
+    }
+    // Whether it starts at once, then each step's ticks and its way.
+    r.skip(1)
+    for _ in 0..how >> 1 {
+        if r.is_over {
+            break
+        }
+        _ = r.varint()
+        r.skip(6)
+    }
+    let n = r.at.min(r.bytes.len()) - from
+    r.at = from
+    return (unread(mut vm, mut r, n), on_ground)
+}
+
+/// Whether it could be written.
+pub fn put_steps(vm: Vm, out: mut Body, value: Ref, on_ground: bool) -> bool {
+    let ground = if on_ground { 1 } else { 0 }
+    if value != NULL and vm.class_at(value) == LINEAR_MOVE {
+        out.varint(ground)
+        for axis in 0usize..3 {
+            out.short(vm.peek_i(value, axis))
+        }
+        return true
+    }
+    if not is_unread(vm, value) {
+        return false
+    }
+    if let Bytes(all) = vm.objects[value.page()].value[value.slot()].data {
+        var r = Reader { bytes: all.map(|b| u8.wrap(b)) }
+        out.varint((r.varint() & -2) | ground)
+        out.raw(all[r.at..].copy())
+    }
+    return true
+}
+
+/// A field's value as `how` writes it, or none for what isn't an object of these.
+pub fn next_object(vm: mut Vm, r: mut Reader, how: String) -> Ref? ! Thrown {
+    match how {
+        "item" => return some(try next_item(mut vm, mut r)),
+        "items" => {
+            var all: List<Ref> = []
+            for _ in 0..r.varint() {
+                if r.is_over {
+                    break
+                }
+                all.push(try next_item(mut vm, mut r))
+            }
+            return some(vm.new_list(all))
+        },
+        "sized_item" => {
+            let (usual, took) = without_lengths(r.bytes[r.at..].copy()) else return none
+            r.skip(took)
+            return some((try item_of(mut vm, usual)).0)
+        },
+        "worn" => return some(try next_worn(mut vm, mut r)),
+        "data" => return some(try read_values(mut vm, mut r)),
+        "offers" => return some(try read_offers(mut vm, mut r)),
+        "entity_type" => return some(type_numbered(mut vm, r.varint())),
+        "menu" => return some(menu_numbered(mut vm, r.varint())),
+        "motion" => {
+            let (x, y, z) = motion_in(mut r)
+            return some(new_vec(mut vm, x, y, z))
+        },
+        "change" => {
+            let made = vm.new_object(POSITION_MOVE_ROTATION)
+            for point in 0usize..2 {
+                let at = next_point(mut vm, mut r)
+                vm.put_r(made, point, at)
+            }
+            vm.put_f(made, 0, r.float())
+            vm.put_f(made, 1, r.float())
+            return some(made)
+        },
+        "relatives" => {
+            var bits = 0
+            for _ in 0..4 {
+                bits = bits << 8 | i32(r.byte())
+            }
+            return some(try relatives_in(mut vm, bits))
+        },
+        "no_steps" => return some(NULL),
+        "component" => {
+            let tag = r.tag()
+            return some(component_of(mut vm, tag))
+        },
+        "maybe_component" => {
+            if r.byte() == 0 {
+                return some(optionals.empty(mut vm))
+            }
+            let tag = r.tag()
+            let text = component_of(mut vm, tag)
+            return some(try optionals.of(mut vm, text))
+        },
+        "maybe_format" => {
+            if r.at + 1 == r.bytes.len() and r.bytes[r.at] == 0 {
+                _ = r.byte()
+                return some(optionals.empty(mut vm))
+            }
+            return some(rest(mut vm, mut r))
+        },
+        "information" => return some(rest(mut vm, mut r)),
+        "int_list" | "ints" => {
+            var all: List<i32> = []
+            for _ in 0..r.varint() {
+                if r.is_over {
+                    break
+                }
+                all.push(r.varint())
+            }
+            let made = try vm.new_ints(INT_ARRAY, i32.wrap(all.len()))
+            vm.set_data(made, Data.Ints(all))
+            return some(if how == "ints" { made } else { try (vm.hooks.new_int_list)(mut vm, made) })
+        },
+        _ => return none,
+    }
+}
+
+/// Whether what a field of `how` holds can be changed without setting the field: a stack, or a list.
+pub fn can_change(how: String) -> bool {
+    return ["item", "items", "sized_item", "worn", "data", "offers", "int_list", "ints"].any(|one| how == one)
+}
+
+/// Writes an object as `how` says. False for what isn't one of these, or can't be written.
+pub fn put_object(vm: mut Vm, out: mut Body, how: String, value: Ref) -> bool ! Thrown {
+    if is_unread(vm, value) {
+        put_unread(vm, mut out, value)
+        return true
+    }
+    match how {
+        "item" => try put_item(mut vm, mut out, value),
+        "items" => {
+            try vm.not_null(value)
+            let all = try each(mut vm, value)
+            out.varint(i32.wrap(all.len()))
+            for item in all {
+                try put_item(mut vm, mut out, item)
+            }
+        },
+        "sized_item" => out.plain(try untrusted_bytes(mut vm, value)),
+        "worn" => try put_worn(mut vm, mut out, value),
+        "data" => try write_values(mut vm, mut out, value),
+        "offers" => try write_offers(mut vm, mut out, value),
+        "entity_type" | "menu" => {
+            try vm.not_null(value)
+            out.varint(try number_in_packets(mut vm, value))
+        },
+        "motion" => {
+            let (x, y, z) = try vec_of(vm, value)
+            write_motion(mut out, x, y, z)
+        },
+        "change" => {
+            for point in 0usize..2 {
+                let (x, y, z) = try vec_of(vm, try vm.get_r(value, point))
+                for v in [x, y, z] {
+                    out.double(v)
+                }
+            }
+            out.float(vm.peek_f(value, 0))
+            out.float(vm.peek_f(value, 1))
+        },
+        "relatives" => {
+            try vm.not_null(value)
+            var bits = 0
+            for one in try each(mut vm, value) {
+                bits |= 1i32 << u32.wrap(vm.peek_i(try vm.cast(one, MINECRAFT_RELATIVE), 0))
+            }
+            out.int(bits)
+        },
+        "no_steps" => {},
+        "component" => out.tag(try text_tag(vm, value)),
+        "maybe_component" => {
+            let is_none = try optionals.is_empty(vm, value)
+            out.boolean(not is_none)
+            if not is_none {
+                let text = try optionals.get(mut vm, value)
+                out.tag(try text_tag(vm, text))
+            }
+        },
+        "maybe_format" => {
+            if not (try optionals.is_empty(vm, value)) {
+                return false
+            }
+            out.byte(0)
+        },
+        "ints" => {
+            let n = try vm.array_length(value)
+            out.varint(n)
+            for i in 0..n {
+                out.varint(try vm.load_i(value, i))
+            }
+        },
+        "int_list" => {
+            try vm.not_null(value)
+            let all = try each(mut vm, value)
+            out.varint(i32.wrap(all.len()))
+            for one in all {
+                out.varint(try int_value(vm, one))
+            }
+        },
+        _ => return false,
+    }
+    return true
+}
