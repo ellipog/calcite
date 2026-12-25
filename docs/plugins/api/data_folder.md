@@ -193,9 +193,66 @@ int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_pt
 
 Returns 0 on success.
 
+## world_file_open
+
+Opens a file in the server's world folder to be read, and gives its number, more than 0. What's read is a copy of the file as it is now, with all that the server has given out to be written to it, so a region file is whole however long the plugin takes and whatever the server saves meanwhile. Whether several files fit together is up to the plugin: `save-off`, `save-all flush`, the files, then `save-on`. The copy is made off the tick, so this never waits. At most 16 files at a time, and past the limits on copies and on the disk's free room it's `budget_exceeded`. `not_found` when no such file is there, and `denied` for the world's own secret, `worldgen_secret.dat`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 658 | 1.27 | region, global, net, server, live | `world_files` | `data_folder` | version-resilient |
+
+```c
+int32_t calcite_v1_world_file_open(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `path` | `str` | The file, as `world_folder_list` has it. |
+
+Result: `u32`. The file's number.
+
+## world_file_read
+
+Reads from an open file. Gives fewer bytes than asked for only at the file's end, and none past it. While its copy isn't there yet it's `pending`. `io_error` if it can't be made. A recording keeps how many bytes were read and their checksum, not the bytes, so a replay that comes to a read stops being the same there.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 659 | 1.27 | region, global, net, server, live | `world_files` | `data_folder` | version-resilient |
+
+```c
+int32_t calcite_v1_world_file_read(uint64_t ctx, uint32_t file, uint64_t from, uint32_t length, uint32_t wait, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `file` | `u32` | The number `world_file_open` gave. |
+| `from` | `u64` | The first byte's place in the file. |
+| `length` | `u32` | How many bytes, at most 16 MiB. |
+| `wait` | `bool` | Whether to wait for the copy, for as long as a tick may still wait. The server stands still meanwhile, so a plugin's own thread rather asks again. |
+
+Result: `bytes`. What's there.
+
+## world_file_close
+
+Lets go of an open file. All of a plugin's go as it ends or a new version of it takes over.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 662 | 1.27 | region, global, net, server, live | `world_files` | `data_folder` | version-resilient |
+
+```c
+int32_t calcite_v1_world_file_close(uint64_t ctx, uint32_t file);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `file` | `u32` | The number `world_file_open` gave. |
+
+Returns 0 on success.
+
 ## world_folder_stat
 
-Says whether a path in the server's world folder is a file or a folder, its size and when it was last changed. It's for a plugin that looks for worlds, as Bukkit's do: `dimensions/minecraft/the_nether` is the Nether's folder. An open world has its `region`, `entities`, `poi` and `data` folders even before anything's saved in them, and so has a world that a plugin made and that's closed. Outside `dimensions` it only tells of what's right in the folder. What's in a file isn't told. Returns `not_found` when nothing is there.
+Says whether a path in the server's world folder is a file or a folder, its size and when it was last changed. It's for a plugin that looks for worlds, as Bukkit's do: `dimensions/minecraft/the_nether` is the Nether's folder. An open world has its `region`, `entities`, `poi` and `data` folders even before anything's saved in them, and so has a world that a plugin made and that's closed. Outside `dimensions` it only tells of what's right in the folder. What's in a file isn't told. Returns `not_found` when nothing is there. A plugin with `world_files` is told of all that's in the folder.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

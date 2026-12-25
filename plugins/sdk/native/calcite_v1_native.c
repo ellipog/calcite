@@ -4352,6 +4352,22 @@ int32_t calcite_v1_event_levels(uint64_t ctx, uint32_t event, uint32_t levels) {
     return t->event_levels(t->host, ctx, event, levels);
 }
 
+int32_t calcite_v1_world_file_open(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 658u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_file_open) + sizeof(t->world_file_open) || t->world_file_open == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_file_open(t->host, ctx, path_ptr, path_len, out);
+}
+
+int32_t calcite_v1_world_file_read(uint64_t ctx, uint32_t file, uint64_t from, uint32_t length, uint32_t wait, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 659u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_file_read) + sizeof(t->world_file_read) || t->world_file_read == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_file_read(t->host, ctx, file, from, length, wait, out_ptr, out_cap);
+}
+
 int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out) {
     const CalciteHostV1* t = calcite_v1_table;
     if (t == NULL || t->fn_count <= 660u || (size_t)t->struct_size < offsetof(CalciteHostV1, command_turn) + sizeof(t->command_turn) || t->command_turn == NULL) {
@@ -4366,6 +4382,14 @@ int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t f
         return CALCITE_V1_STATUS_UNSUPPORTED;
     }
     return t->command_check(t->host, ctx, from_ptr, from_len, line_ptr, line_len, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_world_file_close(uint64_t ctx, uint32_t file) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 662u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_file_close) + sizeof(t->world_file_close) || t->world_file_close == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_file_close(t->host, ctx, file);
 }
 
 int32_t calcite_v1_server_time_zone(uint64_t ctx, uint8_t* out_ptr, size_t out_cap) {

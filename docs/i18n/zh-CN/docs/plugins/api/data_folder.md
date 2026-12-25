@@ -193,9 +193,66 @@ int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_pt
 
 成功时返回 0。
 
+## world_file_open
+
+打开服务器世界文件夹中的一个文件以供读取，并返回其编号（大于 0）。读取的是该文件当前状态的副本，包含服务器已交出、等待写入该文件的全部内容。因此无论插件用多长时间，也无论服务器在此期间保存了什么，区域文件都是完整的。多个文件之间是否一致由插件负责：先 `save-off`，再 `save-all flush`，读取文件，最后 `save-on`。副本在刻之外制作，因此本调用从不等待。同时最多打开 16 个文件；超过副本上限或磁盘可用空间限制时返回 `budget_exceeded`。文件不存在时返回 `not_found`；对于世界自身的秘密文件 `worldgen_secret.dat` 返回 `denied`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 658 | 1.27 | region, global, net, server, live | `world_files` | `data_folder` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_file_open(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `path` | `str` | 文件，写法与 `world_folder_list` 给出的相同。 |
+
+结果： `u32`. 文件的编号。
+
+## world_file_read
+
+从已打开的文件中读取。只有到达文件末尾时返回的字节才会少于请求的数量，末尾之后不返回任何内容。副本尚未完成时返回 `pending`，无法制作时返回 `io_error`。录制只保留读取的字节数及其校验和，不保留内容，因此回放到达一次读取后便不再与原来相同。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 659 | 1.27 | region, global, net, server, live | `world_files` | `data_folder` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_file_read(uint64_t ctx, uint32_t file, uint64_t from, uint32_t length, uint32_t wait, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `file` | `u32` | `world_file_open` 返回的编号。 |
+| `from` | `u64` | 第一个字节在文件中的位置。 |
+| `length` | `u32` | 字节数，最多 16 MiB。 |
+| `wait` | `bool` | 是否在当前刻仍可等待的时间内等待副本。等待期间服务器会停住，因此插件自己的线程最好稍后再次调用。 |
+
+结果： `bytes`. 该处的内容。
+
+## world_file_close
+
+释放一个已打开的文件。插件结束或被其新版本接替时，它打开的所有文件都会被释放。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 662 | 1.27 | region, global, net, server, live | `world_files` | `data_folder` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_file_close(uint64_t ctx, uint32_t file);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `file` | `u32` | `world_file_open` 返回的编号。 |
+
+成功时返回 0。
+
 ## world_folder_stat
 
-返回服务器世界文件夹中的路径是文件还是文件夹、其大小以及最后修改时间。供像 Bukkit 插件那样查找世界的插件使用：`dimensions/minecraft/the_nether` 是下界的文件夹。已打开的世界即使尚未保存任何内容，也有 `region`、`entities`、`poi` 和 `data` 文件夹；由插件创建且已关闭的世界也是如此。在 `dimensions` 之外，只返回直接位于该文件夹中的内容。不提供文件的内容。路径不存在时返回 `not_found`。
+返回服务器世界文件夹中的路径是文件还是文件夹、其大小以及最后修改时间。供像 Bukkit 插件那样查找世界的插件使用：`dimensions/minecraft/the_nether` 是下界的文件夹。已打开的世界即使尚未保存任何内容，也有 `region`、`entities`、`poi` 和 `data` 文件夹；由插件创建且已关闭的世界也是如此。在 `dimensions` 之外，只返回直接位于该文件夹中的内容。不提供文件的内容。路径不存在时返回 `not_found`。拥有 `world_files` 的插件可以得知其中的全部内容。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
