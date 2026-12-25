@@ -700,7 +700,7 @@ test('directory categories match the server list', () => {
 	const block = calx.slice(calx.indexOf('pub const DIRECTORY_CATEGORIES'));
 	const rows = [...block.slice(0, block.indexOf('\n]')).matchAll(/^\s*\(("[^)]*)\),$/gm)].map((m) => JSON.parse(`[${m[1]}]`) as string[]);
 	assert.deepEqual(
-		CATEGORIES.map((c) => [c.id, c.name.en, c.name.zh, c.name.ja, c.name.es, c.name.pt, c.name.nb, c.name.sv]),
+		CATEGORIES.map((c) => [c.id, c.name.en, c.name.zh, c.name.ja, c.name.es, c.name.pt, c.name.nb, c.name.sv, c.name.de]),
 		rows,
 	);
 });

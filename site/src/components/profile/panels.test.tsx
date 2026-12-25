@@ -33,7 +33,7 @@ test('a Bokmål sample profile shows localized measurements, findings and contro
 	assert.doesNotMatch(html, /Slowest tick|tick work|tick budget|Block entities|Worldgen workers|\{\w+\}/);
 });
 
-const LOCALES = ['en', 'zh', 'ja', 'es', 'pt', 'nb', 'sv'] as const;
+const LOCALES = ['en', 'zh', 'ja', 'es', 'pt', 'nb', 'sv', 'de'] as const;
 
 test('invalid profile files return a localized error', async () => {
 	const file = new File(['{'], 'invalid.json');

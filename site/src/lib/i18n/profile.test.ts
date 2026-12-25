@@ -3,6 +3,8 @@ import { test } from 'node:test';
 import { fmtDuration, fmtMs, PHASE_META, type PhaseId } from '@/lib/profile-types';
 import { LOCALES, type Locale } from './config';
 import { profileError, profileNumbers, profileText } from './profile';
+import { runText } from './profile-run';
+import { stepLabel, stepText } from './profile-steps';
 import { profileCharts, profilePhases } from './profile-charts';
 
 const OTHERS = LOCALES.filter((l): l is Exclude<Locale, 'en'> => l !== 'en');
@@ -11,6 +13,8 @@ const holes = (text: string) => [...text.matchAll(/\{\w+\}/g)].map((m) => m[0]).
 test('every language fills in the same values as English', () => {
 	for (const locale of OTHERS) {
 		for (const [name, english, text] of [
+			['steps', stepText('en'), stepText(locale)],
+			['run', runText('en'), runText(locale)],
 			['viewer', profileText('en'), profileText(locale)],
 			['charts', profileCharts('en').label, profileCharts(locale).label],
 		] as const) {
@@ -56,5 +60,14 @@ test('each language writes numbers and lengths of time its own way', () => {
 	assert.deepEqual(shown('es'), ['1234,5 %', '52 s', '3 min 20 s', '3 h 5 min', '2 d 3 h', '1,5 µs']);
 	assert.deepEqual(shown('pt'), ['1.234,5%', '52 s', '3 min 20 s', '3 h 5 min', '2 d 3 h', '1,5 µs']);
 	assert.deepEqual(shown('nb'), ['1 234,5 %', '52 s', '3 min 20 s', '3 t 5 min', '2 d 3 t', '1,5 µs']);
+	assert.deepEqual(shown('de'), ['1.234,5 %', '52 s', '3 min 20 s', '3 h 5 min', '2 d 3 h', '1,5 µs']);
 	assert.deepEqual(shown('sv'), ['1 234,5 %', '52 s', '3 min 20 s', '3 h 5 min', '2 d 3 h', '1,5 µs']);
+});
+
+test('German profiles use translated labels, error messages and decimal commas', () => {
+	assert.equal(stepLabel('de', 'player_ticks'), 'Spieler-Ticks');
+	assert.equal(stepLabel('de', 'unknown_step'), 'unknown_step');
+	assert.equal(runText('de').rules, 'Spielregeln');
+	assert.equal(profileError('de', 'Profile not found.', ''), 'Profil nicht gefunden.');
+	assert.equal(profileCharts('de').percent(12.5), '12,5 %');
 });
