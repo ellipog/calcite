@@ -50,7 +50,7 @@ import std.time.{Instant}
 import storage.chunk.{join_chunk_sections}
 import storage.held.{Contents, HELD_LIMIT, Held, HeldCount, HeldSaves, Known, PACKED_LIMIT, RETRY_NS, RecordKey, Room, newest_sections, resolved, section_bytes, section_number}
 import storage.region.{Compression, External, ReadError, Stored, empty_stream, encode, unpack}
-import storage.regions.{CLOSE_FAILED, ChunkRead, RegionStorage, read_root, unpack_root}
+import storage.regions.{CLOSE_FAILED, ChunkRead, RegionStorage, unpack_root}
 import storage.section_delta.{MAX_SECTION_PAYLOAD, SectionEntry, SectionState, decode_section_entry, read_section_state, section_revision, validate_section_snapshot, wire_section_revision}
 import storage.unsynced.{Unsynced}
 import storage.world.{FirstLevel, join}
@@ -507,6 +507,10 @@ const ASIDE_BYTES: u64 = 8388608
 // How long till a journal that couldn't be read once the provider had ended is read again.
 const READ_AGAIN_NS: u64 = 1000000000
 
+// How many records a store remembers when their newest save was taken. Past that it forgets the older half:
+// an older save of one of those would go over a newer one, as any could before (CAL-3281).
+const TIMES_MOST: usize = 65536
+
 // How many regions a store remembers which chunks of have a record.
 const REGIONS_MOST: usize = 256
 
@@ -531,9 +535,11 @@ struct Repair {
     why_ended: String = String()
     read_again: u64 = 0
     lacking: List<RecordKey> = List<RecordKey>()
-    // The tick each record saved since the last flush that worked was taken in, but for chunks, whose
-    // contents say it: once the provider has ended the saver may still have an older save of one.
-    taken: Map<RecordKey, u64> = Map<RecordKey, u64>()
+    // When the newest save that the store's own journal had of each record was taken, and when what's in
+    // memory alone was. An IO thread and the saver both save a record, and the older save may come last: an
+    // IO thread's waits for the batch that has the newer one (CAL-3281).
+    taken: Map<RecordKey, Instant> = Map<RecordKey, Instant>()
+    aside_taken: Map<RecordKey, Instant> = Map<RecordKey, Instant>()
     // What a retry read of a record, its next step to save what's held of it: the provider's
     // revision, with a chunk's sections.
     found: Found? = none
@@ -727,6 +733,8 @@ impl Repair {
         if self.saves.is_ended() { return }
         self.saves.reopened()
         self.chunks.clear()
+        self.taken.clear()
+        self.aside_taken.clear()
     }
 
     // The provider has `revision` of the record, none where it has no record.
@@ -854,6 +862,8 @@ impl Repair {
             var problem = self.replace(id, began, mut instance, mut open)
             var (state, put) = take_health(mut self.health)
             if problem == none { problem = self.expired(began) }
+            // Where none could take its place, the store goes on from its journal, which has them.
+            if problem == none { self.taken.clear() }
             if let p = problem {
                 // Whoever asks meanwhile waits till `EndedInstance` answers.
                 state.fault = some((unsafe { Instant.now() }, p.copy()))
@@ -1349,7 +1359,10 @@ impl Repair {
     fn keep(mut self, id: StoreId, kind: RecordKind, pos: ChunkPos, contents: own Contents, room: Room) -> bool {
         let key = key_of(kind, pos)
         if self.saves.is_ended() { self.note_absent(key) }
-        if self.saves.put_aside(key, contents, self.now(), room) { return true }
+        if self.saves.put_aside(key, contents, self.now(), room) {
+            _ = self.aside_taken.remove(key)
+            return true
+        }
         if not self.told_no_room and room != Room.Half {
             self.told_no_room = true
             self.tell(id, kind, StoreEvent.NoRoom)
@@ -1461,9 +1474,36 @@ impl Repair {
     // Where the journal can't be written, they're kept in memory alone, and the retries put them in it
     // (CAL-2891).
     //
-    // `times` says when each was taken, or nothing where that isn't known. Once the provider has ended, one
-    // of the saver's counts as saved where the store has a newer save of the record.
-    fn save(mut self, id: StoreId, kind: RecordKind, items: List<(ChunkPos, SaveItem)>, times: List<SaveTime>, instance: mut InstanceBox, epoch: u64) -> (List<String?>, u64?) {
+    // `times` says when each was taken, or nothing where that isn't known. One that's older than what the
+    // journal has of its record counts as saved. Where the newer one is in memory alone, that's saved in its
+    // place, and the older one only if the newer one never can be: the journal then has one of the two.
+    fn save(mut self, id: StoreId, kind: RecordKind, items: List<(ChunkPos, SaveItem)>, times: List<Instant?>, instance: mut InstanceBox, epoch: u64) -> (List<String?>, u64?) {
+        var newer = List<(usize, Contents, Instant)>()
+        if not self.aside_taken.is_empty() {
+            for i in 0..times.len() {
+                let key = key_of(kind, items[i].0)
+                if not self.saves.is_aside(key) or not is_older(times[i], self.aside_taken.get(key)) { continue }
+                if let contents = self.saves.contents(key) { newer.push((i, contents, self.aside_taken[key])) }
+            }
+        }
+        if newer.is_empty() { return self.save_all(id, kind, items, times, mut instance, epoch) }
+        var all = items.copy()
+        var when = times.copy()
+        for (i, contents, at) in newer {
+            all[i] = (items[i].0, SaveItem.Contents(contents.copy()))
+            when[i] = some(at)
+        }
+        let (first, took) = self.save_all(id, kind, all, when, mut instance, epoch)
+        var results = first
+        for (i, _, _) in newer {
+            if results[i] == none or self.saves.is_aside(key_of(kind, items[i].0)) or self.stopped(instance, epoch) != none { continue }
+            let (alone, _) = self.save_all(id, kind, [items[i].copy()], [times[i]], mut instance, epoch)
+            results[i] = alone[0].copy()
+        }
+        return (results, took)
+    }
+
+    fn save_all(mut self, id: StoreId, kind: RecordKind, items: List<(ChunkPos, SaveItem)>, times: List<Instant?>, instance: mut InstanceBox, epoch: u64) -> (List<String?>, u64?) {
         var results = List<String?>()
         results.reserve(items.len())
         for _ in items { results.push(none) }
@@ -1473,8 +1513,9 @@ impl Repair {
         let began = unsafe { Instant.now() }
         for i in 0..items.len() {
             let (pos, item) = items[i]
-            let time = if times.is_empty() { SaveTime {} } else { times[i] }
-            if self.has_newer(kind, pos, item, time) { continue }
+            let key = key_of(kind, pos)
+            let time: Instant? = if times.is_empty() { none } else { times[i] }
+            if is_older(time, self.taken.get(key)) { continue }
             let one = self.prepare_item(id, kind, pos, item, mut instance)
             // Before what it came to: a faulted instance is asked nothing more.
             if let why = self.stopped(instance, epoch) {
@@ -1487,7 +1528,8 @@ impl Repair {
                     at.push(i)
                     prepared.push(write)
                 },
-                Prepared.Same | Prepared.Aside => self.note_taken(kind, pos, time),
+                Prepared.Same => self.note_taken(key, time),
+                Prepared.Aside => self.note_aside(key, time),
                 Prepared.Dropped => results[i] = some(String(NO_ROOM)),
                 Prepared.Unheard(why) => results[i] = some(why),
                 Prepared.Failed(why) => results[i] = some(why),
@@ -1515,17 +1557,15 @@ impl Repair {
                     }
                     if self.put_aside(id, kind, pos, contents, Room.All) == Prepared.Dropped {
                         results[i] = some(String(NO_ROOM))
-                    } else if not times.is_empty() {
-                        self.note_taken(kind, pos, times[i])
+                    } else {
+                        self.note_aside(key_of(kind, pos), if times.is_empty() { none } else { times[i] })
                     }
                 }
                 return (results, none)
             },
         }
-        // The journal has them, so an ended store does too, whatever comes of giving them.
-        if not times.is_empty() {
-            for i in at { self.note_taken(kind, items[i].0, times[i]) }
-        }
+        // The journal has them, whatever comes of giving them.
+        for i in at { self.note_taken(key_of(kind, items[i].0), if times.is_empty() { none } else { times[i] }) }
         let began_giving = unsafe { Instant.now() }
         for k in 0..at.len() {
             if let why = self.stopped(instance, epoch) {
@@ -1541,33 +1581,30 @@ impl Repair {
             } else {
                 first
             }
-            if let Given.Failed(why) = given { results[at[k]] = some(why.copy()) }
+            if let Given.Failed(why) = given {
+                results[at[k]] = some(why.copy())
+                _ = self.taken.remove(key_of(kind, items[at[k]].0))
+            }
         }
         self.hold_what_fits(id, mut instance)
         return (results, some(each_prepared + unsafe { Instant.now() }.nanos_since(began_giving) / u64(at.len())))
     }
 
-    fn note_taken(mut self, kind: RecordKind, pos: ChunkPos, time: SaveTime) {
-        if kind == RecordKind.Chunk { return }
-        if let tick = time.tick { self.taken.insert(key_of(kind, pos), tick) }
+    // The journal's last save of the record was taken at `time`. Where that isn't known, what's saved next
+    // goes over it, whenever it was taken.
+    fn note_taken(mut self, key: RecordKey, time: Instant?) {
+        _ = self.aside_taken.remove(key)
+        let at = time else {
+            _ = self.taken.remove(key)
+            return
+        }
+        if self.taken.len() >= TIMES_MOST and not self.taken.contains(key) { self.taken = newer_half(self.taken, self.began) }
+        self.taken.insert(key, at)
     }
 
-    // Whether the store has a save of the record at `pos` that was taken in a later tick than the saver's
-    // `item`. While a call hung, a save of an IO thread's and one of the saver's could wait side by side, or
-    // be given up on and still be carried out, so which comes last says nothing.
-    fn has_newer(self, kind: RecordKind, pos: ChunkPos, item: SaveItem, time: SaveTime) -> bool {
-        if not time.by_saver or not self.saves.is_ended() { return false }
-        let SaveItem.Contents(contents) = item else return false
-        let key = key_of(kind, pos)
-        if kind != RecordKind.Chunk {
-            let tick = time.tick else return false
-            let last = self.taken.get(key) else return false
-            return last > tick
-        }
-        let newest = self.saves.contents(key) else return false
-        let last = saved_at(newest) else return false
-        let its = saved_at(contents) else return false
-        return last > its
+    // What's in memory alone of the record was taken at `time`.
+    fn note_aside(mut self, key: RecordKey, time: Instant?) {
+        if let at = time { self.aside_taken.insert(key, at) } else { _ = self.aside_taken.remove(key) }
     }
 
     // Once the provider has ended no retry does this: what's in memory alone, as the store's own journal
@@ -1749,6 +1786,8 @@ impl Repair {
             self.saves.end_asides()
             return
         }
+        let time = self.aside_taken.remove(key)
+        self.note_taken(key, time)
         let revision = write.provider!
         var held = contents.copy()
         if let Contents.Sections(state) = mut held { state.revision = write.sections.copy()!.revision }
@@ -1768,7 +1807,6 @@ impl Repair {
             self.tell_refused(id, RecordKind.Chunk, given)
         } else {
             self.saves.flushed()
-            self.taken.clear()
             let stays = not self.unheld and not self.journal.flushed(self.saves.kept().map(|key| place_of(key)))
             if stays and not self.told_stays { self.tell(id, RecordKind.Chunk, StoreEvent.JournalStays) }
             self.told_stays = stays
@@ -1799,54 +1837,50 @@ impl Repair {
     }
 }
 
-// The tick a chunk with `contents` was saved in, its `LastUpdate`, where it says.
-fn saved_at(contents: Contents) -> i64? {
-    match contents {
-        Contents.Nbt(nbt) => {
-            let bytes = nbt else return none
-            let ok(Tag.Compound(root)) = read_root(bytes) else return none
-            let Tag.Long(tick) = root.find("LastUpdate") else return none
-            return some(tick)
-        },
-        Contents.Sections(state) => {
-            let field = state.metadata.find("LastUpdate") else return none
-            return long_field(field)
-        },
-        Contents.Changes(entries) => {
-            var out: i64? = none
-            for entry in entries {
-                for (name, field) in entry.metadata {
-                    if name == "LastUpdate" { if let bytes = field { out = long_field(bytes) } }
-                }
-            }
-            return out
-        },
-    }
+// Whether a save taken at `time` is older than one taken at `than`. One whose time isn't known never is.
+fn is_older(time: Instant?, than: Instant?) -> bool {
+    let its = time else return false
+    let other = than else return false
+    return other.nanos_since(its) > 0
 }
 
-// The value of the long that `field`, an entry of a compound, ends with.
-fn long_field(field: List<u8>) -> i64? {
-    if field.len() < 8 { return none }
-    var value: u64 = 0
-    for i in field.len() - 8..field.len() { value = value << 8 | u64(field[i]) }
-    return some(i64.wrap(value))
+// Those of `times`, counted from `began`, that are newer than the middle one.
+fn newer_half(times: Map<RecordKey, Instant>, began: Instant) -> Map<RecordKey, Instant> {
+    var all = List<u64>()
+    for (_, at) in times { all.push(at.nanos_since(began)) }
+    all.sort()
+    var out = Map<RecordKey, Instant>()
+    if all.is_empty() { return out }
+    let middle = all[all.len() / 2]
+    for (key, at) in times { if at.nanos_since(began) > middle { out.insert(key, at) } }
+    return out
 }
 
 @test
-fn a_chunk_says_when_it_was_saved() {
-    let field: List<u8> = [4, 0, 10, 76, 97, 115, 116, 85, 112, 100, 97, 116, 101, 0, 0, 0, 0, 0, 0, 1, 44]
-    var nbt: List<u8> = [10, 0, 0]
-    nbt.extend(field)
-    nbt.push(0)
-    assert(saved_at(Contents.Nbt(some(nbt))) == some(300i64))
-    assert(saved_at(Contents.Nbt(none)) == none and saved_at(Contents.Nbt(some([10, 0, 0, 0]))) == none)
-    var state = SectionState()
-    assert(saved_at(Contents.Sections(state.copy())) == none)
-    state.metadata.insert(String("LastUpdate"), field.copy())
-    assert(saved_at(Contents.Sections(state)) == some(300i64))
-    let first = SectionEntry { base: 0, revision: 1, snapshot: false, sections: [], metadata: [(String("LastUpdate"), some(field))] }
-    let second = SectionEntry { base: 1, revision: 2, snapshot: false, sections: [], metadata: [(String("zPos"), none)] }
-    assert(saved_at(Contents.Changes([first, second])) == some(300i64))
+fn only_a_known_later_time_makes_a_save_older() {
+    let first = unsafe { Instant.now() }
+    var second = unsafe { Instant.now() }
+    while second.nanos_since(first) == 0 { second = unsafe { Instant.now() } }
+    assert(is_older(some(first), some(second)) and not is_older(some(second), some(first)))
+    assert(not is_older(some(first), some(first)))
+    assert(not is_older(none, some(second)) and not is_older(some(first), none) and not is_older(none, none))
+}
+
+@test
+fn the_older_half_of_the_times_goes() {
+    let began = unsafe { Instant.now() }
+    var times = Map<RecordKey, Instant>()
+    assert(newer_half(times, began).is_empty())
+    var last = began
+    for i in 0i64..100 {
+        var now = unsafe { Instant.now() }
+        while now.nanos_since(last) == 0 { now = unsafe { Instant.now() } }
+        times.insert((1, i), now)
+        last = now
+    }
+    let left = newer_half(times, began)
+    assert(left.len() == 49)
+    for i in 51i64..100 { assert(left.contains((1, i))) }
 }
 
 // Materializes a record's `Contents` only when a save is held, joined, or retried on conflict.
@@ -2044,13 +2078,6 @@ enum SaveItem {
     RawSnapshot(List<u8>)
 }
 
-// The tick a save was taken in, where that's known and its contents don't say it, and whether it's the
-// saver's, not an IO thread's.
-struct SaveTime {
-    tick: u64? = none
-    by_saver: bool = false
-}
-
 // A call to an instance, from a kind's store.
 enum Call {
     Open
@@ -2063,7 +2090,7 @@ enum Call {
     RepairRevision(JournalWrite)
     // Records saved through the store's own journal, no key twice, and when each was taken, or nothing
     // where that isn't known.
-    SaveAll(List<(ChunkPos, SaveItem)>, List<SaveTime>)
+    SaveAll(List<(ChunkPos, SaveItem)>, List<Instant?>)
     // The same in two halves, for the saver, whose journal has the players too: what it's to have
     // of the record, which may take so much room, then the save it has, with a chunk's sections.
     Prepare(ChunkPos, Contents, Room)
@@ -2836,9 +2863,9 @@ impl RecordStore {
     /// it, in order, with `now` their time, in seconds since 1970: those that failed, with why.
     /// Anvil writes them as `RegionStorage.write` does, and where that fails, every record fails
     /// with it, as before. A delete of anything but an entity chunk, and an empty save, are refused
-    /// and fail, and nothing is written of them. `ticks` has the tick each was taken in, by its place,
-    /// where that's known.
-    pub fn write(mut self, records: List<(ChunkPos, List<u8>?)>, now: i32, lines: mut List<Entry>, ticks: List<(ChunkPos, u64)> = []) -> WriteFailures {
+    /// and fail, and nothing is written of them. `times` has when each was taken, by its place, where
+    /// that's known: an instance is given none that's older than what it has (CAL-3281).
+    pub fn write(mut self, records: List<(ChunkPos, List<u8>?)>, now: i32, lines: mut List<Entry>, times: List<(ChunkPos, Instant)> = []) -> WriteFailures {
         var out = WriteFailures()
         if let why = self.after_close() {
             lines.push(store_error(self.line_of(StoreEvent.Closed)))
@@ -2858,7 +2885,7 @@ impl RecordStore {
         if self.sections {
             let id = self.id.copy()
             let Backend.Instance(link) = mut self.backend else panic("section writes require a provider")
-            write_mutations(mut link, self.kind, true, records, id, mut lines, mut out)
+            write_mutations(mut link, self.kind, true, records, id, mut lines, mut out, times)
             link.tell_in(mut lines)
             return out
         }
@@ -2891,16 +2918,16 @@ impl RecordStore {
                     kept.push((pos, records[i].1.copy()))
                 }
             }
-            self.write_checked(kept, now, mut lines, mut out, ticks)
+            self.write_checked(kept, now, mut lines, mut out, times)
             return out
         }
-        self.write_checked(records, now, mut lines, mut out, ticks)
+        self.write_checked(records, now, mut lines, mut out, times)
         return out
     }
 
     /// As `write`, taking ownership of `records` so Anvil payloads move into the region files
     /// without copying their bytes.
-    pub fn write_owned(mut self, records: own List<(ChunkPos, List<u8>?)>, now: i32, lines: mut List<Entry>) -> WriteFailures {
+    pub fn write_owned(mut self, records: own List<(ChunkPos, List<u8>?)>, now: i32, lines: mut List<Entry>, times: List<(ChunkPos, Instant)> = []) -> WriteFailures {
         var out = WriteFailures()
         if let why = self.after_close() {
             lines.push(store_error(self.line_of(StoreEvent.Closed)))
@@ -2920,7 +2947,7 @@ impl RecordStore {
         if self.sections {
             let id = self.id.copy()
             let Backend.Instance(link) = mut self.backend else panic("section writes require a provider")
-            write_mutations(mut link, self.kind, true, records, id, mut lines, mut out)
+            write_mutations(mut link, self.kind, true, records, id, mut lines, mut out, times)
             link.tell_in(mut lines)
             return out
         }
@@ -2959,10 +2986,10 @@ impl RecordStore {
                 }
                 idx += 1
             }
-            self.write_checked_owned(kept, now, mut lines, mut out)
+            self.write_checked_owned(kept, now, mut lines, mut out, times)
             return out
         }
-        self.write_checked_owned(records, now, mut lines, mut out)
+        self.write_checked_owned(records, now, mut lines, mut out, times)
         return out
     }
 
@@ -3171,7 +3198,7 @@ impl RecordStore {
         return none
     }
 
-    fn write_checked(mut self, records: List<(ChunkPos, List<u8>?)>, now: i32, lines: mut List<Entry>, out: mut WriteFailures, ticks: List<(ChunkPos, u64)>) {
+    fn write_checked(mut self, records: List<(ChunkPos, List<u8>?)>, now: i32, lines: mut List<Entry>, out: mut WriteFailures, times: List<(ChunkPos, Instant)>) {
         if records.is_empty() {
             return
         }
@@ -3189,13 +3216,13 @@ impl RecordStore {
                 }
             },
             Backend.Instance(link) => {
-                write_instance(mut link, kind, records, id, mut lines, mut out, ticks)
+                write_instance(mut link, kind, records, id, mut lines, mut out, times)
                 link.tell_in(mut lines)
             },
         }
     }
 
-    fn write_checked_owned(mut self, records: own List<(ChunkPos, List<u8>?)>, now: i32, lines: mut List<Entry>, out: mut WriteFailures) {
+    fn write_checked_owned(mut self, records: own List<(ChunkPos, List<u8>?)>, now: i32, lines: mut List<Entry>, out: mut WriteFailures, times: List<(ChunkPos, Instant)>) {
         if records.is_empty() {
             return
         }
@@ -3214,7 +3241,7 @@ impl RecordStore {
                 }
             },
             Backend.Instance(link) => {
-                write_instance(mut link, kind, records, id, mut lines, mut out)
+                write_instance(mut link, kind, records, id, mut lines, mut out, times)
                 link.tell_in(mut lines)
             },
         }
@@ -3362,38 +3389,38 @@ impl SaveBatch {
 
 // Writes `records` to a recoverable instance in their order, as sections where `sections`, as many
 // in a call as `link` takes at once.
-fn write_mutations(link: mut InstanceLink, kind: RecordKind, sections: bool, records: List<(ChunkPos, List<u8>?)>, id: StoreId, lines: mut List<Entry>, out: mut WriteFailures, ticks: List<(ChunkPos, u64)> = []) {
-    var tick_of = Map<i64, u64>()
-    for (pos, tick) in ticks { tick_of.insert(pos.pack(), tick) }
+fn write_mutations(link: mut InstanceLink, kind: RecordKind, sections: bool, records: List<(ChunkPos, List<u8>?)>, id: StoreId, lines: mut List<Entry>, out: mut WriteFailures, times: List<(ChunkPos, Instant)>) {
+    var time_of = Map<i64, Instant>()
+    for (pos, at) in times { time_of.insert(pos.pack(), at) }
     var batch = SaveBatch {}
     for i in 0..records.len() {
         let (pos, bytes) = records[i]
         match contents_of(kind, sections, pos, bytes, id, mut lines) {
             ok((what, size)) => {
                 if not batch.takes(pos, size, link.batch) {
-                    send_batch(mut link, kind, sections, records, batch, id, mut out, tick_of)
+                    send_batch(mut link, kind, sections, records, batch, id, mut out, time_of)
                     batch = SaveBatch {}
                 }
                 batch.add(i, pos, what, size)
             },
             err(why) => {
                 // Those before it first, so the failures are in the order given.
-                send_batch(mut link, kind, sections, records, batch, id, mut out, tick_of)
+                send_batch(mut link, kind, sections, records, batch, id, mut out, time_of)
                 batch = SaveBatch {}
                 out.failed.push((pos, why))
             },
         }
     }
-    send_batch(mut link, kind, sections, records, batch, id, mut out, tick_of)
+    send_batch(mut link, kind, sections, records, batch, id, mut out, time_of)
 }
 
 // Sends `batch`, taken from `records`. An instance that faults meanwhile answers for none of it, so
 // its records are sent again one at a time, to the one that replaced it: only those that fault it
 // fail, as if they had never been sent together.
-fn send_batch(link: mut InstanceLink, kind: RecordKind, sections: bool, records: List<(ChunkPos, List<u8>?)>, batch: own SaveBatch, id: StoreId, out: mut WriteFailures, ticks: Map<i64, u64>) {
+fn send_batch(link: mut InstanceLink, kind: RecordKind, sections: bool, records: List<(ChunkPos, List<u8>?)>, batch: own SaveBatch, id: StoreId, out: mut WriteFailures, time_of: Map<i64, Instant>) {
     if batch.at.is_empty() { return }
     let at = batch.at
-    let times = if ticks.is_empty() { List<SaveTime>() } else { at.map(|i| SaveTime { tick: ticks.get(records[i].0.pack()) }) }
+    let times = at.map(|i| time_of.get(records[i].0.pack()))
     match link.ask(kind, Call.SaveAll(batch.items, times)) {
         some(Answer.Saved(each, took)) => {
             if let ns = took { link.batch = next_batch(ns, link.bound_ns) }
@@ -3416,7 +3443,7 @@ fn send_batch(link: mut InstanceLink, kind: RecordKind, sections: bool, records:
                 let (pos, bytes) = records[i]
                 match contents_of(kind, sections, pos, bytes, id, mut logged) {
                     ok((what, _)) => {
-                        if let e = saved_of(link.ask(kind, Call.SaveAll([(pos, what)], if ticks.is_empty() { [] } else { [SaveTime { tick: ticks.get(pos.pack()) }] }))) { out.failed.push((pos, e)) }
+                        if let e = saved_of(link.ask(kind, Call.SaveAll([(pos, what)], [time_of.get(pos.pack())]))) { out.failed.push((pos, e)) }
                     },
                     err(e) => out.failed.push((pos, e)),
                 }
@@ -3433,9 +3460,9 @@ fn send_batch(link: mut InstanceLink, kind: RecordKind, sections: bool, records:
 // Sends `records` to the instance in calls that hold no key twice, each delete a call of its own,
 // in their order; `id` is the store's, for a refusal's line. A recoverable instance's go through
 // `write_mutations`.
-fn write_instance(link: mut InstanceLink, kind: RecordKind, records: List<(ChunkPos, List<u8>?)>, id: StoreId, lines: mut List<Entry>, out: mut WriteFailures, ticks: List<(ChunkPos, u64)> = []) {
+fn write_instance(link: mut InstanceLink, kind: RecordKind, records: List<(ChunkPos, List<u8>?)>, id: StoreId, lines: mut List<Entry>, out: mut WriteFailures, times: List<(ChunkPos, Instant)>) {
     if link.health != none {
-        write_mutations(mut link, kind, false, records, id, mut lines, mut out, ticks)
+        write_mutations(mut link, kind, false, records, id, mut lines, mut out, times)
         return
     }
     var batch = List<(ChunkPos, List<u8>)>()
@@ -3682,11 +3709,9 @@ impl ProviderCheckpoint {
 
     /// Saves `items`, no position twice, through the store's own journal, which is synced once for
     /// each call: what each came to, in their order. A call holds as many as `next_batch` lets it.
-    /// `ticks` has the tick each was taken in, where that's known. Once the provider has ended, one goes
-    /// over no newer save.
-    pub fn write_batch(mut self, kind: RecordKind, items: List<(ChunkPos, Contents)>, lines: mut List<Entry>, ticks: List<u64?> = []) -> List<Checkpointed> {
-        var times = List<SaveTime>()
-        for i in 0..items.len() { times.push(SaveTime { tick: if ticks.is_empty() { none } else { ticks[i] }, by_saver: true }) }
+    /// `stamps` has when each was taken, where that's known: one goes over no newer save (CAL-3281).
+    pub fn write_batch(mut self, kind: RecordKind, items: List<(ChunkPos, Contents)>, lines: mut List<Entry>, stamps: List<Instant?> = []) -> List<Checkpointed> {
+        let times = if stamps.is_empty() { items.map(|_| no_time()) } else { stamps.copy() }
         var out = List<Checkpointed>()
         out.reserve(items.len())
         var batch = SaveBatch {}
@@ -3705,7 +3730,7 @@ impl ProviderCheckpoint {
 
     // Sends `batch`, taken from `items`. Where the instance faults meanwhile, its records are sent
     // again one at a time, to the one that replaced it, so only those that fault that too fail.
-    fn save_batch(mut self, kind: RecordKind, items: List<(ChunkPos, Contents)>, times: List<SaveTime>, batch: own SaveBatch, lines: mut List<Entry>, out: mut List<Checkpointed>) {
+    fn save_batch(mut self, kind: RecordKind, items: List<(ChunkPos, Contents)>, times: List<Instant?>, batch: own SaveBatch, lines: mut List<Entry>, out: mut List<Checkpointed>) {
         if batch.at.is_empty() { return }
         let at = batch.at
         match self.ask(kind, Call.SaveAll(batch.items, at.map(|i| times[i])), mut lines) {
@@ -3728,6 +3753,8 @@ impl ProviderCheckpoint {
         }
     }
 }
+
+fn no_time() -> Instant? { return none }
 
 // What a call that saved one record came to.
 fn one_came_to(answer: own Answer?) -> Checkpointed {

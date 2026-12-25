@@ -24,8 +24,8 @@ import registry.builtin.{builtin_entries, builtin_names}
 import registry.registries.{Registries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
-import server.chunk_jobs.{Ask, ChunkContext, ChunkGate, HandedChunk, Whole}
-import server.entity_io.{Ask as EntityAsk, EntityGate}
+import server.chunk_jobs.{Ask, ChunkContext, ChunkGate, ChunkJobs, HandedChunk, Whole}
+import server.entity_io.{Ask as EntityAsk, EntityGate, EntityJobs}
 import server.i18n.{Locale, StoreEvent}
 import server.log.{Entry, Look}
 import server.saving.{SAVER_FLUSH_TRIM_INTERVAL_NANOS, SAVER_IDLE_NANOS, SETTLE_NANOS, Save, Saving, StoreReaders}
@@ -1558,7 +1558,8 @@ fn slow_and_unread_after_the_end(dir: String, stops: bool) {
     var entities = stores.take(RecordKind.Entities)!
     for (x, name) in [(1i32, "one"), (2, "one")] { check(entities.write([(at(x), some(record(at(x), String(name))))], 1, mut lines).all_written(), "the save of {x} failed: {lines}") }
     var direct = stores.checkpoint()!
-    check(direct.write_batch(RecordKind.Chunk, [(at(3), chunk_of(20))], mut lines) == [Checkpointed.Saved], "a chunk's save failed: {lines}")
+    let times = moments(2)
+    check(direct.write_batch(RecordKind.Chunk, [(at(3), chunk_of(20))], mut lines, [some(times[1])]) == [Checkpointed.Saved], "a chunk's save failed: {lines}")
     provider.refuse(["unsynced"])
     provider.fault("read 50")
     _ = journal.next(some((0u64, u32.MAX)), false)
@@ -1571,8 +1572,8 @@ fn slow_and_unread_after_the_end(dir: String, stops: bool) {
     if not stops {
         // It's read once a second at most.
         unsafe { thread.sleep(1100000000) }
-        // The first save to have it read is of a chunk that waited, and older than the one it has.
-        check(direct.write_batch(RecordKind.Chunk, [(at(3), chunk_of(10))], mut lines) == [Checkpointed.Saved], "a chunk that waited failed: {lines}")
+        // The first save once it can be is of a chunk that waited, and older than the one it has.
+        check(direct.write_batch(RecordKind.Chunk, [(at(3), chunk_of(10))], mut lines, [some(times[0])]) == [Checkpointed.Saved], "a chunk that waited failed: {lines}")
         let chunks = journal.snapshot(id)!.filter(|given| given.kind == RecordKind.Chunk)
         check(chunks.len() == 1 and Contents.Nbt(chunks[0].nbt.copy()) == chunk_of(20), "an older chunk went over the newer one: {chunks.len()}")
         check(entities.write([(at(2), some(record(at(2), "later")))], 1, mut lines).all_written(), "a save once it can failed: {lines}")
@@ -3057,31 +3058,44 @@ fn saver_tells_what_had_no_room(dir: String) {
     }
 }
 
-// An IO thread's save of the entity chunk at `x`, taken in `tick`: whether it was saved.
-fn io_save(entities: mut RecordStore, x: i32, name: str, tick: u64) -> bool {
+// As many times as `count` says, each later than the one before.
+fn moments(count: usize) -> List<Instant> {
+    var out = [unsafe { Instant.now() }].to_list()
+    while out.len() < count {
+        let now = unsafe { Instant.now() }
+        if now.nanos_since(out[out.len() - 1]) > 0 { out.push(now) }
+    }
+    return out
+}
+
+// An IO thread's save of the entity chunk at `x`, taken at `time`: whether it was saved.
+fn io_save(entities: mut RecordStore, x: i32, name: String, time: Instant) -> bool {
     var lines = List<Entry>()
-    return entities.write([(at(x), some(record(at(x), String(name))))], 1, mut lines, [(at(x), tick)]).all_written()
+    return entities.write([(at(x), some(record(at(x), name)))], 1, mut lines, [(at(x), time)]).all_written()
 }
 
 // With a journal of the store's own, an IO thread saves the same records as the saver, which keeps its saves
 // while a call hangs. The one taken last stays, whichever comes last: an IO thread's after the call, an older
-// one it only gets to then, and one whose own call was the one that hung. With `by_saver` that call is the
-// saver's, and an IO thread's save came just before it.
+// one it only gets to then, and one whose own call was the one that hung, which an older one of the saver's
+// comes after. With `by_saver` that call is the saver's, and an IO thread's save came just before it.
 fn the_save_taken_last_stays(dir: String, by_saver: bool) {
     var s = open_server(dir, "saver-hang-order-{by_saver}", own_journal: true, bound: SHORT_BOUND)
+    var direct = s.stores.checkpoint()!
     for x in 1i32..6 { _ = s.batch(x, "one") }
     var entities = s.stores.take(RecordKind.Entities)!
-    if by_saver { check(io_save(mut entities, 4, "io last", 100), "a save before the call that hangs failed") }
+    let early = moments(2)[0]
+    if by_saver { check(io_save(mut entities, 4, "io last", unsafe { Instant.now() }), "a save before the call that hangs failed") }
     s.provider.hang("save 1")
-    if not by_saver { check(not io_save(mut entities, 1, "io last", 100), "a save whose call hangs counts as saved") }
-    for x in 1i32..5 { _ = s.batch(x, "saver") }
+    if not by_saver { check(not io_save(mut entities, 1, "io last", unsafe { Instant.now() }), "a save whose call hangs counts as saved") }
+    for x in (if by_saver { 1i32 } else { 2 })..4 { _ = s.batch(x, "saver") }
     s.provider.let_go()
     var lines = List<Entry>()
     told(mut entities, ["ended"], "a call that's back after all", mut lines)
-    check(io_save(mut entities, 2, "io last", 100) and io_save(mut entities, 3, "io first", 2), "a save of an IO thread failed")
+    check(io_save(mut entities, 2, "io last", unsafe { Instant.now() }) and io_save(mut entities, 3, "io first", early), "a save of an IO thread failed")
+    let late = if by_saver { 4i32 } else { 1 }
+    check(direct.write_batch(RecordKind.Entities, [(at(late), Contents.Nbt(some(nbt_of(at(late), "saver"))))], mut lines, [some(early)]) == [Checkpointed.Saved], "an older save of the saver's failed: {lines}")
     _ = s.batch(5, "beside")
-    for (x, name) in [(1i32, if by_saver { "saver" } else { "io last" }), (2, "io last"), (3, "saver"), (4, if by_saver { "io last" } else { "saver" })] { reads_in(mut entities, x, name, "after the saves that waited") }
-    s.tick = 200
+    for (x, name) in [(1i32, if by_saver { "saver" } else { "io last" }), (2, "io last"), (3, "saver"), (4, if by_saver { "io last" } else { "one" })] { reads_in(mut entities, x, name, "after the saves that waited") }
     check(s.batch(2, "last").is_empty(), "a save after it logs something")
     reads_in(mut entities, 2, "last", "after both")
     s.saving.clean()
@@ -3090,26 +3104,192 @@ fn the_save_taken_last_stays(dir: String, by_saver: bool) {
     _ = s.stores.drain_rest()
 }
 
-fn chunk_of(tick: i64) -> Contents {
+// A chunk that a player was in for `time` ticks. Each says the same tick, as all do while the game is frozen
+// (CAL-3282).
+fn chunk_of(time: i64) -> Contents {
     var nbt = List<u8>()
-    compound([("LastUpdate", Tag.Long(tick))]).write_unnamed(mut nbt)
+    compound([("LastUpdate", Tag.Long(5)), ("InhabitedTime", Tag.Long(time))]).write_unnamed(mut nbt)
     return Contents.Nbt(some(nbt))
 }
 
-// A chunk says itself which tick it was saved in.
-fn the_chunk_taken_last_stays(dir: String) {
-    var s = open_server(dir, "saver-chunk-order", own_journal: true)
+// Of two saves of a record the one taken last stays, whichever comes last. One taken at the same time as the
+// one it has, or at a time that isn't known, is saved, and any goes over one whose time isn't known. With `ended` it's the store's journal that has them.
+fn the_chunk_taken_last_stays(dir: String, ended: bool) {
+    var s = open_server(dir, "saver-chunk-order-{ended}", own_journal: true)
     var direct = s.stores.checkpoint()!
     var entities = s.stores.take(RecordKind.Entities)!
     var lines = List<Entry>()
-    check(direct.write_batch(RecordKind.Chunk, [(at(1), chunk_of(5))], mut lines) == [Checkpointed.Saved], "a chunk's first save failed: {lines}")
-    lines.extend(end_provider(s, mut entities))
-    for (tick, stays) in [(20i64, 20i64), (10, 20), (30, 30), (7, 30)] {
-        check(direct.write_batch(RecordKind.Chunk, [(at(1), chunk_of(tick))], mut lines) == [Checkpointed.Saved], "the chunk of tick {tick} failed: {lines}")
-        let kept = s.playback.snapshot(s.id)!.filter(|given| given.kind == RecordKind.Chunk)
-        check(Contents.Nbt(kept[kept.len() - 1].nbt.copy()) == chunk_of(stays), "after the chunk of tick {tick} the journal's last isn't that of {stays}")
+    let times = moments(8)
+    let kinds = [RecordKind.Chunk, RecordKind.Entities, RecordKind.Poi]
+    for kind in kinds { check(direct.write_batch(kind, [(at(1), chunk_of(5))], mut lines, [some(times[0])]) == [Checkpointed.Saved], "a first save failed: {lines}") }
+    if ended { lines.extend(end_provider(s, mut entities)) }
+    let steps: List<(i64, usize?, i64)> = [(20, some(3), 20), (10, some(2), 20), (21, some(3), 21), (30, some(5), 30), (7, some(1), 30), (40, none, 40), (8, some(4), 8), (6, some(1), 8), (50, some(7), 50)]
+    for kind in kinds {
+        for (name, when, stays) in steps {
+            let time: Instant? = if let i = when { some(times[i]) } else { none }
+            check(direct.write_batch(kind, [(at(1), chunk_of(name))], mut lines, [time]) == [Checkpointed.Saved], "the {kind.folder()} save {name} failed: {lines}")
+            var has = s.provider.has(kind, 1)
+            if ended {
+                let kept = s.playback.snapshot(s.id)!.filter(|given| given.kind == kind)
+                has = kept[kept.len() - 1].nbt.copy()
+            }
+            check(Contents.Nbt(has) == chunk_of(stays), "after the {kind.folder()} save {name} the last isn't {stays} (ended: {ended})")
+        }
     }
     _ = entities.close()
+    _ = s.stores.drain_rest()
+}
+
+// A newer save in memory alone, as the store's journal can't be written: an older one that comes then doesn't
+// take its place, and one that comes once it can goes in with the newer one's contents. A newer one that had
+// no room is in neither, so an older one is saved.
+fn an_older_save_beside_one_in_memory(dir: String) {
+    var w = open_world(dir, "older-beside-memory", whole: true)
+    let times = moments(3)
+    w.save(1, "first")
+    w.journal!.fail_syncs(ALWAYS)
+    check(io_save(mut w.entities, 1, "newer", times[1]) and io_save(mut w.entities, 1, "older", times[0]), "a save the journal can't have failed")
+    w.reads(1, "newer", "an older save after one in memory alone")
+    w.journal!.fail_syncs(0)
+    // In one call with others, which are saved as they are.
+    let both: List<(ChunkPos, List<u8>?)> = [(at(2), some(record(at(2), "before"))), (at(1), some(record(at(1), "older"))), (at(3), some(record(at(3), "after")))]
+    check(w.entities.write(both, 1, mut w.lines, [(at(1), times[0]), (at(3), times[0])]).all_written(), "an older save failed once the journal works")
+    for (x, name) in [(1i32, "newer"), (2, "before"), (3, "after")] {
+        w.reads(x, name, "an older save once the journal works")
+        let had = w.source.snapshot(w.id)!.filter(|given| given.pos == at(x))
+        check(had[had.len() - 1].nbt == some(nbt_of(at(x), name)), "the journal's last of {x} isn't {name}")
+    }
+    // A retry may have put it in the journal first, and the provider gets it from the next one.
+    let began = unsafe { Instant.now() }
+    while w.provider.has(RecordKind.Entities, 1) != some(nbt_of(at(1), "newer")) {
+        check(unsafe { Instant.now() }.nanos_since(began) < 20000000000, "the provider doesn't get the newer one")
+        unsafe { thread.sleep(500000) }
+    }
+    check(io_save(mut w.entities, 1, "newest", times[2]), "a newer save failed after it")
+    w.reads(1, "newest", "a newer save after it")
+    check(w.close() == none, "the store didn't close")
+
+    let size = u64(nbt_of(at(1), "older").len())
+    var full = open_world(dir, "older-after-no-room", limit: size * 2, packed: 0)
+    full.save(1, "first")
+    full.journal!.fail_syncs(ALWAYS)
+    check(not io_save(mut full.entities, 1, String("x").repeat(4000), times[1]), "a save there's no room for counts as saved")
+    full.journal!.fail_syncs(0)
+    check(io_save(mut full.entities, 1, "older", times[0]), "an older save failed after one that had no room")
+    full.reads(1, "older", "after one that had no room")
+    check(full.close() == none, "the store that had no room didn't close")
+}
+
+// A save the provider refuses is in the journal, so an older one doesn't go over it. Another instance of the
+// provider is given what the journal has, but what it has of the rest isn't known: the times go.
+fn an_older_save_after_a_refused_one(dir: String) {
+    var w = open_world(dir, "older-after-refused")
+    let times = moments(3)
+    w.save(1, "first")
+    w.provider.refuse(["save"])
+    check(io_save(mut w.entities, 1, "newer", times[1]) and io_save(mut w.entities, 1, "older", times[0]), "a save the provider refuses failed")
+    w.reads(1, "newer", "an older save after a refused one")
+    w.provider.refuse([])
+    // `io_save` has the line that says it was refused.
+    w.told(["taken"], "an older save after a refused one")
+    check(w.provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "newer")), "the provider's isn't the one that was refused")
+    w.provider.fault("read 50")
+    _ = w.entities.read_revision(at(50), mut w.lines)
+    w.reads(1, "newer", "another instance")
+    check(io_save(mut w.entities, 1, "older", times[0]), "a save to another instance failed")
+    w.reads(1, "older", "the first save after another instance")
+    check(w.close() == none, "the store didn't close")
+}
+
+// How many of `calls` save the record at `x`.
+fn saves_at(calls: List<String>, x: i32) -> usize { return calls.filter(|call| call == "save {x}").len() }
+
+// How long the IO threads are given to get a save past the gate that holds it, longer than any waits to be
+// written together with others.
+const PAST_THE_DELAY: u64 = 600000000
+
+// With a journal of the store's own, as the server's own world has, the saver's batches and the IO threads both
+// save a record. An IO thread's save waits for the next batch, which has a newer one where the record has
+// changed since, and is let go of once that's saved: it doesn't go over it (CAL-3281). With `flushes`, another
+// IO thread has the provider flush between the two.
+fn a_gated_save_goes_over_no_newer_one(dir: String, flushes: bool) {
+    var s = open_server(dir, "gated-order-{flushes}", own_journal: true)
+    var pois = s.stores.take(RecordKind.Poi)!
+    var entities = EntityJobs.entities_with_store(s.stores.take(RecordKind.Entities)!, Compression.Deflate, s.net.waker()!, false)
+    entities.close_permanently_on_stop()
+    s.saving.entity_gate(entities.gate())
+    _ = s.batch(9, "first")
+    var between = false
+    for x in 1i32..9 {
+        _ = s.batch(x, "one")
+        entities.write_gated(at(x), some(named(at(x), "older")), s.tick + 1, s.tick + 1)
+        if not flushes { unsafe { thread.sleep(PAST_THE_DELAY) } }
+        check(s.has(x, "one"), "an entity chunk's save didn't wait for the journal's batch")
+        _ = s.provider.calls()
+        check(s.batch(x, "newer").is_empty(), "the batch after it logs something")
+        if flushes {
+            // Where the thread was slow to get here, its save may have been first: then another is tried.
+            between = saves_at(s.provider.calls(), x) == 1
+            check(pois.sync() == none, "the provider didn't flush")
+        }
+        entities.flush()
+        check(s.has(x, "newer"), "an entity chunk's save that waited for the batch went over the batch's newer one (flushed between: {between})")
+        if between or not flushes { break }
+    }
+    check(between == flushes, "no flush came between two saves of an entity chunk")
+    entities.close()
+    while entities.closing() > 0 { _ = entities.take_done(); unsafe { thread.sleep(1000000) } }
+    _ = pois.close()
+    s.saving.clean()
+    _ = s.done()
+    _ = s.stores.drain_rest()
+}
+
+// The same of the chunks, which the chunk thread holds till the journal has a batch of a later tick.
+fn a_gated_chunk_goes_over_no_newer_one(dir: String, flushes: bool) {
+    var s = open_server(dir, "gated-chunk-{flushes}", own_journal: true)
+    var pois = s.stores.take(RecordKind.Poi)!
+    let context = chunk_context()
+    let folder = String("dimensions/minecraft/overworld/region")
+    s.saving.context(folder.copy(), context.copy())
+    var chunks = ChunkJobs.with_store(s.stores.take(RecordKind.Chunk)!, context.copy(), none, s.net.waker()!, 1)
+    chunks.close_permanently_on_stop()
+    s.saving.gate(chunks.gate())
+    var whole = Whole { chunk: Shared(Chunk.new(context.table, -64, 24, context.format.plains)), rest: PackedRest.of(ChunkRest.empty(24)), light_on: false }
+    var between = false
+    for x in 1i32..9 {
+        for (name, time) in [("one", 1i64), ("newer", 3)] {
+            if name == "newer" {
+                whole.last_update = i64.wrap(s.tick)
+                whole.inhabited = 2
+                whole.taken = some(unsafe { Instant.now() })
+                chunks.save_chunk(at(x), whole.copy(), none)
+                if not flushes { unsafe { thread.sleep(PAST_THE_DELAY) } }
+                check(inhabited(s.provider, x) == some(1i64), "a chunk's save didn't wait for the journal's batch")
+                _ = s.provider.calls()
+            }
+            s.tick += 1
+            whole.last_update = i64.wrap(s.tick)
+            whole.inhabited = time
+            whole.taken = some(unsafe { Instant.now() })
+            s.saving.tick = s.tick
+            s.saving.snapshot(s.tick, [Save.Chunk(folder.copy(), at(x), some(whole.copy()))], batch_seq: s.tick)
+            check(s.done().is_empty(), "the batch with the {name} chunk logs something")
+        }
+        if flushes {
+            between = saves_at(s.provider.calls(), x) == 1
+            check(pois.sync() == none, "the provider didn't flush")
+        }
+        chunks.flush()
+        check(inhabited(s.provider, x) == some(3i64), "a chunk's save that waited for the batch went over the batch's newer one (flushed between: {between})")
+        if between or not flushes { break }
+    }
+    check(between == flushes, "no flush came between two saves of a chunk")
+    chunks.close()
+    while chunks.closing() > 0 { _ = chunks.take_done(); unsafe { thread.sleep(1000000) } }
+    _ = pois.close()
+    s.saving.clean()
+    _ = s.done()
     _ = s.stores.drain_rest()
 }
 
@@ -3337,7 +3517,13 @@ pub fn main() {
     saver_goes_past_a_call_that_hangs(dir)
     saver_tells_what_had_no_room(dir)
     for by_saver in [false, true] { the_save_taken_last_stays(dir, by_saver) }
-    the_chunk_taken_last_stays(dir)
+    for ended in [false, true] { the_chunk_taken_last_stays(dir, ended) }
+    an_older_save_beside_one_in_memory(dir)
+    an_older_save_after_a_refused_one(dir)
+    for flushes in [false, true] {
+        a_gated_save_goes_over_no_newer_one(dir, flushes)
+        a_gated_chunk_goes_over_no_newer_one(dir, flushes)
+    }
     given_after_a_newer_one(dir)
     stops_while_a_call_hangs(dir)
     goes_on_after_a_failed_save(dir)
