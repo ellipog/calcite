@@ -10737,6 +10737,10 @@ pub struct Network {
     // level's name, as the lines that save it name it; the saver, which a replay hasn't; and the
     // ticks until the next autosave, as `ticksUntilAutosave`.
     level_data: LevelData? = none
+    // While the level has Paper's mark: when the saver's next asked about the settings that keep it there,
+    // and its answer to come (CAL-3309).
+    paper_next: u64 = 0
+    paper_asked: Receiver<bool>? = none
     world_gen: Tag? = none
     // Whether the world generates structures, its `generate_structures`, which a search for one
     // reads, as `findNearestMapStructure` does (D597).
@@ -17250,14 +17254,11 @@ impl Network {
 
     // Writes the `level.dat` of a world from Paper without Paper's mark, once the settings read from the
     // Overworld's folder are on the disk in the world's own: a start killed before that reads the
-    // Overworld's again (D2684). Where the disk refuses one of them, the mark stays till a save or a stop
-    // that it takes it at.
+    // Overworld's again (D2684). Where the disk refuses one of them, the mark stays till it takes it. It's
+    // written twice, so that `level.dat_old`, which a start reads where `level.dat` is damaged, has no mark
+    // either (CAL-3301).
     fn let_go_of_paper(mut self) {
-        if let data = self.level_data {
-            if data.paper == none { return }
-        } else {
-            return
-        }
+        if not (if let data = self.level_data { data.paper != none } else { false }) { return }
         self.waits_for_disk()
         let began = self.tick_waits.start()
         let wrote = if let s = mut self.saving { s.wrote(paper_ids()) } else { false }
@@ -17267,8 +17268,28 @@ impl Network {
             var data = kept
             data.paper = none
             data.time = self.world.game_time
-            if let s = mut self.saving { s.save(Save.Level(data.write(self.clock.unix_ms))) }
+            if let s = mut self.saving {
+                let level = data.write(self.clock.unix_ms)
+                s.save(Save.Level(level.copy()))
+                s.save(Save.Level(level))
+            }
             self.level_data = some(data)
+        }
+    }
+
+    // Lets go of Paper's mark as soon as the disk has taken the settings it refused: the saver, which tries
+    // them again by itself, is asked once a second whether any still waits (CAL-3309).
+    fn let_go_once_written(mut self) {
+        if not (if let data = self.level_data { data.paper != none } else { false }) { return }
+        if let asked = self.paper_asked.take() {
+            var reply = asked
+            match reply.next() {
+                some(waits) => if not waits { self.let_go_of_paper() },
+                none => self.paper_asked = some(reply),
+            }
+        } else if self.now >= self.paper_next {
+            self.paper_next = self.now + 1000000000
+            if let s = mut self.saving { self.paper_asked = some(s.any_waits(paper_ids())) }
         }
     }
 
@@ -20739,6 +20760,7 @@ impl Network {
             self.profiler.add_phase_since(PHASE_NETWORK, p_net_0)
             let trim_0 = self.profiler.clock_ns()
             self.profiler.parts()
+            self.let_go_once_written()
             self.maybe_trim_alloc()
             self.profiler.part(STEP_ALLOC_TRIM)
             self.profiler.add_phase_since(PHASE_PERSISTENCE, trim_0)
@@ -20823,6 +20845,7 @@ impl Network {
         // 1-2 s journal snapshot on an empty server does not keep `saves_away()` > 0 and starve
         // `ALLOC_IDLE_TICKS` (CLX-607, CAL-1508, CAL-1575).
         let trim_start = if self.weather_loan_audit { self.profiler.clock_ns() } else { 0 }
+        self.let_go_once_written()
         self.maybe_trim_alloc()
         if self.weather_loan_audit {
             println("audit-weather-allocator tick={self.ticks} trim={self.profiler.clock_ns() - trim_start}")
