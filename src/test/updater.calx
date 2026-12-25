@@ -29,6 +29,8 @@ import std.path
 import std.process.{Command, current_exe, exit}
 import std.tar.{Writer as TarWriter}
 import std.zip.{Writer as ZipWriter}
+import std.thread
+import std.time.{Instant}
 
 fn check(got: String, want: String) {
     if got != want {
@@ -356,28 +358,28 @@ fn way_name(w: RestartWay) -> String {
 }
 
 // How a ready update restarts, for every mix of what it hangs on (CAL-1732): Windows always
-// cold, a plugin rollback and a storage provider's own world (D2645) cold everywhere, players
-// waited for only where `empty` asks it, and a restart under way waited for before any restart
-// on Linux and macOS.
+// cold, a plugin rollback and a server that any restart stops first (D2645, D2655) cold everywhere,
+// players waited for only where `empty` asks it, and a restart under way waited for before any
+// restart on Linux and macOS.
 fn check_restart_ways() {
     for windows in [false, true] {
         for when_empty in [false, true] {
             for players in [false, true] {
                 for busy in [false, true] {
-                    for (plugins, provider) in [(false, false), (false, true), (true, false), (true, true)] {
+                    for (plugins, first) in [(false, false), (false, true), (true, false), (true, true)] {
                         let want = if when_empty and players {
                             "wait-empty"
                         } else if windows {
                             "cold"
                         } else if busy {
                             "wait-restart"
-                        } else if plugins or provider {
+                        } else if plugins or first {
                             "cold"
                         } else {
                             "hot"
                         }
-                        let label = "windows {windows} empty {when_empty} players {players} busy {busy} plugins {plugins} provider {provider}"
-                        let got = way_name(restart_way(windows, when_empty, players, busy, plugins, provider))
+                        let label = "windows {windows} empty {when_empty} players {players} busy {busy} plugins {plugins} stops first {first}"
+                        let got = way_name(restart_way(windows, when_empty, players, busy, plugins, first))
                         if got != want {
                             panic("{label}: got {got}, want {want}")
                         }
@@ -385,10 +387,10 @@ fn check_restart_ways() {
                 }
             }
         }
-        for (plugins, provider) in [(false, false), (false, true), (true, false), (true, true)] {
-            let after = restart_after_wait(windows, plugins, provider)
-            check_bool(is_hot(after), not windows and not plugins and not provider, "after a wait")
-            check(way_name(after), String(if windows or plugins or provider { "cold" } else { "hot" }))
+        for (plugins, first) in [(false, false), (false, true), (true, false), (true, true)] {
+            let after = restart_after_wait(windows, plugins, first)
+            check_bool(is_hot(after), not windows and not plugins and not first, "after a wait")
+            check(way_name(after), String(if windows or plugins or first { "cold" } else { "hot" }))
         }
     }
 }
@@ -418,6 +420,20 @@ fn check_windows_launcher() {
     check(text_of(lib), "OLD_LIB")
     check_bool(run.output()!.status.code == some(23), true, "normal launch preserves the exit code")
     remove_dir_all(root)!
+}
+
+// Waits till `u` isn't busy, which it is while an event of `what` hasn't been taken.
+fn quiet(u: mut Updater, what: str) {
+    let began = unsafe { Instant.now() }
+    var got = 0
+    while u.busy() {
+        assert(unsafe { Instant.now() }.secs_since(began) < 20.0, "{what}: the updater is busy for good")
+        while let _ = u.next_event() {
+            got += 1
+        }
+        unsafe { thread.sleep(1000000) }
+    }
+    check_bool(got > 0, true, what)
 }
 
 pub fn main() {
@@ -890,6 +906,35 @@ pub fn main() {
     check_bool(restarted_after_undone, false, "a rollback after an undone update restarts")
     check(text_of(fake_exe.copy()), "OLD_V1")
     check(text_of(lib.copy()), "LIB_V1")
+
+    // It's busy from when it's asked till what came of that was taken, so a server doesn't stop to
+    // sleep in between, and as it checks by itself (D2663).
+    var alone = Updater.start_with(UpdaterSetup {
+        manifest_url: "{base_url}api/releases.json",
+        release_base: "{base_url}releases/download",
+        exe_path: fake_exe.copy(),
+        world_dir: world_dir.copy(),
+        backups_dir: path.join(root.copy(), "upgrade-backups"),
+        auto_update: String("check"),
+        initial_delay_ms: 0,
+        check_interval_ms: 600000,
+        current_version: String("26.4"),
+        current_commit: String("0000000old"),
+        current_tag: String("nightly-2026-12-10"),
+        target: target.copy(),
+    })
+    let checked = srv.next(20000) ?? panic("the updater never checked by itself")
+    check_bool(alone.busy(), true, "it's busy checking by itself")
+    srv.respond(checked, Response.json(String(manifest_json)))
+    quiet(mut alone, "its own check")
+    alone.send(UpdateMsg.ReplyTo(42))
+    alone.send(UpdateMsg.CheckUpdate)
+    check_bool(alone.busy(), true, "it's busy as soon as it's asked")
+    let asked_for = srv.next(20000) ?? panic("the updater never checked as it was asked to")
+    check_bool(alone.busy(), true, "it's busy till it's answered")
+    srv.respond(asked_for, Response.json(String(manifest_json)))
+    quiet(mut alone, "a check it was asked for")
+    alone.stop()
 
     // A check a player asked for from chat comes back as theirs, each line of it, and the check
     // the console asks for after it comes back as the log's alone. Lines left of the checks before

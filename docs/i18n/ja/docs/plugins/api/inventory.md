@@ -15,7 +15,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 68 | 1.0 | region, server | なし | `core` | プロトコルバージョンに非依存 |
+| 68 | 1.0 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_inventory_size(uint64_t ctx, uint64_t inventory);
@@ -33,7 +33,7 @@ int32_t calcite_v1_inventory_size(uint64_t ctx, uint64_t inventory);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 69 | 1.0 | region, server | なし | `core` | プロトコルバージョンに非依存 |
+| 69 | 1.0 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
@@ -52,7 +52,7 @@ int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 70 | 1.0 | region, server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 70 | 1.0 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot, const uint8_t* item_ptr, size_t item_len);
@@ -72,7 +72,7 @@ int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 71 | 1.0 | region, server | `virtual` | `virtual` | プロトコルバージョンに非依存 |
+| 71 | 1.0 | region, server, live | `virtual` | `virtual` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_t menu, const uint8_t* title_ptr, size_t title_len, uint64_t* out);
@@ -92,7 +92,7 @@ int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 72 | 1.0 | region, global, worldgen, net, storage, server | なし | `core` | プロトコルバージョンに非依存 |
+| 72 | 1.0 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_item_make(uint64_t ctx, uint64_t item, int32_t count, const uint8_t* components_ptr, size_t components_len, uint8_t* out_ptr, size_t out_cap);
@@ -112,7 +112,7 @@ int32_t calcite_v1_item_make(uint64_t ctx, uint64_t item, int32_t count, const u
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 73 | 1.0 | region, global, worldgen, net, storage, server | なし | `core` | プロトコルバージョンに非依存 |
+| 73 | 1.0 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint64_t component, uint8_t* out_ptr, size_t out_cap);
@@ -131,7 +131,7 @@ int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 221 | 1.4 | region, server | `virtual` | `virtual` | プロトコルバージョンに非依存 |
+| 221 | 1.4 | region, server, live | `virtual` | `virtual` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_inventory_track_virtual(uint64_t ctx, uint64_t inventory, int64_t key, int64_t* out);
@@ -150,7 +150,7 @@ int32_t calcite_v1_inventory_track_virtual(uint64_t ctx, uint64_t inventory, int
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 222 | 1.4 | region, server | `virtual` | `virtual` | プロトコルバージョンに非依存 |
+| 222 | 1.4 | region, server, live | `virtual` | `virtual` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_inventory_edit_virtual(uint64_t ctx, uint64_t player, int64_t view, uint64_t* out);
@@ -169,7 +169,7 @@ int32_t calcite_v1_inventory_edit_virtual(uint64_t ctx, uint64_t player, int64_t
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 223 | 1.4 | region, server | `virtual` | `virtual` | プロトコルバージョンに非依存 |
+| 223 | 1.4 | region, server, live | `virtual` | `virtual` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_t view);
@@ -188,7 +188,7 @@ int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 231 | 1.6 | region, server | `virtual` | `virtual` | プロトコルバージョンに非依存 |
+| 231 | 1.6 | region, server, live | `virtual` | `virtual` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_inventory_set_virtual_title(uint64_t ctx, uint64_t inventory, const uint8_t* title_ptr, size_t title_len);
@@ -207,7 +207,7 @@ int32_t calcite_v1_inventory_set_virtual_title(uint64_t ctx, uint64_t inventory,
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 237 | 1.6 | region, server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 237 | 1.6 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_grant_sequence(uint64_t ctx, uint64_t player, int64_t* out);
@@ -225,7 +225,7 @@ int32_t calcite_v1_player_grant_sequence(uint64_t ctx, uint64_t player, int64_t*
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 238 | 1.6 | region, server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 238 | 1.6 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* items_ptr, size_t items_len);
@@ -245,7 +245,7 @@ int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t seq
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 246 | 1.7 | region, server | なし | `core` | プロトコルバージョンに非依存 |
+| 246 | 1.7 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);
@@ -255,5 +255,25 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
 | `rows` | `bytes` | NBT 複合タグ。最大 32 ID、各 16 行、1 行は UTF-8 で 256 バイト、全体は 8192 バイトまで。空のリストで非表示、ゼロバイトで全解除。 |
+
+成功時は 0 を返します。
+
+## inventory_set_virtual_interactive
+
+メニューを開く呼び出しの中で、追跡中の仮想メニューのアイテムをプレイヤーが動かせるようにします。`put` と `take` にはスロットごとに 1 ビットがあり、最下位がスロット 0 です。スロットごとに、入れられる、取り出せる、その両方、またはボタンとしてロックされたままのいずれかになり、チェストが受け付けるどのクリックにも当てはまります。ビットが 1 つもなければ、この呼び出しをしないときと同じボタンのメニューです。クリックの前には引き続き `inventory_click` が届き、キャンセルできます。アイテムが動いた後、`virtual_menu` が `click` を送り、何も動かさなかったクリックでも送ります。閉じたときは、スロットにあったものとともに `closed` を送ります。それらのアイテムはプラグインのものなので、クリックのたびに保存してください。メニューを閉じて戻るのはカーソルが持っているものだけです。追跡していないメニューは `conflict`、金床は `unsupported`、最後のスロットより先のビットは `bad_argument`、ほかのプラグインのメニューやすでに開いているメニューは `denied` になります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 425 | 1.25 | region, server, live | `virtual` | `virtual` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | `inventory_open_virtual` が返したインベントリ。 |
+| `put` | `u64` | プレイヤーがアイテムを入れられるスロット。 |
+| `take` | `u64` | プレイヤーがアイテムを取り出せるスロット。 |
 
 成功時は 0 を返します。

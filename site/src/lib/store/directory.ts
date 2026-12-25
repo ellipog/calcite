@@ -44,6 +44,7 @@ export const CAPABILITIES = {
 	data_folder: 'trusted',
 	hold_tick: 'trusted',
 	web: 'trusted',
+	live: 'trusted',
 } as const;
 export type Capability = keyof typeof CAPABILITIES;
 

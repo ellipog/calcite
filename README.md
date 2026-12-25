@@ -25,7 +25,7 @@ English · [简体中文](docs/i18n/README.zh-CN.md) · [日本語](docs/i18n/RE
 ## Limits
 
 - **There's no stable release yet**, only nightly builds. Back up a world before you open it with one.
-- **One thread ticks the whole world**, as in vanilla. Generating, lighting, loading and saving chunks, and encoding and compressing packets, happen on other threads. Ticking regions of the world in parallel is being built, and is off by default.
+- **One thread ticks every entity**, as in vanilla. Generating, lighting, loading and saving chunks, and encoding and compressing packets, happen on other threads. With three processors or more, so do natural spawning, random ticks, rain and snow where players are far apart.
 - **Plugins and mods for other servers don't run on Calcite.** That includes Bukkit, Spigot and Paper plugins, and Fabric, Forge and NeoForge mods.
 - **The plugin API isn't finished.** A few of its events and functions [don't work yet](plugins/api/HOST_API.md#status), and more can be added before the first release.
 - **On Windows** a restart makes every player reconnect, and a server that crashes stays down until you start it again.
@@ -165,7 +165,7 @@ Calcite is meant to do what vanilla does wherever a player, a farm or a data pac
 
 ## Documentation
 
-**Run a server:** [Getting started](docs/guide/start.md) · [Playing with friends](docs/guide/friends.md) · [Configuration](docs/guide/configuration.md) · [Docker and hosting panels](docs/guide/docker.md) · [Restarts, crashes and hosting](docs/hosting.md) · [Pregenerating chunks](docs/pregen.md) · [Behind a proxy](docs/guide/proxies.md) · [The console](docs/guide/console.md) · [Profiling](docs/guide/profiling.md) · [Recording and replay](docs/guide/recording.md) · [Worlds and vanilla](docs/guide/vanilla.md)
+**Run a server:** [Getting started](docs/guide/start.md) · [Playing with friends](docs/guide/friends.md) · [Configuration](docs/guide/configuration.md) · [Docker and hosting panels](docs/guide/docker.md) · [Restarts, crashes and hosting](docs/hosting.md) · [Pregenerating chunks](docs/pregen.md) · [Behind a proxy](docs/guide/proxies.md) · [The console](docs/guide/console.md) · [Profiling](docs/guide/profiling.md) · [Recording and replay](docs/guide/recording.md) · [Worlds and vanilla](docs/guide/vanilla.md) · [Maps of worlds and generators](docs/guide/maps.md)
 
 **Write plugins:** [Your first plugin](docs/plugins/first-plugin.md) · [Plugin API, with every guide](plugins/api/HOST_API.md) · [API reference](docs/plugins/api/README.md) · [Packaging](docs/plugins/packaging.md) · [WebAssembly](docs/plugins/wasm.md) · [Testing](docs/plugins/testing.md) · [Samples](plugins/samples/README.md)
 

@@ -1,0 +1,109 @@
+/// `deep-sleep` with a real server (D2663). Under a supervisor its process ends once nobody's been on,
+/// what's typed then starts it again with its world, and a `stop` typed ends it all. Without one, as on
+/// Windows and with `crash-guard=false`, it says that it can't and stays up, and `restart` leaves one
+/// server. What a player and a plugin meet is the hot restart rig's `sleep` phase to check.
+module test.deep_sleep
+
+import calcite.{main as server_main}
+import std.env.{os, variable}
+import std.fs.{temp_dir}
+import std.process.{Command, Stdio, current_exe, exit}
+import test.support.server_console.{Console, clear_folder, give_program, give_settings, give_vanilla}
+
+const GOING: str = "so the server is going to sleep"
+const ASLEEP: str = "The server is asleep"
+const CANT: str = "but this server can't sleep"
+
+// How long nobody's on before it sleeps: long enough for a slow debug build to answer what's typed
+// first. One that can't sleep is watched for longer than its own time, in ms.
+const SLEEPS_AFTER_S: i32 = 10
+const AWAKE_AFTER_S: i32 = 2
+const WATCH_MS: u64 = 5000
+
+fn start(startup: String, guarded: bool, after_s: i32) -> Console {
+    give_vanilla(startup)
+    give_settings(startup, "crash-guard={guarded}\ndeep-sleep=true\ndeep-sleep-after-seconds={after_s}\n")
+    let exe = give_program(startup, variable("CALCITE_TEST_SERVER") ?? current_exe())
+    let command = Command.new(exe).dir(startup.copy()).env("CALCITE_CI_ROLE", "server")
+    var console = Console { server: command.stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn()! }
+    console.hear(0, "Done (")
+    return console
+}
+
+fn times(console: Console, text: str) -> usize {
+    var n: usize = 0
+    for line in console.lines {
+        if line.contains(text) {
+            n += 1
+        }
+    }
+    return n
+}
+
+fn sleeps() {
+    let startup = temp_dir()!
+    var console = start(startup, true, SLEEPS_AFTER_S)
+    console.enter(String("forceload add 0 0"))
+    console.place("0 100 0")
+    for at in ["1 100 0", "2 100 0"] {
+        let from = console.lines.len()
+        console.hear(from, GOING)
+        console.hear(from, ASLEEP)
+        // It starts to answer this, which is still there for it to read.
+        console.enter(String("list"))
+        console.hear(from, "Done (")
+        console.hear(from, "There are 0 of a max of")
+        console.holds("0 100 0")
+        console.place(at)
+    }
+    let from = console.lines.len()
+    console.hear(from, ASLEEP)
+    if times(console, "Done (") != 3 or times(console, ASLEEP) != 3 or console.heard(0, "crashed") {
+        console.give_up(String("it isn't three servers that each went to sleep"))
+    }
+    console.stop()
+    clear_folder(startup)
+}
+
+fn stays_awake(guarded: bool) {
+    let startup = temp_dir()!
+    var console = start(startup, guarded, AWAKE_AFTER_S)
+    console.hear(0, CANT)
+    console.enter(String("forceload add 0 0"))
+    console.place("0 100 0")
+    // On Windows what was started runs the server, and starts it again.
+    let servers: usize = if guarded { 2 } else { 1 }
+    for n in 1..servers + 1 {
+        while let line = console.server.read_line(WATCH_MS) {
+            console.lines.push(line)
+        }
+        if times(console, "Done (") != n or times(console, CANT) != n or console.heard(0, GOING) or console.heard(0, ASLEEP) {
+            console.give_up("it isn't {n} servers that each stayed awake")
+        }
+        console.holds("0 100 0")
+        if n < servers {
+            let from = console.lines.len()
+            console.enter(String("restart"))
+            console.hear(from, "Done (")
+        }
+    }
+    console.stop()
+    clear_folder(startup)
+}
+
+pub fn main() {
+    if variable("CALCITE_CI_ROLE") == some(String("server")) {
+        if let err(e) = server_main() {
+            eprintln(e)
+            exit(1)
+        }
+        return
+    }
+    if os() == "windows" {
+        stays_awake(true)
+    } else {
+        sleeps()
+    }
+    stays_awake(false)
+    println("ok")
+}

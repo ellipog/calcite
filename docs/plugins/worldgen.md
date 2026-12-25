@@ -52,11 +52,43 @@ For `structure_starts`, a replacement returns an NBT list of saved-format struct
 
 Calls run on several worker threads at once, so the provider must not keep state between them. Everything a chunk needs comes from the stage, the seed and the chunk's own sections. A call that fails or faults counts against the plugin's fault limit, and once it's disabled the next claim or vanilla generates later chunks.
 
+[Maps of worlds and generators](../guide/maps.md) shows how to draw what a generator makes without a server, and how to check that it makes the same chunks every time.
+
 ## Worker cache
 
 Opt into `init` (3) with `provider_claim_ops(claim, 9)` at load, or `init` and `shutdown` (4) with mask `25`. Only chunk claims support this; spawn and locate are unchanged. `init` receives the raw seed, minimum Y, height and world ID. Return up to 64 KiB with `invocation_output`. Chunk stages read those bytes after the op ID in `invocation_input`. The host keeps the bytes immutable for that claim in each worker copy.
 
 Build the same bytes from the same inputs. Don't keep state in native globals or WASM memory. The hooks have no chunk, stage RNG or server clock. A worker can rebuild its cache after going idle, and `shutdown` receives the bytes when the copy retires normally. Replay reads recorded terrain and runs neither hook.
+
+## Feature types
+
+A `"feature"` provider is a feature type of the plugin's, `Feature` in vanilla. The claim's target is the type's ID. A `worldgen/feature` file in the plugin's data pack, or in a world's, can then have that `type`, with whatever else the plugin wants in it, and placed features, biomes and `/place feature` use it as any other.
+
+```calx
+@override("feature", target: "slab:pillar", replace: true)
+pub fn pillar(ctx: WorldgenCtx, _op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    let (x, y, z) = (i32_le(input, 4), i32_le(input, 8), i32_le(input, 12))
+    var rows = List<u8>()
+    for up in 0..1 + try ctx.worldgen_random_next(2) {
+        put_i32_le(mut rows, x)
+        put_i32_le(mut rows, y + up)
+        put_i32_le(mut rows, z)
+        put_u32_le(mut rows, STONE)
+    }
+    try ctx.worldgen_blocks_write(rows)
+    return [1]
+}
+```
+
+It needs the `providers` capability and `replace: true`. `provider_claim` fails with `bad_argument` for `*` or a wrap, `unsupported` for one of vanilla's types, and `conflict` for a second claim on the same type. A type that two plugins claim goes to the one with the highest priority.
+
+The input is the op ID, the origin's X, Y and Z, the world's lowest Y and its height, all little-endian 4-byte numbers, then the feature's file as JSON. Answer one byte, 1 where the feature placed anything. `/place feature` says it failed where it didn't.
+
+The calls are `worldgen_random_next`, `worldgen_height`, `worldgen_blocks_read` and `worldgen_blocks_write`. They only work in these calls: in a chunk stage they fail with `wrong_phase`, and so do the chunk stage's calls here. The random is the one vanilla would give the feature, so what's placed after it depends on how much it draws. Draw the same for the same input. Several chunks place features at once, each on its own thread, so keep no state between calls.
+
+A prebuilt native library in `trusted-plugins` can add feature types, though it can't generate terrain: it has the feature `feature_types` but not `worldgen`. The server calls it from several threads at once, so its code has to be ready for that. If the plugin is disabled, the next plugin with the type places its features, and without one they place nothing.
+
+A replay of a recording calls the plugin again.
 
 ## Calls
 
@@ -78,6 +110,15 @@ Read or write the whole stage with `worldgen_sections_read()` and `worldgen_sect
 
 Section, heightmap and entity effects are published only on success.
 
+Where a feature type places a feature:
+
+| Call | Returns | Rules and errors |
+| --- | --- | --- |
+| `worldgen_random_next(bits)` | The next `bits` bits of the feature's random, `BitRandomSource.next`. | `bad_argument` for a number of bits other than 1 to 32. |
+| `worldgen_height(heightmap, x, z)` | One above the highest block the heightmap counts in the column, `getHeight`. | `bad_argument` for a heightmap there isn't. `out_of_region` past the 3 by 3 chunks around the one being decorated. |
+| `worldgen_blocks_read(x0, y0, z0, x1, y1, z1)` | The states of a box, a little-endian `u32` each, by Y, then Z, then X. The largest `u32` where the feature may not write. | `bad_argument` for more than 33 blocks a side. |
+| `worldgen_blocks_write(blocks)` | Nothing. Puts states down as ores are: no heightmap or neighbour changes, and no block entity is made. | A row a block: X, Y, Z and the state. `out_of_region` where the feature may not write. |
+
 `world_name` also works in a worldgen call, for the world in `StageInfo`.
 
-Reference: [worldgen](api/worldgen.md), [the `"worldgen"` provider](api/providers.md).
+Reference: [worldgen](api/worldgen.md), [the `"worldgen"` and `"feature"` providers](api/providers.md).

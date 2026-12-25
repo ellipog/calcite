@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 Som standard (`require-trusted-plugins=false`) beviljas varje känd behörighet som listas i `plugin.toml` om den inte står under `deny` i `plugins/capabilities.toml`. När en plugin automatiskt får utökade behörigheter (utöver de 9 grundläggande och inte redan beviljade av operatören) loggar Calcite dem vid start.
 
-Sätt `require-trusted-plugins=true` i `calcite.properties` för strikt läge. I strikt läge beviljas 9 av de 32 behörigheterna på begäran, och de övriga 23 kräver att operatören beviljar dem i `plugins/capabilities.toml`, där `deny` återkallar en behörighet:
+Sätt `require-trusted-plugins=true` i `calcite.properties` för strikt läge. I strikt läge beviljas 9 av de 33 behörigheterna på begäran, och de övriga 24 kräver att operatören beviljar dem i `plugins/capabilities.toml`, där `deny` återkallar en behörighet:
 
 ```toml
 [plugins.notes]
@@ -28,7 +28,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-I strikt läge får en plugin vars id står i `trusted-plugins` varje behörighet den ber om utom `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` och `protect_mining`, som fortfarande kräver uttryckliga tilldelningar. Behörighetstilldelningar är ingen sandlåda för native kod. [Referensen](api/README.md#capabilities) listar vilka behörigheter som beviljas på begäran.
+I strikt läge får en plugin vars id står i `trusted-plugins` varje behörighet den ber om utom `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` och `protect_mining`, som fortfarande kräver uttryckliga tilldelningar. Behörighetstilldelningar är ingen sandlåda för native kod. [Referensen](api/README.md#capabilities) listar vilka behörigheter som beviljas på begäran. Med `require-trusted-plugins=true` räknas en behörighetsleverantörs ja till ett av Minecrafts kommandon bara om pluginen också har `session_op`, medan ett nej alltid räknas.
 
 En plugin som ber om en behörighet den inte får laddas ändå. Konsolen namnger vad den inte fick, `has_capability` returnerar false för den, och varje funktion som behöver den returnerar `missing_capability`. En [omladdning](reloading.md) vars nya version skulle få andra behörigheter nekas, så ändringen kräver en omstart.
 
@@ -40,9 +40,11 @@ En plugin som ber om en behörighet den inte får laddas ändå. Konsolen namnge
 | Samma anrop för ett plugin med [`hold_tick`](#plugins-that-may-be-slow), och anrop för det en klient har skickat | 5 s, eller en femtedel av `crash-hang-seconds` eller `max-tick-time` om det är mindre |
 | Ett anrop för något som en klient skickade, som en `"player_move"`-hanterare, eller en hanteringsklients anrop av en plugins [RPC-metod](services.md#management-rpc-methods) | Tickbudgeten för varje anrop, där varje klients anrop hålls till en andel av ytterligare en tickbudget ([flöden](events.md#floods)) |
 | Ett steg i världsgenereringen | Världsgenereringsbudgeten, 500 ms som standard, för varje chunksteg |
+| Ett anrop till en lagringsplugin om världen den har | Världsgenereringsbudgeten för varje anrop, och minst 10 s i verklig tid ([vad en budget mäter](#what-a-budget-measures)) |
 | En rå nätverkskroks anrop för ett paket som servern skickar | Tickbudgeten, delad av pluginens anrop för paket som servern skickar i ticken, skild från dess andra anrop ([råa paket](raw-packets.md#budget)) |
-| En annan plugins anrop av en av dess [tjänster](services.md#time) | Tickbudgeten för varje anrop, skild från dess egna anrop i ticken, och inte mer än vad dess anropare har kvar minus 1 ms |
+| En annan plugins anrop av en av dess [tjänster](services.md#time), eller dess hanterare av en [annan plugins händelse](events.md#a-plugins-own-events) | Tickbudgeten för varje anrop, skild från dess egna anrop i ticken, och inte mer än vad dess anropare har kvar minus 1 ms |
 | Ett `"mob_ai"`-[lager](providers.md#wraps) som lagret före det skickar ett anrop vidare till | Det som återstår av pluginens tickbudget, som för dess andra anrop i ticken, och inte mer än vad dess anropare har kvar minus 1 ms. Dess tid debiteras inte anroparen. |
+| Varje anrop av en plugin med en [liveinstans](live-instance.md#limits), utom för anropen i de två raderna ovan, världsgenerering, råa paketramar, `on_load` och `on_unload` | 60 s för varje anrop, vid sidan av tickbudgeten |
 | `on_load`, `on_unload`, `on_reload` och hanterarna för `"server_started"` och `"server_stopping"` | 5 s |
 
 När en plugins anrop i en tick har förbrukat dess tickbudget hoppas dess senare anrop i den ticken över, utan krasch. Meddelanden och uppgifter som körs en gång går inte förlorade: de [väntar till nästa tick](tasks-and-messages.md#messages).
@@ -70,18 +72,20 @@ Med `require-trusted-plugins=true` krävs att du beviljar `hold_tick`, eller att
 
 ### Vad en budget mäter {#what-a-budget-measures}
 
-En budget räknar processortiden som pluginens tråd lägger på anropet, värdfunktionerna den anropar inräknade. Tid som tråden väntar på att få köra, som när maskinen är överbelastad eller swappar, räknas inte. Ett anrop som tar mer än fyra gånger sin budget i verklig tid, och minst 50 ms, är över budget oavsett processortid, så ett anrop som sover eller väntar på ett lås eller I/O kan ändå inte hålla upp ticken. På Linux räknas inte den tid som maskinen höll tillbaka tråden in i den verkliga tiden, som när alla processorer är upptagna eller en containers CPU-gräns är förbrukad. Windows och macOS säger inte hur länge det var, så där räknas den in. En översättarram har minst 1 sekund i verklig tid, eftersom varje ram över budget kopplar från en spelare. Tid i [datamappens](data-and-config.md#the-data-folder) anrop räknas inte mot någon av gränserna.
+En budget räknar processortiden som pluginens tråd lägger på anropet, värdfunktionerna den anropar inräknade. Tid som tråden väntar på att få köra, som när maskinen är överbelastad eller swappar, räknas inte. Ett anrop som tar mer än fyra gånger sin budget i verklig tid, och minst 50 ms, är över budget oavsett processortid, så ett anrop som sover eller väntar på ett lås eller I/O kan ändå inte hålla upp ticken. På Linux och Windows räknas inte den tid som maskinen höll tillbaka tråden in i den verkliga tiden, som när alla processorer är upptagna eller en containers CPU-gräns är förbrukad. På Windows räknas den in om tråden också sov eller väntade på något ungefär samtidigt, och på macOS räknas den alltid in, eftersom de inte säger hur länge det var. En översättarram har minst 1 sekund i verklig tid, eftersom varje ram över budget kopplar från en spelare. Tid i [datamappens](data-and-config.md#the-data-folder) anrop räknas inte mot någon av gränserna.
+
+Ett anrop till en lagringsplugin om världen den har får minst 10 sekunder i verklig tid, eftersom det väntar på disken. De första `plugin-fault-window-seconds` sekunderna efter en krasch i pluginen är gränsen fyra gånger budgeten igen, så en plugin som hänger varje gång håller inte upp `save-all flush` länge.
 
 ### Hur ett anrop stoppas {#how-a-call-is-stopped}
 
-- **Native.** Kod som byggts med `--plugin` räknar bränsle vid loopars bakåthopp och funktioners ingångar, 1 000 000 för varje millisekund budget, och ett anrop som får slut stoppas där det är. Ett anrop som överskrider sin budget utan att få slut, som ett som lägger sin tid i värden eller sover, körs till sitt slut och kraschar när det returnerar.
+- **Native.** Kod som byggts med `--plugin` räknar bränsle vid loopars bakåthopp och funktioners ingångar, 1 000 000 för varje millisekund budget, och ett anrop som får slut stoppas där det är. Ett anrop som överskrider sin budget utan att få slut, som ett som lägger sin tid i värden eller sover, stoppas vid nästa värdfunktion det anropar, eller körs till sitt slut om det inte anropar någon, och räknas som ett fel i båda fallen.
 - **WebAssembly.** Bränslet räknar instruktioner, 2 000 000 för varje millisekund budget, så en skenande loop stoppas vid samma instruktion på varje maskin. Motorn kontrollerar också tiden varje millisekund och stoppar ett anrop ungefär 1 ms efter att det passerat hela sin budget eller sin gräns i verklig tid (16 ms på Windows). Ett anrop som slutar över det som dess tick hade kvar kraschar när det returnerar.
 
 ## Minne {#memory}
 
 `plugin-heap-mb` i `calcite.properties` (256 MiB som standard, 1 till 1024) eller en plugins egen `heap-mb` begränsar dess minne. Så länge `plugin-heap-mb` är 256 har en plugin med `hold_tick` och utan egen `heap-mb` 512.
 
-- **Native.** Varje anrop körs i en egen heap för pluginen som rymmer upp till taket och nollställs när anropet returnerar. Ett anrop som fyller den får panik, vilket är en krasch. Det som en plugin behåller mellan anrop finns i värden, som dess [data och konfiguration](data-and-config.md), och i registreringshandtagen som den sätter i `on_load`.
+- **Native.** Varje anrop körs i en egen heap för pluginen som rymmer upp till taket och nollställs när anropet returnerar. Ett anrop som fyller den får panik, vilket är en krasch. Det som en plugin behåller mellan anrop finns i värden, som dess [data och konfiguration](data-and-config.md), och i registreringshandtagen som den sätter i `on_load`. En plugin med behörigheten `live` har också en [liveinstans](live-instance.md), vars minne inte nollställs.
 - **WebAssembly.** Taket gäller varje instans linjära minne, som finns kvar mellan anrop och aldrig krymper. Pluginens anrop delar en instans, och en terrängplugin har upp till 16 till för sina världsgenereringssteg. Modulen kan inte växa sitt minne förbi taket: en Calx-plugin får panik, vilket är en krasch.
 
 ## Krascher {#faults}
@@ -102,6 +106,8 @@ En krasch kostar pluginen bara det anropet, och nästa anrop körs som vanligt. 
 En plugin som begär [`hold_tick`](#plugins-that-may-be-slow) får ingen ny instans efter en krasch. En som är konverterad från Java har allt den vet i det minnet, så i en ny instans skulle den inte göra något och inte heller rapportera någon krasch. I stället kraschar dess följande anrop tills du laddar om den eller kraschgränsen stänger av den.
 
 En plugin som [lagrar världar](../../../../../docs/plugins/STORAGE.md) (på engelska) gör det i en egen instans, skild från pluginens andra anrop. En krasch i ett lagringsanrop stänger den instansen, vare sig den är native eller WebAssembly, och servern öppnar en ny.
+
+En [liveinstans](live-instance.md#faults) som stoppas förlorar sitt minne och börjar om.
 
 När en protokollöversättare kraschar på en ram säger raden i loggen och rapporten också vad den höll på med: paketet, spelaren och storleken på paketets innehåll, till exempel `in play/minecraft:container_set_content to Steve, 214312 bytes`. Ett paket från en äldre klient anges med numret det har i den klientens protokoll.
 

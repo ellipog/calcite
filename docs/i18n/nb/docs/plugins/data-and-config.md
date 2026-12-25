@@ -5,7 +5,7 @@ description: Lagre data for en spiller, entitet, chunk, verden eller plugin med 
 
 # Data og konfigurasjon
 
-Hosten tar vare på pluginens data som NBT-poster knyttet til en spiller, en entitet, en chunk, en verden eller pluginens globale instans. Posten følger eieren mellom regioner. Varige poster lagres ved siden av verdenen når den lagres. En native plugin beholder ingen egen tilstand mellom kall, så alt den må huske, hører hjemme her. Innstillingene ligger i `plugins/<id>/config.toml`. Hosten leser filen, og pluginen fyller inn standardverdiene.
+Hosten tar vare på pluginens data som NBT-poster knyttet til en spiller, en entitet, en chunk, en verden eller pluginens globale instans. Posten følger eieren mellom regioner. Varige poster lagres ved siden av verdenen når den lagres. En native plugin beholder ingen egen tilstand mellom kall, unntatt i en [live-instans](live-instance.md), så alt den må huske, hører hjemme her. Innstillingene ligger i `plugins/<id>/config.toml`. Hosten leser filen, og pluginen fyller inn standardverdiene.
 
 ## Eksempel {#example}
 

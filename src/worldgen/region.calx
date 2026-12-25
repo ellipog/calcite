@@ -13,7 +13,7 @@
 module worldgen.region
 
 import nbt.tag.{Tag}
-import protocol.play.{LightData}
+import protocol.play.{LightData, LightLayer}
 import random.any.{AnyRandom}
 import random.legacy.{LegacyRandom}
 import random.taped.{TapedRandom}
@@ -23,15 +23,15 @@ import registry.songs.{JukeboxSong, Songs}
 import server.counters.{IdBlock, Seeds}
 import server.log.{Entry}
 import std.palette.{BitStorage}
-import storage.chunk.{ChunkData, SectionData, Upgrade}
+import storage.chunk.{ChunkData, Retrogen, SectionData, Upgrade}
 import world.biome_palette.{BiomeContainer}
 import world.block_flags.{AIR}
 import world.chunk.{Chunk, HEIGHTMAP_KINDS, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, TerrainEdits, WORLD_SURFACE, WORLD_SURFACE_WG, heightmap_mask}
 import world.pos.{BlockPos}
 import worldgen.access.{BlockAccess, FeatureAccess}
 import worldgen.biome_manager.{Zoom}
-import world.block_entity_updates.{block_entity_class, block_entity_ids, kind_of, load_static}
-import worldgen.block_entities.{components_loaded, fresh_of, loaded, loaded_reporting}
+import world.block_entity_updates.{PLACED, block_entity_class, block_entity_ids, kind_of, load_static}
+import worldgen.block_entities.{components_loaded, fresh_of, loaded, loaded_reporting, plugins_own}
 import worldgen.facts.{Facts}
 import worldgen.interval.{Thrown}
 import worldgen.material.{old_bedrock_replaced}
@@ -290,7 +290,7 @@ impl BlockEntity {
     // `saveAdditional`'s, then `components`, then `id` and the position.
     fn rebuild(mut self) {
         var tag = self.fields.copy()
-        tag.insert("components", Tag.Compound(self.components.copy()))
+        if not (self.components.is_empty() and plugins_own(self.kind)) { tag.insert("components", Tag.Compound(self.components.copy())) }
         tag.insert("id", Tag.Str(self.kind.copy()))
         tag.insert("x", Tag.Int(self.x))
         tag.insert("y", Tag.Int(self.y))
@@ -401,6 +401,9 @@ pub struct RegionChunk {
     /// Whether it's made again below zero to `minecraft:spawn` or past it, so its mobs aren't
     /// spawned (CAL-74).
     pub upgrading: bool = false
+    /// What it was made again below zero with, saved with it while it's part-way, so it goes on so
+    /// once it's read back (CAL-3243).
+    pub below_zero: Retrogen? = none
     /// Whether it's a full chunk read from its save, which the chunks generated beside it read
     /// through, as vanilla's `ImposterProtoChunk` wraps the `LevelChunk` read-only (CAL-1185):
     /// its blocks, final heightmaps, block entities and biomes read as saved, and no block set,
@@ -1098,7 +1101,7 @@ impl RegionChunk {
     /// the light saved for each section, the one just below the world and the one just above it
     /// too, a later one over an earlier, as `read` queues them for the light engine (CAL-2649).
     pub fn saved(facts: Facts, given: own ChunkData, min_y: i32, height: i32) -> RegionChunk {
-        let ChunkData { status: saved_status, sections: saved_sections, heightmaps: saved_maps, block_ticks: block_ticks, fluid_ticks: fluid_ticks, post_processing: post, entities: entities, block_entities: block_entities, provider_biomes: provider_biomes, .. } = given
+        let ChunkData { status: saved_status, sections: saved_sections, heightmaps: saved_maps, block_ticks: block_ticks, fluid_ticks: fluid_ticks, post_processing: post, entities: entities, block_entities: block_entities, provider_biomes: provider_biomes, retrogen: retrogen, upgrade: upgrade, .. } = given
         var sections = saved_sections
         var maps = saved_maps
         let count = usize.wrap(height) / 16
@@ -1142,6 +1145,13 @@ impl RegionChunk {
         filled.marked = marked
         var c = RegionChunk.of(facts, filled)
         c.saved_status = saved_status
+        c.upgrade = upgrade
+        if let r = retrogen {
+            if r.has_below_zero_retrogen {
+                c.upgrading = r.past_spawn
+                c.below_zero = some(r)
+            }
+        }
         if let kept = light {
             c.saved_light = some(Shared(kept))
         }
@@ -2599,6 +2609,16 @@ impl Region {
         let i = self.find_block_entity(c, x, y, z) else return problems
         self.data_changed(x, y, z)
         let kind = self.chunks[c].block_entities[i].kind.copy()
+        // A plugin's is kept as it's given, and says it's a structure's (CAL-2676).
+        if plugins_own(kind) {
+            var given = tag.copy()
+            for key in ["id", "x", "y", "z", "keepPacked", "components"] { _ = given.remove(String(key)) }
+            given.insert(String(PLACED), Tag.Byte(1))
+            self.chunks[c].block_entities[i].fields = given
+            if let Tag.Compound(m) = tag.find("components") { self.chunks[c].block_entities[i].components = m.copy() }
+            self.chunks[c].block_entities[i].rebuild()
+            return problems
+        }
         let fields = match loaded_reporting(kind, tag, items, across, mut problems) {
             ok(f) => f,
             err(what) => fail Thrown { exception: "Unimplemented", message: what },
@@ -2811,7 +2831,9 @@ impl Region {
         let at = BlockPos { x: be.x, y: be.y, z: be.z }
         let made = facts.block_entity_kind(facts.block(state))
         var lines = List<Entry>()
-        let made_from = load_static(be.tag, at, facts.codec.java_text(state), made, block_entity_ids(), false, mut lines)
+        // A plugin's, whose type isn't among vanilla's, is as it was saved (CAL-2676).
+        let known = made.copy() ?? String()
+        let made_from = if plugins_own(known) and kind_of(be.tag) == made { some((be.tag.copy(), false)) } else { load_static(be.tag, at, facts.codec.java_text(state), made, block_entity_ids(), false, mut lines) }
         for e in lines {
             self.logged.push(e.copy())
         }
@@ -3248,7 +3270,8 @@ impl BlockAccess for Region {
             return none
         }
         let kind = facts.block_entity_kind(b) else fail Thrown { exception: "Unimplemented", message: "the block entity of {facts.codec.blocks.name(b)}" }
-        var fields = fresh_of(kind.copy(), facts.codec.blocks.name(b)) else fail Thrown { exception: "Unimplemented", message: "the block entity {kind}" }
+        let fresh = if plugins_own(kind) { some(JavaHashMap<String, Tag>()) } else { fresh_of(kind.copy(), facts.codec.blocks.name(b)) }
+        var fields = fresh else fail Thrown { exception: "Unimplemented", message: "the block entity {kind}" }
         // A crafter triggered where its state is, `CrafterBlock.newBlockEntity` (CAL-1277).
         if kind == "minecraft:crafter" and facts.get_bool(state, "triggered") {
             fields.insert("triggered", Tag.Int(1))
@@ -3475,6 +3498,33 @@ pub fn light_value(data: LightData, sky: bool, min_section: i32, sections: i32, 
         walked = true
     }
     return 15
+}
+
+/// Whether every section of `data` with light has the same value all over each layer of blocks, so
+/// that `light_value` at one place of a layer is that of every place.
+pub fn even_layers(data: LightData) -> bool {
+    for layer in data.sky {
+        if not even_layer(layer) {
+            return false
+        }
+    }
+    for layer in data.block {
+        if not even_layer(layer) {
+            return false
+        }
+    }
+    return true
+}
+
+// Whether each layer of blocks of a section, 256 values in 128 bytes, is one value all over.
+fn even_layer(layer: LightLayer) -> bool {
+    for i in 0..layer.data.len() {
+        let first = layer.data[i & ~127usize]
+        if layer.data[i] != first or first % 16 != first / 16 {
+            return false
+        }
+    }
+    return true
 }
 
 // Bit `i` of a `BitSet`'s bytes.

@@ -34,7 +34,7 @@ O que cada configuração faz:
 | `player-idle-timeout` | Expulsa quem fica sem fazer nada por esse número de minutos. 0, o padrão, nunca expulsa |
 | `op-permission-level`, `function-permission-level` | O nível de permissão de operadores novos, 4 por padrão, e o das funções de datapacks, 2 por padrão |
 | `broadcast-console-to-ops`, `broadcast-rcon-to-ops` | Avisa os operadores do que os comandos do console e do RCON fizeram. Ligado por padrão |
-| `pause-when-empty-seconds` | Pausa o mundo depois desse número de segundos sem ninguém online. 60 por padrão, 0 ou menos nunca pausa |
+| `pause-when-empty-seconds` | Pausa o mundo depois desse número de segundos sem ninguém online. 60 por padrão, 0 ou menos nunca pausa. O [sono profundo](../hosting.md#deep-sleep) desliga o servidor em vez disso |
 | `max-chained-neighbor-updates` | Quantas atualizações de bloco uma única mudança pode provocar. 1000000 por padrão, abaixo de 0 não há limite |
 | `view-distance`, `simulation-distance` | Até onde os jogadores enxergam e até onde o mundo roda, em chunks |
 | `network-compression-threshold`, `rate-limit` | Pacotes maiores que esse valor são comprimidos; o jogador que envia mais pacotes por segundo que `rate-limit` é expulso |
@@ -246,7 +246,7 @@ As [câmeras e bordas](../plugins/virtual-objects.md#camera-and-border) são por
 
 Os plugins podem dar pacotes de recursos aos jogadores de duas formas. Os dois tipos são baixados pela própria porta do jogo, então não há nada para configurar.
 
-**O pacote feito das pastas `assets/` dos plugins** é oferecido a cada jogador que entra, separado do `resource-pack` do servidor. O jogador pode recusá-lo. O Calcite combina `assets/` dos pacotes ou das pastas de código-fonte dos plugins ativos. Se dois plugins fornecerem o mesmo caminho, prevalece o último a ser carregado e o Calcite registra o conflito. Um recarregamento de plugins substitui o pacote se o conteúdo mudar. O comando original `/reload` não o gera novamente. Para ficar sem esse pacote, use `plugin-resource-pack-assets` como `false`.
+**O pacote feito das pastas `assets/` dos plugins** é oferecido a cada jogador que entra, separado do `resource-pack` do servidor. O jogador pode recusá-lo. O Calcite combina `assets/` dos pacotes ou das pastas de código-fonte dos plugins ativos. Se dois plugins fornecerem o mesmo caminho, prevalece o último a ser carregado e o Calcite registra o conflito. Depois de um recarregamento de plugins ou de um reinício sem queda, os jogadores conectados só recebem um pacote novo se o conteúdo tiver mudado. O comando original `/reload` não o gera novamente. Para ficar sem esse pacote, use `plugin-resource-pack-assets` como `false`.
 
 **Os pacotes que um plugin publica** com o servidor em execução vão para os jogadores a quem o plugin dá o endereço. Se você escreve plugins, veja [Pacotes de recursos](../plugins/resource-packs.md).
 

@@ -34,7 +34,7 @@ Vad varje inställning gör:
 | `player-idle-timeout` | Sparkar ut spelare som inte gör något på så här många minuter. 0, standardvärdet, gör det aldrig |
 | `op-permission-level`, `function-permission-level` | Behörighetsnivån för nya operatörer, 4 som standard, och för funktioner från datapaket, 2 som standard |
 | `broadcast-console-to-ops`, `broadcast-rcon-to-ops` | Berättar för operatörerna vad kommandon från konsolen och RCON gjorde. På som standard |
-| `pause-when-empty-seconds` | Pausar världen efter så här många sekunder utan någon inloggad. 60 som standard, 0 eller lägre gör det aldrig |
+| `pause-when-empty-seconds` | Pausar världen efter så här många sekunder utan någon inloggad. 60 som standard, 0 eller lägre gör det aldrig. [Viloläge](../hosting.md#deep-sleep) stänger av servern i stället |
 | `max-chained-neighbor-updates` | Hur många blockuppdateringar en ändring får sätta igång. 1000000 som standard, under 0 är ingen gräns |
 | `view-distance`, `simulation-distance` | Hur långt spelarna ser, och hur långt världen körs, i chunkar |
 | `network-compression-threshold`, `rate-limit` | Paket som är större än detta komprimeras. En spelare som skickar fler paket per sekund än `rate-limit` sparkas ut |
@@ -246,7 +246,7 @@ Varken `--dev` eller `compile-source-plugins` ger förtroende. Calcite kontrolle
 
 Pluginer kan ge spelarna resurspaket på två sätt. Spelarna laddar ner båda från spelets egen port, så du behöver inte ställa in något.
 
-**Paketet som görs av pluginernas `assets/`-mappar** erbjuds varje spelare som ansluter, separat från serverns `resource-pack`. Spelaren kan tacka nej. Calcite slår ihop `assets/` från aktiverade pluginers paket eller källmappar. Om två pluginer har samma sökväg vinner den som lästes in sist, och Calcite loggar konflikten. När en plugin läses in på nytt ersätts paketet om innehållet har ändrats. Vanillas `/reload` bygger inte om det. Vill du inte ha paketet sätter du `plugin-resource-pack-assets` till `false`.
+**Paketet som görs av pluginernas `assets/`-mappar** erbjuds varje spelare som ansluter, separat från serverns `resource-pack`. Spelaren kan tacka nej. Calcite slår ihop `assets/` från aktiverade pluginers paket eller källmappar. Om två pluginer har samma sökväg vinner den som lästes in sist, och Calcite loggar konflikten. När en plugin har lästs in på nytt, och efter en hot restart, får de spelare som är inne ett nytt paket bara om innehållet har ändrats. Vanillas `/reload` bygger inte om det. Vill du inte ha paketet sätter du `plugin-resource-pack-assets` till `false`.
 
 **Paket som en plugin publicerar** medan servern körs går till de spelare som pluginen ger adressen till. Skriver du pluginer, se [Resurspaket](../plugins/resource-packs.md).
 

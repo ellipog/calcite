@@ -931,7 +931,7 @@ Ett skrivskyddat besked till ägaren av en meny som följs. De vanliga hanterarn
 | `button` | `i32` | nej | Musknappen eller snabbfältstangenten. Valfritt. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nej | Vad klicket gör. Valfritt. |
 | `carried` | `item` | nej | Stacken på markören, utelämnad om den är tom. Valfritt. |
-| `inventory` | [`handle:inventory`](README.md#handles) | nej | En skrivskyddad ögonblicksbild i menyns platsordning, giltig bara under det här återanropet. Valfritt. |
+| `inventory` | [`handle:inventory`](README.md#handles) | nej | En skrivskyddad ögonblicksbild i menyns platsordning, giltig bara under det här återanropet. Vid `click` kommer menyns platser först och sedan spelarens. Vid `closed` är det bara menyns egna, och bara om spelare kunde flytta föremål i den. Valfritt. |
 
 ## block_break_check
 
@@ -1036,7 +1036,7 @@ Innan en spelare använder en hållen stack utan en riktad block- eller entitets
 | `item` | `item` | nej | Den hållna stacken. |
 | `sneaking` | `bool` | nej | Om servern ser spelaren som smygande. |
 | `handled` | `bool` | ja | Sätt true för att ersätta normal användning. Servern behåller föremålet och tillämpar bara den begärda nedkylningen. |
-| `cooldown_ticks` | `i32` | ja | För en hanterad användning: 0 för ingen nedkylning eller 1 till 72000 tickar för stackens vanliga nedkylningsgrupp. |
+| `cooldown_ticks` | `i32` | ja | 1 till 72000 startar en nedkylning på så många tickar för stackens vanliga grupp, oavsett om användningen ersätts. Den startar när användningen startar och ersätter föremålets egen nedkylning. 0 startar ingen, och en normal användning behåller föremålets egen. |
 
 ## player_crafted
 
@@ -1217,3 +1217,34 @@ En spelares nivå är inte längre den som plugins senast kände till, oavsett o
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `old_level` | `i32` | nej | Nivån innan. |
 | `new_level` | `i32` | nej | Nivån nu. |
+
+## world_state_change
+
+En världs tid flyttades, dess klocka startade eller stannade, eller dess väder, svårighetsgrad, PvP eller mobbar som dyker upp är inte längre som förut, vad som än ändrade det. Att tiden går utlöser den inte. Levereras vid nästa pluginbarriär i den ordning saker ändrades, en händelse för varje värld och fält, med ändringar däremellan sammanslagna till en. `weather_change` kan neka vädret i förväg.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 80 | 1.23 | global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `what` | [`enum:WorldStateField`](types.md#worldstatefield) | nej | Vad som ändrades. |
+| `cause` | [`enum:StateCause`](types.md#statecause) | nej | Vad som ändrade det, det sista där det var flera. |
+| `before` | `i64` | nej | Värdet före, så som `what` anger. |
+| `after` | `i64` | nej | Värdet det ändrades till. En klocka som går kan ha gått vidare sedan dess. |
+
+## game_rule_change
+
+En spelregel har fått ett nytt värde. Levereras vid nästa pluginbarriär, i ordning tillsammans med `world_state_change`, med ändringar däremellan sammanslagna till en. Att sätta en regel till värdet den redan har utlöser den inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 81 | 1.23 | global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `rule` | `str` | nej | Regelns ID, till exempel `minecraft:keep_inventory`. |
+| `cause` | [`enum:StateCause`](types.md#statecause) | nej | Vad som ändrade den, det sista där det var flera. |
+| `before` | `str` | nej | Värdet före: `true`, `false` eller ett heltal. |
+| `after` | `str` | nej | Värdet nu. |

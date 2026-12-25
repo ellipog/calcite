@@ -238,6 +238,8 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 `"player_kick"` 在断开连接前为 `/kick` 选中的每位在线玩家触发一次。取消事件会让该玩家保持在线，命令结果也不会计入该玩家。修改后的 `reason` 会同时显示在断开连接界面和命令反馈中。封禁、协议错误、通过管理 API 断开连接和连接丢失都不会触发此事件。
 
+`"player_quit"` 在玩家离开时触发。处理程序对该玩家所做的更改（例如物品栏或生命值）可能会保存，也可能不会，因此不要依赖这些更改。需要保留的内容请存入插件自己的数据。
+
 `"player_transfer"` 在 `/transfer` 或插件的 `player_transfer` 调用把玩家送往另一台服务器之前触发。取消它会让玩家留在这里，`/transfer` 也不会把他们计入。处理函数可以修改 `host` 和 `port`；空的主机名，或不在 1 到 65535 之间的端口，会保留原来的值。热重启自身的转移不会触发它。
 
 `"player_move"` 在每个改变玩家位置或朝向的移动数据包被服务器接受后触发，先于 `"player_move_block"`；若它被取消，`"player_move_block"` 就不会触发。`to_yaw` 和 `to_pitch` 是服务器保存的值，偏航角在 -180 到 180 之间，俯仰角在 -90 到 90 之间。骑乘或睡觉时的移动，以及服务器等待传送回应期间的移动，不会触发它。
@@ -254,7 +256,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 方块、物品和实体交互使用客户端预算。取消方块或实体交互会跳过原本的操作。在 `"player_interact_entity"` 处理函数中，`entity_snapshot` 可以读取被点击的实体。
 
-客户端可以用任一只手发送 `"player_use_item"`，即使刚才与方块或实体的交互没有生效，因此不一定是对空气使用。检查 `hand`、`item` 和 `sneaking`。要替换原行为，将 `handled` 设为 true，可选设 `cooldown_ticks`（0 到 72000）。物品会保留，沿用原冷却组。取消优先，且不开始冷却。空手、旁观模式或冷却中不会触发此事件。SDK 的[物品技能](inventories.md#item-abilities)会做这些检查。
+客户端可以用任一只手发送 `"player_use_item"`，即使刚才与方块或实体的交互没有生效，因此不一定是对空气使用。检查 `hand`、`item` 和 `sneaking`。要替换原行为，将 `handled` 设为 true，物品会保留。无论是否设置 `handled`，都可以设 `cooldown_ticks`（0 到 72000），为物品的原冷却组开始冷却。冷却从使用开始时计算，并取代物品自身的冷却。取消优先，且不开始冷却。空手、旁观模式或冷却中不会触发此事件。SDK 的[物品技能](inventories.md#item-abilities)会做这些检查。
 
 `"player_swing"` 在服务器处理前报告客户端的挥手请求，给出主手、手中物品（如果有）和服务器记录的潜行状态。它不能取消。`"player_slot_change"` 可以拒绝切换快捷栏槽位，服务器会重发原槽位，且不会中断正在使用的物品。槽位为 0 到 8。
 
@@ -264,7 +266,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 `"player_death"` 在玩家死亡时，于其死亡所在的区域触发。`source` 是伤害类型。`attacker` 是造成致命伤害的在线玩家，`killer` 是服务器记为击杀者的玩家，两者可能不同：被击退到熔岩里的玩家有击杀者，但没有攻击者。`weapon` 是击杀者当时所用武器的快照。`direct` 表示造成伤害的一方是否也亲自打出了这次伤害，因此箭矢造成的伤害为 false。这五个字段都可能不存在。
 
-它在带有消失诅咒的物品消失之后、任何东西掉落之前触发。`drops` 是即将掉落的背包和装备物品堆，按槽位顺序排列；`xp` 是即将掉落的经验。开启 `keepInventory`（或处于旁观模式）时，`drops` 为空且 `xp` 为 0。替换 `drops` 会改变落到地上的东西：空列表表示什么都不掉，墓地插件可以在保存物品后这样做。来自其他战利品表的物品不在 `drops` 中。死亡无法取消。
+它在带有消失诅咒的物品消失之后、任何东西掉落之前触发。`drops` 是即将掉落的背包和装备物品堆，按槽位顺序排列；`xp` 是即将掉落的经验。开启 `keepInventory`（或处于旁观模式）时，`drops` 为空且 `xp` 为 0。替换 `drops` 会改变落到地上的东西：空列表表示什么都不掉，墓地插件可以在保存物品后这样做。来自其他战利品表的物品不在 `drops` 中。死亡无法取消。服务器自己的死亡消息可能在此事件之前或之后发送，因此不要依赖这一顺序。
 
 ### 方块、物品和物品栏 {#blocks-items-and-inventories}
 
@@ -389,7 +391,7 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 
 从 API 1.4 开始，更新按钮无需重新打开界面。使用 `events` 和 `virtual` 订阅 `"virtual_menu"`。在调用 `inventory_open_virtual` 的同一回调中调用一次 `inventory_track_virtual(inventory, key)`。将返回的 `view` 与玩家 UUID 一起保存。不同玩家可以使用相同的 `key`。
 
-等待 `opened`。`click` 提供的快照仍为只读。在同一玩家的区域回调中，使用 `inventory_edit_virtual(player, view)` 和 `inventory_set`，凭 `world_write` 权限只修改上方的 `size` 个槽位。服务器一次性应用全部更改，保留窗口和光标上的物品堆。写入或回调失败时会丢弃这次编辑。取消 `inventory_click` 后，菜单所属插件不会收到点击通知。同一视图一次只能有一个待处理的编辑或关闭请求。在服务器执行请求前，后续处理程序会收到 `STATUS_CONFLICT`。如果处理程序失败或编辑被丢弃，下一个处理程序可以重试。
+等待 `opened`。`click` 提供的快照仍为只读。在同一玩家的区域回调中，使用 `inventory_edit_virtual(player, view)` 和 `inventory_set`，凭 `world_write` 权限只修改上方的 `size` 个槽位。服务器一次性应用全部更改，保留窗口和光标上的物品堆。写入或回调失败时会丢弃这次编辑。取消 `inventory_click` 后，菜单所属插件不会收到点击通知。在通过 `inventory_set_virtual_interactive` 允许玩家移动物品的菜单中，`click` 在物品移动后触发，`closed` 也带有 `inventory`，内容是菜单槽位中的物品。同一视图一次只能有一个待处理的编辑或关闭请求。在服务器执行请求前，后续处理程序会收到 `STATUS_CONFLICT`。如果处理程序失败或编辑被丢弃，下一个处理程序可以重试。
 
 使用 `inventory_close_virtual(player, view)` 关闭菜单。收到 `closed`、`rejected` 或重新加载时，丢弃该视图。玩家断开后可能只有 `uuid` 可用。不要跨回调保存物品栏句柄。玩家断开连接或收到 `"hot_restart_adopt"` 时，请丢弃已保存的视图 ID。视图 ID 仅在本次服务器运行期间有效。
 
@@ -426,9 +428,9 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 
 `"entity_spawn"`、`"entity_remove"` 和 `"entity_target"` 可以加载，但目前从不触发。
 
-`"entity_damage"` 在玩家或生物即将受到伤害时触发。此时它对这次攻击没有免疫，盾牌、护甲和伤害冷却都还没有起作用。取消后就像这次攻击从未发生：没有伤害、推开、声音和冷却。`amount` 是这次攻击在盾牌和护甲减免前的伤害。`knockback` 是伤害自带的推开力度，为 0.4 或 0，不含疾跑、附魔或爆炸的额外推开。两者都须为不小于 0 的有限值。被冷却忽略的攻击不会触发，因此站在熔岩中不会每刻都触发。冷却期间更强的攻击，其 `amount` 只是超出上次攻击的部分。无论处理函数如何更改，之后的攻击都与这次攻击原本的伤害比较。插件用 `entity_damage` 造成的伤害也会触发。`/kill` 和虚空也会触发，因此取消所有攻击的处理函数也会挡下它们。`attacker` 是造成这次攻击的实体，例如射出箭矢的射手，处理函数可以读取它。没有人射出的箭矢，`attacker` 就是它自己。没有实体造成攻击，或造成攻击的实体已不存在时，没有此字段。如果有插件声明了 `invulnerability`，由于声明稍后才决定，玩家在冷却期间受到的攻击也会触发。盔甲架、船、矿车、悬挂实体、末影水晶、物品和自定义实体不会触发。自定义实体有自己的 [`hurt` 回调](registries.md)。要改变护甲、盾牌或冷却，请声明 [`"combat"` 提供者](providers.md#combat)。
+`"entity_damage"` 在玩家或生物即将受到伤害时触发。此时它对这次攻击没有免疫，盾牌、护甲和伤害冷却都还没有起作用。取消后就像这次攻击从未发生：没有伤害、推开、声音和冷却。`amount` 是这次攻击在盾牌和护甲减免前的伤害。`knockback` 是伤害自带的推开力度，为 0.4 或 0，不含疾跑、附魔或爆炸的额外推开。两者都须为不小于 0 的有限值。被冷却忽略的攻击不会触发，因此站在熔岩中不会每刻都触发。冷却期间更强的攻击，其 `amount` 只是超出上次攻击的部分。无论处理函数如何更改，之后的攻击都与这次攻击原本的伤害比较。插件用 `entity_damage` 造成的伤害也会触发，[live 实例](live-instance.md)造成的伤害同样会触发，但不会在该实例自己的插件中触发。`/kill` 和虚空也会触发，因此取消所有攻击的处理函数也会挡下它们。`attacker` 是造成这次攻击的实体，例如射出箭矢的射手，处理函数可以读取它。没有人射出的箭矢，`attacker` 就是它自己。没有实体造成攻击，或造成攻击的实体已不存在时，没有此字段。如果有插件声明了 `invulnerability`，由于声明稍后才决定，玩家在冷却期间受到的攻击也会触发。盔甲架、船、矿车、悬挂实体、末影水晶、物品和自定义实体不会触发。自定义实体有自己的 [`hurt` 回调](registries.md)。要改变护甲、盾牌或冷却，请声明 [`"combat"` 提供者](providers.md#combat)。
 
-`"entity_death"` 在生物死亡时触发。`killer` 是最近 100 个游戏刻内伤害过它的玩家，`weapon` 是它死亡时该玩家手持的物品。`source`、`attacker` 和 `direct` 的含义与 `"player_death"` 中相同。修改 `drops` 和 `xp` 会改变掉落的内容。玩家死亡触发的是 `"player_death"`，而不是此事件。
+`"entity_death"` 在生物死亡时触发。`killer` 是最近 100 个游戏刻内伤害过它的玩家，`weapon` 是它死亡时该玩家手持的物品。`source`、`attacker` 和 `direct` 的含义与 `"player_death"` 中相同。修改 `drops` 和 `xp` 会改变掉落的内容。服务器自己的死亡消息（例如宠物主人收到的那条）可能在此事件之前或之后发送，因此不要依赖这一顺序。玩家死亡触发的是 `"player_death"`，而不是此事件。
 
 `"explosion"` 在爆炸破坏方块、伤害实体之前触发。从 `blocks` 中移除的方块不会被破坏；添加的会被忽略。更改 `power` 会重新计算方块，此时忽略 `blocks`。取消会阻止整个爆炸，包括声音。`cause` 的编号与 [`world_guards_set`](api/world.md#world_guards_set) 相同，后者无需调用插件即可让某处免受爆炸影响。
 
@@ -487,6 +489,8 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 | `"redstone_change"` | 否 | `world`、`pos`、`old_power`、`new_power`* |
 | `"piston_move"` | 是 | `world`、`pos`、`extending`、`blocks`、`destroyed`、`affected` |
 | `"weather_change"` | 是 | `world`、`raining`*、`thundering`* |
+| `"world_state_change"` | 否 | `world`、`what`、`cause`、`before`、`after` |
+| `"game_rule_change"` | 否 | `rule`、`cause`、`before`、`after` |
 
 `"brew_start"` 在酿造台消耗燃料开始新一批酿造时触发一次。`ticks` 的初始值考虑了燃料速度。设置 1 到 32767 的整数可同时更新酿造时间和进度条。载入已保存的进度后会继续酿造，无需重新开始。在 `"brew"` 触发前，酿造台会再次检查配方。
 
@@ -519,6 +523,10 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 `"weather_change"` 在天气周期、命令、插件世界设置或睡眠改变降雨或雷暴之前触发，使用全局实例和服务器的刻预算。取消会保留原有标志；自然天气周期仍会推进计时器并消耗相同的随机数。可以修改 `raining` 和 `thundering`。仅修改计时器不会触发该事件。
 
 `/weather` 修改共享天气，事件中的世界为主世界。取消后命令失败，不发送成功消息，且 `execute store success` 存储 `0`。如果处理器将定时晴天改为降雨或雷暴，新天气沿用请求的持续时间。
+
+API 1.23 新增了 `"world_state_change"` 和 `"game_rule_change"`，它们告诉插件什么已经改变，而不是事先征求意见。无论原因为何，当世界的时间被改动，时钟开始或停止，或其天气、难度、PvP 或生物生成改变时，就会触发 `"world_state_change"`。`what` 是 `WORLD_STATE_FIELD_` 常量，说明如何解读 `before` 和 `after`。`cause` 是 `STATE_CAUSE_` 常量：命令、睡眠、天气周期、插件、管理员的菜单、管理服务器或游戏测试。影响多个世界的命令会为每个世界产生一个事件。
+
+两者都在下一个插件屏障处于全局实例中运行，并按更改发生的顺序送达。已用完 tick 预算的插件会在之后的游戏刻收到。期间对同一内容的多次更改合并为一个事件，最终恢复原状则没有事件。时间流逝、将规则设为其已有的值，以及世界的加载或卸载都不会触发它们。`/gamerule pvp false` 会为该规则触发 `"game_rule_change"`，并为每个没有自己 PvP 设置的世界触发 `"world_state_change"`。处理函数可以把值改回去，这会在下一个游戏刻作为另一个事件送达。
 
 `"piston_move"` 事件在活塞伸出或收回前于活塞所在区域触发。`blocks` 列出活塞将要推动或拉动的方块的原始位置，不包括会被破坏的方块。API 1.5 新增 `destroyed`，即这次移动会破坏的方块，以及 `affected`，即这次移动会改变的每个位置：活塞本身、活塞头、每个被移动方块的起点和终点，以及每个被破坏的方块，每个位置只列一次。粘性活塞收回时，如果前方第二格的方块仍在沿同一方向被推出（不论是被它还是被其他活塞推动），`affected` 还包含该位置，即该方块停下的位置。如果活塞要拉动的东西在事件和移动之间发生变化，使移动会改变 `affected` 未列出的位置，则只有活塞头缩回。移动之后由方块更新改变的方块（例如失去支撑的火把）不会列出。保护插件检查 `affected`，这样领地外的活塞就无法把方块推进领地。取消事件会阻止活塞移动。
 
@@ -553,4 +561,4 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 
 重新加载成功后，先发送 `reason` 为 `reload` 的 `"plugin_disabled"`，再发送 `"plugin_enabled"`。加载或替换被拒绝时，不会发送启用或重新加载通知。插件因故障停用时，超时或燃料耗尽对应 `budget`，发生 panic 或返回错误状态对应 `faults`。通知会在失败的调用返回后，于下一刻或重新加载、关服之前送达。监听器引发的故障通知会等到当前通知结束。最终关服时按加载的逆序卸载插件，只向仍在运行的监听器发送 `unload`。可撤销的交接不会发送卸载通知。
 
-当前已触发：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"entity_damage"`、`"entity_death"`、`"entity_heal"`、`"explosion"`、`"falling_block_land"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_drop"`、`"item_pickup"`、`"item_pickup_committed"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_attack_entity"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_use"`、`"pre_auth"`、`"projectile_hit"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`。服务器尚未触发其他事件。
+当前已触发：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"entity_damage"`、`"entity_death"`、`"entity_heal"`、`"explosion"`、`"falling_block_land"`、`"game_rule_change"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_drop"`、`"item_pickup"`、`"item_pickup_committed"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_attack_entity"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_use"`、`"pre_auth"`、`"projectile_hit"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`、`"world_state_change"`。服务器尚未触发其他事件。

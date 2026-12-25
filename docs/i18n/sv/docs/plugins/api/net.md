@@ -82,7 +82,7 @@ Skickar ett paket som pluginen byggt till en anslutning.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 126 | 1.0 | region, global, net, server | `raw_packets` | `raw_packets` | protokollbunden |
+| 126 | 1.0 | region, global, net, server, live | `raw_packets` | `raw_packets` | protokollbunden |
 
 ```c
 int32_t calcite_v1_packet_send(uint64_t ctx, uint64_t connection, uint32_t state, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
@@ -154,7 +154,7 @@ Skickar en egen payload på en registrerad kanal. I region- och globala anrop be
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 130 | 1.0 | region, global, net, server | `modded_clients` | `modded_clients` | versionstålig |
+| 130 | 1.0 | region, global, net, server, live | `modded_clients` | `modded_clients` | versionstålig |
 
 ```c
 int32_t calcite_v1_custom_payload_send(uint64_t ctx, uint64_t connection, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -233,7 +233,7 @@ Avgör en inloggning som hanteras av en autentiseringsleverantör. I leverantör
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 134 | 1.0 | net, global, server | `auth` | `providers` | versionstålig |
+| 134 | 1.0 | net, global, server, live | `auth` | `providers` | versionstålig |
 
 ```c
 int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t accept, const uint8_t* profile_ptr, size_t profile_len);
@@ -253,7 +253,7 @@ Slår på eller av en av pluginens uppfångningar av paket till klienten för en
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 160 | 1.0 | global, region, net, server | `raw_packets` | `raw_packets` | protokollbunden |
+| 160 | 1.0 | global, region, net, server, live | `raw_packets` | `raw_packets` | protokollbunden |
 
 ```c
 int32_t calcite_v1_packet_intercept_for(uint64_t ctx, uint64_t subscription, uint64_t connection, uint32_t on);
@@ -312,7 +312,7 @@ Skickar en rå protokollram på en anslutning som den här pluginen gjort anspr�
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 208 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | protokollbunden |
+| 208 | 1.3 | net, global, server, live | `raw_packets` | `raw_packets` | protokollbunden |
 
 ```c
 int32_t calcite_v1_frame_emit(uint64_t ctx, uint64_t connection, uint32_t direction, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
@@ -333,7 +333,7 @@ Läser den här pluginens privata bytebuffert per anslutning som sparats på `co
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 209 | 1.3 | net, region, global, server | ingen | `core` | versionstålig |
+| 209 | 1.3 | net, region, global, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_connection_state_read(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -351,7 +351,7 @@ Sparar den här pluginens privata bytebuffert per anslutning på `connection` (u
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 210 | 1.3 | net, region, global, server | ingen | `core` | versionstålig |
+| 210 | 1.3 | net, region, global, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_connection_state_write(uint64_t ctx, uint64_t connection, const uint8_t* data_ptr, size_t data_len);
@@ -389,7 +389,7 @@ Returnerar metadata för `connection` som en namnlös binär NBT-compound med `h
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 212 | 1.3 | net, region, global, server | ingen | `core` | versionstålig |
+| 212 | 1.3 | net, region, global, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_connection_info(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -407,7 +407,7 @@ Kopplar från `connection` rent med `reason`, och skickar lämpligt frånkopplin
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 213 | 1.3 | net, global, server | `raw_packets` | `core` | versionstålig |
+| 213 | 1.3 | net, global, server, live | `raw_packets` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_connection_disconnect(uint64_t ctx, uint64_t connection, const uint8_t* reason_ptr, size_t reason_len);
@@ -426,7 +426,7 @@ Aktiverar AES-128-CFB8-kryptering av transporten på en anslutning som den här 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 214 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | protokollbunden |
+| 214 | 1.3 | net, global, server, live | `raw_packets` | `raw_packets` | protokollbunden |
 
 ```c
 int32_t calcite_v1_connection_set_encryption(uint64_t ctx, uint64_t connection, const uint8_t* keys_ptr, size_t keys_len);
@@ -445,7 +445,7 @@ Sätter zlib-komprimering på tråden för en anslutning som den här pluginen g
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 215 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | protokollbunden |
+| 215 | 1.3 | net, global, server, live | `raw_packets` | `raw_packets` | protokollbunden |
 
 ```c
 int32_t calcite_v1_connection_set_compression(uint64_t ctx, uint64_t connection, int32_t threshold);
@@ -464,7 +464,7 @@ Slutför inloggningen för en anslutning som den här pluginen gjort anspråk p�
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 216 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | protokollbunden |
+| 216 | 1.3 | net, global, server, live | `raw_packets` | `raw_packets` | protokollbunden |
 
 ```c
 int32_t calcite_v1_connection_login_complete(uint64_t ctx, uint64_t connection, const uint8_t* profile_ptr, size_t profile_len);
@@ -583,5 +583,45 @@ int32_t calcite_v1_connection_resend(uint64_t ctx, uint64_t connection);
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `connection` | [`handle:connection`](README.md#handles) | Den aktuella anslutningen, övertagen av detta plugin. |
+
+Returnerar 0 vid framgång.
+
+## pack_registry_send
+
+Skickar en klient i konfiguration ett datapaketsregister från dess modd, som klienten väntar sig från vilken server som helst: ett som en modd lägger till i `RegistryDataLoader.SYNCHRONIZED_REGISTRIES`. Posterna är `.json`-filerna i `data/<namespace>/<folder>/` i de aktiverade datapaketen, och i mapparna under den. En fils id är `<namespace>:<path>` utan `.json`. Filen i det sista paketet med varje id gäller, och klienten får dem sorterade efter id, med sin JSON som NBT. Fält som är null utelämnas. En fil som inte kan skickas loggas och utelämnas: en som inte är JSON, har null i en lista eller är över 1 MiB. Utan filer får klienten ett tomt register. Det skickas när anropet är klart, i ordning med anropets egna payloads, och en gång per konfiguration, hur många gånger det än anropas. `bad_argument` för ett namn eller en mapp som inte kan vara det, `wrong_phase` utanför konfigurationen och `denied` för ett register som servern själv skickar.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 420 | 1.22 | net | `modded_clients` | `modded_clients` | versionstålig |
+
+```c
+int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* folder_ptr, size_t folder_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Anslutningen. |
+| `registry` | `str` | Registrets namn, till exempel `mymod:gem_type`. |
+| `folder` | `str` | Mappen i varje namnrymd, till exempel `mymod/gem_type`. |
+
+Returnerar 0 vid framgång.
+
+## connection_resend_chunk
+
+Skickar en översatt klient en enda chunk den har en gång till, för en som är bättre betjänt av chunken än av det som ändrades i den. Ett spel till och med 1.13.2 räknar till exempel ut ljuset för varje block i en `section_blocks_update` självt, och står stilla när det kommer ett stort golv högt över marken. Efter ett lyckat anrop går chunken före dem som `connection_resend` har köat, på den plats som de chunkar klienten ännu inte har fått lämnar, så snart ljuset har fått med det som ändrades före anropet, oftast inom några få ticks. Den är en `level_chunk_with_light` med det chunken innehåller när den skickas, och når pluginet som en frame som alla andra. Klienten behåller chunken under tiden, så det som ändras och rör sig i den skickas som förut. Begärs en chunk igen medan den väntar går den högst två gånger, den sista med allt från före det sista anropet. När 1 024 av dem väntar gör en till att alla chunkar klienten har skickas, som `connection_resend` gör. Inget skickas för en som klienten inte har, eller en mer än 33 från spelaren längs någon av axlarna. Ger `bad_argument` för en chunk utanför världen, `denied` i `PRIORITY_OBSERVE` eller om detta plugin inte tog över anslutningen med `connection_translate`, `wrong_phase` utanför play och vid `closed`, `accepted` och anrop till autentiseringsleverantörer, och `stale_handle` för en annan anslutning.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 426 | 1.26 | net | `raw_packets` | `raw_packets` | protokollbunden |
+
+```c
+int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Den aktuella anslutningen, övertagen av detta plugin. |
+| `chunk_x` | `i32` | Chunkens X-koordinat, blockets X delat med 16 och avrundat nedåt. |
+| `chunk_z` | `i32` | Chunkens Z-koordinat. |
 
 Returnerar 0 vid framgång.

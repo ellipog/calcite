@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 默认情况下（`require-trusted-plugins=false`），`plugin.toml` 中列出的所有已知能力都会自动授予，除非在 `plugins/capabilities.toml` 的 `deny` 中被拒绝。如果插件自动获得了高权限能力（不在 9 项基础能力内且未由管理员显式授予），Calcite 会在启动日志中列出它们。
 
-在 `calcite.properties` 中设置 `require-trusted-plugins=true` 可开启严格模式。严格模式下，32 项能力中有 9 项申请即授予，其余 23 项需要管理员在 `plugins/capabilities.toml` 中授予，`deny` 可以收回任意能力：
+在 `calcite.properties` 中设置 `require-trusted-plugins=true` 可开启严格模式。严格模式下，33 项能力中有 9 项申请即授予，其余 24 项需要管理员在 `plugins/capabilities.toml` 中授予，`deny` 可以收回任意能力：
 
 ```toml
 [plugins.notes]
@@ -28,7 +28,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-严格模式下，ID 在 `trusted-plugins` 中的插件会获得它申请的所有能力，`session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`mine_as_player` 和 `protect_mining` 除外，这些能力仍需使用 `grant` 显式授予。这些授权不会为原生代码提供沙箱。哪些能力申请即授予，见[参考](../../../../../docs/plugins/api/README.md#capabilities)。
+严格模式下，ID 在 `trusted-plugins` 中的插件会获得它申请的所有能力，`session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`mine_as_player` 和 `protect_mining` 除外，这些能力仍需使用 `grant` 显式授予。这些授权不会为原生代码提供沙箱。哪些能力申请即授予，见[参考](../../../../../docs/plugins/api/README.md#capabilities)。设为 `require-trusted-plugins=true` 时，权限提供者对 Minecraft 命令的授予只有在插件同时拥有 `session_op` 时才有效，拒绝则始终有效。
 
 申请了未被授予的能力的插件仍会加载。控制台会列出它未获授予的能力，`has_capability` 对这些能力返回 false，每个需要它们的函数都返回 `missing_capability`。新版本会获得不同能力的[重新加载](reloading.md)会被拒绝，因此这种变更需要重启。
 
@@ -40,9 +40,11 @@ deny = ["files"]
 | 拥有 [`hold_tick`](#plugins-that-may-be-slow) 的插件的上述调用，以及针对客户端发送内容的调用 | 5 秒；若 `crash-hang-seconds` 或 `max-tick-time` 的五分之一更短，则以它为准 |
 | 针对客户端发送内容的调用，例如 `"player_move"` 处理函数，或管理客户端对插件 [RPC 方法](services.md#management-rpc-methods)的调用 | 每次调用一个 tick 预算，每个客户端的调用限制在另一个 tick 预算中的一份之内（[洪泛](events.md#floods)） |
 | 世界生成阶段 | 世界生成预算，默认 500 ms，每个区块阶段一份 |
+| 针对存储插件所保存世界的调用 | 每次调用一份世界生成预算，实际时间至少 10 秒（[预算计量的是什么](#what-a-budget-measures)） |
 | 原始网络钩子针对服务器发送的数据包的调用 | tick 预算，由插件在该 tick 中针对服务器发送的数据包的调用共享，与其他调用分开（[原始数据包](raw-packets.md#budget)） |
-| 其他插件对它的[服务](services.md#time)的调用 | 每次调用一个 tick 预算，与它自己在该 tick 中的调用分开计算，且不超过调用方剩余量减去 1 ms |
+| 其他插件对它的[服务](services.md#time)的调用，或它对[其他插件的事件](events.md#a-plugins-own-events)的处理函数 | 每次调用一个 tick 预算，与它自己在该 tick 中的调用分开计算，且不超过调用方剩余量减去 1 ms |
 | 上一层把调用交给它的 `"mob_ai"` [层](providers.md#wraps) | 插件 tick 预算的剩余部分，与它在该 tick 中的其他调用一样，且不超过调用方剩余量减去 1 ms。它的时间不计入调用方。 |
+| 带有 [live 实例](live-instance.md#limits)的插件的每次调用，上面两行的调用、世界生成、原始数据包帧、`on_load` 和 `on_unload` 除外 | 每次调用 60 秒，与 tick 预算分开计算 |
 | `on_load`、`on_unload`、`on_reload`，以及 `"server_started"` 和 `"server_stopping"` 处理函数 | 5 秒 |
 
 插件在某个 tick 中的调用用完 tick 预算后，它在该 tick 中之后的调用会被跳过，不算故障。消息和只运行一次的任务不会丢失：它们会[等到下一个 tick](tasks-and-messages.md#messages)。
@@ -70,18 +72,20 @@ heap-mb = 512
 
 ### 预算计量的是什么 {#what-a-budget-measures}
 
-预算计量的是插件线程在这次调用上花费的 CPU 时间，包括它调用的主机函数。线程等待运行的时间不计入，例如机器过载或在交换内存时。实际耗时超过预算四倍且至少 50 ms 的调用，无论 CPU 时间多少都算超出预算，因此休眠或等待锁或 I/O 的调用也无法拖住 tick。在 Linux 上，实际耗时不包括机器让线程等待的时间，例如所有处理器都在忙或容器的 CPU 限额已用完时。Windows 和 macOS 不提供这段时间的长短，因此在那里会计入。协议转换插件的每个帧至少有 1 秒的实际时间，因为每次超出预算都会断开一名玩家的连接。[数据文件夹](data-and-config.md#the-data-folder)调用花费的时间不计入上述任何一项。
+预算计量的是插件线程在这次调用上花费的 CPU 时间，包括它调用的主机函数。线程等待运行的时间不计入，例如机器过载或在交换内存时。实际耗时超过预算四倍且至少 50 ms 的调用，无论 CPU 时间多少都算超出预算，因此休眠或等待锁或 I/O 的调用也无法拖住 tick。在 Linux 和 Windows 上，实际耗时不包括机器让线程等待的时间，例如所有处理器都在忙或容器的 CPU 限额已用完时。由于系统不提供这段时间的长短，在 Windows 上，如果线程在差不多同一时间也休眠过或等待过别的东西，这段时间会计入；在 macOS 上则始终计入。协议转换插件的每个帧至少有 1 秒的实际时间，因为每次超出预算都会断开一名玩家的连接。[数据文件夹](data-and-config.md#the-data-folder)调用花费的时间不计入上述任何一项。
+
+针对存储插件所保存世界的调用至少有 10 秒的实际时间，因为它要等待磁盘。插件发生故障后的 `plugin-fault-window-seconds` 秒内，上限恢复为预算的四倍，因此每次都卡住的插件不会长时间拖住 `save-all flush`。
 
 ### 调用如何被停止 {#how-a-call-is-stopped}
 
-- **原生。** 用 `--plugin` 构建的代码在循环回边和函数入口处计算燃料，每毫秒预算 1,000,000，燃料用完的调用会在当前位置停止。超出预算但燃料没有用完的调用，例如把时间花在主机中或在休眠的调用，会一直运行到结束，并在返回时算作故障。
+- **原生。** 用 `--plugin` 构建的代码在循环回边和函数入口处计算燃料，每毫秒预算 1,000,000，燃料用完的调用会在当前位置停止。超出预算但燃料没有用完的调用，例如把时间花在主机中或在休眠的调用，会在它调用的下一个宿主函数处停止，如果不再调用宿主函数则运行到结束，两种情况都算作故障。
 - **WebAssembly。** 燃料计算的是指令数，每毫秒预算 2,000,000，因此失控的循环在每台机器上都停在同一条指令。引擎还会每毫秒检查一次时间，在调用超过整个预算或实际耗时上限约 1 ms 后停止它（Windows 上为 16 ms）。结束时超出该 tick 剩余预算的调用，会在返回时算作故障。
 
 ## 内存 {#memory}
 
 `calcite.properties` 中的 `plugin-heap-mb`（默认 256 MiB，1 到 1024）或单个插件的 `heap-mb` 限制它的内存。当 `plugin-heap-mb` 为 256 时，拥有 `hold_tick` 且没有自己的 `heap-mb` 的插件上限为 512 MiB。
 
-- **原生。** 每次调用都在插件自己的堆中运行，这个堆最多容纳到上限，并在调用返回时重置。把堆用满的调用会 panic，算作故障。插件在调用之间保留的内容存放在主机中，例如它的[数据和配置](data-and-config.md)，以及它在 `on_load` 中设置的注册句柄。
+- **原生。** 每次调用都在插件自己的堆中运行，这个堆最多容纳到上限，并在调用返回时重置。把堆用满的调用会 panic，算作故障。插件在调用之间保留的内容存放在主机中，例如它的[数据和配置](data-and-config.md)，以及它在 `on_load` 中设置的注册句柄。具有 `live` 能力的插件还有一个 [live 实例](live-instance.md)，其内存不会重置。
 - **WebAssembly。** 上限作用于每个实例的线性内存，这块内存在调用之间保留，并且不会缩小。插件的调用共用一个实例，地形插件还为世界生成阶段另有最多 16 个实例。模块无法让内存增长到超过上限：Calx 插件会 panic，算作故障。
 
 ## 故障 {#faults}
@@ -102,6 +106,8 @@ heap-mb = 512
 请求 [`hold_tick`](#plugins-that-may-be-slow) 的插件在出现故障后不会得到新的实例。从 Java 转换来的插件把它所知道的一切都放在那块内存中，因此在新的实例里它什么也不会做，也不会报告故障。所以它之后的调用都会出现故障，直到你重新加载它，或故障次数达到上限而将它停用。
 
 [存储世界](../../../../../docs/plugins/STORAGE.md)的插件用一个单独的实例处理存储调用，与它的其他调用分开。存储调用发生故障时，无论插件是原生的还是 WebAssembly 的，这个实例都会被关闭，服务器会打开一个新的实例。
+
+被停止的 [live 实例](live-instance.md#faults)会失去内存并重新开始。
 
 当协议转换插件在处理某一帧时发生故障，日志行和报告还会说明它当时在处理什么：数据包、玩家以及数据包正文的大小，例如 `in play/minecraft:container_set_content to Steve, 214312 bytes`。来自旧版客户端的数据包以其在该客户端协议中的编号表示。
 

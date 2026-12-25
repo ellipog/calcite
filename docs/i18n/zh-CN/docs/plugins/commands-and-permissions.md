@@ -111,7 +111,7 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 | `args` | 命令的参数列表，最多 16 个。 |
 | `optional_from` | 第一个可以省略的参数的索引；没有可省略的参数时，为参数的数量。 |
 | `permission` | 所需的节点，或空字符串。 |
-| `scope` | `"region"` 表示只有玩家能运行，在其所在区域中运行；`"global"` 表示在全局实例中运行，控制台和 RCON 也能运行。 |
+| `scope` | `"region"` 表示只有玩家能运行，在其所在区域中运行；`"global"` 表示在全局实例中运行，控制台和 RCON 也能运行；`"live"` 与之相同，但在插件的 [live 实例](live-instance.md#the-calls-it-gets)中运行。 |
 | `replace` | 布尔值，用于拥有 `whole_world` 的插件：即使原版已有 `/<name>` 也占用它，与 Bukkit 插件的命令一样。此时原版命令为 `/minecraft:<name>`，函数仍照旧使用它。Calcite 自己的名称不能占用。 |
 
 命令调用返回 `COMMAND_ANSWER_UNKNOWN` 时，表示对发送者来说没有这个命令，服务器会像对待未知命令那样回答。
@@ -163,7 +163,7 @@ impl Part for KitCommand {
 | `default: Access.Op, level: n` | `op_level_1` 到 `op_level_4` | 等级 `n` 及以上的管理员。未给出 `level` 时为 1。 |
 | `default: Access.Nobody` | `nobody` | 任何人都没有，直到权限提供者授予。 |
 
-声明了权限提供者的插件可以为任何玩家授予或拒绝任何节点。提供者无意见时，使用默认值。见[提供者](providers.md)。没有任何插件注册的节点只有等级 4 的管理员拥有。
+声明了权限提供者的插件可以为任何玩家授予或拒绝任何节点。设为 `require-trusted-plugins=true` 时，权限提供者对 Minecraft 命令的授予只有在插件同时拥有 `session_op` 时才有效，拒绝则始终有效。提供者无意见时，使用默认值。见[提供者](providers.md)。没有任何插件注册的节点只有等级 4 的管理员拥有。要授予 Minecraft 命令的提供者应在其 `plugin.toml` 中申请 `session_op`。
 
 带有 `requires` 的命令不会出现在发送给缺少该节点的玩家的命令树中，这些玩家也无法运行它。当玩家可用的内容发生变化时（注册了节点、插件加载或卸载、权限提供者通过 `permission_invalidate` 通知，或玩家的管理员等级变化），服务器会向其发送新的命令树。控制台和 RCON 可以运行所有全局命令，不论其节点，但不能运行任何区域命令。
 

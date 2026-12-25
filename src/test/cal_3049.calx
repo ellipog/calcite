@@ -1,0 +1,564 @@
+/// Checks that the saver goes on with the rescue journal while a full save's files are written, and what
+/// waits for them (CAL-3049, D2647). `cal_3004` has the journal's own side of it.
+///
+/// The files are held back till a test lets them go, so all it does meanwhile comes between the two
+/// steps of the full save's base. The world a crash leaves is copied and recovered, and must hold what
+/// the last synced batch did.
+///
+/// - `goes_on`: batches and a prune are done meanwhile, and nothing's answered before the files are.
+/// - `rejoins`: a join waits for a file of its player's that they didn't leave with (D2664).
+/// - `leaves`: one who leaves is in the journal at once, and their file waits.
+/// - `second`: so does the next full save.
+/// - `waited_for`: a flush, the crash keeper and a clean stop end only once the files are written. So
+///   does letting go of a closed world, which changes nothing else the journal holds (D2610).
+/// - `fails`: a file that can't be written waits and is written later, and the journal keeps what goes in
+///   it till then. A newer save of the same file that came meanwhile is the one that's written.
+/// - `level_fails`: so is a `level.dat`, as the newest there is by then, which the next start knows.
+/// - `level_twice`: with two in one batch, the newer one is written.
+/// - `broken`: a batch that can't be synced meanwhile is tried again once the files are written, and
+///   loses nothing older, nor the world's `level.dat`.
+module test.cal_3049
+
+import java.uuid.{Uuid}
+import nbt.tag.{Accounter, Tag}
+import protocol.ids.{DATA_VERSION}
+import resources.identifier.{Identifier}
+import server.log.{Entry}
+import server.saving.{Save, Saving}
+import std.fs.{copy_dir_all, exists, make_dir_all, read, remove_dir_all, remove_file, rename, temp_dir, write}
+import std.net.{Net}
+import std.thread.{Task, sleep}
+import std.time.{Instant}
+import storage.players.{PlayerFiles}
+import storage.rescue.{JournalSetup, Recovery, journal_files, read_journal, recover}
+import storage.world.{gzipped, read_compressed}
+
+const ALEX: str = "069a79f4-44e9-4726-a5be-fca90e38aaf5"
+const SAM: str = "853c80ef-3c37-49fd-aa49-938b674adae6"
+const LEVEL: str = "level.dat"
+const SCORES: str = "data/minecraft/scoreboard.dat"
+const MOON: str = "dimensions/ridge/moon/data/minecraft/raids.dat"
+
+fn player_file(id: str) -> String { return "players/data/{id}.dat" }
+
+fn compound(entries: List<(str, Tag)>) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    for (k, v) in entries { m.insert(String(k), v.copy()) }
+    return Tag.Compound(m)
+}
+
+fn player(id: str, n: i32) -> Save {
+    let uuid = Uuid.parse(String(id)) ?? panic("cal_3049: the player's ID")
+    return Save.Player(uuid, String("Player"), Shared(compound([("UUID", Tag.IntArray(uuid.ints())), ("DataVersion", Tag.Int(DATA_VERSION)), ("n", Tag.Int(n))])))
+}
+
+fn level(n: i32) -> Tag {
+    return compound([("LevelName", Tag.Str(String("world"))), ("DataVersion", Tag.Int(DATA_VERSION)), ("n", Tag.Int(n))])
+}
+
+// The number `n` anywhere in the file at `path`, or none where there's no file.
+fn number_in(path: String) -> i32? {
+    if not exists(path) { return none }
+    var accounter = Accounter.unlimited()
+    let root = read_compressed(path, mut accounter)!
+    if let Tag.Int(n) = root.find("n") { return some(n) }
+    for key in ["Data", "data"] {
+        if let Tag.Compound(inner) = root.find(key) {
+            if let Tag.Int(n) = inner.find("n") { return some(n) }
+        }
+    }
+    panic("cal_3049: {path} has no number")
+}
+
+// Lets go of what it holds after 50 ms, by when the test waits for it.
+struct Later {
+    go: Sender<bool>
+}
+
+impl Task for Later {
+    fn run(own self) {
+        var me = self
+        unsafe { sleep(50000000) }
+        me.go.send(true)
+    }
+}
+
+fn later(go: own Sender<bool>) -> Thread { return unsafe { Thread.spawn(Later { go: go }) } }
+
+struct Rig {
+    dir: String
+    saving: Saving
+    net: Net
+    tick: u64 = 0
+    // What the saver logged.
+    said: List<String> = []
+}
+
+impl Rig {
+    // A world at 1, with a full save done.
+    fn start(dir: String) -> Rig {
+        make_dir_all("{dir}/world/players/data")!
+        make_dir_all("{dir}/world/data/minecraft")!
+        write("{dir}/world/{LEVEL}", gzipped(compound([("Data", level(0))])))!
+        let net = Net.new()!
+        var saving = Saving.start(PlayerFiles { folder: "{dir}/world/players/data" }, "{dir}/world", net.waker()!)
+        saving.open_journal(JournalSetup { folder: "{dir}/rescue", level: String("world"), max_bytes: 268435456, id: String("0011"), started_ms: 5, prefix: String("journal"), merge_from: 0 })
+        var rig = Rig { dir: dir.copy(), saving: saving, net: net }
+        rig.full(1)
+        rig.done()
+        rig.in_world(1, 1)
+        return rig
+    }
+
+    // A full save's files, all at `n`, and its base, as one.
+    fn full(mut self, n: i32) {
+        self.tick += 20
+        self.saving.tick = self.tick
+        self.saving.hold()
+        self.saving.save(player(ALEX, n))
+        self.saving.save(Save.Level(level(n)))
+        self.saving.save(Save.Data(Identifier { namespace: "minecraft", path: "scoreboard" }, compound([("n", Tag.Int(n))])))
+        self.saving.base()
+        self.saving.release()
+    }
+
+    // A batch for the journal alone, with the player at `n`.
+    fn snapshot(mut self, n: i32) {
+        self.tick += 20
+        self.saving.snapshot(self.tick, [player(ALEX, n)], batch_seq: self.tick)
+    }
+
+    // As a server hands one over every quarter second, `level.dat` with it.
+    fn ticks(mut self, n: i32) {
+        self.tick += 20
+        self.saving.snapshot(self.tick, [player(ALEX, n), Save.Level(level(n))], batch_seq: self.tick)
+    }
+
+    fn take(mut self) {
+        for lines in self.saving.take_done() {
+            for e in lines { self.said.push(e.message.copy()) }
+        }
+    }
+
+    // Waits for all of it, which logs nothing.
+    fn done(mut self) {
+        self.saving.wait()
+        self.take()
+        assert(self.said.is_empty(), "cal_3049: {self.dir}: the saver logged {self.said}")
+        assert(self.saving.away() == 0, "cal_3049: {self.dir}: {self.saving.away()} left once it's all done")
+    }
+
+    // The last number the journal has for the file `key`.
+    fn journaled(self, key: String) -> i32? {
+        var out: i32? = none
+        for (_, file) in journal_files("{self.dir}/rescue", String("journal")) {
+            // One that goes as this reads it holds nothing that a later one lacks.
+            let bytes = match read(file) {
+                ok(b) => b,
+                err(_) => continue,
+            }
+            for b in read_journal(bytes).batches {
+                for r in b.records {
+                    if r.key != key { continue }
+                    write("{self.dir}/record", r.payload.copy())!
+                    out = number_in("{self.dir}/record")
+                }
+            }
+        }
+        return out
+    }
+
+    // Waits till the journal has `key` at `n`, and is done with all that was handed over.
+    fn synced(mut self, key: String, n: i32) {
+        let start = unsafe { Instant.now() }
+        while self.journaled(key) != some(n) or self.saving.busy() {
+            self.take()
+            let passed = unsafe { Instant.now() }.secs_since(start)
+            assert(passed < 60.0, "cal_3049: {self.dir}: after {passed:.0} seconds the journal has {key} at {self.journaled(key)}, not {n}, and busy is {self.saving.busy()}")
+            unsafe { sleep(1000000) }
+        }
+    }
+
+    // Waits till the journal has `key` at `n`, whatever else the saver waits for by then.
+    fn reaches(self, key: String, n: i32) {
+        let start = unsafe { Instant.now() }
+        while self.journaled(key) != some(n) {
+            assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "cal_3049: {self.dir}: with the files not written the journal has {key} at {self.journaled(key)}, not {n}")
+            unsafe { sleep(1000000) }
+        }
+    }
+
+    // Waits till the saver has logged `count` lines, which it may do by itself.
+    fn logs(mut self, count: usize) {
+        let start = unsafe { Instant.now() }
+        while self.said.len() < count {
+            self.take()
+            assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "cal_3049: {self.dir}: the saver logged only {self.said}")
+            unsafe { sleep(1000000) }
+        }
+    }
+
+    // A player who leaves with their file at `n`, which goes in the journal first.
+    fn leave(mut self, id: str, n: i32) {
+        self.tick += 20
+        self.saving.snapshot(self.tick, [], live: [player(id, n)])
+    }
+
+    // The world has the player at `alex`, and `level.dat` and the scoreboard at `rest`.
+    fn in_world(self, alex: i32, rest: i32) { holds("{self.dir}/world", "the world", alex, rest, rest) }
+
+    // The next start after a crash now has the player at `alex`, and the others at `rest`.
+    fn crash(self, alex: i32, rest: i32) { self.crash_with(alex, rest, rest) }
+
+    // The same with `level.dat` at `root` and the scoreboard at `scores`.
+    fn crash_with(self, alex: i32, root: i32, scores: i32) {
+        let case = "{self.dir}/crash"
+        copy_dir_all("{self.dir}/world", "{case}/world")!
+        copy_dir_all("{self.dir}/rescue", "{case}/rescue")!
+        var lines = List<Entry>()
+        match recover("{case}/rescue", "{case}/world", String("world"), String("2026-12-23_20-00-00"), none, mut lines) {
+            // With nothing, the world has it all, as is checked below.
+            Recovery.Done(_) | Recovery.Matched | Recovery.Nothing => {},
+            Recovery.Refused(why) => panic("cal_3049: {self.dir}: refused after a crash: {why}"),
+            Recovery.Retry(why) => panic("cal_3049: {self.dir}: retry after a crash: {why}"),
+        }
+        holds("{case}/world", "{self.dir} after a crash", alex, root, scores)
+        remove_dir_all(case)!
+    }
+
+    // What a prune by the full save numbered `gen` answers, which it does with the files still held back.
+    fn prune(mut self, gen: u64) -> bool {
+        var reply = self.saving.prune(gen) ?? panic("cal_3049: no journal to prune")
+        let start = unsafe { Instant.now() }
+        loop {
+            if let said = reply.next() { return said }
+            assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "cal_3049: {self.dir}: a prune waits for the files")
+            unsafe { sleep(1000000) }
+        }
+    }
+
+    // The numbers of the journal's files.
+    fn names(self) -> List<u64> {
+        var out = List<u64>()
+        for (n, _) in journal_files("{self.dir}/rescue", String("journal")) { out.push(n) }
+        return out
+    }
+
+    fn files(self) -> usize { return self.names().len() }
+
+    // A clean stop, after which there's no journal.
+    fn stop(mut self) {
+        self.saving.clean()
+        self.done()
+        assert(self.files() == 0, "cal_3049: {self.dir}: a clean stop leaves {self.files()} journal files")
+    }
+}
+
+fn holds(world: String, what: String, alex: i32, root: i32, scores: i32) {
+    let found = [number_in("{world}/{player_file(ALEX)}"), number_in("{world}/{LEVEL}"), number_in("{world}/{SCORES}")]
+    assert(found == [some(alex), some(root), some(scores)], "cal_3049: {what} has the player, level.dat and the scoreboard at {found}, not {alex}, {root} and {scores}")
+}
+
+fn goes_on(dir: String) {
+    var w = Rig.start(dir)
+    w.snapshot(2)
+    w.done()
+    _ = w.saving.take_journal_durable()
+    var go = w.saving.pause_files()
+    w.full(3)
+    w.synced(player_file(ALEX), 3)
+    w.crash(3, 3)
+    for n in 4..7 {
+        w.snapshot(n)
+        w.synced(player_file(ALEX), n)
+        w.crash(n, 3)
+    }
+    w.in_world(1, 1)
+    // What the first full save handed the chunk threads is on the disk.
+    let before = w.files()
+    assert(w.prune(1) and w.files() < before, "cal_3049: {dir}: a prune left {w.files()} of {before} files")
+    w.crash(6, 3)
+    w.take()
+    assert(w.saving.away() == 8, "cal_3049: {dir}: with the files not written {w.saving.away()} of 8 aren't answered")
+    assert(w.saving.take_journal_durable() == 0, "cal_3049: {dir}: the entity threads were told before the files were written")
+    go.send(true)
+    w.done()
+    w.in_world(3, 3)
+    assert(w.saving.take_journal_durable() == w.tick, "cal_3049: {dir}: the entity threads weren't told of the last batch")
+    w.crash(6, 3)
+    w.full(7)
+    assert(w.prune(2), "cal_3049: {dir}: the prune after the next full save left something")
+    w.done()
+    w.in_world(7, 7)
+    w.crash(7, 7)
+    w.stop()
+}
+
+fn rejoins(dir: String) {
+    var w = Rig.start(dir)
+    let go = w.saving.pause_files()
+    w.full(2)
+    w.synced(player_file(ALEX), 2)
+    let id = Uuid.parse(String(ALEX)) ?? panic("cal_3049: the player's ID")
+    assert(w.saving.has_pending_player_save(id), "cal_3049: {dir}: a file that isn't written counts as written")
+    let thread = later(go)
+    w.saving.wait_player(id)
+    assert(number_in("{dir}/world/{player_file(ALEX)}") == some(2), "cal_3049: {dir}: a player joins before their file is written")
+    thread.join()
+    w.done()
+    w.stop()
+}
+
+fn leaves(dir: String) {
+    var w = Rig.start(dir)
+    var go = w.saving.pause_files()
+    w.full(2)
+    w.synced(player_file(ALEX), 2)
+    w.leave(SAM, 7)
+    w.reaches(player_file(SAM), 7)
+    assert(number_in("{dir}/world/{player_file(SAM)}") == none, "cal_3049: {dir}: a player's file was written before those of the full save")
+    w.crash(2, 2)
+    go.send(true)
+    w.done()
+    w.in_world(2, 2)
+    assert(number_in("{dir}/world/{player_file(SAM)}") == some(7), "cal_3049: {dir}: the player who left wasn't saved")
+    w.stop()
+}
+
+fn second(dir: String) {
+    var w = Rig.start(dir)
+    var first = w.saving.pause_files()
+    w.full(2)
+    w.synced(player_file(ALEX), 2)
+    // Without it the journal is written again at the next full save, with the files waited for.
+    assert(w.prune(1), "cal_3049: {dir}: the prune after the first full save left something")
+    var next = w.saving.pause_files()
+    w.full(3)
+    w.reaches(player_file(ALEX), 3)
+    w.in_world(1, 1)
+    w.crash(3, 3)
+    first.send(true)
+    // The first one's five answers, its prune's among them.
+    let start = unsafe { Instant.now() }
+    while w.saving.away() > 4 {
+        assert(unsafe { Instant.now() }.secs_since(start) < 120.0, "cal_3049: {dir}: the first full save isn't done, with {w.saving.away()} left")
+        w.take()
+        unsafe { sleep(1000000) }
+    }
+    w.snapshot(4)
+    w.synced(player_file(ALEX), 4)
+    w.in_world(2, 2)
+    w.crash(4, 3)
+    next.send(true)
+    w.done()
+    w.in_world(3, 3)
+    assert(w.prune(2), "cal_3049: {dir}: the prune after the second full save left something")
+    w.done()
+    w.crash(4, 3)
+    w.stop()
+}
+
+enum Wait {
+    Flush
+    CrashKeeper
+    ForgetWorld
+    Stop
+}
+
+fn waited_for(dir: String, by: Wait) {
+    var w = Rig.start(dir)
+    let go = w.saving.pause_files()
+    w.full(2)
+    w.snapshot(3)
+    w.synced(player_file(ALEX), 3)
+    if by == Wait.ForgetWorld {
+        w.tick += 20
+        w.saving.snapshot(w.tick, [Save.DimensionData(Identifier { namespace: "ridge", path: "moon" }, Identifier { namespace: "minecraft", path: "raids" }, compound([("n", Tag.Int(1))]))], batch_seq: w.tick)
+        w.synced(String(MOON), 1)
+    }
+    let thread = later(go)
+    match by {
+        Wait.Flush => {
+            let said = w.saving.flush_status()
+            assert(said == (true, true), "cal_3049: {dir}: a flush said {said}")
+            w.in_world(2, 2)
+        },
+        Wait.CrashKeeper => {
+            var flusher = w.saving.flusher()
+            var reply = flusher.ask()
+            assert(reply.wait() == some(true), "cal_3049: {dir}: the crash keeper was told no")
+            w.in_world(2, 2)
+        },
+        Wait.ForgetWorld => {
+            var flusher = w.saving.flusher()
+            if let err(why) = flusher.forget_world(String("dimensions/ridge/moon")) { panic("cal_3049: {dir}: {why}") }
+            w.in_world(2, 2)
+            assert(w.journaled(String(MOON)) == none, "cal_3049: {dir}: the closed world is still in the journal")
+            w.crash(3, 2)
+        },
+        Wait.Stop => {},
+    }
+    w.stop()
+    w.in_world(2, 2)
+    thread.join()
+}
+
+fn fails(dir: String, newer: bool) {
+    var w = Rig.start(dir)
+    var go = w.saving.pause_files()
+    w.full(2)
+    if newer { w.leave(ALEX, 3) } else { w.snapshot(3) }
+    w.reaches(player_file(ALEX), 3)
+    // Their folder's place has a file.
+    let players = "{dir}/world/players/data"
+    rename(players.copy(), "{players}-moved")!
+    write(players.copy(), [1u8])!
+    go.send(true)
+    w.saving.wait()
+    w.take()
+    assert(w.said.len() == 2 and w.said[0].contains("Failed to save player data") and w.said[1].contains("Couldn't write to the world folder"), "cal_3049: {dir}: a file that can't be written logged {w.said}")
+    w.said = []
+    assert(w.saving.kept_for_test().files == 1, "cal_3049: {dir}: {w.saving.kept_for_test().files} files wait to be written, not 1")
+    assert(not w.prune(1), "cal_3049: {dir}: the entity threads may let go while a file waits")
+    remove_file(players.copy())!
+    rename("{players}-moved", players.copy())!
+    w.crash(3, 2)
+    // It's tried again by itself.
+    w.logs(1)
+    assert(w.said.len() == 1 and w.said[0].contains("is now written"), "cal_3049: {dir}: a file that's written after all logged {w.said}")
+    w.said = []
+    w.in_world(if newer { 3 } else { 2 }, 2)
+    w.crash(3, 2)
+    w.full(4)
+    w.done()
+    w.in_world(4, 4)
+    assert(w.prune(2), "cal_3049: {dir}: the prune after the next full save left something")
+    w.done()
+    w.crash(4, 4)
+    w.stop()
+}
+
+// `level.dat` can't be written with the others, and can be later, with `more` batches between or none. Each
+// batch has a newer one, as a server's do, and the next start must know the one the world has at any time,
+// or a crash would lose everything since the full save before.
+fn level_fails(dir: String, more: bool) {
+    var w = Rig.start(dir)
+    var go = w.saving.pause_files()
+    w.full(2)
+    w.ticks(3)
+    w.synced(String(LEVEL), 3)
+    // The place of its backup has a folder that can't be removed.
+    let backup = "{dir}/world/level.dat_old"
+    if exists(backup.copy()) { remove_file(backup.copy())! }
+    make_dir_all("{backup}/kept")!
+    go.send(true)
+    w.saving.wait()
+    w.take()
+    w.said = []
+    assert(w.saving.kept_for_test().files == 1 and number_in("{dir}/world/{LEVEL}") == some(1), "cal_3049: {dir}: level.dat doesn't wait to be written")
+    w.crash_with(3, 3, 2)
+    var newest = 3
+    if more {
+        for n in 4..6 {
+            w.ticks(n)
+            w.done()
+            w.crash_with(n, n, 2)
+        }
+        newest = 5
+    }
+    remove_dir_all(backup)!
+    w.logs(1)
+    assert(w.said.len() == 1 and w.said[0].contains("is now written"), "cal_3049: {dir}: level.dat written after all logged {w.said}")
+    w.said = []
+    w.crash_with(newest, newest, 2)
+    assert(number_in("{dir}/world/{LEVEL}") == some(newest), "cal_3049: {dir}: the world has level.dat at {number_in("{dir}/world/{LEVEL}")}, not the newest, {newest}")
+    for n in 6..8 {
+        w.ticks(n)
+        w.done()
+        w.crash_with(n, n, 2)
+    }
+    w.full(8)
+    w.done()
+    w.in_world(8, 8)
+    w.crash(8, 8)
+    w.stop()
+}
+
+// A `level.dat` to be written is in one batch with a newer one, while the files of the full save before are
+// being written. The file the journal then goes on in names the full save's, so of those two the next start
+// knows only the newer one.
+fn level_twice(dir: String) {
+    var w = Rig.start(dir)
+    var go = w.saving.pause_files()
+    w.full(2)
+    w.synced(String(LEVEL), 2)
+    w.saving.hold()
+    w.saving.save(Save.Level(level(3)))
+    w.ticks(4)
+    w.saving.release()
+    w.reaches(String(LEVEL), 4)
+    go.send(true)
+    w.done()
+    w.crash_with(4, 4, 2)
+    assert(number_in("{dir}/world/{LEVEL}") == some(4), "cal_3049: {dir}: the world has level.dat at {number_in("{dir}/world/{LEVEL}")}, not the newer one of its batch, 4")
+    w.stop()
+}
+
+fn broken(dir: String, leaving: bool) {
+    var w = Rig.start(dir)
+    var go = w.saving.pause_files()
+    w.full(2)
+    w.synced(player_file(ALEX), 2)
+    w.saving.fail_next_journal_sync()
+    // Its bytes are in the file, only not synced, so a crash may leave it.
+    w.snapshot(3)
+    w.synced(player_file(ALEX), 3)
+    // It's tried again a second later, but only once the files are written, as is one with a file of its own.
+    let before = w.names()
+    // As one, so nothing's handed over after the files are written that could bring the next try.
+    w.saving.hold()
+    if leaving { w.leave(SAM, 7) }
+    w.snapshot(4)
+    w.saving.release()
+    unsafe { sleep(1300000000) }
+    assert(w.names() == before and w.journaled(player_file(ALEX)) == some(3), "cal_3049: {dir}: with the files not written a broken journal went from {before} to {w.names()}, with the player at {w.journaled(player_file(ALEX))}")
+    w.crash(3, 2)
+    assert(number_in("{dir}/world/{player_file(SAM)}") == none, "cal_3049: {dir}: a file was written before the journal had it")
+    go.send(true)
+    w.logs(2)
+    assert(w.said.len() == 2, "cal_3049: {dir}: a batch that couldn't be written logged {w.said}")
+    w.said = []
+    w.done()
+    w.in_world(2, 2)
+    w.crash(4, 2)
+    assert(number_in("{dir}/world/{player_file(SAM)}") == (if leaving { some(7) } else { none }), "cal_3049: {dir}: the player who left has {number_in("{dir}/world/{player_file(SAM)}")} in their file")
+    w.snapshot(5)
+    w.done()
+    w.crash(5, 2)
+    w.full(6)
+    w.done()
+    w.in_world(6, 6)
+    w.crash(6, 6)
+    w.stop()
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    goes_on("{dir}/on")
+    rejoins("{dir}/rejoins")
+    leaves("{dir}/leaves")
+    second("{dir}/second")
+    waited_for("{dir}/flush", Wait.Flush)
+    waited_for("{dir}/keeper", Wait.CrashKeeper)
+    waited_for("{dir}/forgets", Wait.ForgetWorld)
+    waited_for("{dir}/stop", Wait.Stop)
+    fails("{dir}/fails", false)
+    fails("{dir}/fails-newer", true)
+    level_fails("{dir}/level-fails", false)
+    level_fails("{dir}/level-fails-later", true)
+    level_twice("{dir}/level-twice")
+    broken("{dir}/broken", false)
+    broken("{dir}/broken-leaves", true)
+    remove_dir_all(dir)!
+    println("ok")
+}

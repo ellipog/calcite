@@ -931,7 +931,7 @@ Et skrivebeskyttet varsel til eieren av en meny som følges. De vanlige håndter
 | `button` | `i32` | nei | Museknappen eller tasten for hotbaren. Valgfritt. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nei | Hva klikket gjør. Valgfritt. |
 | `carried` | `item` | nei | Stabelen på markøren. Utelates hvis den er tom. Valgfritt. |
-| `inventory` | [`handle:inventory`](README.md#handles) | nei | Et skrivebeskyttet øyeblikksbilde i samme rekkefølge som plassene i menyen. Det er bare gyldig under denne callbacken. Valgfritt. |
+| `inventory` | [`handle:inventory`](README.md#handles) | nei | Et skrivebeskyttet øyeblikksbilde i samme rekkefølge som plassene i menyen. Det er bare gyldig under denne callbacken. Ved `click` kommer plassene i menyen først, så spillerens. Ved `closed` er det bare menyens egne, og bare hvis spillere kunne flytte items i den. Valgfritt. |
 
 ## block_break_check
 
@@ -1036,7 +1036,7 @@ Før en spiller bruker et item uten å sikte handlingen mot en blokk eller en en
 | `item` | `item` | nei | Stabelen. |
 | `sneaking` | `bool` | nei | Om serveren oppfatter at spilleren sniker. |
 | `handled` | `bool` | ja | Sett true for å erstatte vanlig bruk. Serveren beholder itemet og bruker bare den angitte ventetiden. |
-| `cooldown_ticks` | `i32` | ja | Ved erstattet bruk betyr 0 ingen ventetid og 1 til 72000 antall tick for itemets vanlige gruppe. |
+| `cooldown_ticks` | `i32` | ja | 1 til 72000 starter en ventetid på så mange tick for itemets vanlige gruppe, enten bruken erstattes eller ikke. Den starter når bruken starter, og erstatter itemets egen ventetid. 0 starter ingen, og vanlig bruk beholder itemets egen. |
 
 ## player_crafted
 
@@ -1217,3 +1217,34 @@ Nivået til en spiller er ikke lenger det pluginene sist kjente til, uansett år
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `old_level` | `i32` | nei | Det forrige nivået. |
 | `new_level` | `i32` | nei | Nivået nå. |
+
+## world_state_change
+
+Tiden i en verden ble flyttet, klokken startet eller stoppet, eller været, vanskelighetsgraden, PvP eller mobbene som dukker opp er ikke lenger som før, uansett årsak. At tiden går, utløser den ikke. Leveres ved neste plugin-barriere i den rekkefølgen ting ble endret, én hendelse for hver verden og hvert felt, der endringer i mellomtiden er slått sammen. `weather_change` kan avvise været på forhånd.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 80 | 1.23 | global | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `what` | [`enum:WorldStateField`](types.md#worldstatefield) | nei | Hva som ble endret. |
+| `cause` | [`enum:StateCause`](types.md#statecause) | nei | Hva som endret det, det siste der det var flere. |
+| `before` | `i64` | nei | Verdien før, slik `what` angir. |
+| `after` | `i64` | nei | Verdien det ble endret til. En klokke som går, kan ha gått videre siden. |
+
+## game_rule_change
+
+En spillregel har fått en ny verdi. Leveres ved neste plugin-barriere, i rekkefølge sammen med `world_state_change`, der endringer i mellomtiden er slått sammen. Å sette en regel til verdien den allerede har, utløser den ikke.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 81 | 1.23 | global | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `rule` | `str` | nei | Regelens ID, for eksempel `minecraft:keep_inventory`. |
+| `cause` | [`enum:StateCause`](types.md#statecause) | nei | Hva som endret den, det siste der det var flere. |
+| `before` | `str` | nei | Verdien før: `true`, `false` eller et heltall. |
+| `after` | `str` | nei | Verdien nå. |

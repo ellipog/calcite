@@ -5,7 +5,7 @@ description: Cómo encontrar y crear mundos, cambiar sus bordes y reglas, leer y
 
 # Mundos y bloques
 
-Un plugin identifica a un mundo con un handle `World`, uno por cada dimensión cargada. Las llamadas de bloques reciben un mundo y una `BlockPos` de la región que llama, y los bloques son IDs en tiempo de ejecución de estados de bloque, como en [Generación de mundos](worldgen.md).
+Un plugin identifica a un mundo con un handle `World`, uno por cada dimensión cargada. Las llamadas de bloques reciben un mundo y una `BlockPos` de la región que llama, y los bloques son IDs en tiempo de ejecución de estados de bloque, como en [Generación de mundos](worldgen.md). Para máquinas cuyos cambios dependen unos de otros dentro de un tick, un plugin nativo puede tener una [instancia live](live-instance.md), que cambia bloques de cualquier mundo al instante.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -48,7 +48,7 @@ Cada llamada solo pone en cola el trabajo, que se hace fuera del tick. Conserva 
 
 | Llamada | Hace | Falla con |
 | --- | --- | --- |
-| `world_create(name, settings)` | Crea un mundo en el espacio de nombres del plugin, o abre el que ya está guardado con ese nombre. Devuelve un handle que empieza pendiente. | `denied` para el espacio de nombres de otro plugin. `bad_argument` para un nombre de más de 255 bytes o que no puede ser una carpeta, o para unos ajustes a los que les falta una clave o que tienen una del tipo equivocado. `conflict` para un mundo que está cargado o en camino. `unsupported` para un `source` con otro `storage`. `wrong_phase` durante la carga o en una llamada de servicio. |
+| `world_create(name, settings)` | Crea un mundo en el espacio de nombres del plugin, o abre el que ya está guardado con ese nombre. Devuelve un handle que empieza pendiente. | `denied` para el espacio de nombres de otro plugin. `bad_argument` para un nombre de más de 255 bytes o que no puede ser una carpeta, o para unos ajustes a los que les falta una clave o que tienen una del tipo equivocado. `conflict` para un mundo que está cargado o en camino. `unsupported` para un `source` con otro `storage`. `wrong_phase` durante la carga, en una llamada de servicio o en un manejador de eventos que se ejecuta durante una [llamada live](live-instance.md). |
 | `world_open_state(world)` | `WORLD_OPEN_STATE_PENDING`, `WORLD_OPEN_STATE_READY` o `WORLD_OPEN_STATE_FAILED`, según el último límite de tick. El motivo de un fallo está en el registro del servidor. Un mundo que no está listo no se encuentra por nombre. | `stale_handle` para un handle que no es de estos o un mundo que ya no existe. |
 | `world_unload(world, save)` | Guarda y descarga un mundo que creó el plugin. `save` debe ser true. Falla con `pending` hasta que termina: vuelve a llamarla en ticks posteriores. | `conflict` mientras hay un jugador en el mundo o el mundo sigue cargando o guardando chunks. No se mueve a nadie, así que teletransporta a los jugadores fuera y vuelve a llamarla. `bad_argument` cuando `save` es false. `denied` para el mundo de otro plugin. `io_error` cuando no se pudo guardar. |
 | `world_snapshot(world)` | Guarda y descarga el mundo, y luego conserva una copia de él en lugar de la anterior. | Como `world_unload`, y consulta más abajo. |
@@ -130,9 +130,17 @@ Para clonar una plantilla, configura `world-templates` en `calcite.properties` c
 
 ### Instantáneas, restauración y eliminación {#snapshots-rollback-and-deletion}
 
-`world_snapshot`, `world_rollback` y `world_delete` solo funcionan con `rescue-journal=false` en `calcite.properties`. Por defecto es `true`, y entonces fallan con `unsupported`, igual que para un mundo en el almacenamiento de un plugin. El mundo tiene que ser uno que haya creado el servidor, desde cero o a partir de una plantilla: una carpeta que ya estaba ahí falla con `conflict`. También falla así un mundo con jugadores o con trabajo en curso, o uno que tiene en espera otra de estas operaciones o una descarga.
+`world_snapshot`, `world_rollback` y `world_delete` fallan con `unsupported` para un mundo en el almacenamiento de un plugin. El mundo tiene que ser uno que haya creado el servidor, desde cero o a partir de una plantilla: una carpeta que ya estaba ahí falla con `conflict`. También falla así un mundo con jugadores o con trabajo en curso, o uno que tiene en espera otra de estas operaciones o una descarga.
 
 Cada una falla con `pending` hasta que termina, así que vuelve a llamar a la misma en ticks posteriores. Después, el handle ya no sirve. Abre otra vez el mundo por nombre con `world_create` para obtener uno nuevo.
+
+Con `io_error` no se pierde nada. Un mundo que no se pudo guardar sigue abierto. Uno cuyos archivos no se pudieron cambiar está como estaba, pero cerrado, así que ábrelo por nombre para seguir usándolo. El motivo está en el registro del servidor. Mientras el servidor no pueda escribir algo que guardó antes, como con el disco lleno, estas llamadas dan `io_error`, hasta que pueda. También lo dan mientras un [plugin de almacenamiento](../../../../../docs/plugins/STORAGE.md) rechace un guardado, hasta que lo acepte.
+
+Son seguras con `rescue-journal=true`, el valor por defecto. Antes de eliminar o restaurar un mundo, el diario descarta lo que guarda de él, así que un cierre inesperado posterior no puede traerlo de vuelta ni escribir en él chunks más recientes. Si el cierre inesperado ocurre antes de que cambien los archivos del mundo, este queda como estaba al cerrarse. Si el servidor no pudo eliminar un archivo más antiguo del diario, `world_delete` y `world_rollback` fallan con `conflict` y dejan el mundo abierto. El siguiente guardado completo vuelve a intentar eliminar ese archivo.
+
+Para ello, el servidor vuelve a escribir el diario sin ese mundo, fuera del tick. En la máquina donde se midió, tardó hasta un cuarto de segundo con un diario de 32 MiB, alrededor de un segundo con uno de 256 MiB, el tamaño a partir del cual se fusionan sus archivos por defecto, y de dos a tres segundos con uno de 500 MiB, más o menos lo máximo que ocupa. Con la CPU y el disco ocupados puede tardar varias veces más. Hasta que termina, descargar otro mundo o hacer una de estas llamadas para él hace esperar al tick. Si vas a eliminar o restaurar varios mundos, espera a que termine uno antes de empezar con el siguiente.
+
+Los [registros guardados](data-and-config.md) del propio plugin no se eliminan ni se restauran con el mundo. Los del mundo y sus chunks se conservan bajo el nombre del mundo, así que un mundo nuevo con el mismo nombre los tiene. Elimina los que no quieras antes de eliminar el mundo, o cuando el nuevo ya esté abierto.
 
 ### Almacenamiento {#storage}
 
@@ -154,7 +162,28 @@ A diferencia del [borde virtual](virtual-objects.md#camera-and-border), el real 
 
 ## Reglas, hora y clima {#rules-time-and-weather}
 
-Estas también se ejecutan en la instancia global sobre cualquier mundo cargado, requieren `world_write` y se aplican en la barrera del tick después de que la llamada termine con éxito:
+Estas leen cualquier mundo cargado, desde una región o la instancia global, y no requieren ninguna capacidad. Llegaron con la API 1.23.
+
+| Llamada | Hace | Falla con |
+| --- | --- | --- |
+| `world_state(world)` | Un `WorldState`: la hora (`time`) del reloj, el día (`day`), la duración del día (`day_length`), la fase lunar (`moon_phase`), la dificultad (`difficulty`) y bits `WORLD_FLAG_` para lluvia, tormenta, PvP, aparición de mobs y más. | `stale_handle` para un mundo que no está cargado, `pending` para uno que aún se está abriendo e `io_error` para uno que no se pudo abrir. `bad_handle` para un handle que no es de un mundo. `wrong_phase` mientras el plugin se carga. |
+| `world_game_rule(world, rule)` | El valor de la regla como lo muestra `/gamerule`: `true`, `false` o un número. `pvp` y `spawn_mobs` son los propios del mundo donde un plugin los haya fijado. | Lo mismo, y `not_found` para una regla que el servidor no tiene. |
+
+Ambas muestran ya lo que la misma llamada cambió con las de abajo, salvo la luna, que sigue la nueva hora una vez aplicada. `WORLD_FLAG_TIME_RUNNING` sigue activo durante `/tick freeze`. `calcite.worlds` responde con ellas a las preguntas habituales:
+
+```calx
+import calcite.{AbiError, GlobalCtx, World}
+import calcite.worlds.{is_night, rule_on}
+
+fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
+    let state = try ctx.world_state(world)
+    return is_night(state) and state.difficulty != 0 and try rule_on(ctx, world, "spawn_mobs")
+}
+```
+
+[`"world_state_change"` y `"game_rule_change"`](events.md#world) avisan a un plugin cuando algo de esto cambia.
+
+Las llamadas que los cambian se ejecutan en la instancia global sobre cualquier mundo cargado, requieren `world_write` y se aplican en la barrera del tick después de que la llamada termine con éxito:
 
 | Llamada | Hace | Falla con |
 | --- | --- | --- |

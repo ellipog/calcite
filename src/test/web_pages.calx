@@ -1207,9 +1207,11 @@ fn players_come_as_before(way: Way) {
     let broken = rig.ask("get /{" ".repeat(110)}")
     rig.closes(broken)
     assert(rig.clients[broken].got.is_empty() and rig.asked.is_empty(), "{name(way)}: {shown(rig.clients[broken].got)}")
-    // Without a route any request but a pack's is a broken packet too.
+    // Without a route any request but a pack's is a broken packet too. Till then the server stays awake.
+    assert(rig.server.has_web(), "{name(way)}: a page doesn't keep the server awake")
     rig.route("/", String())
     rig.settle()
+    assert(not rig.server.has_web(), "{name(way)}: a page that's gone keeps the server awake")
     let post = rig.ask("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n{" ".repeat(100)}")
     rig.closes(post)
     assert(rig.clients[post].got.is_empty(), "{name(way)}: {shown(rig.clients[post].got)}")
@@ -1331,6 +1333,37 @@ fn the_gates_pages_outlive_a_server(way: Way) {
     rig.until(stream, "same")
     if let g = mut rig.gate { g.pages_of(3) }
     rig.closes(stream)
+    rig.end()
+}
+
+// A server stays awake for its pages, so what's left as one sleeps is of a page that's gone, and it ends:
+// the gate's process may put another program in its own place then. The next server's are served again.
+fn a_gate_whose_server_sleeps_has_no_pages(way: Way) {
+    var rig = Rig.new(way)
+    let stream = rig.ask(String(GET))
+    rig.heard(1, "\r\n\r\n")
+    rig.reply(0, String(STREAM))
+    rig.until(stream, "open")
+    if let g = mut rig.gate { g.server_asleep(some(String("\{\}"))) }
+    rig.closes(stream)
+    rig.program_closes(0)
+    let began = unsafe { Instant.now() }
+    loop {
+        if let g = rig.gate {
+            if g.idle() { break }
+        }
+        assert(unsafe { Instant.now() }.secs_since(began) < LONG, "{name(way)}: the gate still has a connection")
+        rig.step()
+    }
+    let there = rig.program_port
+    if let g = mut rig.gate {
+        g.server_up()
+        g.tell_pages(2, hex(table([to(there)]).encode()))
+    }
+    let next = rig.ask(String(GET))
+    rig.heard(2, "\r\n\r\n")
+    rig.reply(1, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+    rig.until(next, "ok")
     rig.end()
 }
 
@@ -1772,19 +1805,22 @@ fn pipes_hold_no_more_than_their_budget() {
     var rig = Rig.new(Way.Pipes, budget: budget)
     let many: usize = 30
     for _ in 0..many { _ = rig.ask_and_sleep(String(GET)) }
-    for i in 0..many {
-        rig.reply(i, "HTTP/1.1 200 OK\r\nContent-Length: 1000000000\r\n\r\n")
-        rig.floods.push((i, 1000 * 65536))
-    }
+    for i in 0..many { rig.reply(i, "HTTP/1.1 200 OK\r\nContent-Length: 1000000000\r\n\r\n") }
     let began = unsafe { Instant.now() }
-    // Thirty who hold what they can don't fit. One that the pages cut off is still offered what the main
-    // thread has for it, for a minute.
+    // Thirty who hold what they can don't fit. They get it a little at a time, each part passed on before
+    // the next: the pages would cut them off themselves if it came faster, and the main thread hold
+    // nothing. One that's cut off there is still offered what the main thread has for it, for a minute.
     while rig.server.pages_serving() > many / 2 {
         assert(unsafe { Instant.now() }.secs_since(began) < LONG, "too many are served: {rig.server.page_state()}, with {rig.server.page_relays_after(0)} bytes at most")
-        rig.step()
+        for i in 0..many {
+            if not rig.asked[i].closed { rig.program.write(rig.asked[i].conn, [b'x'; 65536]) }
+        }
+        rig.settle()
     }
     let kept = rig.server.pages_serving()
-    assert(rig.server.page_relays_after(0) <= budget + SLACK, "{rig.server.page_relays_after(0)} bytes were held, of {budget}")
+    let most = rig.server.page_relays_after(0)
+    assert(most > budget / 2 and most <= budget + SLACK, "{most} bytes were held, of {budget}")
+    for i in 0..many { rig.floods.push((i, 1000 * 65536)) }
     let at = rig.ask(String(GET))
     rig.heard(many + 1, "\r\n\r\n")
     rig.reply(many, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
@@ -1932,8 +1968,10 @@ pub fn main() {
             },
             Way.Port => a_recording_with_pages_replays(way),
             Way.Pipes => a_recording_with_pages_replays(way),
-            Way.Gate => the_gates_pages_outlive_a_server(way),
-            Way.GatePipes => the_gates_pages_outlive_a_server(way),
+            _ => {
+                the_gates_pages_outlive_a_server(way)
+                a_gate_whose_server_sleeps_has_no_pages(way)
+            },
         }
         println("{name(way)} ok in {unsafe { Instant.now() }.secs_since(began):.1} s")
     }

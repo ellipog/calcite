@@ -5,7 +5,7 @@ description: Cómo leer y cambiar los inventarios de los jugadores, crear objeto
 
 # Inventarios
 
-Un plugin obtiene el inventario de un jugador con `player_inventory` y lo lee y escribe de ranura en ranura. Los stacks de objetos cruzan la ABI como NBT, tal como los guarda vanilla: un compuesto con `id`, `count` y `components` opcional. Una ranura vacía son bytes vacíos.
+Un plugin obtiene el inventario de un jugador con `player_inventory` y lo lee y escribe de ranura en ranura. Los stacks de objetos cruzan la ABI como NBT, tal como los guarda vanilla: un compuesto con `id`, `count` y `components` opcional. Una ranura vacía son bytes vacíos. Una [instancia live](live-instance.md#menus) puede abrir menús cuyas ranuras lleva por su cuenta, también para clientes con un mod.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -201,12 +201,13 @@ let worn = try ctx.item_component(edge, damage)    // 5, as NBT
 
 ## Contenedores virtuales {#virtual-containers}
 
-Un plugin puede abrir una pantalla de contenedor sin ningún bloque detrás, para un menú de botones. Los objetos que hay en ella solo se muestran: un clic nunca mueve nada del menú ni del inventario del jugador, y al cerrarla se restaura el cursor. Estas llamadas requieren `virtual` y un jugador de la región que llama.
+Un plugin puede abrir una pantalla de contenedor sin ningún bloque detrás, para un menú de botones. Los objetos que hay en ella solo se muestran: un clic nunca mueve nada del menú ni del inventario del jugador, y al cerrarla se restaura el cursor, salvo que el plugin permita mover objetos en ella. Estas llamadas requieren `virtual` y un jugador de la región que llama.
 
 | Llamada | Hace | Falla con |
 | --- | --- | --- |
 | `inventory_open_virtual(player, menu, title)` | Abre la pantalla cuando la llamada termina con éxito y devuelve su inventario, para llenarlo con `inventory_set` en la misma llamada. `menu` es de `minecraft:generic_9x1` a `minecraft:generic_9x6` (de 9 a 54 ranuras), `minecraft:anvil` (3) o `minecraft:hopper` (5). `title` es un componente de texto. | `unsupported` para otro menú. `bad_handle` para algo que no es un menú. `denied` en un manejador de `"container_open"` o `"container_close"`. `bad_layout` o `bad_argument` para el título. |
 | `inventory_track_virtual(inventory, key)` | En la misma llamada, pide eventos `"virtual_menu"` sobre esta pantalla y devuelve su número de vista. `key` es un número que elige el plugin para distinguir sus menús. | `bad_argument` para una clave negativa. `conflict` cuando la pantalla ya tiene seguimiento. `denied` para la pantalla de otro plugin. |
+| `inventory_set_virtual_interactive(inventory, put, take)` | En la misma llamada, cuando la pantalla ya tiene seguimiento, permite a los jugadores poner objetos en algunas ranuras y sacarlos de otras. `put` y `take` tienen un bit por ranura, el más bajo para la ranura 0. | `conflict` cuando no tiene seguimiento. `unsupported` para un yunque. `bad_argument` para un bit más allá de la última ranura. `denied` para la pantalla de otro plugin o una que ya está abierta. |
 | `inventory_edit_virtual(player, view)` | Una copia de las ranuras de la pantalla abierta, para cambiarlas con `inventory_set`. Cambian todas a la vez cuando la llamada termina con éxito. | `stale_handle` cuando esa pantalla ya no está abierta. `denied` para la de otro plugin. `conflict` cuando hay una edición o un cierre pendiente. |
 | `inventory_set_virtual_title(inventory, title)` | Cambia el título con una edición así, sin cerrar la pantalla. | `unsupported` para un yunque o una tolva. `denied` para un inventario que no es una edición. |
 | `inventory_close_virtual(player, view)` | Cierra la pantalla, si sigue siendo la que está abierta. | Como `inventory_edit_virtual`. |
@@ -263,6 +264,8 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 Solicita `commands`, `events`, `persistence`, `virtual` y `world_write`. [Eventos](events.md#blocks-items-and-inventories) explica más sobre las fases y sobre cómo `"inventory_click"` puede detener antes un clic. Un segundo clic enviado antes de que el cliente viera el resultado del primero no se pasa al plugin: en su lugar, el servidor vuelve a enviar la pantalla.
+
+Para que los jugadores puedan guardar objetos en una pantalla así, llama a `inventory_set_virtual_interactive` después de `inventory_track_virtual`. Para las dos primeras filas de un cofre, `put` y `take` son los dos `(1u64 << 18) - 1`, y las demás ranuras siguen siendo botones. Los objetos se mueven como en un cofre, y `"virtual_menu"` llega después de cada clic con las ranuras tal como quedaron. Los objetos de esas ranuras son del plugin, así que guárdalos en cada clic. Al cerrar la pantalla, los jugadores solo recuperan lo que hay en el cursor, y `closed` trae las ranuras una vez más.
 
 ## Entregar un kit completo {#giving-a-whole-kit}
 

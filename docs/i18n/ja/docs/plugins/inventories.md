@@ -5,7 +5,7 @@ description: プレイヤーのインベントリの読み取りと変更、カ�
 
 # インベントリ
 
-プラグインは `player_inventory` でプレイヤーのインベントリを取得し、1 スロットずつ読み書きします。アイテムスタックは、バニラが保存する形式と同じ NBT で ABI を受け渡されます：`id`、`count`、省略可能な `components` を持つコンパウンドです。空のスロットは空のバイト列です。
+プラグインは `player_inventory` でプレイヤーのインベントリを取得し、1 スロットずつ読み書きします。アイテムスタックは、バニラが保存する形式と同じ NBT で ABI を受け渡されます：`id`、`count`、省略可能な `components` を持つコンパウンドです。空のスロットは空のバイト列です。[live インスタンス](live-instance.md#menus)は、自分でスロットを管理するメニューを開けます。Mod 入りのクライアントにも使えます。
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -201,12 +201,13 @@ let worn = try ctx.item_component(edge, damage)    // 5, as NBT
 
 ## 仮想コンテナ {#virtual-containers}
 
-プラグインは、ボタンのメニューなどのために、背後にブロックのないコンテナ画面を開けます。中のアイテムは表示されるだけです：クリックしてもメニューやプレイヤーのインベントリのものは動かず、画面を閉じるとカーソルは元に戻ります。これらの呼び出しには `virtual` と、呼び出し元のリージョンにいるプレイヤーが必要です。
+プラグインは、ボタンのメニューなどのために、背後にブロックのないコンテナ画面を開けます。中のアイテムは表示されるだけです：プラグインがアイテムの移動を許可しない限り、クリックしてもメニューやプレイヤーのインベントリのものは動かず、画面を閉じるとカーソルは元に戻ります。これらの呼び出しには `virtual` と、呼び出し元のリージョンにいるプレイヤーが必要です。
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
 | `inventory_open_virtual(player, menu, title)` | 呼び出しが成功した後に画面を開き、そのインベントリを返します。中身は同じ呼び出しの中で `inventory_set` を使って入れます。`menu` は `minecraft:generic_9x1` から `minecraft:generic_9x6`（9 から 54 スロット）、`minecraft:anvil`（3）、`minecraft:hopper`（5）のいずれかです。`title` はテキストコンポーネントです。 | ほかのメニューは `unsupported`。メニューでないものは `bad_handle`。`"container_open"` か `"container_close"` のハンドラーの中では `denied`。タイトルについては `bad_layout` か `bad_argument`。 |
 | `inventory_track_virtual(inventory, key)` | 同じ呼び出しの中で、この画面についての `"virtual_menu"` イベントを要求し、そのビュー番号を返します。`key` は、プラグインが自分のメニューを区別するために決める数値です。 | 負の `key` は `bad_argument`。すでに追跡しているときは `conflict`。ほかのプラグインの画面は `denied`。 |
+| `inventory_set_virtual_interactive(inventory, put, take)` | 同じ呼び出しの中で、画面の追跡を始めた後に、プレイヤーがアイテムを入れられるスロットと取り出せるスロットを決めます。`put` と `take` にはスロットごとに 1 ビットがあり、最下位がスロット 0 です。 | 追跡していないときは `conflict`。金床は `unsupported`。最後のスロットより先のビットは `bad_argument`。ほかのプラグインの画面と、すでに開いている画面は `denied`。 |
 | `inventory_edit_virtual(player, view)` | 開いている画面のスロットのコピー。`inventory_set` で変更します。変更は、呼び出しが成功した後にすべて同時に反映されます。 | その画面がもう開いていなければ `stale_handle`。ほかのプラグインの画面は `denied`。編集か閉じる操作が待機中のときは `conflict`。 |
 | `inventory_set_virtual_title(inventory, title)` | その編集を使って、画面を閉じずにタイトルを変更します。 | 金床とホッパーは `unsupported`。編集でないインベントリは `denied`。 |
 | `inventory_close_virtual(player, view)` | その画面がまだ開いていれば閉じます。 | `inventory_edit_virtual` と同じ。 |
@@ -263,6 +264,8 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 このプラグインは `commands`、`events`、`persistence`、`virtual`、`world_write` を要求します。フェーズの詳細と、`"inventory_click"` で先にクリックを止める方法は、[イベント](events.md#blocks-items-and-inventories)で説明しています。1 回目のクリックの結果がクライアントに届く前に送られた 2 回目のクリックは、プラグインに渡されません：サーバーは代わりに画面を再送します。
+
+このような画面にプレイヤーがアイテムを入れられるようにするには、`inventory_track_virtual` の後に `inventory_set_virtual_interactive` を呼び出します。チェストの上 2 行なら `put` も `take` も `(1u64 << 18) - 1` で、ほかのスロットはボタンのままです。アイテムはチェストと同じように動き、クリックのたびに、その結果のスロットとともに `"virtual_menu"` が届きます。これらのスロットのアイテムはプラグインのものなので、クリックのたびに保存してください。画面を閉じたときプレイヤーに戻るのはカーソル上のものだけで、`closed` にはもう一度スロットの内容が入ります。
 
 ## キットをまとめて渡す {#giving-a-whole-kit}
 

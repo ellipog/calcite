@@ -25,7 +25,7 @@ Calcite är en server för Minecraft: Java Edition 26.4.1, skriven från grunden
 ## Begränsningar
 
 - **Det finns ingen stabil utgåva än**, bara nightly-versioner. Säkerhetskopiera världen innan du öppnar den med en av dem.
-- **En enda tråd kör hela världens tick**, som i vanilla. Chunkar genereras, ljussätts, laddas och sparas på andra trådar, och paket kodas och komprimeras också där. Att köra flera regioner av världen parallellt är under utveckling och är avstängt som standard.
+- **En enda tråd kör alla entiteters tick**, som i vanilla. Chunkar genereras, ljussätts, laddas och sparas på andra trådar, och paket kodas och komprimeras också där. Med minst tre processorer gäller det även naturlig spawning, slumpmässiga tick, regn och snö när spelarna är långt ifrån varandra.
 - **Pluginer och moddar för andra servrar fungerar inte på Calcite.** Det gäller bland annat pluginer för Bukkit, Spigot och Paper, och moddar för Fabric, Forge och NeoForge.
 - **Plugin-API:t är inte färdigt.** Några av dess händelser och funktioner [fungerar inte än](https://calcitemc.com/sv/docs/host-api#status), och fler kan tillkomma före den första utgåvan.
 - **På Windows** måste alla spelare ansluta på nytt efter en omstart, och en server som kraschar ligger nere tills du startar den igen.
@@ -165,7 +165,7 @@ Calcite ska göra det vanilla gör överallt där en spelare, en farm eller ett 
 
 ## Dokumentation
 
-**Kör en server:** [Kom igång](sv/docs/guide/start.md) · [Spela med vänner](sv/docs/guide/friends.md) · [Inställningar](sv/docs/guide/configuration.md) · [Docker och hostingpaneler](sv/docs/guide/docker.md) · [Omstarter, krascher och drift](sv/docs/hosting.md) · [Förgenerera chunkar](sv/docs/pregen.md) · [Bakom en proxy](sv/docs/guide/proxies.md) · [Konsolen](sv/docs/guide/console.md) · [Profilering](sv/docs/guide/profiling.md) · [Inspelning och uppspelning](sv/docs/guide/recording.md) · [Världar och vanilla](sv/docs/guide/vanilla.md)
+**Kör en server:** [Kom igång](sv/docs/guide/start.md) · [Spela med vänner](sv/docs/guide/friends.md) · [Inställningar](sv/docs/guide/configuration.md) · [Docker och hostingpaneler](sv/docs/guide/docker.md) · [Omstarter, krascher och drift](sv/docs/hosting.md) · [Förgenerera chunkar](sv/docs/pregen.md) · [Bakom en proxy](sv/docs/guide/proxies.md) · [Konsolen](sv/docs/guide/console.md) · [Profilering](sv/docs/guide/profiling.md) · [Inspelning och uppspelning](sv/docs/guide/recording.md) · [Världar och vanilla](sv/docs/guide/vanilla.md) · [Kartor över världar och generatorer](sv/docs/guide/maps.md)
 
 **Skriv pluginer:** [Din första plugin](sv/docs/plugins/first-plugin.md) · [Plugin-API:t, med alla guider](sv/plugins/api/HOST_API.md) · [API-referens](sv/docs/plugins/api/README.md) · [Paketering](sv/docs/plugins/packaging.md) · [WebAssembly](sv/docs/plugins/wasm.md) · [Testning](sv/docs/plugins/testing.md) · [Exempel](sv/plugins/samples/README.md)
 

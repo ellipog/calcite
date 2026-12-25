@@ -238,6 +238,8 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 `"player_kick"` は `/kick` の対象になったオンラインのプレイヤーごとに、切断前に 1 回発火します。キャンセルするとそのプレイヤーは接続したままになり、コマンドの結果には含まれません。変更した `reason` は切断画面とコマンドの応答の両方に表示されます。BAN、プロトコルエラー、管理 API による切断、接続の喪失では発火しません。
 
+`"player_quit"` は、プレイヤーが退出するときに発火します。ハンドラーがそのプレイヤーに加えた変更（インベントリや体力など）は、保存されることもされないこともあるので、当てにしないでください。残す必要があるものは、プラグイン自身のデータに保存してください。
+
 `"player_transfer"` は、`/transfer` やプラグインの `player_transfer` 呼び出しがプレイヤーを別のサーバーに送る前に発火します。キャンセルするとプレイヤーはここに残り、`/transfer` はその人を数えません。ハンドラーは `host` と `port` を変更できます。空のホスト名や、1 から 65535 の範囲外のポートを設定すると、元の値のままになります。ホットリスタート自身のトランスファーでは発火しません。
 
 `"player_move"` は、プレイヤーの位置か向きを変える移動パケットをサーバーが受け入れるたびに、`"player_move_block"` より先に発火します。これがキャンセルされると `"player_move_block"` は発火しません。`to_yaw` と `to_pitch` はサーバーが保持する値で、ヨーは -180 から 180、ピッチは -90 から 90 です。乗っているときや寝ているとき、サーバーがテレポートの応答を待っている間の移動では発火しません。
@@ -254,7 +256,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 ブロック、アイテム、エンティティの操作はクライアントの予算で実行されます。ブロックやエンティティの操作をキャンセルすると通常の処理を行いません。`"player_interact_entity"` ハンドラーでは、クリックされたエンティティを `entity_snapshot` で読み取れます。
 
-クライアントはどちらの手でも `"player_use_item"` を送信できます。ブロックやエンティティへの操作が処理されなかった後にも届くため、空中を狙ったとは限りません。`hand`、`item`、`sneaking` を確認します。独自の動作には `handled` を true にし、必要に応じて `cooldown_ticks`（0～72000）を設定します。アイテムは残り、通常のクールダウングループが使われます。キャンセルが優先され、その場合はクールダウンが始まりません。素手、観戦中、クールダウン中は発生しません。SDK の[アイテムのアビリティ](inventories.md#item-abilities)はこれらの確認を行います。
+クライアントはどちらの手でも `"player_use_item"` を送信できます。ブロックやエンティティへの操作が処理されなかった後にも届くため、空中を狙ったとは限りません。`hand`、`item`、`sneaking` を確認します。独自の動作には `handled` を true にします。アイテムは残ります。`cooldown_ticks`（0～72000）を設定すると、`handled` の有無にかかわらず、アイテムの通常のグループでクールダウンが始まります。使用と同時に始まり、アイテム自身のクールダウンの代わりになります。キャンセルが優先され、その場合はクールダウンが始まりません。素手、観戦中、クールダウン中は発生しません。SDK の[アイテムのアビリティ](inventories.md#item-abilities)はこれらの確認を行います。
 
 `"player_swing"` はサーバーが処理する前のスイング要求を通知します。メインハンド、空でなければそのアイテム、サーバー上のスニーク状態を示します。キャンセルはできません。`"player_slot_change"` で変更を拒否すると、アイテム使用を中断せずに元のスロットを再送します。スロットは 0～8 です。
 
@@ -264,7 +266,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 `"player_death"` は、プレイヤーが死亡したときに、死亡した場所のリージョンで発火します。`source` はダメージタイプです。`attacker` は致命的なダメージを引き起こした接続中のプレイヤーで、`killer` はサーバーがキルを認めるプレイヤーです。この 2 つは別の人のことがあり、溶岩に突き落とされたプレイヤーには `killer` はいますが `attacker` はいません。`weapon` はその時点での `killer` の武器のスナップショットです。`direct` は、ダメージを引き起こした者がそのダメージを直接与えたかどうかを示すので、矢の場合は偽です。この 5 つのフィールドは、どれもないことがあります。
 
-このイベントは、消滅の呪いのアイテムが消えた後、何もドロップする前に発火します。`drops` はこれから落ちるインベントリと装備のスタックをスロット順に並べたもので、`xp` はこれからドロップする経験値です。`keepInventory` が有効（またはスペクテイター）のときは `drops` は空、`xp` は 0 です。`drops` を置き換えると地面に落ちるものが変わり、空のリストにすると何も落ちません。墓のプラグインはアイテムを保存したあとにこれを使えます。別のルートテーブルから出るアイテムは `drops` に含まれません。死亡はキャンセルできません。
+このイベントは、消滅の呪いのアイテムが消えた後、何もドロップする前に発火します。`drops` はこれから落ちるインベントリと装備のスタックをスロット順に並べたもので、`xp` はこれからドロップする経験値です。`keepInventory` が有効（またはスペクテイター）のときは `drops` は空、`xp` は 0 です。`drops` を置き換えると地面に落ちるものが変わり、空のリストにすると何も落ちません。墓のプラグインはアイテムを保存したあとにこれを使えます。別のルートテーブルから出るアイテムは `drops` に含まれません。死亡はキャンセルできません。サーバー自身の死亡メッセージは、このイベントの前に送られることも後に送られることもあるので、順序を当てにしないでください。
 
 ### ブロック、アイテム、インベントリ {#blocks-items-and-inventories}
 
@@ -389,7 +391,7 @@ API 1.6 の `player_break_result` で `reason = "denied"` かつ `check_failed =
 
 API 1.4 では画面を開き直さずにボタンを更新できます。`events` と `virtual` で `"virtual_menu"` を購読します。`inventory_open_virtual` を呼んだコールバック内で `inventory_track_virtual(inventory, key)` を一度だけ呼び、返された `view` をプレイヤーの UUID と一緒に保存します。別のプレイヤーが同じ `key` を使っても構いません。
 
-`opened` を待ちます。`click` のスナップショットは読み取り専用です。同じプレイヤーのリージョンコールバックで `inventory_edit_virtual(player, view)` と `inventory_set` を使い、`world_write` 権限で上部の `size` スロットだけを変更します。サーバーはウィンドウとカーソル上のスタックを保ったまま変更を一括で適用します。書き込みやコールバックの失敗時には編集を破棄します。`inventory_click` をキャンセルすると所有者にクリックは通知されません。一つのビューで保留できるのは編集か終了のどちらか一件です。サーバーが処理するまで、後続のハンドラーには `STATUS_CONFLICT` が返ります。ハンドラーが失敗したり編集が破棄されたりした場合は、次のハンドラーが再試行できます。
+`opened` を待ちます。`click` のスナップショットは読み取り専用です。同じプレイヤーのリージョンコールバックで `inventory_edit_virtual(player, view)` と `inventory_set` を使い、`world_write` 権限で上部の `size` スロットだけを変更します。サーバーはウィンドウとカーソル上のスタックを保ったまま変更を一括で適用します。書き込みやコールバックの失敗時には編集を破棄します。`inventory_click` をキャンセルすると所有者にクリックは通知されません。`inventory_set_virtual_interactive` でプレイヤーがアイテムを動かせるメニューでは、`click` はアイテムが動いた後に届き、`closed` にもメニューのスロットの内容を持つ `inventory` があります。一つのビューで保留できるのは編集か終了のどちらか一件です。サーバーが処理するまで、後続のハンドラーには `STATUS_CONFLICT` が返ります。ハンドラーが失敗したり編集が破棄されたりした場合は、次のハンドラーが再試行できます。
 
 `inventory_close_virtual(player, view)` でメニューを閉じます。`closed`、`rejected` または再読み込み時にビューを破棄します。切断後は `uuid` しかない場合があります。インベントリのハンドルを次のコールバックに持ち越さないでください。プレイヤーの切断時や `"hot_restart_adopt"` を受け取ったときは、保存したビュー ID を破棄してください。サーバーの再起動後は使えません。
 
@@ -426,9 +428,9 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 
 `"entity_spawn"`、`"entity_remove"`、`"entity_target"` は、ハンドラーを読み込めますが、まだ発火しません。
 
-`"entity_damage"` は、プレイヤーかモブがダメージを受ける直前に発火します。その攻撃に対する無敵はなく、盾、防具、ダメージクールダウンはまだ何も処理していません。キャンセルすると攻撃はなかったことになり、ダメージ、押し出し、音、クールダウンのどれも生じません。`amount` は、盾と防具で軽減される前のダメージです。`knockback` はダメージに伴う押し出しで、0.4 か 0 です。ダッシュ、エンチャント、爆発による追加の押し出しは含みません。どちらにも 0 以上の有限の値を設定します。クールダウンが無視する攻撃では発火しないので、溶岩の中にいてもティックごとには発火しません。クールダウン中のより強い攻撃では、`amount` は前回の攻撃を超えた分だけです。その後の攻撃は、ハンドラーが何を変えても、届いたときの攻撃と比べられます。プラグインが `entity_damage` で与えるダメージでも発火します。`/kill` と奈落でも発火するので、すべての攻撃をキャンセルするハンドラーはこれらも止めます。`attacker` は攻撃を引き起こしたエンティティ（矢なら射手など）で、ハンドラーから読み取れます。誰も射ていない矢では、矢自身が `attacker` です。攻撃を引き起こしたものがないか、すでに存在しない場合、このフィールドはありません。プラグインが `invulnerability` を取得していると、判断がその後になるため、プレイヤーへの攻撃ではクールダウン中にも発火します。防具立て、ボート、トロッコ、掛けるエンティティ、エンドクリスタル、アイテム、カスタムエンティティでは発火しません。カスタムエンティティには専用の [`hurt` コールバック](registries.md)があります。防具、盾、クールダウンを変更するには、[`"combat"` プロバイダー](providers.md#combat)を取得します。
+`"entity_damage"` は、プレイヤーかモブがダメージを受ける直前に発火します。その攻撃に対する無敵はなく、盾、防具、ダメージクールダウンはまだ何も処理していません。キャンセルすると攻撃はなかったことになり、ダメージ、押し出し、音、クールダウンのどれも生じません。`amount` は、盾と防具で軽減される前のダメージです。`knockback` はダメージに伴う押し出しで、0.4 か 0 です。ダッシュ、エンチャント、爆発による追加の押し出しは含みません。どちらにも 0 以上の有限の値を設定します。クールダウンが無視する攻撃では発火しないので、溶岩の中にいてもティックごとには発火しません。クールダウン中のより強い攻撃では、`amount` は前回の攻撃を超えた分だけです。その後の攻撃は、ハンドラーが何を変えても、届いたときの攻撃と比べられます。プラグインが `entity_damage` で与えるダメージでも、[live インスタンス](live-instance.md)が与えるダメージでも発火します。ただし後者は、そのインスタンスのプラグイン自身では発火しません。`/kill` と奈落でも発火するので、すべての攻撃をキャンセルするハンドラーはこれらも止めます。`attacker` は攻撃を引き起こしたエンティティ（矢なら射手など）で、ハンドラーから読み取れます。誰も射ていない矢では、矢自身が `attacker` です。攻撃を引き起こしたものがないか、すでに存在しない場合、このフィールドはありません。プラグインが `invulnerability` を取得していると、判断がその後になるため、プレイヤーへの攻撃ではクールダウン中にも発火します。防具立て、ボート、トロッコ、掛けるエンティティ、エンドクリスタル、アイテム、カスタムエンティティでは発火しません。カスタムエンティティには専用の [`hurt` コールバック](registries.md)があります。防具、盾、クールダウンを変更するには、[`"combat"` プロバイダー](providers.md#combat)を取得します。
 
-`"entity_death"` はモブが死亡したときに発火します。`killer` は直近 100 ティックの間にそのモブを傷つけたプレイヤー、`weapon` はモブが死亡した時点でそのプレイヤーが持っていたものです。`source`、`attacker`、`direct` の意味は `"player_death"` と同じです。`drops` と `xp` を変更すると、落ちるものが変わります。プレイヤーの死亡では代わりに `"player_death"` が発火します。
+`"entity_death"` はモブが死亡したときに発火します。`killer` は直近 100 ティックの間にそのモブを傷つけたプレイヤー、`weapon` はモブが死亡した時点でそのプレイヤーが持っていたものです。`source`、`attacker`、`direct` の意味は `"player_death"` と同じです。`drops` と `xp` を変更すると、落ちるものが変わります。ペットの飼い主に届くものなど、サーバー自身の死亡メッセージは、このイベントの前に送られることも後に送られることもあるので、順序を当てにしないでください。プレイヤーの死亡では代わりに `"player_death"` が発火します。
 
 `"explosion"` は、爆発がブロックを壊し、エンティティを傷つける前に発火します。`blocks` から取り除いたブロックは壊れません。追加したものは無視されます。`power` を変えるとブロックが計算し直され、`blocks` は無視されます。キャンセルすると、音も含めてすべて止まります。`cause` の番号は [`world_guards_set`](api/world.md#world_guards_set) と同じです。`world_guards_set` を使えば、プラグインを呼ばずに場所を爆発から守れます。
 
@@ -487,6 +489,8 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 | `"redstone_change"` | いいえ | `world`, `pos`, `old_power`, `new_power`* |
 | `"piston_move"` | はい | `world`, `pos`, `extending`, `blocks`, `destroyed`, `affected` |
 | `"weather_change"` | はい | `world`, `raining`*, `thundering`* |
+| `"world_state_change"` | いいえ | `world`, `what`, `cause`, `before`, `after` |
+| `"game_rule_change"` | いいえ | `rule`, `cause`, `before`, `after` |
 
 `"brew_start"` は醸造台が新しい醸造に燃料を使うと一度発火します。`ticks` の初期値には燃料による速度が反映されています。1 から 32767 の整数を指定すると、醸造時間と進捗バーを一緒に更新できます。保存済みの醸造を再開する際は発火しません。`"brew"` の直前にレシピを再確認します。
 
@@ -520,6 +524,10 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 
 `/weather` は共有の天候を変更し、イベントにはオーバーワールドが渡されます。キャンセルすると成功メッセージなしでコマンドが失敗し、`execute store success` は `0` を保存します。時間指定の晴れを雨や雷に変更すると、その天候に指定された時間が使われます。
 
+API 1.23 では `"world_state_change"` と `"game_rule_change"` が加わりました。事前に確認を求めるのではなく、変わったことをプラグインに知らせるイベントです。`"world_state_change"` は、ワールドの時刻が動いたとき、時計が動き出したか止まったとき、または天候、難易度、PvP、モブのスポーンが変わったときに、原因を問わず発火します。`what` は `WORLD_STATE_FIELD_` 定数で、`before` と `after` の読み方を示します。`cause` は `STATE_CAUSE_` 定数で、コマンド、睡眠、天候サイクル、プラグイン、オペレーターのメニュー、管理サーバー、ゲームテストのいずれかです。複数のワールドに及ぶコマンドでは、ワールドごとに 1 件届きます。
+
+どちらも次のプラグインバリアで、変わった順に、グローバルインスタンスで実行されます。tick 予算を使い切ったプラグインには、後の tick で届きます。その間に同じものが何度か変わっても 1 件にまとめられ、結局元に戻った場合は届きません。時間の経過、すでに同じ値のルールの設定、ワールドの読み込みやアンロードでは発火しません。`/gamerule pvp false` は、ルールについて `"game_rule_change"` を、PvP を独自に設定していないワールドごとに `"world_state_change"` を発火します。ハンドラーは値を元に戻せます。その変更は 1 tick 後に別のイベントとして届きます。
+
 `"piston_move"` イベントは、ピストンが伸びたり縮んだりする前にそのピストンのリージョンで実行されます。`blocks` には、ピストンが押したり引いたりするブロックの移動前の座標が入り、壊すブロックは含まれません。API 1.5 で `destroyed` と `affected` が加わりました。`destroyed` は動作で壊れるブロック、`affected` は動作で変わるすべての座標です。ピストン本体、ヘッド、動く各ブロックの移動前と移動後の座標、壊れる各ブロックが、それぞれ 1 回ずつ入ります。粘着ピストンが縮むとき、2 つ前方のブロックが同じ向きにまだ押し出されている途中なら（そのピストンによるものか別のピストンによるものかを問わず）、`affected` にはそのブロックが止まるその座標も入ります。イベントから動作までの間に引くものが変わり、`affected` にない座標を変えることになる場合は、ヘッドだけが戻ります。動作の後にブロック更新で変わるブロック（支えを失った松明など）は入りません。保護プラグインは `affected` を確認すれば、保護区域の外のピストンが区域内へブロックを押し込むのを防げます。キャンセルすると動作を中止します。
 
 ### サーバー {#server}
@@ -552,4 +560,4 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 
 再読み込みが確定すると、`reason` が `reload` の`"plugin_disabled"`、続いて`"plugin_enabled"`が届きます。読み込みや置き換えが拒否された場合、有効化や再読み込みの通知は届きません。障害で無効になった場合、時間または燃料の上限超過は `budget`、パニックやエラーの戻り値は `faults` です。通知は失敗した呼び出しを抜けた後、次のティック、または再読み込みや停止の前に届きます。リスナーの障害による通知は現在の通知が終わるまで待ちます。最終停止は逆順で行い、まだ動作しているリスナーだけに `unload` を通知します。取り消し可能な引き継ぎではアンロードを通知しません。
 
-現在発火するもの：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"entity_damage"`、`"entity_death"`、`"entity_heal"`、`"explosion"`、`"falling_block_land"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_drop"`、`"item_pickup"`、`"item_pickup_committed"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_attack_entity"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_use"`、`"pre_auth"`、`"projectile_hit"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`。サーバーはほかのイベントをまだ発火しません。
+現在発火するもの：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"entity_damage"`、`"entity_death"`、`"entity_heal"`、`"explosion"`、`"falling_block_land"`、`"game_rule_change"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_drop"`、`"item_pickup"`、`"item_pickup_committed"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_attack_entity"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_use"`、`"pre_auth"`、`"projectile_hit"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`、`"world_state_change"`。サーバーはほかのイベントをまだ発火しません。

@@ -25,7 +25,7 @@ Calcite 是一个 Minecraft: Java Edition 26.4.1 服务端，使用 [Calx](https
 ## 限制
 
 - **目前还没有稳定版**，只有每晚构建的版本。用它打开世界之前，请先备份。
-- **整个世界的 tick 由一个线程执行**，与原版相同。区块的生成、光照计算、加载和保存，以及数据包的编码和压缩，都在其他线程上进行。并行执行世界中多个区域的功能仍在开发中，默认关闭。
+- **所有实体的 tick 由一个线程执行**，与原版相同。区块的生成、光照计算、加载和保存，以及数据包的编码和压缩，都在其他线程上进行。有三个或更多处理器时，如果玩家相距较远，自然生成、随机刻以及雨雪也在其他线程上进行。
 - **为其他服务端编写的插件和模组无法在 Calcite 上运行。** 这包括 Bukkit、Spigot 和 Paper 插件，以及 Fabric、Forge 和 NeoForge 模组。
 - **插件 API 尚未完成。** 有少数事件和函数[还不能使用](https://calcitemc.com/zh/docs/host-api#status)，首个正式版发布前还可能增加新的内容。
 - **在 Windows 上**，重启后所有玩家都需要重新连接；服务端崩溃后会保持停止状态，直到你重新启动它。
@@ -165,7 +165,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## 文档
 
-**运行服务端：** [快速开始](zh-CN/docs/guide/start.md) · [与好友一起玩](zh-CN/docs/guide/friends.md) · [配置](zh-CN/docs/guide/configuration.md) · [Docker 与托管面板](zh-CN/docs/guide/docker.md) · [重启、崩溃与托管](zh-CN/docs/hosting.md) · [预生成区块](zh-CN/docs/pregen.md) · [在代理后运行](zh-CN/docs/guide/proxies.md) · [控制台](zh-CN/docs/guide/console.md) · [性能分析](zh-CN/docs/guide/profiling.md) · [录制与回放](zh-CN/docs/guide/recording.md) · [世界与原版兼容性](zh-CN/docs/guide/vanilla.md)
+**运行服务端：** [快速开始](zh-CN/docs/guide/start.md) · [与好友一起玩](zh-CN/docs/guide/friends.md) · [配置](zh-CN/docs/guide/configuration.md) · [Docker 与托管面板](zh-CN/docs/guide/docker.md) · [重启、崩溃与托管](zh-CN/docs/hosting.md) · [预生成区块](zh-CN/docs/pregen.md) · [在代理后运行](zh-CN/docs/guide/proxies.md) · [控制台](zh-CN/docs/guide/console.md) · [性能分析](zh-CN/docs/guide/profiling.md) · [录制与回放](zh-CN/docs/guide/recording.md) · [世界与原版兼容性](zh-CN/docs/guide/vanilla.md) · [世界与生成器的地图](zh-CN/docs/guide/maps.md)
 
 **编写插件：** [编写第一个插件](zh-CN/docs/plugins/first-plugin.md) · [插件 API（含全部指南）](zh-CN/plugins/api/HOST_API.md) · [API 参考](zh-CN/docs/plugins/api/README.md) · [打包](zh-CN/docs/plugins/packaging.md) · [WebAssembly](zh-CN/docs/plugins/wasm.md) · [测试](zh-CN/docs/plugins/testing.md) · [示例](zh-CN/plugins/samples/README.md)
 

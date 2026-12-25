@@ -931,7 +931,7 @@ A read-only notification for the owner of a tracked menu. The usual `container_o
 | `button` | `i32` | no | The mouse button or hotbar key. Optional. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | no | What the click does. Optional. |
 | `carried` | `item` | no | The stack on the cursor, left out if empty. Optional. |
-| `inventory` | [`handle:inventory`](README.md#handles) | no | A read-only snapshot in menu slot order, valid only during this callback. Optional. |
+| `inventory` | [`handle:inventory`](README.md#handles) | no | A read-only snapshot in menu slot order, valid only during this callback. With `click`, the menu's slots and then the player's. With `closed`, the menu's own, only if players could move items in it. Optional. |
 
 ## block_break_check
 
@@ -1036,7 +1036,7 @@ Before a player uses a held stack outside a targeted block or entity interaction
 | `item` | `item` | no | The held stack. |
 | `sneaking` | `bool` | no | Whether the server sees the player sneaking. |
 | `handled` | `bool` | yes | Set true to replace normal use. The server keeps the item and applies only the requested cooldown. |
-| `cooldown_ticks` | `i32` | yes | For a handled use, 0 for no cooldown or 1 to 72000 ticks for the stack's normal cooldown group. |
+| `cooldown_ticks` | `i32` | yes | 1 to 72000 to start a cooldown of that many ticks for the stack's normal group, handled or not. It starts with the use and replaces the item's own cooldown. 0 starts none, and a normal use keeps the item's own. |
 
 ## player_crafted
 
@@ -1217,3 +1217,34 @@ A player's level is no longer what plugins last knew, whatever changed it: exper
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `old_level` | `i32` | no | The level before. |
 | `new_level` | `i32` | no | The level now. |
+
+## world_state_change
+
+A world's time was moved, its clock started or stopped, or its weather, difficulty, PvP or mob spawning is no longer what it was, whatever changed it. Time passing doesn't fire it. Delivered at the next plugin barrier in the order things changed, one event for each world and field, with changes in between joined into one. `weather_change` can refuse weather beforehand.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 80 | 1.23 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `what` | [`enum:WorldStateField`](types.md#worldstatefield) | no | What changed. |
+| `cause` | [`enum:StateCause`](types.md#statecause) | no | What changed it, the last where several did. |
+| `before` | `i64` | no | The value before, as `what` says. |
+| `after` | `i64` | no | The value it was changed to. A running clock may have moved on since. |
+
+## game_rule_change
+
+A game rule has a new value. Delivered at the next plugin barrier, in order with `world_state_change`, with changes in between joined into one. Setting a rule to the value it has doesn't fire it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 81 | 1.23 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `rule` | `str` | no | The rule's ID, such as `minecraft:keep_inventory`. |
+| `cause` | [`enum:StateCause`](types.md#statecause) | no | What changed it, the last where several did. |
+| `before` | `str` | no | The value before: `true`, `false` or a whole number. |
+| `after` | `str` | no | The value now. |

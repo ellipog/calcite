@@ -15,7 +15,7 @@ Obtém o número de slots de um inventário.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 68 | 1.0 | region, server | nenhuma | `core` | independente da versão do protocolo |
+| 68 | 1.0 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_inventory_size(uint64_t ctx, uint64_t inventory);
@@ -33,7 +33,7 @@ A pilha de itens em um slot.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 69 | 1.0 | region, server | nenhuma | `core` | independente da versão do protocolo |
+| 69 | 1.0 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
@@ -52,7 +52,7 @@ Coloca uma pilha de itens em um slot. Retorna `denied` para um instantâneo some
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 70 | 1.0 | region, server | `world_write` | `core` | independente da versão do protocolo |
+| 70 | 1.0 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot, const uint8_t* item_ptr, size_t item_len);
@@ -72,7 +72,7 @@ Enfileira a abertura de uma tela de baú, bigorna ou funil sem bloco associado. 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 71 | 1.0 | region, server | `virtual` | `virtual` | independente da versão do protocolo |
+| 71 | 1.0 | region, server, live | `virtual` | `virtual` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_t menu, const uint8_t* title_ptr, size_t title_len, uint64_t* out);
@@ -92,7 +92,7 @@ Monta uma pilha de itens e valida seus componentes de dados com os codecs corres
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 72 | 1.0 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
+| 72 | 1.0 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_item_make(uint64_t ctx, uint64_t item, int32_t count, const uint8_t* components_ptr, size_t components_len, uint8_t* out_ptr, size_t out_cap);
@@ -112,7 +112,7 @@ Obtém um componente de dados de uma pilha. Se a pilha não o alterar, usa o val
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 73 | 1.0 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
+| 73 | 1.0 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint64_t component, uint8_t* out_ptr, size_t out_cap);
@@ -131,7 +131,7 @@ Começa a monitorar um menu virtual pendente uma única vez durante a chamada qu
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 221 | 1.4 | region, server | `virtual` | `virtual` | independente da versão do protocolo |
+| 221 | 1.4 | region, server, live | `virtual` | `virtual` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_inventory_track_virtual(uint64_t ctx, uint64_t inventory, int64_t key, int64_t* out);
@@ -150,7 +150,7 @@ Edita uma cópia dos espaços exibidos no seu menu aberto. As alterações são 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 222 | 1.4 | region, server | `virtual` | `virtual` | independente da versão do protocolo |
+| 222 | 1.4 | region, server, live | `virtual` | `virtual` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_inventory_edit_virtual(uint64_t ctx, uint64_t player, int64_t view, uint64_t* out);
@@ -169,7 +169,7 @@ Enfileira o fechamento do seu menu aberto. O menu só será fechado se a chamada
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 223 | 1.4 | region, server | `virtual` | `virtual` | independente da versão do protocolo |
+| 223 | 1.4 | region, server, live | `virtual` | `virtual` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_t view);
@@ -188,7 +188,7 @@ Define um novo título ao editar um baú virtual rastreado. O título e os espa�
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 231 | 1.6 | region, server | `virtual` | `virtual` | independente da versão do protocolo |
+| 231 | 1.6 | region, server, live | `virtual` | `virtual` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_inventory_set_virtual_title(uint64_t ctx, uint64_t inventory, const uint8_t* title_ptr, size_t title_len);
@@ -207,7 +207,7 @@ Lê o último número de entrega confirmado para este plugin e o remetente de um
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 237 | 1.6 | region, server | `world_write` | `core` | independente da versão do protocolo |
+| 237 | 1.6 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_grant_sequence(uint64_t ctx, uint64_t player, int64_t* out);
@@ -225,7 +225,7 @@ Prepara uma entrega integral nos 36 espaços da barra rápida e do inventário d
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 238 | 1.6 | region, server | `world_write` | `core` | independente da versão do protocolo |
+| 238 | 1.6 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* items_ptr, size_t items_len);
@@ -245,7 +245,7 @@ Substitui a descrição deste plugin no inventário e no recipiente aberto de um
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 246 | 1.7 | region, server | nenhuma | `core` | independente da versão do protocolo |
+| 246 | 1.7 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);
@@ -255,5 +255,25 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | O jogador desta região. |
 | `rows` | `bytes` | Composto NBT com até 32 IDs e 16 linhas por ID, 256 bytes UTF-8 por linha e 8192 bytes no total. Uma lista vazia oculta a descrição. Envie zero bytes para limpar as alterações. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## inventory_set_virtual_interactive
+
+Permite que os jogadores movam itens em um menu virtual monitorado, durante a chamada que o abre. `put` e `take` têm um bit para cada espaço, o mais baixo para o espaço 0: um espaço pode receber itens, entregá-los, fazer as duas coisas ou ficar bloqueado como um botão, com qualquer clique que um baú aceite. Sem nenhum bit, é um menu de botões, como sem esta chamada. `inventory_click` ainda vem antes de cada clique e pode cancelá-lo. Depois `virtual_menu` envia `click` quando os itens já se moveram, também para um clique que não moveu nada, e `closed` com o que havia nos espaços. Esses itens são do plugin, então ele deve salvá-los a cada clique: fechar o menu só devolve o que está no cursor. `conflict` para um menu que não é monitorado, `unsupported` para uma bigorna, `bad_argument` para um bit além do último espaço e `denied` para o menu de outro plugin ou um que já está aberto.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 425 | 1.25 | region, server, live | `virtual` | `virtual` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | O inventário retornado por `inventory_open_virtual`. |
+| `put` | `u64` | Os espaços em que os jogadores podem pôr itens. |
+| `take` | `u64` | Os espaços de que os jogadores podem tirar itens. |
 
 Retorna 0 se a operação for bem-sucedida.

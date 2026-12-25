@@ -88,8 +88,7 @@ impl WorldFolder {
             },
         }
         let lock_path = join(path, "session.lock")
-        let snowman: List<u8> = [226, 152, 131]
-        let lock = match try_lock(lock_path, snowman) {
+        let lock = match take_lock(lock_path) {
             ok(some(l)) => some(l),
             ok(none) => {
                 if not later {
@@ -136,8 +135,7 @@ impl WorldFolder {
             none => {},
         }
         let lock_path = join(self.path, "session.lock")
-        let snowman: List<u8> = [226, 152, 131]
-        match try_lock(lock_path, snowman) {
+        match take_lock(lock_path) {
             ok(some(l)) => self.lock = some(l),
             ok(none) => {
                 fail "net.minecraft.util.DirectoryLock$LockException: {absolute(lock_path)}: already locked (possibly by other Minecraft instance?)"
@@ -200,6 +198,14 @@ impl WorldFolder {
     }
 }
 
+// Takes the lock on the `session.lock` at `path` as `DirectoryLock.create` does, with `☃` written
+// at its start and synced. A file that holds it already is locked as it is, since a start waits for
+// what it writes to reach the disk, up to 9 ms on an NVMe one (CAL-1820).
+fn take_lock(path: String) -> FileLock? ! FsError {
+    let snowman: List<u8> = [226, 152, 131]
+    return try try_lock(path, if holds(path, snowman) { [] } else { snowman })
+}
+
 /// Writes `data` as the `level.dat` of the world whose folder is `path`, under `Data`, as
 /// `saveLevelData` does: to a new file in the folder, then moved over `level.dat` with
 /// `safe_replace`, the old one kept as `level.dat_old`. What goes wrong is logged, as vanilla
@@ -220,12 +226,53 @@ pub fn save_level_in_checked(path: String, data: own Tag, lines: mut List<Entry>
 pub fn save_level_bytes_checked(path: String, bytes: own List<u8>, lines: mut List<Entry>) -> bool {
     let temp = match write_temp_bytes(path, "level", ".dat", bytes) {
         ok(t) => t,
-        err(_) => {
-            lines.push(Entry.error("Failed to save level {path}"))
+        err(e) => {
+            lines.push(Entry.error("Failed to save level {path}").with_thrown("java.io.IOException: {e}"))
             return false
         },
     }
-    return safe_replace(join(path, "level.dat"), temp, join(path, "level.dat_old"), false, mut lines)
+    if safe_replace(join(path, "level.dat"), temp.copy(), join(path, "level.dat_old"), false, mut lines) { return true }
+    remove_quietly(temp)
+    return false
+}
+
+/// The `level.dat` that a start writes before anything else of the world, where the saver writes it so
+/// that the start needn't wait for the disk (CAL-3152, D2670).
+pub struct FirstLevel {
+    world: String
+    data: Tag
+    done: Receiver<bool>
+    // Goes with it once it's written, which ends every wait on `done`.
+    writing: Sender<bool>
+    held: Receiver<bool>? = none
+}
+
+impl FirstLevel {
+    /// `data`, for the world whose folder is `world`.
+    pub fn new(world: own String, data: own Tag) -> FirstLevel {
+        let done = Receiver<bool>()
+        let writing = done.sender()
+        return FirstLevel { world: world, data: data, done: done, writing: writing }
+    }
+
+    /// What a `wait` on gives none once it's written, or couldn't be, or was let go of: nothing else of
+    /// the world is written till then.
+    pub fn written(self) -> Receiver<bool> { return self.done.share() }
+
+    /// For a test: it isn't written till what this gives is dropped.
+    pub fn hold_for_test(mut self) -> Sender<bool> {
+        let held = Receiver<bool>()
+        let release = held.sender()
+        self.held = some(held)
+        return release
+    }
+
+    /// Writes it as `save_level_in` does.
+    pub fn write(own self, lines: mut List<Entry>) {
+        var level = self
+        if let held = mut level.held { _ = held.wait() }
+        save_level_in(level.world, level.data, mut lines)
+    }
 }
 
 // The `Data` of a `level.dat`, as `getUnfixedDataTag` reads it, an empty compound if it isn't
@@ -325,10 +372,12 @@ pub fn write_compressed(root: Tag, path: String) ! FsError {
 /// leaves as it was. Calcite replaces a file this way wherever vanilla writes one in place (D188).
 /// One that holds `bytes` already is left as it is, as the rewrite would leave it but for its
 /// time, without the syncs: a saved data file or a player's stats or advancements that didn't
-/// change since the last save, which a hot restart's freeze waits on (CAL-909).
-pub fn replace_file(path: String, bytes: own List<u8>) ! FsError {
+/// change since the last save, which a hot restart's freeze waits on (CAL-909). With `anew` it's
+/// rewritten all the same, for a file whose last write failed: the system says once that something
+/// couldn't be put on the disk, and goes on showing it as if it were (CAL-2891).
+pub fn replace_file(path: String, bytes: own List<u8>, anew: bool = false) ! FsError {
     try write_parts(path, [], false)
-    if holds(path, bytes) {
+    if not anew and holds(path, bytes) {
         return
     }
     let temp = temp_path("{path}-", ".tmp")
@@ -357,7 +406,7 @@ fn holds(path: String, bytes: List<u8>) -> bool {
 }
 
 // Removes the file at `path` if it can, since what failed before matters more.
-fn remove_quietly(path: String) {
+pub fn remove_quietly(path: String) {
     match remove_file(path) {
         ok => {},
         err(_) => {},
@@ -379,11 +428,15 @@ pub fn write_temp(folder: String, prefix: String, suffix: String, root: Tag) -> 
     return try write_temp_bytes(folder, prefix, suffix, gzipped(root))
 }
 
-/// Pre-encoded `bytes` written and synced to a new temp file in `folder`.
+/// Pre-encoded `bytes` written and synced to a new temp file in `folder`, which is gone again where that
+/// fails: vanilla leaves what it got, but tries no save again, so it doesn't fill the disk (CAL-2891).
 pub fn write_temp_bytes(folder: String, prefix: String, suffix: String, bytes: own List<u8>) -> String ! FsError {
     let path = temp_path(join(folder, prefix), suffix)
     // A file of its own, so one sync writes it.
-    try write_parts(path, [(0, bytes)], true)
+    if let err(e) = write_parts(path, [(0, bytes)], true) {
+        remove_quietly(path)
+        fail e
+    }
     return path
 }
 
@@ -408,9 +461,12 @@ pub fn temp_path(start: String, end: String) -> String {
 /// Moves `new` over `target`, keeping what was there as `backup`, as vanilla's
 /// `Util.safeReplaceOrMoveFile` does: each step tried 10 times, with its lines, and if `new`
 /// can't be moved, `backup` moved back unless `no_rollback`. Whether it worked.
+///
+/// Vanilla's move works or it doesn't. Ours also syncs the folder, so it can fail once the file is moved. The next
+/// try goes on from there then, and leaves `backup` alone, as it's all there is of the file (CAL-3142).
 pub fn safe_replace(target: String, new: String, backup: String, no_rollback: bool, lines: mut List<Entry>) -> bool {
     if exists(target) {
-        let steps: List<Step> = [Step.Delete(backup.copy()), Step.Rename(target.copy(), backup.copy()), Step.Present(backup.copy())]
+        let steps: List<Step> = [Step.MakeRoom(backup.copy(), target.copy()), Step.Keep(target.copy(), backup.copy()), Step.Present(backup.copy())]
         if not with_retries("create backup {backup}", steps, mut lines) {
             return false
         }
@@ -434,6 +490,10 @@ enum Step {
     Delete(String)
     // `createRenamer`: `Files.move`, which doesn't replace what's there, though synced here (D188).
     Rename(String, String)
+    // `Delete` of the backup, the first, that the second is to become, but not where a try before moved it there.
+    MakeRoom(String, String)
+    // `Rename` of the first to its backup, which a try before may have done.
+    Keep(String, String)
     // `createFileCreatedCheck`: `Files.isRegularFile`.
     Present(String)
     // `createFileDeletedCheck`: not `Files.exists`.
@@ -445,6 +505,8 @@ fn describe(step: Step) -> String {
     return match step {
         Step.Delete(p) => "delete old {p}",
         Step.Rename(from, to) => "rename {from} to {to}",
+        Step.MakeRoom(p, _) => "delete old {p}",
+        Step.Keep(from, to) => "rename {from} to {to}",
         Step.Present(p) => "verify that {p} is present",
         Step.Deleted(p) => "verify that {p} is deleted",
     }
@@ -461,20 +523,50 @@ fn run(step: Step, lines: mut List<Entry>) -> bool {
             return true
         },
         Step.Rename(from, to) => {
-            let moved = match kind(to) {
-                ok(none) => match rename_synced(from, to) {
-                    ok => true,
-                    err(_) => false,
+            // Where a try before moved it, it's moved to where it is: that only syncs the folder, which is all that's
+            // left to do (CAL-3142).
+            let start = if moved(from, to) { to.copy() } else { from.copy() }
+            let refused: String? = match kind(to) {
+                ok(there) => if there != none and start != to { some("{to} is there") } else {
+                    match rename_synced(start, to) {
+                        ok => none,
+                        err(e) => some("{e}"),
+                    }
                 },
-                _ => false,
+                err(e) => some("{e}"),
             }
-            if not moved {
-                lines.push(Entry.error("Failed to rename"))
+            if let why = refused {
+                lines.push(Entry.error("Failed to rename").with_thrown("java.io.IOException: {why}"))
             }
-            return moved
+            return refused == none
         },
+        Step.MakeRoom(p, from) => {
+            match kind(from) {
+                ok(some(_)) => return run(Step.Delete(p.copy()), mut lines),
+                ok(none) => match kind(p) {
+                    ok(some(Kind.File)) => return true,
+                    // What's no file, such as an empty folder, is deleted before each try, as in vanilla.
+                    ok(_) => return is_file(p) or run(Step.Delete(p.copy()), mut lines),
+                    err(_) => {},
+                },
+                err(_) => {},
+            }
+            // Where that can't be told, `p` may be all there is.
+            lines.push(Entry.warn("Failed to delete"))
+            return false
+        },
+        // The next move syncs the folder.
+        Step.Keep(from, to) => return moved(from, to) or run(Step.Rename(from.copy(), to.copy()), mut lines),
         Step.Present(p) => return is_file(p),
         Step.Deleted(p) => return not exists(p),
+    }
+}
+
+// Whether a try before moved `from` to `to`, and failed after that: only the sync of the folder can.
+fn moved(from: String, to: String) -> bool {
+    return match kind(from) {
+        ok(none) => is_file(to),
+        _ => false,
     }
 }
 

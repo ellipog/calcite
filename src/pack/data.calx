@@ -7,7 +7,10 @@
 module pack.data
 
 import pack.meta.{Block, blocks_namespace, blocks_path}
+import pack.stretch.{StretchFile}
+import protocol.wire.{DecodeError, Reader, Writer}
 import server.log.{Entry}
+import std.bytes.{put_u16_le, put_u32_le, u16_le, u32_le}
 import std.fs.{FsError, is_dir, is_file, read as read_path, read_part}
 import std.zip.{Zip}
 import std.zlib.{Format, decompress}
@@ -23,6 +26,11 @@ pub enum Place {
     SharedBytes(Shared<List<u8>>)
     File(String)
 }
+
+// What the boot cache holds of one: its fields but the first, which the lengths before it come to.
+const PLACE_BYTES: usize = 12
+// More than all of vanilla's take.
+const MOST_PLACE_BYTES: usize = 16777216
 
 struct DiskEntry {
     name_off: u32
@@ -98,82 +106,66 @@ impl Data {
         }
     }
 
-    /// Disk-backed view of a local-header zip stretch at `path` (already verified on disk):
-    /// keeps only a compact sorted index in RAM and reads entry bytes on demand with `read_part`.
-    pub fn of_disk_zip(path: String, bytes: own List<u8>) -> Data ! String {
-        var pairs = List<(String, u16, u32, u32)>()
-        var pos: usize = 0
-        let n = bytes.len()
-        while pos + 30 <= n {
-            let sig = u32(bytes[pos]) | (u32(bytes[pos + 1]) << 8) | (u32(bytes[pos + 2]) << 16) | (u32(bytes[pos + 3]) << 24)
-            if sig != 0x04034b50u32 {
-                break
-            }
-            let flags = u32(bytes[pos + 6]) | (u32(bytes[pos + 7]) << 8)
-            let method = u16.wrap(u32(bytes[pos + 8]) | (u32(bytes[pos + 9]) << 8))
-            if method != 0u16 and method != 8u16 {
-                return Data.of_zip(try Zip.walk(bytes))
-            }
-            let name_len = usize(u32(bytes[pos + 26]) | (u32(bytes[pos + 27]) << 8))
-            let extra_len = usize(u32(bytes[pos + 28]) | (u32(bytes[pos + 29]) << 8))
-            let data_off = pos + 30 + name_len + extra_len
-            var comp: u32 = u32(bytes[pos + 18]) | (u32(bytes[pos + 19]) << 8) | (u32(bytes[pos + 20]) << 16) | (u32(bytes[pos + 21]) << 24)
-            var next_pos: usize = data_off + usize(comp)
-            if (flags & 8u32) != 0u32 {
-                // Streaming data descriptor: scan for PK\x07\x08 where descriptor's comp_size matches distance from data_off
-                // and the byte after the 16-byte descriptor is EOF or the next PK\x03\x04 local header.
-                var scan = data_off
-                var found_dd = false
-                while scan + 16 <= n {
-                    if bytes[scan] == 0x50u8 and bytes[scan + 1] == 0x4bu8 and bytes[scan + 2] == 0x07u8 and bytes[scan + 3] == 0x08u8 {
-                        let dd_comp = u32(bytes[scan + 8]) | (u32(bytes[scan + 9]) << 8) | (u32(bytes[scan + 10]) << 16) | (u32(bytes[scan + 11]) << 24)
-                        if usize(dd_comp) == scan - data_off {
-                            let after = scan + 16
-                            let at_next = after == n or (after + 4 <= n and bytes[after] == 0x50u8 and bytes[after + 1] == 0x4bu8 and bytes[after + 2] == 0x03u8 and bytes[after + 3] == 0x04u8)
-                            if at_next {
-                                comp = dd_comp
-                                next_pos = after
-                                found_dd = true
-                                break
-                            }
-                        }
-                    }
-                    scan += 1
-                }
-                if not found_dd {
-                    return Data.of_zip(try Zip.walk(bytes))
-                }
-            }
-            if next_pos > n {
-                return Data.of_zip(try Zip.walk(bytes))
-            }
-            let name_bytes = bytes[pos + 30..pos + 30 + name_len].copy()
-            let name = String.from_utf8(name_bytes) else return Data.of_zip(try Zip.walk(bytes))
-            if not name.ends_with("/") {
-                pairs.push((name, method, u32.wrap(data_off), comp))
-            }
-            pos = next_pos
-        }
-        if pairs.is_empty() {
-            return Data.of_zip(try Zip.walk(bytes))
+    /// The files of the stretch at `path`, read from the disk as they're asked for. In memory it keeps
+    /// where each is and its name, sorted.
+    pub fn of_stretch(path: String, files: List<StretchFile>) -> Data {
+        var pairs = List<(String, usize)>()
+        pairs.reserve(files.len())
+        var name_bytes: usize = 0
+        for i in 0..files.len() {
+            if files[i].name.ends_with("/") { continue }
+            name_bytes += files[i].name.len()
+            pairs.push((files[i].name.copy(), i))
         }
         pairs.sort()
-        var total_name_bytes: usize = 0
-        for (nm, _, _, _) in pairs {
-            total_name_bytes += nm.len()
-        }
-        var arena = List<u8>()
-        arena.reserve(total_name_bytes)
+        var names = List<u8>()
+        names.reserve(name_bytes)
         var entries = List<DiskEntry>()
         entries.reserve(pairs.len())
-        for (nm, method, data_off, comp) in pairs {
-            let off = u32.wrap(arena.len())
-            let raw = nm.to_bytes()
-            for b in raw {
-                arena.push(b)
-            }
-            entries.push(DiskEntry { name_off: off, name_len: u16.wrap(raw.len()), method: method, data_off: data_off, comp_size: comp })
+        for (name, i) in pairs {
+            entries.push(DiskEntry { name_off: u32.wrap(names.len()), name_len: u16.wrap(name.len()), method: files[i].method, data_off: u32.wrap(files[i].start), comp_size: files[i].compressed })
+            names.extend(name.to_bytes())
         }
+        return Data.on_disk(path, names, entries)
+    }
+
+    /// Whether it's `of_stretch`'s, whose files are read from the disk.
+    pub fn is_on_disk(self) -> bool { return self.disk_only }
+
+    /// Writes where each file of `of_stretch`'s is, for the boot cache.
+    pub fn write_places(self, w: mut Writer) {
+        var table = List<u8>()
+        table.reserve(self.disk_entries.len() * PLACE_BYTES)
+        for e in self.disk_entries {
+            put_u16_le(mut table, e.name_len)
+            put_u16_le(mut table, e.method)
+            put_u32_le(mut table, e.data_off)
+            put_u32_le(mut table, e.comp_size)
+        }
+        w.byte_array(table)
+        w.byte_array(self.disk_names)
+    }
+
+    /// The files of the stretch at `path`, from where `write_places` wrote they are.
+    pub fn read_places(path: String, r: mut Reader) -> Data ! DecodeError {
+        let table = try r.byte_array(MOST_PLACE_BYTES)
+        let names = try r.byte_array(MOST_PLACE_BYTES)
+        if table.len() % PLACE_BYTES != 0 { fail DecodeError { message: "{table.len()} bytes of files' places" } }
+        var entries = List<DiskEntry>()
+        entries.reserve(table.len() / PLACE_BYTES)
+        var name_off: usize = 0
+        var at: usize = 0
+        while at < table.len() {
+            let name_len = u16_le(table, at)
+            entries.push(DiskEntry { name_off: u32.wrap(name_off), name_len: name_len, method: u16_le(table, at + 2), data_off: u32_le(table, at + 4), comp_size: u32_le(table, at + 8) })
+            name_off += usize(name_len)
+            at += PLACE_BYTES
+        }
+        if name_off != names.len() { fail DecodeError { message: "{names.len()} bytes of files' names, not {name_off}" } }
+        return Data.on_disk(path, names, entries)
+    }
+
+    fn on_disk(path: String, names: own List<u8>, entries: own List<DiskEntry>) -> Data {
         return Data {
             zips: List<Zip>(),
             paths: List<String>(),
@@ -182,7 +174,7 @@ impl Data {
             packs: [DataPack { id: String("vanilla"), namespaces: [String("minecraft")], decomposes: true, filter: none }],
             disk_only: true,
             disk_path: path.copy(),
-            disk_names: arena,
+            disk_names: names,
             disk_entries: entries,
         }
     }

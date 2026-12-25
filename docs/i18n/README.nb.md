@@ -25,7 +25,7 @@ Calcite er en server for Minecraft: Java Edition 26.4.1, skrevet fra bunnen av i
 ## Begrensninger
 
 - **Det finnes ingen stabil utgivelse ennå**, bare nightly-versjoner. Ta sikkerhetskopi av verdenen før du åpner den med en av dem.
-- **Én tråd kjører ticken for hele verdenen**, som i vanilla. Generering, lysberegning, lasting og lagring av chunker, og koding og komprimering av pakker, skjer på andre tråder. Vi jobber med å kjøre flere regioner av verdenen samtidig, men det er slått av som standard.
+- **Én tråd kjører ticken for alle entitetene**, som i vanilla. Generering, lysberegning, lasting og lagring av chunker, og koding og komprimering av pakker, skjer på andre tråder. Med minst tre prosessorer gjelder det også naturlig spawning, tilfeldige tick, regn og snø når spillerne er langt fra hverandre.
 - **Plugins og mods for andre servere virker ikke på Calcite.** Det gjelder blant annet plugins for Bukkit, Spigot og Paper, og mods for Fabric, Forge og NeoForge.
 - **Plugin-API-et er ikke ferdig.** Noen få av hendelsene og funksjonene [virker ikke ennå](https://calcitemc.com/nb/docs/host-api#status), og det kan komme flere til før den første utgivelsen.
 - **På Windows** må alle spillerne koble til på nytt når serveren starter på nytt, og krasjer den, er den nede til du starter den igjen.
@@ -165,7 +165,7 @@ Calcite skal gjøre det samme som vanilla overalt der en spiller, en farm eller 
 
 ## Dokumentasjon
 
-**Kjør en server:** [Kom i gang](nb/docs/guide/start.md) · [Spill med venner](nb/docs/guide/friends.md) · [Innstillinger](nb/docs/guide/configuration.md) · [Docker og serverpaneler](nb/docs/guide/docker.md) · [Omstart, krasj og drift](nb/docs/hosting.md) · [Forhåndsgenerere chunker](nb/docs/pregen.md) · [Bak en proxy](nb/docs/guide/proxies.md) · [Konsollen](nb/docs/guide/console.md) · [Profilering](nb/docs/guide/profiling.md) · [Opptak og avspilling](nb/docs/guide/recording.md) · [Verdener og vanilla](nb/docs/guide/vanilla.md)
+**Kjør en server:** [Kom i gang](nb/docs/guide/start.md) · [Spill med venner](nb/docs/guide/friends.md) · [Innstillinger](nb/docs/guide/configuration.md) · [Docker og serverpaneler](nb/docs/guide/docker.md) · [Omstart, krasj og drift](nb/docs/hosting.md) · [Forhåndsgenerere chunker](nb/docs/pregen.md) · [Bak en proxy](nb/docs/guide/proxies.md) · [Konsollen](nb/docs/guide/console.md) · [Profilering](nb/docs/guide/profiling.md) · [Opptak og avspilling](nb/docs/guide/recording.md) · [Verdener og vanilla](nb/docs/guide/vanilla.md) · [Kart over verdener og generatorer](nb/docs/guide/maps.md)
 
 **Skriv plugins:** [Din første plugin](nb/docs/plugins/first-plugin.md) · [Plugin-API-et, med alle guidene](nb/plugins/api/HOST_API.md) · [API-referanse](nb/docs/plugins/api/README.md) · [Pakking](nb/docs/plugins/packaging.md) · [WebAssembly](nb/docs/plugins/wasm.md) · [Testing](nb/docs/plugins/testing.md) · [Eksempler](nb/plugins/samples/README.md)
 

@@ -1,0 +1,207 @@
+/// Checks that a plugin's world, which a storage provider keeps, is the same whether or not it's let go
+/// of halfway through being made (CAL-2890). A chunk that's finished places its trees and structures in
+/// the half-made ones beside it, so those have to be with the provider too, or they're made again
+/// without that.
+///
+/// 2 by 2 chunks are loaded, one after the other. The server stops there, or not, and then the 4 by 2
+/// east of them are. In the end each block must be as in the world of a server that never stopped.
+///
+/// - `stopped`: with a provider that takes every save.
+/// - `refused`: with one that refuses every save till after the stop, so they're in the rescue journal,
+///   and the next start gives them to it.
+/// - `unloaded`: the world is unloaded, not the server stopped.
+module test.cal_2890
+
+import server.link.{Link}
+import std.fs.{copy_dir_all, is_dir, remove_dir_all}
+import std.net.{Net}
+import std.time.{Instant}
+import storage.players.{PlayerFiles}
+import storage.rescue.{JournalSetup, LiveJournal}
+import storage.store.{InstanceFactory, RecordKind, StoreOwners, WorldId}
+import test.forced_generation.{normal_world}
+import test.storage_refused.{MemoryFactory, Provider, new_world, start_shared}
+import test.support.hostile.{Rig, Vanilla, WORLDS, open_server_in}
+import world.pos.{ChunkPos}
+import world.states.{StateCodec}
+
+const FIRST: i32 = 2
+const LAST: i32 = 6
+const DEEP: i32 = 2
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic("cal_2890: {what}")
+    }
+}
+
+fn opened(v: Vanilla, folder: String, provider: Provider, id: WorldId) -> Rig {
+    return open_kept(v, folder, MemoryFactory { provider: provider.copy(), by_section: false }, id)
+}
+
+/// A server whose Overworld is kept by the provider that `factory` makes, as it keeps a plugin's world.
+pub fn open_kept<F: InstanceFactory + Send>(v: Vanilla, folder: String, factory: own F, id: WorldId) -> Rig {
+    let net = Net.new()!
+    new_world(folder)
+    var owners = StoreOwners.new()
+    let source = LiveJournal.new("world", id.to_string())
+    let stores = owners.open_pinned("{folder}/world", id, "minecraft:overworld", factory, source)!
+    let checkpoint = stores.shared_checkpoint() ?? panic("cal_2890: the provider's store has no checkpoint")
+    var server = open_server_in(v, Link.live(net), "{folder}/dims", false, true, none, none, -1, false, some(stores), none)
+    server.open_saving(PlayerFiles { folder: "{folder}/world/players/data" }, "{folder}/world")
+    server.open_journal(JournalSetup { folder: "{folder}/rescue", level: String("world"), max_bytes: 1 << 30, id: String("2890"), started_ms: 1, prefix: String("journal") }, 20)
+    server.share_provider_for_test(0, checkpoint)
+    var rig = Rig { net: net, server: server, port: 0, clients: [], now: 0, loud: false }
+    rig.console(String("tick freeze"))
+    return rig
+}
+
+// Loads the chunks from `from` to `to`, one after the other, so they're made in the same order each
+// time.
+fn load(rig: mut Rig, from: i32, to: i32) {
+    let began = unsafe { Instant.now() }
+    for x in from..to {
+        for z in 0..DEEP {
+            rig.console("forceload add {x * 16} {z * 16}")
+            while not rig.server.chunk_full_for_test(0, x, z) {
+                check(unsafe { Instant.now() }.secs_since(began) < 600.0, "chunk {x} {z} was never made")
+                rig.tick()
+            }
+        }
+    }
+    rig.settle()
+}
+
+/// Stops the server, and checks that it said nothing of chunks it couldn't save.
+pub fn stop(rig: mut Rig, what: str) {
+    rig.server.halt()
+    let began = unsafe { Instant.now() }
+    while rig.server.saves_away() > 0 or rig.server.closing() > 0 {
+        check(unsafe { Instant.now() }.secs_since(began) < 300.0, "{what}: the stop left {rig.server.saves_away()} saves")
+        rig.wait_step()
+        rig.server.settle_journal()
+    }
+    for line in rig.server.take_logs() {
+        for bad in ["Failed to store chunk", "Failed to save chunk", "Lost unsaved partial chunk", "half-made", "saves are lost"] {
+            check(not line.message.contains(bad), "{what}: the server said: {line.message}")
+        }
+    }
+}
+
+// The blocks of every chunk loaded, one chunk after the other.
+fn blocks(rig: Rig) -> List<List<u32>> {
+    var out = List<List<u32>>()
+    for x in 0..LAST {
+        for z in 0..DEEP {
+            var chunk = List<u32>()
+            for y in -64..320 {
+                for i in 0..256 {
+                    chunk.push(rig.server.block_state_for_test(0, x * 16 + (i & 15), y, z * 16 + (i >> 4)))
+                }
+            }
+            out.push(chunk)
+        }
+    }
+    return out
+}
+
+fn holds(data: List<u8>, word: str) -> bool {
+    let wanted = String(word).to_bytes()
+    var i: usize = 0
+    while i + wanted.len() <= data.len() {
+        if data[i..i + wanted.len()] == wanted { return true }
+        i += 1
+    }
+    return false
+}
+
+/// How many half-made chunks the provider has, and how many finished ones.
+pub fn kept(provider: Provider) -> (usize, usize) {
+    var half: usize = 0
+    var whole: usize = 0
+    for x in -8..FIRST + 8 {
+        for z in -8..DEEP + 8 {
+            let nbt = provider.nbt_at(RecordKind.Chunk, ChunkPos { x: x, z: z }) else continue
+            if holds(nbt, "minecraft:full") { whole += 1 } else { half += 1 }
+        }
+    }
+    return (half, whole)
+}
+
+enum End { Never, Stops, Refused, Unloads }
+
+fn made(v: Vanilla, end: End, what: str) -> List<List<u32>> {
+    var folder = "{WORLDS}/cal2890-{what}"
+    let again = "{folder}-again"
+    for old in [folder.copy(), again.copy()] {
+        if is_dir(old) { remove_dir_all(old)! }
+    }
+    let provider = Provider.new()
+    let id = WorldId.mint()
+    var rig = opened(v, folder, provider, id)
+    if end == End.Refused { provider.refuse(["save"]) }
+    load(mut rig, 0, FIRST)
+    if end != End.Never {
+        if end == End.Unloads {
+            check(rig.server.unload_world_for_test(0), "{what}: the world wasn't unloaded")
+            check(kept(provider).0 > 0, "{what}: the provider has {kept(provider)} half-made and finished chunks once the world is unloaded")
+        }
+        stop(mut rig, what)
+        if end == End.Refused {
+            check(kept(provider) == (0, 0), "{what}: the provider took a save it refused")
+            provider.refuse([])
+            // Copied, as Windows moves no folder with an open file in it.
+            copy_dir_all(folder.copy(), again.copy())!
+            folder = again.copy()
+            start_shared(folder, provider, id.to_string(), "02-00-00")
+        }
+        let (half, whole) = kept(provider)
+        check(half > whole and whole >= usize.wrap(FIRST * DEEP), "{what}: the provider has {half} half-made chunks and {whole} finished ones")
+        rig = opened(v, folder, provider, id)
+        load(mut rig, 0, FIRST)
+    }
+    load(mut rig, FIRST, LAST)
+    let found = blocks(rig)
+    stop(mut rig, what)
+    for old in ["{WORLDS}/cal2890-{what}", again.copy()] {
+        if is_dir(old) { remove_dir_all(old)! }
+    }
+    return found
+}
+
+// Checks that `got` is `want`, naming the first chunk that isn't and what's most often another block.
+fn same(states: StateCodec, want: List<List<u32>>, got: List<List<u32>>, what: str) {
+    var kinds = Map<String, usize>()
+    var chunks = List<String>()
+    for c in 0..want.len() {
+        var here: usize = 0
+        for i in 0..want[c].len() {
+            if want[c][i] == got[c][i] { continue }
+            here += 1
+            let kind = "{states.command_text(want[c][i])} is {states.command_text(got[c][i])}"
+            let before = kinds.get(kind) ?? 0
+            kinds.insert(kind, before + 1)
+        }
+        if here > 0 { chunks.push("{here} in {c / usize.wrap(DEEP)} {c % usize.wrap(DEEP)}") }
+    }
+    if chunks.is_empty() { return }
+    var most = List<(usize, String)>()
+    for (kind, count) in kinds { most.push((count, kind.copy())) }
+    most.sort()
+    let (count, kind) = most[most.len() - 1].copy()
+    panic("cal_2890: {what}: other blocks than without it: {chunks}; {count} times {kind}")
+}
+
+pub fn main() {
+    let v = normal_world()
+    let g = v.world.dims[0].gen.copy() ?? panic("the Overworld isn't generated")
+    let states = StateCodec.new(g.blocks.copy())
+    let whole = made(v, End.Never, "never")
+    same(states, whole, made(v, End.Stops, "stopped"), "stopped")
+    println("ok stopped")
+    same(states, whole, made(v, End.Refused, "refused"), "refused")
+    println("ok refused")
+    same(states, whole, made(v, End.Unloads, "unloaded"), "unloaded")
+    println("ok unloaded")
+    println("ok")
+}

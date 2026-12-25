@@ -5,7 +5,7 @@ description: Como ler e alterar os inventários dos jogadores, criar itens perso
 
 # Inventários
 
-Um plugin obtém o inventário de um jogador com `player_inventory` e o lê e escreve um slot por vez. As pilhas de itens atravessam a ABI como NBT, do jeito que o vanilla as salva: um compound com `id`, `count` e `components` opcional. Um slot vazio corresponde a bytes vazios.
+Um plugin obtém o inventário de um jogador com `player_inventory` e o lê e escreve um slot por vez. As pilhas de itens atravessam a ABI como NBT, do jeito que o vanilla as salva: um compound com `id`, `count` e `components` opcional. Um slot vazio corresponde a bytes vazios. Uma [instância live](live-instance.md#menus) pode abrir menus cujos slots ela mesma mantém, também para clientes com um mod.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -201,12 +201,13 @@ let worn = try ctx.item_component(edge, damage)    // 5, as NBT
 
 ## Contêineres virtuais {#virtual-containers}
 
-Um plugin pode abrir uma tela de contêiner sem nenhum bloco por trás, para um menu de botões. Os itens nela são só mostrados: um clique nunca move nada no menu nem no inventário do jogador, e fechar a tela restaura o cursor. Essas chamadas exigem `virtual` e um jogador na região que faz a chamada.
+Um plugin pode abrir uma tela de contêiner sem nenhum bloco por trás, para um menu de botões. Os itens nela são só mostrados: um clique nunca move nada no menu nem no inventário do jogador, e fechar a tela restaura o cursor, a menos que o plugin permita mover itens nela. Essas chamadas exigem `virtual` e um jogador na região que faz a chamada.
 
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
 | `inventory_open_virtual(player, menu, title)` | Abre a tela depois que a chamada dá certo e retorna o inventário dela, para preencher com `inventory_set` na mesma chamada. `menu` vai de `minecraft:generic_9x1` a `minecraft:generic_9x6` (9 a 54 slots), ou é `minecraft:anvil` (3) ou `minecraft:hopper` (5). `title` é um componente de texto. | `unsupported` para outro menu. `bad_handle` para algo que não é um menu. `denied` em um handler de `"container_open"` ou `"container_close"`. `bad_layout` ou `bad_argument` para o título. |
 | `inventory_track_virtual(inventory, key)` | Na mesma chamada, pede eventos `"virtual_menu"` sobre essa tela e retorna o número de visualização dela. `key` é um número que o plugin escolhe para distinguir os menus dele. | `bad_argument` para uma chave negativa. `conflict` quando ela já é rastreada. `denied` para a tela de outro plugin. |
+| `inventory_set_virtual_interactive(inventory, put, take)` | Na mesma chamada, depois que a tela é rastreada, permite que os jogadores ponham itens em alguns slots e os tirem de alguns. `put` e `take` têm um bit para cada slot, o mais baixo para o slot 0. | `conflict` quando ela não é rastreada. `unsupported` para uma bigorna. `bad_argument` para um bit além do último slot. `denied` para a tela de outro plugin ou uma que já está aberta. |
 | `inventory_edit_virtual(player, view)` | Uma cópia dos slots da tela aberta para alterar com `inventory_set`. Todos mudam juntos depois que a chamada dá certo. | `stale_handle` quando essa tela não está mais aberta. `denied` para a de outro plugin. `conflict` quando há uma edição ou um fechamento esperando. |
 | `inventory_set_virtual_title(inventory, title)` | Muda o título com uma dessas edições, sem fechar a tela. | `unsupported` para uma bigorna ou um funil. `denied` para um inventário que não é uma edição. |
 | `inventory_close_virtual(player, view)` | Fecha a tela, se ela ainda for a que está aberta. | Como `inventory_edit_virtual`. |
@@ -263,6 +264,8 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 O plugin solicita `commands`, `events`, `persistence`, `virtual` e `world_write`. [Eventos](events.md#blocks-items-and-inventories) explica melhor as fases, e como `"inventory_click"` pode barrar um clique antes. Um segundo clique enviado antes de o cliente ver o resultado do primeiro não é repassado: em vez disso, o servidor reenvia a tela.
+
+Para que os jogadores possam guardar itens em uma tela assim, chame `inventory_set_virtual_interactive` depois de `inventory_track_virtual`. Para as duas primeiras linhas de um baú, `put` e `take` são ambos `(1u64 << 18) - 1`, e os outros slots continuam sendo botões. Os itens se movem como em um baú, e `"virtual_menu"` vem depois de cada clique com os slots como ele os deixou. Os itens nesses slots são do plugin, então salve-os a cada clique. Ao fechar a tela, os jogadores só recebem de volta o que está no cursor, e `closed` traz os slots mais uma vez.
 
 ## Entregar um kit inteiro {#giving-a-whole-kit}
 

@@ -64,7 +64,7 @@ pub enum Ask {
     Batched(u64)
     /// The store has those of the batches up to the one numbered so, but for those of the chunks given.
     Stored(u64, List<ChunkPos>)
-    /// The journal has failed, so nothing takes them to the store any more.
+    /// A store has ended, so nothing takes them to the store any more.
     StoreLost
     Close
     /// From now on, each batch written is first added to a rescue journal of its own, as `setup`
@@ -486,6 +486,8 @@ pub struct EntityIoState {
     // the reads that wait are answered in between; and whether the journal took all of it (CAL-1902).
     finishing: Ask? = none
     finish_wrote: bool = true
+    // Whether it's on to syncing the region files written, `sync_more`.
+    finish_syncs: bool = false
     // How many chunks were read since a region was last written as it finishes that.
     finish_reads: usize = 0
     // How many were read ahead of a notice or a question asked before them, since one was last taken up.
@@ -622,10 +624,11 @@ impl EntityIoState {
         return self.pending_regions.len()
     }
 
-    pub fn fail_next_wal_sync(mut self) {
+    /// For tests: the log's next `count` batches can't be synced.
+    pub fn fail_wal_syncs(mut self, count: u32) {
         if let j = self.wal.take() {
             var journal = j
-            journal.fail_next_sync()
+            journal.fail_syncs(count)
             self.wal = some(journal)
         }
     }
@@ -643,6 +646,14 @@ impl EntityIoState {
     // regions recovers atomically (CAL-1761).
     fn journal_pending(mut self) -> bool {
         return self.journal_pending_with(false)
+    }
+
+    // The log says once that the journal can't be written, not once for each dimension: `logged`, what a
+    // failed batch of `journal`, this dimension's log, logged, is left out while the saver's fails too.
+    fn leave_unsaid(self, journal: mut Journal, logged: mut List<Entry>) {
+        if self.gate_failed_from == 0 or logged.is_empty() { return }
+        logged.clear()
+        journal.unsay()
     }
 
     fn journal_pending_with(mut self, ignore_gate: bool) -> bool {
@@ -678,8 +689,11 @@ impl EntityIoState {
         var durable = journal.active()
         if not entries.is_empty() {
             var logged = List<Entry>()
+            // Without the `level.dat` this start writes, a recovery would refuse what's in here.
+            self.storage.may_write()
             journal.add(most, entries, mut logged, force, gens)
             durable = journal.active()
+            if not durable { self.leave_unsaid(mut journal, mut logged) }
             self.wal_failed = not durable
             if durable {
                 for i in 0..self.writes.list.len() {
@@ -767,8 +781,10 @@ impl EntityIoState {
             var logged = List<Entry>()
             // Each marked with the last base the log was told of, as the batch is handed in one ask
             // and journaled as it comes (CAL-1976).
+            self.storage.may_write()
             journal.add(most, entries, mut logged, force)
             let active = journal.active()
+            if not active { self.leave_unsaid(mut journal, mut logged) }
             self.wal_failed = not active
             if active {
                 self.wal_failed_at = none
@@ -827,6 +843,7 @@ impl EntityIoState {
     fn finish(mut self, ask: own Ask) {
         self.finishing = some(ask)
         self.finish_wrote = true
+        self.finish_syncs = false
         self.finish_reads = 0
     }
 
@@ -843,11 +860,65 @@ impl EntityIoState {
             }
         }
         self.finish_reads = 0
-        if self.write_more() {
+        if self.write_more() or self.sync_more(ask) {
             self.finishing = some(ask)
             return
         }
         self.finished(ask)
+    }
+
+    // One more region file synced, for an answer the rescue journal lets go of saves by, as it may only
+    // once they're on the disk: with `sync-chunk-writes` off that takes a sync of each file written
+    // (CAL-2864). Whether there was one. The crash keeper's answer needs none, as the journal stays after
+    // a crash.
+    fn sync_more(mut self, ask: Ask) -> bool {
+        match ask {
+            Ask.FlushAt(_, _, _) | Ask.Durable(_) => {},
+            _ => return false,
+        }
+        if not self.finish_wrote { return false }
+        if not self.finish_syncs {
+            self.finish_syncs = true
+            _ = self.storage.sync_begin()
+        }
+        var logged = List<Entry>()
+        let synced = self.storage.sync_next(mut logged)
+        self.tell(logged)
+        return synced
+    }
+
+    // Whether nothing written may be missing on the disk for good, telling the server where it is.
+    fn all_kept(mut self) -> bool {
+        var logged = List<Entry>()
+        let kept = self.storage.all_kept(mut logged)
+        self.tell(logged)
+        return kept
+    }
+
+    // Tells the server as soon as something the rescue journal has may be missing on the disk, though no
+    // probe asks, as the chunk thread does (CAL-3250).
+    fn tell_lost(mut self) {
+        if self.closed or not self.gated or self.storage.is_whole() { return }
+        _ = self.all_kept()
+    }
+
+    // Before the files are closed, all that the probes of the rescue journal's wait for synced: whether
+    // they may be told it's kept.
+    fn finish_syncing(mut self) -> bool {
+        if self.waiting_flushes.is_empty() { return true }
+        _ = self.storage.sync_begin()
+        var logged = List<Entry>()
+        while self.storage.sync_next(mut logged) {}
+        self.tell(logged)
+        return self.all_kept()
+    }
+
+    fn tell(mut self, logged: List<Entry>) {
+        if logged.is_empty() { return }
+        var lines = List<Entry>()
+        on_io(logged, mut lines)
+        self.done.send(EntityDone.Wrote(lines))
+        self.waker.wake()
     }
 
     // Answers what `finish` was handed, everything ready written.
@@ -866,8 +937,9 @@ impl EntityIoState {
             },
             Ask.FlushAt(seq, _, to) => {
                 self.sync_instance()
+                let good = wrote and self.base_good() and self.all_kept()
                 var reply = to
-                reply.send(wrote and self.base_good() and self.probe_covers_writes(seq))
+                reply.send(good and self.probe_covers_writes(seq))
             },
             Ask.Sync(to) => {
                 match self.storage.sync() {
@@ -880,6 +952,9 @@ impl EntityIoState {
                         on_io(logged, mut lines)
                         self.done.send(EntityDone.Wrote(lines))
                         self.waker.wake()
+                        // The probes after this are answered no without a look at the files, so it's
+                        // told here.
+                        _ = self.all_kept()
                     },
                 }
                 var reply = to
@@ -887,7 +962,7 @@ impl EntityIoState {
             },
             Ask.Durable(_) => {
                 self.sync_instance()
-                let good = wrote and self.base_good()
+                let good = wrote and self.base_good() and self.all_kept()
                 var still = List<(u64, bool, Sender<bool>)>()
                 while let (need, replaced, wto) = self.waiting_flushes.pop() {
                     if not self.flush_waits(need, replaced) {
@@ -936,7 +1011,7 @@ impl EntityIoState {
         return journaled
     }
 
-    // Caps `self.writes` at `WRITE_HARD_CAP` while `EntityGate` is in a latched failure state
+    // Caps `self.writes` at `WRITE_HARD_CAP` while the saver's journal can't be written
     // (`gate_failed_from > 0`) by flushing the oldest held region to storage without clearing
     // `gate_failed_from`, preventing unbounded memory growth after a saver failure (CAL-1761).
     fn flush_overflow_while_failed(mut self) {
@@ -1135,7 +1210,7 @@ impl EntityIoState {
             Ask.FlushAt(seq, _, to) => {
                 var reply = to
                 let allowed = not self.gated or (seq <= self.durable and (self.gate_failed_from == 0 or seq < self.gate_failed_from))
-                reply.send(base_good and allowed and self.probe_covers_writes(seq))
+                reply.send(base_good and self.storage.is_whole() and allowed and self.probe_covers_writes(seq))
             },
             Ask.Sync(to) => {
                 var reply = to
@@ -1394,6 +1469,7 @@ fn wait_backoff_or_disconnect(s: mut EntityIoState, asks: mut Receiver<Ask>) -> 
 }
 
 pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> bool {
+    s.tell_lost()
     if not s.sealed {
         s.drain_asks(mut asks)
         if let ask = s.finishing.take() {
@@ -1512,7 +1588,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
     match ask {
         Ask.Seal(to) => {
             _ = s.write_all()
-            let base_good = s.base_good()
+            let base_good = s.finish_syncing() and s.base_good()
             while let (need, _, wto) = s.waiting_flushes.pop() {
                 var wreply = wto
                 let allowed = not s.gated or (need <= s.durable and (s.gate_failed_from == 0 or need < s.gate_failed_from))
@@ -1530,6 +1606,14 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
                 on_io(logged, mut lines)
                 s.done.send(EntityDone.Wrote(lines))
                 s.waker.wake()
+            }
+            s.tell_lost()
+            // One still held for the journal's batch isn't in the files either, and it's not to go past the
+            // journal (CAL-1761), so that stays as well (CAL-3250).
+            if s.storage.is_anvil() and s.gated and not s.writes.is_empty() {
+                var held = List<Entry>()
+                s.storage.journal_alone(mut held)
+                s.tell(held)
             }
             s.sealed = true
             var reply = to
@@ -1714,7 +1798,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
             if not s.closed { s.unstored.put(chunk_key(pos.x, pos.z), tag, true, true) }
         },
         Ask.Batched(batch) => s.unstored.batched(batch),
-        Ask.Stored(batch, refused) => s.unstored.stored(batch, refused.map(|pos| chunk_key(pos.x, pos.z))),
+        Ask.Stored(batch, refused) => _ = s.unstored.stored(batch, refused.map(|pos| chunk_key(pos.x, pos.z))),
         Ask.StoreLost => s.unstored.lose_all(),
         Ask.Gate => {
             s.gated = true
@@ -1722,7 +1806,9 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
             s.gate_failed_from = 0
         },
         Ask.Durable(seq) => {
-            s.durable = durable_after(s.durable, s.gate_failed_from, seq)
+            // Batches that failed before are in it too (CAL-2891).
+            s.gate_failed_from = 0
+            s.durable = s.durable.max(seq)
             if not s.waiting_flushes.is_empty() {
                 var any_ready = false
                 for (need, replaced, _) in s.waiting_flushes {
@@ -1793,15 +1879,16 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
         },
         Ask.Close => {
             let wrote = s.write_all_on_close()
-            let good = wrote and s.base_good()
+            let good = s.finish_syncing() and wrote and s.base_good()
             while let (need, _, wto) = s.waiting_flushes.pop() {
                 var wreply = wto
                 let allowed = not s.gated or (need <= s.durable and (s.gate_failed_from == 0 or need < s.gate_failed_from))
                 wreply.send(good and allowed)
             }
             var logged = List<Entry>()
-            // As the chunk thread's close says it (CAL-1882, CAL-2827).
-            var flushed = wrote and s.failed_writes.is_empty() and not (s.storage.is_anvil() and s.sync_failed)
+            // As the chunk thread's close says it (CAL-1882, CAL-2827): what went to the region files
+            // past a log that can't be written is kept all the same (CAL-2891).
+            var flushed = s.writes.is_empty() and s.failed_writes.is_empty() and not (s.storage.is_anvil() and s.sync_failed) and s.storage.is_whole()
             let why = if s.release_on_close { s.storage.close() } else { s.storage.drain() }
             if let e = why {
                 logged.extend(s.storage.untold())
@@ -1971,11 +2058,6 @@ impl EntityFlush {
     }
 }
 
-fn durable_after(durable: u64, failed_from: u64, seq: u64) -> u64 {
-    let cap = if failed_from > 0 { failed_from - 1 } else { seq }
-    return durable.max(seq.min(cap))
-}
-
 // A single queue token serializes saver notices with the first start, which publishes the
 // accumulated watermark before releasing the token or accepting any entity IO work.
 struct EntityGateStart {
@@ -1992,7 +2074,11 @@ pub struct EntityGate {
 }
 
 impl EntityGate {
-    /// The saver's atomic rescue-journal batches up to `seq` are durable on disk.
+    /// A gate that talks to the thread's queue `to` directly.
+    pub fn of(to: own Sender<Ask>) -> EntityGate { return EntityGate { to: to } }
+
+    /// The saver's atomic rescue-journal batches up to `seq` are durable on disk, those that failed
+    /// before among them.
     pub fn durable(mut self, seq: u64) {
         self.notice(seq, false)
     }
@@ -2003,13 +2089,14 @@ impl EntityGate {
         self.to.send(Ask.Stored(batch, refused))
     }
 
-    /// The journal has failed, so no batch takes anything to the store from here.
+    /// Nothing is saved to the store any more, as one that shares the journal has ended.
     pub fn store_lost(mut self) {
         self.to.send(Ask.StoreLost)
     }
 
-    /// The saver's atomic rescue-journal batch `seq` failed to write or sync; do not advance
-    /// `durable` and fail any `FlushAt` probes waiting on `<= seq`.
+    /// The saver's atomic rescue-journal batch `seq` failed to write or sync: nothing after it is
+    /// written until `durable` says it's on the disk after all, and any `FlushAt` probe waiting for
+    /// it is answered no.
     pub fn failed(mut self, seq: u64) {
         self.notice(seq, true)
     }
@@ -2025,7 +2112,8 @@ impl EntityGate {
                         state.failed_from = seq
                     }
                 } else {
-                    state.durable = durable_after(state.durable, state.failed_from, seq)
+                    state.failed_from = 0
+                    state.durable = state.durable.max(seq)
                 }
                 put.send(state)
                 self.before_start = some(pending)

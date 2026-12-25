@@ -5,6 +5,8 @@
 ///   writes go at 512 ready, when idle, at 1 s (`WRITE_WAIT_NS`) or 64 MiB (`WRITE_HELD_BYTES`).
 /// - With any read waiting (held for an encode or queued/deferred behind saves), writes wait for
 ///   reads unless `WRITE_WAIT_NS` or `WRITE_HELD_BYTES` is reached.
+/// - Once a region has gone, the reads that waited for it go before the next region (D2679), unless
+///   `WRITE_HELD_BYTES` is reached.
 /// - `PendingWrites`'s O(1) ready key set, per-key ready timestamp, `ready_len`, `ready_bytes`,
 ///   `place`, `bytes` and exact `ready_since` match an independent brute-force shadow model across
 ///   every mutation, and `take_ready_region` writes whole regions either largest-first or oldest-first.
@@ -1058,6 +1060,46 @@ fn io_region_flush_reports_failed_keys() {
     remove_dir_all(dir)!
 }
 
+// A read waiting while writes in several regions are overdue goes after the first of them, not after them all
+// (D2679), and what's asked after it doesn't hold the writes up: the next region goes once what waited is taken.
+fn io_reads_go_between_overdue_regions() {
+    let dir = temp_dir()!
+    make_dir_all(dir.copy())!
+    var h = IoLoopHarness.new(dir.copy())
+    for region in 1..4 {
+        let pos = ChunkPos { x: region * 32, z: 0 }
+        h.put_ready_at(pos, parked(pos, 5), 0)
+    }
+    unsafe { sleep(1050000000) }
+    h.send_peek(ChunkPos { x: 0, z: 0 })
+    h.send_peek(ChunkPos { x: 1, z: 0 })
+    check(h.step(), String("expected the first overdue region to be written"))
+    check(h.writes_len() == 2 and h.inbox_reads() == 2, String("expected one region written and both reads waiting"))
+    // Asked once the first region's written, so it waits for the second.
+    h.send_peek(ChunkPos { x: 2, z: 0 })
+    // Saves whose encoding ended as the region was written go first, and take no read's turn.
+    for n in 1..3 {
+        h.send_saved(ChunkPos { x: 100 + n, z: 0 }, u64.wrap(n), 0, none)
+    }
+    for n in 1..3 {
+        check(h.step(), String("expected an encoded save to be taken in"))
+        check(h.writes_len() == 2 and h.inbox_reads() == 3, "encoded save {n} went after {h.writes_len()} regions, with {h.inbox_reads()} reads left")
+    }
+    for x in 0..2 {
+        check(h.step(), String("expected a waiting read to be answered"))
+        check(h.writes_len() == 2, "read {x} waited for another region, with {h.writes_len()} left")
+    }
+    check(h.step(), String("expected the second overdue region to be written"))
+    check(h.writes_len() == 1 and h.inbox_reads() == 1, String("a read asked later held the second region up"))
+    check(h.step(), String("expected the last read to be answered"))
+    check(h.writes_len() == 1 and h.inbox_reads() == 0, String("the last read waited for the third region"))
+    check(h.step(), String("expected the third region to be written"))
+    check(h.writes_len() == 0, String("the third region wasn't written"))
+    h.send_close()
+    check(h.step(), String("expected close"))
+    remove_dir_all(dir)!
+}
+
 // CAL-1879: per-key save generation prevents older held writes from acknowledging newer failed
 // encodes without rejecting older valid protos behind a failed newer level save:
 // 1. Older write (gen=1) held, newer ParkStarts (gen=2) fails -> failed=[(K, 2)]; flushing the
@@ -1264,10 +1306,11 @@ fn io_older_held_write_does_not_clear_newer_encode_failure() {
     remove_dir_all(dir)!
 }
 
-// Once `Ask.Failed(t)` latches `gate_failed_from != 0`, every `FlushAt(need)` waiter whose
+// Once `Ask.Failed(t)` sets `gate_failed_from != 0`, every `FlushAt(need)` waiter whose
 // `need > durable_tick()` (even when `need < gate_failed_from`) must resolve `false` immediately
 // instead of stranding, while `need <= durable_tick()` still resolves cleanly and gated writes
-// remain blocked behind `ChunkGate` (CAL-1761).
+// remain blocked behind `ChunkGate` (CAL-1761). Till a later batch is durable: it has what the failed
+// one had, so all of it goes on (CAL-2891).
 fn io_chunk_gate_failed_rejects_flush_at_above_durable() {
     let dir = temp_dir()!
     var h = IoLoopHarness.new(dir.copy())
@@ -1306,13 +1349,17 @@ fn io_chunk_gate_failed_rejects_flush_at_above_durable() {
     check(h.step(), String("expected Ask.FlushAt(10)"))
     check(ok_10.next() == some(true), String("FlushAt(10) within durable_tick failed unexpectedly"))
 
-    // Later Ask.Durable(20) must not release p_gated (need=15 >= gate_failed_from=15).
+    var before = h.send_flush_ready()
+    check(h.step(), String("expected Ask.FlushReady"))
+    check(before.next() == some(true) and h.writes_len() == 1 and h.state.writes.has(chunk_key(p_gated.x, p_gated.z)), String("a gated chunk was written past the failed tick 15"))
     h.send_durable(20)
     check(h.step(), String("expected Ask.Durable(20)"))
     var fr = h.send_flush_ready()
     check(h.step(), String("expected Ask.FlushReady"))
-    check(fr.next() == some(true), String("FlushReady failed unexpectedly"))
-    check(h.writes_len() == 1 and h.state.writes.has(chunk_key(p_gated.x, p_gated.z)), String("Ask.Durable(20) released gated chunk at failed tick 15"))
+    check(fr.next() == some(true) and h.writes_len() == 0, String("Ask.Durable(20) left a chunk held for the failed tick 15"))
+    var late_15 = h.send_flush_at(15)
+    check(h.step(), String("expected late Ask.FlushAt(15)"))
+    check(late_15.next() == some(true), String("FlushAt(15) fails after Ask.Durable(20)"))
 
     h.send_close()
     check(h.step(), String("expected close"))
@@ -1424,6 +1471,7 @@ pub fn main() {
     io_starts_held_on_encode_read_held()
     io_loop_and_seal_ordering()
     io_region_flush_reports_failed_keys()
+    io_reads_go_between_overdue_regions()
     io_failed_encode_retried_and_written()
     io_older_held_write_does_not_clear_newer_encode_failure()
     older_level_save_failure_leaves_newer_save_pending()

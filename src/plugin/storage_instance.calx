@@ -11,11 +11,11 @@ import plugin.storage_files.{StorageFiles}
 import plugin.storage_wire.{Revision, StorageReply, StorageRequest, decode_reply, encode_request}
 import plugin.wasm.{WasmInstance, WasmStores}
 import server.i18n.{Locale}
-import server.log.{Entry}
+import server.log.{Entry, Log}
 import std.bytes.{from_hex, u64_le}
 import std.crypto.{random_bytes}
 import std.fs.{is_dir, make_dir_all}
-import storage.rescue.{RecoveryStores, StoreFor, dimension_of}
+import storage.rescue.{RecoveryStores, StoreFor, dimension_of, stop_came}
 import storage.chunk.{join_chunk_sections}
 import storage.held.{Known}
 import storage.section_delta.{read_section_state, wire_section_revision}
@@ -42,6 +42,9 @@ pub struct StorageFactory {
     pub seconds: i32
     pub watch: Shared<DeadlineWatch>?
     pub account: StageAccount
+    /// How many nanoseconds a call may take on the clock, unless four times its budget is more, while
+    /// the plugin has had no fault within its fault window.
+    pub clock_ns: u64 = CALL_CLOCK_NS
     /// Whether its stores are opened to recover from a crash, `StorageFiles.recovering`.
     pub recovering: bool = false
     /// For tests, the faults of its stores' disk, `StorageFiles.faults`.
@@ -64,6 +67,12 @@ impl StorageFactory {
     }
 }
 
+// How long a storage call may take on the clock in play. A sync waits for the disk, which is no fault of
+// the plugin, but the tick thread waits for it at `save-all flush`. After a fault the plugin's calls have
+// only four times their budget, till its fault window is over. So a provider that hangs each time doesn't
+// hold that up until the hang restart comes: one call this long, then a few short ones (CAL-3188).
+const CALL_CLOCK_NS: u64 = 10000000000
+
 // How many milliseconds of CPU time a storage call may take in a crash recovery, unless its budget
 // is more, and so four times that on the clock: nobody is playing, and one that runs out stops the
 // server from starting (CAL-2855).
@@ -76,7 +85,8 @@ pub struct PinnedRecovery {
     dynamic: Map<String, (WorldId, StorageFactory)> = Map<String, (WorldId, StorageFactory)>()
     owners: StoreOwners
     dimensions: Map<String, DimensionStores> = Map<String, DimensionStores>()
-    pub notices: List<Entry> = []
+    /// Where a line that can't wait goes.
+    pub out: Log? = none
 }
 
 // A recovery gives up once a call to its store fails, and the next start begins it again. So the instance
@@ -128,8 +138,10 @@ impl RecoveryStores for PinnedRecovery {
     fn before_change(mut self) {}
 
     fn tell(mut self, line: Entry) {
-        self.notices.push(line.copy())
+        if let out = mut self.out { out.entry("ServerMain", line) }
     }
+
+    fn stop_asked(self) -> bool { return stop_came() }
 
     fn finish(mut self, lines: mut List<Entry>) -> String? {
         var why: String? = none
@@ -210,10 +222,12 @@ impl ProviderInstance {
 
     fn call(mut self, request: StorageRequest) -> StorageReply ! String {
         var live = self.take() else fail "the storage instance is not live"
-        if self.factory.account.disabled() {
+        let (disabled, faulted) = self.factory.account.standing()
+        if disabled {
             self.end(mut live.host)
             fail "the storage plugin is disabled"
         }
+        live.guard.least_wall_ns = if faulted { 0 } else { self.factory.clock_ns }
         // What a failed sync or close may have lost is written again before anything reads it, and
         // outside the call that failed, whose time it isn't.
         if let why = live.host.mend_storage() {

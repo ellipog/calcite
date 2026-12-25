@@ -1,0 +1,349 @@
+/// Checks that a start after a crash puts no older record of a chunk over what the world saved since, and that a
+/// plugin's file it removes is gone from the disk (CAL-3208, D2678). A start after one that was cut off tells the
+/// same of chunks too large to read, and keeps their journal (CAL-3247, CAL-3267).
+///
+/// - `newest_left_out`: each chunk's newest record is too large to read. The world's stays if it was saved after
+///   the newest record that can be read. With the same time in both, and with no time in the world's, a damaged
+///   one or none there, the record goes back, as does an entity chunk's. The log says which it was. A chunk
+///   whose newest record can be read goes back whatever the world has, as before. Another chunk's damaged place
+///   in the region file's header changes nothing.
+/// - `only_kept`: with nothing else in the journal nothing changes, and the journal is kept.
+/// - `cut_off`: a start that goes on with one that was cut off, wherever that was, leaves the same and says the same.
+/// - `written_past`: nothing's told of a chunk too large to read that the world has newer, as it was written past the
+///   journal, by a start that goes on with another either. One that the start before has put back is still told of,
+///   and so is one with a damaged place in the region file's header, which that start has cleared. Wherever the
+///   start before was cut off, the journal is kept.
+/// - `removed`: a plugin's file is moved before it's removed, and one that's gone already has a file moved in its
+///   place, which syncs the folder. A start cut off anywhere between leaves nothing of either to the next one.
+module test.cal_3208
+
+import nbt.tag.{Tag}
+import plugin.storage.{FOLDER as PLUGIN_FOLDER}
+import protocol.ids.{DATA_VERSION}
+import server.i18n.{Locale, log_rescue_too_large, log_rescue_too_large_older}
+import server.log.{Entry}
+import std.fs.{copy_dir_all, exists, list, make_dir_all, read, remove_dir_all, temp_dir, walk, write, write_parts}
+import std.time.{Timestamp}
+import storage.region.{Compression}
+import storage.regions.{RegionStorage, encode_tag}
+import storage.rescue.{Journal, JournalSetup, Recovery, RecoveryStores, StoreFor, mark_past, recover_through, spatial_key}
+import storage.store.{RecordKind}
+import storage.world.{gzipped}
+import world.pos.{ChunkPos}
+
+const LEVEL: str = "level.dat"
+const REGION: str = "dimensions/minecraft/overworld/region"
+const ENTITIES: str = "dimensions/minecraft/overworld/entities"
+// An entity thread's journal.
+const ENTITIES_LOG: str = "entities-minecraft_overworld"
+const STAMP: str = "2026-12-24_10-00-00"
+// More than is read of a chunk, 32 MiB.
+const TOO_MUCH: usize = 33600000
+// A chunk with no time in it.
+const UNTIMED: i64 = -1
+
+fn compound(entries: List<(str, Tag)>) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    for (k, v) in entries { m.insert(String(k), v.copy()) }
+    return Tag.Compound(m)
+}
+
+fn level_bytes(n: i32) -> List<u8> {
+    return gzipped(compound([("Data", compound([("LevelName", Tag.Str(String("world"))), ("DataVersion", Tag.Int(DATA_VERSION)), ("Time", Tag.Long(i64(n)))]))]))
+}
+
+fn at(x: i32) -> ChunkPos { return ChunkPos { x: x, z: 0 } }
+
+// The chunk at `x` with the number `n` in it, saved at `time`, and `size` bytes more.
+fn chunk_bytes(x: i32, n: i32, time: i64, size: usize = 100) -> List<u8> {
+    let filler: List<i8> = [1i8; size]
+    var entries: List<(str, Tag)> = [("xPos", Tag.Int(x)), ("zPos", Tag.Int(0)), ("DataVersion", Tag.Int(DATA_VERSION)), ("n", Tag.Int(n)), ("pad", Tag.ByteArray(filler))]
+    if time != UNTIMED { entries.push(("LastUpdate", Tag.Long(time))) }
+    return encode_tag(compound(entries), Compression.Deflate)
+}
+
+fn entities_bytes(x: i32, n: i32, size: usize = 100) -> List<u8> {
+    let spot: List<i32> = [x, 0]
+    let filler: List<i8> = [1i8; size]
+    return encode_tag(compound([("Position", Tag.IntArray(spot)), ("DataVersion", Tag.Int(DATA_VERSION)), ("Entities", Tag.List([])), ("n", Tag.Int(n)), ("pad", Tag.ByteArray(filler))]), Compression.Deflate)
+}
+
+fn save(folder: String, chunks: List<(ChunkPos, List<u8>?)>, second: i32 = 100) {
+    make_dir_all(folder)!
+    var store = RegionStorage.new(folder, false)
+    var lines = List<Entry>()
+    store.write(chunks, second, mut lines)!
+    store.close()!
+}
+
+// The number in the chunk at `x` of the region files in `folder`, -1 where there's none.
+fn number_at(folder: String, x: i32) -> i32 {
+    var store = RegionStorage.new(folder, false)
+    var lines = List<Entry>()
+    let found = store.read(at(x), mut lines)!
+    store.close()!
+    let t = found else return -1
+    let Tag.Compound(m) = t else panic("cal_3208: chunk {x} isn't a compound")
+    let Tag.Int(n) = m["n"] else panic("cal_3208: chunk {x} has no number")
+    return n
+}
+
+// The saver's journal in `case`, or another thread's by its `prefix`, of `batches`: each one's tick and records.
+fn journal(case: String, batches: List<(u64, List<(String, List<u8>)>)>, prefix: str = "journal") {
+    var lines = List<Entry>()
+    let setup = JournalSetup { folder: "{case}/rescue", level: String("world"), max_bytes: 1000000000, id: String("0011"), started_ms: 5, prefix: String(prefix), merge_from: 0 }
+    var j = Journal.open(setup, "{case}/world", mut lines)
+    for (tick, records) in batches {
+        var entries = List<(String, u64, List<u8>)>()
+        for (key, bytes) in records { entries.push((key.copy(), tick, bytes.copy())) }
+        j.add(tick, entries, mut lines)
+    }
+    j.close()
+    assert(lines.is_empty(), "cal_3208: {case}: the journal logged {lines}")
+}
+
+fn chunk_key(x: i32) -> String { return spatial_key(String(REGION), at(x)) }
+
+fn entities_key(x: i32) -> String { return spatial_key(String(ENTITIES), at(x)) }
+
+// A start's stores: the world's own region files. It tries once, and before each change it makes the folder `from`
+// is copied into `to`, if there's one, by the change's number.
+struct Start {
+    from: String = String()
+    to: String? = none
+    steps: i32 = 0
+}
+
+impl RecoveryStores for Start {
+    fn store(mut self, folder: String, kind: RecordKind) -> StoreFor ! String { return StoreFor.Anvil }
+
+    fn before_change(mut self) {
+        self.steps += 1
+        if let to = self.to { copy_dir_all(self.from.copy(), "{to}/{self.steps}")! }
+    }
+
+    fn patience(self, held: bool) -> u64 { return 0 }
+
+    fn tell(mut self, line: Entry) {}
+
+    fn finish(mut self, lines: mut List<Entry>) -> String? { return none }
+}
+
+fn start(case: String, stores: mut Start, lines: mut List<Entry>) -> Recovery {
+    return recover_through("{case}/rescue", "{case}/world", String("world"), String("world"), String(STAMP), some(String("crash.txt")), Locale.En, mut stores, mut lines)
+}
+
+fn has(lines: List<Entry>, message: String) -> bool { return lines.any(|l| l.message == message) }
+
+fn newest_left_out(case: String) {
+    let w = "{case}/world"
+    make_dir_all(w)!
+    write("{w}/{LEVEL}", level_bytes(0))!
+    let folder = "{w}/{REGION}"
+    save(folder, [
+        (at(0), some(chunk_bytes(0, 5, 50))),
+        (at(1), some(chunk_bytes(1, 5, 10))),
+        (at(3), some(chunk_bytes(3, 5, UNTIMED))),
+        (at(4), some(chunk_bytes(4, 5, 50))),
+        (at(5), some(chunk_bytes(5, 5, 50))),
+        (at(40), some(chunk_bytes(40, 5, 50))),
+    ])
+    save("{w}/{ENTITIES}", [(at(0), some(entities_bytes(0, 5)))])
+    save(folder, [(at(70), some(chunk_bytes(70, 5, 50)))])
+    // Chunk 71's place is far past the end of the region file it shares with 70.
+    let far: List<u8> = [0, 255, 0, 1]
+    write_parts("{folder}/r.2.0.mca", [(28u64, far)], false)!
+    // Chunk 40 is alone in its region file, and what follows its length and its kind doesn't unpack.
+    let nothing: List<u8> = [0; 60]
+    write_parts("{folder}/r.1.0.mca", [(8197u64, nothing)], false)!
+    journal(case, [
+        (10, [(chunk_key(0), chunk_bytes(0, 1, 10)), (chunk_key(1), chunk_bytes(1, 1, 10)), (chunk_key(3), chunk_bytes(3, 1, 10)), (chunk_key(4), chunk_bytes(4, 1, 10)), (chunk_key(6), chunk_bytes(6, 1, 10)), (chunk_key(70), chunk_bytes(70, 1, 10)), (chunk_key(40), chunk_bytes(40, 1, 10)), (entities_key(0), entities_bytes(0, 1))]),
+        (60, [(chunk_key(0), chunk_bytes(0, 2, 60, TOO_MUCH)), (chunk_key(1), chunk_bytes(1, 2, 60, TOO_MUCH)), (chunk_key(3), chunk_bytes(3, 2, 60, TOO_MUCH)), (chunk_key(5), chunk_bytes(5, 2, 60, TOO_MUCH)), (chunk_key(6), chunk_bytes(6, 2, 60, TOO_MUCH)), (chunk_key(70), chunk_bytes(70, 2, 60, TOO_MUCH)), (chunk_key(40), chunk_bytes(40, 2, 60, TOO_MUCH)), (entities_key(0), entities_bytes(0, 2, TOO_MUCH))]),
+    ])
+    var stores = Start {}
+    var lines = List<Entry>()
+    let Recovery.Done(done) = start(case, mut stores, mut lines) else panic("cal_3208: newest left out: {lines}")
+    for (x, n) in [(0i32, 5i32), (1, 1), (3, 1), (4, 1), (5, 5), (6, 1), (40, 1), (70, 5)] {
+        assert(number_at(folder, x) == n, "cal_3208: newest left out: chunk {x} is at {number_at(folder, x)}, not {n}")
+    }
+    assert(number_at("{w}/{ENTITIES}", 0) == 1, "cal_3208: newest left out: the entity chunk isn't put back")
+    for x in [0i32, 5, 70] { assert(has(lines, log_rescue_too_large(Locale.En, chunk_key(x))), "cal_3208: newest left out: it doesn't say that chunk {x} stays: {lines}") }
+    let back: List<String> = [chunk_key(1), chunk_key(3), chunk_key(6), chunk_key(40), entities_key(0)]
+    for key in back { assert(has(lines, log_rescue_too_large_older(Locale.En, key)), "cal_3208: newest left out: it doesn't say that {key} goes back: {lines}") }
+    assert(lines.len() == back.len() + 4, "cal_3208: newest left out: it logs {lines}")
+    // Chunk 0 isn't one of those put back, nor one put back from a later save: that's 4.
+    assert(done.chunks == 5 and done.entities == 1 and done.newer == 1, "cal_3208: newest left out: {done.chunks} chunks, {done.entities} entity chunks and {done.newer} newer")
+}
+
+fn only_kept(case: String) {
+    let w = "{case}/world"
+    make_dir_all(w)!
+    write("{w}/{LEVEL}", level_bytes(0))!
+    save("{w}/{REGION}", [(at(0), some(chunk_bytes(0, 5, 50)))])
+    journal(case, [(10, [(chunk_key(0), chunk_bytes(0, 1, 10))]), (60, [(chunk_key(0), chunk_bytes(0, 2, 60, TOO_MUCH))])])
+    var stores = Start {}
+    var lines = List<Entry>()
+    assert(start(case, mut stores, mut lines) == Recovery.Matched, "cal_3208: only kept: {lines}")
+    assert(lines.len() == 1 and has(lines, log_rescue_too_large(Locale.En, chunk_key(0))), "cal_3208: only kept: it logs {lines}")
+    assert(number_at("{w}/{REGION}", 0) == 5, "cal_3208: only kept: the chunk isn't as it was saved")
+    assert(exists("{case}/rescue/applied-{STAMP}/journal-1.bin"), "cal_3208: only kept: the journal is gone")
+}
+
+// Chunk 0 stays as the world saved it, chunk 1 goes back to its older record, and level.dat is the journal's. The
+// log says so, but where the start before was `through` and has said it.
+fn settled(case: String, lines: List<Entry>, what: String, through: bool) {
+    let w = "{case}/world"
+    assert(read("{w}/{LEVEL}")! == level_bytes(1), "cal_3208: cut off: {what}: level.dat isn't the journal's")
+    for (x, n) in [(0i32, 5i32), (1, 1)] { assert(number_at("{w}/{REGION}", x) == n, "cal_3208: cut off: {what}: chunk {x} is at {number_at("{w}/{REGION}", x)}") }
+    let told: List<String> = [log_rescue_too_large(Locale.En, chunk_key(0)), log_rescue_too_large_older(Locale.En, chunk_key(1))]
+    for message in told { assert(through or has(lines, message), "cal_3208: cut off: {what}: it doesn't say {message}: {lines}") }
+    let wrong: List<String> = [log_rescue_too_large_older(Locale.En, chunk_key(0)), log_rescue_too_large(Locale.En, chunk_key(1))]
+    for message in wrong { assert(not has(lines, message), "cal_3208: cut off: {what}: it says {message}") }
+}
+
+fn cut_off(dir: String) {
+    let case = "{dir}/case"
+    let w = "{case}/world"
+    make_dir_all(w)!
+    write("{w}/{LEVEL}", level_bytes(0))!
+    save("{w}/{REGION}", [(at(0), some(chunk_bytes(0, 5, 50))), (at(1), some(chunk_bytes(1, 5, 10)))])
+    journal(case, [
+        (10, [(chunk_key(0), chunk_bytes(0, 1, 10)), (chunk_key(1), chunk_bytes(1, 1, 10)), (String(LEVEL), level_bytes(1))]),
+        (60, [(chunk_key(0), chunk_bytes(0, 2, 60, TOO_MUCH)), (chunk_key(1), chunk_bytes(1, 2, 60, TOO_MUCH))]),
+    ])
+    var first = Start { from: case.copy(), to: some("{dir}/cut") }
+    var lines = List<Entry>()
+    let Recovery.Done(_) = start(case, mut first, mut lines) else panic("cal_3208: cut off: {lines}")
+    settled(case, lines, String("the first start"), false)
+    var went_on = 0
+    for i in 1..first.steps + 1 {
+        let cut = "{dir}/cut/{i}"
+        if list("{cut}/rescue")!.any(|n| n.starts_with("recovering-") and not n.ends_with(".part")) { went_on += 1 }
+        var stores = Start {}
+        lines.clear()
+        let r = start(cut, mut stores, mut lines)
+        match r {
+            Recovery.Done(_) | Recovery.Matched | Recovery.Nothing => {},
+            _ => panic("cal_3208: cut off at {i}: {lines}"),
+        }
+        // With no journal left, there's nothing to go on with.
+        settled(cut, lines, "at {i}", r == Recovery.Nothing)
+    }
+    assert(went_on > 2, "cal_3208: cut off: only {went_on} starts went on with the one before")
+}
+
+fn written_past(dir: String) {
+    let case = "{dir}/case"
+    let w = "{case}/world"
+    make_dir_all(w)!
+    write("{w}/{LEVEL}", level_bytes(0))!
+    save("{w}/{REGION}", [(at(0), some(chunk_bytes(0, 5, 5))), (at(1), some(chunk_bytes(1, 5, 5))), (at(2), some(chunk_bytes(2, 5, 5)))])
+    journal(case, [
+        (10, [(chunk_key(0), chunk_bytes(0, 1, 10)), (chunk_key(1), chunk_bytes(1, 1, 10)), (String(LEVEL), level_bytes(1))]),
+        (60, [(chunk_key(0), chunk_bytes(0, 2, 60, TOO_MUCH)), (chunk_key(1), chunk_bytes(1, 2, 60, TOO_MUCH)), (chunk_key(2), chunk_bytes(2, 2, 60, TOO_MUCH)), (chunk_key(3), chunk_bytes(3, 2, 60, TOO_MUCH))]),
+    ])
+    journal(case, [(10, [(entities_key(0), entities_bytes(0, 1))])], ENTITIES_LOG)
+    mark_past(w.copy(), String("0011"))!
+    let second = i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000)
+    save("{w}/{REGION}", [(at(0), some(chunk_bytes(0, 6, 70))), (at(2), some(chunk_bytes(2, 6, 70))), (at(3), some(chunk_bytes(3, 6, 70)))], second)
+    // Chunk 3's place is far past the end of the file, and its time is as it was.
+    let far: List<u8> = [0, 255, 0, 1]
+    write_parts("{w}/{REGION}/r.0.0.mca", [(12u64, far)], false)!
+    var first = Start { from: case.copy(), to: some("{dir}/cut") }
+    var lines = List<Entry>()
+    let Recovery.Done(_) = start(case, mut first, mut lines) else panic("cal_3208: written past: {lines}")
+    past_told(case, lines, String("the first start"))
+    journal_kept(case, String("the first start"))
+    var went_on = 0
+    var parted = 0
+    for i in 1..first.steps + 1 {
+        let cut = "{dir}/cut/{i}"
+        if list("{cut}/rescue")!.any(|n| n.starts_with("recovering-") and not n.ends_with(".part")) { went_on += 1 }
+        if exists("{cut}/rescue/journal-1.bin") != exists("{cut}/rescue/{ENTITIES_LOG}-1.bin") { parted += 1 }
+        var stores = Start {}
+        lines.clear()
+        let Recovery.Done(_) = start(cut, mut stores, mut lines) else panic("cal_3208: written past: cut off at {i}: {lines}")
+        past_told(cut, lines, "at {i}")
+        journal_kept(cut, "at {i}")
+    }
+    assert(parted > 0, "cal_3208: written past: no start was cut off with one of the two journals moved")
+    assert(went_on > 2, "cal_3208: written past: only {went_on} starts went on with the one before")
+}
+
+// What's too large to read is only in the journal, so it's in the folder of what was applied, with the other one, and
+// nothing else is left. The entity chunk is back.
+fn journal_kept(case: String, what: String) {
+    let left = list("{case}/rescue")!
+    let kept = left.len() == 1 and left[0].starts_with("applied-") and exists("{case}/rescue/{left[0]}/journal-1.bin") and exists("{case}/rescue/{left[0]}/{ENTITIES_LOG}-1.bin")
+    assert(kept, "cal_3208: written past: {what}: the journals aren't both kept: {left}")
+    assert(number_at("{case}/world/{ENTITIES}", 0) == 1, "cal_3208: written past: {what}: the entity chunk isn't put back")
+}
+
+// Chunks 0 and 2 are as they were written past the journal, and nothing's told of them. Chunk 1 goes back, and chunk
+// 3 is missing.
+fn past_told(case: String, lines: List<Entry>, what: String) {
+    for (x, n) in [(0i32, 6i32), (1, 1), (2, 6), (3, -1)] {
+        let found = number_at("{case}/world/{REGION}", x)
+        assert(found == n, "cal_3208: written past: {what}: chunk {x} is at {found}, not {n}")
+    }
+    for x in 0i32..4 {
+        let older = has(lines, log_rescue_too_large_older(Locale.En, chunk_key(x)))
+        assert(older == (x == 1) and has(lines, log_rescue_too_large(Locale.En, chunk_key(x))) == (x == 3), "cal_3208: written past: {what}: what it says of chunk {x} is wrong: {lines}")
+    }
+}
+
+fn removed(dir: String) {
+    let case = "{dir}/case"
+    make_dir_all("{case}/world")!
+    write("{case}/world/{LEVEL}", level_bytes(0))!
+    let plugin = "{PLUGIN_FOLDER}/ridge"
+    make_dir_all("{case}/{plugin}")!
+    for name in ["there", "other"] { write("{case}/{plugin}/{name}.dat", String(name).to_bytes())! }
+    // One that's there, one that seems to be gone, and one of a plugin with no folder.
+    let nothing: List<u8> = []
+    journal(case, [(10, [("{plugin}/there.dat", nothing.copy()), ("{plugin}/gone.dat", nothing.copy()), ("{PLUGIN_FOLDER}/none/gone.dat", nothing.copy()), (String(LEVEL), level_bytes(1))])])
+    var first = Start { from: case.copy(), to: some("{dir}/cut") }
+    var lines = List<Entry>()
+    let Recovery.Done(done) = start(case, mut first, mut lines) else panic("cal_3208: removed: {lines}")
+    assert(done.plugins == 1, "cal_3208: removed: {done.plugins} plugin files are counted")
+    let left: List<String> = [String("other.dat")]
+    assert(list("{case}/{plugin}")! == left, "cal_3208: removed: the plugin's folder has {list("{case}/{plugin}")!}")
+    assert(not exists("{case}/{PLUGIN_FOLDER}/none"), "cal_3208: removed: it made a folder")
+    var moved = false
+    var stood_in = false
+    var again = false
+    for i in 1..first.steps + 1 {
+        let cut = "{dir}/cut/{i}"
+        let names = list("{cut}/{plugin}")!
+        moved = moved or (names.contains(String("there.dat.gone")) and not names.contains(String("there.dat")))
+        stood_in = stood_in or names.contains(String("gone.dat.gone"))
+        // Cut off once it's all removed, and the next start goes on.
+        let begun = names == left and list("{cut}/rescue")!.any(|n| n.starts_with("recovering-") and not n.ends_with(".part"))
+        var stores = Start { from: cut.copy(), to: if begun and not again { some("{dir}/next") } else { none } }
+        lines.clear()
+        match start(cut, mut stores, mut lines) {
+            Recovery.Done(_) | Recovery.Matched | Recovery.Nothing => {},
+            _ => panic("cal_3208: removed: cut off at {i}: {lines}"),
+        }
+        assert(list("{cut}/{plugin}")! == left, "cal_3208: removed: cut off at {i}, the plugin's folder has {list("{cut}/{plugin}")!}")
+        assert(read("{cut}/world/{LEVEL}")! == level_bytes(1), "cal_3208: removed: cut off at {i}, level.dat isn't the journal's")
+        if begun and not again {
+            again = true
+            assert(walk("{dir}/next")!.any(|e| e.path.ends_with("there.dat.gone")), "cal_3208: removed: the next start takes the file for gone")
+        }
+    }
+    assert(moved, "cal_3208: removed: the file isn't moved first")
+    assert(stood_in, "cal_3208: removed: the one that seems to be gone is taken for gone")
+    assert(again, "cal_3208: removed: no start went on after the files were removed")
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    newest_left_out("{dir}/newest-left-out")
+    only_kept("{dir}/only-kept")
+    cut_off("{dir}/cut-off")
+    written_past("{dir}/written-past")
+    removed("{dir}/removed")
+    remove_dir_all(dir)!
+    println("ok")
+}

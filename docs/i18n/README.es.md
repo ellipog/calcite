@@ -25,7 +25,7 @@ Calcite es un servidor para Minecraft: Java Edition 26.4.1, escrito desde cero e
 ## Límites
 
 - **Todavía no hay una versión estable**, solo compilaciones nightly. Haz una copia de seguridad del mundo antes de abrirlo con una de ellas.
-- **Un solo hilo ejecuta el tick de todo el mundo**, como en vanilla. Generar, iluminar, cargar y guardar chunks, y codificar y comprimir paquetes, se hace en otros hilos. Ejecutar en paralelo varias regiones del mundo está en desarrollo y viene desactivado.
+- **Un solo hilo ejecuta el tick de todas las entidades**, como en vanilla. Generar, iluminar, cargar y guardar chunks, y codificar y comprimir paquetes, se hace en otros hilos. Con tres procesadores o más, también la aparición natural, los ticks aleatorios, la lluvia y la nieve, si los jugadores están lejos unos de otros.
 - **Los plugins y mods de otros servidores no funcionan en Calcite.** Eso incluye los plugins de Bukkit, Spigot y Paper, y los mods de Fabric, Forge y NeoForge.
 - **La API de plugins no está terminada.** Algunos de sus eventos y funciones [todavía no funcionan](https://calcitemc.com/es/docs/host-api#status), y pueden añadirse más antes de la primera versión.
 - **En Windows**, un reinicio obliga a todos los jugadores a volver a conectarse, y un servidor que falla se queda parado hasta que lo vuelves a iniciar.
@@ -165,7 +165,7 @@ Calcite debe hacer lo mismo que vanilla en todo lo que un jugador, una granja o 
 
 ## Documentación
 
-**Lleva un servidor:** [Primeros pasos](es/docs/guide/start.md) · [Jugar con amigos](es/docs/guide/friends.md) · [Configuración](es/docs/guide/configuration.md) · [Docker y paneles de alojamiento](es/docs/guide/docker.md) · [Reinicios, fallos y alojamiento](es/docs/hosting.md) · [Pregenerar chunks](es/docs/pregen.md) · [Detrás de un proxy](es/docs/guide/proxies.md) · [La consola](es/docs/guide/console.md) · [Perfilado](es/docs/guide/profiling.md) · [Grabación y reproducción](es/docs/guide/recording.md) · [Mundos y vanilla](es/docs/guide/vanilla.md)
+**Lleva un servidor:** [Primeros pasos](es/docs/guide/start.md) · [Jugar con amigos](es/docs/guide/friends.md) · [Configuración](es/docs/guide/configuration.md) · [Docker y paneles de alojamiento](es/docs/guide/docker.md) · [Reinicios, fallos y alojamiento](es/docs/hosting.md) · [Pregenerar chunks](es/docs/pregen.md) · [Detrás de un proxy](es/docs/guide/proxies.md) · [La consola](es/docs/guide/console.md) · [Perfilado](es/docs/guide/profiling.md) · [Grabación y reproducción](es/docs/guide/recording.md) · [Mundos y vanilla](es/docs/guide/vanilla.md) · [Mapas de mundos y generadores](es/docs/guide/maps.md)
 
 **Escribe plugins:** [Tu primer plugin](es/docs/plugins/first-plugin.md) · [API de plugins, con todas las guías](es/plugins/api/HOST_API.md) · [Referencia de la API](es/docs/plugins/api/README.md) · [Empaquetado](es/docs/plugins/packaging.md) · [WebAssembly](es/docs/plugins/wasm.md) · [Pruebas](es/docs/plugins/testing.md) · [Ejemplos](es/plugins/samples/README.md)
 

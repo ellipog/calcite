@@ -7,9 +7,13 @@ description: Sjekk varsler og logger fra pluginen. Test deretter hvordan den opp
 
 Begynn med [Din første native Calx-plugin](first-plugin.md). Bruk den midlertidige mappen og testprogrammet `src/try_hello.calx` derfra. Hold deg unna `plugins`-mappen på en server i drift.
 
+En verdensgenerator kan også [tegnes og sjekkes](../guide/maps.md#check-a-generator) uten et testprogram.
+
 ## Sjekk varsler og logger {#check-notices-and-logs}
 
 Kall `PluginHost.start` med innstillingene til testpluginen. Hent varslene rett etter oppstart og etter hvert kall du tester. La testen feile ved `Notice.Refused` eller `Notice.Faulted`. Sjekk at `Notice.Loaded` oppgir forventet plugin og versjon, og at `Notice.Log` har forventet plugin-ID og melding. For `hello` skal du få `0.1.0` og `Hello from Calx!`. Sammenlign disse feltene i stedet for den formaterte konsollinjen eller et tidsstempel. Slå av hosten til slutt.
+
+En [live-instans](live-instance.md#testing) trenger en server med verdener, så test den med kommandoer på en testserver.
 
 ## Opptak og avspilling {#record-and-replay}
 

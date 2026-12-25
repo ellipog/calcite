@@ -111,7 +111,7 @@ A spec gives commands more than `@command` can, such as a path of several words 
 | `args` | A list of its arguments, up to 16. |
 | `optional_from` | The index of the first argument that may be left out, or the number of arguments for none. |
 | `permission` | The node it needs, or an empty string. |
-| `scope` | `"region"` for players only, in their region, or `"global"` for the global instance, the console and RCON too. |
+| `scope` | `"region"` for players only, in their region, `"global"` for the global instance, the console and RCON too, or `"live"` for the same in the plugin's [live instance](live-instance.md#the-calls-it-gets). |
 | `replace` | A bool, for a plugin granted `whole_world`: take `/<name>` though vanilla has it, as a Bukkit plugin's command does. Vanilla's is `/minecraft:<name>` then, and functions keep it as it was. Calcite's own names can't be taken. |
 
 A command call that returns `COMMAND_ANSWER_UNKNOWN` says there's no such command for the sender, who gets the server's own answer for an unknown one.
@@ -163,7 +163,7 @@ Who has a node by default is a `PermissionDefault`:
 | `default: Access.Op, level: n` | `op_level_1` to `op_level_4` | Operators of level `n` and up. `level` is 1 unless given. |
 | `default: Access.Nobody` | `nobody` | No one, until a permissions provider grants it. |
 
-A plugin that claims the permissions provider can grant or deny any node for any player. Where it has no opinion, the default applies. See [Providers](providers.md). A node no plugin registered is held only by operators of level 4.
+A plugin that claims the permissions provider can grant or deny any node for any player. With `require-trusted-plugins=true`, a permissions provider's yes to one of Minecraft's commands only counts if the plugin also has `session_op`, and its no always does. Where it has no opinion, the default applies. See [Providers](providers.md). A node no plugin registered is held only by operators of level 4. A provider that allows Minecraft's commands should ask for `session_op` in its `plugin.toml`.
 
 A command with `requires` is left out of the tree sent to each player who lacks the node, and they can't run it. When what a player may use changes, because a node is registered, a plugin loads or unloads, a permissions provider says so with `permission_invalidate`, or their operator level changes, the server sends them a fresh tree. The console and RCON can run every global command, whatever its node, and no region command.
 

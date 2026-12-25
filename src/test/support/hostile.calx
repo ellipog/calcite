@@ -14,7 +14,7 @@ import pack.vanilla.{vanilla_jar, vanilla_only}
 import plugin.loader.{PluginHost}
 import plugin.registries.{PluginRegistries}
 import protocol.codec.{Codec}
-import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus, ServerboundClientInformation}
+import protocol.common.{ChatVisibility, ClientboundUpdateTags, ClientInformation, HumanoidArm, ParticleStatus, ServerboundClientInformation}
 import protocol.configuration.{ClientboundRegistryData, ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{packet_names}
@@ -189,7 +189,11 @@ pub fn with_registries(v: Vanilla, registries: own Registries) -> Vanilla {
 /// Vanilla's data with its world loaded with the plugins' `custom` blocks, as a server that loads
 /// plugins first loads it, so its levels hold their states.
 pub fn with_plugin_blocks(v: Vanilla, custom: Shared<PluginRegistries>) -> Vanilla {
-    let data = Shared(Data.of_zip(vanilla_jar(String("oracle/jars/server-26.4.1.jar"))!))
+    return with_plugin_blocks_from(v, custom, Shared(Data.of_zip(vanilla_jar(String("oracle/jars/server-26.4.1.jar"))!)))
+}
+
+/// `with_plugin_blocks` with the worldgen files and block transformers of `data`.
+pub fn with_plugin_blocks_from(v: Vanilla, custom: Shared<PluginRegistries>, data: Shared<Data>) -> Vanilla {
     let gen = WorldGenSettings.new_world(RIG_SEED, false, String("minecraft:flat"))
     var world = World.load_with_plugins(rig_properties(), RIG_SEED, v.registries.copy(), v.chat_types.copy(), gen.dimensions, some(data.copy()), v.lang.copy(), some(custom.copy()))!
     world.set_data(data)
@@ -393,6 +397,10 @@ pub struct Client {
     pub login_finishes: usize = 0
     pub configuration_packets: List<String>? = none
     pub configuration_entries: List<String>? = none
+    // Opt in to keeping each `update_tags` it's sent, in configuration and in play.
+    pub tag_packets: List<ClientboundUpdateTags>? = none
+    // Opt in to keeping the bytes of each `registry_data` it's sent, its ID and body.
+    pub registry_packets: List<List<u8>>? = none
     // The packets it's been sent that show how deep the fuzz got, `DEEP`, each by its name.
     pub events: List<String> = List<String>()
     // Whether it's been teleported and hasn't yet said so, and where to.
@@ -499,6 +507,7 @@ impl Peer for Client {
                 continue
             }
             self.got += 1
+            let whole = if self.registry_packets != none and self.state == State.Configuration { body.copy() } else { List<u8>() }
             var r = Reader.new(body)
             let id = match r.varint() {
                 ok(i) => usize.wrap(i),
@@ -513,7 +522,11 @@ impl Peer for Client {
                     }
                     if self.state == State.Configuration {
                         if let names = mut self.configuration_packets { names.push(before[id].copy()) }
+                        if before[id] == "update_tags" {
+                            if let kept = mut self.tag_packets { kept.push(ClientboundUpdateTags.read(mut r)!) }
+                        }
                         if before[id] == "registry_data" {
+                            if let kept = mut self.registry_packets { kept.push(whole.copy()) }
                             if let entries = mut self.configuration_entries {
                                 let registry = ClientboundRegistryData.read(mut r)!
                                 for entry in registry.entries { entries.push(entry.id.to_string()) }
@@ -542,6 +555,9 @@ impl Peer for Client {
                     var capture = r.copy()
                     packets.push((name.copy(), capture.rest()))
                 }
+            }
+            if name == "update_tags" {
+                if let kept = mut self.tag_packets { kept.push(ClientboundUpdateTags.read(mut r)!) }
             }
             if name == "light_update" {
                 if let packets = mut self.light_packets {
@@ -605,7 +621,7 @@ impl Peer for Client {
                 self.pending = true
             } else if name == "open_screen" or name == "mount_screen_open" {
                 self.container = varint_or(mut r, self.container)
-            } else if name == "container_set_content" {
+            } else if name == "container_set_content" or name == "container_set_slot" {
                 let c = varint_or(mut r, -1)
                 if c == self.container {
                     self.state_id = varint_or(mut r, self.state_id)
@@ -977,7 +993,8 @@ pub fn stopped(rig: mut Rig) {
     rig.server.halt()
     let start = unsafe { Instant.now() }
     while rig.server.saves_away() > 0 or rig.server.closing() > 0 {
-        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "shutdown timed out: {rig.server.saves_away()} saves, {rig.server.closing()} closing")
+        // Long, as a test machine's disk can stand still for more than a minute (CAL-2257).
+        assert(unsafe { Instant.now() }.secs_since(start) < 180.0, "shutdown timed out: {rig.server.closing()} connections closing, {rig.server.saves_away()} saves: {rig.server.saves_left_for_test()}")
         rig.wait_step()
     }
     rig.settle()

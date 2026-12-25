@@ -135,6 +135,7 @@ export const STORE_ES: StoreDict = {
 		data_folder: 'Lee y escribe una carpeta de plugins, como la que usaba en Java',
 		hold_tick: 'Puede detener el servidor hasta 5 segundos seguidos',
 		web: 'Publica en la dirección del servidor páginas web de un programa de esta máquina',
+		live: 'Lee y cambia al instante el mundo, sus entidades y los jugadores, con memoria propia',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

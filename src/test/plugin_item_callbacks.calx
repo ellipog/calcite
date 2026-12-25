@@ -1,0 +1,487 @@
+/// Checks a plugin's items' callbacks on a live server (CAL-2676), each where vanilla calls the
+/// item's own method: `onUseTick` each tick of a use, before the tick is taken from what remains;
+/// `finishUsingItem` once none do, with what the plugin leaves in the hand kept, or else the item
+/// used up as its components say; `releaseUsing` as the player lets go, with the item's cooldown
+/// after it where it did something; and a click with it on a slot's stack or with another on it,
+/// `tryItemClickBehaviourOverride`. And what one of an item leaves, `getCraftingRemainder`, and how
+/// long its use lasts, `getUseDuration`, by its definition; a dispenser letting go of one; and one
+/// that keeps the arm still and breaks nothing, `canDestroyBlock`.
+module test.plugin_item_callbacks
+
+import nbt.snbt.{parse}
+import plugin.abi_v1.{REGISTRY_ITEM, STATUS_BAD_ARGUMENT, STATUS_OK}
+import plugin.isolation.{Fault}
+import plugin.loader.{Notice}
+import plugin.registries.{PluginRegistries}
+import protocol.play.{ClientboundSetExperience, ClientboundSwingAnimation, ServerboundContainerClose, ServerboundPlayerAction, ServerboundPlayerInput, ServerboundPunch, ServerboundRenameItem, ServerboundUseItem}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import registry.registries.{Registries, builtin_registries}
+import std.env.{variable}
+import test.support.hostile.{Rig, answer, click_slot, packet, stopped, use_on}
+import test.support.live_probe.{hears, probe_server}
+import test.support.plugin_fixture.{fixture_dir, published, run_child}
+import world.blocks.{STATE_COUNT}
+import world.callbacks.{ITEM_FINISH, ITEM_RELEASE, ITEM_STACKED_ON}
+import world.digging.{RELEASE_USE_ITEM, START_DESTROY_BLOCK}
+import world.pos.{BlockPos}
+
+const ID: str = "wares"
+
+const WARES: str = #"
+import calcite.{AbiError, BlockUseCall, CALL_KIND_CALLBACK, CALL_KIND_LIVE, Entity, GlobalCtx, ITEM_CALLBACK_DISPENSE, ITEM_CALLBACK_FINISH, ITEM_CALLBACK_RELEASE, ITEM_CALLBACK_STACKED_ON, ITEM_CALLBACK_USE_TICK, ITEM_CLICK_CALL_SIZE, ITEM_DISPENSE_CALL_SIZE, ITEM_USE_CALL_SIZE, ItemClickCall, ItemDispenseCall, ItemUseCall, LIVE_CALL_USE_BLOCK, LIVE_PLACE_TELEPORT, LOG_LEVEL_INFO, LiveCtx, Location, Player, REGISTRY_ITEM, REGISTRY_MENU}
+import calcite.abi
+import std.bytes.{put_u32_le, u32_le}
+import std.nbt.{encode_any, parse_snbt}
+
+fn nbt(text: String) -> List<u8> {
+    var out = List<u8>()
+    encode_any(parse_snbt(text)!, mut out)
+    return out
+}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    return match register(GlobalCtx { token: token }) {
+        ok => 0,
+        err(e) => e.code,
+    }
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    let eaten = "'minecraft:consumable':\{consume_seconds:0.2f\}"
+    _ = try ctx.registry_register(REGISTRY_ITEM, "paper", nbt("\{base:'minecraft:paper',components:\{{eaten},'minecraft:use_cooldown':\{seconds:3.0f\}\},use_duration:6,callbacks:['use_tick','finish','release']\}"))
+    _ = try ctx.registry_register(REGISTRY_ITEM, "tea", nbt("\{base:'minecraft:potion',components:\{{eaten},'minecraft:use_remainder':\{id:'minecraft:glass_bottle'\}\},callbacks:['finish']\}"))
+    _ = try ctx.registry_register(REGISTRY_ITEM, "box", nbt("\{base:'minecraft:chest',components:\{{eaten}\},use_duration:72000,callbacks:['release']\}"))
+    _ = try ctx.registry_register(REGISTRY_ITEM, "jar", nbt("\{base:'minecraft:bucket',components:\{'minecraft:cooking_fuel':\{burn_time:200,speed_multiplier:1.0f\}\},crafting_remainder:'minecraft:bucket'\}"))
+    _ = try ctx.registry_register(REGISTRY_ITEM, "pouch", nbt("\{base:'minecraft:leather',callbacks:['stacked_on','stacked_on_me']\}"))
+    _ = try ctx.registry_register(REGISTRY_ITEM, "cannon", nbt("\{base:'minecraft:bow',swings:0b,breaks_blocks:0b\}"))
+    _ = try ctx.registry_register(REGISTRY_ITEM, "cart", nbt("\{base:'minecraft:minecart',callbacks:['dispense']\}"))
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+    return abi.live_call(token, kind, target, input_len, create)
+}
+
+fn create() -> dyn abi.LiveInstance {
+    return Wares {}
+}
+
+struct Wares {
+    calls: i32 = 0
+}
+
+impl abi.LiveInstance for Wares {
+    fn call(mut self, ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+        if kind != CALL_KIND_CALLBACK and (kind != CALL_KIND_LIVE or target != u64(LIVE_CALL_USE_BLOCK)) { return 0 }
+        self.calls += 1
+        var input = List<u8>()
+        if input_len > 0 {
+            let n = abi.invocation_input(ctx, mut input)
+            if n < 0 { return n }
+        }
+        let live = kind == CALL_KIND_LIVE
+        return match asked(LiveCtx { token: ctx }, input, live) {
+            ok(answer) => {
+                if not answer.is_empty() { _ = abi.invocation_output(ctx, answer) }
+                0
+            },
+            err(e) => e.code,
+        }
+    }
+}
+
+fn stack(ctx: LiveCtx, name: String, count: u32) -> List<u8> ! AbiError {
+    var out = List<u8>()
+    put_u32_le(mut out, u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, name)).raw))
+    put_u32_le(mut out, count)
+    return out
+}
+
+fn sized(out: mut List<u8>, bytes: List<u8>) {
+    put_u32_le(mut out, u32.wrap(bytes.len()))
+    out.extend(bytes)
+}
+
+// With a cannon in the main hand, blocks are used although they sneak.
+fn reaches(ctx: LiveCtx, input: List<u8>) -> List<u8> ! AbiError {
+    let held = try ctx.live_player_stack(Player { raw: BlockUseCall.read(input, 0).player }, 0)
+    let cannon = u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "wares:cannon")).raw)
+    return if held.len() >= 8 and u32_le(held, 0) == cannon { [2u8] } else { [] }
+}
+
+fn asked(ctx: LiveCtx, input: List<u8>, live: bool) -> List<u8> ! AbiError {
+    if live { return try reaches(ctx, input) }
+    let bit = u32_le(input, 0)
+    if bit == ITEM_CALLBACK_USE_TICK or bit == ITEM_CALLBACK_FINISH or bit == ITEM_CALLBACK_RELEASE {
+        let c = ItemUseCall.read(input, 4)
+        let used = input[4 + ITEM_USE_CALL_SIZE..].copy()
+        let player = Player { raw: c.player }
+        let same = try ctx.live_player_stack(player, 0) == used
+        let name = if bit == ITEM_CALLBACK_USE_TICK { "tick" } else if bit == ITEM_CALLBACK_FINISH { "finish" } else { "release" }
+        try ctx.log(LOG_LEVEL_INFO, "{name} {c.remaining} of {c.duration} hand {c.hand} count {u32_le(used, 4)} held {same}")
+        if bit == ITEM_CALLBACK_RELEASE { return [1u8] }
+        if bit == ITEM_CALLBACK_FINISH and u32_le(used, 0) == u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "wares:paper")).raw) {
+            try ctx.live_player_stack_set(player, 0, try stack(ctx, "minecraft:diamond", 2))
+            return [1u8]
+        }
+        return []
+    }
+    if bit == ITEM_CALLBACK_DISPENSE {
+        // The last one stays an item.
+        let at = ItemDispenseCall.read(input, 4)
+        let count = u32_le(input, 4 + ITEM_DISPENSE_CALL_SIZE + 4)
+        try ctx.log(LOG_LEVEL_INFO, "dispense {at.x} {at.y} {at.z} side {at.side} slot {at.slot} count {count}")
+        return if count > 1 { [1u8] } else { [] }
+    }
+    let c = ItemClickCall.read(input, 4)
+    let what = if bit == ITEM_CALLBACK_STACKED_ON { "on" } else { "on me" }
+    let at = 4 + ITEM_CLICK_CALL_SIZE
+    let first = usize(u32_le(input, at))
+    let second = usize(u32_le(input, at + 4 + first))
+    assert(input.len() == at + 8 + first + second)
+    try ctx.log(LOG_LEVEL_INFO, "stacked {what} {c.slot} button {c.button} there {first} carried {second} changeable {c.changeable}")
+    var out = List<u8>()
+    if bit == ITEM_CALLBACK_STACKED_ON and c.slot == 5 {
+        // Two pouches don't go on a head.
+        sized(mut out, try stack(ctx, "wares:pouch", 2))
+        sized(mut out, [])
+    } else if bit == ITEM_CALLBACK_STACKED_ON and c.button == 0 and first > 0 {
+        // It takes what's there in.
+        sized(mut out, [])
+        sized(mut out, try stack(ctx, "wares:pouch", 2))
+    } else if bit != ITEM_CALLBACK_STACKED_ON and c.button == 1 and second > 0 {
+        sized(mut out, try stack(ctx, "wares:pouch", 3))
+        sized(mut out, try stack(ctx, "minecraft:diamond", 1))
+    } else if c.button == 1 and c.slot == 2 {
+        // On an anvil's result, it stays there.
+        sized(mut out, input[at + 4..at + 4 + first].copy())
+        sized(mut out, [])
+    } else if c.button == 1 and c.slot == 54 {
+        // In a chest, one opens a menu of its own in its place.
+        _ = try ctx.live_menu_open(Player { raw: c.player }, try ctx.id_resolve(REGISTRY_MENU, "minecraft:generic_9x1"), nbt("\{text:'Pouch'\}"))
+    } else if c.button == 1 and c.slot == 55 {
+        // The next one takes them away from it.
+        let who = Entity { raw: (try ctx.live_player(Player { raw: c.player })).entity }
+        try ctx.live_entity_place(who, Location { x: 60.5, y: -60.0, z: 20.5, yaw: 0.0f32, pitch: 0.0f32 }, LIVE_PLACE_TELEPORT)
+    }
+    return out
+}
+"#
+
+fn check(okay: bool, reason: String) {
+    if not okay {
+        panic(reason)
+    }
+}
+
+fn said(rig: mut Rig) -> List<String> {
+    var out = List<String>()
+    var faults = List<Fault>()
+    let d = mut rig.server.driver.value else panic("no plugins")
+    for n in d.host.take_notices() {
+        if let Notice.Log(id, _, text) = n {
+            if id == ID { out.push(text.copy()) }
+        }
+        if let Notice.Faulted(f) = n { faults.push(f.copy()) }
+    }
+    check(faults.is_empty(), "faults: {faults.map(|f| "{f.handler} {f.message}").join("; ")}, said {out.join("; ")}")
+    return out
+}
+
+fn lines(rig: mut Rig, what: str, want: List<str>) {
+    let got = said(mut rig)
+    check(got.join("; ") == want.join("; "), "{what}: said [{got.join("; ")}], not [{want.join("; ")}]")
+}
+
+fn passes(rig: mut Rig, test: String) {
+    let told = answer(mut rig, "execute if {test}")
+    check(told.contains("passed"), "{test}: {told}")
+}
+
+fn has_none(rig: mut Rig, test: String) {
+    let told = answer(mut rig, "execute if {test}")
+    check(told.contains("failed"), "not {test}: {told}")
+}
+
+fn hold(rig: mut Rig, stack: str) {
+    rig.console("item replace entity Steve weapon.mainhand with {stack}")
+    rig.tick_n(1)
+}
+
+fn use_held(rig: mut Rig, steve: usize, sequence: i32) {
+    rig.send(steve, packet(ServerboundUseItem { hand: 0, sequence: sequence, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+}
+
+fn let_go(rig: mut Rig, steve: usize) {
+    rig.send(steve, packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+    rig.tick_n(1)
+}
+
+fn click(rig: mut Rig, steve: usize, slot: i16, button: i8) {
+    rig.send(steve, click_slot(0, 0, slot, button, 0))
+    rig.tick_n(1)
+}
+
+// How many swings of Steve's arm `alex` is told of as Steve punches the air with what they hold.
+fn swings(rig: mut Rig, steve: usize, alex: usize) -> usize {
+    rig.clients[alex].play_bytes = some([])
+    rig.send(steve, packet(ServerboundPunch {}, State.Play))
+    rig.tick_n(8)
+    var n = 0usize
+    for (packet_id, _) in rig.clients[alex].play_bytes.take()! {
+        if packet_id == ClientboundSwingAnimation.id(State.Play) { n += 1 }
+    }
+    return n
+}
+
+fn def(snbt: str) -> List<u8> {
+    var out = List<u8>()
+    parse(String(snbt))!.write_any(mut out)!
+    return out
+}
+
+fn definitions_say_what_they_do() {
+    var custom = PluginRegistries.of(Registries { synced: [], builtin: builtin_registries() }, STATE_COUNT)
+    check(custom.items_call_back() == 0 and not custom.calls_back(), String("no items have callbacks"))
+    let (plain, _) = custom.register(7, "t", REGISTRY_ITEM, String("plain"), def("\{base:'minecraft:stick'\}"))
+    check(plain == STATUS_OK and custom.items_call_back() == 0, String("a plain item has callbacks"))
+    let (told, _) = custom.register(7, "t", REGISTRY_ITEM, String("told"), def("\{base:'minecraft:stick',callbacks:['release','stacked_on']\}"))
+    check(told == STATUS_OK and custom.items_call_back() == ITEM_RELEASE | ITEM_STACKED_ON and custom.calls_back(), "an item's callbacks: {custom.items_call_back()}")
+    let id = custom.resolve(REGISTRY_ITEM, String("t:told"))!
+    check(custom.caller(REGISTRY_ITEM, id)!.2 == ITEM_RELEASE | ITEM_STACKED_ON, String("whom an item calls"))
+    check(custom.caller(REGISTRY_ITEM, custom.resolve(REGISTRY_ITEM, String("t:plain"))!) == none, String("whom a plain item calls"))
+    check(custom.items_call_back() & ITEM_FINISH == 0, String("one it doesn't handle"))
+    for bad in ["\{base:'minecraft:stick',callbacks:['tick']\}", "\{base:'minecraft:stick',use_duration:0\}", "\{base:'minecraft:stick',crafting_remainder:'A b'\}"] {
+        check(custom.register(7, "t", REGISTRY_ITEM, String("bad"), def(bad)).0 == STATUS_BAD_ARGUMENT, "{bad} was taken")
+    }
+}
+
+fn items_are_told_of_their_use() {
+    if variable("CALCITE_ITEM_CALLBACKS") == none {
+        let built = fixture_dir("CALCITE_DEFINITIONS_FIXTURES", ID, WARES, "\"live\", \"modded_clients\", \"registries\", \"world_write\"")
+        if published(built.copy(), "CALCITE_BUILD_DEFINITIONS_FIXTURES", ID) { return }
+        run_child("plugin_item_callbacks", "CALCITE_ITEM_CALLBACKS", built)
+        println("ok")
+        return
+    }
+    let dir = variable("CALCITE_ITEM_CALLBACKS")!
+    var rig = probe_server(dir, ID)
+    let steve = rig.join(String("Steve"))
+    rig.console(String("op Steve"))
+    rig.console(String("gamemode survival Steve"))
+    rig.console(String("tp Steve 20.5 -60 20.5"))
+    rig.accept_pending(steve)
+    rig.tick_n(5)
+    lines(mut rig, "at the start", [])
+
+    // Six ticks by its definition, not the four its components say: `updateUsingItem` tells the
+    // item of a tick, then takes it. Its end is the plugin's, which leaves two diamonds.
+    hold(mut rig, "wares:paper 4")
+    use_held(mut rig, steve, 1)
+    rig.tick_n(12)
+    lines(mut rig, "a use to its end", [
+        "tick 6 of 6 hand 0 count 4 held true", "tick 5 of 6 hand 0 count 4 held true", "tick 4 of 6 hand 0 count 4 held true",
+        "tick 3 of 6 hand 0 count 4 held true", "tick 2 of 6 hand 0 count 4 held true", "tick 1 of 6 hand 0 count 4 held true",
+        "finish 0 of 6 hand 0 count 4 held true",
+    ])
+    passes(mut rig, String("items entity Steve weapon.mainhand minecraft:diamond[minecraft:count=2]"))
+
+    // Its cooldown comes after its end, so it isn't used again till that's over.
+    hold(mut rig, "wares:paper 4")
+    use_held(mut rig, steve, 2)
+    rig.tick_n(3)
+    lines(mut rig, "a use while it cools", [])
+    rig.tick_n(60)
+
+    // Let go of before its end, and what it answered has it cool again.
+    use_held(mut rig, steve, 3)
+    rig.tick_n(3)
+    let_go(mut rig, steve)
+    let part = said(mut rig)
+    check(part.len() >= 3 and part[0] == "tick 6 of 6 hand 0 count 4 held true", "a use let go of: {part.join("; ")}")
+    let ticks = i32.wrap(part.len()) - 1
+    check(part[part.len() - 1] == "release {6 - ticks} of 6 hand 0 count 4 held true", "after {ticks} ticks: {part.join("; ")}")
+    passes(mut rig, String("items entity Steve weapon.mainhand wares:paper[minecraft:count=4]"))
+    use_held(mut rig, steve, 4)
+    rig.tick_n(3)
+    lines(mut rig, "a use while it cools again", [])
+
+    // Nothing's told of another item in the hand by the time they let go, nor of letting go of
+    // nothing.
+    hold(mut rig, "wares:box")
+    use_held(mut rig, steve, 5)
+    rig.tick_n(10)
+    lines(mut rig, "a long use", [])
+    let_go(mut rig, steve)
+    let long = said(mut rig)
+    check(long.len() == 1 and long[0].starts_with("release 719") and long[0].ends_with(" of 72000 hand 0 count 1 held true"), "a long use let go of: {long.join("; ")}")
+    let_go(mut rig, steve)
+    lines(mut rig, "nothing let go of", [])
+    use_held(mut rig, steve, 6)
+    rig.tick_n(2)
+    rig.console(String("item replace entity Steve weapon.mainhand with minecraft:stone"))
+    let_go(mut rig, steve)
+    lines(mut rig, "another item let go of", [])
+
+    // The tea's plugin lets it be drunk as its components say, and it leaves its bottle.
+    hold(mut rig, "wares:tea 1")
+    use_held(mut rig, steve, 7)
+    rig.tick_n(8)
+    lines(mut rig, "a tea", ["finish 0 of 4 hand 0 count 1 held true"])
+    passes(mut rig, String("items entity Steve weapon.mainhand minecraft:glass_bottle"))
+
+    // A furnace's fuel leaves its remainder.
+    rig.console(String("setblock 22 -60 20 minecraft:furnace"))
+    rig.console(String("item replace block 22 -60 20 container.0 with minecraft:raw_iron 4"))
+    rig.console(String("item replace block 22 -60 20 container.1 with wares:jar"))
+    rig.tick_n(3)
+    passes(mut rig, String("items block 22 -60 20 container.1 minecraft:bucket"))
+
+    // The stacks a click is on.
+    rig.console(String("clear Steve"))
+    rig.console(String("item replace entity Steve hotbar.0 with wares:pouch"))
+    rig.console(String("item replace entity Steve hotbar.1 with minecraft:stone 5"))
+    rig.console(String("item replace entity Steve hotbar.2 with minecraft:dirt 5"))
+    rig.tick_n(1)
+    // Clicked with nothing, it says nothing, and is picked up; then it's asked first on another.
+    click(mut rig, steve, 36i16, 0i8)
+    lines(mut rig, "a pouch picked up", ["stacked on me 36 button 0 there 8 carried 0 changeable 1"])
+    passes(mut rig, String("items entity Steve player.cursor wares:pouch[minecraft:count=1]"))
+    click(mut rig, steve, 37i16, 0i8)
+    lines(mut rig, "a pouch on stone", ["stacked on 37 button 0 there 8 carried 8 changeable 1"])
+    passes(mut rig, String("items entity Steve player.cursor wares:pouch[minecraft:count=2]"))
+    has_none(mut rig, String("items entity Steve hotbar.1 *"))
+    // What the slot doesn't take isn't put there.
+    click(mut rig, steve, 5i16, 0i8)
+    lines(mut rig, "a pouch on a head", ["stacked on 5 button 0 there 0 carried 8 changeable 1"])
+    passes(mut rig, String("items entity Steve player.cursor wares:pouch[minecraft:count=2]"))
+    has_none(mut rig, String("items entity Steve armor.head *"))
+    // Put down with a secondary click, one of it goes, as it says nothing.
+    click(mut rig, steve, 36i16, 1i8)
+    lines(mut rig, "a pouch put down", ["stacked on 36 button 1 there 0 carried 8 changeable 1"])
+    passes(mut rig, String("items entity Steve hotbar.0 wares:pouch[minecraft:count=1]"))
+    click(mut rig, steve, 37i16, 0i8)
+    click(mut rig, steve, 38i16, 0i8)
+    _ = said(mut rig)
+    passes(mut rig, String("items entity Steve player.cursor minecraft:dirt"))
+    click(mut rig, steve, 36i16, 1i8)
+    lines(mut rig, "dirt on a pouch", ["stacked on me 36 button 1 there 8 carried 8 changeable 1"])
+    passes(mut rig, String("items entity Steve player.cursor minecraft:diamond"))
+    passes(mut rig, String("items entity Steve hotbar.0 wares:pouch[minecraft:count=3]"))
+    rig.console(String("clear Steve"))
+
+    // A click that comes to nothing, as the plugin opened another menu or took them away from the
+    // chest: their client has shown what it did, so it's sent what they have.
+    rig.console(String("setblock 22 -60 22 minecraft:chest"))
+    for (slot, place, what) in [(54i16, "hotbar.0", "opens a menu"), (55i16, "hotbar.1", "moves them")] {
+        rig.console("item replace entity Steve {place} with wares:pouch 4")
+        rig.send(steve, use_on(BlockPos { x: 22, y: -60, z: 22 }, 1))
+        rig.tick_n(2)
+        let window = rig.clients[steve].container
+        check(window != 0, "no chest open before a click that {what}")
+        _ = said(mut rig)
+        rig.clients[steve].listening = true
+        _ = hears(mut rig, steve)
+        rig.send(steve, click_slot(window, 0, slot, 1, 0))
+        rig.tick_n(1)
+        let told = said(mut rig).join("; ")
+        check(told == "stacked on me {slot} button 1 there 8 carried 0 changeable 1", "a click that {what}: {told}")
+        let heard = hears(mut rig, steve)
+        check(heard.contains("container_set_content"), "a click that {what} sent {heard}")
+        rig.clients[steve].listening = false
+        passes(mut rig, "items entity Steve {place} wares:pouch[minecraft:count=4]")
+        has_none(mut rig, String("items entity Steve player.cursor *"))
+    }
+    rig.console(String("tp Steve 20.5 -60 20.5"))
+    rig.accept_pending(steve)
+    rig.tick_n(2)
+    rig.console(String("clear Steve"))
+
+    // An anvil's result that takes the click itself. Their client has paid for it, so it's told
+    // what levels they have.
+    rig.console(String("setblock 22 -60 22 minecraft:anvil"))
+    rig.console(String("experience set Steve 12 levels"))
+    rig.console(String("item replace entity Steve hotbar.0 with wares:pouch"))
+    rig.send(steve, use_on(BlockPos { x: 22, y: -60, z: 22 }, 2))
+    rig.tick_n(2)
+    let anvil = rig.clients[steve].container
+    rig.send(steve, click_slot(anvil, 0, 30i16, 0, 1))
+    rig.send(steve, packet(ServerboundRenameItem { name: String("Purse") }, State.Play))
+    rig.tick_n(2)
+    _ = said(mut rig)
+    rig.clients[steve].play_bytes = some([])
+    rig.send(steve, click_slot(anvil, 0, 2i16, 1, 0))
+    rig.tick_n(1)
+    lines(mut rig, "an anvil's result", ["stacked on me 2 button 1 there 41 carried 0 changeable 0"])
+    var told = List<i32>()
+    for (packet_id, bytes) in rig.clients[steve].play_bytes.take()! {
+        if packet_id == ClientboundSetExperience.id(State.Play) {
+            var r = Reader.new(bytes.copy())
+            told.push(ClientboundSetExperience.read(mut r)!.level)
+        }
+    }
+    check(told == [12], "the levels after a click on an anvil's result: {told}")
+    has_none(mut rig, String("items entity Steve player.cursor *"))
+    rig.send(steve, packet(ServerboundContainerClose { container_id: anvil }, State.Play))
+    rig.tick_n(2)
+    rig.console(String("setblock 22 -60 22 minecraft:air"))
+    rig.console(String("clear Steve"))
+    _ = said(mut rig)
+
+    // A dispenser's plugin item is asked about each time: one's used up, and the last, which it
+    // doesn't take, is dropped.
+    rig.console(String("setblock 26 -60 20 minecraft:dispenser[facing=west]\{Items:[\{Slot:4b,id:\"wares:cart\",count:2\}]\}"))
+    rig.console(String("setblock 26 -59 20 minecraft:redstone_block"))
+    rig.tick_n(6)
+    lines(mut rig, "dispensed", ["dispense 26 -60 20 side 4 slot 4 count 2"])
+    passes(mut rig, String("items block 26 -60 20 container.4 wares:cart[minecraft:count=1]"))
+    has_none(mut rig, String("entity @e[type=minecraft:item]"))
+    rig.console(String("setblock 26 -59 20 minecraft:air"))
+    rig.tick_n(2)
+    rig.console(String("setblock 26 -59 20 minecraft:redstone_block"))
+    rig.tick_n(6)
+    lines(mut rig, "dispensed again", ["dispense 26 -60 20 side 4 slot 4 count 1"])
+    has_none(mut rig, String("items block 26 -60 20 container.4 *"))
+    passes(mut rig, String("items entity @e[type=minecraft:item] contents wares:cart[minecraft:count=1]"))
+
+    // What's in hand that keeps the arm still and breaks nothing.
+    let alex = rig.join(String("Alex"))
+    rig.console(String("gamemode creative Steve"))
+    rig.console(String("tp Steve 20.5 -60 20.5"))
+    rig.accept_pending(steve)
+    rig.console(String("tp Alex 22.5 -60 22.5"))
+    rig.tick_n(5)
+    rig.accept_pending(steve)
+    rig.accept_pending(alex)
+    rig.console(String("setblock 20 -60 22 minecraft:dirt"))
+    for (item, stays) in [("wares:cannon", true), ("wares:pouch", false)] {
+        hold(mut rig, item)
+        let n = swings(mut rig, steve, alex)
+        check((n == 0) == stays, "{n} swings with {item}")
+        rig.send(steve, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 20, y: -60, z: 22 }, direction: 1u8, sequence: 9 }, State.Play))
+        rig.tick_n(2)
+        let there = answer(mut rig, String("execute if block 20 -60 22 minecraft:dirt")).contains("passed")
+        check(there == stays, "dirt hit with {item} stays: {there}")
+    }
+    // Sneaking, what's in hand goes beside a lever, but the plugin has the lever used with a cannon.
+    rig.console(String("setblock 20 -60 22 minecraft:lever[face=floor]"))
+    rig.send(steve, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
+    rig.tick_n(2)
+    for (item, pulled) in [("minecraft:stick", false), ("wares:cannon", true)] {
+        hold(mut rig, item)
+        rig.send(steve, use_on(BlockPos { x: 20, y: -60, z: 22 }, 1))
+        rig.tick_n(2)
+        let on = answer(mut rig, String("execute if block 20 -60 22 minecraft:lever[powered=true]")).contains("passed")
+        check(on == pulled, "a lever used with {item} by one who sneaks: {on}")
+    }
+    _ = said(mut rig)
+    stopped(mut rig)
+    println("ok")
+}
+
+pub fn main() {
+    if variable("CALCITE_ITEM_CALLBACKS") == none { definitions_say_what_they_do() }
+    items_are_told_of_their_use()
+}

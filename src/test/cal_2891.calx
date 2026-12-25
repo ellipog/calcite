@@ -1,0 +1,1722 @@
+/// Checks that the server goes on saving everything after the disk refused it something for a while
+/// (CAL-2891, D2576): a batch of the rescue journal that couldn't be synced goes in the next one that
+/// can, with nobody online too, and the files of its saves are written then; the levels' threads are
+/// told of it, also while time is frozen; a file that can't be written stops no other and is written
+/// later, with no journal too (CAL-2968); a player who comes back before that has what waits for their
+/// file; what couldn't be synced is written again, whatever the system still shows of it; a journal
+/// that couldn't be started, or whose file is gone, starts again, and so does one of several files
+/// (CAL-3004), with what the others hold; a `level.dat` that waited is written as the newest the journal
+/// has, so a crash after it doesn't have the whole journal refused; a stop writes the
+/// files without a journal that can't be written, and lets go of it only where nothing else is
+/// missing. No record of that journal wins over what the stop wrote, also where the server was killed
+/// halfway or the journal couldn't be removed, or where the next start is killed too, and one journaled
+/// later in that stop does. Then a world of region files, through a failed batch, a chunk there was no room
+/// to keep, a stop while the journal fails, with the next start, and a hot restart that fails after it.
+/// `test.storage_refused` has the same for a plugin's world.
+module test.cal_2891
+
+import java.properties.{Properties}
+import java.uuid.{Uuid}
+import nbt.tag.{Accounter, Tag}
+import protocol.ids.{DATA_VERSION}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{Ask, ChunkGate}
+import server.entity_io.{Ask as EntityAsk, EntityDone, open_entity_io_state, step_entity_io}
+import server.i18n.{Locale, log_files_waiting, log_files_written_again, log_rescue_lost, log_rescue_no_room, log_rescue_write_failed, log_rescue_written_again}
+import server.link.{Link}
+import server.log.{Entry}
+import server.saving.{Save, Saving}
+import std.env.{os}
+import std.fs.{Kind as FileKind, copy_dir_all, current_dir, is_dir, is_file, list, make_dir_all, metadata, read, read_text, remove_dir_all, remove_file, rename, set_current_dir, set_mode, set_modified, temp_dir, walk, write, write_parts}
+import std.net.{Net}
+import std.thread
+import std.time.{Instant, Timestamp}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import storage.progress.{Kind, ProgressFiles}
+import storage.region.{Compression}
+import storage.regions.{RegionStorage, encode_tag}
+import storage.rescue.{FAILED_FOR_TEST, Journal, JournalSetup, Recovery, RecoveryStores, StoreFor, journal_files, mark_all_past, mark_past, read_journal, recover, recover_through, spatial_key}
+import storage.store.{RecordKind, RecordStore, StoreId}
+import storage.world.{gzipped, read_compressed}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, open_server_on}
+import world.pos.{BlockPos, ChunkPos}
+
+const REGION: str = "dimensions/minecraft/overworld/region"
+const ENTITIES: str = "dimensions/minecraft/overworld/entities"
+const WARPS: str = "plugins-data/warps/all.dat"
+const BOB: str = "0b4f7c5e-2c51-4d6e-9a43-3d2a5f1e6b70"
+const CAROL: str = "5d1c6a0e-7b32-4f19-8c55-1e0f2b7a9d13"
+
+// More batches than any test hands over.
+const ALL: u32 = 1000000
+
+fn check(holds: bool, what: String) {
+    if not holds { panic("cal_2891: {what}") }
+}
+
+fn compound(entries: List<(str, Tag)>) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    for (k, v) in entries { m.insert(String(k), v.copy()) }
+    return Tag.Compound(m)
+}
+
+fn player_tag(id: str, score: i32) -> Tag {
+    return compound([("UUID", Tag.IntArray(Uuid.parse(String(id))!.ints())), ("DataVersion", Tag.Int(DATA_VERSION)), ("Score", Tag.Int(score))])
+}
+
+fn player(id: str, score: i32) -> Save {
+    return Save.Player(Uuid.parse(String(id))!, String("Tester"), Shared(player_tag(id, score)))
+}
+
+fn level_tag(time: i64) -> Tag {
+    return compound([("LevelName", Tag.Str(String("world"))), ("DataVersion", Tag.Int(DATA_VERSION)), ("Time", Tag.Long(time))])
+}
+
+fn level(time: i64) -> List<u8> { return gzipped(compound([("Data", level_tag(time))])) }
+
+// What stands in the world's folder for a journal the world is past.
+fn marks(world: String) -> List<String> {
+    return list(world.copy())!.filter(|name| name.starts_with("rescue-past-"))
+}
+
+fn ends(told: List<String>, want: String) -> bool {
+    return not told.is_empty() and told[told.len() - 1] == want
+}
+
+fn waited(since: Instant, what: String) {
+    check(unsafe { Instant.now() }.nanos_since(since) < 60000000000, what)
+    unsafe { thread.sleep(2000000) }
+}
+
+// A saver with a journal and one level's gate, and no server.
+struct Files {
+    case: String
+    net: Net
+    saving: Saving
+    gate: Receiver<Ask>
+    tick: u64 = 0
+    // What the saver logged with no save behind it.
+    alone: List<String> = List<String>()
+}
+
+fn setup_of(case: String) -> JournalSetup {
+    return JournalSetup { folder: "{case}/rescue", level: String("world"), max_bytes: 1 << 30, id: String("0011"), started_ms: 5, prefix: String("journal") }
+}
+
+fn open_files(dir: String, name: str) -> Files {
+    let case = "{dir}/{name}"
+    make_dir_all("{case}/world/players/data")!
+    write("{case}/world/level.dat", level(1))!
+    let net = Net.new()!
+    let saving = Saving.start(PlayerFiles { folder: "{case}/world/players/data" }, "{case}/world", net.waker()!)
+    return Files { case: case, net: net, saving: saving, gate: Receiver<Ask>() }
+}
+
+impl Files {
+    fn open_journal(mut self) -> List<String> {
+        self.saving.open_journal(setup_of(self.case))
+        self.saving.gate(ChunkGate.of(self.gate.sender()))
+        return self.done()
+    }
+
+    // What was logged once all that was handed over is done.
+    fn done(mut self) -> List<String> {
+        self.saving.wait()
+        return self.logged()
+    }
+
+    fn logged(mut self) -> List<String> {
+        var out = List<String>()
+        for lines in self.saving.take_done() {
+            for line in lines { out.push(line.message.copy()) }
+        }
+        return out
+    }
+
+    // A tick's batch, with what each of `saves` writes: what it logged.
+    fn batch(mut self, saves: own List<Save>) -> List<String> {
+        self.tick += 1
+        return self.same_tick(saves)
+    }
+
+    fn same_tick(mut self, saves: own List<Save>) -> List<String> {
+        self.saving.tick = self.tick
+        self.saving.snapshot(self.tick, [], live: saves, batch_seq: self.tick, entity_tick: some(self.tick))
+        return self.done()
+    }
+
+    fn file(self, id: str) -> String { return "{self.case}/world/players/data/{id}.dat" }
+
+    fn has(self, id: str, score: i32) -> bool {
+        // Not there for a moment, or not to be read, as the saver moves the next one into its place.
+        return match read(self.file(id)) {
+            ok(bytes) => bytes == gzipped(player_tag(id, score)),
+            err(_) => false,
+        }
+    }
+
+    // The scores the journal has of the player, from its oldest record: one of a batch that couldn't
+    // be synced too, as the file has it till the next is written over it.
+    fn journaled(self, id: str) -> List<i32> {
+        var out = List<i32>()
+        for (_, file) in journal_files("{self.case}/rescue", String("journal")) {
+            for batch in read_journal(read(file)!).batches {
+                for r in batch.records {
+                    if r.key != "players/data/{id}.dat" { continue }
+                    for score in 0i32..10 {
+                        if r.payload == gzipped(player_tag(id, score)) { out.push(score) }
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    // What the level's thread was told since this was last called.
+    fn told(mut self) -> List<String> {
+        var out = List<String>()
+        while let ask = self.gate.next() {
+            match ask {
+                Ask.Durable(t) => out.push("durable {t}"),
+                Ask.Failed(t) => out.push("failed {t}"),
+                Ask.StopDurable(t) => out.push("stop {t}"),
+                _ => out.push(String("something else")),
+            }
+        }
+        return out
+    }
+
+    // Waits, with nothing handed over, till the player's file has `score`.
+    fn comes(mut self, id: str, score: i32, what: str) {
+        let began = unsafe { Instant.now() }
+        while not self.has(id, score) {
+            check(self.saving.away() == 0, "{what}: something was handed over")
+            waited(began, "{what}: never written")
+        }
+        // Its lines come right after the files.
+        while not self.whole() { waited(began, "{what}: something is still missing") }
+        self.alone = self.logged()
+        check(self.saving.away() == 0, "{what}: a line with no save behind it counts as one")
+    }
+
+    // Whether the saver says that everything handed to it is written, as the crash keeper asks.
+    fn whole(self) -> bool {
+        var keeper = self.saving.flusher()
+        var asked = keeper.ask()
+        return asked.wait() == some(true)
+    }
+
+    fn flushed(mut self) -> (bool, bool) {
+        self.saving.begin_flush()
+        return self.saving.flush_status()
+    }
+
+    fn journals(self) -> usize { return journal_files("{self.case}/rescue", String("journal")).len() }
+
+    // A clean stop: what it logged.
+    fn stop(mut self) -> List<String> {
+        self.saving.pass_journal()
+        self.saving.stop_gate(self.tick)
+        self.saving.clean()
+        return self.done()
+    }
+
+    // The next start: what a crash recovery comes to.
+    fn start(self) -> Recovery {
+        var lines = List<Entry>()
+        return recover("{self.case}/rescue", "{self.case}/world", String("world"), String("next"), none, mut lines)
+    }
+
+    fn write_failed(self) -> String { return log_rescue_write_failed(Locale.En, "{self.case}/rescue", String(FAILED_FOR_TEST)) }
+    fn written_again(self) -> String { return log_rescue_written_again(Locale.En, "{self.case}/rescue") }
+}
+
+// What the file has from the byte `at` on is lost, as it is where the system couldn't put it on the disk.
+fn lose_from(file: String, at: usize) {
+    var zeros = List<u8>()
+    for _ in at..read(file.copy())!.len() { zeros.push(0) }
+    check(not zeros.is_empty(), "nothing was written that could be lost")
+    write_parts(file, [(u64(at), zeros)], false)!
+}
+
+// What a file has at its start, before its first batch.
+fn start_of(file: String) -> usize {
+    let bytes = read(file.copy())!
+    for n in 1..bytes.len() + 1 {
+        let now = read_journal(bytes[..n].copy())
+        if now.header != none and now.torn == 0 { return n }
+    }
+    panic("cal_2891: {file} has no start")
+}
+
+// A batch that fails, and fails once more, is written by the saver itself, with nothing handed over
+// after it: the journal, then the files, and what waits for them is told. It's written again, not only
+// synced.
+fn goes_on_by_itself(dir: String) {
+    var f = open_files(dir, "by-itself")
+    check(f.open_journal().is_empty(), "the journal logs something as it opens")
+    check(f.batch([player(BOB, 1)]).is_empty() and f.has(BOB, 1), "a batch that works logs something or isn't written")
+    check(ends(f.told(), "durable 1") and f.saving.take_journal_durable() == 1, "a batch that works isn't said to be on the disk")
+    f.saving.fail_journal_syncs(2)
+    let journal = journal_files("{f.case}/rescue", String("journal"))[0].1.copy()
+    let synced = read(journal.copy())!.len()
+    let lines = f.batch([player(BOB, 2), player(CAROL, 2)])
+    lose_from(journal, synced)
+    check(lines == [f.write_failed()], "a failed batch logs {lines}")
+    check(f.has(BOB, 1) and not is_file(f.file(CAROL)), "a file is ahead of the journal")
+    check(f.told() == [String("failed 2")] and f.saving.take_journal_durable() == 0, "a failed batch is said to be on the disk")
+    f.comes(BOB, 2, "a batch that failed twice")
+    check(f.has(CAROL, 2), "a player with no file yet has none")
+    check(f.alone == [f.written_again()], "the saver logs {f.alone} by itself")
+    check(f.journaled(BOB) == [1, 2] and f.journaled(CAROL) == [2], "the journal has {f.journaled(BOB)} and {f.journaled(CAROL)}")
+    check(f.told() == [String("durable 2")] and f.saving.take_journal_durable() == 2, "the batch isn't said to be on the disk at last")
+    check(f.flushed() == (true, true), "a flush says no with nothing missing")
+    check(f.batch([player(BOB, 3)]).is_empty() and f.has(BOB, 3) and f.told() == [String("durable 3")], "the saver doesn't go on")
+    f.saving.base()
+    _ = f.done()
+    check(f.journaled(BOB).is_empty(), "a full save doesn't start the journal again")
+    check(f.stop().is_empty() and f.journals() == 0, "a clean stop left its journal")
+}
+
+// While the journal can't be written nothing is, a flush says no, and the log says so once. The next
+// batch that works has the newest of each record, and a player who left is in it.
+fn keeps_the_newest(dir: String) {
+    var f = open_files(dir, "newest")
+    _ = f.open_journal()
+    _ = f.batch([player(BOB, 1), player(CAROL, 1)])
+    f.saving.fail_journal_syncs(ALL)
+    var lines = f.batch([player(BOB, 2), player(CAROL, 2)])
+    lines.extend(f.batch([player(BOB, 3)]))
+    lines.extend(f.batch([player(BOB, 4)]))
+    check(lines == [f.write_failed()], "the saver logs {lines} while the journal can't be written")
+    let (journal, _) = f.flushed()
+    check(not journal and not f.whole(), "the saver says all is written while the journal can't be")
+    f.saving.base()
+    let gen = f.saving.bases()
+    let pruned = f.saving.prune(gen)!
+    lines = f.done()
+    var said = pruned
+    check(lines.is_empty() and said.wait() == some(false), "a prune goes on while a batch waits: {lines}")
+    check(f.has(BOB, 1) and f.has(CAROL, 1) and f.journaled(BOB)[0] == 1, "a full save let go of a record, or wrote ahead of the journal: {f.journaled(BOB)}")
+    f.saving.fail_journal_syncs(0)
+    check(f.flushed() == (true, true), "a flush doesn't try at once")
+    check(f.has(BOB, 4) and f.has(CAROL, 2), "the newest saves aren't written")
+    check(f.journaled(BOB) == [1, 4] and f.journaled(CAROL) == [1, 2], "the journal has {f.journaled(BOB)} and {f.journaled(CAROL)}")
+    check(ends(f.told(), "durable 4"), "the batches after the failed one aren't said to be on the disk")
+    lines = f.batch([player(BOB, 5)])
+    check(lines == [f.written_again()] and f.has(BOB, 5), "the batch after it logs {lines}")
+    check(f.stop().is_empty() and f.journals() == 0, "a clean stop left its journal")
+}
+
+// While time is frozen every batch is of the same tick, and the level's thread is told all the same.
+fn frozen_time(dir: String) {
+    var f = open_files(dir, "frozen")
+    _ = f.open_journal()
+    _ = f.batch([player(BOB, 1)])
+    _ = f.told()
+    f.saving.fail_journal_syncs(1)
+    _ = f.same_tick([player(BOB, 2)])
+    check(f.told() == [String("failed 1")], "a failed batch of the same tick isn't told")
+    check(f.whole() and f.told() == [String("durable 1")], "a level waits for good for a batch of the same tick")
+    let lines = f.stop()
+    check(lines == [f.written_again()] and f.journals() == 0, "a clean stop left its journal, or logs {lines}")
+}
+
+// A file whose write failed is written again also where it reads as it should by then, as the system
+// goes on showing what it couldn't put on the disk.
+fn reads_as_written(dir: String) {
+    var f = open_files(dir, "reads")
+    _ = f.open_journal()
+    let raids = Identifier.parse(String("minecraft:raids"))!
+    _ = f.batch([Save.Data(raids.copy(), compound([("Tick", Tag.Int(7))]))])
+    let data = "{f.case}/world/data"
+    let file = if is_file("{data}/minecraft/raids.dat") { "{data}/minecraft/raids.dat" } else { "{data}/raids.dat" }
+    let wanted = read(file.copy())!
+    _ = f.batch([Save.Data(raids.copy(), compound([("Tick", Tag.Int(8))]))])
+    for newer in [false, true] {
+        rename(data.copy(), "{data}-away")!
+        write(data.copy(), [1u8])!
+        _ = f.batch([Save.Data(raids.copy(), compound([("Tick", Tag.Int(7))]))])
+        check(not f.whole(), "a file that can't be written counts as written")
+        remove_file(data.copy())!
+        rename("{data}-away", data.copy())!
+        write(file.copy(), wanted.copy())!
+        let shown = metadata(file.copy())!.modified.unix_ms
+        unsafe { thread.sleep(50000000) }
+        // With a newer save of the same, then without one.
+        if newer { _ = f.batch([Save.Data(raids.copy(), compound([("Tick", Tag.Int(7))]))]) }
+        check(f.whole(), "a file isn't written once it can be")
+        check(read(file.copy())! == wanted and metadata(file.copy())!.modified.unix_ms > shown, "a file whose write failed is taken for written, as it reads so")
+    }
+    _ = f.stop()
+    check(f.journals() == 0, "a clean stop left its journal")
+}
+
+// A file that can't be written, with the journal in order: the others and the levels' threads go on,
+// the journal keeps the record through a full save, and the file is written once it can be.
+fn a_file_waits(dir: String) {
+    var f = open_files(dir, "file")
+    _ = f.open_journal()
+    _ = f.batch([player(BOB, 1)])
+    _ = f.told()
+    let data = "{f.case}/world/players/data"
+    rename(data.copy(), "{data}-away")!
+    write(data.copy(), [1u8])!
+    let raids = Identifier.parse(String("minecraft:raids"))!
+    let lines = f.batch([player(BOB, 1), Save.Data(raids.copy(), compound([("Tick", Tag.Int(7))]))])
+    check(lines.len() == 2 and lines[0] == "Failed to save player data for Tester" and lines[1].starts_with(log_files_waiting(Locale.En, String()).split(":")[0]), "a file that can't be written logs {lines}")
+    check(lines[1] != log_files_waiting(Locale.En, String()), "the log doesn't say why a file can't be written: {lines}")
+    let again = f.batch([player(BOB, 2)])
+    check(again.is_empty(), "a file that still can't be written logs {again}")
+    check(is_file("{f.case}/world/data/minecraft/raids.dat") or is_file("{f.case}/world/data/raids.dat"), "one file stopped another")
+    check(f.told() == [String("durable 2"), String("durable 3")] and f.saving.take_journal_durable() == 3, "one file stopped the levels' threads")
+    check(f.flushed() == (true, false) and not f.whole(), "a flush says it's done with a file missing")
+    f.saving.base()
+    let gen = f.saving.bases()
+    var said = f.saving.prune(gen)!
+    _ = f.done()
+    let had = f.journaled(BOB)
+    check(said.wait() == some(false) and had[had.len() - 1] == 2, "a full save let go of the only record of a file: {had}")
+    remove_file(data.copy())!
+    rename("{data}-away", data.copy())!
+    f.comes(BOB, 2, "a file that couldn't be written")
+    check(f.alone == [log_files_written_again(Locale.En)], "the saver logs {f.alone} once the file is written")
+    check(f.flushed() == (true, true), "a flush says no with every file written")
+    f.saving.base()
+    _ = f.done()
+    check(f.journaled(BOB).is_empty(), "a full save doesn't start the journal again after a file that waited")
+    check(f.stop().is_empty() and f.journals() == 0, "a clean stop left its journal")
+}
+
+// The same with no journal: the file is written by the saver itself once it can be, and what's asked
+// whether everything is written says no till then, and yes after. What waits is what a player who comes
+// back is given.
+fn a_file_waits_without_a_journal(dir: String) {
+    var f = open_files(dir, "no-journal")
+    let bob = Uuid.parse(String(BOB))!
+    f.saving.save(player(BOB, 1))
+    check(f.done().is_empty() and f.has(BOB, 1) and f.whole(), "a save with no journal logs something or isn't written")
+    let data = "{f.case}/world/players/data"
+    rename(data.copy(), "{data}-away")!
+    write(data.copy(), [1u8])!
+    f.saving.save(player(BOB, 2))
+    let lines = f.done()
+    check(lines.len() == 2 and lines[0] == "Failed to save player data for Tester", "a file that can't be written with no journal logs {lines}")
+    check(not f.whole(), "a file that can't be written with no journal counts as written")
+    check(f.saving.waiting_player(bob) == gzipped(player_tag(BOB, 2)), "a player who comes back isn't given what waits for their file")
+    // However often it's saved meanwhile, only the newest waits.
+    for score in 3i32..10 { f.saving.save(player(BOB, score)) }
+    check(f.done().is_empty(), "a file that still can't be written logs something")
+    let kept = f.saving.kept_for_test()
+    check(kept.files == 1 and kept.records == 0 and kept.bytes == u64(gzipped(player_tag(BOB, 9)).len()), "the saver keeps {kept.files} files, {kept.records} records and {kept.bytes} bytes of one player")
+    remove_file(data.copy())!
+    rename("{data}-away", data.copy())!
+    f.comes(BOB, 9, "a file that couldn't be written with no journal")
+    check(f.saving.waiting_player(bob).is_empty(), "a file that's written still waits")
+    check(f.whole() and f.flushed() == (true, true), "the saver says no with every file written")
+}
+
+// server.properties that can't be written, as where it's mounted read-only, is tried again. The journal
+// never has it, so it holds back no flush, no full save and no stop.
+fn properties_hold_nothing_back(dir: String) {
+    var f = open_files(dir, "properties")
+    let before = current_dir()!
+    let runs_in = "{f.case}/runs-in"
+    let file = "{runs_in}/server.properties"
+    make_dir_all(file.copy())!
+    set_current_dir(runs_in)!
+    _ = f.open_journal()
+    let lines = f.batch([player(BOB, 1), Save.Properties(Properties.new())])
+    check(lines == [String("Failed to store properties to file: server.properties")], "server.properties that can't be written logs {lines}")
+    check(f.flushed() == (true, true) and f.whole(), "server.properties stops a flush")
+    f.saving.base()
+    let gen = f.saving.bases()
+    var said = f.saving.prune(gen)!
+    _ = f.done()
+    check(said.wait() == some(true) and f.journaled(BOB).is_empty(), "server.properties stops a full save")
+    remove_dir_all(file.copy())!
+    let began = unsafe { Instant.now() }
+    while not is_file(file.copy()) or read(file.copy())!.is_empty() { waited(began, "server.properties is never written") }
+    remove_file(file.copy())!
+    make_dir_all(file.copy())!
+    _ = f.batch([Save.Properties(Properties.new())])
+    let stopped = f.stop()
+    set_current_dir(before)!
+    check(stopped.is_empty() and f.journals() == 0 and marks("{f.case}/world").is_empty(), "server.properties stops a stop from letting go of the journal: {stopped}")
+}
+
+// A journal that couldn't be started: it is, once it can be, with what was saved meanwhile.
+fn starts_late(dir: String) {
+    var f = open_files(dir, "late")
+    write("{f.case}/rescue", [1u8])!
+    let opened = f.open_journal()
+    check(opened.len() == 1, "a journal that can't be started logs {opened}")
+    check(f.batch([player(BOB, 1)]).is_empty() and not is_file(f.file(BOB)), "a save went past a journal that never started")
+    check(ends(f.told(), "failed 1"), "the levels' threads aren't told that the journal never started")
+    remove_file("{f.case}/rescue")!
+    f.comes(BOB, 1, "a journal started late")
+    check(f.alone == [f.written_again()] and f.journaled(BOB) == [1], "the saver logs {f.alone}, and the journal has {f.journaled(BOB)}")
+    check(f.told() == [String("durable 1")], "the levels' threads aren't told that the journal started")
+    check(f.stop().is_empty() and f.journals() == 0, "a clean stop left its journal")
+}
+
+// The journal's file is gone, as something else removed it while it couldn't be written: a new one
+// has what waited.
+fn starts_over(dir: String) {
+    var f = open_files(dir, "gone")
+    _ = f.open_journal()
+    _ = f.batch([player(BOB, 1)])
+    f.saving.fail_journal_syncs(1)
+    _ = f.batch([player(BOB, 2)])
+    let files = journal_files("{f.case}/rescue", String("journal"))
+    let file = files[0].1.copy()
+    remove_file(file.copy())!
+    f.comes(BOB, 2, "a journal whose file is gone")
+    check(f.alone == [log_rescue_lost(Locale.En, file.copy()), f.written_again()], "the saver logs {f.alone} once its file is gone")
+    check(f.journaled(BOB) == [2] and f.journals() == 1, "the new journal has {f.journaled(BOB)}")
+    check(f.stop().is_empty() and f.journals() == 0, "a clean stop left its journal")
+}
+
+// A batch smaller than the failed one is written in its place, and the journal reads. So is one with
+// nothing new in it, or nothing at all: what the failed one left would be newer than all before it.
+fn written_over(dir: String) {
+    let folder = "{dir}/over"
+    make_dir_all(folder.copy())!
+    var lines = List<Entry>()
+    var j = Journal.open(setup_of(folder), folder.copy(), mut lines)
+    var long = List<u8>()
+    for i in 0i32..5000 { long.push(u8.wrap(i * 7 + i / 256)) }
+    j.add(1, [(String("data/a.dat"), 1u64, [1u8, 1u8])], mut lines)
+    j.fail_next_sync()
+    j.add(2, [(String("data/a.dat"), 2u64, long)], mut lines)
+    check(not j.took() and lines.len() == 1, "a failed batch counts as written: {lines}")
+    j.add(3, [(String("data/a.dat"), 3u64, [3u8])], mut lines)
+    check(j.took() and lines.len() == 2, "the batch after a failed one isn't written: {lines}")
+    let files = journal_files("{folder}/rescue", String("journal"))
+    check(files.len() == 1, "a failed batch left {files.len()} journal files")
+    let once = read_journal(read(files[0].1.copy())!)
+    check(once.problem == none and once.batches.len() == 2 and once.batches[1].records[0].payload == [3u8], "a batch over a longer one reads as {once.batches.len()} batches, {once.problem}")
+    j.add(4, [(String("data/b.dat"), 4u64, [4u8])], mut lines)
+    let twice = read_journal(read(files[0].1.copy())!)
+    check(twice.problem == none and twice.batches.len() == 3, "the batch after that reads as {twice.batches.len()} batches, {twice.problem}")
+    j.fail_next_sync()
+    j.add(5, [(String("data/b.dat"), 5u64, [5u8])], mut lines)
+    j.add(6, [(String("data/b.dat"), 6u64, [4u8])], mut lines)
+    j.fail_next_sync()
+    j.add(7, [(String("data/b.dat"), 7u64, [7u8])], mut lines)
+    j.add(8, [], mut lines)
+    check(j.took(), "a batch with nothing in it isn't written")
+    var kept = List<List<u8>>()
+    let last = read_journal(read(files[0].1.copy())!)
+    for batch in last.batches {
+        for r in batch.records {
+            if r.key == "data/b.dat" { kept.push(r.payload.copy()) }
+        }
+    }
+    check(last.problem == none and kept == [[4u8], [4u8]], "the journal has {kept} of a file saved as it was before a failed batch")
+    let size = read(files[0].1.copy())!.len()
+    j.add(9, [], mut lines)
+    j.add(10, [(String("data/b.dat"), 10u64, [4u8])], mut lines)
+    check(read(files[0].1.copy())!.len() == size, "a batch with nothing new in it is written with none that failed before it")
+    j.close()
+}
+
+// A batch that's on the disk is, though the smaller file that was to follow it couldn't be started:
+// the journal goes on in the old one, and is made smaller later.
+fn stays_as_large(dir: String) {
+    let folder = "{dir}/large"
+    make_dir_all(folder.copy())!
+    var setup = setup_of(folder)
+    setup.max_bytes = 1
+    var lines = List<Entry>()
+    var j = Journal.open(setup, folder.copy(), mut lines)
+    let blocker = "{folder}/rescue/journal-2.bin.tmp"
+    make_dir_all(blocker.copy())!
+    for i in 1u64..4 {
+        j.add(i, [(String("data/a.dat"), i, [u8.wrap(i)])], mut lines)
+        check(j.took() and j.active() and lines.len() == usize.wrap(i), "a batch isn't on the disk as the journal can't be made smaller: {lines}")
+    }
+    remove_dir_all(blocker)!
+    j.add(4, [(String("data/a.dat"), 4u64, [4u8])], mut lines)
+    let files = journal_files("{folder}/rescue", String("journal"))
+    check(j.took() and lines.len() == 3 and files.len() == 1 and files[0].0 == 2, "the journal isn't made smaller once it can be: {files}, {lines}")
+    let now = read_journal(read(files[0].1.copy())!)
+    check(now.batches.len() == 1 and now.batches[0].records[0].payload == [4u8], "the smaller journal has {now.batches.len()} batches")
+    j.close()
+}
+
+fn numbers(folder: String) -> List<u64> {
+    return journal_files("{folder}/rescue", String("journal")).map(|f| f.0)
+}
+
+// What the journal's files in `folder` have of `key`, as a recovery reads them.
+fn records_of(folder: String, key: String) -> List<List<u8>> {
+    var out = List<List<u8>>()
+    for (_, file) in journal_files("{folder}/rescue", String("journal")) {
+        for batch in read_journal(read(file)!).batches {
+            for r in batch.records {
+                if r.key == key { out.push(r.payload.copy()) }
+            }
+        }
+    }
+    return out
+}
+
+// A new file that's there while its folder couldn't be synced may be gone or not after a crash, and is
+// read as the newest where it's there: nothing more goes in the one before it.
+fn never_behind(dir: String) {
+    let folder = "{dir}/behind"
+    make_dir_all(folder.copy())!
+    var setup = setup_of(folder)
+    setup.max_bytes = 4000
+    var lines = List<Entry>()
+    var j = Journal.open(setup, folder.copy(), mut lines)
+    var long = List<u8>()
+    for i in 0i32..5000 { long.push(u8.wrap(i * 7 + i / 256)) }
+    j.fail_next_start()
+    j.add(1, [(String("data/a.dat"), 1u64, long)], mut lines)
+    check(j.took() and lines.len() == 1 and numbers(folder) == [1], "a smaller file that couldn't be synced to be there left {numbers(folder)}, or the log has {lines}")
+    // As a crash may bring it back.
+    let back = read("{folder}/rescue/journal-1.bin")!
+    j.add(2, [(String("data/a.dat"), 2u64, [2u8])], mut lines)
+    check(j.took() and lines.len() == 1 and numbers(folder) == [3], "the batch after it is in {numbers(folder)}: {lines}")
+    write("{folder}/rescue/journal-2.bin", back)!
+    let has = records_of(folder, String("data/a.dat"))
+    check(has[has.len() - 1] == [2u8], "an older record of {has[has.len() - 1].len()} bytes is read as the newest")
+    j.close()
+}
+
+fn chunk_of(x: i32) -> String { return spatial_key(String(REGION), ChunkPos { x: x, z: 0 }) }
+
+// A journal of several files (CAL-3004) that goes on in a new one after each full save's base.
+fn several(folder: String, max_bytes: u64) -> Journal {
+    make_dir_all(folder.copy())!
+    var setup = setup_of(folder)
+    setup.merge_from = 0
+    setup.max_bytes = max_bytes
+    var lines = List<Entry>()
+    let j = Journal.open(setup, folder.copy(), mut lines)
+    check(lines.is_empty(), "a journal logs {lines} as it opens")
+    return j
+}
+
+// With several files, a batch that failed is in none that's closed, and a next file whose name couldn't
+// be synced is passed by.
+fn several_files_go_on(dir: String) {
+    let folder = "{dir}/several"
+    var lines = List<Entry>()
+    var j = several(folder.copy(), 1 << 30)
+    j.add(1, [(chunk_of(1), 1u64, [1u8])], mut lines)
+    j.fail_next_sync()
+    j.add(2, [(chunk_of(1), 2u64, [2u8])], mut lines)
+    check(not j.took() and lines.len() == 1, "a failed batch counts as written: {lines}")
+    j.base(mut lines, 1)
+    check(lines.len() == 1 and records_of(folder, chunk_of(1)) == [[1u8]], "a full save after a failed batch leaves {records_of(folder, chunk_of(1))} in {numbers(folder)}: {lines}")
+    j.close()
+
+    let tight = "{dir}/several-tight"
+    lines = []
+    var t = several(tight.copy(), 100)
+    var long = List<u8>()
+    for i in 0i32..500 { long.push(u8.wrap(i * 7)) }
+    t.add(1, [(chunk_of(1), 1u64, long), (chunk_of(2), 1u64, [1u8])], mut lines)
+    check(numbers(tight) == [1], "the journal's in {numbers(tight)} before it goes on in a new file")
+    let back = read("{tight}/rescue/journal-1.bin")!
+    t.fail_next_start()
+    t.add(2, [(chunk_of(1), 2u64, [2u8])], mut lines)
+    check(t.took() and lines.is_empty() and t.notes.len() == 1 and numbers(tight) == [4], "a batch after a new file that couldn't be synced to be there is in {numbers(tight)}: {lines}, {t.notes}")
+    write("{tight}/rescue/journal-3.bin", back)!
+    let has = records_of(tight, chunk_of(1))
+    check(has[has.len() - 1] == [2u8] and records_of(tight, chunk_of(2)).len() == 2, "the journal has {has.len()} records of a chunk")
+    t.close()
+}
+
+// With one of several files gone, the next has what the others have, and no older record of what was in
+// it.
+fn one_file_gone(dir: String) {
+    let folder = "{dir}/one-gone"
+    let folder_of_files = "{folder}/rescue"
+    let write_failed = log_rescue_write_failed(Locale.En, folder_of_files.copy(), String(FAILED_FOR_TEST))
+    var lines = List<Entry>()
+    var j = several(folder.copy(), 1 << 30)
+    j.add(1, [(chunk_of(1), 1u64, [1u8]), (chunk_of(2), 1u64, [1u8])], mut lines)
+    j.base(mut lines, 1)
+    j.add(2, [(chunk_of(1), 2u64, [2u8])], mut lines)
+    check(lines.is_empty() and numbers(folder) == [1, 3], "the journal's in {numbers(folder)}: {lines}")
+    j.fail_next_sync()
+    j.add(3, [(chunk_of(3), 3u64, [3u8])], mut lines)
+    let newest = journal_files(folder_of_files.copy(), String("journal"))[1].1.copy()
+    remove_file(newest.copy())!
+    j.add(4, [(chunk_of(3), 4u64, [3u8])], mut lines)
+    var said = lines.map(|l| l.message.copy())
+    check(said == [write_failed, log_rescue_lost(Locale.En, newest), log_rescue_written_again(Locale.En, folder_of_files.copy())], "a journal whose newest file is gone logs {said}")
+    check(j.took() and numbers(folder) == [4], "without its newest file the journal's in {numbers(folder)}")
+    check(records_of(folder, chunk_of(1)).is_empty(), "an older record than the lost one is the newest: {records_of(folder, chunk_of(1))}")
+    check(records_of(folder, chunk_of(2)) == [[1u8]] and records_of(folder, chunk_of(3)) == [[3u8]], "without its newest file the journal has {records_of(folder, chunk_of(2))} and {records_of(folder, chunk_of(3))}")
+    // One of those before it.
+    lines = []
+    j.base(mut lines, 2)
+    j.add(5, [(chunk_of(4), 5u64, [5u8])], mut lines)
+    check(lines.is_empty() and numbers(folder) == [4, 6], "the journal's in {numbers(folder)}: {lines}")
+    let oldest = journal_files(folder_of_files.copy(), String("journal"))[0].1.copy()
+    remove_file(oldest.copy())!
+    j.fail_next_start()
+    j.base(mut lines, 2)
+    check(lines.len() == 1 and not j.active(), "a full save that couldn't start a file logs {lines}")
+    lines = []
+    j.add(6, [(chunk_of(5), 6u64, [6u8])], mut lines)
+    said = j.notes.map(|l| l.message.copy())
+    check(j.took() and lines.is_empty() and said == [log_rescue_lost(Locale.En, oldest)], "a journal whose oldest file is gone logs {said} and {lines}")
+    check(records_of(folder, chunk_of(2)).is_empty() and records_of(folder, chunk_of(4)) == [[5u8]] and records_of(folder, chunk_of(5)) == [[6u8]], "without its oldest file the journal lost another's records")
+    j.close()
+}
+
+// Several files with one ID are all older than a world written past them, and stay as they are while the
+// journal goes on with another.
+fn several_files_passed(dir: String) {
+    let case = "{dir}/several-passed"
+    let world = "{case}/world"
+    make_dir_all("{world}/players/data")!
+    write("{world}/level.dat", level(1))!
+    var setup = setup_of(case)
+    setup.merge_from = 0
+    let bob = "players/data/{BOB}.dat"
+    let carol = "players/data/{CAROL}.dat"
+    var lines = List<Entry>()
+    var j = Journal.open(setup, world.copy(), mut lines)
+    j.add(1, [(bob.copy(), 1u64, gzipped(player_tag(BOB, 1))), (carol.copy(), 1u64, gzipped(player_tag(CAROL, 1)))], mut lines)
+    j.base(mut lines, 1)
+    j.add(2, [(bob.copy(), 2u64, gzipped(player_tag(BOB, 2)))], mut lines)
+    check(lines.is_empty() and numbers(case) == [1, 3], "the journal's in {numbers(case)}: {lines}")
+    let before = [read("{case}/rescue/journal-1.bin")!, read("{case}/rescue/journal-3.bin")!]
+    mark_past(world, j.id())!
+    write("{world}/{bob}", gzipped(player_tag(BOB, 3)))!
+    j.renew()
+    j.add(3, [(carol.copy(), 3u64, gzipped(player_tag(CAROL, 4)))], mut lines)
+    j.base(mut lines, 2)
+    j.prune(2, mut lines)
+    check(numbers(case)[..2] == [1, 3] and [read("{case}/rescue/journal-1.bin")!, read("{case}/rescue/journal-3.bin")!] == before, "files the world is past were changed: {numbers(case)}")
+    j.add(4, [(carol.copy(), 4u64, gzipped(player_tag(CAROL, 5)))], mut lines)
+    check(j.left_behind()!.len() == 2 and lines.is_empty(), "the journal left {j.left_behind()!}: {lines}")
+    j.close()
+    let recovered = recover("{case}/rescue", world.copy(), String("world"), String("next"), none, mut lines)
+    let Recovery.Done(done) = recovered else panic("cal_2891: a journal of several files the world is past isn't recovered: {lines}")
+    check(done.players == 1 and read("{world}/{bob}")! == gzipped(player_tag(BOB, 3)) and read("{world}/{carol}")! == gzipped(player_tag(CAROL, 5)), "{done.players} players were put back from a journal of several files the world is past")
+    check(numbers(case).is_empty() and marks(world).is_empty(), "the next start left {numbers(case)} and {marks(world)}")
+}
+
+// The journal that `open_files` made, with no batch done yet: `max_bytes` and `merge_from` as given.
+fn open_small(f: mut Files, max_bytes: u64, merge_from: u64) {
+    var setup = setup_of(f.case)
+    setup.max_bytes = max_bytes
+    setup.merge_from = merge_from
+    f.saving.open_journal(setup)
+    _ = f.done()
+}
+
+// A tick's snapshot, as a server hands one over every quarter second: the player and `level.dat`, for the
+// journal alone.
+fn snapshot(f: mut Files, n: i32) {
+    f.tick += 1
+    f.saving.snapshot(f.tick, [player(BOB, n), Save.Level(level_tag(i64(n)))], batch_seq: f.tick)
+}
+
+// A full save's files, the player and `level.dat`, and its base.
+fn full_save(f: mut Files, n: i32) {
+    f.tick += 1
+    f.saving.snapshot(f.tick, [], live: [player(BOB, n), Save.Level(level_tag(i64(n)))], batch_seq: f.tick)
+    f.saving.base()
+}
+
+// The server crashes now. The next start must give the player and the world as the last batch that was
+// synced had them, `n`: what's lost is what came after it, a quarter second at most. A start that refuses
+// the journal loses all since the files were last written, which is a full save ago or more.
+fn crashes(f: Files, n: i32, what: str) {
+    let case = "{f.case}-crash"
+    copy_dir_all("{f.case}/world", "{case}/world")!
+    // A merge may move its file into place meanwhile, so it's copied till none does.
+    var tries = 0
+    while let err(why) = copy_dir_all("{f.case}/rescue", "{case}/rescue") {
+        tries += 1
+        check(tries < 100, "{what}, the journal can't be copied: {why}")
+        remove_dir_all("{case}/rescue")!
+    }
+    var had = 0i64
+    for t in 1i64..100 {
+        if read("{case}/world/level.dat")! == level(t) { had = t }
+    }
+    var lines = List<Entry>()
+    match recover("{case}/rescue", "{case}/world", String("world"), String("next"), none, mut lines) {
+        Recovery.Refused(why) => panic("cal_2891: {what}, a crash with the world's level.dat at {had} loses all since the full save, as the journal is refused: {why}"),
+        Recovery.Retry(why) => panic("cal_2891: {what}, the start after a crash can't recover: {why}"),
+        _ => {},
+    }
+    check(read("{case}/world/players/data/{BOB}.dat")! == gzipped(player_tag(BOB, n)) and read("{case}/world/level.dat")! == level(i64(n)), "{what}, a crash loses what a synced batch had")
+    remove_dir_all(case)!
+}
+
+// The world's `level.dat` is always one the journal knows, or a crash would lose everything since the full
+// save before: here the journal can't be written while a full save hands one over, and has only a newer one
+// once it can be.
+fn level_after_the_journal_failed(dir: String) {
+    var f = open_files(dir, "level-late")
+    _ = f.open_journal()
+    full_save(mut f, 2)
+    _ = f.done()
+    snapshot(mut f, 3)
+    _ = f.done()
+    crashes(f, 3, "with everything in order")
+    f.saving.fail_journal_syncs(ALL)
+    full_save(mut f, 4)
+    snapshot(mut f, 5)
+    snapshot(mut f, 6)
+    _ = f.done()
+    check(read("{f.case}/world/level.dat")! == level(2), "level.dat was written before the journal had it")
+    f.saving.fail_journal_syncs(0)
+    check(f.flushed() == (true, true), "a flush doesn't try at once")
+    crashes(f, 6, "once the journal can be written again")
+    for n in 7..10 {
+        snapshot(mut f, n)
+        _ = f.done()
+        crashes(f, n, "a while after the journal could be written again")
+    }
+    full_save(mut f, 10)
+    _ = f.done()
+    crashes(f, 10, "after the next full save")
+    check(f.stop().is_empty() and f.journals() == 0, "a clean stop left its journal")
+}
+
+// The same where only `level.dat` can't be written, and the journal goes on in a new file before it can: a
+// file started beside the ones before it, or one it's written again to.
+fn level_after_a_new_file(dir: String, name: str, merge_from: u64) {
+    var f = open_files(dir, name)
+    open_small(mut f, 4000, merge_from)
+    full_save(mut f, 2)
+    _ = f.done()
+    // Its backup's place has a folder that can't be removed.
+    let backup = "{f.case}/world/level.dat_old"
+    if is_file(backup.copy()) { remove_file(backup.copy())! }
+    make_dir_all("{backup}/kept")!
+    full_save(mut f, 3)
+    let lines = f.done()
+    check(f.saving.kept_for_test().files == 1 and read("{f.case}/world/level.dat")! == level(2), "level.dat doesn't wait: {lines}")
+    var files = journal_files("{f.case}/rescue", String("journal"))
+    let last = files[files.len() - 1].0
+    var n = 3
+    while files[files.len() - 1].0 == last {
+        n += 1
+        check(n < 90, "the journal never goes on in a new file")
+        snapshot(mut f, n)
+        _ = f.done()
+        files = journal_files("{f.case}/rescue", String("journal"))
+    }
+    crashes(f, n, "with level.dat waiting and a new journal file")
+    remove_dir_all(backup)!
+    check(f.whole() and read("{f.case}/world/level.dat")! != level(2), "level.dat isn't written once it can be")
+    crashes(f, n, "once level.dat can be written")
+    snapshot(mut f, n + 1)
+    _ = f.done()
+    crashes(f, n + 1, "a while after level.dat could be written")
+    full_save(mut f, n + 2)
+    _ = f.done()
+    crashes(f, n + 2, "after the next full save")
+    _ = f.stop()
+    check(f.journals() == 0, "a clean stop left its journal")
+}
+
+// A batch of `count` saves of 400 bytes that hardly get smaller, none of them the player's or `level.dat`.
+fn fill(f: mut Files, count: i32) {
+    f.tick += 1
+    var saves = List<Save>()
+    for i in 0..count {
+        var x = u32.wrap(f.tick * 1000) + u32.wrap(i) + 1
+        var bytes = List<i8>()
+        for _ in 0..400 {
+            x = x ^ (x << 13)
+            x = x ^ (x >> 17)
+            x = x ^ (x << 5)
+            bytes.push(i8.wrap(x))
+        }
+        saves.push(Save.Data(Identifier { namespace: "test", path: "fill_{f.tick}_{i}" }, compound([("bytes", Tag.ByteArray(bytes))])))
+    }
+    f.saving.snapshot(f.tick, saves, batch_seq: f.tick)
+    _ = f.done()
+}
+
+// A `level.dat` that's written late is the last one the journal has, but its newest file was started before
+// that, and names the one the world had then. As soon as there's a newer one, a merge of the files before
+// would drop it, and the next start refuse the journal. The journal is full `before` the full save whose
+// `level.dat` waits, or after it.
+fn level_after_a_merge(dir: String, name: str, before: bool) {
+    var f = open_files(dir, name)
+    open_small(mut f, 4000, 0)
+    full_save(mut f, 2)
+    _ = f.done()
+    if before { fill(mut f, 16) }
+    let backup = "{f.case}/world/level.dat_old"
+    if is_file(backup.copy()) { remove_file(backup.copy())! }
+    make_dir_all("{backup}/kept")!
+    full_save(mut f, 3)
+    let lines = f.done()
+    if not before {
+        fill(mut f, 16)
+        fill(mut f, 1)
+    }
+    check(f.saving.kept_for_test().files == 1 and read("{f.case}/world/level.dat")! == level(2), "level.dat doesn't wait: {lines}")
+    remove_dir_all(backup)!
+    check(f.whole() and read("{f.case}/world/level.dat")! == level(3), "level.dat isn't written once it can be")
+    crashes(f, 3, "once level.dat can be written")
+    var old = numbers("{f.case}/rescue")
+    _ = old.pop()
+    var n = 3
+    while n < 9 or numbers("{f.case}/rescue").any(|k| old.contains(k)) {
+        n += 1
+        check(n < 90, "{old} are never merged: {numbers("{f.case}/rescue")}")
+        snapshot(mut f, n)
+        _ = f.done()
+        crashes(f, n, "with the files being merged that have the world's level.dat")
+    }
+    full_save(mut f, n + 1)
+    _ = f.done()
+    crashes(f, n + 1, "after the next full save")
+    _ = f.stop()
+    check(f.journals() == 0, "a clean stop left its journal")
+}
+
+// A stop while the journal can't be written: the files are, and the journal goes, so the next start
+// doesn't put back what it holds, nor where it couldn't be removed. With a file missing too it stays,
+// as it may have an older save.
+fn stops_without_the_journal(dir: String) {
+    for blocked in [false, true] {
+        var f = open_files(dir, if blocked { "stop-blocked" } else { "stop" })
+        let world = "{f.case}/world"
+        _ = f.open_journal()
+        _ = f.batch([player(BOB, 1), Save.Level(level_tag(1))])
+        f.saving.fail_journal_syncs(ALL)
+        let journal = journal_files("{f.case}/rescue", String("journal"))[0].1.copy()
+        let synced = read(journal.copy())!.len()
+        _ = f.batch([player(BOB, 2), Save.Level(level_tag(2))])
+        // Without the batch that failed, which the file has as well while the system shows it.
+        let held = read(journal.copy())![..synced].copy()
+        let data = "{f.case}/world/players/data"
+        if blocked {
+            rename(data.copy(), "{data}-away")!
+            write(data.copy(), [1u8])!
+        }
+        _ = f.told()
+        let lines = f.stop()
+        if blocked {
+            check(lines.len() == 1 and lines[0].contains("Failed to save player data"), "a stop with a file missing logs {lines}")
+            // What's journaled past the mark goes in a file of its own, and isn't on the disk either.
+            let files = journal_files("{f.case}/rescue", String("journal"))
+            check(files.len() == 2 and files[0].1 == journal and f.journaled(BOB)[0] == 1, "a stop with a file missing let go of the journal, or left {files}")
+            lose_from(journal, synced)
+            lose_from(files[1].1.copy(), start_of(files[1].1.copy()))
+            check(f.journaled(BOB) == [1], "the journal has {f.journaled(BOB)}")
+            remove_file(data.copy())!
+            make_dir_all(data.copy())!
+            check(is_file("{world}/level.dat") and read("{world}/level.dat")! == level(2), "one file stopped another at a stop")
+            if let Recovery.Done(done) = f.start() {
+                check(done.players == 1 and done.levels == 0 and f.has(BOB, 1), "the next start puts back {done.players} players and {done.levels} levels, for a player's file that couldn't be written")
+            } else {
+                panic("cal_2891: the next start refused a journal the world is past")
+            }
+            check(read("{world}/level.dat")! == level(2) and marks(world).is_empty(), "the next start put a file back, or left {marks(world)}")
+            continue
+        }
+        check(lines.is_empty() and f.has(BOB, 2), "a stop without the journal didn't write a file, or logs {lines}")
+        check(f.journals() == 0, "a stop kept a journal older than the files")
+        check(not f.told().any(|t| t.starts_with("stop")), "a stop's last chunks went ahead of a batch that isn't on the disk")
+        // As it would be, had it stayed.
+        write(journal, held)!
+        check(f.start() == Recovery.Matched and f.has(BOB, 2) and read("{world}/level.dat")! == level(2), "the next start put a file back to a journal that couldn't be removed")
+        check(f.journals() == 0 and marks(world).is_empty(), "the next start left {f.journals()} journals and {marks(world)}")
+    }
+}
+
+// A chunk as the world and the journal have it.
+fn chunk_tag(x: i32, n: i32) -> Tag {
+    return compound([("xPos", Tag.Int(x)), ("zPos", Tag.Int(0)), ("LastUpdate", Tag.Long(1)), ("DataVersion", Tag.Int(DATA_VERSION)), ("n", Tag.Int(n))])
+}
+
+fn entities_tag(x: i32, n: i32) -> Tag {
+    return compound([("Position", Tag.IntArray([x, 0])), ("DataVersion", Tag.Int(DATA_VERSION)), ("Entities", Tag.List([compound([("n", Tag.Int(n))])]))])
+}
+
+// The chunk or entity chunk at `x` in the world's region files as the server writes it now, cleared
+// with none, or, with `cut`, cut off as it was written.
+fn save_chunk(world: String, folder: str, x: i32, tag: Tag?, cut: bool = false) {
+    var store = RegionStorage.new("{world}/{folder}", false)
+    var lines = List<Entry>()
+    let bytes: List<u8>? = if let t = tag { some(encode_tag(t, Compression.Deflate)) } else { none }
+    store.write([(ChunkPos { x: x, z: 0 }, bytes)], i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000), mut lines)!
+    store.close()!
+    if cut {
+        var junk = List<u8>()
+        for _ in 0..40 { junk.push(255) }
+        // Past its length and compression, wherever of the two places it was put in.
+        write_parts("{world}/{folder}/r.{x >> 5}.0.mca", [(8192u64 + 5, junk.copy()), (12288u64 + 5, junk)], false)!
+    }
+}
+
+fn saved_chunk(world: String, folder: str, x: i32) -> Tag? {
+    var store = RegionStorage.new("{world}/{folder}", false)
+    var lines = List<Entry>()
+    let found = store.read(ChunkPos { x: x, z: 0 }, mut lines)!
+    store.close()!
+    return found
+}
+
+// The next start after a stop that wrote the world without its journal. Killed halfway, what was
+// written stays, a file and a chunk gone from it too, and the rest comes from the journal, as does a
+// chunk cut off as it was written. After a whole stop, whose journal couldn't be removed, everything
+// stays, also what no file has a time of.
+fn no_older_record_wins(dir: String) {
+    for whole in [false, true] {
+        let case = "{dir}/past-{whole}"
+        let world = "{case}/world"
+        make_dir_all("{world}/players/data")!
+        write("{world}/level.dat", level(1))!
+        var lines = List<Entry>()
+        var j = Journal.open(setup_of(case), world.copy(), mut lines)
+        var entries = List<(String, u64, List<u8>)>()
+        entries.push(("players/data/{BOB}.dat", 1, gzipped(player_tag(BOB, 1))))
+        entries.push(("players/data/{CAROL}.dat", 1, gzipped(player_tag(CAROL, 1))))
+        let stats = "\{\"stats\":\{\},\"DataVersion\":{DATA_VERSION}\}".to_bytes()
+        entries.push(("players/stats/{CAROL}.json", 1, stats.copy()))
+        entries.push((String(WARPS), 1, gzipped(compound([("CalcitePluginData", Tag.Int(1)), ("plugin", Tag.Str(String("warps")))]))))
+        for x in [0i32, 1, 32] {
+            entries.push((spatial_key(String(REGION), ChunkPos { x: x, z: 0 }), 1, encode_tag(chunk_tag(x, 1), Compression.Deflate)))
+            entries.push((spatial_key(String(ENTITIES), ChunkPos { x: x, z: 0 }), 1, encode_tag(entities_tag(x, 1), Compression.Deflate)))
+        }
+        j.add(1, entries, mut lines)
+        check(j.took() and lines.is_empty(), "the journal logs {lines}")
+        let id = j.id()
+        j.close()
+        // As they were saved before that batch.
+        write("{world}/players/data/{CAROL}.dat", gzipped(player_tag(CAROL, 0)))!
+        for x in [0i32, 1, 32] {
+            save_chunk(world, REGION, x, some(chunk_tag(x, 0)))
+            save_chunk(world, ENTITIES, x, some(entities_tag(x, 0)))
+        }
+        mark_past(world, id)!
+        check(marks(world).len() == 1, "the world has the marks {marks(world)}")
+        // Written in the same moment as the mark was made, so not past it.
+        set_modified("{world}/players/data/{CAROL}.dat", metadata("{world}/{marks(world)[0]}")!.modified)!
+        write("{world}/level.dat", level(2))!
+        write("{world}/players/data/{BOB}.dat", gzipped(player_tag(BOB, 2)))!
+        // Made, but nothing written to it yet.
+        make_dir_all("{world}/players/stats")!
+        write("{world}/players/stats/{CAROL}.json", if whole { stats.copy() } else { [] })!
+        save_chunk(world, REGION, 0, some(chunk_tag(0, 2)))
+        save_chunk(world, ENTITIES, 0, none)
+        save_chunk(world, REGION, 32, some(chunk_tag(32, 2)), not whole)
+        save_chunk(world, ENTITIES, 32, some(entities_tag(32, 2)))
+        if whole { mark_all_past(world, id) }
+        let result = recover("{case}/rescue", world, String("world"), String("next"), none, mut lines)
+        if whole {
+            check(result == Recovery.Matched, "a journal the whole world is past isn't let go of: {lines}")
+        } else if let Recovery.Done(done) = result {
+            check(done.chunks == 2 and done.entities == 1 and done.players == 1 and done.levels == 0 and done.plugins == 1, "a start after a stop cut off recovered {done.chunks} chunks, {done.entities} entity chunks, {done.players} players and {done.plugins} plugin files")
+        } else {
+            panic("cal_2891: a start after a stop cut off: {lines}")
+        }
+        let old = if whole { 0 } else { 1 }
+        check(read("{world}/level.dat")! == level(2) and read("{world}/players/data/{BOB}.dat")! == gzipped(player_tag(BOB, 2)), "{whole}: an older record won over a file")
+        check(saved_chunk(world, REGION, 0) == some(chunk_tag(0, 2)) and saved_chunk(world, ENTITIES, 32) == some(entities_tag(32, 2)), "{whole}: an older record won over a chunk")
+        check(saved_chunk(world, ENTITIES, 0) == none, "{whole}: entities that were gone are back")
+        check(saved_chunk(world, REGION, 1) == some(chunk_tag(1, old)) and saved_chunk(world, ENTITIES, 1) == some(entities_tag(1, old)), "{whole}: a chunk the stop hadn't written is wrong")
+        check(read("{world}/players/data/{CAROL}.dat")! == gzipped(player_tag(CAROL, old)), "{whole}: a player the stop hadn't written is wrong")
+        check(read("{world}/players/stats/{CAROL}.json")! == stats, "{whole}: a file the stop had only made stays empty")
+        check(saved_chunk(world, REGION, 32) == some(chunk_tag(32, if whole { 2 } else { 1 })), "{whole}: a chunk cut off as it was written is wrong")
+        check(is_file("{case}/{WARPS}") == not whole, "{whole}: a plugin's file is wrong")
+        check(marks(world).is_empty() and journal_files("{case}/rescue", String("journal")).is_empty(), "{whole}: the start left {marks(world)} or a journal")
+    }
+}
+
+// A crash right after a full save's prune, with a player and a chunk recorded since its base: both come back as
+// they were last. With the chunk alone, what the player had just put in a chest would be there twice (CAL-2947).
+// In a journal of one file, which the prune writes again, and in one of several.
+fn a_crash_after_a_prune(dir: String) {
+    for merge_from in [1u64 << 30, 0] {
+        let case = "{dir}/pruned-{merge_from}"
+        let world = "{case}/world"
+        make_dir_all("{world}/players/data")!
+        write("{world}/level.dat", level(1))!
+        var setup = setup_of(case)
+        setup.merge_from = merge_from
+        let bob = "players/data/{BOB}.dat"
+        var lines = List<Entry>()
+        var j = Journal.open(setup, world.copy(), mut lines)
+        j.add(1, [(chunk_of(1), 1u64, encode_tag(chunk_tag(1, 1), Compression.Deflate)), (bob.copy(), 1u64, gzipped(player_tag(BOB, 1)))], mut lines)
+        // The full save, whose chunks are written before the prune.
+        write("{world}/{bob}", gzipped(player_tag(BOB, 1)))!
+        j.base(mut lines, 1)
+        save_chunk(world, REGION, 1, some(chunk_tag(1, 1)))
+        j.add(2, [(chunk_of(2), 2u64, encode_tag(chunk_tag(2, 2), Compression.Deflate)), (bob.copy(), 2u64, gzipped(player_tag(BOB, 2)))], mut lines)
+        j.prune(1, mut lines)
+        check(j.active() and lines.is_empty() and records_of(case, chunk_of(1)).is_empty(), "{merge_from}: the prune let go of nothing: {lines}")
+        j.close()
+        let recovered = recover("{case}/rescue", world.copy(), String("world"), String("next"), none, mut lines)
+        let Recovery.Done(done) = recovered else panic("cal_2891: {merge_from}: a crash after a prune isn't recovered: {lines}")
+        check(done.chunks == 1 and saved_chunk(world, REGION, 2) == some(chunk_tag(2, 2)), "{merge_from}: {done.chunks} chunks came back")
+        check(done.players == 1 and read("{world}/{bob}")! == gzipped(player_tag(BOB, 2)), "{merge_from}: the player is as before the full save, {done.players} came back")
+    }
+}
+
+// The journal works again after a stop has marked the world as past it. What's journaled from then on is
+// newer than the files, so a server killed before the last of it is written gets it back, and still
+// nothing older than what the stop wrote. Where it fails once more, all of it is older again.
+fn journaled_after_the_mark(dir: String) {
+    var f = open_files(dir, "after-mark")
+    let world = "{f.case}/world"
+    let rescue = "{f.case}/rescue"
+    _ = f.open_journal()
+    f.tick = 1
+    f.saving.tick = 1
+    f.saving.snapshot(1, [Save.Entities(String(ENTITIES), ChunkPos { x: 0, z: 0 }, some(entities_tag(0, 1)))], live: [player(BOB, 1), Save.Level(level_tag(1))], batch_seq: 1, entity_tick: some(1u64))
+    _ = f.done()
+    f.saving.fail_journal_syncs(ALL)
+    _ = f.batch([player(BOB, 2), Save.Level(level_tag(2))])
+    f.saving.pass_journal()
+    _ = f.done()
+    check(marks(world).len() == 1 and f.has(BOB, 1), "a stop without its journal left the marks {marks(world)}, or wrote a file already")
+    // As the level's thread writes it past the journal.
+    save_chunk(world, ENTITIES, 0, some(entities_tag(0, 2)))
+    f.saving.fail_journal_syncs(0)
+    check(f.flushed() == (true, true) and f.has(BOB, 2), "what waited isn't written once the journal works again after the mark")
+    _ = f.batch([player(BOB, 3), Save.Level(level_tag(3))])
+    check(f.has(BOB, 3) and f.journals() == 2, "the journal doesn't go on in a file of its own: {f.journals()}")
+    let killed = "{f.case}-killed"
+    copy_dir_all(f.case.copy(), killed.copy())!
+    // Killed before the files of the last batch were written.
+    write("{killed}/world/players/data/{BOB}.dat", gzipped(player_tag(BOB, 2)))!
+    write("{killed}/world/level.dat", level(2))!
+    var lines = List<Entry>()
+    check(recover("{killed}/rescue", "{killed}/world", String("world"), String("next"), none, mut lines) != Recovery.Nothing, "the start after a stop cut off found no journal")
+    check(read("{killed}/world/players/data/{BOB}.dat")! == gzipped(player_tag(BOB, 3)) and read("{killed}/world/level.dat")! == level(3), "a save only the journal had is lost: {lines}")
+    check(saved_chunk("{killed}/world", ENTITIES, 0) == some(entities_tag(0, 2)), "an older record won over a chunk")
+
+    f.saving.fail_journal_syncs(ALL)
+    _ = f.batch([player(BOB, 4), Save.Level(level_tag(4))])
+    var held = List<(String, List<u8>)>()
+    for (_, file) in journal_files(rescue.copy(), String("journal")) { held.push((file.copy(), read(file)!)) }
+    let logged = f.stop()
+    check(logged.is_empty() and f.has(BOB, 4) and f.journals() == 0, "a stop whose journal fails once more leaves a file or its journal, or logs {logged}")
+    // As it would be, had they stayed.
+    for (file, bytes) in held { write(file, bytes)! }
+    check(f.start() == Recovery.Matched and f.has(BOB, 4) and read("{world}/level.dat")! == level(4), "the next start put a file back to a journal that couldn't be removed")
+    check(saved_chunk(world, ENTITIES, 0) == some(entities_tag(0, 2)) and marks(world).is_empty(), "an older record won over a chunk, or the start left {marks(world)}")
+}
+
+// A start after a stop cut off that can't recover the journal, nor put back all it changed, as on a full
+// disk: a player's file it did put back is still older than the journal for the next start.
+fn put_back_is_no_save(dir: String) {
+    if os() != "linux" { return }
+    let case = "{dir}/put-back"
+    let world = "{case}/world"
+    let rescue = "{case}/rescue"
+    let file = "{world}/players/data/{BOB}.dat"
+    make_dir_all("{world}/players/data")!
+    write("{world}/level.dat", level(1))!
+    write(file, gzipped(player_tag(BOB, 0)))!
+    save_chunk(world, REGION, 0, some(chunk_tag(0, 0)))
+    var lines = List<Entry>()
+    var j = Journal.open(setup_of(case), world.copy(), mut lines)
+    var entries = List<(String, u64, List<u8>)>()
+    entries.push(("players/data/{BOB}.dat", 1, gzipped(player_tag(BOB, 1))))
+    entries.push((spatial_key(String(REGION), ChunkPos { x: 0, z: 0 }), 1, encode_tag(chunk_tag(0, 1), Compression.Deflate)))
+    entries.push((spatial_key(String(ENTITIES), ChunkPos { x: 0, z: 0 }), 1, encode_tag(entities_tag(0, 1), Compression.Deflate)))
+    j.add(1, entries, mut lines)
+    let id = j.id()
+    j.close()
+    mark_past(world, id)!
+    write("{world}/level.dat", level(2))!
+    // The entity chunk can't be written, nor the region file put back, whose folder takes no new file.
+    let blocked = "{world}/{ENTITIES}/r.0.0.mca"
+    make_dir_all(blocked.copy())!
+    set_mode("{world}/{REGION}", 0o555)!
+    // Someone who may write anywhere, as root may, puts it back all the same.
+    let anywhere = match write("{world}/{REGION}/probe", []) {
+        ok => true,
+        err(_) => false,
+    }
+    let first = recover(rescue, world, String("world"), String("one"), none, mut lines)
+    set_mode("{world}/{REGION}", 0o755)!
+    remove_dir_all(blocked)!
+    if anywhere { return }
+    let Recovery.Retry(_) = first else panic("cal_2891: a start that can't put the world back goes on: {lines}")
+    check(read(file.copy())! == gzipped(player_tag(BOB, 0)) and marks(world).len() == 1, "the first start didn't put the player back, or left {marks(world)}")
+    check(recover(rescue, world, String("world"), String("two"), none, mut lines) != Recovery.Nothing, "the next start found no journal")
+    check(read(file)! == gzipped(player_tag(BOB, 1)), "a player's file that was put back is taken for a newer save: {lines}")
+    check(saved_chunk(world, REGION, 0) == some(chunk_tag(0, 1)) and saved_chunk(world, ENTITIES, 0) == some(entities_tag(0, 1)), "the next start left a chunk out: {lines}")
+    check(read("{world}/level.dat")! == level(2) and marks(world).is_empty(), "the next start put level.dat back, or left {marks(world)}")
+}
+
+// A world's own region files, for a recovery of `case`. A crash at each change it makes would leave what's
+// copied to `<case>-cut-<n>` then, each file with the time it had, unless it `copies` none.
+struct Cuts {
+    case: String
+    copies: bool = true
+    n: i32 = 0
+}
+
+impl RecoveryStores for Cuts {
+    fn store(mut self, folder: String, kind: RecordKind) -> StoreFor ! String { return StoreFor.Anvil }
+
+    // What fails here does so for good.
+    fn patience(self, held: bool) -> u64 { return 0 }
+
+    fn before_change(mut self) {
+        self.n += 1
+        if not self.copies { return }
+        let to = "{self.case}-cut-{self.n}"
+        copy_dir_all(self.case.copy(), to.copy())!
+        for e in walk(self.case.copy())! {
+            if e.kind != FileKind.File { continue }
+            set_modified("{to}{e.path[self.case.len()..]}", metadata(e.path.copy())!.modified)!
+        }
+    }
+
+    fn tell(mut self, line: Entry) {}
+
+    fn finish(mut self, lines: mut List<Entry>) -> String? { return none }
+}
+
+// Entities of over 255 sectors, which go in a file of their own.
+fn large_entities(x: i32) -> Tag {
+    let Tag.Compound(m) = entities_tag(x, 1) else return Tag.Int(0)
+    var all = m.copy()
+    var filler = List<i8>()
+    for _ in 0..260 * 4096 { filler.push(7) }
+    all.insert(String("filler"), Tag.ByteArray(filler))
+    return Tag.Compound(all)
+}
+
+// What `world` has of what its stop hadn't written: 0 where all of it is as before, 1 where it's all the
+// journal's, and -1 where it's some of each. What the stop did write is never older. The large entity chunk
+// can't be read while a folder has the name of its file, `blocked`.
+fn part_of(world: String, blocked: bool, how: String) -> i32 {
+    check(read("{world}/level.dat")! == level(2) and read("{world}/players/data/{BOB}.dat")! == gzipped(player_tag(BOB, 2)), "{how}: an older record won over a file")
+    check(saved_chunk(world, REGION, 0) == some(chunk_tag(0, 2)) and saved_chunk(world, ENTITIES, 0) == some(entities_tag(0, 2)), "{how}: an older record won over a chunk")
+    let carol = read("{world}/players/data/{CAROL}.dat")!
+    for n in [0i32, 1] {
+        var all = carol == gzipped(player_tag(CAROL, n))
+        all = all and saved_chunk(world, REGION, 1) == some(chunk_tag(1, n))
+        all = all and saved_chunk(world, ENTITIES, 1) == some(entities_tag(1, n))
+        let last: Tag? = if n == 1 { some(large_entities(32)) } else { none }
+        if not blocked { all = all and saved_chunk(world, ENTITIES, 32) == last }
+        if all { return n }
+    }
+    return -1
+}
+
+// The names in `case`'s rescue folder that start with `with`.
+fn in_rescue(case: String, with: str) -> usize {
+    return list("{case}/rescue")!.count(|name| name.starts_with(with))
+}
+
+// A start after a stop cut off that's killed itself (CAL-2980), at each change it makes in turn, as it puts
+// back what the journal has, or, with a chunk's own file that can't be written, what it had changed already.
+// The start after that one can't write that file either, and the last can. What the stop wrote stays each
+// time, and the rest is the journal's in the end. The mark is there for as long as a start may need it. What
+// the killed start wrote, or put back, is no save of the stop's.
+fn start_killed_too(dir: String) {
+    for failing in [false, true] {
+        let case = "{dir}/killed-{failing}"
+        let world = "{case}/world"
+        make_dir_all("{world}/players/data")!
+        write("{world}/level.dat", level(1))!
+        for id in [BOB, CAROL] { write("{world}/players/data/{id}.dat", gzipped(player_tag(id, 0)))! }
+        for x in [0i32, 1] {
+            save_chunk(world, REGION, x, some(chunk_tag(x, 0)))
+            save_chunk(world, ENTITIES, x, some(entities_tag(x, 0)))
+        }
+        var lines = List<Entry>()
+        // In two files (CAL-3004), the entities in the second.
+        var setup = setup_of(case)
+        setup.merge_from = 0
+        var j = Journal.open(setup, world.copy(), mut lines)
+        var entries = List<(String, u64, List<u8>)>()
+        entries.push((String("level.dat"), 1, level(1)))
+        for id in [BOB, CAROL] { entries.push(("players/data/{id}.dat", 1, gzipped(player_tag(id, 1)))) }
+        for x in [0i32, 1] { entries.push((chunk_of(x), 1, encode_tag(chunk_tag(x, 1), Compression.Deflate))) }
+        j.add(1, entries, mut lines)
+        j.base(mut lines, 1)
+        entries = []
+        for x in [0i32, 1] { entries.push((spatial_key(String(ENTITIES), ChunkPos { x: x, z: 0 }), 1, encode_tag(entities_tag(x, 1), Compression.Deflate))) }
+        entries.push((spatial_key(String(ENTITIES), ChunkPos { x: 32, z: 0 }), 1, encode_tag(large_entities(32), Compression.Stored)))
+        j.add(2, entries, mut lines)
+        check(numbers(case) == [1, 3], "the journal's in {numbers(case)}: {lines}")
+        let id = j.id()
+        j.close()
+        mark_past(world, id)!
+        write("{world}/level.dat", level(2))!
+        write("{world}/players/data/{BOB}.dat", gzipped(player_tag(BOB, 2)))!
+        save_chunk(world, REGION, 0, some(chunk_tag(0, 2)))
+        save_chunk(world, ENTITIES, 0, some(entities_tag(0, 2)))
+        if failing { make_dir_all("{world}/{ENTITIES}/c.32.0.mcc/in the way")! }
+        var stores = Cuts { case: case.copy() }
+        let first = recover_through("{case}/rescue", world, String("world"), String("world"), String("one"), none, Locale.En, mut stores, mut lines)
+        // One that fails leaves the journal for the next start (CAL-3141), which needs the mark too.
+        let waits = if let Recovery.Retry(_) = first { true } else { false }
+        check(waits == failing and part_of(world, failing, String("not killed")) == (if failing { 0 } else { 1 }) and marks(world).len() == (if failing { 1 } else { 0 }), "a start that isn't killed: {lines}")
+        var begun = 0
+        for n in 1..=stores.n {
+            let cut = "{case}-cut-{n}"
+            let how = "{if failing { "failing, " } else { "" }}killed at change {n}"
+            let there = "{cut}/world"
+            let way = "{there}/{ENTITIES}/c.32.0.mcc"
+            if in_rescue(cut, "recovering-") > 0 and part_of(there, failing, how) == -1 { begun += 1 }
+            check(marks(there).len() == 1, "{how}: the mark is gone before the start is done")
+            if not is_file(way.copy()) {
+                make_dir_all("{way}/in the way")!
+                var again = Cuts { case: cut.copy(), copies: false }
+                let Recovery.Retry(_) = recover_through("{cut}/rescue", there, String("world"), String("world"), String("two"), none, Locale.En, mut again, mut lines) else panic("cal_2891: {how}: the next start goes on, or set the journal aside: {lines}")
+                _ = part_of(there, true, how)
+                check(marks(there).len() == 1, "{how}: the next start failed, and left {marks(there)}")
+                remove_dir_all(way)!
+            }
+            let resumes = in_rescue(cut, "recovering-") > 0
+            let last = recover("{cut}/rescue", there, String("world"), String("three"), none, mut lines)
+            check(part_of(there, false, how) == 1, "{how}: the last start leaves the world at {part_of(there, false, how)}: {lines}")
+            check(marks(there).is_empty() and in_rescue(cut, "journal-") == 0 and in_rescue(cut, "recovering-") == 0, "{how}: the last start left {marks(there)}, or a journal")
+            if resumes {
+                let Recovery.Done(done) = last else panic("cal_2891: {how}: the start that goes on isn't done: {lines}")
+                check(done.levels == 0 and done.players == 1 and done.chunks == 1 and done.entities == 2, "{how}: the log counts {done.levels} levels, {done.players} players, {done.chunks} chunks and {done.entities} entity chunks")
+            }
+            remove_dir_all(cut)!
+        }
+        check(begun >= 3, "{failing}: only {begun} of {stores.n} starts were killed part way")
+        println("killed at {stores.n} changes, {begun} part way")
+    }
+}
+
+// An entity thread stops while neither the saver's journal nor its own log can be written, as on a full
+// disk: what it held is in the region files, and it says so.
+fn entities_stop_without_a_log(dir: String) {
+    let case = "{dir}/entities"
+    let folder = "{case}/world/{ENTITIES}"
+    make_dir_all(folder.copy())!
+    let net = Net.new()!
+    let store = RecordStore.anvil(StoreId.of_folder(folder.copy()), RecordKind.Entities, folder.copy(), false)
+    var (s, asks, to, done) = open_entity_io_state(store, Compression.Deflate, net.waker()!, true, false)
+    var setup = setup_of(case)
+    setup.prefix = String("entities-minecraft_overworld")
+    to.send(EntityAsk.Gate)
+    to.send(EntityAsk.Journal(setup, String(ENTITIES)))
+    while step_entity_io(mut s, mut asks, false) {}
+    s.fail_wal_syncs(ALL)
+    to.send(EntityAsk.Durable(1))
+    to.send(EntityAsk.WriteGated(ChunkPos { x: 0, z: 0 }, some(entities_tag(0, 1)), 1, 1))
+    to.send(EntityAsk.Failed(2))
+    to.send(EntityAsk.WriteGated(ChunkPos { x: 1, z: 0 }, some(entities_tag(1, 2)), 2, 2))
+    to.send(EntityAsk.Close)
+    while step_entity_io(mut s, mut asks, false) {}
+    var closed = List<bool>()
+    while let event = done.next() {
+        if let EntityDone.Closed(_, kept) = event { closed.push(kept) }
+    }
+    check(closed == [true], "the entity thread's close says {closed}")
+    for x in 0i32..2 { check(saved_chunk("{case}/world", ENTITIES, x) == some(entities_tag(x, x + 1)), "the entity chunk at {x} is lost at a stop") }
+}
+
+fn settled(rig: mut Rig) {
+    var waits = 0
+    while rig.server.saves_away() > 0 and waits < 4000 {
+        rig.wait_step()
+        waits += 1
+    }
+    check(rig.server.saves_away() == 0, "the saver didn't settle")
+}
+
+fn batches(rig: mut Rig, n: i32) {
+    for _ in 0..n {
+        rig.tick_n(5)
+        settled(mut rig)
+    }
+}
+
+fn on_disk(folder: String, x: i32, what: str) -> bool {
+    var store = RegionStorage.new(folder.copy(), false)
+    var lines = List<Entry>()
+    let found = store.read(ChunkPos { x: x, z: 0 }, mut lines)! else return false
+    store.close()!
+    return "{found}".contains(what)
+}
+
+// Whether the journal has the chunk at `x`.
+fn journaled_chunk(folder: String, x: i32) -> bool {
+    let key = spatial_key(String(REGION), ChunkPos { x: x, z: 0 })
+    for (_, file) in journal_files("{folder}/rescue", String("journal")) {
+        for b in read_journal(read(file)!).batches {
+            if b.records.any(|r| r.key == key) { return true }
+        }
+    }
+    return false
+}
+
+fn open_rig(v: Vanilla, folder: String) -> Rig {
+    if is_dir(folder.copy()) { remove_dir_all(folder.copy())! }
+    let net = Net.new()!
+    var server = open_server_on(v, Link.live(net), folder.copy(), true)
+    make_dir_all("{folder}/world/players/data")!
+    server.open_saving(PlayerFiles { folder: "{folder}/world/players/data" }, "{folder}/world")
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join(String("Alice"))
+    rig.console(String("forceload add 0 0 48 0"))
+    for _ in 0..400 {
+        rig.tick()
+        if rig.server.chunk_full_for_test(0, 0, 0) and rig.server.chunk_full_for_test(0, 3, 0) { break }
+    }
+    write("{folder}/world/level.dat", [1u8, 2u8, 3u8])!
+    rig.server.open_journal(JournalSetup { folder: "{folder}/rescue", level: String("world"), max_bytes: 1 << 30, id: String("2891"), started_ms: 1, prefix: String("journal") }, 5)
+    rig.console(String("setblock 0 -55 0 minecraft:gold_block"))
+    rig.console(String("setblock 48 -55 0 minecraft:gold_block"))
+    batches(mut rig, 4)
+    check(journaled_chunk(folder.copy(), 3), "the journal doesn't have a chunk that changed")
+    return rig
+}
+
+fn stop(rig: mut Rig) {
+    rig.server.halt()
+    var waits = 0
+    while (rig.server.saves_away() > 0 or rig.server.closing() > 0) and waits < 6000 {
+        rig.server.settle_journal()
+        rig.wait_step()
+        waits += 1
+    }
+    check(rig.server.saves_away() == 0 and rig.server.closing() == 0, "the server didn't stop")
+    rig.settle()
+}
+
+// The world's region files as they are in `folder`, with what the next start's recovery does to them.
+fn next_start(folder: String) -> String {
+    let region = "{folder}/world/{REGION}"
+    make_dir_all("{folder}/world/dimensions/minecraft/overworld")!
+    copy_dir_all("{folder}/dim0/region", region.copy())!
+    var lines = List<Entry>()
+    _ = recover("{folder}/rescue", "{folder}/world", String("world"), String("next"), none, mut lines)
+    return region
+}
+
+// Whether the chunk at x = 3 still has its diamond after the next start.
+fn next_start_keeps(folder: String) -> bool {
+    check(on_disk("{folder}/dim0/region", 3, "diamond_block"), "the stop didn't write a chunk")
+    return on_disk(next_start(folder), 3, "diamond_block")
+}
+
+// A block placed in the one batch that fails, in a chunk nothing changes after: the chunks are
+// written, that one too, a flush is done, and a stop leaves nothing behind.
+fn world_goes_on(v: Vanilla) {
+    let folder = "{WORLDS}/cal2891-goes-on"
+    var rig = open_rig(v, folder.copy())
+    rig.server.fail_journal_syncs_for_test(1)
+    rig.console(String("setblock 49 -55 0 minecraft:diamond_block"))
+    batches(mut rig, 1)
+    let began = unsafe { Instant.now() }
+    check(not rig.server.take_told_busy(), "a batch that failed is a wait for the disk")
+    let saved = answer(mut rig, String("save-all"))
+    check(saved.contains("Saved the game"), "a save the journal can take again says {saved}")
+    check(rig.server.take_told_busy(), "a save that waits for what the disk refused doesn't tell the supervisor so")
+    while not on_disk("{folder}/dim0/region", 3, "diamond_block") {
+        waited(began, "a full save after a failed batch writes no chunk")
+        batches(mut rig, 1)
+    }
+    rig.console(String("setblock 1 -55 0 minecraft:iron_block"))
+    let said = answer(mut rig, String("save-all flush"))
+    check(said.contains("Saved the game"), "a flush after a failed batch says {said}")
+    check(on_disk("{folder}/dim0/region", 0, "iron_block"), "a flush after a failed batch didn't write a chunk")
+    let io = rig.server.chunk_io_for_test(0)!
+    check(io.writes == 0, "{io.writes} chunk writes are held after a flush")
+    stop(mut rig)
+    check(journal_files("{folder}/rescue", String("journal")).is_empty(), "a clean stop left its journal")
+    check(next_start_keeps(folder.copy()), "the next start put a chunk back")
+    remove_dir_all(folder)!
+}
+
+// A chunk there was no room to keep while the journal couldn't be written, whose record from before is
+// still in it: once the chunk is saved, a crash doesn't put it back to that.
+fn world_without_room(v: Vanilla) {
+    let folder = "{WORLDS}/cal2891-no-room"
+    var rig = open_rig(v, folder.copy())
+    _ = rig.server.take_logs()
+    rig.server.fail_journal_syncs_for_test(1, some(0u64))
+    rig.console(String("setblock 49 -55 0 minecraft:diamond_block"))
+    batches(mut rig, 1)
+    check(rig.server.take_logs().count(|e| e.message == log_rescue_no_room(Locale.En)) == 1, "the log doesn't say once that a chunk is left out")
+    let began = unsafe { Instant.now() }
+    _ = answer(mut rig, String("save-all"))
+    while not on_disk("{folder}/dim0/region", 3, "diamond_block") {
+        waited(began, "a chunk left out of the journal is never saved")
+        batches(mut rig, 1)
+    }
+    check(journaled_chunk(folder.copy(), 3), "the journal has no older record of the chunk")
+    let killed = "{folder}-killed"
+    if is_dir(killed.copy()) { remove_dir_all(killed.copy())! }
+    copy_dir_all(folder.copy(), killed.copy())!
+    check(next_start_keeps(killed.copy()), "an older record won over a chunk there was no room to keep")
+    stop(mut rig)
+    remove_dir_all(killed)!
+    remove_dir_all(folder)!
+}
+
+// The same chunk and the same player saved again and again while the journal can't be written: only the
+// newest of each waits, in the saver and in the chunk thread.
+fn world_keeps_one_of_each(v: Vanilla) {
+    let folder = "{WORLDS}/cal2891-one-of-each"
+    var rig = open_rig(v, folder.copy())
+    // An animal that spawns saves one more chunk.
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.server.fail_journal_syncs_for_test(ALL)
+    var first = (0usize, 0usize, 0usize)
+    for n in 0i32..12 {
+        rig.console("setblock 49 {-50 + n % 2} 0 minecraft:{if n % 2 == 0 { "diamond_block" } else { "gold_block" }}")
+        rig.console("experience set Alice {n} levels")
+        _ = answer(mut rig, String("save-all"))
+        batches(mut rig, 1)
+        let kept = rig.server.saver_kept_for_test()!
+        // The chunk thread says at once what it has, also of a save that's still to be encoded.
+        let began = unsafe { Instant.now() }
+        var io = rig.server.chunk_io_for_test(0)!
+        while io.writes == 0 or io.queued > 0 or io.encoding > 0 {
+            waited(began, "no chunk waits while the journal can't be written: {io.writes} do, with {io.queued} queued and {io.encoding} to encode")
+            io = rig.server.chunk_io_for_test(0)!
+        }
+        let now = (kept.records, kept.files, io.writes)
+        check(kept.records > 0 and kept.files > 0 and now.2 > 0, "nothing waits while the journal can't be written: {now}")
+        // The first rounds save what else the world has.
+        if n == 3 { first = now }
+        check(n <= 3 or (now.0 < first.0 + 4 and now.1 < first.1 + 4 and now.2 < first.2 + 4), "what waits grows with each save of the same: {first}, then {now}")
+        check(kept.bytes < 4194304, "{kept.bytes} bytes wait for a few chunks and one player")
+    }
+    rig.server.fail_journal_syncs_for_test(0)
+    check(answer(mut rig, String("save-all flush")).contains("Saved the game"), "a flush says no once the journal can be written")
+    let kept = rig.server.saver_kept_for_test()!
+    check(kept.records == 0 and kept.files == 0 and kept.bytes == 0, "the saver still keeps {kept.records} records and {kept.files} files once all is written")
+    stop(mut rig)
+    remove_dir_all(folder)!
+}
+
+fn leave(rig: mut Rig, client: usize) {
+    let conn = rig.clients[client].conn
+    rig.net.close(conn)
+    rig.clients[client].closed = true
+    rig.settle()
+    batches(mut rig, 1)
+}
+
+// A player who leaves while the journal can't be written, and comes back before it can: they have what
+// they left with, not what their files still have, and so do the files at last.
+fn world_player_comes_back(v: Vanilla) {
+    let folder = "{WORLDS}/cal2891-comes-back"
+    var rig = open_rig(v, folder.copy())
+    let files = PlayerFiles { folder: "{folder}/world/players/data" }
+    let stats = ProgressFiles { kind: Kind.Stats, folder: "{folder}/world/players/stats" }
+    rig.server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(files.copy()))
+    rig.server.set_stats(some(stats.copy()))
+    let bea = Uuid.name_based("OfflinePlayer:Bea".to_bytes()).to_string()
+    let first = rig.join(String("Bea"))
+    rig.console(String("experience set Bea 3 levels"))
+    leave(mut rig, first)
+    check(levels(files.folder, bea) == 3 and times_left(stats, bea) == 1, "a player who left isn't saved")
+    let second = rig.join(String("Bea"))
+    rig.server.fail_journal_syncs_for_test(ALL)
+    rig.console(String("experience set Bea 7 levels"))
+    leave(mut rig, second)
+    check(levels(files.folder, bea) == 3 and times_left(stats, bea) == 1, "a player's files are ahead of the journal")
+    let third = rig.join(String("Bea"))
+    let said = answer(mut rig, String("experience query Bea levels"))
+    check(said.contains("7"), "a player who comes back while the journal can't be written has lost what they did: {said}")
+    leave(mut rig, third)
+    rig.server.fail_journal_syncs_for_test(0)
+    let began = unsafe { Instant.now() }
+    while levels(files.folder, bea) != 7 or times_left(stats, bea) != 3 {
+        waited(began, "a player's files are never written: {levels(files.folder, bea)} levels, left {times_left(stats, bea)} times")
+        batches(mut rig, 1)
+    }
+    stop(mut rig)
+    remove_dir_all(folder)!
+}
+
+// The experience levels in the player's data file.
+fn levels(folder: String, id: String) -> i32 {
+    var accounter = Accounter.unlimited()
+    let data = read_compressed("{folder}/{id}.dat", mut accounter)!
+    return data["XpLevel"].number_int() ?? -1
+}
+
+// How often the player's statistics have them leaving.
+fn times_left(stats: ProgressFiles, id: String) -> i32 {
+    let text = read_text(stats.file(id))! ?? String()
+    for n in 1i32..10 {
+        if text.contains("\"minecraft:leave_game\": {n}") { return n }
+    }
+    return 0
+}
+
+// A stop while the journal can't be written: the chunks and the player are, and the next start keeps
+// them, also where the server is killed before the files are written and the journal goes.
+fn world_stops_without_the_journal(v: Vanilla) {
+    let folder = "{WORLDS}/cal2891-stops"
+    var rig = open_rig(v, folder.copy())
+    rig.server.fail_journal_syncs_for_test(ALL)
+    rig.console(String("setblock 49 -55 0 minecraft:diamond_block"))
+    batches(mut rig, 3)
+    for command in ["save-all", "save-all flush"] {
+        let said = answer(mut rig, String(command))
+        check(said.contains("Unable to save the game (is there enough disk space?)"), "{command} while the journal can't be written says {said}")
+    }
+    check(not on_disk("{folder}/dim0/region", 3, "diamond_block"), "a chunk is ahead of the journal")
+    let alice = "players/data/{Uuid.name_based("OfflinePlayer:Alice".to_bytes()).to_string()}.dat"
+    let killed = "{folder}-killed"
+    if is_dir(killed.copy()) { remove_dir_all(killed.copy())! }
+    rig.server.halt()
+    let began = unsafe { Instant.now() }
+    // All that's left then is the journal's end, which the loop asks for.
+    while rig.server.saves_away() > 1 or rig.server.closing() > 0 {
+        waited(began, "the levels didn't close")
+        rig.wait_step()
+    }
+    copy_dir_all(folder.copy(), killed.copy())!
+    check(not is_file("{killed}/world/{alice}") and marks("{killed}/world").len() == 1, "the stop is past where it was to be cut off")
+    check(next_start_keeps(killed.copy()), "a stop cut off had a chunk put back to a journal that couldn't be written")
+    check(is_file("{killed}/world/{alice}"), "a stop cut off lost a player the journal has")
+    stop(mut rig)
+    check(is_file("{folder}/world/{alice}"), "the stop didn't write the player")
+    check(journal_files("{folder}/rescue", String("journal")).is_empty(), "the stop kept a journal older than the world")
+    check(next_start_keeps(folder.copy()), "the next start put a chunk back to a journal that couldn't be written")
+    remove_dir_all(killed)!
+    remove_dir_all(folder)!
+}
+
+// A hot restart that fails once this process has let go of its world, past a journal that couldn't be
+// written: what the server journals as it runs on isn't taken for that journal's.
+fn world_runs_on(v: Vanilla) {
+    let folder = "{WORLDS}/cal2891-runs-on"
+    var rig = open_rig(v, folder.copy())
+    rig.server.fail_journal_syncs_for_test(ALL)
+    rig.console(String("setblock 49 -55 0 minecraft:diamond_block"))
+    batches(mut rig, 3)
+    let held_on = rig.server.seal_world()
+    check(held_on.is_empty(), "the stores aren't let go of: {held_on}")
+    let left = marks("{folder}/world")
+    check(left == [String("rescue-past-2891-all")], "the world let go of has the marks {left}")
+    rig.server.unseal_world()
+    rig.console(String("setblock 1 -55 0 minecraft:iron_block"))
+    batches(mut rig, 3)
+    check(not on_disk("{folder}/dim0/region", 0, "iron_block"), "the chunk was saved before the crash")
+    let killed = "{folder}-killed"
+    if is_dir(killed.copy()) { remove_dir_all(killed.copy())! }
+    copy_dir_all(folder.copy(), killed.copy())!
+    check(on_disk(next_start(killed.copy()), 0, "iron_block"), "a crash after a restart that failed lost what the journal has")
+    stop(mut rig)
+    remove_dir_all(killed)!
+    remove_dir_all(folder)!
+}
+
+// `save-all` while the journal can't be written, and once it can, has the same answers in a replay,
+// which has no journal and writes nothing.
+fn world_replays(v: Vanilla) {
+    let folder = "{WORLDS}/cal2891-replays"
+    if is_dir(folder.copy()) { remove_dir_all(folder.copy())! }
+    let net = Net.new()!
+    var server = open_server_on(v, Link.record(net), folder.copy(), true)
+    make_dir_all("{folder}/world/players/data")!
+    server.open_saving(PlayerFiles { folder: "{folder}/world/players/data" }, "{folder}/world")
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    write("{folder}/world/level.dat", [1u8, 2u8, 3u8])!
+    rig.server.open_journal(JournalSetup { folder: "{folder}/rescue", level: String("world"), max_bytes: 1 << 30, id: String("2891"), started_ms: 1, prefix: String("journal") }, 5)
+    batches(mut rig, 2)
+    rig.server.fail_journal_syncs_for_test(ALL)
+    batches(mut rig, 2)
+    let refused = answer(mut rig, String("save-all"))
+    check(refused.contains("Unable to save the game"), "a save the journal can't take says {refused}")
+    rig.server.fail_journal_syncs_for_test(0)
+    let taken = answer(mut rig, String("save-all"))
+    check(taken.contains("Saved the game"), "a save the journal can take again says {taken}")
+    batches(mut rig, 1)
+    _ = rig.server.take_logs()
+    let log = rig.server.take_log()
+    stop(mut rig)
+    var again = open_server_on(v, Link.replay(log)!, "{folder}/again", true, false)
+    let report = again.replay_all()
+    check(report.same() and report.compared > 0, "the replay: {report.to_string()}")
+    remove_dir_all(folder)!
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    goes_on_by_itself(dir)
+    println("ok goes_on_by_itself")
+    keeps_the_newest(dir)
+    println("ok keeps_the_newest")
+    frozen_time(dir)
+    println("ok frozen_time")
+    a_file_waits(dir)
+    println("ok a_file_waits")
+    a_file_waits_without_a_journal(dir)
+    println("ok a_file_waits_without_a_journal")
+    properties_hold_nothing_back(dir)
+    println("ok properties_hold_nothing_back")
+    starts_late(dir)
+    println("ok starts_late")
+    starts_over(dir)
+    println("ok starts_over")
+    written_over(dir)
+    println("ok written_over")
+    stays_as_large(dir)
+    println("ok stays_as_large")
+    reads_as_written(dir)
+    println("ok reads_as_written")
+    never_behind(dir)
+    println("ok never_behind")
+    several_files_go_on(dir)
+    println("ok several_files_go_on")
+    one_file_gone(dir)
+    println("ok one_file_gone")
+    several_files_passed(dir)
+    println("ok several_files_passed")
+    level_after_the_journal_failed(dir)
+    println("ok level_after_the_journal_failed")
+    level_after_a_new_file(dir, "level-beside", 0)
+    level_after_a_new_file(dir, "level-again", 1 << 30)
+    println("ok level_after_a_new_file")
+    level_after_a_merge(dir, "level-merged", true)
+    println("ok level_after_a_merge, full before")
+    level_after_a_merge(dir, "level-merged-later", false)
+    println("ok level_after_a_merge")
+    stops_without_the_journal(dir)
+    println("ok stops_without_the_journal")
+    no_older_record_wins(dir)
+    println("ok no_older_record_wins")
+    a_crash_after_a_prune(dir)
+    println("ok a_crash_after_a_prune")
+    journaled_after_the_mark(dir)
+    println("ok journaled_after_the_mark")
+    put_back_is_no_save(dir)
+    println("ok put_back_is_no_save")
+    start_killed_too(dir)
+    println("ok start_killed_too")
+    entities_stop_without_a_log(dir)
+    println("ok entities_stop_without_a_log")
+    remove_dir_all(dir)!
+    let v = load_vanilla_data()
+    world_goes_on(v)
+    println("ok world_goes_on")
+    world_without_room(v)
+    println("ok world_without_room")
+    world_keeps_one_of_each(v)
+    println("ok world_keeps_one_of_each")
+    world_player_comes_back(v)
+    println("ok world_player_comes_back")
+    world_stops_without_the_journal(v)
+    println("ok world_stops_without_the_journal")
+    world_runs_on(v)
+    println("ok world_runs_on")
+    world_replays(v)
+    println("ok")
+}

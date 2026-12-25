@@ -1,0 +1,623 @@
+/// The bit a chunk that ticks has for each block that may tick at random (CAL-3062).
+///
+/// A chunk's are set and cleared as its blocks are, and stay what its palette and the blocks' flags
+/// say: after random writes, after a box is filled, after a section is emptied and filled again, and
+/// where a section gets its first block that ticks. A copy to read has none. Random ticks hit the same
+/// blocks in the same order with them and without, and where only some of the sections have theirs.
+///
+/// The same garden is then run on two servers, one with the bits and one without, at a high
+/// `random_tick_speed`, with fills, a player who goes far off and comes back, and a hot restart. Each
+/// client packet but keep-alives, the blocks and the saved world are the same to the byte. On the way,
+/// every bit held is checked against the block it stands for: each chunk that ticks gets its bits
+/// within a few ticks, and lets go of them once it stops.
+///
+/// Both are done again with `parallel-regions` on and a second player far off, so workers tick the
+/// chunks, on copies that have bits of their own. A chunk lent again keeps those of the sections it
+/// still shares with the copy before, and has the others worked out once they've been left alone for a
+/// while, or at once, so the garden's chunks have theirs as they change (CAL-3197).
+module test.cal_3062
+
+import nbt.tag.{Accounter, read_unnamed}
+import protocol.codec.{Codec}
+import protocol.ids.{packet_names}
+import protocol.state.{Bound, State}
+import random.legacy.{LegacyRandom}
+import resources.identifier.{Identifier}
+import server.link.{Link}
+import server.log.{Entry}
+import server.play.{block_states}
+import std.env.{os}
+import std.fs.{Kind, make_dir_all, walk}
+import std.hash.{sha256}
+import std.net.{Net}
+import std.path.{file_name, parent_dir}
+import std.time.{Instant, Timestamp}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import storage.region.{RegionFile}
+import test.support.hostile.{Client, Rig, Vanilla, WORLDS, answer, hex, load_vanilla_data, open_server_with, stopped}
+import world.block_flags.{FLUID_RANDOMLY_TICKING, RANDOMLY_TICKING}
+import world.chunk.{AIR_STATE, BlockStates, Chunk, TickBits}
+import world.pos.{BlockPos, ChunkPos}
+
+fn check(good: bool, what: String) {
+    if not good { panic("cal_3062: {what}") }
+}
+
+fn ticks_at_random(table: BlockStates, state: u32) -> bool {
+    return state != AIR_STATE and table.flags(state) & (RANDOMLY_TICKING | FLUID_RANDOMLY_TICKING) != 0u32
+}
+
+// Each bit the chunk holds against the block it's for, and that no section without its bits has a
+// block that ticks. How many are set.
+fn bits_right(chunk: Chunk, table: BlockStates, when: String) -> i32 {
+    let bits = chunk.tick_bits_held() else panic("cal_3062: {when}: it has no bits")
+    var set = 0
+    for i in 0..chunk.section_count() {
+        for y in 0..16 {
+            for z in 0..16 {
+                for x in 0..16 {
+                    let state = chunk.section_block(i, x, y, z)
+                    let ticks = ticks_at_random(table, state)
+                    let bit = bits.bit(i, x, y, z)
+                    check((bit ?? false) == ticks, "{when}: section {i} at {x}, {y}, {z}: {bit}, but state {state} ticks: {ticks}")
+                    if ticks { set += 1 }
+                }
+            }
+        }
+    }
+    return set
+}
+
+// That the chunk's bits, as far as it has them, are what its blocks say in its lowest 48 rows, which
+// have the garden.
+fn garden_bits_right(chunk: Chunk, table: BlockStates, when: String) {
+    let bits = chunk.tick_bits_held() else return
+    for i in 0usize..3 {
+        for y in 0..16 {
+            for z in 0..16 {
+                for x in 0..16 {
+                    let bit = bits.bit(i, x, y, z) else continue
+                    let state = chunk.section_block(i, x, y, z)
+                    check(bit == ticks_at_random(table, state), "{when}: section {i} at {x}, {y}, {z}: {bit}, but it's state {state}")
+                }
+            }
+        }
+    }
+}
+
+// The big-endian `i32` at `at` in `bytes`.
+fn be_i32(bytes: List<u8>, at: usize) -> i32 {
+    var n = 0u32
+    for i in at..at + 4 { n = n << 8 | u32(bytes[i]) }
+    return i32.wrap(n)
+}
+
+// What random ticks from `seed` hit in the chunk, by the bits it holds or by `bits`, going on after each
+// hit as a level does, then the generator's value.
+fn hits(chunk: Chunk, bits: TickBits?, table: BlockStates, speed: i32, seed: i32) -> String {
+    var out = String()
+    var value = seed
+    var section: usize = 0
+    var roll = 0
+    while section < chunk.section_count() {
+        let got = if let given = bits { chunk.scan_random_ticks_by(given, table, section, roll, speed, value) } else { chunk.scan_random_ticks(table, section, roll, speed, value) }
+        value = got.0
+        if got.2 < 0 { break }
+        out.push_str("{got.1}:{got.2} {got.3},{got.4},{got.5}={got.6} ")
+        roll = if got.2 + 1 < speed { got.2 + 1 } else { 0 }
+        section = if roll > 0 { got.1 } else { got.1 + 1 }
+    }
+    return "{out}then {value}"
+}
+
+// That `chunk` is hit the same by its bits, or by `bits`, as by its blocks.
+fn hit_the_same(chunk: mut Chunk, bits: TickBits?, table: BlockStates, when: String) {
+    let plain = chunk.copy_to_read()
+    for speed in [1, 3, 50] {
+        for seed in 0..20 {
+            let want = hits(plain, none, table, speed, seed * 104729 - 1000000)
+            let got = hits(chunk, bits, table, speed, seed * 104729 - 1000000)
+            check(got == want, "{when}, at speed {speed} from {seed}: {got}, not {want}")
+        }
+    }
+}
+
+fn chunk_keeps_its_bits(table: BlockStates) {
+    // Every state that ticks, and as many that don't.
+    var ticking = List<u32>()
+    var still = List<u32>()
+    for state in 1u32..table.len() {
+        if ticks_at_random(table, state) { ticking.push(state) } else { still.push(state) }
+    }
+    check(ticking.len() > 500 and still.len() > 5000, "{ticking.len()} states tick and {still.len()} don't")
+    var random = LegacyRandom.new(3062)
+    var chunk = Chunk.new(table, -64, 24, 0)
+    check(not chunk.wants_tick_bits() and chunk.tick_bits_now(table) == none, String("a chunk of air has bits"))
+    for x in 0..16 {
+        for z in 0..16 {
+            for y in -64..-40 { _ = chunk.set_block(table, x, y, z, still[usize.wrap(random.next_int_below(8))]) }
+            _ = chunk.set_block(table, x, -40, z, ticking[usize.wrap(random.next_int_below(i32.wrap(ticking.len())))])
+        }
+    }
+    // Shared and copied on, as a chunk that's been sent is, so its sections aren't its own.
+    chunk.share()
+    check(chunk.wants_tick_bits(), String("a chunk with blocks that tick doesn't want its bits"))
+    let worked_out = chunk.tick_bits_now(table)
+    chunk.hold_tick_bits(worked_out)
+    check(bits_right(chunk, table, String("as they're worked out")) == 256, String("not a layer of blocks that tick"))
+    check(chunk.copy_to_read().tick_bits_held() == none and chunk.tick_bits_held() != none, String("a copy to read has bits"))
+    hit_the_same(mut chunk, none, table, String("as they're worked out"))
+    // Two more sections with blocks that tick, which those bits don't have.
+    var more = chunk.copy_to_read()
+    for i in 0..600 {
+        let at = random.next_int_below(4096)
+        _ = more.set_block(table, at & 15, (if i % 2 == 0 { 16 } else { 80 }) + (at >> 8), at >> 4 & 15, ticking[usize.wrap(i)])
+    }
+    hit_the_same(mut more, chunk.tick_bits_held(), table, String("with sections that have no bits"))
+
+    // Anywhere in the chunk, so sections get their first block that ticks and lose their last.
+    var most = 0
+    for round in 0..12 {
+        for _ in 0..3000 {
+            let state = match random.next_int_below(4) {
+                0 => AIR_STATE,
+                1 => still[usize.wrap(random.next_int_below(i32.wrap(still.len())))],
+                _ => ticking[usize.wrap(random.next_int_below(i32.wrap(ticking.len())))],
+            }
+            let top = if round < 6 { 64 } else { 384 }
+            _ = chunk.set_block(table, random.next_int_below(16), random.next_int_below(top) - 64, random.next_int_below(16), state)
+        }
+        most = most.max(bits_right(chunk, table, "after {round + 1} rounds of writes"))
+        hit_the_same(mut chunk, none, table, "after {round + 1} rounds of writes")
+    }
+    check(most > 5000, "at most {most} blocks ticked")
+
+    // A box filled over three sections, one of which it covers, with what doesn't tick, with air, and
+    // with what does.
+    for (name, state) in [("stone", still[0]), ("air", AIR_STATE), ("a block that ticks", ticking[0]), ("air again", AIR_STATE), ("another that ticks", ticking[ticking.len() - 1])] {
+        for y in -56..-24 {
+            for z in 0..16 {
+                for x in 0..16 { _ = chunk.set_block(table, x, y, z, state) }
+            }
+        }
+        _ = bits_right(chunk, table, "filled with {name}")
+    }
+    // Then all of it, a section at a time.
+    for y in -64..320 {
+        for z in 0..16 {
+            for x in 0..16 { _ = chunk.set_block(table, x, y, z, AIR_STATE) }
+        }
+    }
+    check(bits_right(chunk, table, String("emptied")) == 0, String("air ticks"))
+    // By those bits nothing ticks, whatever the blocks are, so it's the bits a roll is ruled out by.
+    check(not hits(more, chunk.tick_bits_held(), table, 50, 7).contains("=") and hits(more, none, table, 50, 7).contains("="), String("the bits aren't what rules a roll out"))
+    _ = chunk.set_block(table, 15, 319, 15, ticking[1])
+    _ = chunk.set_block(table, 0, -64, 0, ticking[2])
+    check(bits_right(chunk, table, String("with a block at either end")) == 2, String("not two blocks tick"))
+    check(chunk.tick_bits_bytes() == 24 * 512, "{chunk.tick_bits_bytes()} bytes for the bits of 24 sections")
+    chunk.hold_tick_bits(none)
+    check(chunk.wants_tick_bits() and chunk.tick_bits_bytes() == 0, String("it holds bits it let go of"))
+}
+
+// `chunk` as a level lends it to a worker that `had` it before, where its sections that tick are the
+// `same` as then or not.
+fn lent(chunk: mut Chunk, had: mut Chunk, same: bool) -> Chunk {
+    chunk.share_own()
+    var out = chunk.copy_to_read()
+    check(out.take_tick_bits(mut had) == same, "its sections that tick are the same: {not same}")
+    return out
+}
+
+// As a level does in the chunk's tick.
+fn work_out(chunk: mut Chunk, table: BlockStates) {
+    let bits = chunk.tick_bits_now(table)
+    chunk.hold_tick_bits(bits)
+}
+
+// A chunk that's lent to a worker again takes over the bits of each section that's still the one the
+// worker had, and only those (CAL-3197).
+fn copies_keep_their_bits(table: BlockStates) {
+    var grass = 1u32
+    while not ticks_at_random(table, grass) { grass += 1 }
+    var chunk = Chunk.new(table, -64, 24, 0)
+    for i in 0..6 { _ = chunk.set_block(table, i, i * 16 - 64, 3, grass) }
+    var none_had = chunk.copy_to_read()
+    var first = lent(mut chunk, mut none_had, false)
+    check(first.tick_bits_held() == none and first.wants_tick_bits(), String("it took bits from a copy without any"))
+    work_out(mut first, table)
+    check(bits_right(first, table, String("lent")) == 6 and first.tick_bits_bytes() == 6 * 512, String("not six sections have bits"))
+
+    // Nothing changed, as where only its light did.
+    var second = lent(mut chunk, mut first, true)
+    check(not second.wants_tick_bits() and second.tick_bits_bytes() == 6 * 512, String("it didn't keep every section's bits"))
+    check(first.tick_bits_held() == none, String("the copy before kept its bits too"))
+    check(bits_right(second, table, String("lent again")) == 6, String("other blocks tick"))
+
+    // The level changed two sections that had blocks that tick, and gave a third its first.
+    _ = chunk.set_block(table, 1, -48, 3, AIR_STATE)
+    _ = chunk.set_block(table, 9, -31, 9, grass)
+    _ = chunk.set_block(table, 5, 200, 5, grass)
+    var third = lent(mut chunk, mut second, false)
+    check(third.wants_tick_bits() and third.tick_bits_bytes() == 4 * 512, "{third.tick_bits_bytes()} bytes of bits taken over")
+    let part = third.tick_bits_held()!
+    for i in 0usize..24 {
+        check((part.bit(i, 0, 0, 0) != none) == [0usize, 3, 4, 5].contains(i), "section {i}: {part.bit(i, 0, 0, 0)}")
+    }
+    hit_the_same(mut third, none, table, String("with the bits it took over"))
+    work_out(mut third, table)
+    check(bits_right(third, table, String("changed and lent again")) == 7 and not third.wants_tick_bits(), String("not seven blocks tick"))
+
+    // The worker changed one, undid it, and changed another that the level then changed too.
+    _ = third.set_block(table, 3, -16, 3, AIR_STATE)
+    _ = third.set_block(table, 3, -16, 3, grass)
+    _ = third.set_block(table, 4, 1, 4, grass)
+    _ = chunk.set_block(table, 4, 1, 4, grass)
+    check(bits_right(third, table, String("changed by the worker")) == 8, String("not eight blocks tick"))
+    var fourth = lent(mut chunk, mut third, false)
+    let after = fourth.tick_bits_held()!
+    for i in 0usize..24 {
+        check((after.bit(i, 0, 0, 0) != none) == [0usize, 2, 5, 16].contains(i), "section {i} after the worker's changes: {after.bit(i, 0, 0, 0)}")
+    }
+    work_out(mut fourth, table)
+    check(bits_right(fourth, table, String("lent after the worker's changes")) == 8, String("not eight blocks tick by the end"))
+
+    // Another chunk altogether, whose sections are none of its.
+    var other = Chunk.new(table, -64, 24, 0)
+    _ = other.set_block(table, 7, 7, 7, grass)
+    let moved = lent(mut other, mut fourth, false)
+    check(moved.tick_bits_held() == none and moved.wants_tick_bits(), String("it took another chunk's bits"))
+}
+
+// What a run gave: each packet a client was sent in each tick, by its name, size and hash, then the
+// blocks and the saved world.
+struct Run {
+    ticks: List<List<String>>
+    blocks: List<String>
+    saves: List<(String, String)>
+}
+
+struct Way {
+    by_bits: bool
+    // Whether a second player is far off and each region's chunks tick on a worker.
+    apart: bool = false
+    // Whether a worker works out the bits of a section that changed at once.
+    at_once: bool = true
+}
+
+struct Garden {
+    rig: Rig
+    table: BlockStates
+    way: Way
+    names: List<String>
+    ticks: List<List<String>>
+}
+
+impl Garden {
+    fn told(mut self, command: String, want: str) {
+        let said = answer(mut self.rig, command.copy())
+        check(said.contains(want), "{command}: {said}")
+    }
+
+    fn tick(mut self, n: i32) {
+        for _ in 0..n {
+            self.rig.tick()
+            for c in 0..self.rig.clients.len() {
+                if self.rig.clients[c].pending { self.rig.accept_pending(c) }
+                var sent = List<String>()
+                for (id, body) in self.rig.clients[c].play_bytes.replace(List<(i32, List<u8>)>()) ?? List<(i32, List<u8>)>() {
+                    // Its value is the wall clock's.
+                    let name = self.names[usize.wrap(id)].copy()
+                    if name == "keep_alive" { continue }
+                    let place = if name == "level_chunk_with_light" { " {be_i32(body, 0)}, {be_i32(body, 4)}" } else { "" }
+                    sent.push("{name}{place} ({body.len()} bytes, {hex(sha256(body))})")
+                }
+                self.ticks.push(sent)
+            }
+        }
+    }
+
+    // Stops random ticks and clears the drops, for the garden to be read again. Chunks come back in no
+    // set order, and each drop would have the next entity ID as its chunk does.
+    fn clear(mut self) {
+        self.rig.console("gamerule random_tick_speed 0")
+        self.rig.console("kill @e[type=!player]")
+        self.tick(1)
+    }
+
+    fn nothing_read(mut self) {
+        self.told(String("execute if entity @e[type=!player]"), "Test failed")
+    }
+
+    // How many chunks have their bits, on the level and on the workers, and the bytes they take.
+    fn held(self) -> (usize, usize) {
+        let (chunks, bytes) = self.rig.server.tick_bits_held_for_test(0)
+        let (_, more, taken) = self.rig.server.worker_tick_bits_for_test(0, 0, 0)
+        return (chunks + more, bytes + taken)
+    }
+
+    // Checks each bit of the chunks in and around the garden against its block, and that each of them
+    // that ticks and has a block that ticks at random has its bits. How many have theirs.
+    fn check_bits(self, when: str) -> usize {
+        var held: usize = 0
+        for cx in -4..4 {
+            for cz in -4..4 {
+                var wants = false
+                let (full, ticks, _) = self.rig.server.chunk_load_parts(0, cx, cz)
+                let bits = self.rig.server.tick_bits_for_test(0, cx, cz)
+                check(bits == none or (full and ticks and self.way.by_bits), "{when}: chunk {cx}, {cz} has bits, and is full: {full}, ticks: {ticks}")
+                // As a worker has it, its blocks are those the last tick started with, and what it changed.
+                var on_worker = false
+                for chunk in self.rig.server.worker_tick_bits_for_test(0, cx, cz).0 {
+                    if chunk.tick_bits_held() == none { continue }
+                    check(self.way.by_bits and self.way.apart, "{when}: a worker has bits for chunk {cx}, {cz}")
+                    garden_bits_right(chunk, self.table, "{when}: chunk {cx}, {cz} on a worker")
+                    on_worker = true
+                }
+                if bits != none or on_worker { held += 1 }
+                if not full or not ticks { continue }
+                for y in -64..-16 {
+                    for z in 0..16 {
+                        for x in 0..16 {
+                            let state = self.rig.server.block_state_for_test(0, cx * 16 + x, y, cz * 16 + z)
+                            let ticking = ticks_at_random(self.table, state)
+                            wants = wants or ticking
+                            if let b = bits {
+                                let bit = b.bit(usize.wrap((y + 64) >> 4), x, y & 15, z)
+                                check((bit ?? false) == ticking, "{when}: {cx * 16 + x}, {y}, {cz * 16 + z}: {bit}, but state {state} ticks: {ticking}")
+                            }
+                        }
+                    }
+                }
+                check(bits != none or on_worker or not wants or not self.way.by_bits or not self.way.at_once, "{when}: chunk {cx}, {cz} ticks without its bits")
+            }
+        }
+        return held
+    }
+
+    fn blocks(self) -> String {
+        return self.rig.server.block_box_snapshot(0, -48, -64, -48, 47, -40, 47).0
+    }
+}
+
+fn server_of(v: Vanilla, folder: String, way: Way, now: u64, wipe: bool) -> Rig {
+    let net = Net.new()!
+    var server = open_server_with(v, Link.live(net), folder.copy(), wipe, true, none, deterministic_saves: true)
+    server.use_tick_bits_for_test(way.by_bits, way.at_once)
+    if way.apart { check(server.use_parallel_regions(true), String("regions aren't on")) }
+    server.set_clock(Timestamp { unix_ms: 1700000000000 })
+    server.seed_entities(3062)
+    // Only for this test, which compares two servers to the byte, and not how a server runs. Chunks as
+    // near a player as each other go in an order that depends on when each came to be ready, which the
+    // threads that make and read them decide. While it's traced, a server sends them by place (CAL-3254).
+    server.start_live_rig_trace()
+    let players = "{folder}/players/data"
+    make_dir_all(players)!
+    server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(PlayerFiles { folder: players.copy() }))
+    server.open_saving(PlayerFiles { folder: players }, folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: now, loud: false }
+    rig.console("gamerule spawn_mobs false")
+    return rig
+}
+
+// The garden's player joins, and with `apart` another a long way off.
+fn join_all(rig: mut Rig, apart: bool) {
+    let c = rig.join(String("Gardener"), some(100))
+    rig.clients[c].play_bytes = some([])
+    if apart {
+        let far = rig.join(String("Neighbour"), some(200))
+        rig.clients[far].play_bytes = some([])
+        rig.console("gamemode creative Neighbour")
+        rig.console("tp Neighbour -3000 -60 -3000")
+    }
+}
+
+// Every kind of thing a random tick does, over six chunks each way: grass and mycelium that spread,
+// crops, saplings that grow into new sections, leaves that decay, copper, lava that sets fire to
+// planks, cactus, cane, vines, ice, budding amethyst and dripstone.
+fn plant(g: mut Garden) {
+    for (from, block) in [("-48 -61 -48 47 -61 47", "dirt"), ("-48 -61 -48 47 -61 -46", "grass_block"), ("-2 -61 -48 0 -61 47", "grass_block"), ("30 -61 -40 34 -61 40", "mycelium"), ("-40 -61 -40 -33 -61 -33", "farmland[moisture=7]"), ("-40 -60 -40 -33 -60 -33", "wheat"), ("8 -58 8 16 -55 16", "oak_leaves"), ("20 -60 -30 27 -60 -23", "copper_block"), ("-24 -61 -24 -20 -61 -20", "lava"), ("-26 -60 -26 -18 -60 -26", "oak_planks"), ("-26 -58 -26 -18 -58 -18", "oak_planks"), ("36 -61 -44 44 -61 -36", "sand"), ("8 -62 24 15 -62 31", "budding_amethyst"), ("-44 -61 20 -36 -61 28", "ice"), ("-44 -60 32 -36 -56 32", "stone")] {
+        g.told("fill {from} {block}", "Successfully filled")
+    }
+    for i in 0..5 { g.told("setblock {37 + i * 2 - 1} -60 {-42 + i} cactus", "Changed the block") }
+    for i in 0..4 {
+        g.rig.console("setblock {-12 + i * 6} -60 -20 {if i % 2 == 0 { "oak_sapling" } else { "birch_sapling" }}")
+        g.rig.console("setblock {-44 + i * 2} -60 33 vine[north=true]")
+    }
+}
+
+// Each saved chunk's place and the hash of what's saved of it. A section of light that's all dark is
+// left out, as whether one's saved depends on when the light's thread gets to it.
+fn saved(folder: String) -> List<(String, String)> {
+    var zeros = List<String>()
+    for _ in 0..2048 { zeros.push(String("0B")) }
+    let dark = "Light:[B;{zeros.join(",")}],"
+    var saves = List<(String, String)>()
+    for entry in walk(folder.copy())! {
+        if entry.kind != Kind.File or not entry.path.ends_with(".mca") { continue }
+        let name = entry.path[folder.len() + 1..].copy()
+        let parts = file_name(name)!.split(".")
+        let (rx, rz) = (i32.parse(parts[1])!, i32.parse(parts[2])!)
+        var lines = List<Entry>()
+        var region = RegionFile.open(entry.path.copy(), parent_dir(entry.path)!, mut lines)!
+        for x in rx * 32..(rx + 1) * 32 {
+            for z in rz * 32..(rz + 1) * 32 {
+                if let chunk = region.read(ChunkPos { x: x, z: z }, mut lines)! {
+                    var at: usize = 0
+                    var room = Accounter.unlimited()
+                    let text = read_unnamed(chunk, mut at, mut room)!.to_snbt().replace("Block{dark}", "").replace("Sky{dark}", "").replace("\{Y:-5b\},", "")
+                    saves.push(("{name} {x} {z}", hex(sha256(text.to_bytes()))))
+                }
+            }
+        }
+        region.close()!
+    }
+    saves.sort_by(|a, b| a.0.cmp(b.0))
+    return saves
+}
+
+// The new server a hot restart starts, with the old one's player and nothing ticking at random yet.
+// Windows can't hand a connection over, so there they join again.
+fn restarted(v: Vanilla, old: own Rig, folder: String, way: Way) -> Rig {
+    var from = old
+    let handed = from.server.handed(from.net, -1, from.port, none, 0, from.now)
+    let now = from.now
+    stopped(mut from)
+    var rig = server_of(v, folder, way, now, false)
+    rig.server.reseed_levels(0, 30620)
+    rig.console("gamerule random_tick_speed 0")
+    if os() == "windows" or way.apart {
+        join_all(mut rig, way.apart)
+        return rig
+    }
+    rig.server.continue_counts(handed)
+    var players = handed.players
+    let (conn, socket) = rig.net.pair()!
+    players[0].socket = socket
+    rig.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Play, name: String("Gardener"), play_bytes: some([]) })
+    rig.server.stage_handed(players, rig.now)
+    let start = unsafe { Instant.now() }
+    while not rig.server.staged_ready() {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "the player wasn't staged")
+        rig.wait_step()
+    }
+    assert(rig.server.adopt_handed(rig.net, players, [], rig.now) == 1, "the player wasn't taken over")
+    rig.settle()
+    return rig
+}
+
+fn run(v: Vanilla, way: Way) -> Run {
+    let Way { by_bits, apart, at_once } = way
+    // Whether every chunk of the garden that ticks has its bits all the time.
+    let sure = by_bits and at_once
+    let folder = "{WORLDS}/cal3062-{by_bits}-{apart}-{at_once}"
+    var rig = server_of(v, folder.copy(), way, 0, true)
+    rig.server.reseed_levels(0, 3062)
+    join_all(mut rig, apart)
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var g = Garden { rig: rig, table: block_states(v.registries.value)!, way: way, names: names, ticks: List<List<String>>() }
+    for line in ["gamemode creative Gardener", "gamerule random_tick_speed 0", "gamerule advance_time false", "time set noon"] { g.rig.console(line) }
+    plant(mut g)
+    g.tick(5)
+    let planted = g.blocks()
+    check(g.held().0 == 0, String("chunks have bits with nothing ticking at random"))
+
+    g.rig.console("gamerule random_tick_speed 150")
+    g.tick(5)
+    let early = g.check_bits("as they start to tick")
+    for _ in 0..6 {
+        g.tick(10)
+        _ = g.check_bits("as the garden grows")
+    }
+    let grown = g.blocks()
+    check(grown != planted, String("nothing grew"))
+
+    // Sections emptied of what ticks, filled again, and given their first of it higher up.
+    for command in ["fill -48 -64 -48 -17 -40 -17 stone", "fill -16 -64 -48 15 -40 -17 air", "fill 16 -48 16 31 -33 31 grass_block"] {
+        g.told(command, "Successfully filled")
+        g.tick(3)
+        _ = g.check_bits("after a fill")
+    }
+    for command in ["fill -48 -61 -48 -17 -61 -17 grass_block", "fill -16 -62 -48 15 -61 -17 lava", "fill 16 -48 16 31 -33 31 air"] {
+        g.told(command, "Successfully filled")
+        g.tick(3)
+        _ = g.check_bits("after a fill")
+    }
+    g.tick(20)
+    let (chunks, bytes) = g.held()
+    let worked = g.check_bits("before they leave")
+    // The neighbour's chunks tick too.
+    check(not at_once or ((chunks == worked or (apart and chunks > worked)) and (bytes > 0) == by_bits), "{chunks} chunks have {bytes} bytes of bits, {worked} of them in the garden")
+    let on_workers = g.rig.server.worker_tick_bits_for_test(0, 0, 0).1
+    check(on_workers == (if apart { chunks } else { 0usize }), "{on_workers} of {chunks} chunks have their bits on a worker")
+    let redone = g.rig.server.weather_redone_for_test()
+    check((redone.0 > 0 and redone.1 > 0) == apart, "workers left {redone} chunks")
+    if sure { check(early >= 16 and worked >= early, "{early} chunks have their bits, then {worked}") }
+
+    // Far enough that the garden stops ticking and unloads, and back, once it's read again.
+    g.clear()
+    g.rig.console("tp Gardener 3000 -60 0")
+    g.tick(3)
+    check(not g.rig.server.chunk_load_parts(0, 0, 0).1, String("the garden still ticks"))
+    check(g.rig.server.tick_bits_held_for_test(0).0 == 0, "{g.rig.server.tick_bits_held_for_test(0).0} chunks kept their bits as they stopped ticking")
+    g.tick(30)
+    check(not g.rig.server.chunk_load_parts(0, 2, 2).0, String("the garden is still loaded"))
+    g.rig.console("tp Gardener 0 -60 0")
+    g.tick(20)
+    g.nothing_read()
+    g.rig.console("gamerule random_tick_speed 150")
+    g.tick(20)
+    let again = g.check_bits("loaded again")
+
+    // With the garden saved and not changed since, then written to.
+    g.clear()
+    let returned = g.blocks()
+    g.rig = restarted(v, g.rig, folder.copy(), way)
+    g.tick(20)
+    g.nothing_read()
+    g.rig.console("gamerule random_tick_speed 2")
+    g.tick(4)
+    let fresh = g.check_bits("after the restart")
+    g.rig.console("gamerule random_tick_speed 150")
+    g.told("fill -16 -61 -16 -1 -61 -1 podzol", "Successfully filled")
+    for _ in 0..3 {
+        g.tick(10)
+        _ = g.check_bits("written to after the restart")
+    }
+    if sure { check(again >= 16 and fresh >= 16, "{again} chunks have their bits again, then {fresh}") }
+    let last = g.blocks()
+    check(last != returned, String("nothing grew after the restart"))
+
+    // A hundred chunks come to tick at once, more than are given their bits in a tick.
+    g.rig.console("gamerule random_tick_speed 0")
+    g.rig.console("forceload add -80 -80 79 79")
+    g.tick(10)
+    g.told("fill -80 -62 -80 79 -62 79 grass_block", "Successfully filled")
+    g.rig.console("gamerule random_tick_speed 2")
+    var given = List<usize>()
+    for _ in 0..4 {
+        g.tick(1)
+        given.push(g.held().0)
+    }
+    if sure { check(given[0] > fresh and (given[0] < 100 or apart) and given[1] <= given[0] + 64 and given[3] >= 100, "{given} chunks have their bits as a hundred start to tick") }
+    // Walled in, this ticks without ever changing, where covered grass dies: long enough for a worker to
+    // have worked out what it left at first. The garden's own 36 chunks may go on changing.
+    g.told("fill -80 -62 -80 79 -62 79 budding_amethyst", "Successfully filled")
+    g.tick(25)
+    let settled = g.held().0
+    check((settled >= 64) == by_bits, "{settled} chunks have their bits 25 ticks later")
+    g.rig.console("forceload remove all")
+    g.tick(25)
+    check(g.held().0 < 64, "{g.held().0} chunks have their bits once they're let go")
+    println("bits {by_bits}, regions {apart}, at once {at_once}: {early} chunks have theirs after 5 ticks, {worked} before leaving, {on_workers} on workers, in {bytes} bytes, {again} once back, {fresh} after the restart, then {given} and {settled}; {g.ticks.len()} ticks")
+    stopped(mut g.rig)
+    return Run { ticks: g.ticks, blocks: [planted, grown, returned, last], saves: saved(folder) }
+}
+
+fn agree(with: Run, without: Run, what: str) {
+    check(with.ticks.len() == without.ticks.len(), "{what}: {with.ticks.len()} ticks against {without.ticks.len()}")
+    for i in 0..with.ticks.len() {
+        let a = with.ticks[i].copy()
+        let b = without.ticks[i].copy()
+        for k in 0..a.len().min(b.len()) {
+            check(a[k] == b[k], "{what}: look {i} of {with.ticks.len()} at what a tick sent a client: packet {k} of {a.len()} is {a[k]} with the bits and {b[k]} without")
+        }
+        check(a.len() == b.len(), "{what}: look {i} of {with.ticks.len()} at what a tick sent a client has {a.len()} packets with the bits and {b.len()} without")
+    }
+    for i in 0..with.blocks.len() { check(with.blocks[i] == without.blocks[i], "{what}: the blocks differ at look {i}") }
+    check(with.saves == without.saves and with.saves.len() >= 100, "{what}: the saved worlds differ, or have few chunks: {with.saves.len()} and {without.saves.len()}")
+    println("ok the same with the bits and without, {what}: {with.ticks.len()} looks at a tick, {with.saves.len()} saved chunks")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    chunk_keeps_its_bits(block_states(v.registries.value)!)
+    copies_keep_their_bits(block_states(v.registries.value)!)
+    println("ok a chunk's bits")
+    agree(run(v, Way { by_bits: true }), run(v, Way { by_bits: false }), "without regions")
+    let without = run(v, Way { by_bits: false, apart: true })
+    agree(run(v, Way { by_bits: true, apart: true }), without, "on workers")
+    agree(run(v, Way { by_bits: true, apart: true, at_once: false }), without, "on workers that wait")
+    println("ok")
+}

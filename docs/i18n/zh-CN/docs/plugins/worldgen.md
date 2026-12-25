@@ -52,11 +52,43 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 调用会同时在多个工作线程上运行，因此提供者不能在调用之间保留状态。区块所需的一切都来自阶段、种子和区块自身的区块段。失败或出错的调用会计入插件的故障上限。插件被禁用后，后续区块由下一个声明者或原版生成。
 
+[世界与生成器的地图](../guide/maps.md)介绍如何在不启动服务端的情况下绘制生成器的地形，以及如何检查它每次是否生成相同的区块。
+
 ## 工作线程缓存 {#worker-cache}
 
 加载时用 `provider_claim_ops(claim, 9)` 启用 `init` (3)，或用掩码 `25` 同时启用 `init` 和 `shutdown` (4)。这仅适用于区块声明，出生点和结构查找不变。`init` 接收原始种子、最低 Y、高度和世界 ID。通过 `invocation_output` 返回最多 64 KiB。区块阶段从 `invocation_input` 的操作 ID 后读取这些字节。宿主为每个声明和工作线程副本保留不可变缓存。
 
 相同输入应生成相同字节。不要把状态保存在原生全局变量或 WASM 内存中。钩子没有区块、阶段随机数流或服务器时钟。空闲后缓存可能重建。副本正常退出时，`shutdown` 接收缓存字节。回放读取录制的地形，不运行钩子。
+
+## 特征类型 {#feature-types}
+
+`"feature"` 提供者是插件自己的特征类型，即原版的 `Feature`。声明的目标是该类型的 ID。之后，插件或某个世界的数据包中的 `worldgen/feature` 文件就可以使用这个 `type`，并加入插件需要的其他内容；放置特征、生物群系和 `/place feature` 会像对待其他类型一样使用它。
+
+```calx
+@override("feature", target: "slab:pillar", replace: true)
+pub fn pillar(ctx: WorldgenCtx, _op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    let (x, y, z) = (i32_le(input, 4), i32_le(input, 8), i32_le(input, 12))
+    var rows = List<u8>()
+    for up in 0..1 + try ctx.worldgen_random_next(2) {
+        put_i32_le(mut rows, x)
+        put_i32_le(mut rows, y + up)
+        put_i32_le(mut rows, z)
+        put_u32_le(mut rows, STONE)
+    }
+    try ctx.worldgen_blocks_write(rows)
+    return [1]
+}
+```
+
+它需要 `providers` 能力和 `replace: true`。对 `*` 或包装，`provider_claim` 以 `bad_argument` 失败；对原版的类型以 `unsupported` 失败；对同一类型的第二次声明以 `conflict` 失败。两个插件声明的同一类型归优先级最高的插件所有。
+
+输入依次为操作 ID、原点的 X、Y 和 Z、世界的最低 Y 及其高度，都是 4 字节小端序数字，然后是 JSON 形式的特征文件。应答一个字节，特征放置了任何内容时为 1。没有放置时，`/place feature` 会报告失败。
+
+可用的调用是 `worldgen_random_next`、`worldgen_height`、`worldgen_blocks_read` 和 `worldgen_blocks_write`。它们只在这些调用中有效：在区块阶段中以 `wrong_phase` 失败，区块阶段的调用在这里也一样。随机数就是原版会给该特征的随机数，因此在它之后放置的内容取决于它取用了多少。相同的输入要取用相同的数量。多个区块会同时放置特征，各在自己的线程上，因此不要在调用之间保留状态。
+
+`trusted-plugins` 中预编译的原生库可以添加特征类型，但不能生成地形：它有 `feature_types` 功能，但没有 `worldgen`。服务器会同时从多个线程调用它，因此其代码必须能应对这种情况。如果插件被禁用，则由下一个拥有该类型的插件放置其特征；没有这样的插件时，什么也不会放置。
+
+重放录制内容时会再次调用插件。
 
 ## 调用 {#calls}
 
@@ -78,6 +110,15 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 调用成功后才应用区块段、高度图和实体的更改。
 
+在特征类型放置特征时：
+
+| 调用 | 返回 | 规则和错误 |
+| --- | --- | --- |
+| `worldgen_random_next(bits)` | 特征随机数的后续 `bits` 位，即 `BitRandomSource.next`。 | 位数不在 1 到 32 之间时返回 `bad_argument`。 |
+| `worldgen_height(heightmap, x, z)` | 该列中高度图计入的最高方块再往上一格，即 `getHeight`。 | 高度图不存在时返回 `bad_argument`。超出正在装饰的区块周围 3×3 个区块时返回 `out_of_region`。 |
+| `worldgen_blocks_read(x0, y0, z0, x1, y1, z1)` | 一个盒子内的状态，每个为小端序 `u32`，依次按 Y、Z、X 排列。特征不能写入的位置为最大的 `u32`。 | 每边超过 33 个方块时返回 `bad_argument`。 |
+| `worldgen_blocks_write(blocks)` | 无。像矿石那样放下状态：不改变高度图和相邻方块，也不创建方块实体。 | 每个方块一行：X、Y、Z 和状态。特征不能写入的位置返回 `out_of_region`。 |
+
 `world_name` 在世界生成调用中同样可用，针对的是 `StageInfo` 中的世界。
 
-参考文档（英文）：[worldgen](../../../../../docs/plugins/api/worldgen.md)、[`"worldgen"` 提供者](../../../../../docs/plugins/api/providers.md)。
+参考文档（英文）：[worldgen](../../../../../docs/plugins/api/worldgen.md)、[`"worldgen"` 和 `"feature"` 提供者](../../../../../docs/plugins/api/providers.md)。

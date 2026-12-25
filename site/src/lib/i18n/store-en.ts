@@ -502,6 +502,7 @@ export const STORE_EN: StoreDict = {
 		data_folder: 'Reads and writes one folder in plugins, such as its old Java folder',
 		hold_tick: 'Can hold the server up for up to 5 seconds at a time',
 		web: 'Puts web pages from a program on this machine on the server’s address',
+		live: 'Reads and changes the world, its entities and players at once, from memory of its own',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

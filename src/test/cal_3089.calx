@@ -1,0 +1,303 @@
+/// `restart` and an update have the server up again where no new process can take the players over
+/// (CAL-3089): while the server records its inputs, while the recovery of a world that a plugin made
+/// still waits, and on Windows. The process that was started stays till the last server has ended, so
+/// what started it, a service or a panel, sees no end and starts no second one.
+module test.cal_3089
+
+import calcite.{main as server_main}
+import server.log.{Entry}
+import server.restart.{HELD_BY}
+import server.windows_holder.{holds}
+import std.c.{CLibrary}
+import std.env.{os, variable}
+import std.fs.{list, make_dir_all, read, read_text, temp_dir, write_text}
+import std.http.server.{Server}
+import std.path.{join}
+import std.process.{Child, Command, Stdio, current_exe, exit}
+import std.thread.{sleep}
+import storage.rescue.{Journal, JournalSetup, ProviderMutation, shared_provider_record, spatial_key}
+import storage.store.{JournalRevision, WorldId}
+import test.support.server_console.{Console, NEWER, QUIET_MS, clear_folder, give_program, give_settings, give_vanilla}
+import world.pos.{ChunkPos}
+
+// A world that a plugin made, whose last save is in the rescue journal and whose plugin isn't there.
+fn leave_waiting_world(startup: String) {
+    let rescue = join(startup.copy(), "rescue/world")
+    make_dir_all(rescue.copy())!
+    var lines = List<Entry>()
+    let setup = JournalSetup { folder: rescue, level: String("world"), max_bytes: 1048576, id: String("3089"), started_ms: 1, prefix: String("journal") }
+    var journal = Journal.open(setup, join(startup, "world"), mut lines)
+    let key = spatial_key("dimensions/plots/one/entities", ChunkPos { x: 9, z: 0 })
+    let record = shared_provider_record(key, 1, WorldId.mint().to_string(), ProviderMutation { base: none, next: [42u8; 16], payload: [] })!
+    var orders = List<JournalRevision>()
+    journal.add_shared(1, [], [record], mut lines, mut orders)
+    assert(journal.active() and orders.len() == 1, "the journal wasn't written: {lines}")
+    journal.close()
+}
+
+fn spawn(exe: String, startup: String, web: Server) -> Child {
+    // The server asks `web` for updates, which it does for a test only with `--hot-test`. A holder
+    // that isn't what started it holds nothing: an older build passes the option on.
+    let command = Command.new(exe).args(["{HELD_BY}4", "--hot-test", "files", "--crash-test", "files", "--pidFile", "pid.txt"]).dir(startup.copy()).env("CALCITE_CI_ROLE", "server").env("CALCITE_UPDATER_TEST_PORT", "{web.port}")
+    return command.stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn()!
+}
+
+// A server in a folder of its own, up, with a gold block at 0 100 0.
+fn start(web: Server, what: str, guarded: bool) -> (String, String, Console) {
+    let startup = temp_dir()!
+    give_vanilla(startup)
+    give_settings(startup, "crash-guard={guarded}\nrecord-inputs={what == "recording"}\n")
+    let exe = give_program(startup, variable("CALCITE_TEST_SERVER") ?? current_exe())
+    var console = Console { server: spawn(exe, startup, web) }
+    console.hear(0, "Done (")
+    if what == "waiting" {
+        // The server's own world is there before the plugin's.
+        console.stop()
+        leave_waiting_world(startup)
+        console = Console { server: spawn(exe, startup, web) }
+        console.hear(0, "Done (")
+    }
+    console.enter(String("forceload add 0 0"))
+    console.place("0 100 0")
+    return (startup, exe, console)
+}
+
+fn clear(startup: String, web: mut Server) {
+    web.shutdown(1000)
+    clear_folder(startup)
+}
+
+// `restart` twice, then updates, and after each the server is up with what was in its world.
+fn comes_back(what: str, guarded: bool) {
+    var web = Server.listen(0)!
+    let (startup, exe, up) = start(web, what, guarded)
+    var console = up
+    for at in ["1 100 0", "2 100 0"] {
+        let from = console.lines.len()
+        console.enter(String("restart"))
+        console.hear(from, "Done (")
+        console.holds("0 100 0")
+        console.place(at)
+    }
+    // Only a second one replaces a program that an update put there, which on Windows the holder and
+    // the server then run from two files put aside. Elsewhere the first runs the test's own program,
+    // which a second would replace.
+    let updates: usize = if os() == "windows" { 2 } else { 1 }
+    for _ in 0..updates {
+        console.update(mut web, variable("CALCITE_TEST_SERVER") ?? current_exe())
+        for at in ["0 100 0", "1 100 0", "2 100 0"] { console.holds(at) }
+    }
+    if console.server.try_wait() != none { console.give_up("the process that was started ended before the server") }
+    let pid = (read_text(join(startup.copy(), "pid.txt"))! ?? String()).trim()
+    assert(pid == "{console.server.id()}", "--pidFile has {pid}, not {console.server.id()}")
+    if what == "recording" {
+        let made = list(join(startup.copy(), "recordings"))!
+        assert(made.len() == 3 + updates, "{3 + updates} starts made {made}")
+    }
+    // The last server takes a signal too, whichever way it was started.
+    if (what == "recording") == guarded {
+        console.stop()
+    } else {
+        console.server.stop()
+        console.ends_well()
+    }
+    if os() == "windows" {
+        let bytes = read(exe.copy())!
+        assert(bytes[bytes.len() - NEWER.len()..] == NEWER.to_bytes(), "the update isn't in place")
+        // What it and the holder ran from is put aside till a start that nothing runs from it at.
+        var next = Console { server: spawn(exe, startup, web) }
+        next.hear(0, "Done (")
+        next.stop()
+        for name in list(startup.copy())! { assert(not name.contains(".old"), "{name} stayed behind") }
+    }
+    clear(startup, mut web)
+}
+
+// A stop that's typed, or a `signal`, while the server stops for a restart leaves it stopped. New
+// chunks to save keep it at that for longer than the test takes, or on a busy machine they do in one
+// of a few tries.
+fn stays_stopped(guarded: bool, signal: bool) {
+    var web = Server.listen(0)!
+    let (startup, exe, up) = start(web, "recording", guarded)
+    stop_meanwhile(web, startup, exe, up, signal)
+    clear(startup, mut web)
+}
+
+fn stop_meanwhile(web: Server, startup: String, exe: String, up: own Console, signal: bool) {
+    var console = up
+    for n in 0..5 {
+        let x = n * 256
+        console.enter("save-off\nforceload add {x} 0 {x + 255} 255")
+        console.place("{x + 255} 100 255")
+        let from = console.lines.len()
+        console.enter(String("restart"))
+        console.hear(from, "so it stops and then starts again")
+        if signal { console.server.stop() } else { console.enter(String("stop")) }
+        while not console.heard(from, "Done (") {
+            let line = console.server.read_line(QUIET_MS) else break
+            console.lines.push(line)
+        }
+        if not console.heard(from, "Done (") {
+            console.ends_well()
+            return
+        }
+        // It was too late for this one, so the next server may have it.
+        match console.server.write_text("stop\n") {
+            ok => {},
+            err(_) => {},
+        }
+        console.ends_well()
+        console = Console { server: spawn(exe, startup, web) }
+        console.hear(0, "Done (")
+    }
+    console.give_up("the server never stayed stopped")
+}
+
+// With `crash-guard=false` a hot restart leaves the process that was started as the holder. A restart
+// that stops first keeps it, and a signal reaches the server through it, while it stops too (Linux).
+fn after_a_hot_one() {
+    var web = Server.listen(0)!
+    let (startup, exe, up) = start(web, "plain", false)
+    var console = up
+    // The new process records, which the one that hands over to it doesn't.
+    give_settings(startup, "crash-guard=false\nrecord-inputs=true\n")
+    var from = console.lines.len()
+    console.enter(String("restart"))
+    console.hear(from, "so this one lets go")
+    console.answers()
+    from = console.lines.len()
+    console.enter(String("restart"))
+    console.hear(from, "so it stops and then starts again")
+    console.hear(from, "Done (")
+    console.holds("0 100 0")
+    if console.server.try_wait() != none { console.give_up("the holder ended before the server") }
+    stop_meanwhile(web, startup, exe, console, true)
+    clear(startup, mut web)
+}
+
+// A crash isn't a request to start again, and what was started ends as the server did (Windows, where
+// `crash-guard` starts nothing after one).
+fn crash_ends_it(how: str, status: i32) {
+    var web = Server.listen(0)!
+    let (startup, _, up) = start(web, "plain", true)
+    var console = up
+    if how == "fault" { end_held(console.server.id(), u32.wrap(status)) } else { write_text(join(startup.copy(), "crash-test-now.txt"), how)! }
+    let ended = console.end()
+    if ended.code != some(status) { console.give_up("the process that was started {ended}") }
+    let reports = match list(join(startup.copy(), "crash-reports")) {
+        ok(names) => names.len(),
+        err(_) => 0,
+    }
+    assert(reports == if how == "panic" { 1 } else { 0 }, "{how} left {reports} crash reports")
+    clear(startup, mut web)
+}
+
+// The server ends with a holder that's killed, so it doesn't keep the port and the world (Windows).
+fn holder_killed() {
+    var web = Server.listen(0)!
+    let (startup, exe, up) = start(web, "plain", true)
+    var console = up
+    let from = console.lines.len()
+    console.enter(String("save-all flush"))
+    console.hear(from, "Saved the game")
+    console.server.kill()
+    _ = console.end()
+    var next = Console { server: spawn(exe, startup, web) }
+    next.hear(0, "Done (")
+    next.holds("0 100 0")
+    next.stop()
+    clear(startup, mut web)
+}
+
+// With `crash-guard=false` on Windows the server is the process that was started: an update starts the
+// new program, and `restart` stops and says that nothing starts it again.
+fn one_process() {
+    var web = Server.listen(0)!
+    let (startup, exe, up) = start(web, "plain", false)
+    var console = up
+    let from = console.lines.len()
+    console.enter(String("restart"))
+    console.ends_well()
+    if not console.heard(from, "so it stays stopped unless something else starts it") or console.heard(from, "Done (") { console.give_up("restart said something else") }
+    console = Console { server: spawn(exe, startup, web) }
+    console.hear(0, "Done (")
+    console.update(mut web, variable("CALCITE_TEST_SERVER") ?? current_exe(), up: false)
+    console.ends_well()
+    // The first one's pipes end with it, so the new one is only heard in its log.
+    let log = join(startup.copy(), "logs/latest.log")
+    var said = String()
+    for _ in 0..QUIET_MS / 100 {
+        if let ok(text) = read_text(log.copy()) { said = text ?? String() }
+        if said.contains("Done (") and not said.contains("Launching upgraded binary") { break }
+        unsafe { sleep(100000000) }
+    }
+    // It's in the group of the one that started it.
+    console.server.kill_tree()
+    assert(said.contains("Done (") and not said.contains("Launching upgraded binary"), "the update never ran:\n{said}")
+    clear(startup, mut web)
+}
+
+// Ends the server that the holder with the ID `holder` runs with `status`, as Windows ends one that
+// crashes: 0xC0000005 for memory that isn't its own, which is more than a byte.
+fn end_held(holder: u32, status: u32) {
+    let kernel = unsafe { CLibrary.open(String("kernel32.dll")) }!
+    unsafe {
+        let snapshot = kernel.symbol(String("CreateToolhelp32Snapshot")).to_fn<extern "C" fn(u32, u32) -> i64>()
+        let first = kernel.symbol(String("Process32First")).to_fn<extern "C" fn(i64, *u64) -> i32>()
+        let next = kernel.symbol(String("Process32Next")).to_fn<extern "C" fn(i64, *u64) -> i32>()
+        let open = kernel.symbol(String("OpenProcess")).to_fn<extern "C" fn(u32, i32, u32) -> i64>()
+        let terminate = kernel.symbol(String("TerminateProcess")).to_fn<extern "C" fn(i64, u32) -> i32>()
+        let close = kernel.symbol(String("CloseHandle")).to_fn<extern "C" fn(i64) -> i32>()
+        // A `PROCESSENTRY32`: its size, at 8 the process's ID, at 32 its parent's, and at 44 its name.
+        // The holder's console can be a child of it too, so the name has to start with "calc".
+        var entry: List<u64> = [0; 38]
+        entry[0] = 304
+        let all = snapshot(2, 0)
+        var found = first(all, entry.as_mut_ptr()) != 0
+        while found and (u32.wrap(entry[4]) != holder or entry[5] >> 32 != 0x636C6163) { found = next(all, entry.as_mut_ptr()) != 0 }
+        _ = close(all)
+        assert(found, "the holder runs no server")
+        // PROCESS_TERMINATE
+        let server = open(1, 0, u32.wrap(entry[1]))
+        assert(server != 0 and terminate(server, status) != 0, "the server can't be ended")
+        _ = close(server)
+    }
+}
+
+// Only a server that starts gets a holder.
+fn check_who_is_held() {
+    let windows = os() == "windows"
+    for (calcite, vanilla, held) in [("", "", true), ("", "--nogui", true), ("", "--forceUpgrade", true), ("--dev", "--port 1", true), ("--replay a", "", false), ("", "--help", false), ("", "--initSettings", false), ("", "--version", false)] {
+        let ours = if calcite.is_empty() { List<String>() } else { calcite.split(" ") }
+        let theirs = if vanilla.is_empty() { List<String>() } else { vanilla.split(" ") }
+        assert(holds(ours, theirs) == (windows and held), "{calcite} {vanilla}")
+    }
+    assert(holds(["{HELD_BY}7"], []) == windows, "a holder that didn't start this process")
+}
+
+pub fn main() {
+    if variable("CALCITE_CI_ROLE") == some(String("server")) {
+        if let err(e) = server_main() {
+            eprintln(e)
+            exit(1)
+        }
+        return
+    }
+    check_who_is_held()
+    if os() == "windows" {
+        for what in ["plain", "recording", "waiting"] { comes_back(what, true) }
+        for signal in [false, true] { stays_stopped(true, signal) }
+        crash_ends_it("panic", 101)
+        crash_ends_it("exit", 3)
+        crash_ends_it("fault", -1073741819)
+        holder_killed()
+        one_process()
+    } else {
+        for guarded in [true, false] {
+            for what in ["recording", "waiting"] { comes_back(what, guarded) }
+            for signal in [false, true] { stays_stopped(guarded, signal) }
+        }
+        if os() == "linux" { after_a_hot_one() }
+    }
+    println("ok")
+}

@@ -130,6 +130,7 @@ export const STORE_JA: StoreDict = {
 		data_folder: 'Java 版で使っていたフォルダーなど、plugins 内の 1 つのフォルダーを読み書きする',
 		hold_tick: '一度に最大 5 秒サーバーを待たせることがある',
 		web: 'このマシンのプログラムのウェブページをサーバーのアドレスで公開する',
+		live: '自身のメモリを保持したまま動き、ワールド、エンティティ、プレイヤーを即座に読み取り、変更する',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

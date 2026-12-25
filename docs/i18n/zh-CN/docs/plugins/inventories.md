@@ -5,7 +5,7 @@ description: 读取和更改玩家的物品栏，制作自定义物品及其功�
 
 # 物品栏
 
-插件用 `player_inventory` 获取玩家的物品栏，并逐个槽位读写。物品堆叠以 NBT 形式跨越 ABI，格式与原版保存的相同：一个包含 `id`、`count` 和可选 `components` 的复合标签。空槽位为空字节。
+插件用 `player_inventory` 获取玩家的物品栏，并逐个槽位读写。物品堆叠以 NBT 形式跨越 ABI，格式与原版保存的相同：一个包含 `id`、`count` 和可选 `components` 的复合标签。空槽位为空字节。[live 实例](live-instance.md#menus)可以打开由它自己管理槽位的菜单，也可用于装有模组的客户端。
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -201,12 +201,13 @@ let worn = try ctx.item_component(edge, damage)    // 5, as NBT
 
 ## 虚拟容器 {#virtual-containers}
 
-插件可以打开一个背后没有方块的容器界面，用作按钮菜单。其中的物品仅供显示：点击不会移动菜单或玩家物品栏中的任何物品，关闭时会还原光标。这些调用需要 `virtual`，且玩家须在发起调用的区域内。
+插件可以打开一个背后没有方块的容器界面，用作按钮菜单。其中的物品仅供显示：点击不会移动菜单或玩家物品栏中的任何物品，关闭时会还原光标，除非插件允许玩家在其中移动物品。这些调用需要 `virtual`，且玩家须在发起调用的区域内。
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
 | `inventory_open_virtual(player, menu, title)` | 调用成功后打开界面，并返回其物品栏，供在同一调用中用 `inventory_set` 填充。`menu` 是 `minecraft:generic_9x1` 至 `minecraft:generic_9x6`（9 到 54 个槽位）、`minecraft:anvil`（3 个）或 `minecraft:hopper`（5 个）。`title` 是文本组件。 | 其他菜单返回 `unsupported`。不是菜单的条目返回 `bad_handle`。在 `"container_open"` 或 `"container_close"` 处理函数中返回 `denied`。标题有问题时返回 `bad_layout` 或 `bad_argument`。 |
 | `inventory_track_virtual(inventory, key)` | 在同一调用中，请求接收该界面的 `"virtual_menu"` 事件，并返回其视图编号。`key` 是插件自选的数字，用来区分自己的菜单。 | 键为负数时返回 `bad_argument`。已在跟踪时返回 `conflict`。界面属于其他插件时返回 `denied`。 |
+| `inventory_set_virtual_interactive(inventory, put, take)` | 在同一调用中，开始跟踪界面之后，允许玩家向某些槽位放入物品，并从某些槽位取出物品。`put` 和 `take` 中每个槽位占一位，最低位对应槽位 0。 | 尚未跟踪时返回 `conflict`。铁砧返回 `unsupported`。有超出最后一个槽位的位时返回 `bad_argument`。界面属于其他插件或已经打开时返回 `denied`。 |
 | `inventory_edit_virtual(player, view)` | 返回已打开界面的槽位副本，供用 `inventory_set` 更改。调用成功后，所有槽位一次性更改。 | 该界面已不再打开时返回 `stale_handle`。界面属于其他插件时返回 `denied`。有编辑或关闭正在等待时返回 `conflict`。 |
 | `inventory_set_virtual_title(inventory, title)` | 通过这样的编辑更改标题，无需关闭界面。 | 铁砧或漏斗返回 `unsupported`。物品栏不是编辑副本时返回 `denied`。 |
 | `inventory_close_virtual(player, view)` | 如果打开的仍是该界面，则将其关闭。 | 与 `inventory_edit_virtual` 相同。 |
@@ -263,6 +264,8 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 它申请 `commands`、`events`、`persistence`、`virtual` 和 `world_write`。[事件](events.md#blocks-items-and-inventories)进一步说明了各个阶段，以及 `"inventory_click"` 如何先一步阻止点击。如果客户端在看到第一次点击的结果之前又发送了第二次点击，第二次点击不会传给插件：服务器会改为重新发送界面。
+
+要让玩家在这样的界面中存放物品，请在 `inventory_track_virtual` 之后调用 `inventory_set_virtual_interactive`。对于箱子的前两行，`put` 和 `take` 都是 `(1u64 << 18) - 1`，其余槽位仍是按钮。物品在其中的移动方式与箱子相同，每次点击后都会触发 `"virtual_menu"`，并带有点击后的槽位。这些槽位中的物品属于插件，因此请在每次点击时保存。关闭界面只会把光标上的物品还给玩家，`closed` 会再次给出这些槽位。
 
 ## 发放完整礼包 {#giving-a-whole-kit}
 

@@ -4,12 +4,17 @@
 /// default; the booleans as `NbtOps.getBooleanValue` reads them and the scale as `Codec.BYTE`
 /// does; no map where the dimension, the center or the colors can't be read; and the errors
 /// joined the last first, a record's fields and a list's entries, as `DataResult.ap` joins them.
+/// That a frame's map ticked by many players is the same where a pass that has nothing to look for is
+/// left out. And the plugins' marks (CAL-2676): where they go by the arithmetic of Create's
+/// `create$addStationMarker`, what they count, two plugins' apart, and kept through a save and
+/// while a plugin is away.
 module test.map_data
 
 import nbt.snbt.{parse}
 import nbt.tag.{Tag}
+import registry.builtin.{builtin_entries, builtin_names}
 import server.log.{Entry}
-import world.maps.{Carrier, MapData, Maps}
+import world.maps.{Carrier, Carriers, DECORATION_TYPES, MapData, MapSent, Maps, decoration_type}
 
 fn check(got: String, want: str, what: str) {
     if got != String(want) {
@@ -65,7 +70,208 @@ fn read_index(text: str) -> String {
     return "{maps.last} [{logged.join("; ")}]"
 }
 
+// A map of the overworld with its middle at `center` both ways.
+fn map_at(center: i32, scale: i32) -> MapData {
+    var d = MapData.fresh(0.0, 0.0, scale, true, false, String("minecraft:overworld"))
+    d.center_x = center
+    d.center_z = center
+    return d
+}
+
+// What the map shows, each its type, its place and its name, then how many it counts.
+fn marked(d: MapData) -> String {
+    var out = List<String>()
+    for m in d.shown() {
+        let name = if let n = m.name { " {n.to_snbt()}" } else { String() }
+        out.push("{m.kind} at {m.x} {m.y}{name}")
+    }
+    return "[{out.join(", ")}] {d.counted()}"
+}
+
+// Where the mark at x, z goes on a map of `scale` about `center`.
+fn spot(center: i32, scale: i32, x: f64, z: f64) -> String {
+    var d = map_at(center, scale)
+    let on = d.set_mark(String("a"), String("k"), String("a:station"), (40, true), x, z, none, [])
+    let all = d.shown()
+    check("{on}", if all.is_empty() { "false" } else { "true" }, "said as shown")
+    return if all.is_empty() { String("off") } else { "{all[0].x} {all[0].y}" }
+}
+
+// What a map saved as `d` is reads as, with no error.
+fn again(d: MapData) -> MapData {
+    var errors = List<String>()
+    let copy = MapData.read(d.pack(), mut errors) ?? panic("the map doesn't read")
+    check(errors.join("; "), "", "a saved map's errors")
+    return copy
+}
+
+// Has the marks of `d` follow the plugins `loaded`, with `a:station` 40 and counted and `b:flag` 41.
+fn follow(d: mut MapData, loaded: List<String>) -> usize {
+    let due = d.marks_due(loaded)
+    for (i, here, kind) in due {
+        let shows: (i32, bool)? = if kind == "a:station" { some((40, true)) } else if kind == "b:flag" { some((41, false)) } else { none }
+        d.mark_follows(i, here, shows)
+    }
+    return due.len()
+}
+
+fn marks() {
+    // `(byte) (int) (localX * 2.0F + 0.5F)` with `localX` a float: cut toward zero, and with no
+    // edge of its own, where a banner is put at 127 and -128.
+    check(spot(0, 0, 0.0, 0.0), "0 0", "the middle")
+    check(spot(0, 0, 1.0, -1.0), "2 -1", "one off")
+    check(spot(0, 0, 10.0, -20.0), "20 -39", "ten and twenty off")
+    check(spot(0, 0, 63.0, -63.0), "126 -125", "the edge")
+    check(spot(0, 0, 63.5, 0.0), "off", "past the east edge")
+    check(spot(0, 0, 0.0, -64.0), "off", "past the north edge")
+    check(spot(64, 2, 316.0, 65.0), "126 1", "63 pixels and a quarter")
+    check(spot(64, 2, 317.0, 64.0), "off", "a quarter past 63 pixels")
+    check(spot(64, 2, 63.0, 61.0), "0 -1", "a quarter and three before")
+    check(spot(64, 2, 62.0, 64.0), "0 0", "half a pixel before")
+    check(spot(0, 4, 1008.0, -1008.0), "126 -125", "the edge at scale 4")
+    check(spot(0, 4, 1009.0, 0.0), "off", "a sixteenth past it")
+    check(spot(0, 4, 7.0, -12.0), "1 -1", "within a pixel at scale 4")
+    // The plugins' types come after vanilla's.
+    for i in 0..builtin_names().len() {
+        if builtin_names()[i] == "map_decoration_type" { check("{i32.wrap(builtin_entries(i).len()) == DECORATION_TYPES}", "true", "vanilla's types") }
+    }
+    check("{decoration_type(String("minecraft:red_x")) ?? -1} {decoration_type(String("target_x")) ?? -1} {decoration_type(String("a:station")) == none}", "26 4 true", "types by name")
+
+    // Two plugins with the same key on one map.
+    let (a, b) = (String("a"), String("b"))
+    let label = parse(String(#"{text:"Depot"}"#))!
+    var d = map_at(0, 0)
+    d.dirty = false
+    check("{d.set_mark(a, String("k"), String("a:station"), (40, true), 10.0, 0.0, some(label.copy()), [1, 200])}", "true", "a's mark")
+    check("{d.dirty}", "true", "a new mark is to be saved")
+    _ = d.set_mark(b, String("k"), String("b:flag"), (41, false), 20.0, 0.0, none, [3])
+    check(marked(d), #"[40 at 20 0 {text:"Depot"}, 41 at 40 0] 1"#, "both marks")
+    // The same again changes nothing, another name or place does, in its place.
+    d.dirty = false
+    _ = d.set_mark(a, String("k"), String("a:station"), (40, true), 10.0, 0.0, some(label.copy()), [1, 200])
+    check("{d.dirty} {marked(d)}", #"false [40 at 20 0 {text:"Depot"}, 41 at 40 0] 1"#, "the same again")
+    _ = d.set_mark(a, String("k"), String("minecraft:red_x"), (26, false), 11.0, 0.0, none, [1])
+    check("{d.dirty} {marked(d)}", "true [26 at 22 0, 41 at 40 0] 0", "one of another type")
+    _ = d.set_mark(a, String("k"), String("a:station"), (40, true), 10.0, 0.0, some(label), [1, 200])
+    check(marked(d), #"[40 at 20 0 {text:"Depot"}, 41 at 40 0] 1"#, "back again")
+    // One put out of reach goes from the map and stays kept.
+    check("{d.set_mark(b, String("far"), String("b:flag"), (41, false), 900.0, 0.0, none, [])}", "false", "out of reach")
+    check(marked(d), #"[40 at 20 0 {text:"Depot"}, 41 at 40 0] 1"#, "without the far one")
+    check("{d.mark_data(b, String("far"))} {d.mark_data(a, String("far")) == none} {d.mark_data(a, String("k"))} {d.mark_data(b, String("k"))}", "some([]) true some([1, 200]) some([3])", "each its own data")
+
+    // A copy that's locked has them all, one zoomed out has none.
+    let locked = d.locked_copy()
+    check("{marked(locked)} {locked.mark_data(b, String("far"))}", #"[40 at 20 0 {text:"Depot"}, 41 at 40 0] 1 some([])"#, "a locked copy")
+    check("{d.scaled().has_marks()}", "false", "a zoomed copy")
+
+    // Saved and read, nothing's shown till its plugin is there. While `b` is away its marks stay.
+    var kept = again(d)
+    check("{kept.has_marks()} {marked(kept)}", "true [] 0", "read")
+    check("{follow(mut kept, [a.copy()])} {marked(kept)}", #"1 [40 at 20 0 {text:"Depot"}] 1"#, "with a alone")
+    check("{follow(mut kept, [a.copy()])}", "0", "nothing more to do")
+    check("{kept.dirty}", "false", "following isn't a change")
+    var back = again(kept)
+    check("{follow(mut back, [b.copy(), a.copy()])}", "3", "all three due")
+    check("{back.counted()} {back.shown().len()} {back.mark_data(b, String("far"))} {back.mark_data(b, String("k"))} {back.mark_data(a, String("k"))}", "1 2 some([]) some([3]) some([1, 200])", "both back")
+    // A plugin that goes while the server runs, and one without the type it had.
+    check("{follow(mut back, [b.copy()])} {marked(back)}", "1 [41 at 40 0] 0", "a gone")
+    _ = back.set_mark(b, String("k"), String("b:old"), (42, true), 20.0, 0.0, none, [])
+    var old = again(back)
+    _ = follow(mut old, [a.copy(), b.copy()])
+    check(marked(old), #"[40 at 20 0 {text:"Depot"}] 1"#, "a type that's gone")
+    check("{old.marks_due([a.copy(), b.copy()], some(a.copy())).len()} {old.marks_due([a.copy(), b.copy()], some(b.copy())).len()}", "0 1", "only one plugin's")
+
+    // Taken off.
+    d.dirty = false
+    check("{d.remove_mark(a, String("far"))} {d.dirty}", "false false", "none of a's")
+    check("{d.remove_mark(b, String("far"))} {d.remove_mark(a, String("k"))} {d.dirty} {marked(d)}", "true true true [41 at 40 0] 0", "taken off")
+
+    // What can't be read is left out with its error, and the map kept.
+    var errors = List<String>()
+    let odd = parse(String(#"{dimension:"minecraft:overworld",xCenter:0,zCenter:0,colors:[B;],"calcite:marks":{a:[{key:"k",type:"a:station",x:1,z:2.5d,name:[I;1]},{key:"x"},5],b:7}}"#))!
+    let rest = MapData.read(odd, mut errors) ?? panic("no map")
+    check("{rest.mark_data(a, String("k"))} {rest.mark_data(a, String("x")) == none} {errors.len()}", "some([]) true 1", "odd marks")
+    check("{errors[0].contains("Not a mark of a: 5")} {errors[0].contains(#"Not a mark of a: {key:"x"}"#)} {errors[0].contains("Not a list: 7")}", "true true true", "their errors")
+}
+
+// The next of `n` numbers.
+fn roll(seed: mut u64, n: u64) -> usize {
+    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    return usize.wrap((seed >> 33) % n)
+}
+
+// What a player's sent of a map: its patch and its decorations.
+fn sent_of(s: MapSent?) -> String {
+    let m = s else return String("none")
+    var out = String("sent")
+    if let p = m.patch {
+        out.push_str(" patch {p.x} {p.y} {p.width} {p.height}")
+    }
+    if let placed = m.decorations {
+        for d in placed {
+            out.push_str(" [{d.kind} {d.x} {d.y} {d.rot}]")
+        }
+    }
+    return out
+}
+
+// A framed map ticked by one player after another, as they come and go, die, hide and pick the map
+// up: each is sent the same where the passes after one that found everyone are left out, `settled`,
+// and where each looks for everyone again.
+fn settles() {
+    let stack = match parse(String(#"{id:"minecraft:filled_map",count:1,components:{"minecraft:map_id":7}}"#)) {
+        ok(t) => t,
+        err(_) => panic("bad snbt"),
+    }
+    var seed: u64 = 7
+    var left_out = 0
+    for round in 0..100 {
+        var short = MapData.fresh(0.0, 0.0, 0, true, false, String("minecraft:overworld"))
+        var long = short.copy()
+        var players = List<Carrier>()
+        for i in 0..8 {
+            players.push(Carrier { entity: i, serial: 1, name: "P{i}", dimension: String("minecraft:overworld"), x: 1.0, z: 1.0, y_rot: 0.0f32, maps: [], hidden: false })
+        }
+        // Some rounds are calm and some aren't.
+        let calm: u64 = if round % 2 == 0 { 60 } else { 6 }
+        for time in 0..40 {
+            var everyone = Carriers()
+            for i in 0..players.len() {
+                if roll(mut seed, calm) == 0 {
+                    players[i].hidden = not players[i].hidden
+                }
+                if roll(mut seed, calm) == 0 {
+                    players[i].maps = if players[i].maps.is_empty() { [(String("minecraft:filled_map"), 7)] } else { [] }
+                }
+                if roll(mut seed, calm) == 0 {
+                    players[i].serial += 1
+                }
+                // The dead are ticked by the frame too, and aren't in play for the others.
+                if roll(mut seed, calm) != 0 {
+                    everyone.add(players[i].copy())
+                }
+            }
+            let at = i32.wrap(roll(mut seed, 3))
+            let frame = some((100 + at, (at * 9, 64, 3), 90))
+            var settled = false
+            for p in players {
+                if settled {
+                    left_out += 1
+                }
+                settled = short.tick_carried_by(p, stack, 7, everyone, i64(time), frame, settled)
+                _ = long.tick_carried_by(p, stack, 7, everyone, i64(time), frame)
+                let (a, b) = (sent_of(short.update_for(p.entity, p.serial)), sent_of(long.update_for(p.entity, p.serial)))
+                if a != b {
+                    panic("round {round}, time {time}, {p.name}: sent {a}, want {b}")
+                }
+            }
+        }
+    }
+    assert(left_out > 1000, "{left_out} passes were left out")
+}
+
 pub fn main() {
+    marks()
     // A bad banner or frame is left out, and the rest kept.
     check(read(#",banners:[{pos:[I;1,2,3]},{color:"red"},5,{pos:[I;4,5,6],color:"blue"}]"#), #"0 true false false banners=[{pos:[I;1,2,3]},{color:"blue",pos:[I;4,5,6]}] [Not a map: 5; No key pos in MapLike[{color:"red"}]]"#, "banners")
     check(read(#",frames:[{pos:[I;1,2,3],rotation:90,entity_id:7},{pos:[I;1,2,3]},{pos:[I;4,5,6],rotation:"x",entity_id:8},{pos:[I;9,9,9],rotation:0,entity_id:9}]"#), #"0 true false false frames=[{entity_id:7,pos:[I;1,2,3],rotation:90},{entity_id:9,pos:[I;9,9,9],rotation:0}] [Not a number; No key entity_id in MapLike[{pos:[I;1,2,3]}]; No key rotation in MapLike[{pos:[I;1,2,3]}]]"#, "frames")
@@ -110,7 +316,7 @@ pub fn main() {
     var shared = MapData.fresh(0.0, 0.0, 0, true, false, String("minecraft:overworld"))
     let filled = Carrier { entity: 1, serial: 1, name: String("A"), dimension: String("minecraft:overworld"), x: 1.0, z: 1.0, y_rot: 0.0f32, maps: [(String("minecraft:filled_map"), 7)], hidden: false }
     let explorer = Carrier { entity: 2, serial: 1, name: String("B"), dimension: String("minecraft:overworld"), x: 9.0, z: 9.0, y_rot: 0.0f32, maps: [(String("minecraft:ocean_monument_map"), 7)], hidden: false }
-    let carriers: List<Carrier> = [filled.copy(), explorer.copy()]
+    let carriers = Carriers.of([filled.copy(), explorer.copy()])
     let monument_stack = match parse(String(#"{id:"minecraft:ocean_monument_map",count:1,components:{"minecraft:map_id":7}}"#)) {
         ok(t) => t,
         err(_) => panic("bad snbt"),
@@ -119,13 +325,14 @@ pub fn main() {
         ok(t) => t,
         err(_) => panic("bad snbt"),
     }
-    shared.tick_carried_by(explorer.copy(), monument_stack, 7, carriers.copy(), 0, none)
-    shared.tick_carried_by(filled.copy(), filled_stack.copy(), 7, carriers.copy(), 0, none)
+    _ = shared.tick_carried_by(explorer, monument_stack, 7, carriers, 0, none)
+    _ = shared.tick_carried_by(filled, filled_stack, 7, carriers, 0, none)
     // Their own skipped that tick, the next after one let go, as vanilla's loop skips it.
-    shared.tick_carried_by(filled.copy(), filled_stack, 7, carriers.copy(), 1, none)
+    _ = shared.tick_carried_by(filled, filled_stack, 7, carriers, 1, none)
     check("{shared.update_for(2, 1) == none}", "true", "explorer map let go")
     let sent = shared.update_for(1, 1) ?? panic("filled map carried")
     let decorations = sent.decorations ?? panic("decorations sent")
     check("{decorations.len()}", "1", "explorer map's decoration gone")
+    settles()
     println("ok")
 }

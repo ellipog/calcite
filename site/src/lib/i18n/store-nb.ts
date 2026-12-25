@@ -130,6 +130,7 @@ export const STORE_NB: StoreDict = {
 		data_folder: 'Leser og skriver én mappe i plugins, for eksempel den gamle Java-mappen',
 		hold_tick: 'Kan holde serveren igjen i opptil 5 sekunder om gangen',
 		web: 'Legger ut nettsider fra et program på denne maskinen på adressen til serveren',
+		live: 'Leser og endrer verdenen, entitetene og spillerne med en gang, med eget minne',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

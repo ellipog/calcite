@@ -34,7 +34,7 @@ module server.proxy
 import protocol.codec.{Decoder, Encoder}
 import protocol.common.{ClientInformation, ClientboundDisconnect, ClientboundKeepAlive, ServerboundKeepAlive}
 import protocol.configuration.{ServerboundFinishConfiguration}
-import protocol.frame.{FrameReader, MAX_FRAME}
+import protocol.frame.{FrameReader, MAX_FRAME, frame}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.legacy.{Legacy, classify}
 import protocol.login.{ClientboundLoginDisconnect, ServerboundLoginAcknowledged, ServerboundOptionsApplied}
@@ -51,7 +51,7 @@ import server.web_proxy.{Table}
 import server.web_thread.{Pages, Told}
 import std.bytes.{find_byte, from_hex, hex, put_u32_be, set_u32_be, u32_be}
 import std.crypto.{random_bytes}
-import std.net.{Conn, Event, Net}
+import std.net.{Conn, Event, Net, close_socket}
 import std.time.{Instant}
 
 extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
@@ -617,10 +617,10 @@ pub struct Inbound {
     /// be shown while no server's up.
     pub translated: bool = false
     started: bool = false
-    /// What came that the gate answers or watches for: status requests and pings, and keep-alive
-    /// answers in configuration.
+    /// What came that the gate answers or watches for: status requests and the first ping, after
+    /// which a connection's closed, and keep-alive answers in configuration.
     pub status_requests: u32 = 0
-    pub pings: List<i64> = List<i64>()
+    pub ping: i64? = none
     pub keep_alives: List<i64> = List<i64>()
 }
 
@@ -740,10 +740,12 @@ impl Inbound {
                 if id == ServerboundStatusRequest.id(State.Status) {
                     self.status_requests += 1
                 } else if id == ServerboundPingRequest.id(State.Status) {
-                    self.pings.push(match r.i64() {
-                        ok(v) => v,
-                        err(_) => 0,
-                    })
+                    if self.ping == none {
+                        self.ping = some(match r.i64() {
+                            ok(v) => v,
+                            err(_) => 0,
+                        })
+                    }
                 }
             },
             State.Login => {
@@ -893,6 +895,8 @@ pub struct Gated {
     feed: Feed? = none
     /// Whether the server said, as it closed it, to wait for the client to close.
     pub linger: bool = false
+    /// Whether the gate has answered it the server list's status, which it does once.
+    pub listed: bool = false
     /// How many times it was held, and offered to a server since it was last bound.
     pub tries: u32 = 0
     pub resumes: u32 = 0
@@ -921,6 +925,8 @@ pub struct Proxy {
     pub said: List<Said> = List<Said>()
     /// The server list's last status, which the gate answers with while no server's up.
     status: String? = none
+    /// Whether no server's up because it sleeps (`server.sleep`), which can last for days.
+    asleep: bool = false
     /// What clients are told: in the hotbar as they're held, where that's on, and as they're sent
     /// away because they can't be held.
     pub held_message: String? = none
@@ -986,6 +992,10 @@ const MOST_TRIES: u32 = 3
 /// How long a closed connection the server left to its client is waited on, in ms.
 const LINGER_MS: u64 = 5000
 
+/// How long a client that connects while the server sleeps has to say it came to play before it's
+/// closed, in ms: as long as a server lets a connection be silent.
+const STRAY_MS: u64 = 30000
+
 /// How long a client the gate closed has to take what's queued for it, in ms, as a server with no
 /// gate gives one it kicks (CAL-2739).
 const CLOSE_MS: u64 = 30000
@@ -1008,6 +1018,12 @@ fn to_play(g: Gated) -> bool {
     return g.inbound.state != State.Status
 }
 
+// Whether the client's handshake came, and said it came to play or was sent here by another server.
+fn came_to_join(g: Gated) -> bool {
+    let i = g.inbound.intention else return false
+    return i.intention != ClientIntent.Status
+}
+
 impl Proxy {
     /// A gate on `net`, listening on `host` and `port` and on a new local socket.
     pub fn open(net: Net, host: String, port: u16) -> Proxy ! String {
@@ -1015,7 +1031,13 @@ impl Proxy {
             ok(p) => p,
             err(e) => fail "{e}",
         }
-        let name = "calcite-gate-{hex(random_bytes(12))}"
+        return try Proxy.behind(net, bound, String())
+    }
+
+    // The gate behind `bound`, which `net` listens on, with the local socket `local`, or a new one for an
+    // empty name.
+    fn behind(net: Net, bound: u16, local: String) -> Proxy ! String {
+        let name = if local.is_empty() { "calcite-gate-{hex(random_bytes(12))}" } else { local.copy() }
         match net.listen_local(name.copy()) {
             ok => {},
             err(e) => {
@@ -1024,6 +1046,60 @@ impl Proxy {
             },
         }
         return Proxy { net: net, port: bound, local: name, rejoin_message: String("The server restarted. Join again."), began: unsafe { Instant.now() } }
+    }
+
+    /// The gate of a server that slept, taken over from the process that waited in its place
+    /// (`server.doze`): it listens on the socket `listener`, already open, and answers the server list
+    /// with the packet `status`, framed as it was sent, till a server's up. `local` is the name its local
+    /// socket had, or empty for a new one.
+    pub fn woken(net: Net, listener: i64, status: List<u8>, local: String) -> Proxy ! String {
+        let bound = match net.adopt_listener(listener) {
+            ok(p) => p,
+            err(e) => {
+                close_socket(listener)
+                fail "{e}"
+            },
+        }
+        var gate = try Proxy.behind(net, bound, local)
+        gate.keep_status(status)
+        gate.asleep = true
+        return gate
+    }
+
+    /// Takes on a client's connection from the process that waited: one that hasn't said what it came
+    /// for, or came to play, as if it had just connected, all it sent still there to read, or one that
+    /// asked for the server list, which has had its handshake read, and with `listed` the status too.
+    pub fn take_on(mut self, socket: i64, listing: bool, listed: bool) {
+        let c = match self.net.adopt(socket) {
+            ok(c) => c,
+            err(_) => {
+                close_socket(socket)
+                return
+            },
+        }
+        self.accepted(c)
+        if listing {
+            if let g = mut self.gated[c.slot()] {
+                g.inbound.state = State.Status
+                g.stage = Stage.Answering
+                g.listed = listed
+            }
+        }
+    }
+
+    /// The status it answers the server list with while no server's up, as the packet it sends, framed,
+    /// or nothing where it has none.
+    pub fn status_frame(self) -> List<u8> {
+        let json = self.status.copy() else return List<u8>()
+        return match frame(packet_bytes(ClientboundStatusResponse { json: json }, State.Status)) {
+            ok(bytes) => bytes,
+            err(_) => List<u8>(),
+        }
+    }
+
+    /// Whether it has no connection at all, nor one it closed that's still sending.
+    pub fn idle(self) -> bool {
+        return self.ending.is_empty() and not self.has_connections()
     }
 
     /// Whether `e` was the gate's, handled.
@@ -1285,27 +1361,36 @@ impl Proxy {
                 self.end_client(g.client)
                 g.stage = Stage.Closing
             } else {
-                while g.inbound.status_requests > 0 {
-                    g.inbound.status_requests -= 1
+                // One answer for each connection, as the server gives it: one that asks again, while it
+                // waited too, is closed, so what's queued for it stays small however much it asks.
+                let asked = g.inbound.status_requests
+                var ends = asked > 1 or (asked > 0 and g.listed)
+                g.inbound.status_requests = 0
+                if asked > 0 and not g.listed {
                     match self.status.copy() {
-                        some(json) => self.write_packet(mut g, packet_bytes(ClientboundStatusResponse { json: json }, State.Status)),
-                        none => {
-                            self.end_client(g.client)
-                            g.stage = Stage.Closing
+                        some(json) => {
+                            self.write_packet(mut g, packet_bytes(ClientboundStatusResponse { json: json }, State.Status))
+                            g.listed = true
                         },
+                        none => ends = true,
                     }
                 }
-                let pings = g.inbound.pings.copy()
-                for p in pings {
-                    self.write_packet(mut g, packet_bytes(ClientboundPongResponse { time: p }, State.Status))
+                if not ends {
+                    if let p = g.inbound.ping {
+                        self.write_packet(mut g, packet_bytes(ClientboundPongResponse { time: p }, State.Status))
+                        ends = true
+                    }
+                }
+                g.inbound.ping = none
+                if ends {
                     self.end_client(g.client)
                     g.stage = Stage.Closing
                 }
-                g.inbound.pings.clear()
             }
-        } else {
+        } else if g.stage != Stage.Waiting {
+            // One that waits is answered here after all where the server goes before it takes it.
             g.inbound.status_requests = 0
-            g.inbound.pings.clear()
+            g.inbound.ping = none
         }
         if g.stage == Stage.Acking and g.inbound.state == State.Configuration {
             g.stage = Stage.Held
@@ -1598,9 +1683,34 @@ impl Proxy {
     /// A server is up and reading its channel: the clients waiting are offered to it.
     pub fn server_up(mut self) {
         self.up = true
+        self.asleep = false
         for slot in 0..self.gated.len() {
             self.offer(slot)
         }
+    }
+
+    /// The server stopped to sleep (`server.sleep`): it had no players, so none are held, and the
+    /// server list is answered with `status` till one's up again, or not at all for none.
+    pub fn server_asleep(mut self, status: own String?) {
+        // It stays awake while a plugin has web pages, so these are what's left of a page that's gone. This
+        // process may end its threads to wait.
+        self.stop_pages()
+        self.status = status
+        self.server_died()
+        self.crashed_at = none
+        self.asleep = true
+    }
+
+    /// Whether a client waits for a server to play on, which wakes one that sleeps. One that asks for
+    /// the server list's status, or hasn't said what it wants, doesn't.
+    pub fn joining(self) -> bool {
+        for c in self.gated {
+            let g = c else continue
+            if g.stage == Stage.Waiting and came_to_join(g) {
+                return true
+            }
+        }
+        return false
     }
 
     pub fn server_cold(mut self) {
@@ -1867,8 +1977,18 @@ impl Proxy {
                         g.stage = Stage.Closing
                     }
                 },
+                Stage.Answering => {
+                    if self.asleep and ms_since(g.since) >= STRAY_MS {
+                        self.end_client(g.client)
+                        g.stage = Stage.Closing
+                    }
+                },
                 Stage.Waiting => {
-                    if self.up {
+                    // An old ping, or no client's bytes: nothing here answers those.
+                    if self.asleep and not came_to_join(g) and (g.inbound.legacy or g.inbound.broken or ms_since(g.since) >= STRAY_MS) {
+                        self.end_client(g.client)
+                        g.stage = Stage.Closing
+                    } else if self.up {
                         let again = match g.asked_at {
                             some(at) => ms_since(at) >= ASK_AGAIN_MS,
                             none => true,

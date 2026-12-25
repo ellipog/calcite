@@ -25,7 +25,7 @@ Calcite は、[Calx](https://calxlang.com) でゼロから書かれた Minecraft
 ## 制限
 
 - **安定版はまだありません。** あるのは毎晩作られるナイトリービルドだけです。ワールドを開く前に、必ずバックアップを取ってください。
-- **ワールド全体の tick は、バニラと同じく 1 つのスレッドで処理します。** チャンクの生成、光源計算、読み込み、保存と、パケットのエンコード、圧縮は別のスレッドで行います。ワールドの複数のリージョンを並列に処理する機能は開発中で、既定では無効です。
+- **エンティティの tick は、バニラと同じくすべて 1 つのスレッドで処理します。** チャンクの生成、光源計算、読み込み、保存と、パケットのエンコード、圧縮は別のスレッドで行います。プロセッサーが 3 つ以上あれば、プレイヤー同士が離れている場所の自然スポーン、ランダムティック、雨と雪も別のスレッドで処理します。
 - **他のサーバー用のプラグインや MOD は動きません。** Bukkit、Spigot、Paper のプラグインも、Fabric、Forge、NeoForge の MOD も使えません。
 - **プラグイン API は未完成です。** 一部のイベントと関数は[まだ動きません](https://calcitemc.com/ja/docs/host-api#status)。最初のリリースまでに追加されるものもあります。
 - **Windows では**、再起動すると全プレイヤーが接続し直すことになります。クラッシュしたサーバーは、手動で起動し直すまで止まったままです。
@@ -165,7 +165,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## ドキュメント
 
-**サーバーを動かす：** [はじめに](ja/docs/guide/start.md) · [フレンドと遊ぶ](ja/docs/guide/friends.md) · [設定](ja/docs/guide/configuration.md) · [Docker とホスティングパネル](ja/docs/guide/docker.md) · [再起動・クラッシュ・ホスティング](ja/docs/hosting.md) · [チャンクの事前生成](ja/docs/pregen.md) · [プロキシの背後での運用](ja/docs/guide/proxies.md) · [コンソール](ja/docs/guide/console.md) · [プロファイリング](ja/docs/guide/profiling.md) · [録画とリプレイ](ja/docs/guide/recording.md) · [ワールドとバニラ互換性](ja/docs/guide/vanilla.md)
+**サーバーを動かす：** [はじめに](ja/docs/guide/start.md) · [フレンドと遊ぶ](ja/docs/guide/friends.md) · [設定](ja/docs/guide/configuration.md) · [Docker とホスティングパネル](ja/docs/guide/docker.md) · [再起動・クラッシュ・ホスティング](ja/docs/hosting.md) · [チャンクの事前生成](ja/docs/pregen.md) · [プロキシの背後での運用](ja/docs/guide/proxies.md) · [コンソール](ja/docs/guide/console.md) · [プロファイリング](ja/docs/guide/profiling.md) · [録画とリプレイ](ja/docs/guide/recording.md) · [ワールドとバニラ互換性](ja/docs/guide/vanilla.md) · [ワールドとジェネレーターの地図](ja/docs/guide/maps.md)
 
 **プラグインを書く：** [初めてのプラグイン](ja/docs/plugins/first-plugin.md) · [プラグイン API（全ガイド）](ja/plugins/api/HOST_API.md) · [API リファレンス](ja/docs/plugins/api/README.md) · [パッケージ化](ja/docs/plugins/packaging.md) · [WebAssembly](ja/docs/plugins/wasm.md) · [テスト](ja/docs/plugins/testing.md) · [サンプル](ja/plugins/samples/README.md)
 

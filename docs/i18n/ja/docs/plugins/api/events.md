@@ -931,7 +931,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `button` | `i32` | いいえ | マウスボタンまたはホットバーのキー。 省略できます。 |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | いいえ | クリックによる操作。 省略できます。 |
 | `carried` | `item` | いいえ | カーソル上のスタック。空なら省略される。 省略できます。 |
-| `inventory` | [`handle:inventory`](README.md#handles) | いいえ | メニューのスロット順に並んだ読み取り専用のスナップショットです。このコールバックの間だけ有効です。 省略できます。 |
+| `inventory` | [`handle:inventory`](README.md#handles) | いいえ | メニューのスロット順に並んだ読み取り専用のスナップショットです。このコールバックの間だけ有効です。`click` ではメニューのスロットに続けてプレイヤーのスロットが入ります。`closed` ではメニュー自身のスロットだけで、プレイヤーがアイテムを動かせるメニューだった場合に限ります。 省略できます。 |
 
 ## block_break_check
 
@@ -1036,7 +1036,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `item` | `item` | いいえ | アイテムスタック。 |
 | `sneaking` | `bool` | いいえ | サーバーから見てスニーク中かどうか。 |
 | `handled` | `bool` | はい | 通常の使用を置き換えるには true にします。サーバーはアイテムを消費せず、指定されたクールダウンだけを適用します。 |
-| `cooldown_ticks` | `i32` | はい | 使用を置き換えた場合、0 ならクールダウンなし、1～72000 ならアイテムの通常のグループに適用するティック数です。 |
+| `cooldown_ticks` | `i32` | はい | 1～72000 なら、使用を置き換えるかどうかにかかわらず、アイテムの通常のグループでそのティック数のクールダウンが始まります。使用と同時に始まり、アイテム自身のクールダウンの代わりになります。0 なら何も始まらず、通常の使用ではアイテム自身のクールダウンのままです。 |
 
 ## player_crafted
 
@@ -1217,3 +1217,34 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `old_level` | `i32` | いいえ | 以前のレベル。 |
 | `new_level` | `i32` | いいえ | 現在のレベル。 |
+
+## world_state_change
+
+原因を問わず、ワールドの時刻が動いた、時計が動き出したか止まった、または天候、難易度、PvP、モブのスポーンが以前と変わったことを知らせます。時間の経過では発火しません。次のプラグインバリアで、変わった順に、ワールドと項目ごとに 1 件ずつ届き、その間の変更は 1 件にまとめられます。天候は `weather_change` で事前に拒否できます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 80 | 1.23 | global | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `what` | [`enum:WorldStateField`](types.md#worldstatefield) | いいえ | 変わったもの。 |
+| `cause` | [`enum:StateCause`](types.md#statecause) | いいえ | 変えた原因。複数あれば最後のもの。 |
+| `before` | `i64` | いいえ | `what` に応じた、変更前の値。 |
+| `after` | `i64` | いいえ | 変更後の値。進んでいる時計は、その後さらに進んでいることがあります。 |
+
+## game_rule_change
+
+ゲームルールの値が新しくなりました。次のプラグインバリアで、`world_state_change` と合わせて変わった順に届き、その間の変更は 1 件にまとめられます。すでに同じ値のルールを設定しても発火しません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 81 | 1.23 | global | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `rule` | `str` | いいえ | ルールの ID。例：`minecraft:keep_inventory`。 |
+| `cause` | [`enum:StateCause`](types.md#statecause) | いいえ | 変えた原因。複数あれば最後のもの。 |
+| `before` | `str` | いいえ | 変更前の値。`true`、`false`、または整数。 |
+| `after` | `str` | いいえ | 現在の値。 |

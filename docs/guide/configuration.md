@@ -34,7 +34,7 @@ What each setting does:
 | `player-idle-timeout` | Kicks players who do nothing for this many minutes. 0, the default, never does |
 | `op-permission-level`, `function-permission-level` | The permission level of new operators, 4 by default, and of data packs' functions, 2 by default |
 | `broadcast-console-to-ops`, `broadcast-rcon-to-ops` | Tells operators what commands from the console and RCON did. On by default |
-| `pause-when-empty-seconds` | Pauses the world after this many seconds with nobody online. 60 by default, 0 or less never does |
+| `pause-when-empty-seconds` | Pauses the world after this many seconds with nobody online. 60 by default, 0 or less never does. [Deep sleep](../hosting.md#deep-sleep) shuts the server down instead |
 | `max-chained-neighbor-updates` | How many block updates one change may set off. 1000000 by default, below 0 is no limit |
 | `view-distance`, `simulation-distance` | How far players see, and how far the world runs, in chunks |
 | `network-compression-threshold`, `rate-limit` | Packets bigger than this are compressed; a player who sends more packets a second than `rate-limit` is kicked |
@@ -246,7 +246,7 @@ Neither `--dev` nor `compile-source-plugins` grants trust. Calcite checks trust 
 
 Plugins can give players resource packs in two ways. Players download both from the game's own port, so there's nothing to set up.
 
-**The pack made from plugins' `assets/` folders** is offered to every player who joins, separately from the server's `resource-pack`. A player can decline it. Calcite merges `assets/` from enabled plugins' bundles or source folders. If two plugins supply the same path, the last loaded wins and Calcite logs the conflict. A plugin reload replaces the pack if its contents change. Vanilla `/reload` doesn't rebuild it. To go without the pack, set `plugin-resource-pack-assets` to `false`.
+**The pack made from plugins' `assets/` folders** is offered to every player who joins, separately from the server's `resource-pack`. A player can decline it. Calcite merges `assets/` from enabled plugins' bundles or source folders. If two plugins supply the same path, the last loaded wins and Calcite logs the conflict. After a plugin reload or a hot restart, the players who are online get a new pack only if its contents changed. Vanilla `/reload` doesn't rebuild it. To go without the pack, set `plugin-resource-pack-assets` to `false`.
 
 **Packs a plugin publishes** while the server runs go to the players the plugin gives the address to. For plugin authors, see [Resource packs](../plugins/resource-packs.md).
 

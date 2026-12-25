@@ -15,7 +15,7 @@ Hur många platser ett inventarium har.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 68 | 1.0 | region, server | ingen | `core` | versionstålig |
+| 68 | 1.0 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_inventory_size(uint64_t ctx, uint64_t inventory);
@@ -33,7 +33,7 @@ Föremålsstacken på en plats.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 69 | 1.0 | region, server | ingen | `core` | versionstålig |
+| 69 | 1.0 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
@@ -52,7 +52,7 @@ Lägger en föremålsstack på en plats. Returnerar `denied` för en skrivskydda
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 70 | 1.0 | region, server | `world_write` | `core` | versionstålig |
+| 70 | 1.0 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot, const uint8_t* item_ptr, size_t item_len);
@@ -72,7 +72,7 @@ Ställer en skärm för kista, städ eller tratt i kö utan ett underliggande bl
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 71 | 1.0 | region, server | `virtual` | `virtual` | versionstålig |
+| 71 | 1.0 | region, server, live | `virtual` | `virtual` | versionstålig |
 
 ```c
 int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_t menu, const uint8_t* title_ptr, size_t title_len, uint64_t* out);
@@ -92,7 +92,7 @@ Bygger en föremålsstack, och kontrollerar dess datakomponenter mot deras codec
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 72 | 1.0 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
+| 72 | 1.0 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_item_make(uint64_t ctx, uint64_t item, int32_t count, const uint8_t* components_ptr, size_t components_len, uint8_t* out_ptr, size_t out_cap);
@@ -112,7 +112,7 @@ En datakomponent i en föremålsstack, med föremålets standardvärde om stacke
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 73 | 1.0 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
+| 73 | 1.0 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint64_t component, uint8_t* out_ptr, size_t out_cap);
@@ -131,7 +131,7 @@ Följ en väntande virtuell meny en gång under anropet som öppnar den. Bara ä
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 221 | 1.4 | region, server | `virtual` | `virtual` | versionstålig |
+| 221 | 1.4 | region, server, live | `virtual` | `virtual` | versionstålig |
 
 ```c
 int32_t calcite_v1_inventory_track_virtual(uint64_t ctx, uint64_t inventory, int64_t key, int64_t* out);
@@ -150,7 +150,7 @@ Redigera en kopia av de visade platserna i din öppna meny. Ändringarna tilläm
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 222 | 1.4 | region, server | `virtual` | `virtual` | versionstålig |
+| 222 | 1.4 | region, server, live | `virtual` | `virtual` | versionstålig |
 
 ```c
 int32_t calcite_v1_inventory_edit_virtual(uint64_t ctx, uint64_t player, int64_t view, uint64_t* out);
@@ -169,7 +169,7 @@ Ställ en stängning av din öppna meny i kö. Den börjar gälla efter ett lyck
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 223 | 1.4 | region, server | `virtual` | `virtual` | versionstålig |
+| 223 | 1.4 | region, server, live | `virtual` | `virtual` | versionstålig |
 
 ```c
 int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_t view);
@@ -188,7 +188,7 @@ Förbered en ny titel på en ändring av en spårad virtuell kista. Titel och pl
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 231 | 1.6 | region, server | `virtual` | `virtual` | versionstålig |
+| 231 | 1.6 | region, server, live | `virtual` | `virtual` | versionstålig |
 
 ```c
 int32_t calcite_v1_inventory_set_virtual_title(uint64_t ctx, uint64_t inventory, const uint8_t* title_ptr, size_t title_len);
@@ -207,7 +207,7 @@ Läs den här pluginens senast bekräftade tilldelningsnummer för avsändaren a
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 237 | 1.6 | region, server | `world_write` | `core` | versionstålig |
+| 237 | 1.6 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_grant_sequence(uint64_t ctx, uint64_t player, int64_t* out);
@@ -225,7 +225,7 @@ Förbered en allt-eller-inget-tilldelning till avsändarens 36 platser i snabbf�
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 238 | 1.6 | region, server | `world_write` | `core` | versionstålig |
+| 238 | 1.6 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* items_ptr, size_t items_len);
@@ -245,7 +245,7 @@ Ersätter den här pluginens visade beskrivning i en betraktares inventarium och
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 246 | 1.7 | region, server | ingen | `core` | versionstålig |
+| 246 | 1.7 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);
@@ -255,5 +255,25 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Betraktaren i den här regionen. |
 | `rows` | `bytes` | Ett NBT-compound från upp till 32 id:n med namnrymd till listor med upp till 16 ordagranna strängar, 256 UTF-8-byte per rad och 8192 byte totalt. En tom lista döljer beskrivningen. Tomma bytes rensar alla den här pluginens åsidosättningar för betraktaren. |
+
+Returnerar 0 vid framgång.
+
+## inventory_set_virtual_interactive
+
+Låter spelare flytta föremål i en virtuell meny som följs, under anropet som öppnar den. `put` och `take` har en bit för varje plats, den lägsta för plats 0: en plats kan ta emot föremål, lämna ut dem, göra båda delarna eller förbli låst som en knapp, vid varje klick som en kista godtar. Utan någon bit är det en meny med knappar, som utan det här anropet. `inventory_click` kommer fortfarande före ett klick och kan avbryta det. Därefter skickar `virtual_menu` `click` när föremålen har flyttats, även för ett klick som inte flyttade något, och `closed` med det som låg i platserna. De föremålen är pluginens, så den bör spara dem vid varje klick: när menyn stängs ges bara det markören håller tillbaka. `conflict` för en meny som inte följs, `unsupported` för ett städ, `bad_argument` för en bit efter den sista platsen, och `denied` för en annan plugins meny eller en som redan är öppen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 425 | 1.25 | region, server, live | `virtual` | `virtual` | versionstålig |
+
+```c
+int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | Inventariet som `inventory_open_virtual` returnerade. |
+| `put` | `u64` | Platserna som spelare får lägga föremål i. |
+| `take` | `u64` | Platserna som spelare får ta föremål ur. |
 
 Returnerar 0 vid framgång.

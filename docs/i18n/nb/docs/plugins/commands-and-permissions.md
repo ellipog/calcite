@@ -111,7 +111,7 @@ En spesifikasjon kan mer enn `@command`, for eksempel en sti på flere ord eller
 | `args` | En liste med argumentene, opptil 16. |
 | `optional_from` | Indeksen til det første argumentet som kan utelates, eller antallet argumenter hvis ingen kan utelates. |
 | `permission` | Noden kommandoen krever, eller en tom streng. |
-| `scope` | `"region"` hvis bare spillere skal kunne kjøre kommandoen, i regionen de er i. `"global"` hvis den skal kjøre i den globale instansen, også fra konsollen og RCON. |
+| `scope` | `"region"` hvis bare spillere skal kunne kjøre kommandoen, i regionen de er i. `"global"` hvis den skal kjøre i den globale instansen, også fra konsollen og RCON. `"live"` for det samme i pluginens [live-instans](live-instance.md#the-calls-it-gets). |
 | `replace` | En bool for en plugin med `whole_world`: ta `/<name>` selv om vanilla har navnet, slik kommandoen til en Bukkit-plugin gjør. Vanillas heter da `/minecraft:<name>`, og funksjoner beholder den som før. Calcites egne navn kan ikke tas. |
 
 Et kommandokall som returnerer `COMMAND_ANSWER_UNKNOWN`, sier at kommandoen ikke finnes for avsenderen, som får serverens eget svar på en ukjent kommando.
@@ -163,7 +163,7 @@ En `PermissionDefault` avgjør hvem som har noden som standard.
 | `default: Access.Op, level: n` | `op_level_1` til `op_level_4` | Operatører fra og med nivå `n`. Utelater du `level`, brukes 1. |
 | `default: Access.Nobody` | `nobody` | Ingen før en tillatelsesleverandør gir tilgang. |
 
-En plugin som tar rollen som tillatelsesleverandør, kan gi eller nekte enhver spiller tilgang til enhver node. Tar den ikke stilling, gjelder standarden. Se [Leverandører](providers.md). Bare operatører på nivå 4 har noder som ingen plugin har registrert.
+En plugin som tar rollen som tillatelsesleverandør, kan gi eller nekte enhver spiller tilgang til enhver node. Med `require-trusted-plugins=true` gjelder et ja fra en tillatelsesleverandør til en av Minecrafts kommandoer bare hvis pluginen også har `session_op`, mens et nei alltid gjelder. Tar den ikke stilling, gjelder standarden. Se [Leverandører](providers.md). Bare operatører på nivå 4 har noder som ingen plugin har registrert. En leverandør som tillater Minecrafts kommandoer, bør be om `session_op` i `plugin.toml`.
 
 En kommando med `requires` utelates fra treet som sendes til en spiller uten noden, og spilleren kan ikke kjøre den. Serveren sender et nytt tre når tilgangen endres. Det skjer når en node registreres, når en plugin lastes inn eller ut, når en tillatelsesleverandør melder fra med `permission_invalidate` eller når operatørnivået endres. Konsollen og RCON kan kjøre alle globale kommandoer uansett node, men ingen regionkommandoer.
 

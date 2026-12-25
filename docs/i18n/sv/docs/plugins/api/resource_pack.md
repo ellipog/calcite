@@ -11,11 +11,11 @@ Paket som en plugin publicerar medan servern kör, och adressen en spelare hämt
 
 ## resource_pack_publish
 
-Publicerar ett resurspaket som spelare kan hämta, utanför ticken. Calcite läser eller zippar det, kontrollerar att det är en zip med en `pack.mcmeta` i roten, beräknar dess hash och behåller en egen kopia, så senare ändringar i pluginens filer ändrar inte det som serveras. Paketet är uppe när återanropet körs, och förblir uppe tills det dras tillbaka, ersätts eller pluginen laddas ur. En direkt omladdning och en varm omstart behåller det. Publicera det igen efter en vanlig start. Publiceras samma namn igen ersätts paketet när det nya är klart, och det gamla ligger kvar om det misslyckas. Ingen spelare erbjuds paketet: ge dem adressen från `resource_pack_url`. Ett paket kan vara 64 MiB, och en plugin kan ha 128 paket på sammanlagt 512 MiB. Returnerar `denied` för en sökväg utanför mappen eller när 256 åtgärder redan pågår.
+Publicerar ett resurspaket som spelare kan hämta, utanför ticken. Calcite läser eller zippar det, kontrollerar att det är en zip med en `pack.mcmeta` i roten, beräknar dess hash och behåller en egen kopia, så senare ändringar i pluginens filer ändrar inte det som serveras. Paketet är uppe när återanropet körs, och förblir uppe tills det dras tillbaka, ersätts eller pluginen laddas ur. En direkt omladdning och en varm omstart behåller det. Publicera det igen efter en vanlig start. Publiceras samma namn igen ersätts paketet när det nya är klart, och det gamla ligger kvar om det misslyckas. Ingen spelare erbjuds paketet: ge dem adressen från `resource_pack_url`. Ett paket kan vara 250 MiB, det mesta en klient hämtar, och en plugin kan ha 128 paket på sammanlagt 1 GiB. Returnerar `denied` för en sökväg utanför mappen eller när 256 åtgärder redan pågår.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 249 | 1.8 | region, global, server | ingen | `resource_packs` | versionstålig |
+| 249 | 1.8 | region, global, server, live | ingen | `resource_packs` | versionstålig |
 
 ```c
 int32_t calcite_v1_resource_pack_publish(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t source, const uint8_t* data_ptr, size_t data_len, const uint8_t* file_name_ptr, size_t file_name_len, uint32_t callback, uint64_t* out);
@@ -37,7 +37,7 @@ Drar tillbaka ett av pluginens publicerade paket, eller alla. Från regionens sc
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 250 | 1.8 | region, global, server | ingen | `resource_packs` | versionstålig |
+| 250 | 1.8 | region, global, server, live | ingen | `resource_packs` | versionstålig |
 
 ```c
 int32_t calcite_v1_resource_pack_withdraw(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -55,7 +55,7 @@ Listar pluginens publicerade paket efter namn.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 251 | 1.8 | region, global, net, server | ingen | `resource_packs` | versionstålig |
+| 251 | 1.8 | region, global, net, server, live | ingen | `resource_packs` | versionstålig |
 
 ```c
 int32_t calcite_v1_resource_pack_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -69,7 +69,7 @@ Adressen en spelare hämtar ett av pluginens paket från. Den är `plugin-resour
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 252 | 1.8 | region, global, net, server | ingen | `resource_packs` | versionstålig |
+| 252 | 1.8 | region, global, net, server, live | ingen | `resource_packs` | versionstålig |
 
 ```c
 int32_t calcite_v1_resource_pack_url(uint64_t ctx, uint64_t connection, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);

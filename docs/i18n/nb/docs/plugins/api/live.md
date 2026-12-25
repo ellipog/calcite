@@ -1,0 +1,2387 @@
+---
+title: Live-instans
+description: Funksjonene i live-gruppen i calcite_v1.
+---
+
+# Live-instans
+
+Generert av tools/gen_plugin_abi.calx fra plugins/api/v1/calcite_v1.toml. Ikke rediger filen for hånd.
+
+Det en plugins live-instans kaller. Hver funksjon virker med en gang og ser det de før den gjorde. Posisjoner er i en hvilken som helst lastet chunk i en hvilken som helst verden. Der en av dem tar eller gir en stabel, er det kjøretids-ID-en til itemet som en `u32` i little-endian-format, antallet som en `i32` i little-endian-format, og deretter, når den har noen, komponentendringene som en binær NBT-compound uten navn, en fjernet komponent som `!` og ID-en. Ingen byte er en tom stabel. En komponent som ikke lar seg kode, utelates fra en stabel som gis, og et item som ikke er registrert, gjør den til en tom stabel. En posisjon mer enn 30 000 000 blokker ut langs x eller z, eller 20 000 000 langs y, og NBT med mer enn 496 nivåer er `bad_argument`. Det en annen plugin verner mot plugins med `world_guards_set`, gir `conflict`, eller false der funksjonen sier om noe ble endret. Pluginens egne entiteter og blokker der kan fortsatt endres, men nye kan ikke settes dit.
+
+## live_event
+
+Tar en callback pluginens blokker har til gode, utløst av pluginens egne endringer: målet som en `u64` i little-endian-format, og deretter inndataene. Verdenene kommer i rekkefølge, og innenfor en verden den eldste først. Blokken kan være en annen innen da. Gir 0 byte når ingen venter. De som ikke tas, kalles når kallet er over, og det gjør også en `fall_on` serveren venter på svaret fra. `drops` kommer før blokkens `remove` og besvares ikke her: pluginen dropper stablene selv. En rytter som forlot en av pluginens entiteter, kommer først, med 0 som mål, deretter `LiveCall`-verdien `entity_dismount` som en `u32` i little-endian-format og inndataene til den: `live_entity_place` setter rytteren et annet sted.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 301 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_event(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. Callbacken, eller ingenting.
+
+## live_block_get
+
+Blokktilstanden på en posisjon. Gir `not_found` når chunken ikke er ferdig lastet, og luft over eller under verdenen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 302 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_block_get(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `x` | `i32` | X-koordinat. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+
+Resultat: `u32`. Blokktilstandens kjøretids-ID.
+
+## live_blocks_read
+
+Alle blokktilstandene i en boks på høyst 4 096 blokker. Gir `not_found` når en av chunkene i den ikke er ferdig lastet.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 303 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_blocks_read(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | Boksen. |
+
+Resultat: `bytes`. Én `u32` i little-endian-format per blokktilstand, ordnet etter Y, deretter Z og så X.
+
+## live_block_set
+
+Setter blokktilstanden på en posisjon slik vanillas `setBlock` gjør med `flags`. Callbackene det utløser for pluginens egne blokker, venter i `live_event`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 304 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_block_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint32_t flags);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `x` | `i32` | X-koordinat. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+| `state` | `u32` | Blokktilstandens kjøretids-ID. |
+| `flags` | [`enum:BlockUpdate`](types.md#blockupdate) | Hvordan endringen skal utføres. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_block_break
+
+Ødelegger blokken på en posisjon slik vanillas `destroyBlock` gjør, med partikler og lyd.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 305 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_block_break(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t drop);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `x` | `i32` | X-koordinat. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+| `drop` | `bool` | Om den dropper det den gir når den ødelegges uten verktøy. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_block_update
+
+Varsler blokkene rundt en posisjon, eller klientene, om at den er endret.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 306 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_block_update(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t what, uint32_t side, uint32_t source);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `x` | `i32` | X-koordinat. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+| `what` | [`enum:LiveUpdate`](types.md#liveupdate) | Hvem som varsles. |
+| `side` | `u32` | Siden `what` viser til: 0 ned, 1 opp, 2 nord, 3 sør, 4 vest, 5 øst. |
+| `source` | `u32` | Blokktilstanden til blokken som ble endret. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_signal
+
+Et redstone-signal på en posisjon, 0 til 15.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 307 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_signal(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t what, uint32_t side);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `x` | `i32` | X-koordinat. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+| `what` | [`enum:LiveSignal`](types.md#livesignal) | Hvilket signal. |
+| `side` | `u32` | Siden `what` viser til: 0 ned, 1 opp, 2 nord, 3 sør, 4 vest, 5 øst. |
+
+Returnerer antallet. Signalet.
+
+## live_signal_set
+
+Setter redstone-signalene en av pluginens blokker gir fra nå av, i stedet for dem i tilstanden, til blokken er borte. Gir `bad_argument` for alle andre blokker. Oppdater blokkene rundt den etterpå.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 308 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_signal_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t weak, uint32_t strong, int32_t analog);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `x` | `i32` | X-koordinat. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+| `weak` | `u32` | `getSignal` for hver side, 4 biter hver, fra side 0 i de laveste. |
+| `strong` | `u32` | `getDirectSignal` for hver side, på samme måte. |
+| `analog` | `i32` | Det komparatorer leser av den, 0 til 15, eller -1 for ingenting. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_tick_schedule
+
+Planlegger en tick for blokken på en posisjon, slik `scheduleTick` gjør. En som allerede venter der for den blokken, blir som den er. `conflict` når en annen plugin beskytter den, med mindre blokken er pluginens egen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 309 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_tick_schedule(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t delay, int32_t priority);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `x` | `i32` | X-koordinat. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+| `delay` | `u32` | Om hvor mange tick, høyst 72 000. |
+| `priority` | `i32` | Prioriteten, -3 til 3, med den laveste først. 0 er normalt. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_block_entity_read
+
+De lagrede dataene til blokkentiteten på en posisjon. Gir `not_found` når det ikke er noen der.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 310 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_block_entity_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `x` | `i32` | X-koordinat. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+
+Resultat: `bytes`. En binær NBT-compound uten navn.
+
+## live_block_entity_write
+
+Setter dataene til blokkentiteten på en posisjon. Typen og plasseringen blir som de er. For en av pluginens blokkentiteter er `client` det klientene får, nå og sammen med chunken. For alle andre bestemmer vanilla.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 311 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_block_entity_write(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* saved_ptr, size_t saved_len, const uint8_t* client_ptr, size_t client_len, uint32_t send);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `x` | `i32` | X-koordinat. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+| `saved` | `bytes` | Det som lagres, en binær NBT-compound uten navn, eller ingenting for å la det være som det er. |
+| `client` | `bytes` | Det klientene får, en binær NBT-compound uten navn, eller ingenting for å la det være som det er. |
+| `send` | `bool` | Om spillerne som ser chunken, får det nå. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_chunk_state
+
+Hvor langt en chunk er lastet. Biter: 1 ferdig lastet, 2 blokkene ticker, 4 entitetene ticker.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 312 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_chunk_state(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `chunk_x` | `i32` | Chunkens X-koordinat. |
+| `chunk_z` | `i32` | Chunkens Z-koordinat. |
+
+Returnerer antallet. Bitene.
+
+## live_worlds
+
+Alle åpne verdener, med overworld først.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 313 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_worlds(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. Handlene deres, hver som en `u64` i little-endian-format.
+
+## live_world
+
+Tiden, været og høyden i en verden.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 314 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_world(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+
+Resultat: [`layout:LiveWorld`](types.md#liveworld). Verdenen slik den er nå.
+
+## live_clip
+
+Den første blokken eller væsken en linje treffer, slik `Level.clip` gjør det. Linjen går høyst 4096 blokker langs hver akse.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 315 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_clip(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `from` | [`layout:Vec3`](types.md#vec3) | Hvor den begynner. |
+| `to` | [`layout:Vec3`](types.md#vec3) | Hvor den slutter. |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | Hvilken form av hver blokk som teller. |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Hvilke væsker som teller. |
+
+Resultat: [`layout:LiveHit`](types.md#livehit). Det den traff.
+
+## live_collide
+
+Hvor langt en boks kan flytte seg, slik `Entity.collideBoundingBox` sier: mot blokker, verdensgrensen og faste entiteter, uten å gå opp trinn. Den flytter seg høyst 1000 blokker langs hver akse, og boksen og veien dens går over høyst 33 554 432 blokker.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 316 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_collide(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, const uint8_t* motion_ptr, size_t motion_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `box` | [`layout:Aabb`](types.md#aabb) | Boksen. |
+| `motion` | [`layout:Vec3`](types.md#vec3) | Hvor langt den skal. |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten som flytter seg, som boksen ikke stoppes av, eller 0. Nullhandlet er tillatt. |
+
+Resultat: [`layout:Vec3`](types.md#vec3). Hvor langt den kommer.
+
+## live_level_event
+
+Sender en nivåhendelse, `levelEvent`, til spillerne i nærheten av en posisjon.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 317 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_level_event(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t event, int32_t data, uint64_t except);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `x` | `i32` | X-koordinat. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+| `event` | `i32` | Hendelsens nummer. |
+| `data` | `i32` | Dataene. |
+| `except` | [`handle:player`](README.md#handles) | En spiller som ikke får den, eller 0. Nullhandlet er tillatt. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_destroy_progress
+
+Viser hvor langt ødeleggelsen av en blokk er kommet, `destroyBlockProgress`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 318 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_destroy_progress(uint64_t ctx, uint64_t world, int32_t breaker, int32_t x, int32_t y, int32_t z, int32_t progress);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `breaker` | `i32` | Hvem framdriften tilhører: nettverks-ID-en til en entitet, eller et eget tall fra pluginen under 0. |
+| `x` | `i32` | X-koordinat. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+| `progress` | `i32` | 0 til 9, eller -1 for å fjerne den. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_sound
+
+Spiller av en lyd på en posisjon for spillerne i nærheten, slik `Level.playSound` gjør.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 319 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_sound(uint64_t ctx, uint64_t world, uint64_t sound, uint32_t source, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, uint64_t except);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `sound` | [`handle:registry_entry`](README.md#handles) | Lydhendelsen. |
+| `source` | [`enum:SoundSource`](types.md#soundsource) | Hvilken voluminnstilling den følger. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Posisjonen. |
+| `volume` | `f32` | Volum. 1 er normalt. |
+| `pitch` | `f32` | Tonehøyde. 1 er normalt. |
+| `except` | [`handle:player`](README.md#handles) | En spiller som ikke får den, eller 0. Nullhandlet er tillatt. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_particles
+
+Viser partikler, slik `ServerLevel.sendParticles` gjør.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 320 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, float speed, int32_t count, uint32_t far, uint64_t only);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `particle` | `bytes` | Partikkelen som en binær NBT-compound uten navn: `type` og valgene, slik `/particle` leser dem. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Midtpunktet. |
+| `spread` | [`layout:Vec3`](types.md#vec3) | Spredningen langs hver akse. |
+| `speed` | `f32` | Farten. |
+| `count` | `i32` | Hvor mange, eller 0 for én som beveger seg langs `spread`. |
+| `far` | `bool` | Om spillere opptil 512 blokker unna ser dem, ikke 32. |
+| `only` | [`handle:player`](README.md#handles) | Den ene spilleren som skal se dem, eller 0 for alle i nærheten. Nullhandlet er tillatt. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_game_event
+
+Varsler sculk-sensorer og andre lyttere om en spillhendelse.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 321 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_game_event(uint64_t ctx, uint64_t world, const uint8_t* event_ptr, size_t event_len, const uint8_t* at_ptr, size_t at_len, uint64_t entity);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `event` | `str` | Spillhendelsens ID. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Posisjonen. |
+| `entity` | [`handle:entity`](README.md#handles) | Hvem som forårsaket den, eller 0. Nullhandlet er tillatt. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_explode
+
+Utløser en eksplosjon, slik `Level.explode` gjør. Chunker som ikke er lastet, regnes som luft.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 322 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_explode(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Midtpunktet. |
+| `power` | `f32` | Kraften, 4 for TNT. |
+| `fire` | `bool` | Om den etterlater ild. |
+| `blocks` | [`enum:LiveExplosion`](types.md#liveexplosion) | Hva den gjør med blokker. |
+| `source` | [`handle:entity`](README.md#handles) | Hvem som forårsaket den, eller 0. Nullhandlet er tillatt. |
+| `damage` | `str` | Skadetypens ID, eller ingenting for den en eksplosjon har selv. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_drops
+
+Det en blokk dropper, `Block.getDrops`, uten å ødelegge den.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 323 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_drops(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, const uint8_t* tool_ptr, size_t tool_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `x` | `i32` | X-koordinat. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+| `state` | `u32` | Kjøretids-ID-en til blokktilstanden som skal ødelegges der. |
+| `tool` | `bytes` | Stabelen den ødelegges med, eller ingenting. |
+| `entity` | [`handle:entity`](README.md#handles) | Hvem som ødelegger den, eller 0. Nullhandlet er tillatt. |
+
+Resultat: `bytes`. Stablene, hver med lengden foran som en `u32` i little-endian-format.
+
+## live_loot
+
+Trekker loot fra en loot table.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 324 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_loot(uint64_t ctx, uint64_t world, const uint8_t* table_ptr, size_t table_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* tool_ptr, size_t tool_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `table` | `str` | Loot tabelens ID. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Posisjonen. |
+| `tool` | `bytes` | Verktøyet for trekningen, en stabel, eller ingenting. |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten trekningen gjelder, eller 0. Nullhandlet er tillatt. |
+
+Resultat: `bytes`. Stablene, hver med lengden foran som en `u32` i little-endian-format.
+
+## live_light
+
+Lyset på en posisjon.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 325 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_light(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t kind);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `x` | `i32` | X-koordinat. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+| `kind` | [`enum:LiveLight`](types.md#livelight) | Hvilket lys. |
+
+Returnerer antallet. Lyset, 0 til 15.
+
+## live_biome
+
+Biomet på en posisjon.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 326 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_biome(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `x` | `i32` | X-koordinat. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+
+Resultat: `bytes`. Biomets ID.
+
+## live_survives
+
+Om en blokktilstand kan stå på en posisjon, `canSurvive`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 327 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_survives(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `x` | `i32` | X-koordinat. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+| `state` | `u32` | Blokktilstandens kjøretids-ID. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_entities
+
+Entitetene med bokser som berører en boks, slik `Level.getEntities` finner dem, uten tilskuere. Delene av en enderdrage kommer etter resten, sammen med `others`: `live_entity`, `live_entity_hurt`, `live_entity_attacked` og `live_explode` tar dem, og for alle andre funksjoner er de borte.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 328 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entities(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t what, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `box` | [`layout:Aabb`](types.md#aabb) | Boksen. |
+| `what` | [`enum:LiveEntities`](types.md#liveentities) | Hvilke typer, én eller flere biter. |
+
+Resultat: [`layouts:LiveEntity`](types.md#liveentity). Entitetene.
+
+## live_entity
+
+En entitet slik den er nå. Gir `not_found` når den er borte.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 329 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, også en spillers. |
+
+Resultat: [`layout:LiveEntity`](types.md#liveentity). Entiteten.
+
+## live_entity_by_uuid
+
+Entiteten med en UUID, også en spillers.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 330 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | UUID-en. |
+
+Resultat: [`handle:entity`](README.md#handles). Entiteten.
+
+## live_entity_spawn
+
+Legger en entitet til i en verden med en gang, slik `addFreshEntity` gjør. En entitetstype fra pluginen trenger ingen NBT.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 331 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_spawn(uint64_t ctx, uint64_t world, uint64_t kind, const uint8_t* at_ptr, size_t at_len, const uint8_t* nbt_ptr, size_t nbt_len, uint64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | Entitetstypen. |
+| `at` | [`layout:Location`](types.md#location) | Hvor. `world` i den leses ikke. |
+| `nbt` | `bytes` | Det `/summon` ville tatt, en binær NBT-compound uten navn, eller ingenting. |
+
+Resultat: [`handle:entity`](README.md#handles). Entiteten.
+
+## live_item_spawn
+
+Dropper en stabel som en item-entitet.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 332 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_item_spawn(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, const uint8_t* motion_ptr, size_t motion_len, const uint8_t* stack_ptr, size_t stack_len, int32_t delay, uint64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Posisjonen. |
+| `motion` | [`layout:Vec3`](types.md#vec3) | Farten. |
+| `stack` | `bytes` | Stabelen. |
+| `delay` | `i32` | Hvor mange tick den ikke kan plukkes opp, eller 32767 for alltid. |
+
+Resultat: [`handle:entity`](README.md#handles). Itementiteten.
+
+## live_entity_remove
+
+Tar en entitet ut av verdenen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 333 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_remove(uint64_t ctx, uint64_t entity, uint32_t how);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, ikke en spillers. |
+| `how` | [`enum:LiveRemove`](types.md#liveremove) | Hvordan den forsvinner. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_entity_place
+
+Flytter en entitet til en posisjon uten å se på det som er imellom.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 334 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_place(uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len, uint32_t how);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, også en spillers. |
+| `at` | [`layout:Location`](types.md#location) | Hvor, og hvilken vei den ser. `world` i den må være verdenen den er i, eller 0. |
+| `how` | [`enum:LivePlace`](types.md#liveplace) | Hvordan den kommer dit. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_entity_move
+
+Flytter en entitet et stykke, slik `Entity.move` gjør: den stoppes av det den møter, med virkningene av blokker og fall. Den flytter seg høyst 1000 blokker langs hver akse, og boksen og veien dens går over høyst 33 554 432 blokker.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 335 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_move(uint64_t ctx, uint64_t entity, uint32_t mover, const uint8_t* motion_ptr, size_t motion_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, ikke en spillers. |
+| `mover` | [`enum:LiveMover`](types.md#livemover) | Det som flytter den. |
+| `motion` | [`layout:Vec3`](types.md#vec3) | Hvor langt. |
+
+Resultat: [`layout:Vec3`](types.md#vec3). Hvor langt den kom.
+
+## live_entity_motion
+
+Setter farten til en entitet.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 336 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_motion(uint64_t ctx, uint64_t entity, const uint8_t* motion_ptr, size_t motion_len, uint32_t sync);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, også en spillers. |
+| `motion` | [`layout:Vec3`](types.md#vec3) | Farten, i blokker per tick. |
+| `sync` | `bool` | Om klientene får den nå, `hurtMarked`. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_entity_set
+
+Setter ett tall på en entitet.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 337 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_set(uint64_t ctx, uint64_t entity, uint32_t what, double value);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, også en spillers. |
+| `what` | [`enum:LiveField`](types.md#livefield) | Hvilket. |
+| `value` | `f64` | Verdien, 0 eller 1 for et som er sant eller usant. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_entity_read
+
+De lagrede dataene til en entitet, slik `/data get entity` viser dem.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 338 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_read(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, også en spillers. |
+
+Resultat: `bytes`. En binær NBT-compound uten navn.
+
+## live_entity_write
+
+Slår data sammen med dataene til en entitet, slik `/data merge entity` gjør.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 339 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_write(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, ikke en spillers. |
+| `nbt` | `bytes` | En binær NBT-compound uten navn. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_entity_kept
+
+Det pluginen har lagret på en entitet. For en entitet av en egen type er det det som er øverst i entitetens NBT, også fra `/summon`, strukturer og lagrede chunker, unntatt det alle entiteter lagrer, og verdiene til de synkroniserte dataene.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 340 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_kept(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, også en spillers. |
+
+Resultat: `bytes`. Den binære NBT-compounden uten navn som `live_entity_keep` satte, eller ingenting.
+
+## live_entity_keep
+
+Lagrer pluginens egne data på en entitet. De lagres sammen med entiteten: øverst i NBT-en dens når den er av en av pluginens egne typer, ellers under `calcite:` og pluginens ID i de egendefinerte dataene, `data`. I en egen entitet legges også nøkler alle entiteter lagrer, under `data`, og de med samme navn som de synkroniserte dataene utelates, siden `live_entity_slot` setter dem.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 341 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_keep(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, også en spillers. |
+| `nbt` | `bytes` | En binær NBT-compound uten navn, eller ingenting for ikke å lagre noe. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_entity_client
+
+Det en klient får av en entitet av pluginens type når den begynner å se den, etter entitetens egne pakker, fra nå av. Det lagres ikke. Spillere i nærheten av en ny entitet ser den idet `live_entity_spawn` legger den til: send nyttelasten til dem, `live_watchers`, selv.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 342 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_client(uint64_t ctx, uint64_t entity, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten. |
+| `channel` | `str` | Kanalen for egendefinerte nyttelaster den sendes på. |
+| `payload` | `bytes` | Nyttelasten. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_entity_slot
+
+Setter en plass i de synkroniserte dataene til en entitet av pluginens type.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 343 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_slot(uint64_t ctx, uint64_t entity, uint32_t slot, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten. |
+| `slot` | `u32` | Nummeret på plassen i `data` til entitetstypen, fra 0. |
+| `value` | `bytes` | Verdien, skrevet slik kodeken til plassen skriver den til nettverket. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_entity_hurt
+
+Skader en entitet, slik `hurtServer` gjør. `entity_damage`-håndtererne til andre plugins kan endre eller avbryte det, når vernene deres ikke avviser det først. En entitet av en plugins type får `hurt`-callbacken sin i stedet.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 344 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_hurt(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, float amount, uint64_t source, uint64_t direct);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, også en spillers. |
+| `damage` | `str` | Skadetypens ID. |
+| `amount` | `f32` | Hvor mye. |
+| `source` | [`handle:entity`](README.md#handles) | Hvem som står bak, eller 0. Nullhandlet er tillatt. |
+| `direct` | [`handle:entity`](README.md#handles) | Det som traff den, eller 0. Nullhandlet er tillatt. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_entity_ride
+
+Lar en entitet ri en annen, slik `startRiding` gjør. False når den ikke gjorde det, også når en annen plugin verner en av dem. Å stige av går også der.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 345 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_ride(uint64_t ctx, uint64_t entity, uint64_t vehicle, uint32_t force);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, også en spillers. |
+| `vehicle` | [`handle:entity`](README.md#handles) | Det den skal ri, eller 0 for å stige av. Nullhandlet er tillatt. |
+| `force` | `bool` | Om den får lov også når den ikke kunne av seg selv. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_entity_riders
+
+Entitetene som rir en entitet, i rekkefølgen deres.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 346 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_riders(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten. |
+
+Resultat: `bytes`. Handlene deres, hver som en `u64` i little-endian-format.
+
+## live_entity_stack
+
+Det en entitet holder eller har på seg, eller stabelen den er eller viser.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 347 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_stack(uint64_t ctx, uint64_t entity, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten. |
+| `slot` | [`enum:LiveSlot`](types.md#liveslot) | Hvor den er. |
+
+Resultat: `bytes`. Stabelen, eller ingenting.
+
+## live_entity_stack_set
+
+Setter det en entitet holder eller har på seg, eller stabelen den er eller viser. De som ser den, får det med en gang.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 348 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_stack_set(uint64_t ctx, uint64_t entity, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten. |
+| `slot` | [`enum:LiveSlot`](types.md#liveslot) | Hvor den er. |
+| `stack` | `bytes` | Stabelen, eller ingenting. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_watchers
+
+Spillerne som ser en entitet.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 349 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_watchers(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten. En spiller ser seg selv. |
+
+Resultat: `bytes`. Handlene deres, hver som en `u64` i little-endian-format.
+
+## live_chunk_watchers
+
+Spillerne som ser en chunk.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 350 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_chunk_watchers(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `chunk_x` | `i32` | Chunkens X-koordinat. |
+| `chunk_z` | `i32` | Chunkens Z-koordinat. |
+
+Resultat: `bytes`. Handlene deres, hver som en `u64` i little-endian-format.
+
+## live_player
+
+En spiller slik spilleren er nå.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 351 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_player(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+
+Resultat: [`layout:LivePlayer`](types.md#liveplayer). Spilleren.
+
+## live_player_stack
+
+En stabel i inventaret til en spiller.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 352 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_player_stack(uint64_t ctx, uint64_t player, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `slot` | `u32` | Plassen: 0 til 35 er inventaret med hotbaren først, 36 til 39 føtter, bein, bryst og hode, 40 den andre hånden. |
+
+Resultat: `bytes`. Stabelen, eller ingenting.
+
+## live_player_stack_set
+
+Setter en stabel i inventaret til en spiller.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 353 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_player_stack_set(uint64_t ctx, uint64_t player, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `slot` | `u32` | Plassen, som i `live_player_stack`. |
+| `stack` | `bytes` | Stabelen, eller ingenting. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_player_give
+
+Legger en stabel i inventaret til en spiller, `Inventory.add`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 354 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_player_give(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, uint32_t drop, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `stack` | `bytes` | Stabelen. |
+| `drop` | `bool` | Om det som ikke får plass, slippes ved føttene til spilleren. |
+
+Resultat: `bytes`. Det som ikke fikk plass og ikke ble sluppet, en stabel, eller ingenting.
+
+## live_player_cooldown
+
+Leser og setter hvor lenge en spiller ikke kan bruke et item.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 355 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_player_cooldown(uint64_t ctx, uint64_t player, uint32_t item, int32_t ticks);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `item` | `u32` | Itemets kjøretids-ID. |
+| `ticks` | `i32` | Hvor mange tick fra nå, eller -1 for å la det være som det er. |
+
+Returnerer antallet. Tickene som gjensto før kallet.
+
+## live_player_grant
+
+Gir en spiller et kriterium i et advancement.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 356 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_player_grant(uint64_t ctx, uint64_t player, const uint8_t* advancement_ptr, size_t advancement_len, const uint8_t* criterion_ptr, size_t criterion_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `advancement` | `str` | ID-en til advancementet. |
+| `criterion` | `str` | Kriteriet, eller ingenting for alle. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_player_stat_add
+
+Legger til i statistikken til en spiller.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 357 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_player_stat_add(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, int32_t amount);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `kind` | `str` | Statistikktypen, for eksempel `minecraft:used`. |
+| `name` | `str` | Det den teller, for eksempel `minecraft:stick`. |
+| `amount` | `i32` | Hvor mye som legges til. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_player_using
+
+Lar en spiller begynne eller slutte å bruke det hånden holder, så lenge itemet brukes, eller til pluginen stopper det når itemet ikke har noen egen tid.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 358 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_player_using(uint64_t ctx, uint64_t player, uint32_t hand, uint32_t on);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `hand` | `u32` | 0 for hovedhånden, 1 for den andre. |
+| `on` | `bool` | Om spilleren begynner. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_menu_open
+
+Åpner en meny fra pluginen for en spiller, og lukker den spilleren har åpen. `unsupported` når en tittel er gitt og klienten ikke kjenner menytypen. Det spilleren gjør i den, kommer som live-kallene `menu_click`, `menu_button` og `menu_close`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 359 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_menu_open(uint64_t ctx, uint64_t player, uint64_t menu, const uint8_t* title_ptr, size_t title_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `menu` | [`handle:registry_entry`](README.md#handles) | Menytypen. |
+| `title` | `bytes` | Tittelen, en binær tekstkomponent som NBT uten navn. Ingenting for ikke å sende noen pakke, for en plugin som sender sin egen. |
+
+Returnerer antallet. Vinduets nummer.
+
+## live_menu_slots
+
+Angir alt som er i menyen fra pluginen som en spiller har åpen. Klienten får det den ikke har.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 360 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_menu_slots(uint64_t ctx, uint64_t player, const uint8_t* stacks_ptr, size_t stacks_len, const uint8_t* carried_ptr, size_t carried_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `stacks` | `bytes` | Stabelen i hver plass, med lengden foran som en `u32` i little-endian-format. |
+| `carried` | `bytes` | Stabelen på markøren, eller ingenting. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_menu_slot
+
+Sender én stabel i menyen fra pluginen som en spiller har åpen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 361 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_menu_slot(uint64_t ctx, uint64_t player, int32_t slot, const uint8_t* stack_ptr, size_t stack_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `slot` | `i32` | Plassen, eller -1 for markøren. |
+| `stack` | `bytes` | Stabelen, eller ingenting. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_menu_number
+
+Sender ett av tallene i menyen fra pluginen som en spiller har åpen, `ContainerData`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 362 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_menu_number(uint64_t ctx, uint64_t player, uint32_t index, int32_t value);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `index` | `u32` | Hvilket. |
+| `value` | `i32` | Tallet, -32768 til 32767. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_menu_close
+
+Lukker menyen fra pluginen som en spiller har åpen, uten live-kallet `menu_close`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 363 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_menu_close(uint64_t ctx, uint64_t player);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_container
+
+Beholderen til blokken på en posisjon, for eksempel en kiste, med begge halvdelene av en dobbel. Gir `not_found` når det ikke er noen der.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 364 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_container(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `x` | `i32` | X-koordinat. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+
+Returnerer antallet. Antall plasser i inventaret.
+
+## live_container_read
+
+Det som er i plassene i en beholder.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 365 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_container_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `x` | `i32` | X-koordinat. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+
+Resultat: `bytes`. For hver plass med en stabel: nummeret og lengden på stabelen som `u32` i little-endian-format, og deretter stabelen.
+
+## live_container_set
+
+Setter en plass i en beholder, og varsler det som følger med på den. `conflict` når en annen plugin verner den, eller en av halvdelene til en dobbel kiste.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 366 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_container_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `x` | `i32` | X-koordinat. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+| `slot` | `u32` | Plassen. |
+| `stack` | `bytes` | Stabelen, eller ingenting. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_container_side
+
+Plassene i en beholder som kan nås fra en side.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 367 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_container_side(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `x` | `i32` | X-koordinat. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+| `side` | `u32` | Siden: 0 ned, 1 opp, 2 nord, 3 sør, 4 vest, 5 øst. |
+
+Resultat: `bytes`. Nummeret på hver plass, som en `u32` i little-endian-format.
+
+## live_container_may
+
+Om en stabel kan legges i en plass i en beholder, eller tas ut av den.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 368 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_container_may(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len, uint32_t side, uint32_t take);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `x` | `i32` | X-koordinat. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+| `slot` | `u32` | Plassen. |
+| `stack` | `bytes` | Stabelen. |
+| `side` | `u32` | Siden den går gjennom, eller 6 for ingen. |
+| `take` | `bool` | Om den tas ut. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_tag
+
+Det som er i en tagg.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 369 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_tag(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `registry` | `str` | Registeret, for eksempel `minecraft:item`. |
+| `tag` | `str` | Taggens ID, uten `#`. |
+
+Resultat: `bytes`. Kjøretids-ID-en til hver oppføring, som en `u32` i little-endian-format, i taggens rekkefølge.
+
+## live_resources
+
+Filene i datapackene i en mappe og mappene under den.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 370 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_resources(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `folder` | `str` | Mappen i hvert navnerom, for eksempel `recipe` eller `recipe/crafting`. |
+
+Resultat: `bytes`. ID-en til hver fil med mappen og filendelsen, for eksempel `create:recipe/crafting/shaft.json`, hver avsluttet med en nullbyte, sortert.
+
+## live_resource
+
+En fil fra datapackene, slik den høyeste pakken som har den, gir den.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 371 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_resource(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `id` | `str` | Filen, slik `live_resources` navngir den. |
+
+Resultat: `bytes`. Det som er i den.
+
+## live_item
+
+Standardkomponentene til et item.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 372 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_item(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `item` | `u32` | Itemets kjøretids-ID. |
+
+Resultat: `bytes`. En binær NBT-compound uten navn med hver komponent etter ID, slik datapacks skriver dem.
+
+## live_burn_time
+
+Hvor lenge et item brenner som drivstoff i en ovn, 0 når det ikke brenner.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 373 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_burn_time(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `stack` | `bytes` | Stabelen. |
+
+Returnerer antallet. Antall tick.
+
+## live_act
+
+Gjør det en spiller ville gjort med en stabel i hånden, uten en spiller: bruker den, eller ødelegger en blokk eller slår en entitet med den. Av håndtererne til andre plugins spørres bare de for `entity_damage` og `entity_heal`, og det vernene deres holder plugins unna, blir som det er: da er svaret 0 og stabelen slik den var. Ingen statistikk eller advancement kommer av det, det som drepes, gir ingen erfaring, og det står ikke i veien for en blokk det plasserer. En plugins blokk som brukes eller ødelegges, får ikke `use`, `before_break` eller `break`. Bruk som tar tid, som å spise eller spenne en bue, begynner bare: svaret er 1 og stabelen slik den var. Det en ødelagt blokk eller en drept mob dropper, ligger i verdenen, og `living_drops` kommer etter kallet.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 374 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `act` | [`layout:LiveAct`](types.md#liveact) | Hva som gjøres, hvor og av hvem. |
+| `stack` | `bytes` | Stabelen i hovedhånden, eller ingenting. |
+
+Resultat: `bytes`. Det som kom av det: 1 som en `u32` i little-endian-format når det gjorde noe, ellers 0, stabelen i hånden etterpå med lengden foran på samme måte, og slik også hver stabel som ville havnet i spillerens inventar.
+
+## live_stack_encode
+
+En stabel slik pakkene i spillet skriver den, `ItemStack.OPTIONAL_STREAM_CODEC`, for en nyttelast som inneholder en.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 375 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_stack_encode(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `stack` | `bytes` | Stabelen. |
+
+Resultat: `bytes`. Bytene til stabelen i en pakke.
+
+## live_stack_decode
+
+Leser en stabel slik pakkene i spillet skriver den. `bad_argument` når bytene ikke begynner med en.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 376 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_stack_decode(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `data` | `bytes` | Bytene, som kan fortsette etter stabelen. |
+
+Resultat: `bytes`. Hvor mange byte stabelen tok, som en `u32` i little-endian-format, og deretter stabelen.
+
+## live_stack_json
+
+Leser en stabel fra JSON slik datapacks skriver den, for eksempel resultatet av en oppskrift: `id`, `count` og `components`. `bad_argument` når den ikke kan leses.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 377 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_stack_json(uint64_t ctx, const uint8_t* json_ptr, size_t json_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `json` | `str` | JSON-en. |
+
+Resultat: `bytes`. Stabelen.
+
+## live_may_build
+
+Om en spiller får endre blokken på en posisjon i verdenen spilleren er i, `mayInteract`: den er utenfor spawnbeskyttelsen eller spilleren er operatør, den er innenfor verdensgrensen, og ingen plugins `world_guards_set` hindrer spilleren i å bygge eller ødelegge der. Spillmodusen teller ikke: den er `live_may_use` til for.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 378 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_may_build(uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `x` | `i32` | X-koordinat. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_craft
+
+Finner det et craftingrutenett lager, også med spillets spesielle oppskrifter: fyrverkeri, farging, reparasjoner og lignende. `not_found` når det ikke lager noe.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 379 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_craft(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen, der oppskrifter for kart finner kartene. |
+| `width` | `u32` | Hvor bredt rutenettet er, 1 til 16. |
+| `height` | `u32` | Hvor høyt det er, 1 til 16. |
+| `grid` | `bytes` | Stablene i det rad for rad, hver med lengden foran som en `u32` i little-endian-format. |
+
+Resultat: `bytes`. Oppskriftens ID med lengden foran som en `u32` i little-endian-format, deretter på samme måte det den lager, og så det én crafting etterlater i hver plass i rutenettet i stedet for itemet den tok, ingenting når det bare er brukt opp.
+
+## live_player_stacks
+
+Alle stablene i inventaret til en spiller.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 380 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_player_stacks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+
+Resultat: `bytes`. Stablene i plassene 0 til 40, slik `live_player_stack` nummererer dem, hver med lengden foran som en `u32` i little-endian-format.
+
+## live_block_shape
+
+Hva en blokktilstand ville blitt på en posisjon når blokken på en av sidene endrer form, `updateShape`. Ingenting settes, men tilstanden kan planlegge en tick der slik den ellers ville gjort.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 381 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_block_shape(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint32_t side);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `x` | `i32` | X-koordinat. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+| `state` | `u32` | Blokktilstanden. |
+| `side` | `u32` | Siden naboblokken er på: 0 ned, 1 opp, 2 nord, 3 sør, 4 vest, 5 øst. |
+
+Returnerer antallet. Blokktilstanden den blir.
+
+## live_block_entity_client
+
+Det klienter får av en hvilken som helst blokkentitet, `getUpdateTag`, med `id`. `not_found` når det ikke er noen der.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 382 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_block_entity_client(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `x` | `i32` | X-koordinat. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+
+Resultat: `bytes`. En NBT-compound uten navn.
+
+## live_portal_exit
+
+Hvor blokken til en nether-portal leder noe som går inn i den. Serveren laster chunker for det og lager portalen på den andre siden når det ikke finnes noen, og det kan den ikke gjøre under et kall: det første kallet gir `conflict` og får det slått opp når ticken avsluttes, før `tick_end`, og det samme kallet svarer på det i 100 tick etter det. `not_found` når den ikke leder noe sted.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 383 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_portal_exit(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen portalen er i. |
+| `x` | `i32` | Portalblokkens X. |
+| `y` | `i32` | Blokkens Y. |
+| `z` | `i32` | Blokkens Z. |
+| `side` | `u32` | Hvilken vei det som går inn, ser: 2 nord, 3 sør, 4 vest, 5 øst. |
+
+Resultat: [`layout:LivePortalExit`](types.md#liveportalexit). Hvor det kommer ut.
+
+## live_entity_effect
+
+Gir en levende entitet en effekt med en gang, også en spiller, `addEffect`, eller tar bort én eller alle, `removeEffect` og `removeAllEffects`. Svaret er om det endret effektene dens.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 384 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_effect(uint64_t ctx, uint64_t entity, const uint8_t* effect_ptr, size_t effect_len, int32_t ticks, int32_t amplifier, uint32_t flags);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten. |
+| `effect` | `str` | Effektens ID, eller ingenting for alle når `ticks` er 0. |
+| `ticks` | `i32` | Hvor lenge den varer, -1 for alltid, eller 0 for å ta den bort. |
+| `amplifier` | `i32` | Nivået minus én, 0 til 255. |
+| `flags` | `u32` | Biter: 1 omgivende, som fra en beacon, 2 partikler, 4 et ikon. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_fluid_tick
+
+Planlegger en tick for væsken på en posisjon, eller fjerner væsketickene som venter der. Ingenting skjer når det ikke er noen væske å ticke. `conflict` når en annen plugin beskytter den, med mindre blokken der er pluginens egen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 385 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_fluid_tick(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t delay);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `x` | `i32` | X-koordinat. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+| `delay` | `i32` | Om hvor mange tick, eller -1 for å fjerne dem som venter. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_scores
+
+Poengsummene i et mål på resultattavlen. `not_found` når det ikke finnes noe slikt mål.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 386 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_scores(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `objective` | `str` | Målets navn. |
+
+Resultat: `bytes`. Tittelen som en tekstkomponent i NBT uten navn med lengden foran som en `u32` i little-endian-format, og deretter for hver poengsum hvem den tilhører, navnet på en spiller eller UUID-en til en entitet, med lengden foran på samme måte, og poengsummen som en `i32` i little-endian-format.
+
+## live_objective_add
+
+Legger til et mål på resultattavlen: false når det finnes et med det navnet, som blir som det er. `not_found` for et ukjent kriterium.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 387 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_objective_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* criterion_ptr, size_t criterion_len, const uint8_t* title_ptr, size_t title_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `name` | `str` | Navnet. |
+| `criterion` | `str` | Det det teller, `dummy` for det som bare settes. |
+| `title` | `bytes` | Tittelen, en tekstkomponent som NBT uten navn, eller ingenting for å bruke navnet. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_score_set
+
+Setter en poengsum. `not_found` når det ikke finnes noe slikt mål, `conflict` for et med et kriterium spillet teller selv, som `health`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 388 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_score_set(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, int32_t value);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `objective` | `str` | Målets navn. |
+| `holder` | `str` | Hvem poengsummen tilhører: navnet på en spiller, eller en hvilken som helst annen tekst. |
+| `value` | `i32` | Poengsummen. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_player_stat_value
+
+Leser statistikken til en spiller, 0 for en som aldri er telt. `not_found` for en ukjent.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 389 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_player_stat_value(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `kind` | `str` | Statistikktypen, for eksempel `minecraft:custom` eller `minecraft:used`. |
+| `name` | `str` | Det den teller. |
+
+Returnerer antallet. Hvor mye den har telt.
+
+## live_text_resolve
+
+Setter inn det poengsummer, velgere og NBT i en tekstkomponent står for, `ComponentUtils.resolve`, slik en kommandoblokk på en posisjon ville gjort. `bad_argument` når en av dem ikke kan leses.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 390 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_text_resolve(uint64_t ctx, uint64_t world, const uint8_t* text_ptr, size_t text_len, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `text` | `bytes` | Teksten, en tekstkomponent som NBT uten navn. |
+| `x` | `i32` | X for blokken den er for. |
+| `y` | `i32` | Blokkens Y. |
+| `z` | `i32` | Blokkens Z. |
+
+Resultat: `bytes`. Teksten, en tekstkomponent som NBT uten navn.
+
+## live_entity_level
+
+Tar en entitet til en posisjon i en annen verden, `teleportTo`, også en spiller, av det den rir og med alt som rir den. Den kan ikke bruke en portal på en stund etterpå, `setPortalCooldown`. `not_found` når chunken der ikke er ferdig lastet, og `conflict` når en plugin avviser teleporteringen av en spiller eller entiteten allerede er i den verdenen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 391 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_level(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* at_ptr, size_t at_len, uint64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten. |
+| `world` | [`handle:world`](README.md#handles) | Den andre verdenen. |
+| `at` | [`layout:Location`](types.md#location) | Hvor. `world` i den leses ikke. |
+
+Resultat: [`handle:entity`](README.md#handles). Entiteten der. Ikke bruk handlet den hadde, mer: det er ugyldig, unntatt når det er en spillers.
+
+## live_entity_box
+
+Setter boksen til en entitet av pluginens type, `setBoundingBox`. Den følger med entiteten og beholder plasseringen i forhold til posisjonen dens til den settes på nytt. Det som leter etter entiteter i en boks, finner den bare når posisjonen dens er høyst 2 blokker fra de 16 blokker store seksjonene boksen berører, som i vanilla. Den lagres ikke.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 392 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_box(uint64_t ctx, uint64_t entity, const uint8_t* box_ptr, size_t box_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten. |
+| `box` | [`layout:Aabb`](types.md#aabb) | Boksen, i verdenen, over høyst 33 554 432 blokker. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_entity_seat
+
+Setter hvor føttene til en rytter er på en entitet av pluginens type, i stedet for setet. En som rir den allerede, er der med en gang, og hver tick fra da av, til det settes på nytt eller rytteren er av. Sett det før `live_entity_ride` for en som skal til å ri den.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 393 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_seat(uint64_t ctx, uint64_t vehicle, uint64_t rider, const uint8_t* offset_ptr, size_t offset_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `vehicle` | [`handle:entity`](README.md#handles) | Det den rir, eller skal til å ri. |
+| `rider` | [`handle:entity`](README.md#handles) | Rytteren, også en spillers. |
+| `offset` | [`layout:Vec3`](types.md#vec3) | Fra posisjonen til kjøretøyet til rytterens føtter, ikke rotert med kjøretøyet og uten fratrekk for hvordan rytteren holdes. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_entity_held
+
+Hvor høyt over føttene en entitet holdes av det den rir, `getVehicleAttachmentPoint`, rotert slik den er nå: et sete minus dette er der føttene er.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 394 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_held(uint64_t ctx, uint64_t rider, uint64_t vehicle, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `rider` | [`handle:entity`](README.md#handles) | Rytteren, også en spillers. |
+| `vehicle` | [`handle:entity`](README.md#handles) | Det den rir, eller skal ri. |
+
+Resultat: [`layout:Vec3`](types.md#vec3). Hvor langt.
+
+## live_entity_spawn_data
+
+Det klienter som kjenner typen, får i stedet for `add_entity` når de begynner å se en entitet av pluginens type: en egendefinert nyttelast der innholdet er det samme som i `add_entity`, med entitetens ID først, og deretter nyttelasten som gis her. Det lagres ikke. Spillere i nærheten av en entitet `live_entity_spawn` legger til, får pakkene dens når live-kallet er over, før nyttelaster det kallet sender, så sett dette rett etter det. De som ser den allerede, får ingenting.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 395 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_spawn_data(uint64_t ctx, uint64_t entity, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len, uint32_t when_seen);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten. |
+| `channel` | `str` | Kanalen for egendefinerte nyttelaster, eller ingenting for `add_entity` igjen. |
+| `payload` | `bytes` | Det som følger etter innholdet i `add_entity`. |
+| `when_seen` | `bool` | Om live-kallet `entity_seen` spørres om nyttelasten hver gang en spiller begynner å se den. Den som gis her, er da bare for dem som gjør det før dette live-kallet er over, og kan være tom. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_entity_numbered
+
+Entiteten med en nettverks-ID i en verden, også en spillers, `Level.getEntity`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 396 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_numbered(uint64_t ctx, uint64_t world, int32_t id, uint64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `id` | `i32` | Nettverks-ID-en. |
+
+Resultat: [`handle:entity`](README.md#handles). Entiteten.
+
+## live_entity_extra
+
+Gir en entitet som ikke er pluginens, en synkronisert verdi etter dem klassen dens har i vanilla, slik `defineId` i en mod gjør, eller setter den på nytt. Den sendes i en egen pakke når ticken avsluttes, hvis verdien er endret, til dem som ser entiteten, også spilleren den er på, og til dem som begynner å se den senere. Bare klienter som har pluginens entitetstyper, items eller blokker, får den. Den lagres ikke, og en entitet som drar til en annen verden, er en ny entitet.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 397 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_extra(uint64_t ctx, uint64_t entity, uint32_t place, uint32_t serializer, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, også en spillers. |
+| `place` | `u32` | Hvilken: 0 er den første etter den siste klassen dens har i vanilla. |
+| `serializer` | `u32` | Nettverks-ID-en til serialisereren, slik klientene nummererer dem. |
+| `value` | `bytes` | Verdien slik serialisereren skriver den, eller ingenting for ikke å sende den mer. De som har fått en, beholder den. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_entity_watch
+
+Ber om flere live-kall om vanillas entiteter av en type: en mob, minecart eller båt, eller items. Det gjelder til instansen er over. `entity_load` kommer også for dem som er der allerede, når dette kallet er over.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 398 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_watch(uint64_t ctx, uint64_t kind, uint32_t what);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `kind` | [`handle:registry_entry`](README.md#handles) | Entitetstypen, en av vanillas. |
+| `what` | `u32` | Biter fra `LiveWatch`, eller 0 for ingen. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_block_projectile
+
+Lar en blokk fra vanilla gjøre det den gjør når et prosjektil treffer den, `onProjectileHit`, slik en bjelle ringer og en chorus flower går i stykker. Svaret er om blokken er en av dem som reagerer på prosjektiler. Farten til prosjektilet, om det brenner og typen leses fra det. Ingen plugin får vite om det, verken med `projectile_hit` eller med en callback.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 399 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_block_projectile(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, const uint8_t* at_ptr, size_t at_len, uint64_t projectile, uint64_t owner);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `x` | `i32` | Blokkens X. |
+| `y` | `i32` | Blokkens Y. |
+| `z` | `i32` | Blokkens Z. |
+| `side` | `u32` | Siden det traff: 0 ned, 1 opp, 2 nord, 3 sør, 4 vest, 5 øst. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Hvor det traff. |
+| `projectile` | [`handle:entity`](README.md#handles) | Prosjektilet, i den verdenen. |
+| `owner` | [`handle:entity`](README.md#handles) | Hvem det tilhører, `getOwner`, eller 0. Nullhandlet er tillatt. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_entity_attacked
+
+Gjør det som følger når en levende entitet skader en annen, utenom selve skaden: angriperen er den som sist skadet den, `setLastHurtMob`, så angriperens tamme ulver går løs på den, og det offeret har på seg og angriperen holder, gjør det fortryllelsene deres gjør da, `EnchantmentHelper.doPostAttackEffects`, slik thorns skader tilbake. Kall den etter `live_entity_hurt` når svaret der var 1.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 400 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_attacked(uint64_t ctx, uint64_t victim, uint64_t attacker, uint64_t direct, const uint8_t* damage_ptr, size_t damage_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `victim` | [`handle:entity`](README.md#handles) | Det som ble skadet. |
+| `attacker` | [`handle:entity`](README.md#handles) | Hvem som står bak, eller 0. Nullhandlet er tillatt. |
+| `direct` | [`handle:entity`](README.md#handles) | Det som gjorde skaden, for eksempel et prosjektil, i verdenen til offeret, eller 0 når det er angriperen. Nullhandlet er tillatt. |
+| `damage` | `str` | Skadetypens ID. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_entity_event
+
+Sender en hendelse for en entitet til dem som ser den, også spilleren den gjelder, `broadcastEntityEvent`: 46 for partiklene til en teleportering, for eksempel. Bare klientene gjør noe med den.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 401 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_event(uint64_t ctx, uint64_t entity, uint32_t event);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten. |
+| `event` | `u32` | Hendelsens nummer, 0 til 127. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_tree
+
+Det et ungtre ville vokst til der, uten at det vokser: treet vokser i en egen verden, med blokken under ungtreet (jord for alt i `#minecraft:dirt`) overalt under det, de av samme slag blant de 8 rundt det ved siden av, og luft ellers, med tilfeldighetene fra verdenen, som går videre som om det hadde vokst. Podzol settes ikke noe sted. Det første kallet i en verden tar lengre tid, siden det lager det trærne vokser med.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 402 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_tree(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `x` | `i32` | Ungtreets X. |
+| `y` | `i32` | Blokkens Y. |
+| `z` | `i32` | Blokkens Z. |
+| `state` | `u32` | Kjøretids-ID-en til blokktilstanden. |
+
+Resultat: `bytes`. Hver blokk treet satte, slik den ble til slutt: X, Y og Z fra ungtreet, hver som en `i32` i little-endian-format, og tilstanden, en `u32` i little-endian-format. Luft der ungtrærne det vokste fra, sto. Ingenting når det ikke vokste noe.
+
+## live_entity_through
+
+Slipper en entitet gjennom en blokk, så den ikke kolliderer med den. Det er én blokk om gangen, og det lagres ikke.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 403 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_through(uint64_t ctx, uint64_t entity, int32_t x, int32_t y, int32_t z, uint32_t on);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, også en spillers. |
+| `x` | `i32` | Blokkens X. |
+| `y` | `i32` | Blokkens Y. |
+| `z` | `i32` | Blokkens Z. |
+| `on` | `bool` | False for ingen blokk, uansett hvor den forrige var. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_dispense
+
+Slipper ut ett item fra en stabel slik en dispenser der ville gjort, etter itemets `minecraft:dispense_behavior`, uten en dispenser: med lyden og røyken. `not_found` når chunkene rundt ikke er lastet, og `conflict` når en annen plugin verner plassen foran. Plugins spørres ikke om sine egne items.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 404 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_dispense(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `x` | `i32` | Dispenserens X. |
+| `y` | `i32` | Blokkens Y. |
+| `z` | `i32` | Blokkens Z. |
+| `state` | `u32` | Kjøretids-ID-en til blokktilstanden, der `facing` sier hvilken vei. |
+| `stack` | `bytes` | Stabelen. |
+
+Resultat: `bytes`. Stabelen etterpå: ett item færre, slitt, det den er blitt til, eller som før når det ikke skjedde noe. Det den ellers etterlater, for eksempel en tom bøtte fra en stabel med flere, kastes ut foran.
+
+## live_entity_block_effects
+
+Lar blokker virke på en av pluginens egne entiteter, `applyEffectsFromBlocks`, fra der den var da den siste ticken begynte til der den er: portaler, spindelvev, boblesøyler, pudret snø, honning, trykkplater, snubletråder, ild og vann, og pluginenes `inside` og `step_on`. For en entitet pluginen flytter, én gang per tick etter flyttingen. En portal tar den gjennom i den neste ticken dens. En entitet uten fysikk møter ingen av dem.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 405 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_block_effects(uint64_t ctx, uint64_t entity, uint32_t alive, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten. |
+| `alive` | `bool` | Om den regnes som en levende entitet, som trykkplater av stein, bærbusker, leirbål og magmablokker virker på. |
+
+Resultat: `bytes`. Det som ville skadet den, i rekkefølge: hver er kjøretids-ID-en til en skadetype, en `u32` i little-endian-format, og hvor mye, en `f32` i little-endian-format. Den blir ikke skadet av det, og `fire_ticks` settes og slukkes, men telles ikke ned. Begge deler må pluginen gjøre selv.
+
+## live_may_build_as
+
+`live_may_build` for noen som ikke trenger å være på serveren, etter UUID: om de er operatør eller posisjonen er utenfor spawnbeskyttelsen, og innenfor verdensgrensen og verdenens høyde, der ingen plugins `world_guards_set` hindrer dem i å bygge eller ødelegge.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 406 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_may_build_as(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, int32_t x, int32_t y, int32_t z);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | UUID-en deres. |
+| `x` | `i32` | X-koordinat. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_block_boxes
+
+Gir en av pluginens blokker egne bokser der den står, i stedet for `collision` og `outline` i tilstanden: det som beveger seg, stoppes av dem, prosjektiler treffer dem, og linjer som følger omriss, også fra `live_clip`, treffer dem. Har tilstanden en tom `collision`, er de bare `outline`, og ingenting som beveger seg, stoppes av dem, heller ikke prosjektiler. For en blokk som har `own_shape` i definisjonen, ellers `unsupported`. De forsvinner med blokken, blokkentiteten eller chunken, og lagres ikke og sendes ikke til klienter. Sett dem når blokkentiteten lastes, og når det som bestemmer dem, endres. Det som står på eller henger fra blokken, følger fortsatt `support`. `not_found` når chunken ikke er lastet.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 407 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_block_boxes(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* boxes_ptr, size_t boxes_len, uint32_t set);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `x` | `i32` | X-koordinat. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+| `boxes` | `bytes` | Opptil 64 bokser, hver med `x0`, `y0`, `z0`, `x1`, `y1`, `z1` som `f32` i little-endian-format i sekstendedeler av en blokk, fra -16 til 32. Ingen for en blokk ingenting treffer. |
+| `set` | `bool` | False for å gå tilbake til formen i tilstanden, uten bokser. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_may_use
+
+Om spillmodusen til en spiller lar spilleren bruke en stabel på en blokk eller ødelegge blokken med den, `mayUseItemAt` og `blockActionRestricted`: alltid når spilleren får bygge, og ellers, i adventure mode, når `can_place_on` eller `can_break` på stabelen har blokken. En tilskuer ødelegger ingenting. Spawnbeskyttelsen og verdensgrensen hører til `live_may_build`. `not_found` når chunken ikke er lastet.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 408 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_may_use(uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len, uint32_t breaks);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `x` | `i32` | X for selve blokken, ikke for stedet ved siden av den. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+| `stack` | `bytes` | Stabelen, eller ingenting for en tom hånd. |
+| `breaks` | `bool` | Om det er for å ødelegge blokken, ellers for å bruke stabelen på den. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_entity_swing
+
+Svinger armen til en spiller, en mob eller et rustningsstativ for dem som ser dem, `swing` med `SwingAnimation.DEFAULT`. Som i vanilla sendes ingenting mens et tidligere sving er i den første halvdelen, og heller ikke for en spiller der itemet i den hånden har `swings` false. Angrepsstyrken til spilleren blir som den er. `bad_argument` for det som ikke er levende.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 409 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t to_self);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Hvem sin arm. |
+| `hand` | `u32` | Hånden: 0 hovedhånden, 1 den andre. |
+| `to_self` | `bool` | Om spillerens egen klient også får vite det, for et sving den ikke begynte selv. Leses ikke for andre. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_map
+
+Det et kart har. `not_found` for et uten data.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 410 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_map(uint64_t ctx, int32_t map, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `map` | `i32` | Kartets ID, `minecraft:map_id` på en stabel. |
+
+Resultat: [`layout:LiveMap`](types.md#livemap). Kartet.
+
+## live_map_mark
+
+Setter et merke på et kart, eller endrer det pluginen har med den nøkkelen. Svaret er om det vises, som det gjør innenfor 63 piksler fra midten av kartet. Et som er lenger ute, beholdes også. Det lagres sammen med kartet, også så lenge pluginen er borte, og vises mens pluginen er lastet. En kopi et kartbord låser, har det også, men ikke en det zoomer ut. En klient uten oppføringen for pluginens type får det ikke. `not_found` for et kart uten data.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 411 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_map_mark(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len, uint64_t kind, double x, double z, const uint8_t* label_ptr, size_t label_len, const uint8_t* data_ptr, size_t data_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `map` | `i32` | Kartets ID. |
+| `key` | `str` | Merkets nøkkel, 1 til 256 byte. Nøklene til andre plugins er adskilt. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | Hvordan det ser ut, en oppføring i `map_decoration_type`, pluginens eller vanillas. |
+| `x` | `f64` | X i verdenen. |
+| `z` | `f64` | Z i verdenen. |
+| `label` | `bytes` | Navnet under det, en tekstkomponent som NBT uten navn, eller ingenting. |
+| `data` | `bytes` | Opptil 32 768 byte av pluginens egne data, som `map_mark_check` og `live_map_mark_data` gir tilbake. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_map_unmark
+
+Tar et av pluginens merker bort fra et kart. Svaret er om det fantes et med den nøkkelen. `not_found` for et kart uten data.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 412 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_map_unmark(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `map` | `i32` | Kartets ID. |
+| `key` | `str` | Merkets nøkkel. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_map_mark_data
+
+Pluginens egne byte for et av merkene sine. `not_found` når kartet ikke har et slikt merke, eller ingen data.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 413 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_map_mark_data(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `map` | `i32` | Kartets ID. |
+| `key` | `str` | Merkets nøkkel. |
+
+Resultat: `bytes`. Det `live_map_mark` fikk sist.
+
+## live_data_fix
+
+Oppdaterer én verdi fra en eldre versjon av spillet til denne, slik serveren gjør med sine egne lagrede verdener. `kind` er `structure` for en hel strukturmal, `DataFixTypes.STRUCTURE`, `text_component` for én tekst, `block_state` for én blokktilstand, `Name` og `Properties`, eller `item_stack` for én stabel med det den inneholder. En verdi som er like ny som denne versjonen, kommer tilbake slik den var, og det samme gjør det bare en mod kjenner til. `not_found` for et annet slag, `bad_layout` når bytene ikke er NBT, og `bad_argument` når verdien ikke kan leses som slaget sitt.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 418 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_data_fix(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* nbt_ptr, size_t nbt_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `kind` | `str` | `structure`, `text_component`, `block_state` eller `item_stack`. |
+| `nbt` | `bytes` | Verdien, NBT uten navn. |
+| `version` | `i32` | Dataversjonen den ble lagret med, `DataVersion`. |
+
+Resultat: `bytes`. Verdien slik denne versjonen har den, NBT uten navn.
+
+## live_block_placed
+
+Gjør det blokken på en posisjon gjør etter at den er plassert, `Block.setPlacedBy` uten noen som plasserte den: den andre halvdelen av en seng eller dør, witheren til et ferdig mønster, linjen til en snubletråd, strømmen til en kommandoblokk. Kall den etter `live_block_set`. En blokk som ikke har noe å gjøre da, gjør ingenting. `conflict` når en annen plugin verner posisjonen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 419 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_block_placed(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `x` | `i32` | X-koordinat. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+| `stack` | `bytes` | Stabelen den plasseres fra, eller ingenting. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_guarded
+
+Om det andre plugins verner med `world_guards_set`, hindrer denne pluginen i å endre en posisjon: blokken, det den inneholder, og entitetene i den, som `live_block_set`, `live_container_set`, `live_entity_remove` og lignende blir nektet der. En plugin som flytter noe med to kall, spør først, ellers gir den fra seg det den ikke fikk tatt. Halvparten av en dobbel kiste regnes som vernet når en av halvdelene er det. Pluginens egne vern teller ikke. Sine egne entiteter, og det dens egne blokker inneholder, kan den endre selv der dette gir 2. Chunken trenger ikke å være lastet.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 421 | 1.22 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_guarded(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `x` | `i32` | X-koordinat. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+
+Resultat: `u32`. 0 når ingen vern hindrer pluginen i å endre noe i verdenen, så den ikke trenger å spørre om andre posisjoner før det neste kallet; 1 når noen gjør det, men ikke her; 2 når noen gjør det her.

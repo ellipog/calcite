@@ -82,7 +82,7 @@ Sender en pakke pluginen har laget, over en tilkobling.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 126 | 1.0 | region, global, net, server | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+| 126 | 1.0 | region, global, net, server, live | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
 
 ```c
 int32_t calcite_v1_packet_send(uint64_t ctx, uint64_t connection, uint32_t state, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
@@ -154,7 +154,7 @@ Sender en egendefinert nyttelast på en registrert kanal. I regionale og globale
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 130 | 1.0 | region, global, net, server | `modded_clients` | `modded_clients` | versjonsuavhengig |
+| 130 | 1.0 | region, global, net, server, live | `modded_clients` | `modded_clients` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_custom_payload_send(uint64_t ctx, uint64_t connection, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -233,7 +233,7 @@ Avgjør en innlogging håndtert av en autentiseringsleverandør. Bruk tilkobling
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 134 | 1.0 | net, global, server | `auth` | `providers` | versjonsuavhengig |
+| 134 | 1.0 | net, global, server, live | `auth` | `providers` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t accept, const uint8_t* profile_ptr, size_t profile_len);
@@ -253,7 +253,7 @@ Slår av eller på én av pluginens avlyttinger av pakker til klienten. Endringe
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 160 | 1.0 | global, region, net, server | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+| 160 | 1.0 | global, region, net, server, live | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
 
 ```c
 int32_t calcite_v1_packet_intercept_for(uint64_t ctx, uint64_t subscription, uint64_t connection, uint32_t on);
@@ -312,7 +312,7 @@ Sender en rå protokollramme på en tilkobling denne pluginen har tatt over med 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 208 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+| 208 | 1.3 | net, global, server, live | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
 
 ```c
 int32_t calcite_v1_frame_emit(uint64_t ctx, uint64_t connection, uint32_t direction, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
@@ -333,7 +333,7 @@ Leser denne pluginens private bytebuffer per tilkobling lagret på `connection`,
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 209 | 1.3 | net, region, global, server | ingen | `core` | versjonsuavhengig |
+| 209 | 1.3 | net, region, global, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_connection_state_read(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -351,7 +351,7 @@ Lagrer denne pluginens private bytebuffer per tilkobling på `connection` (oppti
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 210 | 1.3 | net, region, global, server | ingen | `core` | versjonsuavhengig |
+| 210 | 1.3 | net, region, global, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_connection_state_write(uint64_t ctx, uint64_t connection, const uint8_t* data_ptr, size_t data_len);
@@ -389,7 +389,7 @@ Returnerer metadata for `connection` som en navnløs binær NBT-compound med `ha
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 212 | 1.3 | net, region, global, server | ingen | `core` | versjonsuavhengig |
+| 212 | 1.3 | net, region, global, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_connection_info(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -407,7 +407,7 @@ Kobler fra `connection` på en ryddig måte med `reason`, og sender riktig frako
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 213 | 1.3 | net, global, server | `raw_packets` | `core` | versjonsuavhengig |
+| 213 | 1.3 | net, global, server, live | `raw_packets` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_connection_disconnect(uint64_t ctx, uint64_t connection, const uint8_t* reason_ptr, size_t reason_len);
@@ -426,7 +426,7 @@ Slår på AES-128-CFB8-transportkryptering på en tilkobling tatt over med `conn
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 214 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+| 214 | 1.3 | net, global, server, live | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
 
 ```c
 int32_t calcite_v1_connection_set_encryption(uint64_t ctx, uint64_t connection, const uint8_t* keys_ptr, size_t keys_len);
@@ -445,7 +445,7 @@ Setter zlib-komprimering på en tilkobling tatt over med `connection_translate`,
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 215 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+| 215 | 1.3 | net, global, server, live | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
 
 ```c
 int32_t calcite_v1_connection_set_compression(uint64_t ctx, uint64_t connection, int32_t threshold);
@@ -464,7 +464,7 @@ Fullfører innlogging for en tilkobling tatt over med `connection_translate` og 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 216 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+| 216 | 1.3 | net, global, server, live | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
 
 ```c
 int32_t calcite_v1_connection_login_complete(uint64_t ctx, uint64_t connection, const uint8_t* profile_ptr, size_t profile_len);
@@ -583,5 +583,45 @@ int32_t calcite_v1_connection_resend(uint64_t ctx, uint64_t connection);
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `connection` | [`handle:connection`](README.md#handles) | Gjeldende tilkobling, tatt av denne pluginen. |
+
+Returnerer 0 når kallet lykkes.
+
+## pack_registry_send
+
+Sender en klient i konfigurasjon et datapakkeregister fra moden dens, som klienten venter å få fra enhver server: et en mod legger til i `RegistryDataLoader.SYNCHRONIZED_REGISTRIES`. Oppføringene er `.json`-filene i `data/<namespace>/<folder>/` i datapakkene som er slått på, og i mappene under den. ID-en til en fil er `<namespace>:<path>` uten `.json`. Filen i den siste pakken med hver ID gjelder, og klienten får dem sortert etter ID, med JSON-en som NBT. Felter som er null, utelates. En fil som ikke kan sendes, logges og utelates: en som ikke er JSON, har null i en liste eller er over 1 MiB. Uten filer får klienten et tomt register. Det sendes når kallet er ferdig, i rekkefølge med de egendefinerte dataene fra kallet, og én gang per konfigurasjon, uansett hvor mange ganger det kalles. `bad_argument` for et navn eller en mappe som ikke kan være det, `wrong_phase` utenfor konfigurasjonen og `denied` for et register serveren sender selv.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 420 | 1.22 | net | `modded_clients` | `modded_clients` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* folder_ptr, size_t folder_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Tilkoblingen. |
+| `registry` | `str` | Navnet på registeret, for eksempel `mymod:gem_type`. |
+| `folder` | `str` | Mappen i hvert navnerom, for eksempel `mymod/gem_type`. |
+
+Returnerer 0 når kallet lykkes.
+
+## connection_resend_chunk
+
+Sender en oversatt klient én chunk den har, én gang til, for en som er bedre tjent med chunken enn med det som endret seg i den. Et spill til og med 1.13.2 regner for eksempel ut lyset for hver blokk i en `section_blocks_update` selv, og står stille når det kommer et stort gulv høyt over bakken. Etter et vellykket kall går chunken før dem `connection_resend` har satt i kø, på plassen de chunkene klienten ennå ikke har fått, lar være igjen, så snart lyset har fått med seg det som endret seg før kallet, som oftest innen noen få ticks. Den er en `level_chunk_with_light` med det chunken inneholder når den sendes, og når pluginen som en frame som alle andre. Klienten beholder chunken imens, så det som endrer og beveger seg i den, sendes som før. Bes det om en chunk igjen mens den venter, går den høyst to ganger, den siste med alt fra før det siste kallet. Når 1024 av dem venter, gjør én til at alle chunkene klienten har, sendes, slik `connection_resend` gjør. Ingenting sendes for en klienten ikke har, eller en mer enn 33 fra spilleren langs en av aksene. Gir `bad_argument` for en chunk utenfor verdenen, `denied` i `PRIORITY_OBSERVE` eller hvis denne pluginen ikke tok tilkoblingen med `connection_translate`, `wrong_phase` utenfor play og ved `closed`, `accepted` og autentiseringsleverandørkall, og `stale_handle` for en annen tilkobling.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 426 | 1.26 | net | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+
+```c
+int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Gjeldende tilkobling, tatt av denne pluginen. |
+| `chunk_x` | `i32` | Chunkens X-koordinat, blokkens X delt på 16 og rundet ned. |
+| `chunk_z` | `i32` | Chunkens Z-koordinat. |
 
 Returnerer 0 når kallet lykkes.
