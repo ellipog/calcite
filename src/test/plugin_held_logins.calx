@@ -104,7 +104,8 @@ pub fn early(ctx: NetCtx, e: Event) ! AbiError {
 
 @on("login_profile", priority: Priority.Late)
 pub fn late(ctx: NetCtx, e: Event) ! AbiError {
-    try ctx.log(LOG_LEVEL_INFO, "late {text(e, "name")} {text(e, "hold")} {try ctx.event_cancelled()}")
+    let has_left = if text(e, "left") == "1b" { " left" } else { "" }
+    try ctx.log(LOG_LEVEL_INFO, "late {text(e, "name")} {text(e, "hold")} {try ctx.event_cancelled()}{has_left}")
 }
 "#
 
@@ -322,18 +323,56 @@ fn exercise(dir: String, runtime: String) {
     let fays_log = rig.server.take_logs().map(|e| e.message.copy())
     assert(fays_log.any(|l| l.contains("Fay") and l.ends_with(": 1")), "Fay is told: {fays_log}")
 
-    // Somebody who leaves while they wait is gone, and letting go of them does nothing.
-    let gone = rig.hello(String("Hugo"))
+    // Somebody who leaves while they wait is gone, and the event still runs to its end once it's let go of. If
+    // they're back meanwhile, that login is another: neither goes on for the other, whichever is let go of first.
+    for is_old_first in [true, false] {
+        let gone = rig.hello(String("Hugo"))
+        rig.tick_n(3)
+        let left = cut(told(mut rig)).1
+        rig.net.close(rig.clients[gone].conn)
+        rig.clients[gone].closed = true
+        rig.settle()
+        rig.tick()
+        let back = rig.hello(String("Hugo"))
+        rig.tick_n(3)
+        let (again, theirs_now) = cut(told(mut rig))
+        check(again, ["early Hugo", "keeper Hugo 0 0b"], "back, and asked about from the start")
+        assert(theirs_now != left, "it's another connection")
+        for is_old in [is_old_first, not is_old_first] {
+            let raw = if is_old { left.copy() } else { theirs_now.copy() }
+            let let_go = answer(mut rig, "keeper:free {raw}")
+            assert(let_go.contains("done."), "Hugo, the old login {is_old}: {let_go}")
+            if is_old { rig.tick_n(3) } else { rig.until_finished(back) }
+            let (heard, which) = cut(told(mut rig))
+            let end = if is_old { " left" } else { "" }
+            check(heard, ["keeper Hugo 1 0b", "late Hugo 0b false{end}"], "Hugo's, the old login {is_old}")
+            assert(which == raw, "that one goes on, the old login {is_old}")
+            assert(is_waiting(rig, back) == (is_old and is_old_first), "only their own login lets them in, the old login {is_old}")
+        }
+        assert(not rig.clients[back].closed, "Hugo is in")
+        // It's over, so it's nobody's to let go of any more.
+        let late = answer(mut rig, "keeper:free {left}")
+        assert(late.contains("refused stale_handle."), "of one that's over: {late}")
+        check(told(mut rig), [], "nobody's asked about them again")
+        rig.net.close(rig.clients[back].conn)
+        rig.clients[back].closed = true
+        rig.settle()
+        rig.tick_n(3)
+    }
+
+    // One nobody lets go of is forgotten in the end.
+    let nora = rig.hello(String("Nora"))
     rig.tick_n(3)
-    let left = cut(told(mut rig)).1
-    rig.net.close(rig.clients[gone].conn)
-    rig.clients[gone].closed = true
+    let noras = cut(told(mut rig)).1
+    rig.net.close(rig.clients[nora].conn)
+    rig.clients[nora].closed = true
     rig.settle()
-    rig.tick()
-    let late = answer(mut rig, "keeper:free {left}")
-    assert(late.contains("refused stale_handle."), "of one who left: {late}")
-    rig.tick_n(3)
-    check(told(mut rig), [], "nobody's asked about them")
+    rig.tick_n(1000)
+    assert(rig.server.left_held() == 1, "it's kept for a time")
+    rig.tick_n(110)
+    assert(rig.server.left_held() == 0, "and no longer")
+    assert(answer(mut rig, "keeper:free {noras}").contains("refused stale_handle."), "Nora is forgotten")
+    check(told(mut rig), [], "nobody's asked about Nora")
 
     // Nobody waits longer than a login may take, and the log says whose fault it is.
     _ = rig.server.take_logs()

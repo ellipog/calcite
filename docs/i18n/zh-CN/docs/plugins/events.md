@@ -191,7 +191,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"status_ping"` | 是 | `connection`、`protocol`*、`motd`*、`online`*、`max_players`*、`version_name`*、`sample`*、`hide_players`*、`icon`*?、`contact`* |
 | `"pre_auth"` | 是 | `connection`、`name`、`address`、`reason`* |
 | `"configuration_start"` | 否 | `connection`、`player` |
-| `"login_profile"` | 是 | `connection`, `player`, `address`, `transferred`, `name`*, `uuid`*, `properties`*, `reason`*, `hold`* |
+| `"login_profile"` | 是 | `connection`, `player`, `address`, `transferred`, `name`*, `uuid`*, `properties`*, `reason`*, `hold`*, `left` |
 | `"player_login"` | 是 | `connection`、`player`、`address`、`transferred`、`reason`* |
 | `"player_entering"` | 是 | `connection`、`player`、`address`、`transferred`、`reason`*、`waived`? |
 | `"resource_pack_status"` | 否 | `connection`?、`player`?、`pack`、`action` |
@@ -210,7 +210,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 `"player_entering"` 是拒绝玩家的最后机会。它在玩家的配置阶段完成之后、加入之前触发，作用与 `"player_login"` 相同：如果服务器此时拒绝该玩家（登录之后被封禁，或名额已被占用），事件一开始就是已取消状态。如果插件在 `"player_login"` 中让玩家通过了服务器的某项检查，该检查不会再次拒绝他们，`waived` 中是它本来会给出的原因。此事件在资源包和其他配置任务之后触发，因此等待这些任务的插件可以在这里作出决定。
 
-`"login_profile"` 在此之前触发，此时客户端的身份已经确定，但其他内容尚未检查。处理器可以更改 `name`、`uuid` 和 `properties`，之后的一切都以最后一个处理器留下的内容为准：`"player_login"`、封禁、白名单、管理员列表、已在线的玩家以及玩家文件。任何插件都可以更改包含皮肤的 `properties`。更改 `name` 或 `uuid` 需要 `auth`，日志会记录哪个插件让谁以谁的身份加入。如果最终留下任何玩家都不能使用的名称或 UUID，或者处理器失败，客户端会被拒绝。如果服务器有身份验证提供器，则由它先作出答复。由本地身份提供器担保的客户端会保留其名称和 UUID。玩家的 UUID 与其客户端自身的不同时，聊天没有签名，因为客户端的密钥对应的是它自己的 UUID。需要等待数据库等内容的处理函数可设置 `hold`。在插件调用 `connection_go_on` 之前，只有这次登录会等待，之后同一处理函数会带着它留下的内容再次收到该事件，其后的处理函数随后执行。一次登录最多 30 秒，超时后，或保持它的插件被禁用或重新加载时，客户端会被拒绝。
+`"login_profile"` 在此之前触发，此时客户端的身份已经确定，但其他内容尚未检查。处理器可以更改 `name`、`uuid` 和 `properties`，之后的一切都以最后一个处理器留下的内容为准：`"player_login"`、封禁、白名单、管理员列表、已在线的玩家以及玩家文件。任何插件都可以更改包含皮肤的 `properties`。更改 `name` 或 `uuid` 需要 `auth`，日志会记录哪个插件让谁以谁的身份加入。如果最终留下任何玩家都不能使用的名称或 UUID，或者处理器失败，客户端会被拒绝。如果服务器有身份验证提供器，则由它先作出答复。由本地身份提供器担保的客户端会保留其名称和 UUID。玩家的 UUID 与其客户端自身的不同时，聊天没有签名，因为客户端的密钥对应的是它自己的 UUID。需要等待数据库等内容的处理函数可设置 `hold`。在插件调用 `connection_go_on` 之前，只有这次登录会等待，之后同一处理函数会带着它留下的内容再次收到该事件，其后的处理函数随后执行。一次登录最多 30 秒，超时后，或保持它的插件被禁用或重新加载时，客户端会被拒绝。如果客户端在登录被保留期间离开，处理器仍会收到该事件直到结束，此时 `left` 为 true，它们留下的内容不会产生任何作用。这最迟在登录开始一分钟后结束。
 
 每个 tick 最多触发 16 个 `"player_login"` 事件。超出的登录，或处理函数没有运行的登录，会像下文 `"pre_auth"` 那样等到之后的 tick，同一地址一次只等一个登录。
 

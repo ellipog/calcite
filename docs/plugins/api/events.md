@@ -3571,6 +3571,7 @@ It's settled who a client is, by the session server, the authentication provider
 | `properties` | `list:nbt` | yes | What the session server says of them, a list of compounds with `name`, `value` and, if it's signed, `signature`. The skin is in the one named `textures`. |
 | `reason` | `text` | yes | Why it's turned away, if cancelled. |
 | `hold` | `bool` | yes | Whether this plugin holds the login. Each call starts with false. |
+| `left` | `bool` | no | Whether the client has gone while a plugin held its login. The handlers still get the event to its end, up to a minute after the login began, and nothing comes of what they leave. |
 
 ## sign_written
 

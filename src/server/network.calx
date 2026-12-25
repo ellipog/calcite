@@ -752,6 +752,10 @@ const LIGHT_STEPS_A_WAKE: usize = 64
 /// How many ticks a login may take before it's closed, as vanilla's `MAX_TICKS_BEFORE_LOGIN`.
 pub const MAX_LOGIN_TICKS: i32 = 600
 
+/// How many ticks after its start a login whose client has gone may still be held (D2999): 55 s. A converted
+/// plugin's library forgets one it has held for a minute.
+const MOST_LEFT_TICKS: i32 = 1100
+
 /// The most bytes a client that isn't in the world yet may have sent, unread, while the server has
 /// its connection wait (CAL-2575): one frame of the longest, which any connection may have the
 /// server keep while the frame comes, as in vanilla. A real client has sent a few KB by then.
@@ -12355,6 +12359,8 @@ pub struct Network {
     net_admits: u32 = 0
     // The same for `login_profile` (D2904).
     net_profiles_asked: u32 = 0
+    // Those whose clients went while a plugin held their login: the event still runs to its end (D2999).
+    left_logins: List<Box<Connection>> = List<Box<Connection>>()
     admits_waiting: bool = false
     admitting_origins: OpenHashSet<i64> = OpenHashSet<i64>()
     // How many plugin hosts the server has installed, each a new count, as a `mob_ai` claim's
@@ -35364,6 +35370,7 @@ impl Network {
                         journal_fresh = self.lost_with(mut con, journal_fresh)
                         con.handled = true
                     }
+                    if con.closing and con.profile_hold != none { self.left_login_goes_on(mut con) }
                     let open = not con.closing
                     post_open = open
                     var play_rest: bool? = none
@@ -35456,6 +35463,15 @@ impl Network {
                 if self.push_grid_active {
                     self.update_push_grid_slot(i)
                 }
+                let is_asked = if let con = con_box.value { con.profile_hold != none } else { false }
+                if is_asked {
+                    if let gone = con_box.value.take() {
+                        var left = Box(gone)
+                        // Its place is another's from now on, so nothing is sent there any more.
+                        left.value.closing = true
+                        self.left_logins.push(left)
+                    }
+                }
                 continue
             }
             if let con = con_box.value {
@@ -35501,6 +35517,11 @@ impl Network {
             self.grants_due_slots()
         }
         self.push_grid_active = false
+        for _ in 0..self.left_logins.len() {
+            var left = self.left_logins.remove(0)
+            self.left_login_goes_on(mut left.value)
+            if left.value.profile_hold != none { self.left_logins.push(left) }
+        }
         if self.registry_join_gate and not self.registry_clients_pending() {
             self.release_registry_joins(now)
         }
@@ -37186,6 +37207,9 @@ impl Network {
         self.list(mut con)
     }
 
+    /// How many logins are held whose clients have gone (D2999).
+    pub fn left_held(self) -> usize { return self.left_logins.len() }
+
     /// How many connections sent on by a restart are still open, everything sent them, for their
     /// clients to close (CAL-910).
     pub fn seeing_off(self) -> usize {
@@ -38532,24 +38556,13 @@ impl Network {
         fields.insert(String("properties"), properties)
         fields.insert(String("reason"), given.to_nbt())
         fields.insert(String("hold"), Tag.Byte(0))
-        if let h = from { fields = h.value.fields.copy() }
-        // Whether they're an operator may have changed since plugins were last told.
-        self.publish_facts()
-        if let d = mut self.driver.value {
-            let uuid = PluginUuid { most: u64.wrap(profile.id.most), least: u64.wrap(profile.id.least) }
-            d.host.bindings.net_subject = some(NetSubject { player: player, name: profile.name.copy(), uuid: uuid })
-        }
-        var was_cancelled = false
+        fields.insert(String("left"), Tag.Byte(0))
+        var at: EventHold? = none
         if let h = from {
-            was_cancelled = h.value.at.cancelled
-            if let d = mut self.driver.value { d.host.goes_on_at = some(h.value.at.copy()) }
+            fields = h.value.fields.copy()
+            at = some(h.value.at.copy())
         }
-        let outcome = self.net_event(mut con, PROTOCOL_STATE_LOGIN, EVENT_LOGIN_PROFILE, fields, was_cancelled)
-        var is_unheard = false
-        if let d = mut self.driver.value {
-            d.host.bindings.net_subject = none
-            is_unheard = d.host.goes_on_at.take() != none
-        }
+        let (outcome, is_unheard) = self.ask_who(mut con, profile, fields, at)
         if con.closing { return LoginTurn.Throttled }
         // Whoever held it can't be asked, and nobody else may answer for them.
         if is_unheard { return LoginTurn.Refused(given) }
@@ -38569,6 +38582,48 @@ impl Network {
             return LoginTurn.Refused(reason)
         }
         return self.profile_given(mut con, profile, outcome)
+    }
+
+    // Fires `login_profile` for `con`, whose client came as `profile`, from the start or from where it was held.
+    // Gives what the handlers made of it, and whether it couldn't go on there as nobody was asked.
+    fn ask_who(mut self, con: mut Connection, profile: GameProfile, fields: own JavaHashMap<String, Tag>, at: own EventHold?) -> (EventOutcome, bool) {
+        // Whether they're an operator may have changed since plugins were last told.
+        self.publish_facts()
+        let was_cancelled = if let h = at { h.cancelled } else { false }
+        if let d = mut self.driver.value {
+            let uuid = PluginUuid { most: u64.wrap(profile.id.most), least: u64.wrap(profile.id.least) }
+            d.host.bindings.net_subject = some(NetSubject { player: plugin_player(con), name: profile.name.copy(), uuid: uuid })
+            d.host.goes_on_at = at
+        }
+        let outcome = self.net_event(mut con, PROTOCOL_STATE_LOGIN, EVENT_LOGIN_PROFILE, fields, was_cancelled)
+        var is_unheard = false
+        if let d = mut self.driver.value {
+            d.host.bindings.net_subject = none
+            is_unheard = d.host.goes_on_at.take() != none
+        }
+        return (outcome, is_unheard)
+    }
+
+    // A tick of a login that was held as its client went. A plugin that noted something of it at one level may
+    // clear it at a later one, so the handlers still get it to its end, with `left` set, and nothing comes of what
+    // they make of it. That's over once its time is, or once the plugin that holds it was disabled or reloaded.
+    fn left_login_goes_on(mut self, con: mut Connection) {
+        let held = con.profile_hold.take() else return
+        let profile = con.profile.copy() else return
+        con.login_ticks += 1
+        if con.login_ticks > MOST_LEFT_TICKS or self.plugin_epoch(held.value.at.plugin) != some(held.value.epoch) { return }
+        if not held.value.is_let_go or self.net_profiles_asked >= NET_EVENTS_PER_TICK {
+            con.profile_hold = some(held)
+            return
+        }
+        self.net_profiles_asked += 1
+        var fields = held.value.fields.copy()
+        fields.insert(String("left"), Tag.Byte(1))
+        let (outcome, _) = self.ask_who(mut con, profile, fields, some(held.value.at.copy()))
+        let at = outcome.held else return
+        let left = outcome.fields else return
+        let epoch = self.plugin_epoch(at.plugin) else return
+        con.profile_hold = some(Box(ProfileHold { at: at.copy(), epoch: epoch, fields: left.copy(), is_let_go: outcome.skipped }))
     }
 
     // Has the client of `con`, who came as `had`, go on with the profile `login_profile`'s handlers left. One
@@ -56454,14 +56509,21 @@ impl Network {
 
     // `connection_go_on` of plugin `plugin` (CAL-2839).
     fn post_go_on(mut self, plugin: u32, connection: u64) {
+        for left in mut self.left_logins {
+            if connection_handle(left.value.conn.slot(), left.value.accepted).raw != connection { continue }
+            if let h = mut left.value.profile_hold { if h.value.at.plugin == usize(plugin) { h.value.is_let_go = true } }
+            return
+        }
         let slot = usize(AbiHandle { raw: connection }.index())
         if slot >= self.connections.len() { return }
         var con = self.take_conn(slot) else return
-        if connection_handle(slot, con.accepted).raw == connection and not con.closing and not con.gone {
-            if let waits = mut con.waits { waits.value.holders.retain(|h| h.0 != usize(plugin)) }
-            // Its login is looked at again with the next tick's connections.
+        if connection_handle(slot, con.accepted).raw == connection {
+            // Its login is looked at again with the next tick's connections, also where its client has gone.
             if let h = mut con.profile_hold { if h.value.at.plugin == usize(plugin) { h.value.is_let_go = true } }
-            self.go_on_if_free(mut con)
+            if not con.closing and not con.gone {
+                if let waits = mut con.waits { waits.value.holders.retain(|h| h.0 != usize(plugin)) }
+                self.go_on_if_free(mut con)
+            }
         }
         self.put_conn(slot, con)
     }
@@ -56828,12 +56890,17 @@ impl Network {
             if self.stands_in(slot) { continue }
             if let cx_cb = self.connections[slot] {
                 if let con = cx_cb.value {
-                    if leaving == some(slot) or (not con.gone and not con.closing) or self.is_quitting(con) {
+                    if leaving == some(slot) or (not con.gone and not con.closing) or con.profile_hold != none or self.is_quitting(con) {
                         let snap = self.conn_snapshot(con)
                         out.insert(snap.handle, snap)
                     }
                 }
             }
+        }
+        // Whoever holds the login of one who has gone can still ask about them, and lets go of it.
+        for left in self.left_logins {
+            let snap = self.conn_snapshot(left.value)
+            out.insert(snap.handle, snap)
         }
         return out
     }

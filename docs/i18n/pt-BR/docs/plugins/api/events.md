@@ -3571,6 +3571,7 @@ Já se sabe quem é um cliente, pelo servidor de sessões, pelo provedor de aute
 | `properties` | `list:nbt` | sim | O que o servidor de sessões diz dele, uma lista de compostos com `name`, `value` e, se assinada, `signature`. A skin está na chamada `textures`. |
 | `reason` | `text` | sim | Por que é recusado, se cancelado. |
 | `hold` | `bool` | sim | Se este plugin segura o login. Cada chamada começa com false. |
+| `left` | `bool` | não | Se o cliente saiu enquanto um plugin segurava o login. Os handlers ainda recebem o evento até o fim, por até um minuto depois do início do login, e o que eles deixam não tem efeito. |
 
 ## sign_written
 

@@ -3571,6 +3571,7 @@ Det är avgjort vem en klient är, av sessionsservern, autentiseringsleverantör
 | `properties` | `list:nbt` | ja | Det sessionsservern säger om dem, en lista med compounds med `name`, `value` och, om den är signerad, `signature`. Skinnet finns i den som heter `textures`. |
 | `reason` | `text` | ja | Varför den avvisas, om händelsen avbryts. |
 | `hold` | `bool` | ja | Om den här pluginen håller kvar inloggningen. Varje anrop börjar med false. |
+| `left` | `bool` | nej | Om klienten försvann medan ett plugin höll inloggningen. Hanterarna får ändå händelsen till slutet, i upp till en minut efter att inloggningen började, och det de lämnar leder inte till något. |
 
 ## sign_written
 

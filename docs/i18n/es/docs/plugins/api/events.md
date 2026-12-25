@@ -3571,6 +3571,7 @@ Ya se sabe quién es un cliente, por el servidor de sesiones, el proveedor de au
 | `properties` | `list:nbt` | sí | Lo que dice de él el servidor de sesiones, una lista de compuestos con `name`, `value` y, si está firmada, `signature`. La skin está en la llamada `textures`. |
 | `reason` | `text` | sí | Por qué se rechaza, si se cancela. |
 | `hold` | `bool` | sí | Si este plugin retiene el inicio de sesión. Cada llamada empieza con false. |
+| `left` | `bool` | no | Si el cliente se fue mientras un plugin retenía su inicio de sesión. Los controladores reciben igualmente el evento hasta el final, hasta un minuto después de empezar el inicio de sesión, y lo que dejan no tiene ningún efecto. |
 
 ## sign_written
 

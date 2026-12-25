@@ -3571,6 +3571,7 @@ Det er avgjort hvem en klient er, av øktserveren, autentiseringsleverandøren, 
 | `properties` | `list:nbt` | ja | Det øktserveren sier om dem, en liste over compounder med `name`, `value` og, hvis den er signert, `signature`. Skinnet er i den som heter `textures`. |
 | `reason` | `text` | ja | Hvorfor den avvises, hvis hendelsen avbrytes. |
 | `hold` | `bool` | ja | Om denne pluginen holder innloggingen. Hvert kall starter med false. |
+| `left` | `bool` | nei | Om klienten forsvant mens en plugin holdt innloggingen. Behandlerne får likevel hendelsen helt til slutt, i opptil et minutt etter at innloggingen begynte, og det de etterlater, fører ikke til noe. |
 
 ## sign_written
 
