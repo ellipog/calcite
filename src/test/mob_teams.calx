@@ -1,0 +1,252 @@
+/// Test for `Entities.read_teams`: before each tick a mob knows the team it's on, whether that team
+/// allows friendly fire, and the team of who owns it, a tame animal's player and a vex's mob, after
+/// each way any of it may change: it joins or leaves a team, the team or its rules go, its owner
+/// joins, leaves or goes, it's tamed, it comes while there are teams, the rows before its own go,
+/// and it shares its UUID with another.
+///
+/// The level goes by only the mobs any of it may have changed for, so `CALCITE_CHECK_ENTITIES` is on
+/// and every mob is held against what going by all of them gives. And a team that a mob isn't on
+/// costs that mob nothing: it keeps what the level holds of it for the tick.
+module test.mob_teams
+
+import registry.registries.{Registries}
+import server.play.{block_states}
+import test.support.hostile.{load_vanilla_data}
+import world.entities.{Entities}
+import world.living.{LivingFacts}
+import world.mob.{COW, EVOKER, Mob, VEX, WOLF, ZOMBIE}
+import world.scoreboard.{RULE_ALWAYS, RULE_NEVER}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+const PLAYER: (i64, i64) = (7i64, 77i64)
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic("mob_teams: {what}")
+    }
+}
+
+fn facts_of(registries: Registries) -> Facts {
+    let blocks = registries.find_builtin(String("block"))!
+    let fluids = registries.find_builtin(String("fluid"))!
+    let table = block_states(registries)!
+    return Facts.new(registries.builtin[blocks].copy(), registries.builtin[fluids].copy(), table)!
+}
+
+struct Setup {
+    lf: LivingFacts
+    mf: MobFacts
+}
+
+impl Setup {
+    fn made(self, species: i32, id: i32) -> Mob {
+        return Mob.made(self.lf, self.mf, species, 0u32, id, i64(id), f64(id) + 0.5, 64.0, 0.5)
+    }
+
+    // A level with `cows` cows that no team has anything to do with, from ID 100 on.
+    fn level(self, cows: i32) -> Entities {
+        var es = Entities.new()
+        es.set_check_entities(true)
+        for i in 0..cows {
+            es.add_mob(self.made(COW, 100 + i))
+        }
+        return es
+    }
+}
+
+fn uuid_of(es: Entities, id: i32) -> (i64, i64) {
+    return es.mob(id).living.body.uuid
+}
+
+// The mob `id`'s own team, the one it counts as on, and whether that allows friendly fire.
+fn sides(es: Entities, id: i32) -> (i32?, i32?, bool) {
+    let m = es.mob(id)
+    return (m.team, m.get_team(), m.team_friendly_fire)
+}
+
+fn joins_and_leaves(s: Setup) {
+    var es = s.level(20)
+    es.add_mob(s.made(ZOMBIE, 1))
+    es.add_mob(s.made(ZOMBIE, 2))
+    let (one, two) = (uuid_of(es, 1), uuid_of(es, 2))
+    es.read_teams([], [], [])
+    check(sides(es, 1) == (none, none, true), "a zombie on a team with no teams")
+    es.read_teams([(one, 5)], [(5, RULE_NEVER, false)], [])
+    check(sides(es, 1) == (some(5), some(5), false), "a zombie that joined team 5 is on {sides(es, 1)}")
+    check(sides(es, 2) == (none, none, true), "the other zombie joined too")
+    es.read_teams([(one, 5)], [(5, RULE_ALWAYS, true)], [])
+    check(sides(es, 1) == (some(5), some(5), true), "a team that allows friendly fire again doesn't")
+    es.read_teams([(two, 5), (one, 6)], [(5, RULE_NEVER, false), (6, RULE_ALWAYS, true)], [])
+    check(sides(es, 1) == (some(6), some(6), true), "a zombie that changed teams is on {sides(es, 1)}")
+    check(sides(es, 2) == (some(5), some(5), false), "a zombie that joined later is on {sides(es, 2)}")
+    // It leaves, and the team stays.
+    es.read_teams([(two, 5)], [(5, RULE_NEVER, false), (6, RULE_ALWAYS, true)], [])
+    check(sides(es, 1) == (none, none, true), "a zombie that left its team is on {sides(es, 1)}")
+    // Those before it go, and the rows after them move.
+    for i in 0..20 {
+        es.remove(100 + i)
+    }
+    es.end_tick()
+    es.begin_tick()
+    es.read_teams([(one, 6)], [(5, RULE_NEVER, false), (6, RULE_NEVER, false)], [])
+    check(sides(es, 1) == (some(6), some(6), false), "a zombie whose row moved is on {sides(es, 1)}")
+    check(sides(es, 2) == (none, none, true), "a zombie whose row moved is still on {sides(es, 2)}")
+    // One comes while there are teams, and all teams go.
+    let late = s.made(ZOMBIE, 3)
+    let three = late.living.body.uuid
+    es.add_mob(late)
+    es.read_teams([(one, 6), (three, 6)], [(6, RULE_NEVER, false)], [])
+    check(sides(es, 3) == (some(6), some(6), false), "a zombie that came on a team is on {sides(es, 3)}")
+    es.read_teams([], [], [])
+    for id in 1..=3 {
+        check(sides(es, id) == (none, none, true), "zombie {id} is on {sides(es, id)} with no teams")
+    }
+    check(not es.had_teams, "teams with none")
+}
+
+fn owners(s: Setup) {
+    var es = s.level(5)
+    var wolf = s.made(WOLF, 1)
+    wolf.wolf_born_tame(PLAYER, 14)
+    es.add_mob(wolf)
+    es.add_mob(s.made(WOLF, 2))
+    es.add_mob(s.made(EVOKER, 3))
+    var vex = s.made(VEX, 4)
+    vex.vex_owner = some(uuid_of(es, 3))
+    es.add_mob(vex)
+    let evoker = uuid_of(es, 3)
+    es.read_teams([], [], [])
+    check(not es.mob(1).owner_here, "a wolf's owner is here without a player")
+    check(es.mob(4).owner_here and es.mob(4).owner_team == none and es.mob(4).owner_illager_friend, "a vex doesn't know its evoker")
+    es.read_teams([], [], [(PLAYER, none)])
+    check(es.mob(1).owner_here and sides(es, 1) == (none, none, true), "a wolf doesn't know its owner, who came")
+    let rules: List<(i32, i32, bool)> = [(5, RULE_ALWAYS, false), (6, RULE_ALWAYS, true)]
+    es.read_teams([(evoker, 6)], rules.copy(), [(PLAYER, some(5))])
+    check(sides(es, 1) == (none, some(5), false), "a wolf whose owner joined a team is on {sides(es, 1)}")
+    check(es.mob(4).owner_team == some(6), "a vex's evoker joined team 6 and it has {es.mob(4).owner_team}")
+    // A wolf tamed since, and one on its own team rather than its owner's.
+    var tamed = es.lend_mob(2) ?? panic("no wolf")
+    tamed.wolf_born_tame(PLAYER, 14)
+    es.give_back_mob(tamed)
+    let wolf_uuid = uuid_of(es, 1)
+    es.read_teams([(wolf_uuid, 6)], rules.copy(), [(PLAYER, some(5))])
+    check(sides(es, 1) == (some(6), some(6), true), "a wolf on its own team is on {sides(es, 1)}")
+    check(sides(es, 2) == (none, some(5), false), "a wolf tamed since is on {sides(es, 2)}")
+    check(es.mob(4).owner_here and es.mob(4).owner_team == none, "a vex's evoker left its team and it has {es.mob(4).owner_team}")
+    // A vex of a tame wolf is on none, and has the team of the wolf's owner as its own owner's.
+    var other = es.lend_mob(4) ?? panic("no vex")
+    other.vex_owner = some(uuid_of(es, 2))
+    es.give_back_mob(other)
+    es.read_teams([], rules.copy(), [(PLAYER, some(5))])
+    check(sides(es, 4) == (none, none, true) and es.mob(4).owner_team == some(5) and not es.mob(4).owner_illager_friend, "a vex of a wolf has {es.mob(4).owner_team}")
+    check(sides(es, 1) == (none, some(5), false), "a wolf that left its own team is on {sides(es, 1)}")
+    // The owner changes teams, leaves theirs, goes and comes back.
+    es.read_teams([], rules.copy(), [(PLAYER, some(6))])
+    check(sides(es, 1) == (none, some(6), true) and es.mob(4).owner_team == some(6), "a wolf whose owner changed teams is on {sides(es, 1)}")
+    es.read_teams([], rules.copy(), [(PLAYER, none)])
+    check(es.mob(1).owner_here and sides(es, 1) == (none, none, true), "a wolf whose owner left their team is on {sides(es, 1)}")
+    es.read_teams([], rules.copy(), [])
+    check(not es.mob(1).owner_here, "a wolf's owner is here while they're away")
+    es.read_teams([], rules.copy(), [(PLAYER, some(5))])
+    check(es.mob(1).owner_here and sides(es, 1) == (none, some(5), false), "a wolf whose owner came back is on {sides(es, 1)}")
+    // Both owners go.
+    es.remove(2)
+    es.read_teams([], rules.copy(), [])
+    check(not es.mob(4).owner_here and es.mob(4).owner_team == none, "a vex's owner is here after it went")
+    check(not es.mob(1).owner_here and sides(es, 1) == (none, none, true), "a wolf's owner is here after they left")
+}
+
+// Two of one UUID, as a structure's copies are, both on its team.
+fn twins(s: Setup) {
+    var es = s.level(5)
+    var a = s.made(ZOMBIE, 1)
+    a.living.body.uuid = (3i64, 33i64)
+    var b = s.made(ZOMBIE, 2)
+    b.living.body.uuid = (3i64, 33i64)
+    es.add_mob(a)
+    es.add_mob(b)
+    es.read_teams([], [], [])
+    es.read_teams([((3i64, 33i64), 5)], [(5, RULE_ALWAYS, false)], [])
+    for id in 1..=2 {
+        check(sides(es, id) == (some(5), some(5), false), "zombie {id} of two with one UUID is on {sides(es, id)}")
+    }
+    es.read_teams([], [(5, RULE_ALWAYS, false)], [])
+    for id in 1..=2 {
+        check(sides(es, id) == (none, none, true), "zombie {id} of two with one UUID is still on {sides(es, id)}")
+    }
+    // One of them goes, and ticks go by.
+    es.remove(1)
+    for _ in 0..2 {
+        es.end_tick()
+        es.begin_tick()
+    }
+    es.read_teams([((3i64, 33i64), 5)], [(5, RULE_ALWAYS, false)], [])
+    check(sides(es, 2) == (some(5), some(5), false), "a zombie whose twin went is on {sides(es, 2)}")
+}
+
+// Another comes with the ID of one that was on a team, and the packs' `#illager_friends` changes.
+fn ids_and_tags(s: Setup) {
+    var es = s.level(5)
+    es.add_mob(s.made(ZOMBIE, 1))
+    let zombie = uuid_of(es, 1)
+    es.read_teams([(zombie, 5)], [(5, RULE_ALWAYS, false)], [])
+    es.remove(1)
+    es.end_tick()
+    es.begin_tick()
+    var other = s.made(COW, 1)
+    other.living.body.uuid = (4i64, 44i64)
+    es.add_mob(other)
+    es.read_teams([(zombie, 5)], [(5, RULE_ALWAYS, false)], [])
+    check(sides(es, 1) == (none, none, true), "a cow with the ID of a zombie on a team is on {sides(es, 1)}")
+    es.illager_friends = some(([COW], false, false))
+    es.teams_dirty = true
+    es.read_teams([], [], [])
+    check(es.mob(1).illager_friend == some(true) and es.mob(100).illager_friend == some(true), "a cow isn't a friend of illagers where the packs say so")
+    es.illager_friends = some(([ZOMBIE], false, false))
+    es.teams_dirty = true
+    es.read_teams([], [], [])
+    check(es.mob(1).illager_friend == some(false) and es.mob(100).illager_friend == some(false), "a cow is still a friend of illagers")
+}
+
+// A team only players are on, tick after tick, leaves what the level keeps of each mob alone, and
+// so do the few mobs that are on one and stay on it.
+fn quiet(s: Setup) -> (usize, usize) {
+    var es = s.level(200)
+    es.add_mob(s.made(ZOMBIE, 1))
+    let zombie = uuid_of(es, 1)
+    var wolf = s.made(WOLF, 2)
+    wolf.wolf_born_tame(PLAYER, 14)
+    es.add_mob(wolf)
+    let rules: List<(i32, i32, bool)> = [(5, RULE_NEVER, false), (6, RULE_ALWAYS, true)]
+    es.read_teams([(zombie, 5)], rules.copy(), [(PLAYER, some(6))])
+    let known = es.hot_rows(some(true))
+    for _ in 0..3 {
+        es.read_teams([(zombie, 5)], rules.copy(), [(PLAYER, some(6))])
+    }
+    let kept = es.hot_rows(none)
+    check(known > 200, "only {known} mobs known at first")
+    check(kept == known, "{kept} of {known} mobs known after teams that didn't change were read")
+    // Only the one that something changed for.
+    es.read_teams([(zombie, 6)], rules.copy(), [(PLAYER, some(6))])
+    let left = es.hot_rows(none)
+    check(left + 1 == known, "{left} of {known} mobs known after one changed teams")
+    return (known, left)
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let f = facts_of(v.registries.value)
+    let s = Setup { lf: LivingFacts.new(f), mf: MobFacts.vanilla(4, [1], [2]) }
+    joins_and_leaves(s)
+    println("ok 1 a mob is on the team it joined, until it leaves it or the team goes")
+    owners(s)
+    println("ok 2 a tame animal and a vex know their owner's team")
+    twins(s)
+    println("ok 3 so do two of one UUID")
+    ids_and_tags(s)
+    println("ok 4 so does one that came with another's ID, and one whose tag changed")
+    let (known, left) = quiet(s)
+    println("ok 5 teams that don't change leave every mob alone ({known} known, {left} after one changed)")
+    println("ok")
+}
