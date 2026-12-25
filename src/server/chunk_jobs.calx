@@ -61,7 +61,7 @@ import std.memory.{Global}
 import std.panic.{Panic, isolate, isolate_owned}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
-import storage.chunk.{Blending, ChunkData, ChunkError, ChunkFormat, ChunkRest, LoadCache, PackedRest, SaveCache, SaveTables, StructureIndex, Upgrade, join_chunk_sections, this_version}
+import storage.chunk.{Blending, ChunkData, ChunkError, ChunkFormat, ChunkRest, LoadCache, PackedRest, Retrogen, SaveCache, SaveTables, StructureIndex, Upgrade, join_chunk_sections, this_version}
 import storage.region.{Compression, External, ReadError, Stored, encode, encode_cached_level, unpack_cut_into}
 import storage.regions.{ChunkRead, StartsScan, encode_tag, read_root_cut, unpack_root}
 import storage.section_delta.{SectionState, read_section_state}
@@ -924,6 +924,9 @@ pub struct SavedChunk {
     /// as vanilla takes it to `INITIALIZE_LIGHT` (CAL-901), with what it saves, part-way, at
     /// `minecraft:initialize_light`.
     pub init_only: bool = false
+    /// What it was made again below zero with, where it was and is held decorated and no further, to be
+    /// saved with it (CAL-3251).
+    pub below_zero: Shared<Retrogen>? = none
     pub part_way: Shared<ChunkData>? = none
     /// Which of the generator's hand-overs of chunks decorated and no further it's from, counted
     /// from 1, which what lets go of it tells the generator; 0 for one not handed over so (CAL-2884).
@@ -1002,6 +1005,8 @@ pub struct Whole {
     pub part_way: Shared<ChunkData>? = none
     /// Whether this whole chunk is held at `minecraft:initialize_light` (lazy `part_way`).
     pub init_only: bool = false
+    /// What it was made again below zero with, where it was and is held so (CAL-3251).
+    pub below_zero: Shared<Retrogen>? = none
     /// Which of the generator's hand-overs it's from, `SavedChunk.handed` (CAL-2884).
     pub handed: u64 = 0
     /// Optional shared base block-entity map and lightweight per-tick patches materialized on the
@@ -1024,7 +1029,7 @@ impl HeldSave {
     fn as_stored(self, pos: ChunkPos, sections: bool, cache: mut SaveCache) -> Stored? {
         let w = self.whole.copy()
         let context = self.context.copy()
-        let data = saved_data(context.value, pos, w.chunk.value, w.unpacked_rest(), none, false, w.last_update, w.inhabited, w.spawn_due, w.part_way.copy(), w.init_only)
+        let data = saved_data(context.value, pos, w.chunk.value, w.unpacked_rest(), none, false, w.last_update, w.inhabited, w.spawn_due, w.part_way.copy(), w.init_only, w.below_zero.copy())
         if sections {
             let ok(state) = data.write_sections_cached(context.value.format, mut cache) else return none
             return some(pending_read(encode(join_chunk_sections(state), Compression.Stored)))
@@ -1138,7 +1143,7 @@ impl Whole {
     pub fn plugin_nbt(self, context: ChunkContext, pos: ChunkPos, light: own LightData?) -> List<u8>? {
         let lit = light != none
         let shared: Shared<LightData>? = if let data = light { some(Shared(data)) } else { none }
-        let data = saved_data(context, pos, self.chunk.value, self.unpacked_rest(), shared, lit, self.last_update, self.inhabited, self.spawn_due, self.part_way.copy(), self.init_only)
+        let data = saved_data(context, pos, self.chunk.value, self.unpacked_rest(), shared, lit, self.last_update, self.inhabited, self.spawn_due, self.part_way.copy(), self.init_only, self.below_zero.copy())
         var bytes = List<u8>()
         if let err(_) = data.write_bytes(context.format, mut bytes) { return none }
         return some(bytes)
@@ -1447,9 +1452,11 @@ pub fn generated(chunk: own Chunk, rest: own ChunkRest, light: LightStates, sect
 /// which vanilla takes to `INITIALIZE_LIGHT` (CAL-901): `generated`'s, made by the generator and
 /// not on the disk, with what it saves part-way, at `minecraft:initialize_light`.
 pub fn decorated_saved(context: ChunkContext, light: LightStates, p: own Parked) -> SavedChunk {
+    let below_zero = p.made.below_zero.copy()
     let (chunk, rest) = decorated_chunk(context.table, p)
     var saved = generated(chunk, rest, light, context.sections)
     saved.init_only = true
+    if let r = below_zero { saved.below_zero = some(Shared(r)) }
     return saved
 }
 
@@ -1457,9 +1464,11 @@ fn decorated_saved_with_lut(context: ChunkContext, light: LightStates, p: own Pa
     if lut.len() < 65536usize {
         lut = [255u8; 65536]
     }
+    let below_zero = p.made.below_zero.copy()
     let (chunk, rest) = decorated_chunk_with_lut(context.table, p, mut lut)
     var saved = generated(chunk, rest, light, context.sections)
     saved.init_only = true
+    if let r = below_zero { saved.below_zero = some(Shared(r)) }
     return saved
 }
 
@@ -5919,9 +5928,9 @@ fn saved_job(job: own SaveJob) -> (List<u8>?, SaveCache) {
     var cache = given
     encode_test(shared.value, pos)
     let data = if whole.part_way == none and not sections {
-        saved_data_packed(shared.value, pos, whole.chunk.value, whole.resolved_rest(), whole.upgrade, light, whole.light_on, whole.last_update, whole.inhabited, whole.spawn_due, whole.init_only)
+        saved_data_packed(shared.value, pos, whole.chunk.value, whole.resolved_rest(), whole.upgrade, light, whole.light_on, whole.last_update, whole.inhabited, whole.spawn_due, whole.init_only, whole.below_zero.copy())
     } else {
-        saved_data(shared.value, pos, whole.chunk.value, whole.unpacked_rest(), light, whole.light_on, whole.last_update, whole.inhabited, whole.spawn_due, whole.part_way.copy(), whole.init_only)
+        saved_data(shared.value, pos, whole.chunk.value, whole.unpacked_rest(), light, whole.light_on, whole.last_update, whole.inhabited, whole.spawn_due, whole.part_way.copy(), whole.init_only, whole.below_zero.copy())
     }
     let bytes = encode_save(shared.value, data, mut cache, sections, deflate_level)
     return (bytes, cache)
@@ -6338,11 +6347,11 @@ pub fn journal_bytes(context: ChunkContext, pos: ChunkPos, whole: Whole) -> List
 }
 
 pub fn journal_bytes_cached(context: ChunkContext, pos: ChunkPos, whole: Whole, cache: mut SaveCache) -> List<u8>? {
-    return saved_bytes_cached(context, pos, whole.chunk.value, whole.unpacked_rest(), none, false, whole.last_update, whole.inhabited, whole.spawn_due, whole.part_way.copy(), whole.init_only, mut cache)
+    return saved_bytes_cached(context, pos, whole.chunk.value, whole.unpacked_rest(), none, false, whole.last_update, whole.inhabited, whole.spawn_due, whole.part_way.copy(), whole.init_only, whole.below_zero.copy(), mut cache)
 }
 
 pub fn journal_sections_cached(context: ChunkContext, pos: ChunkPos, whole: Whole, cache: mut SaveCache) -> SectionState ! ChunkError {
-    let data = saved_data(context, pos, whole.chunk.value, whole.unpacked_rest(), none, false, whole.last_update, whole.inhabited, whole.spawn_due, whole.part_way.copy(), whole.init_only)
+    let data = saved_data(context, pos, whole.chunk.value, whole.unpacked_rest(), none, false, whole.last_update, whole.inhabited, whole.spawn_due, whole.part_way.copy(), whole.init_only, whole.below_zero.copy())
     return try data.write_sections_cached(context.format, mut cache)
 }
 
@@ -6352,19 +6361,24 @@ pub fn saved_bytes(context: ChunkContext, pos: ChunkPos, chunk: Chunk, rest: own
         some(l) => some(Shared(l)),
         none => none,
     }
-    return saved_bytes_cached(context, pos, chunk, rest, sl, light_on, last_update, inhabited, spawn_due, part_way, false, mut cache)
+    return saved_bytes_cached(context, pos, chunk, rest, sl, light_on, last_update, inhabited, spawn_due, part_way, false, none, mut cache)
 }
 
-fn saved_bytes_cached(context: ChunkContext, pos: ChunkPos, chunk: Chunk, rest: own ChunkRest, light: own Shared<LightData>?, light_on: bool, last_update: i64, inhabited: i64, spawn_due: bool, part_way: own Shared<ChunkData>?, init_only: bool, cache: mut SaveCache) -> List<u8>? {
-    let data = saved_data(context, pos, chunk, rest, light, light_on, last_update, inhabited, spawn_due, part_way, init_only)
+fn saved_bytes_cached(context: ChunkContext, pos: ChunkPos, chunk: Chunk, rest: own ChunkRest, light: own Shared<LightData>?, light_on: bool, last_update: i64, inhabited: i64, spawn_due: bool, part_way: own Shared<ChunkData>?, init_only: bool, below_zero: own Shared<Retrogen>?, cache: mut SaveCache) -> List<u8>? {
+    let data = saved_data(context, pos, chunk, rest, light, light_on, last_update, inhabited, spawn_due, part_way, init_only, below_zero)
     return encoded_cached(context, data, mut cache)
 }
 
-fn saved_data_packed(context: ChunkContext, pos: ChunkPos, chunk: Chunk, packed_rest: own PackedRest, chunk_upgrade: own Upgrade?, light: own Shared<LightData>?, light_on: bool, last_update: i64, inhabited: i64, spawn_due: bool, init_only: bool) -> ChunkData {
+fn saved_data_packed(context: ChunkContext, pos: ChunkPos, chunk: Chunk, packed_rest: own PackedRest, chunk_upgrade: own Upgrade?, light: own Shared<LightData>?, light_on: bool, last_update: i64, inhabited: i64, spawn_due: bool, init_only: bool, below_zero: own Shared<Retrogen>?) -> ChunkData {
     let count = usize.wrap(context.sections) + 2
     if init_only {
         var data = ChunkData.generated_for_save_packed(context.format, pos, chunk, packed_rest, chunk_upgrade)
         data.status = context.format.init_light_status()
+        // One made again below zero says so till it's at its target, or it would get a new chunk's mobs
+        // once it's read back and finished (CAL-3251).
+        if let r = below_zero {
+            if data.status < r.value.target_status { data.retrogen = some(r.value.copy()) }
+        }
         data.preserve_biome_palette = true
         if let sl = light {
             data.add_light(per_section(sl.value.sky_mask, sl.value.sky, count), per_section(sl.value.block_mask, sl.value.block, count))
@@ -6389,7 +6403,7 @@ fn saved_data_packed(context: ChunkContext, pos: ChunkPos, chunk: Chunk, packed_
     return data
 }
 
-fn saved_data(context: ChunkContext, pos: ChunkPos, chunk: Chunk, rest: own ChunkRest, light: own Shared<LightData>?, light_on: bool, last_update: i64, inhabited: i64, spawn_due: bool, part_way: own Shared<ChunkData>?, init_only: bool) -> ChunkData {
+fn saved_data(context: ChunkContext, pos: ChunkPos, chunk: Chunk, rest: own ChunkRest, light: own Shared<LightData>?, light_on: bool, last_update: i64, inhabited: i64, spawn_due: bool, part_way: own Shared<ChunkData>?, init_only: bool, below_zero: own Shared<Retrogen>?) -> ChunkData {
     let count = usize.wrap(context.sections) + 2
     if let p = part_way {
         var data = p.value.copy()
@@ -6404,6 +6418,11 @@ fn saved_data(context: ChunkContext, pos: ChunkPos, chunk: Chunk, rest: own Chun
     if init_only {
         var data = ChunkData.generated_for_save(context.format, pos, chunk, rest)
         data.status = context.format.init_light_status()
+        // One made again below zero says so till it's at its target, or it would get a new chunk's mobs
+        // once it's read back and finished (CAL-3251).
+        if let r = below_zero {
+            if data.status < r.value.target_status { data.retrogen = some(r.value.copy()) }
+        }
         data.preserve_biome_palette = true
         if let sl = light {
             data.add_light(per_section(sl.value.sky_mask, sl.value.sky, count), per_section(sl.value.block_mask, sl.value.block, count))
