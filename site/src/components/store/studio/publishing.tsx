@@ -4,7 +4,7 @@
 // tools, and the same upload the project pages have. Nothing here approves a release.
 
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { utc } from '@/lib/store/admin';
+import { formatTimestamp } from '@/lib/store/admin';
 import { AGENT_BUILD, creatorKeys, issueCreatorKey, KEYS_MAX, MCP_TOOLS, mcpUrl, revokeCreatorKey, type CreatorKey } from '@/lib/store/publishing';
 import { labelOf, uploadBundle } from '@/lib/store/studio';
 import { useStore } from '../context';
@@ -59,7 +59,7 @@ export function KeyRow({ k, reload }: { k: CreatorKey; reload: () => Promise<voi
 	return (
 		<li>
 			<span>
-				{p.created} {utc(intl, k.created)}
+				{p.created} {formatTimestamp(intl, k.created)}
 			</span>
 			<div className="row-actions">
 				{confirming ? (

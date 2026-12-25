@@ -37,7 +37,7 @@ import protocol.ids.{DATA_VERSION}
 import resources.identifier.{Identifier}
 import server.i18n.{Locale, log_files_waiting, log_files_written_again, log_plugin_data_failed, log_rescue_no_room, log_rescue_not_marked, log_rescue_prune_left, log_rescue_prune_unlisted}
 import server.log.{Entry}
-import std.fs.{FsError, make_dir_all, remove_file, write}
+import std.fs.{make_dir_all, write}
 import std.path.{parent_dir}
 import std.net.{Waker}
 import std.thread.{Task, set_name as thread_name}
@@ -53,7 +53,7 @@ import storage.held.{Contents, Room}
 import storage.section_delta.{SectionState, read_section_state}
 import storage.region.{Compression}
 import storage.regions.{encode_tag}
-import storage.rescue.{Journal, JournalSetup, LiveJournal, ProviderMutation, Record, SAVER, dimension_of as storage_dimension, is_chunk_key, mark_all_past, mark_past, remove_journals, shared_provider_record, shared_record_problem, shared_section_record, spatial_key}
+import storage.rescue.{Journal, JournalSetup, LiveJournal, ProviderMutation, Record, SAVER, dimension_of as storage_dimension, is_chunk_key, mark_all_past, mark_past, remove_journals, remove_plugin_file, shared_provider_record, shared_record_problem, shared_section_record, spatial_key}
 import storage.saved.{SavedFiles}
 import storage.store.{Checkpointed, Given, JournalRevision, JournalWrite, MUTATE_BATCH_BYTES, MUTATE_BATCH_MAX, NO_ROOM, Prepared, ProviderCheckpoint, RecordKind, checkpoint_contents, kinds}
 import storage.world.{FirstLevel, gzipped, join, replace_file, save_level_bytes_checked}
@@ -1228,7 +1228,7 @@ impl Saver {
                 Ask.Hold | Ask.Release => {},
                 Ask.AnyWaits(ids, to) => {
                     var reply = to
-                    reply.send(self.any_waits(ids))
+                    reply.send(self.owed.journal or self.any_waits(ids))
                 },
                 Ask.Kept(to) => {
                     var bytes = self.owed.bytes
@@ -1295,12 +1295,14 @@ impl Saver {
                     }
                     if let (level, ids) = last {
                         if not self.any_waits(ids) {
-                            var logged: List<List<Entry>?> = [none]
-                            var refused: List<List<u8>?> = [none]
+                            var logged: List<List<Entry>?> = [none, none]
+                            var refused: List<List<u8>?> = [none, none]
                             var saves = Deque<(usize, Save, List<u8>?, bool)>()
-                            saves.push_last((0usize, Save.Level(level), none, false))
+                            // Twice, so that `level.dat_old` is this one too.
+                            saves.push_last((0usize, Save.Level(level.copy()), none, false))
+                            saves.push_last((1usize, Save.Level(level), none, false))
                             write_all(self.players, self.world, self.locale, saves, mut logged, mut refused)
-                            lines.extend(logged[0].take() ?? List<Entry>())
+                            for i in 0..logged.len() { lines.extend(logged[i].take() ?? List<Entry>()) }
                         }
                     }
                     if not keep and not self.owed.files_wait() and not waiting {
@@ -2537,14 +2539,13 @@ fn write_saved(folder: String, id: Identifier, bytes: own List<u8>, anew: bool, 
     if let err(e) = SavedFiles.at(folder).save_bytes(id, bytes, mut lines, anew) { lines.push(Entry.error(e)) }
 }
 
-// Writes a plugin's data file beside the world's folder crash-safely, or removes it for no bytes.
+// Writes a plugin's data file beside the world's folder crash-safely, or removes it for no bytes. Either is on the
+// disk then, as the journal may forget it next.
 fn write_plugin_file(world: String, loc: Locale, key: String, bytes: own List<u8>, anew: bool, lines: mut List<Entry>) {
     let file = join(parent_dir(world.copy()) ?? String("."), key.copy())
     if bytes.is_empty() {
-        match remove_file(file.copy()) {
-            ok => {},
-            err(FsError.NotFound) => {},
-            err(e) => lines.push(Entry.error(log_plugin_data_failed(loc, file, "{e}")).with_thrown("java.io.IOException: {e}")),
+        if let err(e) = remove_plugin_file(file.copy(), anew) {
+            lines.push(Entry.error(log_plugin_data_failed(loc, file, "{e}")).with_thrown("java.io.IOException: {e}"))
         }
         return
     }
@@ -3244,13 +3245,20 @@ impl Saving {
         self.to.send(Ask.FailJournalSyncs(count, works, most))
     }
 
+    /// Asks whether any of the world's saved data `ids` waits, as the disk refused it, or the journal does,
+    /// which this gives once the saver says so. Nothing's tried again for it.
+    pub fn any_waits(mut self, ids: own List<Identifier>) -> Receiver<bool> {
+        let reply = Receiver<bool>()
+        self.to.send(Ask.AnyWaits(ids, reply.sender()))
+        return reply
+    }
+
     /// Whether the world's saved data `ids`, as last handed over, is on the disk: what the disk refused is
     /// tried once more first.
     pub fn wrote(mut self, ids: own List<Identifier>) -> bool {
         self.wait()
         let (journal_ok, _) = self.flush_status()
-        var reply = Receiver<bool>()
-        self.to.send(Ask.AnyWaits(ids, reply.sender()))
+        var reply = self.any_waits(ids)
         return journal_ok and not (reply.wait() ?? true)
     }
 

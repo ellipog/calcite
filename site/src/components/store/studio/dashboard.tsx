@@ -5,7 +5,7 @@
 
 import Link from 'next/link';
 import { useState } from 'react';
-import { utc } from '@/lib/store/admin';
+import { formatTimestamp } from '@/lib/store/admin';
 import { STUDIO, studioPath } from '@/lib/store/config';
 import { labelOf, STATUSES, type ProjectStatus } from '@/lib/store/studio';
 import { useStore } from '../context';
@@ -69,7 +69,7 @@ export function Dashboard() {
 									</small>
 								</span>
 								<StatusMark status={p.status} />
-								<small className="when">{utc(intl, p.touched)}</small>
+								<small className="when">{formatTimestamp(intl, p.touched)}</small>
 							</Link>
 						</li>
 					);

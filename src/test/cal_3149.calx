@@ -1,0 +1,91 @@
+/// An empty server's idle trim must reach what every thread of the pool keeps of the memory it
+/// freed, also where no player ever joined (CAL-3149): a start that reads the data packs leaves
+/// free blocks with all of them, and a thread's own can only be given up by itself. Only Calx's
+/// own allocator, in a release build, keeps any, and only Linux tells what of a program's memory
+/// isn't files.
+module test.cal_3149
+
+import auth.services.{Services}
+import chat.component.{Component}
+import chat.language.{Language}
+import registry.registries.{Registries}
+import server.configuration.{Configuration}
+import server.link.{Link}
+import server.network.{ALLOC_IDLE_TICKS, LoginSettings, Network, StatusInfo}
+import server.play.{World}
+import server.status.{ServerStatus}
+import std.env.{os}
+import std.fs.{read_text}
+import std.net.{Net}
+import std.pool.{workers}
+import std.thread
+
+extern "C" {
+    // With `what` 0, 1 where the program is on Calx's allocator.
+    fn cx_alloc_trim_test(what: i32, n: usize) -> usize
+}
+
+// How much of this process's memory isn't files, in kB.
+fn held() -> i64 {
+    let status = read_text("/proc/self/status")! else panic("no status")
+    for line in status.lines() {
+        if line.starts_with("RssAnon:") {
+            return i64.parse(line["RssAnon:".len()..].trim().trim_suffix(" kB"))!
+        }
+    }
+    panic("no RssAnon")
+}
+
+// Has each thread of the pool fill 60 kB of blocks of many sizes, then free them. It keeps those.
+fn fill() {
+    let turns = unsafe { workers() } * 2
+    parallel for _ in 0usize..turns {
+        for step in 1usize..=60 {
+            let size = step * 128
+            var blocks = List<List<u8>>()
+            for _ in 0usize..60000 / size {
+                var block: List<u8> = []
+                block.reserve(size)
+                block.push(1)
+                blocks.push(block)
+            }
+        }
+        unsafe { thread.sleep(1000000) }
+    }
+}
+
+// Runs an empty server past its idle trims.
+fn idle() {
+    let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: false, prevent_proxy_connections: false, velocity_secret: none }
+    let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("CAL-3149"), 20, none), motd: "CAL-3149" }
+    let config = Configuration.new("calcite", [], [], Registries { synced: [], builtin: [] }, [])
+    var server = Network.new(Link.live(Net.new()!), status, settings, Language.empty(), Services.offline(), config, World.defaults())
+    var now: u64 = 1000000000
+    for _ in 0u32..(ALLOC_IDLE_TICKS + 110) {
+        server.tick(now)
+        now += 50000000
+    }
+    assert(server.alloc_trim_count() == 1, "the idle server trimmed {server.alloc_trim_count()} times, not once")
+}
+
+fn test_idle_trim_reaches_the_pool() {
+    // Once ahead, so what's made only the first time, such as the threads, isn't counted.
+    idle()
+    let before = held()
+    fill()
+    let filled = held()
+    idle()
+    let after = held()
+    let kept = filled - before
+    println("{before} kB, filled {filled} kB, trimmed {after} kB, on {unsafe { workers() }} threads")
+    assert(kept > 500, "the pool's threads kept {kept} kB, too little to tell")
+    assert((after - before) * 8 < kept, "of the {kept} kB the pool's threads kept, {after - before} kB are still held after the idle trim")
+    println("ok test_idle_trim_reaches_the_pool")
+}
+
+pub fn main() {
+    if os() == "linux" and unsafe { cx_alloc_trim_test(0, 0) } == 1 {
+        test_idle_trim_reaches_the_pool()
+    }
+    println("ok")
+}
