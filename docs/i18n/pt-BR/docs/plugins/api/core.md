@@ -210,7 +210,7 @@ Envia uma mensagem ao console: uma linha no log do servidor sem o nome do plugin
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 651 | 1.26 | region, global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 651 | 1.27 | region, global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
@@ -228,7 +228,7 @@ Diz qual parte do plugin roda daqui em diante nesta chamada, para um plugin feit
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 653 | 1.26 | region, global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 653 | 1.27 | region, global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -237,5 +237,24 @@ int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `name` | `str` | O nome da parte, com no máximo 256 bytes. Uma chamada pode nomear 256 partes. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## guards_logins
+
+Diz que o plugin verifica quem pode jogar, como um que pede uma senha aos jogadores, ou que não verifica mais. Quando um plugin que disse isso para, por suas falhas ou por dizer isso ele mesmo, o log e os operadores são avisados de que os logins não são verificados, ou de qual outro plugin ainda verifica. Uma versão nova diz isso de novo ao carregar.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 655 | 1.27 | global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_guards_logins(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t on);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `name` | `str` | Como as linhas o chamam, para um plugin formado por vários, com no máximo 256 bytes. Vazio para o ID do plugin. |
+| `on` | `bool` | Se ele os verifica. |
 
 Retorna 0 se a operação for bem-sucedida.

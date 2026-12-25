@@ -131,7 +131,7 @@ import plugin.spawning.{RAID_CHAIN, SPAWNING_OPS, spawning_handler, spawning_rou
 import plugin.trades.{TRADE_OPS, TRADE_TARGETS}
 import plugin.loot.{LOOT_OPS}
 import plugin.live_recipes.{RecipeOp}
-import plugin.menus.{BagKey, MenuOp}
+import plugin.menus.{BagKey, MenuOp, slots_of}
 import world.living.{WORKER_COMBAT_OPS}
 import plugin.hooks.{ActiveHooks}
 import std.toml.{Toml}
@@ -495,6 +495,9 @@ pub enum Notice {
     MoreFaults(String, u64)
     /// A protection handler was disabled. Its checks now refuse every break.
     MiningBlocked(String)
+    /// A plugin that checked who may play is off: what it's called, those that still do, and whether anybody can join
+    /// under any name as it is, for nothing else checks names (CAL-2835).
+    LoginsUnchecked(String, List<String>, bool)
     /// A plugin without `session_op` gave a player these nodes of commands for operators of level 3 and 4, where
     /// that takes it: they don't count (D2927).
     GivenInVain(String, List<String>)
@@ -742,6 +745,9 @@ pub struct AheadAsk {
     pub region: u32
     pub input: List<u8>
 }
+
+// The interface from which a plugin can cancel `player_death`, `entity_death` and `status_ping` (CAL-2835).
+const CANCELS_MORE_SINCE: u32 = 27
 
 // The most lanes one plugin's `sense` calls run ahead on at once (CAL-1801). Each has its own heap
 // or store, and the calls are dealt to them in their order, whatever the pool's size, so each runs
@@ -4134,6 +4140,12 @@ pub struct PluginHost {
     /// Those of handlers of events in the middle of something, `keep_inventory`, given to the players
     /// once that's over. A later write to the same slot takes the place of one here.
     pub kept_inventory: List<InventoryChange> = []
+    /// The dying player whose inventory is what's to be left of it while a plugin that doesn't follow Paper hears
+    /// of it, 0 for none, and what those plugins put in it (CAL-2835).
+    bare_player: u64 = 0
+    bare_puts: List<InventoryChange> = []
+    // Theirs as plugins that follow Paper left it meanwhile.
+    bare_shown: List<PlayerItems> = []
     /// The same of `effect_apply`, which no handler sees before they're given: what's consumed is read
     /// as it was till its doses are all done.
     pub dosed_inventory: List<InventoryChange> = []
@@ -6421,6 +6433,7 @@ impl PluginHost {
         let budget = if self.plugins[i].keeps_live(scope, kind) { Budget.Live } else { asked }
         self.plugins[i].guard.starts_live = scope == SCOPE_LIVE and kind == CALL_KIND_LIVE and subject == u64(LIVE_CALL_START)
         self.bindings.whole = whole
+        self.bindings.follows_paper = self.plugins[i].manifest.follows_paper
         let directory = self.bindings.online.copy()
         if whole { self.bind_waiting() }
         let before = if whole { self.bind_whole_reads() } else { none }
@@ -6673,6 +6686,7 @@ impl PluginHost {
         self.resolve_after_disables(claims)
         if let b = before { self.unbind_whole_reads(b) }
         self.bindings.whole = false
+        self.bindings.follows_paper = false
         self.bindings.placed = none
         self.bindings.ordered = none
         self.bindings.world_changes = none
@@ -7122,9 +7136,49 @@ impl PluginHost {
     }
 
     // Queue accepted stacks for the server and show them to subsequent callbacks.
+    // Whether the plugin may cancel the event, where that can be: a death and a ping couldn't be before 1.27, so one
+    // that asks for an older interface is refused it as ever (CAL-2835).
+    fn may_cancel(self, plugin: usize, event: u32) -> bool {
+        if not [EVENT_PLAYER_DEATH, EVENT_ENTITY_DEATH, EVENT_STATUS_PING].contains(event) { return true }
+        let (major, minor) = (self.plugins[plugin].manifest.api_major, self.plugins[plugin].manifest.api_minor)
+        return self.plugins[plugin].manifest.follows_paper or major > 1 or minor >= CANCELS_MORE_SINCE
+    }
+
+    // A death takes what's carried before a plugin made for this server hears of it, and only after one that follows
+    // Paper has: so the first finds the inventory of who's dying as it's left, `on`, till it returns.
+    fn turn_bare(mut self, on: bool) {
+        let player = if on { self.bindings.region_player } else { self.bare_player }
+        let turned = if let lent = self.bindings.players { player != 0 and lent.bare(player, on) } else { false }
+        if not turned { return }
+        self.bare_player = if on { player } else { 0u64 }
+        let all = if let shown = self.bindings.inventories { shown.value.copy() } else { return }
+        // What a plugin that follows Paper put there isn't in the one that's left.
+        var others = all.filter(|p| p.player != player)
+        if on {
+            self.bare_shown = all.filter(|p| p.player == player)
+        } else {
+            others.extend(self.bare_shown)
+            self.bare_shown = []
+        }
+        self.bindings.inventories = some(Shared(others))
+    }
+
+    /// Ends what plugins put in the inventory of one who was to die: theirs where they live on, `lives`, and else
+    /// gone with their body, as they respawn with none of it.
+    pub fn settle_bare(mut self, lives: bool) {
+        let puts = self.bare_puts.copy()
+        if lives { self.inventory_changes.extend(puts) }
+        self.bare_puts.clear()
+    }
+
     fn take_inventory(mut self, changes: List<InventoryChange>) {
         var shown = if let all = self.bindings.inventories { all.value.copy() } else { List<PlayerItems>() }
         for c in changes {
+            if self.bare_player != 0 and c.player == self.bare_player {
+                if let lent = self.bindings.players { lent.put_now(c.player, c.slot, c.stack.copy()) }
+                self.bare_puts.push(c.copy())
+                continue
+            }
             if self.bindings.players != none and not shown.any(|p| p.player == c.player) {
                 if let p = self.bindings.items_of(c.player) { shown.push(p) }
             }
@@ -7441,8 +7495,10 @@ impl PluginHost {
                         },
                     }
                 }
-                self.bindings.event = some(EventCall { cancelled: outcome.cancelled, writable: info.cancellable and cancellable and not observe, event: event, mutable: not observe and notice == none, global: scope == SCOPE_GLOBAL, break_frame: frame.copy(), fixed: fixed.copy(), inventory: snapshot, inventory_writable: live_inventory and not observe, entity: entity })
+                self.bindings.event = some(EventCall { cancelled: outcome.cancelled, writable: info.cancellable and cancellable and not observe and self.may_cancel(plugin, event), event: event, mutable: not observe and notice == none, global: scope == SCOPE_GLOBAL, break_frame: frame.copy(), fixed: fixed.copy(), inventory: snapshot, inventory_writable: live_inventory and not observe, entity: entity })
+                if event == EVENT_PLAYER_DEATH and not self.plugins[plugin].manifest.follows_paper { self.turn_bare(true) }
                 let out = self.call(plugin, String(info.name), scope, budget, CALL_KIND_EVENT, target, call_input, tick_limited: tick_limited)
+                if self.bare_player != 0 and event == EVENT_PLAYER_DEATH { self.turn_bare(false) }
                 self.bindings.event = none
                 if chunk != none {
                     if let services = mut self.services { services.value.end_chunk_event() }
@@ -8841,7 +8897,7 @@ impl PluginHost {
                     if who == raw { here = false }
                     false
                 },
-                MenuOp.Put(bag, _, _) => here or bag != BagKey.Menu(raw),
+                MenuOp.Put(bag, _, _) => here or slots_of(bag) != BagKey.Menu(raw),
                 _ => false,
             }
             if taken {
@@ -9635,6 +9691,22 @@ impl PluginHost {
     /// Waits until previously queued crash reports have been written.
     pub fn flush_reports(self) {
         if let queue = self.reports_out { queue.value.flush() }
+    }
+
+    /// Has the plugins that checked who may play and are off now among the notices, once the server has said whether
+    /// it checks names itself. One that goes as the server stops isn't told of.
+    pub fn settle_logins(mut self) {
+        if not self.running { return }
+        let s = mut self.services else return
+        if s.value.login_guards.is_empty() and s.value.guards_gone.is_empty() { return }
+        let facts = s.value.facts.copy() else return
+        var on = Set<String>()
+        for p in self.plugins {
+            if p.enabled { on.insert(p.manifest.id.copy()) }
+        }
+        let (gone, others) = s.value.take_guards_gone(on)
+        let any_name = not facts.value.online_mode and not facts.value.is_forwarded
+        for name in gone { self.notices.push(Notice.LoginsUnchecked(name.copy(), others.copy(), any_name)) }
     }
 
     /// Whether there are notices to take.

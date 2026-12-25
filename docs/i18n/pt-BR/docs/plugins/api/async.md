@@ -169,7 +169,7 @@ Segura o servidor até que uma das operações do plugin tenha um resultado ou u
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 610 | 1.26 | global, server, live | `hold_tick` | `async_io` | independente da versão do protocolo |
+| 610 | 1.27 | global, server, live | `hold_tick` | `async_io` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
@@ -187,7 +187,7 @@ Escuta conexões TCP. O primeiro resultado diz que a porta está aberta, com seu
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 614 | 1.26 | global, server, live | `tcp_listen` | `async_io` | independente da versão do protocolo |
+| 614 | 1.27 | global, server, live | `tcp_listen` | `async_io` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
@@ -206,7 +206,7 @@ Pede uma chamada `between` assim que o servidor tiver tempo entre dois ticks. Pe
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 630 | 1.26 | global, server, live | nenhuma | `async_io` | independente da versão do protocolo |
+| 630 | 1.27 | global, server, live | nenhuma | `async_io` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_between_ask(uint64_t ctx);
@@ -220,7 +220,7 @@ Quanto tempo a chamada `between` ainda pode durar, como consta no registro de en
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 631 | 1.26 | global, server, live | nenhuma | `async_io` | independente da versão do protocolo |
+| 631 | 1.27 | global, server, live | nenhuma | `async_io` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_between_left(uint64_t ctx);
@@ -228,13 +228,32 @@ int32_t calcite_v1_between_left(uint64_t ctx);
 
 Retorna a quantidade. O tempo que resta, em microssegundos.
 
+## async_hash
+
+Calcula o hash de uma senha fora do tick, já que guardar e conferir uma deve demorar: com Argon2, BCrypt ou PBKDF2. Alguns hashes rodam ao mesmo tempo, com 256 MiB de memória ao todo, e os outros esperam a vez. `bad_argument` para um pedido que não pode ser lido ou que pede mais do que um hash pode custar. No escopo net, somente o callback de login do provedor de autenticação e chamadas `frame` de login de um plugin tradutor (exceto `closed` e `accepted`) podem iniciá-lo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 654 | 1.27 | region, global, net, server, live | nenhuma | `async_io` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_async_hash(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `request` | `bytes` | Um compound NBT: `algorithm`, um de `argon2d`, `argon2i`, `argon2id`, `bcrypt`, `pbkdf2_sha1`, `pbkdf2_sha256`, `pbkdf2_sha384` e `pbkdf2_sha512`, `password` e `salt`, arrays de bytes, `rounds`, quantas vezes, e `length`, quantos bytes dar, 32 se omitido. Argon2 também tem `memory` em KiB, 65536 se omitido, `lanes`, 1 se omitido, e os arrays de bytes `secret` e `data`. |
+| `callback` | `u32` | O número do callback que o `on_call` do plugin recebe ao terminar. `async_result` então tem os bytes do hash em `data`. |
+
+Resultado: [`handle:async_op`](README.md#handles). A operação.
+
 ## async_start_tls
 
 Continua com TLS sobre um socket TCP aberto, para um protocolo que começa sem criptografia e depois muda, quando o plugin já leu a resposta do servidor a essa mudança. O socket mantém o seu handle. O próximo resultado diz que ele está aberto de novo, com o que foi acordado, como em um socket do tipo `tls`, ou por que não, e então o socket está fechado: ele nunca volta a ficar sem criptografia. Até esse resultado, `async_send` retorna `pending` e não envia nada. O que foi enviado antes vai primeiro. `conflict` enquanto o plugin não tiver recebido algo que o servidor enviou, `pending` antes de o socket estar aberto, `bad_handle` para tudo que não seja uma conexão TCP aberta pelo plugin, e `bad_argument` para um host que não pode ser um. Se o servidor disser mais alguma coisa antes do handshake, isso é recusado, pois chegou sem criptografia, e o socket é fechado.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 705 | 1.26 | region, global, server, live | `sockets` | `async_io` | independente da versão do protocolo |
+| 705 | 1.27 | region, global, server, live | `sockets` | `async_io` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len, uint32_t own_check);

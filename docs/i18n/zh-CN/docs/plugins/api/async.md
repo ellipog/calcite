@@ -169,7 +169,7 @@ int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, si
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 610 | 1.26 | global, server, live | `hold_tick` | `async_io` | 不绑定协议版本 |
+| 610 | 1.27 | global, server, live | `hold_tick` | `async_io` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
@@ -187,7 +187,7 @@ int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_pt
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 614 | 1.26 | global, server, live | `tcp_listen` | `async_io` | 不绑定协议版本 |
+| 614 | 1.27 | global, server, live | `tcp_listen` | `async_io` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
@@ -206,7 +206,7 @@ int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, si
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 630 | 1.26 | global, server, live | 无 | `async_io` | 不绑定协议版本 |
+| 630 | 1.27 | global, server, live | 无 | `async_io` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_between_ask(uint64_t ctx);
@@ -220,7 +220,7 @@ int32_t calcite_v1_between_ask(uint64_t ctx);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 631 | 1.26 | global, server, live | 无 | `async_io` | 不绑定协议版本 |
+| 631 | 1.27 | global, server, live | 无 | `async_io` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_between_left(uint64_t ctx);
@@ -228,13 +228,32 @@ int32_t calcite_v1_between_left(uint64_t ctx);
 
 返回数量。 剩余时间，单位为微秒。
 
+## async_hash
+
+在 tick 之外计算密码的哈希，因为存储和检查密码本来就应当耗时：使用 Argon2、BCrypt 或 PBKDF2。同时只运行少数几个哈希，总共使用 256 MiB 内存，其余的排队等待。无法读取的请求，或超出单个哈希允许开销的请求，返回 `bad_argument`。在 net 作用域中，只有认证提供程序的登录回调以及协议转换插件的登录 `frame` 调用（不含 `closed` 和 `accepted`）可以发起操作。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 654 | 1.27 | region, global, net, server, live | 无 | `async_io` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_async_hash(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `request` | `bytes` | NBT 复合标签：`algorithm` 为 `argon2d`, `argon2i`, `argon2id`, `bcrypt`, `pbkdf2_sha1`, `pbkdf2_sha256`, `pbkdf2_sha384`、`pbkdf2_sha512` 之一，`password` 和 `salt` 为字节数组，`rounds` 为次数，`length` 为要返回的字节数，省略时为 32。Argon2 还有以 KiB 为单位的 `memory`（省略时为 65536）、`lanes`（省略时为 1），以及字节数组 `secret` 和 `data`。 |
+| `callback` | `u32` | 完成时插件的 `on_call` 收到的回调编号。此时 `async_result` 的 `data` 中是哈希的字节。 |
+
+结果： [`handle:async_op`](README.md#handles). 操作。
+
 ## async_start_tls
 
 在已打开的 TCP 套接字上转入 TLS，用于先以明文开始、随后切换的协议。请在插件读完服务器对切换的答复之后调用。套接字的句柄保持不变。它的下一个结果说明已重新打开，并像 `tls` 类型的套接字那样附上协商的内容，或说明未能打开的原因；若未能打开，套接字随即关闭，绝不会退回明文。在该结果到来之前，`async_send` 返回 `pending`，且不发送任何内容。之前发送的内容会先发出。服务器发来的内容尚有未交给插件的部分时返回 `conflict`，套接字打开之前返回 `pending`，不是由插件打开的 TCP 连接时返回 `bad_handle`，主机无效时返回 `bad_argument`。如果服务器在握手之前又发来内容，由于它未经加密，将被拒绝，并关闭套接字。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 705 | 1.26 | region, global, server, live | `sockets` | `async_io` | 不绑定协议版本 |
+| 705 | 1.27 | region, global, server, live | `sockets` | `async_io` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len, uint32_t own_check);

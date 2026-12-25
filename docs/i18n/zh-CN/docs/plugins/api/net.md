@@ -385,7 +385,7 @@ int32_t calcite_v1_connection_protocol_set(uint64_t ctx, uint64_t connection, in
 
 ## connection_info
 
-以无名二进制 NBT 复合标签返回 `connection` 的元数据，包含 `handle` (Long)、`protocol` (Int)、`server_protocol` (Int)、`server_version` (String)、`state` (Int, `ProtocolState`)、`online_mode` (Byte)、`velocity_forwarding` (Byte)、`compression_threshold` (Int，服务器配置的阈值，禁用时为 -1)、`encrypted` (Byte)、`compressed` (Byte)、`translated` (Byte)、`host` (String，客户端连接的主机)、`typed_host` (String，玩家输入的主机；SRV 记录将其指向别处时与 `host` 不同。只有 26.4 及以后的客户端会提供，否则与 `host` 相同)、`port` (Int)、`peer_ip` (String)、`peer_port` (Int)，以及自 1.26 起的 `transferred`（Byte，是否由另一台服务器将客户端转移过来）、`brand`（String，客户端的自称，在其告知之前没有）、`channels`（String 的 List，即客户端声明的自定义数据通道）和 `options`（Compound，即客户端自己的选项：`locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`)）。
+以无名二进制 NBT 复合标签返回 `connection` 的元数据，包含 `handle` (Long)、`protocol` (Int)、`server_protocol` (Int)、`server_version` (String)、`state` (Int, `ProtocolState`)、`online_mode` (Byte)、`velocity_forwarding` (Byte)、`compression_threshold` (Int，服务器配置的阈值，禁用时为 -1)、`encrypted` (Byte)、`compressed` (Byte)、`translated` (Byte)、`host` (String，客户端连接的主机)、`typed_host` (String，玩家输入的主机；SRV 记录将其指向别处时与 `host` 不同。只有 26.4 及以后的客户端会提供，否则与 `host` 相同)、`port` (Int)、`peer_ip` (String)、`peer_port` (Int)，以及自 1.27 起的 `transferred`（Byte，是否由另一台服务器将客户端转移过来）、`brand`（String，客户端的自称，在其告知之前没有）、`channels`（String 的 List，即客户端声明的自定义数据通道）和 `options`（Compound，即客户端自己的选项：`locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`)）。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -606,13 +606,33 @@ int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const u
 
 成功时返回 0。
 
+## connection_resend_chunk
+
+将转译客户端已有的单个区块再发送一次，用于收到整个区块比收到其中的变化更合适的客户端。例如，1.13.2 及更早的游戏会自行为 `section_blocks_update` 中的每个方块计算光照，遇到远高于地面的大片地板时会卡住不动。调用成功后，该区块会排在 `connection_resend` 加入队列的区块之前，占用尚未收到的区块留下的空位，在光照处理完调用之前的变化后立即发送，多数情况下在几刻之内。它是一个 `level_chunk_with_light`，内容为发送时区块中的内容，并像其他包一样作为帧到达插件。在此期间客户端保留该区块，因此其中的变化和移动照常发送。在等待期间再次请求的区块最多发送两次，最后一次包含最后一次调用之前的所有变化。已有 1,024 个区块在等待时，再请求一个会像 `connection_resend` 那样发送客户端拥有的所有区块。对于客户端没有的区块，或在任一轴上距玩家超过 33 的区块，不会发送任何内容。对于世界之外的区块返回 `bad_argument`。在 `PRIORITY_OBSERVE` 中或本插件未用 `connection_translate` 接管该连接时返回 `denied`，在 play 之外以及 `closed`、`accepted` 和身份验证提供者调用中返回 `wrong_phase`，其他连接返回 `stale_handle`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 426 | 1.26 | net | `raw_packets` | `raw_packets` | 绑定协议版本 |
+
+```c
+int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 由本插件接管的当前连接。 |
+| `chunk_x` | `i32` | 区块的 X 坐标，即方块 X 除以 16 并向下取整。 |
+| `chunk_z` | `i32` | 区块的 Z 坐标。 |
+
+成功时返回 0。
+
 ## channel_open
 
 随时打开一个游戏阶段的自定义数据通道，在调用结束后生效。与 `channel_register` 的通道不同，任意数量的插件都可以打开它。当前在游戏中的客户端和之后加入的客户端都会通过 `minecraft:register` 得知，它们在该通道上发送的内容会触发 `client_payload`。插件被禁用或重新加载时会释放其通道。对于某个插件在加载时注册的通道、`minecraft:register`、`minecraft:unregister` 以及 Velocity 的通道，返回 `conflict`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 504 | 1.26 | global, server, live | `modded_clients` | `core` | 不绑定协议版本 |
+| 504 | 1.27 | global, server, live | `modded_clients` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -630,7 +650,7 @@ int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 505 | 1.26 | global, server, live | `modded_clients` | `core` | 不绑定协议版本 |
+| 505 | 1.27 | global, server, live | `modded_clients` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -648,7 +668,7 @@ int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 506 | 1.26 | region, global, server, live | `modded_clients` | `core` | 不绑定协议版本 |
+| 506 | 1.27 | region, global, server, live | `modded_clients` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -668,7 +688,7 @@ int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 642 | 1.26 | region, global, net, server, live | `world_write` | `core` | 不绑定协议版本 |
+| 642 | 1.27 | region, global, net, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
@@ -686,7 +706,7 @@ int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 643 | 1.26 | region, global, net, server, live | `world_write` | `core` | 不绑定协议版本 |
+| 643 | 1.27 | region, global, net, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
@@ -706,7 +726,7 @@ int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 644 | 1.26 | net, region, global, server, live | 无 | `core` | 不绑定协议版本 |
+| 644 | 1.27 | net, region, global, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);

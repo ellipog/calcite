@@ -118,6 +118,8 @@ A storage plugin's call for the world it keeps has at least 10 seconds of real t
 
 A plugin made of several, such as a bundle of converted ones, can say with `part_running(name)` which of them runs from there on in the call. If the call is stopped or fails, the log and the report name that part, and the one that took the most of the call's time if that's another.
 
+A plugin that checks who may play, such as one that asks players for a password, says so with `guards_logins(name, on)`. If it goes off, for its faults or by saying so itself, the log and the operators are told that nobody's login is checked, or which other plugin still does. Without a proxy that forwards players, a server in offline mode then lets anybody in under any name, and the line says that too.
+
 ## Memory
 
 `plugin-heap-mb` in `calcite.properties` (256 MiB by default, 1 to 1024) or a plugin's own `heap-mb` caps its memory. While `plugin-heap-mb` is 256, a plugin with [`hold_tick`](#plugins-that-may-be-slow) and no `heap-mb` of its own has 512.

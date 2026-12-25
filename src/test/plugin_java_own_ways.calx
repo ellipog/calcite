@@ -1,0 +1,226 @@
+/// A converted plugin whose own mobs of Minecraft's say what clients take them for, how they jump, whether their
+/// eyes are in water and whether a rider has to get off under it (CAL-2839), on a live server, with a player who
+/// rides one and leaves it again.
+module test.plugin_java_own_ways
+
+import protocol.play.{ClientboundAddEntity}
+import protocol.wire.{Reader}
+import registry.builtin.{builtin_entries}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.java_class.{jar_of}
+import test.support.java_lines.{class_text}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const ENTITY_TYPES: usize = 7
+
+const PLUGIN: str = #"
+known class probe/Pet net/minecraft/world/entity/animal/pig/Pig
+known probe/Pet.<init>(Lnet/minecraft/world/level/Level;)V
+known probe/Pet.said()Ljava/lang/String;
+known class probe/Odd net/minecraft/world/entity/monster/zombie/Zombie
+known probe/Odd.<init>(Lnet/minecraft/world/level/Level;)V
+field Pet pet
+field Odd odd
+command pet
+  Location at = Bukkit.getPlayer("Ann").getLocation()
+  ServerLevel level = (Bukkit.getWorld("world") as CraftWorld).getHandle()
+  pet = new Pet(level)
+  pet.snapTo(at.getX(), at.getY(), at.getZ(), 0.0f, 0.0f)
+  log "added", level.addFreshEntity(pet)
+command odd
+  Location at = Bukkit.getPlayer("Ann").getLocation()
+  ServerLevel level = (Bukkit.getWorld("world") as CraftWorld).getHandle()
+  odd = new Odd(level)
+  odd.snapTo(at.getX(), at.getY(), at.getZ(), 0.0f, 0.0f)
+  log "added", level.addFreshEntity(odd)
+command how
+  LivingEntity bukkits = pet.getBukkitEntity() as LivingEntity
+  log pet.said(), bukkits.getRemainingAir(), bukkits.getType()
+command ride
+  log pet.getBukkitEntity().addPassenger(Bukkit.getPlayer("Ann"))
+command leave
+  log Bukkit.getPlayer("Ann").leaveVehicle()
+command jump
+  pet.getJumpControl().jump()
+  log "asked"
+"#
+
+const CLASSES: str = #"
+class probe/Pet extends net/minecraft/world/entity/animal/pig/Pig
+version 65
+field jumps I private
+method <init> (Lnet/minecraft/world/level/Level;)V public
+aload_0
+getstatic net/minecraft/world/entity/EntityTypes.PIG Lnet/minecraft/world/entity/EntityType;
+aload_1
+invokespecial net/minecraft/world/entity/animal/pig/Pig.<init> (Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+return
+end
+method registerGoals ()V protected
+return
+end
+method getAddEntityPacket (Lnet/minecraft/server/level/ServerEntity;)Lnet/minecraft/network/protocol/Packet; public
+new net/minecraft/network/protocol/game/ClientboundAddEntityPacket
+dup
+aload_0
+aload_1
+invokespecial net/minecraft/network/protocol/game/ClientboundAddEntityPacket.<init> (Lnet/minecraft/world/entity/Entity;Lnet/minecraft/server/level/ServerEntity;)V
+astore_2
+aload_2
+invokevirtual java/lang/Object.getClass ()Ljava/lang/Class;
+ldc text "type
+invokevirtual java/lang/Class.getDeclaredField (Ljava/lang/String;)Ljava/lang/reflect/Field;
+astore_3
+aload_3
+iconst_1
+invokevirtual java/lang/reflect/Field.setAccessible (Z)V
+aload_3
+aload_2
+getstatic net/minecraft/world/entity/EntityTypes.COW Lnet/minecraft/world/entity/EntityType;
+invokevirtual java/lang/reflect/Field.set (Ljava/lang/Object;Ljava/lang/Object;)V
+aload_2
+areturn
+end
+method jumpFromGround ()V public
+aload_0
+dup
+getfield probe/Pet.jumps I
+iconst_1
+iadd
+putfield probe/Pet.jumps I
+aload_0
+invokespecial net/minecraft/world/entity/animal/pig/Pig.jumpFromGround ()V
+return
+end
+method dismountsUnderwater ()Z public
+iconst_0
+ireturn
+end
+method isEyeInFluid (Lnet/minecraft/tags/TagKey;)Z public
+iconst_0
+ireturn
+end
+method said ()Ljava/lang/String; public
+aload_0
+getfield probe/Pet.jumps I
+invokestatic java/lang/String.valueOf (I)Ljava/lang/String;
+ldc text "/
+invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+aload_0
+getfield probe/Pet.passengers Lcom/google/common/collect/ImmutableList;
+invokevirtual com/google/common/collect/ImmutableList.size ()I
+invokestatic java/lang/String.valueOf (I)Ljava/lang/String;
+invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+areturn
+end
+endclass
+class probe/Odd extends net/minecraft/world/entity/monster/zombie/Zombie
+version 65
+method <init> (Lnet/minecraft/world/level/Level;)V public
+aload_0
+aload_1
+invokespecial net/minecraft/world/entity/monster/zombie/Zombie.<init> (Lnet/minecraft/world/level/Level;)V
+return
+end
+method registerGoals ()V protected
+return
+end
+method getType ()Lnet/minecraft/world/entity/EntityType; public
+getstatic net/minecraft/world/entity/EntityTypes.CREEPER Lnet/minecraft/world/entity/EntityType;
+areturn
+end
+endclass
+"#
+
+/// The plugin as a jar.
+pub fn made() -> List<u8> {
+    return jar_of("{class_text("Ways", PLUGIN)}{CLASSES}")
+}
+
+/// What the plugin logs of one command, once so many ticks have gone by.
+fn said(s: mut Server, command: str, ticks: i32 = 1) -> String {
+    s.log.clear()
+    s.rig.console(String(command))
+    s.rig.tick_n(ticks)
+    s.listen()
+    let line = s.log.find(|l| l.starts_with("[ways] ")) else {
+        let nothing = "/{command} says nothing: {s.log}"
+        s.want(false, nothing)
+        return String()
+    }
+    return line.trim_prefix("[ways] ").copy()
+}
+
+// The types of the entities clients were told of.
+fn shown(s: mut Server, at: usize) -> List<String> {
+    let types = builtin_entries(ENTITY_TYPES)
+    var out = List<String>()
+    for (name, body) in s.sent(at) {
+        if name != "add_entity" { continue }
+        var r = Reader.new(body.copy())
+        let packet = ClientboundAddEntity.read(mut r)!
+        var rest = Reader.new(packet.body.copy())
+        _ = rest.uuid()!
+        out.push(types[usize.wrap(rest.varint()!)].copy())
+    }
+    return out
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Ways.jar")
+    write(jar, made())!
+    let told = convert(calx.copy(), [jar], join(plugins.copy(), "ways.calcite"))
+    assert(not told.contains("aren't asked") and not told.contains("it calls aren't there"), told)
+
+    var s = Server.start(dir.copy())
+    s.rig.console("gamerule minecraft:spawn_mobs false")
+    let ann = s.join("Ann")
+    s.rig.tick_n(20)
+    _ = s.sent(ann)
+
+    let added = said(mut s, "pet", ticks: 5)
+    s.want(added == "added true", "it's there: {added}")
+    let first = shown(mut s, ann)
+    s.want(first.contains("cow") and not first.contains("pig"), "clients take it for a cow: {first}")
+    let odd = said(mut s, "odd", ticks: 5)
+    s.want(odd == "added true", "so is the other: {odd}")
+    let second = shown(mut s, ann)
+    s.want(second.contains("creeper") and not second.contains("zombie"), "and that for a creeper: {second}")
+    let how = said(mut s, "how")
+    s.want(how == "0/0 300 PIG", "for the server it's a pig: {how}")
+
+    // It jumps as its class says, which has the game do it.
+    s.rig.tick_n(20)
+    _ = said(mut s, "jump", ticks: 10)
+    let jumped = said(mut s, "how")
+    s.want(jumped.starts_with("1/0 "), "it jumped once: {jumped}")
+
+    // Ann rides it, and again under water.
+    let on = said(mut s, "ride", ticks: 3)
+    s.want(on == "true", "she sits: {on}")
+    let ridden = said(mut s, "how")
+    s.want(ridden.starts_with("1/1 "), "she's among those who ride it: {ridden}")
+    s.rig.console("execute at Ann run fill ~-2 ~-1 ~-2 ~2 ~4 ~2 minecraft:water")
+    s.rig.tick_n(60)
+    let under = said(mut s, "how")
+    s.want(under == "1/1 300 PIG", "she stays on, and it has all its air: {under}")
+    let off = said(mut s, "leave", ticks: 3)
+    s.want(off == "true", "she leaves: {off}")
+    let alone = said(mut s, "how")
+    s.want(alone.starts_with("1/0 "), "nobody rides it now: {alone}")
+
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

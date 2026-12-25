@@ -1,16 +1,18 @@
 module jrt.minecraft_syncher
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{DATA_ACCESSOR, DATA_ITEM, DATA_ITEM_ARRAY, DATA_SERIALIZER, DATA_VALUE, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, SYNCHED_ENTITY_DATA}
+import jrt.classes.{DATA_ACCESSOR, DATA_BUILDER, DATA_ITEM, DATA_ITEM_ARRAY, DATA_SERIALIZER, DATA_VALUE, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, SYNCHED_ENTITY_DATA, UNSUPPORTED_OPERATION_EXCEPTION}
 import jrt.bodies.{tag_at}
 import jrt.component.{each}
 import jrt.data.{Data}
-import jrt.entities.{get_entity_id, uuid_of}
-import jrt.entity_host.{look}
+import jrt.entities.{get_entity_id, kind_of, uuid_of, value as saved_value}
+import jrt.entity_host.{look, type_synced}
 import jrt.minecraft_handles.{ENTITY_DATA, OF, OWN_NUMBER, craft_of, own_state}
 import jrt.minecraft_packets.{Body, Reader, fill, name_packet}
 import jrt.minecraft_saves.{change}
-import jrt.minecraft_values.{BOOLEAN, BYTE, INT, KINDS, OPTIONAL_COMPONENT, POSE, kind_name, kind_number, read, written}
+import jrt.minecraft_synced_ids.{first_free, game_class}
+import jrt.minecraft_values.{BOOLEAN, BYTE, FLOAT, INT, KINDS, OPTIONAL_COMPONENT, POSE, kind_name, kind_number, read, written}
+import jrt.mirrors.{number_of}
 import jrt.object.{same, shared_box, text_of}
 import jrt.packet_ids as packets
 import jrt.vm.{Vm}
@@ -93,10 +95,32 @@ const MOST_KINDS: usize = 64
 
 /// The one for a value's number and its kind.
 pub fn accessor(vm: mut Vm, id: i32, kind: i32) -> Ref {
-    let made = shared_box(mut vm, DATA_ACCESSOR, usize.wrap(id) * MOST_KINDS + usize.wrap(kind), MOST_VALUES * MOST_KINDS, i64(id))
     let how = serializer(mut vm, kind)
+    if usize.wrap(id) >= MOST_VALUES {
+        let one = vm.new_object(DATA_ACCESSOR)
+        init_accessor(mut vm, one, id, how)
+        return one
+    }
+    let made = shared_box(mut vm, DATA_ACCESSOR, usize.wrap(id) * MOST_KINDS + usize.wrap(kind), MOST_VALUES * MOST_KINDS, i64(id))
     vm.put_r(made, 0, how)
     return made
+}
+
+/// The most a value's number can be.
+const LAST: i32 = 254
+
+/// The next number of a class, for a value of a kind.
+//@ net/minecraft/network/syncher/SynchedEntityData.defineId(Ljava/lang/Class;Lnet/minecraft/network/syncher/EntityDataSerializer;)Lnet/minecraft/network/syncher/EntityDataAccessor;
+pub fn define_id(vm: mut Vm, of: Ref, how: Ref) -> Ref ! Thrown {
+    let class = try number_of(vm, of)
+    let kind = try kind_in(vm, how)
+    let id = first_free(vm, class)
+    if id > LAST {
+        let name = vm.class_name(class)
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "an entity's values are numbered up to {LAST}, and {name} would have number {id}")
+    }
+    vm.synced_ids.insert(class, id + 1)
+    return accessor(mut vm, id, kind)
 }
 
 //@ net/minecraft/network/syncher/EntityDataAccessor.<init>(ILnet/minecraft/network/syncher/EntityDataSerializer;)V
@@ -134,14 +158,16 @@ pub fn accessor_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 
 // One value with its accessor, `SynchedEntityData.DataItem`. refs: the accessor, the value, or null while
 // it's only in its payload as the packet has it, and what it was defined as, or null while nobody has set
-// another. prims: whether it's another than that, for one that came from the server, and whether it was set
-// since the last time its changes were asked for.
+// another. prims: whether it's another than that, for one that came from the server, whether it was set
+// since the last time its changes were asked for, and whether only the plugin has it, since its class has
+// more or other values than the server's entity.
 
 const ACCESSOR: usize = 0
 const VALUE: usize = 1
 const DEFINED: usize = 2
 const CHANGED: usize = 0
 const DIRTY: usize = 1
+const MINE: usize = 2
 
 /// One with the value that the packet has as `bytes`.
 pub fn item_of_bytes(vm: mut Vm, id: i32, kind: i32, bytes: List<u8>) -> Ref {
@@ -282,7 +308,7 @@ pub fn give_over(vm: mut Vm, this: Ref) ! Thrown {
     let all = vm.peek_r(this, ITEMS)
     for item in try each(mut vm, all) {
         let value = value_set(vm, item)
-        if value == NULL {
+        if value == NULL or vm.peek_i(item, MINE) != 0 {
             continue
         }
         let access = vm.peek_r(item, ACCESSOR)
@@ -290,14 +316,94 @@ pub fn give_over(vm: mut Vm, this: Ref) ! Thrown {
         let now = try written(mut vm, kind, value)
         let was = payload(vm, item)
         if was != now {
-            try change(mut vm, holder, id, was, now, value)
+            try change(mut vm, holder, id, kind, was, now, value)
             hold(mut vm, item, value, now)
         }
     }
 }
 
+/// Asks a plugin's class for what it defines of its own, and has an entity's values so: `items` are those the
+/// game gives it. Those that the server's entity hasn't are only the plugin's, as no client has a place for
+/// them.
+pub fn with_defined(vm: mut Vm, this: Ref, items: own List<Ref>) -> List<Ref> ! Thrown {
+    let builder = vm.new_object(DATA_BUILDER)
+    init_builder(mut vm, builder, this)
+    let base = vm.new_array_of(DATA_ITEM_ARRAY, items.copy())
+    vm.put_r(builder, BASE, base)
+    let first = vm.new_list(items[..items.len().min(EVERY)].copy())
+    vm.put_r(builder, ITEMS, first)
+    try (vm.hooks.own_data)(mut vm, this, builder)
+    var all = items.copy()
+    for (id, one) in (try vm.items(vm.peek_r(builder, ITEMS))).enumerate() {
+        if one == NULL or items.contains(one) {
+            continue
+        }
+        while all.len() < id {
+            all.push(NULL)
+        }
+        if id >= all.len() {
+            vm.put_i(one, MINE, 1)
+            all.push(one)
+            continue
+        }
+        let had = all[id]
+        let same_kind = had != NULL and (try kind_of_item(vm, had)) == (try kind_of_item(vm, one))
+        if same_kind {
+            let usual = payload(vm, had)
+            vm.set_data(one, Data.Bytes(usual.map(|b| i8.wrap(b))))
+        } else {
+            vm.put_i(one, MINE, 1)
+        }
+        all[id] = one
+    }
+    if let hole = all.position(|o| o == NULL) {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "value {hole} of the entity's data hasn't been defined")
+    }
+    return all
+}
+
+fn kind_of_item(vm: Vm, item: Ref) -> i32 ! Thrown {
+    return try kind_in(vm, vm.peek_r(vm.peek_r(item, ACCESSOR), 0))
+}
+
+/// Has the values of an entity that a plugin's class makes be what that class defines, once Bukkit has it.
+pub fn define_own(vm: mut Vm, this: Ref) ! Thrown {
+    var items: List<Ref> = []
+    let craft = vm.peek_r(this, OF)
+    for (id, kind, _, bytes) in try starts_of(mut vm, craft) {
+        items.push(item_of_bytes(mut vm, id, kind, bytes))
+    }
+    let all = try with_defined(mut vm, this, items)
+    let data = new_data(mut vm, this, all, true)
+    vm.put_r(this, ENTITY_DATA, data)
+    try give_over(mut vm, data)
+}
+
+/// The game's own of its class, which the server's entity has already.
+//@ net/minecraft/world/entity/Entity.defineSynchedData(Lnet/minecraft/network/syncher/SynchedEntityData$Builder;)V
+pub fn usual_define(vm: mut Vm, this: Ref, builder: Ref) ! Thrown {
+    let base = try vm.get_r(builder, BASE)
+    if base == NULL {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "an entity's values are only defined as it's made")
+    }
+    let has = try each(mut vm, base)
+    let n = usize.wrap(first_free(vm, game_class(vm, vm.class_at(this)))).min(has.len())
+    var all = try vm.items(vm.peek_r(builder, ITEMS))
+    while all.len() < n {
+        all.push(NULL)
+    }
+    for id in 0usize..n {
+        if all[id] == NULL {
+            all[id] = has[id]
+        }
+    }
+    let now = vm.new_list(all)
+    vm.put_r(builder, ITEMS, now)
+}
+
 /// The one an entity has.
 //@ net/minecraft/world/entity/Entity.getEntityData()Lnet/minecraft/network/syncher/SynchedEntityData;
+//@ net/minecraft/world/entity/Entity.entityData:Lnet/minecraft/network/syncher/SynchedEntityData;
 pub fn entity_data(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let had = try vm.get_r(this, ENTITY_DATA)
     if had != NULL {
@@ -315,36 +421,62 @@ pub fn first_items() -> List<(i32, i32, List<u8>)> {
     return [(0, BYTE, [0]), (1, INT, [172, 2]), (2, OPTIONAL_COMPONENT, [0]), (3, BOOLEAN, [0]), (4, BOOLEAN, [0]), (5, BOOLEAN, [0]), (6, POSE, [0]), (7, INT, [0])]
 }
 
+// What the server says of an entity's values: the number of each, its kind, whether it's another than it was
+// defined as, and it.
+fn told(answer: own Tag?) -> List<(i32, i32, bool, List<u8>)> {
+    var values: List<(i32, i32, bool, List<u8>)> = []
+    if let List(each_one) = tag_at(answer ?? Tag.End, "values") ?? Tag.End {
+        for one in each_one {
+            let ByteArray(b) = one else continue
+            var r = Reader { bytes: b.map(|x| u8.wrap(x)) }
+            let id = i32(r.byte())
+            let changed = r.byte() != 0
+            let kind = r.varint()
+            values.push((id, kind, changed, r.bytes[r.at..].copy()))
+        }
+    }
+    return values
+}
+
+// The values that an entity in no world yet has from the start: its type's, but for its health, which is all
+// it can have.
+fn starts_of(vm: mut Vm, craft: Ref) -> List<(i32, i32, bool, List<u8>)> ! Thrown {
+    let kind = try kind_of(mut vm, craft)
+    var values = told(type_synced(vm.host, kind))
+    if values.is_empty() {
+        return first_items().map(|v| (v.0, v.1, false, v.2.copy()))
+    }
+    if values.len() > HEALTH and values[HEALTH].1 == FLOAT {
+        if let has = try saved_value(mut vm, craft, "Health") {
+            var body = Body {}
+            body.float(f32.nearest(has.as_float() ?? 0.0))
+            values[HEALTH] = (values[HEALTH].0, FLOAT, true, body.so_far())
+        }
+    }
+    return values
+}
+
 // Brings an entity's own up to date with what the server has of it now.
 fn look_again(vm: mut Vm, this: Ref) ! Thrown {
     let craft = vm.peek_r(vm.peek_r(this, HOLDER), OF)
     let who = try uuid_of(vm, craft)
-    var values: List<(i32, i32, bool, List<u8>)> = []
-    if let answer = look(vm.host, who, "get_synced", []) {
-        if let List(each_one) = tag_at(answer, "values") ?? Tag.End {
-            for one in each_one {
-                let ByteArray(b) = one else continue
-                var r = Reader { bytes: b.map(|x| u8.wrap(x)) }
-                let id = i32(r.byte())
-                let changed = r.byte() != 0
-                let kind = r.varint()
-                values.push((id, kind, changed, r.bytes[r.at..].copy()))
-            }
-        }
-    }
+    var values = told(look(vm.host, who, "get_synced", []))
     let had = vm.peek_r(this, ITEMS)
     let n = usize.wrap(try vm.array_length(had))
     if values.is_empty() {
-        // It's gone, or the server can't say just now: what it was last.
+        // It's gone, in no world yet, or the server can't say just now: what it was last.
         if n > 0 {
             return
         }
-        values = first_items().map(|v| (v.0, v.1, false, v.2.copy()))
+        values = try starts_of(mut vm, craft)
     }
-    if n != values.len() {
+    // A plugin's class can have more than the server's entity.
+    if n < values.len() {
+        let kept = try each(mut vm, had)
         var made: List<Ref> = []
-        for (id, kind, _, _) in values {
-            made.push(item_of_bytes(mut vm, id, kind, []))
+        for (at, value) in values.enumerate() {
+            let is_kept = at < n and vm.peek_i(kept[at], MINE) != 0
+            made.push(if is_kept { kept[at] } else { item_of_bytes(mut vm, value.0, value.1, []) })
         }
         let all = vm.new_array_of(DATA_ITEM_ARRAY, made)
         vm.put_r(this, ITEMS, all)
@@ -353,6 +485,9 @@ fn look_again(vm: mut Vm, this: Ref) ! Thrown {
     for (at, value) in values.enumerate() {
         let (_, _, changed, bytes) = value
         let item = try vm.load_r(all, i32.wrap(at))
+        if vm.peek_i(item, MINE) != 0 {
+            continue
+        }
         let now = bytes.map(|b| i8.wrap(b))
         if let Bytes(was) = vm.objects[item.page()].value[item.slot()].data {
             if was == now {
@@ -449,13 +584,13 @@ pub fn set_or_force(vm: mut Vm, this: Ref, access: Ref, value: Ref, force: bool)
         let id = vm.peek_i(access, 0)
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "value {id} of this entity is a {kind_name(has)}, not a {kind_name(kind)}")
     }
-    if vm.peek_i(this, IS_OWN) != 0 {
+    if vm.peek_i(this, IS_OWN) != 0 and vm.peek_i(item, MINE) == 0 {
         let now = try written(mut vm, kind, value)
         let was = payload(vm, item)
         if force or was != now {
             let holder = vm.peek_r(this, HOLDER)
             let id = vm.peek_i(access, 0)
-            try change(mut vm, holder, id, was, now, value)
+            try change(mut vm, holder, id, kind, was, now, value)
             hold(mut vm, item, value, now)
             vm.put_i(item, DIRTY, 1)
         }
@@ -471,7 +606,13 @@ pub fn set_or_force(vm: mut Vm, this: Ref, access: Ref, value: Ref, force: bool)
     }
 }
 
-// Putting one together. refs: the entity it's for, which may be null, and a list of the items so far.
+// Putting one together. refs: the entity it's for, which may be null, a list of the items so far, and those
+// that the game gives the entity, where its class is asked for its own, else null.
+
+const BASE: usize = 2
+/// How many of them every entity has, which are there before any class is asked.
+const EVERY: usize = 8
+const HEALTH: usize = 9
 
 //@ net/minecraft/network/syncher/SynchedEntityData$Builder.<init>(Lnet/minecraft/network/syncher/SyncedDataHolder;)V
 pub fn init_builder(vm: mut Vm, this: Ref, holder: Ref) {

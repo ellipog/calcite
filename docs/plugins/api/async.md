@@ -169,7 +169,7 @@ Holds the server up until one of the plugin's operations has a result or one of 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 610 | 1.26 | global, server, live | `hold_tick` | `async_io` | version-resilient |
+| 610 | 1.27 | global, server, live | `hold_tick` | `async_io` | version-resilient |
 
 ```c
 int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
@@ -187,7 +187,7 @@ Listens for TCP connections. The first result says that the port is open, with i
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 614 | 1.26 | global, server, live | `tcp_listen` | `async_io` | version-resilient |
+| 614 | 1.27 | global, server, live | `tcp_listen` | `async_io` | version-resilient |
 
 ```c
 int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
@@ -206,7 +206,7 @@ Asks for a `between` call as soon as the server has time between two ticks. Aski
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 630 | 1.26 | global, server, live | none | `async_io` | version-resilient |
+| 630 | 1.27 | global, server, live | none | `async_io` | version-resilient |
 
 ```c
 int32_t calcite_v1_between_ask(uint64_t ctx);
@@ -220,7 +220,7 @@ How much longer the `between` call may go on, as recorded in the input log. A pl
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 631 | 1.26 | global, server, live | none | `async_io` | version-resilient |
+| 631 | 1.27 | global, server, live | none | `async_io` | version-resilient |
 
 ```c
 int32_t calcite_v1_between_left(uint64_t ctx);
@@ -228,13 +228,32 @@ int32_t calcite_v1_between_left(uint64_t ctx);
 
 Returns the count. The time left, in microseconds.
 
+## async_hash
+
+Hashes a password off the tick, as storing and checking one should take long: with Argon2, BCrypt or PBKDF2. A few hashes run at the same time, with 256 MiB of memory together, and the others wait their turn. `bad_argument` for a request that can't be read or asks for more than one hash may cost. In net scope, only the auth provider's login callback and a translator plugin's login `frame` calls (excluding `closed` and `accepted`) may start one.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 654 | 1.27 | region, global, net, server, live | none | `async_io` | version-resilient |
+
+```c
+int32_t calcite_v1_async_hash(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `request` | `bytes` | An NBT compound: `algorithm`, one of `argon2d`, `argon2i`, `argon2id`, `bcrypt`, `pbkdf2_sha1`, `pbkdf2_sha256`, `pbkdf2_sha384` and `pbkdf2_sha512`, `password` and `salt`, byte arrays, `rounds`, how many times, and `length`, how many bytes to give, 32 when left out. Argon2 also has `memory` in KiB, 65536 when left out, `lanes`, 1 when left out, and the byte arrays `secret` and `data`. |
+| `callback` | `u32` | The callback number the plugin's `on_call` gets on completion. `async_result` then has the hash's bytes in `data`. |
+
+Result: [`handle:async_op`](README.md#handles). The operation.
+
 ## async_start_tls
 
 Goes on under TLS over an open TCP socket, for a protocol that begins in the clear and switches, once the plugin has read the server's answer to that. The socket keeps its handle. Its next result says it's open again, with what was agreed, as for a socket of the kind `tls`, or why not, and then the socket is closed: it never goes back to the clear. Until that result `async_send` gives `pending` and sends nothing. What was sent before goes first. `conflict` while something the server sent hasn't been given to the plugin, `pending` before the socket is open, `bad_handle` for any other than a TCP connection the plugin opened, and `bad_argument` for a host that can't be one. If the server says more before the handshake, that's refused, as it came unencrypted, and the socket is closed.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 705 | 1.26 | region, global, server, live | `sockets` | `async_io` | version-resilient |
+| 705 | 1.27 | region, global, server, live | `sockets` | `async_io` | version-resilient |
 
 ```c
 int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len, uint32_t own_check);

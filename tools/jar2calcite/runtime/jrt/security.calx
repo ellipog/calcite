@@ -13,9 +13,11 @@ import jrt.data.{Data}
 import jrt.parameters.{new_with as new_parameters}
 import jrt.providers.{own_provider}
 import jrt.hashes.{HashKind, hash_named}
+import jrt.jobs.{hashed_outside}
 
 import jrt.rsa
 import jrt.seeds
+import jrt.waits.{HashWork}
 import jrt.x509.{key_kind}
 import jrt.vm.{MESSAGE, Vm}
 import std.bigint.{BigInt}
@@ -639,7 +641,43 @@ pub fn factory_named(vm: mut Vm, name: Ref) -> Ref ! Thrown {
     return o
 }
 
+// How many rounds of PBKDF2 are done here, which takes about 10 ms. The server does more, beside the tick.
+const SHORT: u32 = 5000
+
+//~ pausable
+fn stretched(vm: mut Vm, hash: HashKind, password: List<u8>, salt: List<u8>, rounds: u32, len: usize) -> List<u8> ! Thrown {
+    let algorithm = match hash {
+        Sha1 => "pbkdf2_sha1",
+        Sha256 => "pbkdf2_sha256",
+        Sha384 => "pbkdf2_sha384",
+        Sha512 => "pbkdf2_sha512",
+        _ => "",
+    }
+    if rounds > SHORT and rounds <= u32.wrap(i32.MAX) and not algorithm.is_empty() {
+        if let out = try hashed_outside(mut vm, HashWork { algorithm: algorithm, password: password.copy(), salt: salt.copy(), rounds: rounds, len: len }) {
+            return out
+        }
+    }
+    return hash.stretch(password, salt, rounds, len)
+}
+
+/// What Bouncy Castle's PBKDF2 makes, by what its Mac calls itself, or null for a hash that isn't here.
+//@ calcite/Pbkdf2.raw(Ljava/lang/String;[B[BII)[B
+//~ pausable
+pub fn pbkdf2_raw(vm: mut Vm, mac: Ref, password: Ref, salt: Ref, rounds: i32, len: i32) -> Ref ! Thrown {
+    let name = try vm.text(mac)
+    let hash = hash_named(name.trim_suffix("/HMAC").copy()) else return NULL
+    if password == NULL or salt == NULL or rounds < 1 or len < 1 {
+        return NULL
+    }
+    let secret = try byte_array(vm, password)
+    let with = try byte_array(vm, salt)
+    let out = try stretched(mut vm, hash, secret, with, u32.wrap(rounds), usize.wrap(len))
+    return new_byte_array(mut vm, out)
+}
+
 //@ javax/crypto/SecretKeyFactory.generateSecret(Ljava/security/spec/KeySpec;)Ljavax/crypto/SecretKey;
+//~ pausable
 pub fn factory_secret(vm: mut Vm, this: Ref, spec: Ref) -> Ref ! Thrown {
     let name = try vm.text(try vm.get_r(this, 0))
     let family = family_of(name) ?? AES
@@ -665,7 +703,8 @@ pub fn factory_secret(vm: mut Vm, this: Ref, spec: Ref) -> Ref ! Thrown {
     }
     let password = from_units(try chars_at(vm, vm.peek_r(spec, 0))).text.to_bytes()
     let hash = stretching(name) ?? HashKind.Sha1
-    let made = hash.stretch(password, try byte_array(vm, salt), u32.wrap(rounds.max(1)), usize.wrap((bits + 7) / 8))
+    let with = try byte_array(vm, salt)
+    let made = try stretched(mut vm, hash, password, with, u32.wrap(rounds.max(1)), usize.wrap((bits + 7) / 8))
     return new_secret(mut vm, name, made)
 }
 

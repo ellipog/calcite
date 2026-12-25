@@ -385,7 +385,7 @@ Returnerer 0 når kallet lykkes.
 
 ## connection_info
 
-Returnerer metadata for `connection` som en navnløs binær NBT-compound med `handle` (Long), `protocol` (Int), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, serverens konfigurerte terskel, -1 hvis avslått), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, der klienten koblet seg til), `typed_host` (String, det spilleren skrev inn, som er noe annet enn `host` når en SRV-oppføring sendte dem videre; bare klienter fra og med 26.4 oppgir det, og ellers er det `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int) og, siden 1.26, `transferred` (Byte), om en annen server sendte klienten hit, `brand` (String), hva klienten kaller seg, utelatt til den sier det, `channels` (List av String), kanalene for egne datapakker klienten har meldt fra om, og `options` (Compound), klientens egne innstillinger: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`).
+Returnerer metadata for `connection` som en navnløs binær NBT-compound med `handle` (Long), `protocol` (Int), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, serverens konfigurerte terskel, -1 hvis avslått), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, der klienten koblet seg til), `typed_host` (String, det spilleren skrev inn, som er noe annet enn `host` når en SRV-oppføring sendte dem videre; bare klienter fra og med 26.4 oppgir det, og ellers er det `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int) og, siden 1.27, `transferred` (Byte), om en annen server sendte klienten hit, `brand` (String), hva klienten kaller seg, utelatt til den sier det, `channels` (List av String), kanalene for egne datapakker klienten har meldt fra om, og `options` (Compound), klientens egne innstillinger: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`).
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -606,13 +606,33 @@ int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const u
 
 Returnerer 0 når kallet lykkes.
 
+## connection_resend_chunk
+
+Sender en oversatt klient én chunk den har, én gang til, for en som er bedre tjent med chunken enn med det som endret seg i den. Et spill til og med 1.13.2 regner for eksempel ut lyset for hver blokk i en `section_blocks_update` selv, og står stille når det kommer et stort gulv høyt over bakken. Etter et vellykket kall går chunken før dem `connection_resend` har satt i kø, på plassen de chunkene klienten ennå ikke har fått, lar være igjen, så snart lyset har fått med seg det som endret seg før kallet, som oftest innen noen få ticks. Den er en `level_chunk_with_light` med det chunken inneholder når den sendes, og når pluginen som en frame som alle andre. Klienten beholder chunken imens, så det som endrer og beveger seg i den, sendes som før. Bes det om en chunk igjen mens den venter, går den høyst to ganger, den siste med alt fra før det siste kallet. Når 1024 av dem venter, gjør én til at alle chunkene klienten har, sendes, slik `connection_resend` gjør. Ingenting sendes for en klienten ikke har, eller en mer enn 33 fra spilleren langs en av aksene. Gir `bad_argument` for en chunk utenfor verdenen, `denied` i `PRIORITY_OBSERVE` eller hvis denne pluginen ikke tok tilkoblingen med `connection_translate`, `wrong_phase` utenfor play og ved `closed`, `accepted` og autentiseringsleverandørkall, og `stale_handle` for en annen tilkobling.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 426 | 1.26 | net | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+
+```c
+int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Gjeldende tilkobling, tatt av denne pluginen. |
+| `chunk_x` | `i32` | Chunkens X-koordinat, blokkens X delt på 16 og rundet ned. |
+| `chunk_z` | `i32` | Chunkens Z-koordinat. |
+
+Returnerer 0 når kallet lykkes.
+
 ## channel_open
 
 Åpner en kanal for egne datapakker i spill, når som helst, når kallet er over. I motsetning til en fra `channel_register` kan så mange plugins som helst ha den åpen. Klientene får vite om den i `minecraft:register`, både de som er i spillet nå, og de som blir med senere, og det de sender på den, utløser `client_payload`. En plugin som deaktiveres eller lastes på nytt, gir slipp på kanalene sine. `conflict` for en kanal en plugin registrerte ved innlasting, `minecraft:register`, `minecraft:unregister` og Velocitys.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 504 | 1.26 | global, server, live | `modded_clients` | `core` | versjonsuavhengig |
+| 504 | 1.27 | global, server, live | `modded_clients` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -630,7 +650,7 @@ Gir slipp på en kanal pluginen åpnet med `channel_open`. Klientene får vite o
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 505 | 1.26 | global, server, live | `modded_clients` | `core` | versjonsuavhengig |
+| 505 | 1.27 | global, server, live | `modded_clients` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -648,7 +668,7 @@ Sender en spiller en egen datapakke på en kanal pluginen åpnet med `channel_op
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 506 | 1.26 | region, global, server, live | `modded_clients` | `core` | versjonsuavhengig |
+| 506 | 1.27 | region, global, server, live | `modded_clients` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -668,7 +688,7 @@ Slipper en tilkobling som denne pluginen holder siden `connection_configured`, n
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 642 | 1.26 | region, global, net, server, live | `world_write` | `core` | versjonsuavhengig |
+| 642 | 1.27 | region, global, net, server, live | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
@@ -686,7 +706,7 @@ Gjør noe med en tilkobling under konfigurasjon eller i spill når neste tick st
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 643 | 1.26 | region, global, net, server, live | `world_write` | `core` | versjonsuavhengig |
+| 643 | 1.27 | region, global, net, server, live | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
@@ -706,7 +726,7 @@ Gir moddene klienten på `connection` sier den har, som en navnløs binær NBT-l
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 644 | 1.26 | net, region, global, server, live | ingen | `core` | versjonsuavhengig |
+| 644 | 1.27 | net, region, global, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);

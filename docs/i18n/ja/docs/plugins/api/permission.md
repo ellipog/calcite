@@ -92,7 +92,7 @@ Bukkit のアタッチメントのように、レベル、既定値、権限プ�
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 507 | 1.26 | region, global, server, live | `player_admin` | `core` | プロトコルバージョンに非依存 |
+| 507 | 1.27 | region, global, server, live | `player_admin` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);
@@ -111,7 +111,7 @@ int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const u
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 650 | 1.26 | region, global, server, live | `player_admin` | `core` | プロトコルバージョンに非依存 |
+| 650 | 1.27 | region, global, server, live | `player_admin` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_permission_answers(uint64_t ctx, uint32_t on);
@@ -129,7 +129,7 @@ int32_t calcite_v1_permission_answers(uint64_t ctx, uint32_t on);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 652 | 1.26 | region, global, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 652 | 1.27 | region, global, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_ptr, size_t out_cap);
@@ -140,3 +140,22 @@ int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_pt
 | `seen` | `u64` | プラグインがすでに持っているバージョン。なければ 0。 |
 
 結果: `bytes`. ノードを表す NBT compound。
+
+## permission_set_default
+
+プラグインの読み込み後に権限ノードを登録するか、登録済みのノードの既定の付与先を変更します。プレイヤーに見えるコマンドも含めてすぐに反映され、呼び出しが失敗すると元に戻ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 656 | 1.27 | region, global, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_permission_set_default(uint64_t ctx, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `node` | `str` | 権限ノード。例: `homes.use`。 |
+| `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | 既定で権限を持つ対象。 |
+
+成功時は 0 を返します。

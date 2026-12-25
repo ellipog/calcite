@@ -276,8 +276,11 @@ Un plugin hecho a partir de un plugin de Java para Paper tiene `follows = "paper
 | La ranura de la barra rápida que tiene seleccionada un jugador al morir y reaparecer | La primera | La que tenía |
 | La distancia recorrida desde el último sonido de paso de un jugador, tras morir y reaparecer | Se cuenta desde cero | Se sigue contando |
 | Lo que recibe el cliente de un jugador con el inventario al reaparecer o cambiar de mundo | Sin atributos | También los atributos del jugador |
+| Selectores, puntuaciones y datos de un libro al abrirlo o ponerlo en un atril | Se sustituyen por sus valores y el libro queda marcado como resuelto | El libro se queda como está |
 
 Todo lo demás sigue como en el juego, y en un servidor sin un plugin así también sigue así todo esto. Para mantener también estas cosas como en el juego, pon `follow-paper=false` en `calcite.properties`. El valor predeterminado es `true`. Un plugin convertido que cuente con alguna de ellas puede funcionar entonces de otra forma que en Paper.
+
+Convierte varios plugins con `--each`, por ejemplo `calx tools/jar2calcite.calx CARPETA --each plugins`. Los plugins que se necesitan entre sí quedan entonces en un mismo paquete, y cada uno de los demás recibe el suyo. En un solo paquete, los plugins que no se necesitan ocupan más memoria y tardan más en cargarse.
 
 Si el registro dice que un plugin se convirtió con un conversor antiguo, convierte de nuevo su jar.
 
