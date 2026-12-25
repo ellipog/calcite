@@ -5,7 +5,7 @@
 
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
-import { setVerified, utc, verifiedCreators, type VerifiedCreator } from '@/lib/store/admin';
+import { setVerified, formatTimestamp, verifiedCreators, type VerifiedCreator } from '@/lib/store/admin';
 import { creatorPath } from '@/lib/store/creators';
 import { useStore } from '../context';
 import { CreatorName } from '../creator-name';
@@ -37,7 +37,7 @@ export function Verified() {
 								<Link className="link" href={href(creatorPath(c.account))}>
 									<CreatorName name={c.login ? `@${c.login}` : c.account.account_id} verified />
 								</Link>
-								<small>{utc(intl, c.verified_at)}</small>
+								<small>{formatTimestamp(intl, c.verified_at)}</small>
 								<div className="row-actions">
 									<button
 										type="button"

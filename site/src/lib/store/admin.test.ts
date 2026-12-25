@@ -11,7 +11,7 @@ import { STORE_ZH } from '@/lib/i18n/store-zh';
 import { Release } from '@/components/store/admin/reviews';
 import { AdminContext } from '@/components/store/admin/shell';
 import { INDEX } from '@/lib/store/fixtures/index';
-import { api, ApiError, decideMedia, DEFAULT_EVENTS, deliveryStatus, EVENT_TYPES, eventLabel, eventLines, eventProblems, move, pendingMedia, problemLines, revoke, shelfProblems, signInTo, takeDown, utc, type ReleaseDetails } from './admin';
+import { api, ApiError, decideMedia, DEFAULT_EVENTS, deliveryStatus, EVENT_TYPES, eventLabel, eventLines, eventProblems, move, pendingMedia, problemLines, revoke, shelfProblems, signInTo, takeDown, formatTimestamp, type ReleaseDetails } from './admin';
 import type { Shelf, StoreEvent } from './listing';
 
 const title = (t: string) => ({ en: t, zh: t, ja: t, es: t, pt: t });
@@ -73,10 +73,15 @@ test('a delivery reads as a failed connection, its status, or queued', () => {
 	assert.equal(deliveryStatus(null, text), 'Queued');
 });
 
-test('times show in UTC', () => {
-	assert.equal(utc('en-US', 0), 'Jan 1, 1970, 00:00 UTC');
-	assert.match(utc('nb-NO', 1797238800), /^14\. des\. 2026.*09:00 UTC$/);
-	assert.match(utc('en-US', 1797238800), /^Dec 14, 2026, 09:00 UTC$/);
+test('store timestamps stay in UTC outside Norwegian Bokmål', () => {
+	assert.match(formatTimestamp('sv-SE', 0), /00:00 UTC$/);
+	assert.equal(formatTimestamp('en-US', 0), 'Jan 1, 1970, 00:00 UTC');
+	assert.match(formatTimestamp('en-US', 1797238800), /^Dec 14, 2026, 09:00 UTC$/);
+});
+
+test('Norwegian store timestamps follow Oslo winter and summer time, including date changes', () => {
+	assert.match(formatTimestamp('nb-NO', Date.parse('2026-12-24T13:36:00Z') / 1000), /^24\. des\. 2026.*14:36 CET$/);
+	assert.match(formatTimestamp('nb-NO', Date.parse('2026-07-15T22:15:00Z') / 1000), /^16\. juli 2026.*00:15 CEST$/);
 });
 
 test('shelves within the limits pass', () => {
