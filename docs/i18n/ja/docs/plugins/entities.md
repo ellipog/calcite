@@ -305,6 +305,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_synced_type` | ある種類のモブが作られた時点でクライアントが持つ値 `values`。形は `get_synced` と同じです。 | 種類の ID の `of`。 |
 | `get_path_type` | 歩くモブにとってその場所が何かを表す `type`。`walkable` のような、Minecraft での名前の小文字です。 | `pos`。 |
 | `get_saved` | プレイヤーの保存された `data`、統計の `count`、または最初に来た時刻、前回退出した時刻、最後にログインした時刻、最後に見られた時刻。オンラインでなくてもかまいません。 | `uuid` と、`kind` と `value`、または `times`。 |
+| `get_player_entity` | プレイヤーの `entity`。`player_entity` と違い、死亡してまだリスポーンしていないプレイヤーについても答え、その属性とデータを読み取れます。 | `player`。 |
 
 ### 状態の語 {#states}
 
@@ -364,7 +365,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 落下中のブロック | `expires` を 0 にすると、時間の制限なく落ち続けます。 |
 | トロッコ | `damage` は壊れるまでの進み具合。`max_speed` は 1 ティックあたりのブロック数。`slows_empty` は誰も乗っていないときに減速するかどうか。`in_air` と `derailed` は、空中とレールの外で毎ティック速度に掛けられる 3 つの double。 |
 | ボート | 読み取り専用は `status`: 0 水上、1 水中、2 流れる水の中、3 陸上、4 空中。 |
-| 釣り針 | `hooked` は掛かった相手。`wait_ticks` は魚が来るまで、`bite_ticks` は食いつくまでの時間。`least_wait`、`most_wait`、`least_bite`、`most_bite` はそれらを決める範囲。`least_angle` と `most_angle` は魚が来る方向。`lures`、`sky`、`rain` を 0 にすると、入れ食い、空が覆われていること、雨が待ち時間に影響しません。読み取り専用は、0 飛行中、1 掛かった、2 浮いているの `hook_state` と、`bites`、`open_water`。 |
+| 釣り針 | `hooked` は掛かった相手。`wait_ticks` は魚が来るまで、`bite_ticks` は食いつくまでの時間。`least_wait`、`most_wait`、`least_bite`、`most_bite` はそれらを決める範囲。`least_angle` と `most_angle` は魚が来る方向。`lures`、`sky`、`rain` を 0 にすると、入れ食い、空が覆われていること、雨が待ち時間に影響しません。読み取り専用は、0 飛行中、1 掛かった、2 浮いているの `hook_state` と、`bites`、`open_water`、投げた人の UUID の `angler`。 |
 | ロケット花火 | 引っ張る相手 `attached`。 |
 | 雷 | `visual_only`。`flashes` は残りの回数、`bolt_ticks` は今回が続く時間、`cause` は呼び寄せたプレイヤー。 |
 | エンダーアイ | `eye_ticks` は飛んでいる時間。`drops_item` はアイテムとして落ちるかどうか。`target_at` は飛ぶ先を表す 3 つの double。 |

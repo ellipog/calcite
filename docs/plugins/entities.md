@@ -305,6 +305,7 @@ And of a world, with `world_act`:
 | `get_synced_type` | `values`, what clients have of a mob of a type as it's made, as `get_synced` has them. | `of`, the type's ID. |
 | `get_path_type` | What a place is to a mob that walks, `type`: Minecraft's name for it in small letters, such as `walkable`. | `pos`. |
 | `get_saved` | A player's saved `data`, a statistic's `count`, or when they first came, left the time before, last logged in and were last seen. They needn't be online. | `uuid`, and `kind` and `value`, or `times`. |
+| `get_player_entity` | A player's `entity`. Unlike `player_entity`, it answers for one who died and hasn't respawned yet, whose attributes and data can still be read. | `player`. |
 
 ### States
 
@@ -364,7 +365,7 @@ Yes or no is 1 or 0. Another entity is its handle in the act, or 0 for none, and
 | Falling blocks | `expires`, 0 to let it fall for as long as it takes. |
 | Minecarts | `damage`, how far it is from breaking. `max_speed`, in blocks a tick. `slows_empty`, whether it slows down with nobody in it. `in_air` and `derailed`, three doubles its speed is multiplied by each tick in the air and off its rails. |
 | Boats | Only to look at: `status`: 0 on water, 1 under it, 2 under flowing water, 3 on land, 4 in the air. |
-| Fishing hooks | `hooked`, whom it has caught. `wait_ticks`, how long until a fish comes, and `bite_ticks`, until it bites. `least_wait`, `most_wait`, `least_bite` and `most_bite`, what those are drawn from. `least_angle` and `most_angle`, where the fish comes from. `lures`, `sky` and `rain`, 0 to leave out what Lure, a covered sky and rain do to the wait. Only to look at: `hook_state`, 0 flying, 1 hooked, 2 bobbing, and `bites` and `open_water`. |
+| Fishing hooks | `hooked`, whom it has caught. `wait_ticks`, how long until a fish comes, and `bite_ticks`, until it bites. `least_wait`, `most_wait`, `least_bite` and `most_bite`, what those are drawn from. `least_angle` and `most_angle`, where the fish comes from. `lures`, `sky` and `rain`, 0 to leave out what Lure, a covered sky and rain do to the wait. Only to look at: `hook_state`, 0 flying, 1 hooked, 2 bobbing, and `bites` and `open_water`, and `angler`, the UUID of who cast it. |
 | Firework rockets | `attached`, whom it pulls along. |
 | Lightning | `visual_only`, `flashes`, how many are left, `bolt_ticks`, how long this one lasts, and `cause`, the player who called it down. |
 | Eyes of ender | `eye_ticks`, how long it has flown. `drops_item`, whether it falls as an item. `target_at`, three doubles, where it flies. |

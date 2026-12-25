@@ -188,7 +188,7 @@ import plugin.trades.{TRADE_TARGETS, trade_answer, trade_input}
 import plugin.abi_v1.{FluidSpreadCall, FluidTickAnswer, FluidTickCall, PROVIDER_FLUID_RULES, PROVIDER_FLUID_RULES_OP_SCHEDULED_TICK, PROVIDER_FLUID_RULES_OP_SPREAD}
 import plugin.fluid_rules.{fluid_answer_valid, fluid_handler, fluid_input}
 import world.living.{BURNS_FIRE, BURNS_LAVA, COMBAT_COOLDOWN, COMBAT_DAMAGE, COMBAT_KNOCKBACK, CombatAsks, CombatCalls, HEARS_DAMAGE, HEARS_DEATH, HEARS_HEAL, HEARS_KNOCKBACK, HEARS_TOTEM, HIT_FULL, HIT_IGNORE, HURT_PUSH, HitLeft, KNOCK_ATTACK, KNOCK_EXPLOSION, KNOCK_HURT, KNOCK_PROJECTILE, KNOCK_SHIELD, KNOCK_SWEEP, Knock, Reductions, Victim, armor_step, cooldown_rule, draws_protection, forgets_fall, held_totem, knock_motion, loads_alone, protection_step, resistance_step, use_duration}
-import world.effects.{INVISIBILITY}
+import world.effects.{INVISIBILITY, SATURATION}
 import world.entity_data.{BOOLEAN, GLOWING_FLAG, INT, OPTIONAL_UNSIGNED_INT, SyncedValue}
 import plugin.text.{markup as rank_text}
 import plugin.command_trees.{NoCommands, led_to, with_trees}
@@ -2771,6 +2771,22 @@ fn player_handle(player: mut Player, sequence: mut u64) -> u64 {
     return player.plugin_entity
 }
 
+// The handle of `player` who was removed from their level and has no other, 0 for one who's in it. The one they
+// had while they lived stays stale.
+fn remains_handle(player: mut Player, sequence: mut u64) -> u64 {
+    if not player.removed { return 0 }
+    if player.remains == 0 {
+        sequence += 1
+        player.remains = AbiHandle.make(HANDLE_ENTITY, u32.wrap(sequence), u32.wrap(sequence >> 32)).raw
+    }
+    return player.remains
+}
+
+// Whether `raw` is the handle of `player`, or of what's left of them.
+fn goes_by(player: Player, raw: u64) -> bool {
+    return raw != 0 and (player.plugin_entity == raw or (player.removed and player.remains == raw))
+}
+
 fn plugin_snapshot(player: mut Player, info: DirectoryInfo, sequence: mut u64, kind: u64) -> EntitySnapshot {
     if player.removed { return EntitySnapshot {} }
     _ = player_handle(mut player, mut sequence)
@@ -4012,11 +4028,10 @@ impl LentPlayers for PlayersNow {
         let at = network.value.conn_of(player, self.leaving)
         if at != 0 {
             let con = unsafe { conn_at(at) }
-            if not con.value.player.removed {
-                var seen = seen_items(con.value)
-                put_stacks(self.put, mut seen)
-                items = some(seen)
-            }
+            // One who waits to respawn too: whether a plugin may ask of them is the host's to say.
+            var seen = seen_items(con.value)
+            put_stacks(self.put, mut seen)
+            items = some(seen)
             unsafe { _ = con.into_ptr() }
         }
         unsafe { _ = network.into_ptr() }
@@ -4030,7 +4045,7 @@ impl LentPlayers for PlayersNow {
         let at = network.value.conn_of(player, self.leaving)
         if at != 0 {
             let con = unsafe { conn_at(at) }
-            here = not con.value.player.removed
+            here = true
             if slot < PLAYER_SLOTS { held = con.value.player.inventory.slot(player_slot_id(slot), con.value.player.selected) }
             unsafe { _ = con.into_ptr() }
         }
@@ -4039,6 +4054,34 @@ impl LentPlayers for PlayersNow {
             if change.player == player and change.slot == slot { held = change.stack.copy() }
         }
         return (here, held)
+    }
+
+    fn bare(self, player: u64, on: bool) -> bool {
+        var network = unsafe { network_at(self.network) }
+        var done = false
+        if let (whose, turned, other) = network.value.dying.copy() {
+            let at = network.value.conn_of(player, self.leaving)
+            if whose == player and turned != on and at != 0 {
+                var con = unsafe { conn_at(at) }
+                network.value.dying = some((whose, on, con.value.player.inventory.copy()))
+                con.value.player.inventory = other
+                unsafe { _ = con.into_ptr() }
+                done = true
+            }
+        }
+        unsafe { _ = network.into_ptr() }
+        return done
+    }
+
+    fn put_now(self, player: u64, slot: u32, stack: Tag?) {
+        let network = unsafe { network_at(self.network) }
+        let at = network.value.conn_of(player, self.leaving)
+        if at != 0 and slot < PLAYER_SLOTS {
+            var con = unsafe { conn_at(at) }
+            con.value.player.inventory.set_slot(player_slot_id(slot), con.value.player.selected, stack.copy())
+            unsafe { _ = con.into_ptr() }
+        }
+        unsafe { _ = network.into_ptr() }
     }
 }
 
@@ -5969,6 +6012,9 @@ struct Player {
     // `hot_restart_adopt` in place of `player_join` then (D2336).
     adoption: u32? = none
     plugin_entity: u64 = 0
+    // The handle of what's left of them while they wait to respawn, for `get_player_entity`, 0 before a
+    // plugin was given one (CAL-2835).
+    remains: u64 = 0
     rank: Box<Rank>? = none
     // What a plugin has them called in the player list instead (CAL-2835).
     tab_name: Box<Component>? = none
@@ -12190,6 +12236,9 @@ pub struct Network {
     applying_menus: bool = false
     // Whether what closes is the menu of a player who dies, so what it held falls (CAL-2835).
     closing_dead: bool = false
+    // The player whose death plugins hear of, whether what's to be left of their inventory is in its place, and
+    // the other of the two, `LentPlayers.bare`: none where they lose nothing (CAL-2835).
+    dying: (u64, bool, Inventory)? = none
     // The block a player is placing while its `block_place` is told, and what plugins open of it meanwhile.
     being_placed: (usize, i32, i32, i32)? = none
     opens_placed: List<MenuOpening> = []
@@ -40786,6 +40835,7 @@ impl Network {
                         online[i].invisibility_effect = c.player.effects.has(INVISIBILITY)
                         online[i].snapshot = plugin_snapshot(mut c.player, online[i].info, mut self.plugin_entities, self.plugin_player_kind)
                         online[i].entity = c.player.plugin_entity
+                        online[i].remains = remains_handle(mut c.player, mut self.plugin_entities)
                         online[i].entity_id = c.player.entity_id
                     }
                 }
@@ -45761,6 +45811,9 @@ impl Network {
         let conn_snaps = Shared(self.all_conn_snapshots())
         var fields = self.death_fields(self.player_death_credit(con), source.kind, source.cause, source.direct, source.player)
         for (key, value) in more { fields.insert(key.copy(), value.copy()) }
+        // Who killed themselves has their weapon among what falls.
+        let by_self = if let who = fields.find("killer") { who.java_equals(Tag.Long(i64.wrap(plugin_player(con)))) } else { false }
+        if self.dying != none and by_self { _ = fields.remove("weapon") }
         if let d = mut self.driver.value {
             for p in directory.value {
                 if p.info.player != plugin_player(con) { continue }
@@ -45798,6 +45851,7 @@ impl Network {
         self.give_back_draws(drawn)
         // Who's given health lives on, whatever else comes of their death.
         let lives = self.done_to_player(con.conn.slot())
+        if let d = mut self.driver.value { d.host.settle_bare(outcome.cancelled or lives) }
         self.said_at_once()
         self.queue_plugin_writes()
         // Closed as they die, what's in the menu and on their cursor falls. It isn't among the drops.
@@ -45873,7 +45927,9 @@ impl Network {
         let at = (con.player.x, con.player.y, con.player.z)
         let cry: EntitySound? = if heard { some(EntitySound { sound: String("entity.player.death"), x: at.0, y: at.1, z: at.2, volume: 1.0f32, pitch: 1.0f32, source: PLAYERS_SOURCE }) } else { none }
         note_cry(mut more, cry)
+        if not keeps { self.dying = some((plugin_player(con), false, self.left_bare(con))) }
         let outcome = self.player_death_event(mut con, stacks.copy(), xp, source, more)
+        self.dying = none
         if outcome.cancelled {
             let (most, _) = player_maxes(con.player.attributes)
             set_health(mut con.player.entity_data, revived_with(outcome) ?? most, most)
@@ -45914,6 +45970,18 @@ impl Network {
             if let Tag.List(items) = outcome.field("keep_items") ?? Tag.End { left.items = items }
         }
         return some(left)
+    }
+
+    // The inventory `drop_all` leaves the dying player `con`.
+    fn left_bare(self, con: Connection) -> Inventory {
+        var left = con.player.inventory.copy()
+        for i in 0..con.player.inventory.items.len() {
+            if let s = con.player.inventory.items[i] { if self.vanishes(s) or self.can_drop(s) { left.set_item_raw(i, none) } }
+        }
+        for i in 0..con.player.inventory.equipment.len() {
+            if let s = con.player.inventory.equipment[i] { if self.vanishes(s) or self.can_drop(s) { left.set_equip_raw(i, none) } }
+        }
+        return left
     }
 
     // What the dead player `con` would drop of what they carry, as `drop_all` takes it.
@@ -45976,7 +46044,6 @@ impl Network {
             let slot = self.plugin_slot(change.player, leaving) else continue
             if let cx_cb_28226 = mut self.connections[slot] {
                 if let c = mut cx_cb_28226.value {
-                    if c.player.removed { continue }
                     c.player.inventory.set_slot(player_slot_id(change.slot), c.player.selected, change.stack.copy())
                 }
             }
@@ -50646,14 +50713,17 @@ impl Network {
             return
         }
         if order.player != 0 {
-            // An act on who's leaving is still done, as they're saved after it (CAL-2835).
-            let acts = match order.action { EntityAction.Act(_, _) => true, _ => false }
-            let going: u64? = if acts and self.quitting != 0 { some(self.quitting) } else { none }
-            let slot = (if going == some(order.player) { self.plugin_slot(order.player, going) } else { self.plugin_teleport_slot(order.player) }) else return
+            // An act on who's leaving is still done, as they're saved after it, and so are those that reach who
+            // waits to respawn, `act_reaches` (CAL-2835).
+            let acts = match order.action {
+                EntityAction.Act(what, _) => self.quitting == order.player or what == "set" or what == "attribute",
+                _ => false,
+            }
+            let slot = (if acts { self.plugin_slot(order.player) } else { self.plugin_teleport_slot(order.player) }) else return
             let local = {
                 let cx_cb = self.connections[slot] else return
                 let c = cx_cb.value else return
-                c.player.dim == d and c.player.plugin_entity == order.target and (order.whole or
+                c.player.dim == d and goes_by(c.player, order.target) and (order.whole or
                     order.owners.value.of(d, mth_floor(c.player.x) >> 4, mth_floor(c.player.z) >> 4) == order.region)
             }
             if not local { return }
@@ -50920,7 +50990,7 @@ impl Network {
             for slot in 0..self.connections.len() {
                 let bx = self.connections[slot] else continue
                 let c = bx.value else continue
-                if c.player.plugin_entity == raw and ((not c.closing and not c.gone) or self.is_quitting(c)) { return some(Picked.Player(slot)) }
+                if goes_by(c.player, raw) and ((not c.closing and not c.gone) or self.is_quitting(c)) { return some(Picked.Player(slot)) }
             }
             return none
         }
@@ -54115,7 +54185,7 @@ impl Network {
             let at = self.out_conns[self.out_conns.len() - 1 - i]
             let con = unsafe { conn_at(at) }
             let slot = con.value.conn.slot()
-            let is_out = con.value.player.plugin_entity == raw and slot < self.connections.len() and self.connections[slot] == none
+            let is_out = goes_by(con.value.player, raw) and slot < self.connections.len() and self.connections[slot] == none
             if is_out and self.spare_seat == none { self.spare_seat = some(Box(some(con.value.copy()))) }
             unsafe { _ = con.into_ptr() }
             if is_out {
@@ -55110,7 +55180,7 @@ impl Network {
         let cx_cb_29287 = self.connections[slot] else return none
         let c = cx_cb_29287.value else panic("empty conn")
         if plugin_player(c) != raw { return none }
-        if leaving != some(raw) and self.live_leaving != raw and (not in_world(c) or c.closing or c.gone) { return none }
+        if leaving != some(raw) and self.live_leaving != raw and self.quitting != raw and (not in_world(c) or c.closing or c.gone) { return none }
         return some(slot)
     }
 
@@ -55346,7 +55416,7 @@ impl Network {
                 self.put_conn(slot, c)
             },
             PlayerChange.Food(raw, status) => {
-                let slot = self.plugin_teleport_slot(raw) else return
+                let slot = self.plugin_slot(raw) else return
                 var c = self.take_conn(slot) else return
                 if c.player.status.food != status.food or c.player.status.saturation != status.saturation {
                     c.player.status.food = status.food
@@ -86876,7 +86946,16 @@ impl Network {
             }
             let omen_at = con.player.raid_omen_at != none
             let inverted = players_inverted(lf)
+            var asked: Status? = none
+            // Plugins are asked before saturation feeds them (CAL-2835).
+            if e.id == SATURATION and e.remaining() and self.plugins_listen(EVENT_PLAYER_FOOD) {
+                let mod_before = con.player.effects.mod_count
+                self.feed(mut con, e.amplifier() + 1, eaten_saturation(e.amplifier() + 1, 1.0f32), none, "effect")
+                if con.player.effects.mod_count != mod_before { break }
+                asked = some(con.player.status.copy())
+            }
             let (acted, hurt, amount) = con.player.effects.act(lf, i, con.player.attributes, con.player.entity_data, mut con.player.status, con.player.own_ticks, con.player.abilities.invulnerable, spectator, inverted)
+            if let fed = asked { con.player.status = fed }
             if hurt == NO_HURT and amount > 0.0f32 {
                 let (max_health, _) = player_maxes(con.player.attributes)
                 let reason = if lf.effects[usize.wrap(e.id)].ticks == HEALS { "regen" } else { "magic" }
@@ -91878,7 +91957,7 @@ impl Network {
             let (max_health, _) = player_maxes(con.player.attributes)
             self.heal_player(mut con, f32.nearest(amount), max_health, "magic")
         } else {
-            self.feed(mut con, strength + 1, 1.0f32, none, "effect")
+            self.feed(mut con, strength + 1, eaten_saturation(strength + 1, 1.0f32), none, "effect")
         }
         self.put_conn(slot, con)
         self.living_facts = some(lf)
@@ -107467,10 +107546,10 @@ impl Network {
         return some(to)
     }
 
-    // `FoodData.eat` for `con`, who eats `item` or has an effect that feeds them, plugins asked first.
-    fn feed(mut self, con: mut Connection, nutrition: i32, modifier: f32, item: Tag?, why: str) {
+    // `FoodData.add` for `con`, who eats `item` or has an effect that feeds them, plugins asked first.
+    fn feed(mut self, con: mut Connection, nutrition: i32, saturation: f32, item: Tag?, why: str) {
         if not self.plugins_listen(EVENT_PLAYER_FOOD) {
-            con.player.status.eat(nutrition, modifier)
+            con.player.status.add(nutrition, saturation)
             return
         }
         let whole = con.player.status.food + nutrition
@@ -107480,7 +107559,7 @@ impl Network {
             con.player.status.sent_food = -99999999
             return
         }
-        con.player.status.eat(nutrition, modifier)
+        con.player.status.add(nutrition, saturation)
         if now != to {
             con.player.status.food = now.max(0).min(20)
             con.player.status.saturation = con.player.status.saturation.min(f32.nearest(con.player.status.food))
@@ -123317,7 +123396,7 @@ impl Network {
                 },
                 Handed.Ate(nutrition, modifier) => {
                     self.items = some(items.copy())
-                    self.feed(mut con, nutrition, modifier, held.copy(), "eat")
+                    self.feed(mut con, nutrition, eaten_saturation(nutrition, modifier), held.copy(), "eat")
                     _ = self.items.take()
                 },
                 Handed.Swapped(taken) => {
@@ -179877,7 +179956,7 @@ impl Network {
             if let sound = c.sound.copy() {
                 self.play_consumed(d, sound, x, y, z, 7, 1.0f32, 1.0f32 + 0.4f32 * (first - second), con.player.entity_id)
             }
-            con.player.status.add(food.nutrition, food.saturation)
+            self.feed(mut con, food.nutrition, food.saturation, some(stack.copy()), "eat")
             var again = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
             let burp = again.next_float() * (1.0f32 - 0.9f32) + 0.9f32
             con.player.random = some(again)
@@ -179946,7 +180025,7 @@ impl Network {
     fn drink_instant(mut self, con: mut Connection, lf: LivingFacts, e: ActiveEffect) {
         let amplifier = e.amplifier()
         if e.id != INSTANT_HEALTH and e.id != INSTANT_DAMAGE {
-            self.feed(mut con, amplifier + 1, 1.0f32, none, "effect")
+            self.feed(mut con, amplifier + 1, eaten_saturation(amplifier + 1, 1.0f32), none, "effect")
             return
         }
         let harms = if players_inverted(lf) { e.id == INSTANT_HEALTH } else { e.id == INSTANT_DAMAGE }
@@ -187517,6 +187596,11 @@ fn stacks_left(outcome: EventOutcome, batch: List<Tag?>) -> List<Tag?> {
     var left = List<Tag?>()
     if let Tag.List(now) = outcome.field("items") ?? Tag.End { for s in now { if not is_empty_stack(s) { left.push(some(s.copy())) } } }
     return left
+}
+
+// The saturation `FoodData.eat` gives for `nutrition` at `modifier`.
+fn eaten_saturation(nutrition: i32, modifier: f32) -> f32 {
+    return f32.nearest(f64(nutrition)) * modifier * 2.0f32
 }
 
 fn missed_player_event(event: u32) -> EventOutcome {
