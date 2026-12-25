@@ -42097,8 +42097,19 @@ impl Network {
     // players can move items in had in its slots as it closed, which only its owner has now.
     fn virtual_menu_gone(mut self, view: VirtualMenu, phase: u32, held: Shared<List<Tag?>>?) {
         let ok(input) = frame_event(menu_fields(view, phase)) else return
+        // So its handler can look the UUID up (CAL-3190).
+        let slots = self.by_joining()
+        var joined = List<usize>()
+        let (directory, _) = self.player_directory(slots, false, mut joined)
+        let profiles = self.users.profiles_snapshot(self.clock.unix_ms)
         if let d = mut self.driver.value {
+            let previous_online = d.host.bindings.online.take()
+            let previous_profiles = d.host.bindings.profiles.take()
+            d.host.bindings.online = some(directory)
+            d.host.bindings.profiles = some(profiles)
             _ = d.host.dispatch_virtual_menu(usize(view.owner), view.epoch, input, held)
+            d.host.bindings.profiles = previous_profiles
+            d.host.bindings.online = previous_online
         }
     }
 
@@ -43693,18 +43704,29 @@ impl Network {
         fields.insert(String("thundering"), Tag.Byte(if proposed.thundering { 1 } else { 0 }))
         let ok(input) = frame_event(fields) else return some(proposed)
         let worlds = Shared(self.plugin_worlds())
+        // The handlers look players up as any global call does (CAL-3190).
+        let slots = self.by_joining()
+        var joined = List<usize>()
+        let (directory, _) = self.player_directory(slots, false, mut joined)
+        let profiles = self.users.profiles_snapshot(self.clock.unix_ms)
         let whole = self.lend_whole()
         var drawn: EntityDraws? = none
         var outcome = EventOutcome()
         if let driver = mut self.driver.value {
             let previous = driver.host.bindings.worlds.take()
+            let previous_online = driver.host.bindings.online.take()
+            let previous_profiles = driver.host.bindings.profiles.take()
             driver.host.bindings.worlds = some(worlds)
+            driver.host.bindings.online = some(directory)
+            driver.host.bindings.profiles = some(profiles)
             if let loan = whole { bind_whole(mut driver.host, loan) }
             let client = driver.host.client
             driver.host.client = 0
             outcome = driver.host.dispatch_fields(EVENT_WEATHER_CHANGE, SCOPE_GLOBAL, input)
             driver.host.client = client
             if whole != none { drawn = unbind_whole(mut driver.host) }
+            driver.host.bindings.profiles = previous_profiles
+            driver.host.bindings.online = previous_online
             driver.host.bindings.worlds = previous
         }
         self.give_back_draws(drawn)
@@ -166981,11 +167003,20 @@ impl Network {
         let cur_snap = self.conn_snapshot(con)
         conn_snaps.insert(cur_snap.handle, cur_snap)
         let shared_snaps = Shared(conn_snaps)
-        // In the server scope, the player who answered is among those it reads (CAL-2839).
-        let back = self.whole_world() and self.lend_player(con)
+        // The player who answered is among those the handler looks up (CAL-3190).
+        let back = self.lend_player(con)
+        let slots = self.by_joining()
+        var joined = List<usize>()
+        let (directory, _) = self.player_directory(slots, false, mut joined)
+        let worlds = Shared(self.plugin_worlds())
+        let profiles = self.users.profiles_snapshot(self.clock.unix_ms)
         let whole = if back { self.lend_whole() } else { none }
         var drawn: EntityDraws? = none
+        var pending = List<(usize, PlayerChange)>()
         if let d = mut self.driver.value {
+            d.host.bindings.worlds = some(worlds)
+            d.host.bindings.online = some(directory)
+            d.host.bindings.profiles = some(profiles)
             if let loan = whole { bind_whole(mut d.host, loan) }
             d.host.bindings.conn_snapshots = some(shared_snaps)
             d.host.client = player
@@ -166993,12 +167024,15 @@ impl Network {
             d.host.client = 0
             if whole != none { drawn = unbind_whole(mut d.host) }
             d.host.bindings.conn_snapshots = none
+            d.host.bindings.profiles = none
+            d.host.bindings.online = none
+            d.host.bindings.worlds = none
+            pending = d.host.player_changes.copy()
+            d.host.player_changes.clear()
         }
         self.give_back_draws(drawn)
-        if whole != none {
-            self.queue_plugin_writes()
-            self.apply_waiting_changes()
-        }
+        if whole != none { self.queue_plugin_writes() }
+        self.apply_player_changes(pending, slots)
         self.take_lent(mut con, back)
     }
 
@@ -174391,22 +174425,36 @@ impl Network {
         }
         let conn_snaps = Shared(self.all_conn_snapshots())
         self.publish_facts()
+        let slots = self.by_joining()
+        var joined = List<usize>()
+        let (directory, _) = self.player_directory(slots, false, mut joined)
+        let worlds = Shared(self.plugin_worlds())
+        let profiles = self.users.profiles_snapshot(self.clock.unix_ms)
         let whole = self.lend_whole()
         var drawn: EntityDraws? = none
+        var pending = List<(usize, PlayerChange)>()
         if let d = mut self.driver.value {
             let client = d.host.client
             d.host.client = 0
+            d.host.bindings.worlds = some(worlds)
+            d.host.bindings.online = some(directory)
+            d.host.bindings.profiles = some(profiles)
             if let loan = whole { bind_whole(mut d.host, loan) }
             d.host.bindings.conn_snapshots = some(conn_snaps)
             d.host.new_tick()
             _ = d.host.dispatch_event(event, SCOPE_GLOBAL, input)
             if whole != none { drawn = unbind_whole(mut d.host) }
             d.host.bindings.conn_snapshots = none
+            d.host.bindings.profiles = none
+            d.host.bindings.online = none
+            d.host.bindings.worlds = none
             d.host.client = client
+            pending = d.host.player_changes.copy()
+            d.host.player_changes.clear()
         }
         self.give_back_draws(drawn)
         self.queue_plugin_writes()
-        self.apply_waiting_changes()
+        self.apply_player_changes(pending, slots)
         self.drain_between()
     }
 
