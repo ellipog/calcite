@@ -95,7 +95,7 @@ import plugin.resource_assets.{Assets, Pack as PluginPackZip, merge as merge_plu
 import plugin.hooks.{ActiveHooks}
 import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_DATAPACK_RELOAD}
 import plugin.abi_v1.{CALL_KIND_EVENT, EVENT_CONFIGURATION_START, EVENT_PLAYER_LOGIN, EVENT_PRE_AUTH, EVENT_STATUS_PING, PROTOCOL_STATE_STATUS, SCOPE_NET}
-import plugin.host.{ConnSnapshot, NetCall, NetSubject, Post, parse_login_profile}
+import plugin.host.{ConnSnapshot, NetCall, NetSubject, Post, parse_login_profile, waits_for}
 import plugin.host.{BanAction, BanFrame, WorldChange, WorldRow}
 import plugin.abi_v1.{WorldBorderState}
 import plugin.host.{Fare, PacketFx}
@@ -10965,6 +10965,10 @@ pub struct Network {
     // registry and its ID.
     live_marks: Map<u32, (u32, u32)> = Map<u32, (u32, u32)>()
     live_following: bool = false
+    // What plugins queued for clients before the last live call, for `live_send`, and the payloads the
+    // one that runs queued since, for `live_tell`.
+    live_posts: List<Post> = List<Post>()
+    live_told: List<Post> = List<Post>()
     live_leaving: u64 = 0
     // The slot of whoever `live_act` has act, kept free for the next, whether one acts now, and
     // whether what's used is only the stack they hold, not the block first, or only the block
@@ -39919,8 +39923,10 @@ impl Network {
         return out
     }
 
-    // Goes on with the live call `step_out` stepped out of.
+    // Goes on with the live call `step_out` stepped out of, behind whose back plugins may have queued
+    // something for clients.
     fn step_back(mut self) {
+        self.hold_posts()
         if let d = mut self.driver.value { d.host.step_back() }
         self.swap_driver()
     }
@@ -45633,14 +45639,65 @@ impl Network {
         r.position = some(pos)
     }
 
+    // Sends what the live call that runs told clients so far, as it's about to remove an entity: that
+    // shows at once, and a payload about the entity is lost on a client that no longer has it
+    // (CAL-3314). What has to wait goes behind what waits for that client already.
+    fn live_tell(mut self) {
+        if self.live_told.is_empty() { return }
+        let told = self.live_told.copy()
+        self.live_told.clear()
+        for t in told {
+            if let Post.Payload(to, on, data) = t {
+                if not self.live_send(to, on, data) { self.live_posts.push(t.copy()) }
+            }
+        }
+    }
+
+    // Sends a payload of the live call that runs, after what plugins queued for that connection before
+    // the call. False where it has to wait: the connection is out of its slot, or something else than a
+    // payload or a packet waits for it.
+    fn live_send(mut self, connection: u64, on: String, data: List<u8>) -> bool {
+        let slot = usize(AbiHandle { raw: connection }.index())
+        if slot >= self.connections.len() or self.connections[slot] == none { return false }
+        var i = 0usize
+        while i < self.live_posts.len() {
+            if not waits_for(self.live_posts[i], connection) {
+                i += 1
+                continue
+            }
+            match self.live_posts[i] {
+                Post.Payload(_, _, _) => {},
+                Post.Packet(_, _) => {},
+                _ => return false,
+            }
+            match self.live_posts.remove(i) {
+                Post.Payload(to, channel, bytes) => { _ = self.plugin_send(to, channel, bytes) },
+                Post.Packet(to, bytes) => self.plugin_packet(to, bytes.copy()),
+                _ => {},
+            }
+        }
+        _ = self.plugin_send(connection, on, data)
+        return true
+    }
+
+    // Whether a payload that a live call queues now for the connection in `slot` may go out while the
+    // call runs. Not where a plugin translates what the client is sent, as none can be called then, nor
+    // where its player wasn't shown yet what the call spawned, which the payload may be about. What's
+    // spawned later it can't be about.
+    fn live_tellable(self, slot: usize) -> bool {
+        if slot >= self.connections.len() { return false }
+        let held = self.connections[slot] else return false
+        let con = held.value else return false
+        let viewer = con.player.entity_id
+        return con.hooks.translator == none and not self.live_unshown.any(|u| u.2 == viewer)
+    }
+
     /// Region and global calls enqueue owned payloads. Only the network touches live slots.
     pub fn flush_plugin_posts(mut self) {
-        let posts = if let d = mut self.driver.value {
-            if d.host.posts.is_empty() { return }
-            let queued = d.host.posts.copy()
-            d.host.posts.clear()
-            queued
-        } else { return }
+        self.hold_posts()
+        if self.live_posts.is_empty() { return }
+        let posts = self.live_posts.copy()
+        self.live_posts.clear()
         for sent in posts {
             match sent {
                 Post.Payload(connection, on, data) => { _ = self.plugin_send(connection, on, data) },
@@ -45655,6 +45712,15 @@ impl Network {
             }
         }
         self.flush()
+    }
+
+    // Takes over what plugins queued for clients since, behind what it has of that already.
+    fn hold_posts(mut self) {
+        if let d = mut self.driver.value {
+            if d.host.posts.is_empty() { return }
+            self.live_posts.extend(d.host.posts.copy())
+            d.host.posts.clear()
+        }
     }
 
     // Turns off the clientbound interceptions of plugins disabled since, and brings what each
@@ -180692,6 +180758,16 @@ impl HostV1 for LentServer {
         return self.kept.take()
     }
 
+    // Keeps one the call queued, which its host has checked, for `live_tell`. With `wrong_phase` it
+    // stays with the host till the call ends.
+    fn custom_payload_send(mut self, ctx: CtxToken, connection: AbiHandle, channel: String, payload: List<u8>) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let may = n.value.live_tellable(usize(connection.index()))
+        if may { n.value.live_told.push(Post.Payload(connection.raw, channel.copy(), payload.copy())) }
+        unsafe { _ = n.into_ptr() }
+        return if may { STATUS_OK } else { STATUS_WRONG_PHASE }
+    }
+
     fn live_event(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
         var n = unsafe { network_at(self.at) }
         n.value.live_event(self.plugin, self.custom.value, mut out)
@@ -181130,6 +181206,7 @@ impl HostV1 for LentServer {
 
     fn live_entity_remove(mut self, ctx: CtxToken, entity: AbiHandle, how: u32) -> i32 {
         var n = unsafe { network_at(self.at) }
+        n.value.live_tell()
         let status = n.value.on_live_entity_remove(entity, how)
         unsafe { _ = n.into_ptr() }
         return status
@@ -181760,6 +181837,7 @@ impl Network {
         self.clear_waypoint_defaults()
         self.clear_player_sync()
         self.live_late_chunks()
+        self.hold_posts()
         let frame = self.callback_frame()
         let entities = self.lend_region_entities(frame.worlds.copy(), frame.owners.copy())
         let at = unsafe { u64(addr_of(mut self).addr()) }
@@ -181794,6 +181872,11 @@ impl Network {
         if self.driver.value == none or self.entities_out() != entities_out {
             panic("the server failed in the middle of a live call of the plugin {self.live_name}{if let f = out.fault { ": {f.message}" } else { "" }}")
         }
+        // What it told clients and hasn't gone out goes before what its host queued, and not at all
+        // where it failed.
+        let told = self.live_told.copy()
+        self.live_told.clear()
+        if out.fault == none and out.status != none and out.code() >= 0 { self.live_posts.extend(told) }
         self.clear_waypoint_defaults()
         self.clear_player_sync()
         for i in 0..self.levels.len() { self.levels[i].in_call = false }
