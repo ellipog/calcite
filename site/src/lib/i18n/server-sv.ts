@@ -30,7 +30,7 @@ export const SERVER_SV: ServerDict = {
 		},
 		download: {
 			title: 'Ladda ner',
-			description: 'Nightly-versioner för Windows, Linux och macOS.',
+			description: 'Calcite för Windows, Linux och macOS.',
 		},
 		profile: {
 			title: 'Profilerare',
@@ -98,7 +98,7 @@ export const SERVER_SV: ServerDict = {
 		whatWorksToday: 'Vad som fungerar i dag',
 		setup: 'Konfigurera en server',
 		start: 'Installationsguide',
-		warning: 'Bara nightly-versioner än så länge. Säkerhetskopiera världen innan du öppnar den.',
+		warning: 'Säkerhetskopiera världen innan du öppnar den.',
 		worlds: { title: 'Flytta en vanilla-värld', text: 'Använd en kopia av världsmappen. Datapaketen, vitlistan och server.properties fungerar som de är, utan konvertering.' },
 		cores: { title: 'Fler trådar', text: 'Världsgenerering, ljusberäkning och sparande körs på egna arbetstrådar. Det gör även spawning, växande och väder när spelarna är långt ifrån varandra. Entiteterna körs på en tråd.' },
 		plugins: { title: 'Stöd för pluginer', text: 'Calcite läser in native Calx-pluginer och WebAssembly-pluginer, inte Bukkit-pluginer. Prova ett spelarkommando med en behörighetskontroll.' },
@@ -300,7 +300,7 @@ export const SERVER_SV: ServerDict = {
 	},
 	download: {
 		title: 'Ladda ner',
-		devBefore: 'Nightly-version. Säkerhetskopiera världen innan du öppnar den.',
+		devBefore: 'Säkerhetskopiera världen innan du öppnar den.',
 		devLink: 'Vad som fungerar i dag',
 		licenseTitle: 'Licens',
 		licenseLead: 'Calcite är öppen källkod under MIT-licensen. Vem som helst kan köra eller erbjuda den, även kommersiella servrar och hostingföretag. Varje arkiv innehåller LICENSE och NOTICE.',

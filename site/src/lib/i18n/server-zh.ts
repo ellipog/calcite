@@ -30,7 +30,7 @@ export const SERVER_ZH: ServerDict = {
 		},
 		download: {
 			title: '下载',
-			description: 'Windows、Linux 和 macOS 每夜构建。',
+			description: '适用于 Windows、Linux 和 macOS 的 Calcite。',
 		},
 		profile: {
 			title: '性能分析',
@@ -98,7 +98,7 @@ export const SERVER_ZH: ServerDict = {
 		whatWorksToday: '目前支持的功能',
 		setup: '配置服务器',
 		start: '安装指南',
-		warning: '目前仅提供每夜构建版。打开世界前请先备份。',
+		warning: '打开世界前请先备份。',
 		worlds: { title: '迁移原版世界', text: '请使用世界文件夹的副本。数据包、白名单和 server.properties 无需转换。' },
 		cores: { title: '多线程处理', text: '世界生成、光照计算和存档由多个线程处理。玩家相距较远时，生物生成、作物生长和天气也是如此。实体在单个线程上运行。' },
 		plugins: { title: '插件支持', text: 'Calcite 加载 Calx 原生插件和 WebAssembly 插件，不支持 Bukkit 插件。可试用带权限检查的玩家命令。' },
@@ -300,7 +300,7 @@ export const SERVER_ZH: ServerDict = {
 	},
 	download: {
 		title: '下载',
-		devBefore: '每夜构建。打开已有世界前请先备份。',
+		devBefore: '打开已有世界前请先备份。',
 		devLink: '目前支持的功能',
 		licenseTitle: '许可证',
 		licenseLead: 'Calcite 基于 MIT 许可证开源，任何人（包括商业服与托管服务商）都可以自由运行或提供服务。每个压缩包内均附带 LICENSE 与 NOTICE 文件。',
