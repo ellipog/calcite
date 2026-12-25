@@ -78,7 +78,7 @@ import plugin.abi_v1.{CAP_WORLD_WRITE, CAP_MINE_AS_PLAYER, CAP_MINE_FROM_ORIGIN,
 import plugin.abi_v1.{EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_RESUME}
 import plugin.restore.{RestoreRequest, as_given, same_stacks, stacks_in}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BLOCK_PHYSICS, EVENT_BREW, EVENT_BREW_START, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, EVENT_EFFECT_APPLY, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_ENTITY_HEAL, EVENT_ITEM_CONSUMED, EVENT_PISTON_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CHAT, EVENT_PLAYER_DEATH, EVENT_PLAYER_KICK, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_PORTAL_USE, EVENT_PROJECTILE_HIT, EVENT_REDSTONE_CHANGE, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BLOCK_PHYSICS, EVENT_BREW, EVENT_BREW_START, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, EVENT_EFFECT_APPLY, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_ENTITY_HEAL, EVENT_ENTITY_REMOVE, EVENT_ENTITY_SPAWN, EVENT_ENTITY_TARGET, SPAWN_REASON_COMMAND, SPAWN_REASON_NATURAL, SPAWN_REASON_OTHER, SPAWN_REASON_PLUGIN, EVENT_ITEM_CONSUMED, EVENT_PISTON_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CHAT, EVENT_PLAYER_DEATH, EVENT_PLAYER_KICK, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_PORTAL_USE, EVENT_PROJECTILE_HIT, EVENT_REDSTONE_CHANGE, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
 import plugin.abi_v1.{EVENT_VIRTUAL_MENU, VIRTUAL_MENU_PHASE_OPENED, VIRTUAL_MENU_PHASE_CLICK, VIRTUAL_MENU_PHASE_CLOSED, VIRTUAL_MENU_PHASE_REJECTED}
 import plugin.abi_v1.{EVENT_PLAYER_BOXES_CHANGED}
 import plugin.abi_v1.{EVENT_BLOCK_PLACED, EVENT_BLOCK_PLACE, EVENT_CRAFT_ITEM, EVENT_INVENTORY_CLICK, EVENT_ITEM_DROP, EVENT_PLAYER_ATTACK_ENTITY, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_USE_ITEM}
@@ -30939,6 +30939,18 @@ impl Network {
             self.logs.push(Entry.error("Natural spawning in {pos.x}, {pos.z} threw {e}"))
         }
         for m in made {
+            // The plugins' `entity_spawn` (23), before the mob is added: cancelling stops it,
+            // and the mob, already made and drawn, is dropped whole. Nothing on a dry run,
+            // and one test of a bit where no plugin subscribes. Mobs a chunk generates or
+            // loads are not told: they are not made here. A rider boarded onto a cancelled
+            // mount is still added on its own, as `seat_boarded` seated it.
+            if self.dry == none and self.plugins_listen(EVENT_ENTITY_SPAWN) {
+                var fields = JavaHashMap<String, Tag>()
+                fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(m.living.body.id))))
+                fields.insert(String("reason"), Tag.Int(i32.wrap(SPAWN_REASON_NATURAL)))
+                let outcome = self.located_region_event(d, EVENT_ENTITY_SPAWN, fields, mth_floor(m.living.body.x), mth_floor(m.living.body.z), none, 0)
+                if outcome.cancelled { continue }
+            }
             self.add_mob(d, m.copy())
         }
     }
@@ -31273,6 +31285,18 @@ impl Network {
             self.logs.push(Entry.error("Natural spawning in {pos.x}, {pos.z} threw {e}"))
         }
         for m in made {
+            // The plugins' `entity_spawn` (23), before the mob is added: cancelling stops it,
+            // and the mob, already made and drawn, is dropped whole. Nothing on a dry run,
+            // and one test of a bit where no plugin subscribes. Mobs a chunk generates or
+            // loads are not told: they are not made here. A rider boarded onto a cancelled
+            // mount is still added on its own, as `seat_boarded` seated it.
+            if self.dry == none and self.plugins_listen(EVENT_ENTITY_SPAWN) {
+                var fields = JavaHashMap<String, Tag>()
+                fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(m.living.body.id))))
+                fields.insert(String("reason"), Tag.Int(i32.wrap(SPAWN_REASON_NATURAL)))
+                let outcome = self.located_region_event(d, EVENT_ENTITY_SPAWN, fields, mth_floor(m.living.body.x), mth_floor(m.living.body.z), none, 0)
+                if outcome.cancelled { continue }
+            }
             self.add_mob(d, m.copy())
         }
     }
@@ -40128,15 +40152,31 @@ impl Network {
         // And what plugins are asked about in the middle of a turn, which needs the frames too, so
         // the turns that can ask are lent their driver, and has every mob tick here (CAL-2822).
         var hears = 0u32
+        var telling_removes = false
+        var telling_targets = false
         if self.dry == none {
             if self.plugins_listen(EVENT_ENTITY_DAMAGE) { hears |= HEARS_DAMAGE }
             if self.plugins_listen(EVENT_ENTITY_HEAL) { hears |= HEARS_HEAL }
+            // What the barrier tells of entities gone and targets changed, recorded only
+            // where a plugin subscribes. A dry run tells nothing, as it asks nothing.
+            telling_removes = self.plugins_listen(EVENT_ENTITY_REMOVE)
+            telling_targets = self.plugins_listen(EVENT_ENTITY_TARGET)
         }
         for d in 0..self.levels.len() {
             self.levels[d].hears = hears
             if d < self.entities.len() {
                 if let cx_bx = mut self.entities[d] {
-                    if let es = mut cx_bx.value { es.list.plugins_hear = hears != 0 }
+                    if let es = mut cx_bx.value {
+                        es.list.plugins_hear = hears != 0
+                        if es.list.telling_entity_removes != telling_removes {
+                            es.list.telling_entity_removes = telling_removes
+                            es.list.plugin_removed.clear()
+                        }
+                        if es.list.telling_entity_targets != telling_targets {
+                            es.list.telling_entity_targets = telling_targets
+                            es.list.plugin_targets.clear()
+                        }
+                    }
                 }
             }
         }
@@ -40815,11 +40855,14 @@ impl Network {
             }
         }
         // A queued send fires `player_transfer`, whose handlers' changes are applied in turn, so
-        // it goes once the rest of what queued it is applied, inventories too (D2336).
+        // it goes once the rest of what queued it is applied, inventories too (D2336). A queued
+        // kick's `player_kick` is the same, and disconnecting the player mid-loop would stale
+        // the handles the rest of what queued it still holds.
         var sends = List<(usize, PlayerChange)>()
         for (owner, change) in pending {
             let send = match change {
                 PlayerChange.Transfer(_, _, _) => true,
+                PlayerChange.Kick(_, _) => true,
                 _ => false,
             }
             if send {
@@ -41283,6 +41326,33 @@ impl Network {
         self.send(mut con, ClientboundTransfer { host: to_host, port: to_port }, State.Play)
         self.put_conn(slot, con)
         return true
+    }
+
+    // Disconnects the player in `slot` with `reason` and closes their connection, unless the
+    // plugins' `player_kick` cancels it; its handlers may edit `reason`, and the reason shown
+    // is given back either way, none where they kept the player here or the player was already
+    // gone. Only a `kick` can be cancelled, never this hook on disconnect itself, which also
+    // handles bans and protocol errors. A prior kick can still be draining, so the slot is
+    // asked for again after the event, as `kick_command` had it. Never put this hook on
+    // `disconnect`.
+    fn kick_player(mut self, slot: usize, reason: own Component) -> Component? {
+        var shown = reason
+        if self.dry == none and self.plugins_listen(EVENT_PLAYER_KICK) {
+            let raw = self.plugin_argument_handle(some(slot)) else return none
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("player"), Tag.Long(i64.wrap(raw)))
+            fields.insert(String("reason"), shown.to_nbt())
+            let outcome = self.slot_event(slot, EVENT_PLAYER_KICK, fields, client: raw)
+            if outcome.cancelled or self.plugin_slot(raw) != some(slot) { return none }
+            if let tag = outcome.field("reason") {
+                if let ok(replacement) = Component.from_nbt(tag) { shown = replacement }
+            }
+        }
+        var con = self.take_conn(slot) else return none
+        self.disconnect(mut con, shown.copy())
+        self.close(mut con)
+        self.put_conn(slot, con)
+        return some(shown)
     }
 
     fn preprocess_command(mut self, input: own String, slot: usize?) -> String? {
@@ -43167,6 +43237,10 @@ impl Network {
         self.callback_layouts = none
         self.tick_callbacks = none
         self.tell_state_changes()
+        // What the tick removed and retargeted, told at this barrier where plugins subscribe
+        // to it: as `player_level_change`, after the tick, never in the middle of a turn.
+        self.fire_entity_removes()
+        self.fire_entity_targets()
         if not self.has_plugin_services() {
             let kept = self.plugins_keep_owners()
             self.tell_departures(kept)
@@ -43183,6 +43257,120 @@ impl Network {
 
     fn plugins_keep_owners(self) -> bool {
         return if let d = self.driver.value { d.host.keeps_owners() } else { false }
+    }
+
+    // The destroyed entities the levels took out since the last barrier, as the plugins'
+    // `entity_remove` (24): not cancellable, told at the barrier with each one's reason,
+    // `killed` or `discarded` as vanilla names them. An entity unloaded or moved through a
+    // portal is not destroyed and was never recorded, so a reload or a restart that adopts
+    // entities fires nothing for them. Its handle names the entity as it was; it is gone, so
+    // reads of it in the handler find nothing. Nothing is told on a dry run, and the lists
+    // are cleared either way, so no plugin ever hears of the same removal twice.
+    fn fire_entity_removes(mut self) {
+        var told = List<(usize, i32, String, i32, i32)>()
+        for d in 0..self.entities.len() {
+            if let bx = mut self.entities[d] {
+                if let es = mut bx.value {
+                    for (id, reason, x, z) in es.list.plugin_removed { told.push((d, id, reason.copy(), x, z)) }
+                    es.list.plugin_removed.clear()
+                }
+            }
+        }
+        if told.is_empty() or self.dry != none or not self.plugins_listen(EVENT_ENTITY_REMOVE) { return }
+        for (d, id, reason, x, z) in told {
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
+            fields.insert(String("reason"), Tag.Str(reason.copy()))
+            _ = self.located_region_event(d, EVENT_ENTITY_REMOVE, fields, x, z, none, 0)
+        }
+    }
+
+    // Resolve a replacement in the same ownership layout as the callback. Player
+    // handles are per login or respawn, so their index is never a world entity ID.
+    fn plugin_target_id(mut self, d: usize, id: i32, x: i32, z: i32, raw: u64) -> i32? {
+        let handle = AbiHandle { raw: raw }
+        if not handle.is(HANDLE_ENTITY) or raw == mob_handle(id) { return none }
+        let slots = self.by_joining()
+        var joined = List<usize>()
+        let (directory, laid) = self.player_directory(slots, false, mut joined, true)
+        let owners = laid else return none
+        let region = owners.value.of(d, x >> 4, z >> 4)
+        if region == 0 { return none }
+        if handle.generation() == MOB_HANDLE_GENERATION {
+            let other = i32.wrap(handle.index())
+            let bx = self.entities[d] else return none
+            let es = bx.value else return none
+            if not es.list.is_living(other) { return none }
+            let p = es.list.picking(other) else return none
+            if not p.alive { return none }
+            let (tx, _, tz) = es.list.place(other) else return none
+            if owners.value.of(d, mth_floor(tx) >> 4, mth_floor(tz) >> 4) != region { return none }
+            return some(other)
+        }
+        for p in directory.value {
+            if p.snapshot.entity == raw and not p.removed and not p.waiting_for_respawn and p.entity_id >= 0 and p.region == region and p.info.world == self.plugin_world_handle(d) {
+                return some(p.entity_id)
+            }
+        }
+        return none
+    }
+
+    // A turn may yield between choices. Preserve first-change order, then compare
+    // with the live target at the barrier. Undoing a choice cannot undo an attack
+    // already made during that turn.
+    fn fire_entity_targets(mut self) {
+        var told = List<(usize, i32, i32?)>()
+        for d in 0..self.entities.len() {
+            if let bx = mut self.entities[d] {
+                if let es = mut bx.value {
+                    if es.list.plugin_targets.is_empty() { continue }
+                    var seen = Map<i32, bool>()
+                    for (id, was) in es.list.plugin_targets {
+                        if seen.contains(id) { continue }
+                        seen.insert(id, true)
+                        told.push((d, id, was))
+                    }
+                    es.list.plugin_targets.clear()
+                }
+            }
+        }
+        if told.is_empty() or self.dry != none or not self.plugins_listen(EVENT_ENTITY_TARGET) { return }
+        for (d, id, was) in told {
+            let (now, x, z) = self.entities[d]!.value!.list.plugin_target_at(id) else continue
+            if was == now { continue }
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
+            if let t = now {
+                let raw = self.entity_interact_handle(t) else continue
+                fields.insert(String("target"), Tag.Long(i64.wrap(raw)))
+            }
+            let outcome = self.located_region_event(d, EVENT_ENTITY_TARGET, fields, x, z, none, 0)
+            var final = now
+            if outcome.cancelled {
+                final = was
+                if let old = was {
+                    if let slot = self.slot_of_entity(old) {
+                        if self.connections[slot]!.value!.player.dim != d or self.connections[slot]!.value!.player.removed { final = none }
+                    } else if not self.entities[d]!.value!.list.is_living(old) { final = none }
+                }
+            } else if outcome.changed("target") {
+                if let Tag.Long(raw) = outcome.field("target") ?? Tag.End {
+                    let other = self.plugin_target_id(d, id, x, z, u64.wrap(raw)) else continue
+                    final = some(other)
+                } else {
+                    final = none
+                }
+            }
+            if final != now {
+                let bx = mut self.entities[d] else continue
+                let es = mut bx.value else continue
+                if let lent = es.list.lend_mob(id) {
+                    var mob = lent
+                    mob.plugin_retarget(final)
+                    es.list.give_back_mob(mob)
+                }
+            }
+        }
     }
 
     // With no plugin loaded, what those there were keep on the entities and chunks that went since
@@ -44331,6 +44519,19 @@ impl Network {
     fn plugin_entity_order(mut self, d: usize, order: EntityOrder) {
         if self.plugin_world_handle(d) != order.world { return }
         if let EntityAction.Spawn(spawn) = order.action {
+            // The plugins' `entity_spawn` (23), before the entity is added: cancelling stops
+            // it. Its handle and its ID and seed were drawn in the spawning plugin's call, in
+            // `/summon`'s order, so a cancelled spawn's draws stay drawn, as a `/summon` the
+            // world refuses leaves its own drawn. Nothing on a dry run. A handler that spawns
+            // queues a new order, applied after this dispatch returns, so the event cannot
+            // recurse on the stack: each such spawn is told in its own later drain.
+            if self.dry == none and self.plugins_listen(EVENT_ENTITY_SPAWN) {
+                var fields = JavaHashMap<String, Tag>()
+                fields.insert(String("entity"), Tag.Long(i64.wrap(order.target)))
+                fields.insert(String("reason"), Tag.Int(i32.wrap(SPAWN_REASON_PLUGIN)))
+                let outcome = self.located_region_event(d, EVENT_ENTITY_SPAWN, fields, mth_floor(spawn.x), mth_floor(spawn.z), none, 0)
+                if outcome.cancelled { return }
+            }
             let was = self.levels[d].begin_cause(ChangeCause { kind: CAUSE_PLUGIN, plugin: order.plugin.copy() })
             self.spawned([spawn.copy()])
             self.levels[d].end_cause(was)
@@ -45100,6 +45301,16 @@ impl Network {
                 let slot = self.plugin_slot(raw) else return
                 _ = self.transfer_player(slot, host.copy(), port)
             },
+            // `player_kick`, disconnected from the player's region as `/kick` disconnects them;
+            // the reason is the checked wire NBT `player_kick` queued, read back as
+            // `PlayerChange.Send` reads its text. A handler's cancel keeps the player here.
+            PlayerChange.Kick(raw, reason) => {
+                let slot = self.plugin_slot(raw) else return
+                var reader = Reader.new(reason.copy())
+                let ok(message) = Component.read(mut reader) else return
+                if reader.left() != 0 { return }
+                _ = self.kick_player(slot, message)
+            },
             PlayerChange.Fx(target, world, at, effect) => self.plugin_fx(target, world, at, effect),
             PlayerChange.Level(raw, level) => {
                 let slot = self.plugin_slot(raw) else return
@@ -45567,7 +45778,7 @@ impl Network {
         r.position = some(pos)
     }
 
-    /// Region and global calls enqueue owned payloads. Only the network touches live slots.
+    /// Apply queued payloads and net callbacks' kicks with the connections back in their slots.
     pub fn flush_plugin_posts(mut self) {
         let posts = if let d = mut self.driver.value {
             if d.host.posts.is_empty() { return }
@@ -45583,6 +45794,9 @@ impl Network {
                 Post.FrameEmit(plugin, connection, direction, raw) => self.post_frame_emit(plugin, connection, direction, raw.copy()),
                 Post.ConnState(plugin, connection, data) => self.post_conn_state(plugin, connection, data.copy()),
                 Post.Disconnect(plugin, connection, reason) => self.post_disconnect(plugin, connection, reason.copy()),
+                Post.Kick(plugin, raw, reason) => {
+                    if self.plugin_enabled(usize(plugin)) { self.player_change(usize(plugin), PlayerChange.Kick(raw, reason.copy())) }
+                },
                 Post.SetEncryption(plugin, connection, in_k, in_iv, out_k, out_iv) => self.post_set_encryption(plugin, connection, in_k.copy(), in_iv.copy(), out_k.copy(), out_iv.copy()),
                 Post.SetCompression(plugin, connection, threshold) => self.post_set_compression(plugin, connection, threshold),
                 Post.LoginComplete(plugin, connection, profile) => self.post_login_complete(plugin, connection, profile.copy()),
@@ -71442,6 +71656,19 @@ impl Network {
         // Heard as it's finalized, before it's added, `finalizeSpawn`.
         self.send_level_events(d)
         for m in made {
+            // A warden summoned by the world's own trying, no reason of its own: `other`.
+            // The plugins' `entity_spawn` (23), before the mob is added: cancelling stops it,
+            // and the mob, already made and drawn, is dropped whole. Nothing on a dry run,
+            // and one test of a bit where no plugin subscribes. Mobs a chunk generates or
+            // loads are not told: they are not made here. A rider boarded onto a cancelled
+            // mount is still added on its own, as `seat_boarded` seated it.
+            if self.dry == none and self.plugins_listen(EVENT_ENTITY_SPAWN) {
+                var fields = JavaHashMap<String, Tag>()
+                fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(m.living.body.id))))
+                fields.insert(String("reason"), Tag.Int(i32.wrap(SPAWN_REASON_OTHER)))
+                let outcome = self.located_region_event(d, EVENT_ENTITY_SPAWN, fields, mth_floor(m.living.body.x), mth_floor(m.living.body.z), none, 0)
+                if outcome.cancelled { continue }
+            }
             self.add_mob(d, m.copy())
         }
         return came
@@ -91526,7 +91753,7 @@ impl Network {
             }
             self.given_ids.push(order.id)
             self.given_seeds.push(order.seed)
-            if let err(_) = self.summon_command(source, kind, none, order.nbt.copy(), true) {}
+            if let err(_) = self.summon_command(source, kind, none, order.nbt.copy(), true, command: false) {}
             self.given_ids.clear()
             self.given_seeds.clear()
         }
@@ -92355,7 +92582,7 @@ impl Network {
     // `tryAddFreshEntityWithPassengers`, it first, then the rest in turn, else
     // `commands.summon.failed.uuid`, and the source told. A passenger only kept, which comes before
     // the item codecs or the living facts are ready, isn't summoned, reported (CAL-1155).
-    fn summon_riding(mut self, source: Source, d: usize, root: own ReadEntity, shown: own Component, riders: List<Tag>, x: f64, y: f64, z: f64, quiet: bool) -> i32 ! Failure {
+    fn summon_riding(mut self, source: Source, d: usize, root: own ReadEntity, shown: own Component, riders: List<Tag>, x: f64, y: f64, z: f64, quiet: bool, tell_command: bool) -> i32 ! Failure {
         let root_id = read_id(root) ?? 0
         var group = List<(ReadEntity, usize?)>()
         group.push((root, none))
@@ -92398,6 +92625,12 @@ impl Network {
                 if self.uuid_loaded(d, b.uuid) {
                     fail Failure.alone(Component.translatable("commands.summon.failed.uuid", []))
                 }
+            }
+        }
+        // Cancelling the root keeps the whole group out, before any links are recorded.
+        if tell_command and not all.is_empty() {
+            if let b = read_body(all[0]) {
+                if not b.removed { try self.command_spawn(d, b.id, b.x, b.z) }
             }
         }
         self.note_group(all)
@@ -114418,7 +114651,7 @@ impl Network {
                         return
                     }
                     let source = Source { output: Output.Console, entity: none, x: px, y: py, z: pz, x_rot: 0.0f32, y_rot: 0.0f32, dim: d, level: OWNERS, silent: true }
-                    if let ok(id) = self.summon_command(source, kind, none, some(Tag.Compound(tag.copy())), true) {
+                    if let ok(id) = self.summon_command(source, kind, none, some(Tag.Compound(tag.copy())), true, command: false) {
                         if let bx = self.entities[d] {
                             if let all = bx.value {
                                 added = all.list.uuid_at(id)
@@ -129339,6 +129572,10 @@ impl Network {
         let was_advancements = self.world.advancements.copy()
         let was_recipes = self.world.recipes.copy()
         self.world.registries = some(registries.copy())
+        // Tag lookups in reload handlers and subsequent calls must see the committed packs.
+        if let driver = mut self.driver.value {
+            driver.host.bindings.vanilla = some(registries.copy())
+        }
         self.refresh_anvil_opens()
         self.world.advancements = some(advancements.copy())
         self.advancement_rewards_cached = none
@@ -136531,24 +136768,7 @@ impl Network {
         }
         var count = 0
         for slot in who {
-            var shown = said.copy()
-            // Only the command can be cancelled. Never put this hook on disconnect, which
-            // also handles bans and protocol errors. A prior kick can still be draining.
-            if self.dry == none and self.plugins_listen(EVENT_PLAYER_KICK) {
-                let raw = self.plugin_argument_handle(some(slot)) else continue
-                var fields = JavaHashMap<String, Tag>()
-                fields.insert(String("player"), Tag.Long(i64.wrap(raw)))
-                fields.insert(String("reason"), shown.to_nbt())
-                let outcome = self.slot_event(slot, EVENT_PLAYER_KICK, fields, client: raw)
-                if outcome.cancelled or self.plugin_slot(raw) != some(slot) { continue }
-                if let tag = outcome.field("reason") {
-                    if let ok(replacement) = Component.from_nbt(tag) { shown = replacement }
-                }
-            }
-            var con = self.take_conn(slot) else continue
-            self.disconnect(mut con, shown.copy())
-            self.close(mut con)
-            self.put_conn(slot, con)
+            let shown = self.kick_player(slot, said.copy()) else continue
             let name = self.name_of(slot)
             self.success(source, Component.translatable_args(String("commands.kick.success"), [Argument.Text(name), Argument.Text(shown)]), true)
             count += 1
@@ -144752,6 +144972,27 @@ impl Network {
         return 1
     }
 
+    // The command's own entity, once it can be added. The region dispatch queues any
+    // spawns a handler requests, so they get their own plugin event later.
+    fn command_spawn(mut self, d: usize, id: i32, x: f64, z: f64) ! Failure {
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
+        fields.insert(String("reason"), Tag.Int(i32.wrap(SPAWN_REASON_COMMAND)))
+        let outcome = self.located_region_event(d, EVENT_ENTITY_SPAWN, fields, mth_floor(x), mth_floor(z), none, 0)
+        if outcome.cancelled { fail Failure.alone(Component.translatable("commands.summon.failed", [])) }
+    }
+
+    fn check_summon_uuids(mut self, d: usize, uuid: (i64, i64), riders: List<Mob>) ! Failure {
+        if self.uuid_loaded(d, uuid) {
+            fail Failure.alone(Component.translatable("commands.summon.failed.uuid", []))
+        }
+        for r in riders {
+            if self.uuid_loaded(d, r.living.body.uuid) {
+                fail Failure.alone(Component.translatable("commands.summon.failed.uuid", []))
+            }
+        }
+    }
+
     // `summon`, `SummonCommand.createEntity` (CAL-165): a type that may be summoned, else
     // `entity.not_summonable`; the place the coordinates give from the source, or where it is,
     // whose block is in the spawnable bounds, else `commands.summon.invalidPosition`; on peaceful,
@@ -144765,7 +145006,7 @@ impl Network {
     // its name, and the operators. Calcite summons only the mobs it makes; one with passengers,
     // `Passengers`, reads them after it, `summon_riding` (D708). The entity summoned is given by
     // ID; with `quiet`, as `execute summon` summons it, `createEntity`, no one's told (CAL-165).
-    fn summon_command(mut self, source: Source, kind: own Identifier, at: own Coordinates?, nbt: own Tag?, quiet: bool) -> i32 ! Failure {
+    fn summon_command(mut self, source: Source, kind: own Identifier, at: own Coordinates?, nbt: own Tag?, quiet: bool, command: bool = true) -> i32 ! Failure {
         let name = kind.to_string()
         if self.summon_types == none { self.summon_types = some(entity_types()) }
         let type_id = self.summon_types!.id(kind)
@@ -144805,6 +145046,8 @@ impl Network {
         if self.difficulty_in(d) == Difficulty.Peaceful and flags & PEACEFUL == 0 {
             fail Failure.alone(Component.translatable("commands.summon.failed.peaceful", []))
         }
+        // `execute summon` is quiet too. Only plugin orders and edit restores opt out.
+        let tell_command = command and self.dry == none and self.plugins_listen(EVENT_ENTITY_SPAWN)
         let finalize = nbt == none
         let species_opt = species_named(name.copy())
         if finalize and species_opt == none and name == "minecraft:armor_stand" and self.items_ready() and self.living_ready(d) {
@@ -144817,6 +145060,7 @@ impl Network {
             }
             let (turn, pitch) = (stand.living.body.y_rot, stand.living.body.x_rot)
             stand.living.snap_to(px, py, pz, turn, pitch)
+            if tell_command { try self.command_spawn(d, stand_id, px, pz) }
             self.add_stand(d, stand)
             if not quiet {
                 self.success(source, Component.translatable("commands.summon.success", [shown]), true)
@@ -144829,7 +145073,7 @@ impl Network {
             let species = species_opt else {
                 var tag = JavaHashMap<String, Tag>()
                 tag.insert(String("id"), Tag.Str(name.copy()))
-                return try self.summon_other(source, d, name, tag, riders, px, py, pz, quiet)
+                return try self.summon_other(source, d, name, tag, riders, px, py, pz, quiet, tell_command)
             }
             if not self.items_ready() or not self.living_ready(d) or not self.mob_facts_ready() {
                 fail Failure.alone(Component.literal(cmd_cant_summon_mobs(self.active_cmd_locale)))
@@ -144848,7 +145092,7 @@ impl Network {
                 }
                 _ = tag.remove("Passengers")
             }
-            let species = species_opt else return try self.summon_other(source, d, name, tag, riders, px, py, pz, quiet)
+            let species = species_opt else return try self.summon_other(source, d, name, tag, riders, px, py, pz, quiet, tell_command)
             if not self.items_ready() or not self.living_ready(d) or not self.mob_facts_ready() {
                 fail Failure.alone(Component.literal(cmd_cant_summon_mobs(self.active_cmd_locale)))
             }
@@ -144903,6 +145147,12 @@ impl Network {
             self.give_back_seeds(maker.seeds)
             self.living_facts = maker.lf.take()
             self.mob_facts = maker.facts.take()
+            // The draws and facts are back. Cancel before seating a jockey on a live
+            // chicken or adding any mounts the mob made as it was finalized.
+            if tell_command {
+                try self.check_summon_uuids(d, mob.living.body.uuid, maker.riders)
+                try self.command_spawn(d, mob.living.body.id, px, pz)
+            }
             self.seat_boarded(d, mut maker)
             made = maker.made
             extra_riders = maker.riders
@@ -144911,23 +145161,33 @@ impl Network {
         let mob_uuid = mob.living.body.uuid
         let shown = self.mob_shown(d, mob_display_name(mob), mob)
         if not riders.is_empty() {
-            return try self.summon_riding(source, d, ReadEntity.Mob(mob), shown, riders, px, py, pz, quiet)
+            return try self.summon_riding(source, d, ReadEntity.Mob(mob), shown, riders, px, py, pz, quiet, tell_command)
         }
         // Those it made as it was finalized were added as they were, `addFreshEntity`.
+        // What `/summon` adds beside the summoned one, told as `other`.
         for m in made {
+            // The plugins' `entity_spawn` (23), before the mob is added: cancelling stops it,
+            // and the mob, already made and drawn, is dropped whole. Nothing on a dry run,
+            // and one test of a bit where no plugin subscribes. Mobs a chunk generates or
+            // loads are not told: they are not made here. A rider boarded onto a cancelled
+            // mount is still added on its own, as `seat_boarded` seated it.
+            if self.dry == none and self.plugins_listen(EVENT_ENTITY_SPAWN) {
+                var fields = JavaHashMap<String, Tag>()
+                fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(m.living.body.id))))
+                fields.insert(String("reason"), Tag.Int(i32.wrap(SPAWN_REASON_OTHER)))
+                let outcome = self.located_region_event(d, EVENT_ENTITY_SPAWN, fields, mth_floor(m.living.body.x), mth_floor(m.living.body.z), none, 0)
+                if outcome.cancelled { continue }
+            }
             self.add_mob(d, m.copy())
         }
-        if self.uuid_loaded(d, mob_uuid) {
-            fail Failure.alone(Component.translatable("commands.summon.failed.uuid", []))
-        }
-        for r in extra_riders {
-            if self.uuid_loaded(d, r.living.body.uuid) {
-                fail Failure.alone(Component.translatable("commands.summon.failed.uuid", []))
-            }
+        // Recheck only if a finalized mob added others since the event.
+        if not tell_command or not finalize or not made.is_empty() {
+            try self.check_summon_uuids(d, mob_uuid, extra_riders)
         }
         if grown {
             self.removed_tadpole_logged()
         } else {
+            if tell_command and not finalize { try self.command_spawn(d, mob_id, px, pz) }
             self.add_mob(d, mob)
             for r in extra_riders {
                 self.add_mob(d, r.copy())
@@ -145310,7 +145570,7 @@ impl Network {
     // the living facts are ready, and isn't summoned (CAL-1155). An item whose stack is nothing,
     // which vanilla discards as it's read, `discarded_item`, is said to be summoned all the same,
     // named as air, while `addEntity` logs that it can't add it (CAL-530).
-    fn summon_other(mut self, source: Source, d: usize, name: String, tag: own JavaHashMap<String, Tag>, riders: List<Tag>, x: f64, y: f64, z: f64, quiet: bool) -> i32 ! Failure {
+    fn summon_other(mut self, source: Source, d: usize, name: String, tag: own JavaHashMap<String, Tag>, riders: List<Tag>, x: f64, y: f64, z: f64, quiet: bool, tell_command: bool) -> i32 ! Failure {
         var lines = List<Entry>()
         self.discarded_item = none
         let remade = self.entity_from(d, tag, mut lines)
@@ -145341,7 +145601,7 @@ impl Network {
                 let uuid = it.body.uuid
                 let air = Component.translatable("block.minecraft.air", List<Component>())
                 let shown = self.shown_in_own_team(display_name_typed(name.copy(), Uuid.new(uuid.0, uuid.1), custom_name_in(it.body), air), uuid)
-                return try self.summon_riding(source, d, ReadEntity.Item(it), shown, riders, x, y, z, quiet)
+                return try self.summon_riding(source, d, ReadEntity.Item(it), shown, riders, x, y, z, quiet, tell_command)
             }
         }
         self.discarded_item = none
@@ -145412,11 +145672,12 @@ impl Network {
         // In its team, by its UUID, where it's on one, `getDisplayName` (CAL-517).
         shown = self.shown_in_own_team(shown, uuid)
         if not riders.is_empty() {
-            return try self.summon_riding(source, d, made, shown, riders, x, y, z, quiet)
+            return try self.summon_riding(source, d, made, shown, riders, x, y, z, quiet, tell_command)
         }
         if self.uuid_loaded(d, uuid) {
             fail Failure.alone(Component.translatable("commands.summon.failed.uuid", []))
         }
+        if tell_command and read_id(made) != none { try self.command_spawn(d, root_id, x, z) }
         match made {
             ReadEntity.Item(e) => {
                 var it = e
@@ -169685,8 +169946,8 @@ fn lent_chunks(owners: own Shared<Owners>?, d: usize, chunks: List<(i32, i32)>) 
 }
 
 fn missed_player_event(event: u32) -> EventOutcome {
-    let transfer = event == EVENT_ITEM_PICKUP or event == EVENT_ITEM_DROP or event == EVENT_CRAFT_ITEM
-    return EventOutcome { cancelled: transfer, skipped: transfer }
+    let deny = event == EVENT_ITEM_PICKUP or event == EVENT_ITEM_DROP or event == EVENT_CRAFT_ITEM or event == EVENT_PLAYER_KICK
+    return EventOutcome { cancelled: deny, skipped: deny }
 }
 
 fn may_touch_item(con: Connection, e: ItemEntity) -> bool {
@@ -178120,6 +178381,27 @@ fn plugin_player_abilities() {
     let reset = PluginAbilities { flags: 0, fly_speed: a.fly_speed, walk_speed: a.walk_speed }
     assert(plugin_abilities(changed.player.abilities) == reset and changed.player.abilities.may_build)
     assert(changed.carried.captured[changed.carried.captured.len() - 1] == encode_play(ClientboundPlayerAbilities { abilities: changed.player.abilities }))
+}
+
+@test
+fn plugin_player_kick_change() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var c = server.take_conn(slot)!
+    c.profile = some(GameProfile { id: Uuid.new(1, 2), name: "Steve", properties: [] })
+    c.carried.adopting = true
+    let h = plugin_player(c)
+    server.put_conn(slot, c)
+    var reason = List<u8>()
+    Component.literal("gone").to_nbt().write_any(mut reason)!
+    // A handle from another generation never reaches this session.
+    server.player_change(0, PlayerChange.Kick(h ^ (1u64 << 32), reason.copy()))
+    assert(not server.connections[slot]!.value!.closing, "a stale kick closed the connection")
+    server.player_change(0, PlayerChange.Kick(h, reason))
+    let kicked = server.take_conn(slot)!
+    assert(kicked.closing, "the kick left the connection open")
+    assert(kicked.carried.captured.contains(encode_play(ClientboundDisconnect { reason: Component.literal("gone") })), "the kick showed another reason")
 }
 
 @test

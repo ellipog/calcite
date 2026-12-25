@@ -77,7 +77,7 @@ Los registros se identifican con constantes `REGISTRY_*`. Un handle de `id_resol
 | --- | --- | --- |
 | `id_resolve` | Un handle para un ID con espacio de nombres, como `minecraft:stone`, en un registro. | `not_found` |
 | `id_name` | El ID con espacio de nombres de un handle. | `bad_handle` |
-| `id_in_tag` | Si una entrada está en una etiqueta, tal como la definen los paquetes de datos en ese momento. | `unsupported`, salvo para un bloque en una llamada del [proveedor `"feature"`](worldgen.md#feature-types). |
+| `id_in_tag` | Si una entrada está en una etiqueta, tal como la definen los paquetes de datos en ese momento. En un [callback de `"feature"`](worldgen.md#feature-types) solo se consultan bloques en la instantánea del registro del lugar de colocación. Si falta la etiqueta, devuelve `0`. | `bad_handle` para una entrada no válida y `wrong_phase` durante la carga. En el callback, `unsupported` para entradas que no sean bloques. Fuera de él, `unsupported` para `loot_table` y `dimension`, `bad_argument` para un ID de etiqueta no válido y `not_found` para una etiqueta desconocida. |
 | `block_state_resolve` | El ID en tiempo de ejecución de un estado de bloque escrito como lo escriben los comandos, como `minecraft:oak_stairs[facing=east]`. Las propiedades que se omiten toman su valor por defecto. | `not_found` si el bloque no existe. `bad_argument` si el texto no se puede leer. `wrong_phase` durante la carga para un bloque personalizado cuyos estados aún no se han dado. |
 | `block_state_name` | Un estado de bloque escrito con todas sus propiedades, como `minecraft:chest[facing=north,type=single,waterlogged=false]`. | `bad_argument` después del último estado. |
 | `text_parse` | Un componente de texto, como NBT, a partir de marcado como `<green>Hi <bold>{name}`. `kit.Text.parse` lo envuelve. | `unsupported` en los hilos de trabajo de worldgen. |
@@ -130,5 +130,6 @@ Una llamada ve sus propios cambios al momento: los jugadores y entidades donde l
 | `player_sound`, `world_sound` | Reproducen un sonido con el nombre que usa `/playsound`, en un control `SOUND_CATEGORY_*`. También en el ámbito de región. | `bad_argument` para un nombre que no es un ID o un control desconocido. |
 | `permission_check_default` | `permission_check`, con el valor por defecto de quien llama para un nodo que ningún plugin registró. También en los ámbitos de región y global. | `stale_handle` |
 | `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` y `level-name`. También en los ámbitos de región y global. | `wrong_phase` durante la carga. |
+
 
 Las firmas, los ámbitos y las disposiciones de datos están en la referencia (en inglés): [Núcleo](../../../../../docs/plugins/api/core.md), [Servidor, tiempo y aleatoriedad](../../../../../docs/plugins/api/server.md), [IDs con espacio de nombres](../../../../../docs/plugins/api/id.md) y [Texto](../../../../../docs/plugins/api/text.md).

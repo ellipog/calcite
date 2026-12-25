@@ -77,7 +77,7 @@ Os registros são nomeados por constantes `REGISTRY_*`. Um handle de `id_resolve
 | --- | --- | --- |
 | `id_resolve` | Um handle para um ID com namespace, como `minecraft:stone`, em um registro. | `not_found` |
 | `id_name` | O ID com namespace de um handle. | `bad_handle` |
-| `id_in_tag` | Se uma entrada está em uma tag, conforme os data packs a definem no momento. | `unsupported`, exceto para um bloco em uma chamada do [provedor `"feature"`](worldgen.md#feature-types). |
+| `id_in_tag` | Se uma entrada está em uma tag, conforme os data packs a definem no momento. Um [callback de `"feature"`](worldgen.md#feature-types) consulta apenas blocos no instantâneo do registro do local de colocação. Uma tag ausente retorna `0`. | `bad_handle` para uma entrada inválida e `wrong_phase` durante o carregamento. No callback, `unsupported` para entradas que não sejam blocos. Fora dele, `unsupported` para `loot_table` e `dimension`, `bad_argument` para um ID de tag inválido e `not_found` para uma tag desconhecida. |
 | `block_state_resolve` | O ID de runtime de um estado de bloco escrito como nos comandos, como `minecraft:oak_stairs[facing=east]`. As propriedades omitidas ficam com o valor padrão. | `not_found` para um bloco que não existe. `bad_argument` para um texto que não pode ser lido. `wrong_phase` durante o carregamento para um bloco personalizado cujos estados ainda não foram dados. |
 | `block_state_name` | Um estado de bloco escrito com todas as propriedades, como `minecraft:chest[facing=north,type=single,waterlogged=false]`. | `bad_argument` depois do último estado. |
 | `text_parse` | Um componente de texto, em NBT, a partir de marcação como `<green>Hi <bold>{name}`. `kit.Text.parse` a envolve. | `unsupported` nas threads de trabalho de worldgen. |
@@ -130,5 +130,6 @@ Uma chamada vê as próprias mudanças na hora: jogadores e entidades onde ela o
 | `player_sound`, `world_sound` | Tocam um som com o nome usado em `/playsound`, em um controle `SOUND_CATEGORY_*`. Também no escopo de região. | `bad_argument` para um nome que não é um ID ou um controle desconhecido. |
 | `permission_check_default` | `permission_check`, com o padrão de quem chama para um nó que nenhum plugin registrou. Também nos escopos de região e global. | `stale_handle` |
 | `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` e `level-name`. Também nos escopos de região e global. | `wrong_phase` durante o carregamento. |
+
 
 Assinaturas, escopos e layouts estão na referência (em inglês): [Núcleo](../../../../../docs/plugins/api/core.md), [Servidor, tempo e aleatoriedade](../../../../../docs/plugins/api/server.md), [IDs com namespace](../../../../../docs/plugins/api/id.md) e [Texto](../../../../../docs/plugins/api/text.md).

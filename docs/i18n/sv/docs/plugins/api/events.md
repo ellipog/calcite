@@ -351,7 +351,7 @@ En spelare tar ett tillverkningsresultat.
 
 ## entity_spawn
 
-En entitet ska just spawna. Att avbryta stoppar den. Servern utlöser inte den här händelsen ännu.
+En entitet ska just spawna. Att avbryta stoppar den.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -364,7 +364,7 @@ En entitet ska just spawna. Att avbryta stoppar den. Servern utlöser inte den h
 
 ## entity_remove
 
-En entitet togs bort: dödad, kasserad eller despawnad. Servern utlöser inte den här händelsen ännu.
+En entitet togs bort: dödad, kasserad eller despawnad.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -484,7 +484,7 @@ En explosion ska just bryta block och skada entiteter. Avbryts den stoppas allt,
 
 ## entity_target
 
-En mobb väljer ett nytt mål. Servern utlöser inte den här händelsen ännu.
+En mobb väljer ett nytt mål.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |

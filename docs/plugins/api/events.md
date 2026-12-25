@@ -351,7 +351,7 @@ A player is taking a crafting result.
 
 ## entity_spawn
 
-An entity is about to spawn. Cancelling stops it. The server doesn't fire this event yet.
+An entity is about to spawn. Cancelling stops it.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -364,7 +364,7 @@ An entity is about to spawn. Cancelling stops it. The server doesn't fire this e
 
 ## entity_remove
 
-An entity was removed: killed, discarded or despawned. The server doesn't fire this event yet.
+An entity was removed: killed, discarded or despawned.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -484,7 +484,7 @@ An explosion is about to break blocks and hurt entities. Cancelling stops all of
 
 ## entity_target
 
-A mob is choosing a new target. The server doesn't fire this event yet.
+A mob is choosing a new target.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |

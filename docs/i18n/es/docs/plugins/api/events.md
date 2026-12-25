@@ -351,7 +351,7 @@ Un jugador está recogiendo el resultado de una fabricación.
 
 ## entity_spawn
 
-Una entidad está a punto de aparecer. Cancelar impide su aparición. El servidor aún no dispara este evento.
+Una entidad está a punto de aparecer.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -364,7 +364,7 @@ Una entidad está a punto de aparecer. Cancelar impide su aparición. El servido
 
 ## entity_remove
 
-Se eliminó una entidad por muerte, descarte o desaparición. El servidor aún no dispara este evento.
+Se eliminó una entidad por muerte, descarte o desaparición.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -484,7 +484,7 @@ Una explosión está a punto de romper bloques y dañar entidades. Cancelarla lo
 
 ## entity_target
 
-Una criatura está eligiendo un nuevo objetivo. El servidor aún no dispara este evento.
+Una criatura está eligiendo un nuevo objetivo.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |

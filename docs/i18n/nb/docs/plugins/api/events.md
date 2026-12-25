@@ -351,7 +351,7 @@ En spiller tar resultatet av en craftingoppskrift.
 
 ## entity_spawn
 
-En entitet skal spawne. Avbryter du, spawner den ikke. Serveren utløser ikke denne hendelsen ennå.
+En entitet skal spawne. Avbryter du, spawner den ikke.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -364,7 +364,7 @@ En entitet skal spawne. Avbryter du, spawner den ikke. Serveren utløser ikke de
 
 ## entity_remove
 
-En entitet ble fjernet fordi den ble drept, forkastet eller despawnet. Serveren utløser ikke denne hendelsen ennå.
+En entitet ble fjernet fordi den ble drept, forkastet eller despawnet.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -484,7 +484,7 @@ En eksplosjon skal ødelegge blokker og skade entiteter. Avbrytes den, stoppes a
 
 ## entity_target
 
-En mob velger et nytt mål. Serveren utløser ikke denne hendelsen ennå.
+En mob velger et nytt mål.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |

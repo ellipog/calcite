@@ -351,7 +351,7 @@ Um jogador está retirando o resultado de uma fabricação.
 
 ## entity_spawn
 
-Uma entidade está prestes a surgir. Cancelar impede que ela apareça. O servidor ainda não dispara este evento.
+Uma entidade está prestes a surgir. Cancelar impede que ela apareça.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -364,7 +364,7 @@ Uma entidade está prestes a surgir. Cancelar impede que ela apareça. O servido
 
 ## entity_remove
 
-Uma entidade foi removida por morte, descarte ou desaparecimento. O servidor ainda não dispara este evento.
+Uma entidade foi removida por morte, descarte ou desaparecimento.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -484,7 +484,7 @@ Uma explosão está prestes a quebrar blocos e ferir entidades. Cancelar impede 
 
 ## entity_target
 
-Uma criatura está escolhendo um novo alvo. O servidor ainda não dispara este evento.
+Uma criatura está escolhendo um novo alvo.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
