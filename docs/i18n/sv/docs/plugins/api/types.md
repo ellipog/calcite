@@ -1,6 +1,6 @@
 ---
 title: Typer
-description: Enum-typerna i calcite_v1 och layouterna för dess bulkposter.
+description: Alla enum-typer och postlayouter i plugin-API:et, med värden, fält och storlekar.
 ---
 
 # Typer

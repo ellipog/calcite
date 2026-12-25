@@ -1,6 +1,6 @@
 ---
 title: Världar
-description: Funktionerna i calcite_v1 i gruppen world.
+description: Skapa, kopiera, spara och återställ världar, ställ in tid, väder, gräns och svårighetsgrad, och spela upp ljud och partiklar.
 ---
 
 # Världar

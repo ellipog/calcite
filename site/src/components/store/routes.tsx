@@ -26,7 +26,7 @@ export function browseMetadata(tab: Tab) {
 		const { locale } = await params;
 		if (!isLocale(locale)) return {};
 		const d = getStoreDict(locale);
-		return meta({ title: tab === 'ports' ? `${d.tabs.ports} · ${d.meta.title}` : d.meta.title, description: d.meta.description, path: tabPath(tab), locale });
+		return meta({ title: tab === 'ports' ? `${d.tabs.ports} · ${d.meta.title}` : d.meta.title, description: tab === 'ports' ? d.meta.ports : d.meta.description, path: tabPath(tab), locale });
 	};
 }
 

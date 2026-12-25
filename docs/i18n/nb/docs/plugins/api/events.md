@@ -1,6 +1,6 @@
 ---
 title: Hendelser
-description: Alle hendelser i calcite_v1, kontekstene håndtererne kjører i, og feltene i hver hendelse.
+description: Alle hendelser en plugin kan håndtere, for eksempel at en spiller blir med eller en blokk knuses, med feltene og om de kan avbrytes.
 ---
 
 # Hendelser

@@ -1,6 +1,6 @@
 ---
 title: Kjernefunksjoner
-description: Funksjonene i gruppen core i calcite_v1.
+description: Sjekk versjonen og funksjonene i plugin-API-et, les inndataene til et kall, returner utdata, og skriv til serverloggen.
 ---
 
 # Kjernefunksjoner

@@ -1,6 +1,6 @@
 ---
 title: Protocol and connections
-description: The calcite_v1 functions in the net group.
+description: Read, change and send raw packets, use custom payload channels, and decide who may log in.
 ---
 
 # Protocol and connections

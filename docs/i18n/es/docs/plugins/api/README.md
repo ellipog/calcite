@@ -1,6 +1,6 @@
 ---
 title: Referencia de calcite_v1
-description: La ABI de plugins calcite_v1, generada a partir de su única definición en plugins/api/v1/calcite_v1.toml.
+description: Cómo funciona la API de plugins de Calcite, con la convención de llamada, versiones, capacidades y estados, y una página para cada grupo de funciones.
 ---
 
 # Referencia de calcite_v1
@@ -41,7 +41,7 @@ La ABI estable y plana entre Calcite y sus plugins. Los plugins nativos usan la 
 | [Mundos](world.md) | Mundos, mapas de altura, sonidos, partículas y mundos creados en tiempo de ejecución. |
 | [Bloques y chunks](block.md) | Estados de bloque individuales, por cajas y por secciones de chunk, y NBT de entidades de bloque. |
 | [Inventarios y objetos](inventory.md) | Inventarios accesibles por identificador, contenedores virtuales y pilas de objetos en NBT. |
-| [Eventos](event.md) | Suscripción a eventos, modificación y cancelación del evento actual y eventos definidos por plugins. |
+| [Funciones de eventos](event.md) | Suscripción a eventos, modificación y cancelación del evento actual y eventos definidos por plugins. |
 | [Comandos](command.md) | Árboles de comandos Brigadier registrados al cargar, respuestas a los emisores y comandos de consola. |
 | [Permisos](permission.md) | Nodos de permiso con valores predeterminados según el nivel de operador y comprobación de permisos. |
 | [Datos persistentes y de sesión](data.md) | Registros NBT del anfitrión por jugador, entidad, chunk, mundo o instancia global; se guardan junto al mundo y en el diario de rescate (D36). |
@@ -50,7 +50,7 @@ La ABI estable y plana entre Calcite y sus plugins. Los plugins nativos usan la 
 | [Mensajes](message.md) | Mensajes entre instancias del mismo plugin y hacia otros plugins, entregados en la barrera en un orden fijo (D16, D50). |
 | [Servicios](service.md) | Servicios tipados que un plugin exporta y otros llaman, tanto nativos como WASM. |
 | [Registros personalizados](registry.md) | Entradas de registro personalizadas que solo se pueden añadir. Se registran al cargar el plugin, antes de cargar el mundo. |
-| [Proveedores](provider.md) | Reclamar sistemas de juego para envolverlos o reemplazarlos, y llamar al siguiente proveedor o a vanilla. |
+| [Funciones de proveedores](provider.md) | Reclamar sistemas de juego para envolverlos o reemplazarlos, y llamar al siguiente proveedor o a vanilla. |
 | [Generación de mundos](worldgen.md) | Secciones, mapas de altura, entidades y entidades de bloque de una etapa del chunk en un contexto de generación. |
 | [Objetos virtuales](virtual.md) | Objetos que solo se representan mediante paquetes y se muestran a jugadores seleccionados. |
 | [E/S asíncrona](async.md) | E/S fuera del tick. Sus resultados entran en el tick como entradas registradas, de modo que `--replay` los reproduce sin depender del exterior (D21). |

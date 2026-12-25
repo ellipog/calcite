@@ -1,6 +1,6 @@
 ---
 title: Inventarios y objetos
-description: Funciones de calcite_v1 del grupo de inventarios.
+description: Lee y modifica inventarios, crea objetos y abre menús sin ningún bloque detrás.
 ---
 
 # Inventarios y objetos

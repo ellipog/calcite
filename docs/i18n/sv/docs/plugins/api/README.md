@@ -1,6 +1,6 @@
 ---
 title: Referens för calcite_v1
-description: Plugin-ABI:t calcite_v1, genererat från sin enda definition, plugins/api/v1/calcite_v1.toml.
+description: Så fungerar plugin-API:et i Calcite, med anropskonvention, versioner, kapabiliteter och statusar, och en sida för varje funktionsgrupp.
 ---
 
 # Referens för calcite_v1
@@ -41,7 +41,7 @@ Det stabila, platta ABI:t mellan Calcite och dess pluginer. Native pluginer når
 | [Världar](world.md) | Världar, höjdkartor, ljud och partiklar, och världar som skapas under körning. |
 | [Block och chunkar](block.md) | Blocktillstånd ett i taget och i stora lådor och chunksektioner, och blockentiteters NBT. |
 | [Inventarier och föremål](inventory.md) | Inventarier efter handtag, virtuella behållare, och föremålsstackar som NBT. |
-| [Händelser](event.md) | Prenumerera på händelser, ändra och avbryta den aktuella, och händelser som pluginer definierar. |
+| [Händelsefunktioner](event.md) | Prenumerera på händelser, ändra och avbryta den aktuella, och händelser som pluginer definierar. |
 | [Kommandon](command.md) | Brigadier-kommandoträd som registreras vid laddningen, svar till avsändare och konsolkommandon. |
 | [Behörigheter](permission.md) | Behörighetsnoder med standardvärden efter operatörsnivå, och kontroll av dem. |
 | [Varaktig data och sessionsdata](data.md) | NBT-poster som värden äger per spelare, entitet, chunk, värld eller den globala instansen, sparade bredvid världen och i rescue-journalen (D36). |
@@ -50,7 +50,7 @@ Det stabila, platta ABI:t mellan Calcite och dess pluginer. Native pluginer når
 | [Meddelanden](message.md) | Meddelanden mellan en plugins instanser och till andra pluginer, levererade vid barriären i en fast ordning (D16, D50). |
 | [Tjänster](service.md) | Typade tjänster som en plugin exporterar och andra anropar, native eller WASM. |
 | [Egna register](registry.md) | Egna registerposter som bara kan läggas till, registrerade vid laddningen, innan världen läses in. |
-| [Leverantörer](provider.md) | Anspråk på spelsystem för att omsluta eller ersätta dem, och anrop av nästa leverantör eller vanillas. |
+| [Leverantörsfunktioner](provider.md) | Anspråk på spelsystem för att omsluta eller ersätta dem, och anrop av nästa leverantör eller vanillas. |
 | [Världsgenerering](worldgen.md) | Ett chunkstegs sektioner, höjdkartor, entiteter och blockentiteter, i en kontext för världsgenerering. |
 | [Virtuella objekt](virtual.md) | Objekt som bara finns i paket och visas för utvalda spelare. |
 | [Asynkron I/O](async.md) | I/O utanför ticken vars slutföranden kommer in i ticken som inspelade indata, så att `--replay` återskapar dem utan omvärlden (D21). |

@@ -2,14 +2,22 @@ import type { ServerDict } from './server-en';
 
 export const SERVER_NB: ServerDict = {
 	site: {
-		title: 'calcite · en Minecraft-server skrevet i Calx',
-		description: 'Kjør en server for Minecraft: Java Edition på Linux, macOS eller Windows. Sett opp en nightly-versjon og sammenlign verdensgenereringen med Pumpkin, vanilla, Paper og C2ME.',
+		title: 'Calcite: Minecraft Java-server med rask verdensgenerering',
+		description: 'En server for Minecraft: Java Edition på Windows, Linux og macOS. Sett den opp, og sammenlign verdensgenereringen med Pumpkin, vanilla, Paper og C2ME.',
 		lead: 'En server for Minecraft: Java Edition, skrevet fra bunnen av i Calx.',
 		suffix: ' · Minecraft-serveren calcite',
 		notMojang: 'Ikke et offisielt Minecraft-produkt. Ikke godkjent av eller tilknyttet Mojang eller Microsoft.',
 		skipToPage: 'Hopp til innholdet',
 		softwareSubCategory: 'Minecraft-server',
 		softwareRequirements: 'Minecraft for å koble til',
+	},
+	search: {
+		download: {
+			title: 'Last ned Calcite for Minecraft {version} (Windows, Linux, macOS)',
+			description: 'Calcite er en server for Minecraft: Java Edition {version}. Last den ned for Windows, Linux eller macOS, og se hvordan du setter den opp og hva den krever.',
+		},
+		reference: '{title} (API-referanse)',
+		guide: '{title} (plugin-guide)',
 	},
 	pages: {
 		benchmarks: {

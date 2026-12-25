@@ -1,6 +1,6 @@
 ---
 title: Carpeta de datos
-description: Funciones de calcite_v1 del grupo de la carpeta de datos.
+description: Lee, escribe, enumera, renombra y elimina archivos en una carpeta dentro de plugins/.
 ---
 
 # Carpeta de datos

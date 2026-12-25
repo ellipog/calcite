@@ -1,6 +1,6 @@
 ---
 title: Protokoll och anslutningar
-description: Funktionerna i calcite_v1 i gruppen net.
+description: Läs, ändra och skicka råa paket, använd egna payload-kanaler och bestäm vem som får logga in.
 ---
 
 # Protokoll och anslutningar

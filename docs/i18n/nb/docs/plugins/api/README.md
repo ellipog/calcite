@@ -1,6 +1,6 @@
 ---
 title: Referanse for calcite_v1
-description: Plugin-ABI-et calcite_v1, generert fra den felles definisjonen i plugins/api/v1/calcite_v1.toml.
+description: Slik virker plugin-API-et i Calcite, med kallkonvensjon, versjoner, kapabiliteter og statuser, og en side for hver funksjonsgruppe.
 ---
 
 # Referanse for calcite_v1
@@ -41,7 +41,7 @@ Dette er det stabile, flate ABI-et mellom Calcite og pluginene. Native plugins (
 | [Verdener](world.md) | Verdener, høydekart, lyder og partikler samt verdener som opprettes mens serveren kjører. |
 | [Blokker og chunker](block.md) | Blokktilstander enkeltvis eller i hele områder og chunkseksjoner, samt NBT for blokkentiteter. |
 | [Inventarer og items](inventory.md) | Inventarer via handles, virtuelle beholdere og stabler med items i NBT-format. |
-| [Hendelser](event.md) | Abonnement på hendelser, endring og avbryting av den aktive hendelsen og hendelser definert av plugins. |
+| [Hendelsesfunksjoner](event.md) | Abonnement på hendelser, endring og avbryting av den aktive hendelsen og hendelser definert av plugins. |
 | [Kommandoer](command.md) | Brigadier-kommandotrær registrert ved innlasting, svar til avsendere og konsollkommandoer. |
 | [Tillatelser](permission.md) | Tillatelsesnoder med standardverdier etter op-nivå og kontroll av tillatelser. |
 | [Varige data og øktdata](data.md) | NBT-poster som hosten eier per spiller, entitet, chunk, verden eller global instans. De lagres ved siden av verdenen og i rescue-journalen (D36). |
@@ -50,7 +50,7 @@ Dette er det stabile, flate ABI-et mellom Calcite og pluginene. Native plugins (
 | [Meldinger](message.md) | Meldinger mellom instanser av samme plugin og til andre plugins. De leveres i fast rekkefølge ved barrieren (D16, D50). |
 | [Tjenester](service.md) | Typede tjenester som én plugin eksporterer og andre kaller, både native og WASM. |
 | [Egendefinerte registre](registry.md) | Legge til egne registeroppføringer ved innlasting, før verdenen lastes. Eksisterende oppføringer kan ikke endres. |
-| [Leverandører](provider.md) | Overtakelse av spillsystemer for å pakke dem inn eller erstatte dem, og kall til neste leverandør eller vanillas egen. |
+| [Leverandørfunksjoner](provider.md) | Overtakelse av spillsystemer for å pakke dem inn eller erstatte dem, og kall til neste leverandør eller vanillas egen. |
 | [Verdensgenerering](worldgen.md) | Seksjoner, høydekart, entiteter og blokkentiteter for ett trinn i genereringen av en chunk, i en worldgen-kontekst. |
 | [Virtuelle objekter](virtual.md) | Objekter som bare finnes som pakker og vises til utvalgte spillere. |
 | [Asynkron I/O](async.md) | I/O utenfor ticken. Resultatene tas opp som inndata til ticken, slik at `--replay` kan gjenskape dem uten kontakt med omverdenen (D21). |

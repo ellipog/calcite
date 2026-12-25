@@ -1,6 +1,6 @@
 ---
 title: Bancos de dados na pasta de dados
-description: Funções de calcite_v1 do grupo de bancos de dados.
+description: Abra bancos de dados SQLite na pasta de dados do plugin, e leia e altere o que há neles.
 ---
 
 # Bancos de dados na pasta de dados

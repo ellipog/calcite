@@ -1,6 +1,6 @@
 ---
 title: Tipos
-description: Os enums de calcite_v1 e os layouts de seus registros em lote.
+description: Todas as enumerações e estruturas de registros da API de plugins, com valores, campos e tamanhos.
 ---
 
 # Tipos

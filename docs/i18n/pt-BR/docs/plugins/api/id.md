@@ -1,6 +1,6 @@
 ---
 title: IDs com namespace
-description: Funções de calcite_v1 do grupo id.
+description: Procure blocos, itens e outros elementos pelo nome, como minecraft:stone, para que um plugin continue funcionando quando os IDs numéricos do Minecraft mudarem.
 ---
 
 # IDs com namespace

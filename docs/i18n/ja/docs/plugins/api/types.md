@@ -1,6 +1,6 @@
 ---
 title: 型
-description: calcite_v1 の列挙型と一括レコードのレイアウト。
+description: プラグイン API のすべての列挙型とレコードレイアウトと、その値、フィールド、サイズ。
 ---
 
 # 型

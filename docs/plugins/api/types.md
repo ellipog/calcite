@@ -1,6 +1,6 @@
 ---
 title: Types
-description: The calcite_v1 enums and the layouts of its bulk records.
+description: Every enum and record layout in the plugin API, with its values, fields and sizes.
 ---
 
 # Types

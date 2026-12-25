@@ -1,6 +1,6 @@
 ---
 title: Databaser i datamappen
-description: Funksjonene i gruppen database i calcite_v1.
+description: Åpne SQLite-databaser i datamappen til pluginen, og les og endre det som ligger i dem.
 ---
 
 # Databaser i datamappen

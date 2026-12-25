@@ -1,9 +1,9 @@
 ---
-title: イベント
-description: calcite_v1 のイベントグループの関数。
+title: イベント関数
+description: サーバーのイベントを購読し、変更またはキャンセルし、プラグイン独自のイベントを定義します。
 ---
 
-# イベント
+# イベント関数
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
