@@ -4,7 +4,8 @@ module test.cal_3106
 //
 // - the looks at what a group has used, over made-up groups and times: near its limit, not near it, near
 //   it on what was used before and not since, its limit lifted and set as the server runs, a limit of
-//   the group above, cgroup v1, and nothing to read;
+//   the group above, limits of both, cgroup v1, and nothing to read;
+// - which of two limits is the one told of: the lowest, and of two as low the nearest;
 // - a worker's wait: no longer than its last job allows, over as the group has room again, and over at
 //   once where something goes first;
 // - a server whose group is always at its limit: its generator waits and every chunk still comes, but it
@@ -16,7 +17,7 @@ module test.cal_3106
 // - `/diag` tells of it, and with `leave-cpu-for-ticks` off there's nothing to tell.
 
 import server.access.{Access}
-import server.cpu_probe.{probes}
+import server.cpu_probe.{limit_in, probes}
 import server.cpu_room.{CpuRoom, LIMIT_NS, LOOK_NS, MOST_WAIT, Meter, NAP_NS, Rush}
 import server.link.{Link}
 import server.log.{Entry}
@@ -108,6 +109,32 @@ fn looks(base: String) {
     group("{base}/above", "100000", 7090000)
     check(full_at(mut above, 60), "not full at 90 of 100, above")
 
+    // The server's own limit and a higher one above it, which other programs use most of: near either
+    // is near, whichever is the lower.
+    let both = "{base}/both"
+    make_dir_all("{both}/host/server")!
+    group("{both}/host/server", "200000", 1000000)
+    group("{both}/host", "400000", 5000000)
+    var two = Meter.for_test(String("0::/host/server\n"), both.copy())
+    check(not full_at(mut two, 0), "full at the first look, two limits")
+    group("{both}/host/server", "200000", 1100000)
+    group("{both}/host", "400000", 5359000)
+    check(not full_at(mut two, 60), "full at 100 of 200 and 359 of 400")
+    group("{both}/host", "400000", 5360000)
+    check(full_at(mut two, 65), "not full at 360 of 400 above")
+    check(not full_at(mut two, 200), "full on what was used before, two limits")
+    // Its own is near while the one above has used nothing since.
+    group("{both}/host/server", "200000", 1279000)
+    check(not full_at(mut two, 270), "full at 179 of 200 of its own")
+    group("{both}/host/server", "200000", 1280000)
+    check(full_at(mut two, 275), "not full at 180 of 200 of its own")
+    // The one above has its limit lifted. What was read of the server's own still counts.
+    group("{both}/host", "max", 9000000)
+    group("{both}/host/server", "200000", 2000000)
+    check(not full_at(mut two, 4980), "full after a long time, two limits")
+    group("{both}/host/server", "200000", 2180000)
+    check(full_at(mut two, 5000), "not full at 180 of 200 once the limits are read again")
+
     // cgroup v1, whose time is another controller's, in nanoseconds.
     let old = "{base}/v1/cpu"
     make_dir_all(old.copy())!
@@ -122,9 +149,44 @@ fn looks(base: String) {
     write_text("{old}/cpuacct.usage", String("7045000000\n"))!
     check(full_at(mut first, 70), "not full at 45 of 50, v1")
 
+    // Two of them, again with the higher limit above.
+    for (dir, quota) in [("{base}/two/cpu/host/server", "200000"), ("{base}/two/cpu/host", "400000")] {
+        make_dir_all(dir.copy())!
+        write_text("{dir}/cpu.cfs_quota_us", "{quota}\n")!
+        write_text("{dir}/cpu.cfs_period_us", String("100000\n"))!
+        write_text("{dir}/cpu.stat", String("nr_periods 9\nnr_throttled 3\nthrottled_time 4500000\n"))!
+        write_text("{dir}/cpuacct.usage", String("1000000000\n"))!
+    }
+    var second = Meter.for_test(String("4:cpu,cpuacct:/host/server\n"), "{base}/two")
+    check(not full_at(mut second, 0), "full at the first look, two of v1")
+    write_text("{base}/two/cpu/host/cpuacct.usage", String("1359000000\n"))!
+    check(not full_at(mut second, 60), "full at 359 of 400 above, v1")
+    write_text("{base}/two/cpu/host/cpuacct.usage", String("1360000000\n"))!
+    check(full_at(mut second, 65), "not full at 360 of 400 above, v1")
+
     var nothing = Meter.for_test(String(), "{base}/none")
     check(not full_at(mut nothing, 0, LIMIT_NS), "full with no groups")
     println("ok looks")
+}
+
+// Which of the limits it's under is the one the server tells of.
+fn lowest(base: String) {
+    let dir = "{base}/lowest"
+    make_dir_all("{dir}/host/server")!
+    let groups = String("0::/host/server\n")
+    group("{dir}/host/server", "300000", 1)
+    group("{dir}/host", "200000", 1)
+    check(limit_in(groups, dir).quota_us == 200000, "the lower one above isn't the one told of")
+    group("{dir}/host", "400000", 1)
+    check(limit_in(groups, dir).quota_us == 300000, "its own lower one isn't the one told of")
+    // As low as its own, over a longer period.
+    write_text("{dir}/host/cpu.max", String("600000 200000\n"))!
+    check(limit_in(groups, dir).quota_us == 300000, "of two as low the nearest isn't the one told of")
+    group("{dir}/host/server", "max", 1)
+    group("{dir}/host", "max", 1)
+    let none_set = limit_in(groups, dir)
+    check(none_set.quota_us == 0 and none_set.cgroup == "v2", "a limit where none is set")
+    println("ok lowest")
 }
 
 // A group that's always at its limit: it may use a microsecond each 100 ms, and says nothing of what
@@ -216,9 +278,9 @@ fn waits(base: String) {
     other.join()
     rushed(room, 0, "its holder's gone")
     check(cut > 0 and cut < 60000 * MS, "waited {cut} though something came first")
-    let told = room.told(2.5)
+    let told = room.told([2.5])
     check(told.contains("under the limit of 2.5 processors") and told.contains("and 0 things"), told)
-    check(room.told(4.0).contains("the limit of 4 processors") and room.told(0.0).contains("no processor limit"), room.told(4.0))
+    check(room.told([3.0, 4.0]).contains("the limits of 3 and 4 processors") and room.told([]).contains("no processor limit"), room.told([3.0, 4.0]))
 
     // The group has room again.
     let dir = "{base}/again"
@@ -402,6 +464,7 @@ fn settings(v: Vanilla) {
 pub fn main() {
     let base = "{temp_dir()!}/calcite-cal3106-{unsafe { Timestamp.now() }.unix_ms}"
     looks(base)
+    lowest(base)
     waits(base)
     let v = load_vanilla_data()
     // Nothing of a server that's gone is left holding on.
