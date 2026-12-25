@@ -57,17 +57,17 @@ Nach den Vanilla-Befehlen folgen die eigenen Befehle von Calcite. Für `gmc` und
 | `tps` | Aktuelle TPS über 5 s, 10 s, 1 min, 5 min und 15 min, MSPT über 10 s sowie CPU- und RAM-Auslastung |
 | `mspt` | Tick-Dauer (Durchschnitt, p50, p95, p99, Maximum) über 10 s, 1 min und 5 min sowie die zeitaufwendigsten Tick-Phasen |
 | `health` | Momentaufnahme des Serverzustands mit TPS, MSPT, CPU, RAM, Zählerständen je Dimension, Warteschlangen der Worker und Lastspitzen |
-| `profile ...` | Integrierter Profiler mit `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `plugins`, `xray` und `monitor` ([Profiling](../../../../guide/profiling.md), auf Englisch) |
-| `diag [full]` | Schreibt alle Daten zur Fehlersuche in eine Datei, darunter Version, Rechnerdaten, Einstellungen, Ticks, letzte Absturzberichte, Ende des Logs und ein Profil ([Diagnosedatei weitergeben](../../../../guide/profiling.md#a-file-to-hand-over), auf Englisch) |
-| `pregen ...` | Generiert ein Gebiet im Voraus ([Chunks vorgenerieren](../../../../pregen.md), auf Englisch) |
-| `restart`, `restart transfer`, `restart into <path>` | Startet den Server neu und hält die Verbindung zu den Spielern nach Möglichkeit aufrecht. `restart into` ist nur in der Konsole und bei `restart-into-from-rcon=true` auch über RCON verfügbar ([Hot Restarts](../../../../hosting.md#hot-restarts), auf Englisch) |
-| `update [check\|rollback\|<tag>] [--plugins] [--force]` | Installiert den neuesten Build für dieselbe Minecraft-Version, prüft, ob ein neuer Build verfügbar ist, oder wechselt zurück zum vorherigen Build ([Updates und Upgrades](../../../../guide/configuration.md#updates-and-upgrades), auf Englisch) |
-| `upgrade [check\|<version>] [--no-backup] [--no-plugins] [--force]` | Wechselt zu einer neueren Minecraft-Version oder listet neuere Versionen auf ([Updates und Upgrades](../../../../guide/configuration.md#updates-and-upgrades), auf Englisch) |
-| `quarantine list`, `quarantine release <id>` | Listet die Auslöser von Serverabstürzen auf, die Calcite von der Welt fernhält, oder gibt einen davon wieder frei ([Quarantäne](../../../../hosting.md#the-crash-report-and-the-quarantine), auf Englisch) |
-| `plugin ...` | Damit kannst du Plugins suchen, installieren, aktualisieren, entfernen und neu laden ([Plugins installieren](../../../../guide/installing-plugins.md), auf Englisch) |
+| `profile ...` | Integrierter Profiler mit `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `plugins`, `xray` und `monitor` ([Profiling](profiling.md)) |
+| `diag [full]` | Schreibt alle Daten zur Fehlersuche in eine Datei, darunter Version, Rechnerdaten, Einstellungen, Ticks, letzte Absturzberichte, Ende des Logs und ein Profil ([Diagnosedatei weitergeben](profiling.md#a-file-to-hand-over)) |
+| `pregen ...` | Generiert ein Gebiet im Voraus ([Chunks vorgenerieren](../pregen.md)) |
+| `restart`, `restart transfer`, `restart into <path>` | Startet den Server neu und hält die Verbindung zu den Spielern nach Möglichkeit aufrecht. `restart into` ist nur in der Konsole und bei `restart-into-from-rcon=true` auch über RCON verfügbar ([Hot Restarts](../hosting.md#hot-restarts)) |
+| `update [check\|rollback\|<tag>] [--plugins] [--force]` | Installiert den neuesten Build für dieselbe Minecraft-Version, prüft, ob ein neuer Build verfügbar ist, oder wechselt zurück zum vorherigen Build ([Updates und Upgrades](configuration.md#updates-and-upgrades)) |
+| `upgrade [check\|<version>] [--no-backup] [--no-plugins] [--force]` | Wechselt zu einer neueren Minecraft-Version oder listet neuere Versionen auf ([Updates und Upgrades](configuration.md#updates-and-upgrades)) |
+| `quarantine list`, `quarantine release <id>` | Listet die Auslöser von Serverabstürzen auf, die Calcite von der Welt fernhält, oder gibt einen davon wieder frei ([Quarantäne](../hosting.md#the-crash-report-and-the-quarantine)) |
+| `plugin ...` | Damit kannst du Plugins suchen, installieren, aktualisieren, entfernen und neu laden ([Plugins installieren](installing-plugins.md)) |
 | `flyspeed [<speed>]` | Legt für Tests die Fluggeschwindigkeit eines Spielers als Vielfaches der Vanilla-Geschwindigkeit fest, bis zum 1.000-Fachen. Die zulässige Bewegungsdistanz beim Fliegen steigt entsprechend, damit der Server den Spieler bei schnellen Flügen nicht zurücksetzt |
 | `dimension <dimension> [<player>]` | Versetzt einen Spieler zu Testzwecken in eine andere Dimension |
-| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | Zeigt die Sprache der Calcite-Befehle und Spielmeldungen an oder ändert sie. In der Konsole gilt die Auswahl auch für die Calcite-Konsolenansicht und die Serverlogs |
+| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv\|de]` | Zeigt die Sprache der Calcite-Befehle und Spielmeldungen an oder ändert sie. In der Konsole gilt die Auswahl auch für die Calcite-Konsolenansicht und die Serverlogs |
 
 ## Logs {#logs}
 

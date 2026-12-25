@@ -24,7 +24,7 @@ velocity-secret=the text of forwarding.secret
 
 Füge den Server anschließend wie gewohnt unter `[servers]` in Velocity hinzu. Gib den Port von Calcite nur für den Proxy frei. Bei aktivierter Weiterleitung lässt Calcite Spieler nur über diesen Proxy beitreten.
 
-Spieler können Ressourcenpakete von Plugins nicht über den Proxy herunterladen. Falls deine Plugins solche Pakete anbieten, setze `plugin-resource-pack-url` auf eine für die Spieler erreichbare Adresse. Siehe [Ressourcenpakete von Plugins](../../../../guide/configuration.md#plugin-resource-packs) (auf Englisch).
+Spieler können Ressourcenpakete von Plugins nicht über den Proxy herunterladen. Falls deine Plugins solche Pakete anbieten, setze `plugin-resource-pack-url` auf eine für die Spieler erreichbare Adresse. Siehe [Ressourcenpakete von Plugins](configuration.md#plugin-resource-packs).
 
 ## So funktioniert die Weiterleitung {#what-it-does}
 

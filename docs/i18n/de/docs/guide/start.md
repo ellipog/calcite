@@ -26,7 +26,7 @@ Das Installationsprogramm lädt den neuesten Nightly-Build für deinen Prozessor
 - Unter Windows landet der Server im Ordner `calcite` in deinem Benutzerverzeichnis. Auf dem Desktop und im Startmenü findest du jeweils eine Verknüpfung. Du brauchst keine Administratorrechte.
 - Unter Linux liegt der Server in `~/calcite`. Mit systemd kann er im Hintergrund laufen und beim Hochfahren automatisch starten. Mit `~/calcite/manage` startest und stoppst du ihn, verfolgst das Log und führst Konsolenbefehle aus. Installierst du ihn als root, erhält er ein eigenes Benutzerkonto namens `calcite` und einen Systemdienst. Die Dateien liegen dann in `/opt/calcite` und der Befehl lautet `sudo /usr/local/bin/calcite`.
 
-Führe denselben Installationsbefehl erneut aus, um Calcite zu aktualisieren. Stoppe unter Windows zuerst den Server. Deine Welt, Einstellungen, Spielerlisten und Plugins bleiben erhalten. Du kannst auch `update` in die Serverkonsole eingeben. Wenn du automatische Updates aktivierst, installiert Calcite neue Builds für dieselbe Minecraft-Version, sobald niemand mehr online ist. Zu einer neuen Minecraft-Version wechselt Calcite nie automatisch, da Plugins und Datenpakete damit möglicherweise nicht funktionieren. Dafür gibt es den Befehl `upgrade` ([Updates und Upgrades](../../../../guide/configuration.md#updates-and-upgrades), auf Englisch).
+Führe denselben Installationsbefehl erneut aus, um Calcite zu aktualisieren. Stoppe unter Windows zuerst den Server. Deine Welt, Einstellungen, Spielerlisten und Plugins bleiben erhalten. Du kannst auch `update` in die Serverkonsole eingeben. Wenn du automatische Updates aktivierst, installiert Calcite neue Builds für dieselbe Minecraft-Version, sobald niemand mehr online ist. Zu einer neuen Minecraft-Version wechselt Calcite nie automatisch, da Plugins und Datenpakete damit möglicherweise nicht funktionieren. Dafür gibt es den Befehl `upgrade` ([Updates und Upgrades](configuration.md#updates-and-upgrades)).
 
 Mit Optionen kannst du die Installation ohne Rückfragen ausführen und beliebige Einstellungen aus `server.properties` vorgeben. Mit `-AcceptEula` oder `--accept-eula` stimmst du der [Minecraft-EULA](https://aka.ms/MinecraftEULA) zu. Alle Optionen findest du unter Linux mit `--help` und unter Windows am Anfang des [PowerShell-Skripts](https://calcitemc.com/install.ps1).
 
@@ -48,7 +48,7 @@ Auf beiden Systemen wirst du gefragt, ob du auch die Welt, Einstellungen und Plu
 
 ## Einen Nightly-Build herunterladen {#download-a-nightly}
 
-Jede Nacht entstehen aus dem neuesten Commit auf `main`, der alle Tests bestanden hat, Builds für Windows, Linux und macOS (x86-64 und ARM64). Jede Vorabversion trägt ein Datum (`nightly-YYYY-MM-DD`), hat ein automatisch erstelltes Änderungsprotokoll und bleibt 30 Tage lang verfügbar. Auf [calcitemc.com/download](https://calcitemc.com/download) findest du den aktuellen Build und seine Vorgänger. Bei [GitHub Releases](https://github.com/ellipog/calcite/releases) stehen zu jeder Version der Commit, das Änderungsprotokoll und die Prüfsummen. Über die folgenden festen Adressen bekommst du immer den neuesten Nightly-Build:
+Jede Nacht entstehen aus dem neuesten Commit auf `main`, der alle Tests bestanden hat, Builds für Windows, Linux und macOS (x86-64 und ARM64). Jede Vorabversion trägt ein Datum (`nightly-YYYY-MM-DD`), hat ein automatisch erstelltes Änderungsprotokoll und bleibt 30 Tage lang verfügbar. Auf [calcitemc.com/download](https://calcitemc.com/de/download) findest du den aktuellen Build und seine Vorgänger. Bei [GitHub Releases](https://github.com/ellipog/calcite/releases) stehen zu jeder Version der Commit, das Änderungsprotokoll und die Prüfsummen. Über die folgenden festen Adressen bekommst du immer den neuesten Nightly-Build:
 
 - [Windows (x86-64)](https://calcitemc.com/download/archive/calcite-windows-x64.zip)
 - [Windows (ARM64)](https://calcitemc.com/download/archive/calcite-windows-arm64.zip)
@@ -65,7 +65,7 @@ Unter Linux gibt `grep -c avx2 /proc/cpuinfo` auf einem Prozessor ohne AVX2 den 
 
 Ein Nightly-Build hat nur die Tests von Calcite durchlaufen. Sichere deine Welt, bevor du sie damit öffnest. Beim Entpacken entsteht der Ordner `calcite`. Er enthält den Server, die Wasmtime-Bibliothek für WASM-Plugins (`libwasmtime.so`, `wasmtime.dll` oder `libwasmtime.dylib`), `LICENSE`, `NOTICE`, `THIRD_PARTY.txt`, eine kurze Anleitung und unter Windows auch `start.cmd`. Lass die Wasmtime-Bibliothek im selben Ordner wie die Serverdatei. Die Builds für 26.3 unterstützen keine WASM-Plugins und enthalten die Bibliothek daher nicht. Starte den Server in diesem Ordner oder kopiere ihn dorthin, wo du die Serverdateien ablegen möchtest. Weiter geht es unter [Server starten](#start-it).
 
-Auf der Downloadseite kannst du den [Server vorab einrichten](https://calcitemc.com/download#setup). Wähle eine Vorlage, etwa eine Überlebenswelt für Freunde oder eine flache Kreativwelt. Passe die Einstellungen an und trage ein, wer beitreten darf. Dein Browser erstellt das Archiv samt `server.properties`, `whitelist.json`, `ops.json`, `calcite.properties` und `server-icon.png`. Beim Entpacken erhältst du einen Ordner mit dem Namen deines Servers.
+Auf der Downloadseite kannst du den [Server vorab einrichten](https://calcitemc.com/de/download#setup). Wähle eine Vorlage, etwa eine Überlebenswelt für Freunde oder eine flache Kreativwelt. Passe die Einstellungen an und trage ein, wer beitreten darf. Dein Browser erstellt das Archiv samt `server.properties`, `whitelist.json`, `ops.json`, `calcite.properties` und `server-icon.png`. Beim Entpacken erhältst du einen Ordner mit dem Namen deines Servers.
 
 Unter Linux benötigst du für den Build:
 
@@ -135,7 +135,7 @@ Bei einem neuen Server stellt `start.cmd` zuerst die Fragen aus der Installation
 
 Bei allen anderen Startarten legt Calcite beim ersten Start `server.properties` und `eula.txt` an und beendet sich wie Vanilla. Die erste Datei enthält alle Vanilla-Einstellungen mit ihren Standardwerten. Einzige Ausnahme ist `white-list`, die ausgeschaltet ist. Wenn du der [Minecraft-EULA](https://aka.ms/MinecraftEULA) zustimmst, setze in `eula.txt` den Eintrag `eula=true` und starte den Server erneut. Dann führt Calcite folgende Schritte aus:
 
-- Calcite schreibt die eigenen Einstellungen in `calcite.properties` ([Konfiguration](../../../../guide/configuration.md), auf Englisch).
+- Calcite schreibt die eigenen Einstellungen in `calcite.properties` ([Konfiguration](configuration.md)).
 - Es liest die Vanilla-Daten aus der JAR-Datei des Minecraft-Clients. Hat der Launcher von Mojang, Prism Launcher oder die Modrinth App das Spiel installiert, nutzt Calcite die lokale Datei. Andernfalls lädt es nur die benötigten 5,6 MB der JAR-Datei von Mojang herunter, prüft sie anhand des hinterlegten Hashwerts und speichert sie in `cache/`.
 - Es legt die leeren Dateien `banned-players.json`, `banned-ips.json`, `ops.json` und `whitelist.json` an.
 - Es erstellt die Welt anhand von `level-seed` und `level-type` im Ordner `world/` oder in dem Ordner, den du mit `level-name` festgelegt hast.
@@ -158,7 +158,7 @@ Wenn die Ausgabe in eine Datei oder eine Pipe geht, wie bei Hosting-Panels übli
 Die Whitelist ist standardmäßig ausgeschaltet (`white-list=false`). Damit kann jeder sofort beitreten. Du hast drei Möglichkeiten, den Zugang auf bestimmte Spieler zu beschränken:
 
 - Gib in der Serverkonsole `whitelist on` und `whitelist add <name>` ein. Mit `op <name>` machst du jemanden zum Operator.
-- Trage die Spieler ein, wenn du den [Server auf der Downloadseite einrichtest](https://calcitemc.com/download#setup). Die Seite fragt jeden Namen bei Mojang ab und erstellt `whitelist.json`. Für Spieler, die du als Operator markierst, erstellt sie außerdem `ops.json`.
+- Trage die Spieler ein, wenn du den [Server auf der Downloadseite einrichtest](https://calcitemc.com/de/download#setup). Die Seite fragt jeden Namen bei Mojang ab und erstellt `whitelist.json`. Für Spieler, die du als Operator markierst, erstellt sie außerdem `ops.json`.
 - Setze in `server.properties` den Eintrag `white-list=true` und füge jeden Spieler in `whitelist.json` in dem Format hinzu, das Vanilla verwendet:
 
   ```json
@@ -177,7 +177,7 @@ Gib zum Beenden `stop` in die Serverkonsole ein oder drücke Strg+C. Die Signale
 
 ## Docker {#docker}
 
-Für Calcite gibt es ein eigenes Image, `ghcr.io/ellipog/calcite`, und Eggs für Pterodactyl und Pelican. Mehr dazu unter [Docker und Hosting-Panels](../../../../guide/docker.md) (auf Englisch). Du kannst auch selbst ein Image auf einer anderen Basis erstellen.
+Für Calcite gibt es ein eigenes Image, `ghcr.io/ellipog/calcite`, und Eggs für Pterodactyl und Pelican. Mehr dazu unter [Docker und Hosting-Panels](docker.md). Du kannst auch selbst ein Image auf einer anderen Basis erstellen.
 
 Bei einem minimalen Image musst du libcurl und die CA-Zertifikate ergänzen. Dieses `Dockerfile` startet den Nightly-Build mit den Serverdateien in `/data`. Je nach Wert von `TARGETARCH` wählt es `calcite-linux-x64.tar.gz` oder `calcite-linux-arm64.tar.gz`. So funktioniert dieselbe Datei auf x86-64 und ARM64:
 
@@ -204,7 +204,7 @@ Wie auf jedem System hält der Server beim ersten Start wegen der EULA an. Setze
 
 ## Nächste Schritte {#next}
 
-- [Konfiguration](../../../../guide/configuration.md) (auf Englisch) erklärt die einzelnen Einstellungen.
-- [Chunks vorgenerieren](../../../../pregen.md) (auf Englisch) zeigt, wie du Chunks erzeugst, bevor jemand sie betritt.
+- [Konfiguration](configuration.md) erklärt die einzelnen Einstellungen.
+- [Chunks vorgenerieren](../pregen.md) zeigt, wie du Chunks erzeugst, bevor jemand sie betritt.
 - [Hinter einem Proxy](proxies.md) erklärt den Betrieb mit Velocity.
-- [Docker und Hosting-Panels](../../../../guide/docker.md) (auf Englisch) behandelt das Image, Docker Compose, Pterodactyl und Pelican.
+- [Docker und Hosting-Panels](docker.md) behandelt das Image, Docker Compose, Pterodactyl und Pelican.
