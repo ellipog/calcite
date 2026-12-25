@@ -64,7 +64,7 @@ import pack.resources.{folder_ids, templates_now, Resource, Resources}
 import plugin.abi_v1.{EVENT_COUNT, EVENT_MOB_TOTEM, EVENT_PLAYER_EXPERIENCE_GAIN, EVENT_PLAYER_LEVEL_CHANGE}
 import plugin.abi_v1.{AbiHandle, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, HANDLE_CONNECTION, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
 import plugin.abi_v1.{FRAME_DIRECTION_ACCEPTED, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN}
-import plugin.net_hooks.{ConnHooks, FrameOp, FrameResult, HandshakeInfo, InterceptStep, NetActions, NetHooks, NetPlugins, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle, packet_bytes, AskedChunk}
+import plugin.net_hooks.{ChannelUse, ConnHooks, FrameOp, FrameResult, HandshakeInfo, InterceptStep, NetActions, NetHooks, NetPlugins, PLUGIN_TASK_TIMEOUT_MS, REGISTER, TaskStep, connection_handle, packet_bytes, split_channels, AskedChunk}
 import plugin.loader.{Driver, Entry as PluginEntry, PluginHost, Problem as PluginProblem, ReloadAsked, ReloadRegistries, Runtime, Settings as PluginSettings}
 import plugin.bundle.{Artifact}
 import plugin.block_views.{BlockView}
@@ -39690,6 +39690,8 @@ impl Network {
         for i in 0..self.configuration.opening.len() {
             let p = self.configuration.opening[i].copy()
             self.send_bytes(mut con, p)
+            // The first is the brand.
+            if i == 0 { self.tell_join_channels(mut con, State.Configuration) }
         }
         // The restart cookie its login was handed, emptied, so it's shown to no server again
         // (CAL-910).
@@ -47092,8 +47094,8 @@ impl Network {
                 _ = self.plugin_send(connection, on_name, payload.value)
                 return
             },
-            MenuOp.Channel(plugin, on_name, on) => {
-                self.switch_channel(plugin, on_name, on)
+            MenuOp.Channel(plugin, on_name, how) => {
+                self.switch_channel(plugin, on_name, how)
                 return
             },
             MenuOp.Catch(plugin, subscription, connection, on) => {
@@ -48461,6 +48463,7 @@ impl Network {
         for dim in self.world.dims { levels.push(dim.id.copy()) }
         let login = ClientboundLogin { player_id: id, hardcore: self.world.settings.hardcore, levels: levels, max_players: self.world.settings.max_players, chunk_radius: self.world.settings.chunk_radius(), simulation_distance: self.world.settings.simulation_distance, reduced_debug_info: self.world.game_rules.flag("reduced_debug_info"), show_death_screen: not self.world.game_rules.flag("immediate_respawn"), do_limited_crafting: self.world.game_rules.flag("limited_crafting"), spawn: spawn, online_mode: self.settings.online_mode, enforces_secure_chat: self.enforces_secure_chat() }
         self.send(mut con, login, State.Play)
+        self.tell_join_channels(mut con, State.Play)
         if let update = con.pending_plugin_pack.take() {
             self.update_plugin_resource_pack(mut con, update.previous)
         } else if let pack = con.carried.pack.copy() {
@@ -56585,7 +56588,7 @@ impl Network {
                 Post.SetEncryption(plugin, connection, in_k, in_iv, out_k, out_iv) => self.post_set_encryption(plugin, connection, in_k.copy(), in_iv.copy(), out_k.copy(), out_iv.copy()),
                 Post.SetCompression(plugin, connection, threshold) => self.post_set_compression(plugin, connection, threshold),
                 Post.LoginComplete(plugin, connection, profile) => self.post_login_complete(plugin, connection, profile.copy()),
-                Post.Channel(plugin, on_name, on) => self.switch_channel(plugin, on_name, on),
+                Post.Channel(plugin, on_name, how) => self.switch_channel(plugin, on_name, how),
                 Post.Message(plugin, player, on_name, payload) => self.plugin_message(plugin, player, on_name, payload),
                 Post.GoOn(plugin, connection) => self.post_go_on(plugin, connection),
                 Post.Act(plugin, connection, act, with) => self.post_connection_act(plugin, connection, act, with.value),
@@ -56798,10 +56801,20 @@ impl Network {
         self.access.whitelist_on = on
     }
 
-    // `channel_open` and `channel_close` of plugin `plugin` (D2592).
-    fn switch_channel(mut self, plugin: u32, on_name: String, on: bool) {
+    // `channel_open`, `channel_open_quietly` and `channel_close` of plugin `plugin` (D2592, D3001).
+    fn switch_channel(mut self, plugin: u32, on_name: String, how: ChannelUse) {
         let epoch = self.plugin_epoch(usize(plugin)) else return
-        if self.net_hooks.set_open(plugin, epoch, on_name, on) { self.tell_channel(on_name, on) }
+        if let on = self.net_hooks.set_open(plugin, epoch, on_name, how) { self.tell_channel(on_name, on) }
+    }
+
+    // Tells a client that joins of the channels plugins listen on as Paper's do, `channel_open_quietly`
+    // with `at_join`: right after the brand in configuration and right after the login in play (D3001).
+    // One a hot restart hands over was told as it joined.
+    fn tell_join_channels(mut self, con: mut Connection, state: State) {
+        if con.carried.adopting { return }
+        let names = self.net_hooks.join_names()
+        if names.is_empty() { return }
+        self.send(mut con, ClientboundCustomPayload { channel: Identifier.parse(REGISTER)!, payload: names }, state)
     }
 
     // `player_send_payload`: what plugin `plugin` says to the player `raw` on a channel plugins share.
@@ -56844,9 +56857,12 @@ impl Network {
         let name = c.channel.to_string()
         if is_channel_list(name) {
             if not self.plugins_listen(EVENT_CLIENT_CHANNELS) { return }
-            let after = con.hooks.client_channel_list()
-            let on = name == "minecraft:register"
-            let changed = if on { after.filter(|n| not before.contains(n)) } else { before.filter(|n| not after.contains(n)) }
+            let on = name == REGISTER
+            // In the order it named them, each once.
+            var changed = List<String>()
+            for n in split_channels(c.payload) {
+                if before.contains(n) != on and con.hooks.client_has(n) == on and not changed.contains(n) { changed.push(n.copy()) }
+            }
             if changed.is_empty() { return }
             var fields = JavaHashMap<String, Tag>()
             fields.insert(String("channels"), Tag.List(changed.map(|n| Tag.Str(n.copy()))))
@@ -58095,6 +58111,7 @@ impl Network {
         // `TextFilter.join`, before the login's sent (CAL-506).
         self.filter_join(mut con, profile)
         self.send(mut con, login, State.Play)
+        self.tell_join_channels(mut con, State.Play)
         if con.carried.pack_unsettled {
             if not self.hot.adopting and self.plugin_pack_decided { self.settle_kept_pack(mut con) }
         } else if not self.hot.adopting {

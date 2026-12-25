@@ -846,6 +846,17 @@ pub struct AskedChunk {
     pub told: (usize, u64)? = none
 }
 
+/// How a plugin has a channel open in play, or that it lets go of it.
+pub enum ChannelUse {
+    Closed
+    /// By `channel_open`: clients are told at once, and later ones as they join.
+    Shared
+    /// By `channel_open_quietly` with `at_join`: clients are told as they join, and only then.
+    AtJoin
+    /// By `channel_open_quietly` without it: no client is told.
+    Untold
+}
+
 /// What the hooks keep of one connection. `client_channels` holds the channels the client
 /// announced in `minecraft:register` (up to `MAX_CLIENT_CHANNELS`, each at most
 /// `MAX_CHANNEL_NAME` bytes); when a configuration task starts, those names NUL-joined are
@@ -1118,6 +1129,10 @@ pub struct NetHooks {
     // The channels open in play since a `channel_open`, each with the plugins that have it open, by
     // their numbers and the reload they were in then (D2592).
     open: SortedMap<String, List<(u32, u64)>> = SortedMap<String, List<(u32, u64)>>()
+    // Those open since a `channel_open_quietly`, in the same way: the ones clients are told of as
+    // they join, in the order of Java's `HashMap` as on Paper, and the ones they aren't (D3001).
+    open_at_join: JavaHashMap<String, List<(u32, u64)>> = JavaHashMap<String, List<(u32, u64)>>()
+    open_untold: SortedMap<String, List<(u32, u64)>> = SortedMap<String, List<(u32, u64)>>()
 }
 
 impl NetHooks {
@@ -1139,45 +1154,79 @@ impl NetHooks {
         return not self.registered.channels.is_empty() or not self.registered.tasks.is_empty() or not self.registered.packets.is_empty()
     }
 
-    /// Whether some plugin has a channel open with `channel_open`.
+    /// Whether some plugin has a channel open with `channel_open` or `channel_open_quietly`.
     pub fn any_open(self) -> bool {
-        return not self.open.is_empty()
+        return not self.open.is_empty() or not self.open_at_join.is_empty() or not self.open_untold.is_empty()
     }
 
-    /// Whether some plugin has `channel` open with `channel_open`.
+    /// Whether some plugin has `channel` open with either.
     pub fn is_open(self, channel: String) -> bool {
-        return self.open.contains(channel)
+        return self.open.contains(channel) or self.open_at_join.contains(channel) or self.open_untold.contains(channel)
     }
 
     /// Whether the plugin numbered `plugin` has `channel` open.
     pub fn has_open(self, plugin: u32, channel: String) -> bool {
-        let who = self.open.find(channel) else return false
-        return who.any(|w| w.0 == plugin)
+        if let who = self.open.find(channel) { if who.any(|w| w.0 == plugin) { return true } }
+        if let who = self.open_at_join.find(channel) { if who.any(|w| w.0 == plugin) { return true } }
+        if let who = self.open_untold.find(channel) { return who.any(|w| w.0 == plugin) }
+        return false
     }
 
-    /// Opens or closes `channel` for the plugin numbered `plugin`, in its reload `epoch`. Says whether
-    /// it's now open where nobody had it, or the other way round, which clients are told.
-    pub fn set_open(mut self, plugin: u32, epoch: u64, channel: String, on: bool) -> bool {
-        var who = if let had = self.open.find(channel) { had.copy() } else { List<(u32, u64)>() }
-        let before = not who.is_empty()
-        who.retain(|w| w.0 != plugin)
-        if on { who.push((plugin, epoch)) }
-        let after = not who.is_empty()
-        if after { self.open.insert(channel.copy(), who) } else { _ = self.open.remove(channel) }
-        return before != after
+    /// The channels clients are told of as they join and only then, as Paper writes them: each ID with
+    /// a NUL after it, the last one too. Empty where there are none.
+    pub fn join_names(self) -> List<u8> {
+        var names = List<u8>()
+        for (channel, _) in self.open_at_join {
+            names.extend(channel.to_bytes())
+            names.push(0)
+        }
+        return names
+    }
+
+    /// Has `channel` open for the plugin numbered `plugin`, in its reload `epoch`, as `how` says,
+    /// however it had it before. Says what clients in play are told now: that it's open, or that it
+    /// isn't any more, or none for nothing.
+    pub fn set_open(mut self, plugin: u32, epoch: u64, channel: String, how: ChannelUse) -> bool? {
+        let before = self.open.contains(channel)
+        let shared = openers(if let had = self.open.find(channel) { had.copy() } else { [] }, plugin, epoch, how == ChannelUse.Shared)
+        let at_join = openers(if let had = self.open_at_join.find(channel) { had.copy() } else { [] }, plugin, epoch, how == ChannelUse.AtJoin)
+        let untold = openers(if let had = self.open_untold.find(channel) { had.copy() } else { [] }, plugin, epoch, how == ChannelUse.Untold)
+        if shared.is_empty() { _ = self.open.remove(channel) } else { self.open.insert(channel.copy(), shared) }
+        if at_join.is_empty() { _ = self.open_at_join.remove(channel) } else { self.open_at_join.insert(channel.copy(), at_join) }
+        if untold.is_empty() { _ = self.open_untold.remove(channel) } else { self.open_untold.insert(channel.copy(), untold) }
+        let after = self.open.contains(channel)
+        // One that a plugin still listens on, as clients heard when they joined, isn't taken back.
+        if before == after or (not after and self.open_at_join.contains(channel)) { return none }
+        return some(after)
     }
 
     /// Lets go of what plugins that aren't there any more, or were reloaded, had open. `epochs` has
-    /// the reload each plugin is in, or none for one that's disabled. Gives the channels closed.
+    /// the reload each plugin is in, or none for one that's disabled. Gives the channels closed that
+    /// clients in play are told of.
     pub fn close_gone(mut self, epochs: List<u64?>) -> List<String> {
         var closed = List<String>()
         var left = SortedMap<String, List<(u32, u64)>>()
         for (channel, who) in self.open {
-            let here = who.filter(|w| usize(w.0) < epochs.len() and epochs[usize(w.0)] == some(w.1))
+            let here = still_here(who, epochs)
             if here.is_empty() { closed.push(channel.copy()) } else { left.insert(channel.copy(), here) }
         }
-        if left.len() != self.open.len() { self.open = left }
-        return closed
+        self.open = left
+        // One by one, as the order of a hash table goes by how large it once was.
+        var changed: List<(String, List<(u32, u64)>)> = []
+        for (channel, who) in self.open_at_join {
+            let here = still_here(who, epochs)
+            if here.len() != who.len() { changed.push((channel.copy(), here)) }
+        }
+        for (channel, here) in changed {
+            if here.is_empty() { _ = self.open_at_join.remove(channel) } else { self.open_at_join.insert(channel.copy(), here.copy()) }
+        }
+        var untold = SortedMap<String, List<(u32, u64)>>()
+        for (channel, who) in self.open_untold {
+            let here = still_here(who, epochs)
+            if not here.is_empty() { untold.insert(channel.copy(), here) }
+        }
+        self.open_untold = untold
+        return closed.filter(|c| not self.open_at_join.contains(c))
     }
 
     pub fn has_handshake(self) -> bool {
@@ -2277,6 +2326,19 @@ pub fn split_host(host: String) -> (String, List<String>) {
     }
     let bare = if parts.is_empty() { String() } else { parts[0].copy() }
     return (bare, markers)
+}
+
+// Those who have a channel open in one way, `had`, with the plugin numbered `plugin` among them only
+// where it's `on`.
+fn openers(had: List<(u32, u64)>, plugin: u32, epoch: u64, on: bool) -> List<(u32, u64)> {
+    var who = had.filter(|w| w.0 != plugin)
+    if on { who.push((plugin, epoch)) }
+    return who
+}
+
+// Those of `who` that are there still, in the reload they were in.
+fn still_here(who: List<(u32, u64)>, epochs: List<u64?>) -> List<(u32, u64)> {
+    return who.filter(|w| usize(w.0) < epochs.len() and epochs[usize(w.0)] == some(w.1))
 }
 
 /// The channels a `minecraft:register` or `minecraft:unregister` payload lists, its NUL-joined

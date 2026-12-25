@@ -646,7 +646,7 @@ Returns 0 on success.
 
 ## channel_close
 
-Lets go of a channel the plugin opened with `channel_open`. Clients are told once no plugin has it open. One it hasn't open changes nothing.
+Lets go of a channel the plugin opened with `channel_open`. Clients are told once no plugin has it open, unless some plugin has it open with `channel_open_quietly` and `at_join`. It also lets go of a channel from `channel_open_quietly`, and then no client is told. One it hasn't open changes nothing.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -737,3 +737,22 @@ int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* o
 | `connection` | [`handle:connection`](README.md#handles) | The connection. |
 
 Result: `bytes`. An unnamed binary NBT list of compounds.
+
+## channel_open_quietly
+
+Opens a channel as `channel_open` does, but tells clients of it only as Paper does. Nobody is told as it's opened or closed. With `at_join`, each client is told as it joins, in one `minecraft:register` right after the brand in configuration and one right after the login in play. Paper does that for the channels its plugins listen on. Without it no client is told, as for a channel a plugin only sends on. A call for a channel the plugin has open already, by either function, changes how clients are told.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 663 | 1.27 | global, server, live | `modded_clients` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_channel_open_quietly(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `channel` | `str` | The channel's ID. |
+| `at_join` | `bool` | Whether clients are told of it as they join. |
+
+Returns 0 on success.

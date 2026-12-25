@@ -1677,7 +1677,7 @@ Um golpe ou uma explosão está prestes a empurrar uma criatura ou um jogador. C
 
 ## client_payload
 
-Um cliente em jogo enviou dados personalizados por um canal que plugins abriram com `channel_open`. Todos os plugins ouvem, não importa quem abriu o canal.
+Um cliente em jogo enviou dados personalizados por um canal que plugins abriram com `channel_open` ou `channel_open_quietly`. Todos os plugins ouvem, não importa quem abriu o canal.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -1700,7 +1700,7 @@ Um cliente em jogo anunciou canais de dados personalizados que não tinha, ou re
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
-| `channels` | `list:str` | não | Os IDs dos canais. |
+| `channels` | `list:str` | não | Os IDs dos canais, na ordem em que o cliente os citou. |
 | `added` | `bool` | não | Se agora ele os tem. |
 
 ## unknown_command

@@ -1677,7 +1677,7 @@ En träff eller en explosion ska just knuffa en mobb eller en spelare. Att avbry
 
 ## client_payload
 
-En klient i spel skickade ett eget datapaket på en kanal som plugins har öppnat med `channel_open`. Alla plugins hör det, vem som än öppnade kanalen.
+En klient i spel skickade ett eget datapaket på en kanal som plugins har öppnat med `channel_open` eller `channel_open_quietly`. Alla plugins hör det, vem som än öppnade kanalen.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -1700,7 +1700,7 @@ En klient i spel anmälde kanaler för egna datapaket som den inte hade, eller t
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
-| `channels` | `list:str` | nej | Kanalernas ID:n. |
+| `channels` | `list:str` | nej | Kanalernas ID:n, i den ordning klienten nämnde dem. |
 | `added` | `bool` | nej | Om den har dem nu. |
 
 ## unknown_command

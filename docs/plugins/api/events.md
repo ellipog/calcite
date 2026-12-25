@@ -1677,7 +1677,7 @@ A hit or an explosion is about to push a mob or a player. Cancelling leaves thei
 
 ## client_payload
 
-A client in play sent a custom payload on a channel that plugins opened with `channel_open`. Every plugin hears it, whoever opened the channel.
+A client in play sent a custom payload on a channel that plugins opened with `channel_open` or `channel_open_quietly`. Every plugin hears it, whoever opened the channel.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -1700,7 +1700,7 @@ A client in play announced custom payload channels it didn't have, or took some 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
-| `channels` | `list:str` | no | The channels' IDs. |
+| `channels` | `list:str` | no | The channels' IDs, in the order the client named them. |
 | `added` | `bool` | no | Whether it has them now. |
 
 ## unknown_command

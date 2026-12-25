@@ -1677,7 +1677,7 @@ Et treff eller en eksplosjon skal til å dytte en mob eller en spiller. Avbryter
 
 ## client_payload
 
-En klient i spill sendte en egen datapakke på en kanal plugins har åpnet med `channel_open`. Alle plugins hører det, uansett hvem som åpnet kanalen.
+En klient i spill sendte en egen datapakke på en kanal plugins har åpnet med `channel_open` eller `channel_open_quietly`. Alle plugins hører det, uansett hvem som åpnet kanalen.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -1700,7 +1700,7 @@ En klient i spill meldte fra om kanaler for egne datapakker den ikke hadde, elle
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
-| `channels` | `list:str` | nei | ID-ene til kanalene. |
+| `channels` | `list:str` | nei | ID-ene til kanalene, i rekkefølgen klienten nevnte dem. |
 | `added` | `bool` | nei | Om den har dem nå. |
 
 ## unknown_command

@@ -19,7 +19,7 @@ import pack.resources.{KnownPack}
 import plugin.isolation.{Budget}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_TASK, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, PRIORITY_EARLY, PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, PROTOCOL_STATE_STATUS, REGISTRY_BLOCK, REGISTRY_ITEM, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE}
-import plugin.net_hooks.{CLIENTBOUND_CONFIGURATION_PACKETS, CLIENTBOUND_PLAY_PACKETS, ConnHooks, Finish, MAX_CHANNEL_NAME, MAX_CLIENT_CHANNELS, MAX_PAYLOAD, NetActions, NetHooks, NetPlugins, OutCall, OutSetting, Outgoing, PLUGIN_TASK_TIMEOUT_MS, TaskStep, body, connection_handle, interceptable, keeps, out_packet_name, out_rule, packet_bytes, packet_name, sendable, split_channels, split_host, MAX_RESEND_CHUNKS, apply_conn_actions}
+import plugin.net_hooks.{ChannelUse, CLIENTBOUND_CONFIGURATION_PACKETS, CLIENTBOUND_PLAY_PACKETS, ConnHooks, Finish, MAX_CHANNEL_NAME, MAX_CLIENT_CHANNELS, MAX_PAYLOAD, NetActions, NetHooks, NetPlugins, OutCall, OutSetting, Outgoing, PLUGIN_TASK_TIMEOUT_MS, TaskStep, body, connection_handle, interceptable, keeps, out_packet_name, out_rule, packet_bytes, packet_name, sendable, split_channels, split_host, MAX_RESEND_CHUNKS, apply_conn_actions}
 import protocol.chat.{ChatTypeBound, ClientboundPlayerChat, FilterMask, MessageSignature, PackedSignature, ServerboundChatCommand, SignedBody}
 import protocol.codec.{Codec}
 import protocol.common.{ClientboundCustomPayload, ClientboundDisconnect, ServerboundCustomPayload, ServerboundKeepAlive}
@@ -374,6 +374,40 @@ fn task_start_and_ownership() {
     check("{immediate == TaskStep.Done} {con2.running(h2) == none}", "true true", "task start input carries announced channels")
 }
 
+// `channel_open_quietly` (D3001): who's told of a channel, and when.
+fn quiet_channels() {
+    var h = NetHooks()
+    let names = ["asks:zeta", "asks:alpha", "asks:mid", "bungeecord:main", "asks:beta", "other:last"]
+    for n in names { yes(h.set_open(1, 7, n, ChannelUse.AtJoin) == none, "nobody in play is told of {n}") }
+    yes(h.set_open(1, 7, "asks:out", ChannelUse.Untold) == none, "nor of one it only sends on")
+    // Java's order, with a NUL after the last one too.
+    check(String.from_utf8(h.join_names())!.replace("\u{0}", "|"), "asks:alpha|bungeecord:main|other:last|asks:beta|asks:mid|asks:zeta|", "what a client is told as it joins")
+    var con = ConnHooks()
+    h.begin_play(mut con)
+    check(outbox(mut con), "", "nothing the other way")
+    yes(h.any_open() and h.is_open("asks:out") and h.is_open("asks:mid") and h.has_open(1, "asks:out") and not h.has_open(2, "asks:mid"), "they're open")
+
+    // One that's open both ways goes by `channel_open` for those in play, until only the quiet one's left.
+    yes(h.set_open(2, 3, "asks:mid", ChannelUse.Shared) == some(true), "clients are told as another opens it")
+    h.begin_play(mut con)
+    check(outbox(mut con), "4:minecraft:register:asks:mid|", "and as they join")
+    yes(h.set_open(2, 3, "asks:mid", ChannelUse.Closed) == none, "it's still listened on")
+    yes(h.set_open(2, 3, "asks:out", ChannelUse.Shared) == some(true) and h.set_open(2, 3, "asks:out", ChannelUse.Closed) == some(false), "one that's only sent on is taken back")
+    yes(h.has_open(1, "asks:out") and not h.has_open(2, "asks:out"), "and the first plugin has it still")
+    // The way it's open changes.
+    yes(h.set_open(1, 7, "asks:out", ChannelUse.Shared) == some(true) and h.set_open(1, 7, "asks:out", ChannelUse.AtJoin) == none, "told now, and then only at joins")
+    yes(h.set_open(1, 7, "asks:out", ChannelUse.Closed) == none and not h.is_open("asks:out"), "closed without a word")
+
+    // A plugin that's reloaded or disabled.
+    yes(h.set_open(2, 3, "asks:mid", ChannelUse.AtJoin) == none and h.set_open(2, 3, "b:shared", ChannelUse.Shared) == some(true) and h.set_open(2, 3, "b:sends", ChannelUse.Untold) == none, "another plugin's")
+    check("{h.close_gone([none, some(7), some(3)])}", "[]", "everybody's there")
+    check("{h.close_gone([none, some(8), some(3)])}", "[]", "clients aren't told of the quiet ones")
+    check(String.from_utf8(h.join_names())!.replace("\u{0}", "|"), "asks:mid|", "the other plugin's is left")
+    yes(not h.has_open(1, "asks:mid") and not h.is_open("asks:zeta"), "the first plugin's are gone")
+    check("{h.close_gone([none, some(8), none])}", "[b:shared]", "clients are told of the one they were told of")
+    yes(not h.any_open() and h.join_names().is_empty(), "nothing's open")
+}
+
 fn channels() {
     var h = hooks(Scripted())
     var con = ConnHooks()
@@ -389,6 +423,8 @@ fn channels() {
     yes(h.payload(mut con, PROTOCOL_STATE_PLAY, Identifier { namespace: "testmod", path: "handshake" }, bytes("ping"), 0) == none, "a play payload moves no task")
     check(outbox(mut con), "4:testmod:handshake:echo:3/0/ping|", "the plugin's answer to its message")
     check("{split_channels(bytes("a:b\u{0}\u{0}Bad Name\u{0}c"))}", "[a:b, minecraft:c]", "channel lists")
+
+    quiet_channels()
 
     // Channels past MAX_CLIENT_CHANNELS or longer than MAX_CHANNEL_NAME are dropped without error.
     var flood = ConnHooks()

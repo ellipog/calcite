@@ -1677,7 +1677,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 ## client_payload
 
-プレイ中のクライアントが、プラグインが `channel_open` で開いたチャンネルにカスタムペイロードを送りました。誰が開いたかにかかわらず、すべてのプラグインに届きます。
+プレイ中のクライアントが、プラグインが `channel_open` または `channel_open_quietly` で開いたチャンネルにカスタムペイロードを送りました。誰が開いたかにかかわらず、すべてのプラグインに届きます。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
@@ -1700,7 +1700,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
-| `channels` | `list:str` | いいえ | チャンネルの ID。 |
+| `channels` | `list:str` | いいえ | チャンネルの ID。クライアントが挙げた順です。 |
 | `added` | `bool` | いいえ | 今それを持っているかどうか。 |
 
 ## unknown_command

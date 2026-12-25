@@ -646,7 +646,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## channel_close
 
-Suelta un canal que el plugin abrió con `channel_open`. Los clientes se enteran cuando ningún plugin lo tiene abierto. Uno que no tenga abierto no cambia nada.
+Suelta un canal que el plugin abrió con `channel_open`. Los clientes se enteran cuando ningún plugin lo tiene abierto, salvo que alguno lo tenga abierto con `channel_open_quietly` y `at_join`. También suelta un canal de `channel_open_quietly`, y entonces ningún cliente se entera. Uno que no tenga abierto no cambia nada.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -737,3 +737,22 @@ int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* o
 | `connection` | [`handle:connection`](README.md#handles) | La conexión. |
 
 Resultado: `bytes`. Una lista NBT binaria sin nombre de compounds.
+
+## channel_open_quietly
+
+Abre un canal como `channel_open`, pero los clientes solo se enteran como en Paper. Nadie se entera cuando se abre o se cierra. Con `at_join`, cada cliente se entera al entrar: en un `minecraft:register` justo después de la marca en la configuración y en otro justo después del inicio de sesión en juego. Paper lo hace con los canales que escuchan sus plugins. Sin él no se entera ningún cliente, como con un canal por el que un plugin solo envía. Una llamada para un canal que el plugin ya tiene abierto, con cualquiera de las dos funciones, cambia cómo se enteran los clientes.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 663 | 1.27 | global, server, live | `modded_clients` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_channel_open_quietly(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `channel` | `str` | El ID del canal. |
+| `at_join` | `bool` | Si los clientes se enteran de él al entrar. |
+
+Devuelve 0 si la operación se completa correctamente.

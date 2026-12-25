@@ -646,7 +646,7 @@ Returnerar 0 vid framgång.
 
 ## channel_close
 
-Släpper en kanal som pluginen öppnade med `channel_open`. Klienterna får veta det när ingen plugin har den öppen längre. En kanal den inte har öppen ändrar ingenting.
+Släpper en kanal som pluginen öppnade med `channel_open`. Klienterna får veta det när ingen plugin har den öppen längre, om inte någon plugin har den öppen med `channel_open_quietly` och `at_join`. Anropet släpper också en kanal från `channel_open_quietly`, och då får ingen klient veta det. En kanal den inte har öppen ändrar ingenting.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -737,3 +737,22 @@ int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* o
 | `connection` | [`handle:connection`](README.md#handles) | Anslutningen. |
 
 Resultat: `bytes`. En namnlös binär NBT-lista av compounds.
+
+## channel_open_quietly
+
+Öppnar en kanal som `channel_open`, men klienterna får bara veta om den så som Paper gör det. Ingen får veta när den öppnas eller stängs. Med `at_join` får varje klient veta om den när den ansluter: i en `minecraft:register` direkt efter märkesnamnet i konfigurationen och en direkt efter inloggningen i spel. Det gör Paper för kanalerna som pluginerna där lyssnar på. Utan den får ingen klient veta om den, som för en kanal som en plugin bara skickar på. Ett anrop för en kanal som pluginen redan har öppen, med den ena eller den andra funktionen, ändrar hur klienterna får veta om den.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 663 | 1.27 | global, server, live | `modded_clients` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_channel_open_quietly(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `channel` | `str` | Kanalens ID. |
+| `at_join` | `bool` | Om klienterna får veta om den när de ansluter. |
+
+Returnerar 0 vid framgång.

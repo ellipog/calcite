@@ -1677,7 +1677,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 
 ## client_payload
 
-处于游戏阶段的客户端在插件用 `channel_open` 打开的通道上发送了自定义数据。无论由谁打开，所有插件都会收到。
+处于游戏阶段的客户端在插件用 `channel_open` 或 `channel_open_quietly` 打开的通道上发送了自定义数据。无论由谁打开，所有插件都会收到。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -1700,7 +1700,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
-| `channels` | `list:str` | 否 | 通道的 ID。 |
+| `channels` | `list:str` | 否 | 通道的 ID，按客户端列出的顺序。 |
 | `added` | `bool` | 否 | 客户端现在是否拥有它们。 |
 
 ## unknown_command

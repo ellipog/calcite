@@ -646,7 +646,7 @@ Returnerer 0 når kallet lykkes.
 
 ## channel_close
 
-Gir slipp på en kanal pluginen åpnet med `channel_open`. Klientene får vite om det når ingen plugin har den åpen lenger. En kanal den ikke har åpen, endrer ingenting.
+Gir slipp på en kanal pluginen åpnet med `channel_open`. Klientene får vite om det når ingen plugin har den åpen lenger, med mindre en plugin har den åpen med `channel_open_quietly` og `at_join`. Kallet gir også slipp på en kanal fra `channel_open_quietly`, og da får ingen klient vite om det. En kanal den ikke har åpen, endrer ingenting.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -737,3 +737,22 @@ int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* o
 | `connection` | [`handle:connection`](README.md#handles) | Tilkoblingen. |
 
 Resultat: `bytes`. En navnløs binær NBT-liste av compounds.
+
+## channel_open_quietly
+
+Åpner en kanal som `channel_open`, men klientene får bare vite om den slik Paper gjør det. Ingen får beskjed når den åpnes eller lukkes. Med `at_join` får hver klient vite om den når den blir med: i én `minecraft:register` rett etter merkenavnet i konfigurasjonen og én rett etter innloggingen i spill. Det gjør Paper for kanalene pluginene der lytter på. Uten får ingen klient vite om den, som for en kanal en plugin bare sender på. Et kall for en kanal pluginen allerede har åpen, med den ene eller den andre funksjonen, endrer hvordan klientene får vite om den.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 663 | 1.27 | global, server, live | `modded_clients` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_channel_open_quietly(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `channel` | `str` | ID-en til kanalen. |
+| `at_join` | `bool` | Om klientene får vite om den når de blir med. |
+
+Returnerer 0 når kallet lykkes.

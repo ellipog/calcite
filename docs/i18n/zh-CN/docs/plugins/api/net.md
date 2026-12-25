@@ -646,7 +646,7 @@ int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t
 
 ## channel_close
 
-释放插件用 `channel_open` 打开的通道。没有插件再打开它时会通知客户端。对于未打开的通道，不作任何更改。
+释放插件用 `channel_open` 打开的通道。没有插件再打开它时会通知客户端，除非有插件用 `channel_open_quietly` 和 `at_join` 打开着它。它也会释放用 `channel_open_quietly` 打开的通道，此时不会通知任何客户端。对于未打开的通道，不作任何更改。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -737,3 +737,22 @@ int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* o
 | `connection` | [`handle:connection`](README.md#handles) | 连接。 |
 
 结果： `bytes`. 由 compound 组成的无名二进制 NBT 列表。
+
+## channel_open_quietly
+
+与 `channel_open` 一样打开通道，但只按 Paper 的方式通知客户端。打开或关闭时不通知任何人。使用 `at_join` 时，每个客户端在加入时会得知该通道：配置阶段紧跟在品牌之后发送一个 `minecraft:register`，游戏阶段紧跟在登录之后再发送一个。Paper 对其插件监听的通道就是这样做的。不使用时不通知任何客户端，与插件只用来发送的通道一样。对插件已用任一函数打开的通道调用时，会更改通知客户端的方式。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 663 | 1.27 | global, server, live | `modded_clients` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_channel_open_quietly(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `channel` | `str` | 通道的 ID。 |
+| `at_join` | `bool` | 客户端加入时是否得知该通道。 |
+
+成功时返回 0。

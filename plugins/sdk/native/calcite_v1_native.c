@@ -4392,6 +4392,14 @@ int32_t calcite_v1_world_file_close(uint64_t ctx, uint32_t file) {
     return t->world_file_close(t->host, ctx, file);
 }
 
+int32_t calcite_v1_channel_open_quietly(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 663u || (size_t)t->struct_size < offsetof(CalciteHostV1, channel_open_quietly) + sizeof(t->channel_open_quietly) || t->channel_open_quietly == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->channel_open_quietly(t->host, ctx, channel_ptr, channel_len, at_join);
+}
+
 int32_t calcite_v1_server_time_zone(uint64_t ctx, uint8_t* out_ptr, size_t out_cap) {
     const CalciteHostV1* t = calcite_v1_table;
     if (t == NULL || t->fn_count <= 670u || (size_t)t->struct_size < offsetof(CalciteHostV1, server_time_zone) + sizeof(t->server_time_zone) || t->server_time_zone == NULL) {

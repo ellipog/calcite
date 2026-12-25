@@ -2678,7 +2678,8 @@ typedef struct CalciteHostV1 {
     int32_t (*command_turn)(void* host, uint64_t ctx, int64_t number, uint32_t* out);
     int32_t (*command_check)(void* host, uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*world_file_close)(void* host, uint64_t ctx, uint32_t file);
-    void* reserved_663[7];
+    int32_t (*channel_open_quietly)(void* host, uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);
+    void* reserved_664[6];
     int32_t (*server_time_zone)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     void* reserved_671[9];
     int32_t (*world_folder_stat)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -4696,7 +4697,9 @@ CALCITE_V1_IMPORT("player_run_command") int32_t calcite_v1_player_run_command(ui
  */
 CALCITE_V1_IMPORT("channel_open") int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
 /* Lets go of a channel the plugin opened with `channel_open`. Clients are told once no plugin has
- * it open. One it hasn't open changes nothing. (ID 505)
+ * it open, unless some plugin has it open with `channel_open_quietly` and `at_join`. It also lets
+ * go of a channel from `channel_open_quietly`, and then no client is told. One it hasn't open
+ * changes nothing. (ID 505)
  */
 CALCITE_V1_IMPORT("channel_close") int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
 /* Sends a player a custom payload on a channel the plugin opened with `channel_open`, once the
@@ -5323,6 +5326,14 @@ CALCITE_V1_IMPORT("command_check") int32_t calcite_v1_command_check(uint64_t ctx
  * 662)
  */
 CALCITE_V1_IMPORT("world_file_close") int32_t calcite_v1_world_file_close(uint64_t ctx, uint32_t file);
+/* Opens a channel as `channel_open` does, but tells clients of it only as Paper does. Nobody is
+ * told as it's opened or closed. With `at_join`, each client is told as it joins, in one
+ * `minecraft:register` right after the brand in configuration and one right after the login in
+ * play. Paper does that for the channels its plugins listen on. Without it no client is told, as
+ * for a channel a plugin only sends on. A call for a channel the plugin has open already, by
+ * either function, changes how clients are told. (ID 663)
+ */
+CALCITE_V1_IMPORT("channel_open_quietly") int32_t calcite_v1_channel_open_quietly(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);
 /* The name of the time zone the server's machine is in, as the tz database has it, such as
  * `Europe/Oslo`. It's for a plugin that shows a time of day or waits for one. How far the zone is
  * ahead of UTC changes over the year, so look that up for the moment it's about. The name is `UTC`
