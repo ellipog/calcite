@@ -414,7 +414,7 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 }
 ```
 
-どちらにも `modded_clients` が必要です。呼び出しが終わってから送られます。ブロックやエンティティが見えている全員に送るには、`live_chunk_watchers` と `live_watchers` を使います。MOD を入れたクライアントに必要なレジストリ ID と、バニラのクライアントに代わりに表示されるものは、[生のパケットと MOD クライアント](raw-packets.md)にあります。
+どちらにも `modded_clients` が必要です。呼び出しが終わってから送られます。送ったあとに同じ呼び出しでエンティティを取り除くと、クライアントにまだそのエンティティがあるうちに届くよう、取り除く前に送られます。ブロックやエンティティが見えている全員に送るには、`live_chunk_watchers` と `live_watchers` を使います。MOD を入れたクライアントに必要なレジストリ ID と、バニラのクライアントに代わりに表示されるものは、[生のパケットと MOD クライアント](raw-packets.md)にあります。
 
 ## 周りのワールド {#the-world-around}
 
