@@ -1,11 +1,12 @@
 module jrt.server
 
-import calcite.{BlockPos, CALL_KIND_ASYNC, CALL_KIND_COMMAND, CALL_KIND_PROVIDER, CALL_KIND_RELOAD, CALL_KIND_TASK, CAP_WHOLE_WORLD, COMMAND_ANSWER_DONE, COMMAND_ANSWER_THREW, COMMAND_ANSWER_UNKNOWN, EVENT_DATAPACK_RELOAD, EVENT_RESTART_HANDOFF, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, LOG_LEVEL_ERROR, PRIORITY_NORMAL, Player, PluginLimits, STATUS_BAD_LAYOUT, STATUS_DENIED, STATUS_INTERNAL, STATUS_MISSING_CAPABILITY, STATUS_OK, TASK_OWNER_GLOBAL, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL, CALL_KIND_BETWEEN, STATUS_WRONG_PHASE}
+import calcite.{BlockPos, CALL_KIND_ASYNC, CALL_KIND_COMMAND, CALL_KIND_PROVIDER, CALL_KIND_RELOAD, CALL_KIND_TASK, CAP_WHOLE_WORLD, COMMAND_ANSWER_DONE, COMMAND_ANSWER_THREW, COMMAND_ANSWER_UNKNOWN, EVENT_DATAPACK_RELOAD, EVENT_LEVEL_MONITOR, EVENT_LEVEL_NORMAL, EVENT_PLAYER_CHAT, EVENT_RESTART_HANDOFF, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, LOG_LEVEL_ERROR, PRIORITY_NORMAL, Player, PluginLimits, STATUS_BAD_LAYOUT, STATUS_DENIED, STATUS_INTERNAL, STATUS_MISSING_CAPABILITY, STATUS_OK, TASK_OWNER_GLOBAL, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL, CALL_KIND_BETWEEN, STATUS_WRONG_PHASE}
 import calcite.abi
 import calcite.kit.{CommandBlock, CommandInput, Event, Source, input_of, to_bytes, u64_le}
 import jrt.block_senders.{run_by_block, run_by_minecart}
 import jrt.base.{Ref, Thrown}
 import jrt.completions.{completion_answer}
+import jrt.events.{levels_of}
 import jrt.happenings.{Happening, Reply}
 import jrt.host.{HTTP_CALLBACK, SOCKET_CALLBACK}
 import jrt.jobs.{has_more, run_between}
@@ -14,9 +15,10 @@ import jrt.outside.{Comeback, LineRan, Place, Uuid}
 import jrt.players.{Who, forget, player_ref}
 import jrt.player_events.{pass_on}
 import jrt.plugin_events.{tell_reloaded}
+import jrt.rounds
 import jrt.plugins.{Moved, enable_again, enable_all, shut_down}
 import jrt.plugins
-import jrt.vm.{SPARE_BYTES, Vm}
+import jrt.vm.{ALL_LEVELS, SPARE_BYTES, Vm}
 import jrt.wire.{component_bytes, component_json}
 import std.memory.{Global}
 import std.nbt.{Tag}
@@ -50,13 +52,59 @@ struct Machine {
     back: (fn(mut Vm))? = none
     /// How many ticks it has had.
     ticks: i64 = 0
+    /// The server's events it can come to listen to, each with the levels the server was last told of.
+    levels: List<Leveled> = []
+    /// Those levels by the event's number, for the calls.
+    sets: List<u32> = []
+}
+
+const NOT_TOLD: u32 = 1 << 31
+
+struct Leveled {
+    event: u32
+    /// Whether the library itself needs it, also where nobody listens.
+    is_always: bool
+    /// The classes of Bukkit's events that come of it.
+    classes: List<i32>
+    /// The levels the server was last told, or `NOT_TOLD`.
+    set: u32 = NOT_TOLD
+}
+
+impl Machine {
+    fn levels_at(self, event: u32) -> u32 {
+        let at = usize(event)
+        return if at < self.sets.len() { self.sets[at] } else { 0 }
+    }
+
+    // Tells the server at which levels somebody listens, where that's changed. On Paper too, each priority goes
+    // over all plugins (CAL-2835).
+    fn say_levels(mut self, token: u64) {
+        self.vm.listeners_changed = false
+        for i in 0..self.levels.len() {
+            let event = self.levels[i].event
+            var set = 0u32
+            for class in self.levels[i].classes.copy() { set = set | levels_of(mut self.vm, class) }
+            if set == 0 and self.levels[i].is_always { set = EVENT_LEVEL_NORMAL }
+            // A line that looks otherwise is shown once everybody has had their say.
+            if event == EVENT_PLAYER_CHAT and set != 0 { set = set | EVENT_LEVEL_MONITOR }
+            if set == self.levels[i].set { continue }
+            if abi.event_levels(token, event, set) == STATUS_OK {
+                self.levels[i].set = set
+                while self.sets.len() <= usize(event) { self.sets.push(0) }
+                self.sets[usize(event)] = set
+            } else {
+                // Not in this call, but in the next.
+                self.vm.listeners_changed = true
+            }
+        }
+    }
 }
 
 /// Loads the plugins that `makers` make, whose folders in `plugins/` are `folders`, in the same order,
 /// and that listen to `events`. `back` has everybody who's here come in again, where they'd hear of that.
 /// Without `whole_world`, which a server in strict mode only gives a plugin its operator trusts, no player
 /// or world is there to their Java code, so they aren't loaded at all.
-pub fn load(token: u64, start: fn() -> Vm, makers: List<fn(mut Vm) -> Ref ! Thrown>, folders: List<str>, events: List<u32>, back: (fn(mut Vm))?) -> i32 {
+pub fn load(token: u64, start: fn() -> Vm, makers: List<fn(mut Vm) -> Ref ! Thrown>, folders: List<str>, events: List<u32>, back: (fn(mut Vm))?, levels: List<(u32, bool, List<i32>)>) -> i32 {
     if abi.has_capability(token, CAP_WHOLE_WORLD) != 1 {
         _ = abi.log(token, LOG_LEVEL_ERROR, "{folders.join(", ")} {if folders.len() == 1 { "was" } else { "were" }} made for Paper and can't run without whole_world. If you trust {if folders.len() == 1 { "it, grant it" } else { "them, grant them" }} that and the rest asked for in plugins/capabilities.toml")
         return STATUS_MISSING_CAPABILITY
@@ -83,7 +131,9 @@ pub fn load(token: u64, start: fn() -> Vm, makers: List<fn(mut Vm) -> Ref ! Thro
     if status < 0 {
         return status
     }
-    unsafe { Global.put(Machine { vm: vm, back: back }) }
+    var m = Machine { vm: vm, back: back, levels: levels.map(|l| Leveled { event: l.0, is_always: l.1, classes: l.2.copy() }) }
+    m.say_levels(token)
+    unsafe { Global.put(m) }
     return STATUS_OK
 }
 
@@ -132,6 +182,7 @@ fn put(token: u64, m: own Machine) {
         end(mut last.vm)
     }
     // Its other threads needn't wait for the next tick with what they can do now (D2960).
+    if last.vm.listeners_changed { last.say_levels(token) }
     if last.begun and not last.welcomes and not last.put_away and not last.stopping and has_more(mut last.vm) {
         // A packet's call can't ask, but the next one can.
         last.vm.waits.has_more = abi.between_ask(token) == STATUS_WRONG_PHASE
@@ -394,23 +445,31 @@ fn heard(token: u64, id: u32) -> (Machine, Event)? {
 
 /// Something the library brings the plugin with functions that have a `//@on` line: `ask` those that
 /// say something back, and `tell` those that don't, who see what the others made of it.
-pub fn happened(token: u64, id: u32, ask: List<fn(mut Vm, Happening, mut Reply)>, tell: List<fn(mut Vm, Happening)>) -> i32 {
+/// Those `after` do something of the library's own with it, once the bundle has had its whole say.
+pub fn happened(token: u64, target: u64, ask: List<fn(mut Vm, Happening, mut Reply)>, tell: List<fn(mut Vm, Happening)>, after: List<fn(mut Vm, Happening)> = []) -> i32 {
+    let id = u32.wrap(target)
     let (kept, e) = heard(token, id) else return STATUS_OK
     var m = kept
     m.vm.host.in_event = true
     var what = Happening { fields: e.fields.copy(), is_cancelled: abi.event_cancelled(token) == 1 }
     var reply = Reply()
+    let mask = m.levels_at(id)
+    rounds.begin(mut m.vm, id, u32.wrap(target >> 40), mask, what.fields, what.is_cancelled)
     let gone = leavings.recall(mut m.vm, what)
-    for f in ask {
-        pass_on(mut m.vm, f, what, mut reply)
+    for (i, f) in ask.enumerate() {
+        pass_on(mut m.vm, f, what, mut reply, i)
     }
     if let to = reply.cancelled {
         what.is_cancelled = to
     }
-    for f in tell {
-        f(mut m.vm, what)
+    for (i, f) in tell.enumerate() {
+        if rounds.asks(mut m.vm, ask.len() + i) { f(mut m.vm, what) }
+    }
+    if m.vm.is_last {
+        for f in after { f(mut m.vm, what) }
     }
     leavings.forget(mut m.vm, gone)
+    rounds.end(mut m.vm, reply.changes, what.is_cancelled)
     put(token, m)
     for (field, to) in reply.changes {
         // No bytes leave a field out.
@@ -434,16 +493,23 @@ fn let_go(token: u64) -> i32 {
 
 // `pass_on` for an event the functions below pass on themselves: the first half before the plugin hears of it, and
 // the second with what's told the server.
-fn begin_answer(m: mut Machine, token: u64) {
+fn begin_answer(m: mut Machine, token: u64, target: u64, e: Event) {
     m.vm.refused = abi.event_cancelled(token) == 1
     m.vm.takes_back = false
+    let id = u32.wrap(target)
+    let mask = m.levels_at(id)
+    let is_refused = m.vm.refused
+    rounds.begin(mut m.vm, id, u32.wrap(target >> 40), mask, e.fields, is_refused)
 }
 
 fn end_answer(m: mut Machine, token: u64, status: i32) -> i32 {
     let goes_on = m.vm.takes_back
     m.vm.refused = false
     m.vm.takes_back = false
-    return if goes_on and status >= 0 { let_go(token) } else { status }
+    let now = if goes_on and status >= 0 { let_go(token) } else { status }
+    let is_refused = m.vm.only != ALL_LEVELS and abi.event_cancelled(token) == 1
+    rounds.end(mut m.vm, [], is_refused)
+    return now
 }
 
 fn player_in(m: Machine, e: Event, name: str) -> Uuid? {
@@ -481,15 +547,17 @@ fn turn(e: Event, name: str) -> f32 {
     return e.get<f32>(name) ?? 0.0
 }
 
-pub fn player_join(token: u64, id: u32) -> i32 {
-    let (kept, e) = heard(token, id) else return STATUS_OK
+pub fn player_join(token: u64, target: u64) -> i32 {
+    let (kept, e) = heard(token, u32.wrap(target)) else return STATUS_OK
     var m = kept
     let who = player_in(m, e, "player") else {
         put(token, m)
         return STATUS_OK
     }
     let had = message_of(e)
+    begin_answer(mut m, token, target, e)
     let (now, is_set) = plugins.player_join(mut m.vm, who, had)
+    _ = end_answer(mut m, token, STATUS_OK)
     put(token, m)
     // The one who joined has it too on Paper. Without a plugin that sets it that's left as Minecraft has it (D2929).
     if is_set and now != none {
@@ -499,8 +567,8 @@ pub fn player_join(token: u64, id: u32) -> i32 {
     return set_message(token, had, now)
 }
 
-pub fn player_quit(token: u64, id: u32) -> i32 {
-    let (kept, e) = heard(token, id) else return STATUS_OK
+pub fn player_quit(token: u64, target: u64) -> i32 {
+    let (kept, e) = heard(token, u32.wrap(target)) else return STATUS_OK
     var m = kept
     let who = player_in(m, e, "player") else {
         put(token, m)
@@ -516,14 +584,16 @@ pub fn player_quit(token: u64, id: u32) -> i32 {
         return STATUS_OK
     }
     let had = message_of(e)
+    begin_answer(mut m, token, target, e)
     // Calcite says only of a kick why they left.
     let now = plugins.player_quit(mut m.vm, who, had, if e.get<bool>("kicked") ?? false { "KICKED" } else { "DISCONNECTED" })
+    _ = end_answer(mut m, token, STATUS_OK)
     put(token, m)
     return set_message(token, had, now)
 }
 
-pub fn player_move(token: u64, id: u32) -> i32 {
-    let (kept, e) = heard(token, id) else return STATUS_OK
+pub fn player_move(token: u64, target: u64) -> i32 {
+    let (kept, e) = heard(token, u32.wrap(target)) else return STATUS_OK
     var m = kept
     var status = STATUS_OK
     if let who = player_in(m, e, "player") {
@@ -532,11 +602,11 @@ pub fn player_move(token: u64, id: u32) -> i32 {
             let b = numbers(e.fields.find("to")?.copy() ?? Tag.End) ?? a
             let from = Place { world: here.world.copy(), x: a.0, y: a.1, z: a.2, yaw: turn(e, "from_yaw"), pitch: turn(e, "from_pitch") }
             let to = Place { world: here.world.copy(), x: b.0, y: b.1, z: b.2, yaw: turn(e, "to_yaw"), pitch: turn(e, "to_pitch") }
-            begin_answer(mut m, token)
+            begin_answer(mut m, token, target, e)
             let now = plugins.player_move(mut m.vm, who, from, to)
             if now.is_cancelled {
                 status = cancel(token)
-            } else if now.to != to {
+            } else if now.to != to and m.vm.is_last {
                 // The server can't change where a move ends, so it's stopped and they go there.
                 status = cancel(token)
                 m.vm.takes_back = false
@@ -561,8 +631,8 @@ fn cause_name(cause: i32, from: String, to: String) -> str {
     }
 }
 
-pub fn player_teleport(token: u64, id: u32) -> i32 {
-    let (kept, e) = heard(token, id) else return STATUS_OK
+pub fn player_teleport(token: u64, target: u64) -> i32 {
+    let (kept, e) = heard(token, u32.wrap(target)) else return STATUS_OK
     var m = kept
     var status = STATUS_OK
     if let who = player_in(m, e, "player") {
@@ -572,13 +642,16 @@ pub fn player_teleport(token: u64, id: u32) -> i32 {
             let to = Place { world: world, x: at.0, y: at.1, z: at.2, yaw: e.get<f32>("yaw") ?? from.yaw, pitch: e.get<f32>("pitch") ?? from.pitch }
             let cause = e.get<i32>("cause") ?? -1
             // The plugin's own have told its listeners already, as it asked for them.
-            let is_own = u32.wrap(cause) == TELEPORT_CAUSE_PLUGIN and m.vm.host.is_own_teleport(who, to)
-            if not is_own {
+            begin_answer(mut m, token, target, e)
+            let is_own = not rounds.asks(mut m.vm, 0) or (u32.wrap(cause) == TELEPORT_CAUSE_PLUGIN and m.vm.host.is_own_teleport(who, to))
+            if is_own {
+                rounds.is_over(mut m.vm)
+                status = end_answer(mut m, token, status)
+            } else {
                 var gate: (i32, i32, i32)? = none
                 if let at_gate = e.get<BlockPos>("gateway") {
                     gate = some((at_gate.x, at_gate.y, at_gate.z))
                 }
-                begin_answer(mut m, token)
                 let now = plugins.player_teleport(mut m.vm, who, from, to, if gate != none { "END_GATEWAY" } else { cause_name(cause, from.world, to.world) }, gate)
                 status = moved(token, m, now, to, "to", "to_world")
                 if status >= 0 and not now.is_cancelled { status = turned(token, now.to, to) }
@@ -622,8 +695,8 @@ fn turned(token: u64, now: Place, to: Place) -> i32 {
     return STATUS_OK
 }
 
-pub fn player_respawn(token: u64, id: u32) -> i32 {
-    let (kept, e) = heard(token, id) else return STATUS_OK
+pub fn player_respawn(token: u64, target: u64) -> i32 {
+    let (kept, e) = heard(token, u32.wrap(target)) else return STATUS_OK
     var m = kept
     var status = STATUS_OK
     if let who = player_in(m, e, "player") {
@@ -632,9 +705,11 @@ pub fn player_respawn(token: u64, id: u32) -> i32 {
         let to = Place { world: world, x: at.0, y: at.1, z: at.2, yaw: e.get<f32>("yaw") ?? 0.0, pitch: e.get<f32>("pitch") ?? 0.0 }
         let kind = e.fields.find("kind")?.as_str() ?? ""
         let how = Comeback { is_bed: kind == "bed", is_anchor: kind == "anchor", is_missing: e.get<bool>("missing") ?? false, ends: e.get<bool>("ends") ?? false, is_asked: e.get<bool>("asked") ?? false }
+        begin_answer(mut m, token, target, e)
         let now = plugins.player_respawn(mut m.vm, who, to, how)
         status = moved(token, m, Moved { is_cancelled: false, to: now.copy() }, to, "at", "world")
         if status >= 0 { status = turned(token, now, to) }
+        status = end_answer(mut m, token, status)
     }
     put(token, m)
     return status

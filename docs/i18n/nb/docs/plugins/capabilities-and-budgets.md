@@ -46,6 +46,19 @@ Hver oppføring er en adresse og en port. `127.0.0.1:8100` lar bare programmer p
 
 `listen` gir ikke selve rettigheten: Med `require-trusted-plugins=true` trenger pluginen også `tcp_listen` under `grant`. Ber en plugin om en port den ikke får åpne, feiler kallet med `denied`, og konsollen sier hva du må legge til for å tillate den.
 
+### En server med et sertifikat ingen har signert {#a-server-whose-certificate-nobody-signed}
+
+Calcite sjekker sertifikatet til hver server en plugin kobler til med TLS. En database lager ofte sitt eget sertifikat når den installeres, og det har ingen man stoler på signert. På samme maskin eller i et privat nettverk kan en plugin klare seg uten sjekken. For en server et annet sted tillater `certificates` ett sertifikat ved hjelp av SHA-256-summen:
+
+```toml
+[plugins.homes]
+certificates = ["db.example.net:3306 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"]
+```
+
+Du kan la Calcite finne SHA-256-summen for deg. Skriv bare verten, slik pluginen har den i innstillingene sine, og porten: `certificates = ["db.example.net:3306"]`. Da feiler tilkoblingen, og feilmeldingen har hele linjen du kan kopiere. Kontroller først at sertifikatet er serverens eget. `openssl x509 -in server-cert.pem -noout -fingerprint -sha256` viser SHA-256-summen på selve serveren.
+
+Etter det godtar pluginen dette sertifikatet fra den verten og porten, og ingen andre. Viser serveren et annet sertifikat en dag, feiler tilkoblingen, og feilmeldingen sier at det er endret. Det kan være et angrep. Tillat det nye først når du har sett på selve serveren at SHA-256-summen stemmer. En plugin kan ikke endre noe av dette selv.
+
 ## Budsjetter {#budgets}
 
 | Kall | Budsjett |

@@ -1,7 +1,7 @@
 module jrt.mysql
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{MARIA_CONNECTION, MYSQL_BLOB, MYSQL_CANCELLED, MYSQL_TIMEOUT, CJ_CLOSED_EXCEPTION, CJ_COMMUNICATIONS_EXCEPTION, CJ_UNABLE_EXCEPTION, MYSQL_COMMUNICATIONS_EXCEPTION, CONNECT_EXCEPTION, EOFEXCEPTION, IOEXCEPTION, MYSQL_CONNECTION, MYSQL_DRIVER, MYSQL_FACTS, MYSQL_SAVEPOINT, MYSQL_STATEMENT, MYSQL_TRUNCATION, SOCKET_EXCEPTION, SOCKET_TIMEOUT_EXCEPTION, SQLEXCEPTION, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, SQLSYNTAX_ERROR_EXCEPTION, UNKNOWN_HOST_EXCEPTION}
+import jrt.classes.{MARIA_CONNECTION, MYSQL_BLOB, MYSQL_CANCELLED, MYSQL_TIMEOUT, CJ_CLOSED_EXCEPTION, CJ_COMMUNICATIONS_EXCEPTION, CJ_UNABLE_EXCEPTION, MYSQL_COMMUNICATIONS_EXCEPTION, CONNECT_EXCEPTION, EOFEXCEPTION, IOEXCEPTION, MYSQL_CONNECTION, MYSQL_DRIVER, MYSQL_FACTS, MYSQL_SAVEPOINT, MYSQL_STATEMENT, MYSQL_TRUNCATION, SOCKET_EXCEPTION, SOCKET_TIMEOUT_EXCEPTION, SQLEXCEPTION, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, SQLSYNTAX_ERROR_EXCEPTION, SSLHANDSHAKE_EXCEPTION, UNKNOWN_HOST_EXCEPTION}
 import jrt.charsets.{new_byte_array}
 import jrt.data.{Data}
 import jrt.game.{plugin_of}
@@ -13,7 +13,8 @@ import jrt.mariadb_ways.{AUTO, ISOLATION, level_named, maria_address_of}
 import jrt.mysql_errors.{NOBODY_USED_IT, maria_class, mysql_class, mysql_state}
 import jrt.mysql_kin.{is_maria, new_kin}
 import jrt.mysql_parts.{Asks, Found, Part, Run}
-import jrt.mysql_talk.{AUTO_COMMIT, Answer, Failure, Login, Move, NO_KEY_ASKED, PLAIN_BACKSLASHES, Reach, Rows, Talk, Ways}
+import jrt.mysql_talk.{AUTO_COMMIT, Answer, Failure, Login, Move, NO_KEY_ASKED, PLAIN_BACKSLASHES, Rows, Talk, Ways}
+import java.reach.{Reach}
 import jrt.mysql_ways.{ALWAYS_COMES_BACK, Address, STAYS_LOST, address_of, comes_back, is_on, makes_database, reach_of, secrecy_in, sent_ahead, set_up_with, setting, settings_of, tries_of, ways_of, zone_named}
 import jrt.sql.{init_code_cause, sql_error}
 import jrt.throwable.{get_cause, init_both}
@@ -95,15 +96,15 @@ const WRONG_USE: str = "S1009"
 // The driver's own object has the addresses and settings it has warned of.
 const WARNED_OF: usize = 0
 
-// Says once for each address in a private network that a connection there isn't encrypted.
+// Says once for each address in a private network that nobody checks whose certificate a connection there has.
 fn warn_of(vm: mut Vm, c: Ref) ! Thrown {
     var place = String()
     var words = String()
     if let MySql(b) = vm.objects[c.page()].value[c.slot()].data {
         if let Line(t) = b.value {
-            if t.is_bare and t.reach == Reach.Near {
+            if t.is_unchecked and t.reach == Reach.Near {
                 place = t.place.copy()
-                words = t.bare_words()
+                words = t.unchecked_words()
             }
         }
     }
@@ -203,10 +204,7 @@ pub fn connect_on(vm: mut Vm) -> Ref? ! Thrown {
 /// Opens a connection of a class, with the settings by MySQL's names.
 //~ pausable
 pub fn connect_to(vm: mut Vm, class: i32, url: Ref, address: Address, settings: Ref) -> Ref ! Thrown {
-    let secrecy = try secrecy_in(mut vm, settings)
-    if let Needed(name) = secrecy {
-        fail sql_error(mut vm, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, "Calcite can't encrypt a connection to a database yet, and the settings ask for it with {name}", LINK_FAILED)
-    }
+    let (secrecy, checks) = try secrecy_in(mut vm, settings, class == MARIA_CONNECTION)
     var ways = try ways_of(mut vm, settings)
     ways.kinds.is_maria = class == MARIA_CONNECTION
     if ways.kinds.is_maria {
@@ -241,6 +239,7 @@ pub fn connect_to(vm: mut Vm, class: i32, url: Ref, address: Address, settings: 
         many_statements: is_on(try setting(mut vm, settings, "allowMultiQueries"), false),
         takes_key: is_on(try setting(mut vm, settings, "allowPublicKeyRetrieval"), false),
         secrecy: secrecy,
+        checks: checks,
         seed: [],
     }
     var talk = Talk.new(login)
@@ -671,8 +670,14 @@ fn has_news(vm: mut Vm, c: Ref, _n: i64) -> bool {
                     }
                 }
             },
-            // MySQL speaks in the clear first, so nothing here asks for one under TLS.
-            Secured(_, _, _) => vm.put_i(c, IS_THERE, 1),
+            // It began in the clear, and goes on under TLS from here.
+            Secured(_, _, _, unchecked) => {
+                if let MySql(b) = mut vm.objects[c.page()].value[c.slot()].data {
+                    if let Line(t) = mut b.value {
+                        t.secured(unchecked.is_empty())
+                    }
+                }
+            },
             Came(bytes) => {
                 let now = vm.now_millis()
                 vm.put_l(c, HEARD, now)
@@ -683,12 +688,35 @@ fn has_news(vm: mut Vm, c: Ref, _n: i64) -> bool {
                 }
             },
             Ended(why) => {
+                if why.contains("TLS handshake") or why.contains("before TLS began") {
+                    if let MySql(b) = mut vm.objects[c.page()].value[c.slot()].data {
+                        if let Line(t) = mut b.value {
+                            t.unsecured()
+                        }
+                    }
+                }
                 let text = vm.new_text(why.copy())
                 vm.put_r(c, WHY, text)
             },
         }
     }
     return vm.peek_i(c, HAS_NEWS) != 0
+}
+
+// Has the connection go on under TLS. What comes of that is news like any other.
+fn encrypt(vm: mut Vm, c: Ref) ! Thrown {
+    let socket = vm.peek_l(c, SOCKET)
+    var host = String()
+    var checks = true
+    if let MySql(b) = vm.objects[c.page()].value[c.slot()].data {
+        if let Line(t) = b.value {
+            host = t.host.copy()
+            checks = t.checks()
+        }
+    }
+    if not vm.host.socket_start_tls(socket, host, String(), not checks) {
+        fail over(mut vm, c)
+    }
 }
 
 fn send(vm: mut Vm, c: Ref, bytes: List<u8>) ! Thrown {
@@ -748,6 +776,10 @@ fn converse(vm: mut Vm, c: Ref) ! Thrown {
                     try send(mut vm, c, bytes)
                     continue
                 },
+                Encrypt => {
+                    try encrypt(mut vm, c)
+                    continue
+                },
                 More => {},
             }
             if vm.peek_r(c, WHY) != NULL {
@@ -774,6 +806,9 @@ fn converse(vm: mut Vm, c: Ref) ! Thrown {
     }
     let why = trouble(vm, c)
     if not why.is_empty() {
+        if fails_check(vm, c) and not is_maria(vm, c) {
+            fail lost(mut vm, c, SSLHANDSHAKE_EXCEPTION, why)
+        }
         gone(mut vm, c)
         if why == NO_KEY_ASKED {
             let message = vm.new_text(NO_KEY_ASKED)
@@ -793,6 +828,17 @@ fn stop_in_time(vm: mut Vm, c: Ref) ! Thrown {
         _ = try vm.landed(e)
     }
     vm.put_l(c, RUNS_UNTIL, 0)
+}
+
+// Whether TLS never came about for a certificate that the settings want checked. The driver on Paper says of that
+// only that it lost the connection.
+fn fails_check(vm: Vm, c: Ref) -> bool {
+    if let MySql(b) = vm.objects[c.page()].value[c.slot()].data {
+        if let Line(t) = b.value {
+            return t.is_untrusted and t.checks()
+        }
+    }
+    return false
 }
 
 fn trouble(vm: Vm, c: Ref) -> String {

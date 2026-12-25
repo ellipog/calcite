@@ -46,6 +46,19 @@ Cada entrada é um endereço e uma porta. `127.0.0.1:8100` só deixa programas d
 
 `listen` não concede a capacidade: com `require-trusted-plugins=true` o plugin também precisa de `tcp_listen` em `grant`. Quando um plugin pede uma porta que não pode abrir, a chamada falha com `denied`, e o console diz o que adicionar para permitir.
 
+### Um servidor com um certificado que ninguém assinou {#a-server-whose-certificate-nobody-signed}
+
+O Calcite verifica o certificado de cada servidor ao qual um plugin se conecta com TLS. Um banco de dados costuma criar o próprio certificado ao ser instalado, e ninguém confiável o assinou. Na mesma máquina ou em uma rede privada, um plugin pode dispensar a verificação. Para um servidor em qualquer outro lugar, `certificates` permite um certificado pelo seu SHA-256:
+
+```toml
+[plugins.homes]
+certificates = ["db.example.net:3306 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"]
+```
+
+O Calcite pode descobrir o SHA-256 para você. Escreva só o host, como o plugin o tem nas configurações dele, e a porta: `certificates = ["db.example.net:3306"]`. A conexão então falha, e o erro traz a linha completa para copiar. Antes, confirme que o certificado é o do seu servidor. `openssl x509 -in server-cert.pem -noout -fingerprint -sha256` mostra o SHA-256 dele no próprio servidor.
+
+A partir daí, o plugin aceita este certificado desse host e dessa porta, e nenhum outro. Se um dia o servidor mostrar outro certificado, a conexão falha, e o erro diz que ele mudou. Isso pode ser um ataque. Só permita o novo depois de ver no próprio servidor que o SHA-256 dele está certo. Um plugin não pode mudar nada disso por conta própria.
+
 ## Orçamentos {#budgets}
 
 | Chamada | Orçamento |

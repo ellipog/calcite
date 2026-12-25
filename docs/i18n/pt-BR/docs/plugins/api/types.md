@@ -437,6 +437,19 @@ O que `event_flags` informa sobre o evento atual. Um conjunto de bits.
 | `writable` | 2 | O manipulador pode alterar pelo menos um dos campos. `event_set_field` ainda pode recusar outro, como `drops` de `block_break` depois que algum item já apareceu. |
 | `cancelled` | 4 | Está cancelado até o momento, como informa `event_cancelled`. |
 
+### EventLevel
+
+Quando um plugin ouve um evento entre os outros, para `event_levels`. Todos os seis podem mudar e cancelar o resultado. Um conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `first` | 1 | Antes de todos. |
+| `early` | 2 | Junto com `early` de `Priority`. |
+| `normal` | 4 | Junto com `normal` de `Priority`. |
+| `late` | 8 | Junto com `late` de `Priority`. |
+| `last` | 16 | Depois de `late`. |
+| `monitor` | 32 | Depois de todos os outros, mas antes de `observe` de `Priority`. |
+
 ### ParticleFlag
 
 Como `particle_show` mostra uma partícula. Um conjunto de bits.
