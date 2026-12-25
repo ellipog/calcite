@@ -23,6 +23,8 @@ Cómo funciona el banco de pruebas y cómo ejecutarlo se describe en [su README]
 
 Los mundos van y vuelven sin problemas: Calcite lee y escribe el formato de vanilla, sus archivos de región, `level.dat`, los datos de los jugadores y el resto, así que un mundo puede pasar de vanilla a Calcite y volver. Conserva una copia de seguridad de todos modos: Calcite es una versión preliminar.
 
+Un mundo de Paper 26.4.1 se abre tal cual. Paper guarda la semilla, las reglas del juego, el clima, la hora, el comerciante ambulante y las funciones programadas en la carpeta de cada dimensión, y Calcite usa los del Overworld para todo el mundo. Los archivos de Paper se quedan como están.
+
 Calcite actualiza un mundo de una versión anterior igual que vanilla, con las correcciones de datos de vanilla de 1.9 en adelante; como vanilla, lee cualquier mundo más antiguo como si fuera de 1.9. Un mundo que sigue en el formato McRegion, de antes de 1.2, no se abre.
 
 ## Datapacks {#data-packs}
