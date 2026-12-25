@@ -57,7 +57,7 @@ Funkcja `kit.publish_pack(ctx, name, source, callback)` upraszcza wywołanie `re
 Calcite przygotowuje paczkę poza tickiem. Gdy paczka jest już dostępna, wywołuje funkcję zwrotną [`@io`](async-io.md). Pole `r.pack` zawiera wtedy sumę kontrolną SHA-1 paczki, jej rozmiar i ścieżkę, którą kończy się adres pobierania. Jeśli publikacja się nie powiedzie, `r.ok` ma wartość fałsz, a `r.error` podaje przyczynę. W obu przypadkach `r.pack_name` zawiera nazwę paczki.
 
 - Nazwa obowiązuje w obrębie wtyczki. Musi mieć od 1 do 64 znaków. Dozwolone są litery od `a` do `z`, cyfry od `0` do `9` oraz znaki `_`, `-` i `.`. Dwie wtyczki mogą używać tej samej nazwy.
-- Gdy ponownie opublikujesz paczkę pod tą samą nazwą, nowa wersja zastąpi poprzednią, gdy tylko będzie gotowa. Jeśli publikacja się nie powiedzie, poprzednia wersja pozostanie dostępna.
+- Przy ponownej publikacji pod tą samą nazwą nowa wersja zastępuje poprzednią, gdy tylko jest gotowa. Jeśli publikacja się nie powiedzie, poprzednia wersja pozostanie dostępna.
 - Jedna paczka może mieć do 250 MiB. Wtyczka może udostępniać do 128 paczek o łącznym rozmiarze do 1 GiB.
 - Przeglądarka zapisuje paczkę jako `<name>.zip`. Aby wybrać inną nazwę pliku, podaj `file_name`.
 - Paczki pozostają dostępne po przeładowaniu wtyczki i restarcie serwera na gorąco. Po zwykłym uruchomieniu serwera opublikuj je ponownie.
