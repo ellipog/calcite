@@ -20,7 +20,7 @@ Jeśli wybierzesz styl Calcite, po uruchomieniu serwera zobaczysz kartę z podsu
 
 ## Pasek stanu {#the-dashboard}
 
-Ustaw `console-dashboard=bottom` lub `top`, aby przypiąć pasek stanu do dolnej lub górnej krawędzi terminala. Pasek odświeża się co sekundę, a dziennik przewija się na bieżąco.
+Ustaw `console-dashboard=bottom` lub `top`, aby przypiąć pasek stanu do dolnej lub górnej krawędzi terminala. Pasek odświeża się co sekundę, a dziennik przewija się na bieżąco. Poniższy przykład pochodzi z konsoli w języku angielskim.
 
 ```text
             ›  stop
@@ -29,7 +29,7 @@ Ustaw `console-dashboard=bottom` lub `top`, aby przypiąć pasek stanu do dolnej
 
 - **TPS** to liczba ticków na sekundę obliczona na podstawie ostatnich 100 ticków, a **MSPT** to średni czas trwania tych ticków w milisekundach. Wskaźnik TPS zmienia kolor na bursztynowy poniżej 19,5, a na czerwony poniżej 15. Wskaźnik MSPT zmienia kolor na bursztynowy powyżej 40, a na czerwony powyżej 50.
 - **CPU** pokazuje, jaką część łącznej mocy procesorów wykorzystał proces serwera w ostatniej sekundzie. **RAM** pokazuje, ile pamięci zajmuje ten proces i ile ma do dyspozycji. Górną granicą jest pojemność pamięci komputera lub limit kontenera.
-- **players** to liczba graczy, **chunks** to liczba chunków w ich zasięgu widzenia, a **up** to czas pracy serwera.
+- W polskiej wersji paska w miejscu **players** zobaczysz liczbę graczy i limit miejsc, np. „1/20 graczy”. **chunks** oznacza liczbę chunków w zasięgu widzenia graczy, a **up** to czas działania serwera.
 - Jeśli włączysz wtyczki, zobaczysz ich liczbę i czas, jaki zajmują w każdym ticku. Od 20 ms wskaźnik jest bursztynowy, a od 40 ms czerwony. Gdy działa `pregen`, widzisz postęp i liczbę chunków generowanych na sekundę.
 
 Wskaźnik CPU zmienia kolor na bursztynowy od 80% obciążenia, a na czerwony od 95%. Dla pamięci RAM progi te wynoszą odpowiednio 80% i 90% dostępnej pamięci. Jeśli terminal jest zbyt wąski, pasek zajmuje dwa wiersze.

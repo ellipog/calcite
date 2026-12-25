@@ -33,7 +33,7 @@ Gracze nie mogą pobierać paczek zasobów wtyczek przez proxy. Jeśli twoje wty
 - Proxy już sprawdziło konto, więc Calcite pomija ustawienie `online-mode` i nie zapisuje w dzienniku związanego z nim ostrzeżenia.
 - Calcite pomija ustawienia `login-throttle` i `pending-connections-per-address`, bo wszyscy gracze łączą się z adresu proxy.
 
-Gracz, który spróbuje połączyć się z serwerem bezpośrednio, z pominięciem proxy, zobaczy komunikat `This server only lets players in through its Velocity proxy`. Jeśli dane podpisano innym kluczem lub nie da się ich odczytać, Calcite odrzuca połączenie i zapisuje przyczynę w dzienniku.
+Gracz, który spróbuje połączyć się z serwerem bezpośrednio, z pominięciem proxy, zobaczy komunikat „Do tego serwera możesz dołączyć tylko przez jego serwer proxy Velocity”. Po angielsku brzmi on `This server only lets players in through its Velocity proxy`. Jeśli dane podpisano innym kluczem lub nie da się ich odczytać, Calcite odrzuca połączenie i zapisuje przyczynę w dzienniku.
 
 Jeśli ustawisz `velocity-forwarding=true` bez podania `velocity-secret`, serwer przerwie uruchamianie i zapisze przyczynę w dzienniku.
 
@@ -41,4 +41,4 @@ Jeśli ustawisz `velocity-forwarding=true` bez podania `velocity-secret`, serwer
 
 Dzięki wtyczce tłumaczącej protokół do serwera mogą dołączyć także gracze korzystający ze starszych wersji gry. Gdy serwer działa za Velocity, ich tożsamość trzeba potwierdzić tak samo jak w przypadku pozostałych graczy. Calcite sam pobiera dane gracza od proxy i sprawdza ich podpis za pomocą tajnego klucza. Wtyczka zmienia tylko format pakietów.
 
-Tak jak tryb modern w Velocity, ta metoda wymaga Minecrafta w wersji 1.13 lub nowszej. W starszych wersjach brakuje pakietu do wysłania takiego zapytania. Gracz zobaczy komunikat `This server only lets players in through its Velocity proxy, and that needs Minecraft 1.13 or newer`, a serwer odnotuje to w dzienniku. Tryby `legacy` i `bungeeguard` w Velocity działają z tymi wersjami gry, ale Calcite ich nie obsługuje. Tryb `legacy` w ogóle nie potwierdza tożsamości, a `bungeeguard` przesyła jedynie token. Dane gracza przekazywane przez proxy pozostają bez podpisu.
+Tak jak tryb modern w Velocity, ta metoda wymaga Minecrafta w wersji 1.13 lub nowszej. W starszych wersjach brakuje pakietu do wysłania takiego zapytania. W angielskiej wersji gry gracz zobaczy komunikat `This server only lets players in through its Velocity proxy, and that needs Minecraft 1.13 or newer`, a serwer odnotuje to w dzienniku. Tryby `legacy` i `bungeeguard` w Velocity działają z tymi wersjami gry, ale Calcite ich nie obsługuje. Tryb `legacy` w ogóle nie potwierdza tożsamości, a `bungeeguard` przesyła jedynie token. Dane gracza przekazywane przez proxy pozostają bez podpisu.

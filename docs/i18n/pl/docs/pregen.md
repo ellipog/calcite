@@ -9,7 +9,7 @@ pregen radius 5000
 pregen start
 ```
 
-Te polecenia wygenerują wszystkie chunki w kwadracie, który rozciąga się na 5000 bloków w każdą stronę od punktu (0, 0). Jeśli wpiszesz je w grze, chunki powstaną w wymiarze, w którym się znajdujesz. Jeśli użyjesz konsoli, powstaną w świecie podstawowym. Konsola podaje postęp co 5 sekund, a na pasku stanu zobaczysz zarówno postęp, jak i tempo generowania.
+Te polecenia wygenerują wszystkie chunki w kwadracie, który rozciąga się na 5000 bloków w każdą stronę od punktu (0, 0). Jeśli wpiszesz je w grze, chunki powstaną w wymiarze, w którym się znajdujesz. Jeśli użyjesz konsoli, powstaną w świecie podstawowym. Konsola podaje postęp co 5 sekund, a na pasku stanu zobaczysz zarówno postęp, jak i tempo generowania. Poniżej znajdziesz przykład z angielskiej wersji konsoli.
 
 ```
 Pregen minecraft:overworld: 36466 of 62500 chunks (58.35%), 2071 a second, 19 s spent, 13 s left, at 63, 30
