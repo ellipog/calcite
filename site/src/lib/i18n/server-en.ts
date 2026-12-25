@@ -247,7 +247,7 @@ export const SERVER_EN: ServerDict = {
 		},
 		download: {
 			title: 'Download',
-			description: 'Nightly builds for Windows, Linux, and macOS.',
+			description: 'Calcite for Windows, Linux and macOS.',
 		},
 		profile: {
 			title: 'Profiler',
@@ -315,7 +315,7 @@ export const SERVER_EN: ServerDict = {
 		whatWorksToday: 'What works today',
 		setup: 'Configure a server',
 		start: 'Installation guide',
-		warning: 'Nightly builds only. Back up your world before opening it.',
+		warning: 'Back up your world before opening it.',
 		worlds: { title: 'Moving a vanilla world', text: 'Use a copy of your world folder. Your data packs, whitelist and server.properties work without conversion.' },
 		cores: { title: 'Multithreading', text: 'World generation, lighting and saves run on worker threads. So do spawning, growth and weather where players are far apart. Entities tick on one thread.' },
 		plugins: { title: 'Plugin support', text: 'Calcite loads native Calx and WebAssembly plugins, not Bukkit plugins. Try a player command with a permission check.' },
@@ -517,7 +517,7 @@ export const SERVER_EN: ServerDict = {
 	},
 	download: {
 		title: 'Download',
-		devBefore: 'Nightly build. Back up your world before opening it.',
+		devBefore: 'Back up your world before opening it.',
 		devLink: 'What works today',
 		licenseTitle: 'License',
 		licenseLead: 'Calcite is open source under the MIT License. Anyone can run or offer it, commercial servers and hosting companies included. Each archive has LICENSE and NOTICE in it.',

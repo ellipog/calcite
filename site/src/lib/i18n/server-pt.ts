@@ -22,7 +22,7 @@ export const SERVER_PT: ServerDict = {
 		},
 		download: {
 			title: 'Baixar',
-			description: 'Builds nightly para Windows, Linux e macOS.',
+			description: 'Calcite para Windows, Linux e macOS.',
 		},
 		profile: {
 			title: 'Profiler',
@@ -90,7 +90,7 @@ export const SERVER_PT: ServerDict = {
 		whatWorksToday: 'O que funciona hoje',
 		setup: 'Configurar servidor',
 		start: 'Guia de instalação',
-		warning: 'Só há versões de desenvolvimento. Faça um backup do mundo antes de abri-lo.',
+		warning: 'Faça um backup do mundo antes de abri-lo.',
 		worlds: { title: 'Migrar um mundo vanilla', text: 'Use uma cópia da pasta do mundo. Os pacotes de dados, a lista de permissões e o server.properties não precisam de conversão.' },
 		cores: { title: 'Uso de vários núcleos', text: 'A geração, a iluminação e o salvamento usam várias threads. A geração de mobs, o crescimento e o clima também, se os jogadores estiverem longe uns dos outros. As entidades rodam em uma só.' },
 		plugins: { title: 'Plugins', text: 'O Calcite carrega plugins nativos em Calx e plugins WebAssembly, não plugins do Bukkit. Teste um comando de jogador com verificação de permissão.' },
@@ -292,7 +292,7 @@ export const SERVER_PT: ServerDict = {
 	},
 	download: {
 		title: 'Baixar',
-		devBefore: 'Versão nightly. Faça backup do mundo antes de abri-lo.',
+		devBefore: 'Faça backup do mundo antes de abri-lo.',
 		devLink: 'O que funciona hoje',
 		licenseTitle: 'Licença',
 		licenseLead: 'O Calcite é código aberto sob a Licença MIT. Qualquer pessoa pode rodá-lo ou oferecê-lo, inclusive servidores comerciais e empresas de hospedagem. Cada download traz LICENSE e NOTICE.',

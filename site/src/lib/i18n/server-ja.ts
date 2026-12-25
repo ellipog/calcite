@@ -22,7 +22,7 @@ export const SERVER_JA: ServerDict = {
 		},
 		download: {
 			title: 'ダウンロード',
-			description: 'Windows・Linux・macOS 向けのナイトリービルド。',
+			description: 'Windows・Linux・macOS 向けの Calcite。',
 		},
 		profile: {
 			title: 'プロファイラ',
@@ -90,7 +90,7 @@ export const SERVER_JA: ServerDict = {
 		whatWorksToday: '現在動作する機能',
 		setup: 'サーバーを設定',
 		start: 'インストール手順',
-		warning: '現在は開発版のみです。開く前にワールドをバックアップしてください。',
+		warning: '開く前にワールドをバックアップしてください。',
 		worlds: { title: 'バニラからの移行', text: 'ワールドフォルダーのコピーを使ってください。データパック、ホワイトリスト、server.properties は変換不要です。' },
 		cores: { title: 'マルチスレッド処理', text: '地形生成、照明計算、保存は並列処理します。プレイヤー同士が離れていれば、スポーン、作物の成長、天候も並列処理します。エンティティは単一スレッドで動作します。' },
 		plugins: { title: 'プラグイン', text: 'Calcite は Calx ネイティブプラグインと WebAssembly プラグインを読み込みます。Bukkit には非対応です。権限チェック付きのプレイヤーコマンドを試せます。' },
@@ -292,7 +292,7 @@ export const SERVER_JA: ServerDict = {
 	},
 	download: {
 		title: 'ダウンロード',
-		devBefore: 'ナイトリービルドです。ワールドを開く前にバックアップを取ってください。',
+		devBefore: 'ワールドを開く前にバックアップを取ってください。',
 		devLink: '現在動作する機能',
 		licenseTitle: 'ライセンス',
 		licenseLead: 'Calcite は MIT License のオープンソースです。商業サーバーやホスティング会社を含め誰でも自由に運用・提供できます。各アーカイブに LICENSE と NOTICE を同梱しています。',
