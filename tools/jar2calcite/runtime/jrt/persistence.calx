@@ -8,7 +8,7 @@ import jrt.enums_bukkit.{new_key, whole_key}
 import jrt.game.{ENUMS, elements, name_in, named_in, need, table_in}
 import jrt.object.{box_bool, box_double, box_float, box_int, box_long, new_table, shared_box, table_put}
 import jrt.outside.{Uuid}
-import jrt.slots.{set_stack, stack_of}
+import jrt.slots.{catch_up, set_stack, stack_of}
 import jrt.stack.{Stack, child, compound, same_parts}
 import jrt.tile_data.{field, put_field}
 import jrt.vm.{Vm}
@@ -50,14 +50,14 @@ const TYPES: str = "BYTE:1 SHORT:2 INTEGER:3 LONG:4 FLOAT:5 DOUBLE:6 BYTE_ARRAY:
 
 /// The container of whatever has one: an item, its meta, an entity, a chunk or a world.
 pub fn container_of(vm: mut Vm, owner: Ref) -> Ref {
-    let o = vm.new_with(DATA_CONTAINER, Data.Item(Box(Stack())))
+    let o = vm.new_with(DATA_CONTAINER, Data.Item(Shared(Stack())))
     vm.put_r(o, OWNER, owner)
     return o
 }
 
 /// A container with values of its own.
 pub fn new_container(vm: mut Vm, values: own LinkedMap<String, Tag>) -> Ref {
-    return vm.new_with(DATA_CONTAINER, Data.Item(Box(Stack { parts: values })))
+    return vm.new_with(DATA_CONTAINER, Data.Item(Shared(Stack { parts: values })))
 }
 
 fn keeper(vm: Vm, owner: Ref) -> Keeper? {
@@ -97,6 +97,35 @@ pub fn values_of(vm: Vm, this: Ref) -> LinkedMap<String, Tag> ! Thrown {
     return reads(vm, k)
 }
 
+/// What `look` finds among a container's values. An item's are looked at where they lie: one that has
+/// many of them is looked through again and again, and a copy each time costs more than all the rest.
+fn looked<T, F: Fn(LinkedMap<String, Tag>) -> T>(vm: Vm, this: Ref, nothing: own T, look: F) -> T ! Thrown {
+    let owner = try vm.get_r(this, OWNER)
+    if owner != NULL and not is_item(vm, owner) {
+        return look(try values_of(vm, this))
+    }
+    let o = if owner == NULL { this } else { owner }
+    if let Item(s) = vm.objects[o.page()].value[o.slot()].data {
+        if owner == NULL {
+            return look(s.value.parts)
+        }
+        if let Compound(data) = s.value.parts.find(CUSTOM_DATA) {
+            if let Compound(values) = data.find(VALUES) {
+                return look(values)
+            }
+        }
+    }
+    return nothing
+}
+
+fn names_in(values: LinkedMap<String, Tag>) -> List<String> {
+    var out: List<String> = []
+    for (name, _) in values {
+        out.push(name.copy())
+    }
+    return out
+}
+
 fn read_kept(vm: Vm, k: Keeper) -> LinkedMap<String, Tag> {
     return vm.host.bags.kept(k)
 }
@@ -108,7 +137,7 @@ fn write_kept(vm: mut Vm, k: Keeper, values: LinkedMap<String, Tag>) {
 fn set_values(vm: mut Vm, this: Ref, values: own LinkedMap<String, Tag>) ! Thrown {
     let owner = try vm.get_r(this, OWNER)
     if owner == NULL {
-        vm.set_data(this, Data.Item(Box(Stack { parts: values })))
+        vm.set_data(this, Data.Item(Shared(Stack { parts: values })))
         return
     }
     if is_item(vm, owner) {
@@ -127,7 +156,7 @@ fn set_values(vm: mut Vm, this: Ref, values: own LinkedMap<String, Tag>) ! Throw
         if vm.is_a(owner, ITEM_STACK) {
             try set_stack(mut vm, owner, s)
         } else {
-            vm.set_data(owner, Data.Item(Box(s)))
+            vm.set_data(owner, Data.Item(Shared(s)))
         }
         return
     }
@@ -165,6 +194,7 @@ pub fn get_container(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 //@ org/bukkit/inventory/ItemStack.getPersistentDataContainer()Lio/papermc/paper/persistence/PersistentDataContainerView;
 //@ org/bukkit/inventory/meta/ItemMeta.getPersistentDataContainer()Lorg/bukkit/persistence/PersistentDataContainer;
 pub fn item_container(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    catch_up(mut vm, this)
     try vm.not_null(this)
     return container_of(mut vm, this)
 }
@@ -172,6 +202,7 @@ pub fn item_container(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 /// Whether the item changed.
 //@ org/bukkit/inventory/ItemStack.editPersistentDataContainer(Ljava/util/function/Consumer;)Z
 pub fn edit_container(vm: mut Vm, this: Ref, consumer: Ref) -> bool ! Thrown {
+    catch_up(mut vm, this)
     let was = try stack_of(vm, this)
     if was.is_empty() {
         return false
@@ -598,9 +629,7 @@ pub fn set(vm: mut Vm, this: Ref, key: Ref, of: Ref, value: Ref) ! Thrown {
 fn find(vm: mut Vm, this: Ref, key: Ref) -> Tag? ! Thrown {
     try vm.not_null(this)
     let name = try key_text(mut vm, key)
-    let values = try values_of(vm, this)
-    let t = values.find(name) else return none
-    return some(t.copy())
+    return try looked(vm, this, none, |values| values.find(name)?.copy())
 }
 
 //@ io/papermc/paper/persistence/PersistentDataContainerView.get(Lorg/bukkit/NamespacedKey;Lorg/bukkit/persistence/PersistentDataType;)Ljava/lang/Object;
@@ -644,7 +673,7 @@ pub fn remove(vm: mut Vm, this: Ref, key: Ref) ! Thrown {
 //@ io/papermc/paper/persistence/PersistentDataContainerView.getKeys()Ljava/util/Set;
 pub fn get_keys(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let out = new_table(mut vm, HASH_SET, false)
-    for (name, _) in try values_of(vm, this) {
+    for name in try looked(vm, this, List<String>(), |values| names_in(values)) {
         // Another server's plugin can't have put anything there under a name that isn't a key.
         if let (namespace, path) = name.split_once(":") {
             let key = new_key(mut vm, namespace, path)
@@ -656,12 +685,12 @@ pub fn get_keys(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 
 //@ io/papermc/paper/persistence/PersistentDataContainerView.isEmpty()Z
 pub fn is_empty(vm: Vm, this: Ref) -> bool ! Thrown {
-    return (try values_of(vm, this)).is_empty()
+    return try looked(vm, this, true, |values| values.is_empty())
 }
 
 //@ io/papermc/paper/persistence/PersistentDataContainerView.getSize()I
 pub fn get_size(vm: Vm, this: Ref) -> i32 ! Thrown {
-    return i32.wrap((try values_of(vm, this)).len())
+    return try looked(vm, this, 0, |values| i32.wrap(values.len()))
 }
 
 //@ io/papermc/paper/persistence/PersistentDataContainerView.copyTo(Lorg/bukkit/persistence/PersistentDataContainer;Z)V

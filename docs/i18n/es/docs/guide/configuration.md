@@ -240,6 +240,8 @@ Durante el desarrollo, añade a `trusted-source-plugins` solo los ID de los plug
 
 Ni `--dev` ni `compile-source-plugins` cambian la lista de confianza. Calcite la comprueba para las carpetas, el código de los paquetes y las compilaciones en caché, y coteja las bibliotecas en caché con el registro de compilación. Mantén `plugins/` y `cache/plugins/` bajo el control del servidor. Si un plugin provoca la caída del servidor, queda en cuarentena hasta que ejecutes `quarantine release <id>`.
 
+La primera vez que Calcite ejecuta un plugin en WebAssembly lo compila, y con uno grande eso puede tardar varios segundos. Guarda el resultado en `cache/plugins/modules/`, así que los arranques posteriores y los reinicios en caliente no vuelven a esperar por ello. Esos archivos son código máquina que ejecuta el servidor, por lo que solo el usuario del servidor puede abrirlos. Si uno está dañado, pudo cambiarlo otro usuario o lo hizo otra versión de Wasmtime, Calcite lo descarta y vuelve a compilar el plugin. Un archivo que ningún arranque ha usado en una semana desaparece. Entre todos ocupan como mucho 4 GiB, y Calcite no guarda ninguno que deje menos de 1 GiB libre en el disco: primero se van los que llevan más tiempo sin usarse, y un plugin sin archivo se compila en cada arranque. Varios servidores pueden compartir una carpeta de caché. Puedes borrar la carpeta cuando quieras.
+
 Las [cámaras y los bordes](../plugins/virtual-objects.md#camera-and-border) son por jugador. Los [sonidos y partículas](../plugins/worlds-and-blocks.md) se pueden enviar a un jugador o a los jugadores cercanos.
 
 ### Paquetes de recursos de plugins {#plugin-resource-packs}
@@ -276,8 +278,11 @@ Un plugin hecho a partir de un plugin de Java para Paper tiene `follows = "paper
 | La ranura de la barra rápida que tiene seleccionada un jugador al morir y reaparecer | La primera | La que tenía |
 | La distancia recorrida desde el último sonido de paso de un jugador, tras morir y reaparecer | Se cuenta desde cero | Se sigue contando |
 | Lo que recibe el cliente de un jugador con el inventario al reaparecer o cambiar de mundo | Sin atributos | También los atributos del jugador |
+| Selectores, puntuaciones y datos de un libro al abrirlo o ponerlo en un atril | Se sustituyen por sus valores y el libro queda marcado como resuelto | El libro se queda como está |
 
 Todo lo demás sigue como en el juego, y en un servidor sin un plugin así también sigue así todo esto. Para mantener también estas cosas como en el juego, pon `follow-paper=false` en `calcite.properties`. El valor predeterminado es `true`. Un plugin convertido que cuente con alguna de ellas puede funcionar entonces de otra forma que en Paper.
+
+Convierte varios plugins con `--each`, por ejemplo `calx tools/jar2calcite.calx CARPETA --each plugins`. Los plugins que se necesitan entre sí quedan entonces en un mismo paquete, y cada uno de los demás recibe el suyo. En un solo paquete, los plugins que no se necesitan ocupan más memoria y tardan más en cargarse.
 
 Si el registro dice que un plugin se convirtió con un conversor antiguo, convierte de nuevo su jar.
 

@@ -246,7 +246,7 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 | `default: Access.Op, level: n` | `op_level_1` から `op_level_4` | レベル `n` 以上の OP。`level` は指定しなければ 1 です。 |
 | `default: Access.Nobody` | `nobody` | パーミッションプロバイダーが付与するまで、誰も持ちません。 |
 
-パーミッションプロバイダーを取得したプラグインは、どのプレイヤーにもどのノードでも許可または拒否できます。`require-trusted-plugins=true` の場合、パーミッションプロバイダーによる Minecraft のコマンドの許可は、プラグインに `session_op` もあるときだけ有効です。拒否は常に有効です。判断がない場合は既定値が適用されます。[プロバイダー](providers.md)を参照してください。どのプラグインも登録していないノードは、レベル 4 の OP だけが持ちます。
+パーミッションプロバイダーを取得したプラグインは、どのプレイヤーにもどのノードでも許可または拒否できます。`require-trusted-plugins=true` の場合、パーミッションプロバイダーによる Minecraft のコマンドの許可は、プラグインに `session_op` もあるときだけ有効です。拒否は常に有効です。判断がない場合は既定値が適用されます。[プロバイダー](providers.md)を参照してください。どのプラグインも登録していないノードは、レベル 4 の OP だけが持ちます。Minecraft のコマンドを許可するプロバイダーは、`plugin.toml` で `session_op` を要求してください。
 
 `requires` を持つコマンドは、ノードを持たない各プレイヤーに送るツリーから除かれ、そのプレイヤーは実行できません。プレイヤーが使えるものが変わったとき（ノードが登録された、プラグインが読み込まれたかアンロードされた、パーミッションプロバイダーが `permission_invalidate` でそう伝えた、またはプレイヤーの OP レベルが変わったとき）、サーバーはそのプレイヤーに新しいツリーを送ります。コンソールと RCON は、ノードに関係なくすべてのグローバルコマンドを実行でき、リージョンのコマンドは実行できません。
 
@@ -280,6 +280,7 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 | `command_turn(number)` | コマンドの実行中に、順番が来たらプラグインを呼び返すよう、そのキューに頼みます。`CommandInput.turn` がその番号のコマンド呼び出しです。実行中のコマンドがなければ false。サーバースコープでのみ使えます。 | |
 | `command_check(from, line)` | 行の最初のコマンドを `from` の人が使えるかどうかを `known` で、行を読み取れない場合はどこがおかしいかを `fault` で返します。`from` は `command_run_now` と同じか、`player` を含みます。サーバースコープでのみ使えます。 | その人がもういない場合は `stale_handle`。 |
 | `permission_register(node, granted_to)` | ノードをその `PermissionDefault` とともに登録します。再度登録すると既定値が変わります。`@permission` がこれを呼び出します。グローバルインスタンスで、読み込みフェーズのみ。 | 無効なノード、または 5 を超える既定値は `bad_argument`。ほかのプラグインが登録したノードは `conflict`。読み込み後は `wrong_phase`。 |
+| `permission_set_default(node, granted_to)` | プラグインの読み込み後に同じことをします。プレイヤーに見えるコマンドも含めてすぐに反映され、呼び出しが失敗すると元に戻ります。リージョン、グローバルインスタンス、ネット。 | `permission_register` と同じですが、`wrong_phase` にはなりません。サーバーのノードが 65536 個に達すると `budget_exceeded`。 |
 | `permission_register_namespace(prefix, granted_to)` | `prefix` の配下にあるすべてのノードの既定値を設定します。`homes.warp` の配下の `homes.warp.spawn` のように、後で初めて使われるノードも含みます。接頭辞そのものは対象になりません。プラグインがアンロードされるまで有効です。グローバルインスタンスで、読み込みフェーズのみ。 | プラグイン ID でもその配下でもない接頭辞、126 バイトを超える接頭辞、または 5 を超える既定値は `bad_argument`。読み込み後は `wrong_phase`。 |
 | `permission_check(player, node)` | プレイヤーがノードを持つかどうか：持つなら 1、持たないなら 0。パーミッションプロバイダーが取得されていればそれに問い合わせ、なければ既定値とプレイヤーの OP レベルで判断します。リージョン、グローバルインスタンス、net。 | プレイヤーのものでないハンドルは `bad_handle`。サーバーが知らないプレイヤーは `stale_handle`。パーミッションプロバイダー自身のチェック内では `denied`。 |
 | `player_set_permissions(player, nodes)` | ほかの設定に関係なく、プレイヤーにノードを与えるか取り上げます。`nodes` はノードごとに 1 か 0 の byte を持つ NBT compound です。プラグインがそのプレイヤーについて前に指定したものをすべて置き換えるため、空の compound で取り消せます。プラグイン同士で食い違う場合は、最後の呼び出しが優先されます。プレイヤーが退出するか、プラグインが再読み込みされるまで有効です。リージョンまたはグローバルインスタンス。`player_admin` が必要です。 | 無効なノードは `bad_argument`。4096 個を超えると `budget_exceeded`。すでにいないプレイヤーは `stale_handle`。 |

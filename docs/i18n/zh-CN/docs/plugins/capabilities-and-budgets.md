@@ -28,7 +28,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-严格模式下，ID 在 `trusted-plugins` 中的插件会获得它申请的所有能力，`session_op`、`action_audit`、`udp_listen`、`tcp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`mine_as_player` 和 `protect_mining` 除外，这些能力仍需使用 `grant` 显式授予。这些授权不会为原生代码提供沙箱。哪些能力申请即授予，见[参考](../../../../../docs/plugins/api/README.md#capabilities)。
+严格模式下，ID 在 `trusted-plugins` 中的插件会获得它申请的所有能力，`session_op`、`action_audit`、`udp_listen`、`tcp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`mine_as_player` 和 `protect_mining` 除外，这些能力仍需使用 `grant` 显式授予。这些授权不会为原生代码提供沙箱。哪些能力申请即授予，见[参考](../../../../../docs/plugins/api/README.md#capabilities)。设为 `require-trusted-plugins=true` 时，权限提供者对 Minecraft 命令的授予只有在插件同时拥有 `session_op` 时才有效，拒绝则始终有效。
 
 申请了未被授予的能力的插件仍会加载。控制台会列出它未获授予的能力，`has_capability` 对这些能力返回 false，每个需要它们的函数都返回 `missing_capability`。新版本会获得不同能力的[重新加载](reloading.md)会被拒绝，因此这种变更需要重启。
 
@@ -104,6 +104,8 @@ heap-mb = 512
 - **WebAssembly。** 燃料计算的是指令数，每毫秒预算 2,000,000，因此失控的循环在每台机器上都停在同一条指令。引擎还会每毫秒检查一次时间，在调用超过整个预算或实际耗时上限约 1 ms 后停止它（Windows 上为 16 ms）。结束时超出该 tick 剩余预算的调用，会在返回时算作故障。拥有 [`hold_tick`](#plugins-that-may-be-slow) 的插件不计燃料，因为计数会占用它三分之一到一半的运行时间。此时只有时间会让调用停止，它的 `mob_ai` `sense` 调用也都按顺序执行，不会提前在工作线程上运行。服务器记录输入（`record-inputs`）或回放日志时，它仍会计燃料。
 
 由多个插件组成的插件（例如一组转换来的插件）可以用 `part_running(name)` 说明调用中从这一刻起运行的是哪一个。如果调用被停止或失败，日志和报告会写出这一部分的名称；如果占用调用时间最多的是另一部分，也会写出它的名称。
+
+检查谁可以进入游戏的插件（例如要求玩家输入密码的插件）用 `guards_logins(name, on)` 说明这一点。如果它因故障或自己声明而停止，日志和管理员会得知没有人的登录受到检查，或者还有哪个插件仍在检查。如果没有转发玩家的代理，处于离线模式的服务端此时会让任何人用任何名称进入，这一行也会写明。
 
 ## 内存 {#memory}
 

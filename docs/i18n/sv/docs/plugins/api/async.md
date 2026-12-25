@@ -169,7 +169,7 @@ Håller upp servern tills en av pluginens åtgärder har ett resultat eller en a
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 610 | 1.26 | global, server, live | `hold_tick` | `async_io` | versionstålig |
+| 610 | 1.27 | global, server, live | `hold_tick` | `async_io` | versionstålig |
 
 ```c
 int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
@@ -187,7 +187,7 @@ Lyssnar efter TCP-anslutningar. Det första resultatet säger att porten är öp
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 614 | 1.26 | global, server, live | `tcp_listen` | `async_io` | versionstålig |
+| 614 | 1.27 | global, server, live | `tcp_listen` | `async_io` | versionstålig |
 
 ```c
 int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
@@ -206,7 +206,7 @@ Ber om ett `between`-anrop så snart servern har tid mellan två tick. Att be ig
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 630 | 1.26 | global, server, live | ingen | `async_io` | versionstålig |
+| 630 | 1.27 | global, server, live | ingen | `async_io` | versionstålig |
 
 ```c
 int32_t calcite_v1_between_ask(uint64_t ctx);
@@ -220,10 +220,29 @@ Hur mycket längre `between`-anropet får hålla på, så som det står i indata
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 631 | 1.26 | global, server, live | ingen | `async_io` | versionstålig |
+| 631 | 1.27 | global, server, live | ingen | `async_io` | versionstålig |
 
 ```c
 int32_t calcite_v1_between_left(uint64_t ctx);
 ```
 
 Returnerar antalet. Tiden som är kvar, i mikrosekunder.
+
+## async_hash
+
+Hashar ett lösenord utanför ticken, eftersom det ska ta tid att lagra och kontrollera ett: med Argon2, BCrypt eller PBKDF2. Några få hashar körs samtidigt, med 256 MiB minne tillsammans, och de andra väntar på sin tur. `bad_argument` för en begäran som inte kan läsas eller som ber om mer än en hash får kosta. I nätomfånget får bara autentiseringsleverantörens inloggningsåteranrop och en översättarplugins `frame`-anrop under inloggningen (utom `closed` och `accepted`) starta en.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 654 | 1.27 | region, global, net, server, live | ingen | `async_io` | versionstålig |
+
+```c
+int32_t calcite_v1_async_hash(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `request` | `bytes` | En NBT-compound: `algorithm`, en av `argon2d`, `argon2i`, `argon2id`, `bcrypt`, `pbkdf2_sha1`, `pbkdf2_sha256`, `pbkdf2_sha384` och `pbkdf2_sha512`, `password` och `salt`, bytearrayer, `rounds`, hur många gånger, och `length`, hur många byte som ska ges, 32 när den utelämnas. Argon2 har också `memory` i KiB, 65536 när den utelämnas, `lanes`, 1 när den utelämnas, och bytearrayerna `secret` och `data`. |
+| `callback` | `u32` | Återanropets nummer, som pluginens `on_call` får när åtgärden är klar. `async_result` har då hashens byte i `data`. |
+
+Resultat: [`handle:async_op`](README.md#handles). Åtgärden.

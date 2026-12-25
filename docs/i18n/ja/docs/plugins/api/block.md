@@ -360,7 +360,7 @@ int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 582 | 1.26 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 582 | 1.27 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -380,7 +380,7 @@ int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_p
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 583 | 1.26 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 583 | 1.27 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
@@ -390,7 +390,7 @@ int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_pt
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | ワールド。 |
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | このリージョン内の位置。 |
-| `act` | `bytes` | `act` で内容を示す NBT compound。`break` はアイテム `tool`（省略可）でブロックを壊し、含んでいた液体を残します。`drop` が 1 ならその道具でのドロップ、`effect` が 1 ならパーティクルと音、`experience` が 1 なら経験値が出ます。`meal` は面 `face` に骨粉を使います。0 は下、1 は上、2 は北、3 は南、4 は西、5 は東です。`tick`、`random_tick`、`fluid_tick` はティックを行います。`data` はブロックエンティティのデータをすべて `data` に置き換えます。`event` はその場所でレベルイベント `event` を `data`、または音楽ディスク `record` の曲とともに表示します。`biome` はそのブロックを、レジストリのエントリが `biome` のバイオームにします。`work` は `what` に応じて、そのブロックの本来の動作をさせます。`ring` は鐘を側面 `face` から鳴らし、`play` と `stop` はジュークボックスのレコードを再生、停止し、`eject` はそれを取り出します。`bloom` はスカルクカタリストに、x、y、z の int 配列 `at` の場所から `charge`（最大 32000）のスカルクを広げさせます。`shriek` はスカルクシュリーカーにプレイヤー `by` へ警告させ、`wobble` は飾り壺を物が入ったときのように、`face` が 1 なら入らなかったときのように揺らします。`by` はエンティティのハンドルで、鐘では省略できます。`lid` は `open` が 1 なら、もう 1 人のプレイヤーが開いているかのようにチェスト、樽、シュルカーボックスのふたを開けたままにし、0 なら離します。`neighbor` は、状態 `state` だった隣のブロックが変わったことをそのブロックに知らせます。`place` は、状態 `state` の代わりに置かれたときの動作をさせます。 |
+| `act` | `bytes` | `act` で内容を示す NBT compound。`break` はアイテム `tool`（省略可）でブロックを壊し、含んでいた液体を残します。`drop` が 1 ならその道具でのドロップ、`effect` が 1 ならパーティクルと音、`experience` が 1 なら経験値が出ます。`meal` は面 `face` に骨粉を使います。0 は下、1 は上、2 は北、3 は南、4 は西、5 は東です。`tick`、`random_tick`、`fluid_tick` はティックを行います。`data` はブロックエンティティのデータをすべて `data` に置き換えます。`event` はその場所でレベルイベント `event` を `data`、または音楽ディスク `record` の曲とともに表示します。`biome` はそのブロックを、レジストリのエントリが `biome` のバイオームにします。`work` は `what` に応じて、そのブロックの本来の動作をさせます。`ring` は鐘を側面 `face` から鳴らし、`play` と `stop` はジュークボックスのレコードを再生、停止し、`eject` はそれを取り出します。`bloom` はスカルクカタリストに、x、y、z の int 配列 `at` の場所から `charge`（最大 32000）のスカルクを広げさせます。`shriek` はスカルクシュリーカーにプレイヤー `by` へ警告させ、`wobble` は飾り壺を物が入ったときのように、`face` が 1 なら入らなかったときのように揺らします。`by` はエンティティのハンドルで、鐘では省略できます。`lid` は `open` が 1 なら、もう 1 人のプレイヤーが開いているかのようにチェスト、樽、シュルカーボックスのふたを開けたままにし、0 なら離します。`neighbor` は、状態 `state` だった隣のブロックが変わったことをそのブロックに知らせます。`place` は、状態 `state` の代わりに置かれたときの動作をさせます。`placed` は、アイテム `item` (省略可) から設置された後の動作をさせます。ベッドやドアのもう半分を置いたり、リピーターに入力を調べさせたりします。 |
 
 成功時は 0 を返します。
 
@@ -400,7 +400,7 @@ int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_pt
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 584 | 1.26 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 584 | 1.27 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
@@ -421,7 +421,7 @@ int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 590 | 1.26 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 590 | 1.27 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -441,7 +441,7 @@ int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 623 | 1.26 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 623 | 1.27 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);

@@ -7,13 +7,18 @@ module test.plugin_java_packet_fields
 import chat.component.{Component}
 import java.uuid.{Uuid}
 import nbt.snbt.{parse}
-import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus, ServerboundClientInformation, ServerboundKeepAlive}
-import protocol.play.{Abilities, ClientboundAddEntity, ClientboundContainerSetContent, ClientboundContainerSetSlot, ClientboundMerchantOffers, ClientboundMoveEntityPos, ClientboundMoveEntityPosRot, ClientboundMoveEntityRot, ClientboundMoveEntitySteps, ClientboundMoveEntityStepsRot, ClientboundPlayerAbilities, ClientboundSetEntityData, ClientboundSystemChat, ClientboundTeleportEntity, HORIZONTAL_COLLISION, ON_GROUND, ServerboundCommandSuggestion, ServerboundMovePlayerPos, ServerboundMovePlayerPosRot, ServerboundMovePlayerRot, ServerboundMovePlayerStatusOnly, ServerboundPlayerAbilities, ServerboundPlayerAction, ServerboundSetCarriedItem, ServerboundSetCreativeModeSlot, ServerboundTeleportToEntity}
+import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus, ResourcePackAction, ServerboundClientInformation, ServerboundKeepAlive, ServerboundResourcePack}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.login.{ServerboundHello}
+import protocol.play.{Abilities, ClientboundAddEntity, ClientboundChangeDifficulty, ClientboundContainerSetContent, ClientboundContainerSetSlot, ClientboundMerchantOffers, ClientboundMoveEntityPos, ClientboundMoveEntityPosRot, ClientboundMoveEntityRot, ClientboundMoveEntitySteps, ClientboundMoveEntityStepsRot, ClientboundPlayerAbilities, ClientboundSetEntityData, ClientboundSetScore, ClientboundSystemChat, ClientboundTeleportEntity, HORIZONTAL_COLLISION, ON_GROUND, ScoreValue, ServerboundClientCommand, ServerboundCommandSuggestion, ServerboundMovePlayerPos, ServerboundMovePlayerPosRot, ServerboundMovePlayerRot, ServerboundMovePlayerStatusOnly, ServerboundPlayerAbilities, ServerboundPlayerAction, ServerboundPlayerCommand, ServerboundSetCarriedItem, ServerboundSetCreativeModeSlot, ServerboundTeleportToEntity}
 import protocol.wire.{DecodeError, Reader, Wire, Writer}
+import registry.builtin.{builtin_entries, builtin_names}
 import std.fs.{read_text}
+import world.entity_facts.{attribute_max, attribute_min, attribute_names, is_synced_attribute, types}
 import world.item.{SentOffers, SentStack}
 import world.item_entity.{ItemEntity}
 import world.item_tracker.{DeltaStep, Tracker, delta_bytes, delta_rot_bytes, lp_vec3_bytes, pack_degrees, steps_properties}
+import world.modes.{Difficulty}
 import world.pos.{BlockPos}
 
 const TABLE: str = "tools/jar2calcite/runtime/jrt/packet_fields.calx"
@@ -35,13 +40,46 @@ fn pairs(text: String) -> List<(String, String)> {
 fn rows() -> List<Row> {
     var out: List<Row> = []
     for line in (read_text(TABLE)! ?? "").lines() {
-        if not line.starts_with("    (\"game/") and not line.starts_with("    (\"common/") {
+        if not ["game", "common", "handshake", "login"].any(|f| line.starts_with("    (\"{f}/")) {
             continue
         }
         let parts = line.split("\"").map(|p| p.copy())
         out.push(Row { class: parts[1].copy(), fields: pairs(parts[3]), wire: pairs(parts[5]) })
     }
     return out
+}
+
+/// What the library says each attribute is between, and whether clients are told of it, is what the server has.
+fn attributes() {
+    let text = read_text("tools/jar2calcite/runtime/jrt/minecraft_attributes.calx")! ?? ""
+    let said = text.lines().filter(|l| l.starts_with("    (\"") and (l.ends_with("true),") or l.ends_with("false),"))).map(|l| l.copy())
+    let names = attribute_names()
+    assert(said.len() == names.len(), "{said.len()} attributes, and there are {names.len()}")
+    for (n, name) in names.enumerate() {
+        let a = u32.wrap(n)
+        let row = "    (\"{name}\", {attribute_min(a)}, {attribute_max(a)}, {is_synced_attribute(a)}),"
+        assert(said[n] == row.replace("E7,", "e7,"), "{said[n]} should be {row}")
+    }
+}
+
+/// How far off the library says each of the game's kinds is seen is what the server has.
+fn far() {
+    let text = read_text("tools/jar2calcite/runtime/jrt/minecraft_ranges.calx")! ?? ""
+    let facts = types()
+    let registry = builtin_names().position(|n| n == "entity_type")!
+    let names = builtin_entries(registry)
+    var said: usize = 0
+    for line in text.lines() {
+        if not (line.starts_with("    (") and line.ends_with("\"),")) { continue }
+        let parts = line.split("\"").map(|p| p.copy())
+        for name in parts[1].split_whitespace() {
+            let place = names.position(|n| n == name) ?? panic("the library names {name}, which there is none of")
+            let row = "    ({facts[place].tracking_range}, "
+            assert(parts[0] == row, "{name} is after {parts[0]} and should be after {row}")
+            said += 1
+        }
+    }
+    assert(said == facts.len(), "the library names {said} kinds, and there are {facts.len()}")
 }
 
 fn bytes_of<T: Wire>(p: T) -> List<u8> {
@@ -74,7 +112,14 @@ fn value(r: mut Reader, how: String, desc: String) -> String ! DecodeError {
         "true" | "false" => return how.copy(),
         "0" => return if desc == "B" { "0" } else { "0.0" },
         "no_steps" => return "none",
-        "pos" | "change" | "relatives" | "direction" | "action" | "entity_type" => {
+        "unsigned_short" => return "{try r.u16()}",
+        "maybe_component" => {
+            if try r.bool() {
+                _ = try Component.read(mut r)
+            }
+        },
+        "maybe_format" => assert(not try r.bool(), "only a score without a format is read here"),
+        "pos" | "change" | "relatives" | "direction" | "action" | "enum" | "enum_from_1" | "entity_type" => {
             match how {
                 "pos" => _ = try r.bytes(8),
                 "change" => _ = try r.bytes(56),
@@ -173,7 +218,7 @@ fn read(row: Row, all: List<Row>, bytes: List<u8>) -> String ! DecodeError {
 
 pub fn main() {
     let all = rows()
-    assert(all.len() == 25, "{TABLE} has {all.len()} packets")
+    assert(all.len() == 32, "{TABLE} has {all.len()} packets")
     let hello = Component.literal("hello")
     let who = Uuid.parse("01234567-89ab-4def-8123-456789abcdef")!
     let stone = parse("\{id:\"minecraft:stone\",count:1\}")!
@@ -214,6 +259,13 @@ pub fn main() {
         ("game/ServerboundPlayerAbilitiesPacket", bytes_of(ServerboundPlayerAbilities { flags: 2 }), "isFlying=true"),
         ("game/ServerboundPlayerActionPacket", bytes_of(ServerboundPlayerAction { action: 2, pos: BlockPos { x: 0, y: 1, z: 0 }, direction: 5, sequence: 300 }), "pos=[0 0 0 0 0 0 0 1] direction=[5] action=[2] sequence=300"),
         ("game/ServerboundSetCarriedItemPacket", bytes_of(ServerboundSetCarriedItem { slot: 7 }), "slot=7"),
+        ("handshake/ClientIntentionPacket", bytes_of(ClientIntention { protocol_version: 779, host_name: "localhost", port: 25565, intention: ClientIntent.Login }), "protocolVersion=779 hostName=localhost port=25565 intention=[2]"),
+        ("login/ServerboundHelloPacket", bytes_of(ServerboundHello { name: "Ann", profile_id: who }), "name=Ann profileId={who}"),
+        ("common/ServerboundResourcePackPacket", bytes_of(ServerboundResourcePack { pack: who, action: ResourcePackAction.Discarded }), "id={who} action=[7]"),
+        ("game/ServerboundClientCommandPacket", bytes_of(ServerboundClientCommand { action: 1 }), "action=[1]"),
+        ("game/ServerboundPlayerCommandPacket", bytes_of(ServerboundPlayerCommand { entity_id: 300, action: 6, data: 5 }), "id=300 action=[6] data=5"),
+        ("game/ClientboundChangeDifficultyPacket", bytes_of(ClientboundChangeDifficulty { difficulty: Difficulty.Hard, locked: true }), "difficulty=[3] locked=true"),
+        ("game/ClientboundSetScorePacket", bytes_of(ClientboundSetScore { owner: "Ann", objective: "kills", value: ScoreValue { value: 300 } }), "owner=Ann objectiveName=kills score=300 display=[0] numberFormat=[0]"),
     ]
     for (class, bytes, wanted) in cases {
         let row = all.find(|x| x.class == class) ?? panic("{TABLE} has no {class}")
@@ -227,5 +279,7 @@ pub fn main() {
         let is_tried = cases.any(|c| c.0 == row.class)
         assert(is_tried or (row.wire.is_empty() and all.any(|x| x.class.starts_with("{row.class}$"))), "nothing tries {row.class}")
     }
+    attributes()
+    far()
     println("ok")
 }

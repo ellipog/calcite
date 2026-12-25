@@ -7,7 +7,7 @@ description: A ABI de plugins calcite_v1, gerada a partir de sua única definiç
 
 Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
 
-Versão 1.26, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). O projeto está em [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Versão 1.27, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). O projeto está em [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 A ABI estável e plana entre o Calcite e seus plugins. Plugins nativos usam a tabela do host recebida em `calcite_v1_bind`; plugins WASM importam as mesmas funções do módulo `calcite_v1`. Os argumentos são valores simples de C e WASM: inteiros, valores de ponto flutuante, identificadores de 64 bits, um token de contexto e pares de ponteiro e comprimento na memória do próprio plugin.
 
@@ -175,7 +175,7 @@ O plugin solicita capacidades em `plugin.toml`. Por padrão, recebe todas elas, 
 | `raw_packets` | 15 | não | Lê, altera e cancela os pacotes brutos enviados e recebidos pelos clientes, envia pacotes brutos e altera os handshakes. |
 | `auth` | 16 | não | Decide o login como provedor de autenticação, ou deixa um jogador entrar com outro nome ou UUID. |
 | `modded_clients` | 17 | não | Registra canais de payload personalizado e tarefas de configuração, envia payloads personalizados, remapeia IDs de registros por conexão, registra itens sem `base` que só clientes com mods exibem, registra blocos que aparecem de outra forma para clientes vanilla e registra entidades cujas dimensões diferem das do seu `template` vanilla. |
-| `session_op` | 18 | não | Sobrescreve os níveis de operador dos jogadores conectados até a desconexão. Um plugin também precisa dela para dar aos jogadores os comandos do Minecraft com `player_set_permissions` onde `require-trusted-plugins=true`. Com `require-trusted-plugins=true`, requer concessão explícita, mesmo para plugins confiáveis. |
+| `session_op` | 18 | não | Sobrescreve os níveis de operador dos jogadores conectados até a desconexão. Um plugin também precisa dela para dar aos jogadores os comandos do Minecraft com `player_set_permissions` onde `require-trusted-plugins=true`. Com `require-trusted-plugins=true`, requer concessão explícita, mesmo para plugins confiáveis. Nesse caso, um provedor de permissões também precisa dela para que seu sim a um comando do Minecraft conte. |
 | `management_rpc` | 19 | não | Registra métodos na API JSON-RPC do servidor de gerenciamento. Os clientes os chamam com o segredo de gerenciamento. |
 | `moderation` | 20 | não | Lê, cria e remove condicionalmente banimentos de jogadores. |
 | `mine_as_player` | 21 | não | Solicita outras ações de mineração no modo sobrevivência depois que o jogador minera um bloco. Com `require-trusted-plugins=true`, requer concessão explícita, mesmo para plugins confiáveis. |
@@ -212,7 +212,7 @@ Um `plugin.wasm` que importe uma destas funções de `calcite_v1` precisa solici
 | `console` | `command_run_console`, `server_set_setting`, `command_run_now` |
 | `net_http` | `async_http` |
 | `sockets` | `async_socket` |
-| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers`, `connection_clicks_by_item`, `connection_use_once`, `connection_resend` |
+| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers`, `connection_clicks_by_item`, `connection_use_once`, `connection_resend`, `connection_resend_chunk` |
 | `auth` | `auth_complete` |
 | `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `custom_payload_channel`, `pack_registry_send`, `channel_open`, `channel_close`, `player_send_payload` |
 | `session_op` | `player_set_op_level`, `player_clear_op_level` |

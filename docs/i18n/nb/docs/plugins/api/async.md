@@ -169,7 +169,7 @@ Holder serveren igjen til en av pluginens operasjoner har et resultat eller en a
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 610 | 1.26 | global, server, live | `hold_tick` | `async_io` | versjonsuavhengig |
+| 610 | 1.27 | global, server, live | `hold_tick` | `async_io` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
@@ -187,7 +187,7 @@ Lytter etter TCP-tilkoblinger. Det første resultatet sier at porten er åpen, m
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 614 | 1.26 | global, server, live | `tcp_listen` | `async_io` | versjonsuavhengig |
+| 614 | 1.27 | global, server, live | `tcp_listen` | `async_io` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
@@ -206,7 +206,7 @@ Ber om et `between`-kall så snart serveren har tid mellom to tick. Å be igjen 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 630 | 1.26 | global, server, live | ingen | `async_io` | versjonsuavhengig |
+| 630 | 1.27 | global, server, live | ingen | `async_io` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_between_ask(uint64_t ctx);
@@ -220,10 +220,29 @@ Hvor mye lenger `between`-kallet kan vare, slik det står i inndataloggen. En pl
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 631 | 1.26 | global, server, live | ingen | `async_io` | versjonsuavhengig |
+| 631 | 1.27 | global, server, live | ingen | `async_io` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_between_left(uint64_t ctx);
 ```
 
 Returnerer antallet. Tiden som er igjen, i mikrosekunder.
+
+## async_hash
+
+Hasher et passord utenfor ticken, siden det å lagre og sjekke et skal ta tid: med Argon2, BCrypt eller PBKDF2. Noen få hasher kjører samtidig, med 256 MiB minne til sammen, og de andre venter på tur. `bad_argument` for en forespørsel som ikke kan leses, eller som ber om mer enn én hash får koste. I net-konteksten kan bare innloggingscallbacken til autentiseringsleverandøren og login-`frame`-kall fra en oversetter-plugin (unntatt `closed` og `accepted`) starte en.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 654 | 1.27 | region, global, net, server, live | ingen | `async_io` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_async_hash(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `request` | `bytes` | En NBT-compound: `algorithm`, én av `argon2d`, `argon2i`, `argon2id`, `bcrypt`, `pbkdf2_sha1`, `pbkdf2_sha256`, `pbkdf2_sha384` og `pbkdf2_sha512`, `password` og `salt`, bytearrayer, `rounds`, hvor mange ganger, og `length`, hvor mange byte som skal gis, 32 når den utelates. Argon2 har også `memory` i KiB, 65536 når den utelates, `lanes`, 1 når den utelates, og bytearrayene `secret` og `data`. |
+| `callback` | `u32` | Callbacknummeret pluginens `on_call` får når den er ferdig. `async_result` har da hashens byte i `data`. |
+
+Resultat: [`handle:async_op`](README.md#handles). Operasjonen.

@@ -57,6 +57,35 @@ pub struct Full {
     pub joins: bool = false
 }
 
+// What a call of a plugin's method swaps for what, if that's all it does with the text it's given. Tools that rename
+// libraries as they're built write names as `me{}lucko`, and a program has one method that undoes it for hundreds of
+// them. So each call is followed by itself, or all of them would be one text that can be anything.
+fn swaps(p: Program, how: CallKind, m: Member) -> (String, String)? {
+    if m.desc != "(Ljava/lang/String;)Ljava/lang/String;" or how != CallKind.Static {
+        return none
+    }
+    let Function(f) = p.exact_target(m.owner, m.name, m.desc) else return none
+    if p.functions[f].body.blocks.len() != 1 or p.functions[f].body.blocks[0].stmts.len() != 1 {
+        return none
+    }
+    let body = p.functions[f].body.copy()
+    let s = body.blocks[0].stmts[0].copy()
+    let Call(_, called, args) = s.op else return none
+    if called.owner != "java/lang/String" or called.name != "replace" or args.len() != 3 or args[0] != Val.Local(0, Kind.R) {
+        return none
+    }
+    if let Return(gives) = body.blocks[0].end {
+        if gives == some(Val.Temp(s.dst, Kind.R)) {
+            if let Text(before) = args[1] {
+                if let Text(after) = args[2] {
+                    return some((body.texts[usize.wrap(before)].copy(), body.texts[usize.wrap(after)].copy()))
+                }
+            }
+        }
+    }
+    return none
+}
+
 impl Full {
     /// What the report says of them, for a server's owner, with their names at the end.
     pub fn said(self) -> String? {
@@ -443,6 +472,8 @@ pub struct Flow {
     /// The library's classes that something finds by their names. Then the texts the code puts together,
     /// and the names it finds with a part that isn't known.
     found_by_name: Set<i32> = Set()
+    /// Those of the plugin's own.
+    own_by_name: Set<i32> = Set()
     pieced: Set<String> = Set()
     pub undecided: SortedMap<String, (String, bool)> = SortedMap()
     /// What `completed` gave, by what it was asked, and whether a name of Minecraft's was one of those.
@@ -1543,6 +1574,15 @@ impl Flow {
                 }
             }
             given.push(at)
+        }
+        if let (before, after) = swaps(p, how, m) {
+            if let at = given[0] {
+                let (from, by) = (self.node(), self.node())
+                self.add(from, Value.Text(before))
+                self.add(by, Value.Text(after))
+                self.step(Does.Replace, [at, from, by], to)
+                return
+            }
         }
         self.read_mapped(p, i, m, args, given, where_at)
         if self.read_saved(p, i, m, args, given, where_at) or self.read_gson(p, i, m, args, given, to, where_at) or self.read_known(p, m, given, to, where_at) or not self.link_call(p, how, m, given, to) {
@@ -2787,9 +2827,21 @@ impl Flow {
     /// Whether the code looks for a library's class by a name it writes itself. One whose name is only
     /// ever asked of the class, as in `Class.forName(value.getClass().getName())`, isn't looked for.
     pub fn is_looked_for(self, p: Program, id: i32) -> bool {
-        if not self.found_by_name.contains(id) {
-            return false
-        }
+        return self.found_by_name.contains(id) and self.is_written(p, id)
+    }
+
+    /// Whether the code says which class it wants, one of the plugin's: as `Part.class`, or by a name as above. The class
+    /// of an object isn't said by that, however well the object is known.
+    pub fn is_said(self, p: Program, id: i32) -> bool {
+        return p.named.contains(id) or (self.own_by_name.contains(id) and self.is_written(p, id))
+    }
+
+    /// How many classes the plugin's code has found by name, for who keeps what `is_said` gave.
+    pub fn found_count(self) -> usize {
+        return self.own_by_name.len() + self.pieced.len()
+    }
+
+    fn is_written(self, p: Program, id: i32) -> bool {
         let name = p.classes[usize.wrap(id)].name.replace("/", ".")
         return self.texts.contains(name) or self.pieced.contains(name)
     }
@@ -3352,6 +3404,7 @@ impl Flow {
         }
         self.add(to, Value.Class(id))
         if let Plugin(k) = p.classes[usize.wrap(id)].origin {
+            self.own_by_name.insert(id)
             // Finding it sets it up.
             p.need_setup(id)
             p.reflected.set_up.insert(id, true)

@@ -1,0 +1,403 @@
+// The parts of a mob's turn that a plugin takes or puts in, and a brain of the plugin's own, against the stand-in host.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bodies.{tag_of}
+import jrt.boxes.{int_box}
+import jrt.classes.{HASH_MAP, LINKED_HASH_SET, MINECRAFT_AMPHIBIOUS_NAVIGATION, MINECRAFT_AMPHIBIOUS_NODE_EVALUATOR, MINECRAFT_ATTRIBUTE_INSTANCE, MINECRAFT_BEHAVIOR, MINECRAFT_BEHAVIOR_STATUS, MINECRAFT_BODY_CONTROL, MINECRAFT_BRAIN, MINECRAFT_BRAIN_DEED, MINECRAFT_FLYING_MOVE_CONTROL, MINECRAFT_FLYING_NAVIGATION, MINECRAFT_LOOK_CONTROL, MINECRAFT_MEMORY_STATUS, MINECRAFT_MOVE_CONTROL, MINECRAFT_MOVE_OPERATION, MINECRAFT_PATH_TYPE, MINECRAFT_SWIMMING_LOOK_CONTROL, MINECRAFT_SWIMMING_MOVE_CONTROL, MINECRAFT_ZOMBIE}
+import jrt.entities.{loaded_ref}
+import jrt.entity_host.{put_entity}
+import jrt.enums_bukkit.{constant, constant_name}
+import jrt.minecraft_attributes as attributes
+import jrt.minecraft_births as births
+import jrt.minecraft_constructors as make
+import jrt.minecraft_handles.{craft_of, get_handle}
+import jrt.maps.{values}
+import jrt.minecraft_hidden as hidden
+import jrt.minecraft_levels.{level_of}
+import jrt.minecraft_minds as minds
+import jrt.minecraft_moving as moving
+import jrt.minecraft_parts as parts
+import jrt.minecraft_registries.{entity_type_with}
+import jrt.object.{new_table, table_put}
+import jrt.outside.{Place}
+import jrt.players.{uuid_of}
+import jrt.vm.{Vm}
+import jrt.worlds.{world_ref}
+import std.nbt.{Tag, parse_snbt}
+
+fn main() {
+    controls()
+    ticked()
+    ways()
+    before_birth()
+    paths()
+    own_brain()
+    long_behavior()
+    a_new_attribute()
+    println("minecraft_parts: all passed")
+}
+
+fn no(vm: mut Vm, _this: Ref) -> i32 ! Thrown {
+    vm.host.clock += 1
+    return 0
+}
+
+fn yes(vm: mut Vm, _this: Ref) -> i32 ! Thrown {
+    vm.host.clock += 1
+    return 1
+}
+
+/// The server with a pig in it, what Minecraft has of the pig, and its level.
+fn ready() -> (Vm, Ref, Ref) {
+    var vm = start()
+    vm.host.add_world(String("minecraft:overworld"), -64, 384)
+    var said = Map<String, Tag>()
+    said.insert(String("state ticking"), Tag.Byte(2))
+    vm.host.worlds[0].chunks.insert((0, 0), said)
+    vm.hooks.has_own_path_finder = no
+    vm.hooks.has_own_prepare = no
+    let pig = put_entity(mut vm.host, "minecraft:pig", Place { world: "minecraft:overworld", x: 3.0, y: 64.0, z: 3.0, yaw: 0.0, pitch: 0.0 }, tag_of("CustomName", Tag.String("Bess")))
+    let craft = loaded_ref(mut vm, pig)
+    let it = get_handle(mut vm, craft)!
+    let world = world_ref(mut vm, "minecraft:overworld")
+    let level = level_of(mut vm, world)!
+    return (vm, it, level)
+}
+
+fn want(vm: mut Vm, what: String) {
+    assert(vm.host.done.any(|line| line.contains(what)), "wanted {what}, it did {vm.host.done}")
+    vm.host.done.clear()
+}
+
+fn tells(vm: mut Vm, mob: Ref, state: str) {
+    let craft = craft_of(mut vm, mob)!
+    let who = uuid_of(vm, craft)!
+    vm.host.bodies.answers.insert("{who.text()} get_state", parse_snbt(state)!)
+}
+
+fn controls() {
+    let (made_vm, pig, _) = ready()
+    var vm = made_vm
+    let its = moving.control(mut vm, MINECRAFT_MOVE_CONTROL, pig)!
+    vm.host.done.clear()
+    parts.move_tick(mut vm, its)!
+    assert(vm.host.done.any(|l| l.starts_with("run ") and l.contains("moves") and not l.contains("as=")), "its own way: {vm.host.done}")
+    let flying = vm.new_object(MINECRAFT_FLYING_MOVE_CONTROL)
+    parts.init_flying(mut vm, flying, pig, 20, true)!
+    parts.move_tick(mut vm, flying)!
+    want(mut vm, "tilt=20 hovers=1b")
+    let swimming = vm.new_object(MINECRAFT_SWIMMING_MOVE_CONTROL)
+    parts.init_swimming(mut vm, swimming, pig, 85, 10, 0.02f32, 0.1f32, true)!
+    parts.move_tick(mut vm, swimming)!
+    want(mut vm, "turn=10")
+    let looks = vm.new_object(MINECRAFT_SWIMMING_LOOK_CONTROL)
+    parts.init_swimming_look(mut vm, looks, pig, 12)!
+    parts.look_tick(mut vm, looks)!
+    want(mut vm, "turn=12")
+    let body = parts.body_control(mut vm, pig)!
+    parts.other_tick(mut vm, "body", body)!
+    want(mut vm, "body")
+    assert(parts.mob_of(mut vm, looks)! == pig, "whose it is")
+
+    tells(mut vm, pig, "\{operation:1,moves_to:[1d,2d,3d,0.5d]\}")
+    let at = parts.operation(mut vm, its)!
+    assert(constant_name(vm, at)! == "MOVE_TO", "on its way")
+    assert(parts.field_x(mut vm, "moves_to", its)! == 1.0 and parts.field_z(mut vm, "moves_to", its)! == 3.0 and parts.field_speed(mut vm, its)! == 0.5, "where to")
+    parts.set_wanted(mut vm, "1", its, 9.5)!
+    assert(vm.host.done.any(|l| l.contains("9.5")) and vm.host.done.any(|l| l.ends_with("operation=1")), "only how high changes: {vm.host.done}")
+    let wait = constant(mut vm, MINECRAFT_MOVE_OPERATION, "WAIT")!
+    parts.set_operation(mut vm, its, wait)!
+    want(mut vm, "operation=0")
+}
+
+fn moved(vm: mut Vm, _this: Ref) ! Thrown {
+    vm.host.done.push("its moves")
+}
+
+fn turned(vm: mut Vm, _this: Ref) ! Thrown {
+    vm.host.done.push("its body")
+}
+
+fn ticked() {
+    let (made_vm, pig, _) = ready()
+    var vm = made_vm
+    vm.hooks.tick_moves = moved
+    vm.hooks.tick_body = turned
+    let moves = vm.new_object(MINECRAFT_MOVE_CONTROL)
+    parts.init_control(mut vm, moves, pig)!
+    vm.host.done.clear()
+    parts.set_move_control(mut vm, pig, moves)!
+    want(mut vm, "moves_itself=0b")
+    assert(moving.control(mut vm, MINECRAFT_MOVE_CONTROL, pig)! == moves, "the one that was put there")
+    let looks = moving.control(mut vm, MINECRAFT_LOOK_CONTROL, pig)!
+    parts.set_look_control(mut vm, pig, looks)!
+    assert(vm.host.done.is_empty(), "its own is its own: {vm.host.done}")
+    let had = parts.body_control(mut vm, pig)!
+    let body = vm.new_object(MINECRAFT_BODY_CONTROL)
+    parts.init_control(mut vm, body, pig)!
+    parts.set_body_control(mut vm, pig, body)!
+    want(mut vm, "turns_body=0b")
+    assert(vm.tickers.len() == 1, "once a tick")
+    vm.tickers[0](mut vm)
+    assert(vm.host.done.join(" ").contains("its moves its body"), "both: {vm.host.done}")
+    vm.host.done.clear()
+    parts.set_body_control(mut vm, pig, had)!
+    want(mut vm, "turns_body=1b")
+    vm.tickers[0](mut vm)
+    assert(not vm.host.done.contains("its body"), "the server turns it again")
+}
+
+// What a plugin's evaluator says as it's asked.
+fn even(vm: mut Vm, _this: Ref, region: Ref, mob: Ref) ! Thrown {
+    assert(region != NULL, "it has a place to look at")
+    let walkable = try constant(mut vm, MINECRAFT_PATH_TYPE, "WALKABLE")
+    try parts.set_cost(mut vm, mob, walkable, 0.0)
+}
+
+fn own_finder(vm: mut Vm, this: Ref, _most: i32) -> Ref ! Thrown {
+    let with = vm.new_object(MINECRAFT_AMPHIBIOUS_NODE_EVALUATOR)
+    try parts.set_evaluator(mut vm, this, with)
+    return NULL
+}
+
+fn ways() {
+    let (made_vm, pig, level) = ready()
+    var vm = made_vm
+    let itself = moving.navigation(mut vm, pig)!
+    let wings = vm.new_object(MINECRAFT_FLYING_NAVIGATION)
+    parts.init_navigation(mut vm, wings, pig, level)!
+    vm.host.done.clear()
+    parts.set_may(mut vm, "floats", wings, true)!
+    assert(vm.host.done.is_empty() and parts.may(mut vm, "floats", wings)!, "nothing before it's the pig's: {vm.host.done}")
+    parts.set_navigation(mut vm, pig, wings)!
+    assert(vm.host.done.any(|l| l.contains("gets_about") and l.contains("flying")) and vm.host.done.any(|l| l.contains("floats=1b")), "it flies: {vm.host.done}")
+    assert(moving.navigation(mut vm, pig)! == wings, "the one that was put there")
+    vm.host.done.clear()
+    parts.set_navigation(mut vm, pig, itself)!
+    want(mut vm, "own")
+    assert(moving.navigation(mut vm, pig)! != wings, "its own again")
+
+    vm.hooks.has_own_path_finder = yes
+    vm.hooks.own_path_finder = own_finder
+    vm.hooks.has_own_prepare = yes
+    vm.hooks.own_prepare = even
+    let both = vm.new_object(MINECRAFT_AMPHIBIOUS_NAVIGATION)
+    parts.init_navigation(mut vm, both, pig, level)!
+    parts.set_navigation(mut vm, pig, both)!
+    assert(vm.host.done.any(|l| l.contains("amphibious") and l.contains("walkable")), "as it asks: {vm.host.done}")
+    assert(not vm.host.done.any(|l| l.contains("path_costs")), "only while it looks for a path")
+    vm.host.done.clear()
+    let water = constant(mut vm, MINECRAFT_PATH_TYPE, "WATER_BORDER")!
+    parts.set_cost(mut vm, pig, water, -1.0)!
+    assert(vm.host.done.any(|l| l.contains("path_costs") and l.contains("water_border")), "for good: {vm.host.done}")
+}
+
+fn before_birth() {
+    let (made_vm, _, level) = ready()
+    var vm = made_vm
+    vm.hooks.has_own_tick = no
+    vm.hooks.has_own_step_up = no
+    vm.hooks.has_own_step = no
+    vm.hooks.has_own_travel = no
+    vm.hooks.has_own_hurt = no
+    vm.hooks.has_own_death = no
+    vm.hooks.has_own_ambient = no
+    vm.hooks.has_own_step_sound = no
+    vm.hooks.has_own_goals = no
+    vm.hooks.has_own_click = no
+    vm.hooks.has_own_mob_click = no
+    vm.hooks.has_own_mount = no
+    vm.hooks.has_own_stay = no
+    vm.hooks.has_own_far = no
+    vm.hooks.has_own_cry = no
+    vm.hooks.has_own_thoughts = no
+    vm.hooks.has_own_step_on = no
+    vm.hooks.has_own_pushed = no
+    vm.hooks.has_own_tags = no
+    vm.hooks.has_own_move = no
+    vm.hooks.has_own_portal_use = no
+    vm.hooks.has_own_portal_wait = no
+    vm.hooks.has_own_portal = no
+    vm.hooks.has_own_save_riding = no
+    vm.hooks.has_own_save = no
+    vm.hooks.has_own_saved = no
+    vm.hooks.has_own_harm = no
+    vm.hooks.has_own_proof = no
+    vm.hooks.has_own_blow = no
+    let one = vm.new_object(MINECRAFT_ZOMBIE)
+    let kind = entity_type_with(mut vm, "minecraft:zombie")
+    make.init_alive(mut vm, one, kind, level)!
+    births.snap_to(mut vm, one, 8.5, 64.0, 8.5, 0.0f32, 0.0f32)!
+    let wings = vm.new_object(MINECRAFT_FLYING_NAVIGATION)
+    parts.init_navigation(mut vm, wings, one, level)!
+    parts.set_navigation(mut vm, one, wings)!
+    let lava = constant(mut vm, MINECRAFT_PATH_TYPE, "LAVA")!
+    parts.set_cost(mut vm, one, lava, 8.0)!
+    assert(not vm.host.done.any(|l| l.contains("gets_about") or l.contains("path_costs")), "it's in no world yet: {vm.host.done}")
+    assert(births.add_entity(mut vm, level, one)!, "it comes into the world")
+    assert(vm.host.done.any(|l| l.contains("gets_about") and l.contains("flying")) and vm.host.done.any(|l| l.contains("path_costs") and l.contains("lava")), "now it's told: {vm.host.done}")
+}
+
+fn paths() {
+    let (made_vm, pig, _) = ready()
+    var vm = made_vm
+    let craft = craft_of(mut vm, pig)!
+    let who = uuid_of(vm, craft)!
+    vm.host.bodies.answers.insert("{who.text()} get_path", parse_snbt("\{nodes:[I;3,64,3,4,64,3,5,64,3],next:1,reached:1b\}")!)
+    let its = moving.navigation(mut vm, pig)!
+    let path = moving.get_path(mut vm, its)!
+    moving.advance(mut vm, path)!
+    want(mut vm, "path_next=2")
+    assert(moving.next_node_index(vm, path)! == 2, "one further")
+    let other = moving.path_to(mut vm, its, 5.0, 64.0, 3.0, 0)!
+    vm.host.done.clear()
+    moving.advance(mut vm, other)!
+    assert(vm.host.done.is_empty() and moving.next_node_index(vm, other)! == 2, "one that nobody is on: {vm.host.done}")
+}
+
+// A behavior of the plugin's: `clock` says how it is, 1 for going on.
+fn is_at(vm: mut Vm, _this: Ref) -> Ref ! Thrown {
+    let name = if vm.host.done.contains("began") and not vm.host.done.contains("ended") { "RUNNING" } else { "STOPPED" }
+    return try constant(mut vm, MINECRAFT_BEHAVIOR_STATUS, name)
+}
+
+fn tries(vm: mut Vm, _this: Ref, _level: Ref, _entity: Ref, _time: i64) -> i32 ! Thrown {
+    vm.host.done.push("began")
+    return 1
+}
+
+fn goes(vm: mut Vm, _this: Ref, _level: Ref, _entity: Ref, _time: i64) ! Thrown {
+    vm.host.done.push("went on")
+}
+
+fn ends(vm: mut Vm, _this: Ref, _level: Ref, _entity: Ref, _time: i64) ! Thrown {
+    vm.host.done.push("ended")
+}
+
+fn first(vm: mut Vm, pair: Ref) -> Ref ! Thrown {
+    vm.host.clock += 1
+    return try vm.get_r(pair, 0)
+}
+
+fn second(vm: mut Vm, pair: Ref) -> Ref ! Thrown {
+    vm.host.clock += 1
+    return try vm.get_r(pair, 1)
+}
+
+fn own_brain() {
+    let (made_vm, pig, level) = ready()
+    var vm = made_vm
+    vm.hooks.behavior_status = is_at
+    vm.hooks.behavior_try = tries
+    vm.hooks.behavior_go_on = goes
+    vm.hooks.behavior_stop = ends
+    vm.hooks.pair_first = first
+    vm.hooks.pair_second = second
+    let brain = vm.new_object(MINECRAFT_BRAIN)
+    minds.init_brain(vm, brain)!
+    // Any object with two places does for a pair.
+    let pair = vm.new_object(MINECRAFT_BRAIN_DEED)
+    let one = int_box(mut vm, 1)
+    let does = vm.new_object(MINECRAFT_BEHAVIOR)
+    vm.put_r(pair, 0, one)
+    vm.put_r(pair, 1, does)
+    let pairs = vm.new_list([pair])
+    let nothing = new_table(mut vm, LINKED_HASH_SET, true)
+    let core = minds.activity(mut vm, "CORE")
+    let idle = minds.activity(mut vm, "IDLE")
+    assert(minds.activity(mut vm, "CORE") == core and core != idle, "one of each")
+    minds.add_activity(mut vm, brain, idle, pairs, nothing, nothing)!
+    vm.host.done.clear()
+    minds.tick(mut vm, brain, level, pig)!
+    assert(vm.host.done.is_empty(), "it isn't at that: {vm.host.done}")
+    minds.set_now(mut vm, brain, core)!
+    assert(not minds.is_active(mut vm, brain, core)!, "nothing to do for that")
+    minds.set_usual(mut vm, brain, idle)!
+    minds.use_usual(mut vm, brain)!
+    assert(minds.is_active(mut vm, brain, idle)!, "the usual one")
+    minds.tick(mut vm, brain, level, pig)!
+    minds.tick(mut vm, brain, level, pig)!
+    assert(vm.host.done.join(" ") == "began went on went on", "begun once: {vm.host.done}")
+    minds.stop_all(mut vm, brain, level, pig)!
+    assert(vm.host.done.pop() == some("ended"), "stopped: {vm.host.done}")
+    minds.no_behaviors(mut vm, brain)!
+    vm.host.done.clear()
+    minds.tick(mut vm, brain, level, pig)!
+    assert(vm.host.done.is_empty(), "nothing left: {vm.host.done}")
+
+    // The mob's own is the server's.
+    let its = moving.part(mut vm, MINECRAFT_BRAIN, pig)!
+    minds.tick(mut vm, its, level, pig)!
+    assert(vm.host.done.is_empty(), "in its own turn: {vm.host.done}")
+    minds.stop_all(mut vm, its, level, pig)!
+    want(mut vm, "behaving=0b")
+    if let ok = minds.set_now(mut vm, its, core) { panic("not the plugin's to say") }
+}
+
+fn late(vm: mut Vm, this: Ref, time: i64) -> i32 ! Thrown {
+    vm.host.clock += 1
+    return if try minds.is_late(vm, this, time) { 1 } else { 0 }
+}
+
+fn may(vm: mut Vm, _this: Ref, _level: Ref, _entity: Ref) -> i32 ! Thrown {
+    vm.host.done.push("asked")
+    return 1
+}
+
+fn still(vm: mut Vm, _this: Ref, _level: Ref, _entity: Ref, _time: i64) -> i32 ! Thrown {
+    vm.host.done.push("still")
+    return 1
+}
+
+fn stops(vm: mut Vm, this: Ref, level: Ref, entity: Ref, time: i64) ! Thrown {
+    try minds.do_stop(mut vm, this, level, entity, time)
+}
+
+fn long_behavior() {
+    let (made_vm, pig, level) = ready()
+    var vm = made_vm
+    vm.hooks.behavior_late = late
+    vm.hooks.behavior_may = may
+    vm.hooks.behavior_still = still
+    vm.hooks.behavior_begins = goes
+    vm.hooks.behavior_ticks = goes
+    vm.hooks.behavior_ends = ends
+    vm.hooks.behavior_stop = stops
+    let one = vm.new_object(MINECRAFT_BEHAVIOR)
+    let needs = new_table(mut vm, HASH_MAP, false)
+    let walk = minds.memory_type(mut vm, "WALK_TARGET")
+    let known = constant(mut vm, MINECRAFT_MEMORY_STATUS, "REGISTERED")!
+    _ = table_put(mut vm, needs, walk, known)!
+    vm.hooks.values = values
+    minds.init_for(mut vm, one, needs, 10)!
+    let before = minds.status(mut vm, one)!
+    assert(constant_name(vm, before)! == "STOPPED", "not begun")
+    assert(minds.try_start(mut vm, one, level, pig, 100)!, "it begins")
+    let now = minds.status(mut vm, one)!
+    assert(constant_name(vm, now)! == "RUNNING", "going on")
+    vm.host.done.clear()
+    minds.go_on(mut vm, one, level, pig, 110)!
+    assert(vm.host.done.join(" ") == "still went on", "its tenth tick: {vm.host.done}")
+    vm.host.done.clear()
+    minds.go_on(mut vm, one, level, pig, 111)!
+    assert(vm.host.done.join(" ") == "ended", "its time is up: {vm.host.done}")
+    let after = minds.status(mut vm, one)!
+    assert(constant_name(vm, after)! == "STOPPED", "over")
+}
+
+fn a_new_attribute() {
+    let (made_vm, pig, _) = ready()
+    var vm = made_vm
+    let speed = attributes.named(mut vm, "FLYING_SPEED")
+    let one = vm.new_object(MINECRAFT_ATTRIBUTE_INSTANCE)
+    attributes.init_instance(mut vm, one, speed, NULL)!
+    attributes.put_base(mut vm, one, 0.6)!
+    assert(attributes.base(mut vm, one)! == 0.6 and attributes.value(mut vm, one)! == 0.6, "what it was given")
+    let map = hidden.attributes(mut vm, pig)!
+    let table = attributes.table(mut vm, map)!
+    assert(not attributes.table_has(mut vm, table, speed)!, "a pig doesn't fly")
+    _ = attributes.put_in_table(mut vm, table, speed, one)!
+    assert(attributes.table_has(mut vm, table, speed)! and attributes.base_of_living(mut vm, pig, speed)! == 0.6, "now it does")
+    attributes.put_base(mut vm, one, 0.7)!
+    assert(attributes.base_of_living(mut vm, pig, speed)! == 0.7, "and that one is its own")
+}

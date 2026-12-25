@@ -15,7 +15,7 @@ import registry.builtin.{builtin_entries}
 import registry.registries.{Registries}
 import rig.registries.{load_vanilla}
 import server.level.{Level, SPAWN_RADIUS}
-import test.cal_2849.{ask_before, asked, flat_level, flat_level_over, kinds, make_level, state}
+import test.cal_2849.{ask_before, asked, flat_level, flat_level_over, flat_level_under, kinds, make_level, state}
 import world.attributes.{Wearing}
 import world.block_flags.{state_flags}
 import world.block_level.{MovingPiston, Openers, SHULKER_CLOSED, SHULKER_CLOSING, SHULKER_OPENED, SHULKER_OPENING}
@@ -29,7 +29,7 @@ import world.entities.{Entities, StackSizes}
 import world.experience_orb.{Follower}
 import world.falling_block.{FallingBlock}
 import world.game_events.{post}
-import world.inside.{Acted}
+import world.inside.{Acted, InsideFacts, Movement, inside_told_for}
 import world.item_entity.{ItemEntity}
 import world.item_tracker.{Tracker as ItemTracker}
 import world.level_writer.{UPDATE_ALL}
@@ -724,6 +724,12 @@ fn slimes(w: World, r: Registries) {
     check(beside > 0u64, String("no slime ticks quickly beside a built chunk"))
     var over = ticking(flat_level_over(w.f, r, 3053, state(w.f, "water")))
     _ = slimes_in(w, mut over, "water", 90, [1, 2, 4], true)
+    // Thrown up against a roof, and beside a chunk's edge without a step to take.
+    var under = ticking(flat_level_under(w.f, r, 3053, -54))
+    _ = slimes_in(w, mut under, "roof", 20, [1], false)
+    var still = ticking(flat_level(w.f, r, 3053))
+    let (at_rest, _, _, _) = slimes_in(w, mut still, "still", 40, [1], false)
+    check(at_rest > 0u64, String("no slime that can't walk ticks quickly"))
     println("ok slimes")
 }
 
@@ -751,8 +757,10 @@ fn slimes_in(w: World, level: mut Level, name: str, rounds: i64, sizes: List<i32
             level.place = TickPlace {}
         }
         let (spread, least) = if corner { (2.0, 1.0) } else { (36.0, 10.0) }
-        let y = if corner { -58.0 } else { -60.0 }
-        let (x, z) = (random.next_double() * spread - least, random.next_double() * spread - least)
+        let y = if corner { -58.0 } else if name == "roof" { -59.9 } else { -60.0 }
+        let (rx, rz) = (random.next_double() * spread - least, random.next_double() * spread - least)
+        // Its box within 1.0E-7 of a block's edge, a block from its chunk's.
+        let (x, z) = if name == "still" { (17.26, 8.5) } else { (rx, rz) }
         let size = sizes[usize.wrap(random.next_int_below(i32.wrap(sizes.len())))]
         var ran = List<List<String>>()
         for fast in [false, true] {
@@ -761,9 +769,15 @@ fn slimes_in(w: World, level: mut Level, name: str, rounds: i64, sizes: List<i32
             var slime = Mob.made(lf, facts, SLIME, kind, 1, round + 1, x, y, z)
             slime.set_slime_size(size, true)
             slime.living.snap_to(x, y, z, 0.0f32, 0.0f32)
+            if name == "roof" {
+                slime.living.body.vy = 2.8
+            } else if name == "still" {
+                slime.living.attributes.set_base(lf.movement_speed, 0.0)
+            }
             es.add_mob(slime)
             var lines = List<String>()
-            for i in 0i64..60 {
+            // Under the roof till it would fall and die.
+            for i in 0i64..if name == "roof" { 8i64 } else { 60i64 } {
                 ask_before(level, round * 100 + i)
                 if corner {
                     var asks = LegacyRandom.new(round * 100 + i)
@@ -795,6 +809,49 @@ fn slimes_in(w: World, level: mut Level, name: str, rounds: i64, sizes: List<i32
     }
     println("slimes, {name}: {quick} quick ticks of {ticks}, {biomes[0]} ask for a biome")
     return (quick, ticks, biomes[0], biomes[1])
+}
+
+// A length from -1.5 to 1.5.
+fn some_way(random: mut LegacyRandom) -> f64 {
+    return random.next_double() * 3.0 - 1.5
+}
+
+// What a move through the air over the corner of 4 chunks asks for: the same as block by block, which it's done
+// by for the debug view, whichever chunks are remembered (CAL-3242).
+fn inside_in_order(w: World, r: Registries) {
+    let facts = InsideFacts.new(w.f)
+    var level = ticking(flat_level(w.f, r, 3242))
+    var random = LegacyRandom.new(3242i64)
+    var loads = 0
+    for round in 0i64..20000 {
+        let from = (some_way(mut random), -50.0 + some_way(mut random), some_way(mut random))
+        // Straight down, as things fall, half of the time.
+        let down = random.next_int_below(2) == 0
+        let step = (if down { 0.0 } else { some_way(mut random) }, some_way(mut random), if down { 0.0 } else { some_way(mut random) })
+        let to = (from.0 + step.0, from.1 + step.1, from.2 + step.2)
+        let moves: List<Movement> = [Movement { from: from, to: to, asked: if random.next_int_below(4) == 0 { none } else { some(step) } }]
+        let width = [0.25f32, 0.98f32, 2.04f32][usize.wrap(random.next_int_below(3))]
+        var ran = List<String>()
+        for by_block in [true, false] {
+            level.clear_reads()
+            var asks = LegacyRandom.new(round)
+            for _ in 0..4 {
+                _ = level.collision_state(asks.next_int_below(3) * 16 - 32, -60, asks.next_int_below(3) * 16 - 32)
+            }
+            level.clear_pending_chunk_tickets()
+            // As a level does before it ticks what is in a chunk.
+            level.prime_chunk(i32.saturate(to.0.floor()) >> 4, i32.saturate(to.2.floor()) >> 4)
+            let (inside, _) = inside_told_for(w.f, facts, level, moves, width, width, 0.0, by_block)
+            check(inside.is_empty(), String("something's in the air"))
+            ran.push(asked(level))
+        }
+        check(ran[0] == ran[1], "round {round}, {width} across from {from} by {step}:\n{ran[1]}\nand block by block\n{ran[0]}")
+        if not ran[0].contains("pending=[]") {
+            loads += 1
+        }
+    }
+    check(loads > 2000, "only {loads} moves load a chunk")
+    println("ok inside in order, {loads} of 20000 load a chunk")
 }
 
 // Sand that falls onto the ground at `x`, `z`, ticked by its `way`, step by step, by itself, or among many
@@ -1038,6 +1095,7 @@ pub fn main() {
     one_by_one(w, r)
     in_the_rain(w, r)
     asks_in_order(w, r)
+    inside_in_order(w, r)
     slimes(w, r)
     over_edges(w, r)
     rest_over_edges(w, r)

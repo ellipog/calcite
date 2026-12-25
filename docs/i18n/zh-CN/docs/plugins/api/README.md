@@ -7,7 +7,7 @@ description: calcite_v1 插件 ABI，由唯一定义 plugins/api/v1/calcite_v1.t
 
 由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
 
-版本 1.26，来源为 [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)。设计见 [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md)（D2274）。
+版本 1.27，来源为 [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)。设计见 [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md)（D2274）。
 
 Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v1_bind` 的宿主表调用，WASM 插件从 `calcite_v1` 模块导入相同的函数。参数仅为普通 C 和 WASM 值：整数、浮点数、64 位句柄、上下文令牌，以及指向插件自身内存的指针与长度对。
 
@@ -175,7 +175,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `raw_packets` | 15 | 否 | 读取、修改和取消客户端收发的原始数据包，发送原始数据包并更改握手。 |
 | `auth` | 16 | 否 | 作为身份验证提供器决定是否允许登录，或让玩家以其他名称或 UUID 加入。 |
 | `modded_clients` | 17 | 否 | 注册自定义载荷通道和配置任务、发送自定义载荷、按连接重新映射注册表 ID、注册只有模组客户端才能显示的无 `base` 物品、注册原版客户端看到的外观与服务端不同的方块，以及注册尺寸与原版 `template` 不同的实体。 |
-| `session_op` | 18 | 否 | 覆盖在线玩家的管理员等级，直至断开连接。在 `require-trusted-plugins=true` 的服务器上，用 `player_set_permissions` 给予玩家 Minecraft 的命令也需要它。设为 `require-trusted-plugins=true` 时，即使是受信任的插件也需要显式授权。 |
+| `session_op` | 18 | 否 | 覆盖在线玩家的管理员等级，直至断开连接。在 `require-trusted-plugins=true` 的服务器上，用 `player_set_permissions` 给予玩家 Minecraft 的命令也需要它。设为 `require-trusted-plugins=true` 时，即使是受信任的插件也需要显式授权。此时，权限提供者对 Minecraft 命令的授予也需要它才有效。 |
 | `management_rpc` | 19 | 否 | 在管理服务器的 JSON-RPC API 中注册方法；客户端使用管理密钥调用它们。 |
 | `moderation` | 20 | 否 | 读取、创建和有条件地解除玩家封禁。 |
 | `mine_as_player` | 21 | 否 | 玩家挖掘方块后，请求以该玩家的身份在生存模式下继续挖掘。设为 `require-trusted-plugins=true` 时，即使是受信任的插件也需要显式授权。 |
@@ -212,7 +212,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `console` | `command_run_console`, `server_set_setting`, `command_run_now` |
 | `net_http` | `async_http` |
 | `sockets` | `async_socket` |
-| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers`, `connection_clicks_by_item`, `connection_use_once`, `connection_resend` |
+| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers`, `connection_clicks_by_item`, `connection_use_once`, `connection_resend`, `connection_resend_chunk` |
 | `auth` | `auth_complete` |
 | `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `custom_payload_channel`, `pack_registry_send`, `channel_open`, `channel_close`, `player_send_payload` |
 | `session_op` | `player_set_op_level`, `player_clear_op_level` |

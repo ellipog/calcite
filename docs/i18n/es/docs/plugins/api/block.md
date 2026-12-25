@@ -360,7 +360,7 @@ El bioma, la luz, las señales de redstone y el clima de un bloque, y si un esta
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 582 | 1.26 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 582 | 1.27 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -380,7 +380,7 @@ Le hace algo a un bloque como lo hace el juego, cuando termina el paso que hizo 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 583 | 1.26 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+| 583 | 1.27 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
@@ -390,7 +390,7 @@ int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_pt
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | El mundo. |
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | La posición, en esta región. |
-| `act` | `bytes` | Un compound NBT cuyo `act` dice qué. `break` lo rompe con el objeto `tool`, que se puede omitir, y deja el fluido que contenía: con lo que suelta para esa herramienta si `drop` es 1, sus partículas y su sonido si lo es `effect`, y su experiencia si lo es `experience`. `meal` usa polvo de hueso en el lado `face`: 0 abajo, 1 arriba, 2 norte, 3 sur, 4 oeste, 5 este. `tick`, `random_tick` y `fluid_tick` le hacen un tick. `data` da a su entidad de bloque todos los datos de `data` en lugar de los que tiene. `event` muestra ahí el evento de nivel `event`, con `data` como su dato, o con la canción del disco `record`. `biome` le da el bioma cuya entrada de registro es `biome`. `work` hace que haga aquello para lo que sirve, según `what`: `ring` toca una campana por su lado `face`, `play` y `stop` inician y detienen el disco de un tocadiscos, `eject` lo expulsa, `bloom` hace que un catalizador de sculk extienda `charge` de sculk, 32000 como máximo, desde el lugar `at`, un array de int con x, y y z, `shriek` hace que un chillador de sculk avise al jugador `by`, y `wobble` hace que una vasija decorada se tambalee como cuando entra algo, o con `face` 1 como cuando no entra nada. `by` es el identificador de una entidad y puede omitirse para una campana. `lid` mantiene abierta la tapa de un cofre, un barril o una caja de shulker si `open` es 1, como si un jugador más lo tuviera abierto, y la suelta si es 0. `neighbor` le avisa de que el bloque de al lado, que estaba en el estado `state`, ha cambiado. `place` hace lo que hace al ponerse en lugar del estado `state`. |
+| `act` | `bytes` | Un compound NBT cuyo `act` dice qué. `break` lo rompe con el objeto `tool`, que se puede omitir, y deja el fluido que contenía: con lo que suelta para esa herramienta si `drop` es 1, sus partículas y su sonido si lo es `effect`, y su experiencia si lo es `experience`. `meal` usa polvo de hueso en el lado `face`: 0 abajo, 1 arriba, 2 norte, 3 sur, 4 oeste, 5 este. `tick`, `random_tick` y `fluid_tick` le hacen un tick. `data` da a su entidad de bloque todos los datos de `data` en lugar de los que tiene. `event` muestra ahí el evento de nivel `event`, con `data` como su dato, o con la canción del disco `record`. `biome` le da el bioma cuya entrada de registro es `biome`. `work` hace que haga aquello para lo que sirve, según `what`: `ring` toca una campana por su lado `face`, `play` y `stop` inician y detienen el disco de un tocadiscos, `eject` lo expulsa, `bloom` hace que un catalizador de sculk extienda `charge` de sculk, 32000 como máximo, desde el lugar `at`, un array de int con x, y y z, `shriek` hace que un chillador de sculk avise al jugador `by`, y `wobble` hace que una vasija decorada se tambalee como cuando entra algo, o con `face` 1 como cuando no entra nada. `by` es el identificador de una entidad y puede omitirse para una campana. `lid` mantiene abierta la tapa de un cofre, un barril o una caja de shulker si `open` es 1, como si un jugador más lo tuviera abierto, y la suelta si es 0. `neighbor` le avisa de que el bloque de al lado, que estaba en el estado `state`, ha cambiado. `place` hace lo que hace al ponerse en lugar del estado `state`. `placed` hace lo que hace una vez colocado con el objeto `item`, que se puede omitir: poner la otra mitad de una cama o una puerta, o que un repetidor mire su entrada. |
 
 Devuelve 0 si la operación se completa correctamente.
 
@@ -400,7 +400,7 @@ Lo que soltaría un bloque si se rompiera, sin romperlo. Lo que depende del azar
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 584 | 1.26 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 584 | 1.27 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
@@ -421,7 +421,7 @@ El contorno de un estado de bloque, tal como lo ve un jugador que lo mira. `bloc
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 590 | 1.26 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 590 | 1.27 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -441,7 +441,7 @@ Hace lo que haría fijar con `flags` el bloque que ya está ahí, sin fijarlo, a
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 623 | 1.26 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+| 623 | 1.27 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);

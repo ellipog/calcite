@@ -28,7 +28,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-I strikt läge får en plugin vars id står i `trusted-plugins` varje behörighet den ber om utom `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` och `protect_mining`, som fortfarande kräver uttryckliga tilldelningar. Behörighetstilldelningar är ingen sandlåda för native kod. [Referensen](api/README.md#capabilities) listar vilka behörigheter som beviljas på begäran.
+I strikt läge får en plugin vars id står i `trusted-plugins` varje behörighet den ber om utom `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` och `protect_mining`, som fortfarande kräver uttryckliga tilldelningar. Behörighetstilldelningar är ingen sandlåda för native kod. [Referensen](api/README.md#capabilities) listar vilka behörigheter som beviljas på begäran. Med `require-trusted-plugins=true` räknas en behörighetsleverantörs ja till ett av Minecrafts kommandon bara om pluginen också har `session_op`, medan ett nej alltid räknas.
 
 En plugin som ber om en behörighet den inte får laddas ändå. Konsolen namnger vad den inte fick, `has_capability` returnerar false för den, och varje funktion som behöver den returnerar `missing_capability`. En [omladdning](reloading.md) vars nya version skulle få andra behörigheter nekas, så ändringen kräver en omstart.
 
@@ -104,6 +104,8 @@ Ett anrop till en lagringsplugin om världen den har får minst 10 sekunder i ve
 - **WebAssembly.** Bränslet räknar instruktioner, 2 000 000 för varje millisekund budget, så en skenande loop stoppas vid samma instruktion på varje maskin. Motorn kontrollerar också tiden varje millisekund och stoppar ett anrop ungefär 1 ms efter att det passerat hela sin budget eller sin gräns i verklig tid (16 ms på Windows). Ett anrop som slutar över det som dess tick hade kvar kraschar när det returnerar. Ett plugin med [`hold_tick`](#plugins-that-may-be-slow) räknar inget bränsle, eftersom räkningen tar mellan en tredjedel och hälften av dess tid. Då är det bara tiden som stoppar det, och dess `sense`-anrop i `mob_ai` körs när det är deras tur, inte i förväg på en arbetare. Det räknar ändå bränsle när servern spelar in sina indata (`record-inputs`) eller spelar upp en logg.
 
 En plugin som består av flera, till exempel ett paket med konverterade plugins, kan med `part_running(name)` säga vilken av dem som körs från den punkten i anropet. Om anropet stoppas eller misslyckas anger loggen och rapporten den delen, och den som tog mest av anropets tid om det är en annan.
+
+En plugin som kontrollerar vilka som får spela, till exempel en som ber spelarna om ett lösenord, säger till om det med `guards_logins(name, on)`. Om den går av, på grund av sina fel eller för att den säger det själv, får loggen och operatörerna veta att ingens inloggning kontrolleras, eller vilken annan plugin som fortfarande gör det. Utan en proxy som vidarebefordrar spelare släpper en server i offlineläge då in vem som helst under vilket namn som helst, och det säger raden också.
 
 ## Minne {#memory}
 

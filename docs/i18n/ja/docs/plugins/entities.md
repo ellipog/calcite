@@ -124,7 +124,7 @@ import calcite.attrs.{command, plugin}
 import calcite.kit.{Source, Text, from_bytes, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.26")
+@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.27")
 pub struct StrikePlugin {
     strike: Strike
 }
@@ -187,6 +187,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `ride` | 何かに乗せるか、降ろします。できないときは `conflict` を返します。 | `on`。降ろすときは何も入れません。 |
 | `state` | していることを変更します。 | 0 か 1 の `sneaking`、`sprinting`、`gliding`、`swimming`、`jumping`、`glowing`、`invisible`、雷の `visual_only`。ブロックを通り抜けさせる `no_physics` (プレイヤーでは次のティックまで)。`no_damage_ticks`、`last_damage`、`attack_ticks`、`arrows`、`stingers`。3 つの数のリストで表した動きの `velocity` (攻撃のイベントの中で設定すると、攻撃による押し出しがそれに加わります)。そして[状態の語](#states)にある語。 |
 | `swing` | 手を振ります。 | `hand`。 |
+| `sight_range` | その距離から見えるようにします。プレイヤーの視界を超えることはなく、チャンクがアンロードされるまで続きます。`blocks` がなければ種類ごとの距離に戻ります。 | `blocks`。 |
 | `event`、`animate`、`hurt_look` | 見ている人に、エンティティイベント、アニメーション、またはダメージを受けたときの赤い揺れを見せます。 | `event`、`action`、または `yaw`。 |
 | `by_default` | どのプラグインも表示や非表示を決めていないプレイヤーに見えるかどうか。エンティティと一緒に保存されます。見え方が変わったプレイヤーの UUID を、参加した順に `changed` で返します。 | 0 か 1 の `on`。 |
 | `target`、`attack` | モブに何かを狙わせるか、1 回攻撃させます。 | `to`。`target` で省略すると、狙うのをやめます。 |
@@ -213,6 +214,10 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `goal` | プラグイン自身が動かすゴールのために、モブのゴールの中に場所を取ります。`wants` で操作を持っている間、`priority` の数がより大きいゴールはその操作を得られません。 | プラグインが選ぶ番号 `id`、`priority`、`controls`、`wants`。`gone` で場所を手放します。`firm` は、動いている間ほかのゴールに操作を取らせません。`name` を付けると、`PanicGoal` のような Minecraft 自身のゴールになり、サーバーが動かします。`speed`、`interval`、`chance`、`distance`、`up`、`within`、`of` と、はい・いいえの `level`、`checks_idle`、`follows_unseen`、`alerts`、`must_see` から作られます。`of` は探す種類のリストで、`mobs` はすべてです。 |
 | `move` | 途中のブロックが許すところまで、モブをすぐに動かします。 | 3 つの double の `by`。 |
 | `travel` | モブを自身の tick と同じように、`speed` に従って水中や空中で、段差も上りながら動かします。 | 3 つの double の `by`。横、上、前の順です。 |
+| `jump` | モブを、どこにいてもその種類のやり方で地面から跳ばせます。 | |
+| `run` | モブの番の一部を今すぐ実行します。`NoAI` で AI を切り、自分で動かすプラグイン向けで、あとに `travel` を使います。 | `part`: `navigation`、`moves`、`look`、`jump`、`body` のいずれか。`as` を付けると、その種類のやり方の代わりに、`moves` は `walking`、`flying`（`tilt` と `hovers`）、`swimming`（`tilt`、`turn`、`in_water`、`out_of_water`、`held_up`）として、`look` は `walking` か `swimming`（`turn`）として動きます。 |
+| `gets_about` | 読み込み直されるまで、モブにその種類とは別のやり方で道を探させます。今の経路は捨てます。 | `way`: `ground`、`flying`、`swimming`、`amphibious`、`climbing` のいずれか。`costs` は道を探すときの経路の種類ごとのコストで、たとえば `{walkable: 0.0f}` です。 `way` を `own` にすると、その種類本来の動き方に戻ります。 |
+| `path_costs` | 読み込み直されるまで、経路の種類ごとのモブにとってのコストを変えます。 | `costs`: `water_border` などの経路の種類と float の compound。0 未満ならそこを避けます。 |
 
 プレイヤー用のもの：
 
@@ -275,6 +280,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_data` | エンティティの保存データ。 | 一部だけ必要なら、リスト `keys`。 |
 | `get_state` | [状態の語](#states)のうち、それが持つもの。 | 語のリスト `of`。 |
 | `get_synced` | クライアントが持つ値ごとのバイト配列 `values`。順に、値の ID、既定値と違えば 1、同じなら 0、続いて `set_entity_data` と同じ形のシリアライザーの ID と値。 | |
+| `get_sight_range` | どれだけ離れて見えるか（ブロック単位）。`blocks` はそれ自体の距離、`reach` は乗っているものも含めた距離です。まだ追跡されていなければ空です。 | |
 | `get_path` | モブがたどっている経路、または見つけるはずの経路。各点の `x`、`y`、`z` を並べた整数配列 `nodes`、次に向かう点 `next`、そこまで届くかの `reached`。なければ空です。 | `to` と、何ブロック手前でよいかの `reach`。 |
 | `get_goals` | `goals`。モブのゴールごとの compound で、`name`、またはプラグイン自身のものなら `id`、そして `priority`、`controls`、`running`。`targets` は、モブが狙う相手を選ぶゴールかどうかです。これらと並ぶ `chooses` は、次の tick でゴールが始まったり止まったりするかどうかで、1 tick おきにそうなります。 | |
 | `get_dig` | スニッファーについて。`can` は今いる場所で掘れるかどうか、`at` は掘れそうなブロックで、毎回変わり、見つからなければ省かれます。 | `at` には `finds` を 1。 |
@@ -301,7 +307,10 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_poi` | 周りの目標地点の種類 `found` と、それぞれの場所 `at`。 | `pos`、種類の ID のリスト `of`、ブロック単位で最大 4096 の `radius`、空きのあるものなら 0、だれかが使っているものなら 1 の `taken`。 |
 | `get_attributes` | ある種類のエンティティが最初に持つ属性の `attributes`。それぞれの基本値つき。 | 種類の ID の `of`。 |
 | `get_burn` | アイテムが燃料として燃える `ticks`。燃えないものは 0。溶鉱炉や燻製器ではもっと早く燃え尽きます。 | アイテムの `item`。 |
+| `get_synced_type` | ある種類のモブが作られた時点でクライアントが持つ値 `values`。形は `get_synced` と同じです。 | 種類の ID の `of`。 |
+| `get_path_type` | 歩くモブにとってその場所が何かを表す `type`。`walkable` のような、Minecraft での名前の小文字です。 | `pos`。 |
 | `get_saved` | プレイヤーの保存された `data`、統計の `count`、または最初に来た時刻、前回退出した時刻、最後にログインした時刻、最後に見られた時刻。オンラインでなくてもかまいません。 | `uuid` と、`kind` と `value`、または `times`。 |
+| `get_player_entity` | プレイヤーの `entity`。`player_entity` と違い、死亡してまだリスポーンしていないプレイヤーについても答え、その属性とデータを読み取れます。 | `player`。 |
 
 ### 状態の語 {#states}
 
@@ -314,9 +323,9 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | プレイヤー | `ticks` はここにいる時間。`exp_ticks` は再び経験値を拾えるまでの時間。`affects_spawning` を 0 にすると、その人のためには何もスポーンしません。`flying_fall_damage` を 1 にすると、飛べる人も落下でダメージを受けます（プラグインが設定するまでは -1）。`floating_ticks` は空中に浮いている時間で、長いと切断されます。`full_regen_every` は満腹の人が回復する間隔のティック数で、通常は 10。`regen_every` は満腹に少し足りない人の間隔で、通常は 80。`starve_every` は空腹で次にダメージを受けるまでの間隔で、通常は 80。`hurt_yaw` は最後に受けた攻撃の来た向きで、向いていた方向からの角度です。読み取り専用は、`view_distance` で設定した値の `view_chunks` と、`simulation_distance` で設定した値の `simulation_chunks`。 |
 | プレイヤー、モブ、防具立て | `most_air` は息を止めていられるティック数。`collides` を 0 にすると他のものに押されず、飛び道具も通り抜けます。`most_no_damage_ticks` は攻撃を受けた後の `no_damage_ticks` の開始値で、通常は 20。`pose_locked` と `freeze_locked` を 1 にすると、姿勢や凍り具合がそのまま保たれます。変更専用は、姿勢の番号の `stance`。`exempt` は `collides` が逆になる相手の UUID のリスト。読み取り専用は、いま使える装備スロットを足し合わせた `slots`: メインハンド 1、オフハンド 2、足 4、脚 8、胴 16、頭 32、体 64、鞍 128。 |
 | プレイヤー以外のすべて | `ticks` は存在している時間。`saved` を 0 にするとワールドの保存に含まれません。`no_physics` を 1 にするとブロックを通り抜けます。`incendiary` は爆発が火を残すかどうかで、プラグインが設定するまで省かれます。`blast_power` は火の玉やウィザーの頭蓋骨の爆発の強さで、プラグインが設定するまで省かれます。`shot_from` は撃ち出したディスペンサーの位置で、3 つの値の int array です。 `size` は幅と高さの 2 つの float で、大きさを決める何かが変わるまで有効です。空のリストで通常の大きさに戻ります。読み取り専用: `controller` は操縦している相手、`can_be_shot` は飛び道具が当たるかどうか、`lets_through` はそれでも火の玉が通り抜けるかどうか。`ticks_itself` を 0 にするとサーバーは tick せず、プラグインが変えるまでそのままです。`step_height` は上れる段差の高さで、生き物では代わりに属性が決めます。 `friction` を 0 にすると空気や地面で減速せず、1 にすると必ず減速し、-1 で種類ごとの動きになります。アイテムは水平方向の速さだけを保ち、トロッコには効きません。 `needs_sync`は1にすると、このティックのうちに動きをクライアントへ伝えます。参照のみ：`was_at`は最後のティックが始まったときにいた場所（double 3つ）、`collided`はそのときぶつかったものの合計で、壁が1、上か下にあるものが2、地面が4です。 |
-| モブ | 読み取り専用: `seats` は向きを変える前の乗り手の位置で、1 人につき 3 つの double のリストです。`moves_to` はまっすぐ向かう先と速さで、4 つの double です。空のリストで止まります。`behaviors` は頭脳にすることがあるかどうかで、0 ですべて取り除きます。変更専用: `strafes` は前と横に動く量で 2 つの float、`jumps` は 1 でジャンプさせます。読み取り専用: `moves` と `looks` はまっすぐ向かっているか、どこかを見ているか、`looks_to` は見ている先です。 |
-| モブ、防具立て | `arrow_ticks` と `stinger_ticks` は次の 1 本が抜け落ちるまでの時間。`body_yaw` と `head_yaw` は体と頭の向き。`uses_portals` を 0 にするとポータルに入りません。`riptiding` は激流のように回転しているかどうかで、プレイヤーにもあります。`forwards`、`sideways`、`upwards` は進もうとする向きで、`speed` はその速さです。`travels` を 0 にすると、向きは決めても自分では動きません。`travel` で動かすプラグインのためのものです。`hurt_ticks` はあとどれだけ傷ついて見えるか。`steps_heard` を 0 にすると足音が消えます。変更専用は、足音にする音の `step_sound`。読み取り専用は、音のない歩数の `steps`。 `fire_immune` と `fall_immune` は火と落下が効かないかどうかです。 |
-| モブ | `aware` を 0 にすると自分からは何もしませんが、落下はし、押されもします。`aggressive` は攻撃の構えかどうか。`idle_ticks` は近くにプレイヤーがいない時間で、長くなるとデスポーンできます。`burns_in_day` は日光で燃えるかどうか。`raid_ticks_outside` は襲撃から離れている時間。読み取り専用は `stays_in_peaceful`、`sunlight` は燃える種類だとしたら 1 tick で日光に焼かれる確率です。`floats`、`opens_doors`、`passes_doors` は、経路が水、閉じたドア、開いたドアを通るかどうか。変更専用は `ambient_sound`、`hurt_sound`、`death_sound` で、元の音の代わりにする音の ID です。空の文字列なら無音です。 `goes_in_peaceful` はピースフルで世界から消えるかどうかで、-1 なら種類のとおりです。 |
+| モブ | 読み取り専用: `seats` は向きを変える前の乗り手の位置で、1 人につき 3 つの double のリストです。`moves_to` はまっすぐ向かう先と速さで、4 つの double です。空のリストで止まります。`operation` は 0 なら待機、1 なら移動中、2 なら横歩き、3 ならブロックへのジャンプ中です。`behaviors` は頭脳にすることがあるかどうかで、0 ですべて取り除きます。変更専用: `behaving` は 0 で頭脳がしていることを終わらせ、次に考えるときにまた始めます。`path_next` は今の道で次に向かうノードです。`strafes` は前と横に動く量で 2 つの float、`jumps` は 1 でジャンプさせます。読み取り専用: `moves` と `looks` はまっすぐ向かっているか、どこかを見ているか、`looks_to` は見ている先です。 |
+| モブ、防具立て | `arrow_ticks` と `stinger_ticks` は次の 1 本が抜け落ちるまでの時間。`body_yaw` と `head_yaw` は体と頭の向き。`uses_portals` を 0 にするとポータルに入りません。`riptiding` は激流のように回転しているかどうかで、プレイヤーにもあります。`forwards`、`sideways`、`upwards` は進もうとする向きで、`speed` はその速さです。`travels` を 0 にすると、向きは決めても自分では動きません。`travel` で動かすプラグインのためのものです。`hurt_ticks` はあとどれだけ傷ついて見えるか。`steps_heard` を 0 にすると足音が消えます。変更専用は、足音にする音の `step_sound`。読み取り専用は、音のない歩数の `steps`。 `fire_immune` と `fall_immune` は火と落下が効かないかどうかです。 `jumps_itself` を 0 にすると、跳ぶはずのときも地面を離れません。`jump` で跳ばせるプラグインのためのもので、読み取り専用の `jumps_tried` が跳ぶはずだった回数です。`eyes_in_water` と `dismounts_underwater` は目が水中にあるとみなすかどうかと、乗り手が水中で降りなければならないかどうかで、1、0、または通常どおりの -1。変更専用は、それ以降に見始めるプレイヤーに見せる種類の `shown_as`。空の文字列で本来の種類に戻ります。 データに `CalciteShownAs` を入れて出現させると、最初からそうなります。 |
+| モブ | `aware` を 0 にすると自分からは何もしませんが、落下はし、押されもします。`turns_body`、`moves_itself`、`looks_itself` を 0 にすると、体の向き、動き方、見る方向をプラグインに任せます。プラグインは `run` で行います。`aggressive` は攻撃の構えかどうか。`idle_ticks` は近くにプレイヤーがいない時間で、長くなるとデスポーンできます。`burns_in_day` は日光で燃えるかどうか。`raid_ticks_outside` は襲撃から離れている時間。読み取り専用は `stays_in_peaceful`、`sunlight` は燃える種類だとしたら 1 tick で日光に焼かれる確率です。`floats`、`opens_doors`、`passes_doors` は、経路が水、閉じたドア、開いたドアを通るかどうか。変更専用は `ambient_sound`、`hurt_sound`、`death_sound` で、元の音の代わりにする音の ID です。空の文字列なら無音です。 `goes_in_peaceful` はピースフルで世界から消えるかどうかで、-1 なら種類のとおりです。 変更専用の `synced` は `get_synced` と同じ形の値のリストで、その種類が持つ 8 番以降の値に使えます。体力と、バリアントやアイテムのようにほかのものを指す値は除きます。 |
 | ウマの仲間 | `rearing`。`most_temper` は気性の上限で、100、ラマは 30。 |
 | ラマ | ついて行く相手 `caravan_head` と、ついて来る相手 `caravan_tail`。 |
 | ブタ、ストライダー | `boost_ticks` は加速が続く時間、`boosted_ticks` はそのうち過ぎた分。ストライダーには `shivering` もあります。 |
@@ -361,7 +370,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 落下中のブロック | `expires` を 0 にすると、時間の制限なく落ち続けます。 |
 | トロッコ | `damage` は壊れるまでの進み具合。`max_speed` は 1 ティックあたりのブロック数。`slows_empty` は誰も乗っていないときに減速するかどうか。`in_air` と `derailed` は、空中とレールの外で毎ティック速度に掛けられる 3 つの double。 |
 | ボート | 読み取り専用は `status`: 0 水上、1 水中、2 流れる水の中、3 陸上、4 空中。 |
-| 釣り針 | `hooked` は掛かった相手。`wait_ticks` は魚が来るまで、`bite_ticks` は食いつくまでの時間。`least_wait`、`most_wait`、`least_bite`、`most_bite` はそれらを決める範囲。`least_angle` と `most_angle` は魚が来る方向。`lures`、`sky`、`rain` を 0 にすると、入れ食い、空が覆われていること、雨が待ち時間に影響しません。読み取り専用は、0 飛行中、1 掛かった、2 浮いているの `hook_state` と、`bites`、`open_water`。 |
+| 釣り針 | `hooked` は掛かった相手。`wait_ticks` は魚が来るまで、`bite_ticks` は食いつくまでの時間。`least_wait`、`most_wait`、`least_bite`、`most_bite` はそれらを決める範囲。`least_angle` と `most_angle` は魚が来る方向。`lures`、`sky`、`rain` を 0 にすると、入れ食い、空が覆われていること、雨が待ち時間に影響しません。読み取り専用は、0 飛行中、1 掛かった、2 浮いているの `hook_state` と、`bites`、`open_water`、投げた人の UUID の `angler`。 |
 | ロケット花火 | 引っ張る相手 `attached`。 |
 | 雷 | `visual_only`。`flashes` は残りの回数、`bolt_ticks` は今回が続く時間、`cause` は呼び寄せたプレイヤー。 |
 | エンダーアイ | `eye_ticks` は飛んでいる時間。`drops_item` はアイテムとして落ちるかどうか。`target_at` は飛ぶ先を表す 3 つの double。 |

@@ -360,7 +360,7 @@ O bioma, a luz, os sinais de redstone e o clima de um bloco, e se um estado pode
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 582 | 1.26 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 582 | 1.27 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -380,7 +380,7 @@ Faz algo com um bloco como o jogo faz, quando termina o passo que fez a chamada,
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 583 | 1.26 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+| 583 | 1.27 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
@@ -390,7 +390,7 @@ int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_pt
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | O mundo. |
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | A posição, nesta região. |
-| `act` | `bytes` | Um compound NBT cujo `act` diz o quê. `break` quebra o bloco com o item `tool`, que pode ser omitido, e deixa o fluido que ele continha: com o que ele solta para a ferramenta se `drop` for 1, as partículas e o som se `effect` for, e a experiência se `experience` for. `meal` usa farinha de osso no lado `face`: 0 baixo, 1 cima, 2 norte, 3 sul, 4 oeste, 5 leste. `tick`, `random_tick` e `fluid_tick` dão um tick nele. `data` dá à entidade de bloco todos os dados de `data` no lugar dos que ela tem. `event` mostra ali o evento de nível `event`, com `data` para ele, ou com a música do disco `record`. `biome` dá a ele o bioma cuja entrada de registro é `biome`. `work` faz com que ele faça aquilo para que serve, conforme `what`: `ring` toca um sino no lado `face`, `play` e `stop` iniciam e param o disco de uma jukebox, `eject` o ejeta, `bloom` faz um catalisador de sculk espalhar `charge` de sculk, no máximo 32000, a partir do lugar `at`, um array de int com x, y e z, `shriek` faz um gritador de sculk avisar o jogador `by`, e `wobble` faz um vaso decorado balançar como quando algo entra, ou com `face` 1 como quando nada entra. `by` é o identificador de uma entidade e pode ser omitido para um sino. `lid` mantém aberta a tampa de um baú, barril ou caixa de shulker se `open` for 1, como se mais um jogador estivesse com ele aberto, e a solta se for 0. `neighbor` avisa a ele que o bloco ao lado, que estava no estado `state`, mudou. `place` faz o que ele faz ao ser posto no lugar do estado `state`. |
+| `act` | `bytes` | Um compound NBT cujo `act` diz o quê. `break` quebra o bloco com o item `tool`, que pode ser omitido, e deixa o fluido que ele continha: com o que ele solta para a ferramenta se `drop` for 1, as partículas e o som se `effect` for, e a experiência se `experience` for. `meal` usa farinha de osso no lado `face`: 0 baixo, 1 cima, 2 norte, 3 sul, 4 oeste, 5 leste. `tick`, `random_tick` e `fluid_tick` dão um tick nele. `data` dá à entidade de bloco todos os dados de `data` no lugar dos que ela tem. `event` mostra ali o evento de nível `event`, com `data` para ele, ou com a música do disco `record`. `biome` dá a ele o bioma cuja entrada de registro é `biome`. `work` faz com que ele faça aquilo para que serve, conforme `what`: `ring` toca um sino no lado `face`, `play` e `stop` iniciam e param o disco de uma jukebox, `eject` o ejeta, `bloom` faz um catalisador de sculk espalhar `charge` de sculk, no máximo 32000, a partir do lugar `at`, um array de int com x, y e z, `shriek` faz um gritador de sculk avisar o jogador `by`, e `wobble` faz um vaso decorado balançar como quando algo entra, ou com `face` 1 como quando nada entra. `by` é o identificador de uma entidade e pode ser omitido para um sino. `lid` mantém aberta a tampa de um baú, barril ou caixa de shulker se `open` for 1, como se mais um jogador estivesse com ele aberto, e a solta se for 0. `neighbor` avisa a ele que o bloco ao lado, que estava no estado `state`, mudou. `place` faz o que ele faz ao ser posto no lugar do estado `state`. `placed` faz o que ele faz depois de colocado com o item `item`, que pode ser omitido: pôr a outra metade de uma cama ou porta, ou fazer um repetidor olhar sua entrada. |
 
 Retorna 0 se a operação for bem-sucedida.
 
@@ -400,7 +400,7 @@ O que um bloco soltaria se fosse quebrado, sem quebrá-lo. O que depende do acas
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 584 | 1.26 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 584 | 1.27 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
@@ -421,7 +421,7 @@ O contorno de um estado de bloco, como o vê um jogador que olha para ele. `bloc
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 590 | 1.26 | server | nenhuma | `core` | independente da versão do protocolo |
+| 590 | 1.27 | server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -441,7 +441,7 @@ Faz o que definir com `flags` o bloco que já está ali faria, sem defini-lo, qu
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 623 | 1.26 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+| 623 | 1.27 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);

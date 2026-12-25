@@ -240,6 +240,8 @@ För utveckling, lägg bara till id:n vars källkod du litar på i `trusted-sour
 
 Varken `--dev` eller `compile-source-plugins` ger förtroende. Calcite kontrollerar förtroende för mappar, paketerad källkod och cachade byggen, och kontrollerar cachade bibliotek mot byggposten. Håll `plugins/` och `cache/plugins/` under serverns kontroll. En plugin som kraschar servern stannar i karantän tills `quarantine release <id>`.
 
+Första gången Calcite kör ett plugin på WebAssembly kompileras det, och det kan ta flera sekunder för ett stort plugin. Resultatet sparas i `cache/plugins/modules/`, så senare starter och hot restarts behöver inte vänta på det igen. Filerna är maskinkod som servern kör, så bara serverns egen användare kan öppna dem. Calcite kastar en fil som är skadad, som en annan användare kan ha ändrat eller som en annan version av Wasmtime har gjort, och kompilerar pluginet på nytt. En fil som ingen start har använt på en vecka försvinner. Tillsammans tar de högst 4 GiB, och Calcite sparar ingen som skulle lämna mindre än 1 GiB ledigt på disken: de som har varit oanvända längst går först, och ett plugin utan fil kompileras vid varje start. Flera servrar kan dela en cachemapp. Du kan ta bort mappen när som helst.
+
 [Kameror och gränser](../plugins/virtual-objects.md#camera-and-border) gäller per spelare. [Ljud och partiklar](../plugins/worlds-and-blocks.md) kan riktas mot en spelare eller spelare i närheten.
 
 ### Resurspaket för pluginer {#plugin-resource-packs}
@@ -276,8 +278,11 @@ En plugin som gjorts av en Java-plugin för Paper har `follows = "paper"` i sin 
 | Rutan i snabbfältet som en spelare har vald efter att ha dött och återuppstått | Den första | Den de hade vald |
 | Hur långt en spelare har gått sedan sitt senaste fotsteg, efter att ha dött och återuppstått | Räknas från noll | Räknas vidare |
 | Vad spelarens klient får tillsammans med inventariet när spelaren återuppstår eller byter värld | Inga attribut | Spelarens attribut också |
+| Selektorer, poäng och data i en bok när den öppnas eller läggs på en läspulpet | De byts ut mot sina värden och boken märks som klar | Boken förblir som den är |
 
 Allt annat är som i spelet, och på en server utan en sådan plugin är det här det också. Sätt `follow-paper=false` i `calcite.properties` för att behålla även det här som i spelet. Standard är `true`. En konverterad plugin som räknar med något av det kan då bete sig annorlunda än på Paper.
+
+Konvertera flera pluginer med `--each`, till exempel `calx tools/jar2calcite.calx MAPP --each plugins`. Pluginer som behöver varandra hamnar då i samma paket, och var och en av de andra får sitt eget. I ett enda paket tar pluginer som inte behöver varandra mer minne och längre tid att läsa in.
 
 Om loggen säger att en plugin konverterades med en äldre konverterare ska du konvertera dess jar igen.
 

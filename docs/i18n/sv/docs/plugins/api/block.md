@@ -360,7 +360,7 @@ Ett blocks biom, ljus, redstonesignaler och klimat, och om ett tillstånd skulle
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 582 | 1.26 | region, server, live | ingen | `core` | versionstålig |
+| 582 | 1.27 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -380,7 +380,7 @@ Gör något med ett block så som spelet gör det, när steget som gjorde anrope
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 583 | 1.26 | region, server, live | `world_write` | `core` | versionstålig |
+| 583 | 1.27 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
@@ -390,7 +390,7 @@ int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_pt
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Världen. |
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | Positionen, i den här regionen. |
-| `act` | `bytes` | En NBT-compound vars `act` säger vad. `break` slår sönder blocket med föremålet `tool`, som kan utelämnas, och lämnar kvar vätskan det höll: med det blocket släpper för verktyget om `drop` är 1, dess partiklar och ljud om `effect` är det, och dess erfarenhet om `experience` är det. `meal` använder benmjöl på sidan `face`: 0 ner, 1 upp, 2 norr, 3 söder, 4 väster, 5 öster. `tick`, `random_tick` och `fluid_tick` tickar det. `data` ger blockentiteten all data i `data` i stället för den den har. `event` visar nivåhändelsen `event` där, med `data` till den, eller med låten på skivan `record`. `biome` ger det biomet vars registerpost är `biome`. `work` får det att göra det som det är till för, efter `what`: `ring` ringer i en klocka på sidan `face`, `play` och `stop` startar och stoppar skivan i en jukebox, `eject` matar ut den, `bloom` får en sculkkatalysator att sprida `charge` sculk, högst 32000, från platsen `at`, en int-array med x, y och z, `shriek` får en sculkskrikare att varna spelaren `by`, och `wobble` får en dekorerad kruka att vicka som när något läggs i, eller med `face` 1 som när inget gör det. `by` är handtaget för en entitet och kan utelämnas för en klocka. `lid` håller locket på en kista, tunna eller shulkerlåda öppet om `open` är 1, som om en spelare till hade den öppen, och släpper det om det är 0. `neighbor` låter det veta att blocket intill, som var i tillståndet `state`, har ändrats. `place` låter det göra det som det gör när det sätts i stället för tillståndet `state`. |
+| `act` | `bytes` | En NBT-compound vars `act` säger vad. `break` slår sönder blocket med föremålet `tool`, som kan utelämnas, och lämnar kvar vätskan det höll: med det blocket släpper för verktyget om `drop` är 1, dess partiklar och ljud om `effect` är det, och dess erfarenhet om `experience` är det. `meal` använder benmjöl på sidan `face`: 0 ner, 1 upp, 2 norr, 3 söder, 4 väster, 5 öster. `tick`, `random_tick` och `fluid_tick` tickar det. `data` ger blockentiteten all data i `data` i stället för den den har. `event` visar nivåhändelsen `event` där, med `data` till den, eller med låten på skivan `record`. `biome` ger det biomet vars registerpost är `biome`. `work` får det att göra det som det är till för, efter `what`: `ring` ringer i en klocka på sidan `face`, `play` och `stop` startar och stoppar skivan i en jukebox, `eject` matar ut den, `bloom` får en sculkkatalysator att sprida `charge` sculk, högst 32000, från platsen `at`, en int-array med x, y och z, `shriek` får en sculkskrikare att varna spelaren `by`, och `wobble` får en dekorerad kruka att vicka som när något läggs i, eller med `face` 1 som när inget gör det. `by` är handtaget för en entitet och kan utelämnas för en klocka. `lid` håller locket på en kista, tunna eller shulkerlåda öppet om `open` är 1, som om en spelare till hade den öppen, och släpper det om det är 0. `neighbor` låter det veta att blocket intill, som var i tillståndet `state`, har ändrats. `place` låter det göra det som det gör när det sätts i stället för tillståndet `state`. `placed` låter det göra det som det gör när det har placerats med föremålet `item`, som kan utelämnas: sätta den andra halvan av en säng eller en dörr, eller låta en förstärkare titta på sin ingång. |
 
 Returnerar 0 vid framgång.
 
@@ -400,7 +400,7 @@ Vad ett block skulle släppa om det slogs sönder, utan att slå sönder det. De
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 584 | 1.26 | region, server, live | ingen | `core` | versionstålig |
+| 584 | 1.27 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
@@ -421,7 +421,7 @@ Konturen av ett blocktillstånd, så som en spelare som tittar på det ser den. 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 590 | 1.26 | server | ingen | `core` | versionstålig |
+| 590 | 1.27 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -441,7 +441,7 @@ Gör det som att sätta blocket som står där med `flags` skulle göra, utan at
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 623 | 1.26 | region, server, live | `world_write` | `core` | versionstålig |
+| 623 | 1.27 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);

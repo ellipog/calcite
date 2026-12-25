@@ -12,7 +12,7 @@ import jrt.packet_host.{PacketHost}
 import jrt.packet_ids.{CLIENTBOUND_CLEAR_TITLES, CLIENTBOUND_SET_SUBTITLE_TEXT, CLIENTBOUND_SET_TITLES_ANIMATION, CLIENTBOUND_SET_TITLE_TEXT, CLIENTBOUND_SYSTEM_CHAT}
 import jrt.awaited_blocks.{Shown}
 import jrt.bodies.{Made, Unborn, Waiting, tag_uuid}
-import jrt.waits.{HttpAnswer, HttpAsk, HttpFailure, HttpHeader, HttpResult}
+import jrt.waits.{HashWork, HttpAnswer, HttpAsk, HttpFailure, HttpHeader, HttpResult}
 import jrt.wire.{component_bytes}
 import std.bytes.{put_i32_be, put_u32_le}
 import std.nbt.{Tag}
@@ -31,6 +31,9 @@ pub const CAREFUL: bool = false
 pub const HTTP_CALLBACK: u32 = 1
 /// What comes of a TCP connection, or of a port and the connections that come to it.
 pub const SOCKET_CALLBACK: u32 = 2
+
+// What a connection's handle starts with, the interface's `HANDLE_CONNECTION`.
+const CONNECTION_KIND: u64 = 9
 
 // How much one connection that came to a port may have sent that the plugin hasn't read, and how much all of them. Java
 // leaves it with the system, which has the other side wait, and the server can't yet. Whoever connects can't be let fill
@@ -233,6 +236,8 @@ pub struct Host {
     pub turning: (Uuid, List<Uuid>)? = none
     /// The one its listeners hear of now, before it's in its world.
     pub coming: Uuid? = none
+    /// The shots the plugin put something else in the place of. Its listeners hear no more of them.
+    pub replaced: List<Uuid> = []
     /// The last item of nothing that the plugin dropped, which is among the `unborn`.
     pub nothing: Uuid? = none
 }
@@ -639,10 +644,18 @@ impl Host {
         _ = self.did("a message on {channel}", code)
     }
 
-    // What the server knows of a player's connection.
-    fn connection_of(self, who: Uuid) -> Tag {
+    /// What the server knows of a player's connection.
+    pub fn connection_of(self, who: Uuid) -> Tag {
         let p = self.player(who) else return Tag.End
-        let ok(connection) = self.ctx().player_connection(p) else return Tag.End
+        // The server doesn't say what the connection of somebody who's leaving is, but it answers about it: its handle
+        // is the player's own with another kind.
+        let connection = if let ok(c) = self.ctx().player_connection(p) {
+            c
+        } else if self.leaving == some(who) {
+            Connection { raw: (p.raw & 0x00ffffffffffffff) | (CONNECTION_KIND << 56) }
+        } else {
+            return Tag.End
+        }
         let ok(bytes) = self.ctx().connection_info(connection) else return Tag.End
         return if let ok(tag) = from_bytes(bytes) { tag } else { Tag.End }
     }
@@ -787,6 +800,11 @@ impl Host {
     pub fn run_part(mut self, name: String) {
         self.has_part = true
         _ = abi.part_running(self.token, name)
+    }
+
+    /// Tells the server that a plugin checks who may play, or that it doesn't any more.
+    pub fn guard_logins(self, name: String, on: bool) {
+        _ = abi.guards_logins(self.token, name, on)
     }
 
     pub fn log(mut self, level: str, text: String) {
@@ -1058,6 +1076,21 @@ impl Host {
             // It isn't open any more.
             err(e) => fail if e.code == STATUS_BAD_HANDLE { FileError.Missing } else { self.file_error(e) },
         }
+    }
+
+    /// Starts a password's hash and gives its number, or `none` where the server won't work it out. The answer comes as a
+    /// request's does.
+    pub fn hash_start(self, ask: HashWork) -> i64? {
+        var fields = LinkedMap<String, Tag>()
+        fields.insert("algorithm", Tag.String(String(ask.algorithm)))
+        for (name, bytes) in [("password", ask.password.copy()), ("salt", ask.salt.copy()), ("secret", ask.secret.copy()), ("data", ask.more.copy())] {
+            fields.insert(String(name), Tag.ByteArray(bytes.map(|b| i8.wrap(b))))
+        }
+        for (name, n) in [("rounds", ask.rounds), ("length", u32.wrap(ask.len)), ("memory", ask.memory), ("lanes", ask.lanes)] {
+            fields.insert(String(name), Tag.Int(i32.wrap(n)))
+        }
+        let ok(op) = self.ctx().async_hash(to_bytes(Tag.Compound(fields)), HTTP_CALLBACK) else return none
+        return some(i64.wrap(op.raw))
     }
 
     // The web.
@@ -1469,9 +1502,13 @@ impl Host {
             Nobody => PERMISSION_DEFAULT_NOBODY,
         }
         self.nodes.insert(node.copy(), default)
-        // The server takes them only as a plugin loads, and only those with a plain name. It hears of
-        // the others each time they're asked about. One that's only given or taken can be another plugin's.
-        if is_made and self.loading and abi.permission_register(self.token, node, default) >= 0 {
+        // The server takes only those with a plain name. It hears of the others each time they're asked about. One
+        // that's only given or taken can be another plugin's.
+        if not is_made and not self.server_nodes.contains(node.copy()) {
+            return
+        }
+        let code = if self.loading { abi.permission_register(self.token, node, default) } else { abi.permission_set_default(self.token, node, default) }
+        if code >= 0 {
             self.server_nodes.insert(node.copy(), default)
         }
     }
@@ -2298,8 +2335,7 @@ impl Host {
         var needed = String()
         if not spec.permission.is_empty() and not spec.permission.contains(";") {
             let node = spec.permission.to_lower_root()
-            // The server gives one it hasn't heard of to operators of level 4, and hears of none once a plugin
-            // has loaded, which is before `onEnable`. So it can't go by one that has changed since, or that it doesn't
+            // The server gives one it hasn't heard of to operators of level 4. So it can't go by one that it doesn't
             // know, unless that's the operators'.
             let default = self.nodes.get(node) ?? PERMISSION_DEFAULT_OP_LEVEL_1
             let known = self.server_nodes.get(node)
@@ -2445,6 +2481,7 @@ impl Host {
         }
         let is_console = from.is_empty()
         self.cubes.forget()
+        self.bags.look_again()
         var bytes: List<u8> = []
         let code = if let p = player { abi.player_run_command_now(self.token, p.raw, known, mut bytes) } else { abi.command_run_now(self.token, if is_console { [] } else { to_bytes(Tag.Compound(from)) }, known, mut bytes) }
         if not self.did("a command", code) {

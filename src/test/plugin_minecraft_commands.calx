@@ -21,16 +21,17 @@ import world.pos.{BlockPos}
 
 /// It's told what to do by commands nobody has, so it registers none and the players' commands are Minecraft's.
 const RIGHTS: str = ##"
-import calcite.{AbiError, CALL_KIND_PROVIDER, GlobalCtx, LOG_LEVEL_INFO}
+import calcite.{AbiError, CALL_KIND_PROVIDER, GlobalCtx, LOG_LEVEL_INFO, Player}
 import calcite.attrs.{on, plugin}
 import calcite.kit.{Event, Part, output, recall, remember, to_bytes, u64_le}
 import std.nbt.{Tag}
 
-@plugin(id: "rights", api: "1.26")
+@plugin(id: "rights", api: "1.27")
 pub struct Rights {
     asked: Asked
     told: Told
     levelled: Levelled
+    arriving: Arriving
 }
 
 /// The server asks about a node it wasn't told of.
@@ -64,7 +65,23 @@ pub fn told(token: u64, event: Event) ! AbiError {
         try remember(token, "answer {words[1]}", if words[2] == "1" { 1 } else { 0 })
     } else if words[0] == "rights-follow" {
         try remember(token, "follow", 1)
+    } else if words[0] == "rights-greet" {
+        try remember(token, "greet", if words[1] == "on" { 1 } else { 0 })
     }
+}
+
+/// Once it's told to, it says what a joining player may before their first list of commands.
+@on("player_arriving")
+pub fn arriving(token: u64, event: Event) ! AbiError {
+    let ctx = GlobalCtx { token: token }
+    let Tag.Long(raw) = event.fields["player"] else return
+    let player = Player { raw: u64.wrap(raw) }
+    try ctx.log(LOG_LEVEL_INFO, "{try ctx.player_name(player)} is arriving, online: {try ctx.player_online(player)}")
+    if recall(token, "greet") != some(1) { return }
+    var nodes = LinkedMap<String, Tag>()
+    nodes.insert(String("minecraft.command.time"), Tag.Byte(1))
+    nodes.insert(String("minecraft.command.list"), Tag.Byte(0))
+    try ctx.player_set_permissions(player, to_bytes(Tag.Compound(nodes)))
 }
 
 /// Once it's told to, what it says of a player goes by whether they're an operator.
@@ -89,7 +106,7 @@ import calcite.attrs.{on, plugin}
 import calcite.kit.{Event, Part, Text, command_spec, reply}
 import std.nbt.{Tag}
 
-@plugin(id: "asks", api: "1.26")
+@plugin(id: "asks", api: "1.27")
 pub struct Asks {
     shop: Shop
     told: Told
@@ -322,6 +339,36 @@ fn levels(g: mut Game) {
     assert(g.logged.filter(|l| l.contains("Steve goes from ")).len() == 4, "nothing changed")
 }
 
+// What a plugin says as a player arrives is in the first list of commands they're sent, and that comes once. With
+// nothing said, it's Minecraft's own.
+fn arrives(g: mut Game, before: List<u8>) {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    for greets in [false, true, false] {
+        g.console(if greets { "rights-greet on" } else { "rights-greet off" })
+        g.logged.clear()
+        let at = g.rig.configure("Alex")
+        g.rig.clients[at].play_bytes = some([])
+        g.rig.finish_join(at)
+        g.rig.tick_n(25)
+        let all: List<(i32, List<u8>)> = g.rig.clients[at].play_bytes.take() ?? []
+        let lists = all.filter(|p| names[usize.wrap(p.0)] == "commands").map(|p| p.1.copy())
+        assert(lists.len() == 1, "greeted {greets}: {lists.len()} lists of commands")
+        if greets {
+            var r = Reader.new(lists[0].copy())
+            let shown = ClientboundCommands.read(mut r)!
+            assert(named(shown, "time") != none and named(shown, "list") == none and named(shown, "me") != none, "the first list isn't what was said")
+        } else {
+            assert(lists[0] == before, "nothing was said, and the first list isn't Minecraft's")
+        }
+        g.listen()
+        // `rights` and `grants` both hear of it.
+        let told = g.logged.filter(|l| l.contains("Alex is arriving"))
+        assert(told.len() == 2 and told[0].contains("online: true"), "greeted {greets}: {g.logged}")
+        _ = leave_heard(mut g.rig, g.steve, at)
+        g.rig.tick_n(3)
+    }
+}
+
 const UNKNOWN: str = "command.unknown.command"
 
 fn named(all: ClientboundCommands, name: str) -> CommandNode? {
@@ -442,6 +489,8 @@ fn exercise(dir: String, runtime: String) {
     assert(g.commands().0 == before, "taken back with a plugin's command there, the commands aren't the same bytes")
     others(mut g)
     levels(mut g)
+    g.console("rights Steve")
+    arrives(mut g, before)
     stopped(mut g.rig)
     println(runtime)
 }
@@ -497,7 +546,7 @@ pub fn main() {
         } else {
             for (id, code) in [("rights", String(RIGHTS)), ("asks", String(ASKS)), ("grants", RIGHTS.replace("rights", "grants"))] {
                 let asks = if id == "grants" { "\"events\", \"player_admin\", \"session_op\"" } else { "\"commands\", \"events\", \"persistence\", \"player_admin\"" }
-                assert(build_plugin(dir.copy(), id, code.copy(), asks, runtime == "wasm", "1.26"), "building {id} needs calx")
+                assert(build_plugin(dir.copy(), id, code.copy(), asks, runtime == "wasm", "1.27"), "building {id} needs calx")
             }
         }
         if let root = variable(publish) {

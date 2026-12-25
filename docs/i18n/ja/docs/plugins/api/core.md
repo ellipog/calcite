@@ -210,7 +210,7 @@ int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 651 | 1.26 | region, global, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 651 | 1.27 | region, global, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
@@ -228,7 +228,7 @@ int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 653 | 1.26 | region, global, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 653 | 1.27 | region, global, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -237,5 +237,24 @@ int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `name` | `str` | 部分の名前。最大 256 バイト。1 回の呼び出しで 256 個まで指定できます。 |
+
+成功時は 0 を返します。
+
+## guards_logins
+
+プレイヤーにパスワードを求めるプラグインのように、参加できるプレイヤーをこのプラグインが確認すること、またはもう確認しないことを伝えます。そう伝えたプラグインが、障害で、または自分でそう伝えて停止すると、ログインが確認されていないこと、または引き続き確認しているほかのプラグインが、ログとオペレーターに知らされます。新しいバージョンは、読み込まれるときにもう一度伝えます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 655 | 1.27 | global, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_guards_logins(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t on);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `name` | `str` | 複数のプラグインから成るプラグインで、その行に使う名前。最大 256 バイト。空ならプラグインの ID。 |
+| `on` | `bool` | 確認するかどうか。 |
 
 成功時は 0 を返します。

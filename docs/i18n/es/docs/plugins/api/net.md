@@ -385,7 +385,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## connection_info
 
-Devuelve metadatos de `connection` como compuesto NBT binario sin nombre con `handle` (Long), `protocol` (Int), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, umbral configurado en el servidor, -1 si desactivada), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, adonde se conectó el cliente), `typed_host` (String, lo que escribió el jugador, distinto de `host` cuando un registro SRV lo envió a otro sitio; solo lo indican los clientes desde la 26.4 y, si no, es `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int) y, desde 1.26, `transferred` (Byte), si otro servidor envió aquí al cliente, `brand` (String), cómo se llama a sí mismo el cliente, ausente hasta que lo diga, `channels` (List de String), los canales de datos personalizados que anunció el cliente, y `options` (Compound), las opciones del propio cliente: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`).
+Devuelve metadatos de `connection` como compuesto NBT binario sin nombre con `handle` (Long), `protocol` (Int), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, umbral configurado en el servidor, -1 si desactivada), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, adonde se conectó el cliente), `typed_host` (String, lo que escribió el jugador, distinto de `host` cuando un registro SRV lo envió a otro sitio; solo lo indican los clientes desde la 26.4 y, si no, es `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int) y, desde 1.27, `transferred` (Byte), si otro servidor envió aquí al cliente, `brand` (String), cómo se llama a sí mismo el cliente, ausente hasta que lo diga, `channels` (List de String), los canales de datos personalizados que anunció el cliente, y `options` (Compound), las opciones del propio cliente: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`).
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -606,13 +606,33 @@ int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const u
 
 Devuelve 0 si la operación se completa correctamente.
 
+## connection_resend_chunk
+
+Vuelve a enviar a un cliente traducido un solo chunk que ya tiene, para uno al que le conviene más el chunk que lo que cambió en él. Por ejemplo, un juego hasta 1.13.2 calcula por su cuenta la luz de cada bloque de un `section_blocks_update`, y se queda parado con un suelo grande muy por encima del terreno. Tras una llamada correcta el chunk sale antes que los que `connection_resend` puso en cola, en el espacio que dejan los que al cliente aún le faltan, en cuanto la luz ha tenido en cuenta lo que cambió antes de la llamada, casi siempre en unos pocos ticks. Es un `level_chunk_with_light` con lo que el chunk contiene al enviarse, y llega al plugin como un frame igual que cualquier otro. Mientras tanto el cliente conserva el chunk, así que lo que cambia y se mueve en él se envía como antes. Si se pide de nuevo mientras espera, un chunk sale como máximo dos veces, la última con todo lo anterior a la última llamada. Con 1024 de ellos en espera, uno más hace que se envíen todos los que el cliente tiene, como hace `connection_resend`. No se envía nada para uno que el cliente no tiene, ni para uno a más de 33 del jugador en cualquiera de los dos ejes. Devuelve `bad_argument` para un chunk fuera del mundo, `denied` en `PRIORITY_OBSERVE` o si este plugin no reclamó la conexión con `connection_translate`, `wrong_phase` fuera de play y en llamadas `closed`, `accepted` o de proveedor de autenticación, y `stale_handle` para otra conexión.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 426 | 1.26 | net | `raw_packets` | `raw_packets` | ligada a la versión del protocolo |
+
+```c
+int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | La conexión actual, reclamada por este plugin. |
+| `chunk_x` | `i32` | La coordenada X del chunk, la X del bloque dividida entre 16 y redondeada hacia abajo. |
+| `chunk_z` | `i32` | La coordenada Z del chunk. |
+
+Devuelve 0 si la operación se completa correctamente.
+
 ## channel_open
 
 Abre un canal de datos personalizados en juego, en cualquier momento, al terminar la llamada. A diferencia de uno de `channel_register`, puede tenerlo abierto cualquier número de plugins. Los clientes se enteran por `minecraft:register`, tanto los que están en el juego como los que entren, y lo que envían por él dispara `client_payload`. Un plugin que se desactiva o se recarga suelta sus canales. `conflict` para un canal que un plugin registró al cargar, `minecraft:register`, `minecraft:unregister` y el de Velocity.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 504 | 1.26 | global, server, live | `modded_clients` | `core` | independiente de la versión del protocolo |
+| 504 | 1.27 | global, server, live | `modded_clients` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -630,7 +650,7 @@ Suelta un canal que el plugin abrió con `channel_open`. Los clientes se enteran
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 505 | 1.26 | global, server, live | `modded_clients` | `core` | independiente de la versión del protocolo |
+| 505 | 1.27 | global, server, live | `modded_clients` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -648,7 +668,7 @@ Envía a un jugador datos personalizados por un canal que el plugin abrió con `
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 506 | 1.26 | region, global, server, live | `modded_clients` | `core` | independiente de la versión del protocolo |
+| 506 | 1.27 | region, global, server, live | `modded_clients` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -668,7 +688,7 @@ Suelta una conexión que este plugin retiene desde `connection_configured`, al e
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 642 | 1.26 | region, global, net, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+| 642 | 1.27 | region, global, net, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
@@ -686,7 +706,7 @@ Hace algo con una conexión en configuración o en juego al empezar el siguiente
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 643 | 1.26 | region, global, net, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+| 643 | 1.27 | region, global, net, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
@@ -706,7 +726,7 @@ Devuelve los mods que el cliente de `connection` dice tener, como una lista NBT 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 644 | 1.26 | net, region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 644 | 1.27 | net, region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);

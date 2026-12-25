@@ -28,7 +28,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-No modo estrito, um plugin cujo ID está em `trusted-plugins` recebe todas as capacidades que pede, exceto `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` e `protect_mining`, que continuam exigindo `grant`. Essas concessões não isolam o código nativo. A [referência](../../../../../docs/plugins/api/README.md#capabilities) indica quais capacidades são concedidas por pedir.
+No modo estrito, um plugin cujo ID está em `trusted-plugins` recebe todas as capacidades que pede, exceto `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` e `protect_mining`, que continuam exigindo `grant`. Essas concessões não isolam o código nativo. A [referência](../../../../../docs/plugins/api/README.md#capabilities) indica quais capacidades são concedidas por pedir. Com `require-trusted-plugins=true`, o sim de um provedor de permissões a um comando do Minecraft só conta se o plugin também tiver `session_op`, e o não sempre conta.
 
 Um plugin que pede uma capacidade que não recebe carrega mesmo assim. O console cita o que não foi concedido, `has_capability` retorna false para isso, e cada função que precisa disso retorna `missing_capability`. Uma [recarga](reloading.md) cuja nova versão receberia outras capacidades é recusada, então a mudança exige reiniciar.
 
@@ -104,6 +104,8 @@ A chamada a um plugin de armazenamento pelo mundo que ele guarda tem pelo menos 
 - **WebAssembly.** O combustível conta instruções, 2.000.000 para cada milissegundo de orçamento, então um laço infinito para na mesma instrução em qualquer máquina. O motor também confere o tempo a cada milissegundo e interrompe uma chamada cerca de 1 ms depois que ela passa do orçamento inteiro ou do limite em tempo real (16 ms no Windows). Uma chamada que termina acima do que restava ao tick dela falha ao retornar. Um plugin com [`hold_tick`](#plugins-that-may-be-slow) não conta combustível, porque a contagem consome de um terço a metade do tempo dele. Só o tempo o interrompe, e as chamadas `sense` de `mob_ai` dele rodam na sua vez, não antecipadamente em um worker. Ele conta combustível enquanto o servidor grava suas entradas (`record-inputs`) ou reproduz um log.
 
 Um plugin formado por vários, como um pacote de plugins convertidos, pode dizer com `part_running(name)` qual deles roda a partir daquele ponto da chamada. Se a chamada for interrompida ou falhar, o log e o relatório citam essa parte, e também a que levou a maior parte do tempo da chamada, se for outra.
+
+Um plugin que verifica quem pode jogar, como um que pede uma senha aos jogadores, diz isso com `guards_logins(name, on)`. Se ele parar, por suas falhas ou por dizer isso ele mesmo, o log e os operadores são avisados de que o login de ninguém é verificado, ou de qual outro plugin ainda verifica. Sem um proxy que encaminhe os jogadores, um servidor em modo offline deixa então qualquer um entrar com qualquer nome, e a linha também diz isso.
 
 ## Memória {#memory}
 

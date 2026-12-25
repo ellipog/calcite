@@ -28,7 +28,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-I streng modus får en plugin med ID i `trusted-plugins` alle rettighetene den ber om, unntatt `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` og `protect_mining`, som fortsatt krever `grant`. Rettigheter fungerer ikke som en sandbox for native kode. [Referansen](../../../../../docs/plugins/api/README.md#capabilities) viser hvilke rettigheter som gis på forespørsel.
+I streng modus får en plugin med ID i `trusted-plugins` alle rettighetene den ber om, unntatt `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` og `protect_mining`, som fortsatt krever `grant`. Rettigheter fungerer ikke som en sandbox for native kode. [Referansen](../../../../../docs/plugins/api/README.md#capabilities) viser hvilke rettigheter som gis på forespørsel. Med `require-trusted-plugins=true` gjelder et ja fra en tillatelsesleverandør til en av Minecrafts kommandoer bare hvis pluginen også har `session_op`, mens et nei alltid gjelder.
 
 En plugin lastes inn selv om den ikke får alle rettighetene den ber om. Konsollen viser hvilke som mangler. `has_capability` returnerer false for dem, og funksjoner som trenger dem, returnerer `missing_capability`. Ved [omlasting](reloading.md) avvises en ny versjon hvis den ville fått andre rettigheter. Slike endringer krever omstart.
 
@@ -104,6 +104,8 @@ Et kall til en lagringsplugin om verdenen den har, får minst 10 sekunder i fakt
 - **WebAssembly.** Kvoten teller instruksjoner, 2 000 000 per millisekund i budsjettet. Dermed stopper en løkke som løper løpsk, ved samme instruksjon på alle maskiner. Motoren sjekker også tiden hvert millisekund og stopper kallet omtrent 1 ms etter at hele budsjettet eller grensen for faktisk tid er overskredet (16 ms på Windows). Bruker kallet mer enn det som var igjen i ticken, gir det feil når det returnerer. En plugin med [`hold_tick`](#plugins-that-may-be-slow) bruker ingen kvote, for tellingen tar fra en tredel til halvparten av tiden dens. Da er det bare tiden som stopper den, og `sense`-kallene dens i `mob_ai` kjører når det er deres tur, ikke på forhånd i en arbeidstråd. Kvoten gjelder likevel når serveren tar opp inndataene sine (`record-inputs`) eller spiller av en logg.
 
 En plugin som er satt sammen av flere, for eksempel en pakke med konverterte plugins, kan si med `part_running(name)` hvilken av dem som kjører fra det punktet i kallet. Hvis kallet stoppes eller feiler, navngir loggen og rapporten den delen, og delen som brukte mest av tiden til kallet hvis det er en annen.
+
+En plugin som sjekker hvem som får spille, for eksempel en som ber spillerne om et passord, sier fra om det med `guards_logins(name, on)`. Går den av, på grunn av feilene sine eller fordi den sier det selv, får loggen og operatørene vite at ingens innlogging sjekkes, eller hvilken annen plugin som fortsatt gjør det. Uten en proxy som videresender spillere, slipper en server i frakoblet modus da inn hvem som helst under et hvilket som helst navn, og det sier linjen også.
 
 ## Minne {#memory}
 

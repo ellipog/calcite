@@ -240,6 +240,8 @@ For development, add only IDs whose source you trust to `trusted-source-plugins`
 
 Neither `--dev` nor `compile-source-plugins` grants trust. Calcite checks trust for folders, bundled source and cached builds, and verifies cached libraries against the build record. Keep `plugins/` and `cache/plugins/` under server control. A plugin that crashes the server stays quarantined until `quarantine release <id>`.
 
+The first time Calcite runs a plugin on WebAssembly it compiles it, which can take seconds for a big one. It keeps the result in `cache/plugins/modules/`, so later starts and hot restarts don't wait for that again. These files are machine code that the server runs, so only the server's own user can open them. Calcite throws away one that's damaged, that another user could have changed, or that another version of Wasmtime made, and compiles the plugin again. A file that no start has used for a week goes. Together they take at most 4 GiB, and Calcite keeps none that would leave less than 1 GiB free on the disk: the ones unused for longest go first, and a plugin without a file is compiled at each start. Several servers can share a cache folder. You can delete the folder at any time.
+
 [Cameras and borders](../plugins/virtual-objects.md#camera-and-border) are per player. [Sounds and particles](../plugins/worlds-and-blocks.md) can target one player or nearby players.
 
 ### Plugin resource packs
@@ -276,8 +278,11 @@ A plugin made from a Java plugin for Paper has `follows = "paper"` in its `plugi
 | The hotbar slot a player holds after they die and respawn | The first | The one they held |
 | The way a player has gone since their last footstep, after they die and respawn | Counted from zero | Counted on |
 | What a player's client gets with the inventory after a respawn or a change of world | No attributes | The player's attributes too |
+| Selectors, scores and data in a book, as it's opened or put on a lectern | They're filled in and the book is marked as done | The book stays as it is |
 
 Everything else stays as in the game, and so does all of it on a server without such a plugin. To keep these as in the game too, set `follow-paper=false` in `calcite.properties`. The default is `true`. A converted plugin that counts on one of them may then work differently than on Paper.
+
+Convert several plugins with `--each`, as in `calx tools/jar2calcite.calx FOLDER --each plugins`. Plugins that need each other then go into one bundle, and each of the others gets its own. In one bundle, plugins that don't need each other take more memory and longer to load.
 
 If the log says that a plugin was converted with an older converter, convert its jar again.
 

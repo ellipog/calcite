@@ -169,7 +169,7 @@ import world.menu.{count_of, empty_stack, same_components, same_stack, with_coun
 import world.modes.{Difficulty}
 import world.clip.{box_within_border, clip_collider, clip_outline, clip_visual, border_collides, widest_border, within_border}
 import world.movement.{Mover, MovementStates, none_marked}
-import world.navigation.{same_nodes, BodyRotation, HEAD_ROT_SPEED, LookControl, MAX_HEAD_X_ROT, MAX_HEAD_Y_ROT, MOVE_JUMPING, MOVE_TO, MOVE_WAIT, MoveControl, NavFacts, NavLevel, Navigation, Walker, clamp, rotate_towards, rotlerp}
+import world.navigation.{same_nodes, BodyRotation, HEAD_ROT_SPEED, LookControl, MAX_HEAD_X_ROT, MAX_HEAD_Y_ROT, MOVE_JUMPING, MOVE_TO, MOVE_WAIT, MoveControl, NavFacts, NavLevel, NavWay, Navigation, Walker, clamp, rotate_towards, rotlerp}
 import world.paths.{PathTypeCache, state_at}
 import world.poi.{HOME, MEETING, Occupancy, Pois, types_of, valid_range}
 import world.path_ahead.{PathAhead, PathAsk}
@@ -711,6 +711,36 @@ pub fn rider_walk(p: Follower) -> (f32, f32) {
     return (dx * far, dz * far)
 }
 
+/// A part of a mob's turn that a plugin runs by itself (CAL-2839): its navigation, its move, look and jump
+/// controls and what turns its body, as its kind has them; or a move or look control of another kind.
+pub enum MobPart {
+    Navigation
+    Moves
+    Look
+    Jump
+    Body
+    /// `MoveControl.tick`.
+    Walk
+    /// `FlyingMoveControl.tick`: how far it tilts in a tick, and whether it hovers in place.
+    Fly(f32, bool)
+    /// `SmoothSwimmingMoveControl.tick`.
+    Swim(SwimWay)
+    /// `LookControl.tick`.
+    LookPlain
+    /// `SmoothSwimmingLookControl.tick`: how far its head turns from its body.
+    LookSwim(f32)
+}
+
+/// What a `SmoothSwimmingMoveControl` is made with: how far up and down it turns, how far around in a tick,
+/// its share of its speed in water and out of it, and whether water holds it up a little.
+pub struct SwimWay {
+    pub tilt: f32
+    pub turn: f32
+    pub in_water: f32
+    pub out_of_water: f32
+    pub gravity: bool
+}
+
 /// What a plugin's `mob_ai` `act` told a mob whose type it claims to do, which it does where its
 /// goals would run, in their place unless the claims reached vanilla's AI: the last of each kind
 /// it gave (CAL-1568, CAL-1800).
@@ -1064,6 +1094,11 @@ pub const KEEPS_DANCING: u8 = 1
 pub const STAYS_PUT: u8 = 2
 pub const LEAVES_POTIONS: u8 = 4
 pub const LEAVES_MILK: u8 = 8
+/// And any mob leave how its body turns, how it moves and where it looks to a plugin, which runs those parts
+/// of its turn itself (CAL-2839).
+pub const BODY_LEFT: u8 = 32
+pub const MOVES_LEFT: u8 = 64
+pub const LOOK_LEFT: u8 = 128
 pub const USES_UP: u8 = 16
 
 /// Whether the kind `species` is a cube mob, `AbstractCubeMob`: a slime or a magma cube (CAL-200),
@@ -9102,7 +9137,8 @@ impl Mob {
     // water its speed a tenth of its own, less as it has more than 10 degrees left to turn, none
     // past 60. Else stopped. Without `gravity`, `applyGravity`, not up in water, as an axolotl's
     // isn't (CAL-207).
-    fn dolphin_moves(mut self, w: Walker, in_water: f32, out_of_water: f32, gravity: bool) {
+    // `tilt` is how far up and down it turns, and `turn` how far around in a tick.
+    fn dolphin_moves(mut self, w: Walker, in_water: f32, out_of_water: f32, gravity: bool, tilt: f32 = 85.0f32, turn: f32 = 10.0f32) {
         if gravity and self.living.body.in_water {
             self.living.body.vy = self.living.body.vy + 0.005
         }
@@ -9121,7 +9157,7 @@ impl Mob {
             return
         }
         let wanted_rot = f32.nearest((table_atan2(zd, xd) ?? 0.0) * RAD_TO_DEG) - 90.0f32
-        self.living.body.y_rot = rotlerp(self.living.body.y_rot, wanted_rot, 10.0f32)
+        self.living.body.y_rot = rotlerp(self.living.body.y_rot, wanted_rot, turn)
         self.living.y_body_rot = self.living.body.y_rot
         self.living.y_head_rot = self.living.body.y_rot
         let speed = f32.nearest(self.moves.speed_modifier * w.movement_speed)
@@ -9130,7 +9166,7 @@ impl Mob {
             let across = (xd * xd + zd * zd).sqrt()
             if yd.abs() > f64(1.0e-5f32) or across.abs() > f64(1.0e-5f32) {
                 let pitch = -f32.nearest((table_atan2(yd, across) ?? 0.0) * RAD_TO_DEG)
-                let kept = clamp(wrap_degrees(pitch), -85.0f32, 85.0f32)
+                let kept = clamp(wrap_degrees(pitch), -tilt, tilt)
                 self.living.body.x_rot = clamp_pitch(rotate_towards(self.living.body.x_rot, kept, 5.0f32) % 360.0f32)
             }
             let radians = self.living.body.x_rot * f32.nearest(3.141592653589793 / 180.0)
@@ -10893,7 +10929,7 @@ impl Mob {
         if self.live_ai.len() != 1usize or not self.live_ai[0].navigation.tick_idle_ok() or self.live_ai[0].held_brain != none {
             return none
         }
-        if self.plugin_ways & STAYS_PUT != 0 or not self.live_ai[0].goals.slime_goals_plain() or not self.live_ai[0].targets.slime_targets_plain() {
+        if self.plugin_ways & (STAYS_PUT | BODY_LEFT | MOVES_LEFT | LOOK_LEFT) != 0 or not self.live_ai[0].goals.slime_goals_plain() or not self.live_ai[0].targets.slime_targets_plain() {
             return none
         }
         for s in self.located_worn {
@@ -12012,7 +12048,7 @@ impl Mob {
             if not leaves.is_empty() {
                 self.living.show(Shown.Ravaged(leaves), sounds.len())
             } else if self.living.body.on_ground {
-                self.living.jump_from_ground(lf, f, m, t, blocks)
+                if not self.living.tells_of_jump() { self.living.jump_from_ground(lf, f, m, t, blocks) }
             }
         }
         if self.roar_tick > 0 {
@@ -12781,7 +12817,9 @@ impl Mob {
         }
         // `tickHeadTurn`, its head kept within its reach, `getMaxHeadYRot`; an armadillo's body not
         // turned while it's scared, its own `BodyRotationControl` (CAL-160).
-        if self.species == MANNEQUIN {
+        if self.plugin_ways & BODY_LEFT != 0 {
+            // A plugin's own control turns it, `MobPart.Body` where it asks for the usual one (CAL-2839).
+        } else if self.species == MANNEQUIN {
             self.living_head_turn()
         } else if self.species == PHANTOM {
             // `PhantomBodyRotationControl.clientTick` (CAL-200): its head turned as its body was, its
@@ -27209,6 +27247,22 @@ impl Mob {
         if let brain = mut self.live_ai[0].brain { brain.remove_all_behaviors() }
     }
 
+    /// `Brain.stopAll`: what its brain is at ends, to begin again when it next thinks (CAL-2839).
+    pub fn stop_behaviors(mut self) {
+        if self.live_ai.is_empty() { return }
+        if let held = self.live_ai[0].brain.take() {
+            var brain = held
+            self.stop_all(mut brain)
+            self.live_ai[0].brain = some(brain)
+        }
+    }
+
+    /// Which node of its path it goes to next, or false where it has none (CAL-2839).
+    pub fn go_on_at(mut self, next: i32) -> bool {
+        if self.live_ai.is_empty() or next < 0 { return false }
+        return self.live_ai[0].navigation.go_on_at(usize.wrap(next))
+    }
+
     /// `MoveControl.setWantedPosition`, or `Mob.stopInPlace`'s end of it for none.
     pub fn set_wanted_move(mut self, to: (f64, f64, f64, f64)?) {
         if let (x, y, z, speed) = to { self.moves.set_wanted(x, y, z, speed) } else { self.moves.set_wait() }
@@ -27826,8 +27880,15 @@ impl Mob {
         if self.species != BEE and self.species != HOGLIN and self.species != CAT and self.species != OCELOT and self.species != RABBIT {
             self.animal_step()
         }
-        // Its controls read it as it is now, after its own step, which may have moved it, an
-        // enderman's teleport or a villager lying down in its bed (CAL-160).
+        if self.plugin_ways & MOVES_LEFT == 0 { self.run_moves(lf, f, nf, m, blocks, mut wake_ctx.cache, players, mut sounds) }
+        if self.plugin_ways & LOOK_LEFT == 0 { self.run_look(players) }
+        self.run_jump(mut sounds)
+        return false
+    }
+
+    // Its move control's tick, which reads it as it is now, after its own step, which may have moved
+    // it, an enderman's teleport or a villager lying down in its bed (CAL-160).
+    fn run_moves<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, nf: NavFacts, m: MovementStates, blocks: B, cache: mut PathTypeCache, players: List<Follower>, sounds: mut List<EntitySound>) {
         let moving = self.walker(lf)
         if camel_kind(self.species) and self.moves.operation == MOVE_TO and self.leash == none and self.camel_sitting() and not self.camel_in_transition() and self.camel_may_change_pose(f, m, blocks) {
             // `CamelMoveControl.tick` (CAL-207): told to move while it sits, not leashed, done
@@ -27866,7 +27927,7 @@ impl Mob {
                 self.living.play(mut sounds, String(sound), self.sound_volume, pitch)
             }
         } else if self.species == DROWNED {
-            if self.drowned_moves(lf, f, nf, m, blocks, mut wake_ctx.cache, players, moving) {
+            if self.drowned_moves(lf, f, nf, m, blocks, mut cache, players, moving) {
                 self.jump = true
             }
         } else if self.species == TURTLE {
@@ -27904,7 +27965,7 @@ impl Mob {
                 self.dolphin_moves(moving, 0.1f32, 0.5f32, false)
             }
         } else if self.species == RABBIT {
-            if self.rabbit_moves(lf, f, nf, m, blocks, mut wake_ctx.cache, moving) {
+            if self.rabbit_moves(lf, f, nf, m, blocks, mut cache, moving) {
                 self.jump = true
             }
         } else if fish_kind(self.species) {
@@ -27916,9 +27977,13 @@ impl Mob {
             // `PandaMoveControl` (CAL-201): nothing while it isn't free to act.
         } else if self.creaking_frozen() {
             // `CreakingMoveControl.tick` (CAL-412): nothing while it may not move.
-        } else if self.moves.tick(lf, f, nf, m, blocks, mut wake_ctx.cache, mut self.living, moving) {
+        } else if self.moves.tick(lf, f, nf, m, blocks, mut cache, mut self.living, moving) {
             self.jump = true
         }
+    }
+
+    // Its look control's tick.
+    fn run_look(mut self, players: List<Follower>) {
         // Its look reads the navigation of what it steers, where it does, `getNavigation` (D710).
         var going = not self.live_ai[0].navigation.is_done()
         if let s = self.steering {
@@ -27996,6 +28061,10 @@ impl Mob {
             // `resetXRotOnTick` (CAL-177).
             self.look.tick(mut self.living, going, reach, not self.bee.pollinating)
         }
+    }
+
+    // Its jump control's tick.
+    fn run_jump(mut self, sounds: mut List<EntitySound>) {
         if self.species == RABBIT {
             // `RabbitJumpControl.tick` (CAL-201): told to jump, it starts its jump; it's never
             // told not to jump here.
@@ -28006,12 +28075,63 @@ impl Mob {
             // `CreakingJumpControl.tick` (CAL-412): not jumping while it may not move, though told to
             // it's still told.
             self.living.jumping = false
-            return false
+            return
         } else {
             self.living.jumping = self.jump
         }
         self.jump = false
-        return false
+    }
+
+    /// Runs one part of its turn, as Minecraft's own `tick` of that part does when a plugin that keeps the
+    /// mob's AI off runs them itself (CAL-2839). What it moves by is taken up by its own next tick, or by
+    /// `travel_by`.
+    pub fn run_part<B: CollisionBlocks + NavLevel>(mut self, part: MobPart, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, cache: mut PathTypeCache, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>) {
+        if self.live_ai.is_empty() { return }
+        let nf = nav_facts(lf, blocks, min_y)
+        let w = self.walker(lf)
+        match part {
+            MobPart.Navigation => {
+                self.steer(false)
+                if let (x, y, z, speed) = self.live_ai[0].navigation.tick(lf, f, nf, m, blocks, mut cache, mut self.living.body.random, w) {
+                    self.moves.set_wanted(x, y, z, speed)
+                }
+            },
+            MobPart.Moves => self.run_moves(lf, f, nf, m, blocks, mut cache, players, mut sounds),
+            MobPart.Look => self.run_look(players),
+            MobPart.Jump => self.run_jump(mut sounds),
+            MobPart.Body => {
+                let reach = self.max_head_y_rot()
+                self.body_turn.tick(mut self.living, reach, self.carries_mob)
+            },
+            MobPart.Walk => {
+                if self.moves.tick(lf, f, nf, m, blocks, mut cache, mut self.living, w) { self.jump = true }
+            },
+            MobPart.Fly(turn, hovers) => {
+                let flying = self.living.attributes.value(lf.flying_speed)
+                if let floats = self.moves.fly_tick(mut self.living, w, flying, turn, hovers) {
+                    self.living.body.no_gravity = floats
+                    self.living.data.set(NO_GRAVITY, Value.Bool(floats))
+                }
+            },
+            MobPart.Swim(way) => self.dolphin_moves(w, way.in_water, way.out_of_water, way.gravity, way.tilt, way.turn),
+            MobPart.LookPlain => {
+                let going = not self.live_ai[0].navigation.is_done()
+                let reach = self.max_head_y_rot()
+                self.look.tick(mut self.living, going, reach, true)
+            },
+            MobPart.LookSwim(most) => self.look.smooth_swim_tick(mut self.living, self.live_ai[0].navigation.is_done(), most),
+        }
+    }
+
+    /// Gives it a navigation of another way of getting about in place of its own, with no path, where path types
+    /// cost `costs` in place of what they cost the mob (CAL-2839).
+    pub fn navigate_by(mut self, way: NavWay, costs: own List<(u8, f32)>) {
+        if not self.live_ai.is_empty() { self.live_ai[0].navigation.become(way, costs) }
+    }
+
+    /// `setPathfindingMalus` (CAL-2839).
+    pub fn set_path_cost(mut self, kind: u8, cost: f32) {
+        if not self.live_ai.is_empty() { self.live_ai[0].navigation.maluses[usize(kind)] = cost }
     }
 
     // `GuardianMoveControl.tick` (CAL-200): moving to where it's wanted with its navigation not
@@ -49664,8 +49784,8 @@ pub fn vehicle_point(species: i32, baby: bool, size: i32) -> (f64, f64, f64) {
     return (0.0, 0.0, 0.0)
 }
 
-// The kind's values as its constructor defines them, its variants the defaults.
-fn data_of(species: i32, facts: MobFacts) -> EntityData {
+/// The kind's values as its constructor defines them, its variants the defaults.
+pub fn data_of(species: i32, facts: MobFacts) -> EntityData {
     if species == GIANT {
         // A mob's, as `Monster` and `Giant` define none of their own (CAL-486).
         return mob_data()

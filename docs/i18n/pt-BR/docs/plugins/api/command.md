@@ -70,7 +70,7 @@ Registra um comando, como `command_register`, depois que o plugin foi carregado.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 501 | 1.26 | global, server, live | `commands` | `core` | independente da versão do protocolo |
+| 501 | 1.27 | global, server, live | `commands` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
@@ -88,7 +88,7 @@ Retira um comando que o plugin registrou. Retorna `stale_handle` se ele não o t
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 502 | 1.26 | global, server, live | `commands` | `core` | independente da versão do protocolo |
+| 502 | 1.27 | global, server, live | `commands` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_command_remove(uint64_t ctx, uint64_t command);
@@ -106,7 +106,7 @@ Executa um comando como um jogador, com as permissões dele, na barreira. É com
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 503 | 1.26 | region, global, server, live | `player_admin` | `core` | independente da versão do protocolo |
+| 503 | 1.27 | region, global, server, live | `player_admin` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_run_command(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
@@ -125,7 +125,7 @@ Os nomes de todos os comandos que existem, os do servidor e os dos plugins. Os d
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 517 | 1.26 | region, global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 517 | 1.27 | region, global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -139,7 +139,7 @@ Executa um comando como o console, uma entidade ou um bloco de comando antes de 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 522 | 1.26 | server | `console` | `core` | independente da versão do protocolo |
+| 522 | 1.27 | server | `console` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
@@ -158,7 +158,7 @@ Executa um comando como um jogador, com as permissões dele, antes de retornar, 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 523 | 1.26 | server | `player_admin` | `core` | independente da versão do protocolo |
+| 523 | 1.27 | server | `player_admin` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_run_command_now(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
@@ -177,7 +177,7 @@ Olha um só argumento de um comando, para um plugin que lê os próprios comando
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 640 | 1.26 | server | `whole_world` | `core` | independente da versão do protocolo |
+| 640 | 1.27 | server | `whole_world` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_argument_look(uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
@@ -195,7 +195,7 @@ Enquanto um comando roda, faz a fila dele chamar o plugin de volta quando chegar
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 660 | 1.26 | server | nenhuma | `core` | independente da versão do protocolo |
+| 660 | 1.27 | server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out);
@@ -213,7 +213,7 @@ Se uma linha poderia ser executada: se quem a executaria tem o comando que a pri
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 661 | 1.26 | server | nenhuma | `core` | independente da versão do protocolo |
+| 661 | 1.27 | server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);

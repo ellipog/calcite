@@ -21,6 +21,8 @@ const VALUES: str = "bukkit:values"
 
 pub struct BagHost {
     token: u64 = 0
+    /// Which call of the plugin's it is, as in between the game can change what's in a slot.
+    pub turn: i64 = 0
     /// The worlds, each by its handle.
     worlds: List<(u64, String)> = []
     /// The inventories found in this call, by `key_of`.
@@ -29,6 +31,10 @@ pub struct BagHost {
     in_blocks: Map<String, Inventory> = Map()
     /// The blocks the plugin sees another way than the server has them, while an event goes on.
     pub shown: List<Shown> = []
+    /// What the plugin put in a player's slot last in this call, whose it is and which slot. What a call puts
+    /// there is what the server gives it from then on, until it puts something else there or a command runs in
+    /// between.
+    last: (Uuid, i32, Shared<Stack>)? = none
     /// The hotbar slot each player holds, once the plugin changed it in this call.
     hands: Map<String, i32> = Map()
     /// The revision each of the plugin's containers had when it was last read.
@@ -75,6 +81,7 @@ pub fn key_of(bag: Bag) -> String {
         Entity(who) => "entity {who.text()}",
         Gear(who) => "gear {who.text()}",
         QuietGear(who) => "quiet gear {who.text()}",
+        QuietMenu(who) => "quiet menu {who.text()}",
         Container(number) => "container {number}",
     }
 }
@@ -93,7 +100,7 @@ fn compound(fields: List<(str, Tag)>) -> Tag {
 
 /// A stack as the server takes it, and no bytes for none.
 fn stack_bytes(stack: Stack?) -> List<u8> {
-    let s = stack.copy() ?? Stack()
+    let s = stack else return []
     return if let tag = s.to_nbt() { to_bytes(tag) } else { [] }
 }
 
@@ -128,10 +135,18 @@ impl BagHost {
     /// Starts a call from the server, as `Host.begin` does.
     pub fn begin(mut self, token: u64, worlds: List<(u64, String)>) {
         self.token = token
+        self.turn += 1
         self.worlds = worlds.copy()
         self.found.clear()
         self.in_blocks.clear()
         self.hands.clear()
+        self.last = none
+    }
+
+    /// Has the next look at a slot ask the server, as a command is about to run in the middle of the call.
+    pub fn look_again(mut self) {
+        self.turn += 1
+        self.last = none
     }
 
     /// Asks for a block's inventory again next time, as a block isn't what it was.
@@ -189,6 +204,7 @@ impl BagHost {
             Entity(who) => ("entity", self.entity_raw(who)),
             Gear(who) => ("equipment", self.entity_raw(who)),
             QuietGear(who) => ("quiet_equipment", self.entity_raw(who)),
+            QuietMenu(who) => ("quiet_menu", self.player_raw(who)),
             Block(world, x, y, z) => {
                 let there = self.world(world) else return none
                 return some(compound([("block", Tag.IntArray([x, y, z])), ("world", long(there))]))
@@ -292,14 +308,37 @@ impl BagHost {
         self.did("menu_set_offers", code)
     }
 
+    pub fn last_put(self, bag: Bag, at: i32) -> Shared<Stack>? {
+        let Player(who) = bag else return none
+        let (whose, slot, stack) = self.last else return none
+        return if whose == who and slot == at { some(stack.copy()) } else { none }
+    }
+
     pub fn put(mut self, bag: Bag, at: i32, stack: Stack?) {
         if let i = self.shown_at(bag) {
             self.shown[i].put(at, stack)
             return
         }
-        let there = self.find(bag) else return
-        let code = if let err(e) = self.ctx().inventory_set(there, u32.wrap(at), stack_bytes(stack)) { e.code } else { 0 }
+        _ = self.set(bag, at, stack_bytes(stack))
+    }
+
+    pub fn put_shared(mut self, bag: Bag, at: i32, stack: Shared<Stack>) {
+        if let i = self.shown_at(bag) {
+            self.shown[i].put(at, if stack.value.is_empty() { none } else { some(stack.value.copy()) })
+            return
+        }
+        let bytes = if let tag = stack.value.to_nbt() { to_bytes(tag) } else { [] }
+        if not self.set(bag, at, bytes) { return }
+        if let Player(who) = bag { self.last = some((who, at, stack.copy())) }
+    }
+
+    // Whether the server took it.
+    fn set(mut self, bag: Bag, at: i32, bytes: List<u8>) -> bool {
+        self.last = none
+        let there = self.find(bag) else return false
+        let code = if let err(e) = self.ctx().inventory_set(there, u32.wrap(at), bytes) { e.code } else { 0 }
         self.did("inventory_set", code)
+        return code == 0
     }
 
     pub fn menu(self, who: Uuid) -> MenuInfo? {
@@ -318,6 +357,7 @@ impl BagHost {
         let p = self.player(who) else return 0
         // Another menu's slots have another handle.
         _ = self.found.remove(key_of(Bag.Menu(who)))
+        _ = self.found.remove(key_of(Bag.QuietMenu(who)))
         return match self.ctx().menu_open(p, menu, title, over, slot_bytes(slots)) {
             ok(number) => number,
             err(e) => {
@@ -353,6 +393,7 @@ impl BagHost {
     pub fn close(mut self, who: Uuid) {
         let p = self.player(who) else return
         _ = self.found.remove(key_of(Bag.Menu(who)))
+        _ = self.found.remove(key_of(Bag.QuietMenu(who)))
         let code = if let err(e) = self.ctx().menu_close(p) { e.code } else { 0 }
         self.did("menu_close", code)
     }
@@ -360,6 +401,7 @@ impl BagHost {
     pub fn leave(mut self, who: Uuid) {
         let p = self.player(who) else return
         _ = self.found.remove(key_of(Bag.Menu(who)))
+        _ = self.found.remove(key_of(Bag.QuietMenu(who)))
         let code = if let err(e) = self.ctx().menu_leave(p) { e.code } else { 0 }
         self.did("menu_leave", code)
     }

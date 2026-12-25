@@ -2,18 +2,23 @@
 import code.{start}
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.boxes.{bool_value, int_value}
-import jrt.classes.{CLIENTBOUND_SET_ENTITY_DATA_PACKET, CRAFT_SERVER, DATA_ACCESSOR, DATA_BUILDER, DATA_VALUE, JAVA_PLUGIN, MINECRAFT_ARMADILLO_STATE, MINECRAFT_BLOCK_POS, MINECRAFT_ZOMBIE, MINECRAFT_POSE, MINECRAFT_SNIFFER_STATE, MINECRAFT_VILLAGER_DATA, RAW_VALUE}
+import jrt.classes.{BYTE_ARRAY, CLIENTBOUND_CUSTOM_PAYLOAD_PACKET, CLIENTBOUND_SET_ENTITY_DATA_PACKET, CRAFT_SERVER, DATA_ACCESSOR, DATA_BUILDER, DATA_VALUE, DISCARDED_PAYLOAD, JAVA_PLUGIN, MINECRAFT_ARMADILLO_STATE, MINECRAFT_BLOCK_POS, MINECRAFT_CHAT_FORMATTING, MINECRAFT_GAME_TYPE, MINECRAFT_ZOMBIE, MINECRAFT_POSE, MINECRAFT_SNIFFER_STATE, MINECRAFT_VILLAGER_DATA, RAW_VALUE}
+import jrt.data.{Data}
 import jrt.entities.{loaded_ref}
 import jrt.entity_host.{put_entity}
 import jrt.enums_bukkit.{constant_name, known}
 import jrt.minecraft_accessors.{accessor_of}
 import jrt.minecraft_births as births
+import jrt.jobs.{run_due}
+import jrt.maps.{size}
 import jrt.minecraft_categories as categories
+import jrt.minecraft_deeds as deeds
 import jrt.minecraft_entities as places_of
 import jrt.minecraft_entities.{get_level}
 import jrt.minecraft_handles as handles
-import jrt.minecraft_ids.{id_in, parse}
+import jrt.minecraft_ids.{id_in, identifier, parse}
 import jrt.minecraft_nbt.{compound_with, tag_in as nbt_in}
+import jrt.minecraft_packets.{bytes_of}
 import jrt.minecraft_places as places
 import jrt.minecraft_places.{pos_of}
 import jrt.minecraft_registries as registries
@@ -26,7 +31,8 @@ import jrt.minecraft_values as values
 import jrt.object.{box_bool, box_float, box_int, box_long}
 import jrt.optionals
 import jrt.outside.{Place, Uuid}
-import jrt.players.{player_ref}
+import jrt.minecraft_math.{new_random}
+import jrt.players.{player_ref, uuid_of}
 import jrt.plugins
 import jrt.vm.{MESSAGE, Vm}
 import std.nbt.{Tag}
@@ -49,6 +55,7 @@ fn main() {
         ("one_a_plugin_brings", one_a_plugin_brings),
         ("places_in_one_number", places_in_one_number),
         ("what_types_spawn_as", what_types_spawn_as),
+        ("deeds_by_minecrafts_own", deeds_by_minecrafts_own),
     ]
     for (name, part) in parts {
         var faults: List<String> = []
@@ -60,6 +67,79 @@ fn main() {
     }
     assert(failed == 0, "{failed} things are wrong")
     println("minecraft_entities: all passed")
+}
+
+/// What plugins do to a player, a world and the server.
+fn deeds_by_minecrafts_own(faults: mut List<String>) {
+    let (made_vm, a, _, _) = server()
+    var vm = made_vm
+    let ann = handles.handle_of(mut vm, a)!
+    let who = uuid_of(vm, a)!
+    let creative = known(mut vm, MINECRAFT_GAME_TYPE, "CREATIVE")
+    let changed = deeds.set_mode(mut vm, ann, creative)!
+    let again = deeds.set_mode(mut vm, ann, creative)!
+    want(mut faults, changed and not again and vm.host.game_mode(who) == 1, "her game mode")
+    want(mut faults, not deeds.is_game_master(vm, ann)!, "a player who's no operator")
+
+    let abilities = deeds.abilities(mut vm, ann)!
+    deeds.set_speed(mut vm, "fly", abilities, 0.25)!
+    want(mut faults, deeds.flying_speed(vm, abilities)! == 0.25 and vm.host.abilities(who).fly_speed == 0.25, "she flies at {vm.host.abilities(who).fly_speed}")
+
+    // It goes out in the tick after.
+    let connection = handles.connection(mut vm, ann)!
+    vm.host.packets.sent.clear()
+    deeds.acknowledge(mut vm, connection, 300)!
+    want(mut faults, vm.host.packets.sent.is_empty(), "it went at once")
+    for _ in 0..2usize {
+        vm.host.clock += 50
+        let now = vm.host.now_millis()
+        run_due(mut vm, now)
+    }
+    want(mut faults, vm.host.packets.sent.any(|p| p.0 == who and p.1 == 5 and p.2 == [172u8, 2]), "what she did is acknowledged with {vm.host.packets.sent.len()} packets")
+    want(mut faults, if let err(_) = deeds.acknowledge(mut vm, connection, -1) { true } else { false }, "a number below 0")
+
+    let hello = vm.new_text("hello")
+    let message = mc_text.literal(mut vm, hello)!
+    let red = known(mut vm, MINECRAFT_CHAT_FORMATTING, "RED")
+    let bold = known(mut vm, MINECRAFT_CHAT_FORMATTING, "BOLD")
+    _ = deeds.with_look(mut vm, message, red)!
+    _ = deeds.with_look(mut vm, message, bold)!
+    let look = mc_text.text_tag(vm, message)!.to_snbt()
+    want(mut faults, look.contains("bold:1b") and look.contains("color:\"red\""), "it looks like {look}")
+    let server_of = mc_server.the_server(mut vm)
+    let list = mc_server.player_list(mut vm, server_of)
+    vm.host.done.clear()
+    deeds.tell_everyone(mut vm, list, message, true)!
+    want(mut faults, vm.host.done.any(|line| line.starts_with("action bar Ann") and line.contains("hello")), "{vm.host.done}")
+
+    let payload = vm.new_object(DISCARDED_PAYLOAD)
+    let channel = identifier(mut vm, "shop:open")
+    let data = vm.new_with(BYTE_ARRAY, Data.Bytes([7, 8]))
+    vm.put_r(payload, 0, channel)
+    vm.put_r(payload, 1, data)
+    let packet = vm.new_object(CLIENTBOUND_CUSTOM_PAYLOAD_PACKET)
+    deeds.new_payload(mut vm, packet, payload)!
+    want(mut faults, bytes_of(mut vm, packet)! == (25, [9u8, b's', b'h', b'o', b'p', b':', b'o', b'p', b'e', b'n', 7, 8]), "a message on a channel")
+
+    let level = get_level(mut vm, ann)!
+    let keys = deeds.level_keys(mut vm, server_of)!
+    want(mut faults, size(mut vm, keys)! == 1, "the worlds")
+    vm.host.done.clear()
+    deeds.set_weather(mut vm, server_of, level, 0, 6000, true, false)!
+    want(mut faults, vm.host.done.any(|line| line.contains("raining:1b") and line.contains("rain:6000")), "{vm.host.done}")
+    let delay = deeds.weather_length(mut vm, "12000 24000")
+    let random = new_random(mut vm)!
+    let ticks = deeds.sample(mut vm, delay, random)!
+    want(mut faults, ticks >= 12000 and ticks <= 24000, "rain takes {ticks}")
+
+    let rules = deeds.rules_of(mut vm, level)!
+    let rule = deeds.rule_constant(mut vm, "ADVANCE_TIME")!
+    let same = deeds.rule_constant(mut vm, "ADVANCE_TIME")!
+    want(mut faults, rule == same, "two objects for a rule")
+    let off = box_bool(mut vm, false)
+    deeds.set_rule_there(mut vm, rules, rule, off, level)!
+    let now_off = deeds.rule_there(mut vm, rules, rule)!
+    want(mut faults, not bool_value(vm, now_off)!, "the rule that was set")
 }
 
 /// The way from a type to Bukkit's category, for one of each.
@@ -367,9 +447,19 @@ fn setting_an_entitys_own(faults: mut List<String>) {
 
     let health = access_of(mut vm, 8, "FLOAT")
     let ten = box_float(mut vm, 10.0)
-    if let err(e) = synched.set(mut vm, its_own, health, ten) { want(mut faults, why(mut vm, e).contains("value 8"), "check 5 of it") } else { faults.push("a value nothing can set") }
+    vm.host.done.clear()
+    synched.set(mut vm, its_own, health, ten)!
+    want(mut faults, vm.host.done.len() == 1 and vm.host.done[0].contains("synced=[[B;8B,1B,3B,65B,32B,0B,0B]]"), "a mob's is set as clients get it: {vm.host.done}")
     let wrong = access_of(mut vm, 8, "BYTE")
     if let err(e) = synched.set(mut vm, its_own, wrong, ten) { want(mut faults, why(mut vm, e).contains("is a FLOAT, not a BYTE"), "check 6 of it") } else { faults.push("a value of another kind") }
+
+    // Of what's no mob, only what something saved says.
+    let boat = put_entity(mut vm.host, "minecraft:oak_boat", Place { world: "minecraft:overworld", x: 5.0, y: 64.0, z: 3.0, yaw: 0.0, pitch: 0.0 }, Tag.Compound(LinkedMap()))
+    has(mut vm, boat, [(false, 0, [0]), (false, 1, [172, 2]), (false, 6, [0]), (false, 8, [0]), (false, 8, [0]), (false, 8, [0]), (false, 20, [0]), (false, 1, [0]), (false, 3, [0, 0, 0, 0])])
+    let bukkits = loaded_ref(mut vm, boat)
+    let games = handles.get_handle(mut vm, bukkits)!
+    let boats = synched.entity_data(mut vm, games)!
+    if let err(e) = synched.set(mut vm, boats, health, ten) { want(mut faults, why(mut vm, e).contains("value 8"), "check 5 of it") } else { faults.push("a value nothing can set") }
 }
 
 // Puts what's made somewhere, as WorldEdit does with one it pastes.

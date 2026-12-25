@@ -21,7 +21,7 @@ import tools.jar2calcite.pack.{Ask, PACKETS, Plan, asks_for, pack, plan, plugin_
 import tools.jar2calcite.old_names.{names_for}
 import tools.jar2calcite.program.{Program, shown}
 import tools.jar2calcite.reflect.{build}
-import tools.jar2calcite.sorting.{Bunch, Card, card, sorted, why_together}
+import tools.jar2calcite.sorting.{Bunch, apart, Card, card, sorted, why_together}
 import tools.jar2calcite.versions.{is_games}
 import tools.repo.{root}
 
@@ -37,7 +37,8 @@ Turns a Java plugin for Bukkit or Paper into a Calcite plugin. No Java is needed
   calx tools/jar2calcite.calx FOLDER [OUT.calcite]
       Makes one bundle of several plugins, or of all in a folder. Plugins that use each other, as many
       do Vault or PlaceholderAPI, have to be in one: apart, they can't reach each other's Java objects.
-      Each keeps its name, its settings and its commands.
+      Each keeps its name, its settings and its commands. Plugins that don't need each other take less
+      memory and load faster apart, with --each.
   calx tools/jar2calcite.calx FOLDER --each OUT
       Makes as many bundles as it can of the plugins in a folder, and puts them in the folder OUT. Those
       that need each other go into one, called after the plugin the others need, and each of the rest gets
@@ -377,6 +378,7 @@ fn ready_group(group: own Group) -> Ready ! Error {
     var left_out: List<(usize, Refused)> = []
     var packed: List<(String, String)> = []
     var not_got: List<String> = []
+    var needs: String? = none
     for (n, p) in group.all.enumerate() {
         var said: List<String> = []
         var refused: List<Refused> = []
@@ -398,7 +400,7 @@ fn ready_group(group: own Group) -> Ready ! Error {
             }
         }
         make_event_classes(p.jar, mut held)
-        let downloaded = try jars_downloaded(mut store, p.jar, held, p.info, wishes, say, mut said, mut refused)
+        let downloaded = try jars_downloaded(mut store, p.jar, held, p.info, wishes, say, mut said, mut refused, mut needs)
         held.extend(downloaded)
         for i in 0..held.len() {
             held[i].old_names = some(old_names.copy())
@@ -412,6 +414,7 @@ fn ready_group(group: own Group) -> Ready ! Error {
     var world = try new_world(store)
     world.packed_in = packed
     world.not_got = not_got
+    world.needs = needs
     for (_, r) in left_out {
         for c in r.classes {
             world.licensed_away.insert(c.copy(), r.artifact.shown())
@@ -427,8 +430,8 @@ fn ready_group(group: own Group) -> Ready ! Error {
     world.add_plugins(members)
     for (n, r) in left_out {
         let is_there = world.stands_in_for(library_of(r.artifact))
-        if r.mark != 0 {
-            world.left_out.push((n, r.mark, is_there))
+        if let mark = r.mark {
+            world.left_out.push((n, mark, is_there))
         }
         let instead = if is_there { "it has Calcite's own in its place" } else if r.is_downloaded { "it isn't, and the plugin doesn't find its classes" } else { "it isn't, and what the plugin calls in it is listed as missing" }
         let how = if r.is_downloaded { "it downloads {r.artifact.shown()} as it runs" } else { "it uses {r.artifact.shown()}" }
@@ -487,7 +490,7 @@ fn own_libraries(store: mut Store, info: PluginInfo, wishes: Wishes, said: mut L
                 let source = if needs_source { r.artifact.source(got.host) } else { String() }
                 var l = try open_library(r.artifact, got.bytes, id, r.about, source)
                 if got.host != CENTRAL {
-                    l.got_from = "{r.artifact.shown()} from {r.artifact.address(got.host)}, SHA-256 {got.sum}"
+                    l.got_from = "{r.artifact.shown()} from {r.artifact.address_of(got.host, got.build)}, SHA-256 {got.sum}"
                 }
                 out.push(l)
             },
@@ -596,7 +599,29 @@ fn convert_jars(jars: List<String>, wanted: String) ! Error {
     let name = path.file_stem(if wanted.is_empty() { path.normalize(jars[0]) } else { wanted.copy() }) ?? "plugins"
     let as_plugin = try plan_of(r, name, Beside {})
     let out = if wanted.is_empty() { "{as_plugin.id}.calcite" } else { wanted.copy() }
-    try make_bundle(r, as_plugin, out, started, Beside {})
+    try make_bundle(r, as_plugin, out, started, Beside { lines: try better_apart(jars, r, out) })
+}
+
+// Says which of a bundle's plugins would do as well in one of their own, if any would.
+fn better_apart(jars: List<String>, r: Ready, out: String) -> List<String> ! Error {
+    if r.group.all.len() < 2 {
+        return []
+    }
+    let there = try paper_names()
+    var cards: List<Card> = []
+    for p in r.group.all {
+        // What's wrong with one in it was said as the plugin was opened.
+        var said: List<String> = []
+        cards.push(card(p.file, p, jars_within(p.jar, mut said), |name| there.has(name) or r.world.may_be_papers(name)))
+    }
+    let each = apart(cards)
+    if each.len() < 2 {
+        return []
+    }
+    let parent = path.parent_dir(out) ?? ""
+    let folder = if parent.is_empty() { String("plugins") } else { parent }
+    let bundles = each.map(|members| names_of(cards, members)).join("; ")
+    return ["these don't need each other: {bundles}. In one bundle they take more memory and longer to load than each in its own. To have them apart, delete {in_shell(out)} and run: calx tools/jar2calcite.calx {jars.map(|j| in_shell(j)).join(" ")} {EACH} {in_shell(folder)}"]
 }
 
 fn make_bundle(r: Ready, as_plugin: Plan, out: String, started: Instant, beside: Beside) ! Error {
@@ -1046,6 +1071,9 @@ fn jars_files(g: Group, p: Program) -> List<(String, List<u8>)> ! String {
             out.push((if n == 0 { name.copy() } else { "\u{1}{n}/{name}" }, bytes.copy()))
         }
     }
+    if let needs = p.world.needs {
+        out.push((String("\u{1}needs"), needs.to_bytes()))
+    }
     for (i, l) in p.world.libraries.enumerate() {
         if l.is_used and not l.is_held and (l.reads_files or l.gives_services) {
             for (name, bytes) in try l.files() {
@@ -1109,6 +1137,8 @@ fn convert(r: Ready) -> Program ! Error {
     world.keep_own_names(lib.by_name)
     world.boots = boots_of(r)
     world.has_choices = r.group.all.any(|p| p.info.commands.any(|c| c.has_choice))
+    let register = String("register")
+    world.has_register = r.group.all.any(|p| p.info.commands.any(|c| c.name.to_lower_root() == register or c.aliases.any(|a| a.to_lower_root() == register))) or world.has_name(register)
     var p = try build(lib, world, mains_of(r), try paper_names())
     p.has_traces = args().any(|a| a == TRACES)
     var statements: usize = 0

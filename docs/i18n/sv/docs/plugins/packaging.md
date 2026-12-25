@@ -91,7 +91,7 @@ Calcite letar efter den exakta sökvägen för serverns operativsystem och proce
 
 ## Godtagen form och godtagna namn {#accepted-form-and-names}
 
-`--pack-plugin` packar `plugin.toml`, `plugin.wasm` och katalogerna `native/`, `src/`, `data/` och `assets/`, och hoppar över namn som börjar med `.`, som `.gitkeep`, `.DS_Store` eller `.git/`. Den stoppar vid en länk eller annan specialfil som inte hoppas över, vid en fil i `native/` som inte är en `.so`, `.dll` eller `.dylib` direkt i den, och vid en `plugin.toml` som inte är UTF-8. Lämna katalogen oförändrad tills packningen är klar: en fil som byts mot en länk under tiden kan packas som filen som länken leder till.
+`--pack-plugin` packar `plugin.toml`, `plugin.wasm`, `pack.mcmeta` och katalogerna `native/`, `src/`, `data/` och `assets/`, och hoppar över namn som börjar med `.`, som `.gitkeep`, `.DS_Store` eller `.git/`. Den stoppar vid en länk eller annan specialfil som inte hoppas över, vid en fil i `native/` som inte är en `.so`, `.dll` eller `.dylib` direkt i den, och vid en `plugin.toml` som inte är UTF-8. Lämna katalogen oförändrad tills packningen är klar: en fil som byts mot en länk under tiden kan packas som filen som länken leder till.
 
 Calcite laddar ett paket bara om varje sökväg i det följer de här reglerna:
 
@@ -100,7 +100,7 @@ Calcite laddar ett paket bara om varje sökväg i det följer de här reglerna:
 - En del är högst 100 byte och en sökväg högst 200.
 - Inga två sökvägar eller kataloger skiljer sig bara i skiftläge, och ingen fil har namnet på en katalog i något skiftläge.
 
-Pluginkatalogen godtar bara arkiv i den form som `--pack-plugin` skriver. Den nekar ett arkiv som gjorts med ett annat zip-verktyg, även ett som håller samma filer. `version` i `plugin.toml` får vara högst 128 byte där. Den tar högst 4 096 filer, 128 MiB (134 217 728 byte) både packat och uppackat, och en `plugin.toml` på högst 16 KiB (16 384 byte). `--pack-plugin` packar upp till 65 534 filer, 128 MiB (134 217 728 byte) per fil, en `plugin.toml` på högst 1 MiB (1 048 576 byte) och 512 MiB både packat och uppackat, och skriver ut en varning för varje katalogsgräns som ett paket överskrider.
+Pluginkatalogen godtar bara arkiv i den form som `--pack-plugin` skriver. Den nekar ett arkiv som gjorts med ett annat zip-verktyg, även ett som håller samma filer. `version` i `plugin.toml` får vara högst 128 byte där. Den tar högst 8 192 filer, 128 MiB (134 217 728 byte) både packat och uppackat, och en `plugin.toml` och en `pack.mcmeta` på högst 16 KiB (16 384 byte) vardera. `--pack-plugin` packar upp till 65 534 filer, 128 MiB (134 217 728 byte) per fil, en `plugin.toml` och en `pack.mcmeta` på högst 1 MiB (1 048 576 byte) vardera och 512 MiB både packat och uppackat, och skriver ut en varning för varje katalogsgräns som ett paket överskrider.
 
 ## Installera och kontrollera förtroendet {#install-and-check-trust}
 

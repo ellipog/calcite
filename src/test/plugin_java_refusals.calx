@@ -1,0 +1,185 @@
+/// What one converted plugin hears of an event that another refused, on a live server (CAL-2835): that it's cancelled,
+/// that a listener which ignores those isn't asked, and that one which takes it back has it happen after all. On Paper
+/// every plugin has the same event, so it has to be the same for two that were converted one by one and for two in one
+/// bundle.
+module test.plugin_java_refusals
+
+import protocol.chat.{LastSeenUpdate, ServerboundChat}
+import protocol.play.{ServerboundPlayerAction}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet, use_on}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.pos.{BlockPos}
+
+const START_DESTROY_BLOCK: i32 = 0
+const DROP_ITEM: i32 = 4
+
+/// The events it's tried with, which the library has functions of its own for each.
+const KINDS: [str; 6] = ["BlockBreakEvent", "PlayerInteractEvent", "PlayerDropItemEvent", "EntityDamageEvent", "PlayerCommandPreprocessEvent", "AsyncPlayerChatEvent"]
+
+/// Refuses one kind of event before anybody else has a say.
+fn guard() -> String {
+    var out = String("field String refuses\nenable\n  refuses = \"nothing\"\ncommand allow\n  refuses = \"nothing\"\ncommand pretty\n  refuses = \"looks\"\n")
+    for kind in KINDS {
+        out.push_str("on {kind} LOWEST\n  if refuses.equals(\"{kind}\")\n    e.setCancelled(true)\n  end\ncommand no_{kind.to_lower_root()}\n  refuses = \"{kind}\"\n")
+    }
+    out.push_str("on AsyncPlayerChatEvent LOW\n  if refuses.equals(\"looks\")\n    e.setFormat(\"%25s says %25s\")\n  end\n")
+    return out
+}
+
+/// Counts what isn't cancelled, says what came of each, and takes a refusal back where it's told to.
+fn keeper() -> String {
+    var out = String("field String lets\nenable\n  lets = \"no\"\ncommand lets_all\n  lets = \"yes\"\ncommand lets_none\n  lets = \"no\"\n")
+    for kind in KINDS {
+        out.push_str("on {kind} HIGH ignoring\n  log \"{kind} counted\"\non {kind} HIGHEST\n  if lets.equals(\"yes\")\n    e.setCancelled(false)\n  end\non {kind} MONITOR\n  log \"{kind}\", e.isCancelled()\n")
+    }
+    return out
+}
+
+struct Scene {
+    s: Server
+    ann: usize
+    way: str
+    /// How many cows there have been. None is killed, as that can be refused too, and would leave items.
+    cows: i32 = 0
+}
+
+impl Scene {
+    fn is_so(mut self, check: str) -> bool {
+        return answer_fast(mut self.s.rig, "execute if {check}").contains("passed")
+    }
+
+    /// Has Ann do what `kind` is about, and says whether it happened.
+    fn does(mut self, kind: str) -> bool {
+        _ = self.s.sent(self.ann)
+        match kind {
+            "BlockBreakEvent" => {
+                self.s.rig.send(self.ann, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 2, y: 100, z: 0 }, direction: 4u8, sequence: 1 }, State.Play))
+                self.s.rig.tick_n(3)
+                return not self.is_so("block 2 100 0 stone")
+            },
+            "PlayerInteractEvent" => {
+                self.s.rig.send(self.ann, use_on(BlockPos { x: 0, y: 100, z: 2 }, 2))
+                self.s.rig.tick_n(3)
+                return self.is_so("block 0 100 2 lever[powered=true]")
+            },
+            "PlayerDropItemEvent" => {
+                self.s.rig.send(self.ann, packet(ServerboundPlayerAction { action: DROP_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+                self.s.rig.tick_n(3)
+                return self.is_so("entity @e[type=item]")
+            },
+            "EntityDamageEvent" => {
+                let cow = self.cow()
+                self.s.rig.console("damage {cow} 3 generic")
+                self.s.rig.tick_n(3)
+                return answer_fast(mut self.s.rig, "data get entity {cow} Health").contains("7.0f")
+            },
+            "PlayerCommandPreprocessEvent" => return self.s.run(self.ann, "list").any(|l| l.contains("commands.list.players")),
+            _ => {
+                self.s.rig.send(self.ann, packet(ServerboundChat { message: "hello", time_stamp: 42, salt: 7, signature: none, last_seen: LastSeenUpdate.empty() }, State.Play))
+                self.s.rig.tick_n(3)
+                return self.s.sent(self.ann).any(|p| p.0.contains("chat"))
+            },
+        }
+    }
+
+    /// The newest cow.
+    fn cow(self) -> String {
+        return "@e[tag=cow{self.cows},limit=1]"
+    }
+
+    /// Runs these at the console, and forgets what comes of it.
+    fn quietly(mut self, lines: List<String>) {
+        for line in lines { self.s.rig.console(line) }
+        self.s.rig.tick_n(2)
+        self.s.listen()
+        self.s.log.clear()
+    }
+
+    fn sets(mut self) {
+        self.cows += 1
+        let tag = "cow{self.cows}"
+        self.quietly([
+            "setblock 2 100 0 stone", "setblock 0 100 2 lever[face=floor,powered=false]", "kill @e[type=item]",
+            "summon cow 4 100 4 \{NoAI:1b,Silent:1b,Tags:[\"{tag}\"]\}", "clear Ann", "item replace entity Ann weapon.mainhand with minecraft:stick 5",
+        ])
+        // As hard a blow is no blow within ten ticks.
+        self.s.rig.tick_n(12)
+    }
+
+    /// What the keeper says of `kind` as Ann does it, and whether it happened.
+    fn tries(mut self, kind: str, about: str, happens: bool, should: List<String>) {
+        self.sets()
+        let did = self.does(kind)
+        self.s.listen()
+        let said = self.s.log.filter(|l| l.contains("{kind} ")).map(|l| l[l.find(kind)!..].copy())
+        self.s.want(did == happens, "{self.way}, {kind}, {about}: it happened, {did}")
+        self.s.want(said == should, "{self.way}, {kind}, {about}: {said}")
+    }
+}
+
+fn exercise(calx: String, way: str, guards: str) {
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    var jars = List<String>()
+    for (name, lines) in [(guards, guard()), ("Keeper", keeper())] {
+        let jar = join(dir.copy(), "{name}.jar")
+        write(jar, plugin_jar(name, lines))!
+        jars.push(jar)
+    }
+    var bundles: List<List<String>> = []
+    if way == "one bundle" {
+        bundles.push(jars)
+    } else {
+        for jar in jars { bundles.push([jar.copy()]) }
+    }
+    let count = bundles.len()
+    for (i, some_jars) in bundles.enumerate() {
+        let told = convert(calx, some_jars, join(plugins, if way == "one bundle" { "both.calcite" } else if i == 0 { "{guards.to_lower_root()}.calcite" } else { "keeper.calcite" }))
+        assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    }
+    var s = Server.start(dir.copy(), count)
+    let ann = s.join("Ann")
+    for line in ["gamemode creative Ann", "gamerule spawn_mobs false", "kill @e[type=!player]", "fill -3 99 -3 6 99 6 stone", "fill -3 100 -3 6 104 6 air", "tp Ann 0.5 100 0.5"] { s.rig.console(line) }
+    s.rig.accept_pending(ann)
+    s.rig.tick_n(3)
+    var h = Scene { s: s, ann: ann, way: way }
+    for kind in KINDS {
+        h.quietly(["allow", "lets_none"])
+        h.tries(kind, "nobody says no", true, ["{kind} counted", "{kind} false"])
+        h.quietly(["no_{kind.to_lower_root()}"])
+        h.tries(kind, "refused", false, ["{kind} true"])
+        h.quietly(["lets_all"])
+        h.tries(kind, "taken back", true, ["{kind} false"])
+    }
+    // One that a plugin has look otherwise is no refusal, and everybody sees it once.
+    h.quietly(["pretty", "lets_none"])
+    h.sets()
+    _ = h.s.told(ann)
+    h.s.rig.send(ann, packet(ServerboundChat { message: "hello", time_stamp: 42, salt: 7, signature: none, last_seen: LastSeenUpdate.empty() }, State.Play))
+    h.s.rig.tick_n(3)
+    let seen = h.s.told(ann).filter(|l| l.contains("hello"))
+    h.s.want(seen.len() == 1 and seen[0].contains("says"), "{way}, a line that looks otherwise: {seen}")
+    h.s.listen()
+    let said = h.s.log.copy()
+    h.s.want(said.any(|l| l.ends_with("AsyncPlayerChatEvent false")) and said.any(|l| l.ends_with("AsyncPlayerChatEvent counted")), "{way}, what's said of it: {said}")
+    h.s.stop()
+    h.s.all_well()
+    remove_dir_all(dir)!
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    exercise(calx.copy(), "one by one", "Guard")
+    exercise(calx, "one bundle", "Guard")
+    println("ok")
+}

@@ -61,7 +61,7 @@ import plugin.host.{Post}
 import protocol.ids.{packet_names}
 import protocol.play.{ClientboundSetPlayerTeam}
 import protocol.state.{Bound, State}
-import plugin.isolation.{Budget, Clocked, FAULTS_LOGGED, Fault, FaultKind, FaultWindow, Guard, NativeTiming, ReportQueue, write_report}
+import plugin.isolation.{Budget, Clocked, FAULTS_LOGGED, Fault, FaultKind, FaultWindow, Guard, NativeTiming, Outcome, ReportQueue, write_report}
 import plugin.loader.{Entry, Notice, Ordered, PluginHost, Problem, Runtime, Settings, TerrainSlot, order}
 import plugin.datapacks.{find_packs}
 import plugin.manifest.{Manifest, Version, VersionReq, id_problem}
@@ -97,6 +97,19 @@ fn check(good: bool, what: String) {
     if not good {
         panic(what)
     }
+}
+
+// Checks that a call gave `want`, and says how it ended if it didn't.
+fn answered(out: Outcome, want: i32, what: String) {
+    if out.status == some(want) { return }
+    let ended = if let f = out.fault {
+        "{f.kind.name()}: {f.message}"
+    } else if out.ran {
+        String("no fault")
+    } else {
+        String("it never ran: its tick had no time left, or the plugin is disabled")
+    }
+    panic("{what}: status {out.status}, not {want}, after {out.micros} us ({ended})")
 }
 
 fn v(text: str) -> Version {
@@ -1995,6 +2008,8 @@ fn notice_texts() {
     let all = [
         Notice.Loaded(String("demo"), String("0.1.0"), String("native"), 1200),
         Notice.Slow(String("demo"), 400000),
+        Notice.LoginsUnchecked(String("demo"), [], true),
+        Notice.LoginsUnchecked(String("demo"), [String("gate"), String("door")], true),
         Notice.Summary(2, 1, 5000),
         Notice.Compiled(String("demo"), true, 3),
         Notice.Compiled(String("demo"), false, 3000),
@@ -2033,6 +2048,13 @@ fn notice_texts() {
         for part in ["demo", "mining-origin-radius", "64", "16"] {
             check(radius[0].message.contains(part), "{loc.code()}: a bad mining radius: {radius[0].message}")
         }
+        let open = ops_chat(Notice.LoginsUnchecked(String("Gate"), [], true), loc, 60)!
+        let named = ops_chat(Notice.LoginsUnchecked(String("Gate"), [], false), loc, 60)!
+        check(named.contains("Gate") and open.starts_with(named) and open.len() > named.len(), "{loc.code()}: nobody checks logins: {open}")
+        let left = ops_chat(Notice.LoginsUnchecked(String("Gate"), [String("Door")], true), loc, 60)!
+        check(left.contains("Gate") and left.contains("Door") and not left.contains(named), "{loc.code()}: another still does: {left}")
+        let unchecked = entries(Notice.LoginsUnchecked(String("Gate"), [], true), loc, 60)
+        check(unchecked.len() == 1 and unchecked[0].level == Level.Error, "{loc.code()}: an error in the log")
         let blocked = Notice.MiningBlocked(String("guard"))
         let warning = ops_chat(blocked.copy(), loc, 60)!
         check(warning.contains("guard") and warning.contains("player_break_check"), "{loc.code()}: missing protection alert: {warning}")
@@ -2482,6 +2504,7 @@ fn never_disabled(scratch: String) {
         s.reports = join(scratch.copy(), "never_disabled_reports")
         s.fault_limit = server
         var host = PluginHost.start(s, [FakeRuntime { log: rx.sender() }])
+        host.use_set_clock()
         _ = host.take_notices()
         let guarded = host.find(String("guarded"))!
         let kept = host.find(String("kept"))!
@@ -2498,7 +2521,7 @@ fn never_disabled(scratch: String) {
         let (faults, more) = told_faults(mut host, "kept")
         check(faults.len() == FAULTS_LOGGED and more.is_empty(), "the first few faults have lines: {faults.len()}")
         for f in faults { check(f.report != none and not f.disabled, "and reports") }
-        check(host.call(kept, String("c"), SCOPE_GLOBAL, Budget.Tick, 1, 40, []).status == some(42), "its next call runs")
+        answered(host.call(kept, String("c"), SCOPE_GLOBAL, Budget.Tick, 1, 40, []), 42, "its next call runs")
         for _ in 0..60 * 20 { host.new_tick() }
         let (none_after, counted) = told_faults(mut host, "kept")
         check(none_after.is_empty() and counted == [7u64], "one line counts the others: {counted}")
@@ -2552,6 +2575,7 @@ fn foreign_runtime(scratch: String) {
     let before = memory()
     var host = PluginHost.start(s.copy(), [FakeRuntime { log: rx.sender() }])
     check(memory() == before, "a foreign runtime supplies its own isolation without a native heap")
+    host.use_set_clock()
     let ns = host.take_notices()
     check(host.load_order == [String("wasmy")], "a runtime loads what it accepts: {host.load_order}")
     for id in ["wasmy", "bad_load", "broken", "pinned"] {
@@ -2565,7 +2589,8 @@ fn foreign_runtime(scratch: String) {
     let start_events = drain_events(mut rx)
     check(start_events.contains(String("unload:1")), "a foreign plugin whose on_load fails is unloaded immediately: {start_events}")
     let i = host.find(String("wasmy"))!
-    check(host.plugins[i].runtime == "fake" and host.call(i, String("c"), SCOPE_GLOBAL, Budget.Tick, 1, 40, []).status == some(42), "its calls go through the runtime")
+    check(host.plugins[i].runtime == "fake", "the fake runtime has it")
+    answered(host.call(i, String("c"), SCOPE_GLOBAL, Budget.Tick, 1, 40, []), 42, "its calls go through the runtime")
     _ = drain_events(mut rx)
     host.new_tick()
     _ = host.plugins[i].guard.settle(String("drain"), Budget.Tick, false, 10, some(0), none, 10000000)
@@ -3064,14 +3089,14 @@ fn concurrent_slots(scratch: String, demo: String) {
     for handle in [17i64, 31i64] {
         var g = Guard.new("reader{handle}", Budgets {}, 5, 60)!
         let load = g.run("load", Budget.Load, false, || if registration.set(255, handle) { 0i32 } else { -1i32 }, loading: true)
-        check(load.status == some(0), "load a logical native instance")
+        answered(load, 0, "load a logical native instance")
         readers.push(g)
     }
     parallel for guard in mut readers {
         let want = if guard.id == "reader17" { 17 } else { 31 }
         for _ in 0..16 {
             let out = guard.run("read", Budget.Load, true, || run_call(entry, 0, 8, 0, 0))
-            check(out.status == some(want), "concurrent native reads keep their instance")
+            answered(out, want, "concurrent native reads keep their instance")
         }
     }
 }
@@ -3109,7 +3134,9 @@ fn native_aliases(scratch: String, demo: String) {
         }
     }
     check(loads == 1 and has_log(ns, "primary", "hello primary"), "on_load sees only primary's host table")
-    check(host.call(0, String("echo"), SCOPE_GLOBAL, Budget.Tick, 2, 0, [42u8]).status == some(0) and host.output(0) == [42u8], "calls still use primary's table")
+    host.use_set_clock()
+    answered(host.call(0, String("echo"), SCOPE_GLOBAL, Budget.Tick, 2, 0, [42u8]), 0, "calls still use primary's table")
+    check(host.output(0) == [42u8], "and give its output")
     host.shutdown()
     let stopped = host.take_notices()
     check(stopped.len() == 1 and has_log(stopped, "primary", "bye"), "only primary unloads, once")
@@ -3843,7 +3870,8 @@ fn call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     check(pinned.worldgen_stage(selected, info, states, mut chunk) == STATUS_OK and chunk.block(0, -16, 0) == 2, "dispatch pinned provider")
     let before = pinned.plugins[1].guard.calls
     let vote = pinned.call(1, "check", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, AbiHandle.make(HANDLE_PLAYER, 0, 1).raw, [])
-    check(vote.status == some(0) and not pinned.plugins[0].enabled and pinned.bindings.permissions == none, "nested permission fault disables dual provider")
+    answered(vote, 0, "a nested permission fault isn't its caller's")
+    check(not pinned.plugins[0].enabled and pinned.bindings.permissions == none, "nested permission fault disables dual provider")
     check(pinned.plugins[1].guard.calls == before + 1 and pinned.worldgen_conflicts.is_empty(), "no retry or stale conflict")
     check(not pinned.take_notices().contains(Notice.InvalidWorldgenOverride), "no duplicate pin warning")
     chunk = Chunk.new(states, -32, 2, 0)
@@ -3974,13 +4002,18 @@ fn end_to_end(calx: String, root: String, scratch: String) -> String {
     check(ns.contains(Notice.BadMiningRadius(String("demo"))) and host.plugins[demo].mining_radius == 16, "a mining radius out of range is told of and leaves the default")
     let dependent = host.find(String("needs_demo"))!
     check(not ns.contains(Notice.BadMiningRadius(String("needs_demo"))) and host.plugins[dependent].mining_radius == 48, "the operator's mining radius")
-    check(host.call(demo, String("kind1"), SCOPE_REGION, Budget.Tick, 1, 40, [1u8, 2]).status == some(42), "a call's arguments reach the plugin")
-    check(host.call(demo, String("slots"), SCOPE_REGION, Budget.Tick, 8, 0, []).status == some(4), "native callbacks read the load value and cannot write")
+    // These calls share a tick's time. On a clock that stands still, a busy machine can't use it up.
+    // The calls that have to run out of time below are told to.
+    host.use_set_clock()
+    answered(host.call(demo, String("kind1"), SCOPE_REGION, Budget.Tick, 1, 40, [1u8, 2]), 42, "a call's arguments reach the plugin")
+    answered(host.call(demo, String("slots"), SCOPE_REGION, Budget.Tick, 8, 0, []), 4, "native callbacks read the load value and cannot write")
     let echo: List<u8> = String("e").repeat(16384).to_bytes()
-    check(host.call(demo, String("echo"), SCOPE_REGION, Budget.Tick, 2, 0, echo.copy()).status == some(0) and host.output(demo) == echo, "input past 256 bytes comes through take_result, and output back")
-    check(host.call(demo, String("cap"), SCOPE_GLOBAL, Budget.Tick, 6, u64(CAP_CONSOLE), []).status == some(1), "capabilities.toml granted console")
-    check(host.call(demo, String("cap"), SCOPE_GLOBAL, Budget.Tick, 6, u64(CAP_NET_HTTP), []).status == some(0), "net_http wasn't asked for")
-    check(host.call(demo, String("grow"), SCOPE_GLOBAL, Budget.Worldgen, 7, 20000, []).status == some(20000) and host.plugins[demo].guard.heap_used() == 0, "what a call allocates is freed after it")
+    answered(host.call(demo, String("echo"), SCOPE_REGION, Budget.Tick, 2, 0, echo.copy()), 0, "input past 256 bytes comes through take_result")
+    check(host.output(demo) == echo, "and output back")
+    answered(host.call(demo, String("cap"), SCOPE_GLOBAL, Budget.Tick, 6, u64(CAP_CONSOLE), []), 1, "capabilities.toml granted console")
+    answered(host.call(demo, String("cap"), SCOPE_GLOBAL, Budget.Tick, 6, u64(CAP_NET_HTTP), []), 0, "net_http wasn't asked for")
+    answered(host.call(demo, String("grow"), SCOPE_GLOBAL, Budget.Worldgen, 7, 20000, []), 20000, "a call allocates")
+    check(host.plugins[demo].guard.heap_used() == 0, "what a call allocates is freed after it")
 
     host.new_tick()
     let spin_ms = host.plugins[demo].guard.budget_ms(Budget.Tick)
@@ -3998,7 +4031,7 @@ fn end_to_end(calx: String, root: String, scratch: String) -> String {
     check(report_text.contains("plugin:demo:event:boom"), "the report has the plugin's frame")
     host.new_tick()
     let after_panic = host.call(demo, String("kind1"), SCOPE_REGION, Budget.Tick, 1, 1, [])
-    check(after_panic.status == some(1), "it still answers after a panic: {after_panic.status} {after_panic.micros} {host.plugins[demo].enabled} {if let f = after_panic.fault { f.message.copy() } else { String() }}")
+    answered(after_panic, 1, "it still answers after a panic")
     // A fault must not discard another plugin's work in the same tick.
     let needs = host.find(String("needs_demo"))!
     let extra = MineRequest { player: 1, world: 1, pos: BlockPos {}, expected: 1, origin: 1, request: 0, batch: 1, count: 1 }
@@ -4033,7 +4066,7 @@ fn end_to_end(calx: String, root: String, scratch: String) -> String {
         }
     }
     check(reports == 2, "two reports, for the runaway and the panic: {reports}")
-    check(host.call(needs, String("x"), SCOPE_REGION, Budget.Tick, 0, 0, []).status == some(0), "another plugin goes on")
+    answered(host.call(needs, String("x"), SCOPE_REGION, Budget.Tick, 0, 0, []), 0, "another plugin goes on")
 
     // The same sources are cached: built again, nothing is.
     let again = compile(demo_request.copy())!
@@ -4063,9 +4096,10 @@ fn end_to_end(calx: String, root: String, scratch: String) -> String {
     let ns2 = host2.take_notices()
     check(host2.load_order == [String("bundled"), String("loose"), String("risky")], "a bundle, a loose library and a trusted one: {host2.load_order}")
     check(has_log(ns2, "bundled", "hello bundled") and has_log(ns2, "loose", "hello loose") and has_log(ns2, "risky", "risky 3"), "each loaded as itself")
+    host2.use_set_clock()
     for i in [0usize, 1usize, 0usize] {
         let got = host2.call(i, "read", SCOPE_GLOBAL, Budget.Load, 8, 0, [])
-        check(got.status == some(if i == 0 { 7 } else { 5 }), "two copies of the same native library have independent slots")
+        answered(got, if i == 0 { 7 } else { 5 }, "two copies of the same native library have independent slots")
     }
     // Exponential calls but only 36 levels deep. Keep the input allocation live across the stop.
     host2.new_tick()
@@ -4075,15 +4109,13 @@ fn end_to_end(calx: String, root: String, scratch: String) -> String {
     let rf = recursive.fault!
     check(recursive.status == none and rf.kind == FaultKind.OutOfFuel and rf.report != none and host2.plugins[0].enabled, "recursive calls exhaust fuel: {rf.message}")
     check(host2.plugins[0].guard.heap_used() == 0, "the recursive call's heap is freed")
-    // Leave room for CI scheduling delays on the recovery tick only, not the fuel exhaustion call.
-    host2.plugins[0].guard.budgets.tick_ms = 500
     host2.new_tick()
     let recovered = host2.call(0, "fib", SCOPE_REGION, Budget.Tick, 9, 8, [1u8])
-    host2.plugins[0].guard.budgets.tick_ms = tick_ms
-    check(recovered.status == some(22) and recovered.fault == none, "the same plugin answers without a fault after recursive fuel exhaustion")
+    answered(recovered, 22, "the same plugin answers after recursive fuel exhaustion")
+    check(recovered.fault == none, "without a fault")
     let callback: extern "C" fn(u64, u32) -> i32 = reenter
     let address = unsafe { u64(callback.addr()) }
-    check(host2.call(2, "nested", SCOPE_GLOBAL, Budget.Tick, 99, address, [0u8; 10]).status == some(20), "a callback can reenter a bound export")
+    answered(host2.call(2, "nested", SCOPE_GLOBAL, Budget.Tick, 99, address, [0u8; 10]), 20, "a callback can reenter a bound export")
     host2.new_tick()
     let nested_ms = host2.plugins[2].guard.budget_ms(Budget.Tick)
     host2.force_clock(2, some(Clocked { ms: nested_ms }))
