@@ -14,7 +14,7 @@ module server.entity_io
 import nbt.tag.{Tag}
 import server.chunk_jobs.{io_thread, pending_read}
 import server.log.{Entry}
-import server.unstored.{Unstored}
+import server.unstored.{GoneBack, Unstored}
 import std.net.{Waker}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
@@ -64,6 +64,8 @@ pub enum Ask {
     Batched(u64)
     /// The store has those of the batches up to the one numbered so, but for those of the chunks given.
     Stored(u64, List<ChunkPos>)
+    /// Gives back some of those the store didn't take, where it's time to, for a later batch (CAL-3187).
+    Again(Sender<List<(i64, Tag?)>>)
     Close
     /// From now on, each batch written is first added to a rescue journal of its own, as `setup`
     /// says, its chunks' keys in the folder given (CAL-1040).
@@ -1271,7 +1273,7 @@ fn any_blocked(positions: List<ChunkPos>, blocked: Set<i64>) -> bool {
 // the disk, which changes nothing a read gives, as that comes from what's held first (CAL-1902).
 fn reads_pass(ask: Ask) -> bool {
     return match ask {
-        Ask.Batched(_) | Ask.Stored(_, _) => true,
+        Ask.Batched(_) | Ask.Stored(_, _) | Ask.Again(_) => true,
         Ask.Durable(_) | Ask.Failed(_) | Ask.Base(_) | Ask.Prune(_) => true,
         Ask.Flush(_) | Ask.FlushReady(_) | Ask.FlushAt(_, _, _) | Ask.Sync(_) | Ask.CopyOut(_, _, _) => true,
         _ => false,
@@ -1810,6 +1812,10 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
             if not s.closed { s.unstored.put(chunk_key(pos.x, pos.z), tag, true, true) }
         },
         Ask.Batched(batch) => s.unstored.batched(batch),
+        Ask.Again(to) => {
+            var reply = to
+            reply.send(if s.unstored.due_again() { s.unstored.go_again(Set<i64>()) } else { [] })
+        },
         Ask.Stored(batch, refused) => _ = s.unstored.stored(batch, refused.map(|pos| chunk_key(pos.x, pos.z))),
         Ask.Gate => {
             s.gated = true
@@ -2178,8 +2184,10 @@ pub struct EntityJobs {
     // The last full save `base` was told of before the thread started, which it's told first.
     base_before_start: u64 = 0
     gate_before_start: Receiver<EntityGateStart>? = none
-    // Whether the thread keeps the saves the rescue journal takes to the store, `keep_unstored`.
+    // Whether the thread keeps the saves the rescue journal takes to the store, `keep_unstored`, and those
+    // of them that come back.
     keeps_unstored: bool = false
+    gone_back: GoneBack<Tag?> = GoneBack<Tag?> {}
     // What `take_lines` took that wasn't lines, which `take_done` gives first (CAL-1886).
     held_done: Deque<EntityDone>? = none
     // For a test: the chunks whose reads `take_done` keeps back, and those it did (CAL-1902).
@@ -2377,6 +2385,7 @@ impl EntityJobs {
     pub fn hold_unstored(mut self, pos: ChunkPos, tag: own Tag?) {
         if not self.keeps_unstored { return }
         self.start()
+        self.gone_back.handed(chunk_key(pos.x, pos.z))
         self.to_asks.send(Ask.Unstored(pos, tag))
     }
 
@@ -2384,6 +2393,16 @@ impl EntityJobs {
     /// the batch.
     pub fn batched(mut self, batch: u64) {
         if self.keeps_unstored and self.storage == none { self.to_asks.send(Ask.Batched(batch)) }
+    }
+
+    /// Entity chunks whose last save the store didn't take, to be in the next batch, each with that save,
+    /// and has the thread look for more. Asked once for each batch, and as often while none is made
+    /// (CAL-3187).
+    pub fn saves_again(mut self) -> List<(i64, Tag?)> {
+        if not self.keeps_unstored or self.storage != none { return [] }
+        let came = self.gone_back.take()
+        if let to = self.gone_back.ask() { self.to_asks.send(Ask.Again(to)) }
+        return came
     }
 
     /// Holds entity writes until the saver reports the matching atomic journal batch durable,

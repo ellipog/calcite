@@ -3204,8 +3204,79 @@ fn goes_on_after_a_failed_save(dir: String) {
     _ = by.stores.drain_rest()
 }
 
+// A stop whose journal can't be written and can't be marked as older than the world either, so it's removed
+// before the world is saved. The store's own journal isn't the saver's: it has the only copy on a disk of what
+// the provider still refuses, and stays till the store has closed (CAL-3265).
+//
+// Its header names the `level.dat` there was as it began, and only the saver's journal knew the later ones. So
+// the next start has to take the world as the journal's with one that an autosave wrote before, where the
+// server ends in the middle of the stop, and with one that the stop itself writes, `ends`, where no new journal
+// can be made and the mark for the store's own can't be either till the end.
+fn stop_without_a_mark(dir: String, ends: bool) {
+    let net = Net.new()!
+    var w = open_world(dir, "no-mark-{ends}")
+    w.save(1, String("taken"))
+    w.provider.refuse(["save"])
+    w.save(1, String("refused"))
+    let world = "{w.case}/world"
+    let rescue = "{w.case}/rescue"
+    var saving = Saving.start(PlayerFiles { folder: "{world}/players/data" }, world.copy(), net.waker()!)
+    // Of another ID than the store's own, as the server's is.
+    var setup = setup_of(w.case, "journal", false)
+    setup.id = String("0022")
+    saving.open_journal(setup)
+    if not ends {
+        saving.save(Save.Level(level_at(2)))
+        saving.wait()
+    }
+    saving.fail_journal_syncs(4000000000)
+    let id = Uuid.parse(String(PLAYER))!
+    saving.tick = 1
+    saving.snapshot(1, [], live: [Save.Player(id, String("Alice"), Shared(player_tag(2)))], batch_seq: 1, entity_tick: some(1u64))
+    saving.wait()
+    // Each name the mark could have in the next minute.
+    let second = unsafe { Timestamp.now() }.unix_ms / 1000
+    var there = List<String>()
+    for s in second..second + 60 { there.push("{world}/rescue-past-0022-{s}") }
+    if ends { there.push("{world}/rescue-past-0011-all.part") }
+    for name in there { make_dir_all("{name}/in the way")! }
+    saving.pass_journal()
+    saving.wait()
+    for name in there { remove_dir_all(name.copy())! }
+    let level = "{world}/level.dat"
+    if ends {
+        let before = read(level.copy())!
+        saving.save(Save.Level(level_at(3)))
+        saving.clean(true)
+        saving.wait()
+        check(read(level)! != before, "the stop didn't write level.dat")
+        // As where the journal couldn't start again: it would have known this one.
+        for (_, file) in journal_files(rescue, String("journal")) { remove_file(file.copy())! }
+    }
+    var lines = List<Entry>()
+    var done = saving.take_done()
+    while let some_lines = done.pop_first() { lines.extend(some_lines) }
+    check(lines.any(|e| e.message.contains("Couldn't mark the rescue journal")), "the journal was marked: {lines}")
+    check(journal_files(rescue, String("entities-provider-minecraft_overworld")).len() == 1, "the store's own journal went with the saver's")
+    let crashed = "{w.case}-crashed"
+    copy_dir_all(w.case.copy(), crashed.copy())!
+    let after = w.provider.after_a_crash()
+    after.refuse([])
+    let next = next_start(crashed, w.id.world, after, false, "02-00-00", mut lines)
+    check(if let Recovery.Done(_) = next { true } else { false }, "the next start recovers nothing: {lines}")
+    check(after.has(RecordKind.Entities, 1) == some(nbt_of(at(1), String("refused"))), "the save the provider refused is lost")
+    w.provider.refuse([])
+    check(w.close() == none, "the store doesn't close")
+}
+
+// The world's `level.dat` with the time `time`, as the saver is handed it.
+fn level_at(time: i64) -> Tag {
+    return compound([("LevelName", Tag.Str(String("world"))), ("DataVersion", Tag.Int(DATA_VERSION)), ("Time", Tag.Long(time))])
+}
+
 pub fn main() {
     let dir = temp_dir()!
+    for ends in [false, true] { stop_without_a_mark(dir, ends) }
     refused_then_taken(dir)
     refused_for_good(dir)
     refused_reads(dir)
