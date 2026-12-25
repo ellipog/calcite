@@ -1,0 +1,1250 @@
+---
+title: Zdarzenia
+description: Wszystkie zdarzenia, które może obsłużyć wtyczka, np. dołączenie gracza lub zniszczenie bloku, wraz z opisem pól i informacją, czy zdarzenie można anulować.
+---
+
+# Zdarzenia
+
+Wygenerowano za pomocą tools/gen_plugin_abi.calx na podstawie plugins/api/v1/calcite_v1.toml. Nie edytuj.
+
+Użyj `event_subscribe` raz dla każdej pary zdarzenia i priorytetu. W przypadku `CallKind.event` celem wywołania zwrotnego jest ID zdarzenia. Jeśli wtyczka subskrybuje dane zdarzenie z kilkoma priorytetami, dolne 32 bity nadal zawierają ID, a górne 32 bity zawierają priorytet powiększony o jeden. W ramach jednego priorytetu wtyczki działają w kolejności wynikającej z zależności, a następnie według ID. SDK wywołuje pasujące funkcje obsługi w kolejności pól wtyczki.
+
+Funkcja obsługi odczytuje pola za pomocą `invocation_input`, czyli znacznika złożonego NBT, w którym kluczami są nazwy pól. Do zmiany modyfikowalnych pól służy `event_set_field`, a do anulowania zdarzeń, które na to pozwalają, `event_cancel`. Anulowanie nie przerywa przekazywania zdarzenia. Kolejne funkcje obsługi mogą je cofnąć aż do priorytetu `observe`, który pozwala tylko na odczyt.
+
+Typom pól odpowiadają znaczniki NBT. Liczby całkowite, zmiennoprzecinkowe i wartości logiczne mają odpowiednie znaczniki (wartość logiczna jest zapisywana jako bajt), a uchwyty są liczbami typu long. Typ `str` odpowiada ciągowi znaków, `text` komponentowi tekstowemu, `item` znacznikowi złożonemu stosu przedmiotów, `nbt` znacznikowi złożonemu, `block_pos` tablicy 3 liczb typu int, `vec3` liście 3 liczb typu double, a `list:` liście. Pole opcjonalne jest pomijane, gdy nie ma wartości.
+
+## status_ping
+
+Klient wysłał zapytanie o stan serwera na potrzeby listy serwerów. Zmiana pól wpływa na odpowiedź.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 0 | 1.0 | net | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | nie | Połączenie, z którego wysłano zapytanie. |
+| `protocol` | `u32` | tak | Wersja protokołu zadeklarowana przez klienta. Zmiana tego pola ustawia numer protokołu w odpowiedzi na zapytanie o stan serwera. |
+| `motd` | `text` | tak | Wiadomość dnia. |
+| `online` | `i32` | tak | Wyświetlana liczba graczy. |
+| `max_players` | `i32` | tak | Wyświetlany limit graczy. |
+| `version_name` | `str` | tak | Wyświetlana nazwa wersji. |
+
+## pre_auth
+
+Klient rozpoczął logowanie. Zdarzenie występuje przed uwierzytelnieniem. Po anulowaniu serwer odmawia dostępu i podaje powód.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 1 | 1.0 | net | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | nie | Połączenie. |
+| `name` | `str` | nie | Nazwa podana przez klienta. |
+| `address` | `str` | nie | Adres klienta lub, w przypadku korzystania z serwera proxy, adres przekazany przez ten serwer. |
+| `reason` | `text` | tak | Powód odmowy w przypadku anulowania. |
+
+## configuration_start
+
+Połączenie przeszło w stan konfiguracji po zalogowaniu lub po ponownym skierowaniu do konfiguracji.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 2 | 1.0 | net | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | nie | Połączenie. |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+
+## player_join
+
+Gracz dołączył do serwera i jest już w świecie. Dla graczy przeniesionych podczas restartu na gorąco zamiast tego zdarzenia występuje `hot_restart_adopt`.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 3 | 1.0 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `message` | `text` | tak | Wiadomość o dołączeniu. Pomiń pole, aby jej nie wysyłać. Opcjonalne. |
+
+## player_quit
+
+Gracz opuścił serwer.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 4 | 1.0 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `message` | `text` | tak | Wiadomość o opuszczeniu serwera. Pomiń pole, aby jej nie wysyłać. Opcjonalne. |
+
+## player_kick
+
+Gracz jest wyrzucany z serwera. Po anulowaniu pozostaje na serwerze.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 5 | 1.0 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `reason` | `text` | tak | Powód wyświetlany graczowi. |
+
+## player_move_block
+
+Gracz przemieścił się na pozycję innego bloku. Funkcje nasłuchujące otrzymują zdarzenie tylko dla ruchów zaakceptowanych przez serwer. Po anulowaniu serwer stosuje zwykłą procedurę odrzucania ruchu. Przywraca poprzednią pozycję gracza i zeruje prędkość. Jak przy każdym odrzuconym ruchu, wcześniejsze skutki pozostają w mocy (ponowne wysłanie danych o podłożu, odgłosy kroków, zdarzenia gry, skok, wyzerowanie dystansu spadania i wczytanie chunków do sprawdzenia ruchu).
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 6 | 1.0 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `from` | `block_pos` | nie | Blok, który gracz opuścił. |
+| `to` | `block_pos` | nie | Blok, do którego gracz wszedł. |
+| `cause` | [`enum:MoveCause`](types.md#movecause) | nie | Przyczyna ruchu gracza. |
+
+## player_teleport
+
+Gracz ma zostać teleportowany.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 7 | 1.0 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `from` | `vec3` | nie | Bieżąca pozycja gracza. |
+| `to` | `vec3` | tak | Docelowa pozycja gracza. |
+| `to_world` | [`handle:world`](README.md#handles) | tak | Świat docelowy gracza. |
+| `cause` | [`enum:TeleportCause`](types.md#teleportcause) | nie | Przyczyna teleportacji gracza. |
+
+## player_change_world
+
+Gracz trafił do innego świata.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 8 | 1.0 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `from` | [`handle:world`](README.md#handles) | nie | Świat, który gracz opuścił. |
+| `to` | [`handle:world`](README.md#handles) | nie | Świat, w którym gracz jest teraz. |
+
+## player_respawn
+
+Gracz się odradza.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 9 | 1.0 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `world` | [`handle:world`](README.md#handles) | tak | Świat, w którym gracz się odradza. |
+| `at` | `vec3` | tak | Miejsce odrodzenia gracza. |
+
+## player_chat
+
+Gracz wysłał podpisaną wiadomość na czacie. Można anulować jej wysłanie lub zamaskować treść standardową maską filtra gry. Treści nie można zmienić, dzięki czemu podpis pozostaje ważny (D45).
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 10 | 1.0 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `message` | `str` | nie | Wiadomość. |
+| `filter_mask` | `nbt` | tak | Standardowa maska filtra gry zawiera pole `type`, a przy częściowym maskowaniu także pole `mask` w postaci tablicy liczb typu long. Opcjonalne. |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | tak | Uchwyty graczy, którzy nie mogą otrzymać tej wiadomości. Brak pola lub pusta lista oznacza brak wykluczeń. Nowa lista zastępuje wcześniejsze wykluczenia. Można wykluczyć nadawcę. Powtórzone i nieaktualne uchwyty oraz uchwyty obiektów innych niż gracze są ignorowane. Opcjonalne. |
+
+## command_preprocess
+
+Za chwilę zostanie wykonane polecenie gracza w jego regionie lub polecenie konsoli na barierze. Zmiana pola `command` dla konsoli wymaga `console`. Bez niej próba zmiany zwraca `missing_capability`.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 11 | 1.0 | region, global | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz, który wysłał polecenie. Pole pomijane dla konsoli. Opcjonalne. |
+| `command` | `str` | tak | Polecenie bez początkowego `/` wpisywanego przez gracza. Jeśli po zmianie zaczyna się od `/`, zostanie wykonane tylko wtedy, gdy wtyczka udostępnia polecenie o takiej nazwie, np. `//set`. W przeciwnym razie zostanie odrzucone. |
+
+## player_interact_block
+
+Gracz użył przedmiotu na bloku lub kliknął blok pustą ręką.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 12 | 1.0 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `pos` | `block_pos` | nie | Blok. |
+| `face` | [`enum:Face`](types.md#face) | nie | Kliknięta ściana bloku. |
+| `hand` | [`enum:Hand`](types.md#hand) | nie | Ręka użyta do wykonania akcji. |
+| `item` | `item` | nie | Przedmiot w tej ręce. Pole pomijane, gdy ręka jest pusta. Opcjonalne. |
+
+## player_interact_entity
+
+Gracz użył przedmiotu na bycie lub kliknął byt pustą ręką.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 13 | 1.0 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Byt. |
+| `hand` | [`enum:Hand`](types.md#hand) | nie | Ręka użyta do wykonania akcji. |
+
+## block_break
+
+Gracz zniszczył blok. Po anulowaniu zdarzenia blok pozostaje na miejscu. Nie można anulować zniszczenia, które powoduje aktualizację bloku obsługiwanego przez wtyczkę za pomocą `block_rules`. Dotyczy to również sytuacji, gdy nagroda za zdobyty w ten sposób postęp wywołuje operację, której serwer nie może cofnąć, np. polecenie wtyczki albo zmianę dotyczącą innego gracza lub bytu. Blok już wtedy zniknął, a funkcja nagrody została wykonana, więc `event_cancel` zwraca `denied`. Nadal można zmieniać pola `drops` i `xp`, chyba że część łupu danego rodzaju już pojawiła się w świecie, np. zawartość skrzyni lub punkty doświadczenia (XP) z pieca. Dla takiego pola `event_set_field` zwraca `denied`.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 14 | 1.0 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `pos` | `block_pos` | nie | Blok. |
+| `state` | `u32` | nie | ID stanu bloku nadane w czasie działania serwera. |
+| `drops` | `list:item` | tak | Przedmioty, które wypadają z bloku. |
+| `xp` | `i32` | tak | Doświadczenie, które wypada z bloku. |
+| `input_flags` | `i32` | nie | Ostatni stan sterowania ruchem zgłoszony przez klienta w ticku zniszczenia bloku (także przy zniszczeniach wtórnych). Ruch do przodu ma wartość 1, do tyłu 2, w lewo 4, w prawo 8, skok 16, skradanie się 32, sprint 64. Niezdefiniowane starsze bity są zerowane. Te dane wejściowe nie zawierają kodów fizycznych klawiszy ani nie potwierdzają, że gracz się poruszył. Opcjonalne. |
+
+## block_place
+
+Gracz stawia blok. Zdarzenie występuje, zanim serwer zapisze blok lub użyje przedmiotu, więc po anulowaniu świat i trzymany stos pozostają bez zmian.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 15 | 1.0 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `pos` | `block_pos` | nie | Miejsce postawienia bloku. |
+| `state` | `u32` | tak | ID stanu bloku nadane w czasie działania serwera. |
+| `against` | `block_pos` | nie | Blok, do którego dostawiono nowy blok. |
+
+## item_drop
+
+Gracz wyrzuca przedmiot. Po anulowaniu przedmiot pozostaje na swoim miejscu. W trybie kreatywnym wyrzucenie tworzy nowy przedmiot, więc anulowanie nie dodaje niczego do ekwipunku gracza.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 16 | 1.0 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `item` | `item` | tak | Wyrzucany stos. |
+
+## item_pickup
+
+Gracz ma podnieść przedmiot leżący w świecie.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 17 | 1.0 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Byt przedmiotu. |
+| `item` | `item` | nie | Stos przedmiotów tego bytu. |
+
+## item_consumed
+
+Gracz zakończył jedzenie lub picie. Anulowanie zachowuje przedmiot i zapobiega jego działaniu.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 18 | 1.0 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `item` | `item` | nie | Stos przedmiotów. |
+
+## inventory_click
+
+Gracz kliknął w otwartym pojemniku lub we własnym ekwipunku. Dotyczy to także pojemników wirtualnych.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 19 | 1.0 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `inventory` | [`handle:inventory`](README.md#handles) | nie | Otwarty ekwipunek. |
+| `slot` | `i32` | nie | Numer slotu lub -999 dla kliknięcia poza oknem. |
+| `button` | `i32` | nie | Przycisk myszy lub klawisz paska szybkiego dostępu. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | nie | Akcja wywołana kliknięciem. |
+| `carried` | `item` | nie | Stos trzymany na kursorze. Pole pomijane, gdy kursor jest pusty. Opcjonalne. |
+
+## container_open
+
+Gracz otwiera pojemnik.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 20 | 1.0 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `pos` | `block_pos` | nie | Blok pojemnika. Pole pomijane dla pojemników bez bloku, np. należących do bytu. Opcjonalne. |
+| `inventory` | [`handle:inventory`](README.md#handles) | nie | Ekwipunek pojemnika. |
+
+## container_close
+
+Gracz zamknął pojemnik.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 21 | 1.0 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `inventory` | [`handle:inventory`](README.md#handles) | nie | Ekwipunek pojemnika. |
+
+## craft_item
+
+Gracz odbiera wytworzony przedmiot.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 22 | 1.0 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `recipe` | `str` | nie | ID receptury. |
+| `result` | `item` | tak | Wynik. |
+| `grid` | `nbt` | nie | Stosy wejściowe na początku tej partii. Kluczami są numery slotów liczone od zera, wiersz po wierszu. Puste sloty są pomijane. |
+| `width` | `i32` | nie | Szerokość siatki wytwarzania, 2 w ekwipunku lub 3 na stole rzemieślniczym. |
+| `batch` | `i32` | nie | Numer partii w ramach tego kliknięcia, liczony od jednego. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | nie | Akcja wywołana kliknięciem. |
+| `button` | `i32` | nie | Przycisk myszy lub klawisz paska szybkiego dostępu. |
+
+## entity_spawn
+
+Ma się pojawić byt. Anulowanie zapobiega jego pojawieniu się. Serwer jeszcze nie wywołuje tego zdarzenia.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 23 | 1.0 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Byt. |
+| `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nie | Przyczyna pojawienia się bytu. |
+
+## entity_remove
+
+Byt usunięto wskutek zabicia, odrzucenia lub naturalnego zniknięcia. Serwer jeszcze nie wywołuje tego zdarzenia.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 24 | 1.0 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Byt. |
+| `reason` | `str` | nie | Przyczyna usunięcia według podstawowej wersji gry, np. `killed` lub `discarded`. |
+
+## entity_damage
+
+Gracz lub mob ma otrzymać obrażenia. Anulowanie cofa skutki trafienia, jakby do niego nie doszło.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 25 | 1.0 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Byt. |
+| `source` | [`handle:registry_entry`](README.md#handles) | nie | Typ obrażeń. |
+| `attacker` | [`handle:entity`](README.md#handles) | nie | Atakujący byt, jeśli istnieje. Opcjonalne. |
+| `amount` | `f32` | tak | Obrażenia przed uwzględnieniem tarczy i zbroi. W okresie ochrony po trafieniu liczy się tylko nadwyżka względem poprzedniego trafienia. Wartość musi być skończona i wynosić co najmniej 0. |
+| `knockback` | `f64` | tak | Siła odrzutu towarzyszącego obrażeniom. Wartość musi być skończona i wynosić co najmniej 0. |
+
+## entity_death
+
+Mob zginął.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 26 | 1.0 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Byt. |
+| `killer` | [`handle:player`](README.md#handles) | nie | Gracz, który zadał mobowi obrażenia w ciągu ostatnich 100 ticków, jeśli taki był. Opcjonalne. |
+| `weapon` | `item` | nie | Migawka broni zabójcy z chwili śmierci ofiary. Opcjonalne. |
+| `drops` | `list:item` | tak | Przedmioty, które wypadają z moba. |
+| `xp` | `i32` | tak | Doświadczenie, które wypada z moba. |
+| `source` | [`handle:registry_entry`](README.md#handles) | nie | Typ obrażeń, od których zginęła ofiara, o ile jest znany. Opcjonalne. |
+| `attacker` | [`handle:player`](README.md#handles) | nie | Połączony gracz, który spowodował śmiertelne obrażenia, o ile jest znany. Zabójstwo może zostać przypisane komuś innemu. Opcjonalne. |
+| `direct` | `bool` | nie | Czy byt odpowiedzialny za obrażenia zadał je bezpośrednio, o ile oba byty są znane. Opcjonalne. |
+
+## entity_heal
+
+Gracz lub mob ma odzyskać zdrowie.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 27 | 1.0 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Byt. |
+| `amount` | `f32` | tak | Liczba punktów zdrowia. Musi być skończona i wynosić co najmniej 0. |
+| `reason` | `str` | nie | Przyczyną jest `eating`, `peaceful`, `regen`, `magic` lub `wither`. |
+
+## effect_apply
+
+Zanim efekt mikstury lub przedmiotu do spożycia zadziała na pojedynczy cel. Anulowanie pomija tylko tę dawkę.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 28 | 1.0 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Byt. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nie | Efekt statusu. |
+| `duration` | `i32` | tak | Czas w tickach po przeskalowaniu zgodnie z zasadami podstawowej gry lub -1 dla efektu bezterminowego. Ustaw wartość dodatnią lub -1. Gdy `instant` ma wartość true, pole jest tylko do odczytu. |
+| `amplifier` | `i32` | tak | Poziom pomniejszony o jeden, od 0 do 255. |
+| `cause` | `str` | nie | Sposób podania dawki. Możliwe wartości to `drink`, `consume`, `splash`, `cloud` lub `arrow`. |
+| `instant` | `bool` | nie | Czy dawka działa natychmiast zamiast dodawać aktywny efekt. Przy wartości true pola `duration` i `flags` są tylko do odczytu. |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz, na którego działa efekt. Pole pomijane dla mobów. Opcjonalne. |
+| `potion` | `str` | nie | ID mikstury bazowej z przestrzenią nazw i ewentualnym przedrostkiem `long_` lub `strong_`. Pole pomijane dla własnych efektów bez mikstury bazowej. Opcjonalne. |
+| `source_uuid` | `str` | nie | UUID bytu, który spożył lub rzucił przedmiot, właściciela chmury albo ustalonego strzelca, o ile jest znany. Opcjonalne. |
+| `flags` | `u32` | tak | Bity mają takie samo znaczenie jak w entity_add_effect. Dodaj 1 dla efektu otoczenia, 2 dla cząsteczek i 4 dla ikony. Gdy `instant` ma wartość true, pole jest tylko do odczytu. |
+| `current_duration` | `i32` | nie | Liczba ticków pozostałych do końca aktywnego efektu tego typu w chwili przekazania zdarzenia lub -1 dla efektu bezterminowego. Pole pomijane, jeśli cel nie ma takiego efektu. Opcjonalne. |
+| `current_amplifier` | `i32` | nie | Wzmocnienie aktywnego efektu tego typu. Efekty ukryte są pomijane. Opcjonalne. |
+| `current_flags` | `u32` | nie | Flagi wyświetlania aktywnego efektu. Bity mają takie samo znaczenie jak w polu flags. Opcjonalne. |
+| `cloud_uuid` | `str` | nie | UUID chmury efektu obszarowego. Kolejne dawki z tej samej chmury mają identyczną wartość. Pole występuje tylko przy dawkach z chmury. Opcjonalne. |
+
+## projectile_hit
+
+Pocisk ma trafić byt lub blok. Po anulowaniu trafienia w byt pocisk leci dalej, mijając ten byt. Anulowanie trafienia w blok pozostawia blok bez zmian i zapobiega działaniu pocisku w miejscu trafienia.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 29 | 1.0 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | nie | Pocisk. |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Trafiony byt, o ile taki był. Opcjonalne. |
+| `pos` | `block_pos` | nie | Trafiony blok, o ile taki był. Opcjonalne. |
+
+## explosion
+
+Wybuch ma zniszczyć bloki i zadać obrażenia bytom. Anulowanie zapobiega wszystkim skutkom wybuchu, w tym odtworzeniu dźwięku. Funkcja obsługi może usuwać bloki z pola `blocks`. Dodane bloki są ignorowane. Po zmianie `power` serwer ponownie wyznacza bloki objęte wybuchem i ignoruje `blocks`. Aby chronić obszar przed wybuchami bez wywoływania funkcji obsługi, użyj `world_guards_set`.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 30 | 1.0 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `center` | `vec3` | nie | Środek wybuchu. |
+| `power` | `f32` | tak | Siła wybuchu. |
+| `blocks` | `list:block_pos` | tak | Bloki niszczone przez wybuch. |
+| `entities` | [`list:handle:entity`](README.md#handles) | nie | Byty w zasięgu wybuchu. |
+| `cause` | `i32` | nie | Rodzaj wybuchu według numeracji przyczyn w `world_guards_set`. Wartość 4 oznacza TNT, 5 creepera, 6 kulę ognia, 7 Withera, a 8 każdą inną przyczynę. Host wysyła to pole od wersji 1.11. Opcjonalne. |
+| `source` | `str` | nie | Typ bytu, który wybuchł, np. `minecraft:tnt`. Wartość jest pusta, jeśli nie było takiego bytu, jak w przypadku łóżka. Host wysyła to pole od wersji 1.11. Opcjonalne. |
+| `actor` | `nbt` | nie | Sprawca wybuchu, jeśli serwer go zna. Znacznik złożony zawiera pole `uuid` w postaci czterech liczb typu int. Host wysyła te dane od wersji 1.11. Opcjonalne. |
+
+## entity_target
+
+Mob wybiera nowy cel. Serwer jeszcze nie wywołuje tego zdarzenia.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 31 | 1.0 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Mob. |
+| `target` | [`handle:entity`](README.md#handles) | tak | Nowy cel. Pole pomijane, jeśli celu nie ma. Opcjonalne. |
+
+## portal_use
+
+Gracz lub inny byt ma przejść przez portal. Zdarzenie występuje przed utworzeniem wyjścia.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 32 | 1.0 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Byt. |
+| `from` | [`handle:world`](README.md#handles) | nie | Świat, który byt opuszcza. |
+| `to` | [`handle:world`](README.md#handles) | nie | Świat, do którego byt przechodzi. |
+
+## chunk_load
+
+Chunk został wczytany do regionu.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 33 | 1.0 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `chunk` | [`handle:chunk`](README.md#handles) | nie | Chunk. |
+| `generated` | `bool` | nie | Czy chunk został właśnie wygenerowany. |
+
+## chunk_unload
+
+Chunk ma zostać wyładowany.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 34 | 1.0 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `chunk` | [`handle:chunk`](README.md#handles) | nie | Chunk. |
+
+## block_physics
+
+Blok ma zareagować na zmianę sąsiedniego bloku. Po anulowaniu zdarzenia serwer pomija aktualizację.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 35 | 1.0 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `pos` | `block_pos` | nie | Aktualizowany blok. |
+| `state` | `u32` | nie | ID stanu bloku nadane w czasie działania serwera. |
+| `source` | `block_pos` | nie | Sąsiedni blok, który się zmienił. |
+
+## redstone_change
+
+Zmienia się siła sygnału pyłu redstone. Inne elementy nie wywołują tego zdarzenia. Po zmianie wartość `new_power` jest ograniczana do zakresu od 0 do 15.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 36 | 1.0 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `pos` | `block_pos` | nie | Element obwodu. |
+| `old_power` | `i32` | nie | Siła sygnału przed zmianą. |
+| `new_power` | `i32` | tak | Siła sygnału po zmianie. |
+
+## piston_move
+
+Tłok ma się wysunąć lub cofnąć.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 37 | 1.0 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `pos` | `block_pos` | nie | Tłok. |
+| `extending` | `bool` | nie | Czy tłok się wysuwa. |
+| `blocks` | `list:block_pos` | nie | Bloki przesuwane przez tłok. |
+| `destroyed` | `list:block_pos` | nie | Bloki niszczone przez tłok. Od wersji 1.5. |
+| `affected` | `list:block_pos` | nie | Wszystkie pozycje, które zmieniłby ruch, każda wymieniona tylko raz. Obejmują tłok, jego głowicę, stare i nowe pozycje przesuwanych bloków, zniszczone bloki oraz miejsce, w którym cofający się lepki tłok zatrzymuje wciąż poruszający się blok. Od wersji 1.5. |
+
+## weather_change
+
+W świecie zmienia się pogoda.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 38 | 1.0 | global | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `raining` | `bool` | tak | Czy pada deszcz. |
+| `thundering` | `bool` | tak | Czy grzmi. |
+
+## tick_start
+
+Rozpoczyna się tick.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 39 | 1.0 | global | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `tick` | `i64` | nie | Czas gry. |
+
+## tick_end
+
+Zakończyła się faza przetwarzania świata w bieżącym ticku. Zdarzenie występuje w każdym regionie i w fazie globalnej.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 40 | 1.0 | region, global | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `tick` | `i64` | nie | Czas gry. |
+
+## datapack_reload
+
+Paczki danych zostały ponownie wczytane poleceniem `/reload` lub wskutek zmiany wyboru paczek. Zestawy elementów przypisanych do poszczególnych tagów mogły się zmienić.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 41 | 1.0 | global | nie | `core` |
+
+## server_started
+
+Serwer zakończył uruchamianie i nasłuchuje połączeń od graczy.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 42 | 1.0 | global | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `game_port` | `i32` | nie | Port TCP dla klientów Java w chwili uruchomienia. Pole jest obecne tylko wtedy, gdy port jest znany i skonfigurowany lokalny dostawca tożsamości jest aktywny. Opcjonalne. |
+
+## server_stopping
+
+Serwer się zatrzymuje. Zdarzenie występuje przed zapisem danych.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 43 | 1.0 | global | nie | `core` |
+
+## autosave
+
+Rozpoczyna się automatyczny zapis. Obejmuje on także dane wtyczek.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 44 | 1.0 | global | nie | `core` |
+
+## plugin_enabled
+
+Zakończono wczytywanie innej wtyczki.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 45 | 1.0 | global | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `plugin` | `str` | nie | ID wtyczki. |
+
+## plugin_disabled
+
+Inna wtyczka została wyłączona lub wyładowana.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 46 | 1.0 | global | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `plugin` | `str` | nie | ID wtyczki. |
+| `reason` | `str` | nie | Przyczyną jest `unload`, `reload`, `faults` lub `budget`. |
+
+## player_login
+
+Klient się zalogował, a serwer sprawdził blokadę dostępu, białą listę i dostępność miejsca. Jeśli serwer odmawia dostępu, zdarzenie jest od początku anulowane i zawiera powód podany przez serwer. Po anulowaniu serwer odmawia dostępu z podanego powodu. Cofnięcie anulowania pozwala przejść kontrolę, która zakończyła się odmową. Pozostałe kontrole serwera nadal obowiązują.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 47 | 1.0 | net | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | nie | Połączenie. |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `address` | `str` | nie | Adres klienta lub, w przypadku korzystania z serwera proxy, adres przekazany przez ten serwer. |
+| `transferred` | `bool` | nie | Czy połączenie nawiązano w wyniku przeniesienia gracza z innego serwera. |
+| `reason` | `text` | tak | Powód odmowy w przypadku anulowania. |
+
+## player_transfer
+
+Gracz ma zostać przeniesiony na inny serwer za pomocą `/transfer` lub `player_transfer`. Po anulowaniu pozostaje na bieżącym serwerze. Przenoszenie graczy w ramach restartu na gorąco nie wywołuje tego zdarzenia.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 48 | 1.0 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `host` | `str` | tak | Nazwa hosta lub adres serwera. Jeśli pole jest puste, serwer zachowuje poprzednią wartość. |
+| `port` | `i32` | tak | Port serwera. Wartość spoza zakresu od 1 do 65535 pozostawia poprzedni port. |
+
+## hot_restart_adopt
+
+Podczas restartu na gorąco gracz został przeniesiony do tego procesu. Zdarzenie zastępuje `player_join`. Serwer nie wysyła wiadomości o dołączeniu.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 49 | 1.0 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `how` | [`enum:Adoption`](types.md#adoption) | nie | Sposób przeniesienia gracza. |
+
+## player_move
+
+Gracz samodzielnie się przemieścił lub obrócił. Zdarzenie występuje przed `player_move_block`. Anulowanie przywraca poprzednią pozycję gracza i kierunek, w którym patrzył.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 50 | 1.0 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `from` | `vec3` | nie | Poprzednia pozycja gracza. |
+| `to` | `vec3` | nie | Docelowa pozycja gracza. |
+| `from_yaw` | `f32` | nie | Poprzedni kąt obrotu w poziomie. |
+| `from_pitch` | `f32` | nie | Poprzedni kąt patrzenia w pionie. |
+| `to_yaw` | `f32` | nie | Nowy kąt obrotu w poziomie. |
+| `to_pitch` | `f32` | nie | Nowy kąt patrzenia w pionie. |
+
+## tab_complete
+
+Gracz poprosił o podpowiedzi do polecenia. Host wysyła pierwsze 1000 podpowiedzi pozostałych po wykonaniu funkcji obsługi.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 51 | 1.0 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `command` | `str` | nie | Tekst wpisany przez gracza bez początkowego ukośnika. |
+| `suggestions` | `list:str` | tak | Podpowiedzi, z których każda zastępuje ten sam fragment polecenia. |
+
+## virtual_interact
+
+Gracz zaatakował wirtualny byt wyświetlony przez wtyczkę lub wszedł z nim w interakcję. Zdarzenie otrzymuje tylko wtyczka będąca właścicielem bytu. Obsługa obciąża budżet klienta. Gra nie wykonuje standardowej akcji na bycie. Wartości pól hand, hit i secondary podaje klient.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 52 | 1.0 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `object` | [`handle:virtual_object`](README.md#handles) | nie | Obiekt wirtualny odpowiadający aktywnemu bytowi wyświetlanemu przez wtyczkę. Pole nie zawiera jego sieciowego ID. |
+| `action` | [`enum:VirtualInteractAction`](types.md#virtualinteractaction) | nie | Atak lub interakcja. |
+| `hand` | [`enum:Hand`](types.md#hand) | nie | Ręka użyta do interakcji. Pole pomijane przy ataku. Opcjonalne. |
+| `hit` | `vec3` | nie | Pozycja trafienia względem bytu. Pole pomijane przy ataku. Opcjonalne. |
+| `secondary` | `bool` | nie | Czy gracz przytrzymywał klawisz skradania się. Pole pomijane przy ataku. Opcjonalne. |
+
+## player_death
+
+Gracz zginął. Zdarzenie występuje po zniknięciu przedmiotów z Klątwą znikania, zanim cokolwiek wypadnie. Przy włączonej regule `keepInventory` lub w trybie widza pole `drops` jest puste, a `xp` ma wartość 0. Pole `drops` nie obejmuje osobnych tabel łupów.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 53 | 1.0 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `pos` | `block_pos` | nie | Miejsce śmierci gracza. |
+| `drops` | `list:item` | tak | Stosy z ekwipunku i wyposażenia, które wypadają z gracza, w kolejności slotów. |
+| `xp` | `i32` | tak | Doświadczenie, które wypada z gracza. |
+| `source` | [`handle:registry_entry`](README.md#handles) | nie | Typ obrażeń, od których zginęła ofiara, o ile jest znany. Opcjonalne. |
+| `attacker` | [`handle:player`](README.md#handles) | nie | Połączony gracz, który spowodował śmiertelne obrażenia, o ile jest znany. Zabójstwo może zostać przypisane komuś innemu. Opcjonalne. |
+| `direct` | `bool` | nie | Czy byt odpowiedzialny za obrażenia zadał je bezpośrednio, o ile oba byty są znane. Opcjonalne. |
+| `killer` | [`handle:player`](README.md#handles) | nie | Połączony gracz, któremu przypisano zabójstwo, jeśli taki jest. Opcjonalne. |
+| `weapon` | `item` | nie | Migawka broni gracza, któremu przypisano zabójstwo, z chwili śmierci ofiary. Opcjonalne. |
+
+## player_swing
+
+Klient zgłosił zamach ręką. Zdarzenie występuje przed obsługą zamachu przez serwer. Pakiet nie określa ręki, więc serwer używa ręki głównej.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 54 | 1.1 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `hand` | [`enum:Hand`](types.md#hand) | nie | Ręka główna. |
+| `item` | `item` | nie | Stos w ręce głównej. Pole pomijane, gdy ręka jest pusta. Opcjonalne. |
+| `sneaking` | `bool` | nie | Czy według serwera gracz się skrada. |
+
+## player_slot_change
+
+Klient poprosił o wybór innego slotu na pasku szybkiego dostępu. Po anulowaniu serwer zachowuje poprzedni wybór i ponownie wysyła go klientowi, nie przerywając używania przedmiotu.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 55 | 1.1 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `old_slot` | `i32` | nie | Bieżący slot paska szybkiego dostępu, od 0 do 8. |
+| `new_slot` | `i32` | nie | Żądany slot paska szybkiego dostępu, od 0 do 8. |
+
+## falling_block_land
+
+Spadający blok osiadł lub wypadnie jako przedmiot. Zdarzenie nie występuje, gdy lądowanie odłożono na później lub upłynął czas życia bytu.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 56 | 1.1 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Byt spadającego bloku, dostępny do odczytu w trakcie zdarzenia. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym blok wylądował. |
+| `pos` | `block_pos` | nie | Pozycja bloku w miejscu lądowania. |
+| `state` | `u32` | nie | Stan bloku, który osiadł lub spadł. |
+| `dropped` | `bool` | nie | Czy blok wypada jako przedmiot zamiast osiąść. |
+
+## resource_pack_status
+
+Klient zgłosił stan paczki zasobów. Odpowiedzi w fazie konfiguracji mają zakres net, a w fazie gry zakres region. Nie zmienia to sposobu obsługi wymaganych paczek.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 57 | 1.1 | net, region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | nie | Połączenie w fazie konfiguracji. Opcjonalne. |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz w fazie gry. Opcjonalne. |
+| `pack` | `str` | nie | UUID paczki w standardowym zapisie z łącznikami. |
+| `action` | [`enum:ResourcePackAction`](types.md#resourcepackaction) | nie | Stan zgłoszony przez klienta. |
+
+## player_break_check
+
+Gracz ma wykopać blok. Anulowanie zapobiega zniszczeniu bloku, zanim zmienią się blok, narzędzie, łupy lub nagrody za postępy.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 58 | 1.2 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `pos` | `block_pos` | nie | Blok. |
+| `state` | `u32` | nie | ID stanu bloku przed wykopaniem, nadane w czasie działania serwera. |
+| `op` | `i64` | nie | Numer operacji w tej sesji serwera. |
+| `origin` | `i64` | nie | Numer operacji bezpośredniego zniszczenia bloku. Przy bezpośrednim zniszczeniu jest równy `op`. |
+| `secondary` | `bool` | nie | Czy zniszczenie bloku zleciła wtyczka. |
+| `input_flags` | `i32` | nie | Ostatni stan sterowania ruchem zgłoszony przez klienta w ticku zniszczenia bloku (także przy zniszczeniach wtórnych). Ruch do przodu ma wartość 1, do tyłu 2, w lewo 4, w prawo 8, skok 16, skradanie się 32, sprint 64. Niezdefiniowane starsze bity są zerowane. Te dane wejściowe nie zawierają kodów fizycznych klawiszy ani nie potwierdzają, że gracz się poruszył. Opcjonalne. |
+
+## player_mined
+
+Gracz w trybie przetrwania pomyślnie wydobył blok. Tylko bezpośrednie zniszczenie bloku może rozpocząć nową serię żądań. Wymaga `mine_as_player`.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 59 | 1.2 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `pos` | `block_pos` | nie | Blok. |
+| `state` | `u32` | nie | ID stanu bloku przed wykopaniem, nadane w czasie działania serwera. |
+| `op` | `i64` | nie | Numer operacji w tej sesji serwera. |
+| `origin` | `i64` | nie | Numer operacji bezpośredniego zniszczenia bloku. Przy bezpośrednim zniszczeniu jest równy `op`. |
+| `secondary` | `bool` | nie | Czy zniszczenie bloku zleciła wtyczka. |
+| `xp` | `i32` | nie | Liczba punktów doświadczenia za samo wykopanie tego bloku, które po zmianach łupów nadal czekają na przyznanie. Zero, jeśli są niedostępne. |
+| `instant_xp` | `bool` | tak | Ustaw true, aby od razu zebrać doświadczenie za ten blok. Domyślna wartość to false. Serwer najpierw naprawia wyposażenie, które się do tego kwalifikuje, a pozostałe punkty przekazuje graczowi, który wykopał blok. |
+| `input_flags` | `i32` | nie | Ostatni stan sterowania ruchem zgłoszony przez klienta w ticku zniszczenia bloku (także przy zniszczeniach wtórnych). Ruch do przodu ma wartość 1, do tyłu 2, w lewo 4, w prawo 8, skok 16, skradanie się 32, sprint 64. Niezdefiniowane starsze bity są zerowane. Te dane wejściowe nie zawierają kodów fizycznych klawiszy ani nie potwierdzają, że gracz się poruszył. Opcjonalne. |
+
+## player_break_result
+
+Wynik `try_break_as_player`, przekazywany wyłącznie wtyczce, która wysłała żądanie, o ile jest nadal włączona. Wymaga `mine_as_player`.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 60 | 1.2 | global | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `request` | `i64` | nie | Numer żądania. |
+| `origin` | `i64` | nie | Numer operacji pierwotnego bezpośredniego zniszczenia bloku. |
+| `op` | `i64` | nie | Numer operacji próby zniszczenia bloku lub zero, jeśli żądanie odrzucono przed kontrolą zniszczenia. |
+| `pos` | `block_pos` | nie | Blok wskazany w żądaniu. |
+| `reason` | `str` | nie | W razie powodzenia `mined`. W przeciwnym razie `denied`, `offline`, `interrupted`, `wrong_world`, `wrong_region`, `out_of_reach`, `unloaded`, `stale`, `tool_changed` lub `not_harvestable`. |
+| `check_failed` | `bool` | nie | Wartość true tylko wtedy, gdy wymagana kontrola wykopywania bloku zakończyła się błędem lub nie można jej było przeprowadzić. Przyczyną pozostaje `denied`. Samo zgłoszenie sprzeciwu nie ustawia tego pola. Opcjonalne. |
+
+## virtual_menu
+
+Powiadomienie tylko do odczytu dla właściciela śledzonego menu. Zwykłe funkcje obsługi zdarzeń `container_open` i `inventory_click` nadal mogą anulować akcję.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 61 | 1.4 | region | nie | `virtual` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `uuid` | `str` | nie | UUID gracza zapisany małymi literami z łącznikami, dostępny nawet po rozłączeniu. |
+| `view` | `i64` | nie | Numer widoku zwrócony przez `inventory_track_virtual`. |
+| `key` | `i64` | nie | Numer podany przez wtyczkę przy rozpoczęciu śledzenia menu. |
+| `phase` | [`enum:VirtualMenuPhase`](types.md#virtualmenuphase) | nie | Co się stało z tym widokiem. |
+| `size` | `i32` | nie | Liczba slotów wyświetlanych nad ekwipunkiem gracza. |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz, tylko dopóki jest połączony. Opcjonalne. |
+| `slot` | `i32` | nie | Numer slotu lub -999 dla kliknięcia poza oknem. Opcjonalne. |
+| `button` | `i32` | nie | Przycisk myszy lub klawisz paska szybkiego dostępu. Opcjonalne. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | nie | Akcja wywołana kliknięciem. Opcjonalne. |
+| `carried` | `item` | nie | Stos trzymany na kursorze. Pole pomijane, gdy kursor jest pusty. Opcjonalne. |
+| `inventory` | [`handle:inventory`](README.md#handles) | nie | Migawka tylko do odczytu w kolejności slotów menu, ważna wyłącznie podczas tego wywołania zwrotnego. Dla `click` zawiera najpierw sloty menu, a następnie sloty gracza. Dla `closed` zawiera wyłącznie sloty menu i tylko wtedy, gdy gracze mogli w nim przenosić przedmioty. Opcjonalne. |
+
+## block_break_check
+
+Zdarzenie występuje przed symulacją zniszczenia bloku przez gracza i zawiera dane bytu blokowego niszczonego bloku. Wymaga `action_audit`. Anulowania nie można cofnąć. Dozwolone są tylko odczyt, zapis do dziennika i anulowanie.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 62 | 1.4 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `record` | `nbt` | nie | Niezmienny rekord akcji. Opis jego pól znajdziesz w przewodniku po zdarzeniach. |
+
+## block_break_committed
+
+Po usunięciu bloku przez gracza. Wymaga `action_audit`. Rekord opisuje blok docelowy i te upuszczone przedmioty, których pochodzenie udało się powiązać z jego pojemnikiem. Nie obejmuje całego ticka.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 63 | 1.4 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `record` | `nbt` | nie | Niezmienny rekord akcji. Opis jego pól znajdziesz w przewodniku po zdarzeniach. |
+
+## item_pickup_committed
+
+Po zmianie ekwipunku gracza wskutek podniesienia upuszczonego przedmiotu, także przy podniesieniu części stosu. Wymaga `action_audit`. Sama zgodność UUID przedmiotu nie dowodzi, że stos nigdy nie połączył się z innym.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 64 | 1.4 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `record` | `nbt` | nie | Niezmienny rekord akcji. Opis jego pól znajdziesz w przewodniku po zdarzeniach. |
+
+## world_restore_result
+
+Wynik `world_restore`, przekazywany wyłącznie wtyczce, która wysłała żądanie, o ile jest nadal włączona. Wymaga `action_audit`. W razie konfliktu nic się nie zmienia.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 65 | 1.5 | global | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `request` | `i64` | nie | Numer żądania. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `record` | `nbt` | nie | Wynik operacji, pole `key` planu i ewentualne konflikty. Opis pól znajdziesz w przewodniku po światach i blokach. |
+
+## brew
+
+W ostatnim ticku prawidłowego warzenia, przed zużyciem składnika. Anulowanie zachowuje składniki i wstrzymuje warzenie tej partii.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 66 | 1.6 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym znajduje się statyw. |
+| `pos` | `block_pos` | nie | Statyw alchemiczny. |
+| `ingredient` | `item` | nie | Stos składnika, zanim statyw pobierze z niego jedną sztukę. |
+| `bottles` | `nbt` | nie | Stosy wejściowe, których kluczami są numery zajętych slotów na butelki (`0`, `1`, `2`). |
+| `recipes` | `nbt` | nie | Identyfikatory pasujących receptur, których kluczami są numery slotów na butelki. |
+| `results` | `nbt` | tak | Stosy wynikowe, których kluczami są numery slotów na butelki. Zastąp cały znacznik złożony w jednej operacji, zachowując te same klucze i po jednym przedmiocie w każdym zmienionym slocie. |
+| `ticks` | `i32` | nie | Łączny czas warzenia partii w tickach. |
+
+## brew_start
+
+Po zużyciu przez statyw alchemiczny jednej porcji paliwa na rozpoczęcie warzenia nowej partii. Wczytanie zapisanego procesu warzenia nie rozpoczyna go od nowa.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 67 | 1.6 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym znajduje się statyw. |
+| `pos` | `block_pos` | nie | Statyw alchemiczny. |
+| `ingredient` | `item` | nie | Stos składnika, zanim statyw pobierze z niego jedną sztukę. |
+| `bottles` | `nbt` | nie | Stosy wejściowe, których kluczami są numery zajętych slotów na butelki (`0`, `1`, `2`). |
+| `recipes` | `nbt` | nie | Identyfikatory pasujących receptur, których kluczami są numery slotów na butelki. |
+| `ticks` | `i32` | tak | Obliczony czas warzenia. Ustaw wartość od 1 do 32767 ticków, aby zmienić zarówno pozostały, jak i całkowity czas warzenia. |
+
+## player_use_item
+
+Zdarzenie występuje przed użyciem trzymanego stosu przez gracza, gdy użycie nie jest skierowane na konkretny blok ani byt. Klient może zgłosić takie żądanie, jeśli wcześniejsza interakcja nie obsłużyła użycia. Anulowanie zapobiega zarówno zwykłemu użyciu, jak i rozpoczęciu zastępczego czasu odnowienia.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 68 | 1.6 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `hand` | [`enum:Hand`](types.md#hand) | nie | Ręka użyta do wykonania akcji. |
+| `item` | `item` | nie | Stos trzymany w ręce. |
+| `sneaking` | `bool` | nie | Czy według serwera gracz się skrada. |
+| `handled` | `bool` | tak | Ustaw true, aby zastąpić zwykłe użycie. Serwer zachowa przedmiot i zastosuje tylko wskazany czas odnowienia. |
+| `cooldown_ticks` | `i32` | tak | Wartość od 1 do 72000 ustawia czas odnowienia w tickach dla domyślnej grupy stosu, niezależnie od tego, czy wtyczka obsłużyła użycie. Odliczanie zaczyna się w chwili użycia i zastępuje własny czas odnowienia przedmiotu. Wartość 0 nie uruchamia odliczania, a przy zwykłym użyciu przedmiot zachowuje własny czas odnowienia. |
+
+## player_crafted
+
+Jedna partia przedmiotów wytworzonych przez gracza. Po zatwierdzeniu całego kliknięcia serwer zgłasza partie w kolejności ich wytworzenia. Odrzucone kliknięcie nie powoduje wysłania powiadomień.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 69 | 1.6 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `recipe` | `str` | nie | ID receptury. |
+| `result` | `item` | nie | Zatwierdzony wynik receptury przed przetworzeniem mapy lub zmianami wyrzuconego przedmiotu. |
+| `grid` | `nbt` | nie | Stosy wejściowe na początku tej partii. Kluczami są numery slotów liczone od zera, wiersz po wierszu. Puste sloty są pomijane. |
+| `width` | `i32` | nie | Szerokość siatki wytwarzania, 2 w ekwipunku lub 3 na stole rzemieślniczym. |
+| `batch` | `i32` | nie | Numer partii w ramach tego kliknięcia, liczony od jednego. |
+| `batches` | `i32` | nie | Łączna liczba zatwierdzonych partii w ramach tego kliknięcia. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | nie | Akcja wywołana kliknięciem. |
+| `button` | `i32` | nie | Przycisk myszy lub klawisz paska szybkiego dostępu. |
+
+## player_effect_removed
+
+Efekt zniknął z listy aktywnych efektów połączonego gracza. Host przekazuje zdarzenia w kolejności usuwania efektów na następnej barierze wtyczek. Uaktywnienie ukrytego efektu jest aktualizacją. Ciche resetowanie efektów po śmierci lub rozłączeniu nie wywołuje tego zdarzenia.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 70 | 1.6 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nie | Usunięty efekt statusu. |
+| `active_again` | `bool` | nie | Czy w chwili przekazania powiadomienia efekt tego samego typu znów jest aktywny. |
+
+## player_item_wear
+
+Ubytek wytrzymałości po uwzględnieniu zaklęć i napraw z tego samego ticka, np. z zaklęcia Naprawa. W następnym ticku gry serwer grupuje wyniki według graczy i podaje po jednym wpisie na każdy slot, w którym przedmiot się zużył.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 71 | 1.6 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `changes` | `nbt` | nie | Lista znaczników złożonych z polami slot (indeks w menu gracza w zakresie 0-45 lub 46 dla kursora otwartego menu), item (stos przed pierwszą zmianą wytrzymałości tego przedmiotu w danym ticku), max i left (pozostała wytrzymałość, 0 po zniszczeniu). |
+
+## player_equipment_changed
+
+Końcowy stan wyposażenia gracza na barierze wtyczek. Przy pierwszej obserwacji, po odrodzeniu i po przeładowaniu wtyczki powstaje nowa migawka początkowa. Kolejne powiadomienia łączą zmiany, w tym zmiany liczby przedmiotów i ich komponentów. Puste sloty są pomijane.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 72 | 1.7 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz, który nosi lub trzyma przedmioty. |
+| `revision` | `i64` | nie | Dodatni numer obserwacji w ramach tego połączenia. Nowsza wersja zastępuje całą poprzednią migawkę. |
+| `initial` | `bool` | nie | Wartość true dla migawki początkowej, nawet gdy wszystkie sloty są puste. |
+| `before` | `nbt` | nie | Poprzednie wyposażenie według slotów lub pusty znacznik złożony w przypadku migawki początkowej. |
+| `after` | `nbt` | nie | Bieżące stosy pod kluczami mainhand, offhand, feet, legs, chest, head, body i saddle. |
+| `unavailable` | `bool` | nie | Wartość true, jeśli dane bieżącego wyposażenia nie mieszczą się w zdarzeniu. Oba znaczniki złożone są wtedy puste. Usuń dotychczasowe premie i zaczekaj na nową migawkę początkową. Opcjonalne. |
+
+## player_action
+
+Zatwierdzona akcja w grze. To zdarzenie służy do obserwacji i nie pozwala anulować akcji. Opcjonalny kontekst dotyczy wyłącznie tej akcji. ID celu jest ważne tylko w danym świecie w chwili wykonania akcji. Nie można go używać jako trwałego uchwytu.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 73 | 1.10 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz, który wykonał akcję. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym wykonano akcję. |
+| `action` | `str` | nie | Klucz akcji. Obsługiwane wartości znajdziesz w przewodniku po zdarzeniach. |
+| `tick` | `i64` | nie | Tick serwera, w którym wykonano akcję. |
+| `x` | `f64` | nie | Współrzędna x gracza. |
+| `y` | `f64` | nie | Współrzędna y gracza. |
+| `z` | `f64` | nie | Współrzędna z gracza. |
+| `target` | `i32` | nie | ID bytu obowiązujące w chwili wykonania akcji. Opcjonalne. |
+| `item` | `str` | nie | Klucz przedmiotu powiązanego z akcją w rejestrze przedmiotów. Opcjonalne. |
+| `weapon` | `str` | nie | Klucz łuku lub kuszy w rejestrze przedmiotów, o ile go podano. Wskazuje broń, z której wystrzelono pocisk. Opcjonalne. |
+| `slot` | `str` | nie | Slot wyposażenia z naprawionym przedmiotem. Opcjonalne. |
+| `amount` | `i32` | nie | Liczba punktów wytrzymałości odzyskanych podczas tej naprawy. Opcjonalne. |
+| `block` | `block_pos` | nie | Blok docelowy, jeśli akcja go dotyczy. Opcjonalne. |
+
+## block_placed
+
+Przy użyciu przedmiotu reprezentującego blok udało się postawić główny blok. Zdarzenie podaje stan po wykonaniu funkcji zwrotnych związanych z postawieniem bloku. Aby anulować akcję przed zapisem, użyj block_place.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 74 | 1.10 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz, który wykonał akcję. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym wykonano akcję. |
+| `pos` | `block_pos` | nie | Pozycja, w której postawiono główny blok. |
+| `state` | `u32` | nie | Bieżący stan bloku po postawieniu. |
+| `against` | `block_pos` | nie | Kliknięty blok. |
+| `hand` | [`enum:Hand`](types.md#hand) | nie | Ręka użyta do wykonania akcji. |
+| `item` | `str` | nie | Klucz pierwotnego przedmiotu w rejestrze. |
+| `tick` | `i64` | nie | Tick serwera, w którym wykonano akcję. |
+
+## piston_committed
+
+Tłok zaczął przesuwać bloki. Do zakończenia ruchu w miejscach docelowych mogą znajdować się poruszające się bloki. Przed uruchomieniem urządzenia ponownie sprawdź stan końcowy.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 75 | 1.10 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym wykonano akcję. |
+| `pos` | `block_pos` | nie | Tłok. |
+| `extending` | `bool` | nie | Czy tłok się wysuwa. |
+| `blocks` | `list:block_pos` | nie | Pozycje źródłowe w kolejności przesuwania bloków. |
+| `destinations` | `list:block_pos` | nie | Pozycja docelowa dla każdej pozycji źródłowej. |
+| `states` | `nbt` | nie | Tablica liczb typu int z identyfikatorami stanów bloków źródłowych nadanymi w czasie działania serwera, w tej samej kolejności. |
+| `destroyed` | `list:block_pos` | nie | Pozycje bloków zniszczonych wskutek ruchu. |
+
+## player_attack_entity
+
+Gracz ma własną ręką uderzyć byt w swoim zasięgu. Może to być mob, inny gracz, ramka na przedmiot, obraz, stojak na zbroję, pojazd lub dowolny inny byt, który można uderzyć. Przy ataku zamaszystym i pchnięciu zdarzenie występuje raz dla każdego trafionego bytu. Po anulowaniu stan bytu się nie zmienia. Byt nie otrzymuje obrażeń, nie zostaje odrzucony ani podpalony. Pociski nie wywołują tego zdarzenia.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 76 | 1.11 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Atakowany byt, którym może być też gracz. |
+
+## player_boxes_changed
+
+Od poprzedniego ticka zmienił się zestaw oznaczonych obszarów tej wtyczki, w których znajduje się gracz. Chodzi o obszary zdefiniowane za pomocą `world_guards_set`. Gracz mógł się przemieścić pieszo lub pojazdem, teleportować, zmienić świat albo dołączyć do gry. Mogły też zmienić się same obszary. Powiadomienie po ruchu otrzymuje tylko wtyczka, do której należą obszary, najwyżej raz na tick. Opuszczenie serwera przez gracza zgłasza `player_quit` i nie wywołuje powiadomienia o wyjściu z obszarów. Aby uniemożliwić graczowi wyjście lub wejście, zablokuj w obszarze akcję 45 lub 46.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 77 | 1.11 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `world` | [`handle:world`](README.md#handles) | nie | Bieżący świat gracza, w którym znajdują się obszary, do których wszedł. |
+| `change` | `nbt` | nie | Znacznik złożony zawiera dwie tablice `entered` i `left` ze znacznikami obszarów w postaci liczb typu int. Opuszczone obszary mogą należeć do poprzedniego świata gracza. |
+
+## player_experience_gain
+
+Gracz ma otrzymać doświadczenie z kuli lub z wykopania bloku z opcją `instant_xp`, po odliczeniu punktów zużytych przez zaklęcie Naprawa. Po anulowaniu gracz nie dostaje doświadczenia, a kula i tak znika. Polecenia, postępy i wtyczki nie wywołują tego zdarzenia.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 78 | 1.15 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `amount` | `i32` | tak | Liczba punktów doświadczenia, co najmniej 0. |
+| `reason` | `str` | nie | Źródłem punktów jest `orb` lub `mining`. |
+
+## player_level_change
+
+Poziom gracza różni się od ostatniego znanego wtyczkom. Przyczyną może być zdobycie doświadczenia, zaklinanie, użycie kowadła, polecenie, działanie wtyczki lub utrata poziomu po odrodzeniu. Host przekazuje zdarzenie na następnej barierze wtyczek, łącząc zmiany między barierami w jedną. Dołączenie do serwera nie wywołuje tego zdarzenia.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 79 | 1.15 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `old_level` | `i32` | nie | Poprzedni poziom. |
+| `new_level` | `i32` | nie | Bieżący poziom. |
+
+## world_state_change
+
+W świecie przestawiono czas, uruchomiono lub zatrzymano zegar albo zmieniła się pogoda, trudność, ustawienie PvP lub zasady pojawiania się mobów. Przyczyna zmiany nie ma znaczenia. Sam upływ czasu nie wywołuje zdarzenia. Na następnej barierze wtyczek host przekazuje zdarzenia w kolejności zmian, po jednym dla każdego zmienionego pola w danym świecie. Zmiany danego pola między barierami łączy w jedną. Zdarzenie `weather_change` pozwala wcześniej zablokować zmianę pogody.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 80 | 1.23 | global | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `what` | [`enum:WorldStateField`](types.md#worldstatefield) | nie | Zmieniona właściwość. |
+| `cause` | [`enum:StateCause`](types.md#statecause) | nie | Przyczyna zmiany. Jeśli zmian było kilka, podawana jest przyczyna ostatniej. |
+| `before` | `i64` | nie | Poprzednia wartość zgodna z opisem w `what`. |
+| `after` | `i64` | nie | Wartość ustawiona w chwili zmiany. Jeśli zegar działa, czas mógł już przesunąć się naprzód. |
+
+## game_rule_change
+
+Reguła gry ma nową wartość. Host przekazuje zdarzenie na następnej barierze wtyczek, w kolejności zmian wspólnej z `world_state_change`. Zmiany między barierami łączy w jedną. Ustawienie bieżącej wartości reguły nie wywołuje zdarzenia.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 81 | 1.23 | global | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `rule` | `str` | nie | ID reguły, np. `minecraft:keep_inventory`. |
+| `cause` | [`enum:StateCause`](types.md#statecause) | nie | Przyczyna zmiany. Jeśli zmian było kilka, podawana jest przyczyna ostatniej. |
+| `before` | `str` | nie | Poprzednia wartość, czyli `true`, `false` lub liczba całkowita. |
+| `after` | `str` | nie | Bieżąca wartość. |
