@@ -123,6 +123,7 @@ impl Job {
 
 struct Copier {
     jobs: Receiver<Job>
+    ended: Sender<bool>
 }
 
 impl Task for Copier {
@@ -135,6 +136,7 @@ impl Task for Copier {
             job.back.send(said)
             if let w = job.wakes { w.wake() }
         }
+        self.ended.send(true)
     }
 }
 
@@ -142,8 +144,9 @@ struct Reading {
     path: String
     at: String
     size: u64
-    // What says that the copy's there, till it has.
-    back: Receiver<String?>?
+    // What says that the copy's there, till it has. It's shared, as is the thread's end, since whoever has the plugins'
+    // host can copy that.
+    back: Shared<Receiver<String?>>?
     why: String? = none
 }
 
@@ -159,7 +162,8 @@ pub struct WorldReads {
     folder: String
     is_ready: bool = false
     to: Sender<Job>? = none
-    thread: Thread? = none
+    // What says that the thread has ended, once nobody can ask it any more.
+    ended: Shared<Receiver<bool>>? = none
     // By the plugin's ID and the number it has for the file.
     open: Map<String, Map<u32, Reading>> = Map<String, Map<u32, Reading>>()
     next: u32 = 1
@@ -167,7 +171,7 @@ pub struct WorldReads {
     // What a native plugin asked for during a call, in which nothing can be handed to a thread.
     asked: List<Job> = List<Job>()
     // The copies that nobody wants any more and that weren't there yet as they were let go of.
-    late: List<(String, Receiver<String?>)> = List<(String, Receiver<String?>)>()
+    late: List<(String, Shared<Receiver<String?>>)> = List<(String, Shared<Receiver<String?>>)>()
     /// What wakes the server's loop once a copy is there (D2960).
     pub wakes: Waker? = none
 }
@@ -205,7 +209,7 @@ impl WorldReads {
         self.asked.push(Job { source: source, live: live.copy(), beside: beside, to: to.copy(), back: back.sender(), wakes: self.wakes })
         self.bytes += info.size
         var mine = self.open.remove(plugin.copy()) ?? Map<u32, Reading>()
-        mine.insert(number, Reading { path: path.copy(), at: to, size: info.size, back: some(back) })
+        mine.insert(number, Reading { path: path.copy(), at: to, size: info.size, back: some(Shared(back)) })
         self.open.insert(plugin.copy(), mine)
         if not here { self.hand_over() }
         return number
@@ -228,7 +232,9 @@ impl WorldReads {
         if self.to == none {
             let jobs = Receiver<Job>()
             self.to = some(jobs.sender())
-            self.thread = some(unsafe { Thread.spawn(Copier { jobs: jobs }) })
+            let ended = Receiver<bool>()
+            _ = unsafe { Thread.spawn(Copier { jobs: jobs, ended: ended.sender() }) }
+            self.ended = some(Shared(ended))
         }
         self.asked.reverse()
         while let job = self.asked.pop() {
@@ -247,9 +253,9 @@ impl WorldReads {
             fail gone
         }
         if not here {
-            if let waits = one.back.take() {
-                var back = waits
-                let said = if wait_ns > 0 { unsafe { back.wait_for(wait_ns) } } else { back.next() }
+            if let back = one.back.take() {
+                var its = back.value.share()
+                let said = if wait_ns > 0 { unsafe { its.wait_for(wait_ns) } } else { its.next() }
                 if let end = said { one.why = end } else { one.back = some(back) }
             }
         }
@@ -271,11 +277,11 @@ impl WorldReads {
         for number in waits {
             var one = mine.remove(number) else continue
             if let back = one.back.take() {
-                var still = back
-                if let end = still.next() {
+                var its = back.value.share()
+                if let end = its.next() {
                     one.why = end
                     came = true
-                } else { one.back = some(still) }
+                } else { one.back = some(back) }
             }
             mine.insert(number, one)
         }
@@ -311,10 +317,10 @@ impl WorldReads {
     /// Removes the copies that were let go of before they were there.
     pub fn clear_late(mut self) {
         if self.late.is_empty() { return }
-        var still = List<(String, Receiver<String?>)>()
+        var still = List<(String, Shared<Receiver<String?>>)>()
         while let (at, back) = self.late.pop() {
-            var waits = back
-            if waits.next() == none { still.push((at, waits)) } else if let err(_) = remove_file(at) {}
+            var its = back.value.share()
+            if its.next() == none { still.push((at, back)) } else if let err(_) = remove_file(at) {}
         }
         self.late = still
     }
@@ -336,7 +342,10 @@ impl WorldReads {
         for id in ids { self.drop_plugin(id) }
         // The thread ends with the last of what it was asked for.
         self.to = none
-        if let t = self.thread.take() { t.join() }
+        if let ended = self.ended.take() {
+            var its = ended.value.share()
+            _ = its.wait()
+        }
         self.clear_late()
     }
 }
