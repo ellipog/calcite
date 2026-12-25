@@ -1,32 +1,90 @@
 module jrt.minecraft_sounds
 
 import jrt.base.{NULL, Ref, Thrown}
+import jrt.boxes.{float_box}
 import jrt.block_looks as looks
-import jrt.classes.{CRAFT_PLAYER, CRAFT_SOUND, ENEMY, MINECRAFT_LIVING_ENTITY, MINECRAFT_SOUND_EVENT}
+import jrt.classes.{CRAFT_PLAYER, CRAFT_SOUND, ENEMY, HOLDER_REFERENCE, MINECRAFT_HOLDER, MINECRAFT_LIVING_ENTITY, MINECRAFT_SOUND_EVENT}
 import jrt.entities.{info, is_so, kind_of}
-import jrt.enums_bukkit.{find_constant, sound_key}
+import jrt.entries.{KEY, PLACE, entry_key}
+import jrt.enums_bukkit.{find_constant, new_key, sound_key}
 import jrt.kind_facts.{ambient_sound, death_sound, hurt_sound}
 import jrt.minecraft_handles.{craft_of}
 import jrt.minecraft_ids.{id_in, identifier}
+import jrt.minecraft_packets.{Body, Reader}
+import jrt.minecraft_registries.{SOUND_EVENTS, direct, held, holder_at, number_held, thing_in}
+import jrt.mirrors.{unbox}
 import jrt.players.{get_world}
-import jrt.object.{hash_of}
+import jrt.object.{hash_of, text_of}
+import jrt.optionals.{of_nullable}
 import jrt.vm.{Vm}
 import jrt.worlds.{id_of}
 
-// Minecraft's `SoundEvent` and what an entity sounds like. refs: its whole key as a text.
+// Minecraft's `SoundEvent` and what an entity sounds like. One that's in the registry has one object, as every entry
+// has. refs: its key, and how far off it's heard in its box, or null for as far as its volume says. prims: its
+// registry's number, or -1 for one that a plugin made.
 
-const KEY: usize = 0
+const RANGE: usize = 1
 
-/// The sound of a whole key.
+/// The sound of a whole key: the registry's if it's there.
 pub fn sound_event(vm: mut Vm, key: String) -> Ref {
+    if vm.host.bags.has_name("sound_event", key) {
+        return thing_in(mut vm, SOUND_EVENTS, key)
+    }
+    return own_sound(mut vm, key, none)
+}
+
+// One that's in no registry, also if one with its key is.
+fn own_sound(vm: mut Vm, key: String, range: f32?) -> Ref {
     let made = vm.new_object(MINECRAFT_SOUND_EVENT)
-    let text = vm.new_text(key.copy())
-    vm.put_r(made, KEY, text)
+    let (space, path) = key.split_once(":") ?? (String("minecraft"), key.copy())
+    let its = new_key(mut vm, space, path)
+    vm.put_r(made, KEY, its)
+    if let far = range {
+        let boxed = float_box(mut vm, far)
+        vm.put_r(made, RANGE, boxed)
+    }
+    vm.put_i(made, PLACE, -1)
     return made
 }
 
 pub fn event_key(vm: Vm, this: Ref) -> String ! Thrown {
-    return try vm.text(try vm.get_r(this, KEY))
+    return try entry_key(vm, this)
+}
+
+// How far off it's heard, if it says.
+fn range_of(vm: Vm, this: Ref) -> f32? {
+    let boxed = vm.peek_r(this, RANGE)
+    return if boxed == NULL { none } else { some(f32.from_bits(u32.wrap(unbox(vm, boxed, b'F') ?? 0))) }
+}
+
+/// The sound of a packet in its holder: one of the registry by its number, or one written out. None for a number that
+/// no sound has.
+pub fn next_sound(vm: mut Vm, r: mut Reader) -> Ref? {
+    let number = r.varint()
+    if number != 0 {
+        let there = holder_at(mut vm, SOUND_EVENTS, number - 1)
+        return if there == NULL { none } else { some(there) }
+    }
+    let key = r.text()
+    var range: f32? = none
+    if r.byte() != 0 { range = some(r.float()) }
+    let sound = own_sound(mut vm, key, range)
+    return some(direct(mut vm, sound))
+}
+
+pub fn put_sound(vm: mut Vm, out: mut Body, holder: Ref) ! Thrown {
+    try vm.not_null(holder)
+    if vm.class_at(holder) == HOLDER_REFERENCE {
+        out.varint((try number_held(mut vm, SOUND_EVENTS, holder)) + 1)
+        return
+    }
+    let sound = try held(vm, try vm.cast(holder, MINECRAFT_HOLDER))
+    try vm.not_null(sound)
+    out.varint(0)
+    out.text(try event_key(vm, try vm.cast(sound, MINECRAFT_SOUND_EVENT)))
+    let range = range_of(vm, sound)
+    out.boolean(range != none)
+    if let far = range { out.float(far) }
 }
 
 //@ net/minecraft/sounds/SoundEvents.ARROW_SHOOT:Lnet/minecraft/sounds/SoundEvent; = entity.arrow.shoot
@@ -38,7 +96,35 @@ pub fn event_called(vm: mut Vm, name: str) -> Ref {
 //@ net/minecraft/sounds/SoundEvent.createVariableRangeEvent(Lnet/minecraft/resources/Identifier;)Lnet/minecraft/sounds/SoundEvent;
 pub fn event_of(vm: mut Vm, id: Ref) -> Ref ! Thrown {
     let key = try id_in(vm, id)
-    return sound_event(mut vm, key)
+    return own_sound(mut vm, key, none)
+}
+
+//@ net/minecraft/sounds/SoundEvent.createFixedRangeEvent(Lnet/minecraft/resources/Identifier;F)Lnet/minecraft/sounds/SoundEvent;
+pub fn event_heard_from(vm: mut Vm, id: Ref, range: f32) -> Ref ! Thrown {
+    let key = try id_in(vm, id)
+    return own_sound(mut vm, key, some(range))
+}
+
+//@ net/minecraft/sounds/SoundEvent.fixedRange()Ljava/util/Optional;
+pub fn fixed_range(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let range = try vm.get_r(this, RANGE)
+    return of_nullable(mut vm, range)
+}
+
+/// How far off it's heard at a volume.
+//@ net/minecraft/sounds/SoundEvent.getRange(F)F
+pub fn range_at(vm: Vm, this: Ref, loud: f32) -> f32 ! Thrown {
+    try vm.not_null(this)
+    return range_of(vm, this) ?? if loud > 1.0f32 { 16.0f32 * loud } else { 16.0f32 }
+}
+
+//@ net/minecraft/sounds/SoundEvent.toString()Ljava/lang/String;
+pub fn event_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let key = try event_key(vm, this)
+    let boxed = vm.peek_r(this, RANGE)
+    let optional = of_nullable(mut vm, boxed)
+    let range = try text_of(mut vm, optional)
+    return vm.new_text("SoundEvent[location={key}, fixedRange={range}]")
 }
 
 //@ net/minecraft/sounds/SoundEvent.location()Lnet/minecraft/resources/Identifier;
@@ -51,13 +137,14 @@ pub fn event_id(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 pub fn event_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
     try vm.not_null(this)
     if other == NULL or vm.class_at(other) != MINECRAFT_SOUND_EVENT { return false }
-    return (try event_key(vm, this)) == (try event_key(vm, other))
+    return (try event_key(vm, this)) == (try event_key(vm, other)) and range_of(vm, this) == range_of(vm, other)
 }
 
 //@ net/minecraft/sounds/SoundEvent.hashCode()I
 pub fn event_hash(vm: mut Vm, this: Ref) -> i32 ! Thrown {
-    let key = try vm.get_r(this, KEY)
-    return try hash_of(mut vm, key)
+    let key = try event_key(vm, this)
+    let text = vm.new_text(key)
+    return try hash_of(mut vm, text)
 }
 
 //@ org/bukkit/craftbukkit/CraftSound.bukkitToMinecraft(Lorg/bukkit/Sound;)Lnet/minecraft/sounds/SoundEvent;
