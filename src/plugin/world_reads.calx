@@ -16,7 +16,7 @@ module plugin.world_reads
 import plugin.abi_v1.{STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_PENDING}
 import server.chunk_jobs.{ChunkFlush}
 import server.entity_io.{EntityFlush}
-import std.fs.{FsError, copy, disk_usage, make_dir_all, metadata, read_part, remove_dir_all, remove_file}
+import std.fs.{FsError, copy, disk_usage, exists, make_dir_all, metadata, read_part, remove_dir_all, remove_file}
 import std.net.{Waker}
 import std.path.{join}
 import std.thread.{Task, set_name as thread_name}
@@ -63,9 +63,19 @@ impl WorldWriters {
     }
 }
 
+/// Where the file `path` of the server's world folder is while a save puts another in its place, for those that are out of
+/// their place then. `level.dat` and a player's data go to the same name with `_old` at its end, and the disk is synced
+/// before the new one is there. Whoever looks for it in that moment finds in `_old` just what they look for.
+pub fn kept_beside(path: String) -> String? {
+    let is_one = path == "level.dat" or (path.starts_with("players/data/") and path.ends_with(".dat"))
+    return if is_one { some("{path}_old") } else { none }
+}
+
 struct Job {
     source: Source
     live: String
+    // Where it is where it isn't at `live`.
+    beside: String?
     to: String
     // None once the copy is there, or why it isn't.
     back: Sender<String?>
@@ -95,10 +105,19 @@ impl Job {
             var answer = back
             if let said = answer.wait() { return said }
         }
-        return match copy(self.live, self.to) {
-            ok => none,
-            err(e) => some("{e}"),
+        var why = String()
+        // It can go from the one place to the other just between two looks.
+        for _ in 0..3 {
+            for at in [some(self.live.copy()), self.beside.copy()] {
+                let from = at else continue
+                match copy(from, self.to) {
+                    ok => return none,
+                    err(FsError.NotFound) => why = "{FsError.NotFound}",
+                    err(e) => return some("{e}"),
+                }
+            }
         }
+        return some(why)
     }
 }
 
@@ -159,7 +178,9 @@ impl WorldReads {
     /// Has the file at `live`, which the plugin calls `path`, copied by `source`, and gives the number to read it by. `here`
     /// where nothing can be handed to a thread now.
     pub fn open_file(mut self, plugin: String, path: String, live: String, source: own Source, here: bool) -> u32 ! Refused {
-        let info = match metadata(live) {
+        let beside: String? = if let name = kept_beside(path) { some("{live[..live.len() - path.len()]}{name}") } else { none }
+        let at = if exists(live) { live.copy() } else { beside.copy() ?? live.copy() }
+        let info = match metadata(at) {
             ok(m) => m,
             err(FsError.NotFound) => fail Refused { status: STATUS_NOT_FOUND, why: String("not found") },
             err(e) => fail Refused { status: STATUS_IO_ERROR, why: "{e}" },
@@ -181,7 +202,7 @@ impl WorldReads {
         self.next = if self.next == 0x7FFFFFFF { 1 } else { self.next + 1 }
         let to = join(self.folder, "{number}")
         let back = Receiver<String?>()
-        self.asked.push(Job { source: source, live: live.copy(), to: to.copy(), back: back.sender(), wakes: self.wakes })
+        self.asked.push(Job { source: source, live: live.copy(), beside: beside, to: to.copy(), back: back.sender(), wakes: self.wakes })
         self.bytes += info.size
         var mine = self.open.remove(plugin.copy()) ?? Map<u32, Reading>()
         mine.insert(number, Reading { path: path.copy(), at: to, size: info.size, back: some(back) })
