@@ -1,6 +1,6 @@
 ---
 title: Referencia de calcite_v1
-description: La ABI de plugins calcite_v1, generada a partir de su única definición en plugins/api/v1/calcite_v1.toml.
+description: Cómo funciona la API de plugins de Calcite, con la convención de llamada, versiones, capacidades y estados, y una página para cada grupo de funciones.
 ---
 
 # Referencia de calcite_v1
@@ -41,7 +41,7 @@ La ABI estable y plana entre Calcite y sus plugins. Los plugins nativos usan la 
 | [Mundos](world.md) | Mundos, mapas de altura, sonidos, partículas y mundos creados en tiempo de ejecución. |
 | [Bloques y chunks](block.md) | Estados de bloque individuales, por cajas y por secciones de chunk, y NBT de entidades de bloque. |
 | [Inventarios y objetos](inventory.md) | Inventarios accesibles por identificador, contenedores virtuales y pilas de objetos en NBT. |
-| [Eventos](event.md) | Suscripción a eventos, modificación y cancelación del evento actual y eventos definidos por plugins. |
+| [Funciones de eventos](event.md) | Suscripción a eventos, modificación y cancelación del evento actual y eventos definidos por plugins. |
 | [Comandos](command.md) | Árboles de comandos Brigadier registrados al cargar, respuestas a los emisores y comandos de consola. |
 | [Permisos](permission.md) | Nodos de permiso con valores predeterminados según el nivel de operador y comprobación de permisos. |
 | [Datos persistentes y de sesión](data.md) | Registros NBT del anfitrión por jugador, entidad, chunk, mundo o instancia global; se guardan junto al mundo y en el diario de rescate (D36). |
@@ -50,7 +50,7 @@ La ABI estable y plana entre Calcite y sus plugins. Los plugins nativos usan la 
 | [Mensajes](message.md) | Mensajes entre instancias del mismo plugin y hacia otros plugins, entregados en la barrera en un orden fijo (D16, D50). |
 | [Servicios](service.md) | Servicios tipados que un plugin exporta y otros llaman, tanto nativos como WASM. |
 | [Registros personalizados](registry.md) | Entradas de registro personalizadas que solo se pueden añadir. Se registran al cargar el plugin, antes de cargar el mundo. |
-| [Proveedores](provider.md) | Reclamar sistemas de juego para envolverlos o reemplazarlos, y llamar al siguiente proveedor o a vanilla. |
+| [Funciones de proveedores](provider.md) | Reclamar sistemas de juego para envolverlos o reemplazarlos, y llamar al siguiente proveedor o a vanilla. |
 | [Generación de mundos](worldgen.md) | Secciones, mapas de altura, entidades y entidades de bloque de una etapa del chunk en un contexto de generación. |
 | [Objetos virtuales](virtual.md) | Objetos que solo se representan mediante paquetes y se muestran a jugadores seleccionados. |
 | [E/S asíncrona](async.md) | E/S fuera del tick. Sus resultados entran en el tick como entradas registradas, de modo que `--replay` los reproduce sin depender del exterior (D21). |
@@ -175,7 +175,7 @@ El plugin solicita capacidades en `plugin.toml`. Por defecto las recibe todas, s
 | `raw_packets` | 15 | no | Lee, cambia y cancela los paquetes sin procesar que envían y reciben los clientes, envía esos paquetes y cambia los saludos de conexión. |
 | `auth` | 16 | no | Decide el acceso como proveedor de autenticación, o deja entrar a un jugador con otro nombre o UUID. |
 | `modded_clients` | 17 | no | Registra canales de cargas personalizadas y tareas de configuración, envía cargas personalizadas, reasigna IDs de registro por conexión, registra objetos sin `base` que solo muestra un cliente con mods, registra bloques que se muestran de forma distinta en un cliente vanilla que en el servidor y registra entidades cuyas dimensiones difieren de su `template` vanilla. |
-| `session_op` | 18 | no | Anula los niveles de operador de los jugadores conectados hasta la desconexión. También lo necesita un plugin para dar a los jugadores los comandos de Minecraft con `player_set_permissions` donde `require-trusted-plugins=true`. Con `require-trusted-plugins=true` requiere una concesión explícita, incluso para los plugins de confianza. |
+| `session_op` | 18 | no | Anula los niveles de operador de los jugadores conectados hasta la desconexión. También lo necesita un plugin para dar a los jugadores los comandos de Minecraft con `player_set_permissions` donde `require-trusted-plugins=true`. Con `require-trusted-plugins=true` requiere una concesión explícita, incluso para los plugins de confianza. En ese caso, un proveedor de permisos también la necesita para que cuente su sí a un comando de Minecraft. |
 | `management_rpc` | 19 | no | Registra métodos en la API JSON-RPC del servidor de administración. Sus clientes los llaman con el secreto de administración. |
 | `moderation` | 20 | no | Lee, crea y elimina condicionalmente vetos de jugadores. |
 | `mine_as_player` | 21 | no | Solicita más acciones de minería en supervivencia después de que un jugador mine un bloque. Con `require-trusted-plugins=true` requiere una concesión explícita, incluso para los plugins de confianza. |
@@ -197,7 +197,7 @@ Un `plugin.wasm` que importe alguna de estas funciones de `calcite_v1` debe soli
 
 | Capacidad | Importaciones |
 | --- | --- |
-| `events` | `event_subscribe`, `event_lookup` |
+| `events` | `event_subscribe`, `event_lookup`, `event_levels` |
 | `commands` | `command_register`, `command_add`, `command_remove` |
 | `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`, `player_teleport_cost_points`, `player_give_levels`, `player_set_experience`, `block_decay_leaves`, `chunk_load`, `player_move_by`, `scoreboard_change`, `player_advancement_change`, `menu_open`, `menu_close`, `menu_set_title`, `menu_set_property`, `player_select_slot`, `player_set_cooldown`, `recipe_add`, `recipe_remove`, `recipe_reset`, `recipe_book_change`, `menu_set_offers`, `entity_act`, `world_act`, `block_act`, `world_change`, `map_change`, `menu_leave`, `block_update`, `chunks_load`, `connection_go_on`, `connection_act`, `advancement_load`, `advancement_remove`, `brew_mix_add`, `brew_mix_remove`, `brew_mix_reset` |
 | `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities`, `player_run_command`, `player_set_permissions`, `player_run_command_now`, `permission_answers` |
@@ -211,7 +211,7 @@ Un `plugin.wasm` que importe alguna de estas funciones de `calcite_v1` debe soli
 | `dynamic_worlds` | `world_create`, `world_unload`, `storage_claim`, `world_open_state`, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove`, `storage_file_sync`, `world_snapshot`, `world_rollback`, `world_delete`, `storage_file_read_at`, `storage_file_write_at`, `storage_file_size`, `storage_current_handle`, `world_open`, `world_close`, `terrain_next`, `terrain_make`, `world_remove`, `world_clone` |
 | `console` | `command_run_console`, `server_set_setting`, `command_run_now` |
 | `net_http` | `async_http` |
-| `sockets` | `async_socket` |
+| `sockets` | `async_socket`, `async_start_tls` |
 | `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers`, `connection_clicks_by_item`, `connection_use_once`, `connection_resend`, `connection_resend_chunk` |
 | `auth` | `auth_complete` |
 | `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `custom_payload_channel`, `pack_registry_send`, `channel_open`, `channel_close`, `player_send_payload` |

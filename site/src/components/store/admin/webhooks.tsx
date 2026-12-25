@@ -15,7 +15,7 @@ import {
 	hookAction,
 	retryDelivery,
 	rotateHook,
-	utc,
+	formatTimestamp,
 	webhooks as loadWebhooks,
 	type Hook,
 	type Webhooks as Data,
@@ -203,7 +203,7 @@ export function Webhooks() {
 				{data.events.map((e) => (
 					<div className="activity-row" key={e.id}>
 						<b>{eventLabel(a.types, e.type)}</b> {e.data.plugin} {e.data.version && `v${e.data.version}`}
-						<small>{utc(intl, e.created)}</small>
+						<small>{formatTimestamp(intl, e.created)}</small>
 					</div>
 				))}
 			</section>

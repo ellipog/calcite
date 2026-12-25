@@ -1,0 +1,110 @@
+/// What one converted plugin hears of an event that another refused, on a live server (CAL-2835): that it's cancelled,
+/// that a listener which ignores those isn't asked, and that one which takes it back has it happen after all. On Paper
+/// every plugin has the same event, so it has to be the same for two that were converted one by one and for two in one
+/// bundle, and whichever of them loads first: listeners go by their priorities over all plugins.
+module test.plugin_java_refusals
+
+import protocol.chat.{LastSeenUpdate, ServerboundChat}
+import protocol.state.{State}
+import std.env.{variable}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import test.support.deed_scene.{Scene, settle, with_id}
+import test.support.hostile.{packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+/// The events it's tried with, which the library has functions of its own for each.
+const KINDS: [str; 6] = ["BlockBreakEvent", "PlayerInteractEvent", "PlayerDropItemEvent", "EntityDamageEvent", "PlayerCommandPreprocessEvent", "AsyncPlayerChatEvent"]
+
+/// Refuses one kind of event before anybody else has a say.
+fn guard() -> String {
+    var out = String("field String refuses\nenable\n  refuses = \"nothing\"\ncommand allow\n  refuses = \"nothing\"\ncommand pretty\n  refuses = \"looks\"\n")
+    for kind in KINDS {
+        out.push_str("on {kind} LOWEST\n  if refuses.equals(\"{kind}\")\n    e.setCancelled(true)\n  end\ncommand no_{kind.to_lower_root()}\n  refuses = \"{kind}\"\n")
+    }
+    out.push_str("on AsyncPlayerChatEvent LOW\n  if refuses.equals(\"looks\")\n    e.setFormat(\"%25s says %25s\")\n  end\n")
+    return out
+}
+
+/// Counts what isn't cancelled, says what came of each, and takes a refusal back where it's told to.
+fn keeper() -> String {
+    var out = String("field String lets\nenable\n  lets = \"no\"\ncommand lets_all\n  lets = \"yes\"\ncommand lets_none\n  lets = \"no\"\n")
+    for kind in KINDS {
+        out.push_str("on {kind} HIGH ignoring\n  log \"{kind} counted\"\non {kind} HIGHEST\n  if lets.equals(\"yes\")\n    e.setCancelled(false)\n  end\non {kind} MONITOR\n  log \"{kind}\", e.isCancelled()\n")
+    }
+    return out
+}
+
+/// Runs the bundles in `made` that are named, each under the ID it's to have.
+fn exercise(made: String, way: str, bundles: List<(str, str)>) {
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    for (id, name) in bundles { with_id(join(made.copy(), "{name}.calcite"), String(id), join(plugins, "{id}.calcite")) }
+    let count = bundles.len()
+    var s = Server.start(dir.copy(), count)
+    let ann = s.join("Ann")
+    settle(mut s, ann)
+    var h = Scene { s: s, ann: ann, way: way }
+    for kind in KINDS {
+        h.quietly(["allow", "lets_none"])
+        h.tries(kind, "nobody says no", true, ["{kind} counted", "{kind} false"])
+        h.quietly(["no_{kind.to_lower_root()}"])
+        h.tries(kind, "refused", false, ["{kind} true"])
+        h.quietly(["lets_all"])
+        h.tries(kind, "taken back", true, ["{kind} false"])
+    }
+    // One that a plugin has look otherwise is no refusal, and everybody sees it once.
+    h.quietly(["pretty", "lets_none"])
+    h.sets()
+    _ = h.s.told(ann)
+    h.s.rig.send(ann, packet(ServerboundChat { message: "hello", time_stamp: 42, salt: 7, signature: none, last_seen: LastSeenUpdate.empty() }, State.Play))
+    h.s.rig.tick_n(3)
+    let seen = h.s.told(ann).filter(|l| l.contains("hello"))
+    h.s.want(seen.len() == 1 and seen[0].contains("says"), "{way}, a line that looks otherwise: {seen}")
+    h.s.listen()
+    let said = h.s.log.copy()
+    h.s.want(said.any(|l| l.ends_with("AsyncPlayerChatEvent false")) and said.any(|l| l.ends_with("AsyncPlayerChatEvent counted")), "{way}, what's said of it: {said}")
+    h.s.stop()
+    h.s.all_well()
+    remove_dir_all(dir)!
+}
+
+pub fn main() {
+    if let made = variable("CALCITE_REFUSALS_MADE") {
+        match variable("CALCITE_REFUSALS_PART")! {
+            "first" => exercise(made, "the guard loads first", [("able", "guard"), ("baker", "keeper")]),
+            "last" => exercise(made, "the guard loads last", [("able", "keeper"), ("baker", "guard")]),
+            _ => exercise(made, "one bundle", [("able", "both")]),
+        }
+        println("ok")
+        return
+    }
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let made = temp_dir()!
+    var jars = List<String>()
+    for (name, lines) in [("Guard", guard()), ("Keeper", keeper())] {
+        let jar = join(made.copy(), "{name}.jar")
+        write(jar, plugin_jar(name, lines))!
+        jars.push(jar)
+    }
+    for (name, jar) in [("guard", jars[0].copy()), ("keeper", jars[1].copy())] {
+        let told = convert(calx, [jar.copy()], join(made.copy(), "{name}.calcite"))
+        assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    }
+    _ = convert(calx, jars, join(made.copy(), "both.calcite"))
+    // Each in a process of its own.
+    for part in ["first", "last", "bundle"] {
+        let child = Command.new(current_exe()).arg("plugin_java_refusals").env("CALCITE_REFUSALS_MADE", made.copy()).env("CALCITE_REFUSALS_PART", String(part)).output()!
+        assert(child.status.success(), "{part}: {child.text()}{child.error_text()}")
+    }
+    remove_dir_all(made)!
+    println("ok")
+}

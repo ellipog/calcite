@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 27u
 #define CALCITE_V1_ABI_VERSION 0x1001bu
-#define CALCITE_V1_FN_COUNT 705u
+#define CALCITE_V1_FN_COUNT 706u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -387,6 +387,12 @@ extern "C" {
 #define CALCITE_V1_EVENT_FLAG_CANCELLABLE 1u
 #define CALCITE_V1_EVENT_FLAG_WRITABLE 2u
 #define CALCITE_V1_EVENT_FLAG_CANCELLED 4u
+#define CALCITE_V1_EVENT_LEVEL_FIRST 1u
+#define CALCITE_V1_EVENT_LEVEL_EARLY 2u
+#define CALCITE_V1_EVENT_LEVEL_NORMAL 4u
+#define CALCITE_V1_EVENT_LEVEL_LATE 8u
+#define CALCITE_V1_EVENT_LEVEL_LAST 16u
+#define CALCITE_V1_EVENT_LEVEL_MONITOR 32u
 #define CALCITE_V1_PARTICLE_FLAG_FORCE 1u
 #define CALCITE_V1_BLOCK_CALLBACK_NEIGHBOR 1u
 #define CALCITE_V1_BLOCK_CALLBACK_TICK 2u
@@ -2665,7 +2671,8 @@ typedef struct CalciteHostV1 {
     int32_t (*async_hash)(void* host, uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
     int32_t (*guards_logins)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t on);
     int32_t (*permission_set_default)(void* host, uint64_t ctx, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
-    void* reserved_657[3];
+    int32_t (*event_levels)(void* host, uint64_t ctx, uint32_t event, uint32_t levels);
+    void* reserved_658[2];
     int32_t (*command_turn)(void* host, uint64_t ctx, int64_t number, uint32_t* out);
     int32_t (*command_check)(void* host, uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
     void* reserved_662[8];
@@ -2681,6 +2688,7 @@ typedef struct CalciteHostV1 {
     int32_t (*brew_mix_reset)(void* host, uint64_t ctx);
     int32_t (*data_pack_file)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
     int32_t (*data_pack_read)(void* host, uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*async_start_tls)(void* host, uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len, uint32_t own_check);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5263,6 +5271,15 @@ CALCITE_V1_IMPORT("guards_logins") int32_t calcite_v1_guards_logins(uint64_t ctx
  * fails. (ID 656)
  */
 CALCITE_V1_IMPORT("permission_set_default") int32_t calcite_v1_permission_set_default(uint64_t ctx, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
+/* Says at which of the six levels of `EventLevel` the plugin hears a built-in event it's
+ * subscribed to, in place of the priorities of `event_subscribe`. It counts once the call is over,
+ * also while the server runs, and with an empty set the plugin isn't called for the event. Within
+ * a level, handlers go in the order they came. `early`, `normal` and `late` are those of
+ * `Priority`, and `observe` comes after all six. Each call says which levels it's for: its target
+ * is the event's ID plus the set times 2^40. Levels in a row with nobody else listening in between
+ * come in one call. An `@on` handler of the event is called for each of those. (ID 657)
+ */
+CALCITE_V1_IMPORT("event_levels") int32_t calcite_v1_event_levels(uint64_t ctx, uint32_t event, uint32_t levels);
 /* While a command runs, has its queue call the plugin back once it comes to that, after what was
  * given before: a call for a command whose input has `turn`, the number, and an empty `command`.
  * So a plugin that runs a command of its own keeps to the game's order. False if no command runs,
@@ -5337,6 +5354,17 @@ CALCITE_V1_IMPORT("data_pack_file") int32_t calcite_v1_data_pack_file(uint64_t c
  * isn't there yet. `bad_argument` if it isn't a folder a pack can have. (ID 704)
  */
 CALCITE_V1_IMPORT("data_pack_read") int32_t calcite_v1_data_pack_read(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);
+/* Goes on under TLS over an open TCP socket, for a protocol that begins in the clear and switches,
+ * once the plugin has read the server's answer to that. The socket keeps its handle. Its next
+ * result says it's open again, with what was agreed, as for a socket of the kind `tls`, or why
+ * not, and then the socket is closed: it never goes back to the clear. Until that result
+ * `async_send` gives `pending` and sends nothing. What was sent before goes first. `conflict`
+ * while something the server sent hasn't been given to the plugin, `pending` before the socket is
+ * open, `bad_handle` for any other than a TCP connection the plugin opened, and `bad_argument` for
+ * a host that can't be one. If the server says more before the handshake, that's refused, as it
+ * came unencrypted, and the socket is closed. (ID 705)
+ */
+CALCITE_V1_IMPORT("async_start_tls") int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len, uint32_t own_check);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

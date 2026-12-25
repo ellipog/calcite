@@ -1,6 +1,6 @@
 ---
 title: Egna register
-description: Funktionerna i calcite_v1 i gruppen registry.
+description: Lägg till en plugins egna block, föremål, recept och andra poster innan världen laddas.
 ---
 
 # Egna register

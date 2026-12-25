@@ -22,6 +22,7 @@ const UPDATE_GAP: i64 = 600
 const UPDATE_STALE: i64 = 10800
 const ALERT_GAP: i64 = 86400
 const CATALOG_SOURCE: str = "src/plugin/directory_store.calx"
+const DATES: str = "site/changed.json"
 
 struct Store {
     repo: String
@@ -29,6 +30,7 @@ struct Store {
     project: String
     site: String
     legacy_site: String
+    www: String
     downloads: String
     media: String
     bind: String
@@ -191,6 +193,8 @@ fn settings(repo: String, state: String) -> Store ! String {
         if not shared { fail "STORE_LEGACY_SITE_HOST requires shared mode" }
         if legacy_site == site or legacy_site == downloads or legacy_site == media { fail "use a distinct legacy Store hostname" }
     }
+    let www = if get(e, "STORE_WWW_HOST").is_empty() { String() } else { try hostname(e, "STORE_WWW_HOST") }
+    if not www.is_empty() and (www == site or www == downloads or www == media or www == legacy_site) { fail "use a distinct STORE_WWW_HOST" }
     let site_port = if shared { try integer(e, "STORE_SITE_PORT", "8200", 8200, 8299) } else { 3000 }
     let directory_port = if shared { try integer(e, "STORE_DIRECTORY_PORT", "8201", 8200, 8299) } else { 8640 }
     let media_port = if shared { try integer(e, "STORE_MEDIA_PORT", "8202", 8200, 8299) } else { 8641 }
@@ -204,7 +208,7 @@ fn settings(repo: String, state: String) -> Store ! String {
     }
     return Store {
         repo: repo.copy(), state: state.copy(), project: try checked(get(e, "STORE_PROJECT", "calcite-store"), "_-", "STORE_PROJECT"),
-        site: site, legacy_site: legacy_site, downloads: downloads, media: media, bind: bind,
+        site: site, legacy_site: legacy_site, www: www, downloads: downloads, media: media, bind: bind,
         http: "{try integer(e, "STORE_HTTP_PORT", "80", 1, 65535)}",
         https: "{try integer(e, "STORE_HTTPS_PORT", "443", 1, 65535)}",
         shared: shared, site_port: site_port, directory_port: directory_port, media_port: media_port,
@@ -317,7 +321,7 @@ fn render(s: Store) ! String {
         "authorize_url = \"{s.test_provider}/login/oauth/authorize\"\ntoken_url = \"{s.test_provider}/login/oauth/access_token\"\nuser_url = \"{s.test_provider}/user\""
     }
     var settings_text = try read("{base}/directory.toml.template")
-    settings_text = settings_text.replace("@DIRECTORY_ID@", s.id.copy()).replace("@SITE_URL@", site_url)
+    settings_text = settings_text.replace("@DIRECTORY_ID@", s.id.copy()).replace("@SITE_URL@", site_url.copy())
     settings_text = settings_text.replace("@MEDIA_URL@", media_url).replace("@ONLINE_KEY_ID@", s.online.copy())
     settings_text = settings_text.replace("@ADMINS@", try admins(s.admins.copy())).replace("@OAUTH_ENDPOINTS@", oauth)
     settings_text = settings_text.replace("@BUNDLE@", "{s.bundle}").replace("@CI@", try ci(s.copy()))
@@ -341,7 +345,10 @@ fn render(s: Store) ! String {
     let heartbeat = if s.heartbeat.is_empty() { String() } else {
         (try read("{base}/Caddy-heartbeat.template")).trim().copy().replace("@HEARTBEAT_UPSTREAM@", s.heartbeat.copy())
     }
-    caddy = caddy.replace("@LEGACY_SITE_BLOCK@", legacy).replace("@HEARTBEAT@", heartbeat)
+    let www = if s.www.is_empty() { String() } else {
+        "\n{(try read("{base}/Caddy-www.template")).trim()}".replace("@WWW@", "{s.www}{port}").replace("@SITE_URL@", site_url)
+    }
+    caddy = caddy.replace("@LEGACY_SITE_BLOCK@", legacy).replace("@WWW_BLOCK@", www).replace("@HEARTBEAT@", heartbeat)
     caddy = caddy.replace("@SITE@", "{s.site}{port}").replace("@DOWNLOAD@", "{s.downloads}{port}").replace("@MEDIA@", "{s.media}{port}")
     let tls = if s.tls == "internal" { String("tls internal") } else if s.shared { String("tls \{\n\t\ton_demand\n\t\}") } else { String() }
     caddy = caddy.replace("@TLS@", tls)
@@ -356,7 +363,8 @@ fn render(s: Store) ! String {
     try put(path(s.copy(), "directory/config/directory.toml"), settings_text, 0o644)
     if s.shared {
         try put(path(s.copy(), "caddy/calcite-store.caddy"), caddy, 0o600)
-        let extra = if main_site { " domain={s.legacy_site}" } else { String() }
+        var extra = if main_site { " domain={s.legacy_site}" } else { String() }
+        if not s.www.is_empty() { extra.push_str(" domain={s.www}") }
         try put(path(s, "caddy/allowed-domains"), "domain={s.site} domain={s.downloads} domain={s.media}{extra}\n", 0o600)
     } else {
         let global = try read("{base}/Caddy-global.template")
@@ -528,6 +536,35 @@ fn env_digest(s: Store) -> String ! String {
     return hex(sha256(kept.to_bytes()))
 }
 
+// When each page of docs/ and plugins/ last changed, for the site's sitemap and structured data:
+// git's history isn't in the image. A shallow clone would give an old page its oldest commit's
+// date, so it writes none. The newest commit comes first in the log.
+fn write_dates(s: Store, file: String) ! String {
+    if try git_line(s.copy(), ["rev-parse", "--is-shallow-repository"], "look for a shallow clone") != "false" { fail "the checkout is a shallow clone" }
+    let log = try output(git(s, ["-c", "core.quotePath=false", "log", "--no-renames", "--name-only", "--format=%x09%cI", "HEAD", "--", "docs/*.md", "plugins/*.md"]), "read when pages changed")
+    var dates = LinkedMap<String, Json>()
+    var date = String()
+    for line in log.split("\n") {
+        if line.starts_with("\t") {
+            date = line[1..].copy()
+        } else if not line.is_empty() and not dates.contains(line.copy()) {
+            dates.insert(line.copy(), Json.Str(date.copy()))
+        }
+    }
+    try put(file, "{Json.Object(dates)}\n", 0o644)
+}
+
+// Builds the images with the dates in the checkout only meanwhile, so no other build finds them
+// there once they're old. Without them the pages just have no dates.
+fn build_images(s: Store, tag: String) ! String {
+    let file = "{s.repo}/{DATES}"
+    try forget(file.copy())
+    if let err(e) = write_dates(s.copy(), file.copy()) { eprintln("Store: the site has no change dates: {e}") }
+    let problem: String? = match run(compose(s, tag, [String("build")]), "build release images") { ok => none, err(e) => some(e) }
+    if let err(e) = forget(file) { eprintln("Store: {e}") }
+    if let why = problem { fail why }
+}
+
 // A hand deploy takes the pre-deploy backup; the update command skips it when the directory's
 // code is unchanged, as the daily backup covers that data.
 fn deploy(s: Store, backup_first: bool = true) ! String {
@@ -537,7 +574,7 @@ fn deploy(s: Store, backup_first: bool = true) ! String {
     let env_sum = try env_digest(s.copy())
     try layout(s.copy())
     try access(s.copy())
-    try run(compose(s.copy(), tag.copy(), [String("build")]), "build release images")
+    try build_images(s.copy(), tag.copy())
     if backup_first and is_file(path(s.copy(), "active-revision")) {
         let old = try active(s.copy())
         try backup(s.copy(), old)
@@ -628,7 +665,9 @@ fn health(s: Store) ! String {
         if last_update > t or t - last_update > UPDATE_STALE { fail "automatic updates are held or failing; see journalctl -u calcite-store-update" }
     }
     try serving(s.copy())
-    for host in [s.site.copy(), s.downloads.copy(), s.media.copy()] { try tls_health(s.copy(), host.copy()) }
+    for host in [s.site.copy(), s.downloads.copy(), s.media.copy(), s.www.copy()] {
+        if not host.is_empty() { try tls_health(s.copy(), host.copy()) }
+    }
     try forget(path(s, "alerted"))
     println("Store healthy: Next, signed index, TLS, disk, backup and updates")
 }

@@ -28,7 +28,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-厳格モードでは、ID が `trusted-plugins` にあるプラグインに、要求した権限のうち `session_op`、`action_audit`、`udp_listen`、`tcp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`mine_as_player` と `protect_mining` 以外がすべて付与されます。これら 9 つは引き続き `grant` が必要です。権限の付与はネイティブコードをサンドボックスに隔離するものではありません。どの権限が要求すれば付与されるかは[リファレンス](../../../../../docs/plugins/api/README.md#capabilities)に載っています。
+厳格モードでは、ID が `trusted-plugins` にあるプラグインに、要求した権限のうち `session_op`、`action_audit`、`udp_listen`、`tcp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`mine_as_player` と `protect_mining` 以外がすべて付与されます。これら 9 つは引き続き `grant` が必要です。権限の付与はネイティブコードをサンドボックスに隔離するものではありません。どの権限が要求すれば付与されるかは[リファレンス](../../../../../docs/plugins/api/README.md#capabilities)に載っています。`require-trusted-plugins=true` の場合、パーミッションプロバイダーによる Minecraft のコマンドの許可は、プラグインに `session_op` もあるときだけ有効です。拒否は常に有効です。
 
 付与されない権限を要求したプラグインも読み込まれます。付与されなかった権限はコンソールに表示され、`has_capability` はそれに対して false を返し、それを必要とする関数はどれも `missing_capability` を返します。新しいバージョンに別の権限が付与されることになる[リロード](reloading.md)は拒否されるので、その変更には再起動が必要です。
 
@@ -45,6 +45,19 @@ listen = ["127.0.0.1:8100"]
 各項目はアドレスとポートです。`127.0.0.1:8100` に接続できるのは同じマシンのプログラムだけです。`*:8100` はすべてのアドレスでポートを開き、ファイアウォールで止めないかぎり、ほかのマシンからも接続できます。`listen = []` はどのポートも許可しません。1024 未満のポートは必ず一覧に書く必要があります。
 
 `listen` は権限を付与しません。`require-trusted-plugins=true` の場合は、`grant` にも `tcp_listen` が必要です。許可されていないポートをプラグインが要求すると、呼び出しは `denied` で失敗し、許可するために何を追加すればよいかがコンソールに表示されます。
+
+### 誰も署名していない証明書のサーバー {#a-server-whose-certificate-nobody-signed}
+
+Calcite は、プラグインが TLS で接続するすべてのサーバーの証明書を確認します。データベースはインストール時に自分で証明書を作ることが多く、それには信頼された署名がありません。同じマシンやプライベートネットワークでは、プラグインはこの確認を省けます。それ以外の場所にあるサーバーについては、`certificates` で証明書を 1 つ、SHA-256 によって許可します。
+
+```toml
+[plugins.homes]
+certificates = ["db.example.net:3306 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"]
+```
+
+SHA-256 は Calcite に調べさせることができます。プラグインの設定にあるとおりのホストとポートだけを書いてください: `certificates = ["db.example.net:3306"]`。すると接続は失敗し、コピーできる 1 行がそのままエラーに表示されます。使う前に、その証明書が自分のサーバーのものであることを確かめてください。サーバー上で `openssl x509 -in server-cert.pem -noout -fingerprint -sha256` を実行すると SHA-256 が表示されます。
+
+それ以降、プラグインはそのホストとポートからこの証明書だけを受け入れます。サーバーが別の証明書を示すと接続は失敗し、証明書が変わったことがエラーに表示されます。攻撃の可能性があります。新しい証明書は、サーバー上で SHA-256 が正しいことを確かめてから許可してください。プラグイン自身がこれらを変えることはできません。
 
 ## 予算 {#budgets}
 

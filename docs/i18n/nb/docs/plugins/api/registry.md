@@ -1,6 +1,6 @@
 ---
 title: Egendefinerte registre
-description: Funksjonene i gruppen registry i calcite_v1.
+description: Legg til pluginens egne blokker, items, oppskrifter og andre oppføringer før verdenen lastes.
 ---
 
 # Egendefinerte registre

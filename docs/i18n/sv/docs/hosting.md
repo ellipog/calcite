@@ -287,6 +287,8 @@ Med inställningarna som de levereras, på Linux eller macOS, gäller följande 
 
 Ingen behöver ansluta igen, starta servern igen eller reparera världen. Kraschrapporten ligger i `crash-reports/`, och det som kraschade servern hålls borta från världen tills en operatör släpper tillbaka det.
 
+Det tar längre tid när spelare nyss har varit över mycket nytt land, eftersom varje chunk i journalen först skrivs in i världen och kontrolleras. Spelarna är anslutna och ser ”Reconfiguring” så länge. Med 12 spelare, varav två flög över nytt land, fanns 20 026 chunkar och 30 551 entitetschunkar att återställa efter en kill -9 av servern efter 6 minuter, och det tog 68 sekunder. När supervisorn och servern dödades samtidigt tog 13 527 chunkar och 23 735 entitetschunkar 48 sekunder. Båda mättes på fyra processorer i en stationär Ryzen-dator med btrfs. När det finns 500 eller fler att återställa säger konsolen hur många de är och därefter ungefär var 5:e sekund hur långt den har kommit. Låt den bli klar: om den dödas gör nästa start om det.
+
 Mätt med `src/rig/crash_guard.calx --shipped`: tre spelare som placerar block, går, fyller en kista, döper om ett husdjur och släpper föremål, konsolen som sätter en poäng och tiden, och servern kraschad efter 22 till 31 sekunder, 10 gånger på varje sätt. Den sista kolumnen är en kill -9 med supervisorn och journalen av, som sparar som vanilla, 20 körningar med det senaste sparandet 20 till 35 sekunder före dödandet. Vanilla sparar automatiskt var 5:e minut, så den kan förlora upp till så mycket. Median / värsta, i sekunder:
 
 | | Panik på servertråden | Panik i en mobbs tick | kill -9 av servern | kill -9, som vanilla |

@@ -3,7 +3,7 @@ module jrt.sockets
 import jrt.addresses.{any_address, ip_text, name_of, socket_address, socket_to, to_string as address_text}
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.charsets.{new_byte_array}
-import jrt.classes.{CONNECT_EXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, INET_SOCKET_ADDRESS, IOEXCEPTION, SOCKET, SOCKET_EXCEPTION, SOCKET_FACTORY_IMPL, PORT_OUTPUT, SOCKET_INPUT, SOCKET_OUTPUT, SOCKET_TIMEOUT_EXCEPTION, TLS_SOCKET_IMPL, UNKNOWN_HOST_EXCEPTION}
+import jrt.classes.{CONNECT_EXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INET_SOCKET_ADDRESS, IOEXCEPTION, SOCKET, SOCKET_EXCEPTION, SOCKET_FACTORY_IMPL, PORT_OUTPUT, SOCKET_INPUT, SOCKET_OUTPUT, SOCKET_TIMEOUT_EXCEPTION, TLS_SOCKET_IMPL, UNKNOWN_HOST_EXCEPTION}
 import jrt.data.{Data}
 import jrt.jobs.{NEVER, is_server_thread, pause, until}
 import jrt.live.{check_range, count as left_in, feed, store, take}
@@ -43,6 +43,8 @@ const THROUGH_PROXY: i32 = 1024
 
 /// Whether anything has been sent or has come.
 const HAS_SPOKEN: i32 = 2048
+/// For a TLS connection over another: whether that ends with it, as Java has it by `autoClose`.
+const ENDS_BOTH: i32 = 4096
 
 // Past those, an `SSLSocket`'s: the managers its factory has, a TrustManager[] or null, the name it connects to, the
 // certificates that take the place of the system's, in PEM, or null, its session, its parameters, why its handshake failed,
@@ -54,6 +56,9 @@ pub const TLS_SESSION_OF: usize = 6
 pub const TLS_PARAMETERS: usize = 7
 pub const TLS_FAILED: usize = 8
 pub const TLS_SENT: usize = 9
+/// The connection this one goes on over, or null, and the IP address it's to where nobody checked its certificate, or null.
+pub const TLS_OVER: usize = 10
+pub const TLS_UNCHECKED: usize = 11
 // Past its numbers: how far its handshake is, and TLS's numbers for the version and the cipher.
 pub const TLS_STAGE: usize = 7
 pub const TLS_VERSION: usize = 8
@@ -64,6 +69,8 @@ const OWNER: usize = 0
 const WHY: usize = 1
 const LOCAL: usize = 2
 const CHANNEL: usize = 3
+/// The `SSLSocket` that goes on over this one, or null.
+const UNDER: usize = 4
 const AT: usize = 0
 
 /// What the server takes of a write at once.
@@ -396,13 +403,17 @@ fn pull(vm: mut Vm, input: Ref) {
     for news in vm.host.socket_news(number) {
         match news {
             Opened(_) => put(mut vm, owner, IS_CONNECTED, true),
-            Secured(version, cipher, certificates) => {
+            Secured(version, cipher, certificates, unchecked) => {
                 var sent: List<Ref> = []
                 for der in certificates {
                     sent.push(new_byte_array(mut vm, der))
                 }
                 let all = vm.new_list(sent)
                 vm.put_r(owner, TLS_SENT, all)
+                if not unchecked.is_empty() {
+                    let at = vm.new_text(unchecked.copy())
+                    vm.put_r(owner, TLS_UNCHECKED, at)
+                }
                 vm.put_i(owner, TLS_VERSION, version)
                 vm.put_i(owner, TLS_CIPHER, cipher)
                 put(mut vm, owner, IS_CONNECTED, true)
@@ -647,6 +658,92 @@ pub fn close(vm: mut Vm, this: Ref) ! Thrown {
     if number != 0 {
         vm.host.socket_close(number)
     }
+    // Under an `SSLSocket` it has nothing of its own any more, so that ends with it.
+    let input = vm.peek_r(this, INPUT)
+    let under = if input == NULL { NULL } else { vm.peek_r(input, UNDER) }
+    if under != NULL {
+        try close(mut vm, under)
+    }
+    if vm.is_a(this, TLS_SOCKET_IMPL) and vm.peek_r(this, TLS_OVER) != NULL and (has(vm, this, ENDS_BOTH) or number == 0) {
+        let plain = vm.peek_r(this, TLS_OVER)
+        try close(mut vm, plain)
+    }
+}
+
+/// Has `this`, a new `SSLSocket`, go over `plain`, which is connected, once its handshake begins. `name` is whom the server's
+/// certificate has to be for. What was set on `plain` holds for it too, and it's connected, as in Java.
+pub fn go_over(vm: mut Vm, this: Ref, plain: Ref, name: Ref, closes: bool) {
+    vm.put_r(this, TLS_OVER, plain)
+    vm.put_r(this, TLS_NAME, name)
+    let to = vm.peek_r(plain, REMOTE)
+    vm.put_r(this, REMOTE, to)
+    for at in [PATIENCE, LINGER, IN_ROOM, OUT_ROOM, TRAFFIC] {
+        let had = vm.peek_l(plain, at)
+        vm.put_l(this, at, had)
+    }
+    let kept = vm.peek_i(plain, STATE) & (NO_DELAY | KEEP_ALIVE | REUSE | URGENT_INLINE)
+    put(mut vm, this, kept | IS_CONNECTED | IS_BOUND, true)
+    put(mut vm, this, ENDS_BOTH, closes)
+    let input = vm.peek_r(plain, INPUT)
+    vm.put_r(input, UNDER, this)
+}
+
+/// Whether what it goes over is a `Socket` of the library's, whose connection can be taken over.
+pub fn is_plain(vm: Vm, socket: Ref) -> bool {
+    return vm.peek_r(socket, INPUT) != NULL and not vm.is_a(socket, TLS_SOCKET_IMPL)
+}
+
+/// Goes on under TLS now, over what it was made for, and waits for what comes of it: it's there, or `TLS_FAILED` says that the
+/// server's certificate won't do. From here on the connection is this one's alone. `own_check` is whether the plugin does
+/// without a check of the certificate, which the server lets it only nearby.
+//~ pausable
+pub fn go_under(vm: mut Vm, this: Ref, own_check: bool) ! Thrown {
+    let input = vm.peek_r(this, INPUT)
+    if vm.back_to(CONNECT_FRAME) == none {
+        let plain = vm.peek_r(this, TLS_OVER)
+        let theirs = vm.peek_r(plain, INPUT)
+        pull(mut vm, theirs)
+        if has(vm, plain, IS_OVER) or has(vm, plain, IS_CLOSED) {
+            fail trouble(mut vm, "Connection reset")
+        }
+        let number = vm.peek_l(plain, NUMBER)
+        let name = vm.peek_r(this, TLS_NAME)
+        let host = if name == NULL { String() } else { try vm.text(name) }
+        let roots = vm.peek_r(this, TLS_ROOTS)
+        let trusted = if roots == NULL { String() } else { try vm.text(roots) }
+        if left_in(vm, theirs) > 0 or not vm.host.socket_start_tls(number, host, trusted, own_check) {
+            fail try too_early(mut vm, this)
+        }
+        vm.put_l(this, NUMBER, number)
+        vm.put_l(plain, NUMBER, 0)
+        put(mut vm, plain, IS_OVER, true)
+        put(mut vm, this, IS_CONNECTED, false)
+    }
+    let ends = until(mut vm, NEVER)
+    var is_there = false
+    match pause(mut vm, Want { what: "a TLS handshake", check: is_open, on: input, until: ends, outside: true, breaks: false }) {
+        ok(there) => is_there = there,
+        err(e) => fail vm.leave(e, CONNECT_FRAME, [], []),
+    }
+    if not is_there {
+        fail too_long(mut vm, "a TLS handshake")
+    }
+    if has(vm, this, IS_OVER) and vm.peek_r(this, TLS_FAILED) == NULL {
+        let why = try vm.text(vm.peek_r(input, WHY))
+        if why.contains("before TLS began") {
+            fail try too_early(mut vm, this)
+        }
+        fail vm.raise(SOCKET_EXCEPTION, why)
+    }
+    put(mut vm, this, IS_CONNECTED, true)
+}
+
+// What the server says between its answer to the switch and the handshake comes in the clear, from anyone on the way. It isn't
+// an `SSLException`, as a database's driver can take one for a server without TLS and go on in the clear.
+fn too_early(vm: mut Vm, this: Ref) -> Thrown ! Thrown {
+    let name = vm.peek_r(this, TLS_NAME)
+    let to = if name == NULL { String("the server") } else { try vm.text(name) }
+    return vm.raise(ILLEGAL_STATE_EXCEPTION, "No secure connection to {to}: it sent more than was asked before the encryption began, which anybody on the way could have done, so Calcite closed the connection")
 }
 
 //@ java/net/Socket.shutdownInput()V

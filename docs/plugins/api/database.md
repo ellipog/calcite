@@ -1,6 +1,6 @@
 ---
 title: Databases in the data folder
-description: The calcite_v1 functions in the database group.
+description: Open SQLite databases in the data folder, and read and change what's in them.
 ---
 
 # Databases in the data folder

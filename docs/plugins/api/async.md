@@ -1,6 +1,6 @@
 ---
 title: Async I/O
-description: The calcite_v1 functions in the async group.
+description: Make HTTP requests, read and write files, query SQLite and open sockets without holding up the tick.
 ---
 
 # Async I/O
@@ -246,3 +246,23 @@ int32_t calcite_v1_async_hash(uint64_t ctx, const uint8_t* request_ptr, size_t r
 | `callback` | `u32` | The callback number the plugin's `on_call` gets on completion. `async_result` then has the hash's bytes in `data`. |
 
 Result: [`handle:async_op`](README.md#handles). The operation.
+
+## async_start_tls
+
+Goes on under TLS over an open TCP socket, for a protocol that begins in the clear and switches, once the plugin has read the server's answer to that. The socket keeps its handle. Its next result says it's open again, with what was agreed, as for a socket of the kind `tls`, or why not, and then the socket is closed: it never goes back to the clear. Until that result `async_send` gives `pending` and sends nothing. What was sent before goes first. `conflict` while something the server sent hasn't been given to the plugin, `pending` before the socket is open, `bad_handle` for any other than a TCP connection the plugin opened, and `bad_argument` for a host that can't be one. If the server says more before the handshake, that's refused, as it came unencrypted, and the socket is closed.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 705 | 1.27 | region, global, server, live | `sockets` | `async_io` | version-resilient |
+
+```c
+int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len, uint32_t own_check);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `op` | [`handle:async_op`](README.md#handles) | The socket. |
+| `server` | `str` | Who the server's certificate has to be for: the name the plugin connected to, without the port. Certificates in PEM after a line break are trusted in place of the system's. |
+| `own_check` | `bool` | Whether the plugin does without Calcite's check of that certificate, as it checks it itself or takes any. That only holds for a server on this machine or at a private address, by where the socket is really connected to. The result's `checked` is 0 then, with the IP `address`. Anywhere else it's checked all the same. |
+
+Returns 0 on success.

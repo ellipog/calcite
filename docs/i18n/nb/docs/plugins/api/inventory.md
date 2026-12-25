@@ -1,6 +1,6 @@
 ---
 title: Inventarer og items
-description: Funksjonene i gruppen inventory i calcite_v1.
+description: Les og endre inventarer, lag items, og åpne menyer uten en blokk bak.
 ---
 
 # Inventarer og items

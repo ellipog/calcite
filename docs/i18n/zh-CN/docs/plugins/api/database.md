@@ -1,6 +1,6 @@
 ---
 title: 数据文件夹中的数据库
-description: calcite_v1 数据库组中的函数。
+description: 打开插件数据文件夹中的 SQLite 数据库，读取和更改其中的内容。
 ---
 
 # 数据文件夹中的数据库

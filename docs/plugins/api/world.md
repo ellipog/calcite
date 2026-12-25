@@ -1,6 +1,6 @@
 ---
 title: Worlds
-description: The calcite_v1 functions in the world group.
+description: Create, copy, save and restore worlds, set their time, weather, border and difficulty, and play sounds and particles.
 ---
 
 # Worlds

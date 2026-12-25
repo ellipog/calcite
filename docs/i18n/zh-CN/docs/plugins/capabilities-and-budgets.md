@@ -28,7 +28,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-严格模式下，ID 在 `trusted-plugins` 中的插件会获得它申请的所有能力，`session_op`、`action_audit`、`udp_listen`、`tcp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`mine_as_player` 和 `protect_mining` 除外，这些能力仍需使用 `grant` 显式授予。这些授权不会为原生代码提供沙箱。哪些能力申请即授予，见[参考](../../../../../docs/plugins/api/README.md#capabilities)。
+严格模式下，ID 在 `trusted-plugins` 中的插件会获得它申请的所有能力，`session_op`、`action_audit`、`udp_listen`、`tcp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`mine_as_player` 和 `protect_mining` 除外，这些能力仍需使用 `grant` 显式授予。这些授权不会为原生代码提供沙箱。哪些能力申请即授予，见[参考](../../../../../docs/plugins/api/README.md#capabilities)。设为 `require-trusted-plugins=true` 时，权限提供者对 Minecraft 命令的授予只有在插件同时拥有 `session_op` 时才有效，拒绝则始终有效。
 
 申请了未被授予的能力的插件仍会加载。控制台会列出它未获授予的能力，`has_capability` 对这些能力返回 false，每个需要它们的函数都返回 `missing_capability`。新版本会获得不同能力的[重新加载](reloading.md)会被拒绝，因此这种变更需要重启。
 
@@ -45,6 +45,19 @@ listen = ["127.0.0.1:8100"]
 每一项是一个地址和一个端口。`127.0.0.1:8100` 只允许同一台机器上的程序连接。`*:8100` 在所有地址上打开该端口，除非被防火墙阻止，否则其他机器也可以访问。`listen = []` 不允许任何端口。低于 1024 的端口必须列出。
 
 `listen` 并不授予能力本身：设为 `require-trusted-plugins=true` 时，插件还需要 `grant` 中的 `tcp_listen`。插件请求不允许打开的端口时，调用以 `denied` 失败，控制台会说明添加什么才能允许。
+
+### 证书无人签名的服务器 {#a-server-whose-certificate-nobody-signed}
+
+插件通过 TLS 连接的每台服务器，Calcite 都会检查其证书。数据库在安装时往往会自己生成证书，而这种证书没有受信任的签名。在同一台机器上或专用网络中，插件可以不做这项检查。对于其他位置的服务器，`certificates` 可以通过 SHA-256 允许一个证书：
+
+```toml
+[plugins.homes]
+certificates = ["db.example.net:3306 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"]
+```
+
+可以让 Calcite 查出 SHA-256。只写主机（与插件设置中的写法一致）和端口：`certificates = ["db.example.net:3306"]`。此时连接会失败，错误信息中有可以直接复制的整行内容。使用之前，请先确认该证书属于你的服务器。在服务器上运行 `openssl x509 -in server-cert.pem -noout -fingerprint -sha256` 可以看到它的 SHA-256。
+
+此后，插件只接受来自该主机和端口的这个证书，不接受其他证书。如果服务器有一天出示了另一个证书，连接会失败，错误信息会说明证书已更改。这可能是攻击。请先在服务器上确认新证书的 SHA-256 正确，再允许它。插件自己无法更改这些设置。
 
 ## 预算 {#budgets}
 

@@ -1,6 +1,6 @@
 ---
 title: Core
-description: The calcite_v1 functions in the core group.
+description: Check the plugin API's version and features, read a call's input, return its output, and write to the server's log.
 ---
 
 # Core

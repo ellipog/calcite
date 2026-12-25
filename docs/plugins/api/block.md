@@ -1,6 +1,6 @@
 ---
 title: Blocks and chunks
-description: The calcite_v1 functions in the block group.
+description: Read and set blocks one at a time or in bulk, change block entities such as chests, and break blocks as a player would.
 ---
 
 # Blocks and chunks

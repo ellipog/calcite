@@ -28,7 +28,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-En modo estricto, un plugin cuyo ID figura en `trusted-plugins` recibe todas las capacidades que pide salvo `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` y `protect_mining`, que siguen requiriendo `grant`. Estas concesiones no aíslan el código nativo. La [referencia](../../../../../docs/plugins/api/README.md#capabilities) indica qué capacidades se conceden al pedirlas.
+En modo estricto, un plugin cuyo ID figura en `trusted-plugins` recibe todas las capacidades que pide salvo `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` y `protect_mining`, que siguen requiriendo `grant`. Estas concesiones no aíslan el código nativo. La [referencia](../../../../../docs/plugins/api/README.md#capabilities) indica qué capacidades se conceden al pedirlas. Con `require-trusted-plugins=true`, el sí de un proveedor de permisos a un comando de Minecraft solo cuenta si el plugin también tiene `session_op`, y su no cuenta siempre.
 
 Un plugin que pide una capacidad que no se le concede se carga igualmente. La consola nombra lo que no se le concedió, `has_capability` devuelve false para ello, y cada función que lo necesita devuelve `missing_capability`. Se rechaza una [recarga](reloading.md) cuya nueva versión recibiría otras capacidades, así que el cambio requiere reiniciar.
 
@@ -45,6 +45,19 @@ listen = ["127.0.0.1:8100"]
 Cada entrada es una dirección y un puerto. `127.0.0.1:8100` solo deja conectarse a programas de la misma máquina. `*:8100` abre el puerto en todas las direcciones, y entonces otras máquinas pueden acceder a él si no lo impide un cortafuegos. `listen = []` no permite ningún puerto. Un puerto por debajo de 1024 siempre tiene que figurar en la lista.
 
 `listen` no concede la capacidad: con `require-trusted-plugins=true` el plugin también necesita `tcp_listen` en `grant`. Si un plugin pide un puerto que no puede abrir, la llamada falla con `denied` y la consola dice qué añadir para permitirlo.
+
+### Un servidor con un certificado que nadie ha firmado {#a-server-whose-certificate-nobody-signed}
+
+Calcite comprueba el certificado de cada servidor al que un plugin se conecta con TLS. Una base de datos suele crear su propio certificado al instalarse, y nadie de confianza lo ha firmado. En la misma máquina o en una red privada, un plugin puede prescindir de la comprobación. Para un servidor en cualquier otro lugar, `certificates` permite un certificado por su SHA-256:
+
+```toml
+[plugins.homes]
+certificates = ["db.example.net:3306 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"]
+```
+
+Calcite puede averiguar el SHA-256 por ti. Escribe solo el host, tal como el plugin lo tiene en su configuración, y el puerto: `certificates = ["db.example.net:3306"]`. La conexión falla entonces, y el error incluye la línea completa para copiarla. Antes, asegúrate de que el certificado es el de tu servidor. `openssl x509 -in server-cert.pem -noout -fingerprint -sha256` muestra su SHA-256 en el propio servidor.
+
+A partir de ahí, el plugin acepta este certificado de ese host y puerto, y ningún otro. Si un día el servidor muestra otro certificado, la conexión falla y el error dice que ha cambiado. Puede ser un ataque. Permite el nuevo solo cuando hayas visto en el propio servidor que su SHA-256 es correcto. Un plugin no puede cambiar nada de esto por sí mismo.
 
 ## Presupuestos {#budgets}
 

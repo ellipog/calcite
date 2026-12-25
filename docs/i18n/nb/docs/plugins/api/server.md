@@ -1,6 +1,6 @@
 ---
 title: Server, tid og tilfeldighet
-description: Funksjonene i gruppen server i calcite_v1.
+description: Les spilltiden og hvilke spillere som er pålogget, send en melding til alle, og få tilfeldige tall som blir like ved avspilling.
 ---
 
 # Server, tid og tilfeldighet

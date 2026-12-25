@@ -1,6 +1,6 @@
 ---
 title: Inventories and items
-description: The calcite_v1 functions in the inventory group.
+description: Read and change inventories, make items, and open menus with no block behind them.
 ---
 
 # Inventories and items

@@ -28,7 +28,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-In strict mode, a plugin whose ID is in `trusted-plugins` is granted every capability it asks for except `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player`, and `protect_mining`, which still require explicit grants. Capability grants are not a sandbox for native code. The [reference](api/README.md#capabilities) lists which capabilities are granted on request.
+In strict mode, a plugin whose ID is in `trusted-plugins` is granted every capability it asks for except `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player`, and `protect_mining`, which still require explicit grants. Capability grants are not a sandbox for native code. The [reference](api/README.md#capabilities) lists which capabilities are granted on request. With `require-trusted-plugins=true`, a permissions provider's yes to one of Minecraft's commands only counts if the plugin also has `session_op`, and its no always does.
 
 A plugin that asks for a capability it isn't granted still loads. The console names what it wasn't granted, `has_capability` returns false for it, and each function that needs it returns `missing_capability`. A [reload](reloading.md) whose new version would be granted other capabilities is refused, so the change needs a restart.
 
@@ -45,6 +45,19 @@ listen = ["127.0.0.1:8100"]
 Each entry is an address and a port. `127.0.0.1:8100` lets only programs on the same machine connect. `*:8100` opens the port at every address, and other machines can then reach it unless a firewall stops them. `listen = []` allows no port at all. A port below 1024 always has to be listed.
 
 `listen` doesn't grant the capability: with `require-trusted-plugins=true` the plugin needs `tcp_listen` under `grant` too. When a plugin asks for a port it may not open, the call fails with `denied`, and the console says what to add to allow it.
+
+### A server whose certificate nobody signed
+
+Calcite checks the certificate of every server a plugin connects to with TLS. A database often makes its own certificate when it's installed, and nobody who's trusted has signed that one. On the same machine or in a private network, a plugin can do without the check. For a server anywhere else, `certificates` allows one certificate by its SHA-256:
+
+```toml
+[plugins.homes]
+certificates = ["db.example.net:3306 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"]
+```
+
+You can have Calcite find the SHA-256 for you. Write only the host, as the plugin has it in its settings, and the port: `certificates = ["db.example.net:3306"]`. The connection then fails, and the error has the whole line to copy. First make sure that the certificate is your server's. `openssl x509 -in server-cert.pem -noout -fingerprint -sha256` shows its SHA-256 on the server itself.
+
+From then on the plugin takes this certificate from that host and port and no other one. If the server shows another certificate one day, the connection fails, and the error says that it has changed. That can be an attack. Only allow the new one once you've seen on the server itself that its SHA-256 is right. A plugin can't change any of this itself.
 
 ## Budgets
 

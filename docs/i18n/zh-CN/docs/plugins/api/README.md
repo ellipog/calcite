@@ -1,6 +1,6 @@
 ---
 title: calcite_v1 参考
-description: calcite_v1 插件 ABI，由唯一定义 plugins/api/v1/calcite_v1.toml 生成。
+description: Calcite 插件 API 的工作方式：调用约定、版本、能力和状态码，以及每组函数的页面。
 ---
 
 # calcite_v1 参考
@@ -41,7 +41,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | [世界](world.md) | 世界、高度图、声音和粒子，以及在运行时创建的世界。 |
 | [方块和区块](block.md) | 单个、方框批量及区块区段的方块状态，以及方块实体 NBT。 |
 | [物品栏和物品](inventory.md) | 通过句柄访问物品栏、虚拟容器和 NBT 格式的物品堆。 |
-| [事件](event.md) | 订阅事件、更改和取消当前事件，以及定义插件事件。 |
+| [事件函数](event.md) | 订阅事件、更改和取消当前事件，以及定义插件事件。 |
 | [命令](command.md) | 加载时注册 Brigadier 命令树、回复发送者以及运行控制台命令。 |
 | [权限](permission.md) | 按管理员级别设置权限节点的默认值，以及检查权限。 |
 | [持久数据和会话数据](data.md) | 由宿主存储、按玩家、实体、区块、世界或全局实例划分的 NBT 记录，随世界保存并记入救援日志（D36）。 |
@@ -50,7 +50,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | [消息](message.md) | 在同一插件的实例之间或向其他插件发送的消息，在屏障处按固定顺序投递（D16、D50）。 |
 | [服务](service.md) | 由一个插件导出、其他插件调用的有类型服务，原生插件和 WASM 插件均可使用。 |
 | [自定义注册表](registry.md) | 插件加载时注册、只能追加的自定义注册表条目；此时世界尚未加载。 |
-| [提供程序](provider.md) | 声明对游戏系统的包装或替换，并调用下一个提供程序或原版实现。 |
+| [提供程序函数](provider.md) | 声明对游戏系统的包装或替换，并调用下一个提供程序或原版实现。 |
 | [世界生成](worldgen.md) | 世界生成上下文中，区块当前阶段的区段、高度图、实体和方块实体。 |
 | [虚拟对象](virtual.md) | 只通过数据包向指定玩家显示的对象。 |
 | [异步 I/O](async.md) | 在刻主流程之外执行的 I/O。完成结果作为已记录的输入进入刻，因此 `--replay` 无需外部环境就能重现（D21）。 |
@@ -175,7 +175,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `raw_packets` | 15 | 否 | 读取、修改和取消客户端收发的原始数据包，发送原始数据包并更改握手。 |
 | `auth` | 16 | 否 | 作为身份验证提供器决定是否允许登录，或让玩家以其他名称或 UUID 加入。 |
 | `modded_clients` | 17 | 否 | 注册自定义载荷通道和配置任务、发送自定义载荷、按连接重新映射注册表 ID、注册只有模组客户端才能显示的无 `base` 物品、注册原版客户端看到的外观与服务端不同的方块，以及注册尺寸与原版 `template` 不同的实体。 |
-| `session_op` | 18 | 否 | 覆盖在线玩家的管理员等级，直至断开连接。在 `require-trusted-plugins=true` 的服务器上，用 `player_set_permissions` 给予玩家 Minecraft 的命令也需要它。设为 `require-trusted-plugins=true` 时，即使是受信任的插件也需要显式授权。 |
+| `session_op` | 18 | 否 | 覆盖在线玩家的管理员等级，直至断开连接。在 `require-trusted-plugins=true` 的服务器上，用 `player_set_permissions` 给予玩家 Minecraft 的命令也需要它。设为 `require-trusted-plugins=true` 时，即使是受信任的插件也需要显式授权。此时，权限提供者对 Minecraft 命令的授予也需要它才有效。 |
 | `management_rpc` | 19 | 否 | 在管理服务器的 JSON-RPC API 中注册方法；客户端使用管理密钥调用它们。 |
 | `moderation` | 20 | 否 | 读取、创建和有条件地解除玩家封禁。 |
 | `mine_as_player` | 21 | 否 | 玩家挖掘方块后，请求以该玩家的身份在生存模式下继续挖掘。设为 `require-trusted-plugins=true` 时，即使是受信任的插件也需要显式授权。 |
@@ -197,7 +197,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 
 | 能力 | 导入 |
 | --- | --- |
-| `events` | `event_subscribe`, `event_lookup` |
+| `events` | `event_subscribe`, `event_lookup`, `event_levels` |
 | `commands` | `command_register`, `command_add`, `command_remove` |
 | `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`, `player_teleport_cost_points`, `player_give_levels`, `player_set_experience`, `block_decay_leaves`, `chunk_load`, `player_move_by`, `scoreboard_change`, `player_advancement_change`, `menu_open`, `menu_close`, `menu_set_title`, `menu_set_property`, `player_select_slot`, `player_set_cooldown`, `recipe_add`, `recipe_remove`, `recipe_reset`, `recipe_book_change`, `menu_set_offers`, `entity_act`, `world_act`, `block_act`, `world_change`, `map_change`, `menu_leave`, `block_update`, `chunks_load`, `connection_go_on`, `connection_act`, `advancement_load`, `advancement_remove`, `brew_mix_add`, `brew_mix_remove`, `brew_mix_reset` |
 | `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities`, `player_run_command`, `player_set_permissions`, `player_run_command_now`, `permission_answers` |
@@ -211,7 +211,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `dynamic_worlds` | `world_create`, `world_unload`, `storage_claim`, `world_open_state`, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove`, `storage_file_sync`, `world_snapshot`, `world_rollback`, `world_delete`, `storage_file_read_at`, `storage_file_write_at`, `storage_file_size`, `storage_current_handle`, `world_open`, `world_close`, `terrain_next`, `terrain_make`, `world_remove`, `world_clone` |
 | `console` | `command_run_console`, `server_set_setting`, `command_run_now` |
 | `net_http` | `async_http` |
-| `sockets` | `async_socket` |
+| `sockets` | `async_socket`, `async_start_tls` |
 | `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers`, `connection_clicks_by_item`, `connection_use_once`, `connection_resend`, `connection_resend_chunk` |
 | `auth` | `auth_complete` |
 | `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `custom_payload_channel`, `pack_registry_send`, `channel_open`, `channel_close`, `player_send_payload` |

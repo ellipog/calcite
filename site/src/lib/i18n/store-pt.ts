@@ -1,7 +1,7 @@
 import type { StoreDict } from './store-en';
 
 export const STORE_PT: StoreDict = {
-	meta: { title: 'Loja de plugins', description: 'Plugins e ports de mods para servidores Calcite.' },
+	meta: { title: 'Loja de plugins', description: 'Plugins e ports de mods para servidores Calcite.', ports: 'Mods de Minecraft adaptados para rodar em servidores Calcite, com o mod original e os autores em cada página.' },
 	tabs: { plugins: 'Plugins', ports: 'Ports de mods', label: 'Seções do diretório' },
 	creators: { empty: 'Ainda não há criadores com projetos publicados', noProjects: 'Ainda não há plugins publicados', title: 'Criadores', project: '1 projeto', projects: '{n} projetos', downloads: 'Downloads', website: 'Site', discord: 'Discord', x: 'X', unnamed: 'Criador', verified: 'Verificado', verify: 'Verificar', unverify: 'Remover verificação' },
 	search: { label: 'Pesquisar', plugins: 'Pesquisar plugins', ports: 'Pesquisar ports de mods', pluginsOf: 'Pesquisar {n} plugins', portsOf: 'Pesquisar {n} ports de mods', one: '{n} resultado', many: '{n} resultados' },

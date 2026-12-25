@@ -12,6 +12,7 @@ import jrt.tile_items.{block_name, items_of, slots_in, with_items}
 import jrt.outside.{Abilities, Border, CommandRun, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Held, Look, Place, PortCaller, PortState, RunsAs, SocketNews, SqlAsk, TerrainWanted, TitleTimes, Uuid, WorldDone, WorldInfo, turned_spot}
 import jrt.waits.{HashWork, HttpAsk, HttpFailure, HttpResult}
 import jrt.packet_host.{PacketHost}
+import java.reach.{Reach, reach_of}
 import std.nbt.{Tag, parse_snbt}
 
 // Everything outside the machine, with plain Calx types. This one is a stand-in for tests: it keeps
@@ -27,6 +28,10 @@ pub struct FakeSocket {
     pub news: List<SocketNews> = []
     /// What a connection under TLS trusts in place of the system's list, and none for one in the clear.
     pub roots: String? = none
+    /// Whom one that went on under TLS asked for.
+    pub over: String = String()
+    pub own_check: bool = false
+    ip: String = String()
     pub sent: List<u8> = []
     pub closed: bool = false
     at: i64
@@ -44,6 +49,8 @@ pub struct FakePort {
 pub struct Host {
     /// What the plugin did, a line each, for tests to compare.
     pub done: List<String> = []
+    /// Whether what's in a world's files is kept from the plugin, as the server does.
+    pub keeps_worlds: bool = false
     /// Whether it notes which of a bundle's plugins runs, for the test of that.
     pub tells_parts: bool = false
     /// The commands the server doesn't have.
@@ -104,6 +111,12 @@ pub struct Host {
     pub sockets: List<FakeSocket> = []
     /// The certificates of every peer that speaks TLS, in DER.
     pub secured: List<List<u8>> = []
+    /// Whether whoever checks those finds nothing wrong with them, for a connection that goes on under TLS, and whether a peer
+    /// ends the connection instead of going on.
+    pub is_signed: bool = true
+    pub breaks_off: bool = false
+    /// The IP address that the peers have.
+    pub peers_at: String = "127.0.0.1"
     /// The addresses, `host:port` or `*:port`, that can't be listened on, each with why.
     pub no_ports: Map<String, String> = Map()
     /// Every port the plugin has opened, or asked for.
@@ -252,6 +265,7 @@ impl Host {
 
     pub fn read_file(self, path: String) -> List<u8> ! FileError {
         let bytes = self.files.find(path) else fail FileError.Missing
+        if self.keeps_worlds and path.starts_with("{self.level_name()}/") { fail FileError.Denied("a converted plugin can see which files a world has, not what's in them") }
         return bytes.copy()
     }
 
@@ -448,7 +462,7 @@ impl Host {
         if let speak = self.other_end {
             speak(mut s)
         } else if self.peers.contains(address) {
-            s.news.push(SocketNews.Opened("127.0.0.1"))
+            s.news.push(SocketNews.Opened(self.peers_at.copy()))
             s.news.extend(self.said_to(address, String()))
         } else {
             s.news.push(SocketNews.Ended("closed"))
@@ -464,10 +478,29 @@ impl Host {
         let at = self.sockets.len() - 1
         self.sockets[at].roots = some(roots.copy())
         self.sockets[at].news = self.sockets[at].news.map(|n| match n {
-            SocketNews.Opened(_) => if self.secured.is_empty() { SocketNews.Ended("the TLS handshake failed") } else { SocketNews.Secured(0x0304, 0x1301, self.secured.copy()) },
+            SocketNews.Opened(_) => if self.secured.is_empty() { SocketNews.Ended("the TLS handshake failed") } else { SocketNews.Secured(0x0304, 0x1301, self.secured.copy(), String()) },
             _ => n.copy(),
         })
         return number
+    }
+
+    /// Has a connection that's open go on under TLS, to `name`, with `roots` as above. What comes of that is its next news.
+    /// `own_check` is whether the plugin does without a check of the certificate, which holds on this machine and at a private
+    /// address. False if it can't: it's over, or the other side has said something nobody has read yet.
+    pub fn socket_start_tls(mut self, number: i64, name: String, roots: String, own_check: bool) -> bool {
+        let i = usize.wrap(number - 1)
+        if self.sockets[i].closed or not self.sockets[i].news.is_empty() {
+            return false
+        }
+        self.sockets[i].roots = some(roots.copy())
+        self.sockets[i].over = name.copy()
+        self.sockets[i].own_check = own_check
+        self.sockets[i].at = self.clock
+        let ip = self.sockets[i].ip.copy()
+        let unchecked = if own_check and reach_of(address_bytes(ip)) != Reach.Far { ip } else { String() }
+        let is_fine = not self.secured.is_empty() and (self.is_signed or not unchecked.is_empty())
+        self.sockets[i].news.push(if self.breaks_off { SocketNews.Ended("closed") } else if is_fine { SocketNews.Secured(0x0304, 0x1301, self.secured.copy(), unchecked) } else { SocketNews.Ended("the TLS handshake failed") })
+        return true
     }
 
     /// What has come of a connection since this was last asked, in order.
@@ -478,6 +511,9 @@ impl Host {
         }
         let news = self.sockets[i].news.copy()
         self.sockets[i].news.clear()
+        for n in news {
+            if let Opened(ip) = n { self.sockets[i].ip = ip.copy() }
+        }
         return news
     }
 
@@ -1906,4 +1942,27 @@ fn part_told(what: String, name: String) -> String {
 // A whole number of what an act was given, 0 for none.
 fn field_of(given: LinkedMap<String, Tag>, name: str) -> i64 {
     return if let v = given.find(name) { v.as_int() ?? 0 } else { 0 }
+}
+
+// An address the tests give, as its bytes. The ones of version 6 have `::` in them.
+fn address_bytes(ip: String) -> List<u8> {
+    let (before, after) = ip.split_once("::") ?? (String(), String())
+    if not ip.contains("::") { return ip.split(".").map(|n| u8.parse(n) ?? 0) }
+    let (first, last) = (group_bytes(before), group_bytes(after))
+    var out = first.copy()
+    while out.len() + last.len() < 16 { out.push(0) }
+    out.extend(last)
+    return out
+}
+
+fn group_bytes(text: String) -> List<u8> {
+    var out: List<u8> = []
+    for group in text.split(":") {
+        if group.is_empty() { continue }
+        var n: u32 = 0
+        for c in group.to_lower_root().to_bytes() { n = n * 16 + u32(if c <= b'9' { c - b'0' } else { c - b'a' + 10 }) }
+        out.push(u8.wrap(n >> 8))
+        out.push(u8.wrap(n))
+    }
+    return out
 }

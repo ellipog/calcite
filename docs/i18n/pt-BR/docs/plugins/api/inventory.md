@@ -1,6 +1,6 @@
 ---
 title: Inventários e itens
-description: Funções de calcite_v1 do grupo de inventários.
+description: Leia e altere inventários, crie itens e abra menus sem nenhum bloco por trás.
 ---
 
 # Inventários e itens

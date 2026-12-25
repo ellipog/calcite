@@ -1,6 +1,6 @@
 ---
 title: Typer
-description: Enum-typer i calcite_v1 og minneoppsett for poster som overføres i bolker.
+description: Alle enum-typer og postoppsett i plugin-API-et, med verdier, felter og størrelser.
 ---
 
 # Typer
@@ -436,6 +436,19 @@ Hva `event_flags` sier om den aktive hendelsen. Et sett med bitflagg.
 | `cancellable` | 1 | Håndtereren kan avbryte den. Uten denne biten gir `event_cancel` `denied`. Et veto i `player_break_check` eller `block_break_check` kan likevel ikke trekkes tilbake. |
 | `writable` | 2 | Håndtereren kan endre minst ett av feltene. `event_set_field` kan likevel avvise et annet, for eksempel `drops` i `block_break` når noen items allerede har spawnet. |
 | `cancelled` | 4 | Den er avbrutt så langt, som `event_cancelled` sier. |
+
+### EventLevel
+
+Når en plugin hører en hendelse blant andre plugins, for `event_levels`. Alle seks kan endre og avbryte utfallet. Et sett med bitflagg.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `first` | 1 | Først av alle. |
+| `early` | 2 | Samtidig med `early` i `Priority`. |
+| `normal` | 4 | Samtidig med `normal` i `Priority`. |
+| `late` | 8 | Samtidig med `late` i `Priority`. |
+| `last` | 16 | Etter `late`. |
+| `monitor` | 32 | Etter alle de andre, men før `observe` i `Priority`. |
 
 ### ParticleFlag
 

@@ -1,0 +1,144 @@
+/// The order in which converted plugins hear of an event, on a live server (CAL-2835): by the priorities of their
+/// listeners over all plugins, as on Paper, whichever loads first. One that's called before and after another has the same
+/// event object both times.
+module test.plugin_java_priorities
+
+import std.env.{variable}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import test.support.deed_scene.{Scene, settle, with_id}
+import test.support.hostile.{answer_fast}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+/// Three plugins, each with one listener: one that may refuse, one that ignores what's refused, and one that looks.
+fn refuser() -> String {
+    var out = String("field String refuses\nenable\n  refuses = \"no\"\ncommand refuse\n  refuses = \"yes\"\ncommand accept\n  refuses = \"no\"\n")
+    for kind in ["BlockBreakEvent", "AsyncChatEvent"] {
+        out.push_str("on {kind} LOWEST\n  log \"{kind} asked\"\n  if refuses.equals(\"yes\")\n    e.setCancelled(true)\n  end\n")
+    }
+    return out
+}
+
+const IGNORER: str = "on BlockBreakEvent NORMAL ignoring\n  log \"BlockBreakEvent counted\"\non AsyncChatEvent NORMAL ignoring\n  log \"AsyncChatEvent counted\"\n"
+const LOOKER: str = "on BlockBreakEvent MONITOR\n  log \"BlockBreakEvent\", e.isCancelled()\non AsyncChatEvent MONITOR\n  log \"AsyncChatEvent\", e.isCancelled()\n"
+
+/// The bundles in `made`, each under the ID it's to have.
+fn plugins(made: String, bundles: List<(String, String)>) -> String {
+    let dir = temp_dir()!
+    let folder = join(dir.copy(), "plugins")
+    make_dir_all(folder)!
+    for (id, name) in bundles { with_id(join(made.copy(), "{name}.calcite"), id.copy(), join(folder, "{id}.calcite")) }
+    return dir
+}
+
+fn in_order(made: String, order: List<String>) {
+    let dir = plugins(made, [(String("able"), order[0].copy()), (String("baker"), order[1].copy()), (String("carol"), order[2].copy())])
+    var s = Server.start(dir.copy(), 3)
+    let ann = s.join("Ann")
+    settle(mut s, ann)
+    var h = Scene { s: s, ann: ann, way: "in order" }
+    for kind in ["BlockBreakEvent", "AsyncChatEvent"] {
+        h.quietly(["accept"])
+        h.tries(kind, "{order}, let", true, ["{kind} asked", "{kind} counted", "{kind} false"])
+        h.quietly(["refuse"])
+        h.tries(kind, "{order}, refused", false, ["{kind} asked", "{kind} true"])
+    }
+    h.s.stop()
+    h.s.all_well()
+    remove_dir_all(dir)!
+}
+
+/// One plugin listens before and after another. It has the same event object both times, with what it set on it itself
+/// and what the other changed since.
+const AROUND: str = #"
+import org/bukkit/event/Event$Result
+field Object kept
+on EntityDamageEvent LOWEST
+  kept = e
+  log "EntityDamageEvent", e.getDamage()
+  e.setDamage(4.0)
+on EntityDamageEvent MONITOR
+  log "EntityDamageEvent", e.getDamage(), e.equals(kept)
+on BlockBreakEvent LOW
+  kept = e
+  e.setDropItems(false)
+on BlockBreakEvent HIGHEST
+  log "BlockBreakEvent", e.isDropItems(), e.isCancelled(), e.equals(kept)
+on PlayerInteractEvent LOWEST
+  kept = e
+  e.setUseItemInHand(Result.DENY)
+on PlayerInteractEvent MONITOR
+  log "PlayerInteractEvent", e.useItemInHand(), e.isCancelled(), e.equals(kept)
+"#
+
+const BETWEEN: str = #"
+on EntityDamageEvent NORMAL
+  log "EntityDamageEvent between", e.getDamage()
+  e.setDamage(5.0)
+on BlockBreakEvent NORMAL
+  log "BlockBreakEvent between", e.isCancelled()
+  e.setCancelled(true)
+on PlayerInteractEvent NORMAL
+  log "PlayerInteractEvent between", e.isCancelled()
+"#
+
+fn around(made: String, is_first: bool) {
+    let way = if is_first { "around, loaded first" } else { "around, loaded last" }
+    let dir = plugins(made, [(String(if is_first { "able" } else { "zulu" }), String("around")), (String("middle"), String("between"))])
+    var s = Server.start(dir.copy(), 2)
+    let ann = s.join("Ann")
+    settle(mut s, ann)
+    var h = Scene { s: s, ann: ann, way: way }
+    h.quietly([])
+    h.sets()
+    let cow = h.cow()
+    h.s.rig.console("damage {cow} 3 generic")
+    h.s.rig.tick_n(3)
+    let left = answer_fast(mut h.s.rig, "data get entity {cow} Health")
+    h.s.want(left.contains("5.0f"), "{way}, what's left of the blow: {left}")
+    h.heard("EntityDamageEvent", ["EntityDamageEvent 3.0", "EntityDamageEvent between 4.0", "EntityDamageEvent 5.0 true"])
+    h.sets()
+    let broke = h.does("BlockBreakEvent")
+    h.s.want(not broke, "{way}: the block stays")
+    h.heard("BlockBreakEvent", ["BlockBreakEvent between false", "BlockBreakEvent false true true"])
+    h.sets()
+    _ = h.does("PlayerInteractEvent")
+    h.heard("PlayerInteractEvent", ["PlayerInteractEvent between false", "PlayerInteractEvent DENY false true"])
+    h.s.stop()
+    h.s.all_well()
+    remove_dir_all(dir)!
+}
+
+pub fn main() {
+    if let made = variable("CALCITE_PRIORITIES_MADE") {
+        let part = variable("CALCITE_PRIORITIES_PART")!
+        match part {
+            "first" => around(made, true),
+            "last" => around(made, false),
+            _ => in_order(made, part.split(" ")),
+        }
+        println("ok")
+        return
+    }
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let made = temp_dir()!
+    for (name, lines) in [("Refuser", refuser()), ("Ignorer", String(IGNORER)), ("Looker", String(LOOKER)), ("Around", String(AROUND)), ("Between", String(BETWEEN))] {
+        let jar = join(made.copy(), "{name}.jar")
+        write(jar, plugin_jar(name, lines))!
+        let told = convert(calx, [jar], join(made.copy(), "{name.to_lower_root()}.calcite"))
+        assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    }
+    for part in ["refuser ignorer looker", "refuser looker ignorer", "ignorer refuser looker", "ignorer looker refuser", "looker refuser ignorer", "looker ignorer refuser", "first", "last"] {
+        let child = Command.new(current_exe()).arg("plugin_java_priorities").env("CALCITE_PRIORITIES_MADE", made.copy()).env("CALCITE_PRIORITIES_PART", String(part)).output()!
+        assert(child.status.success(), "{part}: {child.text()}{child.error_text()}")
+    }
+    remove_dir_all(made)!
+    println("ok")
+}

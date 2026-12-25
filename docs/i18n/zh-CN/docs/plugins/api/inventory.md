@@ -1,6 +1,6 @@
 ---
 title: 物品栏和物品
-description: calcite_v1 物品栏组中的函数。
+description: 读取和更改物品栏，创建物品，并打开没有对应方块的菜单。
 ---
 
 # 物品栏和物品

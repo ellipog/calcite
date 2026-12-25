@@ -7,7 +7,7 @@ import jrt.command_map.{sync_commands}
 import jrt.commands.{CommandPlan, add_command, complete_line, find_command, new_command, owner_of as command_owner, run_line, say_waits}
 import jrt.enums_bukkit.{default_named, find_constant, known}
 import jrt.block_states.{get_state}
-import jrt.events.{CANCELLED, CAUSE, CLICK_POINT, FROM, MESSAGE, TO, fire, full_name, is_cancelled, is_click_cancelled, is_heard, new_event, unregister_all_of}
+import jrt.events.{CANCELLED, CAUSE, CLICK_POINT, FROM, MESSAGE, TO, fire, full_name, is_cancelled, is_click_cancelled, is_heard, new_event, set_click_cancelled, starts_refused, takes_refusal, unregister_all_of}
 import jrt.game.{PLUGINS, add_to, all_plugins, array_of, component, jar_of, json_of, list_in, listed, log_thrown, plugin_of, plugin_with, set_listed}
 import jrt.outside.{Comeback, LineRan, Place, Uuid}
 import jrt.file_systems.{at_exit}
@@ -24,7 +24,7 @@ import jrt.jobs.{run_due, see_out}
 import jrt.services
 import jrt.system.{run_hooks}
 import jrt.throwable.{init_both}
-import jrt.vm.{PLUGIN_DESCRIPTION, PLUGIN_FOLDER, PLUGIN_LOGGER, PLUGIN_NAME, Vm, int}
+import jrt.vm.{PLUGIN_DESCRIPTION, PLUGIN_FOLDER, PLUGIN_LOGGER, PLUGIN_NAME, ALL_LEVELS, Vm, int}
 import jrt.worlds.{location_at, new_block, place_at, world_ref}
 import std.yaml.{Yaml, parse}
 
@@ -1124,6 +1124,17 @@ fn give(vm: mut Vm, event: Ref) {
     }
 }
 
+// The same for one the server asks about, which begins cancelled where that's refused already. Gives whether it ended so.
+fn give_asked(vm: mut Vm, event: Ref) -> bool {
+    let was = starts_refused(mut vm, event)
+    give(mut vm, event)
+    let is_off = was_cancelled(vm, event)
+    if was {
+        vm.takes_back = not is_off
+    }
+    return is_off
+}
+
 fn was_cancelled(vm: Vm, event: Ref) -> bool {
     return if let ok(c) = is_cancelled(vm, event) { c } else { false }
 }
@@ -1164,6 +1175,14 @@ pub fn arrives(vm: mut Vm, who: Uuid, id: String) {
     passes(mut vm, ENTITY_ADD_TO_WORLD_EVENT, who, id)
 }
 
+// One that comes along with another is told to everybody at once, whatever levels that is told at now.
+fn to_all(vm: mut Vm, passes_by: fn(mut Vm, Uuid, String), who: Uuid, id: String) {
+    let only = vm.only
+    vm.only = ALL_LEVELS
+    passes_by(mut vm, who, id)
+    vm.only = only
+}
+
 /// A player is out of the world `id`, unless that's been told.
 pub fn leaves(vm: mut Vm, who: Uuid, id: String) {
     vm.dying.retain(|d| d.0 != who)
@@ -1195,8 +1214,8 @@ fn take_dead(vm: mut Vm) {
 /// A player joined. Takes the message everyone sees, a component as JSON, and gives what the plugin
 /// made of it, and whether it set it, even to the same.
 pub fn player_join(vm: mut Vm, who: Uuid, message: String?) -> (String?, bool) {
-    if let at = vm.host.place_of(who) {
-        arrives(mut vm, who, at.world)
+    if let at = if vm.is_first { vm.host.place_of(who) } else { none } {
+        to_all(mut vm, arrives, who, at.world)
     }
     let player = player_ref(mut vm, who)
     let event = new_event(mut vm, PLAYER_JOIN_EVENT, player)
@@ -1225,14 +1244,16 @@ pub fn player_quit(vm: mut Vm, who: Uuid, message: String?, reason: str) -> Stri
     let why = known(mut vm, QUIT_REASON, reason)
     vm.put_r(event, 3, why)
     give(mut vm, event)
-    if let last = vm.host.place_of(who) {
-        leaves(mut vm, who, last.world)
-        vm.out_of_world.retain(|w| w != who)
+    if vm.is_last {
+        if let last = vm.host.place_of(who) {
+            to_all(mut vm, leaves, who, last.world)
+            vm.out_of_world.retain(|w| w != who)
+        }
+        quit(mut vm, player, who)
+        let mode = vm.host.game_mode(who)
+        let at = vm.host.place_of(who)
+        forget(mut vm, player, at, mode)
     }
-    quit(mut vm, player, who)
-    let mode = vm.host.game_mode(who)
-    let at = vm.host.place_of(who)
-    forget(mut vm, player, at, mode)
     let now = message_in(vm, event, text, message)
     return for_everybody(mut vm, now)
 }
@@ -1266,9 +1287,9 @@ fn moving(vm: mut Vm, class: i32, who: Uuid, from: Place, to: Place, cause: str,
             vm.put_r(event, GATEWAY, state)
         }
     }
-    give(mut vm, event)
+    let is_off = give_asked(mut vm, event)
     let now = place_in(mut vm, event, TO)
-    return Moved { is_cancelled: was_cancelled(vm, event), to: now ?? to.copy() }
+    return Moved { is_cancelled: is_off, to: now ?? to.copy() }
 }
 
 /// A player moved or turned.
@@ -1321,16 +1342,18 @@ pub fn player_respawn(vm: mut Vm, who: Uuid, at: Place, how: Comeback) -> Place 
     vm.put_r(event, 2, there)
     var full = how
     full.is_asked = how.is_asked or vm.asked_back.contains(who)
-    vm.asked_back.retain(|w| w != who)
+    if vm.is_last { vm.asked_back.retain(|w| w != who) }
     put_comeback(mut vm, event, full)
     vm.respawning = some(who)
     give(mut vm, event)
     vm.respawning = none
-    if let last = vm.host.place_of(who) {
-        leaves(mut vm, who, last.world)
-    }
-    if is_heard(mut vm, PLAYER_POST_RESPAWN_EVENT) or is_heard(mut vm, ENTITY_ADD_TO_WORLD_EVENT) {
-        vm.came_back.push((who, full))
+    if vm.is_last {
+        if let last = vm.host.place_of(who) {
+            to_all(mut vm, leaves, who, last.world)
+        }
+        if is_heard(mut vm, PLAYER_POST_RESPAWN_EVENT) or is_heard(mut vm, ENTITY_ADD_TO_WORLD_EVENT) {
+            vm.came_back.push((who, full))
+        }
     }
     let now = place_in(mut vm, event, 2)
     return now ?? at.copy()
@@ -1363,10 +1386,10 @@ pub struct Chat {
     pub recipients: List<Uuid>
 }
 
-/// A player wrote in chat.
-pub fn player_chat(vm: mut Vm, who: Uuid, message: String) -> Chat {
+/// A player wrote in chat, and whether that's refused already.
+pub fn player_chat(vm: mut Vm, who: Uuid, message: String, is_refused: bool = false) -> Chat {
     let all = everyone(mut vm)
-    return chat_told(mut vm, ASYNC_PLAYER_CHAT_EVENT, who, all, Chat { is_cancelled: false, message: message.copy(), format: "<%1$s> %2$s", recipients: [] })
+    return chat_told(mut vm, ASYNC_PLAYER_CHAT_EVENT, who, all, Chat { is_cancelled: is_refused, message: message.copy(), format: "<%1$s> %2$s", recipients: [] })
 }
 
 /// The same by the event of Bukkit's of `class`, with `chat` as it is so far, which `to` get.
@@ -1446,10 +1469,18 @@ pub fn player_interact(vm: mut Vm, who: Uuid, action: str, block: Spot?, face: s
     vm.put_r(event, 6, block_result)
     let item_result = known(mut vm, EVENT_RESULT, "DEFAULT")
     vm.put_r(event, 7, item_result)
+    let was = takes_refusal(mut vm)
+    if was {
+        if let err(_) = set_click_cancelled(mut vm, event, true) {}
+    }
     give(mut vm, event)
     let deny = known(mut vm, EVENT_RESULT, "DENY")
     let block_denied = if let ok(d) = is_click_cancelled(mut vm, event) { d } else { false }
-    return Clicked { block_denied: block_denied, item_denied: vm.peek_r(event, 7) == deny }
+    let item_denied = vm.peek_r(event, 7) == deny
+    if was {
+        vm.takes_back = not item_denied and (block == none or starts_denied or not block_denied)
+    }
+    return Clicked { block_denied: block_denied, item_denied: item_denied }
 }
 
 /// A player is about to run a command, `line` with its `/`. Gives the line to run, or `none` where the
@@ -1459,6 +1490,5 @@ pub fn command_preprocess(vm: mut Vm, who: Uuid, line: String) -> String? {
     let event = new_event(mut vm, PLAYER_COMMAND_PREPROCESS_EVENT, player)
     let text = vm.new_text(line.copy())
     vm.put_r(event, MESSAGE, text)
-    give(mut vm, event)
-    return if was_cancelled(vm, event) { none } else { some(text_in(vm, event, MESSAGE)) }
+    return if give_asked(mut vm, event) { none } else { some(text_in(vm, event, MESSAGE)) }
 }

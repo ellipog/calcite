@@ -9,6 +9,7 @@ module plugin.wasm_capi
 
 import plugin.capabilities.{WASM_STACK}
 import std.c.{CLibrary}
+import std.env.{os}
 import std.text.utf8
 
 extern "C" {
@@ -33,6 +34,20 @@ pub const UPDATE_DEADLINE_CONTINUE: u8 = 0
 pub const EXTERN_WORDS: usize = 4
 /// The words of a `wasmtime_instance_t`.
 pub const INSTANCE_WORDS: usize = 2
+
+/// Gives the system back what the C library keeps of the memory that's free, where it's glibc's: whether there was any.
+/// Cranelift compiles with about fifty times a module's size, and without this most of it stays the process's. Whoever
+/// asks the C library for memory meanwhile waits up to 0.17 s, after a module of 108 MiB.
+pub unsafe fn give_back_memory() -> bool {
+    if os() != "linux" { return false }
+    unsafe {
+        // It's open already, and stays so.
+        let ok(libc) = CLibrary.open("libc.so.6") else return false
+        let trim = libc.symbol("malloc_trim")
+        if trim.is_null() { return false }
+        return trim.to_fn<extern "C" fn(usize) -> i32>()(0) != 0
+    }
+}
 
 /// A pointer Wasmtime gave, or null: an engine, module, linker, store, context, trap or error.
 pub struct Raw {
@@ -84,6 +99,9 @@ pub struct Api {
     engine_increment_epoch: extern "C" fn(*u8)
     module_new: extern "C" fn(*u8, *const u8, usize, *u8) -> *u8
     module_delete: extern "C" fn(*u8)
+    module_serialize: extern "C" fn(*u8, *u8) -> *u8
+    module_deserialize: extern "C" fn(*u8, *const u8, usize, *u8) -> *u8
+    module_deserialize_file: extern "C" fn(*u8, *const u8, *u8) -> *u8
     module_imports: extern "C" fn(*u8, *u8)
     importtype_vec_delete: extern "C" fn(*u8)
     importtype_module: extern "C" fn(*u8) -> *u8
@@ -143,6 +161,10 @@ pub struct Wasmtime {
     pub path: String
 }
 
+/// What `engine_new` sets besides fuel, for the name of a compiled module that's kept (D2994). It changes with that. If
+/// it's forgotten, Wasmtime refuses the ones kept from before, and they're made again.
+pub const ENGINE_SETTINGS: str = "epochs, no signals, no simd, no relaxed simd, no function references, no gc, no exceptions, no stack switching, no threads, no multi memory, 2 MiB of stack"
+
 /// For the upgrade probe process. Neither a store nor an instance is created.
 pub fn compile_probe(library: String, bytes: List<u8>) ! String {
     unsafe {
@@ -201,6 +223,9 @@ impl Wasmtime {
                 engine_increment_epoch: (try find(lib, "wasmtime_engine_increment_epoch", path.copy())).p.to_fn<extern "C" fn(*u8)>(),
                 module_new: (try find(lib, "wasmtime_module_new", path.copy())).p.to_fn<extern "C" fn(*u8, *const u8, usize, *u8) -> *u8>(),
                 module_delete: (try find(lib, "wasmtime_module_delete", path.copy())).p.to_fn<extern "C" fn(*u8)>(),
+                module_serialize: (try find(lib, "wasmtime_module_serialize", path.copy())).p.to_fn<extern "C" fn(*u8, *u8) -> *u8>(),
+                module_deserialize: (try find(lib, "wasmtime_module_deserialize", path.copy())).p.to_fn<extern "C" fn(*u8, *const u8, usize, *u8) -> *u8>(),
+                module_deserialize_file: (try find(lib, "wasmtime_module_deserialize_file", path.copy())).p.to_fn<extern "C" fn(*u8, *const u8, *u8) -> *u8>(),
                 module_imports: (try find(lib, "wasmtime_module_imports", path.copy())).p.to_fn<extern "C" fn(*u8, *u8)>(),
                 importtype_vec_delete: (try find(lib, "wasm_importtype_vec_delete", path.copy())).p.to_fn<extern "C" fn(*u8)>(),
                 importtype_module: (try find(lib, "wasm_importtype_module", path.copy())).p.to_fn<extern "C" fn(*u8) -> *u8>(),
@@ -248,6 +273,27 @@ impl Wasmtime {
             }
             return Wasmtime { lib: lib, api: api, path: path.copy() }
         }
+    }
+}
+
+/// What `Api.code_of` gives: a module's code in Wasmtime's memory, which can be hundreds of MiB.
+@handle
+pub struct Code {
+    api: Api
+    vec: List<u64>
+}
+
+impl Code {
+    pub fn len(self) -> usize { return usize.wrap(self.vec[0]) }
+
+    /// Up to `n` bytes of it from `at` on.
+    pub fn piece(self, at: usize, n: usize) -> List<u8> {
+        let from = at.min(self.len())
+        return unsafe { copy_out(self.vec.as_ptr().cast<*const u8>().add(1).read().add(from), n.min(self.len() - from)) }
+    }
+
+    fn drop(mut self) {
+        unsafe { (self.api.byte_vec_delete)(self.vec.as_mut_ptr().cast<u8>()) }
     }
 }
 
@@ -375,6 +421,7 @@ impl Api {
     /// A new engine with epoch interruption on, fuel where `counts_fuel`, and signal-based traps
     /// off: WebAssembly checks its own bounds and stack, so Wasmtime installs no `SIGSEGV` handler
     /// beside the crash guard's.
+    /// `ENGINE_SETTINGS` says what it sets.
     pub unsafe fn engine_new(self, counts_fuel: bool = true) -> Raw {
         unsafe {
             let cfg = (self.config_new)()
@@ -409,6 +456,47 @@ impl Api {
         var slot = words(1)
         unsafe {
             let e = Raw { p: (self.module_new)(engine.p, bytes.as_ptr(), bytes.len(), slot.as_mut_ptr().cast<u8>()) }
+            if not e.is_null() {
+                fail self.take_error(e)
+            }
+            return Raw { p: slot.as_mut_ptr().cast<*u8>().read() }
+        }
+    }
+
+    /// The machine's code in `module_ptr`, for `load_file` or `load_code` to make a module of again, or Wasmtime's words.
+    pub unsafe fn code_of(self, module_ptr: Raw) -> Code ! String {
+        var vec = words(2)
+        unsafe {
+            let e = Raw { p: (self.module_serialize)(module_ptr.p, vec.as_mut_ptr().cast<u8>()) }
+            if not e.is_null() {
+                fail self.take_error(e)
+            }
+        }
+        return Code { api: self, vec: vec }
+    }
+
+    /// `load_code` from the start of the file at `path`, whatever comes after the code in it. The file is mapped, so
+    /// nobody may write to it while the module is there.
+    pub unsafe fn load_file(self, engine: Raw, path: String) -> Raw ! String {
+        var slot = words(1)
+        var name = path.to_bytes()
+        name.push(0)
+        unsafe {
+            let e = Raw { p: (self.module_deserialize_file)(engine.p, name.as_ptr(), slot.as_mut_ptr().cast<u8>()) }
+            if not e.is_null() {
+                fail self.take_error(e)
+            }
+            return Raw { p: slot.as_mut_ptr().cast<*u8>().read() }
+        }
+    }
+
+    /// The module that `code_of` gave `code` of, or Wasmtime's words where another version made it, or it's for an
+    /// engine with other settings or for another machine. Nothing else about it is checked: the code runs as it is, so it
+    /// has to come from `code_of` and nowhere else.
+    pub unsafe fn load_code(self, engine: Raw, code: List<u8>) -> Raw ! String {
+        var slot = words(1)
+        unsafe {
+            let e = Raw { p: (self.module_deserialize)(engine.p, code.as_ptr(), code.len(), slot.as_mut_ptr().cast<u8>()) }
             if not e.is_null() {
                 fail self.take_error(e)
             }

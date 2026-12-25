@@ -240,6 +240,8 @@ För utveckling, lägg bara till id:n vars källkod du litar på i `trusted-sour
 
 Varken `--dev` eller `compile-source-plugins` ger förtroende. Calcite kontrollerar förtroende för mappar, paketerad källkod och cachade byggen, och kontrollerar cachade bibliotek mot byggposten. Håll `plugins/` och `cache/plugins/` under serverns kontroll. En plugin som kraschar servern stannar i karantän tills `quarantine release <id>`.
 
+Första gången Calcite kör ett plugin på WebAssembly kompileras det, och det kan ta flera sekunder för ett stort plugin. Resultatet sparas i `cache/plugins/modules/`, så senare starter och hot restarts behöver inte vänta på det igen. Filerna är maskinkod som servern kör, så bara serverns egen användare kan öppna dem. Calcite kastar en fil som är skadad, som en annan användare kan ha ändrat eller som en annan version av Wasmtime har gjort, och kompilerar pluginet på nytt. En fil som ingen start har använt på en vecka försvinner. Tillsammans tar de högst 4 GiB, och Calcite sparar ingen som skulle lämna mindre än 1 GiB ledigt på disken: de som har varit oanvända längst går först, och ett plugin utan fil kompileras vid varje start. Flera servrar kan dela en cachemapp. Du kan ta bort mappen när som helst.
+
 [Kameror och gränser](../plugins/virtual-objects.md#camera-and-border) gäller per spelare. [Ljud och partiklar](../plugins/worlds-and-blocks.md) kan riktas mot en spelare eller spelare i närheten.
 
 ### Resurspaket för pluginer {#plugin-resource-packs}

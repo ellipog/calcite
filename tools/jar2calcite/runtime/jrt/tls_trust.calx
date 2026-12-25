@@ -1,13 +1,13 @@
 module jrt.tls_trust
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.certificates.{der_of}
+import jrt.certificates.{der_of, new_certificate}
 import jrt.classes.{CERTIFICATE_EXCEPTION, CHECKED_CHAIN, INVALID_ALGORITHM_PARAMETER_EXCEPTION, SSLEXCEPTION, SSLHANDSHAKE_EXCEPTION, TRUST_MANAGER_IMPL, X509_EXTENDED_TRUST_MANAGER, X509_TRUST_MANAGER}
 import jrt.iterators.{array_items}
 import jrt.object.{text_of}
 import jrt.throwable.{init_cause}
 import jrt.vm.{Vm}
-import std.bytes.{base64}
+import std.bytes.{base64, from_base64}
 
 // Whom a connection under TLS trusts: every decision about it is here.
 //
@@ -17,10 +17,24 @@ import std.bytes.{base64}
 //
 // - A `KeyStore` of the plugin's, given to `TrustManagerFactory.init`, takes the place of the system's list.
 // - A `TrustManager` of the plugin's own class is asked as well, once that check has passed, so it can refuse more and never
-//   less. One that accepts everything changes nothing.
+//   less. One that accepts everything changes nothing, but for a connection that goes on over one to this machine or in a
+//   private network (D2995), which the server decides by where that's really to. `takes_any` says which are taken for such.
 //
 // On Paper the plugin's own takes the place of the check, so there one that accepts everything reaches a server with a
 // certificate nobody has signed, and here that fails and says why (`DIFFERENCES.md`).
+
+// A certificate that stands for the system's list where a plugin asks who's on it, which it can't be told. Nobody has the
+// key to it, and nothing is ever trusted by it: where it comes back, the system's list is meant.
+const THE_LIST: str = "MIIBsjCCAVigAwIBAgIUASPJyyznYMbRopkQ9BSspAnoyekwCgYIKoZIzj0EAwIwPjEQMA4GA1UECgwHQ2FsY2l0ZTEqMCgGA1UEAwwhVGhlIGF1dGhvcml0aWVzIHRoZSBzZXJ2ZXIgdHJ1c3RzMCAXDTI2MTIyNDIxMTgyOVoYDzIxMjYxMTMwMjExODI5WjA+MRAwDgYDVQQKDAdDYWxjaXRlMSowKAYDVQQDDCFUaGUgYXV0aG9yaXRpZXMgdGhlIHNlcnZlciB0cnVzdHMwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQ+bDwZehex5rI7IKyXRDNv0bzUcRLeWCnYGlHf3ic4aoZkF7CQDFWPbZcN5a8uVA12UL3wVGiWbkA5PcHktHHkozIwMDAdBgNVHQ4EFgQUS8h9qIlnVYlD+m4/5XCtsIbByw0wDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNIADBFAiEA/6of+6Xzw6BEjteGvNUjRDw/CVNW4xYJLGsmBF3f01QCIBlYrUMAnpx0s12uwGBdD2JCurbPbyumEh05JqxN/wBz"
+
+pub fn the_list(vm: mut Vm) -> Ref ! Thrown {
+    return try new_certificate(mut vm, from_base64(THE_LIST) ?? [])
+}
+
+/// Whether these are the bytes of the certificate that stands for the system's list.
+pub fn is_the_list(der: List<u8>) -> bool {
+    return base64(der) == THE_LIST
+}
 
 // The first `X509TrustManager` among a context's, which is the one Java takes, or null for the system's list.
 fn manager_of(vm: Vm, managers: Ref) -> Ref ! Thrown {
@@ -44,16 +58,46 @@ pub fn asks_the_plugin(vm: Vm, managers: Ref) -> bool ! Thrown {
     return is_own(vm, try manager_of(vm, managers))
 }
 
-/// The certificates that are trusted in place of the system's, in PEM, or nothing for the system's.
-pub fn roots_of(vm: mut Vm, managers: Ref) -> String ! Thrown {
+// Java's own manager that one of the plugin's has in a field, to ask it in turn, or null.
+fn asks_in_turn(vm: Vm, manager: Ref) -> Ref {
+    for i in 0..vm.classes[usize.wrap(vm.class_at(manager))].refs {
+        let held = vm.peek_r(manager, i)
+        if held != NULL and vm.class_at(held) == TRUST_MANAGER_IMPL {
+            return held
+        }
+    }
+    return NULL
+}
+
+/// Whether the plugin's own manager takes any certificate, as far as can be told before there's one to ask it about: it has
+/// none of Java's to ask in turn. One that turns out to ask Java's all the same is refused then (`check_server`).
+pub fn takes_any(vm: Vm, managers: Ref) -> bool ! Thrown {
     let manager = try manager_of(vm, managers)
-    if manager == NULL or is_own(vm, manager) or vm.peek_r(manager, 0) == NULL {
+    return is_own(vm, manager) and asks_in_turn(vm, manager) == NULL
+}
+
+/// The certificates that are trusted in place of the system's, in PEM, or nothing for the system's. One of the plugin's own
+/// that asks Java's in turn goes by the ones that has.
+pub fn roots_of(vm: mut Vm, managers: Ref) -> String ! Thrown {
+    var manager = try manager_of(vm, managers)
+    if is_own(vm, manager) {
+        manager = asks_in_turn(vm, manager)
+    }
+    if manager == NULL or vm.peek_r(manager, 0) == NULL {
         return String()
     }
     var out = String()
+    var has_the_list = false
     for one in try array_items(vm, vm.peek_r(manager, 0)) {
-        out.push_str("-----BEGIN CERTIFICATE-----\n{base64(try der_of(vm, one))}\n-----END CERTIFICATE-----\n")
+        let der = try der_of(vm, one)
+        if is_the_list(der) {
+            has_the_list = true
+            continue
+        }
+        out.push_str("-----BEGIN CERTIFICATE-----\n{base64(der)}\n-----END CERTIFICATE-----\n")
     }
+    // A store the plugin put what it was told of the system's list in.
+    if out.is_empty() and has_the_list { return out }
     if out.is_empty() {
         // An empty store trusts nobody, which isn't the same as asking for the system's list.
         let why = vm.new_throwable(INVALID_ALGORITHM_PARAMETER_EXCEPTION, "the trustAnchors parameter must be non-empty")
@@ -89,8 +133,9 @@ fn asked(vm: mut Vm, manager: Ref, chain: Ref, how: Ref, socket: Ref) ! Thrown {
     }
 }
 
-/// Asks a manager of the plugin's own whether it takes the server with this chain, which the check has passed already.
-pub fn ask(vm: mut Vm, managers: Ref, chain: Ref, kind: str, socket: Ref) ! Thrown {
+/// Asks a manager of the plugin's own whether it takes the server with this chain, which the check has passed already, or
+/// which nobody has checked.
+pub fn ask(vm: mut Vm, managers: Ref, chain: Ref, kind: str, socket: Ref, is_checked: bool) ! Thrown {
     let manager = try manager_of(vm, managers)
     if not is_own(vm, manager) {
         return
@@ -99,7 +144,9 @@ pub fn ask(vm: mut Vm, managers: Ref, chain: Ref, kind: str, socket: Ref) ! Thro
     // For as long as it's asked, Java's own manager, which it may ask in turn, knows that this chain has been checked.
     let now = vm.single(CHECKED_CHAIN)
     let before = vm.peek_r(now, 0)
-    vm.put_r(now, 0, chain)
+    vm.put_r(now, 0, if is_checked { chain } else { NULL })
+    let by = asks_in_turn(vm, manager)
+    vm.put_r(now, 1, by)
     if let err(e) = asked(mut vm, manager, chain, how, socket) {
         vm.put_r(now, 0, before)
         if e.passes() {
@@ -117,17 +164,19 @@ pub fn ask(vm: mut Vm, managers: Ref, chain: Ref, kind: str, socket: Ref) ! Thro
 }
 
 /// Java's own manager, asked by one of the plugin's. It can only speak for a server that's being connected to right now, by
-/// the system's list, as nothing here checks a chain by itself. It never says yes to any other.
+/// the list that was checked with, as nothing here checks a chain by itself. It never says yes to any other.
 //@ sun/security/ssl/X509TrustManagerImpl.checkServerTrusted([Ljava/security/cert/X509Certificate;Ljava/lang/String;)V
 pub fn check_server(vm: mut Vm, this: Ref, chain: Ref, _kind: Ref) ! Thrown {
     let roots = try vm.get_r(this, 0)
     let first = if chain == NULL or (try vm.array_length(chain)) == 0 { NULL } else { try vm.load_r(chain, 0) }
     let now = vm.single(CHECKED_CHAIN)
     let checked = vm.peek_r(now, 0)
-    if roots == NULL and first != NULL and checked != NULL and (try der_of(vm, try vm.load_r(checked, 0))) == try der_of(vm, first) {
+    let by = vm.peek_r(now, 1)
+    let is_by_this = by == this or (roots == NULL and (by == NULL or vm.peek_r(by, 0) == NULL))
+    if is_by_this and first != NULL and checked != NULL and (try der_of(vm, try vm.load_r(checked, 0))) == try der_of(vm, first) {
         return
     }
-    fail vm.raise(CERTIFICATE_EXCEPTION, "Calcite can only check the certificate of a server the plugin is connecting to, and by the system's list")
+    fail vm.raise(CERTIFICATE_EXCEPTION, "Calcite can only check the certificate of a server the plugin is connecting to, and by the list it was connected with")
 }
 
 //@ sun/security/ssl/X509TrustManagerImpl.checkServerTrusted([Ljava/security/cert/X509Certificate;Ljava/lang/String;Ljava/net/Socket;)V

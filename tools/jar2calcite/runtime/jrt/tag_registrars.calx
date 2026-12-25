@@ -1,8 +1,8 @@
 module jrt.tag_registrars
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.boot_data.{BootData, Held, read_tags}
-import jrt.classes.{LINKED_HASH_MAP, NO_SUCH_ELEMENT_EXCEPTION, REGISTRAR_CAUSE, TAG_ENTRY_IMPL}
+import jrt.boot_data.{BootData, Held, in_paths_order, path_in_pack, read_tags}
+import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, LINKED_HASH_MAP, NO_SUCH_ELEMENT_EXCEPTION, REGISTRAR_CAUSE, TAG_ENTRY_IMPL}
 import jrt.component.{new_key}
 import jrt.enums_bukkit.{known, whole_key}
 import jrt.game.{elements}
@@ -10,13 +10,14 @@ import jrt.lists.{unmodifiable_list}
 import jrt.maps.{unmodifiable_map}
 import jrt.object.{hash_of, new_table, same, table_put, text_of}
 import jrt.pack_host.{read_files}
-import jrt.registries.{registry_id, registry_key_ref}
+import jrt.registries.{look_up, registry_id, registry_key_ref}
+import jrt.registry_entries.{WITH_BUILDERS}
 import jrt.registry_keys.{id_of, tag_key_of, typed_key_of}
 import jrt.vm.{Vm}
 
 // What a bootstrapper does to the tags of a registry as the server starts: before each is only its entries, when it can
 // have other tags in it, and after. The tags are those of the data packs that load, with what plugins did to them so
-// far.
+// far. It also knows which entries the packs have.
 
 const KEY: usize = 0
 const IS_TAG: usize = 0
@@ -32,6 +33,33 @@ pub fn files_in(vm: mut Vm, folder: String) -> List<(String, List<String>)> {
             return []
         },
     }
+}
+
+// Reads the entries the data packs have, once.
+fn read_entries(vm: mut Vm, registry: String) {
+    if let boot = vm.boot {
+        if boot.entries.contains(registry) { return }
+    }
+    let all = in_paths_order(files_in(mut vm, registry))
+    var boot = vm.boot.take() ?? BootData {}
+    boot.entries.insert(registry.copy(), all)
+    vm.boot = some(boot)
+}
+
+/// Those of a registry, each with its file as the highest pack has it.
+pub fn there_are(vm: mut Vm, registry: String) -> List<(String, String)> {
+    read_entries(mut vm, registry)
+    let boot = vm.boot else return []
+    return if let all = boot.entries.find(registry) { all.copy() } else { [] }
+}
+
+/// The file of one of them.
+pub fn entry_there(vm: mut Vm, registry: String, id: String) -> String? {
+    read_entries(mut vm, registry)
+    let boot = vm.boot else return none
+    let all = boot.entries.find(registry) else return none
+    for (name, text) in all { if name == id { return some(text.copy()) } }
+    return none
 }
 
 // Reads the tags of a registry from the packs the first time. Without the server's data they're those plugins make. A
@@ -70,16 +98,53 @@ fn names_in(vm: mut Vm, registry: String, is_flat: bool) -> List<String> {
     return if is_flat { tags.flat_ids() } else { tags.ids() }
 }
 
+/// Whether a registry has the tag `id`, from a data pack or a plugin. Where the server's data can't be read, any may be.
+pub fn has_tag(vm: mut Vm, registry: String, id: String) -> bool {
+    return held_by(mut vm, registry, id) != none or entries_of(mut vm, registry, id) != none or names_in(mut vm, registry, false).is_empty()
+}
+
+// Whether a registry has the entry `id`. Of most that isn't known before the server has read its data, and then it's taken
+// to be there.
+fn has_entry(vm: mut Vm, registry: String, id: String) -> bool {
+    if WITH_BUILDERS.any(|r| r == registry) {
+        let path = path_in_pack(registry, id)
+        if if let boot = vm.boot { boot.is_closed or boot.files.contains(path) } else { false } { return true }
+        return entry_there(mut vm, registry, id) != none
+    }
+    if not ["item", "block", "entity_type"].any(|r| r == registry) { return true }
+    let key = registry_key_ref(mut vm, registry)
+    let class = vm.peek_i(key, 0)
+    return if let ok(found) = look_up(mut vm, class, id) { found != NULL } else { true }
+}
+
 /// Works out what each of a registry's tags has, once those who change them before that have.
 pub fn flatten(vm: mut Vm, registry: String) {
     read(mut vm, registry)
+    var gone = Set<String>()
+    let asked = if let boot = vm.boot { if let tags = boot.tags.find(registry) { tags.in_doubt() } else { Set<String>() } } else { Set<String>() }
+    for id in asked {
+        if not has_entry(mut vm, registry, id) { gone.insert(id.copy()) }
+    }
     if let boot = mut vm.boot {
-        if let tags = mut boot.tags.find(registry) { tags.flatten() }
+        if let tags = mut boot.tags.find(registry) { tags.flatten(gone) }
     }
 }
 
 fn registry_of(vm: Vm, this: Ref) -> String ! Thrown {
     return try registry_id(vm, try vm.get_r(this, 0))
+}
+
+// The ID of the tag `key`, or none if it's another registry's than `registry`.
+fn tag_in(vm: Vm, registry: String, key: Ref) -> String? ! Thrown {
+    let id = try id_of(vm, key)
+    return if (try registry_id(vm, vm.peek_r(key, 1))) == registry { some(id) } else { none }
+}
+
+// Before each is only its entries, a tag can only be changed in the event.
+fn may_change(vm: mut Vm, this: Ref) ! Thrown {
+    if (try vm.get_i(this, 0)) != 0 {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Owner is not set")
+    }
 }
 
 //@ io/papermc/paper/tag/PreFlattenTagRegistrar.registryKey()Lio/papermc/paper/registry/RegistryKey;
@@ -180,11 +245,17 @@ fn held_in(vm: mut Vm, entries: Ref) -> List<Held> ! Thrown {
     return out
 }
 
-fn ids_of(vm: mut Vm, keys: Ref) -> List<String> ! Thrown {
+// The IDs of the entries `keys`, all of which have to be there.
+fn ids_of(vm: mut Vm, registry: String, keys: Ref) -> List<String> ! Thrown {
     try vm.not_null(keys)
     var out: List<String> = []
     for k in try elements(mut vm, keys) {
-        out.push(try id_of(vm, k))
+        let id = try id_of(vm, k)
+        if not has_entry(mut vm, registry, id) {
+            let words = try text_of(mut vm, k)
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "{words} doesn't exist")
+        }
+        out.push(id)
     }
     return out
 }
@@ -194,8 +265,11 @@ fn fixed(vm: mut Vm, all: own List<Ref>) -> Ref ! Thrown {
     return try unmodifiable_list(mut vm, list)
 }
 
-fn no_tag(vm: mut Vm, id: String) -> Thrown {
-    return vm.raise(NO_SUCH_ELEMENT_EXCEPTION, "Tag {id} is not present")
+fn no_tag(vm: mut Vm, key: Ref) -> Thrown {
+    return match text_of(mut vm, key) {
+        ok(words) => vm.raise(NO_SUCH_ELEMENT_EXCEPTION, "Tag {words} is not present"),
+        err(e) => e,
+    }
 }
 
 // Before each is only its entries.
@@ -203,7 +277,7 @@ fn no_tag(vm: mut Vm, id: String) -> Thrown {
 //@ io/papermc/paper/tag/PreFlattenTagRegistrar.hasTag(Lio/papermc/paper/registry/tag/TagKey;)Z
 pub fn has_before(vm: mut Vm, this: Ref, key: Ref) -> bool ! Thrown {
     let registry = try registry_of(vm, this)
-    let id = try id_of(vm, key)
+    let id = (try tag_in(vm, registry, key)) else return false
     return held_by(mut vm, registry, id) != none
 }
 
@@ -218,8 +292,8 @@ fn entries_ref(vm: mut Vm, held: List<Held>) -> Ref ! Thrown {
 //@ io/papermc/paper/tag/PreFlattenTagRegistrar.getTag(Lio/papermc/paper/registry/tag/TagKey;)Ljava/util/List;
 pub fn get_before(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
     let registry = try registry_of(vm, this)
-    let id = try id_of(vm, key)
-    let held = held_by(mut vm, registry, id) else fail no_tag(mut vm, id)
+    let id = (try tag_in(vm, registry, key)) else fail no_tag(mut vm, key)
+    let held = held_by(mut vm, registry, id) else fail no_tag(mut vm, key)
     return try entries_ref(mut vm, held)
 }
 
@@ -238,6 +312,7 @@ pub fn all_before(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 
 //@ io/papermc/paper/tag/PreFlattenTagRegistrar.addToTag(Lio/papermc/paper/registry/tag/TagKey;Ljava/util/Collection;)V
 pub fn add_before(vm: mut Vm, this: Ref, key: Ref, entries: Ref) ! Thrown {
+    try may_change(mut vm, this)
     let registry = try registry_of(vm, this)
     let id = try id_of(vm, key)
     let more = try held_in(mut vm, entries)
@@ -249,6 +324,7 @@ pub fn add_before(vm: mut Vm, this: Ref, key: Ref, entries: Ref) ! Thrown {
 
 //@ io/papermc/paper/tag/PreFlattenTagRegistrar.setTag(Lio/papermc/paper/registry/tag/TagKey;Ljava/util/Collection;)V
 pub fn set_before(vm: mut Vm, this: Ref, key: Ref, entries: Ref) ! Thrown {
+    try may_change(mut vm, this)
     let registry = try registry_of(vm, this)
     let id = try id_of(vm, key)
     let to = try held_in(mut vm, entries)
@@ -258,12 +334,12 @@ pub fn set_before(vm: mut Vm, this: Ref, key: Ref, entries: Ref) ! Thrown {
     }
 }
 
-// After.
+// After. Once the event is over, what's changed is only there for who asks this again.
 
 //@ io/papermc/paper/tag/PostFlattenTagRegistrar.hasTag(Lio/papermc/paper/registry/tag/TagKey;)Z
 pub fn has_after(vm: mut Vm, this: Ref, key: Ref) -> bool ! Thrown {
     let registry = try registry_of(vm, this)
-    let id = try id_of(vm, key)
+    let id = (try tag_in(vm, registry, key)) else return false
     return entries_of(mut vm, registry, id) != none
 }
 
@@ -278,8 +354,8 @@ fn typed(vm: mut Vm, registry: String, ids: List<String>) -> Ref ! Thrown {
 //@ io/papermc/paper/tag/PostFlattenTagRegistrar.getTag(Lio/papermc/paper/registry/tag/TagKey;)Ljava/util/Collection;
 pub fn get_after(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
     let registry = try registry_of(vm, this)
-    let id = try id_of(vm, key)
-    let entries = entries_of(mut vm, registry, id) else fail no_tag(mut vm, id)
+    let id = (try tag_in(vm, registry, key)) else fail no_tag(mut vm, key)
+    let entries = entries_of(mut vm, registry, id) else fail no_tag(mut vm, key)
     return try typed(mut vm, registry, entries)
 }
 
@@ -300,7 +376,7 @@ pub fn all_after(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 pub fn add_after(vm: mut Vm, this: Ref, key: Ref, values: Ref) ! Thrown {
     let registry = try registry_of(vm, this)
     let id = try id_of(vm, key)
-    let more = try ids_of(mut vm, values)
+    let more = try ids_of(mut vm, registry, values)
     read(mut vm, registry)
     if let boot = mut vm.boot {
         if let tags = mut boot.tags.find(registry) { tags.flat_add(id, more) }
@@ -311,7 +387,7 @@ pub fn add_after(vm: mut Vm, this: Ref, key: Ref, values: Ref) ! Thrown {
 pub fn set_after(vm: mut Vm, this: Ref, key: Ref, values: Ref) ! Thrown {
     let registry = try registry_of(vm, this)
     let id = try id_of(vm, key)
-    let to = try ids_of(mut vm, values)
+    let to = try ids_of(mut vm, registry, values)
     read(mut vm, registry)
     if let boot = mut vm.boot {
         if let tags = mut boot.tags.find(registry) { tags.flat_set(id, to) }

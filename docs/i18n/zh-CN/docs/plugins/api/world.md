@@ -1,6 +1,6 @@
 ---
 title: 世界
-description: calcite_v1 世界组中的函数。
+description: 创建、复制、保存和恢复世界，设置时间、天气、边界和难度，并播放声音和粒子。
 ---
 
 # 世界

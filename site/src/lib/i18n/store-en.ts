@@ -7,7 +7,7 @@ import type { DraftField, ProfileField, ProjectStatus } from '@/lib/store/studio
 import type { Badge, Capability, Target } from '@/lib/store/directory';
 
 export interface StoreDict {
-	meta: { title: string; description: string };
+	meta: { title: string; description: string; ports: string };
 	tabs: { plugins: string; ports: string; label: string };
 	creators: { empty: string; noProjects: string; title: string; project: string; projects: string; downloads: string; website: string; discord: string; x: string; unnamed: string; verified: string; verify: string; unverify: string };
 	search: { label: string; plugins: string; ports: string; pluginsOf: string; portsOf: string; one: string; many: string };
@@ -373,7 +373,7 @@ export interface StudioDict {
 }
 
 export const STORE_EN: StoreDict = {
-	meta: { title: 'Plugin store', description: 'Plugins and mod ports for Calcite servers.' },
+	meta: { title: 'Plugin store', description: 'Plugins and mod ports for Calcite servers.', ports: 'Minecraft mods remade to run on Calcite servers, with the original mod and its authors named on each page.' },
 	tabs: { plugins: 'Plugins', ports: 'Mod Ports', label: 'Directory sections' },
 	creators: { empty: 'No published creators yet', noProjects: 'No published plugins yet', title: 'Creators', project: '1 project', projects: '{n} projects', downloads: 'Downloads', website: 'Website', discord: 'Discord', x: 'X', unnamed: 'Creator', verified: 'Verified', verify: 'Verify', unverify: 'Remove verification' },
 	search: { label: 'Search', plugins: 'Search plugins', ports: 'Search mod ports', pluginsOf: 'Search {n} plugins', portsOf: 'Search {n} mod ports', one: '{n} match', many: '{n} matches' },

@@ -1,6 +1,7 @@
 import type { Metadata } from 'next';
 import { notFound } from 'next/navigation';
 import { DocPage } from '@/components/site/doc-page';
+import { searchTitle } from '@/lib/docs';
 import { isLocale } from '@/lib/i18n/config';
 import { getServerDict } from '@/lib/i18n/server';
 import { article, JsonLd, STUDIO, trail, websiteLd } from '@/lib/ld';
@@ -18,7 +19,7 @@ export async function generateMetadata({ params }: { params: Promise<{ locale: s
 	if (!isLocale(locale)) return {};
 	const d = docs(locale).find((x) => x.slug === slug);
 	if (!d) return {};
-	return meta({ title: d.title, description: d.description, path: `/docs/${slug}`, locale, modified: changed(d.path) });
+	return meta({ title: searchTitle(d, locale), description: d.description, path: `/docs/${slug}`, locale, modified: changed(d.path) });
 }
 
 export default async function Page({ params }: { params: Promise<{ locale: string; slug: string }> }) {
@@ -33,7 +34,7 @@ export default async function Page({ params }: { params: Promise<{ locale: strin
 			<JsonLd
 				things={[
 					trail([[p.docsLabel, '/docs'], [d.title, path]], locale),
-					article({ title: d.title, description: d.description, path, locale, modified: changed(d.path) }),
+					article({ title: searchTitle(d, locale), description: d.description, path, locale, modified: changed(d.path) }),
 					websiteLd(locale),
 					STUDIO,
 				]}

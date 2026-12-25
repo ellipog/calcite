@@ -1,6 +1,6 @@
 ---
 title: Comandos
-description: Funções de calcite_v1 do grupo de comandos.
+description: Adicione comandos com argumentos, responda a quem os digitou e execute comandos do console.
 ---
 
 # Comandos

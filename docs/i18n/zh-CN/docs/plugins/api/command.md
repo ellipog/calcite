@@ -1,6 +1,6 @@
 ---
 title: 命令
-description: calcite_v1 命令组中的函数。
+description: 添加带参数的命令，回复输入命令的人，并运行控制台命令。
 ---
 
 # 命令

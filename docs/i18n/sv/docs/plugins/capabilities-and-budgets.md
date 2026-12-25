@@ -28,7 +28,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-I strikt läge får en plugin vars id står i `trusted-plugins` varje behörighet den ber om utom `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` och `protect_mining`, som fortfarande kräver uttryckliga tilldelningar. Behörighetstilldelningar är ingen sandlåda för native kod. [Referensen](api/README.md#capabilities) listar vilka behörigheter som beviljas på begäran.
+I strikt läge får en plugin vars id står i `trusted-plugins` varje behörighet den ber om utom `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` och `protect_mining`, som fortfarande kräver uttryckliga tilldelningar. Behörighetstilldelningar är ingen sandlåda för native kod. [Referensen](api/README.md#capabilities) listar vilka behörigheter som beviljas på begäran. Med `require-trusted-plugins=true` räknas en behörighetsleverantörs ja till ett av Minecrafts kommandon bara om pluginen också har `session_op`, medan ett nej alltid räknas.
 
 En plugin som ber om en behörighet den inte får laddas ändå. Konsolen namnger vad den inte fick, `has_capability` returnerar false för den, och varje funktion som behöver den returnerar `missing_capability`. En [omladdning](reloading.md) vars nya version skulle få andra behörigheter nekas, så ändringen kräver en omstart.
 
@@ -45,6 +45,19 @@ listen = ["127.0.0.1:8100"]
 Varje post är en adress och en port. `127.0.0.1:8100` låter bara program på samma maskin ansluta. `*:8100` öppnar porten på alla adresser, och då kan andra maskiner nå den om inte en brandvägg stoppar dem. `listen = []` tillåter ingen port alls. En port under 1024 måste alltid stå i listan.
 
 `listen` ger inte själva behörigheten: med `require-trusted-plugins=true` behöver pluginen också `tcp_listen` under `grant`. När en plugin ber om en port den inte får öppna misslyckas anropet med `denied`, och konsolen säger vad du lägger till för att tillåta den.
+
+### En server vars certifikat ingen har signerat {#a-server-whose-certificate-nobody-signed}
+
+Calcite kontrollerar certifikatet hos varje server som en plugin ansluter till med TLS. En databas skapar ofta sitt eget certifikat när den installeras, och det har ingen betrodd signerat. På samma maskin eller i ett privat nätverk kan en plugin klara sig utan kontrollen. För en server någon annanstans tillåter `certificates` ett certifikat genom dess SHA-256-summa:
+
+```toml
+[plugins.homes]
+certificates = ["db.example.net:3306 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"]
+```
+
+Du kan låta Calcite ta fram SHA-256-summan. Skriv bara värden, så som pluginen har den i sina inställningar, och porten: `certificates = ["db.example.net:3306"]`. Då misslyckas anslutningen, och felet innehåller hela raden att kopiera. Kontrollera först att certifikatet är din servers. `openssl x509 -in server-cert.pem -noout -fingerprint -sha256` visar SHA-256-summan på själva servern.
+
+Därefter godtar pluginen det här certifikatet från den värden och porten, och inget annat. Visar servern ett annat certifikat en dag misslyckas anslutningen, och felet säger att det har ändrats. Det kan vara ett angrepp. Tillåt det nya först när du har sett på själva servern att SHA-256-summan stämmer. En plugin kan inte ändra något av detta själv.
 
 ## Budgetar {#budgets}
 
