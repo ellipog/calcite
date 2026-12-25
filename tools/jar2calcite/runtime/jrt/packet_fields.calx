@@ -6,8 +6,10 @@ import jrt.data.{Data}
 import jrt.enums_bukkit.{all_constants, constant_at}
 import jrt.meta.{ClassInfoNotes, FieldInfo, HAS_FIELDS}
 import jrt.minecraft_chat.{component_of}
+import jrt.minecraft_packet_parts.{read_values}
 import jrt.minecraft_packets.{Body, Reader, body_in}
 import jrt.minecraft_places.{pos_from_long, pos_long}
+import jrt.minecraft_syncher.{write_values}
 import jrt.minecraft_text.{text_tag}
 import jrt.mirrors.{box_value, slashed, unbox}
 import jrt.outside.{Uuid}
@@ -96,6 +98,9 @@ const VALUES: usize = 0
 
 const PRIVATE_FINAL: i32 = 0x12
 
+// How an entity's data is written.
+const VALUES_WORD: str = "data"
+
 fn row_of(name: String) -> usize? {
     return PACKETS.position(|p| p.0 == name)
 }
@@ -134,17 +139,26 @@ fn erased(desc: String) -> String {
 pub fn dress(vm: mut Vm, class: i32, name: String) -> bool {
     let row = row_of(name) else return false
     let at = usize.wrap(class)
-    // Those the library has classes of its own for keep theirs. One that has a place for its values was here before.
-    if class < FIRST_PLUGIN_CLASS or vm.classes[at].refs != 0 {
+    // One that has a place for its values was here before, but for the library's own, which are made with it and
+    // whose methods and constructors stay.
+    let is_librarys = class < FIRST_PLUGIN_CLASS
+    let is_done = if is_librarys { vm.packers.any(|p| p.0 == class) } else { vm.classes[at].refs != 0 }
+    if is_done {
         return false
     }
     let (_, is_record, own_ones, wire) = PACKETS[row]
-    vm.classes[at].refs = 1
-    if is_record {
-        vm.classes[at].parent = RECORD
-        vm.put_above(at, usize.wrap(RECORD))
-    }
     var notes = ClassInfoNotes { kept: HAS_FIELDS }
+    if is_librarys {
+        notes = vm.meta.of(class).value.copy()
+        notes.kept |= HAS_FIELDS
+        notes.fields = []
+    } else {
+        vm.classes[at].refs = 1
+        if is_record {
+            vm.classes[at].parent = RECORD
+            vm.put_above(at, usize.wrap(RECORD))
+        }
+    }
     if let dollar = name.find("$") {
         notes.outer = vm.class_named("{PACKAGE}{name[..dollar]}")
         notes.kind = "m"
@@ -179,8 +193,11 @@ fn call_field(vm: mut Vm, n: i32, on: Ref, refs: List<Ref>, numbers: List<i64>) 
     let desc = fields_of(usize.wrap((n - CALLS) / EACH))[usize.wrap(at)].1.copy()
     let value = if refs.is_empty() { box_value(mut vm, desc.byte_at(0), numbers[0]) } else { refs[0] }
     try vm.store_r(values, at, value)
-    // What it was as bytes is over.
+    // What it was as bytes is over. One whose other fields aren't set yet is only written once it's sent.
     vm.set_data(on, Data.Nothing)
+    if let err(e) = write_fields(mut vm, on) {
+        _ = vm.caught(e)
+    }
     return NULL
 }
 
@@ -218,6 +235,10 @@ fn values_of(vm: mut Vm, packet: Ref) -> Ref ! Thrown {
                 continue
             }
             let at = fields.position(|f| f.0 == names) else fail unknown(mut vm, packet, names.copy())
+            if how == VALUES_WORD {
+                out[at] = try read_values(mut vm, mut r)
+                continue
+            }
             let value = read_value(mut vm, mut r, how.copy(), fields[at].1) else fail unknown(mut vm, packet, names.copy())
             out[at] = value
         }
@@ -270,13 +291,15 @@ fn read_value(vm: mut Vm, r: mut Reader, how: String, desc: String) -> Ref? {
     return some(box_value(mut vm, desc.byte_at(0), number))
 }
 
-/// Writes a packet whose fields were set.
+/// Writes a packet whose fields were set. What's in a list that was read from one can have changed without that.
 pub fn write_fields(vm: mut Vm, packet: Ref) ! Thrown {
+    let row = row_of(slashed(vm, vm.class_at(packet))[PACKAGE.len()..])!
     if let Bytes(_) = vm.objects[packet.page()].value[packet.slot()].data {
-        return
+        if vm.peek_r(packet, VALUES) == NULL or not PACKETS[row].3.contains(":{VALUES_WORD}") {
+            return
+        }
     }
     let values = try values_of(mut vm, packet)
-    let row = row_of(slashed(vm, vm.class_at(packet))[PACKAGE.len()..])!
     let fields = fields_of(row)
     var out = Body {}
     for word in PACKETS[row].3.split_whitespace() {
@@ -312,6 +335,7 @@ pub fn write_fields(vm: mut Vm, packet: Ref) ! Thrown {
                 out.long(u64.wrap(try pos_long(vm, value)))
             },
             "component" => out.tag(try text_tag(vm, value)),
+            VALUES_WORD => try write_values(mut vm, mut out, value),
             "uuid" => {
                 let id = try uuid_of(vm, value)
                 out.long(u64.wrap(id.most))
