@@ -5,6 +5,7 @@ import jrt.base.{NULL, Ref, Thrown}
 import jrt.classes.{ASYNC_PLAYER_PRE_LOGIN_EVENT, EVENT_PRIORITY, JAVA_PLUGIN, OBJECT, PLAYER_CONNECTION_CLOSE_EVENT, PLAYER_HANDSHAKE_EVENT, PLAYER_PRE_LOGIN_EVENT, PLAYER_PRE_LOGIN_EVENT_RESULT, PLAYER_QUIT_EVENT, PLAYER_SERVER_FULL_CHECK_EVENT, PRE_LOGIN_RESULT, PROFILE_WHITELIST_VERIFY_EVENT}
 import jrt.closed_connections
 import jrt.component.{component_from_json}
+import jrt.configuration_events.{take_turn}
 import jrt.entry_checks
 import jrt.enums_bukkit.{known}
 import jrt.events
@@ -16,8 +17,10 @@ import jrt.login_events
 import jrt.object.{text_of}
 import jrt.outside.{Uuid}
 import jrt.plugins
+import jrt.rounds
 import jrt.text_tags.{tag_json}
-import jrt.vm.{Vm}
+import jrt.threads.{current_thread, thread_name, thread_sleep}
+import jrt.vm.{ALL_LEVELS, Vm}
 import jrt.worlds.{new_uuid}
 import std.nbt.{Tag}
 
@@ -26,7 +29,82 @@ fn main() {
     old_question()
     gone()
     hands_shaken()
+    held_logins()
+    held_between()
     println("entry_checks: all passed")
+}
+
+// The listener sleeps a second for everybody but Dan, and turns Eve away after that.
+fn dawdles(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let name = field(mut vm, event, 1)
+    if not vm.goes_on() {
+        let thread = current_thread(mut vm)
+        vm.host.done.push("{name} on {try vm.text(try thread_name(vm, thread))} {is_main_thread(mut vm)}")
+    }
+    if name != "Dan" { try thread_sleep(mut vm, 1000) }
+    vm.host.done.push("{name} is done")
+    if name == "Eve" {
+        let other = known(mut vm, PRE_LOGIN_RESULT, "KICK_OTHER")
+        let why = vm.new_text("no Eves")
+        try login_events.disallow_pre_text(mut vm, event, other, why)
+    }
+}
+
+fn turns(vm: mut Vm, work: Ref) ! Thrown {
+    try take_turn(mut vm, work)
+}
+
+fn comes(vm: mut Vm, line: i64, name: str) -> String {
+    var h = login(none)
+    h.fields.insert("connection", Tag.Long(line))
+    h.fields.insert("name", Tag.String(String(name)))
+    h.fields.insert("uuid", Tag.String("000101c1-0000-4000-8000-00000000000{line}"))
+    h.fields.insert("properties", Tag.List([]))
+    var reply = Reply()
+    login_events.pre_login(mut vm, h, mut reply)
+    let heard_all = vm.host.done.join(", ")
+    vm.host.done.clear()
+    return "{told(reply)} [{heard_all}]"
+}
+
+fn passes(vm: mut Vm, millis: i64) -> String {
+    vm.host.clock += millis
+    plugins.tick(mut vm)
+    let heard_all = vm.host.done.join(", ")
+    vm.host.done.clear()
+    return heard_all
+}
+
+// Whoever's listener waits is held, each on their own, and everybody else gets on meanwhile.
+fn held_logins() {
+    var vm = server()
+    listen(mut vm, ASYNC_PLAYER_PRE_LOGIN_EVENT)
+    vm.pausable.run = turns
+    vm.pausable.execute_event = dawdles
+    vm.host.connections.insert(8, (String("play.example.org:25565"), String("10.0.0.1")))
+    vm.host.connections.insert(9, (String("play.example.org:25565"), String("10.0.0.1")))
+    let on = "on User Authenticator #0 false"
+    let first = comes(mut vm, 7, "Ann")
+    assert(first == "as it was hold=true [Ann {on}]", "Ann: {first}")
+    let quick = comes(mut vm, 8, "Dan")
+    assert(quick == "as it was [Dan {on}, Dan is done]", "Dan: {quick}")
+    assert(passes(mut vm, 500) == "", "it isn't time yet")
+    let third = comes(mut vm, 9, "Eve")
+    assert(third == "as it was hold=true [Eve {on}]", "Eve: {third}")
+    let early = comes(mut vm, 7, "Ann")
+    assert(early == "as it was hold=true []", "Ann, asked about too early: {early}")
+    let now = passes(mut vm, 500)
+    assert(now == "Ann is done, connection 7 goes on", "after a second: {now}")
+    let again = comes(mut vm, 7, "Ann")
+    assert(again == "as it was []", "Ann again: {again}")
+    // And so on for the next.
+    let later = passes(mut vm, 500)
+    assert(later == "Eve is done, connection 9 goes on", "later: {later}")
+    let turned_away = comes(mut vm, 9, "Eve")
+    assert(turned_away == "cancelled reason=\"no Eves\" []", "Eve again: {turned_away}")
+    // The next one on that connection is asked about anew.
+    let new = comes(mut vm, 7, "Ann")
+    assert(new == "as it was hold=true [Ann {on}]", "somebody new: {new}")
 }
 
 fn server() -> Vm {
@@ -106,13 +184,83 @@ fn hears_handshake(vm: mut Vm, event: Ref, does: String) ! Thrown {
 
 fn listen(vm: mut Vm, class: i32) {
     vm.hooks.execute_event = heard
+    listen_at(mut vm, class, "NORMAL")
+}
+
+// The listener is the name of its priority.
+fn listen_at(vm: mut Vm, class: i32, at: str) {
     let name = vm.new_text("Server")
     let plugin = plugins.plugin_named(mut vm, NULL, name)!
     let kind = vm.class_object(class)
-    let listener = vm.new_object(OBJECT)
+    let listener = vm.new_text(String(at))
     let executor = vm.new_object(OBJECT)
-    let priority = known(mut vm, EVENT_PRIORITY, "NORMAL")
+    let priority = known(mut vm, EVENT_PRIORITY, at)
     events.register_event(mut vm, NULL, kind, listener, priority, executor, plugin)!
+}
+
+// Notes who is asked, what the result is so far and which object it is, and waits at NORMAL.
+fn waits_between(vm: mut Vm, _executor: Ref, listener: Ref, event: Ref) ! Thrown {
+    let who = try vm.text(listener)
+    if not vm.goes_on() { vm.host.done.push("{who} {field(mut vm, event, 4)} #{event.id}") }
+    if who == "NORMAL" { try thread_sleep(mut vm, 1000) }
+}
+
+// One call of the server's for these levels of the bundle's, which are LOWEST, NORMAL and MONITOR.
+fn asked_at(vm: mut Vm, line: i64, levels: u32, is_refused: bool) -> String {
+    var h = login(none)
+    h.fields.insert("connection", Tag.Long(line))
+    h.fields.insert("name", Tag.String("Who{line}"))
+    h.fields.insert("uuid", Tag.String("000101c1-0000-4000-8000-00000000000{line}"))
+    h.fields.insert("properties", Tag.List([]))
+    h.fields.insert("hold", Tag.Byte(0))
+    h.is_cancelled = is_refused
+    var reply = Reply()
+    rounds.begin(mut vm, 7, levels, 37, h.fields, h.is_cancelled, waits: true)
+    login_events.pre_login(mut vm, h, mut reply)
+    rounds.end(mut vm, reply.changes, reply.cancelled ?? h.is_cancelled)
+    assert(vm.only == ALL_LEVELS and vm.rounds.is_empty(), "nothing's left of the call")
+    let heard_all = vm.host.done.join(", ")
+    vm.host.done.clear()
+    return "{told(reply)} [{heard_all}]"
+}
+
+// Where other bundles' listeners come in between, a login that's held at one level goes on there, and all of the
+// bundle's listeners get the same event, whoever else logs in meanwhile.
+fn held_between() {
+    var vm = server()
+    for at in ["LOWEST", "NORMAL", "MONITOR"] { listen_at(mut vm, ASYNC_PLAYER_PRE_LOGIN_EVENT, at) }
+    vm.pausable.run = turns
+    vm.pausable.execute_event = waits_between
+    vm.host.connections.insert(8, (String("play.example.org:25565"), String("10.0.0.1")))
+    let first = asked_at(mut vm, 7, 1, false)
+    let its = first[first.find("#")!..first.len() - 1].copy()
+    assert(first == "as it was [LOWEST ALLOWED {its}]", "the first level: {first}")
+    let second = asked_at(mut vm, 7, 4, false)
+    assert(second == "as it was hold=true [NORMAL ALLOWED {its}]", "the second waits: {second}")
+    // Another comes and waits too.
+    let other = asked_at(mut vm, 8, 1, false)
+    let theirs = other[other.find("#")!..other.len() - 1].copy()
+    assert(theirs != its, "each has their own")
+    let too = asked_at(mut vm, 8, 4, false)
+    assert(too == "as it was hold=true [NORMAL ALLOWED {theirs}]", "the other waits: {too}")
+    assert(vm.held_rounds.len() == 2, "both are kept")
+    let over = passes(mut vm, 1000)
+    assert(over == "connection 7 goes on, connection 8 goes on", "after a second: {over}")
+    let again = asked_at(mut vm, 7, 4, false)
+    assert(again == "as it was []", "nobody's asked twice: {again}")
+    // Somebody else's plugin turns them away before the last level.
+    let last = asked_at(mut vm, 7, 32, true)
+    assert(last == "cancelled reason=\"\" [MONITOR KICK_OTHER {its}]", "the last level: {last}")
+    let again_too = asked_at(mut vm, 8, 4, false)
+    assert(again_too == "as it was []", "nor is the other: {again_too}")
+    let last_too = asked_at(mut vm, 8, 32, false)
+    assert(last_too == "as it was [MONITOR ALLOWED {theirs}]", "the other's last level: {last_too}")
+    assert(vm.held_rounds.is_empty(), "nothing's kept once it's over")
+    // One who leaves in between isn't remembered for good.
+    _ = asked_at(mut vm, 7, 1, false)
+    _ = passes(mut vm, 61000)
+    _ = asked_at(mut vm, 8, 1, false)
+    assert(vm.held_rounds.len() == 1, "only the new one is kept")
 }
 
 fn text(vm: mut Vm, o: Ref) -> String {
