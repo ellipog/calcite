@@ -1,0 +1,119 @@
+/// A plugin's biomes and dimension types in the world's registries (CAL-3160): after the packs' own,
+/// with the IDs clients are sent, and in what clients are sent no change.
+module test.plugin_own_biomes
+
+import json.tree.{parse as json}
+import nbt.snbt.{parse}
+import pack.resources.{KnownPack}
+import plugin.abi_v1.{REGISTRY_BIOME, REGISTRY_DAMAGE_TYPE, REGISTRY_DIMENSION_TYPE}
+import plugin.registries.{PluginRegistries}
+import registry.load.{reload_registries}
+import registry.registries.{Registries}
+import resources.identifier.{Identifier}
+import server.configuration.{Configuration}
+
+import server.log.{Entry}
+import server.play.{World, gen_setup}
+import server.properties.{ServerProperties}
+import storage.world_gen.{WorldGenSettings}
+import test.support.hostile.{load_vanilla_data}
+import worldgen.generator.{Worker}
+import worldgen.temperature.{Temperatures}
+
+const MAZE: str = "\{temperature:1.5f,downfall:0.4f,has_precipitation:1b,effects:\{water_color:4159204\}\}"
+
+const LEVEL: str = "\{min_y:0,height:128,logical_height:200,has_skylight:0b,has_ceiling:1b,has_fixed_time:1b,has_ender_dragon_fight:0b,ambient_light:0.5f,coordinate_scale:4.0d,infiniburn:'#minecraft:infiniburn_overworld',monster_spawn_light_level:7,monster_spawn_block_light_limit:3,attributes:\{\}\}"
+
+fn add(r: mut PluginRegistries, registry: u32, name: String, snbt: str) {
+    var bytes = List<u8>()
+    parse(String(snbt))!.write_any(mut bytes)!
+    let (status, _) = r.register(1, "halls", registry, name.copy(), bytes)
+    assert(status == 0, "{name}: {r.last_error}")
+}
+
+fn bound(custom: PluginRegistries, v: Registries) -> PluginRegistries {
+    var out = custom.copy()
+    out.bind_packs(v)
+    return out
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let packs = v.registries.value.copy()
+    let biomes = packs.find("worldgen/biome")!
+    let types = packs.find("dimension_type")!
+    let damage = packs.find("damage_type")!
+    let (biome_count, type_count) = (packs.synced[biomes].entries.len(), packs.synced[types].entries.len())
+
+    var plugins = PluginRegistries.new([], 0)
+    add(mut plugins, REGISTRY_BIOME, "maze", MAZE)
+    add(mut plugins, REGISTRY_BIOME, "bare", "\{\}")
+    add(mut plugins, REGISTRY_DIMENSION_TYPE, "level", LEVEL)
+    let bad: List<str> = ["\{min_y:8,height:128,has_skylight:0b\}", "\{min_y:0,height:100,has_skylight:0b\}", "\{min_y:0,height:0,has_skylight:0b\}", "\{min_y:-2048,height:128,has_skylight:0b\}", "\{min_y:1920,height:128,has_skylight:0b\}", "\{height:128,has_skylight:0b\}", "\{min_y:2147483632,height:2147483632,has_skylight:0b\}"]
+    for i in 0..bad.len() { add(mut plugins, REGISTRY_DIMENSION_TYPE, "bad{i}", bad[i]) }
+    add(mut plugins, REGISTRY_DAMAGE_TYPE, "fright", "\{message_id:'fright',scaling:'never',exhaustion:0.0f\}")
+    plugins = bound(plugins, packs)
+    plugins.freeze()
+    let custom = Shared(plugins)
+
+    let known: List<KnownPack?> = [some(v.configuration.known[0].copy())]
+    let before = Configuration.with_plugins("calcite", [], [], packs, known, some(custom.copy()))!
+    let gen = WorldGenSettings.new_world(1, false, "minecraft:flat")
+    var world = World.load_with_plugins(ServerProperties.defaults(), 1, v.registries, v.chat_types.copy(), gen.dimensions, v.world.dims[0].place_gen!.data.copy(), v.lang, some(custom.copy()))!
+    let installed = world.registries.copy()!
+
+    // After the packs' own, with the IDs the plugins have. Others stay as they were.
+    let maze = installed.value.synced[biomes].id_named("halls:maze")!
+    assert(maze == i32.wrap(biome_count) and u32.wrap(maze) == custom.value.resolve(REGISTRY_BIOME, "halls:maze")!, "the biome's ID: {maze}")
+    let level = installed.value.synced[types].id_named("halls:level")!
+    assert(level == i32.wrap(type_count), "the type's ID: {level}")
+    assert(installed.value.synced[biomes].entries.len() == biome_count + 2 and installed.value.synced[damage].entries == packs.synced[damage].entries, "only biomes and types are added")
+    assert(packs.synced[biomes].added == 0 and installed.value.synced[biomes].added == 2, "how many are plugins'")
+
+    // Bound again to the world's registries, which has them, the IDs stay.
+    let again = bound(custom.value, installed.value)
+    assert(again.resolve(REGISTRY_BIOME, "halls:bare") == custom.value.resolve(REGISTRY_BIOME, "halls:bare"), "counted again")
+    assert(custom.value.for_world(installed)!.value.synced[biomes].entries.len() == biome_count + 2, "added again")
+
+    // Clients are sent the same, from the packs' registries, the world's, and those after `/reload`.
+    var logs = List<Entry>()
+    let reloaded = reload_registries(v.resources, installed.value, some(v.lang.value.copy()), mut logs) ?? panic("no reload: {logs.map(|e| e.message.copy())}")
+    assert(reloaded.synced[biomes].added == 2 and reloaded.synced[biomes].id_named("halls:maze") == some(maze), "gone after a reload")
+    for r in [packs.copy(), installed.value.copy(), reloaded] {
+        assert(before.build_full(r) == before.full, "the registries in full")
+        var offered = before.copy()
+        offered.reoffer(r, before.known)!
+        assert(offered.synced == before.synced, "the registries to a client that knows the pack")
+    }
+
+    // A world of the type.
+    let made = world.dynamic_dimension(Identifier.parse("halls:one")!, "halls:level", "minecraft:overworld", 7)!
+    assert(made.type_id == level and made.min_y == 0 and made.height == 128 and made.logical_height == 128, "{made.type_id}: {made.min_y}, {made.height}, {made.logical_height}")
+    assert(not made.sky_light and made.ceiling and made.scale == 4.0 and made.fixed_time and made.ambient_light == 0.5f32 and made.block_light_limit == 3, "the rest of its type")
+    let context = made.context!
+    assert(context.format.biomes.parse("halls:maze")! == u32.wrap(maze) and context.table.biome_count() == u32.wrap(biome_count + 2), "its saves know the biome")
+    for i in 0..bad.len() {
+        match world.dynamic_dimension(Identifier.parse("halls:two")!, "halls:bad{i}", "minecraft:overworld", 7) {
+            ok(_) => panic("made a world of {bad[i]}"),
+            err(e) => assert(e.contains("halls:bad{i}"), e.copy()),
+        }
+    }
+
+    // What the levels and the generators read of the biomes.
+    assert(world.natural_ready(), "natural spawning")
+    let climate = world.climate!
+    assert(climate.value.base_of(maze) == 1.5f32 and climate.value.base_of(maze + 1) == 0.0f32, "their temperatures")
+    let data = v.world.dims[0].place_gen!.data.copy()!
+    let temperatures = Temperatures.read(data.value, installed.value.synced[biomes], [0, maze, maze + 1])!
+    assert(temperatures.base_of(maze) == 1.5f32 and temperatures.base_of(maze + 1) == 0.0f32 and temperatures.base_of(0) == climate.value.base_of(0), "their temperatures as a chunk is made")
+    for name in ["maze", "bare"] {
+        var setup = made.gen!.copy()
+        setup.source = some(json("\{\"type\":\"minecraft:fixed\",\"biome\":\"halls:{name}\"\}")!)
+        match Worker.new(data.value.copy(), setup) {
+            ok(_) => {},
+            err(e) => panic("a generator of nothing but {name}: {e}"),
+        }
+    }
+    assert(gen_setup(installed.value, context.table.copy(), "minecraft:overworld", 7)!.biomes.is_added(usize.wrap(maze)), "the generators' registry")
+    println("ok")
+}

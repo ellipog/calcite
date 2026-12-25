@@ -1,0 +1,190 @@
+/// A world that a plugin makes with a dimension type and a biome of its own (CAL-3160), on Wasmtime:
+/// it's as deep as the type says, the biome is in it, and both are there after a restart. A world
+/// saved with the biome opens without the plugin, with plains in its place.
+module test.plugin_live_own_world
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import server.i18n.{Locale}
+import std.env.{variable}
+import std.fs.{remove_file}
+import std.path.{join}
+import test.support.hostile.{Rig, answer, stopped}
+import test.support.live_probe.{plugin_server, probe}
+import test.support.plugin_compiler.{has_wasm_ld}
+import test.support.plugin_fixture.{live_fixture, run_child}
+
+const ID: str = "probe"
+
+const CODE: str = #"
+struct Probe {}
+
+fn register(_ctx: GlobalCtx) ! AbiError {}
+
+impl Probe {
+    fn other(self, _ctx: LiveCtx, _what: u32, _input: List<u8>) -> bool ! AbiError {
+        _ = self
+        return false
+    }
+
+    fn step(self, _ctx: LiveCtx, _n: i32, _world: World, _player: Player) ! AbiError {
+        _ = self
+    }
+}
+"#
+
+const HALLS: str = #"
+import calcite.{AbiError, GlobalCtx, REGISTRY_BIOME, REGISTRY_DIMENSION_TYPE, STATUS_BAD_ARGUMENT, ServerCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Part, Text, to_bytes}
+import std.nbt.{parse_snbt}
+
+@plugin(id: "halls", api: "1.20")
+pub struct Halls {
+    content: Content
+    make: Make
+    section: Section
+}
+
+pub struct Content {}
+
+impl Part for Content {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try ctx.registry_register(REGISTRY_BIOME, "maze", try nbt("\{temperature:0.8f,downfall:0.4f,has_precipitation:0b,effects:\{water_color:4159204\},attributes:\{'minecraft:visual/fog_color':'#c8b45a'\}\}"))
+        _ = try ctx.registry_register(REGISTRY_DIMENSION_TYPE, "level", try nbt("\{min_y:0,height:128,logical_height:128,has_skylight:0b,has_ceiling:1b,has_fixed_time:1b,has_ender_dragon_fight:0b,ambient_light:0.5f,coordinate_scale:1.0d,infiniburn:'#minecraft:infiniburn_overworld',monster_spawn_light_level:0,monster_spawn_block_light_limit:0,attributes:\{\}\}"))
+        _ = try ctx.registry_register(REGISTRY_DIMENSION_TYPE, "bad", try nbt("\{min_y:5,height:100,has_skylight:0b\}"))
+    }
+}
+
+fn nbt(snbt: String) -> List<u8> ! AbiError {
+    let ok(tag) = parse_snbt(snbt) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    return to_bytes(tag)
+}
+
+/// Makes the world `name` with the dimension type `name`.
+@command("make")
+pub fn make(ctx: ServerCtx, name: String) -> Text ! Text {
+    let settings = "\{dimension_type:'halls:{name}',generator:'minecraft:overworld',seed:7L\}"
+    let world = try ctx.world_create("halls:{name}", try nbt(settings))
+    return Text.plain("{try ctx.world_open_state(world)}")
+}
+
+/// Fills a section of the world with the biome, and counts what it reads there after.
+@command("section")
+pub fn section(ctx: ServerCtx) -> Text ! Text {
+    let w = try ctx.world_by_name("halls:level")
+    let maze = u32.wrap((try ctx.id_resolve(REGISTRY_BIOME, "halls:maze")).raw)
+    var s = try ctx.chunk_section_read(w, 0, 7, 0)
+    for i in 0..64 { s.biomes[i] = maze }
+    try ctx.chunk_section_write(w, 0, 7, 0, s, 0)
+    let after = try ctx.chunk_section_read(w, 0, 7, 0)
+    return Text.plain("{after.biomes.filter(|b| b == maze).len()} of 64")
+}
+"#
+
+// The server on the world in `dir`, with `count` plugins.
+fn opened(dir: String, fresh: bool, count: usize) -> Rig {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String(ID)], live_terrain: false }
+    settings.wasm = some(WasmConfig { allow_download: true })
+    settings.configure_dynamic_worlds()
+    var host = PluginHost.before_packs(settings)
+    for n in host.take_notices() {
+        if let Notice.Refused(who, problem) = n { panic("{who}: {why(problem, Locale.En)}") }
+    }
+    assert(host.load_order.len() == count, "{host.load_order}")
+    var rig = plugin_server(host, dir, fresh, worldgen: true, saving: true)
+    rig.server.server_started()
+    return rig
+}
+
+// Answers `command` once it starts with `want`, as a world opens or a chunk loads.
+fn waited(rig: mut Rig, command: String, want: str) {
+    var got = String()
+    for _ in 0..20000 {
+        got = answer(mut rig, command.copy())
+        if got.starts_with(want) { return }
+        rig.tick()
+        rig.wait_step()
+    }
+    panic("{command}: {got}")
+}
+
+const PLACE: str = "execute in halls:level"
+
+fn makes(rig: mut Rig) {
+    _ = answer(mut rig, "halls:make level")
+    waited(mut rig, "{PLACE} run forceload add 0 0", "Marked")
+    waited(mut rig, "{PLACE} if loaded 0 64 0", "Test passed")
+}
+
+fn has(rig: mut Rig, place: str, at: str, biome: str) {
+    let got = answer(mut rig, "{place} if biome {at} {biome}")
+    assert(got.starts_with("Test passed"), "{place}: no {biome} at {at}: {got}")
+}
+
+fn first(dir: String) {
+    var rig = opened(dir, true, 2)
+    makes(mut rig)
+    // As deep and as high as its type says.
+    for (y, inside) in [(-1, false), (0, true), (127, true), (128, false)] {
+        let got = answer(mut rig, "{PLACE} run setblock 3 {y} 3 minecraft:gold_block")
+        assert(got.starts_with("Changed the block") == inside, "a block at {y}: {got}")
+    }
+    let filled = answer(mut rig, "{PLACE} run fillbiome 0 64 0 15 79 15 halls:maze")
+    assert(filled.contains("biome"), filled.copy())
+    has(mut rig, PLACE, "5 70 5", "halls:maze")
+    let written = answer(mut rig, String("halls:section"))
+    assert(written == "64 of 64", "a whole section: {written}")
+    has(mut rig, PLACE, "5 120 5", "halls:maze")
+
+    // In a world that isn't the plugin's too.
+
+    _ = answer(mut rig, String("forceload add 0 0"))
+    waited(mut rig, String("execute if loaded 0 64 0"), "Test passed")
+    _ = answer(mut rig, String("fillbiome 0 64 0 15 79 15 halls:maze"))
+    has(mut rig, "execute", "5 70 5", "halls:maze")
+
+    // One whose type can't be: the world doesn't open, and the server goes on.
+    _ = answer(mut rig, "halls:make bad")
+    rig.tick_n(40)
+    let gone = answer(mut rig, "execute in halls:bad run forceload add 0 0")
+    assert(not gone.starts_with("Marked"), "a world as high as 100: {gone}")
+    stopped(mut rig)
+}
+
+fn second(dir: String) {
+    var rig = opened(dir, false, 2)
+    makes(mut rig)
+    has(mut rig, PLACE, "5 70 5", "halls:maze")
+    has(mut rig, PLACE, "5 120 5", "halls:maze")
+    let block = answer(mut rig, "{PLACE} if block 3 127 3 minecraft:gold_block")
+    assert(block.starts_with("Test passed"), "the block at the top: {block}")
+    _ = answer(mut rig, String("forceload add 0 0"))
+    waited(mut rig, String("execute if loaded 0 64 0"), "Test passed")
+    has(mut rig, "execute", "5 70 5", "halls:maze")
+    stopped(mut rig)
+}
+
+fn third(dir: String) {
+    let plugins = join(dir.copy(), "plugins")
+    for file in ["halls.toml", "halls.wasm"] { remove_file(join(plugins.copy(), String(file)))! }
+    var rig = opened(dir, false, 1)
+    _ = answer(mut rig, String("forceload add 0 0"))
+    waited(mut rig, String("execute if loaded 0 64 0"), "Test passed")
+    has(mut rig, "execute", "5 70 5", "minecraft:plains")
+    stopped(mut rig)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_OWN_WORLD_FIRST") { first(dir); return }
+    if let dir = variable("CALCITE_OWN_WORLD_SECOND") { second(dir); return }
+    if let dir = variable("CALCITE_OWN_WORLD_THIRD") { third(dir); return }
+    if variable("CALCITE_LIVE_INSTANCE_FIXTURES") == none and not has_wasm_ld() { return }
+    let caps = "\"live\", \"registries\", \"modded_clients\""
+    let built = live_fixture("own_world", ID, probe("AbiError", CODE), caps, [("halls", String(HALLS), "\"commands\", \"events\", \"registries\", \"world_write\", \"whole_world\", \"hold_tick\", \"dynamic_worlds\"")]) else return
+    run_child("plugin_live_own_world", "CALCITE_OWN_WORLD_FIRST", built, keep: true)
+    run_child("plugin_live_own_world", "CALCITE_OWN_WORLD_SECOND", built, keep: true)
+    run_child("plugin_live_own_world", "CALCITE_OWN_WORLD_THIRD", built)
+    println("ok")
+}
