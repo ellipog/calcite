@@ -1,16 +1,17 @@
 /// Compiled WebAssembly modules that are kept from one start to the next (D2994): a plugin is compiled once, one that
 /// counts fuel apart from one that doesn't, and runs the same from the cache. A compiled module is the machine's own code,
 /// so one that's damaged, somebody else's or could have been written by somebody else is thrown away and made again. The
-/// ones whose plugins are gone go too.
+/// ones nobody has used for a week go too, and older ones where they'd take too much of the disk.
 module test.plugin_kept_modules
 
 import plugin.loader.{Notice, PluginHost, Settings}
-import plugin.module_cache.{MODULES_FOLDER, keep_module, kept_module, prune_modules}
-import plugin.wasm.{WasmConfig, WasmLimits, WasmRuntime}
+import plugin.module_cache.{MODULES_FOLDER, UNUSED_MS, begin_module, code_in, kept_module, prune_modules}
+import plugin.wasm.{WasmConfig, WasmLimits, WasmModule, WasmRuntime}
 import server.i18n.{Locale}
 import std.env.{os}
-import std.fs.{Kind, exists, kind, list, make_dir_all, make_link, metadata, read, remove_dir_all, remove_file, rename, set_mode, temp_dir, write, write_text}
+import std.fs.{Kind, disk_usage, exists, kind, list, make_dir_all, make_link, metadata, read, remove_dir_all, remove_file, rename, set_mode, set_modified, temp_dir, write, write_parts, write_text}
 import std.path.{join}
+import std.time.{Timestamp}
 
 fn joined(parts: List<List<u8>>) -> List<u8> {
     var out = List<u8>()
@@ -47,11 +48,30 @@ fn runtime(modules: String) -> WasmRuntime {
     }
 }
 
+// What `bytes` is called once `rt` has compiled and kept it. The module itself is gone then.
+fn key_of(rt: WasmRuntime, bytes: List<u8>) -> String {
+    let made = rt.compiler().compile(bytes, true)!
+    return made.key.copy()
+}
+
 // The files kept in `dir`, in order.
 fn names(dir: String) -> List<String> {
     var all = list(dir)!
     all.sort()
     return all
+}
+
+// Keeps `code` as the module `key`, in two pieces.
+fn keeps(modules: String, key: String, code: List<u8>) -> bool {
+    var file = begin_module(modules, key, code.len()) else return false
+    file.add(code[..code.len() / 2].copy())
+    file.add(code[code.len() / 2..].copy())
+    return file.finish()
+}
+
+// Has it that nobody has used the file at `path` for `ms`.
+fn unused(path: String, ms: i64) {
+    set_modified(path, Timestamp { unix_ms: unsafe { Timestamp.now() }.unix_ms - ms })!
 }
 
 fn compiles(dir: String) {
@@ -84,32 +104,51 @@ fn compiles(dir: String) {
 }
 
 // What can be wrong with a kept module.
-const WRONGS: [str; 6] = ["a changed byte", "one cut short", "an empty one", "another one's code", "something else that's whole", "one for the other engine"]
+const WRONGS: [str; 8] = ["a changed byte", "a changed end", "one cut short", "one cut in half", "an empty one", "another one's code", "something else that's whole", "one for the other engine"]
 // What can be wrong with who may get at it.
 const RIGHTS: [str; 4] = ["one that others can write", "one that others can read", "a link to a good one", "a folder others can write to"]
 
-// Does `what` to the good module `key`, which guest 1 is compiled to.
+// Puts another file at `path`, which only the server can get at. The one that's there may be running.
+fn replace(path: String, bytes: List<u8>) {
+    remove_file(path)!
+    write(path, bytes)!
+    set_mode(path, 0o600)!
+}
+
+// Does `what` to the good module `key`, which guest 1 is compiled to. The good one goes first: Windows puts nothing over
+// a file that a plugin has run from.
 fn spoil(what: str, rt: WasmRuntime, dir: String, key: String, good: List<u8>) {
     let modules = join(dir, "modules")
     let path = join(modules, "{key}.module")
     match what {
         "a changed byte" => {
             var bad = good.copy()
-            bad[bad.len() - 9] ^= 1
-            write(path, bad)!
+            bad[bad.len() / 2] ^= 1
+            replace(path, bad)
         },
-        "one cut short" => write(path, good[..good.len() - 1].copy())!,
-        "an empty one" => write(path, [])!,
+        "a changed end" => {
+            var bad = good.copy()
+            bad[bad.len() - 90] ^= 1
+            replace(path, bad)
+        },
+        "one cut short" => replace(path, good[..good.len() - 1].copy()),
+        "one cut in half" => replace(path, good[..good.len() / 2].copy()),
+        "an empty one" => replace(path, []),
         "another one's code" => {
-            let other = rt.compiler().compile(guest(2), true)!
-            rename(join(modules, "{other.key}.module"), path)!
+            let other = key_of(rt, guest(2))
+            remove_file(path)!
+            rename(join(modules, "{other}.module"), path)!
         },
         // Whole by its hash, and nothing Wasmtime made.
-        "something else that's whole" => assert(keep_module(modules, key, "not a module".to_bytes())),
+        "something else that's whole" => {
+            remove_file(path)!
+            assert(keeps(modules, key, "not a module".to_bytes()))
+        },
         // Whole by its hash, and Wasmtime's, for the engine that counts no fuel.
         "one for the other engine" => {
             let bare = rt.compiler().compile(guest(1), false)!
-            assert(keep_module(modules, key, kept_module(modules, bare.key)!))
+            remove_file(path)!
+            assert(keeps(modules, key, code_in(kept_module(modules, bare.key)!)!))
         },
         "one that others can write" => set_mode(path, 0o622)!,
         "one that others can read" => set_mode(path, 0o644)!,
@@ -129,8 +168,7 @@ fn spoil(what: str, rt: WasmRuntime, dir: String, key: String, good: List<u8>) {
 fn distrusts(dir: String) {
     let modules = join(dir, "modules")
     let rt = runtime(modules)
-    let first = rt.compiler().compile(guest(1), true)!
-    let key = first.key.copy()
+    let key = key_of(rt, guest(1))
     let path = join(modules, "{key}.module")
     let good = read(path)!
     var all: List<str> = []
@@ -150,27 +188,82 @@ fn distrusts(dir: String) {
         assert(rt.compiler().compile(guest(1), true)!.kept and metadata(modules)!.mode & 0o777 == 0o700)
     }
 }
-// Only what's no longer used goes, and only files of its own.
+
+// Only what nobody uses goes, and only files of its own.
 fn prunes(dir: String) {
     let modules = join(dir, "modules")
     let rt = runtime(modules)
-    let first = rt.compiler().compile(guest(1), true)!
-    let one = first.key.copy()
-    _ = rt.compiler().compile(guest(2), true)!
-    let part = "0123456789abcdef0123456789abcdef.part"
-    write_text(join(modules, part), "half")!
-    write_text(join(modules, "notes.module"), "mine")!
-    var used = Set<String>()
-    used.insert(one.copy())
-    prune_modules(modules, used)
-    var left: List<String> = ["{one}.module", String("notes.module")]
-    left.sort()
-    assert(names(modules) == left, "{names(modules)}")
-    prune_modules(join(dir, "nowhere"), used)
+    let one = join(modules, "{key_of(rt, guest(1))}.module")
+    let two = join(modules, "{key_of(rt, guest(2))}.module")
+    let part = join(modules, "0123456789abcdef0123456789abcdef.part")
+    let being_written = join(modules, "1123456789abcdef0123456789abcdef.part")
+    let notes = join(modules, "notes.module")
+    for path in [part.copy(), being_written.copy(), notes.copy()] { write_text(path, "half")! }
+    for path in [one.copy(), two.copy(), notes.copy()] { unused(path, UNUSED_MS + 60000) }
+    unused(part, 7200000)
+    // Whoever takes one uses it.
+    assert(rt.compiler().compile(guest(1), true)!.kept)
+    prune_modules(modules)
+    assert(exists(one) and not exists(two) and not exists(part) and exists(being_written) and exists(notes), "{names(modules)}")
+    prune_modules(join(dir, "nowhere"))
     assert(not exists(join(dir, "nowhere")))
 }
 
-// A server keeps its plugins' modules in its cache, and throws them away once their plugin is gone.
+// There's an end to what they take, and what's been unused for longest makes room.
+fn fits(dir: String) {
+    let modules = join(dir, "modules")
+    let rt = runtime(modules)
+    _ = rt.compiler().compile(guest(1), true)!
+    // Files that say they're large and take nothing.
+    let sizes = [1u64, 2, 3].map(|n| (join(modules, "{"{n}".repeat(64)}.module"), n))
+    for (path, n) in sizes {
+        write_parts(path.copy(), [(1400000000, [0])], false)!
+        unused(path, 7200000 + i64.wrap(n) * 60000)
+    }
+    // One more has room only without the last of them.
+    let more = String("4").repeat(64)
+    assert(begin_module(modules, more, 1000000000) != none)
+    assert(exists(sizes[0].0) and exists(sizes[1].0) and not exists(sizes[2].0), "{names(modules)}")
+    // One that a server may be starting with stays, and then there's no room for another.
+    for (path, _) in sizes[..2] { unused(path.copy(), 60000) }
+    assert(begin_module(modules, more, 2000000000) == none and exists(sizes[0].0) and exists(sizes[1].0))
+    // One that would fill the disk isn't kept, and nothing is thrown away for it.
+    for (path, _) in sizes[..2] { unused(path.copy(), 7200000) }
+    let disk = unsafe { disk_usage(modules) }!
+    assert(begin_module(modules, more, usize.wrap(disk.available)) == none and exists(sizes[0].0) and exists(sizes[1].0))
+    assert(rt.compiler().compile(guest(1), true)!.kept)
+}
+
+// A plugin runs from its file, which another server may want to replace or throw away meanwhile. Windows lets nobody do
+// that, so the file stays there. Either way both servers start, and the plugin still runs.
+fn in_use(dir: String) {
+    let modules = join(dir, "modules")
+    let rt = runtime(modules)
+    let running = rt.compiler().compile(guest(1), true)!
+    let path = join(modules, "{running.key}.module")
+    let code = code_in(path)!
+    let replaced = keeps(modules, running.key, code)
+    assert(replaced or os() == "windows")
+    assert(names(modules) == ["{running.key}.module"], "nothing half-made stays: {names(modules)}")
+    let other = runtime(modules)
+    assert(other.compiler().compile(guest(1), true)!.kept)
+    unused(path, UNUSED_MS + 60000)
+    prune_modules(modules)
+    let again = other.compiler().compile(guest(1), true)!
+    assert(exists(path) and again.key == running.key)
+    runs(rt, running)
+    runs(other, again)
+}
+
+fn runs(rt: WasmRuntime, made: own WasmModule) {
+    match rt.load_compiled("in use", made, 0, WasmLimits {}) {
+        ok(p) => assert(p.abi_version >> 16 == 1),
+        err(e) => panic("it doesn't run: {e.message(Locale.En)}"),
+    }
+}
+
+// A server keeps its plugins' modules in its cache, and throws them away once their plugin has been gone for a week.
+// Another that shares the cache keeps its own there.
 fn serves(dir: String) {
     let plugins = join(dir, "plugins")
     make_dir_all(plugins)!
@@ -184,6 +277,7 @@ fn serves(dir: String) {
         if start == 2 {
             remove_file(join(plugins, "two.wasm"))!
             remove_file(join(plugins, "two.toml"))!
+            for name in before { unused(join(modules, name), UNUSED_MS + 60000) }
         }
         var host = PluginHost.start(Settings { dir: plugins.copy(), cache: join(dir, "cache"), reports: join(dir, "reports"), universe: dir.copy(), wasm: some(WasmConfig { allow_download: true }) }, [])
         for n in host.take_notices() {
@@ -196,11 +290,25 @@ fn serves(dir: String) {
         host.shutdown()
     }
     assert(names(plugins) == ["one.toml", "one.wasm"], "nothing is kept beside the plugins")
+    let others = join(dir, "other plugins")
+    make_dir_all(others)!
+    write(join(others, "three.wasm"), guest(3))!
+    write_text(join(others, "three.toml"), "id = \"three\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = []\n")!
+    for _ in 0..2 {
+        for from in [others.copy(), plugins.copy()] {
+            var host = PluginHost.start(Settings { dir: from.copy(), cache: join(dir, "cache"), reports: join(dir, "reports"), universe: dir.copy(), wasm: some(WasmConfig { allow_download: true }) }, [])
+            host.post_listen()
+            host.shutdown()
+        }
+        assert(names(modules).len() == 2, "{names(modules)}")
+    }
 }
 
 pub fn main() {
     let dir = temp_dir()!
-    for (name, test) in [("compiles", compiles), ("distrusts", distrusts), ("prunes", prunes), ("serves", serves)] {
+    for (name, test) in [("compiles", compiles), ("distrusts", distrusts), ("prunes", prunes), ("in use", in_use), ("fits", fits), ("serves", serves)] {
+        // Windows writes all of a large file.
+        if name == "fits" and os() == "windows" { continue }
         let folder = join(dir, name)
         make_dir_all(folder)!
         test(folder)

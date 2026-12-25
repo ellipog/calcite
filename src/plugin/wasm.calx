@@ -37,7 +37,7 @@ import plugin.abi_v1.{
     STATUS_OK, STATUS_STALE_CONTEXT, STATUS_UNSUPPORTED, check_call, dispatch, fn_by_name, fn_info,
 }
 import plugin.isolation.{WasmTiming, backstop_ns, clock_ns, native_heap, own_ns, set_clock, stalled_clock}
-import plugin.module_cache.{forget_module, keep_module, kept_module, module_key}
+import plugin.module_cache.{PIECE, begin_module, code_in, forget_module, kept_module, module_key}
 import plugin.thread_clock.{call_clock_ns, call_time_since, leave_out_waits}
 import plugin.wasm_bridge.{EndpointCall, FaultKind, PluginEndpoint, PluginFault, PluginRuntime}
 import plugin.wasm_capi.{
@@ -835,23 +835,47 @@ impl WasmCompiler {
         let keeps = not self.modules.is_empty()
         let key = if keeps { module_key(bytes, WASMTIME_VERSION, "{if counts_fuel { "fuel" } else { "no fuel" }}, {ENGINE_SETTINGS}") } else { String() }
         if keeps {
-            if let code = kept_module(self.modules, key) {
-                match unsafe { self.api.load_code(engine, code) } {
-                    ok(m) => return WasmModule { api: self.api, compiled: m, counts_fuel: counts_fuel, key: key, kept: true },
-                    err(_) => forget_module(self.modules, key),
-                }
-            }
+            if let m = self.open_kept(engine, key) { return WasmModule { api: self.api, compiled: m, counts_fuel: counts_fuel, key: key, kept: true } }
         }
-        let compiled = match unsafe { self.api.compile(engine, bytes) } {
+        var compiled = match unsafe { self.api.compile(engine, bytes) } {
             ok(m) => m,
             err(why) => fail why,
         }
         if self.gives_back { _ = unsafe { give_back_memory() } }
         if keeps {
-            // Without room on the disk, say, the next start compiles it again.
-            if let ok(code) = unsafe { self.api.code_of(compiled) } { _ = keep_module(self.modules, key, code) }
+            self.keep(compiled, key)
+            // From its file it takes hardly any memory. Without one, as where the disk is full, it runs as it was
+            // compiled, and the next start compiles it again.
+            if let m = self.open_kept(engine, key) {
+                unsafe { self.api.delete_module(compiled) }
+                compiled = m
+            }
         }
         return WasmModule { api: self.api, compiled: compiled, counts_fuel: counts_fuel, key: key }
+    }
+
+    fn keep(self, compiled: Raw, key: String) {
+        let ok(code) = unsafe { self.api.code_of(compiled) } else return
+        var file = begin_module(self.modules, key, code.len()) else return
+        var at: usize = 0
+        while at < code.len() {
+            let piece = code.piece(at, PIECE)
+            at += piece.len()
+            file.add(piece)
+        }
+        _ = file.finish()
+    }
+
+    // The module `key` from its file, or none where there's no good one.
+    fn open_kept(self, engine: Raw, key: String) -> Raw? {
+        let path = kept_module(self.modules, key) else return none
+        if let ok(m) = unsafe { self.api.load_file(engine, path) } { return some(m) }
+        // The disk may be one that nothing runs from (`noexec`). Its bytes do in memory.
+        if let code = code_in(path) {
+            if let ok(m) = unsafe { self.api.load_code(engine, code) } { return some(m) }
+        }
+        forget_module(self.modules, key)
+        return none
     }
 }
 
