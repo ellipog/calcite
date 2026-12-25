@@ -351,7 +351,7 @@ En spiller tar resultatet av en craftingoppskrift.
 
 ## entity_spawn
 
-En entitet skal spawne. Avbryter du, spawner den ikke.
+En entitet skal spawne. Avbryter du, spawner den ikke. Serveren utløser ikke denne hendelsen ennå.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -364,7 +364,7 @@ En entitet skal spawne. Avbryter du, spawner den ikke.
 
 ## entity_remove
 
-En entitet ble fjernet fordi den ble drept, forkastet eller despawnet.
+En entitet ble fjernet fordi den ble drept, forkastet eller despawnet. Serveren utløser ikke denne hendelsen ennå.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |

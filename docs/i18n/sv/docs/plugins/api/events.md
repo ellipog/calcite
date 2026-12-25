@@ -351,7 +351,7 @@ En spelare tar ett tillverkningsresultat.
 
 ## entity_spawn
 
-En entitet ska just spawna. Att avbryta stoppar den.
+En entitet ska just spawna. Att avbryta stoppar den. Servern utlöser inte den här händelsen ännu.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -364,7 +364,7 @@ En entitet ska just spawna. Att avbryta stoppar den.
 
 ## entity_remove
 
-En entitet togs bort: dödad, kasserad eller despawnad.
+En entitet togs bort: dödad, kasserad eller despawnad. Servern utlöser inte den här händelsen ännu.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |

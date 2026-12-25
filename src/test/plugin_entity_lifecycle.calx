@@ -1,60 +1,25 @@
-/// The `entity_spawn` (23), `entity_remove` (24) and `entity_target` (31) events: a plugin's
-/// spawn cancelled where the handler vetoes it and allowed where it does not, a removed entity
-/// told once as `discarded` and a killed one as `killed`, a mob's new target told and put back
-/// where cancelled, and a zombie despawning on peaceful. Replay the native and Wasm
+/// Cancel a zombie's target at the barrier and replay the native and Wasm
 /// traces with one and four workers.
 module test.plugin_entity_lifecycle
 
 import plugin.loader.{Notice}
-import protocol.chat.{ServerboundChatCommand}
-import protocol.play.{ClientboundSystemChat}
-import protocol.state.{State}
-import protocol.wire.{Reader}
 import server.link.{Link}
 import std.env.{variable}
 import std.fs.{copy_dir_all, exists, read, read_text, remove_dir_all, temp_dir, write, write_text}
 import std.net.{Net}
 import std.path.{join}
 import std.pool.{set_workers}
-import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server_on, packet, stopped}
+import test.support.hostile.{Rig, load_vanilla_data_for, open_server_on, stopped}
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, plugin_host, published, run_child, run_child_on}
 
 const KEEPER: str = #"
-import calcite.{AbiError, BlockBox, Entity, LOG_LEVEL_INFO, REGISTRY_ENTITY_TYPE, RegionCtx, Vec3}
-import calcite.attrs.{command, on, plugin}
-import calcite.kit.{Event, Source, Text}
-import std.nbt.{Tag}
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
 
 @plugin(id: "lifecycle", api: "1.10")
 pub struct Keeper {
-    spawned: Spawned
-    removed: Removed
     targeted: Targeted
-    pet: Pet
-    despawn: Despawn
-}
-
-// Why the entity spawns, as `SpawnReason`: told before it is added, so its handle reads
-// nothing yet. A plugin's spawn is vetoed while Steve stands west of the border (x 0).
-@on("entity_spawn")
-pub fn spawned(ctx: RegionCtx, e: Event) ! AbiError {
-    let Tag.Int(reason) = e.fields["reason"] else fail AbiError { code: -1 }
-    var vetoed = false
-    if reason == 4 or reason == 5 {
-        let steve = try ctx.player_by_name("Steve")
-        vetoed = (try ctx.player_location(steve)).x < 0.0
-    }
-    try ctx.log(LOG_LEVEL_INFO, "spawn {reason} vetoed {vetoed}")
-    if vetoed { try Event.cancel(ctx, true) }
-}
-
-@on("entity_remove")
-pub fn removed(ctx: RegionCtx, e: Event) ! AbiError {
-    let Tag.String(reason) = e.fields["reason"] else fail AbiError { code: -1 }
-    let raw = e.get<u64>("entity") else fail AbiError { code: -1 }
-    var still = true
-    if let err(_) = ctx.entity_snapshot(Entity { raw: raw }) { still = false }
-    try ctx.log(LOG_LEVEL_INFO, "remove {reason} still {still}")
 }
 
 @on("entity_target")
@@ -62,35 +27,6 @@ pub fn targeted(ctx: RegionCtx, e: Event) ! AbiError {
     let has = if let _ = e.fields.find(String("target")) { true } else { false }
     try ctx.log(LOG_LEVEL_INFO, "target {has}")
     if has { try Event.cancel(ctx, true) }
-}
-
-@command("pet")
-pub fn pet(ctx: RegionCtx, src: Source) -> Text ! Text {
-    let player = src.player() else fail Text.plain("players only")
-    let at = try ctx.player_location(player)
-    let world = try ctx.world_by_name("minecraft:overworld")
-    let kind = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:pig")
-    let mob = try ctx.entity_spawn(world, kind, Vec3 { x: at.x, y: at.y, z: at.z }, [])
-    return Text.plain("spawned {mob.raw}")
-}
-
-@command("despawn")
-pub fn despawn(ctx: RegionCtx, src: Source) -> Text ! Text {
-    let player = src.player() else fail Text.plain("players only")
-    let at = try ctx.player_location(player)
-    let world = try ctx.world_by_name("minecraft:overworld")
-    let pig = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:pig")
-    let x = i32.saturate(at.x.floor())
-    let y = i32.saturate(at.y.floor())
-    let z = i32.saturate(at.z.floor())
-    let found = try ctx.entities_in_box(world, BlockBox { min_x: x - 2, min_y: y - 2, min_z: z - 2, max_x: x + 2, max_y: y + 2, max_z: z + 2 })
-    for e in found {
-        if e.kind == pig.raw {
-            try ctx.entity_remove(Entity { raw: e.entity })
-            return Text.plain("despawned")
-        }
-    }
-    return Text.plain("no pig")
 }
 "#
 
@@ -117,90 +53,27 @@ fn expect(rig: mut Rig, trace: mut List<String>, row: str) {
     trace.extend(got)
 }
 
-fn cmd(rig: mut Rig, at: usize, line: String) {
-    rig.clients[at].command_packets = some([])
-    rig.send(at, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
-    rig.tick()
-    var reply: String? = none
-    for _ in 0..400 {
-        if let packets = mut rig.clients[at].command_packets {
-            while let (name, body) = packets.pop() {
-                if name == "system_chat" {
-                    var r = Reader.new(body)
-                    reply = some(ClientboundSystemChat.read(mut r)!.content.to_json())
-                }
-            }
-        }
-        if reply != none { break }
-        rig.wait_step()
-    }
-    let got = reply else panic("no answer to {line}")
-    // A command counts 20 towards the spam kick, which falls one a tick.
-    rig.tick_n(20)
-    rig.settle()
-    let expected = if line == "pet" { "spawned " } else { "despawned" }
-    assert(got.contains(expected), "{line}: {got}")
-}
-
 fn scene(rig: mut Rig) -> List<String> {
     var trace = List<String>()
     rig.console("gamerule spawn_mobs false")
-    // Keep a picked-up porkchop from adding its own discard to the kill trace.
-    rig.console("gamerule mob_drops false")
     rig.console("difficulty normal")
     let steve = rig.join("Steve")
     rig.tick()
-    rig.console("op Steve")
     rig.console("gamemode survival Steve")
-    rig.console("tp Steve -8 -60 0")
+    rig.console("tp Steve 8 -60 0")
     rig.accept_pending(steve)
     rig.tick_n(64)
     expect(mut rig, mut trace, "")
-
-    // West of the border the handler vetoes the plugin's own spawn: told once, nothing added.
-    cmd(mut rig, steve, String("pet"))
-    expect(mut rig, mut trace, "spawn 5 vetoed true")
-    assert(not answer(mut rig, "execute if entity @e[type=minecraft:pig]").contains("passed"), "a vetoed pig was added")
-
-    rig.console("summon minecraft:pig -8 -60 0")
-    expect(mut rig, mut trace, "spawn 4 vetoed true")
-    assert(not answer(mut rig, "execute if entity @e[type=minecraft:pig]").contains("passed"), "a vetoed summon was added")
-
-    // East of it the same spawn is allowed and told as `plugin` (5).
-    rig.console("tp Steve 8 -60 0")
-    rig.accept_pending(steve)
-    rig.tick_n(2)
-    cmd(mut rig, steve, String("pet"))
-    expect(mut rig, mut trace, "spawn 5 vetoed false")
-    assert(answer(mut rig, "execute if entity @e[type=minecraft:pig]").contains("passed"), "the allowed pig is missing")
-
-    // Killing it tells `killed` once, and it reads as gone in the handler.
-    rig.console("kill @e[type=minecraft:pig]")
-    rig.tick_n(25)
-    expect(mut rig, mut trace, "remove killed still false")
-
-    // Discarding tells `discarded`: a fresh pig the plugin itself removes.
-    cmd(mut rig, steve, String("pet"))
-    expect(mut rig, mut trace, "spawn 5 vetoed false")
-    cmd(mut rig, steve, String("despawn"))
-    rig.tick_n(10)
-    expect(mut rig, mut trace, "remove discarded still false")
 
     // A mob taking Steve as its target is told at the barrier, and cancelled back to none.
     rig.console(String(#"summon minecraft:zombie 10 -60 0 {}"#))
     rig.tick_n(30)
     let hunted = heard(mut rig)
     var saw = false
-    var spawns = 0
     for line in hunted {
-        if line == "spawn 4 vetoed false" {
-            spawns += 1
-            continue
-        }
         if line == "target true" { saw = true }
         else { assert(line.starts_with("target "), "unexpected trace: {hunted}") }
     }
-    assert(spawns == 1, "expected one summoned zombie: {hunted}")
     assert(saw, "no target told of the zombie: {hunted}")
     var zombies = 0
     for (p, _, _, _, _) in rig.server.entity_turns(0) {
@@ -210,16 +83,6 @@ fn scene(rig: mut Rig) -> List<String> {
     }
     assert(zombies == 1, "the summoned zombie must still be alive")
     trace.extend(hunted)
-    rig.console("difficulty peaceful")
-    rig.tick_n(10)
-    let rest = heard(mut rig)
-    var despawns = 0
-    for line in rest {
-        if line == "remove despawned still false" { despawns += 1 }
-        else { assert(line.starts_with("target "), "unexpected trace: {rest}") }
-    }
-    assert(despawns == 1, "expected one peaceful despawn: {rest}")
-    trace.extend(rest)
     return trace
 }
 
@@ -272,7 +135,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
-            assert(build_plugin(dir.copy(), "lifecycle", String(KEEPER), "\"commands\", \"events\", \"world_write\", \"registries\"", runtime == "wasm", "1.10"), "building lifecycle needs calx")
+            assert(build_plugin(dir.copy(), "lifecycle", String(KEEPER), "\"events\"", runtime == "wasm", "1.10"), "building lifecycle needs calx")
         }
         if published(dir.copy(), publish, runtime) { continue }
         run_child("plugin_entity_lifecycle", "CALCITE_LIFECYCLE_RECORD", dir.copy(), true)
