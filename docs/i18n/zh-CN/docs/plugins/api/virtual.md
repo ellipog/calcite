@@ -1,6 +1,6 @@
 ---
 title: 虚拟对象
-description: calcite_v1 虚拟对象组中的函数。
+description: 向指定玩家显示全息文字、假方块和其他对象，而不改变世界。
 ---
 
 # 虚拟对象

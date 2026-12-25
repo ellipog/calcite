@@ -1,6 +1,6 @@
 ---
 title: Varige data og øktdata
-description: Funksjonene i gruppen data i calcite_v1.
+description: Lagre data for en spiller, en entitet, en chunk, en verden eller hele serveren, og les dem igjen etter en omstart.
 ---
 
 # Varige data og øktdata

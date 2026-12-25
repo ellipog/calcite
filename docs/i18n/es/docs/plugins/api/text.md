@@ -1,6 +1,6 @@
 ---
 title: Texto
-description: Funciones de calcite_v1 del grupo text.
+description: Convierte marcado con colores, estilos y acciones de clic en texto de Minecraft y obtén las palabras de un texto sin formato.
 ---
 
 # Texto

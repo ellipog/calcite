@@ -1,6 +1,6 @@
 ---
 title: 配置
-description: calcite_v1 的配置函数。
+description: 读取插件的 config.toml，如果没有该文件，则用默认值写入一个。
 ---
 
 # 配置

@@ -1,6 +1,6 @@
 ---
 title: 玩家
-description: calcite_v1 玩家组中的函数。
+description: 查找玩家，读取名称和位置，并向玩家发送消息、传送、治疗玩家或更改其状态。
 ---
 
 # 玩家

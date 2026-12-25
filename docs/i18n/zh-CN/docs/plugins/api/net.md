@@ -1,6 +1,6 @@
 ---
 title: 协议和连接
-description: calcite_v1 网络组中的函数。
+description: 读取、更改和发送原始数据包，使用自定义载荷通道，并决定谁可以登录。
 ---
 
 # 协议和连接

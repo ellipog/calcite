@@ -74,6 +74,16 @@ async function fetchMetadata(url: string, fresh = false): Promise<Nightly | null
 	}
 }
 
+/** Calcite's version: the newest release, such as `1.0.0`, or before the first one the newest nightly's
+ *  tag. Undefined when GitHub doesn't say. */
+export async function newestVersion(): Promise<string | undefined> {
+	const raw = (await fetchGithubReleases())?.filter((rel) => !rel.draft) ?? [];
+	const releases = raw.flatMap((rel) => (rel.prerelease ? [] : (/^v(\d+\.\d+\.\d+)$/.exec(rel.tag_name)?.[1] ?? [])));
+	if (releases.length > 0) return releases.sort(compareVersionsDesc)[0];
+	const nightlies = raw.map((rel) => rel.tag_name).filter((tag) => /^nightly-\d{4}-\d{2}-\d{2}$/.test(tag));
+	return nightlies.sort().at(-1);
+}
+
 async function fallbackCatalog(formatDate: (iso: string) => string): Promise<VersionLine[]> {
 	const entries = await Promise.all(
 		RELEASE_LINES.map(async (line) => {

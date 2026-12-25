@@ -1,6 +1,6 @@
 ---
 title: 实体
-description: calcite_v1 实体组中的函数。
+description: 生成、移动、伤害、治疗和移除实体，读取实体数据，并指定生物前往何处、攻击什么。
 ---
 
 # 实体
