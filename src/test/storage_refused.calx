@@ -796,6 +796,52 @@ fn refused_flushes(dir: String) {
     check(w.close() == none, "the store didn't close")
 }
 
+// A refused flush must not be skipped on a subsequent flush with no new writes in between, while a
+// clean back-to-back flush with no intervening writes is skipped.
+fn refused_flush_is_not_skipped(dir: String) {
+    var w = open_world(dir, "refused-flush-retry")
+    w.save(1, "taken")
+    w.provider.refuse(["flush"])
+    _ = w.provider.calls()
+    check(w.entities.sync() != none, "a refused flush says it's done")
+    check(w.provider.calls() == calls_of(["flush"]), "the first refused flush didn't reach the provider")
+    check(w.entities.sync() != none, "a second flush after a refused one was skipped")
+    check(w.provider.calls() == calls_of(["flush"]), "the second flush after a refused one didn't reach the provider")
+    w.provider.refuse([])
+    _ = w.provider.calls()
+    check(w.entities.sync() == none, "a flush once the provider accepts again failed")
+    check(w.provider.calls().contains("flush"), "the retry flush didn't reach the provider")
+    _ = w.provider.calls()
+    check(w.entities.sync() == none, "a back-to-back clean flush failed")
+    check(w.provider.calls().is_empty(), "a back-to-back clean flush with no writes hit the provider")
+    check(w.close() == none, "the store didn't close")
+}
+
+// A flush the journal couldn't let go of its saves after, as its last write had failed: the next one lets
+// go of them, though the provider has nothing new and isn't asked.
+fn flushed_with_a_broken_journal(dir: String) {
+    var w = open_world(dir, "flush-broken-journal")
+    w.save(1, "taken")
+    var direct = w.journal!.copy()
+    let other = ProviderRevision { base: none, next: wire_section_revision(1) }
+    direct.fail_syncs(1)
+    check(
+        match direct.sync_mutation(w.id, RecordKind.Entities, at(9), some(nbt_of(at(9), "other")), other) {
+            ok(_) => false,
+            err(_) => true,
+        },
+        "the journal took a save it was to refuse"
+    )
+    check(w.entities.sync() == none, "a flush with a broken journal failed")
+    check(w.source.snapshot(w.id)!.len() == 1, "a broken journal let go of a save")
+    _ = direct.sync_mutation(w.id, RecordKind.Entities, at(9), some(nbt_of(at(9), "other")), other)!
+    _ = w.provider.calls()
+    check(w.entities.sync() == none, "a flush after it failed")
+    check(w.provider.calls().is_empty(), "the provider was asked to flush nothing")
+    check(w.source.snapshot(w.id)!.is_empty(), "the journal keeps what was flushed: {w.source.snapshot(w.id)!.len()}")
+    check(w.close() == none, "the store didn't close")
+}
+
 /// A chunk with those sections, each full of one byte.
 pub fn sections_with(values: List<(u32, u8)>) -> SectionState {
     var state = SectionState()
@@ -906,13 +952,23 @@ fn journal_checks_the_bytes(dir: String) {
         ("a change said to be a first save", none, change.encode()!),
         ("the bytes of another save", some(other), change.encode()!),
     ]
+    let good3 = sections_with([(0, 3u8), (1, 4u8)]).encode_snapshot()!
     for (what, entry, bytes) in bad {
-        let taken = match journal.sync_sections_encoded_batch(id, [(at(1), none, good.copy()), (at(2), entry.copy(), bytes.copy())]) {
+        var batch: List<(ChunkPos, SectionEntry?, List<u8>)> = [
+            (at(1), none, good.copy()),
+            (at(2), entry.copy(), bytes.copy()),
+            (at(3), none, good3.copy()),
+        ]
+        let taken = match journal.sync_sections_encoded_batch_or_restore(id, mut batch) {
             ok(_) => true,
             err(_) => false,
         }
         check(not taken, "the journal took bytes that are {what}")
         check(source.snapshot(id)!.is_empty(), "a batch with bytes that are {what} is in the journal")
+        check(
+            batch.len() == 3 and batch[0].0 == at(1) and batch[0].2 == good and batch[1].0 == at(2) and batch[1].2 == bytes and batch[2].0 == at(3) and batch[2].2 == good3,
+            "a failed batch ({what}) didn't leave every item intact in order"
+        )
     }
     let writes = journal.sync_sections_encoded_batch(id, [(at(1), none, good.copy()), (at(2), some(change.copy()), change.encode()!)])!
     check(writes.len() == 2 and writes[0].pos == at(1) and writes[1].pos == at(2) and writes[1].provider!.next == wire_section_revision(2), "the journal gave back other saves")
@@ -1196,7 +1252,7 @@ fn waits_for_its_journal(dir: String) {
     lost.told(["in memory", "lost 1"], "a stop that loses a save")
 }
 
-// Chunks by section, one of them saved for the first time, which goes to the journal as bytes: they
+// Chunks by section, all but one of them saved for the first time, which go to the journal as bytes: they
 // wait in memory just the same, and go to the provider once the journal has them.
 fn sections_wait_for_the_journal(dir: String) {
     var w = open_world(dir, "own-journal-sections", by_section: true, whole: true)
@@ -1207,15 +1263,19 @@ fn sections_wait_for_the_journal(dir: String) {
     w.journal!.fail_syncs(ALWAYS)
     let second = sections_with([(0, 2u8), (1, 1u8)])
     let new = sections_with([(0, 3u8), (5, 9u8)])
-    let both: List<(ChunkPos, List<u8>?)> = [(at(1), some(second.encode_snapshot()!)), (at(2), some(new.encode_snapshot()!))]
-    check(chunks.write(both, 1, mut lines).all_written(), "chunks the journal can't have failed: {lines}")
+    let newer = sections_with([(0, 6u8), (7, 5u8)])
+    let newest = sections_with([(3, 8u8)])
+    let batch: List<(ChunkPos, List<u8>?)> = [(at(3), some(newer.encode_snapshot()!)), (at(1), some(second.encode_snapshot()!)), (at(2), some(new.encode_snapshot()!)), (at(4), some(newest.encode_snapshot()!))]
+    check(chunks.write(batch, 1, mut lines).all_written(), "chunks the journal can't have failed: {lines}")
     told(mut chunks, ["in memory"], "a journal that can't be written", mut lines)
     check(w.provider.sections_of(1)!.sections == first.sections and w.provider.sections_of(2) == none, "a chunk went to the provider ahead of the journal")
     w.journal!.fail_syncs(0)
     told(mut chunks, ["in memory", "taken"], "a journal that can be written again", mut lines)
     holds_chunk(w.provider, 1, second, "the provider")
     holds_chunk(w.provider, 2, new, "the provider")
-    check(w.source.snapshot(w.id)!.len() == 3, "the journal has {w.source.snapshot(w.id)!.len()} saves of the three")
+    holds_chunk(w.provider, 3, newer, "the provider")
+    holds_chunk(w.provider, 4, newest, "the provider")
+    check(w.source.snapshot(w.id)!.len() == 5, "the journal has {w.source.snapshot(w.id)!.len()} saves of the five")
     check(chunks.close() == none and w.close() == none, "the store didn't close")
 }
 
@@ -3180,6 +3240,40 @@ fn an_older_save_beside_one_in_memory(dir: String) {
     check(full.close() == none, "the store that had no room didn't close")
 }
 
+// The same for chunks by section, whose first saves go to the journal as their bytes. What's in memory alone
+// keeps its time though the journal had its bytes, and the older one still has its own where the newer one,
+// too large here, can't be saved.
+fn an_older_chunk_beside_one_in_memory(dir: String) {
+    // No retry comes in between.
+    var w = open_world(dir, "older-chunk-beside-memory", by_section: true, whole: true, limit: 1 << 26, retry: 600000000000)
+    var chunks = w.stores.take(RecordKind.Chunk)!
+    var lines = List<Entry>()
+    let times = moments(2)
+    let newer = sections_with([(0, 6u8), (7, 5u8)])
+    let older = sections_with([(0, 2u8), (1, 1u8)])
+    let other = sections_with([(3, 8u8)])
+    w.journal!.fail_syncs(ALWAYS)
+    check(chunks.write([(at(1), some(newer.encode_snapshot()!))], 1, mut lines, [(at(1), times[1])]).all_written(), "a chunk the journal can't have failed: {lines}")
+    w.journal!.fail_syncs(0)
+    let both: List<(ChunkPos, List<u8>?)> = [(at(1), some(older.encode_snapshot()!)), (at(2), some(other.encode_snapshot()!))]
+    check(chunks.write(both, 1, mut lines, [(at(1), times[0]), (at(2), times[0])]).all_written(), "an older chunk failed once the journal works: {lines}")
+    holds_chunk(w.provider, 1, newer, "after an older chunk, the provider")
+    holds_chunk(w.provider, 2, other, "beside an older chunk, the provider")
+
+    var large = SectionState()
+    large.sections.insert(0u32, [7u8; 17000000])
+    w.provider.refuse(["read"])
+    check(chunks.write([(at(3), some(SectionState().change(large, 1, true)!.encode()!))], 1, mut lines, [(at(3), times[1])]).all_written(), "a chunk the provider doesn't say what it has of failed: {lines}")
+    w.provider.refuse([])
+    check(w.provider.sections_of(3) == none, "the provider has a chunk it didn't read")
+    let rest: List<(ChunkPos, List<u8>?)> = [(at(4), some(other.encode_snapshot()!)), (at(3), some(older.encode_snapshot()!))]
+    check(chunks.write(rest, 1, mut lines, [(at(4), times[0]), (at(3), times[0])]).all_written(), "an older chunk failed after one that's too large: {lines}")
+    holds_chunk(w.provider, 3, older, "after one that's too large, the provider")
+    told(mut chunks, ["in memory", "dropped 3"], "an older chunk after one that's too large", mut lines)
+    holds_chunk(w.provider, 4, other, "beside one that's too large, the provider")
+    check(chunks.close() == none and w.close() == none, "the store didn't close")
+}
+
 // A save the provider refuses is in the journal, so an older one doesn't go over it. Another instance of the
 // provider is given what the journal has, but what it has of the rest isn't known: the times go.
 fn an_older_save_after_a_refused_one(dir: String) {
@@ -3461,6 +3555,8 @@ pub fn main() {
     refused_for_good(dir)
     refused_reads(dir)
     refused_flushes(dir)
+    refused_flush_is_not_skipped(dir)
+    flushed_with_a_broken_journal(dir)
     refused_sections(dir, true)
     refused_sections(dir, false)
     first_saves_through_a_crash(dir)
@@ -3519,6 +3615,7 @@ pub fn main() {
     for by_saver in [false, true] { the_save_taken_last_stays(dir, by_saver) }
     for ended in [false, true] { the_chunk_taken_last_stays(dir, ended) }
     an_older_save_beside_one_in_memory(dir)
+    an_older_chunk_beside_one_in_memory(dir)
     an_older_save_after_a_refused_one(dir)
     for flushes in [false, true] {
         a_gated_save_goes_over_no_newer_one(dir, flushes)
