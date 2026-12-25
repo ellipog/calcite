@@ -26,6 +26,17 @@ test('the picker suggests the first supported browser language, and none where t
 	assert.equal(preferredLocale([]), undefined);
 });
 
+test('Polish language tags and explicit URLs keep Polish', () => {
+	for (const tag of ['pl', 'pl-PL', 'pl_pl', 'PL-pl']) assert.equal(pickLocale(tag), 'pl');
+	assert.equal(pickLocale('pl;q=0.5,de'), 'de');
+	assert.equal(pickLocale('pl;q=0'), 'en');
+	assert.equal(preferredLocale(['it-IT', 'pl-PL', 'de-DE']), 'pl');
+	assert.equal(openGraphLocale('pl'), 'pl');
+	assert.equal(localePath('pl', '/plugins'), '/pl/plugins');
+	assert.deepEqual(stripLocale('/pl/docs'), { locale: 'pl', path: '/docs' });
+	assert.deepEqual(stripLocale('/plugins'), { locale: 'en', path: '/plugins' });
+});
+
 test('German regional tags use German while English remains unprefixed', () => {
 	for (const tag of ['de', 'de-DE', 'de-AT', 'de_CH']) assert.equal(pickLocale(tag), 'de');
 	assert.equal(pickLocale('de;q=0.4,en'), 'en');

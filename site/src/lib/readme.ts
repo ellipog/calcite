@@ -53,6 +53,7 @@ export function chartData(w = worldgen()) {
 	return { threads: CHART_THREADS, bars: w.map((b) => ({ name: b.name, version: b.version, rate: Math.round(b.rates[CHART_THREADS]) })) };
 }
 
+const polishThreads = new Intl.PluralRules('pl-PL');
 const TABLE_THREADS = [1, 8, 32];
 const TABLE: Record<Locale, { server: string; vanilla: string; threads: (n: number) => string }> = {
 	en: { server: 'Server', vanilla: 'Vanilla', threads: (n) => (n === 1 ? '1 thread' : `${n} threads`) },
@@ -61,6 +62,11 @@ const TABLE: Record<Locale, { server: string; vanilla: string; threads: (n: numb
 	es: { server: 'Servidor', vanilla: 'Vanilla', threads: (n) => (n === 1 ? '1 hilo' : `${n} hilos`) },
 	pt: { server: 'Servidor', vanilla: 'Vanilla', threads: (n) => (n === 1 ? '1 thread' : `${n} threads`) },
 	nb: { server: 'Server', vanilla: 'Vanilla', threads: (n) => (n === 1 ? '1 tråd' : `${n} tråder`) },
+	pl: {
+		server: 'Serwer',
+		vanilla: 'Vanilla',
+		threads: (n) => n === 1 ? '1 wątek' : `${n} ${polishThreads.select(n) === 'few' ? 'wątki' : 'wątków'}`,
+	},
 	de: { server: 'Server', vanilla: 'Vanilla', threads: (n) => (n === 1 ? '1 Thread' : `${n} Threads`) },
 	sv: { server: 'Server', vanilla: 'Vanilla', threads: (n) => (n === 1 ? '1 tråd' : `${n} trådar`) },
 };

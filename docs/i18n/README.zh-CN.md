@@ -9,7 +9,7 @@ Calcite 是一个 Minecraft: Java Edition 26.4.1 服务端，使用 [Calx](https
 
 [下载](https://calcitemc.com/zh/download) · [文档](https://calcitemc.com/zh/docs) · [插件](https://calcitemc.com/zh/plugins) · [Discord](https://calcitemc.com/discord)
 
-[English](../../README.md) · 简体中文 · [日本語](README.ja.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Norsk](README.nb.md) · [Svenska](README.sv.md) · [Deutsch](README.de.md)
+[English](../../README.md) · 简体中文 · [日本語](README.ja.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Norsk](README.nb.md) · [Svenska](README.sv.md) · [Deutsch](README.de.md) · [Polski](README.pl.md)
 
 ## 已支持的功能
 

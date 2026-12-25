@@ -297,6 +297,153 @@ const NB: ProfileText = {
 	cardShare: 'av tiden',
 };
 
+const PL: ProfileText = {
+	privateLink: 'Link prywatny.',
+	privateInfo: 'Po zamknięciu tej karty profil zostanie usunięty. Możesz odświeżyć stronę.',
+	sharedLink: 'Link udostępniony.',
+	expires: 'Wygaśnie za {time}.',
+	lasts: 'Ważny przez 24 godziny.',
+	sample: 'Przykładowy profil.',
+	local: 'Plik lokalny.',
+	localInfo: 'Nie przesłano go na serwer.',
+	share: 'Udostępnij na 24 godziny',
+	copyLink: 'Kopiuj link',
+	remove: 'Usuń teraz',
+	summary: 'Podsumowanie',
+	avgMspt: 'Średnie MSPT',
+	slowTick: 'Najwolniejszy tick',
+	memory: 'Pamięć',
+	players: 'Gracze',
+	spike: 'skok',
+	spikes: 'skoków',
+	cores: 'rdzeni',
+	chunks: 'chunków',
+	entitiesLower: 'bytów',
+	budget: 'Budżet ticka',
+	budgetLine: '{ms} ms przy {rate} TPS · średnie wykorzystanie: {percent}%',
+	budgetAlt: 'Średnia {mean} ms, p99 {p99} ms, najwolniejszy tick {slow} ms przy budżecie {budget} ms',
+	mean: 'średnia',
+	slowest: 'najwolniejszy',
+	over: 'ponad budżet',
+	of: 'z',
+	ticks: 'ticków',
+	tick: 'tick',
+	high: 'Wysoki',
+	medium: 'Średni',
+	info: 'Uwaga',
+	findings: 'Wnioski',
+	copy: 'Kopiuj',
+	name: 'Nazwa',
+	base: 'Wartość bazowa',
+	compare: 'Porównanie',
+	change: 'Zmiana',
+	against: 'względem',
+	better: 'lepiej',
+	worse: 'gorzej',
+	close: 'Zamknij',
+	phases: 'Fazy',
+	entities: 'Byty',
+	blocks: 'Byty blokowe',
+	largest: 'ms / tick, największe zmiany',
+	kind: 'Rodzaj',
+	functions: 'Funkcje',
+	dimension: 'Wymiar',
+	allDims: 'Wszystkie wymiary',
+	filter: 'Filtr',
+	filterFn: 'filtr: namespace:path',
+	filterEntity: 'filtr: villager, hopper',
+	noFunctions: 'Podczas nagrywania nie uruchomiono żadnej funkcji z paczek danych.',
+	noMatchFn: 'Brak pasujących funkcji.',
+	fn: 'Funkcja',
+	shareTick: 'Udział w ticku',
+	type: 'Typ',
+	msTick: 'ms / tick',
+	perCall: '/ wywołanie',
+	each: 'na sztukę',
+	slow: 'Najwolniejszy',
+	calls: 'Wywołania',
+	noBlocks: 'Podczas nagrywania nie przetwarzano żadnych bytów blokowych.',
+	noEntities: 'Podczas nagrywania nie przetwarzano żadnych bytów.',
+	noMatch: 'Brak wyników.',
+	count: 'Liczba',
+	rest: 'pozostałe',
+	noSpikes: 'Żaden tick nie przekroczył {ms} ms.',
+	tickHead: 'Tick',
+	took: 'Czas',
+	mostly: 'Głównie',
+	split: 'Podział na fazy',
+	during: 'W trakcie',
+	before: 'przed rozpoczęciem',
+	timesBudget: '{n}× budżet',
+	autosave: 'automatyczny zapis',
+	journal: 'dziennik',
+	showTick: 'Pokaż na osi czasu',
+	missingTick: 'poza osią czasu',
+	rings: 'Pierścienie twierdz',
+	starts: 'Początki struktur',
+	biomes: 'Biomy',
+	terrain: 'Szum terenu',
+	features: 'Elementy terenu i dekoracje',
+	encode: 'Kończenie i kodowanie',
+	server: 'Serwer',
+	auto: 'automatycznie',
+	platform: 'Platforma',
+	used: 'wykorzystania',
+	distances: 'Odległości',
+	view: 'widok',
+	simulation: 'symulacja',
+	workers: 'Wątki chunków',
+	uptime: 'Czas działania',
+	dimensions: 'Wymiary',
+	loadedChunks: 'Wczytane chunki',
+	ticking: 'Aktywne',
+	blockTicks: 'Ticki bloków i płynów',
+	queue: 'Kolejka chunków',
+	worldgen: 'Wątki generowania świata',
+	workerTime: 'ms pracy wątków',
+	noneGenerated: 'Podczas nagrywania nie wygenerowano żadnych chunków.',
+	environment: 'Środowisko',
+	loadError: 'Nie udało się wczytać profilu (HTTP {status}).',
+	apiError: 'Nie udało się połączyć z API profili.',
+	comparing: 'Porównanie z plikiem {file} (liczba ticków: {ticks})',
+	loaded: 'Wczytano {file}',
+	readError: 'Nie udało się odczytać pliku profilu.',
+	promoteError: 'Nie udało się udostępnić profilu.',
+	copied: 'Skopiowano link do udostępnienia (ważny przez 24 godziny)',
+	uploadError: 'Przesyłanie nie powiodło się.',
+	linkCopied: 'Skopiowano link',
+	deleteError: 'Nie udało się usunąć profilu.',
+	deleted: 'Usunięto z serwera (lokalna kopia pozostaje otwarta w tej karcie)',
+	flame: 'Wykres płomieniowy i drzewo',
+	map: 'Mapa chunków',
+	spikeTab: 'Skoki opóźnień',
+	system: 'Wątki i system',
+	compareFile: 'Porównaj z plikiem',
+	download: 'Pobierz JSON',
+	another: 'Otwórz inny profil',
+	timeline: 'Oś czasu ticków',
+	zoom: 'ms na tick · przeciągnij, aby powiększyć',
+	views: 'Widoki profilu',
+	zipError: 'Archiwum ZIP nie zawiera pliku server/profile.json ani server/ticks.csv.',
+	jsonError: 'Plik nie zawiera poprawnego kodu JSON.',
+	schemaError: 'Plik JSON nie jest poprawnym raportem calcite-profile v1.',
+	phaseShare: '{phase}: {pct}% czasu przetwarzania ticka',
+	phaseTime: 'Średnio {avg} ms na tick (maks. {max} ms).',
+	entityTime: '{type}: {avg} ms na tick',
+	entityShare: '{pct}% czasu ticka w wymiarze {dim}. Liczba bytów: {count} (po {us} µs na tick).',
+	blockShare: '{pct}% czasu ticka w wymiarze {dim}. Liczba aktywnych obiektów: {count}.',
+	hot: 'Obciążony chunk ({x}, {z}) w wymiarze {dim}',
+	hotDetail: '{pct}% czasu ticka ({avg} ms na tick). Byty: {entities}, byty blokowe: {blocks}.',
+	saved: ' (w tym podczas automatycznego zapisu: {count})',
+	exceeded: 'Powyżej {ms} ms: {count} {unit}',
+	worst: 'Najwolniejszy tick (nr {id}) trwał {ms} ms{extra}.',
+	healthy: 'Wystarczający budżet ticka (średnio {mean} ms)',
+	margin: 'Wykorzystanie: {pct}% z {budget} ms budżetu ticka przy p99 równym {p99} ms.',
+	cardTitle: 'Profil',
+	cardMean: 'Średni czas ticka',
+	cardShare: 'czasu',
+};
+
 const DE: ProfileText = {
 	privateLink: 'Privater Link.',
 	privateInfo: 'Das Profil wird gelöscht, wenn du diesen Tab schließt. Beim Neuladen bleibt es erhalten.',
@@ -1179,7 +1326,28 @@ const ZH: ProfileText = {
 	cardShare: '（时间占比）',
 };
 
-const TEXT: Record<Locale, ProfileText> = { en: EN, zh: ZH, ja: JA, es: ES, pt: PT, nb: NB, sv: SV, de: DE };
+const TEXT: Record<Locale, ProfileText> = { en: EN, zh: ZH, ja: JA, es: ES, pt: PT, nb: NB, sv: SV, de: DE, pl: PL };
+
+// Polish distinguishes 2–4 from 12–14 and 22–24 from 21. Use the raw count, before formatting.
+const polishRules = new Intl.PluralRules('pl');
+const polishForms = {
+	tick: [PL.tick, 'ticki', PL.ticks],
+	player: ['gracz', 'graczy', 'graczy'],
+	spike: [PL.spike, 'skoki', PL.spikes],
+	core: ['rdzeń', 'rdzenie', PL.cores],
+	chunk: ['chunk', 'chunki', PL.chunks],
+	entity: ['byt', 'byty', PL.entitiesLower],
+	frame: ['ramka', 'ramki', 'ramek'],
+} as const;
+
+export function profileNoun(locale: Locale, count: number, noun: keyof typeof polishForms, fallback: string): string {
+	return locale === 'pl' ? polishProfileNoun(count, noun) : fallback;
+}
+
+export function polishProfileNoun(count: number, noun: keyof typeof polishForms): string {
+	const form = polishRules.select(count);
+	return polishForms[noun][form === 'one' ? 0 : form === 'few' ? 1 : 2];
+}
 
 export const profileText = (locale: Locale) => TEXT[locale];
 
@@ -1202,6 +1370,7 @@ const UNITS: Record<Locale, Units> = {
 	es: { percent: ' %', day: ' d', hour: ' h', minute: ' min', second: ' s', gap: ' ', micro: 'µs' },
 	pt: { percent: '%', day: ' d', hour: ' h', minute: ' min', second: ' s', gap: ' ', micro: 'µs' },
 	nb: { percent: ' %', day: ' d', hour: ' t', minute: ' min', second: ' s', gap: ' ', micro: 'µs' },
+	pl: { percent: '%', day: ' d', hour: ' h', minute: ' min', second: ' s', gap: ' ', micro: 'µs' },
 	de: { percent: ' %', day: ' d', hour: ' h', minute: ' min', second: ' s', gap: ' ', micro: 'µs' },
 	sv: { percent: ' %', day: ' d', hour: ' h', minute: ' min', second: ' s', gap: ' ', micro: 'µs' },
 };
@@ -1249,6 +1418,22 @@ const errorsNb = {
 };
 
 type ErrorText = Record<keyof typeof errorsNb, string>;
+
+const errorsPl: ErrorText = {
+	'Invalid profile ID.': 'Nieprawidłowy identyfikator profilu.',
+	'Profile not found.': 'Nie znaleziono profilu.',
+	'This private profile was deleted when its tab closed.': 'Ten prywatny profil został usunięty po zamknięciu karty.',
+	'This profile has expired.': 'Profil wygasł.',
+	'Profile has expired.': 'Profil wygasł.',
+	'Profile expired.': 'Profil wygasł.',
+	'Only the viewer session that opened this private profile can promote it.': 'Prywatny profil możesz udostępnić tylko z karty, w której został otwarty.',
+	'Rate limit exceeded. Try again in a few minutes.': 'Za dużo żądań. Spróbuj ponownie za kilka minut.',
+	'Profile payload exceeds 4 MiB limit.': 'Rozmiar profilu przekracza limit 4 MiB.',
+	'Empty request body.': 'Brak treści żądania.',
+	'Invalid or oversized gzip payload.': 'Dane gzip są nieprawidłowe lub zbyt duże.',
+	'Invalid JSON payload.': PL.jsonError,
+	'Payload is not a valid calcite-profile v1 document.': PL.schemaError,
+};
 
 const errorsDe: ErrorText = {
 	'Invalid profile ID.': 'Ungültige Profil-ID.',
@@ -1346,7 +1531,7 @@ const errorsZh: ErrorText = {
 	'Payload is not a valid calcite-profile v1 document.': ZH.schemaError,
 };
 
-const ERRORS: Record<Exclude<Locale, 'en'>, ErrorText> = { zh: errorsZh, ja: errorsJa, es: errorsEs, pt: errorsPt, nb: errorsNb, sv: errorsSv, de: errorsDe };
+const ERRORS: Record<Exclude<Locale, 'en'>, ErrorText> = { zh: errorsZh, ja: errorsJa, es: errorsEs, pt: errorsPt, nb: errorsNb, sv: errorsSv, de: errorsDe, pl: errorsPl };
 
 /** What the profile API answered, in `locale`. It answers in English. */
 export function profileError(locale: Locale, message: string | undefined, fallback: string): string {

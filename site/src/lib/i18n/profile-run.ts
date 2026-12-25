@@ -95,6 +95,52 @@ const NB: RunText = {
 	wait_save_writers: 'Spillerdata og andre filer som ble skrevet',
 };
 
+const PL: RunText = {
+	build: 'Kompilacja',
+	release: 'wydanie',
+	debug: 'debugowanie',
+	branch: 'Gałąź',
+	localChanges: '{branch}, z lokalnymi zmianami',
+	processor: 'Procesor',
+	container: 'Kontener',
+	yes: 'tak',
+	packs: 'Paczki danych',
+	otherPacks: 'pozostałe: {count}',
+	threads: 'Wątki',
+	pool: 'Pula',
+	count: 'Maksymalna liczba wątków',
+	perDimension: '{count} na wymiar',
+	settings: 'Ustawienia',
+	setting: 'Ustawienie',
+	rules: 'Zasady gry',
+	rule: 'Zasada gry',
+	value: 'Wartość',
+	tick_work: 'Praca równoległa w ticku',
+	generators: 'Generowanie świata',
+	chunk_readers: 'Odczyt chunków',
+	chunk_savers: 'Zapisywanie chunków',
+	packets: 'Kodowanie pakietów',
+	rays: 'Wykrywanie ukrytych rud w polu widzenia',
+	save_writers: 'Zapis danych graczy i innych plików',
+	region_files: 'Odczyt i zapis plików regionów',
+	light: 'Oświetlenie',
+	generator_lead: 'Rozdzielanie zadań generowania świata',
+	other: 'Pozostałe zadania',
+	busy: 'Zajęte',
+	inLine: 'Oczekiwanie na procesor',
+	queue: 'Zadania w toku, średnio / maks.',
+	chunksAway: 'Zamówione, niegotowe chunki, średnio / maks.',
+	waits: 'Na co czekał wątek ticków',
+	waitedFor: 'Oczekiwanie na: {what}',
+	times: 'Liczba oczekiwań',
+	wait_chunk: 'Pilnie potrzebny chunk',
+	wait_light: 'Oświetlenie',
+	wait_generator: 'Znalezienie lub umieszczenie struktury albo biomu',
+	wait_region_read: 'Odczyt danych z pliku regionu',
+	wait_region_sync: 'Zapis plików regionów na dysku',
+	wait_save_writers: 'Zapis danych graczy i innych plików',
+};
+
 const DE: RunText = {
 	build: 'Build',
 	release: 'Release',
@@ -371,7 +417,7 @@ const ZH: RunText = {
 	wait_save_writers: '写入玩家数据等文件',
 };
 
-const TEXT: Record<Locale, RunText> = { en: EN, zh: ZH, ja: JA, es: ES, pt: PT, nb: NB, sv: SV, de: DE };
+const TEXT: Record<Locale, RunText> = { en: EN, zh: ZH, ja: JA, es: ES, pt: PT, nb: NB, sv: SV, de: DE, pl: PL };
 
 export function runText(locale: Locale): RunText {
 	return TEXT[locale];
