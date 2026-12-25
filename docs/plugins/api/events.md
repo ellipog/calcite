@@ -772,7 +772,7 @@ Another plugin was disabled or unloaded.
 
 ## player_login
 
-A client logged in and the server checked its ban, the whitelist and room for it. It starts cancelled, with the server's reason, where the server refuses it. Cancelling refuses it with the reason; uncancelling lets it past the check that refused it, and the server's other checks still apply.
+A client logged in and the server checked its ban, the whitelist and room for it. It starts cancelled, with the server's reason, where the server refuses it. Cancelling refuses it with the reason; uncancelling lets it past the check that refused it, and the server's other checks still apply. The server stands still for its handlers, so they can ask a database or the web and wait for the answer with `async_wait`. No other event of a login allows that.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |

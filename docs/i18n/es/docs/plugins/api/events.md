@@ -772,7 +772,7 @@ Se desactivó o descargó otro plugin.
 
 ## player_login
 
-Un cliente inició sesión y el servidor comprobó el veto, la lista blanca y si quedaban plazas. Si el servidor rechaza el acceso, el evento empieza cancelado con el motivo. Cancelar rechaza el acceso con el motivo. Deshacer la cancelación permite pasar la comprobación que lo rechazó; las demás siguen aplicándose.
+Un cliente inició sesión y el servidor comprobó el veto, la lista blanca y si quedaban plazas. Si el servidor rechaza el acceso, el evento empieza cancelado con el motivo. Cancelar rechaza el acceso con el motivo. Deshacer la cancelación permite pasar la comprobación que lo rechazó; las demás siguen aplicándose. El servidor se detiene mientras se ejecutan sus controladores, así que pueden consultar una base de datos o la web y esperar la respuesta con `async_wait`. Ningún otro evento de un inicio de sesión lo permite.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |

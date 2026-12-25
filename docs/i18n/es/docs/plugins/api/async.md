@@ -11,7 +11,7 @@ E/S fuera del tick. Sus resultados entran en el tick como entradas registradas, 
 
 ## async_http
 
-Inicia una solicitud HTTP o HTTPS fuera del tick. En el ámbito net, solo pueden iniciarla el callback de inicio de sesión del proveedor de autenticación y las llamadas `frame` de login de un plugin traductor (salvo `closed` y `accepted`).
+Inicia una solicitud HTTP o HTTPS fuera del tick. En el ámbito net, solo pueden iniciarla el callback de inicio de sesión del proveedor de autenticación y las llamadas `frame` de login de un plugin traductor (salvo `closed` y `accepted`). También puede hacerlo un controlador de `player_login`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -51,7 +51,7 @@ Resultado: [`handle:async_op`](README.md#handles). La operación.
 
 ## async_sql
 
-Ejecuta una instrucción en la base SQLite del complemento fuera del tick. En el ámbito net, solo pueden iniciarla el callback de inicio de sesión del proveedor de autenticación y las llamadas `frame` de login de un plugin traductor (salvo `closed` y `accepted`).
+Ejecuta una instrucción en la base SQLite del complemento fuera del tick. En el ámbito net, solo pueden iniciarla el callback de inicio de sesión del proveedor de autenticación y las llamadas `frame` de login de un plugin traductor (salvo `closed` y `accepted`). También puede hacerlo un controlador de `player_login`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -71,11 +71,11 @@ Resultado: [`handle:async_op`](README.md#handles). La operación.
 
 ## async_socket
 
-Abre un socket fuera del tick. Cada mensaje recibido vuelve a completar la operación.
+Abre un socket fuera del tick. Cada mensaje recibido vuelve a completar la operación. En el ámbito net, solo puede llamarla un controlador de `player_login`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 118 | 1.0 | region, global, server, live | `sockets` | `async_io` | independiente de la versión del protocolo |
+| 118 | 1.0 | region, global, net, server, live | `sockets` | `async_io` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_async_socket(uint64_t ctx, uint32_t kind, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
@@ -91,11 +91,11 @@ Resultado: [`handle:async_op`](README.md#handles). El socket.
 
 ## async_send
 
-Envía bytes por un socket abierto.
+Envía bytes por un socket abierto. En el ámbito net, solo puede llamarla un controlador de `player_login`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 119 | 1.0 | region, global, server, live | ninguna | `async_io` | independiente de la versión del protocolo |
+| 119 | 1.0 | region, global, net, server, live | ninguna | `async_io` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_async_send(uint64_t ctx, uint64_t op, const uint8_t* data_ptr, size_t data_len);
@@ -110,11 +110,11 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## async_result
 
-El resultado de una operación completada, tal como consta en el registro de entradas. Antes de completarse, devuelve `pending`.
+El resultado de una operación completada, tal como consta en el registro de entradas. Antes de completarse, devuelve `pending`. En el ámbito net, solo puede llamarla un controlador de `player_login`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 120 | 1.0 | region, global, server, live | ninguna | `async_io` | independiente de la versión del protocolo |
+| 120 | 1.0 | region, global, net, server, live | ninguna | `async_io` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_async_result(uint64_t ctx, uint64_t op, uint8_t* out_ptr, size_t out_cap);
@@ -128,11 +128,11 @@ Resultado: `bytes`. Un compuesto NBT con `ok` y luego `status`, `headers` y `bod
 
 ## async_cancel
 
-Cancela una operación o cierra un socket.
+Cancela una operación o cierra un socket. En el ámbito net, solo puede llamarla un controlador de `player_login`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 121 | 1.0 | region, global, server, live | ninguna | `async_io` | independiente de la versión del protocolo |
+| 121 | 1.0 | region, global, net, server, live | ninguna | `async_io` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_async_cancel(uint64_t ctx, uint64_t op);
@@ -165,11 +165,11 @@ Resultado: [`handle:async_op`](README.md#handles). El socket de escucha. Usa kit
 
 ## async_wait
 
-Detiene el servidor hasta que una de las operaciones del plugin tiene un resultado o uno de sus sockets un mensaje, o hasta que pasa `timeout_ms`. El código escrito para Paper hace esto cuando consulta la web o una base de datos en el hilo principal. Después, `async_result` da el resultado, y no se llama al callback por él. La siguiente llamada da el siguiente. Ese tiempo no cuenta para los presupuestos del plugin. En un tick, un plugin puede esperar tanto como `hold_tick` le deja tardar en uno, 5 segundos, y todos los plugins juntos 15 con sus archivos y chunks, menos si `crash-hang-seconds` o `max-tick-time` equivale a menos de 25 segundos. Mientras el servidor arranca, antes del primer tick, un plugin tiene un minuto. Un plugin nativo recibe `unsupported`.
+Detiene el servidor hasta que una de las operaciones del plugin tiene un resultado o uno de sus sockets un mensaje, o hasta que pasa `timeout_ms`. El código escrito para Paper hace esto cuando consulta la web o una base de datos en el hilo principal. Después, `async_result` da el resultado, y no se llama al callback por él. La siguiente llamada da el siguiente. Ese tiempo no cuenta para los presupuestos del plugin. En un tick, un plugin puede esperar tanto como `hold_tick` le deja tardar en uno, 5 segundos, y todos los plugins juntos 15 con sus archivos y chunks, menos si `crash-hang-seconds` o `max-tick-time` equivale a menos de 25 segundos. Mientras el servidor arranca, antes del primer tick, un plugin tiene un minuto. Un plugin nativo recibe `unsupported`. En el ámbito net, solo puede llamarla un controlador de `player_login`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 610 | 1.27 | global, server, live | `hold_tick` | `async_io` | independiente de la versión del protocolo |
+| 610 | 1.27 | global, net, server, live | `hold_tick` | `async_io` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
@@ -230,7 +230,7 @@ Devuelve la cantidad. El tiempo que queda, en microsegundos.
 
 ## async_hash
 
-Calcula el hash de una contraseña fuera del tick, ya que guardarla y comprobarla debe tardar: con Argon2, BCrypt o PBKDF2. Se ejecutan unos pocos hashes a la vez, con 256 MiB de memoria entre todos, y los demás esperan su turno. `bad_argument` para una petición que no se puede leer o que pide más de lo que puede costar un hash. En el ámbito net, solo pueden iniciarlo el callback de inicio de sesión del proveedor de autenticación y las llamadas `frame` de login de un plugin traductor (salvo `closed` y `accepted`).
+Calcula el hash de una contraseña fuera del tick, ya que guardarla y comprobarla debe tardar: con Argon2, BCrypt o PBKDF2. Se ejecutan unos pocos hashes a la vez, con 256 MiB de memoria entre todos, y los demás esperan su turno. `bad_argument` para una petición que no se puede leer o que pide más de lo que puede costar un hash. En el ámbito net, solo pueden iniciarlo el callback de inicio de sesión del proveedor de autenticación y las llamadas `frame` de login de un plugin traductor (salvo `closed` y `accepted`). También puede hacerlo un controlador de `player_login`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -249,11 +249,11 @@ Resultado: [`handle:async_op`](README.md#handles). La operación.
 
 ## async_start_tls
 
-Continúa con TLS sobre un socket TCP abierto, para un protocolo que empieza sin cifrar y luego cambia, cuando el plugin ya ha leído la respuesta del servidor a ese cambio. El socket conserva su handle. Su siguiente resultado dice que vuelve a estar abierto, con lo acordado, como en un socket de tipo `tls`, o por qué no, y entonces el socket queda cerrado: nunca vuelve a ir sin cifrar. Hasta ese resultado, `async_send` devuelve `pending` y no envía nada. Lo enviado antes sale primero. `conflict` mientras el plugin no haya recibido algo que el servidor envió, `pending` antes de que el socket esté abierto, `bad_handle` para todo lo que no sea una conexión TCP abierta por el plugin, y `bad_argument` para un host que no puede serlo. Si el servidor dice algo más antes del handshake, se rechaza, porque llegó sin cifrar, y el socket se cierra.
+Continúa con TLS sobre un socket TCP abierto, para un protocolo que empieza sin cifrar y luego cambia, cuando el plugin ya ha leído la respuesta del servidor a ese cambio. El socket conserva su handle. Su siguiente resultado dice que vuelve a estar abierto, con lo acordado, como en un socket de tipo `tls`, o por qué no, y entonces el socket queda cerrado: nunca vuelve a ir sin cifrar. Hasta ese resultado, `async_send` devuelve `pending` y no envía nada. Lo enviado antes sale primero. `conflict` mientras el plugin no haya recibido algo que el servidor envió, `pending` antes de que el socket esté abierto, `bad_handle` para todo lo que no sea una conexión TCP abierta por el plugin, y `bad_argument` para un host que no puede serlo. Si el servidor dice algo más antes del handshake, se rechaza, porque llegó sin cifrar, y el socket se cierra. En el ámbito net, solo puede llamarla un controlador de `player_login`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 705 | 1.27 | region, global, server, live | `sockets` | `async_io` | independiente de la versión del protocolo |
+| 705 | 1.27 | region, global, net, server, live | `sockets` | `async_io` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len, uint32_t own_check);
