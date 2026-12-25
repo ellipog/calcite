@@ -1,37 +1,44 @@
 module jrt.xml_stream
 
 import jrt.base.{NULL, Ref, Thrown}
+import jrt.boxes.{bool_box}
 import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INT_ARRAY, NO_SUCH_ELEMENT_EXCEPTION, OBJECT_ARRAY, QNAME, XML_INPUT_FACTORY_IMPL, XML_PLACE, XML_STREAM_EXCEPTION, XML_STREAM_READER_IMPL}
 import jrt.data.{Data}
 import jrt.strings.{to_char_array}
 import jrt.streams_io.{drain, read_text}
-import jrt.throwable.{caused_by}
+import jrt.throwable.{caused_by, no_address}
 import jrt.vm.{CAUSE, Vm}
+import jrt.xml_dom.{XMLNS}
 import jrt.xml_events.{Events, Name}
 import jrt.xml_names.{init_whole}
-import jrt.xml_read.{text_in}
+import jrt.xml_read.{text_and_encoding}
+import jrt.xml_text.{Place, goes_on_name}
 
 // `javax.xml.stream`: a document one event after the other. All of them are found as the reader is made, and what's wrong
 // with the text is thrown where it comes. Nothing outside the document is ever read, so a resolver is never asked.
 
 // refs of a reader: the texts its events have and the numbers of each, the version and the encoding the document says it
-// has, and the factory it's from. prims: the event it's at, and whether the document says it stands alone.
+// has, the factory it's from, and the encoding it was read in. prims: the event it's at, whether the document stands alone,
+// and whether it says so.
 const WORDS: usize = 0
 const NUMBERS: usize = 1
 const VERSION: usize = 2
 const ENCODING: usize = 3
 const FACTORY: usize = 4
+const READ_IN: usize = 5
 const AT: usize = 0
 const ALONE: usize = 1
+const SAYS_ALONE: usize = 2
 
-// The numbers of an event: its kind, the line and the column behind it, its first text and how many it has. A tag has its
-// name, its prefix and its namespace, and then those and the value of each attribute.
-const ROW: i32 = 5
+// The numbers of an event: its kind, the line, the column and the characters behind it, its first text and how many it has.
+// A tag has its name, its prefix and its namespace, and then those and the value of each attribute.
+const ROW: i32 = 6
 const KIND: i32 = 0
 const LINE: i32 = 1
 const COLUMN: i32 = 2
-const FIRST: i32 = 3
-const COUNT: i32 = 4
+const OFFSET: i32 = 3
+const FIRST: i32 = 4
+const COUNT: i32 = 5
 
 // The kinds, as `XMLStreamConstants` has them, and one of our own for what's wrong.
 const START: i32 = 1
@@ -50,6 +57,9 @@ const JOINS: str = "javax.xml.stream.isCoalescing"
 const AWARE: str = "javax.xml.stream.isNamespaceAware"
 const TELLS_CDATA: str = "http://java.sun.com/xml/stream/properties/report-cdata-event"
 const RESOLVER: str = "javax.xml.stream.resolver"
+// Those that are on or off, and on if they aren't set.
+const ON: [str; 4] = [AWARE, "javax.xml.stream.isReplacingEntityReferences", "javax.xml.stream.isSupportingExternalEntities", "javax.xml.stream.supportDTD"]
+const OFF: [str; 3] = [JOINS, TELLS_CDATA, "javax.xml.stream.isValidating"]
 const KNOWN: [str; 12] = [
     JOINS,
     AWARE,
@@ -120,16 +130,14 @@ pub fn set_property(vm: mut Vm, this: Ref, name: Ref, value: Ref) ! Thrown {
 
 //@ javax/xml/stream/XMLInputFactory.getProperty(Ljava/lang/String;)Ljava/lang/Object;
 pub fn get_property(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
-    if not try knows_property(vm, this, name) {
-        let text = if name == NULL { String("null") } else { try vm.text(name) }
-        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Property {text} is not supported")
-    }
+    if not try knows_property(vm, this, name) { fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Property not supported") }
     let all = try vm.items(vm.peek_r(this, 0))
     let text = try vm.text(name)
     for i in (0..all.len()).step_by(2) {
         if (try vm.text(all[i])) == text { return all[i + 1] }
     }
-    return NULL
+    let starts_on = ON.any(|n| text == n)
+    return if starts_on or OFF.any(|n| text == n) { bool_box(mut vm, starts_on) } else { NULL }
 }
 
 //@ javax/xml/stream/XMLInputFactory.setXMLResolver(Ljavax/xml/stream/XMLResolver;)V
@@ -152,10 +160,21 @@ struct Found {
 }
 
 impl Found {
-    fn add(mut self, kind: i32, place: (i32, i32), words: List<Ref>) {
-        for n in [kind, place.0, place.1, i32.wrap(self.words.len()), i32.wrap(words.len())] { self.numbers.push(n) }
+    fn add(mut self, kind: i32, place: Place, words: List<Ref>) {
+        for n in [kind, place.line, place.column, place.offset, i32.wrap(self.words.len()), i32.wrap(words.len())] { self.numbers.push(n) }
         self.words.extend(words)
     }
+}
+
+// Where the end of a document is, by Java.
+const NOWHERE: Place = Place { line: -1, column: -1, offset: -1 }
+
+// Java's parser reads the first four bytes of a stream to know its encoding. Its count of characters has them twice where
+// no name goes on past them, and at the document's start they're what it has read.
+fn is_counted_twice(text: String) -> bool {
+    let b = text.to_bytes()
+    let is_name = b.len() >= 4 and b[0] == b'<' and b[1..4].all(|c| goes_on_name(c))
+    return not is_name and not text.starts_with("<?xml ")
 }
 
 fn some_text(vm: mut Vm, text: String) -> Ref {
@@ -164,19 +183,32 @@ fn some_text(vm: mut Vm, text: String) -> Ref {
 
 fn name_words(vm: mut Vm, name: Name) -> List<Ref> {
     let local = vm.new_text(name.local.copy())
-    let before = some_text(mut vm, name.prefix)
+    let before = vm.new_text(name.prefix.copy())
     let uri = some_text(mut vm, name.uri)
     return [local, before, uri]
 }
 
-fn opened(vm: mut Vm, factory: Ref, text: String) -> Ref ! Thrown {
+// An attribute's name where names aren't in namespaces, which comes apart all the same.
+fn plain_attribute(name: Name) -> Name {
+    let (before, after) = name.local.split_once(":") ?? (String(), name.local.copy())
+    return Name { prefix: before.copy(), local: after.copy(), uri: if before == "xmlns" { String(XMLNS) } else { String() } }
+}
+
+// `encoding` is what a stream was read in, or none for a text that came as one.
+fn opened(vm: mut Vm, factory: Ref, text: String, encoding: String?) -> Ref ! Thrown {
     try vm.need(text.len(), 2)
     var events = Events.new(text)
     events.joins = try is_on(vm, factory, JOINS, false)
     events.aware = try is_on(vm, factory, AWARE, true)
+    events.tells_rules = true
     let tells = try is_on(vm, factory, TELLS_CDATA, false)
+    // What's wrong with what a document says of itself is thrown at once.
+    if let err(p) = events.reader.begin() { fail try failure_at(mut vm, Place { line: p.line, column: p.column, offset: -1 }, p.words) }
+    var begins = events.reader.reached()
+    let twice = encoding != none and is_counted_twice(text)
+    if encoding != none and not text.starts_with("<?xml ") { begins.offset = i32.wrap(text.len().min(4)) }
     var found = Found()
-    found.add(DOCUMENT, (1, 1), [])
+    found.add(DOCUMENT, begins, [])
     loop {
         // Every event can be the one there's no room for any more.
         try vm.need(1, 200)
@@ -184,20 +216,21 @@ fn opened(vm: mut Vm, factory: Ref, text: String) -> Ref ! Thrown {
             ok(e) => e,
             err(p) => {
                 let said = vm.new_text(p.words.copy())
-                found.add(WRONG, (p.line, p.column), [said])
+                found.add(WRONG, Place { line: p.line, column: p.column, offset: -1 }, [said])
                 break
             },
         }
-        let place = events.reader.place()
         let one = event else {
-            found.add(END_DOCUMENT, place, [])
+            found.add(END_DOCUMENT, NOWHERE, [])
             break
         }
+        var place = events.place
+        if twice { place.offset += 4 }
         match one {
             Start(name, given) => {
                 var all = name_words(mut vm, name)
                 for (n, value) in given {
-                    all.extend(name_words(mut vm, n))
+                    all.extend(name_words(mut vm, if events.aware { n.copy() } else { plain_attribute(n) }))
                     all.push(vm.new_text(value.copy()))
                 }
                 found.add(START, place, all)
@@ -223,8 +256,8 @@ fn opened(vm: mut Vm, factory: Ref, text: String) -> Ref ! Thrown {
                 let held = vm.new_text(words.copy())
                 found.add(INSTRUCTION, place, [named, held])
             },
-            Doctype(name) => {
-                let held = vm.new_text(name.copy())
+            Doctype(inside) => {
+                let held = vm.new_text(inside.copy())
                 found.add(DOCTYPE, place, [held])
             },
         }
@@ -234,7 +267,7 @@ fn opened(vm: mut Vm, factory: Ref, text: String) -> Ref ! Thrown {
     vm.put_r(o, WORDS, words)
     let numbers = vm.new_with(INT_ARRAY, Data.Ints(found.numbers))
     vm.put_r(o, NUMBERS, numbers)
-    for (at, says) in [(VERSION, events.reader.version.copy()), (ENCODING, events.reader.encoding.copy())] {
+    for (at, says) in [(VERSION, events.reader.version.copy()), (ENCODING, events.reader.encoding.copy()), (READ_IN, encoding.copy() ?? events.reader.encoding.copy())] {
         if let said = says {
             let held = vm.new_text(said.copy())
             vm.put_r(o, at, held)
@@ -242,11 +275,7 @@ fn opened(vm: mut Vm, factory: Ref, text: String) -> Ref ! Thrown {
     }
     vm.put_r(o, FACTORY, factory)
     vm.put_i(o, ALONE, if events.reader.standalone { 1 } else { 0 })
-    // A document that's nothing at all doesn't even begin.
-    if text.is_empty() {
-        vm.put_i(o, AT, 1)
-        fail try wrong_here(mut vm, o)
-    }
+    vm.put_i(o, SAYS_ALONE, if events.reader.says_alone { 1 } else { 0 })
     return o
 }
 
@@ -259,16 +288,19 @@ fn unread(vm: mut Vm, e: Thrown) -> Thrown ! Thrown {
 
 fn from_stream(vm: mut Vm, this: Ref, stream: Ref, encoding: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
-    try vm.not_null(stream)
+    if stream == NULL {
+        let none_there = no_address(mut vm)
+        fail try unread(mut vm, none_there)
+    }
     let bytes = match drain(mut vm, stream) {
         ok(b) => b,
         err(e) => fail try unread(mut vm, e),
     }
-    let text = match text_in(mut vm, bytes.map(|b| u8.wrap(b)), encoding) {
+    let (text, read_in) = match text_and_encoding(mut vm, bytes.map(|b| u8.wrap(b)), encoding) {
         ok(t) => t,
         err(e) => fail try unread(mut vm, e),
     }
-    return try opened(mut vm, this, text)
+    return try opened(mut vm, this, text, some(read_in))
 }
 
 //@ javax/xml/stream/XMLInputFactory.createXMLStreamReader(Ljava/io/InputStream;)Ljavax/xml/stream/XMLStreamReader;
@@ -290,12 +322,15 @@ pub fn reader_of_stream_at(vm: mut Vm, this: Ref, _system: Ref, stream: Ref) -> 
 //@ javax/xml/stream/XMLInputFactory.createXMLStreamReader(Ljava/io/Reader;)Ljavax/xml/stream/XMLStreamReader;
 pub fn reader_of_reader(vm: mut Vm, this: Ref, from: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
-    try vm.not_null(from)
+    if from == NULL {
+        let none_there = no_address(mut vm)
+        fail try unread(mut vm, none_there)
+    }
     let text = match read_text(mut vm, from) {
         ok(t) => t,
         err(e) => fail try unread(mut vm, e),
     }
-    return try opened(mut vm, this, text)
+    return try opened(mut vm, this, text, none)
 }
 
 //@ javax/xml/stream/XMLInputFactory.createXMLStreamReader(Ljava/lang/String;Ljava/io/Reader;)Ljavax/xml/stream/XMLStreamReader;
@@ -314,12 +349,22 @@ fn word(vm: Vm, this: Ref, which: i32) -> Ref ! Thrown {
     return try vm.load_r(vm.peek_r(this, WORDS), (try number(vm, this, FIRST)) + which)
 }
 
-fn failure(vm: mut Vm, this: Ref, words: String) -> Thrown ! Thrown {
-    let place = try location(mut vm, this)
-    let (line, column) = (vm.peek_i(place, 0), vm.peek_i(place, 1))
-    let e = vm.new_throwable(XML_STREAM_EXCEPTION, "ParseError at [row,col]:[{line},{column}]\nMessage: {words}")
-    vm.put_r(e, STREAM_PLACE, place)
+fn new_place(vm: mut Vm, place: Place) -> Ref {
+    let o = vm.new_object(XML_PLACE)
+    for (i, n) in [place.line, place.column, place.offset].to_list().enumerate() { vm.put_i(o, i, n) }
+    return o
+}
+
+fn failure_at(vm: mut Vm, place: Place, words: String) -> Thrown ! Thrown {
+    let e = vm.new_throwable(XML_STREAM_EXCEPTION, "ParseError at [row,col]:[{place.line},{place.column}]\nMessage: {words}")
+    let held = new_place(mut vm, place)
+    vm.put_r(e, STREAM_PLACE, held)
     return Thrown.Ex(e)
+}
+
+fn failure(vm: mut Vm, this: Ref, words: String) -> Thrown ! Thrown {
+    let place = try place_of(vm, this)
+    return try failure_at(mut vm, place, words)
 }
 
 // What's wrong with the document, at its event.
@@ -360,7 +405,7 @@ pub fn next_tag(vm: mut Vm, this: Ref) -> i32 ! Thrown {
     while (kind == CHARACTERS and try is_white(vm, this)) or (kind == CDATA and try is_white(vm, this)) or kind == SPACE or kind == INSTRUCTION or kind == COMMENT {
         kind = try next(mut vm, this)
     }
-    if kind != START and kind != END { fail try failure(mut vm, this, "expected start or end tag") }
+    if kind != START and kind != END { fail try failure(mut vm, this, "found: {kind_name(kind)}, expected START_ELEMENT or END_ELEMENT") }
     return kind
 }
 
@@ -375,7 +420,7 @@ pub fn element_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
             CHARACTERS | CDATA | SPACE => out.push_str(try vm.text(try word(vm, this, 0))),
             INSTRUCTION | COMMENT => {},
             END_DOCUMENT => fail try failure(mut vm, this, "unexpected end of document when reading element text content"),
-            START => fail try failure(mut vm, this, "element text content may not contain START_ELEMENT"),
+            START => fail try failure(mut vm, this, "elementGetText() function expects text only elment but START_ELEMENT was encountered."),
             other => fail try failure(mut vm, this, "Unexpected event type {other}"),
         }
     }
@@ -384,11 +429,16 @@ pub fn element_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 //@ javax/xml/stream/XMLStreamReader.require(ILjava/lang/String;Ljava/lang/String;)V
 pub fn require(vm: mut Vm, this: Ref, kind: i32, uri: Ref, local: Ref) ! Thrown {
     let there = try number(vm, this, KIND)
-    let is_kind = there == kind
-    let is_space = uri == NULL or (is_kind and (try vm.text(uri)) == try text_or_empty(vm, try name_part(vm, this, 2)))
-    let is_named = local == NULL or (is_kind and (try vm.text(local)) == try text_or_empty(vm, try name_part(vm, this, 0)))
-    if not (is_kind and is_space and is_named) {
-        fail try failure(mut vm, this, "Event type {kind} specified did not match with current parser event {there}")
+    if there != kind {
+        fail vm.raise(XML_STREAM_EXCEPTION, "Event type {kind_name(kind)} specified did not match with current parser event {kind_name(there)}")
+    }
+    if uri != NULL and (try vm.text(uri)) != try text_or_empty(vm, try name_part(vm, this, 2)) {
+        let wanted = try vm.text(uri)
+        fail vm.raise(XML_STREAM_EXCEPTION, "Namespace URI {wanted} specified did not match with current namespace URI")
+    }
+    if local != NULL and (try vm.text(local)) != try text_or_empty(vm, try name_part(vm, this, 0)) {
+        let wanted = try vm.text(local)
+        fail vm.raise(XML_STREAM_EXCEPTION, "LocalName {wanted} specified did not match with current local name")
     }
 }
 
@@ -401,11 +451,9 @@ fn name_part(vm: Vm, this: Ref, which: i32) -> Ref ! Thrown {
     return if kind == START or kind == END { try word(vm, this, which) } else { NULL }
 }
 
-fn on_tag(vm: mut Vm, this: Ref, what: str, just_start: bool) ! Thrown {
-    let kind = try number(vm, this, KIND)
-    if kind != START and (just_start or kind != END) {
-        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Method {what}() cannot be called for {kind_name(kind)} event.")
-    }
+fn on_start(vm: mut Vm, this: Ref, what: str) ! Thrown {
+    if (try number(vm, this, KIND)) == START { return }
+    fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Current state is not among the states START_ELEMENT , ATTRIBUTEvalid for {what}()")
 }
 
 fn kind_name(kind: i32) -> str {
@@ -456,7 +504,10 @@ pub fn has_name(vm: Vm, this: Ref) -> bool ! Thrown {
 
 //@ javax/xml/stream/XMLStreamReader.getLocalName()Ljava/lang/String;
 pub fn local_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    try on_tag(mut vm, this, "getLocalName", false)
+    if not try has_name(vm, this) {
+        let kind = try number(vm, this, KIND)
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Method getLocalName() cannot be called for {kind_name(kind)} event.")
+    }
     return try word(vm, this, 0)
 }
 
@@ -482,7 +533,10 @@ fn name_at(vm: mut Vm, this: Ref, first: i32) -> Ref ! Thrown {
 
 //@ javax/xml/stream/XMLStreamReader.getName()Ljavax/xml/namespace/QName;
 pub fn whole_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    try on_tag(mut vm, this, "getName", false)
+    if not try has_name(vm, this) {
+        let kind = try number(vm, this, KIND)
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Illegal to call getName() when event type is {kind_name(kind)}. Valid states are START_ELEMENT, END_ELEMENT")
+    }
     return try name_at(mut vm, this, 0)
 }
 
@@ -490,13 +544,13 @@ pub fn whole_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 
 //@ javax/xml/stream/XMLStreamReader.getAttributeCount()I
 pub fn attribute_count(vm: mut Vm, this: Ref) -> i32 ! Thrown {
-    try on_tag(mut vm, this, "getAttributeCount", true)
+    try on_start(mut vm, this, "getAttributeCount")
     return ((try number(vm, this, COUNT)) - 3) / 4
 }
 
 // Where the texts of one begin, or -1 for one that isn't there.
 fn attribute_at(vm: mut Vm, this: Ref, index: i32, what: str) -> i32 ! Thrown {
-    try on_tag(mut vm, this, what, true)
+    try on_start(mut vm, this, what)
     return if index < 0 or index >= ((try number(vm, this, COUNT)) - 3) / 4 { -1 } else { 3 + index * 4 }
 }
 
@@ -509,9 +563,7 @@ pub fn attribute_local(vm: mut Vm, this: Ref, index: i32) -> Ref ! Thrown {
 //@ javax/xml/stream/XMLStreamReader.getAttributePrefix(I)Ljava/lang/String;
 pub fn attribute_prefix(vm: mut Vm, this: Ref, index: i32) -> Ref ! Thrown {
     let at = try attribute_at(mut vm, this, index, "getAttributePrefix")
-    if at < 0 { return NULL }
-    let had = try word(vm, this, at + 1)
-    return if had == NULL { vm.new_text("") } else { had }
+    return if at < 0 { NULL } else { try word(vm, this, at + 1) }
 }
 
 //@ javax/xml/stream/XMLStreamReader.getAttributeNamespace(I)Ljava/lang/String;
@@ -535,7 +587,7 @@ pub fn attribute_value(vm: mut Vm, this: Ref, index: i32) -> Ref ! Thrown {
 /// The value of the attribute with a name, in any namespace if `uri` is null.
 //@ javax/xml/stream/XMLStreamReader.getAttributeValue(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
 pub fn attribute_called(vm: mut Vm, this: Ref, uri: Ref, local: Ref) -> Ref ! Thrown {
-    try on_tag(mut vm, this, "getAttributeValue", true)
+    try on_start(mut vm, this, "getAttributeValue")
     let wanted = try vm.text(local)
     for i in 0..((try number(vm, this, COUNT)) - 3) / 4 {
         let at = 3 + i * 4
@@ -553,47 +605,68 @@ pub fn attribute_type(vm: mut Vm, this: Ref, index: i32) -> Ref ! Thrown {
 
 // Text.
 
-//@ javax/xml/stream/XMLStreamReader.hasText()Z
-pub fn has_text(vm: Vm, this: Ref) -> bool ! Thrown {
-    return [CHARACTERS, CDATA, SPACE, COMMENT, DOCTYPE].contains(try number(vm, this, KIND))
+fn is_text(kind: i32) -> bool {
+    return kind == CHARACTERS or kind == CDATA or kind == SPACE or kind == COMMENT
 }
 
+/// A text with nothing in it isn't one.
+//@ javax/xml/stream/XMLStreamReader.hasText()Z
+pub fn has_text(vm: Vm, this: Ref) -> bool ! Thrown {
+    let kind = try number(vm, this, KIND)
+    return kind == DOCTYPE or (is_text(kind) and not (try vm.text(try word(vm, this, 0))).is_empty())
+}
+
+/// Of a DOCTYPE, what it has between its brackets.
 //@ javax/xml/stream/XMLStreamReader.getText()Ljava/lang/String;
 pub fn event_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    if not try has_text(vm, this) {
-        let kind = try number(vm, this, KIND)
+    let kind = try number(vm, this, KIND)
+    if not is_text(kind) and kind != DOCTYPE {
         fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Current state {kind_name(kind)} is not among the statesCHARACTERS, COMMENT, CDATA, SPACE, ENTITY_REFERENCE, DTD valid for getText() ")
+    }
+    return try word(vm, this, 0)
+}
+
+fn text_here(vm: mut Vm, this: Ref, what: str) -> Ref ! Thrown {
+    let kind = try number(vm, this, KIND)
+    if not is_text(kind) {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Current state = {kind_name(kind)} is not among the states CHARACTERS , COMMENT , CDATA , SPACE valid for {what}() ")
     }
     return try word(vm, this, 0)
 }
 
 //@ javax/xml/stream/XMLStreamReader.getTextCharacters()[C
 pub fn event_chars(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let text = try event_text(mut vm, this)
+    let text = try text_here(mut vm, this, "getTextCharacters")
     return try to_char_array(mut vm, text)
 }
 
 /// Where the text begins in `getTextCharacters`, which has nothing else.
 //@ javax/xml/stream/XMLStreamReader.getTextStart()I
 pub fn event_text_start(vm: mut Vm, this: Ref) -> i32 ! Thrown {
-    _ = try event_text(mut vm, this)
+    _ = try text_here(mut vm, this, "getTextStart")
     return 0
 }
 
 //@ javax/xml/stream/XMLStreamReader.getTextLength()I
 pub fn event_text_length(vm: mut Vm, this: Ref) -> i32 ! Thrown {
-    let text = try event_text(mut vm, this)
+    let text = try text_here(mut vm, this, "getTextLength")
     return i32.wrap((try vm.text(text)).utf16_len())
 }
 
+fn of_instruction(vm: mut Vm, this: Ref, which: i32) -> Ref ! Thrown {
+    let kind = try number(vm, this, KIND)
+    if kind != INSTRUCTION { fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Current state of the parser is {kind_name(kind)} But Expected state is {INSTRUCTION}") }
+    return try word(vm, this, which)
+}
+
 //@ javax/xml/stream/XMLStreamReader.getPITarget()Ljava/lang/String;
-pub fn instruction_target(vm: Vm, this: Ref) -> Ref ! Thrown {
-    return if (try number(vm, this, KIND)) == INSTRUCTION { try word(vm, this, 0) } else { NULL }
+pub fn instruction_target(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try of_instruction(mut vm, this, 0)
 }
 
 //@ javax/xml/stream/XMLStreamReader.getPIData()Ljava/lang/String;
-pub fn instruction_data(vm: Vm, this: Ref) -> Ref ! Thrown {
-    return if (try number(vm, this, KIND)) == INSTRUCTION { try word(vm, this, 1) } else { NULL }
+pub fn instruction_data(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try of_instruction(mut vm, this, 1)
 }
 
 // The document.
@@ -606,6 +679,18 @@ pub fn version(vm: Vm, this: Ref) -> Ref ! Thrown {
 //@ javax/xml/stream/XMLStreamReader.getCharacterEncodingScheme()Ljava/lang/String;
 pub fn declared_encoding(vm: Vm, this: Ref) -> Ref ! Thrown {
     return try vm.get_r(this, ENCODING)
+}
+
+/// What the document was read in, as long as there's more of it.
+//@ javax/xml/stream/XMLStreamReader.getEncoding()Ljava/lang/String;
+pub fn encoding_read(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return if (try number(vm, this, KIND)) == END_DOCUMENT { NULL } else { vm.peek_r(this, READ_IN) }
+}
+
+/// Whether the document says if it stands alone.
+//@ javax/xml/stream/XMLStreamReader.standaloneSet()Z
+pub fn says_standalone(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, SAYS_ALONE)) != 0
 }
 
 //@ javax/xml/stream/XMLStreamReader.isStandalone()Z
@@ -626,13 +711,14 @@ pub fn close(vm: Vm, this: Ref) ! Thrown {
     try vm.not_null(this)
 }
 
+fn place_of(vm: Vm, this: Ref) -> Place ! Thrown {
+    return Place { line: try number(vm, this, LINE), column: try number(vm, this, COLUMN), offset: try number(vm, this, OFFSET) }
+}
+
 //@ javax/xml/stream/XMLStreamReader.getLocation()Ljavax/xml/stream/Location;
 pub fn location(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let (line, column) = (try number(vm, this, LINE), try number(vm, this, COLUMN))
-    let o = vm.new_object(XML_PLACE)
-    vm.put_i(o, 0, line)
-    vm.put_i(o, 1, column)
-    return o
+    let place = try place_of(vm, this)
+    return new_place(mut vm, place)
 }
 
 //@ javax/xml/stream/Location.getLineNumber()I
@@ -645,11 +731,9 @@ pub fn place_column(vm: Vm, this: Ref) -> i32 ! Thrown {
     return try vm.get_i(this, 1)
 }
 
-/// How far into the text it is isn't known, which Java says with -1.
 //@ javax/xml/stream/Location.getCharacterOffset()I
 pub fn place_offset(vm: Vm, this: Ref) -> i32 ! Thrown {
-    try vm.not_null(this)
-    return -1
+    return try vm.get_i(this, 2)
 }
 
 //@ javax/xml/stream/Location.getPublicId()Ljava/lang/String;

@@ -6,10 +6,10 @@ import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION, IOEXCEPTION, PARSER_CONFIGURATIO
 import jrt.files.{file_path, read_path}
 import jrt.object.{text_of}
 import jrt.streams_io.{drain, read_text}
-import jrt.throwable.{init_message, log_lines}
+import jrt.throwable.{init_message, log_lines, no_address}
 import jrt.vm.{Vm}
 import jrt.xml_dom.{ALONE, AWARE, HAS, INSIDE, PARENT, SEEN, SPACE, VALUE, XMLNS, XML_SPACE, last_child_of, link, new_document, new_node, new_words, put_attributes, words_of}
-import jrt.xml_text.{Problem, Reader}
+import jrt.xml_text.{Problem, Reader, repeated, unbound_attribute, unbound_element}
 
 // `javax.xml.parsers`: a document's tree from its text. `xml_text` reads it, and what it never does is
 // to follow a name out of the document. So the settings that forbid that have nothing to do here.
@@ -24,6 +24,11 @@ const JOINS: i32 = 32
 pub const INCLUDES: i32 = 64
 pub const NO_DOCTYPE: i32 = 128
 const NOT_SECURE: i32 = 256
+// What a plugin said it mustn't read, which nothing here does.
+const NO_GENERAL: i32 = 512
+const NO_PARAMETERS: i32 = 1024
+const NO_OUTER_TYPE: i32 = 2048
+const NO_TYPE_RULES: i32 = 4096
 
 pub const SECURE: str = "http://javax.xml.XMLConstants/feature/secure-processing"
 
@@ -156,6 +161,10 @@ pub fn bit_of(name: String) -> (i32, bool)? {
         "http://xml.org/sax/features/validation" => some((VALIDATES, false)),
         "http://apache.org/xml/features/include-comments" => some((SKIPS_COMMENTS, true)),
         "http://apache.org/xml/features/create-cdata-nodes" => some((JOINS, true)),
+        "http://xml.org/sax/features/external-general-entities" => some((NO_GENERAL, true)),
+        "http://xml.org/sax/features/external-parameter-entities" => some((NO_PARAMETERS, true)),
+        "http://apache.org/xml/features/nonvalidating/load-external-dtd" => some((NO_OUTER_TYPE, true)),
+        "http://apache.org/xml/features/nonvalidating/load-dtd-grammar" => some((NO_TYPE_RULES, true)),
         _ => none,
     }
 }
@@ -287,6 +296,7 @@ pub fn parse_source(vm: mut Vm, this: Ref, source: Ref) -> Ref ! Thrown {
     }
     let stream = vm.peek_r(source, STREAM)
     if stream == NULL {
+        if system == NULL { fail no_address(mut vm) }
         fail vm.raise(IOEXCEPTION, "Calcite reads XML only from a stream, a reader or a file, not from an address")
     }
     let bytes = try drain(mut vm, stream)
@@ -296,6 +306,11 @@ pub fn parse_source(vm: mut Vm, this: Ref, source: Ref) -> Ref ! Thrown {
 
 /// The text in a document's bytes: by its first ones, or else by what it says of itself.
 pub fn text_in(vm: mut Vm, bytes: List<u8>, encoding: Ref) -> String ! Thrown {
+    return (try text_and_encoding(mut vm, bytes, encoding)).0
+}
+
+/// The same, with the encoding it's in.
+pub fn text_and_encoding(vm: mut Vm, bytes: List<u8>, encoding: Ref) -> (String, String) ! Thrown {
     var given = try words_of(vm, encoding)
     if given.is_empty() {
         let first = bytes[..bytes.len().min(4)].copy()
@@ -323,14 +338,14 @@ pub fn text_in(vm: mut Vm, bytes: List<u8>, encoding: Ref) -> String ! Thrown {
         let text = String.from_utf8(bytes[start..].copy()) else {
             fail vm.raise(IOEXCEPTION, "Invalid byte 1 of 1-byte UTF-8 sequence.")
         }
-        return text
+        return (text, if given.is_empty() { String("UTF-8") } else { given })
     }
     let named = vm.new_text(given.copy())
     let charset = match for_name(mut vm, named) {
         ok(c) => c,
         err(_) => fail vm.raise(IOEXCEPTION, given),
     }
-    return decode_as(bytes, try coding(vm, charset))
+    return (decode_as(bytes, try coding(vm, charset)), given)
 }
 
 fn parse_bytes(vm: mut Vm, this: Ref, bytes: List<u8>, encoding: Ref, system: Ref) -> Ref ! Thrown {
@@ -389,6 +404,7 @@ fn build(vm: mut Vm, text: String, asked: i32) -> (Ref, Problem?) ! Thrown {
     var reader = Reader.new(text)
     reader.no_doctype = asked & NO_DOCTYPE != 0
     let aware = asked & NAMESPACES != 0
+    reader.is_aware = aware
     let document = new_document(mut vm)
     var into = document
     var depth: usize = 0
@@ -419,12 +435,11 @@ fn build(vm: mut Vm, text: String, asked: i32) -> (Ref, Problem?) ! Thrown {
                 if aware {
                     let before = if let (b, _) = name.split_once(":") { b.copy() } else { String() }
                     let uri = uri_of(scopes, before)
-                    if uri == none and not before.is_empty() {
-                        return (NULL, some(reader.wrong("The prefix \"{before}\" for element \"{name}\" is not bound.")))
-                    }
+                    if uri == none and not before.is_empty() { return (NULL, some(reader.wrong(unbound_element(before, name).words))) }
                     put_space(mut vm, element, uri ?? String())
                 }
                 var all: List<(String, Ref)> = []
+                var seen: List<(String, String)> = []
                 for (n, value) in given {
                     let held = vm.new_text(n.copy())
                     let said = vm.new_text(value.copy())
@@ -432,13 +447,14 @@ fn build(vm: mut Vm, text: String, asked: i32) -> (Ref, Problem?) ! Thrown {
                     if aware {
                         let before = if let (b, _) = n.split_once(":") { b.copy() } else if n == "xmlns" { n.copy() } else { String() }
                         let uri = if before.is_empty() { some(String()) } else { uri_of(scopes, before) }
-                        if uri == none {
-                            return (NULL, some(reader.wrong("The prefix \"{before}\" for attribute \"{n}\" associated with an element type \"{name}\" is not bound.")))
-                        }
-                        put_space(mut vm, a, uri ?? String())
+                        if uri == none { return (NULL, some(reader.wrong(unbound_attribute(name, n, before).words))) }
+                        put_space(mut vm, a, uri.copy() ?? String())
+                        // What declares a prefix is there once by its own name.
+                        seen.push((if before == "xmlns" { String() } else { uri ?? String() }, n.copy()))
                     }
                     all.push((n.copy(), a))
                 }
+                if let twice = repeated(name, seen) { return (NULL, some(reader.wrong(twice.words))) }
                 if not all.is_empty() {
                     put_attributes(mut vm, element, all)
                 }

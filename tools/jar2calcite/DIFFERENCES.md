@@ -210,6 +210,7 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | On Paper | In a converted plugin | What the same would take |
 | --- | --- | --- |
 | `XMLStreamReader` reads a stream as the plugin goes on. | It reads all of it as it's made, so one that's still coming is waited for to its end. What's wrong with the document is still thrown where it comes. | A reader that stops in the middle of a stream. |
+| `XMLStreamReader.getTextCharacters` gives the parser's own buffer, where the event's text begins at `getTextStart`. | It gives the text by itself, and `getTextStart` is 0. A long text comes in one piece, where Java can take it apart. | Nothing: what a plugin reads by the two is the same. |
 | An `EntityResolver` or an `XMLResolver` is asked for what's outside a document. | Neither is, and nothing outside a document is ever read. | Nothing, it's meant: that's how a document sent by somebody else reads files on a server. |
 
 ## Connections under TLS
