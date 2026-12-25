@@ -82,6 +82,7 @@ Registries are named by `REGISTRY_*` constants, or by their own names, such as `
 | `id_resolve` | A handle for a namespaced ID, such as `minecraft:stone`, in a registry. | `not_found` |
 | `id_name` | The namespaced ID of a handle. | `bad_handle` |
 | `id_in_tag` | Whether an entry is in a tag, as data packs define it now. | |
+| `entity_type_flags` | Whether entities of a type can be summoned, stand fire, spawn far from players and can be in a peaceful world. | `not_found` |
 | `registry_names` | The IDs in any registry, or those of its tags. | `not_found` |
 | `registry_read` | What a data pack's file says of an entry, such as an enchantment, as NBT. It has data packs' own entries and Minecraft's. | `not_found`. `unsupported` for what the game defines in code, such as items. |
 | `tag_entries` | The IDs in a tag of any registry, as data packs define it now. | `not_found` |

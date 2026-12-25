@@ -450,6 +450,17 @@ When a plugin hears an event among others, for `event_levels`. All six can chang
 | `last` | 16 | After `late`. |
 | `monitor` | 32 | After all the others, but before `Priority`'s `observe`. |
 
+### EntityTypeFlag
+
+What `entity_type_flags` says of an entity type. More bits may come, so ignore those you don't know. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `summon` | 1 | `/summon` and `entity_spawn` can spawn it. |
+| `fire_immune` | 2 | Fire and lava don't hurt it. |
+| `far` | 4 | It spawns however far away players are. |
+| `peaceful` | 8 | It can be in a world on peaceful. |
+
 ### ParticleFlag
 
 How `particle_show` shows a particle. A bit set.

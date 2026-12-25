@@ -82,6 +82,7 @@ Os registros são nomeados por constantes `REGISTRY_*`, ou pelo próprio nome, c
 | `id_resolve` | Um handle para um ID com namespace, como `minecraft:stone`, em um registro. | `not_found` |
 | `id_name` | O ID com namespace de um handle. | `bad_handle` |
 | `id_in_tag` | Se uma entrada está em uma tag, conforme os data packs a definem no momento. | |
+| `entity_type_flags` | Se as entidades de um tipo podem ser geradas com `/summon`, são imunes ao fogo, surgem longe dos jogadores e podem estar em um mundo no pacífico. | `not_found` |
 | `registry_names` | Os IDs de qualquer registro, ou os das tags dele. | `not_found` |
 | `registry_read` | O que o arquivo de um data pack diz de uma entrada, como um encantamento, em NBT. Há as entradas dos próprios data packs e as do Minecraft. | `not_found`. `unsupported` para o que o jogo define em código, como os itens. |
 | `tag_entries` | Os IDs de uma tag de qualquer registro, conforme os data packs a definem no momento. | `not_found` |

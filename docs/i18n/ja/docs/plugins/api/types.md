@@ -450,6 +450,17 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `last` | 16 | `late` の後。 |
 | `monitor` | 32 | ほかのすべての後、`Priority` の `observe` の前。 |
 
+### EntityTypeFlag
+
+`entity_type_flags` が返す、エンティティの種類の性質。今後ビットが増えることがあるので、知らないビットは無視してください。 ビット集合です。
+
+| 値 | 数値 | 意味 |
+| --- | --- | --- |
+| `summon` | 1 | `/summon` と `entity_spawn` でスポーンさせられます。 |
+| `fire_immune` | 2 | 火と溶岩でダメージを受けません。 |
+| `far` | 4 | プレイヤーがどれだけ離れていてもスポーンします。 |
+| `peaceful` | 8 | ピースフルのワールドにいられます。 |
+
 ### ParticleFlag
 
 `particle_show` がパーティクルを表示する方法。 ビット集合です。

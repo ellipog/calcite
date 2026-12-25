@@ -393,6 +393,10 @@ extern "C" {
 #define CALCITE_V1_EVENT_LEVEL_LATE 8u
 #define CALCITE_V1_EVENT_LEVEL_LAST 16u
 #define CALCITE_V1_EVENT_LEVEL_MONITOR 32u
+#define CALCITE_V1_ENTITY_TYPE_FLAG_SUMMON 1u
+#define CALCITE_V1_ENTITY_TYPE_FLAG_FIRE_IMMUNE 2u
+#define CALCITE_V1_ENTITY_TYPE_FLAG_FAR 4u
+#define CALCITE_V1_ENTITY_TYPE_FLAG_PEACEFUL 8u
 #define CALCITE_V1_PARTICLE_FLAG_FORCE 1u
 #define CALCITE_V1_BLOCK_CALLBACK_NEIGHBOR 1u
 #define CALCITE_V1_BLOCK_CALLBACK_TICK 2u
@@ -2675,7 +2679,9 @@ typedef struct CalciteHostV1 {
     void* reserved_658[2];
     int32_t (*command_turn)(void* host, uint64_t ctx, int64_t number, uint32_t* out);
     int32_t (*command_check)(void* host, uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_662[8];
+    void* reserved_662[2];
+    int32_t (*entity_type_flags)(void* host, uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, uint32_t* out);
+    void* reserved_665[5];
     int32_t (*server_time_zone)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     void* reserved_671[9];
     int32_t (*world_folder_stat)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -5291,6 +5297,10 @@ CALCITE_V1_IMPORT("command_turn") int32_t calcite_v1_command_turn(uint64_t ctx, 
  * told. (ID 661)
  */
 CALCITE_V1_IMPORT("command_check") int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
+/* What holds for every entity of a type, vanilla's or a plugin's. `not_found` if there's no such
+ * type. (ID 664)
+ */
+CALCITE_V1_IMPORT("entity_type_flags") int32_t calcite_v1_entity_type_flags(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, uint32_t* out);
 /* The name of the time zone the server's machine is in, as the tz database has it, such as
  * `Europe/Oslo`. It's for a plugin that shows a time of day or waits for one. How far the zone is
  * ahead of UTC changes over the year, so look that up for the moment it's about. The name is `UTC`

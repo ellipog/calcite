@@ -450,6 +450,17 @@ Når en plugin hører en hendelse blant andre plugins, for `event_levels`. Alle 
 | `last` | 16 | Etter `late`. |
 | `monitor` | 32 | Etter alle de andre, men før `observe` i `Priority`. |
 
+### EntityTypeFlag
+
+Hva `entity_type_flags` sier om en entitetstype. Det kan komme flere biter, så se bort fra dem du ikke kjenner. Et sett med bitflagg.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `summon` | 1 | `/summon` og `entity_spawn` kan spawne den. |
+| `fire_immune` | 2 | Ild og lava skader den ikke. |
+| `far` | 4 | Den spawner uansett hvor langt unna spillerne er. |
+| `peaceful` | 8 | Den kan være i en verden på fredelig. |
+
 ### ParticleFlag
 
 Hvordan `particle_show` viser en partikkel. Et sett med bitflagg.

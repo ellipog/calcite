@@ -450,6 +450,17 @@ När en plugin hör en händelse bland andra pluginer, för `event_levels`. Alla
 | `last` | 16 | Efter `late`. |
 | `monitor` | 32 | Efter alla de andra, men före `observe` i `Priority`. |
 
+### EntityTypeFlag
+
+Vad `entity_type_flags` säger om en entitetstyp. Fler bitar kan tillkomma, så bortse från dem du inte känner till. En bitmängd.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `summon` | 1 | `/summon` och `entity_spawn` kan spawna den. |
+| `fire_immune` | 2 | Eld och lava skadar den inte. |
+| `far` | 4 | Den spawnar oavsett hur långt borta spelarna är. |
+| `peaceful` | 8 | Den kan finnas i en värld på fredligt. |
+
 ### ParticleFlag
 
 Hur `particle_show` visar en partikel. En bitmängd.

@@ -82,6 +82,7 @@ Register namnges med `REGISTRY_*`-konstanter, eller med sitt eget namn, som `min
 | `id_resolve` | Ett handtag för ett id med namnrymd, som `minecraft:stone`, i ett register. | `not_found` |
 | `id_name` | Ett handtags id med namnrymd. | `bad_handle` |
 | `id_in_tag` | Om en post finns i en tagg, som datapaket definierar den nu. | |
+| `entity_type_flags` | Om entiteter av en typ kan spawnas med `/summon`, tål eld, spawnar långt från spelare och kan finnas i en fredlig värld. | `not_found` |
 | `registry_names` | Id:na i vilket register som helst, eller id:na för dess taggar. | `not_found` |
 | `registry_read` | Det filen i ett datapaket säger om en post, som en förtrollning, i NBT. Både datapakets egna poster och Minecrafts finns med. | `not_found`. `unsupported` för det spelet definierar i kod, som föremål. |
 | `tag_entries` | Id:na i en tagg i vilket register som helst, som datapaket definierar den nu. | `not_found` |
