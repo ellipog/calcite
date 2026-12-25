@@ -1,0 +1,232 @@
+/// WebAssembly modules as Wasmtime compiled them, so that a plugin is compiled once and not at each start (D2994). A
+/// big plugin takes seconds to compile, and longer on a slow server, where it also kept a hot restart from finishing.
+///
+/// A compiled module is the machine's own code, and Wasmtime runs what it's given. So whoever can write one can run
+/// anything as the server:
+///
+/// - They're in a folder of the server's own cache that nobody else may open, never in a plugin's. If somebody else
+///   could write there, all of them are thrown away.
+/// - A file is named by what it was made from: the hash of the module, of Wasmtime's version and of the engine's
+///   settings, one that counts fuel or one that doesn't (D2992).
+/// - It's used only if it's a file, not a link, that nobody else can read or write, says it's that one, and holds what
+///   its hash says. Wasmtime then checks that it was made by the same version, for this machine. One that fails any of
+///   it is thrown away and made again.
+///
+/// A plugin runs from its file, which the system reads as it needs it and can drop again, so the code isn't in the
+/// server's own memory. That's why a file is only ever put there whole and never written to again.
+///
+/// Servers can share the folder. Each marks the files it uses with the time, and those nobody has used for a week go, or
+/// the ones unused for longest before that, where all of them would take too much of the disk.
+module plugin.module_cache
+
+import plugin.cache.{cache_directory}
+import std.bytes.{hex}
+import std.crypto.{random_bytes}
+import std.env.{os}
+import std.fs.{File, Kind, create_new, disk_usage, kind, list, metadata, open_read, remove_file, rename, set_mode, set_modified}
+import std.hash.{Algorithm, Digest, sha256}
+import std.path.{join}
+import std.time.{Timestamp}
+
+/// The folder in the server's plugin cache.
+pub const MODULES_FOLDER: str = "modules"
+const SUFFIX: str = ".module"
+const PART: str = ".part"
+// What a file ends with, after the hash of what's before that and what the file is called. It's at the end since
+// Wasmtime reads the code from the file's start.
+const MARK: str = "calcite module 2"
+const KEY: usize = 64
+const TAIL: usize = 112
+/// How much of a compiled module is copied at a time.
+pub const PIECE: usize = 4194304
+/// The most all of the files may take, in bytes, and what stays free on the disk.
+const MOST: u64 = 4294967296
+const SPARE: u64 = 1073741824
+const HOUR_MS: i64 = 3600000
+const DAY_MS: i64 = 86400000
+/// How long a file stays that nobody uses.
+pub const UNUSED_MS: i64 = 604800000
+
+/// What the file for the module `bytes` is called, compiled by Wasmtime `version` with `settings`.
+pub fn module_key(bytes: List<u8>, version: str, settings: String) -> String {
+    return hex(sha256("{MARK}\n{version}\n{settings}\n{hex(sha256(bytes))}".to_bytes()))
+}
+
+// Whether only the server's user can get at something whose permission bits are `mode`. Windows has none: there it has
+// the rights of the folder the server is in.
+fn is_own(mode: u32) -> bool {
+    return mode & 0o077 == 0 or os() == "windows"
+}
+
+// Whether the folder `dir`, made if it isn't there, is the server's alone. One that others could open, as after somebody
+// copied it back, is closed to them, and is emptied first if they could write to it.
+fn own_folder(dir: String) -> bool {
+    let fresh = if let ok(none) = kind(dir) { true } else { false }
+    if let err(_) = cache_directory(dir, true) { return false }
+    let ok(about) = metadata(dir) else return false
+    if is_own(about.mode) { return true }
+    if let err(_) = set_mode(dir, 0o700) { return false }
+    if not fresh and about.mode & 0o022 != 0 {
+        for f in files_in(dir) { remove(f.path) }
+    }
+    return true
+}
+
+/// Where the compiled module `key` is in `dir`, with Wasmtime's code at its start, or none where there isn't one that
+/// can be trusted. One that can't is thrown away.
+pub fn kept_module(dir: String, key: String) -> String? {
+    if not own_folder(dir) { return none }
+    let path = join(dir, "{key}{SUFFIX}")
+    match kind(path) {
+        ok(none) => return none,
+        ok(some(Kind.File)) => {
+            if is_whole(path, key) {
+                if let err(_) = set_modified(path, unsafe { Timestamp.now() }) {}
+                return some(path)
+            }
+        },
+        _ => {},
+    }
+    forget_module(dir, key)
+    return none
+}
+
+// Whether the file at `path` is the one called `key`, with all its code as it was.
+fn is_whole(path: String, key: String) -> bool {
+    let ok(file) = open_read(path) else return false
+    let ok(about) = file.metadata() else return false
+    if not is_own(about.mode) or about.size <= u64(TAIL) { return false }
+    let size = about.size - u64(TAIL)
+    let ok(tail) = file.read_part(size, TAIL) else return false
+    if tail.len() != TAIL or tail[TAIL - KEY - MARK.len()..] != "{key}{MARK}".to_bytes() { return false }
+    var sum = Digest.new(Algorithm.Sha256)
+    var at: u64 = 0
+    while at < size {
+        let n = usize.wrap((size - at).min(u64(PIECE)))
+        let ok(piece) = file.read_part(at, n) else return false
+        if piece.len() != n { return false }
+        sum.add(piece)
+        at += u64(n)
+    }
+    return sum.finish() == tail[..TAIL - KEY - MARK.len()]
+}
+
+/// The bytes of a kept module's code, for where the system lets nothing run from the disk its file is on.
+pub fn code_in(path: String) -> List<u8>? {
+    let ok(file) = open_read(path) else return none
+    let ok(size) = file.size() else return none
+    if size <= u64(TAIL) { return none }
+    let ok(code) = file.read_part(0, usize.wrap(size) - TAIL) else return none
+    return some(code)
+}
+
+/// A compiled module as it's being kept, a piece at a time: `begin_module`, `add` for each and `finish`.
+pub struct NewModule {
+    file: File
+    part: String
+    path: String
+    key: String
+    sum: Digest
+    at: u64 = 0
+    whole: bool = true
+}
+
+/// Begins to keep the module `key` of `size` bytes in `dir`, or none where there's no room for it.
+pub fn begin_module(dir: String, key: String, size: usize) -> NewModule? {
+    if not own_folder(dir) or not make_room(dir, u64(size)) { return none }
+    let part = join(dir, "{hex(random_bytes(16))}{PART}")
+    let ok(file) = create_new(part, 0o600) else return none
+    return some(NewModule { file: file, part: part, path: join(dir, "{key}{SUFFIX}"), key: key.copy(), sum: Digest.new(Algorithm.Sha256) })
+}
+
+impl NewModule {
+    pub fn add(mut self, piece: List<u8>) {
+        if not self.whole { return }
+        self.sum.add(piece)
+        if let err(_) = self.file.write_parts([(self.at, piece.copy())], false) { self.whole = false }
+        self.at += u64(piece.len())
+    }
+
+    /// Puts it where it belongs, whole or not at all: whether it's there.
+    pub fn finish(own self) -> bool {
+        var tail = self.sum.finish()
+        tail.extend("{self.key}{MARK}".to_bytes())
+        var whole = self.whole
+        if let err(_) = self.file.write_parts([(self.at, tail)], false) { whole = false }
+        if let err(_) = self.file.close() { whole = false }
+        if whole {
+            if let ok = rename(self.part, self.path) { return true }
+        }
+        remove(self.part)
+        return false
+    }
+}
+
+/// Throws the compiled module `key` in `dir` away.
+pub fn forget_module(dir: String, key: String) {
+    remove(join(dir, "{key}{SUFFIX}"))
+}
+
+fn remove(path: String) {
+    if let err(_) = remove_file(path) {}
+}
+
+struct Found {
+    path: String
+    size: u64
+    // How long ago somebody used it.
+    age: i64
+    is_part: bool
+}
+
+// The files of this kind in `dir`, the ones unused for longest first. A time that's yet to come, from when the clock was
+// wrong, is as good as none.
+fn files_in(dir: String) -> List<Found> {
+    let now = unsafe { Timestamp.now() }.unix_ms
+    var out: List<Found> = []
+    let ok(names) = list(dir) else return out
+    for name in names {
+        let is_part = name.ends_with(PART)
+        if not is_part and not name.ends_with(SUFFIX) { continue }
+        let stem = name.trim_suffix(if is_part { PART } else { SUFFIX })
+        if stem.len() != (if is_part { KEY / 2 } else { KEY }) or not stem.to_bytes().all(|b| (b >= b'0' and b <= b'9') or (b >= b'a' and b <= b'f')) { continue }
+        let path = join(dir, name)
+        let ok(about) = metadata(path) else continue
+        let age = now - about.modified.unix_ms
+        out.push(Found { path: path, size: about.size, age: if age < -DAY_MS { i64.MAX } else { age }, is_part: is_part })
+    }
+    out.sort_by(|a, b| b.age.cmp(a.age))
+    return out
+}
+
+// Whether a file of `size` bytes has room in `dir`, once those unused for longest are thrown away if it takes that. One
+// used in the last hour stays, as a server may be starting with it.
+fn make_room(dir: String, size: u64) -> bool {
+    let ok(disk) = unsafe { disk_usage(dir) } else return false
+    let all = files_in(dir)
+    let taken = all.map(|f| f.size).sum() + size
+    let over = taken.max(MOST) - MOST
+    let wanted = size + SPARE
+    let short = over.max(wanted.max(disk.available) - disk.available)
+    var going: List<String> = []
+    var freed: u64 = 0
+    for f in all {
+        if freed >= short { break }
+        if f.age > HOUR_MS {
+            freed += f.size
+            going.push(f.path.copy())
+        }
+    }
+    if freed < short { return false }
+    for path in going { remove(path) }
+    return true
+}
+
+/// Throws away the compiled modules in `dir` that nobody has used for a week, and what a server that ended while it
+/// wrote one left.
+pub fn prune_modules(dir: String) {
+    if let err(_) = cache_directory(dir) { return }
+    for f in files_in(dir) {
+        if f.age > (if f.is_part { HOUR_MS } else { UNUSED_MS }) { remove(f.path) }
+    }
+}
