@@ -1,6 +1,6 @@
 // Schema, validation, diagnostics, diffing, ZIP/JSON loading, and sample data for `calcite-profile` v1.
 
-import { profileText, profileNumbers, unitsOf } from './i18n/profile';
+import { profileNoun, profileText, profileNumbers, unitsOf } from './i18n/profile';
 import { stepText } from './i18n/profile-steps';
 import type { Locale } from './i18n/config';
 import { t as tpl } from './i18n/client-en';
@@ -864,7 +864,7 @@ export function analyzeProfile(p: CalciteProfile, locale: Locale = 'en', phases:
 		const extra = autosaves > 0 ? tpl(ui.saved, { count: fixed(autosaves) }) : '';
 		findings.push({
 			severity: worst.ns / 1e6 >= budgetMs * 2 ? 'high' : 'medium',
-			title: tpl(ui.exceeded, { count: fixed(overBudget.length), unit: overBudget.length === 1 ? ui.tick : ui.ticks, ms: fixed(budgetMs) }),
+			title: tpl(ui.exceeded, { count: fixed(overBudget.length), unit: profileNoun(locale, overBudget.length, 'tick', overBudget.length === 1 ? ui.tick : ui.ticks), ms: fixed(budgetMs) }),
 			detail: tpl(ui.worst, { id: worst.t, ms: fixed(worst.ns / 1e6, 1), extra }),
 		});
 

@@ -1,0 +1,2387 @@
+---
+title: Aktywna instancja
+description: Zmieniaj bloki, byty i światy ze skutkiem natychmiastowym z poziomu natywnej wtyczki działającej na wątku serwera.
+---
+
+# Aktywna instancja
+
+Wygenerowano za pomocą tools/gen_plugin_abi.calx na podstawie plugins/api/v1/calcite_v1.toml. Nie edytuj.
+
+Funkcje wywoływane przez aktywną instancję wtyczki. Każda działa natychmiast i widzi skutki poprzednich wywołań. Pozycje mogą leżeć w dowolnym wczytanym chunku dowolnego świata. Gdy funkcja przyjmuje lub zwraca stos, najpierw przekazuje się bieżący identyfikator przedmiotu jako `u32` w formacie little-endian, potem liczbę sztuk jako `i32` w formacie little-endian, a na końcu ewentualne zmiany komponentów w postaci bezimiennego złożonego tagu NBT w formacie binarnym. Usunięty komponent zapisuje się jako `!` i jego identyfikator. Brak bajtów oznacza pusty stos. W zwracanym stosie pomija się komponent, którego nie da się zakodować. Jeśli przedmiot nie jest zarejestrowany, zwracany stos jest pusty. Pozycja oddalona od zera o więcej niż 30,000,000 bloków wzdłuż osi x lub z albo 20,000,000 wzdłuż osi y oraz dane NBT o głębokości przekraczającej 496 poziomów powodują błąd `bad_argument`. Jeśli inna wtyczka za pomocą `world_guards_set` chroni obszar przed działaniami wtyczek, próba zabronionej zmiany zwraca `conflict` lub false, gdy funkcja informuje, czy coś się zmieniło. Ochrona nie blokuje działań własnych bytów i bloków tej wtyczki, ale uniemożliwia umieszczanie tam nowych.
+
+## live_event
+
+Pobiera oczekujące wywołanie zwrotne dla bloku wtyczki, wywołane przez zmiany wprowadzone przez samą wtyczkę. Najpierw zwraca cel jako `u64` w formacie little-endian, potem dane wejściowe. Zachowuje kolejność światów, a w każdym świecie zaczyna od najstarszego wywołania. Do tego czasu na tej pozycji może już być inny blok. Jeśli kolejka jest pusta, funkcja zwraca 0 bajtów. Po zakończeniu bieżącego wywołania serwer wykonuje nieodebrane wywołania zwrotne oraz `fall_on`, jeśli czeka na jego wynik. Wywołanie `drops` poprzedza `remove` bloku. Tutaj nie odpowiada się na nie, ponieważ wtyczka sama upuszcza stosy. Pierwszeństwo ma informacja o pasażerze, który zsiadł z jednego z bytów wtyczki. Wtedy cel ma wartość 0, po nim następuje kod `LiveCall` dla `entity_dismount` jako `u32` w formacie little-endian i dane wejściowe tego wywołania. Za pomocą `live_entity_place` można umieścić pasażera w innym miejscu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 301 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_event(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Wynik: `bytes`. Wywołanie zwrotne lub brak danych.
+
+## live_block_get
+
+Stan bloku na podanej pozycji. Jeśli chunk nie jest w pełni wczytany, funkcja zwraca `not_found`. Powyżej i poniżej granic świata zwraca stan powietrza.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 302 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_block_get(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Wynik: `u32`. ID stanu bloku nadane w czasie działania serwera.
+
+## live_blocks_read
+
+Stany wszystkich bloków w prostopadłościanie obejmującym najwyżej 4,096 bloków. Jeśli którykolwiek z jego chunków nie jest w pełni wczytany, funkcja zwraca `not_found`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 303 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_blocks_read(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | Prostopadłościan. |
+
+Wynik: `bytes`. Po jednej wartości stanu typu `u32` w formacie little-endian na blok, w kolejności Y, następnie Z, następnie X.
+
+## live_block_set
+
+Ustawia stan bloku na podanej pozycji tak jak `setBlock` z parametrem `flags` w podstawowej wersji gry. Wywołania zwrotne, które ta zmiana powoduje dla bloków wtyczki, czekają na odebranie w `live_event`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 304 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_block_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint32_t flags);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `state` | `u32` | ID stanu bloku nadane w czasie działania serwera. |
+| `flags` | [`enum:BlockUpdate`](types.md#blockupdate) | Sposób zastosowania zmiany. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_block_break
+
+Niszczy blok na podanej pozycji tak jak `destroyBlock` w podstawowej wersji gry, z efektem cząsteczkowym i dźwiękiem.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 305 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_block_break(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t drop);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `drop` | `bool` | Czy blok ma upuścić przedmioty tak jak przy zniszczeniu bez użycia narzędzia. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_block_update
+
+Powiadamia sąsiednie bloki lub klientów o zmianie na podanej pozycji.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 306 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_block_update(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t what, uint32_t side, uint32_t source);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `what` | [`enum:LiveUpdate`](types.md#liveupdate) | Odbiorcy powiadomienia. |
+| `side` | `u32` | Strona wskazana przez `what`. 0 oznacza dół, 1 górę, 2 północ, 3 południe, 4 zachód, 5 wschód. |
+| `source` | `u32` | Stan bloku, który uległ zmianie. |
+
+W razie powodzenia zwraca 0.
+
+## live_signal
+
+Siła sygnału redstone na podanej pozycji, od 0 do 15.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 307 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_signal(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t what, uint32_t side);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `what` | [`enum:LiveSignal`](types.md#livesignal) | Rodzaj sygnału. |
+| `side` | `u32` | Strona wskazana przez `what`. 0 oznacza dół, 1 górę, 2 północ, 3 południe, 4 zachód, 5 wschód. |
+
+Zwraca liczbę elementów. Siła sygnału.
+
+## live_signal_set
+
+Ustawia sygnały redstone emitowane przez blok wtyczki. Zastępują one sygnały wynikające ze stanu bloku aż do jego usunięcia. Dla każdego innego bloku funkcja zwraca `bad_argument`. Po wywołaniu zaktualizuj sąsiednie bloki.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 308 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_signal_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t weak, uint32_t strong, int32_t analog);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `weak` | `u32` | Wartość `getSignal` dla każdej strony, po 4 bity na stronę. Najmniej znaczące bity odpowiadają stronie 0. |
+| `strong` | `u32` | Wartość `getDirectSignal` dla każdej strony, zakodowana w ten sam sposób. |
+| `analog` | `i32` | Wartość odczytywana przez komparatory, od 0 do 15, lub -1, aby wyłączyć odczyt. |
+
+W razie powodzenia zwraca 0.
+
+## live_tick_schedule
+
+Planuje tick bloku na podanej pozycji tak jak `scheduleTick`. Jeśli tick tego bloku już tam czeka, pozostaje bez zmian. Gdy inna wtyczka chroni tę pozycję, funkcja zwraca `conflict`, chyba że blok należy do wtyczki wywołującej funkcję.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 309 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_tick_schedule(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t delay, int32_t priority);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `delay` | `u32` | Liczba ticków opóźnienia, najwyżej 72,000. |
+| `priority` | `i32` | Priorytet od -3 do 3. Najpierw przetwarzane są najniższe wartości. Zwykły priorytet to 0. |
+
+W razie powodzenia zwraca 0.
+
+## live_block_entity_read
+
+Zapisane dane bytu blokowego na podanej pozycji. Jeśli nie ma tam bytu blokowego, funkcja zwraca `not_found`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 310 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_block_entity_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Wynik: `bytes`. Złożony znacznik NBT bez nazwy w formacie binarnym.
+
+## live_block_entity_write
+
+Ustawia dane bytu blokowego na podanej pozycji. Typ i pozycja bytu pozostają bez zmian. W przypadku bytu blokowego wtyczki parametr `client` określa dane, które klienci otrzymują teraz i wraz z chunkiem. W pozostałych przypadkach decydują zasady podstawowej wersji gry.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 311 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_block_entity_write(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* saved_ptr, size_t saved_len, const uint8_t* client_ptr, size_t client_len, uint32_t send);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `saved` | `bytes` | Dane do zapisania w postaci złożonego znacznika NBT bez nazwy w formacie binarnym. Pomiń, aby pozostawić te dane bez zmian. |
+| `client` | `bytes` | Dane dla klientów w postaci złożonego znacznika NBT bez nazwy w formacie binarnym. Pomiń, aby pozostawić te dane bez zmian. |
+| `send` | `bool` | Czy od razu wysłać dane graczom, którzy widzą ten chunk. |
+
+W razie powodzenia zwraca 0.
+
+## live_chunk_state
+
+Stopień wczytania chunka. Bit 1 oznacza pełne wczytanie, 2 przetwarzanie ticków bloków, a 4 przetwarzanie ticków bytów.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 312 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_chunk_state(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `chunk_x` | `i32` | Współrzędna X chunka. |
+| `chunk_z` | `i32` | Współrzędna Z chunka. |
+
+Zwraca liczbę elementów. Maska bitowa.
+
+## live_worlds
+
+Wszystkie otwarte światy, począwszy od zwykłego świata.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 313 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_worlds(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Wynik: `bytes`. Ich uchwyty, każdy jako `u64` w formacie little-endian.
+
+## live_world
+
+Czas, pogoda i wysokość świata.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 314 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_world(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+
+Wynik: [`layout:LiveWorld`](types.md#liveworld). Bieżący stan świata.
+
+## live_clip
+
+Pierwszy blok lub płyn, który przecina odcinek, zgodnie z `Level.clip`. Wzdłuż każdej osi odcinek może mieć najwyżej 4,096 bloków.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 315 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_clip(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `from` | [`layout:Vec3`](types.md#vec3) | Początek odcinka. |
+| `to` | [`layout:Vec3`](types.md#vec3) | Koniec odcinka. |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | Który kształt każdego bloku uwzględnić. |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Które płyny uwzględnić. |
+
+Wynik: [`layout:LiveHit`](types.md#livehit). Wynik przecięcia.
+
+## live_collide
+
+Oblicza, jak daleko może przesunąć się prostopadłościan zgodnie z `Entity.collideBoundingBox`. Uwzględnia kolizje z blokami, granicą świata i bytami stanowiącymi przeszkodę, bez wchodzenia na stopnie. Przesunięcie wzdłuż każdej osi może wynosić najwyżej 1,000 bloków, a prostopadłościan wraz z całą trasą ruchu może obejmować najwyżej 33,554,432 bloki.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 316 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_collide(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, const uint8_t* motion_ptr, size_t motion_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `box` | [`layout:Aabb`](types.md#aabb) | Prostopadłościan. |
+| `motion` | [`layout:Vec3`](types.md#vec3) | Żądane przesunięcie. |
+| `entity` | [`handle:entity`](README.md#handles) | Poruszający się byt, który nie zatrzymuje własnego prostopadłościanu, lub 0. Może to być uchwyt null. |
+
+Wynik: [`layout:Vec3`](types.md#vec3). Możliwe przesunięcie.
+
+## live_level_event
+
+Wysyła zdarzenie świata za pomocą `levelEvent` do graczy w pobliżu podanej pozycji.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 317 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_level_event(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t event, int32_t data, uint64_t except);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `event` | `i32` | Numer zdarzenia. |
+| `data` | `i32` | Dane zdarzenia. |
+| `except` | [`handle:player`](README.md#handles) | Gracz, którego należy pominąć przy wysyłaniu, lub 0. Może to być uchwyt null. |
+
+W razie powodzenia zwraca 0.
+
+## live_destroy_progress
+
+Pokazuje postęp niszczenia bloku za pomocą `destroyBlockProgress`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 318 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_destroy_progress(uint64_t ctx, uint64_t world, int32_t breaker, int32_t x, int32_t y, int32_t z, int32_t progress);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `breaker` | `i32` | Identyfikator niszczącego blok. Może to być sieciowe ID bytu lub własna liczba wtyczki mniejsza od 0. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `progress` | `i32` | Od 0 do 9 lub -1, aby usunąć wskaźnik postępu. |
+
+W razie powodzenia zwraca 0.
+
+## live_sound
+
+Odtwarza dźwięk na podanej pozycji dla graczy w pobliżu tak jak `Level.playSound`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 319 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_sound(uint64_t ctx, uint64_t world, uint64_t sound, uint32_t source, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, uint64_t except);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `sound` | [`handle:registry_entry`](README.md#handles) | Zdarzenie dźwiękowe. |
+| `source` | [`enum:SoundSource`](types.md#soundsource) | Ustawienie głośności, które ma wpływać na ten dźwięk. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Pozycja. |
+| `volume` | `f32` | Głośność. Wartość 1 oznacza normalną głośność. |
+| `pitch` | `f32` | Wysokość dźwięku. Wartość 1 oznacza normalną wysokość. |
+| `except` | [`handle:player`](README.md#handles) | Gracz, którego należy pominąć przy wysyłaniu, lub 0. Może to być uchwyt null. |
+
+W razie powodzenia zwraca 0.
+
+## live_particles
+
+Wyświetla cząsteczki tak jak `ServerLevel.sendParticles`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 320 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, float speed, int32_t count, uint32_t far, uint64_t only);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `particle` | `bytes` | Cząsteczka w postaci złożonego znacznika NBT bez nazwy w formacie binarnym. Zawiera `type` i opcje w formacie odczytywanym przez `/particle`. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Środek. |
+| `spread` | [`layout:Vec3`](types.md#vec3) | Rozrzut wzdłuż każdej osi. |
+| `speed` | `f32` | Prędkość cząsteczek. |
+| `count` | `i32` | Liczba cząsteczek lub 0 dla jednej cząsteczki poruszającej się zgodnie z wektorem `spread`. |
+| `far` | `bool` | Czy cząsteczki mają być widoczne dla graczy w odległości do 512 bloków zamiast 32. |
+| `only` | [`handle:player`](README.md#handles) | Jedyny gracz, który ma zobaczyć cząsteczki, lub 0 dla wszystkich graczy w pobliżu. Może to być uchwyt null. |
+
+W razie powodzenia zwraca 0.
+
+## live_game_event
+
+Powiadamia skalkowe czujniki i innych odbiorców o zdarzeniu w grze.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 321 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_game_event(uint64_t ctx, uint64_t world, const uint8_t* event_ptr, size_t event_len, const uint8_t* at_ptr, size_t at_len, uint64_t entity);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `event` | `str` | ID zdarzenia w grze. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Pozycja. |
+| `entity` | [`handle:entity`](README.md#handles) | Sprawca lub 0. Może to być uchwyt null. |
+
+W razie powodzenia zwraca 0.
+
+## live_explode
+
+Wywołuje eksplozję tak jak `Level.explode`. Eksplozja traktuje niewczytane chunki jak powietrze.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 322 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_explode(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Środek. |
+| `power` | `f32` | Siła eksplozji. Dla TNT wynosi 4. |
+| `fire` | `bool` | Czy po eksplozji ma pozostać ogień. |
+| `blocks` | [`enum:LiveExplosion`](types.md#liveexplosion) | Wpływ eksplozji na bloki. |
+| `source` | [`handle:entity`](README.md#handles) | Sprawca lub 0. Może to być uchwyt null. |
+| `damage` | `str` | ID typu obrażeń. Pomiń, aby użyć domyślnego typu obrażeń od eksplozji. |
+
+W razie powodzenia zwraca 0.
+
+## live_drops
+
+Zwraca przedmioty, które upuściłby blok zgodnie z `Block.getDrops`, bez niszczenia bloku.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 323 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_drops(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, const uint8_t* tool_ptr, size_t tool_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `state` | `u32` | Nadane w czasie działania serwera ID stanu bloku, którego zniszczenie należy zasymulować na tej pozycji. |
+| `tool` | `bytes` | Stos użyty do zniszczenia bloku lub brak stosu. |
+| `entity` | [`handle:entity`](README.md#handles) | Byt niszczący blok lub 0. Może to być uchwyt null. |
+
+Wynik: `bytes`. Stosy, każdy poprzedzony swoją długością jako `u32` w formacie little-endian.
+
+## live_loot
+
+Losuje łupy z tabeli łupów.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 324 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_loot(uint64_t ctx, uint64_t world, const uint8_t* table_ptr, size_t table_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* tool_ptr, size_t tool_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `table` | `str` | ID tabeli łupów. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Pozycja. |
+| `tool` | `bytes` | Narzędzie uwzględniane przy losowaniu w postaci stosu lub brak narzędzia. |
+| `entity` | [`handle:entity`](README.md#handles) | Byt uwzględniany przy losowaniu lub 0. Może to być uchwyt null. |
+
+Wynik: `bytes`. Stosy, każdy poprzedzony swoją długością jako `u32` w formacie little-endian.
+
+## live_light
+
+Poziom światła na podanej pozycji.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 325 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_light(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t kind);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `kind` | [`enum:LiveLight`](types.md#livelight) | Rodzaj światła. |
+
+Zwraca liczbę elementów. Poziom światła od 0 do 15.
+
+## live_biome
+
+Biom na podanej pozycji.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 326 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_biome(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Wynik: `bytes`. ID biomu.
+
+## live_survives
+
+Sprawdza za pomocą `canSurvive`, czy blok w danym stanie mógłby pozostać na podanej pozycji.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 327 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_survives(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `state` | `u32` | ID stanu bloku nadane w czasie działania serwera. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_entities
+
+Zwraca znalezione przez `Level.getEntities` byty, których bryły ograniczające stykają się z podanym prostopadłościanem, z pominięciem obserwatorów. Części smoka Endu występują po pozostałych bytach w kategorii `others`. Obsługują je funkcje `live_entity`, `live_entity_hurt`, `live_entity_attacked` i `live_explode`. Wszystkie inne funkcje traktują je jak usunięte byty.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 328 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entities(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t what, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `box` | [`layout:Aabb`](types.md#aabb) | Prostopadłościan. |
+| `what` | [`enum:LiveEntities`](types.md#liveentities) | Rodzaje bytów wskazane przez jeden lub więcej bitów. |
+
+Wynik: [`layouts:LiveEntity`](types.md#liveentity). Byty.
+
+## live_entity
+
+Bieżący stan bytu. Jeśli byt już nie istnieje, funkcja zwraca `not_found`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 329 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt, w tym również gracz. |
+
+Wynik: [`layout:LiveEntity`](types.md#liveentity). Byt.
+
+## live_entity_by_uuid
+
+Byt o podanym UUID. Może to być również gracz.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 330 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | UUID. |
+
+Wynik: [`handle:entity`](README.md#handles). Byt.
+
+## live_entity_spawn
+
+Natychmiast dodaje byt do świata tak jak `addFreshEntity`. Typ bytu zdefiniowany przez wtyczkę nie wymaga danych NBT.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 331 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_spawn(uint64_t ctx, uint64_t world, uint64_t kind, const uint8_t* at_ptr, size_t at_len, const uint8_t* nbt_ptr, size_t nbt_len, uint64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | Typ bytu. |
+| `at` | [`layout:Location`](types.md#location) | Pozycja docelowa. Pole `world` jest pomijane. |
+| `nbt` | `bytes` | Dane akceptowane przez `/summon` w postaci złożonego znacznika NBT bez nazwy w formacie binarnym lub brak danych. |
+
+Wynik: [`handle:entity`](README.md#handles). Byt.
+
+## live_item_spawn
+
+Upuszcza stos jako byt reprezentujący przedmiot.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 332 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_item_spawn(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, const uint8_t* motion_ptr, size_t motion_len, const uint8_t* stack_ptr, size_t stack_len, int32_t delay, uint64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Pozycja. |
+| `motion` | [`layout:Vec3`](types.md#vec3) | Prędkość przedmiotu. |
+| `stack` | `bytes` | Stos. |
+| `delay` | `i32` | Liczba ticków, przez które nie można podnieść przedmiotu, lub 32767, aby trwale zablokować podnoszenie. |
+
+Wynik: [`handle:entity`](README.md#handles). Byt reprezentujący przedmiot.
+
+## live_entity_remove
+
+Usuwa byt ze świata.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 333 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_remove(uint64_t ctx, uint64_t entity, uint32_t how);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt inny niż gracz. |
+| `how` | [`enum:LiveRemove`](types.md#liveremove) | Sposób usunięcia bytu. |
+
+W razie powodzenia zwraca 0.
+
+## live_entity_place
+
+Przenosi byt na podaną pozycję bez sprawdzania, co znajduje się po drodze.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 334 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_place(uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len, uint32_t how);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt, w tym również gracz. |
+| `at` | [`layout:Location`](types.md#location) | Pozycja docelowa i kierunek, w którym ma być zwrócony byt. Pole `world` musi wskazywać bieżący świat bytu lub mieć wartość 0. |
+| `how` | [`enum:LivePlace`](types.md#liveplace) | Sposób przeniesienia bytu. |
+
+W razie powodzenia zwraca 0.
+
+## live_entity_move
+
+Przesuwa byt o zadaną odległość tak jak `Entity.move`. Uwzględnia kolizje z przeszkodami, efekty bloków i skutki upadku. Przesunięcie wzdłuż każdej osi może wynosić najwyżej 1,000 bloków, a bryła ograniczająca bytu wraz z całą trasą ruchu może obejmować najwyżej 33,554,432 bloki.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 335 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_move(uint64_t ctx, uint64_t entity, uint32_t mover, const uint8_t* motion_ptr, size_t motion_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt inny niż gracz. |
+| `mover` | [`enum:LiveMover`](types.md#livemover) | Źródło ruchu bytu. |
+| `motion` | [`layout:Vec3`](types.md#vec3) | Przesunięcie. |
+
+Wynik: [`layout:Vec3`](types.md#vec3). Rzeczywiste przesunięcie.
+
+## live_entity_motion
+
+Ustawia prędkość bytu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 336 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_motion(uint64_t ctx, uint64_t entity, const uint8_t* motion_ptr, size_t motion_len, uint32_t sync);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt, w tym również gracz. |
+| `motion` | [`layout:Vec3`](types.md#vec3) | Prędkość w blokach na tick. |
+| `sync` | `bool` | Czy od razu wysłać prędkość do klientów (`hurtMarked`). |
+
+W razie powodzenia zwraca 0.
+
+## live_entity_set
+
+Ustawia jedną z właściwości liczbowych bytu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 337 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_set(uint64_t ctx, uint64_t entity, uint32_t what, double value);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt, w tym również gracz. |
+| `what` | [`enum:LiveField`](types.md#livefield) | Wybór wartości. |
+| `value` | `f64` | Nowa wartość. Jeśli właściwość ma typ logiczny (true lub false), podaj 0 lub 1. |
+
+W razie powodzenia zwraca 0.
+
+## live_entity_read
+
+Zapisane dane bytu w postaci wyświetlanej przez `/data get entity`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 338 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_read(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt, w tym również gracz. |
+
+Wynik: `bytes`. Złożony znacznik NBT bez nazwy w formacie binarnym.
+
+## live_entity_write
+
+Scala podane dane z danymi bytu tak jak `/data merge entity`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 339 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_write(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt inny niż gracz. |
+| `nbt` | `bytes` | Złożony znacznik NBT bez nazwy w formacie binarnym. |
+
+W razie powodzenia zwraca 0.
+
+## live_entity_kept
+
+Zwraca dane, które wtyczka przechowuje w bycie. W przypadku bytu typu zdefiniowanego przez tę wtyczkę są to dane z najwyższego poziomu NBT bytu, również te z `/summon`, struktur i zapisanych chunków, z wyjątkiem danych zapisywanych przez każdy byt oraz wartości synchronizowanych.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 340 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_kept(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt, w tym również gracz. |
+
+Wynik: `bytes`. Złożony znacznik NBT bez nazwy w formacie binarnym ustawiony przez `live_entity_keep` lub brak danych.
+
+## live_entity_keep
+
+Przechowuje własne dane wtyczki w bycie. Dane są zapisywane wraz z bytem. Jeśli jego typ zdefiniowała ta wtyczka, trafiają na najwyższy poziom NBT bytu. W pozostałych przypadkach trafiają pod klucz złożony z `calcite:` i ID wtyczki w polu danych niestandardowych `data`. We własnym bycie wtyczki klucze zapisywane przez każdy byt również trafiają do `data`. Klucze o nazwach takich jak pola danych synchronizowanych są pomijane, ponieważ ustawia je `live_entity_slot`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 341 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_keep(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt, w tym również gracz. |
+| `nbt` | `bytes` | Złożony znacznik NBT bez nazwy w formacie binarnym. Pomiń, aby nie przechowywać żadnych danych. |
+
+W razie powodzenia zwraca 0.
+
+## live_entity_client
+
+Ustawia dane, które od tej chwili klient otrzyma po standardowych pakietach bytu, gdy zacznie widzieć byt typu zdefiniowanego przez wtyczkę. Dane nie są zapisywane. Gracze w pobliżu nowego bytu widzą go już w chwili dodania przez `live_entity_spawn`. Pobierz ich listę za pomocą `live_watchers` i samodzielnie wyślij im dane.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 342 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_client(uint64_t ctx, uint64_t entity, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt. |
+| `channel` | `str` | Kanał do wysyłania niestandardowych danych. |
+| `payload` | `bytes` | Przesyłane dane. |
+
+W razie powodzenia zwraca 0.
+
+## live_entity_slot
+
+Ustawia slot synchronizowanych danych bytu typu zdefiniowanego przez wtyczkę.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 343 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_slot(uint64_t ctx, uint64_t entity, uint32_t slot, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt. |
+| `slot` | `u32` | Indeks slotu w polu `data` typu bytu, liczony od 0. |
+| `value` | `bytes` | Wartość zapisana w formacie używanym przez kodek slotu do transmisji sieciowej. |
+
+W razie powodzenia zwraca 0.
+
+## live_entity_hurt
+
+Zadaje bytowi obrażenia tak jak `hurtServer`. Funkcje obsługi zdarzenia `entity_damage` w innych wtyczkach mogą je zmienić lub anulować, o ile mechanizmy ochrony tych wtyczek nie zablokowały ich wcześniej. W przypadku bytu typu zdefiniowanego przez wtyczkę funkcja zamiast tego uruchamia jego wywołanie zwrotne `hurt`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 344 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_hurt(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, float amount, uint64_t source, uint64_t direct);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt, w tym również gracz. |
+| `damage` | `str` | ID typu obrażeń. |
+| `amount` | `f32` | Wielkość obrażeń. |
+| `source` | [`handle:entity`](README.md#handles) | Sprawca obrażeń lub 0. Może to być uchwyt null. |
+| `direct` | [`handle:entity`](README.md#handles) | Byt, który zadał cios, lub 0. Może to być uchwyt null. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_entity_ride
+
+Sprawia, że jeden byt staje się pasażerem drugiego, tak jak w `startRiding`. Zwraca false, jeśli się to nie udało, np. gdy inna wtyczka chroni którykolwiek z bytów. Nawet wtedy pasażer może zsiąść.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 345 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_ride(uint64_t ctx, uint64_t entity, uint64_t vehicle, uint32_t force);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt, w tym również gracz. |
+| `vehicle` | [`handle:entity`](README.md#handles) | Pojazd lub 0, aby zsiąść. Może to być uchwyt null. |
+| `force` | `bool` | Czy pozwolić bytowi wsiąść, nawet gdy sam nie mógłby tego zrobić. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_entity_riders
+
+Byty jadące na danym bycie w kolejności pasażerów.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 346 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_riders(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt. |
+
+Wynik: `bytes`. Ich uchwyty, każdy jako `u64` w formacie little-endian.
+
+## live_entity_stack
+
+Zwraca przedmioty trzymane lub noszone przez byt albo stos, który byt reprezentuje lub wyświetla.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 347 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_stack(uint64_t ctx, uint64_t entity, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt. |
+| `slot` | [`enum:LiveSlot`](types.md#liveslot) | Położenie stosu. |
+
+Wynik: `bytes`. Stos lub brak stosu.
+
+## live_entity_stack_set
+
+Ustawia przedmioty trzymane lub noszone przez byt albo stos, który byt reprezentuje lub wyświetla. Gracze, którzy widzą byt, od razu otrzymują aktualizację.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 348 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_stack_set(uint64_t ctx, uint64_t entity, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt. |
+| `slot` | [`enum:LiveSlot`](types.md#liveslot) | Położenie stosu. |
+| `stack` | `bytes` | Stos lub brak stosu. |
+
+W razie powodzenia zwraca 0.
+
+## live_watchers
+
+Gracze, którzy widzą dany byt.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 349 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_watchers(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt. Gracz widzi również siebie. |
+
+Wynik: `bytes`. Ich uchwyty, każdy jako `u64` w formacie little-endian.
+
+## live_chunk_watchers
+
+Gracze, którzy widzą dany chunk.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 350 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_chunk_watchers(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `chunk_x` | `i32` | Współrzędna X chunka. |
+| `chunk_z` | `i32` | Współrzędna Z chunka. |
+
+Wynik: `bytes`. Ich uchwyty, każdy jako `u64` w formacie little-endian.
+
+## live_player
+
+Bieżący stan gracza.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 351 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_player(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+
+Wynik: [`layout:LivePlayer`](types.md#liveplayer). Gracz.
+
+## live_player_stack
+
+Stos w ekwipunku gracza.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 352 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_player_stack(uint64_t ctx, uint64_t player, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `slot` | `u32` | Numer slotu. Sloty od 0 do 35 tworzą ekwipunek, począwszy od paska szybkiego dostępu. Sloty od 36 do 39 odpowiadają kolejno stopom, nogom, tułowiowi i głowie, a 40 drugiej ręce. |
+
+Wynik: `bytes`. Stos lub brak stosu.
+
+## live_player_stack_set
+
+Ustawia stos w ekwipunku gracza.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 353 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_player_stack_set(uint64_t ctx, uint64_t player, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `slot` | `u32` | Slot zgodnie z numeracją w `live_player_stack`. |
+| `stack` | `bytes` | Stos lub brak stosu. |
+
+W razie powodzenia zwraca 0.
+
+## live_player_give
+
+Umieszcza stos w ekwipunku gracza za pomocą `Inventory.add`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 354 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_player_give(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, uint32_t drop, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `stack` | `bytes` | Stos. |
+| `drop` | `bool` | Czy upuścić u stóp gracza przedmioty, które się nie zmieściły. |
+
+Wynik: `bytes`. Stos przedmiotów, które się nie zmieściły i nie zostały upuszczone, lub brak stosu.
+
+## live_player_cooldown
+
+Odczytuje i ustawia czas, przez który gracz nie może użyć przedmiotu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 355 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_player_cooldown(uint64_t ctx, uint64_t player, uint32_t item, int32_t ticks);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `item` | `u32` | ID przedmiotu nadane w czasie działania serwera. |
+| `ticks` | `i32` | Liczba ticków od teraz lub -1, aby pozostawić czas bez zmian. |
+
+Zwraca liczbę elementów. Liczba ticków, które pozostały przed wywołaniem funkcji.
+
+## live_player_grant
+
+Zalicza graczowi kryterium postępu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 356 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_player_grant(uint64_t ctx, uint64_t player, const uint8_t* advancement_ptr, size_t advancement_len, const uint8_t* criterion_ptr, size_t criterion_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `advancement` | `str` | ID postępu. |
+| `criterion` | `str` | Kryterium. Pomiń, aby zaliczyć wszystkie kryteria. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_player_stat_add
+
+Zwiększa wartość statystyki gracza.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 357 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_player_stat_add(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, int32_t amount);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `kind` | `str` | Typ statystyki, np. `minecraft:used`. |
+| `name` | `str` | Co zlicza statystyka, np. `minecraft:stick`. |
+| `amount` | `i32` | Wartość do dodania. |
+
+W razie powodzenia zwraca 0.
+
+## live_player_using
+
+Rozpoczyna lub przerywa używanie przez gracza trzymanego przedmiotu. Używanie trwa przez czas określony dla przedmiotu, a jeśli przedmiot nie ma określonego czasu użycia, do chwili, gdy wtyczka je przerwie.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 358 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_player_using(uint64_t ctx, uint64_t player, uint32_t hand, uint32_t on);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `hand` | `u32` | 0 oznacza główną rękę, a 1 drugą. |
+| `on` | `bool` | Czy rozpocząć używanie przedmiotu. |
+
+W razie powodzenia zwraca 0.
+
+## live_menu_open
+
+Otwiera graczowi menu wtyczki i zamyka poprzednie menu. Jeśli podano tytuł, a klient gracza nie zna typu menu, funkcja zwraca `unsupported`. Wtyczka otrzymuje informacje o działaniach gracza w menu w postaci wywołań `menu_click`, `menu_button` i `menu_close` w trybie live.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 359 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_menu_open(uint64_t ctx, uint64_t player, uint64_t menu, const uint8_t* title_ptr, size_t title_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `menu` | [`handle:registry_entry`](README.md#handles) | Typ menu. |
+| `title` | `bytes` | Tytuł w postaci komponentu tekstowego NBT bez nazwy w formacie binarnym. Jeśli wtyczka wysyła własny pakiet, pomiń tytuł, aby serwer nie wysyłał pakietu. |
+
+Zwraca liczbę elementów. Numer okna.
+
+## live_menu_slots
+
+Określa całą zawartość otwartego przez gracza menu wtyczki. Klient otrzymuje tylko te dane, których jeszcze nie ma.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 360 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_menu_slots(uint64_t ctx, uint64_t player, const uint8_t* stacks_ptr, size_t stacks_len, const uint8_t* carried_ptr, size_t carried_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `stacks` | `bytes` | Stos z każdego slotu poprzedzony swoją długością jako `u32` w formacie little-endian. |
+| `carried` | `bytes` | Stos na kursorze lub brak stosu. |
+
+W razie powodzenia zwraca 0.
+
+## live_menu_slot
+
+Wysyła jeden stos z otwartego przez gracza menu wtyczki.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 361 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_menu_slot(uint64_t ctx, uint64_t player, int32_t slot, const uint8_t* stack_ptr, size_t stack_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `slot` | `i32` | Slot lub -1 dla kursora. |
+| `stack` | `bytes` | Stos lub brak stosu. |
+
+W razie powodzenia zwraca 0.
+
+## live_menu_number
+
+Wysyła jedną z wartości liczbowych otwartego przez gracza menu wtyczki (`ContainerData`).
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 362 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_menu_number(uint64_t ctx, uint64_t player, uint32_t index, int32_t value);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `index` | `u32` | Wybór wartości. |
+| `value` | `i32` | Liczba od -32768 do 32767. |
+
+W razie powodzenia zwraca 0.
+
+## live_menu_close
+
+Zamyka otwarte przez gracza menu wtyczki bez wywoływania `menu_close` w trybie live.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 363 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_menu_close(uint64_t ctx, uint64_t player);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+
+W razie powodzenia zwraca 0.
+
+## live_container
+
+Pojemnik powiązany z blokiem na podanej pozycji, np. skrzynia. W przypadku podwójnej skrzyni obejmuje obie połowy. Jeśli nie ma tam pojemnika, funkcja zwraca `not_found`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 364 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_container(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Zwraca liczbę elementów. Liczba slotów.
+
+## live_container_read
+
+Zawartość slotów pojemnika.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 365 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_container_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Wynik: `bytes`. Dla każdego zajętego slotu kolejno jego numer i długość stosu jako wartości `u32` w formacie little-endian, a następnie sam stos.
+
+## live_container_set
+
+Ustawia zawartość slotu pojemnika i powiadamia obserwatorów. Funkcja zwraca `conflict`, jeśli inna wtyczka chroni pojemnik lub dowolną połowę podwójnej skrzyni.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 366 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_container_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `slot` | `u32` | Slot. |
+| `stack` | `bytes` | Stos lub brak stosu. |
+
+W razie powodzenia zwraca 0.
+
+## live_container_side
+
+Sloty pojemnika dostępne z danej strony.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 367 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_container_side(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | Strona bloku. 0 oznacza dół, 1 górę, 2 północ, 3 południe, 4 zachód, 5 wschód. |
+
+Wynik: `bytes`. Numer każdego slotu jako `u32` w formacie little-endian.
+
+## live_container_may
+
+Sprawdza, czy można włożyć stos do slotu pojemnika lub go z niego wyjąć.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 368 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_container_may(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len, uint32_t side, uint32_t take);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `slot` | `u32` | Slot. |
+| `stack` | `bytes` | Stos. |
+| `side` | `u32` | Strona, przez którą przechodzi stos, lub 6, jeśli nie określono strony. |
+| `take` | `bool` | Czy chodzi o wyjęcie stosu. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_tag
+
+Zawartość tagu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 369 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_tag(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `registry` | `str` | Rejestr, np. `minecraft:item`. |
+| `tag` | `str` | ID tagu bez znaku `#`. |
+
+Wynik: `bytes`. ID poszczególnych wpisów nadane w czasie działania serwera, każde jako `u32` w formacie little-endian, w kolejności wpisów w tagu.
+
+## live_resources
+
+Pliki z paczek danych w podanym folderze i jego podfolderach.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 370 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_resources(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `folder` | `str` | Folder w każdej przestrzeni nazw, np. `recipe` lub `recipe/crafting`. |
+
+Wynik: `bytes`. Posortowane ID plików wraz z folderem i rozszerzeniem, np. `create:recipe/crafting/shaft.json`, każde zakończone bajtem zerowym.
+
+## live_resource
+
+Plik z paczki danych o najwyższym priorytecie spośród paczek zawierających ten plik.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 371 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_resource(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `id` | `str` | Plik o nazwie zwracanej przez `live_resources`. |
+
+Wynik: `bytes`. Zawartość pliku.
+
+## live_item
+
+Domyślne komponenty przedmiotu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 372 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_item(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `item` | `u32` | ID przedmiotu nadane w czasie działania serwera. |
+
+Wynik: `bytes`. Złożony znacznik NBT bez nazwy w formacie binarnym, w którym kluczem każdego komponentu jest jego ID, tak jak w paczkach danych.
+
+## live_burn_time
+
+Czas spalania przedmiotu jako paliwa w piecu lub 0, jeśli przedmiot nie jest paliwem.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 373 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_burn_time(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `stack` | `bytes` | Stos. |
+
+Zwraca liczbę elementów. Liczba ticków.
+
+## live_act
+
+Wykonuje bez udziału gracza czynność, jaką gracz wykonałby ze stosem w ręce. Może użyć przedmiotu, zniszczyć nim blok lub uderzyć byt. Z funkcji obsługi innych wtyczek wywołuje tylko te dla zdarzeń `entity_damage` i `entity_heal`. Jeśli inne wtyczki chronią cel przed zmianami wprowadzanymi przez wtyczki, funkcja niczego nie zmienia i zwraca 0 oraz niezmieniony stos. Czynność nie wpływa na statystyki ani postępy, zabite byty nie dają doświadczenia, a wykonawca nie przeszkadza w stawianiu bloku. Użycie lub zniszczenie bloku wtyczki nie wywołuje dla niego `use`, `before_break` ani `break`. Czynność wymagająca czasu, np. jedzenie lub napinanie łuku, jedynie się rozpoczyna. Funkcja zwraca wtedy 1 i niezmieniony stos. Przedmioty upuszczone przez zniszczony blok lub zabitego moba pozostają w świecie gry. Zdarzenie `living_drops` następuje po zakończeniu wywołania.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 374 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `act` | [`layout:LiveAct`](types.md#liveact) | Rodzaj czynności, miejsce jej wykonania i wykonawca. |
+| `stack` | `bytes` | Stos w głównej ręce lub brak stosu. |
+
+Wynik: `bytes`. Wynik czynności. Najpierw 1 jako `u32` w formacie little-endian, jeśli czynność odniosła skutek, w przeciwnym razie 0. Następnie długość stosu pozostałego w ręce i sam stos, a dalej w tym samym formacie każdy stos, który trafiłby do ekwipunku gracza.
+
+## live_stack_encode
+
+Koduje stos w formacie używanym w pakietach gry (`ItemStack.OPTIONAL_STREAM_CODEC`), aby można go było umieścić w przesyłanych danych.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 375 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_stack_encode(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `stack` | `bytes` | Stos. |
+
+Wynik: `bytes`. Bajty reprezentujące stos w pakiecie.
+
+## live_stack_decode
+
+Odczytuje stos w formacie używanym w pakietach gry. Jeśli ciąg bajtów nie zaczyna się od stosu, funkcja zwraca `bad_argument`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 376 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_stack_decode(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `data` | `bytes` | Ciąg bajtów, który może zawierać dodatkowe dane po stosie. |
+
+Wynik: `bytes`. Liczba bajtów zajętych przez stos jako `u32` w formacie little-endian, a następnie sam stos.
+
+## live_stack_json
+
+Odczytuje stos z danych JSON w formacie używanym w paczkach danych, np. do zapisu wyniku receptury. Format obejmuje pola `id`, `count` i `components`. Jeśli odczyt się nie powiedzie, funkcja zwraca `bad_argument`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 377 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_stack_json(uint64_t ctx, const uint8_t* json_ptr, size_t json_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `json` | `str` | Dane JSON. |
+
+Wynik: `bytes`. Stos.
+
+## live_may_build
+
+Sprawdza za pomocą `mayInteract`, czy gracz może zmienić blok na podanej pozycji w swoim świecie. Pozycja musi leżeć poza strefą ochrony miejsca odrodzenia, chyba że gracz jest operatorem. Musi też leżeć w granicach świata i żadna wtyczka nie może blokować tam graczowi stawiania ani niszczenia bloków przez `world_guards_set`. Funkcja pomija tryb gry gracza. Do jego sprawdzenia służy `live_may_use`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 378 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_may_build(uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_craft
+
+Ustala, co można wytworzyć z przedmiotów w siatce wytwarzania. Uwzględnia też specjalne receptury gry, np. fajerwerki, barwienie i naprawy. Jeśli nic nie można wytworzyć, funkcja zwraca `not_found`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 379 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_craft(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat, z którego receptura mapy odczytuje dane map. |
+| `width` | `u32` | Szerokość siatki od 1 do 16. |
+| `height` | `u32` | Wysokość siatki od 1 do 16. |
+| `grid` | `bytes` | Stosy z siatki wiersz po wierszu. Każdy stos poprzedza jego długość jako `u32` w formacie little-endian. |
+
+Wynik: `bytes`. ID receptury poprzedzone długością jako `u32` w formacie little-endian, następnie w tym samym formacie wynik wytwarzania, a dalej dla każdego slotu siatki to, co po jednokrotnym użyciu receptury zastępuje pobrany przedmiot. Jeśli przedmiot został całkowicie zużyty, wartość jest pusta.
+
+## live_player_stacks
+
+Wszystkie stosy w ekwipunku gracza.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 380 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_player_stacks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+
+Wynik: `bytes`. Stosy ze slotów od 0 do 40 zgodnie z numeracją w `live_player_stack`, każdy poprzedzony swoją długością jako `u32` w formacie little-endian.
+
+## live_block_shape
+
+Zwraca stan, jaki przyjąłby blok na podanej pozycji po zmianie kształtu sąsiedniego bloku zgodnie z `updateShape`. Funkcja nie zmienia stanu, ale blok może jak zwykle zaplanować tick na tej pozycji.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 381 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_block_shape(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint32_t side);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `state` | `u32` | Stan bloku. |
+| `side` | `u32` | Strona, po której znajduje się sąsiedni blok. 0 oznacza dół, 1 górę, 2 północ, 3 południe, 4 zachód, 5 wschód. |
+
+Zwraca liczbę elementów. Wynikowy stan bloku.
+
+## live_block_entity_client
+
+Dane dowolnego bytu blokowego wysyłane do klientów. Obejmują wynik `getUpdateTag` wraz z `id` bytu. Jeśli nie ma tam bytu blokowego, funkcja zwraca `not_found`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 382 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_block_entity_client(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Wynik: `bytes`. Złożony znacznik NBT bez nazwy.
+
+## live_portal_exit
+
+Zwraca miejsce, do którego prowadzi przejście przez wskazany blok portalu do Netheru. Serwer musi wczytać chunki i utworzyć portal po drugiej stronie, jeśli go tam nie ma. Nie może tego zrobić w trakcie wywołania, więc pierwsze wywołanie zwraca `conflict` i zleca ustalenie miejsca wyjścia pod koniec ticka, przed `tick_end`. Przez kolejne 100 ticków ponowienie tego samego wywołania zwraca wynik. Jeśli portal donikąd nie prowadzi, funkcja zwraca `not_found`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 383 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_portal_exit(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat, w którym znajduje się portal. |
+| `x` | `i32` | Współrzędna X bloku portalu. |
+| `y` | `i32` | Współrzędna Y. |
+| `z` | `i32` | Współrzędna Z. |
+| `side` | `u32` | Kierunek, w którym patrzy byt wchodzący do portalu. 2 oznacza północ, 3 południe, 4 zachód, 5 wschód. |
+
+Wynik: [`layout:LivePortalExit`](types.md#liveportalexit). Miejsce wyjścia z portalu.
+
+## live_entity_effect
+
+Natychmiast nadaje żywemu bytowi, w tym graczowi, efekt za pomocą `addEffect` lub usuwa jeden albo wszystkie efekty za pomocą `removeEffect` i `removeAllEffects`. Zwraca informację, czy efekty bytu się zmieniły.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 384 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_effect(uint64_t ctx, uint64_t entity, const uint8_t* effect_ptr, size_t effect_len, int32_t ticks, int32_t amplifier, uint32_t flags);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt. |
+| `effect` | `str` | ID efektu. Pomiń, aby usunąć wszystkie efekty, gdy `ticks` wynosi 0. |
+| `ticks` | `i32` | Czas trwania efektu. Wartość -1 oznacza efekt bezterminowy, a 0 usuwa efekt. |
+| `amplifier` | `i32` | Poziom efektu pomniejszony o jeden, od 0 do 255. |
+| `flags` | `u32` | Bit 1 oznacza efekt otoczenia, np. z magicznej latarni, 2 cząsteczki, a 4 ikonę. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_fluid_tick
+
+Planuje tick płynu na podanej pozycji lub usuwa oczekujące tam ticki płynu. Jeśli nie ma tam płynu, nic się nie dzieje. Gdy inna wtyczka chroni tę pozycję, funkcja zwraca `conflict`, chyba że znajdujący się tam blok należy do wtyczki wywołującej funkcję.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 385 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_fluid_tick(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t delay);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `delay` | `i32` | Liczba ticków opóźnienia lub -1, aby usunąć oczekujące ticki. |
+
+W razie powodzenia zwraca 0.
+
+## live_scores
+
+Wyniki dla danego celu na tablicy wyników. Jeśli taki cel nie istnieje, funkcja zwraca `not_found`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 386 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_scores(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `objective` | `str` | Nazwa celu. |
+
+Wynik: `bytes`. Tytuł celu w postaci komponentu tekstowego NBT bez nazwy, poprzedzony długością jako `u32` w formacie little-endian. Następnie dla każdego wyniku nazwa gracza lub UUID bytu, do którego należy wynik, poprzedzone długością w tym samym formacie, oraz wynik jako `i32` w formacie little-endian.
+
+## live_objective_add
+
+Dodaje cel do tablicy wyników. Jeśli cel o tej nazwie już istnieje, funkcja zwraca false i pozostawia go bez zmian. Jeśli kryterium jest nieznane, zwraca `not_found`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 387 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_objective_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* criterion_ptr, size_t criterion_len, const uint8_t* title_ptr, size_t title_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `name` | `str` | Nazwa celu. |
+| `criterion` | `str` | Kryterium zliczania. Użyj `dummy`, jeśli wynik będzie ustawiany wyłącznie ręcznie. |
+| `title` | `bytes` | Tytuł celu w postaci komponentu tekstowego NBT bez nazwy. Pomiń, aby użyć nazwy celu. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_score_set
+
+Ustawia wynik. Jeśli taki cel nie istnieje, funkcja zwraca `not_found`. Zwraca `conflict`, jeśli gra sama zlicza kryterium celu, np. `health`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 388 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_score_set(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, int32_t value);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `objective` | `str` | Nazwa celu. |
+| `holder` | `str` | Właściciel wyniku. Może to być nazwa gracza lub dowolny inny tekst. |
+| `value` | `i32` | Wynik. |
+
+W razie powodzenia zwraca 0.
+
+## live_player_stat_value
+
+Odczytuje statystykę gracza. Jeśli statystyka nie zliczyła jeszcze żadnego zdarzenia, zwraca 0. Jeśli jest nieznana, zwraca `not_found`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 389 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_player_stat_value(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `kind` | `str` | Typ statystyki, np. `minecraft:custom` lub `minecraft:used`. |
+| `name` | `str` | Co zlicza statystyka. |
+
+Zwraca liczbę elementów. Wartość statystyki.
+
+## live_text_resolve
+
+Za pomocą `ComponentUtils.resolve` zastępuje w komponencie tekstowym odwołania do wyników, selektory i odwołania do danych NBT odpowiadającymi im wartościami, tak jak zrobiłby to blok poleceń na podanej pozycji. Jeśli któregoś elementu nie da się odczytać, funkcja zwraca `bad_argument`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 390 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_text_resolve(uint64_t ctx, uint64_t world, const uint8_t* text_ptr, size_t text_len, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `text` | `bytes` | Tekst w postaci komponentu tekstowego NBT bez nazwy. |
+| `x` | `i32` | Współrzędna X bloku, dla którego przetwarzany jest tekst. |
+| `y` | `i32` | Współrzędna Y. |
+| `z` | `i32` | Współrzędna Z. |
+
+Wynik: `bytes`. Tekst w postaci komponentu tekstowego NBT bez nazwy.
+
+## live_entity_level
+
+Przenosi byt, w tym gracza, na podaną pozycję w innym świecie za pomocą `teleportTo`. Byt zsiada ze swojego pojazdu i zabiera wszystkich własnych pasażerów. Po przeniesieniu przez pewien czas nie może korzystać z portalu (`setPortalCooldown`). Funkcja zwraca `not_found`, jeśli docelowy chunk nie jest w pełni wczytany, lub `conflict`, jeśli wtyczka blokuje teleportację gracza albo byt już jest w docelowym świecie.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 391 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_level(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* at_ptr, size_t at_len, uint64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt. |
+| `world` | [`handle:world`](README.md#handles) | Świat docelowy. |
+| `at` | [`layout:Location`](types.md#location) | Pozycja docelowa. Pole `world` jest pomijane. |
+
+Wynik: [`handle:entity`](README.md#handles). Byt w świecie docelowym. Nie używaj już poprzedniego uchwytu. Zachowuje on ważność tylko w przypadku gracza.
+
+## live_entity_box
+
+Ustawia bryłę ograniczającą bytu typu zdefiniowanego przez wtyczkę za pomocą `setBoundingBox`. Do następnej zmiany bryła porusza się razem z bytem i zachowuje stałe położenie względem niego. Tak jak w podstawowej wersji gry, wyszukiwanie bytów w prostopadłościanie odnajduje ten byt tylko wtedy, gdy jego pozycja znajduje się w odległości najwyżej 2 bloków od sekcji o boku 16 bloków, z którymi styka się przeszukiwany prostopadłościan. Bryła nie jest zapisywana.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 392 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_box(uint64_t ctx, uint64_t entity, const uint8_t* box_ptr, size_t box_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt. |
+| `box` | [`layout:Aabb`](types.md#aabb) | Prostopadłościan we współrzędnych świata, obejmujący najwyżej 33,554,432 bloki. |
+
+W razie powodzenia zwraca 0.
+
+## live_entity_seat
+
+Ustawia pozycję stóp pasażera na bycie typu zdefiniowanego przez wtyczkę, zastępując domyślną pozycję siedzenia. Jeśli pasażer już jedzie, trafia w to miejsce od razu, a następnie w każdym ticku aż do kolejnej zmiany pozycji lub zejścia z pojazdu. Dla przyszłego pasażera ustaw pozycję przed wywołaniem `live_entity_ride`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 393 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_seat(uint64_t ctx, uint64_t vehicle, uint64_t rider, const uint8_t* offset_ptr, size_t offset_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `vehicle` | [`handle:entity`](README.md#handles) | Pojazd, którym pasażer jedzie lub do którego zaraz wsiądzie. |
+| `rider` | [`handle:entity`](README.md#handles) | Pasażer, w tym również gracz. |
+| `offset` | [`layout:Vec3`](types.md#vec3) | Przesunięcie od pozycji pojazdu do stóp pasażera, bez obrotu wraz z pojazdem i bez odejmowania przesunięcia wynikającego ze sposobu mocowania pasażera. |
+
+W razie powodzenia zwraca 0.
+
+## live_entity_held
+
+Zwraca przesunięcie od stóp pasażera do punktu mocowania go do pojazdu zgodnie z `getVehicleAttachmentPoint`, z uwzględnieniem obrotu. Odejmij to przesunięcie od pozycji siedzenia, aby uzyskać pozycję stóp.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 394 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_held(uint64_t ctx, uint64_t rider, uint64_t vehicle, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `rider` | [`handle:entity`](README.md#handles) | Pasażer, w tym również gracz. |
+| `vehicle` | [`handle:entity`](README.md#handles) | Pojazd, którym pasażer jedzie lub ma jechać. |
+
+Wynik: [`layout:Vec3`](types.md#vec3). Przesunięcie.
+
+## live_entity_spawn_data
+
+Określa, co zamiast `add_entity` otrzymują klienci znający typ bytu wtyczki, gdy zaczynają go widzieć. Jest to niestandardowy komunikat zawierający treść `add_entity` z ID bytu na początku, a następnie podane tu dane. Komunikat nie jest zapisywany. Gracze w pobliżu bytu dodanego przez `live_entity_spawn` otrzymują jego pakiety po zakończeniu wywołania w trybie live, przed innymi danymi wysyłanymi w tym wywołaniu. Dlatego ustaw komunikat zaraz po dodaniu bytu. Gracze, którzy już widzą byt, niczego nie otrzymują.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 395 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_spawn_data(uint64_t ctx, uint64_t entity, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len, uint32_t when_seen);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt. |
+| `channel` | `str` | Kanał danych niestandardowych. Pomiń, aby przywrócić `add_entity`. |
+| `payload` | `bytes` | Dane następujące po treści `add_entity`. |
+| `when_seen` | `bool` | Czy pobierać dane za pomocą wywołania `entity_seen` w trybie live za każdym razem, gdy gracz zaczyna widzieć byt. W takim przypadku podane tu dane są przeznaczone tylko dla graczy, którzy zobaczą byt przed końcem bieżącego wywołania w trybie live, i mogą być puste. |
+
+W razie powodzenia zwraca 0.
+
+## live_entity_numbered
+
+Byt o podanym sieciowym ID w danym świecie, w tym również gracz, zgodnie z `Level.getEntity`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 396 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_numbered(uint64_t ctx, uint64_t world, int32_t id, uint64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `id` | `i32` | Sieciowe ID. |
+
+Wynik: [`handle:entity`](README.md#handles). Byt.
+
+## live_entity_extra
+
+Dodaje bytowi, który nie należy do wtyczki, synchronizowaną wartość za ostatnią wartością zdefiniowaną dla jego klasy w podstawowej wersji gry, podobnie jak `defineId` w modzie. Może też zaktualizować tę wartość. Jeśli wartość się zmieniła, pod koniec ticka trafia w osobnym pakiecie do graczy, którzy widzą byt, w tym do samego gracza, którego dotyczy. Otrzymują ją również gracze, którzy zobaczą byt później. Dane trafiają tylko do klientów obsługujących typy bytów, przedmioty lub bloki wtyczki. Wartość nie jest zapisywana, a po przeniesieniu do innego świata byt jest traktowany jako nowy.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 397 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_extra(uint64_t ctx, uint64_t entity, uint32_t place, uint32_t serializer, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt, w tym również gracz. |
+| `place` | `u32` | Indeks wartości. Wartość 0 wskazuje pierwszą po ostatniej wartości zdefiniowanej dla tej klasy w podstawowej wersji gry. |
+| `serializer` | `u32` | Sieciowe ID serializatora zgodnie z numeracją klientów. |
+| `value` | `bytes` | Wartość zapisana przez serializator. Pomiń, aby zakończyć jej wysyłanie. Klienci, którzy już otrzymali wartość, zachowają ją. |
+
+W razie powodzenia zwraca 0.
+
+## live_entity_watch
+
+Włącza dodatkowe wywołania w trybie live dla danego typu bytów z podstawowej wersji gry. Może to być typ moba, wagonika lub łodzi albo typ reprezentujący upuszczone przedmioty. Ustawienie obowiązuje do końca działania instancji. Po zakończeniu tego wywołania wtyczka otrzyma `entity_load` także dla już istniejących bytów.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 398 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_watch(uint64_t ctx, uint64_t kind, uint32_t what);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `kind` | [`handle:registry_entry`](README.md#handles) | Typ bytu z podstawowej wersji gry. |
+| `what` | `u32` | Bity `LiveWatch` lub 0, aby wyłączyć wszystkie. |
+
+W razie powodzenia zwraca 0.
+
+## live_block_projectile
+
+Wywołuje standardową reakcję bloku na trafienie pociskiem za pomocą `onProjectileHit`. Na przykład dzwon dzwoni, a kwiat refrenusu pęka. Zwraca informację, czy dany rodzaj bloku reaguje na trafienie pociskiem. Z pocisku odczytuje jego prędkość, typ i to, czy płonie. Żadna wtyczka nie otrzymuje powiadomienia ani przez `projectile_hit`, ani przez wywołanie zwrotne.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 399 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_block_projectile(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, const uint8_t* at_ptr, size_t at_len, uint64_t projectile, uint64_t owner);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | Współrzędna X bloku. |
+| `y` | `i32` | Współrzędna Y. |
+| `z` | `i32` | Współrzędna Z. |
+| `side` | `u32` | Trafiona ściana bloku. 0 oznacza dół, 1 górę, 2 północ, 3 południe, 4 zachód, 5 wschód. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Miejsce trafienia. |
+| `projectile` | [`handle:entity`](README.md#handles) | Pocisk w tym świecie. |
+| `owner` | [`handle:entity`](README.md#handles) | Właściciel pocisku według `getOwner` lub 0. Może to być uchwyt null. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_entity_attacked
+
+Stosuje dodatkowe skutki zadania obrażeń innemu bytowi przez żywy byt. Za pomocą `setLastHurtMob` oznacza ofiarę jako ostatni byt zraniony przez napastnika, dzięki czemu atakują ją jego oswojone wilki. Za pomocą `EnchantmentHelper.doPostAttackEffects` aktywuje zaklęcia na wyposażeniu ofiary i przedmiotach trzymanych przez napastnika. Na przykład Ciernie zadają napastnikowi obrażenia w odwecie. Wywołaj tę funkcję po `live_entity_hurt`, jeśli zwróciła ona 1.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 400 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_attacked(uint64_t ctx, uint64_t victim, uint64_t attacker, uint64_t direct, const uint8_t* damage_ptr, size_t damage_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `victim` | [`handle:entity`](README.md#handles) | Byt, który otrzymał obrażenia. |
+| `attacker` | [`handle:entity`](README.md#handles) | Sprawca obrażeń lub 0. Może to być uchwyt null. |
+| `direct` | [`handle:entity`](README.md#handles) | Bezpośrednie źródło obrażeń w świecie ofiary, np. pocisk, lub 0, jeśli obrażenia zadał bezpośrednio napastnik. Może to być uchwyt null. |
+| `damage` | `str` | ID typu obrażeń. |
+
+W razie powodzenia zwraca 0.
+
+## live_entity_event
+
+Wysyła zdarzenie bytu do graczy, którzy go widzą, w tym do gracza, którego zdarzenie dotyczy, za pomocą `broadcastEntityEvent`. Na przykład zdarzenie 46 wyświetla cząsteczki teleportacji. Na zdarzenie reagują tylko klienci.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 401 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_event(uint64_t ctx, uint64_t entity, uint32_t event);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt. |
+| `event` | `u32` | Numer zdarzenia od 0 do 127. |
+
+W razie powodzenia zwraca 0.
+
+## live_tree
+
+Zwraca drzewo, które wyrosłoby z sadzonki na tej pozycji, bez zmieniania bloków w świecie gry. Symulacja odbywa się w osobnym świecie. Całe podłoże tworzą kopie bloku spod sadzonki, przy czym każdy blok z tagiem `#minecraft:dirt` zastępuje zwykła ziemia. Z 8 sąsiednich pozycji kopiowane są tylko sadzonki tego samego gatunku. Resztę wypełnia powietrze. Symulacja korzysta z generatora liczb losowych świata i zmienia jego stan tak, jakby drzewo rzeczywiście wyrosło. Nigdzie nie umieszcza bielicy. Pierwsze wywołanie w danym świecie trwa dłużej, ponieważ wymaga utworzenia generatora drzew.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 402 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_tree(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | Współrzędna X sadzonki. |
+| `y` | `i32` | Współrzędna Y. |
+| `z` | `i32` | Współrzędna Z. |
+| `state` | `u32` | ID stanu bloku sadzonki nadane w czasie działania serwera. |
+
+Wynik: `bytes`. Każdy blok umieszczony podczas wzrostu drzewa w swoim końcowym stanie. Wpis zawiera współrzędne X, Y i Z względem sadzonki, każdą jako `i32` w formacie little-endian, oraz stan bloku jako `u32` w formacie little-endian. W miejscach sadzonek, z których wyrosło drzewo, zwracane jest powietrze. Jeśli drzewo nie wyrosło, wynik jest pusty.
+
+## live_entity_through
+
+Pozwala bytowi przenikać przez blok, wyłączając kolizje z nim. Ustawienie może dotyczyć tylko jednego bloku naraz i nie jest zapisywane.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 403 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_through(uint64_t ctx, uint64_t entity, int32_t x, int32_t y, int32_t z, uint32_t on);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt, w tym również gracz. |
+| `x` | `i32` | Współrzędna X bloku. |
+| `y` | `i32` | Współrzędna Y. |
+| `z` | `i32` | Współrzędna Z. |
+| `on` | `bool` | Wartość false przywraca kolizje ze wszystkimi blokami niezależnie od pozycji poprzednio wskazanego bloku. |
+
+W razie powodzenia zwraca 0.
+
+## live_dispense
+
+Wystrzeliwuje jeden przedmiot ze stosu tak, jak zrobiłby to dozownik na tej pozycji zgodnie z `minecraft:dispense_behavior` przedmiotu. Odtwarza dźwięk i dym dozownika, nawet jeśli go tam nie ma. Zwraca `not_found`, jeśli okoliczne chunki nie są wczytane, lub `conflict`, jeśli inna wtyczka chroni pozycję przed dozownikiem. W przypadku przedmiotów wtyczki funkcja nie pyta jej o sposób użycia.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 404 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_dispense(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | Współrzędna X dozownika. |
+| `y` | `i32` | Współrzędna Y. |
+| `z` | `i32` | Współrzędna Z. |
+| `state` | `u32` | ID stanu bloku dozownika nadane w czasie działania serwera. Pole `facing` określa kierunek działania. |
+| `stack` | `bytes` | Stos. |
+
+Wynik: `bytes`. Stos po użyciu dozownika. Może mieć o jeden przedmiot mniej, nosić ślady zużycia, zmienić się w inny stos lub pozostać bez zmian, jeśli nic się nie stało. Dodatkowe przedmioty, np. puste wiadro po użyciu jednego z kilku wiader, wypadają przed dozownik.
+
+## live_entity_block_effects
+
+Stosuje do własnego bytu wtyczki efekty bloków za pomocą `applyEffectsFromBlocks` na odcinku od pozycji z początku ostatniego ticka bytu do jego bieżącej pozycji. Uwzględnia portale, pajęczyny, kolumny bąbelków, sypki śnieg, miód, płyty naciskowe, linki, ogień i wodę oraz wywołania wtyczek `inside` i `step_on`. Jeśli wtyczka porusza bytem, wywołuj tę funkcję raz na tick po wykonaniu ruchu. Portal przenosi byt w jego następnym ticku. Jeśli byt ma wyłączoną fizykę, żaden z tych efektów na niego nie działa.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 405 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_block_effects(uint64_t ctx, uint64_t entity, uint32_t alive, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt. |
+| `alive` | `bool` | Czy traktować byt jako żywy. Na żywe byty działają kamienne płyty naciskowe, krzewy słodkich jagód, ogniska i bloki magmy. |
+
+Wynik: `bytes`. Lista obrażeń, które otrzymałby byt, w kolejności ich zadawania. Każdy wpis zawiera nadane w czasie działania serwera ID typu obrażeń jako `u32` w formacie little-endian oraz wielkość obrażeń jako `f32` w formacie little-endian. Funkcja nie zadaje obrażeń. Ustawia i zeruje licznik `fire_ticks`, ale go nie zmniejsza. Zadawanie obrażeń i odliczanie czasu należą do wtyczki.
+
+## live_may_build_as
+
+Odpowiednik `live_may_build` dla gracza wskazanego przez UUID. Gracz nie musi być na serwerze. Funkcja sprawdza, czy gracz jest operatorem lub pozycja leży poza strefą ochrony miejsca odrodzenia. Sprawdza też, czy pozycja mieści się w granicach świata i w jego zakresie wysokości oraz czy żadna wtyczka nie blokuje tam graczowi stawiania ani niszczenia bloków przez `world_guards_set`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 406 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_may_build_as(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, int32_t x, int32_t y, int32_t z);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | UUID gracza. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_block_boxes
+
+Nadaje blokowi wtyczki na danej pozycji własne prostopadłościany w miejsce kształtów `collision` i `outline` z jego stanu. Zatrzymują one ruch, trafiają w nie pociski i przecinają je promienie sprawdzające obrys, także w `live_clip`. Jeśli stan ma pusty kształt `collision`, prostopadłościany tworzą tylko `outline` i nie zatrzymują niczego, nawet pocisków. Definicja bloku musi zawierać `own_shape`, w przeciwnym razie funkcja zwraca `unsupported`. Prostopadłościany znikają wraz z blokiem, jego bytem blokowym lub jego chunkiem. Nie są zapisywane ani wysyłane do klientów. Ustaw je przy wczytywaniu bytu blokowego i po każdej zmianie, która wpływa na ich kształt. O tym, co może stać na bloku lub na nim wisieć, nadal decyduje `support`. Jeśli chunk nie jest wczytany, funkcja zwraca `not_found`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 407 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_block_boxes(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* boxes_ptr, size_t boxes_len, uint32_t set);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `boxes` | `bytes` | Do 64 prostopadłościanów. Każdy opisują współrzędne `x0`, `y0`, `z0`, `x1`, `y1`, `z1` typu `f32` w formacie little-endian, wyrażone w szesnastych częściach bloku, od -16 do 32. Przekaż pustą listę, jeśli nic nie ma trafiać w blok. |
+| `set` | `bool` | Aby przywrócić kształt wynikający ze stanu bloku, przekaż false bez prostopadłościanów. |
+
+W razie powodzenia zwraca 0.
+
+## live_may_use
+
+Sprawdza za pomocą `mayUseItemAt` i `blockActionRestricted`, czy tryb gry gracza pozwala użyć stosu na bloku lub zniszczyć nim blok. Jest to zawsze dozwolone, gdy gracz może budować. W przeciwnym razie w trybie przygodowym blok musi być uwzględniony odpowiednio w `can_place_on` lub `can_break` stosu. Obserwator nie może niszczyć bloków. Ochronę miejsca odrodzenia i granicę świata sprawdza `live_may_build`. Jeśli chunk nie jest wczytany, funkcja zwraca `not_found`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 408 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_may_use(uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len, uint32_t breaks);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `x` | `i32` | Współrzędna X samego bloku, a nie pozycji obok niego. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `stack` | `bytes` | Stos lub brak stosu w przypadku pustej ręki. |
+| `breaks` | `bool` | Czy sprawdzić możliwość zniszczenia bloku. W przeciwnym razie funkcja sprawdza możliwość użycia stosu na bloku. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_entity_swing
+
+Pokazuje obserwującym graczom zamach ręką gracza, moba lub stojaka na zbroję za pomocą `swing` z argumentem `SwingAnimation.DEFAULT`. Tak jak w podstawowej wersji gry, nic nie wysyła w pierwszej połowie poprzedniego zamachu ani wtedy, gdy przedmiot w tej ręce gracza ma pole `swings` ustawione na false. Siła ataku gracza pozostaje bez zmian. Dla bytu, który nie jest żywy, funkcja zwraca `bad_argument`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 409 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t to_self);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt wykonujący zamach. |
+| `hand` | `u32` | Ręka. 0 oznacza główną, a 1 drugą. |
+| `to_self` | `bool` | Czy powiadomić również klienta gracza, jeśli sam nie zainicjował zamachu. Parametr jest pomijany w przypadku innych bytów. |
+
+W razie powodzenia zwraca 0.
+
+## live_map
+
+Zwraca zawartość mapy. Jeśli mapa nie ma danych, funkcja zwraca `not_found`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 410 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_map(uint64_t ctx, int32_t map, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `map` | `i32` | ID mapy z komponentu `minecraft:map_id` stosu. |
+
+Wynik: [`layout:LiveMap`](types.md#livemap). Mapa.
+
+## live_map_mark
+
+Dodaje znacznik do mapy lub zmienia istniejący znacznik wtyczki o tym samym kluczu. Zwraca informację, czy znacznik jest widoczny. Widać go w odległości do 63 pikseli od środka mapy. Znaczniki położone dalej również są przechowywane. Znacznik jest zapisywany wraz z mapą nawet pod nieobecność wtyczki, a wyświetlany wtedy, gdy wtyczka jest wczytana. Kopia mapy zablokowana na stole kartograficznym zachowuje znacznik. Kopia obejmująca większy obszar go nie zachowuje. Klient bez wpisu dla typu znacznika wtyczki nie otrzymuje tego znacznika. Jeśli mapa nie ma danych, funkcja zwraca `not_found`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 411 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_map_mark(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len, uint64_t kind, double x, double z, const uint8_t* label_ptr, size_t label_len, const uint8_t* data_ptr, size_t data_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `map` | `i32` | ID mapy. |
+| `key` | `str` | Klucz znacznika o długości od 1 do 256 bajtów. Każda wtyczka ma własny zestaw kluczy. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | Wygląd znacznika określony przez wpis w `map_decoration_type` pochodzący z wtyczki lub podstawowej wersji gry. |
+| `x` | `f64` | Współrzędna X w świecie. |
+| `z` | `f64` | Współrzędna Z w świecie. |
+| `label` | `bytes` | Nazwa pod znacznikiem w postaci komponentu tekstowego NBT bez nazwy lub brak podpisu. |
+| `data` | `bytes` | Do 32,768 bajtów własnych danych wtyczki, które zwracają `map_mark_check` i `live_map_mark_data`. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_map_unmark
+
+Usuwa z mapy jeden ze znaczników wtyczki i zwraca informację, czy istniał znacznik o tym kluczu. Jeśli mapa nie ma danych, funkcja zwraca `not_found`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 412 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_map_unmark(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `map` | `i32` | ID mapy. |
+| `key` | `str` | Klucz znacznika. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_map_mark_data
+
+Zwraca bajty zapisane przez wtyczkę dla jednego z jej znaczników. Jeśli mapa nie ma takiego znacznika lub nie zawiera danych, funkcja zwraca `not_found`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 413 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_map_mark_data(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `map` | `i32` | ID mapy. |
+| `key` | `str` | Klucz znacznika. |
+
+Wynik: `bytes`. Dane przekazane ostatnio do `live_map_mark`.
+
+## live_data_fix
+
+Aktualizuje pojedynczą wartość ze starszej wersji gry do bieżącej, tak jak serwer aktualizuje własne zapisy. Parametr `kind` przyjmuje wartość `structure` dla całego szablonu struktury (`DataFixTypes.STRUCTURE`), `text_component` dla pojedynczego tekstu, `block_state` dla jednego stanu bloku (`Name` i `Properties`) lub `item_stack` dla jednego stosu wraz z zawartością. Dane w aktualnej wersji oraz dane rozpoznawane tylko przez mod wracają bez zmian. Funkcja zwraca `not_found` dla innego rodzaju danych, `bad_layout`, jeśli bajty nie są w formacie NBT, lub `bad_argument`, jeśli wartości nie można odczytać jako danych wskazanego rodzaju.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 418 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_data_fix(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* nbt_ptr, size_t nbt_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `kind` | `str` | `structure`, `text_component`, `block_state` lub `item_stack`. |
+| `nbt` | `bytes` | Wartość w formacie NBT bez nazwy. |
+| `version` | `i32` | Wersja danych w chwili zapisu wartości (`DataVersion`). |
+
+Wynik: `bytes`. Wartość w formacie NBT bez nazwy, zgodna z bieżącą wersją gry.
+
+## live_block_placed
+
+Wywołuje reakcję bloku na postawienie go na podanej pozycji za pomocą `Block.setPlacedBy`, bez wskazywania, kto go postawił. Może to np. dodać drugą połowę łóżka lub drzwi, przywołać withera po ukończeniu konstrukcji, połączyć linkę lub ustalić zasilanie bloku poleceń. Użyj tej funkcji po `live_block_set`. Jeśli blok nie reaguje na postawienie, nic się nie dzieje. Jeśli inna wtyczka chroni tę pozycję, funkcja zwraca `conflict`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 419 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_block_placed(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `stack` | `bytes` | Stos, z którego postawiono blok, lub brak stosu. |
+
+W razie powodzenia zwraca 0.
+
+## live_guarded
+
+Sprawdza, czy ochrona ustawiona przez inne wtyczki za pomocą `world_guards_set` uniemożliwia tej wtyczce zmianę bloku, jego zawartości lub bytów na podanej pozycji. Ochrona blokuje tam m.in. wywołania `live_block_set`, `live_container_set` i `live_entity_remove`. Jeśli wtyczka przenosi coś w dwóch wywołaniach, powinna najpierw sprawdzić ochronę. W przeciwnym razie może dodać w miejscu docelowym coś, czego nie udało się zabrać ze źródła. Ochrona dowolnej połowy podwójnej skrzyni obejmuje obie połowy. Funkcja pomija ochronę ustawioną przez samą wtyczkę. Wtyczka może zmieniać własne byty i zawartość własnych bloków nawet wtedy, gdy funkcja zwraca 2. Chunk nie musi być wczytany.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 421 | 1.22 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_guarded(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Wynik: `u32`. Wynik 0 oznacza, że nigdzie w tym świecie ochrona nie ogranicza zmian wprowadzanych przez wtyczkę, więc do następnego wywołania wtyczki nie trzeba sprawdzać innych pozycji. Wynik 1 oznacza, że ograniczenia obowiązują gdzie indziej w tym świecie, a 2, że obowiązują na tej pozycji.

@@ -67,7 +67,7 @@ Calcites egne kommandoer kommer etter vanillas. `gmc` og de andre kortformene, `
 | `plugin ...` | Finner, installerer, oppdaterer, fjerner og laster inn plugins på nytt ([Installere plugins](installing-plugins.md)) |
 | `flyspeed [<speed>]` | Flyhastigheten til en spiller som et multiplum av vanillas, opptil 1 000, for testing. Mens spilleren flyr, øker grensen for hvor langt et steg kan gå før det regnes som for raskt, så rask flyging ikke blir sendt tilbake |
 | `dimension <dimension> [<player>]` | Tar en spiller til en annen dimensjon, for testing |
-| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | Viser eller bytter språket for Calcite-kommandoer, meldinger i spillet og (fra konsollen) Calcites konsollgrensesnitt og serverlogger |
+| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv\|de\|pl]` | Viser eller bytter språket for Calcite-kommandoer, meldinger i spillet og (fra konsollen) Calcites konsollgrensesnitt og serverlogger |
 
 ## Logger {#logs}
 

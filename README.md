@@ -9,7 +9,7 @@ Calcite is a server for Minecraft: Java Edition 26.4.1, written from scratch in 
 
 [Download](https://calcitemc.com/download) · [Documentation](https://calcitemc.com/docs) · [Plugin store](https://calcitemc.com/plugins) · [Discord](https://calcitemc.com/discord)
 
-English · [简体中文](docs/i18n/README.zh-CN.md) · [日本語](docs/i18n/README.ja.md) · [Español](docs/i18n/README.es.md) · [Português](docs/i18n/README.pt-BR.md) · [Norsk](docs/i18n/README.nb.md) · [Svenska](docs/i18n/README.sv.md)
+English · [简体中文](docs/i18n/README.zh-CN.md) · [日本語](docs/i18n/README.ja.md) · [Español](docs/i18n/README.es.md) · [Português](docs/i18n/README.pt-BR.md) · [Norsk](docs/i18n/README.nb.md) · [Svenska](docs/i18n/README.sv.md) · [Deutsch](docs/i18n/README.de.md) · [Polski](docs/i18n/README.pl.md)
 
 ## What works
 

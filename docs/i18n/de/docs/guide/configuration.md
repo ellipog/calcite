@@ -1,0 +1,309 @@
+---
+title: Konfiguration
+description: server.properties, calcite.properties, Serversymbol und Zugriffslisten.
+---
+
+# Konfiguration
+
+Der Serverordner von Calcite ist genauso aufgebaut wie bei Vanilla. Calcite liest die Vanilla-Dateien nach denselben Regeln ein. Du kannst deinen bisherigen Serverordner also unverändert übernehmen. Die eigenen Einstellungen von Calcite stehen in einer separaten Datei namens `calcite.properties`.
+
+## server.properties {#serverproperties}
+
+Calcite liest die Vanilla-Datei wie Vanilla selbst als UTF-8 ein. Ist sie anders kodiert, verwendet Calcite ISO-8859-1. Für Escape-Sequenzen, Zeilenfortsetzungen und Kommentare gelten die Java-Regeln. Fehlt eine Einstellung oder lässt sie sich nicht auswerten, gilt der Standardwert.
+
+Beim Start schreibt der Server die Datei wie Vanilla zurück. Ein neuer Server erhält dadurch alle Vanilla-Einstellungen mit ihren Standardwerten. Die einzige Ausnahme ist `white-list`. Bei Vanilla steht sie auf `true`, bei Calcite auf `false` ([Grund dafür](../../../../../rig/differences/properties-whitelist-default.md)). Schlüssel, die Vanilla nicht ausliest, bleiben unverändert.
+
+Die folgende Tabelle erklärt die einzelnen Einstellungen.
+
+| Einstellung | Wirkung |
+| --- | --- |
+| `server-ip`, `server-port` | Adresse und Port, auf denen der Server Verbindungen annimmt. Standardport ist 25565 |
+| `online-mode` | Prüft Spielerkonten bei Mojang. Standardmäßig aktiviert |
+| `motd`, `max-players`, `enable-status`, `hide-online-players` | Bestimmen, was in der Serverliste erscheint |
+| `enable-legacy-status`, `status-contact-details` | Legen fest, ob der Server auf Serverlistenanfragen von Clients vor Version 1.7 antwortet (standardmäßig aktiviert) und welche Kontaktdaten er mit dem Status sendet |
+| `white-list` | Lässt nur Spieler aus `whitelist.json` und Operatoren auf den Server. Standardmäßig deaktiviert |
+| `enforce-whitelist` | Trennt auch bereits verbundene Spieler, die nicht auf der Whitelist stehen, sobald du die Liste aktivierst, neu lädst oder jemanden daraus entfernst. Standardmäßig deaktiviert |
+| `level-name`, `level-seed`, `level-type`, `generate-structures` | Bestimmen den Weltordner und wie eine neue Welt generiert wird |
+| `generator-settings` | Schichten und Biom einer neuen Flachlandwelt als JSON bei `level-type=minecraft:flat` |
+| `initial-enabled-packs`, `initial-disabled-packs` | Durch Kommas getrennte IDs der Datenpakete, die beim Erstellen einer Welt aktiviert oder deaktiviert sind |
+| `max-world-size` | Maximaler Abstand der Weltgrenze vom Punkt 0, 0 in Blöcken. Der Standardwert 29999984 ist zugleich der Höchstwert |
+| `gamemode`, `difficulty`, `hardcore` | Ein Name wie `creative` oder die entsprechende Vanilla-Nummer |
+| `force-gamemode` | Versetzt Spieler bei jedem Beitritt in den unter `gamemode` festgelegten Spielmodus. Standardmäßig deaktiviert |
+| `spawn-protection` | Umkreis in Blöcken um den Spawnpunkt, in dem nur Operatoren bauen dürfen. Gilt nur, wenn es Operatoren gibt. Standardwert 16, mit 0 deaktiviert |
+| `allow-flight` | Verhindert, dass der Server Spieler wegen Fliegens im Überlebensmodus trennt. Standardmäßig deaktiviert |
+| `player-idle-timeout` | Trennt Spieler nach so vielen Minuten Inaktivität vom Server. Beim Standardwert 0 bleiben sie verbunden |
+| `op-permission-level`, `function-permission-level` | Berechtigungsstufe für neue Operatoren (Standardwert 4) und für Funktionen in Datenpaketen (Standardwert 2) |
+| `broadcast-console-to-ops`, `broadcast-rcon-to-ops` | Informieren Operatoren über die Ergebnisse von Befehlen aus der Konsole und über RCON. Standardmäßig aktiviert |
+| `pause-when-empty-seconds` | Pausiert die Welt, wenn so viele Sekunden lang niemand online war. Standardwert 60, bei 0 oder weniger deaktiviert. Der [Tiefschlaf](../hosting.md#deep-sleep) fährt den Server stattdessen herunter |
+| `max-chained-neighbor-updates` | Anzahl der Blockaktualisierungen, die eine einzelne Änderung auslösen darf. Standardwert 1000000, unter 0 unbegrenzt |
+| `view-distance`, `simulation-distance` | Sichtweite der Spieler und Simulationsdistanz der Welt in Chunks |
+| `network-compression-threshold`, `rate-limit` | Pakete über dem Schwellenwert werden komprimiert. Wer pro Sekunde mehr Pakete sendet, als `rate-limit` erlaubt, wird vom Server getrennt |
+| `enforce-secure-profile`, `prevent-proxy-connections`, `accepts-transfers` | Signierter Chat, Proxy-Prüfungen und Serverwechsel wie bei Vanilla |
+| `chat-spam-threshold-seconds`, `command-spam-threshold-seconds` | Begrenzen, wie viele Chatnachrichten und Befehle ein Spieler in kurzer Folge senden darf |
+| `log-ips` | Bei `false` steht für jede Adresse `IP hidden` im Log |
+| `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `require-resource-pack`, `resource-pack-prompt` | Bestimmen, welches Ressourcenpaket der Server den Spielern anbietet |
+| `enable-code-of-conduct` | Zeigt jedem Spieler die `.txt`-Dateien aus `codeofconduct/` in seiner Sprache an. Vor dem Beitritt muss er die Regeln akzeptieren |
+| `bug-report-link` | Link zum Melden von Fehlern im Pausenmenü des Spiels |
+| `region-file-compression`, `sync-chunk-writes` | Bestimmen, wie der Server Regionsdateien schreibt |
+| `entity-broadcast-range-percentage` | Entfernung, bis zu der Spieler Entitäten sehen, in Prozent der Reichweite des jeweiligen Entitätstyps |
+| `max-tick-time` | Dauert ein einzelner Tick so viele Millisekunden zu lange, stoppt der Server und schreibt einen Absturzbericht nach `crash-reports/`. Ist der Server lediglich im Rückstand, läuft er weiter. Standardwert 60000, mit `-1` deaktiviert |
+| `enable-rcon`, `rcon.port`, `rcon.password` | Fernkonsole. Standardmäßig und bei leerem Passwort deaktiviert. Port 25575 |
+| `enable-query`, `query.port` | Beantwortet GameSpy-4-Anfragen über UDP. Standardmäßig deaktiviert. Port 25565. `query-plugins` in `calcite.properties` bestimmt, ob die Antwort Plugins auflistet |
+| `management-server-enabled`, `management-server-host`, `management-server-port`, `management-server-secret`, `management-server-allowed-origins`, `status-heartbeat-interval` | Der Verwaltungsserver ist standardmäßig deaktiviert. Du legst seine Adresse (standardmäßig `localhost`), den Port (0 wählt einen freien Port), das Anmeldegeheimnis für Clients, die zulässigen Webursprünge und den Abstand zwischen Statusmeldungen in Sekunden fest (0 für keine Meldungen). Beim ersten Schreiben der Datei entsteht ein Anmeldegeheimnis aus 40 Buchstaben und Ziffern |
+| `management-server-tls-enabled`, `management-server-tls-keystore`, `management-server-tls-keystore-password` | TLS für den Verwaltungsserver ist standardmäßig aktiviert und verwendet einen PKCS-#12-Schlüsselspeicher. Das Passwort kannst du auch über die Umgebungsvariable `MINECRAFT_MANAGEMENT_TLS_KEYSTORE_PASSWORD` angeben. Nur TLS 1.3 wird unterstützt ([Grund dafür](../../../../../rig/differences/management-server-tls.md)) |
+| `text-filtering-config`, `text-filtering-version` | Textfilterdienst für Chat, Schilder und Bücher. Die voreingestellte Version 0 funktioniert. Bei Version 1, dem Player Safety Service, ist die Anmeldung noch nicht möglich |
+| `allowed-connection-ids` | Lässt nur Verbindungen zu, deren Adresse einen der durch Kommas getrennten `_id`-Werte enthält. Eine leere Liste lässt alle zu |
+| `key-rotation-period-seconds` | Abstand in Sekunden, in dem der Server den Schlüssel für die Anmeldeverschlüsselung wechselt. Standardwert 60, bei 0 bei jeder Anmeldung |
+| `use-native-transport`, `enable-jmx-monitoring` | In Calcite ohne Wirkung. Diese Einstellungen konfigurieren die JVM von Vanilla |
+
+Zum Schutz vor einer Flut von Verbindungen hält Calcite höchstens `max-players` + 256 Spielverbindungen, 32 RCON-Verbindungen und 32 Verbindungen zu Verwaltungsclients gleichzeitig offen. Weitere Verbindungen schließt der Server.
+
+## calcite.properties {#calciteproperties}
+
+Für die eigenen Einstellungen von Calcite gelten dasselbe Dateiformat und dieselben Leseregeln. Fehlt die Datei, legt der Server sie an. Zu jeder Einstellung enthält sie den Standardwert und einen Kommentar zur Funktion.
+
+<!-- calcite.properties -->
+
+Verhindert eine Einstellung den Serverstart, etwa eine aktivierte Weiterleitung ohne gemeinsames Geheimnis, erscheint im englischen Log `Failed to start the minecraft server: ...`.
+
+## Serversymbol {#the-server-icon}
+
+Das Bild in der Serverliste heißt `server-icon.png` und liegt neben `server.properties`. Wie bei Vanilla muss es eine PNG-Datei mit 64 × 64 Pixeln sein.
+
+## Wer beitreten darf {#who-may-join}
+
+Beim Start liest Calcite die Listen im Vanilla-Format ein. Fehlt eine Liste, legt Calcite sie leer an.
+
+| Datei | Inhalt |
+| --- | --- |
+| `whitelist.json` | Spieler, die bei `white-list=true` beitreten dürfen, mit UUID und Namen |
+| `ops.json` | Operatoren mit ihrer Stufe (`level`) und der Angabe, ob sie einem vollen Server beitreten dürfen (`bypassesPlayerLimit`) |
+| `banned-players.json` | Gesperrte Spieler mit Sperrgrund und bei befristeten Sperren dem Ablaufzeitpunkt |
+| `banned-ips.json` | Gesperrte IP-Adressen |
+
+Spieler erhalten dieselben Meldungen wie bei Vanilla. Sie erfahren, warum und bis wann sie gesperrt sind, dass sie nicht auf der Whitelist stehen oder dass der Server voll ist. `ban`, `pardon`, `whitelist`, `op` und `deop` ändern und speichern die Listen wie bei Vanilla. Von Hand bearbeitete Listen liest der Server beim nächsten Start neu ein. Die Whitelist kannst du auch mit `whitelist reload` neu laden.
+
+## Anmeldeversuche {#tries-to-log-in}
+
+Bei Vanilla sind beliebig viele Anmeldeversuche von derselben Adresse aus möglich. Auf einem öffentlichen Server kannst du in `calcite.properties` mit `login-throttle=4000` dafür sorgen, dass der Server einen Versuch ablehnt, wenn der letzte Versuch von dieser Adresse weniger als 4 Sekunden zurückliegt. Der Spieler wird gebeten, kurz zu warten.
+
+Pro Adresse dürfen außerdem höchstens 32 Verbindungen offen sein, bei denen noch kein Spieler beigetreten ist. Dazu zählen auch Statusabfragen. Weitere Verbindungen schließt der Server sofort. Pro Adresse vermerkt er das höchstens einmal pro Minute im Log. Bei IPv6 zählt das gesamte /48-Netz als eine Adresse. Bereits beigetretene Spieler zählen nicht mit. Es können also beliebig viele Spieler von derselben Adresse aus spielen. Mit `pending-connections-per-address` legst du das Limit fest. `0` hebt es wie bei Vanilla auf.
+
+Für `127.0.0.1` und private Netze einschließlich des Tailscale-Netzes `100.64.0.0/10` gilt dieses Limit nicht, weil ein eigener Proxy oder Tunnel allen Spielern eine solche Adresse zuweisen kann. Bei aktiviertem `velocity-forwarding` entfällt das Limit für alle Adressen. Wenn ein externer Proxy oder Tunnel alle Spieler unter derselben öffentlichen Adresse erscheinen lässt, erhöhe das Limit.
+
+## Anti-Xray {#anti-xray}
+
+Ein Xray-Client blendet das Gestein aus und zeigt so alle Erze und vergrabenen Truhen, die der Server übermittelt. Mit Anti-Xray sendet Calcite nur noch das, was Spieler sehen können. Der Schutz ist standardmäßig deaktiviert. Du kannst die einzelnen Funktionen in `calcite.properties` einschalten. Alle weiteren Funktionen setzen `hide-ores=true` voraus.
+
+- Mit `hide-ores=true` tarnt der Server wertvolle Blöcke wie Erze, Truhen, andere Behälter und Spawner, wenn sie auf allen sechs Seiten von undurchsichtigen Vollblöcken umschlossen sind. Er sendet sie als das umgebende Gestein, etwa Erz in Granit als Granit und Erz in Tiefenschiefer als Tiefenschiefer. Alle anderen Blöcke übermittelt er unverändert. Wird ein Nachbarblock abgebaut, verbrannt, weggesprengt oder verschoben, sendet der Server den verborgenen Block noch im selben Tick in seiner echten Form. Spieler sehen dadurch jederzeit den richtigen Block. Auch die Blockentität einer verborgenen Truhe wird nicht übertragen. In der Palette des Chunk-Abschnitts tauchen verborgene Blocktypen ebenfalls nicht auf.
+- `hide-ores-decoys=veins` fügt tief im Gestein vereinzelt kleine Adern aus vorgetäuschten Erzen ein, die auf dieser Höhe natürlich vorkommen. Bei `full` sendet der Server ab einer gewissen Tiefe jeden Gesteinsblock als Erz. Die echten Erze gehen für den Xray-Client in einer Wand aus Erz unter. Im Umkreis von 5 Blöcken um Luft, Flüssigkeiten oder durchsichtige Blöcke gibt es keine Attrappen. Näherst du dich ihnen beim Graben, übermittelt der Server die echten Blöcke, bevor du sie erreichst. Beim Abbau siehst du daher keine Attrappen.
+- `hide-ores-raycast=true` verbirgt dieselben Blocktypen auch an Höhlenwänden ohne Tageslicht. Im Umkreis von 3 Chunk-Abschnitten (48 Blöcken) um den Abschnitt des Spielers sendet der Server diese Blöcke nur, wenn vom Auge des Spielers aus eine freie Sichtlinie zu ihnen besteht. Weiter draußen bis zur Sichtweite sendet er die Blöcke in Höhlen, die mit der Höhle des Spielers verbunden sind. Diese Prüfung läuft für jeden Spieler in jedem Tick auf zwei Hintergrundthreads und kostet daher am meisten Rechenzeit.
+- Unter `hide-ores-extra-blocks` kannst du weitere Blöcke angeben, die der Server verbergen soll. Trenne die Block-IDs durch Kommas.
+
+Welche Blöcke ein Chunk verbirgt, hängt allein von seinem Inhalt ab und ist für alle Spieler gleich. Die Threads für die Paketkodierung berechnen das Chunk-Paket deshalb nur einmal und verwenden es für alle Empfänger. Bei deaktiviertem Anti-Xray bleibt jedes Paket Byte für Byte unverändert.
+
+| Einstellung | Standardwert | Wirkung |
+| --- | --- | --- |
+| `hide-ores` | `false` | Tarnt vollständig umschlossene Erze, Truhen, Spawner und ähnliche Blöcke als umgebendes Gestein |
+| `hide-ores-decoys` | `false` | `false`, `veins` oder `full` steuern die Erzattrappen tief im Gestein. `true` entspricht `veins` |
+| `hide-ores-raycast` | `false` | Verbirgt diese Blöcke auch an dunklen Höhlenwänden, bis ein Spieler sie sehen kann |
+| `hide-ores-extra-blocks` | leer | Durch Kommas getrennte IDs weiterer zu verbergender Blöcke, etwa `vault,trial_spawner` |
+
+Änderungen gelten ab dem nächsten Start. Beim Start meldet der Server, welche Funktionen aktiviert sind. Solange Anti-Xray aktiv ist, zeigt `/mspt` in einer eigenen Zeile den Zeitaufwand an.
+
+## Schutz vor dem Ermitteln des Seeds {#seed-cracking}
+
+Der Seed einer Welt bestimmt, wo sich Erze, Bauwerke und Beute befinden. Wer den Seed kennt oder aus den Daten seines Spielclients ableitet, kann die ganze Welt offline kartieren und direkt zu Diamanten, Festungen und antiken Städten gehen. Da Calcite quelloffen ist, ist auch bekannt, wie aus einem Seed eine Welt entsteht.
+
+Mit `seed-protection=true` in `calcite.properties` verwendet Calcite für die Platzierung von Erzen einschließlich großer Eisen- und Kupferadern, weiteren Landschaftsmerkmalen, Bauwerken sowie deren Räumen und Schätzen einen geheimen Schlüssel anstelle des Seeds. Das gilt auch für zufällige Beute ohne eigenen Seed, etwa Belohnungen aus Tresoren, Angelfänge und fallengelassene Gegenstände. Gelände, Biome und Höhlen richten sich weiterhin nach dem Seed. Für Spieler sieht die Welt also genauso aus und spielt sich wie gewohnt. Ein bekannter oder ermittelter Seed verrät dann zwar die Lage der Hügel, aber keine wertvollen Fundorte. Gegen Xray hilft diese Einstellung nicht.
+
+- Beim ersten Start mit aktiviertem Schutz erzeugt der Server den Schlüssel und speichert ihn sofort im Weltordner unter `data/calcite/worldgen_secret.dat`. Er sendet ihn nie an Spieler, schreibt ihn nie ins Log und zeigt ihn nirgends an. Sichere die Datei zusammen mit der Welt. Entferne sie aus Kopien der Welt, die du weitergibst. Mit dem Schlüssel kann jeder die Platzierung wieder berechnen.
+- Der Schutz gilt nur für Chunks, die bei aktivierter Einstellung entstehen. In einer bereits bespielten Welt bleiben vorhandene Chunks unverändert. An der Grenze zwischen alten und neuen Chunks können wie bei jedem Seed-Wechsel Erzadern oder Bäume abgeschnitten sein. `/locate` und Enderaugen finden nur Bauwerke, die mit dem Schlüssel platziert wurden. Ein zuvor generiertes Dorf in bereits erkundetem Gelände lässt sich so beispielsweise nicht mehr finden.
+- Schaltest du den Schutz aus, richten sich neue Chunks wieder nach dem Seed. Schaltest du ihn wieder ein, verwendet der Server denselben Schlüssel weiter.
+- Geht die Schlüsseldatei verloren, erstellt der Server beim nächsten Start mit aktiviertem Schutz einen neuen Schlüssel. Die Platzierung in neuen Chunks passt dann nicht mehr zu den alten. Ist die Datei vorhanden, aber unlesbar, startet der Server nicht. Er fordert dich auf, eine Sicherung der Datei wiederherzustellen oder die Datei zu entfernen.
+- Die Welt bleibt eine ganz normale Minecraft-Welt. Vanilla kann sie öffnen, ignoriert die Schlüsseldatei und generiert neue Chunks anhand des Seeds.
+- `/seed` zeigt Operatoren weiterhin den Seed an.
+- Der Schutz kostet nur bei der Generierung wenige Mikrosekunden pro Chunk.
+
+## Große TNT-Explosionen {#big-tnt-explosions}
+
+Wenn Tausende TNT-Blöcke gleichzeitig explodieren, berechnet Vanilla jede Explosion in dem Tick, in dem sie ansteht. Bis alle Explosionen berechnet sind, steht der Server still. Mit `tnt-max-tick-time=20` in `calcite.properties` läuft der Server weiter. Sobald ein Tick 20 Millisekunden gedauert hat, wartet das übrige TNT bis zum nächsten Tick.
+
+- Alles TNT explodiert weiterhin und Explosionen schleudern auch wartendes TNT weg. Bis zur letzten Explosion dauert es länger. Spieler sehen wartendes TNT in der Luft schweben.
+- Jeder TNT-Block wartet gleich viele Ticks. Für TNT stehen in jedem Tick mindestens 5 Millisekunden zur Verfügung.
+- Nach dem TNT folgt der Rest des Ticks. Ein Tick dauert daher länger als der eingestellte Wert. Für die meisten Server eignet sich deshalb 20 besser als 50.
+- Solange die Zeit für das gesamte TNT reicht, explodiert es im selben Tick wie bei Vanilla. Andernfalls kann eine TNT-Kanone ihr Ziel verfehlen. Wenn dir die Genauigkeit wichtiger ist als die Vermeidung von Lag, lass die Einstellung deaktiviert.
+
+Die Einstellung ist standardmäßig deaktiviert und hat keine Wirkung, solange der Server seine Eingaben aufzeichnet.
+
+## Sprache {#language}
+
+Die eigenen Befehle von Calcite, Hinweise im Spiel (Meldungen über der Schnellzugriffsleiste bei Neustarts und Abstürzen, Gründe für einen erneuten Beitritt oder ein Upgrade sowie Fortschrittsmeldungen zur Vorgenerierung), die Konsole im Calcite-Stil und die Serverlogs sind in folgenden Sprachen verfügbar: Englisch (`en`), vereinfachtes Chinesisch (`zh`), Japanisch (`ja`), Spanisch (`es`), brasilianisches Portugiesisch (`pt`), Norwegisch Bokmål (`nb`), Schwedisch (`sv`), Deutsch (`de`) und Polnisch (`pl`).
+
+In `calcite.properties` ist `language=auto` voreingestellt.
+
+- Im Spiel sieht jeder Spieler die Calcite-Meldungen in der Sprache seines Minecraft-Clients. Unterstützt Calcite diese Sprache noch nicht, erscheinen die Meldungen auf Englisch.
+- Interaktive Terminals erkennen die Systemsprache anhand von `LC_ALL`, `LC_MESSAGES` und `LANG`. Die Ausgabe für Pipes, Hosting-Panels und `logs/latest.log` bleibt mit Vanilla kompatibel.
+- Mit `language=zh`, `ja`, `es`, `pt`, `nb`, `sv`, `de`, `pl` oder `en` legst du die Serversprache ausdrücklich fest. Du kannst auch Sprachcodes wie `zh-CN`, `pt-BR`, `nb-NO` und `sv-SE` verwenden.
+- Operatoren und die Konsole können die Sprache im laufenden Betrieb mit `/language [auto|en|zh|ja|es|pt|nb|sv|de|pl]` wechseln.
+- Eigene Neustart- oder Absturzmeldungen aus `calcite.properties` übernimmt Calcite unverändert und übersetzt sie nicht.
+
+## Heartbeat {#heartbeat}
+
+Um aktive Calcite-Server zu zählen, ohne Messdaten zu sammeln, sendet jeder Server 3 Minuten nach dem Start und danach einmal pro Stunde eine kleine HTTPS-POST-Anfrage an `https://calcitemc.com/api/heartbeat`. Die Anfrage enthält als Nutzdaten nur eine zufällige UUID, die für jede Installation separat erzeugt und unter `cache/heartbeat-id` gespeichert wird:
+
+```json
+{"id":"123e4567-e89b-42d3-a456-426614174000"}
+```
+
+Weitere Daten werden nicht gesendet. Dazu gehören Angaben zu Betriebssystem und Hardware, Spielerzahl und Spielernamen, Weltname, MOTD, Port und Adresse. Der Empfänger hat die HTTP-Zugriffsprotokollierung deaktiviert, entfernt Header mit weitergeleiteten IP-Adressen und speichert nur `(id, last_seen)`. So zählt er jeden Server, der innerhalb von 90 Minuten aktiv war, nur einmal.
+
+Der Heartbeat läuft mit kurzen Zeitlimits auf einem Hintergrundthread. Ist der Server offline, bleibt ein Fehlschlag ohne Meldung. Bei `--replay` und in der Testumgebung ist der Heartbeat immer deaktiviert. Um ihn ganz abzuschalten, setze `heartbeat=false` in `calcite.properties`.
+
+## Updates und Upgrades {#updates-and-upgrades}
+
+Calcite unterscheidet zwischen Updates innerhalb derselben Minecraft-Version und Upgrades auf eine neuere Minecraft-Version.
+
+- `update` lädt den neuesten Build für deine aktuelle Minecraft-Version herunter und prüft seine SHA-256-Prüfsumme direkt anhand von `https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS`. Die bisherige Programmdatei und die dazugehörige Wasmtime-Bibliothek sichert Calcite im selben Ordner als `calcite.prev` und `libwasmtime.so.prev` (unter Windows `wasmtime.dll.prev` und `calcite.pdb.prev`, unter macOS `libwasmtime.dylib.prev`). Dann ersetzt es beide Dateien zusammen. Unter Linux und macOS folgt ein Hot Restart, bei dem die Spieler verbunden bleiben. Windows benennt die laufende `.exe` um und startet den Server regulär neu. Enthält der Build keine Wasmtime-Bibliothek, wie bei den Builds für 26.3, bleibt die Bibliothek neben dem Serverprogramm unverändert. Mit `update check` prüfst du die Verfügbarkeit, mit `update <tag>` installierst du einen bestimmten Build und mit `update rollback` stellst du die vorherige Programmdatei und Bibliothek wieder her. Wurde ein Update abgebrochen und rückgängig gemacht, laufen bereits wieder die alten Dateien. Dann meldet `update rollback`, dass es kein Update zum Zurücksetzen gibt, und lässt die Dateien unverändert. Waren an der letzten Änderung Plugins beteiligt, stellt `update rollback` beim Neustart auch `plugins/` und `plugins-data/` wieder her. Betraf sie nur Plugins, bleibt die Programmdatei unverändert (siehe [Plugins bei Upgrades und Rollbacks](../hosting.md#plugins-across-upgrades-and-rollbacks)). `update --plugins` aktualisiert auch die installierten Plugins. Zuerst prüft der Befehl das in `calcite.properties` festgelegte Verzeichnis (siehe [Das Plugin-Verzeichnis](#the-plugin-directory)). Schlägt die Prüfung fehl, bricht das Update ab.
+- `upgrade` (oder `upgrade <version>`) wechselt zu einer neueren Minecraft-Version. Ein Wechsel zu einer älteren Version ist ausgeschlossen. Vor der ersten Sicherung oder dem ersten Download prüft Calcite für jedes Plugin in `plugins/`, ob die Hauptversion der Plugin-API aus `api_version` sowie fest vorgegebene Werte für `mc_version` und `protocol` zur Zielversion passen. Calcite listet alle inkompatiblen Plugins mit Begründung auf. Für jedes Plugin, das sich wegen einer unbekannten Plugin-API-Version oder Protokollnummer der Zielversion nicht prüfen lässt, erscheint eine eigene Zeile. Danach bricht das Upgrade ab. Bei älteren Releases, für die `releases.json` noch keine Protokollnummer enthält, verhindert ein Plugin mit festem `protocol` daher immer das Upgrade. Mit `upgrade <version> --force` kannst du trotzdem fortfahren. `--no-plugins` überspringt die Prüfung nicht. Laufen Plugins als WASM, lädt Calcite anschließend das Release herunter und prüft, ob sich alle mit dessen Wasmtime-Bibliothek kompilieren lassen. Schlägt das bei einem Plugin fehl, bricht das Upgrade auch mit `--force` ab. Standardmäßig sichert Calcite danach den Weltordner unter `backups/pre-upgrade-<from>-<timestamp>/` und bei vorhandenen Plugins auch `plugins/` und `plugins-data/` unter `backups/pre-upgrade-<from>-<timestamp>-plugins/`. Mit `--no-backup` entfallen beide Sicherungen. Anschließend trennt Calcite die Spielerverbindungen mit einem Hinweis auf die neue Version und startet das neue Serverprogramm. Ein Upgrade aktualisiert derzeit keine Plugins. Mit `upgrade check` listest du neuere Minecraft-Versionen auf.
+
+Ein Legacy-Build für x86-64-v2 (siehe [Nightly-Build herunterladen](start.md#download-a-nightly)) wechselt bei Updates und Upgrades nur zu anderen Legacy-Builds. Fehlt für das gewünschte Release ein Legacy-Archiv, brechen `update` und `upgrade` mit einer Meldung ab, bevor sie etwas sichern oder herunterladen. Sie installieren niemals den Standard-Build für x86-64-v3, der AVX2 benötigt.
+
+Calcite ruft die Liste der Releases über `https://calcitemc.com/api/releases.json` ab. So umgehen Server mit gemeinsam genutzter Hosting-IP das Anfragelimit der GitHub-API. Alle Archive und Prüfsummen lädt Calcite direkt von GitHub Releases herunter.
+
+Nur `upgrade` wechselt zu einer neueren Minecraft-Version. Mit zwei Einstellungen in `calcite.properties` kannst du `update` automatisch ausführen lassen.
+
+- Für `auto-update` ist `check` voreingestellt. Damit erscheint in der Konsole ein Hinweis, wenn ein neuerer Build verfügbar ist. `apply` installiert ihn und `off` deaktiviert beides. Die erste Prüfung erfolgt 15 Sekunden nach dem Start, danach alle 6 Stunden. Ist die Umgebungsvariable `CI` oder `GITHUB_ACTIONS` gesetzt, sind automatische Updates deaktiviert.
+- Für `auto-update-when` ist `anytime` voreingestellt. Mit `empty` wartet `apply`, bis niemand mehr online ist.
+
+Über RCON benötigen `update` und `upgrade` die Einstellung `restart-into-from-rcon=true`. Für `update check` und `upgrade check` ist sie nicht erforderlich.
+
+## Plugins {#plugins}
+
+Plugins können ausgewählten Spielern virtuelle HUD-Elemente anzeigen, ohne die Anzeigetafel der Welt zu verändern.
+
+Mit der Standardeinstellung `plugin-reload-registry-policy=refuse` erfordern Änderungen an synchronisierten Registries einen Neustart mit `/restart`. Mit `reconfigure` erlaubst du Ergänzungen, ohne die Spielerverbindungen zu trennen. Bestehende IDs, Wertebereiche für Blockzustände und Handles bleiben gleich. Zum Entfernen oder Ersetzen von Einträgen sowie für Änderungen an Netzwerk-Hooks ist weiterhin `/restart` nötig. Während einer Aufzeichnung oder Wiedergabe lassen sich Plugins nicht neu laden.
+
+Exportiert ein Plugin Dienste, prüft Calcite beim [Neuladen im laufenden Betrieb](../plugins/reloading.md#services) auch, ob die neue Version die Handles beibehalten kann, die andere Plugins für ihre Aufrufe verwenden.
+
+Mit `/plugin install <id>` installierst du ein Plugin aus dem Store (siehe [Plugins installieren](installing-plugins.md)). Für eine manuelle Installation legst du das Plugin im Ordner `plugins/` neben `server.properties` ab.
+
+| Datei oder Ordner | So lädt Calcite das Plugin |
+| --- | --- |
+| `name.calcite` | ZIP-Archiv mit `plugin.toml` und einem oder mehreren Builds in Form von `plugin.wasm`, nativen Bibliotheken unter `native/` oder Quellcode unter `src/`. `data/` und `assets/` sind optional |
+| `name.wasm` | Einzelnes WASM-Modul mit optionalem Manifest `name.toml` im selben Ordner |
+| `name.so`, `name.dll`, `name.dylib` | Native Bibliothek. Falls vorhanden, liegt das Manifest `plugin.toml` unter dem Namen `name.toml` daneben |
+| Ordner mit `plugin.toml` und `calx.toml` | Vertrauenswürdiger Quellcode. Wenn `compile-source-plugins` aktiviert ist oder der Server mit `--dev` läuft, kompiliert Calcite ihn und speichert den Build in `cache/plugins/` zwischen |
+
+Wähle für ein WASM-Plugin **genau eine Installationsart**. Lege entweder `plugins/hello.calcite` als ZIP-Archiv ab, dessen oberste Ebene nur `plugin.toml` und `plugin.wasm` enthält, oder lege `plugins/hello.wasm` und `plugins/hello.toml` nebeneinander ab.
+
+Steht ein Plugin nicht in `trusted-plugins`, führt Calcite standardmäßig dessen `plugin.wasm` aus, sofern vorhanden, andernfalls den passenden nativen Build. Bei einem eingetragenen Plugin bevorzugt Calcite den nativen Build für das Betriebssystem und die CPU des Servers (etwa `native/linux-x64.so`). Fehlt ein passender nativer Build, verwendet Calcite `plugin.wasm`, sofern vorhanden.
+
+Mit `require-trusted-plugins=true` aktivierst du den strikten Modus. Calcite lehnt vorkompilierte native Bibliotheken nicht eingetragener Plugins ab, verlangt für erweiterte Fähigkeiten ausdrückliche Freigaben in `plugins/capabilities.toml` und lädt mitgelieferte `data/`-Pakete nur von vertrauenswürdigen nativen Plugins. In diesem Modus lehnt Calcite ein nicht eingetragenes Plugin-Paket mit passendem nativen Build selbst dann ab, wenn es `plugin.wasm` enthält. Eine Ausnahme gilt, wenn `wasm-plugins` die Ausführung als WASM vorgibt.
+
+Um die `plugin.wasm` eines Plugins auszuführen, trage seine ID in `wasm-plugins` ein. Trenne mehrere IDs durch Kommas. Das Plugin läuft dann auch als WASM, wenn ein nativer Build vorhanden ist oder das Plugin nicht in `trusted-plugins` steht. Fehlt bei einem ausdrücklich eingetragenen Plugin die Datei `plugin.wasm`, lädt Calcite es nicht. `wasm-plugins=*` wählt WASM für alle Plugins mit einer `plugin.wasm`. Plugins ohne diese Datei lädt Calcite wie ohne die Einstellung und warnt bei nativer Ausführung einmal in der Konsole. Du kannst `*` mit IDs kombinieren. Ein ausdrücklich genanntes Plugin ohne `plugin.wasm` wird weiterhin abgelehnt.
+
+Ein Plugin behält seine Fähigkeiten, wenn du WASM erzwingst. Bei `require-trusted-plugins=true` erhält ein vertrauenswürdiges Plugin wie bei nativer Ausführung alle angeforderten Fähigkeiten außer `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` und `protect_mining`. Auch diese Fähigkeiten funktionieren unter WASM. Das mitgelieferte `data/`-Paket wird nicht geladen, weil nur native Plugins ein solches `data/`-Paket laden können. Bei der Ausführung gibt es weitere Unterschiede.
+
+- `usize` und `isize` sind 32 statt 64 Bit breit.
+- `plugin-heap-mb` begrenzt den Speicher jeder einzelnen Instanz statt den eines einzelnen Aufrufs. Dieser Speicher bleibt zwischen Aufrufen erhalten und schrumpft nie. Alle Aufrufe verwenden dieselbe Instanz. Ein Gelände-Plugin kann für die Phasen der Weltgenerierung bis zu 16 weitere Instanzen haben.
+- Überschreitet ein Aufruf sein Zeitbudget, bricht Calcite ihn etwa 1 ms nach Ablauf an der aktuellen Stelle ab (unter Windows nach 16 ms). Einen nativen Aufruf bricht Calcite nur ab, wenn sein Ausführungskontingent („Fuel“) erschöpft ist und der Build diese Begrenzung unterstützt. Eine verspätete Rückkehr zählt als Fehler.
+- Nach einer Panic, einem Trap oder einem Abbruch wegen Zeitüberschreitung läuft der nächste Aufruf in einer neuen Instanz. Dabei gehen alle Daten im eigenen Speicher des Plugins verloren. Was der Server für das Plugin verwaltet, etwa Daten und Aufgaben, bleibt erhalten. Fordert ein Plugin `hold_tick` an, erhält es keine neue Instanz. Alle weiteren Aufrufe schlagen fehl, bis das Plugin neu geladen oder deaktiviert wird.
+
+Bei einer Wiedergabe laufen die Plugins aus `plugins/` mit der aktuellen `calcite.properties`, unabhängig von der Konfiguration bei der Aufzeichnung. Bei einer abweichenden Einstellung für `wasm-plugins` stimmt das Ergebnis nur dann überein, wenn sich beide Builds gleich verhalten.
+
+Wasmtime ist eine dynamische Bibliothek, die vom Plugin-Manifest unabhängig ist. Beim Laden des ersten WASM-Plugins prüft der Server zunächst die unter `CALCITE_WASMTIME` angegebene Datei. Danach sucht er neben dem Serverprogramm nach `libwasmtime.so`, `wasmtime.dll` oder `libwasmtime.dylib`. Er lädt Wasmtime nicht automatisch herunter.
+
+Die Einträge eines Plugin-Pakets müssen eindeutige Namen haben. Das Paket darf sowohl auf dem Datenträger als auch entpackt höchstens 512 MiB groß sein. Pro entpacktem Eintrag gilt ein Limit von 128 MiB, für `plugin.toml` von 1 MiB. Ein natives Plugin darf pro Aufruf höchstens 128 Zeilen und 64 KiB ins Log schreiben. Zeilenumbrüche innerhalb von Meldungen zählen mit.
+
+Beim Start liest der Server die Plugins parallel ein und lädt sie in der Reihenfolge, die ihre Abhängigkeiten vorgeben. In der Konsole siehst du, wie lange jedes Plugin dafür gebraucht hat. Löst ein Aufruf eine Panic aus oder überschreitet er `plugin-tick-budget-ms`, bricht der Server den Aufruf ab, läuft selbst weiter und legt einen Bericht unter `crash-reports/plugin-<time>-<id>.txt` ab. Nach `plugin-fault-limit` solchen Fehlern innerhalb von `plugin-fault-window-seconds` deaktiviert er das Plugin und benachrichtigt die Operatoren im Chat. Mit `plugin-fault-limit=0` deaktiviert er kein Plugin. Über `fault-limit` in `plugins/capabilities.toml` legst du die Grenze für ein einzelnes Plugin fest ([Fehler](../plugins/capabilities-and-budgets.md#faults)). Wird das Plugin deaktiviert, das über Berechtigungen entscheidet, haben bis zum nächsten Serverneustart nur Operatoren der Stufe 4 Plugin-Berechtigungen. Mit `plugin-permission-fallback=true` gilt stattdessen der Standardwert der jeweiligen Berechtigung. Dadurch können Spieler zuvor verweigerte Rechte erhalten.
+
+Für das Zeitbudget zählt die CPU-Zeit, die Plugin-Aufrufe auf ihrem Thread verbrauchen. Zeit, die das System etwa bei Überlastung oder beim Auslagern von Speicher mit anderen Aufgaben verbringt, geht nicht zulasten des Plugins. Überschreitet die tatsächlich verstrichene Zeit das Vierfache des Budgets, mindestens aber 50 ms, gilt das Budget unabhängig von der CPU-Zeit als überschritten. So erfasst Calcite auch Aufrufe, die schlafen oder auf eine Sperre oder Ein- und Ausgabe warten. Unter Linux zieht Calcite die Zeit ab, in der das System den Thread zurückgestellt hat, etwa weil alle Prozessoren ausgelastet sind oder das CPU-Limit eines Containers erreicht ist. Windows und macOS melden diese Wartezeit nicht, daher zählt sie dort mit. Bricht der Server einen Aufruf vor Ablauf des Plugin-Budgets ab, um seinen eigenen Tick rechtzeitig abzuschließen, verwirft er die Auswirkungen des Aufrufs, ohne einen Fehler zu zählen. `plugin-worldgen-budget-ms` (Standardwert 500) legt das Budget für jede Generierungsphase pro Chunk fest, den ein Plugin erzeugt.
+
+`plugin-terrain-tickets` begrenzt die Gesamtzahl der wartenden und aktiven [Geländeanfragen](../plugins/api/world.md#terrain_request) aller Plugins. Der Standardwert ist 16, das Minimum 1. Jedes Ticket wartet bis zu 100 Ticks, bis sein Chunk vollständig geladen ist. Danach bestimmt `plugin-terrain-ready-ticks` (Standardwert 100, Minimum 1), wie lange das Ticket aktiv bleibt. Werte bis einschließlich 100 begrenzen die Restlaufzeit, ohne sie zu verlängern. Werte über 100 halten den fertigen Chunk für die angegebene Zahl von Ticks geladen. Kurze Laufzeiten eignen sich für die Generierung im Hintergrund. Allerdings kann der Server den Chunk dann entladen, bevor ein Plugin ihn liest. Erhöhst du einen der beiden Werte, können mehr Chunks gleichzeitig geladen bleiben oder generiert werden. Dadurch können Speicherbedarf und Weltgröße steigen.
+
+Standardmäßig (`require-trusted-plugins=false`) erhalten Plugins alle bekannten Fähigkeiten, die sie in `plugin.toml` angeben und die nicht unter `deny` stehen. Erweiterte Fähigkeiten erscheinen beim Start im Log. Bei `require-trusted-plugins=true` gibst du erweiterte Fähigkeiten in `plugins/capabilities.toml` frei. Dort kannst du auch Fähigkeiten entziehen oder einem Plugin eigene Budgets zuweisen. Ist die Datei vorhanden, lässt sich aber nicht lesen oder auswerten, lädt der Server keine Plugins, bis du den Fehler behoben hast.
+
+```toml
+[plugins.homes]
+grant = ["console"]
+deny = ["files"]
+tick-budget-ms = 20
+heap-mb = 512
+```
+
+Ein Plugin, das Dienste anbietet, läuft innerhalb der Aufrufe anderer Plugins. Jedes Plugin kann seine Dienste aufrufen. Für jeden Dienstaufruf gilt der kleinere von zwei Werten als Grenze, das Tick-Budget des Dienstes oder das Restbudget des Aufrufers abzüglich 1 ms. An dieser Grenze leitet der Server den Abbruch ein und rechnet dem Aufrufer höchstens diese Zeit an. Überschreitet die CPU-Zeit des Dienstes die Grenze um mehr als 2 ms (bei einem WebAssembly-Dienst unter Windows um 18 ms), zählt der Fehler für den Dienst statt für den Aufrufer. Dasselbe gilt, wenn die tatsächlich verstrichene Zeit mehr als das Vierfache der Grenze und mindestens 50 ms beträgt. In diese Zeit fließen auch weitere Dienste ein, die der Dienst selbst aufruft. Das Zeitlimit ist höchstens so groß wie der verbleibende Teil des vierfachen Budgets des Aufrufers. Davon geht auch die verstrichene Zeit früherer Dienstaufrufe ab. Das Limit liegt jedoch mindestens 2 ms über der Grenze des Dienstes. Hat der Aufrufer keine Zeit mehr übrig, lehnt der Server weitere Dienstaufrufe ab. Der Tick wartet, bis der Dienst tatsächlich endet. Bei WebAssembly dauert das etwa 1 ms über die Grenze hinaus, unter Windows bis zu 16 ms, weil der Systemtimer dort in Schritten von 15,6 ms läuft. Ein nativer Dienst endet, wenn sein Fuel aufgebraucht ist. Je langsamer der Code sein Fuel verbraucht, desto später endet er. Ein Dienst, der die Grenze so weit überschreitet, dass ein Fehler zählt, etwa ein schlafender nativer Dienst, verzögert jeden betroffenen Tick, bis ihn die Fehler deaktivieren. Standardmäßig geschieht das nach 5 Fehlern in einer Minute.
+
+Bereits beim Öffnen einer vorkompilierten nativen Bibliothek kann Code laufen, bevor Calcite ihn prüfen kann. Nativer Code läuft ohne Sandbox im Serverprozess, auch bei nicht eingetragenen Plugins. Calcite warnt beim Laden einer nicht eingetragenen nativen Bibliothek und protokolliert alle erweiterten Fähigkeiten, die es bei `require-trusted-plugins=false` automatisch gewährt. Trage eine ID nur dann in `trusted-plugins` ein, wenn du der Programmdatei vertraust. Im strikten Modus (`require-trusted-plugins=true`) erhalten nicht eingetragene Plugins nur die 9 auf Anfrage verfügbaren Fähigkeiten und ausdrückliche Freigaben aus `plugins/capabilities.toml`. Eingetragene Plugins erhalten alle angeforderten Fähigkeiten außer `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` und `protect_mining`. Diese musst du ausdrücklich in `plugins/capabilities.toml` freigeben.
+
+Trage für die Entwicklung in `trusted-source-plugins` nur IDs von Plugins ein, deren Quellcode du vertraust. Trenne die IDs durch Kommas. Damit erlaubst du Builds mit `--safe-only`, ohne zusätzliche Host-Fähigkeiten zu gewähren oder vorkompilierte Bibliotheken zuzulassen. Der Code läuft dabei ohne Sandbox. Schon ein Hilfsmodul kann Dateien schreiben oder den Server stoppen. Quellcode mit `unsafe`, `extern`, C (`[c]`) oder zusätzlichen Abhängigkeiten erfordert stattdessen einen Eintrag in `trusted-plugins`.
+
+Plugins gelten weder durch `--dev` noch durch `compile-source-plugins` automatisch als vertrauenswürdig. Calcite prüft den Vertrauensstatus bei Ordnern, mitgeliefertem Quellcode und zwischengespeicherten Builds. Bibliotheken im Cache gleicht Calcite mit dem Build-Protokoll ab. Sorge dafür, dass nur der Server `plugins/` und `cache/plugins/` verwaltet. Bringt ein Plugin den Server zum Absturz, bleibt es in Quarantäne, bis du es mit `quarantine release <id>` freigibst.
+
+[Kameras und Weltgrenzen](../plugins/virtual-objects.md#camera-and-border) gelten pro Spieler. [Geräusche und Partikel](../plugins/worlds-and-blocks.md) können an einen einzelnen Spieler oder an Spieler in der Nähe gerichtet sein.
+
+### Ressourcenpakete für Plugins {#plugin-resource-packs}
+
+Plugins können Spielern auf zwei Wegen Ressourcenpakete bereitstellen. In beiden Fällen laden die Spieler die Pakete über den Spielport herunter. Dafür musst du nichts einrichten.
+
+**Das gemeinsame Paket aus den `assets/`-Ordnern der Plugins** bietet der Server jedem Spieler beim Beitritt getrennt vom eigenen `resource-pack` an. Spieler können es ablehnen. Calcite führt die Inhalte von `assets/` aus den Paketen oder Quellordnern aller aktivierten Plugins zusammen. Liefern zwei Plugins denselben Pfad, hat das zuletzt geladene Plugin Vorrang und Calcite vermerkt den Konflikt im Log. Nach dem Neuladen eines Plugins oder einem Hot Restart erhalten bereits verbundene Spieler nur dann ein neues Paket, wenn sich der Inhalt geändert hat. Der Vanilla-Befehl `/reload` erstellt das Paket nicht neu. Um auf das Paket zu verzichten, setze `plugin-resource-pack-assets` auf `false`.
+
+**Pakete, die ein Plugin im laufenden Betrieb veröffentlicht**, erhalten die Spieler, denen das Plugin die Adresse mitteilt. Wenn du Plugins entwickelst, findest du mehr dazu unter [Ressourcenpakete](../plugins/resource-packs.md).
+
+Calcite speichert von jedem Paket, das es über den Spielport ausliefert, eine Kopie in `cache/plugins/packs/`. Sobald das Paket ersetzt oder zurückgezogen wird, das zugehörige Plugin nicht mehr läuft oder der Server stoppt, löscht Calcite die Kopie. Beim Entfernen eines Plugins bleiben also keine Pakete zurück. Für diese Pakete gelten folgende Einstellungen in `calcite.properties`.
+
+| Einstellung | Standardwert | Wirkung |
+| --- | --- | --- |
+| `plugin-resource-pack-assets` | `true` | Legt fest, ob der Server den Spielern das gemeinsame Paket aus den `assets/`-Ordnern der Plugins anbietet |
+| `plugin-resource-pack-url` | leer | Gemeinsamer Anfang aller Paketadressen für den Fall, dass Spieler über die Beitrittsadresse keine Pakete herunterladen können. Anfragen unter diesem Pfad beantwortet der Server am Spielport oder, falls angegeben, an der Adresse aus `plugin-resource-pack-bind` |
+| `plugin-resource-pack-bind` | leer | Eigene Adresse mit Port für die Pakete, etwa `127.0.0.1:8660`, an die ein Webserver oder Reverse-Proxy Anfragen weiterleitet. Setze auch `plugin-resource-pack-url` auf die für Spieler erreichbare Adresse. Der Proxy muss den Pfad der URL unverändert lassen |
+| `plugin-resource-pack-downloads-per-address` | `16` | Anzahl der Pakete, die eine IP-Adresse gleichzeitig über den Spielport herunterladen darf. `0` hebt das Limit auf |
+
+- **Velocity:** Die Spielclients verbinden sich mit dem Proxy, der keine Pakete ausliefern kann. Solange `plugin-resource-pack-url` fehlt, bietet der Server das Paket aus den `assets/`-Ordnern nicht an und Plugins erhalten keine Adresse für ihre eigenen Pakete. Gib eine Adresse an, über die dieser Server direkt erreichbar ist, etwa `http://203.0.113.5:25566/`, oder die Adresse eines Webservers, der Anfragen an ihn weiterleitet.
+- **Tunnel und andere TCP-Proxys:** Leiten sie Verbindungen unverändert weiter, ist keine Einrichtung nötig. Erscheinen alle Spieler unter derselben IP-Adresse, erhöhe `plugin-resource-pack-downloads-per-address` oder setze den Wert auf `0`. Lassen sie nur Minecraft-Datenverkehr durch, schlagen Downloads fehl und du musst `plugin-resource-pack-url` festlegen.
+- **Bandbreite:** Downloads und Spielbetrieb teilen sich die Serververbindung. Alle Downloads zusammen erhalten höchstens 80 MiB pro Sekunde. Höchstens 256 Downloads laufen gleichzeitig. Diese Grenzen schützen den Server vor Überlastung. Das Limit pro Adresse verhindert lediglich, dass ein einzelner Client alle Plätze belegt.
+- **Neustarts:** Bei aktiviertem `crash-keep-players` läuft ein Download während eines Hot Restarts weiter. Andernfalls bricht er ab und der Spieler muss ihn erneut starten.
+- **Zugriff:** Der Spielport liefert Pakete über unverschlüsseltes HTTP aus. Jeder, der die Adresse eines Pakets kennt, kann es herunterladen.
+
+### Das Plugin-Verzeichnis {#the-plugin-directory}
+
+`update --plugins` ruft eine signierte Schlüsselliste und einen signierten Index aus einem Plugin-Verzeichnis ab. Für installierte `.calcite`-Pakete, die im Index stehen, installiert der Befehl neuere freigegebene Versionen, auch wenn das Serverprogramm bereits aktuell ist. Vor der Installation prüft er, ob ID, Version und SHA-256-Prüfsumme genau mit der Freigabe übereinstimmen. Auch `--force` umgeht diese Prüfung nicht. Hat das Verzeichnis eine installierte Version inzwischen zurückgezogen, meldet der Server das und behält sie bei. Laufende Plugins lädt er nach Möglichkeit im Betrieb neu. Andernfalls läuft die alte Version bis zum nächsten Neustart weiter. Der Server startet nur dann selbstständig neu, wenn auch Calcite ein Update erhält. Geplante Updates installieren nie Plugins. [`/plugin`](installing-plugins.md) installiert Plugins ausschließlich aus dem offiziellen Verzeichnis.
+
+Mit drei Einstellungen in `calcite.properties` wählst du das Verzeichnis aus.
+
+| Einstellung | Standardwert | Wirkung |
+| --- | --- | --- |
+| `plugin-directory-url` | `https://plugins.calcitemc.com/` | Basisadresse für `keys.json`, `index.json` und `blobs/`. Sie muss mit `https://` beginnen und auf `/` enden. `http://` ist nur auf demselben Rechner erlaubt |
+| `plugin-directory-id` | `official` | ID, die in den Signaturen des Verzeichnisses steht |
+| `plugin-directory-root-keys` | leer | Stammschlüssel für ein anderes als das offizielle Verzeichnis. Jeder Eintrag besteht aus einer Schlüssel-ID, einem Leerzeichen und dem öffentlichen Schlüssel als 64 Hexadezimalstellen mit Kleinbuchstaben. Trenne die Einträge durch Kommas |
+
+Beim offiziellen Verzeichnis `official` vertraut Calcite ausschließlich den fest eingebauten Stammschlüsseln. Über die Einstellungen kannst du keine weiteren hinzufügen. Gibst du dafür eigene Stammschlüssel an, bricht `update --plugins` ab. Eine abweichende Adresse behandelt Calcite als Spiegelserver und prüft sie mit denselben eingebauten Schlüsseln.
+
+Für ein eigenes Verzeichnis benötigst du eine eigene ID, die Adresse und mindestens einen Stammschlüssel. `calx src/directory/keys.calx public ROOT.pem` gibt den öffentlichen Teil eines Stammschlüssels aus. IDs, die sich nur durch Groß- und Kleinschreibung von `official` unterscheiden, etwa `Official`, lehnt Calcite ab.
+
+Ungültige Einstellungen verhindern den Serverstart nicht. Der Server protokolliert beim Start, was falsch ist. Bis du den Fehler behebst, bricht `update --plugins` mit dieser Begründung ab, ohne Calcite zu aktualisieren. Den zuletzt bekannten Stand jedes Verzeichnisses speichert Calcite unter dessen ID in `plugin-directory/` neben dem Weltordner.
+
+#### Ein statisches Verzeichnis signieren {#signing-a-static-directory}
+
+Für ein eigenes Verzeichnis reichen einfache Dateien auf einem statischen Webserver. Mit `keys.calx sign-index` erstellst und signierst du den Index aus einem Ordner mit `.calcite`-Paketen.
+
+1. Erzeuge die Schlüssel. `calx src/directory/keys.calx dev --dir DIR` legt in `DIR` einen temporären Stammschlüssel, einen Online-Schlüssel und eine Schlüsselliste für Tests an. Der Befehl gibt die Verzeichnis-ID `dev` und den Stammschlüssel für `plugin-directory-root-keys` aus. Für ein produktives Verzeichnis erzeugst du beide Schlüssel mit `keys.calx new`, bewahrst den Stammschlüssel offline auf und signierst die Schlüsselliste mit `keys.calx sign-keys`. Die Optionen findest du am Anfang von `src/directory/keys.calx`.
+2. Signiere den Index:
+
+   ```sh
+   calx src/directory/keys.calx sign-index --online ONLINE.pem --online-id ID --keys keys.json \
+       --directory ID --bundles BUNDLES --state STATE --out OUT
+   ```
+
+   Jedes neue Paket in `BUNDLES` durchläuft dieselben Prüfungen wie ein Upload ins offizielle Verzeichnis und wird in den Index aufgenommen. In `OUT` entstehen `keys.json`, `index.json` und `blobs/`.
+3. Lade `OUT` unverändert hoch. Trage unter `plugin-directory-url` die Adresse ein, unter `plugin-directory-id` die ID und unter `plugin-directory-root-keys` den Stammschlüssel.
+
+Bewahre `STATE` auf und mache die Datei nicht öffentlich zugänglich. Die Nummer jedes neuen Index baut auf der Nummer des zuletzt signierten Index auf. Calcite lehnt ältere Indizes und abweichende Indizes mit derselben Nummer ab. Geht `STATE` verloren, signiere mit dem Stammschlüssel eine Schlüsselliste, deren `--index-floor` über der letzten Indexnummer liegt. Ein Index gilt 7 Tage, mit `--days` auch kürzer, höchstens jedoch bis zum Ablaufdatum des Online-Schlüssels in der Schlüsselliste. Signiere ihn rechtzeitig neu. Neue Pakete werden nach Dateinamen sortiert aufgenommen. Calcite betrachtet den letzten Eintrag für ein Plugin als dessen neuestes Release. Auch wenn du das Paket aus `BUNDLES` entfernst, bleibt das Release im Index, bis du es mit `--withdraw SHA256` endgültig zurückziehst. Mit `--reason TEXT` speicherst du die Begründung für jedes zurückgezogene Release in `STATE`. `sign-index` schreibt nichts nach `OUT`, wenn ein Paket abgelehnt wird oder im dortigen Index bereits zurückgezogen wurde. Dasselbe gilt, wenn die Schlüsselliste älter als die dort vorhandene ist, die neue Indexnummer nicht höher als die bisherige wäre oder `OUT` andere Dateien als die des Verzeichnisses enthält.
+
+### Plugin-Dateien verschieben {#migrating-plugin-files}
+
+Wenn du von einer Version wechselst, in der die Datei-API für Plugins direkt auf `plugins/<id>/` zugegriffen hat, verschiebt Calcite vorhandene Dateien nicht automatisch.
+
+1. Stoppe den Server und sichere `plugins/`.
+2. Verschiebe nur die Datendateien, auf die das Plugin über die Datei-API zugreift, nach `plugins/<id>/files/`. Lass Manifeste (`plugin.toml`), Programmdateien, Konfigurationsdateien (`config.toml`) und SQLite-Datenbanken (`plugin.sqlite`) an ihrem bisherigen Ort.
+3. Behalte alle relativen Pfade bei. Erstelle beispielsweise bei Bedarf `plugins/maps/files/tiles/` und verschiebe `plugins/maps/tiles/spawn.json` nach `plugins/maps/files/tiles/spawn.json`. Ist die Zieldatei schon vorhanden, überschreibe sie nicht. Vergleiche beide Kopien und kläre alle Unterschiede vor dem Neustart.

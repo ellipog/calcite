@@ -130,7 +130,7 @@ export const SERVER_NB: ServerDict = {
 			statLostLabel: 'Mest spilletid tapt',
 			statLostNote: 'mot {offRolled} når serveren lagrer slik vanilla gjør',
 			statDupLabel: 'Items tapt eller duplisert',
-			statDupNote: 'når serveren lagrer slik vanilla gjør, ble {offDuplicated} items duplisert',
+			statDupNote: 'når serveren lagrer slik vanilla gjør, ble {low} til {high} av {total} items duplisert',
 		},
 		performance: {
 			title: 'Verdensgenerering',

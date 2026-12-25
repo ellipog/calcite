@@ -1,6 +1,6 @@
 // Supported locales and URL/Accept-Language helpers. Shared between proxy, server and client.
 
-export const LOCALES = ['en', 'zh', 'ja', 'es', 'pt', 'nb', 'sv'] as const;
+export const LOCALES = ['en', 'zh', 'ja', 'es', 'pt', 'nb', 'sv', 'de', 'pl'] as const;
 export type Locale = (typeof LOCALES)[number];
 
 export const DEFAULT_LOCALE: Locale = 'en';
@@ -14,6 +14,8 @@ export const HTML_LANG: Record<Locale, string> = {
 	pt: 'pt-BR',
 	nb: 'nb-NO',
 	sv: 'sv-SE',
+	de: 'de-DE',
+	pl: 'pl-PL',
 };
 
 export const INTL_LOCALE: Record<Locale, string> = {
@@ -24,6 +26,8 @@ export const INTL_LOCALE: Record<Locale, string> = {
 	pt: 'pt-BR',
 	nb: 'nb-NO',
 	sv: 'sv-SE',
+	de: 'de-DE',
+	pl: 'pl-PL',
 };
 
 export const OG_LOCALE: Record<Locale, string> = {
@@ -34,6 +38,8 @@ export const OG_LOCALE: Record<Locale, string> = {
 	pt: 'pt_BR',
 	nb: 'nb_NO',
 	sv: 'sv_SE',
+	de: 'de_DE',
+	pl: 'pl_PL',
 };
 
 export const HREFLANG: Record<Locale, string> = {
@@ -44,6 +50,8 @@ export const HREFLANG: Record<Locale, string> = {
 	pt: 'pt-BR',
 	nb: 'nb-NO',
 	sv: 'sv-SE',
+	de: 'de-DE',
+	pl: 'pl-PL',
 };
 
 export const DOCS_DIR: Record<Exclude<Locale, 'en'>, string> = {
@@ -53,6 +61,8 @@ export const DOCS_DIR: Record<Exclude<Locale, 'en'>, string> = {
 	pt: 'pt-BR',
 	nb: 'nb',
 	sv: 'sv',
+	de: 'de',
+	pl: 'pl',
 };
 
 export const LOCALE_LABELS: Record<Locale, { native: string; short: string }> = {
@@ -63,10 +73,12 @@ export const LOCALE_LABELS: Record<Locale, { native: string; short: string }> = 
 	pt: { native: 'Português', short: 'PT' },
 	nb: { native: 'Norsk', short: 'NO' },
 	sv: { native: 'Svenska', short: 'SV' },
+	de: { native: 'Deutsch', short: 'DE' },
+	pl: { native: 'Polski', short: 'PL' },
 };
 
 export function isLocale(value: string | undefined | null): value is Locale {
-	return value === 'en' || value === 'zh' || value === 'ja' || value === 'es' || value === 'pt' || value === 'nb' || value === 'sv';
+	return typeof value === 'string' && LOCALES.some((locale) => locale === value);
 }
 
 

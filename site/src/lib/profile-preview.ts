@@ -4,7 +4,7 @@
 
 import { INTL_LOCALE, type Locale } from './i18n/config';
 import { profilePhases } from './i18n/profile-charts';
-import { profileNumbers, unitsOf } from './i18n/profile';
+import { polishProfileNoun, profileNumbers, unitsOf } from './i18n/profile';
 import { fmtDuration, type CalciteProfile, type PhaseId } from '@/lib/profile-types';
 
 export interface PhaseShare {
@@ -103,6 +103,24 @@ const WORDS: Record<Locale, Words> = {
 		head: (length, players, version) => `${length}${version && ` i ${version}`} med ${players}.`,
 		shares: (phases) => ` ${list(phases, ' · ')}.`,
 		slowest: (ms) => ` Tregeste tick tok ${ms} ms.`,
+	},
+	pl: {
+		comma: ', ',
+		title: (tps, mean) => `Profil · ${tps} TPS, ${mean} ms na tick`,
+		ticks: (count, n) => `${n} ${polishProfileNoun(count, 'tick')}`,
+		players: (count, n) => `${n} ${polishProfileNoun(count, 'player')}`,
+		head: (length, players, version) => `${length}${version && ` · ${version}`} · ${players}.`,
+		shares: (phases) => ` ${list(phases, ' · ')}.`,
+		slowest: (ms) => ` Najwolniejszy tick: ${ms} ms.`,
+	},
+	de: {
+		comma: ', ',
+		title: (tps, mean) => `Profil · ${tps} TPS, ${mean} ms pro Tick`,
+		ticks: (count, n) => (count === 1 ? '1 Tick' : `${n} Ticks`),
+		players: (_, n) => `${n} Spieler`,
+		head: (length, players, version) => `${length}${version && ` in ${version}`} · ${players}.`,
+		shares: (phases) => ` ${list(phases, ' · ')}.`,
+		slowest: (ms) => ` Langsamster Tick: ${ms} ms.`,
 	},
 	sv: {
 		comma: ', ',

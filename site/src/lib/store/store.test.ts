@@ -416,14 +416,22 @@ const JAM = {
 	placement: 'strip',
 };
 
-test('shelves and events accept older titles and preserve Norwegian titles when supplied', () => {
-	for (const title of [JAM.title, { ...JAM.title, nb: 'Vinterens pluginkonkurranse' }]) {
+test('shelves and events preserve each optional title independently', () => {
+	for (const title of [
+		JAM.title,
+		{ ...JAM.title, nb: 'Vinterens pluginkonkurranse' },
+		{ ...JAM.title, sv: 'Vinterns plugintävling' },
+		{ ...JAM.title, de: 'Winterfest' },
+		{ ...JAM.title, pl: 'Zimowy konkurs wtyczek' },
+	]) {
 		assert.deepEqual(shelfOf({ ...SHELVES[0], title })?.title, title);
 		assert.deepEqual(eventOf({ ...JAM, title })?.title, title);
 	}
-	const invalid = { ...JAM.title, nb: 42 };
-	assert.equal(shelfOf({ ...SHELVES[0], title: invalid }), null);
-	assert.equal(eventOf({ ...JAM, title: invalid }), null);
+	for (const locale of ['nb', 'sv', 'de', 'pl']) {
+		const invalid = { ...JAM.title, [locale]: 42 };
+		assert.equal(shelfOf({ ...SHELVES[0], title: invalid }), null);
+		assert.equal(eventOf({ ...JAM, title: invalid }), null);
+	}
 });
 
 test('the event comes from the directory, on its tab, from its first day to its last', async () => {

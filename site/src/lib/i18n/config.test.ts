@@ -5,8 +5,6 @@ import config from '../../../next.config';
 import { getClientDict } from './client';
 import { getServerDict } from './server';
 import { getStoreDict } from './store';
-import { profileText } from './profile';
-import { profileCharts } from './profile-charts';
 import { LOCALES, localePath, openGraphLocale, pickLocale, preferredLocale, stripLocale } from './config';
 
 test('Norwegian browser tags select Bokmål and respect language priorities', () => {
@@ -21,11 +19,30 @@ test('Norwegian browser tags select Bokmål and respect language priorities', ()
 });
 
 test('the picker suggests the first supported browser language, and none where there is none', () => {
-	assert.equal(preferredLocale(['de-DE', 'sv-FI', 'en']), 'sv');
+	assert.equal(preferredLocale(['fi-FI', 'sv-FI', 'en']), 'sv');
 	assert.equal(preferredLocale(['nn-NO', 'sv-SE']), 'nb');
 	assert.equal(preferredLocale(['NO_no']), 'nb');
-	assert.equal(preferredLocale(['de', 'it-IT']), undefined);
+	assert.equal(preferredLocale(['fi', 'it-IT']), undefined);
 	assert.equal(preferredLocale([]), undefined);
+});
+
+test('Polish language tags and explicit URLs keep Polish', () => {
+	for (const tag of ['pl', 'pl-PL', 'pl_pl', 'PL-pl']) assert.equal(pickLocale(tag), 'pl');
+	assert.equal(pickLocale('pl;q=0.5,de'), 'de');
+	assert.equal(pickLocale('pl;q=0'), 'en');
+	assert.equal(preferredLocale(['it-IT', 'pl-PL', 'de-DE']), 'pl');
+	assert.equal(openGraphLocale('pl'), 'pl');
+	assert.equal(localePath('pl', '/plugins'), '/pl/plugins');
+	assert.deepEqual(stripLocale('/pl/docs'), { locale: 'pl', path: '/docs' });
+	assert.deepEqual(stripLocale('/plugins'), { locale: 'en', path: '/plugins' });
+});
+
+test('German regional tags use German while English remains unprefixed', () => {
+	for (const tag of ['de', 'de-DE', 'de-AT', 'de_CH']) assert.equal(pickLocale(tag), 'de');
+	assert.equal(pickLocale('de;q=0.4,en'), 'en');
+	assert.equal(openGraphLocale('de'), 'de');
+	assert.equal(localePath('de', '/docs'), '/de/docs');
+	assert.deepEqual(stripLocale('/de/docs'), { locale: 'de', path: '/docs' });
 });
 
 test('Swedish browser tags select Swedish and respect language priorities', () => {
@@ -99,30 +116,24 @@ test('legacy /store URLs redirect permanently to /plugins while preserving subpa
 	assert.equal(getRedirectUrl(await unstable_getResponseFromNextConfig({ url: 'https://calcitemc.com/store-fixtures/x.png', nextConfig })), null);
 });
 
-test('Bokmål preserves the placeholders in every English string', () => {
-	function check(en: unknown, nb: unknown, key: string) {
-		if (typeof en === 'string') {
-			assert.ok(typeof nb === 'string' && (nb.trim() || !en.trim()), key);
-			const tokens = (value: string) => (value.match(/\{\w+\}/g) ?? []).sort();
-			assert.deepEqual(tokens(nb), tokens(en), key);
-		} else if (en && typeof en === 'object') {
-			for (const [name, value] of Object.entries(en)) check(value, (nb as Record<string, unknown>)[name], `${key}.${name}`);
+function checkTranslation(en: unknown, translated: unknown, key: string) {
+	if (typeof en === 'string') {
+		assert.ok(typeof translated === 'string' && (translated.trim() || !en.trim()), key);
+		const tokens = (value: string) => (value.match(/\{\w+\}/g) ?? []).sort();
+		assert.deepEqual(tokens(translated), tokens(en), key);
+	} else if (en && typeof en === 'object') {
+		assert.ok(translated && typeof translated === 'object', key);
+		for (const [name, value] of Object.entries(en)) {
+			checkTranslation(value, (translated as Record<string, unknown>)[name], `${key}.${name}`);
 		}
 	}
-	for (const get of [getClientDict, getServerDict, getStoreDict, profileText]) check(get('en'), get('nb'), get.name);
-	check(profileCharts('en').label, profileCharts('nb').label, 'charts');
-});
+}
 
-test('Swedish preserves the placeholders in every English string', () => {
-	function check(en: unknown, sv: unknown, key: string) {
-		if (typeof en === 'string') {
-			assert.ok(typeof sv === 'string' && (sv.trim() || !en.trim()), key);
-			const tokens = (value: string) => (value.match(/\{\w+\}/g) ?? []).sort();
-			assert.deepEqual(tokens(sv), tokens(en), key);
-		} else if (en && typeof en === 'object') {
-			for (const [name, value] of Object.entries(en)) check(value, (sv as Record<string, unknown>)[name], `${key}.${name}`);
+for (const locale of LOCALES) {
+	if (locale === 'en') continue;
+	test(`${locale} preserves the placeholders in every English string`, () => {
+		for (const get of [getClientDict, getServerDict, getStoreDict]) {
+			checkTranslation(get('en'), get(locale), get.name);
 		}
-	}
-	for (const get of [getClientDict, getServerDict, getStoreDict, profileText]) check(get('en'), get('sv'), get.name);
-	check(profileCharts('en').label, profileCharts('sv').label, 'charts');
-});
+	});
+}

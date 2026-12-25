@@ -8,6 +8,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useLocale } from '@/components/locale-provider';
 import { t as tpl } from '@/lib/i18n/client-en';
+import { profileNoun } from '@/lib/i18n/profile';
 import { profileCharts } from '@/lib/i18n/profile-charts';
 import { stepLabel } from '@/lib/i18n/profile-steps';
 import { type Locale } from '@/lib/i18n/config';
@@ -220,7 +221,7 @@ export function FlamegraphView({ tree, ticks }: { tree: ProfileTreeNode; ticks: 
 						label.noMatch
 					) : (
 						<>
-							<b className="bg-ink px-1 font-normal text-paper">{number(matched.n)}</b> {matched.n === 1 ? label.frame : label.frames} · {number(matched.msTick, 2)} {label.msTick} · {tpl(label.ofTick, { pct: percent(matched.pct) })}
+							<b className="bg-ink px-1 font-normal text-paper">{number(matched.n)}</b> {profileNoun(locale, matched.n, 'frame', matched.n === 1 ? label.frame : label.frames)} · {number(matched.msTick, 2)} {label.msTick} · {tpl(label.ofTick, { pct: percent(matched.pct) })}
 						</>
 					)}
 				</p>

@@ -45,7 +45,7 @@ The site is then at http://localhost:3000. Under `next dev` it also serves two i
 
 ### Languages
 
-Every public page is in seven languages: English at its plain address, and `zh`, `ja`, `es`, `pt`, `nb` and `sv` under a prefix, such as `/ja/docs`. `next.config.ts` serves the plain addresses from `src/app/[locale]/` as `en`. The site's own text is in `src/lib/i18n/`: `server-*.ts` for what the server draws, `client-*.ts` for what runs in the browser, `store-*.ts` for the Store, and `profile.ts`, `profile-charts.ts` and `settings-docs.ts` with every language in one file. The `-en` files declare the types the others follow, so a key added there has to be added in every language. A docs page is read from its translation in `docs/i18n/` where there is one, and from the English file where there isn't.
+Every public page is in nine languages: English at its plain address, and `zh`, `ja`, `es`, `pt`, `nb`, `sv`, `de` and `pl` under a prefix, such as `/ja/docs`. `next.config.ts` serves the plain addresses from `src/app/[locale]/` as `en`. The site's own text is in `src/lib/i18n/`: `server-*.ts` for what the server draws, `client-*.ts` for what runs in the browser, `store-*.ts` for the Store, and `profile.ts`, `profile-charts.ts` and `settings-docs.ts` with every language in one file. The `-en` files declare the types the others follow, so a key added there has to be added in every language. A docs page is read from its translation in `docs/i18n/` where there is one, and from the English file where there isn't.
 
 ### Benchmark numbers
 
