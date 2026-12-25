@@ -772,7 +772,7 @@ Outro plugin foi desativado ou descarregado.
 
 ## player_login
 
-Um cliente entrou e o servidor verificou o banimento, a lista de permissões e se havia vaga. Se o servidor recusar a entrada, o evento começa cancelado com o motivo. Cancelar recusa a entrada com o motivo. Desfazer o cancelamento permite passar pela verificação que o recusou; as demais continuam valendo.
+Um cliente entrou e o servidor verificou o banimento, a lista de permissões e se havia vaga. Se o servidor recusar a entrada, o evento começa cancelado com o motivo. Cancelar recusa a entrada com o motivo. Desfazer o cancelamento permite passar pela verificação que o recusou; as demais continuam valendo. O servidor para enquanto os manipuladores são executados, então eles podem consultar um banco de dados ou a web e esperar a resposta com `async_wait`. Nenhum outro evento de um login permite isso.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3554,7 +3554,7 @@ Onde um jogador que está entrando aparece no jogo, antes de os chunks de lá se
 
 ## login_profile
 
-Já se sabe quem é um cliente, pelo servidor de sessões, pelo provedor de autenticação, por um proxy ou, no modo offline, pelo próprio nome, e nada mais foi verificado. Cancelar o recusa com o motivo. O perfil pode ser alterado, e então os banimentos, a lista de permissões, a lotação, a lista de operadores, o arquivo do jogador e `player_login` seguem o novo. Um cliente também é recusado se um manipulador falhar ou deixar um nome ou UUID que nenhum jogador pode ter.
+Já se sabe quem é um cliente, pelo servidor de sessões, pelo provedor de autenticação, por um proxy ou, no modo offline, pelo próprio nome, e nada mais foi verificado. Cancelar o recusa com o motivo. O perfil pode ser alterado, e então os banimentos, a lista de permissões, a lotação, a lista de operadores, o arquivo do jogador e `player_login` seguem o novo. Um cliente também é recusado se um manipulador falhar ou deixar um nome ou UUID que nenhum jogador pode ter. Um manipulador que precisa esperar algo, como um banco de dados, ativa `hold`: este login espera, e nada mais, até o plugin chamar `connection_go_on`. Então o mesmo manipulador recebe o evento de novo, com o que deixou da primeira vez, e os seguintes vêm depois. Ele pode segurá-lo outra vez. Um login dura no máximo 30 segundos, e depois disso o cliente é recusado, assim como se o plugin que o segura for desativado ou recarregado.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3570,6 +3570,7 @@ Já se sabe quem é um cliente, pelo servidor de sessões, pelo provedor de aute
 | `uuid` | `str` | sim | O UUID como texto. Só um plugin com `auth` pode alterá-lo. |
 | `properties` | `list:nbt` | sim | O que o servidor de sessões diz dele, uma lista de compostos com `name`, `value` e, se assinada, `signature`. A skin está na chamada `textures`. |
 | `reason` | `text` | sim | Por que é recusado, se cancelado. |
+| `hold` | `bool` | sim | Se este plugin segura o login. Cada chamada começa com false. |
 
 ## sign_written
 

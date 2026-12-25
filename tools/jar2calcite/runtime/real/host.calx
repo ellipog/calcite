@@ -66,6 +66,13 @@ pub enum ToShow {
     Act(Uuid, String, Uuid?, Tag, fn(mut Host, Uuid, String, Uuid?, Tag))
 }
 
+/// Something the plugin asked for outside where the server doesn't take it, as somebody logs in. The next tick asks.
+enum Late {
+    Web(List<u8>)
+    Hash(List<u8>)
+    Socket(u32, String)
+}
+
 // A port, and the connections that came to it which the plugin hasn't taken.
 struct OpenPort {
     state: PortState
@@ -117,6 +124,10 @@ fn settings_off(path: String) -> str? {
 
 fn show_all(h: mut Host) {
     h.show_rest()
+}
+
+fn send_rest_of(h: mut Host) {
+    h.send_rest()
 }
 
 fn is_right_in_plugins(path: String) -> bool {
@@ -214,6 +225,14 @@ pub struct Host {
     // What the plugin sent on those that the server has no room for yet, and which of them the plugin has closed.
     unsent: Map<i64, List<u8>> = Map()
     parting: Set<i64> = Set()
+    // What's still to be asked for, by the plugin's number for it, which is below zero. Once it's been asked for, the
+    // server has another number for it.
+    late: List<(i64, Late)> = []
+    // What does that and sends what's unsent, once there has been any: a plugin that never asks for anything outside
+    // doesn't have the code.
+    sends_rest: (fn(mut Host))? = none
+    late_ops: Map<i64, u64> = Map()
+    late_numbers: Map<u64, i64> = Map()
     /// How long each player's titles last, once the plugin has said.
     titles: Map<(i64, i64), TitleTimes> = Map()
     /// What the server has refused, so it's only said once.
@@ -391,12 +410,75 @@ impl Host {
             },
             err(e) => HttpResult.Failed(HttpFailure.Failed(String(e.name()))),
         }
-        self.answers.insert(i64.wrap(op), result)
+        let number = self.number_of(op)
+        self.forget_late(number)
+        self.answers.insert(number, result)
+    }
+
+    // The plugin's number for one of the server's operations, and the other way around.
+    fn number_of(self, op: u64) -> i64 {
+        return self.late_numbers.get(op) ?? i64.wrap(op)
+    }
+
+    fn op_of(self, number: i64) -> u64 {
+        return self.late_ops.get(number) ?? u64.wrap(number)
+    }
+
+    fn is_late(self, number: i64) -> bool {
+        return number < 0 and self.late.any(|l| l.0 == number)
+    }
+
+    fn forget_late(mut self, number: i64) {
+        self.late.retain(|l| l.0 != number)
+        if let op = self.late_ops.remove(number) { _ = self.late_numbers.remove(op) }
+    }
+
+    fn ask_later(mut self, what: own Late) -> i64 {
+        self.never_started -= 1
+        self.late.push((self.never_started, what))
+        self.sends_rest = some(send_rest_of)
+        return self.never_started
+    }
+
+    fn start_late(self, what: Late) -> u64 ! AbiError {
+        let op = match what {
+            Web(ask) => try self.ctx().async_http(ask, HTTP_CALLBACK),
+            Hash(ask) => try self.ctx().async_hash(ask, HTTP_CALLBACK),
+            Socket(kind, address) => try self.ctx().async_socket(kind, address, SOCKET_CALLBACK),
+        }
+        return op.raw
+    }
+
+    // Asks for what couldn't be asked for before.
+    fn ask_late(mut self) {
+        if self.late.is_empty() {
+            return
+        }
+        let all = self.late.copy()
+        self.late.clear()
+        for (number, what) in all {
+            match self.start_late(what) {
+                ok(op) => {
+                    self.late_ops.insert(number, op)
+                    self.late_numbers.insert(op, number)
+                },
+                err(e) => {
+                    // Somebody is logging in still, so it waits for the tick.
+                    if e.code == STATUS_WRONG_SCOPE or e.code == STATUS_WRONG_PHASE {
+                        self.late.push((number, what.copy()))
+                    } else if let Socket(_, _) = what {
+                        self.sockets.insert(number, [SocketNews.Ended("the server refused the connection: {e.name()}")])
+                    } else {
+                        self.answers.insert(number, HttpResult.Failed(HttpFailure.Failed("the server refused the request: {e.name()}")))
+                    }
+                },
+            }
+        }
     }
 
     /// Takes what came of a connection.
     pub fn take_news(mut self, op: u64) {
-        let number = i64.wrap(op)
+        let number = self.number_of(op)
         if self.ports.contains(number) {
             self.take_port_news(op)
             return
@@ -646,7 +728,12 @@ impl Host {
 
     /// What the server knows of a player's connection.
     pub fn connection_of(self, who: Uuid) -> Tag {
-        let p = self.player(who) else return Tag.End
+        return if let ok(tag) = from_bytes(self.connection_bytes(who)) { tag } else { Tag.End }
+    }
+
+    /// The same as the server gives it, none where it knows nothing.
+    pub fn connection_bytes(self, who: Uuid) -> List<u8> {
+        let p = self.player(who) else return []
         // The server doesn't say what the connection of somebody who's leaving is, but it answers about it: its handle
         // is the player's own with another kind.
         let connection = if let ok(c) = self.ctx().player_connection(p) {
@@ -654,10 +741,14 @@ impl Host {
         } else if self.leaving == some(who) {
             Connection { raw: (p.raw & 0x00ffffffffffffff) | (CONNECTION_KIND << 56) }
         } else {
-            return Tag.End
+            return []
         }
-        let ok(bytes) = self.ctx().connection_info(connection) else return Tag.End
-        return if let ok(tag) = from_bytes(bytes) { tag } else { Tag.End }
+        return if let ok(bytes) = self.ctx().connection_info(connection) { bytes } else { [] }
+    }
+
+    /// Whether they're leaving, and this call tells the plugin.
+    pub fn is_leaving(self, who: Uuid) -> bool {
+        return self.leaving == some(who)
     }
 
     /// One of the options a player's client has, as `connection_info` names them.
@@ -1080,7 +1171,7 @@ impl Host {
 
     /// Starts a password's hash and gives its number, or `none` where the server won't work it out. The answer comes as a
     /// request's does.
-    pub fn hash_start(self, ask: HashWork) -> i64? {
+    pub fn hash_start(mut self, ask: HashWork) -> i64? {
         var fields = LinkedMap<String, Tag>()
         fields.insert("algorithm", Tag.String(String(ask.algorithm)))
         for (name, bytes) in [("password", ask.password.copy()), ("salt", ask.salt.copy()), ("secret", ask.secret.copy()), ("data", ask.more.copy())] {
@@ -1089,8 +1180,11 @@ impl Host {
         for (name, n) in [("rounds", ask.rounds), ("length", u32.wrap(ask.len)), ("memory", ask.memory), ("lanes", ask.lanes)] {
             fields.insert(String(name), Tag.Int(i32.wrap(n)))
         }
-        let ok(op) = self.ctx().async_hash(to_bytes(Tag.Compound(fields)), HTTP_CALLBACK) else return none
-        return some(i64.wrap(op.raw))
+        let request = to_bytes(Tag.Compound(fields))
+        return match self.ctx().async_hash(request, HTTP_CALLBACK) {
+            ok(op) => some(i64.wrap(op.raw)),
+            err(e) => if e.code == STATUS_WRONG_PHASE { some(self.ask_later(Late.Hash(request))) } else { none },
+        }
     }
 
     // The web.
@@ -1114,9 +1208,13 @@ impl Host {
         if ask.timeout > 0 {
             fields.insert("timeout_ms", Tag.Int(i32.wrap(ask.timeout.min(30000))))
         }
-        match self.ctx().async_http(to_bytes(Tag.Compound(fields)), HTTP_CALLBACK) {
+        let packed = to_bytes(Tag.Compound(fields))
+        match self.ctx().async_http(packed, HTTP_CALLBACK) {
             ok(op) => return i64.wrap(op.raw),
             err(e) => {
+                if e.code == STATUS_WRONG_PHASE {
+                    return self.ask_later(Late.Web(packed))
+                }
                 self.never_started -= 1
                 self.answers.insert(self.never_started, HttpResult.Failed(HttpFailure.Failed("the server refused the request: {e.name()}")))
                 return self.never_started
@@ -1130,8 +1228,10 @@ impl Host {
 
     pub fn http_forget(mut self, id: i64) {
         _ = self.answers.remove(id)
-        if id > 0 {
-            if let err(_) = self.ctx().async_cancel(AsyncOp { raw: u64.wrap(id) }) {}
+        let op = self.op_of(id)
+        self.forget_late(id)
+        if i64.wrap(op) > 0 {
+            if let err(_) = self.ctx().async_cancel(AsyncOp { raw: op }) {}
         }
     }
 
@@ -1140,12 +1240,21 @@ impl Host {
         return if let ok(us) = self.ctx().between_left() { i64(us) } else { 0 }
     }
 
+    /// Whether this call may hold the server up at all. It can't in most events of a client that connects, where the
+    /// server refuses any question about an operation, even about one that never was.
+    pub fn can_hold(self) -> bool {
+        return match self.ctx().async_result(AsyncOp { raw: 0 }) {
+            ok(_) => true,
+            err(e) => e.code != STATUS_WRONG_SCOPE,
+        }
+    }
+
     pub fn wait_outside(mut self, millis: i64) -> (i64, Held) {
         let ok(w) = self.ctx().async_wait(u32.wrap(millis)) else return (0, Held.Limit)
         // `server_now_millis` stands still in a tick.
         self.clock += i64(w.waited_ms)
         if w.op != 0 {
-            if self.sockets.contains(i64.wrap(w.op)) or self.ports.contains(i64.wrap(w.op)) {
+            if self.sockets.contains(self.number_of(w.op)) or self.ports.contains(i64.wrap(w.op)) {
                 self.take_news(w.op)
             } else {
                 self.take_answer(w.op)
@@ -1188,6 +1297,11 @@ impl Host {
                 return i64.wrap(op.raw)
             },
             err(e) => {
+                if e.code == STATUS_WRONG_SCOPE {
+                    let number = self.ask_later(Late.Socket(kind, address.copy()))
+                    self.sockets.insert(number, [])
+                    return number
+                }
                 self.never_started -= 1
                 self.sockets.insert(self.never_started, [SocketNews.Ended("the server refused the connection: {e.name()}")])
                 return self.never_started
@@ -1206,20 +1320,26 @@ impl Host {
     }
 
     pub fn socket_send(mut self, number: i64, bytes: List<u8>) -> bool {
-        if number < 0 {
-            return false
-        }
         if let waits = mut self.unsent.find(number) {
             waits.extend(bytes)
             return true
         }
-        match self.ctx().async_send(AsyncOp { raw: u64.wrap(number) }, bytes) {
+        if self.is_late(number) {
+            self.hold_back(number, bytes)
+            return true
+        }
+        let op = self.op_of(number)
+        if i64.wrap(op) < 0 {
+            return false
+        }
+        match self.ctx().async_send(AsyncOp { raw: op }, bytes) {
             ok => return true,
             err(e) => {
-                if e.code != STATUS_DENIED or not self.unread.contains(number) {
+                // As somebody logs in the server takes nothing for a connection, and it goes out with the next tick.
+                if e.code != STATUS_WRONG_SCOPE and (e.code != STATUS_DENIED or not self.unread.contains(number)) {
                     return false
                 }
-                self.unsent.insert(number, bytes.copy())
+                self.hold_back(number, bytes)
                 return true
             },
         }
@@ -1239,24 +1359,31 @@ impl Host {
         return true
     }
 
-    /// Sends what the server had no room for, as far as it has now. Each tick does.
+    /// Asks for and sends what the server didn't take before, as far as it does now. Each tick does.
     pub fn send_on(mut self) {
-        if self.unsent.is_empty() {
-            return
-        }
+        if let sends = self.sends_rest { sends(mut self) }
+    }
+
+    fn hold_back(mut self, number: i64, bytes: List<u8>) {
+        self.unsent.insert(number, bytes.copy())
+        self.sends_rest = some(send_rest_of)
+    }
+
+    fn send_rest(mut self) {
+        self.ask_late()
         var gone = List<i64>()
         for (number, _) in self.unsent {
             gone.push(number)
         }
         for number in gone {
             let waits = self.unsent.remove(number) else continue
-            let op = AsyncOp { raw: u64.wrap(number) }
+            let op = AsyncOp { raw: self.op_of(number) }
             var at = 0usize
             var is_over = false
             while at < waits.len() {
                 let end = waits.len().min(at + 1048576)
                 if let err(e) = self.ctx().async_send(op, waits[at..end].copy()) {
-                    is_over = e.code != STATUS_DENIED
+                    is_over = e.code != STATUS_DENIED and e.code != STATUS_WRONG_SCOPE
                     break
                 }
                 at = end
@@ -1265,6 +1392,7 @@ impl Host {
                 self.unsent.insert(number, waits[at..].copy())
             } else if self.parting.contains(number) {
                 self.parting.remove(number)
+                self.forget_late(number)
                 if let err(_) = self.ctx().async_cancel(op) {}
             }
         }
@@ -1273,14 +1401,28 @@ impl Host {
     pub fn socket_close(mut self, number: i64) {
         _ = self.sockets.remove(number)
         _ = self.unread.remove(number)
+        // Nobody has opened it yet, so there's nobody to say goodbye to either.
+        if self.is_late(number) {
+            self.forget_late(number)
+            _ = self.unsent.remove(number)
+            return
+        }
         if self.unsent.contains(number) {
             self.parting.insert(number)
             return
         }
-        if number > 0 {
+        let op = self.op_of(number)
+        if i64.wrap(op) > 0 {
             // The server has closed one that's over already.
-            if let err(_) = self.ctx().async_cancel(AsyncOp { raw: u64.wrap(number) }) {}
+            if let err(e) = self.ctx().async_cancel(AsyncOp { raw: op }) {
+                if e.code == STATUS_WRONG_SCOPE {
+                    self.hold_back(number, [])
+                    self.parting.insert(number)
+                    return
+                }
+            }
         }
+        self.forget_late(number)
     }
 
     pub fn port_open(mut self, address: String) -> i64 {

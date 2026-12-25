@@ -684,7 +684,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## connection_go_on
 
-Solta uma conexão que este plugin segura desde `connection_configured`, quando o próximo tick começa. O cliente segue quando nenhum outro plugin o segura. Não faz nada com uma conexão que este plugin não segura.
+Solta uma conexão que este plugin segura desde `connection_configured` ou `login_profile`, quando o próximo tick começa. O cliente segue quando nenhum outro plugin o segura, e depois de `login_profile` o manipulador que o segurou recebe o evento de novo. Não faz nada com uma conexão que este plugin não segura.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

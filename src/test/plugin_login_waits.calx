@@ -1,0 +1,174 @@
+/// Checks that a handler of `player_login` can ask outside and wait for the answer, for which the server stands still
+/// as Paper's main thread does (D2998), on a live server and on Wasmtime: it opens a connection and asks a web
+/// server, waits for both and lets the player in or turns them away by what came, the log names the plugin, and the
+/// other events of a login still refuse that.
+module test.plugin_login_waits
+
+import plugin.loader.{Notice}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import std.time.{Instant}
+import test.support.hostile.{Rig, load_vanilla_data, open_server_with_plugins, stopped}
+import test.support.plugin_fixture.{build_plugin, plugin_host}
+import test.support.slow_peers.{start}
+
+// Whom it asks is in the player's name: `A40123x40124` asks the web server at the first port and connects to the
+// second, and is let in. One that starts with an R is turned away with what came.
+const ASKER: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, NetCtx, Player, SOCKET_KIND_TCP}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag, decode_any}
+
+@plugin(id: "asker", api: "1.27")
+pub struct Asker {
+    profile: Profile
+    login: Login
+}
+
+fn request(url: String) -> List<u8> {
+    var m = LinkedMap<String, Tag>()
+    m.insert("method", Tag.String("GET"))
+    m.insert("url", Tag.String(url.copy()))
+    return to_bytes(Tag.Compound(m))
+}
+
+fn told(bytes: List<u8>) -> String {
+    var at: usize = 0
+    let ok(Tag.Compound(m)) = decode_any(bytes, mut at) else return String("nothing")
+    for name in ["body", "data"] {
+        if let Tag.ByteArray(b) = m.find(name) {
+            if let text = String.from_utf8(b.map(|x| u8.wrap(x))) { return text.trim().copy() }
+        }
+    }
+    if let Tag.String(why) = m.find("error") { return why.copy() }
+    return String("connected")
+}
+
+@on("login_profile")
+pub fn profile(ctx: NetCtx, _e: Event) ! AbiError {
+    let waited = match ctx.async_wait(1) {
+        ok(_) => String("waited"),
+        err(x) => String(x.name()),
+    }
+    let opened = match ctx.async_socket(SOCKET_KIND_TCP, "127.0.0.1:1", 7) {
+        ok(_) => String("opened"),
+        err(x) => String(x.name()),
+    }
+    let asked = match ctx.async_http(request("http://127.0.0.1:1/"), 7) {
+        ok(_) => String("asked"),
+        err(x) => String(x.name()),
+    }
+    try ctx.log(LOG_LEVEL_INFO, "profile {waited} {opened} {asked}")
+}
+
+@on("player_login")
+pub fn login(ctx: NetCtx, e: Event) ! AbiError {
+    let raw: i64? = e.get("player")
+    let name = try ctx.player_name(Player { raw: u64.wrap(raw ?? 0) })
+    let ports = name[1..].split("x")
+    let web = try ctx.async_http(request("http://127.0.0.1:{ports[0]}/150"), 7)
+    let line = try ctx.async_socket(SOCKET_KIND_TCP, "127.0.0.1:{ports[1]}", 7)
+    var body = String()
+    var heard = String()
+    for _ in 0..20 {
+        let got = try ctx.async_wait(2000)
+        if got.op == web.raw { body = told(try ctx.async_result(web)) }
+        if got.op == line.raw { heard = "{heard}{told(try ctx.async_result(line))} " }
+        if not body.is_empty() and heard.contains("closed") { break }
+    }
+    // It has ended by itself, so there's nothing left to close.
+    let shut = match ctx.async_cancel(line) {
+        ok => String("shut"),
+        err(x) => String(x.name()),
+    }
+    try ctx.log(LOG_LEVEL_INFO, "login {body} {heard}{shut}")
+    if name.starts_with("R") {
+        try ctx.event_set_field("reason", to_bytes(Tag.String("the web said {body}")))
+        try Event.cancel(ctx, true)
+    }
+}
+"#
+
+struct Heard {
+    logs: List<String> = []
+    faults: List<String> = []
+    // The handlers that held a tick up, and for how many milliseconds.
+    held: List<(String, u64)> = []
+}
+
+fn heard(rig: mut Rig) -> Heard {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    var out = Heard {}
+    for n in d.host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => out.logs.push(text.copy()),
+            Notice.Faulted(f) => out.faults.push("{f.handler}: {f.message}"),
+            Notice.HeldTick(id, _, _, handler, longest) => out.held.push(("{id} {handler}", longest)),
+            _ => {},
+        }
+    }
+    return out
+}
+
+fn exercise(dir: String) {
+    let peers = start()
+    let parts = peers.url.trim_suffix("/").split(":")
+    let web = parts[parts.len() - 1].copy()
+    let host = plugin_host(dir.copy(), [], 50, wasm: true)
+    let net = Net.new()!
+    let server = open_server_with_plugins(load_vanilla_data(), net, host, join(dir, "world"))
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.tick_n(3)
+    _ = heard(mut rig)
+
+    let began = unsafe { Instant.now() }
+    let ann = rig.join("A{web}x{peers.port}")
+    let took = unsafe { Instant.now() }.nanos_since(began) / 1000000
+    assert(not rig.clients[ann].closed, "she's in")
+    assert(took >= 150, "the server waited for the answer: {took} ms")
+    rig.tick_n(3)
+    var said = heard(mut rig)
+    assert(said.faults.is_empty(), "waiting is no fault: {said.faults}, and it logged {said.logs}")
+    assert(said.logs == ["profile wrong_scope wrong_scope wrong_phase", "login 150 connected one two closed stale_handle"], "what came: {said.logs}")
+    assert(said.held.len() == 1 and said.held[0].0.starts_with("asker ") and said.held[0].1 >= 100, "the log names the plugin: {said.held}")
+
+    _ = rig.server.take_logs()
+    let rob = rig.hello("R{web}x{peers.port}")
+    rig.tick_n(5)
+    assert(rig.closes(rob), "Rob is turned away")
+    assert(rig.server.take_logs().any(|l| l.message.contains("the web said 150")), "and told what came")
+    said = heard(mut rig)
+    assert(said.faults.is_empty(), "nor is that: {said.faults}")
+    stopped(mut rig)
+    peers.end()
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_LOGIN_WAITS_DIR") {
+        exercise(dir)
+        return
+    }
+    let prebuilt = variable("CALCITE_LOGIN_WAITS_FIXTURES")
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    if let root = prebuilt {
+        copy_dir_all(join(root, "wasm"), plugins.copy())!
+    } else {
+        // A native plugin can't wait.
+        assert(build_plugin(dir.copy(), "asker", String(ASKER), "\"events\", \"net_http\", \"sockets\", \"hold_tick\"", true, "1.27"), "building asker needs calx")
+    }
+    if let root = variable("CALCITE_BUILD_LOGIN_WAITS_FIXTURES") {
+        make_dir_all(root.copy())!
+        copy_dir_all(plugins, join(root, "wasm"))!
+    } else {
+        let child = Command.new(current_exe()).arg("plugin_login_waits").env("CALCITE_LOGIN_WAITS_DIR", dir.copy()).output()!
+        assert(child.status.success(), "{child.text()}{child.error_text()}")
+    }
+    remove_dir_all(dir)!
+    println("ok")
+}

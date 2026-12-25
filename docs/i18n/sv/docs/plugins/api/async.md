@@ -11,7 +11,7 @@ I/O utanför ticken vars slutföranden kommer in i ticken som inspelade indata, 
 
 ## async_http
 
-Startar en HTTP- eller HTTPS-förfrågan utanför ticken. I nätomfånget får bara autentiseringsleverantörens inloggningsåteranrop och en översättarplugins `frame`-anrop under inloggningen (utom `closed` och `accepted`) starta en.
+Startar en HTTP- eller HTTPS-förfrågan utanför ticken. I nätomfånget får bara autentiseringsleverantörens inloggningsåteranrop och en översättarplugins `frame`-anrop under inloggningen (utom `closed` och `accepted`) starta en. En hanterare av `player_login` får också göra det.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -51,7 +51,7 @@ Resultat: [`handle:async_op`](README.md#handles). Åtgärden.
 
 ## async_sql
 
-Kör en sats på pluginens egen SQLite-databas, utanför ticken. I nätomfånget får bara autentiseringsleverantörens inloggningsåteranrop och en översättarplugins `frame`-anrop under inloggningen (utom `closed` och `accepted`) starta en.
+Kör en sats på pluginens egen SQLite-databas, utanför ticken. I nätomfånget får bara autentiseringsleverantörens inloggningsåteranrop och en översättarplugins `frame`-anrop under inloggningen (utom `closed` och `accepted`) starta en. En hanterare av `player_login` får också göra det.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -71,11 +71,11 @@ Resultat: [`handle:async_op`](README.md#handles). Åtgärden.
 
 ## async_socket
 
-Öppnar en socket utanför ticken. Varje meddelande den tar emot slutför åtgärden igen.
+Öppnar en socket utanför ticken. Varje meddelande den tar emot slutför åtgärden igen. I nätomfånget får bara en hanterare av `player_login` anropa den.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 118 | 1.0 | region, global, server, live | `sockets` | `async_io` | versionstålig |
+| 118 | 1.0 | region, global, net, server, live | `sockets` | `async_io` | versionstålig |
 
 ```c
 int32_t calcite_v1_async_socket(uint64_t ctx, uint32_t kind, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
@@ -91,11 +91,11 @@ Resultat: [`handle:async_op`](README.md#handles). Socketen.
 
 ## async_send
 
-Skickar byte på en öppen socket.
+Skickar byte på en öppen socket. I nätomfånget får bara en hanterare av `player_login` anropa den.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 119 | 1.0 | region, global, server, live | ingen | `async_io` | versionstålig |
+| 119 | 1.0 | region, global, net, server, live | ingen | `async_io` | versionstålig |
 
 ```c
 int32_t calcite_v1_async_send(uint64_t ctx, uint64_t op, const uint8_t* data_ptr, size_t data_len);
@@ -110,11 +110,11 @@ Returnerar 0 vid framgång.
 
 ## async_result
 
-Resultatet av en slutförd åtgärd, som det spelats in i indataloggen. Ger `pending` innan den är klar.
+Resultatet av en slutförd åtgärd, som det spelats in i indataloggen. Ger `pending` innan den är klar. I nätomfånget får bara en hanterare av `player_login` anropa den.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 120 | 1.0 | region, global, server, live | ingen | `async_io` | versionstålig |
+| 120 | 1.0 | region, global, net, server, live | ingen | `async_io` | versionstålig |
 
 ```c
 int32_t calcite_v1_async_result(uint64_t ctx, uint64_t op, uint8_t* out_ptr, size_t out_cap);
@@ -128,11 +128,11 @@ Resultat: `bytes`. En NBT-compound: `ok`, sedan `status`, `headers` och `body` f
 
 ## async_cancel
 
-Avbryter en åtgärd, eller stänger en socket.
+Avbryter en åtgärd, eller stänger en socket. I nätomfånget får bara en hanterare av `player_login` anropa den.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 121 | 1.0 | region, global, server, live | ingen | `async_io` | versionstålig |
+| 121 | 1.0 | region, global, net, server, live | ingen | `async_io` | versionstålig |
 
 ```c
 int32_t calcite_v1_async_cancel(uint64_t ctx, uint64_t op);
@@ -165,11 +165,11 @@ Resultat: [`handle:async_op`](README.md#handles). Lyssnaren. Använd `kit.udp_re
 
 ## async_wait
 
-Håller upp servern tills en av pluginens åtgärder har ett resultat eller en av dess socketar ett meddelande, eller tills `timeout_ms` har gått. Kod skriven för Paper gör detta när den frågar webben eller en databas på huvudtråden. `async_result` ger sedan resultatet, och callbacken anropas inte för det. Nästa anrop ger nästa. Tiden räknas inte mot pluginens budgetar. I en tick kan en plugin vänta så länge som `hold_tick` låter den ta på sig, 5 sekunder, och alla plugins tillsammans 15 med sina filer och chunkar, mindre när `crash-hang-seconds` eller `max-tick-time` är under 25 sekunder. Medan servern startar, före den första ticken, har en plugin en minut. En native plugin får `unsupported`.
+Håller upp servern tills en av pluginens åtgärder har ett resultat eller en av dess socketar ett meddelande, eller tills `timeout_ms` har gått. Kod skriven för Paper gör detta när den frågar webben eller en databas på huvudtråden. `async_result` ger sedan resultatet, och callbacken anropas inte för det. Nästa anrop ger nästa. Tiden räknas inte mot pluginens budgetar. I en tick kan en plugin vänta så länge som `hold_tick` låter den ta på sig, 5 sekunder, och alla plugins tillsammans 15 med sina filer och chunkar, mindre när `crash-hang-seconds` eller `max-tick-time` är under 25 sekunder. Medan servern startar, före den första ticken, har en plugin en minut. En native plugin får `unsupported`. I nätomfånget får bara en hanterare av `player_login` anropa den.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 610 | 1.27 | global, server, live | `hold_tick` | `async_io` | versionstålig |
+| 610 | 1.27 | global, net, server, live | `hold_tick` | `async_io` | versionstålig |
 
 ```c
 int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
@@ -230,7 +230,7 @@ Returnerar antalet. Tiden som är kvar, i mikrosekunder.
 
 ## async_hash
 
-Hashar ett lösenord utanför ticken, eftersom det ska ta tid att lagra och kontrollera ett: med Argon2, BCrypt eller PBKDF2. Några få hashar körs samtidigt, med 256 MiB minne tillsammans, och de andra väntar på sin tur. `bad_argument` för en begäran som inte kan läsas eller som ber om mer än en hash får kosta. I nätomfånget får bara autentiseringsleverantörens inloggningsåteranrop och en översättarplugins `frame`-anrop under inloggningen (utom `closed` och `accepted`) starta en.
+Hashar ett lösenord utanför ticken, eftersom det ska ta tid att lagra och kontrollera ett: med Argon2, BCrypt eller PBKDF2. Några få hashar körs samtidigt, med 256 MiB minne tillsammans, och de andra väntar på sin tur. `bad_argument` för en begäran som inte kan läsas eller som ber om mer än en hash får kosta. I nätomfånget får bara autentiseringsleverantörens inloggningsåteranrop och en översättarplugins `frame`-anrop under inloggningen (utom `closed` och `accepted`) starta en. En hanterare av `player_login` får också göra det.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -249,11 +249,11 @@ Resultat: [`handle:async_op`](README.md#handles). Åtgärden.
 
 ## async_start_tls
 
-Fortsätter med TLS över en öppen TCP-socket, för ett protokoll som börjar okrypterat och sedan växlar, när pluginen har läst serverns svar på det. Socketen behåller sin handle. Nästa resultat säger att den är öppen igen, med det som avtalades, som för en socket av typen `tls`, eller varför inte, och då är socketen stängd: den går aldrig tillbaka till okrypterat. Fram till det resultatet ger `async_send` `pending` och skickar ingenting. Det som skickades innan går först. `conflict` så länge pluginen inte har fått något som servern har skickat, `pending` innan socketen är öppen, `bad_handle` för allt annat än en TCP-anslutning som pluginen öppnade, och `bad_argument` för en värd som inte kan vara en. Säger servern mer före handskakningen avvisas det, eftersom det kom okrypterat, och socketen stängs.
+Fortsätter med TLS över en öppen TCP-socket, för ett protokoll som börjar okrypterat och sedan växlar, när pluginen har läst serverns svar på det. Socketen behåller sin handle. Nästa resultat säger att den är öppen igen, med det som avtalades, som för en socket av typen `tls`, eller varför inte, och då är socketen stängd: den går aldrig tillbaka till okrypterat. Fram till det resultatet ger `async_send` `pending` och skickar ingenting. Det som skickades innan går först. `conflict` så länge pluginen inte har fått något som servern har skickat, `pending` innan socketen är öppen, `bad_handle` för allt annat än en TCP-anslutning som pluginen öppnade, och `bad_argument` för en värd som inte kan vara en. Säger servern mer före handskakningen avvisas det, eftersom det kom okrypterat, och socketen stängs. I nätomfånget får bara en hanterare av `player_login` anropa den.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 705 | 1.27 | region, global, server, live | `sockets` | `async_io` | versionstålig |
+| 705 | 1.27 | region, global, net, server, live | `sockets` | `async_io` | versionstålig |
 
 ```c
 int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len, uint32_t own_check);

@@ -3417,6 +3417,20 @@ fn permission_override(dir: String) -> String? ! String {
     return some(id)
 }
 
+/// Where an event that a handler holds goes on (`login_profile`, D2999): at that handler again, with what
+/// the ones before it made of it. Its fields are the outcome's.
+pub struct EventHold {
+    pub plugin: usize
+    // The call that held it, for the same levels again, and who has had the event before that and at which.
+    step: Step
+    had: List<(usize, u32)>
+    pub cancelled: bool
+    // Whether a handler before it failed, so that it ends cancelled whatever comes.
+    failed: bool
+    touched: List<String>
+    profile_plugin: String?
+}
+
 /// What an event's handlers made of it: whether it ends cancelled, and its fields as the last
 /// handler left them, where any handler changed one.
 pub struct EventOutcome {
@@ -3442,6 +3456,8 @@ pub struct EventOutcome {
     pub holders: List<usize> = []
     /// The last plugin that changed the profile of `login_profile`.
     pub profile_plugin: String? = none
+    /// Set where a handler of `login_profile` holds it, or didn't run (`skipped`): the event isn't over.
+    pub held: EventHold? = none
     pub container_slots: List<(usize, Tag?)> = []
 }
 
@@ -4240,6 +4256,8 @@ pub struct PluginHost {
     /// The event whose next dispatch leaves out this plugin, by its place, as it has told its own
     /// listeners of it already: of a hurt it deals (CAL-2835).
     pub left_out: (u32, usize)? = none
+    /// Where the next dispatch of `login_profile` goes on, for one a handler held (D2999).
+    pub goes_on_at: EventHold? = none
     /// Whether a call waits for a command it runs, and the events that would have been told meanwhile, which
     /// is a mistake of the server's: a command that sets off one a plugin listens to waits (D2905).
     pub runs_command: bool = false
@@ -4423,6 +4441,23 @@ struct Step {
     bits: u32
     target: u64
     observe: bool
+}
+
+// The calls left of `steps` for an event held at `h`: that one again, and each other for whom it's new. Listeners may
+// have come and gone since, so it goes by who has had it rather than by the place in the list.
+fn steps_after(steps: List<Step>, h: EventHold) -> List<Step> {
+    var out: List<Step> = [h.step]
+    for step in steps {
+        var left = step
+        if left.plugin == h.plugin { left.bits = left.bits & ~h.step.bits }
+        for (plugin, bits) in h.had {
+            if left.plugin == plugin { left.bits = left.bits & ~bits }
+        }
+        if left.bits == 0 { continue }
+        if left.bits >= 256 { left.target = (left.target & ((1u64 << 40) - 1)) | (u64(left.bits >> 8) << 40) }
+        out.push(left)
+    }
+    return out
 }
 
 // Observe-only handlers cannot stop a break, including when they fail.
@@ -7499,8 +7534,20 @@ impl PluginHost {
         var unjudged = false
         // They put themselves away from the last to the first, as one may need what an earlier one gives
         // it (CAL-2835).
-        let steps = if leaves { Shared(self.steps_of(event, true)) } else { self.steps[at].copy() }
+        var steps = if leaves { Shared(self.steps_of(event, true)) } else { self.steps[at].copy() }
+        // What has had a login that was held doesn't get it again.
+        var had = List<(usize, u32)>()
+        let from = if event == EVENT_LOGIN_PROFILE { self.goes_on_at.take() } else { none }
+        if let h = from {
+            // Where the one that held it doesn't hear it any more, nobody else may answer for it.
+            unjudged = h.failed or not self.events[at].any(|l| l.0 == h.plugin)
+            outcome.touched = h.touched.copy()
+            outcome.profile_plugin = h.profile_plugin.copy()
+            steps = Shared(steps_after(steps.value, h))
+            had = h.had.copy()
+        }
         for step in steps.value {
+            if outcome.held != none { break }
             let bit = step.bits
             if let r = retry { if r & bit == 0 { continue } }
             // One turn, so what's below can leave it.
@@ -7559,6 +7606,11 @@ impl PluginHost {
                 if event == EVENT_LOGIN_PROFILE and not observe and (out.fault != none or (out.status != none and out.code() < 0)) { unjudged = true }
                 if out.status == none and out.fault == none and self.calls_run(plugin) {
                     outcome.skip(plugin, bit)
+                    // The login waits, and goes on here in a later tick (D2999).
+                    if event == EVENT_LOGIN_PROFILE and not observe {
+                        outcome.held = some(EventHold { plugin: plugin, step: step, had: had.copy(), cancelled: outcome.cancelled, failed: unjudged, touched: outcome.touched.copy(), profile_plugin: outcome.profile_plugin.copy() })
+                        break
+                    }
                     // A ping asks for nothing a handler could be guarding, so it's answered as if nobody had listened.
                     // And nothing's kept from dying by it.
                     if budget == Budget.Client and info.cancellable and cancellable and not observe and not [EVENT_STATUS_PING, EVENT_PLAYER_DEATH, EVENT_ENTITY_DEATH].contains(event) { unjudged = true }
@@ -7575,14 +7627,32 @@ impl PluginHost {
                     }
                     contents = some(Shared(shown))
                 }
+                if event == EVENT_LOGIN_PROFILE { had.push((plugin, bit)) }
                 if out.effects.event_input.is_empty() { continue }
                 current = out.effects.event_input.copy()
                 frame = out.effects.break_frame.copy()
+                var is_held = false
                 for name in out.effects.touched {
+                    if event == EVENT_LOGIN_PROFILE and name == "hold" {
+                        is_held = true
+                        continue
+                    }
                     if not outcome.touched.contains(name) { outcome.touched.push(name.copy()) }
                     if event == EVENT_LOGIN_PROFILE and name != "reason" { outcome.profile_plugin = some(self.plugins[plugin].manifest.id.copy()) }
                     if event == EVENT_TAB_COMPLETE and (name == "suggestions" or name == "tooltips") {
                         outcome.suggestion_plugin = some(self.plugins[plugin].manifest.id.copy())
+                    }
+                }
+                // A handler that holds a login gets the event again, and the ones after it wait for that (D2999).
+                if is_held {
+                    var fields = compound_of(current)
+                    is_held = if let tag = fields.find("hold") { tag == Tag.Byte(1) } else { false }
+                    fields.insert(String("hold"), Tag.Byte(0))
+                    if let ok(bytes) = frame_event(fields) { current = bytes }
+                    if is_held and out.fault == none and out.code() >= 0 {
+                        _ = had.pop()
+                        outcome.held = some(EventHold { plugin: plugin, step: step, had: had.copy(), cancelled: outcome.cancelled, failed: unjudged, touched: outcome.touched.copy(), profile_plugin: outcome.profile_plugin.copy() })
+                        break
                     }
                 }
                 // Who holds a connection is each plugin's own to say, so the next one starts from no (CAL-2839).
@@ -7599,7 +7669,7 @@ impl PluginHost {
         }
         if unjudged { outcome.cancelled = true }
         if outcome.cancelled { outcome.container_slots.clear() }
-        if not outcome.touched.is_empty() {
+        if not outcome.touched.is_empty() or outcome.held != none {
             if let kept = frame {
                 if let Tag.Compound(fields) = kept.value { outcome.fields = some(fields.copy()) }
             } else {
@@ -8895,6 +8965,11 @@ impl PluginHost {
 
     pub fn start_service_tick(mut self, elapsed: i64, game_time: i64, now_ms: i64) {
         if let s = mut self.services { s.value.start_tick(elapsed, game_time, now_ms) }
+    }
+
+    /// Plugins are about to hear that the server has started, and have the time a start has for that.
+    pub fn begin_start(mut self) {
+        if let s = mut self.services { s.value.folders.begin_start() }
     }
 
     /// What `plugin` says of a player's permissions from now on, and gives what it said before.
@@ -10198,8 +10273,9 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
     let status_faults = entry == Entry.Call and statuses_fault
     // A call that routes no services has no clock of its own to keep the time of data folder calls
     // and of chunks it waits for off its budget, so it's on the loader's (CAL-2839). So is any plugin's
-    // loading, in which the server opens the data packs for it (CAL-2835).
-    let service_clock = if bindings.service_clock == 0 and (load or not p.manifest.data_folders.is_empty() or p.whole()) { bindings.folder_clock } else { bindings.service_clock }
+    // loading, in which the server opens the data packs for it, and a call of one that may hold the server
+    // up with `async_wait` (CAL-2835).
+    let service_clock = if bindings.service_clock == 0 and (load or not p.manifest.data_folders.is_empty() or p.whole() or p.guard.budgets.holds) { bindings.folder_clock } else { bindings.service_clock }
     // A service's own time leaves out every service it calls; any other call's, only those that
     // faulted (CAL-1760).
     let clock = if budget == Budget.Service { routed_clock(service_clock) } else { service_clock }

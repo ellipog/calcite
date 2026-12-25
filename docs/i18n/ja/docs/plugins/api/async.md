@@ -11,7 +11,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 ## async_http
 
-ティック外で HTTP または HTTPS リクエストを開始します。net スコープでは、認証プロバイダーのログインコールバックおよび変換プラグインのログイン `frame` 呼び出し（`closed` と `accepted` を除く）からのみ開始できます。
+ティック外で HTTP または HTTPS リクエストを開始します。net スコープでは、認証プロバイダーのログインコールバックおよび変換プラグインのログイン `frame` 呼び出し（`closed` と `accepted` を除く）からのみ開始できます。`player_login` のハンドラーも呼び出せます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -51,7 +51,7 @@ int32_t calcite_v1_async_file(uint64_t ctx, uint32_t op, const uint8_t* path_ptr
 
 ## async_sql
 
-ティック外でプラグイン自身の SQLite データベースに文を実行します。net スコープでは、認証プロバイダーのログインコールバックおよび変換プラグインのログイン `frame` 呼び出し（`closed` と `accepted` を除く）からのみ開始できます。
+ティック外でプラグイン自身の SQLite データベースに文を実行します。net スコープでは、認証プロバイダーのログインコールバックおよび変換プラグインのログイン `frame` 呼び出し（`closed` と `accepted` を除く）からのみ開始できます。`player_login` のハンドラーも呼び出せます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -71,11 +71,11 @@ int32_t calcite_v1_async_sql(uint64_t ctx, const uint8_t* sql_ptr, size_t sql_le
 
 ## async_socket
 
-ティック処理の外でソケットを開きます。メッセージを受信するたびに操作が再度完了します。
+ティック処理の外でソケットを開きます。メッセージを受信するたびに操作が再度完了します。net スコープでは、`player_login` のハンドラーだけが呼び出せます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 118 | 1.0 | region, global, server, live | `sockets` | `async_io` | プロトコルバージョンに非依存 |
+| 118 | 1.0 | region, global, net, server, live | `sockets` | `async_io` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_async_socket(uint64_t ctx, uint32_t kind, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
@@ -91,11 +91,11 @@ int32_t calcite_v1_async_socket(uint64_t ctx, uint32_t kind, const uint8_t* addr
 
 ## async_send
 
-開いているソケットでバイト列を送信します。
+開いているソケットでバイト列を送信します。net スコープでは、`player_login` のハンドラーだけが呼び出せます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 119 | 1.0 | region, global, server, live | なし | `async_io` | プロトコルバージョンに非依存 |
+| 119 | 1.0 | region, global, net, server, live | なし | `async_io` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_async_send(uint64_t ctx, uint64_t op, const uint8_t* data_ptr, size_t data_len);
@@ -110,11 +110,11 @@ int32_t calcite_v1_async_send(uint64_t ctx, uint64_t op, const uint8_t* data_ptr
 
 ## async_result
 
-完了した操作の結果。入力ログに記録された値です。完了するまでは `pending` を返します。
+完了した操作の結果。入力ログに記録された値です。完了するまでは `pending` を返します。net スコープでは、`player_login` のハンドラーだけが呼び出せます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 120 | 1.0 | region, global, server, live | なし | `async_io` | プロトコルバージョンに非依存 |
+| 120 | 1.0 | region, global, net, server, live | なし | `async_io` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_async_result(uint64_t ctx, uint64_t op, uint8_t* out_ptr, size_t out_cap);
@@ -128,11 +128,11 @@ int32_t calcite_v1_async_result(uint64_t ctx, uint64_t op, uint8_t* out_ptr, siz
 
 ## async_cancel
 
-操作をキャンセルするか、ソケットを閉じます。
+操作をキャンセルするか、ソケットを閉じます。net スコープでは、`player_login` のハンドラーだけが呼び出せます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 121 | 1.0 | region, global, server, live | なし | `async_io` | プロトコルバージョンに非依存 |
+| 121 | 1.0 | region, global, net, server, live | なし | `async_io` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_async_cancel(uint64_t ctx, uint64_t op);
@@ -165,11 +165,11 @@ int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, si
 
 ## async_wait
 
-プラグインの操作の結果かソケットのメッセージが届くまで、または `timeout_ms` が過ぎるまで、サーバーを止めて待ちます。Paper 用に書かれたコードは、メインスレッドでウェブやデータベースに問い合わせるときにこうします。その後 `async_result` で結果を得られ、その結果についてコールバックは呼ばれません。次の呼び出しは次の結果を返します。この時間はプラグインの予算に数えません。1 ティックの間にプラグインが待てるのは、`hold_tick` で 1 ティックにかけられる時間と同じ 5 秒までです。すべてのプラグインを合わせると、ファイルとチャンクを含めて 15 秒までで、`crash-hang-seconds` か `max-tick-time` が 25 秒に満たなければこれより短くなります。サーバーの起動中、最初のティックの前は、プラグインごとに 1 分まで待てます。ネイティブプラグインは `unsupported` を受け取ります。
+プラグインの操作の結果かソケットのメッセージが届くまで、または `timeout_ms` が過ぎるまで、サーバーを止めて待ちます。Paper 用に書かれたコードは、メインスレッドでウェブやデータベースに問い合わせるときにこうします。その後 `async_result` で結果を得られ、その結果についてコールバックは呼ばれません。次の呼び出しは次の結果を返します。この時間はプラグインの予算に数えません。1 ティックの間にプラグインが待てるのは、`hold_tick` で 1 ティックにかけられる時間と同じ 5 秒までです。すべてのプラグインを合わせると、ファイルとチャンクを含めて 15 秒までで、`crash-hang-seconds` か `max-tick-time` が 25 秒に満たなければこれより短くなります。サーバーの起動中、最初のティックの前は、プラグインごとに 1 分まで待てます。ネイティブプラグインは `unsupported` を受け取ります。net スコープでは、`player_login` のハンドラーだけが呼び出せます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 610 | 1.27 | global, server, live | `hold_tick` | `async_io` | プロトコルバージョンに非依存 |
+| 610 | 1.27 | global, net, server, live | `hold_tick` | `async_io` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
@@ -230,7 +230,7 @@ int32_t calcite_v1_between_left(uint64_t ctx);
 
 ## async_hash
 
-パスワードをティック外でハッシュ化します。保存と確認には意図的に時間がかかるためです。Argon2、BCrypt、PBKDF2 を使えます。同時に動くハッシュは数個で、メモリは合計 256 MiB までです。残りは順番を待ちます。読み取れないリクエストや、1 つのハッシュに許される量を超えるリクエストは `bad_argument` になります。net スコープでは、認証プロバイダーのログインコールバックおよび変換プラグインのログイン `frame` 呼び出し（`closed` と `accepted` を除く）からのみ開始できます。
+パスワードをティック外でハッシュ化します。保存と確認には意図的に時間がかかるためです。Argon2、BCrypt、PBKDF2 を使えます。同時に動くハッシュは数個で、メモリは合計 256 MiB までです。残りは順番を待ちます。読み取れないリクエストや、1 つのハッシュに許される量を超えるリクエストは `bad_argument` になります。net スコープでは、認証プロバイダーのログインコールバックおよび変換プラグインのログイン `frame` 呼び出し（`closed` と `accepted` を除く）からのみ開始できます。`player_login` のハンドラーも呼び出せます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -249,11 +249,11 @@ int32_t calcite_v1_async_hash(uint64_t ctx, const uint8_t* request_ptr, size_t r
 
 ## async_start_tls
 
-暗号化なしで始まり途中で切り替わるプロトコルのために、開いている TCP ソケットの上で TLS に移ります。切り替えに対するサーバーの返答をプラグインが読み終えてから呼び出します。ソケットのハンドルは変わりません。次の結果は、種類が `tls` のソケットと同じく、合意した内容とともに再び開いたことを示すか、開けなかった理由を示します。開けなかった場合、ソケットは閉じられ、暗号化なしに戻ることはありません。その結果が届くまで `async_send` は `pending` を返し、何も送りません。それより前に送ったデータは先に送られます。サーバーが送ったもののうちプラグインにまだ渡されていないものがある間は `conflict`、ソケットが開く前は `pending`、プラグインが開いた TCP 接続以外は `bad_handle`、ホストとして使えない値は `bad_argument` になります。ハンドシェイクの前にサーバーがさらに何か送ってきた場合、それは暗号化されずに届いたものなので拒否され、ソケットは閉じられます。
+暗号化なしで始まり途中で切り替わるプロトコルのために、開いている TCP ソケットの上で TLS に移ります。切り替えに対するサーバーの返答をプラグインが読み終えてから呼び出します。ソケットのハンドルは変わりません。次の結果は、種類が `tls` のソケットと同じく、合意した内容とともに再び開いたことを示すか、開けなかった理由を示します。開けなかった場合、ソケットは閉じられ、暗号化なしに戻ることはありません。その結果が届くまで `async_send` は `pending` を返し、何も送りません。それより前に送ったデータは先に送られます。サーバーが送ったもののうちプラグインにまだ渡されていないものがある間は `conflict`、ソケットが開く前は `pending`、プラグインが開いた TCP 接続以外は `bad_handle`、ホストとして使えない値は `bad_argument` になります。ハンドシェイクの前にサーバーがさらに何か送ってきた場合、それは暗号化されずに届いたものなので拒否され、ソケットは閉じられます。net スコープでは、`player_login` のハンドラーだけが呼び出せます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 705 | 1.27 | region, global, server, live | `sockets` | `async_io` | プロトコルバージョンに非依存 |
+| 705 | 1.27 | region, global, net, server, live | `sockets` | `async_io` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len, uint32_t own_check);

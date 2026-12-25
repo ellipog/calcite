@@ -684,7 +684,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## connection_go_on
 
-Suelta una conexión que este plugin retiene desde `connection_configured`, al empezar el siguiente tick. El cliente sigue cuando ningún otro plugin lo retiene. No hace nada con una conexión que este plugin no retiene.
+Suelta una conexión que este plugin retiene desde `connection_configured` o `login_profile`, al empezar el siguiente tick. El cliente sigue cuando ningún otro plugin lo retiene, y después de `login_profile` el controlador que lo retuvo recibe el evento otra vez. No hace nada con una conexión que este plugin no retiene.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

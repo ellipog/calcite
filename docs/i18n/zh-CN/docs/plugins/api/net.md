@@ -684,7 +684,7 @@ int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint
 
 ## connection_go_on
 
-在下一刻开始时，放行此插件自 `connection_configured` 起保持的连接。没有其他插件保持它时，客户端继续。对此插件未保持的连接不做任何事。
+在下一刻开始时，放行此插件自 `connection_configured` 或 `login_profile` 起保持的连接。没有其他插件保持它时，客户端继续；在 `login_profile` 之后，保持它的处理器会再次收到该事件。对此插件未保持的连接不做任何事。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

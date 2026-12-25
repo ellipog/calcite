@@ -19,8 +19,12 @@ const CANCELLED: usize = 1
 /// The most of these at a time, one inside the other. Only a call the server left out could leave one behind.
 const MOST: usize = 16
 
+/// How many milliseconds one that's held is remembered. The server lets none take more than 30 s.
+pub const MOST_HELD: i64 = 60000
+
 /// Begins a call for the event `event` with the `levels` it's for, of `mask`, all the bundle has. With none it's for all.
-pub fn begin(vm: mut Vm, event: u32, levels: u32, mask: u32, fields: LinkedMap<String, Tag>, is_cancelled: bool) {
+/// One that `waits` can be held between its calls, and others come meanwhile, also of its own kind.
+pub fn begin(vm: mut Vm, event: u32, levels: u32, mask: u32, fields: LinkedMap<String, Tag>, is_cancelled: bool, waits: bool = false) {
     vm.only = ALL_LEVELS
     vm.is_first = true
     vm.is_last = true
@@ -38,7 +42,10 @@ pub fn begin(vm: mut Vm, event: u32, levels: u32, mask: u32, fields: LinkedMap<S
     // One that came or went since the server was told is asked in the last call.
     vm.only = if vm.is_last { levels | (ALL_LEVELS & ~mask) } else { levels }
     vm.told_now.clear()
-    if not vm.is_first {
+    var is_back = false
+    if waits {
+        if let hold = vm.holds_rounds { is_back = hold(mut vm, some((event, fields.copy()))) }
+    } else if not vm.is_first {
         // Those above it were never ended.
         while not vm.rounds.is_empty() {
             let last = vm.rounds.len() - 1
@@ -46,9 +53,9 @@ pub fn begin(vm: mut Vm, event: u32, levels: u32, mask: u32, fields: LinkedMap<S
             _ = vm.rounds.pop()
         }
     }
-    if vm.is_first or vm.rounds.is_empty() {
+    if not is_back and (waits or vm.is_first or vm.rounds.is_empty()) {
         if vm.rounds.len() == MOST { _ = vm.rounds.remove(0) }
-        vm.rounds.push(Round { event: event, came: fields.copy(), fields: fields.copy(), is_cancelled: is_cancelled })
+        vm.rounds.push(Round { event: event, came: fields.copy(), fields: fields.copy(), is_cancelled: is_cancelled, waits: waits })
     }
     let at = vm.rounds.len() - 1
     let was = vm.rounds[at].fields.copy()
@@ -61,6 +68,28 @@ pub fn begin(vm: mut Vm, event: u32, levels: u32, mask: u32, fields: LinkedMap<S
     vm.rounds[at].is_restored = is_restored
     vm.rounds[at].is_turned = is_cancelled != vm.rounds[at].is_cancelled
     vm.rounds[at].came = fields.copy()
+}
+
+/// Has the event that runs be kept between its calls, for one that `waits`. Only plugins that hear of a login need it.
+pub fn can_wait(vm: mut Vm) {
+    vm.holds_rounds = some(hold_round)
+}
+
+// Puts the innermost round aside, or takes the one of this event with these fields up again. Gives whether there was one.
+fn hold_round(vm: mut Vm, of: own (u32, LinkedMap<String, Tag>)?) -> bool {
+    if let (event, fields) = of {
+        let at = vm.held_rounds.position(|r| r.event == event and is_same_one(r.fields, fields)) else return false
+        let round = vm.held_rounds.remove(at)
+        vm.rounds.push(round)
+        return true
+    }
+    var round = vm.rounds.pop() else return false
+    // Whoever left meanwhile doesn't come back for theirs.
+    let now = vm.now_millis()
+    vm.held_rounds.retain(|r| r.since > now - MOST_HELD)
+    round.since = now
+    vm.held_rounds.push(round)
+    return true
 }
 
 // Whether both are about the same: whoever and whatever an event is about never changes.
@@ -76,15 +105,21 @@ fn field(of: LinkedMap<String, Tag>, name: String) -> Tag {
 pub fn end(vm: mut Vm, changes: List<(String, Tag)>, is_cancelled: bool) {
     if vm.only != ALL_LEVELS and not vm.rounds.is_empty() {
         let at = vm.rounds.len() - 1
-        if vm.is_last {
+        let waits = vm.rounds[at].waits
+        if vm.is_last and not (waits and changes.any(|c| c.0 == "hold")) {
             _ = vm.rounds.pop()
         } else {
             var left = vm.rounds[at].came.copy()
             for (name, to) in changes {
+                // That's said for the call alone.
+                if name == "hold" { continue }
                 if let End = to { _ = left.remove(name) } else { left.insert(name.copy(), to.copy()) }
             }
             vm.rounds[at].fields = left
             vm.rounds[at].is_cancelled = is_cancelled
+        }
+        if waits and vm.rounds.len() > at {
+            if let hold = vm.holds_rounds { _ = hold(mut vm, none) }
         }
     }
     vm.only = ALL_LEVELS

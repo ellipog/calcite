@@ -772,7 +772,7 @@ Se desactivó o descargó otro plugin.
 
 ## player_login
 
-Un cliente inició sesión y el servidor comprobó el veto, la lista blanca y si quedaban plazas. Si el servidor rechaza el acceso, el evento empieza cancelado con el motivo. Cancelar rechaza el acceso con el motivo. Deshacer la cancelación permite pasar la comprobación que lo rechazó; las demás siguen aplicándose.
+Un cliente inició sesión y el servidor comprobó el veto, la lista blanca y si quedaban plazas. Si el servidor rechaza el acceso, el evento empieza cancelado con el motivo. Cancelar rechaza el acceso con el motivo. Deshacer la cancelación permite pasar la comprobación que lo rechazó; las demás siguen aplicándose. El servidor se detiene mientras se ejecutan sus controladores, así que pueden consultar una base de datos o la web y esperar la respuesta con `async_wait`. Ningún otro evento de un inicio de sesión lo permite.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -3554,7 +3554,7 @@ Dónde entra en el juego un jugador que se está conectando, antes de que se car
 
 ## login_profile
 
-Ya se sabe quién es un cliente, por el servidor de sesiones, el proveedor de autenticación, un proxy o, sin conexión, su propio nombre, y no se ha comprobado nada más. Si se cancela, se rechaza con el motivo. El perfil se puede cambiar, y entonces las expulsiones permanentes, la lista blanca, el espacio, la lista de operadores, el archivo del jugador y `player_login` se guían por el nuevo. También se rechaza a un cliente si un controlador falla o deja un nombre o UUID que ningún jugador puede tener.
+Ya se sabe quién es un cliente, por el servidor de sesiones, el proveedor de autenticación, un proxy o, sin conexión, su propio nombre, y no se ha comprobado nada más. Si se cancela, se rechaza con el motivo. El perfil se puede cambiar, y entonces las expulsiones permanentes, la lista blanca, el espacio, la lista de operadores, el archivo del jugador y `player_login` se guían por el nuevo. También se rechaza a un cliente si un controlador falla o deja un nombre o UUID que ningún jugador puede tener. Un controlador que tiene que esperar algo, como una base de datos, activa `hold`: este inicio de sesión espera, y nada más, hasta que el plugin llama a `connection_go_on`. Entonces el mismo controlador recibe el evento otra vez, con lo que dejó la primera vez, y los siguientes van detrás. Puede retenerlo de nuevo. Un inicio de sesión dura como mucho 30 segundos, y después se rechaza al cliente, igual que si el plugin que lo retiene se desactiva o se recarga.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -3570,6 +3570,7 @@ Ya se sabe quién es un cliente, por el servidor de sesiones, el proveedor de au
 | `uuid` | `str` | sí | El UUID como texto. Solo un plugin con `auth` puede cambiarlo. |
 | `properties` | `list:nbt` | sí | Lo que dice de él el servidor de sesiones, una lista de compuestos con `name`, `value` y, si está firmada, `signature`. La skin está en la llamada `textures`. |
 | `reason` | `text` | sí | Por qué se rechaza, si se cancela. |
+| `hold` | `bool` | sí | Si este plugin retiene el inicio de sesión. Cada llamada empieza con false. |
 
 ## sign_written
 

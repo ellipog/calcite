@@ -684,7 +684,7 @@ Returnerer 0 når kallet lykkes.
 
 ## connection_go_on
 
-Slipper en tilkobling som denne pluginen holder siden `connection_configured`, når neste tick starter. Klienten går videre når ingen andre plugins holder den. Gjør ingenting med en tilkobling denne pluginen ikke holder.
+Slipper en tilkobling som denne pluginen holder siden `connection_configured` eller `login_profile`, når neste tick starter. Klienten går videre når ingen andre plugins holder den, og etter `login_profile` får behandleren som holdt den, hendelsen igjen. Gjør ingenting med en tilkobling denne pluginen ikke holder.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

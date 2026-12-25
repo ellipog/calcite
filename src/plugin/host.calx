@@ -29,10 +29,10 @@ import plugin.abi_v1.{ACCESS_LIST_IP_BANS, ACCESS_LIST_OPERATORS, EVENT_PLAYER_J
 import plugin.abi_v1.{EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, EVENT_FLAG_WRITABLE, EVENT_PLAYER_EQUIPMENT_CHANGED, event_mutable_fields}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_ITEM_SPILL, EVENT_PLAYER_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_EXPLOSION_BLOCKS, EVENT_ITEM_DROP, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, event_field}
 import world.effects.{effect_entry, effect_id as gear_effect_id}
-import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_WORLD_RESTORE_RESULT}
+import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PLAYER_LOGIN, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{CAP_CONSOLE, CAP_LIVE, EVENT_BLOCK_COMMAND, EVENT_COMMAND_PREPROCESS, EVENT_LOGIN_PROFILE, EVENT_PLAYER_TELEPORT, EVENT_PORTAL_USE, EVENT_RESTART_HANDOFF, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, PROTOCOL_STATE_CONFIGURATION, SCOPE_LIVE, STATUS_MISSING_CAPABILITY}
 import plugin.abi_v1.{Abilities, AsyncWait, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_REGION, SCOPE_SERVER, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, STATUS_WRONG_SCOPE, valid_game_mode}
-import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FN_LOG, FRAME_DIRECTION_ACCEPTED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PARTICLE_FLAG_FORCE, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN, TRANSLATE_FLAG_RESUME, check_call, dispatch, event_info, fn_info, status_name}
+import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_EVENT, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FN_LOG, FRAME_DIRECTION_ACCEPTED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PARTICLE_FLAG_FORCE, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN, TRANSLATE_FLAG_RESUME, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{CAP_AUTH, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
 import plugin.abi_v1.{WorldBorderState, WorldInfo, REGISTRY_DIMENSION_TYPE, WORLD_FLAG_HARDCORE, WORLD_FLAG_PVP, WORLD_FLAG_RAINING, WORLD_FLAG_SPAWNING, WORLD_FLAG_THUNDERING, WorldState}
 import plugin.abi_v1.{PROVIDER_LOOT, PROVIDER_TRADES}
@@ -552,6 +552,9 @@ pub struct NetCall {
 }
 
 impl NetCall {
+    // Whether this is `player_login`, for whose handlers the server stands still.
+    fn holds_login(self) -> bool { return self.kind == CALL_KIND_EVENT and self.target == u64(EVENT_PLAYER_LOGIN) }
+
     fn check(self, connection: AbiHandle) -> i32 {
         if self.connection == 0 {
             return STATUS_WRONG_PHASE
@@ -5886,10 +5889,20 @@ impl CoreHost {
             let translator_login = if let info = b.net_info {
                 active_login_frame and info.handle == b.net.connection and info.translator == some(b.plugin)
             } else { false }
-            allowed = (b.net.auth and b.auth_owner == some(b.plugin)) or translator_login
+            allowed = (b.net.auth and b.auth_owner == some(b.plugin)) or translator_login or b.net.holds_login()
         }
         unsafe { _ = s.into_ptr() }
         return allowed
+    }
+
+    // Whether the plugin may wait for what it asks outside, and use its sockets: anywhere but as a client connects,
+    // and there in `player_login` alone, for which the server stands still as Paper's main thread does.
+    fn may_hold(self, ctx: CtxToken) -> bool {
+        if ctx.scope() != SCOPE_NET { return true }
+        let s = unsafe { state_at(self.state) }
+        let may = if let b = s.value.bindings { b.net.holds_login() } else { false }
+        unsafe { _ = s.into_ptr() }
+        return may
     }
 
     // Plugin event `event` as its plugin defined it, where it can be found and fired (CAL-2085).
@@ -14007,6 +14020,7 @@ impl HostV1 for CoreHost {
 
     fn async_socket(mut self, ctx: CtxToken, kind: u32, address: String, callback: u32, out: mut AbiHandle) -> i32 {
         if self.sensing() { return STATUS_WRONG_PHASE }
+        if not self.may_hold(ctx) { return STATUS_WRONG_SCOPE }
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         var h = unsafe { services_at(at) }
         let status = h.value.async_socket(token, kind, address, callback, mut out)
@@ -14016,6 +14030,7 @@ impl HostV1 for CoreHost {
 
     fn async_send(mut self, ctx: CtxToken, op: AbiHandle, data: List<u8>) -> i32 {
         if self.sensing() { return STATUS_WRONG_PHASE }
+        if not self.may_hold(ctx) { return STATUS_WRONG_SCOPE }
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         var h = unsafe { services_at(at) }
         let status = h.value.async_send(token, op, data)
@@ -14025,6 +14040,7 @@ impl HostV1 for CoreHost {
 
     fn async_start_tls(mut self, ctx: CtxToken, op: AbiHandle, server: String, own_check: bool) -> i32 {
         if self.sensing() { return STATUS_WRONG_PHASE }
+        if not self.may_hold(ctx) { return STATUS_WRONG_SCOPE }
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         var h = unsafe { services_at(at) }
         let status = h.value.async_start_tls(token, op, server, own_check)
@@ -14155,6 +14171,7 @@ impl HostV1 for CoreHost {
     }
 
     fn async_result(mut self, ctx: CtxToken, op: AbiHandle, out: mut List<u8>) -> i32 {
+        if not self.may_hold(ctx) { return STATUS_WRONG_SCOPE }
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         var h = unsafe { services_at(at) }
         let status = h.value.async_result(token, op, mut out)
@@ -14166,6 +14183,7 @@ impl HostV1 for CoreHost {
     // takes is kept off the plugin's budgets, as a data folder call's is, and limited on its own.
     fn async_wait(mut self, ctx: CtxToken, timeout_ms: u32, out: mut AsyncWait) -> i32 {
         if self.sensing() { return STATUS_WRONG_PHASE }
+        if not self.may_hold(ctx) { return STATUS_WRONG_SCOPE }
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         let s = unsafe { state_at(self.state) }
         let native = s.value.native
@@ -14206,6 +14224,7 @@ impl HostV1 for CoreHost {
 
     fn async_cancel(mut self, ctx: CtxToken, op: AbiHandle) -> i32 {
         if self.sensing() { return STATUS_WRONG_PHASE }
+        if not self.may_hold(ctx) { return STATUS_WRONG_SCOPE }
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         var h = unsafe { services_at(at) }
         let status = h.value.async_cancel(token, op)
