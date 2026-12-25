@@ -50,7 +50,7 @@ int32_t calcite_v1_block_states_register(uint64_t ctx, uint64_t block, const uin
 
 ## recipe_register
 
-読み込み時にレシピを登録します。`crafting_shaped`、`crafting_shapeless`、`crafting_transmute`、`smelting`、`blasting`、`smoking`、`campfire_cooking`、`brewing`、`stonecutting`、`smithing_transform`、`smithing_trim` のいずれかに接頭辞 `minecraft:` を付けて指定します。データパックが優先されます。変更にはサーバーの再起動が必要です。上限はプラグインごとに256件、全体で1024件です。 定形、不定形、変換レシピでは、`player_only` を true にすると自動クラフトと染料の混合の対象外になります。プレイヤーの権限は `craft_item` で確認してください。既定値は false です。装飾では `result` の代わりに `pattern` に模様の ID を指定します。模様が存在しないレシピは無視されます。 クラフトシリアライザーの登録後、独自レシピと calcite:jei の表示例を recipe_register で宣言します。データパックから直接読み込む独自レシピは種類のみ保持されるため、表示例はこの API で宣言してください。
+読み込み時にレシピを登録します。`crafting_shaped`、`crafting_shapeless`、`crafting_transmute`、`smelting`、`blasting`、`smoking`、`campfire_cooking`、`brewing`、`stonecutting`、`smithing_transform`、`smithing_trim` のいずれかに接頭辞 `minecraft:` を付けて指定します。データパックが優先されます。変更にはサーバーの再起動が必要です。上限はプラグインごとに256件、全体で1024件です。 定形、不定形、変換レシピでは、`player_only` を true にすると自動クラフトと染料の混合の対象外になります。プレイヤーの権限は `craft_item` で確認してください。既定値は false です。装飾では `result` の代わりに `pattern` に模様の ID を指定します。模様が存在しないレシピは無視されます。 クラフトシリアライザーの登録後、独自レシピと calcite:example の表示例を recipe_register で宣言します。データパックから直接読み込む独自レシピは種類のみ保持されるため、表示例はこの API で宣言してください。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -69,32 +69,37 @@ int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t
 
 ## recipe_stream
 
-MOD クライアント向けに有効なレシピをエンコードします。対応するデータパック、プラグイン宣言、player_only のレシピを含みます。独自のクラフトシリアライザーは recipe_register を通じて calcite:jei に検証済みの shaped または shapeless 表示例を指定できます。材料にコンポーネント条件があるレシピと表示例のない独自 matcher は除外します。準備前は wrong_phase、結果が 1 MiB を超える場合は budget_exceeded を返します。
+MOD クライアント向けに有効なレシピをエンコードします。対応するデータパック、プラグイン宣言、player_only のレシピを含みます。独自のクラフトシリアライザーは recipe_register を通じて calcite:example に検証済みの shaped または shapeless 表示例を指定できます。材料にコンポーネント条件があるレシピと表示例のない独自 matcher は除外します。準備前は wrong_phaseを返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 427 | 1.27 | global, region, net, live | `modded_clients` | `modded_clients` | プロトコルバージョンに非依存 |
+| 427 | 1.27 | global, region, net, live | `modded_clients` | `raw_packets` | プロトコルバージョンに依存 |
 
 ```c
-int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `serializers` | `str` | クライアントが対応するシリアライザーの名前空間付き ID を空白で区切ったもの。上限は 32 KiB。 |
+| `offset` | `u64` | 読み出す先頭バイトの位置。各呼び出しは最大 1 MiB を返します。他の引数とレシピ表を固定し、空になるまで受信バイト数だけ進めます。 |
 
 結果: `bytes`. グループ数の VarInt。各グループにはシリアライザーの識別子、レシピ数の VarInt、各レシピの識別子とバニラの通信コーデック本体が続きます。
 
 ## recipe_holders_stream
 
-MOD クライアント向けに有効なレシピをエンコードします。対応するデータパック、プラグイン宣言、player_only のレシピを含みます。独自のクラフトシリアライザーは recipe_register を通じて calcite:jei に検証済みの shaped または shapeless 表示例を指定できます。材料にコンポーネント条件があるレシピと表示例のない独自 matcher は除外します。準備前は wrong_phase、結果が 1 MiB を超える場合は budget_exceeded を返します。
+MOD クライアント向けに有効なレシピをエンコードします。対応するデータパック、プラグイン宣言、player_only のレシピを含みます。独自のクラフトシリアライザーは recipe_register を通じて calcite:example に検証済みの shaped または shapeless 表示例を指定できます。材料にコンポーネント条件があるレシピと表示例のない独自 matcher は除外します。準備前は wrong_phaseを返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 429 | 1.27 | global, region, net, live | `modded_clients` | `modded_clients` | プロトコルバージョンに非依存 |
+| 429 | 1.27 | global, region, net, live | `modded_clients` | `raw_packets` | プロトコルバージョンに依存 |
 
 ```c
-int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
 ```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `offset` | `u64` | 読み出す先頭バイトの位置。各呼び出しは最大 1 MiB を返します。他の引数とレシピ表を固定し、空になるまで受信バイト数だけ進めます。 |
 
 結果: `bytes`. 種類数と種類のレジストリ ID を VarInt で書き、レシピ数の VarInt が続きます。各レシピには識別子、シリアライザーのレジストリ ID の VarInt、バニラの通信コーデック本体が含まれます。

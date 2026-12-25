@@ -2292,9 +2292,9 @@ typedef struct CalciteHostV1 {
     int32_t (*player_move_by)(void* host, uint64_t ctx, uint64_t player, const uint8_t* by_ptr, size_t by_len);
     int32_t (*inventory_set_virtual_interactive)(void* host, uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
     int32_t (*connection_resend_chunk)(void* host, uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);
-    int32_t (*recipe_stream)(void* host, uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*recipe_stream)(void* host, uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
     int32_t (*crafting_transfer)(void* host, uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);
-    int32_t (*recipe_holders_stream)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*recipe_holders_stream)(void* host, uint64_t ctx, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4257,12 +4257,11 @@ CALCITE_V1_IMPORT("inventory_set_virtual_interactive") int32_t calcite_v1_invent
 CALCITE_V1_IMPORT("connection_resend_chunk") int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);
 /* Encodes recipes from the active table for modded clients. It includes recipes from loaded packs
  * and plugin declarations that a supported vanilla stream codec can represent. Custom crafting
- * serializers may supply a validated shaped or shapeless example in calcite:jei. Player-only
+ * serializers may supply a validated shaped or shapeless example in calcite:example. Player-only
  * recipes are included. Component-constrained ingredients and custom matchers without an example
- * are omitted. Returns `wrong_phase` before recipes are ready and `budget_exceeded` if the result
- * exceeds 1 MiB. (ID 427)
+ * are omitted. Returns `wrong_phase` before recipes are ready. (ID 427)
  */
-CALCITE_V1_IMPORT("recipe_stream") int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint8_t* out_ptr, size_t out_cap);
+CALCITE_V1_IMPORT("recipe_stream") int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
 /* Queues an atomic transfer of the current client's items into its open vanilla crafting table.
  * Call from a play custom payload handler. Only the nine input slots and 36 main inventory slots
  * participate. Only successful complete placements change the inventories. The server recomputes
@@ -4272,12 +4271,11 @@ CALCITE_V1_IMPORT("recipe_stream") int32_t calcite_v1_recipe_stream(uint64_t ctx
  */
 CALCITE_V1_IMPORT("crafting_transfer") int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);
 /* Encodes the active recipes as vanilla recipe holders, including the recipe types present. Custom
- * crafting serializers may supply a validated shaped or shapeless example in calcite:jei.
+ * crafting serializers may supply a validated shaped or shapeless example in calcite:example.
  * Player-only recipes are included. Component-constrained ingredients and custom matchers without
- * an example are omitted. Returns `wrong_phase` before recipes are ready and `budget_exceeded` if
- * the result exceeds 1 MiB. (ID 429)
+ * an example are omitted. Returns `wrong_phase` before recipes are ready. (ID 429)
  */
-CALCITE_V1_IMPORT("recipe_holders_stream") int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+CALCITE_V1_IMPORT("recipe_holders_stream") int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

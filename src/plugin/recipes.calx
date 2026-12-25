@@ -14,7 +14,7 @@ import json.tree.{Json, parse as parse_json}
 import resources.identifier.{Identifier}
 import world.recipes.{Recipe, Recipes, item_ids}
 
-const MAX_PAYLOAD: usize = 1048576
+const PAGE_SIZE: usize = 1048576
 
 struct Codec {
     registries: Registries
@@ -26,13 +26,12 @@ struct Codec {
 struct Group {
     count: i32 = 0
     body: List<u8> = []
-    oversized: bool = false
 }
 
 /// Recipe groups are encoded once on table changes, outside plugin callbacks.
 pub struct RecipeWire {
     groups: Map<String, Group> = Map<String, Group>()
-    holders: List<u8>? = none
+    holders: List<u8> = []
 }
 
 pub fn prepare(recipes: Recipes, registries: Registries) -> RecipeWire {
@@ -48,9 +47,6 @@ pub fn prepare(recipes: Recipes, registries: Registries) -> RecipeWire {
     codecs.frozen = true
     for recipe in recipes.all {
         let (kind, value) = client_recipe(recipe, registries, codecs, recipe_at) else continue
-        if let group = groups.find(kind) {
-            if group.oversized { continue }
-        }
         var writer = Writer.new()
         if field(value, "calcite:ingredients") != Tag.End {
             continue
@@ -58,29 +54,22 @@ pub fn prepare(recipes: Recipes, registries: Registries) -> RecipeWire {
         if not codec.write(kind, value, mut writer) or writer.problem() != none { continue }
         let body = writer.into_bytes()
         let name = recipe.id.to_string()
-        if holder_body.len() <= MAX_PAYLOAD {
-            let serializer = network_id(registries, String("minecraft:recipe_serializer"), kind.copy())
-            let type_id = network_id(registries, String("minecraft:recipe_type"), recipe_type(kind))
-            if let (some(serializer_id), some(t)) = (serializer, type_id) {
-                types.insert(t)
-                holder_count += 1
-                holder_body.string(name, 32767)
-                holder_body.varint(serializer_id)
-                holder_body.raw(body)
-            }
+        let serializer = network_id(registries, String("minecraft:recipe_serializer"), kind.copy())
+        let type_id = network_id(registries, String("minecraft:recipe_type"), recipe_type(kind))
+        if let (some(serializer_id), some(t)) = (serializer, type_id) {
+            types.insert(t)
+            holder_count += 1
+            holder_body.string(name, 32767)
+            holder_body.varint(serializer_id)
+            holder_body.raw(body)
         }
         var entry = Writer.new()
         entry.string(name, 32767)
         entry.raw(body)
         let encoded = entry.into_bytes()
         var group = groups.remove(kind) ?? Group()
-        if group.body.len() + encoded.len() > MAX_PAYLOAD {
-            group.oversized = true
-            group.body.clear()
-        } else {
-            group.count += 1
-            group.body.extend(encoded)
-        }
+        group.count += 1
+        group.body.extend(encoded)
         groups.insert(kind.copy(), group)
     }
     var header = Writer.new()
@@ -90,22 +79,19 @@ pub fn prepare(recipes: Recipes, registries: Registries) -> RecipeWire {
     header.varint(i32.wrap(sorted.len()))
     for t in sorted { header.varint(t) }
     header.varint(holder_count)
-    let holders = if header.len() + holder_body.len() <= MAX_PAYLOAD {
-        header.raw(holder_body.into_bytes())
-        some(header.into_bytes())
-    } else { none }
-    return RecipeWire { groups: groups, holders: holders }
+    header.raw(holder_body.into_bytes())
+    return RecipeWire { groups: groups, holders: header.into_bytes() }
 }
 
 // A custom matcher cannot be enumerated. Its author can describe a finite
 // crafting example with a standard recipe, while the server keeps matching the
-// original custom recipe and JEI uses the original recipe ID.
+// original custom recipe and the client uses the original recipe ID.
 fn client_recipe(source: Recipe, registries: Registries, codecs: Codecs, at: usize) -> (String, Tag)? {
     let value = source.tag()
     if source.kind.starts_with("minecraft:") { return some((source.kind.copy(), value)) }
     let extensions = registries.item_extensions else return none
     if not extensions.value.crafting_types.contains(source.kind) { return none }
-    let display = field(value, "calcite:jei")
+    let display = field(value, "calcite:example")
     let kind = text(field(display, "type"))
     if kind != "minecraft:crafting_shaped" and kind != "minecraft:crafting_shapeless" { return none }
     // The vanilla codec validates dimensions, ingredients, output and components.
@@ -126,31 +112,54 @@ fn recipe_type(serializer: String) -> String {
     return serializer.copy()
 }
 
+// Skip whole segments before the requested byte without copying their contents.
+struct Page {
+    skip: u64
+    bytes: List<u8> = []
+}
+
+impl Page {
+    fn append(mut self, data: List<u8>) {
+        if self.skip >= u64(data.len()) {
+            self.skip -= u64(data.len())
+            return
+        }
+        let start = usize.wrap(self.skip)
+        self.skip = 0
+        let end = (start + PAGE_SIZE - self.bytes.len()).min(data.len())
+        self.bytes.extend(data[start..end])
+    }
+}
+
 impl RecipeWire {
-    pub fn encode_holders(self) -> List<u8>? {
-        return self.holders.copy()
+    pub fn encode_holders(self, offset: u64) -> List<u8> {
+        var page = Page { skip: offset }
+        page.append(self.holders)
+        return page.bytes
     }
 
-    pub fn encode(self, serializers: List<String>) -> List<u8>? {
+    pub fn encode(self, serializers: List<String>, offset: u64) -> List<u8> {
         var sent = Set<String>()
-        var count = 0i32
-        var body = Writer.new()
+        var names = List<String>()
         for name in serializers {
-            if sent.contains(name) { continue }
-            let group = self.groups.find(name) else continue
-            if group.oversized or body.len() + group.body.len() > MAX_PAYLOAD { return none }
+            if sent.contains(name) or not self.groups.contains(name) { continue }
             sent.insert(name.copy())
-            count += 1
-            body.string(name, 32767)
-            body.varint(group.count)
-            body.raw(group.body)
+            names.push(name.copy())
         }
-        var writer = Writer.new()
-        writer.varint(count)
-        writer.raw(body.into_bytes())
-        let payload = writer.into_bytes()
-        if payload.len() > MAX_PAYLOAD { return none }
-        return some(payload)
+        var page = Page { skip: offset }
+        var header = Writer.new()
+        header.varint(i32.wrap(names.len()))
+        page.append(header.into_bytes())
+        for name in names {
+            if page.bytes.len() == PAGE_SIZE { break }
+            let group = self.groups.find(name) else continue
+            var prefix = Writer.new()
+            prefix.string(name, 32767)
+            prefix.varint(group.count)
+            page.append(prefix.into_bytes())
+            page.append(group.body)
+        }
+        return page.bytes
     }
 }
 
@@ -416,14 +425,14 @@ fn recipe_stream_filters_serializers_and_server_only_predicates() {
         Recipe { id: Identifier.parse(String("test:custom"))!, kind: String("test:custom"), value: Tag.Compound(JavaHashMap<String, Tag>()) },
     ] }
     let wire = prepare(recipes, registry)
-    assert(wire.encode([String("minecraft:smelting")]) == some([0u8]))
-    var reader = Reader.new(wire.encode([repair.copy(), String("test:custom"), repair.copy()])!)
+    assert(wire.encode([String("minecraft:smelting")], 0) == [0u8])
+    var reader = Reader.new(wire.encode([repair.copy(), String("test:custom"), repair.copy()], 0))
     assert(reader.varint()! == 1)
     assert(reader.string(32767)! == repair)
     assert(reader.varint()! == 1)
     assert(reader.string(32767)! == "minecraft:repair")
     assert(reader.left() == 0)
-    var holders = Reader.new(wire.encode_holders()!)
+    var holders = Reader.new(wire.encode_holders(0))
     assert(holders.varint()! == 1)
     assert(holders.varint()! == network_id(registry, String("minecraft:recipe_type"), String("minecraft:crafting"))!)
     assert(holders.varint()! == 1)
@@ -438,22 +447,22 @@ fn custom_crafting_examples_use_standard_serializers_without_changing_the_server
         item_extensions: some(Shared(ItemExtensions { crafting_types: [String("test:matcher")] })) }
     let display = Tag.from_json(parse_json(String(#"{"type":"minecraft:crafting_shapeless","ingredients":["minecraft:stick"],"result":{"id":"minecraft:iron_nugget"}}"#))!)
     var root = JavaHashMap<String, Tag>()
-    root.insert(String("calcite:jei"), display.copy())
+    root.insert(String("calcite:example"), display.copy())
     let source = Recipe { id: Identifier.parse(String("test:custom"))!, kind: String("test:matcher"), value: Tag.Compound(root) }
     let wire = prepare(Recipes { all: [source.copy()] }, registry)
-    var reader = Reader.new(wire.encode([String("minecraft:crafting_shapeless")])!)
+    var reader = Reader.new(wire.encode([String("minecraft:crafting_shapeless")], 0))
     assert(reader.varint()! == 1)
     assert(reader.string(32767)! == "minecraft:crafting_shapeless")
     assert(reader.varint()! == 1)
     assert(reader.string(32767)! == "test:custom")
     assert(reader.left() > 0)
-    var holders = Reader.new(wire.encode_holders()!)
+    var holders = Reader.new(wire.encode_holders(0))
     assert(holders.varint()! == 1)
     assert(holders.varint()! == network_id(registry, String("minecraft:recipe_type"), String("minecraft:crafting"))!)
     assert(holders.varint()! == 1)
     assert(holders.string(32767)! == "test:custom")
     assert(holders.varint()! == network_id(registry, String("minecraft:recipe_serializer"), String("minecraft:crafting_shapeless"))!)
-    assert(source.kind == "test:matcher" and field(source.tag(), "calcite:jei") == display)
+    assert(source.kind == "test:matcher" and field(source.tag(), "calcite:example") == display)
 }
 
 @test
@@ -471,7 +480,7 @@ fn custom_recipe_examples_require_a_crafting_matcher_and_valid_vanilla_data() {
         #"{"type":"minecraft:smelting","ingredient":"minecraft:stick","result":{"id":"minecraft:diamond"},"cookingtime":200}"#,
     ] {
         var root = JavaHashMap<String, Tag>()
-        root.insert(String("calcite:jei"), Tag.from_json(parse_json(String(definition))!))
+        root.insert(String("calcite:example"), Tag.from_json(parse_json(String(definition))!))
         let source = Recipe { id: Identifier.parse(String("test:custom"))!, kind: String("test:matcher"), value: Tag.Compound(root) }
         assert(client_recipe(source, registry, codecs, at) == none)
     }
@@ -487,10 +496,47 @@ fn player_only_policy_does_not_hide_a_recipe_from_players() {
     let wire = prepare(Recipes { all: [
         Recipe { id: Identifier.parse(String("test:manual"))!, kind: String("minecraft:crafting_special_repairitem"), value: Tag.Compound(value) },
     ] }, registry)
-    var reader = Reader.new(wire.encode([String("minecraft:crafting_special_repairitem")])!)
+    var reader = Reader.new(wire.encode([String("minecraft:crafting_special_repairitem")], 0))
     assert(reader.varint()! == 1)
     assert(reader.string(32767)! == "minecraft:crafting_special_repairitem")
     assert(reader.varint()! == 1)
     assert(reader.string(32767)! == "test:manual")
     assert(reader.left() == 0)
+}
+
+@test
+fn large_recipe_streams_resume_inside_a_single_serializer() {
+    let registry = Registries { builtin: builtin_registries(), synced: [] }
+    let repair = String("minecraft:crafting_special_repairitem")
+    var recipes = Recipes { all: [] }
+    for i in 0..16000 {
+        let name = "test:recipes/long_path_for_a_large_pack/repair_item_with_a_unique_name_{i}"
+        recipes.all.push(Recipe { id: Identifier.parse(name)!, kind: repair.copy(), value: Tag.Compound(JavaHashMap<String, Tag>()) })
+    }
+    let wire = prepare(recipes, registry)
+    for holders in [false, true] {
+        var bytes = List<u8>()
+        loop {
+            let offset = u64(bytes.len())
+            let part = if holders { wire.encode_holders(offset) } else { wire.encode([repair.copy()], offset) }
+            if part.is_empty() { break }
+            assert(part.len() <= PAGE_SIZE)
+            bytes.extend(part)
+        }
+        assert(bytes.len() > PAGE_SIZE)
+        var reader = Reader.new(bytes)
+        assert(reader.varint()! == 1)
+        if holders {
+            assert(reader.varint()! == network_id(registry, String("minecraft:recipe_type"), String("minecraft:crafting"))!)
+        } else {
+            assert(reader.string(32767)! == repair)
+        }
+        assert(reader.varint()! == 16000)
+        let serializer = network_id(registry, String("minecraft:recipe_serializer"), repair)!
+        for recipe in recipes.all {
+            assert(reader.string(32767)! == recipe.id.to_string())
+            if holders { assert(reader.varint()! == serializer) }
+        }
+        assert(reader.left() == 0)
+    }
 }

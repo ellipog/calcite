@@ -50,7 +50,7 @@ int32_t calcite_v1_block_states_register(uint64_t ctx, uint64_t block, const uin
 
 ## recipe_register
 
-在加载时注册配方。请给 `crafting_shaped`、`crafting_shapeless`、`crafting_transmute`、`smelting`、`blasting`、`smoking`、`campfire_cooking`、`brewing`、`stonecutting`、`smithing_transform` 或 `smithing_trim` 加上 `minecraft:` 前缀。数据包优先。更改配方后需要重启服务器。每个插件最多注册 256 个配方，总共最多 1024 个。 有序、无序和转化配方可设置 `player_only` 为 true，以排除自动合成和染料混合。玩家权限仍需在 `craft_item` 中检查。默认为 false。纹饰配方需用 `pattern` 指定纹饰图案 ID，无需提供 `result`。服务器会跳过找不到图案的配方。 注册合成序列化器后，通过 recipe_register 声明自定义配方及 calcite:jei 示例。直接从数据包加载的自定义配方仅保留类型，因此示例须通过此 API 声明。
+在加载时注册配方。请给 `crafting_shaped`、`crafting_shapeless`、`crafting_transmute`、`smelting`、`blasting`、`smoking`、`campfire_cooking`、`brewing`、`stonecutting`、`smithing_transform` 或 `smithing_trim` 加上 `minecraft:` 前缀。数据包优先。更改配方后需要重启服务器。每个插件最多注册 256 个配方，总共最多 1024 个。 有序、无序和转化配方可设置 `player_only` 为 true，以排除自动合成和染料混合。玩家权限仍需在 `craft_item` 中检查。默认为 false。纹饰配方需用 `pattern` 指定纹饰图案 ID，无需提供 `result`。服务器会跳过找不到图案的配方。 注册合成序列化器后，通过 recipe_register 声明自定义配方及 calcite:example 示例。直接从数据包加载的自定义配方仅保留类型，因此示例须通过此 API 声明。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -69,32 +69,37 @@ int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t
 
 ## recipe_stream
 
-为模组客户端编码当前有效的配方，包括兼容的数据包配方、插件声明和 player_only 配方。自定义合成序列化器可通过 recipe_register 在 calcite:jei 中提供经过验证的有序或无序合成示例。省略带有材料组件条件的配方和未提供示例的自定义匹配器。配方尚未就绪时返回 wrong_phase，结果超过 1 MiB 时返回 budget_exceeded。
+为模组客户端编码当前有效的配方，包括兼容的数据包配方、插件声明和 player_only 配方。自定义合成序列化器可通过 recipe_register 在 calcite:example 中提供经过验证的有序或无序合成示例。省略带有材料组件条件的配方和未提供示例的自定义匹配器。配方尚未就绪时返回 wrong_phase。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 427 | 1.27 | global, region, net, live | `modded_clients` | `modded_clients` | 不绑定协议版本 |
+| 427 | 1.27 | global, region, net, live | `modded_clients` | `raw_packets` | 绑定协议版本 |
 
 ```c
-int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `serializers` | `str` | 客户端支持的序列化器 ID，带命名空间，以空格分隔，最多 32 KiB。 |
+| `offset` | `u64` | 起始字节位置。每次调用最多返回 1 MiB。保持其他参数和配方表不变，按返回的字节数前进，直到结果为空。 |
 
 结果： `bytes`. 以 VarInt 表示的组数。每组包含序列化器 ID 和一个表示配方数的 VarInt，随后是每条配方的 ID 及其原版网络编解码器数据。
 
 ## recipe_holders_stream
 
-为模组客户端编码当前有效的配方，包括兼容的数据包配方、插件声明和 player_only 配方。自定义合成序列化器可通过 recipe_register 在 calcite:jei 中提供经过验证的有序或无序合成示例。省略带有材料组件条件的配方和未提供示例的自定义匹配器。配方尚未就绪时返回 wrong_phase，结果超过 1 MiB 时返回 budget_exceeded。
+为模组客户端编码当前有效的配方，包括兼容的数据包配方、插件声明和 player_only 配方。自定义合成序列化器可通过 recipe_register 在 calcite:example 中提供经过验证的有序或无序合成示例。省略带有材料组件条件的配方和未提供示例的自定义匹配器。配方尚未就绪时返回 wrong_phase。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 429 | 1.27 | global, region, net, live | `modded_clients` | `modded_clients` | 不绑定协议版本 |
+| 429 | 1.27 | global, region, net, live | `modded_clients` | `raw_packets` | 绑定协议版本 |
 
 ```c
-int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
 ```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `offset` | `u64` | 起始字节位置。每次调用最多返回 1 MiB。保持其他参数和配方表不变，按返回的字节数前进，直到结果为空。 |
 
 结果： `bytes`. 先写入 VarInt 类型数量和各类型的 VarInt 注册表 ID，再写入 VarInt 配方数量。每条配方包含标识符、VarInt 序列化器注册表 ID 和原版网络编解码器数据。

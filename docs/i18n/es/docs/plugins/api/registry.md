@@ -50,7 +50,7 @@ Resultado: `u32`. El primer ID de estado del bloque. Los demás siguen en orden 
 
 ## recipe_register
 
-Registra una receta durante la carga. Usa el prefijo `minecraft:` con `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` o `smithing_trim`. Los paquetes de datos tienen prioridad. Los cambios requieren reiniciar el servidor. Máximo de 256 recetas por plugin y 1024 en total. En recetas con forma, sin forma y de transmutación, usa `player_only` con valor true para excluirlas de la fabricación automática y de la mezcla de tintes. Comprueba los permisos del jugador en `craft_item`. El valor predeterminado es false. Para un adorno, especifica el identificador de `pattern` en lugar de `result`. El servidor omite las recetas sin un patrón disponible. Registra la receta personalizada y su ejemplo calcite:jei mediante recipe_register después del serializador. Las recetas de serializadores personalizados de los datapacks conservan solo el tipo, por lo que los ejemplos deben declararse mediante esta API.
+Registra una receta durante la carga. Usa el prefijo `minecraft:` con `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` o `smithing_trim`. Los paquetes de datos tienen prioridad. Los cambios requieren reiniciar el servidor. Máximo de 256 recetas por plugin y 1024 en total. En recetas con forma, sin forma y de transmutación, usa `player_only` con valor true para excluirlas de la fabricación automática y de la mezcla de tintes. Comprueba los permisos del jugador en `craft_item`. El valor predeterminado es false. Para un adorno, especifica el identificador de `pattern` en lugar de `result`. El servidor omite las recetas sin un patrón disponible. Registra la receta personalizada y su ejemplo calcite:example mediante recipe_register después del serializador. Las recetas de serializadores personalizados de los datapacks conservan solo el tipo, por lo que los ejemplos deben declararse mediante esta API.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -69,32 +69,37 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## recipe_stream
 
-Codifica las recetas activas para clientes modificados. Incluye recetas compatibles de datapacks, declaraciones de plugins y recetas player_only. Los serializadores de fabricación personalizados pueden aportar un ejemplo shaped o shapeless validado en calcite:jei mediante recipe_register. Omite ingredientes con condiciones de componentes y matchers personalizados sin ejemplo. Devuelve wrong_phase antes de que las recetas estén listas y budget_exceeded por encima de 1 MiB.
+Codifica las recetas activas para clientes modificados. Incluye recetas compatibles de datapacks, declaraciones de plugins y recetas player_only. Los serializadores de fabricación personalizados pueden aportar un ejemplo shaped o shapeless validado en calcite:example mediante recipe_register. Omite ingredientes con condiciones de componentes y matchers personalizados sin ejemplo. Devuelve wrong_phase antes de que las recetas estén listas.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 427 | 1.27 | global, region, net, live | `modded_clients` | `modded_clients` | independiente de la versión del protocolo |
+| 427 | 1.27 | global, region, net, live | `modded_clients` | `raw_packets` | ligada a la versión del protocolo |
 
 ```c
-int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
 | `serializers` | `str` | Identificadores con espacio de nombres de los serializadores que admite el cliente, separados por espacios. Límite de 32 KiB. |
+| `offset` | `u64` | Primer byte que se lee. Cada llamada devuelve hasta 1 MiB. Avanza por la longitud recibida hasta obtener un resultado vacío, sin cambiar los demás argumentos ni la tabla de recetas. |
 
 Resultado: `bytes`. Número de grupos como VarInt. Cada grupo contiene un identificador de serializador, un VarInt con el número de recetas y, para cada receta, su identificador y el cuerpo del códec de red vanilla.
 
 ## recipe_holders_stream
 
-Codifica las recetas activas para clientes modificados. Incluye recetas compatibles de datapacks, declaraciones de plugins y recetas player_only. Los serializadores de fabricación personalizados pueden aportar un ejemplo shaped o shapeless validado en calcite:jei mediante recipe_register. Omite ingredientes con condiciones de componentes y matchers personalizados sin ejemplo. Devuelve wrong_phase antes de que las recetas estén listas y budget_exceeded por encima de 1 MiB.
+Codifica las recetas activas para clientes modificados. Incluye recetas compatibles de datapacks, declaraciones de plugins y recetas player_only. Los serializadores de fabricación personalizados pueden aportar un ejemplo shaped o shapeless validado en calcite:example mediante recipe_register. Omite ingredientes con condiciones de componentes y matchers personalizados sin ejemplo. Devuelve wrong_phase antes de que las recetas estén listas.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 429 | 1.27 | global, region, net, live | `modded_clients` | `modded_clients` | independiente de la versión del protocolo |
+| 429 | 1.27 | global, region, net, live | `modded_clients` | `raw_packets` | ligada a la versión del protocolo |
 
 ```c
-int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
 ```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `offset` | `u64` | Primer byte que se lee. Cada llamada devuelve hasta 1 MiB. Avanza por la longitud recibida hasta obtener un resultado vacío, sin cambiar los demás argumentos ni la tabla de recetas. |
 
 Resultado: `bytes`. Cantidad de tipos e identificadores numéricos de tipo en VarInt, seguidos de la cantidad de recetas en VarInt. Cada receta contiene su identificador, el identificador numérico de su serializador en VarInt y el cuerpo del códec vanilla.

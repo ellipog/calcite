@@ -270,9 +270,9 @@ fn wisp_hurt(ctx: RegionCtx, call: EntityHurtCall) -> bool ! AbiError {
 
 Mod 入りクライアントとレシピを同期するプラグインは、レシピ一覧の準備ができたら `recipe_stream` を呼び出します。クライアントが通知したシリアライザー ID を渡すと、有効なレシピと互換性のあるプラグイン宣言がバニラの通信コーデックでエンコードされます。送信のタイミングとチャンネルはプラグインが決めます。 バニラのレシピホルダー形式には `recipe_holders_stream` を使います。
 
-クラフトシリアライザーの登録後、独自レシピと calcite:jei の表示例を recipe_register で宣言します。データパックから直接読み込む独自レシピは種類のみ保持されるため、表示例はこの API で宣言してください。
+クラフトシリアライザーの登録後、独自レシピと calcite:example の表示例を recipe_register で宣言します。データパックから直接読み込む独自レシピは種類のみ保持されるため、表示例はこの API で宣言してください。
 
-独自のクラフトシリアライザーは、レシピ JSON に `"calcite:jei": {"type":"minecraft:crafting_shapeless","ingredients":["minecraft:feather"],"result":{"id":"minecraft:diamond"}}` のような有限の JEI 表示例を追加できます。外側の `type` は `crafting: 1b` で登録したプラグインのシリアライザーを指定します。サーバー側は引き続き live matcher で判定します。同期時に表示例を検証し、元のレシピ ID のまま標準の shaped または shapeless 形式で送ります。作者は実際のクラフト結果と表示例を一致させてください。表示例がない場合や不正な場合、および材料のコンポーネント条件は送信対象から除外します。`player_only` の宣言はプレイヤーが作成できるため送信します。
+独自のクラフトシリアライザーは、レシピ JSON に `"calcite:example": {"type":"minecraft:crafting_shapeless","ingredients":["minecraft:feather"],"result":{"id":"minecraft:diamond"}}` のような有限の 表示例を追加できます。外側の `type` は `crafting: 1b` で登録したプラグインのシリアライザーを指定します。サーバー側は引き続き live matcher で判定します。同期時に表示例を検証し、元のレシピ ID のまま標準の shaped または shapeless 形式で送ります。作者は実際のクラフト結果と表示例を一致させてください。表示例がない場合や不正な場合、および材料のコンポーネント条件は送信対象から除外します。`player_only` の宣言はプレイヤーが作成できるため送信します。
 
 ```calx
 import calcite.{AbiError, GlobalCtx}

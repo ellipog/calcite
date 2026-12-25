@@ -50,7 +50,7 @@ Resultat: `u32`. Blokkens første tilstands-ID. Resten følger i rekkefølge ett
 
 ## recipe_register
 
-Registrer en oppskrift ved lasting. Bruk prefikset `minecraft:` med `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` eller `smithing_trim`. Datapacks har forrang. Endringer krever omstart av serveren. Grensen er 256 oppskrifter per plugin og 1024 totalt. Sett `player_only` til true for formede, formløse og transmutasjonsoppskrifter for å utelate dem fra automatisk produksjon og blanding av fargestoffer. Kontroller spillerens tillatelser i `craft_item`. Standardverdien er false. For rustningsdekor angir du en navngitt `pattern` i stedet for `result`. Serveren hopper over oppskrifter som mangler et tilgjengelig mønster. Registrer den egne oppskriften og calcite:jei-eksemplet med recipe_register etter serialisereren. Egne oppskrifter lest direkte fra datapakker beholder bare typen, så eksemplene må erklæres gjennom dette API-et.
+Registrer en oppskrift ved lasting. Bruk prefikset `minecraft:` med `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` eller `smithing_trim`. Datapacks har forrang. Endringer krever omstart av serveren. Grensen er 256 oppskrifter per plugin og 1024 totalt. Sett `player_only` til true for formede, formløse og transmutasjonsoppskrifter for å utelate dem fra automatisk produksjon og blanding av fargestoffer. Kontroller spillerens tillatelser i `craft_item`. Standardverdien er false. For rustningsdekor angir du en navngitt `pattern` i stedet for `result`. Serveren hopper over oppskrifter som mangler et tilgjengelig mønster. Registrer den egne oppskriften og calcite:example-eksemplet med recipe_register etter serialisereren. Egne oppskrifter lest direkte fra datapakker beholder bare typen, så eksemplene må erklæres gjennom dette API-et.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -69,32 +69,37 @@ Returnerer 0 når kallet lykkes.
 
 ## recipe_stream
 
-Koder aktive oppskrifter for moddede klienter. Tar med støttede datapakkeoppskrifter, pluginerklæringer og player_only-oppskrifter. Egne crafting-serialiserere kan oppgi et validert shaped- eller shapeless-eksempel i calcite:jei gjennom recipe_register. Ingredienser med komponentkrav og egne matchere uten eksempel utelates. Gir wrong_phase før oppskriftene er klare og budget_exceeded over 1 MiB.
+Koder aktive oppskrifter for moddede klienter. Tar med støttede datapakkeoppskrifter, pluginerklæringer og player_only-oppskrifter. Egne crafting-serialiserere kan oppgi et validert shaped- eller shapeless-eksempel i calcite:example gjennom recipe_register. Ingredienser med komponentkrav og egne matchere uten eksempel utelates. Gir wrong_phase før oppskriftene er klare.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 427 | 1.27 | global, region, net, live | `modded_clients` | `modded_clients` | versjonsuavhengig |
+| 427 | 1.27 | global, region, net, live | `modded_clients` | `raw_packets` | bundet til protokollversjonen |
 
 ```c
-int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `serializers` | `str` | Navneroms-ID-er til serializerne klienten støtter, atskilt med mellomrom. Høyst 32 KiB. |
+| `offset` | `u64` | Første byte som leses. Hvert kall gir opptil 1 MiB. Gå frem med antall mottatte byte til resultatet er tomt, med samme øvrige argumenter og oppskriftstabell. |
 
 Resultat: `bytes`. Antall grupper som VarInt. Hver gruppe har en serializer-ID, antall oppskrifter som VarInt og deretter hver oppskrifts ID og vanilla-nettverkskodekens data.
 
 ## recipe_holders_stream
 
-Koder aktive oppskrifter for moddede klienter. Tar med støttede datapakkeoppskrifter, pluginerklæringer og player_only-oppskrifter. Egne crafting-serialiserere kan oppgi et validert shaped- eller shapeless-eksempel i calcite:jei gjennom recipe_register. Ingredienser med komponentkrav og egne matchere uten eksempel utelates. Gir wrong_phase før oppskriftene er klare og budget_exceeded over 1 MiB.
+Koder aktive oppskrifter for moddede klienter. Tar med støttede datapakkeoppskrifter, pluginerklæringer og player_only-oppskrifter. Egne crafting-serialiserere kan oppgi et validert shaped- eller shapeless-eksempel i calcite:example gjennom recipe_register. Ingredienser med komponentkrav og egne matchere uten eksempel utelates. Gir wrong_phase før oppskriftene er klare.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 429 | 1.27 | global, region, net, live | `modded_clients` | `modded_clients` | versjonsuavhengig |
+| 429 | 1.27 | global, region, net, live | `modded_clients` | `raw_packets` | bundet til protokollversjonen |
 
 ```c
-int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
 ```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `offset` | `u64` | Første byte som leses. Hvert kall gir opptil 1 MiB. Gå frem med antall mottatte byte til resultatet er tomt, med samme øvrige argumenter og oppskriftstabell. |
 
 Resultat: `bytes`. Antall typer og type-ID-er som VarInt, så antall oppskrifter som VarInt. Hver oppskrift har identifikator, serializerens register-ID som VarInt og data etter vanillas kodek.

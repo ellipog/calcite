@@ -3456,12 +3456,12 @@ int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, in
     return t->connection_resend_chunk(t->host, ctx, connection, chunk_x, chunk_z);
 }
 
-int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint8_t* out_ptr, size_t out_cap) {
+int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint64_t offset, uint8_t* out_ptr, size_t out_cap) {
     const CalciteHostV1* t = calcite_v1_table;
     if (t == NULL || t->fn_count <= 427u || (size_t)t->struct_size < offsetof(CalciteHostV1, recipe_stream) + sizeof(t->recipe_stream) || t->recipe_stream == NULL) {
         return CALCITE_V1_STATUS_UNSUPPORTED;
     }
-    return t->recipe_stream(t->host, ctx, serializers_ptr, serializers_len, out_ptr, out_cap);
+    return t->recipe_stream(t->host, ctx, serializers_ptr, serializers_len, offset, out_ptr, out_cap);
 }
 
 int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len) {
@@ -3472,12 +3472,12 @@ int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, siz
     return t->crafting_transfer(t->host, ctx, moves_ptr, moves_len, use_max, reply_ptr, reply_len, reply_prefix_ptr, reply_prefix_len);
 }
 
-int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint8_t* out_ptr, size_t out_cap) {
+int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t* out_ptr, size_t out_cap) {
     const CalciteHostV1* t = calcite_v1_table;
     if (t == NULL || t->fn_count <= 429u || (size_t)t->struct_size < offsetof(CalciteHostV1, recipe_holders_stream) + sizeof(t->recipe_holders_stream) || t->recipe_holders_stream == NULL) {
         return CALCITE_V1_STATUS_UNSUPPORTED;
     }
-    return t->recipe_holders_stream(t->host, ctx, out_ptr, out_cap);
+    return t->recipe_holders_stream(t->host, ctx, offset, out_ptr, out_cap);
 }
 
 #endif
