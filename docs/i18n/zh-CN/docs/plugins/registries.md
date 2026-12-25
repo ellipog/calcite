@@ -270,6 +270,10 @@ fn wisp_hurt(ctx: RegionCtx, call: EntityHurtCall) -> bool ! AbiError {
 
 为模组客户端同步配方的插件可以在配方表就绪后调用 `recipe_stream`，并传入客户端声明支持的序列化器 ID。该调用使用原版网络编解码器编码当前启用的配方，包括兼容的插件声明。发送时机和通道由插件决定。 使用原版配方持有者格式时，调用 `recipe_holders_stream`。
 
+注册合成序列化器后，通过 recipe_register 声明自定义配方及 calcite:jei 示例。直接从数据包加载的自定义配方仅保留类型，因此示例须通过此 API 声明。
+
+自定义合成序列化器可以在配方 JSON 中添加有限的 JEI 展示示例，例如 `"calcite:jei": {"type":"minecraft:crafting_shapeless","ingredients":["minecraft:feather"],"result":{"id":"minecraft:diamond"}}`。外层 `type` 仍指定以 `crafting: 1b` 注册的插件序列化器，服务器继续使用原有的实时匹配逻辑。同步时会验证示例，以原配方 ID 使用标准有序或无序合成序列化器发送。作者必须确保示例与实际合成行为一致。缺少或无效的示例以及带有组件条件的材料会被省略。`player_only` 声明会同步，因为玩家能够合成。
+
 ```calx
 import calcite.{AbiError, GlobalCtx}
 import calcite.attrs.{plugin}

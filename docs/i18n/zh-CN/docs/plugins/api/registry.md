@@ -50,7 +50,7 @@ int32_t calcite_v1_block_states_register(uint64_t ctx, uint64_t block, const uin
 
 ## recipe_register
 
-在加载时注册配方。请给 `crafting_shaped`、`crafting_shapeless`、`crafting_transmute`、`smelting`、`blasting`、`smoking`、`campfire_cooking`、`brewing`、`stonecutting`、`smithing_transform` 或 `smithing_trim` 加上 `minecraft:` 前缀。数据包优先。更改配方后需要重启服务器。每个插件最多注册 256 个配方，总共最多 1024 个。 有序、无序和转化配方可设置 `player_only` 为 true，以排除自动合成和染料混合。玩家权限仍需在 `craft_item` 中检查。默认为 false。纹饰配方需用 `pattern` 指定纹饰图案 ID，无需提供 `result`。服务器会跳过找不到图案的配方。
+在加载时注册配方。请给 `crafting_shaped`、`crafting_shapeless`、`crafting_transmute`、`smelting`、`blasting`、`smoking`、`campfire_cooking`、`brewing`、`stonecutting`、`smithing_transform` 或 `smithing_trim` 加上 `minecraft:` 前缀。数据包优先。更改配方后需要重启服务器。每个插件最多注册 256 个配方，总共最多 1024 个。 有序、无序和转化配方可设置 `player_only` 为 true，以排除自动合成和染料混合。玩家权限仍需在 `craft_item` 中检查。默认为 false。纹饰配方需用 `pattern` 指定纹饰图案 ID，无需提供 `result`。服务器会跳过找不到图案的配方。 注册合成序列化器后，通过 recipe_register 声明自定义配方及 calcite:jei 示例。直接从数据包加载的自定义配方仅保留类型，因此示例须通过此 API 声明。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -69,7 +69,7 @@ int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t
 
 ## recipe_stream
 
-为安装模组的客户端编码已启用的配方。包括已加载数据包和插件声明中可由受支持的原版网络编解码器表示的配方。仅由提供器匹配的配方以及使用 Calcite 专用条件的配方会被省略。配方尚不可用时返回 `wrong_phase`，结果超过 1 MiB 时返回 `budget_exceeded`。
+为模组客户端编码当前有效的配方，包括兼容的数据包配方、插件声明和 player_only 配方。自定义合成序列化器可通过 recipe_register 在 calcite:jei 中提供经过验证的有序或无序合成示例。省略带有材料组件条件的配方和未提供示例的自定义匹配器。配方尚未就绪时返回 wrong_phase，结果超过 1 MiB 时返回 budget_exceeded。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -87,7 +87,7 @@ int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, s
 
 ## recipe_holders_stream
 
-使用原版网络格式编码当前配方及其类型。仅由提供器匹配或无法用原版编解码器表示的配方会被省略。配方尚不可用时返回 `wrong_phase`，结果超过 1 MiB 时返回 `budget_exceeded`。
+为模组客户端编码当前有效的配方，包括兼容的数据包配方、插件声明和 player_only 配方。自定义合成序列化器可通过 recipe_register 在 calcite:jei 中提供经过验证的有序或无序合成示例。省略带有材料组件条件的配方和未提供示例的自定义匹配器。配方尚未就绪时返回 wrong_phase，结果超过 1 MiB 时返回 budget_exceeded。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

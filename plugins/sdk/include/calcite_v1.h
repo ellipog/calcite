@@ -3279,7 +3279,9 @@ CALCITE_V1_IMPORT("async_udp_listen") int32_t calcite_v1_async_udp_listen(uint64
  * 1024 total. For shaped, shapeless and transmutation recipes, set `player_only` to true to skip
  * automatic crafting and dye mixing. Check player permissions in `craft_item`. The default is
  * false. For a trim, supply a named `pattern` instead of `result`. The server skips recipes with
- * missing patterns. (ID 233)
+ * missing patterns. Register the custom recipe and its calcite:jei example through recipe_register
+ * after registering the crafting serializer. Raw custom serializer recipes from datapacks retain
+ * only their type, so declare their examples through this API. (ID 233)
  */
 CALCITE_V1_IMPORT("recipe_register") int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len);
 /* Reads the visible textures property of an online player at the last snapshot. Queued changes are
@@ -4157,9 +4159,11 @@ CALCITE_V1_IMPORT("pack_registry_send") int32_t calcite_v1_pack_registry_send(ui
  */
 CALCITE_V1_IMPORT("live_guarded") int32_t calcite_v1_live_guarded(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
 /* Encodes recipes from the active table for modded clients. It includes recipes from loaded packs
- * and plugin declarations that a supported vanilla stream codec can represent. Provider-only
- * recipes and recipes with Calcite-only predicates are omitted. Returns `wrong_phase` before
- * recipes are ready and `budget_exceeded` if the result exceeds 1 MiB. (ID 422)
+ * and plugin declarations that a supported vanilla stream codec can represent. Custom crafting
+ * serializers may supply a validated shaped or shapeless example in calcite:jei. Player-only
+ * recipes are included. Component-constrained ingredients and custom matchers without an example
+ * are omitted. Returns `wrong_phase` before recipes are ready and `budget_exceeded` if the result
+ * exceeds 1 MiB. (ID 422)
  */
 CALCITE_V1_IMPORT("recipe_stream") int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint8_t* out_ptr, size_t out_cap);
 /* Queues an atomic transfer of the current client's items into its open vanilla crafting table.
@@ -4170,10 +4174,11 @@ CALCITE_V1_IMPORT("recipe_stream") int32_t calcite_v1_recipe_stream(uint64_t ctx
  * (ID 423)
  */
 CALCITE_V1_IMPORT("crafting_transfer") int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);
-/* Encodes the active recipes as vanilla recipe holders, including the recipe types present.
- * Provider-only recipes and recipes that cannot be represented by vanilla codecs are omitted.
- * Returns `wrong_phase` before recipes are ready and `budget_exceeded` if the result exceeds 1
- * MiB. (ID 424)
+/* Encodes the active recipes as vanilla recipe holders, including the recipe types present. Custom
+ * crafting serializers may supply a validated shaped or shapeless example in calcite:jei.
+ * Player-only recipes are included. Component-constrained ingredients and custom matchers without
+ * an example are omitted. Returns `wrong_phase` before recipes are ready and `budget_exceeded` if
+ * the result exceeds 1 MiB. (ID 424)
  */
 CALCITE_V1_IMPORT("recipe_holders_stream") int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 

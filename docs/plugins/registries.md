@@ -270,6 +270,10 @@ A dispenser drops a plugin's item, whatever it does with the item's `base`, unle
 
 A plugin that synchronizes recipes to modded clients can call `recipe_stream` after the recipe table is ready. Pass the serializer IDs the client announced. It encodes the active table, including compatible plugin declarations, with the vanilla network codecs. The plugin decides when and on which channel to send the bytes. For a payload that uses vanilla recipe holders, use `recipe_holders_stream`.
 
+Register the custom recipe and its calcite:jei example through recipe_register after registering the crafting serializer. Raw custom serializer recipes from datapacks retain only their type, so declare their examples through this API.
+
+Custom crafting serializers can include a finite JEI example in the recipe JSON as `"calcite:jei": {"type":"minecraft:crafting_shapeless","ingredients":["minecraft:feather"],"result":{"id":"minecraft:diamond"}}`. The outer `type` still names the plugin serializer, registered with `crafting: 1b`. The server keeps using its live matcher. Recipe synchronization validates the example and sends it under the original recipe ID using the standard shaped or shapeless serializer. The author must make the example match what the provider actually crafts. Missing or invalid examples are omitted. Ingredient component predicates remain omitted because the standard client codec cannot represent them. A `player_only` declaration is included, since players can craft it.
+
 ```calx
 import calcite.{AbiError, GlobalCtx}
 import calcite.attrs.{plugin}
@@ -338,5 +342,7 @@ The server never makes such a recipe in a furnace or stonecutter. It makes it in
 The server keeps each answer and asks again only for another grid, after `/reload`, or once the live instance has started anew, so an answer can depend only on the input. The calls come with no player, and a plugin that fails makes nothing. `live_craft` passes over these recipes for grids the server hasn't asked about yet.
 
 Blocks and entities that keep state in memory and act every tick are in [Live instances](live-instance.md).
+
+
 
 Reference: [registry](api/registry.md).

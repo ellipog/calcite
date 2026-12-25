@@ -50,7 +50,7 @@ Resultat: `u32`. Blockets första tillstånds-id. Resten följer i mixed-radix-o
 
 ## recipe_register
 
-Registrera ett recept vid laddningen. Använd prefixet `minecraft:` med `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` eller `smithing_trim`. Datapaket har företräde. Ändringar kräver en omstart av servern. Gränserna är 256 recept per plugin och 1024 totalt. För formade, formlösa och transmutationsrecept, sätt `player_only` till true för att hoppa över automatisk tillverkning och färgblandning. Kontrollera spelarens behörigheter i `craft_item`. Standardvärdet är false. För rustningsdekor anger du ett namngivet `pattern` i stället för `result`. Servern hoppar över recept med saknade mönster.
+Registrera ett recept vid laddningen. Använd prefixet `minecraft:` med `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` eller `smithing_trim`. Datapaket har företräde. Ändringar kräver en omstart av servern. Gränserna är 256 recept per plugin och 1024 totalt. För formade, formlösa och transmutationsrecept, sätt `player_only` till true för att hoppa över automatisk tillverkning och färgblandning. Kontrollera spelarens behörigheter i `craft_item`. Standardvärdet är false. För rustningsdekor anger du ett namngivet `pattern` i stället för `result`. Servern hoppar över recept med saknade mönster. Registrera det egna receptet och calcite:jei-exemplet med recipe_register efter serialiseraren. Egna recept som läses direkt från datapaket behåller bara typen, så exemplen måste deklareras genom detta API.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -69,7 +69,7 @@ Returnerar 0 vid framgång.
 
 ## recipe_stream
 
-Kodar aktiva recept för klienter med moddar. Tar med recept från inlästa paket och plugindeklarationer som stöds av en vanillanätverkskodek. Utelämnar recept som bara matchas av en provider och recept med Calcite-specifika villkor. Ger `wrong_phase` innan recepten är klara och `budget_exceeded` om resultatet överstiger 1 MiB.
+Kodar aktiva recept för modifierade klienter. Tar med kompatibla datapaketrecept, plugindeklarationer och player_only-recept. Egna crafting-serialiserare kan ange ett validerat shaped- eller shapeless-exempel i calcite:jei genom recipe_register. Ingredienser med komponentvillkor och egna matchare utan exempel utelämnas. Ger wrong_phase innan recepten är klara och budget_exceeded över 1 MiB.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -87,7 +87,7 @@ Resultat: `bytes`. Antalet grupper som VarInt. Varje grupp innehåller serialise
 
 ## recipe_holders_stream
 
-Kodar aktiva recept och deras typer i vanillas nätverksformat. Utelämnar recept som bara en provider känner till och recept som vanillas kodekar inte kan uttrycka. Ger `wrong_phase` innan recepten är klara och `budget_exceeded` om resultatet överstiger 1 MiB.
+Kodar aktiva recept för modifierade klienter. Tar med kompatibla datapaketrecept, plugindeklarationer och player_only-recept. Egna crafting-serialiserare kan ange ett validerat shaped- eller shapeless-exempel i calcite:jei genom recipe_register. Ingredienser med komponentvillkor och egna matchare utan exempel utelämnas. Ger wrong_phase innan recepten är klara och budget_exceeded över 1 MiB.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

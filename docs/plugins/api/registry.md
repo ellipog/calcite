@@ -50,7 +50,7 @@ Result: `u32`. The block's first state ID. The rest follow in mixed-radix order.
 
 ## recipe_register
 
-Register a recipe during load. Use the `minecraft:` prefix with `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` or `smithing_trim`. Data packs take precedence. Changes require a server restart. Limits are 256 recipes per plugin and 1024 total. For shaped, shapeless and transmutation recipes, set `player_only` to true to skip automatic crafting and dye mixing. Check player permissions in `craft_item`. The default is false. For a trim, supply a named `pattern` instead of `result`. The server skips recipes with missing patterns.
+Register a recipe during load. Use the `minecraft:` prefix with `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` or `smithing_trim`. Data packs take precedence. Changes require a server restart. Limits are 256 recipes per plugin and 1024 total. For shaped, shapeless and transmutation recipes, set `player_only` to true to skip automatic crafting and dye mixing. Check player permissions in `craft_item`. The default is false. For a trim, supply a named `pattern` instead of `result`. The server skips recipes with missing patterns. Register the custom recipe and its calcite:jei example through recipe_register after registering the crafting serializer. Raw custom serializer recipes from datapacks retain only their type, so declare their examples through this API.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -69,7 +69,7 @@ Returns 0 on success.
 
 ## recipe_stream
 
-Encodes recipes from the active table for modded clients. It includes recipes from loaded packs and plugin declarations that a supported vanilla stream codec can represent. Provider-only recipes and recipes with Calcite-only predicates are omitted. Returns `wrong_phase` before recipes are ready and `budget_exceeded` if the result exceeds 1 MiB.
+Encodes recipes from the active table for modded clients. It includes recipes from loaded packs and plugin declarations that a supported vanilla stream codec can represent. Custom crafting serializers may supply a validated shaped or shapeless example in calcite:jei. Player-only recipes are included. Component-constrained ingredients and custom matchers without an example are omitted. Returns `wrong_phase` before recipes are ready and `budget_exceeded` if the result exceeds 1 MiB.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -87,7 +87,7 @@ Result: `bytes`. Group count as a VarInt. Each group contains a serializer ident
 
 ## recipe_holders_stream
 
-Encodes the active recipes as vanilla recipe holders, including the recipe types present. Provider-only recipes and recipes that cannot be represented by vanilla codecs are omitted. Returns `wrong_phase` before recipes are ready and `budget_exceeded` if the result exceeds 1 MiB.
+Encodes the active recipes as vanilla recipe holders, including the recipe types present. Custom crafting serializers may supply a validated shaped or shapeless example in calcite:jei. Player-only recipes are included. Component-constrained ingredients and custom matchers without an example are omitted. Returns `wrong_phase` before recipes are ready and `budget_exceeded` if the result exceeds 1 MiB.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

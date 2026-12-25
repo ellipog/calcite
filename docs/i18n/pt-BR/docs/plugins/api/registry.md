@@ -50,7 +50,7 @@ Resultado: `u32`. O primeiro ID de estado do bloco. Os demais seguem em ordem de
 
 ## recipe_register
 
-Registra uma receita durante o carregamento. Use o prefixo `minecraft:` com `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` ou `smithing_trim`. Pacotes de dados têm prioridade. Alterações exigem reiniciar o servidor. O limite é de 256 receitas por plugin e 1024 no total. Em receitas com formato, sem formato e de transmutação, defina `player_only` como true para excluir a fabricação automática e a mistura de corantes. Verifique as permissões do jogador em `craft_item`. O padrão é false. Para um ornamento, informe o identificador de `pattern` no lugar de `result`. O servidor ignora receitas cujo padrão não está disponível.
+Registra uma receita durante o carregamento. Use o prefixo `minecraft:` com `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` ou `smithing_trim`. Pacotes de dados têm prioridade. Alterações exigem reiniciar o servidor. O limite é de 256 receitas por plugin e 1024 no total. Em receitas com formato, sem formato e de transmutação, defina `player_only` como true para excluir a fabricação automática e a mistura de corantes. Verifique as permissões do jogador em `craft_item`. O padrão é false. Para um ornamento, informe o identificador de `pattern` no lugar de `result`. O servidor ignora receitas cujo padrão não está disponível. Registre a receita personalizada e seu exemplo calcite:jei por recipe_register após registrar o serializador. Receitas de serializadores personalizados dos datapacks mantêm apenas o tipo, portanto os exemplos devem ser declarados por esta API.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -69,7 +69,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## recipe_stream
 
-Codifica as receitas ativas para clientes com mods. Inclui as receitas dos pacotes carregados e as declarações de plugins representáveis por um codec de rede vanilla compatível. Omite receitas exclusivas de um provedor e receitas com condições específicas do Calcite. Retorna `wrong_phase` se as receitas ainda não estiverem prontas e `budget_exceeded` se o resultado exceder 1 MiB.
+Codifica receitas ativas para clientes modificados. Inclui receitas compatíveis de datapacks, declarações de plugins e receitas player_only. Serializadores de fabricação personalizados podem fornecer um exemplo shaped ou shapeless validado em calcite:jei por recipe_register. Omite ingredientes com condições de componentes e matchers personalizados sem exemplo. Retorna wrong_phase antes de as receitas estarem prontas e budget_exceeded acima de 1 MiB.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -87,7 +87,7 @@ Resultado: `bytes`. A quantidade de grupos como VarInt. Cada grupo contém o ID 
 
 ## recipe_holders_stream
 
-Codifica as receitas ativas no formato de rede vanilla e inclui os tipos presentes. Omite receitas exclusivas de provedores ou incompatíveis com os codecs vanilla. Retorna `wrong_phase` antes de as receitas estarem prontas e `budget_exceeded` se o resultado exceder 1 MiB.
+Codifica receitas ativas para clientes modificados. Inclui receitas compatíveis de datapacks, declarações de plugins e receitas player_only. Serializadores de fabricação personalizados podem fornecer um exemplo shaped ou shapeless validado em calcite:jei por recipe_register. Omite ingredientes com condições de componentes e matchers personalizados sem exemplo. Retorna wrong_phase antes de as receitas estarem prontas e budget_exceeded acima de 1 MiB.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
