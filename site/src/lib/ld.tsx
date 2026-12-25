@@ -22,7 +22,8 @@ export function websiteLd(locale: Locale = DEFAULT_LOCALE): Thing {
 	};
 }
 
-export function softwareLd(locale: Locale = DEFAULT_LOCALE): Thing {
+/** Calcite itself, with the version when it's known. */
+export function softwareLd(locale: Locale = DEFAULT_LOCALE, version?: string): Thing {
 	const d = getServerDict(locale);
 	return {
 		'@type': 'SoftwareApplication',
@@ -33,7 +34,11 @@ export function softwareLd(locale: Locale = DEFAULT_LOCALE): Thing {
 		applicationCategory: 'GameApplication',
 		applicationSubCategory: d.site.softwareSubCategory,
 		softwareRequirements: d.site.softwareRequirements,
+		operatingSystem: 'Windows, Linux, macOS',
+		downloadUrl: abs(localePath(locale, '/download')),
+		...(version ? { softwareVersion: version } : {}),
 		isAccessibleForFree: true,
+		offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
 		license: `${SITE.blob}LICENSE`,
 		author: { '@id': id('studio') },
 		sameAs: [SITE.github],

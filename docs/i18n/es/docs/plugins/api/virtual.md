@@ -1,6 +1,6 @@
 ---
 title: Objetos virtuales
-description: Funciones de calcite_v1 del grupo de objetos virtuales.
+description: Muestra hologramas, bloques falsos y otros objetos a los jugadores que elijas sin cambiar el mundo.
 ---
 
 # Objetos virtuales

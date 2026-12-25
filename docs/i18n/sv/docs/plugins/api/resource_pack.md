@@ -1,6 +1,6 @@
 ---
 title: Resurspaket
-description: Funktionerna i calcite_v1 i gruppen resource_pack.
+description: Publicera resurspaket från en plugin och få adressen som en spelare laddar ner vart och ett från.
 ---
 
 # Resurspaket

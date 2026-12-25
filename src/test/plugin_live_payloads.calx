@@ -1,0 +1,202 @@
+/// Checks when players' clients get what a live instance sends them on its channel (CAL-3314): once the
+/// call has ended, after what it spawned, but before the removal where the call then removes an entity,
+/// and always after what was queued for them before the call. That's to whoever set the call off and
+/// to another player, on one thread and on several, with a world's work shared between cores. A client
+/// that doesn't know the channel is sent nothing.
+module test.plugin_live_payloads
+
+import protocol.common.{ServerboundCustomPayload}
+import protocol.ids.{packet_names}
+import protocol.play.{ServerboundSetCarriedItem}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import resources.identifier.{Identifier}
+import std.env.{variable}
+import std.fs.{remove_dir_all}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, packet, stopped}
+import test.support.live_probe.{joined, lines, probe, probe_server, step, went}
+import test.support.plugin_fixture.{case_workers, live_fixture, run_child_on}
+
+const ID: str = "probe"
+
+const IMPORTS: str = "AbiError, EVENT_PLAYER_SLOT_CHANGE, Entity, LIVE_CALL_PLAYER_JOIN, LIVE_REMOVE_DISCARD, Location, PRIORITY_NORMAL, PROTOCOL_STATE_PLAY, REGISTRY_ENTITY_TYPE"
+
+const CODE: str = #"
+struct Probe {
+    pig: u64 = 0
+    players: List<u64> = []
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "crate", nbt("\{template:'minecraft:interaction',width:1f,height:1f\}"))
+    try ctx.channel_register("probe:told", 1u32 << PROTOCOL_STATE_PLAY)
+    _ = try ctx.event_subscribe(EVENT_PLAYER_SLOT_CHANGE, PRIORITY_NORMAL)
+}
+
+// One of its own entities, which clients are shown once the call has ended.
+fn crate(ctx: LiveCtx, world: World) -> Entity ! AbiError {
+    let kind = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "probe:crate")
+    return try ctx.live_entity_spawn(world, kind, Location { x: 8.5, y: -60.0, z: 1.5, yaw: 0.0f32, pitch: 0.0f32 }, [])
+}
+
+impl Probe {
+    fn tell(self, ctx: LiveCtx, what: u8) ! AbiError {
+        for p in self.players {
+            let player = Player { raw: p }
+            let connection = try ctx.player_connection(player)
+            try ctx.custom_payload_send(connection, "probe:told", [what])
+        }
+    }
+
+
+    fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        if what == LIVE_CALL_PLAYER_JOIN {
+            self.players.push(u64(u32_le(input, 0)) | u64(u32_le(input, 4)) << 32)
+            try self.tell(ctx, 7)
+        }
+        // Another slot picked, whose call isn't a live one.
+        if what == 2000 { try self.tell(ctx, 9) }
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, _player: Player) ! AbiError {
+        if n == 1 {
+            let kind = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "pig")
+            self.pig = (try ctx.live_entity_spawn(world, kind, Location { x: 6.5, y: -60.0, z: 1.5, yaw: 0.0f32, pitch: 0.0f32 }, nbt("\{NoAI:1b,Silent:1b\}"))).raw
+        } else if n == 2 {
+            try self.tell(ctx, 1)
+            try ctx.live_entity_remove(Entity { raw: self.pig }, LIVE_REMOVE_DISCARD)
+            try self.tell(ctx, 2)
+            say(ctx, "told")
+        } else if n == 3 {
+            try self.tell(ctx, 3)
+            panic("it fails")
+        } else if n == 4 {
+            _ = try crate(ctx, world)
+            try self.tell(ctx, 4)
+        } else if n == 5 {
+            _ = try crate(ctx, world)
+            try self.tell(ctx, 5)
+            try ctx.live_entity_remove(Entity { raw: self.pig }, LIVE_REMOVE_DISCARD)
+        } else if n == 6 {
+            try self.tell(ctx, 6)
+            _ = try crate(ctx, world)
+            try self.tell(ctx, 8)
+            try ctx.live_entity_remove(Entity { raw: self.pig }, LIVE_REMOVE_DISCARD)
+        }
+    }
+}
+"#
+
+// What the player `client` was sent since it was last asked, of the plugin's payloads and of
+// entities that came and went.
+fn wire(rig: mut Rig, client: usize) -> String {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let raw = rig.clients[client].play_bytes.copy() ?? List<(i32, List<u8>)>()
+    rig.clients[client].play_bytes = some(List<(i32, List<u8>)>())
+    var out = List<String>()
+    for (at, body) in raw {
+        let name = names[usize.wrap(at)].copy()
+        var r = Reader.new(body.copy())
+        if name == "remove_entities" {
+            out.push("gone")
+        } else if name == "add_entity" {
+            out.push("came")
+        } else if name == "custom_payload" {
+            if r.string(32767)! == "probe:told" { out.push("{r.rest()[0]}") }
+        }
+    }
+    return if out.is_empty() { String("nothing") } else { out.join(" ") }
+}
+
+// What both were sent, once what's queued has gone out too.
+fn both(rig: mut Rig, steve: usize, alex: usize) -> String {
+    rig.tick_n(1)
+    let one = wire(mut rig, steve)
+    return "steve {one}, alex {wire(mut rig, alex)}"
+}
+
+fn knows(rig: mut Rig, client: usize) {
+    rig.send(client, packet(ServerboundCustomPayload { channel: Identifier { namespace: "minecraft", path: "register" }, payload: "probe:told".to_bytes() }, State.Play))
+    rig.tick_n(2)
+}
+
+// Has the player `client` pick the slot `slot`, not the one they have.
+fn picks(rig: mut Rig, client: usize, slot: i16) { rig.send(client, packet(ServerboundSetCarriedItem { slot: slot }, State.Play)) }
+
+fn scene(dir: String) {
+    let threads = case_workers()
+    set_workers(threads)
+    var rig = probe_server(dir, ID)
+    if threads > 1 { assert(rig.server.use_parallel_regions(true), "it's off") }
+    var got = List<String>()
+    _ = lines(mut rig)
+    let steve = joined(mut rig, "Steve")
+    let alex = joined(mut rig, "Alex")
+    for c in [steve, alex] { rig.clients[c].play_bytes = some(List<(i32, List<u8>)>()) }
+    _ = step(mut rig, steve, 1)
+    _ = both(mut rig, steve, alex)
+    _ = step(mut rig, steve, 2)
+    got.push("unknown: {both(mut rig, steve, alex)}")
+    knows(mut rig, steve)
+    knows(mut rig, alex)
+    for (who, by) in [("steve", steve), ("alex", alex)] {
+        _ = step(mut rig, by, 1)
+        _ = both(mut rig, steve, alex)
+        _ = step(mut rig, by, 2)
+        got.push("{who} sets it off: {both(mut rig, steve, alex)}")
+        _ = step(mut rig, by, 4)
+        got.push("{who} has one made: {both(mut rig, steve, alex)}")
+        _ = step(mut rig, by, 1)
+        _ = both(mut rig, steve, alex)
+        _ = step(mut rig, by, 5)
+        got.push("{who} has one made and one gone: {both(mut rig, steve, alex)}")
+        _ = step(mut rig, by, 1)
+        _ = both(mut rig, steve, alex)
+        _ = step(mut rig, by, 6)
+        got.push("{who} is told first: {both(mut rig, steve, alex)}")
+        // What an ordinary call queued in the same tick goes before what a live call sends.
+        _ = step(mut rig, by, 1)
+        _ = both(mut rig, steve, alex)
+        picks(mut rig, alex, if who == "steve" { 1 } else { 2 })
+        _ = step(mut rig, by, 2)
+        rig.tick_n(2)
+        got.push("{who} after a pick: {both(mut rig, steve, alex)}")
+        picks(mut rig, by, 3)
+        rig.tick_n(2)
+        got.push("{who} picks: {both(mut rig, steve, alex)}")
+    }
+    // What a call that fails has queued is dropped. The next one starts the instance anew, which is
+    // told of both as they were when they joined.
+    _ = step(mut rig, steve, 3)
+    got.push("failed: {both(mut rig, steve, alex)}")
+    stopped(mut rig)
+    went(got, [
+        "unknown: steve gone, alex gone",
+        "steve sets it off: steve 1 gone 2, alex 1 gone 2",
+        "steve has one made: steve came 4, alex came 4",
+        "steve has one made and one gone: steve gone came 5, alex gone came 5",
+        "steve is told first: steve 6 gone came 8, alex 6 gone came 8",
+        "steve after a pick: steve 9 1 gone 2, alex 9 1 gone 2",
+        "steve picks: steve 9, alex 9",
+        "alex sets it off: steve 1 gone 2, alex 1 gone 2",
+        "alex has one made: steve came 4, alex came 4",
+        "alex has one made and one gone: steve gone came 5, alex gone came 5",
+        "alex is told first: steve 6 gone came 8, alex 6 gone came 8",
+        "alex after a pick: steve 9 1 gone 2, alex 9 1 gone 2",
+        "alex picks: steve 9, alex 9",
+        "failed: steve 7 7, alex 7",
+    ])
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_LIVE_PAYLOADS") {
+        scene(dir)
+        return
+    }
+    let built = live_fixture("payloads", ID, probe(IMPORTS, CODE), "\"live\", \"modded_clients\", \"events\", \"registries\"") else return
+    for threads in [1usize, 4] { run_child_on("plugin_live_payloads", "CALCITE_LIVE_PAYLOADS", built, threads, true) }
+    remove_dir_all(built)!
+    println("ok")
+}

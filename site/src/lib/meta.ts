@@ -18,19 +18,22 @@ export function snippet(text: string, n = 160) {
  *  for all locales, and OpenGraph/Twitter tags. */
 export function meta({
 	title,
+	full: whole,
 	description,
 	path,
 	locale = DEFAULT_LOCALE,
 	modified,
 }: {
 	title?: string;
+	/** The whole title, for a page whose title already names Calcite. */
+	full?: string;
 	description: string;
 	path: string;
 	locale?: Locale;
 	modified?: string;
 }): Metadata {
 	const d = getServerDict(locale);
-	const full = title ? title + d.site.suffix : d.site.title;
+	const full = whole ?? (title ? title + d.site.suffix : d.site.title);
 	const about = snippet(description);
 	const canonical = localePath(locale, path);
 	const languages: Record<string, string> = { 'x-default': localePath(DEFAULT_LOCALE, path) };
@@ -45,7 +48,7 @@ export function meta({
 	};
 	return {
 		metadataBase: new URL(SITE.url),
-		title: title ? { absolute: full } : { absolute: d.site.title },
+		title: { absolute: full },
 		description: about,
 		alternates: { canonical, languages },
 		openGraph: path.startsWith('/docs') ? { ...og, type: 'article', ...(modified ? { modifiedTime: modified } : {}) } : { ...og, type: 'website' },

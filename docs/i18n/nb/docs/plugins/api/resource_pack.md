@@ -1,6 +1,6 @@
 ---
 title: Ressurspakker
-description: Funksjonene i gruppen resource_pack i calcite_v1.
+description: Publiser ressurspakker fra en plugin, og få adressen en spiller laster ned hver av dem fra.
 ---
 
 # Ressurspakker

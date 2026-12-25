@@ -1,6 +1,6 @@
 ---
 title: 任务
-description: calcite_v1 任务组中的函数。
+description: 延迟或定时运行代码，并可取消。
 ---
 
 # 任务
