@@ -1,10 +1,14 @@
 /// Tells whoever runs the server which plugin it's waiting for (D2993). A plugin that may hold the tick can take a
 /// minute to load or to put itself away, and the server does nothing else meanwhile, so the log says who it is after
 /// `FIRST_MS`, and again each `AGAIN_MS`. A thread of its own does, as the server's is in the plugin.
+///
+/// It also says where a plugin is about to take more memory than there is as it's compiled (CAL-2835). The system then
+/// ends the server without a word, so it's said before.
 module plugin.load_watch
 
-import server.i18n.{Locale, plugin_still_loading, plugin_still_stopping}
+import server.i18n.{Locale, plugin_heavy, plugin_still_loading, plugin_still_stopping}
 import server.log.{Level, Log, Look}
+import std.process.{machine_memory, memory, memory_limit}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant}
 
@@ -12,12 +16,30 @@ import std.time.{Instant}
 pub const FIRST_MS: u64 = 5000
 /// How long after that it says so again, and again.
 pub const AGAIN_MS: u64 = 15000
+/// How many times its own size a WebAssembly module takes in memory as Wasmtime compiles it. Measured with converted
+/// plugins from 6 to 112 MB: 42 to 57 times, more with more threads.
+const COMPILE_COST: u64 = 50
+const MIB: u64 = 1048576
+
+/// About how much memory compiling a module of `size` bytes takes, in bytes.
+pub fn compile_memory(size: usize) -> u64 { return u64(size) * COMPILE_COST }
+
+/// How much memory the server can still have: what the machine has left, or what its container lets it have if that's
+/// less. None where the system can't say.
+pub fn free_memory() -> u64? {
+    let (left, most, used) = unsafe { (machine_memory().available, memory_limit(), memory()) }
+    if left == 0 { return none }
+    return some(if most == 0 { left } else { left.min(most.saturating_sub(used)) })
+}
 
 enum Work {
     /// A plugin's call begins: whose, whether it puts itself away, and how many seconds it may take.
     Begins(String, bool, u64)
     /// It's over.
     Ends
+    /// A plugin is about to be compiled with too little memory: whose, whether several plugins are in it, and how many
+    /// MiB it takes and there are.
+    Heavy(String, bool, u64, u64)
 }
 
 struct Watcher {
@@ -29,6 +51,10 @@ struct Watcher {
 }
 
 impl Watcher {
+    fn heavy(mut self, id: String, several: bool, takes: u64, free: u64) {
+        self.out.write("Server thread", Level.Warn, plugin_heavy(Locale.En, id, several, takes, free), Look.Words(plugin_heavy(self.locale, id, several, takes, free)))
+    }
+
     // Tells of the plugin `id` till its call is over, which gives true, or till nobody is there to say so.
     fn watch(mut self, id: String, stops: bool, most: u64) -> bool {
         let start = unsafe { Instant.now() }
@@ -41,7 +67,14 @@ impl Watcher {
                 due += self.again_ms
                 continue
             }
-            if let _ = unsafe { self.work.wait_for((due - gone) * 1000000) } { return true }
+            if let next = unsafe { self.work.wait_for((due - gone) * 1000000) } {
+                // One that's loaded anew is compiled on a thread of its own meanwhile.
+                if let Work.Heavy(other, several, takes, free) = next {
+                    self.heavy(other, several, takes, free)
+                    continue
+                }
+                return true
+            }
             if unsafe { Instant.now() }.nanos_since(start) / 1000000 < due { return false }
         }
     }
@@ -52,12 +85,27 @@ impl Task for Watcher {
         thread_name("Plugin wait")
         var mine = self
         while let next = mine.work.wait() {
-            if let Work.Begins(id, stops, most) = next {
-                if not mine.watch(id, stops, most) { return }
+            match next {
+                Work.Begins(id, stops, most) => { if not mine.watch(id, stops, most) { return } },
+                Work.Heavy(id, several, takes, free) => mine.heavy(id, several, takes, free),
+                Work.Ends => {},
             }
         }
     }
 }
+
+/// The plugin whose module is about to be compiled, and whether several are in it, for the log.
+pub struct Compiling {
+    pub watch: Shared<LoadWatch>
+    pub id: String
+    pub several: bool
+}
+
+impl Compiling {
+    /// Its module of `size` bytes is compiled now, as none is kept.
+    pub fn begins(self, size: usize) { self.watch.value.compiles(self.id, self.several, size, free_memory()) }
+}
+
 /// The thread's end of it, which ends the thread as it goes.
 pub struct LoadWatch {
     to: Sender<Work>
@@ -75,6 +123,14 @@ impl LoadWatch {
     /// The plugin `id` begins to load, or to put itself away where `stops`, and has `most_ms` for it.
     pub fn begins(self, id: String, stops: bool, most_ms: i32) {
         self.send(Work.Begins(id.copy(), stops, u64.wrap(most_ms.max(1000)) / 1000))
+    }
+
+    /// The plugin `id` is about to be compiled, from a module of `size` bytes. Says so where that takes more memory than
+    /// `free`, which is tried all the same, as it's an estimate.
+    pub fn compiles(self, id: String, several: bool, size: usize, free: u64?) {
+        let there = free else return
+        let takes = compile_memory(size)
+        if takes > there { self.send(Work.Heavy(id.copy(), several, takes / MIB, there / MIB)) }
     }
 
     /// It has.

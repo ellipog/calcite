@@ -108,7 +108,7 @@ import worldgen.worker_cache
 import plugin.native_v1.{table as native_table}
 import plugin.manifest.{Manifest, Version, id_problem, reserved_namespace}
 import pack.repository.{PluginPack}
-import plugin.load_watch.{LoadWatch}
+import plugin.load_watch.{Compiling, LoadWatch}
 import plugin.module_cache.{MODULES_FOLDER, prune_modules}
 import plugin.load_packs.{LoadPacks, MADE_FOLDER, MadePack, PackSource, made_root}
 import plugin.native.{MappedLib, NativeInput, NativeLib, OpenError, peek, run_call, run_entry}
@@ -267,6 +267,12 @@ impl Settings {
         var config = self.wasm.copy() else return none
         if not self.cache.is_empty() { config.modules = join(self.cache, MODULES_FOLDER) }
         return some(config)
+    }
+
+    // Who's to be told as the module of the plugin `m` is compiled.
+    fn compiling(self, m: Manifest) -> Compiling? {
+        let watch = self.load_watch.copy() else return none
+        return some(Compiling { watch: watch, id: m.id.copy(), several: m.data_folders.len() > 1 })
     }
 
     // The budgets of the plugin `m` with the capabilities `granted`. One converted from Java has a data folder for each
@@ -4980,7 +4986,7 @@ impl PluginHost {
                 // Every WASM plugin runs metered in a store of its own, so each may provide
                 // terrain on the chunk workers (CAL-1736).
                 if self.settings.live_terrain { features |= (1u64 << FEATURE_WORLDGEN) | (1u64 << FEATURE_FEATURE_TYPES) }
-                match self.open_compiled_or_wasm(c.artifact, id, precompiled, c.granted, budgets) {
+                match self.open_compiled_or_wasm(c.artifact, c.manifest, precompiled, c.granted, budgets) {
                     ok(instance) => {
                         backend = Backend.Wasm(instance, HostBox.new(id.copy(), c.granted, features, budgets.limits(false)))
                         loaded = true
@@ -5210,7 +5216,8 @@ impl PluginHost {
         return pack.hash()
     }
 
-    fn open_wasm(mut self, a: Artifact, id: String, granted: u64, budgets: Budgets) -> WasmPlugin ! String {
+    fn open_wasm(mut self, a: Artifact, m: Manifest, granted: u64, budgets: Budgets) -> WasmPlugin ! String {
+        let id = m.id.copy()
         if self.wasm == none {
             let config = self.settings.wasm_config() else fail id.copy()
             self.wasm = some(match unsafe { WasmRuntime.open(config) } {
@@ -5221,8 +5228,8 @@ impl PluginHost {
         let limits = self.wasm_limits(budgets)
         let compiler = if let runtime = self.wasm { runtime.compiler(gives_back: not self.crowded) } else { fail id.copy() }
         let bytes = try wasm_bytes(a)
-        let compiled = match compiler.compile(bytes, limits.counts_fuel) {
-            ok(m) => m,
+        let compiled = match compiler.compile_for(bytes, limits.counts_fuel, self.settings.compiling(m)) {
+            ok(code) => code,
             err(why) => fail WasmError.Invalid(id.copy(), why).message(self.settings.locale),
         }
         let engine = self.wasm else fail id.copy()
@@ -5235,9 +5242,10 @@ impl PluginHost {
     // Opens plugin `id` from the module compiled while it was
     // made ready where there's one, so only the linking is left for the tick. One compiled to count
     // fuel where it's not to, or the other way, is compiled again.
-    fn open_compiled_or_wasm(mut self, a: Artifact, id: String, precompiled: own WasmModule?, granted: u64, budgets: Budgets) -> WasmPlugin ! String {
-        let fits = if let m = precompiled { m.counts_fuel == self.settings.meters(budgets) } else { false }
-        if not fits { return try self.open_wasm(a, id, granted, budgets) }
+    fn open_compiled_or_wasm(mut self, a: Artifact, m: Manifest, precompiled: own WasmModule?, granted: u64, budgets: Budgets) -> WasmPlugin ! String {
+        let id = m.id.copy()
+        let fits = if let code = precompiled { code.counts_fuel == self.settings.meters(budgets) } else { false }
+        if not fits { return try self.open_wasm(a, m, granted, budgets) }
         match precompiled {
             some(compiled) => {
                 let limits = self.wasm_limits(budgets)
@@ -5247,7 +5255,7 @@ impl PluginHost {
                     err(e) => fail e.message(self.settings.locale),
                 }
             },
-            none => return try self.open_wasm(a, id, granted, budgets),
+            none => return try self.open_wasm(a, m, granted, budgets),
         }
     }
 
@@ -10774,7 +10782,7 @@ fn ready_one(s: Settings, id: String, found: List<Artifact>, policy: Policy, run
     } else if c.problem == none and c.foreign {
         if let w = compiler {
             match wasm_bytes(c.artifact) {
-                ok(bytes) => match w.compile(bytes, s.meters(budgets)) {
+                ok(bytes) => match w.compile_for(bytes, s.meters(budgets), s.compiling(c.manifest)) {
                     ok(m) => r.precompiled = some(m),
                     err(why) => c.problem = some(Problem.LoadFailed(WasmError.Invalid(id.copy(), why).message(s.locale))),
                 },
@@ -11084,7 +11092,7 @@ impl PluginHost {
             native = true
         } else if r.foreign and self.settings.wasm != none {
             runtime = String("wasm")
-            match self.open_compiled_or_wasm(a, id, precompiled, r.granted, r.budgets) {
+            match self.open_compiled_or_wasm(a, m, precompiled, r.granted, r.budgets) {
                 ok(instance) => backend = Backend.Wasm(instance, HostBox.new(id.copy(), r.granted, features, r.budgets.limits(false))),
                 err(e) => return self.not_reloaded(id, from, Problem.LoadFailed(e)),
             }
