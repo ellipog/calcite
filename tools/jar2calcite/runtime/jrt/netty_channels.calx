@@ -245,8 +245,25 @@ pub fn state_of(vm: Vm, channel: Ref) -> i32 {
     return vm.peek_i(channel, STATE)
 }
 
+/// A connection goes on to another state with a new decoder and encoder in the old ones' places, so a plugin that
+/// keeps what it knows of one for as long as it's there asks again.
 pub fn set_state(vm: mut Vm, channel: Ref, state: i32) {
+    if vm.peek_i(channel, STATE) == state {
+        return
+    }
     vm.put_i(channel, STATE, state)
+    for (name, part) in [("decoder", DECODER), ("encoder", ENCODER)] {
+        let old = find_name(vm, channel, name)
+        if old == NULL or vm.peek_i(old, PART) != part {
+            continue
+        }
+        let before = vm.peek_r(old, BEFORE)
+        let next = vm.peek_r(old, NEXT)
+        let c = new_server_context(mut vm, channel, name, part, NULL)
+        unlink(mut vm, old)
+        join(mut vm, before, c)
+        join(mut vm, c, next)
+    }
 }
 
 /// Somebody plays through a channel from here on.
@@ -362,7 +379,8 @@ fn read_on(vm: mut Vm, context: Ref, msg: Ref) {
                 return
             },
             DECODER => if vm.is_a(what, BYTE_BUF) {
-                match packet_in(mut vm, what, true) {
+                let state = vm.peek_i(vm.peek_r(at, CHANNEL), STATE)
+                match packet_in(mut vm, what, true, state) {
                     ok(p) => what = p,
                     err(e) => {
                         let error = vm.caught(e)
@@ -507,7 +525,8 @@ fn write_on(vm: mut Vm, context: Ref, msg: Ref, promise: Ref) {
                 return
             },
             ENCODER => if vm.is_a(what, PACKET) and next_plugins(vm, at, false) != NULL {
-                match packet_buffer(mut vm, what) {
+                let state = vm.peek_i(channel, STATE)
+                match packet_buffer(mut vm, what, state) {
                     ok(b) => what = b,
                     err(e) => {
                         let error = vm.caught(e)
@@ -638,7 +657,7 @@ fn raw_of(vm: mut Vm, msg: Ref, state: i32) -> (i32, List<u8>) ! Thrown {
 pub fn take(vm: mut Vm, p: Passing) {
     let channel = channel_at(mut vm, p.line)
     if channel != NULL {
-        vm.put_i(channel, STATE, p.state)
+        set_state(mut vm, channel, p.state)
         pass(mut vm, channel, p, "")
     }
 }
@@ -646,7 +665,7 @@ pub fn take(vm: mut Vm, p: Passing) {
 /// Shows the handlers in a pipeline a packet that has gone already, since the server keeps it to itself till then.
 /// `name` is Minecraft's for it, for the log where a plugin wants something else of it.
 pub fn show(vm: mut Vm, channel: Ref, p: Passing, name: str) {
-    vm.put_i(channel, STATE, p.state)
+    set_state(mut vm, channel, p.state)
     pass(mut vm, channel, p, name)
 }
 
@@ -665,7 +684,7 @@ fn pass(vm: mut Vm, channel: Ref, p: Passing, gone: str) {
         let nearest = next_plugins(vm, first, true)
         var what = msg
         if nearest != NULL and is_before(vm, nearest, DECODER) {
-            if let ok(b) = packet_buffer(mut vm, msg) {
+            if let ok(b) = packet_buffer(mut vm, msg, p.state) {
                 what = b
             }
         }
@@ -749,7 +768,7 @@ fn go_on(vm: mut Vm, channel: Ref, p: Passing, msg: Ref, came: Ref, promises: Re
     for (i, (other, bytes, promise)) in out.enumerate() {
         let is_it = sent > 0 and i + 1 == sent
         if not is_it and inward {
-            vm.host.packets.cannot("A plugin gave the server more than one packet in the place of one, and it only takes that one")
+            vm.host.packets.cannot("A plugin gave the server the packet {other} beside or in the place of the packet {id}, and the server only takes that one, so it's left out")
         } else if not is_it and p.state == LOGIN {
             vm.host.packets.cannot("A plugin sent a packet in the middle of somebody's login, which the server doesn't allow, so it's left out")
         } else if not is_it {
