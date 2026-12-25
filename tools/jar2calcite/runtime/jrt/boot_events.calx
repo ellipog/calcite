@@ -1,7 +1,7 @@
 module jrt.boot_events
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.boot_data.{BootData, in_paths_order, path_in_pack}
+import jrt.boot_data.{BootData, path_in_pack}
 import jrt.classes.{BOOT_EVENT_TYPE, BOOT_FACTORY, BOOT_HANDLERS, COMPOSE_EVENT, ENTRIES_TO_BE, ENTRY_ADD_EVENT, ENTRY_FACTORY, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, NAMED_KEY_SET, POST_FLATTEN_TAGS, PRE_FLATTEN_TAGS, TAGS_EVENT}
 import jrt.events.{full_name}
 import jrt.game.{listed, log_thrown}
@@ -10,7 +10,7 @@ import jrt.pack_host.{give_file}
 import jrt.registries.{registry_id, registry_key_ref}
 import jrt.registry_entries.{WITH_BUILDERS, entry_from, entry_json, new_entry}
 import jrt.registry_keys.{id_of, typed_key_of}
-import jrt.tag_registrars.{files_in, flatten}
+import jrt.tag_registrars.{entry_there, flatten, has_tag, there_are}
 import jrt.vm.{Vm}
 
 // The events in which a bootstrapper adds to Minecraft's registries and tags, which Paper brings while it reads its data.
@@ -96,6 +96,7 @@ fn bring_tags(vm: mut Vm, registry: String) {
         for h in those {
             run(mut vm, h, event)
         }
+        vm.put_i(registrar, 0, 1)
     }
 }
 
@@ -165,33 +166,6 @@ fn bring_registry(vm: mut Vm, registry: String) {
     for h in those {
         run(mut vm, h, event)
     }
-    vm.put_i(into, 0, 1)
-}
-
-// Reads the entries the data packs have, once.
-fn read_entries(vm: mut Vm, registry: String) {
-    if let boot = vm.boot {
-        if boot.entries.contains(registry) { return }
-    }
-    let all = in_paths_order(files_in(mut vm, registry))
-    var boot = vm.boot.take() ?? BootData {}
-    boot.entries.insert(registry.copy(), all)
-    vm.boot = some(boot)
-}
-
-fn there_are(vm: mut Vm, registry: String) -> List<(String, String)> {
-    read_entries(mut vm, registry)
-    let boot = vm.boot else return []
-    return if let all = boot.entries.find(registry) { all.copy() } else { [] }
-}
-
-// The file of one of them, as the highest pack has it.
-fn entry_there(vm: mut Vm, registry: String, id: String) -> String? {
-    read_entries(mut vm, registry)
-    let boot = vm.boot else return none
-    let all = boot.entries.find(registry) else return none
-    for (name, text) in all { if name == id { return some(text.copy()) } }
-    return none
 }
 
 fn change_entry(vm: mut Vm, registry: String, id: String, text: String) ! Thrown {
@@ -230,8 +204,9 @@ fn bring_all(vm: mut Vm) {
         bring_tags(mut vm, String(registry))
     }
     var boot = vm.boot.take() ?? BootData {}
-    boot.close()
-    for (path, text) in boot.files {
+    let made = boot.close()
+    vm.boot = some(boot)
+    for (path, text) in made {
         if let why = give_file(mut vm.host, path, text) {
             vm.host.log("ERROR", "What plugins gave for {path} isn't in the game: {why}")
         }
@@ -267,13 +242,19 @@ pub fn factory(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     return vm.single(BOOT_FACTORY)
 }
 
-/// A tag by its key. What's in it nobody knows before the server has read it.
+/// A tag by its key. What's in it nobody knows before the server has read it. One of a registry the game has built in has
+/// to be there by now, from a data pack or a plugin.
 //@ io/papermc/paper/registry/event/RegistryComposeEvent.getOrCreateTag(Lio/papermc/paper/registry/tag/TagKey;)Lio/papermc/paper/registry/tag/Tag;
 //@ io/papermc/paper/registry/event/RegistryEntryAddEvent.getOrCreateTag(Lio/papermc/paper/registry/tag/TagKey;)Lio/papermc/paper/registry/tag/Tag;
 //@ io/papermc/paper/registry/event/RegistryFactory.getOrCreateTag(Lio/papermc/paper/registry/tag/TagKey;)Lio/papermc/paper/registry/tag/Tag;
 pub fn tag_to_be(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
     let of = try vm.get_r(key, 1)
+    let registry = try registry_id(vm, of)
+    let id = try id_of(vm, key)
+    if BUILT_IN.split(" ").contains(registry) and not has_tag(mut vm, registry, id) {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Missing tag TagKey[minecraft:{registry} / {id}]")
+    }
     let o = vm.new_object(NAMED_KEY_SET)
     vm.put_r(o, 0, of)
     vm.put_r(o, 1, key)
@@ -288,13 +269,13 @@ fn take_entry(vm: mut Vm, this: Ref, key: Ref, builder: Ref) ! Thrown {
     give(mut vm, path, text)
 }
 
+// A plugin can keep the registry and add to it after its event, as long as the game's data isn't all read.
 fn may_add(vm: mut Vm, this: Ref, key: Ref) ! Thrown {
-    if (try vm.get_i(this, 0)) != 0 {
-        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Cannot register values outside of the event")
-    }
-    try vm.not_null(key)
-    let registry = try registry_id(vm, vm.peek_r(this, 0))
+    let registry = try registry_id(vm, try vm.get_r(this, 0))
     let id = try id_of(vm, key)
+    if if let boot = vm.boot { boot.is_closed } else { false } {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Registry is already frozen (trying to add key ResourceKey[minecraft:{registry} / {id}])")
+    }
     if has_file(vm, path_in_pack(registry, id)) or entry_there(mut vm, registry, id) != none {
         fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Adding duplicate key 'ResourceKey[minecraft:{registry} / {id}]' to registry")
     }
