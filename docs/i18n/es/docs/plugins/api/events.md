@@ -1248,3 +1248,34 @@ Una regla de juego tiene un valor nuevo. Se entrega en la siguiente barrera de p
 | `cause` | [`enum:StateCause`](types.md#statecause) | no | Qué la cambió, lo último si fueron varias cosas. |
 | `before` | `str` | no | El valor anterior: `true`, `false` o un número entero. |
 | `after` | `str` | no | El valor actual. |
+
+## player_advancement_awarded
+
+Este evento indica qué criterio completó un avance. Se dispara antes de las recompensas y los anuncios, que pueden retrasarse. Si se revoca el avance y se vuelve a completar, se envía otra notificación. Conceder dos veces el mismo criterio no tiene efecto. El evento no se dispara si el avance se completa durante una llamada en vivo de un plugin, incluso mediante `live_player_grant`.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 82 | 1.27 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador que completó el avance. |
+| `advancement` | `str` | no | El ID del avance en el registro, como `minecraft:story/root`. |
+| `criterion` | `str` | no | El criterio cuya concesión completó el avance. |
+
+## projectile_launch
+
+Este evento se dispara antes de que un jugador lance una flecha, un cohete con ballesta, una poción arrojadiza, una perla de ender, una bola de nieve, una bola de hielo, un huevo, un frasco de experiencia, una carga de viento o un anzuelo. Cada disparo se puede cancelar por separado. Al cancelarlo, el proyectil no aparece ni se activan los encantamientos asociados a su aparición. El uso del objeto sigue contando, incluidos el consumo y el desgaste del arma. Solo se puede modificar `velocity`. El identificador `projectile` no tiene una instantánea hasta que la entidad entra en el mundo. Los anzuelos carecen de `item`. Lanzar un tridente no dispara este evento y conserva el comportamiento habitual del inventario y del proyectil. Tampoco lo disparan los disparos de criaturas, los dispensadores, los cohetes usados con la mano, las entidades invocadas, los traslados ni las cargas de entidades.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 83 | 1.27 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador que lanza el proyectil. |
+| `projectile` | [`handle:entity`](README.md#handles) | no | El proyectil que está a punto de salir. Su identificador se asigna antes de que entre en el mundo. |
+| `shooter` | [`handle:entity`](README.md#handles) | no | El identificador de entidad del jugador que lanza el proyectil. |
+| `item` | `str` | no | El ID de registro del objeto que sirve de proyectil o de la pila de la que se creó, como `minecraft:arrow`. Se omite para los anzuelos. Opcional. |
+| `pos` | `vec3` | no | La posición de lanzamiento, en bloques. |
+| `velocity` | `vec3` | sí | La velocidad inicial, en bloques por tick. Cada componente modificado debe ser finito y estar entre -10 y 10, ambos incluidos. |
