@@ -28,7 +28,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-厳格モードでは、ID が `trusted-plugins` にあるプラグインに、要求した権限のうち `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`mine_as_player` と `protect_mining` 以外がすべて付与されます。これら 8 つは引き続き `grant` が必要です。権限の付与はネイティブコードをサンドボックスに隔離するものではありません。どの権限が要求すれば付与されるかは[リファレンス](../../../../../docs/plugins/api/README.md#capabilities)に載っています。
+厳格モードでは、ID が `trusted-plugins` にあるプラグインに、要求した権限のうち `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`mine_as_player` と `protect_mining` 以外がすべて付与されます。これら 8 つは引き続き `grant` が必要です。権限の付与はネイティブコードをサンドボックスに隔離するものではありません。どの権限が要求すれば付与されるかは[リファレンス](../../../../../docs/plugins/api/README.md#capabilities)に載っています。`require-trusted-plugins=true` の場合、パーミッションプロバイダーによる Minecraft のコマンドの許可は、プラグインに `session_op` もあるときだけ有効です。拒否は常に有効です。
 
 付与されない権限を要求したプラグインも読み込まれます。付与されなかった権限はコンソールに表示され、`has_capability` はそれに対して false を返し、それを必要とする関数はどれも `missing_capability` を返します。新しいバージョンに別の権限が付与されることになる[リロード](reloading.md)は拒否されるので、その変更には再起動が必要です。
 

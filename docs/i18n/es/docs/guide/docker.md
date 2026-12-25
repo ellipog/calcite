@@ -215,6 +215,10 @@ Calcite dimensiona sus grupos de hilos según los procesadores que puede usar: l
 Hilos para 4 procesadores: por dimensión, 3 de generación de mundo y hasta 3 de lectura y 3 de guardado de chunks; hasta 3 de codificación de paquetes; 4 para trabajo en paralelo
 ```
 
+Con un límite de CPU, los workers de generación esperan cuando el contenedor está cerca de ese límite, lo que deja más CPU para los ticks mientras los jugadores llegan a terreno nuevo. Si el servidor da abasto, el terreno nuevo llega igual de rápido que antes. Si no, llega más despacio: con 20 jugadores en 4 CPU, 12 de ellos volando, se generó cerca de una cuarta parte menos, y el servidor hizo unos 17 ticks por segundo en vez de 13. Sin límite los workers nunca esperan. A diferencia de los grupos de hilos, esto se adapta a un límite que cambies con el servidor en marcha.
+
+Para dar prioridad al terreno nuevo, pon `leave-cpu-for-ticks=false` en `calcite.properties`, o `CALCITE_PROPERTY_LEAVE_CPU_FOR_TICKS=false`.
+
 `chunk-workers` sigue fijando los workers de generación, y los hilos de lectura y guardado lo siguen hasta 10. Las compilaciones anteriores dimensionaban sus grupos según los procesadores del host y no registran esa línea. En ellas, pon `chunk-workers` a uno menos que el límite de CPU: `CALCITE_PROPERTY_CHUNK_WORKERS=3` para 4 CPU, o `chunk-workers=3` en `calcite.properties` en un panel.
 
 Con tres procesadores o más, el servidor también reparte entre varios hilos la aparición natural, los ticks aleatorios, la lluvia y la nieve si los jugadores están lejos unos de otros, y registra `parallel-regions (regiones en paralelo): activado`. Para decidirlo tú, pon `parallel-regions` a `true` o `false`, o usa `CALCITE_PROPERTY_PARALLEL_REGIONS`.

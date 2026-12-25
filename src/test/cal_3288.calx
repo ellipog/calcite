@@ -1,0 +1,420 @@
+/// A world from Paper 26.4.1 keeps its seed, generator, game rules, weather, time, wandering trader and
+/// scheduled functions (CAL-3288, D2684). Paper has them in the Overworld's folder, and only a
+/// `world_clocks.dat` that isn't its time in the world's own. The start says where they came from, Paper's
+/// files stay as they are, and from the first save on the world's own are read. The worlds are made here,
+/// as a running Paper 26.4.1 left one of its own.
+module test.cal_3288
+
+import calcite.{main as server_main}
+import resources.identifier.{Identifier}
+import server.log.{Entry}
+import std.env.{os, variable}
+import std.fs.{is_file, make_dir_all, read, read_text, remove_dir, remove_file, set_mode, temp_dir, write as write_bytes, write_text}
+import std.nbt.{NbtFile, Tag, parse_snbt}
+import std.path.{join, parent_dir}
+import std.process.{Command, Stdio, current_exe, exit}
+import std.thread.{sleep}
+import storage.paper.{PaperSettings}
+import storage.world.{WorldFolder}
+import test.support.server_console.{Console, QUIET_MS, clear_folder, give_settings, give_vanilla}
+
+const OWN: str = "data/minecraft"
+const OVERWORLD: str = "dimensions/minecraft/overworld/data/minecraft"
+const NETHER: str = "dimensions/minecraft/the_nether/data/minecraft"
+const END: str = "dimensions/minecraft/the_end/data/minecraft"
+const TOOK: str = "from dimensions/minecraft/overworld/data, where Paper keeps the world's settings"
+
+const RULES: str = #"{"minecraft:keep_inventory":1b,"minecraft:random_tick_speed":7,"minecraft:spawn_mobs":0b}"#
+const NETHER_RULES: str = #"{"minecraft:keep_inventory":1b,"minecraft:random_tick_speed":9,"minecraft:spawn_mobs":0b}"#
+const WEATHER: str = #"{clear_weather_time:0,rain_time:120000,raining:1b,thunder_time:130000,thundering:0b}"#
+const EVENTS: str = #"{events:[{id:"paper:later",trigger_time:99999999L,callback:{id:"paper:later",type:"minecraft:function"}}]}"#
+const TRADER: str = #"{spawn_chance:50,spawn_delay:12345}"#
+
+fn clocks(ticks: i64) -> String {
+    return "\{\"minecraft:overworld\":\{total_ticks:{ticks}L\},\"minecraft:the_end\":\{total_ticks:{ticks}L\}\}"
+}
+
+// A flat Overworld with four layers, and the usual Nether and End.
+fn generator(seed: i64) -> String {
+    let flat = #"{type:"minecraft:overworld",generator:{type:"minecraft:flat",settings:{biome:"minecraft:desert",features:0b,lakes:0b,layers:[{block:"minecraft:bedrock",height:1},{block:"minecraft:sandstone",height:3}]}}}"#
+    let nether = #"{type:"minecraft:the_nether",generator:{type:"minecraft:noise",settings:"minecraft:nether",biome_source:{type:"minecraft:multi_noise",preset:"minecraft:nether"}}}"#
+    let end = #"{type:"minecraft:the_end",generator:{type:"minecraft:noise",settings:"minecraft:end",biome_source:{type:"minecraft:the_end"}}}"#
+    return "\{seed:{seed}L,generate_structures:0b,bonus_chest:0b,dimensions:\{\"minecraft:overworld\":{flat},\"minecraft:the_nether\":{nether},\"minecraft:the_end\":{end}\}\}"
+}
+
+fn write(world: String, folder: str, name: str, data: String) {
+    let path = join(world, "{folder}/{name}.dat")
+    make_dir_all(parent_dir(path.copy())!)!
+    NbtFile.new(parse_snbt("\{DataVersion:5141,data:{data}\}")!).save(path)!
+}
+
+// What `name` holds in the world's `folder`.
+fn saved(world: String, folder: str, name: str) -> String {
+    let path = join(world, "{folder}/{name}.dat")
+    if not is_file(path.copy()) { return String("no file") }
+    let Tag.Compound(root) = NbtFile.open(path)!.root else panic("{name} isn't a map")
+    return "{root["data"]}"
+}
+
+fn write_level(world: String, paper: bool) {
+    let mark = if paper { "paperSpawnDimension:\"minecraft:overworld\",Bukkit.Version:\"Paper/26.4.1\"," } else { "" }
+    make_dir_all(world.copy())!
+    NbtFile.new(parse_snbt("\{Data:\{{mark}DataVersion:5141,DataPacks:\{Enabled:[\"vanilla\"],Disabled:[]\},GameType:0,LastPlayed:1L,LevelName:\"world\",Time:1193L,Version:\{Id:5141,Name:\"26.4.1\",Series:\"main\",Snapshot:0b\},WasModded:1b,allowCommands:0b,difficulty_settings:\{difficulty:\"easy\",hardcore:0b,locked:0b\},initialized:1b,spawn:\{dimension:\"minecraft:overworld\",pos:[I;0,4,0],yaw:0.0f,pitch:0.0f\},version:19133\}\}")!).save(join(world, "level.dat"))!
+}
+
+// The files Paper has for the dimension whose folder of saved data is `folder`.
+fn write_paper(world: String, folder: str, rules: str, ticks: i64) {
+    write(world, folder, "world_gen_settings", generator(3288))
+    write(world, folder, "game_rules", String(rules))
+    write(world, folder, "world_clocks", clocks(ticks))
+    if folder == OVERWORLD {
+        write(world, folder, "weather", String(WEATHER))
+        write(world, folder, "scheduled_events", String(EVENTS))
+        write(world, folder, "wandering_trader", String(TRADER))
+    } else {
+        write(world, folder, "weather", String(#"{clear_weather_time:0,rain_time:0,raining:0b,thunder_time:0,thundering:0b}"#))
+        write(world, folder, "scheduled_events", String(#"{events:[]}"#))
+    }
+}
+
+fn start(startup: String, port: str) -> Console {
+    let exe = variable("CALCITE_TEST_SERVER") ?? current_exe()
+    let command = Command.new(exe).args(["--port", String(port)]).dir(startup).env("CALCITE_CI_ROLE", "server")
+    return Console { server: command.stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn()! }
+}
+
+// Starts the server in `startup`, has it say the seed, and stops it. Gives the lines it logged.
+fn run(startup: String, seed: i64) -> List<String> {
+    var console = start(startup, "0")
+    console.hear(0, "Done (")
+    let from = console.lines.len()
+    console.enter(String("seed"))
+    console.hear(from, "Seed: [")
+    if not console.lines[from..].any(|line| line.contains("Seed: [{seed}]")) { console.give_up("the seed isn't {seed}") }
+    console.stop()
+    return console.lines.copy()
+}
+
+fn took(lines: List<String>) -> List<String> {
+    return lines.filter(|line| line.contains(TOOK)).map(|line| line.copy())
+}
+
+fn ticks_of(data: String) -> i64 {
+    let Tag.Compound(all) = parse_snbt(data)! else panic("the clocks aren't a map")
+    let Tag.Compound(clock) = all["minecraft:overworld"] else panic("no clock")
+    let Tag.Long(ticks) = clock["total_ticks"] else panic("no ticks")
+    return ticks
+}
+
+fn test_world_from_paper() {
+    let startup = temp_dir()!
+    let world = join(startup.copy(), "world")
+    give_vanilla(startup.copy())
+    give_settings(startup.copy(), String("crash-guard=false\nlanguage=en\n"))
+    write_level(world.copy(), true)
+    write(world.copy(), OWN, "world_clocks", clocks(0))
+    write_paper(world.copy(), OVERWORLD, RULES, 6100)
+    write_paper(world.copy(), NETHER, NETHER_RULES, 1193)
+    write_paper(world.copy(), END, RULES, 1193)
+    let names = ["world_gen_settings", "game_rules", "weather", "world_clocks", "scheduled_events"]
+    var before = List<(String, List<u8>)>()
+    for folder in [OVERWORLD, NETHER, END] {
+        for name in names {
+            let path = join(world.copy(), "{folder}/{name}.dat")
+            before.push((path.copy(), read(path)!))
+        }
+    }
+
+    let lines = run(startup.copy(), 3288)
+    let said = took(lines)
+    assert(said.len() == 1, "it said where the settings came from {said.len()} times:\n{lines.join("\n")}")
+    assert(said[0].contains("Took world_gen_settings.dat, game_rules.dat, weather.dat, world_clocks.dat, wandering_trader.dat, scheduled_events.dat from"), said[0])
+    assert(said[0].ends_with("so these dimensions' own aren't used: the_nether (game_rules.dat)"), said[0])
+    assert(not lines.join("\n").contains("random world seed"), "it fell back to a random seed")
+
+    // The world's own now have what Paper had.
+    let settings = saved(world.copy(), OWN, "world_gen_settings")
+    assert(settings.contains("seed:3288L") and settings.contains("minecraft:sandstone") and settings.contains("minecraft:desert"), settings)
+    let rules = saved(world.copy(), OWN, "game_rules")
+    assert(rules.contains("\"minecraft:random_tick_speed\":7") and rules.contains("\"minecraft:keep_inventory\":1b") and rules.contains("\"minecraft:spawn_mobs\":0b"), rules)
+    let weather = saved(world.copy(), OWN, "weather")
+    assert(weather.contains("raining:1b"), weather)
+    let events = saved(world.copy(), OWN, "scheduled_events")
+    assert(events.contains("paper:later") and events.contains("99999999L"), events)
+    let trader = saved(world.copy(), OWN, "wandering_trader")
+    assert(trader.contains("spawn_chance:50"), trader)
+    let ticks = ticks_of(saved(world.copy(), OWN, "world_clocks"))
+    assert(ticks >= 6100 and ticks < 20000, "the time is {ticks}")
+    for (path, bytes) in before {
+        assert(read(path.copy())! == bytes, "{path} has changed")
+    }
+
+    // From then on the world's own are read, whatever Paper's hold.
+    write(world.copy(), OWN, "game_rules", String(#"{"minecraft:random_tick_speed":5}"#))
+    write(world.copy(), OWN, "world_clocks", clocks(300))
+    write(world.copy(), OVERWORLD, "world_gen_settings", generator(1))
+    let again = run(startup.copy(), 3288)
+    assert(took(again).is_empty(), "it took Paper's again:\n{again.join("\n")}")
+    let later = ticks_of(saved(world.copy(), OWN, "world_clocks"))
+    assert(later >= 300 and later < 6100, "the time is {later}")
+    let kept = saved(world.copy(), OWN, "game_rules")
+    assert(kept.contains("\"minecraft:random_tick_speed\":5"), kept)
+    clear_folder(startup)
+}
+
+// A world that went from Calcite back to Paper has older files of its own. A start that ends early, here
+// at its port, writes `level.dat` but not yet the settings, and the next one still takes Paper's.
+fn test_world_back_from_paper() {
+    let startup = temp_dir()!
+    let world = join(startup.copy(), "world")
+    give_vanilla(startup.copy())
+    give_settings(startup.copy(), String("crash-guard=false\nlanguage=en\n"))
+    write_level(world.copy(), true)
+    write(world.copy(), OWN, "world_gen_settings", generator(1))
+    write(world.copy(), OWN, "game_rules", String(#"{"minecraft:random_tick_speed":5}"#))
+    write(world.copy(), OWN, "world_clocks", clocks(300))
+    write_paper(world.copy(), OVERWORLD, RULES, 6100)
+
+    // No port has this number, which a start finds out after its world is loaded.
+    var failing = start(startup.copy(), "70000")
+    while let line = failing.server.read_line(QUIET_MS) { failing.lines.push(line) }
+    if failing.server.wait_timeout(QUIET_MS) == none { failing.give_up("a start that can't have its port never ended") }
+    if took(failing.lines).len() != 1 { failing.give_up("it didn't take Paper's settings") }
+    assert(marked(world.copy()), "the start that ended early lost Paper's mark")
+
+    let lines = run(startup.copy(), 3288)
+    assert(took(lines).len() == 1, "it didn't take Paper's settings after a start that ended early:\n{lines.join("\n")}")
+    let rules = saved(world.copy(), OWN, "game_rules")
+    assert(rules.contains("\"minecraft:random_tick_speed\":7"), rules)
+    let again = run(startup.copy(), 3288)
+    assert(took(again).is_empty(), "it took Paper's again:\n{again.join("\n")}")
+    clear_folder(startup)
+}
+
+fn marked(world: String) -> bool {
+    return "{NbtFile.open(join(world, "level.dat"))!.root}".contains("paperSpawnDimension")
+}
+
+// The mark stays in `level.dat` till the world's own folder has the settings, so a start that's killed
+// before that doesn't make its older ones count. Here the disk refuses one of them.
+fn test_mark_waits_for_the_settings(journal: bool) {
+    let startup = temp_dir()!
+    let world = join(startup.copy(), "world")
+    give_vanilla(startup.copy())
+    give_settings(startup.copy(), "crash-guard=false\nlanguage=en\nrescue-journal={journal}\n")
+    write_level(world.copy(), true)
+    write(world.copy(), OWN, "world_gen_settings", generator(1))
+    write_paper(world.copy(), OVERWORLD, RULES, 6100)
+    let in_the_way = join(world.copy(), "{OWN}/game_rules.dat")
+    make_dir_all(in_the_way.copy())!
+    var console = start(startup.copy(), "0")
+    console.hear(0, "Done (")
+    // The first save is done before the first command runs.
+    let from = console.lines.len()
+    console.enter(String("gamerule random_tick_speed 42"))
+    console.hear(from, "is now set to 42")
+    if not marked(world.copy()) { console.give_up("the mark is gone, and the game rules aren't saved") }
+
+    // Once the disk takes the file, the stop lets go of the mark, so what's changed meanwhile stays.
+    remove_dir(in_the_way)!
+    console.stop()
+    assert(not marked(world.copy()), "the mark is still there after a stop that saved the settings")
+    let again = run(startup.copy(), 3288)
+    assert(took(again).is_empty(), "it took Paper's again:\n{again.join("\n")}")
+    let rules = saved(world.copy(), OWN, "game_rules")
+    assert(rules.contains("\"minecraft:random_tick_speed\":42"), rules)
+    clear_folder(startup)
+}
+
+// The mark goes as soon as the disk takes the file, from `level.dat_old` too, so a crash after that doesn't
+// bring Paper's settings back, not even one that damages `level.dat` (CAL-3301, CAL-3309). Also on an
+// empty server that's paused, which sleeps once it has nothing left to do.
+fn test_mark_goes_once_written(journal: bool, paused: bool) {
+    let startup = temp_dir()!
+    let world = join(startup.copy(), "world")
+    give_vanilla(startup.copy())
+    give_settings(startup.copy(), "crash-guard=false\nlanguage=en\nrescue-journal={journal}\n")
+    if paused {
+        let properties = join(startup.copy(), "server.properties")
+        let given = read_text(properties.copy())! else panic("no server.properties")
+        write_text(properties, "{given}pause-when-empty-seconds=1\n")!
+    }
+    write_level(world.copy(), true)
+    write(world.copy(), OWN, "world_gen_settings", generator(1))
+    write_paper(world.copy(), OVERWORLD, RULES, 6100)
+    let in_the_way = join(world.copy(), "{OWN}/game_rules.dat")
+    make_dir_all(in_the_way.copy())!
+    var console = start(startup.copy(), "0")
+    console.hear(0, "Done (")
+    if paused {
+        console.hear(0, "Server empty for 1 seconds, pausing")
+        unsafe { sleep(3000000000) }
+    }
+    let from = console.lines.len()
+    console.enter(String("seed"))
+    console.hear(from, "Seed: [3288]")
+    if not marked(world.copy()) { console.give_up("the mark is gone, and the game rules aren't saved") }
+
+    remove_dir(in_the_way)!
+    console.hear(from, "Every file that couldn't be saved is now written")
+    // The saver's asked once a second.
+    var there = true
+    for _ in 0..300 {
+        there = marked_in(world.copy(), "level.dat") or marked_in(world.copy(), "level.dat_old")
+        if not there { break }
+        unsafe { sleep(100000000) }
+    }
+    if there { console.give_up("the mark is still there after the settings were written") }
+    console.server.kill_tree()
+    _ = console.server.wait()
+
+    write_bytes(join(world.copy(), "level.dat"), [31u8, 139, 8, 0])!
+    let again = run(startup.copy(), 3288)
+    assert(took(again).is_empty(), "it took Paper's again:\n{again.join("\n")}")
+    clear_folder(startup)
+}
+
+// Whether the world's file `name` has Paper's mark, or can't be read, as while it's being replaced.
+fn marked_in(world: String, name: str) -> bool {
+    let ok(file) = NbtFile.open(join(world, name)) else return true
+    return "{file.root}".contains("paperSpawnDimension")
+}
+
+// A file that isn't one of the settings doesn't keep the mark.
+fn test_other_files_keep_no_mark() {
+    let startup = temp_dir()!
+    let world = join(startup.copy(), "world")
+    give_vanilla(startup.copy())
+    give_settings(startup.copy(), String("crash-guard=false\nlanguage=en\n"))
+    write_level(world.copy(), true)
+    write(world.copy(), OWN, "world_gen_settings", generator(1))
+    write_paper(world.copy(), OVERWORLD, RULES, 6100)
+    make_dir_all(join(world.copy(), "{OWN}/stopwatches.dat"))!
+    var console = start(startup.copy(), "0")
+    console.hear(0, "Done (")
+    // Not at the stop, but by the first save, which the first command comes after.
+    let from = console.lines.len()
+    console.enter(String("seed"))
+    console.hear(from, "Seed: [3288]")
+    if marked(world.copy()) { console.give_up("a file that isn't one of the settings kept the mark") }
+    console.stop()
+    clear_folder(startup)
+}
+
+// Where the rescue journal can't be written, a stop writes the world without it, and the mark goes then.
+fn test_stop_without_a_journal() {
+    // A folder's mode doesn't keep files out of it there.
+    if os() == "windows" { return }
+    let startup = temp_dir()!
+    let world = join(startup.copy(), "world")
+    give_vanilla(startup.copy())
+    give_settings(startup.copy(), String("crash-guard=false\nlanguage=en\n"))
+    write_level(world.copy(), true)
+    write(world.copy(), OWN, "world_gen_settings", generator(1))
+    write_paper(world.copy(), OVERWORLD, RULES, 6100)
+    let rescue = join(startup.copy(), "rescue/world")
+    make_dir_all(rescue.copy())!
+    set_mode(rescue.copy(), 0o555u32)!
+    var console = start(startup.copy(), "0")
+    console.hear(0, "Done (")
+    let from = console.lines.len()
+    console.enter(String("gamerule random_tick_speed 42"))
+    console.hear(from, "is now set to 42")
+    console.stop()
+    set_mode(rescue, 0o755u32)!
+    assert(not marked(world.copy()), "the mark is still there after a stop without a journal:\n{console.lines.join("\n")}")
+    assert(not marked_in(world.copy(), "level.dat_old"), "level.dat_old has the mark after a stop without a journal")
+    let again = run(startup.copy(), 3288)
+    assert(took(again).is_empty(), "it took Paper's again:\n{again.join("\n")}")
+    let rules = saved(world.copy(), OWN, "game_rules")
+    assert(rules.contains("\"minecraft:random_tick_speed\":42"), rules)
+    clear_folder(startup)
+}
+
+// Where a file is damaged in the folder it's read from, the other folder's is taken.
+fn test_damaged_files() {
+    let startup = temp_dir()!
+    let world = join(startup.copy(), "world")
+    give_vanilla(startup.copy())
+    give_settings(startup.copy(), String("crash-guard=false\nlanguage=en\n"))
+    write_level(world.copy(), true)
+    write(world.copy(), OWN, "world_gen_settings", generator(1))
+    write(world.copy(), OWN, "game_rules", String(#"{"minecraft:random_tick_speed":5}"#))
+    write_paper(world.copy(), OVERWORLD, RULES, 6100)
+    write_bytes(join(world.copy(), "{OVERWORLD}/world_gen_settings.dat"), [31u8, 139, 8, 0])!
+    write(world.copy(), OVERWORLD, "game_rules", String("5"))
+    let lines = run(startup.copy(), 1)
+    let said = took(lines)
+    assert(said.len() == 1 and said[0].contains("Took weather.dat, world_clocks.dat, wandering_trader.dat, scheduled_events.dat from"), lines.join("\n"))
+    for name in ["world_gen_settings", "game_rules"] {
+        assert(lines.any(|line| line.contains("Error loading saved data: SavedDataType[minecraft:{name}]")), "{name}: {lines.join("\n")}")
+    }
+    let rules = saved(world.copy(), OWN, "game_rules")
+    assert(rules.contains("\"minecraft:random_tick_speed\":5"), rules)
+
+    // The world's own, which can be read but not parsed.
+    write(world.copy(), OWN, "world_gen_settings", String(#"{seed:"none"}"#))
+    write(world.copy(), OVERWORLD, "world_gen_settings", generator(3288))
+    let again = run(startup.copy(), 3288)
+    assert(took(again).len() == 1 and took(again)[0].contains("Took world_gen_settings.dat from"), again.join("\n"))
+    assert(not again.join("\n").contains("random world seed"), "it says it takes a random seed")
+    clear_folder(startup)
+}
+
+// For each of `names`, `P` where it's read from the Overworld's folder, `-` where it's the world's own.
+fn from_overworld(folder: WorldFolder, last: bool, names: List<str>) -> String {
+    let p = PaperSettings.new(folder, last)
+    var out = String()
+    for n in names {
+        let places = p.places(Identifier { namespace: "minecraft", path: String(n) })
+        out.push_str(if places[0].1 { "P" } else { "-" })
+    }
+    return out
+}
+
+// Which folder each of a world's settings is read from, by which files it has and who saved it last.
+fn test_which_is_read() {
+    let names: List<str> = ["world_gen_settings", "game_rules", "weather", "world_clocks", "scheduled_events", "wandering_trader"]
+    let universe = temp_dir()!
+    let world = join(universe.copy(), "world")
+    write_level(world.copy(), false)
+    var ignored = List<Entry>()
+    let folder = WorldFolder.open(universe.copy(), String("world"), mut ignored)!
+
+    assert(from_overworld(folder, false, names) == "------", "a world with none")
+    for n in names { write(world.copy(), OWN, n, String(#"{}"#)) }
+    assert(from_overworld(folder, false, names) == "------", "a world with its own only")
+    assert(from_overworld(folder, true, names) == "------", "one that Paper is about to move")
+    for n in names { write(world.copy(), OVERWORLD, n, String(#"{}"#)) }
+    assert(from_overworld(folder, false, names) == "------", "a world with both, saved by Calcite or vanilla")
+    // Back in Paper after Calcite, it's Paper's that went on.
+    assert(from_overworld(folder, true, names) == "PPPPPP", "a world with both, saved by Paper: {from_overworld(folder, true, names)}")
+    // The world's own clocks are those Paper left there, where no save of Calcite's or vanilla's has been.
+    remove_file(join(world.copy(), "{OWN}/world_gen_settings.dat"))!
+    assert(from_overworld(folder, false, names) == "P--P--", "a world with no settings of its own: {from_overworld(folder, false, names)}")
+    folder.close(mut ignored)
+    clear_folder(universe)
+}
+
+pub fn main() {
+    if variable("CALCITE_CI_ROLE") == some(String("server")) {
+        if let err(e) = server_main() {
+            eprintln(e)
+            exit(1)
+        }
+        return
+    }
+    test_which_is_read()
+    test_world_from_paper()
+    test_world_back_from_paper()
+    test_mark_waits_for_the_settings(true)
+    test_mark_waits_for_the_settings(false)
+    test_mark_goes_once_written(true, false)
+    test_mark_goes_once_written(false, false)
+    test_mark_goes_once_written(true, true)
+    test_mark_goes_once_written(false, true)
+    test_other_files_keep_no_mark()
+    test_stop_without_a_journal()
+    test_damaged_files()
+    println("ok")
+}

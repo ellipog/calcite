@@ -21,12 +21,14 @@ import plugin.wasm.{wasmtime_version as pinned_wasmtime_version}
 import plugin.wasm_capi.{compile_probe}
 import plugin.wasm_sidecar.{library_name}
 import protocol.ids.{game_version}
-import server.build_info.{BUILD_CHANNEL, BUILD_COMMIT, BUILD_TAG, current_target, is_legacy_target, is_release_build, short_commit}
+import server.build_info.{BUILD_BASE, BUILD_CHANNEL, BUILD_COMMIT, BUILD_TAG, build_name, current_target, is_legacy_target, is_release_build, short_commit, tag_version}
+import server.config.{with_setting}
 import server.i18n.{
     Locale, upgrade_forced_plugins, upgrade_plugin_incompatible, upgrade_plugin_unchecked, upgrade_reason_api, upgrade_reason_mc,
     upgrade_reason_protocol, upgrade_reason_unknown_api, upgrade_reason_unknown_mc, upgrade_reason_unknown_protocol,
     upgrade_refused_plugins, upgrade_rejoin, updater_already_latest_build, updater_already_newest_mc, updater_available,
-    updater_available_upgrades, updater_backing_up, updater_backup_failed, updater_backup_saved, updater_check_failed,
+    updater_available_upgrades, updater_backing_up, updater_backup_failed, updater_backup_saved, updater_channel_now, updater_channel_set,
+    updater_channel_unsaved, updater_check_failed, updater_minecraft_version, updater_going_back, updater_release_later, updater_release_unlisted, updater_release_older,
     updater_dev_build, updater_downloading, updater_downloading_upgrade, updater_invalid_tag, updater_library_kept,
     updater_library_staged, updater_newer_mc, updater_no_builds_for_mc, updater_no_legacy_archive, updater_no_release_for_mc,
     updater_no_target_archive, updater_no_upgrade_releases, updater_plugin_not_ready, updater_plugin_skip, updater_plugin_withdrawn,
@@ -107,10 +109,98 @@ pub struct VersionLine {
     pub builds: List<BuildEntry>
 }
 
+/// One release of Calcite from `releases.json`'s `releases`, such as `v1.0.0` (CAL-3272).
+pub struct ReleaseEntry {
+    /// It as the newest build of its Minecraft version, for what an update or upgrade does with one.
+    pub line: VersionLine
+    /// `BUILD_BASE` of its builds.
+    pub base: String
+}
+
 /// Parsed release manifest from `/api/releases.json`.
 pub struct ReleaseManifest {
     pub latest_version: String
+    /// Nightly and maintenance builds, by Minecraft version. Builds from before there were releases
+    /// read only these, so a release is never among them.
     pub lines: List<VersionLine>
+    /// The releases.
+    pub releases: List<ReleaseEntry> = List<ReleaseEntry>()
+}
+
+/// Which builds an update looks for.
+pub enum Channel {
+    Release
+    Nightly
+}
+
+/// The channel `update-channel`'s `setting` names, where `auto` goes by the build that runs, `tag`:
+/// releases for a release, nightlies for anything else.
+pub fn channel_of(setting: String, tag: String) -> Channel {
+    if setting == "release" {
+        return Channel.Release
+    }
+    if setting == "nightly" or tag_version(tag) == none {
+        return Channel.Nightly
+    }
+    return Channel.Release
+}
+
+impl ReleaseManifest {
+    /// The newest build in `channel` for each Minecraft version.
+    pub fn in_channel(self, channel: Channel) -> List<VersionLine> {
+        if channel == Channel.Nightly {
+            return self.lines.copy()
+        }
+        var newest = List<VersionLine>()
+        for r in self.releases {
+            var known = false
+            for i in 0..newest.len() {
+                if newest[i].version == r.line.version {
+                    known = true
+                    if compare_tags(r.line.tag.copy(), newest[i].tag.copy()) > 0 { newest[i] = r.line.copy() }
+                }
+            }
+            if not known { newest.push(r.line.copy()) }
+        }
+        return newest
+    }
+
+    /// The release `tag`, where it's listed.
+    pub fn release(self, tag: String) -> ReleaseEntry? {
+        for r in self.releases {
+            if r.line.tag == tag { return some(r.copy()) }
+        }
+        return none
+    }
+}
+
+// Whether `word` is a Minecraft version: one there are builds for, or one numbered by the year.
+fn names_minecraft(manifest: ReleaseManifest, word: String) -> bool {
+    if not is_mc_version(word.copy()) {
+        return false
+    }
+    for line in manifest.lines {
+        if line.version == word { return true }
+    }
+    return compare_mc_versions(word, String("26")) >= 0
+}
+
+// Two releases by their versions, as `compare_mc_versions` compares: 1 where `a` is the newer.
+fn compare_tags(a: String, b: String) -> i32 {
+    return compare_mc_versions(tag_version(a) ?? String(), tag_version(b) ?? String())
+}
+
+/// Whether the build `tag`, whose `BUILD_BASE` is `base`, has work in it that the build `other_tag`,
+/// whose base is `other_base`, hasn't, so going to that one goes back. Two releases go by their
+/// versions, and any others by the newest commit on main in each. Where that isn't known, it may
+/// have, so this says it does.
+pub fn is_ahead(tag: String, base: String, other_tag: String, other_base: String) -> bool {
+    if tag_version(tag.copy()) != none and tag_version(other_tag.copy()) != none {
+        return compare_tags(tag, other_tag) > 0
+    }
+    let mine = Timestamp.parse_iso(base) else return true
+    let theirs = Timestamp.parse_iso(other_base) else return true
+    return mine.unix_ms > theirs.unix_ms
 }
 
 /// Archive filename for a target triple (`linux-x64` -> `calcite-linux-x64.tar.gz`). The Legacy
@@ -193,10 +283,10 @@ fn is_mc_version(s: String) -> bool {
 }
 
 /// Validates a GitHub Release tag so untrusted manifest data can never inject path traversal,
-/// query strings, or arbitrary tags (`nightly`, `nightly-YYYY-MM-DD(.N)`, `nightly-<ver>`, or
-/// `<ver>-YYYY-MM-DD(.N)`).
+/// query strings, or arbitrary tags (`v1.0.0`, `nightly`, `nightly-YYYY-MM-DD(.N)`, `nightly-<ver>`,
+/// or `<ver>-YYYY-MM-DD(.N)`).
 pub fn valid_release_tag(tag: String) -> bool {
-    if tag == "nightly" {
+    if tag == "nightly" or tag_version(tag.copy()) != none {
         return true
     }
     if tag.starts_with("nightly-") {
@@ -295,7 +385,7 @@ pub fn parse_manifest(text: String) -> ReleaseManifest? {
         let Json.Object(lo) = item else continue
         let version = json_str(lo, "version")
         let tag = json_str(lo, "tag")
-        if version.is_empty() or not valid_release_tag(tag.copy()) {
+        if version.is_empty() or not valid_release_tag(tag.copy()) or tag_version(tag.copy()) != none {
             continue
         }
         var builds = List<BuildEntry>()
@@ -348,7 +438,38 @@ pub fn parse_manifest(text: String) -> ReleaseManifest? {
             builds: builds,
         })
     }
-    return some(ReleaseManifest { latest_version: latest_version, lines: lines })
+    return some(ReleaseManifest { latest_version: latest_version, lines: lines, releases: parse_releases(obj) })
+}
+
+// The manifest's `releases`, which it has none of till the first one is out. One whose tag, version
+// or Minecraft version isn't as it should be is left out.
+fn parse_releases(obj: LinkedMap<String, Json>) -> List<ReleaseEntry> {
+    var out = List<ReleaseEntry>()
+    let Json.Array(raw) = obj.find(String("releases")) else return out
+    for item in raw {
+        let Json.Object(r) = item else continue
+        let tag = json_str(r, "tag")
+        let minecraft = json_str(r, "minecraft")
+        if tag_version(tag.copy()) == none or not is_mc_version(minecraft.copy()) {
+            continue
+        }
+        out.push(ReleaseEntry {
+            line: VersionLine {
+                version: minecraft,
+                kind: String("release"),
+                tag: tag,
+                plugin_api: plugin_api(r),
+                protocol: protocol(r),
+                wasmtime_version: wasmtime_version(r),
+                commit: json_str(r, "commit"),
+                built: json_str(r, "built"),
+                changes: json_int(r, "changes"),
+                builds: List<BuildEntry>(),
+            },
+            base: json_str(r, "base"),
+        })
+    }
+    return out
 }
 
 fn is_hex_64(s: String) -> bool {
@@ -1540,8 +1661,8 @@ pub fn plugin_upgrade_lines(loc: Locale, manifests: List<Manifest>, target: Upgr
     return lines
 }
 
-fn find_line(manifest: ReleaseManifest, mc_version: String) -> VersionLine? {
-    for line in manifest.lines {
+fn find_line(lines: List<VersionLine>, mc_version: String) -> VersionLine? {
+    for line in lines {
         if line.version == mc_version {
             return some(line.copy())
         }
@@ -1549,9 +1670,9 @@ fn find_line(manifest: ReleaseManifest, mc_version: String) -> VersionLine? {
     return none
 }
 
-fn find_newest_line(manifest: ReleaseManifest) -> VersionLine? {
+fn find_newest_line(lines: List<VersionLine>) -> VersionLine? {
     var best: VersionLine? = none
-    for line in manifest.lines {
+    for line in lines {
         var better = true
         if let cur = best {
             better = compare_mc_versions(line.version.copy(), cur.version.copy()) > 0
@@ -1567,17 +1688,19 @@ fn is_newer_same_version(line: VersionLine, current_commit: String, current_tag:
     if current_commit.is_empty() {
         return true
     }
-    if not line.commit.is_empty() and line.commit == current_commit {
-        return false
-    }
     if not current_tag.is_empty() and line.tag == current_tag {
         return false
     }
-    return true
+    if tag_version(line.tag.copy()) != none {
+        // A release is newer than an older release. Whether it may take a nightly's place is
+        // `is_ahead`'s to say, and one made from the same commit does.
+        return tag_version(current_tag.copy()) == none or compare_tags(line.tag.copy(), current_tag) > 0
+    }
+    return line.commit.is_empty() or line.commit != current_commit
 }
 
 fn matches_staged_line(line: VersionLine, staged_commit: String, staged_tag: String) -> bool {
-    if not staged_commit.is_empty() and not line.commit.is_empty() and line.commit == staged_commit {
+    if not staged_commit.is_empty() and not line.commit.is_empty() and line.commit == staged_commit and same_kind(line.tag.copy(), staged_tag.copy()) {
         return true
     }
     if not staged_tag.is_empty() and line.tag == staged_tag {
@@ -1595,12 +1718,18 @@ pub struct StagedUpdate {
     pub cold: bool = false
 }
 
+// Whether both tags are a release's, or neither is. A release and a nightly made from one commit are
+// two builds.
+fn same_kind(a: String, b: String) -> bool {
+    return (tag_version(a) == none) == (tag_version(b) == none)
+}
+
 /// Pure helper for `matches_running_build`, exposed for unit tests.
 pub fn matches_build_identity(running_tag: String, running_commit: String, staged_tag: String, staged_commit: String) -> bool {
     if running_commit.is_empty() or running_tag.is_empty() or staged_tag == "previous" {
         return false
     }
-    if not staged_commit.is_empty() and running_commit == staged_commit {
+    if not staged_commit.is_empty() and running_commit == staged_commit and same_kind(running_tag.copy(), staged_tag.copy()) {
         return true
     }
     if not staged_tag.is_empty() and running_tag == staged_tag {
@@ -1665,6 +1794,8 @@ pub enum UpdateMsg {
     ApplyUpdate { tag: String, include_plugins: bool, force: bool }
     ApplyUpgrade { target_version: String, backup: bool, include_plugins: bool, force: bool }
     Rollback
+    /// `update channel`: `release` or `nightly` from now on, or empty to say which it is.
+    Follow(String)
     RememberStaged { tag: String, commit: String }
     SetLocale(Locale)
     /// Sent just before the message a player asked for from chat, with `plugin_player`'s handle
@@ -1704,8 +1835,13 @@ pub struct UpdaterSetup {
     pub current_version: String
     pub current_commit: String
     pub current_tag: String
+    /// `BUILD_BASE` of the build that runs.
+    pub current_base: String = String()
     pub target: String
     pub locale: Locale = Locale.En
+    /// `update-channel`, and the file `update channel` changes it in.
+    pub channel: String = "auto"
+    pub settings_file: String = "calcite.properties"
     /// `plugins/`. Plugins' data is in `plugins-data/` beside `world_dir`.
     pub plugins_dir: String = "plugins"
     pub plugin_settings: Settings = Settings {}
@@ -2326,6 +2462,54 @@ impl UpdaterWorker {
         }
     }
 
+    // The builds it looks for.
+    fn channel(self) -> Channel {
+        return channel_of(self.setup.channel.copy(), self.setup.current_tag.copy())
+    }
+
+    // `update channel`. The setting changes in its file too, so it holds after a restart. Nothing is
+    // installed, but what `update` would do from there is said.
+    fn follow(mut self, to: String) {
+        let loc = self.setup.locale
+        if to.is_empty() {
+            self.log(Level.Info, updater_channel_now(loc, self.channel() == Channel.Release))
+            return
+        }
+        self.setup.channel = to.copy()
+        self.log(Level.Info, updater_channel_set(loc, to == "release"))
+        if let err(why) = self.save_channel(to.copy()) {
+            self.log(Level.Warn, updater_channel_unsaved(loc, to, why))
+        }
+        self.handle_check_update(false)
+    }
+
+    fn save_channel(self, to: String) ! String {
+        let file = self.setup.settings_file.copy()
+        var text = String()
+        if is_file(file.copy()) {
+            match read_text(file.copy()) {
+                ok(some(t)) => text = t,
+                ok(none) => fail "{file} isn't UTF-8",
+                err(e) => fail "{e}",
+            }
+        }
+        if let err(e) = write_text(file.copy(), with_setting(text.copy(), String("update-channel"), to)) {
+            // A full disk may have left part of it, and what was there still fits.
+            if not text.is_empty() { if let err(_) = write_text(file, text) {} }
+            fail "{e}"
+        }
+    }
+
+    // Whether the build that runs has work the release `tag` hasn't. A build of its own is only
+    // ever replaced with `--force`, so it isn't asked of one.
+    fn goes_back(self, manifest: ReleaseManifest, tag: String) -> bool {
+        if self.setup.current_commit.is_empty() or tag_version(tag.copy()) == none {
+            return false
+        }
+        let base = if let r = manifest.release(tag.copy()) { r.base.copy() } else { String() }
+        return is_ahead(self.setup.current_tag.copy(), self.setup.current_base.copy(), tag, base)
+    }
+
     fn handle_check_update(self, quiet_when_current: bool) {
         let loc = self.setup.locale
         let manifest = match self.fetch_manifest() {
@@ -2337,26 +2521,38 @@ impl UpdaterWorker {
                 return
             },
         }
-        let line = match find_line(manifest.copy(), self.setup.current_version.copy()) {
+        let lines = manifest.in_channel(self.channel())
+        let line = match find_line(lines, self.setup.current_version.copy()) {
             some(l) => l,
             none => {
                 if not quiet_when_current {
                     self.log(Level.Info, updater_no_builds_for_mc(loc, self.setup.current_version.copy()))
                 }
+                if self.channel() == Channel.Release { self.say_newer_minecraft(lines) }
                 return
             },
         }
-        let newer_mc = find_newest_line(manifest)
         let cur_short = if self.setup.current_commit.len() >= 7 { self.setup.current_commit[..7].copy() } else if not self.setup.current_commit.is_empty() { self.setup.current_commit.copy() } else { String("dev") }
         let lat_short = if line.commit.len() >= 7 { line.commit[..7].copy() } else { line.commit.copy() }
-        if is_newer_same_version(line.copy(), self.setup.current_commit.copy(), self.setup.current_tag.copy()) {
-            self.log(Level.Info, updater_available(loc, self.setup.current_version.copy(), line.tag.copy(), lat_short.copy(), line.changes, cur_short))
-        } else if not quiet_when_current {
-            self.log(Level.Info, updater_up_to_date(loc, self.setup.current_version.copy(), line.tag.copy(), lat_short))
+        if not is_newer_same_version(line.copy(), self.setup.current_commit.copy(), self.setup.current_tag.copy()) {
+            if not quiet_when_current {
+                self.log(Level.Info, updater_up_to_date(loc, self.setup.current_version.copy(), build_name(line.tag.copy()), lat_short))
+            }
+        } else if self.goes_back(manifest, line.tag.copy()) {
+            if not quiet_when_current {
+                self.log(Level.Info, updater_release_later(loc, self.setup.current_tag.copy(), build_name(line.tag.copy())))
+            }
+        } else {
+            self.log(Level.Info, updater_available(loc, self.setup.current_version.copy(), build_name(line.tag.copy()), lat_short.copy(), line.changes, cur_short))
         }
-        if let newest = newer_mc {
+        self.say_newer_minecraft(lines)
+    }
+
+    // The newest of `lines`, where it's for a newer Minecraft version.
+    fn say_newer_minecraft(self, lines: List<VersionLine>) {
+        if let newest = find_newest_line(lines) {
             if compare_mc_versions(newest.version.copy(), self.setup.current_version.copy()) > 0 {
-                self.log(Level.Info, updater_newer_mc(loc, newest.version.copy(), newest.tag.copy()))
+                self.log(Level.Info, updater_newer_mc(self.setup.locale, newest.version.copy(), build_name(newest.tag.copy())))
             }
         }
     }
@@ -2371,9 +2567,9 @@ impl UpdaterWorker {
             },
         }
         var newer = List<String>()
-        for line in manifest.lines {
+        for line in manifest.in_channel(self.channel()) {
             if compare_mc_versions(line.version.copy(), self.setup.current_version.copy()) > 0 {
-                newer.push("{line.version} ({line.tag})")
+                newer.push("{line.version} ({build_name(line.tag.copy())})")
             }
         }
         if newer.is_empty() {
@@ -2427,7 +2623,7 @@ impl UpdaterWorker {
         var chosen_tag = tag_override.copy()
         var chosen_commit = String()
         if chosen_tag.is_empty() {
-            let line = match find_line(manifest, self.setup.current_version.copy()) {
+            let line = match find_line(manifest.in_channel(self.channel()), self.setup.current_version.copy()) {
                 some(l) => l,
                 none => {
                     if not auto {
@@ -2438,7 +2634,16 @@ impl UpdaterWorker {
             }
             if not force and not is_newer_same_version(line.copy(), self.setup.current_commit.copy(), self.setup.current_tag.copy()) {
                 if not auto {
-                    self.log(Level.Info, updater_already_latest_build(loc, self.setup.current_version.copy(), line.tag.copy()))
+                    self.log(Level.Info, updater_already_latest_build(loc, self.setup.current_version.copy(), build_name(line.tag.copy())))
+                }
+                if not blobs.files.is_empty() {
+                    self.apply_plugins_only(blobs)
+                }
+                return
+            }
+            if not force and self.goes_back(manifest, line.tag.copy()) {
+                if not auto {
+                    self.log(Level.Info, updater_release_later(loc, self.setup.current_tag.copy(), build_name(line.tag.copy())))
                 }
                 if not blobs.files.is_empty() {
                     self.apply_plugins_only(blobs)
@@ -2453,16 +2658,55 @@ impl UpdaterWorker {
                 }
                 return
             }
+            if self.goes_back(manifest, line.tag.copy()) {
+                self.log(Level.Warn, updater_going_back(loc, build_name(self.setup.current_tag.copy()), build_name(line.tag.copy())))
+            }
             chosen_tag = line.tag
             chosen_commit = line.commit
-        } else if not valid_release_tag(chosen_tag.copy()) {
-            self.log(Level.Error, updater_invalid_tag(loc, chosen_tag.copy()))
-            return
+        } else {
+            // `update 1.0.0` is the release v1.0.0, and `update 26.4.1` names a Minecraft version.
+            if tag_version("v{chosen_tag}") != none and manifest.release("v{chosen_tag}") != none {
+                chosen_tag = "v{chosen_tag}"
+            } else if manifest.release(chosen_tag.copy()) == none and names_minecraft(manifest, chosen_tag.trim_prefix("v").copy()) {
+                let version = chosen_tag.trim_prefix("v").copy()
+                self.log(Level.Error, updater_minecraft_version(loc, version.copy(), compare_mc_versions(version, self.setup.current_version.copy()) > 0))
+                return
+            } else if tag_version("v{chosen_tag}") != none {
+                chosen_tag = "v{chosen_tag}"
+            }
+            if not valid_release_tag(chosen_tag.copy()) {
+                self.log(Level.Error, updater_invalid_tag(loc, chosen_tag.copy()))
+                return
+            }
+            if let r = manifest.release(chosen_tag.copy()) {
+                // One for another Minecraft version is `upgrade`'s, which backs the world up.
+                let order = compare_mc_versions(r.line.version.copy(), self.setup.current_version.copy())
+                if order > 0 {
+                    self.log(Level.Error, updater_newer_mc(loc, r.line.version.copy(), build_name(chosen_tag)))
+                    return
+                }
+                if order < 0 {
+                    self.log(Level.Error, updater_refuse_downgrade(loc, self.setup.current_version.copy(), r.line.version.copy()))
+                    return
+                }
+                chosen_commit = r.line.commit.copy()
+            } else if tag_version(chosen_tag.copy()) != none {
+                // Which Minecraft version it's for isn't known, so not even `--force` takes it.
+                self.log(Level.Error, updater_release_unlisted(loc, build_name(chosen_tag)))
+                return
+            }
+            if self.goes_back(manifest, chosen_tag.copy()) {
+                if not force {
+                    self.log(Level.Error, updater_release_older(loc, build_name(self.setup.current_tag.copy()), build_name(chosen_tag.copy()), "update {chosen_tag} --force"))
+                    return
+                }
+                self.log(Level.Warn, updater_going_back(loc, build_name(self.setup.current_tag.copy()), build_name(chosen_tag.copy())))
+            }
         }
         if not self.legacy_archive_ready(chosen_tag.copy(), false) {
             return
         }
-        self.log(Level.Info, updater_downloading(loc, chosen_tag.copy(), self.setup.target.copy()))
+        self.log(Level.Info, updater_downloading(loc, build_name(chosen_tag.copy()), self.setup.target.copy()))
         let plugins = not blobs.files.is_empty()
         match download_verify_and_swap(self.setup.release_base.copy(), chosen_tag.copy(), self.setup.target.copy(), self.setup.exe_path.copy()) {
             ok(swapped) => {
@@ -2483,7 +2727,7 @@ impl UpdaterWorker {
                 self.staged_tag = chosen_tag.copy()
                 self.staged_commit = chosen_commit.copy()
                 if not plugins { self.build_alone() }
-                self.log(Level.Info, updater_staged(loc, chosen_tag.copy(), swapped.prev.copy()))
+                self.log(Level.Info, updater_staged(loc, build_name(chosen_tag.copy()), swapped.prev.copy()))
                 self.log_library(chosen_tag.copy(), swapped.library, swapped.unsettled.copy())
                 if plugins {
                     self.out.send(UpdateEvent.ReadyColdPluginUpdate { tag: chosen_tag, commit: chosen_commit, with_binary: true, client: self.plugin_client })
@@ -2508,10 +2752,11 @@ impl UpdaterWorker {
                 return
             },
         }
+        let newest = manifest.in_channel(self.channel())
         let chosen = if target_version.is_empty() {
-            find_newest_line(manifest)
+            find_newest_line(newest)
         } else {
-            find_line(manifest, target_version.copy())
+            find_line(newest, target_version.copy())
         }
         let line = match chosen {
             some(l) => l,
@@ -2532,6 +2777,13 @@ impl UpdaterWorker {
         if cmp == 0 and not force {
             self.log(Level.Info, updater_same_mc_use_update(loc, self.setup.current_version.copy()))
             return
+        }
+        if self.goes_back(manifest, line.tag.copy()) {
+            if not force {
+                self.log(Level.Error, updater_release_older(loc, build_name(self.setup.current_tag.copy()), build_name(line.tag.copy()), "upgrade {line.version} --force"))
+                return
+            }
+            self.log(Level.Warn, updater_going_back(loc, build_name(self.setup.current_tag.copy()), build_name(line.tag.copy())))
         }
         // Installed plugins are checked against the target before anything is backed up or
         // downloaded. Only `--force` goes past what doesn't fit or can't be checked.
@@ -2565,7 +2817,7 @@ impl UpdaterWorker {
         }
         var verified: ReleaseFiles? = none
         if not artifacts.is_empty() {
-            self.log(Level.Info, updater_downloading_upgrade(loc, line.version.copy(), line.tag.copy(), self.setup.target.copy()))
+            self.log(Level.Info, updater_downloading_upgrade(loc, line.version.copy(), build_name(line.tag.copy()), self.setup.target.copy()))
             let files = match download_verified_release(self.setup.release_base.copy(), line.tag.copy(), self.setup.target.copy()) {
                 ok(files) => files,
                 err(e) => {
@@ -2620,12 +2872,12 @@ impl UpdaterWorker {
             }
         }
         if verified == none {
-            self.log(Level.Info, updater_downloading_upgrade(loc, line.version.copy(), line.tag.copy(), self.setup.target.copy()))
+            self.log(Level.Info, updater_downloading_upgrade(loc, line.version.copy(), build_name(line.tag.copy()), self.setup.target.copy()))
         }
         match finish_upgrade(verified.take(), self.setup.release_base.copy(), line.tag.copy(), self.setup.target.copy(), self.setup.exe_path.copy()) {
             ok(swapped) => {
                 self.build_alone()
-                self.log(Level.Info, updater_staged_upgrade(loc, line.version.copy(), line.tag.copy(), swapped.prev.copy()))
+                self.log(Level.Info, updater_staged_upgrade(loc, line.version.copy(), build_name(line.tag.copy()), swapped.prev.copy()))
                 self.log_library(line.tag.copy(), swapped.library, swapped.unsettled.copy())
                 let reason = upgrade_rejoin(loc, line.version.copy())
                 self.out.send(UpdateEvent.ReadyColdUpgrade { target_version: line.version, tag: line.tag, reason: reason })
@@ -2838,6 +3090,7 @@ impl UpdaterWorker {
             UpdateMsg.SetLocale(loc) => self.setup.locale = loc,
             UpdateMsg.CheckUpdate => self.handle_check_update(false),
             UpdateMsg.CheckUpgrade => self.handle_check_upgrade(),
+            UpdateMsg.Follow(to) => self.follow(to),
             UpdateMsg.Plugins(ask, host, loc) => {
                 if self.plugin_client != 0 { self.client_locale = some(loc) }
                 if ask.changes() {
@@ -2881,7 +3134,7 @@ impl Updater {
 
     /// Spawns the background updater thread with default endpoints, `locale`, and the plugin
     /// directory that calcite.properties' settings in `plugins` pick.
-    pub fn start_in(exe_path: String, world_dir: String, auto_update: String, locale: Locale, plugins: DirectorySettings, plugin_settings: Settings, restarting: bool = false, test_port: u16? = none, waker: Waker? = none) -> Updater {
+    pub fn start_in(exe_path: String, world_dir: String, auto_update: String, locale: Locale, plugins: DirectorySettings, plugin_settings: Settings, restarting: bool = false, test_port: u16? = none, waker: Waker? = none, channel: String = "auto") -> Updater {
         let setup = UpdaterSetup {
             manifest_url: if let port = test_port { "http://127.0.0.1:{port}/api/releases.json" } else { String(DEFAULT_MANIFEST_URL) },
             release_base: if let port = test_port { "http://127.0.0.1:{port}/releases/download" } else { String(DEFAULT_RELEASE_BASE) },
@@ -2894,6 +3147,8 @@ impl Updater {
             current_version: game_version(),
             current_commit: String(BUILD_COMMIT),
             current_tag: String(BUILD_TAG),
+            current_base: String(BUILD_BASE),
+            channel: channel.copy(),
             target: current_target() ?? String(),
             locale: locale,
             plugin_settings: plugin_settings.copy(),

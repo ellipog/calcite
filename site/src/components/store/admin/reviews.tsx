@@ -5,7 +5,7 @@
 
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { fill } from '@/lib/i18n/store-en';
-import { decide, decideMedia, decisions, pendingMedia, publish, REASON_MAX, revoke, takeDown, utc, type Named, type PendingMedia, type ReleaseDetails } from '@/lib/store/admin';
+import { decide, decideMedia, decisions, pendingMedia, publish, REASON_MAX, revoke, takeDown, formatTimestamp, type Named, type PendingMedia, type ReleaseDetails } from '@/lib/store/admin';
 import { listedCapabilities } from '@/lib/store/directory';
 import { number, size } from '@/lib/store/format';
 import { directoryText, httpsUrl, imageSrc } from '@/lib/store/safe';
@@ -236,7 +236,7 @@ export function Release({ r, onDone }: { r: ReleaseDetails; onDone: () => Promis
 						{directoryText(r.entry.name)} v{r.version}
 					</b>
 					<small>
-						<span>{named(r.publisher, d.creators.unnamed)}</span> <span>{utc(intl, r.staged_at)}</span>
+						<span>{named(r.publisher, d.creators.unnamed)}</span> <span>{formatTimestamp(intl, r.staged_at)}</span>
 					</small>
 				</span>
 				{r.state !== 'pending' && (
@@ -269,10 +269,10 @@ export function Release({ r, onDone }: { r: ReleaseDetails; onDone: () => Promis
 				<Rows
 					rows={[
 						...(r.decided_by ? [[a.decidedBy, named(r.decided_by, a.anAdmin)] as [string, ReactNode]] : []),
-						...(r.decided_at !== null ? [[a.decided, utc(intl, r.decided_at)] as [string, ReactNode]] : []),
+						...(r.decided_at !== null ? [[a.decided, formatTimestamp(intl, r.decided_at)] as [string, ReactNode]] : []),
 						...(r.official ? [[a.official, a.yes] as [string, ReactNode]] : []),
-						...(r.published_at !== null ? [[a.published, utc(intl, r.published_at)] as [string, ReactNode]] : []),
-						...(r.revoked_at !== null ? [[r.taken_down ? a.takenDown : a.revoked, utc(intl, r.revoked_at)] as [string, ReactNode]] : []),
+						...(r.published_at !== null ? [[a.published, formatTimestamp(intl, r.published_at)] as [string, ReactNode]] : []),
+						...(r.revoked_at !== null ? [[r.taken_down ? a.takenDown : a.revoked, formatTimestamp(intl, r.revoked_at)] as [string, ReactNode]] : []),
 						...(r.revoked_by ? [[a.withdrawnBy, named(r.revoked_by, a.anAdmin)] as [string, ReactNode]] : []),
 						...(r.revoked_reason ? [[a.reason, r.revoked_reason] as [string, ReactNode]] : []),
 					]}

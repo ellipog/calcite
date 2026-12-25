@@ -36,7 +36,7 @@ Linux で root としてインストールした場合や Docker を使う場合
 Paper から移す場合:
 
 - Paper のプラグインとそのデータ、Paper 独自の設定は Calcite では使えません。
-- Paper ではディメンションごとにゲームルールを変えられます。Calcite はすべてのディメンションでオーバーワールドのゲームルールを使います。
+- Paper 26.4.1 のワールドもそのまま開けます。Paper はシード値、ゲームルール、天候、時刻、行商人、予約された関数をディメンションごとのフォルダに保存しており、Calcite はオーバーワールドのものをワールド全体に使います。Paper のファイルは変更しません。
 - 26.1 より前の Paper は、ネザーとエンドをワールドのフォルダの外に置いています。Calcite がそのワールドを初めて開く前に、`world_nether/DIM-1` と `world_the_end/DIM1` をワールドのフォルダの中に `DIM-1` と `DIM1` としてコピーしてください。ない場合、Calcite は新しいネザーとエンドを作ります。
 - Calcite がすでにそのワールドを開いていて、新しいネザーとエンドにまだ誰も入っていない場合は、サーバーを停止し、`region`、`entities`、`poi` のうちあるフォルダを、`world_nether/DIM-1` から `world/dimensions/minecraft/the_nether` へ、`world_the_end/DIM1` から `world/dimensions/minecraft/the_end` へコピーしてください。この方法では、強制読み込みチャンクとワールドボーダーは引き継がれません。
 

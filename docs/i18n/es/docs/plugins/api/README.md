@@ -1,13 +1,13 @@
 ---
 title: Referencia de calcite_v1
-description: La ABI de plugins calcite_v1, generada a partir de su única definición en plugins/api/v1/calcite_v1.toml.
+description: Cómo funciona la API de plugins de Calcite, con la convención de llamada, versiones, capacidades y estados, y una página para cada grupo de funciones.
 ---
 
 # Referencia de calcite_v1
 
 Generado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. No editar a mano.
 
-Versión 1.25, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). El diseño está en [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Versión 1.26, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). El diseño está en [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 La ABI estable y plana entre Calcite y sus plugins. Los plugins nativos usan la tabla del host que reciben en `calcite_v1_bind`; los de WASM importan las mismas funciones del módulo `calcite_v1`. Los argumentos son valores simples de C y WASM: enteros, flotantes, identificadores de 64 bits, un token de contexto y pares de puntero y longitud en la memoria del propio plugin.
 
@@ -41,7 +41,7 @@ La ABI estable y plana entre Calcite y sus plugins. Los plugins nativos usan la 
 | [Mundos](world.md) | Mundos, mapas de altura, sonidos, partículas y mundos creados en tiempo de ejecución. |
 | [Bloques y chunks](block.md) | Estados de bloque individuales, por cajas y por secciones de chunk, y NBT de entidades de bloque. |
 | [Inventarios y objetos](inventory.md) | Inventarios accesibles por identificador, contenedores virtuales y pilas de objetos en NBT. |
-| [Eventos](event.md) | Suscripción a eventos, modificación y cancelación del evento actual y eventos definidos por plugins. |
+| [Funciones de eventos](event.md) | Suscripción a eventos, modificación y cancelación del evento actual y eventos definidos por plugins. |
 | [Comandos](command.md) | Árboles de comandos Brigadier registrados al cargar, respuestas a los emisores y comandos de consola. |
 | [Permisos](permission.md) | Nodos de permiso con valores predeterminados según el nivel de operador y comprobación de permisos. |
 | [Datos persistentes y de sesión](data.md) | Registros NBT del anfitrión por jugador, entidad, chunk, mundo o instancia global; se guardan junto al mundo y en el diario de rescate (D36). |
@@ -50,7 +50,7 @@ La ABI estable y plana entre Calcite y sus plugins. Los plugins nativos usan la 
 | [Mensajes](message.md) | Mensajes entre instancias del mismo plugin y hacia otros plugins, entregados en la barrera en un orden fijo (D16, D50). |
 | [Servicios](service.md) | Servicios tipados que un plugin exporta y otros llaman, tanto nativos como WASM. |
 | [Registros personalizados](registry.md) | Entradas de registro personalizadas que solo se pueden añadir. Se registran al cargar el plugin, antes de cargar el mundo. |
-| [Proveedores](provider.md) | Reclamar sistemas de juego para envolverlos o reemplazarlos, y llamar al siguiente proveedor o a vanilla. |
+| [Funciones de proveedores](provider.md) | Reclamar sistemas de juego para envolverlos o reemplazarlos, y llamar al siguiente proveedor o a vanilla. |
 | [Generación de mundos](worldgen.md) | Secciones, mapas de altura, entidades y entidades de bloque de una etapa del chunk en un contexto de generación. |
 | [Objetos virtuales](virtual.md) | Objetos que solo se representan mediante paquetes y se muestran a jugadores seleccionados. |
 | [E/S asíncrona](async.md) | E/S fuera del tick. Sus resultados entran en el tick como entradas registradas, de modo que `--replay` los reproduce sin depender del exterior (D21). |
@@ -166,7 +166,7 @@ El plugin solicita capacidades en `plugin.toml`. Por defecto las recibe todas, s
 | `files` | 7 | sí | Lee y escribe archivos en la carpeta del plugin. |
 | `sqlite` | 8 | sí | Usa la base de datos SQLite del propio plugin. |
 | `registries` | 9 | no | Registra contenido personalizado, lo que modifica los mundos guardados y lo que deben conocer los clientes. |
-| `providers` | 10 | no | Envuelve o reemplaza un sistema de juego. |
+| `providers` | 10 | no | Envuelve o reemplaza un sistema de juego. Con `require-trusted-plugins=true`, el sí de un proveedor de permisos a un comando de Minecraft solo cuenta si el plugin también tiene `session_op`, y su no cuenta siempre. |
 | `dynamic_worlds` | 11 | no | Crea y descarga mundos. |
 | `console` | 12 | no | Ejecuta comandos como la consola. |
 | `net_http` | 13 | no | Envía solicitudes HTTP y HTTPS a otros hosts. |
@@ -174,7 +174,7 @@ El plugin solicita capacidades en `plugin.toml`. Por defecto las recibe todas, s
 | `raw_packets` | 15 | no | Lee, cambia y cancela los paquetes sin procesar que envían y reciben los clientes, envía esos paquetes y cambia los saludos de conexión. |
 | `auth` | 16 | no | Decide el acceso como proveedor de autenticación. |
 | `modded_clients` | 17 | no | Registra canales de cargas personalizadas y tareas de configuración, envía cargas personalizadas, reasigna IDs de registro por conexión, registra objetos sin `base` que solo muestra un cliente con mods, registra bloques que se muestran de forma distinta en un cliente vanilla que en el servidor y registra entidades cuyas dimensiones difieren de su `template` vanilla. |
-| `session_op` | 18 | no | Anula los niveles de operador de los jugadores conectados hasta la desconexión. Con `require-trusted-plugins=true` requiere una concesión explícita, incluso para los plugins de confianza. |
+| `session_op` | 18 | no | Anula los niveles de operador de los jugadores conectados hasta la desconexión. Con `require-trusted-plugins=true` requiere una concesión explícita, incluso para los plugins de confianza. En ese caso, un proveedor de permisos también la necesita para que cuente su sí a un comando de Minecraft. |
 | `management_rpc` | 19 | no | Registra métodos en la API JSON-RPC del servidor de administración. Sus clientes los llaman con el secreto de administración. |
 | `moderation` | 20 | no | Lee, crea y elimina condicionalmente vetos de jugadores. |
 | `mine_as_player` | 21 | no | Solicita más acciones de minería en supervivencia después de que un jugador mine un bloque. Con `require-trusted-plugins=true` requiere una concesión explícita, incluso para los plugins de confianza. |
@@ -210,7 +210,7 @@ Un `plugin.wasm` que importe alguna de estas funciones de `calcite_v1` debe soli
 | `console` | `command_run_console` |
 | `net_http` | `async_http` |
 | `sockets` | `async_socket` |
-| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers`, `connection_clicks_by_item`, `connection_use_once`, `connection_resend` |
+| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers`, `connection_clicks_by_item`, `connection_use_once`, `connection_resend`, `connection_resend_chunk` |
 | `auth` | `auth_complete` |
 | `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `custom_payload_channel`, `pack_registry_send` |
 | `session_op` | `player_set_op_level`, `player_clear_op_level` |

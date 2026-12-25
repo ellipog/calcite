@@ -82,18 +82,18 @@ Vil du ha én bestemt versjon, bruker du `update 1.0.0` eller `update nightly-20
 
 Hver natt bygges den nyeste commiten på `main` som besto testene, for Windows, Linux og macOS (x86-64 og ARM64). Den legges ut som en datert forhåndsutgivelse (`nightly-YYYY-MM-DD`, som beholdes i 30 dager) med automatisk endringslogg. [calcitemc.com/download](https://calcitemc.com/nb/download) har de siste nightlyene og de stabile utgivelsene, og [GitHub Releases](https://github.com/ellipog/calcite/releases) har commit, endringslogg og sjekksummer for hver versjon. Disse faste adressene peker alltid på den nyeste nightly-versjonen:
 
-- Windows (x86-64): <https://calcitemc.com/download/archive/calcite-windows-x64.zip>
-- Windows (ARM64): <https://calcitemc.com/download/archive/calcite-windows-arm64.zip>
-- Linux (x86-64): <https://calcitemc.com/download/archive/calcite-linux-x64.tar.gz>
-- Linux (ARM64): <https://calcitemc.com/download/archive/calcite-linux-arm64.tar.gz>
-- macOS (Apple Silicon): <https://calcitemc.com/download/archive/calcite-macos-arm64.tar.gz>
+- [Windows (x86-64)](https://calcitemc.com/download/archive/calcite-windows-x64.zip)
+- [Windows (ARM64)](https://calcitemc.com/download/archive/calcite-windows-arm64.zip)
+- [Linux (x86-64)](https://calcitemc.com/download/archive/calcite-linux-x64.tar.gz)
+- [Linux (ARM64)](https://calcitemc.com/download/archive/calcite-linux-arm64.tar.gz)
+- [macOS (Apple Silicon)](https://calcitemc.com/download/archive/calcite-macos-arm64.tar.gz)
 
 Den nyeste stabile utgivelsen ligger under `release/`, som i <https://calcitemc.com/download/archive/release/calcite-linux-x64.tar.gz>, og en bestemt versjon ligger under taggen sin, som i <https://calcitemc.com/download/archive/v1.0.0/calcite-linux-x64.tar.gz>. Filene har de samme navnene.
 
 x86-64-utgavene ovenfor krever en prosessor med AVX2 (x86-64-v3, det vil si Intel Haswell fra 2013, AMD Excavator fra 2015 eller nyere). På eldre prosessorer, som i en bærbar PC med Ivy Bridge, stopper de med en gang fordi prosessoren ikke forstår instruksjonen. Bruk i så fall Legacy-utgaven for x86-64-v2:
 
-- Windows (x86-64, Legacy): <https://calcitemc.com/download/archive/calcite-windows-x64-v2.zip>
-- Linux (x86-64, Legacy): <https://calcitemc.com/download/archive/calcite-linux-x64-v2.tar.gz>
+- [Windows (x86-64, Legacy)](https://calcitemc.com/download/archive/calcite-windows-x64-v2.zip)
+- [Linux (x86-64, Legacy)](https://calcitemc.com/download/archive/calcite-linux-x64-v2.tar.gz)
 
 På Linux skriver `grep -c avx2 /proc/cpuinfo` ut `0` hvis prosessoren mangler AVX2. På en Legacy-server installerer `update` og `upgrade` bare Legacy-utgaver.
 

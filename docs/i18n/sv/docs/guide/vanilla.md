@@ -36,7 +36,7 @@ Om du installerade som root på Linux, eller använder Docker, måste de kopiera
 Från Paper:
 
 - Papers pluginer, deras data och Papers egna inställningar fungerar inte i Calcite.
-- Paper kan ha olika spelregler i varje dimension. Calcite använder Övervärldens i alla.
+- En värld från Paper 26.4.1 öppnas som den är. Paper sparar seeden, spelreglerna, vädret, tiden, den kringvandrande handlaren och de schemalagda funktionerna i varje dimensions mapp, och Calcite använder Overworlds för hela världen. Papers egna filer lämnas som de är.
 - Paper före 26.1 har Nether och End utanför världens mapp. Innan Calcite öppnar världen för första gången kopierar du `world_nether/DIM-1` och `world_the_end/DIM1` till världens mapp, som `DIM-1` och `DIM1`. Utan dem skapar Calcite ett nytt Nether och ett nytt End.
 - Om Calcite redan har öppnat en sådan värld, och ingen har varit i dess nya Nether och End, stoppar du servern och kopierar mapparna `region`, `entities` och `poi`, de som finns, från `world_nether/DIM-1` till `world/dimensions/minecraft/the_nether` och från `world_the_end/DIM1` till `world/dimensions/minecraft/the_end`. Tvångsladdade chunkar och världsgränser följer inte med på det sättet.
 

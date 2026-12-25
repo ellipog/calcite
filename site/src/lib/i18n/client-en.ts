@@ -179,6 +179,11 @@ export interface ClientDict {
 		architecture: string;
 		appleSilicon: string;
 		downloadFor: string;
+		build: string;
+		nightly: string;
+		nightlyNote: string;
+		stable: string;
+		stableNote: string;
 		publishedNextNightly: string;
 		availabilityUnknown: string;
 		macosQuarantineBefore: string;
@@ -575,6 +580,11 @@ export const CLIENT_EN: ClientDict = {
 		architecture: 'Architecture',
 		appleSilicon: 'Apple Silicon',
 		downloadFor: 'Download for {label}',
+		build: 'Build',
+		nightly: 'Nightly',
+		nightlyNote: 'Comes out every day, with everything new.',
+		stable: 'Stable {version}',
+		stableNote: 'Comes out about once a week, after a time with only fixes.',
 		publishedNextNightly: 'Published with the next nightly build.',
 		availabilityUnknown: 'Could not verify download availability.',
 		macosQuarantineBefore: 'Signed ad hoc: clear quarantine with ',
@@ -759,15 +769,15 @@ export const CLIENT_EN: ClientDict = {
 			notWrittenCalcite: 'Not written: Calcite’s own settings are all at their defaults, and it writes them on its first start.',
 		},
 		job: {
-			fetching: 'Fetching the nightly',
-			fetchingProgress: 'Fetching the nightly · {got} of {total}',
+			fetching: 'Fetching Calcite',
+			fetchingProgress: 'Fetching Calcite · {got} of {total}',
 			addingOne: 'Adding {n} file',
 			addingMany: 'Adding {n} files',
 			saved: 'saved',
 			savedToast: 'Saved {name}',
 			failedTitle: 'It didn’t work',
 			failedBody: 'The download stopped: {error}. The files alone still work, beside a plain download.',
-			fetchError: 'the nightly couldn’t be fetched ({status})',
+			fetchError: 'Calcite couldn’t be fetched ({status})',
 		},
 	},
 };

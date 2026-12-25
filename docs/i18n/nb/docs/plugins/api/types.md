@@ -1,6 +1,6 @@
 ---
 title: Typer
-description: Enum-typer i calcite_v1 og minneoppsett for poster som overføres i bolker.
+description: Alle enum-typer og postoppsett i plugin-API-et, med verdier, felter og størrelser.
 ---
 
 # Typer

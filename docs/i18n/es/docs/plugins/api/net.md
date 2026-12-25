@@ -1,6 +1,6 @@
 ---
 title: Protocolo y conexiones
-description: Funciones de calcite_v1 del grupo de red.
+description: Lee, modifica y envía paquetes sin procesar, usa canales de datos personalizados y decide quién puede iniciar sesión.
 ---
 
 # Protocolo y conexiones
@@ -603,5 +603,25 @@ int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const u
 | `connection` | [`handle:connection`](README.md#handles) | La conexión. |
 | `registry` | `str` | El nombre del registro, como `mymod:gem_type`. |
 | `folder` | `str` | La carpeta en cada espacio de nombres, como `mymod/gem_type`. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## connection_resend_chunk
+
+Vuelve a enviar a un cliente traducido un solo chunk que ya tiene, para uno al que le conviene más el chunk que lo que cambió en él. Por ejemplo, un juego hasta 1.13.2 calcula por su cuenta la luz de cada bloque de un `section_blocks_update`, y se queda parado con un suelo grande muy por encima del terreno. Tras una llamada correcta el chunk sale antes que los que `connection_resend` puso en cola, en el espacio que dejan los que al cliente aún le faltan, en cuanto la luz ha tenido en cuenta lo que cambió antes de la llamada, casi siempre en unos pocos ticks. Es un `level_chunk_with_light` con lo que el chunk contiene al enviarse, y llega al plugin como un frame igual que cualquier otro. Mientras tanto el cliente conserva el chunk, así que lo que cambia y se mueve en él se envía como antes. Si se pide de nuevo mientras espera, un chunk sale como máximo dos veces, la última con todo lo anterior a la última llamada. Con 1024 de ellos en espera, uno más hace que se envíen todos los que el cliente tiene, como hace `connection_resend`. No se envía nada para uno que el cliente no tiene, ni para uno a más de 33 del jugador en cualquiera de los dos ejes. Devuelve `bad_argument` para un chunk fuera del mundo, `denied` en `PRIORITY_OBSERVE` o si este plugin no reclamó la conexión con `connection_translate`, `wrong_phase` fuera de play y en llamadas `closed`, `accepted` o de proveedor de autenticación, y `stale_handle` para otra conexión.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 426 | 1.26 | net | `raw_packets` | `raw_packets` | ligada a la versión del protocolo |
+
+```c
+int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | La conexión actual, reclamada por este plugin. |
+| `chunk_x` | `i32` | La coordenada X del chunk, la X del bloque dividida entre 16 y redondeada hacia abajo. |
+| `chunk_z` | `i32` | La coordenada Z del chunk. |
 
 Devuelve 0 si la operación se completa correctamente.

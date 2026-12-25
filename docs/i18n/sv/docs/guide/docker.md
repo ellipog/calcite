@@ -215,6 +215,10 @@ Calcite dimensionerar sina trådpooler efter de processorer den får använda: v
 Trådar för 4 processorer: Varje dimension har 3 trådar för världsgenerering och upp till 3 för läsning och 3 för sparande av chunkar. Dessutom upp till 3 trådar för paketkodning och 4 för parallellt arbete
 ```
 
+Under en CPU-gräns väntar arbetarna för generering när containern är nära gränsen, vilket lämnar mer CPU till tickarna medan spelarna når ny mark. Hinner servern med kommer ny mark lika snabbt som förut. Gör den inte det kommer den långsammare: med 20 spelare på 4 CPU:er, varav 12 flög, skapades ungefär en fjärdedel mindre, och servern körde runt 17 tickar i sekunden i stället för 13. Utan gräns väntar arbetarna aldrig. Till skillnad från trådpoolerna följer detta en gräns som du ändrar medan servern kör.
+
+För att låta ny mark gå först, sätt `leave-cpu-for-ticks=false` i `calcite.properties`, eller `CALCITE_PROPERTY_LEAVE_CPU_FOR_TICKS=false`.
+
 `chunk-workers` anger fortfarande arbetarna för generering, och chunkläsarna och de som sparar följer den upp till 10. Äldre byggen dimensionerade sina pooler efter värdens processorer och loggar inte den raden. På dem, sätt `chunk-workers` till en mindre än CPU-gränsen: `CALCITE_PROPERTY_CHUNK_WORKERS=3` för 4 CPU:er, eller `chunk-workers=3` i `calcite.properties` i en panel.
 
 Med minst tre processorer fördelar servern även naturlig spawning, slumpmässiga tick, regn och snö på flera trådar när spelarna är långt ifrån varandra, och loggar `Parallella regioner: på`. Vill du bestämma själv sätter du `parallel-regions` eller `CALCITE_PROPERTY_PARALLEL_REGIONS` till `true` eller `false`.

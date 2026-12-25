@@ -61,7 +61,7 @@ import pack.resources.{Resource, Resources, folder_ids, templates_now}
 import plugin.abi_v1.{EVENT_PLAYER_EXPERIENCE_GAIN, EVENT_PLAYER_LEVEL_CHANGE}
 import plugin.abi_v1.{AbiHandle, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, HANDLE_CONNECTION, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
 import plugin.abi_v1.{FRAME_DIRECTION_ACCEPTED, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN}
-import plugin.net_hooks.{ConnHooks, FrameOp, FrameResult, HandshakeInfo, InterceptStep, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle, packet_bytes}
+import plugin.net_hooks.{AskedChunk, ConnHooks, FrameOp, FrameResult, HandshakeInfo, InterceptStep, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle, packet_bytes}
 import plugin.loader.{Driver, Entry as PluginEntry, PluginHost, Problem as PluginProblem, ReloadAsked, ReloadRegistries, Runtime, Settings as PluginSettings}
 import plugin.bundle.{Artifact}
 import plugin.block_views.{BlockView}
@@ -95,7 +95,7 @@ import plugin.resource_assets.{Assets, Pack as PluginPackZip, merge as merge_plu
 import plugin.hooks.{ActiveHooks}
 import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_DATAPACK_RELOAD}
 import plugin.abi_v1.{CALL_KIND_EVENT, EVENT_CONFIGURATION_START, EVENT_PLAYER_LOGIN, EVENT_PRE_AUTH, EVENT_STATUS_PING, PROTOCOL_STATE_STATUS, SCOPE_NET}
-import plugin.host.{ConnSnapshot, NetCall, NetSubject, Post, parse_login_profile}
+import plugin.host.{ConnSnapshot, NetCall, NetSubject, Post, parse_login_profile, waits_for}
 import plugin.host.{BanAction, BanFrame, WorldChange, WorldRow}
 import plugin.abi_v1.{WorldBorderState}
 import plugin.host.{Fare, PacketFx}
@@ -201,7 +201,7 @@ import protocol.play.{ClientboundDebugBlockValue, ClientboundDebugChunkValue, Cl
 import server.debug_views.{game_event_id, ChunkKey, DebugSent, EntitySource, POI_SYNC, SYNC_COUNT, ValueSource, VILLAGE_SYNC, poi_value}
 import server.access.{Access, Ban, CHECK_WHITELIST, Change as ListChange, NameLookup, Named, Refusal, ban_ip, is_inet_address}
 import server.users.{Profiles, UserCache}
-import server.build_info.{BUILD_COMMIT, BUILD_TAG, current_target, short_commit}
+import server.build_info.{BUILD_COMMIT, BUILD_TAG, build_label, current_target, short_commit}
 import server.console.{is_stop}
 import server.chat.{Chain, ChatMessage, LastSeenValidator, MOST_PENDING, MessageBody, SignatureCache, Throttler, is_illegal, signed_by_services}
 import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, GenDiag, IoDiag, Loaded, Proto, SavedChunk, Whole as ChunkWhole}
@@ -245,7 +245,8 @@ import server.pack_serving.{Downloads, Found as PackFound, asks_http, found as p
 import server.proxy.{CLOSE, DATA, INFO, Offer, PHASE, PROFILE, Records, Resume, TRANSLATED, gate_hello, gate_turns_away, phase_byte}
 import server.rays.{Eyes as RayEyes, NEVER as RAY_NEVER, RayStats, Reach as RayReach, ReachStats, Reached as RayReached, Watch as RayWatch, section_of as ray_section_of}
 import server.ray_work.{RayDone, RayJob, RayOp, Rays as RayThreads}
-import server.cpu_probe.{cpu_model, in_container}
+import server.cpu_probe.{cpu_limit, cpu_model, in_container}
+import server.cpu_room.{CpuRoom, Rush}
 import server.diag.{DIAG_SECONDS, DiagJob, write_diag}
 import server.sleep.{Slept}
 import server.i18n.{log_sleeping}
@@ -281,6 +282,7 @@ import server.light_service.{LightProbe}
 import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, describe as describe_held, describe_in as describe_held_in, entity_file}
 import server.player_save.{PlayerSaveSnap}
 import server.saving.{Kept, SETTLE_NANOS, Save, SaverFlush, Saving, StoreReaders, WRITERS as SAVE_WRITERS}
+import storage.paper.{paper_ids}
 import storage.pin.{pin_read}
 import storage.world_templates.{ROLLBACK as WORLD_ROLLBACK, SNAPSHOT as WORLD_SNAPSHOT, is_managed as managed_anvil, lifecycle as world_folder_lifecycle, mark_managed, publish as publish_template, ready as world_folder_ready, recover_world, stage_template}
 import storage.rescue.{JournalSetup, LiveJournal, remove_journals, remove_logs}
@@ -514,12 +516,16 @@ fn no_team(name: String) -> Failure {
     return Failure.alone(Component.translatable("team.notFound", [Component.literal(name)]))
 }
 
-fn trim_all_mem(flush_pool: bool) {
-    if flush_pool {
-        let lanes = unsafe { workers() }.max(1usize) * 4usize
-        parallel for _ in 0usize..lanes {
-            unsafe { cx_alloc_idle() }
-        }
+// Gives back the free memory each of the pool's threads and this one keep, and the system's
+// allocator's. A pool thread's free blocks also hold on to the pages they're in, about 13 MB after a
+// start that read the data packs (CAL-3149).
+fn trim_all_mem() {
+    // Only a thread itself can give up what it keeps, so each has to run an iteration. The sleep has
+    // the others take theirs: without it one thread is done with them all before the rest wake.
+    let turns = unsafe { workers() }.max(1usize) * 2usize
+    parallel for _ in 0usize..turns {
+        unsafe { cx_alloc_idle() }
+        unsafe { thread.sleep(1000000) }
     }
     unsafe {
         cx_alloc_idle()
@@ -8865,6 +8871,10 @@ const DRAINED_WAITS: i32 = -1073741824
 // less the level's index (CAL-1418).
 const FLUSH_WAITS: i32 = -536870912
 
+// How long, in seconds, the supervisor is told that the tick thread may wait for the disk at a `save-all
+// flush`, or at an unload or a snapshot of a plugin's world: as long as it's told of a hot restart (D2677).
+const DISK_BUSY_S: i64 = 150
+
 // The levels of the statuses the server's thread reads chunks at, `ChunkLevel.byStatus`
 // (CAL-526): `FULL`'s 33; `STRUCTURE_STARTS`' and `EMPTY`'s 44, `FULL`'s generation reaching 11
 // chunks out to them.
@@ -8962,6 +8972,9 @@ struct Pass {
     quiet: bool = false
     steps: u64
     chunk_wait: (usize, List<i64>, List<i64>)? = none
+    // Held as it lasts, so the generators' workers don't hold back for a tick that waits for what they
+    // make (CAL-3106).
+    rush: Rush? = none
 }
 
 impl Pass {
@@ -10563,7 +10576,6 @@ pub struct Network {
     bg_trim: BgTrim = BgTrim()
     alloc_trims: u32 = 0
     post_trim_idle: u32 = 0
-    players_ever_joined: bool = false
     // With `rig-gate`, when the next tick began to wait for the players' acks, on the caller's
     // clock, and what the loop's to log of the last wait (CAL-539).
     gate_since: u64? = none
@@ -10616,6 +10628,10 @@ pub struct Network {
     // stop begins, before its saves, which its hang guard would otherwise take for a hang
     // (CAL-1756).
     supervisor: Conn? = none
+    // Whether there was a wait for the disk to tell it of since `take_told_busy` last asked (CAL-3232).
+    told_busy: bool = false
+    // For a check: how many milliseconds each such wait takes, and the seconds it's told.
+    crash_test_wait: (u64, i64)? = none
     // What the server list is answered with while the server sleeps, once it's stopping to
     // (`server.sleep`), and the status a plugin's `status_ping` last left a client of this version
     // while nobody was on.
@@ -10724,6 +10740,10 @@ pub struct Network {
     // level's name, as the lines that save it name it; the saver, which a replay hasn't; and the
     // ticks until the next autosave, as `ticksUntilAutosave`.
     level_data: LevelData? = none
+    // While the level has Paper's mark: when the saver's next asked about the settings that keep it there,
+    // and its answer to come (CAL-3309).
+    paper_next: u64 = 0
+    paper_asked: Receiver<bool>? = none
     world_gen: Tag? = none
     // Whether the world generates structures, its `generate_structures`, which a search for one
     // reads, as `findNearestMapStructure` does (D597).
@@ -10945,6 +10965,10 @@ pub struct Network {
     // registry and its ID.
     live_marks: Map<u32, (u32, u32)> = Map<u32, (u32, u32)>()
     live_following: bool = false
+    // What plugins queued for clients before the last live call, for `live_send`, and the payloads the
+    // one that runs queued since, for `live_tell`.
+    live_posts: List<Post> = List<Post>()
+    live_told: List<Post> = List<Post>()
     live_leaving: u64 = 0
     // The slot of whoever `live_act` has act, kept free for the next, whether one acts now, and
     // whether what's used is only the stack they hold, not the block first, or only the block
@@ -11110,6 +11134,15 @@ pub struct Network {
     tick_waits: TickWaits = TickWaits()
     // What the server was built from and the settings it started with, for a profile (CAL-2869).
     built: BuildFacts = BuildFacts()
+    // The room the levels' generators leave the tick thread under a processor limit, none till a
+    // level has some, where `leave-cpu-for-ticks` is off, and in a replay (CAL-3106). They leave none
+    // while `room_waits`, which holds the `room_rush`: as the levels are prepared, and once the server
+    // stops.
+    cpu_room: CpuRoom? = none
+    room_waits: bool = false
+    room_rush: Rush? = none
+    // Held while a respawn holds the tick, `respawns_wait`.
+    respawn_rush: Rush? = none
     start_facts: List<Fact> = List<Fact>()
     profile_source: (Source, i32?)? = none
     monitor_source: (Source, i32?)? = none
@@ -12458,6 +12491,7 @@ impl Network {
     // most `REST_WAIT_S`, as one may wait for a plugin, whose answer may not come (CAL-2884).
     fn rest_for_restart(mut self) {
         let start = unsafe { Instant.now() }
+        let _rush = self.rush()
         for d in self.all_levels() { self.levels[d].rest_generator_again() }
         while not self.rest_generators(true) {
             if unsafe { Instant.now() }.secs_since(start) >= REST_WAIT_S { return }
@@ -12795,6 +12829,14 @@ impl Network {
         if not self.deferred_worlds.is_empty() {
             return some(String("pending pinned-world recovery requires a cold restart"))
         }
+        return self.restart_refused(true)
+    }
+
+    /// Why a restart, by transfer with `transfer`, can't freeze the server and hand its world over, or
+    /// none: `hot_restart_refused`, but by transfer only for a save that may never reach the disk, as the
+    /// new process takes no player over there (CAL-3250).
+    pub fn restart_refused(self, transfer: bool) -> String? {
+        if not transfer { return self.hot_restart_refused() }
         if self.save_lost {
             return some(String("some of what was saved may not be on the disk"))
         }
@@ -13486,10 +13528,15 @@ impl Network {
     /// a region file's header as it last had it, so a write from this one after the new one
     /// opened the file, such as the generator's as it lets go of what it kept, would put its
     /// header over the other's, which then points at a chunk as it was before, or at another.
-    /// Its rescue journal goes first, as a clean stop's does, the world being whole on the disk,
-    /// and it journals nothing more (CAL-1039): the new process starts its own, from the files the
-    /// freeze saved, and this one's, behind them, would put a chunk changed since its last batch
-    /// back to that batch if the new one crashed before its first full save (CAL-1054).
+    /// Once Anvil's are closed its rescue journal goes, as a clean stop's does, as all it has is
+    /// on the disk, and it journals nothing more (CAL-1039): the new process starts its own,
+    /// from the files the freeze saved, and this one's, behind them, would put a chunk changed since
+    /// its last batch back to that batch if the new one crashed before its first full save
+    /// (CAL-1054). An instance's store lets go after that, as its saves go by the journal.
+    ///
+    /// Where a file's close lost something, only the journal has it: it stays and goes on, the
+    /// instances' stores aren't sealed, and `hot_restart_refused` says why the world isn't to be
+    /// handed on (CAL-3250).
     ///
     /// What it gives is each store, by kind and dimension, an instance's, that didn't let go, its
     /// drain failing, or its entities not sealed: a call it gave up on may still be running, so
@@ -13500,6 +13547,15 @@ impl Network {
         if self.restart_io_failed {
             return held_on
         }
+        var instances = List<usize>()
+        for d in self.all_levels() {
+            if d < self.in_instance.len() and self.in_instance[d] {
+                instances.push(d)
+            } else {
+                self.seal_level(d, false, mut held_on)
+            }
+        }
+        if self.save_lost { return held_on }
         if self.journal_every > 0 {
             if let held = self.saving.take() {
                 var saving = held
@@ -13512,45 +13568,48 @@ impl Network {
             self.clear_staged_journal_chunks()
             self.journal_prune_logs = none
         }
-        for d in self.all_levels() {
-            let dim = self.world.dims[d].id.to_string()
-            let instance = d < self.in_instance.len() and self.in_instance[d]
-            self.levels[d].confirm_preflushed()
-            let (whys, kinds) = self.levels[d].seal_saves()
-            for why in whys {
-                self.logs.push(Entry.error(why.copy()))
-            }
-            // What the threads logged as they let go, as this server takes in no more of it where
-            // the restart goes through (CAL-2966).
-            var said = self.levels[d].take_io_lines()
-            if instance {
-                for kind in kinds {
-                    held_on.push((kind.copy(), dim.copy()))
-                }
-            }
-            var es = self.take_entities(d)
-            var failed: String? = none
-            if let held = es.jobs.take() {
-                var jobs = held
-                failed = jobs.seal()
-                said.extend(jobs.take_lines())
-                es.jobs = some(jobs)
-            }
-            self.put_entities(d, es)
-            if not said.is_empty() { self.writes_logged(said) }
-            if let why = failed {
-                self.logs.push(Entry.error(why))
-                if instance {
-                    held_on.push((String("entities"), dim.copy()))
-                }
-            }
-            // Those no thread took as well, so an instance the dimension's kinds share is flushed
-            // and closed before the new process has the world (CAL-1716).
-            for kind in self.drain_untaken(d, false) {
+        for d in instances { self.seal_level(d, true, mut held_on) }
+        return held_on
+    }
+
+    // `seal_world` for the level `d`, whose stores are an instance's with `instance`: what didn't let go
+    // is put in `held_on`.
+    fn seal_level(mut self, d: usize, instance: bool, held_on: mut List<(String, String)>) {
+        let dim = self.world.dims[d].id.to_string()
+        self.levels[d].confirm_preflushed()
+        let (whys, kinds) = self.levels[d].seal_saves()
+        for why in whys {
+            self.logs.push(Entry.error(why.copy()))
+        }
+        // What the threads logged as they let go, as this server takes in no more of it where
+        // the restart goes through (CAL-2966).
+        var said = self.levels[d].take_io_lines()
+        if instance {
+            for kind in kinds {
                 held_on.push((kind.copy(), dim.copy()))
             }
         }
-        return held_on
+        var es = self.take_entities(d)
+        var failed: String? = none
+        if let held = es.jobs.take() {
+            var jobs = held
+            failed = jobs.seal()
+            said.extend(jobs.take_lines())
+            es.jobs = some(jobs)
+        }
+        self.put_entities(d, es)
+        if not said.is_empty() { self.writes_logged(said) }
+        if let why = failed {
+            self.logs.push(Entry.error(why))
+            if instance {
+                held_on.push((String("entities"), dim.copy()))
+            }
+        }
+        // Those no thread took as well, so an instance the dimension's kinds share is flushed
+        // and closed before the new process has the world (CAL-1716).
+        for kind in self.drain_untaken(d, false) {
+            held_on.push((kind.copy(), dim.copy()))
+        }
     }
 
     /// After a restart that failed, this server running on: its IO threads read and write again,
@@ -13706,6 +13765,10 @@ impl Network {
     fn handed_hooks(self, con: Connection) -> HandedHooks {
         let h = con.hooks.copy()
         var out = HandedHooks { remaps: h.remap.pairs(), server_steers: h.server_steers, clicks_by_item: h.clicks_by_item, use_once: h.use_once, resend: h.resend }
+        // A chunk still to go once more holds what its client wasn't told of. The new server sends all of them again.
+        // Only for a client a plugin translates for: another's go again for anti-xray, which the new server sees
+        // to itself, and it still restarts into an older build.
+        if h.translator != none and (not h.resend_chunks.is_empty() or con.player.sender.to_send_again() != 0) { out.resend = true }
         let loaded = if let dr = self.driver.value { not dr.host.plugins.is_empty() } else { false }
         if loaded or self.net_hooks.active() { out.channels = h.client_channel_list() }
         for (plugin, data) in h.plugin_state {
@@ -15447,6 +15510,31 @@ impl Network {
         return running + waiting
     }
 
+    /// What `saves_away` counts, by name, for a test that gave up waiting for it (CAL-2257).
+    pub fn saves_left_for_test(self) -> String {
+        var out = List<String>()
+        if self.journal_clean_due { out.push(String("the journal's removal")) }
+        if let s = self.saving {
+            if s.away() > 0 { out.push("{s.away()} with the saver") }
+        }
+        for d in 0..self.levels.len() {
+            let name = self.world.dims[d].id.to_string()
+            let chunks = self.levels[d].chunks_closing()
+            if chunks > 0 { out.push("{chunks} of {name}'s chunk threads") }
+            let pois = self.levels[d].pois_closing()
+            if pois > 0 { out.push("{pois} of {name}'s point of interest threads") }
+            if d >= self.entities.len() { continue }
+            if let slot = self.entities[d] {
+                let es = slot.value else panic("empty es")
+                if es.stopping and not es.closed { out.push("{name}'s entity chunks") }
+                if let jobs = es.jobs {
+                    if jobs.closing() > 0 { out.push("{jobs.closing()} of {name}'s entity threads") }
+                }
+            }
+        }
+        return if out.is_empty() { String("nothing") } else { out.join(", ") }
+    }
+
     /// How many saves are handed to the saver whose lines the server hasn't taken: the server
     /// isn't to end until there are none.
     pub fn saves_away(self) -> usize {
@@ -15598,6 +15686,7 @@ impl Network {
                                 if let link = templates {
                                     j.share_templates(link.share())
                                 }
+                                if let room = self.room_for_jobs() { j.share_room(room) }
                                 jobs = some(j)
                                 reads = true
                             } else {
@@ -16372,6 +16461,22 @@ impl Network {
         self.supervisor = supervisor
     }
 
+    // Tells the supervisor that the tick thread may wait for the disk for up to `DISK_BUSY_S` from now,
+    // which its hang guard would otherwise take for a hang (CAL-3232). The next beat ends that.
+    fn waits_for_disk(mut self) {
+        let (ms, seconds) = self.crash_test_wait ?? (0u64, DISK_BUSY_S)
+        if let c = self.supervisor { self.link.tell(c, "busy {seconds}\n") }
+        self.told_busy = true
+        if ms > 0 { unsafe { thread.sleep(ms * 1000000) } }
+    }
+
+    /// Whether there was a wait for the disk, which a supervisor is told of, since this was last asked.
+    pub fn take_told_busy(mut self) -> bool {
+        let told = self.told_busy
+        self.told_busy = false
+        return told
+    }
+
     /// Whether nobody's on or joining, and nothing runs that was asked for and takes a while, so the
     /// time till the server sleeps goes on (`server.sleep`). A ping of the server list isn't somebody.
     pub fn empty(self) -> bool {
@@ -16757,6 +16862,12 @@ impl Network {
         self.crash_test_work = some((work, first))
     }
 
+    /// The crash rig's directive for a slow disk: each `save-all flush` and each unload of a plugin's
+    /// world takes `ms` longer, and tells the supervisor it may take `seconds` (CAL-3232).
+    pub fn set_crash_test_wait(mut self, ms: u64, seconds: i64) {
+        self.crash_test_wait = some((ms, seconds))
+    }
+
     /// Reads the quarantine list, `calcite-quarantine.json` (CAL-1045), and, after a crash whose
     /// report `after` the supervisor gives, adds what that report's frames of context name, where
     /// the server that crashed couldn't add it itself; then keeps each level's places from ticking.
@@ -17012,7 +17123,7 @@ impl Network {
         self.end_diags()
         self.halted = true
         if let c = self.supervisor {
-            self.link.tell(c, "stopping\n")
+            self.link.tell(c, String("stopping\n"))
         }
         self.server_stopping()
         // The management server's clients told first, `serverShuttingDown` (CAL-509).
@@ -17107,6 +17218,7 @@ impl Network {
             _ = self.drain_untaken(d, true)
         }
         self.save_level()
+        self.let_go_of_paper()
         if self.journal_every > 0 {
             if let s = mut self.saving {
                 s.stop_gate(u64.wrap(self.world.game_time))
@@ -17141,9 +17253,51 @@ impl Network {
             self.save_entity_chunks(d)
         }
         self.save_level()
+        self.let_go_of_paper()
         self.journal_base()
         self.rpc_notify("server/saved", none)
         self.warn_low_disk()
+    }
+
+    // Writes the `level.dat` of a world from Paper without Paper's mark, once the settings read from the
+    // Overworld's folder are on the disk in the world's own: a start killed before that reads the
+    // Overworld's again (D2684). Where the disk refuses one of them, the mark stays till it takes it. It's
+    // written twice, so that `level.dat_old`, which a start reads where `level.dat` is damaged, has no mark
+    // either (CAL-3301).
+    fn let_go_of_paper(mut self) {
+        if not (if let data = self.level_data { data.paper != none } else { false }) { return }
+        self.waits_for_disk()
+        let began = self.tick_waits.start()
+        let wrote = if let s = mut self.saving { s.wrote(paper_ids()) } else { false }
+        self.tick_waits.end(WAIT_SAVES, began)
+        if not wrote { return }
+        if let kept = self.level_data.take() {
+            var data = kept
+            data.paper = none
+            data.time = self.world.game_time
+            if let s = mut self.saving {
+                let level = data.write(self.clock.unix_ms)
+                s.save(Save.Level(level.copy()))
+                s.save(Save.Level(level))
+            }
+            self.level_data = some(data)
+        }
+    }
+
+    // Lets go of Paper's mark as soon as the disk has taken the settings it refused: the saver, which tries
+    // them again by itself, is asked once a second whether any still waits (CAL-3309).
+    fn let_go_once_written(mut self) {
+        if not (if let data = self.level_data { data.paper != none } else { false }) { return }
+        if let asked = self.paper_asked.take() {
+            var reply = asked
+            match reply.next() {
+                some(waits) => if not waits { self.let_go_of_paper() },
+                none => self.paper_asked = some(reply),
+            }
+        } else if self.now >= self.paper_next {
+            self.paper_next = self.now + 1000000000
+            if let s = mut self.saving { self.paper_asked = some(s.any_waits(paper_ids())) }
+        }
     }
 
     // `warnOnLowDiskSpace` (CAL-505), after everything's saved and after a chunk fails to load
@@ -17235,6 +17389,7 @@ impl Network {
         self.live_save(false)
         self.note_alloc_activity()
         if flush {
+            self.waits_for_disk()
             if let s = mut self.saving { s.begin_flush() }
         } else {
             self.read_before_pause()
@@ -17277,6 +17432,7 @@ impl Network {
         // A replay, which writes nothing, gives the answer the recording had (CAL-3007).
         let worked = if flush { self.saved_synced() } else { self.journal_takes(force) }
         let saved = self.link.flushed(worked)
+        self.let_go_of_paper()
         if saved {
             self.rpc_notify("server/saved", none)
         }
@@ -17287,6 +17443,8 @@ impl Network {
     // Whether the chunks a save hands over can go to the world: they're held back while the rescue
     // journal can't be written, which a save someone `asked` for has tried once more first (CAL-2891).
     fn journal_takes(mut self, asked: bool) -> bool {
+        let behind = if let s = mut self.saving { s.behind() } else { false }
+        if asked and behind { self.waits_for_disk() }
         let saving = mut self.saving else return true
         return not saving.behind() or (asked and saving.catch_up())
     }
@@ -18882,7 +19040,18 @@ impl Network {
     fn journal_clean(mut self) -> Entry? {
         self.journal_prune_logs = none
         let keep = not self.journal_unflushed.is_empty()
-        if let saving = mut self.saving { saving.clean(keep) }
+        // Where the journal can't be written, the settings of a world from Paper only are now, so its mark goes
+        // after them (D2684).
+        var last: (Tag, List<Identifier>)? = none
+        if let kept = self.level_data {
+            if kept.paper != none {
+                var data = kept.copy()
+                data.paper = none
+                data.time = self.world.game_time
+                last = some((data.write(self.clock.unix_ms), paper_ids()))
+            }
+        }
+        if let saving = mut self.saving { saving.clean_with(keep, last) }
         if not keep { return none }
         let en = restart_stores(Locale.En, self.journal_unflushed.copy())
         let words = journal_kept_unflushed(self.locale, restart_stores(self.locale, self.journal_unflushed.copy()))
@@ -18966,9 +19135,6 @@ impl Network {
             }
         }
         let active_players = self.has_active_players()
-        if active_players {
-            self.players_ever_joined = true
-        }
         let paused_now = {
             let threshold = self.pause_when_empty.wrapping_mul(20)
             threshold > 0 and self.empty_ticks >= threshold
@@ -19009,7 +19175,7 @@ impl Network {
                     self.levels[d].shrink_idle()
                 }
             }
-            trim_all_mem(self.players_ever_joined)
+            trim_all_mem()
             self.alloc_trims += 1
             self.post_trim_idle = 1
         } else if self.post_trim_idle > 0 {
@@ -19018,7 +19184,7 @@ impl Network {
             } else {
                 self.post_trim_idle += 1
                 if self.post_trim_idle == 40 or self.post_trim_idle == 100 {
-                    trim_all_mem(self.players_ever_joined)
+                    trim_all_mem()
                     if self.post_trim_idle == 100 {
                         self.post_trim_idle = 0
                     }
@@ -19029,7 +19195,7 @@ impl Network {
 
     fn trim_alloc_now(mut self) {
         if self.alloc_trim.try_trim_now(self.link.replaying(), self.alloc_busy(), self.has_active_players()) {
-            trim_all_mem(self.players_ever_joined)
+            trim_all_mem()
             self.alloc_trims += 1
         }
     }
@@ -19065,6 +19231,10 @@ impl Network {
         }
         if self.alloc_busy() or self.filter_requests() > 0 {
             return false
+        }
+        // Paper's mark goes once the disk took what it refused, which the ticks ask after (CAL-3309).
+        if let data = self.level_data {
+            if data.paper != none { return false }
         }
         if not self.fetches.is_empty() or self.profiler.active or not self.profile_uploads.is_empty() {
             return false
@@ -19123,6 +19293,26 @@ impl Network {
         return self.levels[d].stall_chunk_io_for_test()
     }
 
+    /// For a test: the generators that haven't started leave the tick thread `room` in place of what
+    /// the process's own limit gives it (CAL-3106).
+    pub fn share_room_for_test(mut self, room: own CpuRoom) {
+        for d in 0..self.levels.len() { self.levels[d].share_room_for_test(room.share()) }
+        self.cpu_room = some(room)
+        let waits = self.room_waits
+        self.room_waits_for(waits)
+    }
+
+    /// For a test: the room its levels' generators leave the tick thread, if any (CAL-3106).
+    pub fn cpu_room_for_test(self) -> CpuRoom? {
+        return if let room = self.cpu_room { some(room.share()) } else { none }
+    }
+
+    /// For a test: the server's thread gives up on a wait for a chunk after `ns` nanoseconds, as it does
+    /// in a plugin's call, or as ever again.
+    pub fn passes_give_up_for_test(mut self, ns: u64?) {
+        self.plugin_waits = ns
+    }
+
     /// For a test: the level `d`'s chunks go to a storage provider from the rescue journal's batches,
     /// as a plugin's world's do (CAL-2901).
     pub fn checkpoint_chunks_for_test(mut self, d: usize) {
@@ -19145,6 +19335,12 @@ impl Network {
     /// in yet (CAL-2838).
     pub fn chunk_asked_for_test(self, d: usize, x: i32, z: i32) -> bool {
         return self.levels[d].asked_read(ChunkPos { x: x, z: z })
+    }
+
+    /// For a test: whether a save of the level `d`'s chunk at `x`, `z` still waits for its light
+    /// (CAL-3129).
+    pub fn chunk_save_waits_for_test(self, d: usize, x: i32, z: i32) -> bool {
+        return self.levels[d].save_waits(ChunkPos { x: x, z: z })
     }
 
     /// For a test: a `locate` search is waited for as its command runs till it's answered, or, where
@@ -19569,7 +19765,31 @@ impl Network {
             self.preparing_total += i32.wrap(self.preparing[d].len())
         }
         self.levels_ready = false
+        self.room_waits_for(true)
         self.dispatch_all()
+    }
+
+    // Has the levels' generators leave the tick thread no room for now, `on`, or again.
+    fn room_waits_for(mut self, on: bool) {
+        self.room_waits = on
+        self.room_rush = if on { self.rush() } else { none }
+    }
+
+    // What's held as the server's thread waits for what the generators make, so none of their workers
+    // leaves it room (CAL-3106).
+    fn rush(self) -> Rush? {
+        return if let room = self.cpu_room { some(room.rush()) } else { none }
+    }
+
+    // The room a level's generator leaves the tick thread, made with the first (CAL-3106): none where
+    // the setting's off, and where the system has no processor limits.
+    fn room_for_jobs(mut self) -> CpuRoom? {
+        if self.cpu_room == none and self.world.settings.leave_cpu_for_ticks {
+            self.cpu_room = CpuRoom.new()
+            let waits = self.room_waits
+            self.room_waits_for(waits)
+        }
+        return if let room = self.cpu_room { some(room.share()) } else { none }
     }
 
     // Lends the level `d` the item codecs it loads block entities read from region files with: the
@@ -20220,6 +20440,7 @@ impl Network {
         if not self.levels_ready {
             if self.prepared() {
                 self.levels_ready = true
+                self.room_waits_for(false)
                 // As `prepareLevels` ends (CAL-705).
                 self.update_effective_respawn()
             }
@@ -20524,6 +20745,7 @@ impl Network {
         // `read_arena` (CAL-478). Its `managedBlock` polls as it waits, so light's told at once
         // till the tick runs.
         let waits = self.respawns_wait()
+        if not waits { self.respawn_rush = none } else if self.respawn_rush == none { self.respawn_rush = self.rush() }
         self.profiler.lap(STEP_RESPAWN_WAIT)
         if waits {
             self.plugin_barrier()
@@ -20546,6 +20768,7 @@ impl Network {
             self.profiler.add_phase_since(PHASE_NETWORK, p_net_0)
             let trim_0 = self.profiler.clock_ns()
             self.profiler.parts()
+            self.let_go_once_written()
             self.maybe_trim_alloc()
             self.profiler.part(STEP_ALLOC_TRIM)
             self.profiler.add_phase_since(PHASE_PERSISTENCE, trim_0)
@@ -20630,6 +20853,7 @@ impl Network {
         // 1-2 s journal snapshot on an empty server does not keep `saves_away()` > 0 and starve
         // `ALLOC_IDLE_TICKS` (CLX-607, CAL-1508, CAL-1575).
         let trim_start = if self.weather_loan_audit { self.profiler.clock_ns() } else { 0 }
+        self.let_go_once_written()
         self.maybe_trim_alloc()
         if self.weather_loan_audit {
             println("audit-weather-allocator tick={self.ticks} trim={self.profiler.clock_ns() - trim_start}")
@@ -22224,7 +22448,7 @@ impl Network {
                         } else if self.levels[c.player.dim].reveal_reach() == none and c.player.near_at == none and c.player.near_sent.is_empty() and c.player.near_owed.is_empty() and not ray_watching(c) and not c.player.ray_away {
                             if c.registry_configuring {
                                 fast_done = true
-                            } else if not c.hooks.resend and not self.levels[c.player.dim].has_ready_chunks(c.player.entity_id) and c.player.sender.idle_tick_no_chunks() {
+                            } else if not c.hooks.resend and c.hooks.resend_chunks.is_empty() and not self.levels[c.player.dim].has_ready_chunks(c.player.entity_id) and c.player.sender.idle_tick_no_chunks() {
                                 self.levels[c.player.dim].serve(c.player.entity_id)
                                 fast_done = true
                             }
@@ -34064,6 +34288,15 @@ impl Network {
         self.put_conn(slot, con)
     }
 
+    /// Has the player `entity_id` sent the chunks of `keys` once more, as a plugin's
+    /// `connection_resend_chunk` does.
+    pub fn resend_chunks_for_test(mut self, entity_id: i32, keys: List<i64>) {
+        let slot = self.slot_of_entity(entity_id) ?? panic("no player {entity_id}")
+        var con = self.take_conn(slot) ?? panic("no connection {slot}")
+        for k in keys { con.hooks.resend_chunks.push(AskedChunk { key: k }) }
+        self.put_conn(slot, con)
+    }
+
     /// What a hot restart that finds `changes` does of anti-xray for the player `entity_id` it carries.
     pub fn resend_disguised_for_test(mut self, entity_id: i32, changes: List<String>) {
         let slot = self.slot_of_entity(entity_id) ?? panic("no player {entity_id}")
@@ -37302,6 +37535,7 @@ impl Network {
         }
         if self.driver.value == none { return }
         var fences = List<Receiver<bool>>()
+        let _rush = self.rush()
         for level in mut self.levels {
             if let fence = level.pause_terrain(true) { fences.push(fence) }
         }
@@ -39689,8 +39923,10 @@ impl Network {
         return out
     }
 
-    // Goes on with the live call `step_out` stepped out of.
+    // Goes on with the live call `step_out` stepped out of, behind whose back plugins may have queued
+    // something for clients.
     fn step_back(mut self) {
+        self.hold_posts()
         if let d = mut self.driver.value { d.host.step_back() }
         self.swap_driver()
     }
@@ -42314,6 +42550,7 @@ impl Network {
                 if let c = context {
                     if let chunks = held.take(RecordKind.Chunk) {
                         var jobs = ChunkJobs.with_store(chunks, c.copy(), with_card(dim.gen.copy(), self.world.settings), waker, self.world.settings.chunk_workers)
+                        if let room = self.room_for_jobs() { jobs.share_room(room) }
                         if self.link.recording() { jobs.hand_back_looks() }
                         if anvil { jobs.close_permanently_on_stop() }
                         store_jobs = some(jobs)
@@ -43952,6 +44189,7 @@ impl Network {
         }
         if self.pregen_in(d) != none or self.levels[d].has_pending_io() or self.levels[d].work_away() { return STATUS_CONFLICT }
         if self.saving == none { return STATUS_IO_ERROR }
+        self.waits_for_disk()
         self.flush_dynamic_level(d)
         let began = self.tick_waits.start()
         let written = self.saver_durable()
@@ -43978,6 +44216,7 @@ impl Network {
 
     fn close_dynamic_world(mut self, d: usize) {
         self.unloading_world = some(d)
+        let _rush = self.rush()
         self.close_level_chunks(d)
         self.levels[d].close_pois()
         if self.link.replaying() {
@@ -45400,14 +45639,65 @@ impl Network {
         r.position = some(pos)
     }
 
+    // Sends what the live call that runs told clients so far, as it's about to remove an entity: that
+    // shows at once, and a payload about the entity is lost on a client that no longer has it
+    // (CAL-3314). What has to wait goes behind what waits for that client already.
+    fn live_tell(mut self) {
+        if self.live_told.is_empty() { return }
+        let told = self.live_told.copy()
+        self.live_told.clear()
+        for t in told {
+            if let Post.Payload(to, on, data) = t {
+                if not self.live_send(to, on, data) { self.live_posts.push(t.copy()) }
+            }
+        }
+    }
+
+    // Sends a payload of the live call that runs, after what plugins queued for that connection before
+    // the call. False where it has to wait: the connection is out of its slot, or something else than a
+    // payload or a packet waits for it.
+    fn live_send(mut self, connection: u64, on: String, data: List<u8>) -> bool {
+        let slot = usize(AbiHandle { raw: connection }.index())
+        if slot >= self.connections.len() or self.connections[slot] == none { return false }
+        var i = 0usize
+        while i < self.live_posts.len() {
+            if not waits_for(self.live_posts[i], connection) {
+                i += 1
+                continue
+            }
+            match self.live_posts[i] {
+                Post.Payload(_, _, _) => {},
+                Post.Packet(_, _) => {},
+                _ => return false,
+            }
+            match self.live_posts.remove(i) {
+                Post.Payload(to, channel, bytes) => { _ = self.plugin_send(to, channel, bytes) },
+                Post.Packet(to, bytes) => self.plugin_packet(to, bytes.copy()),
+                _ => {},
+            }
+        }
+        _ = self.plugin_send(connection, on, data)
+        return true
+    }
+
+    // Whether a payload that a live call queues now for the connection in `slot` may go out while the
+    // call runs. Not where a plugin translates what the client is sent, as none can be called then, nor
+    // where its player wasn't shown yet what the call spawned, which the payload may be about. What's
+    // spawned later it can't be about.
+    fn live_tellable(self, slot: usize) -> bool {
+        if slot >= self.connections.len() { return false }
+        let held = self.connections[slot] else return false
+        let con = held.value else return false
+        let viewer = con.player.entity_id
+        return con.hooks.translator == none and not self.live_unshown.any(|u| u.2 == viewer)
+    }
+
     /// Region and global calls enqueue owned payloads. Only the network touches live slots.
     pub fn flush_plugin_posts(mut self) {
-        let posts = if let d = mut self.driver.value {
-            if d.host.posts.is_empty() { return }
-            let queued = d.host.posts.copy()
-            d.host.posts.clear()
-            queued
-        } else { return }
+        self.hold_posts()
+        if self.live_posts.is_empty() { return }
+        let posts = self.live_posts.copy()
+        self.live_posts.clear()
         for sent in posts {
             match sent {
                 Post.Payload(connection, on, data) => { _ = self.plugin_send(connection, on, data) },
@@ -45422,6 +45712,15 @@ impl Network {
             }
         }
         self.flush()
+    }
+
+    // Takes over what plugins queued for clients since, behind what it has of that already.
+    fn hold_posts(mut self) {
+        if let d = mut self.driver.value {
+            if d.host.posts.is_empty() { return }
+            self.live_posts.extend(d.host.posts.copy())
+            d.host.posts.clear()
+        }
     }
 
     // Turns off the clientbound interceptions of plugins disabled since, and brings what each
@@ -116638,6 +116937,30 @@ impl Network {
         self.levels[d].light_to_wait_lost.clear()
     }
 
+    // Has the player's sender take in the single chunks a plugin asked for once light has been
+    // through what had changed by then, so each goes with the light of it (D2675). One whose client
+    // is in another dimension than `d` since, or no longer has it, is asked for no more.
+    fn lit_chunks_again(mut self, con: mut Connection, d: usize) {
+        let asked = con.hooks.resend_chunks.copy()
+        con.hooks.resend_chunks.clear()
+        var lit = List<i64>()
+        for a in asked {
+            let (dim, told) = a.told ?? (d, self.levels[d].light_told(a.key))
+            if dim != d or not con.player.sender.has(ChunkPos { x: i32.wrap(a.key), z: i32.wrap(a.key >> 32) }) { continue }
+            if self.levels[d].light_through(a.key, told) {
+                if not lit.contains(a.key) { lit.push(a.key) }
+                continue
+            }
+            // The first asked for goes as soon as it can and the last with everything, and those
+            // between them would only bring some of it.
+            let still = AskedChunk { key: a.key, told: some((dim, told)) }
+            var waiting = List<usize>()
+            for i in 0..con.hooks.resend_chunks.len() { if con.hooks.resend_chunks[i].key == a.key { waiting.push(i) } }
+            if waiting.len() < 2 { con.hooks.resend_chunks.push(still) } else { con.hooks.resend_chunks[waiting[1]] = still }
+        }
+        if not lit.is_empty() { con.player.sender.send_first_again(lit) }
+    }
+
     // Sends the player the chunks due this tick that are ready, as `sendNextChunks` does, in as
     // many batches as the sender says, nearest first (D270). A chunk another player is still to
     // be sent is kept, so it's encoded once for them all.
@@ -116664,6 +116987,10 @@ impl Network {
             con.player.sender.send_again(player_chunk)
             self.send_inventory(mut con)
             if con.player.container != none { self.send_container(mut con) }
+        }
+        if not con.hooks.resend_chunks.is_empty() {
+            // And the single chunks a plugin asked for go first (D2675).
+            self.lit_chunks_again(mut con, d)
         }
         let batch = con.player.sender.next_batch_at(mut self.spiral, mut self.levels[d], player_chunk, self.rig_trace != none)
         let (waited, lost) = self.levels[d].take_light_waited()
@@ -127817,6 +128144,7 @@ impl Network {
                 }
                 let is_check = match ask {
                     UpdateAsk.Check => true,
+                    UpdateAsk.Channel(to) => to.is_empty(),
                     UpdateAsk.Plugin(wanted) => not wanted.changes(),
                     _ => false,
                 }
@@ -127841,6 +128169,8 @@ impl Network {
                         UpdateAsk.Check => self.success(source, Component.literal(cmd_update_checking(loc)), false),
                         UpdateAsk.Rollback => self.success_i18n(source, AdminNotice.UpdateRollback, true),
                         UpdateAsk.Apply(_, _, _) => self.success_i18n(source, AdminNotice.UpdateApply, true),
+                        // The updater says which builds it follows.
+                        UpdateAsk.Channel(_) => {},
                         // The updater says what the rollback does, whether it's confirmed or not.
                         UpdateAsk.Plugin(PluginAsk.Rollback(_)) => {},
                         UpdateAsk.Plugin(PluginAsk.Remove(id, _)) => self.success(source, Component.literal(store_removing(loc, id.copy())), true),
@@ -130780,7 +131110,7 @@ impl Network {
     /// The plugins a full query lists, as `Calcite <version>: <id> <version>; ...`, empty without
     /// any enabled (CAL-1733).
     pub fn query_plugins(self) -> String {
-        let tag = if BUILD_TAG.is_empty() { short_commit() } else { String(BUILD_TAG) }
+        let tag = if BUILD_TAG.is_empty() { short_commit() } else { build_label(String(BUILD_TAG)) }
         return match self.driver.value {
             some(d) => d.host.query_list("Calcite {tag}"),
             none => String(),
@@ -131577,6 +131907,7 @@ impl Network {
         let facts = snap.run.copy()
         var server = self.diag_head(stamp)
         server.extend(run_lines(facts))
+        if let room = self.cpu_room { server.push(room.told(cpu_limit().cores())) }
         server.push(format_overload_cause(self.recent_cause(), en))
         let health = self.health_lines(en)
         server.extend(self.plain_lines(health))
@@ -143509,6 +143840,7 @@ impl Network {
                     if not self.locates_held {
                         let by_rig = self.world.settings.rig_gate and self.world.settings.rig_unpaced
                         let wait = if by_rig { LOCATE_WAIT_RIG_NANOS } else { self.locate_wait }
+                        let _rush = self.rush()
                         if let found = unsafe { a.reply.wait_for(wait) } { live = some(LocateCame.Found(found)) }
                     }
                 }
@@ -164166,6 +164498,7 @@ impl Network {
             p.quiet = true
         }
         self.pass_suspend(p)
+        p.rush = self.rush()
         return some(p)
     }
 
@@ -174062,6 +174395,7 @@ impl Network {
     }
 
     fn server_stopping(mut self) {
+        self.room_waits_for(true)
         if self.started {
             self.server_lifecycle(EVENT_SERVER_STOPPING)
         }
@@ -175347,6 +175681,7 @@ impl Network {
             _ = self.drain_untaken(d, true)
         }
         self.save_level()
+        self.let_go_of_paper()
         if self.journal_every > 0 {
             if let s = mut self.saving {
                 s.stop_gate(u64.wrap(self.world.game_time))
@@ -180423,6 +180758,16 @@ impl HostV1 for LentServer {
         return self.kept.take()
     }
 
+    // Keeps one the call queued, which its host has checked, for `live_tell`. With `wrong_phase` it
+    // stays with the host till the call ends.
+    fn custom_payload_send(mut self, ctx: CtxToken, connection: AbiHandle, channel: String, payload: List<u8>) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let may = n.value.live_tellable(usize(connection.index()))
+        if may { n.value.live_told.push(Post.Payload(connection.raw, channel.copy(), payload.copy())) }
+        unsafe { _ = n.into_ptr() }
+        return if may { STATUS_OK } else { STATUS_WRONG_PHASE }
+    }
+
     fn live_event(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
         var n = unsafe { network_at(self.at) }
         n.value.live_event(self.plugin, self.custom.value, mut out)
@@ -180861,6 +181206,7 @@ impl HostV1 for LentServer {
 
     fn live_entity_remove(mut self, ctx: CtxToken, entity: AbiHandle, how: u32) -> i32 {
         var n = unsafe { network_at(self.at) }
+        n.value.live_tell()
         let status = n.value.on_live_entity_remove(entity, how)
         unsafe { _ = n.into_ptr() }
         return status
@@ -181491,6 +181837,7 @@ impl Network {
         self.clear_waypoint_defaults()
         self.clear_player_sync()
         self.live_late_chunks()
+        self.hold_posts()
         let frame = self.callback_frame()
         let entities = self.lend_region_entities(frame.worlds.copy(), frame.owners.copy())
         let at = unsafe { u64(addr_of(mut self).addr()) }
@@ -181525,6 +181872,11 @@ impl Network {
         if self.driver.value == none or self.entities_out() != entities_out {
             panic("the server failed in the middle of a live call of the plugin {self.live_name}{if let f = out.fault { ": {f.message}" } else { "" }}")
         }
+        // What it told clients and hasn't gone out goes before what its host queued, and not at all
+        // where it failed.
+        let told = self.live_told.copy()
+        self.live_told.clear()
+        if out.fault == none and out.status != none and out.code() >= 0 { self.live_posts.extend(told) }
         self.clear_waypoint_defaults()
         self.clear_player_sync()
         for i in 0..self.levels.len() { self.levels[i].in_call = false }

@@ -3,18 +3,24 @@
 #
 #     curl -fsSL https://calcitemc.com/install.sh | sh
 #
-# It downloads the newest nightly from github.com/ellipog/calcite, checks its SHA-256, asks a few
-# questions (the server's name, who may join, Minecraft's EULA) and can keep the server running in
+# It downloads the newest nightly from github.com/ellipog/calcite, or with --release the newest
+# stable release, checks its SHA-256, asks a few questions (the build, the server's name, who may
+# join, Minecraft's EULA) and can keep the server running in
 # the background with systemd. As a normal user everything goes in ~/calcite. As root it makes a
 # user `calcite` with no login, puts the server in /opt/calcite and runs it as that user. The
 # server's user can write in that folder, so root only ever writes there as that user, and root's
 # command for the service is outside it, in /usr/local/bin.
 #
-# Run it again to update the program. The world, the settings, the player lists and the plugins
+# Run it again to update the program. A server on a stable release gets the next one, and one on a
+# nightly the newest nightly. The world, the settings, the player lists and the plugins
 # are never replaced. `manage uninstall` in the server's folder (`calcite uninstall` as root) takes
 # the program and the service away again and leaves those.
 #
-# Options go after `sh -s --`, as in  curl -fsSL https://calcitemc.com/install.sh | sh -s -- --help
+# Options go after `sh -s --`, such as:
+#
+#     curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
+#
+# --help lists them.
 set -eu
 
 usage() {
@@ -22,7 +28,9 @@ usage() {
 Installs a Calcite server, a Minecraft: Java Edition server.
 
   --dir DIR          The folder to install in (~/calcite, or /opt/calcite as root)
-  --build TAG        A release such as nightly-2026-12-21, in place of the newest
+  --nightly          The newest nightly, which is what a new server gets without --release
+  --release          The newest stable release
+  --build TAG        One build, such as nightly-2026-12-21 or 1.0.0, in place of the newest
   --cpu KIND         auto, standard or legacy (for x86-64 processors without AVX2)
   --set KEY=VALUE    A server.properties setting for a new server, such as max-players=8.
                      Repeat it for more
@@ -47,14 +55,19 @@ REPO=https://github.com/ellipog/calcite
 # Where the release list and the downloads come from. Set these for a mirror or a test.
 RELEASES="${CALCITE_RELEASES:-https://calcitemc.com/api/releases.json}"
 DOWNLOADS="${CALCITE_DOWNLOADS:-$REPO/releases/download}"
+LATEST="${CALCITE_LATEST:-$REPO/releases/latest/download/nightly.json}"
 PROFILES="${CALCITE_PROFILES:-https://api.mojang.com/users/profiles/minecraft}"
 EULA_LINK=https://aka.ms/MinecraftEULA
 DOCS=https://calcitemc.com/docs
-# What an install puts in the server's folder. Only these are ever replaced or removed.
-PROGRAM="calcite libwasmtime.so LICENSE NOTICE README.txt THIRD_PARTY.txt manage"
+# What an install puts in the server's folder. Only these are ever replaced or removed. The last has
+# the tag of the build that's installed, which the server keeps up to date.
+PROGRAM="calcite libwasmtime.so LICENSE NOTICE README.txt THIRD_PARTY.txt manage .calcite-build"
 
 DIR=""
 BUILD=""
+CHANNEL=""   # release or nightly, once known
+RELEASE=""   # the newest stable release's tag, once looked up
+LISTED=""    # whether the release list came, once asked for
 CPU=auto
 SERVICE=ask
 NAME=calcite
@@ -209,6 +222,8 @@ parse() {
         case "$1" in
             --dir) DIR=$2; shift ;;
             --build) BUILD=$2; shift ;;
+            --release) [ "$CHANNEL" != nightly ] || fail "pick one of --release and --nightly."; CHANNEL=release ;;
+            --nightly) [ "$CHANNEL" != release ] || fail "pick one of --release and --nightly."; CHANNEL=nightly ;;
             --cpu) CPU=$2; shift ;;
             --set)
                 valid_setting "$2" || fail "--set takes KEY=VALUE, not \"$2\"."
@@ -237,17 +252,133 @@ parse() {
     case "$NAME" in "" | -* | *[!A-Za-z0-9_-]*) fail "--name takes letters, digits, - and _." ;; esac
 }
 
-# A release tag: nightly-YYYY-MM-DD (with .N for a later one that day), VERSION-YYYY-MM-DD or
-# nightly-VERSION.
+# A release tag: nightly-YYYY-MM-DD (with .N for a later one that day), VERSION-YYYY-MM-DD,
+# nightly-VERSION, or vX.Y.Z for a stable release.
 valid_tag() {
     case "$1" in *"$NL"*) return 1 ;; esac
-    printf '%s\n' "$1" | grep -qE '^(nightly|[0-9]{1,4}(\.[0-9]{1,4}){1,2})-[0-9]{4}-[0-9]{2}-[0-9]{2}(\.[0-9]+)?$|^nightly-[0-9]{1,4}(\.[0-9]{1,4}){1,2}$'
+    printf '%s\n' "$1" | grep -qE '^(nightly|[0-9]{1,4}(\.[0-9]{1,4}){1,2})-[0-9]{4}-[0-9]{2}-[0-9]{2}(\.[0-9]+)?$|^nightly-[0-9]{1,4}(\.[0-9]{1,4}){1,2}$|^v[0-9]{1,4}(\.[0-9]{1,4}){2}$'
+}
+
+# Whether the release list on calcitemc.com is in releases.json. It's downloaded once.
+has_list() {
+    if [ -z "$LISTED" ]; then
+        if fetch "$RELEASES" "$WORK/releases.json" 2> /dev/null; then LISTED=yes; else LISTED=no; fi
+    fi
+    [ "$LISTED" = yes ]
+}
+
+# The first stable release's tag in the file $1, or nothing.
+release_in() { grep -oE '"tag": *"v[0-9]{1,4}(\.[0-9]{1,4}){2}"' "$1" | head -n 1 | sed 's/.*"\(v[^"]*\)"/\1/'; }
+
+# The newest stable release, in RELEASE, or nothing when there's none: the first one in the release
+# list, or else the one GitHub has as the latest, as the list goes without them when the site gets
+# no answer from GitHub.
+newest_release() {
+    RELEASE=""
+    if has_list; then RELEASE=$(release_in "$WORK/releases.json") || RELEASE=""; fi
+    if [ -z "$RELEASE" ] && fetch "$LATEST" "$WORK/latest.json" 2> /dev/null; then
+        RELEASE=$(release_in "$WORK/latest.json") || RELEASE=""
+    fi
+}
+
+# When main was last taken into the build $1, as YYYYMMDDHHMMSS, or nothing. Builds from before that
+# was written down came from main itself.
+main_time() {
+    fetch "$DOWNLOADS/$1/nightly.json" "$WORK/time.json" 2> /dev/null || return 0
+    for key in base committed; do
+        t=$(grep -oE "\"$key\": *\"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z\"" "$WORK/time.json" | head -n 1 | sed -e 's/.*"\([^"]*\)"$/\1/' -e 's/[^0-9]//g') || t=""
+        if [ -n "$t" ]; then
+            printf '%s' "$t"
+            return 0
+        fi
+    done
+}
+
+# A stable release's version as a number that goes up with it.
+version_number() { printf '%s\n' "${1#v}" | awk -F . '{ printf "%d%04d%04d", $1, $2, $3 }'; }
+
+# For a stable release in BUILD: when the server has a build that's newer, or may be, the older one
+# may not read everything that one saved. It asks then, or says so if someone named the build or its
+# kind, or else stops.
+check_older() {
+    than="is older than"
+    case "$BUILD,$have" in
+        v*,v*) if [ "$(version_number "$BUILD")" -ge "$(version_number "$have")" ]; then return; fi ;;
+        v*,?*)
+            ours=$(main_time "$have")
+            theirs=$(main_time "$BUILD")
+            if [ -z "$ours" ]; then
+                # Nightlies are deleted after 30 days. It's from no later than the day in its name.
+                than="may be older than"
+                ours=$(printf '%s\n' "$have" | sed -nE 's/^.*-([0-9]{4})-([0-9]{2})-([0-9]{2})(\.[0-9]+)?$/\1\2\3235959/p')
+            fi
+            if [ -z "$theirs" ]; then than="may be older than"; fi
+            if [ -n "$ours" ] && [ -n "$theirs" ] && [ "$ours" -le "$theirs" ]; then return; fi
+            ;;
+        *) return ;;
+    esac
+    older="Calcite ${BUILD#v} $than ${have#v}, which this server runs, and may not read everything it saved."
+    if $ASK; then
+        yes_no "$older Install it anyway? Back up the world first" n || fail "nothing was changed. For the newest nightly, use --nightly."
+    elif $asked; then
+        say "$older"
+    else
+        fail "$older Nothing was changed. Wait for the next stable release, or use --release to install this one anyway."
+    fi
+}
+
+# Which build to install, in BUILD. --build, --release and --nightly say so. Otherwise a server goes
+# on with the kind its settings name, or that it has now, and a new one is asked about.
+pick_build() {
+    have="" follows="" asked=true
+    if $UPDATE && [ -f "$DIR/.calcite-build" ]; then have=$(head -n 1 "$DIR/.calcite-build" 2> /dev/null) || have=""; fi
+    valid_tag "$have" || have=""
+    if [ -n "$BUILD" ]; then
+        # 1.0.0 is as good as v1.0.0.
+        if valid_tag "v$BUILD"; then BUILD=v$BUILD; fi
+        valid_tag "$BUILD" || fail "\"$BUILD\" isn't a release. They're listed at $REPO/releases."
+        check_older
+        return
+    fi
+    if [ -f "$DIR/calcite.properties" ]; then
+        # The last line counts, as it does for the server.
+        follows=$(sed -nE 's/^[[:space:]]*update-channel[[:space:]]*[=:[:space:]][[:space:]]*([^[:space:]]*)[[:space:]]*$/\1/p' "$DIR/calcite.properties" 2> /dev/null | tail -n 1) || follows=""
+        case "$follows" in release | nightly) ;; *) follows="" ;; esac
+    fi
+    if [ -n "$CHANNEL" ]; then
+        if [ -n "$follows" ] && [ "$follows" != "$CHANNEL" ]; then
+            say "update-channel=$follows in $DIR/calcite.properties is what the server's own updates go by. To change that too, type in its console: update channel $CHANNEL"
+        fi
+    elif [ -n "$follows" ]; then
+        CHANNEL=$follows asked=false
+    elif $UPDATE; then
+        CHANNEL=nightly asked=false
+        case "$have" in v*) CHANNEL=release ;; esac
+    elif $ASK; then
+        newest_release
+        # Until there's a stable release there's nothing to pick.
+        if [ -n "$RELEASE" ]; then
+            choose "Which builds should it run? A nightly comes out every day, with everything new. A stable one, now ${RELEASE#v}, comes out about once a week, after a time with only fixes" nightly "nightly stable"
+            if [ "$ANSWER" = stable ]; then CHANNEL=release; fi
+        fi
+    fi
+    if [ "$CHANNEL" != release ]; then
+        newest
+        return
+    fi
+    newest_release
+    if [ -z "$RELEASE" ]; then
+        [ "$LISTED" = yes ] || fail "could not find the newest stable release. Check this machine's internet connection."
+        fail "there's no stable release yet. For the newest nightly, use --nightly."
+    fi
+    BUILD=$RELEASE
+    check_older
 }
 
 # The newest nightly: the first tag in the release list, which has the newest line first, or else
 # in the release feed on GitHub.
 newest() {
-    if fetch "$RELEASES" "$WORK/releases.json" 2> /dev/null; then
+    if has_list; then
         BUILD=$(grep -oE '"tag": *"nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}(\.[0-9]+)?"' "$WORK/releases.json" | head -n 1 | sed 's/.*"\(nightly[^"]*\)"/\1/') || BUILD=""
     fi
     if [ -z "$BUILD" ] && fetch "$REPO/releases.atom" "$WORK/releases.atom" 2> /dev/null; then
@@ -416,11 +547,9 @@ pick_folder() {
 }
 
 download() {
-    if [ -z "$BUILD" ]; then newest; fi
-    valid_tag "$BUILD" || fail "\"$BUILD\" isn't a release. They're listed at $REPO/releases."
     url="$DOWNLOADS/$BUILD"
-    say "Downloading Calcite $BUILD ($ASSET)..."
-    fetch "$url/SHA256SUMS" "$WORK/SHA256SUMS" || fail "could not download the checksums of $BUILD. Nightlies are kept for 30 days: $REPO/releases"
+    say "Downloading Calcite ${BUILD#v} ($ASSET)..."
+    fetch "$url/SHA256SUMS" "$WORK/SHA256SUMS" || fail "could not download the checksums of ${BUILD#v}. Nightlies are kept for 30 days: $REPO/releases"
     fetch "$url/$ASSET" "$WORK/$ASSET" || fail "could not download $url/$ASSET."
     grep -E "^[0-9a-f]{64}  $ASSET\$" "$WORK/SHA256SUMS" > "$WORK/sum" || fail "$BUILD's checksums don't list $ASSET."
     (cd "$WORK" && sha256sum -c sum > /dev/null 2>&1) || fail "$ASSET doesn't match its checksum, so nothing was installed. Try again, and report it if it goes on."
@@ -501,7 +630,9 @@ questions() {
     case "$NL$CALCITE_SETS" in
         *"${NL}auto-update="*) ;;
         *)
-            if [ ! -e "$DIR/calcite.properties" ] && yes_no "Put new builds for the same Minecraft version in by themselves, while nobody is online? Nightly builds can have bugs" n; then
+            bugs=" Nightly builds can have bugs"
+            case "$BUILD" in v*) bugs="" ;; esac
+            if [ ! -e "$DIR/calcite.properties" ] && yes_no "Put new builds for the same Minecraft version in by themselves, while nobody is online?$bugs" n; then
                 CALCITE_SETS="${CALCITE_SETS}auto-update=apply${NL}auto-update-when=empty$NL"
             fi
             ;;
@@ -616,6 +747,7 @@ switch_program() {
         manage_script > "$STAGE/manage"
         chmod 0755 "$STAGE/manage"
     fi
+    printf '%s\n' "$BUILD" | own_file "$STAGE/.calcite-build"
     SWITCHING=true
     for f in $PROGRAM; do
         if [ -e "$DIR/$f" ]; then own mv "$DIR/$f" "$OLD/$f"; fi
@@ -628,7 +760,7 @@ switch_program() {
         manage_script > "$WORK/manage"
         install -m 0755 "$WORK/manage" "$COMMAND"
     fi
-    did "Installed Calcite $BUILD in $DIR"
+    did "Installed Calcite ${BUILD#v} in $DIR"
 }
 
 # The command for the server: starting, stopping, the log, the console and uninstalling.
@@ -962,7 +1094,7 @@ summary() {
     else
         say "$GREEN$BOLD=== Your server is installed ===$OFF"
     fi
-    say "  Build      Calcite $BUILD${MINECRAFT:+, for Minecraft: Java Edition $MINECRAFT}"
+    say "  Build      Calcite ${BUILD#v}${MINECRAFT:+, for Minecraft: Java Edition $MINECRAFT}"
     say "  Folder     $DIR"
     say "  Port       $port"
     title "Join it"
@@ -1073,6 +1205,7 @@ main() {
         if [ -e "$UNITS/$NAME.service" ]; then SERVICE=yes; elif $UPDATE || ! $ASK; then SERVICE=no; fi
     fi
     if [ "$SERVICE" = yes ]; then check_service; fi
+    pick_build
     download
     if $ROOT; then
         if ! id calcite > /dev/null 2>&1; then

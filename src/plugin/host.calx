@@ -110,6 +110,7 @@ import world.attributes.{broken}
 import world.inventory.{Inventory}
 import world.menu.{Clicker, add_item, count_of, same_held_components}
 import world.blocks.{STATE_COUNT}
+import world.pos.{pack_chunk}
 import world.entity_facts.{PEACEFUL, SUMMON, types as type_facts}
 import world.item.{ItemStack, SentStack}
 import world.strict_stack.{strict_error}
@@ -1168,6 +1169,22 @@ pub enum Post {
     SetEncryption(u32, u64, List<u8>, List<u8>, List<u8>, List<u8>)
     SetCompression(u32, u64, i32)
     LoginComplete(u32, u64, List<u8>)
+}
+
+/// Whether `post` is for the connection `connection`, and what's sent there after it has to come
+/// after it. Where an interception is on says nothing of what plugins send.
+pub fn waits_for(post: Post, connection: u64) -> bool {
+    return match post {
+        Post.Payload(to, _, _) => to == connection,
+        Post.Packet(to, _) => to == connection,
+        Post.Intercept(_, _, _, _) => false,
+        Post.FrameEmit(_, to, _, _) => to == connection,
+        Post.ConnState(_, to, _) => to == connection,
+        Post.Disconnect(_, to, _) => to == connection,
+        Post.SetEncryption(_, to, _, _, _, _) => to == connection,
+        Post.SetCompression(_, to, _) => to == connection,
+        Post.LoginComplete(_, to, _) => to == connection,
+    }
 }
 
 /// The entity IDs and random seeds a call that may spawn entities draws from (CAL-1592): its
@@ -8468,6 +8485,21 @@ impl HostV1 for CoreHost {
         if not s.value.reserve(channel.len() + payload.len()) { return exhausted(s) }
         var e = s.value.changes()
         let status = if let b = s.value.bindings { b.send(mut e.value, ctx, connection, channel, payload) } else { STATUS_WRONG_PHASE }
+        // The server keeps a live call's, so it can go out before the call removes an entity
+        // (CAL-3314). One behind something else the call queued for that client stays behind it.
+        if status == STATUS_OK and ctx.scope() == SCOPE_LIVE {
+            if let post = e.value.posts.pop() {
+                var kept = false
+                if let Post.Payload(to, on, data) = post {
+                    if not e.value.posts.any(|p| waits_for(p, to)) {
+                        if let b = mut s.value.bindings {
+                            if let live = mut b.live { kept = live.custom_payload_send(ctx, AbiHandle { raw: to }, on, data) == STATUS_OK }
+                        }
+                    }
+                }
+                if not kept { e.value.posts.push(post) }
+            }
+        }
         return leave(s, e, status)
     }
 
@@ -8777,6 +8809,23 @@ impl HostV1 for CoreHost {
         }
         if status == STATUS_OK {
             e.value.actions.resend = true
+        }
+        return leave(s, e, status)
+    }
+
+    fn connection_resend_chunk(mut self, ctx: CtxToken, connection: AbiHandle, chunk_x: i32, chunk_z: i32) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        var e = s.value.changes()
+        var status = s.value.play_setting(connection)
+        // The world ends 30,000,000 blocks out, as for `terrain_request`.
+        if status == STATUS_OK and (chunk_x < -1875000 or chunk_x >= 1875000 or chunk_z < -1875000 or chunk_z >= 1875000) {
+            status = STATUS_BAD_ARGUMENT
+        }
+        if status == STATUS_OK and not s.value.reserve(0) {
+            status = STATUS_BUDGET_EXCEEDED
+        }
+        if status == STATUS_OK {
+            e.value.actions.resend_chunks.push(pack_chunk(chunk_x, chunk_z))
         }
         return leave(s, e, status)
     }

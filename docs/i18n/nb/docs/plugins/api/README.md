@@ -1,13 +1,13 @@
 ---
 title: Referanse for calcite_v1
-description: Plugin-ABI-et calcite_v1, generert fra den felles definisjonen i plugins/api/v1/calcite_v1.toml.
+description: Slik virker plugin-API-et i Calcite, med kallkonvensjon, versjoner, kapabiliteter og statuser, og en side for hver funksjonsgruppe.
 ---
 
 # Referanse for calcite_v1
 
 Generert av tools/gen_plugin_abi.calx fra plugins/api/v1/calcite_v1.toml. Ikke rediger filen for hånd.
 
-Versjon 1.25 fra [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Se [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) for designet (D2274).
+Versjon 1.26 fra [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Se [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) for designet (D2274).
 
 Dette er det stabile, flate ABI-et mellom Calcite og pluginene. Native plugins (som kjører direkte på maskinen) bruker hosttabellen de får gjennom `calcite_v1_bind`. WASM-plugins importerer de samme funksjonene fra modulen `calcite_v1`. Argumentene er enkle C- og WASM-verdier som heltall, flyttall, 64-biters handles, et konteksttoken og par av pekere og lengder som viser til pluginens eget minne.
 
@@ -41,7 +41,7 @@ Dette er det stabile, flate ABI-et mellom Calcite og pluginene. Native plugins (
 | [Verdener](world.md) | Verdener, høydekart, lyder og partikler samt verdener som opprettes mens serveren kjører. |
 | [Blokker og chunker](block.md) | Blokktilstander enkeltvis eller i hele områder og chunkseksjoner, samt NBT for blokkentiteter. |
 | [Inventarer og items](inventory.md) | Inventarer via handles, virtuelle beholdere og stabler med items i NBT-format. |
-| [Hendelser](event.md) | Abonnement på hendelser, endring og avbryting av den aktive hendelsen og hendelser definert av plugins. |
+| [Hendelsesfunksjoner](event.md) | Abonnement på hendelser, endring og avbryting av den aktive hendelsen og hendelser definert av plugins. |
 | [Kommandoer](command.md) | Brigadier-kommandotrær registrert ved innlasting, svar til avsendere og konsollkommandoer. |
 | [Tillatelser](permission.md) | Tillatelsesnoder med standardverdier etter op-nivå og kontroll av tillatelser. |
 | [Varige data og øktdata](data.md) | NBT-poster som hosten eier per spiller, entitet, chunk, verden eller global instans. De lagres ved siden av verdenen og i rescue-journalen (D36). |
@@ -50,7 +50,7 @@ Dette er det stabile, flate ABI-et mellom Calcite og pluginene. Native plugins (
 | [Meldinger](message.md) | Meldinger mellom instanser av samme plugin og til andre plugins. De leveres i fast rekkefølge ved barrieren (D16, D50). |
 | [Tjenester](service.md) | Typede tjenester som én plugin eksporterer og andre kaller, både native og WASM. |
 | [Egendefinerte registre](registry.md) | Legge til egne registeroppføringer ved innlasting, før verdenen lastes. Eksisterende oppføringer kan ikke endres. |
-| [Leverandører](provider.md) | Overtakelse av spillsystemer for å pakke dem inn eller erstatte dem, og kall til neste leverandør eller vanillas egen. |
+| [Leverandørfunksjoner](provider.md) | Overtakelse av spillsystemer for å pakke dem inn eller erstatte dem, og kall til neste leverandør eller vanillas egen. |
 | [Verdensgenerering](worldgen.md) | Seksjoner, høydekart, entiteter og blokkentiteter for ett trinn i genereringen av en chunk, i en worldgen-kontekst. |
 | [Virtuelle objekter](virtual.md) | Objekter som bare finnes som pakker og vises til utvalgte spillere. |
 | [Asynkron I/O](async.md) | I/O utenfor ticken. Resultatene tas opp som inndata til ticken, slik at `--replay` kan gjenskape dem uten kontakt med omverdenen (D21). |
@@ -166,7 +166,7 @@ En plugin ber om rettigheter i `plugin.toml`. Som standard får den alle, unntat
 | `files` | 7 | ja | Lese og skrive filer i pluginens egen mappe. |
 | `sqlite` | 8 | ja | Bruke pluginens egen SQLite-database. |
 | `registries` | 9 | nei | Registrere eget innhold som endrer lagrede verdener og hva klientene må kjenne til. |
-| `providers` | 10 | nei | Pakke inn eller erstatte et spillsystem. |
+| `providers` | 10 | nei | Pakke inn eller erstatte et spillsystem. Med `require-trusted-plugins=true` gjelder et ja fra en tillatelsesleverandør til en av Minecrafts kommandoer bare hvis pluginen også har `session_op`, mens et nei alltid gjelder. |
 | `dynamic_worlds` | 11 | nei | Opprette og laste ut verdener. |
 | `console` | 12 | nei | Kjøre kommandoer som konsollen. |
 | `net_http` | 13 | nei | Sende HTTP- og HTTPS-forespørsler til andre hoster. |
@@ -174,7 +174,7 @@ En plugin ber om rettigheter i `plugin.toml`. Som standard får den alle, unntat
 | `raw_packets` | 15 | nei | Lese, endre og avbryte råpakker til og fra klienter, sende råpakker og endre håndtrykk. |
 | `auth` | 16 | nei | Avgjøre hvem som får logge inn, i rollen som autentiseringsleverandør. |
 | `modded_clients` | 17 | nei | Registrere egendefinerte datakanaler og konfigurasjonsoppgaver, sende egendefinerte nyttelaster og omtilordne register-ID-er per tilkobling. Registrere items uten `base` som bare moddede klienter viser, blokker som en vanilla-klient ville vist annerledes enn de er på serveren, og entiteter med andre mål enn i vanillas `template`. |
-| `session_op` | 18 | nei | Overstyre op-nivået til påloggede spillere til de kobler fra. Med `require-trusted-plugins=true` må rettigheten gis eksplisitt, også til klarerte plugins. |
+| `session_op` | 18 | nei | Overstyre op-nivået til påloggede spillere til de kobler fra. Med `require-trusted-plugins=true` må rettigheten gis eksplisitt, også til klarerte plugins. Der må også en tillatelsesleverandør ha den for at et ja til en av Minecrafts kommandoer skal gjelde. |
 | `management_rpc` | 19 | nei | Registrere metoder i administrasjonsserverens JSON-RPC-API, som klientene kaller med den delte administrasjonshemmeligheten. |
 | `moderation` | 20 | nei | Lese, opprette og på visse vilkår oppheve en ban. |
 | `mine_as_player` | 21 | nei | Be om mer gruvedrift i survival etter at en spiller har utvunnet en blokk. Med `require-trusted-plugins=true` må rettigheten gis eksplisitt, også til klarerte plugins. |
@@ -210,7 +210,7 @@ Hvis `plugin.wasm` importerer en av disse `calcite_v1`-funksjonene, må pluginen
 | `console` | `command_run_console` |
 | `net_http` | `async_http` |
 | `sockets` | `async_socket` |
-| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers`, `connection_clicks_by_item`, `connection_use_once`, `connection_resend` |
+| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers`, `connection_clicks_by_item`, `connection_use_once`, `connection_resend`, `connection_resend_chunk` |
 | `auth` | `auth_complete` |
 | `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `custom_payload_channel`, `pack_registry_send` |
 | `session_op` | `player_set_op_level`, `player_clear_op_level` |

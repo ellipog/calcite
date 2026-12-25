@@ -82,18 +82,18 @@ Para elegir una compilación concreta, usa `update 1.0.0` o `update nightly-2026
 
 Cada noche se compila el commit más reciente de `main` cuyas pruebas pasaron, para Windows, Linux y macOS (x86-64 y ARM64), como prelanzamiento con fecha (`nightly-YYYY-MM-DD`, conservado 30 días) y registro de cambios automático. [calcitemc.com/download](https://calcitemc.com/download) tiene las nightlies recientes y las versiones estables, y [GitHub Releases](https://github.com/ellipog/calcite/releases) guarda el commit, los cambios y las sumas de verificación de cada compilación. Las direcciones de la nightly más reciente no cambian de una noche a otra:
 
-- Windows (x86-64): <https://calcitemc.com/download/archive/calcite-windows-x64.zip>
-- Windows (ARM64): <https://calcitemc.com/download/archive/calcite-windows-arm64.zip>
-- Linux (x86-64): <https://calcitemc.com/download/archive/calcite-linux-x64.tar.gz>
-- Linux (ARM64): <https://calcitemc.com/download/archive/calcite-linux-arm64.tar.gz>
-- macOS (Apple Silicon): <https://calcitemc.com/download/archive/calcite-macos-arm64.tar.gz>
+- [Windows (x86-64)](https://calcitemc.com/download/archive/calcite-windows-x64.zip)
+- [Windows (ARM64)](https://calcitemc.com/download/archive/calcite-windows-arm64.zip)
+- [Linux (x86-64)](https://calcitemc.com/download/archive/calcite-linux-x64.tar.gz)
+- [Linux (ARM64)](https://calcitemc.com/download/archive/calcite-linux-arm64.tar.gz)
+- [macOS (Apple Silicon)](https://calcitemc.com/download/archive/calcite-macos-arm64.tar.gz)
 
 La última versión estable está en `release/`, como en <https://calcitemc.com/download/archive/release/calcite-linux-x64.tar.gz>, y una compilación concreta, bajo su etiqueta, como en <https://calcitemc.com/download/archive/v1.0.0/calcite-linux-x64.tar.gz>. Los archivos se llaman igual.
 
 Las compilaciones x86-64 de arriba necesitan un procesador con AVX2 (x86-64-v3: Intel Haswell de 2013, AMD Excavator de 2015 y posteriores). En un procesador más antiguo, como un portátil Ivy Bridge, se detienen al instante con una instrucción ilegal (illegal instruction). Usa ahí la compilación Legacy x86-64-v2:
 
-- Windows (x86-64, Legacy): <https://calcitemc.com/download/archive/calcite-windows-x64-v2.zip>
-- Linux (x86-64, Legacy): <https://calcitemc.com/download/archive/calcite-linux-x64-v2.tar.gz>
+- [Windows (x86-64, Legacy)](https://calcitemc.com/download/archive/calcite-windows-x64-v2.zip)
+- [Linux (x86-64, Legacy)](https://calcitemc.com/download/archive/calcite-linux-x64-v2.tar.gz)
 
 En Linux, `grep -c avx2 /proc/cpuinfo` imprime `0` en un procesador sin AVX2. `update` y `upgrade` en un servidor Legacy solo instalan compilaciones Legacy.
 

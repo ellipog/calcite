@@ -1,6 +1,6 @@
 ---
 title: Protokoll og tilkoblinger
-description: Funksjonene i gruppen net i calcite_v1.
+description: Les, endre og send rå pakker, bruk egne payload-kanaler, og bestem hvem som får logge inn.
 ---
 
 # Protokoll og tilkoblinger
@@ -603,5 +603,25 @@ int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const u
 | `connection` | [`handle:connection`](README.md#handles) | Tilkoblingen. |
 | `registry` | `str` | Navnet på registeret, for eksempel `mymod:gem_type`. |
 | `folder` | `str` | Mappen i hvert navnerom, for eksempel `mymod/gem_type`. |
+
+Returnerer 0 når kallet lykkes.
+
+## connection_resend_chunk
+
+Sender en oversatt klient én chunk den har, én gang til, for en som er bedre tjent med chunken enn med det som endret seg i den. Et spill til og med 1.13.2 regner for eksempel ut lyset for hver blokk i en `section_blocks_update` selv, og står stille når det kommer et stort gulv høyt over bakken. Etter et vellykket kall går chunken før dem `connection_resend` har satt i kø, på plassen de chunkene klienten ennå ikke har fått, lar være igjen, så snart lyset har fått med seg det som endret seg før kallet, som oftest innen noen få ticks. Den er en `level_chunk_with_light` med det chunken inneholder når den sendes, og når pluginen som en frame som alle andre. Klienten beholder chunken imens, så det som endrer og beveger seg i den, sendes som før. Bes det om en chunk igjen mens den venter, går den høyst to ganger, den siste med alt fra før det siste kallet. Når 1024 av dem venter, gjør én til at alle chunkene klienten har, sendes, slik `connection_resend` gjør. Ingenting sendes for en klienten ikke har, eller en mer enn 33 fra spilleren langs en av aksene. Gir `bad_argument` for en chunk utenfor verdenen, `denied` i `PRIORITY_OBSERVE` eller hvis denne pluginen ikke tok tilkoblingen med `connection_translate`, `wrong_phase` utenfor play og ved `closed`, `accepted` og autentiseringsleverandørkall, og `stale_handle` for en annen tilkobling.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 426 | 1.26 | net | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+
+```c
+int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Gjeldende tilkobling, tatt av denne pluginen. |
+| `chunk_x` | `i32` | Chunkens X-koordinat, blokkens X delt på 16 og rundet ned. |
+| `chunk_z` | `i32` | Chunkens Z-koordinat. |
 
 Returnerer 0 når kallet lykkes.

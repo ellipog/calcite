@@ -1,6 +1,6 @@
 ---
 title: Custom registries
-description: The calcite_v1 functions in the registry group.
+description: Add blocks, items, recipes and other entries of a plugin's own before the world loads.
 ---
 
 # Custom registries
