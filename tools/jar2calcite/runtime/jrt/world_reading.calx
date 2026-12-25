@@ -1,10 +1,31 @@
 module jrt.world_reading
 
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BYTE_ARRAY, IOEXCEPTION}
+import jrt.charsets.{signed, unsigned}
+import jrt.data.{Data}
+import jrt.files.{host_path, why}
+import jrt.jobs.{NEVER, pause, until}
 import jrt.outside.{FileError}
-import jrt.vm.{Vm, WorldReading}
+import jrt.sockets.{can_wait}
+import jrt.vm.{Vm, Want, WorldReading}
+import jrt.waits.{COPY_FRAME}
 
 // Reading the files of worlds (D3000). Only a plugin that asks where worlds are has this in its machine, so that no other
 // asks its server for the right to read what every player has.
+//
+// The server copies a file for whoever reads it. On the server's thread a plugin waits for that, as it would for the disk on
+// Paper. A thread of the plugin's own stops until the copy is there. It also has to give way: all its code runs in the
+// server's one thread, and one that packs a world of some GiB would hold it up for minutes. So such threads read `TURN` in a
+// tick, and as much again as often as there's time before the next one.
+
+const TURN: usize = 262144
+/// The most in a tick however much time there is, by which what's read and then written stays within what a plugin may.
+const MOST_IN_TICK: usize = 16777216
+/// What a small file counts for, as opening it takes its time too.
+const LEAST: usize = 8192
+/// How much the server's thread reads at a time.
+const WAITED_PART: usize = 1048576
 
 pub fn all() -> WorldReading {
     return WorldReading { open: open, read: read, close: close, whole: whole }
@@ -27,4 +48,81 @@ fn close(vm: mut Vm, file: u32) {
 
 fn whole(vm: Vm, path: String) -> List<u8> ! FileError {
     return try vm.host.world_whole(path)
+}
+
+fn has_turn(vm: Vm) -> bool {
+    return vm.waits.read_in_turn < TURN and vm.waits.read_in_tick < MOST_IN_TICK
+}
+
+// Whether a thread can read on: it's its turn, and the copy is there, or what's wrong with it.
+fn can_go_on(vm: mut Vm, _on: Ref, file: i64) -> bool {
+    if not has_turn(vm) { return false }
+    return if let ok(none) = read(mut vm, u32.wrap(file), 0, 0, false) { false } else { true }
+}
+
+/// `Vm.pausable_world`.
+//~ pausable
+pub fn next_part(vm: mut Vm, file: u32, at: usize) -> List<u8> ! Thrown {
+    loop {
+        if not vm.goes_on() {
+            let waits = not can_wait(mut vm)
+            if waits or has_turn(vm) {
+                match read(mut vm, file, at, if waits { WAITED_PART } else { TURN }, waits) {
+                    ok(some(part)) => {
+                        if not waits {
+                            vm.waits.read_in_turn += part.len().max(LEAST)
+                            vm.waits.read_in_tick += part.len()
+                        }
+                        return part
+                    },
+                    ok(none) => if waits { fail vm.raise(IOEXCEPTION, "the server hasn't copied the file in the time a tick may wait") },
+                    err(e) => fail vm.raise(IOEXCEPTION, why(e)),
+                }
+            } else {
+                // There may be time for more before the next tick.
+                vm.waits.has_more = true
+            }
+        }
+        let ends = until(mut vm, NEVER)
+        _ = try pause(mut vm, Want { what: "the copy of a world's file", check: can_go_on, n: i64(file), until: ends, breaks: false })
+    }
+}
+
+/// `Vm.pausable_world_whole`. Where the file can't be opened it's `none` too, and what then reads it says why.
+//~ pausable
+pub fn whole_waited(vm: mut Vm, path: String) -> List<u8>? ! Thrown {
+    var file: u32 = 0
+    var had = NULL
+    if let f = vm.back_to(COPY_FRAME) {
+        file = u32.wrap(f.prims[0])
+        had = f.refs[0]
+    } else {
+        let at = host_path(vm, path)
+        if vm.disk.has(at) or not at.starts_with("{vm.host.level_name()}/") or not can_wait(mut vm) { return none }
+        let there = vm.host.file_info(at) else return none
+        if there.is_folder { return none }
+        let ok(opened) = open(mut vm, at) else return none
+        file = opened
+        had = vm.new_with(BYTE_ARRAY, Data.Bytes([]))
+    }
+    loop {
+        let from = usize.wrap(try vm.array_length(had))
+        match next_part(mut vm, file, from) {
+            ok(part) => {
+                if part.is_empty() {
+                    close(mut vm, file)
+                    var bytes: List<u8> = []
+                    if let Bytes(xs) = vm.objects[had.page()].value[had.slot()].data { bytes = unsigned(xs) }
+                    // It can be large, and nobody has it any more.
+                    vm.set_data(had, Data.Bytes([]))
+                    return some(bytes)
+                }
+                if let Bytes(xs) = mut vm.objects[had.page()].value[had.slot()].data { xs.extend(signed(part)) }
+            },
+            err(e) => {
+                if e != Thrown.Waiting { close(mut vm, file) }
+                fail vm.leave(e, COPY_FRAME, [had], [i64(file)])
+            },
+        }
+    }
 }

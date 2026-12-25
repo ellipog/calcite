@@ -7,17 +7,15 @@ import jrt.buffers.{coder_charset, decode_whole, encode_whole}
 import jrt.chars.{append_to as add_units, from_units, give, shown as any_text, str_at, units_of as exact_units}
 import jrt.data.{Data}
 import jrt.files.{failed, file_path, host_path, make_way_for, open_to_write, path_text, read_file, read_path, write_more, why, write_path}
-import jrt.jobs.{NEVER, pause, until}
 import jrt.outside.{FileError}
-import jrt.sockets.{can_wait}
 import jrt.format.{string_format, string_format_in}
 import jrt.lang.{print_object as log_print}
 import jrt.object.{text_of}
 import jrt.throwable.{init_cause, stack_text}
-import jrt.vm.{Vm, Want}
+import jrt.vm.{Vm}
 import jrt.inflate.{adler_on}
 import jrt.packing.{packing}
-import jrt.waits.{ANSWER_FRAME, CHAR_FRAME, DRAIN_FRAME, EACH_BYTE_FRAME, FILL_FRAME, PART_FRAME, SKIP_FRAME, TRANSFER_FRAME, UTF_FRAME}
+import jrt.waits.{ANSWER_FRAME, CHAR_FRAME, COPY_OUT_FRAME, DRAIN_FRAME, EACH_BYTE_FRAME, FILL_FRAME, PART_FRAME, SKIP_FRAME, TRANSFER_FRAME, UTF_FRAME}
 import std.text.mutf8.{decode as decode_mutf8, encode as encode_mutf8}
 import std.zlib.{Error as ZlibError, Format, compress, crc32_range, decompress}
 
@@ -50,7 +48,6 @@ const OF_WORLD: i64 = 4
 const FILE: usize = 1
 const NEXT: usize = 4
 const LENGTH: usize = 5
-const WORLD_PART: usize = 1048576
 // What a stream is on top of, and a reader's or writer's charset.
 const INNER: usize = 0
 const CHARSET: usize = 1
@@ -202,48 +199,34 @@ fn more_bytes(vm: mut Vm, this: Ref) -> bool ! Thrown {
     return true
 }
 
-fn world_file_there(vm: mut Vm, _on: Ref, file: i64) -> bool {
-    vm.touch()
-    let able = vm.world_reading else return true
-    return if let ok(none) = (able.read)(mut vm, u32.wrap(file), 0, 0, false) { false } else { true }
-}
-
 // Reads the next part of a world's file. False at its end, where the server's copy goes, as many plugins never close a stream.
-// A plugin's own thread waits for the copy, and the server's holds the server up for it.
 //~ pausable
 fn more_of_world(vm: mut Vm, this: Ref) -> bool ! Thrown {
     let file = vm.peek_l(this, FILE)
-    let able = vm.world_reading else return false
     if file == 0 { return false }
-    loop {
-        if not vm.goes_on() {
-            let waits = not can_wait(mut vm)
-            let from = usize.wrap(vm.peek_l(this, NEXT))
-            match (able.read)(mut vm, u32.wrap(file), from, WORLD_PART, waits) {
-                ok(some(part)) => {
-                    if part.is_empty() {
-                        end_of_world_file(mut vm, this)
-                        return false
-                    }
-                    let next = vm.peek_l(this, NEXT) + i64.wrap(part.len())
-                    vm.put_l(this, NEXT, next)
-                    vm.put_l(this, POS, 0)
-                    vm.set_data(this, Data.Bytes(signed(part)))
-                    return true
-                },
-                ok(none) => if waits {
-                    end_of_world_file(mut vm, this)
-                    fail vm.raise(IOEXCEPTION, "the server hasn't copied the file in the time a tick may wait")
-                },
-                err(e) => {
-                    end_of_world_file(mut vm, this)
-                    fail vm.raise(IOEXCEPTION, why(e))
-                },
+    let from = usize.wrap(vm.peek_l(this, NEXT))
+    match (vm.pausable_world)(mut vm, u32.wrap(file), from) {
+        ok(part) => {
+            if part.is_empty() {
+                end_of_world_file(mut vm, this)
+                return false
             }
-        }
-        let ends = until(mut vm, NEVER)
-        _ = try pause(mut vm, Want { what: "the copy of a world's file", check: world_file_there, n: file, until: ends, breaks: false })
+            let next = vm.peek_l(this, NEXT) + i64.wrap(part.len())
+            vm.put_l(this, NEXT, next)
+            vm.put_l(this, POS, 0)
+            vm.set_data(this, Data.Bytes(signed(part)))
+            return true
+        },
+        err(e) => {
+            if e != Thrown.Waiting { end_of_world_file(mut vm, this) }
+            fail e
+        },
     }
+}
+
+/// How far a FileInputStream has read its file.
+pub fn file_place(vm: Vm, this: Ref) -> i64 {
+    return if vm.peek_l(this, READY) == OF_WORLD { vm.peek_l(this, NEXT) - i64.wrap(left_bytes(vm, this)) } else { vm.peek_l(this, POS) }
 }
 
 fn end_of_world_file(vm: mut Vm, this: Ref) {
@@ -2931,9 +2914,7 @@ pub fn print_stack_trace_to(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
 
 fn new_reader(vm: mut Vm, path: Ref, charset: Ref) -> Ref ! Thrown {
     let from = try path_text(vm, path)
-    let stream = vm.new_object(FILE_INPUT_STREAM)
-    let bytes = signed(try read_file(mut vm, from))
-    hold_file(mut vm, stream, from, bytes)
+    let stream = try file_stream(mut vm, from)
     let decoder = vm.new_object(INPUT_STREAM_READER)
     try stream_reader_init_in(mut vm, decoder, stream, charset)
     vm.put_l(decoder, MARK, 1)
@@ -2956,6 +2937,11 @@ pub fn new_buffered_reader_in(vm: mut Vm, path: Ref, charset: Ref) -> Ref ! Thro
 //@ java/nio/file/Files.newInputStream(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/InputStream;
 pub fn new_input_stream(vm: mut Vm, path: Ref, _options: Ref) -> Ref ! Thrown {
     let from = try path_text(vm, path)
+    return try file_stream(mut vm, from)
+}
+
+// A stream on a `Path`'s file.
+fn file_stream(vm: mut Vm, from: String) -> Ref ! Thrown {
     let stream = vm.new_object(FILE_INPUT_STREAM)
     match open_of_world(mut vm, stream, from) {
         ok(true) => return stream,
@@ -3012,7 +2998,16 @@ pub fn copy_out(vm: mut Vm, path: Ref, to: Ref) -> i64 ! Thrown {
     if let f = vm.back_to(ANSWER_FRAME) {
         return try write_whole(mut vm, f.refs[0], to)
     }
+    if let f = vm.back_to(COPY_OUT_FRAME) {
+        return try send_file(mut vm, f.refs[0], to)
+    }
     let from = try path_text(vm, path)
+    let stream = vm.new_object(FILE_INPUT_STREAM)
+    match open_of_world(mut vm, stream, from) {
+        ok(true) => return try send_file(mut vm, stream, to),
+        ok(false) => {},
+        err(e) => fail failed(mut vm, from, e),
+    }
     if waits_to_write(vm, to) {
         let read = try read_file(mut vm, from)
         let all = vm.new_with(BYTE_ARRAY, Data.Bytes(signed(read)))
@@ -3021,6 +3016,18 @@ pub fn copy_out(vm: mut Vm, path: Ref, to: Ref) -> i64 ! Thrown {
     let bytes = try read_file(mut vm, from)
     try put_bytes(mut vm, to, signed(bytes))
     return i64.wrap(bytes.len())
+}
+
+// A world's file into a stream, a part at a time.
+//~ pausable
+fn send_file(vm: mut Vm, stream: Ref, to: Ref) -> i64 ! Thrown {
+    match transfer(mut vm, stream, to) {
+        ok(n) => return n,
+        err(e) => {
+            if e != Thrown.Waiting { end_of_world_file(mut vm, stream) }
+            fail vm.leave(e, COPY_OUT_FRAME, [stream], [])
+        },
+    }
 }
 
 /// Everything left in any `InputStream`, as UTF-8 text.

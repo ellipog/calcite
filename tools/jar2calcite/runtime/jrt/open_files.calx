@@ -6,8 +6,9 @@ import jrt.charsets.{Coding, byte_array, decode_as, encode_as, signed, units_of,
 import jrt.classes.{ASYNCHRONOUS_FILE_CHANNEL_IMPL, BYTE_ARRAY, CHANNEL_READER, CHANNEL_WRITER, CLOSED_CHANNEL_EXCEPTION, EOFEXCEPTION, FILE_ALREADY_EXISTS_EXCEPTION, FILE_CHANNEL_IMPL, FILE_DESCRIPTOR, FILE_LOCK_IMPL, FILE_SYSTEM_EXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, IN_FROM_CHANNEL, IOEXCEPTION, NON_READABLE_CHANNEL_EXCEPTION, NON_WRITABLE_CHANNEL_EXCEPTION, NO_SUCH_FILE_EXCEPTION, MAP_MODE, OPEN_FILE, OUT_TO_CHANNEL, OVERLAPPING_FILE_LOCK_EXCEPTION, UNSUPPORTED_OPERATION_EXCEPTION, UTFDATA_FORMAT_EXCEPTION}
 import jrt.data.{Data}
 import jrt.files.{at_path, disk_delete_file, disk_write_file, failed, failure, file_path, has_option, host_path, names_given, no_attributes, path_text, read_file, read_path, write_path}
-import jrt.streams_io.{put_bytes}
+import jrt.streams_io.{file_place, put_bytes}
 import jrt.vm.{Vm}
+import jrt.world_folders.{is_in_worlds}
 import std.text.mutf8.{decode as decode_mutf8, encode as encode_mutf8}
 
 // A file that's read and written anywhere in it: `RandomAccessFile`, `FileChannel`, and the channels around streams.
@@ -62,6 +63,8 @@ fn note(vm: mut Vm, f: Ref, path: String) {
 // Reads it again if something else has changed it. One that's gone stays as it was, as Unix keeps it.
 fn refresh(vm: mut Vm, f: Ref) ! Thrown {
     let path = try vm.text(vm.peek_r(f, PATH))
+    // What a plugin has of a world's file is a copy, whole as it was when the plugin opened it.
+    if is_in_worlds(vm, host_path(vm, path)) { return }
     let i = at_path(vm, path) else return
     if i.size == vm.peek_l(f, SIZE) and i.modified == vm.peek_l(f, TIME) {
         return
@@ -179,17 +182,20 @@ fn close_file(vm: mut Vm, f: Ref) ! Thrown {
 // java.io.RandomAccessFile
 
 //@ java/io/RandomAccessFile.<init>(Ljava/io/File;Ljava/lang/String;)V
+//~ pausable
 pub fn random_init(vm: mut Vm, this: Ref, file: Ref, mode: Ref) ! Thrown {
     let path = try file_path(vm, file)
     try open_random(mut vm, this, path, mode)
 }
 
 //@ java/io/RandomAccessFile.<init>(Ljava/lang/String;Ljava/lang/String;)V
+//~ pausable
 pub fn random_init_text(vm: mut Vm, this: Ref, path: Ref, mode: Ref) ! Thrown {
     let text = try vm.text(path)
     try open_random(mut vm, this, text, mode)
 }
 
+//~ pausable
 fn open_random(vm: mut Vm, this: Ref, path: String, mode: Ref) ! Thrown {
     let how = try vm.text(mode)
     if how != "r" and how != "rw" and how != "rws" and how != "rwd" {
@@ -198,7 +204,7 @@ fn open_random(vm: mut Vm, this: Ref, path: String, mode: Ref) ! Thrown {
     if how != "r" and not is_there(vm, path) {
         try write_path(mut vm, path, [], true)
     }
-    let bytes = try read_path(mut vm, path)
+    let bytes = (try (vm.pausable_world_whole)(mut vm, path)) ?? try read_path(mut vm, path)
     let f = new_open(mut vm, path, bytes, if how == "r" { READS } else { READS | WRITES })
     vm.put_r(this, FILE, f)
 }
@@ -568,10 +574,11 @@ pub fn random_channel(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 }
 
 //@ java/io/FileInputStream.getChannel()Ljava/nio/channels/FileChannel;
+//~ pausable
 pub fn input_channel(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let path = try vm.text(try vm.get_r(this, 0))
-    let at = vm.peek_l(this, 0)
-    let bytes = try read_path(mut vm, path)
+    let at = file_place(vm, this)
+    let bytes = (try (vm.pausable_world_whole)(mut vm, path)) ?? try read_path(mut vm, path)
     let f = new_open(mut vm, path, bytes, READS)
     vm.put_l(f, POS, at)
     return new_channel(mut vm, f)
@@ -587,6 +594,21 @@ pub fn output_channel(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 }
 
 pub fn open_channel(vm: mut Vm, path: String, given: List<String>) -> Ref ! Thrown {
+    return try open_channel_with(mut vm, path, given, none)
+}
+
+// The same where a thread can wait for a world's file.
+//~ pausable
+fn open_channel_waiting(vm: mut Vm, path: String, given: List<String>) -> Ref ! Thrown {
+    var had: List<u8>? = none
+    if not has_option(given, "APPEND") and not has_option(given, "WRITE") {
+        had = try (vm.pausable_world_whole)(mut vm, path)
+    }
+    return try open_channel_with(mut vm, path, given, had)
+}
+
+// With what's in the file, where that has been read already.
+fn open_channel_with(vm: mut Vm, path: String, given: List<String>, had: List<u8>?) -> Ref ! Thrown {
     let adds = has_option(given, "APPEND")
     let writes = adds or has_option(given, "WRITE")
     let reads = has_option(given, "READ") or not writes
@@ -612,7 +634,7 @@ pub fn open_channel(vm: mut Vm, path: String, given: List<String>) -> Ref ! Thro
     } else {
         fail failure(mut vm, NO_SUCH_FILE_EXCEPTION, path, "", "")
     }
-    let bytes = try read_file(mut vm, path)
+    let bytes = if let read = had { read.copy() } else { try read_file(mut vm, path) }
     var flags = if reads { READS } else { 0 }
     if writes {
         flags |= WRITES
@@ -629,14 +651,16 @@ pub fn open_channel(vm: mut Vm, path: String, given: List<String>) -> Ref ! Thro
 
 //@ java/nio/channels/FileChannel.open(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel;
 //@ java/nio/file/Files.newByteChannel(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/SeekableByteChannel;
+//~ pausable
 pub fn channel_open(vm: mut Vm, path: Ref, options: Ref) -> Ref ! Thrown {
     let text = try path_text(vm, path)
     let given = try names_given(vm, options)
-    return try open_channel(mut vm, text, given)
+    return try open_channel_waiting(mut vm, text, given)
 }
 
 //@ java/nio/channels/FileChannel.open(Ljava/nio/file/Path;Ljava/util/Set;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/channels/FileChannel;
 //@ java/nio/file/Files.newByteChannel(Ljava/nio/file/Path;Ljava/util/Set;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/channels/SeekableByteChannel;
+//~ pausable
 pub fn channel_open_set(vm: mut Vm, path: Ref, options: Ref, attributes: Ref) -> Ref ! Thrown {
     try no_attributes(mut vm, attributes)
     let all = try (vm.hooks.to_array)(mut vm, options)
