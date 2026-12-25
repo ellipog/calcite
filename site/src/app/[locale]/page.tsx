@@ -18,6 +18,7 @@ import { INTL_LOCALE, isLocale, localePath, type Locale } from '@/lib/i18n/confi
 import { getServerDict } from '@/lib/i18n/server';
 import { JsonLd, softwareLd, STUDIO, websiteLd } from '@/lib/ld';
 import { meta } from '@/lib/meta';
+import { newestVersion } from '@/lib/releases';
 import { compatibilityIndex, probeCases, uptime } from '@/lib/repo';
 import { PLUGIN_DOCS } from '@/lib/site';
 
@@ -86,7 +87,7 @@ export default async function Home({ params }: { params: Promise<{ locale: strin
 
 	return (
 		<>
-			<JsonLd things={[websiteLd(locale), STUDIO, softwareLd(locale)]} />
+			<JsonLd things={[websiteLd(locale), STUDIO, softwareLd(locale, await newestVersion())]} />
 			<section className="flex min-h-[calc(100svh-4rem-1px)] flex-col rule-b">
 				<div className="grid items-center gap-5 px-(--gutter) pt-[clamp(24px,5svh,76px)] md:grid-cols-[1.15fr_1fr] md:gap-10">
 					<h1 className="font-display text-[28vw] leading-[0.84] font-extrabold tracking-display md:text-[min(15.6vw,26svh)]">

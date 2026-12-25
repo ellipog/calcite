@@ -2,14 +2,22 @@ import type { ServerDict } from './server-en';
 
 export const SERVER_SV: ServerDict = {
 	site: {
-		title: 'calcite · en Minecraft-server skriven i Calx',
-		description: 'Kör en server för Minecraft: Java Edition på Linux, macOS eller Windows. Konfigurera en nightly-version och jämför världsgenereringen med Pumpkin, vanilla, Paper och C2ME.',
+		title: 'Calcite: Minecraft Java-server med snabb världsgenerering',
+		description: 'En server för Minecraft: Java Edition på Windows, Linux och macOS. Konfigurera den och jämför världsgenereringen med Pumpkin, vanilla, Paper och C2ME.',
 		lead: 'En server för Minecraft: Java Edition, skriven från grunden i Calx.',
 		suffix: ' · Minecraft-servern calcite',
 		notMojang: 'Inte en officiell Minecraft-produkt. Inte godkänd av eller ansluten till Mojang eller Microsoft.',
 		skipToPage: 'Hoppa till innehållet',
 		softwareSubCategory: 'Minecraft-server',
 		softwareRequirements: 'Minecraft för att ansluta',
+	},
+	search: {
+		download: {
+			title: 'Ladda ner Calcite för Minecraft {version} (Windows, Linux, macOS)',
+			description: 'Calcite är en server för Minecraft: Java Edition {version}. Ladda ner den för Windows, Linux eller macOS och se hur du konfigurerar den och vad den kräver.',
+		},
+		reference: '{title} (API-referens)',
+		guide: '{title} (pluginguide)',
 	},
 	pages: {
 		benchmarks: {
@@ -22,7 +30,7 @@ export const SERVER_SV: ServerDict = {
 		},
 		download: {
 			title: 'Ladda ner',
-			description: 'Nightly-versioner för Windows, Linux och macOS.',
+			description: 'Calcite för Windows, Linux och macOS.',
 		},
 		profile: {
 			title: 'Profilerare',
@@ -90,7 +98,7 @@ export const SERVER_SV: ServerDict = {
 		whatWorksToday: 'Vad som fungerar i dag',
 		setup: 'Konfigurera en server',
 		start: 'Installationsguide',
-		warning: 'Bara nightly-versioner än så länge. Säkerhetskopiera världen innan du öppnar den.',
+		warning: 'Säkerhetskopiera världen innan du öppnar den.',
 		worlds: { title: 'Flytta en vanilla-värld', text: 'Använd en kopia av världsmappen. Datapaketen, vitlistan och server.properties fungerar som de är, utan konvertering.' },
 		cores: { title: 'Fler trådar', text: 'Världsgenerering, ljusberäkning och sparande körs på egna arbetstrådar. Det gör även spawning, växande och väder när spelarna är långt ifrån varandra. Entiteterna körs på en tråd.' },
 		plugins: { title: 'Stöd för pluginer', text: 'Calcite läser in native Calx-pluginer och WebAssembly-pluginer, inte Bukkit-pluginer. Prova ett spelarkommando med en behörighetskontroll.' },
@@ -292,7 +300,7 @@ export const SERVER_SV: ServerDict = {
 	},
 	download: {
 		title: 'Ladda ner',
-		devBefore: 'Nightly-version. Säkerhetskopiera världen innan du öppnar den.',
+		devBefore: 'Säkerhetskopiera världen innan du öppnar den.',
 		devLink: 'Vad som fungerar i dag',
 		licenseTitle: 'Licens',
 		licenseLead: 'Calcite är öppen källkod under MIT-licensen. Vem som helst kan köra eller erbjuda den, även kommersiella servrar och hostingföretag. Varje arkiv innehåller LICENSE och NOTICE.',

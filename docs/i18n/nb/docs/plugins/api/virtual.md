@@ -1,6 +1,6 @@
 ---
 title: Virtuelle objekter
-description: Funksjonene i gruppen virtual i calcite_v1.
+description: Vis hologrammer, falske blokker og andre objekter til utvalgte spillere uten å endre verdenen.
 ---
 
 # Virtuelle objekter

@@ -1,6 +1,6 @@
 ---
 title: Players
-description: The calcite_v1 functions in the player group.
+description: Find players, read their name and location, and message, teleport, heal or change them.
 ---
 
 # Players

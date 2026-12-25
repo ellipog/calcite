@@ -1,6 +1,6 @@
 ---
 title: Blokker og chunker
-description: Funksjonene i gruppen block i calcite_v1.
+description: Les og sett blokker én om gangen eller mange samtidig, endre blokkentiteter som kister, og knus blokker slik en spiller gjør.
 ---
 
 # Blokker og chunker

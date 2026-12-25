@@ -1,6 +1,6 @@
 ---
 title: Async I/O
-description: The calcite_v1 functions in the async group.
+description: Make HTTP requests, read and write files, query SQLite and open sockets without holding up the tick.
 ---
 
 # Async I/O

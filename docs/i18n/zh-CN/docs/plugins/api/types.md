@@ -1,6 +1,6 @@
 ---
 title: 类型
-description: calcite_v1 的枚举及批量记录布局。
+description: 插件 API 中的所有枚举和记录布局，包括它们的值、字段和大小。
 ---
 
 # 类型

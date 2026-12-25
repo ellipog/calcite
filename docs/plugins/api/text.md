@@ -1,6 +1,6 @@
 ---
 title: Text
-description: The calcite_v1 functions in the text group.
+description: Turn markup with colors, styles and click actions into Minecraft text, and get a text's plain words.
 ---
 
 # Text
