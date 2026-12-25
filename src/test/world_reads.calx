@@ -1,0 +1,72 @@
+/// What plugins may read of worlds' files, by `plugin.world_reads` alone (D3000): copies that are there once they're waited
+/// for, in pieces, the limits, and no copy left behind.
+module test.world_reads
+
+import plugin.abi_v1.{STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_NOT_FOUND, STATUS_OK, STATUS_PENDING}
+import plugin.world_reads.{MOST_OPEN, Refused, Source, WorldReads, WorldWriters}
+import std.fs.{exists, list, make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+
+const LONG: u64 = 20000000000
+
+fn status_of(e: Refused, what: str) -> i32 {
+    assert(e.status == STATUS_PENDING or not e.why.is_empty(), "{what}: it doesn't say why")
+    return e.status
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    let world = join(dir.copy(), "world")
+    make_dir_all(world.copy())!
+    var bytes = List<u8>()
+    for i in 0..300000 { bytes.push(u8.wrap(i * 31 + i / 256)) }
+    let live = join(world.copy(), "level.dat")
+    write(live, bytes)!
+    let folder = join(dir.copy(), "copies")
+    // What a server that was killed left there.
+    make_dir_all(folder.copy())!
+    write(join(folder.copy(), "77"), [1])!
+    var reads = WorldReads.new(folder.copy())
+
+    let file = match reads.open_file("a", "level.dat", live, Source.Free, false) { ok(n) => n, err(e) => panic("it isn't opened: {e.why}") }
+    assert(not exists(join(folder.copy(), "77")), "an old copy is still there")
+    // The world's own changes, and the copy doesn't.
+    let ok(head) = reads.read("a", file, 0, 100000, LONG, false) else panic("it isn't read")
+    write(live, [9, 9, 9])!
+    var got = head
+    loop {
+        let ok(more) = reads.read("a", file, u64(got.len()), 100000, LONG, false) else panic("it isn't read on")
+        if more.is_empty() { break }
+        got.extend(more)
+    }
+    assert(got == bytes, "the copy isn't what the file was")
+    if let err(e) = reads.read("b", file, 0, 1, LONG, false) { assert(status_of(e, "another's file") == STATUS_BAD_HANDLE, "another plugin's file is {e.status}") } else { panic("a plugin reads another's file") }
+    assert(reads.close("a", file) == STATUS_OK and reads.close("a", file) == STATUS_BAD_HANDLE, "closed once")
+    assert(list(folder)!.is_empty(), "the copy is left: {list(folder)!}")
+
+    if let err(e) = reads.open_file("a", "none", join(world.copy(), "none"), Source.Free, false) { assert(status_of(e, "none") == STATUS_NOT_FOUND, "a file that isn't there is {e.status}") } else { panic("nothing is opened") }
+
+    // During a native plugin's call nothing is handed to a thread. It's there once that has happened.
+    let native = match reads.open_file("n", "level.dat", live, Source.Free, true) { ok(n) => n, err(e) => panic("{e.why}") }
+    if let err(e) = reads.read("n", native, 0, 3, LONG, true) { assert(status_of(e, "native") == STATUS_PENDING, "a native plugin's is {e.status}") } else { panic("it's there too soon") }
+    reads.hand_over()
+    let ok(three) = reads.read("n", native, 0, 10, LONG, false) else panic("it never comes")
+    assert(three == [9, 9, 9], "a native plugin reads {three}")
+
+    // So many at a time for each plugin, and what's open goes with it.
+    for i in 0..MOST_OPEN { if let err(e) = reads.open_file("a", "level.dat", live, Source.Free, false) { panic("file {i} isn't opened: {e.why}") } }
+    if let err(e) = reads.open_file("a", "level.dat", live, Source.Free, false) { assert(status_of(e, "too many") == STATUS_BUDGET_EXCEEDED, "one too many is {e.status}") } else { panic("too many are open") }
+    reads.drop_plugin("a")
+    let ok(again) = reads.open_file("a", "level.dat", live, Source.Free, false) else panic("nothing more is opened after it ended")
+    _ = reads.close("a", again)
+    reads.close_all()
+    assert(list(folder)!.is_empty(), "copies are left at the end: {list(folder)!}")
+
+    // Which file is whose.
+    let none_started = WorldWriters { folder: "dimensions/minecraft/overworld" }
+    for (path, its) in [("dimensions/minecraft/overworld/region/r.0.0.mca", true), ("dimensions/minecraft/overworld/data/raids.dat", false), ("dimensions/minecraft/overworld2/region/r.0.0.mca", false), ("level.dat", false)] {
+        assert((none_started.source_of(path) != none) == its, "whose {path} is")
+    }
+    remove_dir_all(dir)!
+    println("ok")
+}

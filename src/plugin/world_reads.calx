@@ -1,0 +1,290 @@
+/// The files of worlds that plugins read (D3000). A plugin gets a copy of a file as it was when it asked, and never the
+/// world's own: a region file changes in place while the server saves, and one read a part at a time could be half old and
+/// half new.
+///
+/// - **Whole.** The thread that writes a region file writes what it holds and then copies the file itself, between two of
+///   its writes. Every other file of a world is written beside itself and renamed, so it's always whole, and is copied as
+///   it is. So is a region file of a world that nobody has open.
+/// - **Off the tick.** The copies are made one after the other on a thread of their own, which waits for those that write.
+///   A plugin's read says whether it waits for the copy too.
+/// - **The copies** are in a folder of the server's own, cloned where the disk can. It's emptied as the first is made, and
+///   each goes as the plugin closes it or ends.
+/// - **Limits.** `MOST_OPEN` files at a time for each plugin, `MOST_BYTES` for all plugins' copies, and never one that
+///   leaves less than `LEFT_FREE` on the disk. A file larger than that is copied where nothing else is open.
+module plugin.world_reads
+
+import plugin.abi_v1.{STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_PENDING}
+import server.chunk_jobs.{ChunkFlush}
+import server.entity_io.{EntityFlush}
+import std.fs.{FsError, copy, disk_usage, make_dir_all, metadata, read_part, remove_dir_all, remove_file}
+import std.path.{join}
+import std.thread.{Task, set_name as thread_name}
+
+/// How many files a plugin may have open at a time.
+pub const MOST_OPEN: usize = 16
+/// How large all plugins' copies may be together, but for one that's the only one.
+pub const MOST_BYTES: u64 = 1073741824
+/// How much of the disk a copy has to leave free.
+pub const LEFT_FREE: u64 = 1073741824
+
+/// The threads that write the region files of an open world, those that have started.
+pub struct WorldWriters {
+    /// Its folder in the server's world folder, such as `dimensions/minecraft/overworld`.
+    pub folder: String
+    pub chunks: ChunkFlush? = none
+    pub entities: EntityFlush? = none
+    pub pois: EntityFlush? = none
+}
+
+/// Who copies a file.
+pub enum Source {
+    /// Nobody writes to it in place.
+    Free
+    /// The threads that write the folder it's in.
+    Chunks(ChunkFlush)
+    Entities(EntityFlush)
+}
+
+impl WorldWriters {
+    /// Who copies the file `path` of the server's world folder: `none` if it's in another world.
+    pub fn source_of(self, path: String) -> Source? {
+        if not path.starts_with("{self.folder}/") { return none }
+        let (kind, name) = path[self.folder.len() + 1..].split_once("/") ?? (String(), String())
+        if name.is_empty() or name.contains("/") { return none }
+        return match kind {
+            "region" => if let c = self.chunks { some(Source.Chunks(c.copy())) } else { some(Source.Free) },
+            "entities" => if let e = self.entities { some(Source.Entities(e.copy())) } else { some(Source.Free) },
+            "poi" => if let p = self.pois { some(Source.Entities(p.copy())) } else { some(Source.Free) },
+            _ => none,
+        }
+    }
+}
+
+struct Job {
+    source: Source
+    live: String
+    to: String
+    // None once the copy is there, or why it isn't.
+    back: Sender<String?>
+}
+
+impl Job {
+    fn run(mut self) -> String? {
+        let name = self.live[(self.live.find_last("/") ?? 0)..].trim_prefix("/").copy()
+        var copied: Receiver<String?>? = none
+        match mut self.source {
+            Source.Free => {},
+            Source.Chunks(thread) => {
+                var written = thread.ask()
+                _ = written.wait()
+                copied = some(thread.copy_out(name, self.to))
+            },
+            Source.Entities(thread) => {
+                var written = thread.ask()
+                _ = written.wait()
+                copied = some(thread.copy_out(name, self.to))
+            },
+        }
+        // A thread that's gone has closed the world, so nobody writes to its files any more.
+        if let back = copied {
+            var answer = back
+            if let said = answer.wait() { return said }
+        }
+        return match copy(self.live, self.to) {
+            ok => none,
+            err(e) => some("{e}"),
+        }
+    }
+}
+
+struct Copier {
+    jobs: Receiver<Job>
+}
+
+impl Task for Copier {
+    fn run(own self) {
+        thread_name("World file copies")
+        var jobs = self.jobs
+        while let next = jobs.wait() {
+            var job = next
+            let said = job.run()
+            job.back.send(said)
+        }
+    }
+}
+
+struct Reading {
+    path: String
+    at: String
+    size: u64
+    // What says that the copy's there, till it has.
+    back: Receiver<String?>?
+    why: String? = none
+}
+
+/// Why something came to nothing.
+pub struct Refused {
+    pub status: i32
+    pub why: String
+}
+
+/// What the plugins read of worlds' files.
+pub struct WorldReads {
+    /// Where the copies go.
+    folder: String
+    is_ready: bool = false
+    to: Sender<Job>? = none
+    thread: Thread? = none
+    // By the plugin's ID and the number it has for the file.
+    open: Map<String, Map<u32, Reading>> = Map<String, Map<u32, Reading>>()
+    next: u32 = 1
+    bytes: u64 = 0
+    // What a native plugin asked for during a call, in which nothing can be handed to a thread.
+    asked: List<Job> = List<Job>()
+    // The copies that nobody wants any more and that weren't there yet as they were let go of.
+    late: List<(String, Receiver<String?>)> = List<(String, Receiver<String?>)>()
+}
+
+impl WorldReads {
+    pub fn new(folder: String) -> WorldReads { return WorldReads { folder: folder.copy() } }
+
+    /// Has the file at `live`, which the plugin calls `path`, copied by `source`, and gives the number to read it by. `here`
+    /// where nothing can be handed to a thread now.
+    pub fn open_file(mut self, plugin: String, path: String, live: String, source: own Source, here: bool) -> u32 ! Refused {
+        let info = match metadata(live) {
+            ok(m) => m,
+            err(FsError.NotFound) => fail Refused { status: STATUS_NOT_FOUND, why: String("not found") },
+            err(e) => fail Refused { status: STATUS_IO_ERROR, why: "{e}" },
+        }
+        let has = if let mine = self.open.find(plugin) { mine.len() } else { 0 }
+        if has >= MOST_OPEN { fail Refused { status: STATUS_BUDGET_EXCEEDED, why: "the plugin has {MOST_OPEN} files of worlds open, which is the most at a time" } }
+        if self.bytes > 0 and self.bytes + info.size > MOST_BYTES {
+            fail Refused { status: STATUS_BUDGET_EXCEEDED, why: "with the files that plugins have open it would come to over {MOST_BYTES / 1048576} MiB of copies" }
+        }
+        if not self.is_ready {
+            if let err(e) = self.ready() { fail Refused { status: STATUS_IO_ERROR, why: "{self.folder} can't be made: {e}" } }
+        }
+        if let ok(disk) = unsafe { disk_usage(self.folder) } {
+            if disk.available < info.size + LEFT_FREE {
+                fail Refused { status: STATUS_BUDGET_EXCEEDED, why: "a copy of its {info.size / 1048576 + 1} MiB would leave less than {LEFT_FREE / 1048576} MiB free on the disk" }
+            }
+        }
+        let number = self.next
+        self.next = if self.next == 0x7FFFFFFF { 1 } else { self.next + 1 }
+        let to = join(self.folder, "{number}")
+        let back = Receiver<String?>()
+        self.asked.push(Job { source: source, live: live.copy(), to: to.copy(), back: back.sender() })
+        self.bytes += info.size
+        var mine = self.open.remove(plugin.copy()) ?? Map<u32, Reading>()
+        mine.insert(number, Reading { path: path.copy(), at: to, size: info.size, back: some(back) })
+        self.open.insert(plugin.copy(), mine)
+        if not here { self.hand_over() }
+        return number
+    }
+
+    // An empty folder for the copies: what a server that was killed left there goes.
+    fn ready(mut self) ! FsError {
+        match remove_dir_all(self.folder) {
+            ok => {},
+            err(FsError.NotFound) => {},
+            err(e) => fail e,
+        }
+        try make_dir_all(self.folder)
+        self.is_ready = true
+    }
+
+    /// Hands what was asked for to the thread that copies.
+    pub fn hand_over(mut self) {
+        if self.asked.is_empty() { return }
+        if self.to == none {
+            let jobs = Receiver<Job>()
+            self.to = some(jobs.sender())
+            self.thread = some(unsafe { Thread.spawn(Copier { jobs: jobs }) })
+        }
+        self.asked.reverse()
+        while let job = self.asked.pop() {
+            if let to = mut self.to { to.send(job) }
+        }
+    }
+
+    /// Whether a file's copy is there, waiting up to `wait_ns` for it. Fails with why it can't be made.
+    fn is_there(mut self, plugin: String, number: u32, wait_ns: u64, here: bool) -> Reading ! Refused {
+        let gone = Refused { status: STATUS_BAD_HANDLE, why: String("no file of a world is open by that number") }
+        var mine = self.open.remove(plugin.copy()) else fail gone
+        var one = mine.remove(number) else {
+            self.open.insert(plugin.copy(), mine)
+            fail gone
+        }
+        if not here {
+            if let waits = one.back.take() {
+                var back = waits
+                let said = if wait_ns > 0 { unsafe { back.wait_for(wait_ns) } } else { back.next() }
+                if let end = said { one.why = end } else { one.back = some(back) }
+            }
+        }
+        let found = Reading { path: one.path.copy(), at: one.at.copy(), size: one.size, back: none, why: one.why.copy() }
+        let waits = one.back != none
+        mine.insert(number, one)
+        self.open.insert(plugin.copy(), mine)
+        if waits { fail Refused { status: STATUS_PENDING, why: String() } }
+        if let why = found.why { fail Refused { status: STATUS_IO_ERROR, why: "{found.path}: it can't be copied: {why}" } }
+        return found
+    }
+
+    /// Up to `length` bytes from `from` on, fewer at the file's end and none past it.
+    pub fn read(mut self, plugin: String, number: u32, from: u64, length: usize, wait_ns: u64, here: bool) -> List<u8> ! Refused {
+        let one = try self.is_there(plugin, number, wait_ns, here)
+        return match read_part(one.at, from, length) {
+            ok(bytes) => bytes,
+            err(e) => fail Refused { status: STATUS_IO_ERROR, why: "{one.path}: {e}" },
+        }
+    }
+
+    /// Lets go of a file, whose copy goes too, and says whether there was one.
+    pub fn close(mut self, plugin: String, number: u32) -> i32 {
+        var mine = self.open.remove(plugin.copy()) else return STATUS_BAD_HANDLE
+        let one = mine.remove(number)
+        if not mine.is_empty() { self.open.insert(plugin.copy(), mine) }
+        let gone = one else return STATUS_BAD_HANDLE
+        self.let_go(gone)
+        return STATUS_OK
+    }
+
+    fn let_go(mut self, one: own Reading) {
+        var gone = one
+        self.bytes -= gone.size
+        if let back = gone.back.take() { self.late.push((gone.at.copy(), back)) } else if let err(_) = remove_file(gone.at) {}
+    }
+
+    /// Removes the copies that were let go of before they were there.
+    pub fn clear_late(mut self) {
+        if self.late.is_empty() { return }
+        var still = List<(String, Receiver<String?>)>()
+        while let (at, back) = self.late.pop() {
+            var waits = back
+            if waits.next() == none { still.push((at, waits)) } else if let err(_) = remove_file(at) {}
+        }
+        self.late = still
+    }
+
+    /// Closes all that the plugin has open.
+    pub fn drop_plugin(mut self, plugin: String) {
+        var mine = self.open.remove(plugin.copy()) else return
+        var numbers = List<u32>()
+        for (number, _) in mine { numbers.push(number) }
+        for number in numbers {
+            if let one = mine.remove(number) { self.let_go(one) }
+        }
+    }
+
+    /// The plugins that have files open, for a server that stops or hands its files on.
+    pub fn close_all(mut self) {
+        var ids = List<String>()
+        for (id, _) in self.open { ids.push(id.copy()) }
+        for id in ids { self.drop_plugin(id) }
+        // The thread ends with the last of what it was asked for.
+        self.to = none
+        if let t = self.thread.take() { t.join() }
+        self.clear_late()
+    }
+}
