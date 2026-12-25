@@ -18,7 +18,9 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | On Paper | In a converted plugin | What the same would take |
 | --- | --- | --- |
 | A player has places 41 and 42 for what's worn on the body and for a saddle, and keeps what a plugin puts there. | They're there and always empty. | The server having those two for players. |
-| `getItem` of an inventory a plugin made gives another object for the same place each time. | It gives the same one until something else is there. Both change what's in the inventory. | Another object for each call, of which a menu's listeners make a lot. |
+| `getItem` of an inventory a plugin made gives another object for the same place each time. Of two for the same place, `setType(AIR)` empties only the one it's called on. | It gives the same one until something else is there. Both change what's in the inventory. | Another object for each call, of which a menu's listeners make a lot. |
+| An item a plugin got from a slot and keeps is the slot's own: when the game uses the last of it or a player moves it away, it becomes air, and it has what a command enchants it with. | It follows how many there are and how worn it is, from one call of the plugin's to the next. When it's used up or moved away it stays as it was, and it doesn't follow an enchantment. What the plugin changes on it then doesn't go to the slot. | The server knowing its stacks one from another, instead of by what they are. |
+| An item a plugin keeps from a slot isn't what a command puts there in its place, even one of the same kind. | If the new one differs only in how many there are or how worn it is, it's taken for the same. | The same. |
 | An inventory made of the type `CRAFTER` is shown in a menu of 10 slots, whose last is what would come out. | It's shown with its 9, and what comes out is nowhere, as nothing does. | A second inventory around the plugin's for as long as it's shown. |
 | `MenuType.JUKEBOX` opens a chest's menu of 27 slots. | It has the one slot a jukebox has. | Somebody who wants it. |
 | Textures count as signed when Mojang's key says so. | They do when the signature is as long as Mojang's are. | Mojang's key and RSA with SHA-1. |
@@ -125,6 +127,8 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | CraftEngine downloads about 90 libraries as it runs, from a list in a file of its own, and makes classes with ASM and Byte Buddy. | The libraries aren't there and no class is made, so it doesn't enable. | Reading that file, and writing by hand in Calx what the classes it makes do. A converted plugin never makes code as it runs. |
 | InteractiveChat's add-on for DiscordSRV asks its author's site which libraries to download. | They aren't there, so what needs them fails. The converter asks no such site. | A list in the plugin's jar, or the jars themselves given with `--libraries`. |
 | A plugin with `libraries` in its `plugin.yml`, as DonateCase, has `Loading 4 libraries... please wait` in the log as it's loaded, and a `Loaded library` line for each. | The converter has put them in the bundle, so nothing is loaded and nothing is said of it. | Nothing: no library is downloaded as the server starts. |
+| libby finds out what a library needs as the server starts, with a jar of Maven's resolver it downloads. | It gets what the converter found when the plugin was converted. For a library the converter didn't look at, the log names it and nothing more is loaded for it. | Nothing: a converted plugin can't run a jar it downloads. |
+| A plugin that downloads a library whose version ends in `-SNAPSHOT` has the newest build at each start. | It has the build there was when it was converted, which the converter names. Once there's a newer one, the plugin goes on with the classes it has or doesn't find them, and the log says so. | Converting it again. |
 
 ## Databases
 

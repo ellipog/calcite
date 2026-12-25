@@ -48,6 +48,10 @@ const MOST_MOVES: usize = 3
 const MOST_WAITS: u32 = 6
 const LONGEST_WAIT: i64 = 60
 
+/// How a version ends whose file its author can put another in the place of, and what says which there is now.
+const SNAPSHOT: str = "-SNAPSHOT"
+const METADATA: str = "maven-metadata.xml"
+
 /// One version of a library.
 pub struct Artifact {
     pub group: String
@@ -82,6 +86,8 @@ pub struct Got {
     pub bytes: List<u8>
     pub host: String
     pub sum: String
+    /// Which build of a snapshot it is, such as `1.2.1-20260920.125005-15`, or nothing.
+    pub build: String = ""
 }
 
 /// The library `text` names, as `libraries` in `plugin.yml` and Maven's own tools write it:
@@ -117,6 +123,21 @@ impl Artifact {
         return "{self.group}:{self.name}:{self.version}{if self.classifier.is_empty() { "" } else { ":" }}{self.classifier}"
     }
 
+    /// Where the build `build` of its jar is, or the jar itself where that's nothing.
+    pub fn address_of(self, host: String, build: String) -> String {
+        return if build.is_empty() { self.address(host) } else { "{host}/{self.folder()}/{self.built(self.jar_name(), build)}" }
+    }
+
+    // Whether its author can put another file in its place.
+    fn is_snapshot(self) -> bool {
+        return self.version.ends_with(SNAPSHOT)
+    }
+
+    // The name of its file `name` in the build `build`.
+    fn built(self, name: String, build: String) -> String {
+        return "{self.name}-{build}{name[self.name.len() + 1 + self.version.len()..]}"
+    }
+
     // What two versions of it have in common.
     fn key(self) -> String {
         return "{self.group}:{self.name}:{self.classifier}"
@@ -143,6 +164,8 @@ pub struct Store {
     instead: String
     /// The POMs read so far.
     poms: Map<String, Element> = Map()
+    /// The builds of snapshots that the repositories have, by the repository and the library.
+    builds: Map<String, String> = Map()
     /// The repositories a POM can be in, in order.
     hosts: List<String>
     /// Whether it's for what plugins download themselves, and if so, whether only what's here already
@@ -301,9 +324,54 @@ impl Store {
         return try self.file(a, a.jar_name(), hosts, sums, MOST_JAR)
     }
 
-    /// Whether the jar of `a` is here already.
+    /// Whether the jar of `a` is here already. Of a snapshot nobody knows without asking.
     pub fn has_jar(self, a: Artifact, sums: List<String>) -> bool {
-        return self.hosts.any(|h| kept(self.place(a, a.jar_name(), h), sums) != none)
+        return not a.is_snapshot() and self.hosts.any(|h| kept(self.place(a, a.jar_name(), h), sums) != none)
+    }
+
+    /// Whether `a` only says what it needs, and has no jar anywhere.
+    pub fn has_no_jar(mut self, a: Artifact) -> bool {
+        let ok(doc) = self.pom(a) else return false
+        return text_of(doc, "packaging") == "pom"
+    }
+
+    // The build of the snapshot `a` that `host` has now, or nothing if it has it under its plain name. It's in a file
+    // beside it, and the one libby takes is the newest: what's in `snapshot` there.
+    fn build_of(mut self, a: Artifact, host: String) -> String ! Error {
+        let key = "{host} {a.group}:{a.name}:{a.version}"
+        if let had = self.builds.find(key) {
+            return had.copy()
+        }
+        let at = self.place(a, METADATA, host)
+        var bytes = kept(at, [])
+        if not self.is_offline {
+            match self.fetched("{host}/{a.folder().replace("+", "%2B")}/{METADATA}", host, "{a.folder()}/{METADATA}", MOST_POM) {
+                ok(now) => {
+                    _ = try self.keep(at, now)
+                    bytes = some(now)
+                },
+                err(e) => {
+                    if is_not_there("{e}") {
+                        bytes = none
+                    } else if bytes == none {
+                        fail e
+                    }
+                },
+            }
+        }
+        let build = if let text = String.from_utf8(bytes ?? []) { newest_build(a.version, text) } else { String() }
+        self.builds.insert(key, build.copy())
+        return build
+    }
+
+    // Puts a file where it's kept, with its SHA-256 beside it, which it gives.
+    fn keep(self, at: String, bytes: List<u8>) -> String ! Error {
+        let sum = hex(sha256(bytes))
+        try make_dir_all(path.parent_dir(at) ?? self.folder.copy())
+        try write(part_of(at), bytes)
+        try rename(part_of(at), at)
+        try write_text("{at}.sha256", "{sum}\n")
+        return sum
     }
 
     // Where a file is kept. What another repository has under a name can be another file.
@@ -316,19 +384,31 @@ impl Store {
         if self.folder.is_empty() {
             fail "there's no folder to keep {a.shown()} in, which the plugin uses: set JAR2CALCITE_CACHE to one"
         }
+        // What it's called in each repository, where it's a snapshot, with the build.
+        var names: List<(String, String)> = []
+        var why = String()
         for host in hosts {
-            if let had = kept(self.place(a, name, host), sums) {
+            var build = String()
+            if a.is_snapshot() {
+                match self.build_of(a, host) {
+                    ok(b) => build = b,
+                    err(e) => why = "{a.shown()}: {e}",
+                }
+            }
+            names.push((if build.is_empty() { name.copy() } else { a.built(name, build) }, build))
+        }
+        for (i, host) in hosts.enumerate() {
+            if let had = kept(self.place(a, names[i].0, host), sums) {
                 let sum = hex(sha256(had))
-                return Got { bytes: had, host: host.copy(), sum: sum }
+                return Got { bytes: had, host: host.copy(), sum: sum, build: names[i].1.copy() }
             }
         }
         if self.is_offline {
             fail "{a.shown()}: it isn't in {self.folder}, {NOT_ASKED}"
         }
-        var why = String()
-        for host in hosts {
-            match self.download(a, name, host, sums, most) {
-                ok(got) => return got,
+        for (i, host) in hosts.enumerate() {
+            match self.download(a, names[i].0, host, sums, most) {
+                ok(got) => return Got { bytes: got.bytes, host: got.host, sum: got.sum, build: names[i].1.copy() },
                 err(e) => {
                     // Of several, one that has another file or doesn't answer says more than one that hasn't got it.
                     if why.is_empty() or (is_not_there(why) and not is_not_there("{e}")) {
@@ -357,11 +437,7 @@ impl Store {
                 fail "{a.shown()}: what came isn't what {host} says it is by its checksum. Try again"
             }
         }
-        let at = self.place(a, name, host)
-        try make_dir_all(path.parent_dir(at) ?? self.folder.copy())
-        try write(part_of(at), bytes)
-        try rename(part_of(at), at)
-        try write_text("{at}.sha256", "{got}\n")
+        _ = try self.keep(self.place(a, name, host), bytes)
         return Got { bytes: bytes, host: host.copy(), sum: got }
     }
 
@@ -703,6 +779,18 @@ pub fn about_by_own_pom(a: Artifact, pom: String) -> Resolved {
     return Resolved { artifact: a.copy(), licences: m.licences.copy(), about: m.about() }
 }
 
+// What the build is called that a snapshot's `maven-metadata.xml` says is the newest of `version`, or nothing.
+fn newest_build(version: String, text: String) -> String {
+    let ok(doc) = parse_xml(text) else return ""
+    let now = doc.find("versioning/snapshot") else return ""
+    let time = text_of(now, "timestamp")
+    let number = text_of(now, "buildNumber")
+    if now.find("localCopy") != none or not is_name(time) or not is_name(number) {
+        return ""
+    }
+    return "{version.trim_suffix(SNAPSHOT)}-{time}-{number}"
+}
+
 /// How the message starts where a repository hasn't got a file.
 pub const NOT_THERE: str = "it isn't there"
 const NOT_ASKED: str = "and nothing is downloaded with --no-downloads"
@@ -905,6 +993,19 @@ fn nothing_is_asked_on_the_users_own_network() {
     var offline = store_at(nowhere).for_downloads([CENTRAL], true)
     let err(why) = offline.own_jar(a, []) else panic("it asks nobody")
     assert("{why}".contains("--no-downloads"), "{why}")
+}
+
+@test
+fn a_snapshot_is_the_newest_build_there_is() {
+    let now = "<metadata><versioning><snapshot><timestamp>20260920.125005</timestamp><buildNumber>15</buildNumber></snapshot></versioning></metadata>"
+    let a = artifact("org.free:tool:jar:all:1.2-SNAPSHOT")!
+    let build = newest_build(a.version, now)
+    assert(build == "1.2-20260920.125005-15", build)
+    assert(a.is_snapshot() and a.address_of("https://repo.example.org", build) == "https://repo.example.org/org/free/tool/1.2-SNAPSHOT/tool-1.2-20260920.125005-15-all.jar", a.address_of("https://repo.example.org", build))
+    assert(a.built(a.jar_name(), "1") == "tool-1-all.jar" and a.built(a.pom_name(), "1") == "tool-1.pom", "its other files")
+    for text in [String(), String("<metadata/>"), now.replace("15<", "../15<"), now.replace("<snapshot>", "<snapshot><localCopy>true</localCopy>")] {
+        assert(newest_build(a.version, text).is_empty(), "no build in {text}")
+    }
 }
 
 @test
