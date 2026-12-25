@@ -1,0 +1,352 @@
+/// A converted plugin that makes backups of a world of 50 MiB while a player is on (D3000, CAL-2839). On a thread of its own
+/// it gives way to the server, whatever it reads the files with, and what it reads is whole though blocks change and the
+/// world is saved meanwhile. On the server's thread it's done in one call. A hot restart in the middle of a backup ends it,
+/// and the next one is complete.
+module test.plugin_java_world_files
+
+import server.log.{Entry}
+import std.fs.{Kind, exists, list, make_dir_all, read, remove_dir_all, temp_dir, walk, write}
+import std.path.{join}
+import std.time.{Instant}
+import std.zip.{Zip}
+import storage.region.{stored_in, unpack}
+import storage.regions.{read_root}
+import test.support.java_class.{jar_of}
+import test.support.java_lines.{class_text}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.pos.{ChunkPos}
+
+/// How many large files the world has, and how large each is.
+const LARGE: usize = 6
+const LARGE_SIZE: usize = 8388608
+
+const MAIN: str = #"
+known class probe/Packer java/lang/Object java/lang/Runnable
+known probe/Packer.<init>(Ljava/io/File;Ljava/io/File;ILjava/util/logging/Logger;)V
+command zip
+  getDataFolder().mkdirs()
+  Thread t = new Thread(new Packer(new File(Bukkit.getWorldContainer(), "world"), new File(getDataFolder(), "zip.zip"), 0, getLogger()))
+  t.start()
+command tree
+  Thread t = new Thread(new Packer(new File(Bukkit.getWorldContainer(), "world"), new File(getDataFolder(), "tree"), 1, getLogger()))
+  t.start()
+command now
+  Packer p = new Packer(new File(Bukkit.getWorldContainer(), "world"), new File(getDataFolder(), "now"), 1, getLogger())
+  p.run()
+"#
+
+/// Way 0 packs a folder into an archive with `Files.walk` and `Files.copy` into its stream. Way 1 copies it file by file
+/// with `Files.walkFileTree`, whose visitor this is.
+const PACKER: str = #"
+class probe/Packer extends java/nio/file/SimpleFileVisitor implements java/lang/Runnable
+field from Ljava/nio/file/Path;
+field to Ljava/nio/file/Path;
+field way I
+field log Ljava/util/logging/Logger;
+field count I
+method <init> (Ljava/io/File;Ljava/io/File;ILjava/util/logging/Logger;)V public
+aload_0
+invokespecial java/nio/file/SimpleFileVisitor.<init> ()V
+aload_0
+aload_1
+invokevirtual java/io/File.toPath ()Ljava/nio/file/Path;
+putfield probe/Packer.from Ljava/nio/file/Path;
+aload_0
+aload_2
+invokevirtual java/io/File.toPath ()Ljava/nio/file/Path;
+putfield probe/Packer.to Ljava/nio/file/Path;
+aload_0
+iload_3
+putfield probe/Packer.way I
+aload_0
+aload 4
+putfield probe/Packer.log Ljava/util/logging/Logger;
+return
+end
+method run ()V public
+label top
+aload_0
+getfield probe/Packer.way I
+ifeq zips
+aload_0
+invokevirtual probe/Packer.tree ()V
+goto told
+label zips
+aload_0
+invokevirtual probe/Packer.zip ()V
+label told
+aload_0
+getfield probe/Packer.log Ljava/util/logging/Logger;
+aload_0
+getfield probe/Packer.count I
+concat (I)Ljava/lang/String; "packed @ files
+invokevirtual java/util/logging/Logger.info (Ljava/lang/String;)V
+return
+label bad
+astore_1
+aload_0
+getfield probe/Packer.log Ljava/util/logging/Logger;
+aload_1
+concat (Ljava/lang/Throwable;)Ljava/lang/String; "failed: @
+invokevirtual java/util/logging/Logger.info (Ljava/lang/String;)V
+return
+catch top bad bad java/lang/Throwable
+end
+method tree ()V public
+aload_0
+getfield probe/Packer.from Ljava/nio/file/Path;
+aload_0
+invokestatic java/nio/file/Files.walkFileTree (Ljava/nio/file/Path;Ljava/nio/file/FileVisitor;)Ljava/nio/file/Path;
+pop
+return
+end
+method visitFile (Ljava/lang/Object;Ljava/nio/file/attribute/BasicFileAttributes;)Ljava/nio/file/FileVisitResult; public
+aload_1
+checkcast java/nio/file/Path
+astore_3
+aload_0
+getfield probe/Packer.to Ljava/nio/file/Path;
+aload_0
+getfield probe/Packer.from Ljava/nio/file/Path;
+aload_3
+invokeinterface java/nio/file/Path.relativize (Ljava/nio/file/Path;)Ljava/nio/file/Path;
+invokeinterface java/nio/file/Path.resolve (Ljava/nio/file/Path;)Ljava/nio/file/Path;
+astore 4
+aload 4
+invokeinterface java/nio/file/Path.getParent ()Ljava/nio/file/Path;
+iconst_0
+anewarray java/nio/file/attribute/FileAttribute
+invokestatic java/nio/file/Files.createDirectories (Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;
+pop
+aload_3
+aload 4
+iconst_0
+anewarray java/nio/file/CopyOption
+invokestatic java/nio/file/Files.copy (Ljava/nio/file/Path;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)Ljava/nio/file/Path;
+pop
+aload_0
+dup
+getfield probe/Packer.count I
+iconst_1
+iadd
+putfield probe/Packer.count I
+getstatic java/nio/file/FileVisitResult.CONTINUE Ljava/nio/file/FileVisitResult;
+areturn
+end
+method zip ()V public
+new java/util/zip/ZipOutputStream
+dup
+new java/io/FileOutputStream
+dup
+aload_0
+getfield probe/Packer.to Ljava/nio/file/Path;
+invokeinterface java/nio/file/Path.toFile ()Ljava/io/File;
+invokespecial java/io/FileOutputStream.<init> (Ljava/io/File;)V
+invokespecial java/util/zip/ZipOutputStream.<init> (Ljava/io/OutputStream;)V
+astore_1
+aload_0
+getfield probe/Packer.from Ljava/nio/file/Path;
+iconst_0
+anewarray java/nio/file/FileVisitOption
+invokestatic java/nio/file/Files.walk (Ljava/nio/file/Path;[Ljava/nio/file/FileVisitOption;)Ljava/util/stream/Stream;
+invokeinterface java/util/stream/Stream.iterator ()Ljava/util/Iterator;
+astore_2
+label next
+aload_2
+invokeinterface java/util/Iterator.hasNext ()Z
+ifeq over
+aload_2
+invokeinterface java/util/Iterator.next ()Ljava/lang/Object;
+checkcast java/nio/file/Path
+astore_3
+aload_3
+iconst_0
+anewarray java/nio/file/LinkOption
+invokestatic java/nio/file/Files.isRegularFile (Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z
+ifeq next
+aload_1
+new java/util/zip/ZipEntry
+dup
+aload_0
+getfield probe/Packer.from Ljava/nio/file/Path;
+aload_3
+invokeinterface java/nio/file/Path.relativize (Ljava/nio/file/Path;)Ljava/nio/file/Path;
+invokevirtual java/lang/Object.toString ()Ljava/lang/String;
+invokespecial java/util/zip/ZipEntry.<init> (Ljava/lang/String;)V
+invokevirtual java/util/zip/ZipOutputStream.putNextEntry (Ljava/util/zip/ZipEntry;)V
+aload_3
+aload_1
+invokestatic java/nio/file/Files.copy (Ljava/nio/file/Path;Ljava/io/OutputStream;)J
+pop2
+aload_1
+invokevirtual java/util/zip/ZipOutputStream.closeEntry ()V
+aload_0
+dup
+getfield probe/Packer.count I
+iconst_1
+iadd
+putfield probe/Packer.count I
+goto next
+label over
+aload_1
+invokevirtual java/util/zip/ZipOutputStream.close ()V
+return
+end
+endclass
+"#
+
+// So many bytes that don't get much smaller.
+fn noise(count: usize, seed: u32) -> List<u8> {
+    var x = seed
+    var out: List<u8> = []
+    while out.len() < count {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 17)
+        x = x ^ (x << 5)
+        out.push(u8.wrap(x))
+    }
+    return out
+}
+
+// Every file in a folder, by its path there.
+fn all_in(folder: String) -> SortedMap<String, List<u8>> {
+    var out = SortedMap<String, List<u8>>()
+    for e in walk(folder)! {
+        if e.kind == Kind.File { out.insert(e.path[folder.len() + 1..].copy(), read(e.path)!) }
+    }
+    return out
+}
+
+// How many chunks a region file has, all of which can be read.
+fn chunks_in(what: String, bytes: List<u8>) -> usize {
+    var count: usize = 0
+    for i in 0usize..1024 {
+        let stored = stored_in(bytes, i) else continue
+        var lines = List<Entry>()
+        let ok(some(payload)) = unpack(ChunkPos { x: i32.wrap(i % 32), z: i32.wrap(i / 32) }, stored, mut lines) else panic("{what}: chunk {i} is torn")
+        if let err(_) = read_root(payload) { panic("{what}: chunk {i} can't be read") }
+        count += 1
+    }
+    return count
+}
+
+// Ticks until the plugin says how it went, with blocks that change and the world saved every second tick if `busy`. Gives
+// how many ticks that took, and how long the longest did, in milliseconds.
+fn packs(s: mut Server, what: str, busy: bool) -> (i32, u64) {
+    let from = s.whole.len()
+    var longest: u64 = 0
+    for n in 0..4000 {
+        if busy {
+            s.rig.console_fast("setblock {n % 24 - 12} 90 {n / 24 % 24 - 12} {if n % 2 == 0 { "stone" } else { "gold_block" }}")
+            if n % 2 == 0 { s.rig.console_fast(if n % 4 == 0 { "save-all flush" } else { "save-all" }) }
+        }
+        let began = unsafe { Instant.now() }
+        s.rig.tick()
+        longest = longest.max(unsafe { Instant.now() }.nanos_since(began) / 1000000)
+        s.listen()
+        for l in s.whole[from..] {
+            if l.contains("failed: ") { panic("{what}: {l}") }
+            if l.contains("packed ") { return (n + 1, longest) }
+        }
+    }
+    panic("{what}: nothing in 4000 ticks: {s.whole[from..]}")
+}
+
+// That the plugin's copy has all of the world, as it was before if nobody has written to that file since.
+fn complete(what: str, got: SortedMap<String, List<u8>>, was: SortedMap<String, List<u8>>, still: bool) {
+    for (path, bytes) in was {
+        // The game writes a player's data and the world's own as well, whole each time.
+        let its = got.find(path) else panic("{what}: {path} isn't in it")
+        let is_games = path.ends_with(".mca") and not path.contains("r.4")
+        if still or path.contains("r.4") { assert(its == bytes, "{what}: {path} has other bytes, {its.len()} and not {bytes.len()}") }
+        if is_games { assert(chunks_in("{what}: {path}", its) >= chunks_in("the world's {path}", bytes), "{what}: {path} has fewer chunks") }
+    }
+}
+
+fn unzipped(at: String) -> SortedMap<String, List<u8>> {
+    let zip = Zip.open(read(at)!)!
+    var out = SortedMap<String, List<u8>>()
+    for e in zip.entries() { out.insert(e.name.copy(), zip.read_named(e.name)!) }
+    return out
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let kept = join(dir.copy(), "plugins/Backup")
+    let world = join(dir.copy(), "world")
+    make_dir_all(kept.copy())!
+    let jar = join(dir.copy(), "backup.jar")
+    write(jar.copy(), jar_of("{class_text("Backup", MAIN)}{PACKER}"))!
+    _ = convert(calx, [jar], join(dir.copy(), "plugins/backup.calcite"))
+
+    var s = Server.start(dir.copy(), plugins: 1, saves: true)
+    let ann = s.join("Ann")
+    s.rig.console("give Ann emerald 5")
+    s.rig.console("fill -8 80 -8 8 84 8 stone")
+    s.rig.console("save-all flush")
+    // Regions that nobody is near, so the server leaves them alone.
+    let regions = join(world.copy(), "dimensions/minecraft/overworld/region")
+    for i in 0..LARGE { write(join(regions.copy(), "r.4{i}.40.mca"), noise(LARGE_SIZE, u32.wrap(i) + 7))! }
+
+    // A thread of its own, in a world that stands still and in one that doesn't.
+    s.rig.console("save-off")
+    s.rig.console("save-all flush")
+    s.rig.tick()
+    let still = all_in(world.copy())
+    _ = s.run(ann, "tree")
+    let (ticks, longest) = packs(mut s, "file by file", false)
+    println("{still.len()} files, one by one: {ticks} ticks, the longest {longest} ms")
+    complete("file by file", all_in(join(kept.copy(), "tree")), still, true)
+    assert(ticks >= i32.wrap(LARGE), "it's done in {ticks} ticks, so it didn't give way")
+    s.rig.console("save-on")
+
+    _ = s.run(ann, "zip")
+    let (more, slowest) = packs(mut s, "in an archive", true)
+    println("in an archive, while the world is saved: {more} ticks, the longest {slowest} ms")
+    complete("in an archive", unzipped(join(kept.copy(), "zip.zip")), still, false)
+    assert(more >= i32.wrap(LARGE * LARGE_SIZE / 262144), "it's done in {more} ticks, so it didn't give way")
+
+    // On the server's thread it's one call, with twice as many bytes as another plugin may have in a tick.
+    s.rig.console("save-off")
+    s.rig.console("save-all flush")
+    s.rig.tick()
+    let now = all_in(world.copy())
+    _ = s.run(ann, "now")
+    let (one, held) = packs(mut s, "at once", false)
+    println("on the server's thread: {one} ticks, {held} ms")
+    complete("at once", all_in(join(kept.copy(), "now")), now, true)
+    s.rig.console("save-on")
+
+    // A hot restart in the middle of a backup, and then one that fails. The plugin starts again each time, and what it had
+    // open is closed. The next backup is complete.
+    for fails in [false, true] {
+        _ = s.run(ann, "zip")
+        for _ in 0..20 { s.rig.tick() }
+        if fails {
+            _ = s.hand_over()
+            s.rig.server.unseal_world()
+            s.rig.server.requeue_unsent(s.rig.net)
+        } else { s = s.restarted(dir.copy()) }
+        for _ in 0..100 { s.rig.tick() }
+        s.listen()
+        let was = all_in(world.copy())
+        _ = s.run(ann, "zip")
+        let (after, _) = packs(mut s, "after a restart", false)
+        println("after a restart that {if fails { "failed" } else { "didn't fail" }}: {after} ticks")
+        complete("after a restart", unzipped(join(kept.copy(), "zip.zip")), was, false)
+    }
+    assert(s.faults.is_empty(), "faults: {s.faults}")
+    let copies = join(dir.copy(), "cache/world-reads")
+    s.rig.tick()
+    assert(not exists(copies) or list(copies)!.is_empty(), "copies are left")
+    s.all_well()
+    s.stop()
+    remove_dir_all(dir)!
+    println("ok")
+}
