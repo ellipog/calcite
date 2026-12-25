@@ -7,7 +7,7 @@ description: A ABI de plugins calcite_v1, gerada a partir de sua única definiç
 
 Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
 
-Versão 1.24, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). O projeto está em [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Versão 1.26, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). O projeto está em [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 A ABI estável e plana entre o Calcite e seus plugins. Plugins nativos usam a tabela do host recebida em `calcite_v1_bind`; plugins WASM importam as mesmas funções do módulo `calcite_v1`. Os argumentos são valores simples de C e WASM: inteiros, valores de ponto flutuante, identificadores de 64 bits, um token de contexto e pares de ponteiro e comprimento na memória do próprio plugin.
 
@@ -166,7 +166,7 @@ O plugin solicita capacidades em `plugin.toml`. Por padrão, recebe todas elas, 
 | `files` | 7 | sim | Lê e grava arquivos na pasta do próprio plugin. |
 | `sqlite` | 8 | sim | Usa o banco de dados SQLite do próprio plugin. |
 | `registries` | 9 | não | Registra conteúdo personalizado, o que altera os mundos salvos e o que os clientes precisam conhecer. |
-| `providers` | 10 | não | Encapsula ou substitui um sistema de jogo. |
+| `providers` | 10 | não | Encapsula ou substitui um sistema de jogo. Com `require-trusted-plugins=true`, o sim de um provedor de permissões a um comando do Minecraft só conta se o plugin também tiver `session_op`, e o não sempre conta. |
 | `dynamic_worlds` | 11 | não | Cria e descarrega mundos. |
 | `console` | 12 | não | Executa comandos como o console. |
 | `net_http` | 13 | não | Envia requisições HTTP e HTTPS a outros hosts. |
@@ -174,7 +174,7 @@ O plugin solicita capacidades em `plugin.toml`. Por padrão, recebe todas elas, 
 | `raw_packets` | 15 | não | Lê, altera e cancela os pacotes brutos enviados e recebidos pelos clientes, envia pacotes brutos e altera os handshakes. |
 | `auth` | 16 | não | Decide o login como provedor de autenticação. |
 | `modded_clients` | 17 | não | Registra canais de payload personalizado e tarefas de configuração, envia payloads personalizados, remapeia IDs de registros por conexão, registra itens sem `base` que só clientes com mods exibem, registra blocos que aparecem de outra forma para clientes vanilla e registra entidades cujas dimensões diferem das do seu `template` vanilla. |
-| `session_op` | 18 | não | Sobrescreve os níveis de operador dos jogadores conectados até a desconexão. Com `require-trusted-plugins=true`, requer concessão explícita, mesmo para plugins confiáveis. |
+| `session_op` | 18 | não | Sobrescreve os níveis de operador dos jogadores conectados até a desconexão. Com `require-trusted-plugins=true`, requer concessão explícita, mesmo para plugins confiáveis. Nesse caso, um provedor de permissões também precisa dela para que seu sim a um comando do Minecraft conte. |
 | `management_rpc` | 19 | não | Registra métodos na API JSON-RPC do servidor de gerenciamento. Os clientes os chamam com o segredo de gerenciamento. |
 | `moderation` | 20 | não | Lê, cria e remove condicionalmente banimentos de jogadores. |
 | `mine_as_player` | 21 | não | Solicita outras ações de mineração no modo sobrevivência depois que o jogador minera um bloco. Com `require-trusted-plugins=true`, requer concessão explícita, mesmo para plugins confiáveis. |
@@ -201,7 +201,7 @@ Um `plugin.wasm` que importe uma destas funções de `calcite_v1` precisa solici
 | `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities` |
 | `persistence` | `data_read`, `data_write`, `data_remove`, `player_data_read`, `player_data_write` |
 | `messaging` | `event_define`, `event_fire`, `message_send_plugin`, `service_export`, `service_lookup`, `service_call` |
-| `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix`, `player_set_prefix_layer`, `player_open_book`, `inventory_track_virtual`, `inventory_edit_virtual`, `inventory_close_virtual`, `inventory_set_virtual_title`, `player_set_skin`, `player_reset_skin` |
+| `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix`, `player_set_prefix_layer`, `player_open_book`, `inventory_track_virtual`, `inventory_edit_virtual`, `inventory_close_virtual`, `inventory_set_virtual_title`, `player_set_skin`, `player_reset_skin`, `inventory_set_virtual_interactive` |
 | `files` | `async_file` |
 | `sqlite` | `async_sql` |
 | `registries` | `registry_register`, `block_states_register`, `recipe_register` |
@@ -210,7 +210,7 @@ Um `plugin.wasm` que importe uma destas funções de `calcite_v1` precisa solici
 | `console` | `command_run_console` |
 | `net_http` | `async_http` |
 | `sockets` | `async_socket` |
-| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers`, `connection_clicks_by_item`, `connection_use_once`, `connection_resend` |
+| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers`, `connection_clicks_by_item`, `connection_use_once`, `connection_resend`, `connection_resend_chunk` |
 | `auth` | `auth_complete` |
 | `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `custom_payload_channel`, `pack_registry_send` |
 | `session_op` | `player_set_op_level`, `player_clear_op_level` |

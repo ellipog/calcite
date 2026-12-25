@@ -110,6 +110,7 @@ import world.attributes.{broken}
 import world.inventory.{Inventory}
 import world.menu.{Clicker, add_item, count_of, same_held_components}
 import world.blocks.{STATE_COUNT}
+import world.pos.{pack_chunk}
 import world.entity_facts.{PEACEFUL, SUMMON, types as type_facts}
 import world.item.{ItemStack, SentStack}
 import world.strict_stack.{strict_error}
@@ -1075,6 +1076,8 @@ fn inventory_grant(player: u64, sequence: i64, payload: List<u8>, selected: u32,
 
 /// A menu is bound to one session and one loaded instance. Only display
 /// slots are editable. Neither the cursor nor the player's bag is part of it.
+/// `put` and `take` have a bit for each slot players may put items into and
+/// take them out of. With neither, it's a menu of buttons.
 pub struct VirtualMenu {
     pub owner: u32
     pub epoch: u64
@@ -1083,6 +1086,15 @@ pub struct VirtualMenu {
     pub uuid: ProfileId
     pub size: i32
     pub revision: u64 = 0
+    pub put: u64 = 0
+    pub take: u64 = 0
+}
+
+impl VirtualMenu {
+    /// Whether players can move items in it.
+    pub fn interactive(self) -> bool {
+        return (self.put | self.take) != 0
+    }
 }
 
 pub enum VirtualMenuOp {
@@ -5747,6 +5759,27 @@ impl HostV1 for CoreHost {
         return leave(s, e, status)
     }
 
+    fn inventory_set_virtual_interactive(mut self, ctx: CtxToken, inventory: AbiHandle, put: u64, take: u64) -> i32 {
+        let (owner, epoch, _) = self.menu_grant() else return STATUS_DENIED
+        var s = unsafe { state_at(self.state) }
+        var e = s.value.changes()
+        for i in 0..e.value.virtual_inventories.len() {
+            if e.value.virtual_inventories[i].handle != inventory { continue }
+            if e.value.virtual_inventories[i].op != VirtualMenuOp.Open or e.value.virtual_inventories[i].creator != some((owner, epoch)) {
+                return leave(s, e, STATUS_DENIED)
+            }
+            var tracked = e.value.virtual_inventories[i].tracked else return leave(s, e, STATUS_CONFLICT)
+            // An anvil's own rules make its result and charge for it.
+            if e.value.virtual_inventories[i].menu == "minecraft:anvil" { return leave(s, e, STATUS_UNSUPPORTED) }
+            if (put | take) >> u64(e.value.virtual_inventories[i].slots.len()) != 0 { return leave(s, e, STATUS_BAD_ARGUMENT) }
+            tracked.put = put
+            tracked.take = take
+            e.value.virtual_inventories[i].tracked = some(tracked)
+            return leave(s, e, STATUS_OK)
+        }
+        return leave(s, e, STATUS_STALE_HANDLE)
+    }
+
     fn inventory_close_virtual(mut self, ctx: CtxToken, player: AbiHandle, view: i64) -> i32 {
         var unused = AbiHandle { raw: 0 }
         return self.queue_menu_change(player, view, VirtualMenuOp.Close, mut unused)
@@ -8745,6 +8778,23 @@ impl HostV1 for CoreHost {
         }
         if status == STATUS_OK {
             e.value.actions.resend = true
+        }
+        return leave(s, e, status)
+    }
+
+    fn connection_resend_chunk(mut self, ctx: CtxToken, connection: AbiHandle, chunk_x: i32, chunk_z: i32) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        var e = s.value.changes()
+        var status = s.value.play_setting(connection)
+        // The world ends 30,000,000 blocks out, as for `terrain_request`.
+        if status == STATUS_OK and (chunk_x < -1875000 or chunk_x >= 1875000 or chunk_z < -1875000 or chunk_z >= 1875000) {
+            status = STATUS_BAD_ARGUMENT
+        }
+        if status == STATUS_OK and not s.value.reserve(0) {
+            status = STATUS_BUDGET_EXCEEDED
+        }
+        if status == STATUS_OK {
+            e.value.actions.resend_chunks.push(pack_chunk(chunk_x, chunk_z))
         }
         return leave(s, e, status)
     }

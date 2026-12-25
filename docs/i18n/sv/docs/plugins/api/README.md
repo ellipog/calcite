@@ -7,7 +7,7 @@ description: Plugin-ABI:t calcite_v1, genererat från sin enda definition, plugi
 
 Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
 
-Version 1.24, från [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Designen finns i [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Version 1.26, från [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Designen finns i [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 Det stabila, platta ABI:t mellan Calcite och dess pluginer. Native pluginer når det genom värdtabellen som lämnas till `calcite_v1_bind`; WASM-pluginer importerar samma funktioner från modulen `calcite_v1`. Argument är bara vanliga C- och WASM-värden: heltal, flyttal, 64-bitarshandtag, en kontexttoken och par av pekare och längd in i pluginens eget minne.
 
@@ -166,7 +166,7 @@ En plugin begär behörigheter i `plugin.toml`. Som standard får den alla, utom
 | `files` | 7 | ja | Läsa och skriva filer i pluginens egen mapp. |
 | `sqlite` | 8 | ja | Använda pluginens egen SQLite-databas. |
 | `registries` | 9 | nej | Registrera eget innehåll, vilket ändrar sparade världar och vad klienterna måste känna till. |
-| `providers` | 10 | nej | Omsluta eller ersätta ett spelsystem. |
+| `providers` | 10 | nej | Omsluta eller ersätta ett spelsystem. Med `require-trusted-plugins=true` räknas en behörighetsleverantörs ja till ett av Minecrafts kommandon bara om pluginen också har `session_op`, medan ett nej alltid räknas. |
 | `dynamic_worlds` | 11 | nej | Skapa och ladda ur världar. |
 | `console` | 12 | nej | Köra kommandon som konsolen. |
 | `net_http` | 13 | nej | Göra HTTP- och HTTPS-förfrågningar till andra värdar. |
@@ -174,7 +174,7 @@ En plugin begär behörigheter i `plugin.toml`. Som standard får den alla, utom
 | `raw_packets` | 15 | nej | Läsa, ändra och avbryta de råa paket som klienter skickar och får, skicka råa paket och ändra handskakningar. |
 | `auth` | 16 | nej | Avgöra inloggningar som autentiseringsleverantör. |
 | `modded_clients` | 17 | nej | Registrera egna payload-kanaler och konfigurationsuppgifter, skicka egna payloads, mappa om register-id:n per anslutning, registrera föremål utan `base`, som bara en moddad klient visar, registrera block som en vanilla-klient skulle visas på ett annat sätt än servern har dem, och registrera entiteter vars mått skiljer sig från deras vanilla-`template`. |
-| `session_op` | 18 | nej | Åsidosätta inloggade spelares operatörsnivåer tills de kopplar från. Med `require-trusted-plugins=true` krävs en uttrycklig tilldelning, även för betrodda pluginer. |
+| `session_op` | 18 | nej | Åsidosätta inloggade spelares operatörsnivåer tills de kopplar från. Med `require-trusted-plugins=true` krävs en uttrycklig tilldelning, även för betrodda pluginer. Där behöver även en behörighetsleverantör den för att dess ja till ett av Minecrafts kommandon ska räknas. |
 | `management_rpc` | 19 | nej | Registrera metoder i hanteringsserverns JSON-RPC-API, som dess klienter anropar med hanteringshemligheten. |
 | `moderation` | 20 | nej | Läsa, skapa och villkorligt ta bort bannlysningar av spelare. |
 | `mine_as_player` | 21 | nej | Begära ytterligare brytningsåtgärder i överlevnad efter att en spelare brutit ett block. Med `require-trusted-plugins=true` krävs en uttrycklig tilldelning, även för betrodda pluginer. |
@@ -201,7 +201,7 @@ En `plugin.wasm` som importerar någon av de här `calcite_v1`-funktionerna mås
 | `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities` |
 | `persistence` | `data_read`, `data_write`, `data_remove`, `player_data_read`, `player_data_write` |
 | `messaging` | `event_define`, `event_fire`, `message_send_plugin`, `service_export`, `service_lookup`, `service_call` |
-| `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix`, `player_set_prefix_layer`, `player_open_book`, `inventory_track_virtual`, `inventory_edit_virtual`, `inventory_close_virtual`, `inventory_set_virtual_title`, `player_set_skin`, `player_reset_skin` |
+| `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix`, `player_set_prefix_layer`, `player_open_book`, `inventory_track_virtual`, `inventory_edit_virtual`, `inventory_close_virtual`, `inventory_set_virtual_title`, `player_set_skin`, `player_reset_skin`, `inventory_set_virtual_interactive` |
 | `files` | `async_file` |
 | `sqlite` | `async_sql` |
 | `registries` | `registry_register`, `block_states_register`, `recipe_register` |
@@ -210,7 +210,7 @@ En `plugin.wasm` som importerar någon av de här `calcite_v1`-funktionerna mås
 | `console` | `command_run_console` |
 | `net_http` | `async_http` |
 | `sockets` | `async_socket` |
-| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers`, `connection_clicks_by_item`, `connection_use_once`, `connection_resend` |
+| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers`, `connection_clicks_by_item`, `connection_use_once`, `connection_resend`, `connection_resend_chunk` |
 | `auth` | `auth_complete` |
 | `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `custom_payload_channel`, `pack_registry_send` |
 | `session_op` | `player_set_op_level`, `player_clear_op_level` |

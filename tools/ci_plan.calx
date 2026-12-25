@@ -263,7 +263,7 @@ fn inline_tests_affected(repo_dir: String, g: Graph, affected: Set<String>) -> b
 }
 
 fn is_global_trigger(p: String) -> bool {
-    return p == ".github/workflows/rig.yml" or p == ".github/workflows/rig-deep.yml" or p == ".github/calx-min-commit" or p == ".github/actions/setup-calx/action.yml" or p == ".github/actions/restore-ci-tools/action.yml" or p == ".github/actions/windows-calx-toolchain/action.yml" or p == ".github/actions/windows-calx-toolchain/install.sh" or p == ".github/actions/retry-test-shard.sh" or p == ".github/actions/test-retry-test-shard.calx" or p == ".github/actions/pr-plan/action.yml" or p == ".github/actions/test-inputs/action.yml" or p == ".github/actions/build-release.sh" or p == "tools/ci_plan.calx" or p == "tools/ci_suite_groups.calx" or p == "tools/test_weights.calx" or p == "tools/build_plugin_fixtures.calx" or p == "tools/ci_cc.calx" or p == "tools/clx585.calx" or p == "tools/clx585_retry.calx" or p == "tools/repo.calx" or p == "src/test/run.calx" or p == "oracle/versions.json" or p == "tools/run_rig_tests.calx" or p == "tools/run_inline_tests.calx"
+    return p == ".github/workflows/rig.yml" or p == ".github/workflows/rig-deep.yml" or p == ".github/calx-min-commit" or p == ".github/actions/setup-calx/action.yml" or p == ".github/actions/restore-ci-tools/action.yml" or p == ".github/actions/windows-calx-toolchain/action.yml" or p == ".github/actions/windows-calx-toolchain/install.sh" or p == ".github/actions/retry-test-shard.sh" or p == ".github/actions/test-retry-test-shard.calx" or p == ".github/actions/pr-plan/action.yml" or p == ".github/actions/known-labels.sh" or p == ".github/actions/test-inputs/action.yml" or p == ".github/actions/build-release.sh" or p == "tools/ci_plan.calx" or p == "tools/ci_suite_groups.calx" or p == "tools/test_weights.calx" or p == "tools/build_plugin_fixtures.calx" or p == "tools/ci_cc.calx" or p == "tools/clx585.calx" or p == "tools/clx585_retry.calx" or p == "tools/repo.calx" or p == "src/test/run.calx" or p == "oracle/versions.json" or p == "tools/run_rig_tests.calx" or p == "tools/run_inline_tests.calx"
 }
 
 /// The test a fixture beside it belongs to: `src/test/<stem>.json` is `test.<stem>`'s, where
@@ -1288,6 +1288,10 @@ fn plan_code_changes(repo_dir: String, g: Graph, changed: List<String>, base: St
         }
         if is_thread_names_path(p) {
             changed_mods.insert(String("test.thread_names"))
+        }
+        if p == "src/server/network.calx" {
+            // It reads `Network.show_one` in there (CAL-3183).
+            changed_mods.insert(String("test.shown_groups"))
         }
         if g.file_to_mod.contains(p) {
             changed_mods.insert(g.file_to_mod[p].copy())
@@ -5940,6 +5944,91 @@ fn rig_gate_passes_only_when_each_planned_release_job_did() {
             assert(not release_gate_passes(script.copy(), jobs, false), "unplanned {names[i].1}: {bad}")
         }
     }
+}
+
+/// Whether known-labels.sh passes a run whose event had the labels `knows`, with spaces between them,
+/// where GitHub answers a question for the pull request's labels as the shell code `answer` does,
+/// and what it says.
+fn labels_known(knows: str, answer: String) -> (bool, String) {
+    let dir = temp_dir()!
+    // It asks through these: `gh` answers as told, and `sleep` doesn't wait.
+    for (name, body) in [("gh", answer.copy()), ("sleep", String(":"))] {
+        let file = path.join(dir.copy(), name)
+        write_text(file.copy(), "#!/usr/bin/env bash\n{body}\n")!
+        assert(Command.new("chmod").args(["+x", file]).output()!.status.success())
+    }
+    let found = variable("PATH") ?? String()
+    let out = Command.new("bash").args([under(String(".github/actions/known-labels.sh"))]).env("PATH", "{dir}:{found}").env("GITHUB_REPOSITORY", "example/calcite").env("PR", "7").env("KNOWS_FULL", bstr(knows.split(" ").contains("full-ci"))).env("KNOWS_WINDOWS", bstr(knows.split(" ").contains("windows-ci"))).output()!
+    remove_dir_all(dir)!
+    return (out.status.success(), "{out.text()}{out.error_text()}")
+}
+
+// GitHub's answer for a pull request with the labels `now`, put through the script's own filter.
+fn labels_answer(now: str) -> String {
+    var labels = String()
+    for name in now.split(" ") {
+        if name.is_empty() { continue }
+        if not labels.is_empty() { labels.push_str(",") }
+        labels.push_str("\{\"name\":\"{name}\"\}")
+    }
+    let pull = "\{\"number\":7,\"labels\":[{labels}]\}"
+    return "[ \"$1 $2 $3\" = \"api repos/example/calcite/pulls/7 --jq\" ] || exit 1\njq -r \"$4\" <<< '{pull}'"
+}
+
+@test
+fn a_run_that_did_not_know_of_a_label_does_not_pass() {
+    // The gate asks before it passes anything, and the plan before the run's other work.
+    let rig = read_text(under(String(".github/workflows/rig.yml")))! ?? String()
+    let (_, gate) = rig.split_once("\n  gate:\n") else panic("rig.yml has no gate")
+    let (_, asks) = gate.split_once("- name: See if the run knows the pull request's labels\n        if: github.event_name == 'pull_request'\n") else panic("the gate doesn't ask")
+    let action = read_text(under(String(".github/actions/pr-plan/action.yml")))! ?? String()
+    let (before, plan_asks) = action.split_once("- name: See if the run knows the pull request's labels\n") else panic("the plan doesn't ask")
+    assert(not before.contains("- name: "), "the plan asks first")
+    for (name, after, runs) in [("gate", asks.copy(), "run: bash .github/actions/known-labels.sh"), ("plan", plan_asks, "run: bash calcite/.github/actions/known-labels.sh")] {
+        let step = after.split("- name: ")[0].copy()
+        assert(step.lines().any(|line| line.trim() == runs) and not step.contains("continue-on-error"), "the {name}'s step runs the script: {step}")
+        for (want, label) in [("KNOWS_FULL", "full-ci"), ("KNOWS_WINDOWS", "windows-ci")] {
+            let open = #"${{ "#
+            let close = #" }}"#
+            assert(step.contains("{want}: {open}contains(github.event.pull_request.labels.*.name, '{label}'){close}\n"), "the {name}'s {want}")
+        }
+    }
+    assert(asks.contains("- name: Verify the pull request's jobs\n") and asks.contains("- name: Verify rig workflow result\n"), "the gate asks first")
+    if os() == "windows" { return }
+
+    for label in ["full-ci", "windows-ci"] {
+        // Opened with the label: two events in one second, and the later run cancels the other.
+        let (labeled_last, _) = labels_known(label, labels_answer(label))
+        assert(labeled_last, "{label}: the run that's left knows it")
+        let (opened_last, said) = labels_known("", labels_answer(label))
+        assert(not opened_last and said.contains("::error::The pull request has the label {label},"), "{label}: the run that's left doesn't know it: {said}")
+        // One taken off since asks for less than the run did.
+        let (taken_off, why) = labels_known(label, labels_answer(""))
+        assert(taken_off, "{label} taken off: {why}")
+    }
+    for (knows, now, passes) in [
+        ("", "", true),
+        ("", "bug not-windows-ci", true),
+        ("full-ci", "full-ci windows-ci", true),
+        ("windows-ci", "windows-ci full-ci", false),
+        ("", "bug windows-ci", false),
+    ] {
+        let (passed, said) = labels_known(knows, labels_answer(now))
+        assert(passed == passes, "knows '{knows}', has '{now}': {said}")
+    }
+    // No answer is no pass, whatever the run knows. One that comes on a second try counts.
+    for answer in ["exit 1", "echo 'HTTP 403' >&2; exit 1", ":", "echo null", "echo '<html>'", "echo '[]'; exit 1"] {
+        for knows in ["", "windows-ci", "full-ci"] {
+            let (passed, said) = labels_known(knows, String(answer))
+            assert(not passed and said.contains("::error::Couldn't read the labels"), "{answer}: {said}")
+        }
+    }
+    let late = labels_answer("windows-ci")
+    let second = "tried=\"$(dirname \"$0\")/tried\"\nif [ ! -e \"$tried\" ]; then touch \"$tried\"; exit 1; fi\n{late}"
+    let (knew, said) = labels_known("windows-ci", second.copy())
+    assert(knew, said)
+    let (unknown, _) = labels_known("", second)
+    assert(not unknown, "the second answer has the label")
 }
 
 @test

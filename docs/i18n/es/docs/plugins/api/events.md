@@ -931,7 +931,7 @@ Notificación de solo lectura para el propietario del menú en seguimiento. Los 
 | `button` | `i32` | no | El botón del ratón o la tecla de la barra rápida. Opcional. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | no | La acción del clic. Opcional. |
 | `carried` | `item` | no | La pila en el cursor, omitida si está vacía. Opcional. |
-| `inventory` | [`handle:inventory`](README.md#handles) | no | Una instantánea de solo lectura en el orden de las ranuras del menú. Solo es válida durante esta llamada. Opcional. |
+| `inventory` | [`handle:inventory`](README.md#handles) | no | Una instantánea de solo lectura en el orden de las ranuras del menú. Solo es válida durante esta llamada. Con `click`, las ranuras del menú y después las del jugador. Con `closed`, solo las del menú, y únicamente si los jugadores podían mover objetos en él. Opcional. |
 
 ## block_break_check
 

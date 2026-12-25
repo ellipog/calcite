@@ -323,7 +323,7 @@ Kallet gir `bad_argument` for en definisjon som ikke kan leses eller er over 8 
 
 Filene i `data/` til en plugin, og i alle andre datapacks, kan bruke ID-ene til pluginens blokker, items, komponenter, væsker og entitetstyper i oppskrifter, tagger, loot tables, advancements, enchantments og blokktransformatorer.
 
-Datapacken til en plugin lastes etter verdenens datapacks, så filene dens går foran deres. For at verdenens datapacks skal kunne endre eller fjerne det pluginen har med seg, som med en Fabric-mod, legger du en `pack.mcmeta` ved siden av `data/` i `plugins/<id>/` med `"calcite": {"below_world": true}` ved siden av `pack`. Da lastes datapacken rett etter vanilla sin. En `.calcite`-pakke har ingen `pack.mcmeta`, så dette krever mappen.
+Datapacken til en plugin lastes etter verdenens datapacks, så filene dens går foran deres. For at verdenens datapacks skal kunne endre eller fjerne det pluginen har med seg, som med en Fabric-mod, legger du en `pack.mcmeta` ved siden av `data/`, i `plugins/<id>/` eller øverst i `.calcite`-pakken, med `"calcite": {"below_world": true}` ved siden av `pack`. Da lastes datapacken rett etter vanilla sin.
 
 En oppskrifts `type` kan være en `recipe_serializer` som en plugin har registrert. Serveren kontrollerer bare at filen er et objekt med en type den kjenner. Ingen oppskriftsbok viser oppskriften, men advancements og oppskriftstagger kan vise til den. Pluginen leser filen selv med `live_resource` fra [live-instansen](live-instance.md#data-packs) sin.
 

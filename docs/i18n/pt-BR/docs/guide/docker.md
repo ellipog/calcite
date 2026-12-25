@@ -208,6 +208,10 @@ O Calcite dimensiona seus pools de threads pelos processadores que pode usar: os
 Threads para 4 processadores: por dimensão, 3 de geração de mundo e até 3 de leitura e 3 de salvamento de chunks; até 3 de codificação de pacotes; 4 para trabalho em paralelo
 ```
 
+Sob um limite de CPU, os workers de geração esperam quando o contêiner está perto desse limite, o que deixa mais CPU para os ticks enquanto os jogadores chegam a terreno novo. Se o servidor dá conta, o terreno novo chega tão rápido quanto antes. Se não, chega mais devagar: com 20 jogadores em 4 CPUs, 12 deles voando, foi gerado cerca de um quarto a menos, e o servidor fez uns 17 ticks por segundo em vez de 13. Sem limite, os workers nunca esperam. Ao contrário dos pools, isso acompanha um limite que você mude com o servidor em execução.
+
+Para dar prioridade ao terreno novo, defina `leave-cpu-for-ticks=false` em `calcite.properties`, ou `CALCITE_PROPERTY_LEAVE_CPU_FOR_TICKS=false`.
+
 `chunk-workers` continua definindo os workers de geração, e as threads de leitura e salvamento o seguem até 10. Builds anteriores dimensionavam seus pools pelos processadores do host e não registram essa linha. Nelas, defina `chunk-workers` como um a menos que o limite de CPU: `CALCITE_PROPERTY_CHUNK_WORKERS=3` para 4 CPUs, ou `chunk-workers=3` no `calcite.properties` num painel.
 
 Com três processadores ou mais, o servidor também divide entre várias threads a geração natural de mobs, os ticks aleatórios, a chuva e a neve se os jogadores estiverem longe uns dos outros, e registra `parallel-regions (regiões em paralelo): ativado`. Para decidir por conta própria, defina `parallel-regions` como `true` ou `false`, ou use `CALCITE_PROPERTY_PARALLEL_REGIONS`.
