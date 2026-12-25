@@ -17,6 +17,7 @@ import protocol.ids.{DATA_VERSION}
 import registry.names.{Names}
 import registry.registries.{Registries}
 import server.log.{Entry}
+import std.bytes.{put_u32_le, put_u64_le}
 import std.lz4.{compress_into as lz4_compress, decompress_into as lz4_decompress}
 import std.palette.{BitStorage, Error, Packed, PalettedContainer, Strategy}
 import std.text.mutf8.{decode as mutf8_decode}
@@ -3503,6 +3504,79 @@ impl ChunkData {
             state.sections.insert(u32.wrap(i), bytes)
         }
         return state
+    }
+
+    /// Writes a canonical section snapshot (`base = 0, revision = 1`, sections sorted by ascending
+    /// slot, metadata sorted by UTF-8 key) directly into `out`, reusing `meta_buf` and `cache`
+    /// without allocating intermediate `SectionState` maps or per-section byte buffers.
+    pub fn write_section_snapshot_cached(own self, format: ChunkFormat, out: mut List<u8>, meta_buf: mut List<u8>, cache: mut SaveCache) ! ChunkError {
+        var me = self
+        try me.check_saved_sections()
+        if out.is_empty() {
+            out.reserve(32768)
+        }
+        put_u64_le(mut out, 0u64)
+        put_u64_le(mut out, 1u64)
+        var sec_count: u32 = 0
+        for i in 0..me.sections.len() {
+            if saves_something(me.sections[i]) {
+                sec_count += 1
+            }
+        }
+        put_u32_le(mut out, sec_count)
+        for i in 0..me.sections.len() {
+            if not saves_something(me.sections[i]) { continue }
+            put_u32_le(mut out, u32.wrap(i))
+            let len_off = out.len()
+            put_u32_le(mut out, 0u32)
+            let val_start = out.len()
+            write_section(mut me.sections[i], format, me.preserve_biome_palette, mut out, mut cache)
+            let val_len = u32.wrap(out.len() - val_start)
+            out[len_off] = u8.wrap(val_len)
+            out[len_off + 1] = u8.wrap(val_len >> 8)
+            out[len_off + 2] = u8.wrap(val_len >> 16)
+            out[len_off + 3] = u8.wrap(val_len >> 24)
+        }
+        meta_buf.clear()
+        var spans = List<(str, usize)>()
+        spans.reserve(20)
+        let block_entities = me.block_entities
+        me.block_entities = []
+        me.write_metadata_before_sections(format, Tag.List(block_entities), mut meta_buf, true, mut spans)
+        let entities = me.entities
+        me.entities = []
+        me.write_metadata_after_sections(format, Tag.List(entities), mut meta_buf, true, mut spans)
+        var fields = List<(str, usize, usize)>()
+        fields.reserve(spans.len())
+        var start: usize = 0
+        for (name, end) in spans {
+            fields.push((name, start, end))
+            start = end
+        }
+        fields.sort_by(|a, b| a.0.cmp(b.0))
+        put_u32_le(mut out, u32.wrap(fields.len()))
+        for (name, fstart, fend) in fields {
+            let klen = name.len()
+            put_u32_le(mut out, u32.wrap(klen))
+            if klen > 0 {
+                let dst_off = out.len()
+                out.reserve(klen)
+                unsafe {
+                    _ = memcpy(out.as_mut_ptr().add(dst_off), name.as_ptr(), klen)
+                    out.set_len(dst_off + klen)
+                }
+            }
+            let vlen = fend - fstart
+            put_u32_le(mut out, u32.wrap(vlen))
+            if vlen > 0 {
+                let dst_off = out.len()
+                out.reserve(vlen)
+                unsafe {
+                    _ = memcpy(out.as_mut_ptr().add(dst_off), meta_buf.as_ptr().add(fstart), vlen)
+                    out.set_len(dst_off + vlen)
+                }
+            }
+        }
     }
 
     fn check_saved_sections(mut self) ! ChunkError {
