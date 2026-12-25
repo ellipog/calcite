@@ -49,8 +49,9 @@ import protocol.play.{LightData, LightLayer}
 import server.contain.{Budget, ContainTest, Site, contained_report}
 import server.cpu_room.{CpuRoom, Rush}
 import server.crash.{Category, ContainedReport, ContainedTarget, CrashReport, ReportKind, chunk_file, sanitize_name}
-import server.i18n.{CardLine, Locale, ParkEvent, ParkFailure, ParkLine}
+import server.i18n.{CardLine, Locale, ParkEvent, ParkFailure, ParkLine, SearchState, Searcher}
 import server.log.{Entry, Look}
+import server.search_wait.{SearchLog}
 import server.threads.{here, readers_at_once, savers_at_once}
 import server.unstored.{GoneBack, Unstored}
 import std.c.{CLibrary}
@@ -11393,6 +11394,12 @@ pub struct GenSeqDiag {
     pub next_seq: u64 = 1
     pub pending_seq: usize = 0
     pub done_seq: usize = 0
+    /// Whether it has settled with nothing to do, how many workers it has, the tasks out with them,
+    /// and the searches for a structure that wait for one (CAL-2919).
+    pub settled: bool = false
+    pub workers: usize = 0
+    pub tasks_out: usize = 0
+    pub searches: usize = 0
 }
 
 pub struct IoDiag {
@@ -11409,7 +11416,10 @@ pub struct IoDiag {
 
 fn gen_seq_diag(s: GenState) -> GenSeqDiag {
     let now = unsafe { Instant.now() }.nanos_since(s.began)
-    var out = GenSeqDiag { next_seq: s.next_ask_seq, pending_seq: s.pending_seq.len(), done_seq: s.done_asks.len() }
+    var out = GenSeqDiag {
+        next_seq: s.next_ask_seq, pending_seq: s.pending_seq.len(), done_seq: s.done_asks.len(),
+        settled: s.settled, workers: s.workers_spawned, tasks_out: s.tasks_out + s.auxiliary_out, searches: s.locates.len(),
+    }
     var found = false
     var best_ns: u64 = 0
     for (_, works) in s.asked {
@@ -11433,6 +11443,10 @@ fn gen_seq_diag(s: GenState) -> GenSeqDiag {
     }
     return out
 }
+
+// How long the tick waits for the generator to say what it's doing as it logs a slow search
+// (CAL-2919).
+const SEARCH_STATE_NS: u64 = 250000000
 
 /// A way to ask a dimension's generator thread what it's working on (CAL-1958), which the
 /// watchdog and the hang guard's responder hold, off the server thread. Asking changes nothing of
@@ -11685,6 +11699,8 @@ impl TerrainTurn {
 @handle
 pub struct ChunkJobs {
     release_on_close: bool = false
+    // What a search the tick waits long for is logged with, none in a test (CAL-2919).
+    search_log: SearchLog? = none
     saver_tie: SaverTie? = none
     deterministic_saves: bool = false
     sealed_before_start: bool = false
@@ -12020,16 +12036,17 @@ impl ChunkJobs {
     /// The nearest of the structures `sought` is for about the block x, y, z, as far as `reach`
     /// says, as an eye of ender searches for a stronghold (D599) and `locate structure` (D600):
     /// `locate_later`'s, waited for, as vanilla's tick waits. Nothing's found where nothing
-    /// generates.
-    pub fn locate(mut self, sought: own Wanted, x: i32, y: i32, z: i32, reach: Reach, known: own LevelStarts) -> Nearest {
+    /// generates. `by` is who asked, for the log where it takes long (CAL-2919).
+    pub fn locate(mut self, sought: own Wanted, x: i32, y: i32, z: i32, reach: Reach, known: own LevelStarts, by: Searcher = Searcher.Command) -> Nearest {
         let more = reads_after(sought, reach)
+        let asked = sought.copy()
         var back = self.locate_later(sought, x, y, z, reach, known) else return Nearest.nothing()
         let _rush = self.rush()
-        var found = back.wait() ?? Nearest.nothing()
+        var found = self.await_search(mut back, by, asked, (x, y, z)) ?? Nearest.nothing()
         // With the chunks vanilla's `locate` reads, which come after the answer (CAL-831), and
         // what it read of their saved starts (CAL-1190).
         if more {
-            if let after = back.wait() {
+            if let after = self.await_search(mut back, by, asked, (x, y, z)) {
                 found.reads = after.reads
                 for s in after.scans {
                     found.scans.push(s.copy())
@@ -12037,6 +12054,46 @@ impl ChunkJobs {
             }
         }
         return found
+    }
+
+    // What comes to `back`, waited for without a limit, none once nothing can come. Once it's taken
+    // as long as the log says, and each time it's taken twice as long as then, the log tells who
+    // waits for what, and what the generator says it's doing (CAL-2919).
+    fn await_search(mut self, back: mut Receiver<Nearest>, by: Searcher, sought: Wanted, from: (i32, i32, i32)) -> Nearest? {
+        var log = self.search_log.take() else return back.wait()
+        let began = unsafe { Instant.now() }
+        var due = log.after_ns
+        var found: Nearest? = none
+        loop {
+            let left = due.saturating_sub(unsafe { Instant.now() }.nanos_since(began))
+            found = unsafe { back.wait_for(left) }
+            let waited = unsafe { Instant.now() }.nanos_since(began)
+            if found != none {
+                break
+            }
+            // Nothing well before the time's up: whoever was to answer has gone, which `wait` says
+            // for sure.
+            if waited < due - due / 8 {
+                found = back.wait()
+                break
+            }
+            var state: SearchState? = none
+            if let probe = self.gen_diag() {
+                var reply = probe.ask()
+                if let d = unsafe { reply.wait_for(SEARCH_STATE_NS) } {
+                    state = some(SearchState { idle: d.settled, workers: d.workers, tasks: d.tasks_out, searches: d.searches })
+                }
+            }
+            log.say(waited, by, sought, from, state)
+            due = waited * 2
+        }
+        self.search_log = some(log)
+        return found
+    }
+
+    /// Has a search the tick waits long for logged with `log` (CAL-2919).
+    pub fn log_searches(mut self, log: own SearchLog) {
+        self.search_log = some(log)
     }
 
     /// Asks for the nearest of the structures `sought` is for, as `locate`, without waiting
