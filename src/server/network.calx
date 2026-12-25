@@ -106,7 +106,7 @@ import plugin.abi_v1.{EVENT_MAP_READY, EVENT_MAP_WANTED, EVENT_TERRAIN_WANTED}
 import plugin.abi_v1.{EVENT_ANVIL_DAMAGE, EVENT_BEACON_CHANGE, EVENT_BEACON_EFFECT, EVENT_BLOCK_HEARS, EVENT_BLOCK_LOOT, EVENT_BLOCK_SHEAR, EVENT_BORDER_CHANGE, EVENT_DIFFICULTY_CHANGE, EVENT_EGG_FORM, EVENT_LOCK_CHECK, EVENT_RAID_CHANGE, EVENT_STRUCTURE_LOCATE, EVENT_TARGET_HIT, EVENT_VAULT_CHANGE}
 import plugin.asked_terrain.{TerrainDesk, TerrainPlan, asked_terrain, plan_of}
 import plugin.host.{BattleWish, TickWish}
-import plugin.host.{ConnSnapshot, NetCall, NetSubject, Post, generation_nbt, options_tag, parse_login_profile}
+import plugin.host.{ConnSnapshot, NetCall, NetSubject, Post, generation_nbt, options_tag, parse_login_profile, waits_for}
 import plugin.host.{BanAction, BanFrame, WorldChange, WorldRow}
 import plugin.abi_v1.{WorldBorderState}
 import server.command_events.{Causes, STACKS, anything, caused_by}
@@ -563,12 +563,16 @@ fn no_team(name: String) -> Failure {
     return Failure.alone(Component.translatable("team.notFound", [Component.literal(name)]))
 }
 
-fn trim_all_mem(flush_pool: bool) {
-    if flush_pool {
-        let lanes = unsafe { workers() }.max(1usize) * 4usize
-        parallel for _ in 0usize..lanes {
-            unsafe { cx_alloc_idle() }
-        }
+// Gives back the free memory each of the pool's threads and this one keep, and the system's
+// allocator's. A pool thread's free blocks also hold on to the pages they're in, about 13 MB after a
+// start that read the data packs (CAL-3149).
+fn trim_all_mem() {
+    // Only a thread itself can give up what it keeps, so each has to run an iteration. The sleep has
+    // the others take theirs: without it one thread is done with them all before the rest wake.
+    let turns = unsafe { workers() }.max(1usize) * 2usize
+    parallel for _ in 0usize..turns {
+        unsafe { cx_alloc_idle() }
+        unsafe { thread.sleep(1000000) }
     }
     unsafe {
         cx_alloc_idle()
@@ -12475,7 +12479,6 @@ pub struct Network {
     bg_trim: BgTrim = BgTrim()
     alloc_trims: u32 = 0
     post_trim_idle: u32 = 0
-    players_ever_joined: bool = false
     // With `rig-gate`, when the next tick began to wait for the players' acks, on the caller's
     // clock, and what the loop's to log of the last wait (CAL-539).
     gate_since: u64? = none
@@ -12645,6 +12648,10 @@ pub struct Network {
     // level's name, as the lines that save it name it; the saver, which a replay hasn't; and the
     // ticks until the next autosave, as `ticksUntilAutosave`.
     level_data: LevelData? = none
+    // While the level has Paper's mark: when the saver's next asked about the settings that keep it there,
+    // and its answer to come (CAL-3309).
+    paper_next: u64 = 0
+    paper_asked: Receiver<bool>? = none
     world_gen: Tag? = none
     // Whether the world generates structures, its `generate_structures`, which a search for one
     // reads, as `findNearestMapStructure` does (D597).
@@ -12891,6 +12898,10 @@ pub struct Network {
     // registry and its ID.
     live_marks: Map<u32, (u32, u32)> = Map<u32, (u32, u32)>()
     live_following: bool = false
+    // What plugins queued for clients before the last live call, for `live_send`, and the payloads the
+    // one that runs queued since, for `live_tell`.
+    live_posts: List<Post> = List<Post>()
+    live_told: List<Post> = List<Post>()
     live_leaving: u64 = 0
     // Whose leaving plugins are being told of, still theirs to change meanwhile, and whether any of them did
     // (CAL-2835).
@@ -19467,14 +19478,11 @@ impl Network {
 
     // Writes the `level.dat` of a world from Paper without Paper's mark, once the settings read from the
     // Overworld's folder are on the disk in the world's own: a start killed before that reads the
-    // Overworld's again (D2684). Where the disk refuses one of them, the mark stays till a save or a stop
-    // that it takes it at.
+    // Overworld's again (D2684). Where the disk refuses one of them, the mark stays till it takes it. It's
+    // written twice, so that `level.dat_old`, which a start reads where `level.dat` is damaged, has no mark
+    // either (CAL-3301).
     fn let_go_of_paper(mut self) {
-        if let data = self.level_data {
-            if data.paper == none { return }
-        } else {
-            return
-        }
+        if not (if let data = self.level_data { data.paper != none } else { false }) { return }
         self.waits_for_disk()
         let began = self.tick_waits.start()
         let wrote = if let s = mut self.saving { s.wrote(paper_ids()) } else { false }
@@ -19484,8 +19492,28 @@ impl Network {
             var data = kept
             data.paper = none
             data.time = self.world.game_time
-            if let s = mut self.saving { s.save(Save.Level(data.write(self.clock.unix_ms))) }
+            if let s = mut self.saving {
+                let level = data.write(self.clock.unix_ms)
+                s.save(Save.Level(level.copy()))
+                s.save(Save.Level(level))
+            }
             self.level_data = some(data)
+        }
+    }
+
+    // Lets go of Paper's mark as soon as the disk has taken the settings it refused: the saver, which tries
+    // them again by itself, is asked once a second whether any still waits (CAL-3309).
+    fn let_go_once_written(mut self) {
+        if not (if let data = self.level_data { data.paper != none } else { false }) { return }
+        if let asked = self.paper_asked.take() {
+            var reply = asked
+            match reply.next() {
+                some(waits) => if not waits { self.let_go_of_paper() },
+                none => self.paper_asked = some(reply),
+            }
+        } else if self.now >= self.paper_next {
+            self.paper_next = self.now + 1000000000
+            if let s = mut self.saving { self.paper_asked = some(s.any_waits(paper_ids())) }
         }
     }
 
@@ -21335,9 +21363,6 @@ impl Network {
             }
         }
         let active_players = self.has_active_players()
-        if active_players {
-            self.players_ever_joined = true
-        }
         let paused_now = {
             let threshold = self.pause_when_empty.wrapping_mul(20)
             threshold > 0 and self.empty_ticks >= threshold
@@ -21378,7 +21403,7 @@ impl Network {
                     self.levels[d].shrink_idle()
                 }
             }
-            trim_all_mem(self.players_ever_joined)
+            trim_all_mem()
             self.alloc_trims += 1
             self.post_trim_idle = 1
         } else if self.post_trim_idle > 0 {
@@ -21387,7 +21412,7 @@ impl Network {
             } else {
                 self.post_trim_idle += 1
                 if self.post_trim_idle == 40 or self.post_trim_idle == 100 {
-                    trim_all_mem(self.players_ever_joined)
+                    trim_all_mem()
                     if self.post_trim_idle == 100 {
                         self.post_trim_idle = 0
                     }
@@ -21398,7 +21423,7 @@ impl Network {
 
     fn trim_alloc_now(mut self) {
         if self.alloc_trim.try_trim_now(self.link.replaying(), self.alloc_busy(), self.has_active_players()) {
-            trim_all_mem(self.players_ever_joined)
+            trim_all_mem()
             self.alloc_trims += 1
         }
     }
@@ -21434,6 +21459,10 @@ impl Network {
         }
         if self.alloc_busy() or self.filter_requests() > 0 {
             return false
+        }
+        // Paper's mark goes once the disk took what it refused, which the ticks ask after (CAL-3309).
+        if let data = self.level_data {
+            if data.paper != none { return false }
         }
         if not self.fetches.is_empty() or self.profiler.active or not self.profile_uploads.is_empty() {
             return false
@@ -22998,6 +23027,7 @@ impl Network {
             self.profiler.add_phase_since(PHASE_NETWORK, p_net_0)
             let trim_0 = self.profiler.clock_ns()
             self.profiler.parts()
+            self.let_go_once_written()
             self.maybe_trim_alloc()
             self.profiler.part(STEP_ALLOC_TRIM)
             self.profiler.add_phase_since(PHASE_PERSISTENCE, trim_0)
@@ -23082,6 +23112,7 @@ impl Network {
         // 1-2 s journal snapshot on an empty server does not keep `saves_away()` > 0 and starve
         // `ALLOC_IDLE_TICKS` (CLX-607, CAL-1508, CAL-1575).
         let trim_start = if self.weather_loan_audit { self.profiler.clock_ns() } else { 0 }
+        self.let_go_once_written()
         self.maybe_trim_alloc()
         if self.weather_loan_audit {
             println("audit-weather-allocator tick={self.ticks} trim={self.profiler.clock_ns() - trim_start}")
@@ -43799,8 +43830,10 @@ impl Network {
         return out
     }
 
-    // Goes on with the live call `step_out` stepped out of.
+    // Goes on with the live call `step_out` stepped out of, behind whose back plugins may have queued
+    // something for clients.
     fn step_back(mut self) {
+        self.hold_posts()
         if let d = mut self.driver.value { d.host.step_back() }
         self.swap_driver()
     }
@@ -56291,14 +56324,65 @@ impl Network {
         r.position = some(pos)
     }
 
+    // Sends what the live call that runs told clients so far, as it's about to remove an entity: that
+    // shows at once, and a payload about the entity is lost on a client that no longer has it
+    // (CAL-3314). What has to wait goes behind what waits for that client already.
+    fn live_tell(mut self) {
+        if self.live_told.is_empty() { return }
+        let told = self.live_told.copy()
+        self.live_told.clear()
+        for t in told {
+            if let Post.Payload(to, on, data) = t {
+                if not self.live_send(to, on, data) { self.live_posts.push(t.copy()) }
+            }
+        }
+    }
+
+    // Sends a payload of the live call that runs, after what plugins queued for that connection before
+    // the call. False where it has to wait: the connection is out of its slot, or something else than a
+    // payload or a packet waits for it.
+    fn live_send(mut self, connection: u64, on: String, data: List<u8>) -> bool {
+        let slot = usize(AbiHandle { raw: connection }.index())
+        if slot >= self.connections.len() or self.connections[slot] == none { return false }
+        var i = 0usize
+        while i < self.live_posts.len() {
+            if not waits_for(self.live_posts[i], connection) {
+                i += 1
+                continue
+            }
+            match self.live_posts[i] {
+                Post.Payload(_, _, _) => {},
+                Post.Packet(_, _) => {},
+                _ => return false,
+            }
+            match self.live_posts.remove(i) {
+                Post.Payload(to, channel, bytes) => { _ = self.plugin_send(to, channel, bytes) },
+                Post.Packet(to, bytes) => self.plugin_packet(to, bytes.copy()),
+                _ => {},
+            }
+        }
+        _ = self.plugin_send(connection, on, data)
+        return true
+    }
+
+    // Whether a payload that a live call queues now for the connection in `slot` may go out while the
+    // call runs. Not where a plugin translates what the client is sent, as none can be called then, nor
+    // where its player wasn't shown yet what the call spawned, which the payload may be about. What's
+    // spawned later it can't be about.
+    fn live_tellable(self, slot: usize) -> bool {
+        if slot >= self.connections.len() { return false }
+        let held = self.connections[slot] else return false
+        let con = held.value else return false
+        let viewer = con.player.entity_id
+        return con.hooks.translator == none and not self.live_unshown.any(|u| u.2 == viewer)
+    }
+
     /// Region and global calls enqueue owned payloads. Only the network touches live slots.
     pub fn flush_plugin_posts(mut self) {
-        let posts = if let d = mut self.driver.value {
-            if d.host.posts.is_empty() { return }
-            let queued = d.host.posts.copy()
-            d.host.posts.clear()
-            queued
-        } else { return }
+        self.hold_posts()
+        if self.live_posts.is_empty() { return }
+        let posts = self.live_posts.copy()
+        self.live_posts.clear()
         for sent in posts {
             match sent {
                 Post.Payload(connection, on, data) => { _ = self.plugin_send(connection, on, data) },
@@ -56589,6 +56673,15 @@ impl Network {
         fields.insert(String("id"), Tag.Str(click.action.to_string()))
         if let payload = click.payload.tag { fields.insert(String("payload"), payload.copy()) }
         _ = self.client_player_event(mut con, EVENT_CUSTOM_CLICK, fields)
+    }
+
+    // Takes over what plugins queued for clients since, behind what it has of that already.
+    fn hold_posts(mut self) {
+        if let d = mut self.driver.value {
+            if d.host.posts.is_empty() { return }
+            self.live_posts.extend(d.host.posts.copy())
+            d.host.posts.clear()
+        }
     }
 
     // Turns off the clientbound interceptions of plugins disabled since, and brings what each
@@ -199206,6 +199299,16 @@ impl HostV1 for LentServer {
         return self.kept.take()
     }
 
+    // Keeps one the call queued, which its host has checked, for `live_tell`. With `wrong_phase` it
+    // stays with the host till the call ends.
+    fn custom_payload_send(mut self, ctx: CtxToken, connection: AbiHandle, channel: String, payload: List<u8>) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let may = n.value.live_tellable(usize(connection.index()))
+        if may { n.value.live_told.push(Post.Payload(connection.raw, channel.copy(), payload.copy())) }
+        unsafe { _ = n.into_ptr() }
+        return if may { STATUS_OK } else { STATUS_WRONG_PHASE }
+    }
+
     fn live_event(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
         var n = unsafe { network_at(self.at) }
         n.value.live_event(self.plugin, self.custom.value, mut out)
@@ -199644,6 +199747,7 @@ impl HostV1 for LentServer {
 
     fn live_entity_remove(mut self, ctx: CtxToken, entity: AbiHandle, how: u32) -> i32 {
         var n = unsafe { network_at(self.at) }
+        n.value.live_tell()
         let status = n.value.on_live_entity_remove(entity, how)
         unsafe { _ = n.into_ptr() }
         return status
@@ -200274,6 +200378,7 @@ impl Network {
         self.clear_waypoint_defaults()
         self.clear_player_sync()
         self.live_late_chunks()
+        self.hold_posts()
         let frame = self.callback_frame()
         let entities = self.lend_region_entities(frame.worlds.copy(), frame.owners.copy())
         let at = unsafe { u64(addr_of(mut self).addr()) }
@@ -200308,6 +200413,11 @@ impl Network {
         if self.driver.value == none or self.entities_out() != entities_out {
             panic("the server failed in the middle of a live call of the plugin {self.live_name}{if let f = out.fault { ": {f.message}" } else { "" }}")
         }
+        // What it told clients and hasn't gone out goes before what its host queued, and not at all
+        // where it failed.
+        let told = self.live_told.copy()
+        self.live_told.clear()
+        if out.fault == none and out.status != none and out.code() >= 0 { self.live_posts.extend(told) }
         self.clear_waypoint_defaults()
         self.clear_player_sync()
         for i in 0..self.levels.len() { self.levels[i].in_call = false }

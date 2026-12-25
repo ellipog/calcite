@@ -1864,6 +1864,27 @@ fn connection_act_needs(act: String) -> (bool, u32?) {
     }
 }
 
+/// Whether `post` is for the connection `connection`, and what's sent there after it has to come
+/// after it. Where an interception is on says nothing of what plugins send.
+pub fn waits_for(post: Post, connection: u64) -> bool {
+    return match post {
+        Post.Payload(to, _, _) => to == connection,
+        Post.Packet(to, _) => to == connection,
+        Post.Intercept(_, _, _, _) => false,
+        Post.FrameEmit(_, to, _, _) => to == connection,
+        Post.ConnState(_, to, _) => to == connection,
+        Post.Disconnect(_, to, _) => to == connection,
+        Post.SetEncryption(_, to, _, _, _, _) => to == connection,
+        Post.SetCompression(_, to, _) => to == connection,
+        Post.LoginComplete(_, to, _) => to == connection,
+        // One for a channel can be for any client, and one for a player names them by a handle of its own kind.
+        Post.Channel(_, _, _) => true,
+        Post.Message(_, player, _, _) => (player ^ connection) & 0x00ffffffffffffff == 0,
+        Post.GoOn(_, to) => to == connection,
+        Post.Act(_, to, _, _) => to == connection,
+    }
+}
+
 /// The entity IDs and random seeds a call that may spawn entities draws from (CAL-1592): its
 /// world's, lent it for the call and given back after it, with the tick's recorded clock the seeds
 /// start from, and whether the world is on peaceful, where `/summon` refuses some types.
@@ -6058,8 +6079,8 @@ impl CoreHost {
             e.value.entity_orders.retain(|o| o.after)
             // A teleport and then a push, or a game mode and then a blow: what it did to players goes
             // first, unless something of it has to wait, or what calls before it did waits still.
-            let waits_for = if let b = s.value.bindings { b.waiting_players != none } else { true }
-            if not waits_for and e.value.service_players.is_empty() and not e.value.players.is_empty() and e.value.players.all(|c| c.goes_early()) {
+            let waits_for_players = if let b = s.value.bindings { b.waiting_players != none } else { true }
+            if not waits_for_players and e.value.service_players.is_empty() and not e.value.players.is_empty() and e.value.players.all(|c| c.goes_early()) {
                 if let LiveAnswer.Done(said) = live.read(u64(dim), "get_ready", Tag.End) {
                     if said == Tag.Byte(1) {
                         earlier = e.value.players.copy()
@@ -12524,6 +12545,21 @@ impl HostV1 for CoreHost {
         if not s.value.reserve(channel.len() + payload.len()) { return exhausted(s) }
         var e = s.value.changes()
         let status = if let b = s.value.bindings { b.send(mut e.value, ctx, connection, channel, payload) } else { STATUS_WRONG_PHASE }
+        // The server keeps a live call's, so it can go out before the call removes an entity
+        // (CAL-3314). One behind something else the call queued for that client stays behind it.
+        if status == STATUS_OK and ctx.scope() == SCOPE_LIVE {
+            if let post = e.value.posts.pop() {
+                var kept = false
+                if let Post.Payload(to, on, data) = post {
+                    if not e.value.posts.any(|p| waits_for(p, to)) {
+                        if let b = mut s.value.bindings {
+                            if let live = mut b.live { kept = live.custom_payload_send(ctx, AbiHandle { raw: to }, on, data) == STATUS_OK }
+                        }
+                    }
+                }
+                if not kept { e.value.posts.push(post) }
+            }
+        }
         return leave(s, e, status)
     }
 
