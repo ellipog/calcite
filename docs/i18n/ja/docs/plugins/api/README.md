@@ -7,7 +7,7 @@ description: Calcite のプラグイン API の仕組み。呼び出し規約、
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-バージョン 1.28。定義元は [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)、設計は [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) にあります（D2274）。
+バージョン 1.29。定義元は [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)、設計は [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) にあります（D2274）。
 
 Calcite とプラグインの間の安定したフラットな ABI です。ネイティブプラグインは `calcite_v1_bind` に渡されたホストテーブルを使い、WASM プラグインは `calcite_v1` モジュールから同じ関数をインポートします。引数は単純な C と WASM の値に限られます。整数、浮動小数点数、64 ビットハンドル、コンテキストトークン、プラグイン自身のメモリを指すポインターと長さの組です。
 
@@ -204,7 +204,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities` |
 | `persistence` | `data_read`, `data_write`, `data_remove`, `player_data_read`, `player_data_write` |
 | `messaging` | `event_define`, `event_fire`, `message_send_plugin`, `service_export`, `service_lookup`, `service_call` |
-| `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix`, `player_set_prefix_layer`, `player_open_book`, `inventory_track_virtual`, `inventory_edit_virtual`, `inventory_close_virtual`, `inventory_set_virtual_title`, `player_set_skin`, `player_reset_skin`, `inventory_set_virtual_interactive` |
+| `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix`, `player_set_prefix_layer`, `player_open_book`, `inventory_track_virtual`, `inventory_edit_virtual`, `inventory_close_virtual`, `inventory_set_virtual_title`, `player_set_skin`, `player_reset_skin`, `inventory_set_virtual_interactive`, `player_set_suffix` |
 | `files` | `async_file` |
 | `sqlite` | `async_sql` |
 | `registries` | `registry_register`, `block_states_register`, `recipe_register` |

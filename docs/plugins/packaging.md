@@ -114,7 +114,7 @@ Native code runs without a sandbox and can run as soon as the library opens. By 
 
 Native and WASM plugins can use `player_join` or global `tick_start`. Changes from successful callbacks apply in order before the tick runs. Use the player handle from the event or `server_players`. The last writer owns each override and only that plugin can clear it.
 
-- Request `virtual` for `player_set_prefix(player, "[Mod] ")`. It decorates the signed chat sender and tab name and shows a separate label above the name. It changes neither the signed body nor team rules. Pass `""` to clear.
+- Request `virtual` for `player_set_prefix(player, "[Mod] ")`. It decorates the signed chat sender and tab name and shows a separate label above the name. It changes neither the signed body nor team rules. Pass `""` to clear. `player_set_suffix(player, " *")` does the same after the name, and follows the prefix in the label.
 - Request `world_write` for persistent teams: `team_create("blue")`, `team_format("blue", 9, "[B] ", "!")`, `player_set_team(player, "blue")`. This replaces membership. Pass `""` to leave. `team_remove("blue")` deletes the team. Colors are 0 to 15 or -1 to reset.
 - Request `session_op` for `player_set_op_level`. `player_admin` is not enough. With `require-trusted-plugins=true`, a plugin named `ranks` also needs `grant = ["session_op"]` under `[plugins.ranks]` in `plugins/capabilities.toml`. `player_set_op_level(player, 0)` suppresses operator access. Levels 1 to 4 grant real command authority, including commands that can make persistent changes. `player_clear_op_level(player)`, disconnect or unload restores the current level from `ops.json`. The override itself is never saved.
 

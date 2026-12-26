@@ -237,6 +237,6 @@ fn sign_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObjec
 
 退出したプレイヤーは、再参加したときに何も見えません。オブジェクトをもう一度表示してください。
 
-背後にブロックのないコンテナ画面は、[インベントリ](inventories.md)の `inventory_open_virtual` です。[プレイヤー](players.md)の `player_set_prefix` も `virtual` 権限を使います。
+背後にブロックのないコンテナ画面は、[インベントリ](inventories.md)の `inventory_open_virtual` です。[プレイヤー](players.md)の `player_set_prefix` と `player_set_suffix` も `virtual` 権限を使います。
 
 リファレンス（英語）：[仮想オブジェクト](../../../../../docs/plugins/api/virtual.md)。

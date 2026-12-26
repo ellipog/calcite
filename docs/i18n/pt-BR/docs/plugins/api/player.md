@@ -1234,3 +1234,40 @@ int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* 
 | `by` | [`layout:Vec3`](types.md#vec3) | Quanto em cada eixo. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## player_set_suffix
+
+Enfileira um texto com marcação para mostrar depois do nome de um jogador como remetente do chat e na lista de jogadores, depois do que uma equipe acrescenta ao nome. No rótulo acima da cabeça, que é uma linha própria sobre o nome, ele vem depois do prefixo. Equipes e mensagens assinadas ficam como estão. Só o sufixo de um plugin aparece por vez: definir um substitui o de outro plugin. Ele permanece quando o plugin é recarregado e some quando o jogador se desconecta ou o plugin é desativado.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 429 | 1.29 | global, region, server, live | `virtual` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_set_suffix(uint64_t ctx, uint64_t player, const uint8_t* suffix_ptr, size_t suffix_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador online. |
+| `suffix` | `str` | Marcação de até 256 bytes sem caracteres de controle, ou vazia para limpar o sufixo do plugin. O de outro plugin fica. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## player_suffix
+
+Lê o sufixo que os plugins deram a um jogador, do snapshot do jogador. Não inclui o que uma equipe acrescenta depois do nome nem alterações pendentes.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 430 | 1.29 | global, region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador online. |
+
+Resultado: `bytes`. O sufixo como componente de texto NBT, ou um componente vazio quando não houver sufixo.

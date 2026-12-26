@@ -1511,11 +1511,19 @@ struct Rank {
     owner: usize
     prefix: Component
     base: (usize, Component)? = none
+    // What goes after the name, one plugin's at a time, as `base` is.
+    suffix: (usize, Component)? = none
     layers: List<(usize, u64, Component)> = []
     tab: Tag? = none
     viewers: List<i32> = []
     synced_through: u64 = 0
     position: (f64, f64, f64)? = none
+}
+
+impl Rank {
+    fn shows(self) -> bool {
+        return self.base != none or self.suffix != none or not self.layers.is_empty()
+    }
 }
 
 enum PluginPhase {
@@ -38705,11 +38713,16 @@ impl Network {
                         x: c.player.x, y: c.player.y, z: c.player.z, game_mode: u32.wrap(c.player.mode.id()),
                         ping_ms: u32.wrap(c.latency),
                     }
-                    let prefix = if let r = c.player.rank { some(r.value.prefix.to_nbt()) } else { none }
+                    var prefix: Tag? = none
+                    var suffix: Tag? = none
+                    if let r = c.player.rank {
+                        prefix = some(r.value.prefix.to_nbt())
+                        if let (_, text) = r.value.suffix { suffix = some(text.to_nbt()) }
+                    }
                     let root = if let origin = c.mining_origin {
                         if mining_tick.wrapping_sub(origin.tick) <= 200 { origin.op } else { 0i64 }
                     } else { 0i64 }
-                    online.push(OnlinePlayer { info: info, name: p.name.copy(), locale: c.information.language.copy(), prefix: prefix, skin: skin, skin_full: full, removed: c.player.removed, waiting_for_respawn: c.player.waiting_for_respawn, departing: leaving == some(slot), newcomer: c.newcomer, entity: c.player.plugin_entity, yaw: c.player.y_rot, pitch: c.player.x_rot, selected_slot: u32.wrap(c.player.selected), mining_origin: root })
+                    online.push(OnlinePlayer { info: info, name: p.name.copy(), locale: c.information.language.copy(), prefix: prefix, suffix: suffix, skin: skin, skin_full: full, removed: c.player.removed, waiting_for_respawn: c.player.waiting_for_respawn, departing: leaving == some(slot), newcomer: c.newcomer, entity: c.player.plugin_entity, yaw: c.player.y_rot, pitch: c.player.x_rot, selected_slot: u32.wrap(c.player.selected), mining_origin: root })
                     if joins or regional { online_slots.push(slot) }
                 }
             }
@@ -45719,13 +45732,28 @@ impl Network {
                 let slot = self.plugin_slot(raw) else return
                 var c = self.take_conn(slot) else return
                 var rank = if let rb = c.player.rank.take() { rb.value.copy() } else { Rank { owner: owner, prefix: Component.empty() } }
-                let had = rank.base != none or not rank.layers.is_empty()
+                let had = rank.shows()
                 if not prefix.is_empty() {
                     rank.base = some((owner, rank_text(prefix)))
                 } else if let (prior, _) = rank.base {
                     if prior == owner { rank.base = none }
                 }
                 self.refresh_prefix(mut c, rank, had)
+                self.put_conn(slot, c)
+            },
+            PlayerChange.Suffix(raw, suffix) => {
+                let slot = self.plugin_slot(raw) else return
+                var c = self.take_conn(slot) else return
+                var rank = if let rb = c.player.rank.take() { rb.value.copy() } else { Rank { owner: owner, prefix: Component.empty() } }
+                let had = rank.shows()
+                let before = rank.suffix.copy()
+                if not suffix.is_empty() {
+                    rank.suffix = some((owner, rank_text(suffix)))
+                } else if let (prior, _) = rank.suffix {
+                    if prior == owner { rank.suffix = none }
+                }
+                let relabel = rank.suffix != before
+                self.refresh_prefix(mut c, rank, had, relabel)
                 self.put_conn(slot, c)
             },
             PlayerChange.Skin(raw, property) => {
@@ -45745,7 +45773,7 @@ impl Network {
                 let epoch = self.plugin_epoch(owner) else return
                 var c = self.take_conn(slot) else return
                 var rank = if let rb = c.player.rank.take() { rb.value.copy() } else { Rank { owner: owner, prefix: Component.empty() } }
-                let had = rank.base != none or not rank.layers.is_empty()
+                let had = rank.shows()
                 var at = 0usize
                 while at < rank.layers.len() and rank.layers[at].0 != owner { at += 1 }
                 if prefix.is_empty() {
@@ -46221,37 +46249,44 @@ impl Network {
                 rank.base = none
                 changed = true
             }
+            if let (from, _) = rank.suffix {
+                if not self.plugin_enabled(from) {
+                    rank.suffix = none
+                    changed = true
+                }
+            }
         }
         let layers = rank.layers.len()
         rank.layers.retain(|layer| self.plugin_epoch(layer.0) == some(layer.1))
         if changed or rank.layers.len() != layers {
-            self.refresh_prefix(mut c, rank, true)
+            self.refresh_prefix(mut c, rank, true, changed)
         } else {
             c.player.rank = some(Box(rank))
         }
     }
 
-    fn refresh_prefix(mut self, c: mut Connection, rank: own Rank, had: bool) {
+    // `relabel` where the suffix isn't what the label shows: only the prefix is compared here.
+    fn refresh_prefix(mut self, c: mut Connection, rank: own Rank, had: bool, relabel: bool = false) {
         var next = rank
         var prefixes = List<Component>()
         for (_, _, prefix) in next.layers { prefixes.push(prefix.copy()) }
         if let (_, prefix) = next.base { prefixes.push(prefix.copy()) }
-        if prefixes.is_empty() {
+        if not next.shows() {
             if had {
                 self.send_to_seen(next.viewers, encode_play(ClientboundRemoveEntities { entity_ids: [-c.player.entity_id] }))
                 self.tab_rank(mut c, none)
             }
             return
         }
-        let owner = if not next.layers.is_empty() { next.layers[0].0 } else { next.base!.0 }
+        let owner = if not next.layers.is_empty() { next.layers[0].0 } else if let (base, _) = next.base { base } else { next.suffix!.0 }
         let prefix = if prefixes.len() == 1 { prefixes.remove(0) } else {
             var joined = Component.empty()
             joined.extra = prefixes
             joined
         }
-        if next.prefix != prefix or next.owner != owner {
+        if relabel or next.prefix != prefix or next.owner != owner {
             if had { self.send_to_seen(next.viewers, encode_play(ClientboundRemoveEntities { entity_ids: [-c.player.entity_id] })) }
-            next = Rank { owner: owner, prefix: prefix, base: next.base, layers: next.layers }
+            next = Rank { owner: owner, prefix: prefix, base: next.base, suffix: next.suffix, layers: next.layers }
         }
         c.player.rank = some(Box(next))
     }
@@ -46319,6 +46354,7 @@ impl Network {
         var shown = Component.empty()
         shown.extra.push(rb.value.prefix.copy())
         shown.extra.push(name)
+        if let (_, suffix) = rb.value.suffix { shown.extra.push(suffix.copy()) }
         return shown
     }
 
@@ -46421,7 +46457,13 @@ impl Network {
             let body = Tracker.add_entity_at(b, kind, pos.0, pos.1, pos.2)
             var data = text_display_data()
             data.set(DISPLAY_BILLBOARD, Value.Byte(3))
-            data.set(DISPLAY_TEXT, Value.Component(r.prefix.to_nbt()))
+            var shown = r.prefix.copy()
+            if let (_, suffix) = r.suffix {
+                // The name is the client's own tag, so a suffix can't stand beside it.
+                shown = Component.empty()
+                shown.extra = [r.prefix.copy(), suffix.copy()]
+            }
+            data.set(DISPLAY_TEXT, Value.Component(shown.to_nbt()))
             self.send_to_seen(added, encode_play(ClientboundAddEntity { entity_id: id, body: body }))
             self.send_to_seen(added, encode_play(ClientboundSetEntityData { entity_id: id, items: data.pack_non_default()! }))
         }
@@ -181285,9 +181327,10 @@ fn plugin_rank_and_signed_chat() {
     assert(server.ranked_name(plain, plain.profile!) == server.player_name(plain.profile!))
     server.put_conn(slot, plain)
     server.player_change(0, PlayerChange.Prefix(h, "[Mod] "))
+    server.player_change(0, PlayerChange.Suffix(h, " *"))
     var sender = server.take_conn(slot)!
     let listed = server.tab_entry(sender)!
-    assert(listed.display_name!.get_string(server.lang) == "[Mod] [B] Steve!")
+    assert(listed.display_name!.get_string(server.lang) == "[Mod] [B] Steve! *")
     var rb = sender.player.rank.take()!
     server.sync_label(sender, mut rb.value)
     assert(rb.value.viewers.is_empty())
@@ -181320,7 +181363,7 @@ fn plugin_rank_and_signed_chat() {
     var reader = Reader.new(sender.carried.captured[0].copy())
     assert(reader.varint()! == ClientboundPlayerChat.id(State.Play))
     let chat = ClientboundPlayerChat.read(mut reader)!
-    assert(chat.chat_type.name.get_string(server.lang) == "[Mod] [B] Steve!")
+    assert(chat.chat_type.name.get_string(server.lang) == "[Mod] [B] Steve! *")
     assert(chat.signature == message.signature and chat.unsigned_content == none and chat.index == 7)
     assert(chat.body.content == "original" and chat.body.salt == 918 and chat.body.time_stamp == 1234)
     server.put_conn(slot, sender)

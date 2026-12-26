@@ -42,7 +42,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 El plugin solicita `events`, `player_admin` y `world_write` en `plugin.toml`, que se conceden al solicitarlas.
 
-Los cambios se ponen en cola y se aplican en orden cuando el manejador termina. Las lecturas posteriores en la misma llamada ya ven la mayoría de ellos, así que `player_game_mode` devuelve el nuevo modo justo después de `player_set_game_mode`. Las excepciones, como la experiencia, los prefijos y los aspectos, se indican más abajo.
+Los cambios se ponen en cola y se aplican en orden cuando el manejador termina. Las lecturas posteriores en la misma llamada ya ven la mayoría de ellos, así que `player_game_mode` devuelve el nuevo modo justo después de `player_set_game_mode`. Las excepciones, como la experiencia, los prefijos, los sufijos y los aspectos, se indican más abajo.
 
 ## Regiones {#regions}
 
@@ -156,10 +156,55 @@ Funcionan en una región o en la instancia global, con cualquier jugador conecta
 | `player_set_prefix(player, prefix)` | Muestra marcado antes del nombre del jugador en el chat, en la lista de jugadores y en una etiqueta sobre su cabeza, hasta que se borra con `""`. No cambia los equipos ni el chat firmado. Requiere `virtual`. | `bad_argument` por encima de 256 bytes. `stale_handle`. |
 | `player_set_prefix_layer(player, prefix)` | Lo mismo para un prefijo temporal como `[AFK]`, que se guarda aparte del prefijo base. La capa más nueva va antes que las anteriores y el prefijo base. Actualizar una capa conserva su posición, y `""` borra solo la de este plugin. Las capas se quitan cuando el jugador se desconecta o el plugin se descarga o se recarga. Requiere `virtual`. | `bad_argument` por encima de 256 bytes. `stale_handle`. |
 | `player_prefix(player)` | El prefijo que los plugins dan al jugador, capas incluidas, como componente de texto NBT. No incluye los equipos ni los cambios que siguen en cola. | `stale_handle`. |
+| `player_set_suffix(player, suffix)` | Muestra marcado detrás del nombre del jugador en el chat y en la lista de jugadores, después de lo que añade su equipo. La etiqueta sobre la cabeza es una línea propia encima del nombre, así que ahí va después del prefijo. No cambia los equipos ni el chat firmado. Se muestra el sufijo de un solo plugin a la vez: el último que pone uno reemplaza el de otro plugin, y `""` solo quita el de este plugin. Requiere `virtual`. | `bad_argument` si pasa de 256 bytes o tiene un carácter de control, como un salto de línea. `stale_handle`. |
+| `player_suffix(player)` | El sufijo que los plugins dieron al jugador, como componente de texto NBT. No incluye los equipos ni los cambios que siguen en cola. | `stale_handle`. |
 | `player_set_op_level(player, level)` | Da al jugador un nivel de operador de 0 a 4 hasta que se borra, se desconecta o el plugin se descarga. `ops.json` no cambia. Requiere `session_op`. | `bad_argument` fuera de 0 a 4. `stale_handle`. |
 | `player_clear_op_level(player)` | Quita el nivel de operador del plugin y vuelve al guardado del jugador. Requiere `session_op`. | `stale_handle`. |
 
 `session_op` se concede cuando el manifiesto la pide, salvo que el operador la deniegue. Con `require-trusted-plugins=true` necesita un `grant` en `plugins/capabilities.toml`, incluso para un plugin que está en `trusted-plugins`. Consulta [capacidades](capabilities-and-budgets.md#capabilities).
+
+Un prefijo y un sufijo duran hasta que se quitan, el jugador se va o el plugin se desactiva, y se conservan al recargar el plugin. Un reinicio en caliente también los quita, y `"player_join"` no se dispara después de uno. Así que pon ambos cuando un jugador entra, en `"hot_restart_adopt"` y cada vez que cambie su rango. Poner lo que ya está no envía nada.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.attrs.{Access, on, permission, plugin}
+import calcite.kit.{Event, has_permission}
+
+@plugin(id: "badges", name: "Badges", version: "0.1.0", api: "1.26")
+pub struct Badges {
+    staff: Staff
+    member: Member
+    join: Join
+    back: Back
+}
+
+@permission("badges.staff", default: Access.Op)
+pub struct Staff {}
+
+@permission("badges.member", default: Access.Everyone)
+pub struct Member {}
+
+// `[Staff] Steve *` in chat and the tab list. Call it again when a rank changes.
+fn show(ctx: RegionCtx, player: Player) ! AbiError {
+    let staff = try has_permission(ctx, player, "badges.staff")
+    let member = try has_permission(ctx, player, "badges.member")
+    try ctx.player_set_prefix(player, if staff { "<red>[Staff]</red> " } else { "" })
+    try ctx.player_set_suffix(player, if member { " <gold>*</gold>" } else { "" })
+}
+
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try show(ctx, player)
+}
+
+// A hot restart brought them along without a join.
+@on("hot_restart_adopt")
+pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try show(ctx, player)
+}
+```
 
 ## Títulos, alimento y libros {#titles-food-and-books}
 

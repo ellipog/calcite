@@ -3472,4 +3472,20 @@ int32_t calcite_v1_web_url(uint64_t ctx, uint64_t connection, const uint8_t* pat
     return t->web_url(t->host, ctx, connection, path_ptr, path_len, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_player_set_suffix(uint64_t ctx, uint64_t player, const uint8_t* suffix_ptr, size_t suffix_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 429u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_set_suffix) + sizeof(t->player_set_suffix) || t->player_set_suffix == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_set_suffix(t->host, ctx, player, suffix_ptr, suffix_len);
+}
+
+int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 430u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_suffix) + sizeof(t->player_suffix) || t->player_suffix == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_suffix(t->host, ctx, player, out_ptr, out_cap);
+}
+
 #endif

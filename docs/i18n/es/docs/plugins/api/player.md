@@ -1234,3 +1234,40 @@ int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* 
 | `by` | [`layout:Vec3`](types.md#vec3) | Cuánto en cada eje. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## player_set_suffix
+
+Pone en cola un texto con marcado que se muestra después del nombre de un jugador como remitente del chat y en la lista de jugadores, detrás de lo que un equipo añade al nombre. En la etiqueta sobre su cabeza, que es una línea propia encima del nombre, va detrás del prefijo. Los equipos y los mensajes firmados quedan como están. Solo se muestra el sufijo de un plugin a la vez: ponerlo sustituye al de otro plugin. Se conserva al recargar el plugin y desaparece cuando el jugador se desconecta o el plugin se desactiva.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 429 | 1.29 | global, region, server, live | `virtual` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_set_suffix(uint64_t ctx, uint64_t player, const uint8_t* suffix_ptr, size_t suffix_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador conectado. |
+| `suffix` | `str` | Marcado de hasta 256 bytes sin caracteres de control, o vacío para borrar el sufijo del plugin. El de otro plugin se queda. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_suffix
+
+Lee el sufijo que los plugins dieron a un jugador, de la instantánea del jugador. No incluye lo que un equipo añade detrás del nombre ni las escrituras pendientes.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 430 | 1.29 | global, region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador conectado. |
+
+Resultado: `bytes`. El sufijo como componente de texto NBT, o un componente vacío si no hay sufijo.
