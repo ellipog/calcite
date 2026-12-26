@@ -35,15 +35,15 @@ function Row({ shelf, entries }: { shelf: Shelf; entries: Project[] }) {
 							{shelf.ranked && <span className="place">{i + 1}</span>}
 							<Emblem listing={p.listing} />
 							<span className="what">
-								<span>
-									<b>{p.name}</b>
+								<span className="named">
+									<span>
+										<b>{p.name}</b>
+										{p.releases[0].entry.port && <span className="port-tag">{d.port.tag}</span>}
+									</span>
 									{p.releases[0].entry.port && (
-										<>
-											<span className="port-tag">{d.port.tag}</span>
-											<span className="official">
-												<StatusText project={p} />
-											</span>
-										</>
+										<span className="official">
+											<StatusText project={p} />
+										</span>
 									)}
 								</span>
 								<span>{p.listing.directory.summary}</span>

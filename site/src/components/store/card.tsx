@@ -20,7 +20,13 @@ export function Card({ project, saved, onSave, onTag, source }: { project: Proje
 				<Picture listing={project.listing} />
 				<Emblem listing={project.listing} />
 				<h3>
-					{project.name} {latest.entry.port && <span className="port-tag">{d.port.tag}</span>}
+					{project.name}
+					{latest.entry.port && (
+						<>
+							<span className="port-gap"> </span>
+							<span className="port-tag">{d.port.tag}</span>
+						</>
+					)}
 				</h3>
 				<p>{project.listing.directory.summary}</p>
 			</DetailLink>
