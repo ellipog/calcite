@@ -591,6 +591,10 @@ const TNT_LEAST: u64 = 5000000
 const TNT_STILL_FOR: i64 = 20
 // `find_blast_candidates` splits the entities it looks at into this many parts at once where
 // there are at least `BLAST_PAR_MIN` of them.
+/// How many of the last IDs a plugin asked about are known by their last digits, and how many that went are
+/// kept before the older half of them is let go of.
+const ASKED_PLACES: usize = 65536
+const MOST_LEFT: usize = 2048
 const BLAST_PARTS: usize = 8
 const BLAST_PAR_MIN: usize = 256
 
@@ -2550,6 +2554,14 @@ pub struct Entities {
     /// Whether plugins are asked whom a cloud doses (CAL-2835).
     pub asks_clouds: bool = false
     pub passed: LinkedMap<i32, Tag> = LinkedMap<i32, Tag>()
+    /// Whether what a plugin asked about is kept as it goes, for one that follows Paper, where an entity
+    /// answers for as long as somebody holds it; which they asked about, by the last digits of the IDs, so
+    /// that a later one takes the place of one asked about long before; and what went, as NBT by its ID, the
+    /// newest and the ones before them (CAL-2839).
+    pub keeps_left: bool = false
+    asked: List<i32> = List<i32>()
+    left: Map<i32, List<u8>> = Map<i32, List<u8>>()
+    left_before: Map<i32, List<u8>> = Map<i32, List<u8>>()
     pub arrived: List<i32> = List<i32>()
     /// Whether plugins are asked of what vehicles run into, `vehicle_meet`; the vehicles of this tick
     /// each with what it met and whether that's to board it; and what plugins said of the last tick's,
@@ -10395,6 +10407,7 @@ impl Entities {
             return
         }
         if self.tells_ways { self.note_departed(i, id) }
+        if self.keeps_left { self.note_left(i, id) }
         if self.notes_passed and not self.unloading { self.note_passed(i, id) }
         if self.noting_placed and not self.unloading { self.note_placed(id, CHANGE_ENTITY_GONE) }
         var left: (f32, bool, (i64, i64))? = none
@@ -10736,6 +10749,56 @@ impl Entities {
         self.departed.push(Departed { id: id, saved: saved, at: at, why: why })
     }
 
+    /// Has what's here and was asked about be kept as it goes from now on, or nothing (CAL-2839).
+    pub fn keep_left(mut self, on: bool) {
+        if on == self.keeps_left { return }
+        self.keeps_left = on
+        self.asked = List<i32>()
+        if on { for _ in 0..ASKED_PLACES { self.asked.push(-1) } }
+        self.left = Map<i32, List<u8>>()
+        self.left_before = Map<i32, List<u8>>()
+    }
+
+    /// Notes that a plugin asked about the entity `id`, so it may hold it. Two that ask at once each write one
+    /// number, and the worst that comes of it is that one of them isn't kept.
+    pub fn ask_about(mut self, id: i32) {
+        if not self.keeps_left or id < 0 { return }
+        self.asked[usize.wrap(id) % ASKED_PLACES] = id
+    }
+
+    // Keeps what the entity `id` at `i` is as it goes, if a plugin asked about it, but where it's off to
+    // another world and goes on there.
+    fn note_left(mut self, i: usize, id: i32) {
+        if id < 0 or self.asked[usize.wrap(id) % ASKED_PLACES] != id { return }
+        let (box, eyes, ticks) = self.seen_leaving(i) else return
+        var all = JavaHashMap<String, Tag>()
+        all.insert(String("data"), self.saved_alone(id))
+        all.insert(String("box"), Tag.List([Tag.Double(box.min_x), Tag.Double(box.min_y), Tag.Double(box.min_z), Tag.Double(box.max_x), Tag.Double(box.max_y), Tag.Double(box.max_z)]))
+        all.insert(String("eyes"), Tag.Double(f64(eyes)))
+        all.insert(String("ticks"), Tag.Int(ticks))
+        var bytes = List<u8>()
+        if let err(_) = Tag.Compound(all).write_any(mut bytes) { return }
+        if self.left.len() >= MOST_LEFT {
+            self.left_before.clear()
+            for (one, had) in self.left { self.left_before.insert(one, had.copy()) }
+            self.left.clear()
+        }
+        self.left.insert(id, bytes)
+    }
+
+    // The box of what's at `i`, how high its eyes are and how long it was there, but for one off to another world.
+    fn seen_leaving(self, i: usize) -> (Aabb, f32, i32)? {
+        let row = self.stores[self.source(i)].rows[self.offset[i]] else return none
+        let (is_away, eyes, ticks) = read_body(row.value!, |b| (b.moved_away, b.eyes, b.tick_count))
+        return if is_away { none } else { some((box_of(row.value!), eyes, ticks)) }
+    }
+
+    /// What the entity `id` was as it went, as NBT, if it's kept still (CAL-2839).
+    pub fn left_of(self, id: i32) -> List<u8>? {
+        if let kept = self.left.find(id) { return some(kept.copy()) }
+        return if let kept = self.left_before.find(id) { some(kept.copy()) } else { none }
+    }
+
     // Keeps what the entity `id` at `i` saved, as it goes, where what it does then may be told: it's gone
     // from the world before anybody's hurt by it (CAL-2835).
     fn note_passed(mut self, i: usize, id: i32) {
@@ -10863,6 +10926,7 @@ impl Entities {
 
     fn remove_fast_falling(mut self, i: usize, id: i32, uuid: (i64, i64)) {
         if self.tells_ways { self.note_departed(i, id) }
+        if self.keeps_left { self.note_left(i, id) }
         self.keep_asks(i, id)
         if not self.scored.is_empty() and not self.unloading and self.scored.contains(uuid) {
             self.unscored.push((id, uuid))

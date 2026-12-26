@@ -307,6 +307,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_poi` | 周りの目標地点の種類 `found` と、それぞれの場所 `at`。 | `pos`、種類の ID のリスト `of`、ブロック単位で最大 4096 の `radius`、空きのあるものなら 0、だれかが使っているものなら 1 の `taken`。 |
 | `get_attributes` | ある種類のエンティティが最初に持つ属性の `attributes`。それぞれの基本値つき。 | 種類の ID の `of`。 |
 | `get_burn` | アイテムが燃料として燃える `ticks`。燃えないものは 0。溶鉱炉や燻製器ではもっと早く燃え尽きます。 | アイテムの `item`。 |
+| `get_left` | ワールドから消えたときのエンティティの状態。保存されていた `data`、`box`、目の高さ `eyes`、存在していた `ticks`。残っていないものは空です。サーバーが残すのは、プラグインが問い合わせたもののうち最近の数千件で、Paper に従うプラグインが動いている間だけです。 | 持っていたハンドルの `entity`。 |
 | `get_synced_type` | ある種類のモブが作られた時点でクライアントが持つ値 `values`。形は `get_synced` と同じです。 | 種類の ID の `of`。 |
 | `get_path_type` | 歩くモブにとってその場所が何かを表す `type`。`walkable` のような、Minecraft での名前の小文字です。 | `pos`。 |
 | `get_saved` | プレイヤーの保存された `data`、統計の `count`、または最初に来た時刻、前回退出した時刻、最後にログインした時刻、最後に見られた時刻。オンラインでなくてもかまいません。 | `uuid` と、`kind` と `value`、または `times`。 |

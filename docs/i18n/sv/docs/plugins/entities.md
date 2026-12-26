@@ -307,6 +307,7 @@ Och för en värld, med `world_act`:
 | `get_poi` | Typerna för intressepunkterna runt omkring, `found`, och var var och en är, `at`. | `pos`, `of`, en lista med typ-ID:n, `radius` i block, högst 4096, och `taken`, 0 för dem med plats kvar och 1 för dem någon håller. |
 | `get_attributes` | `attributes`, attributen som entiteter av en typ börjar med, vart och ett med sitt grundvärde. | `of`, typens ID. |
 | `get_burn` | Hur många `ticks` ett föremål brinner som bränsle, 0 för ett som inte brinner. En masugn eller en rökugn förbrukar det snabbare. | `item`, föremålet. |
+| `get_left` | Vad en entitet var när den försvann från världen: det den sparade som `data`, dess `box`, hur högt dess `eyes` sitter och hur många `ticks` den fanns. Ingenting för en som inte sparats: servern behåller de senaste få tusen som en plugin frågat om, och bara medan en plugin som följer Paper körs. | `entity`, handtaget den hade. |
 | `get_synced_type` | `values`, det klienterna har av en mobb av en typ när den skapas, så som `get_synced` har dem. | `of`, typens ID. |
 | `get_path_type` | Vad en plats är för en mobb som går, `type`: Minecrafts namn på den med små bokstäver, som `walkable`. | `pos`. |
 | `get_saved` | En spelares sparade `data`, en statistiks `count`, eller när spelaren först kom, lämnade förra gången, senast loggade in och senast sågs. Spelaren behöver inte vara ansluten. | `uuid`, och `kind` och `value`, eller `times`. |

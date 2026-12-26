@@ -307,6 +307,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_poi` | 周围兴趣点的类型 `found` 及各自的位置 `at`。 | `pos`；`of`，类型 ID 列表；`radius`，以方块计，最多 4096；`taken`，0 表示还有空位的，1 表示已被占用的。 |
 | `get_attributes` | `attributes`，某类实体初始拥有的属性，各带其基础值。 | `of`，类型的 ID。 |
 | `get_burn` | 物品作为燃料燃烧的 `ticks`，不能燃烧时为 0。高炉和烟熏炉会更快耗尽它。 | 物品 `item`。 |
+| `get_left` | 实体离开世界时的样子：它保存的 `data`、它的 `box`、眼睛高度 `eyes`，以及它存在了多少 `ticks`。没有保留的则为空：服务器只保留插件询问过的最近几千个，而且只在有遵循 Paper 的插件运行时保留。 | 它当时的句柄 `entity`。 |
 | `get_synced_type` | `values`，某类生物刚生成时客户端拥有的值，写法与 `get_synced` 相同。 | `of`，类型的 ID。 |
 | `get_path_type` | 某处对行走的生物来说是什么，`type`：Minecraft 所用名称的小写，如 `walkable`。 | `pos`。 |
 | `get_saved` | 玩家保存的 `data`、一项统计的 `count`，或其首次到来、上一次离开、上次登录和上次出现的时间。玩家不必在线。 | `uuid`，以及 `kind` 和 `value`，或 `times`。 |

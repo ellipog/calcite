@@ -307,6 +307,7 @@ Y de un mundo, con `world_act`:
 | `get_poi` | Los tipos de los puntos de interés de alrededor, `found`, y dónde está cada uno, `at`. | `pos`, `of`, una lista de ID de tipos, `radius` en bloques, 4096 como mucho, y `taken`, 0 para los que tienen sitio y 1 para los que alguien ocupa. |
 | `get_attributes` | `attributes`, los atributos con los que empiezan las entidades de un tipo, cada uno con su base. | `of`, el ID del tipo. |
 | `get_burn` | Cuántos `ticks` arde un objeto como combustible, 0 si no arde. Un alto horno o un ahumador lo gasta más rápido. | `item`, el objeto. |
+| `get_left` | Lo que era una entidad al salir del mundo: lo que guardaba en `data`, su `box`, la altura de sus `eyes` y cuántos `ticks` estuvo allí. Nada si no se conserva: el servidor conserva los últimos miles por los que preguntó un plugin, y solo mientras funciona un plugin que sigue a Paper. | `entity`, el identificador que tenía. |
 | `get_synced_type` | `values`, lo que los clientes tienen de un mob de un tipo recién creado, como en `get_synced`. | `of`, el ID del tipo. |
 | `get_path_type` | Qué es un lugar para un mob que camina, `type`: el nombre que le da Minecraft en minúsculas, como `walkable`. | `pos`. |
 | `get_saved` | Los `data` guardados de un jugador, el `count` de una estadística, o cuándo llegó por primera vez, salió la vez anterior, entró por última vez y se le vio por última vez. No hace falta que esté conectado. | `uuid`, y `kind` y `value`, o `times`. |

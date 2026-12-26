@@ -307,6 +307,7 @@ Og for en verden, med `world_act`:
 | `get_poi` | Typene til interessepunktene rundt, `found`, og hvor hvert av dem er, `at`. | `pos`, `of`, en liste med type-ID-er, `radius` i blokker, høyst 4096, og `taken`, 0 for dem med ledig plass og 1 for dem noen holder. |
 | `get_attributes` | `attributes`, attributtene entiteter av en type starter med, hver med grunnverdien sin. | `of`, typens ID. |
 | `get_burn` | Hvor mange `ticks` en gjenstand brenner som brensel, 0 for en som ikke brenner. En masovn eller en røykovn bruker den opp raskere. | `item`, gjenstanden. |
+| `get_left` | Hva en entitet var da den forsvant fra verdenen: det den lagret som `data`, `box`, hvor høyt `eyes` sitter, og hvor mange `ticks` den var der. Ingenting for en som ikke er tatt vare på: serveren tar vare på de siste få tusen som en plugin har spurt om, og bare mens en plugin som følger Paper kjører. | `entity`, håndtaket den hadde. |
 | `get_synced_type` | `values`, det klientene har av en mob av en type idet den lages, slik `get_synced` har dem. | `of`, typens ID. |
 | `get_path_type` | Hva et sted er for en mob som går, `type`: navnet Minecraft har på det, med små bokstaver, som `walkable`. | `pos`. |
 | `get_saved` | De lagrede dataene til en spiller, `data`, tallet i en statistikk, `count`, eller når spilleren først kom, gikk forrige gang, sist logget inn og sist ble sett. Spilleren trenger ikke å være logget inn. | `uuid`, og `kind` og `value`, eller `times`. |
