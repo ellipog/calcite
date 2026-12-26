@@ -3,6 +3,11 @@
 /// nearly done with the rest. And the server's thread can wait for one, with every player on the server.
 /// - One read for its starts waits while sixteen reads are out, and a whole one while sixty-four are. They
 ///   go as the readers get through those, the whole ones first, each kind in the order asked.
+/// - One a player who waits in a nether portal may soon need waits with those read for their starts, behind
+///   every whole one. It goes as a whole one once something else needs it, or the server's thread waits for
+///   it, and is read once. A new one doesn't wait, as it has nothing to read: it's made in its turn, and one
+///   that's saved holds up none asked for after it. A storage provider is asked once what it has there, not
+///   for each. Asked for both ways, each is answered.
 /// - One whose chunk comes into view is read once for both, and the server gets its starts first.
 /// - One the server's thread waits for goes at once, whether it's asked for before or after that, and
 ///   before every other that no reader has taken yet.
@@ -100,13 +105,19 @@ impl Readers {
 
     // One whose chunks a storage provider keeps.
     fn provided() -> Readers {
+        let (r, _) = Readers.provided_by()
+        return r
+    }
+
+    fn provided_by() -> (Readers, Provider) {
         let dir = temp_dir()!
+        let provider = Provider.new()
         let id = WorldId.mint()
         var owners = StoreOwners.new()
-        var stores = owners.open_pinned(join(dir, "world"), id, "minecraft:overworld", MemoryFactory { provider: Provider.new(), by_section: false }, LiveJournal.new("world", id.to_string()))!
+        var stores = owners.open_pinned(join(dir, "world"), id, "minecraft:overworld", MemoryFactory { provider: provider.copy(), by_section: false }, LiveJournal.new("world", id.to_string()))!
         let store = stores.take(RecordKind.Chunk) ?? panic("no chunk store")
         _ = stores.drain_rest()
-        return Readers.of(store, dir)
+        return (Readers.of(store, dir), provider)
     }
 
     // One whose readers have sixteen reads out, the chunks at x 0 to 15 for their starts, and which
@@ -246,6 +257,86 @@ fn whole_ones_wait_behind_sixty_four() {
     check(r.handed(), "r150", "the first of two asks for a chunk goes as the second comes")
     r.done_with(64)
     check(r.handed(), "r150 r151 s16", "the whole ones first")
+    r.finish()
+}
+
+fn goes_last_for_a_portal() {
+    var r = Readers.busy(16)
+    for x in 200..204 { r.ask(Ask.Ahead(at(x), 0)) }
+    check(r.handed(), "", "sixteen reads are out")
+    for x in 100..148 { r.whole(x) }
+    r.untaken()
+    for x in 148..150 { r.whole(x) }
+    _ = r.handed()
+    r.done_with(48)
+    check(r.handed(), "r148 r149", "players' chunks asked for after it")
+    r.ask(Ask.Sooner(at(202)))
+    check(r.handed(), "r202", "a player needs it")
+    r.ask(Ask.ChunkWait([at(203).pack()]))
+    check(r.handed(), "r203", "the server's thread waits for it")
+    r.done_with(20)
+    check(r.handed(), "r200 r201", "the readers are nearly done, and none's read twice")
+    r.ask(Ask.Sooner(at(200)))
+    check(r.handed(), "", "it was read")
+    r.finish()
+}
+
+fn a_new_one_for_a_portal_is_made_in_its_turn() {
+    var r = Readers.busy(16)
+    r.state.has_gen = true
+    r.state.write(at(201), some([0, 0, 0, 5, 2, 1, 2, 3, 4]))
+    r.ask(Ask.Ahead(at(200), 1))
+    r.ask(Ask.Ahead(at(201), 2))
+    r.ask(Ask.Chunk(at(100), 3))
+    check(r.handed(), "", "sixteen reads are out")
+    check(r.told_gen(), "make:200,0:1 other make:100,0:3", "a new one, one that's saved, which gives up its number, and a player's")
+    r.done_with(16)
+    check(r.handed(), "r201", "the readers are done")
+    r.finish()
+}
+
+// A chunk that waits to be read for a player, then is asked for ahead too, and then sooner, is answered both
+// times, or the level would wait for one for good.
+fn asked_twice_is_answered_twice() {
+    var r = Readers.busy(16)
+    for x in 100..148 { r.whole(x) }
+    _ = r.handed()
+    r.whole(201)
+    r.ask(Ask.Ahead(at(201), 0))
+    r.ask(Ask.Ahead(at(202), 0))
+    r.ask(Ask.Ahead(at(202), 0))
+    check(r.handed(), "r202", "asked for ahead twice, the first is read")
+    r.ask(Ask.Sooner(at(201)))
+    r.ask(Ask.Sooner(at(202)))
+    check(r.handed(), "r201", "asked for before, that one is read")
+    r.done_with(64)
+    check(r.handed(), "r201 r202", "the readers are done")
+    r.finish()
+}
+
+// A storage provider is asked once what it has of a region while chunks of it are asked for ahead, and again
+// after anything else that's asked for, which may have changed it.
+fn a_provider_says_once_what_it_has() {
+    let (made, provider) = Readers.provided_by()
+    var r = made
+    r.state.has_gen = true
+    r.whole(500)
+    check(r.handed(), "r500", "a read that ends later")
+    _ = provider.calls()
+    for x in 0..20 { r.ask(Ask.Ahead(at(x), u64.wrap(x) + 1)) }
+    r.done_with(1)
+    r.ask(Ask.Ahead(at(20), 21))
+    check(r.handed(), "", "all are new")
+    let asked = provider.calls().filter(|c| c.starts_with("presence")).len()
+    assert(asked == 1, "asked {asked} times what's in one region")
+    assert(r.told_gen().contains("make:20,0:21"), "the last isn't made")
+    // One saved since is read.
+    r.save(21)
+    r.ask(Ask.Ahead(at(21), 22))
+    r.ask(Ask.Ahead(at(22), 23))
+    _ = r.handed()
+    let said = r.told_gen()
+    assert(said.contains("make:22,0:23") and not said.contains("make:21"), "after a save: {said}")
     r.finish()
 }
 
@@ -675,17 +766,19 @@ fn goes_no_more_as_the_files_close() {
     var r = Readers.busy(20)
     for x in 100..150 { r.whole(x) }
     r.whole(19)
+    r.ask(Ask.Ahead(at(18), 0))
     _ = r.handed()
     while r.done.next() != none {}
     r.done_with(64)
     r.ask(Ask.Close)
     check(r.handed(), "", "a stop")
-    // Two whole ones past the sixty-fourth, and the three for their starts and the one that does for both.
+    // Two whole ones past the sixty-fourth, two for their starts, and two that do for both, one of them ahead
+    // of a player in a portal.
     var dropped = List<String>()
     while let d = r.done.next() {
         if let Done.Dropped(wholes, starts) = d { dropped.push("{wholes} {starts}") }
     }
-    check(dropped.join(", "), "3 4", "those dropped")
+    check(dropped.join(", "), "4 4", "those dropped")
     r.finish()
 }
 
@@ -990,6 +1083,10 @@ fn leaves_the_end_first(v: Vanilla) {
 pub fn main() {
     waits_for_players()
     whole_ones_wait_behind_sixty_four()
+    goes_last_for_a_portal()
+    a_new_one_for_a_portal_is_made_in_its_turn()
+    asked_twice_is_answered_twice()
+    a_provider_says_once_what_it_has()
     goes_before_what_no_reader_has_taken()
     goes_soon_for_a_structure()
     go_on_between_regions_written()
