@@ -114,7 +114,7 @@ Calcite 根据服务器的操作系统和 CPU 精确匹配路径。要在同一�
 
 原生和 WASM 插件可使用 `player_join` 或全局 `tick_start`。成功回调中的更改会在游戏刻开始前依次生效。请使用事件或 `server_players` 提供的玩家句柄。每项临时设置只有最后写入的插件才能清除。
 
-- 申请 `virtual` 后，`player_set_prefix(player, "[Mod] ")` 可为签名聊天中的发送者名称和玩家列表中的名称添加前缀，并在头顶名称上方显示独立标签。签名正文和队伍规则不变。传入 `""` 即可清除。
+- 申请 `virtual` 后，`player_set_prefix(player, "[Mod] ")` 可为签名聊天中的发送者名称和玩家列表中的名称添加前缀，并在头顶名称上方显示独立标签。签名正文和队伍规则不变。传入 `""` 即可清除。`player_set_suffix(player, " *")` 在名称之后做同样的事，在标签中则紧跟在前缀之后。
 - 申请 `world_write` 后，用 `team_create("blue")` 和 `team_format("blue", 9, "[B] ", "!")` 创建并设置持久队伍。`player_set_team(player, "blue")` 会替换原队伍，传入 `""` 即可退队。`team_remove("blue")` 会删除队伍。颜色范围为 0 到 15，-1 表示重置。
 - 使用 `player_set_op_level` 须申请 `session_op`。仅有 `player_admin` 不够。设为 `require-trusted-plugins=true` 时，名为 `ranks` 的插件还需要在 `plugins/capabilities.toml` 的 `[plugins.ranks]` 下设置 `grant = ["session_op"]`。`player_set_op_level(player, 0)` 暂停管理员权限。等级 1 到 4 可授予执行命令的权限，某些命令能造成持久更改。调用 `player_clear_op_level(player)`、断开连接或卸载插件时，会恢复 `ops.json` 中的当前等级。临时等级不会保存。
 

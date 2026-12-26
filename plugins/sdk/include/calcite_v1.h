@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 26u
-#define CALCITE_V1_ABI_VERSION 0x1001au
-#define CALCITE_V1_FN_COUNT 427u
+#define CALCITE_V1_ABI_MINOR 27u
+#define CALCITE_V1_ABI_VERSION 0x1001bu
+#define CALCITE_V1_FN_COUNT 429u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2292,6 +2292,8 @@ typedef struct CalciteHostV1 {
     int32_t (*player_move_by)(void* host, uint64_t ctx, uint64_t player, const uint8_t* by_ptr, size_t by_len);
     int32_t (*inventory_set_virtual_interactive)(void* host, uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
     int32_t (*connection_resend_chunk)(void* host, uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);
+    int32_t (*player_set_suffix)(void* host, uint64_t ctx, uint64_t player, const uint8_t* suffix_ptr, size_t suffix_len);
+    int32_t (*player_suffix)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4252,6 +4254,17 @@ CALCITE_V1_IMPORT("inventory_set_virtual_interactive") int32_t calcite_v1_invent
  * `stale_handle` for another connection. (ID 426)
  */
 CALCITE_V1_IMPORT("connection_resend_chunk") int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);
+/* Queues markup to show after a player's name as chat's sender and in the tab list, after what a
+ * team adds to the name. In the label above the head, which is a line of its own over the name, it
+ * follows the prefix. Teams and signed messages stay as they are. One plugin's suffix shows at a
+ * time: setting one replaces another plugin's. It lasts through a reload of the plugin, and goes
+ * when the player disconnects or the plugin is disabled. (ID 427)
+ */
+CALCITE_V1_IMPORT("player_set_suffix") int32_t calcite_v1_player_set_suffix(uint64_t ctx, uint64_t player, const uint8_t* suffix_ptr, size_t suffix_len);
+/* Reads the suffix plugins gave a player, from the player snapshot. Does not include what a team
+ * adds after the name or look at queued writes. (ID 428)
+ */
+CALCITE_V1_IMPORT("player_suffix") int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

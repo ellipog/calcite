@@ -237,6 +237,6 @@ fn sign_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObjec
 
 离开的玩家重新加入后什么都看不到。请重新向他们显示这些对象。
 
-背后没有方块的容器界面是[物品栏](inventories.md)中的 `inventory_open_virtual`。[玩家](players.md)中的 `player_set_prefix` 也使用 `virtual` 能力。
+背后没有方块的容器界面是[物品栏](inventories.md)中的 `inventory_open_virtual`。[玩家](players.md)中的 `player_set_prefix` 和 `player_set_suffix` 也使用 `virtual` 能力。
 
 参考文档（英文）：[virtual](../../../../../docs/plugins/api/virtual.md)。

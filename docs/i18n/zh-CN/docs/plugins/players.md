@@ -42,7 +42,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 插件在 `plugin.toml` 中申请 `events`、`player_admin` 和 `world_write` 能力，这些能力在申请后即授予。
 
-更改会排入队列，在处理函数返回时按顺序应用。同一调用中之后的读取已能看到其中大多数更改，因此在 `player_set_game_mode` 之后，`player_game_mode` 立即返回新模式。经验、前缀和皮肤等例外在下文注明。
+更改会排入队列，在处理函数返回时按顺序应用。同一调用中之后的读取已能看到其中大多数更改，因此在 `player_set_game_mode` 之后，`player_game_mode` 立即返回新模式。经验、前缀、后缀和皮肤等例外在下文注明。
 
 ## 区域 {#regions}
 
@@ -156,10 +156,55 @@ pub fn tempban(ctx: GlobalCtx, who: Player, minutes: i32) -> Text ! Text {
 | `player_set_prefix(player, prefix)` | 在聊天、玩家列表和玩家头顶的标签中，于玩家名称前显示标记，直到用 `""` 清除。它既不改变队伍，也不改变签名聊天。需要 `virtual`。 | 超过 256 字节时返回 `bad_argument`。`stale_handle`。 |
 | `player_set_prefix_layer(player, prefix)` | 作用相同，用于 `[AFK]` 等临时前缀，与基础前缀分开保存。最新的层放在旧层和基础前缀之前。更新某一层时保留其位置，传入 `""` 只清除本插件的层。玩家断开连接，或插件卸载或重载时，层会消失。需要 `virtual`。 | 超过 256 字节时返回 `bad_argument`。`stale_handle`。 |
 | `player_prefix(player)` | 插件给玩家设置的前缀（包括各层），以 NBT 文本组件表示。不包括队伍和仍在排队的更改。 | `stale_handle`。 |
+| `player_set_suffix(player, suffix)` | 在聊天和玩家列表中，将标记文本显示在玩家名字之后，位于其队伍添加的内容之后。头顶标签是名字上方独立的一行，因此在那里它紧跟在前缀之后。它既不更改队伍，也不更改已签名的聊天。同一时间只显示一个插件的后缀：最后设置的会替换其他插件的，而 `""` 只清除本插件的后缀。需要 `virtual`。 | 超过 256 字节，或含有换行符等控制字符时返回 `bad_argument`。`stale_handle`。 |
+| `player_suffix(player)` | 插件给玩家设置的后缀，为 NBT 文本组件。不包含队伍的内容和仍在队列中的更改。 | `stale_handle`。 |
 | `player_set_op_level(player, level)` | 授予玩家 0 到 4 的管理员等级，直到该等级被清除、玩家断开连接或插件卸载。不修改 `ops.json`。需要 `session_op`。 | 不在 0 到 4 之间时返回 `bad_argument`。`stale_handle`。 |
 | `player_clear_op_level(player)` | 移除插件设置的管理员等级，恢复为玩家保存的等级。需要 `session_op`。 | `stale_handle`。 |
 
 `session_op` 在清单申请后即授予，除非管理员拒绝。设为 `require-trusted-plugins=true` 时，它需要在 `plugins/capabilities.toml` 中用 `grant` 授予，`trusted-plugins` 中的插件也不例外。见[能力](capabilities-and-budgets.md#capabilities)。
+
+前缀和后缀会一直保留，直到被清除、玩家离开或插件被禁用，插件重新加载后仍然保留。热重启也会使它们消失，而且之后不会触发 `"player_join"`。因此，请在玩家加入时、在 `"hot_restart_adopt"` 中以及每次玩家等级变化时设置这两项。设置与现有内容相同的值不会发送任何东西。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.attrs.{Access, on, permission, plugin}
+import calcite.kit.{Event, has_permission}
+
+@plugin(id: "badges", name: "Badges", version: "0.1.0", api: "1.26")
+pub struct Badges {
+    staff: Staff
+    member: Member
+    join: Join
+    back: Back
+}
+
+@permission("badges.staff", default: Access.Op)
+pub struct Staff {}
+
+@permission("badges.member", default: Access.Everyone)
+pub struct Member {}
+
+// `[Staff] Steve *` in chat and the tab list. Call it again when a rank changes.
+fn show(ctx: RegionCtx, player: Player) ! AbiError {
+    let staff = try has_permission(ctx, player, "badges.staff")
+    let member = try has_permission(ctx, player, "badges.member")
+    try ctx.player_set_prefix(player, if staff { "<red>[Staff]</red> " } else { "" })
+    try ctx.player_set_suffix(player, if member { " <gold>*</gold>" } else { "" })
+}
+
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try show(ctx, player)
+}
+
+// A hot restart brought them along without a join.
+@on("hot_restart_adopt")
+pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try show(ctx, player)
+}
+```
 
 ## 标题、饥饿值与成书 {#titles-food-and-books}
 
