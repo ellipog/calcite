@@ -104,6 +104,43 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 它需要 `events` 和 `world_write`。靠近区域边缘时，方框可能超出该区域，此时 `entities_in_box` 以 `out_of_region` 失败。
 
+## 给生物的命令 {#mob-orders}
+
+插件不必替换生物的 AI，也能告诉它做什么。在事件、任务和命令中，`mob_navigate`、`mob_stop`、`mob_look_at`、`mob_set_target` 和 `mob_attack` 可用于区域内的任何生物，需要 `providers` 能力和 1.27 及以后的宿主。下面的插件会让铁傀儡追击攻击其他玩家的玩家：
+
+```calx
+import calcite.{AbiError, BlockBox, Entity, RegionCtx, RegistryEntry, World}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "golemguard", name: "Golem guard", version: "0.1.0", api: "1.27")
+pub struct GolemGuard {
+    attacked: Attacked
+}
+
+const PLAYER: u32 = 128
+
+// Iron golems within 16 blocks go after a player who hits another player. Ones a player built don't.
+@on("player_attack_entity")
+pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let hit = e.get<i64>("entity") else return
+    let victim = try ctx.entity_snapshot(Entity { raw: u64.wrap(hit) })
+    if victim.flags & PLAYER == 0 { return }
+    let world = World { raw: (try ctx.player_location(player)).world }
+    let (x, y, z) = (i32.saturate(victim.x), i32.saturate(victim.y), i32.saturate(victim.z))
+    let box = BlockBox { min_x: x - 16, min_y: y - 16, min_z: z - 16, max_x: x + 16, max_y: y + 16, max_z: z + 16 }
+    for near in try ctx.entities_in_box(world, box) {
+        if near.flags & PLAYER != 0 or try ctx.id_name(RegistryEntry { raw: near.kind }) != "minecraft:iron_golem" { continue }
+        try ctx.mob_set_target(Entity { raw: near.entity }, some(try ctx.player_entity(player)))
+    }
+}
+```
+
+生物会在下一次思考时执行命令一次。它自己的 goal 或 Brain 仍会运行，之后可能改变它的路径或目标，所以要让它一直照做，就再次给出命令。每种命令只有最后一次有效。如果有 [`"mob_ai"` 提供者](providers.md#mob-ai)替换或包装了该类型，其 `act` 给出的命令优先于在这里给出的同种命令。
+
+如果生物在下一回合不思考（例如带有 `NoAI`），或它所在的区块不运算实体，命令会被丢弃。`/tick freeze` 期间命令会等待。不是生物的实体返回 `unsupported`，末影龙和人体模型也是如此。其他区域中的生物返回 `out_of_region`。生物会选定哪些目标、`mob_attack` 能击中什么，都与[生物 AI](providers.md#mob-ai)相同。
+
 ## 自定义实体类型 {#custom-entity-types}
 
 插件[注册](registries.md)的实体类型由 `entity_spawn` 生成；如果它是 `summonable`，也可以由 `/summon` 生成。它的实体有位置、朝向、标签以及每个实体都有的其他内容，大小是该类型的大小，可以是 0 × 0。它会停在原处，除非该类型有 [`physics` 回调](registries.md#callbacks)，由该回调在每个游戏刻移动它。保存时，它会保留服务器不读取的每个键，比如插件自己的键。如果已保存实体的插件没有加载，它会在所在区块加载时被丢弃，就像原版丢弃它不认识类型的实体一样。

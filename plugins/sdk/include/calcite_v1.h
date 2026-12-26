@@ -32,8 +32,8 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 26u
-#define CALCITE_V1_ABI_VERSION 0x1001au
+#define CALCITE_V1_ABI_MINOR 27u
+#define CALCITE_V1_ABI_VERSION 0x1001bu
 #define CALCITE_V1_FN_COUNT 427u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
@@ -2841,45 +2841,60 @@ CALCITE_V1_IMPORT("player_abilities") int32_t calcite_v1_player_abilities(uint64
  * 146)
  */
 CALCITE_V1_IMPORT("player_set_abilities") int32_t calcite_v1_player_set_abilities(uint64_t ctx, uint64_t player, const uint8_t* abilities_ptr, size_t abilities_len);
-/* Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to walk to a
- * point, as a goal's `moveTo` does: its navigation finds the path and moves it. Returns
- * `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` elsewhere or for another
- * mob. (ID 147)
+/* Orders a mob to walk to a point, as a goal's `moveTo` does: its navigation finds the path and
+ * moves it. In `mob_ai`'s `act`, and a goal's `start`, `stop` and `tick`, it takes only the acting
+ * mob, with `denied` for another. In `sense`, `can_use` and `can_continue` it returns
+ * `wrong_phase`. Hosts from 1.27 on take it in other region calls too, for any mob in the region,
+ * which follows it once, the next time it thinks. There, something that isn't a mob, an ender
+ * dragon or a mannequin returns `unsupported`, and so does a mob that follows no paths: a slime,
+ * magma cube, sulfur cube, ghast, happy ghast, phantom, vex, bat, squid, glow squid or shulker.
+ * Earlier hosts return `denied`. (ID 147)
  */
 CALCITE_V1_IMPORT("mob_navigate") int32_t calcite_v1_mob_navigate(uint64_t ctx, uint64_t entity, const uint8_t* to_ptr, size_t to_len, double speed);
-/* Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to drop its
- * path. Returns `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` elsewhere or
- * for another mob. (ID 148)
+/* Orders a mob to drop its path. In `mob_ai`'s `act`, and a goal's `start`, `stop` and `tick`, it
+ * takes only the acting mob, with `denied` for another. In `sense`, `can_use` and `can_continue`
+ * it returns `wrong_phase`. Hosts from 1.27 on take it in other region calls too, for any mob in
+ * the region, which follows it once, the next time it thinks. There, something that isn't a mob,
+ * an ender dragon or a mannequin returns `unsupported`. Earlier hosts return `denied`. (ID 148)
  */
 CALCITE_V1_IMPORT("mob_stop") int32_t calcite_v1_mob_stop(uint64_t ctx, uint64_t entity);
-/* Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to turn its
- * head toward a point at its usual speed. Returns `wrong_phase` in `sense`, `can_use` and
- * `can_continue`, and `denied` elsewhere or for another mob. (ID 149)
+/* Orders a mob to turn its head toward a point at its usual speed. In `mob_ai`'s `act`, and a
+ * goal's `start`, `stop` and `tick`, it takes only the acting mob, with `denied` for another. In
+ * `sense`, `can_use` and `can_continue` it returns `wrong_phase`. Hosts from 1.27 on take it in
+ * other region calls too, for any mob in the region, which follows it once, the next time it
+ * thinks. There, something that isn't a mob, an ender dragon or a mannequin returns `unsupported`.
+ * Earlier hosts return `denied`. (ID 149)
  */
 CALCITE_V1_IMPORT("mob_look_at") int32_t calcite_v1_mob_look_at(uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len);
-/* Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to take up a
- * target, as a target goal does, or to drop the one it has. A target it can't attack leaves it
- * with none: a dead entity, a player in creative or spectator mode, a ghast, one an iron golem
- * won't attack, or a tame mob's owner. A mob with an owner takes up only what a tame wolf would
- * for its owner: not its owner, a creeper, a ghast, a tame wolf with the same owner, any other
- * tame animal or tamed horse, or a player its owner can't harm, and no player while its owner is
- * offline. A target it may not take still returns `ok`, and leaves it with no target. A creeper
- * ordered to take a goat keeps the target it had, as in vanilla. Returns `wrong_phase` in `sense`,
- * `can_use` and `can_continue`, and `denied` elsewhere or for another mob. (ID 150)
+/* Orders a mob to take up a target, as a target goal does, or to drop the one it has. A target it
+ * can't attack leaves it with none: a dead entity, a player in creative or spectator mode, a
+ * ghast, one an iron golem won't attack, or a tame mob's owner. A mob with an owner takes up only
+ * what a tame wolf would for its owner: not its owner, a creeper, a ghast, a tame wolf with the
+ * same owner, any other tame animal or tamed horse, or a player its owner can't harm, and no
+ * player while its owner is offline. A target it may not take still returns `ok`, and leaves it
+ * with no target. A creeper ordered to take a goat keeps the target it had, as in vanilla. In
+ * `mob_ai`'s `act`, and a goal's `start`, `stop` and `tick`, it takes only the acting mob, with
+ * `denied` for another. In `sense`, `can_use` and `can_continue` it returns `wrong_phase`. Hosts
+ * from 1.27 on take it in other region calls too, for any mob in the region, which follows it
+ * once, the next time it thinks. There, something that isn't a mob, an ender dragon or a mannequin
+ * returns `unsupported`. Earlier hosts return `denied`. (ID 150)
  */
 CALCITE_V1_IMPORT("mob_set_target") int32_t calcite_v1_mob_set_target(uint64_t ctx, uint64_t entity, uint64_t target);
-/* Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to hit an
- * entity, as a melee goal does: when it thinks, if the entity is within its reach and in its
- * sight, it swings and deals its attack. An entity `mob_set_target` would leave it without, such
- * as a dead one or a player in creative mode, isn't hit, nor is one out of reach or sight, and the
- * call still returns `ok`. Nothing paces the hits, so the plugin sets the cooldown. A mob with an
- * owner hits only what `mob_set_target` would let it take up, and a tame wolf whose type a plugin
- * claims gives its owner nothing for what it deals. A mob with an attack damage but no melee
- * attack in vanilla, such as a guardian, an evoker, an illusioner, a witch, a wither, a parrot or
- * a rabbit, strikes for that damage, and a slime or magma cube for its size; a creeper swings and
- * deals nothing. Returns `unsupported` for a mob whose type has no attack damage, such as a cow or
- * a horse, and for a tiny slime, which hurts nothing, `wrong_phase` in `sense`, `can_use` and
- * `can_continue`, and `denied` elsewhere or for another mob. (ID 151)
+/* Orders a mob to hit an entity, as a melee goal does: when it thinks, if the entity is within its
+ * reach and in its sight, it swings and deals its attack. An entity `mob_set_target` would leave
+ * it without, such as a dead one or a player in creative mode, isn't hit, nor is one out of reach
+ * or sight, and the call still returns `ok`. Nothing paces the hits, so the plugin sets the
+ * cooldown. A mob with an owner hits only what `mob_set_target` would let it take up, and a tame
+ * wolf whose type a plugin claims gives its owner nothing for what it deals. A mob with an attack
+ * damage but no melee attack in vanilla, such as a guardian, an evoker, an illusioner, a witch, a
+ * wither, a parrot or a rabbit, strikes for that damage, and a slime or magma cube for its size; a
+ * creeper swings and deals nothing. Returns `unsupported` for a mob whose type has no attack
+ * damage, such as a cow or a horse, and for a tiny slime, which hurts nothing. In `mob_ai`'s
+ * `act`, and a goal's `start`, `stop` and `tick`, it takes only the acting mob, with `denied` for
+ * another. In `sense`, `can_use` and `can_continue` it returns `wrong_phase`. Hosts from 1.27 on
+ * take it in other region calls too, for any mob in the region, which follows it once, the next
+ * time it thinks. There, something that isn't a mob, an ender dragon or a mannequin returns
+ * `unsupported`. Earlier hosts return `denied`. (ID 151)
  */
 CALCITE_V1_IMPORT("mob_attack") int32_t calcite_v1_mob_attack(uint64_t ctx, uint64_t entity, uint64_t target);
 /* Takes a mob effect off a living entity. Served in `mob_ai`'s `act` for the acting mob, applied

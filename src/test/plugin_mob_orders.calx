@@ -1,0 +1,759 @@
+/// Orders to mobs from a plugin's commands, events and tasks: `mob_navigate`, `mob_stop`,
+/// `mob_look_at`, `mob_set_target` and `mob_attack` outside `mob_ai`, on mobs with goals and with a
+/// Brain, ones just spawned, and ones whose type a plugin replaces or wraps. An order is followed
+/// once, waits while ticks are frozen, and is dropped for a mob with no AI. What takes no orders is
+/// refused. On native and wasm guests, replayed on 1 and 4 workers, in a crowd that ends up the same
+/// on 1 worker and 4, and in a world split into regions.
+module test.plugin_mob_orders
+
+import chat.language.{Language}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED}
+import plugin.loader.{Notice}
+import plugin.notices.{why}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundSystemChat, ServerboundAttack}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import server.i18n.{Locale}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server_on, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, plugin_host, published, recorded_with_data, replayed_with_data, run_child, run_child_on}
+import world.entities.{parse_check_entities}
+
+// Where both of the crowd's servers' new entities' seeds start.
+const SEEDS: i64 = 7919
+
+const HERDER: str = #"
+import calcite.{AbiError, BlockBox, ENTITY_SNAPSHOT_SIZE, Entity, EntitySnapshot, LOG_LEVEL_INFO, REGISTRY_ENTITY_TYPE, RegionCtx, RegistryEntry, STATUS_NOT_FOUND, Vec3}
+import calcite.attrs.{command, on, override, plugin, task}
+import calcite.kit.{Event, TaskOn, Text}
+
+@plugin(id: "herder", api: "1.27")
+pub struct Herder {
+    walk: Walk
+    halt: Halt
+    either: Either
+    look: Look
+    chase: Chase
+    drop_it: DropIt
+    strike: Strike
+    rally: Rally
+    hatch: Hatch
+    keep: Keep
+    again: Again
+    refusals: Refusals
+    guard: Guard
+    on_damage: OnDamage
+    chickens: Chickens
+    sheep: Sheep
+}
+
+const PLAYER: u32 = 128
+
+fn around(ctx: RegionCtx, at: Vec3) -> List<EntitySnapshot> ! AbiError {
+    let world = try ctx.world_by_name("minecraft:overworld")
+    let (x, z) = (i32.saturate(at.x), i32.saturate(at.z))
+    return try ctx.entities_in_box(world, BlockBox { min_x: x - 14, min_y: -64, min_z: z - 14, max_x: x + 14, max_y: -40, max_z: z + 14 })
+}
+
+fn named(ctx: RegionCtx, s: EntitySnapshot) -> String ! AbiError {
+    return (try ctx.id_name(RegistryEntry { raw: s.kind })).replace("minecraft:", "")
+}
+
+fn first(ctx: RegionCtx, kind: String, at: Vec3) -> Entity ! AbiError {
+    for s in try around(ctx, at) {
+        if (try named(ctx, s)) == kind { return Entity { raw: s.entity } }
+    }
+    fail AbiError { code: STATUS_NOT_FOUND }
+}
+
+fn away(e: AbiError) -> Text { return Text.plain("refused {e.code}.") }
+
+fn walked(ctx: RegionCtx, kind: String, at: Vec3) -> String ! AbiError {
+    try ctx.mob_navigate(try first(ctx, kind, at), at, 1.0)
+    return "walks."
+}
+
+@command("walk")
+pub fn walk(ctx: RegionCtx, kind: String, at: Vec3) -> Text { return match walked(ctx, kind, at) { ok(text) => Text.plain(text), err(e) => away(e) } }
+
+fn halted(ctx: RegionCtx, kind: String, at: Vec3) -> String ! AbiError {
+    try ctx.mob_stop(try first(ctx, kind, at))
+    return "halts."
+}
+
+@command("halt")
+pub fn halt(ctx: RegionCtx, kind: String, at: Vec3) -> Text { return match halted(ctx, kind, at) { ok(text) => Text.plain(text), err(e) => away(e) } }
+
+// Of an order to go and one to stay, the last counts.
+fn either_way(ctx: RegionCtx, kind: String, last: String, at: Vec3) -> String ! AbiError {
+    let mob = try first(ctx, kind, at)
+    if last == "go" {
+        try ctx.mob_stop(mob)
+        try ctx.mob_navigate(mob, at, 1.0)
+    } else {
+        try ctx.mob_navigate(mob, at, 1.0)
+        try ctx.mob_stop(mob)
+    }
+    return "told both."
+}
+
+@command("either")
+pub fn either(ctx: RegionCtx, kind: String, last: String, at: Vec3) -> Text { return match either_way(ctx, kind, last, at) { ok(text) => Text.plain(text), err(e) => away(e) } }
+
+fn looked(ctx: RegionCtx, kind: String, at: Vec3) -> String ! AbiError {
+    try ctx.mob_look_at(try first(ctx, kind, at), at)
+    return "looks."
+}
+
+@command("look")
+pub fn look(ctx: RegionCtx, kind: String, at: Vec3) -> Text { return match looked(ctx, kind, at) { ok(text) => Text.plain(text), err(e) => away(e) } }
+
+fn chased(ctx: RegionCtx, kind: String, victim: String, at: Vec3) -> String ! AbiError {
+    try ctx.mob_set_target(try first(ctx, kind, at), some(try first(ctx, victim, at)))
+    return "chases."
+}
+
+@command("chase")
+pub fn chase(ctx: RegionCtx, kind: String, victim: String, at: Vec3) -> Text { return match chased(ctx, kind, victim, at) { ok(text) => Text.plain(text), err(e) => away(e) } }
+
+fn dropped(ctx: RegionCtx, kind: String, at: Vec3) -> String ! AbiError {
+    try ctx.mob_set_target(try first(ctx, kind, at), none)
+    return "drops it."
+}
+
+@command("dropit")
+pub fn drop_it(ctx: RegionCtx, kind: String, at: Vec3) -> Text { return match dropped(ctx, kind, at) { ok(text) => Text.plain(text), err(e) => away(e) } }
+
+fn struck(ctx: RegionCtx, kind: String, victim: String, at: Vec3) -> String ! AbiError {
+    try ctx.mob_attack(try first(ctx, kind, at), try first(ctx, victim, at))
+    return "strikes."
+}
+
+@command("strike")
+pub fn strike(ctx: RegionCtx, kind: String, victim: String, at: Vec3) -> Text { return match struck(ctx, kind, victim, at) { ok(text) => Text.plain(text), err(e) => away(e) } }
+
+fn rallied(ctx: RegionCtx, kind: String, victim: String, at: Vec3) -> String ! AbiError {
+    let prey = try first(ctx, victim, at)
+    var n = 0
+    for s in try around(ctx, at) {
+        if (try named(ctx, s)) != kind { continue }
+        try ctx.mob_set_target(Entity { raw: s.entity }, some(prey))
+        n += 1
+    }
+    return "sent {n}."
+}
+
+@command("rally")
+pub fn rally(ctx: RegionCtx, kind: String, victim: String, at: Vec3) -> Text { return match rallied(ctx, kind, victim, at) { ok(text) => Text.plain(text), err(e) => away(e) } }
+
+// One spawned here is told where to go before it's there.
+fn hatched(ctx: RegionCtx, kind: String, at: Vec3) -> String ! AbiError {
+    let world = try ctx.world_by_name("minecraft:overworld")
+    let born = try ctx.entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:{kind}"), Vec3 { x: at.x - 8.0, y: at.y, z: at.z }, [])
+    try ctx.mob_navigate(born, at, 1.0)
+    return "hatched."
+}
+
+@command("hatch")
+pub fn hatch(ctx: RegionCtx, kind: String, at: Vec3) -> Text { return match hatched(ctx, kind, at) { ok(text) => Text.plain(text), err(e) => away(e) } }
+
+// Tells it again every 5 ticks, from a task of its own.
+fn kept(ctx: RegionCtx, kind: String, at: Vec3) -> String ! AbiError {
+    let mob = try first(ctx, kind, at)
+    var data = List<u8>()
+    for v in [mob.raw, at.x.to_bits(), at.y.to_bits(), at.z.to_bits()] {
+        for k in 0..8 { data.push(u8.wrap(v >> (8 * k))) }
+    }
+    _ = try Again.after(ctx, TaskOn.Entity(mob), 1, 5, data)
+    return "keeps at it."
+}
+
+@command("keep")
+pub fn keep(ctx: RegionCtx, kind: String, at: Vec3) -> Text { return match kept(ctx, kind, at) { ok(text) => Text.plain(text), err(e) => away(e) } }
+
+@task
+pub fn again(ctx: RegionCtx, data: List<u8>) ! AbiError {
+    var words = List<u64>()
+    for w in 0usize..4 {
+        var v: u64 = 0
+        for k in 0usize..8 { v |= u64(data[w * 8 + k]) << u32.wrap(8 * k) }
+        words.push(v)
+    }
+    try ctx.mob_navigate(Entity { raw: words[0] }, Vec3 { x: f64.from_bits(words[1]), y: f64.from_bits(words[2]), z: f64.from_bits(words[3]) }, 1.0)
+}
+
+fn walk_code(ctx: RegionCtx, mob: Entity, to: Vec3, speed: f64) -> String {
+    return match ctx.mob_navigate(mob, to, speed) { ok => String("ok"), err(e) => "{e.code}" }
+}
+
+fn stop_code(ctx: RegionCtx, mob: Entity) -> String {
+    return match ctx.mob_stop(mob) { ok => String("ok"), err(e) => "{e.code}" }
+}
+
+fn look_code(ctx: RegionCtx, mob: Entity, to: Vec3) -> String {
+    return match ctx.mob_look_at(mob, to) { ok => String("ok"), err(e) => "{e.code}" }
+}
+
+fn chase_code(ctx: RegionCtx, mob: Entity, victim: Entity?) -> String {
+    return match ctx.mob_set_target(mob, victim) { ok => String("ok"), err(e) => "{e.code}" }
+}
+
+fn strike_code(ctx: RegionCtx, mob: Entity, victim: Entity) -> String {
+    return match ctx.mob_attack(mob, victim) { ok => String("ok"), err(e) => "{e.code}" }
+}
+
+// What each order gives for what can't follow it.
+fn refused(ctx: RegionCtx, at: Vec3) -> String ! AbiError {
+    var out = List<String>()
+    let zombie = try first(ctx, "zombie", at)
+    let cow = try first(ctx, "cow", at)
+    for kind in ["player", "item", "oak_boat", "ender_dragon", "mannequin"] {
+        let other = try first(ctx, String(kind), at)
+        out.push("{kind} {walk_code(ctx, other, at, 1.0)} {stop_code(ctx, other)} {look_code(ctx, other, at)} {chase_code(ctx, other, none)} {strike_code(ctx, other, cow)}")
+    }
+    let boat = try first(ctx, "oak_boat", at)
+    out.push("cow {strike_code(ctx, cow, zombie)}")
+    let slime = try first(ctx, "slime", at)
+    out.push("slime {walk_code(ctx, slime, at, 1.0)} {stop_code(ctx, slime)} {strike_code(ctx, slime, cow)}")
+    out.push("itself {chase_code(ctx, zombie, some(zombie))} {strike_code(ctx, zombie, zombie)}")
+    out.push("boat {chase_code(ctx, zombie, some(boat))} {strike_code(ctx, zombie, boat)}")
+    out.push("nothing {stop_code(ctx, Entity { raw: 0 })} {strike_code(ctx, zombie, Entity { raw: 0 })}")
+    let gone = Entity { raw: zombie.raw + 100000 }
+    out.push("gone {stop_code(ctx, gone)} {chase_code(ctx, zombie, some(gone))} {strike_code(ctx, zombie, gone)}")
+    let nowhere = Vec3 { x: at.x, y: 5000.0, z: at.z }
+    out.push("nowhere {walk_code(ctx, cow, nowhere, 1.0)} {walk_code(ctx, cow, at, 11.0)} {look_code(ctx, cow, Vec3 { x: 0.0 / 0.0, y: 0.0, z: 0.0 })}")
+    return "[{out.join(", ")}]"
+}
+
+@command("refusals")
+pub fn refusals(ctx: RegionCtx, at: Vec3) -> Text { return match refused(ctx, at) { ok(text) => Text.plain(text), err(e) => away(e) } }
+
+// Iron golems near a player who hits another go after them.
+// The victim and the mob hitting a player can be out of the entity list during this call.
+@on("entity_damage")
+pub fn on_damage(ctx: RegionCtx, e: Event) ! AbiError {
+    let victim = Entity { raw: e.get<u64>("entity")! }
+    let seen = try ctx.entity_snapshot(victim)
+    if (try named(ctx, seen)) == "cow" {
+        try ctx.mob_look_at(victim, Vec3 { x: 2.5, y: -60.0, z: 4.5 })
+        try ctx.log(LOG_LEVEL_INFO, "cow looked")
+    }
+    if seen.flags & PLAYER == 0 { return }
+    let raw = e.get<u64>("attacker") else return
+    let attacker = Entity { raw: raw }
+    if (try named(ctx, try ctx.entity_snapshot(attacker))) != "iron_golem" { return }
+    try ctx.mob_look_at(attacker, Vec3 { x: seen.x, y: seen.y, z: seen.z })
+    try ctx.log(LOG_LEVEL_INFO, "golem looked")
+}
+
+@on("player_attack_entity")
+pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let hit = e.get<i64>("entity") else return
+    let victim = try ctx.entity_snapshot(Entity { raw: u64.wrap(hit) })
+    if victim.flags & PLAYER == 0 { return }
+    for near in try around(ctx, Vec3 { x: victim.x, y: victim.y, z: victim.z }) {
+        if (try named(ctx, near)) != "iron_golem" { continue }
+        try ctx.mob_set_target(Entity { raw: near.entity }, some(try ctx.player_entity(player)))
+        try ctx.log(LOG_LEVEL_INFO, "golem sent")
+    }
+}
+
+// A chicken always walks to its corner.
+@override("mob_ai", target: "minecraft:chicken", replace: true)
+pub fn chickens(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    if op == 1 and input.len() >= ENTITY_SNAPSHOT_SIZE {
+        try ctx.mob_navigate(Entity { raw: EntitySnapshot.read(input, 0).entity }, Vec3 { x: 2.5, y: -60.0, z: 12.5 }, 1.0)
+    }
+    return []
+}
+
+// A sheep's own goals run, and nothing more is asked of it.
+@override("mob_ai", target: "minecraft:sheep")
+pub fn sheep(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError { return try Sheep.call_next(ctx, op, input) }
+"#
+
+fn lines(notices: List<Notice>) -> List<String> {
+    var out = List<String>()
+    for n in notices {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Refused(id, problem) => panic("{id}: {why(problem, Locale.En)}"),
+            Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    return out
+}
+
+fn heard(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    return lines(d.host.take_notices())
+}
+
+/// The answer to `command`: the console's or, where a plugin runs it in a region, which the
+/// console can't ask for, the first player's, an operator so that many aren't spam.
+fn answer_either(rig: mut Rig, command: String) -> String {
+    let got = answer(mut rig, command.copy())
+    if not got.starts_with("Unknown or incomplete command") { return got }
+    return typed(mut rig, 0, command)
+}
+
+/// What the player `client` is told as they type `command`.
+fn typed(rig: mut Rig, client: usize, command: String) -> String {
+    rig.clients[client].command_packets = some([])
+    rig.send(client, packet(ServerboundChatCommand { command: command.copy() }, State.Play))
+    for _ in 0..20 {
+        var said = String()
+        if let packets = rig.clients[client].command_packets {
+            for (name, body) in packets {
+                if name != "system_chat" { continue }
+                var r = Reader.new(body.copy())
+                said.push_str(ClientboundSystemChat.read(mut r)!.content.get_string(Language.empty()))
+            }
+        }
+        if not said.is_empty() {
+            rig.clients[client].command_packets = none
+            return said
+        }
+        rig.tick()
+    }
+    panic("{command}: no answer")
+}
+
+fn says(rig: mut Rig, command: String, want: String) {
+    let got = answer_either(mut rig, command.copy())
+    assert(got.contains(want), "{command}: {got}, not {want}")
+}
+
+fn settled(rig: mut Rig) {
+    for c in 0..rig.clients.len() {
+        if not rig.clients[c].closed { rig.accept_pending(c) }
+    }
+}
+
+// The ID and place of the one `kind` here, if there's one.
+fn found(rig: Rig, kind: str) -> (i32, f64, f64)? {
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        if p.kind == "minecraft:{kind}" { return some((p.id, p.x, p.z)) }
+    }
+    return none
+}
+
+fn off(rig: Rig, kind: str, x: f64, z: f64) -> f64 {
+    let (_, px, pz) = found(rig, kind) else panic("no {kind}")
+    let (dx, dz) = (px - x, pz - z)
+    return (dx * dx + dz * dz).sqrt()
+}
+
+// Ticks till the `kind` here is by `x`, `z`, told `order` again every 20 ticks where there's one.
+fn arrives(rig: mut Rig, kind: str, x: f64, z: f64, ticks: i32, order: String? = none) {
+    for t in 0..ticks {
+        if off(rig, kind, x, z) < 1.5 { return }
+        if let again = order {
+            if t % 20 == 19 { _ = answer_either(mut rig, again.copy()) }
+        }
+        rig.tick()
+    }
+    panic("the {kind} is {off(rig, kind, x, z)} from {x} {z}")
+}
+
+fn health(rig: mut Rig, kind: str) -> String {
+    let told = answer_either(mut rig, "data get entity @e[type={kind},limit=1] Health")
+    let at = told.find("data: ") else return told
+    return told[at + 6..]
+}
+
+fn cleared(rig: mut Rig, trace: mut List<String>) {
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        if p.kind != "minecraft:player" { trace.push("{p.kind} {p.id} {p.x} {p.z}") }
+    }
+    rig.console("tp @e[type=!minecraft:player] 0 -300 0")
+    rig.console("kill @e[type=!minecraft:player]")
+    rig.tick_n(25)
+    assert(found(rig, "cow") == none and found(rig, "zombie") == none, "some are left")
+}
+
+fn summon(rig: mut Rig, kind: str, x: f64, z: f64, nbt: str = "") {
+    rig.console("summon minecraft:{kind} {x} -60 {z} \{{nbt}\}")
+}
+
+fn prepared(rig: mut Rig) {
+    _ = rig.join("Steve")
+    rig.console("op Steve")
+    for rule in ["spawn_mobs false", "random_tick_speed 0", "mob_drops false", "entity_drops false", "advance_time false", "natural_health_regeneration false"] { rig.console("gamerule {rule}") }
+    rig.console("difficulty normal")
+    rig.console("time set 18000")
+    rig.console("gamemode creative Steve")
+    rig.console("fill -8 -61 -8 24 -61 24 minecraft:stone")
+    rig.console("fill -8 -60 -8 24 -55 24 minecraft:air")
+    rig.console("tp Steve 0.5 -60 -6.5 0 0")
+    rig.tick_n(3)
+    settled(mut rig)
+    _ = heard(mut rig)
+}
+
+fn walks(rig: mut Rig, trace: mut List<String>) {
+    summon(mut rig, "cow", 2.5, 4.5)
+    rig.tick()
+    says(mut rig, "walk cow 12.5 -60 4.5", "walks.")
+    arrives(mut rig, "cow", 12.5, 4.5, 140)
+    says(mut rig, "walk cow 2.5 -60 4.5", "walks.")
+    rig.tick_n(20)
+    says(mut rig, "halt cow 2.5 -60 4.5", "halts.")
+    rig.tick_n(5)
+    let (_, x, z) = found(rig, "cow")!
+    assert(x > 4.5, "the cow was there before it was stopped")
+    rig.tick_n(10)
+    assert(off(rig, "cow", x, z) < 0.3, "the cow went on")
+    says(mut rig, "either cow stay 2.5 -60 4.5", "told both.")
+    rig.tick_n(15)
+    assert(off(rig, "cow", x, z) < 0.3, "the cow didn't stay")
+    says(mut rig, "either cow go 2.5 -60 4.5", "told both.")
+    arrives(mut rig, "cow", 2.5, 4.5, 140)
+    cleared(mut rig, mut trace)
+
+    // By a task of its own, and as it's spawned.
+    summon(mut rig, "goat", 2.5, 8.5)
+    rig.tick()
+    says(mut rig, "keep goat 14.5 -60 8.5", "keeps at it.")
+    arrives(mut rig, "goat", 14.5, 8.5, 200)
+    cleared(mut rig, mut trace)
+    says(mut rig, "hatch pig 12.5 -60 4.5", "hatched.")
+    rig.tick()
+    assert(off(rig, "pig", 4.5, 4.5) < 1.0, "the pig hatched elsewhere")
+    arrives(mut rig, "pig", 12.5, 4.5, 140)
+    cleared(mut rig, mut trace)
+}
+
+// A pig that faces south turns its head to the southwest.
+fn looks(rig: mut Rig, trace: mut List<String>) {
+    summon(mut rig, "pig", 4.5, 4.5, "Rotation:[0f,0f]")
+    rig.tick()
+    let (id, _, _) = found(rig, "pig")!
+    rig.clients[0].play_bytes = some([])
+    for _ in 0..8 {
+        says(mut rig, "look pig -5.5 -59 14.5", "looks.")
+        rig.tick()
+    }
+    rig.settle()
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var turned = List<i32>()
+    for (kind, body) in rig.clients[0].play_bytes.copy() ?? List<(i32, List<u8>)>() {
+        if names[usize.wrap(kind)] != "rotate_head" { continue }
+        var r = Reader.new(body.copy())
+        if r.varint()! == id { turned.push(i32(r.u8()!)) }
+    }
+    rig.clients[0].play_bytes = none
+    assert(turned.any(|yaw| yaw >= 28 and yaw <= 36), "the pig's head turned to {turned}")
+    cleared(mut rig, mut trace)
+}
+
+fn fights(rig: mut Rig, trace: mut List<String>) {
+    summon(mut rig, "zombie", 4.5, 4.5, "PersistenceRequired:1b")
+    summon(mut rig, "cow", 10.5, 4.5, "NoAI:1b")
+    rig.tick_n(2)
+    says(mut rig, "chase zombie cow 8.5 -60 4.5", "chases.")
+    var hurt = false
+    for _ in 0..160 {
+        rig.tick()
+        if health(mut rig, "cow") != "10.0f" { hurt = true; break }
+    }
+    assert(hurt, "the zombie left the cow alone")
+    let left = health(mut rig, "cow")
+    says(mut rig, "dropit zombie 8.5 -60 4.5", "drops it.")
+    rig.tick_n(60)
+    assert(health(mut rig, "cow") == left, "the zombie went on: {left}, then {health(mut rig, "cow")}")
+    cleared(mut rig, mut trace)
+
+    // One hit for one order, and none out of its reach.
+    summon(mut rig, "zombie", 4.5, 4.5, "PersistenceRequired:1b")
+    summon(mut rig, "cow", 5.4, 4.5, "NoAI:1b")
+    rig.tick()
+    says(mut rig, "strike zombie cow 4.5 -60 4.5", "strikes.")
+    rig.tick()
+    assert(health(mut rig, "cow") == "7.0f", "struck to {health(mut rig, "cow")}")
+    rig.tick_n(40)
+    assert(health(mut rig, "cow") == "7.0f", "struck again to {health(mut rig, "cow")}")
+    rig.console("tp @e[type=cow] 14.5 -60 4.5")
+    rig.tick()
+    says(mut rig, "strike zombie cow 8.5 -60 4.5", "strikes.")
+    rig.tick_n(3)
+    assert(health(mut rig, "cow") == "7.0f", "struck from afar to {health(mut rig, "cow")}")
+    cleared(mut rig, mut trace)
+}
+
+fn brains(rig: mut Rig, trace: mut List<String>) {
+    summon(mut rig, "villager", 2.5, 4.5)
+    rig.tick()
+    says(mut rig, "walk villager 12.5 -60 4.5", "walks.")
+    arrives(mut rig, "villager", 12.5, 4.5, 300, some(String("walk villager 12.5 -60 4.5")))
+    cleared(mut rig, mut trace)
+    summon(mut rig, "piglin", 4.5, 4.5, "IsImmuneToZombification:1b,PersistenceRequired:1b")
+    summon(mut rig, "cow", 5.4, 4.5, "NoAI:1b")
+    rig.tick()
+    // Its brain finds who it was sent after near it, also where none of its sensors is due.
+    rig.server.check_entities(true)
+    says(mut rig, "strike piglin cow 4.5 -60 4.5", "strikes.")
+    rig.tick()
+    let once = health(mut rig, "cow")
+    assert(once == "5.0f", "the piglin struck to {once}")
+    rig.tick_n(30)
+    rig.server.check_entities(parse_check_entities(variable("CALCITE_CHECK_ENTITIES")))
+    assert(health(mut rig, "cow") == once, "the piglin struck again")
+    cleared(mut rig, mut trace)
+}
+
+fn refusals(rig: mut Rig, trace: mut List<String>) {
+    for (kind, x) in [("zombie", 2.5), ("cow", 4.5), ("ender_dragon", 8.5), ("mannequin", 12.5)] { summon(mut rig, kind, x, 8.5, "NoAI:1b") }
+    summon(mut rig, "slime", 6.5, 8.5, "Size:0,NoAI:1b")
+    summon(mut rig, "oak_boat", 6.5, 12.5)
+    summon(mut rig, "item", 6.5, 4.5, "Item:\{id:\"minecraft:stone\",count:1\},PickupDelay:32767s")
+    rig.tick()
+    let nothing = "{STATUS_UNSUPPORTED} {STATUS_UNSUPPORTED} {STATUS_UNSUPPORTED} {STATUS_UNSUPPORTED} {STATUS_UNSUPPORTED}"
+    let bad = STATUS_BAD_ARGUMENT
+    let stale = STATUS_STALE_HANDLE
+    let want = ["player {nothing}", "item {nothing}", "oak_boat {nothing}", "ender_dragon {nothing}", "mannequin {nothing}", "cow {STATUS_UNSUPPORTED}", "slime {STATUS_UNSUPPORTED} ok {STATUS_UNSUPPORTED}", "itself {bad} {bad}", "boat {bad} {bad}", "nothing {STATUS_BAD_HANDLE} {STATUS_BAD_HANDLE}", "gone {stale} {stale} {stale}", "nowhere {bad} {bad} {bad}"]
+    says(mut rig, "refusals 6.5 -60 4.5", "[{want.join(", ")}]")
+    rig.tick()
+    cleared(mut rig, mut trace)
+}
+
+fn waits(rig: mut Rig, trace: mut List<String>) {
+    summon(mut rig, "cow", 2.5, 4.5)
+    rig.tick()
+    rig.console("tick freeze")
+    says(mut rig, "walk cow 12.5 -60 4.5", "walks.")
+    rig.tick_n(10)
+    let (_, x, z) = found(rig, "cow")!
+    assert(off(rig, "cow", 2.5, 4.5) < 1.0, "the cow walked while frozen")
+    rig.tick_n(5)
+    assert(off(rig, "cow", x, z) == 0.0, "the cow moved while frozen")
+    rig.console("tick unfreeze")
+    arrives(mut rig, "cow", 12.5, 4.5, 140)
+    cleared(mut rig, mut trace)
+
+    // With no AI it's dropped, not kept for later.
+    summon(mut rig, "cow", 2.5, 4.5, "NoAI:1b")
+    rig.tick()
+    says(mut rig, "walk cow 14.5 -60 4.5", "walks.")
+    rig.tick_n(3)
+    rig.console("data merge entity @e[type=cow,limit=1] \{NoAI:0b\}")
+    rig.tick_n(60)
+    assert(off(rig, "cow", 14.5, 4.5) > 5.0, "the cow kept the order")
+    cleared(mut rig, mut trace)
+
+    // Nor is one kept that may never be followed, as a bee's in a boat.
+    summon(mut rig, "oak_boat", 2.5, 4.5)
+    summon(mut rig, "bee", 2.5, 4.5)
+    rig.console("ride @e[type=bee,limit=1] mount @e[type=oak_boat,limit=1]")
+    rig.tick()
+    says(mut rig, "walk bee 14.5 -59 4.5", "walks.")
+    rig.tick_n(5)
+    rig.console("kill @e[type=oak_boat]")
+    rig.tick_n(100)
+    assert(off(rig, "bee", 14.5, 4.5) > 5.0, "the bee kept the order")
+    cleared(mut rig, mut trace)
+}
+
+fn claims(rig: mut Rig, trace: mut List<String>) {
+    summon(mut rig, "chicken", 8.5, 8.5)
+    summon(mut rig, "sheep", 2.5, 4.5)
+    rig.tick()
+    says(mut rig, "walk sheep 12.5 -60 4.5", "walks.")
+    says(mut rig, "walk chicken 14.5 -60 4.5", "walks.")
+    arrives(mut rig, "chicken", 2.5, 12.5, 200, some(String("walk chicken 14.5 -60 4.5")))
+    arrives(mut rig, "sheep", 12.5, 4.5, 140, some(String("walk sheep 12.5 -60 4.5")))
+    // Told in every tick, it still does what its own plugin says.
+    rig.console("tp @e[type=chicken] 8.5 -60 8.5")
+    for _ in 0..140 {
+        says(mut rig, "walk chicken 14.5 -60 4.5", "walks.")
+        rig.tick()
+    }
+    assert(off(rig, "chicken", 2.5, 12.5) < 2.0, "the chicken is {off(rig, "chicken", 2.5, 12.5)} from its corner")
+    cleared(mut rig, mut trace)
+}
+
+// From an event, at a player.
+fn guards(rig: mut Rig, trace: mut List<String>) {
+    let alex = rig.join("Alex")
+    rig.console("tp Steve 4.5 -60 4.5 0 0")
+    rig.console("tp Alex 4.5 -60 6.0 180 0")
+    rig.tick_n(3)
+    settled(mut rig)
+    rig.console("gamemode survival Steve")
+    rig.console("gamemode creative Alex")
+    summon(mut rig, "iron_golem", 9.5, 4.5)
+    rig.tick_n(3)
+    let victim = rig.clients[alex].id
+    rig.send(0, packet(ServerboundAttack { entity_id: victim }, State.Play))
+    rig.tick()
+    var hurt = false
+    for _ in 0..120 {
+        rig.tick()
+        if not answer_either(mut rig, "data get entity Steve Health").contains("20.0f") { hurt = true; break }
+    }
+    assert(hurt, "the golem left Steve alone")
+    rig.console("gamemode creative Steve")
+    cleared(mut rig, mut trace)
+}
+
+fn scene(rig: mut Rig) -> List<String> {
+    var trace = List<String>()
+    prepared(mut rig)
+    walks(mut rig, mut trace)
+    looks(mut rig, mut trace)
+    fights(mut rig, mut trace)
+    brains(mut rig, mut trace)
+    refusals(mut rig, mut trace)
+    waits(mut rig, mut trace)
+    claims(mut rig, mut trace)
+    guards(mut rig, mut trace)
+    let events = heard(mut rig)
+    assert(events.contains("cow looked"), "no order for the cow during damage")
+    assert(events.filter(|line| line == "golem sent").len() == 1, "guard orders: {events}")
+    assert(events.contains("golem looked"), "no order for the attacking golem")
+    return events
+}
+
+fn wasm_built(dir: String) -> bool {
+    return exists("{dir}/plugins/herder.wasm")
+}
+
+fn record(dir: String) {
+    let (started, _) = recorded_with_data(dir.copy(), ["herder"], join(dir.copy(), "world"), wasm_built(dir))
+    var rig = started
+    let events = scene(mut rig)
+    write_text(join(dir.copy(), "events"), events.join("\n"))!
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "inputs"), rig.server.take_log())!
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+fn replay(dir: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    var server = replayed_with_data(dir.copy(), ["herder"], join(dir.copy(), "world-{workers}"), wasm_built(dir))
+    let report = server.replay_all()
+    assert(report.same() and report.compared > 0, report.to_string())
+    let d = mut server.driver.value else panic("no plugins")
+    let events = lines(d.host.take_notices())
+    assert(events.join("\n") == read_text(join(dir, "events"))!!, "{workers} workers: {events}")
+    d.host.shutdown()
+}
+
+fn live_rig(dir: String, world: String) -> Rig {
+    let net = Net.new()!
+    let (vanilla, host) = load_vanilla_data_for(plugin_host(dir.copy(), ["herder"], wasm: wasm_built(dir)))
+    var server = open_server_on(vanilla, Link.live(net), join(dir, world), true)
+    server.seed_entities_from(SEEDS)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+// Sixty zombies sent after one cow, some of them told to stop on the way, where each ends up.
+fn crowd(dir: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    var rig = live_rig(dir.copy(), "crowd-world-{workers}")
+    prepared(mut rig)
+    for k in 0..60 { rig.console_fast("summon minecraft:zombie {(k % 10) * 2}.5 -60 {(k / 10) * 2}.5 \{PersistenceRequired:1b\}") }
+    summon(mut rig, "cow", 10.5, 18.5, "NoAI:1b,attributes:[\{id:\"minecraft:max_health\",base:1024.0\}],Health:1024.0f")
+    rig.tick()
+    says(mut rig, "rally zombie cow 10.5 -60 10.5", "sent 60.")
+    rig.tick_n(40)
+    says(mut rig, "halt zombie 10.5 -60 10.5", "halts.")
+    says(mut rig, "rally zombie cow 10.5 -60 10.5", "sent 60.")
+    rig.tick_n(160)
+    var by = 0
+    var at = List<String>()
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        if p.kind != "minecraft:zombie" { continue }
+        at.push("{p.id} {p.x} {p.y} {p.z}")
+        if (p.x - 10.5) * (p.x - 10.5) + (p.z - 18.5) * (p.z - 18.5) < 36.0 { by += 1 }
+    }
+    assert(at.len() == 60 and by > 40, "{by} of {at.len()} zombies are by the cow")
+    write_text(join(dir, "crowd-{workers}"), at.join("\n"))!
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+// In regions, each player's mobs told by that player.
+fn split(dir: String) {
+    set_workers(case_workers())
+    var rig = live_rig(dir, String("split-world"))
+    prepared(mut rig)
+    rig.server.enable_live_actors()
+    let alex = rig.join("Alex")
+    rig.console("op Steve")
+    rig.console("op Alex")
+    rig.console("fill 1016 -61 -8 1040 -61 24 minecraft:stone")
+    rig.console("tp Alex 1024.5 -60 -6.5")
+    rig.accept_pending(alex)
+    rig.tick_n(5)
+    rig.console("fill 1016 -61 -8 1040 -61 24 minecraft:stone")
+    rig.console("fill 1016 -60 -8 1040 -55 24 minecraft:air")
+    assert(rig.server.live_actor_count() == 2, "the world didn't split")
+    summon(mut rig, "cow", 2.5, 4.5)
+    summon(mut rig, "pig", 1026.5, 4.5)
+    rig.tick()
+    for t in 0..8 {
+        if t > 0 and off(rig, "cow", 12.5, 4.5) < 1.5 and off(rig, "pig", 1036.5, 4.5) < 1.5 { break }
+        rig.send(0, packet(ServerboundChatCommand { command: String("walk cow 12.5 -60 4.5") }, State.Play))
+        rig.send(alex, packet(ServerboundChatCommand { command: String("walk pig 1036.5 -60 4.5") }, State.Play))
+        rig.tick_n(40)
+    }
+    assert(off(rig, "cow", 12.5, 4.5) < 2.5 and off(rig, "pig", 1036.5, 4.5) < 2.5, "the cow is {off(rig, "cow", 12.5, 4.5)} off and the pig {off(rig, "pig", 1036.5, 4.5)}")
+    _ = heard(mut rig)
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_ORDERS_RECORD") {
+        record(dir)
+        return
+    }
+    if let dir = variable("CALCITE_ORDERS_REPLAY") {
+        replay(dir)
+        return
+    }
+    if let dir = variable("CALCITE_ORDERS_CROWD") {
+        crowd(dir)
+        return
+    }
+    if let dir = variable("CALCITE_ORDERS_SPLIT") {
+        split(dir)
+        return
+    }
+    let prebuilt = variable("CALCITE_ORDERS_FIXTURES")
+    let publish = "CALCITE_BUILD_ORDERS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["herder"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "herder", String(HERDER), "\"commands\", \"events\", \"providers\", \"world_write\"", runtime == "wasm", "1.27"), "building herder needs calx")
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child("plugin_mob_orders", "CALCITE_ORDERS_RECORD", dir.copy(), true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_mob_orders", "CALCITE_ORDERS_REPLAY", dir.copy(), workers, true)
+            run_child_on("plugin_mob_orders", "CALCITE_ORDERS_CROWD", dir.copy(), workers, true)
+        }
+        assert(read_text(join(dir.copy(), "crowd-1"))!! == read_text(join(dir.copy(), "crowd-4"))!!, "{runtime}: the crowd ends up elsewhere on 4 workers")
+        run_child_on("plugin_mob_orders", "CALCITE_ORDERS_SPLIT", dir.copy(), 4, true)
+        remove_dir_all(dir)!
+        println("{runtime} mob orders, 1 and 4 worker replay, a crowd the same on both, split world")
+    }
+    println("ok")
+}

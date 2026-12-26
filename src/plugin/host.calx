@@ -843,6 +843,12 @@ pub struct EventEntity {
     pub region: u32
     pub world: u64
     pub owned: bool = false
+    // Whether it's a mob, whether one that follows a plugin's orders, which a dragon and a mannequin
+    // don't, and whether its type has an attack to order, `Mob.strikes`.
+    pub mob: bool = false
+    pub follows_orders: bool = false
+    pub walks: bool = false
+    pub strikes: bool = false
 }
 
 pub struct EventCall {
@@ -4165,6 +4171,45 @@ impl CoreHost {
         unsafe { _ = s.into_ptr() }
         let found = id else fail status
         return (owner, key, some((key, found)))
+    }
+
+    // The entity ID of what an order given outside `mob_ai` names as its target, a mob or a player
+    // of this region.
+    fn ordered_target(self, target: AbiHandle) -> i32 ! i32 {
+        let (world, _, player) = try self.region_entity(target)
+        if player == 0 {
+            let (entities, _, _) = try self.region_entities()
+            // One this call spawns isn't there yet.
+            if let seen = entities.entity(target.raw, world) {
+                if not seen.mob { fail STATUS_BAD_ARGUMENT }
+            }
+            return i32.wrap(target.index())
+        }
+        let online = self.directory() else fail STATUS_STALE_HANDLE
+        for p in online.value {
+            if p.snapshot.entity == target.raw and p.entity_id >= 0 { return p.entity_id }
+        }
+        fail STATUS_STALE_HANDLE
+    }
+
+    // Why `entity` takes no order from a call outside `mob_ai`: it isn't here, or isn't a mob that
+    // follows orders, or `attacks` and has no attack. None where it takes one.
+    fn unordered(self, entity: AbiHandle, attacks: bool, walks: bool = false) -> i32? {
+        let (world, _, player) = match self.region_entity(entity) { ok(v) => v, err(e) => return some(e) }
+        if player != 0 { return some(STATUS_UNSUPPORTED) }
+        let (entities, _, _) = match self.region_entities() { ok(v) => v, err(e) => return some(e) }
+        // One this call spawns isn't there yet: it takes the order once it is, where it can.
+        let seen = entities.entity(entity.raw, world) else return none
+        return if not seen.follows_orders or (attacks and not seen.strikes) or (walks and not seen.walks) { some(STATUS_UNSUPPORTED) } else { none }
+    }
+
+    // An order a mob follows as it thinks: the acting mob's in `mob_ai`, or in another region call,
+    // any mob's of the region, queued with the call's other changes.
+    fn order_mob(self, entity: AbiHandle, order: own MobOrder, valid: bool, walks: bool = false) -> i32 {
+        let (mob, _) = self.mob_phase()
+        if mob { return self.order(entity, order, valid, STATUS_DENIED) }
+        if let refused = self.unordered(entity, false, walks) { return refused }
+        return self.queue_entity(entity, EntityAction.Modify(order), valid)
     }
 
     fn queue_entity(self, entity: AbiHandle, action: own EntityAction, valid: bool, extra: usize = 0) -> i32 {
@@ -7639,19 +7684,28 @@ impl HostV1 for CoreHost {
 
     fn mob_navigate(mut self, ctx: CtxToken, entity: AbiHandle, to: Vec3, speed: f64) -> i32 {
         let valid = in_world(to) and to.y.abs() <= MAX_NAVIGATE_Y and speed.is_finite() and speed >= 0.0 and speed <= MAX_MOB_SPEED
-        return self.order(entity, MobOrder.Navigate(to.x, to.y, to.z, speed), valid, STATUS_DENIED)
+        return self.order_mob(entity, MobOrder.Navigate(to.x, to.y, to.z, speed), valid, walks: true)
     }
 
     fn mob_stop(mut self, ctx: CtxToken, entity: AbiHandle) -> i32 {
-        return self.order(entity, MobOrder.Stop, true, STATUS_DENIED)
+        return self.order_mob(entity, MobOrder.Stop, true)
     }
 
     fn mob_look_at(mut self, ctx: CtxToken, entity: AbiHandle, at: Vec3) -> i32 {
-        return self.order(entity, MobOrder.LookAt(at.x, at.y, at.z), in_world(at), STATUS_DENIED)
+        return self.order_mob(entity, MobOrder.LookAt(at.x, at.y, at.z), in_world(at))
     }
 
     fn mob_set_target(mut self, ctx: CtxToken, entity: AbiHandle, target: AbiHandle) -> i32 {
         var to: i32? = none
+        let (mob, _) = self.mob_phase()
+        if not mob {
+            if let refused = self.unordered(entity, false) { return refused }
+            if not target.is_null() {
+                if target.raw == entity.raw { return STATUS_BAD_ARGUMENT }
+                to = some(match self.ordered_target(target) { ok(v) => v, err(e) => return e })
+            }
+            return self.queue_entity(entity, EntityAction.Modify(MobOrder.Target(to)), true)
+        }
         if not target.is_null() {
             to = some(match self.order_entity(entity, target, STATUS_DENIED, false) { ok(v) => v, err(e) => return e })
         }
@@ -7659,6 +7713,13 @@ impl HostV1 for CoreHost {
     }
 
     fn mob_attack(mut self, ctx: CtxToken, entity: AbiHandle, target: AbiHandle) -> i32 {
+        let (mob, _) = self.mob_phase()
+        if not mob {
+            if let refused = self.unordered(entity, true) { return refused }
+            if target.raw == entity.raw { return STATUS_BAD_ARGUMENT }
+            let id = match self.ordered_target(target) { ok(v) => v, err(e) => return e }
+            return self.queue_entity(entity, EntityAction.Modify(MobOrder.Attack(id)), true)
+        }
         // A mob whose type has no attack damage, as a cow's or a horse's, has no attack in
         // vanilla, `Mob.doHurtTarget` reading what it hasn't (CAL-1799).
         if let (call, _, _) = self.mob_call() {

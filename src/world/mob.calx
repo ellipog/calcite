@@ -813,10 +813,24 @@ pub fn brain_driven(species: i32) -> bool {
     return brains.contains(species)
 }
 
+/// Whether mobs of the species follow a plugin's orders: all but a dragon, which has phases, and a
+/// mannequin, which has no AI.
+pub fn takes_orders(species: i32) -> bool {
+    return goal_driven(species) or brain_driven(species)
+}
+
 /// Whether the species uses a goal selector rather than a brain, dragon phases or no AI.
 pub fn goal_driven(species: i32) -> bool {
     return species != ENDER_DRAGON and species != MANNEQUIN and not brain_driven(species)
 }
+
+/// Whether the species goes where its navigation sends it. The others only drift, hop or fly by
+/// their own controls.
+pub fn follows_paths(species: i32) -> bool {
+    let without = [SLIME, MAGMA_CUBE, SULFUR_CUBE, GHAST, HAPPY_GHAST, PHANTOM, VEX, BAT, SHULKER, SQUID, GLOW_SQUID]
+    return not without.contains(species)
+}
+
 /// A sniffer, `Sniffer` (CAL-207).
 pub const SNIFFER: i32 = 79
 /// A frog, `Frog` (CAL-207).
@@ -2677,6 +2691,9 @@ pub struct Mob {
     /// reads it, and doesn't change during a tick (CAL-1799).
     pub ai_claimed: bool = false
     pub ai_orders: List<MobOrder>? = none
+    // The mob a plugin's order gave it as its target, while it's still that: its goals wouldn't have
+    // looked for it, so a tick that reads no other mobs can't follow it.
+    ordered_at: i32? = none
     /// Whether plugins' `mob_ai` wrap its type, so its `act` runs as its turn begins whether or not
     /// one replaces its AI, and it follows `ai_orders`, its goals running where they say, as its
     /// level sets `ai_claimed` (CAL-1800).
@@ -15959,6 +15976,8 @@ impl Mob {
         if let tt = self.tongue_target {
             out.push(tt)
         }
+        // An order can put its target in the brain's memory before a sensor runs.
+        out.extend(self.ordered_prey())
         if self.species == GOAT {
             if let runs = b.runs {
                 for r in runs {
@@ -26223,8 +26242,51 @@ impl Mob {
             self.thought = true
             return
         }
+        // Orders from a plugin's other calls, `add_order`, for a mob of a type none claims. A brain
+        // follows them first, so its behaviors start from what they set, and a hit among them is
+        // dealt before it goes on. Goals run first, as one that stops drops the mob's path.
+        if let all = self.ai_orders.take() {
+            let given = self.without_early_walk(lf, all)
+            self.ai_after = none
+            if self.live_ai[0].brain != none and (self.species != HAPPY_GHAST or self.baby()) {
+                self.live_ai[0].brain_post_hit = false
+                self.follow_brain_orders(given, lf, f, m, blocks, mut wake_ctx.cache, players, min_y, mut sounds)
+                if self.struck_by_order {
+                    self.ai_after = some([MobOrder.Goals])
+                } else {
+                    self.goals_step(lf, f, m, blocks, mut rows, mut wake_ctx, players, min_y, mut sounds)
+                }
+                self.thought = true
+                return
+            }
+            self.goals_step(lf, f, m, blocks, mut rows, mut wake_ctx, players, min_y, mut sounds)
+            if self.goals_stopped() or self.attacked() {
+                self.ai_after = some(given)
+            } else {
+                self.follow_given(given, lf, f, m, blocks, mut wake_ctx.cache, players, min_y, mut sounds)
+            }
+            self.thought = true
+            return
+        }
         self.goals_step(lf, f, m, blocks, mut rows, mut wake_ctx, players, min_y, mut sounds)
         self.thought = true
+    }
+
+    // `orders`, but for a walk it can't look for a path for yet. While it falls or jumps it keeps that
+    // for the tick it can, as one just spawned hasn't landed. A fish on land or a bee in a boat may
+    // never get to it, so theirs is dropped.
+    fn without_early_walk(mut self, lf: LivingFacts, orders: own List<MobOrder>) -> List<MobOrder> {
+        let w = self.walker(lf)
+        if self.live_ai[0].navigation.can_update(w) { return orders }
+        var now = List<MobOrder>()
+        for o in orders {
+            if let MobOrder.Navigate(_, _, _, _) = o {
+                if not self.living.body.on_ground and self.living.body.vehicle == none { self.ai_orders = some([o.copy()]) }
+            } else {
+                now.push(o.copy())
+            }
+        }
+        return now
     }
 
     // The orders a plugin's `act` gave it, `given`, all of them or those on one side of its goals'
@@ -26363,6 +26425,7 @@ impl Mob {
                             self.prey.push(Shared(p))
                         }
                     }
+                    self.ordered_at = if let t = self.target { if player_at(players, t) == none { some(t) } else { none } } else { none }
                 },
                 MobOrder.Attack(id) => {
                     // Only one it may target, `asValidTarget`, and a pet would take up.
@@ -26499,6 +26562,44 @@ impl Mob {
         if self.target != none {
             self.target_to(none)
         }
+    }
+
+    /// Adds `order`, given by a plugin's call outside its type's `mob_ai`, to those it follows as it
+    /// next thinks, in place of one for the same thing. A dragon and a mannequin follow none, and
+    /// one with no attack isn't told to hit.
+    pub fn add_order(mut self, order: own MobOrder) {
+        if not takes_orders(self.species) { return }
+        if let MobOrder.Attack(_) = order {
+            if not self.strikes() { return }
+        }
+        var orders = self.ai_orders.take() ?? List<MobOrder>()
+        queue_order(mut orders, order)
+        self.ai_orders = some(orders)
+    }
+
+    /// Takes `orders`, its `mob_ai` `act`'s, with those `add_order` gave it since it last thought
+    /// after them, except for what `act` ordered too.
+    pub fn act_orders(mut self, orders: own List<MobOrder>) {
+        var all = orders
+        if let held = self.ai_orders.take() {
+            let given = all.len()
+            for h in held {
+                if not all[..given].any(|o| o.control() == h.control()) { all.push(h.copy()) }
+            }
+        }
+        self.ai_orders = some(all)
+    }
+
+    /// Whether it's a horse or its like whose orders ask what it wants, which reads its owner.
+    pub fn orders_ask_owner(self) -> bool {
+        return self.equine() and (self.ai_claimed or self.ai_wrapped or self.ai_orders != none)
+    }
+
+    /// Whether no plugin has a say in its next tick: none claims or wraps its type or gave it goals,
+    /// no order waits, and it isn't after a mob one sent it after.
+    pub fn free_of_plugins(self) -> bool {
+        if self.ai_claimed or self.ai_wrapped or self.asks_plugins or self.ai_orders != none { return false }
+        return self.ordered_at == none or self.ordered_at != self.target
     }
 
     /// Whether its goals wait for its level to deal a hit its orders gave before their marker, to

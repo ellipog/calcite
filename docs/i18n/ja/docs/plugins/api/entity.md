@@ -224,7 +224,7 @@ int32_t calcite_v1_entities_in_box(uint64_t ctx, uint64_t world, const uint8_t* 
 
 ## mob_navigate
 
-`mob_ai` の `act`、またはゴールの `start`、`stop`、`tick` で、行動中の Mob にゴールの `moveTo` と同様に点まで歩くよう指示します。ナビゲーションが経路を見つけて移動させます。`sense`、`can_use`、`can_continue` では `wrong_phase`、それ以外や別の Mob には `denied`。
+Mob にゴールの `moveTo` と同様に点まで歩くよう指示します。ナビゲーションが経路を見つけて移動させます。`mob_ai` の `act` と、ゴールの `start`、`stop`、`tick` では行動中の Mob だけを指定でき、別の Mob には `denied` を返します。`sense`、`can_use`、`can_continue` では `wrong_phase` です。1.27 以降のホストでは、ほかのリージョン呼び出しでも、リージョン内の任意の Mob に使えます。Mob は次に思考するときに一度だけ従います。その場合、Mob でないもの、エンダードラゴン、マネキンには `unsupported` を返します。経路に沿って移動しない Mob（スライム、マグマキューブ、硫黄キューブ、ガスト、ハッピーガスト、ファントム、ヴェックス、コウモリ、イカ、ヒカリイカ、シュルカー）も同じです。それより前のホストは `denied` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -236,7 +236,7 @@ int32_t calcite_v1_mob_navigate(uint64_t ctx, uint64_t entity, const uint8_t* to
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | 行動中の Mob。 |
+| `entity` | [`handle:entity`](README.md#handles) | Mob。このリージョンにいるもの。 |
 | `to` | [`layout:Vec3`](types.md#vec3) | 移動先は有限の座標で、水平は絶対値 30,000,000 ブロック以内、Y は -4,096～4,096。 |
 | `speed` | `f64` | 速度倍率。有限で 0 以上 10 以下。1 は通常の歩行速度。 |
 
@@ -244,7 +244,7 @@ int32_t calcite_v1_mob_navigate(uint64_t ctx, uint64_t entity, const uint8_t* to
 
 ## mob_stop
 
-`mob_ai` の `act`、またはゴールの `start`、`stop`、`tick` で、行動中の Mob に経路を破棄させます。`sense`、`can_use`、`can_continue` では `wrong_phase`、それ以外や別の Mob には `denied`。
+Mob に経路を破棄させます。`mob_ai` の `act` と、ゴールの `start`、`stop`、`tick` では行動中の Mob だけを指定でき、別の Mob には `denied` を返します。`sense`、`can_use`、`can_continue` では `wrong_phase` です。1.27 以降のホストでは、ほかのリージョン呼び出しでも、リージョン内の任意の Mob に使えます。Mob は次に思考するときに一度だけ従います。その場合、Mob でないもの、エンダードラゴン、マネキンには `unsupported` を返します。それより前のホストは `denied` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -256,13 +256,13 @@ int32_t calcite_v1_mob_stop(uint64_t ctx, uint64_t entity);
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | 行動中の Mob。 |
+| `entity` | [`handle:entity`](README.md#handles) | Mob。このリージョンにいるもの。 |
 
 成功時は 0 を返します。
 
 ## mob_look_at
 
-`mob_ai` の `act`、またはゴールの `start`、`stop`、`tick` で、行動中の Mob に通常の速さで指定の点へ頭を向けさせます。`sense`、`can_use`、`can_continue` では `wrong_phase`、それ以外や別の Mob には `denied`。
+Mob に通常の速さで指定の点へ頭を向けさせます。`mob_ai` の `act` と、ゴールの `start`、`stop`、`tick` では行動中の Mob だけを指定でき、別の Mob には `denied` を返します。`sense`、`can_use`、`can_continue` では `wrong_phase` です。1.27 以降のホストでは、ほかのリージョン呼び出しでも、リージョン内の任意の Mob に使えます。Mob は次に思考するときに一度だけ従います。その場合、Mob でないもの、エンダードラゴン、マネキンには `unsupported` を返します。それより前のホストは `denied` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -274,14 +274,14 @@ int32_t calcite_v1_mob_look_at(uint64_t ctx, uint64_t entity, const uint8_t* at_
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | 行動中の Mob。 |
+| `entity` | [`handle:entity`](README.md#handles) | Mob。このリージョンにいるもの。 |
 | `at` | [`layout:Vec3`](types.md#vec3) | 点の座標は有限で、水平は絶対値 30,000,000 ブロック以内、上下は 20,000,000 ブロック以内。 |
 
 成功時は 0 を返します。
 
 ## mob_set_target
 
-`mob_ai` の `act` またはゴールの `start`、`stop`、`tick` で、行動中の Mob にターゲットゴール同様に攻撃対象を選ぶか、現在の対象を外すよう指示します。死んだ個体、クリエイティブやスペクテイターのプレイヤー、ガスト、アイアンゴーレムが攻撃しない相手、飼い主など、攻撃できない相手ならターゲットなしになります。飼い主がいる Mob は、飼いならしたオオカミが飼い主のために選ぶ相手だけを選びます。飼い主、クリーパー、ガスト、同じ飼い主のオオカミ、その他の飼いならした動物や馬、飼い主が攻撃できないプレイヤーは不可で、飼い主がオフラインならプレイヤーは選びません。不適格な対象でも `ok` を返し、ターゲットなしになります。クリーパーにヤギを指定すると、バニラ同様に元のターゲットを保持します。`sense`、`can_use`、`can_continue` では `wrong_phase`、それ以外や別の Mob には `denied`。
+Mob にターゲットゴール同様に攻撃対象を選ぶか、現在の対象を外すよう指示します。死んだ個体、クリエイティブやスペクテイターのプレイヤー、ガスト、アイアンゴーレムが攻撃しない相手、飼い主など、攻撃できない相手ならターゲットなしになります。飼い主がいる Mob は、飼いならしたオオカミが飼い主のために選ぶ相手だけを選びます。飼い主、クリーパー、ガスト、同じ飼い主のオオカミ、その他の飼いならした動物や馬、飼い主が攻撃できないプレイヤーは不可で、飼い主がオフラインならプレイヤーは選びません。不適格な対象でも `ok` を返し、ターゲットなしになります。クリーパーにヤギを指定すると、バニラ同様に元のターゲットを保持します。`mob_ai` の `act` と、ゴールの `start`、`stop`、`tick` では行動中の Mob だけを指定でき、別の Mob には `denied` を返します。`sense`、`can_use`、`can_continue` では `wrong_phase` です。1.27 以降のホストでは、ほかのリージョン呼び出しでも、リージョン内の任意の Mob に使えます。Mob は次に思考するときに一度だけ従います。その場合、Mob でないもの、エンダードラゴン、マネキンには `unsupported` を返します。それより前のホストは `denied` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -293,14 +293,14 @@ int32_t calcite_v1_mob_set_target(uint64_t ctx, uint64_t entity, uint64_t target
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | 行動中の Mob。 |
-| `target` | [`handle:entity`](README.md#handles) | このリージョン内の行動中の Mob 以外の Mob またはプレイヤー。ターゲットなしは null。 ヌルハンドルを指定できます。 |
+| `entity` | [`handle:entity`](README.md#handles) | Mob。このリージョンにいるもの。 |
+| `target` | [`handle:entity`](README.md#handles) | このリージョン内の、その Mob 自身以外の Mob またはプレイヤー。ターゲットなしは null。 ヌルハンドルを指定できます。 |
 
 成功時は 0 を返します。
 
 ## mob_attack
 
-`mob_ai` の `act` またはゴールの `start`、`stop`、`tick` で、行動中の Mob に近接ゴールと同様にエンティティを攻撃させます。思考時に相手が射程内で見えていれば、腕を振ってダメージを与えます。`mob_set_target` が対象にできない死んだエンティティやクリエイティブのプレイヤー、射程外や見えない相手には当たらず、`ok` を返します。攻撃間隔は自動調整されないため、プラグインでクールダウンを設定します。飼い主がいる Mob は `mob_set_target` が選べる相手のみを攻撃します。プラグインがクレームしたタイプの飼いならしたオオカミによるダメージは、飼い主の手柄にはなりません。攻撃力はあるがバニラで近接攻撃しないガーディアン、エヴォーカー、イリュージョナー、ウィッチ、ウィザー、オウム、ウサギなどは攻撃力分、スライムやマグマキューブは大きさに応じたダメージを与え、クリーパーは腕を振ってもダメージなしです。牛や馬など攻撃力のないタイプと、ダメージを与えない最小スライムは `unsupported`、`sense`、`can_use`、`can_continue` では `wrong_phase`、それ以外や別の Mob への指示は `denied` です。
+Mob に近接ゴールと同様にエンティティを攻撃させます。思考時に相手が射程内で見えていれば、腕を振ってダメージを与えます。`mob_set_target` が対象にできない死んだエンティティやクリエイティブのプレイヤー、射程外や見えない相手には当たらず、`ok` を返します。攻撃間隔は自動調整されないため、プラグインでクールダウンを設定します。飼い主がいる Mob は `mob_set_target` が選べる相手のみを攻撃します。プラグインがクレームしたタイプの飼いならしたオオカミによるダメージは、飼い主の手柄にはなりません。攻撃力はあるがバニラで近接攻撃しないガーディアン、エヴォーカー、イリュージョナー、ウィッチ、ウィザー、オウム、ウサギなどは攻撃力分、スライムやマグマキューブは大きさに応じたダメージを与え、クリーパーは腕を振ってもダメージなしです。牛や馬など攻撃力のないタイプと、ダメージを与えない最小スライムは `unsupported`。`mob_ai` の `act` と、ゴールの `start`、`stop`、`tick` では行動中の Mob だけを指定でき、別の Mob には `denied` を返します。`sense`、`can_use`、`can_continue` では `wrong_phase` です。1.27 以降のホストでは、ほかのリージョン呼び出しでも、リージョン内の任意の Mob に使えます。Mob は次に思考するときに一度だけ従います。その場合、Mob でないもの、エンダードラゴン、マネキンには `unsupported` を返します。それより前のホストは `denied` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -312,8 +312,8 @@ int32_t calcite_v1_mob_attack(uint64_t ctx, uint64_t entity, uint64_t target);
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | 行動中の Mob。 |
-| `target` | [`handle:entity`](README.md#handles) | このリージョン内の、行動中の Mob 以外の Mob またはプレイヤー。 |
+| `entity` | [`handle:entity`](README.md#handles) | Mob。このリージョンにいるもの。 |
+| `target` | [`handle:entity`](README.md#handles) | このリージョン内の、その Mob 自身以外の Mob またはプレイヤー。 |
 
 成功時は 0 を返します。
 

@@ -224,7 +224,7 @@ int32_t calcite_v1_entities_in_box(uint64_t ctx, uint64_t world, const uint8_t* 
 
 ## mob_navigate
 
-在 `mob_ai` 的 `act` 或目标的 `start`、`stop`、`tick` 中，让当前生物像目标的 `moveTo` 一样走向指定点，由导航寻路并移动。在 `sense`、`can_use`、`can_continue` 返回 `wrong_phase`，其他场合或对其他生物返回 `denied`。
+让生物像目标的 `moveTo` 一样走向指定点，由导航寻路并移动。在 `mob_ai` 的 `act` 以及目标的 `start`、`stop`、`tick` 中，只能用于当前行动的生物，对其他生物返回 `denied`。在 `sense`、`can_use`、`can_continue` 中返回 `wrong_phase`。1.27 及以后的宿主也允许在其他区域调用中使用，可用于区域内的任何生物；生物下一次思考时执行一次。在这种情况下，不是生物的实体、末影龙和人体模型返回 `unsupported`，不沿路径移动的生物也是如此：史莱姆、岩浆怪、硫磺立方体、恶魂、快乐恶魂、幻翼、恼鬼、蝙蝠、鱿鱼、发光鱿鱼和潜影贝。更早的宿主返回 `denied`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -236,7 +236,7 @@ int32_t calcite_v1_mob_navigate(uint64_t ctx, uint64_t entity, const uint8_t* to
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | 当前行动的生物。 |
+| `entity` | [`handle:entity`](README.md#handles) | 生物，必须在此区域内。 |
 | `to` | [`layout:Vec3`](types.md#vec3) | 目的地坐标须有限，水平绝对值不超过 30,000,000 个方块，Y 在 -4,096 至 4,096 之间。 |
 | `speed` | `f64` | 速度倍率，必须有限且在 0 至 10 之间（含端点）。1 为正常步速。 |
 
@@ -244,7 +244,7 @@ int32_t calcite_v1_mob_navigate(uint64_t ctx, uint64_t entity, const uint8_t* to
 
 ## mob_stop
 
-在 `mob_ai` 的 `act` 或目标的 `start`、`stop`、`tick` 中，让当前生物放弃路径。在 `sense`、`can_use`、`can_continue` 返回 `wrong_phase`，其他场合或对其他生物返回 `denied`。
+让生物放弃路径。在 `mob_ai` 的 `act` 以及目标的 `start`、`stop`、`tick` 中，只能用于当前行动的生物，对其他生物返回 `denied`。在 `sense`、`can_use`、`can_continue` 中返回 `wrong_phase`。1.27 及以后的宿主也允许在其他区域调用中使用，可用于区域内的任何生物；生物下一次思考时执行一次。在这种情况下，不是生物的实体、末影龙和人体模型返回 `unsupported`。更早的宿主返回 `denied`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -256,13 +256,13 @@ int32_t calcite_v1_mob_stop(uint64_t ctx, uint64_t entity);
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | 当前行动的生物。 |
+| `entity` | [`handle:entity`](README.md#handles) | 生物，必须在此区域内。 |
 
 成功时返回 0。
 
 ## mob_look_at
 
-在 `mob_ai` 的 `act` 或目标的 `start`、`stop`、`tick` 中，让当前生物以正常速度转头朝向指定点。在 `sense`、`can_use`、`can_continue` 返回 `wrong_phase`，其他场合或对其他生物返回 `denied`。
+让生物以正常速度转头朝向指定点。在 `mob_ai` 的 `act` 以及目标的 `start`、`stop`、`tick` 中，只能用于当前行动的生物，对其他生物返回 `denied`。在 `sense`、`can_use`、`can_continue` 中返回 `wrong_phase`。1.27 及以后的宿主也允许在其他区域调用中使用，可用于区域内的任何生物；生物下一次思考时执行一次。在这种情况下，不是生物的实体、末影龙和人体模型返回 `unsupported`。更早的宿主返回 `denied`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -274,14 +274,14 @@ int32_t calcite_v1_mob_look_at(uint64_t ctx, uint64_t entity, const uint8_t* at_
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | 当前行动的生物。 |
+| `entity` | [`handle:entity`](README.md#handles) | 生物，必须在此区域内。 |
 | `at` | [`layout:Vec3`](types.md#vec3) | 点的坐标须有限，水平绝对值不超过 30,000,000 个方块，垂直绝对值不超过 20,000,000 个方块。 |
 
 成功时返回 0。
 
 ## mob_set_target
 
-在 `mob_ai` 的 `act` 或目标的 `start`、`stop`、`tick` 中，命令当前生物像攻击目标选择器一样锁定或放弃目标。不可攻击的目标会使生物失去目标，例如死亡实体、创造或旁观模式玩家、恶魂、铁傀儡不会攻击的实体，以及驯养生物的主人。有主人的生物只能选择驯服狼为主人会选择的对象：不会选择主人、苦力怕、恶魂、同一主人的驯服狼、其他驯养动物或驯服的马、主人无法伤害的玩家；主人离线时不选择任何玩家。不能选择的目标仍返回 `ok`，但不留下目标。与原版一样，令苦力怕锁定山羊时会保留原目标。在 `sense`、`can_use`、`can_continue` 返回 `wrong_phase`，其他场合或对其他生物返回 `denied`。
+命令生物像攻击目标选择器一样锁定或放弃目标。不可攻击的目标会使生物失去目标，例如死亡实体、创造或旁观模式玩家、恶魂、铁傀儡不会攻击的实体，以及驯养生物的主人。有主人的生物只能选择驯服狼为主人会选择的对象：不会选择主人、苦力怕、恶魂、同一主人的驯服狼、其他驯养动物或驯服的马、主人无法伤害的玩家；主人离线时不选择任何玩家。不能选择的目标仍返回 `ok`，但不留下目标。与原版一样，令苦力怕锁定山羊时会保留原目标。在 `mob_ai` 的 `act` 以及目标的 `start`、`stop`、`tick` 中，只能用于当前行动的生物，对其他生物返回 `denied`。在 `sense`、`can_use`、`can_continue` 中返回 `wrong_phase`。1.27 及以后的宿主也允许在其他区域调用中使用，可用于区域内的任何生物；生物下一次思考时执行一次。在这种情况下，不是生物的实体、末影龙和人体模型返回 `unsupported`。更早的宿主返回 `denied`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -293,14 +293,14 @@ int32_t calcite_v1_mob_set_target(uint64_t ctx, uint64_t entity, uint64_t target
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | 当前行动的生物。 |
-| `target` | [`handle:entity`](README.md#handles) | 本区域内除当前行动生物外的生物或玩家；空值表示无目标。 可以是空句柄。 |
+| `entity` | [`handle:entity`](README.md#handles) | 生物，必须在此区域内。 |
+| `target` | [`handle:entity`](README.md#handles) | 本区域内除该生物自身外的生物或玩家；空值表示无目标。 可以是空句柄。 |
 
 成功时返回 0。
 
 ## mob_attack
 
-在 `mob_ai` 的 `act` 或目标的 `start`、`stop`、`tick` 中，让当前生物像执行近战目标一样攻击实体。生物思考时，若实体在攻击范围且看得见，就挥击并造成伤害。`mob_set_target` 不会选中的实体（如已死亡的实体或创造模式玩家）以及超出攻击范围或视野的实体不会被击中，但仍返回 `ok`。没有自动控制攻击间隔，插件须设置冷却。有主人的生物只能攻击 `mob_set_target` 允许选中的目标；类型被插件声明接管的驯服狼造成伤害不会给其主人记功。原版中有攻击伤害但无近战攻击的生物（如守卫者、唤魔者、幻术师、女巫、凋灵、鹦鹉、兔子）造成其攻击伤害，史莱姆和岩浆怪按体型造成伤害；苦力怕挥击但不造成伤害。没有攻击伤害的类型（如牛和马）及不伤人的极小史莱姆返回 `unsupported`；在 `sense`、`can_use`、`can_continue` 返回 `wrong_phase`；其他场合或对其他生物发出指令返回 `denied`。
+让生物像执行近战目标一样攻击实体。生物思考时，若实体在攻击范围且看得见，就挥击并造成伤害。`mob_set_target` 不会选中的实体（如已死亡的实体或创造模式玩家）以及超出攻击范围或视野的实体不会被击中，但仍返回 `ok`。没有自动控制攻击间隔，插件须设置冷却。有主人的生物只能攻击 `mob_set_target` 允许选中的目标；类型被插件声明接管的驯服狼造成伤害不会给其主人记功。原版中有攻击伤害但无近战攻击的生物（如守卫者、唤魔者、幻术师、女巫、凋灵、鹦鹉、兔子）造成其攻击伤害，史莱姆和岩浆怪按体型造成伤害；苦力怕挥击但不造成伤害。没有攻击伤害的类型（如牛和马）及不伤人的极小史莱姆返回 `unsupported`。在 `mob_ai` 的 `act` 以及目标的 `start`、`stop`、`tick` 中，只能用于当前行动的生物，对其他生物返回 `denied`。在 `sense`、`can_use`、`can_continue` 中返回 `wrong_phase`。1.27 及以后的宿主也允许在其他区域调用中使用，可用于区域内的任何生物；生物下一次思考时执行一次。在这种情况下，不是生物的实体、末影龙和人体模型返回 `unsupported`。更早的宿主返回 `denied`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -312,8 +312,8 @@ int32_t calcite_v1_mob_attack(uint64_t ctx, uint64_t entity, uint64_t target);
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | 当前行动的生物。 |
-| `target` | [`handle:entity`](README.md#handles) | 本区域内除当前行动生物外的生物或玩家。 |
+| `entity` | [`handle:entity`](README.md#handles) | 生物，必须在此区域内。 |
+| `target` | [`handle:entity`](README.md#handles) | 本区域内除该生物自身外的生物或玩家。 |
 
 成功时返回 0。
 
