@@ -463,6 +463,11 @@ fn a_tool_for_every_route() {
     let taken = rest[..until].copy()
     var routes = Set<String>()
     for part in taken.split("Route.")[1..] { routes.insert(route_name(part.copy())) }
+    // And those only an admin may send, wherever they're taken.
+    let gate = source.find("pub fn admins_only(self) -> bool \{") ?? panic("admins_only has moved")
+    let gated = source[gate..].copy()
+    let arms = gated[..gated.find("_ => false") ?? panic("admins_only has no end")].copy()
+    for part in arms.split("Route.")[1..] { routes.insert(route_name(part.copy())) }
     assert(routes.len() > 30, "only {routes.len()} admin routes found")
 
     let listed = "{admin_mcp.tools()}"
@@ -566,7 +571,14 @@ fn reading_and_moving(port: u16, admin: String, admin_headers: List<Header>, ali
     assert(data(call(port, admin.copy(), "get_creator", #"{"account":"100"}"#)).pointer("/plugins/0/id") == some(Json.Str(String("other"))), "it's the new owner's")
     let session = send("POST", port, String("/api/v1/admin/ids/other/force-handover"), admin_headers.copy(), String(#"{"to":{"provider":"github","account_id":"200"},"reason":"account_lost"}"#).to_bytes())
     assert(session.status == 400, "a session names the owner too: HTTP {session.status}")
-    assert(data(call(port, admin, "force_handover", #"{"project":"other","from_account":"100","to_account":"200","reason":"bad_faith"}"#)).pointer("/changed") == some(Json.Bool(true)), "and back")
+    assert(data(call(port, admin.copy(), "force_handover", #"{"project":"other","from_account":"100","to_account":"200","reason":"bad_faith"}"#)).pointer("/changed") == some(Json.Bool(true)), "and back")
+
+    // A withdrawn release isn't counted as published, and still listed.
+    let oldest = releases.filter(|r| r.pointer("/version") == some(Json.Str(String("1.0.0"))))[0].pointer("/sha256")!
+    assert(data(call(port, admin.copy(), "revoke_release", #"{"sha256":#{oldest},"reason":"Broken"}"#)).pointer("/changed") == some(Json.Bool(true)), "revoked")
+    assert(data(call(port, admin.copy(), "get_creator", #"{"account":"200"}"#)).pointer("/plugins/0/published") == some(Json.Int(1)), "one is published now")
+    let after = data(call(port, admin, "get_plugin", #"{"project":"other"}"#))
+    assert(after.pointer("/releases")!.len() == 3 and "{after}".contains(#""revoked_reason":"Broken""#), "and the revoked one is listed: {after}")
 }
 
 // Webhooks over MCP, in a process of its own whose log is read: the secrets are printed for the
@@ -596,7 +608,7 @@ fn webhooks_over_mcp() {
     // Two failed deliveries. The webhook is paused, so a retry is queued and not sent.
     let db = Database.open("{dir}/store/webhooks.sqlite")!
     for (n, event) in [(1, "evt_1"), (2, "evt_2")] {
-        _ = db.execute("INSERT INTO events (id, kind, created, body) VALUES (?, 'review.requested', ?, '\{\}')", [Value.Text(String(event)), Value.Int(i64(n))])!
+        _ = db.execute("INSERT INTO events (id, kind, created, body) VALUES (?, 'review.requested', strftime('%s','now') + ?, '\{\}')", [Value.Text(String(event)), Value.Int(i64(n))])!
         _ = db.execute("INSERT INTO deliveries (hook, event, attempts, status, last_at) VALUES (?, ?, 6, 500, 1)", [Value.Int(id), Value.Text(String(event))])!
     }
     db.close()!
@@ -604,6 +616,15 @@ fn webhooks_over_mcp() {
     assert(last.pointer("/deliveries")!.len() == 1 and last.pointer("/events")!.len() == 1 and last.pointer("/deliveries/0/event") == some(Json.Str(String("evt_2"))) and last.pointer("/deliveries/0/retry") == some(Json.Bool(true)), "the last delivery: {last}")
     assert(data(call(port, token.copy(), "retry_webhook_delivery", #"{"webhook":#{id},"event":"evt_2"}"#)).pointer("/changed") == some(Json.Bool(true)), "tried once more")
     assert(rejected(call(port, token.copy(), "retry_webhook_delivery", #"{"webhook":#{id},"event":"evt_none"}"#)), "a retry of no delivery")
+
+    // An answer longer than any request is whole.
+    let more = Database.open("{dir}/store/webhooks.sqlite")!
+    for n in 0..150 {
+        _ = more.execute("INSERT INTO events (id, kind, created, body) VALUES (?, 'review.requested', strftime('%s','now') - 60, ?)", [Value.Text("evt_long_{n}"), Value.Text(#"{"id":"evt_long_#{n}","data":"#{"x".repeat(200)}"}"#)])!
+    }
+    more.close()!
+    let long = data(call(port, token.copy(), "list_webhooks", #"{"limit":200}"#))
+    assert("{long}".len() > 32768 and long.pointer("/events")!.len() == 152, "a long answer: {long}")
     let all = data(call(port, token.copy(), "list_webhooks", #"{}"#))
     assert(all.pointer("/deliveries")!.len() == 2 and all.pointer("/deliveries/0/retry") == some(Json.Bool(false)) and all.pointer("/hooks/0/paused") == some(Json.Bool(true)), "both, one waiting: {all}")
     assert(not "{all}".contains(first.copy()) and not "{all}".contains(second.copy()), "no secret is listed")

@@ -111,7 +111,7 @@ Store admin's MCP tab issues admin keys for `POST /mcp` on the site's hostname: 
 
 An admin key can do what its admin can in Store admin, except make, list or revoke admin keys: those are made on the MCP tab alone. Its tools review releases and media, set the featured shelves, verify creators and manage webhooks. They also read what the store keeps about an upload (`get_upload`), a plugin (`get_plugin`) and a creator (`get_creator`). Each tool tells the AI's app whether it only reads, and whether what it does can't be undone.
 
-`force_handover` moves a plugin to another account without its owner's agreement, because the account was lost (`account_lost`), was compromised (`account_compromised`) or acted in bad faith (`bad_faith`). It takes the current owner's account number, and is refused with `changed` when somebody else owns the plugin. Check the account number and login of both accounts in the answer. Only another hand-over moves the plugin back.
+`force_handover` moves a plugin to another account without its owner's agreement, because the account was lost (`account_lost`), was compromised (`account_compromised`) or acted in bad faith (`bad_faith`). It takes the current owner's account number, and is refused with `changed` when somebody else owns the plugin. Check the account number and login of both accounts in the answer: an account that never signed in to the store has no login there. Another hand-over moves the plugin back, but not what this one removed: its CI repositories, and its images and trailers waiting for review.
 
 `add_webhook` and `rotate_webhook_secret` give the webhook's secret once, in their answer, so it ends up in the AI's conversation. Use the Webhooks tab when it shouldn't.
 
