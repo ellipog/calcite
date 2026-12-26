@@ -8,7 +8,12 @@
 ///   for each file. So it does for the journal itself, once the world has it all, and as it goes on letting go of
 ///   one, with a wait of its own however long the work before that took. A signal to stop ends it.
 /// - `cut_off`: a start like that cut off before each change it makes. The next one may find the folder still
-///   there, or what the first one began kept by another program, or have its last step not synced.
+///   there, or what the first one began kept by another program, or have its last step not synced. That one says
+///   that everything is back, and the start after it finishes and says what came back (CAL-3162).
+/// - `last_moves`: an error that comes once at one of the last moves, before the move or as it's synced, is no
+///   reason to stop: the same start tries that move again (CAL-3162).
+/// - `lasting`: one that lasts as long as the start waits stops it, with the move made back. The next start finishes
+///   it, and never says that nothing came back.
 /// - `away`: the region folder can't be reached for the first part of a start, which then stops at something
 ///   else. No region file goes as the world is put back.
 /// - `share_away`: the same with a folder that isn't there at first, as Windows says of a network share.
@@ -33,7 +38,7 @@ module test.cal_3141
 import java.uuid.{Uuid}
 import nbt.tag.{Tag}
 import protocol.ids.{DATA_VERSION}
-import server.i18n.{Locale, log_rescue_held, log_rescue_left_out, log_rescue_unfinished, log_rescue_waits}
+import server.i18n.{Locale, log_rescue_held, log_rescue_left_out, log_rescue_none, log_rescue_unconfirmed, log_rescue_unfinished, log_rescue_waits}
 import server.log.{Entry}
 import std.env.{os, variable}
 import std.signal.{Signal, handle, raise, take}
@@ -216,6 +221,12 @@ struct Start {
     // Whether no file can have its time back, and whether the last move can't be synced.
     no_times: bool = false
     unsynced: bool = false
+    // How many times a move to a name that ends like `busy_at` fails, once it's made or before that, as on a disk
+    // with an error.
+    errors: i32 = 0
+    made: bool = false
+    // How many times it was told to make a move like that.
+    asked: i32 = 0
 }
 
 impl RecoveryStores for Start {
@@ -249,7 +260,13 @@ impl RecoveryStores for Start {
             self.busy -= 1
             fail FsError.Os(32)
         }
+        let last = not self.busy_at.is_empty() and to.ends_with(self.busy_at)
+        if last { self.asked += 1 }
+        let fails = self.errors > 0 and last
+        if fails { self.errors -= 1 }
+        if fails and not self.made { fail FsError.Os(5) }
         try rename_synced(from, to.copy())
+        if fails { fail FsError.Os(5) }
         if self.unsynced and to.contains("applied-") { fail FsError.Os(5) }
     }
 
@@ -559,10 +576,15 @@ fn cut_off(dir: String, kept: bool) {
             if n % 4 == 3 and exists("{folder}/attempt.bin") {
                 var last = Start { unsynced: true, gives_up: 600000000 }
                 var said = List<Entry>()
-                let Recovery.Retry(_) = start(case, mut last, mut said) else panic("cal_3141: {what}: its last move isn't synced, and it goes on: {said}")
+                let Recovery.Retry(why) = start(case, mut last, mut said) else panic("cal_3141: {what}: its last move isn't synced, and it goes on: {said}")
+                assert(said[said.len() - 1].message == log_rescue_unconfirmed(Locale.En, "{case}/rescue", why), "cal_3141: {what}: its last move isn't synced, and it says {said}")
                 for (i, line) in said.enumerate() { assert(not said[..i].any(|e| e.message == line.message), "cal_3141: {what}: its last move isn't synced, and it says again: {line.message}") }
                 said.clear()
-                let Recovery.Nothing = start(case, mut last, mut said) else panic("cal_3141: {what}: something is left after the last move: {said}")
+                var after = Start {}
+                match start(case, mut after, mut said) {
+                    Recovery.Done(_) => assert(said[said.len() - 1].message.starts_with("Recovered "), "cal_3141: {what}: the start after an unsynced last move says {said}"),
+                    r => panic("cal_3141: {what}: the start after an unsynced last move ends with {r}: {said}"),
+                }
                 all_back(case, what)
                 unsynced += 1
                 remove_dir_all(case)!
@@ -574,6 +596,89 @@ fn cut_off(dir: String, kept: bool) {
     }
     assert(most > 1, "cal_3141: no start that tried again said which chunk it couldn't read")
     assert((unread > 2 or not kept) and unsynced > 2, "cal_3141: {unread} starts couldn't read what was begun, and {unsynced} couldn't sync the last move")
+}
+
+// A crashed world in `case` as `crashed` makes it, or with `goes_on` as a start left it that was cut off part way.
+fn left_off(case: String, goes_on: bool, what: String) {
+    crashed(case)
+    if not goes_on { return }
+    let cut = "{case}-cut"
+    var first = Start { from: case.copy(), to: some(cut.copy()) }
+    var said = List<Entry>()
+    let Recovery.Done(_) = start(case, mut first, mut said) else panic("cal_3141: {what}: the first start: {said}")
+    remove_dir_all(case.copy())!
+    copy_dir_all(first_changing(cut, first.steps), case.copy())!
+    remove_dir_all(cut)!
+}
+
+// Each last move, whether what fails is its sync, and whether the start goes on with one cut off.
+fn each_last_move() -> List<(String, bool, bool, String)> {
+    var out = List<(String, bool, bool, String)>()
+    for name in ["applied-{STAMP}", String("retiring.bin"), String("journal-1.bin"), String("retiring.bin.part")] {
+        for made in [false, true] {
+            for goes_on in [false, true] {
+                // One that goes on has no record, as the journal goes with the folder.
+                if goes_on and name.starts_with("retiring") { continue }
+                out.push((name.copy(), made, goes_on, "{if made { "after" } else { "before" }} the move to {name}{if goes_on { ", in a start that goes on" } else { "" }}"))
+            }
+        }
+    }
+    return out
+}
+
+fn last_moves(dir: String) {
+    for (n, (name, made, goes_on, which)) in each_last_move().enumerate() {
+        let case = "{dir}/{n}"
+        let what = "an error {which}"
+        left_off(case, goes_on, what)
+        var stores = Start { gives_up: 5000000000, errors: 1, busy_at: name.copy(), made: made }
+        var lines = List<Entry>()
+        let Recovery.Done(_) = start(case, mut stores, mut lines) else panic("cal_3141: {what}: {lines}")
+        assert(stores.errors == 0, "cal_3141: {what}: there's no such move")
+        // Also one that was made: only its sync failed, so it's made again.
+        assert(stores.asked == 2, "cal_3141: {what}: it's made {stores.asked} times")
+        assert(lines.len() == 1 and lines[0].message.starts_with("Recovered "), "cal_3141: {what}: it logs {lines}")
+        all_back(case, what)
+        assert(exists("{case}/rescue/applied-{STAMP}/journal-1.bin"), "cal_3141: {what}: the journal isn't kept")
+    }
+}
+
+// The start after a crash, whose report is `REPORT`.
+const REPORT: str = "crash-reports/crash.txt"
+
+fn lasting(dir: String) {
+    for (n, (name, made, goes_on, which)) in each_last_move().enumerate() {
+        let case = "{dir}/{n}"
+        let what = "an error that lasts {which}"
+        left_off(case, goes_on, what)
+        var stores = Start { gives_up: 600000000, errors: 1000000, busy_at: name.copy(), made: made }
+        var lines = List<Entry>()
+        let ended = start(case, mut stores, mut lines)
+        assert(stores.asked > 1, "cal_3141: {what}: it's tried {stores.asked} times")
+        if name == "journal-1.bin" and not made and not goes_on {
+            // A journal that can't be moved at all is removed, and the log says so.
+            let Recovery.Done(_) = ended else panic("cal_3141: {what}: the journal isn't removed: {lines}")
+            assert(not exists("{case}/rescue/journal-1.bin"), "cal_3141: {what}: the journal is still there")
+            all_back(case, what)
+            continue
+        }
+        let Recovery.Retry(why) = ended else panic("cal_3141: {what}: the server starts: {lines}")
+        assert(lines.len() == 1, "cal_3141: {what}: it logs {lines}")
+        if goes_on or name.starts_with("applied-") { assert(lines[0].message == log_rescue_unconfirmed(Locale.En, "{case}/rescue", why), "cal_3141: {what}: it says {lines}") }
+        // What was moved is where it was, so the next start makes that move, and it's on the disk before play.
+        assert(not exists("{case}/rescue/applied-{STAMP}/journal-1.bin") or name == "retiring.bin.part", "cal_3141: {what}: the journal is left where the move put it")
+        lines.clear()
+        var after = Start {}
+        let then = recover_through("{case}/rescue", "{case}/world", String("world"), String("world"), "{STAMP}-2", some(String(REPORT)), Locale.En, mut after, mut lines)
+        if let Recovery.Retry(again) = then { panic("cal_3141: {what}: the next start stops: {again}") }
+        assert(not lines.any(|e| e.message == log_rescue_none(Locale.En, String(REPORT))), "cal_3141: {what}: the next start says that nothing came back: {lines}")
+        assert(not lines.is_empty(), "cal_3141: {what}: the next start says nothing")
+        if goes_on or name.starts_with("applied-") {
+            let said = lines[lines.len() - 1].message.copy()
+            assert(said.contains("2 players, level.dat, 1 saved data file"), "cal_3141: {what}: the next start doesn't say all that came back: {said}")
+        }
+        all_back(case, what)
+    }
 }
 
 fn away(dir: String) {
@@ -1085,6 +1190,8 @@ pub fn main() {
     if kept { a_moment("{dir}/moment") }
     another_program("{dir}/other", kept)
     cut_off("{dir}/cut", kept)
+    last_moves("{dir}/last")
+    lasting("{dir}/lasting")
     if kept {
         untimed("{dir}/untimed")
         own_file("{dir}/own-file")
