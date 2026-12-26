@@ -14,7 +14,7 @@ import std.process.{uptime_ns}
 /// What `/proc/stat` counts time by, in microseconds.
 pub const STEAL_STEP_US: u64 = 10000
 
-/// The CPU quota of the cgroup that limits the process the most, and where its counts are.
+/// The CPU quota of a cgroup the process is in, and where its counts are.
 pub struct CpuLimit {
     /// `v2`, `v1`, or empty where there's no cgroup CPU controller to read, so whether there's a
     /// quota isn't known.
@@ -283,9 +283,39 @@ pub fn cpu_limit() -> CpuLimit {
     return limit_in(read_small(String("/proc/self/cgroup")) ?? String(), String("/sys/fs/cgroup"))
 }
 
+/// Each group with a CPU limit that the process is under and can see, its own first and then those above
+/// it. A container mostly sees only its own, not those its host keeps it in.
+pub fn cpu_limits() -> List<CpuLimit> {
+    if not probes() {
+        return List<CpuLimit>()
+    }
+    return limits_in(read_small(String("/proc/self/cgroup")) ?? String(), String("/sys/fs/cgroup"))
+}
+
 /// The CPU limit the process is under, where `groups` is its `/proc/self/cgroup` and the cgroups are
-/// mounted at `base`.
+/// mounted at `base`: the lowest, and of two as low the nearest.
 pub fn limit_in(groups: String, base: String) -> CpuLimit {
+    let found = found_in(groups, base)
+    var best = found.unlimited.copy()
+    for limit in found.limited {
+        if best.quota_us == 0 or limit.cores() < best.cores() { best = limit.copy() }
+    }
+    return best
+}
+
+/// As `cpu_limits`, of the groups in `groups`, a `/proc/self/cgroup`, mounted at `base`.
+pub fn limits_in(groups: String, base: String) -> List<CpuLimit> {
+    return found_in(groups, base).limited
+}
+
+// What there is of the process's groups: what's known where none has a limit, and each that has one,
+// from its own up.
+struct FoundLimits {
+    unlimited: CpuLimit = CpuLimit()
+    limited: List<CpuLimit> = List<CpuLimit>()
+}
+
+fn found_in(groups: String, base: String) -> FoundLimits {
     // cgroup v1 names its controllers, `4:cpu,cpuacct:/path`; v2 has one line, `0::/path`.
     for line in groups.lines() {
         let (_, rest) = line.split_once(":") else continue
@@ -309,21 +339,20 @@ pub fn limit_in(groups: String, base: String) -> CpuLimit {
             return limit_v2(base, line.trim_prefix("0::").trim().copy())
         }
     }
-    return CpuLimit()
+    return FoundLimits()
 }
 
-// The lowest `cpu.max` from the process's cgroup up, and the `cpu.stat` beside it, or the
-// process's own where none sets a quota, or else the mount's top. Where not even that can be read,
+// Each `cpu.max` with a quota from the process's cgroup up, and the `cpu.stat` beside it. Where none
+// sets one, the process's own `cpu.stat`, or else the mount's top. Where not even that can be read,
 // nothing's known.
-fn limit_v2(base: String, path: String) -> CpuLimit {
-    var best = CpuLimit { cgroup: String("v2"), stat_path: "{base}{path}/cpu.stat" }
-    if read_small(best.stat_path.copy()) == none {
-        best.stat_path = "{base}/cpu.stat"
-        if read_small(best.stat_path.copy()) == none {
-            return CpuLimit()
+fn limit_v2(base: String, path: String) -> FoundLimits {
+    var found = FoundLimits { unlimited: CpuLimit { cgroup: String("v2"), stat_path: "{base}{path}/cpu.stat" } }
+    if read_small(found.unlimited.stat_path.copy()) == none {
+        found.unlimited.stat_path = "{base}/cpu.stat"
+        if read_small(found.unlimited.stat_path.copy()) == none {
+            return FoundLimits()
         }
     }
-    var best_cores = 0.0
     var at = path.copy()
     loop {
         let dir = if at == "/" or at.is_empty() { base.copy() } else { "{base}{at}" }
@@ -333,14 +362,7 @@ fn limit_v2(base: String, path: String) -> CpuLimit {
                 let quota = u64.parse(parts[0].copy()) ?? 0
                 let period = u64.parse(parts[1].copy()) ?? 0
                 if quota > 0 and period > 0 {
-                    let cores = f64.nearest(quota) / f64.nearest(period)
-                    if best_cores == 0.0 or cores < best_cores {
-                        best_cores = cores
-                        best.quota_us = quota
-                        best.period_us = period
-                        best.stat_path = "{dir}/cpu.stat"
-                        best.own_quota = at == path
-                    }
+                    found.limited.push(CpuLimit { cgroup: String("v2"), quota_us: quota, period_us: period, stat_path: "{dir}/cpu.stat", own_quota: at == path })
                 }
             }
         }
@@ -349,16 +371,15 @@ fn limit_v2(base: String, path: String) -> CpuLimit {
         }
         at = parent_of(at)
     }
-    return best
+    return found
 }
 
 // As `limit_v2`, from v1's `cpu.cfs_quota_us`, which is -1 where it's unlimited.
-fn limit_v1(root: String, path: String) -> CpuLimit {
-    var best = CpuLimit { cgroup: String("v1"), v1: true, stat_path: "{root}{path}/cpu.stat" }
-    if read_small(best.stat_path.copy()) == none {
-        best.stat_path = "{root}/cpu.stat"
+fn limit_v1(root: String, path: String) -> FoundLimits {
+    var found = FoundLimits { unlimited: CpuLimit { cgroup: String("v1"), v1: true, stat_path: "{root}{path}/cpu.stat" } }
+    if read_small(found.unlimited.stat_path.copy()) == none {
+        found.unlimited.stat_path = "{root}/cpu.stat"
     }
-    var best_cores = 0.0
     var at = path.copy()
     loop {
         let dir = if at == "/" or at.is_empty() { root.copy() } else { "{root}{at}" }
@@ -366,14 +387,7 @@ fn limit_v1(root: String, path: String) -> CpuLimit {
             let quota = i64.parse(q.trim()) ?? -1
             let period = u64.parse((read_small("{dir}/cpu.cfs_period_us") ?? String()).trim()) ?? 0
             if quota > 0 and period > 0 {
-                let cores = f64.nearest(quota) / f64.nearest(period)
-                if best_cores == 0.0 or cores < best_cores {
-                    best_cores = cores
-                    best.quota_us = u64.wrap(quota)
-                    best.period_us = period
-                    best.stat_path = "{dir}/cpu.stat"
-                    best.own_quota = at == path
-                }
+                found.limited.push(CpuLimit { cgroup: String("v1"), v1: true, quota_us: u64.wrap(quota), period_us: period, stat_path: "{dir}/cpu.stat", own_quota: at == path })
             }
         }
         if at == "/" or at.is_empty() {
@@ -381,7 +395,7 @@ fn limit_v1(root: String, path: String) -> CpuLimit {
         }
         at = parent_of(at)
     }
-    return best
+    return found
 }
 
 // `/a/b` of `/a/b/c`, and `/` of `/a`.
