@@ -207,6 +207,13 @@ pub interface EntityTicking {
 pub interface StackSizes {
     fn stack_most(self, stack: Tag) -> i32
 
+    /// A limit shared by every stack matching this item's ID and components.
+    /// Count-dependent rules must leave this unset.
+    fn matching_stack_limit(self, stack: Tag) -> i32? {
+        _ = stack
+        return none
+    }
+
     fn fits_cart(self, stack: Tag, passenger_depth: i32) -> bool {
         return true
     }
@@ -225,6 +232,14 @@ pub interface StackSizes {
 }
 
 impl StackSizes for ItemCodecs {
+    fn matching_stack_limit(self, stack: Tag) -> i32? {
+        // Missing IDs compare equal to air, even though their defaults can differ.
+        let Tag.Compound(fields) = stack else return none
+        let Tag.Str(id) = fields.find("id") else return none
+        if id == "minecraft:air" { return none }
+        return some(self.max_stack_size(stack))
+    }
+
     fn fits_cart(self, stack: Tag, passenger_depth: i32) -> bool {
         return self.fits_in_save(stack, CONTAINER_STACK_DEPTH + passenger_depth)
     }
@@ -35786,13 +35801,13 @@ impl Entities {
     fn merge_near<S: StackSizes>(mut self, i: usize, codecs: S) {
         let (id, near) = self.near_box(i) else return
         self.prepare_merge_boxes(id)
-        // The snapshot is in section order. Only the current pair can change, so
-        // each later neighbour still has its original stack when we reach it.
-        for other in self.found_items_for_merge(near, id) {
-            self.try_merge(id, other, codecs)
-            if not self.at.contains(id) {
-                break
-            }
+        // Keep section order, but only look up the current stack again after
+        // a merge. It may have grown, shrunk or disappeared.
+        let neighbours = self.found_items_for_merge(near, id)
+        var next = 0usize
+        while next < neighbours.len() {
+            let (to, from) = self.next_merge(id, neighbours, mut next, codecs) else break
+            self.merge_into(to, from, codecs)
         }
     }
 
@@ -35813,37 +35828,32 @@ impl Entities {
         return e.mergable(codecs.stack_most(e.stack))
     }
 
-    // `tryToMerge`: for the same target, and stacks that fit together, the one with fewer goes
-    // into the other, or this one into the other where they've as many.
-    fn try_merge<S: StackSizes>(mut self, id: i32, other: i32, codecs: S) {
-        let order = self.merge_order(id, other, codecs)
-        if order == 1 {
-            self.merge_into(id, other, codecs)
-        } else if order == 2 {
-            self.merge_into(other, id, codecs)
-        }
-    }
-
-    // Which way `tryToMerge` merges: 0 not at all, 1 `other` into `id`, 2 `id` into `other`.
-    fn merge_order<S: StackSizes>(self, id: i32, other: i32, codecs: S) -> i32 {
-        let sa = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else return 0
-        let sb = self.stores[self.source(self.at[other])].rows[self.offset[self.at[other]]] else return 0
-        let Entity.Item(a) = sa.value else return 0
-        let Entity.Item(b) = sb.value else return 0
-        if not b.can_try_merge() or a.target != b.target {
-            return 0
-        }
-        // Reject pairs that cannot fit before walking potentially large component patches.
-        let most = codecs.stack_most(b.stack)
-        let theirs = b.count()
+    // The next (destination, source) for `tryToMerge`. Equal counts favour the neighbour.
+    fn next_merge<S: StackSizes>(self, id: i32, neighbours: List<i32>, next: mut usize, codecs: S) -> (i32, i32)? {
+        let i = self.at.get(id) else return none
+        let sa = self.stores[self.source(i)].rows[self.offset[i]] else return none
+        let Entity.Item(a) = sa.value else return none
+        // Reject oversized pairs before comparing potentially large component
+        // patches. Only a matching neighbour can merge, so its limit suffices.
+        let shared = codecs.matching_stack_limit(a.stack)
         let ours = a.count()
-        if theirs >= most or theirs + ours > most {
-            return 0
+        while next < neighbours.len() {
+            let other = neighbours[next]
+            next += 1
+            let j = self.at[other]
+            let sb = self.stores[self.source(j)].rows[self.offset[j]] else continue
+            let Entity.Item(b) = sb.value else continue
+            if not b.can_try_merge() or a.target != b.target {
+                continue
+            }
+            let theirs = b.count()
+            let most = shared ?? codecs.stack_most(b.stack)
+            if theirs >= most or theirs + ours > most or not same_held_components(a.stack, b.stack) {
+                continue
+            }
+            return if theirs < ours { some((id, other)) } else { some((other, id)) }
         }
-        if not same_held_components(a.stack, b.stack) {
-            return 0
-        }
-        return if theirs < ours { 1 } else { 2 }
+        return none
     }
 
     // `merge`: as much of `from`'s stack as fits, to 64, goes to `to`'s, which keeps the longer

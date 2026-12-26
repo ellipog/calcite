@@ -1279,3 +1279,18 @@ Zdarzenie następuje, zanim gracz wystrzeli lub rzuci strzałę, rakietę z kusz
 | `item` | `str` | nie | Identyfikator w rejestrze przedmiotu będącego pociskiem lub stosu, z którego pocisk powstał, np. `minecraft:arrow`. Brak w przypadku haczyka wędki. Opcjonalne. |
 | `pos` | `vec3` | nie | Miejsce wystrzelenia, w blokach. |
 | `velocity` | `vec3` | tak | Prędkość początkowa w blokach na tick. Każda zmieniona składowa musi być skończoną liczbą od -10 do 10 włącznie. |
+
+## recipe_book_place
+
+Gracz wybrał recepturę w księdze receptur i serwer zaraz przeniesie jego przedmioty do otwartej siatki wytwarzania lub otwartego pieca. Zdarzenie występuje także wtedy, gdy graczowi brakuje przedmiotów i księga pokazałaby tylko, których. Po anulowaniu nic nie zostaje przeniesione. Nie towarzyszy mu `inventory_click`.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 84 | 1.30 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `inventory` | [`handle:inventory`](README.md#handles) | nie | Otwarty ekwipunek. |
+| `recipe` | `str` | nie | ID receptury. |
+| `all` | `bool` | nie | Określa, czy gracz kliknięciem z Shiftem zażądał tylu, ile się zmieści. |

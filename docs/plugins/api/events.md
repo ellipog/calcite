@@ -1279,3 +1279,18 @@ This event runs before a player launches an arrow, crossbow rocket, thrown potio
 | `item` | `str` | no | The registry ID of the projectile item or stack it was made from, such as `minecraft:arrow`. Absent for a fishing hook. Optional. |
 | `pos` | `vec3` | no | Where it launches from, in blocks. |
 | `velocity` | `vec3` | yes | Its starting velocity, in blocks per tick. Each edited component must be finite and between -10 and 10 inclusive. |
+
+## recipe_book_place
+
+A player picked a recipe in the recipe book, so the server is about to move their items into the crafting grid or furnace they have open. It comes even where they have too few items and would only see what's missing. Cancelling moves nothing. No `inventory_click` comes for it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 84 | 1.30 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `inventory` | [`handle:inventory`](README.md#handles) | no | The open inventory. |
+| `recipe` | `str` | no | The recipe's ID. |
+| `all` | `bool` | no | Whether they asked for as many as fit, with a shift-click. |

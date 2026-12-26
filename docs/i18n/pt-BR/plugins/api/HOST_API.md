@@ -98,13 +98,13 @@ Nesse modo, um ID em `trusted-plugins` as recebe sem uma concessão, exceto as q
 
 ## Versões {#versions}
 
-A ABI está na versão 1.29. Um plugin compilado para `calcite_v1` carrega em qualquer Calcite com a versão maior 1 da ABI: o servidor verifica só a versão maior de `api_version`. A loja de plugins recusa um plugin WASM que chame uma função mais nova que o seu `api_version`, então informe a versão em que entrou a mais nova que você usa. Versões menores apenas adicionam funções, eventos e provedores, e a referência dá a versão em que cada um entrou. Em um servidor mais antigo, uma função mais nova retorna `unsupported`, então um plugin verifica `has_feature` ou `abi_version` antes de depender de uma. Os IDs são resolvidos pelo nome no carregamento, nunca compilados no código, então os plugins continuam funcionando entre atualizações do Minecraft.
+A ABI está na versão 1.30. Um plugin compilado para `calcite_v1` carrega em qualquer Calcite com a versão maior 1 da ABI: o servidor verifica só a versão maior de `api_version`. A loja de plugins recusa um plugin WASM que chame uma função mais nova que o seu `api_version`, então informe a versão em que entrou a mais nova que você usa. Versões menores apenas adicionam funções, eventos e provedores, e a referência dá a versão em que cada um entrou. Em um servidor mais antigo, uma função mais nova retorna `unsupported`, então um plugin verifica `has_feature` ou `abi_version` antes de depender de uma. Os IDs são resolvidos pelo nome no carregamento, nunca compilados no código, então os plugins continuam funcionando entre atualizações do Minecraft.
 
 A partir do Calcite 1.0, a API de plugins só recebe adições, então um plugin feito para a 1.0 continua funcionando em todas as versões 1.x do Calcite. Um plugin que fixa uma versão do Minecraft em `mc_version`, ou números de protocolo em `protocol`, ainda precisa de um servidor compatível.
 
 ## Status {#status}
 
-As páginas descrevem a ABI 1.29. O host ainda não implementa todas as funções nem dispara todos os eventos. Uma função que ele não implementa retorna `unsupported`, e cada página diz em uma linha quais de suas chamadas, eventos e provedores ainda não funcionam.
+As páginas descrevem a ABI 1.30. O host ainda não implementa todas as funções nem dispara todos os eventos. Uma função que ele não implementa retorna `unsupported`, e cada página diz em uma linha quais de suas chamadas, eventos e provedores ainda não funcionam.
 
 ## Páginas {#pages}
 
