@@ -4,6 +4,7 @@
 /// measure of time, so a replay changes the same blocks in the same tick.
 module world.edits
 
+import nbt.tag.{DEFAULT_QUOTA}
 import world.change_log.{ChangeCause}
 
 /// A row is a block and its block entity's data, or, by its length below 0, one of these: a line of
@@ -55,13 +56,8 @@ pub const EDIT_HEAD_BYTES: usize = 64
 /// The most bytes one plugin's edits hold in one world, those waiting and what they replaced.
 pub const MAX_EDIT_BYTES: usize = 67108864
 
-/// The longest row that undoes a change, as long as a page of them, so that a plugin can keep it and
-/// give it back.
+/// A streamed row has to fit on a page with its header so the plugin can give it back.
 pub const MAX_UNDO_ROW: usize = 1048576 - EDIT_HEAD_BYTES
-
-/// The most memory a row's NBT may take as it's read. Vanilla's 2 MiB for a packet is less than a chest
-/// of long books takes, which a row can hold.
-pub const ROW_NBT_BYTES: i64 = 67108864
 
 /// How many of those an edit takes besides its rows, so that many small ones are held to it too.
 pub const JOB_BYTES: usize = 256
@@ -238,6 +234,8 @@ impl Turn {
 pub struct StateSet {
     // From the first to the last of each, in order and apart from each other.
     ranges: List<(u32, u32)>
+    // The size charged before overlapping ranges were joined.
+    bytes: usize
     except: bool
 }
 
@@ -254,7 +252,7 @@ impl StateSet {
                 ranges.push((first, last))
             }
         }
-        return StateSet { ranges: ranges, except: r.expect == 1 }
+        return StateSet { ranges: ranges, bytes: r.data.len(), except: r.expect == 1 }
     }
 
     pub fn has(self, state: u32) -> bool {
@@ -548,6 +546,12 @@ pub struct EditJob {
 }
 
 impl EditJob {
+    /// Keep 1.0's 2 MiB limit unless the plugin opts in. A streamed chest minecart row with
+    /// 27 long books in plugin_edits accounts for 2,285,546 bytes, rounded up to the next KiB.
+    pub fn row_nbt_bytes(self) -> i64 {
+        return if self.stream { 2232 * 1024 } else { DEFAULT_QUOTA }
+    }
+
     pub fn cause(self, kind: i32) -> ChangeCause {
         return ChangeCause { kind: kind, actor: self.actor, plugin: self.plugin.copy() }
     }
@@ -600,8 +604,14 @@ impl EditJob {
             return
         }
         let at = u32.wrap(r.x)
+        if r.kind == ROW_SET {
+            if let old = self.sets.remove(at) { self.named_bytes -= old.value.bytes }
+            self.sets.insert(at, Shared(StateSet.of(r)))
+        } else {
+            if let old = self.mixes.remove(at) { self.named_bytes -= old.value.states.len() * 8 }
+            self.mixes.insert(at, Shared(Mix.of(r)))
+        }
         self.named_bytes += r.data.len()
-        if r.kind == ROW_SET { self.sets.insert(at, Shared(StateSet.of(r))) } else { self.mixes.insert(at, Shared(Mix.of(r))) }
     }
 
     /// The set a row's expected state stands for, and the mix its state does.
@@ -671,7 +681,7 @@ impl EditJob {
         var out = List<u8>()
         out.reserve(EDIT_HEAD_BYTES + body.len())
         put_i32(mut out, self.phase)
-        put_i32(mut out, i32.wrap(self.refused))
+        put_i32(mut out, if self.stream { i32.wrap(self.refused) } else { 0 })
         put_i64(mut out, self.done)
         put_i64(mut out, self.total)
         put_i64(mut out, self.changed)
@@ -807,6 +817,19 @@ fn edits_are_held_to_what_is_left_to_do_and_undo() {
 }
 
 @test
+fn replacing_a_set_or_mix_releases_its_old_bytes() {
+    var job = EditJob { id: 1, plugin: "ward", flags: 2, rate: 10, rows: [], total: 1 }
+    // The two ranges coalesce, but both were charged when the set was read.
+    job.name(row_at(payload(ROW_SET, [0, 0, 0, 0, 0], [1, 4, 2, 3]), 0)!.0)
+    job.name(row_at(payload(ROW_MIX, [0, 0, 0, 0, 0], [1, 1]), 0)!.0)
+    assert(job.held() == 24)
+    job.name(row_at(payload(ROW_SET, [0, 0, 0, 0, 0], [5, 6]), 0)!.0)
+    assert(job.held() == 16)
+    job.name(row_at(payload(ROW_MIX, [0, 0, 0, 0, 0], [2, 1, 3, 4]), 0)!.0)
+    assert(job.held() == 24)
+}
+
+@test
 fn sets_count_while_an_edit_runs_and_go_as_it_ends() {
     var pairs = List<u8>()
     for i in 0..100 {
@@ -914,6 +937,10 @@ fn refusals_are_counted_apart_and_among_conflicts() {
     var job = EditJob { id: 1, plugin: "ward", flags: 2, rate: 10, rows: [], total: 0 }
     job.conflicts += 2
     for _ in 0..3 { job.refuse() }
+    let old = job.page(0, 0, 4096)
+    assert(i32_at(old, 4) == 0 and i64.wrap(u64_at(old, 32)) == 5, "1.0 reserved four zero bytes")
+    assert(job.row_nbt_bytes() == 2097152)
+    job.stream = true
     let page = job.page(0, 0, 4096)
     assert(i32_at(page, 4) == 3 and i64.wrap(u64_at(page, 32)) == 5, "{i32_at(page, 4)} of {u64_at(page, 32)}")
     job.refused = 0xFFFFFFFE

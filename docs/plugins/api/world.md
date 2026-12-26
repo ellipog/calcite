@@ -495,7 +495,7 @@ Returns 0 on success.
 
 ## world_edit
 
-Queues an edit of any number of blocks, biomes and entities anywhere in a world. It starts with the next tick, changes the blocks in the order given, at most `rate` in a tick, loads the chunks it needs as it reaches them, and goes on if the plugin unloads. Blocks it replaces drop nothing, whatever they hold. A block that isn't the expected one, or that another plugin's box refuses, is left as it is and counted as a conflict. Follow it, and get the rows that undo it, with `world_edit_read`. The server's changes show the plugin and `actor` as their cause. An edit still running when the server stops isn't finished later, and one whose undo rows find no more room stops there. Set bit 30 of `flags` to be able to undo either as far as it got. An edit with that bit also stops if its plugin is turned off. A block or entity whose undo row would be longer than 1 MiB is left as it is and fails, unless bit 31 is set. Returns `budget_exceeded` with 64 MiB of this plugin's edits and undo rows held in the world, and `bad_argument` for malformed rows, an unknown block state or a height outside the world.
+Queues an edit of any number of blocks, biomes and entities anywhere in a world. It starts with the next tick, changes the blocks in the order given, at most `rate` in a tick, loads the chunks it needs as it reaches them, and goes on if the plugin unloads. Blocks it replaces drop nothing, whatever they hold. A block that isn't the expected one, or that another plugin's box refuses, is left as it is and counted as a conflict. Follow it, and get the rows that undo it, with `world_edit_read`. The server's changes show the plugin and `actor` as their cause. An edit still running when the server stops isn't finished later, and one whose undo rows find no more room stops there. Set bit 30 of `flags` to be able to undo either as far as it got. An edit with that bit also stops if its plugin is turned off. An edit that keeps undo leaves a block in place and counts a failure if it can't write the block entity's NBT. Only with bit 30 does it also skip a block or entity and count a failure if the undo row and its 64-byte page header would exceed 1 MiB. Returns `budget_exceeded` with 64 MiB of this plugin's edits and undo rows held in the world, and `bad_argument` for malformed rows, an unknown block state or a height outside the world.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -533,9 +533,9 @@ int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, i
 | `world` | [`handle:world`](README.md#handles) | The world. |
 | `edit` | `i64` | The edit's number. |
 | `from` | `i64` | How many rows to skip, from the last page, or 0. |
-| `most` | `i32` | The most undo rows to read, from 0 to 65,536. A page is at most 1 MiB, or one larger row alone. |
+| `most` | `i32` | The most undo rows to read, from 0 to 65,536. A page is at most 1 MiB. Only edits and copies without streaming can return a larger row alone. |
 
-Result: `bytes`. Little-endian: the `i32` state (0 waiting, 1 running, 2 done, 3 stopped), the `u32` count of conflicts that another plugin's box refused, which a server before API 1.27 leaves 0 and which stops at its maximum, then as `i64`s the blocks gone through, all its blocks, those changed, conflicts, those that failed, how many undo rows to skip next time, and how many there are in all, those forgotten too. Undo rows as `world_edit` takes them follow.
+Result: `bytes`. Little-endian: the `i32` state (0 waiting, 1 running, 2 done, 3 stopped), the `u32` count of conflicts that another plugin's box refused, which stops at its maximum (bytes 4 to 7 are zero unless the edit uses bit 30 on API 1.27 or later), then as `i64`s the blocks gone through, all its blocks, those changed, conflicts, those that failed, how many undo rows to skip next time, and how many there are in all, those forgotten too. Undo rows as `world_edit` takes them follow.
 
 ## world_edit_end
 
@@ -558,7 +558,7 @@ Returns 0 on success.
 
 ## world_copy
 
-Queues a copy of a box anywhere in a world into rows `world_edit` takes. It starts with the next tick, reads at most `rate` blocks in a tick and loads the chunks it needs as it reaches them, one after another. Follow it with `world_edit_read`, which gives the rows once it's done, the first copied first, and forget it with `world_edit_end`. What changes behind it while it runs isn't in it. To paste them elsewhere, add the same offset to every row's place or, from API 1.29 on, put a row -5 before them, which can mirror and turn them too. A copy that would hold more than 64 MiB with this plugin's edits stops there, so read a larger one while it runs, with 4 in `kinds`. Returns `budget_exceeded` for more than 268,435,456 blocks or with no room left, and `bad_argument` for a box the wrong way round or outside the world.
+Queues a copy of a box anywhere in a world into rows `world_edit` takes. It starts with the next tick, reads at most `rate` blocks in a tick and loads the chunks it needs as it reaches them, one after another. Follow it with `world_edit_read`, which gives the rows once it's done, the first copied first, and forget it with `world_edit_end`. What changes behind it while it runs isn't in it. To paste them elsewhere, add the same offset to every row's place or, from API 1.29 on, put a row -5 before them, which can mirror and turn them too. A copy that would hold more than 64 MiB with this plugin's edits stops there, so read a larger one while it runs, with 4 in `kinds`. With 4 in `kinds`, the copy stops before a row that would exceed 1 MiB with its 64-byte page header. Returns `budget_exceeded` for more than 268,435,456 blocks or with no room left, and `bad_argument` for a box the wrong way round or outside the world.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

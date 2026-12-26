@@ -3519,10 +3519,12 @@ CALCITE_V1_IMPORT("world_guards_set") int32_t calcite_v1_world_guards_set(uint64
  * `world_edit_read`. The server's changes show the plugin and `actor` as their cause. An edit
  * still running when the server stops isn't finished later, and one whose undo rows find no more
  * room stops there. Set bit 30 of `flags` to be able to undo either as far as it got. An edit with
- * that bit also stops if its plugin is turned off. A block or entity whose undo row would be
- * longer than 1 MiB is left as it is and fails, unless bit 31 is set. Returns `budget_exceeded`
- * with 64 MiB of this plugin's edits and undo rows held in the world, and `bad_argument` for
- * malformed rows, an unknown block state or a height outside the world. (ID 261)
+ * that bit also stops if its plugin is turned off. An edit that keeps undo leaves a block in place
+ * and counts a failure if it can't write the block entity's NBT. Only with bit 30 does it also
+ * skip a block or entity and count a failure if the undo row and its 64-byte page header would
+ * exceed 1 MiB. Returns `budget_exceeded` with 64 MiB of this plugin's edits and undo rows held in
+ * the world, and `bad_argument` for malformed rows, an unknown block state or a height outside the
+ * world. (ID 261)
  */
 CALCITE_V1_IMPORT("world_edit") int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int32_t rate, int64_t actor_most, int64_t actor_least, const uint8_t* rows_ptr, size_t rows_len, int64_t* out);
 /* How far one of this plugin's edits has got and, once it has ended, the rows that undo it, the
@@ -3550,8 +3552,9 @@ CALCITE_V1_IMPORT("world_edit_end") int32_t calcite_v1_world_edit_end(uint64_t c
  * isn't in it. To paste them elsewhere, add the same offset to every row's place or, from API 1.29
  * on, put a row -5 before them, which can mirror and turn them too. A copy that would hold more
  * than 64 MiB with this plugin's edits stops there, so read a larger one while it runs, with 4 in
- * `kinds`. Returns `budget_exceeded` for more than 268,435,456 blocks or with no room left, and
- * `bad_argument` for a box the wrong way round or outside the world. (ID 264)
+ * `kinds`. With 4 in `kinds`, the copy stops before a row that would exceed 1 MiB with its 64-byte
+ * page header. Returns `budget_exceeded` for more than 268,435,456 blocks or with no room left,
+ * and `bad_argument` for a box the wrong way round or outside the world. (ID 264)
  */
 CALCITE_V1_IMPORT("world_copy") int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t kinds, int32_t rate, int64_t* out);
 /* Shows one player their own time of day, on the default clock of whichever world they're in,
