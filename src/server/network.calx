@@ -11302,6 +11302,11 @@ pub struct Network {
     pub copy_players_read: u64 = 0
     pub copies_for_test: List<String>? = none
     pub compact_falling_online_enabled: bool = true
+    // How many times a player's been paired with one who came to see them, how many of those
+    // encoded them anew, and whether those who come to see them together share what they're sent.
+    pub player_pairings: u64 = 0
+    pub player_pairings_encoded: u64 = 0
+    pub share_player_pairings: bool = true
     pub items_see_full_scans: u64 = 0
     pub items_see_snap_scans: u64 = 0
     pub items_see_cache_hits: u64 = 0
@@ -26945,9 +26950,10 @@ impl Network {
         self.put_entities(d, es)
         if let t = kept {
             var tr = t
+            var pairing = PlayerPairing {}
             for other in changed {
                 var viewer = self.take_conn(other) else continue
-                self.player_seen(mut tr, target, mut viewer)
+                self.player_seen(mut tr, target, mut viewer, mut pairing)
                 self.put_conn(other, viewer)
             }
             var back = self.take_entities_keep_compact(d)
@@ -26987,9 +26993,10 @@ impl Network {
                                 changed.push(other)
                             }
                         }
+                        var pairing = PlayerPairing {}
                         for other in changed {
                             var viewer = self.take_conn(other) else continue
-                            self.player_seen(mut tr, con, mut viewer)
+                            self.player_seen(mut tr, con, mut viewer, mut pairing)
                             self.put_conn(other, viewer)
                         }
                     }
@@ -27066,20 +27073,20 @@ impl Network {
     // item's, where `broadcastToPlayer` lets them: a spectator sees every player who sees the
     // world as themselves, not through a camera (CAL-358), and no one else sees a spectator.
     // Coming to see them, the viewer's sent them, `addPairing`.
-    fn player_seen(mut self, tr: mut Tracker, target: Connection, viewer: mut Connection) {
+    fn player_seen(mut self, tr: mut Tracker, target: Connection, viewer: mut Connection, pairing: mut PlayerPairing) {
         let riding = self.riding_of(target)
-        self.player_seen_riding(mut tr, target, mut viewer, riding)
+        self.player_seen_riding(mut tr, target, mut viewer, riding, mut pairing)
     }
 
     // `player_seen`, with what the player `target` rides and all that rides it, `riding`, given,
     // for where their level's entities are lent out (CAL-758).
-    fn player_seen_riding(mut self, tr: mut Tracker, target: Connection, viewer: mut Connection, riding: (i32, List<i32>)?) {
+    fn player_seen_riding(mut self, tr: mut Tracker, target: Connection, viewer: mut Connection, riding: (i32, List<i32>)?, pairing: mut PlayerPairing) {
         if viewer.player.entity_id == target.player.entity_id {
             return
         }
         let shown = if viewer.player.mode == GameType.Spectator { target.player.camera == none } else { target.player.mode != GameType.Spectator }
         if self.comes_to_see_if(mut tr, tracked_body(target), mut viewer, shown) {
-            self.pair_player(mut viewer, tr, target, riding)
+            self.pair_player(mut viewer, tr, target, riding, mut pairing)
         }
     }
 
@@ -27102,18 +27109,39 @@ impl Network {
     // `isPassenger`'s `ClientboundSetPassengersPacket` of their vehicle (CAL-758). Their own
     // passengers', `sendPairingData`'s first, never come: nothing rides a player, as `ride`
     // refuses one, `ERROR_MOUNTING_PLAYER`, and no `startRiding` mounts one (CAL-1353).
-    fn pair_player(mut self, con: mut Connection, tr: Tracker, target: Connection, riding: (i32, List<i32>)?) {
+    // Those who come to see them one after another, while neither they nor their tracker
+    // change, are given the same `pairing`, which keeps what they're sent.
+    fn pair_player(mut self, con: mut Connection, tr: Tracker, target: Connection, riding: (i32, List<i32>)?, pairing: mut PlayerPairing) {
+        self.player_pairings += 1
+        if pairing.packets.is_empty() or not self.share_player_pairings {
+            self.player_pairings_encoded += 1
+            pairing.packets = self.player_pairing_packets(tr, target)
+        } else {
+            pairing.again = true
+        }
+        self.send(mut con, ClientboundBundleDelimiter {}, State.Play)
+        for i in 0..pairing.packets.len() {
+            self.send_pairing(mut con, mut pairing.packets[i], pairing.again)
+        }
+        if let (vehicle, riders) = riding {
+            self.send(mut con, ClientboundSetPassengers { vehicle: vehicle, passengers: riders.copy() }, State.Play)
+        }
+        self.send(mut con, ClientboundBundleDelimiter {}, State.Play)
+    }
+
+    // What `pair_player` sends of the player `target` that's the same for all who come to see
+    // them, in order.
+    fn player_pairing_packets(mut self, tr: Tracker, target: Connection) -> List<PairingPacket> {
         let id = target.player.entity_id
         let kind = self.entity_type("minecraft:player")
-        let body = tr.add_entity_body(tracked_body(target), kind)
-        self.send(mut con, ClientboundBundleDelimiter {}, State.Play)
-        self.send(mut con, ClientboundAddEntity { entity_id: id, body: body }, State.Play)
+        var out = List<PairingPacket>()
+        out.push(PairingPacket { packet: encode_play_with(ClientboundAddEntity { entity_id: id, body: tr.add_entity_body(tracked_body(target), kind) }, self.world.registries) })
         if let values = tr.values {
-            self.send(mut con, ClientboundSetEntityData { entity_id: id, items: values.copy() }, State.Play)
+            out.push(PairingPacket { packet: encode_play_with(ClientboundSetEntityData { entity_id: id, items: values.copy() }, self.world.registries) })
         }
         let attributes = target.player.attributes.syncable()
         if not attributes.is_empty() {
-            self.send(mut con, attributes_packet(id, attributes), State.Play)
+            out.push(PairingPacket { packet: encode_play_with(attributes_packet(id, attributes), self.world.registries) })
         }
         var worn = List<WornSlot>()
         for slot in 0usize..8usize {
@@ -27122,12 +27150,25 @@ impl Network {
             }
         }
         if not worn.is_empty() {
-            self.send(mut con, ClientboundSetEquipment { entity_id: id, slots: WornSlots { slots: worn } }, State.Play)
+            out.push(PairingPacket { packet: encode_play_with(ClientboundSetEquipment { entity_id: id, slots: WornSlots { slots: worn } }, self.world.registries) })
         }
-        if let (vehicle, riders) = riding {
-            self.send(mut con, ClientboundSetPassengers { vehicle: vehicle, passengers: riders.copy() }, State.Play)
+        return out
+    }
+
+    // Sends the player `con` a packet of a pairing. The first who's sent it has it queued as any
+    // packet is, compressed off the tick thread; the next, `again`, share one frame of it, which
+    // is compressed here, once.
+    fn send_pairing(mut self, con: mut Connection, p: mut PairingPacket, again: bool) {
+        if not again or self.dry != none or self.unreplayed or self.plugin_bytes or not self.rider_pending.is_empty() {
+            self.send_bytes(mut con, p.packet.copy())
+            return
         }
-        self.send(mut con, ClientboundBundleDelimiter {}, State.Play)
+        if p.fan == none {
+            p.fan = some(self.fanout_of(p.packet))
+        }
+        if let fan = mut p.fan {
+            self.send_fanout_con(mut con, mut fan, p.packet)
+        }
     }
 
     // What the locator bar asks of each player in the level `d` (CAL-174), the player `con`,
@@ -45475,13 +45516,14 @@ impl Network {
         if c.player.removed { return }
         let tracker = self.skin_tracker(d, id) else return
         let riding = self.riding_of(c)
+        var pairing = PlayerPairing {}
         for viewer in tracker.seen_by {
             let slot = self.slot_of_entity(viewer) else continue
             var other = self.take_conn(slot) else continue
             if other.player.entity_id == viewer and other.player.dim == d and in_world(other) and
                 not other.closing and not other.gone and other.phase == Phase.Play and not other.registry_configuring {
                 self.send(mut other, ClientboundRemoveEntities { entity_ids: [id] }, State.Play)
-                self.pair_player(mut other, tracker, c, riding)
+                self.pair_player(mut other, tracker, c, riding, mut pairing)
                 if camera_id(other) == id and other.virtual_camera == none {
                     self.send(mut other, ClientboundSetCamera { camera_id: id }, State.Play)
                 }
@@ -47596,9 +47638,10 @@ impl Network {
             tr.take_path(steps, since)
         }
         con.player.carried_path = none
+        var pairing = PlayerPairing {}
         for slot in self.level_slots(d) {
             var viewer = self.take_conn(slot) else continue
-            self.player_seen(mut tr, con, mut viewer)
+            self.player_seen(mut tr, con, mut viewer, mut pairing)
             self.put_conn(slot, viewer)
         }
         // Their tickets, but a spectator's where the rule says they generate none, `skipPlayer`
@@ -85938,11 +85981,12 @@ impl Network {
                     let synced_vg = tr.see_snap_vis_gen == tr.see_vis_gen
                     let gen_before = self.seen_gen
                     let riding = rides_in(es.list, con)
+                    var pairing = PlayerPairing {}
                     for (_, slot) in self_sorted {
                         var viewer_box = self.connections[slot].take() else continue
                         if let viewer = mut viewer_box.value {
                             self.drain_fast_send(mut viewer)
-                            self.player_seen_riding(mut tr, con, mut viewer, riding.copy())
+                            self.player_seen_riding(mut tr, con, mut viewer, riding.copy(), mut pairing)
                         }
                         if let viewer = viewer_box.value {
                             self.sync_fast_send(slot, viewer)
@@ -85971,7 +86015,8 @@ impl Network {
                     let gen_before = self.seen_gen
                     if let target_box = self.connections[slot].take() {
                         if let target = target_box.value {
-                            self.player_seen_riding(mut tr, target, mut con, rides_in(es.list, target))
+                            var pairing = PlayerPairing {}
+                            self.player_seen_riding(mut tr, target, mut con, rides_in(es.list, target), mut pairing)
                         }
                         self.connections[slot] = some(target_box)
                     }
@@ -88791,9 +88836,10 @@ impl Network {
                 }
                 var tr = es.trackers.remove(id) else continue
                 let riding = rides_in(es.list, con)
+                var pairing = PlayerPairing {}
                 for slot in changed_slots {
                     var viewer = self.take_conn(slot) else continue
-                    self.player_seen_riding(mut tr, con, mut viewer, riding.copy())
+                    self.player_seen_riding(mut tr, con, mut viewer, riding.copy(), mut pairing)
                     self.put_conn(slot, viewer)
                 }
                 es.trackers.insert(id, tr)
@@ -88814,7 +88860,8 @@ impl Network {
                 }
                 var tr = es.trackers.remove(id) else continue
                 if let target = self.take_conn(slot) {
-                    self.player_seen_riding(mut tr, target, mut con, rides_in(es.list, target))
+                    var pairing = PlayerPairing {}
+                    self.player_seen_riding(mut tr, target, mut con, rides_in(es.list, target), mut pairing)
                     self.put_conn(slot, target)
                 }
                 es.trackers.insert(id, tr)
@@ -176649,6 +176696,20 @@ struct Fanout {
     view_packet: List<u8> = List<u8>()
     view_framed: List<u8>? = none
     view_shared: Shared<List<u8>>? = none
+}
+
+// What those who come to see one player, one after another, are sent of them, encoded for the first
+// of them: `again` once there's been another. Only while neither the player nor their tracker
+// changes.
+struct PlayerPairing {
+    packets: List<PairingPacket> = List<PairingPacket>()
+    again: bool = false
+}
+
+// One packet of a pairing, its ID and fields, and its frames once more than one is sent it.
+struct PairingPacket {
+    packet: List<u8>
+    fan: Fanout? = none
 }
 
 // What a packet fanned out is to a client sent custom blocks as vanilla ones: not worked out yet,
