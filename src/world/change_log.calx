@@ -28,6 +28,12 @@ pub const CHANGE_ITEM_GONE: u8 = 6
 pub const CHANGE_ENTITY_PUT: u8 = 7
 pub const CHANGE_ENTITY_GONE: u8 = 8
 
+/// A slot of what an entity holds changed: a chest boat's or a chest or hopper minecart's, an item
+/// frame's, an armor stand's or, as if the player held it, a player's ender chest's. `before` is
+/// the holder's UUID, its type as a length and UTF-8, and the stack before, and `after` the stack
+/// after. `old` and `new` are how far a frame's item was and is turned.
+pub const CHANGE_HELD: u8 = 9
+
 /// The most changes kept for readers, and the most bytes of data among them.
 pub const MAX_CHANGES: usize = 262144
 pub const MAX_CHANGE_BYTES: usize = 33554432
@@ -94,6 +100,42 @@ pub struct ItemNote {
     pub other: (i64, i64) = (0i64, 0i64)
     pub stack: Tag
     pub cause: ChangeCause = ChangeCause()
+    /// For `CHANGE_HELD`, whose holder is `item`, the slot that changed.
+    pub held: HeldSlot? = none
+}
+
+/// A slot of what an entity of the type `kind` holds, before and after it changed.
+pub struct HeldSlot {
+    pub kind: String
+    pub slot: i32
+    pub before: Tag?
+    pub after: Tag?
+    pub turns: (i32, i32) = (0, 0)
+}
+
+/// What an entity holds: its UUID and type, the block it's in, its slots, for a frame how far its
+/// item is turned, and for a boat or minecart the loot table nobody made its loot from yet, with its
+/// seed.
+pub struct HeldView {
+    pub id: (i64, i64)
+    pub kind: String
+    pub at: (i32, i32, i32)
+    pub slots: List<Tag?>
+    pub turn: i32 = 0
+    pub loot: (String, i64)? = none
+}
+
+/// Each slot that differs between `was` and `now` of one holder, in order, laid to `cause`.
+pub fn held_changes(was: HeldView, now: HeldView, cause: ChangeCause) -> List<ItemNote> {
+    var out = List<ItemNote>()
+    let turned = was.turn != now.turn
+    for i in 0..was.slots.len().max(now.slots.len()) {
+        let before = if i < was.slots.len() { was.slots[i].copy() } else { none }
+        let after = if i < now.slots.len() { now.slots[i].copy() } else { none }
+        if same_tag(before, after) and not turned { continue }
+        out.push(ItemNote { what: CHANGE_HELD, at: now.at, item: now.id, stack: Tag.End, cause: cause.copy(), held: some(HeldSlot { kind: now.kind.copy(), slot: i32.wrap(i), before: before, after: after, turns: (was.turn, now.turn) }) })
+    }
+    return out
 }
 
 /// One world's changes. `on` while any plugin watches it, and nothing is kept while none does.
@@ -105,6 +147,8 @@ pub struct ChangeLog {
     pub items: bool = false
     /// Whether the entities players put up are kept too.
     pub placed: bool = false
+    /// Whether what entities and ender chests hold is kept too.
+    pub held: bool = false
     /// What the world is changing for now. Whoever starts something sets it and puts back what was
     /// there, so what follows from a change is laid to the same cause.
     pub cause: ChangeCause = ChangeCause()
@@ -194,6 +238,13 @@ impl ChangeLog {
         self.on = on
     }
 
+    /// Whether what happens to items, to what players put up and to what's held is kept.
+    pub fn asked(self) -> (bool, bool, bool) { return (self.items, self.placed, self.held) }
+
+    /// Whether what's dropped keeps its cause till it's made: items, and what dispensers put up and
+    /// put on.
+    pub fn follows_drops(self) -> bool { return self.items or self.placed }
+
     /// Keeps a change, laid to the cause of now. One that leaves everything as it was isn't one.
     pub fn record(mut self, change: own Change) {
         if not self.on or (change.old == change.new and change.before == change.after) { return }
@@ -218,6 +269,16 @@ impl ChangeLog {
     }
 
     pub fn record_item(mut self, n: ItemNote, tick: i64) {
+        if let h = n.held {
+            if not self.held { return }
+            var holder = List<u8>()
+            for v in [n.item.0, n.item.1] { put_i64(mut holder, v) }
+            put_text(mut holder, h.kind)
+            holder.extend(tag_bytes(h.before.copy()))
+            let (x, y, z) = n.at
+            self.record_as(Change { what: n.what, slot: h.slot, tick: tick, x: x, y: y, z: z, old: u32.wrap(h.turns.0), new: u32.wrap(h.turns.1), before: holder, after: tag_bytes(h.after.copy()) }, n.cause)
+            return
+        }
         if not (if n.what >= CHANGE_ENTITY_PUT { self.placed } else { self.items }) { return }
         var ids = List<u8>()
         for v in [n.item.0, n.item.1, n.other.0, n.other.1] { put_i64(mut ids, v) }
@@ -307,6 +368,13 @@ fn field_of(tag: Tag, key: str) -> Tag? {
     return none
 }
 
+/// Whether two lists of slots hold the same.
+pub fn same_slots(a: List<Tag?>, b: List<Tag?>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if not same_tag(a[i], b[i]) { return false } }
+    return true
+}
+
 fn same_tag(a: Tag?, b: Tag?) -> bool {
     let x = a else return b == none
     let y = b else return false
@@ -315,8 +383,8 @@ fn same_tag(a: Tag?, b: Tag?) -> bool {
 
 fn tag_bytes(tag: Tag?) -> List<u8> {
     let t = tag else return []
-    var out = List<u8>()
-    if let err(_) = t.write_any(mut out) { return [] }
+    var out: List<u8> = [t.id()]
+    t.write_payload(mut out)
     return out
 }
 
@@ -490,4 +558,57 @@ fn a_container_tells_its_slots_apart_from_its_timers() {
     let gone = data_changes(some(was.copy()), none)
     assert(gone.len() == 1 and gone[0].0 == CHANGE_DATA and gone[0].3.is_empty() and not gone[0].2.is_empty())
     assert(data_changes(none, none).is_empty())
+}
+
+@test
+fn a_holders_change_names_it_and_each_slot() {
+    let stick = some(Tag.Str(String("stick")))
+    let was = HeldView { id: (7, -8), kind: "minecraft:hopper_minecart", at: (1, 2, 3), slots: [stick.copy(), none, stick.copy()], turn: 0 }
+    assert(held_changes(was, was, ChangeCause()).is_empty())
+    var now = was.copy()
+    now.slots = [stick.copy(), stick.copy()]
+    let notes = held_changes(was, now, ChangeCause { kind: 19 })
+    assert(notes.len() == 2)
+    var log = ChangeLog()
+    log.watch(true)
+    // Nobody asked for them.
+    for n in notes { log.record_item(n, 5) }
+    assert(log.rows.is_empty())
+    log.held = true
+    for n in notes { log.record_item(n, 5) }
+    let (put, taken) = (log.rows[0].copy(), log.rows[1].copy())
+    let name = i64.wrap("minecraft:hopper_minecart".len())
+    assert(put.what == CHANGE_HELD and put.slot == 1 and put.x == 1 and put.y == 2 and put.z == 3 and put.tick == 5)
+    assert(number(put.before, 0, 8) == 7 and number(put.before, 8, 8) == -8 and number(put.before, 16, 4) == name)
+    assert(put.before.len() == 20 + usize.wrap(name) and not put.after.is_empty())
+    assert(taken.slot == 2 and taken.before.len() > put.before.len() and taken.after.is_empty() and log.causes[0].kind == 19)
+    // A text too long to write is empty, as in a save, and the stack is still there.
+    var long = JavaHashMap<String, Tag>()
+    long.insert(String("id"), Tag.Str(String("minecraft:stick")))
+    long.insert(String("name"), Tag.Str("a".repeat(70000)))
+    assert(tag_bytes(some(Tag.Compound(long))).len() > 20)
+    // A frame's item turned is a change, though it's the same item.
+    let frame = HeldView { id: (1, 1), kind: "minecraft:item_frame", at: (0, 0, 0), slots: [stick], turn: 2 }
+    var turned = frame.copy()
+    turned.turn = 3
+    log.record_item(held_changes(frame, turned, ChangeCause())[0], 6)
+    assert(log.rows[2].old == 2 and log.rows[2].new == 3)
+}
+
+@test
+fn a_busy_holder_stays_within_the_logs_limits() {
+    var log = ChangeLog()
+    log.watch(true)
+    log.held = true
+    // Stacks of 1 KiB, as a book has.
+    let book = some(Tag.Str(String("x").repeat(1024)))
+    let was = HeldView { id: (7, 8), kind: "minecraft:hopper_minecart", at: (1, 2, 3), slots: [none] }
+    var now = was.copy()
+    now.slots = [book]
+    let (put, taken) = (held_changes(was, now, ChangeCause()), held_changes(now, was, ChangeCause()))
+    let n = MAX_CHANGE_BYTES / 1024 + 1000
+    for i in 0..n { log.record_item(if i % 2 == 0 { put[0].copy() } else { taken[0].copy() }, i64.wrap(i)) }
+    assert(log.bytes <= MAX_CHANGE_BYTES and log.rows.len() < n)
+    let page = log.page(1, 10, 1048576)
+    assert(number(page, 16, 8) == i64.wrap(n - log.rows.len()))
 }

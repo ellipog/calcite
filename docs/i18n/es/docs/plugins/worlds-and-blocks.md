@@ -305,6 +305,15 @@ Las cajas también pueden impedir entrar (`ACT_ENTER`) y salir (`ACT_LEAVE`), so
 
 `watch_changes` guarda cada cambio posterior de un bloque del mundo, y de las ranuras de contenedores y los datos de entidades de bloque salvo que `data` sea false. Cada cambio indica su causa y, si el servidor los conoce, el jugador o la entidad, el plugin y el bloque de origen. El de un comando indica el jugador que lo ejecutó. La generación del mundo no se registra. Con `items` guarda también el recorrido de cada objeto suelto: soltado, recogido, unido a otro o perdido, con su UUID en `ItemIds.of`. Lo que lanza un jugador lo tiene a él como causa, igual que lo que suelta un bloque que pica o una criatura que mata cuerpo a cuerpo. Solo un objeto lanzado tiene `thrower` en su `ItemIds`: el jugador o la criatura que lo lanzó. Si la causa es un jugador distinto del `thrower`, lo lanzó una criatura a raíz de ese jugador, como puede hacer un allay o un gólem de cobre. Uno que cruza un portal se pierde en un mundo y aparece en el otro, ambas cosas con `CAUSE_PORTAL`, y conserva su `thrower`. Si lo lleva allí un comando o un plugin, esa es la causa. Con `entities` guarda los marcos, cuadros, soportes para armaduras, barcas, vagonetas y cristales del End que se colocan y se pierden, con los datos para reponerlos.
 
+Con `held`, desde la API 1.27, guarda también cada ranura que cambia en un marco, un soporte para armadura, una barca con cofre, una vagoneta con cofre o con tolva y el cofre de ender de un jugador. `HeldChange.of` lee un cambio así: el UUID de la entidad o el dueño del cofre de ender, la ranura, la pila antes y después y cuánto está girado el objeto de un marco. Activa también `entities`, porque una entidad colocada o perdida con objetos dentro da un solo cambio, con todo lo que contiene en sus datos. Un chunk que se carga o se descarga no cambia nada. Cuando una pila pasa entre una entidad y un bloque o un objeto suelto, el cambio de la entidad puede llegar después del otro. El cambio de un cofre de ender está en el lugar de su dueño, en el mundo donde se encuentra. No se guardan los burros ni otros animales con cofres, ni lo que llevan puesto los mobs. Un servidor anterior rechaza `held` con `bad_argument`.
+
+Para reponer una pila así, mira primero si la ranura todavía tiene lo que el cambio dejó en ella, porque ninguna de estas llamadas lo hace.
+
+- Un marco: `entity_nbt_merge` con `Item` e `ItemRotation`. Un `Item` de `minecraft:air` lo vacía.
+- Una barca con cofre o una vagoneta: `entity_nbt_merge` con `Items`, que reemplaza la lista entera. Toma la lista de `entity_nbt_read` y cambia la ranura en ella.
+- Una que ya no existe: `Edit.add_entity` con los datos de su `CHANGE_ENTITY_GONE`, que tiene todo lo que contenía.
+- Un cofre de ender, mientras su dueño está conectado: `item replace entity <name> enderchest.<slot> with <item>`, ejecutado con `command_run_console`.
+
 Lee las páginas con `read_changes` y guarda cada una antes de seguir desde su `next`, que permite al servidor olvidar las anteriores. Si `missed` no es 0, el plugin leyó demasiado despacio y se perdieron esos cambios. `MISSED_UNKNOWN` no es una cantidad, sino que indica un número de un registro anterior.
 
 Cada mundo tiene su propio registro de cambios, con sus propios números, y ese registro no se guarda en disco. Empieza uno nuevo cuando arranca el servidor, también en un reinicio en caliente, cuando se vuelve a cargar el mundo y cuando un plugin empieza a observar un mundo que ninguno observaba. Un `next` de un registro anterior da una página desde el cambio más antiguo guardado, con `missed` igual a `MISSED_UNKNOWN`, aunque el plugin lo hubiera leído todo. Recargar un plugin no empieza un registro nuevo. `on_unload` no puede leer el registro, y `"server_stopping"` solo puede para un plugin con `whole_world`, así que, si no se puede perder nada, lee hasta el final en `"tick_end"` y guarda con cada página si su `waiting` era 0. Tras un reinicio, eso dice si el plugin iba con retraso. Lo que cambió después de su última lectura, mientras salían los jugadores y se detenía el servidor, no se conserva para ningún plugin.
@@ -369,6 +378,45 @@ fn list(ctx: RegionCtx) ! AbiError {
     for change in page.changes {
         let cause = page.causes[change.cause].copy()
         try ctx.log(LOG_LEVEL_INFO, "{change.pos.x} {change.pos.y} {change.pos.z}: cause {cause.kind}")
+    }
+}
+```
+
+Este dice quién sacó qué de barcas con cofre, vagonetas, marcos, soportes y cofres de ender:
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{HeldChange, read_changes, watch_changes}
+
+@plugin(id: "carts")
+pub struct Carts {
+    watch: Watch
+    held: Held
+}
+
+@command("cartwatch")
+pub fn watch(ctx: RegionCtx) ! Text {
+    match start(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn start(ctx: RegionCtx) ! AbiError {
+    try watch_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")), held: true)
+}
+
+@command("carts")
+pub fn held(ctx: RegionCtx) ! Text {
+    match list(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn list(ctx: RegionCtx) ! AbiError {
+    let page = try read_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")), most: 100)
+    for change in page.changes {
+        let was = HeldChange.of(change) else continue
+        if was.before.is_empty() { continue }
+        let who = page.causes[change.cause].actor else continue
+        try ctx.log(LOG_LEVEL_INFO, "{who.most} {who.least} changed slot {was.slot} of a {was.entity}")
     }
 }
 ```

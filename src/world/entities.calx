@@ -31,7 +31,7 @@ module world.entities
 import world.hopper_reach.{HopperWorld, ReachedBox, ReachedItem, Shearable, Wearer}
 import math.mth.{RAD_TO_DEG, floor, round_double, table_atan2, table_cos, table_sin, wrap_degrees}
 import nbt.tag.{MAX_DEPTH, Tag}
-import world.change_log.{CHANGE_ENTITY_GONE, CHANGE_ITEM_GONE, CHANGE_ITEM_JOINED, CHANGE_ITEM_TAKEN, ChangeCause, ItemNote}
+import world.change_log.{CHANGE_ENTITY_GONE, CHANGE_ITEM_GONE, CHANGE_ITEM_JOINED, CHANGE_ITEM_TAKEN, ChangeCause, HeldView, ItemNote, held_changes, same_slots}
 import world.world_causes.{CAUSE_DESPAWN, CAUSE_HOPPER, CAUSE_MOB, CAUSE_OTHER, CAUSE_PORTAL}
 import resources.identifier.{Identifier}
 import random.legacy.{LegacyRandom}
@@ -2690,7 +2690,12 @@ pub struct Entities {
     pub noting: bool = false
     /// The same of the entities players put up, `is_placed`.
     pub noting_placed: bool = false
+    /// The same of what the entities that hold something hold, `held_in`.
+    noting_held: bool = false
     pub item_notes: List<ItemNote> = List<ItemNote>()
+    // What each of those touched since `settle_held` held before, and which they are, in order.
+    held_was: Map<i32, HeldView> = Map<i32, HeldView>()
+    held_order: List<i32> = List<i32>()
     /// The item a player last took all of, which goes with its stack as it was and isn't lost.
     pub taken_whole: i32 = -1
     journal_moved: Set<i64> = Set<i64>()
@@ -3433,7 +3438,60 @@ impl Entities {
         if i < self.nears_at.len() {
             self.nears_at[i] = 0
         }
+        if self.noting_held { self.touch_held(i) }
         self.touch_listener(i)
+    }
+
+    // Keeps what the entity at `i` holds, as it may be about to change, for `settle_held` to tell
+    // what did.
+    fn touch_held(mut self, i: usize) {
+        var view: HeldView? = none
+        var id = 0
+        if let row = self.stores[self.home[i]].rows[self.offset[i]] {
+            id = id_of(row.value!)
+            if not self.held_was.contains(id) { view = held_in(row.value!) }
+        }
+        if let v = view {
+            self.held_was.insert(id, v)
+            self.held_order.push(id)
+        }
+    }
+
+    /// Which of what happens to these is to be told from now on: to items, to what players put up and
+    /// to what they hold.
+    pub fn keep_notes(mut self, items: bool, placed: bool, held: bool) {
+        self.noting = items
+        self.noting_placed = placed
+        if self.noting_held == held { return }
+        self.noting_held = held
+        self.held_was.clear()
+        self.held_order.clear()
+    }
+
+    /// Tells what changed of what the entities touched since the last time hold.
+    pub fn settle_held(mut self) {
+        if self.held_order.is_empty() { return }
+        let order = self.held_order.copy()
+        self.held_order.clear()
+        for id in order {
+            self.settle_one(id, ChangeCause {}, false)
+            if self.held_was.contains(id) { self.held_order.push(id) }
+        }
+    }
+
+    // `settle_held` of the entity `id` alone, laid to `cause`. One that's lent out waits till it's
+    // back, and one that broke till it's gone, `note_placed`, unless it only `leaves`.
+    fn settle_one(mut self, id: i32, cause: ChangeCause, leaves: bool) {
+        if not self.held_was.contains(id) { return }
+        var now: HeldView? = none
+        if let i = self.at.get(id) {
+            let row = self.stores[self.home[i]].rows[self.offset[i]] else return
+            if (body_of(row.value!).removed or has_spilled(row.value!)) and not leaves { return }
+            // Most only moved, and nothing's copied for those.
+            if not still_holds(row.value!, self.held_was[id]) { now = held_in(row.value!) }
+        }
+        let was = self.held_was.remove(id) else return
+        if let held = now { self.item_notes.extend(held_changes(was, held, cause)) }
     }
 
     // `unsee` of every row, as where handles move or what rows are read with changes (CAL-2665).
@@ -6351,6 +6409,7 @@ impl Entities {
     pub fn hopper_world(self) -> HopperWorld {
         var w = HopperWorld()
         w.noting = self.noting
+        w.noting_held = self.noting_held
         for row in 0..self.home.len() {
             let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
             match e.value! {
@@ -6418,6 +6477,7 @@ impl Entities {
     fn hopper_world_near_per_position(self, positions: List<BlockPos>) -> HopperWorld {
         var w = HopperWorld()
         w.noting = self.noting
+        w.noting_held = self.noting_held
         if positions.is_empty() or self.len() == 0 {
             return w
         }
@@ -6470,6 +6530,7 @@ impl Entities {
     fn hopper_world_near_swept(self, positions: List<BlockPos>) -> HopperWorld {
         var w = HopperWorld()
         w.noting = self.noting
+        w.noting_held = self.noting_held
         if positions.is_empty() or self.len() == 0 {
             return w
         }
@@ -6864,6 +6925,25 @@ impl Entities {
         }
     }
 
+    // Tells what each hopper, dropper or crafter did to what the container entity `c` holds, one
+    // after the other, before the last of it is put back.
+    fn note_steps(mut self, c: ReachedBox) {
+        let i = self.at.get(c.id) else return
+        self.settle_one(c.id, ChangeCause {}, false)
+        var now: HeldView? = none
+        if let row = self.stores[self.home[i]].rows[self.offset[i]] { now = held_in(row.value!) }
+        var was = now else return
+        for (cause, slots) in c.steps {
+            var next = was.copy()
+            next.slots = slots.copy()
+            self.item_notes.extend(held_changes(was, next, cause))
+            was = next
+        }
+        // What's put back is told from the last of these.
+        self.held_was.insert(c.id, was)
+        self.held_order.push(c.id)
+    }
+
     /// What hoppers did to the entities here, `w`, put back (CAL-277): each item entity's stack
     /// that changed set again, `setItem`, sent again though it's the same; and each container's
     /// slots. The item entities all taken in, for the level to take out, `discard`.
@@ -6913,6 +6993,7 @@ impl Entities {
             if not c.changed {
                 continue
             }
+            if self.noting_held { self.note_steps(c) }
             // A failed pull can put the same stack back and still set changed.
             var journal = false
             var updated = false
@@ -10018,7 +10099,9 @@ impl Entities {
         if self.at.reader != none and self.stores[self.home[i]].rows[self.offset[i]] == none {
             return
         }
+        if self.noting_held and (self.unloading or moved_off(self.body_at(id))) { self.settle_one(id, ChangeCause {}, true) }
         if self.noting_placed and not self.unloading { self.note_placed(id, CHANGE_ENTITY_GONE) }
+        if self.noting_held { _ = self.held_was.remove(id) }
         var left: (f32, bool, (i64, i64))? = none
         var owned_by: (i64, i64)? = none
         var gone: GoneName? = none
@@ -10382,10 +10465,58 @@ impl Entities {
         if not self.noting_placed or not self.is_placed(id) { return }
         let b = self.body_at(id) else return
         let name = self.type_named(id)
-        let Tag.Compound(saved) = self.saved_without_id(id) ?? Tag.End else return
+        // What its breaking emptied it of went with it.
+        let touched = self.held_was.remove(id)
+        let was = if what == CHANGE_ENTITY_GONE { touched } else { none }
+        let emptied = if let had = was { some(self.swap_held(id, had.slots)) } else { none }
+        let whole = self.saved_without_id(id) ?? Tag.End
+        if let slots = emptied { _ = self.swap_held(id, slots) }
+        let Tag.Compound(saved) = whole else return
         var data = saved.copy()
         data.insert(String("id"), Tag.Str(name))
+        // What rides it gets off and stays, and couldn't be there twice when this is put back.
+        _ = data.remove("Passengers")
+        // Nor was its loot made before it broke, so it has its table still.
+        if let had = was {
+            if let (table, seed) = had.loot {
+                _ = data.remove("Items")
+                data.insert(String("LootTable"), Tag.Str(table.copy()))
+                if seed != 0 { data.insert(String("LootTableSeed"), Tag.Long(seed)) }
+            }
+        }
         self.item_notes.push(ItemNote { what: what, at: (floor(b.x), floor(b.y), floor(b.z)), item: b.uuid, stack: Tag.Compound(data), cause: ChangeCause { kind: if b.moved_away { CAUSE_PORTAL } else { CAUSE_OTHER } } })
+    }
+
+    // Puts `slots` in the entity `id`, one that holds something, for what it held.
+    fn swap_held(mut self, id: i32, slots: List<Tag?>) -> List<Tag?> {
+        let i = self.at.get(id) else return slots.copy()
+        var was = slots.copy()
+        if let row = mut self.stores[self.home[i]].rows[self.offset[i]] {
+            if let e = mut row.value {
+                match mut e {
+                    Entity.Hanging(h) => {
+                        was = [h.item.copy()]
+                        h.item = slots[0].copy()
+                    },
+                    Entity.Stand(s) => {
+                        if let a = mut s.value {
+                            was = a.living.equipment.copy()
+                            a.living.equipment = slots.copy()
+                        }
+                    },
+                    Entity.Boat(b) => {
+                        was = b.items.copy()
+                        b.items = slots.copy()
+                    },
+                    Entity.Cart(c) => {
+                        was = c.items.copy()
+                        c.items = slots.copy()
+                    },
+                    _ => {},
+                }
+            }
+        }
+        return was
     }
 
     fn note_gone(mut self, i: usize) {
@@ -23787,6 +23918,7 @@ impl Entities {
         }
         let cart = c.body.uuid
         self.give_back_cart(c)
+        if self.noting_held { self.settle_one(id, ChangeCause { kind: CAUSE_HOPPER, actor: some(cart), by: String("minecraft:hopper_minecart") }, false) }
         if self.noting {
             if let it = self.lend(item) {
                 self.note_taken(it, count_of(some(stack.copy())) - count, ChangeCause { kind: CAUSE_HOPPER, actor: some(cart), by: String("minecraft:hopper_minecart") })
@@ -39217,6 +39349,59 @@ fn push_in_place(e: mut Entity, x: f64, y: f64, z: f64) {
     }
 }
 
+// What the entity `e` holds, where it's one whose changes are told: an item frame, an armor stand,
+// or a boat or minecart with a chest or a hopper.
+fn held_in(e: Entity) -> HeldView? {
+    var turn = 0
+    var loot: (String, i64)? = none
+    let slots: List<Tag?> = match e {
+        Entity.Hanging(h) => {
+            if not h.is_frame() { return none }
+            turn = h.rotation()
+            [h.item.copy()]
+        },
+        Entity.Stand(s) => match s.value { some(a) => a.living.equipment.copy(), none => return none },
+        Entity.Boat(t) => {
+            if not t.has_chest() { return none }
+            if let table = t.loot_table { loot = some((table.copy(), t.loot_seed)) }
+            t.items.copy()
+        },
+        Entity.Cart(c) => {
+            if not c.has_chest() { return none }
+            if let table = c.loot_table { loot = some((table.copy(), c.loot_seed)) }
+            c.items.copy()
+        },
+        _ => return none,
+    }
+    let b = body_of(e)
+    return some(HeldView { id: b.uuid, kind: String(type_of(e)), at: (floor(b.x), floor(b.y), floor(b.z)), slots: slots, turn: turn, loot: loot })
+}
+
+// Whether the entity `e` holds what it did as `was` was made of it.
+fn still_holds(e: Entity, was: HeldView) -> bool {
+    return match e {
+        Entity.Hanging(h) => h.rotation() == was.turn and same_slots([h.item.copy()], was.slots),
+        Entity.Stand(s) => match s.value { some(a) => same_slots(a.living.equipment, was.slots), none => true },
+        Entity.Boat(t) => same_slots(t.items, was.slots),
+        Entity.Cart(c) => same_slots(c.items, was.slots),
+        _ => true,
+    }
+}
+
+// Whether the boat or minecart `e` spilled what it held, as it's about to go.
+fn has_spilled(e: Entity) -> bool {
+    return match e {
+        Entity.Boat(t) => t.spilled,
+        Entity.Cart(c) => c.spilled,
+        _ => false,
+    }
+}
+
+fn moved_off(b: Body?) -> bool {
+    let body = b else return false
+    return body.moved_away
+}
+
 // When the entity came into its level.
 fn entered_of(e: Entity) -> u64 {
     return match e {
@@ -40924,4 +41109,30 @@ fn searches_that_skip_thrown_items_miss_nothing() {
         }
     }
     assert(skipped > 1000, "only {skipped} searches skipped anything")
+}
+
+// What changed of a holder just before it leaves by a portal or with its chunk is told as a slot's,
+// and through a portal it goes with what it holds by then.
+@test
+fn a_holder_that_leaves_tells_what_changed_first() {
+    for unloads in [false, true] {
+        var es = Entities.new()
+        es.keep_notes(false, true, true)
+        es.add_cart(Minecart.placed(1, 1, 0.5, 64.0, 0.5, String("minecraft:chest_minecart")))
+        es.settle_held()
+        _ = es.take_item_notes()
+        var cart = es.lend_cart(1)!
+        cart.items[3] = some(Tag.Compound(JavaHashMap<String, Tag>()))
+        cart.body.moved_away = not unloads
+        es.give_back_cart(cart)
+        if unloads { es.unload(1) } else { es.remove(1) }
+        let notes = es.take_item_notes()
+        assert(notes.len() == if unloads { 1 } else { 2 }, "{notes.len()}")
+        let slot = notes[0].held else panic("no slot")
+        assert(slot.slot == 3 and slot.before == none and slot.after != none)
+        if unloads { continue }
+        let Tag.Compound(left) = notes[1].stack else panic("no data")
+        let Tag.List(items) = left["Items"] else panic("no items")
+        assert(notes[1].what == CHANGE_ENTITY_GONE and items.len() == 1)
+    }
 }

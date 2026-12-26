@@ -305,6 +305,15 @@ API 1.11 には、範囲の保護、変更の記録、大規模な編集のた�
 
 `watch_changes` は、それ以降のワールドのブロックの変更をすべて保存し、`data` が false でなければコンテナのスロットとブロックエンティティのデータの変更も保存します。各変更には原因と、サーバーが把握していればプレイヤーまたはエンティティ、プラグイン、発生元のブロックが付きます。コマンドによる変更には、実行したプレイヤーが付きます。ワールド生成は記録しません。`items` を指定すると、落ちているアイテムそれぞれの経過（落とされた、取られた、別のアイテムに合流した、失われた）も、`ItemIds.of` で読める UUID とともに保存します。プレイヤーが投げたアイテムも、掘ったブロックや近接攻撃で倒したモブから出たアイテムも、原因はそのプレイヤーになります。`ItemIds` の `thrower` が付くのは投げられたアイテムだけで、投げたプレイヤーまたはモブを示します。原因のプレイヤーが `thrower` と違う場合は、アレイやカッパーゴーレムのように、そのプレイヤーをきっかけにモブが投げたものです。ポータルを通ったアイテムは、片方のワールドで失われ、もう片方で現れた扱いになります。原因はどちらも `CAUSE_PORTAL` で、`thrower` はそのまま残ります。コマンドやプラグインが別のワールドへ移したアイテムは、そのコマンドやプラグインが原因になります。`entities` を指定すると、額縁、絵画、防具立て、ボート、トロッコ、エンドクリスタルの設置と消失も、元に戻すためのデータとともに保存します。
 
+API 1.27 以降、`held` を指定すると、額縁、防具立て、チェスト付きのボート、チェストまたはホッパー付きのトロッコ、プレイヤーのエンダーチェストで変わった各スロットも保存します。`HeldChange.of` はそのような変更から、エンティティの UUID またはエンダーチェストの持ち主、スロット、前後のスタック、額縁のアイテムの回転を読み取ります。`entities` も有効になります。アイテムが入ったまま設置されたり失われたりしたものは、中身をすべてデータに含む 1 つの変更になるためです。チャンクのロードとアンロードは何も変更しません。スタックがエンティティと、ブロックまたは落ちているアイテムの間を移るときは、エンティティの変更がもう一方より後になることがあります。エンダーチェストの変更の位置は、持ち主がいるワールドでの持ち主の位置です。チェストを付けたロバなどの動物と、モブが身に着けているものは保存しません。古いサーバーは `held` を `bad_argument` で拒否します。
+
+このようなスタックを元に戻すには、先に、変更で残ったものがまだスロットにあるかを確かめてください。次のどの呼び出しも確かめないためです。
+
+- 額縁：`Item` と `ItemRotation` を指定した `entity_nbt_merge`。`Item` を `minecraft:air` にすると空になります。
+- チェスト付きのボートやトロッコ：`Items` を指定した `entity_nbt_merge`。リスト全体を置き換えるので、`entity_nbt_read` でリストを取得し、その中のスロットを変更してください。
+- すでにないもの：入っていたものをすべて含む `CHANGE_ENTITY_GONE` のデータを渡した `Edit.add_entity`。
+- 持ち主がオンラインの間のエンダーチェスト：`command_run_console` で実行する `item replace entity <name> enderchest.<slot> with <item>`。
+
 `read_changes` でページを読み、それぞれを保存してから `next` の続きを読みます。続きを読むと、サーバーはそれより前を破棄できます。`missed` が 0 でなければ、読むのが遅すぎてその数の変更が失われています。`MISSED_UNKNOWN` は件数ではなく、以前の記録の番号を渡したことを表します。
 
 変更の記録はワールドごとに別々で、番号もそれぞれ独立しています。ディスクには保存されません。新しい記録が始まるのは、サーバーの起動時（ホットリスタートを含む）、ワールドが読み込み直されたとき、そしてどのプラグインも監視していなかったワールドの監視が始まったときです。以前の記録の `next` を渡すと、保存中で最も古い変更からのページが返り、すべて読み終えていた場合でも `missed` は `MISSED_UNKNOWN` になります。プラグインをリロードしても、新しい記録は始まりません。`on_unload` では記録を読めず、`"server_stopping"` で読めるのは `whole_world` を持つプラグインだけです。何も失いたくない場合は、`"tick_end"` で最後まで読み、各ページと一緒に `waiting` が 0 だったかどうかを保存してください。再起動後、それを見ればプラグインの読み取りが遅れていたかどうかがわかります。最後に読んだ後、プレイヤーが退出してサーバーが停止するまでの変更は、どのプラグインにも残りません。
@@ -369,6 +378,45 @@ fn list(ctx: RegionCtx) ! AbiError {
     for change in page.changes {
         let cause = page.causes[change.cause].copy()
         try ctx.log(LOG_LEVEL_INFO, "{change.pos.x} {change.pos.y} {change.pos.z}: cause {cause.kind}")
+    }
+}
+```
+
+次の例は、チェスト付きのボート、トロッコ、額縁、防具立て、エンダーチェストから誰が何を取ったかを知らせます：
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{HeldChange, read_changes, watch_changes}
+
+@plugin(id: "carts")
+pub struct Carts {
+    watch: Watch
+    held: Held
+}
+
+@command("cartwatch")
+pub fn watch(ctx: RegionCtx) ! Text {
+    match start(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn start(ctx: RegionCtx) ! AbiError {
+    try watch_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")), held: true)
+}
+
+@command("carts")
+pub fn held(ctx: RegionCtx) ! Text {
+    match list(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn list(ctx: RegionCtx) ! AbiError {
+    let page = try read_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")), most: 100)
+    for change in page.changes {
+        let was = HeldChange.of(change) else continue
+        if was.before.is_empty() { continue }
+        let who = page.causes[change.cause].actor else continue
+        try ctx.log(LOG_LEVEL_INFO, "{who.most} {who.least} changed slot {was.slot} of a {was.entity}")
     }
 }
 ```

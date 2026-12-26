@@ -305,6 +305,15 @@ API 1.11 为区域保护、更改记录和大规模编辑提供了专门的调�
 
 `watch_changes` 保存此后世界中的每个方块更改；除非 `data` 为 false，还会保存容器槽位和方块实体数据的更改。每个更改都注明原因，并在服务器知道时注明玩家或实体、插件以及来源方块。命令造成的更改会注明执行它的玩家。世界生成不会被记录。设置 `items` 后，还会保存每个掉落物的去向：掉落、被取走、并入另一个或丢失，其 UUID 可由 `ItemIds.of` 读取。玩家扔出的物品以该玩家为原因，玩家挖掉的方块和近战杀死的生物掉落的物品也一样。只有被扔出的物品，其 `ItemIds` 才有 `thrower`，即扔出它的玩家或生物。若原因是玩家，但不是 `thrower`，则是某个生物因该玩家而扔出的，例如悦灵或铜傀儡。穿过传送门的掉落物会记为在一个世界中丢失，在另一个世界中出现，原因都是 `CAUSE_PORTAL`，并保留其 `thrower`。由命令或插件带过去的掉落物，原因则是该命令或插件。设置 `entities` 后，还会保存物品展示框、画、盔甲架、船、矿车和末影水晶的放置与消失，并附上可将其放回的数据。
 
+从 API 1.27 起，设置 `held` 后，还会保存物品展示框、盔甲架、运输船、运输矿车、漏斗矿车和玩家末影箱中每个发生变化的槽位。`HeldChange.of` 读取这样的更改：实体的 UUID 或末影箱的主人、槽位、更改前后的物品堆，以及展示框中物品的转动程度。它也会开启 `entities`，因为带着物品放置或消失的实体只产生一个更改，其数据中包含它装有的一切。区块加载或卸载不会更改任何东西。当物品堆在实体与方块或掉落物之间转移时，实体的更改可能晚于另一方的更改。末影箱的更改位于其主人所在世界中主人的位置。驴等带箱子的动物，以及生物穿戴的东西，不会保存。较旧的服务器会以 `bad_argument` 拒绝 `held`。
+
+要放回这样的物品堆，请先查看槽位中是否仍是该更改留下的内容，因为以下调用都不会检查。
+
+- 物品展示框：使用带 `Item` 和 `ItemRotation` 的 `entity_nbt_merge`。`Item` 为 `minecraft:air` 时会将其清空。
+- 运输船或矿车：使用带 `Items` 的 `entity_nbt_merge`，它会替换整个列表。请从 `entity_nbt_read` 取得列表，并更改其中的槽位。
+- 已经消失的实体：使用 `Edit.add_entity`，并传入其 `CHANGE_ENTITY_GONE` 的数据，其中包含它装有的一切。
+- 主人在线时的末影箱：用 `command_run_console` 运行 `item replace entity <name> enderchest.<slot> with <item>`。
+
 用 `read_changes` 分页读取，并在从其 `next` 继续之前先存好每一页，因为继续读取会让服务器丢弃之前的更改。如果 `missed` 不为 0，说明插件读取太慢，已丢失相应数量的更改。`MISSED_UNKNOWN` 不是数量，而是表示所用编号来自旧记录。
 
 每个世界都有自己的更改记录，编号各自独立，且不会存盘。以下情况会开始新的记录：服务器启动（包括热重启）、世界重新加载，以及某个插件开始监视一个此前没有插件监视的世界。使用旧记录中的 `next` 会得到从保存的最旧更改开始的一页，`missed` 为 `MISSED_UNKNOWN`，即使插件之前已经全部读完。重新加载插件不会开始新的记录。`on_unload` 不能读取记录，`"server_stopping"` 也只有具备 `whole_world` 的插件才能读取，因此如果不能有任何丢失，请在 `"tick_end"` 中读到末尾，并随每一页保存其 `waiting` 是否为 0。重启后即可据此判断插件当时是否落后。插件最后一次读取之后、玩家离开和服务器停止期间发生的更改，不会为任何插件保留。
@@ -369,6 +378,45 @@ fn list(ctx: RegionCtx) ! AbiError {
     for change in page.changes {
         let cause = page.causes[change.cause].copy()
         try ctx.log(LOG_LEVEL_INFO, "{change.pos.x} {change.pos.y} {change.pos.z}: cause {cause.kind}")
+    }
+}
+```
+
+这个插件会说明谁从运输船、矿车、展示框、盔甲架和末影箱中取走了什么：
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{HeldChange, read_changes, watch_changes}
+
+@plugin(id: "carts")
+pub struct Carts {
+    watch: Watch
+    held: Held
+}
+
+@command("cartwatch")
+pub fn watch(ctx: RegionCtx) ! Text {
+    match start(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn start(ctx: RegionCtx) ! AbiError {
+    try watch_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")), held: true)
+}
+
+@command("carts")
+pub fn held(ctx: RegionCtx) ! Text {
+    match list(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn list(ctx: RegionCtx) ! AbiError {
+    let page = try read_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")), most: 100)
+    for change in page.changes {
+        let was = HeldChange.of(change) else continue
+        if was.before.is_empty() { continue }
+        let who = page.causes[change.cause].actor else continue
+        try ctx.log(LOG_LEVEL_INFO, "{who.most} {who.least} changed slot {was.slot} of a {was.entity}")
     }
 }
 ```

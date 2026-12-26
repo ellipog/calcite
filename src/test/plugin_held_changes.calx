@@ -1,0 +1,1274 @@
+/// What item frames, armor stands, chest boats, minecarts with a chest or a hopper and ender chests
+/// hold, as `world_changes_watch` keeps it from bit 16 on. The test keeps a book of its own: every row
+/// has to find in it the stack it says was there, and after each scene the book has to hold what's
+/// really there. So a change left out, told twice, out of order or made up shows. Run natively and as
+/// WebAssembly, played back on 1 and on 4 workers, and in a split world over a reload.
+module test.plugin_held_changes
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundSystemChat, PERFORM_RESPAWN, ServerboundAttack, ServerboundClientCommand, ServerboundContainerClose, ServerboundInteract, ServerboundMovePlayerPos, ServerboundPlayerAction, ServerboundPlayerInput, ServerboundUseItemOn}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader, Writer}
+import server.i18n.{Locale}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, read, remove_dir_all, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import std.time.{Timestamp}
+import test.support.hostile.{Rig, answer, chunks_received, click_slot, load_vanilla_data_for, named, open_server_on, packet, stopped, use_item}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, run_child, run_child_on}
+import world.digging.{RELEASE_USE_ITEM}
+import world.item_tracker.{lp_vec3}
+import world.pos.{BlockPos}
+
+const LEDGER: str = "ledger"
+const ELDER: str = "elder"
+const CAPABILITIES: str = "\"events\", \"commands\", \"action_audit\", \"world_write\", \"console\""
+
+// Watches and reads the log, keeps one block from being dug, says what's really held, and changes some of it itself.
+const LEDGER_CODE: str = #"
+import calcite.{AbiError, BlockBox, BlockPos, Entity, GlobalCtx, RegionCtx, RegistryEntry, Uuid, World}
+import calcite.abi
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Source, Text, checked, one_tag, to_bytes}
+import calcite.world_tools.{CHANGE_ENTITY_GONE, CHANGE_ENTITY_PUT, CHANGE_HELD, Edit, HeldChange, ItemIds, read_changes, unwatch_changes, watch_changes}
+import std.nbt.{Tag, encode_any}
+
+@plugin(id: "ledger")
+pub struct Ledger {
+    who: Who
+    keep: Keep
+    rows: Rows
+    far: Far
+    holds: Holds
+    act: Act
+    restore: Restore
+    ender: Ender
+    digging: Digging
+}
+
+fn overworld(ctx: RegionCtx) -> World ! AbiError { return try ctx.world_by_name(String("minecraft:overworld")) }
+
+fn named(ctx: RegionCtx, src: Source) -> String ! AbiError {
+    let p = src.player() else fail AbiError { code: -1 }
+    return "you [{id_text(try ctx.player_uuid(p))}]"
+}
+
+@command("who")
+pub fn who(ctx: RegionCtx, src: Source) -> Text { return Text.plain(match named(ctx, src) { ok(s) => s, err(e) => "failed {e.code}" }) }
+
+fn kept(ctx: RegionCtx, how: i32) -> String ! AbiError {
+    let world = try overworld(ctx)
+    if how == 0 { try unwatch_changes(ctx, world) }
+    if how == 1 { try watch_changes(ctx, world, data: false, held: true) }
+    if how == 2 { try watch_changes(ctx, world, data: false, entities: true) }
+    if how > 2 { _ = try checked(abi.world_changes_watch(ctx.token, world.raw, u32.wrap(how))) }
+    return "keeping {how}"
+}
+
+@command("keep")
+pub fn keep(ctx: RegionCtx, how: i32) -> Text { return Text.plain(match kept(ctx, how) { ok(s) => s, err(e) => "failed {e.code}" }) }
+
+fn id_text(id: Uuid) -> String { return "{id.most}/{id.least}" }
+
+// A stack as its count, item and a sum over its components, `-` for none.
+fn stack_text(tag: Tag?) -> String {
+    let Tag.Compound(m) = tag.copy() ?? Tag.End else return "-"
+    let id = if let Tag.String(s) = m.find("id") { s.copy() } else { "?" }
+    let count = if let Tag.Int(n) = m.find("count") { n } else { 1 }
+    var sum = 0u32
+    if let c = m.find("components") {
+        var raw = List<u8>()
+        encode_any(c, mut raw)
+        for b in raw { sum = u32.wrap(u64(sum) * 31 + u64(b)) }
+    }
+    return if sum == 0 { "{count}x{id}" } else { "{count}x{id}*{sum}" }
+}
+
+fn bytes_text(raw: List<u8>) -> String {
+    if raw.is_empty() { return "-" }
+    let ok(tag) = one_tag(raw) else return "?"
+    return stack_text(some(tag))
+}
+
+// What an entity saved as `data` holds, slot by slot.
+fn contents(data: Tag, entity: String) -> String {
+    let Tag.Compound(m) = data else return "?"
+    var out = List<String>()
+    if entity.ends_with("item_frame") {
+        let turn = if let Tag.Byte(n) = m.find("ItemRotation") { i32(n) } else { 0 }
+        let held: Tag? = if let t = m.find("Item") { some(t.copy()) } else { none }
+        return "0={stack_text(held)}@{turn}"
+    }
+    if let Tag.List(slots) = m.find("Items") {
+        for row in slots {
+            let Tag.Compound(f) = row else continue
+            let Tag.Byte(slot) = f.find("Slot") else continue
+            out.push("{i32(slot)}={stack_text(some(row.copy()))}")
+        }
+    }
+    if let Tag.Compound(worn) = m.find("equipment") {
+        let names: List<str> = ["mainhand", "offhand", "feet", "legs", "chest", "head", "body", "saddle"]
+        for i in 0..names.len() {
+            if let t = worn.find(names[i]) { out.push("{i}={stack_text(some(t.copy()))}") }
+        }
+    }
+    return out.join(",")
+}
+
+fn row_lines(ctx: RegionCtx, world: World, from: i64) -> String ! AbiError {
+    let page = try read_changes(ctx, world, from, 100)
+    var lines = List<String>()
+    for r in page.changes {
+        let made = page.causes[r.cause].copy()
+        let doer = if let a = made.actor { id_text(a) } else { "" }
+        let place = if let p = made.source { "{p.x} {p.y} {p.z}" } else { "" }
+        let cause = "{made.kind}~{doer}~{made.entity}~{made.plugin}~{place}"
+        if r.kind == CHANGE_HELD {
+            let h = HeldChange.of(r) else return "a row nobody can read"
+            let framed = h.entity.ends_with("item_frame")
+            let was = if framed { "{bytes_text(h.before)}@{h.turned_from}" } else { bytes_text(h.before) }
+            let is = if framed { "{bytes_text(h.after)}@{h.turned_to}" } else { bytes_text(h.after) }
+            lines.push("9|{id_text(h.holder)}|{h.entity}|{h.slot}|{was}|{is}|{cause}|{r.pos.x} {r.pos.y} {r.pos.z}")
+        } else if r.kind == CHANGE_ENTITY_PUT or r.kind == CHANGE_ENTITY_GONE {
+            let ids = ItemIds.of(r) else return "an entity nobody can read"
+            let data = try one_tag(r.after)
+            let Tag.Compound(m) = data else return "no data"
+            let kind = if let Tag.String(s) = m.find("id") { s.copy() } else { "?" }
+            lines.push("{r.kind}|{id_text(ids.item)}|{kind}|-1|{contents(data, kind)}||{cause}|{r.pos.x} {r.pos.y} {r.pos.z}")
+        }
+    }
+    return "next {page.next} missed {page.missed} waiting {page.waiting} [{lines.join(";")}]"
+}
+
+fn near_lines(ctx: RegionCtx, from: i64) -> String ! AbiError { return try row_lines(ctx, try overworld(ctx), from) }
+
+@command("rows")
+pub fn rows(ctx: RegionCtx, from: i64) -> Text { return Text.plain(match near_lines(ctx, from) { ok(s) => s, err(e) => "failed {e.code}" }) }
+
+// The same of the Nether, watched from the call with -2 to the one with -1.
+fn far_lines(ctx: RegionCtx, from: i64) -> String ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:the_nether"))
+    if from < 0 {
+        if from == -1 { try unwatch_changes(ctx, world) } else { try watch_changes(ctx, world, data: false, held: true) }
+        return "next 0 missed 0 waiting 0 []"
+    }
+    return try row_lines(ctx, world, from)
+}
+
+@command("far")
+pub fn far(ctx: RegionCtx, from: i64) -> Text { return Text.plain(match far_lines(ctx, from) { ok(s) => s, err(e) => "failed {e.code}" }) }
+
+fn all_held(ctx: RegionCtx, x: i32) -> String ! AbiError {
+    var lines = List<String>()
+    let box = BlockBox { min_x: x - 32, min_y: -64, min_z: -32, max_x: x + 32, max_y: 100, max_z: 32 }
+    for e in try ctx.entities_in_box(try overworld(ctx), box) {
+        let kind = try ctx.id_name(RegistryEntry { raw: e.kind })
+        if not kind.ends_with("item_frame") and not kind.ends_with("armor_stand") and not kind.ends_with("chest_boat") and not kind.ends_with("chest_minecart") and not kind.ends_with("hopper_minecart") { continue }
+        let data = try one_tag(try ctx.entity_nbt_read(Entity { raw: e.entity }))
+        lines.push("{id_text(Uuid { most: e.uuid_most, least: e.uuid_least })}|{contents(data, kind)}")
+    }
+    return "held [{lines.join(";")}]"
+}
+
+@command("holds")
+pub fn holds(ctx: RegionCtx, x: i32) -> Text { return Text.plain(match all_held(ctx, x) { ok(s) => s, err(e) => "failed {e.code}" }) }
+
+fn stack(item: str, count: i32) -> Tag {
+    var m = LinkedMap<String, Tag>()
+    m.insert("id", Tag.String(String(item)))
+    m.insert("count", Tag.Int(count))
+    return Tag.Compound(m)
+}
+
+fn acted(ctx: RegionCtx, what: i32, x: i32, z: i32) -> String ! AbiError {
+    let world = try overworld(ctx)
+    let box = BlockBox { min_x: x, min_y: -60, min_z: z, max_x: x, max_y: -59, max_z: z }
+    for e in try ctx.entities_in_box(world, box) {
+        let it = Entity { raw: e.entity }
+        if what == 0 { try ctx.entity_remove(it) }
+        if what == 1 {
+            var equipment = LinkedMap<String, Tag>()
+            equipment.insert("head", stack("minecraft:golden_helmet", 1))
+            equipment.insert("mainhand", stack("minecraft:air", 1))
+            var patch = LinkedMap<String, Tag>()
+            patch.insert("equipment", Tag.Compound(equipment))
+            try ctx.entity_nbt_merge(it, to_bytes(Tag.Compound(patch)))
+        }
+        if what == 2 or what == 3 or what == 5 {
+            var m = LinkedMap<String, Tag>()
+            if what == 2 {
+                var row = LinkedMap<String, Tag>()
+                row.insert("Slot", Tag.Byte(4i8))
+                row.insert("id", Tag.String(String("minecraft:gold_ingot")))
+                row.insert("count", Tag.Int(7))
+                m.insert("Items", Tag.List([Tag.Compound(row)]))
+            } else if what == 5 {
+                m.insert("Item", stack("minecraft:air", 1))
+            } else {
+                m.insert("Item", stack("minecraft:clock", 1))
+                m.insert("ItemRotation", Tag.Byte(3i8))
+            }
+            try ctx.entity_nbt_merge(it, to_bytes(Tag.Compound(m)))
+        }
+        if what == 4 {
+            var edit = Edit.new()
+            edit.remove_entity(BlockPos { x: x, y: -60, z: z }, Uuid { most: e.uuid_most, least: e.uuid_least })
+            _ = try edit.queue(ctx, world)
+        }
+        return "acted {what}"
+    }
+    return "nobody at {x} {z}"
+}
+
+// Puts the last entity that went since the change `from` back as it was.
+fn put_back(ctx: RegionCtx, from: i64) -> String ! AbiError {
+    let world = try overworld(ctx)
+    var last: Tag? = none
+    var at = BlockPos {}
+    for r in (try read_changes(ctx, world, from, 1000)).changes {
+        if r.kind != CHANGE_ENTITY_GONE { continue }
+        last = some(try one_tag(r.after))
+        at = r.pos
+    }
+    let data = last else return "nothing went"
+    var edit = Edit.new()
+    try edit.add_entity(at, data)
+    _ = try edit.queue(ctx, world)
+    return "back at {at.x} {at.y} {at.z}"
+}
+
+@command("restore")
+pub fn restore(ctx: RegionCtx, from: i64) -> Text { return Text.plain(match put_back(ctx, from) { ok(s) => s, err(e) => "failed {e.code}" }) }
+
+// A slot of Steve's ender chest, which only a command sets.
+@command("ender")
+pub fn ender(ctx: GlobalCtx, slot: i32, count: i32) -> Text {
+    if let err(e) = ctx.command_run_console("item replace entity Steve enderchest.{slot} with minecraft:apple {count}") { return Text.plain("failed {e.code}") }
+    return Text.plain("asked for {count}")
+}
+
+// Nobody digs the block at 4, -60, 2.
+@on("block_break")
+pub fn digging(ctx: RegionCtx, e: Event) ! AbiError {
+    let at = e.get<BlockPos>("pos") else return
+    if at.x == 4 and at.y == -60 and at.z == 2 { try Event.cancel(ctx, true) }
+}
+
+@command("act")
+pub fn act(ctx: RegionCtx, what: i32, x: i32, z: i32) -> Text { return Text.plain(match acted(ctx, what, x, z) { ok(s) => s, err(e) => "failed {e.code}" }) }
+"#
+
+// As a plugin from before bit 16: it watches what it always could, and steps over what it can't read.
+const ELDER_CODE: str = #"
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{ItemIds, read_changes, watch_changes}
+
+@plugin(id: "elder")
+pub struct Elder {
+    listen: Listen
+    heard: Heard
+}
+
+fn listening(ctx: RegionCtx) -> String ! AbiError {
+    try watch_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")), items: true, entities: true)
+    return "listening"
+}
+
+@command("listen")
+pub fn listen(ctx: RegionCtx) -> Text { return Text.plain(match listening(ctx) { ok(s) => s, err(e) => "failed {e.code}" }) }
+
+fn counted(ctx: RegionCtx) -> String ! AbiError {
+    let page = try read_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")))
+    var kinds = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var odd = 0
+    for r in page.changes {
+        kinds[usize.wrap(r.kind)] += 1
+        if r.kind > 8 and ItemIds.of(r) != none { odd += 1 }
+    }
+    return "puts {kinds[7]} gone {kinds[8]} held {kinds[9]} odd {odd}"
+}
+
+@command("heard")
+pub fn heard(ctx: RegionCtx) -> Text { return Text.plain(match counted(ctx) { ok(s) => s, err(e) => "failed {e.code}" }) }
+"#
+
+fn notices(rig: mut Rig) {
+    if let driver = mut rig.server.driver.value {
+        for n in driver.host.take_notices() {
+            if let Notice.Faulted(f) = n { panic("fault {f.plugin} {f.handler}: {f.message}") }
+        }
+    }
+}
+
+// What Steve, or the client `who`, is told after running the plugin's command `line`.
+fn asked(rig: mut Rig, line: String, who: usize = 0) -> String {
+    rig.clients[who].command_packets = some([])
+    rig.send(who, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
+    rig.tick()
+    var reply: String? = none
+    for _ in 0..400 {
+        if let packets = mut rig.clients[who].command_packets {
+            while let (name, body) = packets.pop() {
+                if name == "system_chat" {
+                    var r = Reader.new(body)
+                    reply = some(ClientboundSystemChat.read(mut r)!.content.to_json())
+                }
+            }
+        }
+        if reply != none { break }
+        rig.wait_step()
+    }
+    let got = reply else panic("no answer to {line}")
+    // A command counts 20 towards the spam kick, which falls one a tick.
+    rig.tick_n(20)
+    rig.settle()
+    return got
+}
+
+fn expect(rig: mut Rig, line: String, want: str) {
+    let got = asked(mut rig, line.copy())
+    assert(got.contains(want), "{line}: {got}, not {want}")
+}
+
+fn number_in(text: String, after: str) -> i64 {
+    let (_, rest) = text.split_once(after) else panic("no {after} in {text}")
+    var n = 0i64
+    for c in rest.to_bytes() {
+        if c < 48u8 or c > 57u8 { break }
+        n = n * 10 + i64(c) - 48
+    }
+    return n
+}
+
+fn inside(text: String) -> List<String> {
+    let (_, rest) = text.split_once("[") else panic("no list in {text}")
+    let (list, _) = rest.split_once("]") else panic("no end in {text}")
+    return if list.is_empty() { [] } else { list.split(";") }
+}
+
+fn number_of(text: String) -> i32 { return if text.starts_with("-") { -1 } else { i32.wrap(number_in(" {text}", " ")) } }
+
+struct Row {
+    kind: String
+    holder: String
+    entity: String
+    slot: i32
+    before: String
+    after: String
+    cause: String
+    at: String
+}
+
+// What each holder has in each slot, as the rows read so far tell it.
+struct Book {
+    held: Map<String, Map<i32, String>> = Map<String, Map<i32, String>>()
+    next: i64 = 0
+    // Where to read on in the Nether.
+    far: i64 = -2
+    // Steve's UUID.
+    steve: String = ""
+}
+
+fn slots_of(text: String) -> Map<i32, String> {
+    var out = Map<i32, String>()
+    if text.is_empty() { return out }
+    for part in text.split(",") {
+        let (slot, stack) = part.split_once("=") else panic("no slot in {text}")
+        out.insert(number_of(slot), stack)
+    }
+    return out
+}
+
+fn same_slots(a: Map<i32, String>, b: Map<i32, String>) -> bool {
+    for i in 0..54 {
+        let x = if let s = a.find(i) { s.copy() } else { "-" }
+        let y = if let s = b.find(i) { s.copy() } else { "-" }
+        if x != y { return false }
+    }
+    return true
+}
+
+fn shown(slots: Map<i32, String>) -> String {
+    var out = List<String>()
+    for i in 0..54 { if let s = slots.find(i) { if s != "-" { out.push("{i}={s}") } } }
+    return out.join(",")
+}
+
+// Reads what's new and enters it in the book, each row where it says it was.
+fn entered(rig: mut Rig, book: mut Book, what: String, far: bool = false) -> List<Row> {
+    var out = List<Row>()
+    loop {
+        let page = asked(mut rig, if far { "far {book.far}" } else { "rows {book.next}" })
+        assert(page.contains("missed 0"), "{what}: {page}")
+        let next = number_in(page.copy(), "next ")
+        if far { book.far = next } else { book.next = next }
+        for line in inside(page.copy()) {
+            let f = line.split("|")
+            assert(f.len() == 8, "{what}: {line}")
+            let r = Row { kind: f[0].copy(), holder: f[1].copy(), entity: f[2].copy(), slot: number_of(f[3]), before: f[4].copy(), after: f[5].copy(), cause: f[6].copy(), at: f[7].copy() }
+            if r.kind == "7" { book.held.insert(r.holder.copy(), slots_of(r.before)) }
+            if r.kind == "8" {
+                let had = if let s = book.held.find(r.holder) { s.copy() } else { panic("{what}: gone without having come: {line}") }
+                assert(same_slots(had, slots_of(r.before)), "{what}: gone with {r.before}, not {shown(had)}: {line}")
+                _ = book.held.remove(r.holder)
+            }
+            if r.kind == "9" {
+                var had = if let s = book.held.find(r.holder) { s.copy() } else { Map<i32, String>() }
+                let there = if let s = had.find(r.slot) { s.copy() } else if r.before == "-@0" { "-@0" } else { "-" }
+                assert(there == r.before, "{what}: slot {r.slot} had {there}: {line}")
+                assert(r.before != r.after, "{what}: nothing changed: {line}")
+                had.insert(r.slot, r.after.copy())
+                book.held.insert(r.holder.copy(), had)
+            }
+            out.push(r)
+        }
+        if number_in(page, "waiting ") == 0 { break }
+    }
+    return out
+}
+
+// Whether the book has what's really held about Steve, and `apart` about Alex, and nothing else.
+// The new rows.
+fn balanced(rig: mut Rig, book: mut Book, what: String, apart: bool = false) -> List<Row> {
+    rig.tick_n(2)
+    let rows = entered(mut rig, mut book, what)
+    let said = asked(mut rig, String("holds 0"))
+    var truth = inside(said.copy())
+    if apart { truth.extend(inside(asked(mut rig, String("holds 1024"), 1))) }
+    var there = Map<String, bool>()
+    for line in truth {
+        let (id, text) = line.split_once("|") else panic(line)
+        there.insert(id.copy(), true)
+        let kept = if let s = book.held.find(id) { s.copy() } else { panic("{what}: {line} isn't in the book") }
+        assert(same_slots(kept, slots_of(text)), "{what}: {line}, not {shown(kept)}")
+    }
+    for (id, slots) in book.held {
+        if there.contains(id) or shown(slots).is_empty() { continue }
+        if id == book.steve { continue }
+        panic("{what}: {id} isn't there with {shown(slots)}, only {said}")
+    }
+    return rows
+}
+
+// The rows of kind `kind` as one text, a slot, what was in it and what is, and the cause's number.
+fn told_of(rows: List<Row>, kind: str = "9") -> String {
+    var out = List<String>()
+    for r in rows {
+        if r.kind == kind { out.push("{r.slot}:{r.before}>{r.after} c{r.cause.split("~")[0]}") }
+    }
+    return out.join(" ").replace("minecraft:", "")
+}
+
+fn all_by(rows: List<Row>, cause: String, what: String) {
+    assert(not rows.is_empty(), "{what}: nothing was told")
+    for r in rows { assert(r.cause.starts_with(cause), "{what}: {r.kind} {r.slot} {r.before}>{r.after} by {r.cause}, not {cause}") }
+}
+
+fn has(text: String, wants: List<str>, what: String) {
+    for w in wants { assert(text.contains(w), "{what}: no {w} in {text}") }
+}
+
+// The entity ID of what the console's `summon {what}` makes.
+fn summoned(rig: mut Rig, what: String) -> i32 {
+    rig.clients[0].seen.clear()
+    rig.console("summon {what}")
+    rig.tick_n(3)
+    assert(not rig.clients[0].seen.is_empty(), "no {what} was seen")
+    return rig.clients[0].seen[0]
+}
+
+fn click_on(rig: mut Rig, who: usize, id: i32, sneaking: bool = false) {
+    rig.send(who, packet(ServerboundInteract { entity_id: id, hand: 0, rest: [0u8, if sneaking { 1u8 } else { 0u8 }] }, State.Play))
+    rig.tick_n(2)
+}
+
+fn use_block(rig: mut Rig, who: usize, x: i32, y: i32, z: i32, face: i32 = 1) {
+    // Up from the sneaking that `opened` leaves them in.
+    rig.send(who, packet(ServerboundPlayerInput { flags: 0 }, State.Play))
+    rig.send(who, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: x, y: y, z: z }, direction: face, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 7 }, State.Play))
+    rig.tick_n(2)
+}
+
+fn hit(rig: mut Rig, who: usize, id: i32) {
+    rig.send(who, packet(ServerboundAttack { entity_id: id }, State.Play))
+    rig.tick_n(12)
+}
+
+// The number of the window that opened since `play_bytes` was set.
+fn window_of(rig: mut Rig, who: usize) -> i32 {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var window = 0
+    if let packets = rig.clients[who].play_bytes {
+        for (id, body) in packets {
+            var r = Reader.new(body.copy())
+            if names[usize.wrap(id)] == "open_screen" { window = r.varint()! }
+        }
+    }
+    rig.clients[who].play_bytes = none
+    assert(window != 0, "nothing opened")
+    return window
+}
+
+fn opened(rig: mut Rig, who: usize, id: i32) -> i32 {
+    rig.clients[who].play_bytes = some([])
+    click_on(mut rig, who, id, true)
+    return window_of(mut rig, who)
+}
+
+fn click(rig: mut Rig, who: usize, window: i32, slot: i32, button: i32, mode: i32) {
+    rig.send(who, click_slot(window, 0, i16.wrap(slot), i8.wrap(button), mode))
+    rig.tick()
+}
+
+fn close(rig: mut Rig, who: usize, window: i32) {
+    rig.send(who, packet(ServerboundContainerClose { container_id: window }, State.Play))
+    rig.tick_n(2)
+}
+
+fn cleared(rig: mut Rig, book: mut Book) {
+    rig.console("kill @e[type=!player]")
+    rig.console("fill -4 -61 -4 20 -61 20 stone")
+    rig.console("fill -4 -60 -4 20 -55 20 air")
+    rig.console("kill @e[type=item]")
+    rig.console("clear Steve")
+    rig.console("tp Steve 2.5 -60 2.5 0 0")
+    rig.accept_pending(0)
+    rig.send(0, named(String("client_tick_end"), Writer.new()))
+    for _ in 0..6 { rig.send(0, chunks_received()) }
+    rig.tick_n(2)
+    _ = entered(mut rig, mut book, "clearing")
+}
+
+// Every kind of click on the open `window` of `size` slots, whose menu goes on with the player's own.
+fn clicks(rig: mut Rig, book: mut Book, window: i32, size: i32, what: String) {
+    let bar = size + 27
+    // Shift.
+    click(mut rig, 0, window, bar, 0, 1)
+    has(told_of(balanced(mut rig, mut book, what)), ["0:->10xdiamond c1"], what)
+    // A number key.
+    click(mut rig, 0, window, 2, 1, 2)
+    has(told_of(balanced(mut rig, mut book, what)), ["2:->5xemerald c1"], what)
+    // Half of it with the right button, then one, then the rest dragged over two slots.
+    click(mut rig, 0, window, 0, 1, 0)
+    has(told_of(balanced(mut rig, mut book, what)), ["0:10xdiamond>5xdiamond c1"], what)
+    click(mut rig, 0, window, 1, 1, 0)
+    click(mut rig, 0, window, -999, 0, 5)
+    click(mut rig, 0, window, 3, 1, 5)
+    click(mut rig, 0, window, 4, 1, 5)
+    click(mut rig, 0, window, -999, 2, 5)
+    has(told_of(balanced(mut rig, mut book, what)), ["1:->1xdiamond c1", "3:->2xdiamond c1", "4:->2xdiamond c1"], what)
+    // One taken up, all like it with a double click, and put down again.
+    click(mut rig, 0, window, 3, 0, 0)
+    click(mut rig, 0, window, 3, 0, 6)
+    has(told_of(balanced(mut rig, mut book, what)), ["3:2xdiamond>- c1", "0:5xdiamond>- c1", "1:1xdiamond>- c1", "4:2xdiamond>- c1"], what)
+    click(mut rig, 0, window, 0, 0, 0)
+    // One dropped, then the stack.
+    click(mut rig, 0, window, 2, 0, 4)
+    click(mut rig, 0, window, 2, 1, 4)
+    let dropped = told_of(balanced(mut rig, mut book, what))
+    has(dropped, ["2:5xemerald>4xemerald c1", "2:4xemerald>- c1"], what)
+    // Swapped with what's on the cursor.
+    rig.console("item replace entity Steve hotbar.3 with stick 3")
+    click(mut rig, 0, window, bar + 3, 0, 0)
+    click(mut rig, 0, window, 0, 0, 0)
+    has(told_of(balanced(mut rig, mut book, what)), ["0:10xdiamond>3xstick c1"], what)
+    click(mut rig, 0, window, bar + 3, 0, 0)
+    // In creative a stack is copied and put down, though none was taken.
+    rig.console("gamemode creative Steve")
+    click(mut rig, 0, window, 0, 2, 3)
+    click(mut rig, 0, window, 1, 0, 0)
+    has(told_of(balanced(mut rig, mut book, what)), ["1:->64xstick c1"], what)
+    rig.console("gamemode survival Steve")
+    // Clicks that change nothing.
+    click(mut rig, 0, window, 4, 0, 0)
+    click(mut rig, 0, window, 4, 0, 4)
+    close(mut rig, 0, window)
+    assert(told_of(balanced(mut rig, mut book, what)).is_empty(), "{what}: told of nothing")
+}
+
+fn click_scenes(rig: mut Rig, book: mut Book) {
+    for kind in ["oak_chest_boat", "chest_minecart", "hopper_minecart"] {
+        cleared(mut rig, mut book)
+        rig.console("gamemode survival Steve")
+        rig.console("item replace entity Steve hotbar.0 with diamond 10")
+        rig.console("item replace entity Steve hotbar.1 with emerald 5")
+        let id = summoned(mut rig, "{kind} 3.5 -60 4.5")
+        let window = opened(mut rig, 0, id)
+        clicks(mut rig, mut book, window, if kind == "hopper_minecart" { 5 } else { 27 }, kind)
+    }
+    cleared(mut rig, mut book)
+    rig.console("item replace entity Steve hotbar.0 with diamond 10")
+    rig.console("item replace entity Steve hotbar.1 with emerald 5")
+    rig.console("setblock 3 -60 4 ender_chest")
+    rig.tick_n(2)
+    rig.clients[0].play_bytes = some([])
+    use_block(mut rig, 0, 3, -60, 4)
+    let window = window_of(mut rig, 0)
+    clicks(mut rig, mut book, window, 27, "ender chest")
+    rig.console("item replace entity Steve enderchest.20 with apple 4")
+    let modified = answer(mut rig, String("item modify entity Steve enderchest.20 \{type:\"minecraft:set_count\",count:9\}"))
+    assert(modified.contains("Modified"), modified)
+    rig.console("loot replace entity Steve enderchest.21 loot minecraft:chests/simple_dungeon")
+    let rows = balanced(mut rig, mut book, "ender chest commands")
+    all_by(rows, "3~", "ender chest commands")
+    has(told_of(rows), ["20:->4xapple c3", "20:4xapple>9xapple c3"], "ender chest commands")
+    for r in rows { assert(r.entity == "minecraft:player" and r.at == "2 -60 2" and r.holder == book.steve, "whose ender chest: {r.holder} {r.entity} {r.at}") }
+    // The book has what the server saves of it.
+    let kept = if let s = book.held.find(book.steve) { s.copy() } else { Map<i32, String>() }
+    for (slot, stack) in kept {
+        if stack == "-" { continue }
+        let (count, rest) = stack.split_once("x") else panic(stack)
+        let item = if let (plain, _) = rest.split_once("*") { plain } else { rest.copy() }
+        let there = answer(mut rig, "execute if items entity Steve enderchest.{slot} {item}")
+        assert(there.contains("passed. Count: {count}") or there.contains("passed"), "enderchest.{slot} hasn't {stack}: {there}")
+    }
+}
+
+// Someone leaves, or dies, with a cart open and a stack out of it on the cursor.
+fn leaving_scenes(rig: mut Rig, book: mut Book) {
+    cleared(mut rig, mut book)
+    let id = summoned(mut rig, "chest_minecart 3.5 -60 4.5 \{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:8\},\{Slot:1b,id:\"minecraft:stick\",count:2\}]\}")
+    let bob = rig.join(String("Bob"))
+    rig.console("tp Bob 3.5 -60 2.5")
+    rig.accept_pending(bob)
+    rig.tick_n(3)
+    let theirs = opened(mut rig, bob, id)
+    click(mut rig, bob, theirs, 0, 0, 0)
+    rig.console("kick Bob")
+    rig.tick_n(3)
+    let left = balanced(mut rig, mut book, "leaving")
+    assert(told_of(left) == "0:8xdiamond>- c1", "leaving: {told_of(left)}")
+    let window = opened(mut rig, 0, id)
+    click(mut rig, 0, window, 1, 0, 0)
+    rig.console("kill Steve")
+    rig.tick_n(2)
+    rig.send(0, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    rig.accept_pending(0)
+    rig.tick_n(70)
+    let died = balanced(mut rig, mut book, "dying")
+    assert(told_of(died) == "1:2xstick>- c1", "dying: {told_of(died)}")
+}
+
+// Hoppers, hopper minecarts, droppers and dispensers.
+fn machine_scenes(rig: mut Rig, book: mut Book) {
+    cleared(mut rig, mut book)
+    // Out of a cart and into one, a hopper each, and a dropper's two.
+    _ = summoned(mut rig, "chest_minecart 6.5 -58 6.5 \{NoGravity:1b,Items:[\{Slot:3b,id:\"minecraft:diamond\",count:3\}]\}")
+    rig.console("setblock 6 -59 6 hopper[facing=down]")
+    _ = summoned(mut rig, "chest_minecart 6.5 -60 6.5 \{NoGravity:1b\}")
+    rig.console("setblock 9 -60 6 dropper[facing=east]\{Items:[\{Slot:0b,id:\"minecraft:emerald\",count:2\}]\}")
+    _ = summoned(mut rig, "hopper_minecart 10.5 -60 6.5 \{NoGravity:1b,Enabled:0b\}")
+    for _ in 0..2 {
+        rig.console("setblock 9 -59 6 redstone_block")
+        rig.tick_n(8)
+        rig.console("setblock 9 -59 6 air")
+        rig.tick_n(4)
+    }
+    rig.tick_n(60)
+    let moved = balanced(mut rig, mut book, "machines")
+    has(told_of(moved), ["3:3xdiamond>2xdiamond c19", "3:1xdiamond>- c19", "0:->1xdiamond c19", "0:2xdiamond>3xdiamond c19", "0:->1xemerald c18", "0:1xemerald>2xemerald c18"], "machines")
+    for r in moved {
+        if r.kind != "9" { continue }
+        let from = if r.after.contains("emerald") { "9 -60 6" } else { "6 -59 6" }
+        assert(r.cause.ends_with("~{from}"), "which machine: {r.cause}")
+    }
+    // Two hoppers on one cart in a tick are told apart.
+    cleared(mut rig, mut book)
+    _ = summoned(mut rig, "chest_minecart 7.0 -59 6.5 \{NoGravity:1b,Items:[\{Slot:0b,id:\"minecraft:stick\",count:64\}]\}")
+    rig.console("fill 6 -60 6 7 -60 6 hopper[facing=down]")
+    rig.tick_n(50)
+    rig.console("fill 6 -60 6 7 -60 6 air")
+    let shared = balanced(mut rig, mut book, "two hoppers")
+    var by = Map<String, i32>()
+    for r in shared.filter(|r| r.kind == "9") { by.insert(r.cause.copy(), (by.get(r.cause) ?? 0) + 1) }
+    var hoppers = List<String>()
+    for (who, _) in by { hoppers.push(who.copy()) }
+    assert(by.len() == 2, "two hoppers: {hoppers.join(" ")} {told_of(shared)}")
+    for (who, n) in by { assert(n >= 5, "{who} took {n}") }
+    // A hopper minecart takes up an item, and out of a chest and a cart above it.
+    cleared(mut rig, mut book)
+    let cart = summoned(mut rig, "hopper_minecart 6.5 -60 6.5 \{NoGravity:1b\}")
+    rig.console("summon item 6.5 -59.4 6.5 \{Item:\{id:\"minecraft:apple\",count:5\}\}")
+    rig.tick_n(6)
+    let up = balanced(mut rig, mut book, "a hopper minecart").filter(|r| r.kind == "9")
+    assert(told_of(up) == "0:->5xapple c19", "taken up: {told_of(up)}")
+    all_by(up, "19~", "taken up")
+    assert(up[0].cause.contains("~minecraft:hopper_minecart~") and up[0].cause.contains(up[0].holder), "taken up by {up[0].cause}")
+    rig.console("setblock 6 -59 6 chest\{Items:[\{Slot:0b,id:\"minecraft:bread\",count:3\}]\}")
+    rig.tick_n(12)
+    rig.console("setblock 6 -59 6 air")
+    let out = balanced(mut rig, mut book, "a hopper minecart under a chest")
+    has(told_of(out), ["1:->1xbread c19", "1:2xbread>3xbread c19"], "under a chest")
+    _ = summoned(mut rig, "chest_minecart 6.5 -59 6.5 \{NoGravity:1b,Items:[\{Slot:9b,id:\"minecraft:egg\",count:2\}]\}")
+    rig.tick_n(12)
+    let across = balanced(mut rig, mut book, "a hopper minecart under a cart")
+    has(told_of(across), ["9:2xegg>1xegg c19", "9:1xegg>- c19", "2:->1xegg c19", "2:1xegg>2xegg c19"], "under a cart")
+    all_by(across.filter(|r| r.kind == "9"), "19~", "under a cart")
+    assert(cart != 0)
+    // A busy line of them, none of it read till it stops.
+    cleared(mut rig, mut book)
+    for i in 0..12 {
+        // Two apart, as they push each other.
+        let (x, z) = (i % 6 * 2, 8 + i / 6 * 2)
+        rig.console("setblock {x} -59 {z} chest[type=single]\{Items:[\{Slot:0b,id:\"minecraft:stick\",count:64\},\{Slot:1b,id:\"minecraft:bone\",count:64\}]\}")
+        rig.console("summon hopper_minecart {x}.5 -60 {z}.5 \{NoGravity:1b\}")
+    }
+    rig.tick_n(70)
+    rig.console("fill 0 -59 8 10 -59 10 air")
+    rig.console("kill @e[type=item]")
+    let line = balanced(mut rig, mut book, "a busy line").filter(|r| r.kind == "9")
+    all_by(line, "19~", "a busy line")
+    assert(line.len() >= 12 * 60, "a busy line told {line.len()}")
+    // Loot comes as the first hopper looks.
+    cleared(mut rig, mut book)
+    _ = summoned(mut rig, "chest_minecart 6.5 -59 6.5 \{NoGravity:1b,LootTable:\"minecraft:chests/simple_dungeon\",LootTableSeed:7L\}")
+    rig.console("setblock 6 -60 6 hopper[facing=down]")
+    rig.tick_n(30)
+    rig.console("setblock 6 -60 6 air")
+    let rolled = balanced(mut rig, mut book, "loot under a hopper")
+    all_by(rolled.filter(|r| r.kind == "9"), "19~", "loot under a hopper")
+    // A dispenser dresses a stand, and another puts one up.
+    cleared(mut rig, mut book)
+    _ = summoned(mut rig, "armor_stand 7.5 -60 6.5")
+    rig.console("setblock 6 -60 6 dispenser[facing=east]\{Items:[\{Slot:0b,id:\"minecraft:iron_helmet\",count:1\}]\}")
+    rig.console("setblock 6 -60 9 dispenser[facing=east]\{Items:[\{Slot:0b,id:\"minecraft:armor_stand\",count:1\}]\}")
+    rig.console("setblock 6 -59 6 redstone_block")
+    rig.console("setblock 6 -59 9 redstone_block")
+    rig.tick_n(8)
+    let worn = balanced(mut rig, mut book, "a dispenser")
+    assert(told_of(worn) == "5:->1xiron_helmet c18", "a dispenser: {told_of(worn)}")
+    let stood = worn.filter(|r| r.kind == "7" and r.cause.ends_with("~6 -60 9"))
+    assert(stood.len() == 1 and stood[0].cause.starts_with("18~"), "a dispenser's stand: {told_of(worn, "7")}")
+}
+
+fn frame_scenes(rig: mut Rig, book: mut Book) {
+    cleared(mut rig, mut book)
+    rig.console("gamemode survival Steve")
+    rig.console("fill 0 -60 6 8 -58 6 oak_planks")
+    let id = summoned(mut rig, "item_frame 2 -59 5 \{Facing:2b\}")
+    rig.console("item replace entity Steve weapon.mainhand with diamond_sword[damage=5] 1")
+    click_on(mut rig, 0, id)
+    click_on(mut rig, 0, id)
+    click_on(mut rig, 0, id)
+    hit(mut rig, 0, id)
+    let own_hands = balanced(mut rig, mut book, "a frame")
+    all_by(own_hands.filter(|r| r.kind == "9"), "1~{book.steve}~", "a frame")
+    let told = told_of(own_hands)
+    assert(told.starts_with("0:-@0>1xdiamond_sword*") and told.contains("@0>1x") and told.contains("@1>1x") and told.ends_with(">-@2 c1") and own_hands.filter(|r| r.kind == "9").len() == 4, "a frame: {told}")
+    // Turned back by the next item, as it keeps its turn.
+    rig.console("item replace entity Steve weapon.mainhand with map")
+    click_on(mut rig, 0, id)
+    rig.console("item replace entity @e[type=item_frame] container.0 with compass")
+    rig.console("data merge entity @e[type=item_frame,limit=1] \{ItemRotation:6b\}")
+    rig.console("data modify entity @e[type=item_frame,limit=1] Item.count set value 3")
+    let by_command = balanced(mut rig, mut book, "a frame's commands")
+    has(told_of(by_command), ["1xmap@2 c1", ">1xcompass@2 c3", "1xcompass@2>1xcompass@6 c3"], "a frame's commands")
+    // An arrow, an explosion and the loss of its wall take it down with what it has.
+    rig.console("summon arrow 2.5 -58.5 3.5 \{Motion:[0.0,0.0,1.5]\}")
+    rig.tick_n(12)
+    let shot = balanced(mut rig, mut book, "a frame shot")
+    has(told_of(shot), [">-@6 c20"], "a frame shot")
+    rig.console("gamemode creative Steve")
+    for (named_as, how, cause) in [("blown up", "summon tnt 4.5 -59 4.5 \{fuse:1\}", "4~"), ("without its wall", "setblock 4 -59 6 air", "")] {
+        let what = String(named_as)
+        rig.console("fill 0 -60 6 8 -58 6 oak_planks")
+        _ = summoned(mut rig, "glow_item_frame 4 -59 5 \{Facing:2b,Item:\{id:\"minecraft:clock\",count:1\},ItemRotation:1b\}")
+        rig.console(how)
+        rig.tick_n(110)
+        let rows = balanced(mut rig, mut book, what)
+        let gone = rows.filter(|r| r.kind == "8" and r.entity == "minecraft:glow_item_frame")
+        assert(gone.len() == 1 and gone[0].before == "0=1xminecraft:clock@1", "{what}: {told_of(rows, "8")}")
+        assert(gone[0].cause.starts_with(cause), "{what}: {gone[0].cause}")
+        rig.console("kill @e[type=item]")
+    }
+}
+
+// A dig that a plugin refuses is tried out first, and what comes after it in the same tick is told.
+fn refused_scene(rig: mut Rig, book: mut Book) {
+    for mode in ["survival", "creative"] {
+        cleared(mut rig, mut book)
+        rig.console("gamemode {mode} Steve")
+        // Sharp enough to dig a chest at once.
+        rig.console("item replace entity Steve weapon.mainhand with diamond_axe[enchantments=\{efficiency:255\}]")
+        rig.console("fill 0 -60 6 8 -58 6 oak_planks")
+        rig.console("setblock 4 -60 2 chest")
+        let id = summoned(mut rig, "item_frame 2 -59 5 \{Facing:2b,Item:\{id:\"minecraft:clock\",count:1\}\}")
+        rig.tick_n(20)
+        rig.send(0, packet(ServerboundPlayerAction { action: 0, pos: BlockPos { x: 4, y: -60, z: 2 }, direction: 1u8, sequence: 9 }, State.Play))
+        rig.send(0, packet(ServerboundAttack { entity_id: id }, State.Play))
+        rig.tick()
+        assert(answer(mut rig, String("execute if block 4 -60 2 chest")).contains("passed"), "the chest was dug")
+        let rows = balanced(mut rig, mut book, "after a refused dig, {mode}")
+        assert(told_of(rows) == "0:1xclock@0>-@0 c1", "after a refused dig, {mode}: {told_of(rows)}")
+    }
+}
+
+fn stand_scenes(rig: mut Rig, book: mut Book) {
+    cleared(mut rig, mut book)
+    rig.console("gamemode survival Steve")
+    let id = summoned(mut rig, "armor_stand 3.5 -60 4.5 \{ShowArms:1b\}")
+    for item in ["iron_chestplate", "iron_boots", "stick 5"] {
+        rig.console("item replace entity Steve weapon.mainhand with {item}")
+        at_stand(mut rig, id, if item == "iron_boots" { 0.2 } else { 1.2 })
+    }
+    rig.console("item replace entity Steve weapon.mainhand with golden_chestplate")
+    at_stand(mut rig, id, 1.2)
+    rig.console("item replace entity Steve weapon.mainhand with air")
+    at_stand(mut rig, id, 0.2)
+    let dressed = balanced(mut rig, mut book, "a stand")
+    all_by(dressed.filter(|r| r.kind == "9"), "1~{book.steve}~", "a stand")
+    assert(told_of(dressed) == "4:->1xiron_chestplate c1 2:->1xiron_boots c1 0:->1xstick c1 4:1xiron_chestplate>1xgolden_chestplate c1 2:1xiron_boots>- c1", "a stand: {told_of(dressed)}")
+    rig.console("item replace entity @e[type=armor_stand] armor.head with pumpkin")
+    rig.console("item replace entity @e[type=armor_stand] armor.head with pumpkin")
+    rig.console("loot replace entity @e[type=armor_stand] armor.legs loot minecraft:gameplay/cat_morning_gift")
+    rig.console("data modify entity @e[type=armor_stand,limit=1] equipment.offhand set value \{id:\"minecraft:shield\",count:1\}")
+    let given = balanced(mut rig, mut book, "a stand's commands")
+    all_by(given, "3~", "a stand's commands")
+    has(told_of(given), ["5:->1xpumpkin c3", "1:->1xshield c3"], "a stand's commands")
+    // Two hits break it, and it goes with all it wears.
+    hit(mut rig, 0, id)
+    rig.send(0, packet(ServerboundAttack { entity_id: id }, State.Play))
+    rig.tick()
+    rig.send(0, packet(ServerboundAttack { entity_id: id }, State.Play))
+    rig.tick_n(3)
+    let broken = balanced(mut rig, mut book, "a stand broken")
+    assert(told_of(broken).is_empty() and broken.len() == 1 and broken[0].kind == "8", "a stand broken: {told_of(broken)}")
+    all_by(broken, "1~{book.steve}~", "a stand broken")
+    has(broken[0].before.copy(), ["0=1xminecraft:stick", "4=1xminecraft:golden_chestplate", "5=1xminecraft:pumpkin"], "a stand broken")
+    rig.console("gamemode creative Steve")
+    for (what, how) in [("shot", "summon arrow 6.5 -59 3.5 \{Motion:[0.0,0.0,1.5]\}"), ("blown up", "summon tnt 6.5 -60 5.5 \{fuse:1\}"), ("burnt", "setblock 6 -60 6 lava"), ("killed", "kill @e[type=armor_stand]")] {
+        rig.console("kill @e[type=item]")
+        _ = summoned(mut rig, "armor_stand 6.5 -60 6.5 \{equipment:\{head:\{id:\"minecraft:turtle_helmet\",count:1\}\}\}")
+        for _ in 0..3 {
+            rig.console(how)
+            rig.tick_n(6)
+        }
+        // In lava it doesn't burn, only once it's out.
+        rig.console("setblock 6 -60 6 air")
+        rig.tick_n(if what == "burnt" { 160 } else { 60 })
+        let rows = balanced(mut rig, mut book, "a stand {what}")
+        let gone = rows.filter(|r| r.kind == "8")
+        assert(gone.len() == 1 and gone[0].before == "5=1xminecraft:turtle_helmet" and told_of(rows).is_empty(), "a stand {what}: {told_of(rows, "8")} {told_of(rows)}")
+    }
+}
+
+// What Steve does in his own tick, not as a packet asks, is his too: a spear's charge and a spin.
+fn charge_scenes(rig: mut Rig, book: mut Book) {
+    for what in ["item_frame 2 -59 5 \{Facing:2b,Item:\{id:\"minecraft:clock\",count:1\}\}", "chest_minecart 2.5 -59 5.5 \{NoGravity:1b,Items:[\{Slot:0b,id:\"minecraft:diamond\",count:2\}]\}", "armor_stand 2.5 -60 5.5 \{equipment:\{head:\{id:\"minecraft:pumpkin\",count:1\}\}\}"] {
+        cleared(mut rig, mut book)
+        rig.console("gamemode creative Steve")
+        rig.console("fill 0 -60 6 8 -58 6 oak_planks")
+        _ = summoned(mut rig, String(what))
+        rig.console("item replace entity Steve weapon.mainhand with wooden_spear[kinetic_weapon=\{delay_ticks:0,damage_conditions:\{max_duration_ticks:100\},damage_multiplier:9.0f\}]")
+        _ = balanced(mut rig, mut book, "before a charge")
+        rig.send(0, use_item(1, 0.0f32, 0.0f32))
+        rig.tick_n(14)
+        rig.send(0, packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+        let rows = balanced(mut rig, mut book, "a charge at {what}")
+        all_by(rows, "1~{book.steve}~", "a charge at {what}")
+    }
+    cleared(mut rig, mut book)
+    rig.console("fill 0 -60 0 5 -59 5 water")
+    rig.console("item replace entity Steve weapon.mainhand with trident[enchantments=\{riptide:1\}]")
+    _ = summoned(mut rig, "armor_stand 2.5 -60 3.7 \{NoGravity:1b,equipment:\{head:\{id:\"minecraft:pumpkin\",count:1\}\}\}")
+    rig.tick_n(3)
+    rig.send(0, use_item(1, 0.0f32, 0.0f32))
+    rig.tick_n(12)
+    _ = balanced(mut rig, mut book, "before a spin")
+    rig.send(0, packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+    rig.tick()
+    rig.send(0, packet(ServerboundMovePlayerPos { x: 2.5, y: -60.0, z: 3.3, flags: 0u8 }, State.Play))
+    rig.send(0, named(String("client_tick_end"), Writer.new()))
+    rig.tick_n(2)
+    all_by(balanced(mut rig, mut book, "a spin"), "1~{book.steve}~", "a spin")
+}
+
+// Uses what Steve holds on the stand `id` at the height `y` of it.
+fn at_stand(rig: mut Rig, id: i32, y: f64) {
+    var w = Writer.new()
+    w.varint(id)
+    w.varint(0)
+    lp_vec3(mut w, 0.0, y, 0.0)
+    w.bool(false)
+    rig.send(0, named(String("interact"), w))
+    rig.tick_n(3)
+}
+
+fn vehicle_scenes(rig: mut Rig, book: mut Book) {
+    let full = "Items:[\{Slot:0b,id:\"minecraft:diamond\",count:2\},\{Slot:4b,id:\"minecraft:stick\",count:60\}]"
+    // A player opens one whose loot hasn't been made.
+    cleared(mut rig, mut book)
+    let id = summoned(mut rig, "chest_minecart 3.5 -60 4.5 \{LootTable:\"minecraft:chests/simple_dungeon\",LootTableSeed:7L\}")
+    let window = opened(mut rig, 0, id)
+    close(mut rig, 0, window)
+    let made = balanced(mut rig, mut book, "loot")
+    all_by(made.filter(|r| r.kind == "9"), "1~{book.steve}~", "loot")
+    // One that breaks before anyone looked goes with its table, as a chest does.
+    for kind in ["chest_minecart", "oak_chest_boat"] {
+        let from = book.next
+        _ = summoned(mut rig, "{kind} 6.5 -60 4.5 \{LootTable:\"minecraft:chests/simple_dungeon\",LootTableSeed:7L\}")
+        rig.console("kill @e[type={kind},x=6.5,y=-60,z=4.5,distance=..1]")
+        _ = balanced(mut rig, mut book, "unmade loot")
+        assert(asked(mut rig, "restore {from}").contains("back at 6 -60 4"))
+        rig.tick_n(3)
+        let there = answer(mut rig, "data get entity @e[type={kind},x=6.5,y=-60,z=4.5,distance=..1,limit=1]")
+        has(there, ["LootTable: \"minecraft:chests/simple_dungeon\"", "LootTableSeed: 7L"], "unmade loot put back")
+        rig.console("kill @e[type={kind},x=6.5,y=-60,z=4.5,distance=..1]")
+        rig.console("kill @e[type=item]")
+        _ = balanced(mut rig, mut book, "unmade loot again")
+    }
+    // One that breaks under a rider, who stays, comes back without them.
+    rig.console("summon oak_chest_boat 9.5 -60 4.5 \{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:2\}]\}")
+    rig.console("summon villager 9.5 -60 4.5 \{NoAI:1b\}")
+    rig.console("ride @e[type=villager,limit=1] mount @e[type=oak_chest_boat,limit=1]")
+    _ = balanced(mut rig, mut book, "before a rider's boat breaks")
+    let ridden = book.next
+    rig.console("kill @e[type=oak_chest_boat]")
+    _ = balanced(mut rig, mut book, "a rider's boat")
+    assert(asked(mut rig, "restore {ridden}").contains("back at 9 -60 4"))
+    rig.tick_n(3)
+    let boats = balanced(mut rig, mut book, "a rider's boat put back").filter(|r| r.kind == "7")
+    assert(boats.len() == 1 and boats[0].before == "0=2xminecraft:diamond", "a rider's boat put back: {told_of(boats, "7")}")
+    assert(answer(mut rig, String("execute if entity @e[type=villager]")).contains("Count: 1"), "a second rider")
+    rig.console("kill @e[type=villager]")
+    // What's summoned riding is told of, and what it rides.
+    rig.console("summon minecart 9.5 -60 8.5 \{Passengers:[\{id:\"minecraft:armor_stand\",equipment:\{head:\{id:\"minecraft:pumpkin\",count:1\}\}\}]\}")
+    let together = balanced(mut rig, mut book, "summoned together").filter(|r| r.kind == "7")
+    assert(together.len() == 2, "summoned together: {told_of(together, "7")}")
+    all_by(together, "3~", "summoned together")
+    // Commands.
+    rig.console("item replace entity @e[type=chest_minecart] container.26 with gold_ingot 4")
+    rig.console("item replace entity @e[type=chest_minecart] container.26 with gold_ingot 4")
+    rig.console("data modify entity @e[type=chest_minecart,limit=1] Items set value []")
+    rig.console("loot replace entity @e[type=chest_minecart] container.3 5 loot minecraft:chests/simple_dungeon")
+    let by_command = balanced(mut rig, mut book, "a cart's commands")
+    all_by(by_command, "3~", "a cart's commands")
+    has(told_of(by_command), ["26:2xgunpowder>4xgold_ingot c3", "26:4xgold_ingot>- c3"], "a cart's commands")
+    assert(told_of(by_command).split("26:").len() == 3, "told twice: {told_of(by_command)}")
+    // Broken, burnt, blown up and killed, with what they have.
+    for kind in ["birch_chest_boat", "chest_minecart", "hopper_minecart"] {
+        for (what, how) in [("broken", ""), ("shot", "summon arrow 3.5 -59.8 2.8 \{damage:20.0,Motion:[0.0,0.0,2.0]\}"), ("blown up", "summon tnt 3.5 -60 5.5 \{fuse:1\}"), ("burnt", "setblock 3 -60 4 lava"), ("killed", "kill")] {
+            cleared(mut rig, mut book)
+            rig.console("gamemode {if what == "broken" { "survival" } else { "creative" }} Steve")
+            rig.console("item replace entity Steve hotbar.0 with diamond_sword")
+            let held = summoned(mut rig, "{kind} 3.5 -60 4.5 \{{full}\}")
+            let line = if what == "killed" { "kill @e[type={kind}]" } else { String(how) }
+            for _ in 0..4 {
+                if line.is_empty() { hit(mut rig, 0, held) } else { rig.console(line.copy()) }
+                rig.tick_n(6)
+            }
+            rig.tick_n(40)
+            rig.console("setblock 3 -60 4 air")
+            let rows = balanced(mut rig, mut book, "{kind} {what}")
+            let gone = rows.filter(|r| r.kind == "8")
+            assert(gone.len() == 1 and gone[0].before == "0=2xminecraft:diamond,4=60xminecraft:stick" and told_of(rows).is_empty(), "{kind} {what}: {told_of(rows, "8")} {told_of(rows)}")
+            if what == "broken" { all_by(gone, "1~{book.steve}~", "{kind} broken") }
+            if what == "killed" { all_by(gone, "3~", "{kind} killed") }
+        }
+    }
+    // One taken to another world goes with what it has, and what's in it there isn't told of here.
+    cleared(mut rig, mut book)
+    _ = summoned(mut rig, "chest_minecart 3.5 -60 4.5 \{{full}\}")
+    rig.console("execute in minecraft:the_nether run forceload add 0 0")
+    rig.tick_n(40)
+    rig.console("execute as @e[type=chest_minecart] in minecraft:the_nether run tp @s 3 100 3")
+    rig.tick_n(3)
+    let away = balanced(mut rig, mut book, "another world").filter(|r| r.kind == "8")
+    assert(away.len() == 1 and away[0].before == "0=2xminecraft:diamond,4=60xminecraft:stick", "another world: {told_of(away, "8")}")
+    // The command took it across worlds, as in sent_scenes, without a portal.
+    all_by(away, "3~", "another world")
+    rig.console("execute in minecraft:the_nether run kill @e[type=chest_minecart]")
+    rig.console("execute in minecraft:the_nether run forceload remove all")
+}
+
+fn plugin_scenes(rig: mut Rig, book: mut Book) {
+    cleared(mut rig, mut book)
+    rig.console("setblock 9 -59 6 stone")
+    _ = summoned(mut rig, "armor_stand 5.5 -60 4.5 \{equipment:\{mainhand:\{id:\"minecraft:stick\",count:1\}\}\}")
+    _ = summoned(mut rig, "chest_minecart 7.5 -60 4.5 \{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:2\}]\}")
+    _ = summoned(mut rig, "item_frame 9 -59 5 \{Facing:2b\}")
+    _ = balanced(mut rig, mut book, "before a plugin")
+    for (what, x, z, want) in [(1, 5, 4, "0:1xstick>- c2 5:->1xgolden_helmet c2"), (2, 7, 4, "0:2xdiamond>- c2 4:->7xgold_ingot c2"), (3, 9, 5, "0:-@0>1xclock@3 c2"), (5, 9, 5, "0:1xclock@3>-@3 c2")] {
+        assert(asked(mut rig, "act {what} {x} {z}").contains("acted"), "act {what}")
+        let rows = balanced(mut rig, mut book, "a plugin")
+        assert(told_of(rows) == want, "act {what}: {told_of(rows)}")
+        for r in rows { assert(r.cause.contains("~{LEDGER}~"), "act {what} by {r.cause}") }
+    }
+    assert(asked(mut rig, String("act 0 5 4")).contains("acted"))
+    assert(asked(mut rig, String("act 4 7 4")).contains("acted"))
+    rig.tick_n(3)
+    let gone = balanced(mut rig, mut book, "taken out by a plugin").filter(|r| r.kind == "8")
+    assert(gone.len() == 2 and gone[0].before == "5=1xminecraft:golden_helmet" and gone[1].before == "4=7xminecraft:gold_ingot", "taken out: {told_of(gone, "8")}")
+    for r in gone { assert(r.cause.starts_with("2~") and r.cause.contains("~{LEDGER}~"), "taken out by {r.cause}") }
+    assert(asked(mut rig, String("ender 7 3")).contains("asked for 3"))
+    rig.tick_n(3)
+    let set = told_of(balanced(mut rig, mut book, "an ender chest by a plugin"))
+    assert(set == "7:->3xapple c3", "an ender chest by a plugin: {set}")
+    // One that broke comes back with all it held.
+    _ = summoned(mut rig, "chest_minecart 7.5 -60 7.5 \{Items:[\{Slot:5b,id:\"minecraft:diamond\",count:3\},\{Slot:6b,id:\"minecraft:diamond_sword\",count:1,components:\{\"minecraft:damage\":7\}\}]\}")
+    _ = balanced(mut rig, mut book, "before it breaks")
+    let from = book.next
+    rig.console("kill @e[type=chest_minecart]")
+    let broke = balanced(mut rig, mut book, "broken for good")
+    assert(asked(mut rig, "restore {from}").contains("back at 7 -60 7"))
+    rig.tick_n(3)
+    let again = balanced(mut rig, mut book, "put back").filter(|r| r.kind == "7")
+    assert(again.len() == 1 and again[0].before == broke[0].before and again[0].before.contains("5=3xminecraft:diamond,6=1xminecraft:diamond_sword*"), "put back: {told_of(again, "7")}")
+}
+
+// What an ender chest holds is told in the world its owner's in, though it's one for them all.
+fn nether_scene(rig: mut Rig, book: mut Book) {
+    cleared(mut rig, mut book)
+    rig.console("item replace entity Steve enderchest.3 with clock 2")
+    assert(told_of(balanced(mut rig, mut book, "before the Nether")) == "3:->2xclock c3", "before the Nether")
+    rig.console("execute in minecraft:the_nether run forceload add 0 0")
+    rig.tick_n(40)
+    rig.console("execute in minecraft:the_nether run fill 0 98 0 9 98 9 stone")
+    rig.console("execute in minecraft:the_nether run fill 0 99 0 9 104 9 air")
+    rig.console("execute in minecraft:the_nether run tp Steve 2.5 99 2.5")
+    rig.accept_pending(0)
+    rig.tick_n(5)
+    assert(entered(mut rig, mut book, "the Nether", true).is_empty())
+    rig.console("item replace entity Steve enderchest.3 with clock 3")
+    rig.console("execute in minecraft:the_nether run summon chest_minecart 5.5 99 5.5 \{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:2\}]\}")
+    rig.tick_n(3)
+    rig.console("execute in minecraft:the_nether as @e[type=chest_minecart] run item replace entity @s container.0 with stick")
+    rig.tick_n(3)
+    let there = entered(mut rig, mut book, "the Nether", true)
+    assert(told_of(there) == "3:2xclock>3xclock c3 0:2xdiamond>1xstick c3" and there.len() == 3, "the Nether: {told_of(there)}")
+    rig.console("execute in minecraft:the_nether run kill @e[type=chest_minecart]")
+    rig.tick_n(3)
+    assert(entered(mut rig, mut book, "the Nether", true).len() == 1)
+    book.far = -1
+    _ = entered(mut rig, mut book, "the Nether", true)
+    rig.console("execute in minecraft:overworld run tp Steve 2.5 -60 2.5")
+    rig.accept_pending(0)
+    rig.tick_n(5)
+    rig.console("execute in minecraft:the_nether run forceload remove all")
+    let back = balanced(mut rig, mut book, "back from the Nether")
+    assert(back.is_empty(), "back from the Nether: {told_of(back)}")
+}
+
+// A chunk that unloads and comes back is no change.
+fn unload_scene(rig: mut Rig, book: mut Book) {
+    cleared(mut rig, mut book)
+    rig.console("forceload add 1600 0")
+    rig.tick_n(60)
+    rig.console("summon chest_minecart 1603.5 -60 3.5 \{NoGravity:1b,Items:[\{Slot:0b,id:\"minecraft:diamond\",count:2\}]\}")
+    rig.tick_n(3)
+    rig.console("item replace entity @e[type=chest_minecart] container.2 with stick 5")
+    rig.tick_n(2)
+    let before = entered(mut rig, mut book, "far off")
+    assert(told_of(before) == "2:->5xstick c3", "far off: {told_of(before)}")
+    rig.console("forceload remove all")
+    rig.tick_n(120)
+    assert(answer(mut rig, String("execute if entity @e[type=chest_minecart]")).contains("failed"), "it never unloaded")
+    rig.console("forceload add 1600 0")
+    rig.tick_n(60)
+    rig.console("item replace entity @e[type=chest_minecart] container.2 with stick 6")
+    rig.tick_n(2)
+    let after = entered(mut rig, mut book, "far off again")
+    assert(after.len() == 1 and told_of(after) == "2:5xstick>6xstick c3", "far off again: {told_of(after)}")
+    rig.console("kill @e[type=chest_minecart]")
+    rig.console("forceload remove all")
+    rig.tick_n(3)
+    let gone = entered(mut rig, mut book, "far off gone")
+    assert(gone.len() == 1 and gone[0].kind == "8")
+}
+
+// A plugin that never asked sees nothing of it, and nothing new but rows of a kind it doesn't know once
+// another one has.
+fn elder_scene(rig: mut Rig) {
+    expect(mut rig, "keep 0", "keeping 0")
+    expect(mut rig, "listen", "listening")
+    rig.tick_n(2)
+    rig.console("summon chest_minecart 6.5 -60 4.5")
+    rig.console("item replace entity @e[type=chest_minecart] container.2 with stick 5")
+    rig.console("item replace entity Steve enderchest.8 with stick 5")
+    rig.console("kill @e[type=chest_minecart]")
+    rig.tick_n(2)
+    expect(mut rig, "heard", "puts 1 gone 1 held 0 odd 0")
+    // Without bit 16 the ledger's own log has none either.
+    expect(mut rig, "keep 2", "keeping 2")
+    rig.console("summon chest_minecart 6.5 -60 4.5")
+    rig.console("item replace entity @e[type=chest_minecart] container.2 with stick 5")
+    rig.tick_n(2)
+    expect(mut rig, "heard", "puts 2 gone 1 held 0 odd 0")
+    expect(mut rig, "keep 16", "keeping 16")
+    rig.console("item replace entity @e[type=chest_minecart] container.2 with stick 6")
+    rig.console("item replace entity Steve enderchest.8 with stick 6")
+    rig.tick_n(2)
+    expect(mut rig, "heard", "puts 2 gone 1 held 2 odd 0")
+    rig.console("kill @e[type=chest_minecart]")
+    rig.tick_n(2)
+    expect(mut rig, "heard", "puts 2 gone 2 held 2 odd 0")
+    // Every kind it doesn't have is refused.
+    for how in ["32", "63", "2147483647"] { expect(mut rig, "keep {how}", "failed -1") }
+}
+
+fn host_in(dir: String, replays: bool) -> PluginHost {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String(LEDGER), String(ELDER)], wasm: some(WasmConfig { allow_download: true }), fault_limit: 1, replays: replays }
+    settings.budgets.tick_ms = 500
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(plugin_id, problem) = n { panic("{plugin_id}: {why(problem, Locale.En)}") }
+    }
+    return host
+}
+
+// The run played back from its recording gives the same packets and lines, on however many workers.
+fn replay(dir: String) {
+    set_workers(case_workers())
+    let (vanilla, ready) = load_vanilla_data_for(host_in(dir.copy(), true))
+    var server = open_server_on(vanilla, Link.replay(read(join(dir.copy(), "run.log"))!)!, join(dir, "replay-{case_workers()}"), true, false)
+    server.install_plugins(ready)
+    let report = server.replay_all()
+    println("{case_workers()} workers: {report.to_string()}")
+    assert(report.same(), report.to_string())
+}
+
+fn started(dir: String, link: own Link, net: Net) -> Rig {
+    let (vanilla, ready) = load_vanilla_data_for(host_in(dir.copy(), false))
+    var server = open_server_on(vanilla, link, join(dir, "world"), true)
+    server.install_plugins(ready)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let steve = rig.join(String("Steve"))
+    assert(steve == 0)
+    rig.console("op Steve")
+    rig.console("gamerule spawn_mobs false")
+    rig.console("time set noon")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(steve)
+    rig.tick_n(5)
+    return rig
+}
+
+fn run(dir: String) {
+    let net = Net.new()!
+    var rig = started(dir.copy(), Link.record(net), net)
+    var book = Book { steve: inside(asked(mut rig, String("who")))[0].copy() }
+    rig.console("kill @e[type=!player]")
+    expect(mut rig, "keep 1", "keeping 1")
+    rig.tick_n(2)
+    let scenes: List<(str, fn(mut Rig, mut Book))> = [("clicks", click_scenes), ("leaving", leaving_scenes), ("machines", machine_scenes), ("frames", frame_scenes), ("refused", refused_scene), ("stands", stand_scenes), ("charges", charge_scenes), ("vehicles", vehicle_scenes), ("plugin", plugin_scenes), ("nether", nether_scene), ("unload", unload_scene)]
+    for (name, scene) in scenes {
+        scene(mut rig, mut book)
+        println("  {name}")
+    }
+    cleared(mut rig, mut book)
+    elder_scene(mut rig)
+    notices(mut rig)
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "run.log"), rig.server.take_log())!
+}
+
+// Takes the split world's hoppers out, so nothing moves on while it's looked at.
+fn unhoppered(rig: mut Rig) {
+    for x in [6, 1030] { rig.console("setblock {x} -59 6 air") }
+    rig.tick_n(30)
+}
+
+// In a split world the rows of both parts are whole and in order, and a reload lets go of none.
+fn split(dir: String) {
+    set_workers(case_workers())
+    let net = Net.new()!
+    var rig = started(dir, Link.live(net), net)
+    rig.server.set_clock(Timestamp { unix_ms: 1700000000000 })
+    rig.server.enable_live_actors()
+    let alex = rig.join(String("Alex"))
+    rig.console("op Alex")
+    rig.console("tp Alex 1024 -60 0")
+    rig.accept_pending(alex)
+    rig.tick_n(3)
+    assert(rig.server.live_actor_count() == 2, "the world didn't split")
+    var book = Book { steve: inside(asked(mut rig, String("who")))[0].copy() }
+    rig.console("kill @e[type=!player]")
+    expect(mut rig, "keep 1", "keeping 1")
+    rig.tick_n(2)
+    cleared(mut rig, mut book)
+    for x in [6, 1030] {
+        rig.console("summon chest_minecart {x}.5 -58 6.5 \{NoGravity:1b,Items:[\{Slot:3b,id:\"minecraft:diamond\",count:30\}]\}")
+        rig.console("setblock {x} -59 6 hopper[facing=down]")
+        rig.console("summon hopper_minecart {x}.5 -60 6.5 \{NoGravity:1b\}")
+        rig.console("summon armor_stand {x + 3}.5 -60 6.5 \{equipment:\{head:\{id:\"minecraft:pumpkin\",count:1\}\}\}")
+        rig.console("summon zombie {x + 3}.5 -60 9.5 \{PersistenceRequired:1b\}")
+    }
+    rig.tick_n(40)
+    unhoppered(mut rig)
+    let first = balanced(mut rig, mut book, "a split world", true)
+    assert(first.filter(|r| r.kind == "9").len() > 8, "a split world: {told_of(first)}")
+    let again = answer(mut rig, String("plugin reload ledger"))
+    assert(again.contains("ready to reload"), again)
+    var swapped = false
+    for _ in 0..600 {
+        if swapped { break }
+        rig.wait_step()
+        rig.tick()
+        if let driver = mut rig.server.driver.value {
+            for n in driver.host.take_notices() {
+                if let Notice.Reloaded(_, _, _, _, _) = n { swapped = true }
+                if let Notice.Faulted(f) = n { panic("fault {f.plugin} {f.handler}: {f.message}") }
+            }
+        }
+    }
+    assert(swapped, "it never reloaded")
+    rig.console("execute as @e[type=armor_stand] run item replace entity @s armor.head with leather_helmet")
+    rig.console("execute at Alex run summon tnt 1033.5 -60 6.5 \{fuse:1\}")
+    for x in [6, 1030] { rig.console("setblock {x} -59 6 hopper[facing=down]") }
+    rig.tick_n(40)
+    unhoppered(mut rig)
+    let later = balanced(mut rig, mut book, "after a reload", true)
+    has(told_of(later), ["5:1xpumpkin>1xleather_helmet c3", "c19"], "after a reload")
+    assert(later.filter(|r| r.kind == "8" and r.entity == "minecraft:armor_stand").len() == 1, "the far stand: {told_of(later, "8")}")
+    notices(mut rig)
+    stopped(mut rig)
+}
+
+pub fn main() {
+    // A native library stays loaded till its process exits, so each run is a child of its own.
+    if let dir = variable("CALCITE_HELD_DIR") {
+        write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.ledger]\ngrant = [\"events\", \"action_audit\", \"world_write\", \"console\"]\n[plugins.elder]\ngrant = [\"action_audit\", \"world_write\"]\n")!
+        run(dir)
+        return
+    }
+    if let dir = variable("CALCITE_HELD_SPLIT") {
+        split(dir)
+        return
+    }
+    if let dir = variable("CALCITE_HELD_REPLAY") {
+        replay(dir)
+        return
+    }
+    let prebuilt = variable("CALCITE_HELD_FIXTURES")
+    let publish = "CALCITE_BUILD_HELD_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, [LEDGER, ELDER]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), LEDGER, String(LEDGER_CODE), CAPABILITIES, runtime == "wasm", "1.27"), "building ledger needs calx")
+            assert(build_plugin(dir.copy(), ELDER, String(ELDER_CODE), CAPABILITIES, runtime == "wasm", "1.11"), "building elder needs calx")
+        }
+        if not published(dir.copy(), publish, runtime) {
+            run_child("plugin_held_changes", "CALCITE_HELD_DIR", dir.copy(), true)
+            for workers in [1usize, 4usize] { run_child_on("plugin_held_changes", "CALCITE_HELD_REPLAY", dir.copy(), workers, true) }
+            let apart = temp_dir()!
+            copy_dir_all(join(dir.copy(), "plugins"), join(apart.copy(), "plugins"))!
+            remove_dir_all(dir)!
+            run_child_on("plugin_held_changes", "CALCITE_HELD_SPLIT", apart, 4, false)
+            println("{runtime} held changes checked")
+        }
+    }
+    println("ok")
+}
