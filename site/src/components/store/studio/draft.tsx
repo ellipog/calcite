@@ -23,7 +23,6 @@ import {
 	isDirty,
 	linesOf,
 	listOf,
-
 	NAME_MAX,
 	refusedField,
 	revertEdits,
