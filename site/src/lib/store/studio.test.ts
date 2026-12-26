@@ -64,7 +64,7 @@ import {
 	publisherName,
 	refusedField,
 	refusedProfileField,
-	removeDraft,
+	removeProject,
 	RESERVED_IDS,
 	runCropSave,
 	saveDraft,
@@ -75,6 +75,7 @@ import {
 	tomlString,
 	uploadBundle,
 	uploads,
+	withdrawUpload,
 	type Draft,
 	type MediaItem,
 	type Upload,
@@ -139,7 +140,8 @@ const STUDIO = {
 	opened: new Map<string, Draft>(),
 	openDraft: async () => {},
 	saveDraft: async (x: Draft) => x,
-	removeDraft: async () => {},
+	removeProject: async () => true as const,
+	withdraw: async () => {},
 	profile: emptyProfile(),
 	saveProfile: async () => {},
 	reload: async () => {},
@@ -751,7 +753,7 @@ test('an opened draft is read again once the list has another', () => {
 	assert.equal(wholeOf(null, opened), null, 'deleted');
 });
 
-test('a new draft goes up with its kind, an edit with its revision, and empty fields clear', async () => {
+test('a new draft goes up with its kind, an edit with its revision too, and empty fields clear', async () => {
 	const fresh = draft({ homepage: ' ', description: '  ', authors: [] });
 	const body = fieldsOf(fresh);
 	assert.equal(body.kind, 'plugin');
@@ -763,7 +765,7 @@ test('a new draft goes up with its kind, an edit with its revision, and empty fi
 	const edited = draft({ revision: 2, port: true, authors: ['Ann', 'Bo'] });
 	const edit = fieldsOf(edited);
 	assert.equal(edit.revision, 2);
-	assert.equal('kind' in edit, false);
+	assert.equal(edit.kind, 'port');
 	assert.equal(edit.authors, 'Ann, Bo');
 
 	const sent = fake([{ project: { id: 'teacup', revision: 1, updated: NOW, kind: 'plugin', name: 'Teacup', summary: 'Tea.' } }]);
@@ -778,9 +780,16 @@ test('a new draft goes up with its kind, an edit with its revision, and empty fi
 	fake([{ error: 'revision_conflict', message: 'The draft changed since this page loaded it' }], 409);
 	await assert.rejects(saveDraft('tok', edited), (e) => e instanceof ApiError && e.code === 'revision_conflict');
 	const removed = fake([{ removed: true }]);
-	await removeDraft('tok', 'teacup');
+	await removeProject('tok', 'teacup');
 	assert.equal(removed[0].url, '/api/v1/projects/teacup');
 	assert.equal(removed[0].init.method, 'DELETE');
+	const taken = fake([{ withdrawn: true }]);
+	await withdrawUpload('tok', 'a'.repeat(64));
+	assert.equal(taken[0].url, `/api/v1/uploads/${'a'.repeat(64)}`);
+	assert.equal(taken[0].init.method, 'DELETE');
+	assert.equal((taken[0].init.headers as Record<string, string>)['X-Form-Token'], 'tok');
+	fake([{ error: 'decided', message: 'This release has been reviewed' }], 409);
+	await assert.rejects(withdrawUpload('tok', 'a'.repeat(64)), (e) => e instanceof ApiError && e.code === 'decided');
 });
 
 test('the profile comes from the directory as text', async () => {
@@ -878,7 +887,10 @@ test('a creator key shows when it was made, and an upload a short hash', () => {
 	const key = renderToStaticMarkup(createElement(StudioContext.Provider, { value: STUDIO }, createElement(KeyRow, { k: { id: 'k'.repeat(43), created: 60 }, reload: async () => {} })));
 	assert.ok(!key.includes('k'.repeat(43)), key);
 	assert.ok(key.includes('Jan 1, 1970, 00:01 UTC'), key);
-	const row = renderToStaticMarkup(createElement(ReleaseRow, { u: upload({ sha256: 'c'.repeat(64) }), name: 'Teacup' }));
+	const shown = (u: Upload) => renderToStaticMarkup(createElement(StudioContext.Provider, { value: STUDIO }, createElement(ReleaseRow, { u, name: 'Teacup' })));
+	const row = shown(upload({ sha256: 'c'.repeat(64) }));
+	assert.ok(row.includes('>Withdraw</button>'), row);
+	for (const state of ['approved', 'rejected'] as const) assert.ok(!shown(upload({ state })).includes('Withdraw'), state);
 	assert.ok(row.includes(`<summary><code>${'c'.repeat(12)}</code></summary>`), row);
 	assert.ok(!row.includes(`<code>${'c'.repeat(64)}</code>`), row);
 	assert.ok(row.includes('Teacup v1.0.0'), row);

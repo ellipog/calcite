@@ -66,11 +66,26 @@ pub enum ToShow {
     Act(Uuid, String, Uuid?, Tag, fn(mut Host, Uuid, String, Uuid?, Tag))
 }
 
-/// Something the plugin asked for outside where the server doesn't take it, as somebody logs in. The next tick asks.
-enum Late {
-    Web(List<u8>)
-    Hash(List<u8>)
-    Socket(u32, String)
+/// Something the plugin asked for outside where the server doesn't take it, as somebody logs in. The next tick asks. It
+/// comes with the function that does: what a plugin's code can reach is what its bundle asks the server's owner for, and
+/// one that only fetches a page has no business with sockets.
+struct Late {
+    asks: fn(Host, List<u8>, u32) -> u64 ! AbiError
+    what: List<u8>
+    kind: u32 = 0
+    is_socket: bool = false
+}
+
+fn asks_web(h: Host, request: List<u8>, _kind: u32) -> u64 ! AbiError {
+    return (try h.ctx().async_http(request, HTTP_CALLBACK)).raw
+}
+
+fn asks_hash(h: Host, request: List<u8>, _kind: u32) -> u64 ! AbiError {
+    return (try h.ctx().async_hash(request, HTTP_CALLBACK)).raw
+}
+
+fn asks_socket(h: Host, address: List<u8>, kind: u32) -> u64 ! AbiError {
+    return (try h.ctx().async_socket(kind, String.from_utf8(address.copy()) ?? String(), SOCKET_CALLBACK)).raw
 }
 
 // A port, and the connections that came to it which the plugin hasn't taken.
@@ -445,15 +460,6 @@ impl Host {
         return self.never_started
     }
 
-    fn start_late(self, what: Late) -> u64 ! AbiError {
-        let op = match what {
-            Web(ask) => try self.ctx().async_http(ask, HTTP_CALLBACK),
-            Hash(ask) => try self.ctx().async_hash(ask, HTTP_CALLBACK),
-            Socket(kind, address) => try self.ctx().async_socket(kind, address, SOCKET_CALLBACK),
-        }
-        return op.raw
-    }
-
     // Asks for what couldn't be asked for before.
     fn ask_late(mut self) {
         if self.late.is_empty() {
@@ -462,7 +468,7 @@ impl Host {
         let all = self.late.copy()
         self.late.clear()
         for (number, what) in all {
-            match self.start_late(what) {
+            match (what.asks)(self, what.what, what.kind) {
                 ok(op) => {
                     self.late_ops.insert(number, op)
                     self.late_numbers.insert(op, number)
@@ -471,7 +477,7 @@ impl Host {
                     // Somebody is logging in still, so it waits for the tick.
                     if e.code == STATUS_WRONG_SCOPE or e.code == STATUS_WRONG_PHASE {
                         self.late.push((number, what.copy()))
-                    } else if let Socket(_, _) = what {
+                    } else if what.is_socket {
                         self.sockets.insert(number, [SocketNews.Ended("the server refused the connection: {e.name()}")])
                     } else {
                         self.answers.insert(number, HttpResult.Failed(HttpFailure.Failed("the server refused the request: {e.name()}")))
@@ -1255,7 +1261,7 @@ impl Host {
         let request = to_bytes(Tag.Compound(fields))
         return match self.ctx().async_hash(request, HTTP_CALLBACK) {
             ok(op) => some(i64.wrap(op.raw)),
-            err(e) => if e.code == STATUS_WRONG_PHASE { some(self.ask_later(Late.Hash(request))) } else { none },
+            err(e) => if e.code == STATUS_WRONG_PHASE { some(self.ask_later(Late { asks: asks_hash, what: request })) } else { none },
         }
     }
 
@@ -1285,7 +1291,7 @@ impl Host {
             ok(op) => return i64.wrap(op.raw),
             err(e) => {
                 if e.code == STATUS_WRONG_PHASE {
-                    return self.ask_later(Late.Web(packed))
+                    return self.ask_later(Late { asks: asks_web, what: packed })
                 }
                 self.never_started -= 1
                 self.answers.insert(self.never_started, HttpResult.Failed(HttpFailure.Failed("the server refused the request: {e.name()}")))
@@ -1370,7 +1376,7 @@ impl Host {
             },
             err(e) => {
                 if e.code == STATUS_WRONG_SCOPE {
-                    let number = self.ask_later(Late.Socket(kind, address.copy()))
+                    let number = self.ask_later(Late { asks: asks_socket, what: address.to_bytes(), kind: kind, is_socket: true })
                     self.sockets.insert(number, [])
                     return number
                 }

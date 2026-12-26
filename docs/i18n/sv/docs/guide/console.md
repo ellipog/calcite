@@ -62,6 +62,7 @@ Calcites egna kommandon kommer efter vanillas. `gmc` och liknande, `flyspeed`, `
 | `pregen ...` | Genererar ett område i förväg ([Förgenerera chunkar](../pregen.md)) |
 | `restart`, `restart transfer`, `restart into <path>` | Startar om servern, och spelarna förblir anslutna där det går. Bara konsolen kan använda `restart into`, och RCON med `restart-into-from-rcon=true` ([Hot restart](../hosting.md#hot-restarts)) |
 | `update [check\|rollback\|<tag>] [--plugins] [--force]` | Installerar den senaste versionen för samma Minecraft-version, säger om det finns en, eller går tillbaka till versionen före ([Uppdateringar och uppgraderingar](configuration.md#updates-and-upgrades)) |
+| `update channel [release\|nightly]` | Säger om servern följer nightlyer eller stabila versioner, eller byter |
 | `upgrade [check\|<version>] [--no-backup] [--no-plugins] [--force]` | Går över till en nyare Minecraft-version, eller listar de nyare ([Uppdateringar och uppgraderingar](configuration.md#updates-and-upgrades)) |
 | `quarantine list`, `quarantine release <id>` | Listar det som kraschade servern och hålls borta från världen, eller släpper tillbaka en sak ([Karantän](../hosting.md#the-crash-report-and-the-quarantine)) |
 | `plugin ...` | Hittar, installerar, uppdaterar, tar bort och läser in pluginer på nytt ([Installera pluginer](installing-plugins.md)) |
