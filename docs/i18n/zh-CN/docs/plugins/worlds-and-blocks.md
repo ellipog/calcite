@@ -190,7 +190,7 @@ fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
 | `world_set_pvp(world, enabled)` | 玩家在该世界中能否互相伤害。 | `stale_handle`。 |
 | `world_set_spawning(world, enabled)` | 生物是否在该世界中生成。 | `stale_handle`。 |
 | `world_set_difficulty(world, difficulty)` | 0 为和平，1 为简单，2 为普通，3 为困难。 | 其他数字返回 `bad_argument`。 |
-| `world_set_time(world, ticks)` | 设置该世界的默认时钟。 | 刻数为负时返回 `bad_argument`。世界没有时钟时返回 `unsupported`。 |
+| `world_set_time(world, ticks)` | 设置该世界的默认时钟。此后该世界有自己的时间，在其中运行的 `/time` 也会改变它。 | 刻数为负时返回 `bad_argument`。世界没有时钟时返回 `unsupported`。 |
 | `world_set_weather(world, weather, ticks)` | 0 为晴天，1 为下雨，2 为雷暴，持续指定的时长。会触发 `"weather_change"`。 | 其他数字，或时长小于 1 时返回 `bad_argument`。世界没有天气时返回 `unsupported`。 |
 
 ## 在传送前查看某个地点 {#looking-at-a-place-before-a-teleport}
