@@ -5681,9 +5681,10 @@ impl WeatherTurn {
             }
             self.loan = some(level.value.take_terrain_trial())
             // Border chunks put other owners' chunks in this view, which their letters can change
-            // at the barrier, so the view is kept only while the plan's level revisions are too.
-            self.view_ready = not self.loan!.has_writes()
-            self.dirty_only = false
+            // at the barrier. When neither the loan nor the level's weather chunk writes modified
+            // the chunk, the view stays ready; otherwise it refreshes only dirty chunks next tick.
+            self.view_ready = not self.loan!.has_writes() and not level.value.has_weather_written()
+            self.dirty_only = not self.view_ready
         }
     }
 }
@@ -5780,11 +5781,9 @@ struct WeatherPlan {
     // Each chunk a worker could run, by its packed place, to its index in `admission`.
     admission_indices: Map<i64, usize> = Map<i64, usize>()
     // The admissions to check again this tick: new chunks and those whose halos had a readiness
-    // flip. With `carried`, the new admissions a changed ticking list is routed into, it's kept
-    // between ticks for its room.
+    // flip, kept between ticks for its room.
     recheck: List<usize> = []
-    carried: List<WeatherAdmission> = []
-    // Incremental dirty keys for `refresh_weather_loan_dirty` when dispatch didn't change.
+    // Incremental dirty keys for `refresh_weather_loan_dirty` when the dirty log did not overflow.
     incremental_dirty: List<i64>? = none
     // How many admissions the last `prepare` checked, and its nanoseconds routing, checking and
     // dispatching, for the audit.
@@ -5794,6 +5793,16 @@ struct WeatherPlan {
     border: usize = 0
     missing: usize = 0
     no_owner: usize = 0
+}
+
+fn hot_x_lower_bound(hot_by_x: List<(i32, usize)>, lo_x: i32) -> usize {
+    var lo: usize = 0
+    var hi = hot_by_x.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if hot_by_x[mid].0 < lo_x { lo = mid + 1 } else { hi = mid }
+    }
+    return lo
 }
 
 fn route_key(route: WeatherRoute) -> (u8, usize) {
@@ -5849,10 +5858,14 @@ impl WeatherPlan {
         var old = List<WeatherTurn>()
         while let turn = self.turns.pop() { old.push(turn) }
         for owner in owners.value.regions_in(d) {
-            var turn = if let i = old.position(|t| t.owner == owner) { old.swap_remove(i) } else { WeatherTurn { owner: owner } }
-            turn.membership_changed = true
-            turn.dirty_only = false
-            self.turns.push(turn)
+            if let i = old.position(|t| t.owner == owner) {
+                self.turns.push(old.swap_remove(i))
+            } else {
+                var turn = WeatherTurn { owner: owner }
+                turn.membership_changed = true
+                turn.dirty_only = false
+                self.turns.push(turn)
+            }
         }
         self.owners = some(owners)
     }
@@ -5916,15 +5929,19 @@ impl WeatherPlan {
         let flips_known = if let kept = readiness { kept.complete } else { false }
         self.checked = 0
         self.steps = (0, 0, 0)
-        if not routes_changed and flips_known and readiness!.changes.is_empty() and self.revisions == some(revisions) { return true }
+        if not routes_changed and flips_known and readiness!.changes.is_empty() and self.revisions == some(revisions) {
+            self.incremental_dirty = some([])
+            return true
+        }
         let config_changed = self.revisions != none and self.revisions!.3 != revisions.3
         // Whether a chunk is ready reads only the level, so it's carried across new owners too.
         let check_all = config_changed or not flips_known or self.ticking == none
         let same_owners = self.owner_revision == owner_revision
         if routes_changed {
             var slots = OpenHashMap<u32, usize>()
-            for i in 0..self.turns.len() { slots.insert(self.turns[i].owner, i) }
-            self.carried.clear()
+            var slots_ready = false
+            var next_admission = List<WeatherAdmission>()
+            next_admission.reserve(ticking.value.len())
             for pos in ticking.value {
                 var carried = WeatherAdmission { route: WeatherRoute.NoOwner, queued: not check_all }
                 var kept_route = false
@@ -5938,23 +5955,28 @@ impl WeatherPlan {
                         }
                     }
                 }
-                if not kept_route { carried.route = WeatherAdmission.resolve_route(d, pos, owners.value, slots) }
+                if not kept_route {
+                    if not slots_ready {
+                        for i in 0..self.turns.len() { slots.insert(self.turns[i].owner, i) }
+                        slots_ready = true
+                    }
+                    carried.route = WeatherAdmission.resolve_route(d, pos, owners.value, slots)
+                }
                 if let WeatherRoute.NoOwner = carried.route {
                     carried.ready = false
                     carried.queued = false
                 }
-                self.carried.push(carried)
+                next_admission.push(carried)
             }
-            self.admission.clear()
+            self.admission = next_admission
             self.admission_indices.clear()
             self.recheck.clear()
-            for (i, carried) in self.carried.enumerate() {
+            for (i, carried) in self.admission.enumerate() {
                 match carried.route {
                     WeatherRoute.NoOwner => {},
                     _ => { self.admission_indices.insert(ticking.value[i].pack(), i) },
                 }
                 if carried.queued { self.recheck.push(i) }
-                self.admission.push(WeatherAdmission { route: carried.route, ready: carried.ready, queued: carried.queued })
             }
         }
         let routed = unsafe { Instant.now() }
@@ -5978,28 +6000,17 @@ impl WeatherPlan {
         }
         let checked = unsafe { Instant.now() }
         var used_incremental_dirty = false
-        if not dispatch_changed and not config_changed and self.revisions != none and self.revisions!.1 == revisions.1 and self.last_weather_seq > 0u64 and self.revisions!.4 != revisions.4 {
-            let (dirty, overflowed) = level.weather_dirty_since(self.last_weather_seq)
+        var dirty_keys = List<i64>()
+        if not config_changed and self.revisions != none {
+            let (dirty, overflowed) = if self.revisions!.4 == revisions.4 and self.revisions!.1 == revisions.1 {
+                (List<i64>(), false)
+            } else {
+                level.weather_dirty_since(self.last_weather_seq)
+            }
             if not overflowed {
                 used_incremental_dirty = true
-                for turn in mut self.turns {
-                    var hit = false
-                    for dk in dirty {
-                        if turn.keys.contains(dk) {
-                            hit = true
-                            break
-                        }
-                    }
-                    if hit {
-                        if turn.view_ready {
-                            turn.dirty_only = true
-                        }
-                        turn.view_ready = false
-                    }
-                }
-                if not dirty.is_empty() {
-                    self.incremental_dirty = some(dirty)
-                }
+                dirty_keys = dirty
+                self.incremental_dirty = some(dirty_keys.copy())
             }
         }
         if not used_incremental_dirty {
@@ -6008,12 +6019,21 @@ impl WeatherPlan {
                 turn.dirty_only = false
                 if config_changed { turn.level = none }
             }
+        } else if not dispatch_changed and not dirty_keys.is_empty() {
+            for turn in mut self.turns {
+                if not turn.view_ready { continue }
+                for dk in dirty_keys {
+                    if turn.keys.contains(dk) {
+                        turn.dirty_only = true
+                        turn.view_ready = false
+                        break
+                    }
+                }
+            }
         }
         if dispatch_changed {
-            self.incremental_dirty = none
             for turn in mut self.turns {
                 turn.next.clear()
-                turn.dirty_only = false
             }
             self.undispatched.clear()
             self.fallback = 0
@@ -6031,9 +6051,20 @@ impl WeatherPlan {
                 self.route_chunk(pos, target)
             }
             // A turn given the chunks it had, in their order, keeps its halo keys and its view's
-            // membership.
+            // membership, refreshing only dirty chunks when the dirty log did not overflow.
             for turn in mut self.turns {
-                if same_chunks(turn.next, turn.chunks) { continue }
+                if same_chunks(turn.next, turn.chunks) {
+                    if used_incremental_dirty and turn.view_ready and not dirty_keys.is_empty() {
+                        for dk in dirty_keys {
+                            if turn.keys.contains(dk) {
+                                turn.dirty_only = true
+                                turn.view_ready = false
+                                break
+                            }
+                        }
+                    }
+                    continue
+                }
                 turn.chunks.clear()
                 for pos in turn.next { turn.chunks.push(pos) }
                 turn.keys.clear()
@@ -6044,6 +6075,7 @@ impl WeatherPlan {
                 }
                 turn.membership_changed = true
                 turn.dirty_only = false
+                turn.view_ready = false
             }
         }
         self.steps = (routed.nanos_since(start), checked.nanos_since(routed), unsafe { Instant.now() }.nanos_since(checked))
@@ -8283,6 +8315,7 @@ struct SpawnMakingFacts {
     mobs: Shared<MobFacts>?
     blocking: List<Aabb>
     hard: List<Aabb>
+    chickens: List<FreeChicken> = []
 }
 
 // The item stacks the entity tag `tag` holds as vanilla's codecs read them and write them
@@ -8685,6 +8718,29 @@ impl Making for MobMaking {
                     chosen = some(c)
                 }
             }
+        } else if let shared = self.spawn_facts {
+            for c in shared.value.chickens {
+                if not c.found_by(near) {
+                    continue
+                }
+                var taken = false
+                for (br, bv) in self.boarded {
+                    if bv == c.id and br >= 0 {
+                        taken = true
+                        break
+                    }
+                }
+                if taken {
+                    continue
+                }
+                if let best = chosen {
+                    if c.before(best) {
+                        chosen = some(c)
+                    }
+                } else {
+                    chosen = some(c)
+                }
+            }
         } else {
             for c in self.chickens {
                 if not c.found_by(near) {
@@ -8719,6 +8775,14 @@ impl Making for MobMaking {
                     continue
                 }
                 c.at = es.list.section_len(c.key) + i
+            } else if let shared = self.spawn_facts {
+                var base: usize = 0
+                for existing in shared.value.chickens {
+                    if existing.key == c.key and existing.at + 1 > base {
+                        base = existing.at + 1
+                    }
+                }
+                c.at = base + i
             } else {
                 var base: usize = 0
                 for existing in self.chickens {
@@ -23290,15 +23354,34 @@ impl Network {
 
     fn drain_fluid_ticks<R: FluidRules, const ROUTED: usize>(mut self, d: usize, rules: mut R) {
         let watery = self.cached_watery_biomes()
+        if ROUTED != FLUID_VANILLA {
+            loop {
+                self.maps_to(d, watery.copy())
+                let navigation = self.begin_block_navigation(d)
+                let stepped = self.levels[d].step_fluid_tick_with<R, ROUTED>(mut rules)
+                _ = self.end_block_navigation(d, navigation)
+                self.maps_back(d)
+                if not stepped { break }
+                self.flush_level_work(d)
+            }
+            return
+        }
+        self.maps_to(d, watery.copy())
+        var navigation = self.begin_block_navigation(d)
         loop {
-            self.maps_to(d, watery.copy())
-            let navigation = self.begin_block_navigation(d)
             let stepped = self.levels[d].step_fluid_tick_with<R, ROUTED>(mut rules)
+            if not stepped { break }
+            if not self.levels[d].has_drops() and not self.levels[d].has_events() and not self.levels[d].queue.waiting() {
+                continue
+            }
             _ = self.end_block_navigation(d, navigation)
             self.maps_back(d)
-            if not stepped { break }
             self.flush_level_work(d)
+            self.maps_to(d, watery.copy())
+            navigation = self.begin_block_navigation(d)
         }
+        _ = self.end_block_navigation(d, navigation)
+        self.maps_back(d)
     }
 
     fn track_level_block_changes(mut self, d: usize, has_players: bool, has_mobs: bool) {
@@ -29601,10 +29684,52 @@ impl Network {
             return
         }
         let order = self.levels[d].take_broadcast_order()
+        var hot_by_x = List<(i32, usize)>()
+        var max_hot_r = 0i32
+        let use_hot_index = all_hot and hot_slots.len() > 8usize
+        if use_hot_index {
+            hot_by_x.reserve(hot_slots.len())
+            for i in hot_slots {
+                let ph = self.player_hot[i]
+                let r = ph.sender_view + 2
+                if r > max_hot_r { max_hot_r = r }
+                hot_by_x.push((ph.sender_cx, i))
+            }
+            hot_by_x.sort_by(|a, b| a.0.cmp(b.0))
+        }
         var light_watched = OpenHashSet<i64>()
         if has_lights {
             for pos in self.levels[d].sendable_light_chunks() {
                 if all_hot and (pos.x < min_cx or pos.x > max_cx or pos.z < min_cz or pos.z > max_cz) {
+                    continue
+                }
+                if use_hot_index {
+                    let hi_x = pos.x + max_hot_r
+                    var k_idx = hot_x_lower_bound(hot_by_x, pos.x - max_hot_r)
+                    while k_idx < hot_by_x.len() and hot_by_x[k_idx].0 <= hi_x {
+                        let i = hot_by_x[k_idx].1
+                        let ph = self.player_hot[i]
+                        if ph.valid and ph.sender_all_sent {
+                            let dx2 = i64(max(0, (pos.x - ph.sender_cx).abs() - 2))
+                            let dz2 = i64(max(0, (pos.z - ph.sender_cz).abs() - 2))
+                            let v2 = i64(ph.sender_view) * i64(ph.sender_view)
+                            if dx2 * dx2 + dz2 * dz2 < v2 {
+                                let dx1 = i64(max(0, (pos.x - ph.sender_cx).abs() - 1))
+                                let dz1 = i64(max(0, (pos.z - ph.sender_cz).abs() - 1))
+                                if dx1 * dx1 + dz1 * dz1 >= v2 {
+                                    light_watched.insert(pos.pack())
+                                    break
+                                }
+                            }
+                        } else if let cx_cb_20204 = self.connections[i] {
+                            let c = cx_cb_20204.value else panic("empty conn")
+                            if self.on_tracked_border(c, pos) {
+                                light_watched.insert(pos.pack())
+                                break
+                            }
+                        }
+                        k_idx += 1
+                    }
                     continue
                 }
                 for i in hot_slots {
@@ -29642,6 +29767,31 @@ impl Network {
         if has_blocks {
             for pos in self.levels[d].sendable_broadcast_chunks() {
                 if all_hot and (pos.x < min_cx or pos.x > max_cx or pos.z < min_cz or pos.z > max_cz) {
+                    continue
+                }
+                if use_hot_index {
+                    let hi_x = pos.x + max_hot_r
+                    var k_idx = hot_x_lower_bound(hot_by_x, pos.x - max_hot_r)
+                    while k_idx < hot_by_x.len() and hot_by_x[k_idx].0 <= hi_x {
+                        let i = hot_by_x[k_idx].1
+                        let ph = self.player_hot[i]
+                        if ph.valid and ph.sender_all_sent {
+                            let dx2 = i64(max(0, (pos.x - ph.sender_cx).abs() - 2))
+                            let dz2 = i64(max(0, (pos.z - ph.sender_cz).abs() - 2))
+                            let v2 = i64(ph.sender_view) * i64(ph.sender_view)
+                            if dx2 * dx2 + dz2 * dz2 < v2 {
+                                watched.insert(pos.pack())
+                                break
+                            }
+                        } else if let cx_cb_20219 = self.connections[i] {
+                            let c = cx_cb_20219.value else panic("empty conn")
+                            if self.chunk_tracked(c, pos) {
+                                watched.insert(pos.pack())
+                                break
+                            }
+                        }
+                        k_idx += 1
+                    }
                     continue
                 }
                 for i in hot_slots {
@@ -29708,14 +29858,36 @@ impl Network {
             changes_of[k].push(i)
         }
         for k in order {
-            if let idx = light_of.get(k) {
-                if let lc = light_slots[idx].take() {
-                    self.broadcast_light_change(lc, players)
+            if use_hot_index and (light_of.contains(k) or changes_of.contains(k)) {
+                let pos = forced_chunk(k)
+                let hi_x = pos.x + max_hot_r
+                var filtered = List<usize>()
+                var k_idx = hot_x_lower_bound(hot_by_x, pos.x - max_hot_r)
+                while k_idx < hot_by_x.len() and hot_by_x[k_idx].0 <= hi_x {
+                    filtered.push(hot_by_x[k_idx].1)
+                    k_idx += 1
                 }
-            }
-            if let at = changes_of.find(k) {
-                for i in at {
-                    self.broadcast_block_change(changes[i], players)
+                filtered.sort()
+                if let idx = light_of.get(k) {
+                    if let lc = light_slots[idx].take() {
+                        self.broadcast_light_change(lc, filtered)
+                    }
+                }
+                if let at = changes_of.find(k) {
+                    for i in at {
+                        self.broadcast_block_change(changes[i], filtered)
+                    }
+                }
+            } else {
+                if let idx = light_of.get(k) {
+                    if let lc = light_slots[idx].take() {
+                        self.broadcast_light_change(lc, players)
+                    }
+                }
+                if let at = changes_of.find(k) {
+                    for i in at {
+                        self.broadcast_block_change(changes[i], players)
+                    }
                 }
             }
         }
@@ -31116,8 +31288,7 @@ impl Network {
         }
         self.spawn_phases.group += lap(ph, mut mark)
         maker.blocking.extend(es.list.blocking())
-        let facts = Shared(SpawnMakingFacts { living: self.shared_living_facts(), mobs: self.shared_mob_facts(), blocking: maker.blocking, hard: es.list.hard_boxes() })
-        maker.chickens = es.list.free_chickens()
+        let facts = Shared(SpawnMakingFacts { living: self.shared_living_facts(), mobs: self.shared_mob_facts(), blocking: maker.blocking, hard: es.list.hard_boxes(), chickens: es.list.free_chickens() })
         self.spawn_phases.facts += lap(ph, mut mark)
         while self.spawn_views.len() <= d {
             self.spawn_views.push(List<Box<Level>>())
@@ -31143,7 +31314,7 @@ impl Network {
             }
             let id = regions.value.ids[slot]
             let seeds = regions.value.spawn_seeds.remove(id) ?? seed_base.fork(id)
-            let local = MobMaking { kinds: maker.kinds.copy(), spawn_facts: some(facts.copy()), ids: IdBlock.stride(last, slot, groups.len()), seeds: seeds, now: maker.now, loot: maker.loot.copy(), chickens: maker.chickens.copy(), dimension: maker.dimension.copy(), moon: maker.moon, peaceful: maker.peaceful }
+            let local = MobMaking { kinds: maker.kinds.copy(), spawn_facts: some(facts.copy()), ids: IdBlock.stride(last, slot, groups.len()), seeds: seeds, now: maker.now, loot: maker.loot.copy(), dimension: maker.dimension.copy(), moon: maker.moon, peaceful: maker.peaceful }
             var view = self.spawn_views[d].pop() ?? Box(Level.new(0, 0))
             let stale = view.value.take_stale_terrain(terrain)
             self.levels[d].spawn_view(mut view, terrain, inputs, id)
@@ -31214,11 +31385,10 @@ impl Network {
                 while let turn = ready.pop() { parked.push(turn) }
                 parked.sort_by(|a, b| b.slot.cmp(a.slot))
             }
-            // Publish staged reads in the original wave and slot order.
-            var next = List<SpawnTurn>()
+            // Publish each parked turn's staged reads and cuts in slot order before resuming asks.
             while let pending = parked.pop() {
                 var turn = pending
-                if let (end, x, z, keys) = turn.read_cuts.pop_first() {
+                while let (end, x, z, keys) = turn.read_cuts.pop_first() {
                     if ph {
                         self.spawn_phases.cuts += 1
                         self.spawn_phases.staged += end - turn.read_cursor
@@ -31229,8 +31399,6 @@ impl Network {
                     self.spawn_phases.replay += lap(ph, mut mark)
                     turn.read_cursor = end
                     local += 1
-                    next.push(turn)
-                    continue
                 }
                 if ph { self.spawn_phases.staged += turn.reads.len() - turn.read_cursor }
                 self.levels[d].accept_spawn_reads(turn.reads, turn.read_cursor, turn.reads.len())
@@ -31256,8 +31424,6 @@ impl Network {
                     completed.push(turn)
                 }
             }
-            next.reverse()
-            parked = next
         }
         self.spawn_phases.publish += lap(ph, mut mark)
         if audit {
@@ -32679,6 +32845,10 @@ impl Network {
             }
         }
         let id = self.world.dims[d].id.to_string()
+        let standing_sorted = standing.len() > 8usize
+        if standing_sorted {
+            standing.sort_by(|a, b| a.0.total_cmp(b.0))
+        }
         return TickPlace {
             darken: self.world.dims[d].sky_darken,
             everyone: everyone,
@@ -32686,6 +32856,7 @@ impl Network {
             bright: self.world.dims[d].bright_outside(),
             dark: self.world.dims[d].dark_outside(),
             players: standing,
+            players_sorted_x: standing_sorted,
             player_boxes: unspectating_boxes,
             unspectating: unspectating,
             arrows: arrows,
@@ -177067,14 +177238,65 @@ fn weather_plan_keeps_the_turns_of_owners_that_stay() {
     assert(plan.turns.len() == next.len())
     var kept_home = false
     for (i, turn) in plan.turns.enumerate() {
-        assert(turn.owner == next[i] and turn.membership_changed)
-        // A kept turn has its own owner's view and loan; a new one has neither.
         let kept = first.contains(turn.owner)
+        assert(turn.owner == next[i] and turn.membership_changed == not kept)
+        // A kept turn has its own owner's view and loan; a new one has neither.
         assert((turn.level != none) == kept and (turn.loan != none) == kept)
         if let loan = turn.loan { assert(loan.owner_id() == turn.owner) }
         if turn.owner == home { kept_home = kept }
     }
     assert(kept_home)
+}
+
+@test
+fn weather_plan_kept_owner_refreshes_only_dirty_halo() {
+    let net = Net.new()!
+    let (network, _, _) = connected_server(net)
+    var server = network
+    server.enable_live_actors()
+    let near = Placed { player: 1, dim: 0, x: 0, z: 0, simulation: 2 }
+    let far = Placed { player: 2, dim: 0, x: 64, z: 0, simulation: 2 }
+    _ = server.regions.barrier_with_tickets([near, far], [])
+    let home = server.regions.work_owners().of(0, 0, 0)
+    let kept_pos = ChunkPos { x: 0, z: 0 }
+    let halo_pos = ChunkPos { x: 1, z: 0 }
+    var level = Level.new(0, 0)
+    for x in -1..2 {
+        for z in -1..2 { level.make_weather_ready_for_test(ChunkPos { x: x, z: z }, true) }
+    }
+    level.track_weather_chunks()
+    var plan = WeatherPlan {}
+    plan.adopt_owners(0, Shared(server.regions.work_owners()))
+    let list1: List<ChunkPos> = [kept_pos, ChunkPos { x: 64, z: 0 }]
+    let ticking1 = Shared(list1)
+    _ = plan.prepare(0, 1u64, Shared(server.regions.work_owners()), ticking1, level, none)
+    // Simulate a completed clean turn for the kept owner.
+    for turn in mut plan.turns {
+        if turn.owner == home {
+            assert(turn.chunks == [kept_pos])
+            turn.membership_changed = false
+            turn.view_ready = true
+            turn.dirty_only = false
+        }
+    }
+    // Change the distant owner while keeping `home` and its chunks, then dirty one halo chunk.
+    let other = Placed { player: 3, dim: 0, x: 200, z: 0, simulation: 2 }
+    _ = server.regions.barrier_with_tickets([near, other], [])
+    plan.adopt_owners(0, Shared(server.regions.work_owners()))
+    level.mark_weather_chunk_for_test(halo_pos.pack())
+    let list2: List<ChunkPos> = [kept_pos, ChunkPos { x: 200, z: 0 }]
+    let ticking2 = Shared(list2)
+    _ = plan.prepare(0, 2u64, Shared(server.regions.work_owners()), ticking2, level, none)
+    assert(plan.incremental_dirty == some([halo_pos.pack()]), "only the single dirty halo chunk should be scheduled for refresh")
+    var checked_home = false
+    for turn in plan.turns {
+        if turn.owner == home {
+            checked_home = true
+            assert(not turn.membership_changed, "kept owner with identical chunks should not rebuild membership")
+            assert(turn.dirty_only and not turn.view_ready, "kept owner with dirty halo chunk should request dirty-only refresh")
+        }
+    }
+    assert(checked_home)
 }
 
 @test

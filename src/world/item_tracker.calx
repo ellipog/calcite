@@ -703,6 +703,156 @@ impl Tracker {
         self.run(mut e, dirty, data, 0.0f32, mut out)
     }
 
+    /// Silent tracker state update for a living entity when no viewers are watching (`seen_by` is
+    /// empty), keeping exact tracker state for any viewer who later pairs without copying `steps`,
+    /// encoding deltas, or building `Sent` packets. Returns whether `Sent.Dirty` would be emitted.
+    pub fn send_living_changes_silent(mut self, e: mut Body, dirty: bool, y_head_rot: f32) -> bool {
+        if e.passengers.is_empty() and self.passengers.is_empty() and not e.needs_sync and not e.sync_position and not e.sync_velocity and not dirty and e.predicted == (0.0, 0.0, 0.0) and not self.never and self.tick_count % self.interval != 0 {
+            if self.living and not self.no_steps {
+                self.since_step += 1
+            }
+            self.tick_count += 1
+            return false
+        }
+        if (not e.passengers.is_empty() or not self.passengers.is_empty()) and e.passengers != self.passengers {
+            self.passengers = e.passengers.copy()
+        }
+        let (px, py, pz) = e.predicted
+        e.predicted = (0.0, 0.0, 0.0)
+        if self.living and not self.no_steps {
+            if px * px + py * py + pz * pz > f64(1.0e-5f32) {
+                for i in 0..self.steps.len() {
+                    self.steps[i].x += px
+                    self.steps[i].y += py
+                    self.steps[i].z += pz
+                }
+            }
+            self.since_step += 1
+            if e.sync_position {
+                e.sync_position = false
+                self.add_step(e.x, e.y, e.z)
+            }
+        }
+        if e.sync_position {
+            self.tick_count = if self.never { 0 } else { self.tick_count / self.interval * self.interval + self.interval }
+            e.sync_position = false
+        }
+        let due = not self.never and self.tick_count % self.interval == 0
+        var has_dirty = false
+        if (e.needs_sync or due or dirty) and e.vehicle != none {
+            let y_rot = pack_degrees(e.y_rot)
+            let x_rot = pack_degrees(e.x_rot)
+            if (i32(y_rot) - i32(self.sent_y_rot)).abs() >= 1 or (i32(x_rot) - i32(self.sent_x_rot)).abs() >= 1 {
+                self.sent_y_rot = y_rot
+                self.sent_x_rot = x_rot
+            }
+            self.steps.clear()
+            self.since_step = 0
+            self.base_x = e.x
+            self.base_y = e.y
+            self.base_z = e.z
+            has_dirty = true
+            self.was_riding = true
+            if self.living or self.head != none {
+                let head = pack_degrees(y_head_rot)
+                if (i32(head) - i32(self.sent_head)).abs() >= 1 {
+                    self.sent_head = head
+                }
+            }
+            e.needs_sync = false
+        } else if e.needs_sync or due or dirty {
+            let y_rot = pack_degrees(e.y_rot)
+            let x_rot = pack_degrees(e.x_rot)
+            let turned = self.arrow or (i32(y_rot) - i32(self.sent_y_rot)).abs() >= 1 or (i32(x_rot) - i32(self.sent_x_rot)).abs() >= 1
+            self.teleport_delay += 1
+            let dx = e.x - self.base_x
+            let dy = e.y - self.base_y
+            let dz = e.z - self.base_z
+            let changed = dx * dx + dy * dy + dz * dz >= f64(7.6293945e-6f32)
+            let send_position = self.arrow or changed or self.tick_count % 60 == 0
+            var had_path = false
+            var fits_deltas = true
+            if self.living and not self.no_steps {
+                self.add_step(e.x, e.y, e.z)
+                had_path = not self.steps.is_empty()
+                if send_position and had_path {
+                    fits_deltas = steps_fit_deltas(self.base_x, self.base_y, self.base_z, self.steps)
+                }
+                self.steps.clear()
+                self.since_step = 0
+            }
+            let mx = e.vx - self.sent_vx
+            let my = e.vy - self.sent_vy
+            let mz = e.vz - self.sent_vz
+            let diff = mx * mx + my * my + mz * mz
+            let still = e.vx * e.vx + e.vy * e.vy + e.vz * e.vz == 0.0
+            var has_position = false
+            var has_rotation = false
+            let head_rot = if self.living or self.head != none { y_head_rot } else { 0.0f32 }
+            var sent_head_in_sync = false
+            if e.precise or self.teleport_delay > 400 or self.was_riding or self.was_on_ground != e.on_ground {
+                self.was_on_ground = e.on_ground
+                self.teleport_delay = 0
+                has_position = true
+                has_rotation = true
+                sent_head_in_sync = true
+            } else if send_position and had_path {
+                if not fits_deltas {
+                    has_rotation = true
+                    sent_head_in_sync = true
+                } else if turned {
+                    has_rotation = true
+                }
+                has_position = true
+            } else if send_position {
+                let xa = round(e.x * 4096.0) - round(self.base_x * 4096.0)
+                let ya = round(e.y * 4096.0) - round(self.base_y * 4096.0)
+                let za = round(e.z * 4096.0) - round(self.base_z * 4096.0)
+                let big = xa < -32768 or xa > 32767 or ya < -32768 or ya > 32767 or za < -32768 or za > 32767
+                if big or (self.item and full_precision(e, xa, za)) {
+                    has_rotation = true
+                    sent_head_in_sync = true
+                } else if turned {
+                    has_rotation = true
+                }
+                has_position = true
+            } else if turned {
+                has_rotation = true
+            }
+            if sent_head_in_sync and (self.living or self.head != none) {
+                self.sent_head = pack_degrees(head_rot)
+            }
+            if (self.deltas or e.needs_sync or e.fall_flying) and (diff > 1.0e-7 or (diff > 0.0 and still)) {
+                self.sent_vx = e.vx
+                self.sent_vy = e.vy
+                self.sent_vz = e.vz
+            }
+            has_dirty = true
+            if has_position {
+                self.base_x = e.x
+                self.base_y = e.y
+                self.base_z = e.z
+            }
+            if has_rotation {
+                self.sent_y_rot = y_rot
+                self.sent_x_rot = x_rot
+            }
+            self.was_riding = false
+            if self.living or self.head != none {
+                let head = pack_degrees(y_head_rot)
+                if (i32(head) - i32(self.sent_head)).abs() >= 1 {
+                    self.sent_head = head
+                }
+            }
+            e.needs_sync = false
+        }
+        self.tick_count += 1
+        if e.sync_velocity {
+            e.sync_velocity = false
+        }
+        return has_dirty
+    }
+
     /// `ServerEntity.sendChanges` for the living entity `e`, whose values changed if `dirty`, its
     /// head turned `y_head_rot`.
     pub fn send_living_changes(mut self, e: mut Body, dirty: bool, y_head_rot: f32, out: mut List<Sent>) {
@@ -1066,6 +1216,13 @@ impl Tracker {
     }
 
     fn run(mut self, e: mut Body, dirty: bool, data: own Changed, y_head_rot: f32, out: mut List<Sent>) {
+        if e.passengers.is_empty() and self.passengers.is_empty() and not e.needs_sync and not e.sync_position and not e.sync_velocity and not dirty and e.predicted == (0.0, 0.0, 0.0) and not self.never and self.tick_count % self.interval != 0 {
+            if self.living and not self.no_steps {
+                self.since_step += 1
+            }
+            self.tick_count += 1
+            return
+        }
         self.send_passengers(e, mut out)
         // A living entity's `updateTracking`: the steps it has moved by what clients predicted of
         // its moves since, its own as a player's, pistons', shulker box lids' and shulkers', where
@@ -1283,6 +1440,24 @@ fn sync_of(e: Body, path: List<PathStep>, y_head_rot: f32, start_immediately: bo
         return Sent.Sync(e.x, e.y, e.z, e.y_rot, e.x_rot, y_head_rot, e.on_ground)
     }
     return Sent.StepsSync(path.copy(), start_immediately, e.y_rot, e.x_rot, y_head_rot, e.on_ground)
+}
+
+fn steps_fit_deltas(x: f64, y: f64, z: f64, path: List<PathStep>) -> bool {
+    var bx = x
+    var by = y
+    var bz = z
+    for s in path {
+        let xa = round(s.x * 4096.0) - round(bx * 4096.0)
+        let ya = round(s.y * 4096.0) - round(by * 4096.0)
+        let za = round(s.z * 4096.0) - round(bz * 4096.0)
+        if xa < -32768 or xa > 32767 or ya < -32768 or ya > 32767 or za < -32768 or za > 32767 {
+            return false
+        }
+        bx = s.x
+        by = s.y
+        bz = s.z
+    }
+    return true
 }
 
 // `VecDelta.Stepped.tryEncode`: each step's move from the one before, the first's from x, y, z,
