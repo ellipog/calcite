@@ -128,7 +128,7 @@ pub struct Brute {
 }
 ```
 
-`/summon brutes:brute` tworzy takiego moba, podobnie jak `entity_spawn`. Podaj we wtyczce `api: "1.35"` lub nowsze: starszy serwer pomija `mob` i tworzy zwykły byt.
+`/summon brutes:brute` tworzy takiego moba, podobnie jak `entity_spawn`. Klucz `mob` jest dostępny od wersji 1.35 API. Starszy serwer nadal wczyta wtyczkę, ale pominie `mob` i utworzy zwykły byt. Jeśli wtyczka nie może tak działać, sprawdź podczas wczytywania, czy `ctx.abi_version()` wynosi co najmniej `0x10023`, czyli 1.35.
 
 | Klucz w `mob` | Znaczenie |
 | --- | --- |

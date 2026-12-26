@@ -128,7 +128,7 @@ pub struct Brute {
 }
 ```
 
-`/summon brutes:brute` crea una, y `entity_spawn` también. Pon en el plugin `api: "1.35"` o una versión posterior: un servidor más antiguo ignora `mob` y crea una entidad normal.
+`/summon brutes:brute` crea una, y `entity_spawn` también. `mob` es de la API 1.35. Un servidor anterior carga el plugin igualmente, pero ignora `mob` y crea una entidad normal. Si eso no le sirve a tu plugin, comprueba al cargar que `ctx.abi_version()` sea al menos `0x10023`, que es 1.35.
 
 | Clave en `mob` | Qué es |
 | --- | --- |

@@ -128,7 +128,7 @@ pub struct Brute {
 }
 ```
 
-`/summon brutes:brute` 和 `entity_spawn` 都会生成一只。请为插件填写 `api: "1.35"` 或更高版本：更旧的服务器会忽略 `mob`，只生成一个普通实体。
+`/summon brutes:brute` 和 `entity_spawn` 都会生成一只。`mob` 从 API 1.35 开始提供。更旧的服务器仍会加载插件，但会忽略 `mob`，只生成一个普通实体。如果插件不能接受这种情况，请在加载时确认 `ctx.abi_version()` 不小于 `0x10023`，即 1.35。
 
 | `mob` 中的键 | 含义 |
 | --- | --- |
