@@ -69847,6 +69847,7 @@ impl Network {
         // the waypoints their move there links them to go by chunk (D577).
         con.player.view = -1
         self.clear_waypoint_defaults()
+        self.ridden_leaves(mut con, true)
         if not con.player.ticketless {
             self.levels[from].remove_player(ChunkPos { x: con.player.section_x, z: con.player.section_z }, con.player.entity_id)
         }
@@ -70514,6 +70515,7 @@ impl Network {
             }
             self.profiler.part_in(d, STEP_ENTITY_LOOP)
             self.player_tick(d, slot)
+            self.tick_ridden(d, slot)
             // What the player's tick queued, as it ends (CAL-2160).
             self.drain_queue(d)
             self.profiler.part_in(d, STEP_PLAYER_TICKS)
@@ -70523,6 +70525,74 @@ impl Network {
         self.end_items(d)
         self.ask_lit(d)
         self.push_grid_active = false
+    }
+
+    // What rides the player at `slot` of the level `d`, who has just ticked, ticks after them, first first, each in
+    // the seat they're now, as what rides an entity does, `tickPassenger` (CAL-2839). On the server's thread, with the
+    // turn of the owner that has it, so it doesn't matter in whose region the player is or gets to.
+    fn tick_ridden(mut self, d: usize, slot: usize) {
+        if self.entities[d] == none { return }
+        let now = self.bearer_at(d, slot) else return
+        let id = now.id
+        if not self.is_bearer(d, id) { return }
+        var es = self.take_entities(d)
+        es.list.bear(now)
+        let riders = es.list.passengers_of(id)
+        let alone = if let regions = es.regions { regions.value.ids.len() == 1 } else { true }
+        self.put_entities(d, es)
+        for r in riders {
+            if self.slot_of_entity(r) != none {
+                self.player_ride_tick(d, id, r)
+                continue
+            }
+            var here = self.take_entities(d)
+            let owner = here.list.ride_next(id, r)
+            self.put_entities(d, here)
+            if let k = owner {
+                self.clear_tick_followers()
+                // With nothing that's to tick by itself: none came into the level before the first.
+                if alone { self.tick_items(d, 0) } else { _ = self.run_owner(d, 0, k, false, none) }
+            }
+        }
+        self.clear_tick_followers()
+    }
+
+    // The leaving player of `con` and who rides them, or whom they ride, part, before plugins hear that they leave
+    // and while they still can be named (CAL-2839).
+    fn parts_ways(mut self, con: mut Connection) {
+        if con.player.removed { return }
+        self.ridden_leaves(mut con, false)
+        let d = con.player.dim
+        let vehicle = con.player.vehicle else return
+        if self.is_bearer(d, vehicle) { self.stop_riding_now(d, mut con) }
+    }
+
+    // What rides the player of `con` off them, as the player leaves what they were in: as from anything, or where
+    // they're `gone`, as from what isn't there any more, so it stays where it is (CAL-2839).
+    fn ridden_leaves(mut self, con: mut Connection, gone: bool) {
+        let (d, id) = (con.player.dim, con.player.entity_id)
+        if not self.is_bearer(d, id) { return }
+        let at = (con.player.x, con.player.y, con.player.z)
+        let lent = self.lend_player(con)
+        if gone {
+            var es = self.take_entities(d)
+            let others = es.list.let_go_of(id)
+            self.put_entities(d, es)
+            self.players_got_off_vehicle(d, id)
+            for r in others {
+                let here = self.take_entities(d)
+                let by = here.list.event_source(r)
+                self.put_entities(d, here)
+                self.post_by_entity(d, "minecraft:entity_dismount", at, by)
+            }
+            self.seat_now(d)
+        } else {
+            let es = self.take_entities(d)
+            let riders = es.list.passengers_of(id)
+            self.put_entities(d, es)
+            self.riders_off(d, id, riders, at)
+        }
+        self.take_lent(mut con, lent)
     }
 
     // A player's tick among their level's entities, `tickNonPassenger`'s or `tickPassenger`'s
@@ -71102,6 +71172,7 @@ impl Network {
             }
         }
         self.put_conn(slot, con)
+        self.tick_ridden(d, slot)
     }
 
     // `CriteriaTriggers.TAME_ANIMAL.trigger` for the player of `con`, who tamed `entity`
@@ -184903,6 +184974,7 @@ impl Network {
             con.player.effects.cleared()
             self.tell_effects(mut con)
         }
+        self.ridden_leaves(mut con, true)
         // Removed first, `setRemoved`, so the chunks dropped below aren't forgotten by their
         // client, `dropChunk` asking `isAlive`, as one alive whom the End's credits take out is
         // (D586).
@@ -185787,6 +185859,7 @@ impl Network {
     // One a management client's kick took out already is taken out again, `leave_again`
     // (CAL-509).
     fn leave_with(mut self, con: mut Connection, journal_fresh: bool) -> bool {
+        if not con.listed_out { self.parts_ways(mut con) }
         self.clear_entity_slot(con.player.entity_id)
         // Nothing kept for them of what they rode is sent now (CAL-734).
         if not self.rider_pending.is_empty() {
@@ -185831,6 +185904,7 @@ impl Network {
             profile = some(p.copy())
         }
         let p = profile else return fresh
+        self.parts_ways(mut con)
         // The live instances first, while the player's there to read and change (CAL-2676).
         if self.has_live() {
             if con.player.live_menu != none { self.live_menu_gone(mut con) }
@@ -205327,7 +205401,7 @@ impl Network {
         let ids = match found {
             LiveFound.Player(slot) => {
                 let (pd, pid) = self.live_player_at(slot)
-                if self.is_bearer(pd, pid) { self.entities[pd]!.value!.list.passengers_of(pid) } else { self.entities[pd]!.value!.list.riders_of_player(pid) }
+                self.entities[pd]!.value!.list.riders_of_player(pid)
             },
             LiveFound.Mob(d, id) => self.entities[d]!.value!.list.passengers_of(id),
         }
