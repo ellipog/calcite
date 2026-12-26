@@ -227,6 +227,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"player_boxes_changed"` | 否 | `player`、`world`、`change` |
 | `"player_experience_gain"` | 是 | `player`、`amount`*、`reason` |
 | `"player_level_change"` | 否 | `player`、`old_level`、`new_level` |
+| `"player_advancement_awarded"` | 否 | `player`、`advancement`、`criterion` |
 | `"player_use_item"` | 是 | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`* |
 | `"player_swing"` | 否 | `player`、`hand`、`item`?、`sneaking` |
 | `"player_slot_change"` | 是 | `player`、`old_slot`、`new_slot` |
@@ -389,6 +390,10 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 
 `"player_level_change"` 在玩家等级因任何原因改变后，于下一次插件屏障处触发。期间的多次变化合并为从 `old_level` 到 `new_level` 的一次变化，因此可能跳过若干等级。死亡失去等级时，在重生时触发。加入服务器不会触发。
 
+`"player_advancement_awarded"` 在玩家满足某个条件并完成进度时触发，早于奖励发放和公告。奖励和公告可能会延迟。`advancement` 是进度的注册表 ID，`criterion` 是最后满足的条件名。撤销进度后再次完成会再次触发事件。重复授予同一条件，或在 `live_player_grant` 等插件实时调用期间完成进度，都不会触发此事件。
+
+此事件受常规客户端时间预算限制。预算耗尽时，处理程序可能收不到通知。事件处理期间，对事件中玩家的物品栏调用 `inventory_set` 会返回 `STATUS_CONFLICT`。请将物品栏修改安排在操作完成后执行。
+
 从 API 1.4 开始，更新按钮无需重新打开界面。使用 `events` 和 `virtual` 订阅 `"virtual_menu"`。在调用 `inventory_open_virtual` 的同一回调中调用一次 `inventory_track_virtual(inventory, key)`。将返回的 `view` 与玩家 UUID 一起保存。不同玩家可以使用相同的 `key`。
 
 等待 `opened`。`click` 提供的快照仍为只读。在同一玩家的区域回调中，使用 `inventory_edit_virtual(player, view)` 和 `inventory_set`，凭 `world_write` 权限只修改上方的 `size` 个槽位。服务器一次性应用全部更改，保留窗口和光标上的物品堆。写入或回调失败时会丢弃这次编辑。取消 `inventory_click` 后，菜单所属插件不会收到点击通知。在通过 `inventory_set_virtual_interactive` 允许玩家移动物品的菜单中，`click` 在物品移动后触发，`closed` 也带有 `inventory`，内容是菜单槽位中的物品。同一视图一次只能有一个待处理的编辑或关闭请求。在服务器执行请求前，后续处理程序会收到 `STATUS_CONFLICT`。如果处理程序失败或编辑被丢弃，下一个处理程序可以重试。
@@ -422,6 +427,7 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 | `"player_equipment_changed"` | 否 | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
 | `"falling_block_land"` | 否 | `entity`、`world`、`pos`、`state`、`dropped` |
 | `"projectile_hit"` | 是 | `projectile`、`entity`?、`pos`? |
+| `"projectile_launch"` | 是 | `player`、`projectile`、`shooter`、`item`?、`pos`、`velocity`* |
 | `"explosion"` | 是 | `world`、`center`、`power`*、`blocks`*、`entities`、`cause`?、`source`?、`actor`? |
 | `"entity_target"` | 是 | `entity`、`target`*? |
 | `"portal_use"` | 是 | `entity`、`from`、`to` |
@@ -452,6 +458,12 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 `"entity_heal"` 在受伤的玩家或生物即将恢复生命值时触发。`reason` 的取值：饥饿值、饱和度以及玩家喂给生物的东西（例如给铁傀儡的铁锭）为 `eating`，和平难度为 `peaceful`，生命恢复以及凋灵、悦灵、马、快乐恶魂等自行恢复的生物为 `regen`，瞬间治疗为 `magic`，其发射的凋灵之首杀死目标时为 `wither`。`amount` 须为不小于 0 的有限生命值点数，恢复后仍不会超过上限。取消只会阻止恢复：饮品或食物照样消耗，自然恢复仍会消耗饱和度或饥饿值。处理函数请求的更改会在当前步骤结束后应用。插件自己调用 `entity_heal` 以及玩家和生物满生命值时不会触发。盔甲架和由水晶治疗的末影龙也不会触发。
 
 `"projectile_hit"` 在箭、三叉戟、投掷物、火球、风弹、潜影弹、羊驼唾沫、浮漂或烟花火箭碰到实体或方块时触发，此时命中尚未产生任何效果。`entity` 是被碰到的实体，可能是玩家；对于末影龙，无论碰到哪个部位，都是末影龙本身。否则 `pos` 是被碰到的方块。取消对实体的命中后，弹射物会继续飞行，并且不会再命中该实体。取消对方块的命中后，方块保持原样：投掷物、火球、潜影弹和唾沫会消失而不产生效果，箭、三叉戟和浮漂仍会停在那里，烟花火箭则继续飞行。一支箭碰到多个实体时，每个实体触发一次。停在方块上的浮漂或顶着方块的烟花火箭每刻都会触发。世界边界不会触发。处理函数对世界所做的更改在命中之后生效。
+
+`"projectile_launch"` 在玩家射箭、用弩发射烟花火箭、投掷药水、末影珍珠、雪球、冰球、鸡蛋、附魔之瓶或风弹，或抛出浮漂之前触发。每一发都可以单独取消。取消后，投射物不会生成，生成时的附魔效果也不会生效。物品仍算作已使用，物品消耗和武器磨损照常计算。
+
+`shooter` 是玩家的实体句柄。实体进入世界之前，`projectile` 句柄没有快照。浮漂没有 `item` 字段。只有 `velocity` 可以修改，单位为格每刻，每个分量在 -10 到 10 之间。投掷三叉戟或末影之眼、生物发射投射物、发射器发射、手持使用烟花火箭，以及召唤、转移或加载实体都不会触发此事件。
+
+此事件受常规客户端时间预算限制。如果预算耗尽，导致能取消发射的处理程序被跳过，服务器可能会阻止发射。此时物品仍算作已使用。事件处理期间，对事件中玩家的物品栏调用 `inventory_set` 会返回 `STATUS_CONFLICT`。请将物品栏修改安排在操作完成后执行。
 
 `"portal_use"` 在玩家或其他实体即将穿过下界传送门、末地传送门或末地折跃门，或玩家以旁观者身份点击它们时触发一次。此时出口尚未建造，因此取消后不会留下新的传送门、末地平台或折跃门出口。走进传送门而被取消的玩家须先离开传送门并等待 10 刻，才能再次尝试。其他实体须离开传送门 300 刻，船、矿车和玩家骑乘的生物为 10 刻，弹射物为 2 刻。骑乘在实体上的一切会随之传送，不会单独触发事件，玩家也不例外。要把玩家送往别处，请取消事件并调用 `player_teleport`，这会结束本次传送。对于其他实体，请取消事件并调用 `entity_teleport`。需要确切出口时，请使用原因为 `portal` 的 `"player_teleport"`。终末之诗和被游戏规则 `allow_entering_nether_using_portals` 阻止的传送不会触发。
 
@@ -561,4 +573,4 @@ API 1.23 新增了 `"world_state_change"` 和 `"game_rule_change"`，它们告�
 
 重新加载成功后，先发送 `reason` 为 `reload` 的 `"plugin_disabled"`，再发送 `"plugin_enabled"`。加载或替换被拒绝时，不会发送启用或重新加载通知。插件因故障停用时，超时或燃料耗尽对应 `budget`，发生 panic 或返回错误状态对应 `faults`。通知会在失败的调用返回后，于下一刻或重新加载、关服之前送达。监听器引发的故障通知会等到当前通知结束。最终关服时按加载的逆序卸载插件，只向仍在运行的监听器发送 `unload`。可撤销的交接不会发送卸载通知。
 
-当前已触发：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"entity_damage"`、`"entity_death"`、`"entity_heal"`、`"explosion"`、`"falling_block_land"`、`"game_rule_change"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_drop"`、`"item_pickup"`、`"item_pickup_committed"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_attack_entity"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_use"`、`"pre_auth"`、`"projectile_hit"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`、`"world_state_change"`。服务器尚未触发其他事件。
+当前已触发：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"entity_damage"`、`"entity_death"`、`"entity_heal"`、`"explosion"`、`"falling_block_land"`、`"game_rule_change"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_drop"`、`"item_pickup"`、`"item_pickup_committed"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_advancement_awarded"`、`"player_attack_entity"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_use"`、`"pre_auth"`、`"projectile_hit"`、`"projectile_launch"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`、`"world_state_change"`。服务器尚未触发其他事件。

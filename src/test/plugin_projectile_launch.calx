@@ -1,0 +1,264 @@
+/// Cancel a snowball, steer an egg, release a bow and fire a loaded crossbow.
+/// A summoned projectile should bypass the player launch hook.
+module test.plugin_projectile_launch
+
+import plugin.loader.{Notice}
+import protocol.play.{ServerboundPlayerAction}
+import protocol.state.{State}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server_on, packet, stopped, use_item}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, plugin_host, published, recorded_server, run_child, run_child_on}
+import world.digging.{RELEASE_USE_ITEM}
+import world.pos.{BlockPos}
+
+const SLINGER: str = #"
+import calcite.{AbiError, EVENT_FLAG_CANCELLABLE, LOG_LEVEL_INFO, RegionCtx, STATUS_CONFLICT, STATUS_BAD_ARGUMENT, Vec3}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "slinger", api: "1.27")
+pub struct Slinger {
+    launch: Launch
+    watch: Watch
+}
+
+@on("projectile_launch", priority: Priority.Early)
+pub fn launch(ctx: RegionCtx, e: Event) ! AbiError {
+    assert((try ctx.event_flags()) & EVENT_FLAG_CANCELLABLE != 0, "launch was not cancellable")
+    let player = e.player("player") else fail AbiError { code: -1 }
+    let bag = try ctx.player_inventory(player)
+    let stack = try ctx.inventory_get(bag, 0)
+    let err(conflict) = ctx.inventory_set(bag, 0, stack) else fail AbiError { code: -1 }
+    assert(conflict.code == STATUS_CONFLICT)
+    let shooter = e.get<u64>("shooter") else fail AbiError { code: -1 }
+    assert(shooter == (try ctx.player_entity(player)).raw)
+    let raw = e.get<u64>("projectile") else fail AbiError { code: -1 }
+    assert(raw != 0 and raw != shooter)
+    assert(e.get<Vec3>("pos") != none)
+    if not e.fields.contains("item") {
+        try Event.cancel(ctx, true)
+        return
+    }
+    let Tag.String(item) = e.fields["item"] else fail AbiError { code: -1 }
+    if item == "minecraft:snowball" {
+        try Event.cancel(ctx, true)
+    } else if item == "minecraft:arrow" {
+        // Of a crossbow's three arrows, the one to the south.
+        let vel = e.get<Vec3>("velocity") else fail AbiError { code: -1 }
+        if vel.z > 0.3 { try Event.cancel(ctx, true) }
+    } else if item == "minecraft:egg" {
+        try ctx.event_set_field("velocity", to_bytes(Tag.List([Tag.Double(0.0), Tag.Double(1.5), Tag.Double(0.0)])))
+        for invalid in [f64.NAN, f64.INFINITY, -10.01, 10.01] {
+            let bad = to_bytes(Tag.List([Tag.Double(0.0), Tag.Double(invalid), Tag.Double(0.0)]))
+            let err(refused) = ctx.event_set_field("velocity", bad) else fail AbiError { code: -1 }
+            assert(refused.code == STATUS_BAD_ARGUMENT)
+        }
+    }
+}
+
+@on("projectile_launch", priority: Priority.Observe)
+pub fn watch(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else fail AbiError { code: -1 }
+    if not e.fields.contains("item") {
+        try ctx.log(LOG_LEVEL_INFO, "{try ctx.player_name(player)} hook {try ctx.event_cancelled()}")
+        return
+    }
+    let Tag.String(item) = e.fields["item"] else fail AbiError { code: -1 }
+    let vel = e.get<Vec3>("velocity") else fail AbiError { code: -1 }
+    if item == "minecraft:egg" { assert(vel.x == 0.0 and vel.y == 1.5 and vel.z == 0.0) }
+    try ctx.log(LOG_LEVEL_INFO, "{try ctx.player_name(player)} {item} {try ctx.event_cancelled()}")
+}
+"#
+
+fn lines(notices: List<Notice>) -> List<String> {
+    var out = List<String>()
+    for n in notices {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    return out
+}
+
+fn heard(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    return lines(d.host.take_notices())
+}
+
+fn expect(rig: mut Rig, trace: mut List<String>, row: str) {
+    let got = heard(mut rig)
+    assert(got.join(", ") == row, "expected {row}, got {got}")
+    trace.extend(got)
+}
+
+fn passes(rig: mut Rig, test: String) {
+    let got = answer(mut rig, "execute {test}")
+    assert(got.contains("Test passed"), "{test}: {got}")
+}
+
+fn scene(rig: mut Rig) -> List<String> {
+    var trace = List<String>()
+    rig.console("gamerule spawn_mobs false")
+    let steve = rig.join("Steve")
+    rig.tick()
+    rig.console("gamemode survival Steve")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(steve)
+    rig.tick_n(64)
+    expect(mut rig, mut trace, "")
+
+    // A cancelled snowball never launches, but the throw stands: one snowball is spent.
+    rig.console("item replace entity Steve hotbar.0 with minecraft:snowball 4")
+    rig.tick()
+    rig.send(steve, use_item(1, -90.0f32, 0.0f32))
+    rig.tick_n(12)
+    let thrown = heard(mut rig)
+    assert(thrown.len() == 1 and thrown[0] == "Steve minecraft:snowball true", "cancelled snowball: {thrown}")
+    trace.extend(thrown)
+    passes(mut rig, "unless entity @e[type=snowball]")
+    let left = answer(mut rig, "clear Steve minecraft:snowball 0")
+    assert(left.contains(" 3 "), "the cancelled throw spent no snowball: {left}")
+
+    // An egg sent up goes up, not east where it was thrown.
+    rig.console("item replace entity Steve hotbar.0 with minecraft:egg 1")
+    rig.tick()
+    rig.send(steve, use_item(2, -90.0f32, 0.0f32))
+    rig.tick_n(3)
+    let egg = heard(mut rig)
+    assert(egg.len() == 1 and egg[0] == "Steve minecraft:egg false", "egg velocity: {egg}")
+    trace.extend(egg)
+    passes(mut rig, "if entity @e[type=egg,x=-1,y=-58,z=-1,dx=2,dy=8,dz=2]")
+    passes(mut rig, "unless entity @e[type=egg,x=2,y=-61,z=-1,dx=10,dy=12,dz=2]")
+    rig.tick_n(20)
+    rig.console("kill @e[type=egg]")
+    expect(mut rig, mut trace, "")
+
+    // Exercise the real release packet. Drawing the bow alone produces no event.
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:bow")
+    rig.console("give Steve minecraft:arrow")
+    rig.tick_n(3)
+    rig.send(steve, use_item(3, -90.0f32, 0.0f32))
+    rig.tick_n(18)
+    expect(mut rig, mut trace, "")
+    rig.send(steve, packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0, sequence: 4 }, State.Play))
+    rig.tick_n(3)
+    expect(mut rig, mut trace, "Steve minecraft:arrow false")
+    passes(mut rig, "if entity @e[type=arrow]")
+    rig.console("kill @e[type=arrow]")
+    rig.console(#"item replace entity Steve weapon.mainhand with minecraft:crossbow[minecraft:charged_projectiles=[{id:"minecraft:firework_rocket",count:1}]]"#)
+    rig.tick_n(2)
+    rig.send(steve, use_item(5, -90.0f32, 0.0f32))
+    rig.tick_n(2)
+    expect(mut rig, mut trace, "Steve minecraft:firework_rocket false")
+    passes(mut rig, "if entity @e[type=firework_rocket]")
+    rig.console("kill @e[type=firework_rocket]")
+
+    // Multishot asks for each arrow. The other two fly, and the crossbow wears as for three.
+    rig.console(#"item replace entity Steve weapon.mainhand with minecraft:crossbow[minecraft:enchantments={"minecraft:multishot":1},minecraft:charged_projectiles=[{id:"minecraft:arrow",count:1},{id:"minecraft:arrow",count:1},{id:"minecraft:arrow",count:1}]]"#)
+    rig.tick_n(2)
+    rig.send(steve, use_item(10, -90.0f32, 0.0f32))
+    rig.tick_n(2)
+    let three = heard(mut rig)
+    assert(three.len() == 3 and three.filter(|l| l == "Steve minecraft:arrow true").len() == 1 and three.filter(|l| l == "Steve minecraft:arrow false").len() == 2, "multishot: {three}")
+    trace.extend(three)
+    passes(mut rig, "if items entity Steve weapon.mainhand minecraft:crossbow[minecraft:damage=3]")
+    rig.console("scoreboard objectives add shots dummy")
+    rig.console("execute store result score Steve shots if entity @e[type=arrow]")
+    passes(mut rig, "if score Steve shots matches 2")
+    rig.console("kill @e[type=arrow]")
+
+    // A cancelled cast must leave no pending hook. The second use should cast again.
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:fishing_rod")
+    rig.tick_n(3)
+    for seq in [6, 7] {
+        rig.send(steve, use_item(seq, -90.0f32, 0.0f32))
+        rig.tick_n(4)
+        expect(mut rig, mut trace, "Steve hook true")
+        passes(mut rig, "unless entity @e[type=fishing_bobber]")
+    }
+    // A thrown trident must remain retrievable. It bypasses the launch event entirely.
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:trident")
+    rig.tick_n(3)
+    rig.send(steve, use_item(8, -90.0f32, 0.0f32))
+    rig.tick_n(18)
+    expect(mut rig, mut trace, "")
+    rig.send(steve, packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0, sequence: 9 }, State.Play))
+    rig.tick_n(3)
+    expect(mut rig, mut trace, "")
+    passes(mut rig, "if entity @e[type=trident]")
+    rig.console("kill @e[type=trident]")
+
+    // A summoned snowball is not a launch and tells nobody.
+    rig.console("summon minecraft:snowball 0.5 -58 0.5 \{Motion:[0d,0.5d,0d]\}")
+    rig.tick_n(4)
+    expect(mut rig, mut trace, "")
+    passes(mut rig, "if entity @e[type=snowball]")
+    rig.console("kill @e[type=snowball]")
+    rig.tick()
+    expect(mut rig, mut trace, "")
+    return trace
+}
+
+fn wasm_built(dir: String) -> bool {
+    return exists("{dir}/plugins/slinger.wasm")
+}
+
+fn record(dir: String) {
+    var rig = recorded_server(dir.copy(), ["slinger"], load_vanilla_data(), join(dir.copy(), "world"), wasm_built(dir))
+    let trace = scene(mut rig)
+    write_text(join(dir.copy(), "launches"), trace.join("\n"))!
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "inputs"), rig.server.take_log())!
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+fn replay(dir: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    let host = plugin_host(dir.copy(), ["slinger"], replays: true, wasm: wasm_built(dir))
+    var server = open_server_on(load_vanilla_data(), Link.replay(read(join(dir.copy(), "inputs"))!)!, join(dir.copy(), "world-{workers}"), true, false)
+    server.install_plugins(host)
+    let report = server.replay_all()
+    assert(report.same(), report.to_string())
+    let d = mut server.driver.value else panic("no plugins")
+    let got = lines(d.host.take_notices())
+    assert(got.join("\n") == read_text(join(dir, "launches"))!!, "launches on {workers} workers: {got}")
+    d.host.shutdown()
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_LAUNCH_RECORD") {
+        record(dir)
+        return
+    }
+    if let dir = variable("CALCITE_LAUNCH_REPLAY") {
+        replay(dir)
+        return
+    }
+    let prebuilt = variable("CALCITE_LAUNCH_FIXTURES")
+    let publish = "CALCITE_BUILD_LAUNCH_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["slinger"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "slinger", String(SLINGER), "\"events\", \"world_write\"", runtime == "wasm", "1.27"), "building slinger needs calx")
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child("plugin_projectile_launch", "CALCITE_LAUNCH_RECORD", dir.copy(), true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_projectile_launch", "CALCITE_LAUNCH_REPLAY", dir.copy(), workers, true)
+        }
+        remove_dir_all(dir)!
+        println("{runtime} projectile launches, 1 and 4 worker replay")
+    }
+    println("ok")
+}
