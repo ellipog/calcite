@@ -42,7 +42,7 @@ module plugin.data_folder
 
 import plugin.abi_v1.{
     DATA_FOLDER_KIND_FILE, DATA_FOLDER_KIND_FOLDER, DataFolderSpace, DataFolderStat, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED,
-    STATUS_DENIED, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_UNSUPPORTED,
+    STATUS_CONFLICT, STATUS_DENIED, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE,
 }
 import plugin.async_io.{valid_relative}
 import plugin.escape.{escaped}
@@ -138,6 +138,9 @@ pub enum Ask {
     Make(String)
     Remove(String)
     Rename(String, String)
+    /// Where on the disk a folder at the path would be, which isn't there while the one above it is: for a world that
+    /// the server moves there (D3002).
+    Place(String)
     /// How much room there is on the disk it's on.
     Space(String)
     /// When it was last changed, in milliseconds since 1970.
@@ -174,6 +177,7 @@ impl Ask {
             Ask.Make(p) => "{plugin} make {p}",
             Ask.Remove(p) => "{plugin} remove {p}",
             Ask.Rename(from, to) => "{plugin} rename {from}\n{to}",
+            Ask.Place(p) => "{plugin} place {p}",
             Ask.Space(p) => "{plugin} space {p}",
             Ask.SetModified(p, _) => "{plugin} set_modified {p}",
             Ask.Sql(ask) => "{plugin} sql {ask.key()}",
@@ -196,6 +200,7 @@ impl Ask {
             Ask.Make(p) => some(p.copy()),
             Ask.Remove(p) => some(p.copy()),
             Ask.Rename(_, to) => some(to.copy()),
+            Ask.Place(p) => some(p.copy()),
             Ask.Space(p) => some(p.copy()),
             Ask.SetModified(p, _) => some(p.copy()),
             Ask.Sql(ask) => ask.path(),
@@ -235,6 +240,7 @@ impl Ask {
             Ask.Make(p) => of.problem(p, true),
             Ask.Remove(p) => of.problem(p, false),
             Ask.Rename(from, to) => of.problem(from, false) ?? of.problem(to, false),
+            Ask.Place(p) => of.problem(p, false),
             Ask.Space(p) => of.problem(p, true),
             Ask.SetModified(p, _) => of.problem(p, false),
             Ask.Sql(ask) => if let p = ask.path() { of.problem(p, false) ?? of.problem("{p}{BESIDE[0]}", false) } else { none },
@@ -647,6 +653,14 @@ impl View {
 
     fn stat(self, path: String) -> DataFolderStat ! Failure {
         return try stat_of(path, try self.look(path))
+    }
+
+    // Where a new folder at `path` would be on the disk.
+    fn free_place(self, path: String) -> List<u8> ! Failure {
+        if self.held != none { fail Failure { status: STATUS_WRONG_PHASE, path: path.copy(), why: String("a new version of the plugin is still loading") } }
+        try self.needs_parent(path)
+        let Look.Missing = try self.look(path) else fail Failure { status: STATUS_CONFLICT, path: path.copy(), why: "{FsError.Exists}" }
+        return self.at(path).to_bytes()
     }
 
     // The room on the disk that what's at `path` is on, for `space_of`. What's only held isn't on a disk yet, but
@@ -1626,8 +1640,12 @@ impl DataFolders {
         if let path = ask.about() { self.note_other(plugin, of, path) }
         let answer = self.live(plugin, of, ask)
         if self.tape.recording {
-            // What's in a world's files isn't for whoever gets the recording, and would make it as large as the world.
-            let kept = if let Ask.WorldRead(_, _, _, _) = ask { encode(answer.without_data(), xxh32(answer.data, 0)) } else { encode(answer, ask.digest()) }
+            // What's in a world's files isn't for whoever gets the recording, and would make it as large as the world. Nor is
+            // where the server's folders are.
+            let kept = match ask {
+                Ask.WorldRead(_, _, _, _) | Ask.Place(_) => encode(answer.without_data(), xxh32(answer.data, 0)),
+                _ => encode(answer, ask.digest()),
+            }
             self.tape.kept.push(PlayerFileInput { key: ask.key(plugin), data: kept })
         }
         return answer
@@ -1778,6 +1796,7 @@ impl DataFolders {
             Ask.Make(path) => return Answer { status: if try view.make(path) { 1 } else { 0 } },
             Ask.Remove(path) => try view.remove(path),
             Ask.Rename(from, to) => try view.rename(from, to),
+            Ask.Place(path) => return Answer { data: try view.free_place(path) },
             Ask.Space(path) => return Answer { data: try view.space(path) },
             Ask.SetModified(path, ms) => try view.set_modified(path, ms),
             Ask.WorldStat(path) => return Answer { stat: some(try self.world_view(plugin).stat(path)) },

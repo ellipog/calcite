@@ -1048,6 +1048,25 @@ int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chun
 
 Result: `u32`. How many of them are loaded now. Fewer than asked for where the server can't wait, or has waited all it may in this tick.
 
+## world_move_out
+
+Moves the folder of a world that isn't open into the plugin's data folder, while the call waits. It's for a plugin that keeps the old world as it makes a new one of that name. It's one step, so a server that stops meanwhile leaves the world in one place or the other. Where the data folder is on another disk it's copied first and then deleted, and a stop between the two leaves both. For a folder the server didn't make the plugin needs `whole_world` too. Returns `conflict` where something is at the path already, `not_found` where there's no such world or the folder above the path is missing, and otherwise what `world_remove` and `data_folder_make` do. `last_error` has the reason.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 665 | 1.27 | server | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+
+```c
+int32_t calcite_v1_world_move_out(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `name` | `str` | The world's ID, in any namespace. |
+| `path` | `str` | Where the folder goes in the data folder, by the rules of `data_folder_make`. |
+
+Returns 0 on success.
+
 ## world_remove
 
 Deletes the folder of a world that isn't open, while the call waits. The name can be used again for a new world. It's moved aside in one step first, so a server that stops meanwhile leaves the world whole or gone. For a folder the server didn't make, such as one copied in by hand, the plugin needs `whole_world` too. Returns `not_found` where there's no such folder, `denied` without that capability or for the Overworld, `conflict` where the world is open or on its way, a storage provider keeps it, or another world or a link is in its folder, `io_error` where the disk fails, and otherwise what `world_open` does. `last_error` has the reason.

@@ -1048,6 +1048,25 @@ int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chun
 
 Resultado: `u32`. Quantos deles estão carregados agora. Menos do que o pedido quando o servidor não pode esperar, ou já esperou tudo o que pode neste tick.
 
+## world_move_out
+
+Move a pasta de um mundo que não está aberto para a pasta de dados do plugin, enquanto a chamada espera. É para um plugin que guarda o mundo antigo ao criar um novo com esse nome. É um só passo, então um servidor que pare nesse meio-tempo deixa o mundo em um lugar ou no outro. Se a pasta de dados estiver em outro disco, ela é primeiro copiada e depois excluída, e uma parada entre as duas coisas deixa ambas. Para uma pasta que o servidor não criou, o plugin também precisa de `whole_world`. Retorna `conflict` se já houver algo no caminho, `not_found` se não houver esse mundo ou faltar a pasta acima do caminho e, nos outros casos, o mesmo que `world_remove` e `data_folder_make`. `last_error` dá o motivo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 665 | 1.27 | server | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_move_out(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `name` | `str` | O ID do mundo, em qualquer namespace. |
+| `path` | `str` | Para onde a pasta vai na pasta de dados, pelas regras de `data_folder_make`. |
+
+Retorna 0 se a operação for bem-sucedida.
+
 ## world_remove
 
 Exclui a pasta de um mundo que não está aberto, enquanto a chamada espera. O nome pode ser usado de novo para um mundo novo. Primeiro ela é posta de lado em um só passo, então um servidor que pare nesse meio-tempo deixa o mundo inteiro ou excluído. Para uma pasta que o servidor não criou, como uma copiada à mão, o plugin também precisa de `whole_world`. Retorna `not_found` se não houver essa pasta, `denied` sem essa capacidade ou para o Overworld, `conflict` se o mundo estiver aberto ou a caminho, se um provedor de armazenamento o guardar ou se houver outro mundo ou um link na pasta, `io_error` se o disco falhar e, nos outros casos, o mesmo que `world_open`. `last_error` dá o motivo.

@@ -1048,6 +1048,25 @@ int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chun
 
 Resultado: `u32`. Cuántos de ellos están cargados ahora. Menos de los pedidos cuando el servidor no puede esperar, o ya ha esperado todo lo que puede en este tick.
 
+## world_move_out
+
+Mueve la carpeta de un mundo que no está abierto a la carpeta de datos del plugin, mientras la llamada espera. Es para un plugin que conserva el mundo antiguo cuando crea uno nuevo con ese nombre. Es un solo paso, así que un servidor que se detenga entretanto deja el mundo en un sitio o en el otro. Si la carpeta de datos está en otro disco, primero se copia y después se elimina, y una parada entre ambas cosas deja las dos. Para una carpeta que no creó el servidor, el plugin también necesita `whole_world`. Devuelve `conflict` si ya hay algo en la ruta, `not_found` si no existe ese mundo o falta la carpeta que contiene la ruta y, en los demás casos, lo mismo que `world_remove` y `data_folder_make`. `last_error` da el motivo.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 665 | 1.27 | server | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_move_out(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `name` | `str` | El ID del mundo, en cualquier espacio de nombres. |
+| `path` | `str` | Dónde va la carpeta dentro de la carpeta de datos, según las reglas de `data_folder_make`. |
+
+Devuelve 0 si la operación se completa correctamente.
+
 ## world_remove
 
 Elimina la carpeta de un mundo que no está abierto, mientras la llamada espera. El nombre puede usarse después para un mundo nuevo. Primero se aparta en un solo paso, así que un servidor que se detenga entretanto deja el mundo entero o eliminado. Para una carpeta que no creó el servidor, como una copiada a mano, el plugin también necesita `whole_world`. Devuelve `not_found` si no existe esa carpeta, `denied` sin esa capacidad o para el Overworld, `conflict` si el mundo está abierto o en camino, lo guarda un proveedor de almacenamiento o hay otro mundo o un enlace en su carpeta, `io_error` si falla el disco y, en los demás casos, lo mismo que `world_open`. `last_error` da el motivo.

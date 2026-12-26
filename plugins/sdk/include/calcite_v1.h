@@ -2684,7 +2684,8 @@ typedef struct CalciteHostV1 {
     int32_t (*world_file_close)(void* host, uint64_t ctx, uint32_t file);
     int32_t (*channel_open_quietly)(void* host, uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);
     int32_t (*entity_type_flags)(void* host, uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, uint32_t* out);
-    void* reserved_665[5];
+    int32_t (*world_move_out)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len);
+    void* reserved_666[4];
     int32_t (*server_time_zone)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     void* reserved_671[9];
     int32_t (*world_folder_stat)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -5343,6 +5344,16 @@ CALCITE_V1_IMPORT("channel_open_quietly") int32_t calcite_v1_channel_open_quietl
  * type. (ID 664)
  */
 CALCITE_V1_IMPORT("entity_type_flags") int32_t calcite_v1_entity_type_flags(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, uint32_t* out);
+/* Moves the folder of a world that isn't open into the plugin's data folder, while the call waits.
+ * It's for a plugin that keeps the old world as it makes a new one of that name. It's one step, so
+ * a server that stops meanwhile leaves the world in one place or the other. Where the data folder
+ * is on another disk it's copied first and then deleted, and a stop between the two leaves both.
+ * For a folder the server didn't make the plugin needs `whole_world` too. Returns `conflict` where
+ * something is at the path already, `not_found` where there's no such world or the folder above
+ * the path is missing, and otherwise what `world_remove` and `data_folder_make` do. `last_error`
+ * has the reason. (ID 665)
+ */
+CALCITE_V1_IMPORT("world_move_out") int32_t calcite_v1_world_move_out(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len);
 /* The name of the time zone the server's machine is in, as the tz database has it, such as
  * `Europe/Oslo`. It's for a plugin that shows a time of day or waits for one. How far the zone is
  * ahead of UTC changes over the year, so look that up for the moment it's about. The name is `UTC`

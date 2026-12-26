@@ -1048,6 +1048,25 @@ int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chun
 
 Resultat: `u32`. Hur många av dem som är inlästa nu. Färre än begärt när servern inte kan vänta, eller har väntat så länge den får i denna tick.
 
+## world_move_out
+
+Flyttar mappen för en värld som inte är öppen till pluginens datamapp, medan anropet väntar. Det är för en plugin som behåller den gamla världen när den gör en ny med samma namn. Det sker i ett steg, så en server som stannar under tiden lämnar världen på det ena stället eller det andra. Ligger datamappen på en annan disk kopieras mappen först och tas sedan bort, och ett stopp mellan de två lämnar båda. För en mapp som servern inte gjorde behöver pluginen också `whole_world`. Returnerar `conflict` när det redan finns något på sökvägen, `not_found` när världen inte finns eller mappen ovanför sökvägen saknas, och annars samma som `world_remove` och `data_folder_make`. `last_error` ger orsaken.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 665 | 1.27 | server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
+
+```c
+int32_t calcite_v1_world_move_out(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `name` | `str` | Världens ID, i vilken namnrymd som helst. |
+| `path` | `str` | Var i datamappen mappen hamnar, enligt reglerna för `data_folder_make`. |
+
+Returnerar 0 vid framgång.
+
 ## world_remove
 
 Tar bort mappen för en värld som inte är öppen, medan anropet väntar. Namnet kan användas igen för en ny värld. Den flyttas först åt sidan i ett steg, så en server som stannar under tiden lämnar världen hel eller borta. För en mapp som servern inte gjorde, som en som kopierats in för hand, behöver pluginen också `whole_world`. Returnerar `not_found` när mappen inte finns, `denied` utan den behörigheten eller för Övervärlden, `conflict` när världen är öppen eller på väg, en lagringsleverantör har den, eller en annan värld eller en länk finns i mappen, `io_error` när disken fallerar, och annars samma som `world_open`. `last_error` ger orsaken.

@@ -1048,6 +1048,25 @@ int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chun
 
 Resultat: `u32`. Hvor mange av dem som er lastet inn nå. Færre enn det ble bedt om når serveren ikke kan vente, eller har ventet så lenge den kan i denne ticken.
 
+## world_move_out
+
+Flytter mappen til en verden som ikke er åpen, til pluginens datamappe, mens kallet venter. Det er for en plugin som tar vare på den gamle verdenen når den lager en ny med samme navn. Det skjer i ett steg, så en server som stopper imens, etterlater verdenen på det ene stedet eller det andre. Ligger datamappen på en annen disk, blir mappen først kopiert og så slettet, og en stopp mellom de to etterlater begge. For en mappe serveren ikke laget, trenger pluginen også `whole_world`. Returnerer `conflict` når det alt ligger noe på stien, `not_found` når verdenen ikke finnes eller mappen over stien mangler, og ellers det samme som `world_remove` og `data_folder_make`. `last_error` gir grunnen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 665 | 1.27 | server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_move_out(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `name` | `str` | ID-en til verdenen, i et hvilket som helst navnerom. |
+| `path` | `str` | Hvor i datamappen mappen skal, etter reglene for `data_folder_make`. |
+
+Returnerer 0 når kallet lykkes.
+
 ## world_remove
 
 Sletter mappen til en verden som ikke er åpen, mens kallet venter. Navnet kan brukes igjen til en ny verden. Den flyttes først til side i ett steg, så en server som stopper imens, etterlater verdenen hel eller borte. For en mappe serveren ikke laget, som en som ble kopiert inn for hånd, trenger pluginen også `whole_world`. Returnerer `not_found` når mappen ikke finnes, `denied` uten den tillatelsen eller for Oververdenen, `conflict` når verdenen er åpen eller på vei, en lagringsleverandør har den, eller en annen verden eller en lenke ligger i mappen, `io_error` når disken svikter, og ellers det samme som `world_open`. `last_error` gir grunnen.

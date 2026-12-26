@@ -1048,6 +1048,25 @@ int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chun
 
 结果： `u32`. 其中现在已加载的数量。服务器无法等待，或在本刻中已等满允许的时间时，会少于请求的数量。
 
+## world_move_out
+
+在调用等待期间，把一个未打开的世界的文件夹移到插件的数据文件夹中。用于以同一名称创建新世界时保留旧世界的插件。移动一步完成，因此服务器中途停止时，世界只会在其中一处。如果数据文件夹在另一个磁盘上，则先复制再删除，在两者之间停止时两处都会保留。对于不是由服务器创建的文件夹，插件还需要 `whole_world`。该路径已有内容时返回 `conflict`；没有该世界或路径的上级文件夹不存在时返回 `not_found`；其他情况与 `world_remove` 和 `data_folder_make` 相同。原因见 `last_error`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 665 | 1.27 | server | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_move_out(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `str` | 世界的 ID，可以是任何命名空间。 |
+| `path` | `str` | 文件夹在数据文件夹中的位置，规则与 `data_folder_make` 相同。 |
+
+成功时返回 0。
+
 ## world_remove
 
 在调用等待期间删除一个未打开的世界的文件夹。之后该名称可以用于新的世界。它会先一步移到别处，因此服务器中途停止时，世界要么完整保留，要么已被删除。对于不是由服务器创建的文件夹，例如手动复制进来的，插件还需要 `whole_world`。没有该文件夹时返回 `not_found`；没有该权限或是主世界时返回 `denied`；世界已打开或正在打开、由存储提供者保存，或其文件夹中有另一个世界或链接时返回 `conflict`；磁盘出错时返回 `io_error`；其他情况与 `world_open` 相同。原因见 `last_error`。
