@@ -1241,7 +1241,7 @@ Ställer markering i kö som visas efter en spelares namn, både som avsändare 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 427 | 1.27 | global, region, server, live | `virtual` | `core` | versionstålig |
+| 427 | 1.28 | global, region, server, live | `virtual` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_set_suffix(uint64_t ctx, uint64_t player, const uint8_t* suffix_ptr, size_t suffix_len);
@@ -1260,7 +1260,7 @@ Läser suffixet som pluginer har gett en spelare, från spelarens ögonblicksbil
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 428 | 1.27 | global, region, server, live | ingen | `core` | versionstålig |
+| 428 | 1.28 | global, region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);

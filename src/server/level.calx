@@ -72,6 +72,8 @@ import server.light_service.{LIGHT_ASKS, LightAsk, LightBlock, LightBody, LightD
 import server.debug_views.{DebugSent, DebugViews, POI_SYNC, VILLAGE_SYNC, game_event_id, poi_value}
 import server.lent.{Sequences}
 import server.log.{Entry}
+import server.i18n.{Locale, Searcher}
+import server.search_wait.{SearchLog}
 import server.pool_use.{TickWaits, WAIT_GENERATOR, WAIT_LIGHT, WAIT_READ, WAIT_REGION_SYNC, WaitTimes}
 import server.pregen.{Holds}
 import server.sending.{ChunkReveal, Compressed, Hiding, PendingChunk, SectionReveal, compact_sky, encode_chunk_packet, section_reveal, side_sky}
@@ -24548,6 +24550,13 @@ impl Level {
         return release
     }
 
+    /// For a test: the chunk IO thread keeps `most` of the saves that their store didn't take (CAL-3083).
+    pub fn keep_lost_for_test(mut self, most: usize) {
+        var jobs = self.jobs.take() else return
+        jobs.keep_lost_for_test(most)
+        self.jobs = some(jobs)
+    }
+
     /// For a test: what the chunk IO thread holds right now, if it's started (CAL-2891).
     pub fn chunk_io_for_test(mut self) -> IoDiag? {
         let held = self.jobs.take() else return none
@@ -24738,18 +24747,29 @@ impl Level {
         return 0
     }
 
+    /// Has a search the tick waits long for logged with `log` (CAL-2919).
+    pub fn log_searches(mut self, log: own SearchLog) {
+        if let jobs = mut self.jobs { jobs.log_searches(log) }
+    }
+
+    /// Has those logged in the language `loc` from now on.
+    pub fn log_searches_in(mut self, loc: Locale) {
+        if let jobs = mut self.jobs { jobs.log_searches_in(loc) }
+    }
+
     /// The nearest of the structures `wanted` is for about the block x, y, z, as far as `reach`
     /// says, as an eye of ender searches for a stronghold (D599) and `locate structure` (D600):
     /// by the generator's thread, or, in a replay, which generates here, here, with what making
     /// the generator logs in `lines`. What `StructureCheck` knows of chunks' starts goes with it,
     /// and what it looks at in their region files comes back to be kept (CAL-1190); a replay's
     /// takes what the recording's looked at.
-    pub fn locate(mut self, wanted: own Wanted, x: i32, y: i32, z: i32, reach: Reach, lines: mut List<Entry>) -> Nearest {
+    /// A search that takes long is logged as `by`'s (CAL-2919).
+    pub fn locate(mut self, wanted: own Wanted, x: i32, y: i32, z: i32, reach: Reach, by: Searcher, lines: mut List<Entry>) -> Nearest {
         let known = self.starts_for_search()
         if let held = self.jobs.take() {
             var jobs = held
             let began = self.tick_waits.start()
-            let found = jobs.locate(wanted, x, y, z, reach, known)
+            let found = jobs.locate(wanted, x, y, z, reach, known, by)
             self.tick_waits.end(WAIT_GENERATOR, began)
             self.jobs = some(jobs)
             self.took_scans(found.scans)
@@ -26610,6 +26630,8 @@ impl Level {
             if item.0 == k {
                 let r = with_late_rest(item.1.rest, pieces.value)
                 item.1.rest = r
+                // It has more than the chunk had then, so it's saved whatever its store has (CAL-3281).
+                item.1.taken = none
                 if queued and not item.1.half_made() { again = some(item.1.copy()) }
             }
         }
@@ -26618,6 +26640,7 @@ impl Level {
                 if item.0 == k {
                     let r = with_late_rest(item.1.rest, pieces.value)
                     item.1.rest = r
+                    item.1.taken = none
                     if queued and not item.1.half_made() { again = some(item.1.copy()) }
                 }
             }
@@ -27643,9 +27666,9 @@ impl Level {
                     let due = self.spawn_due.contains(k)
                     if let t = ticks {
                         let (block, fluid) = t
-                        return some(Whole { chunk: chunk, rest: r.with_ticks(block, fluid), last_update: self.game_time, inhabited: inhabited, spawn_due: due, upgrade: upgrade_left, part_way: part_way, init_only: init_only, below_zero: below_zero, handed: handed })
+                        return some(Whole { chunk: chunk, rest: r.with_ticks(block, fluid), last_update: self.game_time, taken: some(unsafe { Instant.now() }), inhabited: inhabited, spawn_due: due, upgrade: upgrade_left, part_way: part_way, init_only: init_only, below_zero: below_zero, handed: handed })
                     }
-                    return some(Whole { chunk: chunk, rest: r, last_update: self.game_time, inhabited: inhabited, spawn_due: due, upgrade: upgrade_left, part_way: part_way, init_only: init_only, below_zero: below_zero, handed: handed })
+                    return some(Whole { chunk: chunk, rest: r, last_update: self.game_time, taken: some(unsafe { Instant.now() }), inhabited: inhabited, spawn_due: due, upgrade: upgrade_left, part_way: part_way, init_only: init_only, below_zero: below_zero, handed: handed })
                 }
             },
             _ => {},
@@ -28620,7 +28643,11 @@ impl Level {
     pub fn checkpoint_chunks(mut self) {
         self.journaling = true
         self.chunks_checkpointed = true
-        if let jobs = mut self.jobs { jobs.leave_late() }
+    }
+
+    /// For a test: `to` is sent each chunk this level's generator decorates (CAL-3345).
+    pub fn tell_decorated_for_test(mut self, to: own Sender<ChunkPos>) {
+        if let jobs = mut self.jobs { jobs.tell_decorated_for_test(to) }
     }
 
     /// What the saver tells this level's chunk IO thread what came of the chunks it handed over with.
@@ -28940,7 +28967,7 @@ impl Level {
         if self.old_chunk(k) {
             r = self.with_blending(k, r)
         }
-        return some(Whole { chunk: c, rest: r, last_update: self.game_time, inhabited: self.inhabited_get_k(k), spawn_due: self.spawn_due.contains(k), upgrade: upgrade_left, part_way: part_way, init_only: init_only, below_zero: below_zero, handed: handed, be_base: be_base, be_vib_patches: be_vib_patches, be_hopper_cd: be_hopper_cd, be_order: be_order })
+        return some(Whole { chunk: c, rest: r, last_update: self.game_time, taken: some(unsafe { Instant.now() }), inhabited: self.inhabited_get_k(k), spawn_due: self.spawn_due.contains(k), upgrade: upgrade_left, part_way: part_way, init_only: init_only, below_zero: below_zero, handed: handed, be_base: be_base, be_vib_patches: be_vib_patches, be_hopper_cd: be_hopper_cd, be_order: be_order })
     }
 
     fn inhabited_grid_slot(k: i64) -> usize {
@@ -34798,7 +34825,7 @@ impl DropLevel for Level {
         // A start the search finds in a chunk this run knows nothing of, whose saved start a map
         // claimed in an earlier run, it passes over as `tryLoadFromStorage` finds it, and goes on
         // past it (CAL-451, CAL-1190).
-        let found = self.locate(wanted.copy(), ask.x, ask.y, ask.z, reach, mut lines)
+        let found = self.locate(wanted.copy(), ask.x, ask.y, ask.z, reach, Searcher.Map, mut lines)
         self.explored_reads(found.reads)
         if ask.skip {
             if let (cx, cz) = found.chunk {

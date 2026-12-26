@@ -4,7 +4,7 @@
 // The ID and tab are in the query, since IDs aren't known when the site is built.
 
 import Link from 'next/link';
-import { useSearchParams } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import { useCallback, useEffect, useState } from 'react';
 import { fill } from '@/lib/i18n/store-en';
 import { formatTimestamp } from '@/lib/store/admin';
@@ -17,7 +17,7 @@ import { WorkHead } from '../workspace';
 import { CopyField } from '../parts';
 import { DraftForm, TableOut } from './draft';
 import { MediaEditor, Preview } from './media';
-import { Mark, StatusMark, UploadForm } from './parts';
+import { Mark, Prompt, StatusMark, UploadForm } from './parts';
 import { useStudio } from './shell';
 
 export type ReleaseState = 'pending' | 'approved' | 'rejected' | 'published' | 'revoked' | 'taken_down';
@@ -31,6 +31,69 @@ export const releaseState = (u: Upload): ReleaseState =>
 			: u.published_at !== null
 				? 'published'
 				: 'approved';
+
+function Withdraw({ u }: { u: Upload }) {
+	const { d } = useStore();
+	const s = d.studio;
+	const { run, withdraw, busy } = useStudio();
+	const [asking, setAsking] = useState(false);
+	const release = `v${u.version}`;
+	return (
+		<div className="row-actions">
+			<button type="button" className="link" disabled={busy} onClick={() => setAsking(true)}>
+				{s.withdraw}
+			</button>
+			{asking && (
+				<Prompt
+					title={fill(s.withdrawPrompt, { release })}
+					keep={d.admin.cancel}
+					act={s.withdraw}
+					onKeep={() => setAsking(false)}
+					onAct={() => {
+						setAsking(false);
+						run(async () => {
+							await withdraw(u);
+							return fill(s.withdrawn, { release });
+						});
+					}}
+				/>
+			)}
+		</div>
+	);
+}
+
+function RemoveProject({ id, name }: { id: string; name: string }) {
+	const { d, href } = useStore();
+	const s = d.studio;
+	const router = useRouter();
+	const { run, removeProject, busy } = useStudio();
+	const [asking, setAsking] = useState(false);
+	return (
+		<>
+			<button type="button" className="btn danger" disabled={busy} onClick={() => setAsking(true)}>
+				{s.removeProject}
+			</button>
+			{asking && (
+				<Prompt
+					title={fill(s.removePrompt, { name })}
+					keep={d.admin.cancel}
+					act={s.removeProject}
+					onKeep={() => setAsking(false)}
+					onAct={() => {
+						setAsking(false);
+						run(async () => {
+							if ((await removeProject(id)) === 'draft') {
+								router.push(href(studioPath(id, 'overview')));
+								return s.draftRemoved;
+							}
+							router.push(href(STUDIO));
+						});
+					}}
+				/>
+			)}
+		</>
+	);
+}
 
 /** A release, with its project's `name` where releases of several are listed. */
 export function ReleaseRow({ u, name }: { u: Upload; name?: string }) {
@@ -78,6 +141,7 @@ export function ReleaseRow({ u, name }: { u: Upload; name?: string }) {
 				</summary>
 				<CopyField label="SHA-256" value={u.sha256} />
 			</details>
+			{state === 'pending' && <Withdraw u={u} />}
 		</li>
 	);
 }
@@ -166,11 +230,14 @@ function Releases({ p }: { p: StudioProject }) {
 	);
 }
 
+const approved = (p: StudioProject) => p.releases.find((u) => u.state === 'approved');
+
 /** The listing's form, once the draft it starts from is whole. It stays from then on, so a refresh takes nothing that's typed. */
 function Listing({ p, draft }: { p: StudioProject; draft: Draft | null }) {
 	const [initial, setInitial] = useState<Draft | null>(p.draft ? draft : { ...emptyDraft(), id: p.id, name: p.name, port: p.port });
 	if (!initial && draft) setInitial(draft);
-	return initial && <DraftForm fixedId initial={initial} />;
+	const release = approved(p);
+	return initial && <DraftForm fixedId approvedPort={release && !!release.entry.port} initial={initial} />;
 }
 
 export function ProjectStudio() {
@@ -190,17 +257,18 @@ export function ProjectStudio() {
 		if (listed && !draft) openDraft(listed.id).catch(fail);
 	}, [listed, draft, openDraft, fail]);
 	if (!p) return uploads === null ? null : <p className="empty">{s.noProject}</p>;
-	const owned = p.releases.some((u) => u.state === 'approved');
+	const owned = approved(p) !== undefined;
 	const name = labelOf(p.id, projects);
 	return (
 		<>
 			<WorkHead title={name} back={[STUDIO, s.projects]} mark={<Mark id={p.id} owned={owned} edits={edits} />}>
 				<StatusMark status={p.status} />
 				{p.live && (
-					<Link className="btn" href={href(projectPath(p.port ? 'ports' : 'plugins', p.id))}>
+					<Link className="btn" href={href(projectPath(p.id))}>
 						{s.viewInStore}
 					</Link>
 				)}
+				{!owned && <RemoveProject id={p.id} name={name} />}
 			</WorkHead>
 			<nav className="tabs sub-tabs" aria-label={fill(s.projectNav, { name })}>
 				{STUDIO_TABS.map((t) => (

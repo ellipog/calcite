@@ -1241,7 +1241,7 @@ Queues markup to show after a player's name as chat's sender and in the tab list
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 427 | 1.27 | global, region, server, live | `virtual` | `core` | version-resilient |
+| 427 | 1.28 | global, region, server, live | `virtual` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_set_suffix(uint64_t ctx, uint64_t player, const uint8_t* suffix_ptr, size_t suffix_len);
@@ -1260,7 +1260,7 @@ Reads the suffix plugins gave a player, from the player snapshot. Does not inclu
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 428 | 1.27 | global, region, server, live | none | `core` | version-resilient |
+| 428 | 1.28 | global, region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);

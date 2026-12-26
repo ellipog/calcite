@@ -239,4 +239,4 @@ Spillere som går ut og kommer tilbake, ser ingen objekter. Vis dem objektene p�
 
 Bruk `inventory_open_virtual` for en beholdermeny uten en tilhørende blokk. Se [Inventarer](inventories.md). `player_set_prefix` og `player_set_suffix` under [Spillere](players.md) bruker også rettigheten `virtual`.
 
-Se [virtuelle objekter](../../../../../docs/plugins/api/virtual.md).
+Se [virtuelle objekter](api/virtual.md).

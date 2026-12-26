@@ -33,13 +33,13 @@ test('the sitemap lists every Store page, and leaves the Store out while it is n
 	const pages = storePages(projects);
 	const paths = pages.map(([p]) => p);
 	assert.deepEqual(paths.slice(0, 2), ['/plugins', '/plugins/ports']);
-	for (const p of projects.plugins) assert.ok(paths.includes(`/plugins/${p.id}`), p.id);
-	for (const p of projects.ports) assert.ok(paths.includes(`/plugins/ports/${p.id}`), p.id);
+	for (const p of projects) assert.ok(paths.includes(`/plugins/${p.id}`), p.id);
+	assert.ok(!paths.some((p) => p.startsWith('/plugins/ports/')));
 	assert.ok(paths.includes('/plugins/creators'));
 	assert.ok(paths.some((p) => /^\/plugins\/creators\/github\/[1-9][0-9]*$/.test(p)));
 	assert.equal(new Set(paths).size, paths.length);
 	for (const [, at] of pages) if (at) assert.match(at, /^\d{4}-\d{2}-\d{2}$/);
-	assert.deepEqual(storePages({ plugins: [], ports: [] }), [['/plugins', undefined], ['/plugins/ports', undefined], ['/plugins/creators', undefined]]);
+	assert.deepEqual(storePages([]), [['/plugins', undefined], ['/plugins/ports', undefined], ['/plugins/creators', undefined]]);
 
 	const urls = (await sitemap()).map((e) => e.url);
 	assert.equal(urls.some((u) => /^https:\/\/calcitemc\.com(?:\/[a-z]{2})?\/plugins(?:\/|$)/.test(u)), STORE_INDEXED);
@@ -53,7 +53,7 @@ test('the sitemap lists every Store page, and leaves the Store out while it is n
 });
 
 test('a plugin is a free SoftwareApplication at its canonical, localized address', () => {
-	const p = catalogueOf(NEWEST, 'es').plugins[0];
+	const p = catalogueOf(NEWEST, 'es')[0];
 	const publisher = publisherOf({ ...RECORD, publisher: p.listing.publisher });
 	const ld = projectLd(getStoreDict('es'), 'es', p, publisher);
 	assert.equal(ld['@type'], 'SoftwareApplication');
@@ -79,7 +79,7 @@ test('a plugin is a free SoftwareApplication at its canonical, localized address
 });
 
 test("a creator's page is a ProfilePage about them, with their projects", () => {
-	const { plugins } = catalogueOf(NEWEST);
+	const plugins = catalogueOf(NEWEST);
 	const publisher = publisherOf(RECORD)!;
 	const ld = creatorLd(STORE_EN, 'ja', publisher, plugins.slice(0, 2));
 	assert.equal(ld['@type'], 'ProfilePage');

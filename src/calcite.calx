@@ -128,7 +128,7 @@ import server.query.{Query, QueryInfo}
 import server.rcon.{Rcon}
 import server.restart.{Adoption, QueryPlace, RconPlace, Restarter, adopt_control, held_by, program_path, receive, receive_prewarmed}
 import server.start_pulse.{StartPulse}
-import server.handoff.{Control, SwitchResult, hold, listen_label}
+import server.handoff.{Control, SwitchResult, canonical_listen_ip, hold, listen_label, listen_why}
 import server.commands.{RestartAsk, UpdateAsk, UpgradeAsk}
 import server.status.{ServerStatus, check_icon, icon_file}
 import server.contain.{ContainTest}
@@ -364,16 +364,6 @@ fn start_failed(out: mut Log, exception: own String, words: own String) {
     let loc = out.locale()
     say(mut out, Level.Info, String("Stopping server"), Look.Words(console_stopping(loc)))
     say(mut out, Level.Info, String("Saving worlds"), Look.Quiet)
-}
-
-// Why the server couldn't listen, in Calcite's words.
-fn bind_words(e: NetError) -> String {
-    return match e {
-        NetError.AddressInUse => String("something else is listening there, such as another server"),
-        NetError.BadAddress => String("server-ip isn't an address of this machine"),
-        NetError.Refused => String("the system refused"),
-        NetError.Os(code) => "the system's error {code}",
-    }
 }
 
 // A duration in milliseconds, to a tenth.
@@ -2768,7 +2758,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     if plugins_held { link.keep_boot_plugins_held() }
     // Replaying a handoff doesn't pass --handoff on this command line.
     let direct = not adopting and not link.has_adoption and flag(arguments, "--gate-socket") == none
-    let local_identity = config.local_identity_for(props.online_mode, props.server_ip, direct)
+    let local_identity = config.local_identity_for(props.online_mode, props.listen_ip(), direct)
     if not config.local_identity_provider.is_empty() and local_identity.is_empty() {
         out.write("ServerMain", Level.Warn, log_local_identity_inactive(Locale.En, config.local_identity_provider.copy()), Look.Words(log_local_identity_inactive(server_locale, config.local_identity_provider.copy())))
     }
@@ -3212,7 +3202,8 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     // meanwhile. No other file of the world is written before it (CAL-3152, D2670).
     // A new world's seed and generators are written right before it, or a start that then fails, as on a
     // port that's taken, would leave a world that has lost them. If they can't be written, or the start ends
-    // between the two, there's no `level.dat`, so the next start makes the world anew (CAL-3119, D2685).
+    // between the two, there's no `level.dat`, so the next start makes the world anew (CAL-3119, D2685). As
+    // `level.dat`, they're tried ten times, each in full, as a file there may not be on the disk (CAL-3289).
     var first_level: FirstLevel? = none
     if adoption == none {
         if let f = folder {
@@ -3223,7 +3214,11 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
                 } else {
                     var save_lines = List<Entry>()
                     if new_world {
-                        if let err(e) = SavedFiles.world(f).save_bytes(world_gen_id(), saved_bytes(gen_settings.write()), mut save_lines) { save_lines.push(Entry.error(e)) }
+                        for _ in 0..10 {
+                            save_lines = []
+                            if let err(e) = SavedFiles.world(f).save_bytes(world_gen_id(), saved_bytes(gen_settings.write()), mut save_lines, true) { save_lines.push(Entry.error(e)) }
+                            if save_lines.is_empty() { break }
+                        }
                     }
                     if save_lines.is_empty() { level.write(mut save_lines) }
                     for e in save_lines {
@@ -3501,8 +3496,8 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     say(mut out, Level.Info, "Starting Minecraft server on {host}:{props.server_port}", Look.Quiet)
     // Where players reach it, in Calcite's words: from this machine, where it listens on every
     // address.
-    let place = if props.server_ip.is_empty() { "localhost:{props.server_port}" } else { "{props.server_ip}:{props.server_port}" }
     let port = u16.try_from(props.server_port) ?? 0
+    let place = if canonical_listen_ip(props.listen_ip()).is_empty() { "localhost:{port}" } else { listen_label(props.listen_ip(), port) }
     if port == 0 and props.server_port != 0 {
         say(mut out, Level.Warn, "**** FAILED TO BIND TO PORT!", Look.Words(console_bad_port(server_locale, props.server_port)))
         say(mut out, Level.Warn, "The exception was: java.lang.IllegalArgumentException: port out of range:{props.server_port}", Look.Quiet)
@@ -3513,7 +3508,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     // A hot restart's program takes the old server's listening socket over instead, once it lets go
     // (CAL-909).
     restarter.port = port
-    restarter.ip = some(props.server_ip.copy())
+    restarter.ip = some(props.listen_ip())
     // Behind the gate, which listens on the port and offers each client on the supervisor's
     // channel, the server listens nowhere itself (CAL-1041).
     let gate_socket = flag(arguments, "--gate-socket")
@@ -3525,14 +3520,14 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         restarter.port = gate_port
         network.set_listen_port(gate_port)
     } else if adoption == none {
-        match network.listen(props.server_ip, port) {
+        match network.listen(props.listen_ip(), port) {
             ok(bound) => {
                 restarter.port = bound
-                restarter.ip = some(props.server_ip.copy())
+                restarter.ip = some(props.listen_ip())
                 network.set_listen_port(bound)
             },
             err(e) => {
-                say(mut out, Level.Warn, "**** FAILED TO BIND TO PORT!", Look.Words(console_cant_listen(server_locale, place.copy(), bind_words(e))))
+                say(mut out, Level.Warn, "**** FAILED TO BIND TO PORT!", Look.Words(console_cant_listen(server_locale, place.copy(), listen_why(server_locale, props.listen_ip(), e))))
                 say(mut out, Level.Warn, "The exception was: {bind_error(e)}", Look.Quiet)
                 say(mut out, Level.Warn, "Perhaps a server is already running on that port?", Look.Quiet)
                 failed_to_start(mut out, mut network, String("java.lang.IllegalStateException: Failed to initialize server"))
@@ -3678,7 +3673,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         }
         if let n = net {
             let back = if config.restart_messages { config.restart_message_back.copy() } else { String() }
-            let listening = taking.take_over(n, mut network, start, i64(config.restart_timeout) * 1000, back, unmanageable, props.server_ip.copy(), restarter.test_once(), mut out)
+            let listening = taking.take_over(n, mut network, start, i64(config.restart_timeout) * 1000, back, unmanageable, props.listen_ip(), restarter.test_once(), mut out)
             // The plugins' state for players the old server had but this one didn't take goes.
             network.settle_carried_plugins()
             if listening != 0 {
@@ -3692,10 +3687,10 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
             let relisten_loc = out.locale()
             let old_ip = taking.ip()
             let old_label = listen_label(old_ip.copy() ?? String(), listening)
-            match taking.relisten(n, listening, props.server_ip.copy(), wanted) {
+            match taking.relisten(n, listening, props.listen_ip(), wanted) {
                 SwitchResult.Unchanged => {},
                 SwitchResult.UnknownOldIp => {
-                    say(mut out, Level.Warn, log_restart_ip_unknown(relisten_loc, listen_label(props.server_ip.copy(), listening)), Look.Plain)
+                    say(mut out, Level.Warn, log_restart_ip_unknown(relisten_loc, listen_label(props.listen_ip(), listening)), Look.Plain)
                 },
                 SwitchResult.Switched { ip: bound_ip, port: bound, ip_changed: ip_changed, port_changed: port_changed } => {
                     restarter.port = bound
@@ -3715,18 +3710,18 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
                     network.set_listen_port(kept_port)
                     let target_port = if port_changed { wanted } else { listening }
                     if ip_changed and port_changed {
-                        say(mut out, Level.Warn, log_restart_ip_port_change_failed(relisten_loc, listen_label(props.server_ip.copy(), target_port), bind_words(e), old_label), Look.Plain)
+                        say(mut out, Level.Warn, log_restart_ip_port_change_failed(relisten_loc, listen_label(props.listen_ip(), target_port), listen_why(relisten_loc, props.listen_ip(), e), old_label), Look.Plain)
                     } else if ip_changed {
-                        say(mut out, Level.Warn, log_restart_ip_change_failed(relisten_loc, listen_label(props.server_ip.copy(), target_port), bind_words(e), old_label), Look.Plain)
+                        say(mut out, Level.Warn, log_restart_ip_change_failed(relisten_loc, listen_label(props.listen_ip(), target_port), listen_why(relisten_loc, props.listen_ip(), e), old_label), Look.Plain)
                     } else {
-                        say(mut out, Level.Warn, log_restart_port_change_failed(relisten_loc, wanted, bind_words(e), listening), Look.Plain)
+                        say(mut out, Level.Warn, log_restart_port_change_failed(relisten_loc, wanted, listen_why(relisten_loc, props.listen_ip(), e), listening), Look.Plain)
                     }
                 },
                 SwitchResult.Lost { error: e, restore_error: e2 } => {
                     restarter.port = 0
                     restarter.ip = none
                     network.set_listen_port(0)
-                    say(mut out, Level.Error, log_restart_ip_change_lost(relisten_loc, listen_label(props.server_ip.copy(), listening), bind_words(e), old_label, bind_words(e2)), Look.Plain)
+                    say(mut out, Level.Error, log_restart_ip_change_lost(relisten_loc, listen_label(props.listen_ip(), listening), listen_why(relisten_loc, props.listen_ip(), e), old_label, listen_why(relisten_loc, old_ip.copy() ?? String(), e2)), Look.Plain)
                 },
             }
         }
@@ -3742,7 +3737,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
             wait_for_port(if management_host.to_lower_root() == "localhost" { String("127.0.0.1") } else { management_host.copy() }, management_port)
         }
         if props.enable_rcon {
-            wait_for_port(props.server_ip.copy(), u16.try_from(props.rcon_port) ?? 0)
+            wait_for_port(props.listen_ip(), u16.try_from(props.rcon_port) ?? 0)
         }
         if managed and replaying == none {
             if let n = net {
@@ -3833,6 +3828,10 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
             info(mut out, "Wrote replay profile to {saved}")
         }
         return
+    }
+    // A tick that waits long for the world generator says so as it waits (CAL-2919).
+    if replaying == none {
+        network.log_searches(out.share())
     }
     // The watchdog, as `initServer` starts it last where `max-tick-time` is more than 0
     // (CAL-507).

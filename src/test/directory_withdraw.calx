@@ -1,0 +1,439 @@
+module test.directory_withdraw
+
+// Uploads their publishers take back from review, and entries they remove (CAL-3352): in the store,
+// where a withdrawal and a decision can't both change a review and no stop leaves staged bytes
+// without one, and through the service, from the creator pages' routes and over MCP.
+
+import plugin.directory_handover.{Owner}
+import plugin.directory_mcp.{Result, Tool, projects}
+import plugin.directory_review.{Decision, Review}
+import plugin.directory_store.{DirectoryStore, Withdrawn}
+import server.i18n.{Locale, directory_not_found, directory_release_approved, directory_release_decided, directory_release_restaged, directory_release_withdrawn}
+import std.fs.{exists, list, remove_dir_all, temp_dir, write}
+import std.http
+import std.http.{Header}
+import std.json.{Json, parse}
+import std.sqlite.{Database, Value}
+import std.thread.{sleep}
+import test.support.directory_uploads.{NOW, account, admin, port_upload, staged, unlisted, upload}
+import test.support.directory_web.{ANSWER_MS, DISK_BLOBS, answer, json_of, refused, send, service_settings, signed_in, started, write_headers}
+import test.support.fake_github.{FakeGitHub}
+
+const ADMIN: str = "4242"
+const DRAFT: str = #"{"kind":"plugin","name":"Teacup","summary":"Tea","category":"utility"}"#
+const NEW_PORT: str = #"{"kind":"port","name":"Teacup","summary":"Tea","category":"world","upstream":"https://example.invalid/mod","original":"Teacup Mod","authors":"Someone","license":"MIT"}"#
+const PORT_DRAFT: str = #"{"revision":1,"kind":"port","category":"world","upstream":"https://example.invalid/mod","original":"Teacup Mod","authors":"Someone","license":"MIT"}"#
+
+fn check(good: bool, what: String) {
+    if not good { panic(what) }
+}
+
+fn outcome(w: Withdrawn) -> str {
+    return match w {
+        Withdrawn.Done => "done",
+        Withdrawn.Decided => "decided",
+        Withdrawn.Unknown => "unknown",
+    }
+}
+
+fn staged_files(dir: String) -> usize {
+    return list("{dir}/staging")!.count(|n| n != "media")
+}
+
+fn draft(store: DirectoryStore, who: Owner, id: str) {
+    check(store.create_creator_project(who, String(id), parse(DRAFT)!)!, "a draft of {id}")
+}
+
+fn has_draft(store: DirectoryStore, who: Owner, id: str) -> bool {
+    return not store.creator_projects(who, String(id))!.is_empty()
+}
+
+fn decided(store: DirectoryStore, r: Review, decision: Decision) -> bool {
+    return store.decide(r, decision, false, admin(), NOW)!
+}
+
+fn withdrawals() {
+    let dir = temp_dir()!
+    let store = DirectoryStore.open(dir)!
+    let alice = account("100")
+    let bob = account("200")
+    let bytes = upload("teacup", "1.0.0", "first")
+    let first = staged(store, bytes, alice)
+    let file = "{dir}/staging/{first.sha256}.calcite"
+    check(outcome(store.withdraw(first.sha256, bob)!) == "unknown" and outcome(store.withdraw("ab".repeat(32), bob)!) == "unknown", "another's upload is as one that isn't there")
+    check(outcome(store.withdraw(String("../incoming"), alice)!) == "unknown", "only a digest")
+    check(exists(file) and store.pending(none, 10)!.len() == 1, "it stays in review")
+    check(outcome(store.withdraw(first.sha256, alice)!) == "done", "its publisher withdraws it")
+    check(not exists(file) and store.pending(none, 10)!.is_empty() and store.review(first.sha256)! == none, "with its bytes and its place in the queue")
+    check(outcome(store.withdraw(first.sha256, alice)!) == "unknown", "once")
+    let left = store.creator_projects(alice, String("teacup"))!
+    check(left.len() == 1 and not has_draft(store, bob, "teacup"), "what it said is their draft")
+    // What an edit of that draft checks is what the upload's listing was.
+    let edited = match projects(store, alice, Tool.Update(String("teacup"), 1, parse(#"{"category":"world"}"#)!))! {
+        Result.Data(d) => d,
+        Result.Error(e) => panic("{e}"),
+        Result.Invalid(p) => panic(p.text()),
+    }
+    check(edited.get(String("category")) == some(Json.Str(String("world"))) and edited.get(String("calcite")) != none, "and it can be edited: {edited}")
+    let ported = staged(store, port_upload("ported", "1.0.0", "port"), alice)
+    check(outcome(store.withdraw(ported.sha256, alice)!) == "done", "a port withdrawn")
+    let port_draft = projects(store, alice, Tool.Update(String("ported"), 1, parse(#"{"kind":"plugin"}"#)!))!
+    if let Result.Invalid(p) = port_draft { panic("a port's draft: {p.text()}") }
+    let was = store.creator_projects(alice, String("ported"))![0].copy()
+    check(was.get(String("authors")) != none and was.get(String("original")) != none and was.get(String("upstream")) != none and was.get(String("permission")) != none, "a port's draft has what a port says: {was}")
+    // An admin who decides it too late changes nothing.
+    check(not decided(store, first, Decision.ManuallyApproved) and not decided(store, first, Decision.Rejected), "a decision after it changes nothing")
+    check(store.owner(String("teacup"))! == none, "and makes nobody the owner")
+
+    // The same bytes go in again, unlike rejected ones, and stay out of reach once decided.
+    let again = staged(store, bytes, alice)
+    check(again.decision == Decision.Pending and exists(file), "the same bytes again")
+    // Bob's own upload of the ID, from before it has an owner.
+    let other = staged(store, upload("teacup", "2.0.0", "bob"), bob)
+    check(outcome(store.withdraw(other.sha256, alice)!) == "unknown", "an ID without an owner lets nobody withdraw another's upload")
+    check(decided(store, again, Decision.ManuallyApproved), "approved")
+    check(outcome(store.withdraw(again.sha256, alice)!) == "decided" and outcome(store.withdraw(again.sha256, bob)!) == "unknown", "an approved one stays, and only its publisher hears why")
+    check(store.review(again.sha256)!?.decision == some(Decision.ManuallyApproved) and exists(file), "with its bytes")
+    check(outcome(store.withdraw(other.sha256, alice)!) == "done", "the owner withdraws another's upload of the ID")
+    let bad = staged(store, upload("teacup", "3.0.0", "bad"), alice)
+    check(decided(store, bad, Decision.Rejected) and outcome(store.withdraw(bad.sha256, alice)!) == "decided", "a rejected one stays rejected")
+    check(staged(store, upload("teacup", "3.0.0", "bad"), alice).decision == Decision.Rejected, "sent again too")
+    store.close()!
+    remove_dir_all(dir)!
+}
+
+// A stop between the commit and the removal of the bytes, and one between the bytes' move into
+// staging and the commit of their review, both leave a file no review needs.
+fn stops() {
+    let dir = temp_dir()!
+    let alice = account("100")
+    let bytes = upload("teacup", "1.0.0", "first")
+    let store = DirectoryStore.open(dir)!
+    let gone = staged(store, bytes, alice)
+    let kept = staged(store, upload("teacup", "1.1.0", "kept"), alice)
+    let approved = staged(store, upload("teacup", "1.2.0", "approved"), alice)
+    check(decided(store, approved, Decision.ManuallyApproved), "approved, not published")
+    check(outcome(store.withdraw(gone.sha256, alice)!) == "done", "withdrawn")
+    store.close()!
+    let left = "{dir}/staging/{gone.sha256}.calcite"
+    write(left.copy(), bytes)!
+    // A catalog from before entries could be removed.
+    let catalog = Database.open("{dir}/catalog.sqlite")!
+    catalog.execute_script("DROP TABLE removed_reviews;")!
+    catalog.close()!
+    let reopened = DirectoryStore.open(dir)!
+    check(not exists(left), "bytes no review needs go at the next open")
+    check(reopened.creator_releases(alice, String("teacup"))!.len() == 2, "an older catalog opens as it is")
+    check(staged_files(dir.copy()) == 2 and exists("{dir}/staging/{kept.sha256}.calcite") and exists("{dir}/staging/{approved.sha256}.calcite"), "those of a pending review and of an approved one not published stay")
+    check(reopened.publish(approved.sha256, unlisted(7, "online-1"), NOW)!, "and it can be published")
+    reopened.close()!
+    remove_dir_all(dir)!
+}
+
+fn invalid(r: Result) -> bool {
+    return match r {
+        Result.Invalid(p) => p.at == "kind",
+        _ => false,
+    }
+}
+
+fn entries() {
+    let dir = temp_dir()!
+    let store = DirectoryStore.open(dir)!
+    let alice = account("100")
+    let bob = account("200")
+    draft(store, alice, "teacup")
+    draft(store, bob, "teacup")
+    let bad_bytes = upload("teacup", "0.9.0", "bad")
+    let bad = staged(store, bad_bytes, alice)
+    check(decided(store, bad, Decision.Rejected), "one rejected")
+    let one = staged(store, upload("teacup", "1.0.0", "one"), alice)
+    let two = staged(store, upload("teacup", "1.1.0", "two"), alice)
+    let theirs = staged(store, upload("teacup", "1.0.0", "bob"), bob)
+    let elsewhere = staged(store, upload("saucer", "1.0.0", "saucer"), alice)
+    let nothing = store.remove_entry(account("300"), String("teacup"))!
+    check(not nothing.found and nothing.withdrawn.is_empty() and not nothing.settled, "nothing of a stranger's is there")
+    let removed = store.remove_entry(alice, String("teacup"))!
+    check(removed.found and not removed.settled and removed.withdrawn.len() == 2 and removed.withdrawn.contains(one.sha256.copy()) and removed.withdrawn.contains(two.sha256.copy()), "both uploads in review")
+    check(not has_draft(store, alice, "teacup") and has_draft(store, bob, "teacup"), "the draft, and only theirs")
+    check(store.uploads_of(alice, none, 10)!.len() == 1 and store.creator_releases(alice, String("teacup"))!.is_empty(), "nothing of it is listed, the rejected upload neither")
+    check(staged_files(dir.copy()) == 2 and store.pending(none, 10)!.len() == 2 and store.review(elsewhere.sha256)! != none, "another's upload and another entry stay")
+    check(not store.remove_entry(alice, String("teacup"))!.found, "once")
+    check(staged(store, bad_bytes, alice).decision == Decision.Rejected and store.creator_releases(alice, String("teacup"))!.len() == 1, "rejected bytes stay rejected, and are listed again when sent again")
+
+    // The ID is free, so the next to be approved owns it, and what's approved stays.
+    check(decided(store, theirs, Decision.ManuallyApproved) and store.owner(String("teacup"))! == some(bob.copy()), "another account takes the ID")
+    let to_port = projects(store, bob, Tool.Update(String("teacup"), 1, parse(PORT_DRAFT)!))!
+    check(invalid(to_port), "its type is set")
+    check(store.update_creator_project(bob, String("teacup"), 1, parse(PORT_DRAFT)!)!, "a draft that was a port when a plugin was approved")
+    let back = projects(store, bob, Tool.Update(String("teacup"), 2, parse(DRAFT)!))!
+    check(not invalid(back), "can change to the approved type")
+    let next = staged(store, upload("teacup", "2.0.0", "next"), bob)
+    let settled = store.remove_entry(bob, String("teacup"))!
+    check(settled.found and settled.settled and settled.withdrawn.is_empty() and not has_draft(store, bob, "teacup"), "only the draft goes once a release is approved")
+    check(store.review(theirs.sha256)!?.decision == some(Decision.ManuallyApproved) and store.review(next.sha256)! != none and store.owner(String("teacup"))! == some(bob.copy()), "with its releases and its owner")
+    let bare = store.remove_entry(bob, String("teacup"))!
+    check(not bare.found and bare.settled, "and says so without a draft")
+    check(invalid(projects(store, bob, Tool.Create(String("teacup"), parse(NEW_PORT)!))!), "a new draft has the approved type too")
+    check(not invalid(projects(store, bob, Tool.Create(String("saucer"), parse(NEW_PORT)!))!), "and one of an ID with nothing approved has either")
+    check(not invalid(projects(store, bob, Tool.Create(String("teacup"), parse(DRAFT)!))!), "and can be made with it")
+    store.close()!
+    remove_dir_all(dir)!
+}
+
+fn message(resp: http.Response) -> String {
+    return json_of(resp).get(String("message"))?.as_str() ?? String()
+}
+
+fn sent(port: u16, who: List<Header>, bytes: List<u8>) -> String {
+    let resp = send("POST", port, String("/api/v1/uploads"), who.copy(), bytes)
+    check(resp.status == 202 or resp.status == 200, "an upload: HTTP {resp.status}, {json_of(resp)}")
+    return json_of(resp).pointer("/upload/sha256")!.as_str()!
+}
+
+fn count(port: u16, path: str, who: List<Header>, key: str) -> usize {
+    return json_of(send("GET", port, String(path), who.copy(), [])).get(String(key))!.len()
+}
+
+fn tool(port: u16, token: String, name: str, args: String) -> Json {
+    let body = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"#{name}","arguments":#{args}}}"#
+    let headers: List<Header> = [Header { name: String("Authorization"), value: "Bearer {token}" }, Header { name: String("Content-Type"), value: String("application/json") }]
+    return json_of(send("POST", port, String("/mcp"), headers, body.to_bytes()))
+}
+
+fn begun(method: str, port: u16, path: String, who: List<Header>, body: List<u8>) -> http.Request {
+    return http.request(String(method), "http://127.0.0.1:{port}{path}", who.copy(), body.copy(), ANSWER_MS, 1 << 20, http.Version.Http1, 0)
+}
+
+fn routes() {
+    let gh = FakeGitHub.start("kid-1")
+    let dir = temp_dir()!
+    let svc = started(service_settings(dir.copy(), gh, false, "{DISK_BLOBS}\n[limits]\nuploads_per_hour = 200\nuploads_per_day = 200\n"))
+    let port = svc.port
+    let (admin_session, admin_form) = signed_in(port, ADMIN)
+    let (alice_session, alice_form) = signed_in(port, "100")
+    let (bob_session, bob_form) = signed_in(port, "200")
+    let boss = write_headers(admin_session, admin_form)
+    let alice = write_headers(alice_session.copy(), alice_form)
+    let bob = write_headers(bob_session, bob_form)
+    let approve = String(#"{"decision":"approve"}"#).to_bytes()
+
+    let bytes = upload("teacup", "1.0.0", "wrong type")
+    let digest = sent(port, alice, bytes)
+    let at = "/api/v1/uploads/{digest}"
+    let nowhere = "/api/v1/uploads/{"ab".repeat(32)}"
+    let not_theirs = send("DELETE", port, at.copy(), bob.copy(), [])
+    let not_there = send("DELETE", port, nowhere, bob.copy(), [])
+    check(not_theirs.status == 404 and not_theirs.body == not_there.body and message(not_theirs) == directory_not_found(Locale.En), "another's upload answers as one that isn't there")
+    refused(send("DELETE", port, at.copy(), [], []), 401, "signed_out", "a withdrawal by no one")
+    refused(send("DELETE", port, at.copy(), [Header { name: String("Cookie"), value: "calcite_directory_session={alice_session}" }], []), 403, "cross_site", "a withdrawal without the form token")
+    let done = send("DELETE", port, at.copy(), alice.copy(), [])
+    check(done.status == 200 and json_of(done) == parse(#"{"withdrawn":true}"#)!, "withdrawn: HTTP {done.status}")
+    refused(send("DELETE", port, at.copy(), alice.copy(), []), 404, "not_found", "withdrawn twice")
+    check(count(port, "/api/v1/uploads", alice, "uploads") == 0 and count(port, "/api/v1/admin/pending", boss, "pending") == 0, "it left the creator's list and the admins' queue")
+    let late = send("POST", port, "/api/v1/admin/reviews/{digest}", boss.copy(), approve.copy())
+    check(late.status == 404 and message(late) == directory_release_withdrawn(Locale.En), "an admin who approves it then hears why: {json_of(late)}")
+
+    // What it said is a draft now, which takes the right type and category.
+    let project = String("/api/v1/projects/teacup")
+    let kept = json_of(send("GET", port, project.copy(), alice.copy(), [])).get(String("project")) ?? Json.Null
+    check(kept.get(String("kind")) == some(Json.Str(String("plugin"))) and kept.get(String("revision")) == some(Json.Int(1)) and kept.get(String("name")) != none and kept.get(String("summary")) != none, "the draft the upload left: {kept}")
+    let changed = send("PUT", port, project.copy(), alice.copy(), String(PORT_DRAFT).to_bytes())
+    check(changed.status == 200 and json_of(changed).pointer("/project/kind") == some(Json.Str(String("port"))) and json_of(changed).pointer("/project/category") == some(Json.Str(String("world"))), "its type and category change: {json_of(changed)}")
+    check(sent(port, alice, bytes) == digest, "the same bytes can go in again")
+    let removed = send("DELETE", port, project.copy(), alice.copy(), [])
+    check(removed.status == 200 and json_of(removed) == parse(#"{"removed":true}"#)!, "the entry removed: {json_of(removed)}")
+    check(count(port, "/api/v1/uploads", alice, "uploads") == 0 and count(port, "/api/v1/projects", alice, "drafts") == 0, "with its draft and its upload")
+    refused(send("DELETE", port, project.copy(), alice.copy(), []), 404, "not_found", "removed twice")
+
+    // Approved, it's no longer theirs to withdraw, remove or make a plugin again.
+    check(send("PUT", port, project.copy(), alice.copy(), String(DRAFT).to_bytes()).status == 200, "a draft again")
+    check(send("PUT", port, project.copy(), alice.copy(), String(PORT_DRAFT).to_bytes()).status == 200, "as a port")
+    let good = sent(port, alice, port_upload("teacup", "1.0.0", "right type"))
+    check(send("POST", port, "/api/v1/admin/reviews/{good}", boss.copy(), approve.copy()).status == 200, "approved")
+    let too_late = send("DELETE", port, "/api/v1/uploads/{good}", alice.copy(), [])
+    check(too_late.status == 409 and message(too_late) == directory_release_decided(Locale.En), "a withdrawal after the approval: {json_of(too_late)}")
+    refused(send("PUT", port, project.copy(), alice.copy(), String(#"{"revision":2,"kind":"plugin"}"#).to_bytes()), 400, "bad_request", "another type after the approval")
+    check(send("PUT", port, project.copy(), alice.copy(), String(#"{"revision":2,"kind":"port","summary":"Later"}"#).to_bytes()).status == 200, "the type it has is no change")
+    check(json_of(send("DELETE", port, project.copy(), alice.copy(), [])) == parse(#"{"removed":"draft"}"#)!, "only its draft goes")
+    let stays = send("DELETE", port, project, alice.copy(), [])
+    check(stays.status == 409 and message(stays) == directory_release_approved(Locale.En), "and nothing else: {json_of(stays)}")
+    check(send("GET", port, "/blobs/{good}.calcite", [], []).status == 200, "it's still served")
+
+    // Over MCP.
+    let token = json_of(send("POST", port, String("/api/v1/creator-keys"), alice.copy(), [])).get(String("token"))!.as_str()!
+    let stranger = json_of(send("POST", port, String("/api/v1/creator-keys"), bob.copy(), [])).get(String("token"))!.as_str()!
+    let mine = sent(port, alice, upload("saucer", "1.0.0", "over mcp"))
+    let args = #"{"sha256":"#{mine}"}"#
+    let missing = #"{"sha256":"#{"ab".repeat(32)}"}"#
+    let other = tool(port, stranger, "withdraw_release", args)
+    check(other == tool(port, stranger, "withdraw_release", missing) and other.pointer("/result/content/0/text") == some(Json.Str(String("release_not_found"))), "another's submission over MCP answers as one that isn't there")
+    let taken = tool(port, token, "withdraw_release", args)
+    check(taken.pointer("/result/structuredContent/data") == some(Json.Bool(true)), "withdrawn over MCP: {taken}")
+    let decided_one = tool(port, token, "withdraw_release", #"{"sha256":"#{good}"}"#)
+    check(decided_one.pointer("/result/content/0/text") == some(Json.Str(String("release_decided"))), "an approved one over MCP: {decided_one}")
+    _ = sent(port, alice, upload("saucer", "1.0.0", "over mcp"))
+    check(tool(port, token, "delete_project", #"{"project":"saucer"}"#).pointer("/result/structuredContent/data") == some(Json.Bool(true)) and count(port, "/api/v1/admin/pending", boss, "pending") == 0, "an entry removed over MCP takes its upload along")
+
+    // A withdrawal and an approval at once: exactly one of them happens.
+    var withdrawn = 0
+    for (i, id) in ["race-a", "race-b", "race-c", "race-d", "race-e", "race-f", "race-g", "race-h", "race-i", "race-j", "race-k", "race-l"].enumerate() {
+        let raced = sent(port, alice, upload(id, "1.0.0", "race"))
+        let take = "/api/v1/uploads/{raced}"
+        let give = "/api/v1/admin/reviews/{raced}"
+        // Each is sent first every other round.
+        var calls: List<http.Request> = []
+        if i % 2 == 0 { calls.push(begun("DELETE", port, take.copy(), alice, [])) }
+        calls.push(begun("POST", port, give, boss, approve))
+        if i % 2 == 1 { calls.push(begun("DELETE", port, take, alice, [])) }
+        let last = answer(calls.remove(1), String("the second"))
+        let first = answer(calls.remove(0), String("the first"))
+        let (took, gave) = if i % 2 == 0 { (first, last) } else { (last, first) }
+        check((took.status == 200 and gave.status == 404) or (took.status == 409 and gave.status == 200), "round {i}: the withdrawal got HTTP {took.status}, the approval {gave.status}")
+        let served = send("GET", port, "/blobs/{raced}.calcite", [], []).status == 200
+        check(served == (gave.status == 200), "round {i}: what's served")
+        if took.status == 200 { withdrawn += 1 }
+    }
+    println("{withdrawn} of 12 withdrawn before their approval")
+    svc.stop()
+    check(staged_files("{dir}/store") == 0, "nothing is left in staging")
+    remove_dir_all(dir)!
+    gh.stop()
+}
+
+// A withdrawn upload stops counting against its account's storage.
+fn storage() {
+    let gh = FakeGitHub.start("kid-1")
+    let dir = temp_dir()!
+    let one = upload("teacup", "1.0.0", "one")
+    let two = upload("teacup", "1.1.0", "two")
+    let svc = started(service_settings(dir.copy(), gh, false, "{DISK_BLOBS}\n[limits]\naccount_bytes = {one.len() + two.len() / 2}\n"))
+    let (session, form) = signed_in(svc.port, "100")
+    let alice = write_headers(session, form)
+    let digest = sent(svc.port, alice, one)
+    refused(send("POST", svc.port, String("/api/v1/uploads"), alice.copy(), two.copy()), 403, "storage", "an upload past the account's storage")
+    check(send("DELETE", svc.port, "/api/v1/uploads/{digest}", alice.copy(), []).status == 200, "withdrawn")
+    _ = sent(svc.port, alice, two)
+    // The draft the first one left goes too.
+    check(send("DELETE", svc.port, String("/api/v1/projects/teacup"), alice.copy(), []).status == 200, "an entry removed")
+    _ = sent(svc.port, alice, one)
+    svc.stop()
+    remove_dir_all(dir)!
+    gh.stop()
+}
+
+// How the upload log in `dir` counts `digest`: its rows kept.
+fn counted(dir: String, digest: String) -> i64 {
+    let log = Database.open_read("{dir}/store/service.sqlite")!
+    let row = log.query_one("SELECT coalesce(sum(kept), 0) FROM uploads WHERE sha256=?", [Value.Text(digest.copy())])! ?? panic("no count")
+    log.close()!
+    return row[0].as_int()!
+}
+
+// A stop between the catalog's change and the upload log's leaves an upload counted that nothing is
+// kept of. The next start frees it, and leaves what's kept (CAL-3355).
+fn left_counted() {
+    let gh = FakeGitHub.start("kid-1")
+    let dir = temp_dir()!
+    let settings = service_settings(dir.copy(), gh, false, String(DISK_BLOBS))
+    var svc = started(settings.copy())
+    let (admin_session, admin_form) = signed_in(svc.port, ADMIN)
+    let (session, form) = signed_in(svc.port, "100")
+    let boss = write_headers(admin_session, admin_form)
+    let alice = write_headers(session, form)
+    let withdrawn = sent(svc.port, alice, upload("teacup", "1.0.0", "withdrawn"))
+    let rejected = sent(svc.port, alice, upload("teacup", "1.1.0", "rejected"))
+    let approved = sent(svc.port, alice, upload("teacup", "1.2.0", "approved"))
+    let revoked = sent(svc.port, alice, upload("teacup", "1.3.0", "revoked"))
+    let pending = sent(svc.port, alice, upload("teacup", "1.4.0", "pending"))
+    check(send("DELETE", svc.port, "/api/v1/uploads/{withdrawn}", alice.copy(), []).status == 200, "withdrawn")
+    for (digest, decision) in [(rejected.copy(), "reject"), (approved.copy(), "approve"), (revoked.copy(), "approve")] {
+        check(send("POST", svc.port, "/api/v1/admin/reviews/{digest}", boss.copy(), #"{"decision":"#{decision}"}"#.to_bytes()).status == 200, "{decision}")
+    }
+    check(send("POST", svc.port, "/api/v1/admin/revoke/{revoked}", boss.copy(), []).status == 200, "revoked")
+    svc.stop()
+    check(counted(dir, withdrawn) == 0 and counted(dir, rejected) == 0, "neither counts")
+
+    // As the stop leaves it.
+    let log = Database.open("{dir}/store/service.sqlite")!
+    log.execute_script("UPDATE uploads SET kept = 1;")!
+    log.close()!
+    svc = started(settings)
+    var waited = 0
+    while counted(dir, withdrawn) + counted(dir, rejected) != 0 {
+        check(waited < 200, "the start frees them")
+        unsafe { sleep(50000000) }
+        waited += 1
+    }
+    // The same bytes count again once they're sent again. By then all that the start freed is.
+    check(sent(svc.port, alice, upload("teacup", "1.0.0", "withdrawn")) == withdrawn and counted(dir, withdrawn) == 1, "sent again")
+    check(counted(dir, approved) == 1 and counted(dir, revoked) == 1 and counted(dir, pending) == 1, "what's kept still counts")
+    svc.stop()
+    gh.stop()
+    remove_dir_all(dir)!
+}
+
+// The pending upload `digest` as the admins' queue shows it, as the body of a decision on it.
+fn seen(port: u16, boss: List<Header>, digest: String, decision: str) -> String {
+    let Json.Array(pending) = json_of(send("GET", port, String("/api/v1/admin/pending"), boss.copy(), [])).get(String("pending"))! else panic("no queue")
+    for p in pending {
+        if p.get(String("sha256")) == some(Json.Str(digest.copy())) {
+            return #"{"decision":"#{decision}","publisher":#{p.get(String("publisher"))!},"staged_at":#{p.get(String("staged_at"))!}}"#
+        }
+    }
+    panic("{digest} isn't in the queue")
+}
+
+// An admin decides on the upload they saw. When its publisher withdrew it and another sent the same
+// bytes, nothing is decided and the other doesn't become the ID's owner (CAL-3356).
+fn changed_hands() {
+    let gh = FakeGitHub.start("kid-1")
+    let dir = temp_dir()!
+    let svc = started(service_settings(dir.copy(), gh, false, String(DISK_BLOBS)))
+    let port = svc.port
+    let (admin_session, admin_form) = signed_in(port, ADMIN)
+    let (alice_session, alice_form) = signed_in(port, "100")
+    let (bob_session, bob_form) = signed_in(port, "200")
+    let boss = write_headers(admin_session, admin_form)
+    let alice = write_headers(alice_session, alice_form)
+    let bob = write_headers(bob_session, bob_form)
+    let bytes = upload("teacup", "1.0.0", "same bytes")
+    let digest = sent(port, alice, bytes)
+    let at = "/api/v1/admin/reviews/{digest}"
+    let approve = seen(port, boss, digest, "approve").to_bytes()
+    let reject = seen(port, boss, digest, "reject").to_bytes()
+    check(send("DELETE", port, "/api/v1/uploads/{digest}", alice.copy(), []).status == 200, "withdrawn")
+    check(send("POST", port, at.copy(), boss.copy(), approve.copy()).status == 404, "nothing to decide")
+    check(sent(port, bob, bytes) == digest, "another sends the same bytes")
+    let refusal = send("POST", port, at.copy(), boss.copy(), approve)
+    check(refusal.status == 409 and json_of(refusal).get(String("error")) == some(Json.Str(String("changed"))) and message(refusal) == directory_release_restaged(Locale.En), "an approval of what alice sent: {json_of(refusal)}")
+    refused(send("POST", port, at.copy(), boss.copy(), reject), 409, "changed", "a rejection of it")
+    check(count(port, "/api/v1/admin/pending", boss, "pending") == 1 and send("GET", port, "/blobs/{digest}.calcite", [], []).status == 404, "it's still in review")
+
+    // The same publisher, and another time.
+    let now_seen = seen(port, boss, digest, "approve")
+    let doc = parse(now_seen)!
+    let Json.Int(staged_then) = doc.get(String("staged_at"))! else panic("no time")
+    refused(send("POST", port, at.copy(), boss.copy(), now_seen.replace("\"staged_at\":{staged_then}", "\"staged_at\":{staged_then - 1}").to_bytes()), 409, "changed", "sent again since")
+    for bad in [#"{"decision":"approve","staged_at":1}"#, #"{"decision":"approve","publisher":{"provider":"github","account_id":"200"}}"#, #"{"decision":"approve","publisher":"200","staged_at":1}"#, #"{"decision":"approve","publisher":{"provider":"github","account_id":"200"},"staged_at":"1"}"#] {
+        refused(send("POST", port, at.copy(), boss.copy(), String(bad).to_bytes()), 400, "bad_request", bad)
+    }
+    check(send("POST", port, at.copy(), boss.copy(), now_seen.to_bytes()).status == 200, "approved as it's shown")
+    check(send("GET", port, "/blobs/{digest}.calcite", [], []).status == 200, "and published")
+    // Decided already, it's that they hear.
+    refused(send("POST", port, at, boss.copy(), now_seen.to_bytes()), 409, "unchanged", "decided twice")
+    svc.stop()
+    gh.stop()
+    remove_dir_all(dir)!
+}
+
+pub fn main() {
+    withdrawals()
+    stops()
+    entries()
+    routes()
+    storage()
+    left_counted()
+    changed_hands()
+    println("ok")
+}

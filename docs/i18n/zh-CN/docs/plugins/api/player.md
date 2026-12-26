@@ -1241,7 +1241,7 @@ int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 427 | 1.27 | global, region, server, live | `virtual` | `core` | 不绑定协议版本 |
+| 427 | 1.28 | global, region, server, live | `virtual` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_set_suffix(uint64_t ctx, uint64_t player, const uint8_t* suffix_ptr, size_t suffix_len);
@@ -1260,7 +1260,7 @@ int32_t calcite_v1_player_set_suffix(uint64_t ctx, uint64_t player, const uint8_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 428 | 1.27 | global, region, server, live | 无 | `core` | 不绑定协议版本 |
+| 428 | 1.28 | global, region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);

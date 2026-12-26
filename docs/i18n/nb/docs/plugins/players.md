@@ -268,4 +268,4 @@ Kontoen endres ikke, og et lag forsvinner når spilleren kobler fra, eller når 
 
 I en [live-instans](live-instance.md#players) virker disse kallene for alle spillere, og `live_player` og andre virker med en gang.
 
-Se referansen for [spillere](../../../../../docs/plugins/api/player.md).
+Se referansen for [spillere](api/player.md).
