@@ -257,9 +257,19 @@ pub interface Runtime {
     fn unload(mut self, handle: u64)
 }
 
+// A registry reload gives the server and the terrain workers the same state numbers and
+// the same book, so the first block lookup on either makes the tables for both.
+fn bind_terrain(bindings: mut Bindings, updated: TerrainRegistries) {
+    bindings.vanilla = some(updated.vanilla.copy())
+    bindings.items = some(updated.items.copy())
+    bindings.states = some(updated.states.copy())
+    bindings.block_book = updated.block_book.copy()
+    bindings.custom = updated.custom.copy()
+}
+
 pub interface ReloadRegistries {
     fn allowed(self) -> bool
-    fn install(mut self, custom: Shared<PluginRegistries>, previous: PluginRegistries) -> (Shared<Registries>, Shared<ItemCodecs>) ! Problem
+    fn install(mut self, custom: Shared<PluginRegistries>, previous: PluginRegistries) -> Shared<TerrainRegistries> ! Problem
 }
 
 struct RefuseRegistryReload {}
@@ -267,7 +277,7 @@ struct RefuseRegistryReload {}
 impl ReloadRegistries for RefuseRegistryReload {
     fn allowed(self) -> bool { return false }
 
-    fn install(mut self, custom: Shared<PluginRegistries>, previous: PluginRegistries) -> (Shared<Registries>, Shared<ItemCodecs>) ! Problem {
+    fn install(mut self, custom: Shared<PluginRegistries>, previous: PluginRegistries) -> Shared<TerrainRegistries> ! Problem {
         _ = self
         _ = custom
         _ = previous
@@ -1856,11 +1866,7 @@ impl TerrainSlot {
         let words = if self.native() { native_table(host.addr(), self.features) } else { List<u64>() }
         var bindings = Bindings.empty(none)
         if let updated = registries {
-            bindings.vanilla = some(updated.vanilla.copy())
-            bindings.items = some(updated.items.copy())
-            bindings.states = some(updated.states.copy())
-            bindings.block_book = updated.block_book.copy()
-            bindings.custom = updated.custom.copy()
+            bind_terrain(mut bindings, updated)
         } else {
             bindings.vanilla = self.vanilla.copy()
             bindings.items = self.items.copy()
@@ -9511,6 +9517,12 @@ fn take_ahead(p: mut Plugin, bindings: Bindings, handler: String, scope: u32, bu
     return some(out)
 }
 
+// A call that routes no services uses the loader's clock. Even without a data folder, a
+// plugin can wait on chunks or be the first to ask for the block tables (CAL-2839).
+fn call_clock(bindings: Bindings) -> u64 {
+    return if bindings.service_clock == 0 { bindings.folder_clock } else { bindings.service_clock }
+}
+
 fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, handler: String, entry: Entry, scope: u32, load: bool, budget: Budget, kind: u32, subject: u64, input: List<u8>, statuses_fault: bool, replay_cap: bool = false) -> Outcome {
     // A `sense` call that ran ahead on a worker takes what it came to there (CAL-1801). A replay's
     // takes a run ahead where the recording's turn took one, and only there: its lanes, which only
@@ -9543,10 +9555,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
         }
     }
     let status_faults = entry == Entry.Call and statuses_fault
-    // A call that routes no services has no clock of its own to keep the time of data folder calls,
-    // of chunks it waits for and of the block tables it's first to ask for off its budget, so it's
-    // on the loader's (CAL-2839).
-    let service_clock = if bindings.service_clock == 0 { bindings.folder_clock } else { bindings.service_clock }
+    let service_clock = call_clock(bindings)
     // A service's own time leaves out every service it calls; any other call's, only those that
     // faulted (CAL-1760).
     let clock = if budget == Budget.Service { routed_clock(service_clock) } else { service_clock }
@@ -9772,8 +9781,7 @@ fn invoke_live(p: mut Plugin, bindings: mut Bindings, handler: String, slot: usi
     let nest = bindings.nest
     let outer = clock_ns(nest)
     set_clock(nest, 0)
-    // As in `invoke_backend`, the time of its data folder calls is off its budget.
-    let clock = if bindings.service_clock == 0 and p.manifest.data_folder != none { bindings.folder_clock } else { bindings.service_clock }
+    let clock = call_clock(bindings)
     // What the call does to these is for its own reads: the loader's change as it ends well.
     let online = bindings.online.copy()
     let draws = bindings.draws
@@ -10476,12 +10484,9 @@ impl PluginHost {
                 if reg.custom.finish_reload() {
                     let custom = Shared(reg.custom.copy())
                     match registries.install(custom, self.bindings.custom.value) {
-                        ok((vanilla, items)) => {
-                            self.bindings.custom = custom
-                            self.bindings.vanilla = some(vanilla)
-                            self.bindings.items = some(items)
+                        ok(terrain) => {
+                            bind_terrain(mut self.bindings, terrain.value)
                             self.bindings.prepare_text()
-                            self.bindings.prepare_states()
                         },
                         err(why) => problem = some(why),
                     }
