@@ -60,6 +60,7 @@ The stable, flat ABI between Calcite and its plugins. Native plugins reach it th
 | [Live instance](live.md) | What a plugin's live instance calls. Each function acts at once and sees what the ones before it did. Positions are in any loaded chunk of any world. Where one of them takes or gives a stack, that's its item's runtime ID as a little-endian `u32`, its count as a little-endian `i32`, then, where it has any, its components patch as a nameless binary NBT compound, a removed one as `!` and its ID; no bytes are an empty stack. A component that doesn't encode is left out of a stack that's given, and an item that isn't registered makes it an empty one. A position past 30,000,000 blocks along x or z, or 20,000,000 along y, and NBT more than 496 levels deep are `bad_argument`. What another plugin guards against plugins with `world_guards_set` gives `conflict`, or false where the function says whether anything changed; what this plugin's own entities and blocks do isn't refused, but putting new ones there is. |
 | [Data folder](data_folder.md) | One folder in `plugins/`, read and written at once. Paths are relative to it, with `/` between names. Where `data_folder` in `plugin.toml` is a list, a path starts with its folder's name. A failed call returns `not_found` when the file or a folder on the way isn't there, `denied` for a path outside the folder or one the system refuses, `budget_exceeded` past the limits on calls and bytes, and `io_error` for anything else. `last_error` then says why in words. Time spent in these calls doesn't count toward the plugin's budgets. |
 | [Databases in the data folder](database.md) | SQLite databases in the plugin's data folder, driven a call at a time as SQLite's own interface is. It's for code that brings a database driver, such as a plugin converted from Java. `async_sql` is simpler, and doesn't hold the tick up. SQL reaches no file outside the folder: an `ATTACH` that `database_run` gets alone takes a path in it, and any other, like `VACUUM INTO`, only a database in memory. Each call returns a reply, which starts with 33 bytes, little-endian: SQLite's result code (`i32`), flags (`u8`: 1 for an open transaction, 2 where the call failed because SQLite would have waited for a lock, which another of the plugin's connections may have, 4 for a call that goes on off the tick), `changes()`, `total_changes()` and the last inserted row's ID (`i64` each), and the length of SQLite's words for an error (`u32`), which are at the reply's end. An error of SQLite's is such a reply too. A failed call returns `bad_handle` for a database or a statement that isn't there, `denied` for a path outside the folder, and `budget_exceeded` past the data folder's limits. Time spent in these calls doesn't count toward the plugin's budgets. |
+| [Web pages](web.md) | Paths on the server's own port whose requests go to a program on this machine, and the address a player's browser finds them at. |
 | [Events](events.md) | Every event, its scopes and its fields. |
 | [Providers](providers.md) | Every replaceable game system and its ops. |
 | [Types](types.md) | Enums and the layouts of bulk records. |
@@ -150,6 +151,7 @@ A handle is a `u64`: the slot index in bits 0 to 31, the slot's generation in bi
 | `live` | 14 | 1.22 | A live instance: memory that lasts between the plugin's calls, other than those for worldgen and raw packets, and functions that read and change the world at once. Native plugins only. |
 | `feature_types` | 15 | 1.22 | Feature types of the plugin's for data packs to use in world generation. A native library in `trusted-plugins` has it too, though not `worldgen`. |
 | `data_folder` | 13 | 1.20 | One folder in `plugins/` that a plugin reads and writes at once, such as the one it had as a Java plugin. |
+| `web` | 16 | 1.28 | Web pages on the server's own port, or on one the operator sets, answered by a program on this machine. A host with `plugin-web=false` doesn't have it. |
 
 ## Capabilities
 
@@ -191,6 +193,7 @@ A plugin requests capabilities in `plugin.toml`. By default it gets all of them,
 | `data_folder` | 29 | no | Read and write the folder `data_folder` names in `plugin.toml`, `plugins/<data_folder>/`, with calls that answer at once. With `require-trusted-plugins=true`, needs the operator's grant or a trusted plugin. |
 | `world_files` | 34 | no | Read the files of every world on this server, with `world_file_open`. That includes every player's inventory, ender chest and position. With `require-trusted-plugins=true`, needs the operator's grant or a trusted plugin. |
 | `tcp_listen` | 33 | no | Open TCP ports and take the connections that come, on what `listen` in `plugins/capabilities.toml` allows. With `require-trusted-plugins=true`, needs an explicit grant, even for trusted plugins. |
+| `web` | 32 | no | Pass web requests from outside on to a program on this machine, which only this machine could reach before. |
 
 ### Imports by capability
 
@@ -230,6 +233,7 @@ A `plugin.wasm` that imports one of these `calcite_v1` functions must ask for it
 | `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename`, `database_open`, `database_close`, `database_run`, `database_prepare`, `database_step`, `database_reset`, `database_set`, `database_columns`, `database_copy`, `database_result`, `data_folder_space`, `data_folder_set_modified`, `world_folder_stat`, `world_folder_list` |
 | `world_files` | `world_file_open`, `world_file_read`, `world_file_close` |
 | `tcp_listen` | `async_tcp_listen` |
+| `web` | `web_route`, `web_url` |
 
 ## Exports
 

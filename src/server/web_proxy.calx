@@ -1,0 +1,1839 @@
+/// The web pages plugins have (`plugin.web`): each request is passed on to the program its route
+/// names, and the answer back, with a `Net` of its own on a thread of its own (`server.web_thread`).
+/// The same code runs in the server and, where the crash guard's gate holds the clients, in the
+/// supervisor, so a request is read and rewritten the same way in both.
+///
+/// - **One client connection** takes one request at a time, as many as come.
+/// - **Connections to a program** are shared: one whose answer is whole goes to whoever asks next, so
+///   thousands of requests need only a few. Each new one takes one of the machine's outgoing ports for
+///   up to a minute, and the game needs those too, so there's an end to how fast they're made. A
+///   request that can't have one waits its turn.
+/// - **Heads and bodies** are `server.web_http`'s, read strictly and written afresh. A WebSocket's
+///   bytes go through as they are once the program has said yes, and none before.
+/// - **Slow readers.** A client that takes less than its program gives has the program wait: its
+///   connection is taken out of the `Net` till the client has caught up (`server.web_move`). What's
+///   on its way is held in memory, and all of it together has a limit, as an address's has and each
+///   connection's. Whoever holds the most is cut off first. On Windows nothing can be made to wait,
+///   so there a client that falls too far behind is cut off.
+/// - **A program that isn't there** for a moment, as while it starts, is tried again for a while. One
+///   request at a time tries it, and the others wait for what comes of that, so many and no more.
+///   Once it has been gone for longer they get their answer at once, till it's back.
+/// - **A program that hangs up** on a request is there, and the others go on. That one is sent a few
+///   times more by itself: whatever makes a program do that may be in the request.
+/// - **A step is short.** Of what one client has sent, only a few requests are answered in one, and each
+///   byte is looked at about once, so nobody can keep the others waiting by sending much at a time.
+/// - **The limits** besides: how many connections, in all and from one address, how many clients may be
+///   behind at once, how long and how large a request's head may be, and how long either side may be
+///   silent. Who comes when it's full is told so, on one of a few places more.
+/// - **A bug** met by one request ends that one's connections and nothing else: each step of a
+///   connection is run apart from the rest. The supervisor has to outlive anything that comes here.
+/// - **Resource packs** come first, here too: a browser may ask for one on a connection it has.
+module server.web_proxy
+
+import plugin.packs.{Pack}
+import plugin.web.{Route, route_of}
+import protocol.wire.{DecodeError, Reader, Writer}
+import server.address_limit.{is_public, origin_key}
+import server.byte_range.{ByteRange, byte_range}
+import server.pack_feed.{Allowance, Fed, Feed, found, pack_at, pack_head}
+import server.web_http.{
+    Answer, Asker, Body, Length, MAX_ANSWER_HEAD, MAX_HEAD, Request, Speaks, answer_head, away_answer, chunk, first_target, head_end, last_chunk, own_answer,
+    read_answer, read_request, request_head, speaks,
+}
+import server.web_move.{Mover}
+import std.net.{Address, Conn, Event, Net, close_socket}
+import std.panic.{isolate_owned}
+
+/// The most client connections at once.
+pub const MAX_PAIRS: usize = 1000
+// How many files the rest of the process needs, and the fewest connections there's always room for.
+const KEPT_FILES: u64 = 512
+const FEWEST: u64 = 16
+/// How many more there may be only to be told that it's full, and how long one's request may take.
+pub const MOST_EXTRA: usize = 32
+const EXTRA_NS: u64 = 2 * SECOND
+/// How many clients may be behind at once, with bytes that have waited for over `BEHIND_NS`. For each of
+/// them the system holds a few MiB of its own, most of it what the program has sent and nobody has read
+/// yet, which `BUDGET` knows nothing of. Whoever has been behind the longest is cut off first.
+pub const MOST_BEHIND: usize = 256
+const BEHIND_NS: u64 = SECOND
+
+/// The most bytes held for all connections together, for one address's and for one.
+pub const BUDGET: u64 = 67108864
+pub const ADDRESS_BUDGET: u64 = 16777216
+pub const PAIR_BUDGET: u64 = 8388608
+/// How much may come before what's held is added up again, where that could be too much by then.
+pub const COUNTED: u64 = 262144
+// How much may wait for one side before the other has to, and how much once a quarter of the budget
+// is used. The other goes on when it's down to a quarter of that.
+const HIGH: u64 = 262144
+const HIGH_FULL: u64 = 32768
+// The most a client may send ahead of the request that's being answered.
+const MAX_AHEAD: usize = 65536
+/// How many requests in a row Calcite answers itself on one connection before the others have their turn.
+pub const AT_ONCE: usize = 16
+// The most the `Net` is given at once for one side where nothing can be made to wait. On Windows it sends
+// all it has in one go, and says no sooner than at the end that any of it went.
+const GIVEN: usize = 262144
+
+const SECOND: u64 = 1000000000
+/// How long a request's head may take once it has begun, and a new connection's to begin.
+pub const HEAD_NS: u64 = 10 * SECOND
+/// How long a connection is kept between two requests, and a program's for the next one.
+const IDLE_NS: u64 = 60 * SECOND
+const SPARE_NS: u64 = 4 * SECOND
+/// How many connections to programs may be made at once, and how long till there may be another: 100 a
+/// second. A port stays taken for a minute at most, so they never take more than about 6000 of the 16
+/// to 28 thousand there are, besides those of streams that stay open. More at once would be made for
+/// requests that could soon have had another's.
+pub const NEW_BURST: u64 = 64
+pub const NEW_NS: u64 = 10000000
+// How many requests a program is to have in hand before another waits for one of their connections
+// rather than have its own, how long it does, and how long one counts as in hand: a stream or a slow
+// answer isn't about to be done. No more than that many are opened to one program at a time, as on
+// Windows it may take seconds to be told that there's none.
+const FEW: usize = 16
+const PATIENCE_NS: u64 = 50000000
+const IN_HAND_NS: u64 = SECOND
+// How long a request waits its turn for a connection: `MAX_PAIRS` streams that all come back at once
+// have theirs in less.
+const TURN_NS: u64 = 15 * SECOND
+// How many connections that are done are kept while nobody waits for one, and how lately one must have been
+// used for a request that can't be sent again: the program may be about to close it.
+const MOST_SPARE: usize = 32
+const SURE_NS: u64 = SECOND
+/// How long a program may take to begin its answer, and to go on with one whose length it gave.
+const ANSWER_NS: u64 = 120 * SECOND
+/// How long an answer without a length, such as an event stream, and a WebSocket may be silent.
+const QUIET_NS: u64 = 3600 * SECOND
+/// How long a request waits for a program that refuses connections, and how many do at once. The program
+/// is tried again after a pause, which doubles from the first of these to the second. Where it takes
+/// longer than `SLOW_NS` to be refused, as on Windows, nobody waits for that.
+pub const RETRY_NS: u64 = 2 * SECOND
+pub const MAX_WAITING: usize = 256
+const PAUSE_NS: u64 = 20000000
+pub const MOST_PAUSE_NS: u64 = 100000000
+const SLOW_NS: u64 = 100000000
+/// How many times more a request is sent whose connection the program closed without a word, and the
+/// pause before the first of those. Each is three times the one before. So the 32 connections an
+/// address may have take no more than 100 new ones a second with that.
+pub const MOST_AGAIN: u32 = 3
+const AGAIN_NS: u64 = 100000000
+// A side none of whose bytes go for this long is given up, and so is one that was behind all that
+// time and took less than `SLOWEST` bytes a second, or sent a request's body slower than that.
+const STALL_NS: u64 = 60 * SECOND
+const SLOWEST: u64 = 1024
+// How often it looks at all connections, while something waits to go and otherwise.
+const SWEEP_NS: u64 = 4000000
+const REST_NS: u64 = 250000000
+// How long a pipe from the server has to say whose it is, and the length of what it says.
+const PIPE_NS: u64 = 5 * SECOND
+pub const TOKEN: usize = 32
+
+const LINGER_MS: i64 = 5000
+const REFUSED_LINGER_MS: i64 = 1000
+
+/// How many connections there's room for where the process may have `files` open: each takes two, its
+/// client's and its program's.
+pub fn room_for(files: u64) -> usize {
+    return usize.wrap((files.saturating_sub(KEPT_FILES) / 2).max(FEWEST).min(u64(MAX_PAIRS)))
+}
+
+// --- what there is to serve ----------------------------------------------------------------------
+
+/// What the server tells of its pages, whole each time something of it changes.
+pub struct Table {
+    pub routes: List<Route> = List<Route>()
+    /// The resource packs, and the path of `plugin-resource-pack-url`, where they're asked for too.
+    pub packs: List<Pack> = List<Pack>()
+    pub pack_path: String = "/"
+    /// The most connections one address may have, and the most packs it may download, 0 for no limit.
+    pub per_address: usize = 32
+    pub downloads: usize = 16
+    /// The ports the server itself has pages on: a route to one would go round for ever.
+    pub own_ports: List<u16> = List<u16>()
+    /// The host of `plugin-web-url` where that's HTTPS, which something in front of the server speaks.
+    pub secure_host: String = String()
+    /// What a visitor reads while a page's program doesn't answer: a line, and a page for a browser that
+    /// opens one.
+    pub away: String = String()
+    pub away_page: String = String()
+    /// The same for one who comes when there are as many connections as there may be.
+    pub full: String = String()
+    pub full_page: String = String()
+}
+
+impl Table {
+    /// The pack `target` asks for.
+    fn pack(self, target: String) -> Pack? {
+        let hash = pack_at(target, self.pack_path) ?? pack_at(target, "/") else return none
+        for p in self.packs {
+            if p.sha1 == hash { return some(p.copy()) }
+        }
+        return none
+    }
+
+    /// Whether a new connection that sent `first` is for the pages: it speaks HTTP, there are
+    /// some, and it doesn't ask for a resource pack.
+    pub fn takes(self, first: List<u8>) -> bool {
+        if self.routes.is_empty() or speaks(first) != Speaks.Http { return false }
+        let target = first_target(first) else return true
+        return self.pack(target) == none
+    }
+
+    /// As bytes, for the gate.
+    pub fn encode(self) -> List<u8> {
+        var w = Writer.new()
+        w.u8(1)
+        w.varint(i32.wrap(self.routes.len()))
+        for r in self.routes {
+            w.string(r.path.copy(), 32767)
+            w.string(r.host.copy(), 255)
+            w.u16(r.port)
+        }
+        w.varint(i32.wrap(self.packs.len()))
+        for p in self.packs {
+            w.string(p.sha1.copy(), 64)
+            w.i64(i64.wrap(p.size))
+            w.string(p.file_name.copy(), 255)
+            w.string(p.file.copy(), 32767)
+        }
+        w.string(self.pack_path.copy(), 32767)
+        w.varint(i32.wrap(self.per_address))
+        w.varint(i32.wrap(self.downloads))
+        w.varint(i32.wrap(self.own_ports.len()))
+        for p in self.own_ports { w.u16(p) }
+        w.string(self.secure_host.copy(), 32767)
+        w.string(self.away.copy(), 32767)
+        w.string(self.away_page.copy(), 32767)
+        w.string(self.full.copy(), 32767)
+        w.string(self.full_page.copy(), 32767)
+        return w.into_bytes()
+    }
+
+    pub fn decode(bytes: own List<u8>) -> Table ! DecodeError {
+        var r = Reader.new(bytes)
+        var t = Table {}
+        let form = try r.u8()
+        if form != 1 { fail DecodeError { message: "pages of form {form}" } }
+        for _ in 0..try r.varint() {
+            let path = try r.string(32767)
+            let host = try r.string(255)
+            t.routes.push(Route { path: path, host: host, port: try r.u16() })
+        }
+        for _ in 0..try r.varint() {
+            let sha1 = try r.string(64)
+            let size = u64.wrap(try r.i64())
+            let name = try r.string(255)
+            t.packs.push(Pack { sha1: sha1, size: size, file_name: name, file: try r.string(32767) })
+        }
+        t.pack_path = try r.string(32767)
+        t.per_address = usize.wrap(try r.varint())
+        t.downloads = usize.wrap(try r.varint())
+        for _ in 0..try r.varint() { t.own_ports.push(try r.u16()) }
+        t.secure_host = try r.string(32767)
+        t.away = try r.string(32767)
+        t.away_page = try r.string(32767)
+        t.full = try r.string(32767)
+        t.full_page = try r.string(32767)
+        return t
+    }
+}
+
+/// A resource pack for a client whose bytes another thread passes on, which that thread sends itself:
+/// `std.net` can't send a file through a pipe on every Windows, and it would all wait in memory there.
+pub struct Handed {
+    /// Its pipe's token.
+    pub token: List<u8>
+    /// How many bytes have come through the pipe for the client by then, the pack's head the last.
+    pub after: u64
+    /// The file, and from which byte up to which it goes.
+    pub file: String
+    pub from: u64
+    pub end: u64
+}
+
+// --- one side of a connection --------------------------------------------------------------------
+
+/// A client's connection, or a program's.
+pub struct End {
+    conn: Conn? = none
+    // Its socket while it's out of the `Net`, -1 while it isn't.
+    socket: i64 = -1
+    // Whether the `Net` is given only so much at once, what's to go after that or once it's back in the
+    // `Net`, and how much of that has gone.
+    piecewise: bool = false
+    late: List<u8> = List<u8>()
+    late_at: usize = 0
+    // How long it may linger as it closes, once all that has gone.
+    closes: i64? = none
+    // How many bytes went on it, how many of them had left when that last changed, and when it did.
+    given: u64 = 0
+    gone: u64 = 0
+    moved: u64 = 0
+    // When it was last seen with nothing waiting, or judged for its speed, and what had left then.
+    judged: u64 = 0
+    judged_gone: u64 = 0
+    // Since when something has waited for it all the time, 0 while nothing does.
+    behind: u64 = 0
+}
+
+impl End {
+    /// `c`, whose other side is made to wait where it gets ahead of this one, or, with `piecewise`, isn't.
+    pub fn of(c: Conn, now: u64, piecewise: bool) -> End {
+        return End { conn: some(c), piecewise: piecewise, moved: now, judged: now }
+    }
+
+    /// Whether it's `c`.
+    pub fn is(self, c: Conn) -> bool {
+        return self.conn == some(c)
+    }
+
+    /// Its connection, once the `Net` has all that was to go.
+    pub fn ready(self) -> Conn? {
+        return if self.late_at < self.late.len() { none } else { self.conn }
+    }
+
+    fn there(self) -> bool {
+        return self.conn != none or self.socket >= 0
+    }
+
+    pub fn send(mut self, net: Net, bytes: List<u8>) {
+        if bytes.is_empty() or not self.there() { return }
+        self.given += u64(bytes.len())
+        if not self.piecewise {
+            if let c = self.conn { net.write(c, bytes) } else { self.late.extend(bytes) }
+            return
+        }
+        self.late.extend(bytes)
+        self.feed(net)
+    }
+
+    /// Gives the `Net` more of what waits, once it has sent half of what it had, and closes the connection
+    /// after the last of it where it's to be closed.
+    pub fn feed(mut self, net: Net) {
+        if not self.piecewise { return }
+        let c = self.conn else return
+        if self.late_at < self.late.len() {
+            let has = net.queued(c)
+            if has > GIVEN / 2 { return }
+            let end = (self.late_at + GIVEN - has).min(self.late.len())
+            net.write(c, self.late[self.late_at..end])
+            self.late_at = end
+            if end < self.late.len() {
+                // What has gone is let go of now and then, not each time all the rest would be copied.
+                if self.late_at >= 1048576 {
+                    self.late = self.late[self.late_at..].copy()
+                    self.late_at = 0
+                }
+                return
+            }
+            self.late = List<u8>()
+            self.late_at = 0
+        }
+        if let linger_ms = self.closes.take() { net.close(c, linger_ms) }
+    }
+
+    pub fn waiting(self, net: Net) -> u64 {
+        let queued = if let c = self.conn { net.queued(c) } else { 0usize }
+        return u64(queued + self.late.len() - self.late_at)
+    }
+
+    // Puts it back in the `Net`. False where its socket is no good any more.
+    fn back(mut self, net: Net) -> bool {
+        if self.socket < 0 { return self.conn != none }
+        let socket = self.socket
+        self.socket = -1
+        match net.adopt(socket) {
+            ok(c) => {
+                self.conn = some(c)
+                net.write(c, self.late)
+                self.late = List<u8>()
+                return true
+            },
+            err(_) => {
+                close_socket(socket)
+                self.late = List<u8>()
+                return false
+            },
+        }
+    }
+
+    /// Closes it once all that waits has gone.
+    pub fn close(mut self, net: Net, linger_ms: i64) {
+        if not self.back(net) { return }
+        if self.late_at < self.late.len() {
+            self.closes = some(linger_ms)
+        } else if let c = self.conn {
+            net.close(c, linger_ms)
+        }
+    }
+
+    /// Closes it at once.
+    pub fn cut(mut self, net: Net) {
+        if let c = self.conn { net.abort(c) }
+        if self.socket >= 0 { close_socket(self.socket) }
+        self.conn = none
+        self.socket = -1
+        self.late = List<u8>()
+        self.late_at = 0
+    }
+
+    /// Whether the other side has stopped taking what's sent, or takes it too slowly to wait for.
+    pub fn stalled(mut self, net: Net, now: u64) -> bool {
+        // One that's out of the `Net` can take nothing, which isn't its fault.
+        if self.socket >= 0 {
+            self.moved = now
+            self.judged = now
+            self.behind = 0
+            return false
+        }
+        let waiting = self.waiting(net)
+        if waiting == 0 { self.behind = 0 } else if self.behind == 0 { self.behind = now }
+        let gone = self.given.saturating_sub(waiting)
+        if waiting == 0 or gone > self.gone { self.moved = now }
+        self.gone = gone
+        if waiting == 0 {
+            self.judged = now
+            self.judged_gone = gone
+            return false
+        }
+        if now.saturating_sub(self.moved) > STALL_NS { return true }
+        let age = now.saturating_sub(self.judged)
+        if age <= STALL_NS { return false }
+        let slow = gone.saturating_sub(self.judged_gone) / (age / SECOND) < SLOWEST
+        self.judged = now
+        self.judged_gone = gone
+        return slow
+    }
+}
+
+// --- a client and its program --------------------------------------------------------------------
+
+enum Stage {
+    /// Its next request is on its way, or hasn't begun.
+    Head
+    /// A program was asked, and hasn't said how its answer begins.
+    Asking
+    /// The answer's body is on its way.
+    Answering
+    /// It's a WebSocket, and what comes goes through.
+    Tunnel
+    /// It's sent a resource pack.
+    Pack
+    /// It's answered for the last time, or given up, and closes once that has gone.
+    Closing
+}
+
+struct Pair {
+    client: End
+    program: End = End {}
+    // Where the client connects from, as text and as a number, which is 0 for an address many may share.
+    address: String
+    origin: i64
+    stage: Stage = Stage.Head
+    // When the stage began, or its request did, and when either side was last heard.
+    since: u64
+    heard: u64
+    begun: bool = false
+    // Whether it has had a request before.
+    known: bool = false
+    // Whether it came when it was full, and is here only to be told that.
+    extra: bool = false
+    // What the client sent, how much of it has been used, and how much of the rest is known not to end a
+    // head. Whether that has more to answer in the next step.
+    inbox: List<u8> = List<u8>()
+    at: usize = 0
+    looked: usize = 0
+    more: bool = false
+    // The request that's answered, where it goes, and its body.
+    request: Request? = none
+    route: Route? = none
+    body: Body
+    // Whether it's in line for a connection to the program, its place, since when, and whether that must
+    // be a new one.
+    wants: bool = false
+    place: u64 = 0
+    wanted_since: u64 = 0
+    fresh: bool = false
+    // When it got one, whether that had had an answer before this one, and whether it has opened.
+    asked_at: u64 = 0
+    used: bool = false
+    opened: bool = false
+    // One that's done, for the next request, whoever's that is.
+    spare: Conn? = none
+    // Since when the request's body is on its way with nothing but the client to wait for, or was last
+    // judged for its speed, and how many bytes have come since.
+    judged: u64 = 0
+    judged_came: u64 = 0
+    // The answer's head as it comes, how much of it is known not to end one, and its body, which is sent
+    // on in chunks or not. Whose program began one in this step.
+    answer: List<u8> = List<u8>()
+    answer_looked: usize = 0
+    reply: Body
+    answered: Route? = none
+    chunked: bool = false
+    // Whether each connection goes on after the answer.
+    keep: bool = false
+    keep_program: bool = false
+    feed: Feed? = none
+    // For one from a pipe, the token it came with, the pack to be sent to it by the thread that has its
+    // client, till that's told, and whether that sends it one.
+    token: List<u8> = List<u8>()
+    hands: Handed? = none
+    handed: bool = false
+    // Since when the request can't get an answer, 0 till it has found that out itself, whose program refused
+    // it a connection in this step, how many times it was hung up on, and when it may be sent again. The
+    // next request may be for another program by the end of the step. Whether the program has answered
+    // anyone since it last refused a connection, as of this step.
+    waits_from: u64 = 0
+    refused: Route? = none
+    hung_up: u32 = 0
+    next_try: u64 = 0
+    up: bool = false
+    // Whether its address may download one more resource pack, as of this step.
+    may_download: bool = true
+    // To be cut off: what was sent can't be made whole.
+    broken: bool = false
+}
+
+// What happened to a pair, and what it takes to go on.
+enum What {
+    Client(List<u8>)
+    Program(List<u8>)
+    ProgramClosed
+    /// It has its connection to the program, which may have been used, or couldn't have one just now, or
+    /// has waited long enough.
+    Given(Conn, bool)
+    Refused
+    GiveUp
+    /// It has requests left from the step before.
+    More
+    Time
+}
+
+struct Turn {
+    pair: Pair
+    what: What
+    net: Net
+    table: Shared<Table>
+    now: u64
+}
+
+// One step of a pair, which `isolate_owned` runs.
+fn run(own_turn: own Turn) -> Pair {
+    let t = own_turn
+    var p = t.pair
+    match t.what {
+        What.Client(bytes) => p.from_client(t.net, t.table.value, bytes, t.now),
+        What.Program(bytes) => p.from_program(t.net, t.table.value, bytes, t.now),
+        What.ProgramClosed => p.program_closed(t.net, t.table.value, t.now),
+        What.Given(c, used) => p.given(t.net, t.table.value, c, used, t.now),
+        What.Refused => {
+            p.asked_at = t.now
+            p.not_there(t.net, t.table.value, t.now)
+            p.go(t.net, t.table.value, t.now)
+        },
+        What.GiveUp => {
+            p.no_answer(t.net, t.table.value, t.now)
+            p.go(t.net, t.table.value, t.now)
+        },
+        What.More => p.go(t.net, t.table.value, t.now),
+        What.Time => p.time(t.net, t.table.value, t.now),
+    }
+    return p
+}
+
+impl Pair {
+    fn from_client(mut self, net: Net, table: Table, bytes: List<u8>, now: u64) {
+        self.heard = now
+        match self.stage {
+            Stage.Tunnel => self.program.send(net, bytes),
+            Stage.Pack => {},
+            Stage.Closing => {},
+            _ => {
+                self.inbox.extend(bytes)
+                if self.stage == Stage.Asking and not self.body.done { self.judged_came += u64(bytes.len()) }
+                // It has had its turn, and the next is in the next step.
+                if self.more { self.check_ahead() } else { self.go(net, table, now) }
+            },
+        }
+    }
+
+    // How much of what the client has sent is left.
+    fn left(self) -> usize {
+        return self.inbox.len() - self.at
+    }
+
+    // `n` more bytes of it are used. They're let go of once that's no more work than reading them was.
+    fn use_up(mut self, n: usize) {
+        self.at += n
+        if self.at == self.inbox.len() {
+            self.inbox = List<u8>()
+            self.at = 0
+        } else if self.at >= self.left() and self.at >= 4096 {
+            self.inbox = self.inbox[self.at..].copy()
+            self.at = 0
+        }
+    }
+
+    // Goes on with what the client has sent, as far as that reaches or its turn lasts.
+    fn go(mut self, net: Net, table: Table, now: u64) {
+        self.more = false
+        var answered: usize = 0
+        while self.stage == Stage.Head {
+            if answered == AT_ONCE {
+                self.more = self.left() > 0
+                break
+            }
+            if not self.begin(net, table, now) { break }
+            answered += 1
+        }
+        if self.stage == Stage.Asking { self.upload(net) }
+        // What an answer that came early leaves of its request's body has no one to go to.
+        if (self.stage == Stage.Answering and not self.body.done) or self.stage == Stage.Closing {
+            self.inbox = List<u8>()
+            self.at = 0
+        }
+        self.check_ahead()
+    }
+
+    // Ends it where the client has sent too much ahead. A body has to be taken in, and waits elsewhere.
+    fn check_ahead(mut self) {
+        let waits = self.more or ((self.stage == Stage.Asking or self.stage == Stage.Answering) and self.body.done)
+        if waits and self.left() > MAX_AHEAD { self.broken = true }
+    }
+
+    // Reads the next request, and passes it on or answers it. False where there's no more to do for
+    // now.
+    fn begin(mut self, net: Net, table: Table, now: u64) -> bool {
+        if self.left() == 0 { return false }
+        if not self.begun {
+            self.begun = true
+            self.since = now
+        }
+        let end = head_end(self.inbox[self.at..], self.looked) ?? 0
+        if end > MAX_HEAD or (end == 0 and self.left() >= MAX_HEAD) {
+            self.refuse(net, 431)
+            return false
+        }
+        if end == 0 {
+            self.looked = self.left()
+            return false
+        }
+        let r = match read_request(self.inbox[self.at..self.at + end].copy()) {
+            ok(r) => r,
+            err(status) => {
+                self.refuse(net, status)
+                return false
+            },
+        }
+        self.use_up(end)
+        self.looked = 0
+        self.begun = false
+        self.known = true
+        self.since = now
+        self.heard = now
+        self.body = Body.new(r.length)
+        self.keep = r.keep
+        self.request = some(r.copy())
+        if self.extra {
+            self.client.send(net, away_answer(self.request, table.full, table.full_page, false))
+            self.end(net, REFUSED_LINGER_MS)
+            return false
+        }
+        let reads = r.method == "GET" or r.method == "HEAD"
+        if reads and self.body.done {
+            if let pack = table.pack(r.target) {
+                if r.method == "GET" and not self.may_download { return self.say(net, 503, "Retry-After: 5\r\n", String(), now) }
+                return self.send_pack(net, pack, r, now)
+            }
+        }
+        let path = r.path()
+        let route = route_of(table.routes, path) else {
+            // A folder asked for without its last `/`.
+            let folder = "{path}/"
+            if reads and table.routes.any(|a| a.path == folder) {
+                return self.say(net, 308, "Location: {path}/{r.target[path.len()..]}\r\n", String(), now)
+            }
+            return self.say(net, 404, String(), String(), now)
+        }
+        if table.own_ports.contains(route.port) { return self.away(net, table, now) }
+        self.route = some(route)
+        self.waits_from = 0
+        self.hung_up = 0
+        self.answer = List<u8>()
+        self.stage = Stage.Asking
+        self.want(now, false)
+        return false
+    }
+
+    // Gets in line for a connection to the program.
+    fn want(mut self, now: u64, fresh: bool) {
+        self.wants = true
+        self.place = 0
+        self.wanted_since = now
+        self.fresh = fresh
+        self.next_try = now
+    }
+
+    fn given(mut self, net: Net, table: Table, c: Conn, used: bool, now: u64) {
+        self.program = End.of(c, now, self.client.piecewise)
+        self.used = used
+        self.opened = used
+        self.wants = false
+        self.asked_at = now
+        self.judged = now
+        self.judged_came = 0
+        let r = self.request.copy() else return
+        self.ask(net, table, r, now)
+        if r.expects { self.client.send(net, "HTTP/1.1 100 Continue\r\n\r\n".to_bytes()) }
+        self.go(net, table, now)
+    }
+
+    // Whether the request can be sent again without doing any harm.
+    fn repeatable(self) -> bool {
+        return if let r = self.request { r.repeatable() } else { false }
+    }
+
+    // The program refused its connection. The request gets in line again for when it's back, or the client
+    // is told.
+    fn not_there(mut self, net: Net, table: Table, now: u64) {
+        self.refused = self.route.copy()
+        self.opened = false
+        // Windows tries for up to 2 seconds itself before it says so.
+        if self.waits_from == 0 { self.waits_from = self.asked_at }
+        if self.repeatable() { self.want(now, true) } else { self.no_answer(net, table, now) }
+    }
+
+    // The program took the request, and closed its connection without a word. It may have been ending, so the
+    // request is sent again, but that may also be what it does with this one.
+    fn hung_up_on(mut self, net: Net, table: Table, now: u64) {
+        if self.waits_from == 0 { self.waits_from = now }
+        self.hung_up += 1
+        if not self.repeatable() or self.hung_up > MOST_AGAIN {
+            self.no_answer(net, table, now)
+            return
+        }
+        self.want(now, true)
+        var pause = AGAIN_NS
+        for _ in 1..self.hung_up { pause *= 3 }
+        self.next_try = now + pause
+    }
+
+    // Tells the client that it gets no answer: that the program isn't up, unless it is.
+    fn no_answer(mut self, net: Net, table: Table, now: u64) {
+        self.wants = false
+        if self.hung_up > 0 and self.up { self.fail_with(net, 502, now) } else { _ = self.away(net, table, now) }
+    }
+
+    fn ask(mut self, net: Net, table: Table, r: Request, now: u64) {
+        let name = if let colon = r.host.find_last(":") {
+            if r.host.ends_with("]") { r.host.copy() } else { r.host[..colon].copy() }
+        } else {
+            r.host.copy()
+        }
+        let secure = not table.secure_host.is_empty() and name.to_lower_root() == table.secure_host
+        self.program.send(net, request_head(r, Asker { address: self.address.copy(), secure: secure }))
+        self.answer = List<u8>()
+        self.answer_looked = 0
+        self.stage = Stage.Asking
+        self.heard = now
+    }
+
+    // Passes on what has come of the request's body.
+    fn upload(mut self, net: Net) {
+        if self.body.done or self.left() == 0 or not self.program.there() { return }
+        var out = List<u8>()
+        let to = self.body.take(self.inbox, self.at, mut out) else {
+            self.refuse(net, 400)
+            return
+        }
+        let n = to - self.at
+        self.use_up(n)
+        if self.body.chunked() {
+            var framed = List<u8>()
+            chunk(mut framed, out)
+            if self.body.done { last_chunk(mut framed) }
+            self.program.send(net, framed)
+        } else {
+            self.program.send(net, out)
+        }
+    }
+
+    fn from_program(mut self, net: Net, table: Table, bytes: List<u8>, now: u64) {
+        self.heard = now
+        match self.stage {
+            Stage.Tunnel => self.client.send(net, bytes),
+            Stage.Asking => {
+                self.answer.extend(bytes)
+                self.read_answer(net, now)
+            },
+            Stage.Answering => self.pass(net, bytes, now),
+            // Nobody asked it anything.
+            _ => self.drop_program(net),
+        }
+        if self.stage == Stage.Head { self.go(net, table, now) }
+    }
+
+    // Reads the head of the program's answer, and those of what it says before it.
+    fn read_answer(mut self, net: Net, now: u64) {
+        let r = self.request.copy() else return
+        if head_end(self.answer, self.answer_looked) == none and self.answer.len() < MAX_ANSWER_HEAD {
+            self.answer_looked = self.answer.len()
+            return
+        }
+        // What the program has said, and where in it the next head begins.
+        let said = self.answer.copy()
+        var from: usize = 0
+        loop {
+            let end = head_end(said[from..], self.answer_looked) ?? 0
+            if end > MAX_ANSWER_HEAD or (end == 0 and said.len() - from >= MAX_ANSWER_HEAD) {
+                self.fail_with(net, 502, now)
+                return
+            }
+            if end == 0 {
+                self.answer = said[from..].copy()
+                self.answer_looked = self.answer.len()
+                return
+            }
+            let a = read_answer(said[from..from + end].copy(), r.method == "HEAD") else {
+                self.fail_with(net, 502, now)
+                return
+            }
+            from += end
+            self.answer = List<u8>()
+            self.answer_looked = 0
+            if a.status == 101 {
+                if not r.websocket or not a.websocket {
+                    self.fail_with(net, 502, now)
+                    return
+                }
+                self.answered = self.route.copy()
+                self.client.send(net, answer_head(a, Length.Nothing, true))
+                self.client.send(net, said[from..].copy())
+                self.program.send(net, self.inbox[self.at..].copy())
+                self.inbox = List<u8>()
+                self.at = 0
+                self.stage = Stage.Tunnel
+                return
+            }
+            if a.status < 200 {
+                // The client has had its 100 already, and a 1.0 client knows none of these.
+                if a.status != 100 and r.modern { self.client.send(net, answer_head(a, Length.Nothing, true)) }
+                continue
+            }
+            self.start_answer(net, r, a)
+            self.pass(net, said[from..].copy(), now)
+            return
+        }
+    }
+
+    fn start_answer(mut self, net: Net, r: Request, a: Answer) {
+        self.answered = self.route.copy()
+        let open = a.length == Length.Chunked or a.length == Length.ToEnd
+        let length = if not open { a.length } else if r.modern { Length.Chunked } else { Length.ToEnd }
+        self.chunked = length == Length.Chunked
+        if not self.body.done or length == Length.ToEnd { self.keep = false }
+        // One that had a body was asked to close it, and is closed here where it doesn't.
+        self.keep_program = a.keep and r.length == Length.Nothing
+        self.reply = Body.new(a.length)
+        self.stage = Stage.Answering
+        self.client.send(net, answer_head(a, length, self.keep))
+    }
+
+    // Passes on what came of the answer's body.
+    fn pass(mut self, net: Net, bytes: List<u8>, now: u64) {
+        var out = List<u8>()
+        let at = self.reply.take(bytes, 0, mut out) else {
+            self.broken = true
+            return
+        }
+        if self.chunked {
+            var framed = List<u8>()
+            chunk(mut framed, out)
+            self.client.send(net, framed)
+        } else {
+            self.client.send(net, out)
+        }
+        if self.reply.done {
+            if at < bytes.len() { self.keep_program = false }
+            self.finish(net, now)
+        }
+    }
+
+    // The answer has gone.
+    fn finish(mut self, net: Net, now: u64) {
+        if self.chunked {
+            var end = List<u8>()
+            last_chunk(mut end)
+            self.client.send(net, end)
+        }
+        self.chunked = false
+        // Not after a `HEAD`: a program that sends a body all the same would have it taken for the answer
+        // to someone else's request.
+        let sure = if let r = self.request { r.method != "HEAD" } else { false }
+        if self.keep_program and sure and self.program.conn != none and self.program.waiting(net) == 0 {
+            self.spare = self.program.conn
+            self.program = End {}
+        } else {
+            self.drop_program(net)
+        }
+        self.next(net, now)
+    }
+
+    // Waits for the next request, or closes where there's to be none.
+    fn next(mut self, net: Net, now: u64) {
+        self.request = none
+        if self.keep {
+            self.stage = Stage.Head
+            self.since = now
+            self.begun = false
+            self.looked = 0
+        } else {
+            self.end(net, LINGER_MS)
+        }
+    }
+
+    fn end(mut self, net: Net, linger_ms: i64) {
+        self.drop_program(net)
+        self.stage = Stage.Closing
+        self.client.close(net, linger_ms)
+    }
+
+    fn drop_program(mut self, net: Net) {
+        self.program.cut(net)
+        self.program = End {}
+        self.used = false
+    }
+
+    // Answers the request with a line of Calcite's own. Whether the client's connection goes on.
+    fn say(mut self, net: Net, status: i32, more: String, text: String, now: u64) -> bool {
+        let bare = if let r = self.request { r.method == "HEAD" } else { false }
+        // What's left of its body would be read as the next request.
+        if not self.body.done { self.keep = false }
+        self.client.send(net, own_answer(status, more, text, bare, self.keep))
+        self.next(net, now)
+        return self.stage == Stage.Head
+    }
+
+    fn away(mut self, net: Net, table: Table, now: u64) -> bool {
+        self.wants = false
+        // What's left of its body would be read as the next request.
+        if not self.body.done { self.keep = false }
+        self.client.send(net, away_answer(self.request, table.away, table.away_page, self.keep))
+        self.next(net, now)
+        return self.stage == Stage.Head
+    }
+
+    // Ends a request whose program can't answer it.
+    fn fail_with(mut self, net: Net, status: i32, now: u64) {
+        self.drop_program(net)
+        _ = self.say(net, status, String(), String(), now)
+    }
+
+    // Answers what isn't a request, after which nothing more on the connection can be trusted.
+    fn refuse(mut self, net: Net, status: i32) {
+        let more = if status == 405 { "Allow: GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS\r\n" } else { "" }
+        self.client.send(net, own_answer(status, String(more), String(), false, false))
+        self.end(net, REFUSED_LINGER_MS)
+    }
+
+    fn program_closed(mut self, net: Net, table: Table, now: u64) {
+        let again = self.used and self.answer.is_empty()
+        self.program = End {}
+        self.used = false
+        match self.stage {
+            Stage.Asking => {
+                // It had closed the connection before this request reached it.
+                if again and self.repeatable() {
+                    self.want(now, true)
+                    return
+                }
+                if not self.answer.is_empty() {
+                    self.fail_with(net, 502, now)
+                } else if self.opened {
+                    self.hung_up_on(net, table, now)
+                } else {
+                    self.not_there(net, table, now)
+                }
+            },
+            Stage.Answering => {
+                // Only an answer that ends with its connection is whole now.
+                if self.reply.to_end() {
+                    self.keep_program = false
+                    self.finish(net, now)
+                } else {
+                    self.broken = true
+                }
+            },
+            Stage.Tunnel => self.end(net, REFUSED_LINGER_MS),
+            _ => {},
+        }
+        if self.stage == Stage.Head { self.go(net, table, now) }
+    }
+
+    // Sends a resource pack, or the part of it that's asked for.
+    fn send_pack(mut self, net: Net, pack: Pack, r: Request, now: u64) -> bool {
+        let p = found(pack)
+        let range = byte_range(r.range(), usize.wrap(p.size))
+        let (from, end) = match range {
+            ByteRange.All => (0u64, p.size),
+            ByteRange.Part(first, last) => (u64(first), u64(last) + 1),
+            ByteRange.Unsatisfiable => return self.say(net, 416, "Content-Range: bytes */{p.size}\r\n", String(), now),
+        }
+        self.drop_program(net)
+        self.keep = false
+        if r.method == "GET" {
+            let feed = Feed.part(p.body, from, end, now) else return self.say(net, 404, String(), String(), now)
+            self.client.send(net, pack_head(p, range))
+            self.stage = Stage.Pack
+            if self.token.is_empty() {
+                self.feed = some(feed)
+            } else {
+                // It's there, and is opened again where it's sent.
+                feed.stop()
+                self.hands = some(Handed { token: self.token.copy(), after: self.client.given, file: pack.file.copy(), from: from, end: end })
+                self.handed = true
+            }
+        } else {
+            self.client.send(net, pack_head(p, ByteRange.All))
+            self.end(net, LINGER_MS)
+        }
+        return false
+    }
+
+    // Gives up what takes too long.
+    fn time(mut self, net: Net, table: Table, now: u64) {
+        // Whoever sends a pack sees whether its client takes it. Its bytes aren't among those counted here.
+        if self.stage == Stage.Pack { return }
+        if self.client.stalled(net, now) or self.program.stalled(net, now) {
+            self.broken = true
+            return
+        }
+        let age = now.saturating_sub(self.since)
+        let silent = now.saturating_sub(self.heard)
+        // One that's out of the `Net` isn't heard.
+        let held = self.program.socket >= 0 or self.client.socket >= 0
+        match self.stage {
+            Stage.Head => {
+                if self.extra and age > EXTRA_NS {
+                    self.end(net, REFUSED_LINGER_MS)
+                } else if self.begun {
+                    if age > HEAD_NS { self.refuse(net, 408) }
+                } else if age > (if self.known { IDLE_NS } else { HEAD_NS }) {
+                    self.end(net, REFUSED_LINGER_MS)
+                }
+            },
+            Stage.Asking => {
+                if self.wants {
+                    if now.saturating_sub(self.wanted_since) > TURN_NS and self.away(net, table, now) { self.go(net, table, now) }
+                } else if not self.body.done and (held or self.program.waiting(net) > 0) {
+                    // The program is what it waits for.
+                    self.judged = now
+                    self.judged_came = 0
+                } else if not self.body.done and (silent > STALL_NS or self.crawls(now)) {
+                    self.refuse(net, 408)
+                } else if not held and silent > ANSWER_NS {
+                    self.fail_with(net, 504, now)
+                    if self.stage == Stage.Head { self.go(net, table, now) }
+                }
+            },
+            Stage.Answering => {
+                if not held and silent > (if self.reply.counted() { ANSWER_NS } else { QUIET_NS }) and self.client.waiting(net) == 0 { self.broken = true }
+            },
+            Stage.Tunnel => {
+                if not held and silent > QUIET_NS { self.end(net, REFUSED_LINGER_MS) }
+            },
+            _ => {},
+        }
+    }
+
+    // Whether its body has come too slowly for as long as anything may take.
+    fn crawls(mut self, now: u64) -> bool {
+        let age = now.saturating_sub(self.judged)
+        if age <= STALL_NS { return false }
+        let slow = self.judged_came / (age / SECOND) < SLOWEST
+        self.judged = now
+        self.judged_came = 0
+        return slow
+    }
+
+    // Whether something waits on it, or for it, and it has to be looked at soon again.
+    fn waits(self, net: Net) -> bool {
+        return self.wants or self.client.socket >= 0 or self.program.socket >= 0 or self.client.waiting(net) > 0 or self.program.waiting(net) > 0
+    }
+
+    // Whether it downloads a resource pack.
+    fn downloads(self) -> bool {
+        return self.feed != none or self.handed
+    }
+
+    // How many bytes are held for it.
+    fn holds(self, net: Net) -> u64 {
+        return self.client.waiting(net) + self.program.waiting(net) + u64(self.inbox.len() + self.answer.len())
+    }
+
+    // Whether it does nothing now, and can be let go for another. One that has just come may only
+    // not have been heard yet.
+    fn idle(self, now: u64) -> bool {
+        return self.stage == Stage.Head and not self.begun and not self.more and (self.known or now.saturating_sub(self.since) > SECOND)
+    }
+}
+
+// --- all of them ---------------------------------------------------------------------------------
+
+// A connection to the program at `host` and `port` that's done with its last request, since `since`.
+struct Spare {
+    conn: Conn
+    host: String
+    port: u16
+    since: u64
+}
+
+// A program that refuses connections, since `since`: when it may be tried again and the pause after that,
+// and the connection it's being tried on and since when.
+struct Away {
+    host: String
+    port: u16
+    since: u64
+    next: u64
+    pause: u64 = PAUSE_NS
+    probe: Conn? = none
+    probed: u64 = 0
+}
+
+/// The pages' connections.
+pub struct PageServer {
+    pub net: Net
+    pub table: Shared<Table>
+    pairs: List<Pair?> = List<Pair?>()
+    count: usize = 0
+    // How many of them are extra.
+    extras: usize = 0
+    /// The most there may be besides those, and how many clients may be behind at once.
+    pub most: usize
+    pub most_behind: usize = MOST_BEHIND
+    // Whose each connection is, by its slot: the pair, and whether it's the client's.
+    slots: List<(Conn, usize, bool)?> = List<(Conn, usize, bool)?>()
+    mover: Mover
+    /// Whether a connection can be taken out of the `Net` while there's no room for what comes.
+    pub holds_back: bool
+    allowance: Allowance = Allowance {}
+    // Those something came for since the last `step`, when those something waits for were last looked
+    // at, and all of them, and whether anything waited to go then.
+    touched: List<usize> = List<usize>()
+    // Those with requests left from this step.
+    going: List<usize> = List<usize>()
+    swept: u64 = 0
+    swept_all: u64 = 0
+    busy: bool = false
+    // Pipes from the server's main thread that haven't said whose they are, with what they've said
+    // and since when; and the tokens they may say, each once, with where that client connects from.
+    pipes: List<(Conn, List<u8>, u64)> = List<(Conn, List<u8>, u64)>()
+    // The connections to programs that are done, the last one last, and how many new ones may be made: in
+    // the time they'd take one after the other, as of `earned_at`.
+    spares: List<Spare> = List<Spare>()
+    earned: u64 = NEW_BURST * NEW_NS
+    earned_at: u64 = 0
+    /// How many have been made.
+    pub made: u64 = 0
+    // Whether any pair is in line for one, and how many places have been given out.
+    line: bool = false
+    places: u64 = 0
+    // The programs that aren't there now, and those that have answered since they last weren't.
+    away: List<Away> = List<Away>()
+    up: List<(String, u16)> = List<(String, u16)>()
+    expected: List<(List<u8>, Address, i64, u64)> = List<(List<u8>, Address, i64, u64)>()
+    /// The most bytes held for all of them together, and how many of those the thread that passes on
+    /// clients' bytes holds.
+    pub budget: u64 = BUDGET
+    pub elsewhere: u64 = 0
+    /// The packs to be sent by the thread that has the clients, for it to be told of.
+    pub handed: List<Handed> = List<Handed>()
+    // How many bytes have come since the last look.
+    came: u64 = 0
+    /// How many bytes were held at the last look, and the most there ever were, before anyone was
+    /// cut off for it.
+    pub held: u64 = 0
+    pub peak: u64 = 0
+    /// How many pairs a bug ended.
+    pub panics: usize = 0
+    // For the tests: the path whose request is met with a panic.
+    pub trap: String = String()
+}
+
+impl PageServer {
+    pub fn new(net: Net, most: usize = MAX_PAIRS) -> PageServer {
+        let mover = Mover.new()
+        let moves = mover.moves()
+        return PageServer { net: net, table: Shared(Table {}), mover: mover, holds_back: moves, most: most }
+    }
+
+    pub fn len(self) -> usize {
+        return self.count
+    }
+
+    /// Its connections, and the sockets of those out of the `Net`, in place of what's in each list.
+    pub fn open(self, conns: mut List<Conn>, sockets: mut List<i64>) {
+        conns.clear()
+        sockets.clear()
+        for pair in self.pairs {
+            let p = pair else continue
+            if let c = p.client.conn { conns.push(c) }
+            if let c = p.program.conn { conns.push(c) }
+            if p.client.socket >= 0 { sockets.push(p.client.socket) }
+            if p.program.socket >= 0 { sockets.push(p.program.socket) }
+        }
+        for (c, _, _) in self.pipes { conns.push(c) }
+        for s in self.spares { conns.push(s.conn) }
+    }
+
+    /// How long the next poll may wait, in ms.
+    pub fn wait_ms(self) -> i64 {
+        return if not self.going.is_empty() { 0 } else if self.busy or self.line { 4 } else if self.count > 0 or not self.pipes.is_empty() { 250 } else { 2000 }
+    }
+
+    /// Serves `table` from now on. What was under a route that's gone ends.
+    pub fn tell(mut self, table: own Table) {
+        self.table = Shared(table)
+        var gone = List<usize>()
+        for i in 0..self.pairs.len() {
+            let p = self.pairs[i] else continue
+            if p.stage != Stage.Asking and p.stage != Stage.Answering and p.stage != Stage.Tunnel { continue }
+            let r = p.route else continue
+            if not self.table.value.routes.any(|a| a.path == r.path and a.host == r.host and a.port == r.port) { gone.push(i) }
+        }
+        for i in gone { self.cut(i) }
+        let net = self.net
+        let now = self.table.copy()
+        self.spares.retain(|s| {
+            let stays = now.value.routes.any(|a| a.host == s.host and a.port == s.port)
+            if not stays { net.abort(s.conn) }
+            stays
+        })
+        self.away.retain(|a| now.value.routes.any(|r| r.host == a.host and r.port == a.port))
+        self.up.retain(|u| now.value.routes.any(|r| r.host == u.0 and r.port == u.1))
+    }
+
+    /// Takes on the client whose connection is `socket`, from `peer`, whose address counts as
+    /// `origin`, and who has sent `bytes`.
+    pub fn take(mut self, socket: i64, peer: Address, origin: i64, bytes: own List<u8>, now: u64) {
+        self.mover.narrow(socket)
+        match self.net.adopt(socket) {
+            ok(c) => self.take_conn(c, peer, origin, bytes, now),
+            err(_) => close_socket(socket),
+        }
+    }
+
+    /// The same for a connection of its own `Net`, a pipe that came with `token` or a client's.
+    pub fn take_conn(mut self, c: Conn, peer: Address, origin: i64, bytes: own List<u8>, now: u64, token: List<u8> = []) {
+        let counted = if is_public(peer.ip) { origin } else { 0i64 }
+        let extra = not self.has_room(counted, now)
+        if extra and self.extras >= MOST_EXTRA {
+            self.net.write(c, own_answer(503, "Retry-After: 5\r\n", String(), false, false))
+            self.net.close(c, REFUSED_LINGER_MS)
+            return
+        }
+        // Without the scope of a link-local address, which means something on this machine alone.
+        var text = peer.ip.to_string()
+        if let at = text.find("%") { text = text[..at].copy() }
+        var i = self.pairs.len()
+        for k in 0..self.pairs.len() {
+            if self.pairs[k] == none {
+                i = k
+                break
+            }
+        }
+        if i == self.pairs.len() { self.pairs.push(none) }
+        if extra { self.extras += 1 }
+        self.pairs[i] = some(Pair { client: End.of(c, now, not self.holds_back), address: text, origin: counted, extra: extra, token: token.copy(), since: now, heard: now, body: Body.new(Length.Nothing), reply: Body.new(Length.Nothing) })
+        self.count += 1
+        self.name(c, i, true)
+        self.touched.push(i)
+        if not bytes.is_empty() { self.turn(i, What.Client(bytes), now) }
+    }
+
+    // Whether there's room for one more from `origin`, once the oldest that does nothing, or else
+    // whose request is still on its way, has gone for it.
+    fn has_room(mut self, origin: i64, now: u64) -> bool {
+        let most = self.table.value.per_address
+        var from_it: usize = 0
+        for pair in self.pairs {
+            if let p = pair {
+                if p.origin == origin and not p.extra { from_it += 1 }
+            }
+        }
+        if origin != 0 and most > 0 and from_it >= most and not self.let_go(some(origin), true, now) { return false }
+        return self.count - self.extras < self.most or self.let_go(none, true, now) or self.let_go(none, false, now)
+    }
+
+    fn let_go(mut self, origin: i64?, idle: bool, now: u64) -> bool {
+        var oldest: usize? = none
+        var since: u64 = 0
+        for i in 0..self.pairs.len() {
+            let p = self.pairs[i] else continue
+            if p.extra or p.stage != Stage.Head or (idle and not p.idle(now)) { continue }
+            if let o = origin {
+                if p.origin != o { continue }
+            }
+            if oldest == none or p.since < since {
+                oldest = some(i)
+                since = p.since
+            }
+        }
+        let i = oldest else return false
+        self.cut(i)
+        return true
+    }
+
+    fn name(mut self, c: Conn, i: usize, client: bool) {
+        let slot = c.slot()
+        while self.slots.len() <= slot { self.slots.push(none) }
+        self.slots[slot] = some((c, i, client))
+    }
+
+    // Whose `c` is, or none for one that its pair has let go of, whose end is still to be reported.
+    fn whose(self, c: Conn) -> (usize, bool)? {
+        if c.slot() >= self.slots.len() { return none }
+        let (_, i, client) = self.slots[c.slot()] else return none
+        let p = self.pairs[i] else return none
+        return if (if client { p.client.conn } else { p.program.conn }) == some(c) { some((i, client)) } else { none }
+    }
+
+    // Runs one step of pair `i` apart from everything else.
+    fn turn(mut self, i: usize, what: own What, now: u64) {
+        var pair = self.pairs[i].take() else return
+        // Only a request asks for a pack, one that comes now or one that has waited.
+        if not self.table.value.packs.is_empty() and (pair.left() > 0 or is_client(what)) { pair.may_download = self.may_download(pair.origin) }
+        pair.up = if let r = pair.route { self.is_up(r) } else { false }
+        let had_more = pair.more
+        let extra = pair.extra
+        let (client, program) = (pair.client.conn, pair.program.conn)
+        let (client_socket, program_socket) = (pair.client.socket, pair.program.socket)
+        let step = if self.trap.is_empty() { run } else { run_trapped }
+        match isolate_owned(Turn { pair: pair, what: what, net: self.net, table: self.table.copy(), now: now }, step) {
+            ok(done) => {
+                var after = done
+                let broken = after.broken
+                if after.wants {
+                    self.line = true
+                    if after.place == 0 {
+                        self.places += 1
+                        after.place = self.places
+                    }
+                }
+                if let h = after.hands.take() { self.handed.push(h) }
+                if let c = after.spare.take() {
+                    if let r = after.route { self.spares.push(Spare { conn: c, host: r.host.copy(), port: r.port, since: now }) } else { self.net.abort(c) }
+                }
+                if let r = after.refused.take() { self.missed(r, after.asked_at, now) }
+                if let r = after.answered.take() {
+                    if not self.is_up(r) { self.up.push((r.host.copy(), r.port)) }
+                }
+                if after.more and not had_more { self.going.push(i) }
+                if let c = after.client.conn { self.name(c, i, true) }
+                if let c = after.program.conn { self.name(c, i, false) }
+                self.pairs[i] = some(after)
+                if broken { self.cut(i) } else { self.touched.push(i) }
+            },
+            err(_) => {
+                self.panics += 1
+                self.count -= 1
+                if extra { self.extras -= 1 }
+                for c in [client, program] {
+                    if let had = c { self.net.abort(had) }
+                }
+                for s in [client_socket, program_socket] {
+                    if s >= 0 { close_socket(s) }
+                }
+            },
+        }
+    }
+
+    // Whether `origin` may download one more resource pack: a quarter of all connections may, and so many
+    // from one address.
+    fn may_download(self, origin: i64) -> bool {
+        let most = self.table.value.downloads
+        var all: usize = 0
+        var from_it: usize = 0
+        for pair in self.pairs {
+            if let p = pair {
+                if not p.downloads() { continue }
+                all += 1
+                if p.origin == origin { from_it += 1 }
+            }
+        }
+        return all < (self.most / 4).max(1) and (origin == 0 or most == 0 or from_it < most)
+    }
+
+    // Whether the program of `r` has answered anyone since it last refused a connection.
+    fn is_up(self, r: Route) -> bool {
+        return self.up.any(|u| u.0 == r.host and u.1 == r.port)
+    }
+
+    // The program of `r` has refused connections since `since`: it's tried again after a pause.
+    fn missed(mut self, r: Route, since: u64, now: u64) {
+        self.up.retain(|u| u.0 != r.host or u.1 != r.port)
+        let at = self.away.position(|a| a.host == r.host and a.port == r.port) else {
+            self.away.push(Away { host: r.host.copy(), port: r.port, since: since, next: now + PAUSE_NS })
+            return
+        }
+        // Others may have been asked before it was known.
+        if self.away[at].next > now { return }
+        self.away[at].pause = (self.away[at].pause * 2).min(MOST_PAUSE_NS)
+        self.away[at].next = now + self.away[at].pause
+        self.away[at].probe = none
+    }
+
+    /// How many programs don't answer now, and how many requests are in line for a connection.
+    pub fn waiting(self) -> (usize, usize) {
+        var line: usize = 0
+        for pair in self.pairs {
+            if let p = pair {
+                if p.wants { line += 1 }
+            }
+        }
+        return (self.away.len(), line)
+    }
+
+    // Gives those in line their connections to programs: one that's done, or a new one where there may
+    // be another. The program with the fewest in hand comes first, so none that's slow or gone keeps
+    // another's pages waiting, and of its requests the first.
+    fn hand_out(mut self, now: u64) {
+        self.earned = (self.earned + now.saturating_sub(self.earned_at)).min(NEW_BURST * NEW_NS)
+        self.earned_at = now
+        for a in mut self.away {
+            // Its client may have gone meanwhile.
+            if let c = a.probe {
+                if not self.pairs.any(|p| if let had = p { had.program.conn == some(c) } else { false }) { a.probe = none }
+            }
+        }
+        if not self.line { return }
+        var held_up: usize = 0
+        var places = List<(u64, usize)>()
+        // How many requests each program has in hand, and how many of their connections are yet to open.
+        var in_hand = Map<(String, u16), usize>()
+        var opening = Map<(String, u16), usize>()
+        for i in 0..self.pairs.len() {
+            let p = self.pairs[i] else continue
+            if p.stage != Stage.Asking and p.stage != Stage.Answering { continue }
+            if p.wants {
+                if p.next_try <= now { places.push((p.place, i)) }
+            } else if p.program.there() and (not p.opened or now.saturating_sub(p.asked_at) < IN_HAND_NS) {
+                if let r = p.route {
+                    let key = (r.host.copy(), r.port)
+                    in_hand.insert(key.copy(), (in_hand.get(key) ?? 0) + 1)
+                    if not p.opened { opening.insert(key.copy(), (opening.get(key) ?? 0) + 1) }
+                }
+            }
+        }
+        places.sort()
+        var turns = in_hand.copy()
+        var waiting = List<(usize, u64, usize)>()
+        for (place, i) in places {
+            let p = self.pairs[i] else continue
+            let r = p.route else continue
+            let key = (r.host.copy(), r.port)
+            let before = turns.get(key.copy()) ?? 0
+            turns.insert(key, before + 1)
+            waiting.push((before, place, i))
+        }
+        waiting.sort()
+        for (_, _, i) in waiting {
+            var key = (String(), 0u16)
+            var fresh = false
+            var again = false
+            var since: u64 = 0
+            var from: u64 = 0
+            var late = false
+            if let p = self.pairs[i] {
+                if let r = p.route { key = (r.host.copy(), r.port) }
+                if let r = p.request { again = r.repeatable() }
+                fresh = p.fresh
+                since = p.wanted_since
+                from = if p.waits_from != 0 { p.waits_from } else { p.wanted_since }
+                late = p.hung_up > 0 and now.saturating_sub(from) >= RETRY_NS
+            }
+            // It has been sent again and again, and has stood in line for longer than it may take.
+            if late {
+                self.turn(i, What.GiveUp, now)
+                continue
+            }
+            let away = self.away.position(|a| a.host == key.0 and a.port == key.1)
+            if let k = away {
+                // One tries it at a time, once the pause is over.
+                if self.away[k].probe != none or now < self.away[k].next {
+                    held_up += 1
+                    // Nobody waits for one that takes long to be refused, as on Windows, where it has been
+                    // gone for so long already.
+                    let known = self.away[k].probe == none or now - self.away[k].probed >= SLOW_NS
+                    let gone = known and now - self.away[k].since >= RETRY_NS
+                    if gone or held_up > MAX_WAITING or now.saturating_sub(from) >= RETRY_NS { self.turn(i, What.GiveUp, now) }
+                    continue
+                }
+                fresh = true
+            }
+            let busy = in_hand.get(key.copy()) ?? 0
+            var at: usize? = none
+            if not fresh {
+                for k in 0..self.spares.len() {
+                    let same = self.spares[k].host == key.0 and self.spares[k].port == key.1
+                    // The one that was used last is the least likely to be closed.
+                    if same and (again or now.saturating_sub(self.spares[k].since) < SURE_NS) { at = some(k) }
+                }
+            }
+            if let k = at {
+                let s = self.spares.remove(k)
+                self.name(s.conn, i, false)
+                self.turn(i, What.Given(s.conn, true), now)
+            } else if self.earned >= NEW_NS and (opening.get(key.copy()) ?? 0) < FEW and (fresh or busy < FEW or now.saturating_sub(since) >= PATIENCE_NS) {
+                match self.net.connect(key.0.copy(), key.1) {
+                    ok(c) => {
+                        self.earned -= NEW_NS
+                        self.made += 1
+                        if let k = away {
+                            self.away[k].probe = some(c)
+                            self.away[k].probed = now
+                        }
+                        self.name(c, i, false)
+                        self.turn(i, What.Given(c, false), now)
+                        opening.insert(key.copy(), (opening.get(key.copy()) ?? 0) + 1)
+                    },
+                    err(_) => {
+                        self.turn(i, What.Refused, now)
+                        continue
+                    },
+                }
+            } else {
+                continue
+            }
+            in_hand.insert(key, busy + 1)
+        }
+        self.line = false
+        for pair in self.pairs {
+            if let p = pair {
+                if p.wants { self.line = true }
+            }
+        }
+    }
+
+    // Ends pair `i` at once.
+    fn cut(mut self, i: usize) {
+        var p = self.pairs[i].take() else return
+        p.client.cut(self.net)
+        p.program.cut(self.net)
+        if let f = p.feed.take() { f.stop() }
+        self.count -= 1
+        if p.extra { self.extras -= 1 }
+    }
+
+    /// Takes in what a poll of its `Net` reported.
+    pub fn handle(mut self, e: Event, now: u64) {
+        match e {
+            Event.Accepted(c) => {
+                // Only a listener of its own has clients with an address.
+                if let peer = self.net.peer(c) {
+                    self.take_conn(c, peer, origin_key(peer.ip), [], now)
+                } else {
+                    self.pipes.push((c, [], now))
+                }
+            },
+            Event.Received(c) => {
+                if let (i, client) = self.whose(c) {
+                    var bytes = List<u8>()
+                    _ = self.net.read(c, mut bytes)
+                    if bytes.is_empty() { return }
+                    self.came += u64(bytes.len())
+                    self.turn(i, if client { What.Client(bytes) } else { What.Program(bytes) }, now)
+                    // Much can come before the next `step`.
+                    if self.came >= COUNTED and self.held + self.came + self.elsewhere > self.budget { self.keep_to_budget(now) }
+                } else if let k = self.spares.position(|s| s.conn == c) {
+                    // Nobody asked it anything, so what it says would pass for the answer to the next.
+                    _ = self.spares.remove(k)
+                    self.net.abort(c)
+                } else {
+                    self.pipe_said(c, now)
+                }
+            },
+            Event.Closed(c) => {
+                self.pipes.retain(|p| p.0 != c)
+                self.spares.retain(|s| s.conn != c)
+                let (i, client) = self.whose(c) else return
+                self.slots[c.slot()] = none
+                if client {
+                    if let p = mut self.pairs[i] { p.client.conn = none }
+                    self.cut(i)
+                } else {
+                    self.turn(i, What.ProgramClosed, now)
+                }
+            },
+            Event.Connected(c) => {
+                if let (i, false) = self.whose(c) {
+                    if let p = mut self.pairs[i] { p.opened = true }
+                }
+                // It takes connections, so it's there.
+                self.away.retain(|a| a.probe != some(c))
+            },
+            _ => {},
+        }
+    }
+
+    /// A pipe that says `token` first is the client's from `peer`. It's good for one.
+    pub fn expect(mut self, token: List<u8>, peer: Address, origin: i64, now: u64) {
+        self.expected.push((token.copy(), peer, origin, now))
+        // The pipe may have been quicker than this.
+        for (c, _, _) in self.pipes.copy() { self.pipe_said(c, now) }
+    }
+
+    fn pipe_said(mut self, c: Conn, now: u64) {
+        let at = self.pipes.position(|p| p.0 == c) else return
+        _ = self.net.read(c, mut self.pipes[at].1)
+        if self.pipes[at].1.len() < TOKEN { return }
+        let token = self.pipes[at].1[..TOKEN].copy()
+        let k = self.expected.position(|e| e.0 == token) else {
+            // It may still be told of it, till its time is up.
+            if self.pipes[at].1.len() > MAX_HEAD + TOKEN {
+                _ = self.pipes.remove(at)
+                self.net.abort(c)
+            }
+            return
+        }
+        let (_, peer, origin, _) = self.expected.remove(k)
+        let (_, said, _) = self.pipes.remove(at)
+        self.take_conn(c, peer, origin, said[TOKEN..].copy(), now, token)
+    }
+
+    /// Sends what's to go, has the quicker side of each connection wait for the slower, and gives up
+    /// what takes too long or holds too much. Run after each poll's events.
+    pub fn step(mut self, now: u64) {
+        let going = self.going.copy()
+        self.going.clear()
+        for i in going {
+            let has = if let p = mut self.pairs[i] {
+                let had = p.more
+                p.more = false
+                had
+            } else {
+                false
+            }
+            if has { self.turn(i, What.More, now) }
+        }
+        self.hand_out(now)
+        // Those in line have had theirs. Many answers may end at once, and each would need a new one.
+        while self.spares.len() > MOST_SPARE { self.net.abort(self.spares.remove(0).conn) }
+        self.net.flush()
+        for i in self.touched.copy() { self.balance(i, now) }
+        self.touched.clear()
+        let since = now.saturating_sub(self.swept)
+        if since < SWEEP_NS or (not self.busy and since < REST_NS) { return }
+        self.swept = now
+        let all = now.saturating_sub(self.swept_all) >= REST_NS
+        if all { self.swept_all = now }
+        for i in 0..self.pairs.len() {
+            let soon = if let p = self.pairs[i] { all or p.waits(self.net) } else { false }
+            if not soon { continue }
+            self.turn(i, What.Time, now)
+            self.balance(i, now)
+        }
+        self.touched.clear()
+        self.send_packs(now)
+        self.keep_to_budget(now)
+        let net = self.net
+        for (c, _, at) in self.pipes {
+            if now.saturating_sub(at) > PIPE_NS { net.abort(c) }
+        }
+        for s in self.spares {
+            if now.saturating_sub(s.since) > SPARE_NS { net.abort(s.conn) }
+        }
+        self.spares.retain(|s| now.saturating_sub(s.since) <= SPARE_NS)
+        self.pipes.retain(|p| now.saturating_sub(p.2) <= PIPE_NS)
+        self.expected.retain(|e| now.saturating_sub(e.3) <= PIPE_NS)
+        self.net.flush()
+    }
+
+    // Takes one side of pair `i` out of the `Net` while the other is behind, or puts it back. Never
+    // both, or neither could catch up.
+    fn balance(mut self, i: usize, now: u64) {
+        let net = self.net
+        let high = if self.held > self.budget / 4 { HIGH_FULL } else { HIGH }
+        var p = self.pairs[i].take() else return
+        p.client.feed(net)
+        p.program.feed(net)
+        let down = p.client.waiting(net)
+        // A body whose program can't be asked yet waits here.
+        let up = p.program.waiting(net) + (if p.wants { u64(p.left()) } else { 0u64 })
+        if down > 0 or up > 0 { self.busy = true }
+        // An answer is on its way, a request's body, or either.
+        let answers = p.stage == Stage.Answering or p.stage == Stage.Tunnel
+        let asks = p.stage == Stage.Asking or p.stage == Stage.Tunnel
+        if p.program.socket >= 0 {
+            var there = true
+            if down <= high / 4 {
+                there = p.program.back(net)
+                if let c = p.program.conn { self.name(c, i, false) }
+            }
+            self.pairs[i] = some(p)
+            if not there { self.turn(i, What.ProgramClosed, now) }
+        } else if p.client.socket >= 0 {
+            var there = true
+            if up <= high / 4 or not asks {
+                there = p.client.back(net)
+                if let c = p.client.conn { self.name(c, i, true) }
+            }
+            self.pairs[i] = some(p)
+            if not there { self.cut(i) }
+        } else {
+            let program = answers and down > high and p.program.conn != none
+            let client = asks and up > high and p.client.conn != none
+            self.pairs[i] = some(p)
+            if self.holds_back and (program or client) { self.hold(i, not program, now) }
+        }
+    }
+
+    // Takes a side of pair `i` out of the `Net`, once what it had read has been dealt with.
+    fn hold(mut self, i: usize, client: bool, now: u64) {
+        let side = if let p = self.pairs[i] { if client { p.client.conn } else { p.program.conn } } else { none }
+        let c = side else return
+        var rest = List<u8>()
+        _ = self.net.read(c, mut rest)
+        if not rest.is_empty() {
+            self.turn(i, if client { What.Client(rest) } else { What.Program(rest) }, now)
+            // It may have come to its end with that.
+            let still = if let p = self.pairs[i] { (if client { p.client.conn } else { p.program.conn }) == some(c) and p.stage != Stage.Head and p.stage != Stage.Closing } else { false }
+            if not still { return }
+        }
+        // One that can't be moved now goes on as it is, and the budget has the last word.
+        let moved = self.mover.take(self.net, c) else return
+        self.slots[c.slot()] = none
+        // It would leave something behind each time.
+        if not self.mover.clean { self.holds_back = false }
+        if let p = mut self.pairs[i] {
+            if client {
+                p.client.conn = none
+                p.client.socket = moved.socket
+                p.client.late = moved.unsent
+            } else {
+                p.program.conn = none
+                p.program.socket = moved.socket
+                p.program.late = moved.unsent
+            }
+        }
+    }
+
+    fn send_packs(mut self, now: u64) {
+        var sending: usize = 0
+        for pair in self.pairs {
+            if let p = pair {
+                if p.feed != none { sending += 1 }
+            }
+        }
+        if sending == 0 { return }
+        self.busy = true
+        let share = self.allowance.share(sending, now)
+        let n = self.pairs.len()
+        let first = self.allowance.turn
+        for k in 0..n {
+            let i = (first + k) % n
+            var stuck = false
+            if let p = mut self.pairs[i] {
+                let c = p.client.conn else continue
+                // It goes after all that waits.
+                if p.client.late_at < p.client.late.len() { continue }
+                let feed = p.feed.take() else continue
+                var f = feed
+                let room = if self.allowance.left() { share } else { 0u64 }
+                if room > 0 { self.allowance.turn = (i + 1) % n }
+                let (how, used) = f.step(self.net, c, now, room)
+                self.allowance.spend(used)
+                match how {
+                    Fed.More => p.feed = some(f),
+                    Fed.Sent => {
+                        f.stop()
+                        p.end(self.net, LINGER_MS)
+                    },
+                    Fed.Stuck => {
+                        f.stop()
+                        stuck = true
+                    },
+                }
+            }
+            if stuck { self.cut(i) }
+        }
+    }
+
+    // Adds up what's held, and cuts off whoever holds the most till all of it fits, and whoever has been
+    // behind the longest where too many are.
+    fn keep_to_budget(mut self, now: u64) {
+        let net = self.net
+        // Each with whether it can grow no more, as one side of it waits.
+        var sizes = List<(u64, i64, usize, bool)>()
+        var behind = List<(u64, usize)>()
+        var all: u64 = 0
+        var busy = false
+        for i in 0..self.pairs.len() {
+            let p = self.pairs[i] else continue
+            // A pack's bytes are in its file.
+            if p.downloads() {
+                if p.feed != none { busy = true }
+                continue
+            }
+            let n = p.holds(net)
+            if p.client.behind != 0 and now.saturating_sub(p.client.behind) > BEHIND_NS { behind.push((p.client.behind, i)) }
+            if p.client.waiting(net) > 0 or p.program.waiting(net) > 0 { busy = true }
+            if n == 0 { continue }
+            all += n
+            sizes.push((n, p.origin, i, p.program.socket >= 0 or p.client.socket >= 0))
+        }
+        self.busy = busy
+        self.peak = self.peak.max(all)
+        sizes.sort_by(|a, b| b.0.cmp(a.0))
+        var by_address = Map<i64, u64>()
+        for (n, origin, _, _) in sizes {
+            if origin != 0 { by_address.insert(origin, (by_address.get(origin) ?? 0) + n) }
+        }
+        for (n, origin, i, waits) in sizes {
+            let its = if origin == 0 { 0u64 } else { by_address.get(origin) ?? 0 }
+            // A quick program may have sent more than that by the time it's made to wait.
+            if (n <= PAIR_BUDGET or waits) and its <= ADDRESS_BUDGET and all + self.elsewhere <= self.budget { continue }
+            self.cut(i)
+            all -= n
+            if origin != 0 { by_address.insert(origin, its - n) }
+        }
+        self.held = all
+        self.came = 0
+        if behind.len() > self.most_behind {
+            behind.sort()
+            for (_, i) in behind[..behind.len() - self.most_behind] { self.cut(i) }
+        }
+    }
+
+    /// Ends every connection.
+    pub fn stop(mut self) {
+        for i in 0..self.pairs.len() { self.cut(i) }
+        for (c, _, _) in self.pipes { self.net.abort(c) }
+        for s in self.spares { self.net.abort(s.conn) }
+        self.spares.clear()
+        self.pipes.clear()
+        self.expected.clear()
+    }
+}
+
+fn is_client(what: What) -> bool {
+    return if let What.Client(_) = what { true } else { false }
+}
+
+@test
+fn there_is_room_for_as_many_as_the_system_lets_be_open() {
+    assert(room_for(2512) == MAX_PAIRS and room_for(2510) == MAX_PAIRS - 1 and room_for(u64.MAX) == MAX_PAIRS)
+    // What a Linux service has unless it's told otherwise, and what macOS gives a program.
+    assert(room_for(1024) == 256 and room_for(256) == 16 and room_for(0) == 16)
+}
+
+// `run` for the tests, which has a request for `/panic` meet a bug.
+fn run_trapped(t: own Turn) -> Pair {
+    if let What.Client(bytes) = t.what {
+        if first_target(bytes) == some(String("/panic")) { panic("a trap") }
+    }
+    return run(t)
+}

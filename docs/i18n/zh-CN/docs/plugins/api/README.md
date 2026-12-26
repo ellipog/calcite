@@ -60,6 +60,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | [live 实例](live.md) | 插件的 live 实例所调用的函数。每个函数立即生效，并能看到之前函数的结果。位置可以在任何世界的任何已加载区块中。函数接受或给出物品堆时，其格式为物品的运行时 ID（小端序 `u32`）、数量（小端序 `i32`），以及（如有）其组件补丁，即一个无名二进制 NBT 复合标签，被移除的组件写作 `!` 加其 ID；没有字节即为空物品堆。给出的物品堆会略去无法编码的组件，物品未注册时则为空物品堆。沿 x 或 z 超过 30,000,000 格、沿 y 超过 20,000,000 格的位置，以及嵌套超过 496 层的 NBT，均为 `bad_argument`。其他插件用 `world_guards_set` 针对插件加以保护之处返回 `conflict`；若函数返回是否有改变，则返回 false。那里的本插件自有实体和方块仍可更改，但不能放入新的。 |
 | [数据文件夹](data_folder.md) | `plugins/` 中可即时读写的一个文件夹。路径相对于该文件夹，名称之间用 `/` 分隔。如果 `plugin.toml` 中的 `data_folder` 是列表，路径以文件夹名称开头。调用失败时，文件或途经的文件夹不存在返回 `not_found`；路径在文件夹之外或被系统拒绝返回 `denied`；超出调用次数或字节数上限返回 `budget_exceeded`；其他情况返回 `io_error`。随后可用 `last_error` 获取文字说明。这些调用花费的时间不计入插件的预算。 |
 | [数据文件夹中的数据库](database.md) | 插件数据文件夹中的 SQLite 数据库，与 SQLite 自身的接口一样，每次调用完成一个操作。它供自带数据库驱动的代码使用，例如从 Java 转换来的插件。`async_sql` 更简单，也不会拖慢 tick。SQL 无法访问该文件夹之外的文件：单独传给 `database_run` 的 `ATTACH` 接受文件夹内的路径，其他 `ATTACH` 与 `VACUUM INTO` 一样，只接受内存中的数据库。每次调用都返回一个回复，开头是 33 个小端字节：SQLite 的结果代码（`i32`）、标志（`u8`：1 表示有未结束的事务，2 表示调用失败是因为 SQLite 本应等待一个锁，该锁可能由插件的另一个连接持有，4 表示调用在 tick 之外继续）、`changes()`、`total_changes()` 和最后插入行的 ID（各为 `i64`），以及 SQLite 错误说明的长度（`u32`），说明位于回复末尾。SQLite 的错误也以这种回复返回。调用失败时，数据库或语句不存在返回 `bad_handle`；路径在文件夹之外返回 `denied`；超出数据文件夹的上限返回 `budget_exceeded`。这些调用花费的时间不计入插件的预算。 |
+| [网页](web.md) | 服务器自身端口上的路径，其请求会转交给本机上的程序，以及玩家的浏览器打开这些网页的地址。 |
 | [事件](events.md) | 所有事件及其作用域和字段。 |
 | [提供器](providers.md) | 所有可替换的游戏系统及其操作。 |
 | [类型](types.md) | 枚举及批量记录的布局。 |
@@ -150,6 +151,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `live` | 14 | 1.22 | live 实例：在插件的各次调用之间保留的内存（世界生成和原始数据包的调用除外），以及即时读取和更改世界的函数。仅限原生插件。 |
 | `feature_types` | 15 | 1.22 | 供数据包在世界生成中使用的插件特征类型。`trusted-plugins` 中的原生库也有此功能，但没有 `worldgen`。 |
 | `data_folder` | 13 | 1.20 | `plugins/` 中的一个文件夹，插件可即时读写，例如它作为 Java 插件时使用的文件夹。 |
+| `web` | 16 | 1.28 | 由本机上的程序响应的网页，使用服务器自己的端口或运营者设置的端口。`plugin-web=false` 的服务器没有此功能。 |
 
 ## 能力 {#capabilities}
 
@@ -191,6 +193,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `data_folder` | 29 | 否 | 通过即时返回结果的调用，读写 `plugin.toml` 中 `data_folder` 指定的文件夹 `plugins/<data_folder>/`。启用 `require-trusted-plugins=true` 时，需要服主授权，或插件受信任。 |
 | `world_files` | 34 | 否 | 使用 `world_file_open` 读取本服务器上所有世界的文件，其中包括每位玩家的物品栏、末影箱和位置。启用 `require-trusted-plugins=true` 时，需要服主授权，或插件受信任。 |
 | `tcp_listen` | 33 | 否 | 打开 TCP 端口并接受到来的连接，范围以 `plugins/capabilities.toml` 中的 `listen` 所允许的为准。设为 `require-trusted-plugins=true` 时，即使是受信任的插件也需要显式授权。 |
+| `web` | 32 | 否 | 把来自外部的网页请求转交给本机上的程序，这些程序原本只有本机才能访问。 |
 
 ### 按能力划分的导入 {#imports-by-capability}
 
@@ -230,6 +233,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename`, `database_open`, `database_close`, `database_run`, `database_prepare`, `database_step`, `database_reset`, `database_set`, `database_columns`, `database_copy`, `database_result`, `data_folder_space`, `data_folder_set_modified`, `world_folder_stat`, `world_folder_list` |
 | `world_files` | `world_file_open`, `world_file_read`, `world_file_close` |
 | `tcp_listen` | `async_tcp_listen` |
+| `web` | `web_route`, `web_url` |
 
 ## 导出 {#exports}
 

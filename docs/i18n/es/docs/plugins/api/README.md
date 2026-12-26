@@ -60,6 +60,7 @@ La ABI estable y plana entre Calcite y sus plugins. Los plugins nativos usan la 
 | [Instancia live](live.md) | Lo que llama la instancia live de un plugin. Cada función actúa al instante y ve lo que hicieron las anteriores. Las posiciones pueden estar en cualquier chunk cargado de cualquier mundo. Cuando una de ellas recibe o da una pila, es el ID en ejecución de su objeto como `u32` little-endian, su cantidad como `i32` little-endian y después, si tiene alguno, sus cambios de componentes como compuesto NBT binario sin nombre, uno quitado como `!` y su ID; ningún byte es una pila vacía. Un componente que no se puede codificar se omite de una pila que se da, y un objeto que no está registrado la convierte en una vacía. Una posición a más de 30 000 000 bloques en x o z, o 20 000 000 en y, y NBT con más de 496 niveles son `bad_argument`. Lo que otro plugin protege contra plugins con `world_guards_set` da `conflict`, o false si la función indica si algo cambió. Las entidades y los bloques propios del plugin que hay ahí sí se pueden cambiar, pero no se pueden poner nuevos. |
 | [Carpeta de datos](data_folder.md) | Una carpeta de `plugins/` que se lee y se escribe al momento. Las rutas son relativas a ella, con `/` entre los nombres. Si `data_folder` es una lista en `plugin.toml`, una ruta empieza por el nombre de su carpeta. Una llamada fallida devuelve `not_found` si no existe el archivo o una carpeta del camino, `denied` si la ruta sale de la carpeta o el sistema la rechaza, `budget_exceeded` al superar los límites de llamadas y bytes, e `io_error` en cualquier otro caso. Después, `last_error` explica el motivo. El tiempo de estas llamadas no cuenta para los presupuestos del plugin. |
 | [Bases de datos en la carpeta de datos](database.md) | Bases de datos SQLite en la carpeta de datos del plugin, manejadas llamada a llamada como la propia interfaz de SQLite. Sirven para código que trae su propio controlador de base de datos, como un plugin convertido de Java. `async_sql` es más sencilla y no retrasa el tick. SQL no llega a ningún archivo fuera de la carpeta: un `ATTACH` que `database_run` recibe solo acepta una ruta de ella, y cualquier otro, igual que `VACUUM INTO`, solo una base de datos en memoria. Cada llamada devuelve una respuesta que empieza con 33 bytes en little-endian: el código de resultado de SQLite (`i32`), indicadores (`u8`: 1 si hay una transacción abierta, 2 si la llamada falló porque SQLite habría esperado un bloqueo, que puede tener otra conexión del plugin, 4 si la llamada sigue fuera del tick), `changes()`, `total_changes()` y el ID de la última fila insertada (`i64` cada uno), y la longitud de lo que dice SQLite de un error (`u32`), que va al final de la respuesta. Un error de SQLite también es una respuesta así. Una llamada fallida devuelve `bad_handle` si la base de datos o la sentencia no existe, `denied` si la ruta sale de la carpeta y `budget_exceeded` al superar los límites de la carpeta de datos. El tiempo de estas llamadas no cuenta para los presupuestos del plugin. |
+| [Páginas web](web.md) | Rutas en el propio puerto del servidor cuyas solicitudes van a un programa de esta máquina, y la dirección en la que las encuentra el navegador de un jugador. |
 | [Eventos](events.md) | Todos los eventos, sus ámbitos y sus campos. |
 | [Proveedores](providers.md) | Todos los sistemas de juego reemplazables y sus operaciones. |
 | [Tipos](types.md) | Enumeraciones y disposiciones de registros en bloque. |
@@ -150,6 +151,7 @@ Un identificador es un `u64`: el índice del slot en los bits 0 a 31, su generac
 | `live` | 14 | 1.22 | Una instancia live: memoria que dura entre las llamadas del plugin, salvo las de generación de mundos y paquetes sin procesar, y funciones que leen y cambian el mundo al instante. Solo para plugins nativos. |
 | `feature_types` | 15 | 1.22 | Tipos de feature del plugin para que los paquetes de datos los usen en la generación de mundos. Una biblioteca nativa en `trusted-plugins` también la tiene, aunque no `worldgen`. |
 | `data_folder` | 13 | 1.20 | Una carpeta de `plugins/` que un plugin lee y escribe al momento, como la que tenía cuando era un plugin de Java. |
+| `web` | 16 | 1.28 | Páginas web en el propio puerto del servidor, o en uno que configure el operador, a las que responde un programa de esta máquina. Un servidor con `plugin-web=false` no la tiene. |
 
 ## Capacidades {#capabilities}
 
@@ -191,6 +193,7 @@ El plugin solicita capacidades en `plugin.toml`. Por defecto las recibe todas, s
 | `data_folder` | 29 | no | Lee y escribe la carpeta que `data_folder` indica en `plugin.toml`, `plugins/<data_folder>/`, con llamadas que responden al momento. Con `require-trusted-plugins=true` hace falta el permiso del operador o que el plugin sea de confianza. |
 | `world_files` | 34 | no | Lee los archivos de todos los mundos del servidor con `world_file_open`. Eso incluye el inventario, el cofre de ender y la posición de cada jugador. Con `require-trusted-plugins=true` hace falta el permiso del operador o que el plugin sea de confianza. |
 | `tcp_listen` | 33 | no | Abrir puertos TCP y aceptar las conexiones que lleguen, en lo que permita `listen` en `plugins/capabilities.toml`. Con `require-trusted-plugins=true` requiere una concesión explícita, incluso para los plugins de confianza. |
+| `web` | 32 | no | Pasar solicitudes web de fuera a un programa de esta máquina al que antes solo se llegaba desde ella. |
 
 ### Importaciones por capacidad {#imports-by-capability}
 
@@ -230,6 +233,7 @@ Un `plugin.wasm` que importe alguna de estas funciones de `calcite_v1` debe soli
 | `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename`, `database_open`, `database_close`, `database_run`, `database_prepare`, `database_step`, `database_reset`, `database_set`, `database_columns`, `database_copy`, `database_result`, `data_folder_space`, `data_folder_set_modified`, `world_folder_stat`, `world_folder_list` |
 | `world_files` | `world_file_open`, `world_file_read`, `world_file_close` |
 | `tcp_listen` | `async_tcp_listen` |
+| `web` | `web_route`, `web_url` |
 
 ## Exportaciones {#exports}
 

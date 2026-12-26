@@ -87,7 +87,7 @@ capabilities = ["files", "net_http"]
 
 By default a plugin gets every capability it requests, unless the operator lists it under `deny` in `plugins/capabilities.toml`.
 
-With `require-trusted-plugins=true` in `calcite.properties`, only 9 of the 34 capabilities are granted on request, such as `files`. The other 25, such as `providers`, `console` or `net_http`, also need the operator to grant them in `plugins/capabilities.toml`:
+With `require-trusted-plugins=true` in `calcite.properties`, only 9 of the 35 capabilities are granted on request, such as `files`. The other 26, such as `providers`, `console` or `net_http`, also need the operator to grant them in `plugins/capabilities.toml`:
 
 ```toml
 [plugins.notes]
@@ -127,8 +127,9 @@ The pages describe ABI 1.30. The host doesn't implement every function or fire e
 17. [Live instances](../../docs/plugins/live-instance.md)
 18. [Async I/O](../../docs/plugins/async-io.md)
 19. [Resource packs](../../docs/plugins/resource-packs.md)
-20. [Packaging a native plugin](../../docs/plugins/packaging.md)
-21. [Building a WASM plugin](../../docs/plugins/wasm.md)
-22. [Reloading](../../docs/plugins/reloading.md)
-23. [Capabilities and budgets](../../docs/plugins/capabilities-and-budgets.md)
-24. [Testing a plugin](../../docs/plugins/testing.md)
+20. [Web pages](../../docs/plugins/web-pages.md)
+21. [Packaging a native plugin](../../docs/plugins/packaging.md)
+22. [Building a WASM plugin](../../docs/plugins/wasm.md)
+23. [Reloading](../../docs/plugins/reloading.md)
+24. [Capabilities and budgets](../../docs/plugins/capabilities-and-budgets.md)
+25. [Testing a plugin](../../docs/plugins/testing.md)

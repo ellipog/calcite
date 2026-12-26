@@ -87,7 +87,7 @@ capabilities = ["files", "net_http"]
 
 デフォルトでは、サーバー管理者が `plugins/capabilities.toml` の `deny` に挙げたものを除き、プラグインが要求したすべての権限が付与されます。
 
-`calcite.properties` で `require-trusted-plugins=true` を設定すると、34 個の権限のうち、`files` のように要求するだけで付与されるのは 9 個だけになります。`providers`、`console`、`net_http` などの残り 25 個は、さらにサーバー管理者が `plugins/capabilities.toml` で付与する必要があります。
+`calcite.properties` で `require-trusted-plugins=true` を設定すると、35 個の権限のうち、`files` のように要求するだけで付与されるのは 9 個だけになります。`providers`、`console`、`net_http` などの残り 26 個は、さらにサーバー管理者が `plugins/capabilities.toml` で付与する必要があります。
 
 ```toml
 [plugins.notes]
@@ -127,8 +127,9 @@ Calcite 1.0 以降、プラグイン API は追加されるだけなので、1.0
 17. [live インスタンス](../../docs/plugins/live-instance.md)
 18. [非同期 I/O](../../docs/plugins/async-io.md)
 19. [リソースパック](../../docs/plugins/resource-packs.md)
-20. [ネイティブプラグインのパッケージ化](../../docs/plugins/packaging.md)
-21. [WASM プラグインのビルド](../../docs/plugins/wasm.md)
-22. [ライブリロード](../../docs/plugins/reloading.md)
-23. [権限と予算](../../docs/plugins/capabilities-and-budgets.md)
-24. [プラグインのテスト](../../docs/plugins/testing.md)
+20. [ウェブページ](../../docs/plugins/web-pages.md)
+21. [ネイティブプラグインのパッケージ化](../../docs/plugins/packaging.md)
+22. [WASM プラグインのビルド](../../docs/plugins/wasm.md)
+23. [ライブリロード](../../docs/plugins/reloading.md)
+24. [権限と予算](../../docs/plugins/capabilities-and-budgets.md)
+25. [プラグインのテスト](../../docs/plugins/testing.md)

@@ -60,6 +60,7 @@ Dette er det stabile, flate ABI-et mellom Calcite og pluginene. Native plugins (
 | [Live-instans](live.md) | Det en plugins live-instans kaller. Hver funksjon virker med en gang og ser det de før den gjorde. Posisjoner er i en hvilken som helst lastet chunk i en hvilken som helst verden. Der en av dem tar eller gir en stabel, er det kjøretids-ID-en til itemet som en `u32` i little-endian-format, antallet som en `i32` i little-endian-format, og deretter, når den har noen, komponentendringene som en binær NBT-compound uten navn, en fjernet komponent som `!` og ID-en. Ingen byte er en tom stabel. En komponent som ikke lar seg kode, utelates fra en stabel som gis, og et item som ikke er registrert, gjør den til en tom stabel. En posisjon mer enn 30 000 000 blokker ut langs x eller z, eller 20 000 000 langs y, og NBT med mer enn 496 nivåer er `bad_argument`. Det en annen plugin verner mot plugins med `world_guards_set`, gir `conflict`, eller false der funksjonen sier om noe ble endret. Pluginens egne entiteter og blokker der kan fortsatt endres, men nye kan ikke settes dit. |
 | [Datamappe](data_folder.md) | Én mappe i `plugins/`, lest og skrevet med én gang. Stier er relative til den, med `/` mellom navnene. Der `data_folder` i `plugin.toml` er en liste, begynner en sti med navnet på mappen. Et kall som mislykkes, gir `not_found` når filen eller en mappe på veien ikke finnes, `denied` for en sti utenfor mappen eller en systemet nekter, `budget_exceeded` over grensene for kall og byte, og `io_error` for alt annet. `last_error` sier så hvorfor i klartekst. Tiden disse kallene bruker, teller ikke mot pluginens budsjetter. |
 | [Databaser i datamappen](database.md) | SQLite-databaser i pluginens datamappe, styrt ett kall om gangen slik SQLites eget grensesnitt er. Det er for kode som har med sin egen databasedriver, som en plugin konvertert fra Java. `async_sql` er enklere, og holder ikke ticken igjen. SQL når ingen filer utenfor mappen: en `ATTACH` som `database_run` får alene, tar en sti i den, og enhver annen, som `VACUUM INTO`, bare en database i minnet. Hvert kall gir et svar som begynner med 33 byte, little-endian: resultatkoden fra SQLite (`i32`), flagg (`u8`: 1 for en åpen transaksjon, 2 der kallet mislyktes fordi SQLite ville ha ventet på en lås, som en annen av pluginens tilkoblinger kan ha, 4 for et kall som fortsetter utenfor ticken), `changes()`, `total_changes()` og ID-en til raden som sist ble satt inn (`i64` hver), og lengden på det SQLite sier om en feil (`u32`), som står på slutten av svaret. En feil i SQLite er også et slikt svar. Et kall som mislykkes, gir `bad_handle` for en database eller en setning som ikke finnes, `denied` for en sti utenfor mappen, og `budget_exceeded` over datamappens grenser. Tiden disse kallene bruker, teller ikke mot pluginens budsjetter. |
+| [Nettsider](web.md) | Stier på serverens egen port der forespørslene går til et program på denne maskinen, og adressen nettleseren til en spiller finner dem på. |
 | [Hendelser](events.md) | Alle hendelser med kontekster og felt. |
 | [Leverandører](providers.md) | Alle utskiftbare spillsystemer og operasjonene deres. |
 | [Typer](types.md) | Enum-typer og minneoppsett for poster som overføres i bolker. |
@@ -150,6 +151,7 @@ Et handle er en `u64` med plassindeksen i bit 0–31, generasjonen til plassen i
 | `live` | 14 | 1.22 | En live-instans: minne som varer mellom pluginens kall, unntatt dem for worldgen og råpakker, og funksjoner som leser og endrer verdenen med en gang. Bare for native plugins. |
 | `feature_types` | 15 | 1.22 | Feature-typer fra pluginen som datapacks kan bruke i verdensgenereringen. Et native-bibliotek i `trusted-plugins` har dette også, men ikke `worldgen`. |
 | `data_folder` | 13 | 1.20 | Én mappe i `plugins/` som en plugin leser og skriver med én gang, for eksempel den den hadde som Java-plugin. |
+| `web` | 16 | 1.28 | Nettsider på serverens egen port, eller på en port driftsansvarlig velger, som et program på denne maskinen svarer på. En server med `plugin-web=false` har den ikke. |
 
 ## Rettigheter {#capabilities}
 
@@ -191,6 +193,7 @@ En plugin ber om rettigheter i `plugin.toml`. Som standard får den alle, unntat
 | `data_folder` | 29 | nei | Lese og skrive mappen `data_folder` navngir i `plugin.toml`, `plugins/<data_folder>/`, med kall som svarer med én gang. Med `require-trusted-plugins=true` må driftsansvarlig gi rettigheten, eller pluginen må være klarert. |
 | `world_files` | 34 | nei | Lese filene til alle verdener på serveren med `world_file_open`. Det omfatter alle spilleres inventar, enderkiste og posisjon. Med `require-trusted-plugins=true` må driftsansvarlig gi rettigheten, eller pluginen må være klarert. |
 | `tcp_listen` | 33 | nei | Åpne TCP-porter og ta imot tilkoblingene som kommer, på det `listen` i `plugins/capabilities.toml` tillater. Med `require-trusted-plugins=true` må rettigheten gis eksplisitt, også til klarerte plugins. |
+| `web` | 32 | nei | Sende nettforespørsler utenfra videre til et program på denne maskinen, som ellers bare kunne nås herfra. |
 
 ### Importer etter rettighet {#imports-by-capability}
 
@@ -230,6 +233,7 @@ Hvis `plugin.wasm` importerer en av disse `calcite_v1`-funksjonene, må pluginen
 | `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename`, `database_open`, `database_close`, `database_run`, `database_prepare`, `database_step`, `database_reset`, `database_set`, `database_columns`, `database_copy`, `database_result`, `data_folder_space`, `data_folder_set_modified`, `world_folder_stat`, `world_folder_list` |
 | `world_files` | `world_file_open`, `world_file_read`, `world_file_close` |
 | `tcp_listen` | `async_tcp_listen` |
+| `web` | `web_route`, `web_url` |
 
 ## Eksporter {#exports}
 
