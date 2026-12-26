@@ -224,7 +224,7 @@ Resultado: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Um instantâneo 
 
 ## mob_navigate
 
-Ordena ao mob que está agindo em `act` de `mob_ai`, ou em `start`, `stop` ou `tick` de um objetivo, que caminhe a um ponto como em `moveTo`. A navegação encontra o caminho e o move. Retorna `wrong_phase` em `sense`, `can_use` e `can_continue`, e `denied` em outros casos ou para outro mob.
+Ordena a um mob que caminhe a um ponto como em `moveTo`. A navegação encontra o caminho e o move. Em `act` de `mob_ai`, e em `start`, `stop` e `tick` de um objetivo, só aceita o mob que está agindo, e retorna `denied` para outro. Em `sense`, `can_use` e `can_continue` retorna `wrong_phase`. Servidores a partir da 1.27 também a aceitam em outras chamadas de região, para qualquer mob da região, que a cumpre uma vez, na próxima vez que pensa. Ali, o que não é um mob, um dragão do End ou um manequim retorna `unsupported`, assim como um mob que não segue caminhos: um slime, cubo de magma, cubo de enxofre, ghast, ghast feliz, phantom, vex, morcego, lula, lula brilhante ou shulker. Servidores anteriores retornam `denied`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -236,7 +236,7 @@ int32_t calcite_v1_mob_navigate(uint64_t ctx, uint64_t entity, const uint8_t* to
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | O mob que está agindo. |
+| `entity` | [`handle:entity`](README.md#handles) | O mob, nesta região. |
 | `to` | [`layout:Vec3`](types.md#vec3) | O destino: coordenadas finitas, até 30 milhões de blocos na horizontal e Y entre -4.096 e 4.096. |
 | `speed` | `f64` | O multiplicador de velocidade, finito e entre 0 e 10 inclusive. 1 é a velocidade normal ao caminhar. |
 
@@ -244,7 +244,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## mob_stop
 
-Ordena ao mob que está agindo em `act` de `mob_ai`, ou em `start`, `stop` ou `tick` de um objetivo, que abandone seu caminho. Retorna `wrong_phase` em `sense`, `can_use` e `can_continue`, e `denied` nos demais casos ou para outro mob.
+Ordena a um mob que abandone seu caminho. Em `act` de `mob_ai`, e em `start`, `stop` e `tick` de um objetivo, só aceita o mob que está agindo, e retorna `denied` para outro. Em `sense`, `can_use` e `can_continue` retorna `wrong_phase`. Servidores a partir da 1.27 também a aceitam em outras chamadas de região, para qualquer mob da região, que a cumpre uma vez, na próxima vez que pensa. Ali, o que não é um mob, um dragão do End ou um manequim retorna `unsupported`. Servidores anteriores retornam `denied`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -256,13 +256,13 @@ int32_t calcite_v1_mob_stop(uint64_t ctx, uint64_t entity);
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | O mob que está agindo. |
+| `entity` | [`handle:entity`](README.md#handles) | O mob, nesta região. |
 
 Retorna 0 se a operação for bem-sucedida.
 
 ## mob_look_at
 
-Ordena ao mob que está agindo em `act` de `mob_ai`, ou em `start`, `stop` ou `tick` de um objetivo, que vire a cabeça para um ponto à velocidade normal. Retorna `wrong_phase` em `sense`, `can_use` e `can_continue`, e `denied` em outros casos ou para outro mob.
+Ordena a um mob que vire a cabeça para um ponto à velocidade normal. Em `act` de `mob_ai`, e em `start`, `stop` e `tick` de um objetivo, só aceita o mob que está agindo, e retorna `denied` para outro. Em `sense`, `can_use` e `can_continue` retorna `wrong_phase`. Servidores a partir da 1.27 também a aceitam em outras chamadas de região, para qualquer mob da região, que a cumpre uma vez, na próxima vez que pensa. Ali, o que não é um mob, um dragão do End ou um manequim retorna `unsupported`. Servidores anteriores retornam `denied`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -274,14 +274,14 @@ int32_t calcite_v1_mob_look_at(uint64_t ctx, uint64_t entity, const uint8_t* at_
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | O mob que está agindo. |
+| `entity` | [`handle:entity`](README.md#handles) | O mob, nesta região. |
 | `at` | [`layout:Vec3`](types.md#vec3) | O ponto: coordenadas finitas, até 30 milhões de blocos na horizontal e 20 milhões para cima ou para baixo. |
 
 Retorna 0 se a operação for bem-sucedida.
 
 ## mob_set_target
 
-Ordena ao mob que está agindo, em `act` de `mob_ai` ou em `start`, `stop` ou `tick` de um objetivo, que escolha ou largue um alvo como em um objetivo de seleção. Se não puder atacá-lo, fica sem alvo: uma entidade morta, um jogador no Criativo ou Espectador, um ghast, um alvo que um golem de ferro não atacaria ou o dono de um mob domesticado. Mobs com dono só escolhem o que um lobo domesticado escolheria para o dono: não o próprio dono, creeper, ghast, lobo domesticado do mesmo dono, outro animal ou cavalo domesticado, nem jogador que seu dono não possa ferir. Se o dono estiver offline, não escolhem jogadores. Um alvo proibido retorna `ok` e deixa o mob sem alvo. Se ordenar a um creeper que escolha uma cabra, ele mantém o alvo anterior, como no jogo base. Retorna `wrong_phase` em `sense`, `can_use` e `can_continue`, e `denied` nos demais casos ou para outro mob.
+Ordena a um mob que escolha ou largue um alvo como em um objetivo de seleção. Se não puder atacá-lo, fica sem alvo: uma entidade morta, um jogador no Criativo ou Espectador, um ghast, um alvo que um golem de ferro não atacaria ou o dono de um mob domesticado. Mobs com dono só escolhem o que um lobo domesticado escolheria para o dono: não o próprio dono, creeper, ghast, lobo domesticado do mesmo dono, outro animal ou cavalo domesticado, nem jogador que seu dono não possa ferir. Se o dono estiver offline, não escolhem jogadores. Um alvo proibido retorna `ok` e deixa o mob sem alvo. Se ordenar a um creeper que escolha uma cabra, ele mantém o alvo anterior, como no jogo base. Em `act` de `mob_ai`, e em `start`, `stop` e `tick` de um objetivo, só aceita o mob que está agindo, e retorna `denied` para outro. Em `sense`, `can_use` e `can_continue` retorna `wrong_phase`. Servidores a partir da 1.27 também a aceitam em outras chamadas de região, para qualquer mob da região, que a cumpre uma vez, na próxima vez que pensa. Ali, o que não é um mob, um dragão do End ou um manequim retorna `unsupported`. Servidores anteriores retornam `denied`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -293,14 +293,14 @@ int32_t calcite_v1_mob_set_target(uint64_t ctx, uint64_t entity, uint64_t target
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | O mob que está agindo. |
-| `target` | [`handle:entity`](README.md#handles) | Um mob ou jogador desta região que não seja o mob que está agindo, ou valor nulo para ficar sem alvo. Pode ser um identificador nulo. |
+| `entity` | [`handle:entity`](README.md#handles) | O mob, nesta região. |
+| `target` | [`handle:entity`](README.md#handles) | Um mob ou jogador desta região que não seja o próprio mob, ou valor nulo para ficar sem alvo. Pode ser um identificador nulo. |
 
 Retorna 0 se a operação for bem-sucedida.
 
 ## mob_attack
 
-Ordena ao mob que está agindo, em `act` de `mob_ai` ou em `start`, `stop` ou `tick` de um objetivo, que acerte uma entidade como em um objetivo corpo a corpo. Quando pensa, se ela estiver ao alcance e à vista, golpeia e aplica o dano de seu ataque. Se `mob_set_target` não a aceitaria, como uma entidade morta ou um jogador no Criativo, ou se ela estiver fora de alcance ou de vista, não acerta e retorna `ok`. O plugin precisa controlar o intervalo entre golpes. Um mob com dono só acerta o que `mob_set_target` aceitaria. O dano de um lobo domesticado cujo tipo um plugin reivindica não conta para o dono. Um mob com dano de ataque mas sem golpe corpo a corpo no jogo base, como guardião, evocador, ilusionista, bruxa, Wither, papagaio ou coelho, aplica esse dano. Um slime ou cubo de magma acerta pelo tamanho; o creeper tenta mas não causa dano. Retorna `unsupported` para tipos sem dano de ataque, como vacas e cavalos, e para slimes minúsculos, que não ferem; `wrong_phase` em `sense`, `can_use` e `can_continue`; e `denied` em outros casos ou para outro mob.
+Ordena a um mob que acerte uma entidade como em um objetivo corpo a corpo. Quando pensa, se ela estiver ao alcance e à vista, golpeia e aplica o dano de seu ataque. Se `mob_set_target` não a aceitaria, como uma entidade morta ou um jogador no Criativo, ou se ela estiver fora de alcance ou de vista, não acerta e retorna `ok`. O plugin precisa controlar o intervalo entre golpes. Um mob com dono só acerta o que `mob_set_target` aceitaria. O dano de um lobo domesticado cujo tipo um plugin reivindica não conta para o dono. Um mob com dano de ataque mas sem golpe corpo a corpo no jogo base, como guardião, evocador, ilusionista, bruxa, Wither, papagaio ou coelho, aplica esse dano. Um slime ou cubo de magma acerta pelo tamanho; o creeper tenta mas não causa dano. Retorna `unsupported` para tipos sem dano de ataque, como vacas e cavalos, e para slimes minúsculos, que não ferem. Em `act` de `mob_ai`, e em `start`, `stop` e `tick` de um objetivo, só aceita o mob que está agindo, e retorna `denied` para outro. Em `sense`, `can_use` e `can_continue` retorna `wrong_phase`. Servidores a partir da 1.27 também a aceitam em outras chamadas de região, para qualquer mob da região, que a cumpre uma vez, na próxima vez que pensa. Ali, o que não é um mob, um dragão do End ou um manequim retorna `unsupported`. Servidores anteriores retornam `denied`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -312,8 +312,8 @@ int32_t calcite_v1_mob_attack(uint64_t ctx, uint64_t entity, uint64_t target);
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | O mob que está agindo. |
-| `target` | [`handle:entity`](README.md#handles) | Um mob ou jogador nesta região, exceto o mob que está agindo. |
+| `entity` | [`handle:entity`](README.md#handles) | O mob, nesta região. |
+| `target` | [`handle:entity`](README.md#handles) | Um mob ou jogador nesta região, exceto o próprio mob. |
 
 Retorna 0 se a operação for bem-sucedida.
 

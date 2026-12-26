@@ -104,6 +104,43 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 Ele precisa de `events` e `world_write`. Perto da borda de uma região, a caixa pode passar dela, e então `entities_in_box` falha com `out_of_region`.
 
+## Ordens a mobs {#mob-orders}
+
+Um plugin pode dizer a um mob o que fazer sem substituir a IA dele. `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target` e `mob_attack` funcionam em qualquer mob da região a partir de eventos, tarefas e comandos, com a capacidade `providers`, em servidores a partir da 1.27. Este plugin manda golens de ferro atrás de um jogador que ataca outro:
+
+```calx
+import calcite.{AbiError, BlockBox, Entity, RegionCtx, RegistryEntry, World}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "golemguard", name: "Golem guard", version: "0.1.0", api: "1.27")
+pub struct GolemGuard {
+    attacked: Attacked
+}
+
+const PLAYER: u32 = 128
+
+// Iron golems within 16 blocks go after a player who hits another player. Ones a player built don't.
+@on("player_attack_entity")
+pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let hit = e.get<i64>("entity") else return
+    let victim = try ctx.entity_snapshot(Entity { raw: u64.wrap(hit) })
+    if victim.flags & PLAYER == 0 { return }
+    let world = World { raw: (try ctx.player_location(player)).world }
+    let (x, y, z) = (i32.saturate(victim.x), i32.saturate(victim.y), i32.saturate(victim.z))
+    let box = BlockBox { min_x: x - 16, min_y: y - 16, min_z: z - 16, max_x: x + 16, max_y: y + 16, max_z: z + 16 }
+    for near in try ctx.entities_in_box(world, box) {
+        if near.flags & PLAYER != 0 or try ctx.id_name(RegistryEntry { raw: near.kind }) != "minecraft:iron_golem" { continue }
+        try ctx.mob_set_target(Entity { raw: near.entity }, some(try ctx.player_entity(player)))
+    }
+}
+```
+
+O mob cumpre uma ordem uma vez, na próxima vez que pensa. As metas ou o Brain dele continuam rodando e podem mudar o caminho ou o alvo depois disso, então repita a ordem para mantê-la. Vale a última ordem de cada tipo. Se um [provedor `"mob_ai"`](providers.md#mob-ai) substitui ou encapsula o tipo, o que o `act` dele ordena vem antes de uma ordem do mesmo tipo dada aqui.
+
+Uma ordem é descartada se o mob não pensa no próximo turno dele, como com `NoAI`, ou se o chunk dele não processa entidades. Ela espera enquanto `/tick freeze` está ativo. O que não é um mob retorna `unsupported`, assim como um dragão do End e um manequim. Um mob de outra região retorna `out_of_region`. Os alvos que um mob assume e o que `mob_attack` pode golpear são os mesmos da [IA de mobs](providers.md#mob-ai).
+
 ## Tipos de entidade personalizados {#custom-entity-types}
 
 Um tipo de entidade que um plugin [registra](registries.md) é criado por `entity_spawn`, e por `/summon` quando é `summonable`. A entidade dele tem uma posição, uma rotação, tags e o resto que toda entidade tem, no tamanho do tipo, que pode ser 0 por 0. Ela fica onde está, a menos que o tipo tenha um [callback `physics`](registries.md#callbacks), que a move a cada tick. Ao ser salva, ela mantém cada chave que o servidor não lê, como as do próprio plugin. Uma salva cujo plugin não está carregado é descartada quando o chunk dela carrega, como o vanilla descarta uma entidade de um tipo que não conhece.

@@ -147,6 +147,8 @@ Las órdenes, todas sobre el propio mob:
 
 Las órdenes que se aplican al volver la llamada van en el orden de sus últimas llamadas, y cuando una mata al mob, ninguna de sus otras órdenes se aplica. Un objetivo o atacante es un mob o jugador de la región: uno de otra región da `out_of_region`, uno que ya no está da `stale_handle`, y el propio mob como objetivo da `bad_argument`. A ningún jugador se le atribuye el daño de un plugin ni un golpe que ordene: un atacante que sea un jugador, o un animal domesticado o caballo con dueño, da `bad_argument`, y un lobo domesticado cuyo tipo reemplaza un plugin no le da nada a su dueño por lo que cause. Con solo envoltorios, únicamente los golpes que causan sus órdenes no le dan nada a su dueño. Un mob al que un jugador hirió en los últimos 100 ticks sigue contando como muerte de ese jugador, como con `/damage` en vanilla.
 
+Los eventos, las tareas y los comandos también pueden dar `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target` y `mob_attack` a un mob cuya IA no reemplaza ningún plugin. Consulta [Órdenes a mobs](entities.md#mob-orders).
+
 Cuando ningún plugin reemplaza ya un tipo, u otro plugin se queda con él, sus mobs sueltan el objetivo que el plugin les dio al empezar el siguiente tick; hasta entonces, un plugin desactivado durante el tick conserva su reclamación, sin órdenes. Un cambio solo en los envoltorios de un tipo no suelta nada, porque sus metas siguen ejecutándose. Los efectos que dio un plugin persisten, como los deja `/effect give`.
 
 `sense` puede llamar a [servicios de solo lectura](services.md). `act` también puede llamar a los servicios de `act_services`, cuyos registros y órdenes se preparan hasta que `act` termina con éxito.

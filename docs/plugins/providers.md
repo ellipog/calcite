@@ -147,6 +147,8 @@ The orders, all on the mob itself:
 
 Orders that apply as the call returns go in the order of their last calls, and once one kills the mob, none of its other orders apply. A target or attacker is a mob or player in the region: one in another region is `out_of_region`, one that's gone is `stale_handle`, and the mob itself as a target is `bad_argument`. No player is credited with a plugin's damage or with a hit it orders: an attacker that is a player, or a tame animal or horse with an owner, is `bad_argument`, and a tame wolf whose type a plugin replaces gives its owner nothing for what it deals. Under wraps alone, only the hits its orders deal give its owner nothing. A mob a player hurt in the last 100 ticks still counts as that player's kill, as with `/damage` in vanilla.
 
+Events, tasks and commands can also give `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target` and `mob_attack` to a mob whose AI no plugin replaces. See [Mob orders](entities.md#mob-orders).
+
 When no plugin replaces a type any more, or another plugin takes it over, its mobs drop the target the plugin gave them as the next tick begins; until then, a plugin disabled during the tick keeps its claim, with no orders. A change in a type's wraps alone drops nothing, as its goals still run. Effects a plugin gave persist, as `/effect give` leaves them.
 
 `sense` can call [query-only services](services.md). `act` can also call services listed in `act_services`, with records and acting-mob orders staged until `act` succeeds.

@@ -224,7 +224,7 @@ Resultat: [`layouts:EntitySnapshot`](types.md#entitysnapshot). En ögonblicksbil
 
 ## mob_navigate
 
-Beordrar den agerande mobben i `mob_ai`s `act`, eller i ett måls `start`, `stop` eller `tick`, att gå till en punkt, som ett måls `moveTo` gör: dess navigering hittar vägen och förflyttar den. Returnerar `wrong_phase` i `sense`, `can_use` och `can_continue`, och `denied` på andra ställen eller för en annan mobb.
+Beordrar en mobb att gå till en punkt, som ett måls `moveTo` gör: dess navigering hittar vägen och förflyttar den. I `mob_ai`s `act`, och i ett måls `start`, `stop` och `tick`, gäller det bara den agerande mobben, och en annan ger `denied`. I `sense`, `can_use` och `can_continue` returneras `wrong_phase`. Värdar från 1.27 tar det även i andra regionanrop, för vilken mobb som helst i regionen. Den följer det en gång, nästa gång den tänker. Där ger något som inte är en mobb, en enderdrake eller en skyltdocka `unsupported`, och det gör också en mobb som inte följer några vägar: en slime, magmakub, svavelkub, ghast, glad ghast, fantom, vex, fladdermus, bläckfisk, självlysande bläckfisk eller shulker. Tidigare värdar returnerar `denied`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -236,7 +236,7 @@ int32_t calcite_v1_mob_navigate(uint64_t ctx, uint64_t entity, const uint8_t* to
 
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | Den agerande mobben. |
+| `entity` | [`handle:entity`](README.md#handles) | Mobben, i den här regionen. |
 | `to` | [`layout:Vec3`](types.md#vec3) | Vart: ändligt, inom 30 000 000 block i sidled, och med y mellan -4 096 och 4 096. |
 | `speed` | `f64` | Dess hastighetsmodifierare, ändlig och mellan 0 och 10 inklusive. 1 är dess vanliga gånghastighet. |
 
@@ -244,7 +244,7 @@ Returnerar 0 vid framgång.
 
 ## mob_stop
 
-Beordrar den agerande mobben i `mob_ai`s `act`, eller i ett måls `start`, `stop` eller `tick`, att släppa sin väg. Returnerar `wrong_phase` i `sense`, `can_use` och `can_continue`, och `denied` på andra ställen eller för en annan mobb.
+Beordrar en mobb att släppa sin väg. I `mob_ai`s `act`, och i ett måls `start`, `stop` och `tick`, gäller det bara den agerande mobben, och en annan ger `denied`. I `sense`, `can_use` och `can_continue` returneras `wrong_phase`. Värdar från 1.27 tar det även i andra regionanrop, för vilken mobb som helst i regionen. Den följer det en gång, nästa gång den tänker. Där ger något som inte är en mobb, en enderdrake eller en skyltdocka `unsupported`. Tidigare värdar returnerar `denied`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -256,13 +256,13 @@ int32_t calcite_v1_mob_stop(uint64_t ctx, uint64_t entity);
 
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | Den agerande mobben. |
+| `entity` | [`handle:entity`](README.md#handles) | Mobben, i den här regionen. |
 
 Returnerar 0 vid framgång.
 
 ## mob_look_at
 
-Beordrar den agerande mobben i `mob_ai`s `act`, eller i ett måls `start`, `stop` eller `tick`, att vända huvudet mot en punkt i sin vanliga hastighet. Returnerar `wrong_phase` i `sense`, `can_use` och `can_continue`, och `denied` på andra ställen eller för en annan mobb.
+Beordrar en mobb att vända huvudet mot en punkt i sin vanliga hastighet. I `mob_ai`s `act`, och i ett måls `start`, `stop` och `tick`, gäller det bara den agerande mobben, och en annan ger `denied`. I `sense`, `can_use` och `can_continue` returneras `wrong_phase`. Värdar från 1.27 tar det även i andra regionanrop, för vilken mobb som helst i regionen. Den följer det en gång, nästa gång den tänker. Där ger något som inte är en mobb, en enderdrake eller en skyltdocka `unsupported`. Tidigare värdar returnerar `denied`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -274,14 +274,14 @@ int32_t calcite_v1_mob_look_at(uint64_t ctx, uint64_t entity, const uint8_t* at_
 
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | Den agerande mobben. |
+| `entity` | [`handle:entity`](README.md#handles) | Mobben, i den här regionen. |
 | `at` | [`layout:Vec3`](types.md#vec3) | Punkten: ändlig, inom 30 000 000 block i sidled och 20 000 000 upp eller ned. |
 
 Returnerar 0 vid framgång.
 
 ## mob_set_target
 
-Beordrar den agerande mobben i `mob_ai`s `act`, eller i ett måls `start`, `stop` eller `tick`, att ta ett mål, som ett målmål gör, eller att släppa det den har. Ett mål som den inte kan attackera lämnar den utan mål: en död entitet, en spelare i kreativt läge eller åskådarläge, en ghast, en som en järngolem inte attackerar, eller en tämjd mobbs ägare. En mobb med en ägare tar bara det som en tämjd varg skulle ta åt sin ägare: inte sin ägare, en creeper, en ghast, en tämjd varg med samma ägare, något annat tämjt djur eller tämjd häst, eller en spelare som dess ägare inte kan skada, och ingen spelare medan dess ägare inte är inloggad. Ett mål som den inte får ta returnerar ändå `ok`, och lämnar den utan mål. En creeper som beordras att ta en get behåller det mål den hade, som i vanilla. Returnerar `wrong_phase` i `sense`, `can_use` och `can_continue`, och `denied` på andra ställen eller för en annan mobb.
+Beordrar en mobb att ta ett mål, som ett målmål gör, eller att släppa det den har. Ett mål som den inte kan attackera lämnar den utan mål: en död entitet, en spelare i kreativt läge eller åskådarläge, en ghast, en som en järngolem inte attackerar, eller en tämjd mobbs ägare. En mobb med en ägare tar bara det som en tämjd varg skulle ta åt sin ägare: inte sin ägare, en creeper, en ghast, en tämjd varg med samma ägare, något annat tämjt djur eller tämjd häst, eller en spelare som dess ägare inte kan skada, och ingen spelare medan dess ägare inte är inloggad. Ett mål som den inte får ta returnerar ändå `ok`, och lämnar den utan mål. En creeper som beordras att ta en get behåller det mål den hade, som i vanilla. I `mob_ai`s `act`, och i ett måls `start`, `stop` och `tick`, gäller det bara den agerande mobben, och en annan ger `denied`. I `sense`, `can_use` och `can_continue` returneras `wrong_phase`. Värdar från 1.27 tar det även i andra regionanrop, för vilken mobb som helst i regionen. Den följer det en gång, nästa gång den tänker. Där ger något som inte är en mobb, en enderdrake eller en skyltdocka `unsupported`. Tidigare värdar returnerar `denied`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -293,14 +293,14 @@ int32_t calcite_v1_mob_set_target(uint64_t ctx, uint64_t entity, uint64_t target
 
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | Den agerande mobben. |
-| `target` | [`handle:entity`](README.md#handles) | En mobb eller spelare i den här regionen som inte är den agerande mobben, eller null för inget. Kan vara nollhandtaget. |
+| `entity` | [`handle:entity`](README.md#handles) | Mobben, i den här regionen. |
+| `target` | [`handle:entity`](README.md#handles) | En mobb eller spelare i den här regionen som inte är mobben själv, eller null för inget. Kan vara nollhandtaget. |
 
 Returnerar 0 vid framgång.
 
 ## mob_attack
 
-Beordrar den agerande mobben i `mob_ai`s `act`, eller i ett måls `start`, `stop` eller `tick`, att slå en entitet, som ett närstridsmål gör: när den tänker, om entiteten är inom räckhåll och syns, svingar den och utför sin attack. En entitet som `mob_set_target` skulle lämna den utan, som en död entitet eller en spelare i kreativt läge, träffas inte, och inte heller en som är utom räckhåll eller syn, och anropet returnerar ändå `ok`. Ingenting reglerar takten på slagen, så pluginen sätter nedkylningen. En mobb med en ägare slår bara det som `mob_set_target` skulle låta den ta som mål, och en tämjd varg vars typ en plugin gör anspråk på ger sin ägare ingenting för det den tilldelar. En mobb med attackskada men utan närstridsattack i vanilla, som en väktare, en framkallare, en illusionist, en häxa, en wither, en papegoja eller en kanin, slår med den skadan, och en slem eller magmakub efter sin storlek; en creeper svingar och tilldelar ingenting. Returnerar `unsupported` för en mobb vars typ saknar attackskada, som en ko eller en häst, och för en liten slem, som inte skadar något, `wrong_phase` i `sense`, `can_use` och `can_continue`, och `denied` på andra ställen eller för en annan mobb.
+Beordrar en mobb att slå en entitet, som ett närstridsmål gör: när den tänker, om entiteten är inom räckhåll och syns, svingar den och utför sin attack. En entitet som `mob_set_target` skulle lämna den utan, som en död entitet eller en spelare i kreativt läge, träffas inte, och inte heller en som är utom räckhåll eller syn, och anropet returnerar ändå `ok`. Ingenting reglerar takten på slagen, så pluginen sätter nedkylningen. En mobb med en ägare slår bara det som `mob_set_target` skulle låta den ta som mål, och en tämjd varg vars typ en plugin gör anspråk på ger sin ägare ingenting för det den tilldelar. En mobb med attackskada men utan närstridsattack i vanilla, som en väktare, en framkallare, en illusionist, en häxa, en wither, en papegoja eller en kanin, slår med den skadan, och en slem eller magmakub efter sin storlek; en creeper svingar och tilldelar ingenting. Returnerar `unsupported` för en mobb vars typ saknar attackskada, som en ko eller en häst, och för en liten slem, som inte skadar något. I `mob_ai`s `act`, och i ett måls `start`, `stop` och `tick`, gäller det bara den agerande mobben, och en annan ger `denied`. I `sense`, `can_use` och `can_continue` returneras `wrong_phase`. Värdar från 1.27 tar det även i andra regionanrop, för vilken mobb som helst i regionen. Den följer det en gång, nästa gång den tänker. Där ger något som inte är en mobb, en enderdrake eller en skyltdocka `unsupported`. Tidigare värdar returnerar `denied`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -312,8 +312,8 @@ int32_t calcite_v1_mob_attack(uint64_t ctx, uint64_t entity, uint64_t target);
 
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | Den agerande mobben. |
-| `target` | [`handle:entity`](README.md#handles) | En mobb eller spelare i den här regionen som inte är den agerande mobben. |
+| `entity` | [`handle:entity`](README.md#handles) | Mobben, i den här regionen. |
+| `target` | [`handle:entity`](README.md#handles) | En mobb eller spelare i den här regionen som inte är mobben själv. |
 
 Returnerar 0 vid framgång.
 

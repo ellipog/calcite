@@ -147,6 +147,8 @@ Alle ordrene gjelder selve moben.
 
 Ordrer som utføres når kallet returnerer, kjøres i rekkefølgen de sist ble kalt. Hvis en ordre dreper moben, faller resten bort. Målet eller angriperen er en mob eller spiller i regionen. En i en annen region gir `out_of_region`, en som er borte gir `stale_handle`, og moben selv som mål gir `bad_argument`. Ingen spiller får æren for skade en plugin gjør eller et slag den bestiller. En angriper som er en spiller eller et tamt dyr eller en hest med eier, gir `bad_argument`. Når en plugin erstatter typen til en tam ulv, får ikke eieren æren for skaden ulven gjør. Hvis typen bare har lag, gjelder dette bare slag lagene gir ordre om. En mob som en spiller har skadet i løpet av de siste 100 tickene, regnes fortsatt som drept av spilleren, som med `/damage` i vanilla.
 
+Hendelser, oppgaver og kommandoer kan også gi `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target` og `mob_attack` til en mob uten at en plugin erstatter AI-en. Se [Ordrer til mobs](entities.md#mob-orders).
+
 Når ingen plugin lenger erstatter en type, eller en annen plugin overtar den, slipper mobene angrepsmålet pluginen ga dem ved starten av neste tick. Inntil da beholder en plugin som deaktiveres i løpet av ticken, registreringen uten å gi ordrer. En endring bare i lagene til typen fjerner ingenting, siden målene fortsatt kjører. Effekter en plugin har gitt, blir værende slik `/effect give` etterlater dem.
 
 `sense` kan kalle [tjenester som bare leser](services.md). `act` kan også kalle tjenester som er oppført i `act_services`. Endringer i pluginens poster og ordrer til moben som handler, lagres midlertidig og trer først i kraft når `act` lykkes.

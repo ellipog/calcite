@@ -147,6 +147,8 @@ Ordrarna, alla på mobben själv:
 
 Order som gäller när anropet returnerar går i ordningen för sina sista anrop, och när en dödar mobben gäller inga av dess andra order. Ett mål eller en anfallare är en mobb eller spelare i regionen: en i en annan region är `out_of_region`, en som är borta är `stale_handle`, och mobben själv som mål är `bad_argument`. Ingen spelare krediteras en plugins skada eller ett slag som den beordrar: en anfallare som är en spelare, eller ett tämjt djur eller en häst med en ägare, är `bad_argument`, och en tämjd varg vars typ en plugin ersätter ger sin ägare ingenting för det den tilldelar. Under bara omslutningar ger bara slagen som dess order tilldelar dess ägare ingenting. En mobb som en spelare skadat de senaste 100 tickarna räknas ändå som den spelarens dödande, som med `/damage` i vanilla.
 
+Händelser, uppgifter och kommandon kan också ge `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target` och `mob_attack` till en mobb vars AI ingen plugin ersätter. Se [Order till mobbar](entities.md#mob-orders).
+
 När ingen plugin längre ersätter en typ, eller en annan plugin tar över den, släpper dess mobbar målet som pluginen gav dem när nästa tick börjar; till dess behåller en plugin som inaktiverats under ticken sitt anspråk, utan order. En ändring av bara en typs omslutningar släpper ingenting, eftersom dess mål fortfarande körs. Effekter som en plugin gav finns kvar, som `/effect give` lämnar dem.
 
 `sense` kan anropa [tjänster som bara frågar](services.md). `act` kan också anropa tjänster som listas i `act_services`, med poster och order för den agerande mobben förberedda tills `act` lyckas.
