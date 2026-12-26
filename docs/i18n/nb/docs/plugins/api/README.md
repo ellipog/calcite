@@ -148,7 +148,7 @@ Et handle er en `u64` med plassindeksen i bit 0–31, generasjonen til plassen i
 | `management_rpc` | 11 | 1.0 | Metoder en plugin legger til i administrasjonsserverens JSON-RPC-API. |
 | `resource_packs` | 12 | 1.8 | Resource packs en plugin publiserer mens serveren kjører, og som spillerne laster ned fra serverens egen port eller fra adressen driftsansvarlig har satt. |
 | `live` | 14 | 1.22 | En live-instans: minne som varer mellom pluginens kall, unntatt dem for worldgen og råpakker, og funksjoner som leser og endrer verdenen med en gang. Bare for native plugins. |
-| `feature_types` | 15 | 1.22 | Feature-typer fra pluginen som datapacks kan bruke i verdensgenereringen. Et native-bibliotek i `trusted-plugins` har dette også, men ikke `worldgen`. |
+| `feature_types` | 15 | 1.22 | Feature-typer fra pluginen som datapacks kan bruke i verdensgenereringen. Et ferdigbygd native-bibliotek har dette også. |
 | `data_folder` | 13 | 1.20 | Én mappe i `plugins/` som en plugin leser og skriver med én gang, for eksempel den den hadde som Java-plugin. |
 | `web` | 16 | 1.28 | Nettsider på serverens egen port, eller på en port driftsansvarlig velger, som et program på denne maskinen svarer på. En server med `plugin-web=false` har den ikke. |
 

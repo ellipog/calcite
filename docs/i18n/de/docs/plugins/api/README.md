@@ -148,7 +148,7 @@ Ein Handle ist ein `u64`. Bits 0 bis 31 enthalten den Slotindex, Bits 32 bis 55 
 | `management_rpc` | 11 | 1.0 | Methoden, die ein Plugin der JSON-RPC-API des Verwaltungsservers hinzufügt. |
 | `resource_packs` | 12 | 1.8 | Ressourcenpakete, die ein Plugin im laufenden Betrieb veröffentlicht und die Spieler über den Serverport oder die vom Betreiber angegebene Adresse herunterladen. |
 | `live` | 14 | 1.22 | Eine aktive Instanz behält ihren Speicher zwischen den Aufrufen des Plugins, ausgenommen Weltgenerierung und rohe Pakete. Ihre Funktionen lesen und ändern die Welt unmittelbar. Nur für native Plugins. |
-| `feature_types` | 15 | 1.22 | Feature-Typen des Plugins für Datenpakete zur Weltgenerierung. Auch eine native Bibliothek in `trusted-plugins` erhält diese Funktion, jedoch nicht `worldgen`. |
+| `feature_types` | 15 | 1.22 | Feature-Typen des Plugins für Datenpakete zur Weltgenerierung. Auch eine vorkompilierte native Bibliothek erhält diese Funktion. |
 | `data_folder` | 13 | 1.20 | Ein Ordner unter `plugins/`, den das Plugin synchron liest und beschreibt, etwa sein bisheriger Ordner als Java-Plugin. |
 | `web` | 16 | 1.28 | Webseiten über den Port des Servers oder einen vom Betreiber festgelegten Port, die ein Programm auf diesem Rechner beantwortet. Ein Host mit `plugin-web=false` hat das Merkmal nicht. |
 
