@@ -655,7 +655,7 @@ The `ice-crystals` configuration checks the facing of a crystal the bot places o
 
 The `burning-snow` configuration summons an item, an experience orb and a falling block in powder snow, each once on fire and once not, with mob griefing off so the snow stays. It compares how many ticks each burning one is behind the other in freezing.
 
-The `swapped-fluid-tags` configuration has a data pack that puts lava alone in `#minecraft:water` and water alone in `#minecraft:lava`. The bot casts a fishing rod into a pool of each, and an experience orb is summoned in water.
+The `swapped-fluid-tags` configuration has a data pack that puts lava alone in `#minecraft:water` and water alone in `#minecraft:lava`. The bot casts a fishing rod into a pool of lava, and an experience orb is summoned in water.
 
 The `drowned` configuration is `end`'s world with the bot setting the time to midnight, in creative mode. It fills a pool three blocks deep and summons a zombie in it, whose eyes are under water, so after 600 ticks it shakes for 300 more and becomes a drowned with level event 1040. It summons a drowned beside it in the pool, which swims and looks for a beach by night with its amphibious navigation, and one on the grass. Then it watches them for 60 seconds, so the conversion, the drowned's paths through water, its own move control and swimming are compared: every play packet but the operator's command tree is vanilla's, and so are the saved player and chunks, and with `--trace` each entity's state every tick ([D713](../docs/decisions.md)).
 
