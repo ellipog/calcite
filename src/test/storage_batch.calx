@@ -1,0 +1,528 @@
+/// Real native and WASM storage provider tests for wire-v1 operation 10 (`SaveBatch`):
+/// mixed per-entry results, multi-slice batches (>1 op 10 call), mid-batch callback faults,
+/// malformed op 10 replies, and budget-aware / fault-free fallback when a multi-item batch
+/// exceeds the plugin's per-call budget.
+module test.storage_batch
+
+import nbt.tag.{Tag}
+import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS}
+import plugin.bundle.{native_ext}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.storage_instance.{StorageFactory}
+import plugin.wasm.{WasmConfig}
+import plugin.wasm_sidecar.{locate, pin_for, this_target}
+import server.log.{Entry}
+import std.bytes.{u32_le}
+import std.env.{variable}
+import std.fs.{copy_dir_all, is_file, make_dir_all, read, write_text}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import storage.held.{Contents}
+import storage.rescue.{JournalSetup, LiveJournal, LiveProviderJournal}
+import storage.store.{Checkpointed, JournalRevision, JournalWrite, ProviderRevision, RecordKind, RevisionRead, RevisionWrite, StoreId, StoreOwners, WorldId}
+import test.support.crash_child.{with_crash_dir}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import test.support.whole_journal.{WholeJournal}
+import world.pos.{ChunkPos}
+
+const PLUGIN_CODE: str = #"
+import calcite.abi
+import calcite.{CALL_KIND_PROVIDER, STATUS_NOT_FOUND}
+import std.bytes.{i32_le, put_u32_le, put_u64_le, u32_le, u64_le}
+
+fn burn_fuel() -> u64 {
+    var acc = 0u64
+    var i = 0u64
+    while i < 200000000 {
+        acc = acc ^ (i * 2654435761u64)
+        i += 1
+    }
+    return acc
+}
+
+fn read_file(ctx: u64, store: u64, name: String, out: mut List<u8>) -> i32 {
+    return abi.storage_file_read(ctx, store, name, mut out)
+}
+
+fn key_file(kind: u8, x: i32, z: i32) -> String {
+    return "r.{kind}.{x}.{z}"
+}
+
+// Applies one Save (tag=3) or Delete (tag=4) entry to the store's files and appends the per-entry
+// wire outcome to `out`.
+fn apply_one(ctx: u64, store: u64, tag: u8, kind: u8, x: i32, z: i32, has_base: bool, base: List<u8>, next: List<u8>, payload: List<u8>, out: mut List<u8>) -> i32 {
+    let file = key_file(kind, x, z)
+    var existing = List<u8>()
+    let got = read_file(ctx, store, file.copy(), mut existing)
+    if got != STATUS_NOT_FOUND and got < 0 { return -51 }
+    if got >= 16 and existing[..16] == next {
+        out.push(0)
+        out.extend(next)
+        return 0
+    }
+    if (got == STATUS_NOT_FOUND and has_base) or (got >= 16 and (not has_base or existing[..16] != base)) {
+        out.push(4)
+        return 0
+    }
+    var record = next.copy()
+    if tag == 3 {
+        put_u32_le(mut record, u32.wrap(payload.len()))
+        record.extend(payload)
+    } else {
+        put_u32_le(mut record, 0)
+    }
+    if abi.storage_file_write_at(ctx, store, file, 0, record) != 0 { return -52 }
+    out.push(0)
+    out.extend(next)
+    return 0
+}
+
+fn bump_counter(ctx: u64, store: u64, name: String) -> i32 {
+    var bytes = List<u8>()
+    let got = read_file(ctx, store, name.copy(), mut bytes)
+    var count = if got == 4 { u32_le(bytes, 0) } else { 0u32 }
+    count += 1
+    var next = List<u8>()
+    put_u32_le(mut next, count)
+    return abi.storage_file_write_at(ctx, store, name, 0, next)
+}
+
+@export_c("calcite_v1_on_load")
+fn on_load(ctx: u64) -> i32 {
+    var claim = 0u64
+    return abi.storage_claim(ctx, "batchstore:store", 1, mut claim)
+}
+
+@export_c("calcite_v1_on_call")
+fn on_call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
+    _ = target
+    if kind != CALL_KIND_PROVIDER { return -1 }
+    var input = List<u8>()
+    if abi.invocation_input(ctx, mut input) != i32.wrap(len) { return -2 }
+    var store = 0u64
+    if abi.storage_current_handle(ctx, mut store) != 0 { return -3 }
+    let op = u32_le(input, 4)
+    var out: List<u8> = [0]
+    if op == 0 {
+        var ver = 0u32
+        if abi.abi_version(ctx, mut ver) != 0 { return -4 }
+        // Plugin API 1.27+ advertises op 10 support.
+        if ver >= 0x1001bu32 { put_u32_le(mut out, 2) }
+    } else if op == 1 {
+        // Close
+    } else if op == 2 {
+        let rec_kind = input[8]
+        let x = i32_le(input, 9)
+        let z = i32_le(input, 13)
+        var bytes = List<u8>()
+        let got = read_file(ctx, store, key_file(rec_kind, x, z), mut bytes)
+        if got == STATUS_NOT_FOUND {
+            out = [1]
+        } else if got >= 20 {
+            out.extend(bytes)
+        } else {
+            return -21
+        }
+    } else if op == 3 or op == 4 {
+        let rec_kind = input[8]
+        let x = i32_le(input, 9)
+        let z = i32_le(input, 13)
+        if x >= 70 and x < 80 {
+            if burn_fuel() == 1 { return -60 }
+        }
+        let has_base = input[25] != 0
+        let at: usize = if has_base { 42 } else { 26 }
+        let base = if has_base { input[26..42].copy() } else { List<u8>() }
+        let next = input[at..at + 16].copy()
+        let payload = if op == 3 {
+            let plen = usize(u32_le(input, at + 16))
+            input[at + 20..at + 20 + plen].copy()
+        } else {
+            List<u8>()
+        }
+        out.clear()
+        let status = apply_one(ctx, store, u8.wrap(op), rec_kind, x, z, has_base, base, next, payload, mut out)
+        if status != 0 { return status }
+    } else if op == 5 {
+        if abi.storage_file_sync(ctx, store, "") != 0 { return -55 }
+        put_u64_le(mut out, u64_le(input, 8))
+    } else if op == 6 {
+        for _ in 0..128 { out.push(0) }
+    } else if op == 7 {
+        put_u32_le(mut out, 0)
+    } else if op == 10 {
+        if bump_counter(ctx, store, String("op10-calls")) != 0 { return -61 }
+        let count = u32_le(input, 8)
+        put_u32_le(mut out, count)
+        var at = 12usize
+        for _ in 0..usize(count) {
+            let tag = input[at]
+            at += 1
+            let rec_kind = input[at]
+            let x = i32_le(input, at + 1)
+            let z = i32_le(input, at + 5)
+            at += 17
+            let has_base = input[at] != 0
+            at += 1
+            let base = if has_base {
+                let b = input[at..at + 16].copy()
+                at += 16
+                b
+            } else {
+                List<u8>()
+            }
+            let next = input[at..at + 16].copy()
+            at += 16
+            let payload = if tag == 3 {
+                let plen = usize(u32_le(input, at))
+                at += 4
+                let p = input[at..at + plen].copy()
+                at += plen
+                p
+            } else {
+                List<u8>()
+            }
+            // Test hooks keyed by x:
+            //   11: Conflict
+            //   12: Transient Failed("busy")
+            //   13: Corrupt("bad")
+            //   32: Callback fault (-93) mid-batch
+            //   40: Malformed/truncated op 10 reply
+            //   50..69 (in multi-item batch): burn CPU fuel to trigger budget overrun
+            if x == 11 {
+                out.push(4)
+            } else if x == 12 {
+                out.extend([3, 0, 4, 0, 0, 0, 98, 117, 115, 121])
+            } else if x == 13 {
+                out.extend([2, 3, 0, 0, 0, 98, 97, 100])
+            } else if x == 32 {
+                return -93
+            } else if x == 40 {
+                // Claims `count` entries, omits the revision bytes.
+                return abi.invocation_output(ctx, [0, u8.wrap(count), 0, 0, 0, 0])
+            } else if x >= 50 and x < 70 and count > 1 {
+                if burn_fuel() == 1 { return -62 }
+                let status = apply_one(ctx, store, tag, rec_kind, x, z, has_base, base, next, payload, mut out)
+                if status != 0 { return status }
+            } else {
+                let status = apply_one(ctx, store, tag, rec_kind, x, z, has_base, base, next, payload, mut out)
+                if status != 0 { return status }
+            }
+        }
+    } else {
+        return -89
+    }
+    return abi.invocation_output(ctx, out)
+}
+"#
+
+fn check(okay: bool, detail: String) {
+    if not okay { panic("storage_batch: {detail}") }
+}
+
+fn rev(v: u8) -> [u8; 16] {
+    var out: [u8; 16] = [0; 16]
+    out[0] = v
+    return out
+}
+
+fn write_nbt(id: StoreId, x: i32, next: u8, bytes: own List<u8>, base: [u8; 16]? = none) -> JournalWrite {
+    return JournalWrite {
+        id: id.copy(),
+        kind: RecordKind.Entities,
+        pos: ChunkPos { x: x, z: 0 },
+        nbt: some(bytes),
+        revision: JournalRevision { tick: 1, saver: false, prefix: String("batch"), file: 1, batch: 1, index: usize.wrap(x.max(0)) },
+        provider: some(ProviderRevision { base: base, next: rev(next) }),
+    }
+}
+
+fn delete_write(id: StoreId, x: i32, next: u8, base: [u8; 16]? = none) -> JournalWrite {
+    return JournalWrite {
+        id: id.copy(),
+        kind: RecordKind.Entities,
+        pos: ChunkPos { x: x, z: 0 },
+        nbt: none,
+        revision: JournalRevision { tick: 1, saver: false, prefix: String("batch"), file: 1, batch: 1, index: usize.wrap(x.max(0)) },
+        provider: some(ProviderRevision { base: base, next: rev(next) }),
+    }
+}
+
+fn build_batchstore(dir: String, calx: String, wasm: bool) {
+    let src = join(dir.copy(), "batchstore")
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(src.copy())!
+    make_dir_all(plugins.copy())!
+    let sdk = join(dir.copy(), "sdk")
+    if not is_file(join(sdk.copy(), "calx.toml")) {
+        copy_dir_all("plugins/sdk", sdk.copy())!
+    }
+    write_text(join(src.copy(), "calx.toml"), "[package]\nname = \"batchstore\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")!
+    write_text(join(src.copy(), "batchstore.calx"), String(PLUGIN_CODE))!
+    write_text(join(plugins.copy(), "batchstore.toml"), "id = \"batchstore\"\nversion = \"1.0.0\"\napi_version = \"1.27\"\ncapabilities = [\"providers\", \"dynamic_worlds\"]\n")!
+    write_text(join(plugins.copy(), "capabilities.toml"), "[plugins.batchstore]\ngrant = [\"providers\", \"dynamic_worlds\"]\n")!
+    let ext = if wasm { "wasm" } else { native_ext() }
+    var args: List<String> = ["build"]
+    if wasm { args.extend(["--target", "wasm32"]) } else { args.push("--plugin") }
+    args.extend(["batchstore.calx", "-o", join(plugins, "batchstore.{ext}")])
+    let built = Command.new(calx).args(args).dir(src).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).timeout(600000).output()!
+    check(built.status.success(), "build batchstore (wasm={wasm}): {built.text()}{built.error_text()}")
+}
+
+fn test_wasm_library() -> String? {
+    let ci = variable("CI") != none
+    var notes = List<String>()
+    match locate(none, ci, "cache", mut notes) {
+        ok(path) => return some(path),
+        err(e) => {
+            if ci { panic("storage_batch: Wasmtime sidecar: {e}") }
+            if let pin = pin_for(this_target()) {
+                if let kept = pin.cached("cache") { return some(kept) }
+            }
+            println("no Wasmtime sidecar ({e}), skipping WASM storage_batch")
+            return none
+        },
+    }
+}
+
+fn start_host(dir: String, wasm_lib: String?, worldgen_ms: i32, fault_limit: i32) -> (PluginHost, StorageFactory) {
+    var settings = Settings {
+        dir: join(dir.copy(), "plugins"),
+        cache: join(dir.copy(), "cache"),
+        reports: join(dir.copy(), "reports"),
+        trusted: ["batchstore"],
+        fault_limit: fault_limit,
+    }
+    settings.features |= 1u64 << FEATURE_DYNAMIC_WORLDS
+    settings.budgets.worldgen_ms = worldgen_ms
+    if let lib = wasm_lib { settings.wasm = some(WasmConfig { library: some(lib.copy()) }) }
+    var host = PluginHost.before_packs(settings)
+    let notices = host.take_notices()
+    for n in notices {
+        if let Notice.Refused(id, p) = n { panic("storage_batch: refused {id}: {p}") }
+    }
+    let factory = match host.pinned_storage_factory("batchstore", 1) {
+        ok(f) => f,
+        err(why) => panic("storage_batch: factory (wasm={wasm_lib != none}): {why}"),
+    }
+    return (host, factory)
+}
+
+fn op10_count(root: String) -> u32 {
+    let path = join(root, "op10-calls")
+    if not is_file(path) { return 0 }
+    let bytes = read(path)!
+    return if bytes.len() == 4 { u32_le(bytes, 0) } else { 0 }
+}
+
+fn nbt_chunk(tag: own String) -> List<u8> {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("k"), Tag.Str(tag))
+    var out = List<u8>()
+    Tag.Compound(fields).write_unnamed(mut out)
+    return out
+}
+
+fn exercise_direct(dir: String, wasm_lib: String?) {
+    let label = if wasm_lib != none { "wasm" } else { "native" }
+    let world = WorldId.mint()
+    let id = StoreId { world: world.to_string(), dimension: String("minecraft:overworld") }
+
+    // Part 1: Direct ProviderInstance checks for op 10 (mixed results, multi-slice >1 call,
+    // mid-batch callback fault, broken op 10 reply).
+    let (host_got, base_factory) = start_host(dir.copy(), wasm_lib, 500, 10)
+    var host = host_got
+    var factory = base_factory.in_dimension(join(dir.copy(), "direct-{label}"), "minecraft:overworld")!
+    let store_root = factory.root.copy()
+    var inst = factory.make()
+    check(inst.open(id.copy()) == none, "{label}: open")
+    check(inst.batches_revisions(), "{label}: provider must negotiate OPEN_BATCH via API 1.27")
+
+    // 1a. Mixed results in one op 10 call + sequence gap + Flush + Delete in batch.
+    let mixed = inst.write_revisions_checked([
+        write_nbt(id, 10, 10, [10u8, 1]),
+        write_nbt(id, 11, 11, [10u8, 2]),
+        write_nbt(id, 12, 12, [10u8, 3]),
+        write_nbt(id, 13, 13, [10u8, 4]),
+        write_nbt(id, 14, 14, [10u8, 5]),
+        delete_write(id, 15, 15),
+    ])
+    check(mixed.len() == 6, "{label}: mixed len {mixed.len()}")
+    check(mixed[0] == RevisionWrite.Accepted, "{label}: mixed[0] {mixed[0]}")
+    check(mixed[1] == RevisionWrite.Conflict, "{label}: mixed[1] {mixed[1]}")
+    check(mixed[2] == RevisionWrite.Failed(String("busy")), "{label}: mixed[2] {mixed[2]}")
+    check(mixed[3] == RevisionWrite.Failed(String("bad")), "{label}: mixed[3] {mixed[3]}")
+    check(mixed[4] == RevisionWrite.Accepted, "{label}: mixed[4] {mixed[4]}")
+    check(mixed[5] == RevisionWrite.Accepted, "{label}: mixed[5] {mixed[5]}")
+    check(op10_count(store_root.copy()) == 1, "{label}: expected 1 op 10 call, got {op10_count(store_root.copy())}")
+    check(inst.instance_fault() == none, "{label}: mixed results must not fault instance")
+    check(inst.flush() == none, "{label}: flush after sequence gaps")
+    check(inst.load_revision(RecordKind.Entities, ChunkPos { x: 10, z: 0 }) == RevisionRead.Found(rev(10), some([10u8, 1])), "{label}: read 10")
+    check(inst.load_revision(RecordKind.Entities, ChunkPos { x: 11, z: 0 }) == RevisionRead.Absent, "{label}: read 11")
+    check(inst.load_revision(RecordKind.Entities, ChunkPos { x: 14, z: 0 }) == RevisionRead.Found(rev(14), some([10u8, 5])), "{label}: read 14")
+    check(inst.load_revision(RecordKind.Entities, ChunkPos { x: 15, z: 0 }) == RevisionRead.Found(rev(15), none), "{label}: read 15 tombstone")
+
+    // 1b. More than one op 10 call in a single `write_revisions_checked` (>12 MiB splits into 2 slices).
+    var big = List<u8>()
+    big.reserve(4 * 1024 * 1024)
+    for _ in 0..(4 * 1024 * 1024) { big.push(0x42) }
+    let before_multi = op10_count(store_root.copy())
+    let multi = inst.write_revisions_checked([
+        write_nbt(id, 20, 20, big.copy()),
+        write_nbt(id, 21, 21, big.copy()),
+        write_nbt(id, 22, 22, big.copy()),
+        write_nbt(id, 23, 23, big.copy()),
+    ])
+    check(multi.len() == 4, "{label}: multi len")
+    for j in 0usize..4 { check(multi[j] == RevisionWrite.Accepted, "{label}: multi[{j}] {multi[j]}") }
+    let after_multi = op10_count(store_root.copy())
+    check(after_multi - before_multi >= 2, "{label}: expected >=2 op 10 calls for 16 MiB batch, got {after_multi - before_multi}")
+    check(inst.flush() == none, "{label}: flush after multi-slice")
+    check(inst.load_revision(RecordKind.Entities, ChunkPos { x: 20, z: 0 }) == RevisionRead.Found(rev(20), some(big.copy())), "{label}: read 20")
+    check(inst.load_revision(RecordKind.Entities, ChunkPos { x: 23, z: 0 }) == RevisionRead.Found(rev(23), some(big.copy())), "{label}: read 23")
+
+    // 1c. Callback fault in the middle of a multi-slice batch (slice 1 succeeds, slice 2 faults on x=32).
+    let mid_fault = inst.write_revisions_checked([
+        write_nbt(id, 30, 30, big.copy()),
+        write_nbt(id, 31, 31, big.copy()),
+        write_nbt(id, 32, 32, big.copy()),
+        write_nbt(id, 33, 33, big.copy()),
+    ])
+    check(mid_fault[0] == RevisionWrite.Accepted and mid_fault[1] == RevisionWrite.Accepted, "{label}: slice 1 before mid-batch fault: {mid_fault}")
+    if let RevisionWrite.Failed(why) = mid_fault[2] {
+        check(why.contains("-93"), "{label}: mid-batch fault reason: {why}")
+    } else {
+        panic("storage_batch: {label}: expected Failed on mid-batch fault[2], got {mid_fault[2]}")
+    }
+    if let RevisionWrite.Failed(_) = mid_fault[3] {} else {
+        panic("storage_batch: {label}: expected Failed on mid-batch fault[3], got {mid_fault[3]}")
+    }
+    let fault_msg = inst.instance_fault() else panic("storage_batch: {label}: mid-batch fault must fault instance")
+    check(fault_msg.contains("-93"), "{label}: instance_fault after mid-batch fault: {fault_msg}")
+    inst.close()
+
+    // Reopen fresh instance to verify slice 1 (x=30,31) persisted and test broken op 10 reply.
+    var inst2 = factory.make()
+    check(inst2.open(id.copy()) == none, "{label}: reopen after mid-batch fault")
+    check(inst2.load_revision(RecordKind.Entities, ChunkPos { x: 30, z: 0 }) == RevisionRead.Found(rev(30), some(big.copy())), "{label}: read 30 after reopen")
+    check(inst2.load_revision(RecordKind.Entities, ChunkPos { x: 31, z: 0 }) == RevisionRead.Found(rev(31), some(big)), "{label}: read 31 after reopen")
+    check(inst2.load_revision(RecordKind.Entities, ChunkPos { x: 32, z: 0 }) == RevisionRead.Absent, "{label}: read 32 absent after mid-batch fault")
+
+    // 1d. Broken op 10 reply (truncated output).
+    let broken = inst2.write_revisions_checked([
+        write_nbt(id, 40, 40, [10u8, 6]),
+        write_nbt(id, 41, 41, [10u8, 7]),
+    ])
+    for j in 0usize..2 {
+        check(broken[j] == RevisionWrite.Failed(String("invalid storage wire v1 reply")), "{label}: broken[{j}] {broken[j]}")
+    }
+    let broken_fault = inst2.instance_fault() else panic("storage_batch: {label}: broken reply must fault instance")
+    check(broken_fault.contains("invalid storage wire v1 reply"), "{label}: broken reply instance_fault: {broken_fault}")
+    inst2.close()
+    host.shutdown()
+}
+
+fn exercise_budget(dir: String, wasm_lib: String?) {
+    let label = if wasm_lib != none { "wasm" } else { "native" }
+    // Part 2: Budget-aware batching and fault-free multi-item batch budget overrun through
+    // StoreOwners + LiveProviderJournal + ProviderCheckpoint.
+    // worldgen_ms = 50 ms, fault_limit = 2. Multi-item op 10 batches for x=50..69 burn fuel and
+    // exceed budget 3 times (> fault_limit) — single records succeed, so 0 disabling faults are
+    // counted. Then single-record x=70 burns fuel and DOES count as a fault.
+    let (bhost_got, bfactory) = start_host(dir.copy(), wasm_lib, 50, 2)
+    var bhost = bhost_got
+    let world_dir = join(dir.copy(), "budget-{label}")
+    let rescue_dir = join(dir.copy(), "budget-rescue-{label}")
+    make_dir_all(world_dir.copy())!
+    let bworld = WorldId.mint()
+    var lines = List<Entry>()
+    let setup = JournalSetup { folder: rescue_dir.copy(), level: String("world"), provider_records: true, max_bytes: 1048576, id: String("0201"), started_ms: 1, prefix: String("entities-provider-batch") }
+    let journal = LiveProviderJournal.open(setup, world_dir.copy(), String("minecraft:overworld"), LiveJournal.new("world", bworld.to_string()), mut lines)!
+    let dim_factory = bfactory.in_dimension(world_dir.copy(), "minecraft:overworld")!
+    var owners = StoreOwners.new()
+    var stores = owners.open_pinned(world_dir.copy(), bworld, String("minecraft:overworld"), dim_factory.copy(), WholeJournal { of: journal })!
+    check(stores.open_provider(mut lines) == none, "{label}: budget world open")
+    var checkpoint = stores.checkpoint()!
+    var entities = stores.take(RecordKind.Entities)!
+    var chunks = stores.take(RecordKind.Chunk)!
+    var poi = stores.take(RecordKind.Poi)!
+
+    for round in 0i32..3 {
+        // Warm up with one fast record so ProviderCheckpoint grows batch size > 1.
+        let warm = checkpoint.write_batch(RecordKind.Entities, [(ChunkPos { x: round, z: 0 }, Contents.Nbt(some(nbt_chunk("warm-{round}"))))], mut lines)
+        check(warm.len() == 1 and warm[0] == Checkpointed.Saved, "{label}: warm round {round}: {warm}")
+        let base_x = 50 + round * 4
+        var batch = List<(ChunkPos, Contents)>()
+        for off in 0i32..4 {
+            batch.push((ChunkPos { x: base_x + off, z: 0 }, Contents.Nbt(some(nbt_chunk("batch-{base_x + off}")))))
+        }
+        let before_op10 = op10_count(dim_factory.root.copy())
+        let saved = checkpoint.write_batch(RecordKind.Entities, batch, mut lines)
+        check(saved.len() == 4, "{label}: budget round {round} len")
+        for off in 0usize..4 {
+            check(saved[off] == Checkpointed.Saved, "{label}: budget round {round} item {off}: {saved[off]}")
+        }
+        check(op10_count(dim_factory.root.copy()) == before_op10 + 1, "{label}: budget round {round} did not dispatch op 10")
+        let (disabled, faulted) = dim_factory.account.standing()
+        check(not disabled and not faulted, "{label}: multi-item batch budget overrun round {round} counted as fault (disabled={disabled}, faulted={faulted})")
+    }
+    check(checkpoint.sync(mut lines) == none, "{label}: budget sync")
+    for x in 50i32..62 {
+        let got = entities.read_revision(ChunkPos { x: x, z: 0 }, mut lines)
+        if let RevisionRead.Found(_, some(bytes)) = got {
+            check(bytes == nbt_chunk("batch-{x}"), "{label}: read back x={x} mismatch")
+        } else {
+            panic("storage_batch: {label}: read back x={x} got {got}")
+        }
+    }
+
+    // Now verify that single-record budget overruns DO count into the plugin's fault window.
+    _ = checkpoint.write(RecordKind.Entities, ChunkPos { x: 70, z: 0 }, Contents.Nbt(some(nbt_chunk("slow-70"))), mut lines)
+    let (_, faulted_after) = dim_factory.account.standing()
+    check(faulted_after, "{label}: single-record budget overrun must still record a plugin fault")
+
+    _ = entities.close()
+    _ = chunks.close()
+    _ = poi.close()
+    bhost.shutdown()
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_STORAGE_BATCH_DIR") {
+        let wasm_lib = variable("CALCITE_STORAGE_BATCH_WASM_LIB")
+        let part = variable("CALCITE_STORAGE_BATCH_PART")!
+        if part == "direct" {
+            exercise_direct(dir, wasm_lib)
+        } else {
+            exercise_budget(dir, wasm_lib)
+        }
+        return
+    }
+    let calx = test_calx() else {
+        check(variable("CI") == none, "CI requires calx to build storage_batch fixtures")
+        println("no calx, skipping storage_batch")
+        return
+    }
+    let wasm_lib = if has_wasm_ld() {
+        test_wasm_library()
+    } else {
+        check(variable("CI") == none, "CI requires wasm-ld for WASM storage_batch test")
+        none
+    }
+    var runtimes: List<str> = ["native"]
+    if wasm_lib != none { runtimes.push("wasm") }
+    for runtime in runtimes {
+        with_crash_dir(|dir| {
+            let is_wasm = runtime == "wasm"
+            build_batchstore(dir.copy(), calx.copy(), is_wasm)
+            for part in ["direct", "budget"] {
+                var cmd = Command.new(current_exe()).arg("storage_batch").env("CALCITE_STORAGE_BATCH_DIR", dir.copy()).env("CALCITE_STORAGE_BATCH_PART", String(part))
+                if is_wasm { cmd = cmd.env("CALCITE_STORAGE_BATCH_WASM_LIB", wasm_lib.copy()!) }
+                let child = cmd.output()!
+                check(child.status.success(), "{runtime}/{part} failed:\n{child.text()}{child.error_text()}")
+            }
+        })
+        println("storage_batch-{runtime} ok")
+    }
+    println("ok")
+}

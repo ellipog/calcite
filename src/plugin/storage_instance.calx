@@ -16,6 +16,7 @@ import server.start_pulse.{StartPulse}
 import std.bytes.{from_hex, u64_le}
 import std.crypto.{random_bytes}
 import std.fs.{is_dir, make_dir_all}
+import std.time.{Instant}
 import storage.rescue.{RecoveryStores, StoreFor, dimension_of, stop_came}
 import storage.chunk.{join_chunk_sections}
 import storage.held.{Known}
@@ -184,6 +185,12 @@ unsafe impl Send for ProviderSession {}
 const BATCH_CALL_MAX_ITEMS: usize = 512
 const BATCH_CALL_MAX_BYTES: usize = 12 * 1024 * 1024
 
+fn batch_cap_for_budget(each_ns: u64, budget_ns: u64) -> usize {
+    let fits = (budget_ns / 2) / (each_ns + 1)
+    if fits <= 1 { return 1 }
+    return if fits >= u64(BATCH_CALL_MAX_ITEMS) { BATCH_CALL_MAX_ITEMS } else { usize.wrap(fits) }
+}
+
 struct ProviderInstance {
     factory: StorageFactory
     session: Shared<Receiver<ProviderSession>>
@@ -191,6 +198,7 @@ struct ProviderInstance {
     opened: bool = false
     sections: bool = false
     batch_mutations: bool = false
+    batch_item_cap: usize = BATCH_CALL_MAX_ITEMS
     callback_fault: String? = none
     // What the last load read of its record's revision.
     read: Known? = none
@@ -233,7 +241,7 @@ impl ProviderInstance {
         }
     }
 
-    fn call_raw(mut self, input: own List<u8>) -> List<u8> ! String {
+    fn call_raw(mut self, input: own List<u8>, soft_budget: bool = false) -> List<u8> ! String {
         var live = self.take() else fail "the storage instance is not live"
         let (disabled, faulted) = self.factory.account.standing()
         if disabled {
@@ -252,6 +260,7 @@ impl ProviderInstance {
         let serial = self.factory.account.next_invocation()
         let token = live.host.begin_worker(SCOPE_STORAGE, input, serial).raw
         let state = live.host.state_addr()
+        live.guard.soft_budget = soft_budget
         let outcome = match mut live.store {
             some(inst) => {
                 let StorageRunner.Wasm(_, invoke) = self.factory.runner else panic("unexpected storage WASM instance")
@@ -266,6 +275,7 @@ impl ProviderInstance {
                 }, state)
             },
         }
+        live.guard.soft_budget = false
         live.host.end()
         if let fault = outcome.fault {
             let reason = if let detail = live.host.storage_failure() {
@@ -297,8 +307,8 @@ impl ProviderInstance {
         return result
     }
 
-    fn call_save_batch(mut self, wire: own List<u8>, expected: List<Revision>) -> StorageReply ! String {
-        let raw_out = try self.call_raw(wire)
+    fn call_save_batch(mut self, wire: own List<u8>, expected: List<Revision>, soft_budget: bool) -> StorageReply ! String {
+        let raw_out = try self.call_raw(wire, soft_budget)
         let result = decode_save_batch_reply(expected, raw_out) else {
             self.let_go()
             self.callback_fault = some(String("invalid storage wire v1 reply"))
@@ -372,8 +382,11 @@ impl ProviderInstance {
         wire[9] = u8.wrap(count_u32 >> 8)
         wire[10] = u8.wrap(count_u32 >> 16)
         wire[11] = u8.wrap(count_u32 >> 24)
-        match self.call_save_batch(wire, expected) {
+        let began = unsafe { Instant.now() }
+        match self.call_save_batch(wire, expected, encoded_idx.len() > 1) {
             ok(StorageReply.BatchResults(replies)) => {
+                let took = unsafe { Instant.now() }.nanos_since(began)
+                self.batch_item_cap = batch_cap_for_budget(took / u64(encoded_idx.len()), self.call_budget_ns())
                 var max_seq = self.sequence
                 for j in 0..encoded_idx.len() {
                     let idx = encoded_idx[j]
@@ -450,6 +463,7 @@ impl StorageInstance for ProviderInstance {
         self.sequence = 0
         self.sections = false
         self.batch_mutations = false
+        self.batch_item_cap = BATCH_CALL_MAX_ITEMS
         self.callback_fault = none
         let request = StorageRequest.Open(revision, id.dimension.copy(), self.factory.format, handle)
         let why = match self.call(request) {
@@ -525,6 +539,8 @@ impl StorageInstance for ProviderInstance {
     fn batches(self) -> bool { return false }
 
     fn batches_revisions(self) -> bool { return self.batch_mutations }
+
+    fn call_budget_ns(self) -> u64 { return u64.wrap(self.factory.budgets.worldgen_ms.max(1)) * 1000000 }
 
     fn takes_raw_sections(self) -> bool { return self.sections }
 
@@ -617,7 +633,7 @@ impl StorageInstance for ProviderInstance {
                     i += 1
                 },
                 ok(sz) => {
-                    if not sent_idx.is_empty() and (sent_idx.len() >= BATCH_CALL_MAX_ITEMS or sent_bytes + sz > BATCH_CALL_MAX_BYTES) {
+                    if not sent_idx.is_empty() and (sent_idx.len() >= self.batch_item_cap or sent_bytes + sz > BATCH_CALL_MAX_BYTES) {
                         self.dispatch_batch_slice(mutations, mut sent_idx, sent_bytes, mut out)
                         sent_bytes = 0usize
                         continue
