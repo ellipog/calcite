@@ -1,0 +1,102 @@
+---
+title: Identyfikatory z przestrzenią nazw
+description: Wyszukuj bloki, przedmioty i inne obiekty po nazwie, np. minecraft:stone, aby wtyczka działała także po zmianie identyfikatorów liczbowych w grze Minecraft.
+---
+
+# Identyfikatory z przestrzenią nazw
+
+Wygenerowano za pomocą tools/gen_plugin_abi.calx na podstawie plugins/api/v1/calcite_v1.toml. Nie edytuj.
+
+Zamiana identyfikatorów z przestrzenią nazw na uchwyty podczas ładowania. Dzięki temu w kodzie wtyczki nie zapisuje się na stałe identyfikatorów liczbowych gry, a po aktualizacji gry Minecraft nie trzeba ponownie kompilować wtyczki.
+
+## id_resolve
+
+Wyszukuje wpis według ID z przestrzenią nazw w rejestrze gry lub wtyczki.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 18 | 1.0 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_id_resolve(uint64_t ctx, uint32_t registry, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `registry` | [`enum:Registry`](types.md#registry) | Rejestr. |
+| `name` | `str` | ID, np. `minecraft:diamond_sword`. |
+
+Wynik: [`handle:registry_entry`](README.md#handles). Wpis.
+
+## id_name
+
+ID wpisu rejestru wraz z przestrzenią nazw.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 19 | 1.0 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_id_name(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entry` | [`handle:registry_entry`](README.md#handles) | Wpis. |
+
+Wynik: `str`. ID wpisu.
+
+## id_in_tag
+
+Sprawdza, czy wpis rejestru należy do tagu zgodnie z bieżącymi definicjami z paczek danych. Obecnie działa tylko dla bloków w wywołaniu dostawcy `feature`. W pozostałych przypadkach zwraca `unsupported`. W wywołaniu aktywnej instancji zawartość tagu udostępnia `live_tag`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 20 | 1.0 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_id_in_tag(uint64_t ctx, uint64_t entry, const uint8_t* tag_ptr, size_t tag_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entry` | [`handle:registry_entry`](README.md#handles) | Wpis. |
+| `tag` | `str` | Tag, np. `minecraft:logs`, bez znaku `#`. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## block_state_resolve
+
+Ustala ID stanu bloku na podstawie zapisu używanego w poleceniach.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 21 | 1.0 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_block_state_resolve(uint64_t ctx, const uint8_t* state_ptr, size_t state_len, uint32_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `state` | `str` | Stan, np. `minecraft:chest[facing=north]`. Pominięte właściwości przyjmują wartości domyślne. |
+
+Wynik: `u32`. ID stanu bloku ważne do końca bieżącej sesji serwera.
+
+## block_state_name
+
+Zapis stanu bloku z nazwą bloku i wszystkimi właściwościami.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 22 | 1.0 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `state` | `u32` | ID stanu bloku w bieżącej sesji serwera. |
+
+Wynik: `str`. Stan, np. `minecraft:chest[facing=north,type=single,waterlogged=false]`.

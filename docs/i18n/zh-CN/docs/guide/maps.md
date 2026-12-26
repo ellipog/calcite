@@ -52,7 +52,7 @@ description: 将已保存的世界或生成器的地形以俯视图、剖面或 
 ./calcite --render-generator my_generator --seed 5 --area -512,-512,511,511
 ```
 
-插件会先复制再加载，因此其文件夹中的内容不会改变。没有 WebAssembly 的插件会从源码构建。这需要 Calx，以及 SDK：依次在插件的 `calx.toml` 所指位置、插件文件夹旁边和 `plugins/sdk` 中查找。之后插件代码会在你的机器上运行，且没有沙箱，因此请只指定你信任的插件。与在服务端上一样，已构建好的原生库不能生成地形：参见[世界生成](../plugins/worldgen.md#when-it-runs)。
+插件会先复制再加载，因此其文件夹中的内容不会改变。没有 WebAssembly 的插件会从源码构建。这需要 Calx，以及 SDK：依次在插件的 `calx.toml` 所指位置、插件文件夹旁边和 `plugins/sdk` 中查找。之后插件代码会在你的机器上运行，且没有沙箱，因此请只指定你信任的插件。只有原生库而没有 WebAssembly 的 `.calcite` 文件也是如此，运行的就是该库。
 
 区块的生成方式与 `/pregen` 相同，存放在临时文件夹中，结束后删除。游戏数据取自当前文件夹的 `cache`，也就是服务端存放数据的位置。如果那里没有，在 `eula.txt` 中设置 `eula=true` 即表示同意 [Minecraft 的 EULA](https://aka.ms/MinecraftEULA)，随后便会下载。
 

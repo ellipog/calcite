@@ -1,0 +1,331 @@
+/// Checks that the owner can start the server without the records a world's storage provider keeps refusing
+/// (CAL-2885), by an empty file in the rescue folder that counts for one start.
+///
+/// - `refused`: without the file nothing is left out: the server doesn't start, and the log names the record, why
+///   it's refused and the file. With it that record alone is left out and kept, and all else is applied. The start
+///   after that finds nothing to do.
+/// - `sections`: the same with a chunk that's kept by its sections, with changes of them in the journal.
+/// - `cut_off`: such a start cut off before each change it makes. The next one comes to the same, and what's left out
+///   is never gone.
+/// - `last_move`: such a start that has all in the world, but can't finish in the rescue folder. The server doesn't
+///   start and the file stays, so the next one comes to the same.
+/// - `not_needed`: a start that leaves nothing out removes the file, too, and says so.
+/// - `not_refused`: with more refused than may be, with a provider that faults, with a record that something else
+///   changed, before the start or in it, or that doesn't read after the save, with a save that was taken though the
+///   provider says it wasn't, with a refused flush, and where what's left out can't be kept, nothing is left out and
+///   the server doesn't start. The file stays.
+/// - `removed`: a record that was removed last, by a save that's refused, is kept with its removal.
+module test.cal_2885
+
+import server.i18n.{Locale, log_rescue_leave_out_unused, rescue_why_refused_many}
+import server.log.{Entry}
+import std.fs.{FsError, copy_dir_all, exists, list, read, remove_dir_all, rename_synced, temp_dir, write}
+import storage.rescue.{LEAVE_OUT, LEFT_OUT, LEFT_OUT_MOST, LEFT_OUT_NAMES, LEFT_OUT_RECORDS, PART, Record, Recovery, RecoveryStores, StoreFor, journal_files, read_journal, recover_through, spatial_key}
+import storage.store.{RecordKind}
+import storage.world.{join}
+import test.cal_2917.{holds}
+import test.storage_refused.{MemoryStores, Provider, World, at, nbt_of, open_world, sections_with}
+
+fn check(good: bool, what: String) {
+    if not good { panic("cal_2885: {what}") }
+}
+
+// A start's way to the provider, which notes what's told at once. Before each change it copies the folder `from`
+// into `to` by the change's number, and what the provider has.
+struct Start {
+    inner: MemoryStores
+    provider: Provider
+    told: List<Entry> = List<Entry>()
+    from: String = String()
+    to: String? = none
+    steps: i32 = 0
+    at_each: List<Provider> = List<Provider>()
+    // Whether the folder with what's left out can't be put in its place.
+    no_folder: bool = false
+    // Whether the recovery's own folder can't be moved to where it goes in the end.
+    no_end: bool = false
+}
+
+impl RecoveryStores for Start {
+    fn store(mut self, folder: String, kind: RecordKind) -> StoreFor ! String { return try self.inner.store(folder, kind) }
+
+    fn rename_recovery(mut self, from: String, to: String) ! FsError {
+        if self.no_folder and to.contains(LEFT_OUT) and from.ends_with(PART) and not to.contains("records") { fail FsError.Os(5) }
+        if self.no_end and to.contains("applied-") { fail FsError.Os(5) }
+        try rename_synced(from, to)
+    }
+
+    fn before_change(mut self) {
+        self.steps += 1
+        if self.to == none { return }
+        if let to = self.to { copy_dir_all(self.from.copy(), "{to}/{self.steps}")! }
+        self.at_each.push(self.provider.copied())
+    }
+
+    fn tell(mut self, line: Entry) { self.told.push(line.copy()) }
+    fn finish(mut self, lines: mut List<Entry>) -> String? { return none }
+}
+
+fn starts(provider: Provider, world: String, by_section: bool = false) -> Start {
+    return Start { inner: MemoryStores.new(provider, by_section, world), provider: provider.copy() }
+}
+
+fn start(case: String, world: String, stamp: String, stores: mut Start, lines: mut List<Entry>) -> Recovery {
+    return recover_through("{case}/rescue", "{case}/world", String("world"), world.copy(), "2026-12-26_{stamp}", none, Locale.En, mut stores, mut lines)
+}
+
+fn has(lines: List<Entry>, said: String) -> bool { return lines.any(|l| l.message == said) }
+
+fn key(x: i32) -> String { return spatial_key(String("dimensions/minecraft/overworld/entities"), at(x)) }
+
+// The owner's file, as the log has its path.
+fn asks(case: String) -> String { return join("{case}/rescue", String(LEAVE_OUT)) }
+
+// The folders with what was left out, finished ones.
+fn left_out(case: String) -> List<String> {
+    return list("{case}/rescue")!.filter(|n| n.starts_with(LEFT_OUT) and not n.ends_with(PART)).map(|n| join("{case}/rescue", n.copy()))
+}
+
+// Whether each of the entity chunks at 0 to `refused` is as the provider took it first, the one at 200 is the
+// journal's, and each one refused is in a folder of its own.
+fn as_wanted(case: String, provider: Provider, what: String, count: i32 = 1) {
+    let folders = left_out(case)
+    check(not folders.is_empty(), "{what}: nothing is kept of what was left out")
+    for folder in folders {
+        let kept = read_journal(read("{folder}/{LEFT_OUT_RECORDS}")!)
+        var found = List<String>()
+        for b in kept.batches {
+            for r in b.records {
+                if holds(r.payload, String("second")) { found.push(r.key.copy()) }
+            }
+        }
+        var wanted = List<String>()
+        for x in 0..count { wanted.push(key(x)) }
+        found.sort()
+        wanted.sort()
+        check(kept.torn == 0 and kept.problem == none and found == wanted, "{what}: {folder} has {found}: {kept.problem}")
+    }
+    for x in 0..count { check(provider.has(RecordKind.Entities, x) == some(nbt_of(at(x), String("first"))), "{what}: the provider's record at {x} isn't as it had it") }
+    check(provider.has(RecordKind.Entities, 200) == some(nbt_of(at(200), String("beside"))), "{what}: what isn't refused wasn't applied")
+}
+
+// A world that stopped while its provider refused to save the entity chunks from 0 to `refused`, and one that it
+// takes by now. With `flushed` the journal has only what was refused, as the provider made the rest durable.
+fn stopped(dir: String, name: str, count: i32 = 1, removes: bool = false, flushed: bool = false) -> World {
+    var w = open_world(dir, String(name))
+    for x in 0..count { w.save(x, String("first")) }
+    if flushed { check(w.entities.sync() == none, "{name}: the flush failed") }
+    w.provider.refuse(["save"])
+    for x in 0..count { w.save(x, String("second")) }
+    var lines = List<Entry>()
+    if removes { check(w.entities.write([(at(0), none)], 1, mut lines).all_written(), "{name}: the removal failed: {lines}") }
+    w.save(200, String("beside"))
+    check(w.close() != none, "{name}: the stop left nothing in the journal")
+    var each = List<String>()
+    for x in 0..count { each.push("save {x}") }
+    w.provider.refuse_all(each)
+    return w
+}
+
+fn refused(dir: String) {
+    let w = stopped(dir, "refused")
+    let case = w.case.copy()
+    let file = asks(case)
+    for i in 0..2 {
+        var stores = starts(w.provider, w.id.world)
+        var lines = List<Entry>()
+        let Recovery.Retry(_) = start(case, w.id.world, "10-00-0{i}", mut stores, mut lines) else panic("cal_2885: refused: the server starts: {lines}")
+        let line = lines[lines.len() - 1].message.copy()
+        check(line.starts_with("The world's storage plugin refuses {key(0)} in minecraft:overworld: ") and line.contains(file), "refused: it says {lines}")
+        check(left_out(case).is_empty(), String("refused: it left something out though it wasn't asked to"))
+    }
+    write(file.copy(), List<u8>())!
+    var stores = starts(w.provider, w.id.world)
+    var lines = List<Entry>()
+    let Recovery.Done(_) = start(case, w.id.world, String("10-00-02"), mut stores, mut lines) else panic("cal_2885: refused: it doesn't start: {lines}")
+    as_wanted(case, w.provider, String("refused"))
+    check(stores.told.any(|l| l.message.starts_with("Left out {key(0)} in minecraft:overworld, ") and l.message.contains(left_out(case)[0])), "refused: it doesn't say what it left out: {stores.told}")
+    let names = String.from_utf8(read("{left_out(case)[0]}/{LEFT_OUT_NAMES}")!)!
+    check(names.starts_with("{key(0)} (minecraft:overworld): ") and names.lines().len() == 1, "refused: its list has {names}")
+    check(not exists(file.copy()) and not has(lines, log_rescue_leave_out_unused(Locale.En, file)), "refused: the file stays, or it says that it wasn't needed: {lines}")
+    var after = starts(w.provider, w.id.world)
+    lines.clear()
+    check(start(case, w.id.world, String("10-00-03"), mut after, mut lines) == Recovery.Nothing and lines.is_empty(), "refused: the start after that has {lines}")
+    check(left_out(case).len() == 1, String("refused: the start after that left something out"))
+    println("ok refused")
+}
+
+fn sections(dir: String) {
+    var w = open_world(dir, String("sections"), by_section: true)
+    var chunks = w.stores.take(RecordKind.Chunk)!
+    var lines = List<Entry>()
+    let first = sections_with([(0, 1u8), (1, 1u8)])
+    check(chunks.write([(at(3), some(first.encode_snapshot()!))], 1, mut lines).all_written(), "sections: the first save failed: {lines}")
+    w.provider.refuse(["save"])
+    for state in [sections_with([(0, 2u8), (1, 1u8)]), sections_with([(0, 2u8), (2, 3u8)])] {
+        check(chunks.write([(at(3), some(state.encode_snapshot()!))], 1, mut lines).all_written(), "sections: a refused save failed: {lines}")
+    }
+    _ = chunks.close()
+    _ = w.close()
+    write(asks(w.case), List<u8>())!
+    var stores = starts(w.provider, w.id.world, true)
+    lines.clear()
+    let r = start(w.case, w.id.world, String("10-10-00"), mut stores, mut lines)
+    let Recovery.Done(_) = r else panic("cal_2885: sections: {lines}")
+    check(w.provider.sections_of(3)!.sections == first.sections, String("sections: the provider's chunk isn't as it had it"))
+    let kept = read_journal(read("{left_out(w.case)[0]}/{LEFT_OUT_RECORDS}")!)
+    let count = kept.batches.map(|b| b.records.len()).sum()
+    // The change that was saved, too, as the journal has it still.
+    check(kept.torn == 0 and count == 3, "sections: {count} records of the chunk are kept")
+    println("ok sections")
+}
+
+fn removed(dir: String) {
+    let w = stopped(dir, "removed", 1, true)
+    write(asks(w.case), List<u8>())!
+    var stores = starts(w.provider, w.id.world)
+    var lines = List<Entry>()
+    let Recovery.Done(_) = start(w.case, w.id.world, String("10-20-00"), mut stores, mut lines) else panic("cal_2885: removed: {lines}")
+    let folder = left_out(w.case)[0].copy()
+    let kept = read_journal(read("{folder}/{LEFT_OUT_RECORDS}")!)
+    var each = List<Record>()
+    for b in kept.batches { each.extend(b.records.copy()) }
+    check(each.len() == 3 and holds(each[0].payload, String("first")) and holds(each[1].payload, String("second")), "removed: {each.len()} records are kept")
+    check(each[2].payload.len() < each[1].payload.len() and not holds(each[2].payload, String("second")), String("removed: its removal isn't kept"))
+    check(w.provider.has(RecordKind.Entities, 0) == some(nbt_of(at(0), String("first"))), String("removed: the provider's record isn't as it had it"))
+    println("ok removed")
+}
+
+fn cut_off(dir: String) {
+    let w = stopped(dir, "cut-off")
+    let case = w.case.copy()
+    write(asks(case), List<u8>())!
+    var first = starts(w.provider, w.id.world)
+    first.from = case.copy()
+    first.to = some("{dir}/cuts")
+    var lines = List<Entry>()
+    let Recovery.Done(_) = start(case, w.id.world, String("11-00-00"), mut first, mut lines) else panic("cal_2885: cut off: {lines}")
+    as_wanted(case, w.provider, String("cut off: the whole start"))
+    var kept_before = 0
+    for i in 1..first.steps + 1 {
+        let cut = "{dir}/cuts/{i}"
+        let provider = first.at_each[usize.wrap(i - 1)].copy()
+        if not left_out(cut).is_empty() { kept_before += 1 }
+        check(exists(asks(cut)), "cut off at {i}: the file was gone already")
+        var stores = starts(provider, w.id.world)
+        lines.clear()
+        match start(cut, w.id.world, String("11-00-01"), mut stores, mut lines) {
+            Recovery.Done(_) | Recovery.Matched | Recovery.Nothing => {},
+            _ => panic("cal_2885: cut off at {i} of {first.steps}: {lines}"),
+        }
+        as_wanted(cut, provider, "cut off at {i} of {first.steps}")
+        check(not exists(asks(cut)), "cut off at {i}: the file stays")
+        check(journal_files("{cut}/rescue", String("entities-provider-minecraft_overworld")).is_empty(), "cut off at {i}: a journal stays")
+    }
+    check(kept_before > 2, "cut off: only {kept_before} cuts came once the record was kept")
+    println("ok cut_off: {first.steps} steps")
+}
+
+fn last_move(dir: String) {
+    let w = stopped(dir, "last-move")
+    let case = w.case.copy()
+    write(asks(case), List<u8>())!
+    var stores = starts(w.provider, w.id.world)
+    stores.no_end = true
+    var lines = List<Entry>()
+    let Recovery.Retry(_) = start(case, w.id.world, String("11-30-00"), mut stores, mut lines) else panic("cal_2885: last move: the server starts: {lines}")
+    check(lines[lines.len() - 1].message.starts_with("Everything that can be put back "), "last move: it says {lines}")
+    check(stores.told.any(|l| l.message.starts_with("Left out {key(0)} ")), "last move: it doesn't say what it left out: {stores.told}")
+    check(exists(asks(case)), String("last move: the file is gone"))
+    as_wanted(case, w.provider, String("last move"))
+    var next = starts(w.provider, w.id.world)
+    lines.clear()
+    let Recovery.Done(_) = start(case, w.id.world, String("11-30-10"), mut next, mut lines) else panic("cal_2885: last move: the next start: {lines}")
+    as_wanted(case, w.provider, String("last move, the next start"))
+    check(not exists(asks(case)), String("last move: the file stays"))
+    println("ok last_move")
+}
+
+fn not_needed(dir: String) {
+    let w = stopped(dir, "not-needed")
+    let case = w.case.copy()
+    w.provider.refuse([])
+    for i in 0..2 {
+        // Also as a program that hides what it adds to the name makes it.
+        let file = if i == 0 { asks(case) } else { "{asks(case)}.txt" }
+        write(file.copy(), List<u8>())!
+        var stores = starts(w.provider, w.id.world)
+        var lines = List<Entry>()
+        let r = start(case, w.id.world, "12-00-0{i}", mut stores, mut lines)
+        check(if let Recovery.Done(_) = r { i == 0 } else { i == 1 and r == Recovery.Nothing }, "not needed: start {i} ended otherwise: {lines}")
+        check(not exists(file.copy()) and has(lines, log_rescue_leave_out_unused(Locale.En, file)), "not needed: start {i} keeps the file or says {lines}")
+    }
+    check(left_out(case).is_empty() and w.provider.has(RecordKind.Entities, 0) == some(nbt_of(at(0), String("second"))), String("not needed: something was left out"))
+    println("ok not_needed")
+}
+
+fn not_refused(dir: String) {
+    let most = i32.wrap(LEFT_OUT_MOST)
+    for name in ["too many", "faults", "changed", "swapped", "broken", "taken", "flush", "no folder"] {
+        let w = stopped(dir, name, if name == "too many" { most + 1 } else { 1 }, false, name == "broken")
+        let case = w.case.copy()
+        write(asks(case), List<u8>())!
+        if name == "faults" { w.provider.fault(String("save 0")) }
+        if name == "changed" { w.provider.change(0, "another") }
+        if name == "swapped" { w.provider.refuse(["save 0", "swaps 0"]) }
+        if name == "broken" { w.provider.refuse(["save 0", "breaks 0"]) }
+        if name == "flush" { w.provider.refuse(["save 0", "flush"]) }
+        if name == "taken" {
+            w.provider.refuse([])
+            w.provider.lie(1)
+        }
+        var stores = starts(w.provider, w.id.world)
+        stores.no_folder = name == "no folder"
+        var lines = List<Entry>()
+        let Recovery.Retry(why) = start(case, w.id.world, String("13-00-00"), mut stores, mut lines) else panic("cal_2885: {name}: the server starts: {lines}")
+        check(left_out(case).is_empty(), "{name}: something was left out")
+        check(exists(asks(case)), "{name}: the file is gone")
+        check(not stores.told.any(|l| l.message.starts_with("Left out")), "{name}: it says that something was left out")
+        if name == "too many" { check(why == rescue_why_refused_many(Locale.En, LEFT_OUT_MOST), "{name}: {why}") }
+        if name == "swapped" { check(w.provider.has(RecordKind.Entities, 0) == some(nbt_of(at(0), String("another"))), String("swapped: nothing changed it")) }
+        if name == "broken" or name == "taken" {
+            // The next start repairs it, or goes on from what was taken, and leaves nothing out.
+            w.provider.refuse(if name == "broken" { ["corrupt 0"] } else { [] })
+            var next = starts(w.provider, w.id.world)
+            lines.clear()
+            let came = start(case, w.id.world, String("13-00-01"), mut next, mut lines)
+            if name == "taken" {
+                let Recovery.Done(_) = came else panic("cal_2885: taken: the next start: {lines}")
+                check(w.provider.has(RecordKind.Entities, 0) == some(nbt_of(at(0), String("second"))), String("taken: the provider doesn't have it"))
+            }
+            check(left_out(case).is_empty(), "{name}: the next start left something out")
+            continue
+        }
+        if name == "changed" or name == "swapped" or name == "faults" { continue }
+        if name == "flush" { w.provider.refuse(["save 0"]) }
+        // With as many as may be, or once the folder can be made, the same file is enough.
+        if name == "too many" {
+            var each = List<String>()
+            for x in 0..most { each.push("save {x}") }
+            w.provider.refuse_all(each)
+        }
+        var again = starts(w.provider, w.id.world)
+        lines.clear()
+        let Recovery.Done(_) = start(case, w.id.world, String("13-00-01"), mut again, mut lines) else panic("cal_2885: {name}: the next start: {lines}")
+        as_wanted(case, w.provider, "{name}, the next start", if name == "too many" { most } else { 1 })
+    }
+    println("ok not_refused")
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    refused("{dir}/refused")
+    sections("{dir}/sections")
+    removed("{dir}/removed")
+    cut_off("{dir}/cut")
+    last_move("{dir}/last-move")
+    not_needed("{dir}/not-needed")
+    not_refused("{dir}/not-refused")
+    remove_dir_all(dir)!
+    println("ok")
+}

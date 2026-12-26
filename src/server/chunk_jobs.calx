@@ -2335,6 +2335,7 @@ pub enum Ask {
     /// Synchronous `STRUCTURE_STARTS` read for `StructureManager.fillStartsForStructure`.
     ProtoNow(ChunkPos, Sender<Proto>)
     Diag(Sender<IoDiag>)
+    /// The chunks the server's thread waits for, which are read before others. Empty once it's over.
     ChunkWait(List<i64>)
     /// A chunk never to be written while the server runs: one that panicked as it was read, whose
     /// bytes are kept, or one whose generation panicked, which is made again at the next start
@@ -2360,7 +2361,8 @@ pub enum Ask {
     StopDurable(u64)
     FenceWorkers(u64, usize, usize, WorkerFence)
     WorkerFenced(u64)
-    ReadDone
+    /// A reader's done one, and the chunk's key where it was a `Work.Read` or a `Work.Proto`.
+    ReadDone(i64?)
     // The chunks a chunk just read says it has structures from, whose starts the server's thread soon looks at.
     StartsSoon(List<i64>)
     ProbeRegistry(u64, u64)
@@ -2934,6 +2936,8 @@ pub struct IoState {
     urgent_reads: OpenHashSet<i64> = OpenHashSet<i64>()
     // Whether the inbox may have a read of one of those, so it isn't looked through for nothing.
     urgent_asked: bool = false
+    // How many reads of each chunk the readers have, whole or for a status before `FULL` (CAL-3387).
+    chunk_reads: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
     queued_holds: usize = 0
     depth_tx: Sender<IoDepth>? = none
     bulk: bool = false
@@ -2967,6 +2971,15 @@ fn chunk_read_key(ask: Ask) -> i64? {
     return match ask {
         Ask.Chunk(pos, _) => some(chunk_key(pos.x, pos.z)),
         Ask.Proto(pos, _) => some(chunk_key(pos.x, pos.z)),
+        _ => none,
+    }
+}
+
+// The chunk of a read a reader's handed, whole or for a status before `FULL`.
+fn chunk_work_key(work: Work) -> i64? {
+    return match work {
+        Work.Read(pos, _, _, _, _) => some(chunk_key(pos.x, pos.z)),
+        Work.Proto(pos, _, _, _) => some(chunk_key(pos.x, pos.z)),
         _ => none,
     }
 }
@@ -3211,7 +3224,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 }
             }
         },
-        Ask.ReadDone => s.read_done(),
+        Ask.ReadDone(key) => s.reader_done(key),
         Ask.StartsSoon(keys) => s.start_soon(keys),
         Ask.ProbeRegistry(id, revision) => {
             s.registry_probe = some((id, revision))
@@ -3950,14 +3963,6 @@ impl IoState {
         for k in keys { self.start_later(k) }
     }
 
-    // A reader has done with one.
-    fn read_done(mut self) {
-        self.readers_out -= 1
-        if self.readers_out == 0 or self.readers_out == 3 or self.readers_out == 7 or self.readers_out == 11 {
-            self.send_depth()
-        }
-    }
-
     // Has every read that waits go.
     fn start_all_later(mut self) {
         while let key = self.later_chunk_order.pop_first() { self.start_later(key) }
@@ -3987,28 +3992,37 @@ impl IoState {
         }
     }
 
-    // Hands the readers a read of the chunk at `key`, ahead of the rest where the server's thread waits for it.
+    // Hands the readers a read of the chunk at `key`, ahead of the rest where the server's thread waits for
+    // it. Where they still have another read of the chunk it waits its turn, till that one's done: come back
+    // after it, the older would be taken for the newer once the chunk's been saved between them (CAL-3387).
     fn send_read(mut self, key: i64, work: own Work) {
-        if self.urgent_reads.contains(key) and not self.asked_order { self.send_reader_ahead(work) } else { self.send_reader(work) }
+        let out = (self.chunk_reads.get(key) ?? 0) + 1
+        self.chunk_reads.insert(key, out)
+        if out == 1 and self.urgent_reads.contains(key) and not self.asked_order { self.send_reader_ahead(work) } else { self.send_reader(work) }
     }
 
     // Has the reads the server's thread waits for go ahead of the rest where they were handed over before it
-    // waited, but for what a reader has taken. The readers can take every fence while this looks, so with one
-    // out it leaves them.
+    // waited, but for what a reader has taken: the first of each chunk, where the readers have none but those
+    // here, as `send_read` has it. The readers can take every fence while this looks, so with one out it
+    // leaves them.
     fn bring_urgent_ahead(mut self) {
-        if self.urgent_reads.is_empty() or self.readers_out == 0 or self.asked_order or self.workers_fenced != none { return }
+        if self.sealed or self.urgent_reads.is_empty() or self.readers_out == 0 or self.asked_order or self.workers_fenced != none { return }
         var all = Deque<Work>()
         if let from = mut self.not_taken {
             while let w = from.next() { all.push_last(w) }
         }
+        var waiting = Map<i64, usize>()
+        for i in 0..all.len() {
+            let key = chunk_work_key(all[i]) else continue
+            if self.urgent_reads.contains(key) { waiting.insert(key, (waiting.get(key) ?? 0) + 1) }
+        }
         var rest = Deque<Work>()
         while let w = all.pop_first() {
-            let urgent = match w {
-                Work.Read(pos, _, _, _, _) => self.urgent_reads.contains(chunk_key(pos.x, pos.z)),
-                Work.Proto(pos, _, _, _) => self.urgent_reads.contains(chunk_key(pos.x, pos.z)),
-                _ => false,
+            var goes = false
+            if let key = chunk_work_key(w) {
+                if let n = waiting.remove(key) { goes = self.chunk_reads.get(key) == some(n) }
             }
-            if urgent { self.send_ahead(w) } else { rest.push_last(w) }
+            if goes { self.send_ahead(w) } else { rest.push_last(w) }
         }
         while let w = rest.pop_first() { self.work.send(w) }
     }
@@ -4023,6 +4037,23 @@ impl IoState {
         if self.readers_out == 1 or self.readers_out == 4 or self.readers_out == 8 or self.readers_out == 12 {
             self.send_depth()
         }
+    }
+
+    // A reader has done with one, of the chunk at `chunk` where that's given. The next read of that chunk may
+    // go ahead now.
+    fn reader_done(mut self, chunk: i64?) {
+        self.readers_out -= 1
+        if self.readers_out == 0 or self.readers_out == 3 or self.readers_out == 7 or self.readers_out == 11 {
+            self.send_depth()
+        }
+        let key = chunk else return
+        let left = (self.chunk_reads.get(key) ?? 1) - 1
+        if left == 0 {
+            _ = self.chunk_reads.remove(key)
+            return
+        }
+        self.chunk_reads.insert(key, left)
+        if self.urgent_reads.contains(key) { self.bring_urgent_ahead() }
     }
 
     // Hands the readers one the server's thread waits for, to take before the rest (CAL-3270). While
@@ -4113,7 +4144,7 @@ impl IoState {
             Ask.Diag(to) => self.reply_diag(to),
             Ask.ChunkWait(keys) => self.replace_urgent_reads(keys),
             // Known at once, so the readers get more before the next region's written.
-            Ask.ReadDone => self.read_done(),
+            Ask.ReadDone(key) => self.reader_done(key),
             Ask.StartsSoon(keys) => self.start_soon(keys),
             Ask.Saved(pos, n, gen, bytes) => self.saved_done.push_last(Ask.Saved(pos, n, gen, bytes)),
             other => {
@@ -5589,7 +5620,7 @@ impl IoState {
                 self.keeps = self.past
             },
             Ask.FenceWorkers(_, _, _, _) | Ask.WorkerFenced(_) | Ask.ProbeRegistry(_, _) => {},
-            Ask.ReadDone => self.read_done(),
+            Ask.ReadDone(key) => self.reader_done(key),
             Ask.StartsSoon(_) => {},
             Ask.Seal(to) => {
                 var reply = to
@@ -5941,6 +5972,7 @@ impl Task for ChunkWorker {
                 Work.Fence(_, _) | Work.Retire | Work.Ahead => false,
                 _ => true,
             }
+            let chunk = chunk_work_key(w)
             dirty_mem = true
             match w {
                 Work.Retire => return,
@@ -6068,7 +6100,7 @@ impl Task for ChunkWorker {
                             var g = held
                             g.send(GenIn.ProtoNow(ProtoNowAsk { pos: pos, proto: p, reply: to }))
                             generate = some(g)
-                            to_io.send(Ask.ReadDone)
+                            to_io.send(Ask.ReadDone(none))
                             continue
                         }
                         p.started = true
@@ -6124,7 +6156,7 @@ impl Task for ChunkWorker {
                         }
                         done.send(Done.ProviderReadFailed(pos, io, read))
                         self.waker.wake()
-                        to_io.send(Ask.ReadDone)
+                        to_io.send(Ask.ReadDone(chunk))
                         continue
                     }
                     let made = states.take() ?? shared.value.light.copy() ?? LightStates.with_table(some(shared.value.table.copy()))
@@ -6214,7 +6246,7 @@ impl Task for ChunkWorker {
                     }
                 },
             }
-            if counted { to_io.send(Ask.ReadDone) }
+            if counted { to_io.send(Ask.ReadDone(chunk)) }
         }
     }
 }
@@ -12873,9 +12905,11 @@ impl ChunkJobs {
         }
     }
 
-    pub fn prioritize_chunk_wait(mut self, keys: own List<i64>) {
+    /// Has the chunks of `keys` made first while the server's thread waits for some of them, and those
+    /// of `needed`, which its wait needs whole, read first; neither, once it's over.
+    pub fn prioritize_chunk_wait(mut self, keys: own List<i64>, needed: own List<i64>) {
         if self.started > 0 or self.to_gen != none {
-            self.to_asks.send(Ask.ChunkWait(keys.copy()))
+            self.to_asks.send(Ask.ChunkWait(needed))
         }
         let held = self.to_gen.take() else return
         var g = held
@@ -13968,7 +14002,7 @@ pub fn check_registry_dependency_drain(storage: own RecordStore, waker: Waker) {
     reply.send(StartsBack { structures: ask.structures, logged: [] })
     var returned = starts.share()
     assert(returned.next() != none)
-    to_io.send(Ask.ReadDone)
+    to_io.send(Ask.ReadDone(some(chunk_key(pos.x, pos.z))))
     while step_io(mut io, mut asks, false) {}
 
     state.looks.insert(pos.pack(), [(2, 0)])
@@ -16607,6 +16641,106 @@ pub fn check_waited_reads_go_first(region_dir: String, context: ChunkContext, wa
     unsafe { Thread.spawn(ahead_reader(given, work, ahead, asks, done, gen, waker)) }.join()
     let after = order_made(mut gen)
     assert(after == "now 51, 0", "after the fence the reader took them as {after}")
+}
+
+/// For `cal_3270`: the chunk the server's thread waits for is read before a full queue, and no other
+/// is, nor once the wait's over; one being saved still waits for its save, and a second read of a chunk
+/// for the first, and goes ahead once that's done (CAL-3387).
+pub fn check_waited_chunks_go_first(region_dir: String, context: own ChunkContext, waker: Waker) {
+    let storage = RecordStore.anvil(StoreId.of_folder(region_dir.copy()), RecordKind.Chunk, region_dir.copy(), false)
+    var asks = Receiver<Ask>()
+    var to_io = asks.sender()
+    let work = Receiver<Work>()
+    let ahead = Receiver<Work>()
+    let saves = Receiver<Work>()
+    let done = Receiver<Done>()
+    var gen = Receiver<GenIn>()
+    var io = IoState { storage: storage, report: none, work: work.sender(), not_taken: some(work.share()), ahead: some(ahead.sender()), saves: saves.sender(), done: done.sender(), gen: gen.sender(), waker: waker, began: unsafe { Instant.now() } }
+    let given = Shared(context)
+
+    // Behind five others: the one waited for, 60, then 61, which isn't, and 62, waited for too but
+    // asked once it's over.
+    for x in 0..5 { to_io.send(Ask.Chunk(ChunkPos { x: x, z: 0 }, 0)) }
+    while step_io(mut io, mut asks, false) {}
+    to_io.send(Ask.ChunkWait([chunk_key(60, 0), chunk_key(62, 0)]))
+    to_io.send(Ask.Chunk(ChunkPos { x: 61, z: 0 }, 0))
+    to_io.send(Ask.Chunk(ChunkPos { x: 60, z: 0 }, 0))
+    while step_io(mut io, mut asks, false) {}
+    to_io.send(Ask.ChunkWait([]))
+    to_io.send(Ask.Chunk(ChunkPos { x: 62, z: 0 }, 0))
+    while step_io(mut io, mut asks, false) {}
+    io.work.send(Work.Retire)
+    unsafe { Thread.spawn(ahead_reader(given, work, ahead, asks, done, gen, waker)) }.join()
+    let order = order_made(mut gen)
+    assert(order == "60, 0, 1, 2, 3, 4, 61, 62", "the reader took them as {order}")
+    while step_io(mut io, mut asks, false) {}
+    assert(io.readers_out == 0 and io.chunk_reads.len() == 0, "{io.readers_out} reads still count as out, of {io.chunk_reads.len()} chunks")
+
+    // One being saved: its read waits for the save, then goes ahead with what was saved.
+    var first_ahead = ahead.share()
+    var ordinary = work.share()
+    var saving = saves.share()
+    let pos = ChunkPos { x: 70, z: 0 }
+    to_io.send(Ask.ChunkWait([chunk_key(70, 0)]))
+    to_io.send(Ask.ParkStarts(pos, 1, Shared(Tag.Compound(JavaHashMap<String, Tag>()))))
+    to_io.send(Ask.Chunk(pos, 0))
+    while step_io(mut io, mut asks, false) {}
+    assert(first_ahead.next() == none and ordinary.next() == none, "the read passed its chunk's save")
+    let Work.ParkStarts(_, n, saved_gen, _) = saving.next()! else panic("the save wasn't handed to a saver")
+    to_io.send(Ask.Saved(pos, n, saved_gen, some([1, 2, 3])))
+    while step_io(mut io, mut asks, false) {}
+    let Work.Read(back, _, _, read, _) = first_ahead.next()! else panic("the read didn't go ahead once its chunk was saved")
+    assert(back == pos and match read { ChunkRead.Stored(_) => true, _ => false }, "the read didn't come with what was saved")
+    assert(match ordinary.next() { some(Work.Ahead) => true, _ => false }, "a read ahead has no mark")
+    to_io.send(Ask.ReadDone(some(chunk_key(70, 0))))
+
+    // Two of one chunk: the second stays behind the first, whether a reader has taken that one before the
+    // wait or not, till it's done.
+    let twice = ChunkPos { x: 71, z: 0 }
+    for taken in [true, false] {
+        let how = if taken { "that a reader has" } else { "that no reader has yet" }
+        to_io.send(Ask.ChunkWait([]))
+        to_io.send(Ask.Chunk(twice, 0))
+        while step_io(mut io, mut asks, false) {}
+        assert(first_ahead.next() == none, "a read went ahead with nobody waiting")
+        if taken {
+            assert(match ordinary.next() { some(Work.Read(p, _, _, _, _)) => p == twice, _ => false }, "the first read is missing")
+        }
+        to_io.send(Ask.ChunkWait([chunk_key(71, 0)]))
+        to_io.send(Ask.Chunk(twice, 0))
+        while step_io(mut io, mut asks, false) {}
+        if not taken {
+            assert(match first_ahead.next() { some(Work.Read(p, _, _, _, _)) => p == twice, _ => false }, "the first read wasn't brought ahead")
+        }
+        assert(first_ahead.next() == none, "a read passed an older one of its chunk {how}")
+        to_io.send(Ask.ReadDone(some(chunk_key(71, 0))))
+        while step_io(mut io, mut asks, false) {}
+        assert(match first_ahead.next() { some(Work.Read(p, _, _, _, _)) => p == twice, _ => false }, "with the one done {how}, the next didn't go ahead")
+        while let w = ordinary.next() {
+            assert(match w { Work.Ahead => true, _ => false }, "a read is there twice")
+        }
+        to_io.send(Ask.ReadDone(some(chunk_key(71, 0))))
+        while step_io(mut io, mut asks, false) {}
+        assert(io.readers_out == 0 and io.chunk_reads.len() == 0, "{io.readers_out} reads still count as out of a chunk read twice")
+    }
+
+    // Nor before one for a status before `FULL`. However each of them ends, none still counts as out.
+    let part = ChunkPos { x: 72, z: 0 }
+    io.send_proto_read(part, [], ChunkRead.Absent, true)
+    assert(match ordinary.next() { some(Work.Proto(p, _, _, _)) => p == part, _ => false }, "the read of its start is missing")
+    to_io.send(Ask.ChunkWait([chunk_key(72, 0)]))
+    to_io.send(Ask.Chunk(part, 0))
+    while step_io(mut io, mut asks, false) {}
+    assert(first_ahead.next() == none, "a read passed an older one of its chunk's start")
+    to_io.send(Ask.ReadDone(some(chunk_key(72, 0))))
+    while step_io(mut io, mut asks, false) {}
+    io.send_proto_read(ChunkPos { x: 75, z: 0 }, [], ChunkRead.Absent, true)
+    io.send_proto_read(ChunkPos { x: 73, z: 0 }, [], ChunkRead.Failed(ReadError.provider(String("gone"))), false)
+    io.send_read(chunk_key(74, 0), Work.Read(ChunkPos { x: 74, z: 0 }, 0, [], ChunkRead.Failed(ReadError.provider(String("gone"))), none))
+    io.work.send(Work.Retire)
+    unsafe { Thread.spawn(ahead_reader(given, work, ahead, asks, done, gen, waker)) }.join()
+    while step_io(mut io, mut asks, false) {}
+    assert(io.readers_out == 0 and io.chunk_reads.len() == 0, "{io.readers_out} reads still count as out, of {io.chunk_reads.len()} chunks, after some that failed")
 }
 
 fn ahead_reader(context: Shared<ChunkContext>, work: Receiver<Work>, ahead: Receiver<Work>, asks: Receiver<Ask>, done: Receiver<Done>, gen: Receiver<GenIn>, waker: Waker) -> ChunkWorker {
