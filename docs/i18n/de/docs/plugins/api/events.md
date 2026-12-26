@@ -1279,3 +1279,18 @@ Tritt auf, bevor ein Spieler einen Pfeil, eine Armbrustrakete, einen Wurftrank, 
 | `item` | `str` | nein | Die Register-ID des Projektilgegenstands oder des Stapels, aus dem es entstanden ist, etwa `minecraft:arrow`. Fehlt bei einem Angelhaken. Optional. |
 | `pos` | `vec3` | nein | Die Startposition in Blöcken. |
 | `velocity` | `vec3` | ja | Die Anfangsgeschwindigkeit in Blöcken pro Tick. Jede geänderte Komponente muss endlich sein und zwischen -10 und 10 liegen, beide Werte eingeschlossen. |
+
+## recipe_book_place
+
+Ein Spieler hat im Rezeptbuch ein Rezept gewählt, und der Server verschiebt gleich seine Gegenstände in das offene Handwerksfeld oder den offenen Ofen. Das Ereignis tritt auch auf, wenn Gegenstände fehlen und er nur sehen würde, welche. Bei einem Abbruch wird nichts verschoben. `inventory_click` wird dafür nicht ausgelöst.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 84 | 1.30 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `inventory` | [`handle:inventory`](README.md#handles) | nein | Das offene Inventar. |
+| `recipe` | `str` | nein | Die ID des Rezepts. |
+| `all` | `bool` | nein | Gibt an, ob der Spieler mit einem Umschalt-Klick so viele angefordert hat, wie hineinpassen. |

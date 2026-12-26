@@ -82,7 +82,7 @@ import plugin.restore.{RestoreRequest, as_given, same_stacks, stacks_in}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BLOCK_PHYSICS, EVENT_BREW, EVENT_BREW_START, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, EVENT_EFFECT_APPLY, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_ENTITY_HEAL, EVENT_ITEM_CONSUMED, EVENT_PISTON_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CHAT, EVENT_PLAYER_DEATH, EVENT_PLAYER_KICK, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_PORTAL_USE, EVENT_PROJECTILE_HIT, EVENT_REDSTONE_CHANGE, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
 import plugin.abi_v1.{EVENT_VIRTUAL_MENU, VIRTUAL_MENU_PHASE_OPENED, VIRTUAL_MENU_PHASE_CLICK, VIRTUAL_MENU_PHASE_CLOSED, VIRTUAL_MENU_PHASE_REJECTED}
 import plugin.abi_v1.{EVENT_PLAYER_BOXES_CHANGED}
-import plugin.abi_v1.{EVENT_BLOCK_PLACED, EVENT_BLOCK_PLACE, EVENT_CRAFT_ITEM, EVENT_INVENTORY_CLICK, EVENT_ITEM_DROP, EVENT_PLAYER_ATTACK_ENTITY, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_USE_ITEM}
+import plugin.abi_v1.{EVENT_BLOCK_PLACED, EVENT_BLOCK_PLACE, EVENT_CRAFT_ITEM, EVENT_INVENTORY_CLICK, EVENT_ITEM_DROP, EVENT_RECIPE_BOOK_PLACE, EVENT_PLAYER_ATTACK_ENTITY, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_USE_ITEM}
 import plugin.abi_v1.{EVENT_PLAYER_ACTION, EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_EQUIPMENT_CHANGED, EVENT_PLAYER_RESPAWN}
 import plugin.abi_v1.{EVENT_WEATHER_CHANGE}
 import plugin.abi_v1.{EVENT_GAME_RULE_CHANGE, EVENT_WORLD_STATE_CHANGE, STATE_CAUSE_CLIENT, STATE_CAUSE_COMMAND, STATE_CAUSE_CYCLE, STATE_CAUSE_MANAGEMENT, STATE_CAUSE_PLUGIN, STATE_CAUSE_SLEEP, STATE_CAUSE_TEST, WORLD_FLAG_FIXED_TIME, WORLD_FLAG_HARDCORE, WORLD_FLAG_HAS_CLOCK, WORLD_FLAG_HAS_WEATHER, WORLD_FLAG_PVP, WORLD_FLAG_RAINING, WORLD_FLAG_SPAWNING, WORLD_FLAG_THUNDERING, WORLD_FLAG_TIME_RUNNING, WORLD_STATE_FIELD_DIFFICULTY, WORLD_STATE_FIELD_PVP, WORLD_STATE_FIELD_SPAWNING, WORLD_STATE_FIELD_TIME, WORLD_STATE_FIELD_TIME_RUNNING, WORLD_STATE_FIELD_WEATHER}
@@ -29395,6 +29395,7 @@ impl Network {
         self.levels[d].loot = self.loot_of()
         self.lend_loot(d)
         self.levels[d].world_seed = self.world.seed
+        self.levels[d].own_seed = self.seed_of(d)
         self.levels[d].sequence_keys = self.world.sequence_keys
         self.levels[d].block_drops = self.world.block_drops
         self.levels[d].tnt_explodes = self.world.explosions.tnt_explodes
@@ -43487,7 +43488,8 @@ impl Network {
             world_seed = dim.gen!.seed
             let tickets = self.load_dynamic_saved(mut dim)
             level.load_tickets(tickets)
-            level.world_seed = world_seed
+            level.world_seed = self.world.seed
+            level.own_seed = world_seed
             level.features = if self.level_data != none { self.world_features() } else { VANILLA_FEATURES }
             level.experimental_redstone = level.features & REDSTONE_EXPERIMENTS != 0
             level.shared_items = self.server_items()
@@ -51996,13 +51998,30 @@ impl Network {
         let shared = self.world.recipes.copy() else return 0
         var w = Writer.new()
         var count: usize = 0
+        // Many at once, as `recipe give` has them, look their listeners up by recipe.
+        let many = recipes.len() > 8
+        var index: UnlockIndex? = none
         for i in recipes {
             if not con.player.recipe_book.learn(shared.value, i) {
                 continue
             }
             count += shared.value.displays(i)
             shared.value.write_entries(i, true, true, mut w)
-            self.recipe_unlocked(mut con, shared.value.all[i].id.to_string())
+            let id = shared.value.all[i].id.to_string()
+            if not many {
+                self.recipe_unlocked(mut con, id)
+                continue
+            }
+            // An award's function can revoke an advancement or reload them all.
+            let version = con.player.advancements.listen_version()
+            let current = if let x = index { x.version == version and x.reloads == self.advancement_reloads } else { false }
+            if not current {
+                index = some(UnlockIndex.of(con.player.advancements, self.advancement_reloads))
+            }
+            if let x = index {
+                let matched = self.indexed_recipe_listeners(con, id, x)
+                self.award_all(mut con, matched)
+            }
         }
         if count > 0 {
             let problem = w.problem()
@@ -52019,6 +52038,33 @@ impl Network {
     fn recipe_unlocked(mut self, con: mut Connection, id: String) {
         let matched = self.recipe_listeners(con, id)
         self.award_all(mut con, matched)
+    }
+
+    // `recipe_listeners` by `index`. Where several hold it's asked instead, for their order.
+    fn indexed_recipe_listeners(mut self, con: Connection, id: String, index: UnlockIndex) -> List<Listener> {
+        var held = List<(Listener, Tag)>()
+        if let named = index.by_recipe.find(id) {
+            for (key, conditions) in named {
+                if con.player.advancements.still_listening("minecraft:recipe_unlocked", key) {
+                    held.push((key.copy(), conditions.copy()))
+                }
+            }
+        }
+        for (key, conditions) in index.others {
+            if con.player.advancements.still_listening("minecraft:recipe_unlocked", key) and held_in_set(field_of(conditions, "recipes"), id, self.world.functions.recipe_tags, self.world.recipes.copy()) {
+                held.push((key.copy(), conditions.copy()))
+            }
+        }
+        if held.len() > 1 {
+            return self.recipe_listeners(con, id)
+        }
+        var matched = List<Listener>()
+        for (key, conditions) in held {
+            if self.player_holds(con, conditions) {
+                matched.push(key.copy())
+            }
+        }
+        return matched
     }
 
     fn recipe_listeners(mut self, con: Connection, id: String) -> List<Listener> {
@@ -53574,6 +53620,18 @@ impl Network {
         // `isImpossibleToPlace`, which vanilla logs at its debug level.
         if placing.slots.is_empty() {
             return
+        }
+        if self.plugins_listen(EVENT_RECIPE_BOOK_PLACE) {
+            let menu = menu_identity(con)
+            let cancelled = self.book_place_cancelled(mut con, kind, r.value.all[recipe].id.to_string(), p.use_max)
+            // As after `inventory_click`: a handler can close the menu, move the player, change the block or
+            // take the recipe back.
+            if cancelled or menu_identity(con) != menu or not con.player.recipe_book.knows(recipe) or con.closing or con.gone or not player_alive(con) or con.player.awaiting or con.player.mode == GameType.Spectator {
+                return
+            }
+            if con.player.container != none and not self.container_valid(con) {
+                return
+            }
         }
         let recipe_kind = r.value.all[recipe].kind.copy()
         let cooking = recipe_kind == "minecraft:smelting" or recipe_kind == "minecraft:blasting" or recipe_kind == "minecraft:smoking" or recipe_kind == "minecraft:campfire_cooking"
@@ -108363,6 +108421,28 @@ impl Network {
         return outcome.cancelled
     }
 
+    // Whether a plugin refuses the recipe book moving the player's items into the menu they have open,
+    // of the kind `menu`, for `recipe`, as many as fit where `all` (CAL-3331).
+    fn book_place_cancelled(mut self, con: mut Connection, menu: i32, recipe: own String, all: bool) -> bool {
+        var contents = List<Tag?>()
+        if menu == INVENTORY_MENU {
+            for n in 0..MENU_SLOTS { contents.push(con.player.inventory.menu_slot(n)) }
+        } else {
+            let size = if let open = con.player.container { open.menu.slots() } else { 0 }
+            let slots = self.container_slots(con)
+            for n in 0..size { contents.push(stack_in(slots, n)) }
+        }
+        let lent = self.lend_player(con)
+        if not lent { return false }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
+        fields.insert(String("recipe"), Tag.Str(recipe))
+        fields.insert(String("all"), Tag.Byte(if all { 1 } else { 0 }))
+        let outcome = self.slot_event_with_inventory(con.conn.slot(), EVENT_RECIPE_BOOK_PLACE, fields, true, some(contents))
+        self.take_lent(mut con, lent)
+        return outcome.cancelled
+    }
+
     fn block_interact_cancelled(mut self, con: mut Connection, hand: i32, face: i32, x: i32, y: i32, z: i32) -> bool {
         let lent = self.lend_player(con)
         if not lent { return false }
@@ -108467,6 +108547,11 @@ impl Network {
             var consumed = false
             if not self.demo_over(mut con) {
                 let answer = self.live_answers_use(mut con, LIVE_CALL_USE_BLOCK, hand, face, x, y, z, (at_x, at_y, at_z))
+                if answer != 1 and self.live_sent_off(con, d, some((x, y, z))) {
+                    self.send_inventory(mut con)
+                    if con.player.dim == d { self.resync_use_on(mut con, d, face, x, y, z) }
+                    return true
+                }
                 if answer == 1 {
                     consumed = true
                 } else {
@@ -108879,6 +108964,10 @@ impl Network {
         }
         if let owner = self.item_plugin(before) {
             if self.live_use_block(mut con, LIVE_CALL_ITEM_USE_ON, hand, face, x, y, z, (at_x, at_y, at_z), some(owner)) { return true }
+            if self.live_sent_off(con, d, some((x, y, z))) {
+                self.send_inventory(mut con)
+                return false
+            }
         }
         let stack = still_held(con, hand, before) else return false
         placement.held = some(stack.copy())
@@ -115311,6 +115400,10 @@ impl Network {
                 if con.player.dim == d { self.dig_over(mut con, f, x, y, z) }
                 return
             }
+            if self.live_sent_off(con, d, some((x, y, z))) {
+                if con.player.dim == d { self.dig_over(mut con, f, x, y, z) }
+                return
+            }
             if con.player.abilities.instabuild {
                 self.destroy_and_ack(mut con, x, y, z)
                 return
@@ -119225,6 +119318,7 @@ impl Network {
             return true
         }
         if self.has_live() and self.entity_interact_in_reach(con, d, id) and self.live_use(mut con, LIVE_CALL_ATTACK_ENTITY, 0, some(id)) { return true }
+        if self.live_sent_off(con, d, none) { return true }
         let es = self.take_entities(d)
         if let part = es.list.dragon_part(id) {
             // An ender dragon's part, `getEntityOrPart` (D608), through which it's hurt, made once
@@ -125790,6 +125884,10 @@ impl Network {
             }
         }
         if self.has_live() and self.entity_interact_in_reach(con, d, p.entity_id) and self.live_use(mut con, LIVE_CALL_USE_ENTITY, hand, some(p.entity_id)) { return true }
+        if self.live_sent_off(con, d, none) or (self.has_live() and not self.entity_interact_in_reach(con, d, p.entity_id)) {
+            self.send_inventory(mut con)
+            return true
+        }
         var es = self.take_entities(d)
         var mob = es.list.lend_mob(p.entity_id) else {
             if let knot = es.list.lend_knot(p.entity_id) {
@@ -172935,6 +173033,37 @@ fn entity_properties(predicate: Tag) -> Tag {
     return Tag.Compound(m)
 }
 
+// A player's `recipe_unlocked` listeners by the one recipe each names, and `others`, of a list or
+// a tag, so that giving every recipe doesn't read every listener's conditions for each.
+struct UnlockIndex {
+    version: u64
+    reloads: u64
+    by_recipe: Map<String, List<(Listener, Tag)>> = Map<String, List<(Listener, Tag)>>()
+    others: List<(Listener, Tag)> = List<(Listener, Tag)>()
+}
+
+impl UnlockIndex {
+    fn of(advancements: PlayerAdvancements, reloads: u64) -> UnlockIndex {
+        var out = UnlockIndex { version: advancements.listen_version(), reloads: reloads }
+        for (key, conditions) in advancements.listening(String("minecraft:recipe_unlocked")) {
+            if let Tag.Str(s) = field_of(conditions, "recipes") {
+                if not s.starts_with("#") {
+                    // One that isn't an ID holds no recipe, as `held_in_set` has it.
+                    let ok(name) = Identifier.read_codec(s) else continue
+                    let id = name.to_string()
+                    if not out.by_recipe.contains(id) {
+                        out.by_recipe.insert(id.copy(), List<(Listener, Tag)>())
+                    }
+                    out.by_recipe[id].push((key.copy(), conditions.copy()))
+                    continue
+                }
+            }
+            out.others.push((key.copy(), conditions.copy()))
+        }
+        return out
+    }
+}
+
 // Whether `set`, a `HolderSet` of a registry's entries as its codec writes it, an ID, a list of
 // them or `#` and a tag of `tags`, holds the entry of the whole ID `id`, `holder.is` (CAL-164,
 // CAL-497). Its IDs are whole without `minecraft:`, `Identifier.parse`. A recipe tag, where
@@ -183848,6 +183977,15 @@ impl Network {
         return self.live_answers(mut con, call, input, only)
     }
 
+    // Whether a live call that left what the player of `con` did in the level `d` to the server took
+    // them from where they did it, to the block at `at` where there's one, so it isn't done (CAL-3166).
+    fn live_sent_off(self, con: Connection, d: usize, at: (i32, i32, i32)?) -> bool {
+        if not self.has_live() { return false }
+        if con.player.dim != d or not player_alive(con) { return true }
+        let (x, y, z) = at else return false
+        return not in_reach(con.player.attributes, con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z, x, y, z)
+    }
+
     // Whether a live instance handled the player of `con`'s use of what their hand `hand` holds
     // in the air, or their use or attack of the entity `id`.
     fn live_use(mut self, con: mut Connection, call: u32, hand: i32, id: i32?) -> bool {
@@ -185819,6 +185957,13 @@ impl Network {
         var con = self.take_conn(p) else {
             self.items = some(items)
             return STATUS_STALE_HANDLE
+        }
+        if not player_alive(con) and not self.world.keep_inventory and con.player.mode != GameType.Spectator {
+            // What they carried is dropped by now, so this is as well (CAL-3166).
+            self.items = some(items)
+            self.drop_item(mut con, whole, false, true)
+            self.put_conn(p, con)
+            return if drop { STATUS_OK } else { self.live_put_stack(none, mut out) }
         }
         let who = clicker(con)
         let left = add_item(mut con.player.inventory, whole, items, who)

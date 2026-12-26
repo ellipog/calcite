@@ -283,6 +283,7 @@ These print their results, or write them where they're told. None is recorded in
 | [`scoreboard_journal_bench.calx`](../src/rig/scoreboard_journal_bench.calx) | Five server ticks with a rescue journal, with and without a score change before each batch |
 | [`hoppers.calx`](hoppers.calx) | A 100×100 field of 1 to 10 layers of barrels and hoppers, on Calcite or a Java server. `--mixed` adds furnaces, mobs, items and minecarts |
 | [`technical.calx`](technical.calx) | Hopper chains, item sorters, furnace arrays, redstone, pistons and hopper minecarts, on Calcite or a Java server |
+| [`grant_bench.calx`](../src/rig/grant_bench.calx) | Time to grant and revoke all advancements and unlock every recipe for one player |
 | [`tnt.calx`](tnt.calx) | TNT chain reactions, on Calcite or a Java server |
 | [`wide_states.calx`](wide_states.calx) | Vanilla's own worldgen on one build or two, in passes that alternate |
 | [`mob_ai_bench.calx`](../src/rig/mob_ai_bench.calx) | The tick with a field of mobs, without a plugin and with one running their AI |

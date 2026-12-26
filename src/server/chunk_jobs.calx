@@ -2386,6 +2386,9 @@ pub enum Work {
     PatchStarts(ChunkPos, u64, ChunkRead, Shared<List<StartPatch>>)
     Proto(ChunkPos, List<Entry>, ChunkRead, bool)
     ProtoNow(ChunkPos, ChunkRead, Sender<Proto>)
+    // Nothing to do in itself: it wakes a reader with nothing to do, to take what's in the queue
+    // that goes ahead of this one (CAL-3270).
+    Ahead
     Fence(u64, WorkerFence)
     // The worker that takes it ends (CAL-1798).
     Retire
@@ -2748,6 +2751,7 @@ struct IoThread {
     report: IoReport?
     asks: Receiver<Ask>
     work: Sender<Work>
+    ahead: Sender<Work>
     saves: Sender<Work>
     done: Sender<Done>
     gen: Sender<GenIn>
@@ -2771,6 +2775,9 @@ pub struct IoState {
     release_on_close: bool = false
     report: IoReport?
     work: Sender<Work>
+    // What the readers take before anything in `work`: the reads the server's thread waits for
+    // (CAL-3270). None has them wait their turn there.
+    ahead: Sender<Work>? = none
     saves: Sender<Work>
     done: Sender<Done>
     gen: Sender<GenIn>
@@ -2944,7 +2951,7 @@ impl Task for IoThread {
         thread_name("Chunk IO")
         pin_coordinator_pcore()
         var asks = self.asks
-        var s = IoState { table: some(self.table), light_states: self.light, storage: self.storage, release_on_close: self.release_on_close, report: self.report, work: self.work, saves: self.saves, done: self.done, gen: self.gen, waker: self.waker, cache_recent: self.cache_recent, min_section: self.min_section, sections: self.sections, sky_light: self.sky_light, empty_chunk: self.empty_chunk, deterministic_saves: self.deterministic_saves, sealed: self.sealed, depth_tx: self.depth_tx, bulk: self.bulk, has_gen: self.has_gen, began: unsafe { Instant.now() } }
+        var s = IoState { table: some(self.table), light_states: self.light, storage: self.storage, release_on_close: self.release_on_close, report: self.report, work: self.work, ahead: some(self.ahead), saves: self.saves, done: self.done, gen: self.gen, waker: self.waker, cache_recent: self.cache_recent, min_section: self.min_section, sections: self.sections, sky_light: self.sky_light, empty_chunk: self.empty_chunk, deterministic_saves: self.deterministic_saves, sealed: self.sealed, depth_tx: self.depth_tx, bulk: self.bulk, has_gen: self.has_gen, began: unsafe { Instant.now() } }
         while step_io(mut s, mut asks, true) {
             if s.release_on_close and s.closed { break }
         }
@@ -3829,11 +3836,33 @@ impl IoState {
     }
 
     fn send_reader(mut self, work: own Work) {
+        self.count_reader()
+        self.work.send(work)
+    }
+
+    fn count_reader(mut self) {
         self.readers_out += 1
         if self.readers_out == 1 or self.readers_out == 4 or self.readers_out == 8 or self.readers_out == 12 {
             self.send_depth()
         }
-        self.work.send(work)
+    }
+
+    // Hands the readers one the server's thread waits for, to take before the rest (CAL-3270). While
+    // the readers are fenced it waits its turn, so one that hasn't come to its fence doesn't take
+    // what was asked after it.
+    fn send_reader_ahead(mut self, work: own Work) {
+        if self.workers_fenced == none {
+            if let held = self.ahead.take() {
+                var first = held
+                self.count_reader()
+                first.send(work)
+                self.ahead = some(first)
+                // After it, so that whoever takes this finds it.
+                self.work.send(Work.Ahead)
+                return
+            }
+        }
+        self.send_reader(work)
     }
 
     fn answer_registry_probe(mut self) {
@@ -4950,13 +4979,13 @@ impl IoState {
 
     fn read_proto_now(mut self, pos: ChunkPos, to: own Sender<Proto>) {
         if let mem = self.pending_stored(pos) {
-            self.send_reader(Work.ProtoNow(pos, mem, to))
+            self.send_reader_ahead(Work.ProtoNow(pos, mem, to))
             return
         }
         var logged = List<Entry>()
         let read = self.storage.read_chunk(pos, mut logged)
         self.tell_late(mut logged)
-        self.send_reader(Work.ProtoNow(pos, read, to))
+        self.send_reader_ahead(Work.ProtoNow(pos, read, to))
     }
 
     // Looks at what's saved of the chunk at `pos` for the generator's thread (D334): one about to
@@ -5592,6 +5621,8 @@ fn tell_written(storage: mut RecordStore, places: List<ChunkPos>, gens: List<u64
 struct ChunkWorker {
     context: Shared<ChunkContext>
     work: Receiver<Work>
+    // What a reader takes before anything in `work` (CAL-3270). A saver has none.
+    ahead: Receiver<Work>? = none
     done: Sender<Done>
     generate: Sender<GenIn>?
     to_io: Sender<Ask>
@@ -5623,9 +5654,14 @@ impl Task for ChunkWorker {
         var save_cache = if let st = save_tables { SaveCache.with_tables(st.copy()) } else { SaveCache.new() }
         var load_cache = LoadCache.new()
         var dirty_mem = false
+        var ahead = self.ahead
+        // What it took from `work` and hasn't done, as something went ahead of it.
+        var put_off: Work? = none
         loop {
-            var next_w: Work? = none
-            if dirty_mem {
+            var next_w = put_off.take()
+            if next_w != none {
+                // It's had its turn in the queue.
+            } else if dirty_mem {
                 next_w = unsafe { work.wait_for(KEEP_COPY_NANOS) }
                 if next_w == none {
                     save_cache = if let st = save_tables { SaveCache.with_tables(st.copy()) } else { SaveCache.new() }
@@ -5638,14 +5674,23 @@ impl Task for ChunkWorker {
             } else {
                 next_w = work.wait()
             }
-            let w = next_w else return
+            var w = next_w else return
+            // Looked at after the wait, so a fence or the end is taken only once what was sent
+            // ahead before it is done.
+            if let first_in = mut ahead {
+                if let first = first_in.next() {
+                    put_off = some(w)
+                    w = first
+                }
+            }
             let counted = not self.saver and match w {
-                Work.Fence(_, _) | Work.Retire => false,
+                Work.Fence(_, _) | Work.Retire | Work.Ahead => false,
                 _ => true,
             }
             dirty_mem = true
             match w {
                 Work.Retire => return,
+                Work.Ahead => {},
                 Work.Fence(id, fence) => {
                     to_io.send(Ask.WorkerFenced(id))
                     if let (context, installed) = fence.fenced() {
@@ -11965,6 +12010,9 @@ pub struct ChunkJobs {
     to_asks: Sender<Ask>
     work: Receiver<Work>
     to_work: Sender<Work>
+    // What the readers take before the rest (CAL-3270).
+    ahead: Receiver<Work>
+    to_ahead: Sender<Work>
     // The savers' queue, and how many have started (D258).
     saves: Receiver<Work>
     to_saves: Sender<Work>
@@ -12216,6 +12264,8 @@ impl ChunkJobs {
         let to_asks = asks.sender()
         let work = Receiver<Work>()
         let to_work = work.sender()
+        let ahead = Receiver<Work>()
+        let to_ahead = ahead.sender()
         let saves = Receiver<Work>()
         let to_saves = saves.sender()
         let done = Receiver<Done>()
@@ -12240,6 +12290,8 @@ impl ChunkJobs {
             to_asks: to_asks,
             work: work,
             to_work: to_work,
+            ahead: ahead,
+            to_ahead: to_ahead,
             saves: saves,
             to_saves: to_saves,
             stop_savers: stop_savers,
@@ -12811,7 +12863,7 @@ impl ChunkJobs {
         if let g = self.to_gen {
             generate = some(g.share())
         }
-        _ = unsafe { Thread.spawn(ChunkWorker { context: self.context_shared(), work: self.work.share(), done: self.to_done.share(), generate: generate, to_io: self.to_asks.share(), waker: self.waker, saver: false }) }
+        _ = unsafe { Thread.spawn(ChunkWorker { context: self.context_shared(), work: self.work.share(), ahead: some(self.ahead.share()), done: self.to_done.share(), generate: generate, to_io: self.to_asks.share(), waker: self.waker, saver: false }) }
         self.started += 1
     }
 
@@ -13456,7 +13508,7 @@ impl ChunkJobs {
         self.gate_notify.clear()
         let cache_recent = not self.record_looks and self.context.contain_test.decode == none
         let empty_chunk = if cache_recent { empty_chunk_of(self.context) } else { none }
-        _ = unsafe { Thread.spawn(IoThread { table: self.context.table.copy(), light: self.context.light.copy(), storage: storage, release_on_close: self.release_on_close, report: self.context.io_report.copy(), asks: self.asks.share(), work: self.to_work.share(), saves: self.to_saves.share(), done: self.to_done.share(), gen: self.gen_inbox.sender(), waker: self.waker, cache_recent: cache_recent, min_section: self.context.min_section, sections: self.context.sections, sky_light: self.context.sky_light, empty_chunk: empty_chunk, deterministic_saves: self.deterministic_saves, sealed: self.sealed_before_start, depth_tx: some(self.depth_tx.share()), bulk: self.bulk, has_gen: self.to_gen != none }) }
+        _ = unsafe { Thread.spawn(IoThread { table: self.context.table.copy(), light: self.context.light.copy(), storage: storage, release_on_close: self.release_on_close, report: self.context.io_report.copy(), asks: self.asks.share(), work: self.to_work.share(), ahead: self.to_ahead.share(), saves: self.to_saves.share(), done: self.to_done.share(), gen: self.gen_inbox.sender(), waker: self.waker, cache_recent: cache_recent, min_section: self.context.min_section, sections: self.context.sections, sky_light: self.context.sky_light, empty_chunk: empty_chunk, deterministic_saves: self.deterministic_saves, sealed: self.sealed_before_start, depth_tx: some(self.depth_tx.share()), bulk: self.bulk, has_gen: self.to_gen != none }) }
     }
 
     // Starts the generator thread and its first chunk reader + saver workers on demand.
@@ -16124,4 +16176,150 @@ pub fn let_go_asks(context: own ChunkContext, sched: own Scheduler, how: LetGo, 
         asks.push(a)
     }
     return asks
+}
+
+/// Checks that the readers take a read the server's thread waits for before the chunk work asked for
+/// earlier (CAL-3270). With one reader it's the first thing done, and two do it once between them.
+/// One with nothing to do wakes for it, and it's done though another reader ends. A fence keeps the
+/// order: what was asked before it is done before a reader stops there, and what's asked while the
+/// readers are fenced waits its turn. Each read counts once. `region_dir` is an empty folder, so each
+/// chunk goes on to the generator, whose queue shows the order.
+pub fn check_waited_reads_go_first(region_dir: String, context: ChunkContext, waker: Waker) {
+    let storage = RecordStore.anvil(StoreId.of_folder(region_dir.copy()), RecordKind.Chunk, region_dir.copy(), false)
+    var asks = Receiver<Ask>()
+    var to_io = asks.sender()
+    let work = Receiver<Work>()
+    let ahead = Receiver<Work>()
+    let saves = Receiver<Work>()
+    let done = Receiver<Done>()
+    var gen = Receiver<GenIn>()
+    var io = IoState { storage: storage, report: none, work: work.sender(), ahead: some(ahead.sender()), saves: saves.sender(), done: done.sender(), gen: gen.sender(), waker: waker, began: unsafe { Instant.now() } }
+    let reply = Receiver<Proto>()
+    let given = Shared(context.copy())
+
+    // One reader, with more than one waited for.
+    for x in 0..5 { io.send_reader(Work.Read(ChunkPos { x: x, z: 0 }, 0, [], ChunkRead.Absent)) }
+    io.read_proto_now(ChunkPos { x: 50, z: 0 }, reply.sender())
+    io.read_proto_now(ChunkPos { x: 51, z: 0 }, reply.sender())
+    io.work.send(Work.Retire)
+    unsafe { Thread.spawn(ahead_reader(given, work, ahead, asks, done, gen, waker)) }.join()
+    let one = order_made(mut gen)
+    assert(one == "now 50, now 51, 0, 1, 2, 3, 4", "one reader took them as {one}")
+    while step_io(mut io, mut asks, false) {}
+    assert(io.readers_out == 0, "{io.readers_out} reads still count as out after one reader")
+
+    // Two readers.
+    for x in 0..20 { io.send_reader(Work.Read(ChunkPos { x: x, z: 0 }, 0, [], ChunkRead.Absent)) }
+    io.read_proto_now(ChunkPos { x: 50, z: 0 }, reply.sender())
+    io.work.send(Work.Retire)
+    io.work.send(Work.Retire)
+    let left = unsafe { Thread.spawn(ahead_reader(given, work, ahead, asks, done, gen, waker)) }
+    let right = unsafe { Thread.spawn(ahead_reader(given, work, ahead, asks, done, gen, waker)) }
+    left.join()
+    right.join()
+    var handed_on = 0
+    var waited_for = 0
+    while let g = gen.next() {
+        if let GenIn.ProtoNow(_) = g { waited_for += 1 }
+        handed_on += 1
+    }
+    assert(handed_on == 21 and waited_for == 1, "two readers handed on {handed_on}, {waited_for} of them waited for")
+    while step_io(mut io, mut asks, false) {}
+    assert(io.readers_out == 0, "{io.readers_out} reads still count as out after two readers")
+
+    // One with nothing to do: it's done one read, and looks ahead again only once something wakes it.
+    let idle = unsafe { Thread.spawn(ahead_reader(given, work, ahead, asks, done, gen, waker)) }
+    io.send_reader(Work.Read(ChunkPos { x: 0, z: 0 }, 0, [], ChunkRead.Absent))
+    assert(unsafe { gen.wait_for(60000000000) } != none, "a reader didn't do its read")
+    io.read_proto_now(ChunkPos { x: 50, z: 0 }, reply.sender())
+    let roused = unsafe { gen.wait_for(60000000000) }
+    assert(match roused { some(GenIn.ProtoNow(_)) => true, _ => false }, "a reader with nothing to do didn't wake for it")
+    io.work.send(Work.Retire)
+    idle.join()
+
+    // Two, one of which ends.
+    let first = unsafe { Thread.spawn(ahead_reader(given, work, ahead, asks, done, gen, waker)) }
+    let second = unsafe { Thread.spawn(ahead_reader(given, work, ahead, asks, done, gen, waker)) }
+    io.work.send(Work.Retire)
+    io.read_proto_now(ChunkPos { x: 50, z: 0 }, reply.sender())
+    let woken = unsafe { gen.wait_for(60000000000) }
+    assert(match woken { some(GenIn.ProtoNow(_)) => true, _ => false }, "nobody did it as a reader ended")
+    io.work.send(Work.Retire)
+    first.join()
+    second.join()
+
+    // A fence between two waited for. The reader and the IO thread each take a context.
+    let ready = Receiver<bool>()
+    let resume = Receiver<(Shared<ChunkContext>, Sender<bool>)>()
+    let installed = Receiver<bool>()
+    var release = resume.sender()
+    release.send((Shared(context.copy()), installed.sender()))
+    release.send((Shared(context.copy()), installed.sender()))
+    for x in 0..3 { io.send_reader(Work.Read(ChunkPos { x: x, z: 0 }, 0, [], ChunkRead.Absent)) }
+    io.read_proto_now(ChunkPos { x: 50, z: 0 }, reply.sender())
+    to_io.send(Ask.FenceWorkers(1, 1, 0, WorkerFence { ready: ready.sender(), resume: resume.share() }))
+    while step_io(mut io, mut asks, false) {}
+    assert(io.workers_fenced != none, "the readers weren't fenced")
+    io.read_proto_now(ChunkPos { x: 51, z: 0 }, reply.sender())
+    for x in 3..5 { io.send_reader(Work.Read(ChunkPos { x: x, z: 0 }, 0, [], ChunkRead.Absent)) }
+    io.work.send(Work.Retire)
+    unsafe { Thread.spawn(ahead_reader(given, work, ahead, asks, done, gen, waker)) }.join()
+    let fenced = order_made(mut gen)
+    assert(fenced == "now 50, 0, 1, 2, now 51, 3, 4", "about a fence the reader took them as {fenced}")
+    while step_io(mut io, mut asks, false) {}
+    assert(io.workers_fenced == none and io.readers_out == 0, "the fence stayed, or {io.readers_out} reads count as out")
+
+    // One that takes its fence, or its end, with a read ahead still to do does the read first. Each
+    // is handed over without its mark, which would have it done before.
+    release.send((Shared(context.copy()), installed.sender()))
+    release.send((Shared(context.copy()), installed.sender()))
+    let again = Receiver<bool>()
+    var unmarked = ahead.sender()
+    io.count_reader()
+    unmarked.send(Work.ProtoNow(ChunkPos { x: 50, z: 0 }, ChunkRead.Absent, reply.sender()))
+    to_io.send(Ask.FenceWorkers(2, 1, 0, WorkerFence { ready: again.sender(), resume: resume.share() }))
+    while step_io(mut io, mut asks, false) {}
+    io.work.send(Work.Retire)
+    unsafe { Thread.spawn(ahead_reader(given, work, ahead, asks, done, gen, waker)) }.join()
+    while step_io(mut io, mut asks, false) {}
+    let last = order_made(mut gen)
+    assert(last == "now 50" and io.workers_fenced == none, "before its fence the reader took them as {last}")
+    io.count_reader()
+    unmarked.send(Work.ProtoNow(ChunkPos { x: 52, z: 0 }, ChunkRead.Absent, reply.sender()))
+    io.work.send(Work.Retire)
+    unsafe { Thread.spawn(ahead_reader(given, work, ahead, asks, done, gen, waker)) }.join()
+    let ended = order_made(mut gen)
+    assert(ended == "now 52", "before its end the reader took them as {ended}")
+    io.send_reader(Work.Read(ChunkPos { x: 0, z: 0 }, 0, [], ChunkRead.Absent))
+    io.read_proto_now(ChunkPos { x: 51, z: 0 }, reply.sender())
+    io.work.send(Work.Retire)
+    unsafe { Thread.spawn(ahead_reader(given, work, ahead, asks, done, gen, waker)) }.join()
+    let after = order_made(mut gen)
+    assert(after == "now 51, 0", "after the fence the reader took them as {after}")
+}
+
+fn ahead_reader(context: Shared<ChunkContext>, work: Receiver<Work>, ahead: Receiver<Work>, asks: Receiver<Ask>, done: Receiver<Done>, gen: Receiver<GenIn>, waker: Waker) -> ChunkWorker {
+    return ChunkWorker {
+        context: context.copy(),
+        work: work.share(),
+        ahead: some(ahead.share()),
+        to_io: asks.sender(),
+        done: done.sender(),
+        generate: some(gen.sender()),
+        waker: waker,
+        saver: false,
+    }
+}
+
+// The chunks the readers handed the generator, in order: `now` before each the server waits for.
+fn order_made(gen: mut Receiver<GenIn>) -> String {
+    var seen = List<String>()
+    while let g = gen.next() {
+        match g {
+            GenIn.ProtoNow(w) => seen.push("now {w.pos.x}"),
+            GenIn.Make(w) => seen.push("{w.pos.x}"),
+            _ => seen.push("other"),
+        }
+    }
+    return seen.join(", ")
 }
