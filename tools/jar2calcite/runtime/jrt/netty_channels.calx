@@ -10,7 +10,7 @@ import jrt.jobs.{step_in, step_out}
 import jrt.minecraft_packets.{Reader, bundled, bytes_at, packet_buffer, packet_from, packet_in, raw_in}
 import jrt.mirrors.{number_of}
 import jrt.netty.{allocator, release}
-import jrt.netty_futures.{channel_promise, done, is_in_loop, loop_thread, run_loop, settled_promise, went_wrong, why_failed}
+import jrt.netty_futures.{channel_promise, done, has_gone, is_gone, is_in_loop, loop_thread, run_loop, settled_promise, went_wrong, why_failed}
 import jrt.object.{new_table, table_put, text_of}
 import jrt.outside.{Passing, Uuid}
 import jrt.packet_ids.{CLIENTBOUND_ADD_ENTITY, CLIENTBOUND_MERCHANT_OFFERS, CLIENTBOUND_PLAYER_CHAT, CLIENTBOUND_PLAYER_INFO_UPDATE}
@@ -144,6 +144,13 @@ pub fn new_early(vm: mut Vm, line: u64, listening: Ref, receiver: Ref) -> Ref {
     let ch = open_channel(mut vm, line, 0, SERVERS.filter(|s| not COMPRESSION.any(|c| c.1 == s.0)), receiver)
     vm.put_r(ch, PARENT, listening)
     return ch
+}
+
+/// One for a connection that's being configured, which no plugin has looked at before.
+pub fn new_configured(vm: mut Vm, line: u64, receiver: Ref) -> Ref {
+    var compresses = true
+    if let f = vm.host.packets.facts(line) { compresses = f.threshold >= 0 }
+    return open_channel(mut vm, line, CONFIGURATION, SERVERS.filter(|s| compresses or not COMPRESSION.any(|c| c.1 == s.0)), receiver)
 }
 
 /// The channel the server listens on, where new connections come in.
@@ -605,6 +612,14 @@ fn ask_on(vm: mut Vm, context: Ref, what: str, promise: Ref) {
 
 // What comes out at an end: the server's if it goes `inward`, else the network's.
 fn came_out(vm: mut Vm, channel: Ref, msg: Ref, promise: Ref, inward: bool) {
+    if not inward and is_gone(vm, promise) {
+        // A handler kept it, as PacketEvents' does until somebody has joined, and it went without that.
+        if msg != NULL and vm.is_a(msg, BYTE_BUF) {
+            if let err(e) = release(mut vm, msg) { _ = vm.caught(e) }
+        }
+        done(mut vm, promise)
+        return
+    }
     let came = vm.peek_r(channel, CAME)
     if came != NULL and (vm.peek_i(channel, IS_INWARD) != 0) == inward {
         add_to(mut vm, came, msg)
@@ -696,7 +711,7 @@ fn pass(vm: mut Vm, channel: Ref, p: Passing, gone: str) {
     }
     vm.put_r(channel, CAME, NULL)
     vm.put_r(channel, PROMISES, NULL)
-    go_on(mut vm, channel, p, msg, came, promises, gone)
+    if go_on(mut vm, channel, p, msg, came, promises, gone) { has_gone(mut vm, written) }
     look_for_failure(mut vm, channel, written)
     step_out(mut vm, before)
 }
@@ -715,8 +730,8 @@ fn is_before(vm: Vm, context: Ref, part: i32) -> bool {
 
 // Has the server send or take what came of the packet `msg` in place of it: the packet as it was, with
 // something else in it, or nothing. What came besides goes out in its order. One that's gone already, and has a
-// name for that, can't change any more.
-fn go_on(vm: mut Vm, channel: Ref, p: Passing, msg: Ref, came: Ref, promises: Ref, gone: str) {
+// name for that, can't change any more. True if none came of it and the server sent it all the same.
+fn go_on(vm: mut Vm, channel: Ref, p: Passing, msg: Ref, came: Ref, promises: Ref, gone: str) -> bool {
     let (id, inward) = (p.id, p.is_theirs)
     let with = listed(vm, promises)
     var out: List<(i32, List<u8>, Ref)> = []
@@ -744,6 +759,7 @@ fn go_on(vm: mut Vm, channel: Ref, p: Passing, msg: Ref, came: Ref, promises: Re
     // It went through the encoder, or the plugin has another of its kind go in its place.
     let at = itself ?? out.position(|o| o.0 == id)
     var sent: usize = 0
+    var went_anyway = false
     if not gone.is_empty() {
         if let k = at {
             if out[k].1 != p.body {
@@ -751,6 +767,7 @@ fn go_on(vm: mut Vm, channel: Ref, p: Passing, msg: Ref, came: Ref, promises: Re
             }
             sent = k + 1
         } else {
+            went_anyway = true
             vm.host.packets.cannot("A plugin held back {gone}. The server shows it only once it's sent, so that changed nothing")
         }
     } else if let k = at {
@@ -770,6 +787,7 @@ fn go_on(vm: mut Vm, channel: Ref, p: Passing, msg: Ref, came: Ref, promises: Re
         // nothing where it arrives, as if it had been held back.
         let is_list = p.state == PLAY and id == CLIENTBOUND_PLAYER_INFO_UPDATE and not p.body.is_empty()
         if not is_list or not vm.host.packets.replace([p.body[0], 0]) {
+            went_anyway = true
             vm.host.packets.cannot("A plugin held back the packet {id}, which the server doesn't allow, so it went on")
         }
     }
@@ -784,6 +802,7 @@ fn go_on(vm: mut Vm, channel: Ref, p: Passing, msg: Ref, came: Ref, promises: Re
         }
         done(mut vm, promise)
     }
+    return went_anyway
 }
 
 // Whether a packet that was `had` can't become `now` for the server: another trade, or an entity with another
