@@ -48,6 +48,8 @@ El ejemplo necesita las capacidades `commands` y `web`. Con `require-trusted-plu
 
 - **La ruta** empieza y termina con `/`, como `/` o `/stats/`. Si varias encajan con una solicitud, gana la más larga. El programa recibe la ruta entera, con `/stats/` incluido.
 - **La dirección** es `127.0.0.1:<port>` o `[::1]:<port>`. No se acepta nada de fuera de esta máquina, ni un nombre como `localhost`.
+- **Nada de fuera de la ruta entra.** Una solicitud recibe un 400 y nunca llega al programa si una parte de su ruta es `.` o `..`. También cuenta con `\` en lugar de `/`, escrita como `%2e`, `%2f`, `%5c` o `%3b`, y con algo después de un `;`. Lo que está codificado dos veces, como `%252e`, sigue tal cual, porque leído una vez es solo un nombre con un `%`. Así que no decodifiques una ruta más de una vez.
+- **Otro plugin puede tener una ruta bajo la tuya.** Si tienes `/` o `/map/`, otro plugin puede aun así quedarse con `/map/admin/`, y las solicitudes bajo esa ruta van a su programa. Solo se rechaza exactamente la misma ruta, con `conflict`.
 - **Definir la misma ruta otra vez** cambia su dirección. Una dirección vacía deja la ruta.
 - **Una ruta termina** cuando su plugin se desactiva o se descarga. La nueva versión tras una recarga define las suyas, así que hazlo en `part_load`. Las páginas abiertas siguen abiertas si la ruta y la dirección son las mismas.
 
@@ -57,7 +59,9 @@ El ejemplo necesita las capacidades `commands` y `web`. Con `require-trusted-plu
 | `conflict` | Otro plugin tiene la ruta |
 | `budget_exceeded` | El plugin ya tiene 32 rutas |
 
-Si nada responde en la dirección, Calcite vuelve a intentarlo durante 2 segundos. Después, las visitas reciben un 503 y una línea que dice que la página todavía no está disponible. Un navegador que abre una página recibe en su lugar una página pequeña que dice lo mismo y vuelve a intentarlo por sí sola. Así que un plugin puede definir la ruta antes de que su programa esté listo, y nadie nota un reinicio rápido. Solo se envían dos veces las solicitudes que no cambian nada: `GET`, `HEAD` y `OPTIONS` sin cuerpo.
+Si nada responde en la dirección, Calcite vuelve a intentarlo durante 2 segundos. Después, las visitas reciben un 503 y una línea que dice que la página todavía no está disponible. Un navegador que abre una página recibe en su lugar una página pequeña que dice lo mismo y vuelve a intentarlo por sí sola. Así que un plugin puede definir la ruta antes de que su programa esté listo, y nadie nota un reinicio rápido. Solo se envían de nuevo las solicitudes que no cambian nada: `GET`, `HEAD` y `OPTIONS` sin cuerpo.
+
+Un programa que acepta una solicitud y cierra la conexión sin responder está ahí, así que solo espera esa visita. Calcite envía la solicitud hasta 3 veces más en unos 1,5 segundos. Después, la visita recibe un 502, o lo mismo que arriba si el programa no ha respondido a nadie desde la última vez que faltó.
 
 Lo mismo vale para quien llega cuando ya hay tantas conexiones como puede haber. Un `EventSource` de una página se rinde del todo al recibir un 503, así que haz que la página abra otro al cabo de unos segundos.
 
@@ -79,6 +83,8 @@ Calcite quita lo que un cliente dice sobre su procedencia y añade sus propias c
 | `Forwarded` | Lo mismo, como lo escribe RFC 7239 |
 
 Las llevan todas las solicitudes que pasan por Calcite, y una visita no puede falsificarlas ni omitirlas. Una solicitud sin ellas viene de esta máquina, por ejemplo del propio plugin. Así puede un programa reservar algunas rutas para su plugin. Usa además un secreto, porque otros programas de la máquina también pueden enviar solicitudes.
+
+Las demás cabeceras pasan tal como las envió la visita. No confíes nunca en una que algunos proxies usan para la dirección de la visita, como `True-Client-IP`, `CF-Connecting-IP` o `X-Client-IP`, porque cualquiera puede escribir en ella lo que quiera. Comprueba qué cabecera lee tu framework.
 
 Calcite rechaza las solicitudes que podrían leerse de más de una manera, como una con dos longitudes. No reenvía los campos `Trailer`, ni `Expect`, ni ningún `Upgrade` que no sea a WebSocket. Una solicitud con cuerpo llega con `Connection: close`, para que ninguna parte del cuerpo pueda pasar por una solicitud.
 
@@ -102,6 +108,8 @@ Las páginas del puerto del juego se envían por HTTP sin cifrar. Cualquiera que
 | Conexiones a la vez | 1000 en total, y `plugin-web-connections-per-address` desde una dirección pública |
 | Conexiones nuevas con programas | 100 por segundo entre todos los plugins, tras las primeras 64. Una solicitud espera como máximo 15 segundos por una |
 | La cabecera de una solicitud | 16 KiB, en 10 segundos |
+| El cuerpo de una solicitud | Al menos 1 KiB por segundo, medido durante un minuto |
+| Solicitudes enviadas por adelantado | 64 KiB en una conexión, mientras se responden las anteriores |
 | El comienzo de una respuesta | 2 minutos |
 | Silencio en un flujo de eventos o un WebSocket | 1 hora. Envía algo de vez en cuando |
 | Una visita que no recibe nada | 1 minuto |

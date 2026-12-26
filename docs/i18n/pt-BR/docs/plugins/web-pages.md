@@ -48,6 +48,8 @@ O exemplo precisa das capacidades `commands` e `web`. Com `require-trusted-plugi
 
 - **O caminho** começa e termina com `/`, como `/` ou `/stats/`. Se mais de uma rota servir para uma solicitação, vale o caminho mais longo. O programa recebe o caminho inteiro, com `/stats/` incluído.
 - **O endereço** é `127.0.0.1:<port>` ou `[::1]:<port>`. Nada fora desta máquina é aceito, nem um nome como `localhost`.
+- **Nada de fora da rota entra.** Uma solicitação recebe um 400 e nunca chega ao programa se uma parte do caminho for `.` ou `..`. Isso vale também com `\` no lugar de `/`, escrita como `%2e`, `%2f`, `%5c` ou `%3b`, e com algo depois de um `;`. O que está codificado duas vezes, como `%252e`, segue como está, porque lido uma vez é só um nome com um `%`. Por isso, não decodifique um caminho mais de uma vez.
+- **Outro plugin pode ter um caminho sob o seu.** Se você tem `/` ou `/map/`, outro plugin ainda pode ficar com `/map/admin/`, e as solicitações sob ele vão para o programa dele. Só é recusado exatamente o mesmo caminho, com `conflict`.
 - **Definir o mesmo caminho de novo** muda o endereço dele. Um endereço vazio deixa o caminho.
 - **Uma rota termina** quando o plugin é desativado ou descarregado. A nova versão após um recarregamento define as suas, então faça isso em `part_load`. As páginas abertas continuam abertas se o caminho e o endereço forem os mesmos.
 
@@ -57,7 +59,9 @@ O exemplo precisa das capacidades `commands` e `web`. Com `require-trusted-plugi
 | `conflict` | Outro plugin tem o caminho |
 | `budget_exceeded` | O plugin já tem 32 rotas |
 
-Se nada responder no endereço, o Calcite tenta de novo por 2 segundos. Depois disso, os visitantes recebem um 503 e uma linha dizendo que a página ainda não está no ar. Um navegador que abre uma página recebe, em vez disso, uma página pequena que diz o mesmo e tenta de novo sozinha. Assim, um plugin pode definir a rota antes de o programa ficar pronto, e ninguém percebe um reinício rápido. Só são enviadas duas vezes as solicitações que não mudam nada: `GET`, `HEAD` e `OPTIONS` sem corpo.
+Se nada responder no endereço, o Calcite tenta de novo por 2 segundos. Depois disso, os visitantes recebem um 503 e uma linha dizendo que a página ainda não está no ar. Um navegador que abre uma página recebe, em vez disso, uma página pequena que diz o mesmo e tenta de novo sozinha. Assim, um plugin pode definir a rota antes de o programa ficar pronto, e ninguém percebe um reinício rápido. Só são enviadas de novo as solicitações que não mudam nada: `GET`, `HEAD` e `OPTIONS` sem corpo.
+
+Um programa que aceita uma solicitação e fecha a conexão sem responder está lá, então só aquele visitante espera. O Calcite envia a solicitação até mais 3 vezes em cerca de 1,5 segundo. Depois disso, o visitante recebe um 502, ou o mesmo que acima se o programa não respondeu a ninguém desde a última vez em que esteve fora.
 
 O mesmo vale para quem chega quando já há tantas conexões quantas pode haver. Um `EventSource` de uma página desiste de vez ao receber um 503, então faça a página abrir outro depois de alguns segundos.
 
@@ -79,6 +83,8 @@ O Calcite retira o que um cliente diz sobre a própria origem e acrescenta seus 
 | `Forwarded` | O mesmo, como o RFC 7239 escreve |
 
 Todas as solicitações que passam pelo Calcite os trazem, e um visitante não consegue falsificá-los nem omiti-los. Uma solicitação sem eles vem desta máquina, por exemplo do próprio plugin. É assim que um programa pode reservar alguns caminhos para o plugin. Use também um segredo, já que outros programas da máquina também podem enviar solicitações.
+
+Todos os outros cabeçalhos passam como o visitante os enviou. Nunca confie em um que alguns proxies usam para o endereço do visitante, como `True-Client-IP`, `CF-Connecting-IP` ou `X-Client-IP`, porque qualquer um pode escrever nele o que quiser. Verifique qual cabeçalho o seu framework lê.
 
 O Calcite recusa solicitações que poderiam ser lidas de mais de um jeito, como uma com dois tamanhos. Ele não repassa campos `Trailer`, `Expect` nem nenhum `Upgrade` que não seja para WebSocket. Uma solicitação com corpo chega com `Connection: close`, para que nenhuma parte do corpo possa se passar por uma solicitação.
 
@@ -102,6 +108,8 @@ As páginas na porta do jogo são enviadas por HTTP sem criptografia. Qualquer u
 | Conexões ao mesmo tempo | 1.000 no total, e `plugin-web-connections-per-address` de um mesmo endereço público |
 | Novas conexões com programas | 100 por segundo para todos os plugins juntos, depois das primeiras 64. Uma solicitação espera no máximo 15 segundos por uma |
 | O cabeçalho de uma solicitação | 16 KiB, em até 10 segundos |
+| O corpo de uma solicitação | Pelo menos 1 KiB por segundo, medido ao longo de um minuto |
+| Solicitações enviadas adiantadas | 64 KiB em uma conexão, enquanto as anteriores são respondidas |
 | O começo de uma resposta | 2 minutos |
 | Silêncio em um fluxo de eventos ou WebSocket | 1 hora. Envie algo de vez em quando |
 | Um visitante que não recebe nada | 1 minuto |

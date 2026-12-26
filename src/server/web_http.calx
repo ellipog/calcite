@@ -8,15 +8,20 @@
 /// - **Who asks.** Each header that says where a request comes from is taken out, `X_Real_IP` and the
 ///   like too, which some programs read as the same. Calcite's own go in. What comes after a chunked
 ///   body could hold such a header, so it's dropped.
+/// - **Inside its route.** A path with a part that's `.` or `..`, or that a program may take for one,
+///   is refused too, so a request for one address never gets what's at another.
 module server.web_http
 
+import plugin.web.{climbs}
 import std.bytes.{find}
 
 /// The most bytes a request's head may be, and an answer's.
 pub const MAX_HEAD: usize = 16384
 pub const MAX_ANSWER_HEAD: usize = 65536
-// The most headers in one, and bytes in the line before a chunk or after the last.
+// The most headers in one, headers that `Connection` names, and bytes in the line before a chunk or
+// after the last. Each header is looked up among those named.
 const MAX_HEADERS: usize = 128
+const MAX_NAMED: usize = 16
 const MAX_LINE: usize = 256
 
 /// How long a message's body is.
@@ -48,7 +53,7 @@ pub struct Request {
 impl Request {
     /// The path alone, without what's after a `?`.
     pub fn path(self) -> String {
-        return if let q = self.target.find("?") { self.target[..q].copy() } else { self.target.copy() }
+        return path_of(self.target)
     }
 
     /// Whether it's a browser opening a page, rather than a page's script or picture.
@@ -114,6 +119,10 @@ pub fn speaks(first: List<u8>) -> Speaks {
     return if first.len() > 16 { Speaks.Other } else { Speaks.Unsure }
 }
 
+fn path_of(target: String) -> String {
+    return if let q = target.find("?") { target[..q].copy() } else { target.copy() }
+}
+
 /// The target in the first line of `bytes`, once that has come whole.
 pub fn first_target(bytes: List<u8>) -> String? {
     let end = find(bytes[..bytes.len().min(MAX_HEAD)], "\r\n".to_bytes()) else return none
@@ -133,10 +142,18 @@ pub fn head_end(bytes: List<u8>, from: usize) -> usize? {
 fn is_token(text: String) -> bool {
     if text.is_empty() { return false }
     for b in text.to_bytes() {
-        let letter = (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9')
-        if not letter and not "!#$%&'*+-.^_`|~".to_bytes().contains(b) { return false }
+        if not is_plain(b) and not is_mark(b) { return false }
     }
     return true
+}
+
+fn is_plain(b: u8) -> bool {
+    return (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9')
+}
+
+// What a name may hold besides letters and digits: "!#$%&'*+-.^_`|~".
+fn is_mark(b: u8) -> bool {
+    return b == b'!' or (b >= b'#' and b <= b'\'') or b == b'*' or b == b'+' or b == b'-' or b == b'.' or (b >= b'^' and b <= b'`') or b == b'|' or b == b'~'
 }
 
 // The lines of a head, without the empty one at its end, or none where one ends in anything but CRLF,
@@ -215,6 +232,18 @@ fn lists(headers: List<(String, String)>, name: str, word: str) -> bool {
     return false
 }
 
+// Whether `Connection` names more headers than anyone has a use for.
+fn names_too_many(headers: List<(String, String)>) -> bool {
+    var n: usize = 0
+    for v in values(headers, "connection") {
+        n += 1
+        for b in v.to_bytes() {
+            if b == b',' { n += 1 }
+        }
+    }
+    return n > MAX_NAMED
+}
+
 // A `Content-Length`'s value: digits alone, and no more than fit.
 fn count_of(text: String) -> u64? {
     if text.is_empty() or text.len() > 18 { return none }
@@ -242,8 +271,7 @@ fn framing(headers: List<(String, String)>, modern: bool) -> Length? {
 fn is_host(host: String) -> bool {
     if host.is_empty() or host.len() > 300 { return false }
     for b in host.to_bytes() {
-        let plain = (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9')
-        if not plain and not ".-_:[]".to_bytes().contains(b) { return false }
+        if not is_plain(b) and b != b'.' and b != b'-' and b != b'_' and b != b':' and b != b'[' and b != b']' { return false }
     }
     return true
 }
@@ -263,8 +291,10 @@ pub fn read_request(head: List<u8>) -> Request ! i32 {
     for b in target.to_bytes() {
         if b <= 32 or b >= 127 or b == b'#' { fail 400 }
     }
+    if climbs(path_of(target)) { fail 400 }
     if lines.len() - 1 > MAX_HEADERS { fail 431 }
     let headers = headers_of(lines) else fail 400
+    if names_too_many(headers) { fail 431 }
     let hosts = values(headers, "host")
     if hosts.len() > 1 or (modern and hosts.is_empty()) { fail 400 }
     let host = if hosts.is_empty() { String() } else { hosts[0].copy() }
@@ -294,6 +324,7 @@ pub fn read_answer(head: List<u8>, to_head: bool) -> Answer? {
     if status < 100 or (first.len() > 12 and first.to_bytes()[12] != 32) { return none }
     let reason = if first.len() > 13 { first[13..].copy() } else { String() }
     let headers = headers_of(lines) else return none
+    if names_too_many(headers) { return none }
     let said = framing(headers, modern) else return none
     let bare = to_head or status < 200 or status == 204 or status == 304
     let told = not values(headers, "content-length").is_empty()
@@ -643,6 +674,31 @@ fn a_request_that_could_be_read_two_ways_is_refused() {
     for method in ["CONNECT", "TRACE"] { assert(status_of("{method} / HTTP/1.1\r\nHost: a\r\n\r\n") == 405) }
     assert(status_of("{good}Expect: 200-maybe\r\n\r\n") == 417)
     assert(status_of("{good}{"A: b\r\n".repeat(MAX_HEADERS)}\r\n") == 431)
+    // Each header would be held against each name.
+    assert(status_of("{good}Connection: {"a,".repeat(MAX_NAMED - 1)}a\r\n\r\n") == 200)
+    assert(status_of("{good}Connection: {"a,".repeat(MAX_NAMED)}a\r\n\r\n") == 431 and status_of("{good}{"Connection: a\r\n".repeat(MAX_NAMED + 1)}\r\n") == 431)
+}
+
+@test
+fn a_name_holds_what_http_lets_it() {
+    for b in 0u8..128 {
+        let marks = "!#$%&'*+-.^_`|~"
+        let may = (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or marks.to_bytes().contains(b)
+        assert(is_token(text_of([b])) == may, "{b}")
+    }
+}
+
+@test
+fn nothing_but_what_a_route_has_can_be_asked_for() {
+    // A WebSocket's address is read as any other.
+    for more in ["", "Connection: Upgrade\r\nUpgrade: websocket\r\n"] {
+        for target in ["/stats/../admin", "/stats/%2e%2e/admin", "/stats/..%2fadmin", "/stats/..;/admin", "/stats/..\\admin", "/stats/./../admin", "/stats/..?a", "/stats/%2E%2E%5Cadmin"] {
+            assert(status_of("GET {target} HTTP/1.1\r\nHost: a\r\n{more}\r\n") == 400, target)
+        }
+        for target in ["/stats/a..b", "/stats/.hidden", "/stats/?to=/../admin", "/stats/%252e%252e/admin", "/stats/..."] {
+            assert(status_of("GET {target} HTTP/1.1\r\nHost: a\r\n{more}\r\n") == 200, target)
+        }
+    }
 }
 
 @test

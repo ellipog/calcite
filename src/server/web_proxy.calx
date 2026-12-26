@@ -18,6 +18,10 @@
 /// - **A program that isn't there** for a moment, as while it starts, is tried again for a while. One
 ///   request at a time tries it, and the others wait for what comes of that, so many and no more.
 ///   Once it has been gone for longer they get their answer at once, till it's back.
+/// - **A program that hangs up** on a request is there, and the others go on. That one is sent a few
+///   times more by itself: whatever makes a program do that may be in the request.
+/// - **A step is short.** Of what one client has sent, only a few requests are answered in one, and each
+///   byte is looked at about once, so nobody can keep the others waiting by sending much at a time.
 /// - **The limits** besides: how many connections, in all and from one address, how many clients may be
 ///   behind at once, how long and how large a request's head may be, and how long either side may be
 ///   silent. Who comes when it's full is told so, on one of a few places more.
@@ -64,8 +68,10 @@ pub const COUNTED: u64 = 262144
 // is used. The other goes on when it's down to a quarter of that.
 const HIGH: u64 = 262144
 const HIGH_FULL: u64 = 32768
-// The most a client may send ahead while an answer is on its way.
+// The most a client may send ahead of the request that's being answered.
 const MAX_AHEAD: usize = 65536
+/// How many requests in a row Calcite answers itself on one connection before the others have their turn.
+pub const AT_ONCE: usize = 16
 // The most the `Net` is given at once for one side where nothing can be made to wait. On Windows it sends
 // all it has in one go, and says no sooner than at the end that any of it went.
 const GIVEN: usize = 262144
@@ -100,16 +106,21 @@ const SURE_NS: u64 = SECOND
 const ANSWER_NS: u64 = 120 * SECOND
 /// How long an answer without a length, such as an event stream, and a WebSocket may be silent.
 const QUIET_NS: u64 = 3600 * SECOND
-/// How long a request waits for a program that refuses connections, or closes them without a word, and
-/// how many do at once. The program is tried again after a pause, which doubles from the first of
-/// these to the second. One that has kept a connection open for `UP_NS` is there, if it's slow.
+/// How long a request waits for a program that refuses connections, and how many do at once. The program
+/// is tried again after a pause, which doubles from the first of these to the second. Where it takes
+/// longer than `SLOW_NS` to be refused, as on Windows, nobody waits for that.
 pub const RETRY_NS: u64 = 2 * SECOND
 pub const MAX_WAITING: usize = 256
 const PAUSE_NS: u64 = 20000000
 pub const MOST_PAUSE_NS: u64 = 100000000
-const UP_NS: u64 = 100000000
+const SLOW_NS: u64 = 100000000
+/// How many times more a request is sent whose connection the program closed without a word, and the
+/// pause before the first of those. Each is three times the one before. So the 32 connections an
+/// address may have take no more than 100 new ones a second with that.
+pub const MOST_AGAIN: u32 = 3
+const AGAIN_NS: u64 = 100000000
 // A side none of whose bytes go for this long is given up, and so is one that was behind all that
-// time and took less than `SLOWEST` bytes a second.
+// time and took less than `SLOWEST` bytes a second, or sent a request's body slower than that.
 const STALL_NS: u64 = 60 * SECOND
 const SLOWEST: u64 = 1024
 // How often it looks at all connections, while something waits to go and otherwise.
@@ -429,9 +440,12 @@ struct Pair {
     known: bool = false
     // Whether it came when it was full, and is here only to be told that.
     extra: bool = false
-    // What the client sent that hasn't been used, and how much of it is known not to end a head.
+    // What the client sent, how much of it has been used, and how much of the rest is known not to end a
+    // head. Whether that has more to answer in the next step.
     inbox: List<u8> = List<u8>()
+    at: usize = 0
     looked: usize = 0
+    more: bool = false
     // The request that's answered, where it goes, and its body.
     request: Request? = none
     route: Route? = none
@@ -448,9 +462,16 @@ struct Pair {
     opened: bool = false
     // One that's done, for the next request, whoever's that is.
     spare: Conn? = none
-    // The answer's head as it comes, and its body, which is sent on in chunks or not.
+    // Since when the request's body is on its way with nothing but the client to wait for, or was last
+    // judged for its speed, and how many bytes have come since.
+    judged: u64 = 0
+    judged_came: u64 = 0
+    // The answer's head as it comes, how much of it is known not to end one, and its body, which is sent
+    // on in chunks or not. Whose program began one in this step.
     answer: List<u8> = List<u8>()
+    answer_looked: usize = 0
     reply: Body
+    answered: Route? = none
     chunked: bool = false
     // Whether each connection goes on after the answer.
     keep: bool = false
@@ -461,10 +482,15 @@ struct Pair {
     token: List<u8> = List<u8>()
     hands: Handed? = none
     handed: bool = false
-    // Since when it has waited for a program that isn't there, 0 till it has found that out itself, and
-    // whether it just did.
+    // Since when the request can't get an answer, 0 till it has found that out itself, whose program refused
+    // it a connection in this step, how many times it was hung up on, and when it may be sent again. The
+    // next request may be for another program by the end of the step. Whether the program has answered
+    // anyone since it last refused a connection, as of this step.
     waits_from: u64 = 0
-    failed: bool = false
+    refused: Route? = none
+    hung_up: u32 = 0
+    next_try: u64 = 0
+    up: bool = false
     // Whether its address may download one more resource pack, as of this step.
     may_download: bool = true
     // To be cut off: what was sent can't be made whole.
@@ -481,6 +507,8 @@ enum What {
     Given(Conn, bool)
     Refused
     GiveUp
+    /// It has requests left from the step before.
+    More
     Time
 }
 
@@ -503,14 +531,14 @@ fn run(own_turn: own Turn) -> Pair {
         What.Given(c, used) => p.given(t.net, t.table.value, c, used, t.now),
         What.Refused => {
             p.asked_at = t.now
-            p.opened = false
-            p.no_answer(t.net, t.table.value, t.now)
+            p.not_there(t.net, t.table.value, t.now)
             p.go(t.net, t.table.value, t.now)
         },
         What.GiveUp => {
-            _ = p.away(t.net, t.table.value, t.now)
+            p.no_answer(t.net, t.table.value, t.now)
             p.go(t.net, t.table.value, t.now)
         },
+        What.More => p.go(t.net, t.table.value, t.now),
         What.Time => p.time(t.net, t.table.value, t.now),
     }
     return p
@@ -525,48 +553,82 @@ impl Pair {
             Stage.Closing => {},
             _ => {
                 self.inbox.extend(bytes)
-                self.go(net, table, now)
+                if self.stage == Stage.Asking and not self.body.done { self.judged_came += u64(bytes.len()) }
+                // It has had its turn, and the next is in the next step.
+                if self.more { self.check_ahead() } else { self.go(net, table, now) }
             },
         }
     }
 
-    // Goes on with what the client has sent, as far as that reaches.
+    // How much of what the client has sent is left.
+    fn left(self) -> usize {
+        return self.inbox.len() - self.at
+    }
+
+    // `n` more bytes of it are used. They're let go of once that's no more work than reading them was.
+    fn use_up(mut self, n: usize) {
+        self.at += n
+        if self.at == self.inbox.len() {
+            self.inbox = List<u8>()
+            self.at = 0
+        } else if self.at >= self.left() and self.at >= 4096 {
+            self.inbox = self.inbox[self.at..].copy()
+            self.at = 0
+        }
+    }
+
+    // Goes on with what the client has sent, as far as that reaches or its turn lasts.
     fn go(mut self, net: Net, table: Table, now: u64) {
+        self.more = false
+        var answered: usize = 0
         while self.stage == Stage.Head {
+            if answered == AT_ONCE {
+                self.more = self.left() > 0
+                break
+            }
             if not self.begin(net, table, now) { break }
+            answered += 1
         }
         if self.stage == Stage.Asking { self.upload(net) }
         // What an answer that came early leaves of its request's body has no one to go to.
-        if self.stage == Stage.Answering and not self.body.done { self.inbox.clear() }
-        if self.stage == Stage.Closing { self.inbox = List<u8>() }
-        if (self.stage == Stage.Asking or self.stage == Stage.Answering) and self.body.done and self.inbox.len() > MAX_AHEAD { self.broken = true }
+        if (self.stage == Stage.Answering and not self.body.done) or self.stage == Stage.Closing {
+            self.inbox = List<u8>()
+            self.at = 0
+        }
+        self.check_ahead()
+    }
+
+    // Ends it where the client has sent too much ahead. A body has to be taken in, and waits elsewhere.
+    fn check_ahead(mut self) {
+        let waits = self.more or ((self.stage == Stage.Asking or self.stage == Stage.Answering) and self.body.done)
+        if waits and self.left() > MAX_AHEAD { self.broken = true }
     }
 
     // Reads the next request, and passes it on or answers it. False where there's no more to do for
     // now.
     fn begin(mut self, net: Net, table: Table, now: u64) -> bool {
-        if self.inbox.is_empty() { return false }
+        if self.left() == 0 { return false }
         if not self.begun {
             self.begun = true
             self.since = now
         }
-        let end = head_end(self.inbox, self.looked) ?? 0
-        if end > MAX_HEAD or (end == 0 and self.inbox.len() >= MAX_HEAD) {
+        let end = head_end(self.inbox[self.at..], self.looked) ?? 0
+        if end > MAX_HEAD or (end == 0 and self.left() >= MAX_HEAD) {
             self.refuse(net, 431)
             return false
         }
         if end == 0 {
-            self.looked = self.inbox.len()
+            self.looked = self.left()
             return false
         }
-        let r = match read_request(self.inbox[..end].copy()) {
+        let r = match read_request(self.inbox[self.at..self.at + end].copy()) {
             ok(r) => r,
             err(status) => {
                 self.refuse(net, status)
                 return false
             },
         }
-        self.inbox = self.inbox[end..].copy()
+        self.use_up(end)
         self.looked = 0
         self.begun = false
         self.known = true
@@ -590,7 +652,8 @@ impl Pair {
         let path = r.path()
         let route = route_of(table.routes, path) else {
             // A folder asked for without its last `/`.
-            if reads and table.routes.any(|a| a.path == "{path}/") {
+            let folder = "{path}/"
+            if reads and table.routes.any(|a| a.path == folder) {
                 return self.say(net, 308, "Location: {path}/{r.target[path.len()..]}\r\n", String(), now)
             }
             return self.say(net, 404, String(), String(), now)
@@ -598,6 +661,7 @@ impl Pair {
         if table.own_ports.contains(route.port) { return self.away(net, table, now) }
         self.route = some(route)
         self.waits_from = 0
+        self.hung_up = 0
         self.answer = List<u8>()
         self.stage = Stage.Asking
         self.want(now, false)
@@ -610,6 +674,7 @@ impl Pair {
         self.place = 0
         self.wanted_since = now
         self.fresh = fresh
+        self.next_try = now
     }
 
     fn given(mut self, net: Net, table: Table, c: Conn, used: bool, now: u64) {
@@ -618,19 +683,48 @@ impl Pair {
         self.opened = used
         self.wants = false
         self.asked_at = now
+        self.judged = now
+        self.judged_came = 0
         let r = self.request.copy() else return
         self.ask(net, table, r, now)
         if r.expects { self.client.send(net, "HTTP/1.1 100 Continue\r\n\r\n".to_bytes()) }
         self.go(net, table, now)
     }
 
-    // The program refused its connection, or closed it without a word. The request gets in line again
-    // where that can do no harm, or else the client is told.
+    // Whether the request can be sent again without doing any harm.
+    fn repeatable(self) -> bool {
+        return if let r = self.request { r.repeatable() } else { false }
+    }
+
+    // The program refused its connection. The request gets in line again for when it's back, or the client
+    // is told.
+    fn not_there(mut self, net: Net, table: Table, now: u64) {
+        self.refused = self.route.copy()
+        self.opened = false
+        // Windows tries for up to 2 seconds itself before it says so.
+        if self.waits_from == 0 { self.waits_from = self.asked_at }
+        if self.repeatable() { self.want(now, true) } else { self.no_answer(net, table, now) }
+    }
+
+    // The program took the request, and closed its connection without a word. It may have been ending, so the
+    // request is sent again, but that may also be what it does with this one.
+    fn hung_up_on(mut self, net: Net, table: Table, now: u64) {
+        if self.waits_from == 0 { self.waits_from = now }
+        self.hung_up += 1
+        if not self.repeatable() or self.hung_up > MOST_AGAIN {
+            self.no_answer(net, table, now)
+            return
+        }
+        self.want(now, true)
+        var pause = AGAIN_NS
+        for _ in 1..self.hung_up { pause *= 3 }
+        self.next_try = now + pause
+    }
+
+    // Tells the client that it gets no answer: that the program isn't up, unless it is.
     fn no_answer(mut self, net: Net, table: Table, now: u64) {
-        self.failed = true
-        // Windows tries for up to 2 seconds itself before it says that a connection was refused.
-        if self.waits_from == 0 { self.waits_from = if self.opened { now } else { self.asked_at } }
-        if (if let r = self.request { r.repeatable() } else { false }) { self.want(now, true) } else { _ = self.away(net, table, now) }
+        self.wants = false
+        if self.hung_up > 0 and self.up { self.fail_with(net, 502, now) } else { _ = self.away(net, table, now) }
     }
 
     fn ask(mut self, net: Net, table: Table, r: Request, now: u64) {
@@ -642,19 +736,21 @@ impl Pair {
         let secure = not table.secure_host.is_empty() and name.to_lower_root() == table.secure_host
         self.program.send(net, request_head(r, Asker { address: self.address.copy(), secure: secure }))
         self.answer = List<u8>()
+        self.answer_looked = 0
         self.stage = Stage.Asking
         self.heard = now
     }
 
     // Passes on what has come of the request's body.
     fn upload(mut self, net: Net) {
-        if self.body.done or self.inbox.is_empty() or not self.program.there() { return }
+        if self.body.done or self.left() == 0 or not self.program.there() { return }
         var out = List<u8>()
-        let at = self.body.take(self.inbox, 0, mut out) else {
+        let to = self.body.take(self.inbox, self.at, mut out) else {
             self.refuse(net, 400)
             return
         }
-        self.inbox = self.inbox[at..].copy()
+        let n = to - self.at
+        self.use_up(n)
         if self.body.chunked() {
             var framed = List<u8>()
             chunk(mut framed, out)
@@ -683,44 +779,58 @@ impl Pair {
     // Reads the head of the program's answer, and those of what it says before it.
     fn read_answer(mut self, net: Net, now: u64) {
         let r = self.request.copy() else return
+        if head_end(self.answer, self.answer_looked) == none and self.answer.len() < MAX_ANSWER_HEAD {
+            self.answer_looked = self.answer.len()
+            return
+        }
+        // What the program has said, and where in it the next head begins.
+        let said = self.answer.copy()
+        var from: usize = 0
         loop {
-            let end = head_end(self.answer, 0) ?? 0
-            if end > MAX_ANSWER_HEAD or (end == 0 and self.answer.len() >= MAX_ANSWER_HEAD) {
+            let end = head_end(said[from..], self.answer_looked) ?? 0
+            if end > MAX_ANSWER_HEAD or (end == 0 and said.len() - from >= MAX_ANSWER_HEAD) {
                 self.fail_with(net, 502, now)
                 return
             }
-            if end == 0 { return }
-            let a = read_answer(self.answer[..end].copy(), r.method == "HEAD") else {
+            if end == 0 {
+                self.answer = said[from..].copy()
+                self.answer_looked = self.answer.len()
+                return
+            }
+            let a = read_answer(said[from..from + end].copy(), r.method == "HEAD") else {
                 self.fail_with(net, 502, now)
                 return
             }
-            let rest = self.answer[end..].copy()
+            from += end
             self.answer = List<u8>()
+            self.answer_looked = 0
             if a.status == 101 {
                 if not r.websocket or not a.websocket {
                     self.fail_with(net, 502, now)
                     return
                 }
+                self.answered = self.route.copy()
                 self.client.send(net, answer_head(a, Length.Nothing, true))
-                self.client.send(net, rest)
-                self.program.send(net, self.inbox)
+                self.client.send(net, said[from..].copy())
+                self.program.send(net, self.inbox[self.at..].copy())
                 self.inbox = List<u8>()
+                self.at = 0
                 self.stage = Stage.Tunnel
                 return
             }
             if a.status < 200 {
                 // The client has had its 100 already, and a 1.0 client knows none of these.
                 if a.status != 100 and r.modern { self.client.send(net, answer_head(a, Length.Nothing, true)) }
-                self.answer = rest
                 continue
             }
             self.start_answer(net, r, a)
-            self.pass(net, rest, now)
+            self.pass(net, said[from..].copy(), now)
             return
         }
     }
 
     fn start_answer(mut self, net: Net, r: Request, a: Answer) {
+        self.answered = self.route.copy()
         let open = a.length == Length.Chunked or a.length == Length.ToEnd
         let length = if not open { a.length } else if r.modern { Length.Chunked } else { Length.ToEnd }
         self.chunked = length == Length.Chunked
@@ -836,11 +946,17 @@ impl Pair {
         match self.stage {
             Stage.Asking => {
                 // It had closed the connection before this request reached it.
-                if again and (if let r = self.request { r.repeatable() } else { false }) {
+                if again and self.repeatable() {
                     self.want(now, true)
                     return
                 }
-                if self.answer.is_empty() { self.no_answer(net, table, now) } else { self.fail_with(net, 502, now) }
+                if not self.answer.is_empty() {
+                    self.fail_with(net, 502, now)
+                } else if self.opened {
+                    self.hung_up_on(net, table, now)
+                } else {
+                    self.not_there(net, table, now)
+                }
             },
             Stage.Answering => {
                 // Only an answer that ends with its connection is whole now.
@@ -912,7 +1028,11 @@ impl Pair {
             Stage.Asking => {
                 if self.wants {
                     if now.saturating_sub(self.wanted_since) > TURN_NS and self.away(net, table, now) { self.go(net, table, now) }
-                } else if not held and not self.body.done and silent > STALL_NS {
+                } else if not self.body.done and (held or self.program.waiting(net) > 0) {
+                    // The program is what it waits for.
+                    self.judged = now
+                    self.judged_came = 0
+                } else if not self.body.done and (silent > STALL_NS or self.crawls(now)) {
                     self.refuse(net, 408)
                 } else if not held and silent > ANSWER_NS {
                     self.fail_with(net, 504, now)
@@ -927,6 +1047,16 @@ impl Pair {
             },
             _ => {},
         }
+    }
+
+    // Whether its body has come too slowly for as long as anything may take.
+    fn crawls(mut self, now: u64) -> bool {
+        let age = now.saturating_sub(self.judged)
+        if age <= STALL_NS { return false }
+        let slow = self.judged_came / (age / SECOND) < SLOWEST
+        self.judged = now
+        self.judged_came = 0
+        return slow
     }
 
     // Whether something waits on it, or for it, and it has to be looked at soon again.
@@ -947,7 +1077,7 @@ impl Pair {
     // Whether it does nothing now, and can be let go for another. One that has just come may only
     // not have been heard yet.
     fn idle(self, now: u64) -> bool {
-        return self.stage == Stage.Head and not self.begun and (self.known or now.saturating_sub(self.since) > SECOND)
+        return self.stage == Stage.Head and not self.begun and not self.more and (self.known or now.saturating_sub(self.since) > SECOND)
     }
 }
 
@@ -961,9 +1091,8 @@ struct Spare {
     since: u64
 }
 
-// A program that refused a connection or closed one without a word, since `since`: when it may be
-// tried again and the pause after that, and the connection it's being tried on, since when that is and
-// since when it has been open.
+// A program that refuses connections, since `since`: when it may be tried again and the pause after that,
+// and the connection it's being tried on and since when.
 struct Away {
     host: String
     port: u16
@@ -972,7 +1101,6 @@ struct Away {
     pause: u64 = PAUSE_NS
     probe: Conn? = none
     probed: u64 = 0
-    open_since: u64 = 0
 }
 
 /// The pages' connections.
@@ -995,6 +1123,8 @@ pub struct PageServer {
     // Those something came for since the last `step`, when those something waits for were last looked
     // at, and all of them, and whether anything waited to go then.
     touched: List<usize> = List<usize>()
+    // Those with requests left from this step.
+    going: List<usize> = List<usize>()
     swept: u64 = 0
     swept_all: u64 = 0
     busy: bool = false
@@ -1011,8 +1141,9 @@ pub struct PageServer {
     // Whether any pair is in line for one, and how many places have been given out.
     line: bool = false
     places: u64 = 0
-    // The programs that aren't there now.
+    // The programs that aren't there now, and those that have answered since they last weren't.
     away: List<Away> = List<Away>()
+    up: List<(String, u16)> = List<(String, u16)>()
     expected: List<(List<u8>, Address, i64, u64)> = List<(List<u8>, Address, i64, u64)>()
     /// The most bytes held for all of them together, and how many of those the thread that passes on
     /// clients' bytes holds.
@@ -1060,7 +1191,7 @@ impl PageServer {
 
     /// How long the next poll may wait, in ms.
     pub fn wait_ms(self) -> i64 {
-        return if self.busy or self.line { 4 } else if self.count > 0 or not self.pipes.is_empty() { 250 } else { 2000 }
+        return if not self.going.is_empty() { 0 } else if self.busy or self.line { 4 } else if self.count > 0 or not self.pipes.is_empty() { 250 } else { 2000 }
     }
 
     /// Serves `table` from now on. What was under a route that's gone ends.
@@ -1082,6 +1213,7 @@ impl PageServer {
             stays
         })
         self.away.retain(|a| now.value.routes.any(|r| r.host == a.host and r.port == a.port))
+        self.up.retain(|u| now.value.routes.any(|r| r.host == u.0 and r.port == u.1))
     }
 
     /// Takes on the client whose connection is `socket`, from `peer`, whose address counts as
@@ -1173,7 +1305,9 @@ impl PageServer {
     fn turn(mut self, i: usize, what: own What, now: u64) {
         var pair = self.pairs[i].take() else return
         // Only a request asks for a pack, one that comes now or one that has waited.
-        if not self.table.value.packs.is_empty() and (not pair.inbox.is_empty() or is_client(what)) { pair.may_download = self.may_download(pair.origin) }
+        if not self.table.value.packs.is_empty() and (pair.left() > 0 or is_client(what)) { pair.may_download = self.may_download(pair.origin) }
+        pair.up = if let r = pair.route { self.is_up(r) } else { false }
+        let had_more = pair.more
         let extra = pair.extra
         let (client, program) = (pair.client.conn, pair.program.conn)
         let (client_socket, program_socket) = (pair.client.socket, pair.program.socket)
@@ -1193,14 +1327,11 @@ impl PageServer {
                 if let c = after.spare.take() {
                     if let r = after.route { self.spares.push(Spare { conn: c, host: r.host.copy(), port: r.port, since: now }) } else { self.net.abort(c) }
                 }
-                if let r = after.route {
-                    if after.failed {
-                        self.missed(r, after.waits_from, now)
-                    } else if not self.away.is_empty() and (after.stage == Stage.Answering or after.stage == Stage.Tunnel) {
-                        self.away.retain(|a| a.host != r.host or a.port != r.port)
-                    }
+                if let r = after.refused.take() { self.missed(r, after.asked_at, now) }
+                if let r = after.answered.take() {
+                    if not self.is_up(r) { self.up.push((r.host.copy(), r.port)) }
                 }
-                after.failed = false
+                if after.more and not had_more { self.going.push(i) }
                 if let c = after.client.conn { self.name(c, i, true) }
                 if let c = after.program.conn { self.name(c, i, false) }
                 self.pairs[i] = some(after)
@@ -1236,8 +1367,14 @@ impl PageServer {
         return all < (self.most / 4).max(1) and (origin == 0 or most == 0 or from_it < most)
     }
 
-    // The program of `r` hasn't answered since `since`: it's tried again after a pause.
+    // Whether the program of `r` has answered anyone since it last refused a connection.
+    fn is_up(self, r: Route) -> bool {
+        return self.up.any(|u| u.0 == r.host and u.1 == r.port)
+    }
+
+    // The program of `r` has refused connections since `since`: it's tried again after a pause.
     fn missed(mut self, r: Route, since: u64, now: u64) {
+        self.up.retain(|u| u.0 != r.host or u.1 != r.port)
         let at = self.away.position(|a| a.host == r.host and a.port == r.port) else {
             self.away.push(Away { host: r.host.copy(), port: r.port, since: since, next: now + PAUSE_NS })
             return
@@ -1247,7 +1384,6 @@ impl PageServer {
         self.away[at].pause = (self.away[at].pause * 2).min(MOST_PAUSE_NS)
         self.away[at].next = now + self.away[at].pause
         self.away[at].probe = none
-        self.away[at].open_since = 0
     }
 
     /// How many programs don't answer now, and how many requests are in line for a connection.
@@ -1273,7 +1409,6 @@ impl PageServer {
                 if not self.pairs.any(|p| if let had = p { had.program.conn == some(c) } else { false }) { a.probe = none }
             }
         }
-        self.away.retain(|a| a.open_since == 0 or now - a.open_since < UP_NS)
         if not self.line { return }
         var held_up: usize = 0
         var places = List<(u64, usize)>()
@@ -1284,7 +1419,7 @@ impl PageServer {
             let p = self.pairs[i] else continue
             if p.stage != Stage.Asking and p.stage != Stage.Answering { continue }
             if p.wants {
-                places.push((p.place, i))
+                if p.next_try <= now { places.push((p.place, i)) }
             } else if p.program.there() and (not p.opened or now.saturating_sub(p.asked_at) < IN_HAND_NS) {
                 if let r = p.route {
                     let key = (r.host.copy(), r.port)
@@ -1311,12 +1446,19 @@ impl PageServer {
             var again = false
             var since: u64 = 0
             var from: u64 = 0
+            var late = false
             if let p = self.pairs[i] {
                 if let r = p.route { key = (r.host.copy(), r.port) }
                 if let r = p.request { again = r.repeatable() }
                 fresh = p.fresh
                 since = p.wanted_since
                 from = if p.waits_from != 0 { p.waits_from } else { p.wanted_since }
+                late = p.hung_up > 0 and now.saturating_sub(from) >= RETRY_NS
+            }
+            // It has been sent again and again, and has stood in line for longer than it may take.
+            if late {
+                self.turn(i, What.GiveUp, now)
+                continue
             }
             let away = self.away.position(|a| a.host == key.0 and a.port == key.1)
             if let k = away {
@@ -1325,7 +1467,7 @@ impl PageServer {
                     held_up += 1
                     // Nobody waits for one that takes long to be refused, as on Windows, where it has been
                     // gone for so long already.
-                    let known = self.away[k].probe == none or now - self.away[k].probed >= UP_NS
+                    let known = self.away[k].probe == none or now - self.away[k].probed >= SLOW_NS
                     let gone = known and now - self.away[k].since >= RETRY_NS
                     if gone or held_up > MAX_WAITING or now.saturating_sub(from) >= RETRY_NS { self.turn(i, What.GiveUp, now) }
                     continue
@@ -1430,9 +1572,8 @@ impl PageServer {
                 if let (i, false) = self.whose(c) {
                     if let p = mut self.pairs[i] { p.opened = true }
                 }
-                for a in mut self.away {
-                    if a.probe == some(c) { a.open_since = now }
-                }
+                // It takes connections, so it's there.
+                self.away.retain(|a| a.probe != some(c))
             },
             _ => {},
         }
@@ -1466,6 +1607,18 @@ impl PageServer {
     /// Sends what's to go, has the quicker side of each connection wait for the slower, and gives up
     /// what takes too long or holds too much. Run after each poll's events.
     pub fn step(mut self, now: u64) {
+        let going = self.going.copy()
+        self.going.clear()
+        for i in going {
+            let has = if let p = mut self.pairs[i] {
+                let had = p.more
+                p.more = false
+                had
+            } else {
+                false
+            }
+            if has { self.turn(i, What.More, now) }
+        }
         self.hand_out(now)
         // Those in line have had theirs. Many answers may end at once, and each would need a new one.
         while self.spares.len() > MOST_SPARE { self.net.abort(self.spares.remove(0).conn) }
@@ -1509,7 +1662,7 @@ impl PageServer {
         p.program.feed(net)
         let down = p.client.waiting(net)
         // A body whose program can't be asked yet waits here.
-        let up = p.program.waiting(net) + (if p.wants { u64(p.inbox.len()) } else { 0u64 })
+        let up = p.program.waiting(net) + (if p.wants { u64(p.left()) } else { 0u64 })
         if down > 0 or up > 0 { self.busy = true }
         // An answer is on its way, a request's body, or either.
         let answers = p.stage == Stage.Answering or p.stage == Stage.Tunnel

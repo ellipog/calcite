@@ -48,6 +48,8 @@ Eksempelet trenger rettighetene `commands` og `web`. Med `require-trusted-plugin
 
 - **Stien** begynner og slutter med `/`, som `/` eller `/stats/`. Passer flere ruter til en forespørsel, gjelder den lengste stien. Programmet får hele stien, også `/stats/`.
 - **Adressen** er `127.0.0.1:<port>` eller `[::1]:<port>`. Ingenting utenfor denne maskinen godtas, og heller ikke et navn som `localhost`.
+- **Ingenting utenfor ruten slipper inn.** En forespørsel får en 400 og når aldri programmet hvis en del av stien er `.` eller `..`. Det gjelder også med `\` i stedet for `/`, skrevet som `%2e`, `%2f`, `%5c` eller `%3b`, og med noe etter et `;`. Det som er kodet to ganger, som `%252e`, sendes videre som det er, for lest én gang er det bare et navn med en `%` i. Dekod derfor aldri en sti mer enn én gang.
+- **En annen plugin kan ha en sti under din.** Har du `/` eller `/map/`, kan en annen plugin fortsatt ta `/map/admin/`, og forespørslene under den går til programmet dens. Bare nøyaktig samme sti avvises, med `conflict`.
 - **Setter du samme sti på nytt**, endres adressen. En tom adresse gir opp stien.
 - **En rute slutter å gjelde** når pluginen blir deaktivert eller lastes ut. Den nye versjonen etter en omlasting setter sine egne, så sett den i `part_load`. Åpne sider holder seg åpne hvis stien og adressen er de samme.
 
@@ -57,7 +59,9 @@ Eksempelet trenger rettighetene `commands` og `web`. Med `require-trusted-plugin
 | `conflict` | En annen plugin har stien |
 | `budget_exceeded` | Pluginen har allerede 32 ruter |
 
-Svarer ingenting på adressen, prøver Calcite på nytt i 2 sekunder. Etter det får besøkende en 503 og en linje om at siden ikke er oppe ennå. En nettleser som åpner en side, får i stedet en liten side som sier det samme og prøver igjen av seg selv. En plugin kan altså sette ruten før programmet er klart, og ingen merker en rask omstart. Bare forespørsler som ikke endrer noe, sendes to ganger: `GET`, `HEAD` og `OPTIONS` uten innhold.
+Svarer ingenting på adressen, prøver Calcite på nytt i 2 sekunder. Etter det får besøkende en 503 og en linje om at siden ikke er oppe ennå. En nettleser som åpner en side, får i stedet en liten side som sier det samme og prøver igjen av seg selv. En plugin kan altså sette ruten før programmet er klart, og ingen merker en rask omstart. Bare forespørsler som ikke endrer noe, sendes på nytt: `GET`, `HEAD` og `OPTIONS` uten innhold.
+
+Et program som tar imot en forespørsel og lukker tilkoblingen uten å svare, er der, så bare den ene besøkende venter. Calcite sender forespørselen opptil 3 ganger til i løpet av omtrent 1,5 sekunder. Etter det får den besøkende en 502, eller det samme som over hvis programmet ikke har svart noen siden det sist var borte.
 
 Det samme gjelder en besøkende som kommer når det er så mange tilkoblinger som det kan være. En `EventSource` på en side gir opp for godt når den får en 503, så la siden åpne en ny etter noen sekunder.
 
@@ -79,6 +83,8 @@ Calcite fjerner det en klient sier om hvor den kommer fra, og legger til sine eg
 | `Forwarded` | Det samme, slik RFC 7239 skriver det |
 
 Alle forespørsler som kommer gjennom Calcite, har dem, og en besøkende kan verken forfalske eller utelate dem. En forespørsel uten dem kommer fra denne maskinen, for eksempel fra pluginen selv. Slik kan et program holde av noen stier til pluginen sin. Bruk en hemmelighet i tillegg, siden andre programmer på maskinen også kan sende forespørsler.
+
+Alle andre headere sendes videre slik den besøkende sendte dem. Stol aldri på en som noen proxyer bruker til adressen til en besøkende, som `True-Client-IP`, `CF-Connecting-IP` eller `X-Client-IP`, for hvem som helst kan skrive hva de vil i den. Sjekk hvilken header rammeverket ditt leser.
 
 Calcite avviser forespørsler som kan leses på mer enn én måte, for eksempel med to lengder. `Trailer`-felt, `Expect` og andre `Upgrade` enn til WebSocket sendes ikke videre. En forespørsel med innhold kommer med `Connection: close`, så ingen del av innholdet kan gå for å være en forespørsel.
 
@@ -102,6 +108,8 @@ Sider på porten til spillet sendes over HTTP uten kryptering. Alle på veien ka
 | Tilkoblinger samtidig | 1000 til sammen, og `plugin-web-connections-per-address` fra én offentlig adresse |
 | Nye tilkoblinger til programmer | 100 i sekundet for alle plugins til sammen, etter de første 64. En forespørsel venter høyst 15 sekunder på en |
 | Hodet i en forespørsel | 16 KiB, innen 10 sekunder |
+| Innholdet i en forespørsel | Minst 1 KiB i sekundet, målt over et minutt |
+| Forespørsler sendt på forhånd | 64 KiB på én tilkobling, mens de forrige besvares |
 | Starten på et svar | 2 minutter |
 | Stillhet i en hendelsesstrøm eller en WebSocket | 1 time. Send noe innimellom |
 | En besøkende som ikke tar imot noe | 1 minutt |

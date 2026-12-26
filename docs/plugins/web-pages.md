@@ -48,6 +48,8 @@ The [Web link sample](../../plugins/samples/README.md#web-link) takes the path a
 
 - **The path** starts and ends with `/`, such as `/` or `/stats/`. If more than one route fits a request, the longest path wins. The program gets the whole path, `/stats/` included.
 - **The address** is `127.0.0.1:<port>` or `[::1]:<port>`. Nothing off this machine is accepted, nor a name such as `localhost`.
+- **Nothing outside the route gets in.** A request gets a 400, and never reaches the program, if a part of its path is `.` or `..`. It counts as that with `\` for `/`, written as `%2e`, `%2f`, `%5c` or `%3b`, and with something after a `;`. What's escaped twice, such as `%252e`, goes on as it is, because read once it's only a name with a `%` in it. So don't decode a path more than once.
+- **Another plugin can have a path under yours.** If you have `/` or `/map/`, another plugin can still take `/map/admin/`, and the requests under that go to its program. Only the very same path is refused, with `conflict`.
 - **Setting the same path again** changes its address. An empty address gives the path up.
 - **A route ends** when its plugin is disabled or unloads. A reload's new version sets its own, so set it in `part_load`. Pages that are open stay open if the path and address are the same.
 
@@ -57,7 +59,9 @@ The [Web link sample](../../plugins/samples/README.md#web-link) takes the path a
 | `conflict` | Another plugin has the path |
 | `budget_exceeded` | The plugin already has 32 routes |
 
-If nothing answers at the address, Calcite tries again for 2 seconds. After that, visitors get a 503 and a line that says the page isn't up yet. A browser that opens a page gets a small page instead, which says the same and tries again by itself. So a plugin can set the route before its program is ready, and nobody notices a quick restart. Only requests that change nothing are sent twice: `GET`, `HEAD` and `OPTIONS` without a body.
+If nothing answers at the address, Calcite tries again for 2 seconds. After that, visitors get a 503 and a line that says the page isn't up yet. A browser that opens a page gets a small page instead, which says the same and tries again by itself. So a plugin can set the route before its program is ready, and nobody notices a quick restart. Only requests that change nothing are sent again: `GET`, `HEAD` and `OPTIONS` without a body.
+
+A program that takes a request and closes the connection without an answer is there, so only that visitor waits. Calcite sends the request up to 3 more times within about 1.5 seconds. After that the visitor gets a 502, or the same as above if the program hasn't answered anyone since it was last gone.
 
 The same goes for a visitor who comes when there are as many connections as there can be. An `EventSource` in a page gives up for good when it gets a 503, so have the page open a new one after a few seconds.
 
@@ -79,6 +83,8 @@ Calcite takes out what a client says about where it comes from, and adds its own
 | `Forwarded` | The same, as RFC 7239 writes it |
 
 Every request that comes through Calcite has them, and a visitor can't fake them or leave them out. A request without them comes from this machine, such as one the plugin sends itself. That's how a program can keep some paths for its plugin alone. Use a secret as well, since other programs on the machine can send requests too.
+
+All other headers go through as the visitor sent them. Never trust one that some proxies use for a visitor's address, such as `True-Client-IP`, `CF-Connecting-IP` or `X-Client-IP`, because anyone can write what they like in it. Check which header your framework reads.
 
 Calcite refuses a request that could be read in more than one way, such as one with two lengths. It doesn't pass on `Trailer` fields, `Expect` or any `Upgrade` but a WebSocket's. A request with a body comes with `Connection: close`, so that no part of the body can pass for a request.
 
@@ -102,6 +108,8 @@ Pages on the game's port come over plain HTTP. Anyone on the way can read them, 
 | Connections at once | 1,000 in all, and `plugin-web-connections-per-address` from one public address |
 | New connections to programs | 100 a second for all plugins together, after a first 64. A request waits at most 15 seconds for one |
 | A request's head | 16 KiB, within 10 seconds |
+| A request's body | At least 1 KiB a second, measured over a minute |
+| Requests sent ahead | 64 KiB on one connection, while the ones before are answered |
 | The start of an answer | 2 minutes |
 | Silence in an event stream or a WebSocket | 1 hour. Send something now and then |
 | A visitor who takes nothing | 1 minute |
