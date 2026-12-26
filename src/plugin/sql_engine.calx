@@ -89,9 +89,6 @@ const CLOSING_LOOK_NS: u64 = 200000
 const MOST_LENGTH: i32 = 67108864
 /// The most pages a database in memory may have: 256 MiB of the usual ones.
 const MEMORY_PAGES: i32 = 65536
-/// How deep an expression may be. The driver's own build stops at 1000. This one has no such check,
-/// so it's done here, by what the text has at most.
-const MOST_DEPTH: usize = 4000
 // How many of SQLite's steps go between looks at the clock. Each may read a page, so on a slow disk that's
 // some seconds, and a look costs next to nothing.
 const LOOK_EVERY: i32 = 400
@@ -1304,10 +1301,6 @@ impl Open {
         let line = try self.ready(id, deadline)
         let db = line.raw
         var out = started()
-        if too_deep(sql) {
-            said(mut out, db, DEEP)
-            return out
-        }
         var text = sql.copy()
         text.push(0)
         var raw: u64 = 0
@@ -1549,10 +1542,6 @@ fn run_all(line: Line, sql: List<u8>) -> List<u8> {
     let db = line.raw
     var out = started()
     line.arm()
-    if too_deep(sql) {
-        said(mut out, db, DEEP)
-        return out
-    }
     var text = sql.copy()
     text.push(0)
     var at: usize = 0
@@ -1708,13 +1697,6 @@ fn finished(out: mut List<u8>, db: u64, code: i32, flags: u8) {
         set_i64_le(mut out, 21, sqlite3_last_insert_rowid(db))
         if code != SQLITE_OK and code != SQLITE_ROW and code != SQLITE_DONE { words(mut out, text_at(sqlite3_errmsg(db))) }
     }
-}
-
-// A reply for SQL that's refused before SQLite sees it.
-fn said(out: mut List<u8>, db: u64, why: str) {
-    finished(mut out, db, SQLITE_OK, 0)
-    set_i32_le(mut out, 0, SQLITE_ERROR)
-    words(mut out, why.to_bytes())
 }
 
 fn words(out: mut List<u8>, why: List<u8>) {
@@ -1914,54 +1896,6 @@ fn without_parameters(sql: List<u8>) -> List<u8> {
     return out
 }
 
-// --- how deep SQL is --------------------------------------------------------------------------------
-
-// What a statement whose expression is too deep fails with.
-const DEEP: str = "Expression tree is too large (maximum depth 1000)"
-
-// Whether an expression in `sql` may be deeper than `MOST_DEPTH`, which could take SQLite past the end
-// of the thread's stack. Each operator can put what's before it one deeper, so it counts the operators
-// that aren't inside something that has ended. The parser itself stops at too many brackets.
-fn too_deep(sql: List<u8>) -> bool {
-    let n = sql.len()
-    if n <= MOST_DEPTH { return false }
-    var levels: List<usize> = [0]
-    var total: usize = 0
-    var i: usize = 0
-    while i < n {
-        let b = sql[i]
-        let end = skipped(sql, i)
-        if end > i {
-            i = end
-            continue
-        }
-        i += 1
-        if b == b'(' {
-            levels.push(0)
-        } else if b == b')' or b == b',' or b == b';' {
-            let top = levels.len() - 1
-            total -= levels[top]
-            levels[top] = 0
-            if b == b')' and top > 0 { _ = levels.pop() }
-        } else {
-            var counts = false
-            if letter(b) {
-                let from = i - 1
-                while i < n and letter(sql[i]) { i += 1 }
-                counts = i - from <= 8 and joins(sql, from, i)
-            } else {
-                counts = "+-*/%&|<>=!~".to_bytes().contains(b)
-            }
-            if counts {
-                levels[levels.len() - 1] += 1
-                total += 1
-                if total > MOST_DEPTH { return true }
-            }
-        }
-    }
-    return false
-}
-
 // Where the text, the name in quotes or the comment that starts at `i` ends, or `i` where none does.
 fn skipped(sql: List<u8>, i: usize) -> usize {
     let n = sql.len()
@@ -1979,10 +1913,4 @@ fn past(at: usize?, size: usize, n: usize) -> usize { return if let k = at { k +
 
 fn letter(b: u8) -> bool {
     return (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or b == b'_' or b == b'$' or (b >= b'0' and b <= b'9') or b >= 128
-}
-
-// Whether the word there is an operator.
-fn joins(sql: List<u8>, from: usize, to: usize) -> bool {
-    let word = (String.from_utf8(sql[from..to].copy()) ?? String()).to_lower_root()
-    return ["and", "or", "not", "is", "in", "like", "glob", "match", "regexp", "between", "escape", "collate", "isnull", "notnull"].any(|w| w == word)
 }
