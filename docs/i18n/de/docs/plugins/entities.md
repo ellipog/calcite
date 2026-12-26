@@ -110,4 +110,42 @@ Entitäten eines Typs, den dein Plugin [registriert](registries.md), kannst du m
 
 Kennt ein Client den eigenen Typ über seine [Registerzuordnung](raw-packets.md#registry-remapping), erhält er diesen Typ. Andere Clients sehen die Vanilla-Vorlage `template` in `add_entity` oder gar keine Entität, wenn die Vorlage fehlt. Ohne `modded_clients` müssen `width`, `height` und `eye_height` mit der Vorlage übereinstimmen, sonst gibt die Registrierung `bad_argument` zurück. Für einen eigenen `data`-Slot innerhalb der Vorlage musst du denselben Serializer verwenden wie die Vorlage an diesem Index. Zusätzliche Slots außerhalb der Vorlage erhalten Vanilla-Clients nicht. Beim Speichern bleibt die ID des eigenen Typs erhalten.
 
+### Mobs {#mobs}
+
+Ein Typ, dessen Definition den Schlüssel `mob` hat, ist ein Mob: einer von Vanilla, aber mit eigenem Typ, eigenen Werten und eigener Beute. Er läuft, kämpft, vermehrt sich, erhält Effekte, trägt Rüstung und wird gespeichert wie der Mob, auf dem er aufbaut.
+
+```calx
+import calcite.attrs.{entity, plugin}
+
+@plugin(id: "brutes", name: "Brutes", version: "0.1.0")
+pub struct Brutes {
+    brute: Brute
+}
+
+@entity("brutes:brute")
+pub struct Brute {
+    pub mob: String = #"{base:'minecraft:zombie',attributes:{'minecraft:max_health':100.0d,'minecraft:scale':1.5d},experience:40,name:'Brute'}"#
+}
+```
+
+`/summon brutes:brute` erzeugt einen, `entity_spawn` ebenso. Gib im Plugin `api: "1.35"` oder neuer an: Ein älterer Server ignoriert `mob` und erzeugt eine gewöhnliche Entität.
+
+| Schlüssel in `mob` | Bedeutung |
+| --- | --- |
+| `base` | Der Mob, auf dem er aufbaut: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow` oder `minecraft:pig`. |
+| `attributes` | Grundwerte je Attribut (Standard sind die der Basis). Ein Mob beginnt mit voller Gesundheit. `minecraft:scale` gibt ihm eine andere Größe, die auch Vanilla-Clients anzeigen. Ein Attribut, das die Basis nicht hat, oder ein Wert außerhalb seines Bereichs wird abgelehnt. |
+| `experience` | Die Erfahrung, wenn ein Spieler ihn tötet, höchstens 1.000.000 (Standard ist die der Basis). |
+| `name` | Sein Name, wenn ein Client keine Übersetzung für den Typ hat. |
+
+Neben `mob` sind für einen solchen Typ `category`, `summonable` und dieselben Werte wie bei der Basis für `template`, `width`, `height` und `eye_height` zulässig. Mit einem anderen Schlüssel, auch innerhalb von `mob`, gibt die Registrierung `bad_argument` zurück.
+
+- **Wofür er gehalten wird:** für seine Basis. Ein Eisengolem greift einen an, der auf einem Zombie aufbaut, und ein Dorfbewohner, den dieser tötet, kann zum Zombiedorfbewohner werden. Er gehört zu jedem Entitätstyp-Tag, zu dem seine Basis gehört, und ein Datenpaket kann ihn weiteren hinzufügen.
+- **Selektoren und Prädikate** richten sich nach seinem eigenen Typ: `@e[type=zombie]` findet keinen, der auf einem Zombie aufbaut.
+- **Beute** kommt aus der Beutetabelle `<namespace>:entities/<path>`, wenn das Datenpaket des Plugins oder der Welt sie enthält, sonst aus der seiner Basis.
+- **Er bleibt, was er ist.** Wasser, Pulverschnee und Blitze machen keinen anderen Mob aus ihm, er ruft keine Verstärkung und erscheint nicht auf einem anderen Mob reitend. Er vermehrt sich nur mit seinem eigenen Typ.
+- **Mob-Obergrenzen** zählen ihn in seiner `category` (Standard ist die der Basis). Er erscheint nicht von selbst.
+- **Clients** sehen die Basis, sofern sie den Typ nicht über ihre Registerzuordnung kennen.
+
+Attribute werden mit jedem Mob gespeichert, eine geänderte Definition gilt also nur für später erzeugte.
+
 Referenz: [entity](api/entity.md).

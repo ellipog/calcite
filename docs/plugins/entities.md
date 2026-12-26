@@ -110,4 +110,42 @@ An entity type a plugin [registers](registries.md) is spawned by `entity_spawn`,
 
 A client that knows the custom type through its [remap](raw-packets.md#registry-remapping) receives that type. Other clients see the vanilla `template` in `add_entity`, or no entity if it is omitted. Without `modded_clients`, `width`, `height` and `eye_height` must equal the template's, or registration returns `bad_argument`. A custom `data` slot within the template's layout must use the same serializer at that index; slots beyond the template are not sent to vanilla clients. Saves keep the custom type ID.
 
+### Mobs
+
+A type whose definition has the key `mob` is a mob: one of vanilla's, with a type, stats and drops of its own. It walks, fights, breeds, takes effects and armor, and is saved as the mob it's made on is.
+
+```calx
+import calcite.attrs.{entity, plugin}
+
+@plugin(id: "brutes", name: "Brutes", version: "0.1.0")
+pub struct Brutes {
+    brute: Brute
+}
+
+@entity("brutes:brute")
+pub struct Brute {
+    pub mob: String = #"{base:'minecraft:zombie',attributes:{'minecraft:max_health':100.0d,'minecraft:scale':1.5d},experience:40,name:'Brute'}"#
+}
+```
+
+`/summon brutes:brute` makes one, and so does `entity_spawn`. Give the plugin `api: "1.35"` or later: an older server ignores `mob` and makes a plain entity.
+
+| Key in `mob` | What it is |
+| --- | --- |
+| `base` | The mob it's made on: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow` or `minecraft:pig`. |
+| `attributes` | Base values by attribute (default the base's). A mob starts at its full health. `minecraft:scale` gives it another size, which vanilla clients draw. An attribute the base doesn't have or a value out of its range is refused. |
+| `experience` | What a player's kill gives, up to 1,000,000 (default the base's). |
+| `name` | What it's called where a client has no translation for the type. |
+
+Beside `mob`, such a type takes `category`, `summonable`, and the base's own `template`, `width`, `height` and `eye_height`. Registering it with another key, in `mob` too, returns `bad_argument`.
+
+- **What it's taken for:** its base. An iron golem attacks one made on a zombie, and a villager that one kills can turn into a zombie villager. It's in every entity type tag its base is in, and a data pack can add it to more.
+- **Selectors and predicates** go by its own type: `@e[type=zombie]` doesn't find one made on a zombie.
+- **Drops** come from the loot table `<namespace>:entities/<path>` where the plugin's or the world's data pack has it, else from its base's.
+- **It stays what it is.** Water, powder snow and lightning don't turn it into another mob, it calls no reinforcements and rides no other mob as it spawns. It breeds only with its own type.
+- **Mob caps** count it in its `category` (default the base's). It doesn't spawn by itself.
+- **Clients** are shown the base, unless they know the type through their remap.
+
+An attribute is saved with each mob, so a changed definition reaches only those made after it.
+
 Reference: [entity](api/entity.md).

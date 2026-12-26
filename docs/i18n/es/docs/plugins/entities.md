@@ -110,4 +110,42 @@ Un tipo de entidad que un plugin [registra](registries.md) se genera con `entity
 
 Un cliente que conoce el tipo personalizado por su [remapeo](raw-packets.md#registry-remapping) recibe ese tipo. Los demás reciben el `template` de vanilla en `add_entity`, o no reciben la entidad si se omite. Sin `modded_clients`, `width`, `height` y `eye_height` deben coincidir con los de la plantilla o el registro devuelve `bad_argument`. Cada ranura de `data` dentro de la plantilla debe usar el mismo serializador en ese índice; las ranuras que la exceden no se envían a clientes de vanilla. Los guardados conservan el ID personalizado.
 
+### Criaturas {#mobs}
+
+Un tipo cuya definición tiene la clave `mob` es una criatura: una de las de vanilla, con tipo, estadísticas y botín propios. Camina, lucha, se reproduce, recibe efectos, lleva armadura y se guarda como la criatura en la que se basa.
+
+```calx
+import calcite.attrs.{entity, plugin}
+
+@plugin(id: "brutes", name: "Brutes", version: "0.1.0")
+pub struct Brutes {
+    brute: Brute
+}
+
+@entity("brutes:brute")
+pub struct Brute {
+    pub mob: String = #"{base:'minecraft:zombie',attributes:{'minecraft:max_health':100.0d,'minecraft:scale':1.5d},experience:40,name:'Brute'}"#
+}
+```
+
+`/summon brutes:brute` crea una, y `entity_spawn` también. Pon en el plugin `api: "1.35"` o una versión posterior: un servidor más antiguo ignora `mob` y crea una entidad normal.
+
+| Clave en `mob` | Qué es |
+| --- | --- |
+| `base` | La criatura en la que se basa: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow` o `minecraft:pig`. |
+| `attributes` | Valores base por atributo (por defecto, los de la base). Una criatura empieza con toda su salud. `minecraft:scale` le da otro tamaño, que los clientes de vanilla muestran. Se rechaza un atributo que la base no tenga o un valor fuera de su rango. |
+| `experience` | Lo que da cuando la mata un jugador, hasta 1.000.000 (por defecto, lo de la base). |
+| `name` | Cómo se llama cuando un cliente no tiene traducción para el tipo. |
+
+Además de `mob`, un tipo así admite `category`, `summonable` y los mismos `template`, `width`, `height` y `eye_height` de la base. Registrarlo con otra clave, también dentro de `mob`, devuelve `bad_argument`.
+
+- **Por qué se la toma:** por su base. Un gólem de hierro ataca a una basada en un zombi, y un aldeano al que esta mata puede convertirse en aldeano zombi. Está en todas las etiquetas de tipos de entidad en las que está su base, y un paquete de datos puede añadirla a más.
+- **Los selectores y predicados** usan su propio tipo: `@e[type=zombie]` no encuentra una basada en un zombi.
+- **El botín** sale de la tabla `<namespace>:entities/<path>` si la tiene el paquete de datos del plugin o del mundo; si no, de la de su base.
+- **Sigue siendo lo que es.** El agua, la nieve en polvo y los rayos no la convierten en otra criatura, no llama refuerzos y no aparece montada en otra criatura. Solo se reproduce con las de su propio tipo.
+- **Los límites de criaturas** la cuentan en su `category` (por defecto, la de la base). No aparece por sí sola.
+- **Los clientes** ven la base, salvo que conozcan el tipo por su remapeo.
+
+Los atributos se guardan con cada criatura, así que una definición cambiada solo afecta a las que se crean después.
+
 Referencia (en inglés): [entidad](../../../../../docs/plugins/api/entity.md).

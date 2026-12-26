@@ -175,6 +175,7 @@ import world.paths.{PathTypeCache, state_at}
 import world.poi.{HOME, MEETING, Occupancy, Pois, types_of, valid_range}
 import world.path_ahead.{PathAhead, PathAsk}
 import world.path_finder.{Path, same_found}
+import world.plugin_mobs.{PluginMob, plugin_key}
 import world.pos.{BlockPos}
 import world.vibrations.{Carried, EntityListener, Hearing, Vibration}
 import world.warden.{Anger, Suspect, ANGRY, SUSPECT_VALID, SUSPECT_GONE, warden_anger_sound}
@@ -2105,6 +2106,9 @@ pub struct Mob {
     pub lent_target: i32? = none
     pub species: i32
     pub category: i32
+    /// What it has of its own where its type's a plugin's, made on `species` (CAL-3389), none for
+    /// a mob of vanilla's.
+    pub plugin: Shared<PluginMob>? = none
     /// The block it was last in as it came to tick, `lastPos`, none at first, and the
     /// location-changed effects of its enchantments that hold, `activeLocationDependentEnchantments`
     /// (CAL-218). Neither is saved, as vanilla's aren't.
@@ -3586,13 +3590,21 @@ impl Mob {
     /// A mob of the kind `species` and the type `kind` at x, y, z with its own random seeded
     /// `seed`, as its constructor makes it: grown, of its default variants, and a chicken's ticks
     /// until it lays drawn from its own random after its turn, 6,000 to 11,999.
+    ///
+    /// Of a plugin's mob type `kind` it's made as its base is, by its base's type, then given what
+    /// its type has of its own (CAL-3389).
     pub fn made(lf: LivingFacts, facts: MobFacts, species: i32, kind: u32, id: i32, seed: i64, x: f64, y: f64, z: f64) -> Mob {
-        var mb = Mob.built(lf, facts, species, kind, id, seed, x, y, z)
+        let of_plugin = lf.plugin_mobs.find(kind)
+        let made_as = if let o = of_plugin { o.value.base } else { kind }
+        var mb = Mob.built(lf, facts, species, made_as, of_plugin, id, seed, x, y, z)
+        if of_plugin != none { mb.take_own(lf) }
         mb.seed = seed
         if fall_damage_immune(species) {
             mb.living.fall_immune = true
         }
         mb.living.snow_walker = species == RABBIT or species == ENDERMITE or species == SILVERFISH or species == FOX or species == FROSTBITE
+        // Then what the packs' tags have of its type, over what its species does without them.
+        mb.living.resync_tags(lf)
         // A wolf's and a horse's hurts wear their body armor, `Wolf.hurtArmor`, `Horse.hurtArmor`
         // (CAL-487); only a wolf absorbs damage with wolf armor (`Wolf.canArmorAbsorb`, CAL-1434).
         mb.living.body_armor_hurts = species == WOLF or species == HORSE
@@ -3604,6 +3616,43 @@ impl Mob {
         mb.living.data.shrink()
         mb.living.attributes.shrink()
         return mb
+    }
+
+    // Gives it what its plugin's type has of its own: its attributes' bases, all its health, its size
+    // by its scale, and its category (CAL-3389). It draws nothing.
+    fn take_own(mut self, lf: LivingFacts) {
+        let given = self.plugin.copy() else return
+        self.category = given.value.category
+        for (a, base) in given.value.attributes {
+            self.living.attributes.set_base(a, base)
+        }
+        let most = self.living.max_health(lf)
+        self.living.set_health(lf, most)
+        self.live_ai[0].navigation.renew_search(self.living.attributes.base(lf.follow_range))
+        self.size_now()
+    }
+
+    /// The name of its type, a plugin's own or its species'.
+    pub fn kind_name(self) -> String {
+        if let o = self.plugin { return o.value.name.copy() }
+        return String(type_name(self.species))
+    }
+
+    /// Whether `name` is its type's, a plugin's own or its species'.
+    pub fn is_named(self, name: String) -> bool {
+        if let o = self.plugin { return o.value.name == name }
+        return type_name(self.species) == name
+    }
+
+    /// What lists by a mob's kind have it by: its species, or a plugin's its own, `plugin_key`.
+    pub fn kind_key(self) -> i32 {
+        return if self.plugin == none { self.species } else { plugin_key(self.living.kind) }
+    }
+
+    /// What a plugin calls its type where a client has no translation of it.
+    pub fn kind_label(self) -> String? {
+        let o = self.plugin else return none
+        return o.value.label.copy()
     }
 
     /// Placed by a chunk's decoration, `snapTo`, before it's finalized: its own random seeded
@@ -3628,13 +3677,16 @@ impl Mob {
         self.placed_seeded = true
     }
 
-    // `made`'s mob, by its kind.
-    fn built(lf: LivingFacts, facts: MobFacts, species: i32, kind: u32, id: i32, seed: i64, x: f64, y: f64, z: f64) -> Mob {
+    // `made`'s mob, by its kind, of the type `of_plugin` where it's a plugin's, whose edits of
+    // goals and paths it then has rather than its base's.
+    fn built(lf: LivingFacts, facts: MobFacts, species: i32, kind: u32, of_plugin: Shared<PluginMob>?, id: i32, seed: i64, x: f64, y: f64, z: f64) -> Mob {
         let (w, h, eyes, bw, bh, beyes) = shape(species)
         // A zombie villager's profession is drawn from its own random as its values are defined,
         // `initializeZombieVillagerData`, any of `VILLAGER_PROFESSION`'s.
         let professions = if species == ZOMBIE_VILLAGER { i32.wrap(builtin_entries(26).len()) } else { 0 }
-        let (l, profession) = Living.made_drawing(lf, kind, id, seed, x, y, z, w, h, eyes, data_of(species, facts), professions)
+        let (drawn, profession) = Living.made_drawing(lf, kind, id, seed, x, y, z, w, h, eyes, data_of(species, facts), professions)
+        var l = drawn
+        if let o = of_plugin { l.kind = o.value.kind }
         // `PathNavigation`'s constructor reads its follow range's base, as many nodes a search as
         // 16 times that.
         let follow = l.attributes.base(lf.follow_range)
@@ -4538,17 +4590,20 @@ impl Mob {
             self.live_ai[0].navigation.climber = true
             self.living.climber = true
         }
+        // What its plugin's type has of its own, whose number it has already (CAL-3389).
+        if let o = lf.plugin_mobs.find(self.living.kind) { self.plugin = some(o) }
         // What plugins change of its type's goals, kept with them as its goals are added, now
         // and later (CAL-1853).
         if not lf.goal_edits.is_empty() {
-            self.live_ai[0].goals.set_edits(lf.goal_edits.of(self.species, false))
-            self.live_ai[0].targets.set_edits(lf.goal_edits.of(self.species, true))
-            self.asks_plugins = lf.goal_edits.adds_to(self.species)
+            let key = self.kind_key()
+            self.live_ai[0].goals.set_edits(lf.goal_edits.of(key, false))
+            self.live_ai[0].targets.set_edits(lf.goal_edits.of(key, true))
+            self.asks_plugins = lf.goal_edits.adds_to(key)
         }
         // The maluses plugins set for its type, which hold over those its kind and goals set
         // (CAL-2138).
         if not lf.path_edits.maluses.is_empty() {
-            self.live_ai[0].navigation.pins = lf.path_edits.pins_of(self.species)
+            self.live_ai[0].navigation.pins = lf.path_edits.pins_of(self.kind_key())
         }
         self.register_goals()
         self.live_ai[0].goals.shrink()
@@ -5680,6 +5735,12 @@ impl Mob {
         return if self.species == LLAMA { llama_kind(s) } else { s == self.species }
     }
 
+    // Whether one whose `kind_key` is `key` is of the same make: vanilla's among vanilla's, and a
+    // plugin's among those of its own type, so neither follows nor mates with the other (CAL-3389).
+    fn same_make(self, key: i32) -> bool {
+        return if self.plugin == none { key >= 0 } else { key == self.kind_key() }
+    }
+
     // Whether it's of the class its `BreedGoal` looks among: a horse's or a donkey's a horse or a
     // donkey (CAL-319); a llama's a llama or a trader llama, as `getEntitiesOfClass(Llama.class)` finds
     // them, a trader llama's only a trader llama, `Llama.canMate` (CAL-487).
@@ -5696,7 +5757,8 @@ impl Mob {
     /// read. Its goals look closer (CAL-2820).
     pub fn kin_fits(self, asked: u32, o: Mob) -> bool {
         let s = o.species
-        return (asked & KIN_PARENT != 0 and o.age >= 0 and self.parent_kind(s)) or (asked & KIN_PARTNER != 0 and o.in_love > 0 and self.partner_kind(s)) or (asked & KIN_CATS != 0 and o.cat_relaxing()) or (asked & KIN_CUBS != 0 and o.age < 0 and s == POLAR_BEAR) or (asked & KIN_PATROL != 0 and raider_kind(s)) or (asked & KIN_MOTHER != 0 and o.equine() and o.horse_flag(8))
+        let same = self.same_make(o.kind_key())
+        return (asked & KIN_PARENT != 0 and same and o.age >= 0 and self.parent_kind(s)) or (asked & KIN_PARTNER != 0 and same and o.in_love > 0 and self.partner_kind(s)) or (asked & KIN_CATS != 0 and o.cat_relaxing()) or (asked & KIN_CUBS != 0 and o.age < 0 and s == POLAR_BEAR) or (asked & KIN_PATROL != 0 and raider_kind(s)) or (asked & KIN_MOTHER != 0 and o.equine() and o.horse_flag(8))
     }
 
     /// Ends what it has of its kin, with its tick.
@@ -5738,7 +5800,8 @@ impl Mob {
         let about = k.found_in(b, 8.0, 8.0)
         // One it holds may be anywhere (CAL-2888).
         let far = k.found_in(b, 16.0, 16.0)
-        return (asked & KIN_PARENT != 0 and level and k.age >= 0 and self.parent_kind(k.species)) or (asked & KIN_PARTNER != 0 and about and k.in_love and self.partner_kind(k.species)) or (asked & KIN_CATS != 0 and far and k.relaxing) or (asked & KIN_CUBS != 0 and level and k.age < 0 and k.species == POLAR_BEAR) or (asked & KIN_PATROL != 0 and far and k.joins_patrol) or (asked & KIN_MOTHER != 0 and far and k.equine and k.bred)
+        let same = self.same_make(k.key)
+        return (asked & KIN_PARENT != 0 and same and level and k.age >= 0 and self.parent_kind(k.species)) or (asked & KIN_PARTNER != 0 and same and about and k.in_love and self.partner_kind(k.species)) or (asked & KIN_CATS != 0 and far and k.relaxing) or (asked & KIN_CUBS != 0 and level and k.age < 0 and k.species == POLAR_BEAR) or (asked & KIN_PATROL != 0 and far and k.joins_patrol) or (asked & KIN_MOTHER != 0 and far and k.equine and k.bred)
     }
 
     /// Whether its goals may look among the level's other mobs this tick, `prey` (CAL-244): a
@@ -9946,7 +10009,7 @@ impl Mob {
         _ = self.living.attributes.instance(follow)
         if not self.living.attributes.has_modifier(follow, bonus) {
             let amount = r.triangle(0.0, 0.11485000000000001)
-            self.living.attributes.add_permanent(follow, Modifier { id: bonus, amount: amount, operation: ADD_MULTIPLIED_BASE })
+            if not self.own_sets(follow) { self.living.attributes.add_permanent(follow, Modifier { id: bonus, amount: amount, operation: ADD_MULTIPLIED_BASE }) }
         }
         self.set_flag(LEFT_HANDED_FLAG, r.next_float() < 0.05f32)
     }
@@ -10177,7 +10240,7 @@ impl Mob {
             // them (CAL-1067).
             self.living.equipment[0] = some(stack_of(String("minecraft:bow")))
         } else if self.species == SPIDER {
-            if r.next_int_below(100) == 0 {
+            if r.next_int_below(100) == 0 and self.plugin == none {
                 self.skeleton_jockey(o, mut maker, mut r)
             }
             if group == none {
@@ -10215,11 +10278,13 @@ impl Mob {
     // `startRiding` (D708), and in the level before it.
     fn chicken_jockey<R: RandomSource, K: Making>(mut self, o: Occasion, maker: mut K, r: mut R) {
         if r.next_float() < 0.05f32 {
+            // A plugin's mob draws as its base does, but rides nothing (CAL-3389).
+            if self.plugin != none { return }
             let near = self.living.body.bounding_box().inflate(5.0, 3.0, 5.0)
             _ = maker.ride_chicken_near(mut self, near)
             return
         }
-        if not (r.next_float() < 0.05f32) {
+        if not (r.next_float() < 0.05f32) or self.plugin != none {
             return
         }
         let (x, y, z) = (self.living.body.x, self.living.body.y, self.living.body.z)
@@ -10518,7 +10583,7 @@ impl Mob {
         // A zombified piglin's none, undrawn, `ZombifiedPiglin.randomizeReinforcementsChance`
         // (CAL-200).
         let base = if self.species == ZOMBIFIED_PIGLIN { 0.0 } else { self.living.body.random.next_double() * f64(0.1f32) }
-        self.living.attributes.set_base(reinforcements, base)
+        if not self.own_sets(reinforcements) { self.living.attributes.set_base(reinforcements, base) }
         let knockback = attribute("knockback_resistance")
         let resist = self.living.body.random.next_double() * f64(0.05f32)
         self.add_or_replace(knockback, Modifier { id: Identifier { namespace: "minecraft", path: "random_spawn_bonus" }, amount: resist, operation: ADD_VALUE })
@@ -10539,8 +10604,15 @@ impl Mob {
         }
     }
 
+    // Whether its plugin's type says what the attribute `a` is (CAL-3389), which a spawn's random
+    // bonuses then leave as it is, though they're drawn.
+    fn own_sets(self, a: u32) -> bool {
+        return if let o = self.plugin { o.value.sets(a) } else { false }
+    }
+
     // `addOrReplacePermanentModifier` on `a`.
     fn add_or_replace(mut self, a: u32, m: Modifier) {
+        if self.own_sets(a) { return }
         self.living.attributes.take_off(a, m.id.copy())
         self.living.attributes.add_permanent(a, m)
     }
@@ -10772,7 +10844,8 @@ impl Mob {
             // then one, with level event 1048 (CAL-175, CAL-1505).
             self.freeze_immune_worn = self.living.wearing_freeze_immune(lf)
             let frozen = self.living.body.in_powder_snow and not self.freeze_immune_worn
-            if self.convert_step(frozen, MONSTER_OWN, 140, 300) {
+            // A plugin's mob never becomes another (CAL-3389).
+            if self.plugin == none and self.convert_step(frozen, MONSTER_OWN, 140, 300) {
                 self.living.show(Shown.Converted((STRAY, 1048)), sounds.len())
                 return true
             }
@@ -11626,6 +11699,14 @@ impl Mob {
         }
     }
 
+    // Whether the mob `p` is among a wither's friends: by its species, as its base's type is in the
+    // tag, or as a plugin's own type is (CAL-3389).
+    fn wither_spares(self, p: Follower) -> bool {
+        if self.wither_friend(p.species) { return true }
+        let (kinds, _) = self.wither_friends else return false
+        return kinds.contains(plugin_key(p.kind))
+    }
+
     // Whether players are among a wither's friends, `#wither_friends`, which only a pack has
     // (CAL-1146).
     fn wither_friend_players(self) -> bool {
@@ -11647,7 +11728,7 @@ impl Mob {
                     all.push(players[at].copy())
                 }
             } else if let at = prey_at(self.prey, id) {
-                if not self.wither_friend(self.prey[at].value.species) {
+                if not self.wither_spares(self.prey[at].value) {
                     all.push(self.prey[at].value.copy())
                 }
             }
@@ -13525,12 +13606,12 @@ impl Mob {
 
     /// `Zombie.convertsInWater` (26.4): Zombie, Husk, Frostbite.
     pub fn converts_in_water(self) -> bool {
-        return self.species == ZOMBIE or self.species == HUSK or self.species == FROSTBITE
+        return self.plugin == none and (self.species == ZOMBIE or self.species == HUSK or self.species == FROSTBITE)
     }
 
     /// `Zombie.convertsWhenFreezing` (26.4): Zombie, Husk, Drowned.
     pub fn converts_when_freezing(self) -> bool {
-        return self.species == ZOMBIE or self.species == HUSK or self.species == DROWNED
+        return self.plugin == none and (self.species == ZOMBIE or self.species == HUSK or self.species == DROWNED)
     }
 
     // `Zombie.freezingTracker.tick` (separate counters from `drowningTracker`).
@@ -20345,7 +20426,7 @@ impl Mob {
         let n = self.near_of(id) else return
         self.lock_gaze_at(mut brain, id, l.speed, l.close_enough)
         if self.distance_sqr_to(n.x, n.y, n.z) < 9.0 and now >= child_at {
-            let k = Kin { id: n.id, species: n.species, x: n.x, y: n.y, z: n.z, eyes: n.eyes, bounds: n.bounds, age: 0, in_love: n.in_love, alive: n.alive, panicking: n.panicking, variant: n.variant }
+            let k = Kin { id: n.id, species: n.species, key: n.species, x: n.x, y: n.y, z: n.z, eyes: n.eyes, bounds: n.bounds, age: 0, in_love: n.in_love, alive: n.alive, panicking: n.panicking, variant: n.variant }
             self.breed(k, sounds.len())
             // A frog's to lay spawn, `IS_PREGNANT`, in the brain it ticks with, which isn't its
             // own while it does (CAL-207).
@@ -26480,11 +26561,12 @@ impl Mob {
         if self.frozen_ai != none {
             return
         }
-        let held = self.live_ai[0].goals.re_edit(table.of(self.species, false)) | self.live_ai[0].targets.re_edit(table.of(self.species, true))
+        let key = self.kind_key()
+        let held = self.live_ai[0].goals.re_edit(table.of(key, false)) | self.live_ai[0].targets.re_edit(table.of(key, true))
         if held != 0 {
             self.plugin_stop(held)
         }
-        self.asks_plugins = table.adds_to(self.species)
+        self.asks_plugins = table.adds_to(key)
     }
 
     // Whether a plugin's `mob_ai` may have it take `p` as its target or hit them, a pet, with an
@@ -30170,7 +30252,7 @@ impl Mob {
                     }
                 }
                 for p in self.prey {
-                    if not self.wither_friend(p.value.species) {
+                    if not self.wither_spares(p.value) {
                         nearest_enemy_step(m, f, blocks, mut self.live_ai[0].sensing, me, p.value, range, true, GHAST, mut best, mut found)
                     }
                 }
@@ -40676,7 +40758,7 @@ impl Mob {
             return none
         }
         for k in self.kin {
-            if not self.partner_kind(k.species) or not k.alive or not k.in_love or k.panicking {
+            if not self.same_make(k.key) or not self.partner_kind(k.species) or not k.alive or not k.in_love or k.panicking {
                 continue
             }
             if self.equine() and not k.horse_parent {
@@ -40956,7 +41038,7 @@ impl Mob {
             var closest: i32? = none
             var best = f64.MAX
             for k in self.kin {
-                if not self.parent_kind(k.species) or k.age < 0 {
+                if not self.same_make(k.key) or not self.parent_kind(k.species) or k.age < 0 {
                     continue
                 }
                 if not k.found_in(b, 8.0, 4.0) {
@@ -41396,7 +41478,6 @@ impl Mob {
         }
         // Dynamic entity-type movement tags (`#powder_snow_walkable_mobs`, `#fall_damage_immune`,
         // `#can_float_while_ridden`) (D698, CAL-487, CAL-489, CAL-1441).
-        self.living.snow_walker = self.species == RABBIT or self.species == ENDERMITE or self.species == SILVERFISH or self.species == FOX or self.species == FROSTBITE
         self.living.sync_tags(lf)
         return self.living.entity_tick_on(f, t, blocks, fast_lava, mut sounds)
     }
@@ -43948,9 +44029,10 @@ impl Mob {
             self.stand_counter = 20
         }
         let target = if let t = self.target { some(t) } else if source.player != none or source.living_cause { some(source.cause) } else { none }
+        // A plugin's mob draws, but calls none, as they'd be vanilla's (CAL-3389).
         if h.hurt and hard and target != none and self.zombie_class() {
             let chance = self.living.attributes.value(attribute("spawn_reinforcements"))
-            if f64(self.living.body.random.next_float()) < chance {
+            if f64(self.living.body.random.next_float()) < chance and self.plugin == none {
                 return target
             }
         }
@@ -44036,7 +44118,7 @@ impl Mob {
     }
 
     pub fn loot_entity(self) -> LootEntity {
-        var e = LootEntity { kind: String(type_name(self.species)), on_fire: self.is_on_fire(), baby: self.baby(), hand: self.living.equipment[0].copy(), at: some((self.living.body.x, self.living.body.y, self.living.body.z)), worn: self.living.equipment.copy(), name_known: true }
+        var e = LootEntity { kind: self.kind_name(), on_fire: self.is_on_fire(), baby: self.baby(), hand: self.living.equipment[0].copy(), at: some((self.living.body.x, self.living.body.y, self.living.body.z)), worn: self.living.equipment.copy(), name_known: true }
         // Its flags and movement, as `minecraft:flags` and `minecraft:movement` read them, a mob's
         // known movement its motion, `getKnownMovement`, as wind burst's requirement reads its fall
         // (CAL-259).
@@ -44404,6 +44486,9 @@ impl Mob {
                 return (t.copy(), seed)
             }
         }
+        // A plugin's mob's own, which is its base's where no data pack has it, `Loot.share_table`
+        // (CAL-3389).
+        if let o = self.plugin { return (o.value.loot_table(), seed) }
         let name = type_name(self.species)
         return ("minecraft:entities/{name[10..]}", seed)
     }
@@ -45280,6 +45365,9 @@ impl Mob {
     /// killer's enchantments' `mob_experience` make of it is its level's, `killer_experience`
     /// (CAL-547).
     pub fn experience_reward(mut self) -> i32 {
+        if let o = self.plugin {
+            if let given = o.value.experience { return given }
+        }
         if self.species == CREAKING {
             // A creaking's `xpReward`, 0 (CAL-412).
             return 0
@@ -45349,7 +45437,9 @@ impl Mob {
     /// `random.nextFloat() * 360.0F`, which loading takes back to its saved turn.
     pub fn loaded_turned(lf: LivingFacts, facts: MobFacts, kind: u32, id: i32, seed: i64, tag: JavaHashMap<String, Tag>, lines: mut List<Entry>) -> (Mob, f32)? {
         let Tag.Str(name) = tag["id"] else return none
-        let species = species_named(name) else return none
+        var made_on = species_named(name)
+        if let o = lf.plugin_mobs.find(kind) { made_on = some(o.value.species) }
+        let species = made_on else return none
         var mob = Mob.made(lf, facts, species, kind, id, seed, 0.0, 0.0, 0.0)
         let turn = mob.living.y_head_rot
         if tag.len() == 1 {
@@ -46497,6 +46587,7 @@ impl Mob {
     pub fn saved(self) -> Tag {
         var t = JavaHashMap<String, Tag>()
         self.living.save_into(mut t, type_name(self.species))
+        name_own(mut t, self.plugin)
         self.save_kind(mut t)
         return Tag.Compound(t)
     }
@@ -46506,7 +46597,7 @@ impl Mob {
     pub fn to_save(self) -> SavedMob {
         var rest = JavaHashMap<String, Tag>()
         self.save_kind(mut rest)
-        return SavedMob { species: self.species, living: self.living.to_save(), rest: rest }
+        return SavedMob { species: self.species, plugin: self.plugin.copy(), living: self.living.to_save(), rest: rest }
     }
 
     // What `saved` says it saves after what every living entity does.
@@ -47012,9 +47103,16 @@ impl Mob {
     }
 }
 
+// Names its plugin's type in place of its base's where `t` names one at all (CAL-3389).
+fn name_own(t: mut JavaHashMap<String, Tag>, of_plugin: Shared<PluginMob>?) {
+    let o = of_plugin else return
+    if t.contains("id") { t.insert(String("id"), Tag.Str(o.value.name.copy())) }
+}
+
 /// What a mob's saved with, as it was in one tick, for any thread to put together (CAL-1781).
 pub struct SavedMob {
     species: i32
+    plugin: Shared<PluginMob>?
     living: SavedLiving
     // Its kind's own, by the names they're saved under.
     pub rest: JavaHashMap<String, Tag>
@@ -47025,6 +47123,7 @@ impl SavedMob {
     pub fn to_tag(self) -> Tag {
         var t = JavaHashMap<String, Tag>()
         self.living.save_into(mut t, type_name(self.species))
+        name_own(mut t, self.plugin)
         for (key, value) in self.rest {
             t.insert(key.copy(), value.copy())
         }

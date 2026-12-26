@@ -1,0 +1,706 @@
+/// Checks mobs a plugin makes on vanilla's (CAL-3389), on a live server, natively and on Wasmtime.
+/// One with a health, a size, a name and drops of its own is spawned by the plugin and by `/summon`,
+/// and a vanilla client is shown its base, with no word of the plugin's type's number. Selectors tell
+/// it from its base, by type and by tag, a tag a data pack adds it to alone too. It drops its own loot
+/// table where a data pack has one and its base's where none does. Saved and loaded it's what it was.
+/// Lightning doesn't turn one made on a pig into a piglin, and on peaceful it's refused as its base
+/// is. A server with one that says nothing of its own is, beside a twin with a zombie in its place,
+/// the same in every entity's place, ID and UUID, tick for tick. A recording of them fighting
+/// plays back the same on one worker and on four.
+module test.plugin_mobs
+
+import nbt.tag.{Tag}
+import pack.repository.{Setup as PackSetup}
+import plugin.abi_v1.{REGISTRY_ENTITY_TYPE, STATUS_DENIED}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import plugin.wasm_sidecar.{locate}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundSystemChat}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import server.i18n.{Locale}
+import server.link.{Link}
+import server.log.{Entry}
+import server.network.{Network}
+import std.env.{variable}
+import std.fs.{copy_dir_all, current_dir, make_dir_all, remove_dir_all, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers, workers}
+import std.process.{Command, current_exe}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
+import storage.region.{RegionFile}
+import storage.regions.{read_root}
+import storage.symlinks.{AllowList}
+import test.support.hostile.{Rig, answer, load_vanilla_data, load_vanilla_data_for, open_server_on, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+import world.entity_facts.{AMBIENT, MONSTER}
+import world.modes.{Difficulty, GameType}
+import world.pos.{ChunkPos}
+
+const ID: str = "brutes"
+// Where every server's new entities' seeds start.
+const SEEDS: i64 = 7919
+
+const BRUTES: str = ##"
+import calcite.{AbiError, BlockBox, Entity, GOAL_SELECTOR_GOALS, GlobalCtx, REGISTRY_ENTITY_TYPE, RegionCtx, RegistryEntry, Vec3}
+import calcite.attrs.{command, entity, on, plugin}
+import calcite.kit.{Event, Part, Text}
+
+@plugin(id: "brutes", name: "Brutes", version: "1.0.0", api: "1.20")
+pub struct Brutes {
+    brute: Brute
+    plain: Plain
+    archer: Archer
+    crawler: Crawler
+    heifer: Heifer
+    hog: Hog
+    moth: Moth
+    edits: Edits
+    spawn: Spawn
+    look: Look
+    low: Low
+    abort: Abort
+}
+
+@entity("brutes:brute")
+pub struct Brute {
+    pub mob: String = #"{base:'minecraft:zombie',attributes:{'minecraft:max_health':100.0d,'minecraft:scale':2.0d,'minecraft:knockback_resistance':0.5d},experience:40,name:'Brute'}"#
+}
+
+@entity("brutes:plain")
+pub struct Plain {
+    pub mob: String = #"{base:'minecraft:zombie'}"#
+}
+
+@entity("brutes:archer")
+pub struct Archer {
+    pub mob: String = #"{base:'minecraft:skeleton'}"#
+}
+
+@entity("brutes:crawler")
+pub struct Crawler {
+    pub mob: String = #"{base:'minecraft:spider'}"#
+}
+
+@entity("brutes:heifer")
+pub struct Heifer {
+    pub mob: String = #"{base:'minecraft:cow'}"#
+}
+
+@entity("brutes:hog")
+pub struct Hog {
+    pub mob: String = #"{base:'minecraft:pig'}"#
+}
+
+@entity("brutes:moth")
+pub struct Moth {
+    pub category: String = "ambient"
+    pub mob: String = #"{base:'minecraft:pig'}"#
+}
+
+// Cows take no wheat, which heifers still do.
+pub struct Edits {}
+
+impl Part for Edits {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.goal_remove(String("minecraft:cow"), GOAL_SELECTOR_GOALS, String("TemptGoal"), -1)
+    }
+}
+
+@command("spawn")
+pub fn spawn(ctx: RegionCtx, at: Vec3) -> Text {
+    let world = ctx.world_by_name("minecraft:overworld")!
+    let kind = ctx.id_resolve(REGISTRY_ENTITY_TYPE, "brutes:brute")!
+    return Text.plain(match ctx.entity_spawn(world, kind, at, []) {
+        ok(_) => "spawned",
+        err(e) => "refused {e.code}",
+    })
+}
+
+// The types in the box about `at`, a snapshot's `kind` by its name.
+@command("look")
+pub fn look(ctx: RegionCtx, at: Vec3) -> Text {
+    let world = ctx.world_by_name("minecraft:overworld")!
+    let (x, y, z) = (i32.saturate(at.x), i32.saturate(at.y), i32.saturate(at.z))
+    var kinds = List<String>()
+    for near in ctx.entities_in_box(world, BlockBox { min_x: x - 1, min_y: y - 1, min_z: z - 1, max_x: x + 1, max_y: y + 1, max_z: z + 1 })! {
+        kinds.push(ctx.id_name(RegistryEntry { raw: near.kind })!)
+    }
+    return Text.plain("spawned here: {kinds.join(", ")}")
+}
+
+// No crawler spawns high up.
+@on("entity_spawn")
+pub fn low(ctx: RegionCtx, e: Event) ! AbiError {
+    let raw = e.get<u64>("entity") else return
+    let seen = try ctx.entity_snapshot(Entity { raw: raw })
+    if seen.y > -40.0 and (try ctx.id_name(RegistryEntry { raw: seen.kind })) == "brutes:crawler" { try Event.cancel(ctx, true) }
+}
+
+@command("abort")
+pub fn abort(_ctx: GlobalCtx) -> Text {
+    panic("asked to")
+}
+"##
+
+fn check(okay: bool, reason: String) {
+    if not okay { panic(reason) }
+}
+
+fn wasmtime() -> bool {
+    var notes = List<String>()
+    return match locate(none, true, join(current_dir()!, "cache"), mut notes) {
+        ok(_) => true,
+        err(_) => {
+            if variable("CI") != none { panic("missing Wasmtime") }
+            false
+        },
+    }
+}
+
+// A host for a copy of the plugin in `dir` of its own, `name`, as a native library binds to one host
+// in a process.
+fn host_for(dir: String, name: String, wasm: bool, replays: bool = false) -> PluginHost {
+    let plugins = join(dir.copy(), "plugins-{name}")
+    copy_dir_all(join(dir.copy(), "plugins"), plugins.copy())!
+    var settings = Settings { dir: plugins, cache: join(dir.copy(), "cache-{name}"), reports: join(dir.copy(), "reports-{name}"), universe: join(dir.copy(), "universe-{name}"), trusted: [String(ID)], fault_limit: 5, replays: replays }
+    settings.budgets.tick_ms = 5000
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    return host
+}
+
+// A server on the world `name` in `dir`, made anew where `wipe`, with the plugin, and with the data
+// packs in `dir`'s `packs` where `packs`.
+fn started(dir: String, name: String, wipe: bool, wasm: bool, record: bool = false, packs: bool = false) -> Rig {
+    let (loaded, host) = load_vanilla_data_for(host_for(dir.copy(), "{name}-{wipe}", wasm))
+    var vanilla = loaded
+    let on = DataPacks { enabled: [String("vanilla")], disabled: [] }
+    if packs {
+        vanilla.world.packs_setup = some(PackSetup { datapacks: join(dir.copy(), "packs"), make: true, safe: false, init: true, features: VANILLA_FEATURES, config: on.copy() })
+        vanilla.world.allow = some(AllowList.nothing())
+    }
+    let net = Net.new()!
+    var server = open_server_on(vanilla, if record { Link.record(net) } else { Link.live(net) }, join(dir, "world-{name}"), wipe)
+    server.seed_entities_from(SEEDS)
+    server.install_plugins(host)
+    if packs {
+        server.set_level(some(LevelData.new_world(String("brutes"), GameType.Creative, Difficulty.Normal, false, on, VANILLA_FEATURES)), String("brutes"), String("calcite"))
+        server.find_packs_at_start()
+    }
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+fn prepare(rig: mut Rig) {
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "time set midnight", "difficulty normal", "forceload add 0 0"] {
+        rig.console(String(c))
+    }
+    rig.tick_n(20)
+}
+
+// What the plugin tells the player `at` who runs `line`.
+fn ask(rig: mut Rig, at: usize, line: String) -> String {
+    rig.clients[at].command_packets = some([])
+    rig.send(at, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
+    for _ in 0..400 {
+        rig.tick()
+        var told: String? = none
+        if let packets = mut rig.clients[at].command_packets {
+            while let (name, body) = packets.pop() {
+                if name == "system_chat" {
+                    var r = Reader.new(body)
+                    let line_told = ClientboundSystemChat.read(mut r)!.content.to_json()
+                    if line_told.contains("spawned") or line_told.contains("refused") { told = some(line_told) }
+                }
+            }
+        }
+        if let t = told { return t }
+    }
+    panic("no answer to {line}")
+}
+
+// How many entities the selector `s` finds.
+fn count(rig: mut Rig, s: str) -> i32 {
+    let said = answer(mut rig, "execute if entity {s}")
+    let at = said.find("Count: ") else return 0
+    return i32.parse(said[at + 7..].trim().copy()) ?? panic("{s}: {said}")
+}
+
+// Every mob of the overworld as the test compares it: its place, ID and UUID, and its type, a plain
+// one's as a zombie's.
+fn mobs(rig: mut Rig) -> List<String> {
+    return mobs_of(mut rig.server)
+}
+
+fn mobs_of(server: mut Network) -> List<String> {
+    var out = server.mob_snapshot_for_test(0)
+    for (p, _, _, _, _) in server.entity_turns(0) {
+        let kind = if p.kind == "brutes:plain" { String("minecraft:zombie") } else { p.kind.copy() }
+        out.push("{p.id} {kind} {p.uuid} {p.x} {p.y} {p.z}")
+    }
+    return out
+}
+
+// The type each `add_entity` the client `at` was sent names, by the entity's ID.
+fn added(rig: Rig, at: usize) -> Map<i32, i32> {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var out = Map<i32, i32>()
+    let sent = rig.clients[at].play_bytes else return out
+    for (packet_id, body) in sent {
+        if names[usize.wrap(packet_id)] != "add_entity" { continue }
+        var r = Reader.new(body.copy())
+        let id = r.varint()!
+        _ = r.uuid()!
+        out.insert(id, r.varint()!)
+    }
+    return out
+}
+
+fn height_of(rig: Rig, kind: str) -> f64 {
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        if p.kind == kind { return p.y }
+    }
+    panic("no {kind}")
+}
+
+fn id_of(rig: Rig, kind: str) -> i32 {
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        if p.kind == kind { return p.id }
+    }
+    panic("no {kind}")
+}
+
+// The saved entities of the chunk at 0, 0 of the world in `folder`.
+fn saved(folder: String) -> List<JavaHashMap<String, Tag>> {
+    let stored = join(folder, "dim0/entities")
+    var lines = List<Entry>()
+    let region = RegionFile.open(join(stored.copy(), "r.0.0.mca"), stored, mut lines)!
+    let bytes = region.read(ChunkPos { x: 0, z: 0 }, mut lines)! ?? panic("no entity chunk at 0, 0")
+    let Tag.Compound(root) = read_root(bytes)! else panic("the entity chunk isn't a compound")
+    let Tag.List(list) = root["Entities"] else panic("no Entities")
+    var out = List<JavaHashMap<String, Tag>>()
+    for e in list {
+        if let Tag.Compound(m) = e { out.push(m.copy()) }
+    }
+    return out
+}
+
+// A data pack in `packs` with a loot table for the brute alone, a tag of it alone, and the plain one
+// in one of vanilla's.
+fn data_pack(packs: String) {
+    let pack = join(packs, "own")
+    for folder in ["data/brutes/loot_table/entities", "data/brutes/tags/entity_type", "data/minecraft/tags/entity_type"] { make_dir_all(join(pack.copy(), String(folder)))! }
+    write_text(join(pack.copy(), "pack.mcmeta"), #"{"pack":{"description":"own","min_format":129,"max_format":129}}"#)!
+    write_text(join(pack.copy(), "data/brutes/loot_table/entities/brute.json"), #"{"type":"minecraft:entity","pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]}"#)!
+    write_text(join(pack.copy(), "data/brutes/tags/entity_type/bosses.json"), #"{"values":["brutes:brute"]}"#)!
+    write_text(join(pack.copy(), "data/minecraft/tags/entity_type/fall_damage_immune.json"), #"{"values":["brutes:plain"]}"#)!
+    write_text(join(pack, "data/minecraft/tags/entity_type/powder_snow_walkable_mobs.json"), #"{"values":["cow"]}"#)!
+}
+
+fn shown_and_found(dir: String, wasm: bool) {
+    data_pack(join(dir.copy(), "packs"))
+    var rig = started(dir.copy(), "a", true, wasm, packs: true)
+    prepare(mut rig)
+    rig.console("reload")
+    rig.tick_n(20)
+    let steve = rig.configure(String("Steve"))
+    rig.clients[steve].play_bytes = some([])
+    rig.finish_join(steve)
+    rig.console("op Steve")
+    rig.console("gamemode spectator Steve")
+    rig.console("tp Steve 8.5 -58 8.5")
+    rig.tick_n(5)
+
+    // Spawned by the plugin, and by `/summon` beside its base.
+    let said = ask(mut rig, steve, String("spawn 4.5 -60 4.5"))
+    rig.tick_n(5)
+    check(said.contains("spawned") and count(mut rig, "@e[type=brutes:brute]") == 1, "the plugin's spawn: {said}, {mobs(mut rig)}")
+    rig.console("kill @e[type=brutes:brute]")
+    rig.tick_n(25)
+    rig.console("kill @e[type=item]")
+    rig.console("kill @e[type=experience_orb]")
+    let summoned = answer(mut rig, "summon brutes:brute 4.5 -60 4.5 \{NoAI:1b,Tags:[\"one\"]\}")
+    check(summoned.contains("Brute"), "its name: {summoned}")
+    rig.console("summon zombie 10.5 -60 4.5 \{NoAI:1b\}")
+    rig.console("summon brutes:hog 4.5 -60 10.5 \{NoAI:1b\}")
+    rig.tick_n(5)
+
+    // Told from its base, by type and by tag.
+    check(count(mut rig, "@e[type=zombie]") == 1, "the zombies: {mobs(mut rig)}")
+    check(count(mut rig, "@e[type=brutes:brute]") == 1 and count(mut rig, "@e[type=!brutes:brute,type=!player]") == 2, "the brutes")
+    check(count(mut rig, "@e[type=#zombies]") == 2, "what's in its base's tag: {count(mut rig, "@e[type=#zombies]")}")
+    check(count(mut rig, "@e[type=#brutes:bosses]") == 1 and count(mut rig, "@e[type=#brutes:bosses,tag=one]") == 1, "what's in its own tag alone")
+    check(count(mut rig, "@e[type=pig]") == 0, "no pig")
+
+    // Plugins read and hear of it by its own type.
+    let near = ask(mut rig, steve, String("look 4 -60 4"))
+    check(near.contains("brutes:brute") and not near.contains("zombie"), "what a plugin reads: {near}")
+    rig.console("summon brutes:crawler 12.5 -30 12.5 \{NoGravity:1b,NoAI:1b\}")
+    rig.console("summon spider 12.5 -30 4.5 \{NoGravity:1b,NoAI:1b\}")
+    rig.tick_n(5)
+    check(count(mut rig, "@e[type=brutes:crawler]") == 0 and count(mut rig, "@e[type=spider]") == 1, "what a handler refused: {mobs(mut rig)}")
+    rig.console("kill @e[type=spider]")
+
+    // Its own health and size, its base's else.
+    let brute = id_of(rig, "brutes:brute")
+    let health = answer(mut rig, "data get entity @e[type=brutes:brute,limit=1] Health")
+    check(health.contains("100.0"), "its health: {health}")
+    let scale = answer(mut rig, "attribute @e[type=brutes:brute,limit=1] scale get")
+    check(scale.contains("2.0"), "its scale: {scale}")
+    let armor = answer(mut rig, "attribute @e[type=brutes:brute,limit=1] armor base get")
+    check(armor.contains("2.0"), "its base's armor: {armor}")
+
+    // A vanilla client is shown its base.
+    let kinds = added(rig, steve)
+    let zombie = rig.server.entity_type_for_test("minecraft:zombie")
+    let custom = rig.server.driver.value!.host.bindings.custom.value.copy()
+    let vanilla = i32.wrap(custom.base(REGISTRY_ENTITY_TYPE))
+    check(kinds.get(brute) == some(zombie), "shown as {kinds.get(brute)}, not {zombie}")
+    check(kinds.get(id_of(rig, "brutes:hog")) == some(rig.server.entity_type_for_test("minecraft:pig")), "the hog's base")
+    for (id, kind) in kinds { check(kind < vanilla, "{id} shown as the plugin's {kind}") }
+
+    // Nor is the client told of the plugin's types in a tag.
+    rig.clients[steve].tag_packets = some([])
+    rig.console("reload")
+    rig.tick_n(20)
+    let tags = rig.clients[steve].tag_packets.copy()!
+    check(tags.any(|t| t.registries.any(|r| r.registry.to_string() == "minecraft:entity_type" and r.tags.len() > 20)), "no entity type tags after /reload")
+    for t in tags {
+        for r in t.registries {
+            if r.registry.to_string() != "minecraft:entity_type" { continue }
+            for named in r.tags { check(not named.ids.any(|id| id >= vanilla), "{named.name.to_string()} is sent with {named.ids}") }
+        }
+    }
+    check(count(mut rig, "@e[type=#zombies]") == 2 and count(mut rig, "@e[type=#brutes:bosses]") == 1, "the tags after /reload")
+
+    // Lightning leaves the hog a hog.
+    rig.console("summon lightning_bolt 4.5 -60 10.5")
+    rig.tick_n(10)
+    check(count(mut rig, "@e[type=zombified_piglin]") == 0 and count(mut rig, "@e[type=brutes:hog]") == 1, "the bolt: {mobs(mut rig)}")
+
+    // Nor does water make it a drowned, as it does its base.
+    rig.console("fill 1 -61 1 5 -57 5 glass")
+    rig.console("fill 2 -60 2 4 -58 4 water")
+    for kind in ["brutes:plain", "zombie"] { rig.console("summon {kind} 3.5 -60 3.5 \{DrownedConversionTime:5\}") }
+    rig.tick_n(20)
+    check(count(mut rig, "@e[type=drowned]") == 1 and count(mut rig, "@e[type=brutes:plain]") == 1, "in water: {mobs(mut rig)}")
+    rig.console("fill 1 -60 1 5 -57 5 air")
+    rig.console("fill 1 -61 1 5 -61 5 grass_block")
+    rig.console("kill @e[type=drowned]")
+    rig.console("kill @e[type=brutes:plain]")
+
+    // One that a pack has in a tag its base isn't in, from the moment it's made.
+    for (kind, z) in [("brutes:plain", 4), ("zombie", 12)] { rig.console("summon {kind} 12.5 -48 {z}.5 \{Tags:[\"fell\"]\}") }
+    rig.tick_n(60)
+    check(count(mut rig, "@e[type=brutes:plain,tag=fell,nbt=\{Health:20.0f\}]") == 1 and count(mut rig, "@e[type=zombie,tag=fell,nbt=!\{Health:20.0f\}]") == 1, "fallen: {mobs(mut rig)}")
+    rig.console("kill @e[tag=fell]")
+    rig.tick_n(25)
+    rig.console("kill @e[type=item]")
+
+    // A pack's tag of what walks on powder snow holds for vanilla's mobs past their first tick.
+    rig.console("fill 1 -61 1 7 -57 3 glass")
+    for (kind, x) in [("cow", 2), ("pig", 6)] {
+        rig.console("fill {x} -60 2 {x} -59 2 powder_snow")
+        rig.console("fill {x} -58 2 {x} -57 2 air")
+        rig.console("summon {kind} {x}.5 -58 2.5")
+    }
+    rig.tick_n(60)
+    check(height_of(rig, "minecraft:cow") == -58.0 and height_of(rig, "minecraft:pig") < -58.5, "on powder snow: {mobs(mut rig)}")
+    rig.console("fill 1 -60 1 7 -57 3 air")
+    rig.console("fill 1 -61 1 7 -61 3 grass_block")
+    rig.console("kill @e[type=cow]")
+    rig.console("kill @e[type=pig]")
+    rig.tick_n(25)
+    rig.console("kill @e[type=item]")
+
+    // What a plugin changes of its base's goals isn't changed of it.
+    for (kind, x) in [("brutes:heifer", 2), ("cow", 6)] { rig.console("summon {kind} {x}.5 -60 13.5 \{NoAI:1b\}") }
+    rig.tick()
+    let (heifer, cow) = (id_of(rig, "brutes:heifer"), id_of(rig, "minecraft:cow"))
+    let (its, _, _) = rig.server.mob_goals_for_test(0, heifer)
+    let (cows, _, _) = rig.server.mob_goals_for_test(0, cow)
+    check(cows.edited() and not its.edited(), "its goals: {its.signature()}, a cow's: {cows.signature()}")
+    rig.console("kill @e[type=brutes:heifer]")
+    rig.console("kill @e[type=cow]")
+    rig.tick_n(25)
+
+    // It mates with its own type alone, so not with its base where there's no other, and its baby is
+    // one of them.
+    for (kind, x) in [("brutes:heifer", 2), ("cow", 4)] { rig.console("summon {kind} {x}.5 -60 13.5 \{InLove:600\}") }
+    rig.tick_n(200)
+    check(count(mut rig, "@e[type=brutes:heifer]") == 1 and count(mut rig, "@e[type=cow]") == 1, "bred with its base: {mobs(mut rig)}")
+    rig.console("kill @e[type=brutes:heifer]")
+    rig.console("kill @e[type=cow]")
+    rig.tick_n(25)
+    for (kind, x) in [("brutes:heifer", 1), ("brutes:heifer", 3), ("cow", 5)] { rig.console("summon {kind} {x}.5 -60 13.5 \{InLove:600\}") }
+    for _ in 0..400 {
+        rig.tick()
+        if count(mut rig, "@e[type=brutes:heifer]") + count(mut rig, "@e[type=cow]") > 3 { break }
+    }
+    check(count(mut rig, "@e[type=brutes:heifer]") == 3 and count(mut rig, "@e[type=cow]") == 1, "bred: {mobs(mut rig)}")
+    rig.console("kill @e[type=brutes:heifer]")
+    rig.console("kill @e[type=cow]")
+    rig.tick_n(25)
+
+    // Its own drops, and its base's for one without, and its own experience where a player kills it.
+    rig.console("kill @e[type=experience_orb]")
+    rig.console("damage @e[type=brutes:brute,limit=1] 1000 player_attack by Steve")
+    rig.tick_n(25)
+    check(count(mut rig, "@e[type=experience_orb,nbt=\{Value:37s\}]") == 1 and count(mut rig, "@e[type=experience_orb,nbt=\{Value:3s\}]") == 1, "its experience: {mobs(mut rig)}")
+    check(count(mut rig, "@e[type=item,nbt=\{Item:\{id:\"minecraft:diamond\"\}\}]") == 1, "its own loot: {mobs(mut rig)}")
+    rig.console("kill @e[type=brutes:hog]")
+    rig.tick_n(25)
+    check(count(mut rig, "@e[type=item,nbt=\{Item:\{id:\"minecraft:cooked_porkchop\"\}\}]") + count(mut rig, "@e[type=item,nbt=\{Item:\{id:\"minecraft:porkchop\"\}\}]") == 1, "its base's loot: {mobs(mut rig)}")
+
+    // On peaceful it's refused as its base is, and gone as its base is.
+    rig.console("summon brutes:brute 4.5 -60 4.5")
+    let resists = answer(mut rig, "attribute @e[type=brutes:brute,limit=1] knockback_resistance get")
+    check(resists.ends_with(" 0.5"), "its own under a spawn's random bonus: {resists}")
+    rig.console("summon brutes:heifer 6.5 -60 4.5")
+    rig.console("difficulty peaceful")
+    rig.tick_n(5)
+    check(count(mut rig, "@e[type=brutes:brute]") == 0 and count(mut rig, "@e[type=brutes:heifer]") == 1, "on peaceful: {mobs(mut rig)}")
+    let refused = ask(mut rig, steve, String("spawn 4.5 -60 4.5"))
+    check(refused.contains("refused {STATUS_DENIED}"), "spawned on peaceful: {refused}")
+    rig.console("difficulty normal")
+
+    // Saved by its own name, and loaded as it was.
+    rig.console("summon brutes:brute 4.5 -60 4.5 \{NoAI:1b,Health:63.0f,PersistenceRequired:1b\}")
+    rig.console("summon brutes:archer 8.5 -60 4.5 \{NoAI:1b,PersistenceRequired:1b\}")
+    rig.console("summon brutes:crawler 12.5 -60 4.5 \{NoAI:1b,PersistenceRequired:1b\}")
+    rig.tick_n(5)
+    check(count(mut rig, "@e[type=brutes:archer,nbt=\{equipment:\{mainhand:\{id:\"minecraft:bow\"\}\}\}]") == 0, "summoned with data, it holds nothing")
+    let before = rig.server.entity_turns(0).filter(|row| row.0.kind.starts_with("brutes:")).map(|row| "{row.0.kind} {row.0.uuid} {row.0.x} {row.0.z}")
+    stopped(mut rig)
+    let kept = saved(join(dir.copy(), "world-a"))
+    check(kept.any(|m| m["id"] == Tag.Str(String("brutes:brute")) and m["Health"] == Tag.Float(63.0f32)), "saved as {kept.map(|m| Tag.Compound(m.copy()).to_snbt())}")
+    var again = started(dir, "a", false, wasm)
+    again.console("forceload add 0 0")
+    for _ in 0..200 {
+        again.tick()
+        if count(mut again, "@e[type=brutes:brute]") == 1 { break }
+    }
+    let after = again.server.entity_turns(0).filter(|row| row.0.kind.starts_with("brutes:")).map(|row| "{row.0.kind} {row.0.uuid} {row.0.x} {row.0.z}")
+    check(before.len() == 4 and same(before, after), "saved {before}, loaded {after}")
+    let left = answer(mut again, "data get entity @e[type=brutes:brute,limit=1] Health")
+    check(left.contains("63.0"), "its health once loaded: {left}")
+    let most = answer(mut again, "attribute @e[type=brutes:brute,limit=1] max_health get")
+    check(most.contains("100.0"), "its most health once loaded: {most}")
+    stopped(mut again)
+}
+
+fn same(a: List<String>, b: List<String>) -> bool {
+    return a.len() == b.len() and not a.any(|x| not b.contains(x))
+}
+
+// One that says nothing of its own beside vanilla's, in place of a zombie in the twin.
+fn beside_vanilla(dir: String, wasm: bool) {
+    var a = started(dir.copy(), "beside", true, wasm)
+    var b = started(dir, "twin", true, wasm)
+    prepare(mut a)
+    prepare(mut b)
+    for k in 0..24 {
+        let (x, z) = (f64(k % 6) * 2.0 + 1.5, f64(k / 6) * 3.0 + 1.5)
+        let odd = k % 2 == 1
+        a.console("summon {if odd { "brutes:plain" } else { "zombie" }} {x} -60 {z}")
+        b.console("summon zombie {x} -60 {z}")
+    }
+    for c in ["summon iron_golem 8.5 -60 8.5", "summon villager 14.5 -60 14.5", "summon cow 3.5 -60 14.5"] {
+        a.console(String(c))
+        b.console(String(c))
+    }
+    for t in 0..400 {
+        a.tick()
+        b.tick()
+        let (ours, theirs) = (mobs(mut a), mobs(mut b))
+        if ours != theirs {
+            for k in 0..ours.len().min(theirs.len()) { check(ours[k] == theirs[k], "tick {t}: {ours[k]}, beside a zombie {theirs[k]}") }
+            panic("tick {t}: {ours.len()} mobs, beside a zombie {theirs.len()}")
+        }
+    }
+    check(count(mut a, "@e[type=brutes:plain]") > 0 and count(mut b, "@e[type=brutes:plain]") == 0, "the plain ones")
+    stopped(mut a)
+    stopped(mut b)
+}
+
+// Mob caps count one in its type's category, its base's where that says none, and leave out one
+// that's to stay.
+fn capped(dir: String, wasm: bool) {
+    var rig = started(dir, "caps", true, wasm)
+    prepare(mut rig)
+    let steve = rig.configure(String("Steve"))
+    rig.clients[steve].play_bytes = some([])
+    rig.finish_join(steve)
+    for c in ["op Steve", "gamemode creative Steve", "tp Steve 8.5 -60 8.5", "gamerule spawn_monsters false", "gamerule spawn_mobs true", "kill @e[type=!player]"] { rig.console(String(c)) }
+    rig.server.set_record_spawn_state_for_test(true)
+    rig.tick_n(25)
+    let before = rig.server.last_spawn_state_for_test()!.counts
+    check(before[usize.wrap(MONSTER)] == 0 and before[usize.wrap(AMBIENT)] == 0, "counted before: {before}")
+    for x in 0..3 { rig.console("summon brutes:moth {x * 2}.5 -60 4.5 \{NoAI:1b\}") }
+    rig.console("summon brutes:moth 10.5 -60 4.5 \{NoAI:1b,PersistenceRequired:1b\}")
+    for x in 0..2 { rig.console("summon brutes:archer {x * 2}.5 -60 12.5 \{NoAI:1b\}") }
+    rig.console("summon zombie 10.5 -60 12.5 \{NoAI:1b\}")
+    rig.tick_n(3)
+    let counts = rig.server.last_spawn_state_for_test()!.counts
+    check(counts[usize.wrap(AMBIENT)] == 3 and counts[usize.wrap(MONSTER)] == 3, "counted: {counts} of {mobs(mut rig)}")
+    stopped(mut rig)
+}
+
+// One kept through a reload of its plugin and through the plugin being turned off, and gone where the
+// server starts without it, as every entity of a type nobody has.
+fn lasts(dir: String, wasm: bool) {
+    var rig = started(dir.copy(), "kept", true, wasm)
+    prepare(mut rig)
+    let one = "summon brutes:brute 4.5 -60 4.5 \{NoAI:1b,Health:63.0f,PersistenceRequired:1b\}"
+    rig.console(String(one))
+    rig.tick_n(5)
+    let reply = answer(mut rig, "plugin reload brutes")
+    check(reply.contains("ready to reload"), "the reload: {reply}")
+    for _ in 0..2000 {
+        if not rig.server.driver.value!.host.reloading() { break }
+        rig.tick()
+        rig.wait_step()
+    }
+    check(not rig.server.driver.value!.host.reloading(), "the reload never ended")
+    rig.tick_n(5)
+    check(count(mut rig, "@e[type=brutes:brute]") == 1, "after the reload: {mobs(mut rig)}")
+    rig.console("summon brutes:crawler 12.5 -60 4.5 \{NoAI:1b,PersistenceRequired:1b\}")
+    rig.tick_n(5)
+    check(count(mut rig, "@e[type=brutes:crawler]") == 1, "one more after the reload: {mobs(mut rig)}")
+    for _ in 0..5 {
+        rig.console("abort")
+        rig.tick_n(2)
+    }
+    check(not rig.server.driver.value!.host.plugins[0].enabled, "five faults didn't turn the plugin off")
+    rig.console("summon brutes:archer 8.5 -60 4.5 \{NoAI:1b,PersistenceRequired:1b\}")
+    rig.tick_n(20)
+    check(count(mut rig, "@e[type=brutes:brute]") == 1 and count(mut rig, "@e[type=brutes:archer]") == 1, "with the plugin off: {mobs(mut rig)}")
+    let health = answer(mut rig, "attribute @e[type=brutes:brute,limit=1] max_health get")
+    check(health.contains("100.0"), "its most health with the plugin off: {health}")
+    stopped(mut rig)
+
+    let net = Net.new()!
+    let server = open_server_on(load_vanilla_data(), Link.live(net), join(dir, "world-kept"), false)
+    let port = server.listen("127.0.0.1", 0)!
+    var bare = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    bare.console("forceload add 0 0")
+    bare.tick_n(60)
+    let left = mobs(mut bare).filter(|m| m.contains("brutes:"))
+    check(left.is_empty(), "without the plugin: {left}")
+    bare.console("summon zombie 4.5 -60 4.5 \{NoAI:1b,PersistenceRequired:1b\}")
+    bare.tick_n(5)
+    check(count(mut bare, "@e[type=zombie]") == 1, "a zombie without the plugin")
+    stopped(mut bare)
+}
+
+fn fight(dir: String, runtime: String, split: bool) {
+    let wasm = runtime == "wasm"
+    let name = if split { "split" } else { "fight" }
+    var rig = started(dir.copy(), name, true, wasm, record: true)
+    prepare(mut rig)
+    // Where each region's mobs have their turns by themselves, half of them are far off.
+    if split {
+        rig.server.split_entities_for_test()
+        rig.console("forceload add 1024 0")
+        rig.tick_n(20)
+    }
+    for k in 0..12 {
+        let (x, z) = (f64(k % 4) * 3.0 + 1.5 + (if split and k >= 6 { 1024.0 } else { 0.0 }), f64(k / 4) * 4.0 + 1.5)
+        rig.console("summon brutes:{["brute", "archer", "crawler", "plain"][usize.wrap(k % 4)]} {x} -60 {z}")
+    }
+    if split {
+        for c in ["summon iron_golem 1032.5 -60 8.5", "summon zombie 1026.5 -60 2.5"] { rig.console(String(c)) }
+    }
+    for c in ["summon iron_golem 8.5 -60 8.5", "summon iron_golem 2.5 -60 12.5", "summon brutes:heifer 14.5 -60 2.5", "summon wolf 14.5 -60 6.5"] { rig.console(String(c)) }
+    // Someone there is sent what the mobs do, which the replays compare.
+    let steve = rig.join(String("Steve"))
+    rig.console("gamemode spectator Steve")
+    if split {
+        _ = rig.join(String("Alex"))
+        rig.console("gamemode spectator Alex")
+        rig.console("tp Alex 1032.5 -58 8.5")
+    }
+    var width: usize = 0
+    for _ in 0..300 {
+        rig.tick()
+        width = width.max(rig.server.mob_turn_width(0))
+    }
+    check(not split or width > 1, "the mobs never had their turns by region")
+    check(not rig.clients[steve].closed, "Steve left the fight")
+    let ended = mobs(mut rig)
+    _ = rig.server.take_logs()
+    let tape = rig.server.take_log()
+    write(join(dir.copy(), "{name}.inputs"), tape.copy())!
+    stopped(mut rig)
+    let original = unsafe { workers() }
+    for threads in [1usize, 4usize] {
+        set_workers(threads)
+        let (vanilla, host) = load_vanilla_data_for(host_for(dir.copy(), "{name}-{threads}", wasm, true))
+        var replay = open_server_on(vanilla, Link.replay(tape.copy())!, join(dir.copy(), "world-{name}-{threads}"), true, false)
+        if split { replay.split_entities_for_test() }
+        replay.seed_entities_from(SEEDS)
+        replay.install_plugins(host)
+        _ = replay.take_logs()
+        let report = replay.replay_all()
+        check(report.same() and report.compared > 1000, "{runtime} on {threads} workers: {report.to_string()}")
+        let now = mobs_of(mut replay)
+        check(now == ended, "{runtime} on {threads} workers: {now}, live {ended}")
+        if let d = mut replay.driver.value { d.host.shutdown() }
+        println("{runtime}: the {name} on {threads} workers: {report.to_string()}")
+    }
+    set_workers(original)
+}
+
+fn exercise(dir: String, runtime: String) {
+    let wasm = runtime == "wasm"
+    if wasm and not wasmtime() {
+        println("no Wasmtime, skipping it")
+        return
+    }
+    shown_and_found(dir.copy(), wasm)
+    beside_vanilla(dir.copy(), wasm)
+    capped(dir.copy(), wasm)
+    lasts(dir.copy(), wasm)
+    fight(dir.copy(), runtime.copy(), false)
+    fight(dir, runtime.copy(), true)
+    println("{runtime}: spawned, shown, found, dropped, kept, beside vanilla's and played back")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_MOBS_DIR") {
+        exercise(dir, variable("CALCITE_MOBS_RUNTIME") ?? String("native"))
+        return
+    }
+    let prebuilt = variable("CALCITE_MOBS_FIXTURES")
+    let publish = "CALCITE_BUILD_MOBS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, [ID]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            check(build_plugin(dir.copy(), ID, String(BRUTES), "\"commands\", \"events\", \"world_write\", \"registries\", \"providers\"", runtime == "wasm", "1.20"), "building the plugin needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+            remove_dir_all(dir)!
+            continue
+        }
+        // Native libraries stay mapped till the process that loaded them exits, which on Windows
+        // keeps their files.
+        let child = Command.new(current_exe()).arg("plugin_mobs").env("CALCITE_MOBS_DIR", dir.copy()).env("CALCITE_MOBS_RUNTIME", String(runtime)).output()!
+        check(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+        print(child.text())
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}
