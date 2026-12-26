@@ -123,7 +123,7 @@ function ReviewForm({ r, onDone }: { r: ReleaseDetails; onDone: () => Promise<vo
 		const data = new FormData(form);
 		const feedback = String(data.get('feedback') ?? '').trim();
 		void run(async () => {
-			await decide(token, r.sha256, {
+			await decide(token, r, {
 				decision,
 				...(r.entry.port ? { official: data.get('official') === 'on' } : {}),
 				...(feedback ? { feedback } : {}),

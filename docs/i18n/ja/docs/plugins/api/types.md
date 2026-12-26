@@ -613,16 +613,16 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `natural` | 0 | 自然スポーン。 |
+| `natural` | 0 | 自然スポーン。襲撃部隊のパトロール、ファントム、ゾンビの包囲、ネコ、行商人を含みます。 |
 | `spawner` | 1 | スポナーまたはトライアルスポナー。 |
 | `spawn_egg` | 2 | スポーンエッグ。 |
-| `breeding` | 3 | 繁殖。 |
+| `breeding` | 3 | 繁殖や孵化、またはシュルカーやアレイの増殖。 |
 | `command` | 4 | コマンド。 |
 | `plugin` | 5 | プラグイン。 |
-| `chunk_generation` | 6 | チャンク生成。 |
-| `structure` | 7 | 構造物。 |
+| `chunk_generation` | 6 | チャンク生成。その中の構造物を含みます。 |
+| `structure` | 7 | `/place` などでワールドに置かれた構造物。 |
 | `conversion` | 8 | 別のエンティティからの変化。たとえば村人ゾンビの治療。 |
-| `other` | 9 | その他。 |
+| `other` | 9 | その他。ドロップしたアイテム、投射物、落下するブロック、組み立てたゴーレム、襲撃など。 |
 
 ### WorldgenStage
 

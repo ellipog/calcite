@@ -40,7 +40,7 @@ import storage.region.{Compression}
 import storage.regions.{ChunkRead, RegionStorage, encode_tag}
 import storage.chunk.{join_chunk_sections}
 import storage.held.{Contents, Known, PACKED_LIMIT, Room}
-import storage.rescue.{JournalSetup, LiveJournal, LiveProviderJournal, Recovery, RecoveryStores, StoreFor, dimension_of, journal_files, read_journal, recover_shared, recover_through}
+import storage.rescue.{JournalSetup, LiveJournal, LiveProviderJournal, Recovery, RecoveryStores, StoreFor, dimension_of, end_past, forget_ended, journal_files, mark_past, read_journal, recover_shared, recover_through}
 import storage.section_delta.{SectionEntry, SectionResult, SectionState, wire_section_revision}
 import storage.store.{CALL_BOUND_NS, Checkpointed, DimensionStores, InstanceFactory, InstanceRead, JournalReplay, RecordKind, RecordStore, StorageInstance, StoreId, StoreOwners, WorldId}
 import storage.store.{Given, JournalRevision, JournalWrite, NO_ROOM, Prepared, ProviderCheckpoint, ProviderRevision, RevisionRead, RevisionWrite, revision_step}
@@ -143,6 +143,15 @@ impl Provider {
         var (disk, put) = self.take()
         disk.refuses = what.copy()
         put.send(disk)
+    }
+
+    // Whether the call `whole` hangs. It's asked at each call, so it doesn't copy the disk.
+    fn hangs(self, whole: String) -> bool {
+        let (disk, back) = self.take()
+        var put = back
+        let found = disk.hangs == some(whole.copy())
+        put.send(disk)
+        return found
     }
 
     fn corrupt(self, x: i32) -> bool {
@@ -348,7 +357,7 @@ impl MemoryInstance {
         let wait = disk.slow_ns
         put.send(disk)
         if wait > 0 { unsafe { thread.sleep(wait) } }
-        while self.provider.copy_disk().hangs == some(whole.copy()) { unsafe { thread.sleep(1000000) } }
+        while self.provider.hangs(whole) { unsafe { thread.sleep(1000000) } }
         if let why = self.fault { return some(why.copy()) }
         return if refused { some(String("the provider is busy")) } else { none }
     }
@@ -3061,12 +3070,15 @@ fn saver_goes_past_a_call_that_hangs(dir: String) {
         _ = s.provider.calls()
         // The saver looks whether the call is back by itself (CAL-3280), and would log that it ended. Not while it
         // waits for the next batch.
-        s.saving.hold()
+        s.saving.hold_for_test()
         s.provider.let_go()
         var entities = s.stores.take(RecordKind.Entities)!
         var back = List<Entry>()
         told(mut entities, ["ended"], "a call that's back after all", mut back)
-        for x in 1i32..4 { check(s.batch(x, "four").is_empty(), "a save after it logs something") }
+        for x in 1i32..4 {
+            let logged = s.batch(x, "four")
+            check(logged.is_empty(), "a save after it logs {logged}")
+        }
         reads_in(mut entities, 1, "four", "after a call that's back")
         reads_in(mut entities, 20, "once", "after a call that's back")
         check(s.provider.calls().is_empty(), "a provider that ended is asked again")
@@ -3163,7 +3175,7 @@ fn saver_tells_what_had_no_room(dir: String) {
         lines.extend(s.batch(5, "gone too"))
         check(events(lines) == [String("late")] and lines.len() == 1, "while it hangs the log says {lines}")
         // The saver looks whether the call is back by itself (CAL-3280), but not while it waits for this.
-        s.saving.hold()
+        s.saving.hold_for_test()
         s.provider.let_go()
         var entities = s.stores.take(RecordKind.Entities)!
         var back = List<Entry>()
@@ -3215,11 +3227,13 @@ fn the_save_taken_last_stays(dir: String, by_saver: bool) {
     s.provider.hang("save 1")
     if not by_saver { check(not io_save(mut entities, 1, "io last", unsafe { Instant.now() }), "a save whose call hangs counts as saved") }
     for x in (if by_saver { 1i32 } else { 2 })..4 { _ = s.batch(x, "saver") }
-    s.saving.hold()
+    s.saving.hold_for_test()
     s.provider.let_go()
     var lines = List<Entry>()
     told(mut entities, ["ended"], "a call that's back after all", mut lines)
-    check(io_save(mut entities, 2, "io last", unsafe { Instant.now() }) and io_save(mut entities, 3, "io first", early), "a save of an IO thread failed")
+    let began = unsafe { Instant.now() }
+    let saved = (io_save(mut entities, 2, "io last", unsafe { Instant.now() }), io_save(mut entities, 3, "io first", early))
+    check(saved == (true, true), "an IO thread's two saves came to {saved.0} and {saved.1} after {unsafe { Instant.now() }.nanos_since(began) / 1000000} ms")
     let late = if by_saver { 4i32 } else { 1 }
     check(direct.write_batch(RecordKind.Entities, [(at(late), Contents.Nbt(some(nbt_of(at(late), "saver"))))], mut lines, [some(early)]) == [Checkpointed.Saved], "an older save of the saver's failed: {lines}")
     _ = s.batch(5, "beside")
@@ -3611,6 +3625,42 @@ fn stop_without_a_mark(dir: String, ends: bool) {
     check(w.close() == none, "the store doesn't close")
 }
 
+// The saver's journal couldn't be written for long, so the world was saved past it and that's removed
+// (CAL-2984). The store's own goes on: it has the save the provider refused, before and after.
+fn keeps_its_journal_past_the_savers(dir: String) {
+    var w = open_world(dir, String("past-the-savers"))
+    w.save(1, String("taken"))
+    w.provider.refuse(["save"])
+    w.save(1, String("refused"))
+    let rescue = "{w.case}/rescue"
+    write("{rescue}/journal-0.bin", [1u8])!
+    mark_past("{w.case}/world", String("0022"))!
+    var lines = List<Entry>()
+    end_past("{w.case}/world", rescue.copy(), [String("0022")], Locale.En, mut lines)!
+    check(journal_files(rescue.copy(), String("journal")).is_empty() and lines.is_empty(), "the saver's journal is still there: {lines}")
+    check(journal_files(rescue, String("entities-provider-minecraft_overworld")).len() == 1, "the store's journal went with the saver's")
+    w.save(2, String("after"))
+    // Saved since by an autosave, before the next journal has a batch.
+    let level = "{w.case}/world/level.dat"
+    var data = JavaHashMap<String, Tag>()
+    data.insert(String("LevelName"), Tag.Str(String("saved since")))
+    data.insert(String("DataVersion"), Tag.Int(DATA_VERSION))
+    write(level.copy(), gzipped(compound([("Data", Tag.Compound(data))])))!
+    let marked = list("{w.case}/world")!.filter(|f| f.starts_with("rescue-past-"))
+    check(marked.len() == 1 and marked[0].ends_with("-all"), "the store's journal is left with the marks {marked}")
+    let crashed = "{w.case}-crashed"
+    copy_dir_all(w.case.copy(), crashed.copy())!
+    forget_ended("{w.case}/world")
+    check(not list("{w.case}/world")!.any(|f| f.starts_with("rescue-past-")), "the mark stays once a new journal has begun")
+    let after = w.provider.after_a_crash()
+    after.refuse([])
+    let next = next_start(crashed, w.id.world, after, false, "02-00-00", mut lines)
+    check(if let Recovery.Done(_) = next { true } else { false }, "the next start recovers nothing: {lines}")
+    check(after.has(RecordKind.Entities, 1) == some(nbt_of(at(1), String("refused"))) and after.has(RecordKind.Entities, 2) == some(nbt_of(at(2), String("after"))), "the saves the provider refused are lost")
+    w.provider.refuse([])
+    check(w.close() == none, "the store doesn't close")
+}
+
 // The world's `level.dat` with the time `time`, as the saver is handed it.
 fn level_at(time: i64) -> Tag {
     return compound([("LevelName", Tag.Str(String("world"))), ("DataVersion", Tag.Int(DATA_VERSION)), ("Time", Tag.Long(time))])
@@ -3619,6 +3669,7 @@ fn level_at(time: i64) -> Tag {
 pub fn main() {
     let dir = temp_dir()!
     for ends in [false, true] { stop_without_a_mark(dir, ends) }
+    keeps_its_journal_past_the_savers(dir)
     refused_then_taken(dir)
     refused_for_good(dir)
     refused_reads(dir)

@@ -352,6 +352,14 @@ pub struct Scoreboard {
     last: Tag? = none
     dirty: bool = false
     seen: Tag? = none
+    // How many times what's packed may have changed, whether or not that marks it `dirty`: every
+    // change of what `pack` reads counts. And, so it's packed again only after one, how many there
+    // were when it was last saved, and when `peek_save` last looked, with what it gave then.
+    edits: u64 = 0
+    saved_at: u64? = none
+    asked_at: u64? = none
+    peeked_at: u64? = none
+    peeked: Tag? = none
     // How many times a score may have changed, made, set or taken away, by which what's lent a
     // level's loot is made again only after a change (CAL-802).
     changes: u64 = 0
@@ -373,6 +381,12 @@ impl Scoreboard {
     /// How many times a score may have changed so far (CAL-802): the same where none has since.
     pub fn stamp(self) -> u64 {
         return self.changes
+    }
+
+    // It's changed, and is to be saved, `setDirty`.
+    fn edited(mut self) {
+        self.edits += 1
+        self.dirty = true
     }
 
     // The scores or the team of `holder` may have changed.
@@ -821,29 +835,55 @@ impl Scoreboard {
     /// marks it where that isn't what the saved data holds: none where it hasn't changed, or is
     /// what it holds.
     pub fn take_save(mut self) -> Tag? {
-        let now = self.pack()
-        if not self.dirty and self.seen == some(now.copy()) {
+        if self.saved_at == some(self.edits) {
+            return none
+        }
+        self.saved_at = some(self.edits)
+        self.peeked_at = none
+        self.peeked = none
+        let now = some(self.pack())
+        if not self.dirty and self.seen == now {
             return none
         }
         self.dirty = false
-        self.seen = some(now.copy())
-        if self.last == some(now.copy()) {
+        self.seen = now.copy()
+        if self.last == now {
             return none
         }
-        self.last = some(now.copy())
-        return some(now)
+        self.last = now.copy()
+        return now
     }
 
-    /// What `take_save` would save, without marking it saved, for the rescue journal (CAL-1039).
-    pub fn peek_save(self) -> Tag? {
-        let now = self.pack()
-        if not self.dirty and self.seen == some(now.copy()) {
+    /// What `take_save` would save, without marking it saved, for the rescue journal (CAL-1039),
+    /// which asks every few ticks. Cache a pending save on the second request so a scoreboard
+    /// that changes every batch doesn't pay for a copy it won't reuse.
+    pub fn peek_save(mut self) -> Tag? {
+        if self.saved_at == some(self.edits) {
             return none
         }
-        if self.last == some(now.copy()) {
+        if self.peeked_at != some(self.edits) {
+            self.peeked = none
+            let pending = self.unsaved()
+            if pending != none and self.asked_at != some(self.edits) {
+                self.asked_at = some(self.edits)
+                return pending
+            }
+            self.peeked = pending
+            self.peeked_at = some(self.edits)
+        }
+        return self.peeked.copy()
+    }
+
+    // What it packs as now, where that's to be saved.
+    fn unsaved(self) -> Tag? {
+        let now = some(self.pack())
+        if not self.dirty and self.seen == now {
             return none
         }
-        return some(now)
+        if self.last == now {
+            return none
+        }
+        return now
     }
 
     /// Whether the objective `name` is shown in a display slot, so its scores are sent as they
@@ -962,6 +1002,7 @@ impl Scoreboard {
             left = some(t)
         }
         if held {
+            self.edits += 1
             self.leave(name)
         }
         return (scores, left)
@@ -1034,7 +1075,7 @@ impl Scoreboard {
     pub fn add_team(mut self, name: String) {
         self.serials += 1
         self.teams.insert(name.copy(), Team { name: name.copy(), display_name: Tag.Str(name.copy()), prefix: Tag.Str(String()), suffix: Tag.Str(String()), serial: self.serials })
-        self.dirty = true
+        self.edited()
     }
 
     /// `removePlayerTeam` of the team `name` (CAL-165): it taken away, and its players out of it.
@@ -1046,13 +1087,13 @@ impl Scoreboard {
             self.note(p)
         }
         self.changes += 1
-        self.dirty = true
+        self.edited()
     }
 
     /// The team `t` as it's changed, by its name, `onTeamChanged` (CAL-165).
     pub fn change_team(mut self, t: own Team) {
         self.teams.insert(t.name.copy(), t)
-        self.dirty = true
+        self.edited()
     }
 
     /// `addPlayerToTeam` of the holder `player` to the team `team` (CAL-165): out of the team
@@ -1064,7 +1105,7 @@ impl Scoreboard {
         self.team_of.insert(player.copy(), team.copy())
         self.teams[team].players.insert(player.copy())
         self.note(player)
-        self.dirty = true
+        self.edited()
         return left
     }
 
@@ -1078,7 +1119,7 @@ impl Scoreboard {
         }
         self.leave(player)
         self.note(player)
-        self.dirty = true
+        self.edited()
         return some(t)
     }
 
@@ -1128,6 +1169,7 @@ impl Scoreboard {
         if self.scores[holder][objective].locked {
             fail String("commands.trigger.failed.unprimed")
         }
+        self.edits += 1
         self.scores[holder][objective].locked = true
         let before = self.scores[holder][objective].value
         let target = value ?? before.wrapping_add(count)
@@ -1243,7 +1285,7 @@ impl Scoreboard {
     /// display slot shows it.
     pub fn create(mut self, made: Objective) {
         self.add_objective(made)
-        self.dirty = true
+        self.edited()
     }
 
     /// `removeObjective` of the objective `name` (CAL-165): each display slot showing it cleared,
@@ -1279,7 +1321,7 @@ impl Scoreboard {
                 _ = self.scores[h].remove(name)
             }
         }
-        self.dirty = true
+        self.edited()
         return out
     }
 
@@ -1327,7 +1369,7 @@ impl Scoreboard {
                 }
             }
         }
-        self.dirty = true
+        self.edited()
         return out
     }
 
@@ -1357,7 +1399,7 @@ impl Scoreboard {
 
     // `onObjectiveChanged`: the objective as it is now, to the players where it's shown.
     fn objective_changed(mut self, name: String) -> List<Change> {
-        self.dirty = true
+        self.edited()
         var out = List<Change>()
         if self.tracked(name.copy()) {
             out.push(Change.Objective(self.objectives[name].copy(), 2))
@@ -1415,6 +1457,7 @@ impl Scoreboard {
         if self.scores[holder].contains(objective) {
             return false
         }
+        self.edits += 1
         self.scores[holder].insert(objective.copy(), Score())
         return true
     }
@@ -1470,7 +1513,7 @@ impl Scoreboard {
     /// `ScoreAccess.unlock`: the score unlocked, and sent where it's new (CAL-165).
     pub fn unlock(mut self, holder: String, objective: String, fresh: bool) -> List<Change> {
         self.scores[holder][objective].locked = false
-        self.dirty = true
+        self.edited()
         if fresh {
             return self.score_changed(holder, objective)
         }
@@ -1494,7 +1537,7 @@ impl Scoreboard {
         for key in keys {
             self.release_orphan(key)
         }
-        self.dirty = true
+        self.edited()
         if self.any_tracked() {
             out.push(Change.Reset(holder.copy(), none))
         }
@@ -1518,12 +1561,12 @@ impl Scoreboard {
         if self.scores[holder].is_empty() {
             _ = self.scores.remove(holder)
             self.leave(holder)
-            self.dirty = true
+            self.edited()
             if self.any_tracked() {
                 out.push(Change.Reset(holder.copy(), none))
             }
         } else if had {
-            self.dirty = true
+            self.edited()
             if self.tracked(objective.copy()) {
                 out.push(Change.Reset(holder.copy(), some(objective.copy())))
             }
@@ -1533,7 +1576,7 @@ impl Scoreboard {
 
     // `onScoreChanged`: the score, to the players where its objective's shown.
     fn score_changed(mut self, holder: String, objective: String) -> List<Change> {
-        self.dirty = true
+        self.edited()
         var out = List<Change>()
         if self.tracked(objective.copy()) {
             let s = self.scores[holder][objective].copy()
@@ -1575,6 +1618,9 @@ impl Scoreboard {
             if target != before {
                 self.scores[holder][name].value = target
                 changed = true
+            }
+            if changed {
+                self.edits += 1
             }
             if changed and self.tracked(name.copy()) {
                 let s = self.scores[holder][name].copy()

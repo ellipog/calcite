@@ -25,7 +25,7 @@ export const STORE_ES: StoreDict = {
 		layout: 'Diseño',
 		layouts: { list: 'Lista', grid: 'Cuadrícula' },
 		all: 'Todos',
-		facets: { category: 'Categoría', tag: 'Etiquetas', mc: 'Versión de Minecraft', trust: 'Confianza', target: 'Plataforma' },
+		facets: { type: 'Tipo', category: 'Categoría', tag: 'Etiquetas', mc: 'Versión de Minecraft', trust: 'Confianza', target: 'Plataforma' },
 		remove: 'Quitar {label}: {value}',
 		clear: 'Borrar filtros',
 		projects: 'Proyectos',
@@ -38,7 +38,7 @@ export const STORE_ES: StoreDict = {
 	},
 	card: { downloads: 'Descargas', save: 'Guardar', saved: 'Guardado', unsave: 'Quitar de guardados', saveNamed: 'Guardar {name}', more: '+{n} más', less: 'Menos' },
 	clients: { vanilla: 'Cliente vanilla' },
-	port: { unofficial: 'No oficial', confirmed: 'Oficial confirmado' },
+	port: { tag: 'Port de mod', unofficial: 'No oficial', confirmed: 'Oficial confirmado' },
 	byline: 'Plugins y ports de mods de {name}.',
 	badges: {
 		'WASM Sandboxed': 'WASM aislado',
@@ -68,6 +68,7 @@ export const STORE_ES: StoreDict = {
 		dependencies: 'Dependencias: {list}',
 		noClientInstall: 'Sin instalación en el cliente',
 		original: 'Proyecto original',
+		originalBy: 'Mod original: {name}, de {authors}',
 		onHost: '{name} en {host}',
 		authors: 'Autores',
 		maintainers: 'Mantenedores del port',
@@ -134,6 +135,7 @@ export const STORE_ES: StoreDict = {
 		whole_world: 'Llega a todos los jugadores, bloques y entidades desde cualquier llamada',
 		data_folder: 'Lee y escribe una carpeta de plugins, como la que usaba en Java',
 		hold_tick: 'Puede detener el servidor hasta 5 segundos seguidos',
+		web: 'Publica en la dirección del servidor páginas web de un programa de esta máquina',
 		live: 'Lee y cambia al instante el mundo, sus entidades y los jugadores, con memoria propia',
 	},
 	targets: {
@@ -391,7 +393,7 @@ export const STORE_ES: StoreDict = {
 			frame: 'El vídeo supera {w} × {h}',
 		},
 		fields: {
-			kind: 'Tipo',
+			kind: 'Es un port de un mod',
 			id: 'ID del plugin',
 			name: 'Nombre',
 			category: 'Categoría',

@@ -8,5 +8,5 @@ export const dynamic = 'force-dynamic';
 
 export default async function Image({ params }: { params: Promise<{ locale: string; id: string }> }) {
 	const { locale, id } = await params;
-	return projectCard(locale, 'plugins', id);
+	return projectCard(locale, id);
 }

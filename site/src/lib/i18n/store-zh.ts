@@ -25,7 +25,7 @@ export const STORE_ZH: StoreDict = {
 		layout: '布局',
 		layouts: { list: '列表', grid: '网格' },
 		all: '全部',
-		facets: { category: '类别', tag: '标签', mc: 'Minecraft 版本', trust: '信任', target: '平台' },
+		facets: { type: '类型', category: '类别', tag: '标签', mc: 'Minecraft 版本', trust: '信任', target: '平台' },
 		remove: '移除 {label}：{value}',
 		clear: '清除筛选',
 		projects: '项目',
@@ -38,7 +38,7 @@ export const STORE_ZH: StoreDict = {
 	},
 	card: { downloads: '下载次数', save: '收藏', saved: '已收藏', unsave: '取消收藏', saveNamed: '收藏 {name}', more: '还有 {n} 个', less: '收起' },
 	clients: { vanilla: '原版客户端' },
-	port: { unofficial: '非官方', confirmed: '已确认为官方' },
+	port: { tag: '模组移植', unofficial: '非官方', confirmed: '已确认为官方' },
 	byline: '{name} 发布的插件和模组移植。',
 	badges: { 'WASM Sandboxed': 'WASM 沙盒', 'Safe Native Calx': '安全原生 Calx', 'Trusted Native': '受信任原生', 'Verified CI Build': '已验证 CI 构建' },
 	page: {
@@ -63,6 +63,7 @@ export const STORE_ZH: StoreDict = {
 		dependencies: '依赖：{list}',
 		noClientInstall: '客户端无需安装',
 		original: '原项目',
+		originalBy: '原模组：{name}，作者：{authors}',
 		onHost: '{host} 上的 {name}',
 		authors: '作者',
 		maintainers: '移植维护者',
@@ -129,6 +130,7 @@ export const STORE_ZH: StoreDict = {
 		whole_world: '从任何调用中访问所有玩家、方块和实体',
 		data_folder: '读写 plugins 中的一个文件夹，例如它原来的 Java 插件文件夹',
 		hold_tick: '一次最多可让服务器等待 5 秒',
+		web: '在服务器的地址上提供本机程序的网页',
 		live: '在自己的常驻内存中运行，即时读取和更改世界、实体和玩家',
 	},
 	targets: {
@@ -386,7 +388,7 @@ export const STORE_ZH: StoreDict = {
 			frame: '视频大于 {w} × {h}',
 		},
 		fields: {
-			kind: '类型',
+			kind: '这是模组移植',
 			id: '插件 ID',
 			name: '名称',
 			category: '分类',

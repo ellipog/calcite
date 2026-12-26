@@ -25,7 +25,7 @@ export const STORE_NB: StoreDict = {
 		layout: 'Visning',
 		layouts: { list: 'Liste', grid: 'Rutenett' },
 		all: 'Alle',
-		facets: { category: 'Kategori', tag: 'Tagger', mc: 'Minecraft-versjon', trust: 'Tillit', target: 'Plattform' },
+		facets: { type: 'Type', category: 'Kategori', tag: 'Tagger', mc: 'Minecraft-versjon', trust: 'Tillit', target: 'Plattform' },
 		remove: 'Fjern {label} – {value}',
 		clear: 'Fjern filtre',
 		projects: 'Prosjekter',
@@ -38,7 +38,7 @@ export const STORE_NB: StoreDict = {
 	},
 	card: { downloads: 'Nedlastinger', save: 'Lagre', saved: 'Lagret', unsave: 'Fjern fra lagrede', saveNamed: 'Lagre {name}', more: '+{n} til', less: 'Vis færre' },
 	clients: { vanilla: 'Vanilla-klient' },
-	port: { unofficial: 'Uoffisiell', confirmed: 'Bekreftet offisiell' },
+	port: { tag: 'Portert mod', unofficial: 'Uoffisiell', confirmed: 'Bekreftet offisiell' },
 	byline: 'Plugins og porterte mods fra {name}.',
 	badges: { 'WASM Sandboxed': 'WASM i sandbox', 'Safe Native Calx': 'Sikker native Calx', 'Trusted Native': 'Klarert native kode', 'Verified CI Build': 'Verifisert CI-bygg' },
 	page: {
@@ -63,6 +63,7 @@ export const STORE_NB: StoreDict = {
 		dependencies: 'Avhengigheter: {list}',
 		noClientInstall: 'Krever ingen installasjon på klienten',
 		original: 'Opprinnelig prosjekt',
+		originalBy: 'Opprinnelig mod: {name} av {authors}',
 		onHost: '{name} på {host}',
 		authors: 'Utviklere',
 		maintainers: 'Vedlikeholdere av den porterte versjonen',
@@ -129,6 +130,7 @@ export const STORE_NB: StoreDict = {
 		whole_world: 'Når alle spillere, blokker og entiteter fra alle kall',
 		data_folder: 'Leser og skriver én mappe i plugins, for eksempel den gamle Java-mappen',
 		hold_tick: 'Kan holde serveren igjen i opptil 5 sekunder om gangen',
+		web: 'Legger ut nettsider fra et program på denne maskinen på adressen til serveren',
 		live: 'Leser og endrer verdenen, entitetene og spillerne med en gang, med eget minne',
 	},
 	targets: {
@@ -386,7 +388,7 @@ export const STORE_NB: StoreDict = {
 			frame: 'Videoen har høyere oppløsning enn {w} × {h}',
 		},
 		fields: {
-			kind: 'Type',
+			kind: 'Dette er en portert mod',
 			id: 'Plugin-ID',
 			name: 'Navn',
 			category: 'Kategori',

@@ -7,7 +7,7 @@ description: Slik virker plugin-API-et i Calcite, med kallkonvensjon, versjoner,
 
 Generert av tools/gen_plugin_abi.calx fra plugins/api/v1/calcite_v1.toml. Ikke rediger filen for hånd.
 
-Versjon 1.26 fra [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Se [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) for designet (D2274).
+Versjon 1.29 fra [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Se [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) for designet (D2274).
 
 Dette er det stabile, flate ABI-et mellom Calcite og pluginene. Native plugins (som kjører direkte på maskinen) bruker hosttabellen de får gjennom `calcite_v1_bind`. WASM-plugins importerer de samme funksjonene fra modulen `calcite_v1`. Argumentene er enkle C- og WASM-verdier som heltall, flyttall, 64-biters handles, et konteksttoken og par av pekere og lengder som viser til pluginens eget minne.
 
@@ -59,6 +59,7 @@ Dette er det stabile, flate ABI-et mellom Calcite og pluginene. Native plugins (
 | [Resource packs](resource_pack.md) | Pakker en plugin publiserer mens serveren kjører, og adressen en spiller laster hver av dem ned fra. |
 | [Live-instans](live.md) | Det en plugins live-instans kaller. Hver funksjon virker med en gang og ser det de før den gjorde. Posisjoner er i en hvilken som helst lastet chunk i en hvilken som helst verden. Der en av dem tar eller gir en stabel, er det kjøretids-ID-en til itemet som en `u32` i little-endian-format, antallet som en `i32` i little-endian-format, og deretter, når den har noen, komponentendringene som en binær NBT-compound uten navn, en fjernet komponent som `!` og ID-en. Ingen byte er en tom stabel. En komponent som ikke lar seg kode, utelates fra en stabel som gis, og et item som ikke er registrert, gjør den til en tom stabel. En posisjon mer enn 30 000 000 blokker ut langs x eller z, eller 20 000 000 langs y, og NBT med mer enn 496 nivåer er `bad_argument`. Det en annen plugin verner mot plugins med `world_guards_set`, gir `conflict`, eller false der funksjonen sier om noe ble endret. Pluginens egne entiteter og blokker der kan fortsatt endres, men nye kan ikke settes dit. |
 | [Datamappe](data_folder.md) | Én mappe i `plugins/`, lest og skrevet med én gang. Stier er relative til den, med `/` mellom navnene. Et kall som mislykkes, gir `not_found` når filen eller en mappe på veien ikke finnes, `denied` for en sti utenfor mappen eller en systemet nekter, `budget_exceeded` over grensene for kall og byte, og `io_error` for alt annet. `last_error` sier så hvorfor i klartekst. Tiden disse kallene bruker, teller ikke mot pluginens budsjetter. |
+| [Nettsider](web.md) | Stier på serverens egen port der forespørslene går til et program på denne maskinen, og adressen nettleseren til en spiller finner dem på. |
 | [Hendelser](events.md) | Alle hendelser med kontekster og felt. |
 | [Leverandører](providers.md) | Alle utskiftbare spillsystemer og operasjonene deres. |
 | [Typer](types.md) | Enum-typer og minneoppsett for poster som overføres i bolker. |
@@ -149,6 +150,7 @@ Et handle er en `u64` med plassindeksen i bit 0–31, generasjonen til plassen i
 | `live` | 14 | 1.22 | En live-instans: minne som varer mellom pluginens kall, unntatt dem for worldgen og råpakker, og funksjoner som leser og endrer verdenen med en gang. Bare for native plugins. |
 | `feature_types` | 15 | 1.22 | Feature-typer fra pluginen som datapacks kan bruke i verdensgenereringen. Et native-bibliotek i `trusted-plugins` har dette også, men ikke `worldgen`. |
 | `data_folder` | 13 | 1.20 | Én mappe i `plugins/` som en plugin leser og skriver med én gang, for eksempel den den hadde som Java-plugin. |
+| `web` | 16 | 1.28 | Nettsider på serverens egen port, eller på en port driftsansvarlig velger, som et program på denne maskinen svarer på. En server med `plugin-web=false` har den ikke. |
 
 ## Rettigheter {#capabilities}
 
@@ -188,6 +190,7 @@ En plugin ber om rettigheter i `plugin.toml`. Som standard får den alle, unntat
 | `live` | 31 | nei | Ta vare på minne mellom kall, og endre alle verdener, entiteter og spillere med en gang, på servertråden og uten tick-budsjett. En plugin som får dette og ikke er native, eller er bygd med en SDK fra før 1.22, lastes ikke. |
 | `hold_tick` | 30 | nei | Bruke opptil 5 sekunder på en tick, slik kode skrevet for Paper kan, der en annen plugin ville blitt stoppet ved tickbudsjettet sitt. Serveren venter på den, og loggen sier fra når det skjedde. Med `require-trusted-plugins=true` må driftsansvarlig gi rettigheten, eller pluginen må være klarert. |
 | `data_folder` | 29 | nei | Lese og skrive mappen `data_folder` navngir i `plugin.toml`, `plugins/<data_folder>/`, med kall som svarer med én gang. Med `require-trusted-plugins=true` må driftsansvarlig gi rettigheten, eller pluginen må være klarert. |
+| `web` | 32 | nei | Sende nettforespørsler utenfra videre til et program på denne maskinen, som ellers bare kunne nås herfra. |
 
 ### Importer etter rettighet {#imports-by-capability}
 
@@ -201,7 +204,7 @@ Hvis `plugin.wasm` importerer en av disse `calcite_v1`-funksjonene, må pluginen
 | `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities` |
 | `persistence` | `data_read`, `data_write`, `data_remove`, `player_data_read`, `player_data_write` |
 | `messaging` | `event_define`, `event_fire`, `message_send_plugin`, `service_export`, `service_lookup`, `service_call` |
-| `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix`, `player_set_prefix_layer`, `player_open_book`, `inventory_track_virtual`, `inventory_edit_virtual`, `inventory_close_virtual`, `inventory_set_virtual_title`, `player_set_skin`, `player_reset_skin`, `inventory_set_virtual_interactive` |
+| `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix`, `player_set_prefix_layer`, `player_open_book`, `inventory_track_virtual`, `inventory_edit_virtual`, `inventory_close_virtual`, `inventory_set_virtual_title`, `player_set_skin`, `player_reset_skin`, `inventory_set_virtual_interactive`, `player_set_suffix` |
 | `files` | `async_file` |
 | `sqlite` | `async_sql` |
 | `registries` | `registry_register`, `block_states_register`, `recipe_register` |
@@ -223,6 +226,7 @@ Hvis `plugin.wasm` importerer en av disse `calcite_v1`-funksjonene, må pluginen
 | `visibility_control` | `player_visibility_profile`, `player_set_visibility_profile` |
 | `live` | `live_event`, `live_block_get`, `live_blocks_read`, `live_block_set`, `live_block_break`, `live_block_update`, `live_signal`, `live_signal_set`, `live_tick_schedule`, `live_block_entity_read`, `live_block_entity_write`, `live_chunk_state`, `live_worlds`, `live_world`, `live_clip`, `live_collide`, `live_level_event`, `live_destroy_progress`, `live_sound`, `live_particles`, `live_game_event`, `live_explode`, `live_drops`, `live_loot`, `live_light`, `live_biome`, `live_survives`, `live_entities`, `live_entity`, `live_entity_by_uuid`, `live_entity_spawn`, `live_item_spawn`, `live_entity_remove`, `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_set`, `live_entity_read`, `live_entity_write`, `live_entity_kept`, `live_entity_keep`, `live_entity_client`, `live_entity_slot`, `live_entity_hurt`, `live_entity_ride`, `live_entity_riders`, `live_entity_stack`, `live_entity_stack_set`, `live_watchers`, `live_chunk_watchers`, `live_player`, `live_player_stack`, `live_player_stack_set`, `live_player_give`, `live_player_cooldown`, `live_player_grant`, `live_player_stat_add`, `live_player_using`, `live_menu_open`, `live_menu_slots`, `live_menu_slot`, `live_menu_number`, `live_menu_close`, `live_container`, `live_container_read`, `live_container_set`, `live_container_side`, `live_container_may`, `live_tag`, `live_resources`, `live_resource`, `live_item`, `live_burn_time`, `live_act`, `live_stack_encode`, `live_stack_decode`, `live_stack_json`, `live_may_build`, `live_craft`, `live_player_stacks`, `live_block_shape`, `live_block_entity_client`, `live_portal_exit`, `live_entity_effect`, `live_fluid_tick`, `live_scores`, `live_objective_add`, `live_score_set`, `live_player_stat_value`, `live_text_resolve`, `live_entity_level`, `live_entity_box`, `live_entity_seat`, `live_entity_held`, `live_entity_spawn_data`, `live_entity_numbered`, `live_entity_extra`, `live_entity_watch`, `live_block_projectile`, `live_entity_attacked`, `live_entity_event`, `live_tree`, `live_entity_through`, `live_dispense`, `live_entity_block_effects`, `live_may_build_as`, `live_block_boxes`, `live_may_use`, `live_entity_swing`, `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data`, `live_data_fix`, `live_block_placed`, `live_guarded` |
 | `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename` |
+| `web` | `web_route`, `web_url` |
 
 ## Eksporter {#exports}
 

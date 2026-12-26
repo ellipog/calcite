@@ -114,7 +114,7 @@ Calcite は、すべてのパスが次の規則に従うパッケージだけを
 
 ネイティブと WASM のプラグインでは `player_join` またはグローバルの `tick_start` を使えます。成功した呼び出しの変更はティックの前に順番に反映されます。イベントまたは `server_players` からプレイヤーハンドルを取得します。各設定を解除できるのは最後に設定したプラグインだけです。
 
-- `virtual` があれば、`player_set_prefix(player, "[Mod] ")` で署名付きチャットの送信者名とタブ一覧の名前に接頭辞を付け、頭上の名前の上に別のラベルを表示できます。署名対象の本文やチームのルールは変わりません。`""` で解除します。
+- `virtual` があれば、`player_set_prefix(player, "[Mod] ")` で署名付きチャットの送信者名とタブ一覧の名前に接頭辞を付け、頭上の名前の上に別のラベルを表示できます。署名対象の本文やチームのルールは変わりません。`""` で解除します。`player_set_suffix(player, " *")` は同じことを名前の後ろに行い、ラベルでは接頭辞の後に続きます。
 - `world_write` で `team_create("blue")` と `team_format("blue", 9, "[B] ", "!")` を呼び、永続的なチームを作成、設定します。`player_set_team(player, "blue")` で所属を変更し、`""` で脱退します。`team_remove("blue")` はチームを削除します。色は 0 から 15、リセットは -1 です。
 - `player_set_op_level` には `session_op` を要求します。`player_admin` だけでは使えません。`require-trusted-plugins=true` の場合、`ranks` という名前のプラグインには、さらに `plugins/capabilities.toml` の `[plugins.ranks]` に `grant = ["session_op"]` が必要です。`player_set_op_level(player, 0)` は管理者権限を一時停止します。レベル 1 から 4 は実際のコマンド権限を与え、永続的な変更を行うコマンドも実行できるようになります。`player_clear_op_level(player)`、切断、アンロードで `ops.json` の現在のレベルに戻ります。一時的なレベルは保存されません。
 

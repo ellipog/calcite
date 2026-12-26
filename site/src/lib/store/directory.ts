@@ -43,6 +43,7 @@ export const CAPABILITIES = {
 	whole_world: 'trusted',
 	data_folder: 'trusted',
 	hold_tick: 'trusted',
+	web: 'trusted',
 	live: 'trusted',
 } as const;
 export type Capability = keyof typeof CAPABILITIES;
@@ -114,7 +115,7 @@ export interface DirectoryIndex {
 	issued: number;
 	expires: number;
 	releases: { order: number; entry: Entry }[];
-	withdrawn: { order: number; id: string; version: string; sha256: string }[];
+	withdrawn: { order: number; id: string; version: string; sha256: string; by?: 'creator' }[];
 	signature: Signature;
 }
 

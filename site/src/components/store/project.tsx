@@ -5,10 +5,10 @@
 
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
 import { fill } from '@/lib/i18n/store-en';
 import { bundleUrl, type Project, type ProjectRelease } from '@/lib/store/catalogue';
-import { INSTALL_COMMAND, tabPath } from '@/lib/store/config';
+import { INSTALL_COMMAND, STORE_BASE, tabPath } from '@/lib/store/config';
 import { creatorPath, displayName, type Publisher } from '@/lib/store/creators';
 import { CAPABILITIES, listedCapabilities, loadedBadges, mcVersions, runsOn, type ClientMod, type Entry } from '@/lib/store/directory';
 import { date, downloadCount, size } from '@/lib/store/format';
@@ -297,21 +297,22 @@ export function ProjectPage({ project, publisher, description }: { project: Proj
 	const { directory } = listing;
 	const port = release.entry.port;
 	const host = hostOf(port?.project_page);
+	const credit = (mod: ReactNode, authors: string) => d.page.originalBy.split(/(\{\w+\})/).map((s, i) => <Fragment key={i}>{s === '{name}' ? mod : s === '{authors}' ? authors : s}</Fragment>);
 	const trailer = listing.video && <TrailerButton name={project.name} src={listing.video.url} poster={listing.gallery[0]?.url} label={d.page.play} />;
 	return (
 		<article className="project">
 			<div className="project-nav">
 				<Link
 					className="back"
-					href={href(tabPath(project.tab))}
+					href={href(STORE_BASE)}
 					onClick={(e) => {
-						const url = browseUrl(href(tabPath(project.tab)));
+						const url = browseUrl(href(STORE_BASE));
 						if (!url || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
 						e.preventDefault();
 						router.push(url);
 					}}
 				>
-					<Icon name="back" /> {d.tabs[project.tab]}
+					<Icon name="back" /> {d.tabs.plugins}
 				</Link>
 				<SaveButton project={project} saved={saved.has(project.id)} onToggle={() => toggleSaved(project.id)} text />
 			</div>
@@ -327,9 +328,15 @@ export function ProjectPage({ project, publisher, description }: { project: Proj
 					</Link>
 					<span>{downloadCount(d, intl, project.downloads)}</span>
 					{port && (
-						<strong>
-							<StatusText project={project} />
-						</strong>
+						<>
+							<Link className="port-tag" href={href(tabPath('ports'))}>
+								{d.port.tag}
+							</Link>
+							<strong>
+								<StatusText project={project} />
+							</strong>
+							<span>{credit(host ? <Out href={port.project_page}>{port.upstream}</Out> : port.upstream, port.authors.join(', '))}</span>
+						</>
 					)}
 					{httpsUrl(directory.source) && <Out href={directory.source}>{d.page.source}</Out>}
 					{httpsUrl(directory.homepage) && <Out href={directory.homepage}>{d.page.homepage}</Out>}
