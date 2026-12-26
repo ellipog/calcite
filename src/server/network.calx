@@ -6610,6 +6610,9 @@ struct Player {
     /// where no plugin has said (CAL-2835).
     no_spawning: bool = false
     flying_falls: i32 = -1
+    /// Whether a plugin has them leave the items and arrows they walk over, and whether it has them jumping (CAL-2839).
+    no_pickup: bool = false
+    jumps: bool = false
     /// `hurtDir`, which way the last hit that tilted their view came from, off where they faced (CAL-2835).
     hurt_yaw: f32 = 0.0f32
     // The block a plugin lets them through (CAL-2676).
@@ -54045,6 +54048,7 @@ impl Network {
                 var con = self.take_conn(slot) else return
                 if m.contains("sneaking") { self.set_sneaking(mut con, int_or(m, "sneaking", 0) != 0) }
                 if m.contains("sprinting") { self.set_sprinting(mut con, int_or(m, "sprinting", 0) != 0) }
+                if m.contains("jumping") { con.player.jumps = int_or(m, "jumping", 0) != 0 }
                 if m.contains("no_damage_ticks") { con.player.damage_cooldown = int_or(m, "no_damage_ticks", 0).max(0) }
                 if m.contains("last_damage") { con.player.last_hurt = float_field(m, "last_damage", 0.0f32) }
                 if m.contains("arrows") { con.player.entity_data.set(ARROW_COUNT, Value.Number(int_or(m, "arrows", 0).max(0))) }
@@ -54114,6 +54118,7 @@ impl Network {
                         "pose_locked" => con.player.pose_held = n != 0,
                         "needs_sync" => con.player.needs_sync = n != 0,
                         "affects_spawning" => con.player.no_spawning = n == 0,
+                        "picks_up" => con.player.no_pickup = n == 0,
                         "flying_fall_damage" => con.player.flying_falls = clamp(n, -1, 1),
                         "full_regen_every" => con.player.status.full_every = n,
                         "regen_every" => con.player.status.fed_every = n,
@@ -55802,6 +55807,7 @@ impl Network {
                         "view_chunks" => some(Tag.Int(c.player.view_limit)),
                         "simulation_chunks" => some(Tag.Int(c.player.simulation_chosen)),
                         "affects_spawning" => some(Tag.Byte(if c.player.no_spawning { 0 } else { 1 })),
+                        "picks_up" => some(Tag.Byte(if c.player.no_pickup { 0 } else { 1 })),
                         "flying_fall_damage" => some(Tag.Int(c.player.flying_falls)),
                         "full_regen_every" => some(Tag.Int(c.player.status.full_every)),
                         "regen_every" => some(Tag.Int(c.player.status.fed_every)),
@@ -55919,6 +55925,8 @@ impl Network {
         var riders = List<i32>()
         var shared = 0
         var target: i32? = none
+        // Whether it's only one it may have now, `asValidTarget`, and whether that's so on peaceful too, as a dragon's.
+        var (checks_target, on_peaceful) = (false, false)
         var camera: i32? = none
         match who {
             Picked.Player(slot) => {
@@ -55941,6 +55949,7 @@ impl Network {
                 if c.player.in_water { flags.push(Tag.Str("water")) }
                 if c.player.lava > 0.0 { flags.push(Tag.Str("lava")) }
                 if c.player.in_powder_snow { flags.push(Tag.Str("snow")) }
+                if c.player.jumps { flags.push(Tag.Str("jumping")) }
                 if let used = c.player.use_item {
                     out.insert(String("hand"), Tag.Int(if i32(c.player.entity_data.byte(LIVING_FLAGS)) & 2 != 0 { 1 } else { 0 }))
                     out.insert(String("using"), Tag.Int(c.player.use_remaining))
@@ -55989,7 +55998,11 @@ impl Network {
                     out.insert(String("pose"), Tag.Str(pose_word(mob.living.data.number(POSE_ID))))
                     out.insert(String("last_damage"), Tag.Float(mob.living.last_hurt))
                     out.insert(String("no_damage_ticks"), Tag.Int(mob.living.damage_cooldown))
-                    if let (t, _) = mob.target_read() { target = some(t) }
+                    if let (t, checked) = mob.target_read() {
+                        target = some(t)
+                        checks_target = checked
+                        on_peaceful = mob.species == ENDER_DRAGON
+                    }
                     if let (most, least) = mob.living.hurt_by_player { out.insert(String("killer"), Tag.IntArray(Uuid.new(most, least).ints())) }
                     if let used = mob.living.use_item {
                         out.insert(String("hand"), Tag.Int(if i32(mob.living.data.byte(LIVING_FLAGS)) & 2 != 0 { 1 } else { 0 }))
@@ -56020,6 +56033,16 @@ impl Network {
         }
         out.insert(String("flags"), Tag.List(flags))
         if let v = vehicle { if let id = self.uuid_with(dim, v) { out.insert(String("vehicle"), Tag.IntArray(id.ints())) } }
+        if checks_target {
+            if let t = target {
+                if let slot = self.player_slot_in(dim, t) {
+                    if let cx = self.connections[slot] {
+                        let c = cx.value else panic("empty conn")
+                        if not self.targetable(c, on_peaceful) { target = none }
+                    }
+                }
+            }
+        }
         if let t = target { if let id = self.uuid_with(dim, t) { out.insert(String("target"), Tag.IntArray(id.ints())) } }
         if let c = camera { if let id = self.uuid_with(dim, c) { out.insert(String("camera"), Tag.IntArray(id.ints())) } }
         if not riders.is_empty() {
@@ -108172,6 +108195,7 @@ impl Network {
     // `follower_of` has them.
     fn player_as_target(self, c: Connection) -> Follower {
         let pose = c.player.entity_data.number(POSE_ID)
+        let alive_enemy = c.player.mode != GameType.Spectator and c.player.entity_data.float(HEALTH) > 0.0f32 and not c.player.abilities.invulnerable and not invulnerable_entity(c.player)
         return Follower {
             id: c.player.entity_id,
             invulnerable: invulnerable_entity(c.player),
@@ -108183,7 +108207,8 @@ impl Network {
             spectator: c.player.mode == GameType.Spectator,
             dead: c.player.entity_data.float(HEALTH) <= 0.0f32,
             uuid: match c.profile { some(p) => some((p.id.most, p.id.least)), none => none },
-            enemy: c.player.mode != GameType.Spectator and c.player.entity_data.float(HEALTH) > 0.0f32 and not c.player.abilities.invulnerable and not invulnerable_entity(c.player) and self.difficulty_in(c.player.dim) != Difficulty.Peaceful,
+            enemy: alive_enemy and self.difficulty_in(c.player.dim) != Difficulty.Peaceful,
+            seen_as_enemy: alive_enemy,
             creative: c.player.mode == GameType.Creative,
         }
     }
@@ -118802,6 +118827,7 @@ impl Network {
         let asked = not self.levels[d].guards_idle(ACT_PICK_UP)
         let asks_arrows = self.plugins_listen(EVENT_ARROW_PICKUP)
         for id in found {
+            if con.player.no_pickup and not orbs.contains(id) and not mobs.contains(id) { continue }
             if asked and not orbs.contains(id) and not mobs.contains(id) {
                 if let (x, y, z) = self.entities[d]!.value!.list.place(id) {
                     if self.kept_from(con, ACT_PICK_UP, mth_floor(x), mth_floor(y), mth_floor(z)) { continue }
@@ -160143,9 +160169,9 @@ impl Network {
     }
 
     // `asValidTarget` of the player of `c`, as `valid_target_now` has a player: not in creative or
-    // spectator mode, not on peaceful, alive and not invulnerable.
-    fn targetable(self, c: Connection) -> bool {
-        return c.player.mode != GameType.Creative and c.player.mode != GameType.Spectator and self.difficulty_in(c.player.dim) != Difficulty.Peaceful and c.player.entity_data.float(HEALTH) > 0.0f32 and not c.player.abilities.invulnerable and not invulnerable_entity(c.player)
+    // spectator mode, not on peaceful unless `on_peaceful`, alive and not invulnerable.
+    fn targetable(self, c: Connection, on_peaceful: bool = false) -> bool {
+        return c.player.mode != GameType.Creative and c.player.mode != GameType.Spectator and (on_peaceful or self.difficulty_in(c.player.dim) != Difficulty.Peaceful) and c.player.entity_data.float(HEALTH) > 0.0f32 and not c.player.abilities.invulnerable and not invulnerable_entity(c.player)
     }
 
     // The slot of the player of the entity ID `id` in the level `d`, where they're playing
@@ -189403,6 +189429,8 @@ fn keep_said(next: mut Player, old: Player) {
     next.most_unhurt = old.most_unhurt
     next.no_collide = old.no_collide
     next.no_spawning = old.no_spawning
+    next.no_pickup = old.no_pickup
+    next.jumps = old.jumps
     next.flying_falls = old.flying_falls
     next.view_limit = old.view_limit
     next.simulation_chosen = old.simulation_chosen
