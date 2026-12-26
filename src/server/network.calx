@@ -10959,6 +10959,11 @@ pub struct Network {
     // those players only (CAL-2676).
     live_unshown: List<(usize, i32, i32)> = List<(usize, i32, i32)>()
     live_fresh: List<(usize, i32)> = List<(usize, i32)>()
+    // Those of `live_unshown` that `live_show` goes through, which it hasn't come to yet (CAL-3327).
+    live_showing: Set<(usize, i32, i32)> = Set<(usize, i32, i32)>()
+    // The entity types that `live_entity_spawn_data` was called for, whose clients may not read a
+    // plain `add_entity` (CAL-3140).
+    live_spoken: Set<i32> = Set<i32>()
     // The plugin whose live instance starts and wasn't told of all that's there yet (CAL-2676).
     live_starting: u32? = none
     // The plugins' entities whose plugin said this tick what's kept with them, as something read
@@ -27149,7 +27154,7 @@ impl Network {
             self.send(mut con, ClientboundSetEquipment { entity_id: id, slots: WornSlots { slots: worn } }, State.Play)
         }
         if let (vehicle, riders) = riding {
-            self.send(mut con, ClientboundSetPassengers { vehicle: vehicle, passengers: riders.copy() }, State.Play)
+            if not self.live_unsent(con, vehicle) { self.send(mut con, ClientboundSetPassengers { vehicle: vehicle, passengers: riders.copy() }, State.Play) }
         }
         self.send(mut con, ClientboundBundleDelimiter {}, State.Play)
     }
@@ -57720,7 +57725,8 @@ impl Network {
         for e in effects {
             self.send(mut con, effect_packet(vehicle, e, false), State.Play)
         }
-        self.send(mut con, ClientboundSetPassengers { vehicle: vehicle, passengers: riders }, State.Play)
+        // A live call's new entity comes with what rides it, once the call ends (CAL-3327).
+        if not self.live_unsent(con, vehicle) { self.send(mut con, ClientboundSetPassengers { vehicle: vehicle, passengers: riders }, State.Play) }
         return true
     }
 
@@ -57812,7 +57818,7 @@ impl Network {
                 self.send(mut con, ClientboundRemoveMobEffect { entity_id: off.vehicle, effect: eid }, State.Play)
             }
         }
-        self.send(mut con, ClientboundSetPassengers { vehicle: off.vehicle, passengers: off.left_riding.copy() }, State.Play)
+        if not self.live_unsent(con, off.vehicle) { self.send(mut con, ClientboundSetPassengers { vehicle: off.vehicle, passengers: off.left_riding.copy() }, State.Play) }
     }
 
     // `ServerPlayer.teleport`'s `removeVehicle` (CAL-492): the player in the level `d` off what
@@ -89737,7 +89743,7 @@ impl Network {
             self.send(mut con, ClientboundSetPassengers { vehicle: b.id, passengers: riders }, State.Play)
         }
         if let vehicle = b.vehicle {
-            self.send(mut con, ClientboundSetPassengers { vehicle: vehicle, passengers: b.riding_with.copy() }, State.Play)
+            if not self.live_unsent(con, vehicle) { self.send(mut con, ClientboundSetPassengers { vehicle: vehicle, passengers: b.riding_with.copy() }, State.Play) }
         }
         // Then what holds its leash, where it's leashed (CAL-179).
         if let holder = b.leashed_to {
@@ -98147,6 +98153,10 @@ impl Network {
     // `updatePlayer` of a custom entity's tracker: a client sees its own type or its template.
     fn custom_seen(mut self, tr: mut Tracker, c: CustomEntity, con: mut Connection) {
         let custom = self.reads_entity_type(con, c.kind)
+        // One who has it already keeps it.
+        if custom and self.live_custom == none and not tr.seen_set.contains(con.player.entity_id) and self.live_untold(c) {
+            return
+        }
         if self.comes_to_see_if(mut tr, c.body, mut con, custom or c.facts.template != none) {
             // Not while a live call runs, which may go on to say what they get with it, nor before
             // its live instance is told of it, one a command summoned too, and asked for that where
@@ -165476,7 +165486,7 @@ impl Network {
                     for e in effects {
                         self.send(mut con, ClientboundRemoveMobEffect { entity_id: off.vehicle, effect: e.id }, State.Play)
                     }
-                    self.send(mut con, ClientboundSetPassengers { vehicle: off.vehicle, passengers: off.left_riding.copy() }, State.Play)
+                    if not self.live_unsent(con, off.vehicle) { self.send(mut con, ClientboundSetPassengers { vehicle: off.vehicle, passengers: off.left_riding.copy() }, State.Play) }
                     let (px, py, pz) = (con.player.x, con.player.y, con.player.z)
                     self.teleport_by(mut con, px, py, pz, 0.0f32, 0.0f32, 8 | 16 | 32 | 64 | 128 | 256)
                 }
@@ -186140,6 +186150,7 @@ impl Network {
             err(status) => return status,
         }
         if channel.is_empty() { return self.live_touched(d, id, LiveTouch.Spawn(none)) }
+        if let (kind, _) = self.entities[d]!.value!.list.live_spawn(id) { self.live_spoken.insert(kind) }
         if let err(_) = Identifier.parse(channel.copy()) { return STATUS_BAD_ARGUMENT }
         if payload.len() > LIVE_PAYLOAD_MAX { return STATUS_BAD_ARGUMENT }
         if when_seen and not payload.is_empty() { self.live_fresh.push((d, id)) }
@@ -186427,6 +186438,24 @@ impl Network {
         return self.live_starting == some(plugin) or (not self.live_on.contains(plugin) and self.live_plugins().contains(plugin))
     }
 
+    // Whether what clients with the mod of the entity `c` need to read it can't be asked for: its
+    // plugin gave its type's clients a packet of its own, and is off now. A client may disconnect at
+    // the plain `add_entity`, so it's sent nothing (CAL-3140). What the plugin said for good still
+    // goes.
+    fn live_untold(self, c: CustomEntity) -> bool {
+        if not self.live_spoken.contains(c.kind) or self.custom_plugin(c.kind) == none { return false }
+        if self.live_has(c.kind) or self.live_waits(c.kind) { return false }
+        return if let s = c.spawn { s.when_seen } else { true }
+    }
+
+    // Whether the client of `con` waits for the entity `id` of its level, so what's said of it comes
+    // with it.
+    fn live_unsent(self, con: Connection, id: i32) -> bool {
+        if self.live_unshown.is_empty() and self.live_showing.is_empty() { return false }
+        let one = (con.player.dim, id, con.player.entity_id)
+        return self.live_unshown.contains(one) or self.live_showing.contains(one)
+    }
+
     // Has the players who came to see plugins' entities since get them, each plugin that asked for it
     // called for what they get. Whether any did: one whose player or level is taken out waits, as one
     // whose plugin's live instance isn't up yet does.
@@ -186437,9 +186466,11 @@ impl Network {
         let fresh = self.live_fresh.copy()
         self.live_fresh.clear()
         var any = false
+        for u in due { self.live_showing.insert(u) }
         for i in 0..due.len() {
             let (d, id, pid) = due[i]
             if due[..i].contains(due[i]) { continue }
+            self.live_showing.remove(due[i])
             let slot = self.slot_of_entity(pid) else continue
             if d >= self.entities.len() or self.entities[d] == none or self.connections[slot] == none {
                 self.live_unshown.push(due[i])
@@ -186545,11 +186576,17 @@ impl Network {
         if self.entities[d] == none { return }
         var es = self.take_entities_keep_compact(d)
         let lent = es.list.lend_custom(id)
-        let kept = es.trackers.remove(id)
+        var kept = es.trackers.remove(id)
         self.put_entities(d, es)
-        if let tr = kept {
+        if let tr = mut kept {
             if let c = lent {
-                if tr.seen_set.contains(pid) {
+                if knows and given == none and self.live_untold(c) {
+                    // Off since they came to see it.
+                    if tr.seen_set.contains(pid) {
+                        tr.remove_viewer(pid, false)
+                        self.seen_gen += 1
+                    }
+                } else if tr.seen_set.contains(pid) {
                     if let held = self.take_conn(slot) {
                         var con = held
                         self.pair_custom_as(mut con, tr, c, knows, given)
