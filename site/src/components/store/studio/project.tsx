@@ -264,7 +264,7 @@ export function ProjectStudio() {
 			<WorkHead title={name} back={[STUDIO, s.projects]} mark={<Mark id={p.id} owned={owned} edits={edits} />}>
 				<StatusMark status={p.status} />
 				{p.live && (
-					<Link className="btn" href={href(projectPath(p.port ? 'ports' : 'plugins', p.id))}>
+					<Link className="btn" href={href(projectPath(p.id))}>
 						{s.viewInStore}
 					</Link>
 				)}

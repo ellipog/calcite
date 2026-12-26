@@ -41,10 +41,19 @@ function write(key: string, value: string) {
 	for (const l of listeners) l();
 }
 
-// The last browse address per tab in this visit, so a project's back link returns to it.
+// The last browse address per language in this visit, so a project's back link returns to it.
 const browse = new Map<string, string>();
 export const rememberBrowse = (path: string, url: string) => void browse.set(path, url);
 export const browseUrl = (path: string): string | undefined => browse.get(path);
+
+// The Plugins link on the browse page itself: the router stays where it is, so the page takes its own
+// filters off.
+const BROWSE_ALL = 'calcite:browse-all';
+export const browseAll = () => void window.dispatchEvent(new Event(BROWSE_ALL));
+export function onBrowseAll(listener: () => void) {
+	window.addEventListener(BROWSE_ALL, listener);
+	return () => window.removeEventListener(BROWSE_ALL, listener);
+}
 
 function subscribe(listener: () => void) {
 	listeners.add(listener);
