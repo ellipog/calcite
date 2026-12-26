@@ -1,0 +1,114 @@
+/// Checks that a chunk loads again when its save was turned away and nothing has it any more (CAL-3083).
+///
+/// In a plugin's world, whose storage provider refuses each save and whose store has no room to hold them, the
+/// chunk thread keeps the newest of those to read from. Here it lets go of them all. Then the chunk that the
+/// provider has an older record of comes back as that, and the one it has nothing of is made again. Both can be
+/// changed and saved again once the provider takes saves.
+module test.cal_3083
+
+import server.unstored.{LOST_MOST}
+import std.fs.{remove_dir_all}
+import std.time.{Instant}
+import storage.store.{RecordKind, WorldId}
+import test.cal_2917.{has, served, step}
+import test.disconnect_journal_save.{stop_server}
+import test.storage_refused.{Provider}
+import test.support.hostile.{Rig, WORLDS, answer_fast, load_vanilla_data}
+import world.pos.{ChunkPos}
+
+// One whose save takes the little room there is, the chunk that the provider has, and the one it has nothing of.
+const FILLS: ChunkPos = ChunkPos { x: 300, z: 0 }
+const OLDER: ChunkPos = ChunkPos { x: 100, z: 0 }
+const NEW: ChunkPos = ChunkPos { x: 200, z: 0 }
+
+fn check(good: bool, what: String) {
+    if not good { panic("cal_3083: {what}") }
+}
+
+// Loads the chunk, or unloads it till the level has let go of it.
+fn loaded(rig: mut Rig, at: ChunkPos, on: bool, what: str) {
+    let said = answer_fast(mut rig, "forceload {if on { "add" } else { "remove" }} {at.x * 16} {at.z * 16}")
+    check(said.contains("force load"), "{what}, {at.x} {at.z}: {said}")
+    let start = unsafe { Instant.now() }
+    loop {
+        step(mut rig)
+        let done = if on { answer_fast(mut rig, "execute if loaded {at.x * 16} 0 {at.z * 16}").contains("passed") } else { not rig.server.chunk_lifecycle_for_test(0, at.x, at.z).2 }
+        if done { return }
+        check(unsafe { Instant.now() }.secs_since(start) < 120.0, "{what}: {at.x} {at.z} was never {if on { "loaded" } else { "let go of" }}")
+    }
+}
+
+fn set(rig: mut Rig, at: ChunkPos, block: str) {
+    let said = answer_fast(mut rig, "setblock {at.x * 16 + 8} 100 {at.z * 16 + 8} {block}")
+    check(said.contains("Changed"), "{block} in {at.x} {at.z}: {said}")
+}
+
+fn block_is(rig: mut Rig, at: ChunkPos, block: str) {
+    let said = answer_fast(mut rig, "execute if block {at.x * 16 + 8} 100 {at.z * 16 + 8} {block}")
+    if said.contains("passed") { return }
+    var found = "another block"
+    for b in ["air", "gold_block", "iron_block"] {
+        if answer_fast(mut rig, "execute if block {at.x * 16 + 8} 100 {at.z * 16 + 8} {b}").contains("passed") { found = b }
+    }
+    panic("cal_3083: not {block} in {at.x} {at.z} but {found}")
+}
+
+fn ticks(rig: mut Rig, count: i32) {
+    for _ in 0..count { step(mut rig) }
+    rig.settle()
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let folder = "{WORLDS}/cal3083"
+    let provider = Provider.new()
+    var rig = served(v, folder.copy(), provider, WorldId.mint(), true, held_limit: some(1), packed: 0)
+    loaded(mut rig, OLDER, true, "the first")
+    set(mut rig, OLDER, "gold_block")
+    loaded(mut rig, OLDER, false, "the first")
+    ticks(mut rig, 100)
+    check(has(provider, RecordKind.Chunk, OLDER, String("gold_block")), String("the provider doesn't have the first chunk"))
+
+    provider.refuse(["save"])
+    for at in [FILLS, OLDER, NEW] {
+        loaded(mut rig, at, true, "to change")
+        set(mut rig, at, "iron_block")
+        loaded(mut rig, at, false, "changed")
+        ticks(mut rig, 100)
+    }
+    check(provider.nbt_at(RecordKind.Chunk, NEW) == none, String("the provider has the chunk it's to have nothing of"))
+    ticks(mut rig, 100)
+    // Still read from memory.
+    for at in [OLDER, NEW] {
+        loaded(mut rig, at, true, "kept")
+        block_is(mut rig, at, "iron_block")
+        loaded(mut rig, at, false, "kept")
+    }
+    check(rig.server.chunk_io_for_test(0)!.unstored >= 2, String("the chunk thread doesn't keep the two saves"))
+    rig.server.keep_lost_for_test(0, 0)
+    let start = unsafe { Instant.now() }
+    while rig.server.chunk_io_for_test(0)!.unstored > 0 {
+        check(unsafe { Instant.now() }.secs_since(start) < 120.0, "{rig.server.chunk_io_for_test(0)!.unstored} saves are still kept")
+        step(mut rig)
+    }
+    for (at, block) in [(OLDER, "gold_block"), (NEW, "air")] {
+        loaded(mut rig, at, true, "again")
+        block_is(mut rig, at, block)
+        println("ok again: {at.x}")
+    }
+    // One beside it that was never finished is made, too.
+    loaded(mut rig, ChunkPos { x: NEW.x + 1, z: NEW.z }, true, "beside it")
+    rig.server.keep_lost_for_test(0, LOST_MOST)
+    provider.refuse([])
+    for at in [OLDER, NEW] { set(mut rig, at, "diamond_block") }
+    let changed = unsafe { Instant.now() }
+    for at in [OLDER, NEW] {
+        while not has(provider, RecordKind.Chunk, at, String("diamond_block")) {
+            check(unsafe { Instant.now() }.secs_since(changed) < 120.0, "the provider never got the last change in {at.x} {at.z}")
+            step(mut rig)
+        }
+    }
+    stop_server(mut rig)
+    remove_dir_all(folder)!
+    println("ok")
+}
