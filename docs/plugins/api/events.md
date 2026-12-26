@@ -1366,6 +1366,37 @@ A game rule has a new value. Delivered at the next plugin barrier, in order with
 | `after` | `str` | no | The value now. |
 | `world` | [`handle:world`](README.md#handles) | no | The world whose own rule it is, one that a plugin made. Left out for a rule of the server, which the other worlds share. Hosts from 1.28 on send it. Optional. |
 
+## player_advancement_awarded
+
+This event reports the criterion that completed an advancement. It runs before rewards and announcements, which can be delayed. Revoking and completing the advancement again produces another notification. A duplicate grant does nothing. Completions during live plugin calls, including grants through live_player_grant, do not fire this event.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 82 | 1.27 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player who finished it. |
+| `advancement` | `str` | no | The advancement's registry ID, such as `minecraft:story/root`. |
+| `criterion` | `str` | no | The criterion whose granting finished it. |
+
+## projectile_launch
+
+This event runs before a player launches an arrow, crossbow rocket, thrown potion, pearl, snowball, ice ball, egg, experience bottle, wind charge or fishing hook. Each shot can be cancelled separately. Cancellation prevents the spawn and spawn enchantments. The item use still counts, including consumption and weapon wear. Only `velocity` can change. The `projectile` handle has no snapshot until the entity enters the level. A fishing hook has no `item`. Throwing a trident bypasses this event and keeps the normal inventory and projectile behavior. Mob shots, dispensers, hand-used rockets, summoned entities, transfers and loads also bypass it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 83 | 1.27 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player launching the projectile. |
+| `projectile` | [`handle:entity`](README.md#handles) | no | The projectile about to launch. Its handle is allocated before it enters the level. |
+| `shooter` | [`handle:entity`](README.md#handles) | no | The player launching it, as an entity handle. |
+| `item` | `str` | no | The registry ID of the projectile item or stack it was made from, such as `minecraft:arrow`. Absent for a fishing hook. Optional. |
+| `pos` | `vec3` | no | Where it launches from, in blocks. |
+| `velocity` | `vec3` | yes | Its starting velocity, in blocks per tick. Each edited component must be finite and between -10 and 10 inclusive. |
+
 ## explosion_blocks
 
 An explosion has hurt and pushed what it reached, and is about to break blocks. Cancelling keeps them, and the explosion isn't seen or heard. To stop all of one, cancel `explosion`, which comes before anyone is hurt.

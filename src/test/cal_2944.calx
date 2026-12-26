@@ -1,0 +1,90 @@
+/// CAL-2944: what a decoration beside a chunk puts in it after it's saved and let go of is saved too in a
+/// world that a storage provider keeps, as `cal_2860` checks for region files. The End's chunk (2, 0)
+/// is decorated after (2, -1) is, and its pillar reaches into (2, -1). After a stop both are read from
+/// the provider, and have their part of the pillar.
+///
+/// - `waiting`: the first save of (2, -1) still waits for the provider as the pillar's placed.
+/// - `saved`: the provider has it by then.
+/// - Each with a provider that takes whole chunks, and one that takes them by section.
+module test.cal_2944
+
+import std.fs.{is_dir, remove_dir_all}
+import storage.store.{WorldId}
+import test.cal_2890.{open_kept, stop}
+import test.storage_refused.{MemoryFactory, Provider}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data}
+import world.states.{StateCodec}
+
+const END: usize = 2
+const IN_END: str = "execute in minecraft:the_end run"
+const X: i32 = 2
+// Three chunks from (2, -1) and four from (2, 0), so the first is decorated and the second isn't; three
+// from the second and four from the first; and where both are full.
+const FIRST: str = "32 -64"
+const SECOND: str = "32 48"
+const BOTH: str = "32 0"
+
+fn told(rig: mut Rig, command: String, want: str) {
+    let said = answer(mut rig, command)
+    assert(said.contains(want), "{command}: {said}")
+}
+
+fn opened(v: Vanilla, folder: String, provider: Provider, id: WorldId, by_section: bool) -> Rig {
+    var rig = open_kept(v, folder, MemoryFactory { provider: provider.copy(), by_section: by_section }, id, END)
+    // A frozen game keeps the tickets that go by themselves.
+    told(mut rig, String("tick unfreeze"), "running")
+    return rig
+}
+
+// Which of the two chunks is decorated, as the server holds them, is `want`.
+fn decorated(rig: Rig, way: str, want: (bool, bool)) {
+    let found = (rig.server.chunk_decorated_for_test(END, X, -1), rig.server.chunk_decorated_for_test(END, X, 0))
+    assert(found == want, "{way}: decorated {found.0} and {found.1}, expected {want.0} and {want.1}")
+}
+
+fn later(v: Vanilla, states: StateCodec, saved: bool, by_section: bool, way: str) {
+    let folder = "{WORLDS}/cal2944"
+    if is_dir(folder) { remove_dir_all(folder)! }
+    let provider = Provider.new()
+    let id = WorldId.mint()
+    var rig = opened(v, folder, provider, id, by_section)
+    told(mut rig, "{IN_END} forceload add {FIRST}", "force loaded")
+    rig.settle()
+    decorated(rig, way, (true, false))
+    told(mut rig, "{IN_END} forceload remove all", "")
+    for _ in 0..200 {
+        if not rig.server.chunk_lifecycle_for_test(END, X, -1).2 { break }
+        rig.tick()
+    }
+    assert(not rig.server.chunk_lifecycle_for_test(END, X, -1).2, "{way}: the chunk is still held")
+    if saved { told(mut rig, String("save-all flush"), "Saved the game") }
+    told(mut rig, "{IN_END} forceload add {SECOND}", "force loaded")
+    rig.settle()
+    for _ in 0..5 { rig.tick() }
+    decorated(rig, way, (false, true))
+    stop(mut rig, way)
+
+    rig = opened(v, folder, provider, id, by_section)
+    told(mut rig, "{IN_END} forceload add {BOTH}", "force loaded")
+    for _ in 0..40 {
+        if rig.server.chunk_full_for_test(END, X, -1) and rig.server.chunk_full_for_test(END, X, 0) { break }
+        rig.tick()
+    }
+    for (z, what) in [(1, "its own chunk's part"), (-2, "the part in the chunk beside it")] {
+        let found = states.command_text(rig.server.block_state_for_test(END, 42, 60, z))
+        assert(found == "minecraft:obsidian", "{way}: {what} of the pillar is missing, {found} is there")
+    }
+    stop(mut rig, way)
+    remove_dir_all(folder)!
+    println("ok {way}")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let g = v.world.dims[END].gen.copy() ?? panic("the End isn't generated")
+    let states = StateCodec.new(g.blocks.copy())
+    for (saved, by_section, way) in [(false, false, "waiting"), (true, false, "saved"), (false, true, "waiting, by section"), (true, true, "saved, by section")] {
+        later(v, states, saved, by_section, way)
+    }
+    println("ok")
+}

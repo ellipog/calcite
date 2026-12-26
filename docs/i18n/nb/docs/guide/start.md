@@ -63,6 +63,10 @@ Begge spør så om verdenen, innstillingene og pluginene også skal slettes, og 
 - **En nightly** bygges hver natt av den nyeste commiten på `main` som besto testene, så den har de nyeste funksjonene og feilrettingene. Den får navn etter datoen, for eksempel `nightly-2026-12-24`, og beholdes i 30 dager.
 - **En stabil utgivelse** har et versjonsnummer, for eksempel Calcite 1.0.0. Versjoner som begynner med de samme to tallene, som 1.0.1, legger bare til feilrettinger.
 
+En ny stabil utgivelse kommer på lørdager. Den skilles ut fra `main` en uke før og får bare feilrettinger den uken. En versjon som 1.0.1 kommer imellom bare ved krasj, tapte data eller et sikkerhetshull, og bare for den nyeste stabile utgivelsen.
+
+En ny Minecraft-versjon får først en nightly, som regel i løpet av noen timer. Den stabile utgivelsen kommer noen dager senere, uansett ukedag: når Calcite stemmer med den nye versjonen, gamle verdener oppgraderes uten problemer, og folk har kjørt nightlyen i to–tre dager uten krasj eller tapte verdener. Den siste stabile utgivelsen for den gamle Minecraft-versjonen kan fortsatt lastes ned, men får ikke flere oppdateringer.
+
 På en nightly henter `update` og automatiske oppdateringer nyere nightlyer, og på en stabil utgivelse nyere stabile utgivelser. Vil du flytte en server fra nightlyer til stabile utgivelser, tar du sikkerhetskopi av verdenen og skriver dette i konsollen, eller i spillet som operatør på nivå 4:
 
 ```text

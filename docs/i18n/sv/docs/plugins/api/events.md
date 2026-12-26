@@ -1366,6 +1366,37 @@ En spelregel har fått ett nytt värde. Levereras vid nästa pluginbarriär, i o
 | `after` | `str` | nej | Värdet nu. |
 | `world` | [`handle:world`](README.md#handles) | nej | Världen som har regeln för sig själv, en som en plugin har skapat. Utelämnas för en av serverns regler, som de andra världarna delar. Skickas av värdar från 1.28. Valfritt. |
 
+## player_advancement_awarded
+
+Händelsen anger vilket kriterium som fick spelaren att slutföra ett framsteg. Den utlöses före belöningar och tillkännagivanden, som kan dröja. Om framsteget återkallas och spelaren slutför det igen kommer en ny avisering. Att ge samma kriterium två gånger har ingen effekt. Händelsen utlöses inte om spelaren slutför framsteget under ett liveanrop från ett plugin, även om kriteriet ges med `live_player_grant`.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 82 | 1.27 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som slutförde framsteget. |
+| `advancement` | `str` | nej | Framstegets register-id, till exempel `minecraft:story/root`. |
+| `criterion` | `str` | nej | Kriteriet som gjorde framsteget komplett när spelaren fick det. |
+
+## projectile_launch
+
+Händelsen utlöses innan en spelare skjuter en pil, avfyrar en raket med armborst, kastar en dryck, enderpärla, snöboll, isboll, ett ägg, en erfarenhetsflaska eller vindladdning, eller kastar ut en fiskekrok. Varje skott kan avbrytas för sig. Då skapas ingen projektil och de förtrollningar som annars skulle aktiveras när den skapas uteblir. Föremålet räknas fortfarande som använt, med vanlig förbrukning och vanligt slitage på vapnet. Bara `velocity` kan ändras. Handtaget `projectile` saknar ögonblicksbild tills entiteten kommer in i världen. En fiskekrok saknar `item`. Ett kast med treudd utlöser inte händelsen och både inventariet och projektilen fungerar som vanligt. Händelsen utlöses inte heller av skott från mobbar eller automater, raketer som används för hand eller entiteter som frammanas, överförs eller läses in.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 83 | 1.27 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som avfyrar projektilen. |
+| `projectile` | [`handle:entity`](README.md#handles) | nej | Projektilen som ska avfyras. Den får sitt handtag innan den kommer in i världen. |
+| `shooter` | [`handle:entity`](README.md#handles) | nej | Entitetshandtaget för spelaren som avfyrar projektilen. |
+| `item` | `str` | nej | Register-id för projektilens föremål eller för stapeln den skapades från, till exempel `minecraft:arrow`. Saknas för fiskekrokar. Valfritt. |
+| `pos` | `vec3` | nej | Startpositionen i block. |
+| `velocity` | `vec3` | ja | Begynnelsehastigheten i block per tick. Varje ändrad komponent måste vara ett ändligt tal från och med -10 till och med 10. |
+
 ## explosion_blocks
 
 En explosion har skadat och knuffat det den nådde och ska just bryta block. Att avbryta låter dem vara, och explosionen varken syns eller hörs. För att stoppa hela, avbryt `explosion`, som kommer innan någon skadas.

@@ -1,9 +1,11 @@
 // Searching, filtering and ordering the browse page. Pure, so the page and the tests share it.
 
 import type { Project } from './catalogue';
+import type { Tab } from './config';
 import { buildFor, loadedBadges, mcVersions, runsOn, type Badge, type Entry, type Target } from './directory';
 
 export interface Filters {
+	type?: Tab;
 	category?: string;
 	tag?: string;
 	mc?: string;
@@ -12,7 +14,7 @@ export interface Filters {
 	saved?: boolean;
 }
 export type FacetKey = Exclude<keyof Filters, 'saved'>;
-export const FACETS: FacetKey[] = ['category', 'tag', 'mc', 'trust', 'target'];
+export const FACETS: FacetKey[] = ['type', 'category', 'tag', 'mc', 'trust', 'target'];
 
 export type Sort = 'auto' | 'popular' | 'updated' | 'name';
 export const SORTS: Sort[] = ['auto', 'popular', 'updated', 'name'];
@@ -38,6 +40,7 @@ export function withEvent(projects: Project[], entries: readonly string[], tag: 
 export function matches(p: Project, f: Filters, saved: ReadonlySet<string>): boolean {
 	const latest = p.releases[0].entry;
 	if (f.saved && !saved.has(p.id)) return false;
+	if (f.type && p.tab !== f.type) return false;
 	if (f.category && p.listing.directory.category !== f.category) return false;
 	if (f.tag && !tagsOf(p).includes(f.tag)) return false;
 	if (f.mc && !mcVersions(latest).includes(f.mc)) return false;
