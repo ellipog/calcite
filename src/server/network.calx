@@ -51123,13 +51123,30 @@ impl Network {
         let shared = self.world.recipes.copy() else return 0
         var w = Writer.new()
         var count: usize = 0
+        // Many at once, as `recipe give` has them, look their listeners up by recipe.
+        let many = recipes.len() > 8
+        var index: UnlockIndex? = none
         for i in recipes {
             if not con.player.recipe_book.learn(shared.value, i) {
                 continue
             }
             count += shared.value.displays(i)
             shared.value.write_entries(i, true, true, mut w)
-            self.recipe_unlocked(mut con, shared.value.all[i].id.to_string())
+            let id = shared.value.all[i].id.to_string()
+            if not many {
+                self.recipe_unlocked(mut con, id)
+                continue
+            }
+            // An award's function can revoke an advancement or reload them all.
+            let version = con.player.advancements.listen_version()
+            let current = if let x = index { x.version == version and x.reloads == self.advancement_reloads } else { false }
+            if not current {
+                index = some(UnlockIndex.of(con.player.advancements, self.advancement_reloads))
+            }
+            if let x = index {
+                let matched = self.indexed_recipe_listeners(con, id, x)
+                self.award_all(mut con, matched)
+            }
         }
         if count > 0 {
             let problem = w.problem()
@@ -51146,6 +51163,33 @@ impl Network {
     fn recipe_unlocked(mut self, con: mut Connection, id: String) {
         let matched = self.recipe_listeners(con, id)
         self.award_all(mut con, matched)
+    }
+
+    // `recipe_listeners` by `index`. Where several hold it's asked instead, for their order.
+    fn indexed_recipe_listeners(mut self, con: Connection, id: String, index: UnlockIndex) -> List<Listener> {
+        var held = List<(Listener, Tag)>()
+        if let named = index.by_recipe.find(id) {
+            for (key, conditions) in named {
+                if con.player.advancements.still_listening("minecraft:recipe_unlocked", key) {
+                    held.push((key.copy(), conditions.copy()))
+                }
+            }
+        }
+        for (key, conditions) in index.others {
+            if con.player.advancements.still_listening("minecraft:recipe_unlocked", key) and held_in_set(field_of(conditions, "recipes"), id, self.world.functions.recipe_tags, self.world.recipes.copy()) {
+                held.push((key.copy(), conditions.copy()))
+            }
+        }
+        if held.len() > 1 {
+            return self.recipe_listeners(con, id)
+        }
+        var matched = List<Listener>()
+        for (key, conditions) in held {
+            if self.player_holds(con, conditions) {
+                matched.push(key.copy())
+            }
+        }
+        return matched
     }
 
     fn recipe_listeners(mut self, con: Connection, id: String) -> List<Listener> {
@@ -171746,6 +171790,37 @@ fn entity_properties(predicate: Tag) -> Tag {
     m.insert(String("entity"), Tag.Str(String("this")))
     m.insert(String("predicate"), predicate.copy())
     return Tag.Compound(m)
+}
+
+// A player's `recipe_unlocked` listeners by the one recipe each names, and `others`, of a list or
+// a tag, so that giving every recipe doesn't read every listener's conditions for each.
+struct UnlockIndex {
+    version: u64
+    reloads: u64
+    by_recipe: Map<String, List<(Listener, Tag)>> = Map<String, List<(Listener, Tag)>>()
+    others: List<(Listener, Tag)> = List<(Listener, Tag)>()
+}
+
+impl UnlockIndex {
+    fn of(advancements: PlayerAdvancements, reloads: u64) -> UnlockIndex {
+        var out = UnlockIndex { version: advancements.listen_version(), reloads: reloads }
+        for (key, conditions) in advancements.listening(String("minecraft:recipe_unlocked")) {
+            if let Tag.Str(s) = field_of(conditions, "recipes") {
+                if not s.starts_with("#") {
+                    // One that isn't an ID holds no recipe, as `held_in_set` has it.
+                    let ok(name) = Identifier.read_codec(s) else continue
+                    let id = name.to_string()
+                    if not out.by_recipe.contains(id) {
+                        out.by_recipe.insert(id.copy(), List<(Listener, Tag)>())
+                    }
+                    out.by_recipe[id].push((key.copy(), conditions.copy()))
+                    continue
+                }
+            }
+            out.others.push((key.copy(), conditions.copy()))
+        }
+        return out
+    }
 }
 
 // Whether `set`, a `HolderSet` of a registry's entries as its codec writes it, an ID, a list of
