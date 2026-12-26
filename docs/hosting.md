@@ -157,7 +157,7 @@ These tell clients nothing and apply from the new process's start: `allow-flight
 
 `level-seed`, `level-type`, `generator-settings`, `generate-structures`, `initial-enabled-packs` and `initial-disabled-packs` are used only when a world is made, so they change nothing for a world that exists. `use-native-transport` and `enable-jmx-monitoring` do nothing in Calcite.
 
-Players are sent away only when the new process can't carry their connections at all: the clients speak a protocol it doesn't (a new game version), it can't read the handoff's format, `restart transfer` asked for it, a world kept by a storage plugin still has a recovery waiting, something the server saved may not be on the disk, the server runs on Windows, or it records its inputs (`record-inputs`). The console says which on the restart's lines, and the players are sent back by transfer, or told to join again where `accepts-transfers` is off (below). An older build often can't read what a newer one hands over, so a restart back into one usually sends the players away.
+Players are sent away only when the new process can't carry their connections at all: the clients speak a protocol it doesn't (a new game version), it can't read the handoff's format, `restart transfer` asked for it, a world kept by a storage plugin still has a recovery waiting, something the server saved may not be on the disk, the world is saved without the rescue journal, the server runs on Windows, or it records its inputs (`record-inputs`). The console says which on the restart's lines, and the players are sent back by transfer, or told to join again where `accepts-transfers` is off (below). An older build often can't read what a newer one hands over, so a restart back into one usually sends the players away.
 
 ### Restarts that stop first
 
@@ -167,7 +167,8 @@ Sometimes no new process can take over from a server that still runs. `restart` 
 - while the server records its inputs (`record-inputs`);
 - when a storage plugin keeps the server's own world;
 - while the recovery of a world that a plugin made still waits;
-- with `sync-chunk-writes=false`, once the disk couldn't take a region file.
+- with `sync-chunk-writes=false`, once the disk couldn't take a region file;
+- while the world is saved without the rescue journal, as that couldn't be written.
 
 Players are sent back by transfer or told to join again, as in [Restarting by transfer](#restarting-by-transfer).
 
@@ -376,6 +377,8 @@ If the original storage is gone for good, restore a matching backup if you have 
 If the disk can't take the journal for a while, such as when it's full, the server goes on and says so in the log, with the reason. What's missing is kept in memory and tried again, after a second at first and every 30 seconds in the end, and the log says when it's written. Until then chunks and players' files aren't written to the world either, so a crash loses what came since, and `save-all` says it couldn't save. A player's file that can't be written is tried again the same way and holds up nothing else.
 
 If you stop the server meanwhile, it saves the world without the journal. It first leaves an empty file in the world folder, `rescue-past-…`, which tells the next start that the journal is older than the world. Leave it there: the next start removes it.
+
+Once the journal hasn't taken anything for 5 minutes while changes wait for it, or 256 MiB of them wait, the server stops waiting for it and saves the world without it, as with `rescue-journal=false`. A crash then loses what isn't saved yet. The same empty file goes in the world folder, and the old journal stays until the whole world is saved. After that a new journal starts by itself, and the log says each of these steps. If the world can't be saved either, as on a full disk, its chunks and entities wait in memory and are tried again. Past 512 MiB in all the oldest are lost, and the log names each one, so make room before that. If chunks were lost and never saved again, a new journal starts only after you stop and start the server. Until a new journal starts, a restart [stops the server first](#restarts-that-stop-first).
 
 What it costs, measured with 20 bots walking and a few chunks changing every second: at the default quarter second, about 110 KiB/s written and 3.5 syncs a second; at a second (`rescue-interval-ticks=20`), about 45 KiB/s and 1 sync. Each write takes the server's tick about a millisecond at the default with 20 players, and about 5 at a second, where it holds more. With 100 players in 8 places it's about 2.8 MiB/s and 4 syncs a second at the default, and each write takes about 3 milliseconds of a tick. Chunks are saved to the world when vanilla saves them, and each is written to the disk once the journal's next write is, most often within a quarter second, so the world is never ahead of the journal.
 

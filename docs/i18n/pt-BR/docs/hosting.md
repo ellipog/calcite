@@ -157,7 +157,7 @@ Estas não avisam nada aos clientes e valem a partir do início do novo processo
 
 `level-seed`, `level-type`, `generator-settings`, `generate-structures`, `initial-enabled-packs` e `initial-disabled-packs` só são usados quando um mundo é criado, então não mudam nada em um mundo que já existe. `use-native-transport` e `enable-jmx-monitoring` não fazem nada no Calcite.
 
-Os jogadores só são mandados embora quando o novo processo não consegue manter as conexões deles de jeito nenhum: os clientes usam um protocolo que ele não entende (uma versão nova do jogo), ele não consegue ler o formato da entrega, isso foi pedido com `restart transfer`, um mundo guardado por um plugin de armazenamento ainda tem uma recuperação pendente, algo do que foi salvo pode não estar no disco, o servidor roda no Windows ou está gravando as entradas (`record-inputs`). O console diz qual é o caso nas linhas do reinício, e os jogadores são enviados de volta por transferência, ou avisados para entrar de novo onde `accepts-transfers` está desligado (veja abaixo). Uma build mais antiga muitas vezes não consegue ler o que uma mais nova entrega, então reiniciar de volta para uma delas geralmente manda os jogadores embora.
+Os jogadores só são mandados embora quando o novo processo não consegue manter as conexões deles de jeito nenhum: os clientes usam um protocolo que ele não entende (uma versão nova do jogo), ele não consegue ler o formato da entrega, isso foi pedido com `restart transfer`, um mundo guardado por um plugin de armazenamento ainda tem uma recuperação pendente, algo do que foi salvo pode não estar no disco, o mundo é salvo sem o diário de resgate, o servidor roda no Windows ou está gravando as entradas (`record-inputs`). O console diz qual é o caso nas linhas do reinício, e os jogadores são enviados de volta por transferência, ou avisados para entrar de novo onde `accepts-transfers` está desligado (veja abaixo). Uma build mais antiga muitas vezes não consegue ler o que uma mais nova entrega, então reiniciar de volta para uma delas geralmente manda os jogadores embora.
 
 ### Reinícios que param o servidor antes {#restarts-that-stop-first}
 
@@ -167,7 +167,8 @@ Os jogadores só são mandados embora quando o novo processo não consegue mante
 - enquanto o servidor grava as entradas (`record-inputs`);
 - quando um plugin de armazenamento guarda o mundo do próprio servidor;
 - enquanto a recuperação de um mundo criado por um plugin ainda está pendente;
-- com `sync-chunk-writes=false`, depois que o disco não conseguiu gravar um arquivo de região.
+- com `sync-chunk-writes=false`, depois que o disco não conseguiu gravar um arquivo de região;
+- enquanto o mundo é salvo sem o diário de resgate, porque ele não pôde ser escrito.
 
 Os jogadores são mandados de volta por transferência ou avisados para entrar de novo, como em [Reiniciando por transferência](#restarting-by-transfer).
 
@@ -376,6 +377,8 @@ Se o armazenamento original foi perdido de vez, restaure um backup correspondent
 Se o disco não conseguir gravar o diário por um tempo, por exemplo por estar cheio, o servidor continua e diz isso no log, com o motivo. O que falta fica na memória e é tentado de novo, primeiro depois de um segundo e por fim a cada 30 segundos, e o log avisa quando foi gravado. Até lá os chunks e os arquivos dos jogadores também não são gravados no mundo, então um crash perde o que veio desde então e `save-all` diz que não conseguiu salvar. Um arquivo de jogador que não pode ser gravado é tentado de novo do mesmo jeito e não segura mais nada.
 
 Se você parar o servidor nesse meio-tempo, ele salva o mundo sem o diário. Antes, deixa um arquivo vazio na pasta do mundo, `rescue-past-…`, que diz à próxima inicialização que o diário é mais antigo que o mundo. Deixe o arquivo lá: a próxima inicialização o remove.
+
+Quando o diário passa 5 minutos sem poder ser escrito enquanto há alterações esperando por ele, ou quando 256 MiB esperam, o servidor para de esperar e salva o mundo sem ele, como com `rescue-journal=false`. Um crash então perde o que ainda não foi salvo. O mesmo arquivo vazio vai para a pasta do mundo, e o diário antigo fica até que o mundo inteiro esteja salvo. Depois disso um novo diário começa sozinho, e o log diz cada um desses passos. Se o mundo também não puder ser salvo, por exemplo com o disco cheio, seus chunks e entidades esperam na memória e são tentados de novo. Acima de 512 MiB no total, os mais antigos são perdidos, e o log cita cada um, então libere espaço antes disso. Se chunks foram perdidos e não foram salvos de novo, um novo diário só começa depois que você parar e iniciar o servidor. Até um novo diário começar, o reinício [para o servidor antes](#restarts-that-stop-first).
 
 O que isso custa, medido com 20 bots andando e alguns chunks mudando a cada segundo: no quarto de segundo padrão, cerca de 110 KiB/s escritos e 3.5 sincronizações por segundo; a cada segundo (`rescue-interval-ticks=20`), cerca de 45 KiB/s e 1 sincronização. Cada escrita consome cerca de um milissegundo do tick do servidor no padrão com 20 jogadores, e cerca de 5 a cada segundo, em que ela guarda mais. Com 100 jogadores em 8 lugares, são cerca de 2.8 MiB/s e 4 sincronizações por segundo no padrão, e cada escrita consome cerca de 3 milissegundos de um tick. Os chunks são salvos no mundo quando o vanilla os salva, e cada um é escrito no disco quando a próxima escrita do diário é, quase sempre em menos de um quarto de segundo, então o mundo nunca está à frente do diário.
 

@@ -221,6 +221,7 @@ import server.i18n.{cmd_plugin_recording, cmd_plugin_store_checking, local_chat_
 import server.commands.{PluginAsk}
 import server.plugin_store.{HostPlugin, PluginState, StoreNames, host_plugin}
 import server.i18n.{Locale, cmd_cant_change_data, cmd_cant_change_data_no_reg, cmd_cant_clear_tests, cmd_cant_compute_no_blocks, cmd_cant_compute_no_loot, cmd_cant_enchant_no_codecs, cmd_cant_enchant_no_reg, cmd_cant_give_recipes, cmd_cant_grant_advancements, cmd_cant_item_particle, cmd_cant_load_test_chunk, cmd_cant_look_blocks, cmd_cant_look_blocks_yet, cmd_cant_make_items, cmd_cant_random_seq, cmd_cant_roll_loot, cmd_cant_run_test_kind, cmd_cant_set_blocks, cmd_cant_spread_entities, cmd_cant_summon_mobs, cmd_cant_summon_no_codecs, cmd_cant_summon_yet, cmd_cant_test_blocks, cmd_cant_test_blocks_yet, cmd_cant_test_items, cmd_cant_test_predicates_no_blocks, cmd_cant_test_predicates_no_loot, cmd_cant_vibration_entity, cmd_dimension_other, cmd_dimension_self, cmd_flyspeed_query, cmd_flyspeed_set, cmd_invalid_selector_component, cmd_lang_player_auto, cmd_lang_player_override, cmd_lang_player_server, cmd_lang_player_set, cmd_lang_player_set_auto, cmd_lang_server_current, cmd_lang_server_set, cmd_no_clock, cmd_plugin_reload_busy, cmd_plugin_reload_nothing, cmd_plugin_reload_readying, cmd_plugin_reload_recording, cmd_plugin_reload_stopping, cmd_plugin_reload_unknown, cmd_no_timeline, cmd_pregen_already_running, cmd_pregen_cancelled, cmd_pregen_center, cmd_pregen_dimension, cmd_pregen_empty_selection, cmd_pregen_none_paused, cmd_pregen_none_running, cmd_pregen_pattern, cmd_pregen_paused, cmd_pregen_quiet, cmd_pregen_radius, cmd_pregen_resumed, cmd_pregen_selection, cmd_pregen_shape, cmd_pregen_silent, cmd_pregen_spawn, cmd_pregen_spawn_pending, cmd_pregen_started, cmd_pregen_worldborder, cmd_profile_already_running, cmd_profile_cancelled, cmd_profile_monitor_enabled, cmd_profile_monitor_stopped, cmd_profile_monitor_usage, cmd_profile_not_running, cmd_profile_not_running_stop, cmd_profile_started, cmd_profile_status_idle, cmd_profile_status_running, cmd_quarantine_chunk_unloaded, cmd_quarantine_count, cmd_quarantine_empty, cmd_quarantine_no_level, cmd_quarantine_not_found, cmd_quarantine_released, cmd_quarantine_unreadable, cmd_restart_already_in_progress, cmd_restart_into_console_only, cmd_restart_starting, cmd_unrun, cmd_update_applying, cmd_update_checking, cmd_update_rcon_denied, cmd_update_rolling_back, cmd_upgrade_checking, cmd_upgrade_rcon_denied, cmd_upgrade_starting, console_function_load_error, console_joined, console_left, console_quarantine_removed, console_quarantined_startup, console_restart_transfer_no_target, console_restart_transfer_unreachable, console_saving_world, console_stopping, console_turned_away, crash_back, log_pending_connections, login_refused, login_throttled, pregen_radii, restart_back, restart_failed, restart_missing, restart_rejoin, restart_start, update_rejoin, upgrade_rejoin, velocity_old_client}
+import server.holding.{PASSED, PastEnd}
 import server.hot_cuts.{HOT_PERIOD}
 import server.layout.{Layout, Placed, TicketAnchor}
 import server.counters.{Drawn, IdBlock, Seeds}
@@ -269,7 +270,7 @@ import server.entity_io.{DecodedEntityChunk, EntityDone, EntityJobs, decode_enti
 import server.alloc_trim.{BgTrim}
 import server.entity_regions.{EntityRegions, RegionTally}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
-import server.i18n.{RescuePruneWait, StoreEvent, journal_kept_unflushed, log_replay_plugin, log_rescue_prune_resumed, log_rescue_prune_waiting, plugin_pack_source, replay_plugin_trust, restart_stores}
+import server.i18n.{RescuePruneWait, StoreEvent, journal_kept_unflushed, log_replay_plugin, log_rescue_anew, log_rescue_prune_resumed, log_rescue_prune_waiting, log_rescue_stays, plugin_pack_source, replay_plugin_trust, restart_stores}
 import server.i18n.{Searcher}
 import server.search_wait.{SearchLog}
 import server.i18n.{anti_xray_layers, log_craft_not_stack, log_entities_unread, log_queue_too_deep, log_sets_too_deep, log_spawns_too_deep, mspt_anti_xray}
@@ -1875,6 +1876,25 @@ struct Projected {
     refused: bool = false
     // What stopped its dry run, so the break can't be cancelled.
     stop: DryStop? = none
+}
+
+// How many ticks go by before what isn't done while the world is saved past the rescue journal is asked
+// again.
+const WITHOUT_JOURNAL_WAIT: i32 = 600
+
+// How far the server is with a world saved past its rescue journal (CAL-2984): the ticks between that
+// journal's batches, how many ticks it has been, whether a full save was handed over since, what the
+// threads were asked, `all_written_probes`, and whether one said no, what the saver says of a new
+// journal, how many ticks it's to wait, and whether the log has said that the old one stays.
+struct WithoutJournal {
+    every: i32
+    ticks: i32 = 0
+    saved: bool = false
+    probes: List<Receiver<bool>> = []
+    unwritten: bool = false
+    ended: Receiver<PastEnd>? = none
+    wait: i32 = 0
+    said: bool = false
 }
 
 // What each entity thread's log is told (CAL-1945, CAL-1976): to let go of its records taken
@@ -11267,6 +11287,10 @@ pub struct Network {
     // to open it again where the restart fails (CAL-1054).
     journal_setup: JournalSetup? = none
     journal_sealed: i32 = 0
+    // Set while the world is saved past the journal, and whether the next batch has everything, as the
+    // first of one that began as the server ran (CAL-2984).
+    without_journal: WithoutJournal? = none
+    journal_whole: bool = false
     restart_io_failed: bool = false
     // The tick rate, `ServerTickRateManager` (CAL-360); the last 100 ticks' times in nanoseconds
     // by the tick's count, `tickTimesNanos`, and their sum, `aggregatedTickTimesNanos`; and
@@ -12997,8 +13021,9 @@ impl Network {
     }
 
     /// Why a hot restart can't hand the players over, or none: a replay or a recording, which
-    /// couldn't play it back, a plugin's world whose recovery waits, or a save that may never reach the
-    /// disk, after which none settles till the server starts again (CAL-3207).
+    /// couldn't play it back, a plugin's world whose recovery waits, the world being saved without the rescue
+    /// journal (CAL-2984), or a save that may never reach the disk, after which none settles till the server
+    /// starts again (CAL-3207).
     pub fn hot_restart_refused(self) -> String? {
         if self.link.replaying() or self.link.recording() {
             return some(String("the server records its inputs, which a handoff can't be played back from"))
@@ -13016,6 +13041,10 @@ impl Network {
         if not transfer { return self.hot_restart_refused() }
         if self.save_lost {
             return some(String("some of what was saved may not be on the disk"))
+        }
+        // The new process would start a journal beside the one the world is saved past (CAL-2984).
+        if self.without_journal != none {
+            return some(String("the world is saved without the rescue journal, which couldn't be written"))
         }
         return none
     }
@@ -16697,6 +16726,8 @@ impl Network {
         if not self.downloads.is_empty() or not self.fetches.is_empty() or not self.profile_uploads.is_empty() or not self.diag_runs.is_empty() or self.stall_run != none {
             return false
         }
+        // What the disk doesn't take is in memory alone, and a stop could lose it (CAL-2984).
+        if self.without_journal != none { return false }
         for slot in self.connections {
             if let held = slot {
                 let con = held.value else panic("empty conn")
@@ -17441,7 +17472,7 @@ impl Network {
                 s.stop_gate(u64.wrap(self.world.game_time))
             }
         }
-        self.journal_clean_due = self.journal_every > 0
+        self.journal_clean_due = self.journal_every > 0 or self.without_journal != none
         self.rpc_notify("server/saved", none)
         self.flush()
         while let (_, _, up, _) = self.profile_uploads.pop() {
@@ -18562,7 +18593,9 @@ impl Network {
     // until all dirty chunks across all dimensions are snapshotted, then commit one atomic batch
     // (CAL-1039, CAL-1761).
     fn journal_tick(mut self) {
-        if self.journal_every <= 0 or self.halted {
+        if self.halted { return }
+        self.journal_past()
+        if self.journal_every <= 0 {
             return
         }
         self.prune_entity_logs()
@@ -18576,6 +18609,135 @@ impl Network {
         if self.journal_snapshot_live() {
             self.journal_in = self.journal_every
         }
+    }
+
+    // Once the saver has saved the world past the rescue journal, as that couldn't be written for long
+    // (CAL-2984): no batch is handed to it from then on. The world is saved whole, as an autosave does, and
+    // once the threads say that's on the disk, the saver removes the journal and a new one begins. Nothing is
+    // waited for: each step is looked at once a tick, and one that fails is asked again after a while.
+    fn journal_past(mut self) {
+        if self.without_journal == none {
+            let gone = if let s = self.saving { self.journal_every > 0 and s.went_past() } else { false }
+            if not gone { return }
+            self.leave_journal()
+        }
+        var past = self.without_journal.take() else return
+        past.ticks += 1
+        // Nothing but the journal's batches takes the points of interest of the worlds plugins made.
+        if past.ticks % past.every == 0 {
+            for d in self.all_levels() {
+                if self.journaled_dynamic_anvil.contains(d) { _ = self.levels[d].journal_anvil_pois(u64.wrap(self.world.game_time), 0) }
+            }
+        }
+        if past.wait > 0 {
+            past.wait -= 1
+            self.without_journal = some(past)
+            return
+        }
+        var refused = false
+        if let asked = past.ended.take() {
+            var reply = asked
+            match reply.next() {
+                none => past.ended = some(reply),
+                some(PastEnd.Anew) => {
+                    self.journal_anew(past.every)
+                    return
+                },
+                some(PastEnd.Unwritten) => refused = true,
+                // The saver has logged why.
+                some(PastEnd.Refused) => past.wait = WITHOUT_JOURNAL_WAIT,
+            }
+        } else if not past.probes.is_empty() {
+            var left = List<Receiver<bool>>()
+            while let p = past.probes.pop() {
+                var reply = p
+                match reply.next() {
+                    none => left.push(reply),
+                    some(said) => past.unwritten = past.unwritten or not said,
+                }
+            }
+            past.probes = left
+            if past.probes.is_empty() {
+                if past.unwritten { refused = true } else if let s = mut self.saving { past.ended = some(s.end_past()) }
+            }
+        } else if past.saved and self.all_levels().all(|d| self.levels[d].journal_saves_lit()) {
+            past.unwritten = false
+            past.probes = self.all_written_probes()
+        }
+        if refused {
+            past.wait = WITHOUT_JOURNAL_WAIT
+            if not past.said {
+                past.said = true
+                let folder = self.journal_setup!.folder.copy()
+                self.logs.push(Entry.warn(log_rescue_stays(Locale.En, folder.copy())).calcite(Look.Words(log_rescue_stays(self.locale, folder))).diagnostic())
+            }
+        }
+        self.without_journal = some(past)
+    }
+
+    // Has nothing handed to the rescue journal any more, and the world saved whole. A recording's replay
+    // has no such save, so there the next autosave is waited for.
+    fn leave_journal(mut self) {
+        self.without_journal = some(WithoutJournal { every: self.journal_every })
+        self.journal_every = 0
+        self.clear_staged_journal_chunks()
+        self.journal_prune_logs = none
+        self.journal_probes = none
+        self.journal_probe_due = none
+        self.journal_prune_wait_since = none
+        self.journal_prune_wait_warned = false
+        if let s = mut self.saving { s.go_without() }
+        for d in self.all_levels() {
+            if not self.shared_provider_dimensions.contains(d) { self.levels[d].journal_none() }
+            var es = self.take_entities(d)
+            if not es.shared_checkpoint {
+                es.journal_unloaded.clear()
+                es.journal_reloaded.clear()
+            }
+            self.put_entities(d, es)
+        }
+        if not self.link.recording() { _ = self.save_all(false, false) }
+    }
+
+    // What asks each level's threads whether they've written all they were handed. One that waits for the
+    // journal answers only once it has heard that nothing has to any more.
+    fn all_written_probes(mut self) -> List<Receiver<bool>> {
+        var out = List<Receiver<bool>>()
+        for d in self.all_levels() {
+            if let p = self.levels[d].chunk_flush_probe_at(PASSED) { out.push(p) }
+            if self.journaled_dynamic_anvil.contains(d) {
+                if let p = self.levels[d].poi_write_probe() { out.push(p) }
+            }
+            var es = self.take_entities(d)
+            if let jobs = mut es.jobs {
+                if let p = jobs.flush_probe_at(PASSED) { out.push(p) }
+            }
+            self.put_entities(d, es)
+        }
+        return out
+    }
+
+    // A new rescue journal, with a batch every `every` ticks, once the world is saved past the one before
+    // and that's gone. It has an ID of its own, and its first batch everything that isn't saved.
+    fn journal_anew(mut self, every: i32) {
+        let setup = self.journal_setup.copy() else return
+        let folder = setup.folder.copy()
+        var again = setup
+        again.id = hashed(again.id.to_bytes())
+        self.open_journal(again, every)
+        for d in self.all_levels() { self.levels[d].journal_unsaved() }
+        self.journal_whole = true
+        self.logs.push(Entry.info(log_rescue_anew(Locale.En, folder.copy())).calcite(Look.Words(log_rescue_anew(self.locale, folder))).diagnostic())
+    }
+
+    /// For a test: whether the world is saved past the rescue journal (CAL-2984).
+    pub fn without_journal_for_test(self) -> bool { return self.without_journal != none }
+
+    /// For a test: how many bytes may wait before the world is saved past the rescue journal, and before
+    /// some are let go of. Once it is, the clock is as though it was set back by `back` milliseconds. `after`
+    /// is how many nanoseconds the journal may take nothing while something waits for it.
+    pub fn limit_waiting_for_test(mut self, pass: u64, most: u64, back: i64 = 0, after: u64 = 300000000000) {
+        if let s = mut self.saving { s.limit_waiting(pass, most, back, after) }
     }
 
     // Live budgeted journal step: stages dirty chunks for as long as `journal_copy_ns` gives and
@@ -18652,6 +18814,8 @@ impl Network {
         let tick = u64.wrap(self.world.game_time)
         let server_tick = self.journal_server_tick
         let dims = self.all_levels()
+        let whole = self.journal_whole
+        self.journal_whole = false
         if drain_all {
             self.drain_all_journal_chunks(dims.copy())
         }
@@ -18677,7 +18841,7 @@ impl Network {
             }
             if let cx_cb_11888 = self.connections[i] {
                 let con = cx_cb_11888.value else panic("empty conn")
-                let progress = all_progress or journal_progress_due(con.accepted, prev_slot, cur_slot, progress_shares)
+                let progress = all_progress or whole or journal_progress_due(con.accepted, prev_slot, cur_slot, progress_shares)
                 self.push_deferred_player_saves(con, con.player.stats, progress, mut saves)
             }
         }
@@ -18696,7 +18860,11 @@ impl Network {
         let shares = journal_batches_in(JOURNAL_ENTITIES_TICKS, self.journal_every)
         for d in dims {
             let folder = self.dim_folder(d)
-            self.journal_entities(d, prev_slot, cur_slot, shares, batch_seq, "{folder}/entities", mut saves)
+            if whole {
+                self.journal_entities(d, 0, 0, 1, batch_seq, "{folder}/entities", mut saves)
+            } else {
+                self.journal_entities(d, prev_slot, cur_slot, shares, batch_seq, "{folder}/entities", mut saves)
+            }
             let pois = if self.journaled_dynamic_anvil.contains(d) {
                 self.levels[d].journal_anvil_pois(tick, batch_seq)
             } else if self.provider_dimensions.contains(d) {
@@ -19071,6 +19239,12 @@ impl Network {
     // The journal starts again once what's been handed to save is written: a full save of what it
     // holds (CAL-1039).
     fn journal_base(mut self, complete: bool = true) {
+        if let past = mut self.without_journal {
+            if complete { past.saved = true }
+        }
+        if self.without_journal != none and complete {
+            for d in self.all_levels() { self.levels[d].mark_journal_light_target() }
+        }
         if self.journal_every <= 0 {
             return
         }
@@ -43059,7 +43233,9 @@ impl Network {
             while not self.dynamic_opening.is_empty() {
                 let (sequence, dim, receiver) = self.dynamic_opening.remove(0)
                 var replies = receiver
-                if let result = replies.next() {
+                // Only the journal's batches save such a world, so it waits for one (CAL-2984).
+                let ready = if self.without_journal == none { replies.next() } else { none }
+                if let result = ready {
                     let record = WorldOpen { request: sequence, tick: tick, outcome: result.outcome }
                     self.link.world_open(record)
                     self.settle_world_open(record.copy(), result.stores, some(dim))
@@ -43452,6 +43628,20 @@ impl Network {
     }
 
     fn open_dynamic_anvil_journal(mut self, d: usize) {
+        if self.without_journal != none {
+            // It's in the journal that begins next, as the others are, `open_journal`.
+            self.levels[d].checkpoint_pois()
+            self.levels[d].set_poi_evict(not self.link.recording())
+            var alone = self.take_entities(d)
+            alone.list.journaling = true
+            // Nobody else tells its threads from when on what they write has to have its time.
+            let from = if let saving = self.saving { saving.past_from() } else { 0 }
+            self.levels[d].past_from(from)
+            if let jobs = mut alone.jobs { jobs.past_from(from) }
+            self.put_entities(d, alone)
+            self.journaled_dynamic_anvil.insert(d, true)
+            return
+        }
         let setup = self.journal_setup.copy()!
         var saving = self.saving.take()!
         let folder = self.dim_folder(d)
@@ -44901,6 +45091,8 @@ impl Network {
 
     // Whether the rescue folder holds no saver's journal but this server's, where there's one.
     fn journal_alone(self) -> bool {
+        // The journal the world is saved past can't let go of a world's records.
+        if self.without_journal != none { return false }
         let setup = self.journal_setup else return true
         let live = self.dynamic_journal else return true
         return live.alone(setup.folder.copy())
@@ -166976,6 +167168,7 @@ impl Network {
                 // Only a stopping server's generator says it (CAL-1066). Recorded, as a replay's
                 // generator never drains, so its level takes it here (CAL-1321).
                 Done.Drained => self.level_drained(dim),
+                Done.LetGo(chunks) => { if not self.link.recording() { self.levels[dim].save_again(chunks) } },
                 Done.Wrote(lines) => self.writes_logged(lines),
                 Done.DrainLogs(lines) => {
                     self.link.saved(lines.copy())
@@ -176912,7 +177105,7 @@ impl Network {
                 s.stop_gate(u64.wrap(self.world.game_time))
             }
         }
-        self.journal_clean_due = self.journal_every > 0
+        self.journal_clean_due = self.journal_every > 0 or self.without_journal != none
         self.rpc_notify("server/saved", none)
         self.flush()
         while let (_, _, up, _) = self.profile_uploads.pop() {

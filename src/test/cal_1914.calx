@@ -2,13 +2,15 @@
 /// file (CAL-1914): once the IO thread's told that the server stops, what the rescue journal has
 /// waits for the last saves, and once those are all asked, by the generator as it drains or by the close, a
 /// region goes as soon as none of its chunks is being encoded, while others still are. What's held is in
-/// the region files once it has closed.
+/// the region files once it has closed. With the world saved past the journal nothing else has it, so it's
+/// written as it comes (CAL-2984).
 /// A chunk saved late, as the generator drains, isn't held for ever.
 module test.cal_1914
 
 import nbt.snbt.{parse_compound}
 import protocol.ids.{DATA_VERSION}
 import server.chunk_jobs.{Ask, IoState, check_drain_flushes_a_late_save, open_io_state, step_io}
+import server.holding.{PASSED}
 import server.log.{Entry}
 import std.fs.{remove_dir_all, temp_dir}
 import std.net.{Net}
@@ -42,8 +44,9 @@ fn on_disk(dir: String, pos: ChunkPos) -> bool {
     return found
 }
 
-// Whether what the journal has stays held with nothing else to do, where the server stops or not.
-fn while_running(net: Net, stops: bool) {
+// Whether what the journal has stays held with nothing else to do, where the server stops or not, and with the
+// world saved past the journal, `past`.
+fn while_running(net: Net, stops: bool, past: bool) {
     let dir = temp_dir()!
     let (s, a, t, _work, _saves, _done, _gen) = open_io_state(RecordStore.anvil(StoreId.of_folder(dir.copy()), RecordKind.Chunk, dir.copy(), true), net.waker()!)
     var state = s
@@ -57,10 +60,11 @@ fn while_running(net: Net, stops: bool) {
         check(step_io(mut state, mut asks, false), String("the stop wasn't taken"))
     }
     hold(mut state, mut asks, mut to, pos)
-    to.send(Ask.Durable(5))
+    to.send(Ask.Durable(if past { PASSED } else { 5 }))
     while step_io(mut state, mut asks, false) {}
-    check(state.writes.is_empty() != stops, "with the server stopping {stops}, {state.writes.len()} chunks are held")
-    check(on_disk(dir.copy(), pos) != stops, "with the server stopping {stops}, the chunk is in its region file or not")
+    let holds = stops and not past
+    check(state.writes.is_empty() != holds, "with the server stopping {stops}, and past the journal {past}, {state.writes.len()} chunks are held")
+    check(on_disk(dir.copy(), pos) != holds, "with the server stopping {stops}, and past the journal {past}, the chunk is in its region file or not")
     to.send(Ask.Close)
     while step_io(mut state, mut asks, false) {}
     check(state.closed and state.writes.is_empty(), String("it didn't close"))
@@ -107,8 +111,9 @@ fn region_by_region(net: Net, drains: bool) {
 
 pub fn main() {
     let net = Net.new()!
-    while_running(net, false)
-    while_running(net, true)
+    while_running(net, false, false)
+    while_running(net, true, false)
+    while_running(net, true, true)
     region_by_region(net, false)
     region_by_region(net, true)
     let dir = temp_dir()!
