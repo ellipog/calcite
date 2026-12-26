@@ -2113,15 +2113,12 @@ impl ProviderFrame {
         var b = self.bindings.copy()
         b.unrouted = true
         var subject = PermissionSubject { player: player, mode: 0, uuid: PluginUuid { most: u64.wrap(uuid.most), least: u64.wrap(uuid.least) }, location: Location {}, dimension: String() }
-        if let online = b.online {
-            for entry in online.value {
-                if entry.info.player != player { continue }
-                let info = entry.info.copy()
-                subject.mode = info.game_mode
-                subject.location = Location { world: info.world, x: info.x, y: info.y, z: info.z, yaw: entry.yaw, pitch: entry.pitch }
-                for (handle, name) in self.worlds {
-                    if handle == info.world { subject.dimension = name.copy() }
-                }
+        if let entry = b.online_player(player) {
+            let info = entry.info.copy()
+            subject.mode = info.game_mode
+            subject.location = Location { world: info.world, x: info.x, y: info.y, z: info.z, yaw: entry.yaw, pitch: entry.pitch }
+            for (handle, name) in self.worlds {
+                if handle == info.world { subject.dimension = name.copy() }
             }
         }
         b.subject = some(subject)
@@ -4211,10 +4208,8 @@ pub struct PluginHost {
     nest: Box<[u64; 1]>? = none
     // Whether a plugin's call is under way, which `call` made.
     calling: bool = false
-    // The plugin whose live instance's call is under way, and this host's address as it was made,
-    // which the calls `step_out` lets run in the middle of it go through (CAL-2676).
+    // The plugin whose live instance's call is under way (CAL-2676).
     living: usize? = none
-    living_at: u64 = 0
     // The address of that call's `ServiceFrame`, 0 where it has none: whose services and plugin events
     // it's in now.
     living_frame: u64 = 0
@@ -6252,10 +6247,11 @@ impl PluginHost {
         // clock stopped where the recording's did (CAL-1737). A call for a client is taped the same,
         // and spends that client's part of the budget for clients, a raw hook's too (CAL-2019). A
         // raw hook's call for what the server sends is taped as a tick's is, a skip included, so a
-        // replay sends what the recording did (CAL-2072).
+        // replay sends what the recording did (CAL-2072). A live call is taped, so a replay stops it
+        // where the recording did (CAL-3167).
         let for_client = budget == Budget.Client or budget == Budget.Packet or budget == Budget.InboundFrame
         if for_client { self.plugins[i].guard.client = self.client }
-        let taped = if budget == Budget.Tick or budget == Budget.Outbound or for_client { call_begin(self.bindings.clocks, mut self.plugins[i].guard) } else { none }
+        let taped = if budget == Budget.Tick or budget == Budget.Outbound or budget == Budget.Live or for_client { call_begin(self.bindings.clocks, mut self.plugins[i].guard) } else { none }
         let saved_cutoff = if tick_limited { 0u64 } else { self.plugins[i].guard.swap_tick_cutoff(0) }
         if fired_in == SCOPE_REGION and self.plugins[i].granted & (1u64 << CAP_MINE_AS_PLAYER) != 0 and
             (kind == CALL_KIND_TASK or (kind == CALL_KIND_COMMAND and slot == SLOT_COMMAND) or
@@ -6963,9 +6959,6 @@ impl PluginHost {
         // A management RPC method's negative status is its error answer, as a service's failure
         // is, not a fault, so clients sending bad requests can't get its plugin disabled (CAL-2090).
         let faults = kind != CALL_KIND_RPC
-        // The server calls the host again in the middle of a live call, `step_out`, so where the host
-        // is has to be known outside this function (CAL-2676).
-        if scope == SCOPE_LIVE { self.living_at = unsafe { u64(addr_of(mut self).addr()) } }
         let winner = self.bindings.permissions
         // Like on_unload, a notification during shutdown cannot borrow a
         // service or permission provider that may already have shut down. Nor can a call made in the
@@ -6991,7 +6984,10 @@ impl PluginHost {
         }
         let owner = usize(winner!)
         var bindings = self.bindings.copy()
-        if scope == SCOPE_NET { bindings.online = bindings.net_players.copy() }
+        if scope == SCOPE_NET {
+            bindings.online = bindings.net_players.copy()
+            bindings.everyone = none
+        }
         var frame = ProviderFrame { plugins: PluginSlots.of(mut self.plugins), owner: owner, bindings: bindings, worlds: self.dimensions.copy() }
         self.bindings.voter = some(Voter { at: unsafe { u64(addr_of(mut frame).addr()) } })
         let out = invoke(mut self.plugins[i], mut self.runtimes, self.bindings, handler, slot, Entry.Call, scope, false, budget, kind, subject, input, faults)
@@ -8321,7 +8317,10 @@ impl PluginHost {
         var provider: Box<ProviderFrame>? = none
         if let owner = voter {
             var bindings = self.bindings.copy()
-            if scope == SCOPE_NET { bindings.online = bindings.net_players.copy() }
+            if scope == SCOPE_NET {
+                bindings.online = bindings.net_players.copy()
+                bindings.everyone = none
+            }
             let votes = ProviderFrame { plugins: plugins, bindings: bindings, worlds: self.dimensions.copy(), lender: lent_at, owner: usize(owner) }
             provider = some(unsafe {
                 let ptr = Box(votes).into_ptr()
@@ -8667,16 +8666,12 @@ impl PluginHost {
     }
 
     fn bind_session(mut self, raw: u64) -> bool {
-        let directory = self.bindings.online.copy() else return true
-        for p in directory.value {
-            if p.info.player == raw {
-                self.bindings.region_player = raw
-                self.bindings.region = p.region
-                self.bindings.region_world = p.info.world
-                return true
-            }
-        }
-        return false
+        if self.bindings.online == none { return true }
+        let p = self.bindings.online_player(raw) else return false
+        self.bindings.region_player = raw
+        self.bindings.region = p.region
+        self.bindings.region_world = p.info.world
+        return true
     }
 
     pub fn release_services(mut self) {
