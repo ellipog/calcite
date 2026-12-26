@@ -317,6 +317,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_poi` | 周围兴趣点的类型 `found` 及各自的位置 `at`。 | `pos`；`of`，类型 ID 列表；`radius`，以方块计，最多 4096；`taken`，0 表示还有空位的，1 表示已被占用的。 |
 | `get_attributes` | `attributes`，某类实体初始拥有的属性，各带其基础值。 | `of`，类型的 ID。 |
 | `get_burn` | 物品作为燃料燃烧的 `ticks`，不能燃烧时为 0。高炉和烟熏炉会更快耗尽它。 | 物品 `item`。 |
+| `get_left` | 实体离开世界时的样子：它保存的 `data`、它的 `box`、眼睛高度 `eyes`，以及它存在了多少 `ticks`。没有保留的则为空：服务器只保留插件询问过的最近几千个，而且只在有遵循 Paper 的插件运行时保留。 | 它当时的句柄 `entity`。 |
 | `get_synced_type` | `values`，某类生物刚生成时客户端拥有的值，写法与 `get_synced` 相同。 | `of`，类型的 ID。 |
 | `get_path_type` | 某处对行走的生物来说是什么，`type`：Minecraft 所用名称的小写，如 `walkable`。 | `pos`。 |
 | `get_saved` | 玩家保存的 `data`、一项统计的 `count`，或其首次到来、上一次离开、上次登录和上次出现的时间。玩家不必在线。 | `uuid`，以及 `kind` 和 `value`，或 `times`。 |
@@ -342,6 +343,8 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 狼 | `interested`，它是否歪着头。只读：`wet`。 |
 | 狐狸 | `interested`、`pouncing`、`faceplanted` 和 `defending`。 |
 | 猫 | `lying` 和 `head_up`。 |
+| 骆驼、骆驼尸壳 | `sitting`，1 立即坐下，0 立即站起。 |
+| 狼、猫、鹦鹉、鹦鹉螺 | `tame`，不论主人是谁。没有主人时不会保存。 |
 | 熊猫 | `sitting`、`on_back`、`rolling` 和 `sneezing`。`unhappy`、`sneeze` 和 `eating`，以游戏刻计。只读：`thunder`，它是否害怕雷暴。 |
 | 村民、流浪商人 | `unhappy`，它摇头多少游戏刻。 |
 | 悦灵 | `dancing` 和 `can_duplicate`。`keeps_dancing`，为 1 时没有唱片机也继续跳舞。`jukebox`，它随之跳舞的唱片机的位置，三个 int 的数组。 |
@@ -378,6 +381,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 盔甲架 | `moves`，为 0 时停在原处。`ticks_itself`，为 0 时它不会发生任何变化。 |
 | 物品 | `mob_pickup`，为 0 时生物不能捡起它。 |
 | 下落的方块 | `expires`，为 0 时可以一直下落。 |
+| 方块、物品和文本展示实体 | `start_interpolation`，开始移动前的刻数，不会保存。只能读取：要更改它，请使用数据中的 `start_interpolation`。 |
 | 矿车 | `damage`，离损坏有多近。`max_speed`，以方块每游戏刻计。`slows_empty`，无人乘坐时是否减速。`in_air` 和 `derailed`，三个 double，在空中和脱离铁轨时每游戏刻与速度相乘。 |
 | 船 | 只读：`status`：0 在水面，1 在水下，2 在流动的水下，3 在陆地，4 在空中。 |
 | 浮漂 | `hooked`，它钩住了谁。`wait_ticks`，鱼到来前的时间；`bite_ticks`，咬钩前的时间。`least_wait`、`most_wait`、`least_bite` 和 `most_bite`，它们的取值范围。`least_angle` 和 `most_angle`，鱼来的方向。`lures`、`sky` 和 `rain`，为 0 时不计饵钓、天空被遮挡和下雨对等待时间的影响。只读：`hook_state`，0 飞行中，1 已钩住，2 浮动；以及 `bites` 和 `open_water`，还有 `angler`，抛出它的人的 UUID。 |

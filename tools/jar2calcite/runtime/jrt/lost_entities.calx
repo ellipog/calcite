@@ -1,0 +1,185 @@
+module jrt.lost_entities
+
+import jrt.base.{NULL, Ref}
+import jrt.bodies.{Unborn, tag_at, tag_uuid}
+import jrt.classes.{BYTE_ARRAY, ENTITY_STORE, WEAK_HASH_MAP}
+import jrt.data.{Data}
+import jrt.entity_host.{body, left_behind, saved}
+import jrt.entity_kinds.{kind_of_class}
+import jrt.outside.{Uuid}
+import jrt.table.{Table}
+import jrt.vm.{Vm}
+import jrt.worlds.{uuid_hash}
+import std.nbt.{Tag, decode_any, encode_any}
+
+// Entities that are gone and that a plugin holds still. On Paper such an object goes on answering with what it was,
+// and keeps what's set on it, for as long as anybody has it. The server keeps what a plugin asked about as it goes,
+// and from the first question on it's here: as bytes beside the object, for as long as the object lasts, and the few
+// that were asked last among the host's `unborn`, which every getter and setter knows already. There one goes by an
+// ID of its own, since another with the same UUID may be in the world by now, loaded again from its chunk.
+
+/// Where an entity's object has its number.
+pub const NUMBER_PLACE: usize = 2
+/// The place of that table in the one `jrt/EntityStore`.
+const LAST: usize = 3
+/// How many are among the `unborn` at once.
+const MOST_AT_HAND: usize = 8
+
+// The ID an entity that's gone goes by there.
+fn own_id(who: Uuid, number: i32) -> Uuid {
+    return Uuid { most: who.most ^ 0x5F3759DF1B873593, least: who.least ^ (i64(number) << 20) ^ 0x2545F4914F6CDD1D }
+}
+
+// The table of what's kept, by the object. One that nobody has any more leaves it by itself.
+fn kept_table(vm: mut Vm) -> Ref {
+    let store = vm.single(ENTITY_STORE)
+    let had = vm.peek_r(store, LAST)
+    if had != NULL { return had }
+    let made = vm.new_with(WEAK_HASH_MAP, Data.Table(Table.new_weak(16, 0.75)))
+    vm.weak.push(made)
+    vm.put_r(store, LAST, made)
+    return made
+}
+
+// The node of an object in it, or -1. By who it is and its number, which no other has.
+fn node_of(vm: Vm, all: Ref, who: Uuid, number: i32) -> i32 {
+    let Table(t) = vm.objects[all.page()].value[all.slot()].data else return -1
+    var node = t.first(uuid_hash(who.most, who.least))
+    while node >= 0 {
+        let o = t.key(node)
+        if o != NULL and vm.peek_l(o, 0) == who.most and vm.peek_l(o, 1) == who.least and vm.peek_i(o, NUMBER_PLACE) == number { return node }
+        node = t.next_same(node)
+    }
+    return -1
+}
+
+// Keeps `bytes` for the object `this`, or for the one whose node is `node`.
+fn put_bytes(vm: mut Vm, all: Ref, node: i32, this: Ref, who: Uuid, bytes: List<u8>) {
+    let kept = vm.new_with(BYTE_ARRAY, Data.Bytes(bytes.map(|b| i8.wrap(b))))
+    if let Table(t) = mut vm.objects[all.page()].value[all.slot()].data {
+        if node >= 0 {
+            t.set_value(node, kept)
+        } else {
+            _ = t.insert(uuid_hash(who.most, who.least), this, kept, false)
+        }
+    }
+}
+
+fn written(u: Unborn) -> List<u8> {
+    var all = LinkedMap<String, Tag>()
+    all.insert("kind", Tag.String(u.kind.copy()))
+    all.insert("world", Tag.String(u.world.copy()))
+    all.insert("data", u.tag.copy())
+    if let state = u.state { all.insert("state", state.copy()) }
+    if let b = u.box { all.insert("box", Tag.List([Tag.Double(b.0), Tag.Double(b.1), Tag.Double(b.2), Tag.Double(b.3), Tag.Double(b.4), Tag.Double(b.5)])) }
+    all.insert("eyes", Tag.Double(u.eyes))
+    all.insert("ticks", Tag.Int(u.ticks))
+    var words = LinkedMap<String, Tag>()
+    for (word, n) in u.words { words.insert(word.copy(), Tag.Int(n)) }
+    all.insert("words", Tag.Compound(words))
+    var out: List<u8> = []
+    encode_any(Tag.Compound(all), mut out)
+    return out
+}
+
+// The same back, and from what the server says, which has neither its world nor its kind apart.
+fn read(all: Tag, kind: String, world: String, id: Uuid, number: i32) -> Unborn {
+    let data = all.get("data") ?? Tag.Compound(LinkedMap())
+    let named = (all.get("kind") ?? data.get("id") ?? Tag.End).as_str()
+    var u = Unborn { id: id, kind: named ?? kind.copy(), world: world.copy(), tag: data, number: number, is_leaving: true, is_out: true, is_lost: true }
+    u.state = all.get("state")
+    if let List(b) = all.get("box") ?? Tag.End {
+        if b.len() == 6 {
+            let at = b.map(|n| n.as_float() ?? 0.0)
+            u.box = some((at[0], at[1], at[2], at[3], at[4], at[5]))
+        }
+    }
+    u.eyes = (all.get("eyes") ?? Tag.End).as_float() ?? 0.0
+    u.ticks = i32.wrap((all.get("ticks") ?? Tag.End).as_int() ?? 0)
+    if let Compound(words) = all.get("words") ?? Tag.End {
+        for (word, n) in words { u.words.insert(word.copy(), i32.wrap(n.as_int() ?? 0)) }
+    }
+    return u
+}
+
+// Puts it among the `unborn`, where the one that has been there longest makes room for it.
+fn at_hand(vm: mut Vm, all: Ref, u: own Unborn) {
+    var many = 0usize
+    var oldest: usize? = none
+    for i in 0..vm.host.unborn.len() {
+        if not vm.host.unborn[i].is_lost { continue }
+        many += 1
+        if oldest == none { oldest = some(i) }
+    }
+    if let i = oldest {
+        if many >= MOST_AT_HAND {
+            let old = vm.host.unborn.remove(i)
+            let who = tag_uuid(tag_at(old.tag, "UUID") ?? Tag.End)
+            if let its = who {
+                let node = node_of(vm, all, its, old.number)
+                if node >= 0 { put_bytes(mut vm, all, node, NULL, its, written(old)) }
+            }
+        }
+    }
+    vm.host.unborn.push(u)
+}
+
+/// The ID the data of `this` goes by at the host, an entity that's gone from `world`, or `none` where nothing's kept
+/// of it. `is_taken` is for one the plugin has taken away and the server hasn't yet, and `is_gone` for one that's
+/// known not to come back.
+pub fn lost(vm: mut Vm, this: Ref, who: Uuid, world: String, is_taken: bool, is_gone: bool) -> Uuid? {
+    let number = vm.peek_i(this, NUMBER_PLACE)
+    let id = own_id(who, number)
+    if vm.host.unborn.any(|u| u.is_lost and u.id == id) { return some(id) }
+    let kind = kind_of_class(vm.class_at(this)) ?? "minecraft:unknown"
+    let all = kept_table(mut vm)
+    let node = node_of(vm, all, who, number)
+    if node >= 0 {
+        var bytes: List<u8> = []
+        if let Table(t) = vm.objects[all.page()].value[all.slot()].data {
+            let kept = t.value(node)
+            if let Bytes(raw) = vm.objects[kept.page()].value[kept.slot()].data { bytes = raw.map(|b| u8.wrap(b)) }
+        }
+        // Empty is one the server had nothing of.
+        if bytes.is_empty() { return none }
+        var at = 0usize
+        let ok(tag) = decode_any(bytes, mut at) else return none
+        at_hand(mut vm, all, read(tag, kind, world, id, number))
+        return some(id)
+    }
+    var found: Unborn? = none
+    if is_taken {
+        // It's asked as one that's there.
+        if let tag = saved(vm.host, who, "") {
+            var u = read(Tag.End, kind, world, id, number)
+            u.tag = tag
+            if let b = body(vm.host, who) {
+                u.box = some(b.box)
+                u.eyes = b.eye_height
+                u.ticks = b.ticks_lived
+            }
+            found = some(u)
+        }
+    }
+    if found == none {
+        // Without an answer it's asked again the next time.
+        let said = left_behind(vm.host, world, number) else return none
+        if said.get("data") == none {
+            if is_gone { put_bytes(mut vm, all, -1, this, who, []) }
+            return none
+        }
+        found = some(read(said, kind, world, id, number))
+    }
+    let u = found else return none
+    if tag_uuid(tag_at(u.tag, "UUID") ?? Tag.End) != some(who) { return none }
+    put_bytes(mut vm, all, -1, this, who, written(u))
+    at_hand(mut vm, all, u)
+    return some(id)
+}
+
+/// Keeps `u`, an entity as a plugin heard of it last, for its object.
+pub fn keep_bytes(vm: mut Vm, this: Ref, who: Uuid, u: Unborn) {
+    let all = kept_table(mut vm)
+    let node = node_of(vm, all, who, vm.peek_i(this, NUMBER_PLACE))
+    put_bytes(mut vm, all, node, this, who, written(u))
+}

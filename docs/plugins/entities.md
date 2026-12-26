@@ -317,6 +317,7 @@ And of a world, with `world_act`:
 | `get_poi` | The types of the points of interest around, `found`, and where each is, `at`. | `pos`, `of`, a list of type IDs, `radius` in blocks, at most 4096, and `taken`, 0 for those with room left and 1 for those somebody holds. |
 | `get_attributes` | `attributes`, the attributes that entities of a type start with, each with its base. | `of`, the type's ID. |
 | `get_burn` | How many `ticks` an item burns as a fuel, 0 for one that doesn't. A blast furnace or a smoker uses it up faster. | `item`, the item stack. |
+| `get_left` | What an entity was as it went out of the world: what it saved as `data`, its `box`, how high its `eyes` are and for how many `ticks` it was there. Nothing for one that is not kept: the server keeps the last few thousand that a plugin asked about, and only while a plugin that follows Paper runs. | `entity`, the handle it had. |
 | `get_synced_type` | `values`, what clients have of a mob of a type as it's made, as `get_synced` has them. | `of`, the type's ID. |
 | `get_path_type` | What a place is to a mob that walks, `type`: Minecraft's name for it in small letters, such as `walkable`. | `pos`. |
 | `get_saved` | A player's saved `data`, a statistic's `count`, or when they first came, left the time before, last logged in and were last seen. They needn't be online. | `uuid`, and `kind` and `value`, or `times`. |
@@ -342,6 +343,8 @@ Yes or no is 1 or 0. Another entity is its handle in the act, or 0 for none, and
 | Wolves | `interested`, whether it tilts its head. Only to look at: `wet`. |
 | Foxes | `interested`, `pouncing`, `faceplanted` and `defending`. |
 | Cats | `lying` and `head_up`. |
+| Camels, camel husks | `sitting`, 1 to sit down and 0 to stand up, at once. |
+| Wolves, cats, parrots, nautiluses | `tame`, whoever owns it. Without an owner it isn't saved. |
 | Pandas | `sitting`, `on_back`, `rolling` and `sneezing`. `unhappy`, `sneeze` and `eating`, in ticks. Only to look at: `thunder`, whether it's afraid of a storm. |
 | Villagers, wandering traders | `unhappy`, how many ticks it shakes its head. |
 | Allays | `dancing` and `can_duplicate`. `keeps_dancing`, 1 to dance on without a jukebox. `jukebox`, where the one it dances to is, an int array of three. |
@@ -378,6 +381,7 @@ Yes or no is 1 or 0. Another entity is its handle in the act, or 0 for none, and
 | Armor stands | `moves`, 0 to keep it where it is. `ticks_itself`, 0 so that nothing happens to it. |
 | Items | `mob_pickup`, 0 to keep mobs from picking it up. |
 | Falling blocks | `expires`, 0 to let it fall for as long as it takes. |
+| Block, item and text displays | `start_interpolation`, the ticks until it starts to move, which are never saved. Only to look at: change it with `start_interpolation` in its data. |
 | Minecarts | `damage`, how far it is from breaking. `max_speed`, in blocks a tick. `slows_empty`, whether it slows down with nobody in it. `in_air` and `derailed`, three doubles its speed is multiplied by each tick in the air and off its rails. |
 | Boats | Only to look at: `status`: 0 on water, 1 under it, 2 under flowing water, 3 on land, 4 in the air. |
 | Fishing hooks | `hooked`, whom it has caught. `wait_ticks`, how long until a fish comes, and `bite_ticks`, until it bites. `least_wait`, `most_wait`, `least_bite` and `most_bite`, what those are drawn from. `least_angle` and `most_angle`, where the fish comes from. `lures`, `sky` and `rain`, 0 to leave out what Lure, a covered sky and rain do to the wait. Only to look at: `hook_state`, 0 flying, 1 hooked, 2 bobbing, and `bites` and `open_water`, and `angler`, the UUID of who cast it. |

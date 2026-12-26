@@ -393,7 +393,7 @@ import world.fangs.{EvokerFangs}
 import world.light.{LightStates}
 import world.lightning.{BoltDue, LightningBolt}
 import world.omen_spawner.{OmenDue, OminousItemSpawner}
-import world.display.{BLOCK_DISPLAY, DISPLAY_UPDATE_INTERVAL, INTERACTION, INTERACTION_UPDATE_INTERVAL, ITEM_DISPLAY, MARKER, PROP_TRACKING_RANGE, Prop as PropEntity, TEXT_DISPLAY, air_state, prop_kind, prop_type}
+import world.display.{BLOCK_DISPLAY, DISPLAY_UPDATE_INTERVAL, INTERACTION, INTERACTION_UPDATE_INTERVAL, ITEM_DISPLAY, KEEPS_DELAY, MARKER, PROP_TRACKING_RANGE, Prop as PropEntity, TEXT_DISPLAY, air_state, prop_kind, prop_type}
 import world.custom_entity.{CustomEntity, CustomFacts, CustomSpawn, body_key}
 import world.dispenser.{dispense_loose, finish_loose, finish_tool, shot_of}
 import world.leash.{Held, LeashStep, center as box_middle, lead_stack, leash_area}
@@ -3948,8 +3948,11 @@ impl LentRegionEntities for LentEntities {
             if self.worlds.value[dim].0 == 0 or found != none { continue }
             let at = self.place(dim)
             if at == 0 { continue }
-            let es = unsafe { level_entities_at(at) }
-            if let entity = es.value.list.id_with_uuid((id.most, id.least)) { found = some(mob_handle(entity)) }
+            var es = unsafe { level_entities_at(at) }
+            if let entity = es.value.list.id_with_uuid((id.most, id.least)) {
+                found = some(mob_handle(entity))
+                es.value.list.ask_about(entity)
+            }
             unsafe { _ = es.into_ptr() }
         }
         return found
@@ -4071,13 +4074,16 @@ impl LentRegionEntities for TurnEntities {
 
     fn by_uuid(self, id: Uuid) -> u64? {
         let me = self.subject.snapshot
-        if u64.wrap(id.most) == me.uuid_most and u64.wrap(id.least) == me.uuid_least { return some(me.entity) }
+        let is_me = u64.wrap(id.most) == me.uuid_most and u64.wrap(id.least) == me.uuid_least
         if self.at != 0 {
-            let es = unsafe { level_entities_at(self.at) }
-            let mine = es.value.list.id_with_uuid((id.most, id.least))
+            var es = unsafe { level_entities_at(self.at) }
+            let mine = if is_me { some(i32.wrap(AbiHandle { raw: me.entity }.index())) } else { es.value.list.id_with_uuid((id.most, id.least)) }
+            if let entity = mine { es.value.list.ask_about(entity) }
             unsafe { _ = es.into_ptr() }
+            if is_me { return some(me.entity) }
             if let entity = mine { return some(mob_handle(entity)) }
         }
+        if is_me { return some(me.entity) }
         let rest = self.rest else return none
         return rest.by_uuid(id)
     }
@@ -11100,6 +11106,9 @@ fn changed_answer(changed: bool) -> LiveAnswer {
 
 // The shared flags a plugin may set of an entity, by what `state` calls them.
 const STATE_FLAGS: [(str, i32); 4] = [("gliding", FALL_FLYING_FLAG), ("swimming", SWIMMING_FLAG), ("invisible", INVISIBLE_FLAG), ("glowing", GLOWING_FLAG)]
+
+// Those of them anything has, a boat too, and as what a live handle knows them.
+const ANYTHING_FLAGS: [(str, u32); 3] = [("invisible", LIVE_FIELD_INVISIBLE), ("sneaking", LIVE_FIELD_SNEAKING), ("glowing", LIVE_FIELD_GLOWING)]
 
 // The words of the act `state` that aren't in `world.traits`.
 const STATE_WORDS: [str; 15] = ["gliding", "swimming", "invisible", "glowing", "sneaking", "sprinting", "jumping", "no_damage_ticks", "last_damage", "arrows", "stingers", "attack_ticks", "visual_only", "velocity", "after"]
@@ -54302,7 +54311,31 @@ impl Network {
         }
         if m.contains("patch") { after = merged_tag(after, m["patch"]) }
         if before.java_equals(after) { return }
-        if let ok = self.entity_data_set(d, id, after) { self.show_outside_tick(d) }
+        // Nor is when a display starts to move, which a plugin that follows Paper sets by itself.
+        if self.follows_paper() and not compound_in(m, "patch").contains("start_interpolation") {
+            var kept = JavaHashMap<String, Tag>()
+            kept.insert(String(KEEPS_DELAY), Tag.Byte(1i8))
+            after = merged_tag(after, Tag.Compound(kept))
+        }
+        // One that's tame with no owner isn't saved so, and would be wild once it's read again.
+        let had_owner = if let Tag.Compound(held) = before { held.contains("Owner") } else { false }
+        let was_tame = self.entity_told(d, id, "tame")
+        if let ok = self.entity_data_set(d, id, after) {
+            if was_tame and not self.entity_told(d, id, "tame") and not had_owner {
+                var all_now = self.take_entities(d)
+                _ = all_now.list.set_trait(id, String("tame"), Tag.Byte(1i8))
+                self.put_entities(d, all_now)
+            }
+            self.show_outside_tick(d)
+        }
+    }
+
+    // Whether the entity `id` is what the word `word` of `world.traits` says.
+    fn entity_told(mut self, d: usize, id: i32, word: str) -> bool {
+        let all = self.take_entities(d)
+        let there = (all.list.trait_of(id, String(word)) ?? Tag.End).number_int() ?? 0
+        self.put_entities(d, all)
+        return there != 0
     }
 
     // `set` of a player, whose data `data merge` can't change: each value put where it's kept.
@@ -54559,8 +54592,12 @@ impl Network {
                     var mob = lent
                     state_on_mob(mut mob, m)
                     all.list.give_back_mob(mob)
-                } else if let (x, y, z) = motion_said(m) {
-                    all.list.plugin_velocity(id, x, y, z)
+                } else {
+                    if let (x, y, z) = motion_said(m) { all.list.plugin_velocity(id, x, y, z) }
+                    // The flags every entity has, a boat's as well as a mob's.
+                    for (key, field) in ANYTHING_FLAGS {
+                        if m.contains(key) { _ = all.list.live_touch(id, none, LiveTouch.Field(field, if int_or(m, key, 0) != 0 { 1.0 } else { 0.0 })) }
+                    }
                 }
                 if m.contains("visual_only") {
                     if let lent = all.list.lend_bolt(id) {
@@ -55957,7 +55994,7 @@ impl Network {
     // mob is out of its level's list then, so its values come from where it is, and for what needs the list a
     // copy of it goes there, `turn_seat`, till the event is over, `end_looks`. Nothing changes it till then.
     fn look_in_turn(mut self, t: TurnEntities, raw: u64, what: String, with: Tag) -> LiveAnswer {
-        let is_plain = what == "attribute" or what == "body" or what == "get_data" or what == "get_near" or what == "get_state"
+        let is_plain = what == "attribute" or what == "body" or what == "get_data" or what == "get_near" or what == "get_state" or what == "get_left"
         if not is_plain or self.turn_looks != none { return LiveAnswer.Later }
         let is_subject = t.mob != 0 and raw == t.subject.snapshot.entity
         if is_subject and what == "get_data" {
@@ -56072,6 +56109,10 @@ impl Network {
                 "get_near" => self.plugin_near(d, m),
                 _ => self.plugin_seek(d, what, m),
             }
+        }
+        if what == "get_left" {
+            let Tag.Compound(m) = with else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a compound")
+            return self.plugin_left_look(usize.wrap(entity), m)
         }
         if what == "get_attributes" {
             let Tag.Compound(m) = with else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a compound")
@@ -56388,6 +56429,22 @@ impl Network {
         var out = JavaHashMap<String, Tag>()
         out.insert(String("values"), Tag.List(synced_said(data.each_value())))
         return LiveAnswer.Done(Tag.Compound(out))
+    }
+
+    // `get_left`: what the entity `entity` was as it went out of the level `d`, or nothing where that isn't
+    // kept, for a plugin that follows Paper and holds it still (CAL-2839).
+    fn plugin_left_look(self, d: usize, m: JavaHashMap<String, Tag>) -> LiveAnswer {
+        if not m.contains("entity") { return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no entity") }
+        let raw = m["entity"].number_long() ?? 0
+        if d >= self.levels.len() { return LiveAnswer.Refused(STATUS_STALE_HANDLE, "no such world") }
+        let from = self.entities_from(d)
+        if from == 0 { return LiveAnswer.Later }
+        let es = unsafe { level_entities_at(from) }
+        let kept = es.value.list.left_of(i32.wrap(AbiHandle { raw: u64.wrap(raw) }.index()))
+        unsafe { _ = es.into_ptr() }
+        let bytes = kept else return LiveAnswer.Done(Tag.Compound(JavaHashMap<String, Tag>()))
+        let ok(fields) = generation_nbt(bytes) else return LiveAnswer.Refused(STATUS_INTERNAL, "it can't be read")
+        return LiveAnswer.Done(Tag.Compound(fields))
     }
 
     // `get_path_type`: what kind of place the block `pos` is to somebody who walks, `getPathTypeStatic`.
@@ -73449,6 +73506,7 @@ impl Network {
             es.list.pearls_vanish = self.world.pearls_vanish
             es.list.notes_passed = self.dry == none and TELLS_PASSED.any(|event| self.plugins_listen(event))
             if not es.list.passed.is_empty() { es.list.passed.clear() }
+            es.list.keep_left(self.dry == none and self.follows_paper())
             es.list.asks_hits = self.dry == none and self.plugins_listen(EVENT_PROJECTILE_HIT)
             es.list.asks_clouds = self.dry == none and self.plugins_listen(EVENT_CLOUD_APPLY)
             es.list.asks_trips = self.dry == none and self.plugins_listen(EVENT_PORTAL_USE)

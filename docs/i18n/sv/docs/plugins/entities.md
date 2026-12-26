@@ -317,6 +317,7 @@ Och för en värld, med `world_act`:
 | `get_poi` | Typerna för intressepunkterna runt omkring, `found`, och var var och en är, `at`. | `pos`, `of`, en lista med typ-ID:n, `radius` i block, högst 4096, och `taken`, 0 för dem med plats kvar och 1 för dem någon håller. |
 | `get_attributes` | `attributes`, attributen som entiteter av en typ börjar med, vart och ett med sitt grundvärde. | `of`, typens ID. |
 | `get_burn` | Hur många `ticks` ett föremål brinner som bränsle, 0 för ett som inte brinner. En masugn eller en rökugn förbrukar det snabbare. | `item`, föremålet. |
+| `get_left` | Vad en entitet var när den försvann från världen: det den sparade som `data`, dess `box`, hur högt dess `eyes` sitter och hur många `ticks` den fanns. Ingenting för en som inte sparats: servern behåller de senaste få tusen som en plugin frågat om, och bara medan en plugin som följer Paper körs. | `entity`, handtaget den hade. |
 | `get_synced_type` | `values`, det klienterna har av en mobb av en typ när den skapas, så som `get_synced` har dem. | `of`, typens ID. |
 | `get_path_type` | Vad en plats är för en mobb som går, `type`: Minecrafts namn på den med små bokstäver, som `walkable`. | `pos`. |
 | `get_saved` | En spelares sparade `data`, en statistiks `count`, eller när spelaren först kom, lämnade förra gången, senast loggade in och senast sågs. Spelaren behöver inte vara ansluten. | `uuid`, och `kind` och `value`, eller `times`. |
@@ -342,6 +343,8 @@ Ja eller nej är 1 eller 0. En annan entitet är sitt handtag i handlingen, elle
 | Vargar | `interested`, om den lägger huvudet på sned. Bara för läsning: `wet`. |
 | Rävar | `interested`, `pouncing`, `faceplanted` och `defending`. |
 | Katter | `lying` och `head_up`. |
+| Kameler, kamelhuskar | `sitting`, 1 för att sätta sig och 0 för att resa sig, genast. |
+| Vargar, katter, papegojor, nautilusar | `tame`, vem som än äger den. Utan ägare sparas det inte. |
 | Pandor | `sitting`, `on_back`, `rolling` och `sneezing`. `unhappy`, `sneeze` och `eating`, i tickar. Bara för läsning: `thunder`, om den är rädd för ett oväder. |
 | Bybor, kringresande handlare | `unhappy`, hur många tickar den skakar på huvudet. |
 | Allays | `dancing` och `can_duplicate`. `keeps_dancing`, 1 för att dansa vidare utan jukebox. `jukebox`, var jukeboxen den dansar till står, en int-array på tre. |
@@ -378,6 +381,7 @@ Ja eller nej är 1 eller 0. En annan entitet är sitt handtag i handlingen, elle
 | Rustningsställ | `moves`, 0 för att hålla det där det är. `ticks_itself`, 0 för att inget ska hända med det. |
 | Föremål | `mob_pickup`, 0 för att hindra mobbar från att plocka upp det. |
 | Fallande block | `expires`, 0 för att låta det falla så länge det tar. |
+| Block-, föremåls- och textvisningar | `start_interpolation`, antalet tick tills den börjar röra sig, som aldrig sparas. Kan bara läsas: ändra det med `start_interpolation` i dess data. |
 | Gruvvagnar | `damage`, hur nära den är att gå sönder. `max_speed`, i block per tick. `slows_empty`, om den saktar in när ingen sitter i den. `in_air` och `derailed`, tre double-värden som farten multipliceras med varje tick i luften och utanför rälsen. |
 | Båtar | Bara för läsning: `status`: 0 på vatten, 1 under vatten, 2 under rinnande vatten, 3 på land, 4 i luften. |
 | Fiskekrokar | `hooked`, vem den har fångat. `wait_ticks`, hur länge tills det kommer en fisk, och `bite_ticks`, tills den nappar. `least_wait`, `most_wait`, `least_bite` och `most_bite`, det som de dras från. `least_angle` och `most_angle`, varifrån fisken kommer. `lures`, `sky` och `rain`, 0 för att bortse från vad Lockelse, en täckt himmel och regn gör med väntetiden. Bara för läsning: `hook_state`, 0 flyger, 1 fångat, 2 guppar, och `bites` och `open_water` och `angler`, UUID för den som kastade ut den. |

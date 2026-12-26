@@ -317,6 +317,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_poi` | 周りの目標地点の種類 `found` と、それぞれの場所 `at`。 | `pos`、種類の ID のリスト `of`、ブロック単位で最大 4096 の `radius`、空きのあるものなら 0、だれかが使っているものなら 1 の `taken`。 |
 | `get_attributes` | ある種類のエンティティが最初に持つ属性の `attributes`。それぞれの基本値つき。 | 種類の ID の `of`。 |
 | `get_burn` | アイテムが燃料として燃える `ticks`。燃えないものは 0。溶鉱炉や燻製器ではもっと早く燃え尽きます。 | アイテムの `item`。 |
+| `get_left` | ワールドから消えたときのエンティティの状態。保存されていた `data`、`box`、目の高さ `eyes`、存在していた `ticks`。残っていないものは空です。サーバーが残すのは、プラグインが問い合わせたもののうち最近の数千件で、Paper に従うプラグインが動いている間だけです。 | 持っていたハンドルの `entity`。 |
 | `get_synced_type` | ある種類のモブが作られた時点でクライアントが持つ値 `values`。形は `get_synced` と同じです。 | 種類の ID の `of`。 |
 | `get_path_type` | 歩くモブにとってその場所が何かを表す `type`。`walkable` のような、Minecraft での名前の小文字です。 | `pos`。 |
 | `get_saved` | プレイヤーの保存された `data`、統計の `count`、または最初に来た時刻、前回退出した時刻、最後にログインした時刻、最後に見られた時刻。オンラインでなくてもかまいません。 | `uuid` と、`kind` と `value`、または `times`。 |
@@ -342,6 +343,8 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | オオカミ | `interested` は首をかしげているかどうか。読み取り専用は `wet`。 |
 | キツネ | `interested`、`pouncing`、`faceplanted`、`defending`。 |
 | ネコ | `lying` と `head_up`。 |
+| ラクダ、ラクダのハスク | `sitting`。1 ですぐに座り、0 ですぐに立ちます。 |
+| オオカミ、ネコ、オウム、オウムガイ | 飼い主が誰でも `tame`。飼い主がいないと保存されません。 |
 | パンダ | `sitting`、`on_back`、`rolling`、`sneezing`。ティック数の `unhappy`、`sneeze`、`eating`。読み取り専用は、嵐におびえているかどうかの `thunder`。 |
 | 村人、行商人 | `unhappy` は首を振るティック数。 |
 | アレイ | `dancing` と `can_duplicate`。`keeps_dancing` を 1 にすると、ジュークボックスがなくても踊り続けます。`jukebox` は、合わせて踊っているジュークボックスの場所で、3 つの int の配列。 |
@@ -378,6 +381,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 防具立て | `moves` を 0 にするとその場にとどまります。`ticks_itself` を 0 にすると何も起こりません。 |
 | アイテム | `mob_pickup` を 0 にするとモブに拾われません。 |
 | 落下中のブロック | `expires` を 0 にすると、時間の制限なく落ち続けます。 |
+| ブロック、アイテム、テキストのディスプレイ | `start_interpolation` は動き始めるまでの tick 数で、保存されません。読み取り専用です。変えるにはデータの `start_interpolation` を使います。 |
 | トロッコ | `damage` は壊れるまでの進み具合。`max_speed` は 1 ティックあたりのブロック数。`slows_empty` は誰も乗っていないときに減速するかどうか。`in_air` と `derailed` は、空中とレールの外で毎ティック速度に掛けられる 3 つの double。 |
 | ボート | 読み取り専用は `status`: 0 水上、1 水中、2 流れる水の中、3 陸上、4 空中。 |
 | 釣り針 | `hooked` は掛かった相手。`wait_ticks` は魚が来るまで、`bite_ticks` は食いつくまでの時間。`least_wait`、`most_wait`、`least_bite`、`most_bite` はそれらを決める範囲。`least_angle` と `most_angle` は魚が来る方向。`lures`、`sky`、`rain` を 0 にすると、入れ食い、空が覆われていること、雨が待ち時間に影響しません。読み取り専用は、0 飛行中、1 掛かった、2 浮いているの `hook_state` と、`bites`、`open_water`、投げた人の UUID の `angler`。 |

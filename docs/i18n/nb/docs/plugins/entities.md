@@ -317,6 +317,7 @@ Og for en verden, med `world_act`:
 | `get_poi` | Typene til interessepunktene rundt, `found`, og hvor hvert av dem er, `at`. | `pos`, `of`, en liste med type-ID-er, `radius` i blokker, høyst 4096, og `taken`, 0 for dem med ledig plass og 1 for dem noen holder. |
 | `get_attributes` | `attributes`, attributtene entiteter av en type starter med, hver med grunnverdien sin. | `of`, typens ID. |
 | `get_burn` | Hvor mange `ticks` en gjenstand brenner som brensel, 0 for en som ikke brenner. En masovn eller en røykovn bruker den opp raskere. | `item`, gjenstanden. |
+| `get_left` | Hva en entitet var da den forsvant fra verdenen: det den lagret som `data`, `box`, hvor høyt `eyes` sitter, og hvor mange `ticks` den var der. Ingenting for en som ikke er tatt vare på: serveren tar vare på de siste få tusen som en plugin har spurt om, og bare mens en plugin som følger Paper kjører. | `entity`, håndtaket den hadde. |
 | `get_synced_type` | `values`, det klientene har av en mob av en type idet den lages, slik `get_synced` har dem. | `of`, typens ID. |
 | `get_path_type` | Hva et sted er for en mob som går, `type`: navnet Minecraft har på det, med små bokstaver, som `walkable`. | `pos`. |
 | `get_saved` | De lagrede dataene til en spiller, `data`, tallet i en statistikk, `count`, eller når spilleren først kom, gikk forrige gang, sist logget inn og sist ble sett. Spilleren trenger ikke å være logget inn. | `uuid`, og `kind` og `value`, eller `times`. |
@@ -342,6 +343,8 @@ Ja eller nei er 1 eller 0. En annen entitet er sitt handle i handlingen, eller 0
 | Ulver | `interested`, om den legger hodet på skakke. Bare til å lese: `wet`. |
 | Rever | `interested`, `pouncing`, `faceplanted` og `defending`. |
 | Katter | `lying` og `head_up`. |
+| Kameler, kamelhusker | `sitting`, 1 for å sette seg og 0 for å reise seg, med en gang. |
+| Ulver, katter, papegøyer, nautiluser | `tame`, uansett hvem som eier den. Uten eier lagres det ikke. |
 | Pandaer | `sitting`, `on_back`, `rolling` og `sneezing`. `unhappy`, `sneeze` og `eating`, i tick. Bare til å lese: `thunder`, om den er redd for et uvær. |
 | Landsbyboere, omreisende handelsfolk | `unhappy`, hvor mange tick den rister på hodet. |
 | Allayer | `dancing` og `can_duplicate`. `keeps_dancing`, 1 for å danse videre uten platespiller. `jukebox`, hvor platespilleren den danser til står, en int-array på tre. |
@@ -378,6 +381,7 @@ Ja eller nei er 1 eller 0. En annen entitet er sitt handle i handlingen, eller 0
 | Rustningsstativer | `moves`, 0 for å holde det der det er. `ticks_itself`, 0 for at ingenting skal skje med det. |
 | Gjenstander | `mob_pickup`, 0 for å hindre mobs i å plukke den opp. |
 | Fallende blokker | `expires`, 0 for å la den falle så lenge det tar. |
+| Blokk-, gjenstands- og tekstvisninger | `start_interpolation`, antall tick til den begynner å bevege seg, som aldri lagres. Kan bare leses: endre det med `start_interpolation` i dataene. |
 | Gruvevogner | `damage`, hvor nær den er å gå i stykker. `max_speed`, i blokker per tick. `slows_empty`, om den bremser når ingen sitter i den. `in_air` og `derailed`, tre doubler som farten ganges med hvert tick i lufta og utenfor skinnene. |
 | Båter | Bare til å lese: `status`: 0 på vann, 1 under vann, 2 under rennende vann, 3 på land, 4 i lufta. |
 | Fiskekroker | `hooked`, hvem den har fanget. `wait_ticks`, hvor lenge til det kommer en fisk, og `bite_ticks`, til den biter. `least_wait`, `most_wait`, `least_bite` og `most_bite`, det disse trekkes fra. `least_angle` og `most_angle`, hvor fisken kommer fra. `lures`, `sky` og `rain`, 0 for å se bort fra det Lokk, en dekket himmel og regn gjør med ventetiden. Bare til å lese: `hook_state`, 0 flyr, 1 fanget, 2 dupper, og `bites` og `open_water` og `angler`, UUID-en til den som kastet den ut. |

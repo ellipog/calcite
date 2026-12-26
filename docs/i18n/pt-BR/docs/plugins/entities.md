@@ -317,6 +317,7 @@ E de um mundo, com `world_act`:
 | `get_poi` | Os tipos dos pontos de interesse em volta, `found`, e onde está cada um, `at`. | `pos`, `of`, uma lista de IDs de tipos, `radius` em blocos, no máximo 4096, e `taken`, 0 para os que têm lugar e 1 para os que alguém ocupa. |
 | `get_attributes` | `attributes`, os atributos com que as entidades de um tipo começam, cada um com a sua base. | `of`, o ID do tipo. |
 | `get_burn` | Quantos `ticks` um item queima como combustível, 0 se não queima. Um alto-forno ou um defumador o gasta mais rápido. | `item`, o item. |
+| `get_left` | O que uma entidade era ao sair do mundo: o que salvava em `data`, sua `box`, a altura dos `eyes` e por quantos `ticks` esteve lá. Nada para uma que não foi guardada: o servidor guarda os últimos milhares sobre os quais um plugin perguntou, e só enquanto roda um plugin que segue o Paper. | `entity`, o identificador que ela tinha. |
 | `get_synced_type` | `values`, o que os clientes têm de um mob de um tipo assim que é criado, como em `get_synced`. | `of`, o ID do tipo. |
 | `get_path_type` | O que um lugar é para um mob que anda, `type`: o nome que o Minecraft lhe dá em minúsculas, como `walkable`. | `pos`. |
 | `get_saved` | Os `data` salvos de um jogador, o `count` de uma estatística, ou quando ele chegou pela primeira vez, saiu da vez anterior, entrou pela última vez e foi visto pela última vez. Ele não precisa estar conectado. | `uuid`, e `kind` e `value`, ou `times`. |
@@ -342,6 +343,8 @@ Sim ou não é 1 ou 0. Outra entidade é o seu handle na ação, ou 0 para nenhu
 | Lobos | `interested`, se inclina a cabeça. Só para ler: `wet`. |
 | Raposas | `interested`, `pouncing`, `faceplanted` e `defending`. |
 | Gatos | `lying` e `head_up`. |
+| Camelos, camelos husk | `sitting`, 1 para sentar e 0 para levantar, na hora. |
+| Lobos, gatos, papagaios, náutilos | `tame`, seja quem for o dono. Sem dono, não é salvo. |
 | Pandas | `sitting`, `on_back`, `rolling` e `sneezing`. `unhappy`, `sneeze` e `eating`, em ticks. Só para ler: `thunder`, se tem medo de uma tempestade. |
 | Aldeões, vendedores ambulantes | `unhappy`, por quantos ticks balança a cabeça. |
 | Allays | `dancing` e `can_duplicate`. `keeps_dancing`, 1 para continuar dançando sem jukebox. `jukebox`, onde está a jukebox com a qual dança, um array de int de três. |
@@ -378,6 +381,7 @@ Sim ou não é 1 ou 0. Outra entidade é o seu handle na ação, ou 0 para nenhu
 | Suportes de armaduras | `moves`, 0 para mantê-lo onde está. `ticks_itself`, 0 para que nada aconteça com ele. |
 | Itens | `mob_pickup`, 0 para que mobs não o peguem. |
 | Blocos caindo | `expires`, 0 para que caia pelo tempo que for preciso. |
+| Displays de bloco, item e texto | `start_interpolation`, os ticks até começar a se mover, que nunca são salvos. Somente leitura: mude com `start_interpolation` nos dados. |
 | Carrinhos de mina | `damage`, quão perto está de quebrar. `max_speed`, em blocos por tick. `slows_empty`, se freia quando não leva ninguém. `in_air` e `derailed`, três double pelos quais a velocidade é multiplicada a cada tick no ar e fora dos trilhos. |
 | Barcos | Só para ler: `status`: 0 na água, 1 debaixo dela, 2 debaixo de água corrente, 3 em terra, 4 no ar. |
 | Anzóis | `hooked`, quem ele fisgou. `wait_ticks`, quanto falta para vir um peixe, e `bite_ticks`, para ele morder. `least_wait`, `most_wait`, `least_bite` e `most_bite`, de onde esses são sorteados. `least_angle` e `most_angle`, de onde o peixe vem. `lures`, `sky` e `rain`, 0 para não contar o que Isca, um céu coberto e a chuva fazem com a espera. Só para ler: `hook_state`, 0 voando, 1 fisgado, 2 boiando, e `bites` e `open_water` e `angler`, o UUID de quem o lançou. |
