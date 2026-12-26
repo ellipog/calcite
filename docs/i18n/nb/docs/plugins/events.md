@@ -259,6 +259,8 @@ Samhandling med blokker, items og entiteter bruker klientbudsjettet. Ved avbrudd
 
 `"player_attack_block"` er et venstreklikk på en blokk, før noe skjer med den: før en noteblokk spiller, redstone-malm lyser opp eller den første sprekken vises. Den kommer én gang hver gang en spiller begynner på en blokk, ikke for hver tick spilleren graver, og i kreativ modus for hver blokk som brytes. Bruk den til et verktøy som markerer eller undersøker blokker, eller for å hindre at en noteblokk spiller. For å hindre at en blokk brytes, avbryter du `"player_break_check"` eller bruker en [boks](worlds-and-blocks.md#protect-log-and-edit-a-world), siden en endret klient kan fullføre en graving den aldri startet. I kreativ modus kommer den også med et sverd i hånden, som ikke bryter noe der. Å avbryte den avslutter gravingen. Spilleren får blokken og det som er i den, tilbake, og ingen andre ser en sprekk. Spillerens egen klient tegner sprekker så lenge knappen holdes inne, noe en server ikke kan stoppe, og når den tror at blokken er brutt, begynner den på nytt, så hendelsen kommer igjen. En tilskuer, eller en spiller i eventyrmodus med et verktøy som ikke kan bryte blokken, sender ikke mer enn en `"player_swing"`.
 
+Flytter du spilleren utenfor rekkevidde i samme verden, stopper slaget. En flytting til en annen verden skjer først etter klikket. Avbryt også hendelsen hvis du vil stoppe slaget.
+
 ```calx
 import calcite.{AbiError, BlockPos, RegionCtx}
 import calcite.attrs.{on, plugin}

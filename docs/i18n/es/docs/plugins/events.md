@@ -259,6 +259,8 @@ Las interacciones con bloques, objetos y entidades usan el presupuesto del clien
 
 `"player_attack_block"` es un clic izquierdo en un bloque, antes de que le pase nada: antes de que suene un bloque musical, se ilumine una mena de redstone o aparezca la primera grieta. Llega una vez cada vez que un jugador empieza con un bloque, no en cada tick que pica, y en creativo por cada bloque que rompe. Úsalo para una herramienta que marca o inspecciona bloques, o para que un bloque musical no suene. Para que un bloque no se rompa, cancela `"player_break_check"` o usa una [caja](worlds-and-blocks.md#protect-log-and-edit-a-world), porque un cliente modificado puede terminar una excavación que nunca empezó. En creativo también llega con una espada en la mano, que ahí no rompe nada. Cancelarlo termina la excavación. El jugador vuelve a recibir el bloque y lo que contiene, y nadie más ve una grieta. Su propio cliente dibuja grietas mientras mantiene pulsado el botón, cosa que un servidor no puede impedir, y cuando cree que el bloque está roto empieza de nuevo, así que el evento vuelve a llegar. Un espectador, o un jugador en modo aventura cuya herramienta no puede romper el bloque, no envía más que un `"player_swing"`.
 
+Si mueves al jugador fuera del alcance del bloque en el mismo mundo, se detiene el golpe. El cambio a otro mundo se aplica después del clic. Si quieres evitar el golpe, cancela también el evento.
+
 ```calx
 import calcite.{AbiError, BlockPos, RegionCtx}
 import calcite.attrs.{on, plugin}

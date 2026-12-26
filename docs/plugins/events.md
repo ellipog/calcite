@@ -259,6 +259,8 @@ Block, item and entity interactions run on the client's budget. Cancelling a blo
 
 `"player_attack_block"` is a left click on a block, before anything happens to it: before a note block plays, redstone ore lights up or the first crack shows. It comes once each time a player starts on a block, not for every tick they dig, and in creative for each block they break. Use it for a tool that marks or inspects blocks, or to keep a note block from playing. To keep a block from being broken, cancel `"player_break_check"` or use a [box](worlds-and-blocks.md#protect-log-and-edit-a-world), as a changed client can finish a dig it never started. In creative it also comes with a sword in hand, which breaks nothing there. Cancelling ends the dig. The player gets the block and what's in it back, and nobody else sees a crack. Their own client draws cracks for as long as they hold the button, which a server can't stop, and when it thinks the block is broken it starts again, so the event comes again. A spectator, or a player in adventure mode whose tool can't break the block, sends no more than a `"player_swing"`.
 
+Moving the player out of reach in the same world stops the hit. A move to another world takes effect after the click. Cancel the event as well if you want to stop the hit.
+
 ```calx
 import calcite.{AbiError, BlockPos, RegionCtx}
 import calcite.attrs.{on, plugin}

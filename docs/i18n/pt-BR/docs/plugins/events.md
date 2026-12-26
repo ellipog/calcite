@@ -259,6 +259,8 @@ As interações com blocos, itens e entidades rodam no orçamento do cliente. Ca
 
 `"player_attack_block"` é um clique esquerdo em um bloco, antes que algo aconteça com ele: antes que um bloco musical toque, o minério de redstone acenda ou a primeira rachadura apareça. Ele chega uma vez a cada vez que um jogador começa um bloco, não a cada tick em que cava, e no criativo a cada bloco que quebra. Use-o para uma ferramenta que marca ou inspeciona blocos, ou para impedir que um bloco musical toque. Para impedir que um bloco seja quebrado, cancele `"player_break_check"` ou use uma [caixa](worlds-and-blocks.md#protect-log-and-edit-a-world), porque um cliente modificado pode terminar uma escavação que nunca começou. No criativo, ele também chega com uma espada na mão, que ali não quebra nada. Cancelar encerra a escavação. O jogador recebe de volta o bloco e o que há nele, e ninguém mais vê uma rachadura. O cliente do próprio jogador desenha rachaduras enquanto o botão está pressionado, o que um servidor não pode impedir, e, quando acha que o bloco quebrou, começa de novo, então o evento chega de novo. Um espectador, ou um jogador no modo aventura cuja ferramenta não pode quebrar o bloco, não envia mais do que um `"player_swing"`.
 
+Se você mover o jogador para fora do alcance do bloco no mesmo mundo, o golpe será interrompido. A mudança para outro mundo só acontece depois do clique. Para impedir o golpe, cancele também o evento.
+
 ```calx
 import calcite.{AbiError, BlockPos, RegionCtx}
 import calcite.attrs.{on, plugin}
