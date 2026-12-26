@@ -1,7 +1,8 @@
-/// Cancel a zombie's target at the barrier and replay the native and Wasm
-/// traces with one and four workers.
+/// Cancel targets chosen on the server thread and on workers. Replay the
+/// native and Wasm traces with one and four workers.
 module test.plugin_entity_lifecycle
 
+import plugin.host.{mob_handle}
 import plugin.loader.{Notice}
 import server.link.{Link}
 import std.env.{variable}
@@ -24,8 +25,9 @@ pub struct Keeper {
 
 @on("entity_target")
 pub fn targeted(ctx: RegionCtx, e: Event) ! AbiError {
+    let mob = e.get<u64>("entity") else fail AbiError { code: -1 }
     let has = if let _ = e.fields.find(String("target")) { true } else { false }
-    try ctx.log(LOG_LEVEL_INFO, "target {has}")
+    try ctx.log(LOG_LEVEL_INFO, "target {has} {mob}")
     if has { try Event.cancel(ctx, true) }
 }
 "#
@@ -53,6 +55,43 @@ fn expect(rig: mut Rig, trace: mut List<String>, row: str) {
     trace.extend(got)
 }
 
+// Zombies visit villages, so their goals wait for a resume on the server
+// thread. Creepers choose on the worker itself. Each region lends two in
+// succession, reusing the same list for the second wave.
+fn worker_targets(rig: mut Rig, trace: mut List<String>) {
+    rig.console("gamerule mob_drops false")
+    rig.console("kill @e[type=zombie]")
+    let alex = rig.join("Alex")
+    rig.console("gamemode creative @a")
+    rig.console("tp Alex 1032 -60 0")
+    rig.accept_pending(alex)
+    rig.tick_n(25)
+    trace.extend(heard(mut rig))
+    for x in [1032, 8] {
+        for z in [6, -6] {
+            rig.console("summon creeper {x} -60 {z}")
+        }
+    }
+    // Give each mob a tick before the hit so its hurt timestamp changes.
+    rig.tick()
+    rig.console("gamemode survival @a")
+    rig.console("execute as @e[type=creeper] at @s run damage @s 1 minecraft:player_attack by @p")
+    let before = rig.server.live_actor_turns()
+    rig.tick_n(2)
+    let ran = rig.server.live_actor_turns() - before
+    assert(rig.server.mob_turn_width(0) == 2 and ran == 8, "expected two waves in each of two ticks, got {ran} worker turns")
+    let heard_of = heard(mut rig)
+    var count = 0
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        if p.kind != "minecraft:creeper" { continue }
+        count += 1
+        assert(heard_of.contains("target true {mob_handle(p.id)}"), "no worker target for {p.id}: {heard_of}")
+        assert(rig.server.mob_target(0, p.id) == none, "a worker's cancelled target stuck")
+    }
+    assert(count == 4)
+    trace.extend(heard_of)
+}
+
 fn scene(rig: mut Rig) -> List<String> {
     var trace = List<String>()
     rig.console("gamerule spawn_mobs false")
@@ -71,7 +110,7 @@ fn scene(rig: mut Rig) -> List<String> {
     let hunted = heard(mut rig)
     var saw = false
     for line in hunted {
-        if line == "target true" { saw = true }
+        if line.starts_with("target true ") { saw = true }
         else { assert(line.starts_with("target "), "unexpected trace: {hunted}") }
     }
     assert(saw, "no target told of the zombie: {hunted}")
@@ -83,6 +122,7 @@ fn scene(rig: mut Rig) -> List<String> {
     }
     assert(zombies == 1, "the summoned zombie must still be alive")
     trace.extend(hunted)
+    worker_targets(mut rig, mut trace)
     return trace
 }
 
@@ -91,10 +131,12 @@ fn wasm_built(dir: String) -> bool {
 }
 
 fn record(dir: String) {
+    set_workers(1)
     let (v, host) = load_vanilla_data_for(plugin_host(dir.copy(), ["lifecycle"], wasm: wasm_built(dir)))
     let net = Net.new()!
     var server = open_server_on(v, Link.record(net), join(dir.copy(), "world"), true)
     server.install_plugins(host)
+    server.enable_live_actors()
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
     let trace = scene(mut rig)
@@ -111,8 +153,10 @@ fn replay(dir: String) {
     let (v, host) = load_vanilla_data_for(plugin_host(dir.copy(), ["lifecycle"], replays: true, wasm: wasm_built(dir)))
     var server = open_server_on(v, Link.replay(read(join(dir.copy(), "inputs"))!)!, join(dir.copy(), "world-{workers}"), true, false)
     server.install_plugins(host)
+    server.enable_live_actors()
     let report = server.replay_all()
     assert(report.same(), report.to_string())
+    assert(server.live_actor_turns() >= 8, "no worker waves on {workers} workers")
     let d = mut server.driver.value else panic("no plugins")
     let got = lines(d.host.take_notices())
     assert(got.join("\n") == read_text(join(dir, "lifecycle.trace"))!!, "lifecycle on {workers} workers: {got}")

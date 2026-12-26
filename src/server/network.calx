@@ -41378,6 +41378,11 @@ impl Network {
     // asked for again after the event, as `kick_command` had it. Never put this hook on
     // `disconnect`.
     fn kick_player(mut self, slot: usize, reason: own Component) -> Component? {
+        // The first kick can leave the connection in its slot until the next tick.
+        if let bx = self.connections[slot] {
+            let c = bx.value else return none
+            if c.closing or c.gone { return none }
+        } else { return none }
         var shown = reason
         if self.dry == none and self.plugins_listen(EVENT_PLAYER_KICK) {
             let raw = self.plugin_argument_handle(some(slot)) else return none
@@ -43330,6 +43335,29 @@ impl Network {
         return none
     }
 
+    // A mob can be angry at someone other than the target it just picked.
+    fn plugin_target_uuid(self, d: usize, id: i32) -> (i64, i64)? {
+        if let slot = self.slot_of_entity(id) {
+            let c = self.connections[slot]!.value else return none
+            let u = profile_uuid(c) else return none
+            return some((u.most, u.least))
+        }
+        let bx = self.entities[d] else return none
+        let es = bx.value else return none
+        return es.list.uuid_of(id)
+    }
+
+    // The old target might have died or left since the mob's turn.
+    fn plugin_target_alive(self, d: usize, id: i32) -> bool {
+        if let slot = self.slot_of_entity(id) {
+            let c = self.connections[slot]!.value else return false
+            return c.player.entity_id == id and c.player.dim == d and in_world(c) and not c.closing and not c.gone and not c.player.waiting_for_respawn and player_alive(c)
+        }
+        let bx = self.entities[d] else return false
+        let es = bx.value else return false
+        return es.list.is_living(id) and es.list.alive(id)
+    }
+
     // A turn may yield between choices. Preserve first-change order, then compare
     // with the live target at the barrier. Undoing a choice cannot undo an attack
     // already made during that turn.
@@ -43362,11 +43390,9 @@ impl Network {
             let outcome = self.located_region_event(d, EVENT_ENTITY_TARGET, fields, x, z, none, 0)
             var final = now
             if outcome.cancelled {
-                final = was
+                final = none
                 if let old = was {
-                    if let slot = self.slot_of_entity(old) {
-                        if self.connections[slot]!.value!.player.dim != d or self.connections[slot]!.value!.player.removed { final = none }
-                    } else if not self.entities[d]!.value!.list.is_living(old) { final = none }
+                    if self.plugin_target_alive(d, old) { final = some(old) }
                 }
             } else if outcome.changed("target") {
                 if let Tag.Long(raw) = outcome.field("target") ?? Tag.End {
@@ -43377,11 +43403,12 @@ impl Network {
                 }
             }
             if final != now {
+                let refused = if let target = now { self.plugin_target_uuid(d, target) } else { none }
                 let bx = mut self.entities[d] else continue
                 let es = mut bx.value else continue
                 if let lent = es.list.lend_mob(id) {
                     var mob = lent
-                    mob.plugin_retarget(final)
+                    mob.plugin_retarget(final, outcome.cancelled, refused)
                     es.list.give_back_mob(mob)
                 }
             }
@@ -178409,9 +178436,35 @@ fn plugin_player_kick_change() {
     server.player_change(0, PlayerChange.Kick(h ^ (1u64 << 32), reason.copy()))
     assert(not server.connections[slot]!.value!.closing, "a stale kick closed the connection")
     server.player_change(0, PlayerChange.Kick(h, reason))
+    // The slot is still present until the next tick. A second command must
+    // neither count this player nor send them another disconnect.
+    assert(server.kick_player(slot, Component.literal("again")) == none)
     let kicked = server.take_conn(slot)!
     assert(kicked.closing, "the kick left the connection open")
-    assert(kicked.carried.captured.contains(encode_play(ClientboundDisconnect { reason: Component.literal("gone") })), "the kick showed another reason")
+    assert(kicked.carried.captured == [encode_play(ClientboundDisconnect { reason: Component.literal("gone") })], "expected one disconnect with the first reason")
+}
+
+@test
+fn plugin_target_restore_player() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    assert(server.plugin_target_alive(0, 2))
+    assert(not server.plugin_target_alive(1, 2))
+    var dead = server.take_conn(slot)!
+    dead.player.entity_data.set(HEALTH, Value.Float(0.0f32))
+    server.put_conn(slot, dead)
+    assert(not server.plugin_target_alive(0, 2))
+    var waiting = server.take_conn(slot)!
+    waiting.player.entity_data.set(HEALTH, Value.Float(20.0f32))
+    waiting.player.waiting_for_respawn = true
+    server.put_conn(slot, waiting)
+    assert(not server.plugin_target_alive(0, 2))
+    var leaving = server.take_conn(slot)!
+    leaving.player.waiting_for_respawn = false
+    leaving.closing = true
+    server.put_conn(slot, leaving)
+    assert(not server.plugin_target_alive(0, 2))
 }
 
 @test
