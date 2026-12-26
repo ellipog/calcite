@@ -379,6 +379,7 @@ Dê a `paste` um `turn`, a partir da API 1.29, e o servidor posiciona as linhas:
 
 - `mirror` e `rotation` são os de [`blocks_transform`](#mirror-and-rotate-a-selection), inclusive `BLOCK_MIRROR_UPSIDE_DOWN`, e os blocos giram como lá. Os baús mantêm os itens, e as placas, o texto.
 - Molduras e quadros giram com a parede deles, e as outras entidades, com o que está montado nelas. De cabeça para baixo, estas continuam de pé, na mesma altura dentro do bloco delas.
+- As referências a outros lugares nos dados, como `hive_pos` de uma abelha ou `exit_portal` de um portal de passagem do End, mantêm as coordenadas originais.
 - `Turn {}` só desloca as linhas. É mais rápido do que `paste` sem ele, que percorre cada linha no plugin.
 - `Turn.place` diz aonde um bloco vai, para achar os cantos da área que uma colagem vai cobrir.
 - Os biomas vêm em células de 4 blocos de lado. Eles se alinham quando o canto de uma célula girada cai no canto de outra, e senão vão para a célula em que ele cai.

@@ -379,6 +379,7 @@ Da un `turn` a `paste`, desde la API 1.29, y el servidor coloca las filas: refle
 
 - `mirror` y `rotation` son los de [`blocks_transform`](#mirror-and-rotate-a-selection), incluido `BLOCK_MIRROR_UPSIDE_DOWN`, y los bloques giran como allí. Los cofres conservan sus objetos y los carteles su texto.
 - Los marcos y los cuadros giran con su pared, y las demás entidades, con lo que llevan montado. Boca abajo, estas siguen derechas, a la misma altura dentro de su bloque.
+- Las referencias a otros lugares en los datos, como `hive_pos` de una abeja o `exit_portal` de una puerta de enlace del End, conservan sus coordenadas originales.
 - `Turn {}` solo mueve las filas. Es más rápido que `paste` sin él, que recorre cada fila en el plugin.
 - `Turn.place` dice adónde va un bloque, para hallar las esquinas de la zona que cubrirá un pegado.
 - Los biomas van en celdas de 4 bloques por lado. Encajan cuando la esquina de una celda girada cae en la esquina de otra, y si no, van a la celda en la que cae.

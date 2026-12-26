@@ -368,10 +368,11 @@ fn shape_at(bytes: List<u8>, at: usize) -> (i32, i32, usize, usize)? {
 }
 
 /// The row at byte `at` of `bytes`, and where the next one starts; none where it's cut short.
-pub fn row_at(bytes: List<u8>, at: usize) -> (EditRow, usize)? {
+/// With entity_data off, leave an added entity's data in the page until its chunk is ready.
+pub fn row_at(bytes: List<u8>, at: usize, entity_data: bool = true) -> (EditRow, usize)? {
     let (kind, count, start, end) = shape_at(bytes, at) else return none
     var data = List<u8>()
-    if end > start {
+    if end > start and (kind != ROW_ADD or entity_data) {
         data.reserve(end - start)
         for i in start..end { data.push(bytes[i]) }
     }
@@ -397,6 +398,23 @@ pub fn put_row(out: mut List<u8>, r: EditRow) {
         },
     }
     out.extend(r.data)
+}
+
+/// One turn can accompany a full page. Only an overlong call needs this extra walk.
+pub fn fits_page(bytes: List<u8>, limit: usize) -> bool {
+    if bytes.len() <= limit { return true }
+    if bytes.len() > limit + TURN_BYTES { return false }
+    var at = 0usize
+    var seen = false
+    while at < bytes.len() {
+        let (kind, _, _, end) = shape_at(bytes, at) else return false
+        if kind == ROW_TURN {
+            if seen { return false }
+            seen = true
+        }
+        at = end
+    }
+    return seen
 }
 
 /// How many blocks, biome cells and entities `bytes` changes; none where it's malformed or names a
@@ -502,6 +520,8 @@ pub struct EditJob {
     pub into: i32 = 0
     /// How the rows it's at are placed.
     pub turn: Turn? = none
+    /// A turned entity exactly on a block edge can need the next chunk.
+    pub waiting: EditRow? = none
     // What the rows before it named.
     sets: Map<u32, Shared<StateSet>> = Map()
     mixes: Map<u32, Shared<Mix>> = Map()
@@ -602,7 +622,8 @@ impl EditJob {
     /// How many bytes it holds of rows still to do, of the sets and mixes they named and of what it
     /// gives back.
     pub fn held(self) -> usize {
-        return self.rows.len() - self.at.min(self.rows.len()) + self.undo.len() - self.row_start(self.stale) + (self.undo_at.len() - self.stale) * 4 + self.named_bytes
+        let extra = if let r = self.waiting { r.data.len() } else { 0usize }
+        return extra + self.rows.len() - self.at.min(self.rows.len()) + self.undo.len() - self.row_start(self.stale) + (self.undo_at.len() - self.stale) * 4 + self.named_bytes
     }
 
     // Where the `i`th row of `undo` starts, or its end past the last.
@@ -728,6 +749,7 @@ impl EditJob {
         self.phase = phase
         self.ended = now
         self.rows = []
+        self.waiting = none
         self.sets = Map()
         self.mixes = Map()
         self.named_bytes = 0
@@ -1005,6 +1027,31 @@ fn a_turned_box_is_where_its_blocks_go() {
     } } }
     // Mirrored left to right, then a quarter clockwise.
     assert(Turn { mirror: 1, rotation: 1, by: (0, 0, 0) }.place(3, 5, 2) == (2, 5, 3), "the order")
+}
+
+@test
+fn only_one_turn_can_go_beyond_a_full_page() {
+    let limit = 1048576usize
+    let turn = payload(ROW_TURN, [0, 0, 0, 0, 1], [])
+    let page = |size: usize| {
+        var bytes = List<u8>()
+        for v in [0, 0, 0, 0, 0, ROW_ADD, i32.wrap(size - 28)] { put_i32(mut bytes, v) }
+        bytes.reserve(size)
+        for _ in 28usize..size { bytes.push(0) }
+        bytes
+    }
+    var one = turn.copy()
+    one.extend(page(limit))
+    assert(fits_page(one, limit) and count_rows(one, 1, 1, 0, 16) == some(1i64))
+    let (header, end) = row_at(one, TURN_BYTES, entity_data: false)!
+    assert(header.kind == ROW_ADD and header.data.is_empty() and end == one.len())
+    one.push(0)
+    assert(not fits_page(one, limit) and not fits_page(page(limit + 1), limit))
+    var two = turn.copy()
+    two.extend(page(limit - TURN_BYTES))
+    two.extend(turn)
+    assert(not fits_page(two, limit))
+    assert(fits_page(two, two.len()))
 }
 
 @test

@@ -39,7 +39,7 @@ import world.random_sequences.{RandomSequences}
 const CAPABILITIES: str = "\"commands\", \"events\", \"world_write\", \"persistence\", \"files\""
 
 const SMITH: str = #"
-import calcite.{AbiError, BlockBox, BlockPos, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_BIOME, RegionCtx, STATUS_NOT_FOUND, Uuid, World}
+import calcite.{AbiError, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_KNOWN_SHAPE, BlockBox, BlockPos, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_BIOME, RegionCtx, STATUS_NOT_FOUND, Uuid, World}
 import calcite.abi
 import calcite.attrs.{Owner, command, every, io, plugin, save, session}
 import calcite.kit
@@ -75,6 +75,9 @@ pub struct Smith {
     turned: Turned
     alike: Alike
     turned_line: TurnedLine
+    turned_stand: TurnedStand
+    turned_page: TurnedPage
+    unturn: Unturn
     file_written: FileWritten
     file_read: FileRead
 }
@@ -395,14 +398,14 @@ fn compared(ctx: GlobalCtx, name: String, number: i64, copies: bool) -> String !
 pub fn same(ctx: GlobalCtx, name: String, number: i32, copies: i32) -> Text { return Text.plain(match compared(ctx, name, i64(number), copies == 1) { ok(s) => s, err(e) => "failed {e.code}." }) }
 
 // Queues what undoes an ordinary edit.
-fn put(ctx: GlobalCtx, number: i64) -> String ! AbiError {
+fn put(ctx: GlobalCtx, number: i64, flags: u32 = 2) -> String ! AbiError {
     let world = try overworld(ctx)
     var page = try read_edit(ctx, world, number, 0, 65536)
-    var last = try queue_rows(ctx, world, page.undo)
+    var last = try queue_rows(ctx, world, page.undo, flags: flags)
     loop {
         page = try read_edit(ctx, world, number, page.next, 65536)
         if page.undo.is_empty() { return "queued {last}." }
-        last = try queue_rows(ctx, world, page.undo)
+        last = try queue_rows(ctx, world, page.undo, flags: flags)
     }
 }
 
@@ -621,6 +624,47 @@ fn line_turned(ctx: GlobalCtx) -> String ! AbiError {
 
 @command("turnedline")
 pub fn turned_line(ctx: GlobalCtx) -> Text { return Text.plain(match line_turned(ctx) { ok(s) => s, err(e) => "failed {e.code}." }) }
+
+// Restore both halves together. Otherwise the first half of a door removes the other.
+@command("unturn")
+pub fn unturn(ctx: GlobalCtx, number: i32) -> Text {
+    return Text.plain(match put(ctx, i64(number), BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE) { ok(s) => s, err(e) => "failed {e.code}." })
+}
+
+// A full page can be sent as it is with just the turn in front of it.
+fn full_page(ctx: GlobalCtx) -> String ! AbiError {
+    let world = try overworld(ctx)
+    let gold = try state(ctx, "minecraft:gold_block")
+    var rows = List<u8>()
+    put_all(mut rows, [0, -30, 0, i32.wrap(gold), 0, 1048576 - 24])
+    // A compound with one byte array. Where it lands isn't gold, so it won't replace it.
+    rows.extend([10, 7, 0, 1, 97, 0, 15, 255, 222])
+    rows.reserve(1048576)
+    while rows.len() < 1048576 { rows.push(0) }
+    let how = Turn { rotation: 1, about: at(1073741824, 0, 1073741824) }
+    let moved = Turn { about: at(2147483647, 0, 0) }.place(at(-10, 0, 0))
+    if moved.x != -10 { return "wrong place." }
+    let n = try paste(ctx, world, rows, at(-2147483646, 0, 0), turn: some(how))
+    return "page {n}."
+}
+
+@command("turnedpage")
+pub fn turned_page(ctx: GlobalCtx) -> Text { return Text.plain(match full_page(ctx) { ok(s) => s, err(e) => "failed {e.code}." }) }
+
+// With its feet on the edge of a block the stand ends up one chunk past the turned block.
+fn stand_turned(ctx: GlobalCtx) -> String ! AbiError {
+    var fields = LinkedMap<String, Tag>()
+    fields.insert(String("id"), Tag.String("minecraft:armor_stand"))
+    fields.insert(String("NoGravity"), Tag.Byte(1))
+    fields.insert(String("Pos"), Tag.List([Tag.Double(0.25), Tag.Double(-23.0), Tag.Double(0.0)]))
+    var e = Edit.new()
+    e.turn(Turn { rotation: 1 }, at(3023, 0, 3000))
+    try e.add_entity(at(0, -23, 0), Tag.Compound(fields))
+    return "stand {(try e.queue(ctx, try overworld(ctx)))[0]}."
+}
+
+@command("turnedstand")
+pub fn turned_stand(ctx: GlobalCtx) -> Text { return Text.plain(match stand_turned(ctx) { ok(s) => s, err(e) => "failed {e.code}." }) }
 
 // The raw calls, with what the SDK never sends.
 @command("rawedit")
@@ -884,8 +928,8 @@ fn scene(rig: mut Rig) -> List<String> {
 }
 
 // Queues what an edit left to undo it, and how that ended.
-fn put_back(rig: mut Rig, number: i64) -> String {
-    let undo = number_after(says(mut rig, "putback {number}", "queued "), "queued")
+fn put_back(rig: mut Rig, number: i64, command: str = "putback") -> String {
+    let undo = number_after(says(mut rig, "{command} {number}", "queued "), "queued")
     return until_ended(mut rig, undo)
 }
 
@@ -1076,9 +1120,11 @@ fn turns(rig: mut Rig) {
     rig.console("op Steve")
     for line in [
         "fill 40 -24 40 47 -24 47 stone", "fill 43 -22 47 44 -21 47 oak_planks", "fill 40 -22 47 41 -22 47 oak_planks", "setblock 47 -20 47 oak_planks", "setblock 41 -23 41 oak_stairs[facing=east,shape=straight]", "setblock 42 -23 41 oak_slab[type=bottom]",
-        "setblock 43 -23 41 chest[facing=west]", "setblock 44 -23 41 oak_sign[rotation=3]", "setblock 45 -23 41 lever[face=floor,facing=east]", "setblock 46 -23 41 oak_fence[east=true]",
+        "setblock 43 -23 41 chest[facing=west,type=right]\{Items:[\{Slot:3b,id:diamond,count:4\}]\}", "setblock 43 -23 42 chest[facing=west,type=left]\{Items:[\{Slot:3b,id:emerald,count:2\}]\}",
+        "setblock 46 -23 43 oak_door[facing=north,half=lower,hinge=right]", "setblock 46 -22 43 oak_door[facing=north,half=upper,hinge=right]", "setblock 46 -21 43 stone",
+        "setblock 44 -23 41 oak_sign[rotation=3]", "setblock 45 -23 41 lever[face=floor,facing=east]", "setblock 46 -23 41 oak_fence[east=true]",
         "setblock 41 -23 43 piston[facing=up]", "setblock 42 -23 43 oak_log[axis=x]", "setblock 40 -20 40 oak_trapdoor[half=top,facing=south,open=true]",
-        "setblock 40 -21 46 oak_stairs[facing=south,half=top]", "item replace block 43 -23 41 container.3 with diamond 4", "data merge block 44 -23 41 \{front_text:\{messages:[\"here\",\"\",\"\",\"\"]\}\}",
+        "setblock 40 -21 46 oak_stairs[facing=south,half=top]", "data merge block 44 -23 41 \{front_text:\{messages:[\"here\",\"\",\"\",\"\"]\}\}",
         "fillbiome 40 -24 40 43 -21 43 desert",
         "summon armor_stand 45.25 -23 44.75 \{Rotation:[30f,0f],NoGravity:1b\}", "summon item_frame 41 -22 46 \{Facing:2b,Item:\{id:\"minecraft:clock\",count:1\}\}",
         "summon block_display 41.5 -21 44.5 \{Passengers:[\{id:\"minecraft:item_display\",Rotation:[30f,0f]\}]\}",
@@ -1117,10 +1163,20 @@ fn turns(rig: mut Rig) {
         assert(got.contains("apart 0."), "{what}: {got}")
         assert(count_in(mut rig, "glow_item_frame", to) == 1, "{what}: the glowing frame")
         assert(count_in(mut rig, "item_frame", to) == 2 and count_in(mut rig, "painting", to) == 2 and count_in(mut rig, "armor_stand", to) == 1, "{what}: {count_in(mut rig, "item_frame", to)} frames, {count_in(mut rig, "painting", to)} paintings, {count_in(mut rig, "armor_stand", to)} stands")
-        let chest = goes((43, -23, 41), mirror, rotation, by)
-        assert(answer(mut rig, "data get block {chest.0} {chest.1} {chest.2} Items").contains("diamond"), "{what}: the chest")
+        for (z, item) in [(41, "diamond"), (42, "emerald")] {
+            let chest = goes((43, -23, z), mirror, rotation, by)
+            let held = answer(mut rig, "data get block {chest.0} {chest.1} {chest.2} Items[0].id")
+            assert(held.contains(item), "{what}: chest half at {z} held {held}")
+        }
         let sign = goes((44, -23, 41), mirror, rotation, by)
         assert(answer(mut rig, "data get block {sign.0} {sign.1} {sign.2} front_text").contains("here"), "{what}: the sign")
+        if mirror == 0 and rotation == 1 {
+            assert(test_passes(mut rig, "execute if block {sign.0} {sign.1} {sign.2} oak_sign[rotation=7]"), "the sign did not turn")
+            for (y, half) in [(-23, "lower"), (-22, "upper")] {
+                let door = goes((46, y, 43), mirror, rotation, by)
+                assert(test_passes(mut rig, "execute if block {door.0} {door.1} {door.2} oak_door[facing=east,half={half},hinge=right]"), "{what}: the {half} half of the door")
+            }
+        }
         let (dry, wet) = (goes((41, -23, 42), mirror, rotation, by), goes((45, -19, 45), mirror, rotation, by))
         assert(test_passes(mut rig, "execute if biome {dry.0} {dry.1} {dry.2} desert") and not test_passes(mut rig, "execute if biome {wet.0} {wet.1} {wet.2} desert"), "{what}: the biomes")
         // The stand: its place, and the way it looks turned as the way itself is.
@@ -1146,7 +1202,7 @@ fn turns(rig: mut Rig) {
     }
 
     // Undone, the last first, nothing of them is left.
-    while let (_, _, _, _, number_of) = placed.pop() { _ = put_back(mut rig, number_of) }
+    while let (_, _, _, _, number_of) = placed.pop() { _ = put_back(mut rig, number_of, "unturn") }
     assert(states(rig) == before, "the pastes left {blocks_apart(before, states(rig))} blocks")
     assert(count_in(mut rig, "item_frame", (-8, -48, -8)) == 0, "a frame stayed")
     _ = says(mut rig, "turned {number} 0 1 4 280 4", "paste ")
@@ -1157,8 +1213,22 @@ fn turns(rig: mut Rig) {
     var got = until_ended(mut rig, far)
     assert(got.contains("phase 2 ") and got.contains("conflicts 0 refused 0 failed 0"), got.copy())
     let changed = number_after(got, "changed")
-    got = put_back(mut rig, far)
+    got = put_back(mut rig, far, "unturn")
     assert(got.contains("changed {changed} conflicts 0 refused 0 failed 0"), got.copy())
+
+    let page = number_after(says(mut rig, "turnedpage", "page "), "page")
+    got = until_ended(mut rig, page)
+    assert(got.contains("done 1 of 1 changed 0 conflicts 1 refused 0 failed 0"), got.copy())
+
+    // Only an entity asks for these chunks. Its data puts it across the edge at x = 3024.
+    assert(not test_passes(mut rig, "execute if loaded 3024 -23 3000"), "the stand's chunk was already loaded")
+    let lone = number_after(says(mut rig, "turnedstand", "stand "), "stand")
+    got = until_ended(mut rig, lone)
+    assert(got.contains("done 1 of 1 changed 1 conflicts 0 refused 0 failed 0"), got.copy())
+    let there = String("execute positioned 3024.0 -23 3000.25 if entity @e[type=armor_stand,distance=..0.01]")
+    assert(test_passes(mut rig, there.copy()), "the stand wasn't at the turned point")
+    got = put_back(mut rig, lone)
+    assert(got.contains("changed 1 conflicts 0") and not test_passes(mut rig, there.copy()), got.copy())
 
     // A line that then goes south, and a turn that takes the place of the one before.
     let line = number_after(says(mut rig, "turnedline", "line "), "line")

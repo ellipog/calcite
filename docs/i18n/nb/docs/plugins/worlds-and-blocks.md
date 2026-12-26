@@ -379,6 +379,7 @@ Gi `paste` en `turn`, fra API 1.29, så plasserer serveren radene: speilvendt, d
 
 - `mirror` og `rotation` er de samme som i [`blocks_transform`](#mirror-and-rotate-a-selection), også `BLOCK_MIRROR_UPSIDE_DOWN`, og blokker roteres slik de gjør der. Kister beholder gjenstandene sine, og skilt beholder teksten.
 - Rammer og malerier roteres med veggen sin, og andre entiteter med det som rir på dem. Opp ned blir de andre stående oppreist, like høyt oppe i blokken sin som før.
+- Henvisninger til andre steder i dataene, som `hive_pos` hos en bie eller `exit_portal` i en Ende-port, beholder de opprinnelige koordinatene.
 - `Turn {}` bare flytter radene. Det er raskere enn `paste` uten den, som går gjennom hver rad i pluginen.
 - `Turn.place` sier hvor en blokk havner, for å finne hjørnene av området en innliming kommer til å dekke.
 - Biomer kommer i celler på 4 blokker hver vei. De passer sammen der hjørnet av en rotert celle havner på hjørnet av en annen, og går ellers til cellen det havner i.

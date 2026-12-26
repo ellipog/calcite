@@ -379,6 +379,7 @@ fn list(ctx: RegionCtx) ! AbiError {
 
 - `mirror` 和 `rotation` 与 [`blocks_transform`](#mirror-and-rotate-a-selection) 的相同，包括 `BLOCK_MIRROR_UPSIDE_DOWN`，方块也以同样的方式转动。箱子保留其物品，告示牌保留其文字。
 - 物品展示框和画随所在的墙转动，其他实体随骑乘在它们上面的东西一起转动。上下颠倒时，后者仍保持直立，在其方块中的高度不变。
+- 数据中指向其他位置的坐标会保持原值，例如蜜蜂的 `hive_pos` 和末地折跃门的 `exit_portal`。
 - `Turn {}` 只移动各行。这比不带它的 `paste` 更快，后者会在插件中逐行处理。
 - `Turn.place` 说明方块会到哪里，用于找出粘贴将覆盖的区域的各个角。
 - 生物群系以每边 4 个方块的单元为单位。旋转后单元的角正好落在另一单元的角上时，它们会对齐，否则归入该角所落入的单元。

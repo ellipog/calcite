@@ -379,6 +379,7 @@ Give `paste` a `turn`, from API 1.29, and the server places the rows: mirrored, 
 
 - `mirror` and `rotation` are those of [`blocks_transform`](#mirror-and-rotate-a-selection), `BLOCK_MIRROR_UPSIDE_DOWN` among them, and blocks turn as they do there. Chests keep their items and signs their text.
 - Item frames and paintings turn with their wall, and other entities with what rides them. Upside down, those stay upright, as high up in their block as they were.
+- References to other places in the data, like a bee's `hive_pos` or an end gateway's `exit_portal`, keep their original coordinates.
 - `Turn {}` only moves the rows. That's quicker than `paste` without it, which goes through each row in the plugin.
 - `Turn.place` says where a block goes, for finding the corners of the area a paste will cover.
 - Biomes come in cells of 4 blocks each way. They line up where the corner of a turned cell lands on the corner of another, and else go to the cell it lands in.

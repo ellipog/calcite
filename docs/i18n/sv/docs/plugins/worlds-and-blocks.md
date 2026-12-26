@@ -379,6 +379,7 @@ Ge `paste` en `turn`, från API 1.29, så placerar servern raderna: speglade, se
 
 - `mirror` och `rotation` är samma som i [`blocks_transform`](#mirror-and-rotate-a-selection), även `BLOCK_MIRROR_UPSIDE_DOWN`, och block vrids som de gör där. Kistor behåller sina föremål och skyltar sin text.
 - Ramar och tavlor vrids med sin vägg, och andra entiteter med det som rider på dem. Upp och ner förblir de senare upprätta, lika högt upp i sitt block som förut.
+- Hänvisningar till andra platser i data, som `hive_pos` för ett bi eller `exit_portal` för en Endport, behåller sina ursprungliga koordinater.
 - `Turn {}` flyttar bara raderna. Det är snabbare än `paste` utan den, som går igenom varje rad i pluginen.
 - `Turn.place` säger vart ett block hamnar, för att hitta hörnen på området som en inklistring kommer att täcka.
 - Biom kommer i celler på 4 block åt varje håll. De passar ihop där hörnet på en vriden cell hamnar på hörnet av en annan, och går annars till cellen som det hamnar i.
