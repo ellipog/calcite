@@ -1,0 +1,273 @@
+module jrt.minecraft_boards
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.board_parts.{is_score_set, objective_title, score_value, set_objective_title, set_score}
+import jrt.boards.{Edit}
+import jrt.classes.{HASH_MAP, HELD_SCORE, ILLEGAL_STATE_EXCEPTION, MINECRAFT_ENTITY, MINECRAFT_OBJECTIVE, MINECRAFT_SERVER_SCOREBOARD, NAMED_HOLDER, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.minecraft_handles.{craft_of}
+import jrt.minecraft_teams.{board_now, team_name, team_on}
+import jrt.minecraft_text.{adventure_text, minecraft_text}
+import jrt.object.{new_table, table_entries, table_get, table_put}
+import jrt.scoreboards.{edit, entry_of, fresh_board, get_objective, get_teams, main_board, refresh, register_team, score_ref, side, side_name}
+import jrt.vm.{Vm}
+
+// Minecraft's scoreboards. The server's is the one Bukkit calls the main one, and one that a plugin makes is only
+// the plugin's. Both are the same boards as Bukkit's, by Minecraft's names.
+
+/// The places of Bukkit's board for one, and of the teams that were given of it.
+const BUKKIT: usize = 0
+const GIVEN: usize = 1
+
+//@ net/minecraft/world/scores/Scoreboard.<init>()V
+pub fn init_board(_this: Ref) {
+}
+
+//@ net/minecraft/server/MinecraftServer.getScoreboard()Lnet/minecraft/server/ServerScoreboard;
+//@ net/minecraft/world/level/Level.getScoreboard()Lnet/minecraft/world/scores/Scoreboard;
+//@ net/minecraft/server/level/ServerLevel.getScoreboard()Lnet/minecraft/server/ServerScoreboard;
+pub fn server_board(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.single(MINECRAFT_SERVER_SCOREBOARD)
+}
+
+// Bukkit's board for one of Minecraft's, up to date.
+fn board_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var board = try vm.get_r(this, BUKKIT)
+    if board == NULL {
+        board = if vm.is_a(this, MINECRAFT_SERVER_SCOREBOARD) { main_board(mut vm, NULL) } else { fresh_board(mut vm, NULL) }
+        vm.put_r(this, BUKKIT, board)
+        let teams = new_table(mut vm, HASH_MAP, false)
+        vm.put_r(this, GIVEN, teams)
+    }
+    try refresh(mut vm, board)
+    return board
+}
+
+// Teams.
+
+// The team by this name, which is the same object for as long as it's there.
+fn given(vm: mut Vm, this: Ref, board: Ref, name: String) -> Ref ! Thrown {
+    let teams = vm.peek_r(this, GIVEN)
+    let key = vm.new_text(name.copy())
+    let had = try table_get(mut vm, teams, key)
+    if had != NULL and (try board_now(mut vm, had)) != NULL {
+        return had
+    }
+    let made = team_on(mut vm, board, name)
+    _ = try table_put(mut vm, teams, key, made)
+    return made
+}
+
+//@ net/minecraft/world/scores/Scoreboard.getPlayerTeam(Ljava/lang/String;)Lnet/minecraft/world/scores/PlayerTeam;
+pub fn team_named(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let board = try board_of(mut vm, this)
+    if name == NULL {
+        return NULL
+    }
+    let s = side(vm, board, try vm.text(name)) else return NULL
+    return try given(mut vm, this, board, s.name)
+}
+
+/// The team somebody is in, by their name, or by its UUID for what isn't a player.
+//@ net/minecraft/world/scores/Scoreboard.getPlayersTeam(Ljava/lang/String;)Lnet/minecraft/world/scores/PlayerTeam;
+pub fn team_with(vm: mut Vm, this: Ref, holder: Ref) -> Ref ! Thrown {
+    let board = try board_of(mut vm, this)
+    if holder == NULL {
+        return NULL
+    }
+    let name = side_name(vm, board, try vm.text(holder)) else return NULL
+    return try given(mut vm, this, board, name)
+}
+
+/// A new team, or the one there is by this name.
+//@ net/minecraft/world/scores/Scoreboard.addPlayerTeam(Ljava/lang/String;)Lnet/minecraft/world/scores/PlayerTeam;
+pub fn add_team(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let had = try team_named(mut vm, this, name)
+    if had != NULL {
+        return had
+    }
+    let board = try board_of(mut vm, this)
+    _ = try register_team(mut vm, board, name)
+    return try team_named(mut vm, this, name)
+}
+
+fn all_names(vm: mut Vm, board: Ref) -> List<Ref> ! Thrown {
+    var names: List<Ref> = []
+    for (team, _) in try table_entries(vm, try get_teams(mut vm, board)) {
+        names.push(vm.peek_r(team, 1))
+    }
+    return names
+}
+
+//@ net/minecraft/world/scores/Scoreboard.getTeamNames()Ljava/util/Collection;
+pub fn names_of_teams(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let board = try board_of(mut vm, this)
+    let names = try all_names(mut vm, board)
+    return vm.new_list(names)
+}
+
+//@ net/minecraft/world/scores/Scoreboard.getPlayerTeams()Ljava/util/Collection;
+pub fn all_teams(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let board = try board_of(mut vm, this)
+    var all: List<Ref> = []
+    for name in try all_names(mut vm, board) {
+        let called = try vm.text(name)
+        all.push(try given(mut vm, this, board, called))
+    }
+    return vm.new_list(all)
+}
+
+// The name of a team that's on this board. One that a plugin made with `new PlayerTeam` is on none.
+fn name_on(vm: mut Vm, board: Ref, team: Ref) -> String ! Thrown {
+    let on = try board_now(mut vm, team)
+    let name = try vm.text(try team_name(vm, team))
+    if on != board {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "the team {name} isn't on this scoreboard: Scoreboard.addPlayerTeam makes one that is")
+    }
+    return name
+}
+
+//@ net/minecraft/world/scores/Scoreboard.removePlayerTeam(Lnet/minecraft/world/scores/PlayerTeam;)V
+pub fn remove_team(vm: mut Vm, this: Ref, team: Ref) ! Thrown {
+    let board = try board_of(mut vm, this)
+    let name = try name_on(mut vm, board, team)
+    edit(mut vm, board, Edit.DropSide(name))
+}
+
+/// Somebody joins a team, and leaves the one they're in.
+//@ net/minecraft/world/scores/Scoreboard.addPlayerToTeam(Ljava/lang/String;Lnet/minecraft/world/scores/PlayerTeam;)Z
+pub fn join_team(vm: mut Vm, this: Ref, holder: Ref, team: Ref) -> bool ! Thrown {
+    let board = try board_of(mut vm, this)
+    let who = try vm.text(holder)
+    let name = try name_on(mut vm, board, team)
+    if side_name(vm, board, who) != some(name.copy()) {
+        edit(mut vm, board, Edit.Join(who, name))
+    }
+    return true
+}
+
+//@ net/minecraft/world/scores/Scoreboard.removePlayerFromTeam(Ljava/lang/String;)Z
+pub fn leave_any(vm: mut Vm, this: Ref, holder: Ref) -> bool ! Thrown {
+    let board = try board_of(mut vm, this)
+    let who = try vm.text(holder)
+    if side_name(vm, board, who) == none {
+        return false
+    }
+    edit(mut vm, board, Edit.Leave(who))
+    return true
+}
+
+//@ net/minecraft/world/scores/Scoreboard.removePlayerFromTeam(Ljava/lang/String;Lnet/minecraft/world/scores/PlayerTeam;)V
+pub fn leave_team(vm: mut Vm, this: Ref, holder: Ref, team: Ref) ! Thrown {
+    let board = try board_of(mut vm, this)
+    let who = try vm.text(holder)
+    let name = try name_on(mut vm, board, team)
+    if side_name(vm, board, who) != some(name.copy()) {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Player is either on another team or not on any team. Cannot remove from team '{name}'.")
+    }
+    edit(mut vm, board, Edit.Leave(who))
+}
+
+// Objectives and scores.
+
+//@ net/minecraft/world/scores/Scoreboard.getObjective(Ljava/lang/String;)Lnet/minecraft/world/scores/Objective;
+pub fn objective_named(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let board = try board_of(mut vm, this)
+    if name == NULL {
+        return NULL
+    }
+    let found = try get_objective(mut vm, board, name)
+    if found == NULL {
+        return NULL
+    }
+    let made = vm.new_object(MINECRAFT_OBJECTIVE)
+    vm.put_r(made, 0, found)
+    return made
+}
+
+//@ net/minecraft/world/scores/Objective.getName()Ljava/lang/String;
+pub fn objective_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(try vm.get_r(this, 0), 1)
+}
+
+//@ net/minecraft/world/scores/Objective.getDisplayName()Lnet/minecraft/network/chat/Component;
+pub fn objective_shown(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let bukkit = try vm.get_r(this, 0)
+    let title = try objective_title(mut vm, bukkit)
+    return minecraft_text(mut vm, title)
+}
+
+//@ net/minecraft/world/scores/Objective.setDisplayName(Lnet/minecraft/network/chat/Component;)V
+pub fn show_objective(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    let bukkit = try vm.get_r(this, 0)
+    let title = try adventure_text(vm, to)
+    try set_objective_title(mut vm, bukkit, title)
+}
+
+/// Whose scores something's are: a player by their name, anything else by its UUID.
+//@ net/minecraft/world/entity/Entity.getScoreboardName()Ljava/lang/String;
+pub fn entity_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    let name = try entry_of(vm, craft)
+    return vm.new_text(name)
+}
+
+//@ net/minecraft/world/scores/ScoreHolder.forNameOnly(Ljava/lang/String;)Lnet/minecraft/world/scores/ScoreHolder;
+pub fn named_holder(vm: mut Vm, name: Ref) -> Ref {
+    let made = vm.new_object(NAMED_HOLDER)
+    vm.put_r(made, 0, name)
+    return made
+}
+
+//@ calcite/NamedHolder.getScoreboardName()Ljava/lang/String;
+pub fn holder_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+fn held_score(vm: mut Vm, this: Ref, holder: Ref, objective: Ref) -> Ref ! Thrown {
+    _ = try board_of(mut vm, this)
+    try vm.not_null(holder)
+    var name = NULL
+    if vm.is_a(holder, NAMED_HOLDER) {
+        name = try holder_name(vm, holder)
+    } else if vm.is_a(holder, MINECRAFT_ENTITY) {
+        name = try entity_name(mut vm, holder)
+    } else {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "the score of a holder of a plugin's own class can't be looked up: ScoreHolder.forNameOnly makes one that can")
+    }
+    let who = try vm.text(name)
+    let bukkit = try vm.get_r(objective, 0)
+    return score_ref(mut vm, bukkit, who)
+}
+
+fn held(vm: mut Vm, bukkit: Ref) -> Ref {
+    let made = vm.new_object(HELD_SCORE)
+    vm.put_r(made, 0, bukkit)
+    return made
+}
+
+//@ net/minecraft/world/scores/Scoreboard.getOrCreatePlayerScore(Lnet/minecraft/world/scores/ScoreHolder;Lnet/minecraft/world/scores/Objective;)Lnet/minecraft/world/scores/ScoreAccess;
+pub fn score_of(vm: mut Vm, this: Ref, holder: Ref, objective: Ref) -> Ref ! Thrown {
+    let score = try held_score(mut vm, this, holder, objective)
+    return held(mut vm, score)
+}
+
+/// Somebody's score to read, or null if they have none.
+//@ net/minecraft/world/scores/Scoreboard.getPlayerScoreInfo(Lnet/minecraft/world/scores/ScoreHolder;Lnet/minecraft/world/scores/Objective;)Lnet/minecraft/world/scores/ReadOnlyScoreInfo;
+pub fn score_info(vm: mut Vm, this: Ref, holder: Ref, objective: Ref) -> Ref ! Thrown {
+    let score = try held_score(mut vm, this, holder, objective)
+    return if try is_score_set(mut vm, score) { held(mut vm, score) } else { NULL }
+}
+
+//@ calcite/HeldScore.get()I
+//@ calcite/HeldScore.value()I
+pub fn value_of(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let score = try vm.get_r(this, 0)
+    return try score_value(mut vm, score)
+}
+
+//@ calcite/HeldScore.set(I)V
+pub fn set_value(vm: mut Vm, this: Ref, to: i32) ! Thrown {
+    let score = try vm.get_r(this, 0)
+    try set_score(mut vm, score, to)
+}

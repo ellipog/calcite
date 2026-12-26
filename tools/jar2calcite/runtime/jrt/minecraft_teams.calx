@@ -1,18 +1,22 @@
 module jrt.minecraft_teams
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{CLIENTBOUND_SET_PLAYER_TEAM_PACKET, MINECRAFT_SERVER_SCOREBOARD, TEAM_ACTION}
+import jrt.boards.{Edit, Side}
+import jrt.classes.{CLIENTBOUND_SET_PLAYER_TEAM_PACKET, MINECRAFT_COLLISION_RULE, MINECRAFT_TEAM, MINECRAFT_TEAM_VISIBILITY, TEAM_ACTION}
 import jrt.component.{each}
 import jrt.enums_bukkit.{constant_at}
+import jrt.game.{component, json_of}
 import jrt.minecraft_packets.{Body, Reader, body_in, fill}
-import jrt.minecraft_text.{literal, text_tag}
+import jrt.minecraft_text.{adventure_text, literal, minecraft_text, text_tag}
 import jrt.packet_ids.{CLIENTBOUND_SET_PLAYER_TEAM}
-import jrt.sets.{new_hash_set}
+import jrt.scoreboards.{edit, refresh, side, text_set}
+import jrt.sets.{new_hash_set, unmodifiable_set}
 import jrt.vm.{Vm}
 import std.nbt.{Tag}
 
-// Teams that a plugin makes to tell clients of, such as one whose members' names don't show. They aren't on
-// the server's scoreboard, which Bukkit's own classes are for, and only what's in a packet gets to anyone.
+// Teams. One that a plugin makes is only the plugin's, to tell clients of in packets, such as one whose members'
+// names don't show. One that a scoreboard gives is that board's own: it's read from there each time, and what's
+// set goes there. `jrt.minecraft_boards` has the boards.
 
 /// The places of a team's name, how it's shown, what's before and after its members' names, those members,
 /// and the two rules it has, each null for the first one there is.
@@ -23,6 +27,17 @@ const AFTER: usize = 3
 const MEMBERS: usize = 4
 const NAME_TAGS: usize = 5
 const COLLISION: usize = 6
+/// The board it's on, as Bukkit has it, or null for one that's only the plugin's.
+const BOARD: usize = 7
+const DEATH_MESSAGES: usize = 8
+
+/// The places of its options, and of its color: which of the sixteen it is, from one, or 0 for none.
+const OPTIONS: usize = 0
+const COLOR: usize = 1
+
+// Its options: whether its members can hurt each other, and whether they see each other while invisible.
+const HURT: i32 = 1
+const SEE: i32 = 2
 
 // What a packet does with a team.
 const ADD: i32 = 0
@@ -31,42 +46,156 @@ const CHANGE: i32 = 2
 const JOIN: i32 = 3
 const LEAVE: i32 = 4
 
-/// A team's options as it starts: its members can hurt each other, and see each other while invisible.
-const FIRST_OPTIONS: i32 = 3
-
-//@ net/minecraft/world/scores/Scoreboard.<init>()V
-pub fn init_board(_this: Ref) {
-}
-
-/// The server's, which is only there to make a team with that's told of in packets. Bukkit's main scoreboard has
-/// what's on it.
-//@ net/minecraft/server/MinecraftServer.getScoreboard()Lnet/minecraft/server/ServerScoreboard;
-pub fn server_board(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    try vm.not_null(this)
-    return vm.single(MINECRAFT_SERVER_SCOREBOARD)
-}
-
 //@ net/minecraft/world/scores/PlayerTeam.<init>(Lnet/minecraft/world/scores/Scoreboard;Ljava/lang/String;)V
 pub fn init_team(vm: mut Vm, this: Ref, _board: Ref, name: Ref) ! Thrown {
     vm.put_r(this, NAME, name)
     let shown = try literal(mut vm, name)
     vm.put_r(this, SHOWN, shown)
-    let members = try new_hash_set(mut vm, 16)
-    vm.put_r(this, MEMBERS, members)
+    let nobody = try new_hash_set(mut vm, 16)
+    vm.put_r(this, MEMBERS, nobody)
+    vm.put_i(this, OPTIONS, HURT | SEE)
 }
 
-//@ net/minecraft/world/scores/PlayerTeam.getName()Ljava/lang/String; = 0
-/// The names of its members, which a plugin can add to.
-//@ net/minecraft/world/scores/PlayerTeam.getPlayers()Ljava/util/Collection; = 4
-pub fn part_of(vm: Vm, which: str, this: Ref) -> Ref ! Thrown {
-    return try vm.get_r(this, usize.parse(which) ?? 0)
+/// The team by this name that's on a board.
+pub fn team_on(vm: mut Vm, board: Ref, name: String) -> Ref {
+    let made = vm.new_object(MINECRAFT_TEAM)
+    let text = vm.new_text(name.copy())
+    vm.put_r(made, NAME, text)
+    vm.put_r(made, BOARD, board)
+    return made
+}
+
+// Brings a team up to date with the board it's on, and gives both. Nothing for one that's only the plugin's, as
+// one that was taken off its board is from then on, with what it had last.
+fn now(vm: mut Vm, team: Ref) -> (Ref, Side)? ! Thrown {
+    let board = try vm.get_r(team, BOARD)
+    if board == NULL {
+        return none
+    }
+    try refresh(mut vm, board)
+    let s = side(vm, board, try vm.text(vm.peek_r(team, NAME))) else {
+        vm.put_r(team, BOARD, NULL)
+        return none
+    }
+    for (part, json) in [(SHOWN, s.title.copy()), (BEFORE, s.prefix.copy()), (AFTER, s.suffix.copy())] {
+        let adventure = component(mut vm, some(json.copy()))
+        let text = minecraft_text(mut vm, adventure)
+        vm.put_r(team, part, text)
+    }
+    for (part, class, at) in [(NAME_TAGS, MINECRAFT_TEAM_VISIBILITY, s.name_tags), (DEATH_MESSAGES, MINECRAFT_TEAM_VISIBILITY, s.death_messages), (COLLISION, MINECRAFT_COLLISION_RULE, s.collision)] {
+        let rule = constant_at(mut vm, class, at)
+        vm.put_r(team, part, rule)
+    }
+    let names = try text_set(mut vm, s.members)
+    vm.put_r(team, MEMBERS, names)
+    vm.put_i(team, OPTIONS, (if s.friendly_fire { HURT } else { 0 }) | (if s.sees_invisible { SEE } else { 0 }))
+    vm.put_i(team, COLOR, s.color + 1)
+    return some((board, s))
+}
+
+/// The board a team is on, as Bukkit has it, or null.
+pub fn board_now(vm: mut Vm, team: Ref) -> Ref ! Thrown {
+    return if let (board, _) = try now(mut vm, team) { board } else { NULL }
+}
+
+//@ net/minecraft/world/scores/PlayerTeam.getName()Ljava/lang/String;
+pub fn team_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, NAME)
+}
+
+/// The names of its members. A plugin can add to those of its own team. A team on a board has another way for
+/// that, and refuses this one, which would tell nobody.
+//@ net/minecraft/world/scores/PlayerTeam.getPlayers()Ljava/util/Collection;
+pub fn members(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let is_on = (try board_now(mut vm, this)) != NULL
+    let all = vm.peek_r(this, MEMBERS)
+    return if is_on { try unmodifiable_set(mut vm, all) } else { all }
+}
+
+//@ net/minecraft/world/scores/PlayerTeam.getDisplayName()Lnet/minecraft/network/chat/Component; = 1
+//@ net/minecraft/world/scores/PlayerTeam.getPlayerPrefix()Lnet/minecraft/network/chat/Component; = 2
+//@ net/minecraft/world/scores/PlayerTeam.getPlayerSuffix()Lnet/minecraft/network/chat/Component; = 3
+pub fn text_of(vm: mut Vm, which: str, this: Ref) -> Ref ! Thrown {
+    _ = try now(mut vm, this)
+    let text = vm.peek_r(this, usize.parse(which) ?? SHOWN)
+    if text != NULL {
+        return text
+    }
+    let nothing = vm.new_text("")
+    return try literal(mut vm, nothing)
+}
+
+//@ net/minecraft/world/scores/PlayerTeam.setDisplayName(Lnet/minecraft/network/chat/Component;)V = 1
+//@ net/minecraft/world/scores/PlayerTeam.setPlayerPrefix(Lnet/minecraft/network/chat/Component;)V = 2
+//@ net/minecraft/world/scores/PlayerTeam.setPlayerSuffix(Lnet/minecraft/network/chat/Component;)V = 3
+pub fn set_text(vm: mut Vm, which: str, this: Ref, to: Ref) ! Thrown {
+    let part = usize.parse(which) ?? SHOWN
+    if part == SHOWN {
+        try vm.not_null(to)
+    }
+    if let (board, had) = try now(mut vm, this) {
+        let json = if to == NULL { String("\"\"") } else { (try json_of(vm, try adventure_text(vm, to))) ?? "\"\"" }
+        var s = had
+        match part {
+            SHOWN => { s.title = json },
+            BEFORE => { s.prefix = json },
+            _ => { s.suffix = json },
+        }
+        edit(mut vm, board, Edit.SetSide(s))
+    }
+    vm.put_r(this, part, to)
+}
+
+//@ net/minecraft/world/scores/PlayerTeam.getNameTagVisibility()Lnet/minecraft/world/scores/Team$Visibility; = 5
+//@ net/minecraft/world/scores/PlayerTeam.getCollisionRule()Lnet/minecraft/world/scores/Team$CollisionRule; = 6
+//@ net/minecraft/world/scores/PlayerTeam.getDeathMessageVisibility()Lnet/minecraft/world/scores/Team$Visibility; = 8
+pub fn rule_of(vm: mut Vm, which: str, this: Ref) -> Ref ! Thrown {
+    _ = try now(mut vm, this)
+    let part = usize.parse(which) ?? NAME_TAGS
+    let rule = vm.peek_r(this, part)
+    return if rule != NULL { rule } else { constant_at(mut vm, if part == COLLISION { MINECRAFT_COLLISION_RULE } else { MINECRAFT_TEAM_VISIBILITY }, 0) }
 }
 
 //@ net/minecraft/world/scores/PlayerTeam.setNameTagVisibility(Lnet/minecraft/world/scores/Team$Visibility;)V = 5
 //@ net/minecraft/world/scores/PlayerTeam.setCollisionRule(Lnet/minecraft/world/scores/Team$CollisionRule;)V = 6
+//@ net/minecraft/world/scores/PlayerTeam.setDeathMessageVisibility(Lnet/minecraft/world/scores/Team$Visibility;)V = 8
 pub fn set_rule(vm: mut Vm, which: str, this: Ref, to: Ref) ! Thrown {
-    try vm.not_null(this)
-    vm.put_r(this, usize.parse(which) ?? 0, to)
+    let part = usize.parse(which) ?? NAME_TAGS
+    if let (board, had) = try now(mut vm, this) {
+        let at = try vm.get_i(to, 0)
+        var s = had
+        match part {
+            NAME_TAGS => { s.name_tags = at },
+            COLLISION => { s.collision = at },
+            _ => { s.death_messages = at },
+        }
+        edit(mut vm, board, Edit.SetSide(s))
+    }
+    vm.put_r(this, part, to)
+}
+
+//@ net/minecraft/world/scores/PlayerTeam.isAllowFriendlyFire()Z = 1
+//@ net/minecraft/world/scores/PlayerTeam.canSeeFriendlyInvisibles()Z = 2
+pub fn allows(vm: mut Vm, which: str, this: Ref) -> bool ! Thrown {
+    _ = try now(mut vm, this)
+    return vm.peek_i(this, OPTIONS) & (i32.parse(which) ?? HURT) != 0
+}
+
+//@ net/minecraft/world/scores/PlayerTeam.setAllowFriendlyFire(Z)V = 1
+//@ net/minecraft/world/scores/PlayerTeam.setSeeFriendlyInvisibles(Z)V = 2
+pub fn set_allows(vm: mut Vm, which: str, this: Ref, on: bool) ! Thrown {
+    let option = i32.parse(which) ?? HURT
+    if let (board, had) = try now(mut vm, this) {
+        var s = had
+        if option == HURT {
+            s.friendly_fire = on
+        } else {
+            s.sees_invisible = on
+        }
+        edit(mut vm, board, Edit.SetSide(s))
+    }
+    let options = vm.peek_i(this, OPTIONS)
+    vm.put_i(this, OPTIONS, if on { options | option } else { options & ~option })
 }
 
 // The packets of one.
@@ -96,6 +225,7 @@ fn add_names(vm: mut Vm, body: mut Body, names: Ref) ! Thrown {
 /// All that a client is told of a team, with its members where it's a new one.
 //@ net/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket.createAddOrModifyPacket(Lnet/minecraft/world/scores/PlayerTeam;Z)Lnet/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket;
 pub fn add_or_change(vm: mut Vm, team: Ref, is_new: bool) -> Ref ! Thrown {
+    _ = try now(mut vm, team)
     var body = try begin(vm, team, if is_new { ADD } else { CHANGE })
     for part in [SHOWN, BEFORE, AFTER] {
         let text = vm.peek_r(team, part)
@@ -109,12 +239,15 @@ pub fn add_or_change(vm: mut Vm, team: Ref, is_new: bool) -> Ref ! Thrown {
         let is = vm.peek_r(team, rule)
         body.varint(if is == NULL { 0 } else { vm.peek_i(is, 0) })
     }
-    // It has no colour.
-    body.boolean(false)
-    body.byte(FIRST_OPTIONS)
+    let color = vm.peek_i(team, COLOR)
+    body.boolean(color > 0)
+    if color > 0 {
+        body.varint(color - 1)
+    }
+    body.byte(vm.peek_i(team, OPTIONS))
     if is_new {
-        let members = vm.peek_r(team, MEMBERS)
-        try add_names(mut vm, mut body, members)
+        let names = vm.peek_r(team, MEMBERS)
+        try add_names(mut vm, mut body, names)
     }
     return packet(mut vm, body)
 }
