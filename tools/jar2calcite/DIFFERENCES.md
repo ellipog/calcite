@@ -60,6 +60,7 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | Only operators have `/list` and `/random`, whose permissions a plugin can give. | Everybody has them, as in Minecraft, until a plugin says something of their permissions for a player. | Taking them from everybody on a server with a converted plugin. |
 | As a player joins, comes back to life or changes worlds, the server works out twice which commands they have, so a check in a command's `requires` is asked twice. | It's asked once. | Nothing: no player sees it. |
 | A `MaterialSetTag` with tests of its own also asks them about the `LEGACY_` materials, and has 463 more in `getAllPossibleValues`. | It asks them about today's materials only. | Carrying the names from before 1.13 in every plugin that makes such a tag. |
+| spark is built in, and its interface tells a plugin the ticks a second, what a tick took, how busy the processor is and what Java's collector did. | It tells the first two. What a tick took is always of the last hundred ticks, whatever the window. The processor is -1, there's no collector, and `ServicesManager` has no `Spark`, only `SparkProvider`. There's no profiler behind it. | The server's own use of the processor in the plugin interface. |
 
 ## Worlds
 
