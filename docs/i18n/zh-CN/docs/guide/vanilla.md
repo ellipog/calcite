@@ -21,11 +21,38 @@ description: Calcite 如何与原版保持一致、如何验证、刻意保留�
 
 ## 迁移世界 {#moving-a-world}
 
-世界存档支持双向无损迁移：Calcite 按原版格式读写区域文件、`level.dat`、玩家数据及其他存档文件，世界可以在原版与 Calcite 之间来回迁移。但鉴于 Calcite 仍处于预发布阶段，迁移前仍请保留备份。
+Calcite 按原版格式读写区域文件、`level.dat`、玩家数据及其他存档文件，因此世界可以从原版或 Paper 迁移到 Calcite，也可以再迁回去。
 
-Paper 26.4.1 的世界可以直接打开。Paper 将种子、游戏规则、天气、时间、流浪商人和计划函数保存在每个维度各自的文件夹中，Calcite 对整个世界使用主世界的那一份。Paper 的文件保持原样。
+### 迁移到 Calcite {#to-calcite}
 
-Calcite 会像原版一样升级旧版本的世界，使用原版自 1.9 起的各项数据修复；与原版一样，更早的世界按 1.9 的世界读取。仍为 McRegion 格式（1.2 之前）的世界无法打开。
+1. 停止旧服务端，把它的整个文件夹复制到安全的地方。
+2. 在新文件夹中[安装 Calcite](start.md)，启动一次，然后停止。
+3. 删除 Calcite 文件夹中新生成的世界 `world`，把旧世界复制到原处。如果旧世界的文件夹是其他名称，请在 `server.properties` 中把 `level-name` 设为该名称。
+4. 如需保留设置和玩家名单，请同时复制 `server.properties`、`ops.json`、`whitelist.json`、`banned-players.json` 和 `banned-ips.json`。
+5. 启动 Calcite。
+
+如果你在 Linux 上以 root 身份安装，或使用 Docker，复制进去的文件必须属于运行服务端的用户：安装程序使用 `calcite`，[Docker 镜像](docker.md#data)使用 uid 1000。
+
+从 Paper 迁移时：
+
+- Paper 的插件、插件数据和 Paper 自己的设置在 Calcite 中不起作用。
+- Paper 26.4.1 的世界可以直接打开。Paper 将种子、游戏规则、天气、时间、流浪商人和计划函数保存在每个维度各自的文件夹中，Calcite 对整个世界使用主世界的那一份。Paper 的文件保持原样。
+- 26.1 之前的 Paper 把下界和末地存放在世界文件夹之外。请在 Calcite 首次打开该世界之前，把 `world_nether/DIM-1` 和 `world_the_end/DIM1` 复制到世界文件夹中，名称仍为 `DIM-1` 和 `DIM1`。没有它们，Calcite 会生成新的下界和末地。
+- 如果 Calcite 已经打开过这样的世界，而且还没有人进过它新生成的下界和末地，请先停止服务器，再把 `region`、`entities` 和 `poi` 文件夹（有哪些就复制哪些）从 `world_nether/DIM-1` 复制到 `world/dimensions/minecraft/the_nether`，从 `world_the_end/DIM1` 复制到 `world/dimensions/minecraft/the_end`。这种方式不会带上强制加载的区块和世界边界。
+
+### 迁回原版或 Paper {#back-to-vanilla-or-paper}
+
+1. 用 `stop` 停止 Calcite。如果它崩溃过，请先重新启动再停止，因为崩溃前最后片刻的内容会在启动时写回世界。
+2. 把它的整个文件夹复制到安全的地方。
+3. 把世界文件夹复制到另一个服务端，替换那里的世界。该服务端的 Minecraft 版本必须与 Calcite 相同或更新。
+
+由 Calcite 插件添加的方块在那里会消失。
+
+原本来自 Paper 26.4.1 的世界回到 Paper 后，会沿用 Paper 上次保存的游戏规则、时间、天气和计划执行的函数。在 Calcite 中对这些内容的更改不会带过去。
+
+### 旧版本的世界 {#older-worlds}
+
+Calcite 会像原版一样升级旧版本的世界，使用原版自 1.9 起的各项数据修复；与原版一样，更早的世界按 1.9 的世界读取。仍为 McRegion 格式（1.2 之前）的世界无法打开。世界升级后，就不能再用旧版本打开。
 
 ## 数据包 {#data-packs}
 

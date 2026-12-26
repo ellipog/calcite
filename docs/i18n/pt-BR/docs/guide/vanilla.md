@@ -21,11 +21,38 @@ Como o rig funciona e como rodá-lo está no [README dele](../../../../../rig/RE
 
 ## Movendo um mundo {#moving-a-world}
 
-Os mundos vão e voltam: o Calcite lê e escreve o formato do vanilla, com os arquivos de região, o `level.dat`, os dados dos jogadores e o resto, então um mundo pode ir do vanilla para o Calcite e voltar. Mantenha um backup mesmo assim: o Calcite ainda não tem versão final.
+O Calcite lê e escreve o formato do vanilla, com os arquivos de região, o `level.dat`, os dados dos jogadores e o resto, então um mundo pode ir do vanilla ou do Paper para o Calcite e voltar.
 
-Um mundo do Paper 26.4.1 abre como está. O Paper guarda a semente, as regras do jogo, o clima, o horário, o vendedor ambulante e as funções agendadas na pasta de cada dimensão, e o Calcite usa os do Overworld para o mundo inteiro. Os arquivos do Paper ficam como estão.
+### Para o Calcite {#to-calcite}
 
-O Calcite atualiza um mundo de uma versão mais antiga como o vanilla atualiza, com as correções do vanilla a partir da 1.9; como o vanilla, ele lê qualquer coisa mais antiga como se fosse da 1.9. Um mundo ainda no formato McRegion, de antes da 1.2, não é aberto.
+1. Pare o servidor antigo e copie a pasta inteira dele para um lugar seguro.
+2. [Instale o Calcite](start.md) em uma pasta nova, inicie uma vez e pare.
+3. Apague o mundo novo, `world` na pasta do Calcite, e copie o antigo para o lugar dele. Se ele tiver outro nome, coloque esse nome em `level-name`, no `server.properties`.
+4. Para manter as configurações e as listas de jogadores, copie também `server.properties`, `ops.json`, `whitelist.json`, `banned-players.json` e `banned-ips.json`.
+5. Inicie o Calcite.
+
+Se você instalou como root no Linux, ou usa Docker, os arquivos copiados precisam pertencer ao usuário que roda o servidor: `calcite` com o instalador, uid 1000 na [imagem Docker](docker.md#data).
+
+Vindo do Paper:
+
+- Os plugins do Paper, os dados deles e as configurações próprias do Paper não funcionam no Calcite.
+- Um mundo do Paper 26.4.1 abre como está. O Paper guarda a semente, as regras do jogo, o clima, o horário, o vendedor ambulante e as funções agendadas na pasta de cada dimensão, e o Calcite usa os do Overworld para o mundo inteiro. Os arquivos do Paper ficam como estão.
+- O Paper anterior à 26.1 guarda o Nether e o End fora da pasta do mundo. Antes de o Calcite abrir o mundo pela primeira vez, copie `world_nether/DIM-1` e `world_the_end/DIM1` para dentro da pasta do mundo, como `DIM-1` e `DIM1`. Sem eles, o Calcite cria um Nether e um End novos.
+- Se o Calcite já abriu um mundo assim e ninguém entrou no Nether e no End novos, pare o servidor e copie as pastas `region`, `entities` e `poi`, as que existirem, de `world_nether/DIM-1` para `world/dimensions/minecraft/the_nether` e de `world_the_end/DIM1` para `world/dimensions/minecraft/the_end`. Assim, os chunks com carregamento forçado e as bordas do mundo não vêm junto.
+
+### De volta ao vanilla ou ao Paper {#back-to-vanilla-or-paper}
+
+1. Pare o Calcite com `stop`. Se ele sofreu um crash, inicie de novo e depois pare, porque é ao iniciar que ele devolve ao mundo os últimos momentos antes do crash.
+2. Copie a pasta inteira dele para um lugar seguro.
+3. Copie a pasta do mundo para o outro servidor, no lugar do mundo que está lá. Esse servidor precisa rodar a mesma versão do Minecraft que o Calcite ou uma mais nova.
+
+Os blocos que os plugins do Calcite adicionaram somem lá.
+
+Um mundo que veio do Paper 26.4.1 continua lá com as regras do jogo, a hora, o clima e as funções agendadas que o Paper salvou por último. O que mudou nisso no Calcite não vai junto.
+
+### Mundos mais antigos {#older-worlds}
+
+O Calcite atualiza um mundo de uma versão mais antiga como o vanilla atualiza, com as correções do vanilla a partir da 1.9; como o vanilla, ele lê qualquer coisa mais antiga como se fosse da 1.9. Um mundo ainda no formato McRegion, de antes da 1.2, não é aberto. Depois de atualizado, um mundo não abre mais na versão antiga.
 
 ## Datapacks {#data-packs}
 

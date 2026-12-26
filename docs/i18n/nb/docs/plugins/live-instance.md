@@ -179,7 +179,7 @@ En kommando går til live-instansen når den har scopet `"live"` i sin [`command
 | `LIVE_CALL_MAP_MARK_CHECK` | Et kart ble tegnet på nytt der et av pluginens merker er. | Se [merker på kart](#marks-on-maps). |
 | `LIVE_CALL_CRAFT` | Et crafting-rutenett prøves mot en oppskriftstype fra pluginen. | Se [datapacks](registries.md#in-a-data-pack). |
 
-Inndataene til hvert kall står i [referansen](../../../../../docs/plugins/api/types.md#livecall). Inndata med en egen record i SDK-en, som `BlockUseCall` eller `LiveMenuCall`, leses med `read(input, at)` på den. Les de andre med `u32_le` og `u64_le` fra `std.bytes`. Når en plugin ikke svarer, fortsetter serveren som om den ikke var der, så kall bare `invocation_output` når det finnes et svar. Der svaret begynner med om pluginen håndterte kallet, er det én byte.
+Inndataene til hvert kall står i [referansen](api/types.md#livecall). Inndata med en egen record i SDK-en, som `BlockUseCall` eller `LiveMenuCall`, leses med `read(input, at)` på den. Les de andre med `u32_le` og `u64_le` fra `std.bytes`. Når en plugin ikke svarer, fortsetter serveren som om den ikke var der, så kall bare `invocation_output` når det finnes et svar. Der svaret begynner med om pluginen håndterte kallet, er det én byte.
 
 Inndataene for en chunk har 16 byte for verdenen og chunken, og deretter 16 for hver blokkentitet:
 
@@ -366,7 +366,7 @@ En spiller har to handles: sitt eget, som `live_player` tar, og det til entitete
 
 En plugin som flytter noe, tar det i ett kall og gir det i et annet, og det kan være at bare det første blir nektet: En maskin ved kanten av et vernet område ville kopiert en kiste der med alt den inneholder, eller et item som ligger der, hver tick. Spør derfor `live_guarded` om hver posisjon før noe tas eller gis, og behandle det som er vernet, som om det ikke er der. Den gir 2 der pluginen ikke kan endre noe, 1 der bare andre posisjoner er vernet, og 0 når ingenting i verdenen er det, og da holder det å spørre én gang.
 
-Av andre pluginers hendelser er det bare `"entity_damage"` og `"entity_heal"` som utløses under et live-kall, og behandlerne deres kan endre eller avbryte det kallet gjør med en spiller eller en mob. Avbryter de et treff, gir `live_entity_hurt` false, og det blir ikke noe skyv, ingen `entity_hit` og ingen drops. Vernet kommer først: Et treff det nekter, spør ingen om. Pluginens egne behandlere for de to hendelsene kjører ikke under dens egne live-kall, og det gjør heller ikke behandlerne til en plugin som kallet bruker en tjeneste fra, eller som behandler en hendelse kallet har utløst. En entitet av en plugins type utløser dem aldri, og får `hurt`-callbacken sin som alltid. Det behandlerne endrer, gjelder etter live-kallet, bortsett fra det de gir spilleren som treffes. De kan ikke laste chunks eller opprette verdener da, og tiden deres regnes som live-kallets.
+Av hendelsene til andre plugins er det bare `"entity_damage"` og `"entity_heal"` som utløses under et live-kall, og behandlerne deres kan endre eller avbryte det kallet gjør med en spiller eller en mob. Avbryter de et treff, gir `live_entity_hurt` false, og det blir ikke noe skyv, ingen `entity_hit` og ingen drops. Vernet kommer først: Et treff det nekter, spør ingen om. Pluginens egne behandlere for de to hendelsene kjører ikke under dens egne live-kall, og det gjør heller ikke behandlerne til en plugin som kallet bruker en tjeneste fra, eller som behandler en hendelse kallet har utløst. En entitet av en plugins type utløser dem aldri, og får `hurt`-callbacken sin som alltid. Det behandlerne endrer, gjelder etter live-kallet, bortsett fra det de gir spilleren som treffes. De kan ikke laste chunks eller opprette verdener da, og tiden deres regnes som live-kallets.
 
 Klikk-kallene kommer før serveren har gjort noe med klikket. Svaret 1 betyr at det er ferdig: ingen blokk brukes, intet item plasseres, og live-instansene til andre plugins blir ikke spurt. Svar det bare for klikk som er dine.
 
@@ -566,4 +566,4 @@ Tester det er verdt å ha for hver blokkentitet:
 
 I kildekoden til Calcite tester `src/test/plugin_live*.calx` live-funksjonene med en liten plugin og en server i én prosess, og `src/test/support/live_probe.calx` setter det opp. `src/test/plugin_live_showcase.calx` kjører eksempelet.
 
-Se referansen for [live](../../../../../docs/plugins/api/live.md) og [datastrukturer og konstanter](../../../../../docs/plugins/api/types.md).
+Se referansen for [live](api/live.md) og [datastrukturer og konstanter](api/types.md).
