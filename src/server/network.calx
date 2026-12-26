@@ -290,6 +290,8 @@ import server.entity_regions.{EntityRegions, RegionTally}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
 import server.i18n.{RescuePruneWait, StoreEvent, journal_kept_unflushed, log_replay_plugin, log_rescue_prune_resumed, log_rescue_prune_waiting, plugin_pack_source, replay_plugin_trust, restart_stores}
 import server.i18n.{anti_xray_layers, log_craft_not_stack, log_entities_unread, log_queue_too_deep, log_sets_too_deep, mspt_anti_xray}
+import server.i18n.{Searcher}
+import server.search_wait.{SearchLog}
 import server.i18n.{log_pack_registry_unfit, log_pack_registry_unread}
 import server.saved_guards.{read_saved_guards}
 import server.i18n.{log_connection_held, log_login_held, log_login_left, log_plugin_asset_conflict, log_plugin_assets_behind_velocity, log_plugin_resource_pack, log_profile_given, log_profile_refused, log_restart_unclaimed, login_profile_wrong, plugin_invalid_provider_starts, log_world_delete_failed, log_world_rollback_failed, log_world_snapshot_failed}
@@ -13483,6 +13485,8 @@ pub struct Network {
     // How long a `locate` search is waited for as its command runs, in nanoseconds, and whether what
     // they come to is left where it is, for tests.
     locate_wait: u64 = LOCATE_WAIT_NANOS
+    // What a search the tick waits long for is logged with (CAL-2919).
+    search_log: SearchLog? = none
     locates_held: bool = false
     locates_let_in: (usize?, usize?) = (none, none)
     // The UUID and entity ID of the player throwing what's being added, out of the connections
@@ -14824,6 +14828,10 @@ impl Network {
     pub fn give_locale(mut self, out: mut Log) -> Locale? {
         let loc = self.take_locale_changed() else return none
         out.set_locale(loc)
+        if let log = mut self.search_log { log.set_locale(loc) }
+        for d in 0..self.levels.len() {
+            self.levels[d].log_searches_in(loc)
+        }
         return some(loc)
     }
 
@@ -18888,6 +18896,16 @@ impl Network {
             }
         }
         return out
+    }
+
+    /// Has every level's searches that the tick waits long for logged with `out`, those of worlds
+    /// made later too (CAL-2919).
+    pub fn log_searches(mut self, out: own Log) {
+        var log = SearchLog.new(out, String())
+        for d in 0..self.levels.len() {
+            self.levels[d].log_searches(log.share(self.world.dims[d].id.to_string()))
+        }
+        self.search_log = some(log)
     }
 
     /// The places of the dimensions whose generators are started, those `gen_diags` has. A world's
@@ -48218,6 +48236,7 @@ impl Network {
         } else { none }
         level.open_pois(poi_jobs, self.link.replaying(), format)
         if not anvil { self.world.dims.push(dim) }
+        if let log = mut self.search_log { level.log_searches(log.share(key.copy())) }
         self.levels.push(level)
         var entities = self.take_entities(d)
         entities.list.follow_accessible()
@@ -55378,7 +55397,7 @@ impl Network {
             for id in names { biomes.extend(self.biome_ids(id, false)) }
             let steps = BiomeSteps { radius: radius, across: across, up: up }
             let ask = BiomeAsk { biomes: biomes, min_y: self.world.dims[d].min_y, height: self.world.dims[d].height, steps: some(steps) }
-            found = self.levels[d].locate(Sought.Biomes(ask), x, y, z, Reach.Anywhere, mut lines)
+            found = self.levels[d].locate(Sought.Biomes(ask), x, y, z, Reach.Anywhere, Searcher.Plugin, mut lines)
             out.insert(String("found"), Tag.Str(self.biome_name(found.biome)))
         } else {
             found = self.levels[d].seek_structure(names.map(|id| id.to_string()), x, y, z, radius, int_or(m, "unexplored", 0) != 0, mut lines)
@@ -71852,7 +71871,7 @@ impl Network {
             var found = List<(i32, (i32, i32, i32)?)>()
             for (id, (bx, by, bz)) in seeking {
                 var lines = List<Entry>()
-                let result = self.locate_tagged(d, "minecraft:dolphin_located", (bx, by, bz), 50, mut lines)
+                let result = self.locate_tagged(d, "minecraft:dolphin_located", (bx, by, bz), 50, Searcher.Dolphin, mut lines)
                 for e in lines {
                     self.logs.push(e.copy())
                 }
@@ -161158,11 +161177,11 @@ impl Network {
 
     // The nearest of the structures tagged `tag` from the block `at` of the level `d` within `radius`
     // sectors, structures it knows of too, as plugins leave the search.
-    fn locate_tagged(mut self, d: usize, tag: str, at: (i32, i32, i32), radius: i32, lines: mut List<Entry>) -> Nearest {
+    fn locate_tagged(mut self, d: usize, tag: str, at: (i32, i32, i32), radius: i32, by: Searcher, lines: mut List<Entry>) -> Nearest {
         let said = self.choose_search(d, "#{tag}", at, radius)
         if let found = said.found { return found.copy() }
         let wanted = if said.listed.is_empty() { Sought.Tag(String(tag)) } else { Sought.Many(said.listed.copy()) }
-        return self.levels[d].locate(wanted, at.0, at.1, at.2, Reach.Sectors(said.radius), mut lines)
+        return self.levels[d].locate(wanted, at.0, at.1, at.2, Reach.Sectors(said.radius), by, mut lines)
     }
 
     // `locate biome` (D601), searching better than `LocateCommand.locateBiome`: for the biome
@@ -161402,7 +161421,7 @@ impl Network {
                     var lines = List<Entry>()
                     let sought = self.sought(a)
                     let reach = locate_reach(a)
-                    let here = self.levels[a.dim].locate(sought, a.x, a.y, a.z, reach, mut lines)
+                    let here = self.levels[a.dim].locate(sought, a.x, a.y, a.z, reach, Searcher.Command, mut lines)
                     for e in lines {
                         self.logs.push(e.copy())
                     }
@@ -173277,7 +173296,7 @@ impl Network {
             let (bx, by, bz) = (i32.saturate(con.player.x.floor()), i32.saturate(con.player.y.floor()), i32.saturate(con.player.z.floor()))
             var lines = List<Entry>()
             let lent = self.plugins_listen(EVENT_STRUCTURE_LOCATE) and self.lend_player(con)
-            let found = self.locate_tagged(d, "minecraft:eye_of_ender_located", (bx, by, bz), STRUCTURE_SEARCH_RADIUS, mut lines)
+            let found = self.locate_tagged(d, "minecraft:eye_of_ender_located", (bx, by, bz), STRUCTURE_SEARCH_RADIUS, Searcher.Eye, mut lines)
             self.take_lent(mut con, lent)
             for e in lines {
                 self.logs.push(e.copy())

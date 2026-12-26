@@ -249,7 +249,8 @@ pub struct StoreReaders {
 }
 
 // How long chunks that an IO thread handed over wait for a batch of something else to go with, and how
-// often, with nothing asked, what the stores keep in memory alone is looked at to put it in the journal.
+// often, with nothing asked, what the stores keep in memory alone is looked at to put it in the journal, and
+// a store whose thread is in a call that had its time, to give it the saves that wait for it.
 const HANDED_WAIT_NANOS: u64 = 1000000000
 const ASIDE_WAIT_NANOS: u64 = 1000000000
 
@@ -677,7 +678,8 @@ impl Task for Saver {
 impl Saver {
     // The next ask, or none once nobody is left to ask. Till it comes, memory nothing uses is let go
     // of, what the disk refused is tried again once it's time to, and what IO threads handed over is
-    // saved once it has waited long enough, as is what the stores keep in memory alone.
+    // saved once it has waited long enough, as is what the stores keep in memory alone, and what waits for a
+    // store that couldn't be asked is once it can.
     fn next_ask(mut self, dirty_mem: mut bool) -> Ask? {
         // When it last did something, from which on the memory is unused.
         var worked = unsafe { Instant.now() }
@@ -687,7 +689,7 @@ impl Saver {
             // Whether the journal may have them changes by itself, as the provider takes others again, and
             // nobody tells of it.
             let (aside, _) = self.kept_aside()
-            if aside > 0 { due = some(ASIDE_WAIT_NANOS.min(due ?? ASIDE_WAIT_NANOS)) }
+            if aside > 0 or self.unasked_goes() != none { due = some(ASIDE_WAIT_NANOS.min(due ?? ASIDE_WAIT_NANOS)) }
             let trims = self.save_cache != none or dirty_mem
             if not trims and due == none { return self.asks.wait() }
             let began = unsafe { Instant.now() }
@@ -704,6 +706,13 @@ impl Saver {
             }
             if self.handed_due() == some(0) {
                 _ = self.flush(0, 0, 0, 0, [], Deque<(Ask, bool, usize?)>())
+                dirty_mem = true
+                worked = unsafe { Instant.now() }
+                continue
+            }
+            if self.unasked_goes() == some(true) {
+                _ = self.flush(0, 0, 0, 0, [], Deque<(Ask, bool, usize?)>())
+                self.tell_notes()
                 dirty_mem = true
                 worked = unsafe { Instant.now() }
                 continue
@@ -741,6 +750,23 @@ impl Saver {
             goes = goes or count.goes
         }
         return (aside, goes)
+    }
+
+    // Whether any of the saves that wait for a store that couldn't be asked can go now, as its thread is back
+    // from the call it was in, or none where none wait (CAL-3280). The store doesn't say when it's back: what
+    // it could say it with would keep the saver from ending while the call hangs. While the saver's journal
+    // can't be written, or is closed, those that go in it don't count.
+    fn unasked_goes(mut self) -> bool? {
+        if self.unasked.is_empty() { return none }
+        let journal = self.journal != none and not self.owed.journal
+        var goes: bool? = none
+        for (dimension, _) in self.unasked {
+            let provider = mut self.providers.find(dimension) else continue
+            if provider.shared_journal and not journal { continue }
+            if not provider.stuck() { return some(true) }
+            goes = some(false)
+        }
+        return goes
     }
 
     // What the disk refused, tried again with nothing handed over since.
