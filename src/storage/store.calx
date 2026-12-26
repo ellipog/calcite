@@ -198,6 +198,11 @@ pub interface StorageInstance {
     fn regions(mut self, kind: RecordKind) -> List<ChunkPos>
     /// Makes every save so far durable: none, or why it couldn't.
     fn flush(mut self) -> String?
+    /// The records of `kind` at `chunks` will be read soon, in that order: for one that can make them ready.
+    fn ahead(mut self, kind: RecordKind, chunks: List<ChunkPos>) {}
+    /// Asked while no call waits: it does a little work of its own, if it has any, and says in how many
+    /// nanoseconds to ask again.
+    fn upkeep(mut self) -> u64? { return none }
     /// Ends it.
     fn close(mut self)
     fn close_checked(mut self) -> String? {
@@ -551,6 +556,8 @@ struct Repair {
     // What a retry read of a record, its next step to save what's held of it: the provider's
     // revision, with a chunk's sections.
     found: Found? = none
+    // When the instance is next asked for upkeep, by this one's clock, none where it does none.
+    upkeep_at: u64? = some(0)
     // How many calls were answered since the last step of a retry.
     served: u32 = 0
     // Whether the log has said that saves are refused, that some are in memory alone, and that
@@ -740,6 +747,7 @@ impl Repair {
     // The instance was closed for a hot restart, which may be taken back. What it has is asked for
     // again then: the new process may have saved to it, and a flush that failed may have lost some.
     fn closed(mut self) {
+        self.upkeep_at = some(0)
         // One that has ended isn't asked again.
         if self.saves.is_ended() { return }
         self.saves.reopened()
@@ -815,7 +823,21 @@ impl Repair {
     // to take the saves it refused, where it's time to.
     fn next_call(mut self, id: StoreId, asks: mut Receiver<Request>, instance: mut InstanceBox, open: mut bool) -> Request? {
         loop {
-            if not open or self.saves.is_ended() or not self.saves.waiting() { return asks.wait() }
+            if not open or self.saves.is_ended() { return asks.wait() }
+            if not self.saves.waiting() {
+                if let req = asks.next() { return some(req) }
+                let at = self.upkeep_at else return asks.wait()
+                let now = self.now()
+                if at > now {
+                    if let req = unsafe { asks.wait_for(at - now) } { return some(req) }
+                    // None before then: nobody is left to ask.
+                    if self.now() < at { return none }
+                }
+                self.upkeep_at = instance.inner.upkeep().map(|ns| self.now() + ns)
+                _ = self.after_fault(id, mut instance, mut open)
+                self.publish()
+                continue
+            }
             if self.served < CALLS_BETWEEN {
                 if let req = asks.next() {
                     self.served += 1
@@ -2143,6 +2165,8 @@ enum SaveItem {
 enum Call {
     Open
     SectionMode
+    // The records that will be loaded soon, in that order.
+    Ahead(List<ChunkPos>)
     Load(ChunkPos)
     Save(List<(ChunkPos, List<u8>)>)
     Delete(ChunkPos)
@@ -2184,7 +2208,7 @@ impl Call {
         return String(match self {
             Call.Open => "open",
             Call.SectionMode => "open",
-            Call.Load(_) => "load",
+            Call.Load(_) | Call.Ahead(_) => "load",
             Call.Revision(_) => "load",
             Call.Save(_) => "save",
             Call.Delete(_) => "delete",
@@ -2396,6 +2420,11 @@ impl Task for StoreService {
             let answered = match mut req.call {
                 Call.Open => Answer.Done(none),
                 Call.SectionMode => Answer.SectionMode(instance.inner.takes_sections()),
+                Call.Ahead(chunks) => {
+                    instance.inner.ahead(kind, chunks)
+                    if let live = mut repair { live.upkeep_at = some(0) }
+                    Answer.Done(none)
+                },
                 Call.Load(pos) => Answer.Read(if let live = mut repair { live.load(kind, pos, mut instance) } else { instance.inner.load(kind, pos) }),
                 Call.Revision(pos) => Answer.Revision(if let live = mut repair { live.read_revision(kind, pos, mut instance) } else { instance.inner.load_revision(kind, pos) }),
                 Call.Save(records) => {
@@ -2586,6 +2615,8 @@ struct InstanceLink {
     takes_mutations: bool = false
     // How many records its next call to a recoverable instance saves at once, as `next_batch` says.
     batch: usize = 1
+    // The most of them, so another kind's calls and this one's reads get in between.
+    batch_most: usize = MUTATE_BATCH_MAX
     // Why the instance is faulted, once it is.
     faulted: String? = none
     // The line of the call it gave up on, till it's logged.
@@ -2696,6 +2727,17 @@ fn ask_live(health: mut Receiver<Health>, to: mut Sender<Request>, untold: mut S
 }
 
 impl InstanceLink {
+    // Tells an instance that can be replaced of records read soon, and waits for no answer.
+    fn tell_ahead(mut self, kind: RecordKind, chunks: own List<ChunkPos>) {
+        let live = mut self.health else return
+        let current = health_now(mut live, self.bound_ns)
+        if current.fault != none { return }
+        let gate = Receiver<bool>()
+        var give = gate.sender()
+        give.send(true)
+        self.to.send(Request { kind: kind, call: Call.Ahead(chunks), reply: Receiver<Answer>().sender(), gate: gate, epoch: current.epoch })
+    }
+
     // Logs the line of the call it gave up on in `lines`, if it hasn't been, and those the store's
     // thread left.
     fn tell_in(mut self, lines: mut List<Entry>) {
@@ -2748,6 +2790,9 @@ pub struct RecordStore {
     // rescue journal is kept as something may be lost, `all_kept` (CAL-2864).
     to_sync: List<i64> = List<i64>()
     lost_told: bool = false
+    // Which chunks of the last regions read have a record, by region, where nothing but this store and its
+    // saver writes them, `remember_absent`: one that has none is known not to without asking.
+    known: LinkedMap<i64, List<u64>>? = none
     // Who's told when it's done with, where `StoreOwners` opened it.
     released: Sender<Released>? = none
 }
@@ -2764,7 +2809,70 @@ impl WriteFailures {
     }
 }
 
+/// A second way to a recoverable instance's store of a kind, which only writes: for a thread that saves
+/// while the store's own reads. Letting go of it closes nothing. The store waits for what it was given
+/// before it's synced, drained or closed.
+pub struct RecordSaver {
+    id: StoreId
+    kind: RecordKind
+    sections: bool
+    link: InstanceLink
+}
+
+impl RecordSaver {
+    /// Writes `records`, taken at `times`, in their order, with what failed and why, as `RecordStore.write`
+    /// does.
+    pub fn write(mut self, records: List<(ChunkPos, List<u8>?)>, lines: mut List<Entry>, times: List<(ChunkPos, Instant)>) -> WriteFailures {
+        var out = WriteFailures()
+        write_mutations(mut self.link, self.kind, self.sections, records, self.id, mut lines, mut out, times)
+        self.link.tell_in(mut lines)
+        return out
+    }
+}
+
 impl RecordStore {
+    /// Has it remember which chunks it has no record of, so reading one waits for no call before it: for a
+    /// store only its caller has written, which tells it with `saving` of what goes another way.
+    pub fn remember_absent(mut self) { if not self.is_anvil() { self.known = some(LinkedMap<i64, List<u64>>()) } }
+
+    /// Has it ask about each chunk again, as others write them now.
+    pub fn forget_absent(mut self) { self.known = none }
+
+    /// Says that the chunk at `pos` may have a record from now on.
+    pub fn saving(mut self, pos: ChunkPos) {
+        let known = mut self.known else return
+        let (region, word, bit) = region_bit(pos)
+        if let bits = mut known.find(region) { bits[word] |= bit }
+    }
+
+    // Whether the chunk at `pos` has no record for sure, asking once for all of its region's.
+    fn surely_absent(mut self, pos: ChunkPos, lines: mut List<Entry>) -> bool {
+        if self.known == none { return false }
+        let (region, word, bit) = region_bit(pos)
+        if let known = self.known {
+            if let bits = known.find(region) { return bits[word] & bit == 0 }
+        }
+        let bits = self.presence(ChunkPos { x: pos.x >> 5, z: pos.z >> 5 }, mut lines)
+        let there = bits[word] & bit != 0
+        if let known = mut self.known {
+            while known.len() >= REGIONS_MOST { _ = known.pop_first() }
+            known.insert(region, bits)
+        }
+        return not there
+    }
+
+    /// Another way to write its records, `most` in a call: none where it isn't kept by an instance that
+    /// can be replaced, whose calls any thread may make.
+    pub fn saver(self, most: usize) -> RecordSaver? {
+        let Backend.Instance(link) = self.backend else return none
+        let health = link.health else return none
+        if not link.takes_mutations { return none }
+        return some(RecordSaver { id: self.id.copy(), kind: self.kind, sections: self.sections, link: InstanceLink {
+            id: self.id.copy(), to: link.to.copy(), back: Receiver<Answer>(), faults: Receiver<String>(), tell: [], token: Receiver<bool>(),
+            bound_ns: link.bound_ns, packed_limit: link.packed_limit, health: some(health.share()), takes_mutations: true, batch_most: most,
+        } })
+    }
+
     /// The Anvil store of `kind` in `folder`, its region folder, for `id`, owned by no
     /// `StoreOwners`: a tool's or a test's. With `sync`, `sync-chunk-writes`, each write is on
     /// the disk before it returns.
@@ -2858,6 +2966,7 @@ impl RecordStore {
             if not self.is_anvil() { return ChunkRead.Failed(ReadError.provider(why)) }
             return ChunkRead.Failed(ReadError { exception: String("IOException"), message: why })
         }
+        if self.surely_absent(pos, mut lines) { return ChunkRead.Absent }
         let kind = self.kind
         return match mut self.backend {
             Backend.Anvil(storage) => storage.read_chunk(pos, mut lines),
@@ -2876,6 +2985,16 @@ impl RecordStore {
                 read
             },
         }
+    }
+
+    /// Whether it's worth telling it, with `ahead`, what will be read soon.
+    pub fn looks_ahead(self) -> bool { return not self.is_anvil() and self.after_close() == none }
+
+    /// Says that the records at `chunks` will be read soon, in that order. It waits for nothing.
+    pub fn ahead(mut self, chunks: own List<ChunkPos>) {
+        if chunks.is_empty() or not self.looks_ahead() { return }
+        let kind = self.kind
+        if let Backend.Instance(link) = mut self.backend { link.tell_ahead(kind, chunks) }
     }
 
     /// The record at `pos`'s NBT, a compound, as `RegionStorage.read` reads it.
@@ -2944,6 +3063,7 @@ impl RecordStore {
             }
             return out
         }
+        if self.known != none { for (pos, _) in records { self.saving(pos) } }
         if let Backend.Instance(link) = self.backend {
             if link.health != none and not link.takes_mutations {
                 for (pos, _) in records {
@@ -3006,6 +3126,7 @@ impl RecordStore {
             }
             return out
         }
+        if self.known != none { for (pos, _) in records { self.saving(pos) } }
         if let Backend.Instance(link) = self.backend {
             if link.health != none and not link.takes_mutations {
                 for (pos, _) in records {
@@ -3089,6 +3210,7 @@ impl RecordStore {
     /// Writes a synced journal record to a recoverable instance.
     pub fn write_journaled(mut self, write: own JournalWrite, lines: mut List<Entry>) -> String? {
         if let why = self.after_close() { return some(why) }
+        self.saving(write.pos)
         if let Backend.Instance(link) = mut self.backend {
             let why = done_of(link.ask(self.kind, Call.Journaled(write)))
             link.tell_in(mut lines)
@@ -3099,6 +3221,7 @@ impl RecordStore {
 
     pub fn repair_revision(mut self, write: own JournalWrite, lines: mut List<Entry>) -> RevisionWrite {
         if let why = self.after_close() { return RevisionWrite.Failed(why) }
+        self.saving(write.pos)
         if let Backend.Instance(link) = mut self.backend {
             let answer = link.ask(self.kind, Call.RepairRevision(write))
             link.tell_in(mut lines)
@@ -3493,7 +3616,7 @@ fn send_batch(link: mut InstanceLink, kind: RecordKind, sections: bool, records:
     let times = at.map(|i| time_of.get(records[i].0.pack()))
     match link.ask(kind, Call.SaveAll(batch.items, times)) {
         some(Answer.Saved(each, took)) => {
-            if let ns = took { link.batch = next_batch(ns, link.bound_ns) }
+            if let ns = took { link.batch = next_batch(ns, link.bound_ns).min(link.batch_most) }
             for i in 0..at.len() {
                 let why: String? = if i < each.len() { each[i].copy() } else { some(String("no answer")) }
                 if let w = why {

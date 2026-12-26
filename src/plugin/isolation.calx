@@ -898,6 +898,10 @@ pub struct Guard {
     heap: Heap? = none
     slots: Slots? = none
     worker_setter: u64 = 0
+    /// Whether its library isn't a Calx one, such as a plugin written in C. The Calx runtime can't
+    /// tell the host's own work in a call of such a library from the plugin's, so inside the plugin's
+    /// heap the host would lose whatever it made there once the call ends. Its calls run outside it.
+    pub foreign: bool = false
     // Whether it guards one call on a chunk worker, whose faults the owner settles.
     worker: bool = false
     pub stages: StageAccount? = none
@@ -1635,6 +1639,7 @@ impl Guard {
 
     pub fn use_worker(mut self, scope: own WorkerScope) {
         self.worker_setter = scope.setter
+        self.foreign = scope.foreign
         self.slots = some(scope.slots)
         self.worker = true
     }
@@ -2198,7 +2203,7 @@ impl Guard {
         var reject_reason: String? = none
         let live_call = if let call = frame { call.live } else { false }
         let closing_frame = if let call = frame { not live_call and ((call.target >> 8) & 0xFFu64) == u64(FRAME_DIRECTION_CLOSED) } else { false }
-        let use_connection_heap = if let call = frame { not closing_frame or self.connections.contains(call.connection) } else { false }
+        let use_connection_heap = if self.foreign { false } else if let call = frame { not closing_frame or self.connections.contains(call.connection) } else { false }
         let fuel = if limited { cap } else { ms * FUEL_PER_MS }
         let frame_limit = self.budgets.frame_limit_ms()
         let frame_ms = if frame_limit < 1 { 1i64 } else { i64(frame_limit) }
@@ -2238,7 +2243,21 @@ impl Guard {
         } else {
             match self.heap {
                 some(h) => {
-                    if loading {
+                    if self.foreign {
+                        match isolate(f) {
+                            ok(status) => returned = some(status),
+                            err(e) => stop = some(Stop.Panicked(e)),
+                        }
+                        // It registers nothing through the Calx runtime, but a worker's guard is
+                        // made from slots, so a load that worked leaves it empty ones.
+                        if loading and (returned ?? -1) >= 0 {
+                            match Slots.start(h, || true) {
+                                ok(slots) => fresh = slots,
+                                err(e) => stop = some(e),
+                            }
+                        }
+                        if not loading and self.slots != none { detach = self.worker_setter }
+                    } else if loading {
                         // Slots.start returns only acceptance. Preserve the exact ABI status in
                         // caller storage, borrowed exclusively until the synchronous call returns.
                         var status: [i32; 1] = [0]
@@ -3323,6 +3342,8 @@ fn reserved_client_keeps_its_share_after_first_calls_exhaust_the_pool() {
 pub struct WorkerScope {
     pub slots: Slots
     pub setter: u64
+    /// As its guard's `foreign`.
+    pub foreign: bool = false
 }
 
 pub fn set_table(entry: u64, table_addr: u64) -> u32 {

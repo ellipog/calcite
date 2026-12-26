@@ -1,0 +1,285 @@
+/// A world moved from Anvil to a storage plugin and back (`storage.convert`), and that plugin's jobs: its
+/// chunk records are only given once a worker has undone what the plugin does to them.
+module test.storage_convert
+
+import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, FEATURE_STORAGE_JOBS}
+import plugin.loader.{PluginHost, Settings}
+import plugin.storage_instance.{StorageFactory}
+import server.i18n.{Locale}
+import server.log.{Entry}
+import std.fs.{exists, is_dir, is_file, make_dir_all, read, remove_dir_all, temp_dir, write, write_text}
+import std.path.{join}
+import storage.convert.{ConvertOut, Converted, convert}
+import storage.pin.{Pin, pin_read}
+import storage.region.{Compression, encode, unpack}
+import storage.regions.{ChunkRead}
+import storage.store.{RecordKind, StoreId, StoreOwners, kinds}
+import test.support.plugin_fixture.{build_plugin}
+import world.pos.{ChunkPos}
+
+// Keeps each record in a file of its own. A chunk's bytes are kept turned over, and only a job turns them back.
+const BOX: str = #"
+import calcite.abi
+import calcite.{CALL_KIND_PROVIDER, STATUS_NOT_FOUND}
+import std.bytes.{i32_le, put_u32_le, put_u64_le, u32_le, u64_le}
+
+fn read_file(ctx: u64, store: u64, name: String) -> List<u8>? {
+    var out = List<u8>()
+    let status = abi.storage_file_read(ctx, store, name, mut out)
+    if status < 0 and status != STATUS_NOT_FOUND { return none }
+    return some(out)
+}
+
+fn turned(bytes: List<u8>) -> List<u8> {
+    var out = List<u8>()
+    for b in bytes { out.push(b ^ 0xa5) }
+    return out
+}
+
+fn answer(ctx: u64, input: List<u8>) -> List<u8>? {
+    var out: List<u8> = [0]
+    let op = u32_le(input, 4)
+    if op == 12 {
+        let made = turned(input[12..].copy())
+        put_u32_le(mut out, u32.wrap(made.len()))
+        out.extend(made)
+        return some(out)
+    }
+    var store = 0u64
+    if abi.storage_current_handle(ctx, mut store) != 0 { return none }
+    if op == 0 { put_u32_le(mut out, 2) }
+    if op == 5 { out.extend(input[8..16].copy()) }
+    if op == 7 or op == 9 {
+        let list = read_file(ctx, store, "regions{input[8]}") else return none
+        put_u32_le(mut out, u32.wrap(list.len() / 8))
+        out.extend(list)
+    }
+    if op == 10 {
+        // The first chunk of each telling is what a job's made for.
+        if input[8] == 0 and u32_le(input, 9) != 0 and abi.storage_file_replace(ctx, store, "soon", input[13..21].copy()) != 0 { return none }
+    }
+    if op == 11 {
+        let soon = read_file(ctx, store, "soon") else return none
+        let record = if soon.is_empty() { List<u8>() } else { read_file(ctx, store, "0.{i32_le(soon, 0)}.{i32_le(soon, 4)}") ?? List<u8>() }
+        if not soon.is_empty() and abi.storage_file_remove(ctx, store, "soon") != 0 { return none }
+        let gives = record.len() > 16
+        put_u64_le(mut out, if gives { 7 } else { 0 })
+        put_u32_le(mut out, 1000)
+        put_u32_le(mut out, if gives { u32.wrap(record.len() - 16) } else { 0 })
+        if gives {
+            out.extend(record[16..].copy())
+            if abi.storage_file_replace(ctx, store, "job", soon) != 0 { return none }
+        }
+    }
+    if op == 13 {
+        let job = read_file(ctx, store, "job") else return none
+        if job.len() != 8 or u64_le(input, 8) != 7 or abi.storage_file_remove(ctx, store, "job") != 0 { return none }
+        // What it came to is only good for one read.
+        if input[16] == 1 and abi.storage_file_replace(ctx, store, "done.{i32_le(job, 0)}.{i32_le(job, 4)}", input[21..].copy()) != 0 { return none }
+    }
+    if op != 2 and op != 3 and op != 6 { return some(out) }
+    let kind = input[8]
+    let x = i32_le(input, 9)
+    let z = i32_le(input, 13)
+    let name = "{kind}.{x}.{z}"
+    if op == 6 {
+        let bits = read_file(ctx, store, "bits{kind}.{x}.{z}") else return none
+        out.extend(if bits.is_empty() { [0u8; 128][..].copy() } else { bits })
+        return some(out)
+    }
+    let old = read_file(ctx, store, name.copy()) else return none
+    if op == 2 {
+        if old.is_empty() { return some([1]) }
+        var body = old[16..].copy()
+        if kind == 0 {
+            let job = read_file(ctx, store, "job") else return none
+            if job.len() == 8 and i32_le(job, 0) == x and i32_le(job, 4) == z { return some([5, 7, 0, 0, 0, 0, 0, 0, 0]) }
+            let done = read_file(ctx, store, "done.{x}.{z}") else return none
+            if done.is_empty() { body = turned(body) } else {
+                // Told apart from what the plugin turns back itself, for the test to see that jobs were used.
+                if abi.storage_file_remove(ctx, store, "done.{x}.{z}") != 0 or abi.storage_file_replace(ctx, store, "used", [1]) != 0 { return none }
+                body = done
+            }
+        }
+        out.extend(old[..16].copy())
+        put_u32_le(mut out, u32.wrap(body.len()))
+        out.extend(body)
+        return some(out)
+    }
+    let at: usize = if input[25] == 0 { 26 } else { 42 }
+    var record = input[at..at + 16].copy()
+    out.extend(record.copy())
+    var body = input[at + 20..].copy()
+    // A record it keeps wrongly, for the check to find.
+    if x == 5 and z == 5 { body[body.len() - 2] ^= 1 }
+    record.extend(if kind == 0 { turned(body) } else { body })
+    if abi.storage_file_replace(ctx, store, name, record) != 0 { return none }
+    let bits_name = "bits{kind}.{x >> 5}.{z >> 5}"
+    var bits = read_file(ctx, store, bits_name.copy()) else return none
+    if bits.is_empty() {
+        bits = [0u8; 128][..].copy()
+        var list = read_file(ctx, store, "regions{kind}") else return none
+        put_u32_le(mut list, u32.wrap(x >> 5))
+        put_u32_le(mut list, u32.wrap(z >> 5))
+        if abi.storage_file_replace(ctx, store, "regions{kind}", list) != 0 { return none }
+    }
+    let i = usize.wrap((x & 31) + (z & 31) * 32)
+    bits[i / 8] |= u8.wrap(1u32 << u32.wrap(i % 8))
+    if abi.storage_file_replace(ctx, store, bits_name, bits) != 0 { return none }
+    return some(out)
+}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var claim = 0u64
+    return abi.storage_claim(ctx, "box:store", 1, mut claim)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
+    _ = target
+    var input = List<u8>()
+    if kind != CALL_KIND_PROVIDER or abi.invocation_input(ctx, mut input) != i32.wrap(len) { return -1 }
+    let out = answer(ctx, input) else return -2
+    return abi.invocation_output(ctx, out)
+}
+"#
+
+struct Told { lines: List<String> }
+
+impl ConvertOut for Told {
+    fn line(mut self, e: Entry) { self.lines.push("{e}") }
+    fn beat(mut self) {}
+}
+
+// The chunks with records, over three regions, and one that's to be damaged.
+fn places() -> List<ChunkPos> {
+    var out = List<ChunkPos>()
+    for i in 0..90 { out.push(ChunkPos { x: i % 9 - 40, z: i / 9 * 7 }) }
+    return out
+}
+
+const BAD: ChunkPos = ChunkPos { x: 100, z: 100 }
+
+// A compound with one byte array, which says where it is and of what kind.
+fn nbt(kind: RecordKind, pos: ChunkPos) -> List<u8> {
+    var out: List<u8> = [10, 0, 0, 7, 0, 1, 98, 0, 0, 8, 0]
+    for i in 0..2048 { out.push(u8.wrap(pos.x * 31 + pos.z * 17 + i32.wrap(kind.folder().len()) + i * i)) }
+    out.push(0)
+    return out
+}
+
+fn fill(dimension: String, name: str, at: List<ChunkPos>) {
+    var owners = StoreOwners.new()
+    var stores = owners.open_anvil(StoreId { world: dimension.copy(), dimension: String(name) }, dimension.copy(), false)!
+    for kind in kinds() {
+        var store = stores.take(kind)!
+        var records = List<(ChunkPos, List<u8>?)>()
+        for pos in at { records.push((pos, some(encode(nbt(kind, pos), Compression.Deflate)))) }
+        if kind == RecordKind.Chunk and at.len() > 1 { records.push((BAD, some(encode(nbt(kind, BAD), Compression.Deflate)))) }
+        var lines = List<Entry>()
+        assert(store.write_owned(records, 0, mut lines).all_written(), "the world couldn't be made: {lines}")
+        assert(store.close() == none)
+    }
+}
+
+// That a dimension's Anvil files have every record as it was made, but for the damaged one.
+fn whole(dimension: String, name: str, at: List<ChunkPos>) {
+    var owners = StoreOwners.new()
+    var stores = owners.open_anvil(StoreId { world: dimension.copy(), dimension: String(name) }, dimension.copy(), false)!
+    for kind in kinds() {
+        var store = stores.take(kind)!
+        for pos in at {
+            var lines = List<Entry>()
+            let ChunkRead.Stored(stored) = store.read_chunk(pos, mut lines) else panic("{name} {kind.folder()} {pos.x}, {pos.z} is gone: {lines}")
+            assert(unpack(pos, stored, mut lines)! == some(nbt(kind, pos)), "{name} {kind.folder()} {pos.x}, {pos.z} changed")
+        }
+        assert(store.close() == none)
+    }
+}
+
+fn move_world(world: String, from: StorageFactory?, to: StorageFactory?, told: mut Told) -> Converted ! String {
+    return try convert(world, from, to, Compression.Deflate, Locale.En, mut told)
+}
+
+fn exercise() {
+    let dir = temp_dir()!
+    assert(build_plugin(dir.copy(), "box", String(BOX), "\"providers\", \"dynamic_worlds\"", api: "1.27"), "the fixture needs calx")
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["box"] }
+    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.box]\ngrant = [\"providers\", \"dynamic_worlds\"]\n")!
+    settings.features |= (1u64 << FEATURE_DYNAMIC_WORLDS) | (1u64 << FEATURE_STORAGE_JOBS)
+    var host = PluginHost.before_packs(settings)
+    let factory = match host.new_storage_factory("box") {
+        ok(offered) => offered,
+        err(why) => panic("{why}: {host.take_notices()}"),
+    }
+    if let ok(_) = host.new_storage_factory("nobody") { panic("a plugin that isn't there keeps worlds") }
+
+    let world = join(dir.copy(), "world")
+    let near = join(world.copy(), "dimensions/minecraft/overworld")
+    let far = join(world.copy(), "dimensions/some/far/away")
+    for d in [near.copy(), far.copy()] { make_dir_all(d.copy())! }
+    fill(near, "minecraft:overworld", places())
+    fill(far, "some:far/away", places())
+    // The damaged record's own sectors, past the two of the header: its length and compression stay.
+    let bad_file = join(near.copy(), "region/r.3.3.mca")
+    var bytes = read(bad_file.copy())!
+    for i in 8200usize..8232 { bytes[i] = 0xee }
+    write(bad_file, bytes)!
+
+    // One that was cut short left half a copy, which goes, and an older set stops it before anything's done.
+    let half = join(near.copy(), "storage/box")
+    make_dir_all(half.copy())!
+    make_dir_all(join(world.copy(), "storage"))!
+    write_text(join(world.copy(), "storage/converting.txt"), "box")!
+    write_text(join(half.copy(), "0.1.1"), "half")!
+    let old = join(near.copy(), "storage/anvil")
+    make_dir_all(old.copy())!
+    make_dir_all("{old}.old")!
+    var told = Told { lines: [] }
+    let err(why) = move_world(world, none, some(factory.copy()), mut told) else panic("an older set was in the way")
+    assert(why.contains("anvil.old is in the way") and is_dir(join(near.copy(), "region")) and pin_read(world.copy())! == none, why)
+    remove_dir_all("{old}.old")!
+    remove_dir_all(old.copy())!
+
+    // The far dimension's record at the place of the damaged one is whole.
+    let count = u64(places().len()) * 6 + 1
+    let made = move_world(world, none, some(factory.copy()), mut told)!
+    assert(made.records == count and made.unreadable == 1, "{made.records} of {count} records, {made.unreadable} unreadable")
+    var said = false
+    for line in told.lines { said = said or line.contains("100") }
+    assert(said, "nothing told of the damaged record: {told.lines}")
+    let pin: Pin = pin_read(world.copy())! ?? panic("no pin record")
+    assert(pin.provider == "box" and pin.format == 1 and made.pin == some(pin))
+    assert(not exists(join(half.copy(), "0.1.1")) and is_file(join(half.copy(), "used")), "the half copy stayed or no job was used")
+    assert(not exists(join(near.copy(), "region")) and is_file(join(old.copy(), "region/r.3.3.mca")), "Anvil's files weren't put aside")
+    assert(not exists(join(world.copy(), "storage/converting.txt")))
+    whole(join(far.copy(), "storage/anvil"), "some:far/away", places())
+    // Neither to where it is nor with a pin record that isn't what the caller took it for.
+    if let ok(_) = move_world(world, none, some(factory.copy()), mut told) { panic("the pin record had changed") }
+    if let ok(_) = move_world(world, some(factory.copy()), some(factory.copy()), mut told) { panic("it was there already") }
+
+    let back = move_world(world, some(factory.copy()), none, mut told)!
+    assert(back.records == count and back.unreadable == 0 and back.pin == none, "{back.records} of {count} came back")
+    assert(pin_read(world.copy())! == none and is_file(join(world.copy(), "storage/pin.txt.old")))
+    whole(near, "minecraft:overworld", places())
+    whole(far, "some:far/away", places())
+    assert(not exists(join(near.copy(), "storage/anvil-new")) and is_file(join(half, "regions0")), "the plugin's records should have stayed")
+
+    // A plugin that doesn't keep a record as it was leaves the world where it is.
+    let other = join(dir.copy(), "other")
+    let one = join(other.copy(), "dimensions/minecraft/overworld")
+    make_dir_all(one.copy())!
+    fill(one, "minecraft:overworld", [ChunkPos { x: 5, z: 5 }])
+    let err(wrong) = move_world(other, none, some(factory), mut told) else panic("a copy that isn't the same was taken")
+    assert(wrong.contains("5, 5: the copy isn't the same"), wrong)
+    assert(pin_read(other)! == none)
+    whole(one, "minecraft:overworld", [ChunkPos { x: 5, z: 5 }])
+    host.shutdown()
+    remove_dir_all(dir)!
+}
+
+pub fn main() {
+    exercise()
+    print("ok")
+}

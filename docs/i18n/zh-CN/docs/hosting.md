@@ -558,6 +558,21 @@ Windows 上没有守护进程。崩溃会结束你启动的进程，需要由启
 
 与 Java 一样，Calcite 启动时会将打开文件数限制提高到系统允许的上限。如果仍低于 4096，启动时日志会发出警告。可在 systemd 单元中用 `LimitNOFILE=` 提高，或使用 `docker run --ulimit nofile=`。
 
+## 让存储插件保存世界 {#keeping-the-world-in-a-storage-plugin}
+
+除非由存储插件保存，区块、实体和兴趣点都放在原版的区域文件中。把插件放进 `plugins/`，并在 `plugins/capabilities.toml` 中授予它 `providers` 和 `dynamic_worlds`。然后用它创建新世界，或者把现有的世界迁移过去。
+
+| 设置（calcite.properties） | 默认值 | 作用 |
+| --- | --- | --- |
+| `world-storage` | `anvil` | 本次启动时新建的世界由什么保存：`anvil` 表示原版的区域文件，也可以填存储插件的 ID。已有的世界留在原处，如果与此设置不同，服务器会发出警告 |
+
+要迁移世界，请停止服务器并做好备份，然后用 `--convert-storage <plugin ID>` 启动一次。`--convert-storage anvil` 可以迁移回来。服务器会复制所有记录，再全部重新读取并逐一比较，之后才使用新的记录。如果在此之前停止，世界保持原样，下次带此选项启动时会从头开始。日志会显示进度和结果。
+
+- 需要能容纳两份世界的空间。旧文件留在每个维度的 `storage/` 文件夹中，Anvil 的在 `storage/anvil/`。确认世界没有问题后再删除它们。
+- 该世界必须已被此版本打开过，并且 `rescue-journal` 必须保持开启。
+- 无法读取的区块会在日志中列出，并且不会复制。服务器会重新生成它们，不迁移时也是如此。
+- 由插件保存世界期间，重启始终是完整重启：玩家会断开连接，而且必须有该插件，服务器才能启动。在迁移回来之前，原版和读取区域文件的工具都看不到这些区块。
+
 ## 深度休眠 {#deep-sleep}
 
 在 `calcite.properties` 中设置 `deep-sleep=true` 后，服务端会在无人在线时关闭，并在有玩家加入时重新启动。该功能默认关闭，适合在一台机器上运行许多服务端的场景：在新建的世界中，仅暂停（`pause-when-empty-seconds`）的服务端仍占用 120 MB 内存，而在 Linux 上休眠时占用不到 0.1 MB。在 Linux 上，休眠中的服务端在有人连接之前完全不占用处理器。在 macOS 上，或系统禁止 `execveat` 或 `memfd_create` 时，整个守护进程会留在内存中，在 Linux 上约占 11 MB。

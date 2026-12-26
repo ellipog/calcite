@@ -1,0 +1,495 @@
+/// Moves a stopped world's chunk, entity and POI records from Anvil to a storage plugin, or back
+/// (`docs/plugins/STORAGE.md` P2), as the server starts with `--convert-storage`.
+///
+/// What a world is kept in is what its pin record (`storage.pin`) says, so nothing the server reads
+/// changes till the end. Each record is copied, then every one is read again from files opened anew and
+/// compared byte for byte with where it came from. Only then is the pin record written, or taken away,
+/// which is the one step that moves the world. Whatever goes wrong before it leaves the world as it was,
+/// and the next try starts over.
+///
+/// Nothing the world was kept in is deleted. The records it no longer uses are in each dimension's
+/// `storage/` folder: Anvil's in `storage/anvil/`, a plugin's in `storage/<plugin>/`. An older set there
+/// moves to a name ending in `.old`, and a set with that name stops the conversion, as only its owner
+/// knows whether it may go.
+module storage.convert
+
+import plugin.escape.{clipped, escaped}
+import plugin.storage_instance.{StorageFactory}
+import server.i18n.{Locale, log_convert_copied, log_convert_unreadable}
+import server.log.{Entry, Look}
+import std.fs.{FsError, exists, is_dir, list, make_dir_all, metadata, read_text, remove_dir_all, remove_file, rename_synced, write_parts}
+import std.path.{parent_dir}
+import std.pool.{Pool}
+import std.process.{processors}
+import std.thread.{Task, set_name as thread_name}
+import std.time.{Instant}
+import storage.pin.{FOLDER, Pin, pin_path, pin_read, pin_take_away, pin_write}
+import storage.region.{Compression, encode, unpack}
+import storage.regions.{ChunkRead}
+import storage.store.{DimensionStores, JournalReplay, JournalRevision, JournalWrite, ProviderRevision, RecordKind, RecordStore, StoreId, StoreOwners, WorldId, kinds}
+import storage.world.{join}
+import world.pos.{ChunkPos}
+
+// The folders in `storage/` that aren't a plugin's: its ID may be neither, as `Conversion.new` checks.
+const ANVIL: str = "anvil"
+const FRESH: str = "anvil-new"
+const OLD: str = ".old"
+
+// In the world's `storage/`, there from before the first record's copied till the world has moved: what's
+// in the way of the next try is then this one's half-made copy, and may go.
+const MARK: str = "converting.txt"
+
+// Records read, packed and written together, and regions between two syncs, which bound what a plugin
+// keeps in memory.
+const BATCH: usize = 64
+const REGIONS_A_SYNC: usize = 8
+
+const TELL_EVERY_NS: u64 = 5000000000
+
+/// What a conversion came to.
+pub struct Converted {
+    pub records: u64
+    /// Those that couldn't be read where they were, so they were left out. The server makes such a chunk
+    /// anew either way.
+    pub unreadable: u64
+    pub from_bytes: u64
+    pub to_bytes: u64
+    /// The world's pin record now, none for Anvil.
+    pub pin: Pin?
+}
+
+/// Where a conversion's lines go as it's under way.
+pub interface ConvertOut {
+    fn line(mut self, e: Entry)
+    /// Tells whoever may take the server for hung that it isn't.
+    fn beat(mut self)
+}
+
+enum Note {
+    Line(Entry)
+    Counted(u64)
+    Did(u64)
+    Ended(String, u64, String?)
+}
+
+// A plugin's store with no journal: the records are safe where they come from till all are checked.
+struct NoJournal {}
+
+impl JournalReplay for NoJournal {
+    fn snapshot(self, id: StoreId) -> List<JournalWrite> ! String { return List<JournalWrite>() }
+
+    fn takes_mutations(self) -> bool { return true }
+
+    fn sync_mutation(mut self, id: StoreId, kind: RecordKind, pos: ChunkPos, nbt: List<u8>?, revision: ProviderRevision) -> JournalWrite ! String {
+        return JournalWrite { id: id.copy(), kind: kind, pos: pos, nbt: nbt.copy(), revision: JournalRevision { tick: 0, saver: false, prefix: String(), file: 0, batch: 0, index: 0 }, provider: some(revision) }
+    }
+
+    fn sync_mutation_batch(mut self, id: StoreId, kind: RecordKind, items: List<(ChunkPos, List<u8>?, ProviderRevision)>) -> List<JournalWrite> ! String {
+        var out = List<JournalWrite>()
+        for (pos, nbt, revision) in items { out.push(try self.sync_mutation(id, kind, pos, nbt, revision)) }
+        return out
+    }
+}
+
+// One side of a dimension's conversion.
+enum Side {
+    // The folder that has `region/`, `entities/` and `poi/`.
+    Anvil(String)
+    Provider(StorageFactory, WorldId)
+}
+
+fn opened(side: Side, dimension: String) -> DimensionStores ! String {
+    var owners = StoreOwners.new()
+    match side {
+        Side.Anvil(folder) => return try owners.open_anvil(StoreId { world: folder.copy(), dimension: dimension.copy() }, folder.copy(), false),
+        Side.Provider(factory, world) => {
+            var stores = try owners.open_recoverable(StoreId { world: world.to_string(), dimension: dimension.copy() }, factory.copy(), NoJournal {})
+            var lines = List<Entry>()
+            if let why = stores.open_provider(mut lines) { fail why }
+            return stores
+        },
+    }
+}
+
+struct Dimension {
+    // Its ID, `minecraft:overworld`, and its folder.
+    id: String
+    folder: String
+}
+
+struct Copier {
+    id: String
+    from: Side
+    to: Side
+    pack: Compression
+    locale: Locale
+    out: Sender<Note>
+    threads: usize
+}
+
+unsafe impl Send for Copier {}
+
+impl Task for Copier {
+    fn run(own self) {
+        thread_name("Converter")
+        var me = self
+        var done = 0u64
+        var why: String? = none
+        match me.convert() {
+            ok(n) => done = n,
+            err(e) => why = some(e),
+        }
+        me.out.send(Note.Ended(me.id.copy(), done, why))
+    }
+}
+
+// One record on its way: where, then its NBT, then how it's stored.
+struct Held {
+    pos: ChunkPos
+    nbt: List<u8>
+    packed: List<u8> = List<u8>()
+}
+
+impl Copier {
+    fn convert(mut self) -> u64 ! String {
+        var total = 0u64
+        {
+            var from = try opened(self.from, self.id)
+            for kind in kinds() {
+                var store = from.take(kind)!
+                for (_, places) in try places_of(mut store) { total += u64(places.len()) }
+                if let why = store.faulted() { fail why }
+            }
+        }
+        self.out.send(Note.Counted(total * 2))
+        var from = try opened(self.from, self.id)
+        var to = try opened(self.to, self.id)
+        let pool = Pool.new(self.threads)
+        var copied = 0u64
+        for kind in kinds() {
+            var source = from.take(kind)!
+            var target = to.take(kind)!
+            if target.takes_sections() { fail "the plugin keeps chunks by section, which a conversion can't write yet" }
+            copied += try self.copy_kind(kind, mut source, mut target, pool)
+            if let why = target.close() { fail "{self.id} {kind.folder()}: {why}" }
+            _ = source.close()
+        }
+        var again = try opened(self.from, self.id)
+        var made = try opened(self.to, self.id)
+        var checked = 0u64
+        for kind in kinds() {
+            var source = again.take(kind)!
+            var target = made.take(kind)!
+            checked += try self.check(kind, mut source, mut target)
+            _ = source.close()
+            if let why = target.close() { fail "{self.id} {kind.folder()}: {why}" }
+        }
+        if checked != copied { fail "{self.id}: {copied} records were copied, but {checked} were found" }
+        return copied
+    }
+
+    fn copy_kind(mut self, kind: RecordKind, source: mut RecordStore, target: mut RecordStore, pool: Pool) -> u64 ! String {
+        let pack = if let Side.Anvil(_) = self.to { self.pack } else { Compression.Stored }
+        var n = 0u64
+        var since = 0usize
+        for (_, places) in try places_of(mut source) {
+            source.ahead(places.copy())
+            var held = List<Held>()
+            for i in 0..places.len() {
+                match nbt_at(mut source, places[i]) {
+                    ok(some(nbt)) => held.push(Held { pos: places[i], nbt: nbt }),
+                    ok(none) => {},
+                    err(why) => {
+                        let (x, z, shown) = (places[i].x, places[i].z, escaped(clipped(why.copy())))
+                        let words = log_convert_unreadable(self.locale, self.id, String(kind.folder()), x, z, shown)
+                        self.out.send(Note.Line(Entry.error(log_convert_unreadable(Locale.En, self.id, String(kind.folder()), x, z, shown)).calcite(Look.Words(words))))
+                    },
+                }
+                if held.len() == BATCH or i + 1 == places.len() {
+                    if pack == Compression.Stored {
+                        for h in mut held { h.packed = encode(h.nbt, pack) }
+                    } else {
+                        parallel(pool) for h in mut held { h.packed = encode(h.nbt, pack) }
+                    }
+                    var records = List<(ChunkPos, List<u8>?)>()
+                    let count = u64(held.len())
+                    while let h = held.pop() { records.push((h.pos, some(h.packed))) }
+                    var lines = List<Entry>()
+                    let result = target.write_owned(records, 0, mut lines)
+                    if not result.all_written() { fail "{self.id} {kind.folder()} {result.failed[0].0.x}, {result.failed[0].0.z}: {result.failed[0].1}" }
+                    n += count
+                    self.out.send(Note.Did(count))
+                }
+            }
+            if let why = source.faulted() { fail "{self.id} {kind.folder()}: {why}" }
+            since += 1
+            if since == REGIONS_A_SYNC {
+                since = 0
+                if let why = target.sync() { fail "{self.id} {kind.folder()}: {why}" }
+            }
+        }
+        if let why = target.sync() { fail "{self.id} {kind.folder()}: {why}" }
+        return n
+    }
+
+    // Reads every record of both and fails at the first that isn't the same.
+    fn check(mut self, kind: RecordKind, source: mut RecordStore, target: mut RecordStore) -> u64 ! String {
+        var n = 0u64
+        for (_, places) in try places_of(mut source) {
+            source.ahead(places.copy())
+            target.ahead(places.copy())
+            let told = n
+            for pos in places {
+                let made = match nbt_at(mut target, pos) {
+                    ok(got) => got,
+                    err(why) => fail "{self.id} {kind.folder()} {pos.x}, {pos.z}: {why}",
+                }
+                // One that can't be read was left out, and told of as it was copied.
+                let was = match nbt_at(mut source, pos) {
+                    ok(got) => got,
+                    err(_) => {
+                        if made != none { fail "{self.id} {kind.folder()} {pos.x}, {pos.z}: a record that can't be read was copied" }
+                        continue
+                    },
+                }
+                if was != made { fail "{self.id} {kind.folder()} {pos.x}, {pos.z}: the copy isn't the same" }
+                if was != none { n += 1 }
+            }
+            if let why = source.faulted() { fail "{self.id} {kind.folder()}: {why}" }
+            self.out.send(Note.Did(n - told))
+        }
+        return n
+    }
+}
+
+// Each region a store has records in, with where they are, in an order that's always the same.
+fn places_of(store: mut RecordStore) -> List<(ChunkPos, List<ChunkPos>)> ! String {
+    var regions = store.regions()
+    if let why = store.faulted() { fail why }
+    regions.sort_by_key(|r| r.pack())
+    var out = List<(ChunkPos, List<ChunkPos>)>()
+    for region in regions {
+        var lines = List<Entry>()
+        let bits = store.presence(region, mut lines)
+        var places = List<ChunkPos>()
+        for i in 0usize..1024 {
+            if bits[i >> 6] & (1u64 << u64(i & 63)) != 0 {
+                places.push(ChunkPos { x: region.x * 32 + i32.wrap(i & 31), z: region.z * 32 + i32.wrap(i >> 5) })
+            }
+        }
+        out.push((region, places))
+    }
+    return out
+}
+
+// The record at `pos` as plain NBT, none where there's none.
+fn nbt_at(store: mut RecordStore, pos: ChunkPos) -> List<u8>? ! String {
+    var lines = List<Entry>()
+    match store.read_chunk(pos, mut lines) {
+        ChunkRead.Absent => return none,
+        ChunkRead.Failed(e) => fail "{e.exception}: {e.message}",
+        ChunkRead.Stored(stored) => {
+            match unpack(pos, stored, mut lines) {
+                ok(some(nbt)) if not nbt.is_empty() => return some(nbt),
+                ok(_) => fail String("its bytes aren't a chunk's"),
+                err(e) => fail "{e.exception}: {e.message}",
+            }
+        },
+    }
+}
+
+/// Moves the world in `world`, whose lock the caller holds, to the plugin whose stores `to` makes, or to
+/// Anvil with none, from what its pin record says keeps it, a plugin's stores made by `from`. Anvil's
+/// records are packed as `pack` says. It fails before the world's changed, or not at all.
+pub fn convert<O: ConvertOut>(world: String, from: StorageFactory?, to: StorageFactory?, pack: Compression, locale: Locale, out: mut O) -> Converted ! String {
+    let pinned = match pin_read(world.copy()) {
+        ok(p) => p,
+        err(problem) => fail problem.words(locale),
+    }
+    if (pinned == none) != (from == none) { fail "the world's pin record changed" }
+    if (from == none) == (to == none) { fail "a world is moved between Anvil and one storage plugin" }
+    let base = join(world.copy(), String(FOLDER))
+    let mark = join(base.copy(), String(MARK))
+    // What an earlier try was making, where it was cut short.
+    let half: String? = if let ok(text) = read_text(mark.copy()) { some((text ?? String()).trim().copy()) } else { none }
+    if let err(e) = make_dir_all(base.copy()) { fail "{base} can't be made: {e}" }
+    let kept = if let f = from { f.plugin.copy() } else { String(ANVIL) }
+    let next = if let f = to { f.plugin.copy() } else { String(FRESH) }
+    if next == ANVIL or kept == FRESH or (to != none and next == FRESH) { fail "{next} isn't a storage plugin's ID" }
+    let dimensions = dimensions_of(join(world.copy(), String("dimensions")), if from == none { none } else { some(kept.copy()) })
+    // What an earlier try left half made goes. Anything else in the way was the world's once.
+    for d in dimensions {
+        let store = join(d.folder.copy(), String(FOLDER))
+        if let name = half {
+            if not name.is_empty() and name != kept and name != ANVIL and not name.contains("/") and not name.contains(".") {
+                let made = join(store.copy(), name.copy())
+                if let err(e) = removed(made) { fail "{made} can't be removed: {e}" }
+            }
+        }
+        try put_aside(join(store, next.copy()))
+        if from == none { try room_for(join(join(d.folder.copy(), String(FOLDER)), String(ANVIL))) }
+    }
+    if let err(e) = write_parts(mark.copy(), [(0u64, next.to_bytes())], true) { fail "{mark} can't be written: {e}" }
+    let id = WorldId.mint()
+    let done = try copy_all(dimensions, from, pinned, to, id, pack, locale, mut out)
+    var result = done
+    // What the world's read from changes with the pin record alone, and all it names is on the disk by now.
+    if let factory = to {
+        let pin = Pin { provider: factory.plugin.copy(), format: factory.format, world: id }
+        if let problem = pin_write(world.copy(), pin) { fail problem.words(locale) }
+        result.pin = some(pin)
+        // Nothing reads these any more, so a move that fails harms nothing.
+        for d in dimensions {
+            for kind in kinds() { move_in(join(d.folder.copy(), String(kind.folder())), join(join(join(d.folder.copy(), String(FOLDER)), String(ANVIL)), String(kind.folder()))) }
+        }
+    } else {
+        for d in dimensions {
+            let fresh = join(join(d.folder.copy(), String(FOLDER)), String(FRESH))
+            for kind in kinds() {
+                let place = join(d.folder.copy(), String(kind.folder()))
+                // Left by a conversion cut short after its pin record was written, or by hand; but where one
+                // of those is aside already, what a try cut short here made.
+                if half != none and exists(place) and exists("{place}{OLD}") {
+                    if let err(e) = removed(place) { fail "{place} can't be removed: {e}" }
+                }
+                try put_aside(place)
+                let made = join(fresh.copy(), String(kind.folder()))
+                if is_dir(made) {
+                    if let err(e) = rename_synced(made.copy(), place.copy()) { fail "{made} can't be moved to {place}: {e}" }
+                }
+            }
+            if let err(_) = removed(fresh) {}
+        }
+        if let problem = pin_take_away(world.copy()) { fail problem.words(locale) }
+    }
+    if let err(_) = remove_file(mark) {}
+    return result
+}
+
+/// The world's dimensions that have records: those of `provider`, a storage plugin's ID, or Anvil's with
+/// none. One that a plugin made with a pin record of its own isn't the world's to move.
+fn dimensions_of(root: String, provider: String?) -> List<Dimension> {
+    var out = List<Dimension>()
+    for namespace in names_in(root) { find_dimensions(join(root.copy(), namespace.copy()), namespace, String(), provider, mut out) }
+    return out
+}
+
+fn find_dimensions(folder: String, namespace: String, name: String, provider: String?, out: mut List<Dimension>) {
+    let store = join(folder.copy(), String(FOLDER))
+    if not name.is_empty() and not exists(pin_path(folder.copy())) {
+        var has = false
+        if let id = provider {
+            has = is_dir(join(store.copy(), id.copy()))
+        } else {
+            for kind in kinds() { has = has or is_dir(join(folder.copy(), String(kind.folder()))) }
+        }
+        if has { out.push(Dimension { id: "{namespace}:{name}", folder: folder.copy() }) }
+    }
+    for part in names_in(folder) {
+        if not name.is_empty() and (part == FOLDER or part == "region" or part == "entities" or part == "poi" or part == "data") { continue }
+        find_dimensions(join(folder.copy(), part.copy()), namespace, if name.is_empty() { part.copy() } else { "{name}/{part}" }, provider, mut out)
+    }
+}
+
+// The folders in `folder`, in order.
+fn names_in(folder: String) -> List<String> {
+    var out = List<String>()
+    if let ok(names) = list(folder.copy()) {
+        for n in names { if is_dir(join(folder.copy(), n.copy())) { out.push(n.copy()) } }
+    }
+    out.sort()
+    return out
+}
+
+fn removed(folder: String) ! FsError { if exists(folder) { try remove_dir_all(folder.copy()) } }
+
+// Fails where the name an older set of records at `folder` would get is taken.
+fn room_for(folder: String) ! String {
+    if exists(folder) and exists("{folder}{OLD}") { fail "{folder}{OLD} is in the way. It has records this world was kept in earlier: move it out of the world, or delete it if you don't need it, then try again" }
+}
+
+fn put_aside(folder: String) ! String {
+    try room_for(folder)
+    if not exists(folder) { return }
+    if let err(e) = rename_synced(folder.copy(), "{folder}{OLD}") { fail "{folder} can't be moved to {folder}{OLD}: {e}" }
+}
+
+fn move_in(from: String, to: String) {
+    if not is_dir(from) { return }
+    if exists(to) and exists("{to}{OLD}") { return }
+    if exists(to) { if let err(_) = rename_synced(to.copy(), "{to}{OLD}") { return } }
+    if let err(_) = make_dir_all(parent_dir(to) ?? String()) { return }
+    if let err(_) = rename_synced(from.copy(), to.copy()) {}
+}
+
+// Converts each dimension on a thread of its own, and tells `out` how it's getting on.
+fn copy_all<O: ConvertOut>(dimensions: List<Dimension>, from: StorageFactory?, pinned: Pin?, to: StorageFactory?, id: WorldId, pack: Compression, locale: Locale, out: mut O) -> Converted ! String {
+    var notes = Receiver<Note>()
+    var result = Converted { records: 0, unreadable: 0, from_bytes: 0, to_bytes: 0, pin: none }
+    let threads = (usize(unsafe { processors() }) / (dimensions.len() + 1)).max(1).min(8)
+    var running = List<Thread>()
+    for d in dimensions {
+        let source = try side_of(d, from, if let p = pinned { p.world.copy() } else { id.copy() }, d.folder.copy())
+        let target = try side_of(d, to, id, join(join(d.folder.copy(), String(FOLDER)), String(FRESH)))
+        running.push(unsafe { Thread.spawn(Copier { id: d.id.copy(), from: source, to: target, pack: pack, locale: locale, out: notes.sender(), threads: threads }) })
+    }
+    var why: String? = none
+    var total = 0u64
+    var did = 0u64
+    var ended = 0usize
+    var told = unsafe { Instant.now() }
+    while ended < dimensions.len() {
+        match unsafe { notes.wait_for(TELL_EVERY_NS) } {
+            some(Note.Line(e)) => {
+                result.unreadable += 1
+                out.line(e)
+            },
+            some(Note.Counted(n)) => total += n,
+            some(Note.Did(n)) => did += n,
+            some(Note.Ended(_, n, e)) => {
+                ended += 1
+                result.records += n
+                if why == none { why = e }
+            },
+            none => {},
+        }
+        let now = unsafe { Instant.now() }
+        if now.nanos_since(told) >= TELL_EVERY_NS {
+            told = now
+            out.beat()
+            let part = if total == 0 { 0u64 } else { did * 100 / total }
+            out.line(Entry.info(log_convert_copied(Locale.En, part)).calcite(Look.Words(log_convert_copied(locale, part))))
+        }
+    }
+    while let t = running.pop() { t.join() }
+    if let e = why { fail e }
+    for d in dimensions {
+        let store = join(d.folder.copy(), String(FOLDER))
+        let anvil = if from == none { d.folder.copy() } else { join(store.copy(), String(FRESH)) }
+        var there = 0u64
+        for kind in kinds() { there += bytes_in(join(anvil.copy(), String(kind.folder()))) }
+        let plugin = if let f = from { f.plugin.copy() } else { to!.plugin.copy() }
+        let theirs = bytes_in(join(store, plugin))
+        result.from_bytes += if from == none { there } else { theirs }
+        result.to_bytes += if from == none { theirs } else { there }
+    }
+    return result
+}
+
+fn side_of(d: Dimension, factory: StorageFactory?, world: WorldId, anvil: String) -> Side ! String {
+    let made = factory else return Side.Anvil(anvil.copy())
+    var there = made.copy()
+    there.root = join(join(d.folder.copy(), String(FOLDER)), made.plugin.copy())
+    return Side.Provider(there, world.copy())
+}
+
+fn bytes_in(folder: String) -> u64 {
+    var n = 0u64
+    if let ok(names) = list(folder.copy()) {
+        for name in names {
+            let path = join(folder.copy(), name.copy())
+            if is_dir(path) { n += bytes_in(path) } else if let ok(info) = metadata(path) { n += info.size }
+        }
+    }
+    return n
+}

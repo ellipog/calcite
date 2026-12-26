@@ -60,7 +60,7 @@ import pack.data.{Data}
 import pack.repository.{Repository, Setup, discover, discover_for_boot, ensure_datapacks, fingerprint, is_owned_pack, pack_list, selected_found, try_vanilla_fingerprint, world_datapacks_empty}
 import pack.resources.{Resources}
 import plugin.datapacks.{find_packs, prewarm_packs}
-import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS}
+import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, FEATURE_STORAGE_JOBS}
 import pack.vanilla.{data_path, vanilla_data, vanilla_data_both, vanilla_data_disk}
 import protocol.ids.{game_version}
 import registry.components.{ItemCodecs}
@@ -105,6 +105,7 @@ import plugin.manifest.{id_problem}
 import server.plugin_store.{StoreLine, changed_since, installed_plugins, reload_lines, rollback_hint}
 import server.configuration.{CodeOfConduct, Configuration, ResourcePack, read_codes, resource_pack, server_links}
 import server.plugin_resource_pack.{settings as plugin_resource_pack_settings}
+import server.i18n.{log_convert_done, log_convert_failed, log_convert_start, log_convert_there, log_storage_other}
 import server.i18n.{log_plugin_resource_pack}
 import server.saved_guards.{read_saved_guards}
 import server.saving.{saved_bytes}
@@ -143,7 +144,7 @@ import std.bytes.{hex}
 import std.crypto.{random_bytes}
 import std.c.{CLibrary}
 import std.env.{args, os, variable}
-import std.fs.{absolute, append, is_file, make_dir_all, read, read_text, write}
+import std.fs.{absolute, append, is_dir, is_file, make_dir_all, read, read_text, write}
 import std.io.{is_terminal}
 import std.pool.{set_workers}
 import std.path.{is_absolute, parent_dir}
@@ -161,7 +162,8 @@ import storage.filefix.{UpgradeNote, fix_world, is_current, needs_file_fixing}
 import storage.older_dimensions.{tell_older_dimensions}
 import storage.level.{DataPacks, LevelData, MINECART_IMPROVEMENTS, Openable, Spawn, VANILLA_FEATURES, feature_ids, openable}
 import storage.paper.{OVERWORLD_DATA, PaperSettings}
-import storage.pin.{Pin, journal_refusal, pin_read}
+import storage.convert.{ConvertOut, convert}
+import storage.pin.{Pin, journal_refusal, pin_first, pin_read}
 import storage.players.{PlayerFiles}
 import storage.progress.{ProgressFiles}
 import storage.rescue.{JournalSetup, LiveJournal, LiveProviderJournal, PROVIDER_PREFIX, Recovery, RecoveryPreview, has_shared_recovery, prepare_rescue_folder, preview_pinned_recovery, recover_in, recover_shared, recover_through, rescue_folder}
@@ -237,6 +239,23 @@ fn shared_recovery_factory(plugins: mut PluginHost, folder: String, expected: St
     let Tag.Str(target) = fields.find(String("storage")) else fail "the pinned world has no storage target at {folder}"
     let (_, factory) = try plugins.dynamic_storage_factory(folder, target.copy())
     return (pin.world, factory)
+}
+
+// Where `--convert-storage` tells how it's getting on.
+struct ConvertLog {
+    out: Log
+    pulse: StartPulse
+}
+
+impl ConvertOut for ConvertLog {
+    fn line(mut self, e: Entry) { main_log(mut self.out, e) }
+    fn beat(mut self) { self.pulse.beat() }
+}
+
+// `n` bytes in MB, to a tenth.
+fn megabytes(n: u64) -> String {
+    let tenths = (n + 50000) / 100000
+    return "{tenths / 10}.{tenths % 10} MB"
 }
 
 // The thread vanilla's lines name: `ServerMain` until the server starts, then `Server thread`.
@@ -2762,6 +2781,26 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     if not config.local_identity_provider.is_empty() and local_identity.is_empty() {
         out.write("ServerMain", Level.Warn, log_local_identity_inactive(Locale.En, config.local_identity_provider.copy()), Look.Words(log_local_identity_inactive(server_locale, config.local_identity_provider.copy())))
     }
+    // What's to keep the world's records from now on, where the pin record doesn't say it: what
+    // `--convert-storage` moves it to, or, for a world made now, `world-storage`.
+    let convert_to = if folder != none and handoff_flag == none { flag(arguments, "--convert-storage") } else { none }
+    var stored_by: String? = none
+    if let to = convert_to {
+        if to != "anvil" { stored_by = some(to.copy()) }
+    } else if let f = folder {
+        let kept = if let pin = pinned { pin.provider.copy() } else { String("anvil") }
+        if config.world_storage != kept and handoff_flag == none {
+            if level_data == none and pinned == none and not is_dir(join(f.path.copy(), "dimensions/minecraft/overworld/region")) {
+                stored_by = some(config.world_storage.copy())
+            } else if config.world_storage != "anvil" {
+                out.write("ServerMain", Level.Warn, log_storage_other(Locale.En, kept, config.world_storage), Look.Words(log_storage_other(server_locale, kept, config.world_storage)))
+            }
+        }
+    }
+    if stored_by != none and not config.rescue_journal {
+        out.log("ServerMain", Level.Error, "A storage plugin needs the rescue journal: set rescue-journal=true in calcite.properties, or leave the world in Anvil")
+        return
+    }
     // Plugins' data packs, `plugins/<id>/data/`, load after the world's (CAL-1564).
     var plugins = if (prewarming and not warming_plugins) or plugins_held {
         var host = PluginHost.empty()
@@ -2789,8 +2828,8 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         // them (CAL-1689).
         plugin_config.terrain_inputs = replaying != none or config.record_inputs
         if let level = level_data { plugin_config.game_time = level.time }
-        if pinned != none {
-            plugin_config.features |= 1u64 << FEATURE_DYNAMIC_WORLDS
+        if pinned != none or stored_by != none {
+            plugin_config.features |= (1u64 << FEATURE_DYNAMIC_WORLDS) | (1u64 << FEATURE_STORAGE_JOBS)
         }
         if let preview = recovery_preview {
             plugin_config.recovered_data = some(Shared(preview.plugin_data.copy()))
@@ -2821,7 +2860,17 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     var pinned_factory: StorageFactory? = none
     var deferred_worlds = Map<String, String>()
     if let pin = pinned {
-        let factory = try plugins.pinned_storage_factory(pin.provider, pin.format)
+        let factory = match plugins.pinned_storage_factory(pin.provider, pin.format) {
+            ok(offered) => offered,
+            err(why) => {
+                // Why the plugin didn't load, which nothing would say otherwise, as the server ends here.
+                let window = plugins.settings.fault_window_seconds
+                for n in plugins.take_notices() {
+                    for e in entries(n, server_locale, window) { main_log(mut out, e) }
+                }
+                fail why
+            },
+        }
         if let f = folder {
             if handoff_flag == none {
                 let now = unsafe { Timestamp.now() }
@@ -2870,6 +2919,51 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
                 _ => {},
             }
             plugins.clear_recovered_data()
+        }
+    }
+    if stored_by != none or convert_to != none {
+        let kept = if let pin = pinned { pin.provider.copy() } else { String("anvil") }
+        let to = convert_to.copy() ?? stored_by.copy() ?? String()
+        if to == kept {
+            out.write("ServerMain", Level.Info, log_convert_there(Locale.En, to), Look.Words(log_convert_there(server_locale, to)))
+        } else if let f = folder {
+            var offered_store: StorageFactory? = none
+            if let id = stored_by {
+                match plugins.new_storage_factory(id) {
+                    ok(offered) => offered_store = some(offered),
+                    err(why) => {
+                        // Why the plugin didn't load, as the server ends here.
+                        let window = plugins.settings.fault_window_seconds
+                        for n in plugins.take_notices() {
+                            for e in entries(n, server_locale, window) { main_log(mut out, e) }
+                        }
+                        fail why
+                    },
+                }
+            }
+            if convert_to != none {
+                out.write("ServerMain", Level.Info, log_convert_start(Locale.En, to), Look.Words(log_convert_start(server_locale, to)))
+                var told = ConvertLog { out: out.share(), pulse: pulse }
+                let packing = Compression.from_name(props.region_file_compression) ?? Compression.Deflate
+                match convert(f.path, pinned_factory.copy(), offered_store.copy(), packing, server_locale, mut told) {
+                    ok(done) => {
+                        let (before, after) = (megabytes(done.from_bytes), megabytes(done.to_bytes))
+                        out.write("ServerMain", Level.Info, log_convert_done(Locale.En, to, done.records, before, after, kept), Look.Words(log_convert_done(server_locale, to, done.records, before, after, kept)))
+                        pinned = done.pin
+                    },
+                    err(why) => {
+                        out.write("ServerMain", Level.Error, log_convert_failed(Locale.En, to, why), Look.Words(log_convert_failed(server_locale, to, why)))
+                        return
+                    },
+                }
+                pulse.beat()
+            } else if let factory = offered_store {
+                match pin_first(f.path.copy(), factory.plugin.copy(), factory.format) {
+                    ok(pin) => pinned = some(pin),
+                    err(refused) => fail refused.words(server_locale),
+                }
+            }
+            pinned_factory = offered_store
         }
     }
     let plugin_packs = find_packs(plugins)

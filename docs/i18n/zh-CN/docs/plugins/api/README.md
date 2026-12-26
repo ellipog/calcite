@@ -7,7 +7,7 @@ description: Calcite 插件 API 的工作方式：调用约定、版本、能力
 
 由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
 
-版本 1.26，来源为 [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)。设计见 [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md)（D2274）。
+版本 1.27，来源为 [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)。设计见 [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md)（D2274）。
 
 Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v1_bind` 的宿主表调用，WASM 插件从 `calcite_v1` 模块导入相同的函数。参数仅为普通 C 和 WASM 值：整数、浮点数、64 位句柄、上下文令牌，以及指向插件自身内存的指针与长度对。
 
@@ -148,6 +148,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `resource_packs` | 12 | 1.8 | 插件在服务器运行时发布的资源包，玩家从服务器自己的端口或运营者设置的地址下载。 |
 | `live` | 14 | 1.22 | live 实例：在插件的各次调用之间保留的内存（世界生成和原始数据包的调用除外），以及即时读取和更改世界的函数。仅限原生插件。 |
 | `feature_types` | 15 | 1.22 | 供数据包在世界生成中使用的插件特征类型。`trusted-plugins` 中的原生库也有此功能，但没有 `worldgen`。 |
+| `storage_jobs` | 16 | 1.27 | `storage_claim` 提供者的作业：服务器会告知它即将读取哪些记录，在其他线程上执行它分派的工作，并在没有其他请求时请它做维护。各项操作见存储提供者指南。 |
 | `data_folder` | 13 | 1.20 | `plugins/` 中的一个文件夹，插件可即时读写，例如它作为 Java 插件时使用的文件夹。 |
 
 ## 能力 {#capabilities}

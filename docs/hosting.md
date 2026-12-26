@@ -558,6 +558,21 @@ Keep `restart: unless-stopped` or `Restart=on-failure`. The supervisor handles c
 
 As Java does, Calcite raises its limit on open files as far as the system lets it. If that's still under 4096, the log warns of it as the server starts. Raise it with `LimitNOFILE=` in the systemd unit, or with `docker run --ulimit nofile=`.
 
+## Keeping the world in a storage plugin
+
+Chunks, entities and points of interest are in vanilla's region files unless a storage plugin keeps them. Put the plugin in `plugins/` and grant it `providers` and `dynamic_worlds` in `plugins/capabilities.toml`. Then either start a new world on it or move the one you have.
+
+| Setting (calcite.properties) | Default | What it does |
+| --- | --- | --- |
+| `world-storage` | `anvil` | What keeps a world that's made at this start: `anvil` for vanilla's region files, or a storage plugin's ID. A world that exists already stays where it is, and the server warns if that's somewhere else |
+
+To move a world, stop the server, make a backup and start it once with `--convert-storage <plugin ID>`. `--convert-storage anvil` moves it back. The server copies every record, reads all of them again and compares them, and only then uses the new ones. If it stops before that, the world is as it was, and the next start with the flag begins again. The log says how far it is and what it came to.
+
+- You need room for the world twice. The old files stay in each dimension's `storage/` folder, Anvil's in `storage/anvil/`. Delete them once you're happy with the world.
+- The world has to be one this version has opened before, and `rescue-journal` has to stay on.
+- Chunks that can't be read are named in the log and left out. The server generates them again, as it does without a move.
+- While a plugin keeps the world, a restart is always a full one: players are disconnected, and the plugin has to be there for the server to start. Vanilla and tools that read region files don't see the chunks until you move them back.
+
 ## Deep sleep
 
 With `deep-sleep=true` in `calcite.properties`, the server shuts down while nobody is online and starts again when somebody joins. It's off by default. It's meant for machines that run many servers: on a new world, a server that was only paused (`pause-when-empty-seconds`) kept about 120 MB of memory, and one asleep on Linux under 0.1 MB. A server asleep on Linux uses no processor time at all until somebody connects. On macOS, or where the system forbids `execveat` or `memfd_create`, the whole supervisor stays in memory, which takes about 11 MB on Linux.
