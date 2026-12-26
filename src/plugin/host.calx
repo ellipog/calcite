@@ -79,7 +79,7 @@ import plugin.worldgen.{Generation, SectionEdits}
 import plugin.restore.{RestoreRequest, creates_items, read_plan}
 import world.edits.{Copying, EditJob, JOB_BYTES, MAX_COPY, MAX_EDIT_RATE, count_rows}
 import world.change_log.{MISSED_UNKNOWN}
-import world.guards.{GuardSet, MAX_MESSAGE, read_guards}
+import world.guards.{GUARD_PAGE, GuardMessage, GuardSet, MAX_COMPONENT, MAX_MESSAGE, MAX_NAMES, read_guards}
 import world.chunk.{Chunk}
 import plugin.abi_v1.{FEATURE_FEATURE_TYPES, PROVIDER_FEATURE}
 import worldgen.custom_features.{Site, site_at}
@@ -728,6 +728,11 @@ pub interface LentWorlds {
     /// How many more bytes of edits `plugin` may queue in world `dim`.
     fn edit_room(self, dim: usize, plugin: String) -> usize {
         return 0
+    }
+    /// The guards of `plugin` in world `dim`, as `read_guards` takes them; none where the world is
+    /// out of reach.
+    fn guards(self, dim: usize, plugin: String) -> List<u8>? {
+        return none
     }
 }
 
@@ -7176,13 +7181,45 @@ impl HostV1 for CoreHost {
 
     fn world_guards_set(mut self, ctx: CtxToken, world: AbiHandle, boxes: List<u8>) -> i32 {
         if let err(status) = self.own_world(world) { return status }
-        let read = read_guards(boxes) else return STATUS_BAD_ARGUMENT
-        if read.messages.any(|said| encoded_len(said) > MAX_MESSAGE) { return STATUS_BAD_ARGUMENT }
+        var read = read_guards(boxes) else return STATUS_BAD_ARGUMENT
+        var names = 0usize
+        for list in read.mobs { names += list.len() }
+        if names > MAX_NAMES { return STATUS_BAD_ARGUMENT }
+        var size = boxes.len()
+        for i in 0..read.messages.len() {
+            match read.messages[i].copy() {
+                GuardMessage.Plain(said) => { if encoded_len(said) > MAX_MESSAGE { return STATUS_BAD_ARGUMENT } },
+                GuardMessage.Component(nbt) => match checked_wire(nbt, self.message_codecs()) {
+                    ok((checked, most)) => {
+                        if most > MAX_COMPONENT { return STATUS_BAD_ARGUMENT }
+                        size += most - nbt.len()
+                        read.messages[i] = GuardMessage.Component(checked)
+                    },
+                    err(status) => return status,
+                },
+            }
+        }
         var s = unsafe { state_at(self.state) }
-        if not s.value.reserve(boxes.len()) { return exhausted(s) }
+        if not s.value.reserve(size) { return exhausted(s) }
         var e = s.value.changes()
         e.value.guards.push((world.raw, read))
         return leave(s, e, STATUS_OK)
+    }
+
+    fn world_guards_read(mut self, ctx: CtxToken, world: AbiHandle, from: i64, out: mut List<u8>) -> i32 {
+        if from < 0 { return STATUS_BAD_ARGUMENT }
+        let (levels, dim, id) = match self.own_world(world) {
+            ok(found) => found,
+            err(status) => return status,
+        }
+        let all = levels.guards(dim, id) else return STATUS_WRONG_PHASE
+        out = List<u8>()
+        for i in 0..8u32 { out.push(u8.wrap(all.len() >> usize(i * 8))) }
+        if from < i64.wrap(all.len()) {
+            let start = usize.wrap(from)
+            out.extend(all[start..(start + GUARD_PAGE).min(all.len())])
+        }
+        return STATUS_OK
     }
 
     fn world_edit(mut self, ctx: CtxToken, world: AbiHandle, flags: u32, rate: i32, actor_most: i64, actor_least: i64, rows: List<u8>, out: mut i64) -> i32 {

@@ -1,0 +1,1198 @@
+/// Boxes that speak of some blocks, entity types and items only, or of all but those, and boxes
+/// joined into one place. Their messages, plain and styled, and reading them back. Every cause and
+/// act a list may name, each in four boxes and out of them:
+/// only the thing, all but it, only another, all but another. Trees that grow, another plugin that sets
+/// boxes of its own each tick, how long a message and the lists may be, a plugin's own block,
+/// item and entity, tags that `/reload` changes, a reload of the plugin, a restart, and what can't be
+/// asked. On native and wasm guests, replayed on 1 and 4 workers, and in a world split into regions.
+module test.plugin_typed_boxes
+
+import plugin.loader.{Notice, PluginHost}
+import plugin.notices.{why}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ClientboundSystemChat, ServerboundAttack, ServerboundInteract, ServerboundMovePlayerPos, ServerboundPlayerAction, ServerboundUseItem, ServerboundUseItemOn}
+import protocol.state.{State}
+import protocol.wire.{Reader, Writer}
+import server.i18n.{Locale}
+import server.link.{Link}
+import server.log.{Entry}
+import server.play.{WorldState}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, make_dir_all, remove_dir_all, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import std.time.{Instant}
+import pack.repository.{Setup}
+import storage.level.{DataPacks, VANILLA_FEATURES}
+import storage.players.{PlayerFiles}
+import storage.saved.{SavedFiles}
+import storage.symlinks.{AllowList}
+import test.support.hostile.{Rig, Vanilla, answer, chunks_received, load_vanilla_data_for, named, open_server_on, packet, stopped}
+import test.support.plugin_fixture.{answer_either, build_plugin, case_workers, fixture_runtimes, plugin_host, published, recorded_with_data, replayed_with_data, run_child, run_child_on, with_own_items}
+import world.clocks.{Clocks}
+import world.digging.{START_DESTROY_BLOCK}
+import world.guards.{GuardMessage, GuardSet, guards_id, load_guards}
+import world.pos.{BlockPos}
+import world.weather.{Weather}
+
+const KEEPER: str = ###"
+import calcite.{AbiError, BlockPos, EntityHurtCall, EntityInteractCall, LOG_LEVEL_INFO, Player, REGISTRY_ITEM, RegionCtx, Uuid, World}
+import calcite.attrs.{block, command, entity, item, plugin}
+import calcite.kit.{Phrase, Source, Text, to_bytes}
+import calcite.world_tools.{ACT_BREAK, ACT_BUILD, ACT_LEAVE, ACT_MOB_SPAWN, ACT_PVP, CAUSE_GROWTH, CAUSE_PISTON, CAUSE_SOIL, CAUSE_SPREAD, Guard, all_fluids, all_typed, mask_of, read_guards, set_guards}
+import std.bytes.{i32_le, i64_le}
+import std.nbt.{Tag, parse_snbt}
+
+@plugin(id: "keeper", api: "1.27")
+pub struct Keeper {
+    rule: Rule
+    only: Only
+    nobody: Nobody
+    plots: Plots
+    sizes: Sizes
+    odd: Odd
+    long: Long
+    hold: Hold
+    sign: Sign
+    busy: Busy
+    again: Again
+    mine: Mine
+    crowd: Crowd
+    rows: Rows
+    lamp: Lamp
+    lamp_item: LampItem
+    husk: Husk
+    roof: Roof
+    dry: Dry
+}
+
+@block("keeper:lamp", template: "minecraft:redstone_lamp")
+pub struct Lamp {
+    pub lit: bool = false
+}
+
+@item("keeper:lamp", base: "minecraft:redstone_lamp")
+pub struct LampItem {}
+
+@entity("keeper:husk", on_hurt: "husk_hurt", on_interact: "husk_used")
+pub struct Husk {
+    pub template: String = "minecraft:zombie"
+    pub width: f32 = 0.6f32
+    pub height: f32 = 1.95f32
+    pub eye_height: f32 = 1.74f32
+    pub summonable: bool = true
+}
+
+fn husk_hurt(ctx: RegionCtx, _call: EntityHurtCall) -> bool ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "husk")
+    return true
+}
+
+fn husk_used(ctx: RegionCtx, _call: EntityInteractCall) -> bool ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "husk")
+    return true
+}
+
+fn overworld(ctx: RegionCtx) -> World ! AbiError { return try ctx.world_by_name("minecraft:overworld") }
+
+fn strip(x0: i32, x1: i32) -> Guard { return Guard { min: BlockPos { x: x0, y: -64, z: -64 }, max: BlockPos { x: x1, y: 100, z: 64 }, message: "No {x0}" } }
+
+fn failed(e: AbiError) -> Text { return Text.plain("failed {e.code}") }
+
+// Four boxes of 20 blocks from x -50 on that refuse `cause`: for `types` only, all but `types`,
+// `others` only and all but `others`.
+fn four(ctx: RegionCtx, cause: i32, types: String, others: String) ! AbiError {
+    var boxes = List<Guard>()
+    for i in 0..4 {
+        let x = i * 20 - 50
+        var g = strip(x, x + 19).about((if i < 2 { types.copy() } else { others.copy() }).split(","), deny: mask_of([cause]))
+        g.all_but = i % 2 == 1
+        boxes.push(g)
+    }
+    try set_guards(ctx, try overworld(ctx), boxes)
+}
+
+@command("rule")
+pub fn rule(ctx: RegionCtx, cause: i32, types: Phrase, others: Phrase) -> Text { return match four(ctx, cause, types.text, others.text) { ok => Text.plain("ruled"), err(e) => failed(e) } }
+
+// One box from `x0` to `x1` that refuses all it may for `types` only.
+fn one(ctx: RegionCtx, x0: i32, x1: i32, types: String) ! AbiError {
+    try set_guards(ctx, try overworld(ctx), [strip(x0, x1).about(types.split(","), deny: all_typed())])
+}
+
+// A box nobody builds in, with one over it that lets anyone build with what's in a list of nothing.
+fn nobodys(ctx: RegionCtx) ! AbiError {
+    var house = strip(-10, 9)
+    house.deny = mask_of([ACT_BUILD])
+    var open = strip(-10, 9).about([], allow: mask_of([ACT_BUILD]))
+    open.priority = 1
+    try set_guards(ctx, try overworld(ctx), [house, open])
+}
+
+@command("nobody")
+pub fn nobody(ctx: RegionCtx) -> Text { return match nobodys(ctx) { ok => Text.plain("nobody"), err(e) => failed(e) } }
+
+@command("only")
+pub fn only(ctx: RegionCtx, x0: i32, x1: i32, types: Phrase) -> Text { return match one(ctx, x0, x1, types.text) { ok => Text.plain("only"), err(e) => failed(e) } }
+
+// A box over x -10 to 9 from y -59 up that nobody builds in and nothing grows in, but over one block. Over
+// another, players may build.
+fn roofed(ctx: RegionCtx) ! AbiError {
+    var g = strip(-10, 9)
+    g.min.y = -59
+    g.deny = mask_of([ACT_BUILD, CAUSE_GROWTH])
+    let open = Guard { min: BlockPos { x: 4, y: -64, z: 6 }, max: BlockPos { x: 4, y: 100, z: 6 }, priority: 1, allow: mask_of([CAUSE_GROWTH]) }
+    let built = Guard { min: BlockPos { x: 1, y: -64, z: 2 }, max: BlockPos { x: 1, y: 100, z: 2 }, priority: 1, allow: mask_of([ACT_BUILD]) }
+    try set_guards(ctx, try overworld(ctx), [g, open, built])
+}
+
+@command("roof")
+pub fn roof(ctx: RegionCtx) -> Text { return match roofed(ctx) { ok => Text.plain("roofed"), err(e) => failed(e) } }
+
+// A box at x -10 to 9 that keeps farmland from drying, and one far off with a list.
+fn dried(ctx: RegionCtx) ! AbiError {
+    var g = strip(-10, 9)
+    g.deny = mask_of([CAUSE_SOIL])
+    try set_guards(ctx, try overworld(ctx), [g, strip(5000, 5000).about(["minecraft:dirt"], deny: mask_of([ACT_BREAK]))])
+}
+
+@command("dry")
+pub fn dry(ctx: RegionCtx) -> Text { return match dried(ctx) { ok => Text.plain("dry"), err(e) => failed(e) } }
+
+// Boxes from x 0 to 7, 8 to 15 and 40 to 47 that let in no fluid or piston, with the numbers `a`,
+// `b` and `a`.
+fn side_by_side(ctx: RegionCtx, a: i32, b: i32) ! AbiError {
+    var boxes = List<Guard>()
+    for (x, number) in [(0, a), (8, b), (40, a)] {
+        var g = strip(x, x + 7)
+        g.deny_from_outside = all_fluids() | mask_of([CAUSE_PISTON])
+        g.joined = u32.wrap(number)
+        boxes.push(g)
+    }
+    try set_guards(ctx, try overworld(ctx), boxes)
+}
+
+@command("plots")
+pub fn plots(ctx: RegionCtx, a: i32, b: i32) -> Text { return match side_by_side(ctx, a, b) { ok => Text.plain("plots"), err(e) => failed(e) } }
+
+// `count` boxes each with a list of its own, or all with the same one.
+fn many(ctx: RegionCtx, count: i32, same: bool) ! AbiError {
+    var boxes = List<Guard>()
+    for i in 0..count { boxes.push(strip(5000 + i, 5000 + i).about(["test:kind_{if same { 0 } else { i }}"], deny: all_typed())) }
+    try set_guards(ctx, try overworld(ctx), boxes)
+}
+
+@command("sizes")
+pub fn sizes(ctx: RegionCtx, count: i32, same: bool) -> Text { return match many(ctx, count, same) { ok => Text.plain("sized"), err(e) => failed(e) } }
+
+// A lamp in the player's first slot.
+fn held(ctx: RegionCtx, player: Player) ! AbiError {
+    let lamp = try ctx.item_make(try ctx.id_resolve(REGISTRY_ITEM, "keeper:lamp"), 1, [])
+    try ctx.inventory_set(try ctx.player_inventory(player), 0, lamp)
+}
+
+@command("hold")
+pub fn hold(ctx: RegionCtx, src: Source) -> Text {
+    let player = src.player() else return Text.plain("nobody")
+    return match held(ctx, player) { ok => Text.plain("held"), err(e) => failed(e) }
+}
+
+// A box at x -10 to 9 that nobody breaks anything in or leaves, with the message `kind`.
+fn signed(ctx: RegionCtx, kind: i32) ! AbiError {
+    var g = strip(-10, 9)
+    g.deny = mask_of([ACT_BREAK, ACT_LEAVE])
+    g.text = match kind {
+        0 => try Text.parse("<red>Keep <bold>out").component(ctx),
+        1 => to_bytes(parse_snbt(#"{translate:"keeper.no",fallback:"Not here",color:"gold"}"#)!),
+        // Cut short, more than one tag, what's no component, and one of too many levels.
+        2 => [10u8, 8u8, 0u8],
+        3 => [8u8, 0u8, 1u8, 65u8, 0u8],
+        4 => to_bytes(parse_snbt("\{nothing:1b\}")!),
+        5 => deep(),
+        6 => [],
+        _ => [8u8, 0u8, 0u8],
+    }
+    if kind == 6 { g.message = "" }
+    try set_guards(ctx, try overworld(ctx), [g])
+}
+
+fn deep() -> List<u8> {
+    var tag = Tag.String("a")
+    for _ in 0..600 { tag = Tag.List([tag]) }
+    return to_bytes(tag)
+}
+
+@command("sign")
+pub fn sign(ctx: RegionCtx, kind: i32) -> Text { return match signed(ctx, kind) { ok => Text.plain("signed"), err(e) => failed(e) } }
+
+// The bytes of this plugin's boxes, page after page.
+fn all_bytes(ctx: RegionCtx) -> List<u8> ! AbiError {
+    let world = try overworld(ctx)
+    var out = List<u8>()
+    loop {
+        let page = try ctx.world_guards_read(world, i64.wrap(out.len()))
+        out.extend(page[8..])
+        if i64.wrap(out.len()) >= i64_le(page, 0) { return out }
+    }
+}
+
+fn sum(bytes: List<u8>) -> String {
+    var h = 7u64
+    for b in bytes { h = (h * 1000003 + u64(b)) % 4294967291 }
+    return "{bytes.len()} {h}"
+}
+
+fn who(n: i32) -> Uuid { return Uuid { most: u64.wrap(i64(n * 7919 % 101) - 50), least: u64.wrap(i64(n)) } }
+
+// Boxes of every kind, in one set.
+fn fill(ctx: RegionCtx) ! AbiError {
+    var plain = strip(0, 7)
+    plain.deny = all_typed()
+    plain.members = some(1usize)
+    plain.corners = [(0, 0), (7, 0), (7, 7)]
+    plain.tag = 9
+    var spawns = strip(-3000000, 3000000)
+    spawns.deny = mask_of([ACT_MOB_SPAWN])
+    spawns.mobs = ["phantom", "minecraft:bat"]
+    spawns.priority = -5
+    var typed = strip(8, 15).about(["#beds", "keeper:lamp"], deny: mask_of([ACT_BREAK]), allow: mask_of([ACT_BUILD]))
+    typed.all_but = true
+    typed.joined = 65535
+    typed.priority = 3
+    typed.members = some(0usize)
+    typed.text = try Text.parse("<red>No").component(ctx)
+    typed.deny_from_outside = mask_of([CAUSE_SPREAD])
+    var guests = List<Uuid>()
+    for i in 0..50 { guests.push(who(i)) }
+    try set_guards(ctx, try overworld(ctx), [plain, spawns, typed], [guests, [who(3), who(1), who(2)]], [who(4), who(5)])
+}
+
+@command("busy")
+pub fn busy(ctx: RegionCtx) -> Text { return match fill(ctx) { ok => Text.plain("filled"), err(e) => failed(e) } }
+
+// Reads them, sets what it read and says how many of what there are.
+fn set_again(ctx: RegionCtx) -> String ! AbiError {
+    let world = try overworld(ctx)
+    let got = try read_guards(ctx, world)
+    try set_guards(ctx, world, got.guards, got.members, got.exempt)
+    var lines = List<String>()
+    for g in got.guards {
+        lines.push("{g.min.x} {g.max.x} p{g.priority} d{g.deny} a{g.allow} o{g.deny_from_outside} m{if let k = g.members { "{got.members[k].len()}" } else { "-" }} c{g.corners.len()} '{g.message}' {g.text.len() > 0} t{g.tag} {g.mobs.join(",")} {if g.all_but { "not " } else { "" }}{(g.types.copy() ?? List<String>()).join(",")} j{g.joined}")
+    }
+    return "{got.members.len()} {got.exempt.len()} {lines.join("; ")}"
+}
+
+@command("again")
+pub fn again(ctx: RegionCtx) -> Text { return Text.plain(match set_again(ctx) { ok(s) => s, err(e) => "failed {e.code}" }) }
+
+// How long the bytes are and what they come to, and what bad questions get.
+fn asked(ctx: RegionCtx) -> String ! AbiError {
+    let world = try overworld(ctx)
+    let past = try ctx.world_guards_read(world, 9223372036854775807)
+    let below = match ctx.world_guards_read(world, -1) { ok(_) => 0, err(e) => e.code }
+    let nowhere = match ctx.world_guards_read(World { raw: world.raw ^ 0xFFFF00000000 }, 0) { ok(_) => 0, err(e) => e.code }
+    return "{sum(try all_bytes(ctx))} past {past.len()} below {below} nowhere {nowhere}"
+}
+
+@command("mine")
+pub fn mine(ctx: RegionCtx) -> Text { return Text.plain(match asked(ctx) { ok(s) => s, err(e) => "failed {e.code}" }) }
+
+// As many boxes as there may be, which take several pages.
+fn crowded(ctx: RegionCtx) ! AbiError {
+    var boxes = List<Guard>()
+    for i in 0..65536 {
+        var g = strip(i * 2, i * 2)
+        g.message = ""
+        g.deny = 16
+        boxes.push(g)
+    }
+    try set_guards(ctx, try overworld(ctx), boxes)
+}
+
+// Whether the pages put together have each of those boxes in its place.
+fn in_place(ctx: RegionCtx) -> String ! AbiError {
+    let all = try all_bytes(ctx)
+    for i in 0..65536 { if i32_le(all, usize.wrap(24 + i * 80)) != i * 2 { return "box {i} isn't there" } }
+    return "{all.len()} in place"
+}
+
+@command("rows")
+pub fn rows(ctx: RegionCtx) -> Text { return Text.plain(match in_place(ctx) { ok(s) => s, err(e) => "failed {e.code}" }) }
+
+@command("crowd")
+pub fn crowd(ctx: RegionCtx) -> Text { return match crowded(ctx) { ok => Text.plain("crowded"), err(e) => failed(e) } }
+
+fn code(ctx: RegionCtx, world: World, boxes: List<Guard>) -> String { return match set_guards(ctx, world, boxes) { ok => "ok", err(e) => "{e.code}" } }
+
+// A box's bytes with the last four `tail` and `lists` empty lists after it.
+fn bytes_of(tail: u32, lists: u8) -> List<u8> {
+    var b = List<u8>()
+    for _ in 0..104 + usize(lists) * 4 { b.push(0u8) }
+    b[0] = 1
+    b[20] = lists
+    for i in 0..4usize { b[100 + i] = u8.wrap(tail >> u32.wrap(i * 8)) }
+    return b
+}
+
+fn odd_ones(ctx: RegionCtx) -> String ! AbiError {
+    let world = try overworld(ctx)
+    var out = List<String>()
+    // A cause that is about no type, in each mask, and a name that is none.
+    for i in 0..3 {
+        var g = strip(0, 1).about(["minecraft:dirt"])
+        if i == 0 { g.deny = mask_of([ACT_PVP]) } else if i == 1 { g.allow = all_fluids() } else { g.deny_from_outside = mask_of([CAUSE_PISTON]) }
+        out.push(code(ctx, world, [g]))
+    }
+    for name in ["Not a name", "", "#", "##minecraft:logs", "a:b:c", "minecraft:dirt"] { out.push(code(ctx, world, [strip(0, 1).about([String(name)], deny: all_typed())])) }
+    var far = strip(0, 1)
+    far.joined = 65536
+    out.push(code(ctx, world, [far]))
+    // Lists there aren't, all but no list, and a box as guests before 1.27 sent it.
+    for (tail, lists) in [(1u32, 0u8), (0x8000u32, 1u8), (0x8002u32, 1u8), (2u32, 1u8), (0x8001u32, 1u8), (0xFFFF0000u32, 0u8), (0u32, 0u8)] { out.push(match ctx.world_guards_set(world, bytes_of(tail, lists)) { ok => "ok", err(e) => "{e.code}" }) }
+    return out.join(" ")
+}
+
+@command("odd")
+pub fn odd(ctx: RegionCtx) -> Text { return Text.plain(match odd_ones(ctx) { ok(s) => s, err(e) => "failed {e.code}" }) }
+
+// `count` names from the `first` on, in one list.
+fn names(first: i32, count: i32) -> List<String> {
+    var out = List<String>()
+    for i in first..first + count { out.push("test:{i}") }
+    return out
+}
+
+// What a message or a text one longer than it may be gets, and lists of one name too many, each after
+// the longest there may be.
+fn long_ones(ctx: RegionCtx) -> String ! AbiError {
+    let world = try overworld(ctx)
+    var out = List<String>()
+    // The game writes a clef with 6 bytes, which UTF-8 has 4 for.
+    for (letter, count) in [("a", 65535usize), ("a", 65536usize), ("𝄞", 10922usize), ("𝄞", 10923usize)] {
+        var g = strip(0, 1)
+        g.message = String(letter).repeat(count)
+        out.push(code(ctx, world, [g]))
+    }
+    for count in [65533, 65534] {
+        var g = strip(0, 1)
+        g.text = [8u8, u8.wrap(count >> 8), u8.wrap(count)]
+        for _ in 0..count { g.text.push(97u8) }
+        out.push(code(ctx, world, [g]))
+    }
+    for more in [32768, 32769] {
+        out.push(code(ctx, world, [strip(0, 1).about(names(0, 32768), deny: all_typed()), strip(2, 3).about(names(32768, more), deny: all_typed())]))
+    }
+    return out.join(" ")
+}
+
+@command("long")
+pub fn long(ctx: RegionCtx) -> Text { return Text.plain(match long_ones(ctx) { ok(s) => s, err(e) => "failed {e.code}" }) }
+"###
+
+// Another plugin, whose one box is about something else each time it's set.
+const NEIGHBOR: str = ###"
+import calcite.{AbiError, BlockPos, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{Guard, all_typed, set_guards}
+
+@plugin(id: "neighbor", api: "1.27")
+pub struct Neighbor {
+    beside: Beside
+}
+
+fn fenced(ctx: RegionCtx, n: i32, nether: bool) ! AbiError {
+    let world = try ctx.world_by_name(if nether { "minecraft:the_nether" } else { "minecraft:overworld" })
+    let g = Guard { min: BlockPos { x: 10, y: -64, z: -64 }, max: BlockPos { x: 19, y: 100, z: 64 } }.about(["test:{n}", "#minecraft:planks"], deny: all_typed())
+    try set_guards(ctx, world, if n < 0 { [] } else { [g] })
+}
+
+@command("beside")
+pub fn beside(ctx: RegionCtx, n: i32, nether: bool) -> Text { return match fenced(ctx, n, nether) { ok => Text.plain("beside"), err(e) => Text.plain("failed {e.code}") } }
+"###
+
+const CAPABILITIES: str = "\"commands\", \"registries\", \"world_write\""
+
+// The middle of each of the four boxes, and of as much that's in none.
+const PLACES: [i32; 5] = [-40, -20, 0, 20, 40]
+
+// What a player does to the block two ahead of them or to what was put there last, or that they
+// only wait.
+enum Deed { Dig, On, Often, Floor, Air(f32), Hit, Part, Touch, Step, Fall, Pearl, Blast, Eat, Shoot, Wait(i32) }
+
+// `make` sets it up, with `<n>` for `n` blocks east of each place and `<n.5>` for that block's
+// middle, and `done` is a test that passes where it came about, or "log" for a line the plugin
+// logged. `want` has where it should: in a box of only `types`, all but those, only `others`, all but
+// those, and in none.
+struct Scene {
+    name: str
+    cause: i32
+    types: str
+    others: str
+    deed: Deed
+    done: str
+    make: List<str> = []
+    held: str = "air"
+    want: str = "nyyny"
+}
+
+fn trusted() -> List<String> { return [String("keeper"), String("neighbor")] }
+
+fn heard(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    var out = List<String>()
+    for n in d.host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Refused(id, problem) => panic("{id}: {why(problem, Locale.En)}"),
+            Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    return out
+}
+
+fn says(rig: mut Rig, command: String, want: str) {
+    let got = answer_either(mut rig, command.copy())
+    assert(got.contains(want), "{command}: {got}, not {want}")
+}
+
+fn passes(rig: mut Rig, test: String) -> bool { return answer(mut rig, "execute {test}").contains("Test passed") }
+
+fn at_place(line: str, x: i32) -> String {
+    var made = String(line)
+    for by in -4..5 { made = made.replace("<{by}>", "{x + by}").replace("<{by}.5>", "{f64(x + by) + 0.5}") }
+    return made
+}
+
+fn step_to(rig: mut Rig, x: f64, y: f64, z: f64, grounded: bool) {
+    rig.send(0, packet(ServerboundMovePlayerPos { x: x, y: y, z: z, flags: if grounded { 1u8 } else { 0u8 } }, State.Play))
+    rig.send(0, named(String("client_tick_end"), Writer.new()))
+    rig.tick()
+}
+
+fn stands(rig: mut Rig, x: i32) {
+    rig.console("tp Steve {f64(x) + 0.5} -60 0.5 0 0")
+    rig.accept_pending(0)
+    rig.tick_n(2)
+    // Entities are shown once their chunks are.
+    rig.send(0, chunks_received())
+    rig.tick_n(2)
+}
+
+fn cleared(rig: mut Rig, x: i32) {
+    rig.console("fill {x - 6} -60 -6 {x + 6} -48 10 air")
+    rig.console("fill {x - 6} -61 -6 {x + 6} -61 10 stone")
+}
+
+fn uses(rig: mut Rig, x: i32, y: i32) {
+    rig.send(0, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: x, y: y, z: 2 }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 7 }, State.Play))
+    rig.tick_n(2)
+}
+
+fn does(rig: mut Rig, deed: Deed, x: i32) {
+    let seen = rig.clients[0].seen.len()
+    let last = if seen == 0 { -1 } else { rig.clients[0].seen[seen - 1] }
+    match deed {
+        Deed.Dig => {
+            rig.send(0, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: x, y: -60, z: 2 }, direction: 1u8, sequence: 5 }, State.Play))
+            rig.tick_n(2)
+        },
+        Deed.On => uses(mut rig, x, -60),
+        // Bone meal on a sapling doesn't always do it.
+        Deed.Often => {
+            for _ in 0..24 { uses(mut rig, x, -60) }
+        },
+        Deed.Floor => uses(mut rig, x, -61),
+        Deed.Air(pitch) => {
+            rig.send(0, packet(ServerboundUseItem { hand: 0, sequence: 6, y_rot: 0.0f32, x_rot: pitch }, State.Play))
+            rig.tick_n(2)
+        },
+        Deed.Hit => {
+            rig.send(0, packet(ServerboundAttack { entity_id: last }, State.Play))
+            rig.tick_n(3)
+        },
+        // The third of a dragon's parts, its body, which have the numbers after its own.
+        Deed.Part => {
+            rig.send(0, packet(ServerboundAttack { entity_id: last + 3 }, State.Play))
+            rig.tick_n(3)
+        },
+        Deed.Touch => {
+            rig.send(0, packet(ServerboundInteract { entity_id: last, hand: 0, rest: [0u8, 0u8] }, State.Play))
+            rig.tick_n(3)
+        },
+        Deed.Step => {
+            step_to(mut rig, f64(x) + 0.5, -60.0, 1.5, true)
+            step_to(mut rig, f64(x) + 0.5, -60.0, 2.5, true)
+            rig.tick_n(2)
+        },
+        Deed.Fall => {
+            rig.console("gamemode survival Steve")
+            rig.console("tp Steve {f64(x) + 0.5} -55 2.5")
+            rig.accept_pending(0)
+            for y in [-56.0, -57.0, -58.0, -59.0, -59.6] { step_to(mut rig, f64(x) + 0.5, y, 2.5, false) }
+            step_to(mut rig, f64(x) + 0.5, -60.0625, 2.5, true)
+            rig.tick_n(2)
+            rig.console("gamemode creative Steve")
+        },
+        Deed.Pearl => {
+            rig.console("summon ender_pearl {f64(x) + 0.5} -58.5 4.5 \{Tags:[pearl],NoGravity:1b\}")
+            rig.console("data modify entity @e[tag=pearl,limit=1] Owner set from entity Steve UUID")
+            rig.console("data modify entity @e[tag=pearl,limit=1] Motion set value [0d,-1d,0d]")
+            rig.tick_n(8)
+            rig.accept_pending(0)
+            rig.console("kill @e[type=ender_pearl]")
+        },
+        // The player's, but not by hand.
+        Deed.Blast => {
+            rig.console("damage @n[type=keeper:husk] 1 minecraft:player_explosion by Steve")
+            rig.tick_n(2)
+        },
+        Deed.Eat => {
+            rig.send(0, packet(ServerboundUseItem { hand: 0, sequence: 6, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+            rig.tick_n(2)
+            rig.accept_pending(0)
+        },
+        // An arrow of the player's, on the block from above.
+        Deed.Shoot => {
+            rig.console("summon arrow {f64(x) + 0.5} -58.0 2.5 \{Tags:[shot],NoGravity:1b\}")
+            rig.console("data modify entity @e[tag=shot,limit=1] Owner set from entity Steve UUID")
+            rig.console("data modify entity @e[tag=shot,limit=1] Motion set value [0d,-1.5d,0d]")
+            rig.tick_n(6)
+        },
+        Deed.Wait(_) => {},
+    }
+}
+
+// Where the scene came about, "y" or "n" for each place.
+fn played(rig: mut Rig, s: Scene) -> String {
+    says(mut rig, "rule {s.cause} \"{s.types}\" \"{s.others}\"", "ruled")
+    rig.tick_n(2)
+    var out = String()
+    if let Deed.Wait(ticks) = s.deed {
+        // Out of the way of what falls and blows up.
+        rig.console("tp Steve 0.5 -50 30.5")
+        rig.accept_pending(0)
+        for x in PLACES {
+            cleared(mut rig, x)
+            for line in s.make { rig.console(at_place(line, x)) }
+        }
+        rig.tick_n(ticks)
+        for x in PLACES { out.push_str(if passes(mut rig, at_place(s.done, x)) { "y" } else { "n" }) }
+        for x in PLACES { cleared(mut rig, x) }
+        rig.console("kill @e[type=!player]")
+        rig.tick_n(2)
+        return out
+    }
+    for x in PLACES {
+        stands(mut rig, x)
+        cleared(mut rig, x)
+        rig.clients[0].seen.clear()
+        if s.held == "hold" { says(mut rig, String("hold"), "held") } else { rig.console("item replace entity Steve weapon.mainhand with {s.held}") }
+        for line in s.make { rig.console(at_place(line, x)) }
+        rig.tick_n(4)
+        _ = heard(mut rig)
+        does(mut rig, s.deed, x)
+        let came = if s.done == "log" { heard(mut rig).contains("husk") } else { passes(mut rig, at_place(s.done, x)) }
+        out.push_str(if came { "y" } else { "n" })
+        rig.console("kill @e[type=!player]")
+        cleared(mut rig, x)
+        rig.tick_n(12)
+    }
+    return out
+}
+
+fn all_as_wanted(rig: mut Rig, scenes: List<Scene>, trace: mut List<String>) {
+    var wrong = List<String>()
+    for s in scenes {
+        let got = played(mut rig, s)
+        if got != s.want { wrong.push("{s.name} ({s.cause}) {got}, not {s.want}") }
+        trace.push("{s.name} {got}")
+    }
+    assert(wrong.is_empty(), wrong.join("; "))
+}
+
+// What players do.
+fn deeds() -> List<Scene> {
+    return [
+        Scene { name: "dig", cause: 36, types: "minecraft:dirt", others: "minecraft:stone", make: ["setblock <0> -60 2 dirt"], deed: Deed.Dig, done: "unless block <0> -60 2 dirt" },
+        Scene { name: "dig a tagged", cause: 36, types: "#minecraft:dirt,minecraft:tnt", others: "#minecraft:logs", make: ["setblock <0> -60 2 dirt"], deed: Deed.Dig, done: "unless block <0> -60 2 dirt" },
+        Scene { name: "break a frame", cause: 36, types: "minecraft:item_frame", others: "minecraft:painting", make: ["setblock <0> -59 3 stone", "summon item_frame <0> -59 2 \{Facing:2b\}"], deed: Deed.Hit, done: "unless entity @e[type=item_frame,x=<0>,y=-59,z=2,distance=..3]" },
+        Scene { name: "place", cause: 37, types: "minecraft:oak_planks", others: "minecraft:flint_and_steel", held: "oak_planks", deed: Deed.Floor, done: "if block <0> -60 2 oak_planks" },
+        // The water a sponge takes is the sponge's doing.
+        Scene { name: "soak", cause: 37, types: "minecraft:sponge", others: "minecraft:string", make: ["setblock <0> -60 3 water"], held: "sponge", deed: Deed.Floor, done: "unless block <0> -60 3 water" },
+        Scene { name: "light", cause: 37, types: "minecraft:flint_and_steel", others: "minecraft:oak_planks", held: "flint_and_steel", deed: Deed.Floor, done: "if block <0> -60 2 fire" },
+        Scene { name: "put fire", cause: 37, types: "minecraft:fire", others: "minecraft:soul_fire", held: "fire_charge", deed: Deed.Floor, done: "if block <0> -60 2 fire" },
+        Scene { name: "set a repeater", cause: 37, types: "minecraft:repeater", others: "minecraft:comparator", make: ["setblock <0> -60 2 repeater"], deed: Deed.On, done: "if block <0> -60 2 repeater[delay=2]" },
+        // What they hold has no part in these, so it neither lets them nor keeps them from it.
+        Scene { name: "set a repeater with a torch", cause: 37, types: "minecraft:torch", others: "minecraft:comparator", make: ["setblock <0> -60 2 repeater"], held: "torch", deed: Deed.On, done: "if block <0> -60 2 repeater[delay=2]", want: "ynyny" },
+        Scene { name: "eat a bitten cake with a candle", cause: 37, types: "minecraft:white_candle", others: "minecraft:comparator", make: ["setblock <0> -60 2 cake[bites=1]"], held: "white_candle", deed: Deed.On, done: "if block <0> -60 2 cake[bites=2]", want: "ynyny" },
+        Scene { name: "turn dust with stone", cause: 37, types: "minecraft:stone", others: "minecraft:comparator", make: ["setblock <0> -60 2 redstone_wire[north=side,south=side,east=side,west=side]"], held: "stone", deed: Deed.On, done: "if block <0> -60 2 redstone_wire[north=none,south=none,east=none,west=none]", want: "ynyny" },
+        Scene { name: "turn a frame with a torch", cause: 37, types: "minecraft:torch", others: "minecraft:comparator", make: ["setblock <0> -59 3 stone", "summon item_frame <0> -59 2 \{Facing:2b,Item:\{id:\"minecraft:diamond\"\}\}"], held: "torch", deed: Deed.Touch, done: "if entity @e[type=item_frame,nbt=\{ItemRotation:1b\}]", want: "ynyny" },
+        Scene { name: "untie a cow with a torch", cause: 37, types: "minecraft:torch", others: "minecraft:comparator", make: ["setblock <0> -60 2 oak_fence", "summon cow <0.5> -60 4.5 \{NoAI:1b,leash:[I;<0>,-60,2]\}"], held: "torch", deed: Deed.Touch, done: "unless entity @e[type=leash_knot]", want: "ynyny" },
+        Scene { name: "sit on a cushion with a torch", cause: 37, types: "minecraft:torch", others: "minecraft:comparator", make: ["summon cushion <0.5> -60 2.5"], held: "torch", deed: Deed.Touch, done: "as Steve on vehicle if entity @s", want: "ynyny" },
+        // It gives up its sword for the torch, which is both at once.
+        Scene { name: "take a stand's sword with a torch", cause: 37, types: "minecraft:torch", others: "minecraft:comparator", make: ["summon armor_stand <0.5> -60 2.5 \{ShowArms:1b,equipment:\{mainhand:\{id:\"minecraft:diamond_sword\"\}\}\}"], held: "torch", deed: Deed.Touch, done: "unless entity @e[type=armor_stand,nbt=\{equipment:\{mainhand:\{id:\"minecraft:diamond_sword\"\}\}\}]", want: "nnyny" },
+        // And in these it has, though the block under it does something of its own too.
+        Scene { name: "put a candle on a cake", cause: 37, types: "minecraft:white_candle", others: "minecraft:comparator", make: ["setblock <0> -60 2 cake"], held: "white_candle", deed: Deed.On, done: "if block <0> -60 2 white_candle_cake" },
+        Scene { name: "light a candle cake", cause: 37, types: "minecraft:flint_and_steel", others: "minecraft:comparator", make: ["setblock <0> -60 2 white_candle_cake"], held: "flint_and_steel", deed: Deed.On, done: "if block <0> -60 2 white_candle_cake[lit=true]" },
+        Scene { name: "put a head on a note block", cause: 37, types: "minecraft:player_head", others: "minecraft:comparator", make: ["setblock <0> -60 2 note_block"], held: "player_head", deed: Deed.On, done: "if block <0> -59 2 player_head" },
+        Scene { name: "scrape a statue", cause: 37, types: "minecraft:diamond_axe", others: "minecraft:comparator", make: ["setblock <0> -60 2 waxed_copper_golem_statue"], held: "diamond_axe", deed: Deed.On, done: "if block <0> -60 2 copper_golem_statue" },
+        Scene { name: "wax", cause: 37, types: "minecraft:honeycomb", others: "minecraft:diamond_axe", make: ["setblock <0> -60 2 copper_block"], held: "honeycomb", deed: Deed.On, done: "if block <0> -60 2 waxed_copper_block" },
+        Scene { name: "strip", cause: 37, types: "minecraft:stripped_oak_log", others: "minecraft:honeycomb", make: ["setblock <0> -60 2 oak_log"], held: "diamond_axe", deed: Deed.On, done: "if block <0> -60 2 stripped_oak_log" },
+        Scene { name: "wet dirt", cause: 37, types: "minecraft:mud", others: "minecraft:clay", make: ["setblock <0> -60 2 dirt"], held: "potion[potion_contents=\{potion:\"minecraft:water\"\}]", deed: Deed.On, done: "if block <0> -60 2 mud" },
+        Scene { name: "pour", cause: 37, types: "minecraft:water_bucket", others: "minecraft:lava_bucket", held: "water_bucket", deed: Deed.Air(38.0f32), done: "if block <0> -60 2 water" },
+        Scene { name: "put water", cause: 37, types: "minecraft:water", others: "minecraft:lava", held: "water_bucket", deed: Deed.Air(38.0f32), done: "if block <0> -60 2 water" },
+        Scene { name: "scoop", cause: 37, types: "minecraft:water", others: "minecraft:lava", make: ["setblock <0> -60 2 water"], held: "bucket", deed: Deed.Air(38.0f32), done: "unless block <0> -60 2 water" },
+        Scene { name: "put a stand", cause: 37, types: "minecraft:armor_stand", others: "#minecraft:boats", held: "armor_stand", deed: Deed.Floor, done: "if entity @e[type=armor_stand,x=<0>,y=-60,z=2,distance=..3]" },
+        Scene { name: "put a boat", cause: 37, types: "#minecraft:boats", others: "minecraft:armor_stand", held: "oak_boat", deed: Deed.Air(38.0f32), done: "if entity @e[type=oak_boat,x=<0>,y=-60,z=2,distance=..4]" },
+        Scene { name: "hatch", cause: 37, types: "minecraft:cow", others: "minecraft:pig", held: "cow_spawn_egg", deed: Deed.Floor, done: "if entity @e[type=cow,x=<0>,y=-60,z=2,distance=..3]" },
+        Scene { name: "dress", cause: 37, types: "minecraft:diamond_helmet", others: "minecraft:iron_helmet", make: ["summon armor_stand <0.5> -60 2.5"], held: "diamond_helmet", deed: Deed.Touch, done: "if entity @e[type=armor_stand,nbt=\{equipment:\{head:\{id:\"minecraft:diamond_helmet\"\}\}\}]" },
+        Scene { name: "pull a lever", cause: 38, types: "minecraft:lever", others: "#minecraft:beds", make: ["setblock <0> -60 2 lever[face=floor]"], deed: Deed.On, done: "if block <0> -60 2 lever[powered=true]" },
+        Scene { name: "open", cause: 39, types: "minecraft:barrel", others: "minecraft:chest", make: ["setblock <0> -60 2 barrel"], deed: Deed.On, done: "if block <0> -60 2 barrel[open=true]" },
+        Scene { name: "shear", cause: 40, types: "minecraft:sheep", others: "minecraft:cow", make: ["summon sheep <0.5> -60 2.5 \{NoAI:1b\}"], held: "shears", deed: Deed.Touch, done: "if entity @e[type=sheep,nbt=\{Sheared:1b\}]" },
+        Scene { name: "hurt a cow", cause: 41, types: "minecraft:cow", others: "minecraft:zombie,minecraft:pig", make: ["summon cow <0.5> -60 2.5 \{NoAI:1b\}"], deed: Deed.Hit, done: "unless entity @e[type=cow,nbt=\{Health:10.0f\}]" },
+        Scene { name: "hurt a zombie", cause: 42, types: "minecraft:zombie", others: "minecraft:cow", make: ["summon zombie <0.5> -60 2.5 \{NoAI:1b,PersistenceRequired:1b\}"], deed: Deed.Hit, done: "unless entity @e[type=zombie,nbt=\{Health:20.0f\}]" },
+        Scene { name: "hurt a dragon's body", cause: 42, types: "minecraft:ender_dragon", others: "minecraft:cow", make: ["summon ender_dragon <0.5> -60 2.5"], deed: Deed.Part, done: "unless entity @e[type=ender_dragon,nbt=\{Health:200.0f\}]" },
+        Scene { name: "trample", cause: 43, types: "minecraft:farmland", others: "minecraft:turtle_egg", make: ["setblock <0> -61 2 farmland[moisture=7]"], deed: Deed.Fall, done: "unless block <0> -61 2 farmland" },
+        Scene { name: "step on", cause: 44, types: "#minecraft:pressure_plates", others: "minecraft:tripwire", make: ["setblock <0> -60 2 stone_pressure_plate"], deed: Deed.Step, done: "if block <0> -60 2 stone_pressure_plate[powered=true]" },
+        Scene { name: "tilt", cause: 44, types: "minecraft:big_dripleaf", others: "#minecraft:pressure_plates", make: ["setblock <0> -61 2 big_dripleaf"], deed: Deed.Step, done: "unless block <0> -61 2 big_dripleaf[tilt=none]" },
+        Scene { name: "throw a pearl", cause: 49, types: "minecraft:ender_pearl", others: "minecraft:chorus_fruit", deed: Deed.Pearl, done: "unless entity @a[name=Steve,x=<0>,y=-60,z=0,dx=0,dy=1,dz=0]" },
+        Scene { name: "dig a lamp", cause: 36, types: "keeper:lamp", others: "minecraft:redstone_lamp", make: ["setblock <0> -60 2 keeper:lamp"], deed: Deed.Dig, done: "unless block <0> -60 2 keeper:lamp" },
+        Scene { name: "frame a lamp", cause: 37, types: "keeper:lamp", others: "minecraft:redstone_lamp", make: ["setblock <0> -59 3 stone", "summon item_frame <0> -59 2 \{Facing:2b\}"], held: "hold", deed: Deed.Touch, done: "if entity @e[type=item_frame,nbt=\{Item:\{id:\"keeper:lamp\"\}\}]" },
+        Scene { name: "freeze water", cause: 37, types: "minecraft:frosted_ice", others: "minecraft:ice", make: ["item replace entity Steve armor.feet with diamond_boots[enchantments=\{\"minecraft:frost_walker\":2\}]", "fill <-1> -61 2 <1> -61 4 water"], deed: Deed.Step, done: "if block <0> -61 3 frosted_ice" },
+        Scene { name: "shoot a pot", cause: 36, types: "minecraft:decorated_pot", others: "minecraft:chorus_flower", make: ["item replace entity Steve armor.feet with air", "setblock <0> -60 2 decorated_pot"], deed: Deed.Shoot, done: "unless block <0> -60 2 decorated_pot" },
+        Scene { name: "hurt a husk", cause: 42, types: "keeper:husk", others: "minecraft:zombie", make: ["summon keeper:husk <0.5> -60 2.5"], deed: Deed.Hit, done: "log" },
+        Scene { name: "blast a husk", cause: 42, types: "keeper:husk", others: "minecraft:zombie", make: ["summon keeper:husk <0.5> -60 2.5"], deed: Deed.Blast, done: "log" },
+        Scene { name: "use a husk", cause: 40, types: "keeper:husk", others: "minecraft:zombie", make: ["summon keeper:husk <0.5> -60 2.5"], deed: Deed.Touch, done: "log" },
+        // All but logs takes the sapling with it, as that's no log.
+        Scene { name: "grow a tree", cause: 21, types: "#minecraft:logs", others: "minecraft:stone", make: ["setblock <0> -61 2 dirt", "setblock <0> -60 2 oak_sapling[stage=1]"], held: "bone_meal 64", deed: Deed.Often, done: "if block <0> -60 2 oak_log", want: "nnyny" },
+        Scene { name: "eat chorus", cause: 49, types: "minecraft:chorus_fruit", others: "minecraft:ender_pearl", held: "chorus_fruit[consumable=\{consume_seconds:0.0f,on_consume_effects:[\{type:teleport_randomly\}]\}]", deed: Deed.Eat, done: "unless entity @a[name=Steve,x=<0>,y=-60,z=0,dx=0,dy=1,dz=0]" },
+    ]
+}
+
+// What the world does by itself.
+fn causes() -> List<Scene> {
+    let blown = "unless block <1> -60 2 dirt"
+    return [
+        Scene { name: "tnt", cause: 4, types: "minecraft:tnt", others: "minecraft:creeper", make: ["setblock <1> -60 2 dirt", "summon tnt <0.5> -60 2.5 \{fuse:1\}"], deed: Deed.Wait(6), done: blown },
+        Scene { name: "a creeper", cause: 5, types: "minecraft:creeper", others: "minecraft:tnt", make: ["setblock <1> -60 2 dirt", "summon creeper <0.5> -60 2.5 \{ignited:1b,Fuse:1s,NoAI:1b\}"], deed: Deed.Wait(8), done: blown },
+        Scene { name: "a fireball", cause: 6, types: "minecraft:fireball", others: "minecraft:wither_skull", make: ["setblock <1> -60 2 dirt", "summon fireball <0.5> -58 2.5 \{Motion:[0d,-1d,0d],ExplosionPower:2b\}"], deed: Deed.Wait(20), done: blown },
+        Scene { name: "a wither skull", cause: 7, types: "minecraft:wither_skull", others: "minecraft:wither", make: ["fill <-1> -60 1 <1> -60 3 dirt", "summon wither_skull <0.5> -58 2.5 \{Motion:[0d,-1d,0d]\}"], deed: Deed.Wait(20), done: "unless block <0> -60 2 dirt" },
+        Scene { name: "a mob's snow", cause: 20, types: "minecraft:snow_golem", others: "minecraft:enderman", make: ["summon snow_golem <0.5> -60 2.5 \{NoAI:1b\}"], deed: Deed.Wait(6), done: "if block <0> -60 2 snow" },
+        Scene { name: "a bush grows", cause: 21, types: "minecraft:sweet_berry_bush", others: "minecraft:wheat", make: ["setblock <0> -61 2 grass_block", "setblock <0> -60 2 sweet_berry_bush"], deed: Deed.Wait(200), done: "unless block <0> -60 2 sweet_berry_bush[age=0]" },
+        Scene { name: "grass spreads", cause: 22, types: "minecraft:grass_block", others: "minecraft:sculk_vein", make: ["fill <-1> -61 1 <1> -61 3 grass_block", "setblock <0> -61 2 dirt", "setblock <2> -60 2 glowstone"], deed: Deed.Wait(60), done: "if block <0> -61 2 grass_block" },
+        Scene { name: "leaves decay", cause: 23, types: "#minecraft:leaves", others: "minecraft:grass_block", make: ["setblock <0> -58 2 oak_leaves[distance=7]"], deed: Deed.Wait(60), done: "unless block <0> -58 2 oak_leaves" },
+        Scene { name: "ice forms", cause: 24, types: "minecraft:ice", others: "minecraft:snow", make: ["fillbiome <-4> -64 0 <4> -50 6 snowy_plains", "setblock <0> -61 2 water"], deed: Deed.Wait(200), done: "if block <0> -61 2 ice" },
+        // Without its melon the stem doesn't turn to where one would be. Under light the water doesn't freeze.
+        Scene { name: "a melon grows", cause: 21, types: "minecraft:melon", others: "minecraft:wheat", make: ["fill <-1> -61 1 <1> -61 3 farmland[moisture=7]", "setblock <3> -61 2 water", "setblock <3> -60 2 glowstone", "setblock <0> -58 2 glowstone", "setblock <0> -60 2 melon_stem[age=7]"], deed: Deed.Wait(200), done: "if block <0> -60 2 attached_melon_stem", want: "nnyny" },
+        // A chorus flower turns into plant with a flower on it, or stays. A box of either keeps it, and one of
+        // all but flowers doesn't, as each change is of a flower.
+        Scene { name: "chorus grows up", cause: 21, types: "minecraft:chorus_plant", others: "minecraft:wheat", make: ["setblock <0> -61 2 end_stone", "setblock <0> -60 2 chorus_flower"], deed: Deed.Wait(40), done: "unless block <0> -59 2 air", want: "nnyny" },
+        Scene { name: "chorus turns into plant", cause: 21, types: "minecraft:chorus_flower", others: "minecraft:wheat", make: ["setblock <0> -61 2 end_stone", "setblock <0> -60 2 chorus_flower"], deed: Deed.Wait(40), done: "unless block <0> -60 2 chorus_flower[age=0]" },
+        // On so tall a plant it only grows to its sides, or dies.
+        Scene { name: "chorus grows sideways", cause: 21, types: "minecraft:chorus_flower", others: "minecraft:wheat", make: ["setblock <0> -61 2 end_stone", "fill <0> -60 2 <0> -55 2 chorus_plant", "setblock <0> -54 2 chorus_flower"], deed: Deed.Wait(40), done: "unless block <0> -54 2 chorus_flower[age=0]" },
+        Scene { name: "ice melts", cause: 25, types: "minecraft:ice", others: "minecraft:snow", make: ["setblock <0> -60 2 ice", "setblock <1> -60 2 glowstone"], deed: Deed.Wait(60), done: "unless block <0> -60 2 ice" },
+        Scene { name: "an arrow at a stand", cause: 35, types: "minecraft:armor_stand", others: "minecraft:item_frame", make: ["summon armor_stand <0.5> -60 2.5", "summon arrow <0.5> -59 0.5 \{Motion:[0d,0d,1d]\}"], deed: Deed.Wait(20), done: "unless entity @e[type=armor_stand,x=<0>,y=-60,z=2,distance=..3]" },
+        Scene { name: "a spawner", cause: 33, types: "minecraft:zombie", others: "minecraft:skeleton", make: ["setblock <0> -60 2 spawner\{Delay:1s,MinSpawnDelay:20s,MaxSpawnDelay:40s,RequiredPlayerRange:90s,SpawnData:\{entity:\{id:\"minecraft:zombie\"\}\}\}"], deed: Deed.Wait(120), done: "if entity @e[type=zombie,x=<0>,y=-60,z=2,distance=..8]" },
+        Scene { name: "a monster's spawner", cause: 52, types: "minecraft:zombie", others: "minecraft:skeleton", make: ["setblock <0> -60 2 spawner\{Delay:1s,MinSpawnDelay:20s,MaxSpawnDelay:40s,RequiredPlayerRange:90s,SpawnData:\{entity:\{id:\"minecraft:zombie\"\}\}\}"], deed: Deed.Wait(120), done: "if entity @e[type=zombie,x=<0>,y=-60,z=2,distance=..8]" },
+    ]
+}
+
+// An anchor blows up with no entity behind it, so only a list of all but some speaks of it. The
+// other is an end crystal. And what mobs change besides, which needs no random ticks.
+fn blasts() -> List<Scene> {
+    return [
+        Scene { name: "an anchor", cause: 8, types: "#minecraft:logs,minecraft:end_crystal,minecraft:respawn_anchor", others: "minecraft:creeper", make: ["setblock <2> -60 2 dirt", "setblock <0> -60 2 respawn_anchor[charges=1]"], deed: Deed.On, done: "unless block <2> -60 2 dirt", want: "ynyny" },
+        Scene { name: "a crystal", cause: 8, types: "minecraft:end_crystal", others: "minecraft:tnt", make: ["setblock <1> -60 2 dirt", "summon end_crystal <0.5> -60 2.5", "damage @e[type=end_crystal,x=<0>,y=-60,z=2,distance=..3,limit=1] 1"], deed: Deed.Wait(4), done: "unless block <1> -60 2 dirt" },
+        // A wither breaks what's around it a second after it's hurt. In a shaft it stays where it is.
+        Scene { name: "a wither", cause: 7, types: "minecraft:wither", others: "minecraft:wither_skull", make: ["fill <-1> -60 1 <1> -55 3 dirt", "fill <0> -60 2 <0> -55 2 air", "summon wither <0.5> -60 2.5", "damage @e[type=wither,x=<0>,y=-60,z=2,distance=..3,limit=1] 1"], deed: Deed.Wait(30), done: "unless block <1> -58 2 dirt" },
+        // Frost Walker freezes the water around a zombie as it lands.
+        Scene { name: "a mob's ice", cause: 20, types: "minecraft:zombie", others: "minecraft:cow", make: ["fill <-1> -61 2 <1> -61 4 water", "setblock <0> -61 2 stone", "summon zombie <0.5> -58.5 2.5 \{PersistenceRequired:1b,equipment:\{feet:\{id:\"minecraft:diamond_boots\",components:\{\"minecraft:enchantments\":\{\"minecraft:frost_walker\":2\}\}\}\}\}"], deed: Deed.Wait(16), done: "if block <1> -61 3 frosted_ice" },
+        // Ten in a shaft with dirt on two sides, from where they can't put it back.
+        Scene { name: "endermen take", cause: 20, types: "minecraft:enderman", others: "minecraft:snow_golem", make: shaft(), deed: Deed.Wait(240), done: "if entity @e[type=enderman,x=<0>,y=-60,z=2,distance=..3,nbt=\{carriedBlockState:\"minecraft:dirt\"\}]" },
+    ]
+}
+
+fn shaft() -> List<str> {
+    var make: List<str> = ["fill <-1> -60 1 <1> -58 3 stone", "fill <0> -60 2 <0> -58 2 air", "fill <1> -60 2 <1> -58 2 dirt", "fill <0> -60 3 <0> -58 3 dirt"]
+    for _ in 0..10 { make.push("summon enderman <0.5> -60 2.5 \{PersistenceRequired:1b\}") }
+    return make
+}
+
+fn prepared(rig: mut Rig) {
+    _ = rig.join("Steve")
+    rig.console("op Steve")
+    rig.console("gamemode creative Steve")
+    for rule in ["spawn_mobs false", "advance_time false", "advance_weather false", "random_tick_speed 0", "block_drops false", "entity_drops false", "mob_drops false"] { rig.console("gamerule {rule}") }
+    rig.console("difficulty hard")
+    rig.console("time set midnight")
+    rig.console("forceload add -64 -16 63 31")
+    rig.tick_n(20)
+    rig.accept_pending(0)
+}
+
+fn natural(rig: mut Rig, trace: mut List<String>) {
+    rig.console("gamerule spawn_monsters true")
+    rig.console("gamerule random_tick_speed 1000")
+    all_as_wanted(mut rig, causes(), mut trace)
+    under_roof(mut rig, mut trace)
+    rig.console("gamerule random_tick_speed 0")
+}
+
+// Where a box begins over a chorus flower or beside it, it doesn't turn into plant with no flower on it,
+// and a pitcher crop under one doesn't grow the lower half of what's two high.
+fn under_roof(rig: mut Rig, trace: mut List<String>) {
+    rig.console("tp Steve 0.5 -50 30.5")
+    rig.accept_pending(0)
+    cleared(mut rig, 0)
+    says(mut rig, String("roof"), "roofed")
+    rig.tick_n(2)
+    rig.console("setblock 0 -61 2 end_stone")
+    rig.console("setblock 0 -60 2 chorus_flower")
+    rig.tick_n(40)
+    assert(passes(mut rig, String("if block 0 -60 2 chorus_flower[age=0]")), "chorus under the box")
+    // Stone over this one leaves it only its sides, all in the box, so it dies.
+    rig.console("setblock 4 -61 6 end_stone")
+    rig.console("fill 4 -60 6 4 -57 6 chorus_plant")
+    rig.console("setblock 4 -56 6 chorus_flower")
+    rig.console("setblock 4 -54 6 stone")
+    rig.tick_n(40)
+    assert(passes(mut rig, String("if block 4 -56 6 chorus_flower[age=5]")), "chorus beside the box")
+    // The other is under the block that's open.
+    rig.console("fill 4 -60 6 4 -54 6 air")
+    rig.console("setblock 2 -61 4 water")
+    for (x, z) in [(1, 2), (4, 6)] {
+        rig.console("setblock {x} -61 {z} farmland[moisture=7]")
+        rig.console("setblock {x} -60 {z} pitcher_crop[age=2,half=lower]")
+        rig.console("setblock {x} -56 {z} glowstone")
+    }
+    rig.tick_n(400)
+    assert(passes(mut rig, String("if block 4 -60 6 pitcher_crop[age=4,half=lower] if block 4 -59 6 pitcher_crop[age=4,half=upper]")), "a pitcher crop under no box")
+    let small = "if block 1 -60 2 pitcher_crop[age=2,half=lower] if block 1 -59 2 air"
+    assert(passes(mut rig, String(small)), "a pitcher crop under the box")
+    // Bone meal doesn't either.
+    stands(mut rig, 1)
+    rig.console("item replace entity Steve weapon.mainhand with bone_meal 4")
+    rig.tick()
+    uses(mut rig, 1, -60)
+    assert(passes(mut rig, String(small)), "bone meal on a pitcher crop under the box")
+    cleared(mut rig, 0)
+    rig.tick_n(2)
+    trace.push("growth at the edge")
+}
+
+// Water and a push go from one box into another of the same number, near it or far, and from out of
+// both into neither.
+fn joined(rig: mut Rig, trace: mut List<String>) {
+    for (a, b, crosses) in [(0, 0, false), (1, 2, false), (1, 0, false), (7, 7, true)] {
+        rig.console("fill -6 -60 -2 20 -55 12 air")
+        rig.console("fill -6 -61 -2 20 -61 12 stone")
+        says(mut rig, "plots {a} {b}", "plots")
+        rig.tick_n(2)
+        rig.console("fill -4 -60 1 14 -60 1 stone")
+        rig.console("fill -4 -60 3 14 -60 3 stone")
+        rig.console("setblock 5 -60 2 water")
+        rig.console("setblock -4 -60 2 water")
+        rig.console("setblock 6 -60 6 piston[facing=east]")
+        rig.console("setblock 7 -60 6 dirt")
+        rig.console("setblock 5 -60 6 redstone_block")
+        rig.console("setblock -2 -60 9 piston[facing=east]")
+        rig.console("setblock -1 -60 9 dirt")
+        rig.console("setblock -3 -60 9 redstone_block")
+        rig.tick_n(60)
+        let got = [passes(mut rig, String("if block 8 -60 2 water")), passes(mut rig, String("if block 8 -60 6 dirt")), passes(mut rig, String("if block 7 -60 2 water")), passes(mut rig, String("if block 0 -60 9 dirt"))]
+        assert(got == [crosses, crosses, true, false], "plots {a} {b}: {got}")
+        trace.push("plots {a} {b} {got}")
+    }
+    rig.console("fill -6 -60 -2 20 -55 12 air")
+}
+
+// What the player was shown over their hotbar since `command_packets` was last set.
+fn shown(rig: mut Rig) -> List<String> {
+    var out = List<String>()
+    if let packets = rig.clients[0].command_packets {
+        for (name, body) in packets {
+            if name != "system_chat" { continue }
+            var r = Reader.new(body.copy())
+            let said = ClientboundSystemChat.read(mut r)!
+            if said.overlay { out.push(said.content.to_json()) }
+        }
+    }
+    rig.clients[0].command_packets = none
+    return out
+}
+
+// What they're shown as they dig in the box and as they walk out of it.
+fn refused_twice(rig: mut Rig) -> List<String> {
+    stands(mut rig, 0)
+    rig.console("setblock 0 -60 2 dirt")
+    rig.tick_n(2)
+    rig.clients[0].command_packets = some([])
+    does(mut rig, Deed.Dig, 0)
+    var out = shown(mut rig)
+    assert(passes(mut rig, "if block 0 -60 2 dirt"))
+    rig.console("setblock 0 -60 2 air")
+    rig.console("tp Steve 9.5 -60 0.5 0 0")
+    rig.accept_pending(0)
+    rig.tick_n(2)
+    rig.clients[0].command_packets = some([])
+    step_to(mut rig, 10.5, -60.0, 0.5, true)
+    rig.tick_n(2)
+    rig.accept_pending(0)
+    out.extend(shown(mut rig))
+    return out
+}
+
+fn signs(rig: mut Rig, trace: mut List<String>) {
+    for (kind, want) in [(0, "\"red\""), (1, "keeper.no"), (6, ""), (7, "")] {
+        says(mut rig, "sign {kind}", "signed")
+        rig.tick_n(2)
+        let got = refused_twice(mut rig)
+        if want == "" { assert(got.is_empty() or got.all(|line| line == "\"\""), "sign {kind}: {got}") } else { assert(got.len() == 2 and got[0].contains(want) and got[0] == got[1], "sign {kind}: {got}") }
+        trace.extend(got)
+    }
+    // Those that can't be read change nothing.
+    says(mut rig, String("sign 0"), "signed")
+    for (kind, want) in [(2, "failed -14"), (3, "failed -14"), (4, "failed -1"), (5, "failed -14")] { says(mut rig, "sign {kind}", want) }
+    rig.tick_n(2)
+    let still = refused_twice(mut rig)
+    assert(still.len() == 2 and still[0].contains("\"red\"") and still[0].contains("\"bold\""), "{still}")
+    trace.extend(still)
+}
+
+// A list of nothing lets nobody do anything, and still does once it's read and set again.
+fn nothing(rig: mut Rig, trace: mut List<String>) {
+    says(mut rig, String("nobody"), "nobody")
+    for again in [false, true] {
+        if again { trace.push(answer_either(mut rig, String("again"))) }
+        stands(mut rig, 0)
+        cleared(mut rig, 0)
+        rig.console("item replace entity Steve weapon.mainhand with stone")
+        rig.tick_n(2)
+        does(mut rig, Deed.Floor, 0)
+        assert(passes(mut rig, String("if block 0 -60 2 air")), "a list of nothing, set again {again}")
+    }
+}
+
+// What a plugin reads is what it set, however often it sets that again, and never another's.
+fn reads(rig: mut Rig, trace: mut List<String>) {
+    says(mut rig, String("busy"), "filled")
+    rig.tick_n(2)
+    // Setting them again numbers their messages in the order they're now in, and then nothing moves.
+    let told = answer_either(mut rig, String("again"))
+    rig.tick_n(2)
+    let first = answer_either(mut rig, String("mine"))
+    let told_again = answer_either(mut rig, String("again"))
+    rig.tick_n(2)
+    let second = answer_either(mut rig, String("mine"))
+    assert(told == told_again, "{told}, then {told_again}")
+    assert(first == second and first.ends_with(" past 8 below -1 nowhere -3"), "{first}, then {second}")
+    assert(told == "2 2 8 15 p3 d68719476736 a137438953472 o4194304 m50 c0 '' true t0  not #minecraft:beds,keeper:lamp j65535; 0 7 p0 d5101708249137648 a0 o0 m3 c3 'No 0' false t9   j0; -3000000 3000000 p-5 d8589934592 a0 o0 m- c0 'No -3000000' false t0 minecraft:phantom,minecraft:bat  j0", told)
+    trace.push(first)
+    trace.push(told)
+    says(mut rig, String("crowd"), "crowded")
+    rig.tick_n(2)
+    says(mut rig, String("rows"), "5242904 in place")
+}
+
+// A door or a tall plant isn't put down where its upper half would be in the box.
+fn halves(rig: mut Rig, trace: mut List<String>) {
+    says(mut rig, String("roof"), "roofed")
+    for (held, comes) in [("oak_planks", true), ("oak_door", false), ("peony", false)] {
+        stands(mut rig, 0)
+        cleared(mut rig, 0)
+        rig.console("setblock 0 -61 2 grass_block")
+        rig.console("item replace entity Steve weapon.mainhand with {held}")
+        rig.tick_n(2)
+        does(mut rig, Deed.Floor, 0)
+        assert(passes(mut rig, "if block 0 -60 2 {held}") == comes, "{held} under the box")
+        trace.push("{held} {comes}")
+    }
+    cleared(mut rig, 0)
+}
+
+// Farmland with something put on it turns to dirt whatever a box says of its drying, also where another
+// box has a list.
+fn covered(rig: mut Rig) {
+    cleared(mut rig, 0)
+    says(mut rig, String("dry"), "dry")
+    rig.tick_n(2)
+    rig.console("setblock 0 -61 2 farmland[moisture=7]")
+    rig.console("setblock 0 -60 2 stone")
+    rig.tick_n(4)
+    assert(passes(mut rig, String("if block 0 -61 2 dirt")), "covered farmland in a box that keeps it from drying")
+    cleared(mut rig, 0)
+}
+
+// The world with the keeper's boxes, how often what's in it changed, and whether lists there are still to number.
+fn overworld_boxes(rig: Rig) -> (u64, bool) {
+    let d = rig.server.driver.value else panic("no plugins")
+    for (world, guards) in d.host.guards { if guards.value.owned("keeper") { return (d.host.protected_as(world), guards.value.unnumbered) } }
+    panic("no boxes")
+}
+
+// While another plugin sets boxes of its own each tick, here or in another world, this one's hold in
+// every tick, before its command and after it. Only the worlds it sets them in are looked at again.
+fn beside(rig: mut Rig) {
+    stands(mut rig, 0)
+    cleared(mut rig, 0)
+    says(mut rig, String("only -10 9 \"#minecraft:dirt\""), "only")
+    rig.tick_n(2)
+    rig.console("setblock 0 -60 2 dirt")
+    rig.tick_n(2)
+    for nether in [false, true] {
+        let (before, _) = overworld_boxes(rig)
+        for i in 0..12 {
+            let dig = packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 0, y: -60, z: 2 }, direction: 1u8, sequence: i }, State.Play)
+            let set = packet(ServerboundChatCommand { command: "beside {i} {nether}" }, State.Play)
+            for p in if i % 2 == 0 { [dig, set] } else { [set, dig] } { rig.send(0, p.copy()) }
+            rig.tick()
+        }
+        rig.tick_n(2)
+        assert(passes(mut rig, String("if block 0 -60 2 dirt")), "dug beside another plugin's boxes, nether {nether}")
+        let (after, unnumbered) = overworld_boxes(rig)
+        assert(after - before == if nether { 0u64 } else { 12u64 } and not unnumbered, "nether {nether}: {before}, then {after}, unnumbered {unnumbered}")
+    }
+    says(mut rig, String("beside -1 true"), "beside")
+    says(mut rig, String("beside -1 false"), "beside")
+    cleared(mut rig, 0)
+    rig.tick_n(2)
+}
+
+fn hostile(rig: mut Rig, trace: mut List<String>) {
+    let got = answer_either(mut rig, String("odd"))
+    assert(got == "-1 -1 -1 -1 -1 -1 -1 -1 ok -1 -1 -1 -1 -1 ok ok ok", got)
+    trace.push(got)
+    let long = answer_either(mut rig, String("long"))
+    assert(long == "ok -1 ok -1 ok -1 ok -1", long)
+    trace.push(long)
+    // A list is sent once however many boxes name it, and there's an end to how many there are.
+    for (line, want) in [("sizes 5000 true", "sized"), ("sizes 4096 false", "sized"), ("sizes 4097 false", "failed -1")] { says(mut rig, String(line), want) }
+}
+
+fn scene(rig: mut Rig) -> List<String> {
+    prepared(mut rig)
+    var trace = List<String>()
+    hostile(mut rig, mut trace)
+    all_as_wanted(mut rig, deeds(), mut trace)
+    all_as_wanted(mut rig, blasts(), mut trace)
+    joined(mut rig, mut trace)
+    halves(mut rig, mut trace)
+    covered(mut rig)
+    beside(mut rig)
+    signs(mut rig, mut trace)
+    nothing(mut rig, mut trace)
+    reads(mut rig, mut trace)
+    natural(mut rig, mut trace)
+    return trace
+}
+
+fn wasm_built(dir: String) -> bool { return exists("{dir}/plugins/keeper.wasm") }
+
+fn record(dir: String) {
+    let (started, _) = recorded_with_data(dir.copy(), trusted(), join(dir.copy(), "world"), wasm_built(dir), items: true)
+    var rig = started
+    _ = scene(mut rig)
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "inputs"), rig.server.take_log())!
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+fn replay(dir: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    var server = replayed_with_data(dir.copy(), trusted(), join(dir, "world-{workers}"), wasm_built(dir), items: true)
+    let report = server.replay_all()
+    assert(report.same() and report.compared > 0, report.to_string())
+    if let d = mut server.driver.value { d.host.shutdown() }
+}
+
+// `base` with its data packs in `packs`.
+fn with_packs(base: Vanilla, packs: String) -> Vanilla {
+    var v = base.copy()
+    v.world.packs_setup = some(Setup { datapacks: packs.copy(), make: false, safe: false, init: true, features: VANILLA_FEATURES, config: DataPacks { enabled: [String("vanilla")], disabled: [] } })
+    v.world.allow = some(AllowList.nothing())
+    return v
+}
+
+// A pack whose tag `test:kept` holds `block`, `item` and `entity`, one in each registry.
+fn write_tags(packs: String, block: str, item: str, entity: str) {
+    let dir = join(packs, "kept")
+    for (registry, name) in [("block", block), ("item", item), ("entity_type", entity)] {
+        make_dir_all(join(dir.copy(), "data/test/tags/{registry}"))!
+        write_text(join(dir.copy(), "data/test/tags/{registry}/kept.json"), "\{\"replace\":true,\"values\":[\"minecraft:{name}\"]\}")!
+    }
+    write_text(join(dir, "pack.mcmeta"), String(#"{"pack":{"description":"kept","min_format":129,"max_format":129}}"#))!
+}
+
+// A server on a new world with the boxes `guards` saved and the plugin loaded from a copy, as a
+// process loads each native library once.
+fn restarted(dir: String, name: str, guards: List<(String, GuardSet)>) -> Rig {
+    let copied = join(dir.copy(), "copied-{name}")
+    copy_dir_all(join(dir.copy(), "plugins"), join(copied.copy(), "plugins"))!
+    var rig = live(dir.copy(), name, plugin_host(copied, trusted(), wasm: wasm_built(dir)), guards)
+    prepared(mut rig)
+    return rig
+}
+
+fn live(dir: String, folder: str, host: own PluginHost, guards: List<(String, GuardSet)>) -> Rig {
+    let net = Net.new()!
+    let packs = join(dir.copy(), "packs")
+    let (vanilla, ready) = load_vanilla_data_for(host)
+    var server = open_server_on(with_packs(with_own_items(vanilla, ready), packs), Link.live(net), join(dir, String(folder)), true)
+    server.find_packs_at_start()
+    if not guards.is_empty() { server.set_world_state(WorldState { weather: Weather(), clocks: Clocks.new([]), borders: [], seeds: [], guards: [guards.copy()] }) }
+    server.install_plugins(ready)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+// Which of a dirt and a stone block dug, a stone and a plank block put down, and a cow and a pig hit
+// came to anything in the box at x 0.
+fn kept(rig: mut Rig) -> String {
+    var out = String()
+    for (held, make, deed, done) in [
+        ("air", "setblock 0 -60 2 dirt", Deed.Dig, "unless block 0 -60 2 dirt"), ("air", "setblock 0 -60 2 stone", Deed.Dig, "unless block 0 -60 2 stone"),
+        ("bricks", "", Deed.Floor, "if block 0 -60 2 bricks"), ("oak_planks", "", Deed.Floor, "if block 0 -60 2 oak_planks"),
+        ("air", "summon cow 0.5 -60 2.5 \{NoAI:1b\}", Deed.Hit, "unless entity @e[type=cow,nbt=\{Health:10.0f\}]"), ("air", "summon pig 0.5 -60 2.5 \{NoAI:1b\}", Deed.Hit, "unless entity @e[type=pig,nbt=\{Health:10.0f\}]"),
+    ] {
+        cleared(mut rig, 0)
+        rig.clients[0].seen.clear()
+        rig.console("item replace entity Steve weapon.mainhand with {held}")
+        if make != "" { rig.console(String(make)) }
+        rig.tick_n(4)
+        does(mut rig, deed, 0)
+        out.push_str(if passes(mut rig, String(done)) { "y" } else { "n" })
+        rig.console("kill @e[type=!player]")
+        rig.tick_n(12)
+    }
+    return out
+}
+
+// The boxes in what the server saves as it stops, which are one plugin's.
+fn saved(rig: mut Rig, dir: String, name: str) -> List<(String, GuardSet)> {
+    let world = join(dir, String(name))
+    let players = join(world.copy(), "players")
+    make_dir_all(players.copy())!
+    rig.server.open_saving(PlayerFiles { folder: players }, world.copy())
+    rig.tick_n(3)
+    rig.server.save_everything()
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+    var lines = List<Entry>()
+    let found = SavedFiles.at("{world}/dimensions/minecraft/overworld/data").load(guards_id(), mut lines) else panic("the boxes weren't saved")
+    var unread = List<String>()
+    let boxes = load_guards(found, mut unread)!
+    assert(lines.is_empty() and unread.is_empty() and boxes.len() == 1, "saved {boxes.len()}")
+    return boxes
+}
+
+// Not recorded: the world split into regions, tags a `/reload` changes, a reload of the plugin with
+// its boxes set, and a restart whose plugin sets none.
+fn split(dir: String) {
+    set_workers(case_workers())
+    let packs = join(dir.copy(), "packs")
+    make_dir_all(packs.copy())!
+    var rig = live(dir.copy(), "split", plugin_host(dir.copy(), trusted(), wasm: wasm_built(dir)), [])
+    prepared(mut rig)
+    var trace = List<String>()
+
+    // The tag isn't there yet, then is, then holds other things, and the boxes stay as they were set.
+    stands(mut rig, 0)
+    says(mut rig, String("only -10 9 \"#test:kept\""), "only")
+    rig.tick_n(2)
+    let before = kept(mut rig)
+    assert(before == "yyyyyy", "no tag: {before}")
+    for (block, item, entity, want) in [("dirt", "bricks", "cow", "nynyny"), ("stone", "oak_planks", "pig", "ynynyn")] {
+        write_tags(packs.copy(), block, item, entity)
+        // Another plugin sets its boxes right after.
+        rig.send(0, packet(ServerboundChatCommand { command: "beside 1 false" }, State.Play))
+        rig.console("reload")
+        rig.tick_n(3)
+        let got = kept(mut rig)
+        assert(got == want, "tagged {block}, {item} and {entity}: {got}, not {want}")
+    }
+
+    says(mut rig, String("plugin reload keeper"), "ready to reload")
+    let start = unsafe { Instant.now() }
+    while rig.server.driver.value!.host.reloading() {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "the reload never finished")
+        rig.tick()
+        rig.wait_step()
+    }
+    rig.tick_n(5)
+    let after = kept(mut rig)
+    assert(after == "ynynyn", "reloaded: {after}")
+
+    // Workers tick what the world does by itself, with someone far off.
+    rig.server.enable_live_actors()
+    let alex = rig.join("Alex")
+    rig.console("tp Alex 1024.5 -60 0.5")
+    rig.accept_pending(alex)
+    rig.tick_n(5)
+    assert(rig.server.live_actor_count() == 2, "the world didn't split")
+    beside(mut rig)
+    natural(mut rig, mut trace)
+
+    // Saved, and read again by a server whose plugin sets none.
+    says(mut rig, String("only -10 9 \"#test:kept\""), "only")
+    rig.tick_n(2)
+    let mine = answer_either(mut rig, String("mine"))
+    let boxes = saved(mut rig, dir.copy(), "saved")
+    var later = restarted(dir.copy(), "later", boxes)
+    // The plugin finds there what it left.
+    let found = answer_either(mut later, String("mine"))
+    assert(found == mine and found.contains(" past 8 "), "restarted: {found}, not {mine}")
+    // A rig starts with vanilla's tags alone.
+    later.console("reload")
+    stands(mut later, 0)
+    let again = kept(mut later)
+    assert(again == "ynynyn", "restarted: {again}")
+    // So is a styled message, and one that no server can read is none, with its box still there.
+    says(mut later, String("sign 0"), "signed")
+    var styled = saved(mut later, dir.copy(), "saved-again")
+    var signed = restarted(dir.copy(), "styled", styled)
+    let red = refused_twice(mut signed)
+    assert(red.len() == 2 and red[0].contains("\"red\""), "saved: {red}")
+    stopped(mut signed)
+    styled[0].1.messages = [GuardMessage.Component([10u8, 8u8, 0u8])]
+    var broken = restarted(dir.copy(), "broken", styled)
+    let silent = refused_twice(mut broken)
+    assert(silent.is_empty(), "broken: {silent}")
+    stopped(mut broken)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_TYPED_RECORD") {
+        record(dir)
+        return
+    }
+    if let dir = variable("CALCITE_TYPED_REPLAY") {
+        replay(dir)
+        return
+    }
+    if let dir = variable("CALCITE_TYPED_SPLIT") {
+        split(dir)
+        return
+    }
+    let prebuilt = variable("CALCITE_TYPED_FIXTURES")
+    let publish = "CALCITE_BUILD_TYPED_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["keeper", "neighbor"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            for (id, code) in [("keeper", KEEPER), ("neighbor", NEIGHBOR)] { assert(build_plugin(dir.copy(), id, String(code), CAPABILITIES, runtime == "wasm", "1.27"), "building {id} needs calx") }
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child("plugin_typed_boxes", "CALCITE_TYPED_RECORD", dir.copy(), true)
+        for workers in [1usize, 4usize] { run_child_on("plugin_typed_boxes", "CALCITE_TYPED_REPLAY", dir.copy(), workers, true) }
+        run_child_on("plugin_typed_boxes", "CALCITE_TYPED_SPLIT", dir.copy(), 4, true)
+        remove_dir_all(dir)!
+        println("{runtime} typed boxes, 1 and 4 worker replay, reloads, restart and split world")
+    }
+    println("ok")
+}

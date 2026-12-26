@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 26u
-#define CALCITE_V1_ABI_VERSION 0x1001au
-#define CALCITE_V1_FN_COUNT 427u
+#define CALCITE_V1_ABI_MINOR 27u
+#define CALCITE_V1_ABI_VERSION 0x1001bu
+#define CALCITE_V1_FN_COUNT 428u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2292,6 +2292,7 @@ typedef struct CalciteHostV1 {
     int32_t (*player_move_by)(void* host, uint64_t ctx, uint64_t player, const uint8_t* by_ptr, size_t by_len);
     int32_t (*inventory_set_virtual_interactive)(void* host, uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
     int32_t (*connection_resend_chunk)(void* host, uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);
+    int32_t (*world_guards_read)(void* host, uint64_t ctx, uint64_t world, int64_t from, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3502,8 +3503,22 @@ CALCITE_V1_IMPORT("world_changes_read") int32_t calcite_v1_world_changes_read(ui
  * spawning where other mobs may, 54 healing from food or in peaceful, and 55 growing hungry, these
  * for members too. Both 2 and 3 cover adding, moving, hurting and removing entities other than
  * players, and changing their data and items. An explosion a box refuses also leaves the item
- * frames, paintings, stands, vehicles and dropped items in it. Returns `bad_argument` for a
- * malformed box, a message too long to show or any other cause. (ID 260)
+ * frames, paintings, stands, vehicles and dropped items in it. A box with a list of types says all
+ * it says about those only, or about all but those, and leaves the rest to boxes below it. It may
+ * name 4 to 8, about the entity that blows up, which a bed or a respawn anchor hasn't got; 20,
+ * about the mob; 21, 22, 23 and 25, about the block that grows, spreads, dies or melts or what its
+ * place turns into; 24, about what forms; 33 and 52, about the mob; 35 and 40 to 42, about the
+ * entity; 36, about the block or entity broken; 37, about the block placed or changed, the entity
+ * put up or changed, or the item used where it has a part in it, which it hasn't in setting a
+ * repeater, picking berries or turning what's in an item frame; 38, 39, 43 and 44, about the
+ * block, or the entity opened; and 49, about the item. A name counts in every registry that has
+ * it, one that none has is about nothing, and a tag is what it holds after `/reload` too. Boxes
+ * with the same number are one place for what comes from outside. Returns `bad_argument` for a
+ * malformed box, a message too long to show or lists longer than they may be, and for any other
+ * cause, or one that is about no type in a box with a list of types. A message that is a text
+ * component fails as `player_send` does: with `bad_layout` for bytes that aren't NBT,
+ * `bad_argument` for one that isn't a component, and `wrong_phase` before the server can read one.
+ * (ID 260)
  */
 CALCITE_V1_IMPORT("world_guards_set") int32_t calcite_v1_world_guards_set(uint64_t ctx, uint64_t world, const uint8_t* boxes_ptr, size_t boxes_len);
 /* Queues an edit of any number of blocks, biomes and entities anywhere in a world. It starts with
@@ -4252,6 +4267,13 @@ CALCITE_V1_IMPORT("inventory_set_virtual_interactive") int32_t calcite_v1_invent
  * `stale_handle` for another connection. (ID 426)
  */
 CALCITE_V1_IMPORT("connection_resend_chunk") int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);
+/* The boxes this plugin guards in a world, such as those it finds there after a restart. It gives
+ * what holds now, so not what the same call has set, and never another plugin's. Put the pages
+ * together and `world_guards_set` takes them as they are. The boxes come highest priority first
+ * and otherwise as they were given, the members of each group by their UUIDs, and names with their
+ * namespace. A plugin with none there reads a set of no boxes. (ID 427)
+ */
+CALCITE_V1_IMPORT("world_guards_read") int32_t calcite_v1_world_guards_read(uint64_t ctx, uint64_t world, int64_t from, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

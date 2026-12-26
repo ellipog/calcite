@@ -102,6 +102,13 @@ pub fn all_fluids() -> u64 { return mask_of([CAUSE_WATER_FLOW, CAUSE_LAVA_FLOW, 
 /// plugin whose box it is changes what it likes.
 pub fn all_commanded() -> u64 { return mask_of([CAUSE_COMMAND, CAUSE_PLUGIN]) }
 
+/// What a box with `types` may name: explosions, which are about the entity that blew up, what mobs
+/// change, about the mob, what grows, spreads, decays, freezes or melts, about that block or what its
+/// place turns into, mobs spawning, and what players do to or with a block, an entity or an item.
+pub fn all_typed() -> u64 {
+    return all_explosions() | mask_of([CAUSE_MOB, CAUSE_GROWTH, CAUSE_SPREAD, CAUSE_DECAY, CAUSE_FREEZE, CAUSE_MELT, ACT_MOB_SPAWN, ACT_MONSTER_SPAWN, ACT_PLACED_HURT, ACT_BREAK, ACT_BUILD, ACT_USE, ACT_OPEN, ACT_USE_ENTITY, ACT_HURT_ANIMAL, ACT_HURT_MONSTER, ACT_TRAMPLE, ACT_STEP, ACT_WARP])
+}
+
 /// What a claim usually keeps from everyone but its members, the plates and monsters left out.
 pub fn all_player_acts() -> u64 { return mask_of([ACT_BREAK, ACT_BUILD, ACT_USE, ACT_OPEN, ACT_USE_ENTITY, ACT_HURT_ANIMAL, ACT_TRAMPLE]) }
 
@@ -285,12 +292,32 @@ pub struct Guard {
     pub corners: List<(i32, i32)> = []
     /// What a refused player reads above their hotbar, at most 65,535 bytes in Modified UTF-8.
     pub message: String = ""
+    /// The same with colors, translations and the rest, from `Text.component`, at most 64 KiB. It takes
+    /// the place of `message`.
+    pub text: List<u8> = []
     /// A number `player_boxes_changed` tells this plugin as a player goes in or out, or 0 for
     /// neither. Boxes may share one, and are then one place.
     pub tag: u32 = 0
     /// The entity types its `ACT_MOB_SPAWN` and `ACT_MONSTER_SPAWN` are about, as
-    /// "minecraft:phantom", or none for every mob.
+    /// "minecraft:phantom", or none for every mob. `types` does this for more than spawning.
     pub mobs: List<String> = []
+    /// The blocks, entity types and items all it says is about, or tags of them, as
+    /// "minecraft:enderman" or "#minecraft:beds", or `none` for everything. An empty list is about
+    /// nothing. `all_typed` has the causes such a box may name.
+    pub types: List<String>? = none
+    /// Whether it's about everything but `types`.
+    pub all_but: bool = false
+    /// Boxes with the same number are one place for `deny_from_outside`, so what moves between them
+    /// isn't from outside. At most 65,535, or 0 for none.
+    pub joined: u32 = 0
+}
+
+impl Guard {
+    /// The same box, about `types` only and with nothing in it yet but its place, priority, members,
+    /// message and joined boxes. For a rule on some blocks, entities or items beside the box's own.
+    pub fn about(self, types: List<String>, deny: u64 = 0, allow: u64 = 0) -> Guard {
+        return Guard { min: self.min, max: self.max, priority: self.priority, members: self.members, corners: self.corners.copy(), message: self.message.copy(), text: self.text.copy(), joined: self.joined, types: some(types.copy()), deny: deny, allow: allow }
+    }
 }
 
 /// The tags of the boxes a player went into and out of, from a `player_boxes_changed` event.
@@ -315,37 +342,39 @@ impl BoxesChanged {
 /// Replaces all of this plugin's guards in `world`, from the next tick, and saves them with it, so
 /// they hold from the first tick after a restart. `members` are the lists of
 /// players guards name, each shared by as many as name it, and nothing is refused the players of
-/// `exempt`.
+/// `exempt`. All their `mobs` and `types` hold at most 65,536 names together, and a list that several
+/// guards have counts once. It fails with `STATUS_BAD_ARGUMENT` for more.
 pub fn set_guards<C: TickCtx>(c: C, world: World, guards: List<Guard>, members: List<List<Uuid>> = [], exempt: List<Uuid> = []) ! AbiError {
     var b = List<u8>()
     if not guards.is_empty() {
         var corners = List<(i32, i32)>()
-        var said = List<String>()
-        var numbers = Map<String, i32>()
+        var said = List<(u32, List<u8>)>()
+        var numbers = Map<(u32, List<u8>), i32>()
         var rows = List<u8>()
-        var kinds = List<List<String>>()
+        var lists = NameLists()
+        // Those that `types` name come first, as a box can name only the first 4,096 there.
+        for g in guards {
+            if g.joined > 65535 or lists.about(g.types) > 4096 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        }
         rows.reserve(guards.len() * 80)
         for g in guards {
             let group = if let k = g.members { i32.wrap(k + 1) } else { 0 }
-            if g.message != "" and not numbers.contains(g.message) {
-                said.push(g.message.copy())
-                numbers.insert(g.message.copy(), i32.wrap(said.len()))
+            // The highest bit of its length tells a component.
+            let shown = if g.text.is_empty() { (0u32, g.message.to_bytes()) } else { (0x80000000u32, g.text.copy()) }
+            if not shown.1.is_empty() and not numbers.contains(shown) {
+                said.push(shown.copy())
+                numbers.insert(shown.copy(), i32.wrap(said.len()))
             }
-            let message = numbers.get(g.message) ?? 0
+            let message = numbers.get(shown) ?? 0
             for v in [g.min.x, g.min.y, g.min.z, g.max.x, g.max.y, g.max.z, g.priority, group, i32.wrap(corners.len()), i32.wrap(g.corners.len()), message, i32.wrap(g.tag)] { put_i32_le(mut rows, v) }
             for mask in [g.deny, g.allow, g.deny_from_outside] { put_u64_le(mut rows, mask) }
-            var list = 0
-            if not g.mobs.is_empty() {
-                list = i32.wrap(kinds.len()) + 1
-                for i in 0..kinds.len() { if kinds[i] == g.mobs { list = i32.wrap(i) + 1 } }
-                if usize.wrap(list) > kinds.len() { kinds.push(g.mobs.copy()) }
-            }
-            put_i32_le(mut rows, list)
-            put_i32_le(mut rows, 0)
+            let types = lists.about(g.types)
+            put_i32_le(mut rows, if g.mobs.is_empty() { 0 } else { lists.number(g.mobs) })
+            put_i32_le(mut rows, types | (if g.all_but and types != 0 { 32768 } else { 0 }) | i32.wrap(g.joined << 16))
             for at in g.corners { corners.push(at) }
         }
         let groups = members.len() + (if exempt.is_empty() { 0usize } else { 1usize })
-        for v in [guards.len(), groups, corners.len(), said.len(), if exempt.is_empty() { 0usize } else { groups }, kinds.len()] { put_i32_le(mut b, i32.wrap(v)) }
+        for v in [guards.len(), groups, corners.len(), said.len(), if exempt.is_empty() { 0usize } else { groups }, lists.all.len()] { put_i32_le(mut b, i32.wrap(v)) }
         b.extend(rows)
         for group in members { put_group(mut b, group) }
         if not exempt.is_empty() { put_group(mut b, exempt) }
@@ -353,11 +382,11 @@ pub fn set_guards<C: TickCtx>(c: C, world: World, guards: List<Guard>, members: 
             put_i32_le(mut b, x)
             put_i32_le(mut b, z)
         }
-        for message in said {
-            put_i32_le(mut b, i32.wrap(message.len()))
-            b.extend(message.to_bytes())
+        for (form, bytes) in said {
+            put_u32_le(mut b, u32.wrap(bytes.len()) | form)
+            b.extend(bytes)
         }
-        for list in kinds {
+        for list in lists.all {
             put_i32_le(mut b, i32.wrap(list.len()))
             for kind in list {
                 put_i32_le(mut b, i32.wrap(kind.len()))
@@ -366,6 +395,118 @@ pub fn set_guards<C: TickCtx>(c: C, world: World, guards: List<Guard>, members: 
         }
     }
     _ = try checked(abi.world_guards_set(c.tick_token(), world.raw, b))
+}
+
+/// A plugin's guards in a world, as `set_guards` takes them.
+pub struct Guards {
+    pub guards: List<Guard> = []
+    pub members: List<List<Uuid>> = []
+    pub exempt: List<Uuid> = []
+}
+
+/// This plugin's own guards in `world`, as they hold now, so not as this call has set them: those of
+/// the highest priority first, with names as "minecraft:dirt". Two boxes that shared a list of
+/// members still do.
+pub fn read_guards<C: TickCtx>(c: C, world: World) -> Guards ! AbiError {
+    var all = List<u8>()
+    loop {
+        var page = List<u8>()
+        _ = try checked(abi.world_guards_read(c.tick_token(), world.raw, i64.wrap(all.len()), mut page))
+        if page.len() < 8 { fail AbiError { code: STATUS_BAD_LAYOUT } }
+        all.extend(page[8..])
+        if page.len() == 8 or i64.wrap(all.len()) >= i64_le(page, 0) { break }
+    }
+    if all.len() < 24 { fail AbiError { code: STATUS_BAD_LAYOUT } }
+    var out = Guards {}
+    let count = usize.wrap(i32_le(all, 0))
+    var at = 24 + count * 80
+    if at > all.len() { fail AbiError { code: STATUS_BAD_LAYOUT } }
+    for _ in 0..i32_le(all, 4) {
+        let head = try slice(all, mut at, 8)
+        let ids = try slice(all, mut at, i32_le(head, 0) * 16)
+        var group = List<Uuid>()
+        for i in 0..ids.len() / 16 { group.push(Uuid { most: u64.wrap(i64_le(ids, i * 16)), least: u64.wrap(i64_le(ids, i * 16 + 8)) }) }
+        out.members.push(group)
+    }
+    var corners = List<(i32, i32)>()
+    let places = try slice(all, mut at, i32_le(all, 8) * 8)
+    for i in 0..places.len() / 8 { corners.push((i32_le(places, i * 8), i32_le(places, i * 8 + 4))) }
+    var said = List<(bool, List<u8>)>()
+    for _ in 0..i32_le(all, 12) {
+        let size = u32_le(try slice(all, mut at, 4), 0)
+        said.push((size >> 31 != 0, try slice(all, mut at, i32.wrap(size & 0x7FFFFFFF))))
+    }
+    var lists = List<List<String>>()
+    for _ in 0..i32_le(all, 20) {
+        let names = i32_le(try slice(all, mut at, 4), 0)
+        var list = List<String>()
+        for _ in 0..names { list.push(try text(all, mut at)) }
+        lists.push(list)
+    }
+    let exempt = i32_le(all, 16)
+    var shared = false
+    for i in 0..count {
+        let b = 24 + i * 80
+        var g = Guard {
+            min: BlockPos { x: i32_le(all, b), y: i32_le(all, b + 4), z: i32_le(all, b + 8) },
+            max: BlockPos { x: i32_le(all, b + 12), y: i32_le(all, b + 16), z: i32_le(all, b + 20) },
+            priority: i32_le(all, b + 24),
+            tag: u32_le(all, b + 44),
+            deny: u64.wrap(i64_le(all, b + 48)),
+            allow: u64.wrap(i64_le(all, b + 56)),
+            deny_from_outside: u64.wrap(i64_le(all, b + 64)),
+        }
+        let group = i32_le(all, b + 28)
+        if group > 0 { g.members = some(usize.wrap(group) - 1) }
+        shared = shared or (group > 0 and group == exempt)
+        let first = usize.wrap(i32_le(all, b + 32))
+        for k in first..first + usize.wrap(i32_le(all, b + 36)) { g.corners.push(corners[k]) }
+        let message = i32_le(all, b + 40)
+        if message > 0 {
+            let (styled, bytes) = said[usize.wrap(message) - 1].copy()
+            if styled { g.text = bytes } else { g.message = String.from_utf8(bytes) ?? String() }
+        }
+        let mobs = i32_le(all, b + 72)
+        if mobs > 0 { g.mobs = lists[usize.wrap(mobs) - 1].copy() }
+        let types = i32_le(all, b + 76)
+        if types & 0x7FFF != 0 { g.types = some(lists[usize.wrap(types & 0x7FFF) - 1].copy()) }
+        g.all_but = types & 0x8000 != 0
+        g.joined = u32.wrap(types) >> 16
+        out.guards.push(g)
+    }
+    if exempt > 0 {
+        out.exempt = out.members[usize.wrap(exempt) - 1].copy()
+        // `set_guards` adds it back.
+        if usize.wrap(exempt) == out.members.len() and not shared { _ = out.members.pop() }
+    }
+    return out
+}
+
+// The lists of names that boxes share, each once.
+struct NameLists {
+    all: List<List<String>> = []
+    numbers: Map<String, i32> = Map<String, i32>()
+    last: i32 = 0
+}
+
+impl NameLists {
+    // What a box about `types` names, 0 for everything.
+    fn about(mut self, types: List<String>?) -> i32 { return if let names = types { self.number(names) } else { 0 } }
+
+    // Which of them `names` is, counted from 1.
+    fn number(mut self, names: List<String>) -> i32 {
+        // Boxes that share a list mostly come one after another.
+        if self.last > 0 and self.all[usize.wrap(self.last) - 1] == names { return self.last }
+        let key = "{names.len()} {names.join("\n")}"
+        if let known = self.numbers.get(key) {
+            self.last = known
+            return known
+        }
+        self.all.push(names.copy())
+        self.last = i32.wrap(self.all.len())
+        self.numbers.insert(key, self.last)
+        return self.last
+    }
 }
 
 fn put_group(out: mut List<u8>, players: List<Uuid>) {
