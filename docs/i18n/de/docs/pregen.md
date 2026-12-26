@@ -55,7 +55,7 @@ Aufgaben überstehen Neustarts und Abstürze. Calcite speichert den Fortschritt 
 
 Spieler haben Vorrang. Während in der Dimension Chunks für einen Spieler geladen werden, etwa beim Beitritt oder beim Erkunden neuer Gebiete, beginnt die Aufgabe keine neuen Chunks. In der englischen Fortschrittsanzeige steht dann `giving way to players`. Sobald die Chunks des Spielers geladen sind, geht es weiter. Auf unserem Testrechner hatte ein echter Client mit Sichtweite 32 beim Beitritt ohne Vorgenerierung nach 2,8 s bereits 90 % seiner Chunks erhalten. Mit laufender Vorgenerierung dauerte es 3,5 bis 3,7 s.
 
-Ein vorgenerierter Chunk ist identisch mit dem Chunk, der beim Erkunden durch einen Spieler entstanden wäre.
+Ein vorgenerierter Chunk ist der Chunk, der beim Erkunden durch einen Spieler entstanden wäre, abgesehen von Einzelheiten wie Erzen und Granitflecken. Diese hängen wie bei Vanilla von der Reihenfolge ab, in der Chunks generiert werden. Sie können sich dort unterscheiden, wo zwei Vorgenerierungen aneinandergrenzen oder eine neu gestartet wurde.
 
 Auf unserem Testrechner generieren 32 Threads in der Oberwelt einer neuen Welt rund 2.000 Chunks pro Sekunde. Bei einem Radius von 2.000 Blöcken sind das 62.500 Chunks in 31 Sekunden. Der Server belegt dabei höchstens 764 MB. Die Vorgenerierung läuft so schnell, wie Calcite Chunks generieren kann. Mehr Kerne beschleunigen sie also. Mit `chunk-workers` in calcite.properties legst du die Anzahl der Threads für die Chunk-Generierung fest.
 

@@ -13,6 +13,8 @@ description: Calcite 的 Docker 镜像、Docker Compose、Pterodactyl 与 Pelica
 docker run -d -it --name calcite -p 25565:25565 -v calcite-data:/data -e EULA=true --stop-timeout 60 ghcr.io/ellipog/calcite:nightly
 ```
 
+这是最新的每夜构建。要使用最新的稳定版，请改用 `ghcr.io/ellipog/calcite:latest`。如果比起最新功能，你更想要一个一段时间以来只做过修复的版本，稳定版更适合你（[每夜构建与稳定版](start.md#nightlies-and-stable-releases)）。
+
 `EULA=true` 表示接受 [Minecraft EULA](https://aka.ms/MinecraftEULA)。不设置 `EULA=true` 时，服务端会读取 `eula.txt`。如果你还没有在其中接受 EULA，服务端会提示你接受并停止。首次启动会从 Mojang 下载原版数据，因此比之后的启动更慢。
 
 停止服务端：
@@ -28,12 +30,15 @@ docker stop -t 60 calcite
 | 标签 | 含义 |
 | --- | --- |
 | `nightly` | 跟随 `main` 上最新发布的每夜构建 |
-| `nightly-2026-12-13`、`nightly-2026-12-17` | 某个特定的 Calcite 版本 |
+| `nightly-2026-12-13`、`nightly-2026-12-17` | 某一个每夜构建 |
+| `latest` | 跟随最新的稳定版 |
+| `1.0` | 跟随版本号以 1.0 开头的最新稳定版 |
+| `1.0.0` | 某一个稳定版 |
 | `sha-<commit>` | 某个 Calcite 提交的构建，取提交的前 7 位十六进制，如 `sha-fb7e603` |
 
-在不支持 x86-64-v3（包括 AVX2）的 x86-64 主机上，请使用 `ghcr.io/ellipog/calcite:nightly-legacy` 或带日期的标签，如 `nightly-2026-12-16-legacy`。`-legacy` 变体仅支持 AMD64，并且只为提供 Legacy（`x86-64-v2`）归档的版本发布。
+在不支持 x86-64-v3（包括 AVX2）的 x86-64 主机上，请在标签后加上 `-legacy`，例如 `ghcr.io/ellipog/calcite:nightly-legacy`、`latest-legacy` 或 `nightly-2026-12-16-legacy`。`-legacy` 变体仅支持 AMD64，并且只为提供 Legacy（`x86-64-v2`）归档的版本发布。
 
-没有 `latest` 标签。在有玩家的服务器上请使用带日期的标签。如果需要完全相同的镜像，请固定镜像摘要，例如 `ghcr.io/ellipog/calcite@sha256:<digest>`。每夜构建只通过了 Calcite 自己的测试，换用新构建前请先备份世界。
+在有玩家的服务器上，请使用固定指向某个构建的标签，例如带日期的标签或 `1.0.0`，这样由你决定何时更换。如果需要完全相同的镜像，请固定镜像摘要，例如 `ghcr.io/ellipog/calcite@sha256:<digest>`。换用新构建前请先备份世界。稳定版可能比你之前运行的每夜构建更旧，因而可能无法读取该每夜构建保存的全部内容。如果世界上次是用更新的构建打开的，服务端会发出警告。
 
 更新时，停止并删除容器，再用新标签和同一个卷重新创建：
 
@@ -151,10 +156,12 @@ docker compose down
 
 在面板的管理区导入（Pterodactyl：Nests、Import Egg；Pelican：Eggs、Import），然后用它创建服务器。服务器运行在 `ghcr.io/ellipog/calcite-runtime:bookworm` 中，安装时从 GitHub Releases 下载 Calcite。
 
+1.0 之前导入的 egg 不认识稳定版，用 `CALCITE_BUILD=release` 安装会失败。请先导入新的 egg 覆盖它。
+
 | 变量 | 默认值 | 作用 |
 | --- | --- | --- |
 | `MINECRAFT_VERSION` | `latest` | `latest` 安装 `main` 上最新的每夜构建。填写 Calcite 有构建的 Minecraft 版本（如 `26.3`）则安装该版本最新的构建。填写没有构建的版本时，安装会失败并列出现有的版本 |
-| `CALCITE_BUILD` | `latest` | 填写版本标签（如 `nightly-2026-12-13` 或 `nightly-26.3`）则安装该版本，不论 `MINECRAFT_VERSION` 是什么。`latest` 表示由 `MINECRAFT_VERSION` 决定 |
+| `CALCITE_BUILD` | `latest` | 填写标签（如 `1.0.0`、`nightly-2026-12-13` 或 `nightly-26.3`）则安装该构建，不论 `MINECRAFT_VERSION` 是什么。`release` 安装最新的稳定版。`latest` 表示由 `MINECRAFT_VERSION` 决定 |
 | `CALCITE_CPU` | `auto` | 在 x86-64 上，`auto` 检查是否支持 x86-64-v3，不支持时选择 Legacy。`standard` 强制使用 x86-64-v3，`legacy` 强制使用 x86-64-v2。此设置不影响 ARM64 |
 
 修改 `CALCITE_CPU` 后请重新安装。如果所选版本没有 Legacy 归档（如较旧的 26.3 构建），请选择提供该归档的版本，或仅在支持 x86-64-v3 的主机上使用 `standard`。
@@ -180,11 +187,11 @@ auto-update=off
 
 ### 面板上的自动更新 {#auto-update-on-a-panel}
 
-面板上的自动更新默认关闭，因为 egg 通过重新安装来更新。要开启它，在 `calcite.properties` 中设置 `auto-update=apply` 并重启服务器。之后 Calcite 会下载其 Minecraft 版本最新的构建，校验 SHA-256，把旧程序和 `libwasmtime.so` 保存为 `calcite.prev` 和 `libwasmtime.so.prev`，并热重启到新程序。`auto-update=check` 只会在控制台提示有新构建。26.3 的构建没有自动更新。
+面板上的自动更新默认关闭，因为 egg 通过重新安装来更新。要开启它，在 `calcite.properties` 中设置 `auto-update=apply` 并重启服务器。之后 Calcite 会下载其 Minecraft 版本最新的每夜构建（如果运行的是稳定版，则为最新的稳定版），校验 SHA-256，把旧程序和 `libwasmtime.so` 保存为 `calcite.prev` 和 `libwasmtime.so.prev`，并热重启到新程序。`auto-update=check` 只会在控制台提示有新构建。26.3 的构建没有自动更新。
 
 - 在控制台输入 `update check` 可查看正在运行的构建。`.calcite-build` 保留安装时写入的标签，因此更新后它记录的是较旧的构建。
 - 更新会替换 `calcite` 和 `libwasmtime.so`。重新安装还会替换声明文件。
-- 重新安装会安装 `MINECRAFT_VERSION` 和 `CALCITE_BUILD` 选定的版本。请让 `CALCITE_BUILD` 保持为 `latest`，否则重新安装会回到它指定的版本。
+- 重新安装会安装 `MINECRAFT_VERSION` 和 `CALCITE_BUILD` 选定的版本。请让 `CALCITE_BUILD` 保持为 `latest` 或 `release`，否则重新安装会回到它指定的构建。
 
 ## 限制 {#limits}
 

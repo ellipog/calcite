@@ -14,7 +14,7 @@ Calcite ist ein Server für Minecraft: Java Edition 26.4.1, von Grund auf in [Ca
 ## Was schon funktioniert
 
 - **Überlebensmodus:** Mobs, Kämpfe, Redstone, Landwirtschaft, Handel, Verzauberungen, Überfälle, der Nether, das Ende und die Bosse funktionieren wie in Vanilla.
-- **Welten:** Mit demselben Seed entsteht dasselbe Gelände wie in Vanilla. Du kannst eine Welt von Vanilla zu Calcite und wieder zurück übertragen.
+- **Welten:** Mit demselben Seed entsteht dasselbe Gelände wie in Vanilla. Du kannst eine Welt [von Vanilla zu Calcite und wieder zurück übertragen](https://calcitemc.com/de/docs/vanilla#moving-a-world). Sichere sie vorher.
 - **Befehle und Datenpakete:** Calcite unterstützt die Vanilla-Befehle und Datenpakete mit Funktionen, Rezepten, Beutetabellen und Weltgenerierung.
 - **Konten und Chat:** Online-Modus mit Mojang-Konten, signierter Chat und Velocity-Proxys.
 - **Neustarts:** Unter Linux und macOS bleiben die Spieler verbunden, während der Server neu startet oder auf einen neuen Build wechselt.
@@ -24,10 +24,9 @@ Calcite ist ein Server für Minecraft: Java Edition 26.4.1, von Grund auf in [Ca
 
 ## Einschränkungen
 
-- **Es gibt noch keine stabile Version**, nur Nightly-Builds. Sichere deine Welt, bevor du sie mit einem solchen Build öffnest.
-- **Ein einziger Thread aktualisiert alle Entitäten pro Tick**, genau wie in Vanilla. Andere Threads generieren, beleuchten, laden und speichern Chunks und übernehmen das Kodieren und Komprimieren von Paketen. Stehen mindestens drei Prozessoren zur Verfügung und sind die Spieler weit genug voneinander entfernt, übernehmen andere Threads auch das natürliche Spawnen, zufällige Ticks, Regen und Schnee.
+- **Ein einziger Thread aktualisiert alle Entitäten pro Tick**, genau wie in Vanilla. Andere Threads generieren, beleuchten, laden und speichern Chunks und übernehmen das Kodieren und Komprimieren von Paketen. Stehen mindestens drei Prozessoren zur Verfügung und sind die Spieler weit genug voneinander entfernt, übernehmen andere Threads auch das natürliche Spawnen, zufällige Ticks, Regen und Schnee. Mit [`parallel-regions=false`](https://calcitemc.com/de/docs/configuration#multithreading) bleiben auch diese vier auf einem Thread.
 - **Plugins und Mods für andere Server laufen nicht auf Calcite.** Das gilt unter anderem für Plugins für Bukkit, Spigot und Paper sowie für Mods für Fabric, Forge und NeoForge.
-- **Die Plugin-API ist noch in Arbeit.** Einige Ereignisse und Funktionen [sind noch nicht verfügbar](https://calcitemc.com/de/docs/host-api#status). Bis zur ersten Veröffentlichung können weitere hinzukommen.
+- **Einige Ereignisse und Funktionen der Plugin-API [sind noch nicht verfügbar](https://calcitemc.com/de/docs/host-api#status).** Ein Plugin für Calcite 1.0 funktioniert in jeder Version 1.x weiter.
 - **Unter Windows** müssen sich alle Spieler nach einem Neustart erneut verbinden. Nach einem Absturz musst du den Server selbst wieder starten.
 
 ## Einen Server einrichten
@@ -45,6 +44,18 @@ Unter Linux:
 ```sh
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
+
+Das Installationsprogramm verwendet Nightly-Builds, wenn du keine stabilen Versionen auswählst. Ein Nightly-Build entsteht jede Nacht aus den neuesten Änderungen. Eine stabile Version passt zu dir, wenn dir ein Build, der eine Zeit lang nur Fehlerbehebungen erhalten hat, lieber ist als die neuesten Funktionen. Du wählst sie unter Windows mit `-Release` und unter Linux mit `--release`:
+
+```powershell
+& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release
+```
+
+```sh
+curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
+```
+
+Ein Server kann später [zwischen beiden wechseln](https://calcitemc.com/de/docs/start#nightlies-and-stable-releases).
 
 Wie andere deinem Server beitreten, erfährst du unter [Mit Freunden spielen](de/docs/guide/friends.md). Wenn du den Server von Hand einrichten möchtest, folge den Schritten unten.
 
@@ -78,6 +89,8 @@ docker run -d -it --name calcite -p 25565:25565 \
   -v calcite-data:/data -e EULA=true --stop-timeout 60 \
   ghcr.io/ellipog/calcite:nightly
 ```
+
+Damit bekommst du den neuesten Nightly-Build. Für die neueste stabile Version lade von `https://calcitemc.com/download/archive/release/` statt von `https://calcitemc.com/download/archive/` herunter oder verwende das Docker-Image `ghcr.io/ellipog/calcite:latest`.
 
 Beim ersten Start lädt der Server einige Megabyte Spieldaten von Mojang herunter und erstellt eine neue Welt. Sobald der Server bereit ist, siehst du die folgende Meldung (hier auf Englisch) und kannst dich über `localhost` verbinden:
 

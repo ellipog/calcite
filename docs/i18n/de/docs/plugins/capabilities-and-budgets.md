@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 Standardmäßig (`require-trusted-plugins=false`) erhält das Plugin jede bekannte Berechtigung aus `plugin.toml`, sofern sie nicht unter `deny` in `plugins/capabilities.toml` steht. Erteilt Calcite beim Start automatisch Berechtigungen, die über die neun Basisberechtigungen hinausgehen und die du noch nicht selbst erteilt hast, führt es sie im Protokoll auf.
 
-Mit `require-trusted-plugins=true` in `calcite.properties` aktivierst du den strengen Modus. Dann erhält ein Plugin 9 der 32 Berechtigungen auf Anfrage. Die übrigen 23 musst du in `plugins/capabilities.toml` selbst erteilen. Mit `deny` entziehst du eine Berechtigung.
+Mit `require-trusted-plugins=true` in `calcite.properties` aktivierst du den strengen Modus. Dann erhält ein Plugin 9 der 33 Berechtigungen auf Anfrage. Die übrigen 24 musst du in `plugins/capabilities.toml` selbst erteilen. Mit `deny` entziehst du eine Berechtigung.
 
 ```toml
 [plugins.notes]
@@ -49,7 +49,7 @@ Auch wenn einem Plugin eine angeforderte Berechtigung fehlt, lädt der Server es
 
 Sobald das Tick-Budget eines Plugins aufgebraucht ist, überspringt der Server dessen weitere Aufrufe im selben Tick. Das zählt nicht als Fehler. Nachrichten und einmalige Aufgaben gehen dabei nicht verloren. Sie [warten bis zum nächsten Tick](tasks-and-messages.md#messages).
 
-Für den Tick selbst setzt der Server unabhängig vom Plugin-Budget eine Frist. Befehle über die Konsole oder RCON laufen auch dann, wenn der Tick schon im Verzug ist. Bricht der Host wegen dieser Frist einen Aufruf ab, bevor das Plugin sein Budget ausgeschöpft hat, verwirft er die ausstehenden Änderungen des Aufrufs. Der Abbruch zählt nicht als Fehler und deaktiviert das Plugin auch nicht. Bei der Wiedergabe endet der Aufruf an der aufgezeichneten Stelle.
+Für den Tick selbst setzt der Server unabhängig vom Plugin-Budget eine Frist. Befehle über die Konsole oder RCON laufen auch dann, wenn der Tick schon im Verzug ist. Bricht der Host wegen dieser Frist einen Aufruf ab, bevor das Plugin sein Budget ausgeschöpft hat, verwirft er die ausstehenden Änderungen des Aufrufs. Der Abbruch zählt nicht als Fehler und deaktiviert das Plugin auch nicht. Bei der Wiedergabe endet der Aufruf an der aufgezeichneten Stelle. Auf einem Server, der nicht hinterherkommt, bleibt Plugins trotzdem das erste Zehntel jedes Ticks, also 5 ms bei 20 Ticks pro Sekunde. Für Handler eines Ereignisses, das sie abbrechen können, gilt die Frist nicht. Der Server ruft sie auch in einem verspäteten Tick auf, `Observe`-Handler dagegen nicht. Das eigene Budget des Plugins zählt weiterhin. Ist es aufgebraucht, werden seine Handler übersprungen. Was sie hätten abbrechen können, geschieht dann, außer ein Paket eines Spielers hat es ausgelöst.
 
 Die Standardwerte legst du mit `plugin-tick-budget-ms` (1 bis 1000) und `plugin-worldgen-budget-ms` (1 bis 60000) in `calcite.properties` fest. Für einzelne Plugins kannst du in `plugins/capabilities.toml` mit `tick-budget-ms` bis zu 60000 ms und mit `worldgen-budget-ms` bis zu 600000 ms einstellen.
 

@@ -1,11 +1,11 @@
 ---
 title: Erste Schritte
-description: Lade einen Nightly-Build herunter oder kompiliere Calcite selbst. Starte dann deinen Server und tritt ihm in Minecraft bei.
+description: Installiere einen Nightly-Build oder eine stabile Version oder kompiliere Calcite selbst. Starte dann deinen Server und tritt ihm in Minecraft bei.
 ---
 
 # Erste Schritte
 
-Für Calcite gibt es noch keine stabile Version. Du kannst einen Nightly-Build herunterladen oder Calcite selbst aus dem Quellcode kompilieren. Sobald Calx installiert ist, reicht dafür ein einziger Befehl.
+Installiere einen [Nightly-Build oder eine stabile Version](#nightlies-and-stable-releases) oder kompiliere Calcite selbst aus dem Quellcode. Sobald Calx installiert ist, reicht dafür ein einziger Befehl.
 
 ## Mit einem Befehl installieren {#install-it-with-one-command}
 
@@ -21,7 +21,19 @@ Gib unter Linux diesen Befehl im Terminal ein:
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
 
-Das Installationsprogramm lädt den neuesten Nightly-Build für deinen Prozessor herunter und prüft die SHA-256-Prüfsumme. Es fragt dich nach dem Installationsordner, dem Servernamen und deinem Minecraft-Namen. Du legst fest, wer beitreten darf, und entscheidest, ob du der Minecraft-EULA zustimmst. Mit der Eingabetaste übernimmst du den jeweiligen Vorschlag. Wenn du weitere Einstellungen vornehmen möchtest, kannst du auch Spielmodus, Schwierigkeit, Welttyp, Seed, Spielerlimit, Sichtweite und Port festlegen. Belegt ein anderer Server bereits Port 25565, schlägt das Programm den nächsten freien Port vor. Am Ende zeigt es dir die Serveradresse an oder erklärt, warum der Server nicht starten konnte. Die Leiste unten im Serverfenster gehört zu [`console-dashboard`](console.md#the-dashboard). Wie andere deinen Server erreichen, erfährst du unter [Mit Freunden spielen](friends.md).
+Damit bekommst du den neuesten Nightly-Build. Für die neueste stabile Version ergänzt du unter Windows `-Release` und unter Linux `--release`:
+
+```powershell
+& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release
+```
+
+```sh
+curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
+```
+
+Eine stabile Version passt zu dir, wenn dir ein Build, der eine Zeit lang nur Fehlerbehebungen erhalten hat, lieber ist als die neuesten Funktionen. Unter [Nightly-Builds und stabile Versionen](#nightlies-and-stable-releases) erfährst du, wie du später wechselst.
+
+Das Installationsprogramm lädt den Build für deinen Prozessor herunter und prüft die SHA-256-Prüfsumme. Es fragt dich nach dem Installationsordner, nach Nightly-Builds oder stabilen Versionen, dem Servernamen und deinem Minecraft-Namen. Du legst fest, wer beitreten darf, und entscheidest, ob du der Minecraft-EULA zustimmst. Mit der Eingabetaste übernimmst du den jeweiligen Vorschlag. Wenn du weitere Einstellungen vornehmen möchtest, kannst du auch Spielmodus, Schwierigkeit, Welttyp, Seed, Spielerlimit, Sichtweite und Port festlegen. Belegt ein anderer Server bereits Port 25565, schlägt das Programm den nächsten freien Port vor. Am Ende zeigt es dir die Serveradresse an oder erklärt, warum der Server nicht starten konnte. Die Leiste unten im Serverfenster gehört zu [`console-dashboard`](console.md#the-dashboard). Wie andere deinen Server erreichen, erfährst du unter [Mit Freunden spielen](friends.md).
 
 - Unter Windows landet der Server im Ordner `calcite` in deinem Benutzerverzeichnis. Auf dem Desktop und im Startmenü findest du jeweils eine Verknüpfung. Du brauchst keine Administratorrechte.
 - Unter Linux liegt der Server in `~/calcite`. Mit systemd kann er im Hintergrund laufen und beim Hochfahren automatisch starten. Mit `~/calcite/manage` startest und stoppst du ihn, verfolgst das Log und führst Konsolenbefehle aus. Installierst du ihn als root, erhält er ein eigenes Benutzerkonto namens `calcite` und einen Systemdienst. Die Dateien liegen dann in `/opt/calcite` und der Befehl lautet `sudo /usr/local/bin/calcite`.
@@ -46,15 +58,41 @@ Zum Deinstallieren führst du unter Linux `~/calcite/manage uninstall` aus. Hast
 
 Auf beiden Systemen wirst du gefragt, ob du auch die Welt, Einstellungen und Plugins löschen möchtest. Sie bleiben erhalten, solange du nicht `delete` eingibst.
 
+## Nightly-Builds und stabile Versionen {#nightlies-and-stable-releases}
+
+- **Ein Nightly-Build** entsteht jede Nacht aus dem neuesten Commit auf `main`, der alle Tests bestanden hat. Er enthält die neuesten Funktionen und Fehlerbehebungen, trägt das Datum im Namen, etwa `nightly-2026-12-24`, und bleibt 30 Tage lang verfügbar.
+- **Eine stabile Version** hat eine Versionsnummer, etwa Calcite 1.0.0. Versionen, die mit denselben zwei Zahlen beginnen, etwa 1.0.1, ergänzen nur Fehlerbehebungen.
+
+Neue stabile Versionen erscheinen samstags. Eine Woche zuvor werden sie von `main` abgezweigt und erhalten in dieser Woche nur Fehlerbehebungen. Eine Version wie 1.0.1 erscheint zwischendurch nur bei einem Absturz, Datenverlust oder einer Sicherheitslücke und nur für die neueste stabile Version.
+
+Für eine neue Minecraft-Version gibt es zuerst einen Nightly-Build, meist innerhalb weniger Stunden. Die stabile Version folgt ein paar Tage später an einem beliebigen Wochentag, sobald Calcite der neuen Version entspricht, alte Welten sauber aktualisiert werden und der Nightly-Build zwei bis drei Tage lang ohne Absturz oder verlorene Welt im Einsatz war. Die letzte stabile Version für die alte Minecraft-Version kannst du weiterhin herunterladen, sie erhält aber keine Updates mehr.
+
+`update` und automatische Updates holen auf einem Nightly-Build neuere Nightly-Builds und auf einer stabilen Version neuere stabile Versionen. Um einen Server von Nightly-Builds auf stabile Versionen umzustellen, sichere seine Welt. Gib dann Folgendes in der Konsole oder als Operator mit Stufe 4 im Spiel ein:
+
+```text
+update channel release
+update
+```
+
+Mit `update channel nightly` kehrst du zu Nightly-Builds zurück. `update channel` zeigt, welchen Builds der Server folgt. Der Wechsel allein installiert nichts, das übernimmt `update`. Die Einstellung heißt `update-channel` und steht in `calcite.properties` ([Updates und Upgrades](configuration.md#updates-and-upgrades)).
+
+- Ein Nightly-Build aus der Zeit vor 1.0 kennt noch keine stabilen Versionen. Gib zuerst `update` ein, um einen neueren Nightly-Build zu bekommen.
+- Ein Nightly-Build enthält oft Änderungen, die noch in keiner stabilen Version stecken. `update` meldet das dann und installiert nichts. Der Server erhält die erste stabile Version, die alle diese Änderungen enthält.
+- `update --force` installiert trotzdem die neueste stabile Version. Dieser Build ist älter als der Nightly-Build und kann möglicherweise nicht alles lesen, was dieser gespeichert hat. Der Server warnt dich, wenn eine Welt zuletzt mit einem neueren Build geöffnet war.
+
+Einen bestimmten Build wählst du mit `update 1.0.0` oder `update nightly-2026-12-24`. Beim Installationsprogramm verwendest du `--build 1.0.0` und `-Build 1.0.0`. Für Docker und Hosting-Panels gibt es dafür [Tags](docker.md#tags) und [Variablen](docker.md#pterodactyl-and-pelican).
+
 ## Einen Nightly-Build herunterladen {#download-a-nightly}
 
-Jede Nacht entstehen aus dem neuesten Commit auf `main`, der alle Tests bestanden hat, Builds für Windows, Linux und macOS (x86-64 und ARM64). Jede Vorabversion trägt ein Datum (`nightly-YYYY-MM-DD`), hat ein automatisch erstelltes Änderungsprotokoll und bleibt 30 Tage lang verfügbar. Auf [calcitemc.com/download](https://calcitemc.com/de/download) findest du den aktuellen Build und seine Vorgänger. Bei [GitHub Releases](https://github.com/ellipog/calcite/releases) stehen zu jeder Version der Commit, das Änderungsprotokoll und die Prüfsummen. Über die folgenden festen Adressen bekommst du immer den neuesten Nightly-Build:
+Jede Nacht entstehen aus dem neuesten Commit auf `main`, der alle Tests bestanden hat, Builds für Windows, Linux und macOS (x86-64 und ARM64). Jede Vorabversion trägt ein Datum (`nightly-YYYY-MM-DD`), hat ein automatisch erstelltes Änderungsprotokoll und bleibt 30 Tage lang verfügbar. Auf [calcitemc.com/download](https://calcitemc.com/de/download) findest du die letzten Nightly-Builds und die stabilen Versionen. Bei [GitHub Releases](https://github.com/ellipog/calcite/releases) stehen zu jedem Build der Commit, das Änderungsprotokoll und die Prüfsummen. Über die folgenden festen Adressen bekommst du immer den neuesten Nightly-Build:
 
 - [Windows (x86-64)](https://calcitemc.com/download/archive/calcite-windows-x64.zip)
 - [Windows (ARM64)](https://calcitemc.com/download/archive/calcite-windows-arm64.zip)
 - [Linux (x86-64)](https://calcitemc.com/download/archive/calcite-linux-x64.tar.gz)
 - [Linux (ARM64)](https://calcitemc.com/download/archive/calcite-linux-arm64.tar.gz)
 - [macOS (Apple Silicon)](https://calcitemc.com/download/archive/calcite-macos-arm64.tar.gz)
+
+Die neueste stabile Version liegt unter `release/`, etwa <https://calcitemc.com/download/archive/release/calcite-linux-x64.tar.gz>. Einen bestimmten Build findest du unter seinem Tag, etwa <https://calcitemc.com/download/archive/v1.0.0/calcite-linux-x64.tar.gz>. Die Dateien heißen gleich.
 
 Die oben aufgeführten x86-64-Builds setzen einen Prozessor mit AVX2 voraus (x86-64-v3, ab Intel Haswell von 2013 oder AMD Excavator von 2015). Auf älteren Prozessoren, etwa in einem Notebook mit Ivy Bridge, brechen sie sofort wegen eines ungültigen Maschinenbefehls ab. Verwende dann den Legacy-Build für x86-64-v2:
 
@@ -63,7 +101,7 @@ Die oben aufgeführten x86-64-Builds setzen einen Prozessor mit AVX2 voraus (x86
 
 Unter Linux gibt `grep -c avx2 /proc/cpuinfo` auf einem Prozessor ohne AVX2 den Wert `0` aus. Auf einem Legacy-Server installieren `update` und `upgrade` ausschließlich Legacy-Builds.
 
-Ein Nightly-Build hat nur die Tests von Calcite durchlaufen. Sichere deine Welt, bevor du sie damit öffnest. Beim Entpacken entsteht der Ordner `calcite`. Er enthält den Server, die Wasmtime-Bibliothek für WASM-Plugins (`libwasmtime.so`, `wasmtime.dll` oder `libwasmtime.dylib`), `LICENSE`, `NOTICE`, `THIRD_PARTY.txt`, eine kurze Anleitung und unter Windows auch `start.cmd`. Lass die Wasmtime-Bibliothek im selben Ordner wie die Serverdatei. Die Builds für 26.3 unterstützen keine WASM-Plugins und enthalten die Bibliothek daher nicht. Starte den Server in diesem Ordner oder kopiere ihn dorthin, wo du die Serverdateien ablegen möchtest. Weiter geht es unter [Server starten](#start-it).
+Sichere deine Welt, bevor du sie mit einem neuen Build öffnest. Beim Entpacken entsteht der Ordner `calcite`. Er enthält den Server, die Wasmtime-Bibliothek für WASM-Plugins (`libwasmtime.so`, `wasmtime.dll` oder `libwasmtime.dylib`), `LICENSE`, `NOTICE`, `THIRD_PARTY.txt`, eine kurze Anleitung und unter Windows auch `start.cmd`. Lass die Wasmtime-Bibliothek im selben Ordner wie die Serverdatei. Die Builds für 26.3 unterstützen keine WASM-Plugins und enthalten die Bibliothek daher nicht. Starte den Server in diesem Ordner oder kopiere ihn dorthin, wo du die Serverdateien ablegen möchtest. Weiter geht es unter [Server starten](#start-it).
 
 Auf der Downloadseite kannst du den [Server vorab einrichten](https://calcitemc.com/de/download#setup). Wähle eine Vorlage, etwa eine Überlebenswelt für Freunde oder eine flache Kreativwelt. Passe die Einstellungen an und trage ein, wer beitreten darf. Dein Browser erstellt das Archiv samt `server.properties`, `whitelist.json`, `ops.json`, `calcite.properties` und `server-icon.png`. Beim Entpacken erhältst du einen Ordner mit dem Namen deines Servers.
 
@@ -179,7 +217,7 @@ Gib zum Beenden `stop` in die Serverkonsole ein oder drücke Strg+C. Die Signale
 
 Für Calcite gibt es ein eigenes Image, `ghcr.io/ellipog/calcite`, und Eggs für Pterodactyl und Pelican. Mehr dazu unter [Docker und Hosting-Panels](docker.md). Du kannst auch selbst ein Image auf einer anderen Basis erstellen.
 
-Bei einem minimalen Image musst du libcurl und die CA-Zertifikate ergänzen. Dieses `Dockerfile` startet den Nightly-Build mit den Serverdateien in `/data`. Je nach Wert von `TARGETARCH` wählt es `calcite-linux-x64.tar.gz` oder `calcite-linux-arm64.tar.gz`. So funktioniert dieselbe Datei auf x86-64 und ARM64:
+Bei einem minimalen Image musst du libcurl und die CA-Zertifikate ergänzen. Dieses `Dockerfile` startet den neuesten Nightly-Build mit den Serverdateien in `/data`, oder die neueste stabile Version, wenn du `release/` vor den Dateinamen setzt. Je nach Wert von `TARGETARCH` wählt es `calcite-linux-x64.tar.gz` oder `calcite-linux-arm64.tar.gz`. So funktioniert dieselbe Datei auf x86-64 und ARM64:
 
 ```dockerfile
 FROM ubuntu:26.04

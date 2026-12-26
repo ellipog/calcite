@@ -1,0 +1,183 @@
+/// Checks that usercache.json is written off the server's thread (D2706): a disk that takes long, here a
+/// pipe that nobody reads yet, holds up neither a join nor a command that looks a name up.
+///
+/// - `stops`: players join and a name is looked up meanwhile. The stop waits for the write, and the
+///   file then has them all, the last one first.
+/// - `restarts`: a hot restart waits for it too, before the new process may go on.
+/// - `refused`: a file that can't be written is let be, with nothing logged or tried again.
+module test.join_without_disk
+
+import java.uuid.{Uuid}
+import json.tree.{Json, get, parse as parse_json}
+import server.access.{Named}
+import server.log.{Entry}
+import server.network.{RestartSettle}
+import server.saving.{Save, Saving}
+import server.users.{UserCache}
+import std.crypto.{RsaKey}
+import std.env.{os}
+import std.fs.{exists, make_dir_all, read, read_text, remove_dir_all, rename, temp_dir}
+import std.net.{Net}
+import std.process.{Command}
+import std.thread.{Task, sleep}
+import storage.players.{PlayerFiles}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player}
+
+// The names in usercache.json's text, in its order.
+fn names(text: String) -> String {
+    let Json.Array(all) = parse_json(text)! else panic("no list: {text}")
+    var out = List<String>()
+    for one in all {
+        let Json.Object(o) = one else panic("no player: {text}")
+        let Json.Str(name) = get(o, String("name"))! else panic("no name: {text}")
+        out.push(name.copy())
+    }
+    return out.join(" ")
+}
+
+// A server with one player in it, `First`, which keeps usercache.json in a folder of its own, given
+// too. The file is a pipe, so a write to it waits till somebody reads it.
+fn slow(v: Vanilla, rsa: RsaKey, what: str) -> (Rig, String) {
+    let folder = "{temp_dir()!}/calcite-join-without-disk-{what}-{Uuid.random().to_string()}"
+    make_dir_all(folder.copy())!
+    let (made, _) = one_player(v, rsa, "join-without-disk-{what}", String("First"))
+    var rig = made
+    let world = "{folder}/world"
+    make_dir_all("{world}/players/data")!
+    rig.server.open_saving(PlayerFiles { folder: "{world}/players/data" }, world.copy())
+    for pipe in ["pipe", "later"] {
+        assert(Command.new("mkfifo").arg("{folder}/{pipe}").output()!.status.success(), "no pipe")
+    }
+    var lines = List<Entry>()
+    var users = UserCache.load("{folder}/usercache.json", mut lines)!
+    users.writes_back()
+    rig.server.set_users(users)
+    rename("{folder}/pipe", "{folder}/usercache.json")!
+    return (rig, folder)
+}
+
+// Two join and a name is looked up while the first write waits.
+fn joins(rig: mut Rig) {
+    for name in ["Alice", "Bob"] {
+        _ = rig.join(String(name))
+        rig.tick_n(2)
+        let there = answer(mut rig, "execute if entity @a[name={name}]")
+        assert(there.contains("Test passed"), "{name} isn't in the world: {there}")
+    }
+    let added = answer(mut rig, String("whitelist add Cleo"))
+    assert(added.contains("Added"), "the name wasn't looked up: {added}")
+    assert(rig.server.saves_away() == 3, "{rig.server.saves_away()} writes wait")
+}
+
+// Reads the pipe two seconds from now, long after the saver has opened it even on a slow machine, and
+// gives what was in it, which is what the first write had. A
+// second pipe takes its place, for the second write: were the third made beside it, not after it, both
+// would be in there. The third goes to a file. On a thread of its own, as a stop waits for the saver.
+struct Reads {
+    folder: String
+    to: Sender<String>
+}
+
+impl Task for Reads {
+    fn run(own self) {
+        var me = self
+        for pipe in ["pipe", "last"] {
+            unsafe { sleep(2000000000) }
+            rename("{me.folder}/usercache.json", "{me.folder}/{pipe}")!
+            if pipe == "pipe" { rename("{me.folder}/later", "{me.folder}/usercache.json")! }
+            me.to.send(String.from_utf8(read("{me.folder}/{pipe}")!) ?? panic("not UTF-8"))
+        }
+    }
+}
+
+fn read_soon(folder: String) -> Receiver<String> {
+    let got = Receiver<String>()
+    _ = unsafe { Thread.spawn(Reads { folder: folder.copy(), to: got.sender() }) }
+    return got
+}
+
+fn written(folder: String, writes: mut Receiver<String>) {
+    for had in ["Alice", "Bob Alice"] {
+        let text = writes.wait()!
+        assert(names(text) == had, "a write had {names(text)}, not {had}")
+    }
+    let text = read_text("{folder}/usercache.json")! ?? panic("not UTF-8")
+    assert(names(text) == "cleo Bob Alice", "the file has {names(text)}")
+}
+
+fn stops(v: Vanilla, rsa: RsaKey) {
+    let (made, folder) = slow(v, rsa, "stops")
+    var rig = made
+    joins(mut rig)
+    var writes = read_soon(folder)
+    rig.server.halt()
+    var waits = 0
+    while (rig.server.saves_away() > 0 or rig.server.closing() > 0) and waits < 5000 {
+        rig.wait_step()
+        waits += 1
+    }
+    assert(rig.server.saves_away() == 0, "the stop's saves didn't end")
+    written(folder, mut writes)
+    remove_dir_all(folder)!
+    println("ok stops")
+}
+
+fn settled(rig: mut Rig) -> bool {
+    return match rig.server.restart_settle(none) {
+        RestartSettle.Settled => true,
+        _ => false,
+    }
+}
+
+fn restarts(v: Vanilla, rsa: RsaKey) {
+    let (made, folder) = slow(v, rsa, "restarts")
+    var rig = made
+    joins(mut rig)
+    var writes = read_soon(folder)
+    rig.server.freeze_for_restart(rig.now)
+    var waits = 0
+    while not settled(mut rig) {
+        assert(waits < 5000, "the world was never handed on")
+        rig.wait_step()
+        waits += 1
+    }
+    written(folder, mut writes)
+    remove_dir_all(folder)!
+    println("ok restarts")
+}
+
+fn refused() {
+    let folder = "{temp_dir()!}/calcite-join-without-disk-refused-{Uuid.random().to_string()}"
+    make_dir_all("{folder}/world")!
+    var lines = List<Entry>()
+    var users = UserCache.load("{folder}/gone/usercache.json", mut lines)!
+    users.writes_back()
+    users.hands_over()
+    assert(users.take_unsaved() == none, "there's something to write before anyone is added")
+    users.add(Named { id: Uuid.new(1, 2), name: "Alice" }, 0)
+    let known = users.take_unsaved() ?? panic("there's nothing to write")
+    assert(names(known.text()) == "Alice", "it has {names(known.text())}")
+    assert(users.take_unsaved() == none, "it's to be written twice")
+    let net = Net.new()!
+    var saving = Saving.start(PlayerFiles { folder: "{folder}/world" }, "{folder}/world", net.waker()!)
+    saving.save(Save.Users(Shared(known)))
+    let kept = saving.kept_for_test()
+    assert(kept.files == 0 and kept.bytes == 0, "it's tried again")
+    let done = saving.take_done()
+    assert(done.len() == 1 and done[0].is_empty(), "it logged something")
+    assert(not exists("{folder}/gone"), "a folder was made")
+    remove_dir_all(folder)!
+    println("ok refused")
+}
+
+pub fn main() {
+    refused()
+    // Windows has no pipes in its file system.
+    if os() != "windows" {
+        let v = load_vanilla_data()
+        let rsa = RsaKey.generate(1024)
+        stops(v, rsa)
+        restarts(v, rsa)
+    }
+    println("ok")
+}

@@ -613,16 +613,16 @@ Grund für das Erscheinen einer Entität.
 
 | Wert | Zahl | Bedeutung |
 | --- | --- | --- |
-| `natural` | 0 | Natürliches Spawnen. |
+| `natural` | 0 | Natürliches Spawnen, auch von Patrouillen, Phantomen, Belagerungen, Katzen und fahrenden Händlern. |
 | `spawner` | 1 | Ein Spawner oder Prüfungsspawner. |
 | `spawn_egg` | 2 | Ein Spawn-Ei. |
-| `breeding` | 3 | Zucht. |
+| `breeding` | 3 | Zucht, Schlüpfen oder ein Shulker oder Hilfsgeist, der einen weiteren hervorbringt. |
 | `command` | 4 | Ein Befehl. |
 | `plugin` | 5 | Ein Plugin. |
-| `chunk_generation` | 6 | Chunk-Generierung. |
-| `structure` | 7 | Eine Struktur. |
+| `chunk_generation` | 6 | Chunk-Generierung einschließlich der Strukturen. |
+| `structure` | 7 | Eine Struktur, die in der Welt platziert wird, etwa mit `/place`. |
 | `conversion` | 8 | Umwandlung einer anderen Entität, etwa bei der Heilung eines Zombiedorfbewohners. |
-| `other` | 9 | Sonstige Ursache. |
+| `other` | 9 | Alles andere, etwa ein fallen gelassener Gegenstand, ein Projektil, ein fallender Block, ein gebauter Golem oder ein Überfall. |
 
 ### WorldgenStage
 

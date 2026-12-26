@@ -14,7 +14,7 @@ Calcite es un servidor para Minecraft: Java Edition 26.4.1, escrito desde cero e
 ## Qué funciona
 
 - **Supervivencia:** criaturas, combate, redstone, cultivos, comercio, encantamientos, invasiones, el Nether, el End y los jefes, como en vanilla.
-- **Mundos:** el mismo terreno que vanilla con la misma semilla. Un mundo puede pasar de vanilla a Calcite y volver.
+- **Mundos:** el mismo terreno que vanilla con la misma semilla. Un mundo puede [pasar de vanilla a Calcite y volver](https://calcitemc.com/es/docs/vanilla#moving-a-world). Haz antes una copia de seguridad.
 - **Comandos y datapacks:** los comandos de vanilla, y datapacks con funciones, recetas, tablas de botín y generación de mundo.
 - **Cuentas y chat:** modo online con cuentas de Mojang, chat firmado y proxies Velocity.
 - **Reinicios:** los jugadores siguen conectados mientras el servidor se reinicia o cambia a una compilación nueva, en Linux y macOS.
@@ -24,10 +24,9 @@ Calcite es un servidor para Minecraft: Java Edition 26.4.1, escrito desde cero e
 
 ## Límites
 
-- **Todavía no hay una versión estable**, solo compilaciones nightly. Haz una copia de seguridad del mundo antes de abrirlo con una de ellas.
-- **Un solo hilo ejecuta el tick de todas las entidades**, como en vanilla. Generar, iluminar, cargar y guardar chunks, y codificar y comprimir paquetes, se hace en otros hilos. Con tres procesadores o más, también la aparición natural, los ticks aleatorios, la lluvia y la nieve, si los jugadores están lejos unos de otros.
+- **Un solo hilo ejecuta el tick de todas las entidades**, como en vanilla. Generar, iluminar, cargar y guardar chunks, y codificar y comprimir paquetes, se hace en otros hilos. Con tres procesadores o más, también la aparición natural, los ticks aleatorios, la lluvia y la nieve, si los jugadores están lejos unos de otros. Con [`parallel-regions=false`](https://calcitemc.com/es/docs/configuration#multithreading), eso también se hace en un solo hilo.
 - **Los plugins y mods de otros servidores no funcionan en Calcite.** Eso incluye los plugins de Bukkit, Spigot y Paper, y los mods de Fabric, Forge y NeoForge.
-- **La API de plugins no está terminada.** Algunos de sus eventos y funciones [todavía no funcionan](https://calcitemc.com/es/docs/host-api#status), y pueden añadirse más antes de la primera versión.
+- **Algunos eventos y funciones de la API de plugins [todavía no funcionan](https://calcitemc.com/es/docs/host-api#status).** Un plugin hecho para Calcite 1.0 sigue funcionando en todas las versiones 1.x.
 - **En Windows**, un reinicio obliga a todos los jugadores a volver a conectarse, y un servidor que falla se queda parado hasta que lo vuelves a iniciar.
 
 ## Pon en marcha un servidor
@@ -45,6 +44,18 @@ En Linux:
 ```sh
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
+
+El instalador usa las nightlies si no eliges las versiones estables. Una nightly se compila cada noche con los cambios más recientes. Una versión estable es para ti si prefieres una compilación que lleva un tiempo recibiendo solo correcciones a tener las últimas novedades. `-Release` en Windows y `--release` en Linux la eligen:
+
+```powershell
+& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release
+```
+
+```sh
+curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
+```
+
+Más adelante puedes [cambiar de una a otra](https://calcitemc.com/es/docs/start#nightlies-and-stable-releases).
 
 [Jugar con amigos](es/docs/guide/friends.md) explica cómo entran los demás. Los pasos siguientes hacen lo mismo a mano.
 
@@ -78,6 +89,8 @@ docker run -d -it --name calcite -p 25565:25565 \
   -v calcite-data:/data -e EULA=true --stop-timeout 60 \
   ghcr.io/ellipog/calcite:nightly
 ```
+
+Estos comandos descargan la nightly más reciente. Para la última versión estable, descarga desde `https://calcitemc.com/download/archive/release/` en lugar de `https://calcitemc.com/download/archive/`, o usa la imagen de Docker `ghcr.io/ellipog/calcite:latest`.
 
 La primera vez, el servidor descarga de Mojang unos pocos megabytes de datos del juego y crea un mundo nuevo. Cuando está listo muestra esto, y puedes entrar en `localhost`:
 

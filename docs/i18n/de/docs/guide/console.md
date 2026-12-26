@@ -62,6 +62,7 @@ Nach den Vanilla-Befehlen folgen die eigenen Befehle von Calcite. Für `gmc` und
 | `pregen ...` | Generiert ein Gebiet im Voraus ([Chunks vorgenerieren](../pregen.md)) |
 | `restart`, `restart transfer`, `restart into <path>` | Startet den Server neu und hält die Verbindung zu den Spielern nach Möglichkeit aufrecht. `restart into` ist nur in der Konsole und bei `restart-into-from-rcon=true` auch über RCON verfügbar ([Hot Restarts](../hosting.md#hot-restarts)) |
 | `update [check\|rollback\|<tag>] [--plugins] [--force]` | Installiert den neuesten Build für dieselbe Minecraft-Version, prüft, ob ein neuer Build verfügbar ist, oder wechselt zurück zum vorherigen Build ([Updates und Upgrades](configuration.md#updates-and-upgrades)) |
+| `update channel [release\|nightly]` | Zeigt, ob der Server Nightly-Builds oder stabilen Versionen folgt, oder wechselt zwischen beiden |
 | `upgrade [check\|<version>] [--no-backup] [--no-plugins] [--force]` | Wechselt zu einer neueren Minecraft-Version oder listet neuere Versionen auf ([Updates und Upgrades](configuration.md#updates-and-upgrades)) |
 | `quarantine list`, `quarantine release <id>` | Listet die Auslöser von Serverabstürzen auf, die Calcite von der Welt fernhält, oder gibt einen davon wieder frei ([Quarantäne](../hosting.md#the-crash-report-and-the-quarantine)) |
 | `plugin ...` | Damit kannst du Plugins suchen, installieren, aktualisieren, entfernen und neu laden ([Plugins installieren](installing-plugins.md)) |

@@ -21,11 +21,38 @@ Wie das Testsystem funktioniert und wie du es ausführst, erfährst du in der [R
 
 ## Eine Welt übertragen {#moving-a-world}
 
-Calcite liest und schreibt Welten im Vanilla-Format, einschließlich Regionsdateien, `level.dat`, Spielerdaten und aller weiteren Dateien. Du kannst also mit einer Welt von Vanilla zu Calcite wechseln und wieder zurück. Lege zur Sicherheit eine Sicherungskopie an, denn Calcite ist noch eine Vorabversion.
+Calcite liest und schreibt Welten im Vanilla-Format, einschließlich Regionsdateien, `level.dat`, Spielerdaten und aller weiteren Dateien. Du kannst also mit einer Welt von Vanilla oder Paper zu Calcite wechseln und wieder zurück.
 
-Eine Welt aus Paper 26.4.1 kannst du direkt öffnen. Paper speichert Seed, Spielregeln, Wetter, Zeit, den fahrenden Händler und geplante Funktionen für jede Dimension im jeweiligen Ordner. Calcite übernimmt die Werte der Oberwelt für die ganze Welt. Die Paper-eigenen Dateien bleiben unverändert.
+### Zu Calcite {#to-calcite}
 
-Calcite aktualisiert ältere Welten genauso wie Vanilla und wendet dabei die Datenkorrekturen von Vanilla ab Version 1.9 an. Wie Vanilla behandelt Calcite ältere Daten so, als stammten sie aus Version 1.9. Welten im McRegion-Format aus der Zeit vor Version 1.2 lassen sich nicht öffnen.
+1. Stoppe den alten Server und kopiere seinen gesamten Ordner an einen sicheren Ort.
+2. [Installiere Calcite](start.md) in einem neuen Ordner, starte es einmal und stoppe es wieder.
+3. Lösche die neue Welt, also `world` im Ordner von Calcite, und kopiere die alte an ihre Stelle. Heißt sie anders, trage den Namen in `server.properties` bei `level-name` ein.
+4. Um die Einstellungen und Spielerlisten zu behalten, kopiere auch `server.properties`, `ops.json`, `whitelist.json`, `banned-players.json` und `banned-ips.json`.
+5. Starte Calcite.
+
+Hast du Calcite unter Linux als root installiert oder verwendest du Docker, müssen die kopierten Dateien dem Benutzer gehören, unter dem der Server läuft. Beim Installationsprogramm ist das `calcite`, im [Docker-Image](docker.md#data) die UID 1000.
+
+Beim Wechsel von Paper:
+
+- Plugins für Paper, ihre Daten und die eigenen Einstellungen von Paper funktionieren in Calcite nicht.
+- Eine Welt aus Paper 26.4.1 kannst du direkt öffnen. Paper speichert Seed, Spielregeln, Wetter, Zeit, den fahrenden Händler und geplante Funktionen für jede Dimension im jeweiligen Ordner. Calcite übernimmt die Werte der Oberwelt für die ganze Welt. Die Paper-eigenen Dateien bleiben unverändert.
+- Paper vor 26.1 bewahrt den Nether und das Ende außerhalb des Weltordners auf. Kopiere `world_nether/DIM-1` und `world_the_end/DIM1` als `DIM-1` und `DIM1` in den Weltordner, bevor Calcite die Welt zum ersten Mal öffnet. Sonst erzeugt Calcite einen neuen Nether und ein neues Ende.
+- Hat Calcite eine solche Welt bereits geöffnet und war noch niemand im neuen Nether und Ende, stoppe es. Kopiere dann die Ordner `region`, `entities` und `poi`, soweit vorhanden, aus `world_nether/DIM-1` nach `world/dimensions/minecraft/the_nether` und aus `world_the_end/DIM1` nach `world/dimensions/minecraft/the_end`. Dauerhaft geladene Chunks und Weltgrenzen werden so nicht übernommen.
+
+### Zurück zu Vanilla oder Paper {#back-to-vanilla-or-paper}
+
+1. Stoppe Calcite mit `stop`. Ist es abgestürzt, starte es noch einmal und stoppe es dann. Beim Start überträgt es die letzten Momente vor dem Absturz zurück in die Welt.
+2. Kopiere den gesamten Ordner an einen sicheren Ort.
+3. Kopiere den Weltordner in den anderen Server und ersetze damit dessen Welt. Dieser Server muss dieselbe Minecraft-Version wie Calcite oder eine neuere verwenden.
+
+Blöcke, die Plugins von Calcite hinzugefügt haben, fehlen dort.
+
+Eine Welt, die aus Paper 26.4.1 stammt, läuft dort mit den Spielregeln, der Zeit, dem Wetter und den geplanten Funktionen weiter, die Paper zuletzt gespeichert hat. In Calcite vorgenommene Änderungen daran werden nicht übernommen.
+
+### Ältere Welten {#older-worlds}
+
+Calcite aktualisiert ältere Welten genauso wie Vanilla und wendet dabei die Datenkorrekturen von Vanilla ab Version 1.9 an. Wie Vanilla behandelt Calcite ältere Daten so, als stammten sie aus Version 1.9. Welten im McRegion-Format aus der Zeit vor Version 1.2 lassen sich nicht öffnen. Eine einmal aktualisierte Welt lässt sich in der älteren Version nicht mehr öffnen.
 
 ## Datenpakete {#data-packs}
 

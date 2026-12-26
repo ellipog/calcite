@@ -42,7 +42,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 Das Plugin fordert die Berechtigungen `events`, `player_admin` und `world_write` in `plugin.toml` an. Alle drei werden auf Anfrage gewährt.
 
-Der Server merkt Änderungen vor und übernimmt sie der Reihe nach, sobald der Handler zurückkehrt. Die meisten Änderungen siehst du schon beim nächsten Lesen im selben Aufruf. So liefert `player_game_mode` direkt nach `player_set_game_mode` den neuen Spielmodus. Ausnahmen wie Erfahrung, Präfixe und Skins sind unten beschrieben.
+Der Server merkt Änderungen vor und übernimmt sie der Reihe nach, sobald der Handler zurückkehrt. Die meisten Änderungen siehst du schon beim nächsten Lesen im selben Aufruf. So liefert `player_game_mode` direkt nach `player_set_game_mode` den neuen Spielmodus. Ausnahmen wie Erfahrung, Präfixe, Suffixe und Skins sind unten beschrieben.
 
 ## Regionen {#regions}
 
@@ -156,8 +156,53 @@ Diese Aufrufe kannst du in einer Region oder in der globalen Instanz für alle S
 | `player_set_prefix(player, prefix)` | Zeigt im Chat, in der Tab-Liste und über dem Kopf des Spielers formatierten Text vor seinem Namen an. Mit `""` entfernst du das Präfix. Teams und signierter Chat bleiben unverändert. Benötigt `virtual`. | `bad_argument` bei mehr als 256 Byte. `stale_handle`. |
 | `player_set_prefix_layer(player, prefix)` | Fügt auf dieselbe Weise ein vorübergehendes Präfix wie `[AFK]` hinzu. Jedes Plugin hat dafür eine eigene Ebene. Neue Ebenen erscheinen vor älteren und vor dem Basispräfix. Beim Aktualisieren behält die Ebene ihre Position. Mit `""` entfernst du nur die Ebene deines Plugins. Sie entfällt auch, wenn der Spieler die Verbindung trennt oder das Plugin entladen oder neu geladen wird. Benötigt `virtual`. | `bad_argument` bei mehr als 256 Byte. `stale_handle`. |
 | `player_prefix(player)` | Liefert das von Plugins gesetzte Präfix mit allen Ebenen als NBT-Textkomponente. Teampräfixe und vorgemerkte Änderungen sind nicht enthalten. | `stale_handle`. |
+| `player_set_suffix(player, suffix)` | Zeigt im Chat und in der Tab-Liste formatierten Text nach dem Namen des Spielers an, und zwar nach dem Zusatz seines Teams. Das Schild über dem Kopf ist eine eigene Zeile über dem Namen. Dort folgt das Suffix auf das Präfix. Teams und signierter Chat bleiben unverändert. Es ist immer nur das Suffix eines Plugins zu sehen. Das zuletzt gesetzte ersetzt das eines anderen Plugins, und `""` entfernt nur das eigene. Benötigt `virtual`. | `bad_argument` bei mehr als 256 Byte oder einem Steuerzeichen wie einem Zeilenumbruch. `stale_handle`. |
+| `player_suffix(player)` | Liefert das von Plugins gesetzte Suffix als NBT-Textkomponente. Teams und vorgemerkte Änderungen sind nicht enthalten. | `stale_handle`. |
 | `player_set_op_level(player, level)` | Gibt dem Spieler eine Operatorstufe von 0 bis 4. Sie gilt, bis du sie entfernst, der Spieler die Verbindung trennt oder das Plugin entladen wird. `ops.json` bleibt unverändert. Benötigt `session_op`. | `bad_argument` außerhalb von 0 bis 4. `stale_handle`. |
 | `player_clear_op_level(player)` | Entfernt die vom Plugin gesetzte Operatorstufe. Damit gilt wieder die gespeicherte Stufe des Spielers. Benötigt `session_op`. | `stale_handle`. |
+
+Präfix und Suffix gelten, bis du sie entfernst, der Spieler die Verbindung trennt oder das Plugin deaktiviert wird. Ein Neuladen des Plugins überstehen sie. Auch ein Hot Restart beendet sie, und danach tritt `"player_join"` nicht auf. Setze beide daher beim Beitritt, bei `"hot_restart_adopt"` und bei jeder Änderung des Rangs. Setzt du, was bereits gilt, sendet der Server nichts.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.attrs.{Access, on, permission, plugin}
+import calcite.kit.{Event, has_permission}
+
+@plugin(id: "badges", name: "Badges", version: "0.1.0", api: "1.26")
+pub struct Badges {
+    staff: Staff
+    member: Member
+    join: Join
+    back: Back
+}
+
+@permission("badges.staff", default: Access.Op)
+pub struct Staff {}
+
+@permission("badges.member", default: Access.Everyone)
+pub struct Member {}
+
+// `[Staff] Steve *` in chat and the tab list. Call it again when a rank changes.
+fn show(ctx: RegionCtx, player: Player) ! AbiError {
+    let staff = try has_permission(ctx, player, "badges.staff")
+    let member = try has_permission(ctx, player, "badges.member")
+    try ctx.player_set_prefix(player, if staff { "<red>[Staff]</red> " } else { "" })
+    try ctx.player_set_suffix(player, if member { " <gold>*</gold>" } else { "" })
+}
+
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try show(ctx, player)
+}
+
+// A hot restart brought them along without a join.
+@on("hot_restart_adopt")
+pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try show(ctx, player)
+}
+```
 
 Fordert das Manifest `session_op` an, erhält das Plugin diese Berechtigung, sofern der Serverbetreiber sie nicht verweigert. Bei `require-trusted-plugins=true` ist ein ausdrücklicher `grant`-Eintrag in `plugins/capabilities.toml` erforderlich, auch für Plugins aus `trusted-plugins`. Siehe [Berechtigungen](capabilities-and-budgets.md#capabilities).
 

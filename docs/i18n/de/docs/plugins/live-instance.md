@@ -239,7 +239,7 @@ Löst ein Aufruf eine Panic aus oder überschreitet er sein Zeitbudget, bricht d
 
 Auch ein negativer Rückgabestatus gilt als Fehler. In diesem Fall bleibt der Speicher jedoch erhalten. Dieselbe Instanz erhält erneut `start`, `chunk_load` und die weiteren Aufrufe. Setze deshalb bei `start` alles zurück, sonst ist jede Blockentität doppelt vorhanden. Am besten vermeidest du negative Rückgabewerte ganz. Protokolliere den Fehler und gib wie im Beispiel 0 zurück.
 
-Nach 5 Fehlern innerhalb von 60 Sekunden wird das Plugin bis zum nächsten Serverneustart [deaktiviert](capabilities-and-budgets.md#faults). Da der Server keine Aufrufe mehr ausführt, erhält die Instanz weder `save` noch `stop`. Alle Daten, die sie noch nicht in Blockentitäten, Entitäten oder Datensätze geschrieben hat, gehen verloren. Ihre Blöcke bleiben stehen, sind aber inaktiv.
+Nach 5 Fehlern innerhalb von 60 Sekunden wird das Plugin bis zum nächsten Serverneustart [deaktiviert](capabilities-and-budgets.md#faults). Da der Server keine Aufrufe mehr ausführt, erhält die Instanz weder `save` noch `stop`. Alle Daten, die sie noch nicht in Blockentitäten, Entitäten oder Datensätze geschrieben hat, gehen verloren. Ihre Blöcke bleiben stehen, sind aber inaktiv. Auch ihre Entitäten bleiben. Gehören sie zu einem Typ, für den `live_entity_spawn_data` verwendet wurde, sendet der Server sie jedoch nicht mehr an Clients mit der zugehörigen Mod. Ausgenommen sind Clients, die sie bereits haben, und Entitäten, deren Daten seit dem Laden ohne `when_seen` angegeben wurden.
 
 ## Was eine Änderung auslöst {#what-a-change-sets-off}
 

@@ -42,6 +42,12 @@ Pack Links veröffentlicht Ressourcenpakete und stellt Spielern die Links bereit
 
 Kompiliere [`packlink.calx`](../../../../../plugins/samples/packlink/packlink.calx) in `packlink/` mit `calx build --plugin packlink.calx` oder `calx build --target wasm32 packlink.calx`. Lege die Binärdatei neben [`packlink.toml`](../../../../../plugins/samples/packlink/packlink.toml) ab. Speichere fertige ZIP-Dateien oder Ordner mit einer `pack.mcmeta` in `plugins/packlink/files/` und trage sie in `plugins/packlink/config.toml` ein, zum Beispiel `packs = ["blocks.zip", "sounds"]`. Der Download läuft über den Spielport. Siehe [Ressourcenpakete](../../docs/plugins/resource-packs.md).
 
+## Web-Link {#web-link}
+
+Web Link stellt die Seiten eines Programms auf diesem Rechner unter der Adresse bereit, über die Spieler beitreten, und gibt ihnen einen Link dorthin. `/web` zeigt den Link an. Ein Klick öffnet ihn im Browser. Der Befehl erfordert `weblink.use`.
+
+Kompiliere [`weblink.calx`](../../../../../plugins/samples/weblink/weblink.calx) in `weblink/` mit `calx build --plugin weblink.calx` oder `calx build --target wasm32 weblink.calx`. Lege die Binärdatei neben [`weblink.toml`](../../../../../plugins/samples/weblink/weblink.toml) ab. Lege in `plugins/weblink/config.toml` den Pfad `path` fest, etwa `"/"`, und mit `address` die Adresse des Programms, etwa `"127.0.0.1:8000"`. Bei `require-trusted-plugins=true` musst du die Berechtigung `web` erteilen. Siehe [Webseiten](../../docs/plugins/web-pages.md).
+
 ## Beispiel für modifizierte Clients {#modded-client-showcase}
 
 Kompiliere [`modded_showcase.calx`](../../../../../plugins/samples/modded_showcase/modded_showcase.calx) in `modded_showcase/` mit `calx build --plugin modded_showcase.calx` oder `calx build --target wasm32 modded_showcase.calx`. Lege die Binärdatei neben [`modded_showcase.toml`](../../../../../plugins/samples/modded_showcase/modded_showcase.toml) ab. Erteile die Berechtigungen `registries` und `modded_clients` unter `[plugins.modded_showcase]` in `plugins/capabilities.toml`.
