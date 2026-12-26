@@ -371,6 +371,7 @@ Ja eller nei er 1 eller 0. En annen entitet er sitt handle i handlingen, eller 0
 | Rustningsstativer | `moves`, 0 for å holde det der det er. `ticks_itself`, 0 for at ingenting skal skje med det. |
 | Gjenstander | `mob_pickup`, 0 for å hindre mobs i å plukke den opp. |
 | Fallende blokker | `expires`, 0 for å la den falle så lenge det tar. |
+| Blokk-, gjenstands- og tekstvisninger | `start_interpolation`, antall tick til den begynner å bevege seg, som aldri lagres. Kan bare leses: endre det med `start_interpolation` i dataene. |
 | Gruvevogner | `damage`, hvor nær den er å gå i stykker. `max_speed`, i blokker per tick. `slows_empty`, om den bremser når ingen sitter i den. `in_air` og `derailed`, tre doubler som farten ganges med hvert tick i lufta og utenfor skinnene. |
 | Båter | Bare til å lese: `status`: 0 på vann, 1 under vann, 2 under rennende vann, 3 på land, 4 i lufta. |
 | Fiskekroker | `hooked`, hvem den har fanget. `wait_ticks`, hvor lenge til det kommer en fisk, og `bite_ticks`, til den biter. `least_wait`, `most_wait`, `least_bite` og `most_bite`, det disse trekkes fra. `least_angle` og `most_angle`, hvor fisken kommer fra. `lures`, `sky` og `rain`, 0 for å se bort fra det Lokk, en dekket himmel og regn gjør med ventetiden. Bare til å lese: `hook_state`, 0 flyr, 1 fanget, 2 dupper, og `bites` og `open_water` og `angler`, UUID-en til den som kastet den ut. |

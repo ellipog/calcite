@@ -371,6 +371,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 盔甲架 | `moves`，为 0 时停在原处。`ticks_itself`，为 0 时它不会发生任何变化。 |
 | 物品 | `mob_pickup`，为 0 时生物不能捡起它。 |
 | 下落的方块 | `expires`，为 0 时可以一直下落。 |
+| 方块、物品和文本展示实体 | `start_interpolation`，开始移动前的刻数，不会保存。只能读取：要更改它，请使用数据中的 `start_interpolation`。 |
 | 矿车 | `damage`，离损坏有多近。`max_speed`，以方块每游戏刻计。`slows_empty`，无人乘坐时是否减速。`in_air` 和 `derailed`，三个 double，在空中和脱离铁轨时每游戏刻与速度相乘。 |
 | 船 | 只读：`status`：0 在水面，1 在水下，2 在流动的水下，3 在陆地，4 在空中。 |
 | 浮漂 | `hooked`，它钩住了谁。`wait_ticks`，鱼到来前的时间；`bite_ticks`，咬钩前的时间。`least_wait`、`most_wait`、`least_bite` 和 `most_bite`，它们的取值范围。`least_angle` 和 `most_angle`，鱼来的方向。`lures`、`sky` 和 `rain`，为 0 时不计饵钓、天空被遮挡和下雨对等待时间的影响。只读：`hook_state`，0 飞行中，1 已钩住，2 浮动；以及 `bites` 和 `open_water`，还有 `angler`，抛出它的人的 UUID。 |

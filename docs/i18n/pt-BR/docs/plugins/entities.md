@@ -371,6 +371,7 @@ Sim ou não é 1 ou 0. Outra entidade é o seu handle na ação, ou 0 para nenhu
 | Suportes de armaduras | `moves`, 0 para mantê-lo onde está. `ticks_itself`, 0 para que nada aconteça com ele. |
 | Itens | `mob_pickup`, 0 para que mobs não o peguem. |
 | Blocos caindo | `expires`, 0 para que caia pelo tempo que for preciso. |
+| Displays de bloco, item e texto | `start_interpolation`, os ticks até começar a se mover, que nunca são salvos. Somente leitura: mude com `start_interpolation` nos dados. |
 | Carrinhos de mina | `damage`, quão perto está de quebrar. `max_speed`, em blocos por tick. `slows_empty`, se freia quando não leva ninguém. `in_air` e `derailed`, três double pelos quais a velocidade é multiplicada a cada tick no ar e fora dos trilhos. |
 | Barcos | Só para ler: `status`: 0 na água, 1 debaixo dela, 2 debaixo de água corrente, 3 em terra, 4 no ar. |
 | Anzóis | `hooked`, quem ele fisgou. `wait_ticks`, quanto falta para vir um peixe, e `bite_ticks`, para ele morder. `least_wait`, `most_wait`, `least_bite` e `most_bite`, de onde esses são sorteados. `least_angle` e `most_angle`, de onde o peixe vem. `lures`, `sky` e `rain`, 0 para não contar o que Isca, um céu coberto e a chuva fazem com a espera. Só para ler: `hook_state`, 0 voando, 1 fisgado, 2 boiando, e `bites` e `open_water` e `angler`, o UUID de quem o lançou. |

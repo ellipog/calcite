@@ -371,6 +371,7 @@ Yes or no is 1 or 0. Another entity is its handle in the act, or 0 for none, and
 | Armor stands | `moves`, 0 to keep it where it is. `ticks_itself`, 0 so that nothing happens to it. |
 | Items | `mob_pickup`, 0 to keep mobs from picking it up. |
 | Falling blocks | `expires`, 0 to let it fall for as long as it takes. |
+| Block, item and text displays | `start_interpolation`, the ticks until it starts to move, which are never saved. Only to look at: change it with `start_interpolation` in its data. |
 | Minecarts | `damage`, how far it is from breaking. `max_speed`, in blocks a tick. `slows_empty`, whether it slows down with nobody in it. `in_air` and `derailed`, three doubles its speed is multiplied by each tick in the air and off its rails. |
 | Boats | Only to look at: `status`: 0 on water, 1 under it, 2 under flowing water, 3 on land, 4 in the air. |
 | Fishing hooks | `hooked`, whom it has caught. `wait_ticks`, how long until a fish comes, and `bite_ticks`, until it bites. `least_wait`, `most_wait`, `least_bite` and `most_bite`, what those are drawn from. `least_angle` and `most_angle`, where the fish comes from. `lures`, `sky` and `rain`, 0 to leave out what Lure, a covered sky and rain do to the wait. Only to look at: `hook_state`, 0 flying, 1 hooked, 2 bobbing, and `bites` and `open_water`, and `angler`, the UUID of who cast it. |

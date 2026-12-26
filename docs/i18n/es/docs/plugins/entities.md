@@ -371,6 +371,7 @@ Sí o no es 1 o 0. Otra entidad es su handle en la acción, o 0 si no hay ningun
 | Soportes para armaduras | `moves`, 0 para dejarlo donde está. `ticks_itself`, 0 para que no le pase nada. |
 | Objetos | `mob_pickup`, 0 para que los mobs no lo recojan. |
 | Bloques que caen | `expires`, 0 para que caiga todo el tiempo que haga falta. |
+| Visualizaciones de bloque, objeto y texto | `start_interpolation`, los ticks hasta que empieza a moverse, que nunca se guardan. Solo de lectura: cámbialo con `start_interpolation` en sus datos. |
 | Vagonetas | `damage`, cuánto le falta para romperse. `max_speed`, en bloques por tick. `slows_empty`, si frena cuando no lleva a nadie. `in_air` y `derailed`, tres double por los que se multiplica su velocidad en cada tick en el aire y fuera de los raíles. |
 | Barcos | Solo para leer: `status`: 0 sobre el agua, 1 bajo el agua, 2 bajo agua que fluye, 3 en tierra, 4 en el aire. |
 | Anzuelos | `hooked`, a quién ha enganchado. `wait_ticks`, cuánto falta para que venga un pez, y `bite_ticks`, para que pique. `least_wait`, `most_wait`, `least_bite` y `most_bite`, de dónde se sortean esos. `least_angle` y `most_angle`, de dónde viene el pez. `lures`, `sky` y `rain`, 0 para no contar lo que Atracción, un cielo cubierto y la lluvia hacen con la espera. Solo para leer: `hook_state`, 0 volando, 1 enganchado, 2 flotando, y `bites` y `open_water` y `angler`, el UUID de quien lo lanzó. |
