@@ -1,0 +1,69 @@
+module jrt.recipe_calls
+
+import calcite.{PROVIDER_MODE_WRAP, PROVIDER_RECIPES, STATUS_BAD_LAYOUT, STATUS_WRONG_PHASE}
+import calcite.abi
+import calcite.kit.{from_bytes, input_of, to_bytes}
+import jrt.recipe_asks.{asked}
+import jrt.server.{lend, lend_with}
+import jrt.vm.{Vm}
+import std.memory.{Global}
+import std.nbt.{Tag}
+
+// The recipes that a converted plugin's own classes match. Only the main module of a plugin with such names this
+// one: what's here takes the right to claim one of the game's systems.
+
+/// The types a claim can be on, by their bits in `Vm.recipe_claims`.
+const TYPES: [str; 6] = ["crafting", "smithing", "smelting", "blasting", "smoking", "campfire_cooking"]
+
+struct Claims {
+    all: List<u64>
+}
+
+/// While the plugin loads: has the server ask it which recipe there is, for each of the types in `which`. A type
+/// the server gives it no claim on is said in the log by the server, and its recipes match by their ingredients.
+pub fn load(token: u64, which: i32) -> i32 {
+    var claims = Claims { all: [] }
+    var got = 0
+    for i in 0..TYPES.len() {
+        let bit = 1i32 << u32.wrap(i)
+        if which & bit == 0 { continue }
+        var handle: u64 = 0
+        let status = abi.provider_claim(token, PROVIDER_RECIPES, "minecraft:{TYPES[i]}", PROVIDER_MODE_WRAP, 0, mut handle)
+        if status < 0 { return status }
+        claims.all.push(handle)
+        got |= bit
+    }
+    unsafe { Global.put(claims) }
+    return lend(token, note, u64.wrap(got))
+}
+
+fn note(vm: mut Vm, which: u64) {
+    vm.recipe_claims = i32.wrap(which)
+}
+
+/// Whether a call about a provider is about one of these claims.
+pub fn is_ours(target: u64) -> bool {
+    let claims = unsafe { Global<Claims>.take() } else return false
+    let is_there = claims.all.contains(target)
+    unsafe { Global.put(claims) }
+    return is_there
+}
+
+/// Which recipe there is for what somebody put in. In the middle of something else the plugin can't say, and an
+/// answer in its place would be kept, so it's an error then and the server asks again.
+pub fn call(token: u64, target: u64) -> i32 {
+    let ok(data) = input_of(token) else return STATUS_BAD_LAYOUT
+    var next: List<u8> = []
+    let status = abi.provider_call_next(token, target, data, mut next)
+    if status < 0 { return status }
+    if data.len() < 5 or data[..4].any(|b| b != 0) { return abi.invocation_output(token, next) }
+    let ok(ask) = from_bytes(data[4..]) else return STATUS_BAD_LAYOUT
+    var found = Tag.End
+    if not next.is_empty() {
+        let ok(tag) = from_bytes(next.copy()) else return STATUS_BAD_LAYOUT
+        found = tag
+    }
+    let said = lend_with(token, asked, ask, found) else return STATUS_WRONG_PHASE
+    if said == found { return abi.invocation_output(token, next) }
+    return abi.invocation_output(token, to_bytes(said))
+}

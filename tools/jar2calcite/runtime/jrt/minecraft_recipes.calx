@@ -1,0 +1,592 @@
+module jrt.minecraft_recipes
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION, LINKED_HASH_MAP, MATERIAL, MINECRAFT_BLASTING, MINECRAFT_BREWING, MINECRAFT_CAMPFIRE, MINECRAFT_COOKING, MINECRAFT_COOKING_CATEGORY, MINECRAFT_CRAFTING_CATEGORY, MINECRAFT_CRAFTING_INPUT, MINECRAFT_INGREDIENT, MINECRAFT_INTS, MINECRAFT_PATTERN, MINECRAFT_PLACEMENT, MINECRAFT_RECIPE_TYPE, MINECRAFT_SHAPED, MINECRAFT_SHAPELESS, MINECRAFT_SMELTING, MINECRAFT_SMITHING_INPUT, MINECRAFT_SMITHING_TRANSFORM, MINECRAFT_SMITHING_TRIM, MINECRAFT_SMOKING, MINECRAFT_STONECUTTER, MINECRAFT_TRANSMUTE, MINECRAFT_TRANSMUTE_RESULT, NON_NULL_LIST, PREDICATE_CHOICE, SINGLE_RECIPE_INPUT}
+import jrt.component.{each}
+import jrt.config.{pairs_of}
+import jrt.data.{Data, Items}
+import jrt.enums_bukkit.{constant_name, find_constant, whole_key}
+import jrt.items.{stack_nbt}
+import jrt.materials.{crafting_remainder}
+import jrt.minecraft_items.{around, item_in, mirror}
+import jrt.object.{new_table, table_get, table_put}
+import jrt.optionals.{is_present}
+import jrt.recipe_choices.{EXACT, choice_tag, choices, is_bukkits, takes_nothing, test_any}
+import jrt.stack.{Stack}
+import jrt.vm.{Vm, char_text}
+import std.nbt.{Tag}
+
+// Minecraft's own recipes, as a plugin makes them to put in the table in place of Bukkit's. Each keeps what
+// it was made of, which `recipe_tag` turns into what the server takes. What a recipe matches is asked of the
+// server's own code unless a plugin's class says it, `jrt.recipe_asks`.
+
+// A recipe's places: what says whether it's told of, its group and category, what it makes, and what it takes: a
+// list of ingredients or a pattern, or up to three by themselves, each an ingredient, an `Optional` with one or
+// null. A trim's pattern is where the group is.
+const BOOK: usize = 0
+const RESULT: usize = 1
+const FIRST: usize = 2
+const SECOND: usize = 3
+const THIRD: usize = 4
+
+const EXPERIENCE: usize = 0
+const TICKS: usize = 1
+const ADDS_COUNT: usize = 0
+
+// The parts they're made of.
+
+/// Whether somebody who learns the recipe is told of it.
+//@ net/minecraft/world/item/crafting/Recipe$CommonInfo.<init>(Z)V
+pub fn new_common(vm: mut Vm, this: Ref, shows: bool) {
+    vm.put_i(this, 0, if shows { 1 } else { 0 })
+}
+
+//@ net/minecraft/world/item/crafting/CraftingRecipe$CraftingBookInfo.<init>(Lnet/minecraft/world/item/crafting/CraftingBookCategory;Ljava/lang/String;)V
+//@ net/minecraft/world/item/crafting/AbstractCookingRecipe$CookingBookInfo.<init>(Lnet/minecraft/world/item/crafting/CookingBookCategory;Ljava/lang/String;)V
+pub fn new_book(vm: mut Vm, this: Ref, category: Ref, group: Ref) {
+    vm.put_r(this, 0, category)
+    vm.put_r(this, 1, group)
+}
+
+/// An ingredient around a choice of Bukkit's, or null for one of nothing.
+pub fn ingredient_of(vm: mut Vm, choice: Ref) -> Ref ! Thrown {
+    if choice == NULL or try takes_nothing(vm, choice) { return NULL }
+    // Minecraft has none for a kind of the plugin's own, which the plugin has to turn into one of Bukkit's.
+    if not is_bukkits(vm, choice) {
+        let name = vm.class_name(vm.class_at(choice))
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Minecraft has no ingredient for a {name}")
+    }
+    let made = vm.new_object(MINECRAFT_INGREDIENT)
+    vm.put_r(made, 0, choice)
+    return made
+}
+
+// What an `Optional` or an ingredient by itself has, or null.
+fn inside(vm: Vm, given: Ref) -> Ref ! Thrown {
+    if given == NULL or vm.is_a(given, MINECRAFT_INGREDIENT) { return given }
+    return if try is_present(vm, given) { try vm.get_r(given, 0) } else { NULL }
+}
+
+fn fits(vm: mut Vm, ingredient: Ref, item: Ref) -> bool ! Thrown {
+    let one = try inside(vm, ingredient)
+    if one == NULL { return (try item_in(vm, item)).is_empty() }
+    let choice = try vm.get_r(one, 0)
+    let shown = try mirror(vm, item)
+    return try test_any(mut vm, choice, shown)
+}
+
+// What the server knows an ingredient by. It can't ask a plugin's predicate, so a recipe that its plugin matches
+// shows the example the predicate came with, and any other isn't one it can use.
+fn ingredient_tag(vm: mut Vm, given: Ref, by_plugin: bool) -> Tag? ! Thrown {
+    let one = try inside(vm, given)
+    if one == NULL { return none }
+    let choice = try vm.get_r(one, 0)
+    if by_plugin and vm.is_a(choice, PREDICATE_CHOICE) {
+        let example = (try stack_nbt(vm, (try choices(vm, choice))[0])) else return none
+        return some(one_field(EXACT, Tag.List([example])))
+    }
+    return some(try choice_tag(mut vm, choice))
+}
+
+fn one_field(name: str, value: own Tag) -> Tag {
+    var out: LinkedMap<String, Tag> = LinkedMap()
+    out.insert(String(name), value)
+    return Tag.Compound(out)
+}
+
+/// The rows of a shape without those and the columns that are empty at its edges.
+//@ net/minecraft/world/item/crafting/ShapedRecipePattern.of(Ljava/util/Map;[Ljava/lang/String;)Lnet/minecraft/world/item/crafting/ShapedRecipePattern;
+pub fn pattern_of(vm: mut Vm, key: Ref, rows: Ref) -> Ref ! Thrown {
+    try vm.not_null(key)
+    var symbols: Map<String, Ref> = Map()
+    for (symbol, ingredient) in try pairs_of(mut vm, key) {
+        symbols.insert(char_text(try vm.get_i(symbol, 0)), ingredient)
+    }
+    var all: List<List<Ref>> = []
+    for i in 0..try vm.array_length(rows) {
+        var row: List<Ref> = []
+        for r in (try vm.text(try vm.load_r(rows, i))).runes() {
+            if r == ' ' {
+                row.push(NULL)
+                continue
+            }
+            let its = symbols.get("{r}") else fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "The shape has a {r} that stands for nothing")
+            row.push(try inside(vm, its))
+        }
+        if i > 0 and row.len() != all[0].len() { fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "The rows of a shape are all as long") }
+        all.push(row)
+    }
+    while not all.is_empty() and all[0].all(|c| c == NULL) { _ = all.remove(0) }
+    while not all.is_empty() and all[all.len() - 1].all(|c| c == NULL) { _ = all.pop() }
+    if all.is_empty() { fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "The shape is empty") }
+    var from = 0usize
+    var to = all[0].len()
+    while all.all(|row| row[from] == NULL) { from += 1 }
+    while all.all(|row| row[to - 1] == NULL) { to -= 1 }
+    var places: List<Ref> = []
+    for row in all { places.extend(row[from..to]) }
+    let made = vm.new_object(MINECRAFT_PATTERN)
+    let list = vm.new_list(places)
+    vm.put_r(made, 0, list)
+    vm.put_i(made, 0, i32.wrap(to - from))
+    vm.put_i(made, 1, i32.wrap(all.len()))
+    return made
+}
+
+/// What goes into a brewing stand: an item, and one potion of it where the second says which.
+//@ net/minecraft/world/item/crafting/PotionIngredient.<init>(Lnet/minecraft/world/item/crafting/Ingredient;Ljava/util/Optional;)V
+pub fn new_potion_ingredient(vm: mut Vm, this: Ref, item: Ref, potion: Ref) {
+    vm.put_r(this, 0, item)
+    vm.put_r(this, 1, potion)
+}
+
+/// How a transmuting recipe makes what it does: the item, and what the one that's put in had.
+//@ net/minecraft/world/item/crafting/TransmuteResult.fromTemplate(Lnet/minecraft/world/item/ItemStackTemplate;)Lnet/minecraft/world/item/crafting/TransmuteResult;
+pub fn transmute_result(vm: mut Vm, template: Ref) -> Ref ! Thrown {
+    try vm.not_null(template)
+    let made = vm.new_object(MINECRAFT_TRANSMUTE_RESULT)
+    vm.put_r(made, 0, template)
+    return made
+}
+
+/// How much of the material a transmuting recipe takes where nothing else is said, which is one.
+//@ net/minecraft/world/item/crafting/TransmuteRecipe.DEFAULT_MATERIAL_COUNT:Lnet/minecraft/advancements/predicates/MinMaxBounds$Ints;
+pub fn default_count(vm: mut Vm) -> Ref {
+    return vm.single(MINECRAFT_INTS)
+}
+
+// How the recipe book lays one out in a grid. The server works that out by itself of what it's told the recipe
+// takes, so these are only there to be given.
+
+//@ net/minecraft/world/item/crafting/PlacementInfo.createFromOptionals(Ljava/util/List;)Lnet/minecraft/world/item/crafting/PlacementInfo;
+pub fn placement(vm: mut Vm, ingredients: Ref) -> Ref ! Thrown {
+    try vm.not_null(ingredients)
+    return vm.new_object(MINECRAFT_PLACEMENT)
+}
+
+//@ net/minecraft/world/item/crafting/PlacementInfo.NOT_PLACEABLE:Lnet/minecraft/world/item/crafting/PlacementInfo;
+pub fn not_placeable(vm: mut Vm) -> Ref {
+    return vm.single(MINECRAFT_PLACEMENT)
+}
+
+// The recipes.
+
+//@ net/minecraft/world/item/crafting/ShapedRecipe.<init>(Lnet/minecraft/world/item/crafting/Recipe$CommonInfo;Lnet/minecraft/world/item/crafting/CraftingRecipe$CraftingBookInfo;Lnet/minecraft/world/item/crafting/ShapedRecipePattern;Lnet/minecraft/world/item/ItemStackTemplate;)V
+pub fn new_shaped(vm: mut Vm, this: Ref, common: Ref, book: Ref, pattern: Ref, result: Ref) ! Thrown {
+    try new_shapeless(mut vm, this, common, book, result, pattern)
+}
+
+/// What's in a list of ingredients can change afterwards without the recipe.
+//@ net/minecraft/world/item/crafting/ShapelessRecipe.<init>(Lnet/minecraft/world/item/crafting/Recipe$CommonInfo;Lnet/minecraft/world/item/crafting/CraftingRecipe$CraftingBookInfo;Lnet/minecraft/world/item/ItemStackTemplate;Ljava/util/List;)V
+pub fn new_shapeless(vm: mut Vm, this: Ref, common: Ref, book: Ref, result: Ref, ingredients: Ref) ! Thrown {
+    try vm.not_null(common)
+    try vm.not_null(book)
+    try vm.not_null(result)
+    try vm.not_null(ingredients)
+    var takes = ingredients
+    if not vm.is_a(ingredients, MINECRAFT_PATTERN) {
+        let all = try each(mut vm, ingredients)
+        takes = vm.new_list(all)
+    }
+    vm.put_r(this, BOOK, book)
+    vm.put_r(this, RESULT, result)
+    vm.put_r(this, FIRST, takes)
+}
+
+//@ net/minecraft/world/item/crafting/TransmuteRecipe.<init>(Lnet/minecraft/world/item/crafting/Recipe$CommonInfo;Lnet/minecraft/world/item/crafting/CraftingRecipe$CraftingBookInfo;Lnet/minecraft/world/item/crafting/Ingredient;Lnet/minecraft/world/item/crafting/Ingredient;Lnet/minecraft/advancements/predicates/MinMaxBounds$Ints;Lnet/minecraft/world/item/crafting/TransmuteResult;Z)V
+pub fn new_transmute(vm: mut Vm, this: Ref, common: Ref, book: Ref, input: Ref, material: Ref, _count: Ref, result: Ref, adds_count: bool) ! Thrown {
+    try vm.not_null(common)
+    vm.put_r(this, BOOK, book)
+    let template = try vm.get_r(result, 0)
+    vm.put_r(this, RESULT, template)
+    vm.put_r(this, FIRST, input)
+    vm.put_r(this, SECOND, material)
+    vm.put_i(this, ADDS_COUNT, if adds_count { 1 } else { 0 })
+}
+
+//@ net/minecraft/world/item/crafting/SmeltingRecipe.<init>(Lnet/minecraft/world/item/crafting/Recipe$CommonInfo;Lnet/minecraft/world/item/crafting/AbstractCookingRecipe$CookingBookInfo;Lnet/minecraft/world/item/crafting/Ingredient;Lnet/minecraft/world/item/ItemStackTemplate;FI)V
+//@ net/minecraft/world/item/crafting/BlastingRecipe.<init>(Lnet/minecraft/world/item/crafting/Recipe$CommonInfo;Lnet/minecraft/world/item/crafting/AbstractCookingRecipe$CookingBookInfo;Lnet/minecraft/world/item/crafting/Ingredient;Lnet/minecraft/world/item/ItemStackTemplate;FI)V
+//@ net/minecraft/world/item/crafting/SmokingRecipe.<init>(Lnet/minecraft/world/item/crafting/Recipe$CommonInfo;Lnet/minecraft/world/item/crafting/AbstractCookingRecipe$CookingBookInfo;Lnet/minecraft/world/item/crafting/Ingredient;Lnet/minecraft/world/item/ItemStackTemplate;FI)V
+//@ net/minecraft/world/item/crafting/CampfireCookingRecipe.<init>(Lnet/minecraft/world/item/crafting/Recipe$CommonInfo;Lnet/minecraft/world/item/crafting/AbstractCookingRecipe$CookingBookInfo;Lnet/minecraft/world/item/crafting/Ingredient;Lnet/minecraft/world/item/ItemStackTemplate;FI)V
+pub fn new_cooking(vm: mut Vm, this: Ref, common: Ref, book: Ref, input: Ref, result: Ref, experience: f32, ticks: i32) ! Thrown {
+    try new_stonecutter(mut vm, this, common, input, result)
+    vm.put_r(this, BOOK, book)
+    vm.put_f(this, EXPERIENCE, experience)
+    vm.put_i(this, TICKS, ticks)
+}
+
+//@ net/minecraft/world/item/crafting/StonecutterRecipe.<init>(Lnet/minecraft/world/item/crafting/Recipe$CommonInfo;Lnet/minecraft/world/item/crafting/Ingredient;Lnet/minecraft/world/item/ItemStackTemplate;)V
+pub fn new_stonecutter(vm: mut Vm, this: Ref, common: Ref, input: Ref, result: Ref) ! Thrown {
+    try vm.not_null(common)
+    try vm.not_null(input)
+    try vm.not_null(result)
+    vm.put_r(this, FIRST, input)
+    vm.put_r(this, RESULT, result)
+}
+
+//@ net/minecraft/world/item/crafting/SmithingTransformRecipe.<init>(Lnet/minecraft/world/item/crafting/Recipe$CommonInfo;Ljava/util/Optional;Lnet/minecraft/world/item/crafting/Ingredient;Ljava/util/Optional;Lnet/minecraft/world/item/ItemStackTemplate;)V
+pub fn new_transform(vm: mut Vm, this: Ref, common: Ref, template: Ref, base: Ref, addition: Ref, result: Ref) ! Thrown {
+    try new_stonecutter(mut vm, this, common, base, result)
+    vm.put_r(this, SECOND, addition)
+    vm.put_r(this, THIRD, template)
+}
+
+//@ net/minecraft/world/item/crafting/SmithingTrimRecipe.<init>(Lnet/minecraft/world/item/crafting/Recipe$CommonInfo;Lnet/minecraft/world/item/crafting/Ingredient;Lnet/minecraft/world/item/crafting/Ingredient;Lnet/minecraft/world/item/crafting/Ingredient;Lnet/minecraft/core/Holder;)V
+pub fn new_trim(vm: mut Vm, this: Ref, common: Ref, template: Ref, base: Ref, addition: Ref, pattern: Ref) ! Thrown {
+    try vm.not_null(common)
+    try vm.not_null(pattern)
+    vm.put_r(this, BOOK, pattern)
+    vm.put_r(this, FIRST, base)
+    vm.put_r(this, SECOND, addition)
+    vm.put_r(this, THIRD, template)
+}
+
+//@ net/minecraft/world/item/crafting/BrewingRecipe.<init>(Lnet/minecraft/world/item/crafting/PotionIngredient;Lnet/minecraft/world/item/crafting/PotionIngredient;Lnet/minecraft/world/item/ItemStackTemplate;)V
+pub fn new_brewing(vm: mut Vm, this: Ref, input: Ref, reagent: Ref, output: Ref) ! Thrown {
+    try new_stonecutter(mut vm, this, input, reagent, output)
+    vm.put_r(this, FIRST, input)
+    vm.put_r(this, SECOND, reagent)
+}
+
+//@ calcite/GameRecipe.result()Lnet/minecraft/world/item/ItemStackTemplate;
+//@ net/minecraft/world/item/crafting/BrewingRecipe.getOutput()Lnet/minecraft/world/item/ItemStackTemplate;
+pub fn its_result(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, RESULT)
+}
+
+//@ calcite/GameRecipe.group()Ljava/lang/String;
+pub fn its_group(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let book = try vm.get_r(this, BOOK)
+    return if book == NULL or vm.is_a(this, MINECRAFT_SMITHING_TRIM) { vm.new_text("") } else { try vm.get_r(book, 1) }
+}
+
+//@ net/minecraft/world/item/crafting/CraftingRecipe.category()Lnet/minecraft/world/item/crafting/CraftingBookCategory;
+//@ net/minecraft/world/item/crafting/ShapedRecipe.category()Lnet/minecraft/world/item/crafting/CraftingBookCategory;
+//@ net/minecraft/world/item/crafting/ShapelessRecipe.category()Lnet/minecraft/world/item/crafting/CraftingBookCategory;
+//@ net/minecraft/world/item/crafting/TransmuteRecipe.category()Lnet/minecraft/world/item/crafting/CraftingBookCategory;
+//@ net/minecraft/world/item/crafting/AbstractCookingRecipe.category()Lnet/minecraft/world/item/crafting/CookingBookCategory;
+pub fn its_category(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(try vm.get_r(this, BOOK), 0)
+}
+
+//@ net/minecraft/world/item/crafting/AbstractCookingRecipe.experience()F
+pub fn its_experience(vm: Vm, this: Ref) -> f32 ! Thrown {
+    return try vm.get_f(this, EXPERIENCE)
+}
+
+//@ net/minecraft/world/item/crafting/AbstractCookingRecipe.cookingTime()I
+pub fn cooking_time(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, TICKS)
+}
+
+// What they are to the server.
+
+/// The kind of a recipe, as the server names its serializer, and the type it's looked for by.
+pub fn kind_of(vm: Vm, recipe: Ref) -> (str, str)? {
+    for (class, kind, looked_for) in [(MINECRAFT_SHAPED, "crafting_shaped", "crafting"), (MINECRAFT_SHAPELESS, "crafting_shapeless", "crafting"), (MINECRAFT_TRANSMUTE, "crafting_transmute", "crafting"), (MINECRAFT_SMELTING, "smelting", "smelting"), (MINECRAFT_BLASTING, "blasting", "blasting"), (MINECRAFT_SMOKING, "smoking", "smoking"), (MINECRAFT_CAMPFIRE, "campfire_cooking", "campfire_cooking"), (MINECRAFT_STONECUTTER, "stonecutting", "stonecutting"), (MINECRAFT_SMITHING_TRANSFORM, "smithing_transform", "smithing"), (MINECRAFT_SMITHING_TRIM, "smithing_trim", "smithing"), (MINECRAFT_BREWING, "brewing", "brewing")] {
+        if vm.is_a(recipe, class) { return some((kind, looked_for)) }
+    }
+    return none
+}
+
+/// The bit that each of the types a plugin can match by itself has in `Vm.recipe_claims`, 0 for the others.
+pub fn claim_bit(looked_for: String) -> i32 {
+    return match looked_for {
+        "crafting" => 1,
+        "smithing" => 2,
+        "smelting" => 4,
+        "blasting" => 8,
+        "smoking" => 16,
+        "campfire_cooking" => 32,
+        _ => 0,
+    }
+}
+
+/// Whether a plugin's class says what a recipe matches: it's not one of the library's, and the plugin has the
+/// server ask it about such.
+pub fn is_matched_by_plugin(vm: Vm, recipe: Ref) -> bool {
+    let (_, looked_for) = kind_of(vm, recipe) else return false
+    if vm.recipe_claims & claim_bit(String(looked_for)) == 0 { return false }
+    let class = vm.class_at(recipe)
+    return not [MINECRAFT_SHAPED, MINECRAFT_SHAPELESS, MINECRAFT_TRANSMUTE, MINECRAFT_SMELTING, MINECRAFT_BLASTING, MINECRAFT_SMOKING, MINECRAFT_CAMPFIRE, MINECRAFT_SMITHING_TRANSFORM, MINECRAFT_SMITHING_TRIM].contains(class)
+}
+
+/// The recipe as the server takes it.
+pub fn recipe_tag(vm: mut Vm, recipe: Ref) -> Tag ! Thrown {
+    try vm.not_null(recipe)
+    let (kind, _) = kind_of(vm, recipe) else {
+        let name = vm.class_name(vm.class_at(recipe))
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "A {name} can't be added")
+    }
+    let by_plugin = is_matched_by_plugin(vm, recipe)
+    var out: LinkedMap<String, Tag> = LinkedMap()
+    out.insert("type", Tag.String("minecraft:{kind}"))
+    let first = try vm.get_r(recipe, FIRST)
+    let book = try vm.get_r(recipe, BOOK)
+    if kind.starts_with("crafting") or vm.is_a(recipe, MINECRAFT_COOKING) {
+        let its = try vm.get_r(book, 0)
+        if its != NULL { out.insert("category", Tag.String((try constant_name(vm, its)).to_lower_root())) }
+        let called = try vm.get_r(book, 1)
+        let text = if called == NULL { String() } else { try vm.text(called) }
+        if text != "" { out.insert("group", Tag.String(text)) }
+    }
+    match kind {
+        "crafting_shaped" => try put_pattern(mut vm, first, by_plugin, mut out),
+        "crafting_shapeless" => {
+            var all: List<Tag> = []
+            for one in try vm.items(first) {
+                if let tag = try ingredient_tag(mut vm, one, by_plugin) { all.push(tag) }
+            }
+            out.insert("ingredients", Tag.List(all))
+        },
+        "crafting_transmute" => {
+            try put_ingredients(mut vm, recipe, [("input", FIRST), ("material", SECOND)], by_plugin, mut out)
+            if vm.peek_i(recipe, ADDS_COUNT) != 0 { out.insert("add_material_count_to_result", Tag.Byte(1)) }
+        },
+        "smithing_transform" | "smithing_trim" => {
+            try put_ingredients(mut vm, recipe, [("base", FIRST), ("addition", SECOND), ("template", THIRD)], by_plugin, mut out)
+            if kind == "smithing_trim" { out.insert("pattern", Tag.String(try trim_id(vm, book))) }
+        },
+        "brewing" => {
+            for (name, place) in [("input", FIRST), ("reagent", SECOND)] {
+                let part = try vm.get_r(recipe, place)
+                out.insert(String(name), try brewed_tag(mut vm, part))
+            }
+        },
+        _ => {
+            try put_ingredients(mut vm, recipe, [("ingredient", FIRST)], by_plugin, mut out)
+            if vm.is_a(recipe, MINECRAFT_COOKING) {
+                out.insert("experience", Tag.Float(vm.peek_f(recipe, EXPERIENCE)))
+                out.insert("cookingtime", Tag.Int(vm.peek_i(recipe, TICKS)))
+            }
+        },
+    }
+    let template = try vm.get_r(recipe, RESULT)
+    if template != NULL {
+        let stack = try item_in(vm, try vm.get_r(template, 0))
+        if let nbt = stack.to_nbt() { out.insert(if kind == "brewing" { "output" } else { "result" }, nbt) }
+    }
+    if by_plugin { out.insert("calcite:by_claim", Tag.Byte(1)) }
+    return Tag.Compound(out)
+}
+
+fn put_ingredients(vm: mut Vm, recipe: Ref, places: List<(str, usize)>, by_plugin: bool, out: mut LinkedMap<String, Tag>) ! Thrown {
+    for (name, place) in places {
+        let given = try vm.get_r(recipe, place)
+        if let tag = try ingredient_tag(mut vm, given, by_plugin) { out.insert(String(name), tag) }
+    }
+}
+
+// Each place has a letter of its own.
+fn put_pattern(vm: mut Vm, pattern: Ref, by_plugin: bool, out: mut LinkedMap<String, Tag>) ! Thrown {
+    let width = usize.wrap(try vm.get_i(pattern, 0))
+    var key: LinkedMap<String, Tag> = LinkedMap()
+    var rows: List<Tag> = []
+    var row = String()
+    for (i, one) in (try vm.items(try vm.get_r(pattern, 0))).enumerate() {
+        if let tag = try ingredient_tag(mut vm, one, by_plugin) {
+            let letter = "{rune(b'a' + u8.wrap(i))}"
+            key.insert(letter.copy(), tag)
+            row.push_str(letter)
+        } else {
+            row.push_str(" ")
+        }
+        if (i + 1) % width == 0 {
+            rows.push(Tag.String(row.copy()))
+            row = String()
+        }
+    }
+    out.insert("pattern", Tag.List(rows))
+    out.insert("key", Tag.Compound(key))
+}
+
+fn brewed_tag(vm: mut Vm, given: Ref) -> Tag ! Thrown {
+    let its = try vm.get_r(given, 0)
+    let item = (try ingredient_tag(mut vm, its, false)) ?? Tag.List([])
+    return one_field("item", item)
+}
+
+// The ID of a trim's pattern, which its holder has as Bukkit's.
+fn trim_id(vm: Vm, holder: Ref) -> String ! Thrown {
+    let pattern = try vm.get_r(holder, 0)
+    return try whole_key(vm, try vm.get_r(try vm.get_r(pattern, 0), 0))
+}
+
+// What's put in, as a recipe is asked about it.
+
+/// A grid: its stacks row by row, none of its edges empty.
+pub fn crafting_input(vm: mut Vm, width: i32, height: i32, items: List<Ref>) -> Ref ! Thrown {
+    var filled = 0
+    for one in items {
+        if not (try item_in(vm, one)).is_empty() { filled += 1 }
+    }
+    let made = vm.new_object(MINECRAFT_CRAFTING_INPUT)
+    let list = vm.new_list(items.copy())
+    vm.put_r(made, 0, list)
+    vm.put_i(made, 0, width)
+    vm.put_i(made, 1, height)
+    vm.put_i(made, 2, filled)
+    return made
+}
+
+//@ net/minecraft/world/item/crafting/CraftingInput.items()Ljava/util/List;
+pub fn input_items(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ net/minecraft/world/item/crafting/CraftingInput.width()I = 0
+//@ net/minecraft/world/item/crafting/CraftingInput.height()I = 1
+//@ net/minecraft/world/item/crafting/CraftingInput.ingredientCount()I = 2
+pub fn input_size(vm: Vm, which: str, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, usize.parse(which) ?? 0)
+}
+
+//@ net/minecraft/world/item/crafting/CraftingInput.getItem(II)Lnet/minecraft/world/item/ItemStack;
+pub fn input_item(vm: Vm, this: Ref, column: i32, row: i32) -> Ref ! Thrown {
+    let all = try vm.items(try vm.get_r(this, 0))
+    let at = row.wrapping_mul(vm.peek_i(this, 0)).wrapping_add(column)
+    if at < 0 or usize.wrap(at) >= all.len() { fail Thrown.Bounds(at, i32.wrap(all.len())) }
+    return all[usize.wrap(at)]
+}
+
+//@ net/minecraft/world/item/crafting/SingleRecipeInput.item()Lnet/minecraft/world/item/ItemStack; = 0
+//@ net/minecraft/world/item/crafting/BrewingInput.input()Lnet/minecraft/world/item/ItemStack; = 0
+//@ net/minecraft/world/item/crafting/BrewingInput.reagent()Lnet/minecraft/world/item/ItemStack; = 1
+//@ net/minecraft/world/item/crafting/SmithingRecipeInput.template()Lnet/minecraft/world/item/ItemStack; = 0
+//@ net/minecraft/world/item/crafting/SmithingRecipeInput.base()Lnet/minecraft/world/item/ItemStack; = 1
+//@ net/minecraft/world/item/crafting/SmithingRecipeInput.addition()Lnet/minecraft/world/item/ItemStack; = 2
+pub fn input_part(vm: Vm, which: str, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, usize.parse(which) ?? 0)
+}
+
+// Whether they match, where a plugin's class leaves it to them.
+
+//@ calcite/GameRecipe.matches(Lnet/minecraft/world/item/crafting/RecipeInput;Lnet/minecraft/world/level/Level;)Z
+//@ net/minecraft/world/item/crafting/ShapedRecipe.matches(Lnet/minecraft/world/item/crafting/CraftingInput;Lnet/minecraft/world/level/Level;)Z
+//@ net/minecraft/world/item/crafting/ShapelessRecipe.matches(Lnet/minecraft/world/item/crafting/CraftingInput;Lnet/minecraft/world/level/Level;)Z
+//@ net/minecraft/world/item/crafting/AbstractCookingRecipe.matches(Lnet/minecraft/world/item/crafting/SingleRecipeInput;Lnet/minecraft/world/level/Level;)Z
+//@ net/minecraft/world/item/crafting/SmithingTransformRecipe.matches(Lnet/minecraft/world/item/crafting/SmithingRecipeInput;Lnet/minecraft/world/level/Level;)Z
+//@ net/minecraft/world/item/crafting/SmithingTrimRecipe.matches(Lnet/minecraft/world/item/crafting/SmithingRecipeInput;Lnet/minecraft/world/level/Level;)Z
+pub fn matches(vm: mut Vm, this: Ref, input: Ref, _level: Ref) -> bool ! Thrown {
+    try vm.not_null(input)
+    let first = try vm.get_r(this, FIRST)
+    if vm.is_a(this, MINECRAFT_SHAPED) and vm.is_a(input, MINECRAFT_CRAFTING_INPUT) { return try fits_pattern(mut vm, first, input) }
+    if vm.is_a(this, MINECRAFT_SHAPELESS) and vm.is_a(input, MINECRAFT_CRAFTING_INPUT) { return try fits_list(mut vm, first, input) }
+    if vm.is_a(this, MINECRAFT_COOKING) and vm.is_a(input, SINGLE_RECIPE_INPUT) {
+        let item = try vm.get_r(input, 0)
+        return try fits(mut vm, first, item)
+    }
+    if (vm.is_a(this, MINECRAFT_SMITHING_TRANSFORM) or vm.is_a(this, MINECRAFT_SMITHING_TRIM)) and vm.is_a(input, MINECRAFT_SMITHING_INPUT) {
+        for (place, part) in [(THIRD, 0usize), (FIRST, 1), (SECOND, 2)] {
+            let takes = try vm.get_r(this, place)
+            let item = try vm.get_r(input, part)
+            if not try fits(mut vm, takes, item) { return false }
+        }
+        return true
+    }
+    let name = vm.class_name(vm.class_at(this))
+    vm.host.log("WARN", "Calcite can't say what a {name} matches here, so it doesn't")
+    return false
+}
+
+fn fits_pattern(vm: mut Vm, pattern: Ref, input: Ref) -> bool ! Thrown {
+    let width = vm.peek_i(input, 0)
+    let height = vm.peek_i(input, 1)
+    if (try vm.get_i(pattern, 0)) != width or vm.peek_i(pattern, 1) != height { return false }
+    let takes = try vm.items(try vm.get_r(pattern, 0))
+    let items = try vm.items(try vm.get_r(input, 0))
+    for is_mirrored in [false, true] {
+        var all_fit = true
+        for i in 0..items.len() {
+            let row = i / usize.wrap(width)
+            let column = i % usize.wrap(width)
+            let at = row * usize.wrap(width) + if is_mirrored { usize.wrap(width) - 1 - column } else { column }
+            if not try fits(mut vm, takes[at], items[i]) {
+                all_fit = false
+                break
+            }
+        }
+        if all_fit { return true }
+    }
+    return false
+}
+
+// Whether each ingredient has a stack of its own.
+fn fits_list(vm: mut Vm, ingredients: Ref, input: Ref) -> bool ! Thrown {
+    let takes = try vm.items(ingredients)
+    var items: List<Ref> = []
+    for one in try vm.items(try vm.get_r(input, 0)) {
+        if not (try item_in(vm, one)).is_empty() { items.push(one) }
+    }
+    if items.len() != takes.len() { return false }
+    // The sets of ingredients that the first stacks can have, each a bit.
+    var sets: List<u32> = [0]
+    for item in items {
+        var next: List<u32> = []
+        for (i, one) in takes.enumerate() {
+            if not try fits(mut vm, one, item) { continue }
+            for had in sets {
+                let with = had | (1u32 << u32.wrap(i))
+                if with != had and not next.contains(with) { next.push(with) }
+            }
+        }
+        sets = next
+    }
+    return not sets.is_empty()
+}
+
+/// What's left of each stack in a grid once something is crafted of them, such as an empty bucket.
+//@ net/minecraft/world/item/crafting/CraftingRecipe.defaultCraftingReminder(Lnet/minecraft/world/item/crafting/CraftingInput;)Lnet/minecraft/core/NonNullList;
+pub fn default_left(vm: mut Vm, input: Ref) -> Ref ! Thrown {
+    var all: List<Ref> = []
+    for one in try vm.items(try vm.get_r(input, 0)) {
+        let id = (try item_in(vm, one)).id.trim_prefix("minecraft:").to_upper_root()
+        let material = find_constant(mut vm, MATERIAL, id)
+        let left = if material == NULL { NULL } else { try crafting_remainder(mut vm, material) }
+        let stack = if left == NULL { Stack() } else { Stack.new("minecraft:{(try constant_name(vm, left)).to_lower_root()}", 1) }
+        all.push(around(mut vm, stack))
+    }
+    return vm.new_with(NON_NULL_LIST, Data.Items(Items { list: all }))
+}
+
+//@ net/minecraft/world/item/crafting/CraftingRecipe.getRemainingItems(Lnet/minecraft/world/item/crafting/CraftingInput;)Lnet/minecraft/core/NonNullList;
+//@ net/minecraft/world/item/crafting/ShapedRecipe.getRemainingItems(Lnet/minecraft/world/item/crafting/CraftingInput;)Lnet/minecraft/core/NonNullList;
+//@ net/minecraft/world/item/crafting/ShapelessRecipe.getRemainingItems(Lnet/minecraft/world/item/crafting/CraftingInput;)Lnet/minecraft/core/NonNullList;
+//@ net/minecraft/world/item/crafting/TransmuteRecipe.getRemainingItems(Lnet/minecraft/world/item/crafting/CraftingInput;)Lnet/minecraft/core/NonNullList;
+pub fn left_after(vm: mut Vm, _this: Ref, input: Ref) -> Ref ! Thrown {
+    return try default_left(mut vm, input)
+}
+
+/// The object a type of recipes has, by its name without `minecraft:`, always the same one.
+pub fn recipe_type(vm: mut Vm, name: String) -> Ref {
+    let one = vm.single(MINECRAFT_RECIPE_TYPE)
+    var all = vm.peek_r(one, 0)
+    if all == NULL {
+        all = new_table(mut vm, LINKED_HASH_MAP, false)
+        vm.put_r(one, 0, all)
+    }
+    let key = vm.new_text(name.copy())
+    if let ok(had) = table_get(mut vm, all, key) {
+        if had != NULL { return had }
+    }
+    let made = vm.new_object(MINECRAFT_RECIPE_TYPE)
+    vm.put_r(made, 0, key)
+    if let err(_) = table_put(mut vm, all, key, made) { return made }
+    return made
+}
+
+/// Bukkit's category for one of Minecraft's, or the other way: they have the same names.
+fn category_in(vm: mut Vm, class: i32, given: Ref) -> Ref ! Thrown {
+    let name = try constant_name(vm, given)
+    return find_constant(mut vm, class, name)
+}
+
+//@ org/bukkit/craftbukkit/inventory/CraftRecipe.getCategory(Lorg/bukkit/inventory/recipe/CraftingBookCategory;)Lnet/minecraft/world/item/crafting/CraftingBookCategory;
+pub fn crafting_category(vm: mut Vm, given: Ref) -> Ref ! Thrown {
+    return try category_in(mut vm, MINECRAFT_CRAFTING_CATEGORY, given)
+}
+
+//@ org/bukkit/craftbukkit/inventory/CraftRecipe.getCategory(Lorg/bukkit/inventory/recipe/CookingBookCategory;)Lnet/minecraft/world/item/crafting/CookingBookCategory;
+pub fn cooking_category(vm: mut Vm, given: Ref) -> Ref ! Thrown {
+    return try category_in(mut vm, MINECRAFT_COOKING_CATEGORY, given)
+}

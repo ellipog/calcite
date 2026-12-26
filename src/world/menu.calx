@@ -29,14 +29,13 @@ import java.fraction.{Fraction, ZERO}
 import nbt.tag.{Tag}
 import protocol.wire.{DecodeError, Reader}
 import registry.components.{CONTAINER_STACK_DEPTH, ENTITY_ITEM_DEPTH, ItemCodecs, PLAYER_STACK_DEPTH, SHULKER_STACK_DEPTH}
-import registry.craft_answers.{CraftAsk}
 import world.strict_stack.{template_created}
 import world.anvil.{Anvil, remove_component}
 import world.enchanting_table.{enchantable}
-import world.smithing.{smithing_find, smithing_made}
+import world.smithing.{smithing_answer, smithing_claimed, smithing_find, smithing_made, smithing_wanted}
 import world.grindstone.{grind_experience, grind_result, grindable, set_component}
 import world.bundle_weight.{Weight, content_weight, item_weight, most_to_add, stacked_weight}
-import world.crafting.{Input, crafting_index, find as find_crafting, look, made_by, matches_recipe, remaining as left_in_grid, wanted as wanted_craft}
+import world.crafting.{Input, CraftWanted, crafting_index, find as find_crafting, look, made_by, matches_recipe, remaining as left_in_grid, wanted as wanted_craft}
 import world.equal.{same_patch, same_value}
 import world.inventory.{Inventory, MENU_SLOTS, OFFHAND, armor as armor_slot, kept_pick, pick_marked, pick_unmarked}
 import world.recipes.{Placing, RecipeBook, Recipes, stack_key}
@@ -286,15 +285,19 @@ impl Slots {
 
     /// What a plugin has to be asked before what this crafting grid makes is known, or none
     /// (CAL-2676).
-    pub fn craft_wanted(self, items: ItemCodecs) -> CraftAsk? {
+    pub fn craft_wanted(self, items: ItemCodecs) -> CraftWanted? {
         let recipes = self.recipes else return none
+        if self.kind == SMITHING_MENU {
+            let ask = smithing_wanted(recipes.value, get(self, 0), get(self, 1), get(self, 2), items) else return none
+            return some(CraftWanted.Claims(ask))
+        }
         return wanted_craft(recipes.value, grid_input(self), items)
     }
 
     /// `slotChangedCraftingGrid` again, now that the plugins were asked.
     pub fn craft_again(mut self, items: ItemCodecs) -> List<Effect> {
         var fx = List<Effect>()
-        craft(mut self, items, mut fx)
+        if self.kind == SMITHING_MENU { smith_result(mut self, items, mut fx) } else { craft(mut self, items, mut fx) }
         return fx
     }
 
@@ -557,8 +560,9 @@ pub enum Effect {
     /// the stack it takes, `copyAndClear`; the slot's stack being the lectern's book itself, the
     /// lectern's left with none, though its block still says it has one (CAL-1341).
     BookEmptied
-    /// What the crafting grid of the menu of the kind given makes is a plugin's to say, which
-    /// wasn't asked of it yet, so the network asks and crafts it again (CAL-2676).
+    /// What the crafting grid or the smithing table of the menu of the kind given makes is a
+    /// plugin's to say, which wasn't asked of it yet, so the network asks and crafts it again
+    /// (CAL-2676).
     Unknown(i32)
     /// The container's `setChanged`, as a slot of it is set, taken from or clicked (CAL-144).
     Changed
@@ -2421,9 +2425,39 @@ fn loom_quick_move(s: mut Slots, n: usize, items: ItemCodecs, who: Clicker, fx: 
 
 // A smithing table's `createResult` (CAL-338): the first smithing recipe its template, base and
 // addition match, used, `setRecipeUsed`, and what it makes in its result, `assemble`, a
-// transform's warned of in `fx` where it isn't valid (CAL-1201); else none used and nothing.
+// transform's warned of in `fx` where it isn't valid (CAL-1201); else none used and nothing. Where
+// plugins have a claim on smithing it's what they said (D3003).
 fn smith_result(s: mut Slots, items: ItemCodecs, fx: mut List<Effect>) {
     let r = s.recipes.copy() else return
+    if smithing_claimed(items) {
+        var used: UsedRecipe? = none
+        var made: Tag? = none
+        var is_known = get(s, 0) == none and get(s, 1) == none and get(s, 2) == none
+        var as_found = false
+        if let answer = smithing_answer(get(s, 0), get(s, 1), get(s, 2), items) {
+            is_known = true
+            as_found = answer.value.as_found
+            if let said = answer.value.said {
+                if let at = r.value.find(said.recipe) {
+                    used = some(recipe_held(r.value, at))
+                    made = said.made.copy()
+                    if made == none {
+                        var warned = List<String>()
+                        for k in 0..r.value.smithing.len() {
+                            if r.value.smithing[k].at == at { made = smithing_made(r.value, k, get(s, 1), get(s, 2), items, mut warned) }
+                        }
+                        warn_of(mut fx, warned)
+                    }
+                }
+            }
+        }
+        if not as_found {
+            if not is_known { fx.push(Effect.Unknown(s.kind)) }
+            s.used = used
+            put(mut s, 3, made)
+            return
+        }
+    }
     if let k = smithing_find(r.value, get(s, 0), get(s, 1), get(s, 2)) {
         s.used = some(recipe_held(r.value, r.value.smithing[k].at))
         var warned = List<String>()
@@ -3207,8 +3241,7 @@ fn craft_with(s: mut Slots, hint: usize?, items: ItemCodecs, fx: mut List<Effect
         }
         if found == none {
             let seen = look(r.value, input, items, mut warned)
-            found = seen.at
-            if seen.unknown != none { fx.push(Effect.Unknown(s.kind)) }
+            if seen.unknown != none or seen.claims { fx.push(Effect.Unknown(s.kind)) } else { found = seen.at }
         }
         if let i = found {
             let at = r.value.crafting[i].at

@@ -8,6 +8,8 @@ import nbt.tag.{Tag}
 
 /// How many answers are kept, and how many a grid may ask for.
 pub const CRAFT_ANSWERS: usize = 512
+/// How many answers of the `recipes` claims are kept.
+pub const CLAIM_ANSWERS: usize = 64
 
 /// A crafting grid a plugin is asked about: the recipe and its serializer, by whole ID, and the
 /// grid as `CraftingInput` has it, trimmed, its stacks of one each.
@@ -25,9 +27,127 @@ pub struct CraftAnswer {
     pub made: Tag?
 }
 
+/// The recipe types a `recipes` claim can name, each its bit in `CraftAnswers.claims` by its place.
+pub const CLAIMED_TYPES: [str; 6] = ["minecraft:crafting", "minecraft:smithing", "minecraft:smelting", "minecraft:blasting", "minecraft:smoking", "minecraft:campfire_cooking"]
+pub const CRAFTING_CLAIM: u32 = 1
+pub const SMITHING_CLAIM: u32 = 2
+/// Those a furnace, a blast furnace, a smoker or a campfire cooks by.
+pub const COOKING_CLAIMS: u32 = 60
+
+/// The bit of the recipe type `kind`, 0 for one no claim can name.
+pub fn claim_bit(kind: String) -> u32 {
+    for i in 0..CLAIMED_TYPES.len() {
+        if kind == CLAIMED_TYPES[i] { return 1u32 << u32.wrap(i) }
+    }
+    return 0
+}
+
+/// What a recipe makes of what's put in: the recipe by its whole ID, the stack it makes, and for a
+/// crafting recipe what's left in each place, none for what the game leaves (D3003).
+pub struct RecipeSaid {
+    pub recipe: String
+    pub made: Tag?
+    pub left: List<Tag?>? = none
+}
+
+/// What the claims on a recipe type are asked: the type, one of each stack put in, a crafting grid's
+/// trimmed `width` by `height` and others in one row, whether a crafter block asks, and what's found without them.
+pub struct RecipeAsk {
+    pub kind: String
+    pub width: usize
+    pub height: usize
+    pub inputs: List<Tag?>
+    pub automated: bool = false
+    pub found: RecipeSaid? = none
+}
+
+impl RecipeAsk {
+    /// Whether it's of the type `kind` with the stacks `inputs`, `width` by `height`, however many
+    /// there are of each.
+    pub fn holds(self, kind: String, width: usize, height: usize, inputs: List<Tag?>) -> bool {
+        if self.kind != kind or self.width != width or self.height != height or self.inputs.len() != inputs.len() { return false }
+        for i in 0..inputs.len() {
+            if let a = self.inputs[i] {
+                let b = inputs[i] else return false
+                if not same_kind(a, b) { return false }
+            } else if inputs[i] != none {
+                return false
+            }
+        }
+        return true
+    }
+}
+
+impl RecipeAsk {
+    /// It as a level asks it, with what's found without the claims.
+    pub fn fields(self) -> JavaHashMap<String, Tag> {
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert("type", Tag.Str(self.kind.copy()))
+        if let stack = self.inputs[0] { fields.insert("input", stack.copy()) }
+        if let said = self.found { fields.insert("found", said.tag()) }
+        return fields
+    }
+
+    /// The same from its fields.
+    pub fn of_fields(fields: JavaHashMap<String, Tag>) -> RecipeAsk {
+        let Tag.Str(kind) = part(fields, "type") else return RecipeAsk { kind: String(), width: 0, height: 0, inputs: [] }
+        return RecipeAsk { kind: kind.copy(), width: 1, height: 1, inputs: [fields.find("input")?.copy()], found: RecipeSaid.of_tag(part(fields, "found")) }
+    }
+}
+
+impl RecipeSaid {
+    pub fn tag(self) -> Tag {
+        var out = JavaHashMap<String, Tag>()
+        out.insert("recipe", Tag.Str(self.recipe.copy()))
+        if let stack = self.made { out.insert("result", stack.copy()) }
+        return Tag.Compound(out)
+    }
+
+    pub fn of_tag(tag: Tag) -> RecipeSaid? {
+        let Tag.Compound(m) = tag else return none
+        let Tag.Str(recipe) = part(m, "recipe") else return none
+        return some(RecipeSaid { recipe: recipe.copy(), made: m.find("result")?.copy() })
+    }
+}
+
+/// `answer` in the fields it's asked with, for the level to read.
+pub fn put_answer(fields: mut JavaHashMap<String, Tag>, answer: RecipeAnswer) {
+    fields.insert("answered", Tag.Byte(if answer.failed { 3i8 } else if answer.as_found { 2i8 } else { 1i8 }))
+    if let said = answer.said { fields.insert("said", said.tag()) }
+}
+
+/// The answer to `ask` in `fields`, or none where nobody could be asked.
+pub fn answer_in(ask: RecipeAsk, fields: JavaHashMap<String, Tag>) -> RecipeAnswer? {
+    let Tag.Byte(how) = part(fields, "answered") else return none
+    return some(RecipeAnswer { ask: ask.copy(), said: RecipeSaid.of_tag(part(fields, "said")), as_found: how != 1, failed: how == 3 })
+}
+
+// Whether two stacks have the same item and components.
+fn same_kind(a: Tag, b: Tag) -> bool {
+    let Tag.Compound(x) = a else return a.java_equals(b)
+    let Tag.Compound(y) = b else return false
+    return part(x, "id") == part(y, "id") and part(x, "components").java_equals(part(y, "components"))
+}
+
+fn part(m: JavaHashMap<String, Tag>, name: str) -> Tag {
+    return if let there = m.find(name) { there.copy() } else { Tag.End }
+}
+
+/// What they answered: what's made, or none where nothing matches. With `as_found` it's what's
+/// found without them, as it also is where a call `failed`.
+pub struct RecipeAnswer {
+    pub ask: RecipeAsk
+    pub said: RecipeSaid?
+    pub as_found: bool = false
+    pub failed: bool = false
+}
+
 /// The latest answers, the newest first.
 pub struct CraftAnswers {
     pub list: List<Shared<CraftAnswer>> = List<Shared<CraftAnswer>>()
+    /// The recipe types with a `recipes` claim, by `claim_bit`, and what those answered (D3003).
+    pub claims: u32 = 0
+    pub claimed: List<Shared<RecipeAnswer>> = List<Shared<RecipeAnswer>>()
 }
 
 impl CraftAnswers {
@@ -38,6 +158,29 @@ impl CraftAnswers {
             if list.len() >= CRAFT_ANSWERS { break }
             list.push(had.copy())
         }
-        return CraftAnswers { list: list }
+        return CraftAnswers { list: list, claims: self.claims, claimed: self.claimed.copy() }
+    }
+
+    /// These with the claims' `answer` first, and the oldest let go.
+    pub fn with_claimed(self, answer: own RecipeAnswer) -> CraftAnswers {
+        var claimed: List<Shared<RecipeAnswer>> = [Shared(answer)]
+        for had in self.claimed {
+            if claimed.len() >= CLAIM_ANSWERS { break }
+            claimed.push(had.copy())
+        }
+        return CraftAnswers { list: self.list.copy(), claims: self.claims, claimed: claimed }
+    }
+
+    /// What the claims answered of `inputs`, `width` by `height`, for the type `kind`, or none where
+    /// they weren't asked. A crafter block's answer is for crafter blocks where `automated` says
+    /// which it's for.
+    pub fn answered(self, kind: str, width: usize, height: usize, inputs: List<Tag?>, automated: bool?) -> Shared<RecipeAnswer>? {
+        for a in self.claimed {
+            if let which = automated {
+                if a.value.ask.automated != which { continue }
+            }
+            if a.value.ask.holds(String(kind), width, height, inputs) { return some(a.copy()) }
+        }
+        return none
     }
 }

@@ -140,7 +140,7 @@ Tiradas de la tabla de botín que nombra la reclamación.
 
 ## recipes
 
-Coincidencias y resultados de recetas de fabricación, fundición, herrería, cortapiedras y tipos personalizados.
+Coincidencias y resultados de recetas. Reclama `minecraft:crafting`, `minecraft:smithing`, `minecraft:smelting`, `minecraft:blasting`, `minecraft:smoking` o `minecraft:campfire_cooking`.
 
 | ID | Desde | Ámbito | Funcionalidad | Exclusivo |
 | --- | --- | --- | --- | --- |
@@ -148,7 +148,7 @@ Coincidencias y resultados de recetas de fabricación, fundición, herrería, co
 
 | Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `match` | 0 | Busca la receta para unas entradas. | ID de operación, seguido de un compuesto NBT con `type` e `inputs`. | Un compuesto NBT con `recipe` y `result`, o nada si no hay coincidencia. |
+| `match` | 0 | Se llama después de que vanilla busque la receta. La respuesta se guarda hasta que cambian las recetas o las reclamaciones, aunque un horno o una hoguera vuelve a preguntar tras 20 ticks. Si falla, el host usa la coincidencia de vanilla, y una receta con `calcite:by_claim` no corresponde. | El ID de operación en little-endian, seguido de un compuesto NBT binario sin nombre: `type` (cadena) e `inputs`, una lista con una pila de objetos guardada para cada hueco, siempre con cantidad 1, o un compuesto vacío para un hueco vacío. La fabricación tiene la cuadrícula sin sus bordes vacíos, y `width` y `height` (enteros) y `crafter` (byte, 1 si pregunta un fabricador). La herrería tiene la plantilla, la base y la adición. La cocción tiene un objeto. | Nada si no hay coincidencia, o un compuesto NBT binario sin nombre: `recipe`, el ID de una receta de este tipo (cadena), un `result` opcional, la pila de objetos que hace, y para la fabricación un `remaining` opcional, una lista de lo que queda en cada hueco, con un compuesto vacío para nada. Sin `result` es lo que la propia receta hace con estos objetos, y sin `remaining` cada objeto deja lo mismo que en vanilla. |
 
 ## trades
 

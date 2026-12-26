@@ -140,7 +140,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 ## recipes
 
-クラフト、精錬、鍛冶、石切り、カスタムレシピタイプでの照合と結果。
+レシピの照合と結果。`minecraft:crafting`、`minecraft:smithing`、`minecraft:smelting`、`minecraft:blasting`、`minecraft:smoking`、`minecraft:campfire_cooking` のいずれかを取得します。
 
 | ID | 導入バージョン | スコープ | 機能 | 排他 |
 | --- | --- | --- | --- | --- |
@@ -148,7 +148,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | 操作 | ID | 内容 | 入力 | 出力 |
 | --- | --- | --- | --- | --- |
-| `match` | 0 | 指定された入力に合うレシピを探します。 | 操作 ID の後に `type` と `inputs` を含む NBT コンパウンド。 | `recipe` と `result` の NBT コンパウンド。一致しなければ何も返しません。 |
+| `match` | 0 | バニラがレシピを探した後に呼ばれます。答えはレシピか取得が変わるまで保持されますが、かまどと焚き火は 20 ティック後にもう一度問い合わせます。失敗した場合、ホストはバニラの照合結果を使い、`calcite:by_claim` のレシピは合いません。 | リトルエンディアンの操作 ID の後に、名前のないバイナリ NBT コンパウンド。`type`（文字列）と `inputs`（場所ごとの保存形式のアイテムスタックのリスト。個数は常に 1、空の場所は空のコンパウンド）を含みます。クラフトは空の縁を除いたグリッドで、`width` と `height`（整数）、`crafter`（バイト、自動作業台が問い合わせるときは 1）も含みます。鍛冶は型、ベース、追加素材です。調理はアイテム 1 つです。 | 一致しなければ何も返しません。一致すれば名前のないバイナリ NBT コンパウンド。`recipe` はこのタイプのレシピの ID（文字列）、省略可能な `result` はできあがるアイテムスタック、クラフトで省略可能な `remaining` はそれぞれの場所に残るもののリストで、何も残らなければ空のコンパウンドです。`result` を省くと、レシピ自体がこれらのアイテムから作るものになり、`remaining` を省くと、どのアイテムもバニラと同じものを残します。 |
 
 ## trades
 

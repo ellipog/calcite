@@ -56,11 +56,11 @@ permissions = "ranks"
 
 | 呼び出し | 戻り値 | 失敗するステータス |
 | --- | --- | --- |
-| `provider_claim(provider, target, mode, priority)` | 取得。プラグインの読み込み中に `@override` が代わりに行います。 | `providers` がなければ `missing_capability`。ホストがルーティングしないプロバイダー、`worldgen` 機能なしの `"worldgen"`、`feature_types` 機能なしの `"feature"`、バニラのタイプに対する `"feature"` の取得、`*` かゴールセレクターも Brain も持たない種類に対する `"mob_ai"` の取得、`*` かモブでない種類に対する `"pathfinding"` または `"physics"` の取得、`*`、`minecraft:player`、モブの種類のいずれでもない対象に対する `"combat"` の取得、`*` に対する `"block_rules"` の取得、`*` またはサーバーが問い合わせないテーブルに対する `"loot"` の取得、またはそれぞれの節に書かれていない対象に対する `"spawning"`、`"fluid_rules"`、`"trades"` の取得は `unsupported`。`auth` 権限なしの `"auth"`、またはサーバー管理者がそのために設定していないプラグインからの `local:identity` は `denied`。`"permissions"`、`"auth"`、`"worldgen"`、`"feature"` のラップ、対象が名前空間付き ID でない `"feature"`、すべて以外を対象とする `"permissions"`、すべてと `local:identity` 以外を対象とする `"auth"`、対象が `*` でも名前空間付き ID でもない `"worldgen"` または `"combat"`、対象が名前空間付き ID でない `"mob_ai"`、`"pathfinding"`、`"physics"`、`"block_rules"`、`"loot"` は `bad_argument`。同じ対象への 2 回目の取得と、すでに取得しているプラグインがある `"auth"` は `conflict`。読み込み後は `wrong_phase`。 |
+| `provider_claim(provider, target, mode, priority)` | 取得。プラグインの読み込み中に `@override` が代わりに行います。 | `providers` がなければ `missing_capability`。ホストがルーティングしないプロバイダー、`worldgen` 機能なしの `"worldgen"`、`feature_types` 機能なしの `"feature"`、バニラのタイプに対する `"feature"` の取得、`*` かゴールセレクターも Brain も持たない種類に対する `"mob_ai"` の取得、`*` かモブでない種類に対する `"pathfinding"` または `"physics"` の取得、`*`、`minecraft:player`、モブの種類のいずれでもない対象に対する `"combat"` の取得、`*` に対する `"block_rules"` の取得、`*` またはサーバーが問い合わせないテーブルに対する `"loot"` の取得、またはそれぞれの節に書かれていない対象に対する `"spawning"`、`"fluid_rules"`、`"recipes"`、`"trades"` の取得は `unsupported`。`auth` 権限なしの `"auth"`、またはサーバー管理者がそのために設定していないプラグインからの `local:identity` は `denied`。`"permissions"`、`"auth"`、`"worldgen"`、`"feature"` のラップ、対象が名前空間付き ID でない `"feature"`、すべて以外を対象とする `"permissions"`、すべてと `local:identity` 以外を対象とする `"auth"`、対象が `*` でも名前空間付き ID でもない `"worldgen"` または `"combat"`、対象が名前空間付き ID でない `"mob_ai"`、`"pathfinding"`、`"physics"`、`"block_rules"`、`"loot"`、`"recipes"` は `bad_argument`。同じ対象への 2 回目の取得と、すでに取得しているプラグインがある `"auth"` は `conflict`。読み込み後は `wrong_phase`。 |
 | `worldgen_claim(target, mode, priority, stages)` | 取得。マスク `stages` に含まれるワールド生成のステージをラップするか、置き換えます。`@override` の `stages:` が代わりに行います。 | [ワールド生成](worldgen.md#when-it-runs)を参照してください。 |
-| `provider_call_next(provider, input)` | `input` で実行した、現在の操作に対する次のレイヤーの出力。`provider` はその呼び出しの対象の取得です。[ラップ](#wraps)を参照してください。 | 取得自身の呼び出しの外、`"mob_ai"` の `goal` の呼び出しの中、または 1 つの操作の中での 2 回目の呼び出しは `wrong_phase`。`"mob_ai"` と `"block_rules"` の操作では、`provider_call_next` と `provider_call_vanilla` をそれぞれ 1 回実行できます。ほかのプロバイダーの操作では、2 つのうちどちらか一方だけを 1 回実行できます。自分の取得以外を指定した呼び出しや、プラグインが無効になった次のレイヤーは `stale_handle`。`"permissions"`、`"auth"`、ストレージの取得は `unsupported`。その操作の入力全体ではない入力は `bad_layout`。`"loot"`、`"pathfinding"`、`"spawning"`、`"trades"`、`"worldgen"` は、その操作自身の入力をそのまま渡した場合だけ受け付けます。深さの上限を超えると `denied`。[ラップ](#wraps)のとおり `budget_exceeded` または `service_failed`、および次のレイヤー自身のエラー。 |
+| `provider_call_next(provider, input)` | `input` で実行した、現在の操作に対する次のレイヤーの出力。`provider` はその呼び出しの対象の取得です。[ラップ](#wraps)を参照してください。 | 取得自身の呼び出しの外、`"mob_ai"` の `goal` の呼び出しの中、または 1 つの操作の中での 2 回目の呼び出しは `wrong_phase`。`"mob_ai"` と `"block_rules"` の操作では、`provider_call_next` と `provider_call_vanilla` をそれぞれ 1 回実行できます。ほかのプロバイダーの操作では、2 つのうちどちらか一方だけを 1 回実行できます。自分の取得以外を指定した呼び出しや、プラグインが無効になった次のレイヤーは `stale_handle`。`"permissions"`、`"auth"`、ストレージの取得は `unsupported`。その操作の入力全体ではない入力は `bad_layout`。`"loot"`、`"pathfinding"`、`"recipes"`、`"spawning"`、`"trades"`、`"worldgen"` は、その操作自身の入力をそのまま渡した場合だけ受け付けます。深さの上限を超えると `denied`。[ラップ](#wraps)のとおり `budget_exceeded` または `service_failed`、および次のレイヤー自身のエラー。 |
 | `provider_call_vanilla(provider, input)` | 連鎖の残りを飛ばした、現在の操作に対するバニラの出力。 | 次のレイヤーによるエラーを除いて `provider_call_next` と同じ。 |
-| `provider_claim_ops(provider, ops)` | なし。[戦闘](#combat)のとおり、`"combat"`、`"block_rules"`、`"fluid_rules"`、`"loot"`、`"pathfinding"`、`"spawning"`、`"trades"` または `"worldgen"` の取得を `ops` が示す操作（それぞれ `1 << op`）に限定します。`@override` の `ops:` が代わりにこの呼び出しを行います。`"worldgen"` だけは自分で呼び出してください。 | ほかのプロバイダーの取得は `unsupported`。取得でないハンドルは `bad_handle`。0 またはプロバイダーにない操作のビットは `bad_argument`。ほかのプラグインの取得は `stale_handle`。読み込み後は `wrong_phase`。 |
+| `provider_claim_ops(provider, ops)` | なし。[戦闘](#combat)のとおり、`"combat"`、`"block_rules"`、`"fluid_rules"`、`"loot"`、`"pathfinding"`、`"recipes"`、`"spawning"`、`"trades"` または `"worldgen"` の取得を `ops` が示す操作（それぞれ `1 << op`）に限定します。`@override` の `ops:` が代わりにこの呼び出しを行います。`"worldgen"` だけは自分で呼び出してください。 | ほかのプロバイダーの取得は `unsupported`。取得でないハンドルは `bad_handle`。0 またはプロバイダーにない操作のビットは `bad_argument`。ほかのプラグインの取得は `stale_handle`。読み込み後は `wrong_phase`。 |
 | `permission_invalidate()` | なし。キャッシュされたパーミッションの応答がすべて失効し、オンラインのプレイヤーに新しいコマンドツリーが送られます。プレイヤーのランクが変わった後に呼び出してください。 | このプラグインが使用中のパーミッションプロバイダーでない場合、またはパーミッションチェック中に呼び出した場合は `denied`。 |
 | `goal_remove(target, selector, goal, priority)` | なし。[モブのゴール](#mob-goals)のとおり、モブの種類のゴールからゴールを取り除きます。 | `providers` がなければ `missing_capability`。どのバニラのゴールにもない名前は `not_found`。村人など、ゴールで動くモブでない種類は `unsupported`。0 と 1 以外のセレクター、`*` や名前空間付き ID でない対象、-1 より小さい優先度は `bad_argument`。以前の変更が扱っているゴールは `conflict`。読み込み後は `wrong_phase`。 |
 | `goal_move(target, selector, goal, priority, to)` | なし。ゴールに優先度 `to` を与えます。 | `goal_remove` と同じで、0 より小さい `to` は `bad_argument`。 |
@@ -428,7 +428,7 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 | `"block_rules"` | `providers` | 0 `neighbor_changed`、1 `random_tick`、2 `redstone_power` | カスタムブロックとバニラのブロックの挙動。[ブロックのルール](#block-rules)を参照してください。 |
 | `"fluid_rules"` | `providers` | 0 `scheduled_tick`, 1 `spread` | 水と溶岩の予定された拡散。[流体のルール](#fluid-rules)を参照してください。 |
 | `"loot"` | `providers` | 0 `roll` | ルートテーブルの抽選。[戦利品](#loot)を参照。 |
-| `"recipes"` | `providers` | 0 `match` | レシピの照合と結果。 |
+| `"recipes"` | `providers` | 0 `match` | レシピの照合と結果。[レシピ](#recipes)を参照。 |
 | `"trades"` | `providers` | 0 `offers` | 村人と行商人の取引内容。 |
 | `"auth"` | `providers`, `auth` | 0 `login` | [オフラインでの直接ログインと信頼されたローカル認証](#authentication)。 |
 | `"permissions"` | `providers` | 0 `check` | パーミッションチェック。 |
@@ -437,7 +437,7 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 各操作の入力と出力のバイト列は[プロバイダーリファレンス](../../../../../docs/plugins/api/providers.md)にあります。
 
-現在ルーティングされるもの：`"auth"`、`"block_rules"`、`"combat"`、`"feature"`、`"fluid_rules"`、`"loot"`、`"mob_ai"`、`"pathfinding"`、`"permissions"`、`"physics"`、`"spawning"`、`"trades"`、`"worldgen"`。ほかのプロバイダーの取得は `unsupported` で失敗するため、それに対する `@override` を持つプラグインは読み込まれません。これらのプロバイダーの操作はすべて呼び出されます。`stages:` なしで行った `"worldgen"` の取得は、`terrain` ステージだけを対象にします。
+現在ルーティングされるもの：`"auth"`、`"block_rules"`、`"combat"`、`"feature"`、`"fluid_rules"`、`"loot"`、`"mob_ai"`、`"pathfinding"`、`"permissions"`、`"physics"`、`"recipes"`、`"spawning"`、`"trades"`、`"worldgen"`。ほかのプロバイダーの取得は `unsupported` で失敗するため、それに対する `@override` を持つプラグインは読み込まれません。これらのプロバイダーの操作はすべて呼び出されます。`stages:` なしで行った `"worldgen"` の取得は、`terrain` ステージだけを対象にします。
 
 `natural` は `minecraft:monster` などのモブ分類を、`special` は `minecraft:phantom`、`minecraft:patrol`、`minecraft:cat`、`minecraft:zombie_siege`、`minecraft:wandering_trader` を対象にします。両操作はバイナリ NBT リスト（空なら抑制）か、バニラに任せるバイト `0` を返します。`provider_claim_ops` で `caps` を有効にすると、分類ごとの全体、リージョン、ローカルの上限を上書きできます。`minecraft:spawner` または `minecraft:trial_spawner` を対象に、周期や試行を委譲、スキップ、または SpawnData を置換できます。トロッコとチャンク生成時のスポーンは対象外です。
 
@@ -483,6 +483,37 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 - [live インスタンス](live-instance.md)が自分の呼び出しの中で行う抽選と、その中で倒したもののドロップ。
 
 `blocks/`、`chests/`、`barrels/`、`dispensers/`、`pots/` にあるバニラのテーブルの取得は `unsupported` で失敗します。ただし、宝物庫の報酬 `minecraft:chests/trial_chambers/reward` と `minecraft:chests/trial_chambers/reward_ominous` は取得できます。データパック独自のテーブルがどこで抽選されるかはサーバーには分からないため、問い合わせのないテーブルでも取得は読み込まれます。
+
+## レシピ {#recipes}
+
+プロバイダー 9 の操作 0 (`match`) は、サーバーがアイテムに合うレシピを探すときに呼ばれます。取得するのはレシピタイプ 1 つです：`minecraft:crafting`、`minecraft:smithing`、`minecraft:smelting`、`minecraft:blasting`、`minecraft:smoking`、`minecraft:campfire_cooking`。ほかのタイプは `unsupported` で失敗します。ラッパーは優先度の降順、同順位なら読み込み順に実行され、その後に選ばれた置換が実行されます。
+
+サーバーは問い合わせる前にバニラのレシピを探します。元の入力で一度だけ委譲できます。`provider_call_next` は次の層かバニラへ進み、`provider_call_vanilla` は見つかっているレシピを返します。
+
+入力はリトルエンディアンの `u32` 操作 ID と、それに続く名前なし NBT コンパウンドです。
+
+| フィールド | 型 | 内容 |
+| --- | --- | --- |
+| `type` | 文字列 | レシピタイプ。 |
+| `inputs` | コンパウンドのリスト | 場所ごとに、保存形式のアイテムスタック（個数は常に 1）か、空なら空のコンパウンド。鍛冶では鍛冶型、ベース、追加素材の順です。精錬や調理ではアイテム 1 つです。 |
+| `width`、`height` | int | クラフトのみ。端の空の行と列を除いたグリッドの大きさ。 |
+| `crafter` | byte | クラフトのみ。クラフターからの問い合わせなら 1。 |
+
+合うレシピがなければ、1 バイトも返しません。あれば名前なし NBT コンパウンドを返します。
+
+| フィールド | 型 | 内容 |
+| --- | --- | --- |
+| `recipe` | 文字列 | 実在する、このタイプのレシピの ID。 |
+| `result` | コンパウンド | 省略可能。できあがるアイテムスタック。どのコンポーネントも付けられます。省略すると、レシピ自体がこれらのアイテムから作るものになります。 |
+| `remaining` | コンパウンドのリスト | 省略可、クラフトのみ。`inputs` の順に、それぞれの場所に残るもの。何も残らなければ空のコンパウンド。省くと、どのアイテムもバニラと同じものを残します。 |
+
+入力だけをもとに答えてください。サーバーはレシピか取得が変わるまで答えを保持し、誰がどこで作っているかは伝えません。かまどと焚き火は 20 ティック後にもう一度問い合わせます。
+
+`recipe_add` で追加し、`calcite:by_claim` を真にしたレシピは、取得がそのレシピを答えたときだけ合います。
+
+呼び出しがクラッシュした、時間切れになった、エラーを返した、または答えを読み取れなかった場合は、ログに記録され、バニラのレシピが使われます。そのとき `calcite:by_claim` のレシピは合いません。次にアイテムが変わると、もう一度問い合わせます。
+
+`recipe_match` と、アイテムを精錬するルートテーブルは問い合わせません。
 
 ## 取引 {#trades}
 

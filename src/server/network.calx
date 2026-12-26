@@ -180,8 +180,9 @@ import plugin.stats.{SLOT_PHYSICS_MOVE}
 import plugin.stats.{SLOT_SPAWNING_RAID_WAVE}
 import world.collision.{PathCalls, PathSubject, TravelCalls}
 import world.living_view.{LivingView}
-import plugin.stats.{SLOT_LOOT_ROLL, SLOT_TRADE_OFFERS}
-import plugin.abi_v1.{PROVIDER_LOOT, PROVIDER_LOOT_OP_ROLL}
+import plugin.stats.{SLOT_LOOT_ROLL, SLOT_RECIPE_MATCH, SLOT_TRADE_OFFERS}
+import plugin.abi_v1.{PROVIDER_LOOT, PROVIDER_LOOT_OP_ROLL, PROVIDER_RECIPES, PROVIDER_RECIPES_OP_MATCH}
+import plugin.recipe_claims.{RecipeFallback, recipe_answer, recipe_bytes, recipe_input}
 import plugin.loot.{LootFallback, LootParty, loot_answer, loot_bytes, loot_input, loot_parties}
 import plugin.abi_v1.{PROVIDER_TRADES, PROVIDER_TRADES_OP_OFFERS}
 import plugin.trades.{TRADE_TARGETS, trade_answer, trade_input}
@@ -206,7 +207,7 @@ import registry.builtin.{builtin_entries, builtin_names}
 import registry.codec.{Codecs}
 import registry.codecs.{environment_attributes}
 import registry.components.{BLOCK_ITEM_DEPTH, CONTAINER_STACK_DEPTH, ENTITY_ITEM_DEPTH, ItemCodecs, PLAYER_STACK_DEPTH}
-import registry.craft_answers.{CRAFT_ANSWERS, CraftAnswer, CraftAnswers, CraftAsk}
+import registry.craft_answers.{COOKING_CLAIMS, CRAFTING_CLAIM, CRAFT_ANSWERS, CraftAnswer, CraftAnswers, CraftAsk, RecipeAnswer, RecipeAsk, SMITHING_CLAIM, put_answer}
 import registry.item_views.{shown_ids, shown_item_ids}
 import registry.load.{advancement_reader, parse_resource_json, read_loaded_advancement, reload_registries}
 import server.pack_registries.{Unfit, registry_packets as pack_registry_packets}
@@ -498,7 +499,7 @@ import world.containers.{OpenBag, Opening, Part, items_at, items_of, keep_items,
 import world.container_loot.{vehicle_loot, fill_slots, loot_table_of, trade_exploring, unpack_loot}
 import world.inventory.{EnderChest, Inventory, MENU_SLOTS, equipment_names, kept_pick}
 import world.slots.{Pick, Provider, SlotRef, SlotSet, range_slots}
-import world.crafting.{Input as CraftInput, RecipeCache, find as find_crafting, made_by, remaining_by, result as crafted, wanted as wanted_craft}
+import world.crafting.{Input as CraftInput, RecipeCache, CraftWanted, find as find_crafting, made_by, remaining_by, result as crafted, wanted as wanted_craft}
 import world.brain_dump.{Names, brain_dump, held_ids}
 import world.made_goals.{made_goal}
 import world.goal_names.{debug_goals, edit_name}
@@ -5306,6 +5307,7 @@ fn dispatch_work(dr: mut Driver, c: RuleCaller, here: u64, what: WorkAsk, pos: B
         WorkAsk.BlockBreakBlock => dispatch_in_level(mut dr, c, here, EVENT_BLOCK_BREAK_BLOCK, pos, sent),
         WorkAsk.BlockAct => dispatch_in_level(mut dr, c, here, EVENT_BLOCK_ACT, pos, sent),
         WorkAsk.BlockFall => dispatch_in_level(mut dr, c, here, EVENT_BLOCK_FALL, pos, sent),
+        WorkAsk.RecipeMatch => return WorkSaid { fields: match_in_level(mut dr, c, here, pos, asked) },
     }
     let outcome = said else return WorkSaid { fields: asked }
     for name in ["burn_time", "consume", "ticks", "total", "result", "power", "state", "states", "item", "items", "velocity", "radius", "effect", "drops", "instrument", "note", "takes", "blocked", "found", "levels", "signal", "hears", "charge", "entities"] {
@@ -5323,6 +5325,46 @@ fn dispatch_in_level(dr: mut Driver, c: RuleCaller, here: u64, event: u32, pos: 
     var said = fields
     said.insert(String("world"), Tag.Long(i64.wrap(world)))
     let ok(input) = frame_event(said) else return none
+    let lent = bind_in_level(mut dr, c, here, world, pos)
+    // This one's about an item, which a plugin in the server scope reads.
+    if event == EVENT_HOPPER_PICKUP { lend_whole_reads(mut dr, c, here) }
+    let client = dr.host.client
+    dr.host.client = 0
+    let outcome = dr.host.dispatch_fields(event, SCOPE_REGION, input)
+    dr.host.client = client
+    if not lent { dr.host.bindings.players = none }
+    unbind_mob_ai(mut dr.host)
+    return some(outcome)
+}
+
+// What the plugins with a claim on it make of what cooks at `pos`, put in the `fields` it's asked with, or
+// `fields` as they are where none can be asked now (D3003).
+fn match_in_level(dr: mut Driver, c: RuleCaller, here: u64, pos: BlockPos, fields: own JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag> {
+    if dr.host.bindings.service_ctx != 0 { return fields }
+    let world = c.frame.worlds.value[c.d].0
+    if world == 0 { return fields }
+    let ask = RecipeAsk.of_fields(fields)
+    let chain = dr.host.recipe_chain(ask.kind) else return fields
+    let network = unsafe { network_at(c.network) }
+    let recipes = network.value.world.recipes.copy()
+    let time = network.value.world.game_time
+    unsafe { _ = network.into_ptr() }
+    let table = recipes else return fields
+    let lent = bind_in_level(mut dr, c, here, world, pos)
+    let client = dr.host.client
+    dr.host.client = 0
+    let answer = plugin_recipe_match(mut dr.host, chain, ask, table.value, c.seed, "{c.d} {pos.x} {pos.y} {pos.z} {time}")
+    dr.host.client = client
+    if not lent { dr.host.bindings.players = none }
+    unbind_mob_ai(mut dr.host)
+    var said = fields
+    put_answer(mut said, answer)
+    return said
+}
+
+// Binds a call in the middle of the work of the level `c` calls for, about `pos`; whether the players were
+// lent already.
+fn bind_in_level(dr: mut Driver, c: RuleCaller, here: u64, world: u64, pos: BlockPos) -> bool {
     dr.host.bindings.region = if let o = c.frame.owners { o.value.of(c.d, pos.x >> 4, pos.z >> 4) } else { GLOBAL }
     dr.host.bindings.region_world = world
     dr.host.bindings.worlds = some(c.frame.worlds.copy())
@@ -5333,16 +5375,7 @@ fn dispatch_in_level(dr: mut Driver, c: RuleCaller, here: u64, event: u32, pos: 
     dr.host.bindings.online = some(c.frame.directory.copy())
     dr.host.bindings.conn_snapshots = some(c.frame.conn_snapshots.copy())
     dr.host.bindings.profiles = some(c.frame.profiles.copy())
-    // This one's about an item, which a plugin in the server scope reads.
-    let lent = dr.host.bindings.players != none
-    if event == EVENT_HOPPER_PICKUP { lend_whole_reads(mut dr, c, here) }
-    let client = dr.host.client
-    dr.host.client = 0
-    let outcome = dr.host.dispatch_fields(event, SCOPE_REGION, input)
-    dr.host.client = client
-    if not lent { dr.host.bindings.players = none }
-    unbind_mob_ai(mut dr.host)
-    return some(outcome)
+    return dr.host.bindings.players != none
 }
 
 // Lends the calls in the server scope, where a plugin has them, what a region's call can't read in the
@@ -5904,6 +5937,40 @@ fn plugin_loot_roll(host: mut PluginHost, chain: List<(usize, u64)>, input: own 
     let answer = host.output(i)
     if answer == shared.value.bytes { return none }
     return loot_answer(answer, shared.value)
+}
+
+// What the claims `chain` on a recipe type say of `ask`, or what's found without them where they hand
+// that on, the first call fails, or what it answers isn't a recipe of that type (D3003).
+fn plugin_recipe_match(host: mut PluginHost, chain: List<(usize, u64)>, ask: RecipeAsk, recipes: Recipes, seed: u64, key: String) -> RecipeAnswer {
+    var out = RecipeAnswer { ask: ask.copy(), said: none, as_found: true }
+    let items = host.bindings.items.copy() else return out
+    let input = recipe_input(ask) else return out
+    let bytes = recipe_bytes(ask.found) else return out
+    let (i, claim) = chain[0]
+    let (first, layers) = rule_layers(host, chain, seed, key, "recipes.match")
+    let held = host.bindings.mob.take()
+    let base = Shared(RecipeFallback { bytes: bytes, items: items, places: ask.inputs.len() })
+    host.bindings.mob = some(MobCall {
+        provider: PROVIDER_RECIPES, op: PROVIDER_RECIPES_OP_MATCH, entity: 0, acting: false, seed: first,
+        mobs: Shared(List<MobView>()), index: Shared(Map<u64, usize>()), claim: claim, chain: layers,
+        recipe_fallback: some(base.copy()),
+    })
+    let done = host.call(i, String("recipes.match"), SCOPE_REGION, PluginBudget.Tick, CALL_KIND_PROVIDER, claim, input, slot: SLOT_RECIPE_MATCH)
+    _ = host.take_clock(i)
+    host.bindings.mob = held
+    if done.fault != none or done.status == none or done.code() < 0 {
+        out.failed = true
+        return out
+    }
+    let answer = host.output(i)
+    if answer == base.value.bytes { return out }
+    if let ok(said) = recipe_answer(answer, base.value) {
+        let is_one = if let recipe = said { recipes.is_of(recipe.recipe, ask.kind) } else { true }
+        if is_one { return RecipeAnswer { ask: ask.copy(), said: said } }
+    }
+    host.not_a_recipe(i, ask.kind)
+    out.failed = true
+    return out
 }
 
 fn player_event(key: own String, value: i64, more: List<(str, i64)> = []) -> List<u8> {
@@ -13425,6 +13492,10 @@ pub struct Network {
     // What plugins changed of them since, till the next `/reload` (CAL-2835).
     live_recipes: LiveRecipes = LiveRecipes()
     crafter_recipes: RecipeCache = RecipeCache {}
+    // Which of the plugins' claims on recipe types the item codecs know, and whether a call for one failed
+    // since they last forgot those (D3003).
+    recipe_claims_seen: (u64, u64) = (0, 0)
+    recipe_call_failed: bool = false
     // The world's loot, made the first time a level's given its block facts, once the world has
     // its registries, and which level has the random sequences, lent to it as it runs, or none
     // where the world has them (CAL-153).
@@ -25944,8 +26015,9 @@ impl Network {
                     }
                     // What the block's tick queued, called back before the next ticks (CAL-2160, D2371).
                     // A plugin's live instance may read and change anything there, items and
-                    // entities too, so what's lent to the level is back meanwhile (CAL-2676).
-                    if self.has_live() and self.levels[d].queue.waiting() {
+                    // entities too, so what's lent to the level is back meanwhile (CAL-2676), and so
+                    // it is for a crafter that asks the plugins with a claim on crafting (D3003).
+                    if (self.has_live() or self.claims_crafting()) and self.levels[d].queue.waiting() {
                         self.block_loans_back(d, lends)
                         self.drain_queue(d)
                         self.make_drops(d)
@@ -43909,6 +43981,7 @@ impl Network {
         for (what, event) in [(WorkAsk.BlockIgnite, EVENT_BLOCK_IGNITE), (WorkAsk.BlockBurn, EVENT_BLOCK_BURN), (WorkAsk.BlockSpread, EVENT_BLOCK_SPREAD), (WorkAsk.BlockForm, EVENT_BLOCK_FORM), (WorkAsk.BlockFade, EVENT_BLOCK_FADE), (WorkAsk.BlockGrow, EVENT_BLOCK_GROW), (WorkAsk.FluidFlow, EVENT_FLUID_FLOW), (WorkAsk.StructureGrow, EVENT_STRUCTURE_GROW), (WorkAsk.BlockDispense, EVENT_BLOCK_DISPENSE), (WorkAsk.PortalCreate, EVENT_PORTAL_CREATE), (WorkAsk.SpongeAbsorb, EVENT_SPONGE_ABSORB), (WorkAsk.CauldronChange, EVENT_CAULDRON_CHANGE), (WorkAsk.TntPrime, EVENT_TNT_PRIME), (WorkAsk.GameEvent, EVENT_GAME_EVENT), (WorkAsk.FluidChange, EVENT_FLUID_CHANGE), (WorkAsk.LootGenerate, EVENT_LOOT_GENERATE), (WorkAsk.CrafterCraft, EVENT_CRAFTER_CRAFT), (WorkAsk.BlockCook, EVENT_BLOCK_COOK), (WorkAsk.BlockDestroy, EVENT_BLOCK_DESTROY), (WorkAsk.BlockRing, EVENT_BLOCK_RING), (WorkAsk.BrewMix, EVENT_BREW_MIX), (WorkAsk.HopperTransfer, EVENT_HOPPER_TRANSFER), (WorkAsk.HopperSearch, EVENT_HOPPER_SEARCH), (WorkAsk.Compost, EVENT_COMPOST), (WorkAsk.TargetHit, EVENT_TARGET_HIT), (WorkAsk.VaultChange, EVENT_VAULT_CHANGE), (WorkAsk.BlockLoot, EVENT_BLOCK_LOOT), (WorkAsk.BlockHears, EVENT_BLOCK_HEARS), (WorkAsk.EggForm, EVENT_EGG_FORM), (WorkAsk.BlockBreakBlock, EVENT_BLOCK_BREAK_BLOCK), (WorkAsk.BlockAct, EVENT_BLOCK_ACT), (WorkAsk.BlockFall, EVENT_BLOCK_FALL)] {
             if self.plugins_listen(event) { works |= ask_bit(what) }
         }
+        if self.know_recipe_claims() & COOKING_CLAIMS != 0 { works |= ask_bit(WorkAsk.RecipeMatch) }
         for level in mut self.levels {
             level.item_moves = moves
             level.item_pickups = pickups
@@ -46756,6 +46829,10 @@ impl Network {
             return some(used.id.copy())
         }
         if open.opening.kind == SMITHING_MENU {
+            if self.has_recipe_claim(SMITHING_CLAIM) {
+                let used = open.menu.used else return none
+                return some(used.id.copy())
+            }
             let recipes = self.world.recipes else return none
             let k = smithing_find(recipes.value, stack_in(slots, 0), stack_in(slots, 1), stack_in(slots, 2)) else return none
             return some(recipes.value.all[recipes.value.smithing[k].at].id.to_string())
@@ -62785,7 +62862,7 @@ impl Network {
                 known = true
                 break
             }
-            if not self.craft_answered(ask) { break }
+            if not self.craft_asked(ask) { break }
         }
         self.take_lent(mut con, lent)
         if not known { return }
@@ -62806,6 +62883,82 @@ impl Network {
             rest.push(e.copy())
         }
         self.menu_effects(mut con, rest)
+    }
+
+    fn craft_asked(mut self, wanted: CraftWanted) -> bool {
+        return match wanted {
+            CraftWanted.Recipe(ask) => self.craft_answered(ask),
+            CraftWanted.Claims(ask) => self.claims_answered(ask),
+        }
+    }
+
+    // Asks the plugins with a claim on it what's made, and keeps what they say till the recipes or the
+    // claims change; false where no call can be made now (D3003).
+    fn claims_answered(mut self, ask: RecipeAsk) -> bool {
+        let recipes = self.world.recipes.copy() else return false
+        let time = self.world.game_time
+        let seed = u64.wrap(self.world.seed)
+        var answer: RecipeAnswer? = none
+        if let dr = mut self.driver.value {
+            if dr.host.bindings.service_ctx != 0 { return false }
+            if let chain = dr.host.recipe_chain(ask.kind) {
+                answer = some(plugin_recipe_match(mut dr.host, chain, ask, recipes.value, seed, "{ask.kind} {time}"))
+            }
+        }
+        let said = answer.take() ?? RecipeAnswer { ask: ask.copy(), said: none, as_found: true }
+        if said.failed { self.recipe_call_failed = true }
+        if let items = mut self.items {
+            let had = if let crafts = items.crafts { crafts.value.copy() } else { CraftAnswers() }
+            items.crafts = some(Shared(had.with_claimed(said)))
+            return true
+        }
+        return false
+    }
+
+    // The recipe types plugins have a claim on, which the item codecs know from here on, with what those
+    // said of a table before forgotten where that's new, and of what a call failed for (D3003).
+    fn know_recipe_claims(mut self) -> u32 {
+        var claims = 0u32
+        var version = 0u64
+        if let dr = self.driver.value {
+            claims = dr.host.recipe_claims
+            version = dr.host.recipe_version
+        }
+        let now = (self.plugin_hosts, version)
+        if let items = mut self.items {
+            var known = 0u32
+            if let crafts = items.crafts { known = crafts.value.claims }
+            if known == claims and self.recipe_claims_seen == now and not self.recipe_call_failed { return claims }
+            var crafts = if let had = items.crafts { had.value.copy() } else { CraftAnswers() }
+            if known != claims or self.recipe_claims_seen != now {
+                crafts.claims = claims
+                crafts.claimed = []
+            } else {
+                var kept = List<Shared<RecipeAnswer>>()
+                for a in crafts.claimed { if not a.value.failed { kept.push(a.copy()) } }
+                crafts.claimed = kept
+            }
+            items.crafts = some(Shared(crafts))
+            if self.recipe_claims_seen != now {
+                for level in mut self.levels { level.forget_cooking_said() }
+            }
+            self.recipe_claims_seen = now
+            self.recipe_call_failed = false
+            self.crafter_recipes.clear()
+        }
+        return claims
+    }
+
+    // Whether a plugin has a claim on crafting, also while the item codecs are lent.
+    fn claims_crafting(self) -> bool {
+        let dr = self.driver.value else return false
+        return dr.host.recipe_claims & CRAFTING_CLAIM != 0
+    }
+
+    fn has_recipe_claim(self, bit: u32) -> bool {
+        let items = self.items else return false
+        let crafts = items.crafts else return false
+        return crafts.value.claims & bit != 0
     }
 
     // Asks the plugin of `ask`'s recipe what the grid makes and keeps its answer; false where no
@@ -62853,17 +63006,20 @@ impl Network {
     // Every grid and answer kept let go, as the recipes or what plugins make of them are new.
     fn forget_crafts(mut self) {
         self.crafter_recipes.clear()
-        if let items = mut self.items { items.crafts = none }
+        if let items = mut self.items {
+            let claims = if let crafts = items.crafts { crafts.value.claims } else { 0u32 }
+            items.crafts = if claims == 0 { none } else { some(Shared(CraftAnswers { claims: claims })) }
+        }
     }
 
     // Asks for all a crafter's grid `grid` has to know, whether it's all known.
     fn crafter_grid_asked(mut self, grid: List<Tag?>) -> bool {
         let recipes = self.world.recipes.copy() else return true
-        if not recipes.value.asks { return true }
+        if not recipes.value.asks and not self.has_recipe_claim(CRAFTING_CLAIM) { return true }
         for _ in 0..CRAFT_ANSWERS {
             let next = if let items = self.items { wanted_craft(recipes.value, self.crafter_input(grid), items, automated: true) } else { return false }
             let ask = next else return true
-            if not self.craft_answered(ask) { return false }
+            if not self.craft_asked(ask) { return false }
         }
         return false
     }
@@ -65577,7 +65733,7 @@ impl Network {
             }
         }
         let r = self.world.recipes.copy() else return
-        if r.value.asks {
+        if r.value.asks or self.has_recipe_claim(CRAFTING_CLAIM) {
             let asked = self.container_slots(con).container
             let lent = self.lend_player(con)
             _ = self.crafter_grid_asked(asked)

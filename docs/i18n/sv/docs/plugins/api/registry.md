@@ -114,7 +114,7 @@ int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `name` | `str` | Receptets ID, i vilken namnrymd som helst. |
-| `recipe` | `bytes` | En NBT-sammansättning med fälten ett recept i ett datapaket har. Resultatet är en hel föremålsstapel med vilka komponenter som helst. En ingrediens kan vara en sammansättning med `calcite:exact`, en lista med föremålsstaplar, för att bara ta emot dem. Resultatet av ett smidesrecept har också basens komponenter, om inte `calcite:copies` är falskt. |
+| `recipe` | `bytes` | En NBT-sammansättning med fälten ett recept i ett datapaket har. Resultatet är en hel föremålsstapel med vilka komponenter som helst. En ingrediens kan vara en sammansättning med `calcite:exact`, en lista med föremålsstaplar, för att bara ta emot dem. Resultatet av ett smidesrecept har också basens komponenter, om inte `calcite:copies` är falskt. Ett recept för tillverkning, smide eller tillagning med `calcite:by_claim` satt till sant passar bara där ett anspråk på `recipes` namnger det. |
 
 Returnerar 0 vid framgång.
 

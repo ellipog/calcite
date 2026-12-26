@@ -14,7 +14,7 @@ module world.crafting
 
 import nbt.tag.{HIDDEN, Tag, is_calcite_mark}
 import registry.components.{ItemCodecs}
-import registry.craft_answers.{CraftAnswer, CraftAsk}
+import registry.craft_answers.{CRAFTING_CLAIM, CraftAnswer, CraftAsk, RecipeAnswer, RecipeAsk, RecipeSaid}
 import world.equal.{same_patch}
 import world.strict_stack.{template_made}
 import world.recipes.{Crafting, Recipes}
@@ -101,10 +101,20 @@ pub struct Found {
     pub at: usize? = none
     /// The plugin's recipe to ask of, by its place in `recipes.crafting`.
     pub unknown: usize? = none
+    /// Whether the plugins with a `recipes` claim have to be asked, `at` being what's found without
+    /// them (D3003).
+    pub claims: bool = false
+}
+
+/// What a plugin has to be asked: one whose recipe's own code matches it, or those with a claim on
+/// the recipe type.
+pub enum CraftWanted {
+    Recipe(CraftAsk)
+    Claims(RecipeAsk)
 }
 
 /// `find`, which stops at a plugin's recipe that has no answer for this grid yet, where `find`
-/// passes over it.
+/// passes over it, and where the claims have none.
 pub fn look(recipes: Recipes, input: Input, items: ItemCodecs, warned: mut List<String>, automated: bool = false) -> Found {
     return scan(recipes, input, items, mut warned, automated, true)
 }
@@ -113,9 +123,49 @@ fn scan(recipes: Recipes, input: Input, items: ItemCodecs, warned: mut List<Stri
     if input.count() == 0 {
         return Found()
     }
+    if not claimed(items) { return unclaimed(recipes, input, items, mut warned, automated, stops) }
+    if let answer = claims_answer(input, items, some(automated)) {
+        if answer.value.as_found { return unclaimed(recipes, input, items, mut warned, automated, stops) }
+        let said = answer.value.said else return Found()
+        return Found { at: named(recipes, said.recipe) }
+    }
+    let seen = unclaimed(recipes, input, items, mut warned, automated, stops)
+    if seen.unknown != none { return seen }
+    return Found { at: seen.at, claims: stops }
+}
+
+// Whether plugins have a claim on crafting.
+fn claimed(items: ItemCodecs) -> bool {
+    let crafts = items.crafts else return false
+    return crafts.value.claims & CRAFTING_CLAIM != 0
+}
+
+// What the claims answered of the grid `input`.
+fn claims_answer(input: Input, items: ItemCodecs, automated: bool?) -> Shared<RecipeAnswer>? {
+    let crafts = items.crafts else return none
+    if crafts.value.claims & CRAFTING_CLAIM == 0 { return none }
+    return crafts.value.answered("minecraft:crafting", input.width, input.height, input.items, automated)
+}
+
+// The crafting recipe of the whole ID `id`.
+fn named(recipes: Recipes, id: String) -> usize? {
+    let at = recipes.find(id) else return none
+    return crafting_index(recipes, at)
+}
+
+// What the claims said of the grid `input`, where they said that it's the crafting recipe `i`.
+fn claims_said(recipes: Recipes, i: usize, input: Input, items: ItemCodecs) -> RecipeSaid? {
+    let answer = claims_answer(input, items, none) else return none
+    let said = answer.value.said else return none
+    return if recipes.all[recipes.crafting[i].at].id.is_named(said.recipe) { some(said.copy()) } else { none }
+}
+
+// The first match without the claims. A recipe that only they match isn't one.
+fn unclaimed(recipes: Recipes, input: Input, items: ItemCodecs, warned: mut List<String>, automated: bool, stops: bool) -> Found {
     for i in 0..recipes.crafting.len() {
         // An ineligible recipe must not hide the next valid match.
         if automated and recipes.crafting[i].player_only { continue }
+        if recipes.crafting[i].by_claim { continue }
         if let id = recipes.crafting[i].asked {
             if let known = answer_of(id, input, items) {
                 if known.value.made != none { return Found { at: some(i) } }
@@ -142,11 +192,18 @@ pub fn ask_of(recipes: Recipes, i: usize, input: Input) -> CraftAsk {
 }
 
 /// What the plugins have to be asked before what the grid `input` makes is known, or none.
-pub fn wanted(recipes: Recipes, input: Input, items: ItemCodecs, automated: bool = false) -> CraftAsk? {
-    if not recipes.asks { return none }
+pub fn wanted(recipes: Recipes, input: Input, items: ItemCodecs, automated: bool = false) -> CraftWanted? {
+    if not recipes.asks and not claimed(items) { return none }
     var ignored = List<String>()
-    let i = look(recipes, input, items, mut ignored, automated: automated).unknown else return none
-    return some(ask_of(recipes, i, input))
+    let seen = look(recipes, input, items, mut ignored, automated: automated)
+    if let i = seen.unknown { return some(CraftWanted.Recipe(ask_of(recipes, i, input))) }
+    if not seen.claims { return none }
+    var ask = RecipeAsk { kind: "minecraft:crafting", width: input.width, height: input.height, inputs: input.items.map(|s| with_count(s, 1)), automated: automated }
+    if let i = seen.at {
+        let at = recipes.crafting[i].at
+        ask.found = some(RecipeSaid { recipe: recipes.all[at].id.to_string(), made: assemble(recipes.crafting[i], recipes.all[at].tag(), input, items, mut ignored), left: some(left_by(recipes, i, input, items)) })
+    }
+    return some(CraftWanted.Claims(ask))
 }
 
 // The answer there is for the plugin's recipe `id` and the grid `input`: one of the same size and
@@ -182,11 +239,12 @@ impl RecipeCache {
     /// same size and items and components as `input`, put first; else `find`'s, whose
     /// transmutes' `matches` warn in `warned`, held first with the last let go. A plugin's recipe
     /// it holds counts while its answer's known, and nothing's held of a grid a plugin has to be
-    /// asked about first (CAL-2676).
+    /// asked about first (CAL-2676), nor while plugins have a claim on crafting (D3003).
     pub fn get(mut self, recipes: Recipes, input: Input, items: ItemCodecs, warned: mut List<String>) -> usize? {
         if input.count() == 0 {
             return none
         }
+        if claimed(items) { return find(recipes, input, items, mut warned, automated: true) }
         for i in 0..self.entries.len() {
             if cached_holds(self.entries[i], input) {
                 let entry = self.entries.remove(i)
@@ -248,6 +306,9 @@ pub fn result(recipes: Recipes, input: Input, items: ItemCodecs, warned: mut Lis
 /// What the grid `input` makes by the crafting recipe `i`, as `find` finds it: its `assemble`
 /// (CAL-164).
 pub fn made_by(recipes: Recipes, i: usize, input: Input, items: ItemCodecs, warned: mut List<String>) -> Tag? {
+    if let said = claims_said(recipes, i, input, items) {
+        if let stack = said.made { return some(stack.copy()) }
+    }
     return assemble(recipes.crafting[i], recipes.all[recipes.crafting[i].at].tag(), input, items, mut warned)
 }
 
@@ -259,7 +320,7 @@ pub fn made_by(recipes: Recipes, i: usize, input: Input, items: ItemCodecs, warn
 /// (CAL-2676).
 pub fn remaining(recipes: Recipes, input: Input, items: ItemCodecs, warned: mut List<String>) -> (List<Tag?>, bool) {
     let seen = look(recipes, input, items, mut warned)
-    let i = seen.at ?? seen.unknown else return (input.items.copy(), true)
+    let i = seen.unknown ?? seen.at else return (input.items.copy(), true)
     return (remaining_by(recipes, i, input, items), false)
 }
 
@@ -268,6 +329,14 @@ pub fn remaining(recipes: Recipes, input: Input, items: ItemCodecs, warned: mut 
 /// `create`, which can't warn, as each is an item's own, a bucket or a glass bottle, never a
 /// data pack's; a banner copy's banner and a book clone's book left too.
 pub fn remaining_by(recipes: Recipes, i: usize, input: Input, items: ItemCodecs) -> List<Tag?> {
+    if let said = claims_said(recipes, i, input, items) {
+        if let left = said.left { return left.copy() }
+    }
+    return left_by(recipes, i, input, items)
+}
+
+// The same without what the claims said.
+fn left_by(recipes: Recipes, i: usize, input: Input, items: ItemCodecs) -> List<Tag?> {
     let kind = recipes.crafting[i].kind.copy()
     var out = List<Tag?>()
     var cloned = false
@@ -1471,6 +1540,12 @@ pub fn matches_recipe(recipes: Recipes, at: usize, input: Input, items: ItemCode
         return false
     }
     let i = crafting_index(recipes, at) else return false
+    // The claims say it of every recipe, and one they weren't asked of doesn't match yet.
+    if claimed(items) {
+        let answer = claims_answer(input, items, none) else return false
+        if not answer.value.as_found { return claims_said(recipes, i, input, items) != none }
+    }
+    if recipes.crafting[i].by_claim { return false }
     return matches(recipes.crafting[i], recipes.all[at].tag(), input, items, mut warned)
 }
 // `MapExtendingRecipe.matches` (CAL-338): its pattern, `###`, `#x#`, `###`, the map in the middle

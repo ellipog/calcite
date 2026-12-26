@@ -1,0 +1,224 @@
+module jrt.minecraft_recipe_table
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{HASH_MAP, MINECRAFT_RECIPE_BOOK, MINECRAFT_RECIPE_HOLDER, MINECRAFT_RECIPE_MANAGER, MINECRAFT_RECIPE_MAP, MINECRAFT_SELECTABLE}
+import jrt.game.{log_thrown}
+import jrt.lists.{add as add_item}
+import jrt.minecraft_ids.{id_in}
+import jrt.minecraft_recipes.{kind_of, recipe_tag, recipe_type}
+import jrt.minecraft_registries.{key_in}
+import jrt.object.{new_table}
+import jrt.stack.{text_in}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// The server's table of recipes as Minecraft has it. A plugin reads it, and puts another in its place: what's
+// in the one and not in the other is added or taken away, and the server tells everybody's client of that.
+
+/// The recipe's place in a holder, after its key. One of the server's own has none.
+pub const HELD: usize = 1
+// Its type's, once somebody has asked for it.
+const TYPE: usize = 2
+
+//@ net/minecraft/server/MinecraftServer.getRecipeManager()Lnet/minecraft/world/item/crafting/RecipeManager;
+//@ net/minecraft/server/dedicated/DedicatedServer.getRecipeManager()Lnet/minecraft/world/item/crafting/RecipeManager;
+pub fn manager(vm: mut Vm, _this: Ref) -> Ref {
+    return vm.single(MINECRAFT_RECIPE_MANAGER)
+}
+
+//@ net/minecraft/world/item/crafting/RecipeHolder.<init>(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/world/item/crafting/Recipe;)V
+pub fn new_holder(vm: mut Vm, this: Ref, key: Ref, recipe: Ref) {
+    vm.put_r(this, 0, key)
+    vm.put_r(this, HELD, recipe)
+}
+
+//@ net/minecraft/world/item/crafting/RecipeHolder.id()Lnet/minecraft/resources/ResourceKey;
+pub fn holder_id(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+/// Two are the same where they're of the same ID.
+//@ net/minecraft/world/item/crafting/RecipeHolder.equals(Ljava/lang/Object;)Z
+pub fn same_holder(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    return other != NULL and vm.is_a(other, MINECRAFT_RECIPE_HOLDER) and (try vm.get_r(this, 0)) == vm.peek_r(other, 0)
+}
+
+//@ net/minecraft/world/item/crafting/RecipeHolder.hashCode()I
+pub fn holder_hash(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let key = try vm.get_r(this, 0)
+    return try (vm.hooks.hash_code)(mut vm, key)
+}
+
+fn name_in(vm: Vm, holder: Ref) -> String ! Thrown {
+    return try id_in(vm, try vm.get_r(try vm.get_r(holder, 0), 1))
+}
+
+// The holders that a map or the manager keeps.
+fn held(vm: Vm, of_what: Ref) -> List<Ref> ! Thrown {
+    let list = try vm.get_r(of_what, 0)
+    return if list == NULL { [] } else { try vm.items(list) }
+}
+
+/// The table as it is now. What a plugin put in is there as it gave it, and of the rest it has the IDs.
+//@ net/minecraft/world/item/crafting/RecipeManager.recipes:Lnet/minecraft/world/item/crafting/RecipeMap;
+pub fn table(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var had: Map<String, Ref> = Map()
+    for one in try held(vm, this) { had.insert(try name_in(vm, one), one) }
+    var all: List<Ref> = []
+    for name in vm.host.bags.recipe_names() {
+        if let one = had.get(name) {
+            all.push(one)
+            continue
+        }
+        let made = vm.new_object(MINECRAFT_RECIPE_HOLDER)
+        let key = key_in(mut vm, "minecraft:recipe", name)
+        vm.put_r(made, 0, key)
+        all.push(made)
+    }
+    let kept = vm.new_list(all.copy())
+    vm.put_r(this, 0, kept)
+    let made = vm.new_object(MINECRAFT_RECIPE_MAP)
+    let list = vm.new_list(all)
+    vm.put_r(made, 0, list)
+    return made
+}
+
+/// Puts another table in its place. A recipe that isn't in it goes, and one that's new to the server, or that the
+/// plugin has another of by the same ID now, comes in. One the server can't use is said in the log and left out.
+//@ net/minecraft/world/item/crafting/RecipeManager.recipes=:Lnet/minecraft/world/item/crafting/RecipeMap;
+pub fn set_table(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    let wanted = try held(vm, to)
+    var had: Map<String, Ref> = Map()
+    for one in try held(vm, this) { had.insert(try name_in(vm, one), vm.peek_r(one, HELD)) }
+    var there = Set<String>()
+    for name in vm.host.bags.recipe_names() { there.insert(name.copy()) }
+    var stays = Set<String>()
+    var comes: List<(String, Ref)> = []
+    for one in wanted {
+        let name = try name_in(vm, one)
+        let recipe = vm.peek_r(one, HELD)
+        stays.insert(name.copy())
+        if recipe == NULL or (there.contains(name) and had.get(name) == some(recipe)) { continue }
+        comes.push((name, recipe))
+    }
+    for name in there {
+        if not stays.contains(name) { _ = vm.host.bags.remove_recipe(name) }
+    }
+    for (name, recipe) in comes {
+        let tag = match recipe_tag(mut vm, recipe) {
+            ok(t) => t,
+            err(e) => {
+                log_thrown(mut vm, "ERROR", "Can't add the recipe {name}", e)
+                continue
+            },
+        }
+        if there.contains(name) { _ = vm.host.bags.remove_recipe(name) }
+        if let why = vm.host.bags.add_recipe(name.copy(), tag) {
+            let said = if why == "there" { String("there's one with its ID") } else { why }
+            vm.host.log("ERROR", "Can't add the recipe {name}: {said}")
+        }
+    }
+    let kept = vm.new_list(wanted)
+    vm.put_r(this, 0, kept)
+}
+
+/// The holders a plugin put in, in the table's order.
+pub fn plugins_own(vm: Vm) -> List<Ref> ! Thrown {
+    let this = vm.singles.get(MINECRAFT_RECIPE_MANAGER) else return []
+    return (try held(vm, this)).filter(|one| vm.peek_r(one, HELD) != NULL)
+}
+
+/// The recipe a holder's of, with its ID.
+pub fn named_recipe(vm: Vm, holder: Ref) -> (String, Ref) ! Thrown {
+    return (try name_in(vm, holder), try vm.get_r(holder, HELD))
+}
+
+// A whole table by itself.
+
+//@ net/minecraft/world/item/crafting/RecipeMap.createEmpty()Lnet/minecraft/world/item/crafting/RecipeMap;
+pub fn empty_map(vm: mut Vm) -> Ref {
+    return vm.new_object(MINECRAFT_RECIPE_MAP)
+}
+
+/// One with the ID of another takes its place, which the server's table does too.
+//@ net/minecraft/world/item/crafting/RecipeMap.addRecipe(Lnet/minecraft/world/item/crafting/RecipeHolder;)V
+pub fn add_to_map(vm: mut Vm, this: Ref, holder: Ref) ! Thrown {
+    try vm.not_null(holder)
+    let list = try vm.get_r(this, 0)
+    if list == NULL {
+        let made = vm.new_list([holder])
+        vm.put_r(this, 0, made)
+        return
+    }
+    _ = try add_item(mut vm, list, holder)
+}
+
+/// The recipes by their type. This says how the table is now: what's changed of it isn't changed in the table.
+//@ net/minecraft/world/item/crafting/RecipeMap.byType:Lcom/google/common/collect/Multimap;
+pub fn by_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let out = try (vm.hooks.new_multimap)(mut vm)
+    for one in try held(vm, this) {
+        var kind = vm.peek_r(one, TYPE)
+        if kind == NULL {
+            let (name, recipe) = try named_recipe(vm, one)
+            let looked_for = looked_for_by(vm, name, recipe)
+            kind = recipe_type(mut vm, looked_for)
+            vm.put_r(one, TYPE, kind)
+        }
+        _ = try (vm.hooks.multimap_put)(mut vm, out, kind, one)
+    }
+    return out
+}
+
+// The type that a recipe is looked for by.
+fn looked_for_by(vm: Vm, name: String, recipe: Ref) -> String {
+    if recipe != NULL {
+        if let (_, its) = kind_of(vm, recipe) { return String(its) }
+    }
+    let Compound(m) = vm.host.bags.recipe(name) ?? Tag.End else return String("crafting")
+    let short = (text_in(m, "type") ?? "").trim_prefix("minecraft:").copy()
+    return match short {
+        "smelting" | "blasting" | "smoking" | "campfire_cooking" | "stonecutting" | "brewing" => short,
+        _ => if short.starts_with("smithing") { String("smithing") } else { String("crafting") },
+    }
+}
+
+// What clients are told of the table. The server works that out itself whenever the table changes and sends it to
+// everybody, so there's nothing left to work out or to send when a plugin does it by hand.
+
+//@ net/minecraft/world/item/crafting/RecipeManager.finalizeRecipeLoading(Lnet/minecraft/world/flag/FeatureFlagSet;)V
+pub fn finish_loading(vm: Vm, this: Ref, _features: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+/// Which items go in which slot, which only the packet below is made of.
+//@ net/minecraft/world/item/crafting/RecipeManager.getSynchronizedItemProperties()Ljava/util/Map;
+pub fn item_properties(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return new_table(mut vm, HASH_MAP, false)
+}
+
+//@ net/minecraft/world/item/crafting/RecipeManager.getSynchronizedStonecutterRecipes()Lnet/minecraft/world/item/crafting/SelectableRecipe$SingleInputSet;
+pub fn stonecutter_recipes(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.new_object(MINECRAFT_SELECTABLE)
+}
+
+/// One that's made here is never sent: `jrt.minecraft_handles` leaves it out, since the client has it already.
+//@ net/minecraft/network/protocol/game/ClientboundUpdateRecipesPacket.<init>(Ljava/util/Map;Lnet/minecraft/world/item/crafting/SelectableRecipe$SingleInputSet;)V
+pub fn new_update(vm: mut Vm, this: Ref, items: Ref, stonecutter: Ref) ! Thrown {
+    try vm.not_null(items)
+    try vm.not_null(stonecutter)
+    vm.put_i(this, 0, -1)
+}
+
+//@ net/minecraft/server/level/ServerPlayer.getRecipeBook()Lnet/minecraft/stats/ServerRecipeBook;
+pub fn recipe_book(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.single(MINECRAFT_RECIPE_BOOK)
+}
+
+//@ net/minecraft/stats/ServerRecipeBook.sendInitialRecipeBook(Lnet/minecraft/server/level/ServerPlayer;)V
+pub fn send_book(vm: Vm, _this: Ref, player: Ref) ! Thrown {
+    try vm.not_null(player)
+}

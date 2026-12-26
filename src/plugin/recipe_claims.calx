@@ -1,0 +1,122 @@
+/// The `recipes` provider's op, its claims' targets, and what goes in and out of its calls (D3003).
+module plugin.recipe_claims
+
+import nbt.snbt.{parse_compound}
+import nbt.tag.{Accounter, Tag, read_any}
+import registry.components.{ItemCodecs}
+import registry.craft_answers.{CLAIMED_TYPES, RecipeAsk, RecipeSaid, claim_bit}
+import registry.registries.{Registries, builtin_registries}
+
+pub const RECIPE_OPS: u32 = 1
+
+/// Whether a claim may name the recipe type `target`: only one the server looks for by what's put
+/// in. A stonecutter's menu lists all there is for its item, and a brewing stand has `brew_mix`.
+pub fn recipe_target(target: String) -> bool {
+    return claim_bit(target) != 0
+}
+
+/// What a match's calls hand on: what's found without the claims, and the items an answer is read with.
+pub struct RecipeFallback {
+    pub bytes: List<u8>
+    pub items: Shared<ItemCodecs>
+    /// How many places the inputs have.
+    pub places: usize
+}
+
+/// A call's input for `ask`: the op and a compound with the recipe type and what's put in.
+pub fn recipe_input(ask: RecipeAsk) -> List<u8>? {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert("type", Tag.Str(ask.kind.copy()))
+    fields.insert("inputs", places(ask.inputs))
+    if ask.kind == CLAIMED_TYPES[0] {
+        fields.insert("width", Tag.Int(i32.wrap(ask.width)))
+        fields.insert("height", Tag.Int(i32.wrap(ask.height)))
+        fields.insert("crafter", Tag.Byte(if ask.automated { 1i8 } else { 0i8 }))
+    }
+    var bytes: List<u8> = [0, 0, 0, 0]
+    if let err(_) = Tag.Compound(fields).write_any(mut bytes) { return none }
+    return some(bytes)
+}
+
+// Stacks by their places, an empty compound for nothing.
+fn places(stacks: List<Tag?>) -> Tag {
+    return Tag.List(stacks.map(|s| s.copy() ?? Tag.Compound(JavaHashMap<String, Tag>())))
+}
+
+/// Bytes that aren't an answer.
+pub struct NotAnAnswer {}
+
+/// `said` as an answer has it: nothing at all where no recipe matches.
+pub fn recipe_bytes(said: RecipeSaid?) -> List<u8>? {
+    let found = said else return some([])
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert("recipe", Tag.Str(found.recipe.copy()))
+    if let stack = found.made { fields.insert("result", stack.copy()) }
+    if let left = found.left { fields.insert("remaining", places(left)) }
+    var bytes = List<u8>()
+    if let err(_) = Tag.Compound(fields).write_any(mut bytes) { return none }
+    return some(bytes)
+}
+
+/// What the answer `bytes` says, whose stacks must each read whole as a saved one, no larger than its
+/// item stacks. It fails where that isn't an answer.
+pub fn recipe_answer(bytes: List<u8>, base: RecipeFallback) -> RecipeSaid? ! NotAnAnswer {
+    if bytes.is_empty() { return none }
+    var at = 0usize
+    var quota = Accounter.new(1048576, 64)
+    let ok(Tag.Compound(fields)) = read_any(bytes, mut at, mut quota) else fail NotAnAnswer {}
+    if at != bytes.len() { fail NotAnAnswer {} }
+    let there = fields.find("recipe") else fail NotAnAnswer {}
+    let Tag.Str(recipe) = there else fail NotAnAnswer {}
+    var said = RecipeSaid { recipe: recipe.copy(), made: none }
+    if let given = fields.find("result") {
+        let stack = whole(given, base.items.value) else fail NotAnAnswer {}
+        said.made = some(stack.copy())
+    }
+    if let given = fields.find("remaining") {
+        let Tag.List(stacks) = given else fail NotAnAnswer {}
+        if stacks.len() != base.places { fail NotAnAnswer {} }
+        var left = List<Tag?>()
+        for one in stacks {
+            let Tag.Compound(m) = one else fail NotAnAnswer {}
+            if m.is_empty() {
+                left.push(none)
+                continue
+            }
+            let stack = whole(one, base.items.value) else fail NotAnAnswer {}
+            left.push(some(stack))
+        }
+        said.left = some(left)
+    }
+    return some(said)
+}
+
+fn whole(given: Tag, items: ItemCodecs) -> Tag? {
+    let stack = items.stack(given, false) else return none
+    let Tag.Compound(m) = stack else return none
+    var count = 1
+    if let given_count = m.find("count") {
+        let Tag.Int(n) = given_count else return none
+        count = n
+    }
+    if count < 1 or count > items.max_stack_size(stack) { return none }
+    return some(stack.copy())
+}
+
+@test
+fn answers_are_read_back() {
+    let items = Shared(ItemCodecs.new(Shared(Registries { builtin: builtin_registries(), synced: [] })))
+    let base = RecipeFallback { bytes: [], items: items, places: 2 }
+    let diamond = parse_compound(#"{id:"minecraft:diamond",count:3}"#)!
+    let said = RecipeSaid { recipe: "mine:gem", made: some(diamond.copy()), left: some([none, some(diamond.copy())]) }
+    let ok(some(read)) = recipe_answer(recipe_bytes(some(said))!, base) else panic("not read")
+    assert(read.recipe == "mine:gem" and read.made == some(diamond.copy()), read.recipe)
+    assert(read.left! == [none, some(diamond.copy())])
+    let ok(none) = recipe_answer([], base) else panic("no match")
+    for wrong in [#"{result:{id:"minecraft:diamond"}}"#, #"{recipe:"a:b",result:{id:"minecraft:nothing"}}"#, #"{recipe:"a:b",result:{id:"minecraft:diamond",count:65}}"#, #"{recipe:"a:b",remaining:[{}]}"#] {
+        var bytes = List<u8>()
+        parse_compound(wrong)!.write_any(mut bytes)!
+        let err(_) = recipe_answer(bytes, base) else panic(wrong)
+    }
+    assert(recipe_target("minecraft:smoking") and not recipe_target("minecraft:stonecutting") and not recipe_target("*"))
+}
