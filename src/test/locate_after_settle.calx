@@ -1,14 +1,19 @@
 /// Regression tests for what's asked of a generator that had settled. With nothing to do for a few
 /// seconds it lets go of its workers. A structure search got none back, so an eye of ender or a
 /// chest's treasure map held the server's tick for good, and neither did the starts of a chunk that
-/// waited only for where the strongholds go (CAL-2920).
+/// waited only for where the strongholds go (CAL-2920). And a search that takes long says in the log
+/// who waits for what, and what the generator is doing (CAL-2919).
 module test.locate_after_settle
 
 import pack.data.{Data}
 import pack.vanilla.{vanilla_jar}
 import rig.registries.{load_vanilla}
 import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, INIT_WANT}
+import server.dashboard.{ToConsole}
+import server.i18n.{Locale, SearchState, Searcher, log_search_slow}
+import server.log.{Log}
 import server.play.{block_states}
+import server.search_wait.{SearchLog}
 import std.fs.{is_dir, make_dir_all, remove_dir_all, temp_dir}
 import std.net.{Event, Net}
 import std.path.{join}
@@ -81,6 +86,27 @@ fn find_stronghold(jobs: mut ChunkJobs, x_from: i32, z_from: i32) -> ChunkPos {
     return ChunkPos { x: x >> 4, z: z >> 4 }
 }
 
+// A search that takes longer than `after_ns`, as an eye of ender's: the lines logged as it waited,
+// in English, which the language was changed to from Bokmål before it.
+fn logged_search(jobs: mut ChunkJobs, after_ns: u64) -> List<String> {
+    var shown = Receiver<ToConsole>()
+    var out = Log.console()
+    out.console_to(shown.sender())
+    out.set_locale(Locale.Nb)
+    var log = SearchLog.new(out, String("minecraft:overworld"))
+    log.after_ns = after_ns
+    jobs.log_searches(log)
+    jobs.log_searches_in(Locale.En)
+    let known = LevelStarts { chunks: Map<i64, Saved>(), came: StartsCame(), structures: none }
+    let found = jobs.locate(Wanted.Tag(String("minecraft:eye_of_ender_located")), 5, 64, -7, Reach.Sectors(100), known, Searcher.Eye)
+    assert(found.at != none, "the logged search found no stronghold")
+    var lines = List<String>()
+    while let m = shown.next() {
+        if let ToConsole.Line(text) = m { lines.push(text) }
+    }
+    return lines
+}
+
 fn close_jobs(net: Net, jobs: mut ChunkJobs) {
     let start = unsafe { Instant.now() }
     var events = List<Event>()
@@ -112,7 +138,22 @@ fn jobs_in(net: Net, root: String, ctx: ChunkContext, setup: GenSetup) -> ChunkJ
     return jobs
 }
 
+// The slow search's line in every language has what the search is for, where from, how long it's
+// taken and the generator's numbers, and says so where the generator didn't answer.
+fn slow_lines() {
+    for loc in [Locale.En, Locale.Zh, Locale.Ja, Locale.Es, Locale.Pt, Locale.Nb, Locale.Sv] {
+        let state = SearchState { idle: true, workers: 21, tasks: 32, searches: 43 }
+        let line = log_search_slow(loc, 54, Searcher.Command, some(String("minecraft:igloo")), (65, 76, -87), String("minecraft:the_nether"), some(state))
+        for part in ["54", "minecraft:igloo", "65, 76, -87", "minecraft:the_nether", "/locate", "21", "32", "43"] {
+            assert(line.contains(part), "a slow search's line misses {part}: {line}")
+        }
+        let silent = log_search_slow(loc, 54, Searcher.Command, none, (65, 76, -87), String("minecraft:the_nether"), none)
+        assert(not silent.contains("21") and silent.contains("54"), "a line without the generator's answer: {silent}")
+    }
+}
+
 pub fn main() {
+    slow_lines()
     let net = Net.new()!
     let regs = load_vanilla()!.registries
     let table = block_states(regs)!
@@ -135,6 +176,15 @@ pub fn main() {
     jobs.ask_chunk(pos)
     wait_for_chunks(net, mut jobs, [pos])
     idle(net, mut jobs, IDLE_NS)
+    // Logged from the start, however quick the answer is: on Windows it has come within the first
+    // wait of a millisecond, which can last longer there (CAL-3370).
+    let lines = logged_search(mut jobs, 0)
+    assert(not lines.is_empty(), "a slow search logged nothing")
+    assert(lines[0].contains("to find #minecraft:eye_of_ender_located near 5, 64, -7 in minecraft:overworld for an eye of ender"), "the slow search's line says something else")
+    assert(lines[0].contains("Workers: "), "the slow search's line doesn't say what the generator is doing")
+    // Each comes once the wait is twice as long, so 30 seconds from 100 nanoseconds is 29 at most.
+    assert(lines.len() <= 30, "a slow search logged too many lines")
+    assert(logged_search(mut jobs, DEADLINE_NS).is_empty(), "a quick search was logged")
     let near = find_stronghold(mut jobs, 0, 0)
     let far = find_stronghold(mut jobs, near.x * -16, near.z * -16)
     assert(near != far, "the same stronghold twice")

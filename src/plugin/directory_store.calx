@@ -26,7 +26,7 @@ import plugin.directory_entry.{entry_problems}
 import plugin.directory_featured.{Event, Shelf, ShelfProblem, Tab, featured_text}
 import plugin.directory_handover.{ForcedReason, Handover, Owner, handover_document, read_handover}
 import plugin.directory_inspect.{Draft, Inspection, Route, finish_entry}
-import plugin.directory_listing.{long_text, text_problem}
+import plugin.directory_listing.{draft_listing, long_text, text_problem}
 import plugin.directory_members.{Creator, entry_head, entry_members, listed_apart}
 import plugin.directory_review.{Decision, ReleaseVersion, Review, submission}
 import plugin.directory_sign.{Context, DocType, INDEX_LIFETIME_MAX, INDEX_RELEASES_MAX, INDEX_TEXT_MAX, KEYS_TEXT_MAX, KeySet, TrustedKey, check_signature, lower_hex}
@@ -159,6 +159,26 @@ pub enum Staged {
     Accepted(Review)
     /// It isn't staged, and nothing of it was kept: why.
     Refused(List<String>)
+}
+
+/// What came of taking an upload back.
+pub enum Withdrawn {
+    /// It's gone, and its bytes with it.
+    Done
+    /// An admin decided it first, so it stays.
+    Decided
+    /// There's none that the account asking may take back.
+    Unknown
+}
+
+/// What removing a publisher's entry took with it.
+pub struct EntryRemoved {
+    /// Whether anything of it was there.
+    pub found: bool = false
+    /// Whether a release was approved, as `is_settled` says, so only the draft went.
+    pub settled: bool = false
+    /// The uploads withdrawn from review, by SHA-256.
+    pub withdrawn: List<String> = List<String>()
 }
 
 /// Where a CI upload came from, as the service read it from the run's verified OIDC token
@@ -333,6 +353,10 @@ fn open_catalog(root: String) -> LiveDb ! StoreError {
         if let err(_) = db.close() {}
         fail e
     }
+    if let err(e) = add_removed_reviews(db) {
+        if let err(_) = db.close() {}
+        fail e
+    }
     if let err(e) = add_media_pixels(db) {
         if let err(_) = db.close() {}
         fail e
@@ -351,6 +375,14 @@ fn open_catalog(root: String) -> LiveDb ! StoreError {
 // leaves it be.
 fn add_media_pixels(db: Database) ! StoreError {
     try db.execute_script("CREATE TABLE IF NOT EXISTS media_pixels (image TEXT PRIMARY KEY NOT NULL, pixels INTEGER NOT NULL CHECK(pixels >= 0));")
+}
+
+// removed_reviews (CAL-3352): rejected uploads whose publisher removed the entry they were in, by
+// SHA-256. Their reviews stay, since rejected bytes are never taken again, but the publisher's
+// lists leave them out. It isn't part of the format, as media_pixels isn't: a store from before it
+// lists them.
+fn add_removed_reviews(db: Database) ! StoreError {
+    try db.execute_script("CREATE TABLE IF NOT EXISTS removed_reviews (sha256 TEXT PRIMARY KEY NOT NULL);")
 }
 
 // media_removals (CAL-2113): the listing images whose public file is still to be removed, by
@@ -937,10 +969,104 @@ impl DirectoryStore {
             Value.Text(id.copy()), Value.Int(revision)])) == 1
     }
 
-    /// Removes the publisher's project with ID `id`: false when they have none. Its uploads stay.
-    pub fn remove_creator_project(self, owner: Owner, id: String) -> bool ! StoreError {
-        return (try self.db.execute("DELETE FROM creator_projects WHERE provider=? AND account=? AND id=?",
-            [Value.Text(owner.provider.copy()), Value.Text(owner.account.copy()), Value.Text(id.copy())])) == 1
+    /// Removes the publisher's entry `id` (CAL-3352): their draft and, unless `is_settled`, their
+    /// uploads of it in review, with the rejected ones left out of their lists from then on.
+    /// Nothing approved is touched, and nor is anything of another publisher's.
+    pub fn remove_entry(self, owner: Owner, id: String) -> EntryRemoved ! StoreError {
+        try self.db.begin()
+        let out = match self.entry_removed(owner, id) {
+            ok(r) => r,
+            err(e) => {
+                self.db.undo_unmended()
+                fail e
+            },
+        }
+        try self.db.commit_unmended()
+        // The next open removes one that can't be removed now.
+        for digest in out.withdrawn {
+            if let err(_) = self.drop_staged(digest.copy()) {}
+        }
+        return out
+    }
+
+    // In a transaction: what `remove_entry` does to the catalog.
+    fn entry_removed(self, owner: Owner, id: String) -> EntryRemoved ! StoreError {
+        let theirs = [Value.Text(owner.provider.copy()), Value.Text(owner.account.copy()), Value.Text(id.copy())].to_list()
+        var out = EntryRemoved { found: (try self.db.execute("DELETE FROM creator_projects WHERE provider=? AND account=? AND id=?", theirs.copy())) == 1 }
+        if try self.is_settled(owner, id) {
+            out.settled = true
+            return out
+        }
+        for row in try self.db.query("SELECT sha256 FROM reviews WHERE provider=? AND account=? AND id=? AND decision='pending' ORDER BY sha256", theirs.copy()) {
+            let digest = row[0].as_text() else fail StoreError.InvalidRecord
+            out.withdrawn.push(digest)
+        }
+        _ = try self.db.execute("DELETE FROM reviews WHERE provider=? AND account=? AND id=? AND decision='pending'", theirs.copy())
+        let hidden = try self.db.execute(#"
+            INSERT INTO removed_reviews(sha256) SELECT sha256 FROM reviews
+            WHERE provider=? AND account=? AND id=? AND decision='rejected' ON CONFLICT DO NOTHING
+            "#, theirs)
+        out.found = out.found or hidden > 0 or not out.withdrawn.is_empty()
+        return out
+    }
+
+    /// Whether the publisher owns the plugin ID or has a release of it approved, revoked since or
+    /// not: its type is set then, and removing its entry removes only its draft.
+    pub fn is_settled(self, owner: Owner, id: String) -> bool ! StoreError {
+        return try self.db.query_one(#"
+            SELECT 1 FROM owners WHERE provider=?1 AND account=?2 AND id=?3
+            UNION ALL SELECT 1 FROM reviews WHERE provider=?1 AND account=?2 AND id=?3 AND decision='approved'
+            "#, [Value.Text(owner.provider.copy()), Value.Text(owner.account.copy()), Value.Text(id.copy())]) != none
+    }
+
+    /// The type the newest approved release of the plugin ID has, `plugin` or `port`, or none
+    /// before one is approved.
+    pub fn approved_kind(self, id: String) -> String? ! StoreError {
+        let row = try self.db.query_one("SELECT draft FROM reviews WHERE id=? AND decision='approved' ORDER BY staged_at DESC, sha256 LIMIT 1", [Value.Text(id.copy())]) else return none
+        let entry = try json_record(row[0].as_text() ?? String())
+        return some(String(if entry.get(String("port")) == none { "plugin" } else { "port" }))
+    }
+
+    /// Takes the upload `digest` back from review at the say of `asker` (CAL-3352), the publisher
+    /// it's staged for or the owner of its plugin ID, only while it's pending. Its review and its
+    /// staged bytes go, and the same bytes can be uploaded again. Its publisher keeps what it said
+    /// as a draft when they have none and nothing of the ID is approved, so the entry stays theirs
+    /// to change. One transaction decides it, as one does an admin's decision, so of the two only
+    /// the first changes anything.
+    pub fn withdraw(self, digest: String, asker: Owner) -> Withdrawn ! StoreError {
+        if not digest_ok(digest.copy()) { return Withdrawn.Unknown }
+        try self.db.begin()
+        let out = match self.taken_back(digest, asker) {
+            ok(w) => w,
+            err(e) => {
+                self.db.undo_unmended()
+                fail e
+            },
+        }
+        try self.db.commit_unmended()
+        if let Withdrawn.Done = out {
+            // The review is gone, so failing now would leave the caller unsure of it. The next open
+            // removes bytes that can't be removed now.
+            if let err(_) = self.drop_staged(digest.copy()) {}
+        }
+        return out
+    }
+
+    // In a transaction: what `withdraw` does to the catalog.
+    fn taken_back(self, digest: String, asker: Owner) -> Withdrawn ! StoreError {
+        let row = try self.db.query_one("SELECT provider,account,id,decision,draft,page FROM reviews WHERE sha256=?", [Value.Text(digest.copy())]) else return Withdrawn.Unknown
+        let id = row[2].as_text() else fail StoreError.InvalidRecord
+        let publisher = owner_at(row, 0) == some(asker.copy())
+        if not publisher and try self.owner(id.copy()) != some(asker.copy()) { return Withdrawn.Unknown }
+        if row[3].as_text() != some(String("pending")) { return Withdrawn.Decided }
+        _ = try self.db.execute("DELETE FROM reviews WHERE sha256=?", [Value.Text(digest.copy())])
+        if publisher and not try self.is_settled(asker, id.copy()) {
+            let entry = try json_record(row[4].as_text() ?? String())
+            let page = if let text = row[5].as_text() { try json_record(text) } else { Json.Null }
+            // It has one already, or the publisher has as many as they can.
+            _ = try self.create_creator_project(asker, id, draft_listing(entry, page))
+        }
+        return Withdrawn.Done
     }
 
     /// The publisher's profile, or none before they set one.
@@ -969,7 +1095,7 @@ impl DirectoryStore {
     /// newest first, without their listings' descriptions and translations.
     pub fn creator_releases(self, owner: Owner, id: String) -> List<ReviewDetails> ! StoreError {
         var out: List<ReviewDetails> = []
-        for row in try self.db.query("SELECT {DETAIL_COLUMNS},{SHORT_TEXTS} FROM reviews WHERE provider=? AND account=? AND (?='' OR id=?) ORDER BY staged_at DESC, sha256 LIMIT 100",
+        for row in try self.db.query("SELECT {DETAIL_COLUMNS},{SHORT_TEXTS} FROM reviews WHERE provider=? AND account=? AND (?='' OR id=?) AND sha256 NOT IN (SELECT sha256 FROM removed_reviews) ORDER BY staged_at DESC, sha256 LIMIT 100",
             [Value.Text(owner.provider.copy()), Value.Text(owner.account.copy()), Value.Text(id.copy()), Value.Text(id.copy())]) {
             out.push(try details_at(row))
         }
@@ -1002,6 +1128,10 @@ impl DirectoryStore {
             },
         }
         let store = DirectoryStore { root: root.copy(), lock: lock, db: db, public: public }
+        if let err(e) = store.sweep_staged() {
+            if let err(_) = store.close() {}
+            fail e
+        }
         if let err(e) = store.sweep_staged_media() {
             if let err(_) = store.close() {}
             fail e
@@ -1154,6 +1284,8 @@ impl DirectoryStore {
                 if not was.matches(key) { fail StoreError.InvalidRecord }
                 try remove_file(self.incoming())
                 try self.drop_staged(key.sha256.copy())
+                // Its publisher sent it again, so their lists have it again.
+                _ = try self.db.execute("DELETE FROM removed_reviews WHERE sha256=?", [Value.Text(key.sha256.copy())])
                 return Staged.Accepted(was)
             }
             // Bytes taken down (CAL-2284) are refused, and kept nowhere again.
@@ -1191,6 +1323,21 @@ impl DirectoryStore {
         let staged = "{self.root}/staging/{digest}.calcite"
         if try kind(staged.copy()) == some(Kind.File) {
             try remove_file(staged)
+        }
+    }
+
+    // Removes the staged bytes no review needs: a stop between an upload's move into staging and
+    // its review's commit leaves them, and so does one between the commit that withdrew or
+    // rejected it and their removal. One that can't be removed now is left for the next open.
+    fn sweep_staged(self) ! StoreError {
+        let dir = "{self.root}/staging"
+        for name in try fs.list(dir.copy()) {
+            if not name.ends_with(".calcite") { continue }
+            let digest = name[..name.len() - 8].copy()
+            if not digest_ok(digest.copy()) or try kind("{dir}/{name}") != some(Kind.File) { continue }
+            if try self.db.query_one("SELECT 1 FROM reviews WHERE sha256=? AND decision<>'rejected' AND taken_down=0", [Value.Text(digest.copy())]) == none {
+                if let err(_) = self.drop_staged(digest) {}
+            }
         }
     }
 
@@ -1271,6 +1418,17 @@ impl DirectoryStore {
         return some(try review_at(row, digest))
     }
 
+    /// Those of `digests` with no review pending or approved: nothing is kept of them.
+    pub fn unkept(self, digests: List<String>) -> List<String> ! StoreError {
+        var out: List<String> = []
+        for digest in digests {
+            if try self.db.query_one("SELECT 1 FROM reviews WHERE sha256=? AND decision<>'rejected'", [Value.Text(digest.copy())]) == none {
+                out.push(digest.copy())
+            }
+        }
+        return out
+    }
+
     /// The review of `digest` when `asker` is the publisher it's staged for, or none.
     pub fn upload_state(self, digest: String, asker: Owner) -> Review? ! StoreError {
         if not digest_ok(digest.copy()) { return none }
@@ -1280,11 +1438,12 @@ impl DirectoryStore {
     }
 
     /// Up to `limit`, at most `PAGE_MAX`, of the reviews staged for `asker`, whatever their
-    /// decision, by SHA-256, after `after` when given: the uploads `upload_state` gives them,
-    /// without their listings' descriptions and translations.
+    /// decision, by SHA-256, after `after` when given: the uploads `upload_state` gives them, but
+    /// for rejected ones whose entry they removed, without their listings' descriptions and
+    /// translations.
     pub fn uploads_of(self, asker: Owner, after: String?, limit: usize) -> List<ReviewDetails> ! StoreError {
         let from = if let a = after { Value.Text(a.copy()) } else { Value.Null }
-        let rows = try self.db.query("SELECT {DETAIL_COLUMNS},{SHORT_TEXTS} FROM reviews WHERE provider=?1 AND account=?2 AND (?3 IS NULL OR sha256 > ?3) ORDER BY sha256 LIMIT ?4",
+        let rows = try self.db.query("SELECT {DETAIL_COLUMNS},{SHORT_TEXTS} FROM reviews WHERE provider=?1 AND account=?2 AND (?3 IS NULL OR sha256 > ?3) AND sha256 NOT IN (SELECT sha256 FROM removed_reviews) ORDER BY sha256 LIMIT ?4",
             [Value.Text(asker.provider.copy()), Value.Text(asker.account.copy()), from, Value.Int(i64.wrap(u64(limit.min(PAGE_MAX))))])
         var out: List<ReviewDetails> = []
         for row in rows {

@@ -1,11 +1,11 @@
 ---
 title: 快速开始
-description: 下载每夜构建或从源码构建，启动服务端并使用 Minecraft 加入。
+description: 安装每夜构建或稳定版，或从源码构建，启动服务端并使用 Minecraft 加入。
 ---
 
 # 快速开始
 
-Calcite 尚未发布正式版本。你可以下载每夜构建，或从源码自行构建：安装好 Calx 后只需一条命令即可完成构建。
+你可以安装[每夜构建或稳定版](#nightlies-and-stable-releases)，也可以从源码自行构建：安装好 Calx 后只需一条命令即可完成构建。
 
 ## 一条命令完成安装 {#install-it-with-one-command}
 
@@ -21,7 +21,19 @@ irm https://calcitemc.com/install.ps1 | iex
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
 
-它会下载适合你处理器的最新每夜构建，校验 SHA-256，然后询问安装文件夹、服务器名称、你的 Minecraft 名称、允许谁加入，以及是否同意 Minecraft 的 EULA。按回车即采用建议的答案；如果选择更改更多设置，还可以设定游戏模式、难度、世界类型、种子、人数上限、视距和端口。如果 25565 端口已被其他服务器占用，它会建议下一个空闲端口。最后会显示用于加入的地址；如果服务器无法启动，则会说明原因。服务器窗口底部的状态栏由 [`console-dashboard`](console.md#the-dashboard) 控制。其他人如何连接见[与好友一起玩](friends.md)。提问为英文。
+这会获取最新的每夜构建。要获取最新的稳定版，请在 Windows 上加上 `-Release`，在 Linux 上加上 `--release`：
+
+```powershell
+& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release
+```
+
+```sh
+curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
+```
+
+如果比起最新功能，你更想要一个一段时间以来只做过修复的版本，请选择稳定版。之后如何更换见[每夜构建与稳定版](#nightlies-and-stable-releases)。
+
+安装程序会下载适合你处理器的构建，校验 SHA-256，然后询问安装文件夹、使用每夜构建还是稳定版、服务器名称、你的 Minecraft 名称、允许谁加入，以及是否同意 Minecraft 的 EULA。按回车即采用建议的答案；如果选择更改更多设置，还可以设定游戏模式、难度、世界类型、种子、人数上限、视距和端口。如果 25565 端口已被其他服务器占用，它会建议下一个空闲端口。最后会显示用于加入的地址；如果服务器无法启动，则会说明原因。服务器窗口底部的状态栏由 [`console-dashboard`](console.md#the-dashboard) 控制。其他人如何连接见[与好友一起玩](friends.md)。提问为英文。
 
 - 在 Windows 上，服务端安装在用户文件夹下的 `calcite` 中，并在桌面和“开始”菜单创建快捷方式，不需要管理员权限。
 - 在 Linux 上，服务端安装在 `~/calcite`，可以通过 systemd 在后台运行并随系统启动。`~/calcite/manage` 用于启动和停止、查看日志以及执行控制台命令。以 root 身份安装时，会创建专用用户 `calcite` 和系统服务，文件位于 `/opt/calcite`，命令为 `sudo /usr/local/bin/calcite`。
@@ -46,15 +58,41 @@ curl -fsSL https://calcitemc.com/install.sh | sh -s -- --yes --accept-eula --dir
 
 之后两者都会询问是否同时删除世界、设置和插件；除非输入 `delete`，否则都会保留。
 
+## 每夜构建与稳定版 {#nightlies-and-stable-releases}
+
+- **每夜构建**每晚根据 `main` 分支上最新通过测试的提交生成，因此包含最新的功能和修复。它以日期命名，例如 `nightly-2026-12-24`，保留 30 天。
+- **稳定版**有版本号，例如 Calcite 1.0.0。前两个数字相同的后续版本（例如 1.0.1）只在它的基础上增加修复。
+
+新的稳定版在每周六发布。它提前一周从 `main` 分出，这一周里只加入修复。像 1.0.1 这样的版本只在出现崩溃、数据丢失或安全漏洞时才会在两次发布之间推出，而且只针对最新的稳定版。
+
+Minecraft 出新版本时，会先有对应的每夜构建，通常在几小时之内。稳定版在几天后跟上，不一定是周六：要等到 Calcite 与新版本一致、旧世界能顺利升级，并且大家已经用每夜构建运行了两三天，没有崩溃，也没有丢失世界。旧 Minecraft 版本的最后一个稳定版仍可下载，但不再更新。
+
+运行每夜构建的服务端，`update` 和自动更新会安装更新的每夜构建；运行稳定版的服务端则会安装更新的稳定版。要从每夜构建换到稳定版，请先备份世界，然后在控制台中输入以下命令，或以 4 级管理员身份在游戏中输入：
+
+```text
+update channel release
+update
+```
+
+`update channel nightly` 可以换回每夜构建，`update channel` 会显示服务端当前跟随哪一种。切换本身不会安装任何内容，安装由 `update` 完成。对应的设置是 `calcite.properties` 中的 `update-channel`（[更新与跨版本升级](configuration.md#updates-and-upgrades)）。
+
+- 1.0 之前的每夜构建还不认识稳定版。请先输入 `update`，换到较新的每夜构建。
+- 每夜构建中常有稳定版尚未包含的改动。这时 `update` 会说明情况而不安装任何内容，等到第一个包含全部这些改动的稳定版发布后，服务端再更新到该版本。
+- `update --force` 仍会安装最新的稳定版。该版本比每夜构建旧，可能无法读取每夜构建保存的全部内容。如果世界上次是用更新的构建打开的，服务端会发出警告。
+
+要指定某个构建，请使用 `update 1.0.0` 或 `update nightly-2026-12-24`。安装程序的对应选项是 `--build 1.0.0` 和 `-Build 1.0.0`。Docker 和托管面板则通过[标签](docker.md#tags)和[变量](docker.md#pterodactyl-and-pelican)指定。
+
 ## 下载每夜构建 {#download-a-nightly}
 
-每晚系统都会将 `main` 分支上最新通过测试的提交构建为 Windows、Linux 与 macOS（x86-64 与 ARM64）带日期预发布版本（`nightly-YYYY-MM-DD`，保留 30 天）并附带自动生成的变更日志。可在 [calcitemc.com/download](https://calcitemc.com/download) 查看最新与近期构建，或在 [GitHub Releases](https://github.com/ellipog/calcite/releases) 查看每次构建的提交记录、变更日志与校验和。最新每夜构建的固定下载地址保持不变：
+每晚系统都会将 `main` 分支上最新通过测试的提交构建为 Windows、Linux 与 macOS（x86-64 与 ARM64）带日期预发布版本（`nightly-YYYY-MM-DD`，保留 30 天）并附带自动生成的变更日志。可在 [calcitemc.com/download](https://calcitemc.com/download) 查看近期的每夜构建与稳定版，或在 [GitHub Releases](https://github.com/ellipog/calcite/releases) 查看每个构建的提交记录、变更日志与校验和。最新每夜构建的固定下载地址保持不变：
 
 - [Windows (x86-64)](https://calcitemc.com/download/archive/calcite-windows-x64.zip)
 - [Windows (ARM64)](https://calcitemc.com/download/archive/calcite-windows-arm64.zip)
 - [Linux (x86-64)](https://calcitemc.com/download/archive/calcite-linux-x64.tar.gz)
 - [Linux (ARM64)](https://calcitemc.com/download/archive/calcite-linux-arm64.tar.gz)
 - [macOS (Apple Silicon)](https://calcitemc.com/download/archive/calcite-macos-arm64.tar.gz)
+
+最新的稳定版位于 `release/` 下，例如 <https://calcitemc.com/download/archive/release/calcite-linux-x64.tar.gz>；某个特定构建位于其标签下，例如 <https://calcitemc.com/download/archive/v1.0.0/calcite-linux-x64.tar.gz>。文件名相同。
 
 上面的 x86-64 构建需要支持 AVX2 的处理器（x86-64-v3：2013 年起的 Intel Haswell、2015 年起的 AMD Excavator 及更新的型号）。在更老的处理器上（例如 Ivy Bridge 笔记本），它们会因非法指令（illegal instruction）立即停止。这种情况下请使用 Legacy x86-64-v2 构建：
 
@@ -63,7 +101,7 @@ curl -fsSL https://calcitemc.com/install.sh | sh -s -- --yes --accept-eula --dir
 
 在 Linux 上，处理器不支持 AVX2 时 `grep -c avx2 /proc/cpuinfo` 会输出 `0`。Legacy 服务端的 `update` 和 `upgrade` 只会安装 Legacy 构建。
 
-每夜构建仅保证通过了 Calcite 的自动化测试，因此使用它打开已有世界前请先做好备份。每个压缩包解压后会得到一个 `calcite` 目录，内含服务端可执行文件、WASM 插件运行所需的 Wasmtime 库（`libwasmtime.so`、`wasmtime.dll` 或 `libwasmtime.dylib`）、`LICENSE`、`NOTICE`、`THIRD_PARTY.txt` 及简短说明，Windows 上还有 `start.cmd`。请将 Wasmtime 库与服务端放在同一目录。26.3 的构建不能运行 WASM 插件，也不附带该库。可直接在该目录中启动，或将其复制到你希望存放服务端文件的目录，然后继续阅读[启动服务端](#start-it)。
+用新的构建打开世界前，请先做好备份。每个压缩包解压后会得到一个 `calcite` 目录，内含服务端可执行文件、WASM 插件运行所需的 Wasmtime 库（`libwasmtime.so`、`wasmtime.dll` 或 `libwasmtime.dylib`）、`LICENSE`、`NOTICE`、`THIRD_PARTY.txt` 及简短说明，Windows 上还有 `start.cmd`。请将 Wasmtime 库与服务端放在同一目录。26.3 的构建不能运行 WASM 插件，也不附带该库。可直接在该目录中启动，或将其复制到你希望存放服务端文件的目录，然后继续阅读[启动服务端](#start-it)。
 
 你也可以在下载页[预先配置服务端](/zh/download#setup)。选择预设（如好友生存服或超平坦创造世界），按需调整配置项并列出允许加入的玩家，生成的压缩包会自动包含 `server.properties`、`whitelist.json`、`ops.json`、`calcite.properties` 和 `server-icon.png`，解压后的目录名即为你设定的服务器名称。整个打包过程均在浏览器本地完成。
 
@@ -179,7 +217,7 @@ cd server
 
 Calcite 有官方镜像 `ghcr.io/ellipog/calcite`，以及 Pterodactyl 和 Pelican 的 egg：见 [Docker 与托管面板](docker.md)。如果要基于其他基础镜像自行构建：
 
-精简镜像需要额外安装 libcurl 与 CA 证书。以下 `Dockerfile` 会在 `/data` 目录运行每夜构建，并根据 Docker 的 `TARGETARCH` 自动选择 `calcite-linux-x64.tar.gz` 或 `calcite-linux-arm64.tar.gz`，同一份文件可同时在 x86-64 与 ARM64 架构下构建：
+精简镜像需要额外安装 libcurl 与 CA 证书。以下 `Dockerfile` 会在 `/data` 目录运行最新的每夜构建（在文件名前加上 `release/` 则为最新的稳定版），并根据 Docker 的 `TARGETARCH` 自动选择 `calcite-linux-x64.tar.gz` 或 `calcite-linux-arm64.tar.gz`，同一份文件可同时在 x86-64 与 ARM64 架构下构建：
 
 ```dockerfile
 FROM ubuntu:26.04

@@ -51,8 +51,9 @@ import protocol.play.{LightData, LightLayer}
 import server.contain.{Budget, ContainTest, Site, contained_report}
 import server.cpu_room.{CpuRoom, Rush}
 import server.crash.{Category, ContainedReport, ContainedTarget, CrashReport, ReportKind, chunk_file, sanitize_name}
-import server.i18n.{CardLine, Locale, ParkEvent, ParkFailure, ParkLine}
+import server.i18n.{CardLine, Locale, ParkEvent, ParkFailure, ParkLine, SearchState, Searcher}
 import server.log.{Entry, Look}
+import server.search_wait.{SearchLog}
 import server.threads.{here, readers_at_once, savers_at_once}
 import server.unstored.{GoneBack, Unstored}
 import std.c.{CLibrary}
@@ -3157,7 +3158,10 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             }
         },
         Ask.Save(pos, whole, light) => {
-            if not s.closed {
+            // The level hands its own saves of finished chunks over as `Ask.Unstored` where those are
+            // kept, so this is one the generator made and nobody took, which is older (CAL-2944).
+            let older = not whole.half_made() and s.newest_finished(chunk_key(pos.x, pos.z))
+            if not s.closed and not older {
                 let deflate_level: u32? = if (s.bulk or s.save_pressured) and not s.deterministic_saves { some(3u32) } else { none }
                 let key = chunk_key(pos.x, pos.z)
                 s.drop_late(key)
@@ -4319,6 +4323,11 @@ impl IoState {
         return self.unstored.saves.contains(key) and not self.writes.has(key) and not self.away.contains(key) and not self.parking.contains(key)
     }
 
+    // The same, and it's of a finished chunk.
+    fn newest_finished(self, key: i64) -> bool {
+        return self.newest_unstored(key) and not self.unstored.saves[key].what.whole.half_made()
+    }
+
     // Some of the finished chunks' saves that the store didn't take, where it's time to hand them over
     // again. One of a half-made chunk stays, as worldgen may be saving it anew.
     fn saves_again(mut self) -> List<(i64, Whole)> {
@@ -5090,6 +5099,11 @@ impl IoState {
         let key = chunk_key(pos.x, pos.z)
         if self.kept.contains(key) {
             self.gen.send(GenIn.Written([(key, HELD_GEN)], []))
+            return
+        }
+        // Nothing's decorated into a finished one, and its store has yet to get it (CAL-2944).
+        if self.newest_finished(key) {
+            self.gen.send(GenIn.Superseded(key, gen, false))
             return
         }
         var read = ChunkRead.Absent
@@ -7428,7 +7442,8 @@ struct GenThread {
     cpus: usize = 0
     stage_file: String?
     record_looks: bool
-    late_left: bool
+    // `ChunkJobs.tell_decorated_for_test`.
+    tell_decorated: Sender<ChunkPos>?
     // The server's one templates' service, which every level's generator asks, or none for one
     // of its own (CAL-1000).
     templates: Sender<TemplateAsk>?
@@ -7879,9 +7894,7 @@ struct GenState {
     // Whether the server records its input, so each chunk's first look is handed back for it,
     // and the chunks looked at (CAL-114).
     record_looks: bool = false
-    // Whether what's decorated later than the server saved it is left out of its save,
-    // `ChunkJobs.leave_late`.
-    late_left: bool = false
+    tell_decorated: Sender<ChunkPos>? = none
     looked: Map<i64, bool> = Map<i64, bool>()
     terrain: PendingTerrain = PendingTerrain {}
     record_terrain: bool = false
@@ -8380,10 +8393,10 @@ impl Task for GenThread {
     fn run(own self) {
         thread_name("Worldgen main")
         pin_coordinator_pcore()
-        let GenThread { setup: setup, context: context, inbox: taken, to_inbox: to_inbox, to_io: to_io, done: done, waker: waker, workers: count, cpus: cpus, stage_file: stage_file, record_looks: record_looks, late_left: late_left, templates: shared_templates, init_tx: init_tx, dispatch_tx: dispatch_tx, start_hold: start_hold, room: room } = self
+        let GenThread { setup: setup, context: context, inbox: taken, to_inbox: to_inbox, to_io: to_io, done: done, waker: waker, workers: count, cpus: cpus, stage_file: stage_file, record_looks: record_looks, tell_decorated: tell_decorated, templates: shared_templates, init_tx: init_tx, dispatch_tx: dispatch_tx, start_hold: start_hold, room: room } = self
         var inbox = taken
         var out = GenOut { done: done, waker: waker }
-        var s = GenState { sched: none, to_tasks: none, to_io: to_io, workers: count.max(1), cpus: cpus, init_tx: some(init_tx), began: unsafe { Instant.now() }, stage_file: stage_file, stage_nanos: [0, 0, 0, 0, 0, 0], record_looks: record_looks, late_left: late_left, context: some(context) }
+        var s = GenState { sched: none, to_tasks: none, to_io: to_io, workers: count.max(1), cpus: cpus, init_tx: some(init_tx), began: unsafe { Instant.now() }, stage_file: stage_file, stage_nanos: [0, 0, 0, 0, 0, 0], record_looks: record_looks, tell_decorated: tell_decorated, context: some(context) }
         s.room = room
         s.live_terrain = setup.value.terrain_hook != none
         if let hook = setup.value.terrain_hook { s.worker_cache = hook.value.worker_cache() }
@@ -9439,7 +9452,7 @@ impl GenOut {
         while let k = sched.changed_chunks.pop() {
             if s.init_held.contains(k) {
                 s.unhanded.insert(k)
-            } else if not s.late_left and (s.init_saved.contains(k) or sched.saved_decorated(i32.wrap(k), i32.wrap(k >> 32))) {
+            } else if s.init_saved.contains(k) or sched.saved_decorated(i32.wrap(k), i32.wrap(k >> 32)) {
                 s.late.insert(k)
             }
         }
@@ -9476,6 +9489,7 @@ impl GenOut {
             sched.decoration_data.reverse()
             var woke = false
             while let (dx, dz, kept) = sched.decorations.pop() {
+                if let tell = mut s.tell_decorated { tell.send(ChunkPos { x: dx, z: dz }) }
                 let changes = sched.decoration_pois.pop() ?? List<PoiChange>()
                 // And the blocks it set in full chunks (CAL-1185).
                 let sets = sched.decoration_sets.pop() ?? List<(i32, i32, i32, u32)>()
@@ -10403,7 +10417,7 @@ impl GenOut {
         _ = s.init_held.remove(key)
         s.init_saved.insert(key, true)
         if let last = s.handed.remove(key) {
-            if not s.late_left and (last != handed or s.unhanded.contains(key)) {
+            if last != handed or s.unhanded.contains(key) {
                 s.late.insert(key)
             }
         } else if late_pending(s, key) {
@@ -11678,6 +11692,12 @@ pub struct GenSeqDiag {
     pub next_seq: u64 = 1
     pub pending_seq: usize = 0
     pub done_seq: usize = 0
+    /// Whether it has settled with nothing to do, how many workers it has, the tasks out with them,
+    /// and the searches for a structure that wait for one (CAL-2919).
+    pub settled: bool = false
+    pub workers: usize = 0
+    pub tasks_out: usize = 0
+    pub searches: usize = 0
 }
 
 pub struct IoDiag {
@@ -11695,7 +11715,10 @@ pub struct IoDiag {
 
 fn gen_seq_diag(s: GenState) -> GenSeqDiag {
     let now = unsafe { Instant.now() }.nanos_since(s.began)
-    var out = GenSeqDiag { next_seq: s.next_ask_seq, pending_seq: s.pending_seq.len(), done_seq: s.done_asks.len() }
+    var out = GenSeqDiag {
+        next_seq: s.next_ask_seq, pending_seq: s.pending_seq.len(), done_seq: s.done_asks.len(),
+        settled: s.settled, workers: s.workers_spawned, tasks_out: s.tasks_out + s.auxiliary_out, searches: s.locates.len(),
+    }
     var found = false
     var best_ns: u64 = 0
     for (_, works) in s.asked {
@@ -11719,6 +11742,10 @@ fn gen_seq_diag(s: GenState) -> GenSeqDiag {
     }
     return out
 }
+
+// How long the tick waits for the generator to say what it's doing as it logs a slow search
+// (CAL-2919).
+const SEARCH_STATE_NS: u64 = 250000000
 
 /// A way to ask a dimension's generator thread what it's working on (CAL-1958), which the
 /// watchdog and the hang guard's responder hold, off the server thread. Asking changes nothing of
@@ -11971,6 +11998,8 @@ impl TerrainTurn {
 @handle
 pub struct ChunkJobs {
     release_on_close: bool = false
+    // What a search the tick waits long for is logged with, none in a test (CAL-2919).
+    search_log: SearchLog? = none
     saver_tie: SaverTie? = none
     deterministic_saves: bool = false
     sealed_before_start: bool = false
@@ -12023,7 +12052,7 @@ pub struct ChunkJobs {
     record_looks: bool = false
     // Whether chunks are read in the order they're asked for (D2704).
     asked_order: bool = false
-    late_left: bool = false
+    tell_decorated: Sender<ChunkPos>? = none
     // Whether the IO thread keeps the saves the rescue journal takes to the store, `keep_unstored`, and
     // those of them that come back.
     keeps_unstored: bool = false
@@ -12308,16 +12337,18 @@ impl ChunkJobs {
     /// The nearest of the structures `sought` is for about the block x, y, z, as far as `reach`
     /// says, as an eye of ender searches for a stronghold (D599) and `locate structure` (D600):
     /// `locate_later`'s, waited for, as vanilla's tick waits. Nothing's found where nothing
-    /// generates.
-    pub fn locate(mut self, sought: own Wanted, x: i32, y: i32, z: i32, reach: Reach, known: own LevelStarts) -> Nearest {
+    /// generates. `by` is who asked, for the log where it takes long (CAL-2919).
+    pub fn locate(mut self, sought: own Wanted, x: i32, y: i32, z: i32, reach: Reach, known: own LevelStarts, by: Searcher = Searcher.Command) -> Nearest {
         let more = reads_after(sought, reach)
+        // Only the log needs it once it's sent.
+        let asked: Wanted? = if self.search_log != none { some(sought.copy()) } else { none }
         var back = self.locate_later(sought, x, y, z, reach, known) else return Nearest.nothing()
         let _rush = self.rush()
-        var found = back.wait() ?? Nearest.nothing()
+        var found = self.await_search(mut back, by, asked, (x, y, z)) ?? Nearest.nothing()
         // With the chunks vanilla's `locate` reads, which come after the answer (CAL-831), and
         // what it read of their saved starts (CAL-1190).
         if more {
-            if let after = back.wait() {
+            if let after = self.await_search(mut back, by, asked, (x, y, z)) {
                 found.reads = after.reads
                 for s in after.scans {
                     found.scans.push(s.copy())
@@ -12325,6 +12356,52 @@ impl ChunkJobs {
             }
         }
         return found
+    }
+
+    // What comes to `back`, waited for without a limit, none once nothing can come. Once it's taken
+    // as long as the log says, and each time it's taken twice as long as then, the log tells who
+    // waits for what, and what the generator says it's doing (CAL-2919).
+    fn await_search(mut self, back: mut Receiver<Nearest>, by: Searcher, asked: Wanted?, from: (i32, i32, i32)) -> Nearest? {
+        let sought = asked else return back.wait()
+        var log = self.search_log.take() else return back.wait()
+        let began = unsafe { Instant.now() }
+        var due = log.after_ns
+        var found: Nearest? = none
+        loop {
+            let left = due.saturating_sub(unsafe { Instant.now() }.nanos_since(began))
+            found = unsafe { back.wait_for(left) }
+            let waited = unsafe { Instant.now() }.nanos_since(began)
+            if found != none {
+                break
+            }
+            // Nothing well before the time's up: whoever was to answer has gone, which `wait` says
+            // for sure.
+            if waited < due - due / 8 {
+                found = back.wait()
+                break
+            }
+            var state: SearchState? = none
+            if let probe = self.gen_diag() {
+                var reply = probe.ask()
+                if let d = unsafe { reply.wait_for(SEARCH_STATE_NS) } {
+                    state = some(SearchState { idle: d.settled, workers: d.workers, tasks: d.tasks_out, searches: d.searches })
+                }
+            }
+            log.say(waited, by, sought, from, state)
+            due = waited * 2
+        }
+        self.search_log = some(log)
+        return found
+    }
+
+    /// Has a search the tick waits long for logged with `log` (CAL-2919).
+    pub fn log_searches(mut self, log: own SearchLog) {
+        self.search_log = some(log)
+    }
+
+    /// Has those logged in the language `loc` from now on.
+    pub fn log_searches_in(mut self, loc: Locale) {
+        if let log = mut self.search_log { log.set_locale(loc) }
     }
 
     /// Asks for the nearest of the structures `sought` is for, as `locate`, without waiting
@@ -12851,12 +12928,10 @@ impl ChunkJobs {
         self.asked_order = true
     }
 
-    /// Has what a decoration puts in a chunk after the server saved it and let it go left out of
-    /// its save, as before CAL-2884, where the rescue journal writes the world's chunks, each over
-    /// the save it knows, and the IO thread's write would come between (CAL-2890). It takes effect
-    /// when the generator starts.
-    pub fn leave_late(mut self) {
-        self.late_left = true
+    /// For a test: `to` is sent each chunk the generator decorates, in the order they're done. It
+    /// takes effect when the generator starts (CAL-3345).
+    pub fn tell_decorated_for_test(mut self, to: own Sender<ChunkPos>) {
+        self.tell_decorated = some(to)
     }
 
     /// What the rescue journal's saver tells the IO thread what came of the chunks it's handed with.
@@ -13464,7 +13539,7 @@ impl ChunkJobs {
             var g = to_gen.share()
             g.send(GenIn.Time(pending))
         }
-        _ = unsafe { Thread.spawn(GenThread { setup: setup, context: context, inbox: self.gen_inbox.share(), to_inbox: to_gen, to_io: self.to_asks.share(), done: self.to_done.share(), waker: self.waker, workers: self.gen_workers, cpus: self.cpus, stage_file: self.stage_file.copy(), record_looks: self.record_looks, late_left: self.late_left, templates: self.templates.take(), init_tx: self.gen_init_rx.sender(), dispatch_tx: self.gen_dispatch_tx.take(), start_hold: self.gen_start_hold.take(), room: if let r = self.room { some(r.share()) } else { none } }) }
+        _ = unsafe { Thread.spawn(GenThread { setup: setup, context: context, inbox: self.gen_inbox.share(), to_inbox: to_gen, to_io: self.to_asks.share(), done: self.to_done.share(), waker: self.waker, workers: self.gen_workers, cpus: self.cpus, stage_file: self.stage_file.copy(), record_looks: self.record_looks, tell_decorated: self.tell_decorated.take(), templates: self.templates.take(), init_tx: self.gen_init_rx.sender(), dispatch_tx: self.gen_dispatch_tx.take(), start_hold: self.gen_start_hold.take(), room: if let r = self.room { some(r.share()) } else { none } }) }
     }
 
     // The context the threads started from here share, made once, and again after a registry
@@ -15265,6 +15340,26 @@ pub fn check_late_parks(region_dir: String, context: ChunkContext, made: List<Re
     other.x = full.x
     to_io.send(Ask.ParkLate(full, 7, Shared(other)))
     assert(late_encoded(mut io, mut asks, mut saves_rx, mut to_io, context) == 1 and late_found(mut io, context, full) == before and before.0 == 1, "a full save was changed")
+
+    // The level's save of a finished one, kept till its store has it, is newer than one the generator
+    // made that nobody took, and nothing goes over it (CAL-2944).
+    let kept_at = ChunkPos { x: 11, z: 5 }
+    let (chunk_kept, rest_kept) = decorated_chunk(context.table, parked[2].value.copy())
+    let finished = Whole { chunk: chunk_kept.into_shared(), rest: PackedRest.of(rest_kept), light_on: false }
+    let (chunk_old, rest_old) = decorated_chunk(context.table, parked[0].value.copy())
+    let untaken = Whole { chunk: chunk_old.into_shared(), rest: PackedRest.of(rest_old), light_on: false }
+    to_io.send(Ask.Unstored(kept_at, HeldSave { whole: finished, context: Shared(context.copy()) }, true, true))
+    while step_io(mut io, mut asks, false) {}
+    while let _ = gen_rx.next() {}
+    let was = late_found(mut io, context, kept_at)
+    var beside = parked[1].value.copy()
+    beside.x = kept_at.x
+    to_io.send(Ask.Save(kept_at, untaken, none))
+    to_io.send(Ask.ParkLate(kept_at, 9, Shared(beside)))
+    while step_io(mut io, mut asks, false) {}
+    assert(saves_rx.next() == none, "an older save of a finished chunk was encoded over the one its store has yet to get")
+    assert(was.0 == 3 and late_found(mut io, context, kept_at) == was, "the finished chunk's newest save isn't what's read")
+    assert(late_told(mut gen_rx, chunk_key(kept_at.x, kept_at.z)) == [9u64], "the generator wasn't told that the finished chunk's save took the later one's place")
 
     while let _ = gen_rx.next() {}
     to_io.send(Ask.Close)

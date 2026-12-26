@@ -22,9 +22,12 @@
 /// - `POST /api/v1/ids/<id>/handover`: `{"to": ACCOUNT}`.
 /// - `PUT /api/v1/ids/<id>/ci-repositories`: `{"repositories": [<repository ID>, ...]}`.
 /// - `POST /api/v1/admin/reviews/<sha256>`: `{"decision": "approve" | "reject", "official":
-///   BOOL, "feedback": TEXT}`, where `official` confirms a port official and is false when left
-///   out, and `feedback`, kept for the publisher and the admins, is none when left out or empty.
-///   It's refused with `bad_feedback` (400) when the store can't keep it.
+///   BOOL, "feedback": TEXT, "publisher": ACCOUNT, "staged_at"}`, where `official` confirms a port
+///   official and is false when left out, and `feedback`, kept for the publisher and the admins, is
+///   none when left out or empty. It's refused with `bad_feedback` (400) when the store can't keep
+///   it. `publisher` and `staged_at` are the upload's as the admin saw them, given together: another
+///   account can withdraw or send the same bytes meanwhile, and then nothing is decided and it's
+///   refused with `changed` (409).
 /// - `POST /api/v1/admin/ids/<id>/force-handover`: `{"to": ACCOUNT, "reason": "account_lost" |
 ///   "account_compromised" | "bad_faith"}`.
 /// - `POST /api/v1/admin/revoke/<sha256>`: no body, or `{"reason"}`, kept with the revoke. The
@@ -55,7 +58,11 @@
 /// `GET /api/v1/uploads/<sha256>` gives the same, with `"feedback"` (the text an admin gave with
 /// its decision, or null), to the publisher the store holds it for: the plugin ID's owner for an
 /// upload from one of the ID's CI repositories, or once the owner has sent the same bytes, and
-/// otherwise its uploader. An upload the store refuses gets `refused`
+/// otherwise its uploader. `DELETE /api/v1/uploads/<sha256>` takes it back while it's pending
+/// (CAL-3352), for that publisher or the ID's owner, and answers `{"withdrawn": true}`: its bytes
+/// are removed, and can be uploaded again, and a publisher with no draft of the ID and nothing of
+/// it approved gets one that says what the upload did. It's refused with `decided` (409) once an admin has
+/// decided it, and is `not_found` (404) for anyone else. An upload the store refuses gets `refused`
 /// (409) with `"reasons"`, the list of what keeps it out. `REVIEW` is `{"id", "version",
 /// "sha256", "state"}`, `state` being `pending`, `approved` or `rejected`. Pages take
 /// `?after=<key>&limit=<n>` and give `next`, the `after` of the next page, or null on the last:
@@ -152,8 +159,12 @@
 ///   a listing takes, and `field_refusal` says which and why, `project_exists` (409) when the ID
 ///   has a draft or the publisher has 100, `revision_conflict` (409) when the draft changed since
 ///   that revision, and `not_found` (404) when there's none to update. Any field but `kind` and
-///   `name` sent as null is cleared.
-/// - `DELETE /api/v1/projects/<id>`: `{"removed": true}`, or `not_found` (404). Its uploads stay.
+///   `name` sent as null is cleared. An update takes a new `kind` until the publisher has a release
+///   of the ID approved.
+/// - `DELETE /api/v1/projects/<id>`: `{"removed": true}`, or `not_found` (404). The publisher's
+///   uploads of the ID in review are withdrawn with the draft, and their rejected ones leave their
+///   lists (CAL-3352). Once they have a release of it approved, only the draft goes, answered
+///   `{"removed": "draft"}`, or `approved` (409) when there's none.
 /// - `GET /api/v1/profile`, and `PUT` with the same: `{"profile": PROFILE}`, empty text before
 ///   one is set. A `PUT` is refused with `bad_request` (400) when a member isn't as `profile_in`
 ///   takes it, and `field_refusal` says which and why.
@@ -250,10 +261,11 @@ pub enum Route {
     Callback
     SignOut
     /// `POST /api/v1/uploads?notes=<text>&tag=<tag>`, the body being the bundle and both
-    /// optional, as `valid_said` checks them; `GET /api/v1/uploads/<sha256>`, and
+    /// optional, as `valid_said` checks them; `GET` and `DELETE /api/v1/uploads/<sha256>`, and
     /// `GET /api/v1/uploads`, the signed-in publisher's.
     Upload
     UploadState(String)
+    WithdrawUpload(String)
     Uploads
     /// `GET /api/v1/activity`, the signed-in publisher's (CAL-2310).
     Activity
@@ -337,6 +349,7 @@ impl Route {
             Route.IssueCreatorKey => true,
             Route.RevokeCreatorKey(_) => true,
             Route.Upload => true,
+            Route.WithdrawUpload(_) => true,
             Route.SaveProject(_) => true,
             Route.RemoveProject(_) => true,
             Route.SetProfile => true,
@@ -498,7 +511,7 @@ fn target(method: String, path: String, callback: String) -> (Route, str)? {
         return if owner.problem() == none { some((Route.Publisher(owner.provider, owner.account), "GET")) } else { none }
     }
     if n == 2 and p0 == "uploads" and canonical_digest(p1.copy()) {
-        return some((Route.UploadState(p1), "GET"))
+        return some((if method == "DELETE" { Route.WithdrawUpload(p1) } else { Route.UploadState(p1) }, "GET, DELETE"))
     }
     if n == 2 and p0 == "ci" and p1 == "uploads" {
         return some((Route.CiUpload, "POST"))
@@ -854,6 +867,18 @@ pub fn decision_in(doc: Json) -> (Decision, bool, String)? {
     }
     return some((decision, official, feedback))
 }
+
+/// Whose the upload was and when it was staged, as the admin who decides on it saw it: none when a
+/// review's body gives neither, and fails when it doesn't give both as they should be.
+pub fn seen_in(doc: Json) -> (Owner, i64)? ! BadSeen {
+    if doc.get(String("publisher")) == none and doc.get(String("staged_at")) == none { return none }
+    let publisher = owner_in(doc, "publisher") else fail BadSeen {}
+    let Json.Int(at) = doc.get(String("staged_at")) ?? Json.Null else fail BadSeen {}
+    return some((publisher, at))
+}
+
+/// A review's body names an upload's publisher or time, and not both as they should be.
+pub struct BadSeen {}
 
 /// The name, destination and event kinds a new webhook's body gives, or none when a member is
 /// missing or names an event kind there's none of.
