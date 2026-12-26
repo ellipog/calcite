@@ -373,6 +373,71 @@ fn list(ctx: RegionCtx) ! AbiError {
 }
 ```
 
+### 镜像或旋转后粘贴副本 {#paste-a-copy-mirrored-or-turned}
+
+从 API 1.29 起，给 `paste` 一个 `turn`，服务器就会放置各行：先镜像，再围绕方块 `about` 旋转，然后移动 `by`。无论页中包含什么，插件都按读取时的样子传递每一页。
+
+- `mirror` 和 `rotation` 与 [`blocks_transform`](#mirror-and-rotate-a-selection) 的相同，包括 `BLOCK_MIRROR_UPSIDE_DOWN`，方块也以同样的方式转动。箱子保留其物品，告示牌保留其文字。
+- 物品展示框和画随所在的墙转动，其他实体随骑乘在它们上面的东西一起转动。上下颠倒时，后者仍保持直立，在其方块中的高度不变。
+- `Turn {}` 只移动各行。这比不带它的 `paste` 更快，后者会在插件中逐行处理。
+- `Turn.place` 说明方块会到哪里，用于找出粘贴将覆盖的区域的各个角。
+- 生物群系以每边 4 个方块的单元为单位。旋转后单元的角正好落在另一单元的角上时，它们会对齐，否则归入该角所落入的单元。
+- `Edit.turn` 对之后添加到 `Edit` 的各行执行同样的操作。它们所预期的状态按你给出的样子比较，不会旋转。
+- 会把方块放到世界上方或下方之外的编辑会被整体拒绝，并返回 `bad_argument`。
+
+`/copy_house` 复制一个区域，`/paste_house` 将其旋转四分之一圈后放下，角位于你指定的位置：
+
+```calx
+import calcite.{BLOCK_ROTATION_CLOCKWISE_90, BlockPos, GlobalCtx}
+import calcite.attrs.{Access, Owner, command, permission, plugin, session}
+import calcite.kit.{Text}
+import calcite.world_tools.{EDIT_DONE, Turn, copy_area, paste, read_edit}
+
+@plugin(id: "house", name: "House", version: "0.1.0")
+pub struct House {
+    use_it: UseHouse
+    copied: Copied
+    copy_house: CopyHouse
+    paste_house: PasteHouse
+}
+
+@permission("house.use", default: Access.Op, level: 2)
+pub struct UseHouse {}
+
+@session(per: Owner.Global)
+pub struct Copied {
+    pub number: i64 = 0
+}
+
+@command("copy_house", requires: "house.use")
+pub fn copy_house(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let number = try copy_area(ctx, world, BlockPos { x: 0, y: 64, z: 0 }, BlockPos { x: 15, y: 79, z: 15 }, entities: true)
+    try (Copied { number: number }).put(ctx)
+    return Text.plain("Copying.")
+}
+
+@command("paste_house", requires: "house.use")
+pub fn paste_house(ctx: GlobalCtx, x: i32, y: i32, z: i32) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let number = (try Copied.of(ctx)).number
+    if (try read_edit(ctx, world, number)).phase != EDIT_DONE { return Text.plain("Copy it first, and wait until that's done.") }
+    let turn = Turn { rotation: BLOCK_ROTATION_CLOCKWISE_90, about: BlockPos { x: 0, y: 64, z: 0 } }
+    // The corner of the house then is where its south-west one goes.
+    let corner = turn.place(BlockPos { x: 0, y: 64, z: 15 })
+    var next = 0i64
+    loop {
+        let page = try read_edit(ctx, world, number, next, 65536)
+        if page.undo.is_empty() { break }
+        _ = try paste(ctx, world, page.undo, BlockPos { x: x - corner.x, y: y - corner.y, z: z - corner.z }, turn: some(turn))
+        next = page.next
+    }
+    return Text.plain("Pasting.")
+}
+```
+
+它请求 `commands`、`permissions`、`persistence` 和 `world_write`。
+
 ### 在大范围内替换和混合方块 {#replace-and-mix-blocks-in-a-large-area}
 
 从 API 1.28 起，`Edit.fill_box` 无论大小都只占编辑的一行，因此插件处理十个方块与一千万个方块的工作量相同。`states` 指定可以替换的方块，`mix` 指定要放在那里的方块，由服务器为每个方块做出选择。
@@ -539,6 +604,7 @@ pub fn go_on(ctx: GlobalCtx) ! AbiError {
 `blocks_transform(box, states, mirror, rotation)` 接受 `blocks_read` 为某个框返回的字节，先镜像，再旋转，然后返回可供 `blocks_write` 使用的字节。楼梯、门等方块会随框一起转动，与原版的结构相同。它不更改任何方块。这些字节不包含方块实体和实体，因此箱子会变成空的。
 
 - `mirror` 为 `BLOCK_MIRROR_NONE`、`BLOCK_MIRROR_LEFT_RIGHT` 或 `BLOCK_MIRROR_FRONT_BACK`，`rotation` 为 `BLOCK_ROTATION_NONE`、`BLOCK_ROTATION_CLOCKWISE_90`、`BLOCK_ROTATION_CLOCKWISE_180` 或 `BLOCK_ROTATION_COUNTERCLOCKWISE_90`。
+- `BLOCK_MIRROR_UPSIDE_DOWN` 将框上下颠倒，`BLOCK_MIRROR_UPSIDE_DOWN_LEFT_RIGHT` 和 `BLOCK_MIRROR_UPSIDE_DOWN_FRONT_BACK` 还会将其横向镜像。台阶、楼梯、活板门、门和高大植物、滴水石锥、钟、灯笼、合成器、拼图方块、按钮、拉杆和砂轮，以及朝上或朝下的方块会随之翻转，蘑菇方块、紫颂植株和发光地衣等的上下两面也会翻转。没有这种状态的方块，例如铁轨、藤蔓、火把或漏斗，保持自己的状态；无法留在最终位置的方块，如果写入时带有方块更新，会照常被破坏。这三个值来自 API 1.29。较旧的服务器会为它们返回 `bad_argument`。
 - 只有 `box` 的大小起作用，最多 4,096 个方块。旋转四分之一圈会交换其 X 和 Z 方向的大小，因此写入时使用的框也必须交换这两个大小。
 - 框、字节数、状态、镜像或旋转不正确时返回 `bad_argument`，在区域之外返回 `wrong_phase`。
 

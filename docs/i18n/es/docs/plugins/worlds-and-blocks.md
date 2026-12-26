@@ -373,6 +373,71 @@ fn list(ctx: RegionCtx) ! AbiError {
 }
 ```
 
+### Pegar una copia reflejada o girada {#paste-a-copy-mirrored-or-turned}
+
+Da un `turn` a `paste`, desde la API 1.29, y el servidor coloca las filas: reflejadas, luego giradas alrededor del bloque `about` y luego movidas según `by`. El plugin pasa cada página tal como la leyó, contenga lo que contenga.
+
+- `mirror` y `rotation` son los de [`blocks_transform`](#mirror-and-rotate-a-selection), incluido `BLOCK_MIRROR_UPSIDE_DOWN`, y los bloques giran como allí. Los cofres conservan sus objetos y los carteles su texto.
+- Los marcos y los cuadros giran con su pared, y las demás entidades, con lo que llevan montado. Boca abajo, estas siguen derechas, a la misma altura dentro de su bloque.
+- `Turn {}` solo mueve las filas. Es más rápido que `paste` sin él, que recorre cada fila en el plugin.
+- `Turn.place` dice adónde va un bloque, para hallar las esquinas de la zona que cubrirá un pegado.
+- Los biomas van en celdas de 4 bloques por lado. Encajan cuando la esquina de una celda girada cae en la esquina de otra, y si no, van a la celda en la que cae.
+- `Edit.turn` hace lo mismo con las filas que añades a un `Edit` después de él. Un estado que esperan se compara tal como lo diste, sin girar.
+- Una edición que pondría un bloque por encima o por debajo del mundo se rechaza entera, con `bad_argument`.
+
+`/copy_house` copia una zona, y `/paste_house` la coloca girada un cuarto de vuelta, con su esquina donde digas:
+
+```calx
+import calcite.{BLOCK_ROTATION_CLOCKWISE_90, BlockPos, GlobalCtx}
+import calcite.attrs.{Access, Owner, command, permission, plugin, session}
+import calcite.kit.{Text}
+import calcite.world_tools.{EDIT_DONE, Turn, copy_area, paste, read_edit}
+
+@plugin(id: "house", name: "House", version: "0.1.0")
+pub struct House {
+    use_it: UseHouse
+    copied: Copied
+    copy_house: CopyHouse
+    paste_house: PasteHouse
+}
+
+@permission("house.use", default: Access.Op, level: 2)
+pub struct UseHouse {}
+
+@session(per: Owner.Global)
+pub struct Copied {
+    pub number: i64 = 0
+}
+
+@command("copy_house", requires: "house.use")
+pub fn copy_house(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let number = try copy_area(ctx, world, BlockPos { x: 0, y: 64, z: 0 }, BlockPos { x: 15, y: 79, z: 15 }, entities: true)
+    try (Copied { number: number }).put(ctx)
+    return Text.plain("Copying.")
+}
+
+@command("paste_house", requires: "house.use")
+pub fn paste_house(ctx: GlobalCtx, x: i32, y: i32, z: i32) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let number = (try Copied.of(ctx)).number
+    if (try read_edit(ctx, world, number)).phase != EDIT_DONE { return Text.plain("Copy it first, and wait until that's done.") }
+    let turn = Turn { rotation: BLOCK_ROTATION_CLOCKWISE_90, about: BlockPos { x: 0, y: 64, z: 0 } }
+    // The corner of the house then is where its south-west one goes.
+    let corner = turn.place(BlockPos { x: 0, y: 64, z: 15 })
+    var next = 0i64
+    loop {
+        let page = try read_edit(ctx, world, number, next, 65536)
+        if page.undo.is_empty() { break }
+        _ = try paste(ctx, world, page.undo, BlockPos { x: x - corner.x, y: y - corner.y, z: z - corner.z }, turn: some(turn))
+        next = page.next
+    }
+    return Text.plain("Pasting.")
+}
+```
+
+Pide `commands`, `permissions`, `persistence` y `world_write`.
+
 ### Reemplazar y mezclar bloques en una zona grande {#replace-and-mix-blocks-in-a-large-area}
 
 `Edit.fill_box`, desde la API 1.28, es una sola fila de una edición sea cual sea su tamaño, así que el plugin hace el mismo trabajo para diez bloques que para diez millones. `states` nombra los bloques que puede reemplazar y `mix` los que pone allí, y el servidor elige para cada bloque.
@@ -539,6 +604,7 @@ Las llamadas de datos de entidades de bloque y chunks requieren una llamada norm
 `blocks_transform(box, states, mirror, rotation)` toma los bytes que dio `blocks_read` para una caja, los refleja, luego los gira y devuelve bytes para `blocks_write`. Las escaleras, las puertas y similares giran con la caja, como en las estructuras de vanilla. No cambia ningún bloque. Las entidades de bloque y las entidades no están en los bytes, así que un cofre sale vacío.
 
 - `mirror` es `BLOCK_MIRROR_NONE`, `BLOCK_MIRROR_LEFT_RIGHT` o `BLOCK_MIRROR_FRONT_BACK`, y `rotation` es `BLOCK_ROTATION_NONE`, `BLOCK_ROTATION_CLOCKWISE_90`, `BLOCK_ROTATION_CLOCKWISE_180` o `BLOCK_ROTATION_COUNTERCLOCKWISE_90`.
+- `BLOCK_MIRROR_UPSIDE_DOWN` pone la caja boca abajo, y `BLOCK_MIRROR_UPSIDE_DOWN_LEFT_RIGHT` y `BLOCK_MIRROR_UPSIDE_DOWN_FRONT_BACK` la reflejan además de lado. Las losas, escaleras, trampillas, puertas y plantas altas, la caliza puntiaguda, las campanas, los faroles, los fabricadores, los bloques rompecabezas, los botones, las palancas y las afiladoras, y lo que mira hacia arriba o hacia abajo se dan la vuelta con ella, y también las caras de arriba y de abajo de los bloques de champiñón, las plantas chorus y cosas como el liquen luminoso. Un bloque sin un estado así, como un raíl, una enredadera, una antorcha o una tolva, conserva el suyo, y uno que no puede quedarse donde acaba se rompe como siempre si lo escribes con actualizaciones de bloque. Los tres son de la API 1.29. Un servidor anterior devuelve `bad_argument` para ellos.
 - Solo cuenta el tamaño de `box`, de 4.096 bloques como mucho. Un cuarto de vuelta intercambia sus tamaños en X y Z, así que la caja que escribas también debe tenerlos intercambiados.
 - Falla con `bad_argument` para una caja, un número de bytes, un estado, un reflejo o un giro que no es correcto, y con `wrong_phase` fuera de una región.
 

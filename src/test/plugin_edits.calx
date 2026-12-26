@@ -6,6 +6,11 @@ module test.plugin_edits
 
 import auth.services.{Services}
 import chat.component.{Component}
+import chat.language.{Language}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ClientboundSystemChat}
+import protocol.state.{State}
+import protocol.wire.{Reader}
 import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND}
 import plugin.loader.{Notice}
 import resources.identifier.{Identifier}
@@ -26,23 +31,23 @@ import storage.level.{Spawn}
 import storage.players.{PlayerFiles}
 import storage.rescue.{JournalSetup, Recovery, recover}
 import test.disconnect_journal_save.{stop_server, wait_saves}
-import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server_on, stopped}
-import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, plugin_host, published, recorded_with_data, replayed_with_data, run_child, run_child_on}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server_on, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, closed, fixture_runtimes, plugin_host, published, recorded_with_data, replayed_with_data, run_child, run_child_on}
 import world.pos.{BlockPos}
 import world.random_sequences.{RandomSequences}
 
 const CAPABILITIES: str = "\"commands\", \"events\", \"world_write\", \"persistence\", \"files\""
 
 const SMITH: str = #"
-import calcite.{AbiError, BlockBox, BlockPos, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_BIOME, STATUS_NOT_FOUND, Uuid, World}
+import calcite.{AbiError, BlockBox, BlockPos, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_BIOME, RegionCtx, STATUS_NOT_FOUND, Uuid, World}
 import calcite.abi
 import calcite.attrs.{Owner, command, every, io, plugin, save, session}
 import calcite.kit
 import calcite.kit.{FileOp, IoResult, Text, to_bytes}
-import calcite.world_tools.{EDIT_DONE, Edit, EditRow, ROW_ADD_ENTITY, ROW_BIOME, ROW_BLOCK, ROW_LINE, copy_area, end_edit, forget_rows, last_first, queue_rows, read_edit, rows_in, save_rows, saved_rows, states_of}
+import calcite.world_tools.{EDIT_DONE, Edit, EditRow, ROW_ADD_ENTITY, ROW_BIOME, ROW_BLOCK, ROW_LINE, Turn, copy_area, end_edit, forget_rows, last_first, paste, queue_rows, read_edit, rows_in, save_rows, saved_rows, states_of}
 import std.nbt.{Tag}
 
-@plugin(id: "smith", api: "1.28")
+@plugin(id: "smith", api: "1.29")
 pub struct Smith {
     pages: Pages
     jobs: Jobs
@@ -67,6 +72,9 @@ pub struct Smith {
     raw: Raw
     shape: Shape
     raw_rows: RawRows
+    turned: Turned
+    alike: Alike
+    turned_line: TurnedLine
     file_written: FileWritten
     file_read: FileRead
 }
@@ -533,6 +541,12 @@ pub fn raw_rows(ctx: GlobalCtx, kind: i32) -> Text {
         8 => put_all(mut rows, [0, 319, 0, -1, 1, -6, 12, 1, 2, 1]),
         9 => put_all(mut rows, [0, 0, 0, -1, 1, -6, 12, 1, 0, 1]),
         10 => put_all(mut rows, [0, 0, 0, -1, 1, -6, 12, 65536, 2, 2049]),
+        // A mirror and a rotation there aren't, a turn with data, and turned past the top and the edge.
+        11 => put_all(mut rows, [0, 0, 0, 3, 0, -5, 0]),
+        12 => put_all(mut rows, [0, 0, 0, 0, 4, -5, 0]),
+        13 => put_all(mut rows, [0, 0, 0, 0, 0, -5, 4, 1]),
+        14 => put_all(mut rows, [0, 300, 0, 4, 0, -5, 0, 0, -20, 0, -1, 1, 0]),
+        15 => put_all(mut rows, [2147483647, 0, 0, 0, 0, -5, 0, 1, -58, 0, -1, 1, 0]),
         _ => put_all(mut rows, [0, 0, 0, -1, 1, -10, 0]),
     }
     var number = 0i64
@@ -555,6 +569,58 @@ pub fn clip(ctx: GlobalCtx, x: i32, y: i32, z: i32) -> Text {
     let ok(world) = overworld(ctx) else return Text.plain("failed.")
     return Text.plain(match copy_area(ctx, world, at(x, y, z), at(x + 7, y + 7, z + 7), biomes: true, entities: true) { ok(n) => "copy {n}.", err(e) => "failed {e.code}." })
 }
+
+fn turn_of(mirror: i32, rotation: i32) -> Turn { return Turn { mirror: u32.wrap(mirror), rotation: u32.wrap(rotation), about: at(40, -24, 40) } }
+
+fn pasted(ctx: GlobalCtx, copy: i64, mirror: i32, rotation: i32, x: i32, y: i32, z: i32) -> String ! AbiError {
+    let world = try overworld(ctx)
+    let rows = (try read_edit(ctx, world, copy, 0, 65536)).undo
+    return "paste {try paste(ctx, world, rows, at(x, y, z), turn: some(turn_of(mirror, rotation)))}."
+}
+
+@command("turned")
+pub fn turned(ctx: GlobalCtx, number: i32, mirror: i32, rotation: i32, x: i32, y: i32, z: i32) -> Text {
+    return Text.plain(match pasted(ctx, i64(number), mirror, rotation, x, y, z) { ok(s) => s, err(e) => "failed {e.code}." })
+}
+
+// How many blocks of the clip aren't where and what `blocks_transform` makes them.
+fn compared_box(ctx: RegionCtx, mirror: i32, rotation: i32, x: i32, y: i32, z: i32) -> i32 ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let box = |low: BlockPos| BlockBox { min_x: low.x, min_y: low.y, min_z: low.z, max_x: low.x + 7, max_y: low.y + 7, max_z: low.z + 7 }
+    let want = try ctx.blocks_transform(box(at(40, -24, 40)), try ctx.blocks_read(world, box(at(40, -24, 40))), u32.wrap(mirror), u32.wrap(rotation))
+    let (a, b) = (turn_of(mirror, rotation).place(at(40, -24, 40)), turn_of(mirror, rotation).place(at(47, -17, 47)))
+    let got = try ctx.blocks_read(world, box(at(a.x.min(b.x) + x, a.y.min(b.y) + y, a.z.min(b.z) + z)))
+    var n = 0
+    for i in 0..want.len() / 4 { for k in 0..4usize { if want[i * 4 + k] != got[i * 4 + k] {
+        n += 1
+        break
+    } } }
+    return n
+}
+
+@command("alike")
+pub fn alike(ctx: RegionCtx, mirror: i32, rotation: i32, x: i32, y: i32, z: i32) -> Text {
+    return Text.plain(match compared_box(ctx, mirror, rotation, x, y, z) { ok(n) => "apart {n}.", err(e) => "failed {e.code}." })
+}
+
+// A line, a mix and a set placed by one turn, then a block by the next.
+fn line_turned(ctx: GlobalCtx) -> String ! AbiError {
+    let world = try overworld(ctx)
+    let gold = try ctx.block_state_resolve(String("minecraft:gold_block"))
+    let stairs = try ctx.block_state_resolve(String("minecraft:oak_stairs[facing=north]"))
+    var e = Edit.new()
+    let air = try e.states([(0, 0)])
+    let mix = try e.mix([(stairs, 1)])
+    e.turn(Turn { rotation: 1 }, at(10, -30, 0))
+    e.set_line(at(0, 0, 0), 40, mix, some(air))
+    e.turn(Turn { mirror: 4 }, at(12, -30, 0))
+    e.set(at(0, 1, 0), gold)
+    e.set(at(1, 1, 0), stairs)
+    return "line {(try e.queue(ctx, world))[0]}."
+}
+
+@command("turnedline")
+pub fn turned_line(ctx: GlobalCtx) -> Text { return Text.plain(match line_turned(ctx) { ok(s) => s, err(e) => "failed {e.code}." }) }
 
 // The raw calls, with what the SDK never sends.
 @command("rawedit")
@@ -579,7 +645,7 @@ import calcite.attrs.{command, plugin}
 import calcite.kit.{Text}
 import calcite.world_tools.{CAUSE_PLUGIN, Guard, end_edit, mask_of, read_edit, set_guards}
 
-@plugin(id: "warden", api: "1.28")
+@plugin(id: "warden", api: "1.29")
 pub struct Warden {
     fence: Fence
     peek: Peek
@@ -813,6 +879,7 @@ fn scene(rig: mut Rig) -> List<String> {
 
     long_rows(mut rig)
     shapes(mut rig)
+    turns(mut rig)
     return trace
 }
 
@@ -973,10 +1040,135 @@ fn shapes(rig: mut Rig) {
     assert(far.contains("phase 2 done 3200 of 3200 changed 3200 conflicts 0 refused 0 failed 0"), far.copy())
 
     let before = shaped(rig)
-    for kind in 0..12 { _ = says(mut rig, "rawrows {kind}", "raw {STATUS_BAD_ARGUMENT}.") }
+    for kind in 0..17 { _ = says(mut rig, "rawrows {kind}", "raw {STATUS_BAD_ARGUMENT}.") }
     rig.tick_n(2)
     assert(shaped(rig) == before, "a refused edit changed something")
     rig.console("fill -4 -58 0 40 -52 30 air")
+}
+
+// Where a block of the clip goes, worked out apart from the server and the SDK.
+fn goes(p: (i32, i32, i32), mirror: i32, rotation: i32, by: (i32, i32, i32)) -> (i32, i32, i32) {
+    var (x, z) = (p.0 - 40, p.2 - 40)
+    if mirror & 3 == 1 { z = -z }
+    if mirror & 3 == 2 { x = -x }
+    for _ in 0..rotation {
+        let across = -z
+        z = x
+        x = across
+    }
+    let y = if mirror & 4 != 0 { -24 - (p.1 + 24) } else { p.1 }
+    return (x + 40 + by.0, y + by.1, z + 40 + by.2)
+}
+
+fn count_in(rig: mut Rig, kind: str, at: (i32, i32, i32)) -> i64 {
+    let got = answer(mut rig, "execute if entity @e[type={kind},x={at.0},y={at.1},z={at.2},dx=7,dy=7,dz=7]")
+    return if got.contains("Count: ") { number_after(got, "Count:") } else { 0 }
+}
+
+// Whether a yaw as `data get` gives it is `yaw`, which can be kept past half a turn as well.
+fn looks(got: String, yaw: f64) -> bool { return got.contains("data: {yaw}f") or got.contains("data: {yaw + 360.0}f") }
+
+// A corner of a house pasted each way it can be turned.
+fn turns(rig: mut Rig) {
+    let steve = rig.join("Steve")
+    rig.console("gamemode spectator Steve")
+    // Typing this many commands would be spam from anyone else.
+    rig.console("op Steve")
+    for line in [
+        "fill 40 -24 40 47 -24 47 stone", "fill 43 -22 47 44 -21 47 oak_planks", "fill 40 -22 47 41 -22 47 oak_planks", "setblock 47 -20 47 oak_planks", "setblock 41 -23 41 oak_stairs[facing=east,shape=straight]", "setblock 42 -23 41 oak_slab[type=bottom]",
+        "setblock 43 -23 41 chest[facing=west]", "setblock 44 -23 41 oak_sign[rotation=3]", "setblock 45 -23 41 lever[face=floor,facing=east]", "setblock 46 -23 41 oak_fence[east=true]",
+        "setblock 41 -23 43 piston[facing=up]", "setblock 42 -23 43 oak_log[axis=x]", "setblock 40 -20 40 oak_trapdoor[half=top,facing=south,open=true]",
+        "setblock 40 -21 46 oak_stairs[facing=south,half=top]", "item replace block 43 -23 41 container.3 with diamond 4", "data merge block 44 -23 41 \{front_text:\{messages:[\"here\",\"\",\"\",\"\"]\}\}",
+        "fillbiome 40 -24 40 43 -21 43 desert",
+        "summon armor_stand 45.25 -23 44.75 \{Rotation:[30f,0f],NoGravity:1b\}", "summon item_frame 41 -22 46 \{Facing:2b,Item:\{id:\"minecraft:clock\",count:1\}\}",
+        "summon block_display 41.5 -21 44.5 \{Passengers:[\{id:\"minecraft:item_display\",Rotation:[30f,0f]\}]\}",
+        "summon item_frame 43 -23 44 \{Facing:1b,Item:\{id:\"minecraft:compass\",count:1\}\}", "summon glow_item_frame 40 -22 46 \{Facing:2b,Item:\{id:\"minecraft:clock\",count:1\}\}", "summon painting 44 -22 46 \{facing:2b,variant:\"minecraft:match\"\}", "summon painting 47 -20 46 \{facing:2b,variant:\"minecraft:kebab\"\}",
+    ] { rig.console(line) }
+    // Nothing behind the larger painting but what it covers, so it falls anywhere else.
+    rig.tick_n(3)
+    let before = states(rig)
+    let number = number_after(says(mut rig, "clip 40 -24 40", "copy "), "copy")
+    _ = until_ended(mut rig, number)
+    let source = (40, -24, 40)
+    let (frames, paintings) = (count_in(mut rig, "item_frame", source), count_in(mut rig, "painting", source))
+    assert(frames == 2 and paintings == 2 and count_in(mut rig, "armor_stand", source) == 1, "{frames} frames and {paintings} paintings")
+
+    var placed = List<(i32, i32, (i32, i32, i32), (i32, i32, i32), i64)>()
+    for mirror in [0, 1, 2, 4, 5, 6] {
+        for rotation in 0..4 {
+            let k = i32.wrap(placed.len())
+            // Each in cells of its own, its lowest corner on one's.
+            let to = (-8 + k % 4 * 12, if k < 12 { -48 } else { -36 }, -8 + k / 4 % 3 * 12)
+            let (a, b) = (goes(source, mirror, rotation, (0, 0, 0)), goes((47, -17, 47), mirror, rotation, (0, 0, 0)))
+            let by = (to.0 - a.0.min(b.0), to.1 - a.1.min(b.1), to.2 - a.2.min(b.2))
+            let got = says(mut rig, "turned {number} {mirror} {rotation} {by.0} {by.1} {by.2}", "paste ")
+            placed.push((mirror, rotation, to, by, number_after(got, "paste")))
+        }
+    }
+    for p in placed {
+        let got = until_ended(mut rig, p.4)
+        assert(got.contains("phase 2 ") and got.contains("conflicts 0 refused 0 failed 0"), "{p.0} {p.1}: {got}")
+    }
+    // Long enough for a frame or a painting with nothing behind it to fall.
+    rig.tick_n(110)
+    for (mirror, rotation, to, by, _) in placed {
+        let what = "mirror {mirror} rotation {rotation}"
+        let got = typed(mut rig, steve, "alike {mirror} {rotation} {by.0} {by.1} {by.2}")
+        assert(got.contains("apart 0."), "{what}: {got}")
+        assert(count_in(mut rig, "glow_item_frame", to) == 1, "{what}: the glowing frame")
+        assert(count_in(mut rig, "item_frame", to) == 2 and count_in(mut rig, "painting", to) == 2 and count_in(mut rig, "armor_stand", to) == 1, "{what}: {count_in(mut rig, "item_frame", to)} frames, {count_in(mut rig, "painting", to)} paintings, {count_in(mut rig, "armor_stand", to)} stands")
+        let chest = goes((43, -23, 41), mirror, rotation, by)
+        assert(answer(mut rig, "data get block {chest.0} {chest.1} {chest.2} Items").contains("diamond"), "{what}: the chest")
+        let sign = goes((44, -23, 41), mirror, rotation, by)
+        assert(answer(mut rig, "data get block {sign.0} {sign.1} {sign.2} front_text").contains("here"), "{what}: the sign")
+        let (dry, wet) = (goes((41, -23, 42), mirror, rotation, by), goes((45, -19, 45), mirror, rotation, by))
+        assert(test_passes(mut rig, "execute if biome {dry.0} {dry.1} {dry.2} desert") and not test_passes(mut rig, "execute if biome {wet.0} {wet.1} {wet.2} desert"), "{what}: the biomes")
+        // The stand: its place, and the way it looks turned as the way itself is.
+        let stand = answer(mut rig, "data get entity @e[type=armor_stand,limit=1,x={to.0},y={to.1},z={to.2},dx=7,dy=7,dz=7] Rotation[0]")
+        let at = answer(mut rig, "data get entity @e[type=armor_stand,limit=1,x={to.0},y={to.1},z={to.2},dx=7,dy=7,dz=7] Pos")
+        var yaw = 30.0
+        if mirror & 3 == 1 { yaw = 180.0 - yaw }
+        if mirror & 3 == 2 { yaw = -yaw }
+        yaw += f64(rotation) * 90.0
+        while yaw >= 180.0 { yaw -= 360.0 }
+        let rider = answer(mut rig, "data get entity @e[type=item_display,limit=1,x={to.0},y={to.1},z={to.2},dx=7,dy=7,dz=7] Rotation[0]")
+        assert(looks(stand, yaw) and looks(rider, yaw), "{what}: {stand} and {rider}, not {yaw}")
+        var (x, z) = (5.25, 4.75)
+        if mirror & 3 == 1 { z = 1.0 - z }
+        if mirror & 3 == 2 { x = 1.0 - x }
+        for _ in 0..rotation {
+            let across = 1.0 - z
+            z = x
+            x = across
+        }
+        let y = goes((45, -23, 44), mirror, rotation, by).1
+        assert(at.contains("[{x + 40.0 + f64(by.0)}d, {f64(y)}d, {z + 40.0 + f64(by.2)}d]"), "{what}: {at}")
+    }
+
+    // Undone, the last first, nothing of them is left.
+    while let (_, _, _, _, number_of) = placed.pop() { _ = put_back(mut rig, number_of) }
+    assert(states(rig) == before, "the pastes left {blocks_apart(before, states(rig))} blocks")
+    assert(count_in(mut rig, "item_frame", (-8, -48, -8)) == 0, "a frame stayed")
+    _ = says(mut rig, "turned {number} 0 1 4 280 4", "paste ")
+    _ = says(mut rig, "turned {number} 4 0 4 -40 4", "failed {STATUS_BAD_ARGUMENT}.")
+
+    // Over regions' edges, where nothing's loaded.
+    let far = number_after(says(mut rig, "turned {number} 1 3 988 0 980", "paste "), "paste")
+    var got = until_ended(mut rig, far)
+    assert(got.contains("phase 2 ") and got.contains("conflicts 0 refused 0 failed 0"), got.copy())
+    let changed = number_after(got, "changed")
+    got = put_back(mut rig, far)
+    assert(got.contains("changed {changed} conflicts 0 refused 0 failed 0"), got.copy())
+
+    // A line that then goes south, and a turn that takes the place of the one before.
+    let line = number_after(says(mut rig, "turnedline", "line "), "line")
+    got = until_ended(mut rig, line)
+    assert(got.contains("changed 42 conflicts 0"), got.copy())
+    for z in [0, 20, 39] { assert(test_passes(mut rig, "execute if block 10 -30 {z} oak_stairs[facing=east]"), "the line at {z}") }
+    assert(test_passes(mut rig, "execute if block 12 -31 0 gold_block") and test_passes(mut rig, "execute if block 13 -31 0 oak_stairs[facing=north]"), "the blocks after it")
+    rig.console("fill 40 -24 40 47 -17 47 air")
+    rig.console("kill @e[type=!player]")
+    closed(mut rig, steve)
 }
 
 fn record(dir: String, wasm: bool) {
@@ -1221,7 +1413,7 @@ pub fn main() {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
             for (id, code) in [("smith", SMITH), ("warden", WARDEN)] {
-                assert(build_plugin(dir.copy(), id, String(code), CAPABILITIES, runtime == "wasm", "1.28"), "building {id} needs calx")
+                assert(build_plugin(dir.copy(), id, String(code), CAPABILITIES, runtime == "wasm", "1.29"), "building {id} needs calx")
             }
         }
         if published(dir.copy(), publish, runtime) { continue }
@@ -1245,4 +1437,25 @@ pub fn main() {
         remove_dir_all(dir)!
     }
     println("ok")
+}
+
+fn typed(rig: mut Rig, client: usize, command: String) -> String {
+    rig.clients[client].command_packets = some([])
+    rig.send(client, packet(ServerboundChatCommand { command: command.copy() }, State.Play))
+    for _ in 0..20 {
+        var response = String()
+        if let packets = rig.clients[client].command_packets {
+            for (name, body) in packets {
+                if name != "system_chat" { continue }
+                var r = Reader.new(body.copy())
+                response.push_str(ClientboundSystemChat.read(mut r)!.content.get_string(Language.empty()))
+            }
+        }
+        if not response.is_empty() {
+            rig.clients[client].command_packets = none
+            return response
+        }
+        rig.tick()
+    }
+    panic("{command}: no answer")
 }

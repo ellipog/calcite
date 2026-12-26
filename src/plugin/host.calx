@@ -73,11 +73,11 @@ import plugin.registries.{Def, PluginRegistries, decode_fallback, entry_handle, 
 import plugin.text.{checked_message, checked_wire, component_tag}
 import protocol.ids.{PROTOCOL_VERSION, game_version}
 import protocol.wire.{MAX_STRING, Reader as WireReader}
-import plugin.abi_v1.{BLOCK_MIRROR_FRONT_BACK, BLOCK_MIRROR_LEFT_RIGHT, BLOCK_ROTATION_CLOCKWISE_180, BLOCK_ROTATION_CLOCKWISE_90, BLOCK_ROTATION_COUNTERCLOCKWISE_90}
+import plugin.abi_v1.{BLOCK_MIRROR_FRONT_BACK, BLOCK_MIRROR_LEFT_RIGHT, BLOCK_MIRROR_UPSIDE_DOWN, BLOCK_ROTATION_CLOCKWISE_180, BLOCK_ROTATION_CLOCKWISE_90, BLOCK_ROTATION_COUNTERCLOCKWISE_90}
 import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVIDER_WORLDGEN, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_DENSITY_FUNCTION, SCOPE_WORLDGEN, StageInfo}
 import plugin.worldgen.{Generation, SectionEdits}
 import plugin.restore.{RestoreRequest, creates_items, read_plan}
-import world.edits.{Copying, EditJob, JOB_BYTES, MAX_COPY, MAX_EDIT_RATE, count_rows}
+import world.edits.{Copying, EditJob, JOB_BYTES, MAX_COPY, MAX_EDIT_RATE, TURN_BYTES, count_rows}
 import world.change_log.{MISSED_UNKNOWN}
 import world.guards.{GuardSet, MAX_MESSAGE, read_guards}
 import world.chunk.{Chunk}
@@ -7189,7 +7189,7 @@ impl HostV1 for CoreHost {
 
     fn world_edit(mut self, ctx: CtxToken, world: AbiHandle, flags: u32, rate: i32, actor_most: i64, actor_least: i64, rows: List<u8>, out: mut i64) -> i32 {
         if rate < 1 or rate > MAX_EDIT_RATE or flags & 0x3FFFFC00 != 0 or flags & 0xC0000000 == 0xC0000000 { return STATUS_BAD_ARGUMENT }
-        if rows.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
+        if rows.len() > MAX_PAYLOAD + TURN_BYTES { return STATUS_BUDGET_EXCEEDED }
         let (levels, dim, id) = match self.own_world(world) {
             ok(found) => found,
             err(status) => return status,
@@ -7413,7 +7413,7 @@ impl HostV1 for CoreHost {
     // Transform the state in the forward order used by StructureTemplate.
     fn blocks_transform(mut self, ctx: CtxToken, box: BlockBox, states: List<u8>, mirror: u32, rotation: u32, out: mut List<u8>) -> i32 {
         let (dx, dy, dz) = block_dimensions(box) else return STATUS_BAD_ARGUMENT
-        if states.len() != usize.wrap(dx * dy * dz) * 4 or mirror > 2 or rotation > 3 { return STATUS_BAD_ARGUMENT }
+        if states.len() != usize.wrap(dx * dy * dz) * 4 or mirror & 3 == 3 or mirror > 6 or rotation > 3 { return STATUS_BAD_ARGUMENT }
         let s = unsafe { state_at(self.state) }
         let facts = if let b = s.value.bindings { clipboard_facts(b) } else { none }
         unsafe { _ = s.into_ptr() }
@@ -7424,9 +7424,14 @@ impl HostV1 for CoreHost {
             if u32_le(states, 4 * i) >= known { return STATUS_BAD_ARGUMENT }
         }
         let (width, depth) = if rotation % 2 == 0 { (dx, dz) } else { (dz, dx) }
+        let over = mirror & BLOCK_MIRROR_UPSIDE_DOWN != 0
+        let across = mirror & 3
+        // A state's upside down is looked up by its properties' names, once for each in the box.
+        var upended = Map<u32, u32>()
         out.clear()
         out.reserve(states.len())
         for y in 0..dy {
+            let sy = if over { dy - 1 - y } else { y }
             for z in 0..depth {
                 for x in 0..width {
                     let (mx, mz) = match rotation {
@@ -7435,10 +7440,15 @@ impl HostV1 for CoreHost {
                         BLOCK_ROTATION_COUNTERCLOCKWISE_90 => (dx - 1 - z, x),
                         _ => (x, z),
                     }
-                    let sx = if mirror == BLOCK_MIRROR_FRONT_BACK { dx - 1 - mx } else { mx }
-                    let sz = if mirror == BLOCK_MIRROR_LEFT_RIGHT { dz - 1 - mz } else { mz }
-                    let state = u32_le(states, usize.wrap((y * dz + sz) * dx + sx) * 4)
-                    put_u32_le(mut out, f.rotate(f.mirror(state, i32.wrap(mirror)), i32.wrap(rotation)))
+                    let sx = if across == BLOCK_MIRROR_FRONT_BACK { dx - 1 - mx } else { mx }
+                    let sz = if across == BLOCK_MIRROR_LEFT_RIGHT { dz - 1 - mz } else { mz }
+                    var state = u32_le(states, usize.wrap((sy * dz + sz) * dx + sx) * 4)
+                    if over {
+                        let upright = state
+                        state = upended.get(upright) ?? f.upend(upright)
+                        upended.insert(upright, state)
+                    }
+                    put_u32_le(mut out, f.rotate(f.mirror(state, i32.wrap(across)), i32.wrap(rotation)))
                 }
             }
         }

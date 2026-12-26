@@ -392,6 +392,7 @@ pub const ROW_ADD_ENTITY: i32 = -3
 pub const ROW_REMOVE_ENTITY: i32 = -4
 
 pub const ANY_STATE: u32 = 0xFFFFFFFF
+const ROW_TURN: i32 = -5
 const ROW_BOX: i32 = -6
 const ROW_SET: i32 = -7
 const ROW_MIX: i32 = -8
@@ -405,6 +406,43 @@ const LINE_BLOCKS: i32 = 1048576
 // The most blocks one box row sets.
 const BOX_BLOCKS: i64 = 268435456
 
+/// How `paste` and `Edit.turn` place rows: mirrored, then turned about the block `about`, which
+/// stays where it is unless they're moved as well.
+pub struct Turn {
+    /// One of `BLOCK_MIRROR_*`.
+    pub mirror: u32 = 0
+    /// One of `BLOCK_ROTATION_*`.
+    pub rotation: u32 = 0
+    pub about: BlockPos = BlockPos { x: 0, y: 0, z: 0 }
+}
+
+impl Turn {
+    /// Where the block at `pos` goes.
+    pub fn place(self, pos: BlockPos) -> BlockPos {
+        let (dx, dy, dz) = (pos.x - self.about.x, pos.y - self.about.y, pos.z - self.about.z)
+        let (mx, mz) = (if self.mirror & 3 == 2 { -dx } else { dx }, if self.mirror & 3 == 1 { -dz } else { dz })
+        let (tx, tz) = match self.rotation {
+            1 => (-mz, mx),
+            2 => (-mx, -mz),
+            3 => (mz, -mx),
+            _ => (mx, mz),
+        }
+        return BlockPos { x: self.about.x + tx, y: self.about.y + (if self.mirror & 4 != 0 { -dy } else { dy }), z: self.about.z + tz }
+    }
+
+    // The row that places those after it so, moved by `by`.
+    fn row(self, by: BlockPos) -> List<u8> {
+        let zero = self.place(BlockPos { x: 0, y: 0, z: 0 })
+        var out = List<u8>()
+        for v in [zero.x + by.x, zero.y + by.y, zero.z + by.z] { put_i32_le(mut out, v) }
+        put_u32_le(mut out, self.mirror)
+        put_u32_le(mut out, self.rotation)
+        put_i32_le(mut out, ROW_TURN)
+        put_i32_le(mut out, 0)
+        return out
+    }
+}
+
 /// The blocks to change, put together over as many calls as it takes and queued with `queue`.
 pub struct Edit {
     rows: List<u8> = []
@@ -415,6 +453,8 @@ pub struct Edit {
     named: List<u8> = []
     sets: u32 = 0
     mixes: u32 = 0
+    // The row that places those after it, which each part has too.
+    turning: List<u8> = []
 }
 
 impl Edit {
@@ -495,6 +535,16 @@ impl Edit {
         return try self.name(ROW_MIX, u32.wrap(seed), u32.wrap(seed >> 32), of)
     }
 
+    /// Mirrors, turns and moves by `by` every row added after this, chests, signs, entities and all,
+    /// as `paste` does, instead of any turn before. What they expect to be there is given as it is
+    /// there, and `remove_entity` isn't turned. A server before API 1.29 refuses the edit.
+    pub fn turn(mut self, how: Turn, by: BlockPos = BlockPos { x: 0, y: 0, z: 0 }) {
+        let row = how.row(by)
+        self.make_room(row.len())
+        self.rows.extend(row)
+        self.turning = row
+    }
+
     fn name(mut self, kind: i32, low: u32, high: u32, pairs: List<(u32, u32)>) -> u32 ! AbiError {
         let number = if kind == ROW_SET { self.sets } else { self.mixes }
         var row = List<u8>()
@@ -516,7 +566,8 @@ impl Edit {
         let part = if self.ends.is_empty() { 0usize } else { self.ends[self.ends.len() - 1] }
         if self.rows.len() - part + more <= CALL_BYTES { return }
         self.ends.push(self.rows.len())
-        let first = self.named.copy()
+        var first = self.named.copy()
+        first.extend(self.turning)
         self.rows.extend(first)
     }
 
@@ -794,8 +845,15 @@ pub fn copy_area<C: TickCtx>(c: C, world: World, min: BlockPos, max: BlockPos, b
 /// whole 4 by 4 by 4 cells, so they line up with the blocks where `by` is a multiple of 4 each way.
 /// Paintings and item frames in a world don't fall for want of a wall while an edit or a copy goes on
 /// there, so what's pasted before its wall is still there after it.
-/// With `stream`, what undoes it can be read as `Edit.queue` says.
-pub fn paste<C: TickCtx>(c: C, world: World, rows: List<u8>, by: BlockPos, rate: i32 = 4096, actor: Uuid? = none, flags: u32 = 2, stream: bool = false) -> i64 ! AbiError {
+/// With `stream`, what undoes it can be read as `Edit.queue` says. With `turn`, from API 1.29 on,
+/// the server mirrors, turns and moves them, so the plugin does nothing for each row, and
+/// `Turn {}` only moves them. Biomes then line up where a cell's corner lands on one.
+pub fn paste<C: TickCtx>(c: C, world: World, rows: List<u8>, by: BlockPos, rate: i32 = 4096, actor: Uuid? = none, flags: u32 = 2, stream: bool = false, turn: Turn? = none) -> i64 ! AbiError {
+    if let t = turn {
+        var placed = t.row(by)
+        placed.extend(rows)
+        return try queue_rows(c, world, placed, rate, actor, flags, stream)
+    }
     var moved = rows.copy()
     var at: usize = 0
     while at + 24 <= moved.len() {

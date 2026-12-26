@@ -373,6 +373,71 @@ fn list(ctx: RegionCtx) ! AbiError {
 }
 ```
 
+### Paste a copy mirrored or turned
+
+Give `paste` a `turn`, from API 1.29, and the server places the rows: mirrored, then turned about the block `about`, then moved by `by`. The plugin passes each page on as it read it, whatever it holds.
+
+- `mirror` and `rotation` are those of [`blocks_transform`](#mirror-and-rotate-a-selection), `BLOCK_MIRROR_UPSIDE_DOWN` among them, and blocks turn as they do there. Chests keep their items and signs their text.
+- Item frames and paintings turn with their wall, and other entities with what rides them. Upside down, those stay upright, as high up in their block as they were.
+- `Turn {}` only moves the rows. That's quicker than `paste` without it, which goes through each row in the plugin.
+- `Turn.place` says where a block goes, for finding the corners of the area a paste will cover.
+- Biomes come in cells of 4 blocks each way. They line up where the corner of a turned cell lands on the corner of another, and else go to the cell it lands in.
+- `Edit.turn` does the same for the rows you add to an `Edit` after it. A state they expect is compared as you gave it, not turned.
+- An edit that would put a block above or below the world is refused whole, with `bad_argument`.
+
+`/copy_house` copies an area, and `/paste_house` puts it down turned a quarter with its corner where you say:
+
+```calx
+import calcite.{BLOCK_ROTATION_CLOCKWISE_90, BlockPos, GlobalCtx}
+import calcite.attrs.{Access, Owner, command, permission, plugin, session}
+import calcite.kit.{Text}
+import calcite.world_tools.{EDIT_DONE, Turn, copy_area, paste, read_edit}
+
+@plugin(id: "house", name: "House", version: "0.1.0")
+pub struct House {
+    use_it: UseHouse
+    copied: Copied
+    copy_house: CopyHouse
+    paste_house: PasteHouse
+}
+
+@permission("house.use", default: Access.Op, level: 2)
+pub struct UseHouse {}
+
+@session(per: Owner.Global)
+pub struct Copied {
+    pub number: i64 = 0
+}
+
+@command("copy_house", requires: "house.use")
+pub fn copy_house(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let number = try copy_area(ctx, world, BlockPos { x: 0, y: 64, z: 0 }, BlockPos { x: 15, y: 79, z: 15 }, entities: true)
+    try (Copied { number: number }).put(ctx)
+    return Text.plain("Copying.")
+}
+
+@command("paste_house", requires: "house.use")
+pub fn paste_house(ctx: GlobalCtx, x: i32, y: i32, z: i32) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let number = (try Copied.of(ctx)).number
+    if (try read_edit(ctx, world, number)).phase != EDIT_DONE { return Text.plain("Copy it first, and wait until that's done.") }
+    let turn = Turn { rotation: BLOCK_ROTATION_CLOCKWISE_90, about: BlockPos { x: 0, y: 64, z: 0 } }
+    // The corner of the house then is where its south-west one goes.
+    let corner = turn.place(BlockPos { x: 0, y: 64, z: 15 })
+    var next = 0i64
+    loop {
+        let page = try read_edit(ctx, world, number, next, 65536)
+        if page.undo.is_empty() { break }
+        _ = try paste(ctx, world, page.undo, BlockPos { x: x - corner.x, y: y - corner.y, z: z - corner.z }, turn: some(turn))
+        next = page.next
+    }
+    return Text.plain("Pasting.")
+}
+```
+
+It requests `commands`, `permissions`, `persistence` and `world_write`.
+
 ### Replace and mix blocks in a large area
 
 `Edit.fill_box`, from API 1.28, is one row of an edit whatever its size, so the plugin does the same work for ten blocks as for ten million. `states` names the blocks it may replace and `mix` the ones it puts there, and the server picks for each block.
@@ -539,6 +604,7 @@ Block entity and chunk data calls require an ordinary region call and a full chu
 `blocks_transform(box, states, mirror, rotation)` takes the bytes `blocks_read` gave for a box, mirrors them, then turns them, and gives back bytes for `blocks_write`. Stairs, doors and the like turn with the box, as vanilla's structures do. It changes no blocks. Block entities and entities aren't in the bytes, so a chest comes out empty.
 
 - `mirror` is `BLOCK_MIRROR_NONE`, `BLOCK_MIRROR_LEFT_RIGHT` or `BLOCK_MIRROR_FRONT_BACK`, and `rotation` is `BLOCK_ROTATION_NONE`, `BLOCK_ROTATION_CLOCKWISE_90`, `BLOCK_ROTATION_CLOCKWISE_180` or `BLOCK_ROTATION_COUNTERCLOCKWISE_90`.
+- `BLOCK_MIRROR_UPSIDE_DOWN` turns the box upside down, and `BLOCK_MIRROR_UPSIDE_DOWN_LEFT_RIGHT` and `BLOCK_MIRROR_UPSIDE_DOWN_FRONT_BACK` mirror it sideways too. Slabs, stairs, trapdoors, doors and tall plants, dripstone, bells, lanterns, crafters, jigsaws, buttons, levers and grindstones, and what faces up or down turn over with it, and so do the up and down sides of mushroom blocks, chorus plants and things like glow lichen. A block with no such state, such as a rail, a vine, a torch or a hopper, keeps its own, and one that can't stay where it ends up breaks as usual if you write it with block updates. The three are from API 1.29. An older server returns `bad_argument` for them.
 - Only the size of `box` counts, at most 4,096 blocks. A quarter turn swaps its X and Z sizes, so the box you write must have them swapped too.
 - It fails with `bad_argument` for a box, a number of bytes, a state, a mirror or a rotation that isn't right, and with `wrong_phase` outside a region.
 

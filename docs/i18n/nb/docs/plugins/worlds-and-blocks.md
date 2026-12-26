@@ -373,6 +373,71 @@ fn list(ctx: RegionCtx) ! AbiError {
 }
 ```
 
+### Lim inn en kopi speilvendt eller rotert {#paste-a-copy-mirrored-or-turned}
+
+Gi `paste` en `turn`, fra API 1.29, så plasserer serveren radene: speilvendt, deretter rotert rundt blokken `about` og så flyttet med `by`. Pluginen sender hver side videre slik den leste den, uansett hva den inneholder.
+
+- `mirror` og `rotation` er de samme som i [`blocks_transform`](#mirror-and-rotate-a-selection), også `BLOCK_MIRROR_UPSIDE_DOWN`, og blokker roteres slik de gjør der. Kister beholder gjenstandene sine, og skilt beholder teksten.
+- Rammer og malerier roteres med veggen sin, og andre entiteter med det som rir på dem. Opp ned blir de andre stående oppreist, like høyt oppe i blokken sin som før.
+- `Turn {}` bare flytter radene. Det er raskere enn `paste` uten den, som går gjennom hver rad i pluginen.
+- `Turn.place` sier hvor en blokk havner, for å finne hjørnene av området en innliming kommer til å dekke.
+- Biomer kommer i celler på 4 blokker hver vei. De passer sammen der hjørnet av en rotert celle havner på hjørnet av en annen, og går ellers til cellen det havner i.
+- `Edit.turn` gjør det samme for radene du legger til i en `Edit` etter den. En tilstand de forventer, sammenlignes slik du ga den, ikke rotert.
+- En redigering som ville satt en blokk over eller under verdenen, avvises i sin helhet, med `bad_argument`.
+
+`/copy_house` kopierer et område, og `/paste_house` setter det ned rotert en kvart omgang, med hjørnet der du sier:
+
+```calx
+import calcite.{BLOCK_ROTATION_CLOCKWISE_90, BlockPos, GlobalCtx}
+import calcite.attrs.{Access, Owner, command, permission, plugin, session}
+import calcite.kit.{Text}
+import calcite.world_tools.{EDIT_DONE, Turn, copy_area, paste, read_edit}
+
+@plugin(id: "house", name: "House", version: "0.1.0")
+pub struct House {
+    use_it: UseHouse
+    copied: Copied
+    copy_house: CopyHouse
+    paste_house: PasteHouse
+}
+
+@permission("house.use", default: Access.Op, level: 2)
+pub struct UseHouse {}
+
+@session(per: Owner.Global)
+pub struct Copied {
+    pub number: i64 = 0
+}
+
+@command("copy_house", requires: "house.use")
+pub fn copy_house(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let number = try copy_area(ctx, world, BlockPos { x: 0, y: 64, z: 0 }, BlockPos { x: 15, y: 79, z: 15 }, entities: true)
+    try (Copied { number: number }).put(ctx)
+    return Text.plain("Copying.")
+}
+
+@command("paste_house", requires: "house.use")
+pub fn paste_house(ctx: GlobalCtx, x: i32, y: i32, z: i32) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let number = (try Copied.of(ctx)).number
+    if (try read_edit(ctx, world, number)).phase != EDIT_DONE { return Text.plain("Copy it first, and wait until that's done.") }
+    let turn = Turn { rotation: BLOCK_ROTATION_CLOCKWISE_90, about: BlockPos { x: 0, y: 64, z: 0 } }
+    // The corner of the house then is where its south-west one goes.
+    let corner = turn.place(BlockPos { x: 0, y: 64, z: 15 })
+    var next = 0i64
+    loop {
+        let page = try read_edit(ctx, world, number, next, 65536)
+        if page.undo.is_empty() { break }
+        _ = try paste(ctx, world, page.undo, BlockPos { x: x - corner.x, y: y - corner.y, z: z - corner.z }, turn: some(turn))
+        next = page.next
+    }
+    return Text.plain("Pasting.")
+}
+```
+
+Den ber om `commands`, `permissions`, `persistence` og `world_write`.
+
 ### Bytt ut og bland blokker i et stort område {#replace-and-mix-blocks-in-a-large-area}
 
 `Edit.fill_box`, fra API 1.28, er én rad i en redigering uansett størrelse, så pluginen gjør det samme arbeidet for ti blokker som for ti millioner. `states` nevner blokkene den kan bytte ut, og `mix` dem den setter der, og serveren velger for hver blokk.
@@ -539,6 +604,7 @@ Kall for blokkentitetsdata og chunkdata krever et vanlig regionkall og en helt i
 `blocks_transform(box, states, mirror, rotation)` tar bytene `blocks_read` ga for en boks, speilvender dem og roterer dem deretter. Du får tilbake byte du kan sende til `blocks_write`. Trapper, dører og lignende roteres med boksen, som i strukturer i vanilla. Kallet endrer ingen blokker. Blokkentiteter og entiteter er ikke med i bytene, så en kiste blir tom.
 
 - `mirror` er `BLOCK_MIRROR_NONE`, `BLOCK_MIRROR_LEFT_RIGHT` eller `BLOCK_MIRROR_FRONT_BACK`, og `rotation` er `BLOCK_ROTATION_NONE`, `BLOCK_ROTATION_CLOCKWISE_90`, `BLOCK_ROTATION_CLOCKWISE_180` eller `BLOCK_ROTATION_COUNTERCLOCKWISE_90`.
+- `BLOCK_MIRROR_UPSIDE_DOWN` snur boksen opp ned, og `BLOCK_MIRROR_UPSIDE_DOWN_LEFT_RIGHT` og `BLOCK_MIRROR_UPSIDE_DOWN_FRONT_BACK` speilvender den sidelengs også. Heller, trapper, fallemmer, dører og høye planter, dryppstein, bjeller, lykter, tilvirkere, pusleblokker, knapper, spaker og slipesteiner, og det som vender opp eller ned, snus med den, og det gjør også over- og undersidene på soppblokker, refrengplanter og ting som glødelav. En blokk uten en slik tilstand, som en skinne, en ranke, en fakkel eller en trakt, beholder sin egen, og en som ikke kan stå der den havner, går i stykker som vanlig hvis du skriver den med blokkoppdateringer. De tre er fra API 1.29. En eldre server returnerer `bad_argument` for dem.
 - Bare størrelsen på `box` teller, og den kan være på høyst 4 096 blokker. En kvart omdreining bytter om størrelsen i X og Z, så de må også være byttet om i boksen du skriver til.
 - Kallet gir `bad_argument` hvis boksen, antallet byte, en tilstand, speilvendingen eller rotasjonen er ugyldig, og `wrong_phase` utenfor en region.
 

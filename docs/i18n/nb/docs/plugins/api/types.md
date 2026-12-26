@@ -89,6 +89,9 @@ Retningen et utvalg blokker speilvendes i før det roteres.
 | `none` | 0 | Ingen speilvending. |
 | `left_right` | 1 | Snu Z-aksen slik at nord og sør bytter plass. |
 | `front_back` | 2 | Snu X-aksen slik at øst og vest bytter plass. |
+| `upside_down` | 4 | Snu Y-aksen, slik at hver blokk som kan stå opp ned, snus. |
+| `upside_down_left_right` | 5 | Snu Y og Z, som `upside_down` og `left_right` sammen. |
+| `upside_down_front_back` | 6 | Snu Y og X, som `upside_down` og `front_back` sammen. |
 
 ### BlockRotation
 

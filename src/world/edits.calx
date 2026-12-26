@@ -9,12 +9,14 @@ import world.change_log.{ChangeCause}
 /// A row is a block and its block entity's data, or, by its length below 0, one of these: a line of
 /// the same block going east, a column of biome cells going up, an entity to add, one to take out
 /// by its UUID, or a box of blocks. A set and a mix of states change
-/// nothing, and rows after them name one by its number in place of a state.
+/// nothing, and rows after them name one by its number in place of a state. A turn places the rows
+/// after it.
 pub const ROW_BLOCK: i32 = 0
 pub const ROW_LINE: i32 = -1
 pub const ROW_BIOME: i32 = -2
 pub const ROW_ADD: i32 = -3
 pub const ROW_REMOVE: i32 = -4
+pub const ROW_TURN: i32 = -5
 pub const ROW_BOX: i32 = -6
 pub const ROW_SET: i32 = -7
 pub const ROW_MIX: i32 = -8
@@ -39,6 +41,10 @@ pub const MAX_COPY: i64 = 268435456
 
 /// How many bytes a block takes in an edit, before its block entity's data.
 pub const EDIT_BYTES: usize = 24
+
+/// How many bytes a turn takes. A call takes one more than its rows may be long, so that a page of
+/// rows is placed as it was read.
+pub const TURN_BYTES: usize = 28
 
 /// The expected state that matches any block.
 pub const EDIT_ANY: u32 = 0xFFFFFFFF
@@ -151,6 +157,83 @@ impl Walk {
     }
 }
 
+/// Where the rows after it go: mirrored, then turned about the block at 0, 0, 0, then moved.
+pub struct Turn {
+    /// As `BlockState.mirror` and `rotate` have them.
+    pub mirror: i32 = 0
+    pub rotation: i32 = 0
+    /// Whether it's upside down too.
+    pub over: bool = false
+    by: (i32, i32, i32) = (0, 0, 0)
+}
+
+impl Turn {
+    pub fn of(r: EditRow) -> Turn {
+        return Turn { mirror: i32.wrap(r.expect & 3), rotation: i32.wrap(r.state), over: r.expect & 4 != 0, by: (r.x, r.y, r.z) }
+    }
+
+    /// Where the block there goes.
+    pub fn place(self, x: i32, y: i32, z: i32) -> (i32, i32, i32) {
+        let ((a, b, c), _) = self.area((x, y, z), (1, 1, 1))
+        return (i32.wrap(a), i32.wrap(b), i32.wrap(c))
+    }
+
+    /// Where the point there goes, which is in the turned block of its own but at its edge.
+    pub fn point(self, x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+        let (mx, mz) = (if self.mirror == 2 { 1.0 - x } else { x }, if self.mirror == 1 { 1.0 - z } else { z })
+        let (tx, tz) = match self.rotation {
+            1 => (1.0 - mz, mx),
+            2 => (1.0 - mx, 1.0 - mz),
+            3 => (mz, 1.0 - mx),
+            _ => (mx, mz),
+        }
+        return (tx + f64(self.by.0), (if self.over { 1.0 - y } else { y }) + f64(self.by.1), tz + f64(self.by.2))
+    }
+
+    // Where a box from its lowest corner on goes: its lowest corner then, and its sizes.
+    fn area(self, at: (i32, i32, i32), sizes: (i32, i32, i32)) -> ((i64, i64, i64), (i32, i32, i32)) {
+        var (x, y, z) = (i64(at.0), i64(at.1), i64(at.2))
+        var (wide, deep) = (sizes.0, sizes.2)
+        if self.mirror == 2 { x = -(x + i64(wide) - 1) }
+        if self.mirror == 1 { z = -(z + i64(deep) - 1) }
+        for _ in 0..self.rotation {
+            let (across, down) = (-(z + i64(deep) - 1), x)
+            x = across
+            z = down
+            let long = wide
+            wide = deep
+            deep = long
+        }
+        if self.over { y = -(y + i64(sizes.1) - 1) }
+        return ((x + i64(self.by.0), y + i64(self.by.1), z + i64(self.by.2)), (wide, sizes.1, deep))
+    }
+
+    /// The row `r` placed, but for its states and an entity's own data. A line then is a box, as it
+    /// may go south.
+    pub fn row(self, r: EditRow) -> EditRow {
+        var out = r.copy()
+        if r.kind == ROW_REMOVE or r.kind == ROW_SET or r.kind == ROW_MIX { return out }
+        if r.kind == ROW_BIOME {
+            // The cell its corner is in then, as for one that's moved by less than a cell.
+            let ((x, y, z), _) = self.area((r.x & ~3, r.y & ~3, r.z & ~3), (4, r.count * 4, 4))
+            out.x = i32.wrap(x)
+            out.y = i32.wrap(y)
+            out.z = i32.wrap(z)
+            return out
+        }
+        let ((x, y, z), (wide, tall, deep)) = self.area((r.x, r.y, r.z), r.sizes())
+        out.x = i32.wrap(x)
+        out.y = i32.wrap(y)
+        out.z = i32.wrap(z)
+        if r.kind == ROW_LINE or r.kind == ROW_BOX {
+            out.kind = ROW_BOX
+            out.data = []
+            for v in [wide, tall, deep] { put_i32(mut out.data, v) }
+        }
+        return out
+    }
+}
+
 /// States a row's blocks may be, or all but those.
 pub struct StateSet {
     // From the first to the last of each, in order and apart from each other.
@@ -256,8 +339,12 @@ fn shape_at(bytes: List<u8>, at: usize) -> (i32, i32, usize, usize)? {
         if left < 16 { return none }
         return some((size, 1, head, head + 16))
     }
-    if size < ROW_MIX or size == -5 or left < 4 { return none }
+    if size < ROW_MIX or left < 4 { return none }
     let n = i32_at(bytes, head)
+    if size == ROW_TURN {
+        if n != 0 { return none }
+        return some((size, 0, head + 4, head + 4))
+    }
     if size == ROW_BOX {
         if n != 12 or left < 16 { return none }
         var blocks = 1i64
@@ -319,9 +406,17 @@ pub fn count_rows(bytes: List<u8>, states: u32, biomes: u32, low: i32, high: i32
     var count = 0i64
     // The numbers a row before gave to a set and to a mix.
     var (sets, mixes) = (0u64, 0u64)
+    var turn: Turn? = none
     while at < bytes.len() {
         let (kind, n, start, end) = shape_at(bytes, at) else return none
-        let y = i32_at(bytes, at + 4)
+        var y = i32_at(bytes, at + 4)
+        if kind == ROW_TURN {
+            let (mirror, rotation) = (u32.wrap(i32_at(bytes, at + 12)), u32.wrap(i32_at(bytes, at + 16)))
+            if (mirror & ~4) > 2 or rotation > 3 { return none }
+            turn = some(Turn.of(EditRow { x: i32_at(bytes, at), y: y, z: i32_at(bytes, at + 8), expect: mirror, state: rotation }))
+            at = end
+            continue
+        }
         if kind == ROW_SET or kind == ROW_MIX {
             let number = u32.wrap(i32_at(bytes, at))
             if number >= MAX_NAMED or y != 0 or i32_at(bytes, at + 8) != 0 { return none }
@@ -339,12 +434,19 @@ pub fn count_rows(bytes: List<u8>, states: u32, biomes: u32, low: i32, high: i32
             }
             if kind == ROW_MIX and total > 2147483647 { return none }
         } else if kind != ROW_REMOVE {
+            // Where it is, or once it's turned.
             let (x, z) = (i32_at(bytes, at), i32_at(bytes, at + 8))
-            let corner = (i64(x), i64(y), i64(z))
-            let sizes = if kind == ROW_BOX { (i32_at(bytes, start), i32_at(bytes, start + 4), i32_at(bytes, start + 8)) } else { (if kind == ROW_LINE { n } else { 1 }, 1, 1) }
+            var corner = (i64(x), i64(y), i64(z))
+            var sizes = if kind == ROW_BOX { (i32_at(bytes, start), i32_at(bytes, start + 4), i32_at(bytes, start + 8)) } else { (if kind == ROW_LINE { n } else { 1 }, 1, 1) }
+            if let t = turn {
+                let placed = if kind == ROW_BIOME { t.area((x & ~3, y & ~3, z & ~3), (4, n * 4, 4)) } else { t.area((x, y, z), sizes) }
+                corner = placed.0
+                sizes = placed.1
+            }
             for (low_end, size) in [(corner.0, sizes.0), (corner.1, sizes.1), (corner.2, sizes.2)] {
                 if low_end < -2147483648 or low_end + i64(size) > 2147483648 { return none }
             }
+            y = i32.wrap(corner.1)
             if kind == ROW_ADD {
                 at = end
                 count += 1
@@ -398,6 +500,8 @@ pub struct EditJob {
     pub at: usize = 0
     // How much of that row is done.
     pub into: i32 = 0
+    /// How the rows it's at are placed.
+    pub turn: Turn? = none
     // What the rows before it named.
     sets: Map<u32, Shared<StateSet>> = Map()
     mixes: Map<u32, Shared<Mix>> = Map()
@@ -469,8 +573,12 @@ impl EditJob {
         self.refused = self.refused.saturating_add(1)
     }
 
-    /// Keeps the set or the mix that `r` is under its number.
+    /// Keeps the set or the mix that `r` is under its number, or how it places those after it.
     pub fn name(mut self, r: EditRow) {
+        if r.kind == ROW_TURN {
+            self.turn = some(Turn.of(r))
+            return
+        }
         let at = u32.wrap(r.x)
         self.named_bytes += r.data.len()
         if r.kind == ROW_SET { self.sets.insert(at, Shared(StateSet.of(r))) } else { self.mixes.insert(at, Shared(Mix.of(r))) }
@@ -877,4 +985,47 @@ fn boxes_sets_and_mixes_are_held_to_their_limits() {
     assert(joined([payload(ROW_MIX, [0, 0, 0, 0, 0], most)]) == some(0i64), "4,096 pairs")
     most.extend([1, 1])
     assert(joined([payload(ROW_MIX, [0, 0, 0, 0, 0], most)]) == none, "one pair more")
+}
+
+@test
+fn a_turned_box_is_where_its_blocks_go() {
+    let (at, sizes) = ((-3, 70, 12), (5, 3, 2))
+    for mirror in 0..3 { for rotation in 0..4 { for over in [false, true] {
+        let t = Turn { mirror: mirror, rotation: rotation, over: over, by: (100, 40, -7) }
+        let ((x, y, z), (wide, tall, deep)) = t.area(at, sizes)
+        var seen = Set<(i32, i32, i32)>()
+        for a in 0..sizes.0 { for b in 0..sizes.1 { for c in 0..sizes.2 {
+            let (px, py, pz) = t.place(at.0 + a, at.1 + b, at.2 + c)
+            assert(i64(px) >= x and i64(px) < x + i64(wide) and i64(py) >= y and i64(py) < y + i64(tall) and i64(pz) >= z and i64(pz) < z + i64(deep), "{mirror} {rotation} {over}: {px} {py} {pz} is outside")
+            seen.insert((px, py, pz))
+            // The middle of a block goes to the middle of where the block goes.
+            assert(t.point(f64(at.0 + a) + 0.5, f64(at.1 + b) + 0.5, f64(at.2 + c) + 0.5) == (f64(px) + 0.5, f64(py) + 0.5, f64(pz) + 0.5), "{mirror} {rotation} {over}: the middle")
+        } } }
+        assert(seen.len() == 30 and wide * tall * deep == 30, "{seen.len()} places")
+    } } }
+    // Mirrored left to right, then a quarter clockwise.
+    assert(Turn { mirror: 1, rotation: 1, by: (0, 0, 0) }.place(3, 5, 2) == (2, 5, 3), "the order")
+}
+
+@test
+fn rows_are_placed_by_the_turn_before_them() {
+    let turn = |mirror: i32, rotation: i32, x: i32, y: i32, z: i32| payload(ROW_TURN, [x, y, z, mirror, rotation], [])
+    let block = |y: i32| payload(0, [2, y, 0, -1, 1], [])[..24].copy()
+    let count = |rows: List<List<u8>>| {
+        var out = List<u8>()
+        for r in rows { out.extend(r) }
+        count_rows(out, 100, 9, 0, 16)
+    }
+    assert(count([turn(4, 0, 0, 15, 0), block(15)]) == some(1i64) and count([turn(4, 0, 0, 15, 0), block(16)]) == none, "heights are those after it")
+    assert(count([turn(0, 0, 0, -20, 0), block(20), turn(0, 0, 0, 0, 0), block(3)]) == some(2i64) and count([turn(0, 0, 0, -20, 0), block(20), turn(0, 0, 0, 0, 0), block(20)]) == none, "up to the next")
+    assert(count([turn(0, 2, 2147483647, 0, 0), block(1)]) == some(1i64) and count([turn(0, 0, 2147483646, 0, 0), block(1)]) == none, "past the last block there is")
+    for bad in [turn(3, 0, 0, 0, 0), turn(7, 0, 0, 0, 0), turn(8, 0, 0, 0, 0), turn(0, 4, 0, 0, 0), turn(0, -1, 0, 0, 0), payload(ROW_TURN, [0, 0, 0, 0, 0], [1])] { assert(count([bad.copy(), block(1)]) == none, "taken: {bad}") }
+
+    let quarter = Turn { rotation: 1, by: (10, 0, 0) }
+    let line = quarter.row(EditRow { x: 1, y: 2, z: 3, state: 5, kind: ROW_LINE, count: 40 })
+    assert(line.kind == ROW_BOX and line.sizes() == (1, 1, 40) and (line.x, line.y, line.z) == (7, 2, 1), "a line goes south")
+    let cells = Turn { over: true, by: (0, 7, 0) }.row(EditRow { x: 5, y: 1, z: 6, state: 1, kind: ROW_BIOME, count: 2 })
+    assert((cells.x, cells.y, cells.z) == (4, 0, 4) and cells.count == 2, "cells upside down: {cells.x} {cells.y} {cells.z}")
+    let gone = quarter.row(EditRow { x: 1, y: 2, z: 3, state: 0, kind: ROW_REMOVE, data: [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1] })
+    assert((gone.x, gone.y, gone.z) == (1, 2, 3), "one that's taken out isn't turned")
 }

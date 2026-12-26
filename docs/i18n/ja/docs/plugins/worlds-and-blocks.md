@@ -373,6 +373,71 @@ fn list(ctx: RegionCtx) ! AbiError {
 }
 ```
 
+### コピーを反転・回転して貼り付ける {#paste-a-copy-mirrored-or-turned}
+
+API 1.29 以降、`paste` に `turn` を渡すと、サーバーが行を配置します。反転してから、ブロック `about` を中心に回転し、`by` だけ移動します。プラグインは、内容にかかわらず、読み取ったページをそのまま渡します。
+
+- `mirror` と `rotation` は [`blocks_transform`](#mirror-and-rotate-a-selection) と同じもので、`BLOCK_MIRROR_UPSIDE_DOWN` も使え、ブロックの向きも同じように変わります。チェストのアイテムと看板の文字は残ります。
+- 額縁と絵画は壁と一緒に、ほかのエンティティは乗っているものと一緒に回転します。上下を逆にしても、後者は立ったままで、ブロックの中での高さも変わりません。
+- `Turn {}` は行を移動するだけです。プラグインで各行を処理する、`turn` なしの `paste` より速くなります。
+- `Turn.place` はブロックの行き先を返します。貼り付ける範囲の角を求めるのに使えます。
+- バイオームは 1 辺 4 ブロックのセル単位です。回転したセルの角が別のセルの角に重なればぴったり合い、そうでなければ角が入るセルに移ります。
+- `Edit.turn` は、その後に `Edit` に加える行に同じことをします。行が想定するステートは、回転せず、渡したままの形で比較します。
+- ブロックがワールドの上や下に出る編集は、全体が `bad_argument` で拒否されます。
+
+`/copy_house` は範囲をコピーし、`/paste_house` は 90 度回転して、指定した場所に角を合わせて置きます：
+
+```calx
+import calcite.{BLOCK_ROTATION_CLOCKWISE_90, BlockPos, GlobalCtx}
+import calcite.attrs.{Access, Owner, command, permission, plugin, session}
+import calcite.kit.{Text}
+import calcite.world_tools.{EDIT_DONE, Turn, copy_area, paste, read_edit}
+
+@plugin(id: "house", name: "House", version: "0.1.0")
+pub struct House {
+    use_it: UseHouse
+    copied: Copied
+    copy_house: CopyHouse
+    paste_house: PasteHouse
+}
+
+@permission("house.use", default: Access.Op, level: 2)
+pub struct UseHouse {}
+
+@session(per: Owner.Global)
+pub struct Copied {
+    pub number: i64 = 0
+}
+
+@command("copy_house", requires: "house.use")
+pub fn copy_house(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let number = try copy_area(ctx, world, BlockPos { x: 0, y: 64, z: 0 }, BlockPos { x: 15, y: 79, z: 15 }, entities: true)
+    try (Copied { number: number }).put(ctx)
+    return Text.plain("Copying.")
+}
+
+@command("paste_house", requires: "house.use")
+pub fn paste_house(ctx: GlobalCtx, x: i32, y: i32, z: i32) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let number = (try Copied.of(ctx)).number
+    if (try read_edit(ctx, world, number)).phase != EDIT_DONE { return Text.plain("Copy it first, and wait until that's done.") }
+    let turn = Turn { rotation: BLOCK_ROTATION_CLOCKWISE_90, about: BlockPos { x: 0, y: 64, z: 0 } }
+    // The corner of the house then is where its south-west one goes.
+    let corner = turn.place(BlockPos { x: 0, y: 64, z: 15 })
+    var next = 0i64
+    loop {
+        let page = try read_edit(ctx, world, number, next, 65536)
+        if page.undo.is_empty() { break }
+        _ = try paste(ctx, world, page.undo, BlockPos { x: x - corner.x, y: y - corner.y, z: z - corner.z }, turn: some(turn))
+        next = page.next
+    }
+    return Text.plain("Pasting.")
+}
+```
+
+`commands`、`permissions`、`persistence`、`world_write` を要求します。
+
 ### 広い範囲のブロックを置き換えて混ぜる {#replace-and-mix-blocks-in-a-large-area}
 
 API 1.28 以降の `Edit.fill_box` は、大きさにかかわらず編集の 1 行なので、10 ブロックでも 1,000 万ブロックでもプラグインの作業は同じです。`states` は置き換えてよいブロック、`mix` は代わりに置くブロックで、サーバーがブロックごとに選びます。
@@ -539,6 +604,7 @@ pub fn go_on(ctx: GlobalCtx) ! AbiError {
 `blocks_transform(box, states, mirror, rotation)` は、`blocks_read` がボックスについて返したバイト列を受け取り、反転してから回転し、`blocks_write` に渡すバイト列を返します。階段やドアなどは、バニラの構造物と同じように、ボックスと一緒に向きが変わります。ブロックは変更しません。ブロックエンティティとエンティティはバイト列に含まれないので、チェストは空になります。
 
 - `mirror` は `BLOCK_MIRROR_NONE`、`BLOCK_MIRROR_LEFT_RIGHT`、`BLOCK_MIRROR_FRONT_BACK` のいずれか、`rotation` は `BLOCK_ROTATION_NONE`、`BLOCK_ROTATION_CLOCKWISE_90`、`BLOCK_ROTATION_CLOCKWISE_180`、`BLOCK_ROTATION_COUNTERCLOCKWISE_90` のいずれかです。
+- `BLOCK_MIRROR_UPSIDE_DOWN` はボックスの上下を逆にし、`BLOCK_MIRROR_UPSIDE_DOWN_LEFT_RIGHT` と `BLOCK_MIRROR_UPSIDE_DOWN_FRONT_BACK` はさらに横方向にも反転します。ハーフブロック、階段、トラップドア、ドア、背の高い植物、鍾乳石、鐘、ランタン、自動作業台、ジグソーブロック、ボタン、レバー、砥石、上か下を向くものは一緒に上下が変わり、キノコブロック、コーラスプラント、ヒカリゴケなどの上下の面も変わります。レール、ツタ、松明、ホッパーのようにそのようなステートのないブロックは元のままで、行き先にとどまれないブロックは、ブロック更新ありで書き込むと通常どおり壊れます。この 3 つは API 1.29 以降のものです。古いサーバーは `bad_argument` を返します。
 - `box` は大きさだけが使われ、最大 4,096 ブロックです。90 度回転すると X と Z の大きさが入れ替わるので、書き込むボックスでも入れ替えてください。
 - ボックス、バイト数、ステート、反転、回転のいずれかが正しくなければ `bad_argument`、リージョンの外では `wrong_phase` で失敗します。
 
