@@ -25,7 +25,7 @@ export interface StoreDict {
 		layout: string;
 		layouts: { list: string; grid: string };
 		all: string;
-		facets: { category: string; tag: string; mc: string; trust: string; target: string };
+		facets: { type: string; category: string; tag: string; mc: string; trust: string; target: string };
 		remove: string;
 		clear: string;
 		projects: string;
@@ -38,7 +38,7 @@ export interface StoreDict {
 	};
 	card: { downloads: string; save: string; saved: string; unsave: string; saveNamed: string; more: string; less: string };
 	clients: { vanilla: string };
-	port: { unofficial: string; confirmed: string };
+	port: { tag: string; unofficial: string; confirmed: string };
 	/** A creator's description when their profile has no bio. */
 	byline: string;
 	badges: Record<Badge | 'Verified CI Build', string>;
@@ -64,6 +64,7 @@ export interface StoreDict {
 		dependencies: string;
 		noClientInstall: string;
 		original: string;
+		originalBy: string;
 		onHost: string;
 		authors: string;
 		maintainers: string;
@@ -381,7 +382,7 @@ export interface StudioDict {
 
 export const STORE_EN: StoreDict = {
 	meta: { title: 'Plugin store', description: 'Plugins and mod ports for Calcite servers.', ports: 'Minecraft mods remade to run on Calcite servers, with the original mod and its authors named on each page.' },
-	tabs: { plugins: 'Plugins', ports: 'Mod Ports', label: 'Directory sections' },
+	tabs: { plugins: 'Plugins', ports: 'Mod ports', label: 'Directory sections' },
 	creators: { empty: 'No published creators yet', noProjects: 'No published plugins yet', title: 'Creators', project: '1 project', projects: '{n} projects', downloads: 'Downloads', website: 'Website', discord: 'Discord', x: 'X', unnamed: 'Creator', verified: 'Verified', verify: 'Verify', unverify: 'Remove verification' },
 	search: { label: 'Search', plugins: 'Search plugins', ports: 'Search mod ports', pluginsOf: 'Search {n} plugins', portsOf: 'Search {n} mod ports', one: '{n} match', many: '{n} matches' },
 	featured: {
@@ -404,7 +405,7 @@ export const STORE_EN: StoreDict = {
 		layout: 'Layout',
 		layouts: { list: 'List', grid: 'Grid' },
 		all: 'All',
-		facets: { category: 'Category', tag: 'Tags', mc: 'Minecraft version', trust: 'Trust', target: 'Platform' },
+		facets: { type: 'Type', category: 'Category', tag: 'Tags', mc: 'Minecraft version', trust: 'Trust', target: 'Platform' },
 		remove: 'Remove {label}: {value}',
 		clear: 'Clear filters',
 		projects: 'Projects',
@@ -417,7 +418,7 @@ export const STORE_EN: StoreDict = {
 	},
 	card: { downloads: 'Downloads', save: 'Save', saved: 'Saved', unsave: 'Remove from saved', saveNamed: 'Save {name}', more: '+{n} more', less: 'Less' },
 	clients: { vanilla: 'Vanilla client' },
-	port: { unofficial: 'Unofficial', confirmed: 'Confirmed official' },
+	port: { tag: 'Mod port', unofficial: 'Unofficial', confirmed: 'Confirmed official' },
 	byline: 'Plugins and mod ports by {name}.',
 	badges: { 'WASM Sandboxed': 'WASM Sandboxed', 'Safe Native Calx': 'Safe Native Calx', 'Trusted Native': 'Trusted Native', 'Verified CI Build': 'Verified CI Build' },
 	page: {
@@ -442,6 +443,7 @@ export const STORE_EN: StoreDict = {
 		dependencies: 'Dependencies: {list}',
 		noClientInstall: 'No client install',
 		original: 'Original project',
+		originalBy: 'Original mod: {name} by {authors}',
 		onHost: '{name} on {host}',
 		authors: 'Authors',
 		maintainers: 'Port maintainers',
@@ -508,6 +510,7 @@ export const STORE_EN: StoreDict = {
 		whole_world: 'Reaches every player, block and entity from any call',
 		data_folder: 'Reads and writes one folder in plugins, such as its old Java folder',
 		hold_tick: 'Can hold the server up for up to 5 seconds at a time',
+		web: 'Puts web pages from a program on this machine on the server’s address',
 		live: 'Reads and changes the world, its entities and players at once, from memory of its own',
 	},
 	targets: {
@@ -765,7 +768,7 @@ export const STORE_EN: StoreDict = {
 			frame: 'The video is larger than {w} × {h}',
 		},
 		fields: {
-			kind: 'Type',
+			kind: 'This is a port of a mod',
 			id: 'Plugin ID',
 			name: 'Name',
 			category: 'Category',

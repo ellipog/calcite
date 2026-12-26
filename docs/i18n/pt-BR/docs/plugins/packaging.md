@@ -114,7 +114,7 @@ O código nativo roda sem isolamento e pode ser executado assim que a biblioteca
 
 Plugins nativos e WASM podem usar `player_join` ou `tick_start` global. As alterações de chamadas bem-sucedidas entram em vigor na ordem das chamadas antes do tick. Use o identificador do evento ou de `server_players`. Só o último plugin que definiu cada valor pode removê-lo.
 
-- Com `virtual`, `player_set_prefix(player, "[Mod] ")` decora o nome do remetente no chat assinado e na lista e mostra uma etiqueta separada acima do nome. Não altera o texto assinado nem as regras da equipe. Use `""` para remover.
+- Com `virtual`, `player_set_prefix(player, "[Mod] ")` decora o nome do remetente no chat assinado e na lista e mostra uma etiqueta separada acima do nome. Não altera o texto assinado nem as regras da equipe. Use `""` para remover. `player_set_suffix(player, " *")` faz o mesmo depois do nome e, na etiqueta, vem depois do prefixo.
 - Com `world_write`, crie equipes persistentes com `team_create("blue")` e `team_format("blue", 9, "[B] ", "!")`. `player_set_team(player, "blue")` substitui a equipe anterior. Use `""` para sair e `team_remove("blue")` para excluir a equipe. Cores: 0 a 15 ou -1 para restaurar.
 - Solicite `session_op` para `player_set_op_level`. `player_admin` não basta. Com `require-trusted-plugins=true`, um plugin chamado `ranks` também precisa de `grant = ["session_op"]` em `[plugins.ranks]` no arquivo `plugins/capabilities.toml`. `player_set_op_level(player, 0)` suspende as permissões de operador. Os níveis 1 a 4 permitem comandos que podem fazer alterações persistentes. `player_clear_op_level(player)`, a desconexão ou o descarregamento restauram o nível atual de `ops.json`. O nível temporário não é salvo.
 

@@ -25,7 +25,7 @@ export const STORE_PT: StoreDict = {
 		layout: 'Layout',
 		layouts: { list: 'Lista', grid: 'Grade' },
 		all: 'Todos',
-		facets: { category: 'Categoria', tag: 'Tags', mc: 'Versão do Minecraft', trust: 'Confiança', target: 'Plataforma' },
+		facets: { type: 'Tipo', category: 'Categoria', tag: 'Tags', mc: 'Versão do Minecraft', trust: 'Confiança', target: 'Plataforma' },
 		remove: 'Remover {label}: {value}',
 		clear: 'Limpar filtros',
 		projects: 'Projetos',
@@ -38,7 +38,7 @@ export const STORE_PT: StoreDict = {
 	},
 	card: { downloads: 'Downloads', save: 'Salvar', saved: 'Salvo', unsave: 'Remover dos salvos', saveNamed: 'Salvar {name}', more: '+{n} mais', less: 'Menos' },
 	clients: { vanilla: 'Cliente vanilla' },
-	port: { unofficial: 'Não oficial', confirmed: 'Oficial confirmado' },
+	port: { tag: 'Port de mod', unofficial: 'Não oficial', confirmed: 'Oficial confirmado' },
 	byline: 'Plugins e ports de mods de {name}.',
 	badges: {
 		'WASM Sandboxed': 'WASM em sandbox',
@@ -68,6 +68,7 @@ export const STORE_PT: StoreDict = {
 		dependencies: 'Dependências: {list}',
 		noClientInstall: 'Sem instalação no cliente',
 		original: 'Projeto original',
+		originalBy: 'Mod original: {name}, de {authors}',
 		onHost: '{name} em {host}',
 		authors: 'Autores',
 		maintainers: 'Mantenedores do port',
@@ -134,6 +135,7 @@ export const STORE_PT: StoreDict = {
 		whole_world: 'Alcança todos os jogadores, blocos e entidades a partir de qualquer chamada',
 		data_folder: 'Lê e grava uma pasta em plugins, como a que usava em Java',
 		hold_tick: 'Pode segurar o servidor por até 5 segundos de cada vez',
+		web: 'Publica no endereço do servidor páginas web de um programa desta máquina',
 		live: 'Lê e altera na hora o mundo, suas entidades e os jogadores, com memória própria',
 	},
 	targets: {
@@ -391,7 +393,7 @@ export const STORE_PT: StoreDict = {
 			frame: 'O vídeo é maior que {w} × {h}',
 		},
 		fields: {
-			kind: 'Tipo',
+			kind: 'É um port de um mod',
 			id: 'ID do plugin',
 			name: 'Nome',
 			category: 'Categoria',

@@ -25,7 +25,7 @@ export const STORE_SV: StoreDict = {
 		layout: 'Visning',
 		layouts: { list: 'Lista', grid: 'Rutnät' },
 		all: 'Alla',
-		facets: { category: 'Kategori', tag: 'Taggar', mc: 'Minecraft-version', trust: 'Förtroende', target: 'Plattform' },
+		facets: { type: 'Typ', category: 'Kategori', tag: 'Taggar', mc: 'Minecraft-version', trust: 'Förtroende', target: 'Plattform' },
 		remove: 'Ta bort {label} – {value}',
 		clear: 'Rensa filter',
 		projects: 'Projekt',
@@ -38,7 +38,7 @@ export const STORE_SV: StoreDict = {
 	},
 	card: { downloads: 'Nedladdningar', save: 'Spara', saved: 'Sparad', unsave: 'Ta bort från sparade', saveNamed: 'Spara {name}', more: '+{n} till', less: 'Visa färre' },
 	clients: { vanilla: 'Vanilla-klient' },
-	port: { unofficial: 'Inofficiell', confirmed: 'Bekräftat officiell' },
+	port: { tag: 'Porterad modd', unofficial: 'Inofficiell', confirmed: 'Bekräftat officiell' },
 	byline: 'Pluginer och porterade moddar från {name}.',
 	badges: { 'WASM Sandboxed': 'WASM i sandlåda', 'Safe Native Calx': 'Säker native Calx', 'Trusted Native': 'Betrodd native kod', 'Verified CI Build': 'Verifierat CI-bygge' },
 	page: {
@@ -63,6 +63,7 @@ export const STORE_SV: StoreDict = {
 		dependencies: 'Beroenden: {list}',
 		noClientInstall: 'Kräver ingen installation på klienten',
 		original: 'Ursprungligt projekt',
+		originalBy: 'Ursprunglig modd: {name} av {authors}',
 		onHost: '{name} på {host}',
 		authors: 'Utvecklare',
 		maintainers: 'Underhållare av den porterade versionen',
@@ -129,6 +130,7 @@ export const STORE_SV: StoreDict = {
 		whole_world: 'Når alla spelare, block och entiteter från alla anrop',
 		data_folder: 'Läser och skriver en mapp i plugins, till exempel den gamla Java-mappen',
 		hold_tick: 'Kan hålla upp servern i upp till 5 sekunder åt gången',
+		web: 'Lägger ut webbsidor från ett program på den här maskinen på serverns adress',
 		live: 'Läser och ändrar världen, dess entiteter och spelarna direkt, med eget minne',
 	},
 	targets: {
@@ -386,7 +388,7 @@ export const STORE_SV: StoreDict = {
 			frame: 'Videon har högre upplösning än {w} × {h}',
 		},
 		fields: {
-			kind: 'Typ',
+			kind: 'Det här är en porterad modd',
 			id: 'Plugin-id',
 			name: 'Namn',
 			category: 'Kategori',

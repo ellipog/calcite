@@ -6,7 +6,6 @@
 import { cache } from 'react';
 import type { Locale } from '@/lib/i18n/config';
 import { catalogueOf, projectOf, ymd, type Project } from './catalogue';
-import type { Tab } from './config';
 import { isAccount, publisherOf, sameAccount, type Publisher } from './creators';
 import { apiListingOf, eventOf, PLUGIN_ID, shelfOf, type Account, type ApiListing, type Shelf, type StoreEvent } from './listing';
 
@@ -84,21 +83,18 @@ export async function readShelves(get: Get | null): Promise<Shelf[]> {
 	return body.shelves.map(shelfOf).filter((s): s is Shelf => s !== null);
 }
 
-export async function catalogue(get = directory(), locale?: Locale): Promise<{ asOf: string; projects: Record<Tab, Project[]> }> {
+export async function catalogue(get = directory(), locale?: Locale): Promise<{ asOf: string; projects: Project[] }> {
 	const { asOf, listings } = await readListings(get);
 	return { asOf, projects: catalogueOf(listings, locale) };
 }
 
-/** The project with `id` under `tab`, with every release. */
-export async function findProject(tab: Tab, id: string, get = directory(), locale?: Locale): Promise<Project | undefined> {
+/** The project with `id`, with every release. */
+export async function findProject(id: string, get = directory(), locale?: Locale): Promise<Project | undefined> {
 	const releases = await readReleases(get, id);
-	const p = releases ? projectOf(releases, locale) : undefined;
-	return p?.tab === tab ? p : undefined;
+	return releases ? projectOf(releases, locale) : undefined;
 }
 
-export async function featured(tab: Tab, get = directory()): Promise<Shelf[]> {
-	return (await readShelves(get)).filter((s) => s.tab === tab);
-}
+export const featured = (get = directory()): Promise<Shelf[]> => readShelves(get);
 
 export async function readEvent(get: Get | null): Promise<StoreEvent | null> {
 	if (!get) return null;
@@ -106,10 +102,10 @@ export async function readEvent(get: Get | null): Promise<StoreEvent | null> {
 	return isObject(body) ? eventOf(body.event) : null;
 }
 
-/** The event on `tab` on the UTC day `today`, from its first day to its last. */
-export async function currentEvent(tab: Tab, today = ymd(Date.now() / 1000), get = directory()): Promise<StoreEvent | null> {
+/** The event on the UTC day `today`, from its first day to its last. */
+export async function currentEvent(today = ymd(Date.now() / 1000), get = directory()): Promise<StoreEvent | null> {
 	const e = await readEvent(get);
-	return e && e.tab === tab && e.starts <= today && today <= e.ends ? e : null;
+	return e && e.starts <= today && today <= e.ends ? e : null;
 }
 
 /** A publisher's public page, or null when the directory has none for them. */

@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 默认情况下（`require-trusted-plugins=false`），`plugin.toml` 中列出的所有已知能力都会自动授予，除非在 `plugins/capabilities.toml` 的 `deny` 中被拒绝。如果插件自动获得了高权限能力（不在 9 项基础能力内且未由管理员显式授予），Calcite 会在启动日志中列出它们。
 
-在 `calcite.properties` 中设置 `require-trusted-plugins=true` 可开启严格模式。严格模式下，32 项能力中有 9 项申请即授予，其余 23 项需要管理员在 `plugins/capabilities.toml` 中授予，`deny` 可以收回任意能力：
+在 `calcite.properties` 中设置 `require-trusted-plugins=true` 可开启严格模式。严格模式下，33 项能力中有 9 项申请即授予，其余 24 项需要管理员在 `plugins/capabilities.toml` 中授予，`deny` 可以收回任意能力：
 
 ```toml
 [plugins.notes]
@@ -49,7 +49,7 @@ deny = ["files"]
 
 插件在某个 tick 中的调用用完 tick 预算后，它在该 tick 中之后的调用会被跳过，不算故障。消息和只运行一次的任务不会丢失：它们会[等到下一个 tick](tasks-and-messages.md#messages)。
 
-服务器的 tick 截止时间与插件预算是两回事。它不适用于在控制台输入或通过 RCON 发送的命令，这些命令即使在延迟的 tick 中也会执行。如果插件尚未用完预算，调用就因 tick 截止而中止，宿主会丢弃该调用尚未应用的效果。中止不计为故障，也不会禁用插件；回放会在记录的位置中止调用。
+服务器的 tick 截止时间与插件预算是两回事。它不适用于在控制台输入或通过 RCON 发送的命令，这些命令即使在延迟的 tick 中也会执行。如果插件尚未用完预算，调用就因 tick 截止而中止，宿主会丢弃该调用尚未应用的效果。中止不计为故障，也不会禁用插件；回放会在记录的位置中止调用。在跟不上进度的服务器上，插件仍可使用每个 tick 最初的十分之一，即每秒 20 tick 时为 5 毫秒。可以取消事件的处理函数不受此截止时间限制，在延迟的 tick 中也会被调用；`Observe` 处理函数则受限制。插件自己的预算仍然有效：用完后，它的处理函数会被跳过，它们本可取消的事情就会发生，除非起因是玩家发来的数据包。
 
 管理员在 `calcite.properties` 中用 `plugin-tick-budget-ms`（1 到 1000）和 `plugin-worldgen-budget-ms`（1 到 60000）设置默认值，并在 `plugins/capabilities.toml` 中设置单个插件的值，其中 `tick-budget-ms` 最高为 60000，`worldgen-budget-ms` 最高为 600000：
 

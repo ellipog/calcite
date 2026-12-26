@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { AppRouterContext } from 'next/dist/shared/lib/app-router-context.shared-runtime';
 import { hasLocalMatch } from 'next/dist/shared/lib/match-local-pattern';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -9,6 +10,7 @@ import { listAt, StoreAccountActions, StoreTabs } from '@/components/store/heade
 import { SaveButton } from '@/components/store/parts';
 import { StoreImage } from '@/components/store/store-image';
 import { Rich } from '@/components/store/rich';
+import { ProjectPage } from '@/components/store/project';
 import { projectMetadata } from '@/components/store/routes';
 import { Shop } from '@/components/store/shop';
 import { IssuedKey } from '@/components/store/studio/publishing';
@@ -91,7 +93,7 @@ test('Store images skip the image optimizer when they are pixel art, and start w
 });
 
 test('the project save control labels both states and exposes its pressed state', () => {
-	const project = catalogueOf(NEWEST).plugins[0];
+	const project = catalogueOf(NEWEST)[0];
 	const store = { d: STORE_EN, asOf: ymd(AS_OF), categories: [], names: {} };
 	for (const saved of [false, true]) {
 		const html = renderToStaticMarkup(createElement(StoreProvider, store,
@@ -102,7 +104,7 @@ test('the project save control labels both states and exposes its pressed state'
 });
 
 test('bundle downloads use the selected published release digest on the official host', () => {
-	const [release] = catalogueOf(NEWEST).plugins[0].releases;
+	const [release] = catalogueOf(NEWEST)[0].releases;
 	for (const sha256 of ['a'.repeat(64), 'b'.repeat(64)]) {
 		const selected = { ...release, entry: { ...release.entry, approval: { ...release.entry.approval, sha256 } } };
 		assert.equal(bundleUrl(selected), `https://plugins.calcitemc.com/blobs/${sha256}.calcite`);
@@ -141,7 +143,7 @@ test('WASM Sandboxed is available even on systems with a native build', () => {
 	assert.deepEqual(loadedBadges(everywhere), ['WASM Sandboxed', 'Safe Native Calx', 'Trusted Native']);
 	assert.deepEqual(runsOn(everywhere, 'WASM Sandboxed'), ['plugin.wasm']);
 
-	const { plugins } = catalogueOf(NEWEST);
+	const plugins = catalogueOf(NEWEST);
 	const latest = plugins[0].releases[0];
 	const project = { ...plugins[0], releases: [{ ...latest, entry: everywhere }, ...plugins[0].releases.slice(1)] };
 	const none = new Set<string>();
@@ -231,15 +233,14 @@ test('reading the listings follows every page, and they are as of the signed ind
 	await assert.rejects(readListings(async () => ({ error: 'unavailable' })));
 });
 
-test('each ID is one project, with ports under Mod Ports', async () => {
+test('each ID is one project, and a port knows it is one', async () => {
 	const { projects } = await catalogue(fake().get);
 	const ids = new Set(RELEASES.map((r) => r.id));
-	assert.equal(projects.plugins.length + projects.ports.length, ids.size);
-	assert.ok(projects.ports.length > 0);
-	assert.ok(projects.ports.every((p) => p.tab === 'ports' && p.releases[0].entry.port));
-	assert.ok(projects.plugins.every((p) => p.tab === 'plugins' && !p.releases[0].entry.port));
+	assert.equal(projects.length, ids.size);
+	for (const tab of ['plugins', 'ports']) assert.ok(projects.some((p) => p.tab === tab), tab);
+	assert.ok(projects.every((p) => (p.tab === 'ports') === !!p.releases[0].entry.port));
 	assert.deepEqual(catalogueOf([...NEWEST, ...NEWEST]), catalogueOf(NEWEST), 'an ID twice is still one project');
-	const ferry = projects.plugins.find((p) => p.id === 'pillowferry');
+	const ferry = projects.find((p) => p.id === 'pillowferry');
 	assert.ok(ferry);
 	const newest = NEWEST.find((l) => l.id === 'pillowferry');
 	assert.ok(newest);
@@ -257,14 +258,13 @@ test('project names escape hidden characters without changing the signed entry',
 test('the visitor locale selects each field independently before display and search', async () => {
 	const release = { ...NEWEST[0], description: '# Default', translations: { ja: { name: '茶畑', summary: '急須' }, es: { description: '# Español' } } };
 	const get: Get = async (path) => path === '/listings' ? { listings: [release] } : { releases: [release] };
-	const tab = release.entry.port ? 'ports' : 'plugins';
 	const { projects } = await catalogue(get, 'ja');
-	assert.equal(projects[tab][0].name, '茶畑');
-	assert.equal(rank(projects[tab], '急須', 'auto', () => [])[0].id, release.id);
-	const ja = await findProject(tab, release.id, get, 'ja');
+	assert.equal(projects[0].name, '茶畑');
+	assert.equal(rank(projects, '急須', 'auto', () => [])[0].id, release.id);
+	const ja = await findProject(release.id, get, 'ja');
 	assert.equal(ja?.listing.directory.summary, '急須');
 	assert.equal(ja?.listing.description, '# Default');
-	const es = await findProject(tab, release.id, get, 'es');
+	const es = await findProject(release.id, get, 'es');
 	assert.equal(es?.name, release.entry.name);
 	assert.equal(es?.listing.directory.summary, release.entry.summary);
 	assert.equal(es?.listing.description, '# Español');
@@ -272,17 +272,15 @@ test('the visitor locale selects each field independently before display and sea
 
 test('plugin metadata uses the visitor locale and falls back to the signed text', async () => {
 	const release = { ...NEWEST[0], translations: { ja: { name: '茶畑', summary: '急須' } } };
-	const tab = release.entry.port ? 'ports' : 'plugins';
 	const base = process.env.CALCITE_DIRECTORY_URL;
 	const fetch = globalThis.fetch;
 	process.env.CALCITE_DIRECTORY_URL = 'https://directory.example.invalid';
 	globalThis.fetch = (() => Promise.resolve(Response.json({ releases: [release] }))) as typeof fetch;
 	try {
-		const metadata = projectMetadata(tab);
-		const ja = await metadata({ params: Promise.resolve({ locale: 'ja', id: release.id }) });
+		const ja = await projectMetadata({ params: Promise.resolve({ locale: 'ja', id: release.id }) });
 		assert.match((ja.title as { absolute: string }).absolute, /^茶畑/);
 		assert.equal(ja.description, '急須');
-		const es = await metadata({ params: Promise.resolve({ locale: 'es', id: release.id }) });
+		const es = await projectMetadata({ params: Promise.resolve({ locale: 'es', id: release.id }) });
 		assert.ok((es.title as { absolute: string }).absolute.startsWith(release.entry.name));
 		assert.equal(es.description, release.entry.summary);
 	} finally {
@@ -294,7 +292,7 @@ test('plugin metadata uses the visitor locale and falls back to the signed text'
 
 test('a project page has every release, newest first, with its date and notes', async () => {
 	const { get } = fake();
-	const p = await findProject('plugins', 'pillowferry', get);
+	const p = await findProject('pillowferry', get);
 	assert.ok(p);
 	assert.deepEqual(
 		p.releases.map((r) => r.version),
@@ -304,9 +302,8 @@ test('a project page has every release, newest first, with its date and notes', 
 	assert.ok(p.releases[0].published > p.releases[2].published);
 	assert.equal(p.listing.license, 'MIT');
 	assert.equal(p.listing.directory.source, 'https://example.invalid/pillowferry');
-	assert.equal(await findProject('ports', 'pillowferry', get), undefined, 'a plugin is not under Mod Ports');
-	assert.ok(await findProject('ports', 'frostfolio', get));
-	assert.equal(await findProject('plugins', 'nosuchplugin', get), undefined);
+	assert.equal((await findProject('frostfolio', get))?.tab, 'ports');
+	assert.equal(await findProject('nosuchplugin', get), undefined);
 
 	const { get: counted, asked } = fake();
 	for (const bad of ['../admin', 'Upper', '', 'a/b', `a${'b'.repeat(64)}`]) assert.equal(await readReleases(counted, bad), null, bad);
@@ -391,13 +388,10 @@ test('what the directory sends is checked before a page shows it', () => {
 	for (const bad of ['//evil.invalid/x.png', '/\\evil', 'data:image/png;base64,AA', 'http://media.example.invalid/x.png', null]) assert.equal(imageSrc(bad), null, String(bad));
 });
 
-test('featured shelves come from the directory, by tab, without malformed ones', async () => {
+test('featured shelves come from the directory without malformed ones', async () => {
 	const { get } = fake();
 	assert.deepEqual(await readShelves(get), SHELVES);
-	assert.deepEqual(
-		(await featured('ports', get)).map((s) => s.id),
-		['ports-top', 'ports-picks'],
-	);
+	assert.deepEqual(await featured(get), SHELVES);
 	const { ja: _ja, ...title } = SHELVES[0].title;
 	void _ja;
 	assert.equal(shelfOf({ ...SHELVES[0], title }), null, 'a title missing a language');
@@ -426,14 +420,13 @@ test('shelves and events accept older titles and preserve Norwegian titles when 
 	assert.equal(eventOf({ ...JAM, title: invalid }), null);
 });
 
-test('the event comes from the directory, on its tab, from its first day to its last', async () => {
+test('the event comes from the directory, from its first day to its last', async () => {
 	const get: Get = async () => ({ shelves: [], event: JAM });
 	assert.deepEqual(await readEvent(get), JAM);
-	assert.equal((await currentEvent('plugins', '2026-12-01', get))?.placement, 'strip');
-	assert.ok(await currentEvent('plugins', '2026-12-14', get));
-	assert.equal(await currentEvent('plugins', '2026-11-30', get), null);
-	assert.equal(await currentEvent('plugins', '2026-12-15', get), null);
-	assert.equal(await currentEvent('ports', '2026-12-05', get), null);
+	assert.equal((await currentEvent('2026-12-01', get))?.placement, 'strip');
+	assert.ok(await currentEvent('2026-12-14', get));
+	assert.equal(await currentEvent('2026-11-30', get), null);
+	assert.equal(await currentEvent('2026-12-15', get), null);
 	assert.equal(await readEvent(async () => ({ shelves: [], event: null })), null);
 	assert.equal(await readEvent(null), null);
 	assert.equal(eventOf({ ...JAM, placement: 'banner' }), null);
@@ -444,7 +437,7 @@ test('the event comes from the directory, on its tab, from its first day to its 
 });
 
 test('an event tags its entries with its title, so the tag filter finds them', () => {
-	const { plugins } = catalogueOf(NEWEST);
+	const plugins = catalogueOf(NEWEST);
 	const tagged = withEvent(plugins, ['pillowferry'], 'Winter Plugin Jam');
 	assert.deepEqual(
 		tagged.filter((p) => matches(p, { tag: 'Winter Plugin Jam' }, new Set())).map((p) => p.id),
@@ -461,9 +454,9 @@ test('event days read as one range', () => {
 test('without a directory address the store is empty, and with one it reads /api/v1', async () => {
 	assert.equal(directory(undefined), null);
 	assert.equal(directory('  '), null);
-	assert.deepEqual((await catalogue(null)).projects, { plugins: [], ports: [] });
-	assert.deepEqual(await featured('plugins', null), []);
-	assert.equal(await findProject('plugins', 'pillowferry', null), undefined);
+	assert.deepEqual((await catalogue(null)).projects, []);
+	assert.deepEqual(await featured(null), []);
+	assert.equal(await findProject('pillowferry', null), undefined);
 
 	const real = globalThis.fetch;
 	const seen: string[] = [];
@@ -508,7 +501,8 @@ test('directory reads retry a transient failure without treating it as an empty 
 });
 
 test('filters, search and order', () => {
-	const { plugins, ports } = catalogueOf(NEWEST);
+	const all = catalogueOf(NEWEST);
+	const [plugins, ports] = (['plugins', 'ports'] as const).map((tab) => all.filter((p) => p.tab === tab));
 	const none = new Set<string>();
 	const words = () => [];
 	assert.ok(plugins.every((p) => matches(p, {}, none)));
@@ -570,8 +564,7 @@ test('a publisher page is read by account, and only that account', async () => {
 });
 
 test('creators group the catalogue by publisher, most downloaded first', () => {
-	const { plugins, ports } = catalogueOf(NEWEST);
-	const all = [...plugins, ...ports];
+	const all = catalogueOf(NEWEST);
 	const creators = creatorsOf(all);
 	assert.equal(
 		creators.reduce((n, c) => n + c.projects.length, 0),
@@ -607,16 +600,17 @@ test('a newly issued creator key starts masked with reveal and copy controls', (
 	assert.match(html, />Copy<\/button>/);
 });
 
-test('plugins, mod ports and creators have the same browse tabs without counts', () => {
+test('the store has one list of projects and one of creators, without counts', () => {
 	const store = { d: STORE_EN, asOf: ymd(AS_OF), categories: [], names: {} };
 	const render = (content: React.ReactNode) => renderToStaticMarkup(createElement(StoreProvider, store, content));
-	for (const tab of ['plugins', 'ports', 'creators'] as const) {
+	for (const tab of ['plugins', 'creators'] as const) {
 		const nav = render(createElement(StoreTabs, { current: tab }));
 		const active = tab === 'plugins' ? '/plugins' : `/plugins/${tab}`;
 		assert.match(nav, /^<nav class="tabs"/);
 		assert.match(nav, new RegExp(`<a(?=[^>]*aria-current="page")(?=[^>]*href="${active}")[^>]*>`));
 		assert.equal(nav.match(/aria-current/g)?.length, 1);
-		assert.match(nav, />Plugins<\/a>.*>Mod Ports<\/a>.*>Creators<\/a>/);
+		assert.match(nav, />Plugins<\/a>.*>Creators<\/a>/);
+		assert.doesNotMatch(nav, /Mod ports/i);
 		assert.doesNotMatch(nav, /<small|target="_blank"/);
 		// a page inside a list marks the list, not itself
 		assert.match(render(createElement(StoreTabs, { current: tab, inside: true })), new RegExp(`<a(?=[^>]*aria-current="true")(?=[^>]*href="${active}")[^>]*>`));
@@ -627,13 +621,55 @@ test('plugins, mod ports and creators have the same browse tabs without counts',
 	}
 	const catalogued = catalogueOf(NEWEST);
 	for (const tab of ['plugins', 'ports'] as const) {
-		const html = render(createElement(Shop, { tab, projects: catalogued[tab], shelves: [], event: null }));
+		const html = render(createElement(Shop, { tab, projects: catalogued, shelves: [], event: null }));
 		const tools = html.match(/<div class="tools">.*?<div class="layouts"/)?.[0] ?? '';
 		assert.match(tools, /<h2>Browse<\/h2>/);
 		assert.match(tools, /class="toggle saved-filter"/);
 		assert.doesNotMatch(tools.replace(/<[^>]*>/g, ' '), /\d/);
 		// the Filters button comes before the filters it opens
 		assert.ok(html.indexOf('class="toggle filters"') < html.indexOf('id="store-filters"'), html);
+	}
+});
+
+test('the browse page has every project, and the type filter narrows it to plugins or mod ports', () => {
+	const projects = catalogueOf(NEWEST);
+	const store = { d: STORE_EN, asOf: ymd(AS_OF), categories: [], names: {} };
+	const event = eventOf({ ...JAM, starts: '2026-12-01', ends: '2026-12-31' });
+	const render = (tab: 'plugins' | 'ports') => renderToStaticMarkup(createElement(StoreProvider, store, createElement(Shop, { tab, projects, shelves: SHELVES, event })));
+	const cards = (html: string) => html.match(/<article class="product">.*?<\/article>/g) ?? [];
+	const ports = projects.filter((p) => p.tab === 'ports');
+
+	const all = render('plugins');
+	assert.equal(cards(all).length, projects.length);
+	assert.equal(cards(all).filter((c) => c.includes('<span class="port-tag">Mod port</span>')).length, ports.length);
+	for (const p of projects) assert.ok(all.includes(`href="/plugins/${p.id}"`), p.id);
+	assert.match(all, new RegExp(`<legend>Type</legend><button type="button" aria-pressed="false"><span>Plugins</span><span class="n">${projects.length - ports.length}</span></button><button type="button" aria-pressed="false"><span>Mod ports</span><span class="n">${ports.length}</span>`));
+	assert.ok(all.includes('class="campaign strip"') && !all.includes('class="chip"'));
+
+	const only = render('ports');
+	assert.equal(cards(only).length, ports.length);
+	assert.match(only, /<h1 class="sr-only">Mod ports<\/h1>/);
+	assert.match(only, /aria-pressed="true"><span>Mod ports<\/span>/);
+	assert.match(only, /class="chip" aria-label="Remove Type: Mod ports"/);
+	assert.ok(only.includes(`Search ${ports.length} mod ports`));
+	assert.ok(only.includes('id="featured"') && !only.includes('class="campaign'), 'the shelves of mod ports, without the event for plugins');
+	// both sections' shelves are on the page with everything
+	const shelves = (html: string) => html.match(/<div class="shelves">.*?<\/div>/)?.[0].match(/<button/g)?.length;
+	assert.equal(shelves(all), SHELVES.length);
+	assert.equal(shelves(only), SHELVES.filter((s) => s.tab === 'ports').length);
+	assert.deepEqual(projects.filter((p) => matches(p, { type: 'plugins' }, new Set())), projects.filter((p) => p.tab === 'plugins'));
+});
+
+test("a port's page has its tag, the original mod and who made it, in every language", () => {
+	const port = catalogueOf(NEWEST).find((p) => p.id === 'frostfolio')!;
+	const { upstream, authors } = port.releases[0].entry.port!;
+	for (const locale of LOCALES) {
+		const d = getStoreDict(locale);
+		const html = renderToStaticMarkup(createElement(StoreProvider, { d, categories: [] }, createElement(AppRouterContext.Provider, { value: {} as never }, createElement(ProjectPage, { project: port, publisher: null, description: null }))));
+		const head = html.match(/<header.*?<\/header>/)?.[0] ?? '';
+		assert.match(head, new RegExp(`<a class="port-tag" href="/plugins/ports">${d.port.tag}</a>`), locale);
+		assert.ok(head.includes(upstream) && head.includes(authors.join(', ')), locale);
+		assert.ok(!head.includes('{'), locale);
 	}
 });
 
@@ -644,8 +680,7 @@ test('a store page marks the list it is, or the one it belongs to', () => {
 	};
 	assert.deepEqual(at('/plugins'), ['plugins', false]);
 	assert.deepEqual(at('/plugins/teacup'), ['plugins', true]);
-	assert.deepEqual(at('/plugins/ports'), ['ports', false]);
-	assert.deepEqual(at('/plugins/ports/teacup'), ['ports', true]);
+	assert.deepEqual(at('/plugins/ports'), ['plugins', false]);
 	assert.deepEqual(at('/plugins/creators'), ['creators', false]);
 	assert.deepEqual(at('/plugins/creators/github/4242'), ['creators', true]);
 	assert.deepEqual(at('/plugins/studio'), [undefined, false]);
@@ -670,7 +705,8 @@ test('the Store account menu and Studio link to Admin only for an admin session'
 });
 
 test('a creator page shows the profile as text, with tabs only when there are both kinds', () => {
-	const { plugins, ports } = catalogueOf(NEWEST);
+	const all = catalogueOf(NEWEST);
+	const [plugins, ports] = (['plugins', 'ports'] as const).map((tab) => all.filter((p) => p.tab === tab));
 	const render = (projects: Project[], record: unknown) => {
 		const publisher = publisherOf(record);
 		assert.ok(publisher);
@@ -699,8 +735,8 @@ test('a creator page shows the profile as text, with tabs only when there are bo
 });
 
 test('the creators list marks who is verified, in every language', () => {
-	const { plugins, ports } = catalogueOf(NEWEST);
-	const creators = creatorsOf([...plugins, ...ports]);
+	const all = catalogueOf(NEWEST);
+	const creators = creatorsOf(all);
 	assert.ok(creators.length > 1);
 	for (const locale of LOCALES) {
 		const d = getStoreDict(locale);

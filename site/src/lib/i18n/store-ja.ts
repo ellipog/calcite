@@ -25,7 +25,7 @@ export const STORE_JA: StoreDict = {
 		layout: 'レイアウト',
 		layouts: { list: 'リスト', grid: 'グリッド' },
 		all: 'すべて',
-		facets: { category: 'カテゴリ', tag: 'タグ', mc: 'Minecraft バージョン', trust: '信頼', target: 'プラットフォーム' },
+		facets: { type: '種類', category: 'カテゴリ', tag: 'タグ', mc: 'Minecraft バージョン', trust: '信頼', target: 'プラットフォーム' },
 		remove: '{label}: {value} を外す',
 		clear: '絞り込みを解除',
 		projects: 'プロジェクト',
@@ -38,7 +38,7 @@ export const STORE_JA: StoreDict = {
 	},
 	card: { downloads: 'ダウンロード数', save: '保存', saved: '保存済み', unsave: '保存を解除', saveNamed: '{name} を保存', more: 'ほか {n} 件', less: '閉じる' },
 	clients: { vanilla: 'バニラクライアント' },
-	port: { unofficial: '非公式', confirmed: '公式と確認済み' },
+	port: { tag: 'Mod 移植', unofficial: '非公式', confirmed: '公式と確認済み' },
 	byline: '{name} のプラグインと Mod 移植。',
 	badges: { 'WASM Sandboxed': 'WASM サンドボックス', 'Safe Native Calx': '安全なネイティブ Calx', 'Trusted Native': '信頼済みネイティブ', 'Verified CI Build': '検証済み CI ビルド' },
 	page: {
@@ -63,6 +63,7 @@ export const STORE_JA: StoreDict = {
 		dependencies: '依存関係: {list}',
 		noClientInstall: 'クライアントへの導入は不要',
 		original: '元のプロジェクト',
+		originalBy: '元の Mod: {name}（作者: {authors}）',
 		onHost: '{host} の {name}',
 		authors: '作者',
 		maintainers: '移植のメンテナー',
@@ -129,6 +130,7 @@ export const STORE_JA: StoreDict = {
 		whole_world: 'どの呼び出しからでもすべてのプレイヤー、ブロック、エンティティに届く',
 		data_folder: 'Java 版で使っていたフォルダーなど、plugins 内の 1 つのフォルダーを読み書きする',
 		hold_tick: '一度に最大 5 秒サーバーを待たせることがある',
+		web: 'このマシンのプログラムのウェブページをサーバーのアドレスで公開する',
 		live: '自身のメモリを保持したまま動き、ワールド、エンティティ、プレイヤーを即座に読み取り、変更する',
 	},
 	targets: {
@@ -386,7 +388,7 @@ export const STORE_JA: StoreDict = {
 			frame: '動画が {w} × {h} を超えています',
 		},
 		fields: {
-			kind: '種類',
+			kind: 'Mod の移植',
 			id: 'プラグイン ID',
 			name: '名前',
 			category: 'カテゴリ',

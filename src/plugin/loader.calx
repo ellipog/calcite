@@ -29,12 +29,12 @@ module plugin.loader
 import chat.component.{Component}
 import chat.language.{Language}
 import plugin.abi_v1.{EVENT_PLAYER_LEVEL_CHANGE, CALL_KIND_DIALOG, CAP_WHOLE_WORLD, SCOPE_SERVER, CAP_DATA_FOLDER, FEATURE_DATA_FOLDER}
-import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, FRAME_DIRECTION_CLOSED, TRANSLATE_FLAG_CONNECTION_HEAP, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_MANAGEMENT_RPC, FEATURE_RAW_PACKETS, FEATURE_RESOURCE_PACKS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_LIVE, SCOPE_NET, event_info, scope_bit}
+import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, FRAME_DIRECTION_CLOSED, TRANSLATE_FLAG_CONNECTION_HEAP, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_MANAGEMENT_RPC, FEATURE_RAW_PACKETS, FEATURE_RESOURCE_PACKS, FEATURE_MODDED_CLIENTS, FEATURE_WEB, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_LIVE, SCOPE_NET, event_info, scope_bit}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_PLUGIN_EVENTS, FEATURE_PROVIDERS, PLUGIN_EVENT_BASE, HANDLE_INVENTORY, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
 import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_RPC, CALL_KIND_TASK, CtxToken, DIRECTION_SERVERBOUND, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
 import plugin.abi_v1.{BlockPos, EVENT_BLOCK_BREAK_CHECK}
 import plugin.abi_v1.{EVENT_BLOCK_PHYSICS, EVENT_BLOCK_PLACE, EVENT_BREW, EVENT_BREW_START, EVENT_ITEM_CONSUMED, EVENT_ITEM_DROP, EVENT_ITEM_PICKUP, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TELEPORT, EVENT_PLAYER_USE_ITEM, EVENT_REDSTONE_CHANGE}
-import plugin.abi_v1.{EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD}
+import plugin.abi_v1.{EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_ENTITY_REMOVE}
 import plugin.abi_v1.{EVENT_PLUGIN_DISABLED, EVENT_PLUGIN_ENABLED}
 import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_COMMAND_PREPROCESS, EVENT_CONFIGURATION_START, EVENT_CRAFT_ITEM, EVENT_DATAPACK_RELOAD, EVENT_INVENTORY_CLICK, EVENT_PLAYER_CHAT, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_LOGIN, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING}
 import plugin.abi_v1.{EVENT_PRE_AUTH, EVENT_RESOURCE_PACK_STATUS, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_STATUS_PING, EVENT_TICK_END, EVENT_TICK_START, EVENT_VIRTUAL_INTERACT, EVENT_WEATHER_CHANGE}
@@ -91,6 +91,7 @@ import protocol.wire.{DecodeError, Reader, Writer}
 import plugin.act_service.{MAX_ACT_JOURNAL, decode as decode_act_journal, encode as encode_act_journal}
 import plugin.registries.{PluginRegistries, entry_handle}
 import plugin.packs.{FOLDER as PACKS_FOLDER, Pack as PublishedPack, pack_address, read_base}
+import plugin.web.{Place as WebPlace, Route}
 import plugin.reload.{MOST_NATIVE_RELOADS, copy_library, forget_copy, lock_run, prune_copies, prune_folders, run_name}
 import plugin.rpc_methods.{RpcMethod}
 import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, FEATURE_FEATURE_TYPES, FEATURE_WORLDGEN, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, valid_log_level}
@@ -155,6 +156,9 @@ pub struct Settings {
     pub cache: String = "cache/plugins"
     /// `plugin-resource-pack-url`, for the addresses of the resource packs the game's port serves.
     pub pack_url: String = String()
+    /// `plugin-web`, whether plugins may have web pages, and where those are (CAL-2732).
+    pub web: bool = true
+    pub web_place: WebPlace = WebPlace {}
     /// Where fault reports go.
     pub reports: String = "crash-reports"
     /// `compile-source-plugins`, or `--dev`.
@@ -4124,6 +4128,9 @@ pub struct PluginHost {
     /// if its call succeeded, for the server to set at the end of the step that made them
     /// (CAL-2200).
     pub block_writes: List<BlockWrite> = List<BlockWrite>()
+    /// How long the chain of `entity_spawn` handlers is that the server is carrying out something at the
+    /// end of, as `EntityOrder.chain`; 0 where it isn't (CAL-2896).
+    pub spawn_chain: u32 = 0
     // The time plugins with `hold_tick` have held this tick up, and how each has (CAL-2839).
     held_ns: u64 = 0
     // What that was when the hang guard last heard from the server, till the next tick starts.
@@ -4296,6 +4303,8 @@ fn seal_safe_event(event: u32) -> bool {
         EVENT_INVENTORY_CLICK | EVENT_CRAFT_ITEM => true,
         EVENT_CHUNK_LOAD | EVENT_CHUNK_UNLOAD => true,
         EVENT_TICK_START | EVENT_TICK_END => true,
+        // What went as entities ticked is told once they have (CAL-2896).
+        EVENT_ENTITY_REMOVE => true,
         EVENT_WEATHER_CHANGE | EVENT_DATAPACK_RELOAD | EVENT_SERVER_STARTED | EVENT_SERVER_STOPPING | EVENT_AUTOSAVE | EVENT_PLUGIN_ENABLED | EVENT_PLUGIN_DISABLED | EVENT_WORLD_RESTORE_RESULT => true,
         EVENT_WORLD_STATE_CHANGE | EVENT_GAME_RULE_CHANGE => true,
         _ => false,
@@ -4436,6 +4445,7 @@ impl PluginHost {
         var host = PluginHost { settings: settings, plugins: [], runtimes: runtimes, bindings: Bindings.empty(vanilla) }
         host.settings.replays = host.settings.replays or tape.tape_replays()
         host.settings.features |= (1u64 << FEATURE_CORE) | (1u64 << FEATURE_CUSTOM_REGISTRIES) | (1u64 << FEATURE_RAW_PACKETS) | (1u64 << FEATURE_MODDED_CLIENTS) | (1u64 << FEATURE_PROVIDERS) | (1u64 << FEATURE_ASYNC_IO) | (1u64 << FEATURE_SERVICES) | (1u64 << FEATURE_PLUGIN_EVENTS) | (1u64 << FEATURE_VIRTUAL) | (1u64 << FEATURE_MANAGEMENT_RPC) | (1u64 << FEATURE_RESOURCE_PACKS) | (1u64 << FEATURE_LIVE) | (1u64 << FEATURE_DATA_FOLDER)
+        if host.settings.web { host.settings.features |= 1u64 << FEATURE_WEB }
         let (found, unreadable) = discover(host.settings.dir.copy())
         if before_packs and not found.is_empty() {
             host.bindings = Bindings.empty(some(Shared(Registries { builtin: builtin_registries(), synced: [] })))
@@ -6528,6 +6538,37 @@ impl PluginHost {
         return writes
     }
 
+    /// How many block writes and entity orders wait, for `chain_asked`.
+    pub fn asked_so_far(self) -> (usize, usize) {
+        return (self.block_writes.len(), self.entity_orders.len())
+    }
+
+    /// Those past `before`, which handlers of `entity_spawn` asked for just now, one further along the
+    /// chain than what brought the entity about (CAL-2896).
+    pub fn chain_asked(mut self, before: (usize, usize)) {
+        let chain = self.spawn_chain + 1
+        for i in before.0..self.block_writes.len() { self.block_writes[i].chain = chain }
+        for i in before.1..self.entity_orders.len() { self.entity_orders[i].chain = chain }
+    }
+
+    /// `chain_asked` of what other events' handlers asked for as something at the end of a chain was
+    /// carried out, so a handler can't go on in one tick by way of another event. Nothing outside one.
+    pub fn chain_rest(mut self) {
+        if self.spawn_chain == 0 { return }
+        for i in 0..self.block_writes.len() {
+            if self.block_writes[i].chain == 0 { self.block_writes[i].chain = self.spawn_chain + 1 }
+        }
+        for i in 0..self.entity_orders.len() {
+            if self.entity_orders[i].chain == 0 { self.entity_orders[i].chain = self.spawn_chain + 1 }
+        }
+    }
+
+    /// Whether the plugin `id` is enabled.
+    pub fn runs(self, id: String) -> bool {
+        let i = self.find(id.copy()) else return false
+        return self.plugins[i].enabled
+    }
+
     // Lends the next call the blocks and entity orders of those before it that the server hasn't
     // made yet (CAL-2839), and shows it the players where the barrier will move them. The server
     // makes the rest once the calls it's making together are done.
@@ -7162,7 +7203,10 @@ impl PluginHost {
                     }
                 }
                 self.bindings.event = some(EventCall { cancelled: outcome.cancelled, writable: info.cancellable and cancellable and not observe, event: event, mutable: not observe and notice == none, global: scope == SCOPE_GLOBAL, break_frame: frame.copy(), fixed: fixed.copy(), inventory: snapshot, inventory_writable: live_inventory and not observe, entity: entity })
-                let out = self.call(plugin, String(info.name), scope, budget, CALL_KIND_EVENT, target, call_input, tick_limited: tick_limited)
+                // One that can cancel it is asked however late the tick is, or what it would refuse
+                // happens (CAL-3388, D2716).
+                let refuses = info.cancellable and cancellable and not observe
+                let out = self.call(plugin, String(info.name), scope, budget, CALL_KIND_EVENT, target, call_input, tick_limited: tick_limited and not refuses)
                 self.bindings.event = none
                 if chunk != none {
                     if let services = mut self.services { services.value.end_chunk_event() }
@@ -7958,6 +8002,7 @@ impl PluginHost {
         if not self.settings.pack_url.is_empty() {
             if let ok(base) = read_base(self.settings.pack_url.copy()) { services.io.packs.base = some(base) }
         }
+        services.web.place = self.settings.web_place.copy()
         if let l = self.language { services.language = l.copy() }
         services.player_files = tape.player_file_tape()
         services.folders.tape = tape.data_folder_tape()
@@ -8707,6 +8752,33 @@ impl PluginHost {
             if let base = s.value.io.packs.base { return base.path.copy() }
         }
         return String("/")
+    }
+
+    /// The web pages' routes, and how many times those have changed (CAL-2732).
+    pub fn web_routes(self) -> List<Route> {
+        let s = self.services else return []
+        return s.value.web.all()
+    }
+
+    pub fn web_changes(self) -> u64 {
+        let s = self.services else return 0
+        return s.value.web.changes
+    }
+
+    /// Whether a plugin has a web page.
+    pub fn has_web(self) -> bool {
+        let s = self.services else return false
+        return not s.value.web.is_empty()
+    }
+
+    /// Has requests under `path` go to `address` for the plugin `demo`, or no longer where that's
+    /// empty, as `web_route` does.
+    pub fn route_for_test(mut self, path: str, address: String) {
+        if self.services == none {
+            var tape = LiveInputs {}
+            self.open_services(mut tape)
+        }
+        if let s = mut self.services { _ = s.value.web.set("demo", path, address) }
     }
 
     // --- Routed calls' verdicts (CAL-1760) ---------------------------------------------------------
