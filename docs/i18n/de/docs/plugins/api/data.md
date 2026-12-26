@@ -7,7 +7,7 @@ description: Daten für einzelne Spieler, Entitäten, Chunks, Welten oder den ge
 
 Von tools/gen_plugin_abi.calx aus plugins/api/v1/calcite_v1.toml generiert. Nicht bearbeiten.
 
-Vom Host verwaltete NBT-Datensätze pro Spieler, Entität, Chunk, Welt oder globaler Instanz. Sie werden zusammen mit der Welt und im Wiederherstellungsjournal gespeichert (D36).
+Vom Host verwaltete NBT-Datensätze pro Spieler, Entität, Chunk, Welt oder globaler Instanz. Sie werden zusammen mit der Welt und im Rettungsjournal gespeichert (D36).
 
 ## data_read
 
@@ -32,7 +32,7 @@ Ergebnis: `bytes`. Der Datensatz als NBT-Compound. Das Ergebnis ist leer, wenn n
 
 ## data_write
 
-Schreibt einen Datensatz. Er wird bei der automatischen Speicherung der Welt mitgespeichert und im Wiederherstellungsjournal protokolliert.
+Schreibt einen Datensatz. Er wird bei der automatischen Speicherung der Welt mitgespeichert und im Rettungsjournal protokolliert.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
