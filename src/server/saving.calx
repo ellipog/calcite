@@ -148,7 +148,7 @@ enum Ask {
     First(FirstLevel)
     Live(Save, u64)
     Open(JournalSetup, LiveJournal?)
-    Snapshot(u64, u64, List<Save>, List<Save>, u64?)
+    Snapshot(u64, u64, List<Save>, List<Save>, u64?, Instant)
     Base(u64)
     StopGate(u64)
     Clean(bool, (Tag, List<Identifier>)?)
@@ -283,13 +283,15 @@ impl Unasked {
 }
 
 // A record of a provider's, staged for the journal's next batch, with the tick it's of where that
-// isn't the batch's, and whether an IO thread handed it over.
+// isn't the batch's, when it was taken, which only a store with a journal of its own is told, and whether an
+// IO thread handed it over.
 struct Staged {
     dimension: String
     kind: RecordKind
     pos: ChunkPos
     contents: Contents
     tick: u64?
+    taken: Instant? = none
     handed: bool = false
     // A newer save of the record couldn't be made, or was lost, so the record isn't saved once this one is.
     outdated: bool = false
@@ -869,14 +871,14 @@ impl Saver {
                     }
                     held.push_last((Ask.Live(save, t), journaled, entry_idx))
                 },
-                Ask.Snapshot(t, seq, saves, live, entity_tick) => {
+                Ask.Snapshot(t, seq, saves, live, entity_tick, taken) => {
                     for s in saves {
                         let saved_tick = match s {
                             Save.Entities(_, _, _) => entity_tick,
                             Save.EntitiesSnap(_, _, _) => entity_tick,
                             _ => none,
                         }
-                        if self.provider_entry(s, saved_tick) {
+                        if self.provider_entry(s, saved_tick, taken) {
                             continue
                         }
                         if let e = self.entry(s, saved_tick ?? t) {
@@ -895,7 +897,7 @@ impl Saver {
                     if seq > entity_seq {
                         entity_seq = seq
                     }
-                    held.push_last((Ask.Snapshot(t, seq, [], [], none), false, none))
+                    held.push_last((Ask.Snapshot(t, seq, [], [], none, taken), false, none))
                     // Process the attached files as ordinary saves, in order, before
                     // any later request (including a crash-keeper barrier).
                     var files = live
@@ -1869,8 +1871,9 @@ impl Saver {
 
     // A chunk's, an entity chunk's or a point-of-interest chunk's snapshot of a dimension a provider
     // keeps, for the provider: staged for the batch where the saver's journal has the provider's
-    // records too, else saved now. Whether it's one.
-    fn provider_entry(mut self, save: Save, tick: u64?) -> bool {
+    // records too, else saved now. Whether it's one. The batch was taken at `batch_taken`, but its chunks may
+    // have been some ticks before.
+    fn provider_entry(mut self, save: Save, tick: u64?, batch_taken: Instant) -> bool {
         let (folder, kind, pos) = match save {
             Save.Chunk(folder, pos, _) => (folder.copy(), RecordKind.Chunk, pos),
             Save.Entities(folder, pos, _) => (folder.copy(), RecordKind.Entities, pos),
@@ -1881,8 +1884,11 @@ impl Saver {
         let dimension = storage_dimension(folder)
         if not self.providers.contains(dimension) { return false }
         self.batch_of.insert(dimension.copy())
+        var taken: Instant? = some(batch_taken)
         if let Save.Chunk(_, _, whole) = save {
+            taken = none
             if let w = whole {
+                taken = w.taken
                 if not w.half_made() {
                     if not self.by_level.contains(dimension) { self.by_level.insert(dimension.copy(), OpenHashSet<i64>()) }
                     self.by_level[dimension].insert(pos.pack())
@@ -1910,11 +1916,11 @@ impl Saver {
         self.outdated_aside.remove(key)
         if let its = mut self.unasked.find(dimension) { _ = its.take(key) }
         if self.providers[dimension].shared_journal {
-            self.provider_staged.insert(key, Staged { dimension: dimension.copy(), kind: kind, pos: pos, contents: contents, tick: tick })
+            self.provider_staged.insert(key, Staged { dimension: dimension.copy(), kind: kind, pos: pos, contents: contents, tick: tick, taken: taken })
             return true
         }
         self.provider_direct_bytes += contents.size()
-        self.provider_direct.insert(key, Staged { dimension: dimension.copy(), kind: kind, pos: pos, contents: contents, tick: tick })
+        self.provider_direct.insert(key, Staged { dimension: dimension.copy(), kind: kind, pos: pos, contents: contents, tick: tick, taken: taken })
         if self.provider_direct.len() >= MUTATE_BATCH_MAX or self.provider_direct_bytes >= u64(MUTATE_BATCH_BYTES) { self.flush_direct_providers() }
         return true
     }
@@ -1928,31 +1934,31 @@ impl Saver {
         var keys = List<String>()
         for (key, _) in self.provider_direct { keys.push(key.copy()) }
         keys.sort()
-        var groups = Map<String, (String, RecordKind, List<String>, List<(ChunkPos, Contents)>, List<u64?>)>()
+        var groups = Map<String, (String, RecordKind, List<String>, List<(ChunkPos, Contents)>, List<(u64?, Instant?)>)>()
         var group_order = List<String>()
         for key in keys {
             let staged = self.provider_direct.remove(key) else continue
             if staged.outdated { outdated.insert(key.copy()) }
             let gkey = "{staged.dimension}\n{staged.kind.folder()}"
             if let existing = groups.remove(gkey) {
-                let (dim, kind, gkeys_in, items_in, ticks_in) = existing
+                let (dim, kind, gkeys_in, items_in, when_in) = existing
                 var gkeys = gkeys_in
                 var items = items_in
-                var ticks = ticks_in
+                var when = when_in
                 gkeys.push(key.copy())
                 items.push((staged.pos, staged.contents))
-                ticks.push(staged.tick)
-                groups.insert(gkey, (dim, kind, gkeys, items, ticks))
+                when.push((staged.tick, staged.taken))
+                groups.insert(gkey, (dim, kind, gkeys, items, when))
             } else {
                 group_order.push(gkey.copy())
-                groups.insert(gkey, (staged.dimension, staged.kind, [key.copy()], [(staged.pos, staged.contents)], [staged.tick]))
+                groups.insert(gkey, (staged.dimension, staged.kind, [key.copy()], [(staged.pos, staged.contents)], [(staged.tick, staged.taken)]))
             }
         }
         for gkey in group_order {
-            let (dimension, kind, gkeys, items, ticks) = groups.remove(gkey) else continue
+            let (dimension, kind, gkeys, items, when) = groups.remove(gkey) else continue
             var results = List<Checkpointed>()
             if let provider = mut self.providers.find(dimension) {
-                results = provider.write_batch(kind, items, mut self.notes, ticks)
+                results = provider.write_batch(kind, items, mut self.notes, when.map(|w| w.1))
             }
             for i in 0..gkeys.len() {
                 let key = gkeys[i].copy()
@@ -1964,7 +1970,7 @@ impl Saver {
                         self.refused.push((dimension.copy(), kind, items[i].0))
                     },
                     Checkpointed.Unheard(why) => {
-                        self.keep_unasked(key, Staged { dimension: dimension.copy(), kind: kind, pos: items[i].0, contents: items[i].1.copy(), tick: ticks[i], outdated: outdated.contains(key) })
+                        self.keep_unasked(key, Staged { dimension: dimension.copy(), kind: kind, pos: items[i].0, contents: items[i].1.copy(), tick: when[i].0, taken: when[i].1, outdated: outdated.contains(key) })
                         self.not_saved(key, why, dimension)
                         self.refused.push((dimension.copy(), kind, items[i].0))
                     },
@@ -2926,7 +2932,7 @@ impl Saving {
             self.record_player_save(s, leaves)
         }
         self.pending += 1 + live.len()
-        self.to.send(Ask.Snapshot(tick, batch_seq, saves, live, entity_tick))
+        self.to.send(Ask.Snapshot(tick, batch_seq, saves, live, entity_tick, unsafe { Instant.now() }))
     }
 
     /// How the chunks of the region folder `key` are saved, for the journal's records of them
