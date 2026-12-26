@@ -1,0 +1,760 @@
+/// The order chunks are read in. Around what a player sees, vanilla holds chunks only for their starts,
+/// about twice as many as it sends, and nobody waits for those: they're read once the chunk readers have
+/// nearly done with the rest. And the server's thread can wait for one, with every player on the server.
+/// - One read for its starts waits while sixteen reads are out, and a whole one while sixty-four are. They
+///   go as the readers get through those, the whole ones first, each kind in the order asked.
+/// - One whose chunk comes into view is read once for both, and the server gets its starts first.
+/// - One the server's thread waits for goes at once, whether it's asked for before or after that, and
+///   before every other that no reader has taken yet.
+/// - One goes too where a chunk just read says it has a structure from there, as the server's thread soon
+///   looks at that structure's start.
+/// - The readers get as many as they may have before each region file that's written, and the server's
+///   thread waits for no region but the one that's being written.
+/// - One goes before what's asked to be saved of its chunk, and before new registries.
+/// - None goes while the files are sealed, and they go on once they aren't.
+/// - They go on between the region files that are synced for the rescue journal, too.
+/// - New registries wait for those that wait, and are told once the last is gone, also where that has
+///   nothing for a reader.
+/// - They all go in the order asked, none before another, in a recording and where the server's compared
+///   with vanilla, and none goes before another while the readers stop for new registries.
+/// - None goes any more once the files close, as nobody waits for it then, so a slow store doesn't hold
+///   up a stop, and none waits in a bulk pregeneration.
+/// - What a chunk read once for both comes to is what it comes to read twice, whatever's saved of it, with
+///   a generator and without.
+/// - A player who leaves the End waits for the chunk they respawn in, which goes before all others too.
+module test.chunk_read_order
+
+import json.tree.{parse}
+import nbt.snbt.{parse_compound}
+import pack.vanilla.{data_path, vanilla_data}
+import protocol.ids.{DATA_VERSION}
+import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand}
+import protocol.state.{State}
+import protocol.wire.{Writer}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import rig.registries.{load_vanilla}
+import server.chunk_jobs.{Ask, ChunkContext, ChunkJobs, Done, IoGenReader, IoState, Proto, Whole, Work, WorkerFence, open_io_state, step_io}
+import server.link.{Link}
+import server.log.{Entry}
+import server.play.{block_states}
+import std.crypto.{RsaKey}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Event, Net}
+import std.path.{join}
+import std.thread.{Task, sleep}
+import std.time.{Instant}
+import storage.chunk.{ChunkFormat, ChunkRest, PackedRest}
+import storage.region.{Compression}
+import storage.regions.{RegionStorage, encode_tag}
+import storage.store.{RecordKind, RecordStore, StoreId}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, named, one_player, open_server_on, packet, stopped}
+import world.chunk.{BlockStates, Chunk}
+import world.pos.{ChunkPos}
+import worldgen.flat_gen.{FlatGen}
+import worldgen.generator.{GenSetup}
+
+struct Readers {
+    net: Net
+    asks: Receiver<Ask>
+    to_asks: Sender<Ask>
+    work: Receiver<Work>
+    saves: Receiver<Work>
+    done: Receiver<Done>
+    gen: IoGenReader
+    state: IoState
+    dir: String
+}
+
+impl Readers {
+    fn new(synced: bool = true) -> Readers {
+        let dir = temp_dir()!
+        let regions = join(dir, "region")
+        make_dir_all(regions)!
+        let net = Net.new()!
+        let store = RecordStore.anvil(StoreId.of_folder(regions.copy()), RecordKind.Chunk, regions, synced)
+        let (state, asks, to_asks, work, saves, done, gen) = open_io_state(store, net.waker()!)
+        return Readers { net: net, asks: asks, to_asks: to_asks, work: work, saves: saves, done: done, gen: gen, state: state, dir: dir }
+    }
+
+    // One whose readers have sixteen reads out, the chunks at x 0 to 15 for their starts, and which
+    // was asked for those up to `to` too.
+    fn busy(to: i32, synced: bool = true) -> Readers {
+        var r = Readers.new(synced)
+        for x in 0..to { r.starts(x) }
+        check(r.handed(), "s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15", "the first reads")
+        return r
+    }
+
+    fn ask(mut self, ask: own Ask) {
+        self.to_asks.send(ask)
+    }
+
+    // Takes one step of the IO thread, then gives what the readers were handed, as `handed` does.
+    fn stepped(mut self) -> String {
+        assert(step_io(mut self.state, mut self.asks, false), "nothing was done")
+        return self.taken()
+    }
+
+    // Takes in everything asked, and leaves what the readers are handed for them to take.
+    fn untaken(mut self) {
+        while step_io(mut self.state, mut self.asks, false) {}
+    }
+
+    // Takes in everything asked, then gives what the readers were handed: "s3" for the starts of the
+    // chunk at x 3, "r3" for a read of it whole, "b3" for one that does for both, "n3" for its starts for
+    // the server's thread, which waits for those alone.
+    fn handed(mut self) -> String {
+        self.untaken()
+        return self.taken()
+    }
+
+    // What the readers were handed and hadn't taken.
+    fn taken(mut self) -> String {
+        var out = String()
+        while let w = self.work.next() {
+            let one = match w {
+                Work.Proto(pos, _, _, _) => "s{pos.x}",
+                Work.Read(pos, _, _, _, none) => "r{pos.x}",
+                Work.Read(pos, _, _, _, some(_)) => "b{pos.x}",
+                Work.ProtoNow(pos, _, _) => "n{pos.x}",
+                _ => String("other"),
+            }
+            if not out.is_empty() { out.push_str(" ") }
+            out.push_str(one)
+        }
+        return out
+    }
+
+    fn starts(mut self, x: i32) {
+        self.ask(Ask.Proto(at(x), true))
+    }
+
+    fn whole(mut self, x: i32) {
+        self.ask(Ask.Chunk(at(x), 0))
+    }
+
+    fn save(mut self, x: i32) {
+        let table = BlockStates.new(List<i32>(), List<i32>(), 1)
+        self.ask(Ask.Save(at(x), Whole { chunk: Shared(Chunk.new(table, 0, 1, 0)), rest: PackedRest.of(ChunkRest.empty(1)), light_on: false, last_update: 0, inhabited: 0, spawn_due: false }, none))
+    }
+
+    fn done_with(mut self, reads: usize) {
+        for _ in 0..reads { self.ask(Ask.ReadDone) }
+    }
+
+    // What the generator was told, but for what it was of what's written.
+    fn told_gen(mut self) -> String {
+        var out = List<String>()
+        while let e = self.gen.next_event() {
+            if not e.starts_with("written") { out.push(e) }
+        }
+        return out.join(" ")
+    }
+
+    fn finish(mut self) {
+        self.ask(Ask.Close)
+        _ = self.handed()
+        remove_dir_all(self.dir.copy())!
+    }
+}
+
+fn at(x: i32) -> ChunkPos {
+    return ChunkPos { x: x, z: 0 }
+}
+
+fn check(got: String, want: String, what: String) {
+    assert(got == want, "{what}: got \"{got}\", not \"{want}\"")
+}
+
+fn waits_for_players() {
+    var r = Readers.busy(20)
+    for x in 30..33 { r.whole(x) }
+    check(r.handed(), "r30 r31 r32", "a new player")
+    r.done_with(3)
+    check(r.handed(), "", "sixteen reads are still out")
+    r.done_with(1)
+    check(r.handed(), "s16", "a reader has room")
+    r.whole(33)
+    r.done_with(1)
+    check(r.handed(), "r33", "a chunk asked for as a read ends")
+    r.done_with(4)
+    check(r.handed(), "s17 s18 s19", "the readers are nearly done")
+    r.done_with(15)
+    check(r.handed(), "", "none waits any more")
+    r.starts(20)
+    check(r.handed(), "s20", "idle readers")
+    r.finish()
+}
+
+fn whole_ones_wait_behind_sixty_four() {
+    var r = Readers.busy(17)
+    for x in 100..150 { r.whole(x) }
+    r.untaken()
+    r.whole(150)
+    let first = r.handed()
+    assert(first.starts_with("r100 r101 ") and first.ends_with(" r146 r147"), "forty-eight more: {first}")
+    r.done_with(1)
+    check(r.handed(), "r148", "one read is done")
+    r.whole(151)
+    r.done_with(1)
+    check(r.handed(), "r149", "one asked for as a read ends goes behind those that wait")
+    r.whole(150)
+    check(r.handed(), "r150", "the first of two asks for a chunk goes as the second comes")
+    r.done_with(64)
+    check(r.handed(), "r150 r151 s16", "the whole ones first")
+    r.finish()
+}
+
+fn goes_before_what_no_reader_has_taken() {
+    var r = Readers.busy(18)
+    for x in 30..34 { r.whole(x) }
+    r.untaken()
+    r.ask(Ask.ChunkWait([at(32).pack(), at(17).pack(), at(40).pack()]))
+    r.untaken()
+    r.whole(34)
+    r.whole(40)
+    let now = Receiver<Proto>()
+    r.ask(Ask.ProtoNow(at(50), now.sender()))
+    check(r.handed(), "r32 s17 r40 n50 r30 r31 r33 r34", "what the server's thread waits for")
+    // A worker that ends has its place among the reads.
+    r.ask(Ask.ChunkWait([]))
+    r.whole(35)
+    r.ask(Ask.Retire(1, 0))
+    r.untaken()
+    r.ask(Ask.ProtoNow(at(51), now.sender()))
+    check(r.handed(), "r35 other n51", "one worker ends")
+    r.finish()
+}
+
+fn goes_soon_for_a_structure() {
+    var r = Readers.busy(20)
+    r.untaken()
+    r.ask(Ask.StartsSoon([at(18).pack(), at(3).pack(), at(16).pack()]))
+    check(r.handed(), "s18 s16", "a chunk just read has structures from two that wait")
+    r.done_with(18)
+    check(r.handed(), "s17 s19", "the rest, in order and once")
+    r.finish()
+}
+
+fn go_on_between_regions_written() {
+    var r = Readers.busy(16)
+    for x in 100..150 { r.whole(x) }
+    _ = r.handed()
+    for x in 1..5 { r.state.write(at(x * 32), some([0, 0, 0, 5, 2, 1, 2, 3, 4])) }
+    unsafe { sleep(1050000000) }
+    r.done_with(1)
+    r.whole(150)
+    check(r.stepped(), "r148", "as the first region is written")
+    assert(r.state.writes.len() == 3, "{r.state.writes.len()} regions left after the first")
+    r.done_with(1)
+    check(r.stepped(), "", "what was asked as it was written is taken in")
+    check(r.stepped(), "r149", "as the second region is written")
+    assert(r.state.writes.len() == 2, "{r.state.writes.len()} regions left after the second")
+    r.ask(Ask.ChunkWait([at(200).pack()]))
+    r.whole(200)
+    check(r.stepped(), "r200", "the server's thread waits for it")
+    let now = Receiver<Proto>()
+    r.ask(Ask.ProtoNow(at(201), now.sender()))
+    check(r.stepped(), "n201", "and for this one's starts")
+    assert(r.state.writes.len() == 2, "{r.state.writes.len()} regions left while the server's thread waited")
+    r.finish()
+}
+
+// The server's thread often waits for one chunk after the other, and each would wait for a region begun
+// since the last.
+fn no_region_goes_between_the_servers_waits() {
+    var r = Readers.new()
+    for x in 1..5 { r.state.write(at(x * 32), some([0, 0, 0, 5, 2, 1, 2, 3, 4])) }
+    for x in [200, 201] {
+        r.ask(Ask.ChunkWait([at(x).pack()]))
+        r.whole(x)
+        check(r.handed(), "r{x}", "the server's thread waits for it")
+        r.done_with(1)
+        r.ask(Ask.ChunkWait([]))
+        check(r.handed(), "", "it has it")
+        assert(r.state.writes.len() == 4, "{r.state.writes.len()} regions left right after a wait of the server's thread")
+    }
+    r.ask(Ask.ChunkWait([at(202).pack()]))
+    r.untaken()
+    unsafe { sleep(1050000000) }
+    check(r.stepped(), "", "a region is written after a second")
+    assert(r.state.writes.len() == 3, "{r.state.writes.len()} regions left after a second")
+    r.ask(Ask.ChunkWait([]))
+    r.untaken()
+    unsafe { sleep(25000000) }
+    r.untaken()
+    assert(r.state.writes.len() == 0, "{r.state.writes.len()} regions left once the server's thread waits no more")
+    r.finish()
+}
+
+struct AskLater {
+    to: Sender<Ask>
+    reply: Sender<Proto>
+}
+
+impl Task for AskLater {
+    fn run(own self) {
+        unsafe { sleep(50000000) }
+        var to = self.to
+        to.send(Ask.ProtoNow(at(200), self.reply))
+    }
+}
+
+// The IO thread sleeps as the server's thread asks for a chunk's starts and waits for them.
+fn no_region_goes_right_after_a_read_that_wakes_it() {
+    var r = Readers.new()
+    let now = Receiver<Proto>()
+    _ = unsafe { Thread.spawn(AskLater { to: r.to_asks.share(), reply: now.sender() }) }
+    assert(step_io(mut r.state, mut r.asks, true), "nothing was done")
+    check(r.taken(), "n200", "the server's thread waits for its starts")
+    r.state.write(at(32), some([0, 0, 0, 5, 2, 1, 2, 3, 4]))
+    r.untaken()
+    assert(r.state.writes.len() == 1, "a region was written right after a read the server's thread waits for")
+    unsafe { sleep(25000000) }
+    r.untaken()
+    assert(r.state.writes.len() == 0, "the region wasn't written later")
+    r.finish()
+}
+
+fn go_on_between_regions_synced() {
+    var r = Readers.busy(16, false)
+    for x in 100..150 { r.whole(x) }
+    _ = r.handed()
+    for x in 1..5 { r.state.write(at(x * 32), some([0, 0, 0, 5, 2, 1, 2, 3, 4])) }
+    var synced = Receiver<bool>()
+    r.ask(Ask.FlushUpTo(0, synced.sender()))
+    check(r.stepped(), "", "the regions are written")
+    r.done_with(1)
+    check(r.stepped(), "r148", "as the first region is synced")
+    r.done_with(1)
+    check(r.stepped(), "r149", "as the second region is synced")
+    assert(synced.next() == none, "all regions were synced already")
+    r.untaken()
+    assert(synced.next() == some(true), "the regions weren't synced")
+    r.finish()
+}
+
+// The last read that waits is of a chunk that isn't saved, which the generator makes, so no reader says
+// it's done with it.
+fn new_registries_wait_for_them() {
+    for how in ["on its own", "for a structure", "for the server's thread"] {
+        var r = Readers.busy(17)
+        r.state.has_gen = true
+        r.ask(Ask.ProbeRegistry(1, 7))
+        check(r.handed(), "", "{how}: a read waits")
+        check(r.told_gen(), "", "{how}: while reads are out")
+        match how {
+            "for a structure" => r.ask(Ask.StartsSoon([at(16).pack()])),
+            "for the server's thread" => r.ask(Ask.ChunkWait([at(16).pack()])),
+            _ => {},
+        }
+        r.done_with(16)
+        check(r.handed(), "", how)
+        check(r.told_gen(), "proto:16,0 probed", how)
+        r.finish()
+    }
+    // As a region's written, before that's done.
+    var r = Readers.busy(16)
+    for x in 100..148 { r.whole(x) }
+    r.state.has_gen = true
+    r.ask(Ask.Chunk(at(16), 5))
+    r.ask(Ask.ProbeRegistry(1, 7))
+    _ = r.handed()
+    check(r.told_gen(), "", "while sixty-four reads are out")
+    for x in 1..3 { r.state.write(at(x * 32), some([0, 0, 0, 5, 2, 1, 2, 3, 4])) }
+    unsafe { sleep(1050000000) }
+    r.done_with(64)
+    check(r.stepped(), "", "as a region is written")
+    assert(r.state.writes.is_empty(), "{r.state.writes.len()} regions left")
+    check(r.told_gen(), "make:16,0:5 probed", "as a region is written")
+    r.finish()
+}
+
+fn goes_in_the_order_asked() {
+    var r = Readers.new()
+    r.state.asked_order = true
+    for x in 0..18 { r.starts(x) }
+    r.whole(30)
+    let now = Receiver<Proto>()
+    r.ask(Ask.ProtoNow(at(50), now.sender()))
+    check(r.handed(), "s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 r30 n50", "a recording")
+    r.finish()
+}
+
+// The readers could take every fence while the IO thread looks for the reads to go behind another.
+fn none_goes_before_another_with_a_fence_out() {
+    var r = Readers.new()
+    let ready = Receiver<bool>()
+    r.ask(Ask.FenceWorkers(1, 1, 0, WorkerFence { ready: ready.sender(), resume: Receiver<(Shared<ChunkContext>, Sender<bool>)>() }))
+    check(r.handed(), "other", "a reader takes the fence")
+    r.whole(1)
+    r.untaken()
+    let now = Receiver<Proto>()
+    r.ask(Ask.ProtoNow(at(2), now.sender()))
+    check(r.handed(), "r1 n2", "one the server's thread waits for")
+    r.finish()
+}
+
+fn an_unsaved_chunk_goes_to_the_generator() {
+    var r = Readers.busy(17)
+    r.state.has_gen = true
+    r.untaken()
+    r.ask(Ask.Chunk(at(16), 5))
+    check(r.handed(), "", "nothing for a reader")
+    check(r.told_gen(), "proto:16,0 make:16,0:5", "its starts, then the chunk")
+    r.finish()
+}
+
+fn is_read_once_with_its_chunk() {
+    // None of these is saved, and a chunk that isn't has nothing to read for its starts, so the saved
+    // ones are held to be written.
+    var r = Readers.busy(16)
+    for x in 16..19 {
+        r.state.write(at(x), some([0, 0, 0, 5, 2, 1, 2, 3, 4]))
+        r.starts(x)
+    }
+    check(r.handed(), "", "a full queue")
+    r.whole(17)
+    check(r.handed(), "b17", "a chunk that comes into view")
+    r.whole(20)
+    check(r.handed(), "r20", "one that wasn't asked for before")
+    r.done_with(18)
+    check(r.handed(), "s16 s18", "the rest, in order and once")
+    r.starts(19)
+    r.whole(19)
+    check(r.handed(), "s19 r19", "one that doesn't wait")
+    r.finish()
+}
+
+fn goes_when_the_server_waits() {
+    var r = Readers.busy(20)
+    r.ask(Ask.ChunkWait([at(18).pack(), at(21).pack()]))
+    check(r.handed(), "s18", "the server's thread waits for one that waits")
+    r.starts(20)
+    r.starts(21)
+    check(r.handed(), "s21", "and for one asked for after")
+    r.ask(Ask.ChunkWait([]))
+    r.starts(22)
+    check(r.handed(), "", "the server's thread goes on")
+    r.done_with(18)
+    check(r.handed(), "s16 s17 s19 s20 s22", "the rest, in order and once")
+    r.finish()
+}
+
+fn goes_before_its_save() {
+    var r = Readers.busy(18)
+    r.save(17)
+    check(r.handed(), "s17", "its chunk is to be saved")
+    r.starts(17)
+    r.done_with(3)
+    check(r.handed(), "s16", "one asked for while that's encoded")
+    r.ask(Ask.Saved(at(17), 1, 0, none))
+    check(r.handed(), "s17", "once it is")
+    r.finish()
+}
+
+fn waits_while_sealed() {
+    var r = Readers.busy(18)
+    let sealed = Receiver<bool>()
+    r.ask(Ask.Seal(sealed.sender()))
+    r.done_with(16)
+    check(r.handed(), "", "while the files are another process's")
+    r.ask(Ask.ChunkWait([at(17).pack()]))
+    check(r.handed(), "", "though the server's thread waits for one")
+    r.ask(Ask.Unseal)
+    check(r.handed(), "s17 s16", "once they aren't")
+    r.finish()
+}
+
+fn goes_no_more_as_the_files_close() {
+    var r = Readers.busy(18)
+    r.done_with(16)
+    r.ask(Ask.Close)
+    check(r.handed(), "", "a stop")
+    r.finish()
+}
+
+fn waits_for_none_in_bulk() {
+    var r = Readers.busy(18)
+    r.ask(Ask.Bulk(true))
+    for x in 18..20 { r.starts(x) }
+    check(r.handed(), "s18 s19 s16 s17", "in a bulk pregeneration")
+    r.finish()
+}
+
+// --- What a chunk read once for both comes to ---
+
+const START: str = "\"minecraft:fortress\": \{id: \"minecraft:fortress\", ChunkX: 3, ChunkZ: 1, references: 2, Children: [\{id: \"NeBCr\", BB: [I;-16,0,-16,112,128,16], O: 0, GD: 0\}]\}"
+const STONE: str = "\{Y: 0b, block_states: \{palette: [\"minecraft:stone\"]\}, biomes: \{palette: [\"minecraft:plains\"]\}\}"
+const BELLS: str = "\{Y: 2b, block_states: \{palette: [\"minecraft:bell\"]\}, biomes: \{palette: [\"minecraft:plains\"]\}\}"
+
+// What's saved of a chunk, but for its version and place, and what that's to test.
+fn kinds_saved() -> List<(String, String)> {
+    let full = String("status: \"minecraft:full\"")
+    return [
+        ("{full}, sections: [{STONE}, {BELLS}], structures: \{starts: \{{START}\}, References: \{\}\}", String("a full chunk with a start and a bell")),
+        ("{full}, sections: [{STONE}], structures: \{starts: \{\}, References: \{\}\}", String("a full chunk with no start")),
+        ("{full}, sections: [{STONE}]", String("a full chunk that saves no structures")),
+        ("{full}, sections: [{STONE}], structures: \{starts: \{\"minecraft:fortress\": \{id: \"INVALID\"\}\}, References: \{\}\}", String("a full chunk whose start is none")),
+        ("{full}, sections: [{STONE}], structures: \{starts: \{\"minecraft:nowhere\": \{id: \"minecraft:nowhere\"\}, {START}\}, References: \{\}\}", String("a full chunk with a start of no structure there is")),
+        ("{full}, sections: [{STONE}], structures: \{starts: \{fortress: \{id: \"INVALID\"\}, {START}\}, References: \{\}\}", String("a full chunk with two starts of one structure")),
+        ("{full}, sections: [{STONE}], Heightmaps: \{MOTION_BLOCKING: [L;1L]\}, structures: \{starts: \{{START}\}, References: \{\}\}", String("a full chunk whose read logs something")),
+        ("status: \"minecraft:features\", sections: [{STONE}, {BELLS}], structures: \{starts: \{{START}\}, References: \{\}\}", String("a chunk saved part-way")),
+        ("status: \"minecraft:light\", isLightOn: 1b, sections: [{STONE}, {BELLS}], structures: \{starts: \{{START}\}, References: \{\}\}", String("a chunk saved lit but not full")),
+        (String("status: \"minecraft:structure_starts\", sections: [], structures: \{starts: \{\}, References: \{\}\}"), String("a chunk with its starts alone")),
+        (String("status: \"minecraft:empty\", sections: []"), String("a chunk without its starts")),
+    ]
+}
+
+fn full_id(name: String) -> Identifier {
+    if let c = name.find(":") { return Identifier { namespace: name[..c], path: name[c + 1..] } }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn context() -> ChunkContext {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) { r.add(full_id(e), none) }
+        builtin.push(r)
+    }
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    var structures = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/structure" }, false)
+    structures.add(Identifier { namespace: "minecraft", path: String("fortress") }, none)
+    let format = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin, world: [structures] })!
+    return ChunkContext { format: format, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }
+}
+
+// Vanilla's registries, and what makes a flat world without structures.
+fn flat_world() -> (ChunkContext, GenSetup) {
+    let regs = load_vanilla()!.registries
+    let table = block_states(regs)!
+    let blocks = regs.builtin[regs.find_builtin("block")!].copy()
+    let setup = GenSetup {
+        settings: "minecraft:overworld", seed: 1, structures: true, blocks: blocks.copy(), table: table.copy(),
+        fluids: regs.builtin[regs.find_builtin("fluid")!].copy(),
+        biomes: regs.synced[regs.find("worldgen/biome")!].copy(),
+        uncarvable: blocks.tag_values("uncarvable"),
+        source: some(parse(String(#"{"type":"minecraft:fixed","biome":"minecraft:plains"}"#))!),
+        flat: some(FlatGen { layers: [1, 1], overrides: some(parse("[]")!) }),
+    }
+    return (ChunkContext { format: ChunkFormat.new(regs)!, table: table, min_section: -4, sections: 24, sky_light: true }, setup)
+}
+
+fn told(proto: Proto, logged: List<Entry>) -> String {
+    // Saved with no `structures` or with none in it, it has no starts.
+    let starts = if let t = proto.starts { t.to_snbt() } else { String("\{\}") }
+    // Only the blocks points of interest are of are read for its starts.
+    let bell = if let c = proto.chunk { "{c.value.block(0, 32, 0)}" } else { String("no blocks") }
+    var lines = String()
+    for e in logged { lines.push_str("; {e.message}") }
+    return "started {proto.started}, made {proto.fresh}, sections {proto.listed}, starts {starts}, bell {bell}{lines}"
+}
+
+// What each of `chunks` comes to for its starts, which it was asked for, and whole too where `both`:
+// those come first then.
+fn come(jobs: mut ChunkJobs, net: Net, chunks: List<ChunkPos>, both: bool) -> List<String> {
+    var protos = Map<i64, String>()
+    var wholes = 0usize
+    var events = List<Event>()
+    let began = unsafe { Instant.now() }
+    while protos.len() < chunks.len() or (both and wholes < chunks.len()) {
+        var done = jobs.take_done()
+        while let d = done.pop_first() {
+            match d {
+                Done.Proto(pos, _, _, lines, proto) => {
+                    assert(not protos.contains(pos.pack()), "the starts of {pos.x}, {pos.z} came twice")
+                    protos.insert(pos.pack(), told(proto, lines))
+                },
+                Done.Chunk(pos, _, _, _, _) => {
+                    assert(protos.contains(pos.pack()), "the chunk {pos.x}, {pos.z} came before its starts")
+                    wholes += 1
+                },
+                _ => {},
+            }
+        }
+        assert(unsafe { Instant.now() }.nanos_since(began) < 60000000000, "only {protos.len()} starts and {wholes} chunks came of {chunks.len()}")
+        net.poll(5, mut events)
+    }
+    return chunks.map(|pos| protos[pos.pack()].copy())
+}
+
+// Closes `jobs`, whose generator, if it has one, saves what it holds first.
+fn close(jobs: mut ChunkJobs, net: Net) {
+    jobs.close()
+    var events = List<Event>()
+    let began = unsafe { Instant.now() }
+    loop {
+        var done = jobs.take_done()
+        while let d = done.pop_first() {
+            match d {
+                Done.Drained => jobs.close_io(),
+                Done.Closed(_, _) => return,
+                _ => {},
+            }
+        }
+        assert(unsafe { Instant.now() }.nanos_since(began) < 60000000000, "the jobs didn't close")
+        net.poll(5, mut events)
+    }
+}
+
+fn comes_to_the_same(ctx: ChunkContext, setup: GenSetup?) {
+    let dir = temp_dir()!
+    let regions = join(dir, "region")
+    make_dir_all(regions)!
+    // Sixteen for the readers to have first, then one of each kind and one that isn't saved.
+    var first = List<ChunkPos>()
+    var kinds = List<ChunkPos>()
+    var writes = List<(ChunkPos, List<u8>?)>()
+    let all = kinds_saved()
+    for x in 0..16 { first.push(at(x)) }
+    for i in 0..all.len() { kinds.push(ChunkPos { x: i32.wrap(i), z: 1 }) }
+    var chunks = first.copy()
+    chunks.extend(kinds)
+    for pos in chunks {
+        let what = if pos.z == 0 { all[1].0.copy() } else { all[usize.wrap(pos.x)].0.copy() }
+        let root = parse_compound("\{DataVersion: {DATA_VERSION}, xPos: {pos.x}, zPos: {pos.z}, {what}\}")!
+        writes.push((pos, some(encode_tag(root, Compression.Deflate))))
+    }
+    let unsaved = ChunkPos { x: 40, z: 40 }
+    kinds.push(unsaved)
+    chunks.push(unsaved)
+    var lines = List<Entry>()
+    var storage = RegionStorage.new(regions.copy(), false)
+    storage.write(writes, 0, mut lines)!
+    storage.close()!
+
+    let net = Net.new()!
+    var jobs = ChunkJobs.new(regions, ctx.copy(), setup.copy(), net.waker()!, 1, false)
+    for pos in kinds { jobs.ask_proto(pos, true) }
+    let alone = come(mut jobs, net, kinds, false)
+    assert(alone[0].contains("minecraft:nebcr") and not alone[0].contains("bell 0"), "a start and a bell weren't read: {alone[0]}")
+    // The IO thread takes these in together, so those past the sixteenth wait and are then asked for whole.
+    var go = jobs.stall_for_test() ?? panic("the IO thread hasn't started")
+    for pos in chunks { jobs.ask_proto(pos, true) }
+    for pos in chunks { jobs.ask_chunk(pos) }
+    go.send(true)
+    let together = come(mut jobs, net, chunks, true)
+    for i in 0..kinds.len() {
+        let what = if i < all.len() { all[i].1.copy() } else { String("a chunk that isn't saved") }
+        check(together[first.len() + i], alone[i], what)
+    }
+    close(mut jobs, net)
+    remove_dir_all(dir)!
+}
+
+// --- A server ---
+
+// A recording and a server compared with vanilla have their chunks read in the order asked.
+fn servers_say_the_order(v: Vanilla) {
+    for (what, records, compared) in [("a server", false, false), ("a recording", true, false), ("compared with vanilla", false, true)] {
+        var world = v.copy()
+        world.world.settings.rig_gate = compared
+        let net = Net.new()!
+        let server = open_server_on(world, if records { Link.record(net) } else { Link.live(net) }, "build/hostile/read_order_said", true)
+        var rig = Rig { net: net, server: server, port: 0, clients: [], now: 0, loud: false }
+        rig.console("forceload add 0 0")
+        rig.tick()
+        let io = rig.server.chunk_io_for_test(0) ?? panic("{what}: no thread reads chunks")
+        assert(io.asked_order == (records or compared), "{what}: reads go in the order asked: {io.asked_order}")
+        stopped(mut rig)
+    }
+}
+
+// Lets a chunk thread go on in a while.
+struct GoOn {
+    go: Sender<bool>
+}
+
+impl Task for GoOn {
+    fn run(own self) {
+        unsafe { sleep(1000000000) }
+        var go = self.go
+        go.send(true)
+    }
+}
+
+fn put_in_the_end(rig: mut Rig, player: usize, x: str) {
+    rig.console("execute in minecraft:the_end run tp Steve {x} 60 0.5")
+    rig.accept_pending(player)
+    rig.send(player, named("player_loaded", Writer.new()))
+    rig.tick_n(12)
+}
+
+fn leaves_the_end_first(v: Vanilla) {
+    let (made, steve) = one_player(v, RsaKey.generate(1024), "read_order_end", "Steve", true)
+    var rig = made
+    rig.console("gamerule respawn_radius 0")
+    rig.console("gamemode creative Steve")
+    rig.console("execute in minecraft:the_end run forceload add 80 -16 112 16")
+    rig.tick()
+    rig.console("execute in minecraft:the_end run fill 88 59 -2 98 59 2 minecraft:stone")
+    rig.console("execute in minecraft:the_end run setblock 92 60 0 minecraft:end_portal")
+    // The first way out shows the credits.
+    put_in_the_end(mut rig, steve, "92.5")
+    rig.send(steve, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    rig.tick()
+    rig.accept_pending(steve)
+    rig.send(steve, named("player_loaded", Writer.new()))
+    put_in_the_end(mut rig, steve, "95.5")
+    rig.console("execute in minecraft:overworld run setworldspawn 4000 -60 4000")
+    rig.tick()
+    // 256 chunks are asked for before the one they respawn in, and all wait till the server's thread does.
+    let stall = rig.server.stall_chunk_io_for_test(0) ?? panic("no thread reads the Overworld's chunks")
+    for command in ["execute in minecraft:overworld run forceload add -8000 -8000 -7745 -7745", "execute in minecraft:the_end run setblock 95 60 0 minecraft:end_portal"] {
+        rig.server.rcon(String(command))
+        _ = rig.server.rcon_reply()
+    }
+    _ = unsafe { Thread.spawn(GoOn { go: stall }) }
+    var ticks = 0
+    while not rig.server.chunk_full_for_test(0, 250, 250) {
+        assert(ticks < 10, "Steve didn't leave the End")
+        rig.now += 50000000
+        rig.server.tick(rig.now)
+        ticks += 1
+    }
+    var before = 0
+    for x in -500..-484 {
+        for z in -500..-484 {
+            if rig.server.chunk_full_for_test(0, x, z) { before += 1 }
+        }
+    }
+    assert(before < 100, "{before} of 256 chunks were read before the one Steve respawns in")
+    stopped(mut rig)
+}
+
+pub fn main() {
+    waits_for_players()
+    whole_ones_wait_behind_sixty_four()
+    goes_before_what_no_reader_has_taken()
+    goes_soon_for_a_structure()
+    go_on_between_regions_written()
+    no_region_goes_between_the_servers_waits()
+    no_region_goes_right_after_a_read_that_wakes_it()
+    go_on_between_regions_synced()
+    new_registries_wait_for_them()
+    goes_in_the_order_asked()
+    none_goes_before_another_with_a_fence_out()
+    an_unsaved_chunk_goes_to_the_generator()
+    is_read_once_with_its_chunk()
+    goes_when_the_server_waits()
+    goes_before_its_save()
+    waits_while_sealed()
+    goes_no_more_as_the_files_close()
+    waits_for_none_in_bulk()
+    comes_to_the_same(context(), none)
+    // Before the generator needs it, whose first read would log that it's downloaded.
+    var fetched = List<Entry>()
+    _ = vanilla_data(data_path(), mut fetched)!
+    let (vanilla, flat) = flat_world()
+    comes_to_the_same(vanilla, some(flat))
+    let v = load_vanilla_data()
+    servers_say_the_order(v)
+    leaves_the_end_first(v)
+    println("ok")
+}
