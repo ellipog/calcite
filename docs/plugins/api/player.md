@@ -1234,3 +1234,40 @@ int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* 
 | `by` | [`layout:Vec3`](types.md#vec3) | How far along each axis. |
 
 Returns 0 on success.
+
+## player_set_suffix
+
+Queues markup to show after a player's name as chat's sender and in the tab list, after what a team adds to the name. In the label above the head, which is a line of its own over the name, it follows the prefix. Teams and signed messages stay as they are. One plugin's suffix shows at a time: setting one replaces another plugin's. It lasts through a reload of the plugin, and goes when the player disconnects or the plugin is disabled.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 429 | 1.29 | global, region, server, live | `virtual` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_suffix(uint64_t ctx, uint64_t player, const uint8_t* suffix_ptr, size_t suffix_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Online player. |
+| `suffix` | `str` | Markup up to 256 bytes without control characters, or empty to clear your suffix. Another plugin's stays. |
+
+Returns 0 on success.
+
+## player_suffix
+
+Reads the suffix plugins gave a player, from the player snapshot. Does not include what a team adds after the name or look at queued writes.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 430 | 1.29 | global, region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Online player. |
+
+Result: `bytes`. The suffix as an NBT text component, or an empty text component if there is no suffix.

@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 Por padrão (`require-trusted-plugins=false`), qualquer capacidade conhecida listada em `plugin.toml` é concedida, a menos que esteja em `deny` em `plugins/capabilities.toml`. Quando um plugin recebe automaticamente capacidades elevadas (fora das 9 básicas e sem concessão explícita), o Calcite registra essas capacidades na inicialização.
 
-Defina `require-trusted-plugins=true` em `calcite.properties` para o modo estrito. No modo estrito, 9 das 32 capacidades são concedidas só por pedir e as outras 23 exigem que o operador as conceda em `plugins/capabilities.toml`, onde `deny` revoga uma capacidade:
+Defina `require-trusted-plugins=true` em `calcite.properties` para o modo estrito. No modo estrito, 9 das 33 capacidades são concedidas só por pedir e as outras 24 exigem que o operador as conceda em `plugins/capabilities.toml`, onde `deny` revoga uma capacidade:
 
 ```toml
 [plugins.notes]
@@ -49,7 +49,7 @@ Um plugin que pede uma capacidade que não recebe carrega mesmo assim. O console
 
 Quando as chamadas de um plugin em um tick já gastaram o orçamento de tick dele, as chamadas seguintes nesse tick são puladas, sem falha. Mensagens e tarefas que rodam uma vez não se perdem: elas [esperam o tick seguinte](tasks-and-messages.md#messages).
 
-O prazo do tick do servidor é independente do orçamento do plugin. Ele não vale para um comando dado no console ou por RCON, que é executado mesmo em um tick atrasado. Se o prazo interromper uma chamada antes que o plugin esgote seu orçamento, o servidor descarta os efeitos pendentes da chamada. A interrupção não conta como falha nem desativa o plugin, e a reprodução interrompe a chamada no ponto registrado.
+O prazo do tick do servidor é independente do orçamento do plugin. Ele não vale para um comando dado no console ou por RCON, que é executado mesmo em um tick atrasado. Se o prazo interromper uma chamada antes que o plugin esgote seu orçamento, o servidor descarta os efeitos pendentes da chamada. A interrupção não conta como falha nem desativa o plugin, e a reprodução interrompe a chamada no ponto registrado. Em um servidor que não dá conta, os plugins ainda têm o primeiro décimo de cada tick, 5 ms a 20 ticks por segundo. O prazo não vale para um handler de um evento que ele pode cancelar, que é chamado também em um tick atrasado, mas vale para um handler `Observe`. O orçamento do próprio plugin continua valendo: depois de gasto, os handlers dele são pulados e o que poderiam ter cancelado acontece, a menos que um pacote de um jogador o tenha causado.
 
 O operador define os padrões com `plugin-tick-budget-ms` (de 1 a 1000) e `plugin-worldgen-budget-ms` (de 1 a 60000) em `calcite.properties`, e os de um plugin em `plugins/capabilities.toml`, onde `tick-budget-ms` vai até 60000 e `worldgen-budget-ms` até 600000:
 

@@ -66,6 +66,8 @@ export interface ReleaseDetails {
 	revoked_reason: string | null;
 	/** Whether it was taken down, which also deleted its bundle. */
 	taken_down: boolean;
+	/** Whether its owner took it out of the store, rather than an admin. */
+	by_creator: boolean;
 }
 
 /** The longest reason the directory keeps with a revoke or takedown, in bytes. */

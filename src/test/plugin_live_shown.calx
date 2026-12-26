@@ -1,0 +1,223 @@
+/// Checks what clients are sent of a live instance's own entities where that has to wait. One that's
+/// spawned and ridden in one call comes before who sits on it (CAL-3327). Once its plugin is disabled,
+/// a client that has the mod isn't sent one that needs the plugin's own packet, one that hasn't gets
+/// the stand-in still (CAL-3140).
+module test.plugin_live_shown
+
+import plugin.abi_v1.{REGISTRY_ENTITY_TYPE}
+import protocol.common.{ClientboundCustomPayload}
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundAddEntity, ClientboundRemoveEntities, ClientboundSetPassengers, ServerboundClientTickEnd, ServerboundMovePlayerPos}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import std.bytes.{put_u32_le}
+import std.env.{variable}
+import test.support.hostile.{Rig, chunks_received, packet, stopped}
+import test.support.live_probe.{joined, lines, probe, probe_server, step, went}
+import test.support.plugin_fixture.{live_fixture, run_child}
+
+const ID: str = "probe"
+
+// What the client that knows the plugin's type numbers it, and what one that doesn't is shown.
+const CLIENT_KIND: i32 = 500
+const STAND_IN: i32 = 72
+
+const IMPORTS: str = "AbiError, Entity, LIVE_CALL_ENTITY_SEEN, LIVE_REMOVE_DISCARD, LiveEntityCall, Location, REGISTRY_ENTITY_TYPE"
+
+const CODE: str = #"
+import std.bytes.{u64_le}
+
+struct Probe {
+    last: u64 = 0
+    asked: i32 = 0
+    // What it does the next time it's asked: 1 has who's asked for ride the entity, 2 fails.
+    then: i32 = 0
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "crate", nbt("\{template:'minecraft:interaction',width:1f,height:1f\}"))
+}
+
+fn crate(ctx: LiveCtx, world: World, x: f64) -> Entity ! AbiError {
+    let e = try ctx.live_entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "probe:crate"), Location { x: x, y: -60.0, z: 5.5, yaw: 0.0f32, pitch: 0.0f32 }, [])
+    try ctx.live_entity_spawn_data(e, "probe:spawn", [], true)
+    return e
+}
+
+impl Probe {
+    fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        if what == LIVE_CALL_ENTITY_SEEN {
+            self.asked += 1
+            let next = self.then
+            self.then = 0
+            if next == 1 {
+                let who = try ctx.live_player(Player { raw: u64_le(input, 32) })
+                say(ctx, "on {try ctx.live_entity_ride(Entity { raw: who.entity }, some(Entity { raw: LiveEntityCall.read(input, 0).entity }), true)}")
+            }
+            if next == 2 { panic("broken") }
+            _ = abi.invocation_output(ctx.token, [u8.wrap(self.asked)])
+        }
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        let nobody: Entity? = none
+        let me = Entity { raw: (try ctx.live_player(player)).entity }
+        if n == 0 {
+            say(ctx, "{u32.wrap((try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "probe:crate")).raw)}")
+        } else if n == 1 or n == 2 {
+            let e = try crate(ctx, world, 3.5)
+            self.last = e.raw
+            say(ctx, "on {try ctx.live_entity_ride(me, some(e), true)}")
+            if n == 2 { say(ctx, "off {try ctx.live_entity_ride(me, nobody, false)}") }
+        } else if n == 3 {
+            _ = try ctx.live_entity_ride(me, nobody, false)
+            try ctx.live_entity_remove(Entity { raw: self.last }, LIVE_REMOVE_DISCARD)
+        } else if n == 5 or n == 6 {
+            self.last = (try crate(ctx, world, 3.5)).raw
+            self.then = n - 4
+        } else if n == 4 {
+            _ = try crate(ctx, world, 5.5)
+            panic("broken")
+        }
+    }
+}
+"#
+
+// What the player `client` was sent of the plugin's entities since it was last asked, in order, and
+// whether each seat was there for them before who sits on it.
+fn wire(rig: mut Rig, client: usize) -> String {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let raw = rig.clients[client].play_bytes.copy() ?? List<(i32, List<u8>)>()
+    rig.clients[client].play_bytes = some(List<(i32, List<u8>)>())
+    var there = Set<i32>()
+    var out = List<String>()
+    for (id, body) in raw {
+        let name = names[usize.wrap(id)].copy()
+        var r = Reader.new(body.copy())
+        if name == "custom_payload" {
+            let p = ClientboundCustomPayload.read(mut r)!
+            if p.channel.to_string() != "probe:spawn" { continue }
+            var q = Reader.new(p.payload.copy())
+            there.insert(q.varint()!)
+            out.push("own")
+        } else if name == "add_entity" {
+            let add = ClientboundAddEntity.read(mut r)!
+            var q = Reader.new(add.body.copy())
+            _ = q.i64()!
+            _ = q.i64()!
+            let kind = q.varint()!
+            if kind == CLIENT_KIND { out.push("plain") } else if kind == STAND_IN { out.push("stand-in") } else { continue }
+            there.insert(add.entity_id)
+        } else if name == "set_passengers" {
+            let p = ClientboundSetPassengers.read(mut r)!
+            out.push("{if there.contains(p.vehicle) { "" } else { "unknown " }}seat of {p.passengers.len()}")
+        } else if name == "remove_entities" {
+            for gone in ClientboundRemoveEntities.read(mut r)!.entity_ids {
+                if there.contains(gone) { out.push("gone") }
+                there.remove(gone)
+            }
+        }
+    }
+    return "[{out.join(", ")}]"
+}
+
+// Has clients number the plugin's type `kind` as theirs, where they have the mod.
+fn known(rig: mut Rig, kind: u32, knows: bool) {
+    var hooks = rig.server.driver.value!.host.bindings.net_hooks()
+    if knows {
+        var mapping = List<u8>()
+        put_u32_le(mut mapping, kind)
+        put_u32_le(mut mapping, u32.wrap(CLIENT_KIND))
+        assert(hooks.server_remap.set(REGISTRY_ENTITY_TYPE, mapping) == 0, "the type's number")
+    }
+    rig.server.set_net_hooks(hooks)
+}
+
+// Sends the player `client` to `x`, gives them the chunks there and has them move, as who they see
+// is looked at then.
+fn go(rig: mut Rig, client: usize, x: i32) {
+    let who = rig.clients[client].name.copy()
+    rig.console("tp {who} {x} -60 3")
+    rig.accept_pending(client)
+    for _ in 0..6 {
+        rig.tick_n(1)
+        rig.send(client, chunks_received())
+    }
+    rig.send(client, packet(ServerboundMovePlayerPos { x: f64(x), y: -60.0, z: 3.125, flags: 1u8 }, State.Play))
+    rig.send(client, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick_n(2)
+}
+
+pub fn main() {
+    let dir = variable("CALCITE_LIVE_SHOWN") else {
+        let built = live_fixture("shown", ID, probe(IMPORTS, CODE), "\"live\", \"registries\", \"modded_clients\"") else return
+        run_child("plugin_live_shown", "CALCITE_LIVE_SHOWN", built)
+        println("ok")
+        return
+    }
+    var rig = probe_server(dir, ID)
+    var got = List<String>()
+    let steve = joined(mut rig, "Steve")
+    let kind = u32.parse(step(mut rig, steve, 0)[0])!
+    known(mut rig, kind, true)
+    rig.clients[steve].play_bytes = some(List<(i32, List<u8>)>())
+
+    got.push("sat {step(mut rig, steve, 1)} {wire(mut rig, steve)}")
+    _ = step(mut rig, steve, 3)
+    rig.accept_pending(steve)
+    _ = wire(mut rig, steve)
+    got.push("sat and left {step(mut rig, steve, 2)} {wire(mut rig, steve)}")
+    _ = step(mut rig, steve, 3)
+    rig.tick_n(2)
+    _ = wire(mut rig, steve)
+
+    got.push("sat as it's seen {step(mut rig, steve, 5)} {wire(mut rig, steve)}")
+    _ = step(mut rig, steve, 3)
+    rig.tick_n(2)
+    _ = wire(mut rig, steve)
+    // One whose `entity_seen` fails is asked for again once the plugin's instance is up anew.
+    got.push("failed as it's seen {step(mut rig, steve, 6).len()} {wire(mut rig, steve)}")
+    rig.tick_n(2)
+    got.push("then {lines(mut rig)} {wire(mut rig, steve)}")
+
+    // The fifth fault disables it, in the call that spawns the last one.
+    for i in 0..4 {
+        let said = step(mut rig, steve, 4)
+        rig.tick_n(2)
+        got.push("fault {i} {said.len()} {lines(mut rig)} {wire(mut rig, steve)}")
+    }
+    go(mut rig, steve, 600)
+    _ = wire(mut rig, steve)
+    go(mut rig, steve, 2)
+    got.push("disabled, with the mod {lines(mut rig)} {wire(mut rig, steve)}")
+    go(mut rig, steve, 600)
+    known(mut rig, kind, false)
+    let alex = rig.join(String("Alex"))
+    rig.console("gamemode creative Alex")
+    go(mut rig, alex, 600)
+    rig.clients[alex].play_bytes = some(List<(i32, List<u8>)>())
+    go(mut rig, alex, 2)
+    got.push("disabled, without it {lines(mut rig)} {wire(mut rig, alex)}")
+    go(mut rig, alex, 600)
+    known(mut rig, kind, true)
+    go(mut rig, steve, 2)
+    _ = lines(mut rig)
+    got.push("disabled, with it again {wire(mut rig, steve)}")
+
+    stopped(mut rig)
+    went(got, [
+        "sat [on true] [own, seat of 1, seat of 1]",
+        "sat and left [on true, off true] [own]",
+        "sat as it's seen [on true] [own, seat of 1, seat of 1]",
+        "failed as it's seen 1 [own]",
+        "then [] []",
+        "fault 0 1 [] [own]",
+        "fault 1 1 [] [own]",
+        "fault 2 1 [] [own]",
+        "fault 3 1 [] []",
+        "disabled, with the mod [] []",
+        "disabled, without it [] [stand-in, stand-in, stand-in, stand-in, stand-in]",
+        "disabled, with it again []",
+    ])
+}

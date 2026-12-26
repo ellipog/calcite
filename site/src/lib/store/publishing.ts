@@ -41,5 +41,6 @@ export const MCP_TOOLS: readonly { name: string; required: readonly string[]; st
 	{ name: 'list_releases', required: [] },
 	{ name: 'get_release', required: ['sha256'] },
 	{ name: 'withdraw_release', required: ['sha256'] },
+	{ name: 'take_out_of_store', required: ['project'] },
 	{ name: 'list_events', required: [] },
 ];

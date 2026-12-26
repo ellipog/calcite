@@ -613,16 +613,16 @@ description: 插件 API 中的所有枚举和记录布局，包括它们的值�
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `natural` | 0 | 自然生成。 |
+| `natural` | 0 | 自然生成，包括灾厄巡逻队、幻翼、僵尸围城、猫和流浪商人。 |
 | `spawner` | 1 | 刷怪笼或试炼刷怪笼。 |
 | `spawn_egg` | 2 | 刷怪蛋。 |
-| `breeding` | 3 | 繁殖。 |
+| `breeding` | 3 | 繁殖、孵化，或潜影贝、悦灵的复制。 |
 | `command` | 4 | 命令。 |
 | `plugin` | 5 | 插件。 |
-| `chunk_generation` | 6 | 区块生成。 |
-| `structure` | 7 | 结构。 |
+| `chunk_generation` | 6 | 区块生成，包括其中的结构。 |
+| `structure` | 7 | 放置到世界中的结构，例如通过 `/place`。 |
 | `conversion` | 8 | 其他实体转化而来，例如僵尸村民被治愈。 |
-| `other` | 9 | 其他情况。 |
+| `other` | 9 | 其他情况，例如掉落物、弹射物、下落的方块、搭建的傀儡或袭击。 |
 
 ### WorldgenStage
 

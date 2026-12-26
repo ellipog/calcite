@@ -114,7 +114,7 @@ Calcite 根据服务器的操作系统和 CPU 精确匹配路径。要在同一�
 
 原生和 WASM 插件可使用 `player_join` 或全局 `tick_start`。成功回调中的更改会在游戏刻开始前依次生效。请使用事件或 `server_players` 提供的玩家句柄。每项临时设置只有最后写入的插件才能清除。
 
-- 申请 `virtual` 后，`player_set_prefix(player, "[Mod] ")` 可为签名聊天中的发送者名称和玩家列表中的名称添加前缀，并在头顶名称上方显示独立标签。签名正文和队伍规则不变。传入 `""` 即可清除。
+- 申请 `virtual` 后，`player_set_prefix(player, "[Mod] ")` 可为签名聊天中的发送者名称和玩家列表中的名称添加前缀，并在头顶名称上方显示独立标签。签名正文和队伍规则不变。传入 `""` 即可清除。`player_set_suffix(player, " *")` 在名称之后做同样的事，在标签中则紧跟在前缀之后。
 - 申请 `world_write` 后，用 `team_create("blue")` 和 `team_format("blue", 9, "[B] ", "!")` 创建并设置持久队伍。`player_set_team(player, "blue")` 会替换原队伍，传入 `""` 即可退队。`team_remove("blue")` 会删除队伍。颜色范围为 0 到 15，-1 表示重置。
 - 使用 `player_set_op_level` 须申请 `session_op`。仅有 `player_admin` 不够。设为 `require-trusted-plugins=true` 时，名为 `ranks` 的插件还需要在 `plugins/capabilities.toml` 的 `[plugins.ranks]` 下设置 `grant = ["session_op"]`。`player_set_op_level(player, 0)` 暂停管理员权限。等级 1 到 4 可授予执行命令的权限，某些命令能造成持久更改。调用 `player_clear_op_level(player)`、断开连接或卸载插件时，会恢复 `ops.json` 中的当前等级。临时等级不会保存。
 
@@ -124,6 +124,6 @@ Calcite 根据服务器的操作系统和 CPU 精确匹配路径。要在同一�
 
 用 `create_project` 创建私有草稿，编辑或上传前用 `get_project` 读取当前修订号。用 `upload_release` 发送 Base64 归档，或用 stdio 的 `upload_file` 指定 `.calcite` 文件名。通过 MCP 发送的归档最大为 50 MiB（52428800 字节），更大的归档请在 Creator Studio 上传。草稿不会保留插件 ID，也不会更改签名后的目录条目。
 
-用 `update_project` 修改条目名称、摘要、Markdown 描述、分类、标签、链接和各语言译文（`en`、`zh`、`ja`、`es`、`pt`、`nb`、`sv`）。在有版本获批之前，还可以把 `kind` 在 `plugin` 和 `port` 之间更改。`delete_project` 会删除你的草稿，并撤回该项目审核中的提交；有版本获批后，它只删除草稿。`withdraw_release` 按 `sha256` 撤回一个审核中的提交，之后可以再次提交同一个归档。如果你没有草稿，也没有版本获批，它的条目会保留为草稿。在 Creator Studio 中，用版本旁的**撤回**完成同样的操作，在有版本获批之前也可以用**移除项目**。版本的类型和分类来自归档，因此更改后请提交包含新 `plugin.toml` 的归档。用 `list_releases`、`get_release` 和 `list_events` 查看审核状态与反馈。只有商店管理员可以批准或发布版本。
+用 `update_project` 修改条目名称、摘要、Markdown 描述、分类、标签、链接和各语言译文（`en`、`zh`、`ja`、`es`、`pt`、`nb`、`sv`）。在有版本获批之前，还可以把 `kind` 在 `plugin` 和 `port` 之间更改。`delete_project` 会删除你的草稿，并撤回该项目审核中的提交；有版本获批后，它只删除草稿。`withdraw_release` 按 `sha256` 撤回一个审核中的提交，之后可以再次提交同一个归档。如果你没有草稿，也没有版本获批，它的条目会保留为草稿。在 Creator Studio 中，用版本旁的**撤回**完成同样的操作，在有版本获批之前也可以用**移除项目**。`take_out_of_store` 按 `sha256` 将一个已发布的版本移出商店；不提供 `sha256` 时，会移出整个插件，并撤回你为它提交的审核中的内容。除非把 `confirm` 设为 `true`，否则它不做任何更改，只说明会移出哪些版本、哪些插件需要它们，以及之后商店提供哪个版本。在 Creator Studio 中，使用版本旁或项目顶部的**移出商店**。已安装的服务器可以继续使用。此操作无法撤销，该版本号也不能再用于其他归档，但之后可以发布更高的版本。版本的类型和分类来自归档，因此更改后请提交包含新 `plugin.toml` 的归档。用 `list_releases`、`get_release` 和 `list_events` 查看审核状态与反馈。只有商店管理员可以批准或发布版本。
 
 首个版本获批后，用 `list_media` 查看媒体的摘要值和审核状态。用 `upload_media` 提交 `icon` 图标、`gallery` 图片或 `trailer` 视频，提供一个可直接访问、不重定向的公开 HTTPS `url`，或提供 `base64` 字符串。图片需要 `alt` 文本。媒体仍须审核，除非商店管理员已认证你的账号：已认证账号上传的版本和媒体会直接获批并发布。以 PNG 提交的像素画会按整数倍放大，保持清晰。新图标或视频获批后会替换旧文件。更换图库图片时先上传新图，再用 `delete_media` 删除旧图；图库已满时先删除一张。用 `order_media` 按摘要值调整图片顺序，用 `focus_media` 设置横幅裁剪位置。

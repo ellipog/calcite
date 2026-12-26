@@ -239,7 +239,7 @@ Et kall som får panikk eller bruker opp budsjettet, stoppes, og minnet til inst
 
 Et kall som returnerer en negativ status, er også en feil, men minnet frigjøres ikke: den samme instansen får `start`, `chunk_load` og resten igjen. Tøm derfor alt ved `start`, ellers er hver blokkentitet der to ganger. Det beste er å aldri returnere en negativ status. Logg feilen og returner 0, slik eksempelet gjør.
 
-Etter 5 feil på 60 sekunder [deaktiveres](capabilities-and-budgets.md#faults) pluginen til serveren startes på nytt. Instansen får da verken `save` eller `stop`, siden kallene ikke kjører lenger: det den ikke hadde skrevet i blokkentiteter, entiteter eller poster, går tapt. Blokkene blir stående og gjør ingenting.
+Etter 5 feil på 60 sekunder [deaktiveres](capabilities-and-budgets.md#faults) pluginen til serveren startes på nytt. Instansen får da verken `save` eller `stop`, siden kallene ikke kjører lenger: det den ikke hadde skrevet i blokkentiteter, entiteter eller poster, går tapt. Blokkene blir stående og gjør ingenting. Entitetene blir også stående, men de av en type som `live_entity_spawn_data` er brukt for, sendes ikke lenger til klienter som har moden, med mindre de har dem fra før eller innholdet ble gitt uten `when_seen` etter at entiteten ble lastet.
 
 ## Det en endring setter i gang {#what-a-change-sets-off}
 

@@ -73,11 +73,13 @@
 ///   is signed.
 /// - `GET /api/v1/uploads`: `{"uploads": [UPLOAD, ...], "next"}`, by SHA-256, the uploads the
 ///   store holds for the signed-in publisher, as `GET /api/v1/uploads/<sha256>` gives each, for
-///   the creator pages (CAL-1931).
+///   the creator pages (CAL-1931). The approved releases of the plugins they own are there too when
+///   another account uploaded them (CAL-3362), without the `feedback` that account got, its CI run
+///   and the notes and tag it sent.
 /// - `GET /api/v1/listings/<id>`: `{"as_of", "id", "releases": [LISTING, ...]}`, newest first.
 ///
-/// `GET /api/v1/admin/decisions` gives `{"decided": [DETAILS, ...]}`, the reviews decided last,
-/// newest first, and `GET /api/v1/admin/webhooks` gives `{"hooks": [HOOK, ...], "deliveries":
+/// `GET /api/v1/admin/decisions` gives `{"decided": [DETAILS, ...]}`, the reviews decided or
+/// withdrawn last, newest first, and `GET /api/v1/admin/webhooks` gives `{"hooks": [HOOK, ...], "deliveries":
 /// [DELIVERY, ...], "events": [EVENT, ...]}`, as `directory.webhooks` words them.
 ///
 /// `LISTING` is `{"id", "entry", "publisher": ACCOUNT, "order", "published": {VERSION: TIME},
@@ -93,14 +95,16 @@
 /// `pixels` is how wide it is in pixels of its own when it's pixel art, and null when it isn't.
 /// `DETAILS` is `REVIEW` with what an admin reviews it by: `{..., "size", "route", "ci", "entry",
 /// "notes", "publisher": ACCOUNT, "staged_at", "decided_by", "decided_at", "feedback", "official",
-/// "published_at", "revoked_at", "revoked_by", "revoked_reason", "taken_down", "release_notes",
+/// "published_at", "revoked_at", "revoked_by", "revoked_reason", "taken_down", "by_creator", "release_notes",
 /// "tag"}`, and `UPLOAD` is `REVIEW` with `{..., "feedback", "size", "route", "entry", "staged_at",
-/// "decided_at", "published_at", "revoked_at", "revoked_reason", "taken_down", "release_notes",
-/// "tag"}`, `DETAILS` without what only admins read.
+/// "decided_at", "published_at", "revoked_at", "revoked_reason", "taken_down", "by_creator", "another_owns",
+/// "release_notes", "tag"}`, `DETAILS` without what only admins read, and whether another account owns
+/// the plugin ID now: then only that one can take the release out.
 /// `route` is `manual`, `byo_ci` or `verified_ci`, `ci` the CI run it came from or null, `entry`
 /// the inspection's unsigned entry, `notes` the inspection's notes, `revoked_by` the admin who
-/// revoked it or took it down, `revoked_reason` their reason, `taken_down` whether it was taken
-/// down, `release_notes` and `tag` the release notes and Git tag its publisher sent with it, and
+/// revoked it or took it down, or the owner who took it out of the store, `revoked_reason` an admin's
+/// reason, `taken_down` whether it was taken down, `by_creator` whether its owner took it out
+/// (CAL-3353), `release_notes` and `tag` the release notes and Git tag its publisher sent with it, and
 /// the rest null until they apply. For admins, `publisher`, `decided_by` and `revoked_by` each add
 /// whether that account is `verified`, and the `login` it last signed in with, when the directory
 /// has one.
@@ -165,6 +169,10 @@
 ///   uploads of the ID in review are withdrawn with the draft, and their rejected ones leave their
 ///   lists (CAL-3352). Once they have a release of it approved, only the draft goes, answered
 ///   `{"removed": "draft"}`, or `approved` (409) when there's none.
+/// - `POST /api/v1/ids/<id>/removal/<sha256>` takes the approved release out of the store for good
+///   (CAL-3353), and `POST /api/v1/ids/<id>/removal` every one the ID has with its uploads in
+///   review, for the ID's owner, answered `{"removal": REMOVAL}`. A `GET` of either answers what the
+///   `POST` would do. `not_found` (404) when the ID is another's or nothing of it is left to take out.
 /// - `GET /api/v1/profile`, and `PUT` with the same: `{"profile": PROFILE}`, empty text before
 ///   one is set. A `PUT` is refused with `bad_request` (400) when a member isn't as `profile_in`
 ///   takes it, and `field_refusal` says which and why.
@@ -172,6 +180,12 @@
 ///   "login", "profile": PROFILE}`, the publisher's public page (CAL-1930), or `not_found` (404)
 ///   unless they own a plugin ID with a published release not revoked, so a profile is public
 ///   only once its publisher has a listing. `login` is the one they last signed in with, or null.
+///
+/// `REMOVAL` is `{"versions", "uploads", "needed_by", "offered"}`: the versions taken out and those in
+/// review that went with them, the plugins whose newest release needs one and can use none that's
+/// left, each `{"id", "name"}`, and the version the store offers then, or null. After a `POST` whose
+/// index couldn't be signed it has `"served": false` too: they're taken out, and the index served may
+/// list them until a signing works.
 ///
 /// `PROJECT` is the draft's fields with its `id`, its `revision`, and `updated`, when it last
 /// changed. `PROFILE` is `{"name", "bio", "website", "discord", "x"}`, each text.
@@ -206,7 +220,7 @@ import plugin.directory_canonical.{SAFE_INTEGER}
 import plugin.directory_handover.{ForcedReason, Owner, forced_reason}
 import plugin.directory_review.{Decision, Review}
 import directory.webhooks.{EventKind}
-import plugin.directory_store.{ACTIVITY_DAYS, DayCounts, FOCUS_MAX, HandoverPage, Listed, MediaRow, ReviewDetails, Source, route_name, source_named}
+import plugin.directory_store.{ACTIVITY_DAYS, DayCounts, FOCUS_MAX, HandoverPage, Listed, MediaRow, ReviewDetails, TakenOut, Source, route_name, source_named}
 import plugin.directory_listing.{FieldProblem, NOT_TEXT, characters, field_problem, link_problem, long_text, text_problem, unknown_field}
 import plugin.escape.{hidden}
 import plugin.manifest.{id_problem}
@@ -266,6 +280,9 @@ pub enum Route {
     Upload
     UploadState(String)
     WithdrawUpload(String)
+    /// `GET` and `POST /api/v1/ids/<id>/removal` and `/api/v1/ids/<id>/removal/<sha256>` (CAL-3353).
+    Removal(String, String?)
+    TakeOut(String, String?)
     Uploads
     /// `GET /api/v1/activity`, the signed-in publisher's (CAL-2310).
     Activity
@@ -350,6 +367,7 @@ impl Route {
             Route.RevokeCreatorKey(_) => true,
             Route.Upload => true,
             Route.WithdrawUpload(_) => true,
+            Route.TakeOut(_, _) => true,
             Route.SaveProject(_) => true,
             Route.RemoveProject(_) => true,
             Route.SetProfile => true,
@@ -537,6 +555,10 @@ fn target(method: String, path: String, callback: String) -> (Route, str)? {
                 Route.MediaTrailer(p1, digest)
             }
             return some((found, "GET, PUT, DELETE"))
+        }
+        if parts[2] == "removal" and (n == 3 or (n == 4 and canonical_digest(parts[3].copy()))) {
+            let digest: String? = if n == 4 { some(parts[3].copy()) } else { none }
+            return some((if method == "POST" { Route.TakeOut(p1, digest) } else { Route.Removal(p1, digest) }, "GET, POST"))
         }
         let rest = parts[2..].join("/")
         return match rest {
@@ -1157,6 +1179,8 @@ pub fn mine_json(d: ReviewDetails) -> Json {
     out.insert(String("revoked_at"), if let t = d.revoked_at { Json.Int(t) } else { Json.Null })
     out.insert(String("revoked_reason"), if let r = d.revoked_reason { Json.Str(r.copy()) } else { Json.Null })
     out.insert(String("taken_down"), Json.Bool(d.taken_down))
+    out.insert(String("by_creator"), Json.Bool(d.by_creator))
+    out.insert(String("another_owns"), Json.Bool(d.another_owns))
     said(mut out, d.submission.copy())
     return Json.Object(out)
 }
@@ -1168,6 +1192,25 @@ fn said(out: mut LinkedMap<String, Json>, submission: own Json?) {
         let text = (sent.get(String(name)) ?? Json.Null).as_str() ?? String()
         out.insert(String(key), if text.is_empty() { Json.Null } else { Json.Str(text) })
     }
+}
+
+/// What taking releases out of the store does, as `REMOVAL`, and whether the index served says so.
+pub fn taken_out_json(t: TakenOut, served: bool) -> Json {
+    let versions = |rs: List<Review>| Json.Array(rs.map(|r| Json.Str(r.version.copy())))
+    var needed: List<Json> = []
+    for (id, name) in t.needed_by {
+        var m = LinkedMap<String, Json>()
+        m.insert(String("id"), Json.Str(id.copy()))
+        m.insert(String("name"), Json.Str(name.copy()))
+        needed.push(Json.Object(m))
+    }
+    var out = LinkedMap<String, Json>()
+    out.insert(String("versions"), versions(t.releases))
+    out.insert(String("uploads"), versions(t.uploads))
+    out.insert(String("needed_by"), Json.Array(needed))
+    out.insert(String("offered"), if let v = t.offered { Json.Str(v.copy()) } else { Json.Null })
+    if not served { out.insert(String("served"), Json.Bool(false)) }
+    return Json.Object(out)
 }
 
 /// A review as `DETAILS`.
@@ -1195,6 +1238,7 @@ pub fn details_json(d: ReviewDetails) -> Json {
     out.insert(String("revoked_by"), if let o = d.revoked_by { account_json(o.copy()) } else { Json.Null })
     out.insert(String("revoked_reason"), if let r = d.revoked_reason { Json.Str(r.copy()) } else { Json.Null })
     out.insert(String("taken_down"), Json.Bool(d.taken_down))
+    out.insert(String("by_creator"), Json.Bool(d.by_creator))
     said(mut out, d.submission.copy())
     return Json.Object(out)
 }

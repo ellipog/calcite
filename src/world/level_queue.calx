@@ -7,12 +7,21 @@
 module world.level_queue
 
 import nbt.tag.{Tag}
-import plugin.host.{EntityOrder}
+import plugin.host.{EntityAction, EntityOrder}
 import world.pos.{BlockPos}
 import world.callbacks.{BlockAsk, HolderAsk}
 
 /// The last generation queued: what would be queued past it is skipped.
 pub const MAX_GENERATION: u32 = 512
+
+/// The longest chain of `entity_spawn` handlers, each asking for something that brings about the entity
+/// the next hears of: what a longer one asks for isn't done (CAL-2896).
+pub const MAX_SPAWN_CHAIN: u32 = 16
+
+/// The most entities of those that `entity_spawn` handlers spawned for entities they spawned that a level
+/// adds in a tick, and the most it keeps waiting; more aren't added (CAL-2896).
+pub const LATE_SPAWNS: usize = 256
+pub const MOST_LATE: usize = 4096
 
 /// A block a plugin's region call set in the level, which the level sets as vanilla's `setBlock`
 /// sets one with `flags`, the `BLOCK_UPDATE_*` bits, as the queue reaches it (CAL-2200, D2372).
@@ -29,6 +38,8 @@ pub struct PluginBlock {
     pub biomes: List<u32>? = none
     /// The plugin that set it.
     pub plugin: String = ""
+    /// Its place in a chain of `entity_spawn` handlers, as `EntityOrder.chain`.
+    pub chain: u32 = 0
 }
 
 /// What a level's queue holds.
@@ -43,9 +54,11 @@ pub enum QueueEntry {
     Holder(HolderAsk)
 }
 
-/// An entry of a level's queue, with its generation.
+/// An entry of a level's queue, with its generation, and its place in a chain of `entity_spawn`
+/// handlers, as `EntityOrder.chain`: its own, or that of what brought it about.
 pub struct Queued {
     pub generation: u32
+    pub chain: u32 = 0
     pub entry: QueueEntry
 }
 
@@ -55,12 +68,21 @@ pub struct LevelQueue {
     /// The generation what's queued now takes: 0 in a step, one past the entry the network is
     /// draining while it drains one.
     pub generation: u32 = 0
+    /// The place in a chain of `entity_spawn` handlers that what's queued now takes: that of the entry
+    /// the network is draining, else 0 (CAL-2896).
+    pub chain: u32 = 0
     /// How many entries were skipped past `MAX_GENERATION` since the network last logged it.
     pub skipped: u32 = 0
     /// How many of those were blocks plugins set, which the network logs apart (CAL-2200).
     pub skipped_sets: u32 = 0
     /// What `hold` keeps aside.
     held: List<Queued> = []
+    /// What `entity_spawn` handlers asked for of entities such handlers brought about, which waits for
+    /// the next tick, so each handler's own can't go on in this one without end (CAL-2896).
+    late: Deque<QueueEntry> = Deque<QueueEntry>()
+    /// How many of those were left out, past `MAX_SPAWN_CHAIN` or `MOST_LATE`, since the network last
+    /// logged it.
+    pub skipped_late: u32 = 0
 }
 
 impl LevelQueue {
@@ -77,11 +99,59 @@ impl LevelQueue {
     /// Queues `entry` at the back at the generation now, or counts it skipped past
     /// `MAX_GENERATION`.
     pub fn push(mut self, entry: own QueueEntry) {
+        let chain = self.chain
+        self.push_along(entry, chain)
+    }
+
+    // `push` of `entry` at its place `chain`.
+    fn push_along(mut self, entry: own QueueEntry, chain: u32) {
         if self.generation > MAX_GENERATION {
             if let QueueEntry.Set(_) = entry { self.skipped_sets += 1 } else { self.skipped += 1 }
             return
         }
-        self.entries.push_last(Queued { generation: self.generation, entry: entry })
+        self.entries.push_last(Queued { generation: self.generation, chain: chain, entry: entry })
+    }
+
+    /// Queues `entry`, which `take_late` gave, at its own place in its chain.
+    pub fn push_late(mut self, entry: own QueueEntry) {
+        let chain = match entry {
+            QueueEntry.Set(b) => b.chain,
+            QueueEntry.Entity(order) => order.chain,
+            _ => 0,
+        }
+        self.push_along(entry, chain)
+    }
+
+    /// Queues what a plugin asked for: now, or for the next tick where its `chain` is past 1, unless
+    /// that's too long or too much waits already (CAL-2896).
+    pub fn push_asked(mut self, entry: own QueueEntry, chain: u32) {
+        if chain <= 1 {
+            self.push_along(entry, chain)
+        } else if chain > MAX_SPAWN_CHAIN or self.late.len() >= MOST_LATE {
+            self.skipped_late += 1
+        } else {
+            self.late.push_last(entry)
+        }
+    }
+
+    /// Whether `release_late` has anything to queue.
+    pub fn has_late(self) -> bool {
+        return not self.late.is_empty()
+    }
+
+    /// What waited for this tick, taken off, in the order it was asked for, up to `LATE_SPAWNS` spawns.
+    /// The rest waits on.
+    pub fn take_late(mut self) -> List<QueueEntry> {
+        var due = List<QueueEntry>()
+        var spawns = 0usize
+        while spawns < LATE_SPAWNS {
+            let entry = self.late.pop_first() else break
+            if let QueueEntry.Entity(order) = entry {
+                if let EntityAction.Spawn(_) = order.action { spawns += 1 }
+            }
+            due.push(entry)
+        }
+        return due
     }
 
     /// Queues `ask`, that a plugin is told of its block entity's data, unless the last entry is that
@@ -97,7 +167,7 @@ impl LevelQueue {
 
     /// Whether it holds an entry, or a skip still to log.
     pub fn waiting(self) -> bool {
-        return not self.entries.is_empty() or self.skipped > 0 or self.skipped_sets > 0
+        return not self.entries.is_empty() or self.skipped > 0 or self.skipped_sets > 0 or self.skipped_late > 0
     }
 
     /// The entry at the front, taken off, or none where it's empty.
@@ -160,6 +230,13 @@ impl LevelQueue {
         while let q = held.pop() {
             self.entries.push_last(q)
         }
+    }
+
+    /// `take_skipped` of what `push_asked` left out.
+    pub fn take_skipped_late(mut self) -> u32 {
+        let n = self.skipped_late
+        self.skipped_late = 0
+        return n
     }
 
     /// How many were skipped since the last time this was asked, counted again from 0.

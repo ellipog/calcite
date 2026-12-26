@@ -87,7 +87,7 @@ capabilities = ["files", "net_http"]
 
 Som standard får en plugin varje behörighet den begär, om inte operatören har den under `deny` i `plugins/capabilities.toml`.
 
-Med `require-trusted-plugins=true` i `calcite.properties` beviljas bara 9 av de 32 behörigheterna på begäran, som `files`. De andra 23, som `providers`, `console` eller `net_http`, kräver också att operatören beviljar dem i `plugins/capabilities.toml`:
+Med `require-trusted-plugins=true` i `calcite.properties` beviljas bara 9 av de 33 behörigheterna på begäran, som `files`. De andra 24, som `providers`, `console` eller `net_http`, kräver också att operatören beviljar dem i `plugins/capabilities.toml`:
 
 ```toml
 [plugins.notes]
@@ -98,13 +98,13 @@ I det läget får ett id i `trusted-plugins` dem utan att operatören beviljar d
 
 ## Versioner {#versions}
 
-ABI:t har version 1.26. En plugin som byggts för `calcite_v1` laddas på varje Calcite med ABI-huvudversion 1: servern kontrollerar bara huvudversionen i `api_version`. Pluginbutiken avvisar en WASM-plugin som anropar en funktion som är nyare än dess `api_version`, så ange den version som den nyaste funktionen du använder kom i. Minorversioner lägger bara till funktioner, händelser och leverantörer, och referensen anger vilken version var och en kom i. På en äldre server returnerar en nyare funktion `unsupported`, så en plugin kontrollerar `has_feature` eller `abi_version` innan den förlitar sig på en. Id:n slås upp via namn vid laddningen, kompileras aldrig in, så pluginer fortsätter att fungera över Minecraft-uppdateringar.
+ABI:t har version 1.29. En plugin som byggts för `calcite_v1` laddas på varje Calcite med ABI-huvudversion 1: servern kontrollerar bara huvudversionen i `api_version`. Pluginbutiken avvisar en WASM-plugin som anropar en funktion som är nyare än dess `api_version`, så ange den version som den nyaste funktionen du använder kom i. Minorversioner lägger bara till funktioner, händelser och leverantörer, och referensen anger vilken version var och en kom i. På en äldre server returnerar en nyare funktion `unsupported`, så en plugin kontrollerar `has_feature` eller `abi_version` innan den förlitar sig på en. Id:n slås upp via namn vid laddningen, kompileras aldrig in, så pluginer fortsätter att fungera över Minecraft-uppdateringar.
 
 Från och med Calcite 1.0 får plugin-API:t bara tillägg, så en plugin som gjorts för 1.0 fortsätter att fungera i alla Calcite 1.x. En plugin som låser en Minecraft-version med `mc_version`, eller protokollnummer med `protocol`, behöver fortfarande en server som passar.
 
 ## Status {#status}
 
-Sidorna beskriver ABI 1.26. Värden implementerar inte varje funktion och utlöser inte varje händelse ännu. En funktion som den inte implementerar returnerar `unsupported`, och varje sida anger på en rad vilka av dess anrop, händelser och leverantörer som inte fungerar ännu.
+Sidorna beskriver ABI 1.29. Värden implementerar inte varje funktion och utlöser inte varje händelse ännu. En funktion som den inte implementerar returnerar `unsupported`, och varje sida anger på en rad vilka av dess anrop, händelser och leverantörer som inte fungerar ännu.
 
 ## Sidor {#pages}
 
@@ -127,8 +127,9 @@ Sidorna beskriver ABI 1.26. Värden implementerar inte varje funktion och utlös
 17. [Liveinstanser](../../docs/plugins/live-instance.md)
 18. [Asynkron I/O](../../docs/plugins/async-io.md)
 19. [Resurspaket](../../docs/plugins/resource-packs.md)
-20. [Paketera en native plugin](../../docs/plugins/packaging.md)
-21. [Bygga en WASM-plugin](../../docs/plugins/wasm.md)
-22. [Omladdning](../../docs/plugins/reloading.md)
-23. [Behörigheter och budgetar](../../docs/plugins/capabilities-and-budgets.md)
-24. [Testa en plugin](../../docs/plugins/testing.md)
+20. [Webbsidor](../../docs/plugins/web-pages.md)
+21. [Paketera en native plugin](../../docs/plugins/packaging.md)
+22. [Bygga en WASM-plugin](../../docs/plugins/wasm.md)
+23. [Omladdning](../../docs/plugins/reloading.md)
+24. [Behörigheter och budgetar](../../docs/plugins/capabilities-and-budgets.md)
+25. [Testa en plugin](../../docs/plugins/testing.md)

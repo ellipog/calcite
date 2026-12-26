@@ -11,7 +11,7 @@ import { LocaleProvider } from '@/components/locale-provider';
 import { StoreProvider } from '@/components/store/context';
 import { DraftForm, problemLine } from '@/components/store/studio/draft';
 import { KeyRow, Publishing } from '@/components/store/studio/publishing';
-import { ProjectStudio, ReleaseRow } from '@/components/store/studio/project';
+import { ProjectStudio, ReleaseRow, RemovalNotes } from '@/components/store/studio/project';
 import { TrailerButton } from '@/components/store/player';
 import { StudioContext } from '@/components/store/studio/shell';
 import { CLIENT_NB } from '@/lib/i18n/client-nb';
@@ -64,6 +64,7 @@ import {
 	publisherName,
 	refusedField,
 	refusedProfileField,
+	removalOf,
 	removeProject,
 	RESERVED_IDS,
 	runCropSave,
@@ -75,9 +76,13 @@ import {
 	tomlString,
 	uploadBundle,
 	uploads,
+	takeOut,
 	withdrawUpload,
 	type Draft,
 	type MediaItem,
+	type Removal,
+	ownedByAnother,
+	readsMedia,
 	type Upload,
 	TRAILER_MB,
 	trailerOf,
@@ -123,6 +128,8 @@ function upload(over: Partial<Upload> = {}): Upload {
 		tag: null,
 		revoked_reason: null,
 		taken_down: false,
+		by_creator: false,
+		another_owns: false,
 		...over,
 	};
 }
@@ -142,6 +149,7 @@ const STUDIO = {
 	saveDraft: async (x: Draft) => x,
 	removeProject: async () => true as const,
 	withdraw: async () => {},
+	takeOut: async () => true,
 	profile: emptyProfile(),
 	saveProfile: async () => {},
 	reload: async () => {},
@@ -570,6 +578,27 @@ test('the form of a draft waits until the draft is whole, so saving clears none 
 	assert.ok(!old.includes('<form'), 'nor does it open on an older revision');
 });
 
+test('a plugin another creator owns shows its releases, but no card, preview or media', () => {
+	const pages: typeof import('next/dist/shared/lib/hooks-client-context.shared-runtime') = createRequire(import.meta.url)(
+		'next/dist/server/route-modules/pages/vendored/contexts/hooks-client-context',
+	);
+	const render = (another_owns: boolean, tab: string) => {
+		const [p] = projectsOf([upload({ state: 'approved', published_at: NOW, another_owns })], []);
+		assert.equal(readsMedia(p), !another_owns);
+		const query = { value: new URLSearchParams({ id: p.id, tab }) as never };
+		const page = createElement(StudioContext.Provider, { value: { ...STUDIO, projects: [p] } }, createElement(ProjectStudio));
+		return renderToStaticMarkup(createElement(SearchParamsContext.Provider, query, createElement(pages.SearchParamsContext.Provider, query, page)));
+	};
+	const s = STORE_EN.studio;
+	for (const tab of ['overview', 'preview', 'media', 'listing']) {
+		const html = render(true, tab);
+		assert.ok(html.includes(s.anotherOwns) && html.includes('>v1.0.0<'), html);
+		for (const owners of ['preview', `>${s.storeCard}<`, `>${s.tabs.media}<`, `>${s.tabs.listing}<`, `>${s.takeOut}<`]) assert.ok(!html.includes(owners), `${tab}: ${owners}`);
+	}
+	const mine = render(false, 'overview');
+	assert.ok(mine.includes(`>${s.storeCard}<`) && mine.includes(`>${s.tabs.preview}<`) && mine.includes('card-preview') && !mine.includes(s.anotherOwns), mine);
+});
+
 test("a port's form starts with the publisher as its maintainer", () => {
 	// Next's server testing helpers install a require hook. Depending on test order,
 	// useRouter can read the shared context or the Pages runtime's copy.
@@ -903,4 +932,52 @@ test('a Norwegian developer key shows its creation time in Oslo', () => {
 	const norwegian = { locale: 'nb' as const, dict: CLIENT_NB, children: store };
 	const html = renderToStaticMarkup(createElement(LocaleProvider, norwegian));
 	assert.match(html, /Opprettet 24\. des\. 2026.*14:36 CET/);
+});
+
+test('a release or a whole plugin goes out of the store by its own address, and asking changes nothing', async () => {
+	const removal = { versions: ['1.1.0'], uploads: [], needed_by: [], offered: '1.0.0' };
+	const sent = fake([{ removal }, { removal }, { removal }, { removal }]);
+	const sha = 'a'.repeat(64);
+	assert.deepEqual(await removalOf('teacup', sha), removal);
+	await removalOf('teacup');
+	await takeOut('tok', 'teacup', sha);
+	await takeOut('tok', 'teacup');
+	assert.deepEqual(
+		sent.map((s) => [s.init.method, s.url]),
+		[
+			['GET', `/api/v1/ids/teacup/removal/${sha}`],
+			['GET', '/api/v1/ids/teacup/removal'],
+			['POST', `/api/v1/ids/teacup/removal/${sha}`],
+			['POST', '/api/v1/ids/teacup/removal'],
+		],
+	);
+	assert.equal((sent[2].init.headers as Record<string, string>)['X-Form-Token'], 'tok');
+});
+
+test('the question before it names what needs it, what is offered then and that it is for good', () => {
+	const r = { versions: ['1.1.0'], uploads: ['1.2.0', '1.3.0'], needed_by: [{ id: 'a', name: 'Kettle' }, { id: 'b', name: '<b>Tray</b>' }], offered: '1.0.0' };
+	const shown = (over: Partial<Removal>, whole: boolean) => renderToStaticMarkup(createElement(RemovalNotes, { r: { ...r, ...over }, whole }));
+	const one = shown({ uploads: [] }, false);
+	assert.ok(one.includes('These plugins need it: Kettle, &lt;b&gt;Tray&lt;/b&gt;.') && one.includes('The store then offers v1.0.0.') && one.includes('can’t be undone'), one);
+	assert.ok(shown({ offered: null, uploads: [], needed_by: [] }, false).includes('The store then has no version of it.'));
+	const all = shown({ offered: null, needed_by: [] }, true);
+	assert.ok(all.includes('v1.2.0, v1.3.0') && !all.includes('then has no version') && !all.includes('need it'), all);
+});
+
+test('a release its owner took out says so, and only one in the store can be taken out', () => {
+	const shown = (over: Partial<Upload>) => renderToStaticMarkup(createElement(StudioContext.Provider, { value: STUDIO }, createElement(ReleaseRow, { u: upload(over), name: 'Teacup' })));
+	const live = shown({ state: 'approved', published_at: NOW });
+	assert.ok(live.includes('>Take out of the store<'), live);
+	const out = shown({ state: 'approved', published_at: NOW, revoked_at: NOW, by_creator: true });
+	assert.ok(out.includes('>Taken out<') && !out.includes('>Take out of the store<') && !out.includes('>Revoked<'), out);
+	assert.ok(!shown({ state: 'pending' }).includes('>Take out of the store<'));
+	const handed = shown({ state: 'approved', published_at: NOW, another_owns: true });
+	assert.ok(handed.includes('>Published<') && !handed.includes('>Take out of the store<'), handed);
+	assert.ok(shown({ state: 'pending', another_owns: true }).includes('>Withdraw</button>'), 'their own upload in review is still theirs to withdraw');
+	const of = (us: Partial<Upload>[]) => projectsOf(us.map((u) => upload(u)), [])[0];
+	assert.ok(ownedByAnother(of([{ another_owns: true }])) && !ownedByAnother(of([{}])));
+	const states = (us: Partial<Upload>[]) => projectsOf(us.map((u, i) => upload({ state: 'approved', published_at: NOW - i, sha256: String(i), staged_at: NOW - i, ...u })), []).map((p) => p.status);
+	assert.deepEqual(states([{ revoked_at: NOW, by_creator: true }]), ['taken_out']);
+	assert.deepEqual(states([{ revoked_at: NOW, by_creator: true }, {}]), ['live']);
+	assert.deepEqual(states([{ revoked_at: NOW }]), ['revoked']);
 });

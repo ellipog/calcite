@@ -87,7 +87,7 @@ capabilities = ["files", "net_http"]
 
 By default a plugin gets every capability it requests, unless the operator lists it under `deny` in `plugins/capabilities.toml`.
 
-With `require-trusted-plugins=true` in `calcite.properties`, only 9 of the 32 capabilities are granted on request, such as `files`. The other 23, such as `providers`, `console` or `net_http`, also need the operator to grant them in `plugins/capabilities.toml`:
+With `require-trusted-plugins=true` in `calcite.properties`, only 9 of the 33 capabilities are granted on request, such as `files`. The other 24, such as `providers`, `console` or `net_http`, also need the operator to grant them in `plugins/capabilities.toml`:
 
 ```toml
 [plugins.notes]
@@ -98,13 +98,13 @@ In that mode an ID in `trusted-plugins` gets them without a grant, except the on
 
 ## Versions
 
-The ABI is at version 1.26. A plugin built for `calcite_v1` loads on any Calcite with ABI major version 1: the server checks only the major version of `api_version`. The plugin store turns down a WASM plugin that calls a function newer than its `api_version`, so give the version its newest function came in. Minor versions only add functions, events and providers, and the reference gives the version each came in. On an older server a newer function returns `unsupported`, so a plugin checks `has_feature` or `abi_version` before relying on one. IDs are resolved by name at load, never compiled in, so plugins keep working across Minecraft updates.
+The ABI is at version 1.29. A plugin built for `calcite_v1` loads on any Calcite with ABI major version 1: the server checks only the major version of `api_version`. The plugin store turns down a WASM plugin that calls a function newer than its `api_version`, so give the version its newest function came in. Minor versions only add functions, events and providers, and the reference gives the version each came in. On an older server a newer function returns `unsupported`, so a plugin checks `has_feature` or `abi_version` before relying on one. IDs are resolved by name at load, never compiled in, so plugins keep working across Minecraft updates.
 
 From Calcite 1.0 on, the plugin API only gets additions, so a plugin made for 1.0 goes on working in every Calcite 1.x. A plugin that pins a Minecraft version in `mc_version`, or protocol numbers in `protocol`, still needs a server with those.
 
 ## Status
 
-The pages describe ABI 1.26. The host doesn't implement every function or fire every event yet. A function it doesn't implement returns `unsupported`, and each page says in one line which of its calls, events and providers don't work yet.
+The pages describe ABI 1.29. The host doesn't implement every function or fire every event yet. A function it doesn't implement returns `unsupported`, and each page says in one line which of its calls, events and providers don't work yet.
 
 ## Pages
 
@@ -127,8 +127,9 @@ The pages describe ABI 1.26. The host doesn't implement every function or fire e
 17. [Live instances](../../docs/plugins/live-instance.md)
 18. [Async I/O](../../docs/plugins/async-io.md)
 19. [Resource packs](../../docs/plugins/resource-packs.md)
-20. [Packaging a native plugin](../../docs/plugins/packaging.md)
-21. [Building a WASM plugin](../../docs/plugins/wasm.md)
-22. [Reloading](../../docs/plugins/reloading.md)
-23. [Capabilities and budgets](../../docs/plugins/capabilities-and-budgets.md)
-24. [Testing a plugin](../../docs/plugins/testing.md)
+20. [Web pages](../../docs/plugins/web-pages.md)
+21. [Packaging a native plugin](../../docs/plugins/packaging.md)
+22. [Building a WASM plugin](../../docs/plugins/wasm.md)
+23. [Reloading](../../docs/plugins/reloading.md)
+24. [Capabilities and budgets](../../docs/plugins/capabilities-and-budgets.md)
+25. [Testing a plugin](../../docs/plugins/testing.md)
