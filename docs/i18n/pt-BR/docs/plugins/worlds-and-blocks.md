@@ -309,7 +309,7 @@ Leia as páginas com `read_changes` e guarde cada uma antes de continuar a parti
 
 Cada mundo tem seu próprio registro de mudanças, com seus próprios números, e esse registro não é salvo em disco. Um novo começa quando o servidor inicia, inclusive num reinício a quente, quando o mundo é carregado de novo e quando um plugin começa a observar um mundo que nenhum observava. Um `next` de um registro anterior dá uma página a partir da mudança mais antiga guardada, com `missed` igual a `MISSED_UNKNOWN`, mesmo que o plugin tivesse lido tudo. Recarregar um plugin não começa um registro novo. `on_unload` não pode ler o registro, e `"server_stopping"` só pode para um plugin com `whole_world`. Então, se nada pode se perder, leia até o fim em `"tick_end"` e guarde com cada página se o `waiting` dela era 0. Depois de um reinício, isso diz se o plugin estava atrasado. O que mudou depois da última leitura, enquanto os jogadores saíam e o servidor parava, não é guardado para nenhum plugin.
 
-`Edit` reúne blocos para `queue`, que os distribui entre ticks e carrega os chunks necessários. Defina cada bloco uma só vez, pois as partes de uma edição grande andam lado a lado. `read_edit` dá o progresso e, no fim, as linhas que a desfazem. `queue_rows` as aplica e deixa os blocos que mudaram depois. Uma edição não sobrevive à parada do servidor. As caixas de outro plugin podem impedir blocos de uma edição, que contam como conflitos. `set_line` e `fill` ocupam o mesmo que um bloco para cada fileira a leste, `set_biome` define biomas, e `add_entity` e `remove_entity` adicionam e removem entidades; tudo isso volta ao desfazer.
+`Edit` reúne blocos para `queue`, que os distribui entre ticks e carrega os chunks necessários. Defina cada bloco uma só vez, pois as partes de uma edição grande andam lado a lado. `read_edit` dá o progresso e, no fim, as linhas que a desfazem. `queue_rows` as aplica e deixa os blocos que mudaram depois. Se uma edição definiu alguns blocos duas vezes e desfazê-la ocupa mais de uma página, ponha cada página na fila quando a edição da anterior terminar, ou alguns desses blocos ficam como estão. Uma edição não sobrevive à parada do servidor. As caixas de outro plugin podem impedir blocos de uma edição, que contam como conflitos e, a partir da API 1.27, também em `refused`. `set_line` e `fill` ocupam o mesmo que um bloco para cada fileira a leste, `set_biome` define biomas, e `add_entity` e `remove_entity` adicionam e removem entidades; tudo isso volta ao desfazer. Um bloco ou uma entidade com mais de 1 MiB de dados, como um baú cheio dos livros mais longos, não poderia ser trazido de volta, então fica e conta em `failed`, a menos que a edição não guarde como desfazê-la. O que quebra ao lado de uma edição não está no que se desfaz, como uma tocha em uma parede que ela tirou ou a outra metade de uma porta. Passe `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE` e eles ficam como estão.
 
 `copy_area` copia uma caixa de até 268.435.456 blocos, perto ou longe, com os dados das entidades de bloco e, se pedido, os biomas e as entidades. Leia as linhas com `read_edit` quando terminar e cole cada página com `paste`, deslocada o quanto quiser, ou passe por `rows_in` para girá-las ou filtrá-las antes. Enquanto uma edição ou cópia está em andamento num mundo, os quadros e as molduras dele não caem se faltar a parede, então podem ser colados antes dela. As cópias, edições e linhas de desfazer de um plugin ocupam no máximo 64 MiB num mundo, e a que não encontra mais espaço para ali com `EDIT_STOPPED`. Consultar as caixas leva bem menos de um microssegundo, por mais que existam, observar acrescenta um pouco a cada mudança de bloco, e nada é registrado num mundo que nenhum plugin observa.
 
@@ -373,6 +373,221 @@ fn list(ctx: RegionCtx) ! AbiError {
 }
 ```
 
+### Colar uma cópia espelhada ou girada {#paste-a-copy-mirrored-or-turned}
+
+Dê a `paste` um `turn`, a partir da API 1.29, e o servidor posiciona as linhas: espelhadas, depois giradas em torno do bloco `about` e então deslocadas por `by`. O plugin passa cada página como a leu, contenha o que contiver.
+
+- `mirror` e `rotation` são os de [`blocks_transform`](#mirror-and-rotate-a-selection), inclusive `BLOCK_MIRROR_UPSIDE_DOWN`, e os blocos giram como lá. Os baús mantêm os itens, e as placas, o texto.
+- Molduras e quadros giram com a parede deles, e as outras entidades, com o que está montado nelas. De cabeça para baixo, estas continuam de pé, na mesma altura dentro do bloco delas.
+- `Turn {}` só desloca as linhas. É mais rápido do que `paste` sem ele, que percorre cada linha no plugin.
+- `Turn.place` diz aonde um bloco vai, para achar os cantos da área que uma colagem vai cobrir.
+- Os biomas vêm em células de 4 blocos de lado. Eles se alinham quando o canto de uma célula girada cai no canto de outra, e senão vão para a célula em que ele cai.
+- `Edit.turn` faz o mesmo com as linhas que você adiciona a um `Edit` depois dele. Um estado que elas esperam é comparado como você o deu, sem girar.
+- Uma edição que poria um bloco acima ou abaixo do mundo é recusada inteira, com `bad_argument`.
+
+`/copy_house` copia uma área, e `/paste_house` a coloca girada um quarto de volta, com o canto onde você disser:
+
+```calx
+import calcite.{BLOCK_ROTATION_CLOCKWISE_90, BlockPos, GlobalCtx}
+import calcite.attrs.{Access, Owner, command, permission, plugin, session}
+import calcite.kit.{Text}
+import calcite.world_tools.{EDIT_DONE, Turn, copy_area, paste, read_edit}
+
+@plugin(id: "house", name: "House", version: "0.1.0")
+pub struct House {
+    use_it: UseHouse
+    copied: Copied
+    copy_house: CopyHouse
+    paste_house: PasteHouse
+}
+
+@permission("house.use", default: Access.Op, level: 2)
+pub struct UseHouse {}
+
+@session(per: Owner.Global)
+pub struct Copied {
+    pub number: i64 = 0
+}
+
+@command("copy_house", requires: "house.use")
+pub fn copy_house(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let number = try copy_area(ctx, world, BlockPos { x: 0, y: 64, z: 0 }, BlockPos { x: 15, y: 79, z: 15 }, entities: true)
+    try (Copied { number: number }).put(ctx)
+    return Text.plain("Copying.")
+}
+
+@command("paste_house", requires: "house.use")
+pub fn paste_house(ctx: GlobalCtx, x: i32, y: i32, z: i32) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let number = (try Copied.of(ctx)).number
+    if (try read_edit(ctx, world, number)).phase != EDIT_DONE { return Text.plain("Copy it first, and wait until that's done.") }
+    let turn = Turn { rotation: BLOCK_ROTATION_CLOCKWISE_90, about: BlockPos { x: 0, y: 64, z: 0 } }
+    // The corner of the house then is where its south-west one goes.
+    let corner = turn.place(BlockPos { x: 0, y: 64, z: 15 })
+    var next = 0i64
+    loop {
+        let page = try read_edit(ctx, world, number, next, 65536)
+        if page.undo.is_empty() { break }
+        _ = try paste(ctx, world, page.undo, BlockPos { x: x - corner.x, y: y - corner.y, z: z - corner.z }, turn: some(turn))
+        next = page.next
+    }
+    return Text.plain("Pasting.")
+}
+```
+
+Ele pede `commands`, `permissions`, `persistence` e `world_write`.
+
+### Substituir e misturar blocos em uma área grande {#replace-and-mix-blocks-in-a-large-area}
+
+`Edit.fill_box`, a partir da API 1.28, é uma só linha de uma edição, seja qual for o tamanho, então o plugin faz o mesmo trabalho para dez blocos e para dez milhões. `states` nomeia os blocos que ela pode substituir e `mix`, os que ela põe ali, e o servidor escolhe para cada bloco.
+
+- `states` recebe intervalos de IDs de estado. `states_of` dá os de um bloco, não importa como esteja girado. Com `except: true`, são todos os estados menos esses.
+- Os blocos que o conjunto deixa de fora ficam e não são conflitos, mas contam para `rate`, que é de no máximo 65.536 blocos por tick para todas as edições em um mundo. Uma caixa de 100 por 100 por 100 blocos leva pelo menos 16 ticks.
+- `mix` recebe estados com o peso de cada um. A mesma mistura e a mesma seed dão a um lugar o mesmo bloco todas as vezes, então uma área pode ser feita em partes, ou de novo.
+- O que `states` e `mix` dão só vale no `Edit` em que foram chamados, para blocos, linhas e caixas adicionados depois. Uma edição tem no máximo 64 de cada.
+- Uma caixa tem no máximo 268.435.456 blocos em uma linha, e `fill_box` divide uma maior.
+- Desfazer uma mistura ocupa cerca de 24 bytes por bloco, então uma de mais de 2,8 milhões de blocos chega aos 64 MiB. Ponha-a na fila com `stream: true` e leia as linhas enquanto ela roda, como mostrado abaixo, ou com `undo: false`.
+
+`/weather_walls` transforma a pedra de uma área em uma mistura que parece antiga, e deixa todo o resto:
+
+```calx
+import calcite.{BlockPos, GlobalCtx}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{Edit, states_of}
+
+@plugin(id: "weathering", name: "Weathering", version: "0.1.0")
+pub struct Weathering {
+    use_it: UseWeathering
+    weather: WeatherWalls
+}
+
+@permission("weathering.use", default: Access.Op, level: 2)
+pub struct UseWeathering {}
+
+@command("weather_walls", requires: "weathering.use")
+pub fn weather_walls(ctx: GlobalCtx) -> Text ! Text {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let whole = try ctx.block_state_resolve(String("minecraft:stone_bricks"))
+    let cracked = try ctx.block_state_resolve(String("minecraft:cracked_stone_bricks"))
+    let mossy = try ctx.block_state_resolve(String("minecraft:mossy_stone_bricks"))
+    var edit = Edit.new()
+    let stone = try edit.states([try states_of(ctx, String("minecraft:stone")), try states_of(ctx, String("minecraft:stone_bricks"))])
+    let old = try edit.mix([(whole, 6), (cracked, 3), (mossy, 1)], seed: 42)
+    edit.fill_box(BlockPos { x: 0, y: 60, z: 0 }, BlockPos { x: 199, y: 99, z: 199 }, old, expect: some(stone))
+    _ = try edit.queue(ctx, world, rate: 16384)
+    return Text.plain("Weathering {edit.len()} blocks.")
+}
+```
+
+Ele pede `commands`, `permissions` e `world_write`.
+
+### Manter depois de um crash como desfazer uma edição {#keep-an-edits-undo-through-a-crash}
+
+As linhas lidas quando uma edição já terminou se perdem se o servidor parar ou sofrer um crash antes disso, enquanto os blocos que ela já tinha mudado ficam. Ponha a edição na fila com `stream: true`, a partir da API 1.27, e `read_edit` dá as linhas enquanto ela roda. Leia-as a cada tick e guarde cada página com `save_rows` na mesma chamada. Os blocos mudam antes que `@every` e `tick_start` rodem, e o diário de resgate salva juntos os blocos e os registros de um tick, então um servidor encerrado à força volta com os dois ou com nenhum. Uma parada também salva os dois.
+
+- As linhas com `stream` vêm na ordem em que os blocos mudaram. Desfaça começando pela última página, cada uma invertida com `last_first` e posta na fila quando a edição anterior terminar.
+- Continuar a leitura a partir de `next` diz ao servidor que você já tem as linhas anteriores, e ele então as esquece. Isso libera a parte delas dos 64 MiB, então o que desfaz uma edição pode ter qualquer tamanho. As linhas com que ela foi posta na fila ainda contam até serem feitas. Uma leitura de antes das que ele ainda tem não dá linhas, e `next` é então a primeira que ele tem.
+- As linhas que um plugin não guardou se perdem se o servidor parar ou sofrer um crash. Também as do último tick, se a chamada dele nesse tick falhou, ou foi pulada ou interrompida porque [o tempo dele acabou](capabilities-and-budgets.md). Se ninguém as lê, a edição para nos 64 MiB como qualquer outra, e também para quando o plugin dela é desativado.
+- Ler e guardar uma página gasta o tempo do seu plugin, 10 ms por tick, a menos que o dono do servidor lhe dê mais. Um plugin que passa disso cinco vezes em um minuto é desativado, e as edições dele com `stream` param onde estão. Blocos diferentes dos que estão ao lado ocupam cada um uma linha própria, então mantenha uma edição assim em um `rate` de 8192 ou menos.
+- Uma edição com `stream` espera enquanto o servidor está pausado sem ninguém online, porque nenhum plugin roda nesse momento.
+- A ordem dos dois salvamentos vale com o diário de resgate, que vem ativado por padrão. Com `rescue-journal=false`, um crash pode deixar blocos sem as linhas deles.
+- Todos os registros de um mundo são um só arquivo, escrito de novo sempre que um deles muda. Para mais do que alguns MiB de linhas, escreva cada página também em um [arquivo](async-io.md), uma de cada vez, e use `forget_rows` quando `@io` disser que está escrita, nunca antes.
+
+O número de uma edição só vale até o servidor parar. Guarde-o em um registro `@session`, e o que é preciso para desfazê-la em registros salvos.
+
+`/pave` põe um piso e guarda o que havia ali, e `/unpave` o põe de volta, também depois de um crash no meio de `/pave`:
+
+```calx
+import calcite.{AbiError, BlockPos, GlobalCtx}
+import calcite.attrs.{Access, Owner, command, every, permission, plugin, save, session}
+import calcite.kit.{Text}
+import calcite.world_tools.{EDIT_DONE, Edit, forget_rows, last_first, queue_rows, read_edit, save_rows, saved_rows}
+
+@plugin(id: "paver", name: "Paver", version: "0.1.0")
+pub struct Paver {
+    use_paver: UsePaver
+    kept: Kept
+    work: Work
+    pave: Pave
+    unpave: Unpave
+    go_on: GoOn
+}
+
+@permission("paver.use", default: Access.Op, level: 2)
+pub struct UsePaver {}
+
+// How many pages undo the floor.
+@save(per: Owner.Global)
+pub struct Kept {
+    pub pages: i32 = 0
+}
+
+// The edit that's running, and the next of its rows to keep.
+@session(per: Owner.Global)
+pub struct Work {
+    pub edit: i64 = 0
+    pub next: i64 = 0
+    pub undoing: bool = false
+}
+
+@command("pave", requires: "paver.use")
+pub fn pave(ctx: GlobalCtx) -> Text ! Text {
+    if (try Work.of(ctx)).undoing or (try Work.of(ctx)).edit != 0 or (try Kept.of(ctx)).pages > 0 { fail Text.plain("Use /unpave first.") }
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let stone = try ctx.block_state_resolve(String("minecraft:smooth_stone"))
+    var floor = Edit.new()
+    floor.fill(BlockPos { x: 0, y: 80, z: 0 }, BlockPos { x: 255, y: 80, z: 255 }, stone)
+    let numbers = try floor.queue(ctx, world, rate: 2048, stream: true)
+    try (Work { edit: numbers[0] }).put(ctx)
+    return Text.plain("Paving.")
+}
+
+@command("unpave", requires: "paver.use")
+pub fn unpave(ctx: GlobalCtx) -> Text ! Text {
+    if (try Work.of(ctx)).edit != 0 { fail Text.plain("Wait until it's done.") }
+    try (Work { undoing: true }).put(ctx)
+    return Text.plain("Putting it back.")
+}
+
+@every(ticks: 1)
+pub fn go_on(ctx: GlobalCtx) ! AbiError {
+    var work = try Work.of(ctx)
+    var kept = try Kept.of(ctx)
+    if work.edit == 0 and not work.undoing { return }
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    if work.undoing {
+        if work.edit != 0 and (try read_edit(ctx, world, work.edit)).phase < EDIT_DONE { return }
+        if work.edit != 0 {
+            kept.pages -= 1
+            try forget_rows(ctx, world, "floor {kept.pages}")
+            try kept.put(ctx)
+        }
+        work.edit = 0
+        if kept.pages == 0 {
+            work.undoing = false
+        } else {
+            let rows = try saved_rows(ctx, world, "floor {kept.pages - 1}")
+            work.edit = try queue_rows(ctx, world, try last_first(rows))
+        }
+    } else {
+        let page = try read_edit(ctx, world, work.edit, work.next, 65536)
+        if not page.undo.is_empty() {
+            try save_rows(ctx, world, "floor {kept.pages}", page.undo)
+            kept.pages += 1
+            try kept.put(ctx)
+            work.next = page.next
+        } else if page.phase >= EDIT_DONE {
+            work.edit = 0
+        }
+    }
+    try work.put(ctx)
+}
+```
+
+Ele pede `commands`, `permissions`, `persistence` e `world_write`.
+
 ## Chunks {#chunks}
 
 | Chamada | Faz | Falha com |
@@ -389,6 +604,7 @@ As chamadas de dados de entidades de bloco e chunks exigem uma chamada comum de 
 `blocks_transform(box, states, mirror, rotation)` recebe os bytes que `blocks_read` deu para uma caixa, os espelha e depois os gira, e devolve bytes para `blocks_write`. Escadas, portas e similares giram junto com a caixa, como nas estruturas do vanilla. A chamada não muda nenhum bloco. As entidades de bloco e as entidades não estão nos bytes, então um baú sai vazio.
 
 - `mirror` é `BLOCK_MIRROR_NONE`, `BLOCK_MIRROR_LEFT_RIGHT` ou `BLOCK_MIRROR_FRONT_BACK`, e `rotation` é `BLOCK_ROTATION_NONE`, `BLOCK_ROTATION_CLOCKWISE_90`, `BLOCK_ROTATION_CLOCKWISE_180` ou `BLOCK_ROTATION_COUNTERCLOCKWISE_90`.
+- `BLOCK_MIRROR_UPSIDE_DOWN` vira a caixa de cabeça para baixo, e `BLOCK_MIRROR_UPSIDE_DOWN_LEFT_RIGHT` e `BLOCK_MIRROR_UPSIDE_DOWN_FRONT_BACK` também a espelham de lado. Lajes, escadas, alçapões, portas e plantas altas, espeleotemas, sinos, lampiões, bancadas automáticas, blocos-quebra-cabeça, botões, alavancas e rebolos, e o que aponta para cima ou para baixo viram junto com ela, e também os lados de cima e de baixo dos blocos de cogumelo, das plantas-do-coro e de coisas como o líquen brilhante. Um bloco sem um estado assim, como um trilho, uma trepadeira, uma tocha ou um funil, mantém o dele, e um que não pode ficar onde foi parar quebra como sempre se você o escrever com atualizações de bloco. Os três são da API 1.29. Um servidor mais antigo retorna `bad_argument` para eles.
 - Só o tamanho de `box` conta, com no máximo 4.096 blocos. Um quarto de volta troca os tamanhos em X e Z, então a caixa em que você escreve também precisa ter os dois trocados.
 - Falha com `bad_argument` para uma caixa, um número de bytes, um estado, um espelhamento ou uma rotação que não está certa, e com `wrong_phase` fora de uma região.
 

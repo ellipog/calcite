@@ -7,13 +7,26 @@ module world.edits
 import world.change_log.{ChangeCause}
 
 /// A row is a block and its block entity's data, or, by its length below 0, one of these: a line of
-/// the same block going east, a column of biome cells going up, an entity to add, or one to take
-/// out by its UUID.
+/// the same block going east, a column of biome cells going up, an entity to add, one to take out
+/// by its UUID, or a box of blocks. A set and a mix of states change
+/// nothing, and rows after them name one by its number in place of a state. A turn places the rows
+/// after it.
 pub const ROW_BLOCK: i32 = 0
 pub const ROW_LINE: i32 = -1
 pub const ROW_BIOME: i32 = -2
 pub const ROW_ADD: i32 = -3
 pub const ROW_REMOVE: i32 = -4
+pub const ROW_TURN: i32 = -5
+pub const ROW_BOX: i32 = -6
+pub const ROW_SET: i32 = -7
+pub const ROW_MIX: i32 = -8
+
+/// From here on a row's expected state is the number of a set, and its state that of a mix.
+pub const EDIT_NAMED: u32 = 0xC0000000
+
+/// How many sets an edit has at once, and mixes, and the most pairs one is made of.
+pub const MAX_NAMED: u32 = 64
+pub const MAX_PAIRS: i32 = 4096
 
 /// The longest line, and the most cells in a column.
 pub const MAX_LINE: i32 = 1048576
@@ -23,11 +36,15 @@ pub const MAX_CELLS: i32 = 1024
 pub const COPY_BIOMES: u32 = 1
 pub const COPY_ENTITIES: u32 = 2
 
-/// The most blocks one copy reads.
+/// The most blocks one copy reads, or one box sets.
 pub const MAX_COPY: i64 = 268435456
 
 /// How many bytes a block takes in an edit, before its block entity's data.
 pub const EDIT_BYTES: usize = 24
+
+/// How many bytes a turn takes. A call takes one more than its rows may be long, so that a page of
+/// rows is placed as it was read.
+pub const TURN_BYTES: usize = 28
 
 /// The expected state that matches any block.
 pub const EDIT_ANY: u32 = 0xFFFFFFFF
@@ -37,6 +54,14 @@ pub const EDIT_HEAD_BYTES: usize = 64
 
 /// The most bytes one plugin's edits hold in one world, those waiting and what they replaced.
 pub const MAX_EDIT_BYTES: usize = 67108864
+
+/// The longest row that undoes a change, as long as a page of them, so that a plugin can keep it and
+/// give it back.
+pub const MAX_UNDO_ROW: usize = 1048576 - EDIT_HEAD_BYTES
+
+/// The most memory a row's NBT may take as it's read. Vanilla's 2 MiB for a packet is less than a chest
+/// of long books takes, which a row can hold.
+pub const ROW_NBT_BYTES: i64 = 67108864
 
 /// How many of those an edit takes besides its rows, so that many small ones are held to it too.
 pub const JOB_BYTES: usize = 256
@@ -61,11 +86,228 @@ pub struct EditRow {
     pub expect: u32 = EDIT_ANY
     pub state: u32
     /// Its block entity's data as binary NBT, empty for none.
-    /// An added entity's data, its place within its block kept, or a removed one's UUID.
+    /// An added entity's data, its place within its block kept, or a removed one's UUID. A
+    /// box's three sizes, or the pairs of a set or a mix.
     pub data: List<u8> = []
     pub kind: i32 = ROW_BLOCK
     /// How many blocks or cells it's of.
     pub count: i32 = 1
+}
+
+impl EditRow {
+    // How many blocks it is east, up and south.
+    fn sizes(self) -> (i32, i32, i32) {
+        if self.kind == ROW_BOX { return (i32_at(self.data, 0), i32_at(self.data, 4), i32_at(self.data, 8)) }
+        return (if self.kind == ROW_LINE { self.count } else { 1 }, 1, 1)
+    }
+
+    /// Where its block `n` is, and those after it in the same chunk. A box goes chunk by chunk, east
+    /// and then south, and in each of them east, south and then up.
+    pub fn walk(self, n: i32) -> Walk {
+        let (wide, tall, deep) = self.sizes()
+        var left = i64(n)
+        let (z0, dz) = chunk_part(self.z, deep, i64(wide) * i64(tall), mut left)
+        let (x0, dx) = chunk_part(self.x, wide, i64(tall) * i64(dz), mut left)
+        let at = i32.wrap(left)
+        let layer = dx * dz
+        return Walk { x: x0 + at % layer % dx, y: self.y + at / layer, z: z0 + at % layer / dx, low: (x0, z0), high: (x0 + dx - 1, self.y + tall - 1, z0 + dz - 1) }
+    }
+}
+
+// Where the chunk with block `left` starts along one side of a box, which goes `size` from `from`
+// with `each` blocks to a step, and how far it goes on in it. `left` is then counted from there.
+fn chunk_part(from: i32, size: i32, each: i64, left: mut i64) -> (i32, i32) {
+    let first = (16 - (from & 15)).min(size)
+    if left < each * i64(first) { return (from, first) }
+    left -= each * i64(first)
+    let n = i32.wrap(left / (each * 16))
+    left -= each * 16 * i64(n)
+    return (from + first + n * 16, (size - first - n * 16).min(16))
+}
+
+pub struct Walk {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    low: (i32, i32)
+    high: (i32, i32, i32)
+}
+
+impl Walk {
+    /// Goes on to the next block, unless this was the last in its chunk.
+    pub fn step(mut self) -> bool {
+        if self.x < self.high.0 {
+            self.x += 1
+            return true
+        }
+        self.x = self.low.0
+        if self.z < self.high.2 {
+            self.z += 1
+            return true
+        }
+        self.z = self.low.1
+        self.y += 1
+        return self.y <= self.high.1
+    }
+
+    /// How many blocks of the chunk there are from this one on.
+    pub fn left(self) -> i32 {
+        let (dx, dz) = (self.high.0 - self.low.0 + 1, self.high.2 - self.low.1 + 1)
+        return (self.high.1 - self.y + 1) * dx * dz - (self.z - self.low.1) * dx - (self.x - self.low.0)
+    }
+}
+
+/// Where the rows after it go: mirrored, then turned about the block at 0, 0, 0, then moved.
+pub struct Turn {
+    /// As `BlockState.mirror` and `rotate` have them.
+    pub mirror: i32 = 0
+    pub rotation: i32 = 0
+    /// Whether it's upside down too.
+    pub over: bool = false
+    by: (i32, i32, i32) = (0, 0, 0)
+}
+
+impl Turn {
+    pub fn of(r: EditRow) -> Turn {
+        return Turn { mirror: i32.wrap(r.expect & 3), rotation: i32.wrap(r.state), over: r.expect & 4 != 0, by: (r.x, r.y, r.z) }
+    }
+
+    /// Where the block there goes.
+    pub fn place(self, x: i32, y: i32, z: i32) -> (i32, i32, i32) {
+        let ((a, b, c), _) = self.area((x, y, z), (1, 1, 1))
+        return (i32.wrap(a), i32.wrap(b), i32.wrap(c))
+    }
+
+    /// Where the point there goes, which is in the turned block of its own but at its edge.
+    pub fn point(self, x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+        let (mx, mz) = (if self.mirror == 2 { 1.0 - x } else { x }, if self.mirror == 1 { 1.0 - z } else { z })
+        let (tx, tz) = match self.rotation {
+            1 => (1.0 - mz, mx),
+            2 => (1.0 - mx, 1.0 - mz),
+            3 => (mz, 1.0 - mx),
+            _ => (mx, mz),
+        }
+        return (tx + f64(self.by.0), (if self.over { 1.0 - y } else { y }) + f64(self.by.1), tz + f64(self.by.2))
+    }
+
+    // Where a box from its lowest corner on goes: its lowest corner then, and its sizes.
+    fn area(self, at: (i32, i32, i32), sizes: (i32, i32, i32)) -> ((i64, i64, i64), (i32, i32, i32)) {
+        var (x, y, z) = (i64(at.0), i64(at.1), i64(at.2))
+        var (wide, deep) = (sizes.0, sizes.2)
+        if self.mirror == 2 { x = -(x + i64(wide) - 1) }
+        if self.mirror == 1 { z = -(z + i64(deep) - 1) }
+        for _ in 0..self.rotation {
+            let (across, down) = (-(z + i64(deep) - 1), x)
+            x = across
+            z = down
+            let long = wide
+            wide = deep
+            deep = long
+        }
+        if self.over { y = -(y + i64(sizes.1) - 1) }
+        return ((x + i64(self.by.0), y + i64(self.by.1), z + i64(self.by.2)), (wide, sizes.1, deep))
+    }
+
+    /// The row `r` placed, but for its states and an entity's own data. A line then is a box, as it
+    /// may go south.
+    pub fn row(self, r: EditRow) -> EditRow {
+        var out = r.copy()
+        if r.kind == ROW_REMOVE or r.kind == ROW_SET or r.kind == ROW_MIX { return out }
+        if r.kind == ROW_BIOME {
+            // The cell its corner is in then, as for one that's moved by less than a cell.
+            let ((x, y, z), _) = self.area((r.x & ~3, r.y & ~3, r.z & ~3), (4, r.count * 4, 4))
+            out.x = i32.wrap(x)
+            out.y = i32.wrap(y)
+            out.z = i32.wrap(z)
+            return out
+        }
+        let ((x, y, z), (wide, tall, deep)) = self.area((r.x, r.y, r.z), r.sizes())
+        out.x = i32.wrap(x)
+        out.y = i32.wrap(y)
+        out.z = i32.wrap(z)
+        if r.kind == ROW_LINE or r.kind == ROW_BOX {
+            out.kind = ROW_BOX
+            out.data = []
+            for v in [wide, tall, deep] { put_i32(mut out.data, v) }
+        }
+        return out
+    }
+}
+
+/// States a row's blocks may be, or all but those.
+pub struct StateSet {
+    // From the first to the last of each, in order and apart from each other.
+    ranges: List<(u32, u32)>
+    except: bool
+}
+
+impl StateSet {
+    fn of(r: EditRow) -> StateSet {
+        var all = pairs_in(r.data)
+        all.sort_by_key(|p| p.0)
+        var ranges = List<(u32, u32)>()
+        for (first, last) in all {
+            let n = ranges.len()
+            if n > 0 and first <= ranges[n - 1].1 {
+                ranges[n - 1] = (ranges[n - 1].0, ranges[n - 1].1.max(last))
+            } else {
+                ranges.push((first, last))
+            }
+        }
+        return StateSet { ranges: ranges, except: r.expect == 1 }
+    }
+
+    pub fn has(self, state: u32) -> bool {
+        var (low, high) = (0usize, self.ranges.len())
+        while low < high {
+            let mid = (low + high) / 2
+            if self.ranges[mid].1 < state { low = mid + 1 } else { high = mid }
+        }
+        return (low < self.ranges.len() and self.ranges[low].0 <= state) != self.except
+    }
+}
+
+/// States to pick from, each as often as it weighs.
+pub struct Mix {
+    seed: u64
+    states: List<u32>
+    // What each weighs with those before it.
+    totals: List<u32>
+}
+
+impl Mix {
+    fn of(r: EditRow) -> Mix {
+        var out = Mix { seed: u64(r.expect) | (u64(r.state) << 32), states: [], totals: [] }
+        var total = 0u32
+        for (state, weight) in pairs_in(r.data) {
+            total += weight
+            out.states.push(state)
+            out.totals.push(total)
+        }
+        return out
+    }
+
+    /// The state for the block there. Plugins count on the same place and seed picking the same one
+    /// in every version.
+    pub fn pick(self, x: i32, y: i32, z: i32) -> u32 {
+        var h = self.seed.wrapping_add(u64(u32.wrap(x)).wrapping_mul(0x9E3779B97F4A7C15)).wrapping_add(u64(u32.wrap(y)).wrapping_mul(0xC2B2AE3D27D4EB4F)).wrapping_add(u64(u32.wrap(z)).wrapping_mul(0x165667B19E3779F9))
+        h = (h ^ (h >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+        h = (h ^ (h >> 27)).wrapping_mul(0x94D049BB133111EB)
+        h ^= h >> 31
+        let at = u32.wrap(((h >> 32) * u64(self.totals[self.totals.len() - 1])) >> 32)
+        var (low, high) = (0usize, self.totals.len() - 1)
+        while low < high {
+            let mid = (low + high) / 2
+            if self.totals[mid] <= at { low = mid + 1 } else { high = mid }
+        }
+        return self.states[low]
+    }
+}
+
+fn pairs_in(data: List<u8>) -> List<(u32, u32)> {
+    var out = List<(u32, u32)>()
+    for i in 0..data.len() / 8 { out.push((u32.wrap(i32_at(data, i * 8)), u32.wrap(i32_at(data, i * 8 + 4)))) }
+    return out
 }
 
 fn i32_at(bytes: List<u8>, at: usize) -> i32 {
@@ -97,8 +339,26 @@ fn shape_at(bytes: List<u8>, at: usize) -> (i32, i32, usize, usize)? {
         if left < 16 { return none }
         return some((size, 1, head, head + 16))
     }
-    if size < ROW_REMOVE or left < 4 { return none }
+    if size < ROW_MIX or left < 4 { return none }
     let n = i32_at(bytes, head)
+    if size == ROW_TURN {
+        if n != 0 { return none }
+        return some((size, 0, head + 4, head + 4))
+    }
+    if size == ROW_BOX {
+        if n != 12 or left < 16 { return none }
+        var blocks = 1i64
+        for i in 1..4usize {
+            let side = i64(i32_at(bytes, head + i * 4))
+            if side < 1 or side > MAX_COPY / blocks { return none }
+            blocks *= side
+        }
+        return some((size, i32.wrap(blocks), head + 4, head + 16))
+    }
+    if size == ROW_SET or size == ROW_MIX {
+        if n < 8 or n > MAX_PAIRS * 8 or n % 8 != 0 or usize.wrap(n) > left - 4 { return none }
+        return some((size, 0, head + 4, head + 4 + usize.wrap(n)))
+    }
     if size == ROW_ADD {
         if n <= 0 or usize.wrap(n) > left - 4 { return none }
         return some((size, 1, head + 4, head + 4 + usize.wrap(n)))
@@ -127,8 +387,8 @@ pub fn put_row(out: mut List<u8>, r: EditRow) {
     match r.kind {
         ROW_BLOCK => put_i32(mut out, i32.wrap(r.data.len())),
         ROW_REMOVE => put_i32(mut out, ROW_REMOVE),
-        ROW_ADD => {
-            put_i32(mut out, ROW_ADD)
+        ROW_ADD | ROW_BOX | ROW_SET | ROW_MIX => {
+            put_i32(mut out, r.kind)
             put_i32(mut out, i32.wrap(r.data.len()))
         },
         _ => {
@@ -144,20 +404,72 @@ pub fn put_row(out: mut List<u8>, r: EditRow) {
 pub fn count_rows(bytes: List<u8>, states: u32, biomes: u32, low: i32, high: i32) -> i64? {
     var at: usize = 0
     var count = 0i64
+    // The numbers a row before gave to a set and to a mix.
+    var (sets, mixes) = (0u64, 0u64)
+    var turn: Turn? = none
     while at < bytes.len() {
-        let (kind, n, _, end) = shape_at(bytes, at) else return none
-        let y = i32_at(bytes, at + 4)
-        if kind != ROW_ADD and kind != ROW_REMOVE {
+        let (kind, n, start, end) = shape_at(bytes, at) else return none
+        var y = i32_at(bytes, at + 4)
+        if kind == ROW_TURN {
+            let (mirror, rotation) = (u32.wrap(i32_at(bytes, at + 12)), u32.wrap(i32_at(bytes, at + 16)))
+            if (mirror & ~4) > 2 or rotation > 3 { return none }
+            turn = some(Turn.of(EditRow { x: i32_at(bytes, at), y: y, z: i32_at(bytes, at + 8), expect: mirror, state: rotation }))
+            at = end
+            continue
+        }
+        if kind == ROW_SET or kind == ROW_MIX {
+            let number = u32.wrap(i32_at(bytes, at))
+            if number >= MAX_NAMED or y != 0 or i32_at(bytes, at + 8) != 0 { return none }
+            if kind == ROW_SET {
+                if u32.wrap(i32_at(bytes, at + 12)) > 1 or i32_at(bytes, at + 16) != 0 { return none }
+                sets |= 1u64 << number
+            } else {
+                mixes |= 1u64 << number
+            }
+            var total = 0i64
+            for i in 0..(end - start) / 8 {
+                let (a, b) = (u32.wrap(i32_at(bytes, start + i * 8)), u32.wrap(i32_at(bytes, start + i * 8 + 4)))
+                if a >= states or (kind == ROW_SET and (b < a or b >= states)) or (b == 0 and kind == ROW_MIX) { return none }
+                total += i64(b)
+            }
+            if kind == ROW_MIX and total > 2147483647 { return none }
+        } else if kind != ROW_REMOVE {
+            // Where it is, or once it's turned.
+            let (x, z) = (i32_at(bytes, at), i32_at(bytes, at + 8))
+            var corner = (i64(x), i64(y), i64(z))
+            var sizes = if kind == ROW_BOX { (i32_at(bytes, start), i32_at(bytes, start + 4), i32_at(bytes, start + 8)) } else { (if kind == ROW_LINE { n } else { 1 }, 1, 1) }
+            if let t = turn {
+                let placed = if kind == ROW_BIOME { t.area((x & ~3, y & ~3, z & ~3), (4, n * 4, 4)) } else { t.area((x, y, z), sizes) }
+                corner = placed.0
+                sizes = placed.1
+            }
+            for (low_end, size) in [(corner.0, sizes.0), (corner.1, sizes.1), (corner.2, sizes.2)] {
+                if low_end < -2147483648 or low_end + i64(size) > 2147483648 { return none }
+            }
+            y = i32.wrap(corner.1)
+            if kind == ROW_ADD {
+                at = end
+                count += 1
+                continue
+            }
             let expect = u32.wrap(i32_at(bytes, at + 12))
+            let state = u32.wrap(i32_at(bytes, at + 16))
             let known = if kind == ROW_BIOME { biomes } else { states }
-            if y < low or y >= high or u32.wrap(i32_at(bytes, at + 16)) >= known or (expect != EDIT_ANY and expect >= known) { return none }
+            let of_blocks = kind == ROW_BLOCK or kind == ROW_LINE or kind == ROW_BOX
+            let mixed = of_blocks and is_named(mixes, state) and (kind != ROW_BLOCK or end == start)
+            if y < low or y >= high or (state >= known and not mixed) or (expect != EDIT_ANY and expect >= known and not (of_blocks and is_named(sets, expect))) { return none }
+            if kind == ROW_BOX and i64(y) + i64(sizes.1) > i64(high) { return none }
             if kind == ROW_BIOME and ((y - low) >> 2) + n > (high - low) >> 2 { return none }
-            if kind == ROW_LINE and i64(i32_at(bytes, at)) + i64(n) > 2147483647 { return none }
         }
         at = end
         count += i64(n)
     }
     return some(count)
+}
+
+// Whether `state` stands for one of `numbers`, a bit each.
+fn is_named(numbers: u64, state: u32) -> bool {
+    return state >= EDIT_NAMED and state - EDIT_NAMED < MAX_NAMED and (numbers >> (state - EDIT_NAMED)) & 1 == 1
 }
 
 /// An area being copied into rows, chunk by chunk.
@@ -181,21 +493,36 @@ pub struct EditJob {
     pub total: i64
     /// Whether what it replaces is kept.
     pub keep: bool = true
+    /// Whether the rows it gives back come in the order it made them and while it still runs, those
+    /// read forgotten.
+    pub stream: bool = false
     // The next row's first byte.
     pub at: usize = 0
     // How much of that row is done.
     pub into: i32 = 0
+    /// How the rows it's at are placed.
+    pub turn: Turn? = none
+    // What the rows before it named.
+    sets: Map<u32, Shared<StateSet>> = Map()
+    mixes: Map<u32, Shared<Mix>> = Map()
+    // How many bytes of rows named them.
+    named_bytes: usize = 0
     /// The area it copies, where it copies rather than changes; `undo` is then what it copied.
     pub copying: Copying? = none
     pub done: i64 = 0
     pub changed: i64 = 0
     pub conflicts: i64 = 0
+    /// How many of `conflicts` another plugin's box refused.
+    pub refused: u32 = 0
     pub failed: i64 = 0
     pub phase: i32 = EDIT_WAITING
     ended: i64 = 0
     // The rows that put back what it replaced, and where each starts.
     undo: List<u8> = []
     undo_at: List<u32> = []
+    // How many rows were forgotten, and how many of those `undo` still starts with.
+    forgotten: i64 = 0
+    stale: usize = 0
     // The last of `undo` while blocks after it could still join it as a line.
     tail: (i32, i32, i32, u32, u32, i32)? = none
 }
@@ -240,24 +567,80 @@ impl EditJob {
         self.tail = some((r.x, r.y, r.z, r.expect, r.state, 1))
     }
 
-    /// How many bytes it holds of rows still to do and of what it gives back.
+    /// Counts a block another plugin's box refuses.
+    pub fn refuse(mut self) {
+        self.conflicts += 1
+        self.refused = self.refused.saturating_add(1)
+    }
+
+    /// Keeps the set or the mix that `r` is under its number, or how it places those after it.
+    pub fn name(mut self, r: EditRow) {
+        if r.kind == ROW_TURN {
+            self.turn = some(Turn.of(r))
+            return
+        }
+        let at = u32.wrap(r.x)
+        self.named_bytes += r.data.len()
+        if r.kind == ROW_SET { self.sets.insert(at, Shared(StateSet.of(r))) } else { self.mixes.insert(at, Shared(Mix.of(r))) }
+    }
+
+    /// The set a row's expected state stands for, and the mix its state does.
+    pub fn named(self, r: EditRow) -> (Shared<StateSet>?, Shared<Mix>?) {
+        var only: Shared<StateSet>? = none
+        var mix: Shared<Mix>? = none
+        if r.expect >= EDIT_NAMED and r.expect != EDIT_ANY { if let found = self.sets.find(r.expect - EDIT_NAMED) { only = some(found.copy()) } }
+        if r.state >= EDIT_NAMED { if let found = self.mixes.find(r.state - EDIT_NAMED) { mix = some(found.copy()) } }
+        return (only, mix)
+    }
+
+    /// Lets no later block join the last row where rows are read as it runs, so none changes once
+    /// it could have been read.
+    pub fn close_row(mut self) {
+        if self.stream { self.tail = none }
+    }
+
+    /// How many bytes it holds of rows still to do, of the sets and mixes they named and of what it
+    /// gives back.
     pub fn held(self) -> usize {
-        return self.rows.len() - self.at.min(self.rows.len()) + self.undo.len() + self.undo_at.len() * 4
+        return self.rows.len() - self.at.min(self.rows.len()) + self.undo.len() - self.row_start(self.stale) + (self.undo_at.len() - self.stale) * 4 + self.named_bytes
+    }
+
+    // Where the `i`th row of `undo` starts, or its end past the last.
+    fn row_start(self, i: usize) -> usize {
+        return if i < self.undo_at.len() { usize(self.undo_at[i]) } else { self.undo.len() }
+    }
+
+    // Forgets the rows before the `from`th, which its plugin has.
+    fn forget(mut self, from: i64) {
+        let held = i64.wrap(self.undo_at.len() - self.stale)
+        let n = (from - self.forgotten).min(held)
+        if not self.stream or n <= 0 { return }
+        self.forgotten += n
+        self.stale += usize.wrap(n)
+        // They leave `undo` once they're half of it, so each byte is moved about once at most.
+        let start = self.row_start(self.stale)
+        if start * 2 < self.undo.len() { return }
+        var starts = List<u32>()
+        for i in self.stale..self.undo_at.len() { starts.push(self.undo_at[i] - u32.wrap(start)) }
+        self.undo = self.undo[start..].copy()
+        self.undo_at = starts
+        self.stale = 0
     }
 
     // Its outcome, then what undoes it from the `from`th row back on, the last changed first, or
     // what it copied from there on, as many as fit in `room` bytes and `most` rows once it has
-    // ended. A row that takes more than `room` by itself comes alone.
+    // ended. A row that takes more than `room` by itself comes alone. One that streams gives its
+    // rows in order and before it ends, none from before those it still has.
     fn page(self, from: i64, most: usize, room: usize) -> List<u8> {
-        let count = i64.wrap(self.undo_at.len())
-        var next = from.max(0).min(count)
+        let count = self.forgotten + i64.wrap(self.undo_at.len() - self.stale)
+        let ready = self.stream or self.ended_now()
+        var next = from.max(self.forgotten).min(count)
         var body = List<u8>()
-        if self.ended_now() {
+        if ready and from >= self.forgotten {
             var taken: usize = 0
             while next < count and taken < most {
-                let i = usize.wrap(if self.copying != none { next } else { count - 1 - next })
-                let start = usize(self.undo_at[i])
-                let end = if i + 1 < self.undo_at.len() { usize(self.undo_at[i + 1]) } else { self.undo.len() }
+                let i = if self.stream or self.copying != none { usize.wrap(next - self.forgotten) + self.stale } else { usize.wrap(count - 1 - next) }
+                let (start, end) = (self.row_start(i), self.row_start(i + 1))
                 if taken > 0 and EDIT_HEAD_BYTES + body.len() + end - start > room { break }
                 for b in start..end { body.push(self.undo[b]) }
                 next += 1
@@ -267,14 +650,14 @@ impl EditJob {
         var out = List<u8>()
         out.reserve(EDIT_HEAD_BYTES + body.len())
         put_i32(mut out, self.phase)
-        put_i32(mut out, 0)
+        put_i32(mut out, i32.wrap(self.refused))
         put_i64(mut out, self.done)
         put_i64(mut out, self.total)
         put_i64(mut out, self.changed)
         put_i64(mut out, self.conflicts)
         put_i64(mut out, self.failed)
         put_i64(mut out, next)
-        put_i64(mut out, if self.ended_now() { count } else { 0 })
+        put_i64(mut out, if ready { count } else { 0 })
         out.extend(body)
         return out
     }
@@ -297,11 +680,19 @@ impl Edits {
         return if held >= MAX_EDIT_BYTES { 0 } else { MAX_EDIT_BYTES - held }
     }
 
-    pub fn page(self, plugin: String, id: i64, from: i64, most: usize, room: usize) -> List<u8>? {
+    /// What `plugin`'s edit `id` answers a read, and whether reading on from there forgets rows.
+    pub fn page(self, plugin: String, id: i64, from: i64, most: usize, room: usize) -> (List<u8>, bool)? {
         for j in self.jobs {
-            if j.id == id and j.plugin == plugin { return some(j.page(from, most, room)) }
+            if j.id == id and j.plugin == plugin { return some((j.page(from, most, room), j.stream and from > j.forgotten)) }
         }
         return none
+    }
+
+    /// Forgets the rows of `plugin`'s edit `id` before the `from`th, where it streams them.
+    pub fn forget(mut self, plugin: String, id: i64, from: i64) {
+        for i in 0..self.jobs.len() {
+            if self.jobs[i].id == id and self.jobs[i].plugin == plugin { self.jobs[i].forget(from) }
+        }
     }
 
     /// Stops `plugin`'s edit `id` where it is, or forgets it where it has ended.
@@ -337,6 +728,9 @@ impl EditJob {
         self.phase = phase
         self.ended = now
         self.rows = []
+        self.sets = Map()
+        self.mixes = Map()
+        self.named_bytes = 0
     }
 }
 
@@ -357,12 +751,12 @@ fn an_undo_comes_back_last_first_and_only_once_done() {
     job.replaced(EditRow { x: 1, y: 2, z: -3, expect: 9, state: 1 })
     job.replaced(EditRow { x: 1, y: 2, z: -3, expect: 8, state: 9 })
     edits.jobs.push(job)
-    assert(edits.page("ward", 3, 0, 10, 4096)!.len() == EDIT_HEAD_BYTES, "nothing to undo while it runs")
+    assert(edits.page("ward", 3, 0, 10, 4096)!.0.len() == EDIT_HEAD_BYTES, "nothing to undo while it runs")
     assert(edits.page("other", 3, 0, 10, 4096) == none, "another plugin's")
     edits.end("ward", 3, 100)
-    let page = edits.page("ward", 3, 0, 1, 4096)!
+    let (page, _) = edits.page("ward", 3, 0, 1, 4096)!
     assert(row_at(page, EDIT_HEAD_BYTES)!.0.expect == 8, "last first")
-    assert(row_at(edits.page("ward", 3, 1, 1, 4096)!, EDIT_HEAD_BYTES)!.0.state == 1, "then the first")
+    assert(row_at(edits.page("ward", 3, 1, 1, 4096)!.0, EDIT_HEAD_BYTES)!.0.state == 1, "then the first")
     edits.expire(100 + EDIT_KEPT_TICKS - 1)
     assert(not edits.is_empty() and edits.working() == 0, "kept")
     edits.expire(100 + EDIT_KEPT_TICKS)
@@ -384,10 +778,32 @@ fn edits_are_held_to_what_is_left_to_do_and_undo() {
     edits.jobs[0].replaced(EditRow { x: 0, y: 1, z: 1, state: 1, data: big.copy() })
     edits.jobs[0].replaced(EditRow { x: 2, y: 1, z: 1, state: 1 })
     edits.end("ward", 1, 5)
-    let first = edits.page("ward", 1, 0, 10, 100)!
+    let (first, _) = edits.page("ward", 1, 0, 10, 100)!
     assert(row_at(first, EDIT_HEAD_BYTES)!.0.x == 2 and first.len() == EDIT_HEAD_BYTES + EDIT_BYTES, "the big one waits")
-    let second = edits.page("ward", 1, 1, 10, 100)!
+    let (second, _) = edits.page("ward", 1, 1, 10, 100)!
     assert(row_at(second, EDIT_HEAD_BYTES)!.0.data == big, "the big one alone")
+}
+
+@test
+fn sets_count_while_an_edit_runs_and_go_as_it_ends() {
+    var pairs = List<u8>()
+    for i in 0..100 {
+        put_i32(mut pairs, i * 2)
+        put_i32(mut pairs, i * 2)
+    }
+    var edits = Edits()
+    for id in 1i64..4 {
+        var job = EditJob { id: id, plugin: "ward", flags: 2, rate: 10, rows: [], total: 1 }
+        job.name(EditRow { x: 0, y: 0, z: 0, expect: 0, state: 0, kind: ROW_SET, count: 800, data: pairs.copy() })
+        job.name(EditRow { x: 0, y: 0, z: 0, expect: 0, state: 0, kind: ROW_MIX, count: 800, data: pairs.copy() })
+        assert(job.held() == 1600, "{job.held()} bytes")
+        edits.jobs.push(job)
+    }
+    edits.end("ward", 2, 5)
+    assert(edits.jobs.len() == 3 and edits.jobs[1].held() == 0 and edits.jobs[1].sets.is_empty() and edits.jobs[1].mixes.is_empty(), "an ended edit kept its sets")
+    assert(edits.jobs[0].held() == 1600 and edits.jobs[2].held() == 1600, "another's went too")
+    edits.end("ward", 2, 6)
+    assert(edits.jobs.len() == 2 and edits.jobs[0].id == 1 and edits.jobs[1].id == 3, "not forgotten")
 }
 
 @test
@@ -425,4 +841,191 @@ fn rows_of_other_kinds_are_read_back() {
     var cut = List<u8>()
     put_row(mut cut, EditRow { x: 0, y: 0, z: 0, state: 0, kind: ROW_LINE, count: 0 })
     assert(count_rows(cut, 1, 1, 0, 16) == none, "an empty line")
+}
+
+@test
+fn a_streamed_edit_gives_its_rows_in_order_as_it_runs() {
+    var edits = Edits()
+    edits.jobs.push(EditJob { id: 1, plugin: "ward", flags: 2, rate: 10, rows: [], total: 0, stream: true })
+    // Two blocks of a line in each of 20 ticks. A tick's end closes the row it made.
+    var kept = List<List<u8>>()
+    var next = 0i64
+    for tick in 0..20 {
+        for x in 0..2 { edits.jobs[0].replaced(EditRow { x: tick * 2 + x, y: 1, z: 1, expect: 3, state: 2 }) }
+        edits.jobs[0].close_row()
+        let (page, forgets) = edits.page("ward", 1, next, 100, 4096)!
+        assert(forgets == (next > i64(tick) - 1 and tick > 0), "tick {tick} forgets")
+        let (r, end) = row_at(page, EDIT_HEAD_BYTES)!
+        assert(r.kind == ROW_LINE and r.x == tick * 2 and r.count == 2 and end == page.len(), "tick {tick} alone")
+        assert(i64.wrap(u64_at(page, 48)) == i64(tick) + 1 and u64_at(page, 48) == u64_at(page, 56), "rows are counted from the first")
+        kept.push(page)
+        edits.forget("ward", 1, next)
+        next = i64(tick) + 1
+        assert(edits.jobs[0].held() == 28 + 4, "tick {tick} holds {edits.jobs[0].held()}")
+        assert(edits.jobs[0].undo.len() <= 28 * 3, "forgotten rows pile up")
+    }
+    // The same rows again until they're let go of, and none from before.
+    let (again, _) = edits.page("ward", 1, 19, 100, 4096)!
+    assert(again == kept[19], "a row changed after it was read")
+    let (old, forgets) = edits.page("ward", 1, 0, 100, 4096)!
+    assert(old.len() == EDIT_HEAD_BYTES and i64.wrap(u64_at(old, 48)) == 19 and not forgets, "a read from before those kept")
+    // Another plugin's word and a number past the end forget nothing they shouldn't.
+    edits.forget("other", 1, 20)
+    assert(edits.jobs[0].held() == 32, "another plugin's")
+    edits.forget("ward", 1, 5000)
+    assert(edits.jobs[0].held() == 0 and i64.wrap(u64_at(edits.page("ward", 1, 5000, 100, 4096)!.0, 48)) == 20, "past the end")
+    edits.jobs[0].replaced(EditRow { x: 90, y: 1, z: 1, expect: 3, state: 2 })
+    assert(row_at(edits.page("ward", 1, 20, 100, 4096)!.0, EDIT_HEAD_BYTES)!.0.x == 90, "it goes on after")
+    // Those forgotten take no room, though the bytes stay until they're half of it.
+    for x in 0..9 { edits.jobs[0].replaced(EditRow { x: 100 + x * 2, y: 1, z: 1, expect: 3, state: 2 }) }
+    edits.forget("ward", 1, 21)
+    assert(edits.jobs[0].undo.len() == 10 * 24 and edits.jobs[0].held() == 9 * 28, "holds {edits.jobs[0].held()}")
+    assert(row_at(edits.page("ward", 1, 21, 1, 4096)!.0, EDIT_HEAD_BYTES)!.0.x == 100, "the first one left")
+    // One that doesn't stream keeps them all.
+    edits.jobs[0].stream = false
+    edits.forget("ward", 1, 25)
+    assert(edits.jobs[0].held() == 9 * 28, "an ordinary edit's")
+}
+
+@test
+fn refusals_are_counted_apart_and_among_conflicts() {
+    var job = EditJob { id: 1, plugin: "ward", flags: 2, rate: 10, rows: [], total: 0 }
+    job.conflicts += 2
+    for _ in 0..3 { job.refuse() }
+    let page = job.page(0, 0, 4096)
+    assert(i32_at(page, 4) == 3 and i64.wrap(u64_at(page, 32)) == 5, "{i32_at(page, 4)} of {u64_at(page, 32)}")
+    job.refused = 0xFFFFFFFE
+    for _ in 0..3 { job.refuse() }
+    assert(u32.wrap(i32_at(job.page(0, 0, 4096), 4)) == 0xFFFFFFFF, "it stops at its maximum")
+}
+
+fn u64_at(bytes: List<u8>, at: usize) -> u64 {
+    return u64(u32.wrap(i32_at(bytes, at))) | u64(u32.wrap(i32_at(bytes, at + 4))) << 32
+}
+
+// Rows of a set, a mix or a box: `low` is x, y, z, the expected state and the state.
+fn payload(kind: i32, low: List<i32>, values: List<i32>) -> List<u8> {
+    var out = List<u8>()
+    for v in low { put_i32(mut out, v) }
+    put_i32(mut out, kind)
+    put_i32(mut out, i32.wrap(values.len() * 4))
+    for v in values { put_i32(mut out, v) }
+    return out
+}
+
+@test
+fn a_box_is_walked_chunk_by_chunk_once_each() {
+    for (x, y, z, wide, tall, deep) in [(-3, 5, 14, 40, 3, 21), (0, 0, 0, 16, 1, 16), (15, -4, -17, 1, 7, 2), (4, 0, 4, 3, 2, 2)] {
+        let (r, _) = row_at(payload(ROW_BOX, [x, y, z, -1, 1], [wide, tall, deep]), 0)!
+        assert(r.count == wide * tall * deep, "count {r.count}")
+        var seen = Set<(i32, i32, i32)>()
+        var chunks = List<(i32, i32)>()
+        var here = r.walk(0)
+        for n in 0..r.count {
+            let same = r.walk(n)
+            assert((same.x, same.y, same.z) == (here.x, here.y, here.z) and same.left() == here.left(), "block {n} is {same.x} {same.y} {same.z}, not {here.x} {here.y} {here.z}")
+            assert(here.x >= x and here.x < x + wide and here.y >= y and here.y < y + tall and here.z >= z and here.z < z + deep, "outside at {n}")
+            seen.insert((here.x, here.y, here.z))
+            let chunk = (here.x >> 4, here.z >> 4)
+            if chunks.is_empty() or chunks[chunks.len() - 1] != chunk {
+                assert(not chunks.contains(chunk), "back in {chunk.0} {chunk.1}")
+                chunks.push(chunk)
+            }
+            let left = here.left()
+            if not here.step() {
+                assert(left == 1, "{left} left at the end of a chunk")
+                here = r.walk((n + 1).min(r.count - 1))
+            }
+        }
+        assert(i32.wrap(seen.len()) == r.count, "{seen.len()} of {r.count}")
+    }
+    let at = EditRow { x: 30, y: 1, z: 2, state: 1, kind: ROW_LINE, count: 9 }.walk(7)
+    assert((at.x, at.y, at.z) == (37, 1, 2), "a line goes east")
+}
+
+@test
+fn a_set_has_its_ranges_or_all_others() {
+    let of = |except: i32| StateSet.of(row_at(payload(ROW_SET, [3, 0, 0, except, 0], [40, 49, 5, 5, 45, 60, 7, 9]), 0)!.0)
+    for state in [5u32, 7, 9, 40, 50, 60] { assert(of(0).has(state) and not of(1).has(state), "{state} is in it") }
+    for state in [0u32, 4, 6, 10, 39, 61, 4000] { assert(not of(0).has(state) and of(1).has(state), "{state} isn't") }
+}
+
+@test
+fn a_mix_picks_the_same_for_a_place_in_every_version() {
+    let mix = Mix.of(row_at(payload(ROW_MIX, [0, 0, 0, i32.wrap(0x89ABCDEFu32), 0x1234567], [10, 1, 20, 3, 30, 6]), 0)!.0)
+    var picks = List<u32>()
+    for (x, y, z) in [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1), (-5, 70, 1000), (-30000000, -64, 29999999), (7, 7, 7), (8, 7, 7), (100, 64, -100), (33, -20, 6)] { picks.push(mix.pick(x, y, z)) }
+    assert(picks == [30u32, 10, 30, 10, 30, 30, 30, 30, 20, 20], "{picks}")
+    var counts = [0, 0, 0]
+    for x in 0..50 { for y in 0..10 { for z in 0..50 { counts[usize(mix.pick(x, y, z) / 10 - 1)] += 1 } } }
+    assert((counts[0] - 2500).abs() < 200 and (counts[1] - 7500).abs() < 300 and (counts[2] - 15000).abs() < 300, "{counts}")
+}
+
+@test
+fn boxes_sets_and_mixes_are_held_to_their_limits() {
+    let named = payload(ROW_SET, [63, 0, 0, 1, 0], [1, 2])
+    let mixed = payload(ROW_MIX, [5, 0, 0, 9, 9], [1, 2147483646, 2, 1])
+    let box = payload(ROW_BOX, [0, 0, 0, i32.wrap(EDIT_NAMED) + 63, i32.wrap(EDIT_NAMED) + 5], [100, 16, 100])
+    let joined = |rows: List<List<u8>>| {
+        var out = List<u8>()
+        for r in rows { out.extend(r) }
+        count_rows(out, 100, 1, 0, 16)
+    }
+    assert(joined([named.copy(), mixed.copy(), box.copy()]) == some(160000i64), "a good one")
+    assert(joined([mixed.copy(), box.copy()]) == none and joined([named.copy(), box.copy()]) == none and joined([named.copy(), box.copy(), mixed.copy()]) == none, "named by none before it")
+    for bad in [
+        payload(ROW_SET, [64, 0, 0, 0, 0], [1, 2]), payload(ROW_SET, [-1, 0, 0, 0, 0], [1, 2]), payload(ROW_SET, [0, 1, 0, 0, 0], [1, 2]), payload(ROW_SET, [0, 0, 0, 2, 0], [1, 2]), payload(ROW_SET, [0, 0, 0, 0, 1], [1, 2]),
+        payload(ROW_SET, [0, 0, 0, 0, 0], [2, 1]), payload(ROW_SET, [0, 0, 0, 0, 0], [1, 100]), payload(ROW_SET, [0, 0, 0, 0, 0], [1]), payload(ROW_SET, [0, 0, 0, 0, 0], []),
+        payload(ROW_MIX, [0, 0, 0, 0, 0], [1, 0]), payload(ROW_MIX, [0, 0, 0, 0, 0], [100, 1]), payload(ROW_MIX, [0, 0, 0, 0, 0], [1, 2147483647, 2, 1]), payload(ROW_MIX, [0, 0, 0, 0, 0], [1, -1]),
+        payload(ROW_BOX, [0, 0, 0, -1, 1], [1, 17, 1]), payload(ROW_BOX, [0, 0, 0, -1, 1], [0, 1, 1]), payload(ROW_BOX, [0, 0, 0, -1, 1], [65536, 2, 2049]), payload(ROW_BOX, [0, 0, 0, -1, 1], [1, 1]),
+        payload(ROW_BOX, [2147483000, 0, 0, -1, 1], [1000, 1, 1]), payload(ROW_BOX, [0, 0, 0, -1, 100], [1, 1, 1]), payload(ROW_BOX, [0, 0, 0, i32.wrap(EDIT_NAMED), 1], [1, 1, 1]),
+    ] { assert(joined([named.copy(), bad.copy()]) == none, "taken: {bad}") }
+    var most = List<i32>()
+    for i in 0..4096 { most.extend([i % 100, 1]) }
+    assert(joined([payload(ROW_MIX, [0, 0, 0, 0, 0], most)]) == some(0i64), "4,096 pairs")
+    most.extend([1, 1])
+    assert(joined([payload(ROW_MIX, [0, 0, 0, 0, 0], most)]) == none, "one pair more")
+}
+
+@test
+fn a_turned_box_is_where_its_blocks_go() {
+    let (at, sizes) = ((-3, 70, 12), (5, 3, 2))
+    for mirror in 0..3 { for rotation in 0..4 { for over in [false, true] {
+        let t = Turn { mirror: mirror, rotation: rotation, over: over, by: (100, 40, -7) }
+        let ((x, y, z), (wide, tall, deep)) = t.area(at, sizes)
+        var seen = Set<(i32, i32, i32)>()
+        for a in 0..sizes.0 { for b in 0..sizes.1 { for c in 0..sizes.2 {
+            let (px, py, pz) = t.place(at.0 + a, at.1 + b, at.2 + c)
+            assert(i64(px) >= x and i64(px) < x + i64(wide) and i64(py) >= y and i64(py) < y + i64(tall) and i64(pz) >= z and i64(pz) < z + i64(deep), "{mirror} {rotation} {over}: {px} {py} {pz} is outside")
+            seen.insert((px, py, pz))
+            // The middle of a block goes to the middle of where the block goes.
+            assert(t.point(f64(at.0 + a) + 0.5, f64(at.1 + b) + 0.5, f64(at.2 + c) + 0.5) == (f64(px) + 0.5, f64(py) + 0.5, f64(pz) + 0.5), "{mirror} {rotation} {over}: the middle")
+        } } }
+        assert(seen.len() == 30 and wide * tall * deep == 30, "{seen.len()} places")
+    } } }
+    // Mirrored left to right, then a quarter clockwise.
+    assert(Turn { mirror: 1, rotation: 1, by: (0, 0, 0) }.place(3, 5, 2) == (2, 5, 3), "the order")
+}
+
+@test
+fn rows_are_placed_by_the_turn_before_them() {
+    let turn = |mirror: i32, rotation: i32, x: i32, y: i32, z: i32| payload(ROW_TURN, [x, y, z, mirror, rotation], [])
+    let block = |y: i32| payload(0, [2, y, 0, -1, 1], [])[..24].copy()
+    let count = |rows: List<List<u8>>| {
+        var out = List<u8>()
+        for r in rows { out.extend(r) }
+        count_rows(out, 100, 9, 0, 16)
+    }
+    assert(count([turn(4, 0, 0, 15, 0), block(15)]) == some(1i64) and count([turn(4, 0, 0, 15, 0), block(16)]) == none, "heights are those after it")
+    assert(count([turn(0, 0, 0, -20, 0), block(20), turn(0, 0, 0, 0, 0), block(3)]) == some(2i64) and count([turn(0, 0, 0, -20, 0), block(20), turn(0, 0, 0, 0, 0), block(20)]) == none, "up to the next")
+    assert(count([turn(0, 2, 2147483647, 0, 0), block(1)]) == some(1i64) and count([turn(0, 0, 2147483646, 0, 0), block(1)]) == none, "past the last block there is")
+    for bad in [turn(3, 0, 0, 0, 0), turn(7, 0, 0, 0, 0), turn(8, 0, 0, 0, 0), turn(0, 4, 0, 0, 0), turn(0, -1, 0, 0, 0), payload(ROW_TURN, [0, 0, 0, 0, 0], [1])] { assert(count([bad.copy(), block(1)]) == none, "taken: {bad}") }
+
+    let quarter = Turn { rotation: 1, by: (10, 0, 0) }
+    let line = quarter.row(EditRow { x: 1, y: 2, z: 3, state: 5, kind: ROW_LINE, count: 40 })
+    assert(line.kind == ROW_BOX and line.sizes() == (1, 1, 40) and (line.x, line.y, line.z) == (7, 2, 1), "a line goes south")
+    let cells = Turn { over: true, by: (0, 7, 0) }.row(EditRow { x: 5, y: 1, z: 6, state: 1, kind: ROW_BIOME, count: 2 })
+    assert((cells.x, cells.y, cells.z) == (4, 0, 4) and cells.count == 2, "cells upside down: {cells.x} {cells.y} {cells.z}")
+    let gone = quarter.row(EditRow { x: 1, y: 2, z: 3, state: 0, kind: ROW_REMOVE, data: [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1] })
+    assert((gone.x, gone.y, gone.z) == (1, 2, 3), "one that's taken out isn't turned")
 }

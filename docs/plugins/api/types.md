@@ -89,6 +89,9 @@ Which way to reflect a block selection before turning it.
 | `none` | 0 | Leave the selection as it is. |
 | `left_right` | 1 | Reverse Z, swapping north and south. |
 | `front_back` | 2 | Reverse X, swapping east and west. |
+| `upside_down` | 4 | Reverse Y, turning over each block that can be upside down. |
+| `upside_down_left_right` | 5 | Reverse Y and Z, as `upside_down` and `left_right` together. |
+| `upside_down_front_back` | 6 | Reverse Y and X, as `upside_down` and `front_back` together. |
 
 ### BlockRotation
 

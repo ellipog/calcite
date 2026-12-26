@@ -89,6 +89,9 @@ description: 插件 API 中的所有枚举和记录布局，包括它们的值�
 | `none` | 0 | 不进行镜像。 |
 | `left_right` | 1 | 反转 Z 轴，交换南北方向。 |
 | `front_back` | 2 | 反转 X 轴，交换东西方向。 |
+| `upside_down` | 4 | 翻转 Y 轴方向，每个能上下颠倒的方块都会翻过来。 |
+| `upside_down_left_right` | 5 | 翻转 Y 轴和 Z 轴方向，相当于 `upside_down` 加 `left_right`。 |
+| `upside_down_front_back` | 6 | 翻转 Y 轴和 X 轴方向，相当于 `upside_down` 加 `front_back`。 |
 
 ### BlockRotation
 

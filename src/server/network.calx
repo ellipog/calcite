@@ -348,7 +348,7 @@ import world.experience_orb.{ExperienceOrb, Follower, Mask, orb_values}
 import world.entity_errors.{entity_field_errors, player_field_errors}
 import world.entity_classes.{entity_simple_name}
 import world.knot.{LeashKnot}
-import world.hanging.{FRAME, GLOW_FRAME, Hanging, PAINTING, TURNED_THROUGH, data_2d, step as hanging_step}
+import world.hanging.{FRAME, GLOW_FRAME, Hanging, PAINTING, TURNED_THROUGH, counter_clockwise, data_2d, from_2d, from_3d, step as hanging_step, turned_hanging}
 import world.fangs.{EvokerFangs}
 import world.light.{LightStates}
 import world.lightning.{BoltDue, LightningBolt}
@@ -454,7 +454,7 @@ import world.states.{Prop, StateCodec}
 import worldgen.shapes.{concrete_of, mossy_topper, touches_liquid, update_from_neighbours}
 import worldgen.generator.{JigsawPlacement, Placement as GenPlacement, StructurePlacement, TemplatePlacement}
 import worldgen.pieces.{Start}
-import worldgen.template.{Bounds, CLOCKWISE_180, CLOCKWISE_90, COUNTERCLOCKWISE_90, FRONT_BACK, LEFT_RIGHT, MIRROR_NONE, ROTATION_NONE, EntityInfo, Template, TemplateAsk, template_path_valid, template_tag}
+import worldgen.template.{Bounds, CLOCKWISE_180, CLOCKWISE_90, COUNTERCLOCKWISE_90, FRONT_BACK, LEFT_RIGHT, MIRROR_NONE, ROTATION_NONE, EntityInfo, Template, TemplateAsk, template_path_valid, template_tag, turned_yaw}
 import worldgen.block_entities.{light_limit, randomizable as loot_container_kind, trial_config as trial_config_read}
 import world.containers.{Opening, Part, items_at, items_of, keep_items, opening, put_items, start_open, stop_open}
 import world.container_loot.{vehicle_loot, loot_table_of, trade_exploring, unpack_loot}
@@ -480,7 +480,7 @@ import world.portal.{Heights, PortalSite, Rect, exit_target, free_position, larg
 import world.path_finder.{Node as PathNode}
 import world.pos.{BlockPos, ChunkPos}
 import world.change_log.{CHANGE_ENTITY_PUT, CHANGE_ITEM_MADE, CHANGE_ITEM_TAKEN, ChangeCause, ItemNote}
-import world.edits.{COPY_BIOMES, COPY_ENTITIES, Copying, EDIT_ANY, EDIT_DONE, EDIT_RUNNING, EDIT_STOPPED, EditJob, EditRow, MAX_EDIT_RATE, ROW_ADD, ROW_BIOME, ROW_REMOVE, row_at}
+import world.edits.{COPY_BIOMES, COPY_ENTITIES, Copying, EDIT_ANY, EDIT_BYTES, EDIT_DONE, EDIT_RUNNING, EDIT_STOPPED, EditJob, EditRow, MAX_EDIT_RATE, MAX_UNDO_ROW, ROW_ADD, ROW_BIOME, ROW_BLOCK, ROW_BOX, ROW_LINE, ROW_MIX, ROW_NBT_BYTES, ROW_REMOVE, ROW_SET, ROW_TURN, Turn, row_at}
 import world.guards.{Guards, guards_id}
 import world.world_causes.{ACT_ARRIVE, ACT_BREAK, ACT_BUILD, ACT_DROP, ACT_ENTER, ACT_FALL_HURT, ACT_HEAL, ACT_HUNGER, ACT_HURT_ANIMAL, ACT_HURT_MONSTER, ACT_LEAVE, ACT_MOB_HURT, ACT_MOB_SPAWN, ACT_MONSTER_SPAWN, ACT_OPEN, ACT_PICK_UP, ACT_PLACED_HURT, ACT_PLAYER_HURT, ACT_PVP, ACT_STEP, ACT_TRAMPLE, ACT_USE, ACT_USE_ENTITY, ACT_WARP, CAUSE_COMMAND, CAUSE_CREEPER, CAUSE_EXPLOSION, CAUSE_FALLING, CAUSE_FIREBALL, CAUSE_GROWTH, CAUSE_HOPPER, CAUSE_LIGHTNING, CAUSE_MOB, CAUSE_OTHER, CAUSE_PLAYER, CAUSE_PLUGIN, CAUSE_PORTAL, CAUSE_REDSTONE, CAUSE_TNT, CAUSE_WITHER}
 import plugin.abi_v1.{EVENT_EXPLOSION}
@@ -2974,7 +2974,7 @@ impl LentWorlds for LentLevels {
         return page
     }
 
-    fn edit(self, dim: usize, plugin: String, id: i64, from: i64, most: usize) -> List<u8>? {
+    fn edit(self, dim: usize, plugin: String, id: i64, from: i64, most: usize) -> (List<u8>, bool)? {
         let lent = self.level(dim) else return none
         let level = unsafe { level_at(lent.at) }
         let page = level.value.edits.page(plugin, id, from, most, PLUGIN_PAGE)
@@ -22093,7 +22093,7 @@ impl Network {
         if threshold <= 0 {
             return false
         }
-        if self.players_online() == 0 and self.pregens.is_empty() and not self.tick_rate.sprinting() {
+        if self.nobody_here() {
             self.empty_ticks = self.empty_ticks.wrapping_add(1)
         } else {
             self.empty_ticks = 0
@@ -22118,6 +22118,16 @@ impl Network {
             self.profiler.add_phase_since(PHASE_PERSISTENCE, save_0)
         }
         return true
+    }
+
+    fn nobody_here(self) -> bool {
+        return self.players_online() == 0 and self.pregens.is_empty() and not self.tick_rate.sprinting()
+    }
+
+    // Whether `paused` is about to say so of this tick.
+    fn pausing(self) -> bool {
+        let threshold = self.pause_when_empty.wrapping_mul(20)
+        return threshold > 0 and self.nobody_here() and self.empty_ticks.wrapping_add(1) >= threshold
     }
 
     /// The levels in the order vanilla's `getAllLevels` has them, `MinecraftServer.levels`, which
@@ -38002,6 +38012,7 @@ impl Network {
             next.adopt_protection(old.host)
             next.edits.extend(old.host.edits)
             next.edits_ended.extend(old.host.edits_ended)
+            next.edits_read.extend(old.host.edits_read)
             if self.link.recording() {
                 self.link.keep_routes(old.host.take_routes())
                 self.link.keep_clocks(old.host.take_clocks())
@@ -114372,6 +114383,7 @@ impl Network {
     fn requested_edits(mut self) {
         var queued = List<(u64, EditJob)>()
         var ended = List<(u64, String, i64)>()
+        var taken = List<(u64, String, i64, i64)>()
         if let driver = mut self.driver.value {
             if not driver.host.edits.is_empty() {
                 queued = driver.host.edits.copy()
@@ -114380,6 +114392,10 @@ impl Network {
             if not driver.host.edits_ended.is_empty() {
                 ended = driver.host.edits_ended.copy()
                 driver.host.edits_ended.clear()
+            }
+            if not driver.host.edits_read.is_empty() {
+                taken = driver.host.edits_read.copy()
+                driver.host.edits_read.clear()
             }
         }
         for (world, job) in queued {
@@ -114390,6 +114406,10 @@ impl Network {
             let d = self.plugin_world_slot(world) else continue
             self.levels[d].edits.end(plugin, id, self.world.game_time)
         }
+        for (world, plugin, id, from) in taken {
+            let d = self.plugin_world_slot(world) else continue
+            self.levels[d].edits.forget(plugin, id, from)
+        }
         for d in 0..self.levels.len() {
             if self.levels[d].edits.is_empty() { continue }
             self.levels[d].edits.expire(self.world.game_time)
@@ -114398,9 +114418,23 @@ impl Network {
             let share = (MAX_EDIT_RATE / working).max(1)
             for i in 0..self.levels[d].edits.jobs.len() {
                 if self.levels[d].edits.jobs[i].phase >= EDIT_DONE { continue }
+                // A paused server calls no plugin, so what a stop then saved would have no undo.
+                if self.levels[d].edits.jobs[i].stream and self.pausing() { continue }
+                // Nobody would keep what undoes the rest, and a plugin that's off is back only after a restart.
+                if self.levels[d].edits.jobs[i].stream and not self.plugin_is_on(self.levels[d].edits.jobs[i].plugin) {
+                    self.levels[d].edits.jobs[i].finish(EDIT_STOPPED, self.world.game_time)
+                    continue
+                }
                 if let area = self.levels[d].edits.jobs[i].copying { self.go_on_copying(d, i, area, share) } else { self.go_on_editing(d, i, share) }
+                self.levels[d].edits.jobs[i].close_row()
             }
         }
+    }
+
+    fn plugin_is_on(self, id: String) -> bool {
+        let driver = self.driver.value else return false
+        let owner = driver.host.find(id) else return false
+        return self.plugin_enabled(owner)
     }
 
     // The next `most` blocks of the `i`th edit in the level `d`, or as far as the chunks it needs are loaded,
@@ -114426,8 +114460,20 @@ impl Network {
         var left = most
         var moods = List<ChunkPos>()
         let room = self.edit_limit(d, i)
-        while left > 0 {
-            let (r, next) = row_at(self.levels[d].edits.jobs[i].rows, self.levels[d].edits.jobs[i].at) else break
+        var stuck = false
+        var turned = Map<u32, u32>()
+        while left > 0 and not stuck {
+            let (given, next) = row_at(self.levels[d].edits.jobs[i].rows, self.levels[d].edits.jobs[i].at) else break
+            if given.kind == ROW_SET or given.kind == ROW_MIX or given.kind == ROW_TURN {
+                // Making one takes about as long as going through as many blocks as it has pairs.
+                left -= i32.wrap(given.data.len() / 8).max(1)
+                self.levels[d].edits.jobs[i].name(given)
+                self.levels[d].edits.jobs[i].at = next
+                turned.clear()
+                continue
+            }
+            let turn = self.levels[d].edits.jobs[i].turn
+            let r = if let t = turn { turned_row(t, given) } else { given }
             if self.levels[d].edits.jobs[i].keep and self.levels[d].edits.jobs[i].held() >= room {
                 self.levels[d].edits.jobs[i].finish(EDIT_STOPPED, self.world.game_time)
                 break
@@ -114437,7 +114483,7 @@ impl Network {
                 let known = r.x >= -30000000 and r.x < 30000000 and r.z >= -30000000 and r.z < 30000000
                 let k = ChunkPos { x: r.x >> 4, z: r.z >> 4 }
                 if known and not (self.levels[d].full(k) and (r.kind == ROW_BIOME or self.levels[d].entities_are_in(k.pack()))) {
-                    self.ask_edit_chunks(d, i)
+                    self.ask_edit_chunks(d, i, (r.x >> 4, r.z >> 4))
                     break
                 }
                 left -= r.count
@@ -114452,68 +114498,102 @@ impl Network {
                 }
                 continue
             }
-            let (x, y, z) = (r.x + self.levels[d].edits.jobs[i].into, r.y, r.z)
-            let inside = x >= -30000000 and x < 30000000 and z >= -30000000 and z < 30000000
-            if inside and not self.levels[d].full(ChunkPos { x: x >> 4, z: z >> 4 }) {
-                self.ask_edit_chunks(d, i)
-                break
-            }
-            left -= 1
-            self.levels[d].edits.jobs[i].into += 1
-            if self.levels[d].edits.jobs[i].into == r.count {
-                self.levels[d].edits.jobs[i].at = next
-                self.levels[d].edits.jobs[i].into = 0
-            }
-            self.levels[d].edits.jobs[i].done += 1
-            let found = if inside { self.levels[d].state_here(x, y, z) } else { none }
-            let old = found else {
-                self.levels[d].edits.jobs[i].failed += 1
-                continue
-            }
-            if r.expect != EDIT_ANY and r.expect != old {
-                self.levels[d].edits.jobs[i].conflicts += 1
-                continue
-            }
-            if old == r.state and r.data.is_empty() { continue }
-            if self.levels[d].change_guarded(x, y, z) {
-                self.levels[d].edits.jobs[i].conflicts += 1
-                continue
-            }
-            let held = if f.has_block_entity(old) { self.levels[d].block_entity_tag(x, y, z) } else { none }
-            var changed = false
-            if old != r.state {
-                let scope = self.begin_block_navigation(d)
-                changed = self.levels[d].fill_set_block(shared.value, x, y, z, r.state, flags, UPDATE_LIMIT, mut row)
-                _ = self.end_block_navigation(d, scope)
-            }
-            if not r.data.is_empty() {
-                var at: usize = 0
-                var limit = Accounter.new(2097152, 510)
-                var loaded = false
-                if let ok(Tag.Compound(data)) = read_any(r.data, mut at, mut limit) {
-                    var problems = List<String>()
-                    if let ok(took) = self.levels[d].load_block_entity_input(x, y, z, data, items.copy(), true, mut problems) {
-                        loaded = true
-                        changed = changed or took
-                        self.resolve_loaded(d, x, y, z)
+            let (only, mix) = self.levels[d].edits.jobs[i].named(r)
+            let has_nbt = r.kind == ROW_BLOCK and not r.data.is_empty()
+            var here = r.walk(self.levels[d].edits.jobs[i].into)
+            var going = true
+            while going and left > 0 {
+                if self.levels[d].edits.jobs[i].keep and self.levels[d].edits.jobs[i].held() >= room {
+                    self.levels[d].edits.jobs[i].finish(EDIT_STOPPED, self.world.game_time)
+                    stuck = true
+                    break
+                }
+                let (x, y, z) = (here.x, here.y, here.z)
+                let inside = x >= -30000000 and x < 30000000 and z >= -30000000 and z < 30000000
+                if inside and not self.levels[d].full(ChunkPos { x: x >> 4, z: z >> 4 }) {
+                    self.ask_edit_chunks(d, i, (x >> 4, z >> 4))
+                    stuck = true
+                    break
+                }
+                left -= 1
+                self.levels[d].edits.jobs[i].into += 1
+                if self.levels[d].edits.jobs[i].into == r.count {
+                    self.levels[d].edits.jobs[i].at = next
+                    self.levels[d].edits.jobs[i].into = 0
+                    going = false
+                } else if not here.step() {
+                    here = r.walk(self.levels[d].edits.jobs[i].into)
+                }
+                self.levels[d].edits.jobs[i].done += 1
+                let found = if inside { self.levels[d].state_here(x, y, z) } else { none }
+                let old = found else {
+                    self.levels[d].edits.jobs[i].failed += 1
+                    continue
+                }
+                // The plugin asked for those a set leaves out to be left, so they're no conflicts.
+                if let states = only {
+                    if not states.value.has(old) { continue }
+                } else if r.expect != EDIT_ANY and r.expect != old {
+                    self.levels[d].edits.jobs[i].conflicts += 1
+                    continue
+                }
+                var state = if let m = mix { m.value.pick(x, y, z) } else { r.state }
+                if let t = turn {
+                    if let known = turned.get(state) {
+                        state = known
+                    } else {
+                        let made = f.rotate(f.mirror(if t.over { f.upend(state) } else { state }, t.mirror), t.rotation)
+                        turned.insert(state, made)
+                        state = made
                     }
                 }
-                if not loaded { self.levels[d].edits.jobs[i].failed += 1 }
-                row.valid = false
-            }
-            if not changed { continue }
-            self.levels[d].edits.jobs[i].changed += 1
-            // Its neighbours may have changed it as it was set, which undoing it has to expect.
-            let now = self.levels[d].state_here(x, y, z) ?? r.state
-            var back = List<u8>()
-            if let tag = held {
-                if let err(_) = tag.write_any(mut back) { back.clear() }
-            }
-            self.levels[d].edits.jobs[i].replaced(EditRow { x: x, y: y, z: z, expect: now, state: old, data: back })
-            if self.levels[d].edits.jobs[i].flags & UPDATE_NEIGHBORS != 0 { set.push((x, y, z, old)) }
-            if self.levels[d].has_drops() or self.levels[d].has_events() {
-                self.heard_now(d)
-                row.valid = false
+                if old == state and not has_nbt { continue }
+                if self.levels[d].change_guarded(x, y, z) {
+                    self.levels[d].edits.jobs[i].refuse()
+                    continue
+                }
+                var back = List<u8>()
+                if f.has_block_entity(old) {
+                    if let tag = self.levels[d].block_entity_tag(x, y, z) {
+                        if let err(_) = tag.write_any(mut back) { back.clear() }
+                    }
+                }
+                // It stays where nothing could bring it back.
+                if self.levels[d].edits.jobs[i].keep and EDIT_BYTES + back.len() > MAX_UNDO_ROW {
+                    self.levels[d].edits.jobs[i].failed += 1
+                    continue
+                }
+                var changed = false
+                if old != state {
+                    let scope = self.begin_block_navigation(d)
+                    changed = self.levels[d].fill_set_block(shared.value, x, y, z, state, flags, UPDATE_LIMIT, mut row)
+                    _ = self.end_block_navigation(d, scope)
+                }
+                if has_nbt {
+                    var at: usize = 0
+                    var limit = Accounter.new(ROW_NBT_BYTES, 510)
+                    var loaded = false
+                    if let ok(Tag.Compound(data)) = read_any(r.data, mut at, mut limit) {
+                        var problems = List<String>()
+                        if let ok(took) = self.levels[d].load_block_entity_input(x, y, z, data, items.copy(), true, mut problems) {
+                            loaded = true
+                            changed = changed or took
+                            self.resolve_loaded(d, x, y, z)
+                        }
+                    }
+                    if not loaded { self.levels[d].edits.jobs[i].failed += 1 }
+                    row.valid = false
+                }
+                if not changed { continue }
+                self.levels[d].edits.jobs[i].changed += 1
+                // Its neighbours may have changed it as it was set, which undoing it has to expect.
+                let now = self.levels[d].state_here(x, y, z) ?? state
+                self.levels[d].edits.jobs[i].replaced(EditRow { x: x, y: y, z: z, expect: now, state: old, data: back })
+                if self.levels[d].edits.jobs[i].flags & UPDATE_NEIGHBORS != 0 { set.push((x, y, z, old)) }
+                if self.levels[d].has_drops() or self.levels[d].has_events() {
+                    self.heard_now(d)
+                    row.valid = false
+                }
             }
         }
         for (x, y, z, old) in set { self.block_set(d, x, y, z, old) }
@@ -114577,7 +114657,7 @@ impl Network {
                 }
                 if old == r.state { continue }
                 if self.levels[d].cell_guarded(r.x & ~3, low + at * 4, r.z & ~3) {
-                    self.levels[d].edits.jobs[i].conflicts += 1
+                    self.levels[d].edits.jobs[i].refuse()
                     continue
                 }
                 biomes[index] = r.state
@@ -114610,7 +114690,7 @@ impl Network {
                     if let id = all.list.id_with_uuid(who) {
                         if let (px, py, pz) = all.list.place(id) {
                             if self.levels[d].change_guarded(mth_floor(px), mth_floor(py), mth_floor(pz)) {
-                                self.levels[d].edits.jobs[i].conflicts += 1
+                                self.levels[d].edits.jobs[i].refuse()
                                 return
                             }
                         }
@@ -114620,6 +114700,10 @@ impl Network {
             }
             let (id, back) = found else {
                 self.levels[d].edits.jobs[i].conflicts += 1
+                return
+            }
+            if self.levels[d].edits.jobs[i].keep and EDIT_BYTES + 4 + back.data.len() > MAX_UNDO_ROW {
+                self.levels[d].edits.jobs[i].failed += 1
                 return
             }
             // What rides it goes with it, as the row that brings it back has them, but players.
@@ -114640,11 +114724,11 @@ impl Network {
             return
         }
         if self.levels[d].change_guarded(r.x, r.y, r.z) {
-            self.levels[d].edits.jobs[i].conflicts += 1
+            self.levels[d].edits.jobs[i].refuse()
             return
         }
         var at: usize = 0
-        var limit = Accounter.new(2097152, 510)
+        var limit = Accounter.new(ROW_NBT_BYTES, 510)
         var added: (i64, i64)? = none
         if let ok(Tag.Compound(data)) = read_any(r.data, mut at, mut limit) {
             let (tag, x, y, z) = moved_entity(data, r.x, r.y, r.z)
@@ -114653,7 +114737,7 @@ impl Network {
                     let hangs = if kind.to_string() == "minecraft:painting" { hung_at(tag, r.x, r.y, r.z) } else { none }
                     let (px, py, pz) = hangs ?? (x, y, z)
                     if hangs != none and self.levels[d].change_guarded(mth_floor(px), mth_floor(py), mth_floor(pz)) {
-                        self.levels[d].edits.jobs[i].conflicts += 1
+                        self.levels[d].edits.jobs[i].refuse()
                         return
                     }
                     let source = Source { output: Output.Console, entity: none, x: px, y: py, z: pz, x_rot: 0.0f32, y_rot: 0.0f32, dim: d, level: OWNERS, silent: true }
@@ -114802,23 +114886,28 @@ impl Network {
     }
 
     // Asks for the first chunks the rest of the `i`th edit waits for, as a plugin's own terrain request does.
-    fn ask_edit_chunks(mut self, d: usize, i: usize) {
-        var wanted = List<(i32, i32)>()
+    fn ask_edit_chunks(mut self, d: usize, i: usize, first: (i32, i32)) {
+        var wanted: List<(i32, i32)> = [first]
         var at = self.levels[d].edits.jobs[i].at
         var into = self.levels[d].edits.jobs[i].into
-        for _ in 0..256 {
-            let (r, next) = row_at(self.levels[d].edits.jobs[i].rows, at) else break
-            // Blocks past the world's edge have no chunk to wait for.
-            var x = (i64(r.x) + i64(into)).max(-30000000)
-            let end = (i64(r.x) + (if r.kind == ROW_BIOME { 1i64 } else { i64(r.count) })).min(30000000)
-            while x < end and r.z >= -30000000 and r.z < 30000000 and wanted.len() < 8 {
-                let need = (i32.wrap(x >> 4), r.z >> 4)
-                if not wanted.contains(need) { wanted.push(need) }
-                x = ((x >> 4) + 1) * 16
+        var turn = self.levels[d].edits.jobs[i].turn
+        var looked = 0
+        while looked < 512 and wanted.len() < 8 {
+            let (given, next) = row_at(self.levels[d].edits.jobs[i].rows, at) else break
+            var r = given
+            looked += 1
+            if r.kind == ROW_TURN { turn = some(Turn.of(r)) } else if let t = turn { r = t.row(r) }
+            let many = if r.kind == ROW_LINE or r.kind == ROW_BOX { r.count } else { r.count.min(1) }
+            while into < many and looked < 512 and wanted.len() < 8 {
+                let here = r.walk(into)
+                let need = (here.x >> 4, here.z >> 4)
+                // Blocks past the world's edge have no chunk to wait for.
+                if here.x >= -30000000 and here.x < 30000000 and here.z >= -30000000 and here.z < 30000000 and not wanted.contains(need) { wanted.push(need) }
+                into += here.left()
+                looked += 1
             }
             at = next
             into = 0
-            if wanted.len() == 8 { break }
         }
         self.ask_plugin_chunks(d, wanted)
     }
@@ -170880,6 +170969,99 @@ fn entity_row(list: mut Entities, id: i32, same: bool) -> EditRow? {
     var data = List<u8>()
     if let err(_) = Tag.Compound(tag).write_any(mut data) { return none }
     return some(EditRow { x: mth_floor(x), y: mth_floor(y), z: mth_floor(z), state: 0, kind: ROW_ADD, data: data })
+}
+
+// The row `r` where `turn` puts it, an entity's data and all.
+fn turned_row(turn: Turn, r: EditRow) -> EditRow {
+    var out = turn.row(r)
+    if r.kind != ROW_ADD { return out }
+    let Tag.Compound(data) = tag_of(r.data) ?? Tag.End else return out
+    let (moved, x, y, z) = moved_entity(data, r.x, r.y, r.z)
+    var tag = moved
+    let hangs = turn_entity(mut tag, turn)
+    // Upside down it stays upright, as high up in its block as it was, but for what hangs.
+    let up = mth_floor(y)
+    let (px, high, pz) = turn.point(x, y, z)
+    let py = if turn.over and not hangs { f64(turn.place(0, up, 0).1) + y - f64(up) } else { high }
+    tag.insert(String("Pos"), Tag.List([Tag.Double(px), Tag.Double(py), Tag.Double(pz)]))
+    if let Tag.IntArray(block) = field_or_end(tag, "block_pos") {
+        if block.len() == 3 {
+            var (bx, by, bz) = turn.place(block[0], block[1], block[2])
+            // A painting an even number of blocks across has its middle at the edge of its block, so
+            // mirrored it hangs from the block on the other side of that.
+            if field_or_end(tag, "id") == Tag.Str(String("minecraft:painting")) {
+                let (wx, _, wz) = hanging_step(counter_clockwise(from_2d(i32(field_or_end(tag, "facing").byte_value() ?? 0i8))))
+                if wx != 0 { bx = middle_block(px, wx) } else { bz = middle_block(pz, wz) }
+                by = middle_block(py, 1)
+            }
+            tag.insert(String("block_pos"), Tag.IntArray([bx, by, bz]))
+        }
+    }
+    out.x = mth_floor(px)
+    out.y = mth_floor(py)
+    out.z = mth_floor(pz)
+    out.data.clear()
+    if let err(_) = Tag.Compound(tag).write_any(mut out.data) { return turn.row(r) }
+    return out
+}
+
+// The block along a wall that a painting with its middle at `at` hangs from: the one that's in, or
+// for an even number of blocks the one before it, `way` being where the wall's blocks go on.
+fn middle_block(at: f64, way: i32) -> i32 {
+    let edge = (at - at.floor() - 0.5).abs() > 0.25
+    return mth_floor(if edge { at - f64(way) * 0.5 } else { at })
+}
+
+fn field_or_end(tag: JavaHashMap<String, Tag>, key: str) -> Tag {
+    if let found = tag.find(key) { return found.copy() }
+    return Tag.End
+}
+
+// The way what hangs on a wall facing `dir` faces once that's turned. A structure turns first and then
+// mirrors, so with both its frames and paintings can face away from their wall.
+fn turned_face(dir: i32, turn: Turn) -> i32 {
+    if dir < 2 { return if turn.over { 1 - dir } else { dir } }
+    return turned_hanging(turned_hanging(dir, ROTATION_NONE, turn.mirror).0, turn.rotation, MIRROR_NONE).0
+}
+
+// Turns the way an entity saved as `tag` faces, and those that ride it. Whether it hangs.
+fn turn_entity(tag: mut JavaHashMap<String, Tag>, turn: Turn) -> bool {
+    var hangs = false
+    if let Tag.Str(kind) = field_or_end(tag, "id") {
+        let frame = kind == "minecraft:item_frame" or kind == "minecraft:glow_item_frame"
+        hangs = frame or kind == "minecraft:painting"
+        if frame {
+            tag.insert(String("Facing"), Tag.Byte(i8.wrap(turned_face(from_3d(i32(field_or_end(tag, "Facing").byte_value() ?? 0i8)), turn))))
+        } else if hangs {
+            tag.insert(String("facing"), Tag.Byte(i8.wrap(data_2d(turned_face(from_2d(i32(field_or_end(tag, "facing").byte_value() ?? 0i8)), turn)))))
+        }
+    }
+    if let Tag.List(way) = field_or_end(tag, "Rotation") {
+        if way.len() == 2 { tag.insert(String("Rotation"), Tag.List([Tag.Float(turned_yaw(way[0].number_float() ?? 0.0f32, turn.rotation, turn.mirror)), way[1].copy()])) }
+    }
+    if let Tag.List(riders) = field_or_end(tag, "Passengers") {
+        var all = List<Tag>()
+        for rider in riders {
+            if let Tag.Compound(fields) = rider {
+                var one = fields.copy()
+                _ = turn_entity(mut one, turn)
+                all.push(Tag.Compound(one))
+            } else {
+                all.push(rider.copy())
+            }
+        }
+        tag.insert(String("Passengers"), Tag.List(all))
+    }
+    return hangs
+}
+
+// The compound `bytes` hold, none for anything else.
+fn tag_of(bytes: List<u8>) -> Tag? {
+    var at: usize = 0
+    var limit = Accounter.new(ROW_NBT_BYTES, 510)
+    let ok(tag) = read_any(bytes, mut at, mut limit) else return none
+    if let Tag.Compound(_) = tag { return some(tag) }
+    return none
 }
 
 // The entity data `tag` without what names it and what rides it, so that each gets a new one.

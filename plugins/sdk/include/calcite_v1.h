@@ -32,8 +32,8 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 26u
-#define CALCITE_V1_ABI_VERSION 0x1001au
+#define CALCITE_V1_ABI_MINOR 29u
+#define CALCITE_V1_ABI_VERSION 0x1001du
 #define CALCITE_V1_FN_COUNT 427u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
@@ -221,6 +221,9 @@ extern "C" {
 #define CALCITE_V1_BLOCK_MIRROR_NONE 0u
 #define CALCITE_V1_BLOCK_MIRROR_LEFT_RIGHT 1u
 #define CALCITE_V1_BLOCK_MIRROR_FRONT_BACK 2u
+#define CALCITE_V1_BLOCK_MIRROR_UPSIDE_DOWN 4u
+#define CALCITE_V1_BLOCK_MIRROR_UPSIDE_DOWN_LEFT_RIGHT 5u
+#define CALCITE_V1_BLOCK_MIRROR_UPSIDE_DOWN_FRONT_BACK 6u
 #define CALCITE_V1_BLOCK_ROTATION_NONE 0u
 #define CALCITE_V1_BLOCK_ROTATION_CLOCKWISE_90 1u
 #define CALCITE_V1_BLOCK_ROTATION_CLOCKWISE_180 2u
@@ -3357,10 +3360,12 @@ CALCITE_V1_IMPORT("player_grant_sequence") int32_t calcite_v1_player_grant_seque
  */
 CALCITE_V1_IMPORT("player_grant_items") int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* items_ptr, size_t items_len);
 /* Mirror a box of block states, then turn it. Positions and states follow vanilla structure
- * placement. A plugin's blocks turn as their definitions say, or stay as they are. No blocks are
- * read or written. The buffer carries no block entity data or entities. Returns `wrong_phase`
- * without the region's live registry and `bad_argument` for an invalid box, buffer length, state
- * ID, mirror or rotation. (ID 239)
+ * placement, which has no upside down. Turned over, a state swaps top and bottom, floor and
+ * ceiling, and up and down where the block has both, and others stay as they are. A plugin's
+ * blocks turn as their definitions say, or stay as they are. No blocks are read or written. The
+ * buffer carries no block entity data or entities. Returns `wrong_phase` without the region's live
+ * registry and `bad_argument` for an invalid box, buffer length, state ID, mirror or rotation. (ID
+ * 239)
  */
 CALCITE_V1_IMPORT("blocks_transform") int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t mirror, uint32_t rotation, uint8_t* out_ptr, size_t out_cap);
 /* Identifies the channel of the current custom payload. The numeric target and payload bytes stay
@@ -3513,16 +3518,25 @@ CALCITE_V1_IMPORT("world_guards_set") int32_t calcite_v1_world_guards_set(uint64
  * is left as it is and counted as a conflict. Follow it, and get the rows that undo it, with
  * `world_edit_read`. The server's changes show the plugin and `actor` as their cause. An edit
  * still running when the server stops isn't finished later, and one whose undo rows find no more
- * room stops there. Returns `budget_exceeded` with 64 MiB of this plugin's edits and undo rows
- * held in the world, and `bad_argument` for malformed rows, an unknown block state or a height
- * outside the world. (ID 261)
+ * room stops there. Set bit 30 of `flags` to be able to undo either as far as it got. An edit with
+ * that bit also stops if its plugin is turned off. A block or entity whose undo row would be
+ * longer than 1 MiB is left as it is and fails, unless bit 31 is set. Returns `budget_exceeded`
+ * with 64 MiB of this plugin's edits and undo rows held in the world, and `bad_argument` for
+ * malformed rows, an unknown block state or a height outside the world. (ID 261)
  */
 CALCITE_V1_IMPORT("world_edit") int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int32_t rate, int64_t actor_most, int64_t actor_least, const uint8_t* rows_ptr, size_t rows_len, int64_t* out);
 /* How far one of this plugin's edits has got and, once it has ended, the rows that undo it, the
  * last block changed first, or for a `world_copy` what it copied. Give those rows to `world_edit`
- * to undo it; each expects the block the edit left, so what changed since stays. An ended edit is
- * kept for 12,000 ticks. Returns `not_found` for any other edit, and in the tick it's queued. (ID
- * 262)
+ * to undo it; each expects the block the edit left, so what changed since stays. An edit queued
+ * with bit 30 of its `flags`, or a copy with 4 in its `kinds`, gives its rows while it runs too,
+ * in the order it made them, so what undoes it is those rows from the last to the first. A row
+ * never changes once it can be read, and a tick's rows can be read from the packet phase of that
+ * tick on. Reading such an edit from a number above 0 says this plugin has the rows before it,
+ * which the server forgets if the call succeeds, and they no longer count towards the 64 MiB. A
+ * read from before the first row still held gives no rows, only the number to go on from. While
+ * the server is paused with no players on it, such an edit waits, as no plugin is called. An ended
+ * edit is kept for 12,000 ticks. Returns `not_found` for any other edit, and in the tick it's
+ * queued. (ID 262)
  */
 CALCITE_V1_IMPORT("world_edit_read") int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
 /* Stops one of this plugin's edits where it is as the next tick starts, keeping the rows that undo
@@ -3533,10 +3547,11 @@ CALCITE_V1_IMPORT("world_edit_end") int32_t calcite_v1_world_edit_end(uint64_t c
  * tick, reads at most `rate` blocks in a tick and loads the chunks it needs as it reaches them,
  * one after another. Follow it with `world_edit_read`, which gives the rows once it's done, the
  * first copied first, and forget it with `world_edit_end`. What changes behind it while it runs
- * isn't in it. Add the same offset to every row's place to paste them elsewhere. A copy that would
- * hold more than 64 MiB with this plugin's edits stops there. Returns `budget_exceeded` for more
- * than 268,435,456 blocks or with no room left, and `bad_argument` for a box the wrong way round
- * or outside the world. (ID 264)
+ * isn't in it. To paste them elsewhere, add the same offset to every row's place or, from API 1.29
+ * on, put a row -5 before them, which can mirror and turn them too. A copy that would hold more
+ * than 64 MiB with this plugin's edits stops there, so read a larger one while it runs, with 4 in
+ * `kinds`. Returns `budget_exceeded` for more than 268,435,456 blocks or with no room left, and
+ * `bad_argument` for a box the wrong way round or outside the world. (ID 264)
  */
 CALCITE_V1_IMPORT("world_copy") int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t kinds, int32_t rate, int64_t* out);
 /* Shows one player their own time of day, on the default clock of whichever world they're in,

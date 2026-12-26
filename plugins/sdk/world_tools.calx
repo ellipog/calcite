@@ -4,8 +4,8 @@
 module world_tools
 
 import abi
-import calcite.{AbiError, BlockBox, BlockPos, GlobalCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, Uuid, World}
-import kit.{Event, TickCtx, checked, to_bytes}
+import calcite.{AbiError, BlockBox, BlockPos, DATA_OWNER_WORLD, GlobalCtx, LIFETIME_SAVED, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, STATUS_NOT_FOUND, Uuid, World}
+import kit.{Ctx, Event, TickCtx, bytes_of, checked, from_bytes, signed, to_bytes}
 import std.bytes.{i32_le, i64_le, put_i32_le, put_u32_le, put_u64_le, u32_le}
 import std.nbt.{Tag, encode_any}
 
@@ -392,10 +392,56 @@ pub const ROW_ADD_ENTITY: i32 = -3
 pub const ROW_REMOVE_ENTITY: i32 = -4
 
 pub const ANY_STATE: u32 = 0xFFFFFFFF
+const ROW_TURN: i32 = -5
+const ROW_BOX: i32 = -6
+const ROW_SET: i32 = -7
+const ROW_MIX: i32 = -8
+// Added to the number of a set or a mix, it stands for it in a row.
+const NAMED: u32 = 0xC0000000
 const NO_UNDO: u32 = 0x80000000
+const STREAM_UNDO: u32 = 0x40000000
 const CALL_BYTES: usize = 1048576
 // The most blocks one line row sets.
 const LINE_BLOCKS: i32 = 1048576
+// The most blocks one box row sets.
+const BOX_BLOCKS: i64 = 268435456
+
+/// How `paste` and `Edit.turn` place rows: mirrored, then turned about the block `about`, which
+/// stays where it is unless they're moved as well.
+pub struct Turn {
+    /// One of `BLOCK_MIRROR_*`.
+    pub mirror: u32 = 0
+    /// One of `BLOCK_ROTATION_*`.
+    pub rotation: u32 = 0
+    pub about: BlockPos = BlockPos { x: 0, y: 0, z: 0 }
+}
+
+impl Turn {
+    /// Where the block at `pos` goes.
+    pub fn place(self, pos: BlockPos) -> BlockPos {
+        let (dx, dy, dz) = (pos.x - self.about.x, pos.y - self.about.y, pos.z - self.about.z)
+        let (mx, mz) = (if self.mirror & 3 == 2 { -dx } else { dx }, if self.mirror & 3 == 1 { -dz } else { dz })
+        let (tx, tz) = match self.rotation {
+            1 => (-mz, mx),
+            2 => (-mx, -mz),
+            3 => (mz, -mx),
+            _ => (mx, mz),
+        }
+        return BlockPos { x: self.about.x + tx, y: self.about.y + (if self.mirror & 4 != 0 { -dy } else { dy }), z: self.about.z + tz }
+    }
+
+    // The row that places those after it so, moved by `by`.
+    fn row(self, by: BlockPos) -> List<u8> {
+        let zero = self.place(BlockPos { x: 0, y: 0, z: 0 })
+        var out = List<u8>()
+        for v in [zero.x + by.x, zero.y + by.y, zero.z + by.z] { put_i32_le(mut out, v) }
+        put_u32_le(mut out, self.mirror)
+        put_u32_le(mut out, self.rotation)
+        put_i32_le(mut out, ROW_TURN)
+        put_i32_le(mut out, 0)
+        return out
+    }
+}
 
 /// The blocks to change, put together over as many calls as it takes and queued with `queue`.
 pub struct Edit {
@@ -403,6 +449,12 @@ pub struct Edit {
     // Where each part of at most `CALL_BYTES` ends.
     ends: List<usize> = []
     count: i64 = 0
+    // The rows that name sets and mixes, which each part starts with, and how many there are.
+    named: List<u8> = []
+    sets: u32 = 0
+    mixes: u32 = 0
+    // The row that places those after it, which each part has too.
+    turning: List<u8> = []
 }
 
 impl Edit {
@@ -441,6 +493,84 @@ impl Edit {
         }
     }
 
+    /// `fill` in one row whatever its size, so a large box takes the plugin no longer than a small one
+    /// and `expect` and `state` can be what `states` and `mix` gave. A server before API 1.28 refuses
+    /// the edit.
+    pub fn fill_box(mut self, min: BlockPos, max: BlockPos, state: u32, expect: u32? = none) {
+        let (wide, tall, deep) = (i64(max.x) - i64(min.x) + 1, i64(max.y) - i64(min.y) + 1, i64(max.z) - i64(min.z) + 1)
+        if wide < 1 or tall < 1 or deep < 1 { return }
+        if wide > 65536 or tall > 65536 or deep > 65536 or wide * tall * deep > BOX_BLOCKS {
+            var (end, start) = (max, min)
+            if wide >= tall and wide >= deep {
+                end.x = i32.wrap(i64(min.x) + wide / 2 - 1)
+                start.x = end.x + 1
+            } else if deep >= tall {
+                end.z = i32.wrap(i64(min.z) + deep / 2 - 1)
+                start.z = end.z + 1
+            } else {
+                end.y = i32.wrap(i64(min.y) + tall / 2 - 1)
+                start.y = end.y + 1
+            }
+            self.fill_box(min, end, state, expect)
+            self.fill_box(start, max, state, expect)
+            return
+        }
+        var sizes = List<u8>()
+        for v in [wide, tall, deep] { put_i32_le(mut sizes, i32.wrap(v)) }
+        self.row(EditRow { pos: min, state: state, expect: expect ?? ANY_STATE, kind: ROW_BOX, count: i32.wrap(wide * tall * deep), data: sizes })
+    }
+
+    /// The states from the first to the last of each pair, as `states_of` gives a block's, or with
+    /// `except` all others. Pass what it returns as the `expect` of blocks, lines and boxes added to
+    /// this edit after it. Blocks it leaves out are left as they are and aren't conflicts. An edit
+    /// has at most 64, each of at most 4,096 pairs.
+    pub fn states(mut self, ranges: List<(u32, u32)>, except: bool = false) -> u32 ! AbiError {
+        return try self.name(ROW_SET, if except { 1 } else { 0 }, 0, ranges)
+    }
+
+    /// States to pick from, each with how much it weighs. Pass what it returns as the `state` of
+    /// blocks, lines and boxes added to this edit after it. The same mix and `seed` always give a
+    /// place the same state. An edit has at most 64, each of at most 4,096 states.
+    pub fn mix(mut self, of: List<(u32, u32)>, seed: u64 = 0) -> u32 ! AbiError {
+        return try self.name(ROW_MIX, u32.wrap(seed), u32.wrap(seed >> 32), of)
+    }
+
+    /// Mirrors, turns and moves by `by` every row added after this, chests, signs, entities and all,
+    /// as `paste` does, instead of any turn before. What they expect to be there is given as it is
+    /// there, and `remove_entity` isn't turned. A server before API 1.29 refuses the edit.
+    pub fn turn(mut self, how: Turn, by: BlockPos = BlockPos { x: 0, y: 0, z: 0 }) {
+        let row = how.row(by)
+        self.make_room(row.len())
+        self.rows.extend(row)
+        self.turning = row
+    }
+
+    fn name(mut self, kind: i32, low: u32, high: u32, pairs: List<(u32, u32)>) -> u32 ! AbiError {
+        let number = if kind == ROW_SET { self.sets } else { self.mixes }
+        var row = List<u8>()
+        for v in [number, 0, 0, low, high, u32.wrap(kind), u32.wrap(pairs.len() * 8)] { put_u32_le(mut row, v) }
+        for (a, b) in pairs {
+            put_u32_le(mut row, a)
+            put_u32_le(mut row, b)
+        }
+        if number == 64 or pairs.is_empty() or pairs.len() > 4096 or self.named.len() + row.len() > CALL_BYTES / 2 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        self.make_room(row.len())
+        self.rows.extend(row)
+        self.named.extend(row)
+        if kind == ROW_SET { self.sets += 1 } else { self.mixes += 1 }
+        return NAMED + number
+    }
+
+    // Starts another part where `more` bytes don't fit in this one.
+    fn make_room(mut self, more: usize) {
+        let part = if self.ends.is_empty() { 0usize } else { self.ends[self.ends.len() - 1] }
+        if self.rows.len() - part + more <= CALL_BYTES { return }
+        self.ends.push(self.rows.len())
+        var first = self.named.copy()
+        first.extend(self.turning)
+        self.rows.extend(first)
+    }
+
     /// Sets the biome, a registry entry's runtime ID, of the 4 by 4 by 4 cell `pos` is in and those
     /// above it, `cells` in all.
     pub fn set_biome(mut self, pos: BlockPos, biome: u32, cells: i32 = 1) {
@@ -470,23 +600,23 @@ impl Edit {
 
     /// Adds a row as `rows_in` gave it.
     pub fn row(mut self, r: EditRow) {
-        let part = if self.ends.is_empty() { 0usize } else { self.ends[self.ends.len() - 1] }
-        if self.rows.len() - part + 28 + r.data.len() > CALL_BYTES { self.ends.push(self.rows.len()) }
+        self.make_room(28 + r.data.len())
         for v in [r.pos.x, r.pos.y, r.pos.z] { put_i32_le(mut self.rows, v) }
         put_u32_le(mut self.rows, r.expect)
         put_u32_le(mut self.rows, r.state)
         put_i32_le(mut self.rows, if r.kind == ROW_BLOCK { i32.wrap(r.data.len()) } else { r.kind })
         if r.kind == ROW_LINE or r.kind == ROW_BIOME { put_i32_le(mut self.rows, r.count) }
-        if r.kind == ROW_ADD_ENTITY { put_i32_le(mut self.rows, i32.wrap(r.data.len())) }
+        if r.kind == ROW_ADD_ENTITY or r.kind == ROW_BOX { put_i32_le(mut self.rows, i32.wrap(r.data.len())) }
         self.rows.extend(r.data)
         self.count += i64(r.count)
     }
 
     /// Queues it, as one server edit for each MiB of rows, and gives their numbers. They run side
     /// by side, so set each block once. A call queues at most 8 MiB in all, about 340,000 blocks one
-    /// by one and far more in lines.
-    pub fn queue<C: TickCtx>(self, c: C, world: World, rate: i32 = 4096, actor: Uuid? = none, flags: u32 = 2, undo: bool = true) -> List<i64> ! AbiError {
+    /// by one and far more in lines. With `stream`, `read_edit` gives what undoes it while it runs.
+    pub fn queue<C: TickCtx>(self, c: C, world: World, rate: i32 = 4096, actor: Uuid? = none, flags: u32 = 2, undo: bool = true, stream: bool = false) -> List<i64> ! AbiError {
         let who = actor ?? Uuid {}
+        let how = flags | (if undo { 0u32 } else { NO_UNDO }) | (if stream { STREAM_UNDO } else { 0u32 })
         var numbers = List<i64>()
         var start: usize = 0
         for k in 0..self.ends.len() + 1 {
@@ -497,11 +627,41 @@ impl Edit {
             for i in start..end { part.push(self.rows[i]) }
             start = end
             var number = 0i64
-            _ = try checked(abi.world_edit(c.tick_token(), world.raw, if undo { flags } else { flags | NO_UNDO }, rate, i64.wrap(who.most), i64.wrap(who.least), part, mut number))
+            _ = try checked(abi.world_edit(c.tick_token(), world.raw, how, rate, i64.wrap(who.most), i64.wrap(who.least), part, mut number))
             numbers.push(number)
         }
         return numbers
     }
+}
+/// The first and the last state ID of `block`, such as `minecraft:oak_stairs`, for `Edit.states`.
+pub fn states_of<C: Ctx>(c: C, block: String) -> (u32, u32) ! AbiError {
+    let token = c.token_of()
+    var state = 0u32
+    _ = try checked(abi.block_state_resolve(token, block, mut state))
+    let name = block_at(token, state)
+    // A block's states are next to each other, so both ends are found by halving.
+    var (first, last) = (0u32, state)
+    while first < last {
+        let mid = (first + last) / 2
+        if block_at(token, mid) == name { last = mid } else { first = mid + 1 }
+    }
+    var step = 1u32
+    while block_at(token, state + step) == name { step *= 2 }
+    last = state + step / 2
+    var past = state + step
+    while last + 1 < past {
+        let mid = (last + past) / 2
+        if block_at(token, mid) == name { last = mid } else { past = mid }
+    }
+    return (first, last)
+}
+
+// The block `state` is of, empty past the last state.
+fn block_at(token: u64, state: u32) -> String {
+    var out = List<u8>()
+    if abi.block_state_name(token, state, mut out) < 0 { return String("") }
+    let name = String.from_utf8(out) else return String("")
+    return (name.split_once("[") ?? (name.copy(), String(""))).0
 }
 
 /// One row of an edit, a copy or what undoes an edit.
@@ -555,8 +715,10 @@ pub struct EditStatus {
     pub done: i64
     pub total: i64
     pub changed: i64
-    /// Blocks left alone because they weren't the expected ones.
+    /// Blocks left alone because they weren't the expected ones, or another plugin's box refused.
     pub conflicts: i64
+    /// How many of those a box refused. 0 on a server before API 1.27.
+    pub refused: u32
     pub failed: i64
     /// How many undo rows to skip in the next read, and how many there are.
     pub next: i64
@@ -565,7 +727,10 @@ pub struct EditStatus {
     pub undo: List<u8>
 }
 
-/// How far the edit `number` is, and up to `most` undo rows once it has ended.
+/// How far the edit `number` is, and up to `most` undo rows once it has ended. One queued with
+/// `stream` gives them while it runs too, the first block changed first. Reading it on from a
+/// page's `next` says those before are stored, which the server then forgets, and a read from
+/// before the ones it still has gives none, its `next` the first of them.
 pub fn read_edit<C: TickCtx>(c: C, world: World, number: i64, from: i64 = 0, most: i32 = 0) -> EditStatus ! AbiError {
     var b = List<u8>()
     _ = try checked(abi.world_edit_read(c.tick_token(), world.raw, number, from, most, mut b))
@@ -578,6 +743,7 @@ pub fn read_edit<C: TickCtx>(c: C, world: World, number: i64, from: i64 = 0, mos
         total: i64_le(b, 16),
         changed: i64_le(b, 24),
         conflicts: i64_le(b, 32),
+        refused: u32_le(b, 4),
         failed: i64_le(b, 40),
         next: i64_le(b, 48),
         undo_total: i64_le(b, 56),
@@ -585,11 +751,74 @@ pub fn read_edit<C: TickCtx>(c: C, world: World, number: i64, from: i64 = 0, mos
     }
 }
 
-/// Queues rows as `read_edit` gave them, at most 1 MiB.
-pub fn queue_rows<C: TickCtx>(c: C, world: World, rows: List<u8>, rate: i32 = 4096, actor: Uuid? = none, flags: u32 = 2) -> i64 ! AbiError {
+/// `rows` with the last one first. Rows read from an edit queued with `stream` undo it only so:
+/// queue its pages from the last to the first, each once the one before it is done.
+pub fn last_first(rows: List<u8>) -> List<u8> ! AbiError {
+    var starts = List<usize>()
+    var at: usize = 0
+    while at < rows.len() {
+        starts.push(at)
+        at = try row_end(rows, at)
+    }
+    var out = List<u8>()
+    out.reserve(rows.len())
+    var end = rows.len()
+    while let start = starts.pop() {
+        for i in start..end { out.push(rows[i]) }
+        end = start
+    }
+    return out
+}
+
+/// Keeps a page of rows as this plugin's saved record `name` of `world`. Done in the tick the rows
+/// were first there to read, a crash or a stop keeps or loses them together with their blocks.
+pub fn save_rows<C: TickCtx>(c: C, world: World, name: String, rows: List<u8>) ! AbiError {
+    var fields = LinkedMap<String, Tag>()
+    fields.insert(String("rows"), Tag.ByteArray(signed(rows)))
+    _ = try checked(abi.data_write(c.tick_token(), DATA_OWNER_WORLD, world.raw, LIFETIME_SAVED, name, to_bytes(Tag.Compound(fields))))
+}
+
+/// The rows `save_rows` kept under `name`; `not_found` where there are none.
+pub fn saved_rows<C: TickCtx>(c: C, world: World, name: String) -> List<u8> ! AbiError {
+    var b = List<u8>()
+    _ = try checked(abi.data_read(c.tick_token(), DATA_OWNER_WORLD, world.raw, LIFETIME_SAVED, name, mut b))
+    if b.is_empty() { fail AbiError { code: STATUS_NOT_FOUND } }
+    let Tag.Compound(fields) = try from_bytes(b) else fail AbiError { code: STATUS_BAD_LAYOUT }
+    if let kept = fields.find("rows") {
+        if let ok(rows) = bytes_of(kept) { return rows }
+    }
+    fail AbiError { code: STATUS_BAD_LAYOUT }
+}
+
+pub fn forget_rows<C: TickCtx>(c: C, world: World, name: String) ! AbiError {
+    _ = try checked(abi.data_remove(c.tick_token(), DATA_OWNER_WORLD, world.raw, LIFETIME_SAVED, name))
+}
+
+// Where the row at `at` ends.
+fn row_end(rows: List<u8>, at: usize) -> usize ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_LAYOUT }
+    if at + 24 > rows.len() { fail bad }
+    let size = i32_le(rows, at + 20)
+    var length = i64(size)
+    if size < 0 {
+        if size < ROW_REMOVE_ENTITY { fail bad }
+        length = 16
+        if size != ROW_REMOVE_ENTITY {
+            if at + 28 > rows.len() { fail bad }
+            length = 4 + (if size == ROW_ADD_ENTITY { i64(i32_le(rows, at + 24)) } else { 0i64 })
+            if length < 4 { fail bad }
+        }
+    }
+    if length > i64.wrap(rows.len() - at - 24) { fail bad }
+    return at + 24 + usize.wrap(length)
+}
+
+/// Queues rows as `read_edit` gave them, at most 1 MiB. With `stream`, what undoes them can be read
+/// as `Edit.queue` says.
+pub fn queue_rows<C: TickCtx>(c: C, world: World, rows: List<u8>, rate: i32 = 4096, actor: Uuid? = none, flags: u32 = 2, stream: bool = false) -> i64 ! AbiError {
     let who = actor ?? Uuid {}
     var number = 0i64
-    _ = try checked(abi.world_edit(c.tick_token(), world.raw, flags, rate, i64.wrap(who.most), i64.wrap(who.least), rows, mut number))
+    _ = try checked(abi.world_edit(c.tick_token(), world.raw, if stream { flags | STREAM_UNDO } else { flags }, rate, i64.wrap(who.most), i64.wrap(who.least), rows, mut number))
     return number
 }
 
@@ -603,11 +832,12 @@ pub fn world_like(ctx: GlobalCtx, name: String, like: String) -> World ! AbiErro
 }
 
 /// Copies the box from `min` to `max`, both in it, over as many ticks as it takes, and gives the
-/// copy's number for `read_edit`, whose `undo` is then its rows. Paste them with `paste`.
-pub fn copy_area<C: TickCtx>(c: C, world: World, min: BlockPos, max: BlockPos, biomes: bool = false, entities: bool = false, rate: i32 = 16384) -> i64 ! AbiError {
+/// copy's number for `read_edit`, whose `undo` is then its rows. Paste them with `paste`. With
+/// `stream` they can be read and let go of while it copies, so they needn't all fit in 64 MiB.
+pub fn copy_area<C: TickCtx>(c: C, world: World, min: BlockPos, max: BlockPos, biomes: bool = false, entities: bool = false, rate: i32 = 16384, stream: bool = false) -> i64 ! AbiError {
     var number = 0i64
     let box = BlockBox { min_x: min.x, min_y: min.y, min_z: min.z, max_x: max.x, max_y: max.y, max_z: max.z }
-    _ = try checked(abi.world_copy(c.tick_token(), world.raw, box.encode(), (if biomes { 1u32 } else { 0u32 }) | (if entities { 2u32 } else { 0u32 }), rate, mut number))
+    _ = try checked(abi.world_copy(c.tick_token(), world.raw, box.encode(), (if biomes { 1u32 } else { 0u32 }) | (if entities { 2u32 } else { 0u32 }) | (if stream { 4u32 } else { 0u32 }), rate, mut number))
     return number
 }
 
@@ -615,7 +845,15 @@ pub fn copy_area<C: TickCtx>(c: C, world: World, min: BlockPos, max: BlockPos, b
 /// whole 4 by 4 by 4 cells, so they line up with the blocks where `by` is a multiple of 4 each way.
 /// Paintings and item frames in a world don't fall for want of a wall while an edit or a copy goes on
 /// there, so what's pasted before its wall is still there after it.
-pub fn paste<C: TickCtx>(c: C, world: World, rows: List<u8>, by: BlockPos, rate: i32 = 4096, actor: Uuid? = none, flags: u32 = 2) -> i64 ! AbiError {
+/// With `stream`, what undoes it can be read as `Edit.queue` says. With `turn`, from API 1.29 on,
+/// the server mirrors, turns and moves them, so the plugin does nothing for each row, and
+/// `Turn {}` only moves them. Biomes then line up where a cell's corner lands on one.
+pub fn paste<C: TickCtx>(c: C, world: World, rows: List<u8>, by: BlockPos, rate: i32 = 4096, actor: Uuid? = none, flags: u32 = 2, stream: bool = false, turn: Turn? = none) -> i64 ! AbiError {
+    if let t = turn {
+        var placed = t.row(by)
+        placed.extend(rows)
+        return try queue_rows(c, world, placed, rate, actor, flags, stream)
+    }
     var moved = rows.copy()
     var at: usize = 0
     while at + 24 <= moved.len() {
@@ -634,7 +872,7 @@ pub fn paste<C: TickCtx>(c: C, world: World, rows: List<u8>, by: BlockPos, rate:
             at += if size == ROW_ADD_ENTITY { 4 + usize.wrap(i32_le(moved, at).max(0)) } else { 4usize }
         }
     }
-    return try queue_rows(c, world, moved, rate, actor, flags)
+    return try queue_rows(c, world, moved, rate, actor, flags, stream)
 }
 
 /// Stops the edit `number`, or forgets it once it has ended.
