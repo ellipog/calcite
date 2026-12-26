@@ -1,0 +1,383 @@
+/// What becomes of who rides a player, for a converted plugin on a live server (CAL-2839): where they sit as the one
+/// below moves, sneaks, teleports, dies, looks on and leaves, what plugins hear of it, and that a plugin can refuse
+/// it. All of it on one thread, and once more with the regions side by side on several.
+module test.plugin_java_ridden
+
+import protocol.play.{ClientboundSetPassengers, PERFORM_RESPAWN, ServerboundClientCommand, ServerboundMovePlayerPos, ServerboundPlayerInput}
+import protocol.state.{State}
+import protocol.wire.{Reader, Writer}
+import std.fs.{make_dir_all, read, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.pool.{set_workers, workers}
+import test.support.hostile.{named, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+field Boolean refuses
+field ArmorStand stand
+enable
+  refuses = Boolean.FALSE
+on EntityMountEvent
+  log "mounts", e.getEntity().getName(), e.getMount().getName()
+  e.setCancelled(refuses.booleanValue())
+on EntityDismountEvent
+  log "leaves", e.getEntity().getName(), e.getDismounted().getName()
+  e.setCancelled(refuses.booleanValue())
+on VehicleEnterEvent
+  log "enters"
+on VehicleExitEvent
+  log "exits"
+on PlayerDeathEvent
+  log "dies", e.getEntity().getName(), e.getEntity().isInsideVehicle(), e.getEntity().getPassengers().size()
+on PlayerQuitEvent
+  log "quits", e.getPlayer().getName(), e.getPlayer().isInsideVehicle(), e.getPlayer().getPassengers().size()
+command refuse
+  refuses = Boolean.TRUE
+command allow
+  refuses = Boolean.FALSE
+command ids
+  for Player p : Bukkit.getOnlinePlayers()
+    log "id", p.getName(), p.getEntityId()
+  end
+command mount
+  log "mount", Bukkit.getPlayer("Ann").addPassenger(Bukkit.getPlayer("Bob"))
+command seat
+  Location of = Bukkit.getPlayer("Bob").getLocation().subtract(Bukkit.getPlayer("Ann").getLocation())
+  log "seat", of.getX(), of.getY(), of.getZ()
+command who
+  log "who", Bukkit.getPlayer("Ann").getPassengers().size(), Bukkit.getPlayer("Bob").isInsideVehicle()
+command stands
+  Player ann = Bukkit.getPlayer("Ann")
+  stand = ann.getWorld().spawn(ann.getLocation(), ArmorStand.class) as ArmorStand
+  log "stands", ann.addPassenger(stand), stand.getEntityId()
+command post
+  Location of = stand.getLocation().subtract(Bukkit.getPlayer("Ann").getLocation())
+  log "seat", of.getX(), of.getY(), of.getZ()
+command near
+  Player ann = Bukkit.getPlayer("Ann")
+  log "near", ann.teleport(ann.getLocation().add(5.0, 0.0, 0.0))
+command far
+  Player ann = Bukkit.getPlayer("Ann")
+  log "far", ann.teleport(ann.getLocation().add(1000.0, 0.0, 0.0))
+command away
+  Player ann = Bukkit.getPlayer("Ann")
+  log "away", ann.teleport(new Location(Bukkit.getWorld("world_nether"), 0.0, 100.0, 0.0)), ann.getWorld().getName()
+command parts
+  Player bob = Bukkit.getPlayer("Bob")
+  log "parts", bob.teleport(bob.getLocation().add(0.0, 0.0, 3.0)), bob.isInsideVehicle()
+command eject
+  log "eject", Bukkit.getPlayer("Ann").eject()
+command remove
+  log "remove", Bukkit.getPlayer("Ann").removePassenger(Bukkit.getPlayer("Bob"))
+command leave
+  log "leave", Bukkit.getPlayer("Bob").leaveVehicle()
+command set
+  log "set", Bukkit.getPlayer("Ann").setPassenger(Bukkit.getPlayer("Bob"))
+command hide
+  Bukkit.getPlayer("Cid").hidePlayer(this, Bukkit.getPlayer("Ann"))
+command show
+  Bukkit.getPlayer("Cid").showPlayer(this, Bukkit.getPlayer("Ann"))
+command killann
+  Bukkit.getPlayer("Ann").setHealth(0.0)
+command killbob
+  Bukkit.getPlayer("Bob").setHealth(0.0)
+"#
+
+/// The plugin as a jar.
+pub fn made() -> List<u8> {
+    return plugin_jar("Ridden", PLUGIN)
+}
+
+// What the plugin logs in `ticks` ticks.
+fn hears(s: mut Server, ticks: i32) -> List<String> {
+    s.log.clear()
+    s.rig.tick_n(ticks)
+    s.listen()
+    return s.log.filter(|l| l.starts_with("[ridden] ")).map(|l| l.trim_prefix("[ridden] ").copy())
+}
+
+// What the plugin logs of one command and of `ticks` ticks after it.
+fn said(s: mut Server, command: str, ticks: i32 = 2) -> List<String> {
+    s.log.clear()
+    s.rig.console(String(command))
+    s.rig.tick_n(ticks)
+    s.listen()
+    return s.log.filter(|l| l.starts_with("[ridden] ")).map(|l| l.trim_prefix("[ridden] ").copy())
+}
+
+fn says(s: mut Server, command: str, want: List<str>, what: str) {
+    let got = said(mut s, command)
+    s.want(got == want.map(|w| String(w)), "{what}: {got}")
+}
+
+// Where one that rides Ann is from her, which `command` logs, is right above her by `y`.
+fn sits(s: mut Server, command: str, y: f64, what: str) {
+    let got = said(mut s, command, 0)
+    let line = got.find(|l| l.starts_with("seat ")) ?? String("seat 9 9 9")
+    let at = line.split_whitespace()
+    let (dx, dy, dz) = (f64.parse(at[1])!, f64.parse(at[2])! - y, f64.parse(at[3])!)
+    s.want(dx.abs() < 0.0001 and dy.abs() < 0.0001 and dz.abs() < 0.0001, "{what}, {y} above her: {got}")
+}
+
+// Each vehicle the player `at` was told the riders of since, with them.
+fn carries(s: mut Server, at: usize) -> List<(i32, List<i32>)> {
+    var out = List<(i32, List<i32>)>()
+    for (name, body) in s.sent(at) {
+        if name != "set_passengers" { continue }
+        var r = Reader.new(body.copy())
+        let told = ClientboundSetPassengers.read(mut r)!
+        out.push((told.vehicle, told.passengers.copy()))
+    }
+    return out
+}
+
+fn id_of(lines: List<String>, name: str) -> i32 {
+    for l in lines { if l.starts_with("id {name} ") { return i32.parse(l.trim_prefix("id {name} "))! } }
+    panic("no {name} in {lines}")
+}
+
+fn accept(s: mut Server, who: List<usize>) {
+    for at in who { s.rig.accept_pending(at) }
+}
+
+fn respawns(s: mut Server, at: usize) {
+    s.rig.send(at, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    s.rig.tick_n(2)
+    s.rig.accept_pending(at)
+    s.rig.send(at, named(String("player_loaded"), Writer.new()))
+    s.rig.tick_n(2)
+}
+
+// Closes the connection of the player `at`.
+fn quits(s: mut Server, at: usize) {
+    s.rig.net.close(s.rig.clients[at].conn)
+    s.rig.clients[at].closed = true
+    s.rig.settle()
+}
+
+fn plays(dir: String, side_by_side: bool) {
+    var s = Server.start(dir.copy(), worlds: true)
+    if side_by_side { s.rig.server.enable_live_actors() }
+    s.rig.console("gamerule minecraft:spawn_mobs false")
+    s.rig.console("gamerule minecraft:immediate_respawn false")
+    let ann = s.join("Ann")
+    let bob = s.join("Bob")
+    let cid = s.join("Cid")
+    s.rig.console("tp Ann 0.5 -60 0.5")
+    s.rig.console("tp Bob 2.5 -60 0.5")
+    s.rig.console("tp Cid 0.5 -60 4.5")
+    accept(mut s, [ann, bob, cid])
+    s.rig.tick_n(10)
+    let ids = said(mut s, "ids")
+    let (a, b) = (id_of(ids, "Ann"), id_of(ids, "Bob"))
+
+    // Refused, nobody gets on, and nobody's told of anything.
+    _ = said(mut s, "refuse")
+    for who in [ann, bob, cid] { _ = s.sent(who) }
+    says(mut s, "mount", ["mounts Bob Ann", "mount false"], "refused")
+    for who in [ann, bob, cid] {
+        let told = carries(mut s, who)
+        s.want(told.is_empty(), "nobody's told of one that's refused: {told}")
+    }
+    _ = said(mut s, "allow")
+
+    says(mut s, "mount", ["mounts Bob Ann", "mount true"], "Bob gets on")
+    accept(mut s, [bob])
+    says(mut s, "mount", ["mount false"], "he's on already")
+    sits(mut s, "seat", 1.2, "Bob sits")
+    says(mut s, "set", ["leaves Bob Ann", "set false"], "set while he's on, he's off")
+    accept(mut s, [bob])
+    sits(mut s, "seat", 1.8, "he's on her head as he gets off")
+    says(mut s, "remove", ["remove true"], "true with nobody on")
+    says(mut s, "eject", ["eject false"], "false with nobody on")
+    says(mut s, "leave", ["leave false"], "he rides nothing")
+
+    // A stand's on her first, and Bob gets before it.
+    let stands = said(mut s, "stands")
+    let line = stands.find(|l| l.starts_with("stands ")) ?? String()
+    let stand = i32.parse(line.trim_prefix("stands true ")) ?? -1
+    s.want(stand > 0, "a stand gets on: {stands}")
+    says(mut s, "mount", ["mounts Bob Ann", "mount true"], "Bob too")
+    accept(mut s, [bob])
+    let both = carries(mut s, cid)
+    s.want(not both.is_empty() and both[both.len() - 1] == (a, [b, stand]), "Bob's first of them: {both}")
+    sits(mut s, "post", 1.8, "the stand sits")
+
+    // They're where she is at the end of each tick, as she walks and jumps.
+    for step in [(1.0, -60.0), (1.4, -60.0), (1.8, -59.6), (2.2, -59.4), (2.6, -60.0)] {
+        s.rig.send(ann, packet(ServerboundMovePlayerPos { x: step.0, y: step.1, z: 0.5, flags: if step.1 == -60.0 { 1u8 } else { 0u8 } }, State.Play))
+        s.rig.tick_n(1)
+        sits(mut s, "seat", 1.2, "Bob comes along")
+        sits(mut s, "post", 1.8, "the stand comes along")
+    }
+    // Places of his own don't move him.
+    s.rig.send(bob, packet(ServerboundMovePlayerPos { x: 9.0, y: -60.0, z: 9.0, flags: 1u8 }, State.Play))
+    s.rig.tick_n(2)
+    sits(mut s, "seat", 1.2, "he can't walk off")
+    // She sneaks.
+    s.rig.send(ann, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
+    s.rig.tick_n(3)
+    sits(mut s, "seat", 0.9, "she sneaks, and Bob sits")
+    s.rig.send(ann, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
+    s.rig.tick_n(3)
+    sits(mut s, "seat", 1.2, "she's up again")
+    says(mut s, "eject", ["leaves Armor Stand Ann", "leaves Bob Ann", "eject true"], "the last goes first")
+    accept(mut s, [bob])
+
+    // He gets off by sneaking, unless that's refused.
+    says(mut s, "mount", ["mounts Bob Ann", "mount true"], "Bob's on")
+    accept(mut s, [bob])
+    _ = said(mut s, "refuse")
+    s.rig.send(bob, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
+    let held = hears(mut s, 4)
+    s.want(held.len() >= 2 and held.all(|l| l == "leaves Bob Ann"), "asked each tick while he sneaks: {held}")
+    s.rig.send(bob, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
+    _ = hears(mut s, 2)
+    says(mut s, "eject", ["leaves Bob Ann", "eject true"], "refused, she's told he's off")
+    says(mut s, "remove", ["leaves Bob Ann", "remove true"], "and so by the next")
+    says(mut s, "leave", ["leaves Bob Ann", "leave true"], "and he's too")
+    says(mut s, "who", ["who 1 true"], "he's still on")
+    _ = said(mut s, "allow")
+    s.rig.send(bob, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
+    let sneaks = hears(mut s, 4)
+    s.want(sneaks == ["leaves Bob Ann"], "he sneaks and gets off: {sneaks}")
+    s.rig.send(bob, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
+    accept(mut s, [bob])
+    s.rig.tick_n(2)
+    says(mut s, "who", ["who 0 false"], "he's off")
+
+    // She teleports with him on, near and far, but to no other world.
+    says(mut s, "mount", ["mounts Bob Ann", "mount true"], "Bob's on once more")
+    accept(mut s, [bob])
+    says(mut s, "near", ["near true"], "she goes near")
+    accept(mut s, [ann, bob])
+    sits(mut s, "seat", 1.2, "he's gone near with her")
+    says(mut s, "away", ["away false world"], "she goes to no other world")
+    says(mut s, "who", ["who 1 true"], "he stays on")
+    _ = s.sent(bob)
+    says(mut s, "far", ["far true"], "she goes far")
+    accept(mut s, [ann, bob])
+    s.rig.tick_n(60)
+    sits(mut s, "seat", 1.2, "he's gone far with her")
+    let anew = carries(mut s, bob)
+    s.want(anew.contains((a, [b])), "he's told again whom he rides: {anew}")
+    // He teleports, so he's off.
+    says(mut s, "parts", ["leaves Bob Ann", "parts true false"], "he goes by himself")
+    accept(mut s, [bob])
+    says(mut s, "who", ["who 0 false"], "nobody's on her")
+
+    // Cid sees her again, and is told who rides her.
+    s.rig.console("tp Cid Ann")
+    s.rig.console("tp Bob Ann")
+    accept(mut s, [cid, bob])
+    s.rig.tick_n(60)
+    says(mut s, "mount", ["mounts Bob Ann", "mount true"], "Bob's on beside Cid")
+    accept(mut s, [bob])
+    _ = said(mut s, "hide")
+    _ = s.sent(cid)
+    _ = said(mut s, "show", 5)
+    let shown = carries(mut s, cid)
+    s.want(shown.contains((a, [b])), "Cid's told as she's shown again: {shown}")
+
+    // As she looks on he stays, as he does he gets off.
+    s.rig.console("gamemode spectator Ann")
+    let looks_on = hears(mut s, 3)
+    s.want(looks_on.is_empty(), "she looks on, and he stays: {looks_on}")
+    says(mut s, "who", ["who 1 true"], "he's on one who looks on")
+    s.rig.console("gamemode survival Ann")
+    s.rig.tick_n(3)
+    s.log.clear()
+    s.rig.console("gamemode spectator Bob")
+    s.rig.tick_n(3)
+    s.listen()
+    let off = s.log.filter(|l| l.contains("leaves"))
+    s.want(off == ["[ridden] leaves Bob Ann"], "he looks on, and is off: {off}")
+    says(mut s, "who", ["who 0 false"], "nobody's on her now")
+    s.rig.console("gamemode survival Bob")
+    s.rig.console("tp Bob Ann")
+    accept(mut s, [bob])
+    s.rig.tick_n(3)
+
+    // She dies: he's on until her body goes.
+    says(mut s, "mount", ["mounts Bob Ann", "mount true"], "he's on as she dies")
+    accept(mut s, [bob])
+    says(mut s, "killann", ["dies Ann false 1"], "she dies")
+    says(mut s, "who", ["who 1 true"], "he's on her body")
+    let body_goes = hears(mut s, 25)
+    s.want(body_goes == ["leaves Bob Ann"], "he's off as it goes: {body_goes}")
+    respawns(mut s, ann)
+    says(mut s, "who", ["who 0 false"], "she's back with nobody on her")
+    s.rig.console("tp Ann Bob")
+    accept(mut s, [ann, bob])
+    s.rig.tick_n(40)
+
+    // He dies on her.
+    says(mut s, "mount", ["mounts Bob Ann", "mount true"], "he's on as he dies")
+    accept(mut s, [bob])
+    says(mut s, "killbob", ["dies Bob true 0"], "he dies")
+    says(mut s, "who", ["who 1 true"], "his body's on her")
+    let his_goes = hears(mut s, 25)
+    s.want(his_goes == ["leaves Bob Ann"], "it's off as it goes: {his_goes}")
+    respawns(mut s, bob)
+    s.rig.console("tp Bob Ann")
+    accept(mut s, [bob])
+    s.rig.tick_n(40)
+
+    // He leaves, and comes again, and then she does.
+    says(mut s, "mount", ["mounts Bob Ann", "mount true"], "he's on as he quits")
+    s.log.clear()
+    quits(mut s, bob)
+    let went = hears_since(mut s)
+    s.want(went == ["leaves Bob Ann", "quits Bob false 0"], "off first, then he quits: {went}")
+    let again = s.join("Bob")
+    s.rig.console("tp Bob Ann")
+    accept(mut s, [again])
+    s.rig.tick_n(10)
+    says(mut s, "who", ["who 0 false"], "he comes again on nobody")
+    says(mut s, "mount", ["mounts Bob Ann", "mount true"], "he's on as she quits")
+    accept(mut s, [again])
+    s.log.clear()
+    quits(mut s, ann)
+    let she_went = hears_since(mut s)
+    s.want(she_went == ["leaves Bob Ann", "quits Ann false 0"], "off first, then she quits: {she_went}")
+
+    s.stop()
+    s.all_well()
+}
+
+// What the plugin logged since the log was cleared, and in the next two ticks.
+fn hears_since(s: mut Server) -> List<String> {
+    s.rig.tick_n(2)
+    s.listen()
+    return s.log.filter(|l| l.starts_with("[ridden] ")).map(|l| l.trim_prefix("[ridden] ").copy())
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let made_in = temp_dir()!
+    let jar = join(made_in.copy(), "Ridden.jar")
+    write(jar, made())!
+    let bundle = join(made_in.copy(), "ridden.calcite")
+    let told = convert(calx.copy(), [jar], bundle.copy())
+    assert(not told.contains("aren't there"), told)
+
+    let had = unsafe { workers() }
+    for side_by_side in [false, true] {
+        set_workers(if side_by_side { 3 } else { 1 })
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        make_dir_all(plugins)!
+        write(join(plugins.copy(), "ridden.calcite"), read(bundle)!)!
+        plays(dir.copy(), side_by_side)
+        remove_dir_all(dir)!
+    }
+    set_workers(had)
+    remove_dir_all(made_in)!
+    println("ok")
+}
