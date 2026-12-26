@@ -1,6 +1,6 @@
 ---
 title: Blocos e chunks
-description: Funções de calcite_v1 do grupo de blocos.
+description: Leia e defina blocos um a um ou em massa, altere entidades de bloco como baús e quebre blocos como um jogador faria.
 ---
 
 # Blocos e chunks

@@ -1,6 +1,6 @@
 ---
 title: Webbsidor
-description: Funktionerna i calcite_v1 i gruppen web.
+description: Visa webbsidor på serverns egen port, och få adressen där en spelares webbläsare hittar dem.
 ---
 
 # Webbsidor

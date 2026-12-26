@@ -95,7 +95,7 @@ import plugin.resource_assets.{Assets, Pack as PluginPackZip, merge as merge_plu
 import plugin.hooks.{ActiveHooks}
 import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_DATAPACK_RELOAD}
 import plugin.abi_v1.{CALL_KIND_EVENT, EVENT_CONFIGURATION_START, EVENT_PLAYER_LOGIN, EVENT_PRE_AUTH, EVENT_STATUS_PING, PROTOCOL_STATE_STATUS, SCOPE_NET}
-import plugin.host.{ConnSnapshot, NetCall, NetSubject, Post, parse_login_profile}
+import plugin.host.{ConnSnapshot, NetCall, NetSubject, Post, parse_login_profile, waits_for}
 import plugin.host.{BanAction, BanFrame, WorldChange, WorldRow}
 import plugin.abi_v1.{WorldBorderState}
 import plugin.host.{Fare, PacketFx}
@@ -201,7 +201,7 @@ import protocol.play.{ClientboundDebugBlockValue, ClientboundDebugChunkValue, Cl
 import server.debug_views.{game_event_id, ChunkKey, DebugSent, EntitySource, POI_SYNC, SYNC_COUNT, ValueSource, VILLAGE_SYNC, poi_value}
 import server.access.{Access, Ban, CHECK_WHITELIST, Change as ListChange, NameLookup, Named, Refusal, ban_ip, is_inet_address}
 import server.users.{Profiles, UserCache}
-import server.build_info.{BUILD_COMMIT, BUILD_TAG, current_target, short_commit}
+import server.build_info.{BUILD_COMMIT, BUILD_TAG, build_label, current_target, short_commit}
 import server.console.{is_stop}
 import server.chat.{Chain, ChatMessage, LastSeenValidator, MOST_PENDING, MessageBody, SignatureCache, Throttler, is_illegal, signed_by_services}
 import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, GenDiag, IoDiag, Loaded, Proto, SavedChunk, Whole as ChunkWhole}
@@ -250,7 +250,8 @@ import server.i18n.{log_web_gave_up, log_web_old_gate, log_web_panicked, web_pag
 import server.proxy.{CLOSE, DATA, INFO, Offer, PHASE, PROFILE, Records, Resume, TRANSLATED, gate_hello, gate_turns_away, phase_byte, record as gate_record}
 import server.rays.{Eyes as RayEyes, NEVER as RAY_NEVER, RayStats, Reach as RayReach, ReachStats, Reached as RayReached, Watch as RayWatch, section_of as ray_section_of}
 import server.ray_work.{RayDone, RayJob, RayOp, Rays as RayThreads}
-import server.cpu_probe.{cpu_model, in_container}
+import server.cpu_probe.{cpu_limit, cpu_model, in_container}
+import server.cpu_room.{CpuRoom, Rush}
 import server.diag.{DIAG_SECONDS, DiagJob, write_diag}
 import server.sleep.{Slept}
 import server.i18n.{log_sleeping}
@@ -269,6 +270,8 @@ import server.entity_regions.{EntityRegions, RegionTally}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
 import server.i18n.{RescuePruneWait, StoreEvent, journal_kept_unflushed, log_replay_plugin, log_rescue_prune_resumed, log_rescue_prune_waiting, plugin_pack_source, replay_plugin_trust, restart_stores}
 import server.i18n.{anti_xray_layers, log_craft_not_stack, log_entities_unread, log_queue_too_deep, log_sets_too_deep, mspt_anti_xray}
+import server.i18n.{Searcher}
+import server.search_wait.{SearchLog}
 import server.i18n.{log_pack_registry_unfit, log_pack_registry_unread}
 import server.saved_guards.{read_saved_guards}
 import server.i18n.{log_plugin_asset_conflict, log_plugin_assets_behind_velocity, log_plugin_resource_pack, log_plugin_web, log_restart_unclaimed, log_world_delete_failed, log_world_rollback_failed, log_world_snapshot_failed, plugin_invalid_provider_starts}
@@ -286,6 +289,7 @@ import server.light_service.{LightProbe}
 import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, describe as describe_held, describe_in as describe_held_in, entity_file}
 import server.player_save.{PlayerSaveSnap}
 import server.saving.{Kept, SETTLE_NANOS, Save, SaverFlush, Saving, StoreReaders, WRITERS as SAVE_WRITERS}
+import storage.paper.{paper_ids}
 import storage.pin.{pin_read}
 import storage.world_templates.{ROLLBACK as WORLD_ROLLBACK, SNAPSHOT as WORLD_SNAPSHOT, is_managed as managed_anvil, lifecycle as world_folder_lifecycle, mark_managed, publish as publish_template, ready as world_folder_ready, recover_world, stage_template}
 import storage.rescue.{JournalSetup, LiveJournal, remove_journals, remove_logs}
@@ -519,12 +523,16 @@ fn no_team(name: String) -> Failure {
     return Failure.alone(Component.translatable("team.notFound", [Component.literal(name)]))
 }
 
-fn trim_all_mem(flush_pool: bool) {
-    if flush_pool {
-        let lanes = unsafe { workers() }.max(1usize) * 4usize
-        parallel for _ in 0usize..lanes {
-            unsafe { cx_alloc_idle() }
-        }
+// Gives back the free memory each of the pool's threads and this one keep, and the system's
+// allocator's. A pool thread's free blocks also hold on to the pages they're in, about 13 MB after a
+// start that read the data packs (CAL-3149).
+fn trim_all_mem() {
+    // Only a thread itself can give up what it keeps, so each has to run an iteration. The sleep has
+    // the others take theirs: without it one thread is done with them all before the rest wake.
+    let turns = unsafe { workers() }.max(1usize) * 2usize
+    parallel for _ in 0usize..turns {
+        unsafe { cx_alloc_idle() }
+        unsafe { thread.sleep(1000000) }
     }
     unsafe {
         cx_alloc_idle()
@@ -5207,6 +5215,9 @@ struct Player {
     portal_cooldown: i32 = 0
     portal: PortalProcess? = none
     changing_dimension: bool = false
+    // The world their client has them in, by its name, where that isn't the one they're in, since
+    // they came through one that's `seamless` (D2687).
+    client_world: String? = none
     entered_nether: (f64, f64, f64)? = none
     portal_known: (usize, Set<i64>)? = none
     carried_path: (List<PathStep>, i32)? = none
@@ -8985,6 +8996,9 @@ struct Pass {
     quiet: bool = false
     steps: u64
     chunk_wait: (usize, List<i64>, List<i64>)? = none
+    // Held as it lasts, so the generators' workers don't hold back for a tick that waits for what they
+    // make (CAL-3106).
+    rush: Rush? = none
 }
 
 impl Pass {
@@ -10420,6 +10434,15 @@ fn local_request_name(name: String) -> bool {
     return true
 }
 
+// A change to one of a world's own clocks: its ticks set, with the part of a tick begun again, or
+// moved on or back; whether it's paused; or its rate.
+enum ClockEdit {
+    Set(i64)
+    Move(i64)
+    Pause(bool)
+    Rate(f32)
+}
+
 pub struct Network {
     has_equipment_bonuses: bool = false
     // Whether a player may see a time or a weather of their own.
@@ -10597,7 +10620,6 @@ pub struct Network {
     bg_trim: BgTrim = BgTrim()
     alloc_trims: u32 = 0
     post_trim_idle: u32 = 0
-    players_ever_joined: bool = false
     // With `rig-gate`, when the next tick began to wait for the players' acks, on the caller's
     // clock, and what the loop's to log of the last wait (CAL-539).
     gate_since: u64? = none
@@ -10762,6 +10784,10 @@ pub struct Network {
     // level's name, as the lines that save it name it; the saver, which a replay hasn't; and the
     // ticks until the next autosave, as `ticksUntilAutosave`.
     level_data: LevelData? = none
+    // While the level has Paper's mark: when the saver's next asked about the settings that keep it there,
+    // and its answer to come (CAL-3309).
+    paper_next: u64 = 0
+    paper_asked: Receiver<bool>? = none
     world_gen: Tag? = none
     // Whether the world generates structures, its `generate_structures`, which a search for one
     // reads, as `findNearestMapStructure` does (D597).
@@ -10983,6 +11009,10 @@ pub struct Network {
     // registry and its ID.
     live_marks: Map<u32, (u32, u32)> = Map<u32, (u32, u32)>()
     live_following: bool = false
+    // What plugins queued for clients before the last live call, for `live_send`, and the payloads the
+    // one that runs queued since, for `live_tell`.
+    live_posts: List<Post> = List<Post>()
+    live_told: List<Post> = List<Post>()
     live_leaving: u64 = 0
     // The slot of whoever `live_act` has act, kept free for the next, whether one acts now, and
     // whether what's used is only the stack they hold, not the block first, or only the block
@@ -11148,6 +11178,15 @@ pub struct Network {
     tick_waits: TickWaits = TickWaits()
     // What the server was built from and the settings it started with, for a profile (CAL-2869).
     built: BuildFacts = BuildFacts()
+    // The room the levels' generators leave the tick thread under a processor limit, none till a
+    // level has some, where `leave-cpu-for-ticks` is off, and in a replay (CAL-3106). They leave none
+    // while `room_waits`, which holds the `room_rush`: as the levels are prepared, and once the server
+    // stops.
+    cpu_room: CpuRoom? = none
+    room_waits: bool = false
+    room_rush: Rush? = none
+    // Held while a respawn holds the tick, `respawns_wait`.
+    respawn_rush: Rush? = none
     start_facts: List<Fact> = List<Fact>()
     profile_source: (Source, i32?)? = none
     monitor_source: (Source, i32?)? = none
@@ -11447,6 +11486,8 @@ pub struct Network {
     // How long a `locate` search is waited for as its command runs, in nanoseconds, and whether what
     // they come to is left where it is, for tests.
     locate_wait: u64 = LOCATE_WAIT_NANOS
+    // What a search the tick waits long for is logged with (CAL-2919).
+    search_log: SearchLog? = none
     locates_held: bool = false
     locates_let_in: (usize?, usize?) = (none, none)
     // The UUID and entity ID of the player throwing what's being added, out of the connections
@@ -11821,6 +11862,21 @@ pub fn cap_journal_unloaded(map: mut Map<i64, (ChunkPos, Tag?, u64)>, limit: usi
             break
         }
     }
+}
+
+// Has the entity chunks whose last save the store didn't take, and that came back, in the rescue journal's
+// next batch, a loaded one's entities as they are then, as after a load; and looks for more. Whether any
+// came back (CAL-3187).
+fn entities_again(es: mut LevelEntities) -> bool {
+    let jobs = mut es.jobs else return false
+    let again = jobs.saves_again()
+    for (k, tag) in again {
+        let pos = ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }
+        es.journal_unloaded.insert(k, (pos, tag.copy(), 0u64))
+        if es.loads.get(k) == some(true) { es.journal_reloaded.insert(k) }
+        jobs.hold_unstored(pos, tag.copy())
+    }
+    return not again.is_empty()
 }
 
 /// The share of the rescue journal's player progress saves (statistics and advancements) that
@@ -12496,6 +12552,7 @@ impl Network {
     // most `REST_WAIT_S`, as one may wait for a plugin, whose answer may not come (CAL-2884).
     fn rest_for_restart(mut self) {
         let start = unsafe { Instant.now() }
+        let _rush = self.rush()
         for d in self.all_levels() { self.levels[d].rest_generator_again() }
         while not self.rest_generators(true) {
             if unsafe { Instant.now() }.secs_since(start) >= REST_WAIT_S { return }
@@ -12744,6 +12801,10 @@ impl Network {
     pub fn give_locale(mut self, out: mut Log) -> Locale? {
         let loc = self.take_locale_changed() else return none
         out.set_locale(loc)
+        if let log = mut self.search_log { log.set_locale(loc) }
+        for d in 0..self.levels.len() {
+            self.levels[d].log_searches_in(loc)
+        }
         return some(loc)
     }
 
@@ -13887,7 +13948,7 @@ impl Network {
                     some(l) => String(l.code()),
                     none => String(),
                 }
-                players.push(HandedPlayer { claim: self.handed_claim(con), handshake: con.hooks.handshake.copy(), client_protocol: con.hooks.client_protocol, pack: con.carried.pack.copy(), pack_known: true, socket: fd, unsent: unsent, decoder: con.codec.handed(), encoder: encoder, accepted: con.accepted, transferred: con.transferred, waived: con.waived, profile: profile, information: con.information.copy(), keep_alive_challenge: con.keep_alive_time, keep_alive_age: ms - con.keep_alive_time, keep_alive_pending: con.keep_alive_pending, latency: con.latency, times_sent: con.times_sent, times_read: con.times_read, entity_id: con.player.entity_id, joined: con.player.joined, tick_count: con.player.tick_count, teleport_id: con.player.teleport_id, awaiting: con.player.awaiting, awaiting_time: con.player.awaiting_time, awaiting_x: con.player.awaiting_x, awaiting_y: con.player.awaiting_y, awaiting_z: con.player.awaiting_z, ack: con.player.ack, kept_entities: con.player.kept_entities.copy(), container_counter: con.player.container_counter, menu_state: con.player.menu_state, asked: con.player.asked, action_age: ms - con.player.last_action, sender: con.player.sender.handed(), session: con.player.session.copy(), chain: con.player.chain.handed(), last_seen: con.player.last_seen.handed(), signatures: con.player.signatures.handed(), next_chat_index: con.player.next_chat_index, entities: entities, bars: con.carried.bars.copy(), cooldowns: con.player.cooldowns.handed(), secure: con.carried.secure ?? con.carried.told_secure, digging: con.player.digging, load_timer: con.player.load_timer, waiting_for_respawn: con.player.waiting_for_respawn, peer: peer_text(con.peer), locale_override: override_code, hooks: self.handed_hooks(con) })
+                players.push(HandedPlayer { claim: self.handed_claim(con), handshake: con.hooks.handshake.copy(), client_protocol: con.hooks.client_protocol, pack: con.carried.pack.copy(), pack_known: true, socket: fd, unsent: unsent, decoder: con.codec.handed(), encoder: encoder, accepted: con.accepted, transferred: con.transferred, waived: con.waived, profile: profile, information: con.information.copy(), keep_alive_challenge: con.keep_alive_time, keep_alive_age: ms - con.keep_alive_time, keep_alive_pending: con.keep_alive_pending, latency: con.latency, times_sent: con.times_sent, times_read: con.times_read, entity_id: con.player.entity_id, joined: con.player.joined, tick_count: con.player.tick_count, teleport_id: con.player.teleport_id, awaiting: con.player.awaiting, awaiting_time: con.player.awaiting_time, awaiting_x: con.player.awaiting_x, awaiting_y: con.player.awaiting_y, awaiting_z: con.player.awaiting_z, ack: con.player.ack, kept_entities: con.player.kept_entities.copy(), container_counter: con.player.container_counter, menu_state: con.player.menu_state, asked: con.player.asked, action_age: ms - con.player.last_action, sender: con.player.sender.handed(), session: con.player.session.copy(), chain: con.player.chain.handed(), last_seen: con.player.last_seen.handed(), signatures: con.player.signatures.handed(), next_chat_index: con.player.next_chat_index, entities: entities, bars: con.carried.bars.copy(), cooldowns: con.player.cooldowns.handed(), secure: con.carried.secure ?? con.carried.told_secure, digging: con.player.digging, load_timer: con.player.load_timer, waiting_for_respawn: con.player.waiting_for_respawn, peer: peer_text(con.peer), locale_override: override_code, hooks: self.handed_hooks(con), client_world: con.player.client_world.copy() ?? String() })
             }
             self.put_conn(slot, con)
         }
@@ -14460,6 +14521,8 @@ impl Network {
             con.player.joined = p.joined
             con.player.tick_count = p.tick_count
             con.player.teleport_id = p.teleport_id
+            // They can be back in the one their client has, if the one they were in is gone.
+            con.player.client_world = if p.client_world.is_empty() or p.client_world == self.world.dims[con.player.dim].id.to_string() { none } else { some(p.client_world.copy()) }
             con.player.awaiting = p.awaiting
             con.player.awaiting_time = p.awaiting_time
             con.player.awaiting_x = p.awaiting_x
@@ -15694,6 +15757,7 @@ impl Network {
                                 if let link = templates {
                                     j.share_templates(link.share())
                                 }
+                                if let room = self.room_for_jobs() { j.share_room(room) }
                                 jobs = some(j)
                                 reads = true
                             } else {
@@ -15850,7 +15914,7 @@ impl Network {
         if let r = self.world.registries.copy() {
             if let c = r.value.find(String("world_clock")) {
                 if let id = r.value.synced[c].id(Identifier { namespace: "minecraft", path: "overworld" }) {
-                    _ = self.move_to_marker(id, Identifier { namespace: "minecraft", path: "noon" }, none)
+                    _ = self.move_to_marker(0, id, Identifier { namespace: "minecraft", path: "noon" }, none)
                 }
             }
         }
@@ -16633,6 +16697,16 @@ impl Network {
         return out
     }
 
+    /// Has every level's searches that the tick waits long for logged with `out`, those of worlds
+    /// made later too (CAL-2919).
+    pub fn log_searches(mut self, out: own Log) {
+        var log = SearchLog.new(out, String())
+        for d in 0..self.levels.len() {
+            self.levels[d].log_searches(log.share(self.world.dims[d].id.to_string()))
+        }
+        self.search_log = some(log)
+    }
+
     /// The places of the dimensions whose generators are started, those `gen_diags` has. A world's
     /// place isn't used again once it's unloaded, so it says which generator it is, where their
     /// number doesn't: one can start as another ends (CAL-2973).
@@ -17225,6 +17299,7 @@ impl Network {
             _ = self.drain_untaken(d, true)
         }
         self.save_level()
+        self.let_go_of_paper()
         if self.journal_every > 0 {
             if let s = mut self.saving {
                 s.stop_gate(u64.wrap(self.world.game_time))
@@ -17259,9 +17334,51 @@ impl Network {
             self.save_entity_chunks(d)
         }
         self.save_level()
+        self.let_go_of_paper()
         self.journal_base()
         self.rpc_notify("server/saved", none)
         self.warn_low_disk()
+    }
+
+    // Writes the `level.dat` of a world from Paper without Paper's mark, once the settings read from the
+    // Overworld's folder are on the disk in the world's own: a start killed before that reads the
+    // Overworld's again (D2684). Where the disk refuses one of them, the mark stays till it takes it. It's
+    // written twice, so that `level.dat_old`, which a start reads where `level.dat` is damaged, has no mark
+    // either (CAL-3301).
+    fn let_go_of_paper(mut self) {
+        if not (if let data = self.level_data { data.paper != none } else { false }) { return }
+        self.waits_for_disk()
+        let began = self.tick_waits.start()
+        let wrote = if let s = mut self.saving { s.wrote(paper_ids()) } else { false }
+        self.tick_waits.end(WAIT_SAVES, began)
+        if not wrote { return }
+        if let kept = self.level_data.take() {
+            var data = kept
+            data.paper = none
+            data.time = self.world.game_time
+            if let s = mut self.saving {
+                let level = data.write(self.clock.unix_ms)
+                s.save(Save.Level(level.copy()))
+                s.save(Save.Level(level))
+            }
+            self.level_data = some(data)
+        }
+    }
+
+    // Lets go of Paper's mark as soon as the disk has taken the settings it refused: the saver, which tries
+    // them again by itself, is asked once a second whether any still waits (CAL-3309).
+    fn let_go_once_written(mut self) {
+        if not (if let data = self.level_data { data.paper != none } else { false }) { return }
+        if let asked = self.paper_asked.take() {
+            var reply = asked
+            match reply.next() {
+                some(waits) => if not waits { self.let_go_of_paper() },
+                none => self.paper_asked = some(reply),
+            }
+        } else if self.now >= self.paper_next {
+            self.paper_next = self.now + 1000000000
+            if let s = mut self.saving { self.paper_asked = some(s.any_waits(paper_ids())) }
+        }
     }
 
     // `warnOnLowDiskSpace` (CAL-505), after everything's saved and after a chunk fails to load
@@ -17396,6 +17513,7 @@ impl Network {
         // A replay, which writes nothing, gives the answer the recording had (CAL-3007).
         let worked = if flush { self.saved_synced() } else { self.journal_takes(force) }
         let saved = self.link.flushed(worked)
+        self.let_go_of_paper()
         if saved {
             self.rpc_notify("server/saved", none)
         }
@@ -17874,14 +17992,15 @@ impl Network {
         var saving = self.saving.take() else return
         saving.tick = u64.wrap(self.world.game_time)
         if let d = mut self.driver.value { d.host.flush_services(mut saving) }
+        // A new world's settings first, as its `level.dat` isn't written without them (CAL-3289).
+        if let data = self.world_gen.take() {
+            saving.save(Save.Data(world_gen_id(), data))
+        }
         if let kept = self.level_data.take() {
             var data = kept
             data.time = self.world.game_time
             saving.save(Save.Level(data.write(self.clock.unix_ms)))
             self.level_data = some(data)
-        }
-        if let data = self.world_gen.take() {
-            saving.save(Save.Data(world_gen_id(), data))
         }
         // The weather, the clocks and the wandering trader's data (D314), if they've changed
         // since they were saved, as `saveAndJoin` saves what's marked (CAL-105).
@@ -18371,6 +18490,22 @@ impl Network {
         return true
     }
 
+    // While an empty server is paused no batch follows another, so what a world's store turned away is
+    // looked for here, as often, and a batch made only where some came back (CAL-3187).
+    fn journal_paused(mut self) {
+        if self.journal_every <= 0 or self.halted or self.empty_ticks % self.journal_every != 0 { return }
+        var came = false
+        for d in self.all_levels() {
+            if not self.shared_provider_dimensions.contains(d) { continue }
+            came = self.levels[d].take_again() or came
+            var es = self.take_entities(d)
+            came = entities_again(mut es) or came
+            self.put_entities(d, es)
+        }
+        // One that couldn't have every chunk in this tick goes on in the next.
+        if came or self.journal_stage_started != none { _ = self.journal_snapshot_live() }
+    }
+
     // One atomic batch for the rescue journal, all as this tick left it (CAL-1039): each player in
     // the world as `save_player_as` saves them, with their statistics and advancements staggered
     // over `JOURNAL_PROGRESS_TICKS` by connection `accepted` ID and elapsed-tick catch-up;
@@ -18708,6 +18843,8 @@ impl Network {
             }
             if let jobs = mut es.jobs { jobs.batched(batch_seq) }
             cap_journal_unloaded(mut es.journal_unloaded, JOURNAL_UNLOADED_MAX)
+            // Only now, as the cap lets go of the oldest, and these aren't in a batch yet.
+            _ = entities_again(mut es)
         }
         self.put_entities_box_inner(d, es_bx, false)
     }
@@ -19003,7 +19140,18 @@ impl Network {
     fn journal_clean(mut self) -> Entry? {
         self.journal_prune_logs = none
         let keep = not self.journal_unflushed.is_empty()
-        if let saving = mut self.saving { saving.clean(keep) }
+        // Where the journal can't be written, the settings of a world from Paper only are now, so its mark goes
+        // after them (D2684).
+        var last: (Tag, List<Identifier>)? = none
+        if let kept = self.level_data {
+            if kept.paper != none {
+                var data = kept.copy()
+                data.paper = none
+                data.time = self.world.game_time
+                last = some((data.write(self.clock.unix_ms), paper_ids()))
+            }
+        }
+        if let saving = mut self.saving { saving.clean_with(keep, last) }
         if not keep { return none }
         let en = restart_stores(Locale.En, self.journal_unflushed.copy())
         let words = journal_kept_unflushed(self.locale, restart_stores(self.locale, self.journal_unflushed.copy()))
@@ -19087,9 +19235,6 @@ impl Network {
             }
         }
         let active_players = self.has_active_players()
-        if active_players {
-            self.players_ever_joined = true
-        }
         let paused_now = {
             let threshold = self.pause_when_empty.wrapping_mul(20)
             threshold > 0 and self.empty_ticks >= threshold
@@ -19130,7 +19275,7 @@ impl Network {
                     self.levels[d].shrink_idle()
                 }
             }
-            trim_all_mem(self.players_ever_joined)
+            trim_all_mem()
             self.alloc_trims += 1
             self.post_trim_idle = 1
         } else if self.post_trim_idle > 0 {
@@ -19139,7 +19284,7 @@ impl Network {
             } else {
                 self.post_trim_idle += 1
                 if self.post_trim_idle == 40 or self.post_trim_idle == 100 {
-                    trim_all_mem(self.players_ever_joined)
+                    trim_all_mem()
                     if self.post_trim_idle == 100 {
                         self.post_trim_idle = 0
                     }
@@ -19150,7 +19295,7 @@ impl Network {
 
     fn trim_alloc_now(mut self) {
         if self.alloc_trim.try_trim_now(self.link.replaying(), self.alloc_busy(), self.has_active_players()) {
-            trim_all_mem(self.players_ever_joined)
+            trim_all_mem()
             self.alloc_trims += 1
         }
     }
@@ -19186,6 +19331,10 @@ impl Network {
         }
         if self.alloc_busy() or self.filter_requests() > 0 {
             return false
+        }
+        // Paper's mark goes once the disk took what it refused, which the ticks ask after (CAL-3309).
+        if let data = self.level_data {
+            if data.paper != none { return false }
         }
         if not self.fetches.is_empty() or self.profiler.active or not self.profile_uploads.is_empty() {
             return false
@@ -19244,6 +19393,26 @@ impl Network {
         return self.levels[d].stall_chunk_io_for_test()
     }
 
+    /// For a test: the generators that haven't started leave the tick thread `room` in place of what
+    /// the process's own limit gives it (CAL-3106).
+    pub fn share_room_for_test(mut self, room: own CpuRoom) {
+        for d in 0..self.levels.len() { self.levels[d].share_room_for_test(room.share()) }
+        self.cpu_room = some(room)
+        let waits = self.room_waits
+        self.room_waits_for(waits)
+    }
+
+    /// For a test: the room its levels' generators leave the tick thread, if any (CAL-3106).
+    pub fn cpu_room_for_test(self) -> CpuRoom? {
+        return if let room = self.cpu_room { some(room.share()) } else { none }
+    }
+
+    /// For a test: the server's thread gives up on a wait for a chunk after `ns` nanoseconds, as it does
+    /// in a plugin's call, or as ever again.
+    pub fn passes_give_up_for_test(mut self, ns: u64?) {
+        self.plugin_waits = ns
+    }
+
     /// For a test: the level `d`'s chunks go to a storage provider from the rescue journal's batches,
     /// as a plugin's world's do (CAL-2901).
     pub fn checkpoint_chunks_for_test(mut self, d: usize) {
@@ -19266,6 +19435,12 @@ impl Network {
     /// in yet (CAL-2838).
     pub fn chunk_asked_for_test(self, d: usize, x: i32, z: i32) -> bool {
         return self.levels[d].asked_read(ChunkPos { x: x, z: z })
+    }
+
+    /// For a test: whether a save of the level `d`'s chunk at `x`, `z` still waits for its light
+    /// (CAL-3129).
+    pub fn chunk_save_waits_for_test(self, d: usize, x: i32, z: i32) -> bool {
+        return self.levels[d].save_waits(ChunkPos { x: x, z: z })
     }
 
     /// For a test: a `locate` search is waited for as its command runs till it's answered, or, where
@@ -19693,7 +19868,31 @@ impl Network {
             self.preparing_total += i32.wrap(self.preparing[d].len())
         }
         self.levels_ready = false
+        self.room_waits_for(true)
         self.dispatch_all()
+    }
+
+    // Has the levels' generators leave the tick thread no room for now, `on`, or again.
+    fn room_waits_for(mut self, on: bool) {
+        self.room_waits = on
+        self.room_rush = if on { self.rush() } else { none }
+    }
+
+    // What's held as the server's thread waits for what the generators make, so none of their workers
+    // leaves it room (CAL-3106).
+    fn rush(self) -> Rush? {
+        return if let room = self.cpu_room { some(room.rush()) } else { none }
+    }
+
+    // The room a level's generator leaves the tick thread, made with the first (CAL-3106): none where
+    // the setting's off, and where the system has no processor limits.
+    fn room_for_jobs(mut self) -> CpuRoom? {
+        if self.cpu_room == none and self.world.settings.leave_cpu_for_ticks {
+            self.cpu_room = CpuRoom.new()
+            let waits = self.room_waits
+            self.room_waits_for(waits)
+        }
+        return if let room = self.cpu_room { some(room.share()) } else { none }
     }
 
     // Lends the level `d` the item codecs it loads block entities read from region files with: the
@@ -20344,6 +20543,7 @@ impl Network {
         if not self.levels_ready {
             if self.prepared() {
                 self.levels_ready = true
+                self.room_waits_for(false)
                 // As `prepareLevels` ends (CAL-705).
                 self.update_effective_respawn()
             }
@@ -20648,6 +20848,7 @@ impl Network {
         // `read_arena` (CAL-478). Its `managedBlock` polls as it waits, so light's told at once
         // till the tick runs.
         let waits = self.respawns_wait()
+        if not waits { self.respawn_rush = none } else if self.respawn_rush == none { self.respawn_rush = self.rush() }
         self.profiler.lap(STEP_RESPAWN_WAIT)
         if waits {
             self.plugin_barrier()
@@ -20670,8 +20871,13 @@ impl Network {
             self.profiler.add_phase_since(PHASE_NETWORK, p_net_0)
             let trim_0 = self.profiler.clock_ns()
             self.profiler.parts()
+            self.let_go_once_written()
             self.maybe_trim_alloc()
             self.profiler.part(STEP_ALLOC_TRIM)
+            if not self.shared_provider_dimensions.is_empty() {
+                self.journal_paused()
+                self.profiler.part(STEP_JOURNAL)
+            }
             self.profiler.add_phase_since(PHASE_PERSISTENCE, trim_0)
             self.set_in_tick(false)
             self.park_light(false)
@@ -20754,6 +20960,7 @@ impl Network {
         // 1-2 s journal snapshot on an empty server does not keep `saves_away()` > 0 and starve
         // `ALLOC_IDLE_TICKS` (CLX-607, CAL-1508, CAL-1575).
         let trim_start = if self.weather_loan_audit { self.profiler.clock_ns() } else { 0 }
+        self.let_go_once_written()
         self.maybe_trim_alloc()
         if self.weather_loan_audit {
             println("audit-weather-allocator tick={self.ticks} trim={self.profiler.clock_ns() - trim_start}")
@@ -37628,6 +37835,7 @@ impl Network {
         }
         if self.driver.value == none { return }
         var fences = List<Receiver<bool>>()
+        let _rush = self.rush()
         for level in mut self.levels {
             if let fence = level.pause_terrain(true) { fences.push(fence) }
         }
@@ -40015,8 +40223,10 @@ impl Network {
         return out
     }
 
-    // Goes on with the live call `step_out` stepped out of.
+    // Goes on with the live call `step_out` stepped out of, behind whose back plugins may have queued
+    // something for clients.
     fn step_back(mut self) {
+        self.hold_posts()
         if let d = mut self.driver.value { d.host.step_back() }
         self.swap_driver()
     }
@@ -42150,8 +42360,25 @@ impl Network {
     // players can move items in had in its slots as it closed, which only its owner has now.
     fn virtual_menu_gone(mut self, view: VirtualMenu, phase: u32, held: Shared<List<Tag?>>?) {
         let ok(input) = frame_event(menu_fields(view, phase)) else return
+        // So its handler can look the UUID up (CAL-3190). In the server scope it reads the players'
+        // states too.
+        let slots = self.by_joining()
+        var joined = List<usize>()
+        let whole = self.whole_world()
+        let (directory, _) = self.player_directory(slots, false, mut joined, whole)
+        let worlds = Shared(self.plugin_worlds())
+        let profiles = self.users.profiles_snapshot(self.clock.unix_ms)
         if let d = mut self.driver.value {
+            let previous_worlds = d.host.bindings.worlds.take()
+            let previous_online = d.host.bindings.online.take()
+            let previous_profiles = d.host.bindings.profiles.take()
+            d.host.bindings.worlds = some(worlds)
+            d.host.bindings.online = some(directory)
+            d.host.bindings.profiles = some(profiles)
             _ = d.host.dispatch_virtual_menu(usize(view.owner), view.epoch, input, held)
+            d.host.bindings.profiles = previous_profiles
+            d.host.bindings.online = previous_online
+            d.host.bindings.worlds = previous_worlds
         }
     }
 
@@ -42167,7 +42394,12 @@ impl Network {
     fn virtual_menu_event(mut self, con: mut Connection, view: VirtualMenu, phase: u32, click: (i32, i32, i32)?, held: Shared<List<Tag?>>?) {
         if not self.menu_owner_live(view) { return }
         if con.closing or con.gone or not player_alive(con) or con.player.awaiting or player_id(con) != view.uuid {
-            if click == none { self.virtual_menu_gone(view, phase, held) }
+            if click == none {
+                // One who died is still online, and the handler finds them there.
+                let back = not con.closing and not con.gone and self.lend_player(con)
+                self.virtual_menu_gone(view, phase, held)
+                self.take_lent(mut con, back)
+            }
             return
         }
         var fields = menu_fields(view, phase)
@@ -42640,6 +42872,7 @@ impl Network {
                 if let c = context {
                     if let chunks = held.take(RecordKind.Chunk) {
                         var jobs = ChunkJobs.with_store(chunks, c.copy(), with_card(dim.gen.copy(), self.world.settings), waker, self.world.settings.chunk_workers)
+                        if let room = self.room_for_jobs() { jobs.share_room(room) }
                         if self.link.recording() { jobs.hand_back_looks() }
                         if anvil { jobs.close_permanently_on_stop() }
                         store_jobs = some(jobs)
@@ -42702,6 +42935,7 @@ impl Network {
         } else { none }
         level.open_pois(poi_jobs, self.link.replaying(), format)
         if not anvil { self.world.dims.push(dim) }
+        if let log = mut self.search_log { level.log_searches(log.share(key.copy())) }
         self.levels.push(level)
         var entities = self.take_entities(d)
         entities.list.follow_accessible()
@@ -42972,7 +43206,9 @@ impl Network {
         con.times_read = con.times_sent
         con.unsynced = false
         let id = con.player.entity_id
-        // The client builds a new Play listener, but the server keeps the same player.
+        // The client builds a new Play listener, but the server keeps the same player. It has them
+        // where they are again (D2687).
+        con.player.client_world = none
         let spawn = self.spawn_info(con.player.dim, con.player.mode, con.player.previous_mode, con.player.last_death.copy(), con.player.portal_cooldown)
         var levels = List<Identifier>()
         for dim in self.world.dims { levels.push(dim.id.copy()) }
@@ -43745,18 +43981,29 @@ impl Network {
         fields.insert(String("thundering"), Tag.Byte(if proposed.thundering { 1 } else { 0 }))
         let ok(input) = frame_event(fields) else return some(proposed)
         let worlds = Shared(self.plugin_worlds())
+        // The handlers look players up as any global call does (CAL-3190).
+        let slots = self.by_joining()
+        var joined = List<usize>()
+        let (directory, _) = self.player_directory(slots, false, mut joined)
+        let profiles = self.users.profiles_snapshot(self.clock.unix_ms)
         let whole = self.lend_whole()
         var drawn: EntityDraws? = none
         var outcome = EventOutcome()
         if let driver = mut self.driver.value {
             let previous = driver.host.bindings.worlds.take()
+            let previous_online = driver.host.bindings.online.take()
+            let previous_profiles = driver.host.bindings.profiles.take()
             driver.host.bindings.worlds = some(worlds)
+            driver.host.bindings.online = some(directory)
+            driver.host.bindings.profiles = some(profiles)
             if let loan = whole { bind_whole(mut driver.host, loan) }
             let client = driver.host.client
             driver.host.client = 0
             outcome = driver.host.dispatch_fields(EVENT_WEATHER_CHANGE, SCOPE_GLOBAL, input)
             driver.host.client = client
             if whole != none { drawn = unbind_whole(mut driver.host) }
+            driver.host.bindings.profiles = previous_profiles
+            driver.host.bindings.online = previous_online
             driver.host.bindings.worlds = previous
         }
         self.give_back_draws(drawn)
@@ -43875,16 +44122,33 @@ impl Network {
 
     fn set_plugin_world_time(mut self, d: usize, ticks: i32) {
         let clock = self.world.dims[d].default_clock else return
-        var clocks = self.clocks_in(d)
-        let i = clocks.index_of(clock) else return
-        clocks.clocks[i].total_ticks = i64(ticks)
-        clocks.clocks[i].partial_tick = 0.0f32
+        let clocks = self.clocks_in(d)
+        if clocks.index_of(clock) == none { return }
+        self.world.dims[d].clocks_override = some(clocks)
+        self.change_own_clock(d, clock, ClockEdit.Set(i64(ticks)), some(STATE_CAUSE_PLUGIN))
+    }
+
+    // Changes the clock `id` of the world `d`'s own, where it has any, and sends it to its players.
+    fn change_own_clock(mut self, d: usize, id: i32, edit: ClockEdit, cause: u32?) {
+        var clocks = self.world.dims[d].clocks_override.copy() else return
+        let i = clocks.index_of(id) else return
+        match edit {
+            ClockEdit.Set(ticks) => {
+                clocks.clocks[i].total_ticks = ticks
+                clocks.clocks[i].partial_tick = 0.0f32
+            },
+            ClockEdit.Move(ticks) => clocks.clocks[i].total_ticks = ticks,
+            ClockEdit.Pause(on) => clocks.clocks[i].paused = on,
+            ClockEdit.Rate(rate) => clocks.clocks[i].rate = rate,
+        }
         clocks.dirty = true
         let update = clocks.update_at(i, self.world.advance_time)
         self.world.dims[d].clocks_override = some(clocks)
+        // Saved with the world's border.
+        self.world.dims[d].border.dirty = true
         self.world.dims[d].environment.invalidate()
         self.share_clocks()
-        self.world_state_changed(some(STATE_CAUSE_PLUGIN))
+        self.world_state_changed(cause)
         let packet = encode_play(ClientboundSetTime { game_time: self.world.game_time, clocks: [update] })
         self.broadcast_sky(packet, some(d))
     }
@@ -43966,13 +44230,15 @@ impl Network {
     fn prepare_anvil_world(job: AnvilOpen, source: DynamicDimensions, copy_gate: own Receiver<bool>?) -> (Dimension, String, String?) ! String {
         let open = job.request.copy()
         if let why = job.deferred { fail why.copy() }
-        let dim = if let twin = job.twin { twin.copy() } else { try Network.anvil_template(open, source) }
+        var dim = if let twin = job.twin { twin.copy() } else { try Network.anvil_template(open, source) }
         let root = job.root else fail String("the server has no world folder")
         let world = open.name.copy()
         let gen = dim.gen.copy()!
         var at: usize = 0
         var limit = Accounter.new(2097152, 510)
         let ok(Tag.Compound(fields)) = read_any(open.settings, mut at, mut limit) else fail String("missing world settings")
+        // Not kept with the world's other settings, so each opening says it again.
+        dim.seamless = if let Tag.Byte(on) = fields.find(String("seamless")) { on == 1 } else { false }
         var folder = root.copy()
         let parts = "dimensions/{world.namespace}/{world.path}".split("/")
         for i in 0..parts.len() {
@@ -44305,6 +44571,7 @@ impl Network {
 
     fn close_dynamic_world(mut self, d: usize) {
         self.unloading_world = some(d)
+        let _rush = self.rush()
         self.close_level_chunks(d)
         self.levels[d].close_pois()
         if self.link.replaying() {
@@ -45727,14 +45994,65 @@ impl Network {
         r.position = some(pos)
     }
 
+    // Sends what the live call that runs told clients so far, as it's about to remove an entity: that
+    // shows at once, and a payload about the entity is lost on a client that no longer has it
+    // (CAL-3314). What has to wait goes behind what waits for that client already.
+    fn live_tell(mut self) {
+        if self.live_told.is_empty() { return }
+        let told = self.live_told.copy()
+        self.live_told.clear()
+        for t in told {
+            if let Post.Payload(to, on, data) = t {
+                if not self.live_send(to, on, data) { self.live_posts.push(t.copy()) }
+            }
+        }
+    }
+
+    // Sends a payload of the live call that runs, after what plugins queued for that connection before
+    // the call. False where it has to wait: the connection is out of its slot, or something else than a
+    // payload or a packet waits for it.
+    fn live_send(mut self, connection: u64, on: String, data: List<u8>) -> bool {
+        let slot = usize(AbiHandle { raw: connection }.index())
+        if slot >= self.connections.len() or self.connections[slot] == none { return false }
+        var i = 0usize
+        while i < self.live_posts.len() {
+            if not waits_for(self.live_posts[i], connection) {
+                i += 1
+                continue
+            }
+            match self.live_posts[i] {
+                Post.Payload(_, _, _) => {},
+                Post.Packet(_, _) => {},
+                _ => return false,
+            }
+            match self.live_posts.remove(i) {
+                Post.Payload(to, channel, bytes) => { _ = self.plugin_send(to, channel, bytes) },
+                Post.Packet(to, bytes) => self.plugin_packet(to, bytes.copy()),
+                _ => {},
+            }
+        }
+        _ = self.plugin_send(connection, on, data)
+        return true
+    }
+
+    // Whether a payload that a live call queues now for the connection in `slot` may go out while the
+    // call runs. Not where a plugin translates what the client is sent, as none can be called then, nor
+    // where its player wasn't shown yet what the call spawned, which the payload may be about. What's
+    // spawned later it can't be about.
+    fn live_tellable(self, slot: usize) -> bool {
+        if slot >= self.connections.len() { return false }
+        let held = self.connections[slot] else return false
+        let con = held.value else return false
+        let viewer = con.player.entity_id
+        return con.hooks.translator == none and not self.live_unshown.any(|u| u.2 == viewer)
+    }
+
     /// Region and global calls enqueue owned payloads. Only the network touches live slots.
     pub fn flush_plugin_posts(mut self) {
-        let posts = if let d = mut self.driver.value {
-            if d.host.posts.is_empty() { return }
-            let queued = d.host.posts.copy()
-            d.host.posts.clear()
-            queued
-        } else { return }
+        self.hold_posts()
+        if self.live_posts.is_empty() { return }
+        let posts = self.live_posts.copy()
+        self.live_posts.clear()
         for sent in posts {
             match sent {
                 Post.Payload(connection, on, data) => { _ = self.plugin_send(connection, on, data) },
@@ -45749,6 +46067,15 @@ impl Network {
             }
         }
         self.flush()
+    }
+
+    // Takes over what plugins queued for clients since, behind what it has of that already.
+    fn hold_posts(mut self) {
+        if let d = mut self.driver.value {
+            if d.host.posts.is_empty() { return }
+            self.live_posts.extend(d.host.posts.copy())
+            d.host.posts.clear()
+        }
     }
 
     // Turns off the clientbound interceptions of plugins disabled since, and brings what each
@@ -56673,9 +57000,16 @@ impl Network {
         // but where the server's compared with vanilla (D2681).
         if not self.world.settings.rig_gate { con.player.support = none }
         if not self.live_extras.is_empty() { self.live_extras_forget(con.player.entity_id) }
-        let spawn = self.spawn_info(to, con.player.mode, con.player.previous_mode, con.player.last_death.copy(), con.player.portal_cooldown)
-        self.skin_before_respawn(mut con)
-        self.send(mut con, ClientboundRespawn { spawn: spawn, data_to_keep: KEEP_ALL_DATA }, State.Play)
+        // Their client isn't told where it's `seamless`: to it, they only go far away (D2687).
+        let seamless = self.goes_seamlessly(con, to)
+        if seamless {
+            if con.player.client_world == none { con.player.client_world = some(self.world.dims[from].id.to_string()) }
+        } else {
+            con.player.client_world = none
+            let spawn = self.spawn_info(to, con.player.mode, con.player.previous_mode, con.player.last_death.copy(), con.player.portal_cooldown)
+            self.skin_before_respawn(mut con)
+            self.send(mut con, ClientboundRespawn { spawn: spawn, data_to_keep: KEEP_ALL_DATA }, State.Play)
+        }
         let difficulty = self.difficulty_in(to)
         let locked = self.difficulty_locked()
         self.send(mut con, ClientboundChangeDifficulty { difficulty: difficulty, locked: locked }, State.Play)
@@ -56686,9 +57020,10 @@ impl Network {
         // Out of the old level, as `removePlayerImmediately` takes them: the chunks of their view
         // are dropped, as `applyChunkTrackingView` drops them for an empty view, then their
         // tickets go, and the far chunks read for them. Their client's told to forget none of
-        // them, as they're removed as they go, `isAlive` false, till `unsetRemoved` (D577).
+        // them, as they're removed as they go, `isAlive` false, till `unsetRemoved` (D577). One that
+        // keeps its level has to be told.
         let was_removed = con.player.removed
-        con.player.removed = true
+        con.player.removed = not seamless
         self.drop_view(mut con)
         con.player.removed = was_removed
         // Their view's then empty, `ChunkTrackingView.EMPTY`, till they're in the new level, so
@@ -56710,6 +57045,7 @@ impl Network {
             }
             self.send(mut con, ClientboundRemoveEntities { entity_ids: [gone] }, State.Play)
         }
+        if seamless { self.take_shown(mut con) }
         self.leave_sections(from, con.player.entity_id)
         let told = self.waypoints_leave(from, con.player.entity_id)
         self.tell_waypoints(told, mut con)
@@ -56733,6 +57069,7 @@ impl Network {
             con.visibility_inflight = 0
         }
         con.player.dim = to
+        if con.player.client_world == some(self.world.dims[to].id.to_string()) { con.player.client_world = none }
         if from != to and not self.left_levels.contains(from) {
             self.left_levels.push(from)
         }
@@ -56749,6 +57086,9 @@ impl Network {
         let abilities = con.player.abilities
         self.send(mut con, ClientboundPlayerAbilities { abilities: abilities }, State.Play)
         self.level_info(mut con)
+        // A client that kept its level kept the rain in it too, and `level_info` says nothing of a
+        // clear sky, as a new level has one (D2687).
+        if seamless { self.show_weather(mut con) }
         self.send_inventory(mut con)
         let slot = con.player.selected
         self.send(mut con, ClientboundSetHeldSlot { slot: slot }, State.Play)
@@ -56761,6 +57101,32 @@ impl Network {
         con.player.status.sent_food = -1
         self.player_changed_world(mut con, from, client)
         return some(true)
+    }
+
+    // Whether the player of `con` goes into the dimension at `to` without their client being told
+    // it's another one (D2687): out of or into one that's `seamless`, or with a client that has
+    // them in another one anyway, where both have the same type, as the client reads chunks and
+    // light by the type of the level it has.
+    fn goes_seamlessly(self, con: Connection, to: usize) -> bool {
+        let from = con.player.dim
+        if self.world.dims[from].type_id != self.world.dims[to].type_id { return false }
+        return self.world.dims[from].seamless or self.world.dims[to].seamless or con.player.client_world != none
+    }
+
+    // Takes what plugins alone have the client of `con` show away from it, which a client that
+    // gets another level drops by itself: fake entities and typed displays outside the chunks
+    // it was told to forget. A spectator's camera is themselves again too, as in a new level.
+    fn take_shown(mut self, con: mut Connection) {
+        var gone = con.type_displays.clear_shown()
+        con.type_displays.entities.clear()
+        gone.extend(con.fake_entities.spawned_wires())
+        if not gone.is_empty() { self.send(mut con, ClientboundRemoveEntities { entity_ids: gone }, State.Play) }
+        con.fake_entities.forget_all()
+        if con.player.camera != none {
+            let id = con.player.entity_id
+            self.send(mut con, ClientboundSetCamera { camera_id: id }, State.Play)
+        }
+        if con.virtual_camera != none { self.refresh_virtual_camera(mut con) }
     }
 
     fn player_changed_world(mut self, con: mut Connection, from: usize, client: u64) {
@@ -59437,7 +59803,7 @@ impl Network {
                     es.list.teams_dirty = true
                 }
             }
-            if not self.world.scoreboard.teams.is_empty() or not self.world.scoreboard.team_of.is_empty() or es.list.had_teams or es.list.teams_dirty or not es.list.team_watch_rows.is_empty() {
+            if not self.world.scoreboard.teams.is_empty() or not self.world.scoreboard.team_of.is_empty() or es.list.awaits_teams() {
                 var here = List<((i64, i64), i32?)>()
                 if has_entities {
                     for slot in self.level_slots(d) {
@@ -59618,7 +59984,7 @@ impl Network {
             var found = List<(i32, (i32, i32, i32)?)>()
             for (id, (bx, by, bz)) in seeking {
                 var lines = List<Entry>()
-                let result = self.levels[d].locate(Sought.Tag(String("minecraft:dolphin_located")), bx, by, bz, Reach.Sectors(50), mut lines)
+                let result = self.levels[d].locate(Sought.Tag(String("minecraft:dolphin_located")), bx, by, bz, Reach.Sectors(50), Searcher.Dolphin, mut lines)
                 for e in lines {
                     self.logs.push(e.copy())
                 }
@@ -106912,7 +107278,7 @@ impl Network {
         }
         if self.world.advance_time {
             if let clock = self.world.dims[d].default_clock {
-                _ = self.move_to_marker(clock, Identifier { namespace: "minecraft", path: "wake_up_from_sleep" }, some(STATE_CAUSE_SLEEP))
+                _ = self.move_to_marker(d, clock, Identifier { namespace: "minecraft", path: "wake_up_from_sleep" }, some(STATE_CAUSE_SLEEP))
             }
         }
         // `wakeUpAllPlayers`: none counted asleep, then each who is woken.
@@ -106942,18 +107308,13 @@ impl Network {
 
     // `moveToTimeMarker` of the clock `id` to the marker `marker` (CAL-165, D574): none moved
     // where it has no marker of that name, 0, or where it's there already, 1; else moved to it,
-    // 2. The clock's then sent to every player, saved and read again, `modifyClock`, any way.
-    fn move_to_marker(mut self, id: i32, marker: Identifier, cause: u32?) -> i32 {
+    // 2. The clock's then sent to every player, saved and read again, `modifyClock`, any way. Where
+    // the world `d` has clocks of its own, its clock is moved too, and it's 2 where either was
+    // (CAL-3131).
+    fn move_to_marker(mut self, d: usize, id: i32, marker: Identifier, cause: u32?) -> i32 {
         let i = self.world.clocks.index_of(id) else return 0
-        let total = self.world.clocks.clocks[i].total_ticks
-        var found: (bool, i64)? = none
-        for m in self.world.markers {
-            if m.clock == id and m.name.namespace == marker.namespace and m.name.path == marker.path {
-                found = some((m.occurs_at(total), m.resolve_to(total)))
-            }
-        }
         var result = 0
-        if let (at, to) = found {
+        if let (at, to) = self.marker_of(id, marker, self.world.clocks.clocks[i].total_ticks) {
             if at {
                 result = 1
             } else {
@@ -106963,7 +107324,23 @@ impl Network {
             }
         }
         self.clock_changed(i, cause)
-        return result
+        let ran = if let local = self.world.dims[d].clocks_override { local.total_ticks(some(id)) } else { return result }
+        let (at, to) = self.marker_of(id, marker, ran) else return 0
+        if at { return result }
+        self.change_own_clock(d, id, ClockEdit.Set(to), cause)
+        return 2
+    }
+
+    // Whether the clock `id`, having run `total` ticks, is at its marker `marker`, and the ticks it's
+    // moved there with: none where it has no marker of that name.
+    fn marker_of(self, id: i32, marker: Identifier, total: i64) -> (bool, i64)? {
+        var found: (bool, i64)? = none
+        for m in self.world.markers {
+            if m.clock == id and m.name.namespace == marker.namespace and m.name.path == marker.path {
+                found = some((m.occurs_at(total), m.resolve_to(total)))
+            }
+        }
+        return found
     }
 
     // `canPlayerFitWithinBlocksAndEntitiesWhen`: whether the player's box in the pose `pose`,
@@ -128172,6 +128549,7 @@ impl Network {
                 }
                 let is_check = match ask {
                     UpdateAsk.Check => true,
+                    UpdateAsk.Channel(to) => to.is_empty(),
                     UpdateAsk.Plugin(wanted) => not wanted.changes(),
                     _ => false,
                 }
@@ -128196,6 +128574,8 @@ impl Network {
                         UpdateAsk.Check => self.success(source, Component.literal(cmd_update_checking(loc)), false),
                         UpdateAsk.Rollback => self.success_i18n(source, AdminNotice.UpdateRollback, true),
                         UpdateAsk.Apply(_, _, _) => self.success_i18n(source, AdminNotice.UpdateApply, true),
+                        // The updater says which builds it follows.
+                        UpdateAsk.Channel(_) => {},
                         // The updater says what the rollback does, whether it's confirmed or not.
                         UpdateAsk.Plugin(PluginAsk.Rollback(_)) => {},
                         UpdateAsk.Plugin(PluginAsk.Remove(id, _)) => self.success(source, Component.literal(store_removing(loc, id.copy())), true),
@@ -131135,7 +131515,7 @@ impl Network {
     /// The plugins a full query lists, as `Calcite <version>: <id> <version>; ...`, empty without
     /// any enabled (CAL-1733).
     pub fn query_plugins(self) -> String {
-        let tag = if BUILD_TAG.is_empty() { short_commit() } else { String(BUILD_TAG) }
+        let tag = if BUILD_TAG.is_empty() { short_commit() } else { build_label(String(BUILD_TAG)) }
         return match self.driver.value {
             some(d) => d.host.query_list("Calcite {tag}"),
             none => String(),
@@ -131932,6 +132312,7 @@ impl Network {
         let facts = snap.run.copy()
         var server = self.diag_head(stamp)
         server.extend(run_lines(facts))
+        if let room = self.cpu_room { server.push(room.told(cpu_limit().cores())) }
         server.push(format_overload_cause(self.recent_cause(), en))
         let health = self.health_lines(en)
         server.extend(self.plain_lines(health))
@@ -143864,6 +144245,7 @@ impl Network {
                     if not self.locates_held {
                         let by_rig = self.world.settings.rig_gate and self.world.settings.rig_unpaced
                         let wait = if by_rig { LOCATE_WAIT_RIG_NANOS } else { self.locate_wait }
+                        let _rush = self.rush()
                         if let found = unsafe { a.reply.wait_for(wait) } { live = some(LocateCame.Found(found)) }
                     }
                 }
@@ -143883,7 +144265,7 @@ impl Network {
                 none => {
                     var lines = List<Entry>()
                     let sought = self.sought(a)
-                    let here = self.levels[a.dim].locate(sought, a.x, a.y, a.z, Reach.Anywhere, mut lines)
+                    let here = self.levels[a.dim].locate(sought, a.x, a.y, a.z, Reach.Anywhere, Searcher.Command, mut lines)
                     for e in lines {
                         self.logs.push(e.copy())
                     }
@@ -144541,6 +144923,7 @@ impl Network {
         if not self.chunks_loaded(d, x - 16, z - 16, x + 16, z + 16) {
             fail Failure.alone(Component.translatable("argument.pos.unloaded", []))
         }
+        self.give_env(d)
         // Those still loading read there and then, as the feature's reads wait for them (CAL-1250).
         if not self.held_area_now(d, x - 16, z - 16, x + 16, z + 16) {
             fail Failure.alone(Component.translatable("argument.pos.unloaded", []))
@@ -144614,6 +144997,7 @@ impl Network {
         }
         let turn = if rotation == "clockwise_90" { CLOCKWISE_90 } else if rotation == "180" { CLOCKWISE_180 } else if rotation == "counterclockwise_90" { COUNTERCLOCKWISE_90 } else { ROTATION_NONE }
         let flip = if mirror == "left_right" { LEFT_RIGHT } else if mirror == "front_back" { FRONT_BACK } else { MIRROR_NONE }
+        self.give_env(d)
         // One a structure block saved first, as the server holds it (CAL-415), or else one in the
         // world's `generated` folder, which `get` tries before the packs (CAL-965).
         let made = self.saved_template(d, id.to_string())
@@ -145099,8 +145483,10 @@ impl Network {
     // Halloween, as `difficulty_at` and `add_placed_entities` read them; and the last entity ID
     // and what the next entities' randoms are seeded from, so each mob's made and finalized with
     // the ID and seed it's read with once the placement's done, as vanilla's are made with the
-    // server's (CAL-1303).
+    // server's (CAL-1303). A level nothing was loaded in since the start is given its blocks' facts
+    // first, as nothing places without them (CAL-3155).
     fn ready_placing(mut self, d: usize) {
+        self.give_env(d)
         let moon = self.moon_table(d)
         self.levels[d].placing = some(LiveMobs { base: self.world.settings.difficulty, total: self.overworld_clock(), moon: moon, halloween: self.is_halloween(), game_time: self.levels[d].game_time, ids: self.lend_ids(), seeds: self.lend_seeds(), now: self.now })
     }
@@ -147343,24 +147729,31 @@ impl Network {
         let id = chosen else fail Failure.alone(Component.translatable("commands.time.no_default_clock", [Component.literal(self.type_name(d))]))
         let i = self.world.clocks.index_of(id) else fail Failure.alone(Component.literal(cmd_no_clock(self.active_cmd_locale, "{id}")))
         let name = self.world.clocks.clocks[i].name.to_string()
-        let total = if let TimeAction.QueryTime = action {
-            if let local = self.world.dims[d].clocks_override { local.total_ticks(some(id)) } else { self.world.clocks.clocks[i].total_ticks }
-        } else { self.world.clocks.clocks[i].total_ticks }
+        // The clock as the source's world has it, which can have clocks of its own. Each change is
+        // made to the one all worlds share, as in vanilla, and to the world's own (CAL-3131). Only
+        // where neither would change does it fail.
+        let shared = self.world.clocks.clocks[i].copy()
+        var seen = shared.copy()
+        if let local = self.world.dims[d].clocks_override {
+            if let at = local.index_of(id) { seen = local.clocks[at].copy() }
+        }
+        let total = seen.total_ticks
         match action {
             TimeAction.Set(t) => {
-                if total == i64(t) {
+                if total == i64(t) and shared.total_ticks == total {
                     fail Failure.alone(Component.translatable_args("commands.time.set.already_at_time", [named_text(name), Argument.Number(Tag.Int(t))]))
                 }
                 self.world.clocks.clocks[i].total_ticks = i64(t)
                 self.world.clocks.clocks[i].partial_tick = 0.0f32
                 self.clock_changed(i, some(STATE_CAUSE_COMMAND))
+                self.change_own_clock(d, id, ClockEdit.Set(i64(t)), some(STATE_CAUSE_COMMAND))
                 self.success(source, Component.translatable_args("commands.time.set.absolute", [named_text(name), Argument.Number(Tag.Int(t))]), true)
                 return t
             },
             TimeAction.SetMarker(marker) => {
                 // `moveToTimeMarker`: none there, there already, or moved.
                 let marked = marker.to_string()
-                let result = self.move_to_marker(id, marker, some(STATE_CAUSE_COMMAND))
+                let result = self.move_to_marker(d, id, marker, some(STATE_CAUSE_COMMAND))
                 if result == 0 {
                     fail Failure.alone(Component.translatable_args("commands.time.no_time_marker_found", [named_text(marked), named_text(name)]))
                 }
@@ -147368,39 +147761,43 @@ impl Network {
                     fail Failure.alone(Component.translatable_args("commands.time.set.already_at_time_marker", [named_text(name), named_text(marked)]))
                 }
                 self.success(source, Component.translatable_args("commands.time.set.time_marker", [named_text(name), named_text(marked)]), true)
-                return wrap_time(self.world.clocks.clocks[i].total_ticks)
+                return wrap_time(self.clocks_in(d).total_ticks(some(id)))
             },
             TimeAction.Add(t) => {
                 let to = (total + i64(t)).max(0)
-                self.world.clocks.clocks[i].total_ticks = to
+                self.world.clocks.clocks[i].total_ticks = (self.world.clocks.clocks[i].total_ticks + i64(t)).max(0)
                 self.clock_changed(i, some(STATE_CAUSE_COMMAND))
+                self.change_own_clock(d, id, ClockEdit.Move(to), some(STATE_CAUSE_COMMAND))
                 self.success(source, Component.translatable_args("commands.time.set.absolute", [named_text(name), Argument.Number(Tag.Long(to))]), true)
                 return wrap_time(to)
             },
             TimeAction.Pause => {
-                if self.world.clocks.clocks[i].paused {
+                if seen.paused and shared.paused {
                     fail Failure.alone(Component.translatable_args("commands.time.pause.already_paused", [named_text(name)]))
                 }
                 self.world.clocks.clocks[i].paused = true
                 self.clock_changed(i, some(STATE_CAUSE_COMMAND))
+                self.change_own_clock(d, id, ClockEdit.Pause(true), some(STATE_CAUSE_COMMAND))
                 self.success(source, Component.translatable_args("commands.time.pause", [named_text(name)]), true)
                 return 1
             },
             TimeAction.Resume => {
-                if not self.world.clocks.clocks[i].paused {
+                if not seen.paused and not shared.paused {
                     fail Failure.alone(Component.translatable_args("commands.time.pause.already_running", [named_text(name)]))
                 }
                 self.world.clocks.clocks[i].paused = false
                 self.clock_changed(i, some(STATE_CAUSE_COMMAND))
+                self.change_own_clock(d, id, ClockEdit.Pause(false), some(STATE_CAUSE_COMMAND))
                 self.success(source, Component.translatable_args("commands.time.resume", [named_text(name)]), true)
                 return 1
             },
             TimeAction.Rate(r) => {
-                if self.world.clocks.clocks[i].rate == r {
+                if seen.rate == r and shared.rate == r {
                     fail Failure.alone(Component.translatable_args("commands.time.rate.already_same", [named_text(name), Argument.Number(Tag.Float(r))]))
                 }
                 self.world.clocks.clocks[i].rate = r
                 self.clock_changed(i, some(STATE_CAUSE_COMMAND))
+                self.change_own_clock(d, id, ClockEdit.Rate(r), some(STATE_CAUSE_COMMAND))
                 self.success(source, Component.translatable_args("commands.time.rate", [named_text(name), Argument.Number(Tag.Float(r))]), true)
                 return 1
             },
@@ -147409,7 +147806,7 @@ impl Network {
                 return wrap_time(total)
             },
             TimeAction.QueryTimeline(timeline) => {
-                let (clock_of, current, _) = self.timeline_at(timeline) else fail Failure.alone(Component.literal(cmd_no_timeline(self.active_cmd_locale, timeline.to_string())))
+                let (clock_of, current, _) = self.timeline_at(d, timeline) else fail Failure.alone(Component.literal(cmd_no_timeline(self.active_cmd_locale, timeline.to_string())))
                 if clock_of != id {
                     fail Failure.alone(Component.translatable_args("commands.time.wrong_timeline_for_clock", [named_text(timeline.to_string()), named_text(name)]))
                 }
@@ -147417,7 +147814,7 @@ impl Network {
                 return wrap_time(current)
             },
             TimeAction.QueryRepetitions(timeline) => {
-                let (clock_of, _, periods) = self.timeline_at(timeline) else fail Failure.alone(Component.literal(cmd_no_timeline(self.active_cmd_locale, timeline.to_string())))
+                let (clock_of, _, periods) = self.timeline_at(d, timeline) else fail Failure.alone(Component.literal(cmd_no_timeline(self.active_cmd_locale, timeline.to_string())))
                 if clock_of != id {
                     fail Failure.alone(Component.translatable_args("commands.time.wrong_timeline_for_clock", [named_text(timeline.to_string()), named_text(name)]))
                 }
@@ -147434,11 +147831,11 @@ impl Network {
 
     // The timeline named `name`'s clock, by its ID in `world_clock`, the ticks that clock's run
     // into the timeline's period, and the periods it's run, as `getTotalTicks` takes them from
-    // the timeline's own clock, if there's that timeline (CAL-165).
-    fn timeline_at(self, name: Identifier) -> (i32, i64, i32)? {
+    // the timeline's own clock as the world `d` has it, if there's that timeline (CAL-165).
+    fn timeline_at(self, d: usize, name: Identifier) -> (i32, i64, i32)? {
         for t in self.world.timelines {
             if t.name.namespace == name.namespace and t.name.path == name.path {
-                let ticks = self.world.clocks.total_ticks(some(t.clock))
+                let ticks = self.clocks_in(d).total_ticks(some(t.clock))
                 return some((t.clock, t.current_ticks(ticks), t.period_count(ticks)))
             }
         }
@@ -147539,6 +147936,11 @@ impl Network {
 
     fn tell_weather(mut self, con: mut Connection) {
         if con.phase != Phase.Play or con.registry_configuring or con.closing or con.gone { return }
+        self.show_weather(mut con)
+    }
+
+    // The same whatever their client showed before, so also that it's clear.
+    fn show_weather(mut self, con: mut Connection) {
         let d = con.player.dim
         if not self.world.dims[d].weathered { return }
         var events = self.weather_seen(con)
@@ -155525,7 +155927,7 @@ impl Network {
         if self.structures_on {
             let (bx, by, bz) = (i32.saturate(con.player.x.floor()), i32.saturate(con.player.y.floor()), i32.saturate(con.player.z.floor()))
             var lines = List<Entry>()
-            let found = self.levels[d].locate(Sought.Tag(String("minecraft:eye_of_ender_located")), bx, by, bz, Reach.Sectors(STRUCTURE_SEARCH_RADIUS), mut lines)
+            let found = self.levels[d].locate(Sought.Tag(String("minecraft:eye_of_ender_located")), bx, by, bz, Reach.Sectors(STRUCTURE_SEARCH_RADIUS), Searcher.Eye, mut lines)
             for e in lines {
                 self.logs.push(e.copy())
             }
@@ -164521,6 +164923,7 @@ impl Network {
             p.quiet = true
         }
         self.pass_suspend(p)
+        p.rush = self.rush()
         return some(p)
     }
 
@@ -164817,6 +165220,7 @@ impl Network {
         }
         con.equipment_bonuses.clear()
         let rank = con.player.rank.take()
+        let client_world = con.player.client_world.copy()
         var next = respawned_player(con.player, con.information.copy(), random, d, keeps, keep_all)
         next.rank = rank
         next.session_level = con.player.session_level
@@ -164878,6 +165282,13 @@ impl Network {
         con.player.camera_id = con.player.entity_id
         self.combat_party_moved(mut con)
         self.skin_before_respawn(mut con)
+        if client_world != none {
+            // Their client has them in another world than they were in, which may be the one they
+            // come back in. It would keep its level then, with all that's in it, so it's first sent
+            // to the one they were in (D2687).
+            let there = self.spawn_info(from, con.player.mode, con.player.previous_mode, con.player.last_death.copy(), con.player.portal_cooldown)
+            if from != d { self.send(mut con, ClientboundRespawn { spawn: there, data_to_keep: kept_data }, State.Play) }
+        }
         self.send(mut con, ClientboundRespawn { spawn: spawn, data_to_keep: kept_data }, State.Play)
         self.teleport(mut con, x, y, z, y_rot, x_rot)
         // It takes the rockets stuck to the old one there (CAL-1391).
@@ -166966,11 +167377,20 @@ impl Network {
         let cur_snap = self.conn_snapshot(con)
         conn_snaps.insert(cur_snap.handle, cur_snap)
         let shared_snaps = Shared(conn_snaps)
-        // In the server scope, the player who answered is among those it reads (CAL-2839).
-        let back = self.whole_world() and self.lend_player(con)
+        // The player who answered is among those the handler looks up (CAL-3190).
+        let back = self.lend_player(con)
+        let slots = self.by_joining()
+        var joined = List<usize>()
+        let (directory, _) = self.player_directory(slots, false, mut joined)
+        let worlds = Shared(self.plugin_worlds())
+        let profiles = self.users.profiles_snapshot(self.clock.unix_ms)
         let whole = if back { self.lend_whole() } else { none }
         var drawn: EntityDraws? = none
+        var pending = List<(usize, PlayerChange)>()
         if let d = mut self.driver.value {
+            d.host.bindings.worlds = some(worlds)
+            d.host.bindings.online = some(directory)
+            d.host.bindings.profiles = some(profiles)
             if let loan = whole { bind_whole(mut d.host, loan) }
             d.host.bindings.conn_snapshots = some(shared_snaps)
             d.host.client = player
@@ -166978,12 +167398,15 @@ impl Network {
             d.host.client = 0
             if whole != none { drawn = unbind_whole(mut d.host) }
             d.host.bindings.conn_snapshots = none
+            d.host.bindings.profiles = none
+            d.host.bindings.online = none
+            d.host.bindings.worlds = none
+            pending = d.host.player_changes.copy()
+            d.host.player_changes.clear()
         }
         self.give_back_draws(drawn)
-        if whole != none {
-            self.queue_plugin_writes()
-            self.apply_waiting_changes()
-        }
+        if whole != none { self.queue_plugin_writes() }
+        self.apply_player_changes(pending, slots)
         self.take_lent(mut con, back)
     }
 
@@ -174355,22 +174778,36 @@ impl Network {
         }
         let conn_snaps = Shared(self.all_conn_snapshots())
         self.publish_facts()
+        let slots = self.by_joining()
+        var joined = List<usize>()
+        let (directory, _) = self.player_directory(slots, false, mut joined)
+        let worlds = Shared(self.plugin_worlds())
+        let profiles = self.users.profiles_snapshot(self.clock.unix_ms)
         let whole = self.lend_whole()
         var drawn: EntityDraws? = none
+        var pending = List<(usize, PlayerChange)>()
         if let d = mut self.driver.value {
             let client = d.host.client
             d.host.client = 0
+            d.host.bindings.worlds = some(worlds)
+            d.host.bindings.online = some(directory)
+            d.host.bindings.profiles = some(profiles)
             if let loan = whole { bind_whole(mut d.host, loan) }
             d.host.bindings.conn_snapshots = some(conn_snaps)
             d.host.new_tick()
             _ = d.host.dispatch_event(event, SCOPE_GLOBAL, input)
             if whole != none { drawn = unbind_whole(mut d.host) }
             d.host.bindings.conn_snapshots = none
+            d.host.bindings.profiles = none
+            d.host.bindings.online = none
+            d.host.bindings.worlds = none
             d.host.client = client
+            pending = d.host.player_changes.copy()
+            d.host.player_changes.clear()
         }
         self.give_back_draws(drawn)
         self.queue_plugin_writes()
-        self.apply_waiting_changes()
+        self.apply_player_changes(pending, slots)
         self.drain_between()
     }
 
@@ -174396,6 +174833,7 @@ impl Network {
     }
 
     fn server_stopping(mut self) {
+        self.room_waits_for(true)
         if self.started {
             self.server_lifecycle(EVENT_SERVER_STOPPING)
         }
@@ -175681,6 +176119,7 @@ impl Network {
             _ = self.drain_untaken(d, true)
         }
         self.save_level()
+        self.let_go_of_paper()
         if self.journal_every > 0 {
             if let s = mut self.saving {
                 s.stop_gate(u64.wrap(self.world.game_time))
@@ -180757,6 +181196,16 @@ impl HostV1 for LentServer {
         return self.kept.take()
     }
 
+    // Keeps one the call queued, which its host has checked, for `live_tell`. With `wrong_phase` it
+    // stays with the host till the call ends.
+    fn custom_payload_send(mut self, ctx: CtxToken, connection: AbiHandle, channel: String, payload: List<u8>) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let may = n.value.live_tellable(usize(connection.index()))
+        if may { n.value.live_told.push(Post.Payload(connection.raw, channel.copy(), payload.copy())) }
+        unsafe { _ = n.into_ptr() }
+        return if may { STATUS_OK } else { STATUS_WRONG_PHASE }
+    }
+
     fn live_event(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
         var n = unsafe { network_at(self.at) }
         n.value.live_event(self.plugin, self.custom.value, mut out)
@@ -181195,6 +181644,7 @@ impl HostV1 for LentServer {
 
     fn live_entity_remove(mut self, ctx: CtxToken, entity: AbiHandle, how: u32) -> i32 {
         var n = unsafe { network_at(self.at) }
+        n.value.live_tell()
         let status = n.value.on_live_entity_remove(entity, how)
         unsafe { _ = n.into_ptr() }
         return status
@@ -181825,6 +182275,7 @@ impl Network {
         self.clear_waypoint_defaults()
         self.clear_player_sync()
         self.live_late_chunks()
+        self.hold_posts()
         let frame = self.callback_frame()
         let entities = self.lend_region_entities(frame.worlds.copy(), frame.owners.copy())
         let at = unsafe { u64(addr_of(mut self).addr()) }
@@ -181859,6 +182310,11 @@ impl Network {
         if self.driver.value == none or self.entities_out() != entities_out {
             panic("the server failed in the middle of a live call of the plugin {self.live_name}{if let f = out.fault { ": {f.message}" } else { "" }}")
         }
+        // What it told clients and hasn't gone out goes before what its host queued, and not at all
+        // where it failed.
+        let told = self.live_told.copy()
+        self.live_told.clear()
+        if out.fault == none and out.status != none and out.code() >= 0 { self.live_posts.extend(told) }
         self.clear_waypoint_defaults()
         self.clear_player_sync()
         for i in 0..self.levels.len() { self.levels[i].in_call = false }

@@ -17,10 +17,11 @@ import {
 	profile as loadProfile,
 	projectsOf,
 	publisherName,
-	removeDraft as deleteDraft,
+	removeProject as deleteProject,
 	saveDraft as putDraft,
 	saveProfile as putProfile,
 	uploads as loadUploads,
+	withdrawUpload,
 	type Draft,
 	type ListedDraft,
 	type Profile,
@@ -54,7 +55,9 @@ interface StudioValue {
 	opened: ReadonlyMap<string, Draft>;
 	openDraft: (id: string) => Promise<void>;
 	saveDraft: (d: Draft) => Promise<Draft>;
-	removeDraft: (id: string) => Promise<void>;
+	/** Answers `draft` when a release is approved, so only the draft went. */
+	removeProject: (id: string) => Promise<true | 'draft'>;
+	withdraw: (u: Upload) => Promise<void>;
 	profile: Profile;
 	saveProfile: (p: Profile) => Promise<void>;
 	reload: () => Promise<void>;
@@ -174,12 +177,37 @@ export function StudioShell({ children }: { children: ReactNode }) {
 		},
 		[token],
 	);
-	const removeDraft = useCallback(
+	/** Both lists again after a change, which an admin's decision can also have come before. When
+	 *  they can't be read, what the change itself did still shows. */
+	const reloadBoth = useCallback(async () => {
+		const read = await Promise.all([loadUploads(), loadDrafts()]).catch(() => null);
+		if (!read) return;
+		setList(read[0]);
+		setDrafts(read[1]);
+	}, []);
+	const removeProject = useCallback(
 		async (id: string) => {
-			await deleteDraft(token, id);
-			setDrafts((xs) => xs.filter((x) => x.id !== id));
+			try {
+				const removed = await deleteProject(token, id);
+				setDrafts((xs) => xs.filter((x) => x.id !== id));
+				if (removed === true) setList((xs) => xs && xs.filter((x) => x.id !== id));
+				return removed;
+			} finally {
+				await reloadBoth();
+			}
 		},
-		[token],
+		[token, reloadBoth],
+	);
+	const withdraw = useCallback(
+		async (u: Upload) => {
+			try {
+				await withdrawUpload(token, u.sha256);
+				setList((xs) => xs && xs.filter((x) => x.sha256 !== u.sha256));
+			} finally {
+				await reloadBoth();
+			}
+		},
+		[token, reloadBoth],
 	);
 	const saveProfile = useCallback(async (p: Profile) => setProfile(await putProfile(token, p)), [token]);
 
@@ -203,7 +231,7 @@ export function StudioShell({ children }: { children: ReactNode }) {
 			outcomeRef={statusRef}
 		>
 			<StudioContext.Provider
-				value={{ token, account: state.session.account, publisher: publisherName(profile.name, state.session.login), verified: state.session.verified === true, uploads: list, projects, drafts, opened, openDraft, saveDraft, removeDraft, profile, saveProfile, reload, version, run, fail, busy }}
+				value={{ token, account: state.session.account, publisher: publisherName(profile.name, state.session.login), verified: state.session.verified === true, uploads: list, projects, drafts, opened, openDraft, saveDraft, removeProject, withdraw, profile, saveProfile, reload, version, run, fail, busy }}
 			>
 				{children}
 			</StudioContext.Provider>

@@ -65,6 +65,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `like` | 自 API 1.11 起，可代替上面三项。一个已加载世界的名称。新世界会按它的方式生成，但不会把种子告诉插件。 |
 | `storage` | 可选。默认的 `anvil`，或某个插件的[存储声明](../../../../../docs/plugins/STORAGE.md)的名称。 |
 | `source` | 可选，仅适用于 `anvil`。世界尚不存在时要复制的模板名称。 |
+| `seamless` | 可选。设为字节 1 时，只要两个世界的维度类型相同，玩家进出就不会出现加载画面：客户端不会得知这是另一个世界，只会收到不同的区块和实体。它不会随世界保存，因此每次都要给出。尚不支持它的服务器会忽略它，玩家会看到加载画面。 |
 
 已经保存过的世界只能用创建时的 `dimension_type`、`generator`、`seed` 和 `storage` 打开。所创建世界中的玩家和地形与其他世界中的一样。重启后它会从列表中消失，直到插件再次创建它，届时已保存的区块仍在。
 
@@ -190,7 +191,7 @@ fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
 | `world_set_pvp(world, enabled)` | 玩家在该世界中能否互相伤害。 | `stale_handle`。 |
 | `world_set_spawning(world, enabled)` | 生物是否在该世界中生成。 | `stale_handle`。 |
 | `world_set_difficulty(world, difficulty)` | 0 为和平，1 为简单，2 为普通，3 为困难。 | 其他数字返回 `bad_argument`。 |
-| `world_set_time(world, ticks)` | 设置该世界的默认时钟。 | 刻数为负时返回 `bad_argument`。世界没有时钟时返回 `unsupported`。 |
+| `world_set_time(world, ticks)` | 设置该世界的默认时钟。此后该世界有自己的时间，在其中运行的 `/time` 也会改变它。 | 刻数为负时返回 `bad_argument`。世界没有时钟时返回 `unsupported`。 |
 | `world_set_weather(world, weather, ticks)` | 0 为晴天，1 为下雨，2 为雷暴，持续指定的时长。会触发 `"weather_change"`。 | 其他数字，或时长小于 1 时返回 `bad_argument`。世界没有天气时返回 `unsupported`。 |
 
 ## 在传送前查看某个地点 {#looking-at-a-place-before-a-teleport}

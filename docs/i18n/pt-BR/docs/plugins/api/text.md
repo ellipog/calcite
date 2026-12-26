@@ -1,6 +1,6 @@
 ---
 title: Texto
-description: Funções de calcite_v1 do grupo text.
+description: Transforme marcação com cores, estilos e ações de clique em texto do Minecraft e obtenha as palavras de um texto sem formatação.
 ---
 
 # Texto

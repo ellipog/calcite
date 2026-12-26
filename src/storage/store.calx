@@ -238,6 +238,34 @@ struct InstanceBox {
 
 unsafe impl Send for InstanceBox {}
 
+// What takes the place of a recoverable instance that faulted and couldn't be replaced: it refuses
+// everything, for `why`, and the provider is asked nothing more (CAL-2892).
+struct EndedInstance {
+    why: String
+    sections: bool
+    raw: bool
+}
+
+impl StorageInstance for EndedInstance {
+    fn open(mut self, id: StoreId) -> String? { return none }
+    fn load(mut self, kind: RecordKind, pos: ChunkPos) -> InstanceRead { return InstanceRead.Corrupt(self.why.copy()) }
+    fn batches(self) -> bool { return false }
+    fn save(mut self, kind: RecordKind, records: List<(ChunkPos, List<u8>)>) -> List<String?> {
+        let why = self.why.copy()
+        return records.map(|_| some(why.copy()))
+    }
+    fn delete(mut self, kind: RecordKind, pos: ChunkPos) -> String? { return some(self.why.copy()) }
+    fn presence(mut self, kind: RecordKind, region: ChunkPos) -> List<u64> { return [] }
+    fn regions(mut self, kind: RecordKind) -> List<ChunkPos> { return [] }
+    fn flush(mut self) -> String? { return some(self.why.copy()) }
+    fn close(mut self) {}
+    fn takes_sections(self) -> bool { return self.sections }
+    fn takes_raw_sections(self) -> bool { return self.raw }
+    fn load_revision(mut self, kind: RecordKind, pos: ChunkPos) -> RevisionRead { return RevisionRead.Failed(true, self.why.copy()) }
+    fn write_revision(mut self, mutation: JournalWrite) -> String? { return some(self.why.copy()) }
+    fn write_revision_checked(mut self, mutation: JournalWrite) -> RevisionWrite { return RevisionWrite.Failed(self.why.copy()) }
+}
+
 /// Order of a record within the synced journal view. This is not a provider revision or a
 /// value recorded on disk.
 pub struct JournalRevision {
@@ -454,6 +482,14 @@ pub interface JournalReplay {
         return try self.sync_sections_batch(id, entries)
     }
 
+    // Like `sync_sections_encoded_batch`, preserving `items` untouched on failure so callers can
+    // move payloads without copying on the hot path.
+    fn sync_sections_encoded_batch_or_restore(mut self, id: StoreId, items: mut List<(ChunkPos, SectionEntry?, List<u8>)>) -> List<JournalWrite> ! String {
+        let out = try self.sync_sections_encoded_batch(id, items.copy())
+        items.clear()
+        return out
+    }
+
     fn sync_mutation(mut self, id: StoreId, kind: RecordKind, pos: ChunkPos, nbt: List<u8>?, revision: ProviderRevision) -> JournalWrite ! String {
         fail "the store requires a synced journal revision"
     }
@@ -476,6 +512,13 @@ const CALLS_BETWEEN: u32 = 16
 // How many bytes of the saves in memory alone are handed out to be journaled at once.
 const ASIDE_BYTES: u64 = 8388608
 
+// How long till a journal that couldn't be read once the provider had ended is read again.
+const READ_AGAIN_NS: u64 = 1000000000
+
+// How many records a store remembers when their newest save was taken. Past that it forgets the older half:
+// an older save of one of those would go over a newer one, as any could before (CAL-3281).
+const TIMES_MOST: usize = 65536
+
 // How many regions a store remembers which chunks of have a record.
 const REGIONS_MOST: usize = 256
 
@@ -493,6 +536,18 @@ struct Repair {
     chunks: LinkedMap<i64, List<u64>> = LinkedMap<i64, List<u64>>()
     // When the clock `saves` is told the time by began.
     began: Instant
+    // Whether the instance opened last takes a chunk's sections, and as bytes alone.
+    takes: (bool, bool) = (false, false)
+    // Why the provider has ended, if it has. Where the journal couldn't be read then, when that's tried
+    // again, and the records it may not have on its disk.
+    why_ended: String = String()
+    read_again: u64 = 0
+    lacking: List<RecordKey> = List<RecordKey>()
+    // When the newest save that the store's own journal had of each record was taken, and when what's in
+    // memory alone was. An IO thread and the saver both save a record, and the older save may come last: an
+    // IO thread's waits for the batch that has the newer one (CAL-3281).
+    taken: Map<RecordKey, Instant> = Map<RecordKey, Instant>()
+    aside_taken: Map<RecordKey, Instant> = Map<RecordKey, Instant>()
     // What a retry read of a record, its next step to save what's held of it: the provider's
     // revision, with a chunk's sections.
     found: Found? = none
@@ -507,6 +562,9 @@ struct Repair {
     unheld: bool = false
     // Whether the log has said that the journal can't let go of what a flush covers.
     told_stays: bool = false
+    // Whether the provider may have something to flush: it was given a write since the last flush it took,
+    // whatever it said of that write.
+    dirty_since_flush: bool = true
     // What the askers were shown last, and the lines they're to log.
     shown: HeldCount = HeldCount {}
     lines: List<StoreLine> = List<StoreLine>()
@@ -523,7 +581,10 @@ struct Found {
 struct Health {
     epoch: u64 = 0
     fault: (Instant, String)? = none
+    // Whether it's asked nothing till its thread is back from the call it's in, as it had its time.
     terminal: bool = false
+    // Why the provider has ended, once it has and `EndedInstance` answers for it.
+    ended: String? = none
     // How many saves the provider refused wait for it, and lines for the next asker to log.
     count: HeldCount = HeldCount {}
     lines: List<StoreLine> = List<StoreLine>()
@@ -578,6 +639,8 @@ pub enum Prepared {
     Aside
     /// It's lost, as the store's lines say.
     Dropped
+    /// The store couldn't be asked, and why, so nothing has it but whoever asks.
+    Unheard(String)
     /// It can't be saved, and why.
     Failed(String)
 }
@@ -598,10 +661,10 @@ pub enum Checkpointed {
     Saved
     /// It's lost, as the store's lines say.
     Dropped
+    /// The store didn't answer, and why, so it may not have it.
+    Unheard(String)
     /// It can't be saved, and why.
     Failed(String)
-    /// Nothing can be saved till the server starts again, as the store has ended, and why.
-    Ended(String)
 }
 
 /// Why a save past every limit is lost: the store's own line says so.
@@ -614,6 +677,9 @@ pub enum Given {
     /// The provider wants the chunk whole rather than what changed of it: what the journal is to
     /// have in its place, before it's given to the store.
     Whole(JournalWrite)
+    /// The store couldn't be asked. It's to be given again before the next save is prepared, unless
+    /// the store ends or its provider is replaced: what's in the journal then is known from there.
+    Unheard
     /// It can't be saved, and why.
     Failed(String)
 }
@@ -674,8 +740,13 @@ impl Repair {
     // The instance was closed for a hot restart, which may be taken back. What it has is asked for
     // again then: the new process may have saved to it, and a flush that failed may have lost some.
     fn closed(mut self) {
+        // One that has ended isn't asked again.
+        if self.saves.is_ended() { return }
         self.saves.reopened()
         self.chunks.clear()
+        self.taken.clear()
+        self.aside_taken.clear()
+        self.dirty_since_flush = true
     }
 
     // The provider has `revision` of the record, none where it has no record.
@@ -744,7 +815,7 @@ impl Repair {
     // to take the saves it refused, where it's time to.
     fn next_call(mut self, id: StoreId, asks: mut Receiver<Request>, instance: mut InstanceBox, open: mut bool) -> Request? {
         loop {
-            if not open or not self.saves.waiting() { return asks.wait() }
+            if not open or self.saves.is_ended() or not self.saves.waiting() { return asks.wait() }
             if self.served < CALLS_BETWEEN {
                 if let req = asks.next() {
                     self.served += 1
@@ -784,14 +855,31 @@ impl Repair {
 
     fn after_timeout(mut self, id: StoreId, instance: mut InstanceBox, open: mut bool) {
         let current = health_now(mut self.health, self.bound)
-        let (began, _) = current.fault else return
+        let (began, fault) = current.fault else return
+        if self.saves.is_ended() {
+            // Only this process took so long, as on a slow disk. There's nothing to replace.
+            var (state, put) = take_health(mut self.health)
+            state.epoch += 1
+            state.fault = none
+            state.terminal = false
+            put.send(state)
+            return
+        }
+        var why = fault.copy()
+        // What the provider may not have on its disk, and which chunks it said have no record, before
+        // another instance is asked.
+        let unflushed = self.saves.kept()
+        let chunks = self.chunks.copy()
         if not current.terminal {
             var problem = self.replace(id, began, mut instance, mut open)
             var (state, put) = take_health(mut self.health)
             if problem == none { problem = self.expired(began) }
+            // Where none could take its place, the store goes on from its journal, which has them.
+            if problem == none { self.taken.clear() }
             if let p = problem {
-                state.fault = some((began, p.copy()))
-                state.terminal = true
+                // Whoever asks meanwhile waits till `EndedInstance` answers.
+                state.fault = some((unsafe { Instant.now() }, p.copy()))
+                why = p.copy()
             } else if not state.terminal {
                 state.epoch += 1
                 state.fault = none
@@ -803,10 +891,76 @@ impl Repair {
                 return
             }
         }
-        if open {
-            instance.inner.close()
-            open = false
+        self.end(id, why, unflushed, chunks, mut instance, mut open)
+    }
+
+    // The provider is asked nothing more till the server starts again, for `why`: from here it counts as
+    // one that refuses everything (CAL-2892). What it may not have on its disk, the records of
+    // `unflushed` and those it never heard of, is held as the journal has it, so it's read from there and
+    // the next save of it goes on from there. `chunks` is what the provider said of its regions.
+    fn end(mut self, id: StoreId, why: String, unflushed: List<RecordKey>, chunks: LinkedMap<i64, List<u64>>, instance: mut InstanceBox, open: mut bool) {
+        if open { instance.inner.close() }
+        instance.inner = EndedInstance { why: why.copy(), sections: self.takes.0, raw: self.takes.1 }
+        open = true
+        self.found = none
+        self.chunks = chunks.copy()
+        self.saves.close_off()
+        self.why_ended = why.copy()
+        // Its line says it for each of them.
+        self.told = true
+        self.lacking = unflushed.copy()
+        self.hold_journaled(id)
+        self.tell(id, RecordKind.Chunk, StoreEvent.ProviderEnded(why.copy()))
+        self.publish()
+        var (state, put) = take_health(mut self.health)
+        state.epoch += 1
+        state.fault = none
+        state.terminal = false
+        state.ended = some(why.copy())
+        put.send(state)
+    }
+
+    // Holds what the journal has of a provider that ended. Till it can be read, nothing goes in it.
+    fn hold_journaled(mut self, id: StoreId) {
+        let writes = match self.journal.snapshot(id) {
+            ok(all) => all,
+            err(_) => {
+                self.saves.seal()
+                self.read_again = self.now() + READ_AGAIN_NS
+                return
+            },
         }
+        self.saves.unseal()
+        var chains = LinkedMap<RecordKey, List<JournalWrite>>()
+        for write in writes {
+            if write.provider == none { continue }
+            let key = key_of(write.kind, write.pos)
+            if let chain = mut chains.find(key) { chain.push(write.copy()) } else { chains.insert(key, [write.copy()]) }
+        }
+        var lacks = Set<RecordKey>()
+        for key in self.lacking { lacks.insert(key) }
+        self.lacking.clear()
+        let why = self.why_ended.copy()
+        for (key, chain) in chains {
+            let newest = chain[chain.len() - 1].provider!.next
+            if not lacks.contains(key) and self.saves.known(key) == some(Known { revision: some(newest) }) { continue }
+            self.hold_chain(id, place_of(key).0, chain, why)
+            // The journal has it, but it doesn't read.
+            if not self.saves.holds(key) { self.unknown(key) }
+        }
+        for (key, _) in self.saves.changed() { self.note_absent(key) }
+    }
+
+    // The same again where it couldn't be read before, once a second at most, but for a stop's `last` try.
+    fn unseal(mut self, id: StoreId, last: bool = false) {
+        if self.saves.is_sealed() and (last or self.now() >= self.read_again) { self.hold_journaled(id) }
+    }
+
+    // Notes that a chunk has no record where the provider that ended said so of its region, so its first
+    // save may go in the journal.
+    fn note_absent(mut self, key: RecordKey) {
+        if self.saves.known(key) != none or self.saves.holds(key) { return }
+        if let Known { revision: none } = self.current(key, true) { self.saves.note(key, none) }
     }
 
     fn replace(mut self, id: StoreId, began: Instant, instance: mut InstanceBox, open: mut bool) -> String? {
@@ -833,7 +987,9 @@ impl Repair {
         let refused = instance.inner.open(id.copy())
         open = refused == none
         if let why = refused { return some(why) }
+        self.takes = (instance.inner.takes_sections(), instance.inner.takes_raw_sections())
         self.found = none
+        self.dirty_since_flush = true
         self.saves.restart(self.now())
         self.chunks.clear()
         var replayed = List<usize>()
@@ -1022,6 +1178,8 @@ impl Repair {
 
     fn write(mut self, id: StoreId, kind: RecordKind, instance: mut InstanceBox, write: JournalWrite) -> String? {
         if let why = validate_journal(id, kind, write) { return some(why) }
+        if self.saves.is_ended() { return some(self.why_ended.copy()) }
+        self.dirty_since_flush = true
         let key = key_of(kind, write.pos)
         if let revision = write.provider {
             let refused = apply_journal(mut instance, write)
@@ -1074,6 +1232,13 @@ impl Repair {
         return read
     }
 
+    // Why the record can't be read, where the provider has ended and nothing of it is held.
+    fn lacks(self, kind: RecordKind, pos: ChunkPos) -> Answer? {
+        let key = key_of(kind, pos)
+        if not self.saves.is_ended() or self.saves.holds(key) or self.saves.is_aside(key) { return none }
+        return some(Answer.Faulted(self.why_ended.copy()))
+    }
+
     // Which chunks of `region` have a record, those of saves the provider refused among them.
     fn presence(mut self, kind: RecordKind, region: ChunkPos, instance: mut InstanceBox) -> List<u64> {
         var bits = instance.inner.presence(kind, region)
@@ -1110,6 +1275,7 @@ impl Repair {
     // (D2606), or, where it won't say, the last one known. `room` is what it may take of the journal, or
     // else of the memory, while the provider refuses.
     fn prepare(mut self, id: StoreId, kind: RecordKind, pos: ChunkPos, contents: Contents, room: Room, instance: mut InstanceBox) -> Prepared {
+        self.unseal(id)
         let key = key_of(kind, pos)
         let by_section = kind == RecordKind.Chunk and instance.inner.takes_sections()
         match contents {
@@ -1134,7 +1300,7 @@ impl Repair {
         // What was kept in memory alone is out of date, but it's read till the journal has this.
         if self.saves.is_aside(key) {
             match prepared {
-                Prepared.Write(_) => self.saves.renew_aside(key, contents.copy()),
+                Prepared.Write(write) => self.saves.renew_aside(key, contents.copy(), some(write.provider!.next)),
                 Prepared.Same => self.saves.drop_aside(key),
                 _ => {},
             }
@@ -1205,7 +1371,12 @@ impl Repair {
     // Keeps the record's newest contents in memory alone, where they may take `room`: whether there is
     // any. That there's none for a half-made chunk isn't told of here: whoever handed it over does.
     fn keep(mut self, id: StoreId, kind: RecordKind, pos: ChunkPos, contents: own Contents, room: Room) -> bool {
-        if self.saves.put_aside(key_of(kind, pos), contents, self.now(), room) { return true }
+        let key = key_of(kind, pos)
+        if self.saves.is_ended() { self.note_absent(key) }
+        if self.saves.put_aside(key, contents, self.now(), room) {
+            _ = self.aside_taken.remove(key)
+            return true
+        }
         if not self.told_no_room and room != Room.Half {
             self.told_no_room = true
             self.tell(id, kind, StoreEvent.NoRoom)
@@ -1224,14 +1395,17 @@ impl Repair {
 
     // Like `prepare_or_drop`, keeping a validated canonical snapshot in wire form when the chunk
     // has no existing record so neither `Chunk IO` nor `World store` decodes and re-encodes it.
-    fn prepare_item(mut self, id: StoreId, kind: RecordKind, pos: ChunkPos, item: SaveItem, instance: mut InstanceBox) -> Prepared {
-        let raw = match item {
-            SaveItem.Contents(contents) => return self.prepare_or_drop(id, kind, pos, contents, Room.All, mut instance),
-            SaveItem.RawSnapshot(bytes) => bytes.copy(),
+    fn prepare_item(mut self, id: StoreId, kind: RecordKind, pos: ChunkPos, item: mut SaveItem, instance: mut InstanceBox) -> Prepared {
+        if let SaveItem.Contents(contents) = item {
+            return self.prepare_or_drop(id, kind, pos, contents, Room.All, mut instance)
         }
         let key = key_of(kind, pos)
         let by_section = kind == RecordKind.Chunk and instance.inner.takes_sections()
         if not by_section or not self.saves.may_journal(key) or self.saves.of(key) != none or self.saves.is_aside(key) {
+            let raw = match item {
+                SaveItem.RawSnapshot(bytes) => bytes.copy() ?? List<u8>(),
+                _ => List<u8>(),
+            }
             let desired = match read_section_state(raw) {
                 ok(s) => s,
                 err(why) => return Prepared.Failed(why),
@@ -1241,8 +1415,23 @@ impl Repair {
         let on = self.base_of(kind, pos, true, mut instance)
         if let Base.Failed(why) = on { return Prepared.Failed(why.copy()) }
         if let Base.At(none, _) = on {
+            var moved: List<u8>? = none
+            match mut item {
+                SaveItem.RawSnapshot(slot) => {
+                    if let b = slot {
+                        if b.len() > MAX_SECTION_PAYLOAD { return Prepared.Failed(String("section mutation is too large")) }
+                    }
+                    moved = slot.take()
+                },
+                _ => {},
+            }
+            let raw = moved ?? List<u8>()
             if raw.len() > MAX_SECTION_PAYLOAD { return Prepared.Failed(String("section mutation is too large")) }
             return Prepared.Write(JournalWrite { id: id.copy(), kind: RecordKind.Chunk, pos: pos, nbt: none, revision: unordered(), provider: some(ProviderRevision { base: none, next: wire_section_revision(1) }), section_bytes: some(raw) })
+        }
+        let raw = match item {
+            SaveItem.RawSnapshot(bytes) => bytes.copy() ?? List<u8>(),
+            _ => List<u8>(),
         }
         let desired = match read_section_state(raw) {
             ok(s) => s,
@@ -1268,24 +1457,19 @@ impl Repair {
         // An instance made since the journal had it was given it from there.
         let known = self.saves.known(key)
         if self.saves.has(key, revision.next) or (known != none and known!.revision == some(revision.next)) {
-            self.saves.drop_aside(key)
+            self.saves.drop_given(key, revision.next)
             return Given.Done
-        }
-        if write.by_section() and state == none and idx == none {
-            return Given.Failed(String("a chunk was saved without its sections"))
         }
         if let newest = self.saves.newest(key) {
             if newest.revision != revision.base { return Given.Failed(String("the save does not build on the newest one held")) }
-            let contents = match materialize_contents(write, state, items, idx) {
-                ok(c) => c,
-                err(why) => return Given.Failed(why),
-            }
+            let contents = contents_given(write, state, items, idx, some(self.saves.of(key)!.contents))
             self.saves.join(key, revision.next, contents)
-            self.saves.drop_aside(key)
+            self.saves.drop_given(key, revision.next)
             return Given.Done
         }
         var why = String("the provider is away")
         if not self.saves.away() {
+            self.dirty_since_flush = true
             let result = put_in(mut instance, write)
             if let fault = instance.inner.instance_fault() { return Given.Failed(fault) }
             match result {
@@ -1294,18 +1478,14 @@ impl Repair {
                     // The journal keeps it till a flush: the provider may have it in memory alone.
                     self.saves.accept(key, size_of(write))
                     self.note(key, some(revision.next))
-                    self.saves.drop_aside(key)
+                    self.saves.drop_given(key, revision.next)
                     return Given.Done
                 },
                 RevisionWrite.Conflict => {
                     why = String("provider revision conflict")
                     if let entry = write.sections {
                         if not entry.snapshot and not last {
-                            let contents = match materialize_contents(write, state, items, idx) {
-                                ok(c) => c,
-                                err(e) => return Given.Failed(e),
-                            }
-                            match whole_of(write, entry, contents) {
+                            match whole_of(write, entry, contents_given(write, state, items, idx, none)) {
                                 ok(whole) => return Given.Whole(whole),
                                 err(e) => why = e,
                             }
@@ -1315,12 +1495,8 @@ impl Repair {
                 RevisionWrite.Failed(given) => why = given.copy(),
             }
         }
-        let contents = match materialize_contents(write, state, items, idx) {
-            ok(c) => c,
-            err(e) => return Given.Failed(e),
-        }
-        self.saves.hold(key, revision.base, revision.next, contents, self.now())
-        self.saves.drop_aside(key)
+        self.saves.hold(key, revision.base, revision.next, contents_given(write, state, items, idx, none), self.now())
+        self.saves.drop_given(key, revision.next)
         self.tell_refused(id, kind, why)
         return Given.Done
     }
@@ -1330,16 +1506,53 @@ impl Repair {
     // sync, which is one however many there are. None for that where the instance was given none.
     // Where the journal can't be written, they're kept in memory alone, and the retries put them in it
     // (CAL-2891).
-    fn save(mut self, id: StoreId, kind: RecordKind, items: List<(ChunkPos, SaveItem)>, instance: mut InstanceBox, epoch: u64) -> (List<String?>, u64?) {
+    //
+    // `times` says when each was taken, or nothing where that isn't known. One that's older than what the
+    // journal has of its record counts as saved. Where the newer one is in memory alone, that's saved in its
+    // place, and the older one only if the newer one never can be: the journal then has one of the two.
+    fn save(mut self, id: StoreId, kind: RecordKind, items: mut List<(ChunkPos, SaveItem)>, times: List<Instant?>, instance: mut InstanceBox, epoch: u64) -> (List<String?>, u64?) {
+        var newer = List<(usize, Contents, Instant)>()
+        if not self.aside_taken.is_empty() {
+            for i in 0..times.len() {
+                let key = key_of(kind, items[i].0)
+                if not self.saves.is_aside(key) or not is_older(times[i], self.aside_taken.get(key)) { continue }
+                if let contents = self.saves.contents(key) { newer.push((i, contents, self.aside_taken[key])) }
+            }
+        }
+        if newer.is_empty() { return self.save_all(id, kind, mut items, times, mut instance, epoch) }
+        // `save_all` may take a save's bytes out of `items`, so the older ones are kept apart.
+        var older = List<List<(ChunkPos, SaveItem)>>()
+        var when = times.copy()
+        for (i, contents, at) in newer {
+            older.push([items[i].copy()])
+            items[i].1 = SaveItem.Contents(contents.copy())
+            when[i] = some(at)
+        }
+        let (first, took) = self.save_all(id, kind, mut items, when, mut instance, epoch)
+        var results = first
+        for k in 0..newer.len() {
+            let i = newer[k].0
+            if results[i] == none or self.saves.is_aside(key_of(kind, items[i].0)) or self.stopped(instance, epoch) != none { continue }
+            let (alone, _) = self.save_all(id, kind, mut older[k], [times[i]], mut instance, epoch)
+            results[i] = alone[0].copy()
+        }
+        return (results, took)
+    }
+
+    fn save_all(mut self, id: StoreId, kind: RecordKind, items: mut List<(ChunkPos, SaveItem)>, times: List<Instant?>, instance: mut InstanceBox, epoch: u64) -> (List<String?>, u64?) {
         var results = List<String?>()
         results.reserve(items.len())
         for _ in items { results.push(none) }
+        self.unseal(id)
         var at = List<usize>()
         var prepared = List<JournalWrite>()
         let began = unsafe { Instant.now() }
         for i in 0..items.len() {
-            let (pos, item) = items[i]
-            let one = self.prepare_item(id, kind, pos, item, mut instance)
+            let pos = items[i].0
+            let key = key_of(kind, pos)
+            let time: Instant? = if times.is_empty() { none } else { times[i] }
+            if is_older(time, self.taken.get(key)) { continue }
+            let one = self.prepare_item(id, kind, pos, mut items[i].1, mut instance)
             // Before what it came to: a faulted instance is asked nothing more.
             if let why = self.stopped(instance, epoch) {
                 for done in at { results[done] = some(why.copy()) }
@@ -1351,33 +1564,47 @@ impl Repair {
                     at.push(i)
                     prepared.push(write)
                 },
-                Prepared.Same | Prepared.Aside => {},
+                Prepared.Same => self.note_taken(key, time),
+                Prepared.Aside => self.note_aside(key, time),
                 Prepared.Dropped => results[i] = some(String(NO_ROOM)),
+                Prepared.Unheard(why) => results[i] = some(why),
                 Prepared.Failed(why) => results[i] = some(why),
             }
         }
-        if prepared.is_empty() { return (results, none) }
+        if prepared.is_empty() {
+            self.hold_what_fits(id, mut instance)
+            return (results, none)
+        }
         let each_prepared = unsafe { Instant.now() }.nanos_since(began) / u64(items.len())
-        let writes = match self.journal_all(id, kind, prepared) {
+        let writes = match self.journal_all_or_restore(id, kind, mut prepared) {
             ok(given) => given,
             err(_) => {
-                for i in at {
-                    let (pos, item) = items[i]
-                    let contents = match item {
+                for k in 0..at.len() {
+                    let i = at[k]
+                    let pos = items[i].0
+                    let contents = match items[i].1 {
                         SaveItem.Contents(c) => c.copy(),
-                        SaveItem.RawSnapshot(bytes) => match read_section_state(bytes.copy()) {
-                            ok(state) => Contents.Sections(state),
-                            err(why) => {
-                                results[i] = some(why)
-                                continue
-                            },
+                        SaveItem.RawSnapshot(bytes) => {
+                            match read_section_state((bytes.copy() ?? prepared[k].section_bytes.copy()) ?? List<u8>()) {
+                                ok(state) => Contents.Sections(state),
+                                err(why) => {
+                                    results[i] = some(why)
+                                    continue
+                                },
+                            }
                         },
                     }
-                    if self.put_aside(id, kind, pos, contents, Room.All) == Prepared.Dropped { results[i] = some(String(NO_ROOM)) }
+                    if self.put_aside(id, kind, pos, contents, Room.All) == Prepared.Dropped {
+                        results[i] = some(String(NO_ROOM))
+                    } else {
+                        self.note_aside(key_of(kind, pos), if times.is_empty() { none } else { times[i] })
+                    }
                 }
                 return (results, none)
             },
         }
+        // The journal has them, whatever comes of giving them.
+        for i in at { self.note_taken(key_of(kind, items[i].0), if times.is_empty() { none } else { times[i] }) }
         let began_giving = unsafe { Instant.now() }
         for k in 0..at.len() {
             if let why = self.stopped(instance, epoch) {
@@ -1393,39 +1620,86 @@ impl Repair {
             } else {
                 first
             }
-            if let Given.Failed(why) = given { results[at[k]] = some(why.copy()) }
+            if let Given.Failed(why) = given {
+                results[at[k]] = some(why.copy())
+                _ = self.taken.remove(key_of(kind, items[at[k]].0))
+            }
         }
+        self.hold_what_fits(id, mut instance)
         return (results, some(each_prepared + unsafe { Instant.now() }.nanos_since(began_giving) / u64(at.len())))
     }
 
-    // Why the instance is asked nothing more for a call of `epoch`, if it isn't.
+    // The journal's last save of the record was taken at `time`. Where that isn't known, what's saved next
+    // goes over it, whenever it was taken.
+    fn note_taken(mut self, key: RecordKey, time: Instant?) {
+        _ = self.aside_taken.remove(key)
+        let at = time else {
+            _ = self.taken.remove(key)
+            return
+        }
+        if self.taken.len() >= TIMES_MOST and not self.taken.contains(key) { self.taken = newer_half(self.taken, self.began) }
+        self.taken.insert(key, at)
+    }
+
+    // What's in memory alone of the record was taken at `time`.
+    fn note_aside(mut self, key: RecordKey, time: Instant?) {
+        if let at = time { self.aside_taken.insert(key, at) } else { _ = self.aside_taken.remove(key) }
+    }
+
+    // Once the provider has ended no retry does this: what's in memory alone, as the store's own journal
+    // couldn't be written, goes in it with the next save.
+    fn hold_what_fits(mut self, id: StoreId, instance: mut InstanceBox) {
+        if not self.saves.is_ended() or not self.saves.count().goes { return }
+        for (key, contents) in self.saves.ready(false, ASIDE_BYTES) { self.hold_aside(id, key, contents, mut instance) }
+    }
+
+    // Why the instance is asked nothing more for a call of `epoch`, if it isn't. One that has ended
+    // isn't replaced, so what the journal got of the call is held to its end, though nobody waits.
     fn stopped(mut self, instance: InstanceBox, epoch: u64) -> String? {
+        if self.saves.is_ended() { return none }
         if let why = instance.inner.instance_fault() { return some(why) }
         return self.ready(epoch)
     }
 
     // `writes` in the store's own journal, synced once for them all.
     fn journal_all(mut self, id: StoreId, kind: RecordKind, writes: own List<JournalWrite>) -> List<JournalWrite> ! String {
-        let total = writes.len()
         var pending = writes
-        pending.reverse()
-        var sections = List<(ChunkPos, SectionEntry?, List<u8>)>()
-        var nbt = List<(ChunkPos, List<u8>?, ProviderRevision)>()
-        while let next = pending.pop() {
-            var write = next
-            if let raw = write.section_bytes.take() {
-                sections.push((write.pos, write.sections.take(), raw))
-            } else if let entry = write.sections.take() {
-                let encoded = try entry.encode()
-                sections.push((write.pos, some(entry), encoded))
-            } else {
-                nbt.push((write.pos, write.nbt.take(), write.provider!))
+        return try self.journal_all_or_restore(id, kind, mut pending)
+    }
+
+    // Like `journal_all`, with the bytes of each chunk by section back in `writes` where it fails, as
+    // nothing else has them.
+    fn journal_all_or_restore(mut self, id: StoreId, kind: RecordKind, writes: mut List<JournalWrite>) -> List<JournalWrite> ! String {
+        let total = writes.len()
+        var by_section = 0usize
+        // Before any is taken out of `writes`, as each of these may fail.
+        for write in mut writes {
+            if write.section_bytes == none {
+                var encoded: List<u8>? = none
+                if let entry = write.sections { encoded = some(try entry.encode()) }
+                write.section_bytes = encoded
+            }
+            if write.section_bytes != none { by_section += 1 }
+        }
+        if by_section > 0 {
+            if by_section < total { fail "a journal batch has chunks by section or whole records, not both" }
+            var sections = List<(ChunkPos, SectionEntry?, List<u8>)>()
+            for write in mut writes { sections.push((write.pos, write.sections.take(), write.section_bytes.take()!)) }
+            return match self.journal.sync_sections_encoded_batch_or_restore(id, mut sections) {
+                ok(done) => done,
+                err(why) => {
+                    sections.reverse()
+                    for write in mut writes {
+                        let (_, entry, bytes) = sections.pop()!
+                        write.sections = entry
+                        write.section_bytes = some(bytes)
+                    }
+                    fail why
+                },
             }
         }
-        if not sections.is_empty() {
-            if not nbt.is_empty() { fail "a journal batch has chunks by section or whole records, not both" }
-            return try self.journal.sync_sections_encoded_batch(id, sections)
-        }
+        var nbt = List<(ChunkPos, List<u8>?, ProviderRevision)>()
+        for write in mut writes { nbt.push((write.pos, write.nbt.take(), write.provider!)) }
         if total == 1 {
             // Named first: a `try` that fails inside a list literal leaks the list (CLX-675).
             let (pos, bytes, revision) = nbt.pop()!
@@ -1508,6 +1782,7 @@ impl Repair {
                 return
             },
         }
+        self.dirty_since_flush = true
         let result = put_in(mut instance, write)
         if instance.inner.instance_fault() != none { return }
         if result == RevisionWrite.Accepted {
@@ -1568,6 +1843,8 @@ impl Repair {
             self.saves.end_asides()
             return
         }
+        let time = self.aside_taken.remove(key)
+        self.note_taken(key, time)
         let revision = write.provider!
         var held = contents.copy()
         if let Contents.Sections(state) = mut held { state.revision = write.sections.copy()!.revision }
@@ -1580,13 +1857,15 @@ impl Repair {
     }
 
     fn flush(mut self, id: StoreId, instance: mut InstanceBox) -> String? {
-        let why = instance.inner.flush()
+        // Only the provider's part is left out. The journal may still have what it couldn't let go of then.
+        let why = if self.dirty_since_flush or self.saves.waiting() or self.saves.is_ended() { instance.inner.flush() } else { none }
         if instance.inner.instance_fault() != none { return why }
         if let given = why {
             self.saves.flush_refused(self.now())
             self.tell_refused(id, RecordKind.Chunk, given)
         } else {
             self.saves.flushed()
+            self.dirty_since_flush = false
             let stays = not self.unheld and not self.journal.flushed(self.saves.kept().map(|key| place_of(key)))
             if stays and not self.told_stays { self.tell(id, RecordKind.Chunk, StoreEvent.JournalStays) }
             self.told_stays = stays
@@ -1598,6 +1877,7 @@ impl Repair {
     // The last flush before the instance is let go of, with one more try of what it refused, in a
     // third of a call's time at most: why anything of it is in the journal alone, or lost.
     fn last_flush(mut self, id: StoreId, instance: mut InstanceBox) -> String? {
+        self.unseal(id, last: true)
         if not self.saves.waiting() { return self.flush(id, mut instance) }
         let began = unsafe { Instant.now() }
         self.saves.begin(last: true)
@@ -1616,6 +1896,52 @@ impl Repair {
     }
 }
 
+// Whether a save taken at `time` is older than one taken at `than`. One whose time isn't known never is.
+fn is_older(time: Instant?, than: Instant?) -> bool {
+    let its = time else return false
+    let other = than else return false
+    return other.nanos_since(its) > 0
+}
+
+// Those of `times`, counted from `began`, that are newer than the middle one.
+fn newer_half(times: Map<RecordKey, Instant>, began: Instant) -> Map<RecordKey, Instant> {
+    var all = List<u64>()
+    for (_, at) in times { all.push(at.nanos_since(began)) }
+    all.sort()
+    var out = Map<RecordKey, Instant>()
+    if all.is_empty() { return out }
+    let middle = all[all.len() / 2]
+    for (key, at) in times { if at.nanos_since(began) > middle { out.insert(key, at) } }
+    return out
+}
+
+@test
+fn only_a_known_later_time_makes_a_save_older() {
+    let first = unsafe { Instant.now() }
+    var second = unsafe { Instant.now() }
+    while second.nanos_since(first) == 0 { second = unsafe { Instant.now() } }
+    assert(is_older(some(first), some(second)) and not is_older(some(second), some(first)))
+    assert(not is_older(some(first), some(first)))
+    assert(not is_older(none, some(second)) and not is_older(some(first), none) and not is_older(none, none))
+}
+
+@test
+fn the_older_half_of_the_times_goes() {
+    let began = unsafe { Instant.now() }
+    var times = Map<RecordKey, Instant>()
+    assert(newer_half(times, began).is_empty())
+    var last = began
+    for i in 0i64..100 {
+        var now = unsafe { Instant.now() }
+        while now.nanos_since(last) == 0 { now = unsafe { Instant.now() } }
+        times.insert((1, i), now)
+        last = now
+    }
+    let left = newer_half(times, began)
+    assert(left.len() == 49)
+    for i in 51i64..100 { assert(left.contains((1, i))) }
+}
+
 // Materializes a record's `Contents` only when a save is held, joined, or retried on conflict.
 fn materialize_contents(write: JournalWrite, state: SectionState?, items: List<(ChunkPos, SaveItem)>, idx: usize?) -> Contents ! String {
     let rev: u64? = if let entry = write.sections {
@@ -1628,10 +1954,12 @@ fn materialize_contents(write: JournalWrite, state: SectionState?, items: List<(
     if let r = rev {
         var newest = if let sections = state {
             sections.copy()
+        } else if write.sections == none and write.section_bytes != none {
+            try read_section_state(write.section_bytes!.copy())
         } else if let i = idx {
             match items[i].1 {
                 SaveItem.Contents(Contents.Sections(s)) => s.copy(),
-                SaveItem.RawSnapshot(bytes) => try read_section_state(bytes.copy()),
+                SaveItem.RawSnapshot(bytes) => try read_section_state(bytes.copy() ?? List<u8>()),
                 _ => fail "a chunk was saved without its sections",
             }
         } else {
@@ -1641,6 +1969,17 @@ fn materialize_contents(write: JournalWrite, state: SectionState?, items: List<(
         return Contents.Sections(newest)
     }
     return Contents.Nbt(write.nbt.copy())
+}
+
+// The same for a save the journal has: a chunk whose sections didn't come with it, or don't read, holds
+// what the journal has of them, on `before`, what its last save holds. So its next save is of what's in
+// the journal, whatever became of this one.
+fn contents_given(write: JournalWrite, state: SectionState?, items: List<(ChunkPos, SaveItem)>, idx: usize?, before: Contents?) -> Contents {
+    if let ok(contents) = materialize_contents(write, state, items, idx) { return contents }
+    var entries = List<SectionEntry>()
+    if let Contents.Changes(had) = before { entries = had.copy() }
+    if let ok(some(entry)) = write.section_entry() { entries.push(entry) }
+    return newest_sections(entries, before)
 }
 
 // How many bytes a save takes in the journal, and how many `chain`, a record's saves, does.
@@ -1797,7 +2136,7 @@ fn apply_journal(instance: mut InstanceBox, write: JournalWrite) -> String? {
 // (`base = 0, revision = 1, snapshot = true`) kept in wire form until needed.
 enum SaveItem {
     Contents(Contents)
-    RawSnapshot(List<u8>)
+    RawSnapshot(List<u8>?)
 }
 
 // A call to an instance, from a kind's store.
@@ -1810,8 +2149,9 @@ enum Call {
     // Recovery's: a record the journal has, which fails where the provider refuses it.
     Journaled(JournalWrite)
     RepairRevision(JournalWrite)
-    // Records saved through the store's own journal, no key twice.
-    SaveAll(List<(ChunkPos, SaveItem)>)
+    // Records saved through the store's own journal, no key twice, and when each was taken, or nothing
+    // where that isn't known.
+    SaveAll(List<(ChunkPos, SaveItem)>, List<Instant?>)
     // The same in two halves, for the saver, whose journal has the players too: what it's to have
     // of the record, which may take so much room, then the save it has, with a chunk's sections.
     Prepare(ChunkPos, Contents, Room)
@@ -1850,7 +2190,7 @@ impl Call {
             Call.Delete(_) => "delete",
             Call.Journaled(write) => if write.nbt == none and not write.by_section() { "delete" } else { "save" },
             Call.RepairRevision(write) => if write.nbt == none and not write.by_section() { "delete" } else { "save" },
-            Call.SaveAll(items) => if only_deletes(items) { "delete" } else { "save" },
+            Call.SaveAll(items, _) => if only_deletes(items) { "delete" } else { "save" },
             Call.Prepare(_, _, _) => "load",
             Call.Give(write, _, _) => if write.nbt == none and not write.by_section() { "delete" } else { "save" },
             Call.PutAside(_, _, _) | Call.Aside(_) | Call.Retry(_) | Call.Kept => "save",
@@ -1935,7 +2275,7 @@ impl Task for StoreService {
         var opened: String? = none
         loop {
             let next = if let live = mut repair { live.next_call(self.id, mut asks, mut instance, mut open) } else { asks.wait() }
-            let req = next else break
+            var req = next else break
             let kind = req.kind
             var reply = req.reply
             var gate = req.gate
@@ -1951,11 +2291,14 @@ impl Task for StoreService {
                 }
                 if open { opened = none }
                 // Answered with no call to the instance, which stays closed where it is.
+                if let Call.Aside(force) = req.call { live.unseal(self.id, last: force) }
                 let asked: Answer? = match req.call {
                     Call.Kept => some(Answer.Kept(live.saves.kept().map(|key| place_of(key)))),
+                    // A record that can't be read as the store ended isn't said to be damaged.
+                    Call.Load(pos) => live.lacks(kind, pos),
                     Call.PutAside(pos, contents, room) => some(Answer.Done(if live.keep(self.id, kind, pos, contents.copy(), room) { none } else { some(String(NO_ROOM)) })),
                     Call.Aside(force) => some(Answer.Aside(live.saves.ready(force, ASIDE_BYTES).map(|one| (place_of(one.0).0, place_of(one.0).1, one.1.copy(), live.saves.room_of(one.0) == Room.Half)))),
-                    Call.Retry(_) => if open { none } else { some(Answer.Retrying(false)) },
+                    Call.Retry(_) => if open and not live.saves.is_ended() { none } else { some(Answer.Retrying(false)) },
                     _ => none,
                 }
                 if let answer = asked {
@@ -2033,6 +2376,7 @@ impl Task for StoreService {
                 opened = instance.inner.open(self.id.copy())
                 open = opened == none
                 if let live = mut repair {
+                    if open { live.takes = (instance.inner.takes_sections(), instance.inner.takes_raw_sections()) }
                     if health_now(mut live.health, live.bound).fault != none {
                         live.after_timeout(self.id, mut instance, mut open)
                         continue
@@ -2049,13 +2393,16 @@ impl Task for StoreService {
                 }
                 continue
             }
-            let answered = match req.call {
+            let answered = match mut req.call {
                 Call.Open => Answer.Done(none),
                 Call.SectionMode => Answer.SectionMode(instance.inner.takes_sections()),
                 Call.Load(pos) => Answer.Read(if let live = mut repair { live.load(kind, pos, mut instance) } else { instance.inner.load(kind, pos) }),
                 Call.Revision(pos) => Answer.Revision(if let live = mut repair { live.read_revision(kind, pos, mut instance) } else { instance.inner.load_revision(kind, pos) }),
                 Call.Save(records) => {
-                    if let live = mut repair { for (pos, _) in records { live.unknown(key_of(kind, pos)) } }
+                    if let live = mut repair {
+                        live.dirty_since_flush = true
+                        for (pos, _) in records { live.unknown(key_of(kind, pos)) }
+                    }
                     // Asked whether it batches, a call too, before it's handed them.
                     if (instance.inner.batches() or records.len() <= 1) and not heard(mut faults, mut faulted) {
                         Answer.Saved(instance.inner.save(kind, records), none)
@@ -2074,7 +2421,10 @@ impl Task for StoreService {
                     }
                 },
                 Call.Delete(pos) => {
-                    if let live = mut repair { live.unknown(key_of(kind, pos)) }
+                    if let live = mut repair {
+                        live.dirty_since_flush = true
+                        live.unknown(key_of(kind, pos))
+                    }
                     Answer.Done(instance.inner.delete(kind, pos))
                 },
                 Call.Journaled(write) => {
@@ -2095,15 +2445,18 @@ impl Task for StoreService {
                     } else {
                         instance.inner.write_revision_checked(write)
                     }
-                    if let live = mut repair { live.unknown(key_of(kind, write.pos)) }
+                    if let live = mut repair {
+                        live.dirty_since_flush = true
+                        live.unknown(key_of(kind, write.pos))
+                    }
                     Answer.RevisionWritten(result)
                 },
-                Call.SaveAll(items) => {
+                Call.SaveAll(items, times) => {
                     let refused: String? = if (held & kind.bit()) == 0 { some(String("the store is closed")) } else if repair == none { some(String("the store requires a recoverable worker")) } else { none }
                     if let why = refused {
                         Answer.Saved(items.map(|_| some(why.copy())), none)
                     } else if let live = mut repair {
-                        let (each, took) = live.save(self.id, kind, items, mut instance, req.epoch)
+                        let (each, took) = live.save(self.id, kind, mut items, times, mut instance, req.epoch)
                         // Another kind may have given up on the instance meanwhile, failing the rest.
                         if let why = live.ready(req.epoch) { Answer.Faulted(why) } else { Answer.Saved(each, took) }
                     } else {
@@ -2204,7 +2557,7 @@ fn unopened(call: Call, why: own String) -> Answer {
             }
             Answer.Saved(each, none)
         },
-        Call.SaveAll(records) => Answer.Saved(records.map(|_| some(why.copy())), none),
+        Call.SaveAll(records, _) => Answer.Saved(records.map(|_| some(why.copy())), none),
         Call.Retry(_) => Answer.Retrying(false),
         Call.Presence(_) => Answer.Bits([0xFFFFFFFFFFFFFFFFu64; 16]),
         Call.Regions => Answer.Regions(List<ChunkPos>()),
@@ -2227,6 +2580,8 @@ struct InstanceLink {
     token: Receiver<bool>
     // How long a call may take, in nanoseconds: `CALL_BOUND_NS`, unless a test set it.
     bound_ns: u64
+    // How many bytes of saves are kept for a store that can't be asked.
+    packed_limit: u64
     health: Receiver<Health>? = none
     takes_mutations: bool = false
     // How many records its next call to a recoverable instance saves at once, as `next_batch` says.
@@ -2474,7 +2829,7 @@ impl RecordStore {
             if let live = mut link.health {
                 let current = health_now(mut live, link.bound_ns)
                 if let (_, why) = current.fault { return some(why.copy()) }
-                return none
+                return current.ended.copy()
             }
             if heard(mut link.faults, mut link.faulted) {
                 return link.faulted.copy()
@@ -2578,8 +2933,9 @@ impl RecordStore {
     /// it, in order, with `now` their time, in seconds since 1970: those that failed, with why.
     /// Anvil writes them as `RegionStorage.write` does, and where that fails, every record fails
     /// with it, as before. A delete of anything but an entity chunk, and an empty save, are refused
-    /// and fail, and nothing is written of them.
-    pub fn write(mut self, records: List<(ChunkPos, List<u8>?)>, now: i32, lines: mut List<Entry>) -> WriteFailures {
+    /// and fail, and nothing is written of them. `times` has when each was taken, by its place, where
+    /// that's known: an instance is given none that's older than what it has (CAL-3281).
+    pub fn write(mut self, records: List<(ChunkPos, List<u8>?)>, now: i32, lines: mut List<Entry>, times: List<(ChunkPos, Instant)> = []) -> WriteFailures {
         var out = WriteFailures()
         if let why = self.after_close() {
             lines.push(store_error(self.line_of(StoreEvent.Closed)))
@@ -2599,7 +2955,7 @@ impl RecordStore {
         if self.sections {
             let id = self.id.copy()
             let Backend.Instance(link) = mut self.backend else panic("section writes require a provider")
-            write_mutations(mut link, self.kind, true, records, id, mut lines, mut out)
+            write_mutations(mut link, self.kind, true, records, id, mut lines, mut out, times)
             link.tell_in(mut lines)
             return out
         }
@@ -2632,16 +2988,16 @@ impl RecordStore {
                     kept.push((pos, records[i].1.copy()))
                 }
             }
-            self.write_checked(kept, now, mut lines, mut out)
+            self.write_checked(kept, now, mut lines, mut out, times)
             return out
         }
-        self.write_checked(records, now, mut lines, mut out)
+        self.write_checked(records, now, mut lines, mut out, times)
         return out
     }
 
     /// As `write`, taking ownership of `records` so Anvil payloads move into the region files
     /// without copying their bytes.
-    pub fn write_owned(mut self, records: own List<(ChunkPos, List<u8>?)>, now: i32, lines: mut List<Entry>) -> WriteFailures {
+    pub fn write_owned(mut self, records: own List<(ChunkPos, List<u8>?)>, now: i32, lines: mut List<Entry>, times: List<(ChunkPos, Instant)> = []) -> WriteFailures {
         var out = WriteFailures()
         if let why = self.after_close() {
             lines.push(store_error(self.line_of(StoreEvent.Closed)))
@@ -2661,7 +3017,7 @@ impl RecordStore {
         if self.sections {
             let id = self.id.copy()
             let Backend.Instance(link) = mut self.backend else panic("section writes require a provider")
-            write_mutations(mut link, self.kind, true, records, id, mut lines, mut out)
+            write_mutations(mut link, self.kind, true, records, id, mut lines, mut out, times)
             link.tell_in(mut lines)
             return out
         }
@@ -2700,10 +3056,10 @@ impl RecordStore {
                 }
                 idx += 1
             }
-            self.write_checked_owned(kept, now, mut lines, mut out)
+            self.write_checked_owned(kept, now, mut lines, mut out, times)
             return out
         }
-        self.write_checked_owned(records, now, mut lines, mut out)
+        self.write_checked_owned(records, now, mut lines, mut out, times)
         return out
     }
 
@@ -2912,7 +3268,7 @@ impl RecordStore {
         return none
     }
 
-    fn write_checked(mut self, records: List<(ChunkPos, List<u8>?)>, now: i32, lines: mut List<Entry>, out: mut WriteFailures) {
+    fn write_checked(mut self, records: List<(ChunkPos, List<u8>?)>, now: i32, lines: mut List<Entry>, out: mut WriteFailures, times: List<(ChunkPos, Instant)>) {
         if records.is_empty() {
             return
         }
@@ -2930,13 +3286,13 @@ impl RecordStore {
                 }
             },
             Backend.Instance(link) => {
-                write_instance(mut link, kind, records, id, mut lines, mut out)
+                write_instance(mut link, kind, records, id, mut lines, mut out, times)
                 link.tell_in(mut lines)
             },
         }
     }
 
-    fn write_checked_owned(mut self, records: own List<(ChunkPos, List<u8>?)>, now: i32, lines: mut List<Entry>, out: mut WriteFailures) {
+    fn write_checked_owned(mut self, records: own List<(ChunkPos, List<u8>?)>, now: i32, lines: mut List<Entry>, out: mut WriteFailures, times: List<(ChunkPos, Instant)>) {
         if records.is_empty() {
             return
         }
@@ -2955,7 +3311,7 @@ impl RecordStore {
                 }
             },
             Backend.Instance(link) => {
-                write_instance(mut link, kind, records, id, mut lines, mut out)
+                write_instance(mut link, kind, records, id, mut lines, mut out, times)
                 link.tell_in(mut lines)
             },
         }
@@ -3013,7 +3369,7 @@ fn is_late(e: Entry) -> bool {
             StoreEvent.Late(_, _) | StoreEvent.LiveLate(_, _) | StoreEvent.LoadUnavailable(_, _, _) => true,
             // About the store, and not the call the asker made of it.
             StoreEvent.SavesRefused(_) | StoreEvent.SavesTaken | StoreEvent.SavesInMemory | StoreEvent.NoRoom | StoreEvent.SavesLost(_) => true,
-            StoreEvent.SaveDropped(_, _) | StoreEvent.RecordForeign(_, _) | StoreEvent.JournalStays => true,
+            StoreEvent.SaveDropped(_, _) | StoreEvent.RecordForeign(_, _) | StoreEvent.JournalStays | StoreEvent.ProviderEnded(_) => true,
             _ => false,
         }
     }
@@ -3051,7 +3407,7 @@ fn contents_of(kind: RecordKind, sections: bool, pos: ChunkPos, bytes: List<u8>?
         let revision = try validate_section_snapshot(payload)
         let size = payload.len()
         if revision == 1 and size <= MAX_SECTION_PAYLOAD {
-            return (SaveItem.RawSnapshot(payload.copy()), size)
+            return (SaveItem.RawSnapshot(some(payload.copy())), size)
         }
         return (SaveItem.Contents(Contents.Sections(try read_section_state(payload.copy()))), size)
     }
@@ -3103,36 +3459,39 @@ impl SaveBatch {
 
 // Writes `records` to a recoverable instance in their order, as sections where `sections`, as many
 // in a call as `link` takes at once.
-fn write_mutations(link: mut InstanceLink, kind: RecordKind, sections: bool, records: List<(ChunkPos, List<u8>?)>, id: StoreId, lines: mut List<Entry>, out: mut WriteFailures) {
+fn write_mutations(link: mut InstanceLink, kind: RecordKind, sections: bool, records: List<(ChunkPos, List<u8>?)>, id: StoreId, lines: mut List<Entry>, out: mut WriteFailures, times: List<(ChunkPos, Instant)>) {
+    var time_of = Map<i64, Instant>()
+    for (pos, at) in times { time_of.insert(pos.pack(), at) }
     var batch = SaveBatch {}
     for i in 0..records.len() {
         let (pos, bytes) = records[i]
         match contents_of(kind, sections, pos, bytes, id, mut lines) {
             ok((what, size)) => {
                 if not batch.takes(pos, size, link.batch) {
-                    send_batch(mut link, kind, sections, records, batch, id, mut out)
+                    send_batch(mut link, kind, sections, records, batch, id, mut out, time_of)
                     batch = SaveBatch {}
                 }
                 batch.add(i, pos, what, size)
             },
             err(why) => {
                 // Those before it first, so the failures are in the order given.
-                send_batch(mut link, kind, sections, records, batch, id, mut out)
+                send_batch(mut link, kind, sections, records, batch, id, mut out, time_of)
                 batch = SaveBatch {}
                 out.failed.push((pos, why))
             },
         }
     }
-    send_batch(mut link, kind, sections, records, batch, id, mut out)
+    send_batch(mut link, kind, sections, records, batch, id, mut out, time_of)
 }
 
 // Sends `batch`, taken from `records`. An instance that faults meanwhile answers for none of it, so
 // its records are sent again one at a time, to the one that replaced it: only those that fault it
 // fail, as if they had never been sent together.
-fn send_batch(link: mut InstanceLink, kind: RecordKind, sections: bool, records: List<(ChunkPos, List<u8>?)>, batch: own SaveBatch, id: StoreId, out: mut WriteFailures) {
+fn send_batch(link: mut InstanceLink, kind: RecordKind, sections: bool, records: List<(ChunkPos, List<u8>?)>, batch: own SaveBatch, id: StoreId, out: mut WriteFailures, time_of: Map<i64, Instant>) {
     if batch.at.is_empty() { return }
     let at = batch.at
-    match link.ask(kind, Call.SaveAll(batch.items)) {
+    let times = at.map(|i| time_of.get(records[i].0.pack()))
+    match link.ask(kind, Call.SaveAll(batch.items, times)) {
         some(Answer.Saved(each, took)) => {
             if let ns = took { link.batch = next_batch(ns, link.bound_ns) }
             for i in 0..at.len() {
@@ -3154,7 +3513,7 @@ fn send_batch(link: mut InstanceLink, kind: RecordKind, sections: bool, records:
                 let (pos, bytes) = records[i]
                 match contents_of(kind, sections, pos, bytes, id, mut logged) {
                     ok((what, _)) => {
-                        if let e = saved_of(link.ask(kind, Call.SaveAll([(pos, what)]))) { out.failed.push((pos, e)) }
+                        if let e = saved_of(link.ask(kind, Call.SaveAll([(pos, what)], [time_of.get(pos.pack())]))) { out.failed.push((pos, e)) }
                     },
                     err(e) => out.failed.push((pos, e)),
                 }
@@ -3171,9 +3530,9 @@ fn send_batch(link: mut InstanceLink, kind: RecordKind, sections: bool, records:
 // Sends `records` to the instance in calls that hold no key twice, each delete a call of its own,
 // in their order; `id` is the store's, for a refusal's line. A recoverable instance's go through
 // `write_mutations`.
-fn write_instance(link: mut InstanceLink, kind: RecordKind, records: List<(ChunkPos, List<u8>?)>, id: StoreId, lines: mut List<Entry>, out: mut WriteFailures) {
+fn write_instance(link: mut InstanceLink, kind: RecordKind, records: List<(ChunkPos, List<u8>?)>, id: StoreId, lines: mut List<Entry>, out: mut WriteFailures, times: List<(ChunkPos, Instant)>) {
     if link.health != none {
-        write_mutations(mut link, kind, false, records, id, mut lines, mut out)
+        write_mutations(mut link, kind, false, records, id, mut lines, mut out, times)
         return
     }
     var batch = List<(ChunkPos, List<u8>)>()
@@ -3283,6 +3642,8 @@ pub struct ProviderCheckpoint {
     to: Sender<Request>
     health: Receiver<Health>
     bound: u64
+    /// How many bytes of saves are kept for it while it can't be asked.
+    pub unasked_bytes: u64
     pub sections: bool
     pub shared_journal: bool = false
     // How many records of each kind `write_batch` saves in its next call, as `next_batch` says: one
@@ -3317,16 +3678,21 @@ impl ProviderCheckpoint {
     fn ask_again(mut self, kind: RecordKind, call: own Call, lines: mut List<Entry>) -> Answer? {
         let first = self.ask(kind, call.copy(), mut lines)
         if let Answer.Faulted(_) = first {
-            if not self.ended() { return self.ask(kind, call, mut lines) }
+            if not self.stuck() { return self.ask(kind, call, mut lines) }
         }
         return first
     }
 
-    /// Whether the store takes no more calls till the server starts again: its provider hung or
-    /// faulted, and couldn't be replaced.
-    pub fn ended(mut self) -> bool {
+    /// Whether the store answers nothing for now: its provider had its time for a call, and its thread
+    /// isn't back from it. It may never be.
+    pub fn stuck(mut self) -> bool {
         let current = health_now(mut self.health, self.bound)
         return current.fault != none and current.terminal
+    }
+
+    /// What the log says of `count` records whose last changes are lost, as the store couldn't be asked.
+    pub fn lost(self, count: usize) -> Entry {
+        return store_error(store_line(StoreEvent.SavesLost(count), RecordKind.Chunk, self.id))
     }
 
     /// How many saves the provider refused, or can't be asked for, wait for it.
@@ -3344,6 +3710,7 @@ impl ProviderCheckpoint {
                 Prepared.Write(write)
             },
             some(Answer.Prepared(prepared)) => prepared.copy(),
+            some(Answer.Faulted(why)) => Prepared.Unheard(why.copy()),
             answer => Prepared.Failed(done_of(answer) ?? String("the store did not answer")),
         }
     }
@@ -3355,10 +3722,7 @@ impl ProviderCheckpoint {
         let kind = write.kind
         let answer = self.ask_again(kind, Call.Give(write, state, last), mut lines)
         if let Answer.Given(given) = answer { return given }
-        // The next instance is given what the journal has.
-        if let Answer.Faulted(_) = answer {
-            if not self.ended() { return Given.Done }
-        }
+        if let Answer.Faulted(_) = answer { return Given.Unheard }
         return Given.Failed(done_of(answer) ?? String("the store did not answer"))
     }
 
@@ -3366,15 +3730,16 @@ impl ProviderCheckpoint {
     /// them first can't be written now: reads get them, and `aside` hands them out again (CAL-2891).
     /// `room` is what they may take.
     pub fn put_aside(mut self, kind: RecordKind, pos: ChunkPos, contents: own Contents, room: Room, lines: mut List<Entry>) -> Checkpointed {
-        let why = done_of(self.ask_again(kind, Call.PutAside(pos, contents, room), mut lines)) else return Checkpointed.Saved
-        if why == NO_ROOM { return Checkpointed.Dropped }
-        return if self.ended() { Checkpointed.Ended(why) } else { Checkpointed.Failed(why) }
+        let answer = self.ask_again(kind, Call.PutAside(pos, contents, room), mut lines)
+        if let Answer.Faulted(why) = answer { return Checkpointed.Unheard(why.copy()) }
+        return came_to(done_of(answer))
     }
 
     /// The saves the store keeps in memory alone which the journal may have now, or any of them
     /// with `force`, some at a time, each with whether it was to take half the room at most.
     pub fn aside(mut self, force: bool, lines: mut List<Entry>) -> List<(RecordKind, ChunkPos, Contents, bool)> {
-        if self.waiting().aside == 0 { return [] }
+        let count = self.waiting()
+        if count.aside == 0 or (count.ended and not count.goes and not force) { return [] }
         return match self.ask(RecordKind.Chunk, Call.Aside(force), mut lines) {
             some(Answer.Aside(given)) => given.copy(),
             _ => [],
@@ -3409,20 +3774,14 @@ impl ProviderCheckpoint {
 
     /// Saves the record through the store's own journal.
     pub fn write(mut self, kind: RecordKind, pos: ChunkPos, contents: own Contents, lines: mut List<Entry>) -> Checkpointed {
-        let problem = saved_of(self.ask_again(kind, Call.SaveAll([(pos, SaveItem.Contents(contents))]), mut lines))
-        return self.came_to(problem)
-    }
-
-    // What a save came to that failed with `problem`, or didn't.
-    fn came_to(mut self, problem: own String?) -> Checkpointed {
-        let why = problem else return Checkpointed.Saved
-        if why == NO_ROOM { return Checkpointed.Dropped }
-        return if self.ended() { Checkpointed.Ended(why) } else { Checkpointed.Failed(why) }
+        return one_came_to(self.ask_again(kind, Call.SaveAll([(pos, SaveItem.Contents(contents))], []), mut lines))
     }
 
     /// Saves `items`, no position twice, through the store's own journal, which is synced once for
     /// each call: what each came to, in their order. A call holds as many as `next_batch` lets it.
-    pub fn write_batch(mut self, kind: RecordKind, items: List<(ChunkPos, Contents)>, lines: mut List<Entry>) -> List<Checkpointed> {
+    /// `stamps` has when each was taken, where that's known: one goes over no newer save (CAL-3281).
+    pub fn write_batch(mut self, kind: RecordKind, items: List<(ChunkPos, Contents)>, lines: mut List<Entry>, stamps: List<Instant?> = []) -> List<Checkpointed> {
+        let times = if stamps.is_empty() { items.map(|_| no_time()) } else { stamps.copy() }
         var out = List<Checkpointed>()
         out.reserve(items.len())
         var batch = SaveBatch {}
@@ -3430,40 +3789,53 @@ impl ProviderCheckpoint {
             let (pos, contents) = items[i]
             let size = usize.wrap(contents.size())
             if not batch.takes(pos, size, self.batches.get(kind.bit()) ?? 1) {
-                self.save_batch(kind, items, batch, mut lines, mut out)
+                self.save_batch(kind, items, times, batch, mut lines, mut out)
                 batch = SaveBatch {}
             }
             batch.add(i, pos, SaveItem.Contents(contents.copy()), size)
         }
-        self.save_batch(kind, items, batch, mut lines, mut out)
+        self.save_batch(kind, items, times, batch, mut lines, mut out)
         return out
     }
 
     // Sends `batch`, taken from `items`. Where the instance faults meanwhile, its records are sent
     // again one at a time, to the one that replaced it, so only those that fault that too fail.
-    fn save_batch(mut self, kind: RecordKind, items: List<(ChunkPos, Contents)>, batch: own SaveBatch, lines: mut List<Entry>, out: mut List<Checkpointed>) {
+    fn save_batch(mut self, kind: RecordKind, items: List<(ChunkPos, Contents)>, times: List<Instant?>, batch: own SaveBatch, lines: mut List<Entry>, out: mut List<Checkpointed>) {
         if batch.at.is_empty() { return }
         let at = batch.at
-        match self.ask(kind, Call.SaveAll(batch.items), mut lines) {
+        match self.ask(kind, Call.SaveAll(batch.items, at.map(|i| times[i])), mut lines) {
             some(Answer.Saved(each, took)) => {
                 if let ns = took { self.batches.insert(kind.bit(), next_batch(ns, self.bound)) }
                 for i in 0..at.len() {
-                    out.push(self.came_to(if i < each.len() { each[i].copy() } else { some(String("no answer")) }))
+                    out.push(came_to(if i < each.len() { each[i].copy() } else { some(String("no answer")) }))
                 }
             },
             some(Answer.Faulted(_)) => {
                 self.batches.insert(kind.bit(), 1)
                 for i in at {
                     let (pos, contents) = items[i]
-                    let problem = saved_of(self.ask(kind, Call.SaveAll([(pos, SaveItem.Contents(contents.copy()))]), mut lines))
-                    out.push(self.came_to(problem))
+                    out.push(one_came_to(self.ask(kind, Call.SaveAll([(pos, SaveItem.Contents(contents.copy()))], [times[i]]), mut lines)))
                 }
             },
             _ => {
-                for _ in at { out.push(self.came_to(some(String(GONE)))) }
+                for _ in at { out.push(came_to(some(String(GONE)))) }
             },
         }
     }
+}
+
+fn no_time() -> Instant? { return none }
+
+// What a call that saved one record came to.
+fn one_came_to(answer: own Answer?) -> Checkpointed {
+    if let Answer.Faulted(why) = answer { return Checkpointed.Unheard(why.copy()) }
+    return came_to(saved_of(answer))
+}
+
+// What a save came to that failed with `problem`, or didn't.
+fn came_to(problem: own String?) -> Checkpointed {
+    let why = problem else return Checkpointed.Saved
+    return if why == NO_ROOM { Checkpointed.Dropped } else { Checkpointed.Failed(why) }
 }
 
 impl DimensionStores {
@@ -3500,7 +3872,7 @@ impl DimensionStores {
         let Backend.Instance(link) = chunk.backend else return none
         if not shared and not link.takes_mutations { return none }
         let health = link.health else return none
-        return some(ProviderCheckpoint { id: link.id.copy(), to: link.to.copy(), health: health.share(), bound: link.bound_ns, shared_journal: shared, sections: chunk.takes_sections() })
+        return some(ProviderCheckpoint { id: link.id.copy(), to: link.to.copy(), health: health.share(), bound: link.bound_ns, unasked_bytes: link.packed_limit, shared_journal: shared, sections: chunk.takes_sections() })
     }
 
     /// The store of `kind`, the first time it's asked for.
@@ -3737,7 +4109,7 @@ impl StoreOwners {
     // `id`'s store of `kind` kept by the instance `to` asks: it hears of faults on `faults`, tells
     // those of `tell` of its own, and shares the kinds' `token`.
     fn instance_store(self, id: StoreId, kind: RecordKind, to: own Sender<Request>, faults: own Receiver<String>, tell: own List<Sender<String>>, token: own Receiver<bool>, health: own Receiver<Health>?, takes_mutations: bool) -> RecordStore {
-        let link = InstanceLink { id: id.copy(), to: to, back: Receiver<Answer>(), faults: faults, tell: tell, token: token, bound_ns: self.bound_ns, health: health, takes_mutations: takes_mutations }
+        let link = InstanceLink { id: id.copy(), to: to, back: Receiver<Answer>(), faults: faults, tell: tell, token: token, bound_ns: self.bound_ns, packed_limit: self.packed_limit, health: health, takes_mutations: takes_mutations }
         return RecordStore { id: id.copy(), kind: kind, backend: Backend.Instance(link) }
     }
 

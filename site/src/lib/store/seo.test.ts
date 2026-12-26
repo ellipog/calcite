@@ -45,7 +45,11 @@ test('the sitemap lists every Store page, and leaves the Store out while it is n
 	assert.equal(urls.some((u) => /^https:\/\/calcitemc\.com(?:\/[a-z]{2})?\/plugins(?:\/|$)/.test(u)), STORE_INDEXED);
 	assert.ok(urls.includes('https://calcitemc.com/docs/plugins'));
 	assert.ok(urls.includes('https://calcitemc.com') && urls.includes('https://calcitemc.com/zh') && urls.includes('https://calcitemc.com/pt/download'));
-	for (const e of await sitemap()) assert.equal(Object.keys(e.alternates?.languages ?? {}).length, LOCALES.length, e.url);
+	for (const e of await sitemap()) {
+		const languages: Record<string, unknown> = e.alternates?.languages ?? {};
+		assert.equal(Object.keys(languages).length, LOCALES.length + 1, e.url);
+		assert.equal(languages['x-default'], languages.en, e.url);
+	}
 });
 
 test('a plugin is a free SoftwareApplication at its canonical, localized address', () => {

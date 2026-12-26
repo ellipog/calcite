@@ -1,6 +1,6 @@
 ---
 title: Referanse for calcite_v1
-description: Plugin-ABI-et calcite_v1, generert fra den felles definisjonen i plugins/api/v1/calcite_v1.toml.
+description: Slik virker plugin-API-et i Calcite, med kallkonvensjon, versjoner, kapabiliteter og statuser, og en side for hver funksjonsgruppe.
 ---
 
 # Referanse for calcite_v1
@@ -41,7 +41,7 @@ Dette er det stabile, flate ABI-et mellom Calcite og pluginene. Native plugins (
 | [Verdener](world.md) | Verdener, høydekart, lyder og partikler samt verdener som opprettes mens serveren kjører. |
 | [Blokker og chunker](block.md) | Blokktilstander enkeltvis eller i hele områder og chunkseksjoner, samt NBT for blokkentiteter. |
 | [Inventarer og items](inventory.md) | Inventarer via handles, virtuelle beholdere og stabler med items i NBT-format. |
-| [Hendelser](event.md) | Abonnement på hendelser, endring og avbryting av den aktive hendelsen og hendelser definert av plugins. |
+| [Hendelsesfunksjoner](event.md) | Abonnement på hendelser, endring og avbryting av den aktive hendelsen og hendelser definert av plugins. |
 | [Kommandoer](command.md) | Brigadier-kommandotrær registrert ved innlasting, svar til avsendere og konsollkommandoer. |
 | [Tillatelser](permission.md) | Tillatelsesnoder med standardverdier etter op-nivå og kontroll av tillatelser. |
 | [Varige data og øktdata](data.md) | NBT-poster som hosten eier per spiller, entitet, chunk, verden eller global instans. De lagres ved siden av verdenen og i rescue-journalen (D36). |
@@ -50,13 +50,13 @@ Dette er det stabile, flate ABI-et mellom Calcite og pluginene. Native plugins (
 | [Meldinger](message.md) | Meldinger mellom instanser av samme plugin og til andre plugins. De leveres i fast rekkefølge ved barrieren (D16, D50). |
 | [Tjenester](service.md) | Typede tjenester som én plugin eksporterer og andre kaller, både native og WASM. |
 | [Egendefinerte registre](registry.md) | Legge til egne registeroppføringer ved innlasting, før verdenen lastes. Eksisterende oppføringer kan ikke endres. |
-| [Leverandører](provider.md) | Overtakelse av spillsystemer for å pakke dem inn eller erstatte dem, og kall til neste leverandør eller vanillas egen. |
+| [Leverandørfunksjoner](provider.md) | Overtakelse av spillsystemer for å pakke dem inn eller erstatte dem, og kall til neste leverandør eller vanillas egen. |
 | [Verdensgenerering](worldgen.md) | Seksjoner, høydekart, entiteter og blokkentiteter for ett trinn i genereringen av en chunk, i en worldgen-kontekst. |
 | [Virtuelle objekter](virtual.md) | Objekter som bare finnes som pakker og vises til utvalgte spillere. |
 | [Asynkron I/O](async.md) | I/O utenfor ticken. Resultatene tas opp som inndata til ticken, slik at `--replay` kan gjenskape dem uten kontakt med omverdenen (D21). |
 | [Protokoll og tilkoblinger](net.md) | Råpakker, håndtrykk, egendefinerte datakanaler, konfigurasjonsoppgaver, omtilordning av register-ID-er og avgjørelser ved innlogging. Råpakkefunksjoner er bundet til protokollversjonen. |
 | [RPC for administrasjon](rpc.md) | Metoder en plugin legger til i administrasjonsserverens JSON-RPC-API, og som klientene kan kalle. |
-| [Ressurspakker](resource_pack.md) | Pakker en plugin publiserer mens serveren kjører, og adressen en spiller laster hver av dem ned fra. |
+| [Resource packs](resource_pack.md) | Pakker en plugin publiserer mens serveren kjører, og adressen en spiller laster hver av dem ned fra. |
 | [Live-instans](live.md) | Det en plugins live-instans kaller. Hver funksjon virker med en gang og ser det de før den gjorde. Posisjoner er i en hvilken som helst lastet chunk i en hvilken som helst verden. Der en av dem tar eller gir en stabel, er det kjøretids-ID-en til itemet som en `u32` i little-endian-format, antallet som en `i32` i little-endian-format, og deretter, når den har noen, komponentendringene som en binær NBT-compound uten navn, en fjernet komponent som `!` og ID-en. Ingen byte er en tom stabel. En komponent som ikke lar seg kode, utelates fra en stabel som gis, og et item som ikke er registrert, gjør den til en tom stabel. En posisjon mer enn 30 000 000 blokker ut langs x eller z, eller 20 000 000 langs y, og NBT med mer enn 496 nivåer er `bad_argument`. Det en annen plugin verner mot plugins med `world_guards_set`, gir `conflict`, eller false der funksjonen sier om noe ble endret. Pluginens egne entiteter og blokker der kan fortsatt endres, men nye kan ikke settes dit. |
 | [Datamappe](data_folder.md) | Én mappe i `plugins/`, lest og skrevet med én gang. Stier er relative til den, med `/` mellom navnene. Et kall som mislykkes, gir `not_found` når filen eller en mappe på veien ikke finnes, `denied` for en sti utenfor mappen eller en systemet nekter, `budget_exceeded` over grensene for kall og byte, og `io_error` for alt annet. `last_error` sier så hvorfor i klartekst. Tiden disse kallene bruker, teller ikke mot pluginens budsjetter. |
 | [Nettsider](web.md) | Stier på serverens egen port der forespørslene går til et program på denne maskinen, og adressen nettleseren til en spiller finner dem på. |
@@ -146,7 +146,7 @@ Et handle er en `u64` med plassindeksen i bit 0–31, generasjonen til plassen i
 | `services` | 9 | 1.0 | Tjenester som én plugin eksporterer og andre kaller, på tvers av native plugins og WASM-plugins. |
 | `plugin_events` | 10 | 1.0 | Hendelser som én plugin definerer og utløser, og som andre plugins abonnerer på. Dette støttes av native plugins og WebAssembly-plugins. Det støttes ikke i andre kjøremiljøer. |
 | `management_rpc` | 11 | 1.0 | Metoder en plugin legger til i administrasjonsserverens JSON-RPC-API. |
-| `resource_packs` | 12 | 1.8 | Ressurspakker en plugin publiserer mens serveren kjører, og som spillerne laster ned fra serverens egen port eller fra adressen driftsansvarlig har satt. |
+| `resource_packs` | 12 | 1.8 | Resource packs en plugin publiserer mens serveren kjører, og som spillerne laster ned fra serverens egen port eller fra adressen driftsansvarlig har satt. |
 | `live` | 14 | 1.22 | En live-instans: minne som varer mellom pluginens kall, unntatt dem for worldgen og råpakker, og funksjoner som leser og endrer verdenen med en gang. Bare for native plugins. |
 | `feature_types` | 15 | 1.22 | Feature-typer fra pluginen som datapacks kan bruke i verdensgenereringen. Et native-bibliotek i `trusted-plugins` har dette også, men ikke `worldgen`. |
 | `data_folder` | 13 | 1.20 | Én mappe i `plugins/` som en plugin leser og skriver med én gang, for eksempel den den hadde som Java-plugin. |
@@ -184,8 +184,8 @@ En plugin ber om rettigheter i `plugin.toml`. Som standard får den alle, unntat
 | `action_audit` | 23 | nei | Les data om blokkentiteter og inventar i handlingslogger og stans utvinning før simulering. Med `require-trusted-plugins=true` må rettigheten gis eksplisitt, også til klarerte plugins. |
 | `udp_listen` | 24 | nei | Motta UDP-datagrammer i sanntid og svare nylige avsendere. Med `require-trusted-plugins=true` må rettigheten gis eksplisitt, også til klarerte plugins. |
 | `mine_from_origin` | 25 | nei | Lar `try_break_as_player` nå blokker utenfor vanlig rekkevidde inntil 16 blokker fra den opprinnelige blokken, eller så langt servereieren har satt for pluginen. Krever også `mine_as_player`. Med `require-trusted-plugins=true` må begge rettighetene gis eksplisitt, også til klarerte plugins. |
-| `mining_observer` | 26 | nei | Les en avgrenset historikk over utvinning og blokker vist i nærheten. I streng modus må også klarerte pluginer ha uttrykkelig tillatelse. |
-| `visibility_control` | 27 | nei | Styr midlertidig strengere synlighet for en spiller i regionen. I streng modus må også klarerte pluginer ha uttrykkelig tillatelse. |
+| `mining_observer` | 26 | nei | Les en avgrenset historikk over utvinning og blokker vist i nærheten. I streng modus må også klarerte plugins ha uttrykkelig tillatelse. |
+| `visibility_control` | 27 | nei | Styr midlertidig strengere synlighet for en spiller i regionen. I streng modus må også klarerte plugins ha uttrykkelig tillatelse. |
 | `whole_world` | 28 | nei | Nå alle spillere, blokker og entiteter på serveren fra alle kall. Hendelsene, kommandoene, oppgavene, meldingene og de asynkrone resultatene til pluginen kjører i `server`-konteksten, på én tråd mens ingen region ticker. |
 | `live` | 31 | nei | Ta vare på minne mellom kall, og endre alle verdener, entiteter og spillere med en gang, på servertråden og uten tick-budsjett. En plugin som får dette og ikke er native, eller er bygd med en SDK fra før 1.22, lastes ikke. |
 | `hold_tick` | 30 | nei | Bruke opptil 5 sekunder på en tick, slik kode skrevet for Paper kan, der en annen plugin ville blitt stoppet ved tickbudsjettet sitt. Serveren venter på den, og loggen sier fra når det skjedde. Med `require-trusted-plugins=true` må driftsansvarlig gi rettigheten, eller pluginen må være klarert. |

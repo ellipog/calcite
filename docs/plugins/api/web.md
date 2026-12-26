@@ -1,6 +1,6 @@
 ---
 title: Web pages
-description: The calcite_v1 functions in the web group.
+description: Serve web pages on the server's own port, and get the address a player's browser finds them at.
 ---
 
 # Web pages

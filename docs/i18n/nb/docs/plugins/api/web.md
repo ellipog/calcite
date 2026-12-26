@@ -1,6 +1,6 @@
 ---
 title: Nettsider
-description: Funksjonene i gruppen web i calcite_v1.
+description: Vis nettsider på serverens egen port, og få adressen nettleseren til en spiller finner dem på.
 ---
 
 # Nettsider

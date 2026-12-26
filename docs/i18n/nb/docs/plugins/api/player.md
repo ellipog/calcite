@@ -1,6 +1,6 @@
 ---
 title: Spillere
-description: Funksjonene i gruppen player i calcite_v1.
+description: Finn spillere, les navn og posisjon, og send dem meldinger, teleporter, helbred eller endre dem.
 ---
 
 # Spillere
@@ -971,7 +971,7 @@ int32_t calcite_v1_player_mining_views(uint64_t ctx, uint64_t player, int64_t af
 | `player` | [`handle:player`](README.md#handles) | Spilleren som er tilkoblet i denne regionen. |
 | `after` | `i64` | Les etter dette sekvensnummeret. Begynn på null. Negative verdier er ugyldige. |
 
-Resultat: `bytes`. En navnløs NBT-forbindelse med økt, verden, markør, tegn på hull og ordnede oppføringer. Hendelsesveiledningen beskriver feltene.
+Resultat: `bytes`. En navnløs NBT-compound med økt, verden, markør, tegn på hull og ordnede oppføringer. Hendelsesguiden beskriver feltene.
 
 ## mining_visibility_settings
 
@@ -985,7 +985,7 @@ Les gjeldende innstillinger for malmsynlighet uten å vise verdensfrø eller nø
 int32_t calcite_v1_mining_visibility_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-Resultat: `bytes`. En navnløs NBT-forbindelse med innstillingene.
+Resultat: `bytes`. En navnløs NBT-compound med innstillingene.
 
 ## mining_visibility_stats
 
@@ -999,7 +999,7 @@ Les samlede tellere for malmsynlighet uten spilleridentiteter eller posisjoner.
 int32_t calcite_v1_mining_visibility_stats(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-Resultat: `bytes`. En navnløs NBT-forbindelse med tellerne.
+Resultat: `bytes`. En navnløs NBT-compound med tellerne.
 
 ## player_visibility_profile
 
@@ -1017,7 +1017,7 @@ int32_t calcite_v1_player_visibility_profile(uint64_t ctx, uint64_t player, uint
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Spillerens gjeldende økt. |
 
-Resultat: `bytes`. Navnløs NBT-struktur med verden, revisjon, profil, gjenstående ticker, stråler, lokkeblokker og støtte for streng modus.
+Resultat: `bytes`. Navnløs NBT-struktur med verden, revisjon, profil, gjenstående tick, stråler, lokkeblokker og støtte for streng modus.
 
 ## player_set_visibility_profile
 
@@ -1195,7 +1195,7 @@ Returnerer antallet. 1 til 4, eller 0 for en spiller som ikke er operatør.
 
 ## player_sound
 
-Spiller en lyd for én spiller, med samme navn som i `/playsound`, så en lyd som bare finnes i en ressurspakke virker også.
+Spiller en lyd for én spiller, med samme navn som i `/playsound`, så en lyd som bare finnes i en resource pack virker også.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

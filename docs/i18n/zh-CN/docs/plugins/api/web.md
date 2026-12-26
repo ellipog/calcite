@@ -1,6 +1,6 @@
 ---
 title: 网页
-description: calcite_v1 网页组中的函数。
+description: 在服务器自己的端口上提供网页，并获取玩家的浏览器可访问的地址。
 ---
 
 # 网页

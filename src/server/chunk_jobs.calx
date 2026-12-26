@@ -47,11 +47,13 @@ import pack.data.{Data}
 import protocol.ids.{DATA_VERSION}
 import protocol.play.{LightData, LightLayer}
 import server.contain.{Budget, ContainTest, Site, contained_report}
+import server.cpu_room.{CpuRoom, Rush}
 import server.crash.{Category, ContainedReport, ContainedTarget, CrashReport, ReportKind, chunk_file, sanitize_name}
-import server.i18n.{CardLine, Locale, ParkEvent, ParkFailure, ParkLine}
+import server.i18n.{CardLine, Locale, ParkEvent, ParkFailure, ParkLine, SearchState, Searcher}
 import server.log.{Entry, Look}
+import server.search_wait.{SearchLog}
 import server.threads.{here, readers_at_once, savers_at_once}
-import server.unstored.{Unstored}
+import server.unstored.{GoneBack, Unstored}
 import std.c.{CLibrary}
 import std.env.{os}
 import std.net.{Waker}
@@ -60,10 +62,10 @@ import std.memory.{Global}
 import std.panic.{Panic, isolate, isolate_owned}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
-import storage.chunk.{Blending, ChunkData, ChunkError, ChunkFormat, ChunkRest, LoadCache, PackedRest, SaveCache, SaveTables, StructureIndex, Upgrade, join_chunk_sections, this_version}
+import storage.chunk.{Blending, ChunkData, ChunkError, ChunkFormat, ChunkRest, LoadCache, PackedRest, Retrogen, SaveCache, SaveTables, StructureIndex, Upgrade, join_chunk_sections, this_version}
 import storage.region.{Compression, External, ReadError, Stored, encode, encode_cached_level, unpack_cut_into}
 import storage.regions.{ChunkRead, StartsScan, encode_tag, read_root_cut, unpack_root}
-import storage.section_delta.{SectionState, read_section_state}
+import storage.section_delta.{MAX_SECTION_PAYLOAD, SectionState, read_section_state}
 import storage.store.{MUTATE_BATCH_BYTES, MUTATE_BATCH_MAX, RecordKind, RecordStore, StoreId, WriteFailures, take_late}
 import world.biome_palette.{BiomeContainer}
 import world.block_entity_updates.{pos_from_tag, saved_block_entities, saved_block_entities_in}
@@ -76,6 +78,7 @@ import world.spawn.{spawn_in}
 import world.variants.{MobFacts}
 import registry.registries.{Registries}
 import worldgen.biome_manager.{upscale_single_chunk}
+import worldgen.carried.{Carried}
 import worldgen.blending.{OldChunk, chunk_biomes, old_chunk_of}
 import worldgen.jigsaw.{ElementChecks}
 import worldgen.pieces.{LateStarts, Start, StartPatch, read_structures, starts_twice, with_late_pieces}
@@ -87,10 +90,10 @@ import plugin.abi_v1.{WORLDGEN_STAGE_BIOMES}
 import worldgen.worker_cache as terrain_cache
 import worldgen.terrain_tape.{PendingTerrain, RecordedStarts, biome_snapshot, encode_recorded_chunk_stage, encode_recorded_starts, encode_terrain}
 import worldgen.locate.{LevelStarts, Nearest, Reach, SavedLook, SavedSource, Wanted, reads_after}
-import worldgen.references.{chunk_key}
+import worldgen.references.{ChunkBitset, chunk_key}
 import worldgen.region.{Placing, PoiChange, RegionChunk}
 import worldgen.saved_starts.{SavedStarts}
-import worldgen.scheduler.{Carried, Evicted, Retro, Saved, Scheduler, WholeChunk}
+import worldgen.scheduler.{Evicted, Retro, Saved, Scheduler, WholeChunk}
 import worldgen.structures.{Rings, Structures}
 import worldgen.template.{Template, TemplateAsk}
 
@@ -213,6 +216,11 @@ pub struct PendingWrites {
     durable: u64 = 0
     stop_durable: u64? = none
     need: Map<i64, u64> = Map<i64, u64>()
+}
+
+// The region of the chunk at `key`, as a chunk's key is made.
+fn region_key(key: i64) -> i64 {
+    return chunk_key(i32.wrap(key) >> 5, i32.wrap(key >> 32) >> 5)
 }
 
 impl PendingWrites {
@@ -533,6 +541,26 @@ impl PendingWrites {
         if not chosen {
             return (List<(ChunkPos, List<u8>?)>(), List<u64>())
         }
+        return self.take_region_with_gens(chunk_key(region_x, region_z))
+    }
+
+    /// The region with the most ready writes among those not in `busy`, `none` where each is (CAL-1914).
+    pub fn whole_region(self, busy: Map<i64, u32>) -> i64? {
+        var best: i64? = none
+        var most: usize = 0
+        for (region, count) in self.region_ready {
+            if count > most and not busy.contains(region) {
+                best = some(region)
+                most = count
+            }
+        }
+        return best
+    }
+
+    // Takes every ready write of the region at `region`, in order, with its save generation.
+    fn take_region_with_gens(mut self, region: i64) -> (List<(ChunkPos, List<u8>?)>, List<u64>) {
+        let region_x = i32.wrap(region)
+        let region_z = i32.wrap(region >> 32)
         var go = List<(ChunkPos, List<u8>?)>()
         var gens = List<u64>()
         var wait = List<(ChunkPos, List<u8>?)>()
@@ -548,8 +576,7 @@ impl PendingWrites {
                 wait.push(w)
             }
         }
-        let taken_rkey = chunk_key(region_x, region_z)
-        _ = self.region_ready.remove(taken_rkey)
+        _ = self.region_ready.remove(region)
         self.refresh_max_reg_ready()
         go.reverse()
         gens.reverse()
@@ -660,7 +687,7 @@ impl PendingWrites {
         }
         self.ready.insert(key, now)
         self.ready_byte_count += size
-        let rkey = chunk_key(i32.wrap(key) >> 5, i32.wrap(key >> 32) >> 5)
+        let rkey = region_key(key)
         let rc = (self.region_ready.get(rkey) ?? 0usize) + 1usize
         self.region_ready.insert(rkey, rc)
         if rc > self.max_reg_ready {
@@ -675,7 +702,7 @@ impl PendingWrites {
     }
 
     fn dec_region_ready(mut self, key: i64) {
-        let rkey = chunk_key(i32.wrap(key) >> 5, i32.wrap(key >> 32) >> 5)
+        let rkey = region_key(key)
         let old = self.region_ready.get(rkey) ?? 0usize
         if old <= 1usize {
             _ = self.region_ready.remove(rkey)
@@ -898,6 +925,9 @@ pub struct SavedChunk {
     /// as vanilla takes it to `INITIALIZE_LIGHT` (CAL-901), with what it saves, part-way, at
     /// `minecraft:initialize_light`.
     pub init_only: bool = false
+    /// What it was made again below zero with, where it was and is held decorated and no further, to be
+    /// saved with it (CAL-3251).
+    pub below_zero: Shared<Retrogen>? = none
     pub part_way: Shared<ChunkData>? = none
     /// Which of the generator's hand-overs of chunks decorated and no further it's from, counted
     /// from 1, which what lets go of it tells the generator; 0 for one not handed over so (CAL-2884).
@@ -964,6 +994,9 @@ pub struct Whole {
     pub chunk: Shared<Chunk>
     pub rest: PackedRest
     pub last_update: i64 = 0
+    /// When this was taken of the chunk, where that's known: a storage provider's store saves it over no
+    /// newer one (CAL-3281).
+    pub taken: Instant? = none
     pub inhabited: i64 = 0
     pub spawn_due: bool = false
     /// What its upgrade from before 1.13 has still to do, when it hasn't started to tick (CAL-74).
@@ -976,6 +1009,8 @@ pub struct Whole {
     pub part_way: Shared<ChunkData>? = none
     /// Whether this whole chunk is held at `minecraft:initialize_light` (lazy `part_way`).
     pub init_only: bool = false
+    /// What it was made again below zero with, where it was and is held so (CAL-3251).
+    pub below_zero: Shared<Retrogen>? = none
     /// Which of the generator's hand-overs it's from, `SavedChunk.handed` (CAL-2884).
     pub handed: u64 = 0
     /// Optional shared base block-entity map and lightweight per-tick patches materialized on the
@@ -998,7 +1033,7 @@ impl HeldSave {
     fn as_stored(self, pos: ChunkPos, sections: bool, cache: mut SaveCache) -> Stored? {
         let w = self.whole.copy()
         let context = self.context.copy()
-        let data = saved_data(context.value, pos, w.chunk.value, w.unpacked_rest(), none, false, w.last_update, w.inhabited, w.spawn_due, w.part_way.copy(), w.init_only)
+        let data = saved_data(context.value, pos, w.chunk.value, w.unpacked_rest(), none, false, w.last_update, w.inhabited, w.spawn_due, w.part_way.copy(), w.init_only, w.below_zero.copy())
         if sections {
             let ok(state) = data.write_sections_cached(context.value.format, mut cache) else return none
             return some(pending_read(encode(join_chunk_sections(state), Compression.Stored)))
@@ -1112,7 +1147,7 @@ impl Whole {
     pub fn plugin_nbt(self, context: ChunkContext, pos: ChunkPos, light: own LightData?) -> List<u8>? {
         let lit = light != none
         let shared: Shared<LightData>? = if let data = light { some(Shared(data)) } else { none }
-        let data = saved_data(context, pos, self.chunk.value, self.unpacked_rest(), shared, lit, self.last_update, self.inhabited, self.spawn_due, self.part_way.copy(), self.init_only)
+        let data = saved_data(context, pos, self.chunk.value, self.unpacked_rest(), shared, lit, self.last_update, self.inhabited, self.spawn_due, self.part_way.copy(), self.init_only, self.below_zero.copy())
         var bytes = List<u8>()
         if let err(_) = data.write_bytes(context.format, mut bytes) { return none }
         return some(bytes)
@@ -1421,9 +1456,11 @@ pub fn generated(chunk: own Chunk, rest: own ChunkRest, light: LightStates, sect
 /// which vanilla takes to `INITIALIZE_LIGHT` (CAL-901): `generated`'s, made by the generator and
 /// not on the disk, with what it saves part-way, at `minecraft:initialize_light`.
 pub fn decorated_saved(context: ChunkContext, light: LightStates, p: own Parked) -> SavedChunk {
+    let below_zero = p.made.below_zero.copy()
     let (chunk, rest) = decorated_chunk(context.table, p)
     var saved = generated(chunk, rest, light, context.sections)
     saved.init_only = true
+    if let r = below_zero { saved.below_zero = some(Shared(r)) }
     return saved
 }
 
@@ -1431,9 +1468,11 @@ fn decorated_saved_with_lut(context: ChunkContext, light: LightStates, p: own Pa
     if lut.len() < 65536usize {
         lut = [255u8; 65536]
     }
+    let below_zero = p.made.below_zero.copy()
     let (chunk, rest) = decorated_chunk_with_lut(context.table, p, mut lut)
     var saved = generated(chunk, rest, light, context.sections)
     saved.init_only = true
+    if let r = below_zero { saved.below_zero = some(Shared(r)) }
     return saved
 }
 
@@ -2180,14 +2219,17 @@ pub enum Ask {
     Batched(u64)
     /// The store has those of the batches up to the one numbered so, but for those of the chunks given.
     Stored(u64, List<ChunkPos>)
-    /// A store has ended, so nothing takes them to the store any more.
-    StoreLost
+    /// Gives back some of those the store didn't take, where it's time to, for a later batch (CAL-3187).
+    Again(Sender<List<(i64, Whole)>>)
     // A save encoded, with the place it was asked in among saves, its save generation, and its
     // bytes (none if encoding failed).
     Saved(ChunkPos, u64, u64, List<u8>?)
     SavePoint
     Bulk(bool)
     Trim
+    // The server stops, and `Close` comes once every save has been asked: what's held is written with it
+    // (CAL-1914).
+    Stopping
     Close
     /// Every chunk being saved written once it's encoded, then `true` sent back, for a hot
     /// restart, whose new process reads the region files next (CAL-909).
@@ -2309,6 +2351,8 @@ pub struct ChunkWorkerBarrier {
     workers: usize
     remaining: usize
     generator: GenFenceCancel? = none
+    // The server's thread waits for the workers while it has this.
+    rush: Rush? = none
 }
 
 @handle
@@ -2700,6 +2744,8 @@ pub struct IoState {
     // The chunks being encoded to save, with how many saves of each are, and the reads that wait
     // for them, in the order they were asked.
     encoding: Map<i64, u32> = Map<i64, u32>()
+    // How many chunks of each region are among them, so a stop writes a region once none is (CAL-1914).
+    encoding_regions: Map<i64, u32> = Map<i64, u32>()
     readers_out: usize = 0
     registry_probe: (u64, u64)? = none
     worker_fence: (u64, usize, usize, WorkerFence)? = none
@@ -2727,6 +2773,7 @@ pub struct IoState {
     // The looks at chunks' saved starts that wait for a chunk being encoded, in the order they were
     // asked, as vanilla's `scanChunk` reads a chunk's pending write (CAL-1190).
     held_starts: List<(ChunkPos, Sender<Scanned>)> = List<(ChunkPos, Sender<Scanned>)>()
+    stopping: bool = false
     close_asked: bool = false
     pub closed: bool = false
     save_pressured: bool = false
@@ -2748,6 +2795,10 @@ pub struct IoState {
     // succeeds), plus whether the last region sync failed (CAL-1761).
     write_seq: u64 = 0
     save_seq: Map<u64, (u64, u64)> = Map<u64, (u64, u64)>()
+    // When each save out to be encoded was taken, by its number, and each held to be written, for a store
+    // that is told (CAL-3281).
+    save_times: Map<u64, Instant> = Map<u64, Instant>()
+    write_times: Map<i64, Instant> = Map<i64, Instant>()
     latest_save: Map<i64, u64> = Map<i64, u64>()
     write_gens: Map<i64, u64> = Map<i64, u64>()
     failed_writes: Map<i64, u64> = Map<i64, u64>()
@@ -2797,7 +2848,7 @@ fn is_read_ask(ask: Ask) -> bool {
 
 fn is_barrier_ask(ask: Ask) -> bool {
     return match ask {
-        Ask.SavePoint | Ask.Seal(_) | Ask.Unseal | Ask.Flush(_) | Ask.FlushReady(_) | Ask.FlushAt(_, _) | Ask.FlushUpTo(_, _) | Ask.Sync(_) | Ask.SyncReady(_) | Ask.Close | Ask.Gate | Ask.Durable(_) | Ask.Failed(_) | Ask.StopDurable(_) | Ask.FenceWorkers(_, _, _, _) | Ask.Stall(_) | Ask.Bulk(_) | Ask.ProbeRegistry(_, _) | Ask.Trim | Ask.Retire(_, _) => true,
+        Ask.SavePoint | Ask.Seal(_) | Ask.Unseal | Ask.Flush(_) | Ask.FlushReady(_) | Ask.FlushAt(_, _) | Ask.FlushUpTo(_, _) | Ask.Sync(_) | Ask.SyncReady(_) | Ask.Stopping | Ask.Close | Ask.Gate | Ask.Durable(_) | Ask.Failed(_) | Ask.StopDurable(_) | Ask.FenceWorkers(_, _, _, _) | Ask.Stall(_) | Ask.Bulk(_) | Ask.ProbeRegistry(_, _) | Ask.Trim | Ask.Retire(_, _) => true,
         _ => false,
     }
 }
@@ -2922,7 +2973,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
         got = asks.next()
     }
     if got == none {
-        if not s.sealed and not s.close_asked and s.writes.ready_len() > 0 {
+        if not s.sealed and not s.close_asked and not s.waits_for_stop() and s.writes.ready_len() > 0 {
             if not s.deterministic_saves {
                 // A provider's go together, as each call to it syncs its journal once, so they wait for
                 // the saves still being encoded. A read that waits for one of those isn't held up: the
@@ -3035,6 +3086,10 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
         },
         Ask.Unstored(pos, save, gone, ready) => s.keep_unstored(pos, save, gone, ready),
         Ask.Batched(batch) => s.unstored.batched(batch),
+        Ask.Again(to) => {
+            var reply = to
+            reply.send(s.saves_again())
+        },
         Ask.Stored(batch, refused) => {
             var finished = List<(i64, u64)>()
             for (k, save) in s.unstored.stored(batch, refused.map(|pos| chunk_key(pos.x, pos.z))) {
@@ -3042,10 +3097,6 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             }
             // The generator keeps what it knows of a finished chunk till it's told that it's saved.
             if not finished.is_empty() { s.gen.send(GenIn.Written(finished, [])) }
-            s.update_save_pressure()
-        },
-        Ask.StoreLost => {
-            s.unstored.lose_all()
             s.update_save_pressure()
         },
         Ask.Bulk(active) => {
@@ -3063,7 +3114,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 let key = chunk_key(pos.x, pos.z)
                 s.drop_late(key)
                 _ = s.recent_proto.remove(key)
-                s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
+                s.encodes(key)
                 s.update_save_pressure()
                 // One held decorated and no further is saved part-way, so a look at it
                 // waits for it to be written and reads it, as one parked (CAL-901).
@@ -3148,6 +3199,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                         }
                         // Written once the journal has a batch after its game time (CAL-1040).
                         let save_n = s.next_save(key, u64.wrap(whole.last_update) + 1)
+                        s.note_save_time(save_n, whole.taken)
                         s.saves.send(Work.Save(pos, save_n, whole, shared_light, deflate_level))
                         return true
                     } else {
@@ -3156,6 +3208,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 }
                 // Written once the journal has a batch after its game time (CAL-1040).
                 let save_n = s.next_save(key, u64.wrap(whole.last_update) + 1)
+                s.note_save_time(save_n, whole.taken)
                 let shared_light_out: Shared<LightData>? = match light {
                     some(l) => some(Shared(l)),
                     none => none,
@@ -3170,7 +3223,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 _ = s.recent.remove(key)
                 _ = s.recent_proto.remove(key)
                 s.recent_full_keys.remove(key)
-                s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
+                s.encodes(key)
                 s.update_save_pressure()
                 s.parking.insert(key)
                 s.asked_saves += 1
@@ -3186,7 +3239,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 _ = s.recent.remove(key)
                 _ = s.recent_proto.remove(key)
                 s.recent_full_keys.remove(key)
-                s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
+                s.encodes(key)
                 s.update_save_pressure()
                 s.parking.insert(key)
                 s.asked_saves += 1
@@ -3202,7 +3255,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 _ = s.recent.remove(key)
                 _ = s.recent_proto.remove(key)
                 s.recent_full_keys.remove(key)
-                s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
+                s.encodes(key)
                 s.update_save_pressure()
                 s.parking.insert(key)
                 s.asked_saves += 1
@@ -3245,6 +3298,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
         Ask.Saved(pos, n, gen, bytes) => {
             let key = chunk_key(pos.x, pos.z)
             let save = s.save_seq.remove(n)
+            let taken = s.save_times.remove(n)
             // A save its starts' pieces were put in isn't a save of its own, nor its failure a
             // save's: one they couldn't be put in is still as it was (CAL-2554).
             let patched = s.patch_seqs.remove(n)
@@ -3262,7 +3316,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                         }
                         saved_gen
                     } else { s.next_gen() }
-                    s.write_gen_io(pos, some(b), gen, ig)
+                    s.write_gen_io(pos, some(b), gen, ig, taken)
                     s.written.insert(key, n)
                     s.written_gen.insert(key, gen)
                     if gen == 0 {
@@ -3305,7 +3359,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             }
             let left = (s.encoding.get(key) ?? 1) - 1
             if left == 0 {
-                _ = s.encoding.remove(key)
+                s.encoded(key)
                 _ = s.latest_save.remove(key)
                 _ = s.written.remove(key)
                 _ = s.written_gen.remove(key)
@@ -3376,6 +3430,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 s.saves.send(Work.Retire)
             }
         },
+        Ask.Stopping => s.stopping = true,
         Ask.Close => {
             s.recent.clear()
             s.recent_order.clear()
@@ -3846,6 +3901,12 @@ impl IoState {
         return self.asked_saves
     }
 
+    // The save numbered `n` was taken at `taken`. A region file's only saves are this thread's, in order.
+    fn note_save_time(mut self, n: u64, taken: Instant?) {
+        let when = taken else return
+        if not self.storage.is_anvil() { self.save_times.insert(n, when) }
+    }
+
     fn record_failed(mut self, key: i64, gen: u64) {
         let g = if gen == 0 { 1u64 } else { gen }
         if (self.failed_writes.get(key) ?? 0) < g {
@@ -3866,7 +3927,7 @@ impl IoState {
         self.write_gen_io(pos, bytes, gen, io_gen)
     }
 
-    fn write_gen_io(mut self, pos: ChunkPos, bytes: own List<u8>?, gen: u64, io_gen: u64) {
+    fn write_gen_io(mut self, pos: ChunkPos, bytes: own List<u8>?, gen: u64, io_gen: u64, taken: Instant? = none) {
         if self.closed {
             return
         }
@@ -3881,6 +3942,7 @@ impl IoState {
         }
         let prev_gen = self.writes.gen_of(key)
         _ = self.writes.put_gen(pos, bytes, gen, self.now_ns())
+        if let when = taken { self.write_times.insert(key, when) } else { _ = self.write_times.remove(key) }
         self.write_gens.insert(key, io_gen)
         if gen == 0 and prev_gen > 0 and prev_gen != PATCH_GEN {
             if let (_, pgen) = self.latest_park.get(key) {
@@ -3904,9 +3966,40 @@ impl IoState {
         return self.holding() or self.inbox_reads > 0 or self.deferred_reads > 0
     }
 
+    // One more save of the chunk at `key` is being encoded.
+    fn encodes(mut self, key: i64) {
+        let before = self.encoding.get(key) ?? 0
+        self.encoding.insert(key, before + 1)
+        if before == 0 {
+            let region = region_key(key)
+            self.encoding_regions.insert(region, (self.encoding_regions.get(region) ?? 0) + 1)
+        }
+    }
+
+    // No save of the chunk at `key` is being encoded any more.
+    fn encoded(mut self, key: i64) {
+        if self.encoding.remove(key) == none { return }
+        let region = region_key(key)
+        let left = (self.encoding_regions.get(region) ?? 1) - 1
+        if left == 0 {
+            _ = self.encoding_regions.remove(region)
+        } else {
+            self.encoding_regions.insert(region, left)
+        }
+    }
+
+    // Whether what's held waits as the server stops, for the generator to have saved what it keeps and
+    // then for the last saves, so a region file isn't written, and synced, with every few of its chunks
+    // (CAL-1914). The rescue journal has it meanwhile. Without one it's written as it comes, as while the
+    // server runs, and so is what's past `WRITE_HELD_BYTES`.
+    fn waits_for_stop(self) -> bool {
+        return self.stopping and not self.close_asked and not self.deterministic_saves and self.storage.is_anvil() and self.writes.gated() and self.writes.ready_bytes() < WRITE_HELD_BYTES
+    }
+
     // Whether what may go is written before the next ask, by `writes_first_due` (CAL-1750,
-    // CAL-1796). During a clean stop (`close_asked`), overlaps full-region writes with saver
-    // encoding once a region-sized batch accumulates (CAL-1791).
+    // CAL-1796). During a clean stop (`close_asked`), overlaps region writes with saver encoding
+    // (CAL-1791), each region once none of its chunks is being encoded (CAL-1914). A provider's go
+    // once enough are ready.
     pub fn writes_first(self) -> bool {
         let ready = self.writes.ready_len()
         if ready == 0 {
@@ -3915,7 +4008,15 @@ impl IoState {
         if self.deterministic_saves {
             return not self.close_asked and (self.writes.waited(self.now_ns()) ?? 0) >= SAVE_POINT_WAIT_NS
         }
+        if self.waits_for_stop() {
+            // The generator's drain waits for them all: they go as at the close, while others are encoded,
+            // but not while the journal's behind with some, or their regions are written again after.
+            return not self.flushes.is_empty() and self.writes.len() == ready and self.writes.whole_region(self.encoding_regions) != none
+        }
         if self.close_asked {
+            if self.storage.is_anvil() {
+                return self.writes.ready_bytes() >= WRITE_HELD_BYTES or self.writes.whole_region(self.encoding_regions) != none
+            }
             return ready >= CLOSE_WRITE_BATCH or self.writes.ready_bytes() >= CLOSE_WRITE_BYTES
         }
         if self.bulk {
@@ -3979,6 +4080,7 @@ impl IoState {
         if self.writes.has(key) {
             self.writes.remove(key, self.now_ns())
             _ = self.write_gens.remove(key)
+            _ = self.write_times.remove(key)
         }
         if let a = self.away.remove(key) {
             for gen in a.gens { self.gen.send(GenIn.Superseded(key, gen, false)) }
@@ -3992,6 +4094,19 @@ impl IoState {
     // have yet.
     fn newest_unstored(self, key: i64) -> bool {
         return self.unstored.saves.contains(key) and not self.writes.has(key) and not self.away.contains(key) and not self.parking.contains(key)
+    }
+
+    // Some of the finished chunks' saves that the store didn't take, where it's time to hand them over
+    // again. One of a half-made chunk stays, as worldgen may be saving it anew.
+    fn saves_again(mut self) -> List<(i64, Whole)> {
+        if self.closed or not self.unstored.due_again() { return [] }
+        var except = Set<i64>()
+        for (key, save) in self.unstored.saves {
+            if save.what.whole.half_made() or not self.newest_unstored(key) { except.insert(key) }
+        }
+        var out = List<(i64, Whole)>()
+        for (key, save) in self.unstored.go_again(except) { out.push((key, save.whole.copy())) }
+        return out
     }
 
     // What `unstored` has of the chunk at `pos`, as its store will give it.
@@ -4146,6 +4261,7 @@ impl IoState {
         self.kept.insert(key)
         _ = self.failed_writes.remove(key)
         _ = self.write_gens.remove(key)
+        _ = self.write_times.remove(key)
         self.parking.remove(key)
         self.recent_full_keys.remove(key)
         _ = self.recent_proto.remove(key)
@@ -4360,8 +4476,8 @@ impl IoState {
             }
             return
         }
-        if self.close_asked {
-            let (taken, gens) = self.writes.take_ready_region_with_gens(true)
+        if self.close_asked or self.waits_for_stop() {
+            let (taken, gens) = if let region = self.writes.whole_region(self.encoding_regions) { self.writes.take_region_with_gens(region) } else { self.writes.take_ready_region_with_gens(true) }
             if not taken.is_empty() {
                 self.flush_batch(taken, gens)
             }
@@ -4447,16 +4563,18 @@ impl IoState {
             return
         }
         var batch_io_gens = List<u64>()
+        var times = List<(ChunkPos, Instant)>()
         for (pos, _) in outgoing {
             let key = chunk_key(pos.x, pos.z)
             batch_io_gens.push(self.write_gens.remove(key) ?? 0)
+            if let when = self.write_times.remove(key) { times.push((pos, when)) }
             // What's parked and not being saved again is on the disk after this (CAL-114).
             if not self.encoding.contains(key) {
                 self.parking.remove(key)
             }
         }
         var logged = List<Entry>()
-        let (ok_keys, failed_keys) = write_out_result(mut self.storage, outgoing, ordered_gens, batch_io_gens, mut self.gen, self.report, mut self.failed_writes, mut logged, self.deterministic_saves)
+        let (ok_keys, failed_keys) = write_out_result(mut self.storage, outgoing, ordered_gens, batch_io_gens, mut self.gen, self.report, mut self.failed_writes, mut logged, self.deterministic_saves, times)
         self.tell(logged)
         self.note_written(ok_keys, failed_keys)
     }
@@ -4494,6 +4612,7 @@ impl IoState {
             let bytes = Shared(held ?? List<u8>())
             var answers_for = if let before = self.away.remove(key) { before.gens } else { List<u64>() }
             answers_for.push(gens[i])
+            _ = self.write_times.remove(key)
             i += 1
             self.handed += 1
             self.away.insert(key, AwaySave { pos: pos, bytes: bytes.copy(), number: self.handed, gens: answers_for, io_gen: self.write_gens.remove(key) ?? 0 })
@@ -4741,7 +4860,7 @@ impl IoState {
         if from == 0 {
             self.parking.insert(key)
         }
-        self.encoding.insert(key, (self.encoding.get(key) ?? 0) + 1)
+        self.encodes(key)
         self.update_save_pressure()
         let n = self.next_save(key, need)
         self.patch_seqs.insert(n, from)
@@ -4772,7 +4891,7 @@ impl IoState {
         _ = self.recent_proto.remove(key)
         self.recent_full_keys.remove(key)
         self.parking.insert(key)
-        self.encoding.insert(key, (self.encoding.get(key) ?? 0) + 1)
+        self.encodes(key)
         self.update_save_pressure()
         let n = self.next_save(key, 0)
         self.latest_park.insert(key, (n, gen))
@@ -4808,10 +4927,13 @@ impl IoState {
             let now = self.now_ns()
             self.writes.need_at_least(key, need)
             _ = self.writes.put_gen(pos, some(bytes), gen, now)
+            // It has more than the save it's made of, so it's saved whatever the store has.
+            _ = self.write_times.remove(key)
         } else {
             let now = self.now_ns()
             self.writes.need_at_least(key, need)
             _ = self.writes.put_gen(pos, some(bytes), PATCH_GEN, now)
+            _ = self.write_times.remove(key)
             self.write_gens.insert(key, io_gen)
         }
         self.written.insert(key, n)
@@ -5184,14 +5306,14 @@ fn byte_count(bytes: List<u8>?) -> usize {
 // Each entry carries its save generation so the generator never lets an older flush acknowledge a
 // newer parked save (CAL-1879), and its monotonic IO write generation so an older held write never
 // clears a newer unresolved write failure (CAL-1761).
-fn write_out_result(storage: mut RecordStore, writes: own List<(ChunkPos, List<u8>?)>, gens: List<u64>, io_gens: List<u64>, gen: mut Sender<GenIn>, report: IoReport?, failed_writes: mut Map<i64, u64>, logged: mut List<Entry>, deterministic_saves: bool = false) -> (List<(i64, u64)>, List<i64>) {
+fn write_out_result(storage: mut RecordStore, writes: own List<(ChunkPos, List<u8>?)>, gens: List<u64>, io_gens: List<u64>, gen: mut Sender<GenIn>, report: IoReport?, failed_writes: mut Map<i64, u64>, logged: mut List<Entry>, deterministic_saves: bool = false, times: List<(ChunkPos, Instant)> = []) -> (List<(i64, u64)>, List<i64>) {
     let now = if deterministic_saves { 0 } else { i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000) }
     var places = List<ChunkPos>()
     places.reserve(writes.len())
     for i in 0..writes.len() {
         places.push(writes[i].0)
     }
-    let result = storage.write_owned(writes, now, mut logged)
+    let result = storage.write_owned(writes, now, mut logged, times)
     return tell_written(mut storage, places, gens, io_gens, result, mut gen, report, mut failed_writes, mut logged, false)
 }
 
@@ -5850,10 +5972,10 @@ fn saved_job(job: own SaveJob) -> (List<u8>?, SaveCache) {
     let SaveJob { context: shared, pos: pos, whole: whole, light: light, cache: given, section_saves: sections, deflate_level: deflate_level } = job
     var cache = given
     encode_test(shared.value, pos)
-    let data = if whole.part_way == none and not sections {
-        saved_data_packed(shared.value, pos, whole.chunk.value, whole.resolved_rest(), whole.upgrade, light, whole.light_on, whole.last_update, whole.inhabited, whole.spawn_due, whole.init_only)
+    let data = if whole.part_way == none {
+        saved_data_packed(shared.value, pos, whole.chunk.value, whole.resolved_rest(), whole.upgrade, light, whole.light_on, whole.last_update, whole.inhabited, whole.spawn_due, whole.init_only, whole.below_zero.copy())
     } else {
-        saved_data(shared.value, pos, whole.chunk.value, whole.unpacked_rest(), light, whole.light_on, whole.last_update, whole.inhabited, whole.spawn_due, whole.part_way.copy(), whole.init_only)
+        saved_data(shared.value, pos, whole.chunk.value, whole.unpacked_rest(), light, whole.light_on, whole.last_update, whole.inhabited, whole.spawn_due, whole.part_way.copy(), whole.init_only, whole.below_zero.copy())
     }
     let bytes = encode_save(shared.value, data, mut cache, sections, deflate_level)
     return (bytes, cache)
@@ -6270,11 +6392,11 @@ pub fn journal_bytes(context: ChunkContext, pos: ChunkPos, whole: Whole) -> List
 }
 
 pub fn journal_bytes_cached(context: ChunkContext, pos: ChunkPos, whole: Whole, cache: mut SaveCache) -> List<u8>? {
-    return saved_bytes_cached(context, pos, whole.chunk.value, whole.unpacked_rest(), none, false, whole.last_update, whole.inhabited, whole.spawn_due, whole.part_way.copy(), whole.init_only, mut cache)
+    return saved_bytes_cached(context, pos, whole.chunk.value, whole.unpacked_rest(), none, false, whole.last_update, whole.inhabited, whole.spawn_due, whole.part_way.copy(), whole.init_only, whole.below_zero.copy(), mut cache)
 }
 
 pub fn journal_sections_cached(context: ChunkContext, pos: ChunkPos, whole: Whole, cache: mut SaveCache) -> SectionState ! ChunkError {
-    let data = saved_data(context, pos, whole.chunk.value, whole.unpacked_rest(), none, false, whole.last_update, whole.inhabited, whole.spawn_due, whole.part_way.copy(), whole.init_only)
+    let data = saved_data(context, pos, whole.chunk.value, whole.unpacked_rest(), none, false, whole.last_update, whole.inhabited, whole.spawn_due, whole.part_way.copy(), whole.init_only, whole.below_zero.copy())
     return try data.write_sections_cached(context.format, mut cache)
 }
 
@@ -6284,19 +6406,24 @@ pub fn saved_bytes(context: ChunkContext, pos: ChunkPos, chunk: Chunk, rest: own
         some(l) => some(Shared(l)),
         none => none,
     }
-    return saved_bytes_cached(context, pos, chunk, rest, sl, light_on, last_update, inhabited, spawn_due, part_way, false, mut cache)
+    return saved_bytes_cached(context, pos, chunk, rest, sl, light_on, last_update, inhabited, spawn_due, part_way, false, none, mut cache)
 }
 
-fn saved_bytes_cached(context: ChunkContext, pos: ChunkPos, chunk: Chunk, rest: own ChunkRest, light: own Shared<LightData>?, light_on: bool, last_update: i64, inhabited: i64, spawn_due: bool, part_way: own Shared<ChunkData>?, init_only: bool, cache: mut SaveCache) -> List<u8>? {
-    let data = saved_data(context, pos, chunk, rest, light, light_on, last_update, inhabited, spawn_due, part_way, init_only)
+fn saved_bytes_cached(context: ChunkContext, pos: ChunkPos, chunk: Chunk, rest: own ChunkRest, light: own Shared<LightData>?, light_on: bool, last_update: i64, inhabited: i64, spawn_due: bool, part_way: own Shared<ChunkData>?, init_only: bool, below_zero: own Shared<Retrogen>?, cache: mut SaveCache) -> List<u8>? {
+    let data = saved_data(context, pos, chunk, rest, light, light_on, last_update, inhabited, spawn_due, part_way, init_only, below_zero)
     return encoded_cached(context, data, mut cache)
 }
 
-fn saved_data_packed(context: ChunkContext, pos: ChunkPos, chunk: Chunk, packed_rest: own PackedRest, chunk_upgrade: own Upgrade?, light: own Shared<LightData>?, light_on: bool, last_update: i64, inhabited: i64, spawn_due: bool, init_only: bool) -> ChunkData {
+fn saved_data_packed(context: ChunkContext, pos: ChunkPos, chunk: Chunk, packed_rest: own PackedRest, chunk_upgrade: own Upgrade?, light: own Shared<LightData>?, light_on: bool, last_update: i64, inhabited: i64, spawn_due: bool, init_only: bool, below_zero: own Shared<Retrogen>?) -> ChunkData {
     let count = usize.wrap(context.sections) + 2
     if init_only {
         var data = ChunkData.generated_for_save_packed(context.format, pos, chunk, packed_rest, chunk_upgrade)
         data.status = context.format.init_light_status()
+        // One made again below zero says so till it's at its target, or it would get a new chunk's mobs
+        // once it's read back and finished (CAL-3251).
+        if let r = below_zero {
+            if data.status < r.value.target_status { data.retrogen = some(r.value.copy()) }
+        }
         data.preserve_biome_palette = true
         if let sl = light {
             data.add_light(per_section(sl.value.sky_mask, sl.value.sky, count), per_section(sl.value.block_mask, sl.value.block, count))
@@ -6321,7 +6448,7 @@ fn saved_data_packed(context: ChunkContext, pos: ChunkPos, chunk: Chunk, packed_
     return data
 }
 
-fn saved_data(context: ChunkContext, pos: ChunkPos, chunk: Chunk, rest: own ChunkRest, light: own Shared<LightData>?, light_on: bool, last_update: i64, inhabited: i64, spawn_due: bool, part_way: own Shared<ChunkData>?, init_only: bool) -> ChunkData {
+fn saved_data(context: ChunkContext, pos: ChunkPos, chunk: Chunk, rest: own ChunkRest, light: own Shared<LightData>?, light_on: bool, last_update: i64, inhabited: i64, spawn_due: bool, part_way: own Shared<ChunkData>?, init_only: bool, below_zero: own Shared<Retrogen>?) -> ChunkData {
     let count = usize.wrap(context.sections) + 2
     if let p = part_way {
         var data = p.value.copy()
@@ -6336,6 +6463,11 @@ fn saved_data(context: ChunkContext, pos: ChunkPos, chunk: Chunk, rest: own Chun
     if init_only {
         var data = ChunkData.generated_for_save(context.format, pos, chunk, rest)
         data.status = context.format.init_light_status()
+        // One made again below zero says so till it's at its target, or it would get a new chunk's mobs
+        // once it's read back and finished (CAL-3251).
+        if let r = below_zero {
+            if data.status < r.value.target_status { data.retrogen = some(r.value.copy()) }
+        }
         data.preserve_biome_palette = true
         if let sl = light {
             data.add_light(per_section(sl.value.sky_mask, sl.value.sky, count), per_section(sl.value.block_mask, sl.value.block, count))
@@ -6362,15 +6494,18 @@ fn saved_data(context: ChunkContext, pos: ChunkPos, chunk: Chunk, rest: own Chun
 
 fn encode_save(context: ChunkContext, data: own ChunkData, cache: mut SaveCache, sections: bool, deflate_level: u32? = none) -> List<u8>? {
     if not sections { return encoded_cached(context, data, mut cache, deflate_level) }
-    let state = match data.write_sections_cached(context.format, mut cache) {
-        ok(s) => s,
-        err(_) => return none,
+    var payload = cache.take_payload()
+    var meta = cache.take_encoded()
+    let failed = match data.write_section_snapshot_cached(context.format, mut payload, mut meta, mut cache) {
+        ok => false,
+        err(_) => true,
     }
-    let bytes = match state.encode_snapshot() {
-        ok(b) => b,
-        err(_) => return none,
+    cache.put_encoded(meta)
+    if failed or payload.len() > MAX_SECTION_PAYLOAD {
+        cache.put_payload(payload)
+        return none
     }
-    return some(bytes)
+    return some(payload)
 }
 
 fn encoded_cached(context: ChunkContext, data: own ChunkData, cache: mut SaveCache, deflate_level: u32? = none) -> List<u8>? {
@@ -6485,6 +6620,9 @@ enum GenIn {
     Presence(i64, List<u64>)
     // Marks a region key as touched before any save/write hits disk so `absent_regions` never skips PEEK.
     TouchRegion(i64)
+    // The server stops, and `Close` comes once its chunks are handed over: no more jobs go out
+    // (CAL-1914).
+    Stopping
     // The server stops: once no chunk's out, what the scheduler keeps part-way is saved, and the
     // IO thread closes the region files after it (CAL-114).
     Close
@@ -6675,13 +6813,15 @@ struct GenWorker {
     to_io: Sender<Ask>
     worker_cache: bool = false
     bg_priority: bool = false
+    // The room it leaves the tick thread before each job, none where there's no limit to leave it in.
+    room: CpuRoom? = none
 }
 
 impl Task for GenWorker {
     fn run(own self) {
         thread_name("Worldgen")
         restore_full_affinity()
-        let GenWorker { worker: worker, tasks: taken, out: sender, to_io: io, worker_cache: worker_cache, bg_priority: bg_priority } = self
+        let GenWorker { worker: worker, tasks: taken, out: sender, to_io: io, worker_cache: worker_cache, bg_priority: bg_priority, room: given_room } = self
         if bg_priority {
             set_bg_worker_priority(5)
         }
@@ -6702,6 +6842,8 @@ impl Task for GenWorker {
         // A job's panic is contained (CAL-1046).
         var budget = Budget.new(Site.ChunkGen)
         var jobs_since_carve_clear: usize = 0
+        var room = given_room
+        var last_took: u64 = 0
         loop {
             var next: GenGiven? = none
             if held.is_empty() {
@@ -6796,6 +6938,21 @@ impl Task for GenWorker {
                     var finished_batch = List<(i32, i32, SavedChunk, u64, List<Entry>)>()
                     var ran_count: usize = 0
                     while not jobs.is_empty() {
+                        // Under a processor limit, the tick thread's room goes first (CAL-3106).
+                        // What's made isn't held back with the next.
+                        if let r = mut room {
+                            if r.full() {
+                                if not made_batch.is_empty() {
+                                    out.send(GenIn.MadeBatch(epoch, made_batch))
+                                    made_batch = List<(Made, u64)>()
+                                }
+                                if not finished_batch.is_empty() {
+                                    send_finished_batch(mut out, epoch, finished_batch)
+                                    finished_batch = List<(i32, i32, SavedChunk, u64, List<Entry>)>()
+                                }
+                                r.wait(last_took)
+                            }
+                        }
                         let job = jobs.remove(0)
                         ran_count += 1
                         // How long it takes is only told, for `--stage-times`: nothing made
@@ -6845,6 +7002,7 @@ impl Task for GenWorker {
                             let elapsed = unsafe { Instant.now() }.nanos_since(began)
                             made_batch.push((result, elapsed))
                         }
+                        last_took = unsafe { Instant.now() }.nanos_since(began)
                     }
                     if not made_batch.is_empty() {
                         out.send(GenIn.MadeBatch(epoch, made_batch))
@@ -7018,6 +7176,7 @@ struct GenThread {
     init_tx: Sender<bool>
     dispatch_tx: Sender<u8>?
     start_hold: Receiver<bool>?
+    room: CpuRoom?
 }
 
 pub const GEN_WAIT_ENTER: u8 = 0
@@ -7206,6 +7365,13 @@ fn retry_failed_parks(s: mut GenState, out: mut GenOut, on_close: bool, now: u64
     return sent
 }
 
+// Has the IO thread write what the generator has asked it to save, for the drain to end.
+fn flush_drain(s: mut GenState) {
+    s.drain_flushed = s.next_park_gen
+    let rx = Receiver<bool>()
+    s.to_io.send(Ask.Flush(rx.sender()))
+}
+
 fn can_settle(s: GenState) -> bool {
     return not s.closing and s.asked.is_empty() and s.spawn == none and not s.spawn_wanted and s.protos.is_empty() and s.protos_now.is_empty()
 }
@@ -7285,6 +7451,8 @@ struct GenState {
     registry_fence: GenRegistryFence? = none
     live_terrain: bool = false
     worker_cache: bool = false
+    // What its workers leave the tick thread room by, as `GenWorker.room`.
+    room: CpuRoom? = none
     terrain_workers: List<Thread> = []
     paused: bool = false
     pause_ack: Sender<bool>? = none
@@ -7403,8 +7571,11 @@ struct GenState {
     // which a new scheduler knows as full; and the chunks saved with their terrain alone, which
     // it decorates by rank, as if they'd been kept.
     renew_due: bool = false
+    stopping: bool = false
     closing: bool = false
     close_parked: bool = false
+    // The newest save asked of the IO thread as the drain last had it write what it holds (CAL-1914).
+    drain_flushed: u64 = 0
     close_sent: bool = false
     next_park_gen: u64 = 0
     parking: Map<i64, bool> = Map<i64, bool>()
@@ -7445,7 +7616,7 @@ struct GenState {
     // The chunks this run's generator parked as its thread settled (D683), which it carries on
     // from as from memory: their references aren't read back from those saves, as a park isn't a
     // save vanilla makes, and what's made doesn't change with when the thread settles (CAL-1334).
-    own_parked: Map<i64, bool> = Map<i64, bool>()
+    own_parked: ChunkBitset = ChunkBitset()
     // Whether the server records its input, so each chunk's first look is handed back for it,
     // and the chunks looked at (CAL-114).
     record_looks: bool = false
@@ -7941,7 +8112,7 @@ fn gen_in_needs_init(m: GenIn) -> bool {
     return match m {
         GenIn.TicketLevel(_, _, _) => false,
         GenIn.FenceRegistry(_) | GenIn.CancelRegistry(_) | GenIn.RegistryProbed(_, _) => false,
-        GenIn.Written(_, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.Pregen(_, _) | GenIn.SavePressure(_) | GenIn.SaverCount(_) | GenIn.JoinUrgent(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Ended | GenIn.Drop(_, _) | GenIn.RefsSaved(_, _) | GenIn.InitOnly(_, _, _, _) | GenIn.Flush(_, _) | GenIn.Rest(_, _) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.TouchRegion(_) => false,
+        GenIn.Written(_, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.Pregen(_, _) | GenIn.SavePressure(_) | GenIn.SaverCount(_) | GenIn.JoinUrgent(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Stopping | GenIn.Close | GenIn.Ended | GenIn.Drop(_, _) | GenIn.RefsSaved(_, _) | GenIn.InitOnly(_, _, _, _) | GenIn.Flush(_, _) | GenIn.Rest(_, _) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.TouchRegion(_) => false,
         _ => true,
     }
 }
@@ -7950,10 +8121,11 @@ impl Task for GenThread {
     fn run(own self) {
         thread_name("Worldgen main")
         pin_coordinator_pcore()
-        let GenThread { setup: setup, context: context, inbox: taken, to_inbox: to_inbox, to_io: to_io, done: done, waker: waker, workers: count, cpus: cpus, stage_file: stage_file, record_looks: record_looks, late_left: late_left, templates: shared_templates, init_tx: init_tx, dispatch_tx: dispatch_tx, start_hold: start_hold } = self
+        let GenThread { setup: setup, context: context, inbox: taken, to_inbox: to_inbox, to_io: to_io, done: done, waker: waker, workers: count, cpus: cpus, stage_file: stage_file, record_looks: record_looks, late_left: late_left, templates: shared_templates, init_tx: init_tx, dispatch_tx: dispatch_tx, start_hold: start_hold, room: room } = self
         var inbox = taken
         var out = GenOut { done: done, waker: waker }
         var s = GenState { sched: none, to_tasks: none, to_io: to_io, workers: count.max(1), cpus: cpus, init_tx: some(init_tx), began: unsafe { Instant.now() }, stage_file: stage_file, stage_nanos: [0, 0, 0, 0, 0, 0], record_looks: record_looks, late_left: late_left, context: some(context) }
+        s.room = room
         s.live_terrain = setup.value.terrain_hook != none
         if let hook = setup.value.terrain_hook { s.worker_cache = hook.value.worker_cache() }
         // One setup, shared with what's made from it, not a copy each (CAL-1798).
@@ -8517,6 +8689,7 @@ impl GenOut {
                 self.maybe_finish_drain(mut s)
             },
             GenIn.Ended => {},
+            GenIn.Stopping => s.stopping = true,
             GenIn.Close => {
                 s.closing = true
                 self.let_go_now(mut s)
@@ -8771,7 +8944,7 @@ impl GenOut {
                     sched.peeked_old(x, z, saved, starts, old)
                     if is_full {
                         _ = s.own_terrain.remove(pk)
-                        _ = s.own_parked.remove(pk)
+                        s.own_parked.remove(pk)
                     } else if s.own_parked.contains(pk) {
                         if recorded and s.own_terrain.contains(pk) and refs != none {
                             if let stored = mut look_read {
@@ -9369,7 +9542,7 @@ impl GenOut {
             let batch = if (s.save_pressured and not bulk) or not s.urgent_wants.is_empty() { 1usize } else if not bulk and sched.proto_count() >= 384usize { 1usize } else if sched.ready() > gen_cap * 2 { if bulk and s.workers > 1 { 8usize } else { TERRAIN_BATCH } } else { 1usize }
             let task_cap = if bulk { gen_cap * 2 } else if s.save_pressured and s.join_urgent { 1usize.max(s.workers / 2) } else { s.workers * 2 }
             let save_throttled = s.save_pressured and not bulk and not urgent_gen
-            while s.tasks_out < task_cap and not s.renew_due and not s.closing and not s.paused and not resting and (not save_throttled or not s.urgent_wants.is_empty()) and s.withdrawals.is_empty() {
+            while s.tasks_out < task_cap and not s.renew_due and not s.stopping and not s.closing and not s.paused and not resting and (not save_throttled or not s.urgent_wants.is_empty()) and s.withdrawals.is_empty() {
                 let next_job = sched.next(urgent_only: save_throttled) else break
                 let job = with_card(mut s, sched, next_job)
                 let stage_q = job.stage_queue()
@@ -9564,7 +9737,7 @@ impl GenOut {
         s.want_queued.remove(fkey)
         s.want_full.remove(fkey)
         _ = s.own_terrain.remove(fkey)
-        _ = s.own_parked.remove(fkey)
+        s.own_parked.remove(fkey)
         if not s.bulk {
             s.finished_since_trim += 1
             if s.finished_since_trim >= 384usize {
@@ -10122,8 +10295,7 @@ impl GenOut {
             self.finish_drain(mut s)
             return
         }
-        let rx = Receiver<bool>()
-        s.to_io.send(Ask.Flush(rx.sender()))
+        flush_drain(mut s)
     }
 
     fn maybe_finish_drain(mut self, s: mut GenState) {
@@ -10132,13 +10304,14 @@ impl GenOut {
         }
         if not s.parked_failed.is_empty() {
             let now = unsafe { Instant.now() }.nanos_since(s.began)
-            if retry_failed_parks(mut s, mut self, true, now) {
-                let rx = Receiver<bool>()
-                s.to_io.send(Ask.Flush(rx.sender()))
-            }
+            _ = retry_failed_parks(mut s, mut self, true, now)
         }
         if s.parked_pending.is_empty() {
             self.finish_drain(mut s)
+        } else if s.next_park_gen != s.drain_flushed {
+            // One saved since, tried again or let go of by the server late, isn't in the last flush, and
+            // the IO thread holds it till one comes, or till the close, which waits for this (CAL-1914).
+            flush_drain(mut s)
         }
     }
 
@@ -10504,9 +10677,7 @@ fn init_gen_state(s: mut GenState, setup: own Shared<GenSetup>, shared_templates
                     sched.no_old_regions = s.no_old_regions.copy()
                     sched.cache_disk = false
                     sched.own_terrain = s.own_terrain.copy()
-                    for (k, _) in s.own_parked {
-                        sched.parked_start_keys.insert(k)
-                    }
+                    sched.parked_start_keys = s.own_parked.copy()
                     for (k, _) in s.full_unwritten {
                         sched.peeked(i32.wrap(k), i32.wrap(k >> 32), Saved.Full)
                     }
@@ -10613,7 +10784,7 @@ fn ensure_gen_workers(s: mut GenState, want: usize) {
             if let back = sender {
                 let bg_priority = s.workers >= 16usize
                 while spawned < target {
-                    let thread = unsafe { Thread.spawn(GenWorker { worker: shared.copy(), tasks: rx.share(), out: back.share(), to_io: s.to_io.share(), worker_cache: s.worker_cache, bg_priority: bg_priority }) }
+                    let thread = unsafe { Thread.spawn(GenWorker { worker: shared.copy(), tasks: rx.share(), out: back.share(), to_io: s.to_io.share(), worker_cache: s.worker_cache, bg_priority: bg_priority, room: if let r = s.room { some(r.share()) } else { none } }) }
                     if s.worker_cache { s.terrain_workers.push(thread) }
                     spawned += 1
                 }
@@ -10803,7 +10974,7 @@ fn send_park_biomes(s: mut GenState, sched: mut Scheduler, x: i32, z: i32, biome
     let sb = Shared(biomes)
     let ss = Shared(structures)
     s.parking.insert(key, true)
-    s.own_parked.insert(key, true)
+    s.own_parked.insert(key)
     touch_region_sched(mut s, mut sched, x, z)
     s.parked_pending.insert(key, PendingPark { gen: gen, save: ParkedSave.Biomes(pos, sb.copy(), ss.copy()) })
     s.parked_failed.remove(key)
@@ -10820,7 +10991,7 @@ fn send_park_starts(s: mut GenState, sched: mut Scheduler, x: i32, z: i32, struc
     let gen = s.next_park_gen
     let ss = Shared(structures)
     s.parking.insert(key, true)
-    s.own_parked.insert(key, true)
+    s.own_parked.insert(key)
     touch_region_sched(mut s, mut sched, x, z)
     s.parked_pending.insert(key, PendingPark { gen: gen, save: ParkedSave.Starts(pos, ss.copy()) })
     s.parked_failed.remove(key)
@@ -10984,7 +11155,7 @@ fn send_park_chunk(s: mut GenState, sched: mut Scheduler, p: own Parked, sync_sc
     let gen = s.next_park_gen
     let sp = Shared(p)
     s.parking.insert(key, true)
-    s.own_parked.insert(key, true)
+    s.own_parked.insert(key)
     touch_region_sched(mut s, mut sched, pos.x, pos.z)
     s.parked_pending.insert(key, PendingPark { gen: gen, save: ParkedSave.Chunk(pos, sp.copy()) })
     s.parked_failed.remove(key)
@@ -11248,6 +11419,12 @@ pub struct GenSeqDiag {
     pub next_seq: u64 = 1
     pub pending_seq: usize = 0
     pub done_seq: usize = 0
+    /// Whether it has settled with nothing to do, how many workers it has, the tasks out with them,
+    /// and the searches for a structure that wait for one (CAL-2919).
+    pub settled: bool = false
+    pub workers: usize = 0
+    pub tasks_out: usize = 0
+    pub searches: usize = 0
 }
 
 pub struct IoDiag {
@@ -11264,7 +11441,10 @@ pub struct IoDiag {
 
 fn gen_seq_diag(s: GenState) -> GenSeqDiag {
     let now = unsafe { Instant.now() }.nanos_since(s.began)
-    var out = GenSeqDiag { next_seq: s.next_ask_seq, pending_seq: s.pending_seq.len(), done_seq: s.done_asks.len() }
+    var out = GenSeqDiag {
+        next_seq: s.next_ask_seq, pending_seq: s.pending_seq.len(), done_seq: s.done_asks.len(),
+        settled: s.settled, workers: s.workers_spawned, tasks_out: s.tasks_out + s.auxiliary_out, searches: s.locates.len(),
+    }
     var found = false
     var best_ns: u64 = 0
     for (_, works) in s.asked {
@@ -11288,6 +11468,10 @@ fn gen_seq_diag(s: GenState) -> GenSeqDiag {
     }
     return out
 }
+
+// How long the tick waits for the generator to say what it's doing as it logs a slow search
+// (CAL-2919).
+const SEARCH_STATE_NS: u64 = 250000000
 
 /// A way to ask a dimension's generator thread what it's working on (CAL-1958), which the
 /// watchdog and the hang guard's responder hold, off the server thread. Asking changes nothing of
@@ -11415,11 +11599,6 @@ impl ChunkGate {
         self.to.send(Ask.Stored(batch, refused))
     }
 
-    /// Nothing is saved to the store any more, as one that shares the journal has ended.
-    pub fn store_lost(mut self) {
-        self.to.send(Ask.StoreLost)
-    }
-
     /// The clean stop's final snapshot batch (players, dimensions, and `level.dat`) at `tick` is
     /// durably synced to the rescue journal and disk without write failures (CAL-1791).
     pub fn stop_durable(mut self, tick: u64) {
@@ -11545,6 +11724,8 @@ impl TerrainTurn {
 @handle
 pub struct ChunkJobs {
     release_on_close: bool = false
+    // What a search the tick waits long for is logged with, none in a test (CAL-2919).
+    search_log: SearchLog? = none
     saver_tie: SaverTie? = none
     deterministic_saves: bool = false
     sealed_before_start: bool = false
@@ -11596,8 +11777,10 @@ pub struct ChunkJobs {
     // Whether the generator hands back each chunk's first look, for the input log (CAL-114).
     record_looks: bool = false
     late_left: bool = false
-    // Whether the IO thread keeps the saves the rescue journal takes to the store, `keep_unstored`.
+    // Whether the IO thread keeps the saves the rescue journal takes to the store, `keep_unstored`, and
+    // those of them that come back.
     keeps_unstored: bool = false
+    gone_back: GoneBack<Whole> = GoneBack<Whole> {}
     // How many chunks are asked for and not back, how many regions, and whether the spawn is.
     chunks_away: usize
     regions_away: usize
@@ -11630,8 +11813,13 @@ pub struct ChunkJobs {
     // The server's one templates' service, which its generator asks, or none for one of its own
     // (CAL-1000).
     templates: Sender<TemplateAsk>? = none
+    // What its generator's workers leave the tick thread room by, which every level's share, none
+    // where there's no processor limit to leave it in.
+    room: CpuRoom? = none
     // Whether idle bulk pregeneration is active (CAL-1512).
     bulk: bool = false
+    // Held while it is, as nobody plays then, so no worker leaves the tick thread `room`.
+    bulk_rush: Rush? = none
     gen_init_rx: Receiver<bool>
     gen_init_count: usize = 0
     gen_dispatch_tx: Sender<u8>? = none
@@ -11682,7 +11870,7 @@ impl ChunkJobs {
                 self.to_asks.send(Ask.FenceWorkers(id, self.started, self.savers, fence))
             }
         }
-        return ChunkWorkerBarrier { ready: ready, resume: release, workers: workers, remaining: workers, generator: generator }
+        return ChunkWorkerBarrier { ready: ready, resume: release, workers: workers, remaining: workers, generator: generator, rush: self.rush() }
     }
 
     /// Installs the context after all participating workers have acknowledged their fence.
@@ -11873,15 +12061,18 @@ impl ChunkJobs {
     /// The nearest of the structures `sought` is for about the block x, y, z, as far as `reach`
     /// says, as an eye of ender searches for a stronghold (D599) and `locate structure` (D600):
     /// `locate_later`'s, waited for, as vanilla's tick waits. Nothing's found where nothing
-    /// generates.
-    pub fn locate(mut self, sought: own Wanted, x: i32, y: i32, z: i32, reach: Reach, known: own LevelStarts) -> Nearest {
+    /// generates. `by` is who asked, for the log where it takes long (CAL-2919).
+    pub fn locate(mut self, sought: own Wanted, x: i32, y: i32, z: i32, reach: Reach, known: own LevelStarts, by: Searcher = Searcher.Command) -> Nearest {
         let more = reads_after(sought, reach)
+        // Only the log needs it once it's sent.
+        let asked: Wanted? = if self.search_log != none { some(sought.copy()) } else { none }
         var back = self.locate_later(sought, x, y, z, reach, known) else return Nearest.nothing()
-        var found = back.wait() ?? Nearest.nothing()
+        let _rush = self.rush()
+        var found = self.await_search(mut back, by, asked, (x, y, z)) ?? Nearest.nothing()
         // With the chunks vanilla's `locate` reads, which come after the answer (CAL-831), and
         // what it read of their saved starts (CAL-1190).
         if more {
-            if let after = back.wait() {
+            if let after = self.await_search(mut back, by, asked, (x, y, z)) {
                 found.reads = after.reads
                 for s in after.scans {
                     found.scans.push(s.copy())
@@ -11889,6 +12080,52 @@ impl ChunkJobs {
             }
         }
         return found
+    }
+
+    // What comes to `back`, waited for without a limit, none once nothing can come. Once it's taken
+    // as long as the log says, and each time it's taken twice as long as then, the log tells who
+    // waits for what, and what the generator says it's doing (CAL-2919).
+    fn await_search(mut self, back: mut Receiver<Nearest>, by: Searcher, asked: Wanted?, from: (i32, i32, i32)) -> Nearest? {
+        let sought = asked else return back.wait()
+        var log = self.search_log.take() else return back.wait()
+        let began = unsafe { Instant.now() }
+        var due = log.after_ns
+        var found: Nearest? = none
+        loop {
+            let left = due.saturating_sub(unsafe { Instant.now() }.nanos_since(began))
+            found = unsafe { back.wait_for(left) }
+            let waited = unsafe { Instant.now() }.nanos_since(began)
+            if found != none {
+                break
+            }
+            // Nothing well before the time's up: whoever was to answer has gone, which `wait` says
+            // for sure.
+            if waited < due - due / 8 {
+                found = back.wait()
+                break
+            }
+            var state: SearchState? = none
+            if let probe = self.gen_diag() {
+                var reply = probe.ask()
+                if let d = unsafe { reply.wait_for(SEARCH_STATE_NS) } {
+                    state = some(SearchState { idle: d.settled, workers: d.workers, tasks: d.tasks_out, searches: d.searches })
+                }
+            }
+            log.say(waited, by, sought, from, state)
+            due = waited * 2
+        }
+        self.search_log = some(log)
+        return found
+    }
+
+    /// Has a search the tick waits long for logged with `log` (CAL-2919).
+    pub fn log_searches(mut self, log: own SearchLog) {
+        self.search_log = some(log)
+    }
+
+    /// Has those logged in the language `loc` from now on.
+    pub fn log_searches_in(mut self, loc: Locale) {
+        if let log = mut self.search_log { log.set_locale(loc) }
     }
 
     /// Asks for the nearest of the structures `sought` is for, as `locate`, without waiting
@@ -12003,6 +12240,7 @@ impl ChunkJobs {
             return
         }
         self.bulk = active
+        self.bulk_rush = if active and not self.close_requested { self.rush() } else { none }
         if self.storage == none {
             self.to_asks.send(Ask.Bulk(active))
         }
@@ -12093,6 +12331,7 @@ impl ChunkJobs {
         var back = Receiver<PlaceBack>()
         g.send(GenIn.Place(PlaceAsk { job: job, reply: back.sender() }))
         self.to_gen = some(g)
+        let _rush = self.rush()
         return back.wait()
     }
 
@@ -12110,6 +12349,7 @@ impl ChunkJobs {
         var back = Receiver<List<i32>>()
         g.send(GenIn.Sample(SampleAsk { quarts: quarts.copy(), reply: back.sender() }))
         self.to_gen = some(g)
+        let _rush = self.rush()
         return back.wait() ?? none_there
     }
 
@@ -12182,6 +12422,7 @@ impl ChunkJobs {
         }
         var reply = Receiver<Proto>()
         self.to_asks.send(Ask.ProtoNow(pos, reply.sender()))
+        let _rush = self.rush()
         return reply.wait() ?? Proto { started: true }
     }
 
@@ -12194,6 +12435,7 @@ impl ChunkJobs {
         var reply = Receiver<Proto>()
         var asks = self.to_asks.share()
         asks.send(Ask.ProtoNow(pos, reply.sender()))
+        let _rush = self.rush()
         return some(reply.wait() ?? Proto { started: true })
     }
 
@@ -12265,6 +12507,7 @@ impl ChunkJobs {
     pub fn hold_unstored(mut self, pos: ChunkPos, whole: own Whole, gone: bool, ready: bool) {
         if not self.keeps_unstored { return }
         self.start()
+        self.gone_back.handed(chunk_key(pos.x, pos.z))
         let context = self.context_shared()
         self.to_asks.send(Ask.Unstored(pos, HeldSave { whole: whole, context: context }, gone, ready))
     }
@@ -12273,6 +12516,15 @@ impl ChunkJobs {
     /// saver has the batch.
     pub fn batched(mut self, batch: u64) {
         if self.keeps_unstored and self.storage == none { self.to_asks.send(Ask.Batched(batch)) }
+    }
+
+    /// Chunks whose last save the store didn't take, to be in the next batch, each with that save, and has
+    /// the IO thread look for more. Asked once for each batch, and as often while none is made (CAL-3187).
+    pub fn saves_again(mut self) -> List<(i64, Whole)> {
+        if not self.keeps_unstored or self.storage != none { return [] }
+        let came = self.gone_back.take()
+        if let to = self.gone_back.ask() { self.to_asks.send(Ask.Again(to)) }
+        return came
     }
 
     /// Has the IO thread put `pieces`, the pieces decorations changed of the starts of the chunk at
@@ -12285,6 +12537,7 @@ impl ChunkJobs {
             self.add_saver(tables)
             self.notify_gen_saver_count()
         }
+        self.gone_back.handed(chunk_key(pos.x, pos.z))
         self.to_asks.send(Ask.PatchStarts(pos, pieces, need))
     }
 
@@ -12424,6 +12677,17 @@ impl ChunkJobs {
     /// effect when the generator starts.
     pub fn share_templates(mut self, link: own Sender<TemplateAsk>) {
         self.templates = some(link)
+    }
+
+    /// Has the generator's workers leave the tick thread `room` under a processor limit, which every
+    /// level's share (CAL-3106). It takes effect when the generator starts.
+    pub fn share_room(mut self, room: own CpuRoom) {
+        self.room = some(room)
+    }
+
+    // What's held as the server's thread waits for what a worker makes, so none of them leaves it room.
+    fn rush(self) -> Rush? {
+        return if let r = self.room { some(r.rush()) } else { none }
     }
 
     /// Tells the generator what the server wants of the chunk at `pos` short of full, `what`, as
@@ -12594,6 +12858,16 @@ impl ChunkJobs {
         return if self.to_gen != none { self.gen_workers } else { 0 }
     }
 
+    /// Tells the threads that the server stops, before its chunks are handed over and `close`: the
+    /// generator gives out no more jobs, as what they make isn't kept, and the IO thread keeps what it
+    /// holds, so a region file isn't written with every few of its chunks (CAL-1914). Only where the generator's
+    /// to say it's drained, `drains`.
+    pub fn stopping(mut self) {
+        if self.close_requested or not self.drains() { return }
+        self.to_asks.send(Ask.Stopping)
+        if let gen = mut self.to_gen { gen.send(GenIn.Stopping) }
+    }
+
     /// Has the IO thread, if it's started, write every chunk it's been handed and close the
     /// region files, as the server stops; `closing` counts it until it has. Where the world
     /// generates, the generator's thread is told first: once no chunk of its is out, it saves
@@ -12606,6 +12880,8 @@ impl ChunkJobs {
             return
         }
         self.close_requested = true
+        // A level closed as it pregenerates doesn't go before the others' ticks for good.
+        self.bulk_rush = none
         self.turn = none
         if self.storage != none {
             let release = self.release_on_close
@@ -12983,7 +13259,7 @@ impl ChunkJobs {
             var g = to_gen.share()
             g.send(GenIn.Time(pending))
         }
-        _ = unsafe { Thread.spawn(GenThread { setup: setup, context: context, inbox: self.gen_inbox.share(), to_inbox: to_gen, to_io: self.to_asks.share(), done: self.to_done.share(), waker: self.waker, workers: self.gen_workers, cpus: self.cpus, stage_file: self.stage_file.copy(), record_looks: self.record_looks, late_left: self.late_left, templates: self.templates.take(), init_tx: self.gen_init_rx.sender(), dispatch_tx: self.gen_dispatch_tx.take(), start_hold: self.gen_start_hold.take() }) }
+        _ = unsafe { Thread.spawn(GenThread { setup: setup, context: context, inbox: self.gen_inbox.share(), to_inbox: to_gen, to_io: self.to_asks.share(), done: self.to_done.share(), waker: self.waker, workers: self.gen_workers, cpus: self.cpus, stage_file: self.stage_file.copy(), record_looks: self.record_looks, late_left: self.late_left, templates: self.templates.take(), init_tx: self.gen_init_rx.sender(), dispatch_tx: self.gen_dispatch_tx.take(), start_hold: self.gen_start_hold.take(), room: if let r = self.room { some(r.share()) } else { none } }) }
     }
 
     // The context the threads started from here share, made once, and again after a registry
@@ -13177,8 +13453,14 @@ pub fn check_gen_save_pressure_dispatch(workers: usize, waker: Waker) -> (usize,
         p3 += 1
     }
 
-    // Phase 4: Clearing SavePressure resumes ordinary dispatch.
+    // Once the server stops, nothing more goes out, though there's work and no pressure (CAL-1914).
     out.take_in(mut s, GenIn.SavePressure(false))
+    out.take_in(mut s, GenIn.Stopping)
+    _ = out.step(mut s)
+    if let _ = tasks_rx.next() { panic("the generator gave out a job as the server stopped") }
+    s.stopping = false
+
+    // Phase 4: Clearing SavePressure resumes ordinary dispatch.
     _ = out.step(mut s)
     var p4: usize = 0
     while let _ = tasks_rx.next() {
@@ -14255,7 +14537,7 @@ pub fn check_level_write_replacing_park_clears_pending_and_drains(region_dir: St
     while step_io(mut io, mut io_asks, false) {}
     let w_ooo = saves_rx.next() else panic("missing Work.ParkStarts for pos_ooo")
     let Work.ParkStarts(_, n_park, _, _) = w_ooo else panic("expected Work.ParkStarts")
-    io.encoding.insert(key_ooo, (io.encoding.get(key_ooo) ?? 0) + 1)
+    io.encodes(key_ooo)
     io.asked_saves += 1
     let n_level = io.asked_saves
     to_io.send(Ask.Saved(pos_ooo, n_level, 0, some(ooo_level_bytes)))
@@ -14479,6 +14761,52 @@ pub fn check_drain_finishes_when_parked_pending_empties_outside_written(region_d
     let ChunkRead.Stored(stored_d) = read_d else panic("gated held park was not written to disk by begin_drain")
     let (_, starts_d, _, _) = peeked(context, pos_d, stored_d)
     assert(starts_d != none, "gated held park missing structures on disk")
+}
+
+/// Checks that the generator drains though the server lets go of a chunk, saved late, after the drain's
+/// flush is answered, with the IO thread holding writes as the server stops (CAL-1914).
+pub fn check_drain_flushes_a_late_save(region_dir: String, waker: Waker, bytes: List<u8>) {
+    let first = ChunkPos { x: 25, z: 4 }
+    let late = ChunkPos { x: 26, z: 4 }
+    let first_key = chunk_key(first.x, first.z)
+    let late_key = chunk_key(late.x, late.z)
+    let storage = RecordStore.anvil(StoreId.of_folder(region_dir.copy()), RecordKind.Chunk, region_dir.copy(), false)
+    var asks = Receiver<Ask>()
+    var to_io = asks.sender()
+    let work = Receiver<Work>()
+    let saves = Receiver<Work>()
+    var done = Receiver<Done>()
+    var to_gen = Receiver<GenIn>()
+    var io = IoState { storage: storage, report: none, work: work.sender(), saves: saves.sender(), done: done.sender(), gen: to_gen.sender(), waker: waker, began: unsafe { Instant.now() } }
+    var out = GenOut { done: done.sender(), waker: waker }
+    var s = GenState { sched: none, to_tasks: none, to_io: to_io.share(), workers: 1, began: unsafe { Instant.now() }, idle_renewed: true, settled: true, next_park_gen: 1 }
+    io.writes.gate(0)
+    to_io.send(Ask.Stopping)
+    io.write_gen(first, some(bytes.copy()), 1)
+    s.parking.insert(first_key, true)
+    s.parked_pending.insert(first_key, PendingPark { gen: 1, save: ParkedSave.Starts(first, Shared(start_structures_tag(first, 1))) })
+    out.take_in(mut s, GenIn.Close)
+    while step_io(mut io, mut asks, false) {}
+    assert(io.writes.is_empty(), "the drain's flush left the first save held")
+    // Let go of only now, and saved as `init_only` saves one a decoration changed since.
+    let tag = Shared(start_structures_tag(late, 2))
+    s.next_park_gen += 1
+    s.parking.insert(late_key, true)
+    s.parked_pending.insert(late_key, PendingPark { gen: 2, save: ParkedSave.Starts(late, tag.copy()) })
+    to_io.send(Ask.ParkStarts(late, 2, tag))
+    out.take_in(mut s, GenIn.InitOnly(ChunkPos { x: 27, z: 4 }, INIT_GONE, 0, 0))
+    while step_io(mut io, mut asks, false) {}
+    to_io.send(Ask.Saved(late, 1, 2, some(bytes.copy())))
+    while step_io(mut io, mut asks, false) {}
+    while let msg = to_gen.next() { out.take_in(mut s, msg) }
+    var drained = false
+    while let d = done.next() {
+        if let Done.Drained = d { drained = true }
+    }
+    assert(drained, "the generator waits for ever for a save the IO thread holds")
+    to_io.send(Ask.Close)
+    while step_io(mut io, mut asks, false) {}
+    assert(io.closed, "the IO thread didn't close")
 }
 
 /// Deterministic test for B1: a successful level-save ack (`gen == 0`) must NOT clear

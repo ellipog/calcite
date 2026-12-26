@@ -62,6 +62,7 @@ Calcite's own commands come after vanilla's. `gmc` and its like, `flyspeed`, `di
 | `pregen ...` | Generates an area ahead of time ([Pregenerating chunks](../pregen.md)) |
 | `restart`, `restart transfer`, `restart into <path>` | Restarts the server, with the players kept connected where it can. Only the console can use `restart into`, and RCON with `restart-into-from-rcon=true` ([Hot restarts](../hosting.md#hot-restarts)) |
 | `update [check\|rollback\|<tag>] [--plugins] [--force]` | Installs the newest build for the same Minecraft version, says whether there is one, or goes back to the build before ([Updates and upgrades](configuration.md#updates-and-upgrades)) |
+| `update channel [release\|nightly]` | Says whether the server follows nightlies or stable releases, or switches it |
 | `upgrade [check\|<version>] [--no-backup] [--no-plugins] [--force]` | Moves to a newer Minecraft version, or lists the newer ones ([Updates and upgrades](configuration.md#updates-and-upgrades)) |
 | `quarantine list`, `quarantine release <id>` | Lists what crashed the server and is kept out of the world, or lets one thing back ([Quarantine](../hosting.md#the-crash-report-and-the-quarantine)) |
 | `plugin ...` | Finds, installs, updates, removes and reloads plugins ([Installing plugins](installing-plugins.md)) |

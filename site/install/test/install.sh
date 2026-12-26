@@ -35,7 +35,7 @@ END
     if [ "${3:-}" = link ]; then ln -sf /etc/passwd "$tree/NOTICE"; fi
     for a in "${assets[@]}"; do tar -czf "$at/$a.tar.gz" -C "$work/tree-$tag" calcite; done
     (cd "$at" && sha256sum ./*.tar.gz | sed 's|\./||' > SHA256SUMS)
-    echo '{ "minecraft": "26.4.1" }' > "$at/nightly.json"
+    echo "{ \"tag\": \"$tag\", \"minecraft\": \"26.4.1\", \"committed\": \"${4:-2000-01-01T03:00:00Z}\"${5:+, \"base\": \"$5\"} }" > "$at/nightly.json"
 }
 release nightly-2000-01-01
 release nightly-2000-01-02
@@ -47,7 +47,14 @@ echo '{"latest_version":"26.4.1","lines":[{"version":"26.4.1","tag":"nightly-200
 mkdir "$work/profiles"
 printf '{\n  "id" : "069a79f444e94726a5befca90e38aaf5",\n  "name" : "Steve"\n}' > "$work/profiles/steve"
 echo '{"name":"Alex_1","id":"169a79f444e94726a5befca90e38aaf5"}' > "$work/profiles/Alex_1"
-export CALCITE_DOWNLOADS="file://$work/releases" CALCITE_RELEASES="file://$work/releases.json" CALCITE_PROFILES="file://$work/profiles"
+# The same list once stable releases are out. The nightly of the second is newer than 1.0.1.
+release v1.0.0 0 "" 2000-01-01T12:00:00Z 2000-01-01T03:00:00Z
+release v1.0.1 0 "" 2000-01-05T12:00:00Z 2000-01-01T03:00:00Z
+release v1.1.0 0 "" 2000-01-07T12:00:00Z 2000-01-06T03:00:00Z
+sed -i 's/"committed": "[^"]*"/"committed": "2000-01-02T03:00:00Z"/' "$work/releases/nightly-2000-01-02/nightly.json"
+listed() { echo "{\"latest_version\":\"26.4.1\",\"lines\":[{\"version\":\"26.4.1\",\"tag\":\"nightly-2000-01-02\"},{\"tag\":\"26.4-2000-01-01\"}],\"releases\":[{\"version\":\"${1#v}\",\"tag\":\"$1\"},{\"version\":\"1.0.0\",\"tag\":\"v1.0.0\"}]}" > "$work/with-releases.json"; }
+listed v1.0.1
+export CALCITE_DOWNLOADS="file://$work/releases" CALCITE_RELEASES="file://$work/releases.json" CALCITE_LATEST="file://$work/latest.json" CALCITE_PROFILES="file://$work/profiles"
 
 # As `curl ... | sh -s --` runs it.
 run() { sh -s -- "$@" < "$install" > "$work/log" 2>&1; }
@@ -76,7 +83,8 @@ check "leaves the world" [ "$(cat "$a/world/level.dat")" = precious ]
 check "takes --accept-eula" line "$a/eula.txt" eula=true
 check "takes a folder with /. after it" run --yes --no-service --dir "$a/.//"
 check "as the folder itself" line "$a/manage" "DIR='$a'"
-check "leaves nothing of its own behind" [ -z "$(find "$a" -name '.calcite-*')" ]
+check "leaves nothing of its own behind" [ -z "$(find "$a" -name '.calcite-*.*')" ]
+check "but the build it has" line "$a/.calcite-build" nightly-2000-01-02
 
 before=$(prints "$a")
 refused "refuses a bad checksum" --yes --no-service --dir "$a" --build nightly-2000-01-03
@@ -106,7 +114,72 @@ END
 chmod +x "$work/bin/mv"
 if PATH="$work/bin:$PATH" run --yes --no-service --dir "$a" --build nightly-2000-01-01; then bad "a failed move is an error"; fi
 check "puts the old program back when a move fails" [ "$(prints "$a")" = "$before" ]
-check "and cleans up after it" [ -z "$(find "$a" -name '.calcite-*')" ]
+check "and cleans up after it" [ -z "$(find "$a" -name '.calcite-*.*')" ]
+
+# Stable releases.
+refused "refuses --release while there's none" --yes --no-service --dir "$work/none" --release
+check "says that there's none" said "there's no stable release yet"
+echo '{ "tag": "v1.0.0" }' > "$work/latest.json"
+check "takes GitHub's latest while the list names none" run --yes --no-service --dir "$work/latest" --release
+check "and installs it" line "$work/latest/.calcite-build" v1.0.0
+rm "$work/latest.json"
+run_with() { CALCITE_RELEASES="file://$work/with-releases.json" run --yes --no-service "$@"; }
+refused_with() { local what=$1; shift; if run_with "$@"; then bad "$what"; fi; ok "$what"; }
+s="$work/stable"
+check "installs the newest nightly once there are releases" run_with --dir "$s"
+check "which it is" line "$s/.calcite-build" nightly-2000-01-02
+check "goes on with nightlies" run_with --dir "$s"
+check "which it does" line "$s/README.txt" "nightly-2000-01-02 README.txt"
+echo update-channel=release > "$s/calcite.properties"
+refused_with "doesn't go back to an older release by itself" --dir "$s"
+check "says that it's older" said "Calcite 1.0.1 is older than nightly-2000-01-02"
+check "and leaves the program" line "$s/README.txt" "nightly-2000-01-02 README.txt"
+check "installs the older release when it's asked for" run_with --dir "$s" --release
+check "and says it's older" said "Calcite 1.0.1 is older than nightly-2000-01-02"
+check "with its number for a name" said "Installed Calcite 1.0.1 in $s"
+check "installs the release" line "$s/README.txt" "v1.0.1 README.txt"
+rm "$s/calcite.properties"
+listed v1.0.0
+refused_with "doesn't go back to an older stable release by itself" --dir "$s"
+check "says that one's older too" said "Calcite 1.0.0 is older than 1.0.1"
+check "installs an older release by its number" run_with --dir "$s" --build 1.0.0
+check "and says it's older" said "Calcite 1.0.0 is older than 1.0.1"
+listed v1.0.1
+check "says nothing of a newer one" run_with --dir "$s"
+if grep -q "older than" "$work/log"; then bad "a newer release isn't older"; fi
+# What isn't known may be older: the server's nightly is gone, or a release says nothing.
+echo nightly-2000-01-02 > "$s/.calcite-build"
+check "names a release older than the server's nightly" run_with --dir "$s" --build v1.0.1
+check "and says it's older" said "Calcite 1.0.1 is older than nightly-2000-01-02"
+printf 'update-channel : nightly\nupdate-channel = release \r\n' > "$s/calcite.properties"
+for gone in nightly-2000-01-02 v1.0.1; do
+    echo nightly-2000-01-02 > "$s/.calcite-build"
+    mv "$work/releases/$gone/nightly.json" "$work/kept.json"
+    refused_with "doesn't take a release that may be older, without $gone's time" --dir "$s"
+    check "says that it may be" said "Calcite 1.0.1 may be older than nightly-2000-01-02"
+    mv "$work/kept.json" "$work/releases/$gone/nightly.json"
+done
+echo nightly-1999-12-31 > "$s/.calcite-build"
+check "takes one from after the day of a nightly that's gone" run_with --dir "$s"
+if grep -q "older than" "$work/log"; then bad "it isn't older"; fi
+refused "refuses both kinds at once" --yes --no-service --dir "$s" --release --nightly
+check "says to pick one" said "pick one of --release and --nightly"
+rm "$s/calcite.properties"
+listed v1.1.0
+check "updates a release to the next one" run_with --dir "$s"
+check "which it has then" line "$s/.calcite-build" v1.1.0
+echo update-channel=release > "$s/calcite.properties"
+check "takes --nightly" run_with --dir "$s" --nightly
+check "installs the nightly" line "$s/README.txt" "nightly-2000-01-02 README.txt"
+check "and says what the server's own updates go by" said "update channel nightly"
+check "goes to a newer release by its setting" run_with --dir "$s"
+check "installs that release" line "$s/README.txt" "v1.1.0 README.txt"
+check "takes a release by its number" run_with --dir "$s" --build 1.0.0
+check "installs that one" line "$s/README.txt" "v1.0.0 README.txt"
+refused_with "refuses a release that isn't there" --dir "$s" --build 9.9.9
+refused_with "refuses half a number" --dir "$s" --build v1.0
+"$s/manage" uninstall < /dev/null > "$work/log" || bad "uninstalls a release"
+check "takes the build's name with the program" [ ! -e "$s/.calcite-build" ]
 
 # A download that stopped partway runs nothing.
 head -c 15000 "$install" > "$work/partial.sh"
@@ -129,6 +202,19 @@ check "asks again after a system folder" said '"/etc" is a system folder'
 check "and after a folder with someone's files" said "$work/other already has files"
 check "says it's installed" said "=== Your server is installed ==="
 check "and when it has stopped" said "The server has stopped. To start it again: $b/manage start"
+
+# The question about builds, which is only asked once there's a stable release.
+check "asks nothing about builds while there's no release" [ "$(grep -c 'Which builds should it run' "$work/typed")" = 0 ]
+for pick in '' stable; do
+    q="$work/asked-${pick:-nightly}"
+    answers "$q" odd "$pick" '' '' n n n n |
+        CALCITE_RELEASES="file://$work/with-releases.json" script -qec "sh -s -- --no-service < '$install'" "$work/typed" > "$work/log" 2>&1 || bad "asks which builds to run"
+    check "asks which builds to run" said "A stable one, now 1.1.0,"
+    check "and again after another word" said "Please type one of: nightly stable"
+done
+check "Enter is the nightly" line "$work/asked-nightly/.calcite-build" nightly-2000-01-02
+check "and stable the release" line "$work/asked-stable/.calcite-build" v1.1.0
+check "which isn't said to have a nightly's bugs" [ "$(grep -c 'Nightly builds can have bugs' "$work/typed")" = 0 ]
 
 # Another server on Minecraft's port, and one on the port after it.
 if command -v python3 > /dev/null; then

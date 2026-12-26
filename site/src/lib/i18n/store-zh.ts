@@ -1,7 +1,7 @@
 import type { StoreDict } from './store-en';
 
 export const STORE_ZH: StoreDict = {
-	meta: { title: '插件商店', description: '适用于 Calcite 服务器的插件和模组移植。' },
+	meta: { title: '插件商店', description: '适用于 Calcite 服务器的插件和模组移植。', ports: '移植到 Calcite 服务器上运行的 Minecraft 模组，每个页面都注明原模组及其作者。' },
 	tabs: { plugins: '插件', ports: '模组移植', label: '目录分区' },
 	creators: { empty: '暂无已发布作品的创作者', noProjects: '暂无已发布的插件', title: '创作者', project: '1 个项目', projects: '{n} 个项目', downloads: '下载量', website: '网站', discord: 'Discord', x: 'X', unnamed: '创作者', verified: '已认证', verify: '认证', unverify: '取消认证' },
 	search: { label: '搜索', plugins: '搜索插件', ports: '搜索模组移植', pluginsOf: '搜索 {n} 个插件', portsOf: '搜索 {n} 个模组移植', one: '{n} 个结果', many: '{n} 个结果' },
@@ -349,6 +349,13 @@ export const STORE_ZH: StoreDict = {
 		history: '版本历史',
 		releases: '版本',
 		noReleases: '没有版本',
+		withdraw: '撤回',
+		withdrawPrompt: '从审核中撤回 {release}？',
+		withdrawn: '{release} 已撤回',
+		removeProject: '移除项目',
+		removePrompt: '移除 {name}？其草稿和审核中的版本也会一并移除。',
+		draftRemoved: '已有版本获批，因此只移除了草稿。',
+		typeFromBundle: '更改类型或分类后，请上传包含新 plugin.toml 的插件包。',
 		build: '最新构建',
 		minecraft: 'Minecraft',
 		none: '无',

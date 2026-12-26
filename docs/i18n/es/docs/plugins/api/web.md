@@ -1,6 +1,6 @@
 ---
 title: Páginas web
-description: Funciones de calcite_v1 del grupo de páginas web.
+description: Sirve páginas web en el propio puerto del servidor y obtén la dirección en la que las encuentra el navegador de un jugador.
 ---
 
 # Páginas web
