@@ -4511,6 +4511,22 @@ pub struct CoreHost {
     state: u64
 }
 
+// `container_steps` in one list of them.
+fn steps_of(ops: List<MenuOp>, key: (u32, u64, i64)) -> (bool, i64) {
+    let bag = BagKey.Container(key.0, key.1, key.2)
+    let shown = MenuSource.Bag(bag)
+    var opens = false
+    var puts = 0i64
+    for op in ops {
+        match op {
+            MenuOp.Open(o) => if o.source == shown { opens = true },
+            MenuOp.Put(to, _, _) => if to == bag { puts += 1 },
+            _ => {},
+        }
+    }
+    return (opens, puts)
+}
+
 impl CoreHost {
     // `provider_claim` of a feature type this plugin adds (CAL-2676).
     fn feature_claim(self, ctx: CtxToken, target: String, mode: u32, priority: i32, out: mut AbiHandle) -> i32 {
@@ -5341,6 +5357,38 @@ impl CoreHost {
 
     // What a call in the server scope reads of menus, and what the calls before it did to them
     // (CAL-2835).
+    // The menus the server lends, without what calls before this one did to them, which `lent_menus` copies.
+    fn menus_alone(self) -> dyn LentMenus ! i32 {
+        let s = unsafe { state_at(self.state) }
+        var found: dyn LentMenus? = none
+        if let b = s.value.bindings {
+            if let lent = b.menus {
+                if b.whole and not b.serving and b.subject == none and b.mob == none { found = some(lent.copy()) }
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        let view = found else fail STATUS_WRONG_PHASE
+        return view
+    }
+
+    // Whether a call before this one or this one opens the container `key`, and how often they put something in it. A
+    // plugin asks that for each slot it fills, so nothing is copied here.
+    fn container_steps(self, key: (u32, u64, i64)) -> (bool, i64) {
+        var s = unsafe { state_at(self.state) }
+        var out = (false, 0i64)
+        if let b = s.value.bindings {
+            if let ops = b.menu_ops { out = steps_of(ops.value, key) }
+        }
+        if s.value.effects != 0 {
+            let e = s.value.changes()
+            let (opens, puts) = steps_of(e.value.menus, key)
+            out = (out.0 or opens, out.1 + puts)
+            unsafe { _ = e.into_ptr() }
+        }
+        unsafe { _ = s.into_ptr() }
+        return out
+    }
+
     fn lent_menus(self) -> (dyn LentMenus, List<MenuOp>) ! i32 {
         let s = unsafe { state_at(self.state) }
         var found: (dyn LentMenus, List<MenuOp>)? = none
@@ -8691,23 +8739,14 @@ impl HostV1 for CoreHost {
     }
 
     fn container_revision(mut self, ctx: CtxToken, container: i64, out: mut i64) -> i32 {
-        let (lent, before) = match self.lent_menus() { ok(v) => v, err(e) => return e }
+        let lent = match self.menus_alone() { ok(v) => v, err(e) => return e }
         let (owner, epoch, _) = match self.container_owner() { ok(v) => v, err(e) => return e }
         let key = (owner, epoch, container)
         let now = lent.revision(key)
-        var ops = before
-        ops.extend(self.menu_ops())
-        var is_there = now != none
-        out = now ?? 0
-        for op in ops {
-            match op {
-                MenuOp.Open(o) => if o.source == MenuSource.Bag(BagKey.Container(owner, epoch, container)) { is_there = true },
-                // One that's waiting to be put counts, so the number grows here too.
-                MenuOp.Put(bag, _, _) => if bag == BagKey.Container(owner, epoch, container) { out += 1 },
-                _ => {},
-            }
-        }
-        return if is_there { STATUS_OK } else { STATUS_NOT_FOUND }
+        // One that's waiting to be put counts, so the number grows here too.
+        let (opens, puts) = self.container_steps(key)
+        out = (now ?? 0) + puts
+        return if now != none or opens { STATUS_OK } else { STATUS_NOT_FOUND }
     }
 
     fn inventory_open_virtual(mut self, ctx: CtxToken, player: AbiHandle, menu: AbiHandle, title: List<u8>, out: mut AbiHandle) -> i32 {
