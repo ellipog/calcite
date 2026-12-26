@@ -11,7 +11,7 @@ description: Buscar, instalar, actualizar, eliminar y revertir plugins con /plug
 
 | Comando | Qué hace |
 | --- | --- |
-| `/plugin list` o `/plugin` | Muestra los plugins instalados: sus versiones, cuáles tienen una actualización, cuáles retiró la tienda y qué espera un reinicio |
+| `/plugin list` o `/plugin` | Muestra los plugins instalados: sus versiones, cuáles tienen una actualización, cuáles ya no están en la tienda y qué espera un reinicio |
 | `/plugin browse [<page>]` | Muestra los plugins de la tienda |
 | `/plugin search <words>` | Busca en la tienda. Añade `--page 2` al final para ver la página siguiente |
 | `/plugin info <id>` | Muestra el creador y las versiones de un plugin, con qué funciona, qué necesita y qué capacidades pide |

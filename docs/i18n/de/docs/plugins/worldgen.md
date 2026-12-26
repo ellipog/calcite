@@ -1,0 +1,124 @@
+---
+title: Weltgenerierung
+description: Das Gelände einer Dimension mit einem Worldgen-Provider abschnittsweise erzeugen.
+---
+
+# Weltgenerierung
+
+Ein `"worldgen"`-Provider erzeugt das Gelände einer Dimension. Der Server ruft ihn für jeden Chunk einmal pro Phase auf seinen Worker-Threads auf. Dein Plugin liest und schreibt den Chunk in Abschnitten von je 16 × 16 × 16 Blöcken.
+
+```calx
+import calcite.{AbiError, WorldgenCtx}
+import calcite.attrs.{override, plugin}
+
+@plugin(id: "slab")
+pub struct Slab {
+    terrain: Terrain
+}
+
+// Vanilla's runtime block-state ID for stone.
+const STONE: u32 = 1
+
+// The overworld is solid stone up to Y 0 and air above.
+@override("worldgen", target: "minecraft:overworld", replace: true)
+pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    let stage = try ctx.worldgen_stage()
+    for y in stage.min_y / 16..0 {
+        var section = try ctx.worldgen_section_read(y)
+        for i in 0usize..4096 { section.states[i] = STONE }
+        try ctx.worldgen_section_write(y, section)
+    }
+    return []
+}
+```
+
+Wie unter [Provider](providers.md) beschrieben, brauchst du für die Registrierung die Berechtigung `providers`. Als Ziel gibst du eine Dimensions-ID wie `minecraft:overworld` an oder `*` für alle Dimensionen. Außerdem brauchst du `replace: true`, außer wenn du Phasen mit einem Wrapper umschließt. Pro Dimension gewinnt der Provider mit der höchsten Priorität. Der Serverbetreiber kann in `plugins/overrides.toml` einen bestimmten Provider festlegen. Ohne `stages:` gilt die Registrierung nur für die Phase `terrain`, die die Blockzustände festlegt. Ein Wrapper ist dann nicht möglich.
+
+Mit der Bitmaske `stages:` wählst du die Phasen aus. Verwende `1 << stage` für jede [`WorldgenStage`](api/types.md#worldgenstage), 128 für die Spawnposition und 256 für die Struktursuche. `stages: 36` umfasst `terrain` und `features`. Lass `replace: true` weg, um die Chunk-Phasen mit einem Wrapper zu umschließen. Wenn du `stages:` angibst, verwendet `@override` für die Registrierung `worldgen_claim` anstelle von `provider_claim`. `worldgen_claim` meldet `bad_argument` bei einer leeren Maske, einem unbekannten Bit oder einem Ziel, das weder `*` noch eine ID mit Namensraum ist. Hat das Plugin für dieses Ziel bereits eine der Phasen registriert, erhältst du `conflict`, nach Abschluss des Ladevorgangs `wrong_phase`.
+
+## Wann der Server den Provider aufruft {#when-it-runs}
+
+Native Provider muss der Server selbst aus dem Quellcode kompilieren. Setze dazu `compile-source-plugins=true` und trage die ID in `trusted-source-plugins` ein, nicht in `trusted-plugins`. Eine vorkompilierte native Bibliothek kann kein Gelände erzeugen. Für WASM-Provider brauchst du keine der beiden Einstellungen. Aufzeichnungen enthalten die übernommenen Geländedaten. Bei der Wiedergabe liest der Server diese Daten, ohne den Provider aufzurufen.
+
+Fehlt die Funktion, schlägt `provider_claim` mit `unsupported` fehl und das Plugin wird nicht geladen. `@override` registriert den Provider beim Laden unabhängig davon, ob die Funktion verfügbar ist. Soll der Provider optional sein, musst du ihn separat registrieren. Du kannst ihn in ein eigenes Plugin auslagern oder im selben Plugin `Part` selbst implementieren. Im zweiten Fall lässt du dessen `part_target` nur dann das `part_target` des generierten Providers aufrufen, wenn `has_feature(FEATURE_WORLDGEN)` wahr ist. Leite auch `part_call` an den Provider weiter.
+
+Ein Wrapper für `initial_mobs` kann das Spawnen von Mobs durch Vanilla zulassen oder unterbinden und mit `worldgen_add_entity` eigene Entitäten hinzufügen. Die von Vanilla erzeugten Mobs kann er weder untersuchen noch ändern. Vanilla lässt Mobs weiterhin erst nach der Lichtberechnung spawnen. Für Entitäten des Providers gelten die üblichen Entitäts-IDs und Seeds. Bei der Wiedergabe verwendet der Server die aufgezeichnete Spawnentscheidung und die aufgezeichneten Entitäten.
+
+In der Bitmaske bilden die Oberflächenregeln und das Aushöhlen des Geländes eine gemeinsame Phase namens `surface_and_carvers`. Vanilla verschränkt beide Schritte, daher kannst du sie nur zusammen registrieren. Ein Wrapper, der den Aufruf lediglich an Vanilla weiterleitet, muss genau denselben Chunk liefern wie Vanilla selbst.
+
+Die Bestimmung der Spawnposition und die Struktursuche kannst du derzeit nur ersetzen. Enthält die Maske eines Wrappers eine dieser Operationen, erhältst du `bad_argument`.
+
+Wenn du `structure_starts` ersetzt, gibst du über `invocation_output` eine NBT-Liste mit den Startdaten der Strukturen im Speicherformat der Welt zurück. Ist ein Eintrag ungültig, verwirft der Server das gesamte Ergebnis und gibt eine Warnung aus. Er greift nur auf ausdrückliche Anforderung auf Vanilla zurück. Bei der Wiedergabe verwendet er die aufgezeichnete Ausgabe, ohne den Provider aufzurufen. Beim erneuten Laden der Welt bleiben die gespeicherten Startdaten unverändert.
+
+Da mehrere Worker-Threads den Provider gleichzeitig aufrufen, darf er zwischen den Aufrufen keinen Zustand speichern. Alles, was du für einen Chunk brauchst, liefern die Phase, der Seed und die Abschnitte des Chunks selbst. Fehlgeschlagene Aufrufe und Laufzeitfehler zählen zum Fehlerlimit des Plugins. Sobald der Server das Plugin deaktiviert, übernimmt der nächste registrierte Provider oder Vanilla die Generierung weiterer Chunks.
+
+Unter [Karten von Welten und Generatoren](../guide/maps.md) erfährst du, wie du das erzeugte Gelände ohne Server darstellst und prüfst, ob der Generator jedes Mal dieselben Chunks erzeugt.
+
+## Cache pro Worker {#worker-cache}
+
+Registriere beim Laden `init` (3) mit `provider_claim_ops(claim, 9)` oder zusätzlich zu `init` auch `shutdown` (4) mit der Maske `25`. Das geht nur für Chunk-Phasen. Spawnposition und Struktursuche bleiben unverändert. `init` erhält den ursprünglichen Seed, den kleinsten Y-Wert, die Höhe und die Welt-ID. Gib über `invocation_output` bis zu 64 KiB zurück. In den Chunk-Phasen liest du diese Bytes in `invocation_input` direkt hinter der Operations-ID. Der Host hält sie für diese Registrierung in jeder Worker-Kopie unveränderlich vor.
+
+Erzeuge aus denselben Eingaben immer dieselben Bytes. Speichere keinen Zustand in globalen Variablen von nativem Code oder im WASM-Speicher. Die Hooks haben weder Zugriff auf einen Chunk noch auf den Zufallszahlengenerator der Phase oder die Serveruhr. Nach einer Leerlaufzeit kann ein Worker seinen Cache neu aufbauen. Wenn der Host die Kopie regulär freigibt, erhält `shutdown` die gespeicherten Bytes. Bei der Wiedergabe liest der Server die aufgezeichneten Geländedaten und ruft keinen der beiden Hooks auf.
+
+## Feature-Typen {#feature-types}
+
+Mit einem `"feature"`-Provider definierst du einen eigenen Feature-Typ. In Vanilla entspricht das einem `Feature`. Als Ziel registrierst du die ID des Typs. In einer `worldgen/feature`-Datei im Datenpaket des Plugins oder einer Welt kannst du diese ID dann als `type` angeben und beliebige weitere Daten für dein Plugin hinterlegen. Platzierte Features, Biome und `/place feature` verwenden den Typ wie jeden anderen.
+
+```calx
+@override("feature", target: "slab:pillar", replace: true)
+pub fn pillar(ctx: WorldgenCtx, _op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    let (x, y, z) = (i32_le(input, 4), i32_le(input, 8), i32_le(input, 12))
+    var rows = List<u8>()
+    for up in 0..1 + try ctx.worldgen_random_next(2) {
+        put_i32_le(mut rows, x)
+        put_i32_le(mut rows, y + up)
+        put_i32_le(mut rows, z)
+        put_u32_le(mut rows, STONE)
+    }
+    try ctx.worldgen_blocks_write(rows)
+    return [1]
+}
+```
+
+Du brauchst die Berechtigung `providers` und `replace: true`. `provider_claim` meldet `bad_argument` bei `*` oder einem Wrapper, `unsupported` bei einem Vanilla-Typ und `conflict` bei einer zweiten Registrierung desselben Typs durch dasselbe Plugin. Registrieren zwei Plugins denselben Typ, gewinnt das mit der höheren Priorität.
+
+Die Eingabe beginnt mit der Operations-ID, den X-, Y- und Z-Koordinaten des Ursprungs, dem kleinsten Y-Wert der Welt und ihrer Höhe. Jeder Wert belegt vier Bytes im Little-Endian-Format. Danach folgt die Feature-Datei als JSON. Gib ein Byte zurück, das den Wert 1 hat, wenn das Feature etwas platziert hat. Andernfalls meldet `/place feature` einen Fehlschlag.
+
+Die Funktionen `worldgen_random_next`, `worldgen_height`, `worldgen_blocks_read` und `worldgen_blocks_write` stehen nur beim Platzieren eines Features zur Verfügung. In einer Chunk-Phase liefern sie `wrong_phase`. Umgekehrt gilt das auch für die Funktionen der Chunk-Phasen. Das Feature erhält denselben Zufallszahlengenerator wie in Vanilla. Wie viele Zufallszahlen du abrufst, beeinflusst also die nachfolgenden Platzierungen. Rufe bei gleichen Eingaben immer gleich viele Zufallszahlen ab. Mehrere Chunks platzieren gleichzeitig Features auf eigenen Threads. Speichere deshalb zwischen den Aufrufen keinen Zustand.
+
+Eine vorkompilierte native Bibliothek in `trusted-plugins` kann Feature-Typen hinzufügen, aber kein Gelände erzeugen. Ihr steht `feature_types` zur Verfügung, `worldgen` dagegen nicht. Da der Server die Bibliothek auf mehreren Threads gleichzeitig aufruft, muss ihr Code threadsicher sein. Wird das Plugin deaktiviert, übernimmt das nächste Plugin mit diesem Typ die Platzierung. Gibt es keines, wird nichts platziert.
+
+Bei der Wiedergabe einer Aufzeichnung ruft der Server das Plugin erneut auf.
+
+## Aufrufe {#calls}
+
+Diese Funktionen stehen nur in einem `WorldgenCtx` zur Verfügung. Rufst du sie über die ABI aus einem anderen Kontext auf, erhältst du `wrong_scope`. Bei der Weltgenerierung außerhalb einer Chunk-Phase, etwa während der Operation `spawn_position`, liefern die Funktionen für Chunk-Phasen `wrong_phase`.
+
+| Aufruf | Rückgabewert | Regeln und Fehler |
+| --- | --- | --- |
+| `worldgen_stage()` | Ein `StageInfo` mit dem Handle der Welt, dem Dimensionstyp, `chunk_x`, `chunk_z`, den Weltwerten `min_y` und `height` sowie der Phase `stage`. | |
+| `worldgen_seed()` | Ein `u64`-Seed aus dem Welt-Seed, der Plugin-ID, dem Chunk und der Phase. Er bleibt bei jeder Generierung desselben Chunks gleich. | |
+| `worldgen_raw_seed()` | Der ursprüngliche Welt-Seed (`i64`). Die Vanilla-Dimensionen teilen sich diesen Seed. Dynamische Welten verwenden den an `world_create` übergebenen Seed. | |
+| `worldgen_section_read(section_y)` | Ein `ChunkSection` mit 4096 Blockzustands-IDs am jeweiligen Index `(y * 16 + z) * 16 + x`, 64 Biom-IDs und der Anzahl der Blöcke, die keine Luft sind. Der Abschnittsindex `section_y` ergibt sich aus der Y-Koordinate des Blocks geteilt durch 16. | `bad_argument` für einen Abschnitt außerhalb der Welt. |
+| `worldgen_section_write(section_y, section)` | Kein Rückgabewert. Der Host berechnet `non_air` neu. | `bad_argument` für einen Abschnitt außerhalb der Welt oder eine unbekannte Zustands- oder Biom-ID. `bad_layout` bei falscher Länge von `states` oder `biomes` oder wenn `reserved` ungleich 0 ist. |
+| `worldgen_heightmap_write(heightmap, heights)` | Kein Rückgabewert. | 256 Werte vom Typ `i32` im Little-Endian-Format für die jeweils erste freie Höhe, geordnet nach `z * 16 + x`. Beide Grenzen des Bereichs von `min_y` bis `min_y + height` sind eingeschlossen. |
+| `worldgen_add_entity(kind, at, nbt)` | Kein Rückgabewert. | Die Position muss im Chunk liegen. Die zusätzlichen NBT-Daten sind entweder leer oder bestehen aus einem unbenannten Compound ohne Passagiere. Der Host legt Typ und Position fest. |
+| `worldgen_add_block_entity(pos, nbt)` | Kein Rückgabewert. | Ein unbenanntes Compound mit einer bekannten `id` für die Blockentität. Der Host verwendet die angegebene Position und übernimmt das Ergebnis nur, wenn dort im fertigen Gelände ein passender Block steht. |
+| `worldgen_density(function, x, y, z)` | Die Dichte an einer Blockposition. | Löse die Funktion während der Phase in `REGISTRY_DENSITY_FUNCTION` mit `id_resolve` auf. Die Berechnung nutzt den Seed und die Datenpakete der Dimension, die gerade generiert wird. Sie verbraucht keine Zufallszahlen der Phase. |
+
+Mit `worldgen_sections_read()` und `worldgen_sections_write(bytes)` liest oder schreibst du alle Abschnitte einer Phase auf einmal. Der Puffer enthält genau `height / 16` aufeinanderfolgende `ChunkSection`-Datensätze im Little-Endian-Format, beginnend mit dem untersten Abschnitt. Verwende zur Umwandlung `ChunkSection.decode_all` und `ChunkSection.encode_all`. Beim Lesen siehst du auch ausstehende Änderungen. Lehnt der Host einen Sammelschreibvorgang ab, bleiben alle ausstehenden Abschnitte erhalten.
+
+Änderungen an Abschnitten, Höhenkarten und Entitäten werden erst bei erfolgreichem Abschluss wirksam.
+
+Beim Platzieren eines Features stehen dir folgende Funktionen zur Verfügung.
+
+| Aufruf | Rückgabewert | Regeln und Fehler |
+| --- | --- | --- |
+| `worldgen_random_next(bits)` | Die nächsten `bits` Bits aus dem Zufallszahlengenerator des Features (`BitRandomSource.next`). | `bad_argument` bei weniger als 1 oder mehr als 32 Bits. |
+| `worldgen_height(heightmap, x, z)` | Die Y-Koordinate direkt über dem höchsten Block, den die Höhenkarte in dieser Spalte berücksichtigt (`getHeight`). | `bad_argument` bei unbekannter Höhenkarte. `out_of_region` außerhalb des Bereichs von 3 × 3 Chunks um den Chunk, in dem gerade Features platziert werden. |
+| `worldgen_blocks_read(x0, y0, z0, x1, y1, z1)` | Die Blockzustände eines Quaders als `u32` im Little-Endian-Format, sortiert nach Y, dann Z, dann X. Wo das Feature nicht schreiben darf, steht der größte mögliche `u32`-Wert. | `bad_argument` bei einer Kantenlänge von mehr als 33 Blöcken. |
+| `worldgen_blocks_write(blocks)` | Kein Rückgabewert. Setzt Blöcke wie bei der Erzplatzierung. Höhenkarten und Nachbarblöcke bleiben unverändert. Es entstehen keine Blockentitäten. | Eine Zeile pro Block mit X, Y, Z und dem Zustand. `out_of_region` an Stellen, an denen das Feature nicht schreiben darf. |
+
+`world_name` kannst du bei der Weltgenerierung auch für die in `StageInfo` angegebene Welt aufrufen.
+
+Referenz zu [worldgen](api/worldgen.md) und den [Providern `"worldgen"` und `"feature"`](api/providers.md).

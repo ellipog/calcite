@@ -21,6 +21,7 @@ import {
 	moveGallery,
 	orderGallery,
 	removeMedia,
+	readsMedia,
 	runCropSave,
 	saveCrop,
 	TRAILER_FRAME,
@@ -469,8 +470,7 @@ export function MediaEditor({ id, onEdit }: { id: string; onEdit: () => void }) 
 export function Preview({ p, description, card = false }: { p: StudioProject; description?: string; card?: boolean }) {
 	const { d } = useStore();
 	const { account, profile, verified } = useStudio();
-	const owned = p.releases.some((u) => u.state === 'approved');
-	const [media] = useMedia(p.id, owned);
+	const [media] = useMedia(p.id, readsMedia(p));
 	const icon = media ? iconOf(media) : null;
 	const gallery = media ? galleryOf(media) : [];
 	const iconSrc = icon && mediaSrc(icon.url);

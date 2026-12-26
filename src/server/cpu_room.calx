@@ -1,20 +1,20 @@
 /// Room for the tick thread under a container's processor limit (CAL-3106). Once a limited group has
 /// used what it may in a period, the system stops every thread of it till the next one, the tick
-/// thread too. So before each job a generator's worker looks at how much of its time the group used
-/// lately, and where that's nearly all of it, waits a little first. It never waits long next to what
-/// the job before took, so chunks keep coming however busy the rest is, and not at all while the tick
-/// thread waits for what the generators make. What a chunk comes to doesn't depend on any of it, only
-/// when it comes.
+/// thread too. So before each job a generator's worker looks at how much of its time each such group
+/// the process is in used lately, and where that's nearly all of it for any of them, waits a little
+/// first. It never waits long next to what the job before took, so chunks keep coming however busy the
+/// rest is, and not at all while the tick thread waits for what the generators make. What a chunk
+/// comes to doesn't depend on any of it, only when it comes.
 module server.cpu_room
 
-import server.cpu_probe.{CpuLimit, cpu_limit, limit_in, probes}
+import server.cpu_probe.{CpuLimit, cpu_limits, limits_in, probes}
 import std.process
 import std.thread
 import std.time.{Instant}
 
 /// How far back a look counts what was used: the length of a period where nothing else is set.
 pub const WINDOW_NS: u64 = 100000000
-/// How long a look's answer is good for. A look is a read of a small file.
+/// How long a look's answer is good for. A look is a read of a small file for each limited group.
 pub const LOOK_NS: u64 = 5000000
 /// How often the limit is read again, which can be changed as the server runs.
 pub const LIMIT_NS: u64 = 5000000000
@@ -26,7 +26,7 @@ pub const NAP_NS: u64 = 3000000
 pub const MOST_WAIT: u64 = 4
 
 // The places in `CpuRoom.cells`, which any thread reads and writes: when the next look is due, in
-// nanoseconds from `began`; whether the last one found the group near its limit, 1 or 0; how many
+// nanoseconds from `began`; whether the last one found a group near its limit, 1 or 0; how many
 // `Rush`es are held now; the nanoseconds the workers have waited so far; and how many `Rush`es there
 // have been.
 const NEXT: usize = 0
@@ -39,41 +39,18 @@ fn add(cells: Shared<List<i64>>, i: usize, by: i64) {
     _ = unsafe { cells.value.as_ptr().addr().to_ptr<i64>().add(i).atomic_fetch_add_acq_rel(by) }
 }
 
-/// What the group may use, and what it had used at each of the last looks: when, in nanoseconds from
-/// `began`, and how many nanoseconds of processor time.
-pub struct Meter {
-    // A `/proc/self/cgroup` and where its groups are mounted, for tests: the process's own where none.
-    given: (String, String)? = none
-    limit: CpuLimit = CpuLimit()
-    // What it may use in `WINDOW_NS` before it's near its limit, 0 where there's no limit.
-    most: f64 = 0.0
-    limit_due: u64 = 0
+/// What a group with a limit may use, and what it had used at each of the last looks: when, in
+/// nanoseconds from `began`, and how many nanoseconds of processor time.
+struct Watched {
+    limit: CpuLimit
     // Whether the looks are of what the group says it used, and not of the process's own time.
     grouped: bool = true
     looks: Deque<(u64, u64)> = Deque<(u64, u64)>()
 }
 
-impl Meter {
-    /// The meter for a test, of the groups in `groups`, a `/proc/self/cgroup`, mounted at `base`.
-    pub fn for_test(groups: own String, base: own String) -> Meter {
-        return Meter { given: some((groups, base)) }
-    }
-
-    /// Looks at what the group has used, at `now`: whether it's near its limit, and when to look next.
-    pub fn look(mut self, now: u64) -> (bool, u64) {
-        if now >= self.limit_due {
-            self.limit_due = now + LIMIT_NS
-            let limit = if let (groups, base) = self.given { limit_in(groups.copy(), base.copy()) } else { cpu_limit() }
-            let most = limit.cores() * f64.nearest(WINDOW_NS) * f64.nearest(SHARE) / 100.0
-            // Another group's count isn't comparable with what was read before.
-            if not limit.same_group(self.limit) { self.looks.clear() }
-            self.limit = limit
-            self.most = most
-        }
-        if self.most == 0.0 {
-            self.looks.clear()
-            return (false, self.limit_due)
-        }
+impl Watched {
+    // Looks at what the group has used, at `now`: whether it's near its limit.
+    fn near(mut self, now: u64) -> bool {
         let told = self.limit.used_ns()
         // One isn't comparable with the other.
         if (told != none) != self.grouped {
@@ -93,7 +70,53 @@ impl Meter {
         let spent = f64.nearest(used.saturating_sub(before))
         let took = now - since
         let lately = if took > WINDOW_NS { spent * f64.nearest(WINDOW_NS) / f64.nearest(took) } else { spent }
-        return (lately >= self.most, now + LOOK_NS)
+        return lately >= self.limit.cores() * f64.nearest(WINDOW_NS) * f64.nearest(SHARE) / 100.0
+    }
+}
+
+/// The groups the process is in that have a limit, its own and those above it that it can see. The
+/// system stops the process where any of them has used what it may, and other programs' use counts in
+/// those above.
+pub struct Meter {
+    // A `/proc/self/cgroup` and where its groups are mounted, for tests: the process's own where none.
+    given: (String, String)? = none
+    watched: List<Watched> = List<Watched>()
+    limit_due: u64 = 0
+}
+
+impl Meter {
+    /// The meter for a test, of the groups in `groups`, a `/proc/self/cgroup`, mounted at `base`.
+    pub fn for_test(groups: own String, base: own String) -> Meter {
+        return Meter { given: some((groups, base)) }
+    }
+
+    /// Looks at what the groups have used, at `now`: whether one's near its limit, and when to look
+    /// next.
+    pub fn look(mut self, now: u64) -> (bool, u64) {
+        if now >= self.limit_due {
+            self.limit_due = now + LIMIT_NS
+            let limits = if let (groups, base) = self.given { limits_in(groups.copy(), base.copy()) } else { cpu_limits() }
+            var kept = List<Watched>()
+            for limit in limits {
+                // What was read before is of the same group's time, whatever its limit is now.
+                var one = Watched { limit: limit.copy() }
+                for w in self.watched {
+                    if w.limit.same_group(limit) {
+                        one.grouped = w.grouped
+                        one.looks = w.looks.copy()
+                    }
+                }
+                kept.push(one)
+            }
+            self.watched = kept
+        }
+        if self.watched.is_empty() { return (false, self.limit_due) }
+        var is_near = false
+        // Each is looked at, as the next look counts from this one.
+        for w in mut self.watched {
+            if w.near(now) { is_near = true }
+        }
+        return (is_near, now + LOOK_NS)
     }
 }
 
@@ -168,7 +191,7 @@ impl CpuRoom {
         return self.cell(RUSHES)
     }
 
-    /// Whether the group is near its limit, and no `Rush` is held.
+    /// Whether a group is near its limit, and no `Rush` is held.
     pub fn full(mut self) -> bool {
         if self.rushes() > 0 { return false }
         let now = unsafe { Instant.now() }.nanos_since(self.began)
@@ -187,7 +210,7 @@ impl CpuRoom {
         return self.cell(FULL) != 0
     }
 
-    /// Waits till the group isn't near its limit, or a `Rush` is held, but at most `MOST_WAIT` times
+    /// Waits till no group is near its limit, or a `Rush` is held, but at most `MOST_WAIT` times
     /// `last_ns`, what the worker's last job took.
     pub fn wait(mut self, last_ns: u64) {
         let most = last_ns * MOST_WAIT
@@ -205,9 +228,12 @@ impl CpuRoom {
         return u64.wrap(self.cell(WAITED))
     }
 
-    /// What `/diag`'s file says of it, in English, under a limit of `cores` processors, 0 for none.
-    pub fn told(self, cores: f64) -> String {
-        let limit = if cores > 0.0 { "the limit of {"{(cores * 100.0 + 0.5).floor() / 100.0}".trim_suffix(".0")} processors" } else { "no processor limit" }
+    /// What `/diag`'s file says of it, in English, under limits of as many processors as `cores` has,
+    /// the server's own group's first.
+    pub fn told(self, cores: List<f64>) -> String {
+        var each = List<String>()
+        for c in cores { each.push("{(c * 100.0 + 0.5).floor() / 100.0}".trim_suffix(".0").copy()) }
+        let limit = if each.is_empty() { String("no processor limit") } else { "{if each.len() == 1 { "the limit" } else { "the limits" }} of {each.join(" and ")} processors" }
         let tenths = self.waited_ns() / 100000000
         return "World generation under {limit}: its threads waited {tenths / 10}.{tenths % 10} s in all for the ticks, and {self.rushes()} things now have them not wait"
     }

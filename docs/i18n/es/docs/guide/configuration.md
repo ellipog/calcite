@@ -146,14 +146,14 @@ Para desactivarlo, pon `parallel-regions=false` en `calcite.properties` y reinic
 
 ## Idioma {#language}
 
-Los comandos propios de Calcite, los avisos en el juego (mensajes de reinicio y fallo en la barra rápida, motivos de reconexión y actualización, progreso de pregeneración) y la consola y registros propios de Calcite están disponibles en inglés (`en`), chino simplificado (`zh`), japonés (`ja`), español (`es`), portugués de Brasil (`pt`), noruego bokmål (`nb`) y sueco (`sv`).
+Los comandos propios de Calcite, los avisos en el juego (mensajes de reinicio y fallo en la barra rápida, motivos de reconexión y actualización, progreso de pregeneración) y la consola y registros propios de Calcite están disponibles en inglés (`en`), chino simplificado (`zh`), japonés (`ja`), español (`es`), portugués de Brasil (`pt`), noruego bokmål (`nb`), sueco (`sv`), alemán (`de`) y polaco (`pl`).
 
 Por defecto `calcite.properties` usa `language=auto`:
 
 - En el juego, cada jugador recibe los mensajes de Calcite en el idioma de su cliente de Minecraft (con respaldo en inglés para idiomas aún no traducidos).
 - Las terminales interactivas detectan la configuración regional del sistema (`LC_ALL`, `LC_MESSAGES`, `LANG`); las tuberías, los paneles de alojamiento y `logs/latest.log` conservan la compatibilidad con vanilla.
-- Configurar `language=es`, `zh`, `ja`, `pt`, `nb`, `sv` o `en` (o etiquetas como `es-ES`, `pt-BR`, `nb-NO` y `sv-SE`) fija el idioma del servidor.
-- Los operadores y la consola pueden cambiar de idioma en vivo con `/language [auto|en|zh|ja|es|pt|nb|sv]`.
+- Configurar `language=es`, `zh`, `ja`, `pt`, `nb`, `sv`, `de`, `pl` o `en` (o etiquetas como `es-ES`, `pt-BR`, `nb-NO` y `sv-SE`) fija el idioma del servidor.
+- Los operadores y la consola pueden cambiar de idioma en vivo con `/language [auto|en|zh|ja|es|pt|nb|sv|de|pl]`.
 - Cualquier mensaje de reinicio o fallo personalizado en `calcite.properties` se respeta tal cual sin traducirse.
 
 ## Heartbeat {#heartbeat}
@@ -294,7 +294,7 @@ Todo lo demás sigue como en el juego, y en un servidor sin un plugin así tambi
 
 Convierte varios plugins con `--each`, por ejemplo `calx tools/jar2calcite.calx CARPETA --each plugins`. Los plugins que se necesitan entre sí quedan entonces en un mismo paquete, y cada uno de los demás recibe el suyo. En un solo paquete, los plugins que no se necesitan ocupan más memoria y tardan más en cargarse.
 
-El primer inicio con un plugin nuevo o actualizado lo compila, y eso tarda más y necesita más memoria que los inicios posteriores. Seis plugins tardaron alrededor de un minuto en un i9-13900K con 8 hilos, y usaron como máximo 2,2 GiB con un paquete cada uno. En un solo paquete necesitaron 5,5 GiB, así que un servidor con 4 GB no pudo iniciar con él. Los inicios posteriores tardaron alrededor de un segundo y usaron como máximo 0,6 GiB. El registro avisa antes de que el servidor compile un plugin que necesita más memoria de la que hay libre.
+El primer inicio con un plugin nuevo o actualizado lo compila, y eso tarda más y necesita más memoria que los inicios posteriores. Seis plugins tardaron unos 30 segundos en un i9-13900K con 8 hilos, y usaron como máximo 0,8 GiB con un paquete cada uno. En un solo paquete tardaron unos 40 segundos y usaron 2 GiB. Los inicios posteriores tardaron menos de un segundo y usaron como máximo 0,4 GiB. El registro avisa antes de que el servidor compile un plugin que necesita más memoria de la que hay libre.
 
 Si el registro dice que un plugin se convirtió con un conversor antiguo, convierte de nuevo su jar.
 

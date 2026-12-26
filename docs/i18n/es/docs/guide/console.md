@@ -68,7 +68,7 @@ Los comandos propios de Calcite vienen además de los de vanilla. `gmc` y simila
 | `plugin ...` | Busca, instala, actualiza, elimina y recarga plugins ([Instalar plugins](installing-plugins.md)) |
 | `flyspeed [<speed>]` | Velocidad de vuelo de un jugador como múltiplo de la de vanilla, hasta 1000, para pruebas. Mientras vuela, el límite de distancia antes de considerar un movimiento demasiado rápido aumenta proporcionalmente, para no devolverlo atrás |
 | `dimension <dimension> [<player>]` | Lleva a un jugador a otra dimensión, para pruebas |
-| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | Muestra o cambia el idioma de los comandos y avisos de Calcite (desde la consola también cambia la interfaz de consola y los registros de Calcite) |
+| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv\|de\|pl]` | Muestra o cambia el idioma de los comandos y avisos de Calcite (desde la consola también cambia la interfaz de consola y los registros de Calcite) |
 
 Un plugin hecho para Paper puede tomar el nombre de uno de estos, como `/health`, igual que allí. El registro lo dice una vez cuando el plugin arranca. El de Calcite pasa a ser `/calcite:health`. Ese nombre funciona siempre, así que úsalo en los scripts.
 

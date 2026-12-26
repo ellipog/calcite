@@ -363,7 +363,7 @@ export const SERVER_EN: ServerDict = {
 			statLostLabel: 'Most play lost',
 			statLostNote: 'compared with {offRolled} using vanilla’s save schedule',
 			statDupLabel: 'Items lost or duplicated',
-			statDupNote: 'with vanilla’s save schedule, {offDuplicated} items were duplicated',
+			statDupNote: 'with vanilla’s save schedule, {low} to {high} of {total} items were duplicated',
 		},
 		performance: {
 			title: 'World generation',

@@ -237,6 +237,6 @@ A hot restart carries every object except dialogs, with its handle and who sees 
 
 A player who leaves sees nothing on rejoining. Show them the objects again.
 
-A container screen with no block behind it is `inventory_open_virtual`, on [Inventories](inventories.md). `player_set_prefix`, on [Players](players.md), also uses the `virtual` capability.
+A container screen with no block behind it is `inventory_open_virtual`, on [Inventories](inventories.md). `player_set_prefix` and `player_set_suffix`, on [Players](players.md), also use the `virtual` capability.
 
 Reference: [virtual](api/virtual.md).

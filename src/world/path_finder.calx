@@ -197,19 +197,11 @@ struct Target {
     reached: bool = false
 }
 
-// The sides, as `Direction.Plane.HORIZONTAL` goes over them, north, east, south and west; each the
-// next's counterclockwise turn.
-// The ways up and down an amphibious search also goes, by no step across (CAL-175).
+// Horizontal offsets in vanilla's north, east, south, west order, then
+// the two vertical moves of an amphibious search (CAL-175).
+const STEPS: [(i32, i32); 6] = [(0, -1), (1, 0), (0, 1), (-1, 0), (0, 0), (0, 0)]
 const UP_STEP: i32 = 4
 const DOWN_STEP: i32 = 5
-
-fn step_x(d: i32) -> i32 {
-    return if d == 1 { 1 } else if d == 3 { -1 } else { 0 }
-}
-
-fn step_z(d: i32) -> i32 {
-    return if d == 0 { -1 } else if d == 2 { 1 } else { 0 }
-}
 
 // `Node.createHash`: 8 bits of y, 15 of x and 8 of z, the signs of x and z, which the map keeps
 // nodes by.
@@ -222,6 +214,13 @@ fn node_hash(x: i32, y: i32, z: i32) -> i32 {
         v = v | 32768
     }
     return i32.wrap(v)
+}
+
+// Keep vanilla's key for equality. Its low nine bits contain only y and one
+// bit of x, so masking the low product would give a flat search just two
+// starting slots in the initial table. Use the high product bits instead.
+fn node_slot(key: i32, mask: usize) -> usize {
+    return usize.wrap(u64(u32.wrap(key)).wrapping_mul(0x9E3779B97F4A7C15u64) >> 32) & mask
 }
 
 // A block as a `HashSet<BlockPos>` keeps it, by `Vec3i.hashCode`.
@@ -545,7 +544,7 @@ impl Search {
         for i in 0..old_cap {
             let slot = self.scratch.hash_slots[i]
             if slot.gen == gen {
-                var s = usize(u32.wrap(slot.key).wrapping_mul(0x9E3779B9u32)) & mask
+                var s = node_slot(slot.key, mask)
                 while new_slots[s].gen == gen {
                     s = (s + 1) & mask
                 }
@@ -599,7 +598,7 @@ impl Search {
         let gen = self.scratch.gen
         var cap = self.scratch.hash_slots.len()
         var mask = cap - 1
-        var s = usize(u32.wrap(h).wrapping_mul(0x9E3779B9u32)) & mask
+        var s = node_slot(h, mask)
         unsafe {
             let ptr = self.scratch.hash_slots.as_mut_ptr()
             loop {
@@ -620,7 +619,7 @@ impl Search {
             self.grow_hash()
             cap = self.scratch.hash_slots.len()
             mask = cap - 1
-            s = usize(u32.wrap(h).wrapping_mul(0x9E3779B9u32)) & mask
+            s = node_slot(h, mask)
             unsafe {
                 let ptr = self.scratch.hash_slots.as_mut_ptr()
                 while ptr.add(s).read().gen == gen {
@@ -673,7 +672,7 @@ impl Search {
     fn find_by_hash(self, h: i32) -> usize {
         let gen = self.scratch.gen
         let mask = self.scratch.hash_slots.len() - 1
-        var s = usize(u32.wrap(h).wrapping_mul(0x9E3779B9u32)) & mask
+        var s = node_slot(h, mask)
         while self.scratch.hash_slots[s].gen == gen {
             if self.scratch.hash_slots[s].key == h {
                 return usize(self.scratch.hash_slots[s].val)
@@ -1700,6 +1699,11 @@ impl Search {
     // `getFloorLevel`: half up a block of a fluid the mob floats in, where it floats or is
     // amphibious, else the top of the block below. Cached per search in `scratch.floor_slots`.
     fn floor_level<B: CollisionBlocks>(mut self, m: MovementStates, blocks: B, x: i32, y: i32, z: i32) -> f64 {
+        let s = self.floor_slot(m, blocks, x, y, z)
+        return self.scratch.floor_slots[s].val
+    }
+
+    fn floor_slot<B: CollisionBlocks>(mut self, m: MovementStates, blocks: B, x: i32, y: i32, z: i32) -> usize {
         let key = pack(x, y, z)
         let gen = self.scratch.gen
         var cap = self.scratch.floor_slots.len()
@@ -1713,7 +1717,7 @@ impl Search {
                     break
                 }
                 if cur.key == key {
-                    return cur.val
+                    return s
                 }
                 s = (s + 1) & mask
             }
@@ -1751,7 +1755,7 @@ impl Search {
             self.scratch.floor_slots.as_mut_ptr().add(s).write(FloorSlot { key: key, val: val, gen: gen })
         }
         self.scratch.floor_len += 1
-        return val
+        return s
     }
 
     // `getNeighbors`: the nodes each side accepts, then each diagonal's between two sides that
@@ -1848,11 +1852,13 @@ impl Search {
         }
         let height = self.floor_level(m, blocks, cx, cy, cz)
         let cur_malus_neg = self.scratch.node_malus[cur] < 0.0f32
+        let from_partial = partial(here)
         for d in 0..4 {
-            let n = self.accepted(p, m, blocks, mut cache, cx + step_x(d), cy, cz + step_z(d), jump, height, d, here)
+            let (dx, dz) = STEPS[usize.wrap(d)]
+            let n = self.accepted(p, m, blocks, mut cache, cx + dx, cy, cz + dz, jump, height, d, from_partial)
             if let i = n {
                 self.sides[usize.wrap(d)] = i32.wrap(i)
-                self.scratch.kept.step(i, STEP_SIDE, 0, 0.0f32)
+                if self.scratch.kept.recording { self.scratch.kept.step(i, STEP_SIDE, 0, 0.0f32) }
                 if self.side_open(i, cur_malus_neg) {
                     self.around[self.around_len] = i
                     self.around_len += 1
@@ -1864,9 +1870,11 @@ impl Search {
         for d in 0..4 {
             let second = (d + 1) & 3
             if self.diagonal_between(cur, self.sides[usize.wrap(d)], self.sides[usize.wrap(second)]) {
-                let n = self.accepted(p, m, blocks, mut cache, cx + step_x(d) + step_x(second), cy, cz + step_z(d) + step_z(second), jump, height, d, here)
+                let (dx, dz) = STEPS[usize.wrap(d)]
+                let (sx, sz) = STEPS[usize.wrap(second)]
+                let n = self.accepted(p, m, blocks, mut cache, cx + dx + sx, cy, cz + dz + sz, jump, height, d, from_partial)
                 if let i = n {
-                    self.scratch.kept.step(i, STEP_DIAGONAL, 0, 0.0f32)
+                    if self.scratch.kept.recording { self.scratch.kept.step(i, STEP_DIAGONAL, 0, 0.0f32) }
                     if self.diagonal_open(i) {
                         self.around[self.around_len] = i
                         self.around_len += 1
@@ -1878,8 +1886,8 @@ impl Search {
             // `AmphibiousNodeEvaluator.getNeighbors`'s own, after the walk's: the node above,
             // jumping one less, and below, each where it's water and may be gone to, but below a
             // trapdoor's (CAL-175).
-            let up = self.accepted(p, m, blocks, mut cache, cx, cy + 1, cz, if jump > 1 { jump - 1 } else { 0 }, height, UP_STEP, here)
-            let down = self.accepted(p, m, blocks, mut cache, cx, cy - 1, cz, jump, height, DOWN_STEP, here)
+            let up = self.accepted(p, m, blocks, mut cache, cx, cy + 1, cz, if jump > 1 { jump - 1 } else { 0 }, height, UP_STEP, from_partial)
+            let down = self.accepted(p, m, blocks, mut cache, cx, cy - 1, cz, jump, height, DOWN_STEP, from_partial)
             if let i = up {
                 self.scratch.kept.step(i, STEP_VERTICAL, 0, 0.0f32)
                 if self.vertical(cur, up) {
@@ -1939,18 +1947,32 @@ impl Search {
     // higher than the mob jumps from `height`; one up where it jumps, the bottom of water it
     // sinks in, where it lands below an open place, or a closed node of a fence or door it can't
     // get past.
-    fn accepted<B: CollisionBlocks>(mut self, p: PathStates, m: MovementStates, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32, jump: i32, height: f64, d: i32, current: u8) -> usize? {
+    fn accepted<B: CollisionBlocks>(mut self, p: PathStates, m: MovementStates, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32, jump: i32, height: f64, d: i32, from_partial: bool) -> usize? {
         var best: usize? = none
-        let target_y = self.floor_level(m, blocks, x, y, z)
-        if target_y - height > self.jump_height {
+        let slot = self.floor_slot(m, blocks, x, y, z)
+        let floor = self.scratch.floor_slots[slot]
+        if floor.val - height > self.jump_height {
             return none
+        }
+        // A second approach still has its own height and collision checks.
+        // Kept searches need to record each lookup and cost update in order.
+        if floor.walkable != u32.MAX and not from_partial {
+            let n = usize(floor.walkable)
+            if self.scratch.node_kind[n] == PATH_WALKABLE and self.scratch.node_malus[n] >= self.malus(PATH_WALKABLE) {
+                return some(n)
+            }
         }
         let t = self.cached_type(p, blocks, mut cache, x, y, z)
         let cost = self.malus(t)
         if cost >= 0.0f32 {
-            best = some(self.raise_cost(x, y, z, t, cost))
+            let n = self.raise_cost(x, y, z, t, cost)
+            // Neither type lookup nor raising a node grows the floor table.
+            if t == PATH_WALKABLE and not self.scratch.kept.on {
+                self.scratch.floor_slots[slot].walkable = u32.wrap(n)
+            }
+            best = some(n)
         }
-        if partial(current) {
+        if from_partial {
             if let b = best {
                 if self.scratch.node_malus[b] >= 0.0f32 and not self.reaches(m, blocks, b) {
                     best = none
@@ -1962,7 +1984,7 @@ impl Search {
         }
         let stopped = if let b = best { self.scratch.node_malus[b] < 0.0f32 } else { true }
         if stopped and jump > 0 and (t != PATH_FENCE or self.mob.can_walk_over_fences) and t != PATH_UNPASSABLE_RAIL and t != PATH_DROP_DOWN and t != PATH_POWDER_SNOW {
-            return self.jump_on(p, m, blocks, mut cache, x, y, z, jump, height, d, current)
+            return self.jump_on(p, m, blocks, mut cache, x, y, z, jump, height, d, from_partial)
         }
         if t == PATH_WATER and not self.mob.amphibious and not self.mob.can_float {
             return self.below_water(p, blocks, mut cache, x, y, z, best)
@@ -1978,8 +2000,8 @@ impl Search {
 
     // `tryJumpOn`: the node accepted a block up, where its box fits over the block it jumps
     // from, which a mob a block wide or more and a node that isn't open or walkable needn't.
-    fn jump_on<B: CollisionBlocks>(mut self, p: PathStates, m: MovementStates, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32, jump: i32, height: f64, d: i32, current: u8) -> usize? {
-        let above = self.accepted(p, m, blocks, mut cache, x, y + 1, z, jump - 1, height, d, current) else return none
+    fn jump_on<B: CollisionBlocks>(mut self, p: PathStates, m: MovementStates, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32, jump: i32, height: f64, d: i32, from_partial: bool) -> usize? {
+        let above = self.accepted(p, m, blocks, mut cache, x, y + 1, z, jump - 1, height, d, from_partial) else return none
         if self.mob.width >= 1.0f32 {
             return some(above)
         }
@@ -1987,8 +2009,9 @@ impl Search {
         if kind != PATH_OPEN and kind != PATH_WALKABLE {
             return some(above)
         }
-        let center_x = f64(x - step_x(d)) + 0.5
-        let center_z = f64(z - step_z(d)) + 0.5
+        let (dx, dz) = STEPS[usize.wrap(d)]
+        let center_x = f64(x - dx) + 0.5
+        let center_z = f64(z - dz) + 0.5
         let half = f64(self.mob.width) / 2.0
         let low = self.floor_level(m, blocks, floor_of(center_x), y + 1, floor_of(center_z)) + 0.001
         let ax = self.scratch.node_x[above]

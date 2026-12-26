@@ -105,16 +105,20 @@ fn floor(v: f64) -> i32 {
 const RANGE: i32 = 8
 /// The blocks under the top of the generated world no carver reaches: `protectedBlocksOnTop`.
 const PROTECTED_ON_TOP: i32 = 7
-// The side of the window of chunks whose corners' biomes `Corners` keeps, and its places.
-const CORNER_SIDE: i32 = 32
-const CORNER_PLACES: usize = 1024
-// The side of the window of chunks whose simulated carver paths `Corners` keeps, and its places.
-// 32x32 = 1024 slots cover the full 17x17 (`RANGE = 8`) neighborhood without self-collisions.
-// Once over budget, slots outside the chunk's 17x17 neighborhood are dropped instead of the whole cache.
-const CARVE_SIDE: i32 = 32
-const CARVE_PLACES: usize = 1024
-const CARVE_ELL_BUDGET: usize = 32768
-const NO_CARVE_KEY: i64 = i64(i32.MIN) << 32
+// The side of the window of chunks whose corners' biomes and carver paths `Corners` keeps, and
+// its places. Workers take chunks in turns, so one goes back and forth over more than the 17
+// chunks across a carving asks for: a window of 32 lost most of what it kept to the next chunk.
+const CORNER_SIDE: i32 = 64
+const CORNER_PLACES: usize = 4096
+// How many ellipsoids, of 44 bytes, the kept paths hold before the longest unused are let go of,
+// down to the second, and the most a chunk's paths have that are kept at all.
+const CARVE_ELL_BUDGET: usize = 65536
+const CARVE_ELL_KEPT: usize = 49152
+const CARVE_ELL_MOST: usize = 16384
+// What `Corners.paths` holds of a chunk whose paths aren't recorded, and of one where nothing
+// starts, as in most.
+const UNMADE: i32 = -1
+const NO_PATHS: i32 = -2
 /// `(float) (Math.PI * 2)`, `(float) (Math.PI / 2)` and `(float) Math.PI`.
 const TURN: f32 = 6.2831855f32
 const QUARTER_TURN: f32 = 1.5707964f32
@@ -234,6 +238,9 @@ pub struct Carvers {
     table: List<Carver>
     /// The carvers each biome lists, by the biome's ID, as indexes into `table`.
     by_biome: List<List<usize>>
+    /// One of the biomes where they all list the same carvers, as they do in each of vanilla's
+    /// dimensions, so that no chunk's own is worked out to pick its carvers by; otherwise -1.
+    pub alike: i32
     /// The carvers every chunk has, where the biomes' aren't asked: the `carvers` probe's own.
     everywhere: List<usize>
     fixed: bool
@@ -263,6 +270,9 @@ impl Carvers {
             let list = try c.read_set(zip, value)
             c.by_biome[usize.wrap(b)] = list
         }
+        if not possible.is_empty() and possible.all(|b| c.by_biome[usize.wrap(b)] == c.by_biome[usize.wrap(possible[0])]) {
+            c.alike = possible[0]
+        }
         return c
     }
 
@@ -286,6 +296,7 @@ impl Carvers {
         return Carvers {
             table: [],
             by_biome: by_biome,
+            alike: -1,
             everywhere: [],
             fixed: false,
             refs: Map<String, usize>(),
@@ -384,6 +395,38 @@ struct CarveSlot {
     ells_step: List<i32> = List<i32>()
     widths: List<List<f32>> = List<List<f32>>()
     width_ptrs: List<usize> = List<usize>()
+    // Its chunk's place in `Corners`, and the carving it was last used in.
+    spot: usize = 0
+    used: i64 = 0
+}
+
+impl CarveSlot {
+    // Holds nothing, keeping its buffers.
+    fn clear(mut self) {
+        self.t_i32.clear()
+        self.t_f64.clear()
+        self.ells_f64.clear()
+        self.ells_step.clear()
+        self.widths.clear()
+        self.width_ptrs.clear()
+    }
+
+    // Works out the chunks its paths reach, none where nothing starts.
+    fn reach(mut self) {
+        self.min_cx = i32.MAX
+        self.max_cx = i32.MIN
+        self.min_cz = i32.MAX
+        self.max_cz = i32.MIN
+        for ti in 0..self.t_f64.len() {
+            let base = ti * 11usize
+            if (self.t_i32[base + 10usize] & 1) != 0 {
+                self.min_cx = self.min_cx.min(self.t_i32[base])
+                self.max_cx = self.max_cx.max(self.t_i32[base + 1usize])
+                self.min_cz = self.min_cz.min(self.t_i32[base + 2usize])
+                self.max_cz = self.max_cz.max(self.t_i32[base + 3usize])
+            }
+        }
+    }
 }
 
 /// What keeps a carver from a block of its ellipsoid: the cave's floor, or the canyon's widths.
@@ -401,22 +444,28 @@ struct Carving {
 }
 
 /// The biome of each chunk's corner at height 0, which the carvers of the 289 chunks about it are
-/// picked by, kept for the next of them in a window 128 chunks a side: a chunk's is at its `x`
-/// and `z` modulo 128, until a chunk 128 from it takes its place, so the chunks a carving asks
-/// for, and those of the chunks near it, never take each other's places. It holds 192 KB, from
-/// when it's first asked to keep one (D235).
+/// picked by, and the caves and canyons that start in it, kept for the next of them in a window 64
+/// chunks a side: a chunk's are at its `x` and `z` modulo 64, until a chunk 64 from it takes its
+/// place, so the chunks a carving asks for, and those of the chunks near it, never take each
+/// other's places. It holds 64 KB, from when it's first asked to keep one (D235), and up to about
+/// 4 MB of paths.
 pub struct Corners {
     keys: List<i64> = List<i64>()
     biomes: List<i32> = List<i32>()
-    // Direct-mapped 32x32 cache of each source chunk's simulated cave/canyon paths, avoiding
-    // redundant tunnel simulation across surrounding chunks while bounding per-worker RSS.
-    carve_keys: List<i64> = List<i64>()
+    // Where in `carve_slots` the paths that start in each chunk are, or `UNMADE` or `NO_PATHS`.
+    paths: List<i32> = List<i32>()
+    carve_slots: List<CarveSlot> = List<CarveSlot>()
+    // The places in `carve_slots` with none.
+    carve_free: List<i32> = List<i32>()
+    // What a chunk's paths are recorded into, so those kept take no more memory than they fill.
+    carve_new: CarveSlot = CarveSlot {}
     carve_seed: i64 = 0
     carve_min_y: i32 = 0
     carve_depth: i32 = 0
     carve_ready: bool = false
     carve_ells: usize = 0
-    carve_slots: List<CarveSlot> = List<CarveSlot>()
+    // How many chunks were carved, which each slot was last used at.
+    carve_turn: i64 = 0
     mask_words: List<u64>? = none
 }
 
@@ -428,83 +477,93 @@ impl Corners {
 
     /// Releases cached carver ellipsoid slots when a worker leaves Terrain jobs.
     pub fn clear_carve_cache(mut self) {
-        if not self.carve_slots.is_empty() or not self.carve_keys.is_empty() {
-            self.carve_slots = List<CarveSlot>()
-            self.carve_keys = List<i64>()
-        }
+        self.carve_slots = List<CarveSlot>()
+        self.carve_free = List<i32>()
+        self.carve_new = CarveSlot {}
+        self.paths = List<i32>()
         self.carve_ready = false
         self.carve_ells = 0
     }
 
-    /// Drops slots outside this chunk's 17x17 neighborhood instead of clearing the whole cache when over budget.
+    // Has the window ready for the chunk at `cx`, `cz`, whose world's the seed and bounds given,
+    // and where the paths kept are over the budget, lets go of those longest unused.
     fn ensure_carve_cache(mut self, seed: i64, min_y: i32, depth: i32, cx: i32, cz: i32) {
+        self.carve_turn += 1
         if self.carve_ready and self.carve_seed == seed and self.carve_min_y == min_y and self.carve_depth == depth {
-            if self.carve_ells <= CARVE_ELL_BUDGET {
-                return
-            }
-            for i in 0..CARVE_PLACES {
-                let key = self.carve_keys[i]
-                if key != NO_CARVE_KEY {
-                    let sx = i32.wrap(key)
-                    let sz = i32.wrap(key >> 32)
-                    if (sx - cx).abs() > RANGE or (sz - cz).abs() > RANGE {
-                        let drop_ells = self.carve_slots[i].ells_step.len()
-                        if self.carve_ells >= drop_ells {
-                            self.carve_ells -= drop_ells
-                        } else {
-                            self.carve_ells = 0
-                        }
-                        self.carve_keys[i] = NO_CARVE_KEY
-                        self.carve_slots[i] = CarveSlot {}
-                    }
-                }
+            if self.carve_ells > CARVE_ELL_BUDGET {
+                self.drop_unused(cx, cz)
             }
             return
         }
+        self.clear_carve_cache()
         self.carve_seed = seed
         self.carve_min_y = min_y
         self.carve_depth = depth
         self.carve_ready = true
-        self.carve_ells = 0
-        self.carve_keys = [NO_CARVE_KEY; CARVE_PLACES]
-        self.carve_slots.clear()
-        for _ in 0..CARVE_PLACES {
-            self.carve_slots.push(CarveSlot {})
-        }
-    }
-
-    // The biome kept for the chunk at `x`, `z`, whose `chunk_key` is `key`, if it's kept.
-    fn get(self, x: i32, z: i32, key: i64) -> i32? {
-        if self.keys.is_empty() {
-            return none
-        }
-        let i = corner_place(x, z)
-        if self.keys[i] != key {
-            return none
-        }
-        return some(self.biomes[i])
-    }
-
-    // Keeps `biome` for the chunk at `x`, `z`, whose `chunk_key` is `key`.
-    fn put(mut self, x: i32, z: i32, key: i64, biome: i32) {
+        self.paths = [UNMADE; CORNER_PLACES]
         if self.keys.is_empty() {
             // A key no chunk has: one whose `z` is `i32.MIN`, as the world ends far before it.
             self.keys = [i64(i32.MIN) << 32; CORNER_PLACES]
             self.biomes = [0; CORNER_PLACES]
         }
-        let i = corner_place(x, z)
-        self.keys[i] = key
-        self.biomes[i] = biome
+    }
+
+    // Lets go of the paths longest unused, but those the chunk at `cx`, `cz` is about to ask for.
+    fn drop_unused(mut self, cx: i32, cz: i32) {
+        var order = List<(i64, i32)>()
+        for i in 0..self.carve_slots.len() {
+            if self.carve_slots[i].ells_step.is_empty() {
+                continue
+            }
+            let key = self.keys[self.carve_slots[i].spot]
+            if (i32.wrap(key) - cx).abs() > RANGE or (i32.wrap(key >> 32) - cz).abs() > RANGE {
+                order.push((self.carve_slots[i].used, i32.wrap(i)))
+            }
+        }
+        order.sort()
+        for (_, i) in order {
+            if self.carve_ells <= CARVE_ELL_KEPT {
+                break
+            }
+            let spot = self.carve_slots[usize.wrap(i)].spot
+            self.forget_paths(spot)
+        }
+    }
+
+    // Has the paths of the chunk at the place, if they're kept, recorded again when next asked for.
+    fn forget_paths(mut self, spot: usize) {
+        let at = self.paths[spot]
+        self.paths[spot] = UNMADE
+        if at >= 0 {
+            self.carve_ells -= self.carve_slots[usize.wrap(at)].ells_step.len()
+            self.carve_slots[usize.wrap(at)] = CarveSlot {}
+            self.carve_free.push(at)
+        }
+    }
+
+    // Keeps what's in `carve_new` as the paths of the chunk at the place, and gives where.
+    fn keep_paths(mut self, spot: usize) -> i32 {
+        var slot = self.carve_new.copy()
+        slot.spot = spot
+        for w in slot.widths {
+            slot.width_ptrs.push(unsafe { w.as_ptr().addr() })
+        }
+        self.carve_ells += slot.ells_step.len()
+        var at = i32.wrap(self.carve_slots.len())
+        if let free = self.carve_free.pop() {
+            at = free
+            self.carve_slots[usize.wrap(at)] = slot
+        } else {
+            self.carve_slots.push(slot)
+        }
+        self.paths[spot] = at
+        return at
     }
 }
 
 // Where the chunk at `x`, `z` is kept in `Corners`.
 fn corner_place(x: i32, z: i32) -> usize {
     return usize.wrap((x & (CORNER_SIDE - 1)) | ((z & (CORNER_SIDE - 1)) * CORNER_SIDE))
-}
-
-fn carve_place(x: i32, z: i32) -> usize {
-    return usize.wrap((x & (CARVE_SIDE - 1)) | ((z & (CARVE_SIDE - 1)) * CARVE_SIDE))
 }
 
 /// `buildTerrain` of the chunk at `cx`, `cz` saved before the world grew down, `f` holding what was
@@ -601,80 +660,35 @@ pub fn generate_carving_mask_program(prog: Program, mat: Materials, ctx: Context
                 try start(carvers, carvers.everywhere, mut random, mut c, seed, sx, sz)
             } else {
                 let key = i64(u32.wrap(sx)) | (i64(u32.wrap(sz)) << 32)
-                let slot_idx = carve_place(sx, sz)
-                if corners.carve_keys[slot_idx] != key or key == NO_CARVE_KEY {
-                    var biome = 0
-                    if let known = corners.get(sx, sz, key) {
-                        biome = known
-                    } else {
-                        biome = try biomes.at(prog, (sx << 4) >> 2, 0, (sz << 4) >> 2)
-                        corners.put(sx, sz, key, biome)
-                    }
-                    corners.carve_slots[slot_idx].min_cx = i32.MAX
-                    corners.carve_slots[slot_idx].max_cx = i32.MIN
-                    corners.carve_slots[slot_idx].min_cz = i32.MAX
-                    corners.carve_slots[slot_idx].max_cz = i32.MIN
-                    let prev_ells = corners.carve_slots[slot_idx].ells_step.len()
-                    if corners.carve_ells >= prev_ells {
-                        corners.carve_ells -= prev_ells
-                    } else {
-                        corners.carve_ells = 0
-                    }
-                    corners.carve_slots[slot_idx].t_i32.clear()
-                    corners.carve_slots[slot_idx].t_f64.clear()
-                    corners.carve_slots[slot_idx].ells_f64.clear()
-                    corners.carve_slots[slot_idx].ells_step.clear()
-                    corners.carve_slots[slot_idx].widths.clear()
-                    corners.carve_slots[slot_idx].width_ptrs.clear()
+                let spot = corner_place(sx, sz)
+                if corners.keys[spot] != key {
+                    let biome = if carvers.alike >= 0 { carvers.alike } else { try biomes.at(prog, (sx << 4) >> 2, 0, (sz << 4) >> 2) }
+                    corners.forget_paths(spot)
+                    corners.keys[spot] = key
+                    corners.biomes[spot] = biome
+                }
+                var at = corners.paths[spot]
+                if at == UNMADE {
+                    corners.carve_new.clear()
                     var slot_random = WorldgenRandom.new(LegacyRandom.new(0))
-                    try record_start(carvers, carvers.by_biome[usize.wrap(biome)], mut slot_random, gen, seed, sx, sz, mut corners.carve_slots[slot_idx])
-                    let n_widths = corners.carve_slots[slot_idx].widths.len()
-                    if n_widths > 0usize {
-                        for wi in 0..n_widths {
-                            corners.carve_slots[slot_idx].width_ptrs.push(unsafe { (corners.carve_slots[slot_idx].widths[wi].as_ptr()).addr() })
-                        }
+                    try record_start(carvers, carvers.by_biome[usize.wrap(corners.biomes[spot])], mut slot_random, gen, seed, sx, sz, mut corners.carve_new)
+                    corners.carve_new.reach()
+                    if corners.carve_new.min_cx > corners.carve_new.max_cx {
+                        corners.paths[spot] = NO_PATHS
+                        continue
                     }
-                    var s_min_cx = i32.MAX
-                    var s_max_cx = i32.MIN
-                    var s_min_cz = i32.MAX
-                    var s_max_cz = i32.MIN
-                    let n_tuns = corners.carve_slots[slot_idx].t_f64.len()
-                    for ti in 0..n_tuns {
-                        let base = ti * 11usize
-                        if (corners.carve_slots[slot_idx].t_i32[base + 10usize] & 1) != 0 {
-                            let c0 = corners.carve_slots[slot_idx].t_i32[base]
-                            let c1 = corners.carve_slots[slot_idx].t_i32[base + 1usize]
-                            let c2 = corners.carve_slots[slot_idx].t_i32[base + 2usize]
-                            let c3 = corners.carve_slots[slot_idx].t_i32[base + 3usize]
-                            if c0 < s_min_cx { s_min_cx = c0 }
-                            if c1 > s_max_cx { s_max_cx = c1 }
-                            if c2 < s_min_cz { s_min_cz = c2 }
-                            if c3 > s_max_cz { s_max_cz = c3 }
-                        }
-                    }
-                    corners.carve_slots[slot_idx].min_cx = s_min_cx
-                    corners.carve_slots[slot_idx].max_cx = s_max_cx
-                    corners.carve_slots[slot_idx].min_cz = s_min_cz
-                    corners.carve_slots[slot_idx].max_cz = s_max_cz
-                    if key != NO_CARVE_KEY {
-                        corners.carve_keys[slot_idx] = key
-                    }
-                    corners.carve_ells += corners.carve_slots[slot_idx].ells_step.len()
+                    at = corners.keep_paths(spot)
                 }
-                if cx >= corners.carve_slots[slot_idx].min_cx and cx <= corners.carve_slots[slot_idx].max_cx and cz >= corners.carve_slots[slot_idx].min_cz and cz <= corners.carve_slots[slot_idx].max_cz {
-                    replay_slot(corners.carve_slots[slot_idx], mut c)
+                if at == NO_PATHS {
+                    continue
                 }
-                // Evict extreme outlier (>16384 ellipsoids) after replay;
-                // normal and mega caves stay cached up to `CARVE_ELL_BUDGET`.
-                if corners.carve_slots[slot_idx].ells_step.len() > 16384usize {
-                    let drop_ells = corners.carve_slots[slot_idx].ells_step.len()
-                    if corners.carve_ells >= drop_ells {
-                        corners.carve_ells -= drop_ells
-                    } else {
-                        corners.carve_ells = 0
-                    }
-                    corners.carve_keys[slot_idx] = NO_CARVE_KEY
-                    corners.carve_slots[slot_idx] = CarveSlot {}
+                let slot = usize.wrap(at)
+                corners.carve_slots[slot].used = corners.carve_turn
+                if cx >= corners.carve_slots[slot].min_cx and cx <= corners.carve_slots[slot].max_cx and cz >= corners.carve_slots[slot].min_cz and cz <= corners.carve_slots[slot].max_cz {
+                    replay_slot(corners.carve_slots[slot], mut c)
+                }
+                if corners.carve_slots[slot].ells_step.len() > CARVE_ELL_MOST {
+                    corners.forget_paths(spot)
                 }
             }
         }

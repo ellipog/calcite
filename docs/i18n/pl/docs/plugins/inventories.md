@@ -1,0 +1,279 @@
+---
+title: Ekwipunki
+description: Jak odczytywać i zmieniać zawartość ekwipunku gracza, tworzyć własne przedmioty, określać ich działanie i otwierać pojemniki bez powiązanego bloku.
+---
+
+# Ekwipunki
+
+Za pomocą `player_inventory` wtyczka uzyskuje dostęp do ekwipunku gracza. Zawartość każdego slotu odczytuje i zmienia osobno. Stosy przedmiotów są przekazywane przez ABI w tym samym formacie NBT, w jakim zapisuje je standardowy Minecraft. Każdy stos to tag złożony z polami `id`, `count` i opcjonalnym polem `components`. Pusty ciąg bajtów oznacza pusty slot. [Instancja live](live-instance.md#menus) może otwierać menu, w których sama zarządza slotami. Działa to także w klientach z modami.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "handsfree", name: "Hands free", version: "0.1.0")
+pub struct HandsFree {
+    join: Join
+}
+
+const OFF_HAND: u32 = 40
+
+// Players join with an empty off hand. What was there moves to the first
+// free hotbar slot, if there is one.
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let bag = try ctx.player_inventory(player)
+    let held = try ctx.inventory_get(bag, OFF_HAND)
+    if held.is_empty() { return }
+    for slot in 0u32..9 {
+        if (try ctx.inventory_get(bag, slot)).is_empty() {
+            try ctx.inventory_set(bag, slot, held)
+            try ctx.inventory_set(bag, OFF_HAND, [])
+            return
+        }
+    }
+}
+```
+
+Wtyczka prosi o uprawnienia `events` i `world_write` w pliku `plugin.toml`. Serwer przyznaje je na żądanie.
+
+## Ekwipunek gracza {#player-inventories}
+
+Ekwipunek gracza ma 41 slotów. Sloty od 0 do 8 tworzą pasek szybkiego dostępu, a od 9 do 35 mieszczą resztę przedmiotów. Sloty od 36 do 39 są przeznaczone kolejno na buty, nogawice, napierśnik i hełm. Slot 40 odpowiada drugiej ręce. Uchwyt zwracany przez `player_inventory` jest ważny do końca bieżącego wywołania. Serwer umieszcza zmiany w kolejce. Po zakończeniu obsługi zdarzenia wprowadza je w kolejności zgłoszeń. Kolejne odczyty w tym samym wywołaniu już je uwzględniają.
+
+| Wywołanie | Wynik | Możliwe błędy |
+| --- | --- | --- |
+| `player_inventory(player)` | Ekwipunek gracza. | `out_of_region`, `stale_handle`. |
+| `inventory_size(inventory)` | Liczba slotów w ekwipunku gracza, czyli 41. | `stale_handle`, jeśli uchwyt pochodzi z innego wywołania lub gracz opuścił serwer. `out_of_region`. |
+| `inventory_get(inventory, slot)` | Stos ze wskazanego slotu w formacie NBT lub pusty ciąg bajtów, jeśli slot jest pusty. | `bad_argument` dla numeru slotu powyżej 40. `stale_handle`, `out_of_region`. |
+| `inventory_set(inventory, slot, item)` | Umieszcza stos w slocie lub opróżnia slot, jeśli przekażesz pusty ciąg bajtów. Wymaga `world_write`. | `bad_argument`, jeśli numer slotu przekracza 40, stos nie ma pola tekstowego `id` lub komponenty są niezgodne ze swoimi kodekami. `bad_layout`, jeśli `item` nie jest w formacie NBT. `conflict` po użyciu `player_grant_items` w tym samym wywołaniu. `stale_handle`, `out_of_region`. |
+
+Te funkcje działają też na innych ekwipunkach. Ekwipunek przekazany podczas obsługi `"container_open"` możesz zmieniać. Ekwipunki ze zdarzeń `"inventory_click"`, `"virtual_menu"` i `"container_close"` są tylko do odczytu (błąd `denied` przy próbie użycia `inventory_set`). Z [wirtualnego pojemnika](#virtual-containers) możesz korzystać do końca wywołania, w którym został otwarty. Każdy z tych ekwipunków może mieć inny rozmiar, więc sprawdź go za pomocą `inventory_size`.
+
+## Własne przedmioty {#custom-items}
+
+Zarejestruj typ przedmiotu podczas ładowania wtyczki, korzystając z uprawnienia `registries`. Wtyczki natywne i wtyczki Wasm mogą korzystać z tego samego SDK. W poniższym przykładzie serwer zapisuje przedmiot pod identyfikatorem `smith:charm`. W kliencie bez modyfikacji gracz widzi szmaragd, chyba że paczka zasobów zawiera własny model przedmiotu. Jeśli gracze mają otrzymywać przedmiot wyłącznie od serwera, ustaw `creative: false`.
+
+```calx
+import calcite.{AbiError, GlobalCtx, RegionCtx}
+import calcite.attrs.{plugin}
+import calcite.item_types.{ItemType, register_private_component}
+import calcite.items.{edit_item, new_item}
+import calcite.kit.{Part}
+import std.nbt.{Tag}
+
+@plugin(id: "smith", name: "Smith", version: "0.1.0")
+pub struct Smith {
+    content: Content
+}
+
+pub struct Content {}
+
+impl Part for Content {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try register_private_component(ctx, "charges", Tag.String("int"))
+        var charm = ItemType { base: "minecraft:emerald", max_stack: 1, creative: false }
+        charm.components.insert("smith:charges", Tag.Int(7))
+        _ = try charm.register(ctx, "charm")
+    }
+}
+
+pub fn make_charm(ctx: RegionCtx) -> List<u8> ! AbiError {
+    var item = try new_item("smith:charm")
+    try item.named("Aurora")
+    try item.model("smith:aurora")
+    try item.glint(true)
+    return try item.build(ctx)
+}
+
+pub fn spend(ctx: RegionCtx, stack: List<u8>) -> List<u8>? ! AbiError {
+    if stack.is_empty() { return none }
+    var item = try edit_item(ctx, stack)
+    if item.item_id() != "smith:charm" { return none }
+    let Tag.Int(n) = try item.component(ctx, "smith:charges") else return none
+    if n < 1 { return none }
+    try item.set("smith:charges", Tag.Int(n - 1))
+    return some(try item.build(ctx))
+}
+```
+
+W jednym wywołaniu regionalnej funkcji zwrotnej odczytaj bieżącą zawartość slotu za pomocą `inventory_get` i przekaż ją do `spend`. Wywołaj `inventory_set` tylko wtedy, gdy wynikiem jest `some`. Funkcja `build` sprawdza cały stos bez zmiany ekwipunku. Nigdy nie zapisuj w ekwipunku migawki z poprzedniego wywołania funkcji zwrotnej.
+
+Funkcja `change` sprawdza, jakie zmiany wprowadzono w komponencie, a `component` odczytuje jego aktualną wartość z uwzględnieniem wartości domyślnej. Funkcja `unset` ukrywa wartość domyślną, `reset` ją przywraca, a `copy_component` kopiuje pojedynczą wartość po uwzględnieniu zmian. Za pomocą `set` możesz ustawić dowolny zapisywany komponent, o ile jego kodek akceptuje podaną wartość. Reguły `Tool` są rozpatrywane po kolei, osobno dla szybkości wydobycia i dla przedmiotów wypadających z bloku. Funkcja `modifier` zastępuje jedną parę złożoną z atrybutu i identyfikatora, a `on_consume` dodaje efekt na końcu listy.
+
+Funkcje `put_data` i `put_tag` zapisują dane `custom_data` w przestrzeni nazw wtyczki. Klient je widzi, więc nigdy nie ustalaj na ich podstawie liczby ładunków ani właściciela przedmiotu. Komponent prywatny pozostaje na serwerze i mogą go odczytać inne wtyczki serwerowe.
+
+### Indywidualne opisy przedmiotów {#lore-per-viewer}
+
+Funkcja `player_item_lore(player, rows)` pozwala wyświetlić wybranemu graczowi inne opisy przedmiotów bez zmieniania samych przedmiotów. W SDK wypełnij strukturę `ViewerLore` za pomocą `put(ctx, key, lines)` i wyślij ją z regionu gracza funkcją `send`. Nowe opisy zastępują wszystkie opisy wyświetlane wcześniej temu graczowi przez wtyczkę. Wysłanie pustej struktury usuwa je wszystkie. Opisy pozostają widoczne do rozłączenia gracza lub przeładowania wtyczki.
+
+Parametr `key` to ścieżka jednego z własnych przedmiotów wtyczki, np. `charm`. Aby dodać wiersz opisu do innego stosu, przypisz mu klucz za pomocą `viewer_key`. Inni klienci widzą ten klucz, więc używaj go wyłącznie do wyświetlania opisów. Klucz bez wierszy ukrywa opis przedmiotu. Gracze w trybie kreatywnym widzą zapisany opis.
+
+Dla klucza z innej przestrzeni nazw funkcja zwraca `denied`. Błąd `bad_argument` występuje, gdy podasz więcej niż 32 klucze, 16 wierszy na klucz, 256 bajtów na wiersz lub 8192 bajty łącznie.
+
+### Zdolności przedmiotów {#item-abilities}
+
+Moduł `calcite.item_abilities` przypisuje jedną akcję do kliknięcia z przedmiotem w ręce. Za pomocą `@on` wybierz zdarzenia, które uruchamiają zdolność. Może to być `"player_use_item"` (kliknięcie prawym przyciskiem myszy), `"player_interact_block"`, `"player_interact_entity"` lub `"player_swing"`. Funkcja `ability_input(ctx, e)` odczytuje zdarzenie i zwraca `none`, jeśli ręka jest pusta lub inna funkcja już obsłużyła kliknięcie. Funkcja `claim(ctx, rule)` sprawdza przedmiot, rękę i to, czy gracz się skrada. Następnie ponownie sprawdza slot i oznacza kliknięcie jako obsłużone, dlatego wywołaj ją przed wykonaniem jakiejkolwiek akcji.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.item_abilities.{Ability, ability_input}
+import calcite.kit.{Event}
+
+@plugin(id: "mender", name: "Mender", version: "0.1.0")
+pub struct Mender {
+    mend: Mend
+}
+
+// Sneak and right-click with an amethyst shard to heal two hearts, every five seconds.
+@on("player_use_item")
+pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
+    let rule = Ability { item: "minecraft:amethyst_shard", sneaking: some(true), cooldown_ticks: 100 }
+    var click = (try ability_input(ctx, e)) else return
+    if try click.claim(ctx, rule) {
+        try ctx.player_heal(click.player, 4.0f32)
+    }
+}
+```
+
+- Parametr `cooldown_ticks` (od 0 do 72000) włącza na przedmiocie standardowy wskaźnik czasu odnowienia. Działa tylko ze zdarzeniem `"player_use_item"`. Zamachu ręką nie można anulować, więc oznaczenie go jako obsłużonego nie powstrzyma ataku.
+- Kliknięcie bloku może też wywołać zdarzenie użycia przedmiotu. Osobna dla każdego gracza struktura `AbilityGate` pozwala uruchomić daną zdolność najwyżej raz na tick.
+- Rozpoznawaj przedmiot po identyfikatorze lub prywatnym komponencie. Nie polegaj na nazwie ani opisie, bo gracz może je skopiować.
+
+W obsłudze przedmiotów pomagają też poniższe moduły.
+
+| Moduł | Zastosowanie |
+| --- | --- |
+| `calcite.item_cooldowns` | Pozwala wtyczce śledzić czasy odnowienia i liczbę ładunków. Przedmioty i zdarzenia wyzwalające o tej samej wartości `group` mają wspólny czas odnowienia i wspólną pulę ładunków. Funkcja `Cooldowns.claim(tick, rule)` zużywa ładunek, jeśli był dostępny, i zwraca informację, czy się to udało. Funkcja `read` podaje liczbę pozostałych ładunków. Na każdego gracza przypada jedna tabela z 64 grupami. Serwer jej nie zapisuje, a klient jej nie wyświetla. |
+| `calcite.item_triggers` | Funkcja `first_trigger(ctx, e, rules)` zwraca indeks pierwszej reguły pasującej do zdarzenia. Uwzględnia m.in. przedmiot, rękę, blok, świat i uprawnienia. Sama nie uruchamia żadnej akcji. |
+| `calcite.item_instances` | Obsługuje unikatowe przedmioty. Każdy otrzymuje numer seryjny i numer wersji w prywatnych komponentach oraz własny zapis na serwerze. Moduł odrzuca kopie starszych wersji. Korzystaj z niego tylko w instancji globalnej. W nagłówku modułu znajdziesz opis bezpiecznego przekazywania przedmiotów. |
+| `calcite.item_models` | Umożliwia narzędziu do budowania wtyczki tworzenie definicji przedmiotów, modeli, tekstur i plików wyposażenia dla paczki zasobów (`ModelPack`). Umieść te pliki w katalogu wtyczki przed jej spakowaniem. |
+
+### Zestawy wyposażenia i statystyki {#equipment-sets-and-stats}
+
+Moduł `calcite.equipment` pozwala podczas obsługi `"player_equipment_changed"` odczytać, co gracz ma na sobie. Funkcja `set_count(e, pieces)` liczy założone elementy zestawu, a `Bonuses` gromadzi do ośmiu efektów i przekazuje je za pomocą [`player_equipment_effects`](players.md#gear-bonuses). Moduł `calcite.item_stats` sumuje wartości danej statystyki ze wszystkich założonych elementów wyposażenia. Wtyczka określa statystykę, np. szansę na trafienie krytyczne, i decyduje, jak wykorzystać wynik.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.equipment.{Bonuses, Piece, Slot, set_count}
+import calcite.kit.{Event}
+
+@plugin(id: "goldset", name: "Gold set", version: "0.1.0")
+pub struct GoldSet {
+    dress: Dress
+}
+
+// Two pieces of gold armor give Haste I, all four give Haste II.
+@on("player_equipment_changed")
+pub fn dress(ctx: RegionCtx, e: Event) ! AbiError {
+    if e.get<bool>("unavailable") ?? false { return }
+    let worn = try set_count(e, [
+        Piece { slot: Slot.Head, item: "minecraft:golden_helmet" },
+        Piece { slot: Slot.Chest, item: "minecraft:golden_chestplate" },
+        Piece { slot: Slot.Legs, item: "minecraft:golden_leggings" },
+        Piece { slot: Slot.Feet, item: "minecraft:golden_boots" },
+    ])
+    var gains = Bonuses {}
+    if worn >= 2 { try gains.offer("minecraft:haste", if worn == 4 { 1 } else { 0 }) }
+    try gains.apply(ctx, e)
+}
+```
+
+## Tworzenie stosów bez SDK {#building-stacks-without-the-sdk}
+
+| Wywołanie | Działanie | Możliwe błędy |
+| --- | --- | --- |
+| `item_make(item, count, components)` | Tworzy stos zawierający `count` sztuk przedmiotu wskazanego przez wpis rejestru `item`. W parametrze `components` przekaż tag złożony ze zmianami komponentów danych w takim samym formacie jak w polu `components` stosu. Znak `!` przed identyfikatorem usuwa dany komponent. Jeśli nie ma zmian, przekaż pusty ciąg bajtów. Funkcja zwraca stos w formacie NBT akceptowanym przez `inventory_set`. Sprawdza go tak samo jak standardowy Minecraft sprawdza stos utworzony na podstawie argumentu polecenia. Każdy komponent musi być zgodny ze swoim kodekiem, a liczba sztuk musi mieścić się w zakresie od 1 do maksymalnego rozmiaru stosu danego przedmiotu. | `bad_handle`, jeśli wpis nie wskazuje przedmiotu. `bad_argument`, jeśli podano powietrze, liczbę sztuk spoza zakresu od 1 do maksymalnego rozmiaru stosu, nieistniejący typ komponentu, wartość odrzucaną przez kodek lub komponent wtyczki, który jest wysyłany, ale nigdy nie jest zapisywany. Ten sam błąd występuje, gdy `custom_data` ustawia `"calcite:item"`, stos zajmuje ponad 2 MiB w formacie NBT lub `components` nie jest tagiem złożonym. `bad_layout`, jeśli `components` nie jest w formacie NBT. `wrong_phase`, jeśli rejestry świata nie są jeszcze dostępne, np. w `on_load`. |
+| `item_component(stack, component)` | Na podstawie wpisu typu komponentu w rejestrze zwraca jeden komponent danych stosu w formacie NBT. Zwraca wartość ze stosu, a jeśli jej nie ma, domyślną wartość przedmiotu. Jeśli brakuje obu wartości lub stos jest pusty, zwraca pusty ciąg bajtów. | `bad_handle`, jeśli wpis nie wskazuje typu komponentu. `bad_argument`, jeśli z danych nie można odczytać stosu. `bad_layout`, jeśli `stack` nie jest w formacie NBT. `wrong_phase`, jeśli rejestry świata nie są jeszcze dostępne. |
+
+```calx
+let sword = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")
+let damage = try ctx.id_resolve(REGISTRY_DATA_COMPONENT_TYPE, "minecraft:damage")
+var patch = List<u8>()
+encode_any(parse_snbt("\{'minecraft:damage': 5, 'minecraft:custom_name': 'Edge'\}")!, mut patch)
+let edge = try ctx.item_make(sword, 1, patch)
+let worn = try ctx.item_component(edge, damage)    // 5, as NBT
+```
+
+## Wirtualne pojemniki {#virtual-containers}
+
+Wtyczka może otworzyć ekran pojemnika niepowiązanego z żadnym blokiem i użyć go jako menu z przyciskami. Domyślnie przedmioty w takim menu służą tylko do wyświetlania. Kliknięcie nie przenosi niczego w menu ani w ekwipunku gracza, a zamknięcie menu przywraca poprzedni stan kursora. Wtyczka może jednak zezwolić na przenoszenie przedmiotów. Poniższe funkcje wymagają uprawnienia `virtual` i działają na graczu w regionie, w którym je wywołano.
+
+| Wywołanie | Działanie | Możliwe błędy |
+| --- | --- | --- |
+| `inventory_open_virtual(player, menu, title)` | Otwiera ekran po pomyślnym zakończeniu wywołania. Zwraca ekwipunek, który możesz wypełnić za pomocą `inventory_set` jeszcze w tym samym wywołaniu. Parametr `menu` przyjmuje wartości od `minecraft:generic_9x1` do `minecraft:generic_9x6` (od 9 do 54 slotów), `minecraft:anvil` (3) lub `minecraft:hopper` (5). Parametr `title` to komponent tekstowy. | `unsupported` dla innego menu. `bad_handle`, jeśli uchwyt nie wskazuje menu. `denied` podczas obsługi `"container_open"` lub `"container_close"`. `bad_layout` lub `bad_argument` w przypadku nieprawidłowego tytułu. |
+| `inventory_track_virtual(inventory, key)` | W tym samym wywołaniu włącza odbieranie zdarzeń `"virtual_menu"` dotyczących tego ekranu i zwraca numer widoku. Parametr `key` to liczba, którą wtyczka wybiera, aby odróżniać swoje menu. | `bad_argument` dla klucza ujemnego. `conflict`, jeśli śledzenie ekranu jest już włączone. `denied` dla ekranu innej wtyczki. |
+| `inventory_set_virtual_interactive(inventory, put, take)` | Po włączeniu śledzenia, w tym samym wywołaniu, pozwala określić, do których slotów gracz może wkładać przedmioty i z których może je wyjmować. W parametrach `put` i `take` każdemu slotowi odpowiada jeden bit. Najmniej znaczący bit odpowiada slotowi 0. | `conflict`, jeśli nie włączono śledzenia. `unsupported` dla kowadła. `bad_argument`, jeśli ustawiono bit za ostatnim slotem. `denied` dla ekranu innej wtyczki lub ekranu, który jest już otwarty. |
+| `inventory_edit_virtual(player, view)` | Zwraca kopię zawartości slotów otwartego ekranu do edycji za pomocą `inventory_set`. Po pomyślnym zakończeniu wywołania wszystkie zmiany wchodzą w życie jednocześnie. | `stale_handle`, jeśli ekran nie jest już otwarty. `denied` dla ekranu innej wtyczki. `conflict`, jeśli w kolejce jest już edycja lub zamknięcie ekranu. |
+| `inventory_set_virtual_title(inventory, title)` | W ramach takiej edycji zmienia tytuł bez zamykania ekranu. | `unsupported` dla kowadła lub leja. `denied`, jeśli ekwipunek nie jest kopią do edycji. |
+| `inventory_close_virtual(player, view)` | Zamyka ekran, jeśli gracz nadal ma otwarty ten sam widok. | Jak w `inventory_edit_virtual`. |
+
+Jeśli choć jeden zapis się nie powiedzie, serwer odrzuca całą edycję. W menu z podziałem na strony zmieniaj zawartość slotów i tytuł w ramach jednej edycji.
+
+Zdarzenie `"virtual_menu"` informuje o otwarciu ekranu, kliknięciu gracza i zamknięciu ekranu. W poniższym przykładzie polecenie `/menu` otwiera menu z jednym rzędem slotów i szmaragdem pośrodku. Kliknięcie szmaragdu zamyka menu.
+
+```calx
+import calcite.{AbiError, REGISTRY_MENU, RegionCtx, VIRTUAL_MENU_PHASE_CLICK}
+import calcite.attrs.{Owner, command, on, permission, plugin, session}
+import calcite.items.{new_item}
+import calcite.kit.{Event, Source, Text, tell}
+
+@plugin(id: "menus", name: "Menus", version: "0.1.0")
+pub struct Menus {
+    use_menu: UseMenu
+    open_menu: OpenMenu
+    menu: Menu
+    clicked: Clicked
+}
+
+const MAIN: i64 = 1
+
+@permission("menus.use")
+pub struct UseMenu {}
+
+// The menu the player has open, for the clicks in it.
+@session(per: Owner.Player)
+pub struct OpenMenu {
+    pub number: i64 = 0
+}
+
+@command("menu", requires: "menus.use")
+pub fn menu(ctx: RegionCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.plain("Only players can use this.")
+    let row = try ctx.id_resolve(REGISTRY_MENU, String("minecraft:generic_9x1"))
+    let screen = try ctx.inventory_open_virtual(player, row, try Text.plain("Menu").component(ctx))
+    var button = try new_item("minecraft:emerald")
+    try button.named("Say hello")
+    try ctx.inventory_set(screen, 4, try button.build(ctx))
+    try (OpenMenu { number: try ctx.inventory_track_virtual(screen, MAIN) }).put(ctx, player)
+}
+
+@on("virtual_menu")
+pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    if e.get<i64>("key") != some(MAIN) or e.get<u32>("phase") != some(VIRTUAL_MENU_PHASE_CLICK) { return }
+    if e.get<i32>("slot") == some(4) {
+        try tell(ctx, player, Text.plain("Hello!"))
+        try ctx.inventory_close_virtual(player, (try OpenMenu.of(ctx, player)).number)
+    }
+}
+```
+
+Wtyczka prosi o uprawnienia `commands`, `events`, `persistence`, `virtual` i `world_write`. W rozdziale [Zdarzenia](events.md#blocks-items-and-inventories) znajdziesz opis poszczególnych faz i dowiesz się, jak wcześniej przechwycić kliknięcie za pomocą `"inventory_click"`. Jeśli klient wyśle drugie kliknięcie, zanim otrzyma wynik pierwszego, serwer pominie drugie kliknięcie i ponownie wyśle zawartość ekranu.
+
+Aby gracze mogli przechowywać przedmioty w takim menu, wywołaj `inventory_set_virtual_interactive` po `inventory_track_virtual`. Jeśli chcesz udostępnić dwa pierwsze rzędy skrzyni, ustaw zarówno `put`, jak i `take` na `(1u64 << 18) - 1`. Pozostałe sloty nadal będą działać jak przyciski. W udostępnionych slotach gracz przenosi przedmioty tak jak w skrzyni. Po każdym kliknięciu wtyczka otrzymuje zdarzenie `"virtual_menu"` z aktualną zawartością slotów. Za te przedmioty odpowiada wtyczka, więc zapisuj je po każdym kliknięciu. Po zamknięciu ekranu gracz odzyskuje tylko to, co trzymał pod kursorem. W fazie `closed` wtyczka ponownie otrzymuje zawartość slotów.
+
+## Przekazywanie całego zestawu {#giving-a-whole-kit}
+
+Funkcja `player_grant_items(player, sequence, items)` przekazuje graczowi kilka stosów naraz. Jeśli zabraknie miejsca choćby na jeden z nich, gracz nie otrzyma żadnego. Funkcja działa tylko w poleceniu, które gracz wykonuje we własnym regionie (w innych przypadkach zwraca `denied`), i wymaga uprawnienia `world_write`.
+
+- Parametr `items` to lista NBT zawierająca od 1 do 36 stosów i zajmująca najwyżej 262 144 bajty. Stosy trafiają na pasek szybkiego dostępu i do 27 slotów nad nim. Nic nie wypada na ziemię. Jeśli zabraknie miejsca, funkcja zwraca `denied`, także w trybie kreatywnym.
+- Wartość `sequence` musi być o jeden większa od liczby zwracanej przez `player_grant_sequence(player)`, która początkowo wynosi 0. Inna wartość powoduje błąd `conflict`, dzięki czemu ponowienie polecenia nie pozwala dwukrotnie odebrać zestawu. Ten sam błąd wystąpi, jeśli w tym wywołaniu wtyczka zmieniła już ekwipunek.
+- Gracz otrzymuje przedmioty po pomyślnym wykonaniu polecenia i tylko wtedy, gdy zawartość ekwipunku, położenie gracza i wybrany slot nie uległy zmianie. Zanim zapiszesz, że gracz odebrał zestaw, sprawdź w kolejnym poleceniu, czy licznik wzrósł.
+- Każda wtyczka ma osobny licznik dla każdego gracza. Licznik zeruje się po ponownym połączeniu gracza lub restarcie serwera.
+
+Zobacz też [opis funkcji API dla ekwipunków](api/inventory.md).

@@ -68,7 +68,7 @@ Calcite 额外提供的专用命令如下，列在原版命令之后。`gmc` 及
 | `plugin ...` | 查找、安装、更新、删除和重载插件（见[安装插件](installing-plugins.md)） |
 | `flyspeed [<speed>]` | 按原版飞行速度的倍数设置玩家飞行速度（最高 1,000 倍），用于测试。飞行时服务端对移动过快的判定阈值会同步放宽，避免高速飞行被拉回 |
 | `dimension <dimension> [<player>]` | 将玩家传送至指定维度，用于测试 |
-| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | 查看或切换 Calcite 命令与游戏内提示的语言（在控制台执行时同时切换控制台界面与 Calcite 服务端日志语言） |
+| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv\|de\|pl]` | 查看或切换 Calcite 命令与游戏内提示的语言（在控制台执行时同时切换控制台界面与 Calcite 服务端日志语言） |
 
 为 Paper 制作的插件可以像在 Paper 上那样占用其中某个命令的名称，例如 `/health`。插件启动时日志会提示一次。此时 Calcite 自己的命令为 `/calcite:health`。该名称始终可用，因此请在脚本中使用它。
 
