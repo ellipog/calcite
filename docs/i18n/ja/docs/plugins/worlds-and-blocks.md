@@ -196,7 +196,7 @@ fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
 | `world_set_pvp(world, enabled)` | そのワールドでプレイヤー同士がダメージを与えられるかどうか。 | `stale_handle`。 |
 | `world_set_spawning(world, enabled)` | そのワールドでモブがスポーンするかどうか。 | `stale_handle`。 |
 | `world_set_difficulty(world, difficulty)` | 0 はピースフル、1 はイージー、2 はノーマル、3 はハード。 | ほかの数値は `bad_argument`。 |
-| `world_set_time(world, ticks)` | ワールドの既定の時計を設定します。 | 負のティック数は `bad_argument`。時計のないワールドは `unsupported`。 |
+| `world_set_time(world, ticks)` | ワールドの既定の時計を設定します。以後そのワールドは独自の時刻を持ち、そこで実行した `/time` もその時刻を動かします。 | 負のティック数は `bad_argument`。時計のないワールドは `unsupported`。 |
 | `world_set_weather(world, weather, ticks)` | 0 は晴れ、1 は雨、2 は雷雨で、指定した時間だけ続きます。`"weather_change"` を発火します。 | ほかの数値と、1 未満の時間は `bad_argument`。天候のないワールドは `unsupported`。 |
 
 ## テレポートの前に場所を調べる {#looking-at-a-place-before-a-teleport}

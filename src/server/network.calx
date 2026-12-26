@@ -12257,6 +12257,15 @@ fn local_request_name(name: String) -> bool {
     return true
 }
 
+// A change to one of a world's own clocks: its ticks set, with the part of a tick begun again, or
+// moved on or back; whether it's paused; or its rate.
+enum ClockEdit {
+    Set(i64)
+    Move(i64)
+    Pause(bool)
+    Rate(f32)
+}
+
 pub struct Network {
     has_equipment_bonuses: bool = false
     // Whether a player may see a time or a weather of their own.
@@ -46478,8 +46487,25 @@ impl Network {
     // players can move items in had in its slots as it closed, which only its owner has now.
     fn virtual_menu_gone(mut self, view: VirtualMenu, phase: u32, held: Shared<List<Tag?>>?) {
         let ok(input) = frame_event(menu_fields(view, phase)) else return
+        // So its handler can look the UUID up (CAL-3190). In the server scope it reads the players'
+        // states too.
+        let slots = self.by_joining()
+        var joined = List<usize>()
+        let whole = self.whole_world()
+        let (directory, _) = self.player_directory(slots, false, mut joined, whole)
+        let worlds = Shared(self.plugin_worlds())
+        let profiles = self.users.profiles_snapshot(self.clock.unix_ms)
         if let d = mut self.driver.value {
+            let previous_worlds = d.host.bindings.worlds.take()
+            let previous_online = d.host.bindings.online.take()
+            let previous_profiles = d.host.bindings.profiles.take()
+            d.host.bindings.worlds = some(worlds)
+            d.host.bindings.online = some(directory)
+            d.host.bindings.profiles = some(profiles)
             _ = d.host.dispatch_virtual_menu(usize(view.owner), view.epoch, input, held)
+            d.host.bindings.profiles = previous_profiles
+            d.host.bindings.online = previous_online
+            d.host.bindings.worlds = previous_worlds
         }
     }
 
@@ -46495,7 +46521,12 @@ impl Network {
     fn virtual_menu_event(mut self, con: mut Connection, view: VirtualMenu, phase: u32, click: (i32, i32, i32)?, held: Shared<List<Tag?>>?) {
         if not self.menu_owner_live(view) { return }
         if con.closing or con.gone or not player_alive(con) or player_id(con) != view.uuid {
-            if click == none { self.virtual_menu_gone(view, phase, held) }
+            if click == none {
+                // One who died is still online, and the handler finds them there.
+                let back = not con.closing and not con.gone and self.lend_player(con)
+                self.virtual_menu_gone(view, phase, held)
+                self.take_lent(mut con, back)
+            }
             return
         }
         var fields = menu_fields(view, phase)
@@ -49360,18 +49391,29 @@ impl Network {
         if not self.plugins_listen(event) { return none }
         let ok(input) = frame_event(fields) else return none
         let worlds = Shared(self.plugin_worlds())
+        // The handlers look players up as any global call does (CAL-3190).
+        let slots = self.by_joining()
+        var joined = List<usize>()
+        let (directory, _) = self.player_directory(slots, false, mut joined)
+        let profiles = self.users.profiles_snapshot(self.clock.unix_ms)
         let whole = self.lend_whole()
         var drawn: EntityDraws? = none
         var outcome = EventOutcome()
         if let driver = mut self.driver.value {
             let previous = driver.host.bindings.worlds.take()
+            let previous_online = driver.host.bindings.online.take()
+            let previous_profiles = driver.host.bindings.profiles.take()
             driver.host.bindings.worlds = some(worlds)
+            driver.host.bindings.online = some(directory)
+            driver.host.bindings.profiles = some(profiles)
             if let loan = whole { bind_whole(mut driver.host, loan) }
             let client = driver.host.client
             driver.host.client = 0
             outcome = driver.host.dispatch_fields(event, SCOPE_GLOBAL, input)
             driver.host.client = client
             if whole != none { drawn = unbind_whole(mut driver.host) }
+            driver.host.bindings.profiles = previous_profiles
+            driver.host.bindings.online = previous_online
             driver.host.bindings.worlds = previous
         }
         self.give_back_draws(drawn)
@@ -122974,24 +123016,29 @@ impl Network {
         var clocks = if let (d, _) = told { self.clocks_in(d) } else { self.world.clocks.copy() }
         let i = clocks.index_of(id) else return 0
         let total = clocks.clocks[i].total_ticks
-        var found: (bool, i64)? = none
-        for m in self.world.markers {
-            if m.clock == id and m.name.namespace == marker.namespace and m.name.path == marker.path {
-                found = some((m.occurs_at(total), m.resolve_to(total)))
-            }
-        }
         var result = 0
-        if let (at, to) = found {
-            if at {
-                result = 1
-            } else {
+        if let (at, to) = self.marker_of(id, marker, total) {
+            result = 1
+            var may = true
+            if not at {
                 let name = clocks.clocks[i].name.to_string()
                 let amount = if let (d, reason) = told { self.choose_skip(d, name, total, to - total, reason) } else { some(to - total) }
+                may = amount != none
                 if let ticks = amount {
                     clocks.clocks[i].total_ticks = (total + ticks).max(0)
                     clocks.clocks[i].partial_tick = 0.0f32
                 }
                 result = 2
+            }
+            if let (d, _) = told {
+                if let shared = self.moves_too(d, id) {
+                    if let (there, goes) = self.marker_of(id, marker, shared.0) {
+                        if may and not there {
+                            self.move_shared(d, id, ClockEdit.Set(goes), cause)
+                            result = 2
+                        }
+                    }
+                }
             }
         }
         if let (d, _) = told { self.put_clocks(d, clocks, i, cause) } else {
@@ -122999,6 +123046,45 @@ impl Network {
             self.clock_changed(i, cause)
         }
         return result
+    }
+
+    // Whether the clock `id`, having run `total` ticks, is at its marker `marker`, and the ticks it's
+    // moved there with: none where it has no marker of that name.
+    fn marker_of(self, id: i32, marker: Identifier, total: i64) -> (bool, i64)? {
+        var found: (bool, i64)? = none
+        for m in self.world.markers {
+            if m.clock == id and m.name.namespace == marker.namespace and m.name.path == marker.path {
+                found = some((m.occurs_at(total), m.resolve_to(total)))
+            }
+        }
+        return found
+    }
+
+    // The ticks of the clock `id` that all worlds share, whether it's paused and its rate, where a
+    // command or sleep in the world `d` moves it beside the world's own (CAL-3131). None where the
+    // world has none of its own, and while the server follows Paper, where each world has its own
+    // time and leaves the others' alone (CAL-2839).
+    fn moves_too(self, d: usize, id: i32) -> (i64, bool, f32)? {
+        if self.world.dims[d].clocks_override == none or self.follows_paper() { return none }
+        let i = self.world.clocks.index_of(id) else return none
+        let c = self.world.clocks.clocks[i].copy()
+        return some((c.total_ticks, c.paused, c.rate))
+    }
+
+    // Changes the clock `id` that all worlds share, where `moves_too` says so.
+    fn move_shared(mut self, d: usize, id: i32, edit: ClockEdit, cause: u32?) {
+        if self.moves_too(d, id) == none { return }
+        let i = self.world.clocks.index_of(id) else return
+        match edit {
+            ClockEdit.Set(ticks) => {
+                self.world.clocks.clocks[i].total_ticks = ticks
+                self.world.clocks.clocks[i].partial_tick = 0.0f32
+            },
+            ClockEdit.Move(ticks) => self.world.clocks.clocks[i].total_ticks = ticks,
+            ClockEdit.Pause(on) => self.world.clocks.clocks[i].paused = on,
+            ClockEdit.Rate(rate) => self.world.clocks.clocks[i].rate = rate,
+        }
+        self.clock_changed(i, cause)
     }
 
     // `canPlayerFitWithinBlocksAndEntitiesWhen`: whether the player's box in the pose `pose`,
@@ -164817,17 +164903,21 @@ impl Network {
             none => self.world.dims[d].default_clock,
         }
         let id = chosen else fail Failure.alone(Component.translatable("commands.time.no_default_clock", [Component.literal(self.type_name(d))]))
-        // Those the level goes by.
+        // Those the level goes by. Each change is made to the clock that all worlds share too, as in
+        // vanilla (CAL-3131), but not while the server follows Paper. Only where neither would change
+        // does it fail.
         var clocks = self.clocks_in(d)
         let i = clocks.index_of(id) else fail Failure.alone(Component.literal(cmd_no_clock(self.active_cmd_locale, "{id}")))
         let name = clocks.clocks[i].name.to_string()
         let total = clocks.clocks[i].total_ticks
+        let shared = self.moves_too(d, id)
         match action {
             TimeAction.Set(t) => {
-                if total == i64(t) {
+                if total == i64(t) and (if let s = shared { s.0 == total } else { true }) {
                     fail Failure.alone(Component.translatable_args("commands.time.set.already_at_time", [named_text(name), Argument.Number(Tag.Int(t))]))
                 }
                 if let ticks = self.choose_skip(d, name, total, i64(t) - total, "command") {
+                    self.move_shared(d, id, ClockEdit.Set((total + ticks).max(0)), some(STATE_CAUSE_COMMAND))
                     clocks.clocks[i].total_ticks = (total + ticks).max(0)
                     clocks.clocks[i].partial_tick = 0.0f32
                 }
@@ -164851,6 +164941,7 @@ impl Network {
             TimeAction.Add(t) => {
                 let to = (total + i64(t)).max(0)
                 if let ticks = self.choose_skip(d, name, total, to - total, "command") {
+                    if let s = shared { self.move_shared(d, id, ClockEdit.Move((s.0 + ticks).max(0)), some(STATE_CAUSE_COMMAND)) }
                     clocks.clocks[i].total_ticks = (total + ticks).max(0)
                 }
                 self.put_clocks(d, clocks, i, some(STATE_CAUSE_COMMAND))
@@ -164858,28 +164949,31 @@ impl Network {
                 return wrap_time(to)
             },
             TimeAction.Pause => {
-                if clocks.clocks[i].paused {
+                if clocks.clocks[i].paused and (if let s = shared { s.1 } else { true }) {
                     fail Failure.alone(Component.translatable_args("commands.time.pause.already_paused", [named_text(name)]))
                 }
                 clocks.clocks[i].paused = true
+                self.move_shared(d, id, ClockEdit.Pause(true), some(STATE_CAUSE_COMMAND))
                 self.put_clocks(d, clocks, i, some(STATE_CAUSE_COMMAND))
                 self.success(source, Component.translatable_args("commands.time.pause", [named_text(name)]), true)
                 return 1
             },
             TimeAction.Resume => {
-                if not clocks.clocks[i].paused {
+                if not clocks.clocks[i].paused and (if let s = shared { not s.1 } else { true }) {
                     fail Failure.alone(Component.translatable_args("commands.time.pause.already_running", [named_text(name)]))
                 }
                 clocks.clocks[i].paused = false
+                self.move_shared(d, id, ClockEdit.Pause(false), some(STATE_CAUSE_COMMAND))
                 self.put_clocks(d, clocks, i, some(STATE_CAUSE_COMMAND))
                 self.success(source, Component.translatable_args("commands.time.resume", [named_text(name)]), true)
                 return 1
             },
             TimeAction.Rate(r) => {
-                if clocks.clocks[i].rate == r {
+                if clocks.clocks[i].rate == r and (if let s = shared { s.2 == r } else { true }) {
                     fail Failure.alone(Component.translatable_args("commands.time.rate.already_same", [named_text(name), Argument.Number(Tag.Float(r))]))
                 }
                 clocks.clocks[i].rate = r
+                self.move_shared(d, id, ClockEdit.Rate(r), some(STATE_CAUSE_COMMAND))
                 self.put_clocks(d, clocks, i, some(STATE_CAUSE_COMMAND))
                 self.success(source, Component.translatable_args("commands.time.rate", [named_text(name), Argument.Number(Tag.Float(r))]), true)
                 return 1
@@ -185143,11 +185237,20 @@ impl Network {
         let cur_snap = self.conn_snapshot(con)
         conn_snaps.insert(cur_snap.handle, cur_snap)
         let shared_snaps = Shared(conn_snaps)
-        // In the server scope, the player who answered is among those it reads (CAL-2839).
-        let back = self.whole_world() and self.lend_player(con)
+        // The player who answered is among those the handler looks up (CAL-3190).
+        let back = self.lend_player(con)
+        let slots = self.by_joining()
+        var joined = List<usize>()
+        let (directory, _) = self.player_directory(slots, false, mut joined)
+        let worlds = Shared(self.plugin_worlds())
+        let profiles = self.users.profiles_snapshot(self.clock.unix_ms)
         let whole = if back { self.lend_whole() } else { none }
         var drawn: EntityDraws? = none
+        var pending = List<(usize, PlayerChange)>()
         if let d = mut self.driver.value {
+            d.host.bindings.worlds = some(worlds)
+            d.host.bindings.online = some(directory)
+            d.host.bindings.profiles = some(profiles)
             if let loan = whole { bind_whole(mut d.host, loan) }
             d.host.bindings.conn_snapshots = some(shared_snaps)
             d.host.client = player
@@ -185155,12 +185258,15 @@ impl Network {
             d.host.client = 0
             if whole != none { drawn = unbind_whole(mut d.host) }
             d.host.bindings.conn_snapshots = none
+            d.host.bindings.profiles = none
+            d.host.bindings.online = none
+            d.host.bindings.worlds = none
+            pending = d.host.player_changes.copy()
+            d.host.player_changes.clear()
         }
         self.give_back_draws(drawn)
-        if whole != none {
-            self.queue_plugin_writes()
-            self.apply_waiting_changes()
-        }
+        if whole != none { self.queue_plugin_writes() }
+        self.apply_player_changes(pending, slots)
         self.take_lent(mut con, back)
     }
 
@@ -192988,12 +193094,21 @@ impl Network {
         }
         let conn_snaps = Shared(self.all_conn_snapshots())
         self.publish_facts()
+        let slots = self.by_joining()
+        var joined = List<usize>()
+        let (directory, _) = self.player_directory(slots, false, mut joined)
+        let worlds = Shared(self.plugin_worlds())
+        let profiles = self.users.profiles_snapshot(self.clock.unix_ms)
         let whole = self.lend_whole()
         let crowded = self.players_online() > 0
         var drawn: EntityDraws? = none
+        var pending = List<(usize, PlayerChange)>()
         if let d = mut self.driver.value {
             let client = d.host.client
             d.host.client = 0
+            d.host.bindings.worlds = some(worlds)
+            d.host.bindings.online = some(directory)
+            d.host.bindings.profiles = some(profiles)
             if let loan = whole { bind_whole(mut d.host, loan) }
             d.host.bindings.conn_snapshots = some(conn_snaps)
             d.host.crowded = crowded
@@ -193001,12 +193116,17 @@ impl Network {
             _ = d.host.dispatch_event(event, SCOPE_GLOBAL, input)
             if whole != none { drawn = unbind_whole(mut d.host) }
             d.host.bindings.conn_snapshots = none
+            d.host.bindings.profiles = none
+            d.host.bindings.online = none
+            d.host.bindings.worlds = none
             d.host.client = client
+            pending = d.host.player_changes.copy()
+            d.host.player_changes.clear()
         }
         self.give_back_draws(drawn)
         self.tell_worlds()
         self.queue_plugin_writes()
-        self.apply_waiting_changes()
+        self.apply_player_changes(pending, slots)
         self.drain_between()
     }
 

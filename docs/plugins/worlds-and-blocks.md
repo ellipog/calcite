@@ -196,7 +196,7 @@ The calls that change them run in the global instance on any loaded world, need 
 | `world_set_pvp(world, enabled)` | Whether players can hurt each other there. | `stale_handle`. |
 | `world_set_spawning(world, enabled)` | Whether mobs spawn there. | `stale_handle`. |
 | `world_set_difficulty(world, difficulty)` | 0 peaceful, 1 easy, 2 normal or 3 hard. | `bad_argument` for another number. |
-| `world_set_time(world, ticks)` | Sets the world's default clock. | `bad_argument` for negative ticks. `unsupported` for a world without a clock. |
+| `world_set_time(world, ticks)` | Sets the world's default clock. From then on the world has a time of its own, which `/time` run in it moves too. | `bad_argument` for negative ticks. `unsupported` for a world without a clock. |
 | `world_set_weather(world, weather, ticks)` | 0 clear, 1 rain or 2 thunder, for that long. Fires `"weather_change"`. | `bad_argument` for another number or a duration below 1. `unsupported` for a world without weather. |
 
 ## Looking at a place before a teleport
