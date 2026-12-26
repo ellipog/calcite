@@ -576,6 +576,7 @@ Antes de activarlo:
 - **El mundo se queda quieto.** Nada crece ni se mueve, igual que cuando el servidor está en pausa.
 - **Los plugins también se detienen.** Se descargan cuando el servidor se duerme y se cargan de nuevo cuando despierta, así que entretanto no hacen nada, y el servidor no busca actualizaciones. Si un plugin cambia lo que muestra la lista de servidores, se muestra la última respuesta que dio sin nadie conectado.
 - **RCON, el query y el servidor de gestión deben estar desactivados**, porque nada les respondería. Con alguno activado, el servidor sigue despierto y lo indica en el registro.
+- **Ningún plugin puede tener [páginas web](plugins/web-pages.md)**, porque nada respondería por ellas. Mientras alguno las tenga, el servidor sigue despierto y lo indica en el registro. `plugin-web=false` las desactiva.
 - **Necesita que el supervisor mantenga las conexiones**: Linux o macOS, con `crash-guard` y `crash-keep-players` activados y `record-inputs` desactivado. En otro caso, el servidor sigue despierto y lo indica en el registro.
 - Un comando escrito mientras el servidor guarda para dormirse se pierde. `stop` no.
 - El servidor no se duerme mientras busca o descarga una actualización. Si 10 minutos después de empezar a detenerse todavía no ha terminado, el supervisor lo cierra a la fuerza y lo vuelve a iniciar, como tras un [fallo](#when-the-server-crashes). `crash-hang-seconds=0` desactiva ese límite.

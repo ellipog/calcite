@@ -42,6 +42,12 @@ Pack links publiserer resource packs og gir spillerne lenker til dem. `/pack` vi
 
 Bygg [`packlink.calx`](../../../../../plugins/samples/packlink/packlink.calx) i `packlink/` med `calx build --plugin packlink.calx` eller `calx build --target wasm32 packlink.calx`. Legg programfilen ved siden av [`packlink.toml`](../../../../../plugins/samples/packlink/packlink.toml). Legg ferdige zip-filer, eller mapper med en `pack.mcmeta`, i `plugins/packlink/files/`, og skriv navnene i `plugins/packlink/config.toml`, for eksempel `packs = ["blocks.zip", "sounds"]`. Spillerne laster ned fra porten spillet bruker. Se [Resource packs](../../docs/plugins/resource-packs.md).
 
+## Web link {#web-link}
+
+Web link legger ut sidene til et program på denne maskinen på adressen spillerne kobler til, og gir spillerne en lenke til dem. `/web` viser lenken, og et klikk åpner den i nettleseren. Kommandoen bruker `weblink.use`.
+
+Bygg [`weblink.calx`](../../../../../plugins/samples/weblink/weblink.calx) i `weblink/` med `calx build --plugin weblink.calx` eller `calx build --target wasm32 weblink.calx`. Legg programfilen ved siden av [`weblink.toml`](../../../../../plugins/samples/weblink/weblink.toml). I `plugins/weblink/config.toml` setter du `path`, for eksempel `"/"`, og adressen til programmet i `address`, for eksempel `"127.0.0.1:8000"`. Med `require-trusted-plugins=true` må den få rettigheten `web`. Se [Nettsider](../../docs/plugins/web-pages.md).
+
 ## Eksempel med moddet klient {#modded-client-showcase}
 
 Gå til `modded_showcase/` og bygg [`modded_showcase.calx`](../../../../../plugins/samples/modded_showcase/modded_showcase.calx) med `calx build --plugin modded_showcase.calx` eller `calx build --target wasm32 modded_showcase.calx`. Legg programfilen ved siden av [`modded_showcase.toml`](../../../../../plugins/samples/modded_showcase/modded_showcase.toml). Pluginen trenger en `grant` for `registries` og `modded_clients` under `[plugins.modded_showcase]` i `plugins/capabilities.toml`.

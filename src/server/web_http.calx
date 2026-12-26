@@ -1,0 +1,796 @@
+/// HTTP/1.1 as `server.web_proxy` reads and writes it, between a browser and a plugin's program.
+///
+/// - **Read strictly.** A request that two programs could read in two ways is refused, never mended:
+///   two lengths, a length beside chunks, a line that ends in a bare CR or LF, a folded header, a
+///   space before a colon. So nothing can be smuggled past the header rules.
+/// - **Written afresh.** A head that's passed on is made from what was read, and so are a body's
+///   chunks. No line of the client's framing reaches the program.
+/// - **Who asks.** Each header that says where a request comes from is taken out, `X_Real_IP` and the
+///   like too, which some programs read as the same. Calcite's own go in. What comes after a chunked
+///   body could hold such a header, so it's dropped.
+/// - **Inside its route.** A path with a part that's `.` or `..`, or that a program may take for one,
+///   is refused too, so a request for one address never gets what's at another.
+module server.web_http
+
+import plugin.web.{climbs}
+import std.bytes.{find}
+
+/// The most bytes a request's head may be, and an answer's.
+pub const MAX_HEAD: usize = 16384
+pub const MAX_ANSWER_HEAD: usize = 65536
+// The most headers in one, headers that `Connection` names, and bytes in the line before a chunk or
+// after the last. Each header is looked up among those named.
+const MAX_HEADERS: usize = 128
+const MAX_NAMED: usize = 16
+const MAX_LINE: usize = 256
+
+/// How long a message's body is.
+pub enum Length {
+    Nothing
+    Bytes(u64)
+    Chunked
+    /// Till its connection ends, which only an answer's may be.
+    ToEnd
+}
+
+/// A request's head, as it came.
+pub struct Request {
+    pub method: String
+    /// What's asked for, from its first `/`, as it was sent.
+    pub target: String
+    /// Whether it's HTTP/1.1 rather than 1.0.
+    pub modern: bool
+    pub host: String
+    pub headers: List<(String, String)>
+    pub length: Length
+    /// Whether its client wants to go on with the connection after it.
+    pub keep: bool
+    /// Whether it asks for a WebSocket, and whether it waits for a 100 before it sends its body.
+    pub websocket: bool = false
+    pub expects: bool = false
+}
+
+impl Request {
+    /// The path alone, without what's after a `?`.
+    pub fn path(self) -> String {
+        return path_of(self.target)
+    }
+
+    /// Whether it's a browser opening a page, rather than a page's script or picture.
+    pub fn for_page(self) -> bool {
+        if self.method != "GET" and self.method != "HEAD" { return false }
+        for v in values(self.headers, "accept") {
+            for part in v.split(",") {
+                if trimmed(part.split(";")[0].copy()).to_lower_root() == "text/html" { return true }
+            }
+        }
+        return false
+    }
+
+    /// How much of a file it wants, a `Range` header's value, or an empty one for all of it: with two of
+    /// them, and with `If-Range`, since what Calcite sends itself has no version to compare it with.
+    pub fn range(self) -> String {
+        let asked = values(self.headers, "range")
+        if self.method != "GET" or asked.len() != 1 or not values(self.headers, "if-range").is_empty() { return String() }
+        return asked[0].copy()
+    }
+
+    /// Whether it can be sent again where the connection it went on turned out to be closed.
+    pub fn repeatable(self) -> bool {
+        return self.length == Length.Nothing and not self.websocket and (self.method == "GET" or self.method == "HEAD" or self.method == "OPTIONS")
+    }
+}
+
+/// An answer's head, as a program gave it.
+pub struct Answer {
+    pub status: i32
+    pub reason: String
+    pub headers: List<(String, String)>
+    pub length: Length
+    pub keep: bool
+    /// Whether it says the connection is a WebSocket from here on.
+    pub websocket: bool = false
+}
+
+/// Where a request comes from, as the program is told.
+pub struct Asker {
+    pub address: String
+    pub secure: bool
+}
+
+// --- what a connection speaks --------------------------------------------------------------------
+
+/// What the first bytes on a connection say of it.
+pub enum Speaks {
+    Http
+    /// Too few have come to tell.
+    Unsure
+    Other
+}
+
+/// Whether what a new connection sent first begins an HTTP request, of any method. No Minecraft
+/// client's does: its second byte is the handshake's ID, 0, and an old client's ping starts with 0xFE.
+pub fn speaks(first: List<u8>) -> Speaks {
+    for i in 0..first.len().min(17) {
+        let b = first[i]
+        if b == b' ' { return if i >= 3 { Speaks.Http } else { Speaks.Other } }
+        if b < b'A' or b > b'Z' { return Speaks.Other }
+    }
+    return if first.len() > 16 { Speaks.Other } else { Speaks.Unsure }
+}
+
+fn path_of(target: String) -> String {
+    return if let q = target.find("?") { target[..q].copy() } else { target.copy() }
+}
+
+/// The target in the first line of `bytes`, once that has come whole.
+pub fn first_target(bytes: List<u8>) -> String? {
+    let end = find(bytes[..bytes.len().min(MAX_HEAD)], "\r\n".to_bytes()) else return none
+    let line = String.from_utf8(bytes[..end].copy()) else return none
+    let fields = line.split(" ")
+    return if fields.len() == 3 { some(fields[1].copy()) } else { none }
+}
+
+/// Where the head at the start of `bytes` ends, after its empty line, looked for from `from`.
+pub fn head_end(bytes: List<u8>, from: usize) -> usize? {
+    let at = find(bytes, "\r\n\r\n".to_bytes(), from.saturating_sub(3)) else return none
+    return some(at + 4)
+}
+
+// --- heads ---------------------------------------------------------------------------------------
+
+fn is_token(text: String) -> bool {
+    if text.is_empty() { return false }
+    for b in text.to_bytes() {
+        if not is_plain(b) and not is_mark(b) { return false }
+    }
+    return true
+}
+
+fn is_plain(b: u8) -> bool {
+    return (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9')
+}
+
+// What a name may hold besides letters and digits: "!#$%&'*+-.^_`|~".
+fn is_mark(b: u8) -> bool {
+    return b == b'!' or (b >= b'#' and b <= b'\'') or b == b'*' or b == b'+' or b == b'-' or b == b'.' or (b >= b'^' and b <= b'`') or b == b'|' or b == b'~'
+}
+
+// The lines of a head, without the empty one at its end, or none where one ends in anything but CRLF,
+// or holds what no line may.
+fn lines_of(head: List<u8>) -> List<String>? {
+    if head.len() < 4 { return none }
+    var out = List<String>()
+    var start: usize = 0
+    var i: usize = 0
+    let end = head.len() - 2
+    while i < end {
+        let b = head[i]
+        if b == 13 {
+            if head[i + 1] != 10 { return none }
+            out.push(text_of(head[start..i]))
+            i += 2
+            start = i
+            continue
+        }
+        if (b < 32 and b != 9) or b == 127 { return none }
+        i += 1
+    }
+    return if start == end { some(out) } else { none }
+}
+
+// Bytes over 127 have no set meaning in a head, and go on as they came: each is held as the rune
+// with its number, and `put` writes it back.
+fn text_of(bytes: List<u8>) -> String {
+    var out = String()
+    for b in bytes { out.push(rune(b)) }
+    return out
+}
+
+fn put(out: mut List<u8>, text: String) {
+    for r in text.runes() { out.push(u8.wrap(u32(r))) }
+}
+
+// The headers in `lines` after the first, or none where one can't be read in just one way.
+fn headers_of(lines: List<String>) -> List<(String, String)>? {
+    var out = List<(String, String)>()
+    for line in lines[1..] {
+        // One that starts with a space goes on from the line before, which nobody does any more.
+        if line.starts_with(" ") or line.starts_with("\t") { return none }
+        let (name, value) = line.split_once(":") else return none
+        if not is_token(name) { return none }
+        out.push((name.copy(), trimmed(value)))
+    }
+    return some(out)
+}
+
+fn trimmed(text: String) -> String {
+    let bytes = text.to_bytes()
+    var from: usize = 0
+    var to = bytes.len()
+    while from < to and (bytes[from] == 32 or bytes[from] == 9) { from += 1 }
+    while to > from and (bytes[to - 1] == 32 or bytes[to - 1] == 9) { to -= 1 }
+    return text[from..to].copy()
+}
+
+/// The values of each header called `name`, in lowercase, in their order.
+pub fn values(headers: List<(String, String)>, name: str) -> List<String> {
+    var out = List<String>()
+    for (n, v) in headers {
+        if n.to_lower_root() == name { out.push(v.copy()) }
+    }
+    return out
+}
+
+// Whether the comma-separated lists of `name` hold `word`, in lowercase.
+fn lists(headers: List<(String, String)>, name: str, word: str) -> bool {
+    for v in values(headers, name) {
+        for part in v.split(",") {
+            if trimmed(part.copy()).to_lower_root() == word { return true }
+        }
+    }
+    return false
+}
+
+// Whether `Connection` names more headers than anyone has a use for.
+fn names_too_many(headers: List<(String, String)>) -> bool {
+    var n: usize = 0
+    for v in values(headers, "connection") {
+        n += 1
+        for b in v.to_bytes() {
+            if b == b',' { n += 1 }
+        }
+    }
+    return n > MAX_NAMED
+}
+
+// A `Content-Length`'s value: digits alone, and no more than fit.
+fn count_of(text: String) -> u64? {
+    if text.is_empty() or text.len() > 18 { return none }
+    for b in text.to_bytes() {
+        if b < b'0' or b > b'9' { return none }
+    }
+    return u64.parse(text)
+}
+
+// How long the body is by its headers alone, or none where they don't agree on one thing.
+fn framing(headers: List<(String, String)>, modern: bool) -> Length? {
+    let lengths = values(headers, "content-length")
+    let codings = values(headers, "transfer-encoding")
+    if lengths.len() > 1 or codings.len() > 1 { return none }
+    if codings.len() == 1 {
+        if not lengths.is_empty() or not modern or codings[0].to_lower_root() != "chunked" { return none }
+        return some(Length.Chunked)
+    }
+    if lengths.is_empty() { return some(Length.Nothing) }
+    let n = count_of(lengths[0].copy()) else return none
+    return some(if n == 0 { Length.Nothing } else { Length.Bytes(n) })
+}
+
+// Whether `host` is one a `Host` header may name: a name or an address, and a port.
+fn is_host(host: String) -> bool {
+    if host.is_empty() or host.len() > 300 { return false }
+    for b in host.to_bytes() {
+        if not is_plain(b) and b != b'.' and b != b'-' and b != b'_' and b != b':' and b != b'[' and b != b']' { return false }
+    }
+    return true
+}
+
+/// The request whose whole head is `head`, or the HTTP status that says why it's refused.
+pub fn read_request(head: List<u8>) -> Request ! i32 {
+    let lines = lines_of(head) else fail 400
+    if lines.is_empty() { fail 400 }
+    let fields = lines[0].split(" ")
+    if fields.len() != 3 or not is_token(fields[0].copy()) { fail 400 }
+    let modern = fields[2] == "HTTP/1.1"
+    if not modern and fields[2] != "HTTP/1.0" { fail if fields[2].starts_with("HTTP/") { 505 } else { 400 } }
+    // CONNECT would open a way through, and TRACE would say back what was added.
+    if fields[0] == "CONNECT" or fields[0] == "TRACE" { fail 405 }
+    let target = fields[1].copy()
+    if not target.starts_with("/") { fail 400 }
+    for b in target.to_bytes() {
+        if b <= 32 or b >= 127 or b == b'#' { fail 400 }
+    }
+    if climbs(path_of(target)) { fail 400 }
+    if lines.len() - 1 > MAX_HEADERS { fail 431 }
+    let headers = headers_of(lines) else fail 400
+    if names_too_many(headers) { fail 431 }
+    let hosts = values(headers, "host")
+    if hosts.len() > 1 or (modern and hosts.is_empty()) { fail 400 }
+    let host = if hosts.is_empty() { String() } else { hosts[0].copy() }
+    if not host.is_empty() and not is_host(host) { fail 400 }
+    let length = framing(headers, modern) else fail 400
+    let keep = if modern { not lists(headers, "connection", "close") } else { lists(headers, "connection", "keep-alive") }
+    let upgrade = values(headers, "upgrade")
+    let websocket = modern and fields[0] == "GET" and length == Length.Nothing and lists(headers, "connection", "upgrade") and upgrade.len() == 1 and upgrade[0].to_lower_root() == "websocket"
+    let expects = values(headers, "expect")
+    if not expects.is_empty() and (expects.len() > 1 or expects[0].to_lower_root() != "100-continue") { fail 417 }
+    return Request { method: fields[0].copy(), target: target, modern: modern, host: host, headers: headers, length: length, keep: keep, websocket: websocket, expects: modern and not expects.is_empty() and length != Length.Nothing }
+}
+
+/// The answer whose whole head is `head`, to a request that was a `HEAD` or not, or none where it
+/// isn't one.
+pub fn read_answer(head: List<u8>, to_head: bool) -> Answer? {
+    let lines = lines_of(head) else return none
+    if lines.is_empty() or lines[0].len() < 12 { return none }
+    let first = lines[0].copy()
+    let modern = first.starts_with("HTTP/1.1 ")
+    if not modern and not first.starts_with("HTTP/1.0 ") { return none }
+    let digits = first.to_bytes()[9..12]
+    for b in digits {
+        if b < b'0' or b > b'9' { return none }
+    }
+    let status = i32(digits[0] - b'0') * 100 + i32(digits[1] - b'0') * 10 + i32(digits[2] - b'0')
+    if status < 100 or (first.len() > 12 and first.to_bytes()[12] != 32) { return none }
+    let reason = if first.len() > 13 { first[13..].copy() } else { String() }
+    let headers = headers_of(lines) else return none
+    if names_too_many(headers) { return none }
+    let said = framing(headers, modern) else return none
+    let bare = to_head or status < 200 or status == 204 or status == 304
+    let told = not values(headers, "content-length").is_empty()
+    let length = if bare or (told and said == Length.Nothing) { Length.Nothing } else if said == Length.Nothing { Length.ToEnd } else { said }
+    let keep = if modern { not lists(headers, "connection", "close") } else { lists(headers, "connection", "keep-alive") }
+    let upgrade = values(headers, "upgrade")
+    let websocket = status == 101 and upgrade.len() == 1 and upgrade[0].to_lower_root() == "websocket"
+    return some(Answer { status: status, reason: reason, headers: headers, length: length, keep: keep and length != Length.ToEnd, websocket: websocket })
+}
+
+// Headers about one connection, which end with it, and those that say how long a body is, which are
+// written afresh.
+const OURS: [str; 10] = ["connection", "keep-alive", "proxy-connection", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "content-length", "upgrade"]
+
+// Whether a request's header is one that isn't passed on.
+fn is_dropped(name: String, named: List<String>) -> bool {
+    let lower = name.to_lower_root()
+    for o in OURS {
+        if lower == o { return true }
+    }
+    if lower == "host" or lower == "expect" or lower == "http2-settings" { return true }
+    // Many programs read `_` and `-` as one.
+    let plain = lower.replace("_", "-")
+    if plain == "forwarded" or plain == "x-real-ip" or plain.starts_with("x-forwarded") { return true }
+    return named.contains(lower)
+}
+
+// What `Connection` names: headers for the next hop alone.
+fn named_by(headers: List<(String, String)>) -> List<String> {
+    var out = List<String>()
+    for v in values(headers, "connection") {
+        for part in v.split(",") { out.push(trimmed(part.copy()).to_lower_root()) }
+    }
+    return out
+}
+
+fn add_line(out: mut List<u8>, name: String, value: String) {
+    put(mut out, name)
+    out.extend(": ".to_bytes())
+    put(mut out, value)
+    out.extend("\r\n".to_bytes())
+}
+
+/// `r` as the program gets it, from `from`.
+pub fn request_head(r: Request, from: Asker) -> List<u8> {
+    var out = List<u8>()
+    out.extend("{r.method} {r.target} HTTP/1.1\r\n".to_bytes())
+    add_line(mut out, "Host", if r.host.is_empty() { String("localhost") } else { r.host.copy() })
+    let named = named_by(r.headers)
+    for (name, value) in r.headers {
+        if not is_dropped(name, named) { add_line(mut out, name, value) }
+    }
+    let proto = if from.secure { "https" } else { "http" }
+    add_line(mut out, "X-Forwarded-For", from.address)
+    add_line(mut out, "X-Real-IP", from.address)
+    add_line(mut out, "X-Forwarded-Proto", String(proto))
+    let node = if from.address.contains(":") { "\"[{from.address}]\"" } else { from.address.copy() }
+    if r.host.is_empty() {
+        add_line(mut out, "Forwarded", "for={node};proto={proto}")
+    } else {
+        add_line(mut out, "X-Forwarded-Host", r.host)
+        add_line(mut out, "Forwarded", "for={node};host=\"{r.host}\";proto={proto}")
+    }
+    match r.length {
+        Length.Bytes(n) => add_line(mut out, "Content-Length", "{n}"),
+        Length.Chunked => add_line(mut out, "Transfer-Encoding", "chunked"),
+        // A program may wait for one with these.
+        _ => if r.method == "POST" or r.method == "PUT" or r.method == "PATCH" { add_line(mut out, "Content-Length", "0") },
+    }
+    if r.websocket {
+        add_line(mut out, "Connection", "Upgrade")
+        add_line(mut out, "Upgrade", "websocket")
+    } else {
+        // A program that answers without reading all of a body, and goes on with the connection, would
+        // read the rest as a request of its own, which a visitor wrote and nobody looked through.
+        add_line(mut out, "Connection", if r.length == Length.Nothing { String("keep-alive") } else { String("close") })
+    }
+    out.extend("\r\n".to_bytes())
+    return out
+}
+
+/// `a` as the client gets it, its body sent as `length`, on a connection that goes on after it or
+/// not.
+pub fn answer_head(a: Answer, length: Length, keep: bool) -> List<u8> {
+    var out = List<u8>()
+    put(mut out, "HTTP/1.1 {a.status} {a.reason}\r\n")
+    let named = named_by(a.headers)
+    // A length beside no body says how long it would have been, as for a `HEAD` or a 304.
+    let told = values(a.headers, "content-length")
+    for (name, value) in a.headers {
+        let lower = name.to_lower_root()
+        var ours = false
+        for o in OURS {
+            if lower == o { ours = true }
+        }
+        if not ours and not named.contains(lower) { add_line(mut out, name, value) }
+    }
+    if a.status >= 200 {
+        match length {
+            Length.Bytes(n) => add_line(mut out, "Content-Length", "{n}"),
+            Length.Chunked => add_line(mut out, "Transfer-Encoding", "chunked"),
+            Length.Nothing => if told.len() == 1 and a.status != 204 { add_line(mut out, "Content-Length", told[0]) },
+            Length.ToEnd => {},
+        }
+        add_line(mut out, "Connection", if keep { String("keep-alive") } else { String("close") })
+    } else if a.websocket {
+        add_line(mut out, "Connection", "Upgrade")
+        add_line(mut out, "Upgrade", "websocket")
+    }
+    out.extend("\r\n".to_bytes())
+    return out
+}
+
+/// How soon a visitor to a page that isn't up yet is to try again, in seconds.
+const AGAIN_S: i32 = 5
+
+/// The page a visitor sees while the one they opened isn't up yet, in the language `lang`: it says so,
+/// and opens the address again by itself. A script does that, as a refresh might only jump to what's
+/// after a `#` in the address, and it keeps that. Without scripts the refresh has to do.
+pub fn waiting_page(lang: str, title: String, line: String) -> String {
+    return "<!doctype html>\n<html lang=\"{lang}\">\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"color-scheme\" content=\"light dark\">\n<title>{title}</title>\n<noscript><meta http-equiv=\"refresh\" content=\"{AGAIN_S}\"></noscript>\n<style>body \{ font: 1.25rem/1.5 system-ui, sans-serif; margin: 3rem 1.5rem \} h1 \{ font-size: 1.5rem \}</style>\n<script>setTimeout(function () \{ location.reload() \}, {AGAIN_S * 1000})</script>\n<h1>{title}</h1>\n<p>{line}</p>"
+}
+
+/// The answer to `r`, if it could be read, while nobody answers it: `page`, a `waiting_page`, for a
+/// browser that opens one, and the line `text` for all else.
+pub fn away_answer(r: Request?, text: String, page: String, keep: bool) -> List<u8> {
+    let opens = if let asked = r { asked.for_page() } else { false }
+    let bare = if let asked = r { asked.method == "HEAD" } else { false }
+    return own_answer(503, "Retry-After: {AGAIN_S}\r\n", if opens { page.copy() } else { text.copy() }, bare, keep, html: opens)
+}
+
+/// An answer of Calcite's own, a line of text, a page or nothing, on a connection that goes on after
+/// it or not. `more` is whole header lines.
+pub fn own_answer(status: i32, more: String, text: String, bare: bool, keep: bool, html: bool = false) -> List<u8> {
+    let reason = match status {
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        416 => "Range Not Satisfiable",
+        417 => "Expectation Failed",
+        431 => "Request Header Fields Too Large",
+        502 => "Bad Gateway",
+        504 => "Gateway Timeout",
+        505 => "HTTP Version Not Supported",
+        _ => "Service Unavailable",
+    }
+    let body = if text.is_empty() { List<u8>() } else { "{text}\n".to_bytes() }
+    let kind = if text.is_empty() { "" } else if html { "Content-Type: text/html; charset=utf-8\r\n" } else { "Content-Type: text/plain; charset=utf-8\r\n" }
+    var out = "HTTP/1.1 {status} {reason}\r\n{more}{kind}Cache-Control: no-store\r\nContent-Length: {body.len()}\r\nConnection: {if keep { "keep-alive" } else { "close" }}\r\n\r\n".to_bytes()
+    if not bare { out.extend(body) }
+    return out
+}
+
+// --- bodies --------------------------------------------------------------------------------------
+
+/// `bytes` as one chunk of a chunked body.
+pub fn chunk(out: mut List<u8>, bytes: List<u8>) {
+    if bytes.is_empty() { return }
+    out.extend("{bytes.len():x}\r\n".to_bytes())
+    out.extend(bytes)
+    out.extend("\r\n".to_bytes())
+}
+
+/// What ends a chunked body.
+pub fn last_chunk(out: mut List<u8>) {
+    out.extend("0\r\n\r\n".to_bytes())
+}
+
+enum Part {
+    /// The line with a chunk's size.
+    Size
+    Data
+    /// The line end after a chunk's bytes.
+    After
+    /// The lines after the last chunk.
+    Trailer
+}
+
+/// A body on its way through, as it's read off one connection.
+pub struct Body {
+    length: Length
+    // What's left of it, or of the chunk it's in.
+    left: u64
+    part: Part = Part.Size
+    // The line that hasn't come whole, and how many bytes the lines after the last chunk had.
+    held: List<u8> = List<u8>()
+    trailer: usize = 0
+    pub done: bool
+}
+
+impl Body {
+    pub fn new(length: Length) -> Body {
+        let left = match length {
+            Length.Bytes(n) => n,
+            _ => 0u64,
+        }
+        return Body { length: length, left: left, done: length == Length.Nothing }
+    }
+
+    /// Whether it comes in chunks, with a length, or till its connection ends.
+    pub fn chunked(self) -> bool { return self.length == Length.Chunked }
+
+    pub fn counted(self) -> bool {
+        return match self.length {
+            Length.Bytes(_) => true,
+            _ => false,
+        }
+    }
+
+    pub fn to_end(self) -> bool { return self.length == Length.ToEnd }
+
+    /// Takes what it can of `bytes` from `from`, adds the body's own bytes to `out`, and gives where
+    /// it got to: past the end of `bytes`, or where the next message starts once it's `done`. None
+    /// where a chunk can't be read in just one way.
+    pub fn take(mut self, bytes: List<u8>, from: usize, out: mut List<u8>) -> usize? {
+        var at = from
+        while not self.done and at < bytes.len() {
+            match self.length {
+                Length.Nothing => self.done = true,
+                Length.ToEnd => {
+                    out.extend(bytes[at..])
+                    at = bytes.len()
+                },
+                Length.Bytes(_) => {
+                    at = self.data(bytes, at, mut out)
+                    if self.left == 0 { self.done = true }
+                },
+                Length.Chunked => {
+                    if self.part == Part.Data {
+                        at = self.data(bytes, at, mut out)
+                        if self.left == 0 { self.part = Part.After }
+                        continue
+                    }
+                    let b = bytes[at]
+                    at += 1
+                    self.held.push(b)
+                    if self.held.len() > MAX_LINE { return none }
+                    let n = self.held.len()
+                    // A line ends in CRLF, and holds neither of them elsewhere.
+                    if n >= 2 and self.held[n - 2] == 13 {
+                        if b != 10 { return none }
+                        self.held.truncate(n - 2)
+                        if not self.line_came() { return none }
+                        self.held.clear()
+                    } else if b == 10 {
+                        return none
+                    }
+                },
+            }
+        }
+        return some(at)
+    }
+
+    fn data(mut self, bytes: List<u8>, at: usize, out: mut List<u8>) -> usize {
+        let n = self.left.min(u64(bytes.len() - at))
+        let to = at + usize.wrap(n)
+        out.extend(bytes[at..to])
+        self.left -= n
+        return to
+    }
+
+    fn line_came(mut self) -> bool {
+        match self.part {
+            Part.Size => {
+                let size = chunk_size(self.held) else return false
+                self.left = size
+                self.part = if size == 0 { Part.Trailer } else { Part.Data }
+            },
+            Part.After => {
+                if not self.held.is_empty() { return false }
+                self.part = Part.Size
+            },
+            Part.Trailer => {
+                if self.held.is_empty() { self.done = true }
+                self.trailer += self.held.len()
+                if self.trailer > MAX_HEAD { return false }
+            },
+            Part.Data => return false,
+        }
+        return true
+    }
+}
+
+// The size a chunk's line says: hex digits, then nothing or an extension, which isn't passed on.
+fn chunk_size(text: List<u8>) -> u64? {
+    var size: u64 = 0
+    var digits: usize = 0
+    for i in 0..text.len() {
+        let b = text[i]
+        let digit = if b >= b'0' and b <= b'9' {
+            b - b'0'
+        } else if b >= b'a' and b <= b'f' {
+            b - b'a' + 10
+        } else if b >= b'A' and b <= b'F' {
+            b - b'A' + 10
+        } else if b == b';' and digits > 0 {
+            for c in text[i..] {
+                if (c < 32 and c != 9) or c == 127 { return none }
+            }
+            return some(size)
+        } else {
+            return none
+        }
+        digits += 1
+        if digits > 15 { return none }
+        size = size * 16 + u64(digit)
+    }
+    return if digits > 0 { some(size) } else { none }
+}
+
+// --- tests ---------------------------------------------------------------------------------------
+
+fn status_of(text: String) -> i32 {
+    return match read_request(text.to_bytes()) {
+        ok(_) => 200,
+        err(status) => status,
+    }
+}
+
+@test
+fn a_request_that_could_be_read_two_ways_is_refused() {
+    let good = "GET /a?b=1 HTTP/1.1\r\nHost: a.example:25565\r\n"
+    assert(status_of("{good}\r\n") == 200)
+    assert(status_of("GET / HTTP/1.0\r\n\r\n") == 200)
+    assert(status_of("{good}Content-Length: 5\r\n\r\n") == 200)
+    assert(status_of("{good}Transfer-Encoding: chunked\r\n\r\n") == 200)
+    for more in [
+        "Content-Length: 5\r\nContent-Length: 5\r\n", "Content-Length: 5\r\ncontent-length: 6\r\n", "Content-Length: 5, 5\r\n",
+        "Content-Length: +5\r\n", "Content-Length: -1\r\n", "Content-Length: 0x5\r\n", "Content-Length: 5 5\r\n", "Content-Length:\r\n",
+        "Content-Length: 99999999999999999999\r\n", "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n",
+        "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n", "Transfer-Encoding: gzip, chunked\r\n", "Transfer-Encoding: identity\r\n",
+        "Transfer-Encoding: xchunked\r\n", "Transfer-Encoding: chunked;a\r\n", "Transfer-Encoding: \u{b}chunked\r\n", "Transfer-Encoding : chunked\r\n",
+        "Content-Length : 5\r\n", " Content-Length: 5\r\n", "A: b\r\n c\r\n", "A: b\r\n\tc\r\n", "A: b\nContent-Length: 5\r\n", "A: b\rContent-Length: 5\r\n",
+        "A: b\r\r\n", "A: b\u{0}\r\n", "A\u{0}: b\r\n", "A b: c\r\n", ": b\r\n", "A\r\n", "Host: b\r\n", "A: \u{7f}\r\n",
+    ] {
+        assert(status_of("{good}{more}\r\n") == 400, "{more}: {status_of("{good}{more}\r\n")}")
+    }
+    for first in ["GET /", "GET  / HTTP/1.1", "GET / HTTP/1.1 ", " GET / HTTP/1.1", "GET /a b HTTP/1.1", "GET http://a/ HTTP/1.1", "GET a HTTP/1.1", "GET * HTTP/1.1", "GET /a#b HTTP/1.1", "GET /\u{e9} HTTP/1.1", "G\"T / HTTP/1.1", "GET / http/1.1", ""] {
+        assert(status_of("{first}\r\nHost: a\r\n\r\n") == 400, "{first}: {status_of("{first}\r\nHost: a\r\n\r\n")}")
+    }
+    assert(status_of("GET / HTTP/1.1\r\n\r\n") == 400, "no host")
+    for host in ["a b", "a/b", "a\"b", "a@b", "a,b"] { assert(status_of("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n") == 400, host) }
+    assert(status_of("GET / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n") == 400, "chunks in 1.0")
+    assert(status_of("GET / HTTP/2.0\r\nHost: a\r\n\r\n") == 505)
+    for method in ["CONNECT", "TRACE"] { assert(status_of("{method} / HTTP/1.1\r\nHost: a\r\n\r\n") == 405) }
+    assert(status_of("{good}Expect: 200-maybe\r\n\r\n") == 417)
+    assert(status_of("{good}{"A: b\r\n".repeat(MAX_HEADERS)}\r\n") == 431)
+    // Each header would be held against each name.
+    assert(status_of("{good}Connection: {"a,".repeat(MAX_NAMED - 1)}a\r\n\r\n") == 200)
+    assert(status_of("{good}Connection: {"a,".repeat(MAX_NAMED)}a\r\n\r\n") == 431 and status_of("{good}{"Connection: a\r\n".repeat(MAX_NAMED + 1)}\r\n") == 431)
+}
+
+@test
+fn a_name_holds_what_http_lets_it() {
+    for b in 0u8..128 {
+        let marks = "!#$%&'*+-.^_`|~"
+        let may = (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or marks.to_bytes().contains(b)
+        assert(is_token(text_of([b])) == may, "{b}")
+    }
+}
+
+@test
+fn nothing_but_what_a_route_has_can_be_asked_for() {
+    // A WebSocket's address is read as any other.
+    for more in ["", "Connection: Upgrade\r\nUpgrade: websocket\r\n"] {
+        for target in ["/stats/../admin", "/stats/%2e%2e/admin", "/stats/..%2fadmin", "/stats/..;/admin", "/stats/..\\admin", "/stats/./../admin", "/stats/..?a", "/stats/%2E%2E%5Cadmin"] {
+            assert(status_of("GET {target} HTTP/1.1\r\nHost: a\r\n{more}\r\n") == 400, target)
+        }
+        for target in ["/stats/a..b", "/stats/.hidden", "/stats/?to=/../admin", "/stats/%252e%252e/admin", "/stats/..."] {
+            assert(status_of("GET {target} HTTP/1.1\r\nHost: a\r\n{more}\r\n") == 200, target)
+        }
+    }
+}
+
+@test
+fn the_program_is_told_who_asks_and_nothing_a_client_says_of_it() {
+    let r = read_request("POST /a HTTP/1.1\r\nHost: a.example\r\nX-Forwarded-For: 1.1.1.1\r\nx-forwarded-HOST: b\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Anything: c\r\nX_Forwarded_For: 1.1.1.1\r\nX-Real-IP: 1.1.1.1\r\nx_real-ip: 1.1.1.1\r\nForwarded: for=1.1.1.1\r\nConnection: close, X-Secret, X-Forwarded-For, Host\r\nX-Secret: d\r\nCookie: e=\u{e9}\r\nTE: trailers\r\nUpgrade: h2c\r\nHTTP2-Settings: x\r\nContent-Length: 3\r\n\r\n".to_bytes())!
+    let head = String.from_utf8(request_head(r, Asker { address: "203.0.113.5", secure: false }))!
+    assert(head == "POST /a HTTP/1.1\r\nHost: a.example\r\nCookie: e=\u{e9}\r\nX-Forwarded-For: 203.0.113.5\r\nX-Real-IP: 203.0.113.5\r\nX-Forwarded-Proto: http\r\nX-Forwarded-Host: a.example\r\nForwarded: for=203.0.113.5;host=\"a.example\";proto=http\r\nContent-Length: 3\r\nConnection: close\r\n\r\n", head)
+    let old = read_request("GET / HTTP/1.0\r\n\r\n".to_bytes())!
+    assert(not old.keep)
+    let six = text_of(request_head(old, Asker { address: "2001:db8::1", secure: true }))
+    assert(six.contains("\r\nX-Forwarded-For: 2001:db8::1\r\n") and six.contains("Forwarded: for=\"[2001:db8::1]\";proto=https\r\n"), six)
+}
+
+@test
+fn only_who_opens_a_page_waits_on_one() {
+    let answer = |method: str, more: String| String.from_utf8(away_answer(some(read_request("{method} /a HTTP/1.1\r\nHost: a\r\n{more}\r\n".to_bytes())!), "not yet", waiting_page("nb", "Ikke ennå", "Snart."), true))!
+    let page = answer("GET", "Accept: application/xhtml+xml, Text/HTML;q=0.9, */*;q=0.8\r\n")
+    assert(page.starts_with("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n"), page)
+    let (head, body) = page.split_once("\r\n\r\n")!
+    assert(head.contains("Content-Length: {body.len()}\r\n") and body.starts_with("<!doctype html>\n<html lang=\"nb\">\n") and body.contains("<title>Ikke ennå</title>") and body.contains("location.reload() \}, 5000)"), page)
+    // Just what it would be, for a `HEAD`.
+    assert(answer("HEAD", "Accept: text/html\r\n") == "{head}\r\n\r\n")
+    for (method, more) in [("GET", ""), ("GET", "Accept: */*\r\n"), ("GET", "Accept: image/avif,image/webp,*/*;q=0.8\r\n"), ("GET", "Accept: text/htmlx\r\n"), ("POST", "Accept: text/html\r\n")] {
+        let plain = answer(method, String(more))
+        assert(plain.contains("\r\nRetry-After: 5\r\nContent-Type: text/plain; charset=utf-8\r\n") and plain.ends_with("\r\n\r\nnot yet\n"), plain)
+    }
+}
+
+@test
+fn only_a_websocket_is_an_upgrade() {
+    let ask = |more: String| read_request("GET /ws HTTP/1.1\r\nHost: a\r\n{more}\r\n".to_bytes())!.websocket
+    assert(ask("Connection: keep-alive, Upgrade\r\nUpgrade: WebSocket\r\n"))
+    assert(not ask("Connection: Upgrade\r\nUpgrade: h2c\r\n") and not ask("Upgrade: websocket\r\n") and not ask("Connection: Upgrade\r\nUpgrade: websocket\r\nContent-Length: 1\r\n"))
+}
+
+// What `text` holds as a body of `length`, sent at once and a byte at a time, and where it ended.
+fn body_of(length: Length, text: String) -> String {
+    let bytes = text.to_bytes()
+    var once = Body.new(length)
+    var out = List<u8>()
+    let at = once.take(bytes, 0, mut out)
+    var bit = Body.new(length)
+    var same = List<u8>()
+    var reached = some(0usize)
+    for i in 0..bytes.len() {
+        if bit.done or reached == none { break }
+        let step = bit.take([bytes[i]], 0, mut same)
+        reached = if step == none { none } else { some(i + 1) }
+    }
+    if let to = at {
+        assert(reached == some(to) and same == out and bit.done == once.done, "{text}: in pieces it's another")
+        return "{String.from_utf8(out)!}|{once.done}|{to}"
+    }
+    assert(reached == none, "{text}: refused at once and not in pieces")
+    return String("refused")
+}
+
+@test
+fn a_body_is_read_as_it_comes_and_ends_where_it_says() {
+    assert(body_of(Length.Bytes(3), "abcGET /") == "abc|true|3")
+    assert(body_of(Length.Bytes(5), "abc") == "abc|false|3")
+    assert(body_of(Length.Chunked, "3\r\nabc\r\n0A;x=\"y\"\r\n0123456789\r\n0\r\nX-Forwarded-For: 1.1.1.1\r\n\r\nGET /") == "abc0123456789|true|61")
+    assert(body_of(Length.Chunked, "3\r\nab") == "ab|false|5")
+    for text in ["g\r\n", "\r\n", "-1\r\n", "+3\r\nabc\r\n", "0x3\r\nabc\r\n", " 3\r\nabc\r\n", "3 \r\nabc\r\n", "3\nabc\r\n", "3\r\nabcd\r\n", "3\r\nabc\n0\r\n\r\n", "3;a\nb\r\nabc\r\n", ";a\r\n", "1000000000000000\r\n", "0\r\nA: b\n\r\n", "3\rabc"] {
+        assert(body_of(Length.Chunked, String(text)) == "refused", text)
+    }
+    assert(body_of(Length.Chunked, "3;{"a".repeat(MAX_LINE)}\r\nabc\r\n") == "refused", "a long extension")
+}
+
+@test
+fn an_answer_ends_where_http_says() {
+    let read = |text: String, to_head: bool| read_answer("{text}\r\n\r\n".to_bytes(), to_head)
+    assert(read("HTTP/1.1 200 OK\r\nContent-Length: 5", false)!.length == Length.Bytes(5))
+    assert(read("HTTP/1.1 200 OK\r\nContent-Length: 5", true)!.length == Length.Nothing)
+    assert(read("HTTP/1.1 304 Not Modified\r\nContent-Length: 5", false)!.length == Length.Nothing)
+    assert(read("HTTP/1.1 200\r\nContent-Length: 0", false)!.length == Length.Nothing)
+    let rest = read("HTTP/1.1 200 OK", false)!
+    assert(rest.length == Length.ToEnd and not rest.keep)
+    for text in ["HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked", "HTTP/2 200 OK", "HTTP/1.1 2x0 OK", "HTTP/1.1 200OK", "hello", "HTTP/1.1 200 OK\nA: b"] {
+        assert(read(String(text), false) == none, text)
+    }
+    let head = text_of(answer_head(read("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close, X-Hop\r\nX-Hop: 1\r\nSet-Cookie: a\r\nSet-Cookie: b", true)!, Length.Nothing, true))
+    assert(head == "HTTP/1.1 200 OK\r\nSet-Cookie: a\r\nSet-Cookie: b\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\n", head)
+}
+
+@test
+fn only_http_is_taken_for_http() {
+    let of = |text: String| speaks(text.to_bytes())
+    for text in ["GET ", "POST /", "OPTIONS *", "PROPFIND /a"] { assert(of(String(text)) == Speaks.Http, text) }
+    for text in ["", "G", "GET", "DELETE"] { assert(of(String(text)) == Speaks.Unsure, text) }
+    for text in ["get /", "GO /", "G\u{0}", "GET/", "ABCDEFGHIJKLMNOPQRSTUV /"] { assert(of(String(text)) == Speaks.Other, text) }
+    // A handshake as long as `G` says, and the old clients' pings.
+    assert(speaks([71u8, 0, 0x8f, 0x06, 9]) == Speaks.Other and speaks([0xfeu8]) == Speaks.Other and speaks([0xfeu8, 1, 0xfa]) == Speaks.Other)
+    assert(first_target("GET /a HTTP/1.1\r\nHost".to_bytes()) == some(String("/a")) and first_target("GET /a HTTP/1.1".to_bytes()) == none)
+}

@@ -576,6 +576,7 @@ Før du slår det på:
 - **Verdenen står stille.** Ingenting vokser eller beveger seg, akkurat som når serveren står på pause.
 - **Plugins stopper også.** De lastes ut når serveren går i dvale, og lastes inn igjen når den våkner. I mellomtiden gjør de ingenting, og serveren ser ikke etter oppdateringer. Hvis en plugin endrer det serverlisten viser, vises det siste svaret den ga mens ingen var pålogget.
 - **RCON, query og administrasjonsserveren må være av**, for ingenting ville svart dem. Er en av dem på, holder serveren seg våken og sier fra i loggen.
+- **Ingen plugin kan ha [nettsider](plugins/web-pages.md)**, for ingenting ville svart for dem. Så lenge en plugin har det, holder serveren seg våken og sier fra i loggen. `plugin-web=false` slår dem av.
 - **Supervisoren må holde tilkoblingene**: Linux eller macOS, med `crash-guard` og `crash-keep-players` på og `record-inputs` av. Ellers holder serveren seg våken og sier fra i loggen.
 - En kommando som skrives mens serveren lagrer for å gå i dvale, går tapt. Det gjør ikke `stop`.
 - Serveren går ikke i dvale mens den ser etter eller laster ned en oppdatering. Hvis den fortsatt holder på å stoppe 10 minutter etter at den begynte, avslutter supervisoren den og starter den på nytt, som etter et [krasj](#when-the-server-crashes). `crash-hang-seconds=0` slår av den grensen.

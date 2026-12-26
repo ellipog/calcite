@@ -1241,7 +1241,7 @@ Pone en cola un texto con marcado que se muestra después del nombre de un jugad
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 427 | 1.28 | global, region, server, live | `virtual` | `core` | independiente de la versión del protocolo |
+| 429 | 1.29 | global, region, server, live | `virtual` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_set_suffix(uint64_t ctx, uint64_t player, const uint8_t* suffix_ptr, size_t suffix_len);
@@ -1260,7 +1260,7 @@ Lee el sufijo que los plugins dieron a un jugador, de la instantánea del jugado
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 428 | 1.28 | global, region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 430 | 1.29 | global, region, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);

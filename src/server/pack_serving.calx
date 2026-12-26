@@ -17,9 +17,8 @@
 ///   sends nothing.
 module server.pack_serving
 
-import plugin.packs.{Pack}
 import server.byte_range.{ByteRange, byte_range}
-import server.pack_feed.{Allowance, Body, Fed, Feed, file_body, part_body}
+import server.pack_feed.{Allowance, Body, Fed, Feed, Found, file_body, pack_at, pack_head, part_body}
 import server.proxy.{CLOSE, DATA, FILE, PART, record}
 import std.net.{Conn, Net}
 
@@ -35,18 +34,6 @@ pub const MAX_HELD: usize = 512
 // How long a closed connection's client has to read the last of it, in ms.
 const LINGER_MS: i64 = 5000
 const REFUSED_LINGER_MS: i64 = 1000
-
-/// A pack a request asked for.
-pub struct Found {
-    pub file_name: String
-    pub size: u64
-    pub body: Body
-}
-
-/// A published pack, as a request gets it.
-pub fn found(pack: Pack) -> Found {
-    return Found { file_name: pack.file_name.copy(), size: pack.size, body: Body.File(pack.file.copy()) }
-}
 
 // --- the request ---------------------------------------------------------------------------------
 
@@ -100,7 +87,7 @@ fn asked(head: List<u8>, path: String) -> Asked {
     if fields.len() != 3 or (fields[2] != "HTTP/1.1" and fields[2] != "HTTP/1.0") { return Asked.No(400) }
     let whole = fields[0] == "GET"
     if not whole and fields[0] != "HEAD" { return Asked.No(405) }
-    let hash = hash_at(fields[1], path) ?? hash_at(fields[1], "/") else return Asked.No(404)
+    let hash = pack_at(fields[1], path) ?? pack_at(fields[1], "/") else return Asked.No(404)
     return Asked.Pack(hash, whole, if whole { range_in(head[end..].copy()) } else { String() })
 }
 
@@ -116,25 +103,6 @@ fn range_in(head: own List<u8>) -> String {
         if name == "range" { range = some(line[colon + 1..].trim()) }
     }
     return range ?? String()
-}
-
-// The SHA-1 in `target`, where it's exactly `path`, 40 lowercase hex digits and `.zip`.
-fn hash_at(target: String, path: String) -> String? {
-    if target.len() != path.len() + 44 or not target.starts_with(path) or not target.ends_with(".zip") { return none }
-    let bytes = target.to_bytes()
-    for b in bytes[path.len()..path.len() + 40] {
-        if not ((b >= b'0' and b <= b'9') or (b >= b'a' and b <= b'f')) { return none }
-    }
-    return some(target[path.len()..path.len() + 40].copy())
-}
-
-// The answer to a request that gets `pack`, or the part of it in `range`, up to its bytes.
-fn answer(pack: Found, range: ByteRange) -> List<u8> {
-    let (status, len, more) = match range {
-        ByteRange.Part(first, last) => ("206 Partial Content", u64(last - first + 1), "Content-Range: bytes {first}-{last}/{pack.size}\r\n"),
-        _ => ("200 OK", pack.size, String()),
-    }
-    return "HTTP/1.1 {status}\r\nContent-Type: application/zip\r\nContent-Length: {len}\r\n{more}Accept-Ranges: bytes\r\nContent-Disposition: attachment; filename=\"{pack.file_name}\"\r\nConnection: close\r\n\r\n".to_bytes()
 }
 
 // The answer to one that gets nothing. `size` is the pack's, where it asked for a part that isn't there.
@@ -270,7 +238,7 @@ impl Downloads {
             if busy {
                 refuse(net, mut d, 503)
             } else if not whole {
-                say(net, d, answer(p, ByteRange.All))
+                say(net, d, pack_head(p, ByteRange.All))
                 finish(net, mut d)
             } else {
                 self.start(net, mut d, p, range, now)
@@ -295,7 +263,7 @@ impl Downloads {
         if d.gated {
             self.hand(net, mut d, p, range)
         } else if let feed = Feed.part(p.body, from, end, now) {
-            say(net, d, answer(p, range))
+            say(net, d, pack_head(p, range))
             d.feed = some(feed)
             d.stage = Stage.Sending
             d.since = now
@@ -331,7 +299,7 @@ impl Downloads {
                         asks = record(PART, part_body(path, u64(first), u64(last) + 1))
                     }
                 }
-                say(net, d, answer(p, sent))
+                say(net, d, pack_head(p, sent))
                 if let n = net { n.write(d.conn, asks) }
                 d.stage = Stage.Handed
                 return

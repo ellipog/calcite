@@ -576,6 +576,7 @@ Innan du slår på det:
 - **Världen står still.** Inget växer eller rör sig, precis som när servern är pausad.
 - **Plugins stoppas också.** De laddas ur när servern går i viloläge och laddas in igen när den vaknar. Däremellan gör de ingenting, och servern letar inte efter uppdateringar. Om en plugin ändrar det serverlistan visar, visas det senaste svaret den gav medan ingen var inloggad.
 - **RCON, query och hanteringsservern måste vara av**, eftersom inget skulle svara dem. Är någon av dem på håller servern sig vaken och säger till i loggen.
+- **Ingen plugin får ha [webbsidor](plugins/web-pages.md)**, eftersom inget skulle svara för dem. Så länge en plugin har det håller servern sig vaken och säger till i loggen. `plugin-web=false` stänger av dem.
 - **Supervisorn måste hålla anslutningarna**: Linux eller macOS, med `crash-guard` och `crash-keep-players` på och `record-inputs` av. Annars håller servern sig vaken och säger till i loggen.
 - Ett kommando som skrivs medan servern sparar för att gå i viloläge går förlorat. Det gör inte `stop`.
 - Servern går inte in i viloläge medan den letar efter eller laddar ner en uppdatering. Om den fortfarande håller på att stoppa 10 minuter efter att den började avslutar supervisorn den och startar den igen, som efter en [krasch](#when-the-server-crashes). `crash-hang-seconds=0` stänger av den gränsen.

@@ -1241,7 +1241,7 @@ int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* 
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 427 | 1.28 | global, region, server, live | `virtual` | `core` | プロトコルバージョンに非依存 |
+| 429 | 1.29 | global, region, server, live | `virtual` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_set_suffix(uint64_t ctx, uint64_t player, const uint8_t* suffix_ptr, size_t suffix_len);
@@ -1260,7 +1260,7 @@ int32_t calcite_v1_player_set_suffix(uint64_t ctx, uint64_t player, const uint8_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 428 | 1.28 | global, region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 430 | 1.29 | global, region, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);

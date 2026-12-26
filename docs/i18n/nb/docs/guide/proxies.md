@@ -26,6 +26,8 @@ Legg så til serveren under `[servers]` i Velocity, som alle andre servere. Hold
 
 Spillerne kan ikke laste ned resource packs fra plugins gjennom proxyen. Hvis noen av pluginene dine har en, setter du `plugin-resource-pack-url` til en adresse spillerne kan nå. Se [Resource packs for plugins](configuration.md#plugin-resource-packs).
 
+Det samme gjelder nettsider fra plugins. Sett `plugin-web-url` til en adresse nettlesere kan nå. Se [Nettsider fra plugins](configuration.md#plugin-web-pages).
+
 ## Hva det gjør {#what-it-does}
 
 - Etter hello-pakken fra spilleren ber Calcite proxyen om spillerdataene på `velocity:player_info`, versjon 4, og sjekker signaturen med hemmeligheten.

@@ -1,0 +1,340 @@
+/// The web pages plugins have on the game's own port, or on `plugin-web-bind`'s.
+///
+/// - **A route** says that requests under a path go to a program on this machine, which a plugin
+///   started or knows of. It's the plugin's for as long as it runs: it ends when the plugin is
+///   disabled or unloaded, and a live reload's new version sets its own.
+/// - **What a route does** is `server.web_proxy`'s. This is only which there are, so a replay has the
+///   same ones, and gives a plugin the same answers, without any program or socket.
+/// - **The address** `web_url` gives is `plugin-web-url`'s, or else the host the player's own client
+///   connected to, with the port the pages are on.
+module plugin.web
+
+import plugin.packs.{plain_host, read_base}
+import std.net.{Ip}
+
+/// The longest path a route may have, and one `web_url` is asked for.
+pub const MAX_ROUTE: usize = 256
+pub const MAX_PAGE: usize = 2048
+/// The most routes a plugin may have.
+pub const MAX_ROUTES: usize = 32
+
+/// A path whose requests go to a program on this machine.
+pub struct Route {
+    pub path: String
+    /// `127.0.0.1` or `::1`.
+    pub host: String
+    pub port: u16
+}
+
+/// Where the pages are.
+pub struct Place {
+    /// `plugin-web-url` without its last `/`, where it's set.
+    pub base: String? = none
+    /// The port of `plugin-web-bind`, 0 where the game's own port has them, and whether only this
+    /// machine reaches it.
+    pub port: u16 = 0
+    pub local: bool = false
+}
+
+/// What became of asking for a route.
+pub enum Asked {
+    Done
+    /// The path or the address can't be one.
+    Bad
+    /// Another plugin has the path.
+    Taken
+    /// The plugin has as many as it may.
+    Full
+}
+
+/// The routes plugins have now, by their path.
+pub struct RouteTable {
+    routes: SortedMap<String, (String, Route)> = SortedMap<String, (String, Route)>()
+    pub place: Place = Place {}
+    /// Goes up each time a route comes, goes or changes.
+    pub changes: u64 = 0
+}
+
+impl RouteTable {
+    pub fn is_empty(self) -> bool {
+        return self.routes.is_empty()
+    }
+
+    /// Has requests under `path` go to `address` for `plugin`, or no longer where that's empty.
+    pub fn set(mut self, plugin: String, path: String, address: String) -> Asked {
+        if not valid_route(path) { return Asked.Bad }
+        var mine: usize = 0
+        for (_, (owner, _)) in self.routes {
+            if owner == plugin { mine += 1 }
+        }
+        var had = false
+        if let (owner, route) = self.routes.find(path) {
+            if owner != plugin { return if address.is_empty() { Asked.Done } else { Asked.Taken } }
+            if not address.is_empty() and address == shown(route) { return Asked.Done }
+            had = true
+        }
+        if address.is_empty() {
+            if had {
+                _ = self.routes.remove(path.copy())
+                self.changes += 1
+            }
+            return Asked.Done
+        }
+        let (host, port) = read_address(address) else return Asked.Bad
+        if not had and mine >= MAX_ROUTES { return Asked.Full }
+        self.routes.insert(path.copy(), (plugin.copy(), Route { path: path.copy(), host: host, port: port }))
+        self.changes += 1
+        return Asked.Done
+    }
+
+    /// Takes away every route of `plugin`, and gives them, for `put_back`.
+    pub fn take(mut self, plugin: String) -> List<Route> {
+        var out = List<Route>()
+        for (_, (owner, route)) in self.routes {
+            if owner == plugin { out.push(route.copy()) }
+        }
+        for route in out { _ = self.routes.remove(route.path.copy()) }
+        if not out.is_empty() { self.changes += 1 }
+        return out
+    }
+
+    /// Gives `plugin` the routes it had before a reload that failed, in place of those it has.
+    pub fn put_back(mut self, plugin: String, routes: List<Route>) {
+        _ = self.take(plugin)
+        for route in routes { self.routes.insert(route.path.copy(), (plugin.copy(), route.copy())) }
+        self.changes += 1
+    }
+
+    /// Every route there is.
+    pub fn all(self) -> List<Route> {
+        var out = List<Route>()
+        for (_, (_, route)) in self.routes { out.push(route.copy()) }
+        return out
+    }
+
+    /// Whether a route of `plugin`'s has `page`.
+    pub fn has(self, plugin: String, page: String) -> bool {
+        let route = route_of(self.all(), path_of(page)) else return false
+        let (owner, _) = self.routes.find(route.path) else return false
+        return owner == plugin
+    }
+
+    /// Where the browser of a player whose client connected to `host` and `port`, behind a proxy or
+    /// not, finds `page`, or none where there's no saying.
+    pub fn url(self, page: String, host: String, port: u16, proxied: bool) -> String? {
+        if let base = self.place.base { return some("{base}{page}") }
+        if proxied or self.place.local { return none }
+        let at = if self.place.port != 0 { self.place.port } else { port }
+        if at == 0 { return none }
+        let name = plain_host(host) else return none
+        return some("http://{name}:{at}{page}")
+    }
+}
+
+/// `route`'s address, as a plugin gives it.
+pub fn shown(route: Route) -> String {
+    return if route.host.contains(":") { "[{route.host}]:{route.port}" } else { "{route.host}:{route.port}" }
+}
+
+/// The one of `routes` that `path` is under, the longest where there are more.
+pub fn route_of(routes: List<Route>, path: String) -> Route? {
+    var best: Route? = none
+    for route in routes {
+        if not path.starts_with(route.path) { continue }
+        if let b = best {
+            if b.path.len() >= route.path.len() { continue }
+        }
+        best = some(route.copy())
+    }
+    return best
+}
+
+/// `page` without what's after a `?` or a `#`.
+fn path_of(page: String) -> String {
+    var path = page.copy()
+    for mark in ["#", "?"] {
+        if let at = path.find(mark) { path = path[..at].copy() }
+    }
+    return path
+}
+
+/// Whether a part of `path` is `.` or `..`, or could be for a program that reads it: one may take `\`
+/// for `/`, read `%2e`, `%2f`, `%5c` and `%3b` first, or leave out what's after a `;`. It would answer
+/// `/map/../admin` with what's at `/admin`, which no route may have. What's still escaped after that,
+/// as in `%252e`, is a name with a `%` in it.
+pub fn climbs(path: String) -> bool {
+    let bytes = path.to_bytes()
+    var i: usize = 0
+    // Of the part it's in, up to a `;`: how many dots, and whether there's anything else.
+    var dots: usize = 0
+    var other = false
+    var after = false
+    loop {
+        let ends = i >= bytes.len()
+        var b = if ends { b'/' } else { bytes[i] }
+        i += 1
+        if b == b'%' and i + 1 < bytes.len() {
+            let low = bytes[i + 1] | 32
+            let read = if bytes[i] == b'2' and low == b'e' {
+                b'.'
+            } else if bytes[i] == b'2' and low == b'f' {
+                b'/'
+            } else if bytes[i] == b'5' and low == b'c' {
+                b'\\'
+            } else if bytes[i] == b'3' and low == b'b' {
+                b';'
+            } else {
+                b
+            }
+            if read != b {
+                b = read
+                i += 2
+            }
+        }
+        if b == b'/' or b == b'\\' {
+            if not other and (dots == 1 or dots == 2) { return true }
+            if ends { return false }
+            dots = 0
+            other = false
+            after = false
+        } else if b == b';' {
+            after = true
+        } else if not after {
+            if b == b'.' { dots += 1 } else { other = true }
+        }
+    }
+}
+
+/// Whether `path` can be a route's: it starts and ends with `/`, and has nothing in it that a
+/// browser would send another way.
+pub fn valid_route(path: String) -> bool {
+    if path.len() > MAX_ROUTE or not path.starts_with("/") or not path.ends_with("/") or path.contains("//") or climbs(path) { return false }
+    for b in path.to_bytes() {
+        let plain = (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9')
+        if not plain and not "/-._~!$&'()*+,;=:@".to_bytes().contains(b) { return false }
+    }
+    return true
+}
+
+/// Whether `page` can be put after a host in a link: a path, and perhaps a query and a fragment.
+pub fn valid_page(page: String) -> bool {
+    if page.len() > MAX_PAGE or not page.starts_with("/") or page.starts_with("//") or climbs(path_of(page)) { return false }
+    for b in page.to_bytes() {
+        if b <= 32 or b >= 127 or "\"<>\\^`\{|\}".to_bytes().contains(b) { return false }
+    }
+    return true
+}
+
+// `127.0.0.1:PORT` or `[::1]:PORT`, and nothing else: a name could lead off this machine, and so
+// could any other address one day.
+fn read_address(address: String) -> (String, u16)? {
+    for (start, host) in [("127.0.0.1:", "127.0.0.1"), ("[::1]:", "::1")] {
+        if not address.starts_with(start) { continue }
+        let digits = address[start.len()..].copy()
+        if digits.is_empty() or digits.len() > 5 or digits.starts_with("0") { return none }
+        for b in digits.to_bytes() {
+            if b < b'0' or b > b'9' { return none }
+        }
+        let port = u16.parse(digits) else return none
+        return some((String(host), port))
+    }
+    return none
+}
+
+/// The host and port in `plugin-web-bind`, or why they can't be.
+pub fn read_bind(bind: String) -> (String, u16) ! String {
+    let colon = bind.find_last(":") else fail "plugin-web-bind must be an address and port"
+    let port = u16.parse(bind[colon + 1..].copy()) ?? 0
+    var host = bind[..colon].copy()
+    if host.starts_with("[") and host.ends_with("]") { host = host[1..host.len() - 1].copy() }
+    if port == 0 or host.is_empty() { fail "plugin-web-bind must be an address and nonzero port" }
+    return (host, port)
+}
+
+/// Where `plugin-web-bind` and `plugin-web-url` have the pages, or why they can't.
+pub fn read_place(bind: String, url: String) -> Place ! String {
+    var place = Place {}
+    if not url.is_empty() {
+        match read_base(url) {
+            ok(base) => place.base = some(base.url[..base.url.len() - 1].copy()),
+            err(_) => fail "plugin-web-url must be an HTTP(S) address without credentials, a query or a fragment",
+        }
+    }
+    if not bind.is_empty() {
+        let (host, port) = try read_bind(bind)
+        place.port = port
+        place.local = host == "localhost" or (if let ip = Ip.parse(host) { ip.is_loopback() } else { false })
+    }
+    return place
+}
+
+@test
+fn a_route_is_one_plugins_and_goes_with_it() {
+    var t = RouteTable {}
+    assert(t.set("one", "/", "127.0.0.1:8000") == Asked.Done and t.set("two", "/", "127.0.0.1:8001") == Asked.Taken)
+    assert(t.set("two", "/map/", "[::1]:8001") == Asked.Done and t.changes == 2)
+    assert(route_of(t.all(), "/map/a")!.port == 8001 and route_of(t.all(), "/map")!.port == 8000 and route_of(t.all(), "/")!.port == 8000)
+    let before = t.changes
+    assert(t.set("one", "/", "127.0.0.1:8000") == Asked.Done and t.changes == before, "the same again changes nothing")
+    assert(t.set("one", "/map/", "") == Asked.Done and t.all().len() == 2, "another's isn't given up")
+    assert(t.has("two", "/map/a?b#c") and not t.has("one", "/map/") and t.has("one", "/#key=a"))
+    // A reload that fails gives back what the old version had.
+    let had = t.take("two")
+    assert(t.set("two", "/other/", "127.0.0.1:9") == Asked.Done)
+    t.put_back("two", had)
+    assert(t.has("two", "/map/") and not t.has("two", "/other/"))
+    assert(t.set("one", "/", "") == Asked.Done and t.take("two").len() == 1 and t.is_empty())
+    for i in 0..MAX_ROUTES { assert(t.set("one", "/{i}/", "127.0.0.1:8000") == Asked.Done) }
+    assert(t.set("one", "/more/", "127.0.0.1:8000") == Asked.Full and t.set("one", "/1/", "127.0.0.1:8002") == Asked.Done)
+}
+
+@test
+fn only_this_machine_can_be_a_routes_address() {
+    var t = RouteTable {}
+    for address in [
+        "127.0.0.1", "127.0.0.1:", "127.0.0.1:0", "127.0.0.1:08", "127.0.0.1:65536", "127.0.0.1:80a", "127.0.0.1: 80", "127.0.0.2:80", "127.1:80", "localhost:80", "::1:80", "[::1]", "[::]:80",
+        "0.0.0.0:80", "10.0.0.1:80", "[::ffff:127.0.0.1]:80", "example.com:80", "http://127.0.0.1:80", "127.0.0.1:80/", "127.0.0.1:80@example.com:80",
+    ] {
+        assert(t.set("one", "/", String(address)) == Asked.Bad, address)
+    }
+    for path in ["", "a/", "/a", "//", "/a//b/", "/../", "/a/./", "/a/..;b/", "/a b/", "/a?/", "/a#/", "/%61/", "/é/"] { assert(t.set("one", String(path), "127.0.0.1:80") == Asked.Bad, path) }
+    assert(t.is_empty() and t.changes == 0)
+}
+
+@test
+fn a_page_is_where_the_owner_says_or_where_the_player_joined() {
+    var t = RouteTable {}
+    assert(t.url("/a", "Play.example", 25565, false) == some(String("http://play.example:25565/a")))
+    assert(t.url("/", "::1", 25570, false) == some(String("http://[::1]:25570/")))
+    assert(t.url("/", "play.example", 25565, true) == none and t.url("/", "a b", 25565, false) == none and t.url("/", "play.example", 0, false) == none)
+    // A port of its own is on the same host, unless only this machine reaches it.
+    t.place = read_place("0.0.0.0:8100", "")!
+    assert(t.url("/a", "play.example", 25565, false) == some(String("http://play.example:8100/a")) and t.url("/a", "play.example", 25565, true) == none)
+    for bind in ["127.0.0.1:8100", "[::1]:8100", "localhost:8100"] {
+        t.place = read_place(String(bind), "")!
+        assert(t.url("/a", "play.example", 25565, false) == none, bind)
+    }
+    t.place = read_place("127.0.0.1:8100", "https://map.example.com")!
+    assert(t.url("/a#b", "a b", 0, true) == some(String("https://map.example.com/a#b")))
+    for (bind, url) in [("8100", ""), (":8100", ""), ("127.0.0.1:0", ""), ("127.0.0.1:x", ""), ("", "map.example.com"), ("", "ftp://a"), ("", "https://a/?b")] {
+        match read_place(String(bind), String(url)) {
+            ok(_) => panic("{bind} {url} was taken"),
+            err(_) => {},
+        }
+    }
+    assert(valid_page("/at/1/2#key=abc") and not valid_page("//evil.example/") and not valid_page("/a b") and not valid_page("a") and not valid_page("/\"onclick"))
+    assert(valid_page("/a?b=/../c#/../d") and not valid_page("/a/../b") and not valid_page("/a/%2e%2E/b"))
+}
+
+@test
+fn a_path_that_leads_out_is_known_however_its_written() {
+    for path in [
+        "/a/../b", "/a/./b", "/..", "/.", "/a/..", "/../", "/a//../b", "/a/%2e%2e/b", "/a/%2E./b", "/a/.%2e", "/a/..%2fb", "/a/..%2Fb", "/a%2f..%2fb", "/a/..\\b", "/a\\..\\b", "/a/..%5cb",
+        "/a%5C%2e%2e%5Cb", "/a/..;/b", "/a/..;x=1/b", "/a/.;/b", "/a/..%3b/b", "/a/%2e%2e;x/b", "/a/..;x", "/a/..;x\\b",
+    ] {
+        assert(climbs(String(path)), path)
+    }
+    for path in ["/", "/a/b", "", "/...", "/a/.../b", "/.well-known/a", "/a..b/", "/a../b", "/..a/b", "/a/;/b", "/a/;../b", "/a;../b", "/a/.%", "/a/%2", "/a/..%", "/a/%2e%2e%2e/b", "/a/..%20/b", "/a/%252e%252e/b", "/a/%252e./b"] {
+        assert(not climbs(String(path)), path)
+    }
+}

@@ -1241,7 +1241,7 @@ Enfileira um texto com marcação para mostrar depois do nome de um jogador como
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 427 | 1.28 | global, region, server, live | `virtual` | `core` | independente da versão do protocolo |
+| 429 | 1.29 | global, region, server, live | `virtual` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_set_suffix(uint64_t ctx, uint64_t player, const uint8_t* suffix_ptr, size_t suffix_len);
@@ -1260,7 +1260,7 @@ Lê o sufixo que os plugins deram a um jogador, do snapshot do jogador. Não inc
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 428 | 1.28 | global, region, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 430 | 1.29 | global, region, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);

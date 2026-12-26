@@ -1241,7 +1241,7 @@ Legger markering i kø som vises etter navnet på en spiller, både for avsender
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 427 | 1.28 | global, region, server, live | `virtual` | `core` | versjonsuavhengig |
+| 429 | 1.29 | global, region, server, live | `virtual` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_set_suffix(uint64_t ctx, uint64_t player, const uint8_t* suffix_ptr, size_t suffix_len);
@@ -1260,7 +1260,7 @@ Leser suffikset pluginer har gitt en spiller, fra øyeblikksbildet av spilleren.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 428 | 1.28 | global, region, server, live | ingen | `core` | versjonsuavhengig |
+| 430 | 1.29 | global, region, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);

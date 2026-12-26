@@ -576,6 +576,7 @@ Before you turn it on:
 - **The world stands still.** Nothing grows or moves, as while the server is paused.
 - **Plugins stop too.** They're unloaded as the server goes to sleep and loaded again as it wakes, so they do nothing in between, and the server doesn't look for updates. Where a plugin changes what the server list shows, the last answer it gave with nobody online is shown.
 - **RCON, the query and the management server must be off**, as nothing would answer them. With one of them on, the server stays awake and says so in the log.
+- **No plugin may have [web pages](plugins/web-pages.md)**, as nothing would answer for them. While one has, the server stays awake and says so in the log. `plugin-web=false` turns them off.
 - **It needs the supervisor to hold the connections**: Linux or macOS, with `crash-guard` and `crash-keep-players` on and `record-inputs` off. Elsewhere the server stays awake and says so in the log.
 - A command typed while the server is saving to go to sleep is lost. `stop` isn't.
 - The server doesn't go to sleep while it checks for an update or downloads one. If it's still stopping 10 minutes after it began to, the supervisor kills it and starts it again, as after a [crash](#when-the-server-crashes). `crash-hang-seconds=0` turns that limit off.

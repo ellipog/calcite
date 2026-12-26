@@ -130,6 +130,7 @@ export const STORE_ZH: StoreDict = {
 		whole_world: '从任何调用中访问所有玩家、方块和实体',
 		data_folder: '读写 plugins 中的一个文件夹，例如它原来的 Java 插件文件夹',
 		hold_tick: '一次最多可让服务器等待 5 秒',
+		web: '在服务器的地址上提供本机程序的网页',
 		live: '在自己的常驻内存中运行，即时读取和更改世界、实体和玩家',
 	},
 	targets: {
