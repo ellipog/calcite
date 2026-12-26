@@ -1,0 +1,508 @@
+/// Checks what's seen of entities that a level's tick may go through many at a time, or look at
+/// without copying, which has to be what each one's own turn gives:
+/// 1. Markers, interactions and displays among other entities tick once each tick, also one that
+///    rides another. Their changed values are sent once, a move and a change of riders are told,
+///    and the packets are the same while a profile runs, which times each one's turn alone.
+/// 2. A mob on the locator bar moves, rides, is ridden, changes its icon, its team and its range,
+///    and dies, with nothing told of the other mob on the bar.
+/// 3. A leash knot stays while one mob near or far is tied to it, is found again by the next mob
+///    tied to its fence once others have gone from the level, and goes with its last mob.
+/// 4. Lightning bolts together light each other as `Entity.thunderHit` does, and
+///    `lightning_strike` finds each criterion's bystander whichever it asks for first.
+module test.entity_tick_shortcuts
+
+import protocol.play.{ClientboundEntityPositionSync, ClientboundMoveEntityPos, ClientboundMoveEntityPosRot, ClientboundMoveEntityRot, ClientboundSetEntityData, ClientboundSetEntityMotion, ClientboundSetPassengers, ClientboundTeleportEntity, ClientboundWaypoint}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import std.crypto.{RsaKey}
+import test.cal_1580.{with_criteria}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
+
+const TRACK: i32 = 0
+const UNTRACK: i32 = 1
+const UPDATE: i32 = 2
+
+const PROPS: [str; 8] = ["marker", "box", "still", "seat", "rider", "item", "text", "end"]
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn told(rig: mut Rig, command: String, want: str) {
+    let said = answer(mut rig, command.copy())
+    check(said.contains(want), "{command}: {said}")
+}
+
+// An entity's ID, where it is, how often it ticked, what it rides and what holds its leash.
+struct Turn {
+    id: i32
+    x: f64
+    z: f64
+    ticks: i32
+    vehicle: i32?
+    holder: i32?
+}
+
+fn turn(rig: Rig, tag: str) -> Turn {
+    for (p, _, ticks, vehicle, holder) in rig.server.entity_turns(0) {
+        if p.tags.contains(String(tag)) {
+            return Turn { id: p.id, x: p.x, z: p.z, ticks: ticks, vehicle: vehicle, holder: holder }
+        }
+    }
+    panic("no entity tagged {tag}")
+}
+
+// What the client was sent since it was last asked, kept from the first time on.
+fn sent(rig: mut Rig, c: usize) -> List<(i32, List<u8>)> {
+    let packets = rig.clients[c].play_bytes.take() ?? List<(i32, List<u8>)>()
+    rig.clients[c].play_bytes = some(List<(i32, List<u8>)>())
+    return packets
+}
+
+// 1. Props.
+
+// Those of `packets` that move the entity `id`, change its values or say what rides it.
+fn about(packets: List<(i32, List<u8>)>, id: i32) -> List<(i32, List<u8>)> {
+    let kinds: List<i32> = [
+        ClientboundSetEntityData.id(State.Play),
+        ClientboundSetPassengers.id(State.Play),
+        ClientboundMoveEntityPos.id(State.Play),
+        ClientboundMoveEntityPosRot.id(State.Play),
+        ClientboundMoveEntityRot.id(State.Play),
+        ClientboundEntityPositionSync.id(State.Play),
+        ClientboundTeleportEntity.id(State.Play),
+        ClientboundSetEntityMotion.id(State.Play),
+    ]
+    var out = List<(i32, List<u8>)>()
+    for (kind, body) in packets {
+        if not kinds.contains(kind) {
+            continue
+        }
+        var r = Reader.new(body.copy())
+        if r.varint()! == id {
+            out.push((kind, body.copy()))
+        }
+    }
+    return out
+}
+
+fn count_kind(packets: List<(i32, List<u8>)>, kind: i32) -> i32 {
+    var n = 0
+    for (k, _) in packets {
+        if k == kind {
+            n += 1
+        }
+    }
+    return n
+}
+
+// The riders the last `set_passengers` of `packets` gives, none where there's none.
+fn last_riders(packets: List<(i32, List<u8>)>) -> List<i32>? {
+    var found: List<i32>? = none
+    for (kind, body) in packets {
+        if kind != ClientboundSetPassengers.id(State.Play) {
+            continue
+        }
+        var r = Reader.new(body.copy())
+        _ = r.varint()!
+        var riders = List<i32>()
+        let n = r.varint()!
+        for _ in 0..n {
+            riders.push(r.varint()!)
+        }
+        found = some(riders)
+    }
+    return found
+}
+
+fn prop_ticks(rig: Rig) -> List<i32> {
+    var out = List<i32>()
+    for tag in PROPS {
+        out.push(turn(rig, tag).ticks)
+    }
+    return out
+}
+
+// `n` ticks, in which each of the props and the pig after them ticks once a tick.
+fn each_ticks(rig: mut Rig, n: i32, what: str) {
+    let before = prop_ticks(rig)
+    rig.tick_n(n)
+    let after = prop_ticks(rig)
+    for i in 0..PROPS.len() {
+        check(after[i] - before[i] == n, "{what}: {PROPS[i]} ticked {after[i] - before[i]} times in {n} ticks")
+    }
+}
+
+// What the player was sent of each prop, in turn.
+fn props(v: Vanilla, rsa: RsaKey, profiled: bool) -> List<List<(i32, List<u8>)>> {
+    let (made, c) = one_player(v, rsa, "entity-tick-shortcuts-props-{profiled}", String("Watcher"), true, some(100))
+    var rig = made
+    rig.console("tp Watcher 0.5 -60 0.5")
+    rig.accept_pending(c)
+    rig.server.check_entities(true)
+    rig.console(#"summon marker 2.5 -58 3.5 {Tags:["marker"]}"#)
+    rig.console(#"summon interaction 3.5 -58 3.5 {Tags:["box"]}"#)
+    rig.console(#"summon block_display 4.5 -58 3.5 {Tags:["still"],block_state:{Name:"minecraft:stone"}}"#)
+    rig.console(#"summon block_display 5.5 -58 3.5 {Tags:["seat"],Passengers:[{id:"minecraft:text_display",Tags:["rider"],text:"up"}]}"#)
+    rig.console(#"summon item_display 6.5 -58 3.5 {Tags:["item"]}"#)
+    rig.console(#"summon text_display 7.5 -58 3.5 {Tags:["text"],text:"hi"}"#)
+    rig.console(#"summon pig 8.5 -60 3.5 {NoAI:1b,Tags:["end"]}"#)
+    if profiled {
+        rig.server.start_cli_profile(String("build/hostile/entity-tick-shortcuts-profile.json"))
+    }
+    rig.tick_n(3)
+    _ = sent(mut rig, c)
+    let data = ClientboundSetEntityData.id(State.Play)
+    let seat = turn(rig, "seat").id
+    let rider = turn(rig, "rider").id
+    let still = turn(rig, "still").id
+    check(turn(rig, "rider").vehicle == some(seat), String("the text display doesn't ride the block display"))
+    each_ticks(mut rig, 5, "standing")
+
+    // Values changed on one alone, one ridden and one riding: each sent once.
+    for tag in ["item", "seat", "rider"] {
+        rig.console("data merge entity @e[tag={tag},limit=1] \{view_range:2.5f\}")
+    }
+    each_ticks(mut rig, 5, "changed")
+    var all = sent(mut rig, c)
+    for tag in ["item", "seat", "rider"] {
+        let n = count_kind(about(all, turn(rig, tag).id), data)
+        check(n == 1, "{tag}'s values were sent {n} times")
+    }
+    for tag in ["box", "still", "text"] {
+        let n = about(all, turn(rig, tag).id).len()
+        check(n == 0, "{tag} didn't change and {n} packets told of it")
+    }
+
+    // The vehicle moved: its rider goes with it, and the player's told.
+    rig.console("tp @e[tag=seat] 9.5 -58 5.5")
+    each_ticks(mut rig, 3, "moved")
+    let moved = sent(mut rig, c)
+    let (s, r) = (turn(rig, "seat"), turn(rig, "rider"))
+    check(s.x == 9.5 and s.z == 5.5, "the vehicle is at {s.x}, {s.z}")
+    check(r.x == 9.5 and r.z == 5.5, "the rider is at {r.x}, {r.z}")
+    check(not about(moved, seat).is_empty(), String("the player wasn't told the vehicle moved"))
+    check(about(moved, still).is_empty(), String("the player was told of a display that stood still"))
+    all.extend(moved)
+
+    // Off it, then onto the one that stood alone.
+    told(mut rig, String("ride @e[tag=rider,limit=1] dismount"), "stopped riding")
+    each_ticks(mut rig, 3, "dismounted")
+    let off = sent(mut rig, c)
+    check(last_riders(about(off, seat)) == some(List<i32>()), String("the player wasn't told the display got off"))
+    check(turn(rig, "rider").vehicle == none, String("the display still rides"))
+    all.extend(off)
+    told(mut rig, String("ride @e[tag=rider,limit=1] mount @e[tag=still,limit=1]"), "started riding")
+    each_ticks(mut rig, 3, "mounted")
+    let on = sent(mut rig, c)
+    check(last_riders(about(on, still)) == some([rider]), String("the player wasn't told the display got on"))
+    check(turn(rig, "rider").vehicle == some(still) and turn(rig, "rider").x == 4.5, String("the display isn't on the one it mounted"))
+    all.extend(on)
+
+    var out = List<List<(i32, List<u8>)>>()
+    for tag in PROPS {
+        out.push(about(all, turn(rig, tag).id))
+    }
+    stopped(mut rig)
+    return out
+}
+
+fn props_alike(v: Vanilla, rsa: RsaKey) {
+    let plain = props(v, rsa, false)
+    let profiled = props(v, rsa, true)
+    for i in 0..PROPS.len() {
+        check(plain[i] == profiled[i], "{PROPS[i]}: {plain[i].len()} packets, and {profiled[i].len()} others while a profile ran")
+    }
+    println("ok props")
+}
+
+// 2. Mobs on the locator bar.
+
+// One `waypoint` packet: whose, what's done, its color, its kind and, for a block, where.
+struct Way {
+    least: i64
+    operation: i32
+    color: (u8, u8, u8)?
+    kind: i32
+    x: i32
+    z: i32
+}
+
+fn ways(packets: List<(i32, List<u8>)>) -> List<Way> {
+    var out = List<Way>()
+    for (id, body) in packets {
+        if id != ClientboundWaypoint.id(State.Play) {
+            continue
+        }
+        var r = Reader.new(body.copy())
+        let operation = r.varint()!
+        check(r.bool()!, String("a waypoint without a UUID"))
+        _ = r.i64()!
+        let least = r.i64()!
+        _ = r.string(32767)!
+        var color: (u8, u8, u8)? = none
+        if r.bool()! {
+            // Read one at a time, as a tuple's parts are read in no fixed order (CLX-572).
+            let red = r.u8()!
+            let green = r.u8()!
+            let blue = r.u8()!
+            color = some((red, green, blue))
+        }
+        let kind = r.varint()!
+        var x = 0
+        var z = 0
+        if kind == 1 {
+            x = r.varint()!
+            _ = r.varint()!
+            z = r.varint()!
+        }
+        out.push(Way { least: least, operation: operation, color: color, kind: kind, x: x, z: z })
+    }
+    return out
+}
+
+// What the client was told of the mob whose UUID ends in `least`, and that it was told of no other.
+fn only_of(rig: mut Rig, c: usize, least: i64, what: str) -> List<Way> {
+    let got = ways(sent(mut rig, c))
+    check(not got.is_empty(), "{what}: nothing was told")
+    for w in got {
+        check(w.least == least, "{what}: told of {w.least}, not only of {least}")
+    }
+    return got
+}
+
+fn at_block(got: List<Way>, x: i32, z: i32, what: str) {
+    let w = got[got.len() - 1]
+    check(w.operation != UNTRACK and w.kind == 1 and w.x == x and w.z == z, "{what}: last told {w.operation} of kind {w.kind} at {w.x}, {w.z}")
+}
+
+fn waypoint_mobs(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("entity-tick-shortcuts-waypoints"), String("Watcher"), true)
+    var rig = made
+    rig.console("tp Watcher 0.5 -60 0.5")
+    rig.accept_pending(c)
+    rig.tick_n(2)
+    _ = sent(mut rig, c)
+    for (tag, least, z) in [("one", 11, 0), ("two", 12, 6)] {
+        rig.console("summon cow 6.5 -60 {z}.5 \{UUID:[I;0,1,0,{least}],NoAI:1b,Tags:[\"{tag}\"],attributes:[\{id:\"minecraft:waypoint_transmit_range\",base:6.0e7\}]\}")
+    }
+    rig.console(#"summon pig 6.5 -60 -5.5 {NoAI:1b,Tags:["mount"]}"#)
+    rig.tick_n(3)
+    let first = ways(sent(mut rig, c))
+    for (least, z) in [(11i64, 0), (12i64, 6)] {
+        at_block(first.filter(|w| w.least == least), 6, z, "as they came")
+    }
+
+    // A block on, told once, as an update; then farther, tracked anew.
+    rig.console("tp @e[tag=one] 7.5 -60 0.5")
+    rig.tick()
+    let step = only_of(mut rig, c, 11i64, "a step")
+    check(step.len() == 1 and step[0].operation == UPDATE, "a step: {step.len()} told, the first {step[0].operation}")
+    at_block(step, 7, 0, "a step")
+    rig.console("tp @e[tag=one] 12.5 -60 0.5")
+    rig.tick()
+    at_block(only_of(mut rig, c, 11i64, "a jump"), 12, 0, "a jump")
+
+    // Its vehicle takes it along.
+    told(mut rig, String("ride @e[tag=one,limit=1] mount @e[tag=mount,limit=1]"), "started riding")
+    rig.tick()
+    check(turn(rig, "one").vehicle == some(turn(rig, "mount").id), String("the cow did not mount the pig"))
+    rig.console("tp @e[tag=mount] 9.5 -60 -5.5")
+    rig.tick()
+    check(turn(rig, "one").x == 9.5, String("the vehicle left the cow behind"))
+    for update in ways(sent(mut rig, c)) {
+        check(update.least == 11i64, String("moving the vehicle updated the other mob"))
+    }
+    told(mut rig, String("ride @e[tag=one,limit=1] dismount"), "stopped riding")
+    rig.tick()
+
+    // The other's icon.
+    _ = sent(mut rig, c)
+    told(mut rig, String("waypoint modify @e[tag=two,limit=1] color red"), "color is now red")
+    rig.tick()
+    let red = only_of(mut rig, c, 12i64, "a color")
+    at_block(red, 6, 6, "a color")
+    check(red[red.len() - 1].color == some((255u8, 85u8, 85u8)), String("the color wasn't told"))
+
+    // No range takes it off the bar; its range back puts it on, in its team's color.
+    rig.console("team add greens")
+    rig.console("team modify greens color green")
+    rig.console("team join greens @e[tag=one]")
+    rig.tick()
+    _ = sent(mut rig, c)
+    rig.console("attribute @e[tag=one,limit=1] minecraft:waypoint_transmit_range base set 0")
+    rig.tick_n(2)
+    let quiet = only_of(mut rig, c, 11i64, "no range")
+    check(quiet.len() == 1 and quiet[0].operation == UNTRACK, String("no range: not taken off the bar once"))
+    rig.console("attribute @e[tag=one,limit=1] minecraft:waypoint_transmit_range base set 60000000")
+    rig.tick_n(2)
+    let back = only_of(mut rig, c, 11i64, "a range again")
+    check(back[back.len() - 1].operation == TRACK and back[back.len() - 1].color == some((85u8, 255u8, 85u8)), String("a range again: not tracked in its team's color"))
+
+    // The one who rides it hasn't it on their bar.
+    told(mut rig, String("ride Watcher mount @e[tag=one,limit=1]"), "started riding")
+    rig.tick()
+    rig.console("tp @e[tag=one] 10.5 -60 -5.5")
+    rig.tick()
+    let ridden = ways(sent(mut rig, c)).filter(|w| w.least == 11i64)
+    check(not ridden.is_empty() and ridden[ridden.len() - 1].operation == UNTRACK, String("the player has what they ride on their bar"))
+    told(mut rig, String("ride Watcher dismount"), "stopped riding")
+    rig.accept_pending(c)
+    rig.tick_n(2)
+
+    // Gone from the level, it's off the bar.
+    _ = sent(mut rig, c)
+    rig.console("kill @e[tag=two]")
+    rig.tick_n(25)
+    let gone = only_of(mut rig, c, 12i64, "killed")
+    check(gone[gone.len() - 1].operation == UNTRACK, String("a killed mob stayed on the bar"))
+    stopped(mut rig)
+    println("ok waypoint mobs")
+}
+
+// 3. Leash knots.
+
+fn knots(rig: mut Rig, n: i32, what: str) {
+    let said = answer(mut rig, String("execute if entity @e[type=leash_knot]"))
+    check(said == "Test passed. Count: {n}", "{what}: {said}, want {n} knots")
+}
+
+fn leash_knots(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("entity-tick-shortcuts-knots"), String("Watcher"), true)
+    var rig = made
+    rig.console("tp Watcher 20.5 -60 20.5")
+    rig.accept_pending(c)
+    rig.server.check_entities(true)
+    rig.console("setblock 0 -60 0 minecraft:oak_fence")
+    rig.console("setblock 0 -60 8 minecraft:oak_fence")
+    // Before the knots, and more than all that's left, so the rows close up once they're killed.
+    for i in 0..40 {
+        rig.console_fast("summon marker {i % 8} -58 12 \{Tags:[\"filler\"]\}")
+    }
+    rig.console(#"summon pig 2.5 -60 0.5 {NoAI:1b,leash:[I;0,-60,0],Tags:["near"]}"#)
+    // Past 4 blocks of the knot, and not so far that its leash pulls it.
+    rig.console(#"summon pig 6.2 -60 0.5 {NoAI:1b,leash:[I;0,-60,0],Tags:["far"]}"#)
+    rig.console(#"summon pig 2.5 -60 8.5 {NoAI:1b,leash:[I;0,-60,8],Tags:["other"]}"#)
+    rig.tick_n(2)
+    knots(mut rig, 2, "tied")
+    let knot = turn(rig, "near").holder ?? panic("the near pig isn't tied")
+    let other = turn(rig, "other").holder ?? panic("the other pig isn't tied")
+    check(turn(rig, "far").holder == some(knot) and other != knot, String("the pigs aren't tied to their fences' knots"))
+
+    // The knot's found by the next mob tied to its fence, wherever it's kept by then.
+    rig.console("kill @e[tag=filler]")
+    rig.tick_n(3)
+    rig.console(#"summon pig 0.5 -60 3.0 {NoAI:1b,leash:[I;0,-60,0],Tags:["next"]}"#)
+    rig.tick_n(2)
+    check(turn(rig, "next").holder == some(knot), String("the next pig got a knot of its own"))
+    knots(mut rig, 2, "another tied")
+
+    // Those near it gone, the far one keeps it.
+    rig.console("tp @e[tag=near] 36.5 -60 0.5")
+    rig.console("tp @e[tag=next] 36.5 -60 4.5")
+    rig.tick_n(2)
+    check(turn(rig, "near").holder == none and turn(rig, "next").holder == none, String("the leashes didn't snap"))
+    check(turn(rig, "far").holder == some(knot), String("the knot went while a pig was tied to it"))
+    knots(mut rig, 2, "only the far one tied")
+
+    // The last gone, so is the knot, and only that one.
+    rig.console("tp @e[tag=far] 36.5 -60 8.5")
+    rig.tick_n(2)
+    check(turn(rig, "far").holder == none and turn(rig, "other").holder == some(other), String("the wrong leash snapped"))
+    knots(mut rig, 1, "none tied")
+
+    // A mob tied there again has a new one made.
+    rig.console(#"summon pig 2.5 -60 0.5 {NoAI:1b,leash:[I;0,-60,0],Tags:["again"]}"#)
+    rig.tick_n(2)
+    let made_again = turn(rig, "again").holder ?? panic("the pig isn't tied to the fence again")
+    check(made_again != knot and made_again != other, String("a pig was tied to a knot that's gone"))
+    knots(mut rig, 2, "tied again")
+    stopped(mut rig)
+    println("ok leash knots")
+}
+
+// 4. Lightning.
+
+fn fire(rig: mut Rig, tag: String) -> String {
+    let said = answer(mut rig, "data get entity @e[tag={tag},limit=1] Fire")
+    let at = said.find("data: ") else panic("no fire: {said}")
+    return said[at + 6..].trim()
+}
+
+// Three bolts at one place, `fires` of fire each: how much each has after a tick.
+fn bolts_together(rig: mut Rig, name: str, fires: i32) -> List<String> {
+    for i in 0..3 {
+        rig.console("summon lightning_bolt 0.5 -60 0.5 \{Fire:{fires}s,Tags:[\"{name}{i}\"]\}")
+    }
+    rig.tick()
+    var out = List<String>()
+    for i in 0..3 {
+        out.push(fire(mut rig, "{name}{i}"))
+    }
+    return out
+}
+
+fn no_bolts_left(rig: mut Rig) {
+    for _ in 0..80 {
+        if answer(mut rig, String("execute unless entity @e[type=lightning_bolt]")).contains("Test passed") {
+            return
+        }
+        rig.tick()
+    }
+    panic("a bolt outlived its flashes")
+}
+
+fn lightning(v: Vanilla, rsa: RsaKey) {
+    let altered = with_criteria(v, [
+        ("zombie", #"{criteria:{hit:{trigger:"minecraft:lightning_strike",conditions:{bystander:{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:entity_type":"minecraft:zombie"}}}}},requirements:[["hit"]]}"#),
+        ("cow", #"{criteria:{hit:{trigger:"minecraft:lightning_strike",conditions:{bystander:{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:entity_type":"minecraft:cow"}}}}},requirements:[["hit"]]}"#),
+        ("pig", #"{criteria:{hit:{trigger:"minecraft:lightning_strike",conditions:{bystander:{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:entity_type":"minecraft:pig"}}}}},requirements:[["hit"]]}"#),
+        ("burnt", #"{criteria:{hit:{trigger:"minecraft:lightning_strike",conditions:{lightning:{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:type_specific/lightning":{blocks_set_on_fire:{min:1}}}}}}},requirements:[["hit"]]}"#),
+        ("any", #"{criteria:{hit:{trigger:"minecraft:lightning_strike"}},requirements:[["hit"]]}"#),
+    ])
+    let (made, c) = one_player(altered, rsa, String("entity-tick-shortcuts-lightning"), String("Watcher"), true)
+    var rig = made
+    rig.console("gamerule fire_spread_radius_around_player 0")
+    // In earshot, and too far to stand by.
+    rig.console("tp Watcher 30.5 -60 0.5")
+    rig.accept_pending(c)
+    rig.tick_n(2)
+
+    // Each struck by the two others: a tick of fire more each time.
+    let waiting = bolts_together(mut rig, "waiting", -20)
+    check(waiting == [String("-18s"), String("-18s"), String("-18s")], "bolts waiting to burn: {waiting}")
+    rig.tick()
+    let second = fire(mut rig, String("waiting0"))
+    check(second == "-16s", "a bolt waiting to burn, the tick after: {second}")
+    no_bolts_left(mut rig)
+    // The second strike brings each to 0, which lights it for 160. The last was lit by the one
+    // before it, and then its own turn burned a tick.
+    let lit = bolts_together(mut rig, "lit", -2)
+    check(lit == [String("160s"), String("160s"), String("159s")], "bolts lit by each other: {lit}")
+    no_bolts_left(mut rig)
+
+    rig.console("advancement revoke Watcher everything")
+    rig.console("summon pig 8.5 -60 0.5 \{NoAI:1b\}")
+    rig.console("summon cow 8.5 -60 4.5 \{NoAI:1b\}")
+    rig.tick()
+    rig.console("summon lightning_bolt 0.5 -60 0.5")
+    no_bolts_left(mut rig)
+    for (name, want) in [("any", true), ("cow", true), ("pig", true), ("zombie", false), ("burnt", false)] {
+        let said = answer(mut rig, "execute if entity @a[name=Watcher,advancements=\{test:{name}=true\}]")
+        check(said.contains("Test passed") == want, "lightning_strike {name}: {said}")
+    }
+    stopped(mut rig)
+    println("ok lightning")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    props_alike(v, rsa)
+    waypoint_mobs(v, rsa)
+    leash_knots(v, rsa)
+    lightning(v, rsa)
+    println("ok")
+}
