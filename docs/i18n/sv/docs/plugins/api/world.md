@@ -495,7 +495,7 @@ Returnerar 0 vid framgång.
 
 ## world_edit
 
-Köar en redigering av hur många block, biom och entiteter som helst var som helst i en värld. Den börjar vid nästa tick, ändrar blocken i given ordning, högst `rate` per tick, laddar de chunkar den behöver när den når dem och fortsätter även om pluginen laddas ur. Block som ersätts släpper ingenting, vad de än innehåller. Ett block som inte är det väntade, eller som en annan plugins box nekar, lämnas som det är och räknas som en konflikt. Följ den och hämta raderna som ångrar den med `world_edit_read`. Serverns ändringar visar pluginen och `actor` som orsak. En redigering som pågår när servern stoppas slutförs inte senare, och en vars ångerrader inte får plats längre stannar där. Returnerar `budget_exceeded` med 64 MiB av pluginens redigeringar och ångerrader i världen, och `bad_argument` för felformade rader, ett okänt blocktillstånd eller en höjd utanför världen.
+Köar en redigering av hur många block, biom och entiteter som helst var som helst i en värld. Den börjar vid nästa tick, ändrar blocken i given ordning, högst `rate` per tick, laddar de chunkar den behöver när den når dem och fortsätter även om pluginen laddas ur. Block som ersätts släpper ingenting, vad de än innehåller. Ett block som inte är det väntade, eller som en annan plugins box nekar, lämnas som det är och räknas som en konflikt. Följ den och hämta raderna som ångrar den med `world_edit_read`. Serverns ändringar visar pluginen och `actor` som orsak. En redigering som pågår när servern stoppas slutförs inte senare, och en vars ångerrader inte får plats längre stannar där. Sätt bit 30 i `flags` för att kunna ångra båda så långt de kom. En redigering med den biten stannar också om dess plugin stängs av. Ett block eller en entitet vars ångerrad skulle bli längre än 1 MiB lämnas som det är och misslyckas, om inte bit 31 är satt. Returnerar `budget_exceeded` med 64 MiB av pluginens redigeringar och ångerrader i världen, och `bad_argument` för felformade rader, ett okänt blocktillstånd eller en höjd utanför världen.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -508,7 +508,7 @@ int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int3
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Världen. |
-| `flags` | `u32` | `BLOCK_UPDATE_*`-flaggor för varje block, som för `block_set`. Bit 31 sparar inga ångerrader. |
+| `flags` | `u32` | `BLOCK_UPDATE_*`-flaggor för varje block, som för `block_set`. Bit 31 sparar inga ångerrader. Bit 30, från API 1.27, låter `world_edit_read` ge dem medan redigeringen pågår, och kan inte användas med bit 31. En äldre server nekar den med `bad_argument`. |
 | `rate` | `i32` | Högst så många block per tick, från 1 till 65 536. En världs redigeringar delar på 65 536. |
 | `actor_most` | `i64` | Den mest signifikanta halvan av UUID:t för spelaren den görs åt, eller 0. |
 | `actor_least` | `i64` | Den minst signifikanta halvan, eller 0. |
@@ -518,7 +518,7 @@ Resultat: `i64`. Redigeringens nummer.
 
 ## world_edit_read
 
-Hur långt en av pluginens redigeringar har kommit och, när den är klar, raderna som ångrar den, med det senast ändrade blocket först. Ge raderna till `world_edit` för att ångra; varje rad väntar sig blocket som redigeringen lämnade, så det som ändrats sedan dess står kvar. En avslutad redigering sparas i 12 000 ticks. Returnerar `not_found` för alla andra redigeringar och i den tick den köas. För en kopia från `world_copy` ger den det som kopierades.
+Hur långt en av pluginens redigeringar har kommit och, när den är klar, raderna som ångrar den, med det senast ändrade blocket först. Ge raderna till `world_edit` för att ångra; varje rad väntar sig blocket som redigeringen lämnade, så det som ändrats sedan dess står kvar. En redigering köad med bit 30 i `flags`, eller en kopia med 4 i `kinds`, ger sina rader även medan den pågår, i den ordning den gjorde dem, så det som ångrar den är de raderna från den sista till den första. En rad ändras aldrig när den väl kan läsas, och en ticks rader kan läsas från paketfasen i den ticken. Att läsa en sådan redigering från ett tal över 0 säger att den här pluginen har raderna före det, som servern glömmer om anropet lyckas, och de räknas inte längre mot de 64 MiB. En läsning från före den första raden som finns kvar ger inga rader, bara talet att fortsätta från. Medan servern är pausad utan spelare väntar en sådan redigering, eftersom ingen plugin anropas. En avslutad redigering sparas i 12 000 ticks. Returnerar `not_found` för alla andra redigeringar och i den tick den köas. För en kopia från `world_copy` ger den det som kopierades.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -532,10 +532,10 @@ int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, i
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Världen. |
 | `edit` | `i64` | Redigeringens nummer. |
-| `from` | `i64` | Hur många ångerrader att hoppa över, från förra sidan, eller 0. |
+| `from` | `i64` | Hur många rader att hoppa över, från förra sidan, eller 0. |
 | `most` | `i32` | Högst så många ångerrader, från 0 till 65 536. En sida är högst 1 MiB, eller en enda större rad. |
 
-Resultat: `bytes`. Little-endian: tillståndet `i32` (0 väntar, 1 pågår, 2 klar, 3 stoppad), 4 nollbyte och sedan som `i64` antalet genomgångna block, alla block, de ändrade, konflikter, de som misslyckades, hur många ångerrader att hoppa över nästa gång och hur många det finns totalt. Sedan följer ångerraderna som `world_edit` tar dem.
+Resultat: `bytes`. Little-endian: tillståndet `i32` (0 väntar, 1 pågår, 2 klar, 3 stoppad), antalet `u32` konflikter som en annan plugins box nekade, som en server före API 1.27 lämnar 0 och som stannar vid sitt maximum, och sedan som `i64` antalet genomgångna block, alla block, de ändrade, konflikter, de som misslyckades, hur många ångerrader att hoppa över nästa gång och hur många det finns totalt, även de glömda. Sedan följer ångerraderna som `world_edit` tar dem.
 
 ## world_edit_end
 
@@ -558,7 +558,7 @@ Returnerar 0 vid framgång.
 
 ## world_copy
 
-Köar en kopia av en box var som helst i en värld till rader som `world_edit` tar emot. Den börjar i nästa tick, läser högst `rate` block per tick och laddar chunkarna den behöver när den når dem, en efter en. Följ den med `world_edit_read`, som ger raderna när den är klar, det först kopierade först, och glöm den med `world_edit_end`. Det som ändras bakom den medan den går är inte med. Lägg samma förskjutning till platsen i varje rad för att klistra in dem någon annanstans. En kopia som skulle uppta mer än 64 MiB tillsammans med pluginens redigeringar stannar där. Returnerar `budget_exceeded` för fler än 268 435 456 block eller utan plats kvar, och `bad_argument` för en box med hörnen åt fel håll eller utanför världen.
+Köar en kopia av en box var som helst i en värld till rader som `world_edit` tar emot. Den börjar i nästa tick, läser högst `rate` block per tick och laddar chunkarna den behöver när den når dem, en efter en. Följ den med `world_edit_read`, som ger raderna när den är klar, det först kopierade först, och glöm den med `world_edit_end`. Det som ändras bakom den medan den går är inte med. Lägg samma förskjutning till platsen i varje rad för att klistra in dem någon annanstans. En kopia som skulle uppta mer än 64 MiB tillsammans med pluginens redigeringar stannar där, så läs en större medan den pågår, med 4 i `kinds`. Returnerar `budget_exceeded` för fler än 268 435 456 block eller utan plats kvar, och `bad_argument` för en box med hörnen åt fel håll eller utanför världen.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -572,7 +572,7 @@ int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_p
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Världen. |
 | `box` | [`layout:BlockBox`](types.md#blockbox) | Boxen, med båda hörnen i den. |
-| `kinds` | `u32` | Vad som kopieras utöver block och blockentitetsdata: 1 för biom, 2 för entiteter utom spelare. |
+| `kinds` | `u32` | Vad som kopieras utöver block och blockentitetsdata: 1 för biom, 2 för entiteter utom spelare. Lägg till 4, från API 1.27, för att läsa raderna medan den pågår, som `world_edit_read` säger. En äldre server nekar det med `bad_argument`. |
 | `rate` | `i32` | Högsta antalet block att läsa per tick, från 1 till 65 536. En världs redigeringar och kopior delar på 65 536. |
 
 Resultat: `i64`. Kopians nummer, som för en redigering.
