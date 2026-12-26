@@ -115,7 +115,7 @@ export interface DirectoryIndex {
 	issued: number;
 	expires: number;
 	releases: { order: number; entry: Entry }[];
-	withdrawn: { order: number; id: string; version: string; sha256: string }[];
+	withdrawn: { order: number; id: string; version: string; sha256: string; by?: 'creator' }[];
 	signature: Signature;
 }
 

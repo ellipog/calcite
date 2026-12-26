@@ -16,7 +16,7 @@ import plugin.directory_sign.{Context, DocType, TrustedKey, sign}
 import protocol.ids.{PROTOCOL_VERSION}
 import server.config.{CalciteConfig}
 import server.build_info.{current_target}
-import server.i18n.{Locale, plugin_directory_rollback, store_needs_newer, updater_no_target_archive, updater_plugin_not_ready, updater_plugin_withdrawn, updater_plugins_checked, updater_plugins_setting_stopped, updater_plugins_stopped}
+import server.i18n.{Locale, plugin_directory_rollback, store_needs_newer, updater_no_target_archive, updater_plugin_not_ready, updater_plugin_taken_out, updater_plugin_withdrawn, updater_plugins_checked, updater_plugins_setting_stopped, updater_plugins_stopped}
 import server.log.{Level}
 import server.plugin_set.{PluginPaths, restore_at_boot, restore_pending, rollback_point}
 import server.updater.{UpdateEvent, UpdateMsg, Updater, UpdaterSetup, archive_name, plugin_state_beside, prev_binary_path}
@@ -406,11 +406,18 @@ fn fetching() {
 // The updater's lines, until `n` have come or `polls` waits of 10 ms have passed.
 fn lines(up: mut Updater, n: usize, polls: u32) -> List<String> {
     var out = List<String>()
+    for (_, msg) in leveled(mut up, n, polls) { out.push(msg.copy()) }
+    return out
+}
+
+// The same, each with its level.
+fn leveled(up: mut Updater, n: usize, polls: u32) -> List<(Level, String)> {
+    var out = List<(Level, String)>()
     var waited: u32 = 0
     while out.len() < n and waited < polls {
         while let ev = up.next_event() {
             match ev {
-                UpdateEvent.Log(_, msg) => out.push(msg),
+                UpdateEvent.Log(level, msg) => out.push((level, msg)),
                 _ => {},
             }
         }
@@ -528,16 +535,18 @@ fn plugin_update() {
 
 // An installed release the directory has withdrawn since, by a revoke or a takedown (CAL-2284),
 // is reported to whoever runs `update --plugins`, in their language, and left in place: nothing
-// older replaces it, and nothing is downloaded.
+// older replaces it, and nothing is downloaded. One its creator took out is said another way (D2707).
 fn reports_withdrawn() {
     var h = host()
     let state = temp_dir()!
     let real = unsafe { Timestamp.now() }.unix_ms / 1000
     let (old, _) = release(1, "1.0.0", "first")
     let (gone, installed) = release(2, "1.1.0", "second")
+    let (theirs, kept) = release(3, "2.0.0", "third", id: "taken")
     let withdrawn = Withdrawn { order: gone.order, id: gone.id.copy(), version: gone.version.copy(), sha256: gone.sha256.copy() }
+    let taken = Withdrawn { order: theirs.order, id: theirs.id.copy(), version: theirs.version.copy(), sha256: theirs.sha256.copy(), by_creator: true }
     put(h, String("keys.json"), keys_text(real - DAY, real + 365 * DAY).to_bytes())
-    let index = signed(index_document(5, real - DAY, real + 6 * DAY, [old.copy()], [withdrawn]), key(2), "online-1", DocType.Index)
+    let index = signed(index_document(5, real - DAY, real + 6 * DAY, [old.copy()], [withdrawn, taken]), key(2), "online-1", DocType.Index)
     put(h, String("index.json"), "{index}".to_bytes())
     var setup = updater_setup(state.copy(), Locale.Es)
     setup.plugin_source = h.base.copy()
@@ -546,13 +555,17 @@ fn reports_withdrawn() {
     make_dir(setup.plugins_dir.copy())!
     let live = "{setup.plugins_dir}/sample.calcite"
     write(live.copy(), installed.copy())!
+    let other = "{state}/plugins/taken.calcite"
+    write(other.copy(), kept.copy())!
     var up = Updater.start_with(setup)
     up.send(UpdateMsg.ApplyUpdate { tag: String(), include_plugins: true, force: false })
-    let said = lines(mut up, 3, 1000)
-    let want: List<String> = [updater_plugins_checked(Locale.Es, String(DIR), 5, 1), updater_plugin_withdrawn(Locale.Es, String("sample"), String("1.1.0"), String(DIR)), updater_no_target_archive(Locale.Es, false)]
-    check(said == want, "a withdrawn release reported: {said}")
+    let said = leveled(mut up, 4, 1000)
+    let want: List<String> = [updater_plugins_checked(Locale.Es, String(DIR), 5, 1), updater_plugin_withdrawn(Locale.Es, String("sample"), String("1.1.0"), String(DIR)), updater_plugin_taken_out(Locale.Es, String("taken"), String("2.0.0"), String(DIR)), updater_no_target_archive(Locale.Es, false)]
+    check(said.len() == 4, "{said.len()} lines")
+    for i in 0usize..4 { check(said[i].1 == want[i], "a withdrawn release reported: {said[i].1}") }
+    check(said[1].0 == Level.Warn and said[2].0 == Level.Info, "only a withdrawal by the directory is a warning")
     up.stop()
-    check(read(live)! == installed and asked(mut h) == [String("/keys.json"), String("/index.json")], "left in place, and nothing downloaded")
+    check(read(live)! == installed and read(other)! == kept and asked(mut h) == [String("/keys.json"), String("/index.json")], "left in place, and nothing downloaded")
     remove_dir_all(state)!
     finish(h)
 }
