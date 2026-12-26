@@ -129,9 +129,9 @@ export async function projectImage(p: Project, get: typeof fetch = fetch): Promi
 	return card({ title: p.name, line: p.listing.directory.summary, headers: FOUND, art: art(shown) });
 }
 
-export async function projectCard(locale: string, tab: Tab, id: string) {
-	const p = await findProject(tab, id, undefined, openGraphLocale(locale)).catch(() => undefined);
-	return p ? projectImage(p) : storeCard(locale, tab, MISSING);
+export async function projectCard(locale: string, id: string) {
+	const p = await findProject(id, undefined, openGraphLocale(locale)).catch(() => undefined);
+	return p ? projectImage(p) : storeCard(locale, 'plugins', MISSING);
 }
 
 export async function creatorCard(locale: string, provider: string, account: string) {

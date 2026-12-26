@@ -25,7 +25,7 @@ export interface StoreDict {
 		layout: string;
 		layouts: { list: string; grid: string };
 		all: string;
-		facets: { category: string; tag: string; mc: string; trust: string; target: string };
+		facets: { type: string; category: string; tag: string; mc: string; trust: string; target: string };
 		remove: string;
 		clear: string;
 		projects: string;
@@ -38,7 +38,7 @@ export interface StoreDict {
 	};
 	card: { downloads: string; save: string; saved: string; unsave: string; saveNamed: string; more: string; less: string };
 	clients: { vanilla: string };
-	port: { unofficial: string; confirmed: string };
+	port: { tag: string; unofficial: string; confirmed: string };
 	/** A creator's description when their profile has no bio. */
 	byline: string;
 	badges: Record<Badge | 'Verified CI Build', string>;
@@ -64,6 +64,7 @@ export interface StoreDict {
 		dependencies: string;
 		noClientInstall: string;
 		original: string;
+		originalBy: string;
 		onHost: string;
 		authors: string;
 		maintainers: string;
@@ -284,6 +285,13 @@ export interface StudioDict {
 	history: string;
 	releases: string;
 	noReleases: string;
+	withdraw: string;
+	withdrawPrompt: string;
+	withdrawn: string;
+	removeProject: string;
+	removePrompt: string;
+	draftRemoved: string;
+	typeFromBundle: string;
 	build: string;
 	minecraft: string;
 	none: string;
@@ -374,7 +382,7 @@ export interface StudioDict {
 
 export const STORE_EN: StoreDict = {
 	meta: { title: 'Plugin store', description: 'Plugins and mod ports for Calcite servers.', ports: 'Minecraft mods remade to run on Calcite servers, with the original mod and its authors named on each page.' },
-	tabs: { plugins: 'Plugins', ports: 'Mod Ports', label: 'Directory sections' },
+	tabs: { plugins: 'Plugins', ports: 'Mod ports', label: 'Directory sections' },
 	creators: { empty: 'No published creators yet', noProjects: 'No published plugins yet', title: 'Creators', project: '1 project', projects: '{n} projects', downloads: 'Downloads', website: 'Website', discord: 'Discord', x: 'X', unnamed: 'Creator', verified: 'Verified', verify: 'Verify', unverify: 'Remove verification' },
 	search: { label: 'Search', plugins: 'Search plugins', ports: 'Search mod ports', pluginsOf: 'Search {n} plugins', portsOf: 'Search {n} mod ports', one: '{n} match', many: '{n} matches' },
 	featured: {
@@ -397,7 +405,7 @@ export const STORE_EN: StoreDict = {
 		layout: 'Layout',
 		layouts: { list: 'List', grid: 'Grid' },
 		all: 'All',
-		facets: { category: 'Category', tag: 'Tags', mc: 'Minecraft version', trust: 'Trust', target: 'Platform' },
+		facets: { type: 'Type', category: 'Category', tag: 'Tags', mc: 'Minecraft version', trust: 'Trust', target: 'Platform' },
 		remove: 'Remove {label}: {value}',
 		clear: 'Clear filters',
 		projects: 'Projects',
@@ -410,7 +418,7 @@ export const STORE_EN: StoreDict = {
 	},
 	card: { downloads: 'Downloads', save: 'Save', saved: 'Saved', unsave: 'Remove from saved', saveNamed: 'Save {name}', more: '+{n} more', less: 'Less' },
 	clients: { vanilla: 'Vanilla client' },
-	port: { unofficial: 'Unofficial', confirmed: 'Confirmed official' },
+	port: { tag: 'Mod port', unofficial: 'Unofficial', confirmed: 'Confirmed official' },
 	byline: 'Plugins and mod ports by {name}.',
 	badges: { 'WASM Sandboxed': 'WASM Sandboxed', 'Safe Native Calx': 'Safe Native Calx', 'Trusted Native': 'Trusted Native', 'Verified CI Build': 'Verified CI Build' },
 	page: {
@@ -435,6 +443,7 @@ export const STORE_EN: StoreDict = {
 		dependencies: 'Dependencies: {list}',
 		noClientInstall: 'No client install',
 		original: 'Original project',
+		originalBy: 'Original mod: {name} by {authors}',
 		onHost: '{name} on {host}',
 		authors: 'Authors',
 		maintainers: 'Port maintainers',
@@ -720,6 +729,13 @@ export const STORE_EN: StoreDict = {
 		history: 'Release history',
 		releases: 'Releases',
 		noReleases: 'No releases',
+		withdraw: 'Withdraw',
+		withdrawPrompt: 'Withdraw {release} from review?',
+		withdrawn: '{release} withdrawn',
+		removeProject: 'Remove project',
+		removePrompt: 'Remove {name}? Its draft and its releases in review go with it.',
+		draftRemoved: 'A release is approved, so only the draft was removed.',
+		typeFromBundle: 'After changing the type or category, upload a bundle with the new plugin.toml.',
 		build: 'Latest build',
 		minecraft: 'Minecraft',
 		none: 'None',
@@ -751,7 +767,7 @@ export const STORE_EN: StoreDict = {
 			frame: 'The video is larger than {w} × {h}',
 		},
 		fields: {
-			kind: 'Type',
+			kind: 'This is a port of a mod',
 			id: 'Plugin ID',
 			name: 'Name',
 			category: 'Category',

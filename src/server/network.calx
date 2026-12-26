@@ -75,6 +75,7 @@ import std.plugin.{Stop}
 import plugin.mining_views.{CAUSE_DIG, CAUSE_EDIT, CAUSE_NEAR, CAUSE_RAY, CAUSE_REFRESH, VisibilityLease, VisibilitySnapshot, PresentationCause, MiningViews, RepairTally, Presentation, VIEW_ABORT, VIEW_MINED, VIEW_START, VIEW_STOP}
 import server.mining_samples.{sparse_samples}
 import plugin.abi_v1.{CAP_WORLD_WRITE, CAP_MINE_AS_PLAYER, CAP_MINE_FROM_ORIGIN, CAP_MINING_OBSERVER, CAP_VISIBILITY_CONTROL, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED}
+import plugin.abi_v1.{EVENT_PLAYER_ADVANCEMENT_AWARDED, EVENT_PROJECTILE_LAUNCH}
 import plugin.abi_v1.{EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_RESUME}
 import plugin.restore.{RestoreRequest, as_given, same_stacks, stacks_in}
@@ -265,6 +266,8 @@ import server.entity_regions.{EntityRegions, RegionTally}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
 import server.i18n.{RescuePruneWait, StoreEvent, journal_kept_unflushed, log_replay_plugin, log_rescue_prune_resumed, log_rescue_prune_waiting, plugin_pack_source, replay_plugin_trust, restart_stores}
 import server.i18n.{anti_xray_layers, log_craft_not_stack, log_entities_unread, log_queue_too_deep, log_sets_too_deep, mspt_anti_xray}
+import server.i18n.{Searcher}
+import server.search_wait.{SearchLog}
 import server.i18n.{log_pack_registry_unfit, log_pack_registry_unread}
 import server.saved_guards.{read_saved_guards}
 import server.i18n.{log_plugin_asset_conflict, log_plugin_assets_behind_velocity, log_plugin_resource_pack, log_restart_unclaimed, log_world_delete_failed, log_world_rollback_failed, log_world_snapshot_failed, plugin_invalid_provider_starts}
@@ -5194,6 +5197,9 @@ struct Player {
     portal_cooldown: i32 = 0
     portal: PortalProcess? = none
     changing_dimension: bool = false
+    // The world their client has them in, by its name, where that isn't the one they're in, since
+    // they came through one that's `seamless` (D2687).
+    client_world: String? = none
     entered_nether: (f64, f64, f64)? = none
     portal_known: (usize, Set<i64>)? = none
     carried_path: (List<PathStep>, i32)? = none
@@ -10410,6 +10416,15 @@ fn local_request_name(name: String) -> bool {
     return true
 }
 
+// A change to one of a world's own clocks: its ticks set, with the part of a tick begun again, or
+// moved on or back; whether it's paused; or its rate.
+enum ClockEdit {
+    Set(i64)
+    Move(i64)
+    Pause(bool)
+    Rate(f32)
+}
+
 pub struct Network {
     has_equipment_bonuses: bool = false
     // Whether a player may see a time or a weather of their own.
@@ -11442,6 +11457,8 @@ pub struct Network {
     // How long a `locate` search is waited for as its command runs, in nanoseconds, and whether what
     // they come to is left where it is, for tests.
     locate_wait: u64 = LOCATE_WAIT_NANOS
+    // What a search the tick waits long for is logged with (CAL-2919).
+    search_log: SearchLog? = none
     locates_held: bool = false
     locates_let_in: (usize?, usize?) = (none, none)
     // The UUID and entity ID of the player throwing what's being added, out of the connections
@@ -12755,6 +12772,10 @@ impl Network {
     pub fn give_locale(mut self, out: mut Log) -> Locale? {
         let loc = self.take_locale_changed() else return none
         out.set_locale(loc)
+        if let log = mut self.search_log { log.set_locale(loc) }
+        for d in 0..self.levels.len() {
+            self.levels[d].log_searches_in(loc)
+        }
         return some(loc)
     }
 
@@ -13894,7 +13915,7 @@ impl Network {
                     some(l) => String(l.code()),
                     none => String(),
                 }
-                players.push(HandedPlayer { claim: self.handed_claim(con), handshake: con.hooks.handshake.copy(), client_protocol: con.hooks.client_protocol, pack: con.carried.pack.copy(), pack_known: true, socket: fd, unsent: unsent, decoder: con.codec.handed(), encoder: encoder, accepted: con.accepted, transferred: con.transferred, waived: con.waived, profile: profile, information: con.information.copy(), keep_alive_challenge: con.keep_alive_time, keep_alive_age: ms - con.keep_alive_time, keep_alive_pending: con.keep_alive_pending, latency: con.latency, times_sent: con.times_sent, times_read: con.times_read, entity_id: con.player.entity_id, joined: con.player.joined, tick_count: con.player.tick_count, teleport_id: con.player.teleport_id, awaiting: con.player.awaiting, awaiting_time: con.player.awaiting_time, awaiting_x: con.player.awaiting_x, awaiting_y: con.player.awaiting_y, awaiting_z: con.player.awaiting_z, ack: con.player.ack, kept_entities: con.player.kept_entities.copy(), container_counter: con.player.container_counter, menu_state: con.player.menu_state, asked: con.player.asked, action_age: ms - con.player.last_action, sender: con.player.sender.handed(), session: con.player.session.copy(), chain: con.player.chain.handed(), last_seen: con.player.last_seen.handed(), signatures: con.player.signatures.handed(), next_chat_index: con.player.next_chat_index, entities: entities, bars: con.carried.bars.copy(), cooldowns: con.player.cooldowns.handed(), secure: con.carried.secure ?? con.carried.told_secure, digging: con.player.digging, load_timer: con.player.load_timer, waiting_for_respawn: con.player.waiting_for_respawn, peer: peer_text(con.peer), locale_override: override_code, hooks: self.handed_hooks(con) })
+                players.push(HandedPlayer { claim: self.handed_claim(con), handshake: con.hooks.handshake.copy(), client_protocol: con.hooks.client_protocol, pack: con.carried.pack.copy(), pack_known: true, socket: fd, unsent: unsent, decoder: con.codec.handed(), encoder: encoder, accepted: con.accepted, transferred: con.transferred, waived: con.waived, profile: profile, information: con.information.copy(), keep_alive_challenge: con.keep_alive_time, keep_alive_age: ms - con.keep_alive_time, keep_alive_pending: con.keep_alive_pending, latency: con.latency, times_sent: con.times_sent, times_read: con.times_read, entity_id: con.player.entity_id, joined: con.player.joined, tick_count: con.player.tick_count, teleport_id: con.player.teleport_id, awaiting: con.player.awaiting, awaiting_time: con.player.awaiting_time, awaiting_x: con.player.awaiting_x, awaiting_y: con.player.awaiting_y, awaiting_z: con.player.awaiting_z, ack: con.player.ack, kept_entities: con.player.kept_entities.copy(), container_counter: con.player.container_counter, menu_state: con.player.menu_state, asked: con.player.asked, action_age: ms - con.player.last_action, sender: con.player.sender.handed(), session: con.player.session.copy(), chain: con.player.chain.handed(), last_seen: con.player.last_seen.handed(), signatures: con.player.signatures.handed(), next_chat_index: con.player.next_chat_index, entities: entities, bars: con.carried.bars.copy(), cooldowns: con.player.cooldowns.handed(), secure: con.carried.secure ?? con.carried.told_secure, digging: con.player.digging, load_timer: con.player.load_timer, waiting_for_respawn: con.player.waiting_for_respawn, peer: peer_text(con.peer), locale_override: override_code, hooks: self.handed_hooks(con), client_world: con.player.client_world.copy() ?? String() })
             }
             self.put_conn(slot, con)
         }
@@ -14467,6 +14488,8 @@ impl Network {
             con.player.joined = p.joined
             con.player.tick_count = p.tick_count
             con.player.teleport_id = p.teleport_id
+            // They can be back in the one their client has, if the one they were in is gone.
+            con.player.client_world = if p.client_world.is_empty() or p.client_world == self.world.dims[con.player.dim].id.to_string() { none } else { some(p.client_world.copy()) }
             con.player.awaiting = p.awaiting
             con.player.awaiting_time = p.awaiting_time
             con.player.awaiting_x = p.awaiting_x
@@ -14861,6 +14884,28 @@ impl Network {
     /// Sets the players known by name, from usercache.json (CAL-361).
     pub fn set_users(mut self, users: own UserCache) {
         self.users = users
+        if self.saving != none { self.users.hands_over() }
+    }
+
+    // `UserCache.add`, now, with the file left to the saver (D2706).
+    fn user_known(mut self, named: Named) {
+        self.users.add(named, self.clock.unix_ms)
+        self.save_users()
+    }
+
+    // `UserCache.resolved`, with the file left to the saver.
+    fn user_resolved(mut self, name: String, found: Named?, now: i64) -> Named? {
+        let known = self.users.resolved(name, found, now)
+        self.save_users()
+        return known
+    }
+
+    // Hands the saver usercache.json where it's to be written.
+    fn save_users(mut self) {
+        // Without a saver the change stays noted, for the next time.
+        let saving = mut self.saving else return
+        let known = self.users.take_unsaved() else return
+        saving.save(Save.Users(Shared(known)))
     }
 
     pub fn set_access(mut self, access: own Access) {
@@ -15858,7 +15903,7 @@ impl Network {
         if let r = self.world.registries.copy() {
             if let c = r.value.find(String("world_clock")) {
                 if let id = r.value.synced[c].id(Identifier { namespace: "minecraft", path: "overworld" }) {
-                    _ = self.move_to_marker(id, Identifier { namespace: "minecraft", path: "noon" }, none)
+                    _ = self.move_to_marker(0, id, Identifier { namespace: "minecraft", path: "noon" }, none)
                 }
             }
         }
@@ -16639,6 +16684,16 @@ impl Network {
             }
         }
         return out
+    }
+
+    /// Has every level's searches that the tick waits long for logged with `out`, those of worlds
+    /// made later too (CAL-2919).
+    pub fn log_searches(mut self, out: own Log) {
+        var log = SearchLog.new(out, String())
+        for d in 0..self.levels.len() {
+            self.levels[d].log_searches(log.share(self.world.dims[d].id.to_string()))
+        }
+        self.search_log = some(log)
     }
 
     /// The places of the dimensions whose generators are started, those `gen_diags` has. A world's
@@ -17926,14 +17981,15 @@ impl Network {
         var saving = self.saving.take() else return
         saving.tick = u64.wrap(self.world.game_time)
         if let d = mut self.driver.value { d.host.flush_services(mut saving) }
+        // A new world's settings first, as its `level.dat` isn't written without them (CAL-3289).
+        if let data = self.world_gen.take() {
+            saving.save(Save.Data(world_gen_id(), data))
+        }
         if let kept = self.level_data.take() {
             var data = kept
             data.time = self.world.game_time
             saving.save(Save.Level(data.write(self.clock.unix_ms)))
             self.level_data = some(data)
-        }
-        if let data = self.world_gen.take() {
-            saving.save(Save.Data(world_gen_id(), data))
         }
         // The weather, the clocks and the wandering trader's data (D314), if they've changed
         // since they were saved, as `saveAndJoin` saves what's marked (CAL-105).
@@ -19406,6 +19462,10 @@ impl Network {
         saving.save(save)
         self.saving = some(saving)
     }
+
+    /// For a test: the chunk IO thread of the level `d` keeps `most` of the saves that their store didn't
+    /// take (CAL-3083).
+    pub fn keep_lost_for_test(mut self, d: usize, most: usize) { self.levels[d].keep_lost_for_test(most) }
 
     /// For a test: what the chunk IO thread of the level `d` holds, if it's started (CAL-2891).
     pub fn chunk_io_for_test(mut self, d: usize) -> IoDiag? {
@@ -41717,6 +41777,34 @@ impl Network {
         return self.located_region_event(d, event, fields, i32.saturate(entity.x.floor()), i32.saturate(entity.z.floor()), some(entity), client)
     }
 
+    // Ask once per player shot, before adding the body. The same add functions also
+    // restore projectiles and move them between levels. Neither is a new launch.
+    fn launch_event(mut self, con: mut Connection, id: i32, body: mut Body, stack: Tag) -> bool {
+        if self.dry != none or not self.plugins_listen(EVENT_PROJECTILE_LAUNCH) { return true }
+        let shooter = player_handle(mut con.player, mut self.plugin_entities)
+        // One who has left has no handle to tell. The shot goes as without a plugin.
+        if shooter == 0 { return true }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("projectile"), Tag.Long(i64.wrap(mob_handle(id))))
+        fields.insert(String("shooter"), Tag.Long(i64.wrap(shooter)))
+        if stack != Tag.End { fields.insert(String("item"), Tag.Str(stack_item(some(stack.copy())))) }
+        fields.insert(String("pos"), Tag.List([Tag.Double(body.x), Tag.Double(body.y), Tag.Double(body.z)]))
+        fields.insert(String("velocity"), Tag.List([Tag.Double(body.vx), Tag.Double(body.vy), Tag.Double(body.vz)]))
+        let outcome = self.client_player_event(mut con, EVENT_PROJECTILE_LAUNCH, fields)
+        if outcome.cancelled { return false }
+        let Tag.List(v) = outcome.field("velocity") else return true
+        if v.len() != 3 { return true }
+        let Tag.Double(x) = v[0] else return true
+        let Tag.Double(y) = v[1] else return true
+        let Tag.Double(z) = v[2] else return true
+        if x.is_finite() and y.is_finite() and z.is_finite() {
+            body.vx = x
+            body.vy = y
+            body.vz = z
+        }
+        return true
+    }
+
     // Plugins asked, `projectile_hit`, about what the projectile `id` of the level `d` met before
     // anything comes of it, the entity `target`, an ender dragon for its part, else the block at
     // `pos`: whether it hits it (CAL-2763). What they ask for in the level as they hear of it is
@@ -42097,8 +42185,25 @@ impl Network {
     // players can move items in had in its slots as it closed, which only its owner has now.
     fn virtual_menu_gone(mut self, view: VirtualMenu, phase: u32, held: Shared<List<Tag?>>?) {
         let ok(input) = frame_event(menu_fields(view, phase)) else return
+        // So its handler can look the UUID up (CAL-3190). In the server scope it reads the players'
+        // states too.
+        let slots = self.by_joining()
+        var joined = List<usize>()
+        let whole = self.whole_world()
+        let (directory, _) = self.player_directory(slots, false, mut joined, whole)
+        let worlds = Shared(self.plugin_worlds())
+        let profiles = self.users.profiles_snapshot(self.clock.unix_ms)
         if let d = mut self.driver.value {
+            let previous_worlds = d.host.bindings.worlds.take()
+            let previous_online = d.host.bindings.online.take()
+            let previous_profiles = d.host.bindings.profiles.take()
+            d.host.bindings.worlds = some(worlds)
+            d.host.bindings.online = some(directory)
+            d.host.bindings.profiles = some(profiles)
             _ = d.host.dispatch_virtual_menu(usize(view.owner), view.epoch, input, held)
+            d.host.bindings.profiles = previous_profiles
+            d.host.bindings.online = previous_online
+            d.host.bindings.worlds = previous_worlds
         }
     }
 
@@ -42114,7 +42219,12 @@ impl Network {
     fn virtual_menu_event(mut self, con: mut Connection, view: VirtualMenu, phase: u32, click: (i32, i32, i32)?, held: Shared<List<Tag?>>?) {
         if not self.menu_owner_live(view) { return }
         if con.closing or con.gone or not player_alive(con) or con.player.awaiting or player_id(con) != view.uuid {
-            if click == none { self.virtual_menu_gone(view, phase, held) }
+            if click == none {
+                // One who died is still online, and the handler finds them there.
+                let back = not con.closing and not con.gone and self.lend_player(con)
+                self.virtual_menu_gone(view, phase, held)
+                self.take_lent(mut con, back)
+            }
             return
         }
         var fields = menu_fields(view, phase)
@@ -42650,6 +42760,7 @@ impl Network {
         } else { none }
         level.open_pois(poi_jobs, self.link.replaying(), format)
         if not anvil { self.world.dims.push(dim) }
+        if let log = mut self.search_log { level.log_searches(log.share(key.copy())) }
         self.levels.push(level)
         var entities = self.take_entities(d)
         entities.list.follow_accessible()
@@ -42920,7 +43031,9 @@ impl Network {
         con.times_read = con.times_sent
         con.unsynced = false
         let id = con.player.entity_id
-        // The client builds a new Play listener, but the server keeps the same player.
+        // The client builds a new Play listener, but the server keeps the same player. It has them
+        // where they are again (D2687).
+        con.player.client_world = none
         let spawn = self.spawn_info(con.player.dim, con.player.mode, con.player.previous_mode, con.player.last_death.copy(), con.player.portal_cooldown)
         var levels = List<Identifier>()
         for dim in self.world.dims { levels.push(dim.id.copy()) }
@@ -43693,18 +43806,29 @@ impl Network {
         fields.insert(String("thundering"), Tag.Byte(if proposed.thundering { 1 } else { 0 }))
         let ok(input) = frame_event(fields) else return some(proposed)
         let worlds = Shared(self.plugin_worlds())
+        // The handlers look players up as any global call does (CAL-3190).
+        let slots = self.by_joining()
+        var joined = List<usize>()
+        let (directory, _) = self.player_directory(slots, false, mut joined)
+        let profiles = self.users.profiles_snapshot(self.clock.unix_ms)
         let whole = self.lend_whole()
         var drawn: EntityDraws? = none
         var outcome = EventOutcome()
         if let driver = mut self.driver.value {
             let previous = driver.host.bindings.worlds.take()
+            let previous_online = driver.host.bindings.online.take()
+            let previous_profiles = driver.host.bindings.profiles.take()
             driver.host.bindings.worlds = some(worlds)
+            driver.host.bindings.online = some(directory)
+            driver.host.bindings.profiles = some(profiles)
             if let loan = whole { bind_whole(mut driver.host, loan) }
             let client = driver.host.client
             driver.host.client = 0
             outcome = driver.host.dispatch_fields(EVENT_WEATHER_CHANGE, SCOPE_GLOBAL, input)
             driver.host.client = client
             if whole != none { drawn = unbind_whole(mut driver.host) }
+            driver.host.bindings.profiles = previous_profiles
+            driver.host.bindings.online = previous_online
             driver.host.bindings.worlds = previous
         }
         self.give_back_draws(drawn)
@@ -43823,16 +43947,33 @@ impl Network {
 
     fn set_plugin_world_time(mut self, d: usize, ticks: i32) {
         let clock = self.world.dims[d].default_clock else return
-        var clocks = self.clocks_in(d)
-        let i = clocks.index_of(clock) else return
-        clocks.clocks[i].total_ticks = i64(ticks)
-        clocks.clocks[i].partial_tick = 0.0f32
+        let clocks = self.clocks_in(d)
+        if clocks.index_of(clock) == none { return }
+        self.world.dims[d].clocks_override = some(clocks)
+        self.change_own_clock(d, clock, ClockEdit.Set(i64(ticks)), some(STATE_CAUSE_PLUGIN))
+    }
+
+    // Changes the clock `id` of the world `d`'s own, where it has any, and sends it to its players.
+    fn change_own_clock(mut self, d: usize, id: i32, edit: ClockEdit, cause: u32?) {
+        var clocks = self.world.dims[d].clocks_override.copy() else return
+        let i = clocks.index_of(id) else return
+        match edit {
+            ClockEdit.Set(ticks) => {
+                clocks.clocks[i].total_ticks = ticks
+                clocks.clocks[i].partial_tick = 0.0f32
+            },
+            ClockEdit.Move(ticks) => clocks.clocks[i].total_ticks = ticks,
+            ClockEdit.Pause(on) => clocks.clocks[i].paused = on,
+            ClockEdit.Rate(rate) => clocks.clocks[i].rate = rate,
+        }
         clocks.dirty = true
         let update = clocks.update_at(i, self.world.advance_time)
         self.world.dims[d].clocks_override = some(clocks)
+        // Saved with the world's border.
+        self.world.dims[d].border.dirty = true
         self.world.dims[d].environment.invalidate()
         self.share_clocks()
-        self.world_state_changed(some(STATE_CAUSE_PLUGIN))
+        self.world_state_changed(cause)
         let packet = encode_play(ClientboundSetTime { game_time: self.world.game_time, clocks: [update] })
         self.broadcast_sky(packet, some(d))
     }
@@ -43914,13 +44055,15 @@ impl Network {
     fn prepare_anvil_world(job: AnvilOpen, source: DynamicDimensions, copy_gate: own Receiver<bool>?) -> (Dimension, String, String?) ! String {
         let open = job.request.copy()
         if let why = job.deferred { fail why.copy() }
-        let dim = if let twin = job.twin { twin.copy() } else { try Network.anvil_template(open, source) }
+        var dim = if let twin = job.twin { twin.copy() } else { try Network.anvil_template(open, source) }
         let root = job.root else fail String("the server has no world folder")
         let world = open.name.copy()
         let gen = dim.gen.copy()!
         var at: usize = 0
         var limit = Accounter.new(2097152, 510)
         let ok(Tag.Compound(fields)) = read_any(open.settings, mut at, mut limit) else fail String("missing world settings")
+        // Not kept with the world's other settings, so each opening says it again.
+        dim.seamless = if let Tag.Byte(on) = fields.find(String("seamless")) { on == 1 } else { false }
         var folder = root.copy()
         let parts = "dimensions/{world.namespace}/{world.path}".split("/")
         for i in 0..parts.len() {
@@ -46951,7 +47094,7 @@ impl Network {
             some(n) => n.name,
             none => profile.name.copy(),
         }
-        self.users.add(Named { id: profile.id, name: profile.name.copy() }, self.clock.unix_ms)
+        self.user_known(Named { id: profile.id, name: profile.name.copy() })
         let joined = if profile.name.to_lower_root() == old_name.to_lower_root() {
             Component.translatable("multiplayer.player.joined", [self.player_name(profile)]).colored("yellow")
         } else {
@@ -49917,6 +50060,14 @@ impl Network {
         let done = con.player.advancements.award(a.value, at, criterion, now)
         if not done.finished {
             return done.granted
+        }
+        // Only the criterion that completes this advancement reaches here. Rewards may wait
+        // for the level's entities, so notify now while the criterion is still known.
+        if self.dry == none and self.plugins_listen(EVENT_PLAYER_ADVANCEMENT_AWARDED) {
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("advancement"), Tag.Str(a.value.all[at].id.copy()))
+            fields.insert(String("criterion"), Tag.Str(criterion.copy()))
+            _ = self.client_player_event(mut con, EVENT_PLAYER_ADVANCEMENT_AWARDED, fields)
         }
         if self.grant_waits(con.player.dim, a.value, at) {
             self.held_grants.push(HeldGrant { player: con.player.entity_id, advancements: a, at: at })
@@ -56682,9 +56833,16 @@ impl Network {
         // but where the server's compared with vanilla (D2681).
         if not self.world.settings.rig_gate { con.player.support = none }
         if not self.live_extras.is_empty() { self.live_extras_forget(con.player.entity_id) }
-        let spawn = self.spawn_info(to, con.player.mode, con.player.previous_mode, con.player.last_death.copy(), con.player.portal_cooldown)
-        self.skin_before_respawn(mut con)
-        self.send(mut con, ClientboundRespawn { spawn: spawn, data_to_keep: KEEP_ALL_DATA }, State.Play)
+        // Their client isn't told where it's `seamless`: to it, they only go far away (D2687).
+        let seamless = self.goes_seamlessly(con, to)
+        if seamless {
+            if con.player.client_world == none { con.player.client_world = some(self.world.dims[from].id.to_string()) }
+        } else {
+            con.player.client_world = none
+            let spawn = self.spawn_info(to, con.player.mode, con.player.previous_mode, con.player.last_death.copy(), con.player.portal_cooldown)
+            self.skin_before_respawn(mut con)
+            self.send(mut con, ClientboundRespawn { spawn: spawn, data_to_keep: KEEP_ALL_DATA }, State.Play)
+        }
         let difficulty = self.difficulty_in(to)
         let locked = self.difficulty_locked()
         self.send(mut con, ClientboundChangeDifficulty { difficulty: difficulty, locked: locked }, State.Play)
@@ -56695,9 +56853,10 @@ impl Network {
         // Out of the old level, as `removePlayerImmediately` takes them: the chunks of their view
         // are dropped, as `applyChunkTrackingView` drops them for an empty view, then their
         // tickets go, and the far chunks read for them. Their client's told to forget none of
-        // them, as they're removed as they go, `isAlive` false, till `unsetRemoved` (D577).
+        // them, as they're removed as they go, `isAlive` false, till `unsetRemoved` (D577). One that
+        // keeps its level has to be told.
         let was_removed = con.player.removed
-        con.player.removed = true
+        con.player.removed = not seamless
         self.drop_view(mut con)
         con.player.removed = was_removed
         // Their view's then empty, `ChunkTrackingView.EMPTY`, till they're in the new level, so
@@ -56719,6 +56878,7 @@ impl Network {
             }
             self.send(mut con, ClientboundRemoveEntities { entity_ids: [gone] }, State.Play)
         }
+        if seamless { self.take_shown(mut con) }
         self.leave_sections(from, con.player.entity_id)
         let told = self.waypoints_leave(from, con.player.entity_id)
         self.tell_waypoints(told, mut con)
@@ -56742,6 +56902,7 @@ impl Network {
             con.visibility_inflight = 0
         }
         con.player.dim = to
+        if con.player.client_world == some(self.world.dims[to].id.to_string()) { con.player.client_world = none }
         if from != to and not self.left_levels.contains(from) {
             self.left_levels.push(from)
         }
@@ -56758,6 +56919,9 @@ impl Network {
         let abilities = con.player.abilities
         self.send(mut con, ClientboundPlayerAbilities { abilities: abilities }, State.Play)
         self.level_info(mut con)
+        // A client that kept its level kept the rain in it too, and `level_info` says nothing of a
+        // clear sky, as a new level has one (D2687).
+        if seamless { self.show_weather(mut con) }
         self.send_inventory(mut con)
         let slot = con.player.selected
         self.send(mut con, ClientboundSetHeldSlot { slot: slot }, State.Play)
@@ -56770,6 +56934,32 @@ impl Network {
         con.player.status.sent_food = -1
         self.player_changed_world(mut con, from, client)
         return some(true)
+    }
+
+    // Whether the player of `con` goes into the dimension at `to` without their client being told
+    // it's another one (D2687): out of or into one that's `seamless`, or with a client that has
+    // them in another one anyway, where both have the same type, as the client reads chunks and
+    // light by the type of the level it has.
+    fn goes_seamlessly(self, con: Connection, to: usize) -> bool {
+        let from = con.player.dim
+        if self.world.dims[from].type_id != self.world.dims[to].type_id { return false }
+        return self.world.dims[from].seamless or self.world.dims[to].seamless or con.player.client_world != none
+    }
+
+    // Takes what plugins alone have the client of `con` show away from it, which a client that
+    // gets another level drops by itself: fake entities and typed displays outside the chunks
+    // it was told to forget. A spectator's camera is themselves again too, as in a new level.
+    fn take_shown(mut self, con: mut Connection) {
+        var gone = con.type_displays.clear_shown()
+        con.type_displays.entities.clear()
+        gone.extend(con.fake_entities.spawned_wires())
+        if not gone.is_empty() { self.send(mut con, ClientboundRemoveEntities { entity_ids: gone }, State.Play) }
+        con.fake_entities.forget_all()
+        if con.player.camera != none {
+            let id = con.player.entity_id
+            self.send(mut con, ClientboundSetCamera { camera_id: id }, State.Play)
+        }
+        if con.virtual_camera != none { self.refresh_virtual_camera(mut con) }
     }
 
     fn player_changed_world(mut self, con: mut Connection, from: usize, client: u64) {
@@ -59627,7 +59817,7 @@ impl Network {
             var found = List<(i32, (i32, i32, i32)?)>()
             for (id, (bx, by, bz)) in seeking {
                 var lines = List<Entry>()
-                let result = self.levels[d].locate(Sought.Tag(String("minecraft:dolphin_located")), bx, by, bz, Reach.Sectors(50), mut lines)
+                let result = self.levels[d].locate(Sought.Tag(String("minecraft:dolphin_located")), bx, by, bz, Reach.Sectors(50), Searcher.Dolphin, mut lines)
                 for e in lines {
                     self.logs.push(e.copy())
                 }
@@ -93308,7 +93498,7 @@ impl Network {
                 found = some(Named { id: id, name: named })
             }
         }
-        if let resolved = self.users.resolved(owner.copy(), found, now) {
+        if let resolved = self.user_resolved(owner.copy(), found, now) {
             for e in lines {
                 self.logs.push(e.copy())
             }
@@ -93325,7 +93515,7 @@ impl Network {
             for looked in self.ask(page, mut lines) {
                 match looked {
                     Looked.Found(id, name) => {
-                        self.users.add(Named { id: id, name: name.copy() }, self.clock.unix_ms)
+                        self.user_known(Named { id: id, name: name.copy() })
                         if first == none {
                             first = some(id)
                         }
@@ -106921,7 +107111,7 @@ impl Network {
         }
         if self.world.advance_time {
             if let clock = self.world.dims[d].default_clock {
-                _ = self.move_to_marker(clock, Identifier { namespace: "minecraft", path: "wake_up_from_sleep" }, some(STATE_CAUSE_SLEEP))
+                _ = self.move_to_marker(d, clock, Identifier { namespace: "minecraft", path: "wake_up_from_sleep" }, some(STATE_CAUSE_SLEEP))
             }
         }
         // `wakeUpAllPlayers`: none counted asleep, then each who is woken.
@@ -106951,18 +107141,13 @@ impl Network {
 
     // `moveToTimeMarker` of the clock `id` to the marker `marker` (CAL-165, D574): none moved
     // where it has no marker of that name, 0, or where it's there already, 1; else moved to it,
-    // 2. The clock's then sent to every player, saved and read again, `modifyClock`, any way.
-    fn move_to_marker(mut self, id: i32, marker: Identifier, cause: u32?) -> i32 {
+    // 2. The clock's then sent to every player, saved and read again, `modifyClock`, any way. Where
+    // the world `d` has clocks of its own, its clock is moved too, and it's 2 where either was
+    // (CAL-3131).
+    fn move_to_marker(mut self, d: usize, id: i32, marker: Identifier, cause: u32?) -> i32 {
         let i = self.world.clocks.index_of(id) else return 0
-        let total = self.world.clocks.clocks[i].total_ticks
-        var found: (bool, i64)? = none
-        for m in self.world.markers {
-            if m.clock == id and m.name.namespace == marker.namespace and m.name.path == marker.path {
-                found = some((m.occurs_at(total), m.resolve_to(total)))
-            }
-        }
         var result = 0
-        if let (at, to) = found {
+        if let (at, to) = self.marker_of(id, marker, self.world.clocks.clocks[i].total_ticks) {
             if at {
                 result = 1
             } else {
@@ -106972,7 +107157,23 @@ impl Network {
             }
         }
         self.clock_changed(i, cause)
-        return result
+        let ran = if let local = self.world.dims[d].clocks_override { local.total_ticks(some(id)) } else { return result }
+        let (at, to) = self.marker_of(id, marker, ran) else return 0
+        if at { return result }
+        self.change_own_clock(d, id, ClockEdit.Set(to), cause)
+        return 2
+    }
+
+    // Whether the clock `id`, having run `total` ticks, is at its marker `marker`, and the ticks it's
+    // moved there with: none where it has no marker of that name.
+    fn marker_of(self, id: i32, marker: Identifier, total: i64) -> (bool, i64)? {
+        var found: (bool, i64)? = none
+        for m in self.world.markers {
+            if m.clock == id and m.name.namespace == marker.namespace and m.name.path == marker.path {
+                found = some((m.occurs_at(total), m.resolve_to(total)))
+            }
+        }
+        return found
     }
 
     // `canPlayerFitWithinBlocksAndEntitiesWhen`: whether the player's box in the pose `pose`,
@@ -132241,7 +132442,7 @@ impl Network {
                 f.id = some(known.id)
             } else if let a = self.services.ask_named(f.name, mut lines, self.link) {
                 f.asked.push(a)
-            } else if let r = self.users.resolved(f.name, none, now) {
+            } else if let r = self.user_resolved(f.name, none, now) {
                 f.id = some(r.id)
             } else {
                 f.done = true
@@ -132291,7 +132492,8 @@ impl Network {
                 if let (id, named) = named_answer(f.name, mut asked, mut lines, mut self.link) {
                     found = some(Named { id: id, name: named })
                 }
-                match self.users.resolved(f.name, found, self.clock.unix_ms) {
+                let now = self.clock.unix_ms
+                match self.user_resolved(f.name, found, now) {
                     some(r) => {
                         f.id = some(r.id)
                         match self.services.ask_profile(r.id, mut lines, self.link) {
@@ -137509,7 +137711,7 @@ impl Network {
                         self.logs.push(e.copy())
                     }
                 }
-                let resolved = self.users.resolved(name, found, now) else fail Failure.alone(Component.translatable("argument.player.unknown", []))
+                let resolved = self.user_resolved(name, found, now) else fail Failure.alone(Component.translatable("argument.player.unknown", []))
                 out.push(resolved)
             },
         }
@@ -143897,7 +144099,7 @@ impl Network {
                 none => {
                     var lines = List<Entry>()
                     let sought = self.sought(a)
-                    let here = self.levels[a.dim].locate(sought, a.x, a.y, a.z, Reach.Anywhere, mut lines)
+                    let here = self.levels[a.dim].locate(sought, a.x, a.y, a.z, Reach.Anywhere, Searcher.Command, mut lines)
                     for e in lines {
                         self.logs.push(e.copy())
                     }
@@ -144555,6 +144757,7 @@ impl Network {
         if not self.chunks_loaded(d, x - 16, z - 16, x + 16, z + 16) {
             fail Failure.alone(Component.translatable("argument.pos.unloaded", []))
         }
+        self.give_env(d)
         // Those still loading read there and then, as the feature's reads wait for them (CAL-1250).
         if not self.held_area_now(d, x - 16, z - 16, x + 16, z + 16) {
             fail Failure.alone(Component.translatable("argument.pos.unloaded", []))
@@ -144628,6 +144831,7 @@ impl Network {
         }
         let turn = if rotation == "clockwise_90" { CLOCKWISE_90 } else if rotation == "180" { CLOCKWISE_180 } else if rotation == "counterclockwise_90" { COUNTERCLOCKWISE_90 } else { ROTATION_NONE }
         let flip = if mirror == "left_right" { LEFT_RIGHT } else if mirror == "front_back" { FRONT_BACK } else { MIRROR_NONE }
+        self.give_env(d)
         // One a structure block saved first, as the server holds it (CAL-415), or else one in the
         // world's `generated` folder, which `get` tries before the packs (CAL-965).
         let made = self.saved_template(d, id.to_string())
@@ -145113,8 +145317,10 @@ impl Network {
     // Halloween, as `difficulty_at` and `add_placed_entities` read them; and the last entity ID
     // and what the next entities' randoms are seeded from, so each mob's made and finalized with
     // the ID and seed it's read with once the placement's done, as vanilla's are made with the
-    // server's (CAL-1303).
+    // server's (CAL-1303). A level nothing was loaded in since the start is given its blocks' facts
+    // first, as nothing places without them (CAL-3155).
     fn ready_placing(mut self, d: usize) {
+        self.give_env(d)
         let moon = self.moon_table(d)
         self.levels[d].placing = some(LiveMobs { base: self.world.settings.difficulty, total: self.overworld_clock(), moon: moon, halloween: self.is_halloween(), game_time: self.levels[d].game_time, ids: self.lend_ids(), seeds: self.lend_seeds(), now: self.now })
     }
@@ -145766,6 +145972,12 @@ impl Network {
 
     pub fn get_fill_sent_scans_for_test(self) -> u64 {
         return self.fill_sent_scans_for_test
+    }
+
+    /// Has `to` sent each chunk that level `d`'s generator decorates, in the order they're done.
+    /// Call it before the first chunk is asked for (CAL-3345).
+    pub fn tell_decorated_for_test(mut self, d: usize, to: own Sender<ChunkPos>) {
+        self.levels[d].tell_decorated_for_test(to)
     }
 
     pub fn chunk_full_for_test(self, d: usize, cx: i32, cz: i32) -> bool {
@@ -147357,24 +147569,31 @@ impl Network {
         let id = chosen else fail Failure.alone(Component.translatable("commands.time.no_default_clock", [Component.literal(self.type_name(d))]))
         let i = self.world.clocks.index_of(id) else fail Failure.alone(Component.literal(cmd_no_clock(self.active_cmd_locale, "{id}")))
         let name = self.world.clocks.clocks[i].name.to_string()
-        let total = if let TimeAction.QueryTime = action {
-            if let local = self.world.dims[d].clocks_override { local.total_ticks(some(id)) } else { self.world.clocks.clocks[i].total_ticks }
-        } else { self.world.clocks.clocks[i].total_ticks }
+        // The clock as the source's world has it, which can have clocks of its own. Each change is
+        // made to the one all worlds share, as in vanilla, and to the world's own (CAL-3131). Only
+        // where neither would change does it fail.
+        let shared = self.world.clocks.clocks[i].copy()
+        var seen = shared.copy()
+        if let local = self.world.dims[d].clocks_override {
+            if let at = local.index_of(id) { seen = local.clocks[at].copy() }
+        }
+        let total = seen.total_ticks
         match action {
             TimeAction.Set(t) => {
-                if total == i64(t) {
+                if total == i64(t) and shared.total_ticks == total {
                     fail Failure.alone(Component.translatable_args("commands.time.set.already_at_time", [named_text(name), Argument.Number(Tag.Int(t))]))
                 }
                 self.world.clocks.clocks[i].total_ticks = i64(t)
                 self.world.clocks.clocks[i].partial_tick = 0.0f32
                 self.clock_changed(i, some(STATE_CAUSE_COMMAND))
+                self.change_own_clock(d, id, ClockEdit.Set(i64(t)), some(STATE_CAUSE_COMMAND))
                 self.success(source, Component.translatable_args("commands.time.set.absolute", [named_text(name), Argument.Number(Tag.Int(t))]), true)
                 return t
             },
             TimeAction.SetMarker(marker) => {
                 // `moveToTimeMarker`: none there, there already, or moved.
                 let marked = marker.to_string()
-                let result = self.move_to_marker(id, marker, some(STATE_CAUSE_COMMAND))
+                let result = self.move_to_marker(d, id, marker, some(STATE_CAUSE_COMMAND))
                 if result == 0 {
                     fail Failure.alone(Component.translatable_args("commands.time.no_time_marker_found", [named_text(marked), named_text(name)]))
                 }
@@ -147382,39 +147601,43 @@ impl Network {
                     fail Failure.alone(Component.translatable_args("commands.time.set.already_at_time_marker", [named_text(name), named_text(marked)]))
                 }
                 self.success(source, Component.translatable_args("commands.time.set.time_marker", [named_text(name), named_text(marked)]), true)
-                return wrap_time(self.world.clocks.clocks[i].total_ticks)
+                return wrap_time(self.clocks_in(d).total_ticks(some(id)))
             },
             TimeAction.Add(t) => {
                 let to = (total + i64(t)).max(0)
-                self.world.clocks.clocks[i].total_ticks = to
+                self.world.clocks.clocks[i].total_ticks = (self.world.clocks.clocks[i].total_ticks + i64(t)).max(0)
                 self.clock_changed(i, some(STATE_CAUSE_COMMAND))
+                self.change_own_clock(d, id, ClockEdit.Move(to), some(STATE_CAUSE_COMMAND))
                 self.success(source, Component.translatable_args("commands.time.set.absolute", [named_text(name), Argument.Number(Tag.Long(to))]), true)
                 return wrap_time(to)
             },
             TimeAction.Pause => {
-                if self.world.clocks.clocks[i].paused {
+                if seen.paused and shared.paused {
                     fail Failure.alone(Component.translatable_args("commands.time.pause.already_paused", [named_text(name)]))
                 }
                 self.world.clocks.clocks[i].paused = true
                 self.clock_changed(i, some(STATE_CAUSE_COMMAND))
+                self.change_own_clock(d, id, ClockEdit.Pause(true), some(STATE_CAUSE_COMMAND))
                 self.success(source, Component.translatable_args("commands.time.pause", [named_text(name)]), true)
                 return 1
             },
             TimeAction.Resume => {
-                if not self.world.clocks.clocks[i].paused {
+                if not seen.paused and not shared.paused {
                     fail Failure.alone(Component.translatable_args("commands.time.pause.already_running", [named_text(name)]))
                 }
                 self.world.clocks.clocks[i].paused = false
                 self.clock_changed(i, some(STATE_CAUSE_COMMAND))
+                self.change_own_clock(d, id, ClockEdit.Pause(false), some(STATE_CAUSE_COMMAND))
                 self.success(source, Component.translatable_args("commands.time.resume", [named_text(name)]), true)
                 return 1
             },
             TimeAction.Rate(r) => {
-                if self.world.clocks.clocks[i].rate == r {
+                if seen.rate == r and shared.rate == r {
                     fail Failure.alone(Component.translatable_args("commands.time.rate.already_same", [named_text(name), Argument.Number(Tag.Float(r))]))
                 }
                 self.world.clocks.clocks[i].rate = r
                 self.clock_changed(i, some(STATE_CAUSE_COMMAND))
+                self.change_own_clock(d, id, ClockEdit.Rate(r), some(STATE_CAUSE_COMMAND))
                 self.success(source, Component.translatable_args("commands.time.rate", [named_text(name), Argument.Number(Tag.Float(r))]), true)
                 return 1
             },
@@ -147423,7 +147646,7 @@ impl Network {
                 return wrap_time(total)
             },
             TimeAction.QueryTimeline(timeline) => {
-                let (clock_of, current, _) = self.timeline_at(timeline) else fail Failure.alone(Component.literal(cmd_no_timeline(self.active_cmd_locale, timeline.to_string())))
+                let (clock_of, current, _) = self.timeline_at(d, timeline) else fail Failure.alone(Component.literal(cmd_no_timeline(self.active_cmd_locale, timeline.to_string())))
                 if clock_of != id {
                     fail Failure.alone(Component.translatable_args("commands.time.wrong_timeline_for_clock", [named_text(timeline.to_string()), named_text(name)]))
                 }
@@ -147431,7 +147654,7 @@ impl Network {
                 return wrap_time(current)
             },
             TimeAction.QueryRepetitions(timeline) => {
-                let (clock_of, _, periods) = self.timeline_at(timeline) else fail Failure.alone(Component.literal(cmd_no_timeline(self.active_cmd_locale, timeline.to_string())))
+                let (clock_of, _, periods) = self.timeline_at(d, timeline) else fail Failure.alone(Component.literal(cmd_no_timeline(self.active_cmd_locale, timeline.to_string())))
                 if clock_of != id {
                     fail Failure.alone(Component.translatable_args("commands.time.wrong_timeline_for_clock", [named_text(timeline.to_string()), named_text(name)]))
                 }
@@ -147448,11 +147671,11 @@ impl Network {
 
     // The timeline named `name`'s clock, by its ID in `world_clock`, the ticks that clock's run
     // into the timeline's period, and the periods it's run, as `getTotalTicks` takes them from
-    // the timeline's own clock, if there's that timeline (CAL-165).
-    fn timeline_at(self, name: Identifier) -> (i32, i64, i32)? {
+    // the timeline's own clock as the world `d` has it, if there's that timeline (CAL-165).
+    fn timeline_at(self, d: usize, name: Identifier) -> (i32, i64, i32)? {
         for t in self.world.timelines {
             if t.name.namespace == name.namespace and t.name.path == name.path {
-                let ticks = self.world.clocks.total_ticks(some(t.clock))
+                let ticks = self.clocks_in(d).total_ticks(some(t.clock))
                 return some((t.clock, t.current_ticks(ticks), t.period_count(ticks)))
             }
         }
@@ -147553,6 +147776,11 @@ impl Network {
 
     fn tell_weather(mut self, con: mut Connection) {
         if con.phase != Phase.Play or con.registry_configuring or con.closing or con.gone { return }
+        self.show_weather(mut con)
+    }
+
+    // The same whatever their client showed before, so also that it's clear.
+    fn show_weather(mut self, con: mut Connection) {
         let d = con.player.dim
         if not self.world.dims[d].weathered { return }
         var events = self.weather_seen(con)
@@ -155494,13 +155722,15 @@ impl Network {
         var thrown = ThrownItem.thrown(id, seed, x, y + eyes - f64(0.1f32), z, owner, held.copy())
         thrown.lingering = lingering
         thrown.shoot_from_rotation(con.player.y_rot, con.player.x_rot, -20.0f32, 0.5f32, 1.0f32, self.player_known_movement(con), con.player.on_ground)
-        self.thrower = some((owner, con.player.entity_id))
-        self.add_thrown(d, thrown)
-        self.thrower = none
-        if not con.player.removed {
-            self.item_sees(d, id, mut con)
+        if self.launch_event(mut con, id, mut thrown.body, held) {
+            self.thrower = some((owner, con.player.entity_id))
+            self.add_thrown(d, thrown)
+            self.thrower = none
+            if not con.player.removed {
+                self.item_sees(d, id, mut con)
+            }
+            _ = self.projectile_spawned_by(mut con, d, id, held.copy(), none, some(hand))
         }
-        _ = self.projectile_spawned_by(mut con, d, id, held.copy(), none, some(hand))
         con.player.stats.award(String("minecraft:used"), stack_item(some(held.copy())), 1)
         self.use_one_instantly(mut con, hand, held)
         self.use_swung = true
@@ -155539,7 +155769,7 @@ impl Network {
         if self.structures_on {
             let (bx, by, bz) = (i32.saturate(con.player.x.floor()), i32.saturate(con.player.y.floor()), i32.saturate(con.player.z.floor()))
             var lines = List<Entry>()
-            let found = self.levels[d].locate(Sought.Tag(String("minecraft:eye_of_ender_located")), bx, by, bz, Reach.Sectors(STRUCTURE_SEARCH_RADIUS), mut lines)
+            let found = self.levels[d].locate(Sought.Tag(String("minecraft:eye_of_ender_located")), bx, by, bz, Reach.Sectors(STRUCTURE_SEARCH_RADIUS), Searcher.Eye, mut lines)
             for e in lines {
                 self.logs.push(e.copy())
             }
@@ -156785,13 +157015,15 @@ impl Network {
             a.sound = String("minecraft:item.crossbow.hit")
             a.shoot(f64(shot.x), f64(shot.y), f64(shot.z), power, 1.0f32)
             self.crossbow_shot_heard(mut con, i)
-            self.thrower = some((owner, con.player.entity_id))
-            self.add_arrow(d, a)
-            self.thrower = none
-            if not con.player.removed {
-                self.item_sees(d, id, mut con)
+            if self.launch_event(mut con, id, mut a.body, item) {
+                self.thrower = some((owner, con.player.entity_id))
+                self.add_arrow(d, a)
+                self.thrower = none
+                if not con.player.removed {
+                    self.item_sees(d, id, mut con)
+                }
+                _ = self.projectile_spawned_by(mut con, d, id, item.copy(), some(crossbow.copy()), none)
             }
-            _ = self.projectile_spawned_by(mut con, d, id, item.copy(), some(crossbow.copy()), none)
             self.wear_worn(mut con, if hand == 1 { 1usize } else { 0usize }, 1)
             let now = held_in(con, hand) else break
             if count_of(now.copy()) <= 0 {
@@ -156844,16 +157076,18 @@ impl Network {
         let (sx, sy, sz) = shot
         r.shoot(sx, sy, sz, power, 1.0f32)
         self.crossbow_shot_heard(mut con, index)
-        self.thrower = some((owner, con.player.entity_id))
-        self.add_thrown(d, r)
-        self.thrower = none
-        if not con.player.removed {
-            self.item_sees(d, id, mut con)
+        if self.launch_event(mut con, id, mut r.body, stack) {
+            self.thrower = some((owner, con.player.entity_id))
+            self.add_thrown(d, r)
+            self.thrower = none
+            if not con.player.removed {
+                self.item_sees(d, id, mut con)
+            }
+            // The launcher identifies the item to observers. Rockets still
+            // have no weapon argument for vanilla enchantment processing.
+            let launcher = if self.hooks.has(EVENT_PLAYER_ACTION) { stack_item(some(crossbow.copy())) } else { String() }
+            _ = self.projectile_spawned_by(mut con, d, id, stack.copy(), none, none, launcher: launcher)
         }
-        // The launcher identifies the item to observers. Rockets still
-        // have no weapon argument for vanilla enchantment processing.
-        let launcher = if self.hooks.has(EVENT_PLAYER_ACTION) { stack_item(some(crossbow.copy())) } else { String() }
-        _ = self.projectile_spawned_by(mut con, d, id, stack.copy(), none, none, launcher: launcher)
     }
 
     // `BowItem.use` of the bow in the player's hand `hand` (CAL-214): where they've something to
@@ -157027,13 +157261,15 @@ impl Network {
                 a.set_crit(true)
             }
             a.shoot_from_rotation(con.player.y_rot + angle, con.player.x_rot, 0.0f32, power, 1.0f32, self.player_known_movement(con), con.player.on_ground)
-            self.thrower = some((owner, con.player.entity_id))
-            self.add_arrow(d, a)
-            self.thrower = none
-            if not con.player.removed {
-                self.item_sees(d, id, mut con)
+            if self.launch_event(mut con, id, mut a.body, item) {
+                self.thrower = some((owner, con.player.entity_id))
+                self.add_arrow(d, a)
+                self.thrower = none
+                if not con.player.removed {
+                    self.item_sees(d, id, mut con)
+                }
+                _ = self.projectile_spawned_by(mut con, d, id, item.copy(), some(bow.copy()), none)
             }
-            _ = self.projectile_spawned_by(mut con, d, id, item.copy(), some(bow.copy()), none)
             self.wear_worn(mut con, if hand == 1 { 1usize } else { 0usize }, 1)
             let now = held_in(con, hand) else break
             if count_of(now.copy()) <= 0 {
@@ -157852,17 +158088,20 @@ impl Network {
         let id = self.take_entity_id()
         let seed = self.entity_seed(id)
         let eyes = eyes_of(con.player)
-        let hook = ThrownItem.hook_cast(id, seed, x, y + eyes, z, con.player.y_rot, con.player.x_rot, owner, luck, lure)
-        self.thrower = some((owner, con.player.entity_id))
-        self.add_thrown(d, hook)
-        self.thrower = none
-        con.player.fishing = some(id)
-        if not con.player.removed {
-            self.item_sees(d, id, mut con)
+        var hook = ThrownItem.hook_cast(id, seed, x, y + eyes, z, con.player.y_rot, con.player.x_rot, owner, luck, lure)
+        var worn = false
+        if self.launch_event(mut con, id, mut hook.body, Tag.End) {
+            self.thrower = some((owner, con.player.entity_id))
+            self.add_thrown(d, hook)
+            self.thrower = none
+            con.player.fishing = some(id)
+            if not con.player.removed {
+                self.item_sees(d, id, mut con)
+            }
+            // What its enchantments wear is the rod in their hand, `spawnProjectile`'s `itemStack`
+            // (CAL-681).
+            worn = self.projectile_spawned_by(mut con, d, id, held.copy(), none, some(hand), cast: true)
         }
-        // What its enchantments wear is the rod in their hand, `spawnProjectile`'s `itemStack`
-        // (CAL-681).
-        let worn = self.projectile_spawned_by(mut con, d, id, held.copy(), none, some(hand), cast: true)
         con.player.stats.award(String("minecraft:used"), String("minecraft:fishing_rod"), 1)
         // `ITEM_INTERACT_START` of the rod as it's left, `causeUseVibration` (CAL-635, CAL-681).
         if let left = held_in(con, hand) {
@@ -158718,13 +158957,15 @@ impl Network {
         // Among the thrower's pearls, as `setOwner` registers it (D580).
         pearl.registered = con.player.serial
         pearl.shoot_from_rotation(con.player.y_rot, con.player.x_rot, 0.0f32, 1.5f32, 1.0f32, self.player_known_movement(con), con.player.on_ground)
-        self.thrower = some((owner, con.player.entity_id))
-        self.add_thrown(d, pearl)
-        self.thrower = none
-        if not con.player.removed {
-            self.item_sees(d, id, mut con)
+        if self.launch_event(mut con, id, mut pearl.body, held) {
+            self.thrower = some((owner, con.player.entity_id))
+            self.add_thrown(d, pearl)
+            self.thrower = none
+            if not con.player.removed {
+                self.item_sees(d, id, mut con)
+            }
+            _ = self.projectile_spawned_by(mut con, d, id, held.copy(), none, some(hand))
         }
-        _ = self.projectile_spawned_by(mut con, d, id, held.copy(), none, some(hand))
         con.player.stats.award(String("minecraft:used"), stack_item(some(held.copy())), 1)
         self.use_one_instantly(mut con, hand, held)
         self.use_swung = true
@@ -158752,13 +158993,15 @@ impl Network {
         let eyes = eyes_of(con.player)
         var ball = ThrownItem.snowball_thrown(id, seed, x, y + eyes - f64(0.1f32), z, owner, held.copy())
         ball.shoot_from_rotation(con.player.y_rot, con.player.x_rot, 0.0f32, 1.5f32, 1.0f32, self.player_known_movement(con), con.player.on_ground)
-        self.thrower = some((owner, con.player.entity_id))
-        self.add_thrown(d, ball)
-        self.thrower = none
-        if not con.player.removed {
-            self.item_sees(d, id, mut con)
+        if self.launch_event(mut con, id, mut ball.body, held) {
+            self.thrower = some((owner, con.player.entity_id))
+            self.add_thrown(d, ball)
+            self.thrower = none
+            if not con.player.removed {
+                self.item_sees(d, id, mut con)
+            }
+            _ = self.projectile_spawned_by(mut con, d, id, held.copy(), none, some(hand))
         }
-        _ = self.projectile_spawned_by(mut con, d, id, held.copy(), none, some(hand))
         con.player.stats.award(String("minecraft:used"), stack_item(some(held.copy())), 1)
         self.use_one_instantly(mut con, hand, held)
         self.use_swung = true
@@ -158781,13 +159024,15 @@ impl Network {
         let eyes = eyes_of(con.player)
         var ball = ThrownItem.ice_ball_thrown(id, seed, x, y + eyes - f64(0.1f32), z, owner, held.copy())
         ball.shoot_from_rotation(con.player.y_rot, con.player.x_rot, 0.0f32, 1.5f32, 1.0f32, self.player_known_movement(con), con.player.on_ground)
-        self.thrower = some((owner, con.player.entity_id))
-        self.add_thrown(d, ball)
-        self.thrower = none
-        if not con.player.removed {
-            self.item_sees(d, id, mut con)
+        if self.launch_event(mut con, id, mut ball.body, held) {
+            self.thrower = some((owner, con.player.entity_id))
+            self.add_thrown(d, ball)
+            self.thrower = none
+            if not con.player.removed {
+                self.item_sees(d, id, mut con)
+            }
+            _ = self.projectile_spawned_by(mut con, d, id, held.copy(), none, some(hand))
         }
-        _ = self.projectile_spawned_by(mut con, d, id, held.copy(), none, some(hand))
         con.player.stats.award(String("minecraft:used"), stack_item(some(held.copy())), 1)
         self.use_one_instantly(mut con, hand, held)
         self.use_swung = true
@@ -158813,13 +159058,15 @@ impl Network {
         let eyes = eyes_of(con.player)
         var egg = ThrownItem.egg_thrown(id, seed, x, y + eyes - f64(0.1f32), z, owner, held.copy())
         egg.shoot_from_rotation(con.player.y_rot, con.player.x_rot, 0.0f32, 1.5f32, 1.0f32, self.player_known_movement(con), con.player.on_ground)
-        self.thrower = some((owner, con.player.entity_id))
-        self.add_thrown(d, egg)
-        self.thrower = none
-        if not con.player.removed {
-            self.item_sees(d, id, mut con)
+        if self.launch_event(mut con, id, mut egg.body, held) {
+            self.thrower = some((owner, con.player.entity_id))
+            self.add_thrown(d, egg)
+            self.thrower = none
+            if not con.player.removed {
+                self.item_sees(d, id, mut con)
+            }
+            _ = self.projectile_spawned_by(mut con, d, id, held.copy(), none, some(hand))
         }
-        _ = self.projectile_spawned_by(mut con, d, id, held.copy(), none, some(hand))
         con.player.stats.award(String("minecraft:used"), stack_item(some(held.copy())), 1)
         self.use_one_instantly(mut con, hand, held)
         self.use_swung = true
@@ -158893,13 +159140,15 @@ impl Network {
         let eyes = eyes_of(con.player)
         var bottle = ThrownItem.xp_bottle_thrown(id, seed, x, y + eyes - f64(0.1f32), z, owner, held.copy())
         bottle.shoot_from_rotation(con.player.y_rot, con.player.x_rot, -20.0f32, 0.7f32, 1.0f32, self.player_known_movement(con), con.player.on_ground)
-        self.thrower = some((owner, con.player.entity_id))
-        self.add_thrown(d, bottle)
-        self.thrower = none
-        if not con.player.removed {
-            self.item_sees(d, id, mut con)
+        if self.launch_event(mut con, id, mut bottle.body, held) {
+            self.thrower = some((owner, con.player.entity_id))
+            self.add_thrown(d, bottle)
+            self.thrower = none
+            if not con.player.removed {
+                self.item_sees(d, id, mut con)
+            }
+            _ = self.projectile_spawned_by(mut con, d, id, held.copy(), none, some(hand))
         }
-        _ = self.projectile_spawned_by(mut con, d, id, held.copy(), none, some(hand))
         con.player.stats.award(String("minecraft:used"), stack_item(some(held.copy())), 1)
         self.use_one_instantly(mut con, hand, held)
         self.use_swung = true
@@ -158946,13 +159195,15 @@ impl Network {
         let eyes = eyes_of(con.player)
         var charge = Fireball.wind_thrown(id, seed, x, y + eyes, z, owner)
         shoot_body_from(mut charge.body, con.player.y_rot, con.player.x_rot, 0.0f32, 1.5f32, 1.0f32, self.player_known_movement(con), con.player.on_ground)
-        self.thrower = some((owner, con.player.entity_id))
-        self.add_fireball(d, charge)
-        self.thrower = none
-        if not con.player.removed {
-            self.item_sees(d, id, mut con)
+        if self.launch_event(mut con, id, mut charge.body, held) {
+            self.thrower = some((owner, con.player.entity_id))
+            self.add_fireball(d, charge)
+            self.thrower = none
+            if not con.player.removed {
+                self.item_sees(d, id, mut con)
+            }
+            _ = self.projectile_spawned_by(mut con, d, id, held.copy(), none, some(hand))
         }
-        _ = self.projectile_spawned_by(mut con, d, id, held.copy(), none, some(hand))
         var random = self.levels[d].lend_level_random()
         let pitch = 0.4f32 / (random.next_float() * 0.4f32 + 0.8f32)
         self.levels[d].give_back_level_random(random)
@@ -164832,6 +165083,7 @@ impl Network {
         }
         con.equipment_bonuses.clear()
         let rank = con.player.rank.take()
+        let client_world = con.player.client_world.copy()
         var next = respawned_player(con.player, con.information.copy(), random, d, keeps, keep_all)
         next.rank = rank
         next.session_level = con.player.session_level
@@ -164893,6 +165145,13 @@ impl Network {
         con.player.camera_id = con.player.entity_id
         self.combat_party_moved(mut con)
         self.skin_before_respawn(mut con)
+        if client_world != none {
+            // Their client has them in another world than they were in, which may be the one they
+            // come back in. It would keep its level then, with all that's in it, so it's first sent
+            // to the one they were in (D2687).
+            let there = self.spawn_info(from, con.player.mode, con.player.previous_mode, con.player.last_death.copy(), con.player.portal_cooldown)
+            if from != d { self.send(mut con, ClientboundRespawn { spawn: there, data_to_keep: kept_data }, State.Play) }
+        }
         self.send(mut con, ClientboundRespawn { spawn: spawn, data_to_keep: kept_data }, State.Play)
         self.teleport(mut con, x, y, z, y_rot, x_rot)
         // It takes the rockets stuck to the old one there (CAL-1391).
@@ -166981,11 +167240,20 @@ impl Network {
         let cur_snap = self.conn_snapshot(con)
         conn_snaps.insert(cur_snap.handle, cur_snap)
         let shared_snaps = Shared(conn_snaps)
-        // In the server scope, the player who answered is among those it reads (CAL-2839).
-        let back = self.whole_world() and self.lend_player(con)
+        // The player who answered is among those the handler looks up (CAL-3190).
+        let back = self.lend_player(con)
+        let slots = self.by_joining()
+        var joined = List<usize>()
+        let (directory, _) = self.player_directory(slots, false, mut joined)
+        let worlds = Shared(self.plugin_worlds())
+        let profiles = self.users.profiles_snapshot(self.clock.unix_ms)
         let whole = if back { self.lend_whole() } else { none }
         var drawn: EntityDraws? = none
+        var pending = List<(usize, PlayerChange)>()
         if let d = mut self.driver.value {
+            d.host.bindings.worlds = some(worlds)
+            d.host.bindings.online = some(directory)
+            d.host.bindings.profiles = some(profiles)
             if let loan = whole { bind_whole(mut d.host, loan) }
             d.host.bindings.conn_snapshots = some(shared_snaps)
             d.host.client = player
@@ -166993,12 +167261,15 @@ impl Network {
             d.host.client = 0
             if whole != none { drawn = unbind_whole(mut d.host) }
             d.host.bindings.conn_snapshots = none
+            d.host.bindings.profiles = none
+            d.host.bindings.online = none
+            d.host.bindings.worlds = none
+            pending = d.host.player_changes.copy()
+            d.host.player_changes.clear()
         }
         self.give_back_draws(drawn)
-        if whole != none {
-            self.queue_plugin_writes()
-            self.apply_waiting_changes()
-        }
+        if whole != none { self.queue_plugin_writes() }
+        self.apply_player_changes(pending, slots)
         self.take_lent(mut con, back)
     }
 
@@ -169836,9 +170107,10 @@ fn update_options(data: mut EntityData, information: ClientInformation) {
 // A handler must have the chance to veto the transfer. If an item is too
 // large to frame, leave it with its owner or on the ground.
 // A dose, a hurt, a heal or an orb can arrive inside an entity's step or with its player taken out
-// of their slot, so what its handlers ask for waits until that step ends.
+// of their slot. An advancement can finish in the same step, and a launch can happen while an
+// item is being used. In each case wait for the step to end before applying handler writes.
 fn defers_writes(event: u32) -> bool {
-    return event == EVENT_EFFECT_APPLY or event == EVENT_ENTITY_DAMAGE or event == EVENT_ENTITY_HEAL or event == EVENT_PLAYER_EXPERIENCE_GAIN
+    return event == EVENT_EFFECT_APPLY or event == EVENT_ENTITY_DAMAGE or event == EVENT_ENTITY_HEAL or event == EVENT_PLAYER_EXPERIENCE_GAIN or event == EVENT_PLAYER_ADVANCEMENT_AWARDED or event == EVENT_PROJECTILE_LAUNCH
 }
 
 // `owners` with one region for those of `chunks` of the dimension `d` that none owns: that of the
@@ -169854,7 +170126,7 @@ fn lent_chunks(owners: own Shared<Owners>?, d: usize, chunks: List<(i32, i32)>) 
 }
 
 fn missed_player_event(event: u32) -> EventOutcome {
-    let transfer = event == EVENT_ITEM_PICKUP or event == EVENT_ITEM_DROP or event == EVENT_CRAFT_ITEM
+    let transfer = event == EVENT_ITEM_PICKUP or event == EVENT_ITEM_DROP or event == EVENT_CRAFT_ITEM or event == EVENT_PROJECTILE_LAUNCH
     return EventOutcome { cancelled: transfer, skipped: transfer }
 }
 
@@ -174391,22 +174663,36 @@ impl Network {
         }
         let conn_snaps = Shared(self.all_conn_snapshots())
         self.publish_facts()
+        let slots = self.by_joining()
+        var joined = List<usize>()
+        let (directory, _) = self.player_directory(slots, false, mut joined)
+        let worlds = Shared(self.plugin_worlds())
+        let profiles = self.users.profiles_snapshot(self.clock.unix_ms)
         let whole = self.lend_whole()
         var drawn: EntityDraws? = none
+        var pending = List<(usize, PlayerChange)>()
         if let d = mut self.driver.value {
             let client = d.host.client
             d.host.client = 0
+            d.host.bindings.worlds = some(worlds)
+            d.host.bindings.online = some(directory)
+            d.host.bindings.profiles = some(profiles)
             if let loan = whole { bind_whole(mut d.host, loan) }
             d.host.bindings.conn_snapshots = some(conn_snaps)
             d.host.new_tick()
             _ = d.host.dispatch_event(event, SCOPE_GLOBAL, input)
             if whole != none { drawn = unbind_whole(mut d.host) }
             d.host.bindings.conn_snapshots = none
+            d.host.bindings.profiles = none
+            d.host.bindings.online = none
+            d.host.bindings.worlds = none
             d.host.client = client
+            pending = d.host.player_changes.copy()
+            d.host.player_changes.clear()
         }
         self.give_back_draws(drawn)
         self.queue_plugin_writes()
-        self.apply_waiting_changes()
+        self.apply_player_changes(pending, slots)
         self.drain_between()
     }
 
@@ -174779,7 +175065,7 @@ impl Admin for Network {
                 self.logs.push(e.copy())
             }
         }
-        return self.users.resolved(wanted, found, now)
+        return self.user_resolved(wanted, found, now)
     }
 
     // `PlayerList.remove`, as `players/kick` takes the player out of the list before it

@@ -1,11 +1,11 @@
 ---
 title: Getting started
-description: Download a nightly build or build from source, start a server, and join with Minecraft.
+description: Install a nightly or a stable release, or build from source, start a server, and join with Minecraft.
 ---
 
 # Getting started
 
-There's no release of Calcite yet. You can download a nightly build, or build it from source, which is one command once Calx is installed.
+Install a [nightly or a stable release](#nightlies-and-stable-releases), or build Calcite from source, which is one command once Calx is installed.
 
 ## Install it with one command
 
@@ -21,7 +21,19 @@ On Linux, in a terminal:
 curl -fsSL https://calcitemc.com/install.sh | sh
 ```
 
-It downloads the newest nightly for your processor, checks its SHA-256, and asks for the folder, the server's name, your Minecraft name, who may join and whether you agree to Minecraft's EULA. Enter keeps the suggested answer, and saying yes to more settings adds the game mode, difficulty, world type, seed, player limit, view distance and port. If another server already uses port 25565, it offers the next free one. At the end it shows the address to join with, or says why the server couldn't start. The bar at the bottom of the server's window comes from [`console-dashboard`](console.md#the-dashboard). [Playing with friends](friends.md) says how others reach it.
+That gets the newest nightly. For the newest stable release, add `-Release` on Windows or `--release` on Linux:
+
+```powershell
+& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Release
+```
+
+```sh
+curl -fsSL https://calcitemc.com/install.sh | sh -s -- --release
+```
+
+A stable release is for you if you'd rather have a build that has only had fixes for a while than the newest features. [Nightlies and stable releases](#nightlies-and-stable-releases) says how to change your mind later.
+
+The installer downloads the build for your processor, checks its SHA-256, and asks for the folder, nightlies or stable releases, the server's name, your Minecraft name, who may join and whether you agree to Minecraft's EULA. Enter keeps the suggested answer, and saying yes to more settings adds the game mode, difficulty, world type, seed, player limit, view distance and port. If another server already uses port 25565, it offers the next free one. At the end it shows the address to join with, or says why the server couldn't start. The bar at the bottom of the server's window comes from [`console-dashboard`](console.md#the-dashboard). [Playing with friends](friends.md) says how others reach it.
 
 - On Windows, the server goes in `calcite` in your user folder, with a shortcut on the desktop and in the Start menu. It needs no administrator rights.
 - On Linux, it goes in `~/calcite`, and it can run in the background with systemd and start with the machine. `~/calcite/manage` starts and stops it, follows its log and runs console commands. As root, the server gets a user of its own, `calcite`, and a system service with its files in `/opt/calcite`, and the command is `sudo /usr/local/bin/calcite`.
@@ -46,15 +58,41 @@ To uninstall, run `~/calcite/manage uninstall` on Linux, or `sudo /usr/local/bin
 
 Both then ask whether to delete the world, settings and plugins too, and keep them unless you type `delete`.
 
+## Nightlies and stable releases
+
+- **A nightly** is built each night from the newest commit on `main` whose tests passed, so it has the newest features and fixes. It's named after its date, such as `nightly-2026-12-24`, and kept for 30 days.
+- **A stable release** has a version, such as Calcite 1.0.0. Versions that start with the same two numbers, such as 1.0.1, only add fixes to it.
+
+A new stable release comes out on Saturdays. It's branched off `main` a week earlier and only gets fixes during that week. A version such as 1.0.1 comes out in between only for a crash, lost data or a security hole, and only for the newest stable release.
+
+A new Minecraft version gets a nightly first, usually within hours. Its stable release follows a few days later, on any day of the week: once Calcite matches the new version, old worlds upgrade cleanly, and people have run the nightly for two or three days without a crash or a lost world. The last stable release for the old Minecraft version can still be downloaded, but gets no more updates.
+
+`update` and automatic updates get newer nightlies on a nightly, and newer stable releases on a stable release. To move a server from nightlies to stable releases, back up its world, then type this in the console, or in the game as an operator with level 4:
+
+```text
+update channel release
+update
+```
+
+`update channel nightly` goes back to nightlies, and `update channel` says which the server follows. Switching installs nothing by itself. `update` does. The setting is `update-channel` in `calcite.properties` ([Updates and upgrades](configuration.md#updates-and-upgrades)).
+
+- A nightly from before 1.0 doesn't know stable releases yet. Type `update` first to get a newer nightly.
+- A nightly often has changes that no stable release has yet. `update` then says so and installs nothing, and the server gets the first stable release that has all of them.
+- `update --force` installs the newest stable release anyway. That build is older than the nightly, and may not read everything the nightly saved. The server warns when a world was last opened with a newer build.
+
+To pick one build, use `update 1.0.0` or `update nightly-2026-12-24`. The installer has `--build 1.0.0` and `-Build 1.0.0`. Docker and hosting panels have [tags](docker.md#tags) and [variables](docker.md#pterodactyl-and-pelican) for it.
+
 ## Download a nightly
 
-Each night the newest commit on `main` whose tests passed is built for Windows, Linux and macOS (x86-64 and ARM64) as a dated prerelease (`nightly-YYYY-MM-DD`, kept for 30 days) with an automatic changelog. [calcitemc.com/download](https://calcitemc.com/download) has the latest and recent builds, and [GitHub Releases](https://github.com/ellipog/calcite/releases) holds every release's commit, changelog and checksums. Stable latest-nightly addresses stay the same from night to night:
+Each night the newest commit on `main` whose tests passed is built for Windows, Linux and macOS (x86-64 and ARM64) as a dated prerelease (`nightly-YYYY-MM-DD`, kept for 30 days) with an automatic changelog. [calcitemc.com/download](https://calcitemc.com/download) has the recent nightlies and the stable releases, and [GitHub Releases](https://github.com/ellipog/calcite/releases) holds every build's commit, changelog and checksums. These addresses always have the newest nightly:
 
 - [Windows (x86-64)](https://calcitemc.com/download/archive/calcite-windows-x64.zip)
 - [Windows (ARM64)](https://calcitemc.com/download/archive/calcite-windows-arm64.zip)
 - [Linux (x86-64)](https://calcitemc.com/download/archive/calcite-linux-x64.tar.gz)
 - [Linux (ARM64)](https://calcitemc.com/download/archive/calcite-linux-arm64.tar.gz)
 - [macOS (Apple Silicon)](https://calcitemc.com/download/archive/calcite-macos-arm64.tar.gz)
+
+The newest stable release is in `release/`, as in <https://calcitemc.com/download/archive/release/calcite-linux-x64.tar.gz>, and one build is under its tag, as in <https://calcitemc.com/download/archive/v1.0.0/calcite-linux-x64.tar.gz>. The files have the same names.
 
 The x86-64 builds above need a processor with AVX2 (x86-64-v3: Intel Haswell from 2013, AMD Excavator from 2015, and newer). On an older processor, such as an Ivy Bridge laptop, they stop at once with an illegal instruction. Use the Legacy x86-64-v2 build there:
 
@@ -63,7 +101,7 @@ The x86-64 builds above need a processor with AVX2 (x86-64-v3: Intel Haswell fro
 
 On Linux, `grep -c avx2 /proc/cpuinfo` prints `0` on a processor without AVX2. A Legacy server's `update` and `upgrade` install only Legacy builds.
 
-A nightly has passed Calcite's tests and nothing more, so back up a world before you open it with one. Each archive unpacks to a folder, `calcite`, with the server, the Wasmtime library that WASM plugins run on (`libwasmtime.so`, `wasmtime.dll` or `libwasmtime.dylib`), `LICENSE`, `NOTICE`, `THIRD_PARTY.txt` and a short readme, and on Windows `start.cmd`. Keep the Wasmtime library beside the server. The 26.3 builds don't run WASM plugins and come without it. Start the server in that folder, or copy it to the folder you want the server's files in, and go on at [Start it](#start-it).
+Back up a world before you open it with a new build. Each archive unpacks to a folder, `calcite`, with the server, the Wasmtime library that WASM plugins run on (`libwasmtime.so`, `wasmtime.dll` or `libwasmtime.dylib`), `LICENSE`, `NOTICE`, `THIRD_PARTY.txt` and a short readme, and on Windows `start.cmd`. Keep the Wasmtime library beside the server. The 26.3 builds don't run WASM plugins and come without it. Start the server in that folder, or copy it to the folder you want the server's files in, and go on at [Start it](#start-it).
 
 The download page can also [set the server up first](https://calcitemc.com/download#setup). Pick a preset, such as survival with friends or a flat creative world, change what you like, list the players who may join, and the archive comes with `server.properties`, `whitelist.json`, `ops.json`, `calcite.properties` and a `server-icon.png` in it, unpacking to a folder named after the server. It's put together in your browser.
 
@@ -179,7 +217,7 @@ To stop the server, type `stop` in its console, or press Ctrl+C. SIGTERM, which 
 
 Calcite has its own image, `ghcr.io/ellipog/calcite`, and eggs for Pterodactyl and Pelican: see [Docker and hosting panels](docker.md). To build an image yourself on another base:
 
-A minimal image needs libcurl and the CA certificates added. This `Dockerfile` runs the nightly with its files in `/data`, picking `calcite-linux-x64.tar.gz` or `calcite-linux-arm64.tar.gz` from Docker's `TARGETARCH` so the same file builds on both x86-64 and ARM64:
+A minimal image needs libcurl and the CA certificates added. This `Dockerfile` runs the newest nightly with its files in `/data`, or the newest stable release if you put `release/` before the file's name, picking `calcite-linux-x64.tar.gz` or `calcite-linux-arm64.tar.gz` from Docker's `TARGETARCH` so the same file builds on both x86-64 and ARM64:
 
 ```dockerfile
 FROM ubuntu:26.04

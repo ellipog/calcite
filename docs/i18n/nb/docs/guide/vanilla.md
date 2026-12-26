@@ -21,11 +21,38 @@ Hvordan riggen virker, og hvordan du kjører den, står i [README-filen dens](..
 
 ## Flytt en verden {#moving-a-world}
 
-Verdener kan flyttes begge veier. Calcite leser og skriver vanilla-formatet, med regionfilene, `level.dat`, spillerdata og resten, så en verden kan flyttes fra vanilla til Calcite og tilbake. Ta sikkerhetskopi likevel, for Calcite er ikke utgitt ennå.
+Calcite leser og skriver vanilla-formatet, med regionfilene, `level.dat`, spillerdata og resten, så en verden kan flyttes fra vanilla eller Paper til Calcite og tilbake.
 
-En verden fra Paper 26.4.1 åpnes som den er. Paper lagrer seeden, spillreglene, været, tiden, den omreisende handelsmannen og de planlagte funksjonene i mappen til hver dimensjon, og Calcite bruker Overworlds for hele verdenen. Filene til Paper forblir som de er.
+### Til Calcite {#to-calcite}
 
-Calcite oppgraderer en verden fra en eldre versjon på samme måte som vanilla gjør, med vanillas datafikser fra 1.9 og oppover. Alt som er eldre, leser den som om det var fra 1.9, akkurat som vanilla. En verden som fortsatt er i McRegion-formatet, fra før 1.2, åpnes ikke.
+1. Stopp den gamle serveren, og kopier hele mappen dens til et trygt sted.
+2. [Installer Calcite](start.md) i en ny mappe, start den én gang, og stopp den.
+3. Slett den nye verdenen, `world` i Calcite-mappen, og kopier den gamle dit i stedet. Har den et annet navn, setter du `level-name` i `server.properties` til det navnet.
+4. Vil du beholde innstillingene og spillerlistene, kopierer du også `server.properties`, `ops.json`, `whitelist.json`, `banned-players.json` og `banned-ips.json`.
+5. Start Calcite.
+
+Hvis du installerte som root på Linux, eller bruker Docker, må de kopierte filene tilhøre brukeren serveren kjører som. Det er `calcite` med installasjonsprogrammet og uid 1000 i [Docker-imaget](docker.md#data).
+
+Fra Paper:
+
+- Paper-plugins, dataene deres og Papers egne innstillinger virker ikke i Calcite.
+- En verden fra Paper 26.4.1 åpnes som den er. Paper lagrer seeden, spillreglene, været, tiden, den omreisende handelsmannen og de planlagte funksjonene i mappen til hver dimensjon, og Calcite bruker Overworlds for hele verdenen. Filene til Paper forblir som de er.
+- Paper før 26.1 har Nether og Enden utenfor verdensmappen. Før Calcite åpner verdenen for første gang, kopierer du `world_nether/DIM-1` og `world_the_end/DIM1` inn i verdensmappen, som `DIM-1` og `DIM1`. Uten dem lager Calcite et nytt Nether og en ny End.
+- Hvis Calcite allerede har åpnet en slik verden, og ingen har vært i det nye Nether eller den nye Enden, stopper du serveren og kopierer mappene `region`, `entities` og `poi`, de som finnes, fra `world_nether/DIM-1` til `world/dimensions/minecraft/the_nether` og fra `world_the_end/DIM1` til `world/dimensions/minecraft/the_end`. Tvangslastede chunker og verdensgrenser blir ikke med på den måten.
+
+### Tilbake til vanilla eller Paper {#back-to-vanilla-or-paper}
+
+1. Stopp Calcite med `stop`. Har serveren krasjet, starter du den igjen og stopper den etterpå. De siste øyeblikkene før krasjet legges tilbake i verdenen når den starter.
+2. Kopier hele mappen dens til et trygt sted.
+3. Kopier verdensmappen til den andre serveren, i stedet for verdenen som ligger der. Den serveren må kjøre samme Minecraft-versjon som Calcite eller en nyere.
+
+Blokker som Calcite-plugins har lagt til, blir borte der.
+
+En verden som kom fra Paper 26.4.1, fortsetter der med spillreglene, tiden, været og de planlagte funksjonene Paper lagret sist. Endringer du har gjort i dem i Calcite, blir ikke med.
+
+### Eldre verdener {#older-worlds}
+
+Calcite oppgraderer en verden fra en eldre versjon på samme måte som vanilla gjør, med vanillas datafikser fra 1.9 og oppover. Alt som er eldre, leser den som om det var fra 1.9, akkurat som vanilla. En verden som fortsatt er i McRegion-formatet, fra før 1.2, åpnes ikke. Når en verden er oppgradert, kan den ikke lenger åpnes i den gamle versjonen.
 
 ## Datapacks {#data-packs}
 

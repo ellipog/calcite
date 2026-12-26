@@ -68,7 +68,8 @@ test('legacy /store URLs redirect permanently to /plugins while preserving subpa
 		['/store/plugins', 'https://calcitemc.com/plugins'],
 		['/store/plugins/red', 'https://calcitemc.com/plugins/red'],
 		['/store/ports', 'https://calcitemc.com/plugins/ports'],
-		['/store/ports/via', 'https://calcitemc.com/plugins/ports/via'],
+		['/store/ports/via', 'https://calcitemc.com/plugins/via'],
+		['/en/plugins/ports/via', 'https://calcitemc.com/plugins/via'],
 		['/store/creators/github/42', 'https://calcitemc.com/plugins/creators/github/42'],
 		['/store/studio/project?id=teacup&tab=media', 'https://calcitemc.com/plugins/studio/project?id=teacup&tab=media'],
 		['/store/admin/webhooks', 'https://calcitemc.com/plugins/admin/webhooks'],
@@ -83,7 +84,10 @@ test('legacy /store URLs redirect permanently to /plugins while preserving subpa
 				[from, to],
 				[`${from}/plugins`, to],
 				[`${from}/plugins/red?q=1`, `${to}/red?q=1`],
-				[`${from}/ports/via`, `${to}/ports/via`],
+				[`${from}/ports/via`, `${to}/via`],
+				[`${from}/ports`, `${to}/ports`],
+				[`${plugins}/ports/via?ref=x`, `${to}/via?ref=x`],
+				[`${plugins}/ports/via/opengraph-image`, `${to}/via/opengraph-image`],
 				[`${from}/creators/github/42`, `${to}/creators/github/42`],
 				[`${from}/studio/new`, `${to}/studio/new`],
 				[`${from}/admin/verified`, `${to}/admin/verified`],
@@ -96,6 +100,8 @@ test('legacy /store URLs redirect permanently to /plugins while preserving subpa
 	] as const) {
 		assert.deepEqual(await redirect(from), { status: 308, to }, from);
 	}
+	// the page with the filter on, and its share picture, stay where they are
+	for (const locale of LOCALES) for (const page of ['', '/opengraph-image']) assert.equal((await redirect(`${localePath(locale, '/plugins/ports')}${page}`)).to, null);
 	assert.equal(getRedirectUrl(await unstable_getResponseFromNextConfig({ url: 'https://calcitemc.com/store-fixtures/x.png', nextConfig })), null);
 });
 

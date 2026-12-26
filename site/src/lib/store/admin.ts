@@ -214,8 +214,13 @@ export async function pendingMedia(): Promise<PendingMedia[]> {
 export const decideMedia = (token: string, media: PendingMedia, decision: 'approve' | 'reject', reason?: string) =>
 	api<{ changed: true }>('POST', `/admin/media/${encodeURIComponent(media.sha256)}`, token, { id: media.id, decision, reason });
 
-export const decide = (token: string, sha256: string, body: { decision: 'approve' | 'reject'; official?: boolean; feedback?: string }) =>
-	api<{ changed: true }>('POST', `/admin/reviews/${encodeURIComponent(sha256)}`, token, body);
+/** Decides on `r` as it's shown: refused when it was withdrawn and sent again meanwhile, perhaps by another account. */
+export const decide = (token: string, r: Pick<ReleaseDetails, 'sha256' | 'publisher' | 'staged_at'>, body: { decision: 'approve' | 'reject'; official?: boolean; feedback?: string }) =>
+	api<{ changed: true }>('POST', `/admin/reviews/${encodeURIComponent(r.sha256)}`, token, {
+		...body,
+		publisher: { provider: r.publisher.provider, account_id: r.publisher.account_id },
+		staged_at: r.staged_at,
+	});
 export const publish = (token: string, sha256: string) => api<{ changed: true }>('POST', `/admin/publish/${encodeURIComponent(sha256)}`, token);
 export const revoke = (token: string, sha256: string, reason?: string) =>
 	api<{ changed: true }>('POST', `/admin/revoke/${encodeURIComponent(sha256)}`, token, reason ? { reason } : {});
@@ -391,8 +396,8 @@ export const revokeAdminKey = (token: string, id: string) => api<null>('DELETE',
 export const ADMIN_MCP_TOOLS: readonly { name: string; required: readonly string[] }[] = [
 	{ name: 'list_pending', required: [] },
 	{ name: 'list_decisions', required: [] },
-	{ name: 'approve_release', required: ['sha256'] },
-	{ name: 'reject_release', required: ['sha256'] },
+	{ name: 'approve_release', required: ['sha256', 'account', 'staged_at'] },
+	{ name: 'reject_release', required: ['sha256', 'account', 'staged_at'] },
 	{ name: 'publish_release', required: ['sha256'] },
 	{ name: 'revoke_release', required: ['sha256'] },
 	{ name: 'take_down_release', required: ['sha256', 'reason'] },

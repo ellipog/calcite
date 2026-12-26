@@ -7,7 +7,7 @@ import Link from 'next/link';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { fill } from '@/lib/i18n/store-en';
 import type { Project } from '@/lib/store/catalogue';
-import { STUDIO, type Tab } from '@/lib/store/config';
+import { STUDIO, tabPath, type Tab } from '@/lib/store/config';
 import { BADGES, mcVersions, TARGETS } from '@/lib/store/directory';
 import { tagLabel } from '@/lib/store/format';
 import type { Shelf, StoreEvent } from '@/lib/store/listing';
@@ -18,12 +18,16 @@ import { EventBanner } from './event';
 import { Featured } from './featured';
 import { GridIcon, Icon, ListIcon } from './icons';
 import { Select } from './parts';
-import { LAYOUTS, rememberBrowse, useLayout, useSaved } from './prefs';
+import { LAYOUTS, onBrowseAll, rememberBrowse, useLayout, useSaved } from './prefs';
 import { Gate } from './workspace';
 
 type Chosen = Partial<Record<FacetKey, string>>;
 /** A filter's value, its label and how many listings it would leave. */
 type Option = [value: string, label: string, n: number];
+
+const TYPES: readonly Tab[] = ['plugins', 'ports'];
+/** The address with mod ports picked, which stands for that filter. */
+const PORTS = tabPath('ports');
 
 const FOLD = 8;
 
@@ -50,12 +54,13 @@ function Facet({ label, options, value, onPick }: { label: string; options: Opti
 	);
 }
 
+/** `tab` is `ports` at the address that opens with the filter on mod ports. */
 export function Shop({ tab, projects: listed, shelves, event }: { tab: Tab; projects: Project[]; shelves: Shelf[]; event: StoreEvent | null }) {
 	const { d, href, locale, categories } = useStore();
 	const projects = useMemo(() => (event ? withEvent(listed, event.entries, event.title[locale] ?? event.title.en) : listed), [listed, event, locale]);
 	const [query, setQuery] = useState('');
 	const [sort, setSort] = useState<Sort>('auto');
-	const [chosen, setChosen] = useState<Chosen>({});
+	const [chosen, setChosen] = useState<Chosen>(tab === 'ports' ? { type: tab } : {});
 	const [savedOnly, setSavedOnly] = useState(false);
 	const [expanded, setExpanded] = useState(false);
 	const [saved, toggleSaved] = useSaved();
@@ -68,7 +73,7 @@ export function Shop({ tab, projects: listed, shelves, event }: { tab: Tab; proj
 		const names = new Map(categories.map((c) => [c.id, c.name[locale]]));
 		return (id: string) => names.get(id) ?? id;
 	}, [categories, locale]);
-	const words = (p: Project) => [categoryName(p.listing.directory.category), ...tagsOf(p).map((t) => tagLabel(d, t))];
+	const words = (p: Project) => [...(p.tab === 'ports' ? [d.port.tag] : []), categoryName(p.listing.directory.category), ...tagsOf(p).map((t) => tagLabel(d, t))];
 
 	const searching = query.trim() !== '';
 	const filters = { ...chosen, saved: savedOnly } as Filters;
@@ -77,6 +82,7 @@ export function Shop({ tab, projects: listed, shelves, event }: { tab: Tab; proj
 
 	// Each filter's values that leave something, given the search and the other filters.
 	const valuesOf: Record<FacetKey, (p: Project) => string[]> = {
+		type: (p) => [p.tab],
 		category: (p) => [p.listing.directory.category],
 		tag: tagsOf,
 		mc: (p) => mcVersions(p.releases[0].entry),
@@ -84,7 +90,7 @@ export function Shop({ tab, projects: listed, shelves, event }: { tab: Tab; proj
 		target: () => [...TARGETS],
 	};
 	const textOf = (k: FacetKey, v: string) =>
-		k === 'category' ? categoryName(v) : k === 'tag' ? tagLabel(d, v) : k === 'trust' ? ((d.badges as Record<string, string>)[v] ?? v) : k === 'target' ? ((d.targets as Record<string, string>)[v] ?? v) : v;
+		k === 'type' ? d.tabs[v as Tab] : k === 'category' ? categoryName(v) : k === 'tag' ? tagLabel(d, v) : k === 'trust' ? ((d.badges as Record<string, string>)[v] ?? v) : k === 'target' ? ((d.targets as Record<string, string>)[v] ?? v) : v;
 	const optionsOf = (k: FacetKey): Option[] => {
 		const n = new Map<string, number>(chosen[k] ? [[chosen[k], 0]] : []);
 		const others = { ...filters, [k]: undefined } as Filters;
@@ -95,7 +101,7 @@ export function Shop({ tab, projects: listed, shelves, event }: { tab: Tab; proj
 		const options = [...n].map(([v, count]): Option => [v, textOf(k, v), count]);
 		if (k === 'mc') return options.sort((a, b) => b[0].localeCompare(a[0], 'en', { numeric: true }));
 		if (k === 'category' || k === 'tag') return options.sort((a, b) => b[2] - a[2] || a[1].localeCompare(b[1], locale));
-		const order: readonly string[] = k === 'trust' ? BADGES : TARGETS;
+		const order: readonly string[] = k === 'type' ? TYPES : k === 'trust' ? BADGES : TARGETS;
 		return options.sort((a, b) => order.indexOf(a[0]) - order.indexOf(b[0]));
 	};
 
@@ -106,6 +112,7 @@ export function Shop({ tab, projects: listed, shelves, event }: { tab: Tab; proj
 		const p = new URLSearchParams(window.location.search);
 		const from: Chosen = {};
 		for (const k of FACETS) from[k] = p.get(k) || undefined;
+		from.type = window.location.pathname.endsWith(PORTS) ? 'ports' : TYPES.find((t) => t === from.type);
 		const s = p.get('sort');
 		/* eslint-disable react-hooks/set-state-in-effect */
 		setChosen(from);
@@ -119,14 +126,15 @@ export function Shop({ tab, projects: listed, shelves, event }: { tab: Tab; proj
 		if (!ready) return;
 		const p = new URLSearchParams();
 		if (query) p.set('q', query);
-		for (const k of FACETS) if (chosen[k]) p.set(k, chosen[k]);
+		for (const k of FACETS) if (chosen[k] && !(k === 'type' && chosen[k] === 'ports')) p.set(k, chosen[k]);
 		if (sort !== 'auto') p.set('sort', sort);
 		if (savedOnly) p.set('saved', '1');
 		const qs = p.toString();
-		const url = `${window.location.pathname}${qs ? `?${qs}` : ''}`;
+		const base = href(tabPath('plugins'));
+		const url = `${chosen.type === 'ports' ? href(PORTS) : base}${qs ? `?${qs}` : ''}`;
 		if (url !== window.location.pathname + window.location.search) window.history.replaceState(window.history.state, '', url);
-		rememberBrowse(window.location.pathname, url);
-	}, [ready, query, chosen, sort, savedOnly]);
+		rememberBrowse(base, url);
+	}, [ready, query, chosen, sort, savedOnly, href]);
 
 	useEffect(() => {
 		const onKey = (e: KeyboardEvent) => {
@@ -170,6 +178,17 @@ export function Shop({ tab, projects: listed, shelves, event }: { tab: Tab; proj
 		}
 	};
 
+	useEffect(
+		() =>
+			onBrowseAll(() => {
+				setChosen({});
+				setQuery('');
+				setSavedOnly(false);
+				setSort('auto');
+			}),
+		[],
+	);
+
 	const chips = FACETS.filter((k) => chosen[k]).map((k) => {
 		const value = chosen[k] as string;
 		const text = textOf(k, value);
@@ -188,20 +207,26 @@ export function Shop({ tab, projects: listed, shelves, event }: { tab: Tab; proj
 			</button>
 		);
 	});
-	const noSaved = savedOnly && !projects.some((p) => saved.has(p.id));
+	const type = chosen.type as Tab | undefined;
+	const ports = type === 'ports';
+	const typed = type ? projects.filter((p) => p.tab === type) : projects;
+	const noSaved = savedOnly && !typed.some((p) => saved.has(p.id));
 	const narrowed = savedOnly || searching || chips.length > 0;
-	const [one, many] = tab === 'ports' ? [d.search.ports, d.search.portsOf] : [d.search.plugins, d.search.pluginsOf];
+	// The type alone keeps the event and the shelves of that type.
+	const front = !savedOnly && !searching && chips.length === (type ? 1 : 0);
+	const banner = event && (!type || event.tab === type) ? event : null;
+	const [one, many] = ports ? [d.search.ports, d.search.portsOf] : [d.search.plugins, d.search.pluginsOf];
 
 	return (
 		<div className="shop" data-layout={layout} ref={root}>
-			<h1 className="sr-only">{d.tabs[tab]}</h1>
+			<h1 className="sr-only">{d.tabs[type ?? 'plugins']}</h1>
 			<label className="search">
 				<Icon name="search" size={20} />
 				<input
 					ref={search}
 					aria-label={d.search.label}
 					type="search"
-					placeholder={projects.length > 1 ? fill(many, { n: projects.length }) : one}
+					placeholder={typed.length > 1 ? fill(many, { n: typed.length }) : one}
 					value={query}
 					onChange={(e) => setQuery(e.target.value)}
 					onKeyDown={(e) => {
@@ -214,10 +239,12 @@ export function Shop({ tab, projects: listed, shelves, event }: { tab: Tab; proj
 				<output aria-live="polite">{searching ? fill(list.length === 1 ? d.search.one : d.search.many, { n: list.length }) : ''}</output>
 				<kbd aria-hidden="true">/</kbd>
 			</label>
-			{!narrowed && event && <EventBanner event={event} entries={projects.filter((p) => event.entries.includes(p.id)).length} onTag={onTag} />}
-			{!narrowed && event?.placement !== 'feature' && <Featured tab={tab} shelves={shelves} projects={projects} />}
+			{front && banner && <EventBanner event={banner} entries={typed.filter((p) => banner.entries.includes(p.id)).length} onTag={onTag} />}
+			{front && banner?.placement !== 'feature' && (
+				<Featured label={ports ? d.featured.ports : d.featured.plugins} shelves={shelves.filter((s) => !type || s.tab === type)} projects={typed} />
+			)}
 			{projects.length === 0 ? (
-				<Gate as="h2" seed={`calcite-${tab}`} title={tab === 'ports' ? d.browse.noPorts : d.browse.noPlugins}>
+				<Gate as="h2" seed="calcite-plugins" title={ports ? d.browse.noPorts : d.browse.noPlugins}>
 					<Link className="action" href={`${href(STUDIO)}/new`}>
 						{d.studio.publishPlugin}
 					</Link>
@@ -273,7 +300,7 @@ export function Shop({ tab, projects: listed, shelves, event }: { tab: Tab; proj
 								list.map((p) => <Card key={p.id} project={p} saved={saved.has(p.id)} onSave={() => toggleSaved(p.id)} onTag={onTag} source={searching ? 'search' : 'browse'} />)
 							) : (
 								<div className="empty">
-									<h2>{noSaved ? (tab === 'ports' ? d.browse.noSavedPorts : d.browse.noSavedPlugins) : tab === 'ports' ? d.browse.noPorts : d.browse.noPlugins}</h2>
+									<h2>{noSaved ? (ports ? d.browse.noSavedPorts : d.browse.noSavedPlugins) : ports ? d.browse.noPorts : d.browse.noPlugins}</h2>
 									{narrowed && (
 										<button type="button" className="btn" onClick={() => reset(true)}>
 											{noSaved ? d.browse.browseAll : d.browse.clearAll}

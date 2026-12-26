@@ -55,7 +55,7 @@ Las tareas sobreviven a reinicios y fallos. El progreso de cada una se guarda en
 
 Los jugadores tienen prioridad. Mientras se cargan los chunks de un jugador en esa dimensión, al conectarse o al desplazarse hacia terreno nuevo, la tarea no inicia chunks nuevos y su línea de progreso dice `giving way to players`. Continúa en cuanto entran sus chunks. En nuestra máquina de pruebas, un cliente real conectándose con distancia de visión 32 recibió el 90% de sus chunks en 2.8 s sin pregeneración activa y en 3.5 a 3.7 s con una en marcha.
 
-Un chunk pregenerado es idéntico al que habría generado un jugador al caminar hasta allí.
+Un chunk pregenerado es el que habría generado un jugador al caminar hasta allí, salvo detalles como las menas y las manchas de granito. Estos dependen del orden en que se generan los chunks, como en vanilla, y pueden variar donde se juntan dos pregeneraciones o donde una se reinició.
 
 En nuestra máquina de pruebas, con 32 hilos, el Overworld de un mundo nuevo pregenera a unos 2000 chunks por segundo: un radio de 2000 bloques, 62 500 chunks, tarda 31 segundos con un uso máximo de memoria de 764 MB. Va tan rápido como Calcite genera chunks, así que escala con más núcleos. `chunk-workers` en calcite.properties ajusta cuántos hilos generan chunks.
 

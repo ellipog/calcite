@@ -6,7 +6,7 @@
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { createPortal } from 'react-dom';
+
 import { INTL_LOCALE, LOCALES, type Locale } from '@/lib/i18n/config';
 import { fill, type StoreDict } from '@/lib/i18n/store-en';
 import { STUDIO, studioPath } from '@/lib/store/config';
@@ -23,7 +23,6 @@ import {
 	isDirty,
 	linesOf,
 	listOf,
-
 	NAME_MAX,
 	refusedField,
 	revertEdits,
@@ -37,6 +36,7 @@ import {
 import { Problems, Requirement } from '../admin/shell';
 import { useStore } from '../context';
 import { WorkHead } from '../workspace';
+import { Prompt } from './parts';
 import { because, useStudio } from './shell';
 
 /** `language` names the one a wrong translation is in. */
@@ -93,33 +93,6 @@ export function TableOut({ draft }: { draft: Draft }) {
 	);
 }
 
-/** Asks before leaving a form with unsaved changes. */
-function LossPrompt({ onKeep, onDiscard }: { onKeep: () => void; onDiscard: () => void }) {
-	const { d } = useStore();
-	const s = d.studio;
-	const ref = useRef<HTMLDialogElement>(null);
-	useEffect(() => {
-		const el = ref.current;
-		el?.showModal();
-		return () => {
-			if (el?.open) el.close();
-		};
-	}, []);
-	return createPortal(
-		<dialog ref={ref} className="loss-prompt" aria-labelledby="loss-prompt" onClose={(e) => !e.currentTarget.open && onKeep()}>
-			<h3 id="loss-prompt">{s.discardPrompt}</h3>
-			<div className="row-actions">
-				<button type="button" className="btn" onClick={() => ref.current?.close()}>
-					{s.keepEditing}
-				</button>
-				<button type="button" className="action" onClick={onDiscard}>
-					{s.discard}
-				</button>
-			</div>
-		</dialog>,
-		document.querySelector<HTMLElement>('.store') ?? document.body,
-	);
-}
 
 /** While `dirty`, a click on a link to another page here calls `ask` with it instead, and leaving the site asks the browser's own question. */
 function useLeaveGuard(dirty: boolean, ask: (to: string) => void) {
@@ -155,7 +128,8 @@ const editOf = (draft: Draft): DraftEdit => ({
 	commands: draft.commands.join('\n'),
 });
 
-export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixedId?: boolean }) {
+/** `approvedPort` once a release is approved: whether it's a port. A draft of the other type can only change to it. */
+export function DraftForm({ initial, fixedId = false, approvedPort }: { initial?: Draft; fixedId?: boolean; approvedPort?: boolean }) {
 	const { d, href, locale } = useStore();
 	const s = d.studio;
 	const f = s.fields;
@@ -207,7 +181,7 @@ export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixed
 		e.preventDefault();
 		const next = { ...typed };
 		// what was typed for a port before switching to a plugin, no longer shown
-		if (!fixedId && !next.port) Object.assign(next, { upstream: '', projectPage: '', authors: [], maintainers: [], permission: '' });
+		if (!next.port) Object.assign(next, { upstream: '', projectPage: '', authors: [], maintainers: [], permission: '' });
 		const taken = fixedId ? [] : projects.map((p) => p.id);
 		const problems = draftProblems(next, CATEGORIES.map((c) => c.id), taken);
 		mark(problems);
@@ -243,15 +217,29 @@ export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixed
 			{!fixedId && <WorkHead title={s.newProject} back={[STUDIO, s.projects]} />}
 			<div className="work-columns draft">
 				<form onSubmit={submit} noValidate>
-					<fieldset className="kind">
-						<legend>{f.kind}</legend>
-						{[false, true].map((port) => (
-							<label key={String(port)} className="check">
-								<input type="radio" name="kind" checked={draft.port === port} disabled={fixedId} onChange={() => set('port', port)} />
-								{port ? d.tabs.ports : d.tabs.plugins}
-							</label>
-						))}
-					</fieldset>
+					<label className="check">
+						<input type="checkbox" name="kind" checked={draft.port} disabled={draft.port === approvedPort} onChange={(e) => set('port', e.target.checked)} />
+						{f.kind}
+					</label>
+					{draft.port && (
+						<>
+							<div className="field-pair">
+								{text('upstream', true, { placeholder: 'Teacup Transit' })}
+								{text('projectPage', true, { type: 'url', placeholder: 'https://modrinth.com/mod/...' })}
+							</div>
+							<div className="field-pair">
+								<label>
+									{f.authors} <Requirement required />
+									<input name="authors" value={authors} aria-invalid={invalid('authors')} onChange={(e) => setAuthors(e.target.value)} />
+								</label>
+								<label>
+									{f.maintainers} <Requirement required />
+									<input name="maintainers" value={maintainers ?? publisher} aria-invalid={invalid('maintainers')} onChange={(e) => setMaintainers(e.target.value)} />
+								</label>
+							</div>
+							{text('permission', true, { placeholder: 'MIT' })}
+						</>
+					)}
 					<div className="field-pair">
 						<label>
 							{f.id} <Requirement required />
@@ -278,6 +266,7 @@ export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixed
 							))}
 						</select>
 					</label>
+					{fixedId && approvedPort === undefined && <small>{s.typeFromBundle}</small>}
 					<label>
 						{f.summary} <Requirement required />
 						<small className="count">
@@ -298,25 +287,6 @@ export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixed
 						{text('license', false, { placeholder: 'MIT' })}
 					</div>
 					{text('calcite', true, { placeholder: '0.1.0' })}
-					{draft.port && (
-						<>
-							<div className="field-pair">
-								{text('upstream', true, { placeholder: 'Teacup Transit' })}
-								{text('projectPage', true, { type: 'url', placeholder: 'https://modrinth.com/mod/...' })}
-							</div>
-							<div className="field-pair">
-								<label>
-									{f.authors} <Requirement required />
-									<input name="authors" value={authors} aria-invalid={invalid('authors')} onChange={(e) => setAuthors(e.target.value)} />
-								</label>
-								<label>
-									{f.maintainers} <Requirement required />
-									<input name="maintainers" value={maintainers ?? publisher} aria-invalid={invalid('maintainers')} onChange={(e) => setMaintainers(e.target.value)} />
-								</label>
-							</div>
-							{text('permission', true, { placeholder: 'MIT' })}
-						</>
-					)}
 					<label>
 						{f.commands} <Requirement required={false} />
 						<textarea name="commands" rows={3} value={commands} aria-invalid={invalid('commands')} placeholder={'/home set <name>\n/home <name>'} onChange={(e) => setCommands(e.target.value)} />
@@ -368,9 +338,12 @@ export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixed
 				</form>
 				<div>{draft.revision > 0 && <TableOut draft={typed} />}</div>
 				{leaving && (
-					<LossPrompt
+					<Prompt
+						title={s.discardPrompt}
+						keep={s.keepEditing}
+						act={s.discard}
 						onKeep={() => setLeaving(null)}
-						onDiscard={() => {
+						onAct={() => {
 							setLeaving(null);
 							setEdits((e) => editsOf(currentOf(e)));
 							router.push(leaving);
