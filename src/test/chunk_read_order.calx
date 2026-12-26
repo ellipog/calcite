@@ -8,8 +8,13 @@
 ///   before every other that no reader has taken yet.
 /// - One goes too where a chunk just read says it has a structure from there, as the server's thread soon
 ///   looks at that structure's start.
+/// - Those for its starts alone do so too, but not before a save of the chunk or new registries asked for
+///   earlier, and one asked for both ways is read once.
 /// - The readers get as many as they may have before each region file that's written, and the server's
-///   thread waits for no region but the one that's being written.
+///   thread waits for no region but the one that's being written. A storage provider's batches wait as
+///   region files do, also while it still has one.
+/// - What's ready is written after a second of waits right after each other, and not in the 20 ms after one
+///   that took longer than that.
 /// - One goes before what's asked to be saved of its chunk, and before new registries.
 /// - None goes while the files are sealed, and they go on once they aren't.
 /// - They go on between the region files that are synced for the rescue journal, too.
@@ -36,7 +41,7 @@ import registry.registries.{Registries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import rig.registries.{load_vanilla}
-import server.chunk_jobs.{Ask, ChunkContext, ChunkJobs, Done, IoGenReader, IoState, Proto, Whole, Work, WorkerFence, open_io_state, step_io}
+import server.chunk_jobs.{Ask, ChunkContext, ChunkJobs, Done, HandedChunk, IoGenReader, IoState, Proto, TakesChunks, ToSaver, Whole, Work, WorkerFence, open_io_state, step_io}
 import server.link.{Link}
 import server.log.{Entry}
 import server.play.{block_states}
@@ -49,7 +54,9 @@ import std.time.{Instant}
 import storage.chunk.{ChunkFormat, ChunkRest, PackedRest}
 import storage.region.{Compression}
 import storage.regions.{RegionStorage, encode_tag}
-import storage.store.{RecordKind, RecordStore, StoreId}
+import storage.rescue.{LiveJournal}
+import storage.store.{MUTATE_BATCH_MAX, RecordKind, RecordStore, StoreId, StoreOwners, WorldId}
+import test.storage_refused.{MemoryFactory, Provider}
 import test.support.hostile.{Rig, Vanilla, load_vanilla_data, named, one_player, open_server_on, packet, stopped}
 import world.chunk.{BlockStates, Chunk}
 import world.pos.{ChunkPos}
@@ -73,10 +80,24 @@ impl Readers {
         let dir = temp_dir()!
         let regions = join(dir, "region")
         make_dir_all(regions)!
+        return Readers.of(RecordStore.anvil(StoreId.of_folder(regions.copy()), RecordKind.Chunk, regions, synced), dir)
+    }
+
+    fn of(store: own RecordStore, dir: own String) -> Readers {
         let net = Net.new()!
-        let store = RecordStore.anvil(StoreId.of_folder(regions.copy()), RecordKind.Chunk, regions, synced)
         let (state, asks, to_asks, work, saves, done, gen) = open_io_state(store, net.waker()!)
         return Readers { net: net, asks: asks, to_asks: to_asks, work: work, saves: saves, done: done, gen: gen, state: state, dir: dir }
+    }
+
+    // One whose chunks a storage provider keeps.
+    fn provided() -> Readers {
+        let dir = temp_dir()!
+        let id = WorldId.mint()
+        var owners = StoreOwners.new()
+        var stores = owners.open_pinned(join(dir, "world"), id, "minecraft:overworld", MemoryFactory { provider: Provider.new(), by_section: false }, LiveJournal.new("world", id.to_string()))!
+        let store = stores.take(RecordKind.Chunk) ?? panic("no chunk store")
+        _ = stores.drain_rest()
+        return Readers.of(store, dir)
     }
 
     // One whose readers have sixteen reads out, the chunks at x 0 to 15 for their starts, and which
@@ -260,6 +281,167 @@ fn go_on_between_regions_written() {
     r.ask(Ask.ProtoNow(at(201), now.sender()))
     check(r.stepped(), "n201", "and for this one's starts")
     assert(r.state.writes.len() == 2, "{r.state.writes.len()} regions left while the server's thread waited")
+    r.finish()
+}
+
+// As for the points of interest about a portal.
+fn goes_first_for_its_starts_too() {
+    var r = Readers.new()
+    r.ask(Ask.ChunkWait([at(31).pack(), at(32).pack(), at(33).pack(), at(36).pack()]))
+    r.whole(30)
+    r.save(31)
+    r.whole(34)
+    r.starts(31)
+    r.starts(32)
+    r.ask(Ask.Trim)
+    r.whole(35)
+    r.starts(33)
+    check(r.stepped(), "s32", "before one asked for earlier")
+    check(r.stepped(), "r30", "none may go before the rest")
+    check(r.stepped(), "", "the save goes before the read")
+    check(r.stepped(), "", "the read waits for the save to be encoded")
+    check(r.stepped(), "r34", "one it went before")
+    check(r.stepped(), "", "none goes before what all wait for")
+    check(r.stepped(), "s33", "after that")
+    r.whole(37)
+    check(r.stepped(), "r35", "none is asked for")
+    r.starts(36)
+    check(r.stepped(), "s36", "one asked for after that")
+    r.ask(Ask.Saved(at(31), 1, 0, none))
+    check(r.handed(), "s31 r37", "once the save is encoded")
+    r.finish()
+}
+
+fn asked_both_ways_is_read_once() {
+    var r = Readers.new()
+    for x in 50..53 { r.state.write(at(x), some([0, 0, 0, 5, 2, 1, 2, 3, 4])) }
+    r.ask(Ask.ChunkWait([at(50).pack(), at(51).pack(), at(52).pack()]))
+    r.whole(40)
+    r.starts(50)
+    r.whole(50)
+    r.whole(51)
+    r.starts(51)
+    r.starts(52)
+    r.save(52)
+    r.whole(52)
+    check(r.handed(), "b50 b51 s52 r40", "but for one saved between")
+    r.ask(Ask.Saved(at(52), 1, 0, some([0, 0, 0, 5, 2, 1, 2, 3, 4])))
+    check(r.handed(), "r52", "once that's encoded")
+    r.finish()
+}
+
+struct Keeps {
+    batches: Sender<usize>
+}
+
+impl TakesChunks for Keeps {
+    fn take_chunks(mut self, chunks: own List<HandedChunk>, now: bool) { self.batches.send(chunks.len()) }
+}
+
+fn saved_at(pos: ChunkPos) -> List<u8> {
+    return encode_tag(parse_compound("\{DataVersion: {DATA_VERSION}, xPos: {pos.x}, zPos: {pos.z}, status: \"minecraft:full\"\}")!, Compression.Deflate)
+}
+
+// It writes a batch itself, or has it handed over and not answered yet.
+fn a_providers_batches_wait_too() {
+    for away in [false, true] {
+        let how = if away { "handed over" } else { "written" }
+        var r = Readers.provided()
+        let batches = Receiver<usize>()
+        if away { r.ask(Ask.HandOver(some(ToSaver.of(Keeps { batches: batches.sender() })))) }
+        r.ask(Ask.ChunkWait([at(200).pack()]))
+        r.untaken()
+        r.state.write(at(1), some(saved_at(at(1))))
+        r.untaken()
+        assert(r.state.writes.len() == 1, "a batch was {how} while the server's thread waits")
+        unsafe { sleep(1050000000) }
+        r.untaken()
+        assert(r.state.writes.is_empty(), "no batch was {how} after a second")
+        r.ask(Ask.ChunkWait([]))
+        r.ask(Ask.ChunkWait([at(201).pack()]))
+        r.untaken()
+        r.state.write(at(2), some(saved_at(at(2))))
+        unsafe { sleep(50000000) }
+        r.untaken()
+        assert(r.state.writes.len() == 1, "a batch was {how} in the next wait")
+        // What waited as one was written goes before the next.
+        r.ask(Ask.ChunkWait([]))
+        r.untaken()
+        unsafe { sleep(25000000) }
+        r.untaken()
+        for x in 100..165 { r.whole(x) }
+        _ = r.handed()
+        for x in 0..i32.wrap(MUTATE_BATCH_MAX) + 1 {
+            let pos = ChunkPos { x: x, z: 5 }
+            r.state.write(pos, some(saved_at(pos)))
+        }
+        unsafe { sleep(1050000000) }
+        r.whole(165)
+        _ = r.stepped()
+        assert(r.state.writes.len() == 1, "{r.state.writes.len()} saves left after a batch was {how}")
+        _ = r.stepped()
+        assert(r.state.writes.len() == 1, "a second batch was {how} before what was asked meanwhile")
+        _ = r.stepped()
+        assert(r.state.writes.is_empty(), "the second batch wasn't {how} after it")
+        r.finish()
+    }
+}
+
+// Nothing was ready in it, so none was written.
+fn no_region_goes_right_after_a_long_wait() {
+    var r = Readers.new()
+    r.ask(Ask.ChunkWait([at(200).pack()]))
+    r.untaken()
+    unsafe { sleep(1050000000) }
+    r.state.write(at(32), some([0, 0, 0, 5, 2, 1, 2, 3, 4]))
+    r.ask(Ask.ChunkWait([]))
+    r.untaken()
+    assert(r.state.writes.len() == 1, "a region was written right after a long wait")
+    unsafe { sleep(25000000) }
+    r.untaken()
+    assert(r.state.writes.is_empty(), "the region wasn't written later")
+    r.finish()
+}
+
+// Were each to begin a new second, none would be written till they end.
+fn a_region_goes_in_a_row_of_waits() {
+    var r = Readers.new()
+    for x in 1..3 { r.state.write(at(x * 32), some([0, 0, 0, 5, 2, 1, 2, 3, 4])) }
+    let began = unsafe { Instant.now() }
+    for x in 200..215 {
+        r.ask(Ask.ChunkWait([at(x).pack()]))
+        r.untaken()
+        unsafe { sleep(100000000) }
+        r.untaken()
+        if unsafe { Instant.now() }.nanos_since(began) < 1000000000 {
+            assert(r.state.writes.len() == 2, "a region was written in the first second")
+        }
+        r.ask(Ask.ChunkWait([]))
+        r.untaken()
+    }
+    assert(r.state.writes.len() < 2, "no region was written in fifteen waits of 100 ms")
+    r.finish()
+}
+
+// The second ends just after a wait, and what's ready is written all at once. It isn't synced, as that alone
+// takes more than 20 ms.
+fn all_written_at_once_begins_a_second_too() {
+    var r = Readers.new(false)
+    r.state.write(at(32), some([0, 0, 0, 5, 2, 1, 2, 3, 4]))
+    let began = unsafe { Instant.now() }
+    r.ask(Ask.ChunkWait([at(200).pack()]))
+    r.untaken()
+    unsafe { sleep(990000000u64.saturating_sub(Instant.now().nanos_since(began))) }
+    r.ask(Ask.ChunkWait([]))
+    while not r.state.writes.is_empty() {
+        assert(unsafe { Instant.now() }.nanos_since(began) < 20000000000, "no region was written")
+        r.untaken()
+    }
+    r.state.write(at(64), some([0, 0, 0, 5, 2, 1, 2, 3, 4]))
+    let now = Receiver<Proto>()
+    r.ask(Ask.ProtoNow(at(201), now.sender()))
+    r.untaken()
+    assert(r.state.writes.len() == 1, "a region was written right after the next read")
     r.finish()
 }
 
@@ -734,7 +916,13 @@ pub fn main() {
     goes_before_what_no_reader_has_taken()
     goes_soon_for_a_structure()
     go_on_between_regions_written()
+    goes_first_for_its_starts_too()
+    asked_both_ways_is_read_once()
     no_region_goes_between_the_servers_waits()
+    a_providers_batches_wait_too()
+    no_region_goes_right_after_a_long_wait()
+    a_region_goes_in_a_row_of_waits()
+    all_written_at_once_begins_a_second_too()
     no_region_goes_right_after_a_read_that_wakes_it()
     go_on_between_regions_synced()
     new_registries_wait_for_them()

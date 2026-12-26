@@ -2854,6 +2854,8 @@ pub struct IoState {
     server_wait_last: u64 = 0
     saved_done: Deque<Ask> = Deque<Ask>()
     urgent_reads: OpenHashSet<i64> = OpenHashSet<i64>()
+    // Whether the inbox may have a read of one of those, so it isn't looked through for nothing.
+    urgent_asked: bool = false
     queued_holds: usize = 0
     depth_tx: Sender<IoDepth>? = none
     bulk: bool = false
@@ -2879,6 +2881,15 @@ fn is_read_ask(ask: Ask) -> bool {
     return match ask {
         Ask.Region(_) | Ask.Chunk(_, _) | Ask.Presence(_) | Ask.Peek(_) | Ask.Whole(_) | Ask.Starts(_, _) | Ask.Bits(_, _) | Ask.Proto(_, _) | Ask.ProtoNow(_, _) => true,
         _ => false,
+    }
+}
+
+// The chunk a read goes before others for where the server's thread waits for it.
+fn chunk_read_key(ask: Ask) -> i64? {
+    return match ask {
+        Ask.Chunk(pos, _) => some(chunk_key(pos.x, pos.z)),
+        Ask.Proto(pos, _) => some(chunk_key(pos.x, pos.z)),
+        _ => none,
     }
 }
 
@@ -3735,6 +3746,10 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             if not served {
                 if s.encoding.contains(key) {
                     s.held_protos.push((pos, starts))
+                } else if s.urgent_reads.contains(key) and s.asked_whole_too(key) {
+                    // The read of the whole chunk goes next, and does for both.
+                    s.later_protos.insert(key, (pos, starts))
+                    s.later_proto_order.push_last(key)
                 } else if s.reads_now(key, not s.any_later(), READS_BEFORE_PROTOS) {
                     s.read_proto(pos, starts)
                 } else {
@@ -3981,6 +3996,7 @@ impl IoState {
         self.note_server_wait()
         self.urgent_reads.clear()
         for k in keys { self.urgent_reads.insert(k) }
+        self.urgent_asked = not keys.is_empty()
         if self.sealed { return }
         for k in keys { self.start_later(k) }
         self.bring_urgent_first()
@@ -4005,6 +4021,9 @@ impl IoState {
                 if let Ask.Hold(_) = other {
                     self.queued_holds += 1
                 }
+                if let key = chunk_read_key(other) {
+                    if self.urgent_reads.contains(key) { self.urgent_asked = true }
+                }
                 self.inbox.push_last(other)
             },
         }
@@ -4025,28 +4044,54 @@ impl IoState {
         })
     }
 
-    fn pop_inbox(mut self) -> Ask? {
-        if not self.urgent_reads.is_empty() and self.inbox_reads > 0 and self.inbox.len() > 1 {
-            var mutated_keys = List<i64>()
-            var found_idx: usize? = none
-            for i in 0..self.inbox.len() {
-                if is_barrier_ask(self.inbox[i]) {
-                    break
-                }
-                if let mk = mutating_ask_key(self.inbox[i]) {
-                    if self.urgent_reads.contains(mk) and not mutated_keys.contains(mk) {
-                        mutated_keys.push(mk)
-                    }
-                }
-                if let Ask.Chunk(pos, _) = self.inbox[i] {
-                    let k = chunk_key(pos.x, pos.z)
-                    if self.urgent_reads.contains(k) and not mutated_keys.contains(k) {
-                        found_idx = some(i)
-                        break
-                    }
-                }
+    // Where the next read the server's thread waits for is in the inbox, if one may go before the rest: none
+    // goes before what's asked to be saved of its chunk before it, or before a barrier. Of a chunk asked for
+    // whole and for its starts, the starts, so one read does for both.
+    fn next_urgent(mut self) -> usize? {
+        var saved = List<i64>()
+        var whole: (usize, i64)? = none
+        var blocked = false
+        for i in 0..self.inbox.len() {
+            if is_barrier_ask(self.inbox[i]) {
+                blocked = true
+                break
             }
-            if let idx = found_idx {
+            if let key = mutating_ask_key(self.inbox[i]) {
+                if self.urgent_reads.contains(key) and not saved.contains(key) { saved.push(key) }
+            }
+            let key = chunk_read_key(self.inbox[i]) else continue
+            if not self.urgent_reads.contains(key) { continue }
+            if saved.contains(key) {
+                blocked = true
+                continue
+            }
+            if let Ask.Proto(_, _) = self.inbox[i] {
+                if let (_, first) = whole {
+                    if first != key { continue }
+                }
+                return some(i)
+            }
+            if whole == none { whole = some((i, key)) }
+        }
+        if let (i, _) = whole { return some(i) }
+        self.urgent_asked = blocked
+        return none
+    }
+
+    // Whether the chunk at `key` is asked for whole in the inbox, before anything it can't go before.
+    fn asked_whole_too(self, key: i64) -> bool {
+        for i in 0..self.inbox.len() {
+            if is_barrier_ask(self.inbox[i]) or mutating_ask_key(self.inbox[i]) == some(key) { return false }
+            if let Ask.Chunk(pos, _) = self.inbox[i] {
+                if chunk_key(pos.x, pos.z) == key { return true }
+            }
+        }
+        return false
+    }
+
+    fn pop_inbox(mut self) -> Ask? {
+        if self.urgent_asked and self.inbox_reads > 0 and self.inbox.len() > 1 {
+            if let idx = self.next_urgent() {
                 if idx > 0 {
                     var skipped = List<Ask>()
                     for _ in 0..idx {
@@ -4172,17 +4217,22 @@ impl IoState {
         return self.inbox_now > 0 or (self.inbox_reads > 0 and not self.urgent_reads.is_empty())
     }
 
-    // The server's thread waits for a read, or no longer does.
+    // The server's thread waits for a read, or no longer does. A wait that used up its second with nothing
+    // written has `SERVER_WAITS_AGAIN_NS` left after it. It begins no new second, or in a row of waits each
+    // would as it ends, and nothing would be written.
     fn note_server_wait(mut self) {
         let now = self.now_ns()
+        let from = self.server_wait_from ?? now
         if self.server_wait_from == none or (self.urgent_reads.is_empty() and now - self.server_wait_last >= SERVER_WAITS_AGAIN_NS) {
             self.server_wait_from = some(now)
+        } else if not self.urgent_reads.is_empty() and now - from >= WRITE_WAIT_NS {
+            self.server_wait_from = some(now - (WRITE_WAIT_NS - SERVER_WAITS_AGAIN_NS))
         }
         self.server_wait_last = now
     }
 
     // How long what's ready isn't written yet for the reads the server's thread waits for, in nanoseconds: till
-    // `SERVER_WAITS_AGAIN_NS` after the last, but for `WRITE_WAIT_NS` at most. Once a region is written, the next
+    // `SERVER_WAITS_AGAIN_NS` after the last, but for `WRITE_WAIT_NS` at most. Once some is written, the next
     // of those reads begins that anew. 0 where writes don't wait for that, as for a flush.
     fn writes_wait_for_server(self) -> u64 {
         let from = self.server_wait_from else return 0
@@ -4705,6 +4755,7 @@ impl IoState {
             let (taken, gens) = self.writes.take_ready_batch_with_gens(MUTATE_BATCH_MAX, MUTATE_BATCH_BYTES)
             if not taken.is_empty() {
                 self.flush_batch(taken, gens)
+                self.reads_turn()
             }
             return
         }
@@ -4717,6 +4768,7 @@ impl IoState {
         }
         if not self.writes.gated() and not self.read_waiting() and self.urgent_reads.is_empty() and not self.bulk {
             self.write_out()
+            self.reads_turn()
             return
         }
         let overdue = match self.writes.waited(self.now_ns()) {
@@ -4726,9 +4778,16 @@ impl IoState {
         let (taken, gens) = self.writes.take_ready_region_with_gens(not overdue)
         if not taken.is_empty() {
             self.flush_batch(taken, gens)
-            self.asks_due = self.inbox.len() + self.deferred.len()
-            self.server_wait_from = none
+            self.reads_turn()
         }
+    }
+
+    // Some of what's ready is written: what's asked by now goes before the next, and the next read the server's
+    // thread waits for begins a new second. A provider's batch may only be with the saver yet. That doesn't
+    // matter, as nothing here waits for it.
+    fn reads_turn(mut self) {
+        self.asks_due = self.inbox.len() + self.deferred.len()
+        self.server_wait_from = none
     }
 
     fn write_out(mut self) {
