@@ -386,7 +386,7 @@ export const CLIENT_DE: ClientDict = {
 			never: 'nie',
 			seconds: '{n} s',
 			loginThrottle: 'Anmelderate begrenzen',
-			loginThrottleHint: 'Millisekunden zwischen Anmeldungen von derselben Adresse. Für einen öffentlichen Server eignen sich 4.000 ms.',
+			loginThrottleHint: 'Millisekunden zwischen Anmeldungen von derselben Adresse. Für einen öffentlichen Server eignen sich 4000 ms.',
 			dashboard: 'Konsolen-Dashboard',
 			dashboards: { off: 'aus', bottom: 'unten', top: 'oben' },
 			dashboardHelp: 'Eine feste Leiste im Terminal zeigt TPS, MSPT, Spieler, Speicher, CPU, Chunks und Laufzeit. Daneben gibst du Befehle ein. Die Leiste erscheint nur im Terminal. In Logs und Hosting-Panels bleibt sie ausgeblendet.',

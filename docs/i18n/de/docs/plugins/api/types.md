@@ -179,7 +179,7 @@ Lebensdauer eines gespeicherten Datensatzes.
 
 | Wert | Zahl | Bedeutung |
 | --- | --- | --- |
-| `saved` | 0 | Wird bei automatischen Speichervorgängen und beim Herunterfahren zusammen mit der Welt sowie im Wiederherstellungsjournal gespeichert. |
+| `saved` | 0 | Wird bei automatischen Speichervorgängen und beim Herunterfahren zusammen mit der Welt sowie im Rettungsjournal gespeichert. |
 | `session` | 1 | Bleibt auch bei Neustarts im laufenden Betrieb im Speicher, bis der zugehörige Spieler den Server verlässt, die Entität entfernt oder entladen wird, der Chunk oder die Welt entladen wird oder der Server stoppt. |
 
 ### TaskOwner

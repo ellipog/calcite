@@ -240,7 +240,7 @@ int32_t calcite_v1_world_set_pvp(uint64_t ctx, uint64_t world, uint32_t enabled)
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Die geladene Welt. |
-| `enabled` | `bool` | Ob die Funktion aktiviert ist. |
+| `enabled` | `bool` | Ob Kämpfe zwischen Spielern in dieser Welt aktiviert sind. |
 
 Gibt bei Erfolg 0 zurück.
 
@@ -259,7 +259,7 @@ int32_t calcite_v1_world_set_spawning(uint64_t ctx, uint64_t world, uint32_t ena
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Die geladene Welt. |
-| `enabled` | `bool` | Ob die Funktion aktiviert ist. |
+| `enabled` | `bool` | Ob die Regel `spawn_mobs` in dieser Welt aktiviert ist. |
 
 Gibt bei Erfolg 0 zurück.
 

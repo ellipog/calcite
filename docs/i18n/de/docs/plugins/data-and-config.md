@@ -70,7 +70,7 @@ Die Lebensdauer legst du mit einem Wert vom Typ `Lifetime` fest.
 
 | Lebensdauer | Wie lange bleibt der Datensatz erhalten? |
 | --- | --- |
-| `saved` | Bis du ihn löschst. Der Host schreibt ihn bei jedem automatischen Speichern und beim Herunterfahren neben den Weltordner. Das Wiederherstellungsjournal sorgt dafür, dass Datensatz und Welt auch nach einem Absturz denselben Stand haben. |
+| `saved` | Bis du ihn löschst. Der Host schreibt ihn bei jedem automatischen Speichern und beim Herunterfahren neben den Weltordner. Das Rettungsjournal sorgt dafür, dass Datensatz und Welt auch nach einem Absturz denselben Stand haben. |
 | `session` | Im Arbeitsspeicher, bis der Spieler sich abmeldet, die Entität verschwindet oder entladen wird, der Chunk oder die Welt entladen wird oder der Server stoppt. Bei einem Neustart im laufenden Betrieb bleibt der Datensatz erhalten. Ist die zugehörige Entität oder der Chunk noch nicht geladen, löscht der Host den Datensatz nach 30 Sekunden, falls sich daran nichts geändert hat. |
 
 Dauerhafte Datensätze liegen in `plugins-data/<id>/` neben dem Weltordner. Die Dateien im Weltordner selbst bleiben dadurch im ursprünglichen Vanilla-Format.
