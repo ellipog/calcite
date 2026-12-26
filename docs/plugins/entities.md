@@ -137,14 +137,18 @@ pub struct Brute {
 | `experience` | What a player's kill gives, up to 1,000,000 (default the base's). |
 | `name` | What it's called where a client has no translation for the type. |
 
-Beside `mob`, such a type takes `category`, `summonable`, and the base's own `template`, `width`, `height` and `eye_height`. Registering it with another key, in `mob` too, returns `bad_argument`.
+Beside `mob`, such a type takes `callbacks` (only `interact`), `category`, `summonable`, and the base's own `template`, `width`, `height` and `eye_height`. Registering it with another key, in `mob` too, returns `bad_argument`.
 
 - **What it's taken for:** its base. An iron golem attacks one made on a zombie, and a villager that one kills can turn into a zombie villager. It's in every entity type tag its base is in, and a data pack can add it to more.
 - **Selectors and predicates** go by its own type: `@e[type=zombie]` doesn't find one made on a zombie.
+- **Goals, paths and AI:** [`goal_add`, `goal_remove`, `goal_move`](providers.md#mob-goals), [`path_malus_set`](providers.md#path-costs) and claims on `"mob_ai"`, `"pathfinding"` and `"combat"` take its ID, but `"physics"` claims don't. The type has to be registered first, so list its part before theirs in your plugin. What's changed for the base doesn't change it.
+- **When a player uses it,** it does what its base does, unless its [`interact` callback](registries.md#callbacks) handles the use. One click can call it for the main hand and then for the off hand, so check `hand`.
 - **Drops** come from the loot table `<namespace>:entities/<path>` where the plugin's or the world's data pack has it, else from its base's.
 - **It stays what it is.** Water, powder snow and lightning don't turn it into another mob, it calls no reinforcements and rides no other mob as it spawns. It breeds only with its own type.
 - **Mob caps** count it in its `category` (default the base's). It doesn't spawn by itself.
 - **Clients** are shown the base, unless they know the type through their remap.
+
+Calls and claims that take its ID, and its `interact` callback, came in API 1.36.
 
 An attribute is saved with each mob, so a changed definition reaches only those made after it.
 
