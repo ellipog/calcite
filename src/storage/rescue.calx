@@ -199,7 +199,7 @@ import json.tree.{Json, parse_object}
 import nbt.tag.{Accounter, Tag}
 import plugin.storage.{FOLDER as PLUGIN_FOLDER, file_problem as plugin_file_problem}
 import protocol.ids.{DATA_VERSION}
-import server.i18n.{Locale, log_rescue_apply_failed, log_rescue_cant_let_go, log_rescue_empty, log_rescue_full, log_rescue_half_applied, log_rescue_held, log_rescue_left_out, log_rescue_level_unread, log_rescue_lost, log_rescue_matched, log_rescue_merge_failed, log_rescue_recovering, log_rescue_mkdir_failed, log_rescue_none, log_rescue_not_put_back, log_rescue_open_failed, log_rescue_other_level, log_rescue_prune_left, log_rescue_progress, log_rescue_prune_unlisted, log_rescue_putting_back, log_rescue_recovered, log_rescue_refused, log_rescue_removed_unmoved, log_rescue_retiring_changed, log_rescue_retiring_finished, log_rescue_retiring_unreadable, log_rescue_start_failed, log_rescue_too_large, log_rescue_too_large_older, log_rescue_unfinished, log_rescue_unread, log_rescue_unreadable, log_rescue_waits, log_rescue_write_failed, log_rescue_written_again, rescue_why_also, rescue_why_begun_anvil, rescue_why_begun_pinned, rescue_why_begun_unasked, rescue_why_begun_unnamed, rescue_why_begun_world, rescue_why_damaged, rescue_why_folder_unseen, rescue_why_full, rescue_why_move_unknown, rescue_why_not_file, rescue_why_not_retiring, rescue_why_other_world, rescue_why_pinned_anvil, rescue_why_record_kept, rescue_why_record_stuck, rescue_why_record_unknown, rescue_why_unread, rescue_why_unremovable, rescue_why_unsized}
+import server.i18n.{Locale, log_rescue_apply_failed, log_rescue_cant_let_go, log_rescue_empty, log_rescue_full, log_rescue_half_applied, log_rescue_held, log_rescue_left_out, log_rescue_level_unread, log_rescue_lost, log_rescue_matched, log_rescue_merge_failed, log_rescue_recovering, log_rescue_mkdir_failed, log_rescue_none, log_rescue_not_put_back, log_rescue_open_failed, log_rescue_other_level, log_rescue_prune_left, log_rescue_progress, log_rescue_prune_unlisted, log_rescue_put_back, log_rescue_putting_back, log_rescue_recovered, log_rescue_refused, log_rescue_removed_unmoved, log_rescue_retiring_changed, log_rescue_retiring_finished, log_rescue_retiring_unreadable, log_rescue_start_failed, log_rescue_too_large, log_rescue_too_large_older, log_rescue_unfinished, log_rescue_unread, log_rescue_unreadable, log_rescue_waits, log_rescue_write_failed, log_rescue_written_again, rescue_why_also, rescue_why_begun_anvil, rescue_why_begun_pinned, rescue_why_begun_unasked, rescue_why_begun_unnamed, rescue_why_begun_world, rescue_why_damaged, rescue_why_folder_unseen, rescue_why_full, rescue_why_move_unknown, rescue_why_not_file, rescue_why_not_retiring, rescue_why_other_world, rescue_why_pinned_anvil, rescue_why_record_kept, rescue_why_record_stuck, rescue_why_record_unknown, rescue_why_unread, rescue_why_unremovable, rescue_why_unsized}
 import server.log.{Entry, Log}
 import server.start_pulse.{StartPulse}
 import server.i18n.{rescue_why_changed_record, rescue_why_corrupt_revision}
@@ -5864,6 +5864,8 @@ pub struct JournalSetup {
     pub merge_from: u64 = MERGE_PIECE
     /// The most of its records that's held at once as it's written again (CAL-3206).
     pub piece: u64 = MERGE_PIECE
+    /// How long it goes on between two looks at whether its files are still there, in nanoseconds (CAL-3239).
+    pub look_every: u64 = 10000000000
 }
 
 struct SyncedFile {
@@ -6849,6 +6851,13 @@ pub struct Journal {
     tail: bool = false
     // Whether the file it writes is gone or cut short, so the next batch starts another.
     lost: bool = false
+    // Whether one of its closed files is, whose keys may have an older record in another, so its files must
+    // be written again; and when it last looked, none for the next batch to (CAL-3239).
+    short: bool = false
+    looked: Instant? = none
+    // Why the file it writes couldn't be put back at its path, till it is, and how many tries failed.
+    astray: String? = none
+    put_fails: u32 = 0
     // The number of a new file it couldn't go on in, which may be there all the same, or be after a
     // crash, or 0. A recovery would take that for newer than what's added to the one before it, so
     // nothing is: the next batch goes in one newer than both (CAL-2891).
@@ -7028,6 +7037,10 @@ impl Journal {
         // The ones before it may be all that says which `level.dat` the world has, so they aren't let go of for
         // one that doesn't (CAL-3141). Nor for one without a world, after which they go too.
         let only = older or (if let Keep.Without(_) = keep { true } else { false })
+        if let err(why) = self.stay_in_place() {
+            lines.push(Entry.error(log_rescue_start_failed(self.setup.locale, self.file_name(self.number), why)))
+            return false
+        }
         let (start, untold) = self.start_bytes(true)
         if let why = untold {
             if only {
@@ -7079,6 +7092,7 @@ impl Journal {
         self.unnamed = untold != none
         self.untold = untold != none
         self.closed = []
+        self.short = false
         self.merge_due = false
         self.shared = made.shared
         self.now_in(n, keep, made.places)
@@ -7395,6 +7409,8 @@ impl Journal {
         self.number = n
         self.tail = false
         self.lost = false
+        self.astray = none
+        self.put_fails = 0
         self.passed_by = 0
         self.name_wait = 0
         self.name_at = 0
@@ -7423,7 +7439,7 @@ impl Journal {
     // failed may be after the last one it has: that's written over first, or it would stay in the file
     // that's closed (CAL-2891).
     fn apart(self) -> bool {
-        if self.setup.prefix != SAVER or not self.may_close() { return false }
+        if self.setup.prefix != SAVER or self.short or not self.may_close() { return false }
         return self.held() > self.setup.merge_from and not self.overdue()
     }
 
@@ -7432,7 +7448,7 @@ impl Journal {
 
     /// Whether the next batch starts another file than the one it writes, as far as it knows (CAL-3049).
     pub fn starts_next(self) -> bool {
-        return self.renewed or self.lost or self.passed_by != 0 or self.file == none
+        return self.renewed or self.lost or self.short or self.passed_by != 0 or self.file == none
     }
 
     // A file that's to name the world's `level.dat` couldn't be started, so it's tried again some batches
@@ -7457,6 +7473,9 @@ impl Journal {
     fn rotate(mut self, always: bool = false) ! String {
         let empty = self.seq == 0
         if empty and not always { return }
+        if let err(why) = self.stay_in_place() {
+            fail log_rescue_start_failed(self.setup.locale, self.file_name(self.number), why)
+        }
         let n = self.last_number() + 2
         let (start, untold) = self.start_bytes(self.writing == none)
         let file = try self.make_file(n, start)
@@ -7669,14 +7688,105 @@ impl Journal {
         return true
     }
 
+    // Has the file it writes at its path, where something else may have removed it, or put another there: it's
+    // written there again from the one that's open still. Nothing's done where that's cut short, which only
+    // the next batch can make up for, or where it can't be told what's there. An entity thread's log is left
+    // alone, as a stopping server removes those while they're open (CAL-3239).
+    fn stay_in_place(mut self) ! String {
+        if self.renewed or self.lost or (self.setup.prefix != SAVER and not of_store(self.setup.prefix)) { return }
+        let name = self.current_path.copy() else return
+        let held = self.file.take() else return
+        if in_place(name, held, self.size) or not holds_all(held, self.size) {
+            self.file = some(held)
+            return
+        }
+        // Looked at again by the next batch, should this fail.
+        self.looked = none
+        let temp = "{name}.tmp"
+        let refused: String? = match self.copy_beside(held, temp) {
+            ok => none,
+            err(e) => some("{e}"),
+        }
+        if let why = refused {
+            self.file = some(held)
+            forget(temp)
+            fail self.not_put_back(why)
+        }
+        let opened = match open(name.copy()) {
+            ok(f) => f,
+            err(e) => {
+                self.file = some(held)
+                fail self.not_put_back("{e}")
+            },
+        }
+        close_quietly(held)
+        self.file = some(opened)
+        self.astray = none
+        self.put_fails = 0
+        self.syncs += 2
+        self.bytes += self.size
+        self.notes.push(Entry.warn(log_rescue_put_back(self.setup.locale, name)))
+    }
+
+    fn not_put_back(mut self, why: String) -> String {
+        self.astray = some(why.copy())
+        self.put_fails += 1
+        return why.copy()
+    }
+
+    // What's synced of `held`, in pieces, to the file `temp`, and that moved into its place.
+    fn copy_beside(self, held: File, temp: String) ! FsError {
+        try make_dir_all(self.setup.folder.copy())
+        let to = try create(temp.copy())
+        if let err(e) = copy_part(held, to, self.size, self.setup.piece.max(1)) {
+            close_quietly(to)
+            fail e
+        }
+        try to.close()
+        try rename_synced(temp.copy(), self.file_name(self.number))
+    }
+
+    // Before a batch, now and then, and at once after a file couldn't be put back: whether its files are still
+    // there (CAL-3239). The size of the open one is asked each time, as a batch after one that was cut short
+    // makes it as long as it was, with nothing in between.
+    fn look(mut self) ! String {
+        if self.lost { return }
+        self.lost = if let f = self.file { not holds_all(f, self.size) } else { false }
+        if self.lost { return }
+        let now = unsafe { Instant.now() }
+        if let last = self.looked {
+            if now.nanos_since(last) < self.setup.look_every { return }
+        }
+        if let err(why) = self.stay_in_place() {
+            if self.put_fails < PUT_MOST { fail why }
+            // There may be no room for it as long as it's open, or its name may be taken for good. What it held
+            // is let go of, and the next file starts without it.
+            if let f = self.file.take() { close_quietly(f) }
+            self.astray = none
+            self.lost = true
+            return
+        }
+        self.looked = some(now)
+        // While a full save's files are being written no file can be started for it.
+        if self.writing == none and self.closed.any(|f| not whole_file(f.path, f.size)) { self.short = true }
+    }
+
     // A file to write the next batch to. Where the one before can't be written on, or a newer one may be
     // there, a new one, with what its files still have. Files older than the first it starts are left, as
     // `open` leaves them. None is started while a full save's files are being written, as `start_file` says.
     fn ready_file(mut self, lines: mut List<Entry>) -> bool {
         if self.renewed { return self.start_file(Keep.Nothing, false, mut lines) }
-        if not self.lost and self.passed_by == 0 and (self.file != none or self.resume()) { return true }
+        if let err(why) = self.look() {
+            lines.push(Entry.error(log_rescue_write_failed(self.setup.locale, self.setup.folder.copy(), why)))
+            return false
+        }
+        if not self.lost and not self.short and self.passed_by == 0 and (self.file != none or self.resume()) { return true }
         if self.writing != none {
             lines.push(Entry.error(log_rescue_write_failed(self.setup.locale, self.setup.folder.copy(), String(NO_FILE))))
+            return false
+        }
+        if let err(why) = self.stay_in_place() {
+            lines.push(Entry.error(log_rescue_write_failed(self.setup.locale, self.setup.folder.copy(), why)))
             return false
         }
         let before = self.current_path.copy() else return self.start_file(Keep.Nothing, false, mut lines)
@@ -7827,6 +7937,12 @@ impl Journal {
         let name = self.unnamed and self.writing == none and self.may_close() and self.batches >= self.name_at
         if full or name {
             if let err(why) = self.rotate(name) {
+                // Its file is gone, so what's written now would be too.
+                if let gone = self.astray.copy() {
+                    let line = Entry.error(log_rescue_write_failed(self.setup.locale, self.setup.folder.copy(), gone))
+                    self.not_added([line], mut lines)
+                    return
+                }
                 let again = name and not self.put_off_name()
                 if full or not again { self.notes.push(Entry.warn(why)) }
             } else if full {
@@ -7893,8 +8009,18 @@ impl Journal {
         self.syncs += 1
         self.batches += 1
         self.last_ok = true
+        var said_there = List<Entry>()
+        let smaller = self.writing == none and self.held() > self.compact_at and not self.apart() and not self.own_provider()
+        let started = not smaller or self.start_file(Keep.All, true, mut said_there)
+        if let gone = self.astray.copy() {
+            // Its file was removed meanwhile, and the batch with it.
+            let line = Entry.error(log_rescue_write_failed(self.setup.locale, self.setup.folder.copy(), gone))
+            self.not_added([line], mut lines)
+            return
+        }
         self.now_added(mut lines)
-        if self.writing == none and self.held() > self.compact_at and not self.apart() and not self.own_provider() and not self.start_file(Keep.All, true, mut lines) {
+        lines.extend(said_there)
+        if not started {
             // The batch is on the disk all the same: the old files go on, and are made smaller later.
             self.compact_at = self.held() + (self.setup.max_bytes / 4).max(1)
             self.last_ok = self.file != none or self.resume()
@@ -8220,6 +8346,9 @@ const NO_FILE: str = "no file is open"
 const NAME_FIRST: u64 = 4
 const NAME_MOST: u64 = 120
 
+// After how many failed tries the file it writes isn't put back at its path any more.
+const PUT_MOST: u32 = 4
+
 // Whether `file` has its first `size` bytes, or can't be looked at just now.
 fn whole_file(file: String, size: u64) -> bool {
     return match metadata(file) {
@@ -8227,6 +8356,50 @@ fn whole_file(file: String, size: u64) -> bool {
         err(FsError.NotFound) => false,
         err(_) => true,
     }
+}
+
+// Whether `held` still has all of the first `size` bytes, or can't say.
+fn holds_all(held: File, size: u64) -> bool {
+    return match held.size() {
+        ok(n) => n >= size,
+        err(_) => true,
+    }
+}
+
+// Whether the file at the path `file` is the open one, `held`, with `size` bytes at least: as long, and
+// changed at the same time. So it is where that can't be told. Something may change it between the two
+// looks, so one that isn't is looked at twice.
+fn in_place(file: String, held: File, size: u64) -> bool {
+    for _ in 0..2 {
+        let there = match metadata(file.copy()) {
+            ok(m) => m,
+            err(FsError.NotFound) => return false,
+            // With a file where its folder was, too, nothing's there.
+            err(_) => {
+                if let ok(none) = file_kind(file.copy()) { return false }
+                return true
+            },
+        }
+        let open_one = match held.metadata() {
+            ok(m) => m,
+            err(_) => return true,
+        }
+        if there.size >= size and there.size == open_one.size and there.modified == open_one.modified { return true }
+    }
+    return false
+}
+
+// The first `size` bytes of `from` written to `to` and synced, `piece` at a time.
+fn copy_part(from: File, to: File, size: u64, piece: u64) ! FsError {
+    var at: u64 = 0
+    while at < size {
+        let n = usize.wrap((size - at).min(piece))
+        let bytes = try from.read_part(at, n)
+        if bytes.len() < n { fail FsError.NotFound }
+        try to.write_parts([(at, bytes)], false)
+        at += u64(n)
+    }
+    try to.sync()
 }
 
 /// Every journal in `folder` removed, the entity threads' logs too: a clean stop's, once they've

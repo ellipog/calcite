@@ -11,7 +11,7 @@ import { STORE_ZH } from '@/lib/i18n/store-zh';
 import { Release } from '@/components/store/admin/reviews';
 import { AdminContext } from '@/components/store/admin/shell';
 import { INDEX } from '@/lib/store/fixtures/index';
-import { api, ApiError, decideMedia, DEFAULT_EVENTS, deliveryStatus, EVENT_TYPES, eventLabel, eventLines, eventProblems, move, pendingMedia, problemLines, revoke, shelfProblems, signInTo, takeDown, formatTimestamp, type ReleaseDetails } from './admin';
+import { api, ApiError, decide, decideMedia, DEFAULT_EVENTS, deliveryStatus, EVENT_TYPES, eventLabel, eventLines, eventProblems, move, pendingMedia, problemLines, revoke, shelfProblems, signInTo, takeDown, formatTimestamp, type ReleaseDetails } from './admin';
 import type { Shelf, StoreEvent } from './listing';
 
 const title = (t: string) => ({ en: t, zh: t, ja: t, es: t, pt: t });
@@ -49,6 +49,17 @@ test('pending media pages and review decisions use the admin API', async () => {
 	assert.equal(requests[2][0], `/api/v1/admin/media/${media.sha256}`);
 	assert.equal(new Headers(requests[2][1].headers).get('X-Form-Token'), 'token');
 	assert.deepEqual(JSON.parse(requests[2][1].body as string), { id: 'example', decision: 'reject', reason: 'Wrong clip' });
+});
+
+test('a decision says whose upload it was and when it was sent, as shown', async () => {
+	const sent: [string, RequestInit][] = [];
+	globalThis.fetch = (async (url: string, init: RequestInit) => {
+		sent.push([url, init]);
+		return Response.json({ changed: true });
+	}) as typeof fetch;
+	await decide('token', { sha256: 'abc', publisher: { provider: 'github', account_id: '1', login: 'someone' }, staged_at: 50 }, { decision: 'approve' });
+	assert.equal(sent[0][0], '/api/v1/admin/reviews/abc');
+	assert.deepEqual(JSON.parse(sent[0][1].body as string), { decision: 'approve', publisher: { provider: 'github', account_id: '1' }, staged_at: 50 });
 });
 
 const shelf = (over: Partial<Shelf> = {}): Shelf => ({ id: 'plugins-top', tab: 'plugins', title: title('Top'), items: ['a', 'b'], ranked: true, ...over });
