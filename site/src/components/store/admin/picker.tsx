@@ -151,6 +151,10 @@ export function Picker({ items, ranked, all, invalid, onChange }: { items: strin
 	useEffect(() => {
 		list.current?.children[active]?.scrollIntoView({ block: 'nearest' });
 	}, [active]);
+	// The whole list comes into view as it opens, clear of the save bar.
+	useEffect(() => {
+		if (show) list.current?.scrollIntoView({ block: 'nearest' });
+	}, [show]);
 
 	function close() {
 		setOpen(false);

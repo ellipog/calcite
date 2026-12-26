@@ -247,7 +247,7 @@ export interface AdminDict {
 	ranked: string;
 	remove: string;
 	save: string;
-	shelvesSaved: string;
+	saved: string;
 	event: string;
 	addEvent: string;
 	removeEvent: string;
@@ -695,8 +695,8 @@ export const STORE_EN: StoreDict = {
 		removeShelf: 'Remove shelf',
 		ranked: 'Ranked',
 		remove: 'Remove {name}',
-		save: 'Save shelves',
-		shelvesSaved: 'Shelves saved',
+		save: 'Save',
+		saved: 'Saved',
 		event: 'Event',
 		addEvent: 'Add event',
 		removeEvent: 'Remove event',

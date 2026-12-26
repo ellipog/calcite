@@ -104,6 +104,15 @@ const WORDS: Record<Locale, Words> = {
 		shares: (phases) => ` ${list(phases, ' · ')}.`,
 		slowest: (ms) => ` Tregeste tick tok ${ms} ms.`,
 	},
+	de: {
+		comma: ', ',
+		title: (tps, mean) => `Profil · ${tps} TPS, ${mean} ms pro Tick`,
+		ticks: (count, n) => (count === 1 ? '1 Tick' : `${n} Ticks`),
+		players: (_, n) => `${n} Spieler`,
+		head: (length, players, version) => `${length}${version && ` in ${version}`} · ${players}.`,
+		shares: (phases) => ` ${list(phases, ' · ')}.`,
+		slowest: (ms) => ` Langsamster Tick: ${ms} ms.`,
+	},
 	sv: {
 		comma: ', ',
 		title: (tps, mean) => `Profil · ${tps} TPS, ${mean} ms per tick`,

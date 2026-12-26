@@ -6,6 +6,7 @@ import { CLIENT_ES } from './client-es';
 import { CLIENT_PT } from './client-pt';
 import { CLIENT_NB } from './client-nb';
 import { CLIENT_SV } from './client-sv';
+import { CLIENT_DE } from './client-de';
 
 const DICTS: Record<Locale, ClientDict> = {
 	en: CLIENT_EN,
@@ -15,6 +16,7 @@ const DICTS: Record<Locale, ClientDict> = {
 	pt: CLIENT_PT,
 	nb: CLIENT_NB,
 	sv: CLIENT_SV,
+	de: CLIENT_DE,
 };
 
 /** Returns only the active locale's client strings so the browser never receives other languages. */

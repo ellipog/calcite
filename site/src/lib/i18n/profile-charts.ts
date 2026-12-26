@@ -17,6 +17,20 @@ const PHASES_NB: PhaseLabels = {
 	other: { label: 'Annet', short: 'Annet' },
 };
 
+const PHASES_DE: PhaseLabels = {
+	entities: { label: 'Entitäten', short: 'Entitäten' },
+	block_entities: { label: 'Blockentitäten', short: 'Blockent.' },
+	chunks: { label: 'Chunk-Ticks', short: 'Chunks' },
+	block_ticks: { label: 'Block- und Flüssigkeits-Ticks', short: 'Blöcke' },
+	block_events: { label: 'Blockereignisse', short: 'Ereignisse' },
+	functions: { label: 'Datenpaketfunktionen', short: 'Funktionen' },
+	network: { label: 'Netzwerk und Pakete', short: 'Netzwerk' },
+	persistence: { label: 'Speichern und Journal', short: 'Speichern' },
+	scheduled: { label: 'Geplante Aufgaben', short: 'Aufgaben' },
+	between: { label: 'Zwischen den Ticks', short: 'Dazwischen' },
+	other: { label: 'Sonstiges', short: 'Sonstiges' },
+};
+
 const PHASES_SV: PhaseLabels = {
 	entities: { label: 'Entiteter', short: 'Entiteter' },
 	block_entities: { label: 'Blockentiteter', short: 'Blockent.' },
@@ -87,7 +101,7 @@ const PHASES_ZH: PhaseLabels = {
 	other: { label: '其他', short: '其他' },
 };
 
-const PHASES: Record<Locale, PhaseLabels> = { en: PHASE_META, zh: PHASES_ZH, ja: PHASES_JA, es: PHASES_ES, pt: PHASES_PT, nb: PHASES_NB, sv: PHASES_SV };
+const PHASES: Record<Locale, PhaseLabels> = { en: PHASE_META, zh: PHASES_ZH, ja: PHASES_JA, es: PHASES_ES, pt: PHASES_PT, nb: PHASES_NB, sv: PHASES_SV, de: PHASES_DE };
 
 export function profilePhases(locale: Locale): PhaseLabels {
 	return PHASES[locale];
@@ -224,6 +238,72 @@ const NB: ChartText = {
 	total: 'Totalt',
 	inactive: 'Ingenting fikk en tick her.',
 	copyTp: 'Kopier /tp',
+	copied: 'Kopiert',
+};
+
+const DE: ChartText = {
+	emptyTimeline: 'Dieses Profil enthält keine Zeitachse für einzelne Ticks.',
+	ticks: 'Ticks',
+	mean: 'Mittelwert',
+	max: 'Max.',
+	overBudget: 'Über dem Budget',
+	allPhases: 'Alle Phasen',
+	worstTick: 'Langsamster Tick',
+	resetZoom: 'Zoom zurücksetzen',
+	timeline: 'Zeitachse mit {n} Ticks. Mit den Pfeiltasten wechselst du zwischen den Ticks, mit der Eingabetaste zoomst du hinein und mit Escape heraus.',
+	overMs: 'über {ms} ms',
+	over: 'über',
+	save: 'Speichern',
+	tick: 'Tick',
+	tickCount: '{n} Ticks',
+	msSlowest: 'ms beim langsamsten Tick',
+	slowest: 'Am langsamsten',
+	ofBudget: '{pct} des Budgets',
+	meanOfThese: 'Mittelwert der Auswahl',
+	spike: 'Lag-Spitze',
+	autosave: 'Automatisches Speichern',
+	journal: 'Journal',
+	showPhase: 'Einzelne Phase anzeigen',
+	collapse: 'Einklappen',
+	expand: 'Ausklappen',
+	scope: 'Bereich',
+	find: 'Aufruf suchen',
+	placeholder: 'Aufruf suchen',
+	view: 'Ansicht',
+	both: 'Beide',
+	flame: 'Flammendiagramm',
+	tree: 'Aufrufbaum',
+	noMatch: 'Kein passender Aufruf gefunden.',
+	frame: 'Aufruf',
+	frames: 'Aufrufe',
+	msTick: 'ms pro Tick',
+	msColumn: 'ms / Tick',
+	ofTick: '{pct} der Tick-Dauer',
+	ownTime: 'Eigenzeit',
+	none: 'keine',
+	upTo: 'bis zu',
+	ofScope: 'Anteil am Bereich',
+	callsTick: 'Aufrufe pro Tick',
+	share: 'Anteil an der Tick-Dauer',
+	ofParent: 'Anteil am übergeordneten Aufruf',
+	ownMs: 'Eigenzeit (ms)',
+	calls: 'Aufrufe / Tick',
+	emptyMap: 'Dieses Profil enthält keine Chunk-Daten.',
+	dimension: 'Dimension',
+	measure: 'Messgröße',
+	tickTime: 'Tick-Dauer',
+	entities: 'Entitäten',
+	chunk: 'Chunk',
+	blockEntities: 'Blockentitäten',
+	shortBlockEntities: 'Blockent.',
+	map: 'Chunk-Karte von {dim}, X von {minX} bis {maxX}, Z von {minZ} bis {maxZ}. Mit den Pfeiltasten bewegst du den Cursor.',
+	scale: '1 Feld = 1 Chunk, Norden oben',
+	outside: '{n} weitere außerhalb der Karte (in der Liste)',
+	selected: 'Chunk unter dem Cursor',
+	blocks: 'Blöcke',
+	total: 'Gesamt',
+	inactive: 'Hier wurde nichts aktualisiert.',
+	copyTp: '/tp kopieren',
 	copied: 'Kopiert',
 };
 
@@ -557,7 +637,7 @@ const ZH: ChartText = {
 	copied: '已复制',
 };
 
-const LABELS: Record<Locale, ChartText> = { en: EN, zh: ZH, ja: JA, es: ES, pt: PT, nb: NB, sv: SV };
+const LABELS: Record<Locale, ChartText> = { en: EN, zh: ZH, ja: JA, es: ES, pt: PT, nb: NB, sv: SV, de: DE };
 
 // The charts redraw on every pointer move. Reuse the formatters across frames and tooltip updates.
 function chartFormats(locale: Locale) {
