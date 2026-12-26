@@ -50,6 +50,10 @@ const LONGEST_WAIT: i64 = 60
 
 /// How a version ends whose file its author can put another in the place of, and what says which there is now.
 const SNAPSHOT: str = "-SNAPSHOT"
+/// The repository that builds each library from its author's own.
+pub const JITPACK: str = "https://jitpack.io"
+/// The most of a licence's text.
+const MOST_LICENCE: usize = 262144
 const METADATA: str = "maven-metadata.xml"
 
 /// One version of a library.
@@ -108,9 +112,42 @@ fn is_name(text: String) -> bool {
     return not text.is_empty() and text.len() <= 200 and not text.contains("..") and not text.starts_with(".") and text.to_bytes().all(|b| (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'.' or b == b'_' or b == b'-' or b == b'+')
 }
 
+/// Where a library is built from: its author, the page of the repository, and where the files of that version are.
+pub struct Home {
+    pub author: String
+    pub page: String
+    pub files: String
+}
+
 impl Artifact {
+    /// Where it's built from, if it's named the way JitPack names one: `com.github.USER:REPOSITORY`, or
+    /// `com.github.USER.REPOSITORY:PART` where a repository has several.
+    pub fn home(self) -> Home? {
+        let parts = self.group.split(".")
+        if parts.len() < 3 {
+            return none
+        }
+        let author = parts[2].copy()
+        let repository = if parts.len() == 3 { self.name.copy() } else { parts[3..].join(".") }
+        // One of a branch is named after it.
+        let version = self.version.trim_suffix(SNAPSHOT)
+        let (page, files) = match "{parts[0]}.{parts[1]}" {
+            "com.github" => ("https://github.com/{author}/{repository}", "https://raw.githubusercontent.com/{author}/{repository}/{version}"),
+            "org.codeberg" => ("https://codeberg.org/{author}/{repository}", "https://codeberg.org/{author}/{repository}/raw/{version}"),
+            "com.gitlab" => ("https://gitlab.com/{author}/{repository}", "https://gitlab.com/{author}/{repository}/-/raw/{version}"),
+            "org.bitbucket" => ("https://bitbucket.org/{author}/{repository}", "https://bitbucket.org/{author}/{repository}/raw/{version}"),
+            _ => return none,
+        }
+        return some(Home { author: author, page: page, files: files })
+    }
+
     /// Where its source is, in the repository `host` or on Maven Central if that's nothing.
     pub fn source(self, host: String) -> String {
+        if host == JITPACK {
+            if let h = self.home() {
+                return "{h.page}, version {self.version}"
+            }
+        }
         return "{if host.is_empty() { String(CENTRAL) } else { host.copy() }}/{self.folder()}/{self.name}-{self.version}-sources.jar"
     }
 
@@ -331,8 +368,32 @@ impl Store {
 
     /// Whether `a` only says what it needs, and has no jar anywhere.
     pub fn has_no_jar(mut self, a: Artifact) -> bool {
+        if not a.classifier.is_empty() {
+            return false
+        }
         let ok(doc) = self.pom(a) else return false
         return text_of(doc, "packaging") == "pom"
+    }
+
+    /// The text of the file `name` in the repository `a` is built from, whose files are at `files`.
+    pub fn beside(mut self, a: Artifact, name: String, files: String) -> String ! Error {
+        let at = self.place(a, "source-{name}", JITPACK)
+        var bytes: List<u8> = []
+        if let had = kept(at, []) {
+            bytes = had
+        } else if self.is_offline or self.folder.is_empty() {
+            fail "{a.shown()}: its {name} isn't in {self.folder}, {NOT_ASKED}"
+        } else {
+            bytes = try self.fetched("{files}/{name}", JITPACK, "{a.folder()}/source-{name}", MOST_LICENCE)
+            _ = try self.keep(at, bytes)
+        }
+        let text = String.from_utf8(bytes) else fail "{a.shown()}: its {name} isn't UTF-8"
+        return text
+    }
+
+    /// Whether that file is here already.
+    pub fn has_beside(self, a: Artifact, name: String) -> bool {
+        return kept(self.place(a, "source-{name}", JITPACK), []) != none
     }
 
     // The build of the snapshot `a` that `host` has now, or nothing if it has it under its plain name. It's in a file
@@ -705,8 +766,9 @@ impl Store {
                 seen.insert(a.key())
                 m = try self.model(a, 0)
             }
-            // One that's only a POM brings others, and has no jar.
-            if m.packaging != "pom" {
+            // One that's only a POM brings others, and has no jar. Its other files can still be jars, and one that's
+            // asked for by its classifier is.
+            if m.packaging != "pom" or not a.classifier.is_empty() {
                 out.push(Resolved { artifact: a.copy(), licences: m.licences.copy(), about: m.about() })
             }
             for d in m.dependencies {
@@ -1014,4 +1076,18 @@ fn maven_central_is_asked_first_and_once() {
     assert(store.places() == ["https://repo1.maven.org/maven2", "https://repo.example.org/releases"], "{store.places()}")
     let b = Artifact { group: "a.b", name: "c", version: "1", classifier: "natives" }
     assert(b.address("https://repo.example.org/releases") == "https://repo.example.org/releases/a/b/c/1/c-1-natives.jar", "{b.address("https://repo.example.org/releases")}")
+}
+
+@test
+fn a_jar_beside_a_pom_alone_is_got_by_its_classifier() {
+    let doc = parse_xml("<project><packaging>pom</packaging></project>")!
+    var store = store_at("build/no-such-library-cache").for_downloads([CENTRAL], true)
+    let beside = artifact("org.free:tool:jar:all:1")!
+    let alone = artifact("org.free:other:1")!
+    store.poms.insert(beside.shown(), doc.copy())
+    store.poms.insert(alone.shown(), doc.copy())
+    var lost: List<Artifact> = []
+    let got = store.resolve([beside.copy(), alone.copy()], mut lost)!.map(|r| r.artifact.shown())
+    assert(got == [beside.shown()] and lost.is_empty(), "{got}")
+    assert(store.has_no_jar(alone) and not store.has_no_jar(beside), "only the one without a classifier has none")
 }
