@@ -1,6 +1,6 @@
 ---
 title: Hendelser
-description: Alle hendelser i calcite_v1, kontekstene håndtererne kjører i, og feltene i hver hendelse.
+description: Alle hendelser en plugin kan håndtere, for eksempel at en spiller blir med eller en blokk knuses, med feltene og om de kan avbrytes.
 ---
 
 # Hendelser
@@ -944,7 +944,7 @@ Før spillerens blokkbrudd simuleres, med data fra blokkentiteten. Krever `actio
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
-| `record` | `nbt` | nei | En skrivebeskyttet oppføring for handlingen. Feltene er beskrevet i hendelsesveiledningen. |
+| `record` | `nbt` | nei | En skrivebeskyttet oppføring for handlingen. Feltene er beskrevet i hendelsesguiden. |
 
 ## block_break_committed
 
@@ -957,7 +957,7 @@ Etter at en spiller fjerner en blokk. Krever `action_audit`. Oppføringen beskri
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
-| `record` | `nbt` | nei | En skrivebeskyttet oppføring for handlingen. Feltene er beskrevet i hendelsesveiledningen. |
+| `record` | `nbt` | nei | En skrivebeskyttet oppføring for handlingen. Feltene er beskrevet i hendelsesguiden. |
 
 ## item_pickup_committed
 
@@ -970,7 +970,7 @@ Etter at en spiller plukker opp items og inventaret endres, også ved delvis opp
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
-| `record` | `nbt` | nei | En skrivebeskyttet oppføring for handlingen. Feltene er beskrevet i hendelsesveiledningen. |
+| `record` | `nbt` | nei | En skrivebeskyttet oppføring for handlingen. Feltene er beskrevet i hendelsesguiden. |
 
 ## world_restore_result
 
@@ -984,7 +984,7 @@ Resultatet av `world_restore`. Bare pluginen som sendte forespørselen, får res
 | --- | --- | --- | --- |
 | `request` | `i64` | nei | Forespørselsnummeret. |
 | `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
-| `record` | `nbt` | nei | Utfallet, planens `key` og eventuelle konflikter. Feltene er beskrevet i veiledningen for verdener og blokker. |
+| `record` | `nbt` | nei | Utfallet, planens `key` og eventuelle konflikter. Feltene er beskrevet i guiden for verdener og blokker. |
 
 ## brew
 
@@ -1104,7 +1104,7 @@ Spillerens endelige utstyr ved synkronisering av plugins. Første observasjon, r
 
 ## player_action
 
-Fullført spillerhandling som ikke kan avbrytes. Valgfrie felt gjelder bare denne handlingen.
+Fullført spillerhandling som ikke kan avbrytes. Valgfrie felt gjelder bare denne handlingen. En mål-ID gjelder bare i denne verdenen da handlingen skjedde, og er aldri en varig referanse.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -1114,15 +1114,15 @@ Fullført spillerhandling som ikke kan avbrytes. Valgfrie felt gjelder bare denn
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren som handlet. |
 | `world` | [`handle:world`](README.md#handles) | nei | Verdenen der handlingen skjedde. |
-| `action` | `str` | nei | Handlingsnøkkel. Se hendelsesveiledningen. |
-| `tick` | `i64` | nei | Servertikk for handlingen. |
+| `action` | `str` | nei | Handlingsnøkkel. Se hendelsesguiden. |
+| `tick` | `i64` | nei | Server-tick for handlingen. |
 | `x` | `f64` | nei | Spillerens x-koordinat. |
 | `y` | `f64` | nei | Spillerens y-koordinat. |
 | `z` | `f64` | nei | Spillerens z-koordinat. |
-| `target` | `i32` | nei | Midlertidig ID for enheten i denne verdenen, ikke en varig referanse. Valgfritt. |
-| `item` | `str` | nei | Registernøkkel for gjenstanden. Valgfritt. |
+| `target` | `i32` | nei | Midlertidig ID for entiteten i denne verdenen, ikke en varig referanse. Valgfritt. |
+| `item` | `str` | nei | Registernøkkel for itemet. Valgfritt. |
 | `weapon` | `str` | nei | Registernøkkelen til buen eller armbrøsten som skjøt prosjektilet, hvis kjent. Valgfritt. |
-| `slot` | `str` | nei | Utstyrsplassen til den reparerte gjenstanden. Valgfritt. |
+| `slot` | `str` | nei | Utstyrsplassen til det reparerte itemet. Valgfritt. |
 | `amount` | `i32` | nei | Antall gjenopprettede holdbarhetspoeng. Valgfritt. |
 | `block` | `block_pos` | nei | Målblokken, hvis handlingen har en. Valgfritt. |
 
@@ -1142,8 +1142,8 @@ Hovedblokken er plassert og oppdatert. Bruk block_place for å avbryte før plas
 | `state` | `u32` | nei | Tilstands-ID etter plassering. |
 | `against` | `block_pos` | nei | Blokken spilleren klikket på. |
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som ble brukt. |
-| `item` | `str` | nei | Registernøkkelen til den opprinnelige gjenstanden. |
-| `tick` | `i64` | nei | Servertikk for handlingen. |
+| `item` | `str` | nei | Registernøkkelen til det opprinnelige itemet. |
+| `tick` | `i64` | nei | Server-tick for handlingen. |
 
 ## piston_committed
 
@@ -1192,7 +1192,7 @@ En spiller er i andre merkede bokser fra denne pluginens egen `world_guards_set`
 
 ## player_experience_gain
 
-En spiller er i ferd med å få erfaring fra en kule eller fra en blokk høstet med `instant_xp`, etter at Reparasjon har tatt sin del. Avbrytes den, får spilleren ingenting, men kulen brukes opp likevel. Kommandoer, fremskritt og pluginer utløser den ikke.
+En spiller er i ferd med å få erfaring fra en kule eller fra en blokk høstet med `instant_xp`, etter at Mending har tatt sin del. Avbrytes den, får spilleren ingenting, men kulen brukes opp likevel. Kommandoer, advancements og plugins utløser den ikke.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -1206,7 +1206,7 @@ En spiller er i ferd med å få erfaring fra en kule eller fra en blokk høstet 
 
 ## player_level_change
 
-Nivået til en spiller er ikke lenger det pluginene sist kjente til, uansett årsak: erfaring, fortrylling, en ambolt, en kommando, en plugin eller gjenoppstandelse uten det. Leveres ved neste plugin-barriere, med endringer i mellomtiden slått sammen til én. Å bli med på serveren utløser den ikke.
+Nivået til en spiller er ikke lenger det pluginene sist kjente til, uansett årsak: erfaring, enchanting, en ambolt, en kommando, en plugin eller gjenoppstandelse uten det. Leveres ved neste plugin-barriere, med endringer i mellomtiden slått sammen til én. Å bli med på serveren utløser den ikke.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |

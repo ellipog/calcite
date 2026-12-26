@@ -1,7 +1,7 @@
 import type { StoreDict } from './store-en';
 
 export const STORE_JA: StoreDict = {
-	meta: { title: 'プラグインストア', description: 'Calcite サーバー向けのプラグインと Mod 移植。' },
+	meta: { title: 'プラグインストア', description: 'Calcite サーバー向けのプラグインと Mod 移植。', ports: 'Calcite サーバーで動くように移植された Minecraft の Mod。各ページに元の Mod と作者を記載しています。' },
 	tabs: { plugins: 'プラグイン', ports: 'Mod 移植', label: 'ディレクトリの区分' },
 	creators: { empty: '公開済みの作品があるクリエイターはまだいません', noProjects: '公開済みのプラグインはまだありません', title: 'クリエイター', project: '1 件のプロジェクト', projects: '{n} 件のプロジェクト', downloads: 'ダウンロード', website: 'ウェブサイト', discord: 'Discord', x: 'X', unnamed: 'クリエイター', verified: '認証済み', verify: '認証する', unverify: '認証を外す' },
 	search: { label: '検索', plugins: 'プラグインを検索', ports: 'Mod 移植を検索', pluginsOf: '{n} 個のプラグインを検索', portsOf: '{n} 個の Mod 移植を検索', one: '{n} 件', many: '{n} 件' },

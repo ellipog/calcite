@@ -1,6 +1,6 @@
 ---
 title: Resource packs
-description: The calcite_v1 functions in the resource_pack group.
+description: Publish resource packs from a plugin, and get the address a player downloads each one from.
 ---
 
 # Resource packs

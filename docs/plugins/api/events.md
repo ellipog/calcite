@@ -1,6 +1,6 @@
 ---
 title: Events
-description: Every calcite_v1 event, the scopes its handlers run in, and its fields.
+description: Every event a plugin can handle, such as a player joining or a block breaking, with its fields and whether it can be cancelled.
 ---
 
 # Events

@@ -1,6 +1,6 @@
 ---
 title: Namespaced IDs
-description: The calcite_v1 functions in the id group.
+description: Look up blocks, items and other things by name, such as minecraft:stone, so a plugin keeps working when Minecraft's numeric IDs change.
 ---
 
 # Namespaced IDs

@@ -1,6 +1,6 @@
 ---
 title: Permisos
-description: Funciones de calcite_v1 del grupo de permisos.
+description: Registra nodos de permisos con un valor predeterminado para cada nivel de operador y comprueba si un jugador tiene uno.
 ---
 
 # Permisos

@@ -15,6 +15,7 @@ import {
 	releasePageUrl,
 	releaseVersion,
 	type Nightly,
+	type Release,
 	type ReleaseBuild,
 	type VersionLine,
 } from '@/lib/downloads';
@@ -72,6 +73,16 @@ async function fetchMetadata(url: string, fresh = false): Promise<Nightly | null
 	} catch {
 		return null;
 	}
+}
+
+/** Calcite's version: the newest release, such as `1.0.0`, or before the first one the newest nightly's
+ *  tag. Undefined when GitHub doesn't say. */
+export async function newestVersion(): Promise<string | undefined> {
+	const raw = (await fetchGithubReleases())?.filter((rel) => !rel.draft) ?? [];
+	const releases = raw.flatMap((rel) => (rel.prerelease ? [] : (/^v(\d+\.\d+\.\d+)$/.exec(rel.tag_name)?.[1] ?? [])));
+	if (releases.length > 0) return releases.sort(compareVersionsDesc)[0];
+	const nightlies = raw.map((rel) => rel.tag_name).filter((tag) => /^nightly-\d{4}-\d{2}-\d{2}$/.test(tag));
+	return nightlies.sort().at(-1);
 }
 
 async function fallbackCatalog(formatDate: (iso: string) => string): Promise<VersionLine[]> {
@@ -138,9 +149,12 @@ function nightlies(raw: GithubRelease[]): GithubRelease[] {
 		.sort((a, b) => (b.published_at ?? b.created_at).localeCompare(a.published_at ?? a.created_at));
 }
 
-export interface Release extends ReleaseBuild {
-	version: string;
-	nightly: Nightly;
+
+// The releases such as v1.0.0, the newest version first.
+function stable(raw: GithubRelease[]): GithubRelease[] {
+	return raw
+		.filter((rel) => !rel.draft && !rel.prerelease && releaseVersion(rel.tag_name) && rel.assets.some((a) => a.name === 'nightly.json'))
+		.sort((a, b) => compareVersionsDesc(a.tag_name.slice(1), b.tag_name.slice(1)));
 }
 
 // The published releases of Calcite, the newest version first; none before v1.0.0 is out. One whose
@@ -152,10 +166,7 @@ export async function fetchReleases(formatDate: (iso: string) => string = (iso) 
 		const release = latest?.tag ? asRelease(latest.tag, latest, latest.built, formatDate) : null;
 		return release ? [release] : [];
 	}
-	const listed = raw
-		.filter((rel) => !rel.draft && !rel.prerelease && releaseVersion(rel.tag_name) && rel.assets.some((a) => a.name === 'nightly.json'))
-		.sort((a, b) => compareVersionsDesc(a.tag_name.slice(1), b.tag_name.slice(1)))
-		.slice(0, MAX_RELEASES);
+	const listed = stable(raw).slice(0, MAX_RELEASES);
 	const releases = await Promise.all(
 		listed.map(async (rel) => {
 			const release = asRelease(rel.tag_name, await fetchNightlyJson(rel.tag_name), rel.published_at ?? rel.created_at, formatDate);
@@ -253,7 +264,16 @@ export async function fetchReleaseCatalog(formatDate: (iso: string) => string = 
 	return lines;
 }
 
+// The tag to serve archives of: `latest` and `nightly` are the newest nightly, `release` the newest
+// stable release, and any other tag is itself. Null is no such release, undefined that GitHub
+// didn't say.
 export async function resolveReleaseTag(tagOrAlias: string, options?: { fresh?: boolean }): Promise<string | null | undefined> {
+	if (tagOrAlias === 'release') {
+		const raw = await fetchGithubReleases(options?.fresh);
+		if (raw) return stable(raw)[0]?.tag_name ?? null;
+		const latest = (await fetchMetadata(LATEST_METADATA, options?.fresh))?.tag;
+		return latest && releaseVersion(latest) ? latest : undefined;
+	}
 	if (tagOrAlias === 'latest' || tagOrAlias === 'nightly') {
 		const raw = await fetchGithubReleases(options?.fresh);
 		if (!raw) return undefined;
@@ -264,6 +284,6 @@ export async function resolveReleaseTag(tagOrAlias: string, options?: { fresh?: 
 		}
 		return null;
 	}
-	if (!isValidReleaseTag(tagOrAlias)) return null;
+	if (!isValidReleaseTag(tagOrAlias) && !releaseVersion(tagOrAlias)) return null;
 	return tagOrAlias;
 }

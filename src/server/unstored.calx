@@ -8,11 +8,23 @@
 /// saver tells it what came of that. A save counts as stored once the provider took it, or once the
 /// store holds it as one the provider refused (D2580) or the journal couldn't have (D2576), as the store
 /// answers with it from then on.
+///
+/// One the store had no room for or couldn't take goes back to the server's thread now and then, which has
+/// it in a later batch, unless it has handed over a newer save of the chunk by then (CAL-3187).
 module server.unstored
 
-/// How many saves that nothing takes to the store any more are still read, the newest of them: those the
-/// store had no room for or couldn't take.
+/// How many saves the store didn't take are still read, the newest of them: those it had no room for or
+/// couldn't take.
 pub const LOST_MOST: usize = 4096
+
+// How many of those go back at a time, at most: one at first, and twice as many each time the store takes
+// them. How many batches go by before the next one once it took none: 5 seconds or so, and twice as long
+// each time after, up to 2 minutes, as it may be one that the provider faults on each time. And after how
+// many those that nothing came of may go again, as where the chunk couldn't be copied for a batch.
+const AGAIN_MOST: usize = 64
+const AGAIN_REST: i32 = 20
+const AGAIN_REST_MOST: i32 = 480
+const AGAIN_LOST: i32 = 120
 
 pub struct Unsaved<T> {
     pub what: T
@@ -21,21 +33,28 @@ pub struct Unsaved<T> {
     // Whether it's to be in the journal's next batch; and the number of the batch it's in, 0 before.
     ready: bool
     batch: u64 = 0
-    // Its place among all there were, and whether nothing takes it to the store any more.
+    // Its place among all there were, and whether the store didn't take it.
     at: u64
     lost: bool = false
 }
 
 pub struct Unstored<T> {
-    /// How many that nothing takes to the store any more are kept.
+    /// How many that the store didn't take are kept.
     pub most: usize = LOST_MOST
     /// Each by its chunk's key.
     pub saves: Map<i64, Unsaved<T>> = Map<i64, Unsaved<T>>()
     /// How many of them wait for the store with their chunk unloaded.
     pub waiting: usize = 0
-    // How many nothing takes there any more, and how many saves there were so far.
+    // How many the store didn't take, and how many saves there were so far.
     lost: usize = 0
     puts: u64 = 0
+    // The chunks whose saves went back, till the store has said what came of them; how many batches it's
+    // been, or how many are left till the next go back, and how many that'll be next time; and how many may.
+    again: Set<i64> = Set<i64>()
+    again_for: i32 = 0
+    again_in: i32 = 0
+    again_rest: i32 = AGAIN_REST
+    again_most: usize = 1
 }
 
 impl<T> Unstored<T> {
@@ -56,22 +75,72 @@ impl<T> Unstored<T> {
     }
 
     /// The store has those of the batches up to `batch`, except those of the chunks in `refused`, which
-    /// nothing takes there again. A save handed over since is in a later batch, and stays. Gives those
-    /// it has, which go from here.
+    /// stay. A save handed over since is in a later batch, and stays too. Gives those it has, which go
+    /// from here.
     pub fn stored(mut self, batch: u64, refused: List<i64>) -> List<(i64, T)> {
         var done = List<i64>()
         for (k, s) in self.saves {
             if s.batch > 0 and s.batch <= batch and not s.lost { done.push(k) }
         }
+        var turned_away = false
         for k in refused {
-            if self.saves.contains(k) and self.saves[k].batch > 0 and self.saves[k].batch <= batch { self.lose(k) }
+            if self.saves.contains(k) and self.saves[k].batch > 0 and self.saves[k].batch <= batch {
+                self.lose(k)
+                turned_away = turned_away or self.again.contains(k)
+                self.again.remove(k)
+            }
         }
         var out = List<(i64, T)>()
+        var taken = false
         for k in done {
             if self.saves[k].lost { continue }
+            taken = taken or self.again.contains(k)
+            self.again.remove(k)
             if let s = self.remove(k) { out.push((k, s.what)) }
         }
+        if taken {
+            self.again_most = (self.again_most * 2).min(AGAIN_MOST)
+            self.again_rest = AGAIN_REST
+        } else if turned_away {
+            self.again_most = 1
+            self.again_in = self.again_rest
+            self.again_rest = (self.again_rest * 2).min(AGAIN_REST_MOST)
+        }
         self.trim()
+        return out
+    }
+
+    /// Whether some that the store didn't take are to go back to the server's thread, which asks once for
+    /// each batch, and as often while no batch is made.
+    pub fn due_again(mut self) -> bool {
+        if self.lost == 0 { return false }
+        if not self.again.is_empty() {
+            self.again_for += 1
+            if self.again_for < AGAIN_LOST { return false }
+            self.again.clear()
+        }
+        if self.again_in > 0 {
+            self.again_in -= 1
+            return false
+        }
+        return true
+    }
+
+    /// The oldest of those the store didn't take, but for the chunks in `except`: to go to the server's
+    /// thread, for a later batch. They're still read from here.
+    pub fn go_again(mut self, except: Set<i64>) -> List<(i64, T)> {
+        var all = List<(u64, i64)>()
+        for (k, s) in self.saves {
+            if s.lost and not except.contains(k) { all.push((s.at, k)) }
+        }
+        all.sort()
+        var out = List<(i64, T)>()
+        for (_, k) in all {
+            if out.len() >= self.again_most { break }
+            self.again.insert(k)
+            out.push((k, self.saves[k].what.copy()))
+        }
+        self.again_for = 0
         return out
     }
 
@@ -79,6 +148,7 @@ impl<T> Unstored<T> {
         self.saves = Map<i64, Unsaved<T>>()
         self.waiting = 0
         self.lost = 0
+        self.again.clear()
     }
 
     fn remove(mut self, key: i64) -> Unsaved<T>? {
@@ -98,8 +168,8 @@ impl<T> Unstored<T> {
         if self.saves[key].gone { self.waiting -= 1 }
     }
 
-    // Lets go of the oldest that nothing takes to the store any more, an eighth of them at a time, where
-    // there are more than are kept.
+    // Lets go of the oldest that the store didn't take, an eighth of them at a time, where there are more
+    // than are kept.
     fn trim(mut self) {
         if self.lost <= self.most { return }
         var all = List<(u64, i64)>()
@@ -108,5 +178,44 @@ impl<T> Unstored<T> {
         }
         all.sort()
         for i in 0..self.lost - self.most * 7 / 8 { _ = self.remove(all[i].1) }
+    }
+}
+
+/// The server's thread's side of the saves that go back to it, with their chunks' keys. An IO thread
+/// answers when it comes to it, and the chunk may have been saved again by then. So the server's thread
+/// notes each chunk it hands anything over of from when it asks, and lets go of what comes back of those.
+pub struct GoneBack<T: Send> {
+    from: Receiver<List<(i64, T)>>? = none
+    newer: Set<i64> = Set<i64>()
+}
+
+impl<T: Send> GoneBack<T> {
+    /// The server's thread hands over a save of the chunk at `key`, or a change to one.
+    pub fn handed(mut self, key: i64) {
+        if self.from != none { self.newer.insert(key) }
+    }
+
+    /// What to ask the IO thread with, none while it has yet to answer.
+    pub fn ask(mut self) -> Sender<List<(i64, T)>>? {
+        if self.from != none { return none }
+        self.newer.clear()
+        let from = Receiver<List<(i64, T)>>()
+        let to = from.sender()
+        self.from = some(from)
+        return some(to)
+    }
+
+    /// The saves that came back and are still the newest of their chunks.
+    pub fn take(mut self) -> List<(i64, T)> {
+        var out = List<(i64, T)>()
+        var from = self.from.take() else return out
+        let came = from.next() else {
+            self.from = some(from)
+            return out
+        }
+        for (key, save) in came {
+            if not self.newer.contains(key) { out.push((key, save.copy())) }
+        }
+        return out
     }
 }

@@ -1,6 +1,6 @@
 ---
 title: Tareas
-description: Funciones de calcite_v1 del grupo de tareas.
+description: Ejecuta código más tarde o de forma periódica, y cancélalo.
 ---
 
 # Tareas

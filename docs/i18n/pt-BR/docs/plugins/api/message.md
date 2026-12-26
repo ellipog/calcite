@@ -1,6 +1,6 @@
 ---
 title: Mensagens
-description: Funções de calcite_v1 do grupo de mensagens.
+description: Envie dados entre as instâncias de um plugin e para outros plugins.
 ---
 
 # Mensagens
