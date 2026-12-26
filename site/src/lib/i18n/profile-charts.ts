@@ -17,6 +17,20 @@ const PHASES_NB: PhaseLabels = {
 	other: { label: 'Annet', short: 'Annet' },
 };
 
+const PHASES_PL: PhaseLabels = {
+	entities: { label: 'Byty', short: 'Byty' },
+	block_entities: { label: 'Byty blokowe', short: 'Byty blok.' },
+	chunks: { label: 'Ticki chunków', short: 'Chunki' },
+	block_ticks: { label: 'Ticki bloków i płynów', short: 'Bloki' },
+	block_events: { label: 'Zdarzenia bloków', short: 'Zdarzenia' },
+	functions: { label: 'Funkcje paczek danych', short: 'Funkcje' },
+	network: { label: 'Sieć i pakiety', short: 'Sieć' },
+	persistence: { label: 'Zapis i dziennik', short: 'Zapis' },
+	scheduled: { label: 'Zaplanowane zadania', short: 'Zadania' },
+	between: { label: 'Między tickami', short: 'Przerwy' },
+	other: { label: 'Pozostałe', short: 'Inne' },
+};
+
 const PHASES_DE: PhaseLabels = {
 	entities: { label: 'Entitäten', short: 'Entitäten' },
 	block_entities: { label: 'Blockentitäten', short: 'Blockent.' },
@@ -101,7 +115,7 @@ const PHASES_ZH: PhaseLabels = {
 	other: { label: '其他', short: '其他' },
 };
 
-const PHASES: Record<Locale, PhaseLabels> = { en: PHASE_META, zh: PHASES_ZH, ja: PHASES_JA, es: PHASES_ES, pt: PHASES_PT, nb: PHASES_NB, sv: PHASES_SV, de: PHASES_DE };
+const PHASES: Record<Locale, PhaseLabels> = { en: PHASE_META, zh: PHASES_ZH, ja: PHASES_JA, es: PHASES_ES, pt: PHASES_PT, nb: PHASES_NB, sv: PHASES_SV, de: PHASES_DE, pl: PHASES_PL };
 
 export function profilePhases(locale: Locale): PhaseLabels {
 	return PHASES[locale];
@@ -239,6 +253,72 @@ const NB: ChartText = {
 	inactive: 'Ingenting fikk en tick her.',
 	copyTp: 'Kopier /tp',
 	copied: 'Kopiert',
+};
+
+const PL: ChartText = {
+	emptyTimeline: 'W tym profilu nie ma osi czasu ticków.',
+	ticks: 'Ticki',
+	mean: 'Średnia',
+	max: 'Maks.',
+	overBudget: 'Ponad budżet',
+	allPhases: 'Wszystkie fazy',
+	worstTick: 'Najwolniejszy tick',
+	resetZoom: 'Resetuj powiększenie',
+	timeline: 'Oś czasu ticków. Liczba ticków: {n}. Strzałki zmieniają tick, Enter przybliża, Escape oddala.',
+	overMs: 'ponad {ms} ms',
+	over: 'ponad',
+	save: 'zapis',
+	tick: 'Tick',
+	tickCount: 'Liczba ticków: {n}',
+	msSlowest: 'ms w najwolniejszym ticku',
+	slowest: 'Najwolniejszy',
+	ofBudget: '{pct} budżetu',
+	meanOfThese: 'Średnia z zaznaczenia',
+	spike: 'skok',
+	autosave: 'automatyczny zapis',
+	journal: 'dziennik',
+	showPhase: 'Pokaż jedną fazę',
+	collapse: 'Zwiń',
+	expand: 'Rozwiń',
+	scope: 'Zakres',
+	find: 'Znajdź ramkę',
+	placeholder: 'szukaj ramki',
+	view: 'Widok',
+	both: 'Oba',
+	flame: 'Wykres płomieniowy',
+	tree: 'Drzewo',
+	noMatch: 'Brak pasujących ramek.',
+	frame: 'ramka',
+	frames: 'ramek',
+	msTick: 'ms na tick',
+	msColumn: 'ms / tick',
+	ofTick: '{pct} ticka',
+	ownTime: 'Czas własny',
+	none: 'brak',
+	upTo: 'do',
+	ofScope: 'Udział w zakresie',
+	callsTick: 'Wywołania na tick',
+	share: 'Udział w ticku',
+	ofParent: 'Udział w czasie rodzica',
+	ownMs: 'Własne ms',
+	calls: 'Wywołania / tick',
+	emptyMap: 'W tym profilu nie ma danych o chunkach.',
+	dimension: 'Wymiar',
+	measure: 'Miara',
+	tickTime: 'Czas ticka',
+	entities: 'Byty',
+	chunk: 'Chunk',
+	blockEntities: 'Byty blokowe',
+	shortBlockEntities: 'Byty blok.',
+	map: 'Mapa chunków wymiaru {dim}, X od {minX} do {maxX}, Z od {minZ} do {maxZ}. Przesuwaj kursor strzałkami.',
+	scale: '1 komórka = 1 chunk, północ u góry',
+	outside: 'Poza widokiem: {n} (na liście)',
+	selected: 'Chunk pod kursorem',
+	blocks: 'bloki',
+	total: 'Razem',
+	inactive: 'Nic tu nie było przetwarzane.',
+	copyTp: 'Kopiuj /tp',
+	copied: 'Skopiowano',
 };
 
 const DE: ChartText = {
@@ -637,7 +717,7 @@ const ZH: ChartText = {
 	copied: '已复制',
 };
 
-const LABELS: Record<Locale, ChartText> = { en: EN, zh: ZH, ja: JA, es: ES, pt: PT, nb: NB, sv: SV, de: DE };
+const LABELS: Record<Locale, ChartText> = { en: EN, zh: ZH, ja: JA, es: ES, pt: PT, nb: NB, sv: SV, de: DE, pl: PL };
 
 // The charts redraw on every pointer move. Reuse the formatters across frames and tooltip updates.
 function chartFormats(locale: Locale) {

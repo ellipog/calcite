@@ -162,6 +162,12 @@ test('a profile previews in every language, with its own numbers and phases', ()
 			'Minecraft 26.4 · 2 spillere · 52 s, 359 tick',
 			'12,5',
 		],
+		pl: [
+			'Profil · 6,8 TPS, 147,5 ms na tick',
+			'52 s, 359 ticków · Minecraft 26.4 · 2 graczy. Byty 59% · Byty blokowe 20% · Ticki chunków 9%. Najwolniejszy tick: 374,4 ms.',
+			'Minecraft 26.4 · 2 graczy · 52 s, 359 ticków',
+			'12,5',
+		],
 		de: [
 			'Profil · 6,8 TPS, 147,5 ms pro Tick',
 			'52 s, 359 Ticks in Minecraft 26.4 · 2 Spieler. Entitäten 59~% · Blockentitäten 20~% · Chunk-Ticks 9~%. Langsamster Tick: 374,4 ms.',
@@ -209,6 +215,6 @@ test('a preview names one player and one tick, and leaves out a version it was n
 	const p = slow();
 	Object.assign(p, { duration_ms: 900, tick_count: 1, phases: [] });
 	p.server = { ...p.server, mc_version: '', players: 1 };
-	const heads = { en: '0s, 1 tick with 1 player.', zh: '1 名玩家，0 秒，1 刻。', ja: 'プレイヤー 1 人、0秒、1 ティック。', es: '0 s, 1 tick con 1 jugador.', pt: '0 s, 1 tick com 1 jogador.', nb: '0 s, 1 tick med 1 spiller.', sv: '0 s, 1 tick med 1 spelare.', de: '0 s, 1 Tick · 1 Spieler.' };
+	const heads = { en: '0s, 1 tick with 1 player.', zh: '1 名玩家，0 秒，1 刻。', ja: 'プレイヤー 1 人、0秒、1 ティック。', es: '0 s, 1 tick con 1 jugador.', pt: '0 s, 1 tick com 1 jogador.', nb: '0 s, 1 tick med 1 spiller.', sv: '0 s, 1 tick med 1 spelare.', de: '0 s, 1 Tick · 1 Spieler.', pl: '0 s, 1 tick · 1 gracz.' };
 	for (const [locale, head] of Object.entries(heads)) assert.ok(profilePreview(p, locale as Locale).description.startsWith(head), locale);
 });

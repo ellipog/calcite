@@ -276,3 +276,16 @@ test('German profile measurements, findings and file errors use the selected lan
 	assert.doesNotMatch(html, /Slowest tick|tick work|tick budget|Block entities|Worldgen workers|\{\w+\}/);
 	await assert.rejects(parseUploadedFile(new File(['{'], 'invalid.json'), 'de'), { message: 'Die Datei enthält kein gültiges JSON.' });
 });
+
+test('Polish profile counters agree with their rendered values', () => {
+	const profile = makeSampleProfile();
+	profile.summary.spike_count = 22;
+	profile.server.cpus = 12;
+	profile.dimensions = [{ ...profile.dimensions[0], loaded_chunks: 1, entities: 3 }];
+	const html = renderToStaticMarkup(
+		<LocaleProvider locale="pl" dict={getClientDict('pl')}>
+			<Overview profile={profile} />
+		</LocaleProvider>,
+	);
+	for (const text of ['22 skoki', '12 rdzeni', '1 chunk · 3 byty', 'Najwolniejszy tick']) assert.ok(html.includes(text), text);
+});
